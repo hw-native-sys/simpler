@@ -57,8 +57,16 @@ struct Result {
     std::error_code system_error;
     size_t failure_count{0};
     bool rootinfo_retired{true};
+    bool release_publish_failed{false};
 
     bool ok() const { return error == Error::NONE; }
+
+    bool is_final_release_cleanup_only_error() const {
+        if (error == Error::CLEANUP_FAILED && stage == Stage::CLEANUP) {
+            return rootinfo_retired && !release_publish_failed;
+        }
+        return error == Error::MARKER_REMOVE_FAILED && stage == Stage::RELEASE_REMOVE;
+    }
 };
 
 struct WaitOptions {
@@ -262,6 +270,7 @@ inline Result release_after_cleanup(
                 if (first_error.ok()) {
                     first_error = {Error::MARKER_WRITE_FAILED, Stage::RELEASE_PUBLISH, follower_rank};
                 }
+                first_error.release_publish_failed = true;
             }
         }
         return first_error;

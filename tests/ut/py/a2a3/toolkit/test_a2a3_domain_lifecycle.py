@@ -130,3 +130,7 @@ def test_a2a3_mapped_owner_needs_no_explicit_access_grant(a2a3_lifecycle_binary,
 )
 def test_a2a3_host_domain_registration_lifecycle(a2a3_lifecycle_binary, scenario):
     subprocess.run([str(a2a3_lifecycle_binary), "fabric", scenario], check=True, timeout=5)
+
+
+def test_a2a3_destroy_preserves_device_free_errors(a2a3_lifecycle_binary):
+    subprocess.run([str(a2a3_lifecycle_binary), "fabric", "destroy_device_free_and_marker"], check=True, timeout=5)

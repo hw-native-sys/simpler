@@ -146,6 +146,7 @@ struct CommHandle_ {
     file_marker_handshake::GenerationLease generation_lease;
     bool domain_admission_stopped = false;
     bool domain_release_failed = false;
+    bool cleanup_failed = false;
     std::optional<uint64_t> last_allocation_id;
 
     // Caller-owned: supplied to comm_init, never created or destroyed here.
@@ -258,7 +259,7 @@ wait_for_rootinfo(const std::string &path, HcclRootInfo *root_info, uint64_t *ru
 
 static bool file_barrier(
     const std::string &rootinfo_path, int rank, int nranks, const std::string &tag, uint64_t run_token,
-    int timeout_sec = 120
+    int timeout_sec = 120, const std::string &abort_path = {}
 ) {
     std::string my_marker = barrier_marker_path(rootinfo_path, run_token, tag, rank);
     { std::ofstream(my_marker) << "1"; }
@@ -267,6 +268,7 @@ static bool file_barrier(
     for (int r = 0; r < nranks; ++r) {
         std::string marker = barrier_marker_path(rootinfo_path, run_token, tag, r);
         while (true) {
+            if (!abort_path.empty() && std::ifstream(abort_path).good()) return false;
             std::ifstream f(marker);
             if (f.good()) break;
             if (std::chrono::steady_clock::now() >= deadline) {
@@ -1256,11 +1258,12 @@ extern "C" int dma_workspace_release(void *handle) {
 }
 
 static std::string host_cleanup_failure_path(CommHandle h) {
-    if (h->nranks < 2 || h->rootinfo_path.empty()) return {};
+    if (!h || h->nranks < 2 || h->rootinfo_path.empty()) return {};
     return file_marker_handshake::failure_path(h->rootinfo_path, h->run_token);
 }
 
 static bool host_cleanup_failed(CommHandle h) {
+    if (h && h->cleanup_failed) return true;
     const auto path = host_cleanup_failure_path(h);
     return !path.empty() && std::ifstream(path).good();
 }
@@ -2183,50 +2186,78 @@ static int release_domain_allocation(
     }
     if (alloc->host_window_size != 0) {
         // L3 has drained accepted uses; registrations can retire independently.
+        if (h->cleanup_failed || (collective && host_cleanup_failed(h))) return COMM_RECLAMATION_UNCONFIRMED;
         const int rc = release_host_domain_windows(h, *alloc);
         if (rc == 0) h->domain_allocations.erase(it);
         return rc;
     }
     if (alloc->rdma_domain) {
         if (alloc->release_failed) return COMM_RECLAMATION_UNCONFIRMED;
-        if (collective && host_cleanup_failed(h)) return COMM_RECLAMATION_UNCONFIRMED;
+        if (h->cleanup_failed || (collective && host_cleanup_failed(h))) return COMM_RECLAMATION_UNCONFIRMED;
         const bool prior_admission_stopped = h->domain_admission_stopped;
         h->domain_admission_stopped = true;
         if (alloc->initialized && !rdma_queues_drained(*alloc)) {
             LOG_WARN("[comm rank %d] release_domain: RDMA QP drain is unconfirmed; retaining domain", h->rank);
             return COMM_RECLAMATION_UNCONFIRMED;
         }
-        if (collective && !file_barrier(
-                              h->rootinfo_path, static_cast<int>(domain_rank), static_cast<int>(rank_count),
-                              domain_barrier_tag(allocation_id, "release"), h->run_token
-                          ))
+        if (collective &&
+            !file_barrier(
+                h->rootinfo_path, static_cast<int>(domain_rank), static_cast<int>(rank_count),
+                domain_barrier_tag(allocation_id, "release"), h->run_token, 120, host_cleanup_failure_path(h)
+            )) {
+            h->cleanup_failed = true;
+            publish_host_cleanup_failure(h);
             return COMM_RECLAMATION_UNCONFIRMED;
-        if (release_domain_windows(alloc.get()) != ACL_SUCCESS) return COMM_RECLAMATION_UNCONFIRMED;
+        }
+        if (release_domain_windows(alloc.get()) != ACL_SUCCESS) {
+            h->cleanup_failed = true;
+            publish_host_cleanup_failure(h);
+            return COMM_RECLAMATION_UNCONFIRMED;
+        }
         if (alloc->device_ctx != nullptr) {
             if (aclrtFree(alloc->device_ctx) != ACL_SUCCESS) {
                 alloc->release_failed = true;
+                h->cleanup_failed = true;
+                publish_host_cleanup_failure(h);
                 return COMM_RECLAMATION_UNCONFIRMED;
             }
             alloc->device_ctx = nullptr;
         }
         if (alloc->rdma_port_fd >= 0) {
             const int fd = std::exchange(alloc->rdma_port_fd, -1);
-            if (close(fd) != 0) return COMM_RECLAMATION_UNCONFIRMED;
+            if (close(fd) != 0) {
+                h->cleanup_failed = true;
+                publish_host_cleanup_failure(h);
+                return COMM_RECLAMATION_UNCONFIRMED;
+            }
         }
+        int marker_rc = 0;
         if (collective) {
+            file_marker_handshake::WaitOptions options;
+            options.abort_path = host_cleanup_failure_path(h);
             const auto retired = file_marker_handshake::retire_allocation(
                 h->rootinfo_path, static_cast<int>(domain_rank), static_cast<int>(rank_count), h->run_token,
-                allocation_id
+                allocation_id, options
             );
-            if (!retired.ok()) return COMM_RECLAMATION_UNCONFIRMED;
+            if (!retired.ok()) {
+                log_marker_error(retired);
+                if (retired.stage != file_marker_handshake::Stage::CLEANUP) {
+                    h->cleanup_failed = true;
+                    h->domain_release_failed = true;
+                    publish_host_cleanup_failure(h);
+                    return COMM_RECLAMATION_UNCONFIRMED;
+                }
+                h->domain_release_failed = true;
+                marker_rc = COMM_RECLAMATION_MARKER_CLEANUP_FAILED;
+            }
         }
         h->domain_allocations.erase(it);
         h->domain_admission_stopped =
             h->domain_release_failed ||
             (prior_admission_stopped && (collective || h->last_allocation_id != allocation_id));
-        return 0;
+        return marker_rc;
     }
-    if (collective && host_cleanup_failed(h)) return COMM_RECLAMATION_UNCONFIRMED;
+    if (h->cleanup_failed || (collective && host_cleanup_failed(h))) return COMM_RECLAMATION_UNCONFIRMED;
     int rc = 0;
     const bool prior_admission_stopped = h->domain_admission_stopped;
     h->domain_admission_stopped = true;
@@ -2234,8 +2265,13 @@ static int release_domain_allocation(
     // Abort runs locally only after the parent joins every initializer.
     if (collective && !file_barrier(
                           h->rootinfo_path, static_cast<int>(domain_rank), static_cast<int>(rank_count),
-                          domain_barrier_tag(allocation_id, "release"), h->run_token
+                          domain_barrier_tag(allocation_id, "release"), h->run_token, 120, host_cleanup_failure_path(h)
                       )) {
+        if (host_cleanup_failed(h)) {
+            h->cleanup_failed = true;
+            h->domain_release_failed = true;
+            return COMM_RECLAMATION_UNCONFIRMED;
+        }
         LOG_WARN("[comm rank %d] release_domain: barrier timed out; releasing local state anyway", h->rank);
         rc = -1;
     }
@@ -2253,12 +2289,21 @@ static int release_domain_allocation(
         if (rc == 0) rc = -1;
     }
     if (rc == 0 && collective) {
+        file_marker_handshake::WaitOptions options;
+        options.abort_path = host_cleanup_failure_path(h);
         const auto retired = file_marker_handshake::retire_allocation(
-            h->rootinfo_path, static_cast<int>(domain_rank), static_cast<int>(rank_count), h->run_token, allocation_id
+            h->rootinfo_path, static_cast<int>(domain_rank), static_cast<int>(rank_count), h->run_token, allocation_id,
+            options
         );
         if (!retired.ok()) {
             log_marker_error(retired);
-            rc = -1;
+            if (retired.stage != file_marker_handshake::Stage::CLEANUP) {
+                h->cleanup_failed = true;
+                h->domain_release_failed = true;
+                publish_host_cleanup_failure(h);
+                return COMM_RECLAMATION_UNCONFIRMED;
+            }
+            rc = COMM_RECLAMATION_MARKER_CLEANUP_FAILED;
         }
     }
     h->domain_allocations.erase(it);
@@ -2488,8 +2533,21 @@ extern "C" int comm_global_domain_release(uint64_t domain_id) try {
     return -1;
 }
 
+extern "C" void comm_notify_cleanup_failed(CommHandle h) {
+    if (!h) return;
+    h->cleanup_failed = true;
+    h->domain_release_failed = true;
+    h->domain_admission_stopped = true;
+    publish_host_cleanup_failure(h);
+}
+
 extern "C" int comm_destroy(CommHandle h) try {
     if (!h) return -1;
+    if (h->cleanup_failed || host_cleanup_failed(h)) {
+        h->cleanup_failed = true;
+        publish_host_cleanup_failure(h);
+        return COMM_RECLAMATION_UNCONFIRMED;
+    }
     for (const auto &item : h->domain_allocations) {
         if (item.second->rdma_domain) return COMM_RECLAMATION_UNCONFIRMED;
     }
@@ -2515,6 +2573,7 @@ extern "C" int comm_destroy(CommHandle h) try {
         file_marker_handshake::destroy_barrier(h->rootinfo_path, h->rank, h->nranks, h->run_token, options);
     if (!destroy_handshake.ok()) {
         if (destroy_handshake.error == file_marker_handshake::Error::ABORTED || host_cleanup_failed(h)) {
+            h->cleanup_failed = true;
             LOG_WARN("[comm rank %d] comm_destroy: peer Host cleanup failed; retaining communicator", h->rank);
             return COMM_RECLAMATION_UNCONFIRMED;
         }
@@ -2526,11 +2585,23 @@ extern "C" int comm_destroy(CommHandle h) try {
     }
 
     if (h->owns_device_ctx && h->device_ctx) {
-        aclrtFree(h->device_ctx);
+        aclError aret = aclrtFree(h->device_ctx);
+        if (aret != ACL_SUCCESS) {
+            LOG_ERROR("[comm rank %d] comm_destroy: free base device_ctx -> %d", h->rank, static_cast<int>(aret));
+            if (rc == 0) rc = -1;
+        }
+        h->device_ctx = nullptr;
     }
-    for (CommContext *ctx : h->derived_contexts) {
+    for (CommContext *&ctx : h->derived_contexts) {
         if (ctx != nullptr) {
-            aclrtFree(ctx);
+            aclError aret = aclrtFree(ctx);
+            if (aret != ACL_SUCCESS) {
+                LOG_ERROR(
+                    "[comm rank %d] comm_destroy: free derived device_ctx -> %d", h->rank, static_cast<int>(aret)
+                );
+                if (rc == 0) rc = -1;
+            }
+            ctx = nullptr;
         }
     }
     h->derived_contexts.clear();
@@ -2540,7 +2611,11 @@ extern "C" int comm_destroy(CommHandle h) try {
     for (auto &kv : h->domain_allocations) {
         auto &alloc = kv.second;
         if (alloc->device_ctx) {
-            aclrtFree(alloc->device_ctx);
+            aclError aret = aclrtFree(alloc->device_ctx);
+            if (aret != ACL_SUCCESS) {
+                LOG_ERROR("[comm rank %d] comm_destroy: free domain device_ctx -> %d", h->rank, static_cast<int>(aret));
+                if (rc == 0) rc = -1;
+            }
             alloc->device_ctx = nullptr;
         }
         if (release_domain_windows(alloc.get()) != ACL_SUCCESS && rc == 0) rc = -1;
@@ -2576,7 +2651,10 @@ extern "C" int comm_destroy(CommHandle h) try {
                 "[comm rank %d] comm_destroy: final release failed during %s for rank %d", h->rank,
                 file_marker_handshake::stage_name(destroy_release.stage), destroy_release.rank
             );
-            rc = -1;
+            if (rc == 0) {
+                rc =
+                    destroy_release.is_final_release_cleanup_only_error() ? COMM_RECLAMATION_MARKER_CLEANUP_FAILED : -1;
+            }
         }
     }
 

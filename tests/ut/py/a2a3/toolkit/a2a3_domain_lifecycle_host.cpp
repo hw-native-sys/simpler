@@ -70,6 +70,7 @@ bool fail_context_upload = false;
 const void *fail_device_read = nullptr;
 int device_free_calls = 0;
 int fail_device_free_call = -1;
+int hccl_destroy_calls = 0;
 int device_alloc_calls = 0;
 int fail_device_alloc_call = -1;
 bool fail_device_memset = false;
@@ -253,7 +254,10 @@ aclrtMemImportFromShareableHandleV2(void *in, aclrtMemSharedHandleType, uint64_t
     std::memcpy(&token, in, sizeof(token));
     return aclrtMemImportFromShareableHandle(token, 0, out);
 }
-extern "C" HcclResult HcclCommDestroy(HcclComm) { return HCCL_SUCCESS; }
+extern "C" HcclResult HcclCommDestroy(HcclComm) {
+    ++hccl_destroy_calls;
+    return HCCL_SUCCESS;
+}
 
 static void prepare_peer(CommHandle h, uint64_t id, bool release_marker) {
     aclrtMemFabricHandle fabric{};
@@ -475,11 +479,79 @@ static void test_host_cleanup_failure_notifies_peer(const std::string &scenario)
     assert(file_marker_handshake::cleanup(root).ok() && rmdir(folder.c_str()) == 0);
 }
 
+static void test_destroy_device_free_and_marker() {
+    auto run_case = [](int free_fail_offset, bool inject_marker_dir, int expected_rc) {
+        char folder[] = "/tmp/simpler-a2a3-destroy-free-XXXXXX";
+        const char *tmp = std::getenv("TMPDIR");
+        const std::string tmpl = std::string(tmp && *tmp ? tmp : "/tmp") + "/simpler-a2a3-destroy-free-XXXXXX";
+        std::vector<char> pattern(tmpl.begin(), tmpl.end());
+        pattern.push_back('\0');
+        (void)folder;
+        assert(mkdtemp(pattern.data()));
+        const std::string dir = pattern.data();
+
+        auto *h = new CommHandle_{};
+        h->rank = 0;
+        h->nranks = 1;
+        h->rootinfo_path = dir + "/root";
+        h->run_token = 17;
+        h->hccl_comm = reinterpret_cast<HcclComm>(1);
+        h->owns_device_ctx = true;
+
+        void *base_ctx = nullptr;
+        void *derived_ctx = nullptr;
+        void *domain_ctx = nullptr;
+        assert(aclrtMalloc(&base_ctx, sizeof(CommContext), ACL_MEM_MALLOC_HUGE_FIRST) == ACL_SUCCESS);
+        assert(aclrtMalloc(&derived_ctx, sizeof(CommContext), ACL_MEM_MALLOC_HUGE_FIRST) == ACL_SUCCESS);
+        assert(aclrtMalloc(&domain_ctx, sizeof(CommContext), ACL_MEM_MALLOC_HUGE_FIRST) == ACL_SUCCESS);
+        h->device_ctx = reinterpret_cast<CommContext *>(base_ctx);
+        h->derived_contexts.push_back(reinterpret_cast<CommContext *>(derived_ctx));
+        auto alloc = std::make_unique<DomainAllocation>();
+        alloc->rank = 0;
+        alloc->nranks = 1;
+        alloc->device_ctx = reinterpret_cast<CommContext *>(domain_ctx);
+        h->domain_allocations.emplace(1, std::move(alloc));
+
+        if (inject_marker_dir) {
+            const auto blocked = file_marker_handshake::marker_path(h->rootinfo_path, h->run_token, "alloc_1_ipc", 0);
+            assert(std::filesystem::create_directory(blocked));
+            std::ofstream(blocked + "/entry") << "occupied";
+        }
+        fail_device_free_call = free_fail_offset > 0 ? device_free_calls + free_fail_offset : -1;
+        const int before_frees = device_free_calls;
+        const int before_destroys = hccl_destroy_calls;
+        const std::string failure_file = file_marker_handshake::failure_path(h->rootinfo_path, h->run_token);
+        const int rc = comm_destroy(h);
+        fail_device_free_call = -1;
+        assert(rc == expected_rc);
+        assert(device_free_calls == before_frees + 3);
+        assert(hccl_destroy_calls == before_destroys + 1);
+        assert(mappings.empty());
+        assert(!std::filesystem::exists(failure_file));
+        std::filesystem::remove_all(dir);
+    };
+
+    // Device free error only (base device_ctx, derived_ctx, domain_ctx) -> -1
+    run_case(1, false, -1);
+    run_case(2, false, -1);
+    run_case(3, false, -1);
+    // Marker unlink error only -> COMM_RECLAMATION_MARKER_CLEANUP_FAILED (-9)
+    run_case(0, true, COMM_RECLAMATION_MARKER_CLEANUP_FAILED);
+    // Both device free error and marker unlink error -> must preserve -1, never -9
+    run_case(1, true, -1);
+    run_case(2, true, -1);
+    run_case(3, true, -1);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3);
     fabric_supported = std::string(argv[1]) == "fabric";
     reject_explicit_access = std::string(argv[2]) == "map_grants_access";
     const std::string scenario = reject_explicit_access ? "success" : argv[2];
+    if (scenario == "destroy_device_free_and_marker") {
+        test_destroy_device_free_and_marker();
+        return 0;
+    }
     if (scenario == "host_notify_release" || scenario == "host_notify_abort" || scenario == "host_notify_destroy") {
         test_host_cleanup_failure_notifies_peer(scenario);
         return 0;
@@ -535,7 +607,9 @@ int main(int argc, char **argv) {
         const auto blocked = file_marker_handshake::marker_path(h->rootinfo_path, 0, "alloc_1_ipc_announce", 0);
         assert(std::filesystem::create_directory(blocked));
         std::ofstream(blocked + "/entry") << "occupied";
-        assert(comm_release_domain_windows(h, 1, 1, 0) != 0);
+        assert(comm_release_domain_windows(h, 1, 1, 0) == COMM_RECLAMATION_MARKER_CLEANUP_FAILED);
+        assert(!h->cleanup_failed);
+        assert(!std::filesystem::exists(file_marker_handshake::failure_path(h->rootinfo_path, h->run_token)));
         assert(comm_abort_domain_windows(h, 2, 1, 0) == 0);
         assert(h->domain_admission_stopped);
         const uint32_t rank = 0;

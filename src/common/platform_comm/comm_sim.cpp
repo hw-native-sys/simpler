@@ -1000,6 +1000,8 @@ extern "C" int comm_global_domain_release(uint64_t domain_id) try {
     return -1;
 }
 
+extern "C" void comm_notify_cleanup_failed(CommHandle) {}
+
 extern "C" int comm_destroy(CommHandle h) try {
     if (h == nullptr) return -1;
 

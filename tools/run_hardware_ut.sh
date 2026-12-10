@@ -14,6 +14,7 @@ set -eu
 arch="${1:?expected architecture}"
 run_cpp="${2:?expected C++ suite selection}"
 IFS=, read -ra devices <<< "${TASK_DEVICE:?expected task-submit device IDs}"
+export TORCH_DEVICE_BACKEND_AUTOLOAD="${TORCH_DEVICE_BACKEND_AUTOLOAD:-0}"
 
 status=0
 python -m pytest tests/ut -m 'requires_hardware and device_count' \

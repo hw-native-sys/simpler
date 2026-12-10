@@ -79,12 +79,16 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
     stream, allocation, host = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
     state, control, runs = None, None, []
     caller_context = ctypes.c_void_p()
+    caller_device_acquired = False
     last_expected = 7
     nbytes = 16 * ctypes.sizeof(ctypes.c_int32)
     try:
         if onboard:
             lib = ctypes.CDLL(str(RuntimeBuilder(platform).get_binaries(runtime).host_path))
             lib.rtSetDevice.argtypes = [ctypes.c_int]
+            lib.rtSetDevice.restype = ctypes.c_int
+            lib.rtDeviceReset.argtypes = [ctypes.c_int]
+            lib.rtDeviceReset.restype = ctypes.c_int
             lib.rtCtxGetCurrent.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
             lib.aclrtCreateStream.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
             lib.aclrtDestroyStream.argtypes = [ctypes.c_void_p]
@@ -111,7 +115,9 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
                 publication = ctypes.cast(lib.publish_run_image_impl, ctypes.c_void_p)
                 faults.set_publication_result(publication, 0)
             if borrowed:
-                assert lib.rtSetDevice(device) == 0
+                rc = lib.rtSetDevice(device)
+                assert rc == 0, f"rtSetDevice({device}) failed with {rc}"
+                caller_device_acquired = True
                 assert lib.rtCtxGetCurrent(ctypes.byref(caller_context)) == 0
         handle = owner.register(target)
         owner.init(borrowed_context_generation=77 if borrowed else None)
@@ -254,6 +260,9 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
         elif state is not None:
             memory.free(state)
         owner.close()
+        if caller_device_acquired:
+            rc = lib.rtDeviceReset(device)
+            assert rc == 0, f"caller rtDeviceReset({device}) failed with {rc}"
 
 
 def _check(st_platform, st_device_ids, runtime, borrowed, host_controls, workspace_budget=None):
@@ -338,6 +347,10 @@ def test_borrowed_workspace_budget_preserves_caller_resources(st_platform, st_de
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit(
+            "Hardware probe subprocesses require Python assertions (__debug__=True); run without PYTHONOPTIMIZE or -O."
+        )
     _run(
         sys.argv[1],
         sys.argv[2],

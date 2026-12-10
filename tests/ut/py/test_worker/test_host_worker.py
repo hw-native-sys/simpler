@@ -46,6 +46,7 @@ from simpler.task_interface import (
     MAILBOX_ERROR_MSG_SIZE,
     MAILBOX_OFF_ERROR_MSG,
     ChipCallable,
+    CommMarkerCleanupError,
     DataType,
     TaskArgs,
     TensorArgType,
@@ -6385,6 +6386,163 @@ class TestRunHandle:
         error = worker._cleanup_journal.drive_kinds({"domain-retirement"})
         assert isinstance(error, RuntimeError) and "unconfirmed" in str(error)
         assert not contested.freed and not worker._cleanup_journal.empty and entered == [7]
+
+    def test_domain_release_marker_cleanup_error_marks_freed_and_never_replays_free(self):
+        worker = Worker(level=3, num_sub_workers=0)
+        worker._config = {"platform": "a5"}
+        calls: dict[int, int] = {0: 0, 1: 0}
+        ccu_bindings: dict[int, tuple[int, int]] = {11: (7, 0)}
+        ccu_contexts: dict[str, tuple[int, int]] = {"ctx": (0, 7)}
+
+        class FakeChipWorker:
+            def __init__(self, chip_idx: int) -> None:
+                self._chip_idx = chip_idx
+
+            def comm_release_domain_windows(self, _handle: int, allocation_id: int, _n: int, _rank: int) -> None:
+                calls[self._chip_idx] += 1
+                if self._chip_idx == 0:
+                    raise CommMarkerCleanupError(
+                        f"comm_release_domain_windows marker cleanup failed with code -9 (alloc={allocation_id})"
+                    )
+
+            def comm_abort_domain_windows(self, *_args: Any) -> None:
+                raise AssertionError("abort path must not run for published release")
+
+        class FakeControlWorker:
+            def control_release_domain(self, chip_idx: int, req_name: str) -> None:
+                frame = bytearray(worker_mod._OFF_ARGS + worker_mod._CTRL_SHM_NAME_BYTES)
+                encoded = req_name.encode("utf-8") + b"\x00"
+                frame[worker_mod._OFF_ARGS : worker_mod._OFF_ARGS + len(encoded)] = encoded
+                released, err = worker_mod._handle_ctrl_release_domain(
+                    cast(Any, FakeChipWorker(chip_idx)),
+                    memoryview(frame),
+                    base_comm_handle=1234,
+                )
+                for reg, binding in tuple(ccu_bindings.items()):
+                    if binding[0] == released:
+                        del ccu_bindings[reg]
+                for key, (_, alloc) in tuple(ccu_contexts.items()):
+                    if alloc == released:
+                        del ccu_contexts[key]
+                if err is not None:
+                    raise err
+
+        worker._worker = cast(Any, FakeControlWorker())
+        handle = worker_mod.CommDomainHandle(
+            name="marker-fail",
+            workers=(0, 1),
+            contexts={},
+            allocation_id=7,
+            _domain_size=2,
+            _domain_ranks={0: 0, 1: 1},
+            _release_fn=lambda _released: None,
+        )
+        worker._live_domains["marker-fail"] = handle
+
+        with pytest.raises(worker_mod._DomainReleaseMarkerCleanupError, match="-9"):
+            worker._free_domain_without_active_uses(handle)
+        assert handle.freed is True
+        assert "marker-fail" not in worker._live_domains
+        assert ccu_bindings == {} and ccu_contexts == {}
+        assert calls == {0: 1, 1: 1}
+        with pytest.raises(worker_mod._DomainAdmissionStopped):
+            worker._check_domain_allocation_admission()
+
+        worker._defer_domain_retirement(handle)
+        assert worker._ordered_cleanup_error is None
+        assert worker._cleanup_journal.drive_kinds({"domain-retirement"}) is None
+
+        with pytest.raises(worker_mod._DomainReleaseMarkerCleanupError, match="-9"):
+            worker._release_domain_now(handle)
+        assert calls == {0: 1, 1: 1}
+        assert worker._free_domain_without_active_uses(handle) is True
+        assert calls == {0: 1, 1: 1}
+
+        worker_close = Worker(level=3, num_sub_workers=0)
+        worker_close._config = {"platform": "a5"}
+        worker_close._worker = cast(Any, FakeControlWorker())
+        handle_close = worker_mod.CommDomainHandle(
+            name="marker-fail-close",
+            workers=(0, 1),
+            contexts={},
+            allocation_id=8,
+            _domain_size=2,
+            _domain_ranks={0: 0, 1: 1},
+            _release_fn=lambda _released: None,
+        )
+        worker_close._live_domains["marker-fail-close"] = handle_close
+        worker_close._release_all_live_domains()
+        assert handle_close.freed is True
+        assert "marker-fail-close" not in worker_close._live_domains
+        assert worker_close._ordered_cleanup_error is None
+        assert worker_close._cleanup_journal.drive_kinds({"domain-retirement"}) is None
+        marker_err = worker_close._cleanup_journal.drive_kinds({"domain-marker-cleanup"})
+        assert isinstance(marker_err, worker_mod._DomainReleaseMarkerCleanupError)
+        assert worker_close._cleanup_journal.drive_kinds({"domain-marker-cleanup"}) is None
+        assert calls == {0: 2, 1: 2}
+
+    def test_domain_release_mixed_marker_cleanup_and_unconfirmed_or_missing_reply_stays_unfreed(self):
+        for case in ("unconfirmed", "missing_reply"):
+            worker = Worker(level=3, num_sub_workers=0)
+            worker._config = {"platform": "a5"}
+            calls: dict[int, int] = {0: 0, 1: 0}
+
+            class FakeMixedControlWorker:
+                def control_release_domain(self, chip_idx: int, req_name: str) -> None:
+                    calls[chip_idx] += 1
+                    if chip_idx == 1:
+                        if case == "missing_reply":
+                            raise RuntimeError("child process exited before writing release status")
+                        shm = SharedMemory(name=req_name)
+                        try:
+                            assert shm.buf is not None
+                            struct.pack_into(
+                                "<I",
+                                shm.buf,
+                                worker_mod._DOMAIN_RELEASE_STATUS_OFFSET,
+                                worker_mod._DOMAIN_RELEASE_STATUS_UNCONFIRMED,
+                            )
+                        finally:
+                            shm.close()
+                        raise RuntimeError("communication resource reclamation is unconfirmed")
+                    shm = SharedMemory(name=req_name)
+                    try:
+                        assert shm.buf is not None
+                        struct.pack_into(
+                            "<I",
+                            shm.buf,
+                            worker_mod._DOMAIN_RELEASE_STATUS_OFFSET,
+                            worker_mod._DOMAIN_RELEASE_STATUS_RECLAIMED_MARKER_CLEANUP_FAILED,
+                        )
+                    finally:
+                        shm.close()
+                    raise CommMarkerCleanupError("marker cleanup failed with code -9")
+
+            worker._worker = cast(Any, FakeMixedControlWorker())
+            handle = worker_mod.CommDomainHandle(
+                name=f"mixed-{case}",
+                workers=(0, 1),
+                contexts={},
+                allocation_id=9,
+                _domain_size=2,
+                _domain_ranks={0: 0, 1: 1},
+                _release_fn=lambda _released: None,
+            )
+            worker._live_domains[handle.name] = handle
+
+            with pytest.raises(RuntimeError) as caught:
+                worker._free_domain_without_active_uses(handle)
+            assert not isinstance(caught.value, worker_mod._DomainReleaseMarkerCleanupError)
+            assert handle.freed is False
+            assert worker._ordered_cleanup_error is not None
+            err = worker._cleanup_journal.drive_kinds({"domain-retirement"})
+            assert isinstance(err, RuntimeError) and "window reclamation is unconfirmed" in str(err)
+            assert calls == {0: 1, 1: 1}
+
+            with pytest.raises(RuntimeError):
+                worker._release_domain_now(handle)
+            assert calls == {0: 1, 1: 1}
+            assert handle.freed is False
 
     def test_allocate_domain_outside_graph_construction_is_rejected(self):
         worker = Worker(level=3, num_sub_workers=0)

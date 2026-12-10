@@ -1118,6 +1118,7 @@ def _probe(arch, runtime, error_origin, device, failure, output):
         _binaries,
         _load,
         _native_run_storage,
+        _reset_caller_device,
     )
 
     calendar_graph = arch == "a5" and runtime == "host_build_graph"
@@ -1222,6 +1223,7 @@ def _probe(arch, runtime, error_origin, device, failure, output):
     assert lib.aclrtDestroyStream(caller) == 0
     if device_tensor.value is not None:
         assert lib.aclrtFree(device_tensor) == 0
+    _reset_caller_device(lib, device)
     assert storage is not None
 
 
@@ -1307,14 +1309,18 @@ def _public_observer_probe(arch, runtime, device, output):
     os._exit(0)
 
 
-if __name__ == "__main__" and sys.argv[1] == "resident-timeout":
-    _probe_resident_timeout(
-        int(sys.argv[2]),
-        bool(int(sys.argv[3])),
-        Path(sys.argv[4]),
-        (int(sys.argv[5]), int(sys.argv[6])) if len(sys.argv) == 7 else (4, 2),
-    )
-elif __name__ == "__main__" and sys.argv[1] == "public-late-observer":
-    _public_observer_probe(sys.argv[2], sys.argv[3], int(sys.argv[4]), Path(sys.argv[5]))
-elif __name__ == "__main__":
-    _probe(sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), bool(int(sys.argv[5])), Path(sys.argv[6]))
+if __name__ == "__main__":
+    from tests.ut.py.hardware.test_kernel_mode_c_api import _require_assertions_enabled  # noqa: PLC0415
+
+    _require_assertions_enabled()
+    if sys.argv[1] == "resident-timeout":
+        _probe_resident_timeout(
+            int(sys.argv[2]),
+            bool(int(sys.argv[3])),
+            Path(sys.argv[4]),
+            (int(sys.argv[5]), int(sys.argv[6])) if len(sys.argv) == 7 else (4, 2),
+        )
+    elif sys.argv[1] == "public-late-observer":
+        _public_observer_probe(sys.argv[2], sys.argv[3], int(sys.argv[4]), Path(sys.argv[5]))
+    else:
+        _probe(sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), bool(int(sys.argv[5])), Path(sys.argv[6]))

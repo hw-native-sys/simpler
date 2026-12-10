@@ -329,6 +329,7 @@ from .task_interface import (
     ChipDomainContext,
     CommBufferSpec,
     CommDomainHandle,
+    CommMarkerCleanupError,
     DeviceMemoryInfo,
     ExecutionContextRefused,
     GlobalCommDomainHandle,
@@ -1019,6 +1020,14 @@ assert _DOMAIN_REQ_HEADER.size == 120
 _DOMAIN_WORKSPACE_CONFIG_OFFSET = 32
 _DOMAIN_WORKSPACE_CONFIG = struct.Struct("<IIIII64s")
 _DOMAIN_WORKSPACE_MASK_OFFSET = struct.calcsize("<QIIQI")
+# CTRL_RELEASE_DOMAIN uses the final 4-byte padding slot in _DOMAIN_REQ_HEADER
+# (bytes 116..119, zero-initialized on request pack) to report chip-level
+# physical reclamation outcome back to L3 even when marker cleanup raises.
+_DOMAIN_RELEASE_STATUS_OFFSET = 116
+assert _DOMAIN_RELEASE_STATUS_OFFSET + 4 == _DOMAIN_REQ_HEADER.size
+_DOMAIN_RELEASE_STATUS_UNCONFIRMED = 0
+_DOMAIN_RELEASE_STATUS_RECLAIMED = 1
+_DOMAIN_RELEASE_STATUS_RECLAIMED_MARKER_CLEANUP_FAILED = 2
 
 # Domain-allocation reply shm layout: 40-byte header + buffer_ptrs (u64).
 _DOMAIN_REPLY_HEADER = struct.Struct("<QQQQI4x")
@@ -3555,7 +3564,9 @@ def _teardown_chip_process_resources(
     raise aggregated
 
 
-def _handle_ctrl_release_domain(cw: _ChipWorker, buf: memoryview, *, base_comm_handle: int) -> int:
+def _handle_ctrl_release_domain(
+    cw: _ChipWorker, buf: memoryview, *, base_comm_handle: int
+) -> tuple[int, CommMarkerCleanupError | None]:
     """Release a published domain or locally abort an unpublished allocation."""
     request_shm_name = _read_shm_name(buf, _OFF_ARGS)
     req_shm = SharedMemory(name=request_shm_name)
@@ -3563,16 +3574,26 @@ def _handle_ctrl_release_domain(cw: _ChipWorker, buf: memoryview, *, base_comm_h
     assert req_buf is not None
     try:
         (allocation_id, rank_count, domain_rank, abort_initialization, _bc) = _DOMAIN_REQ_HEADER.unpack_from(req_buf, 0)
+        struct.pack_into("<I", req_buf, _DOMAIN_RELEASE_STATUS_OFFSET, _DOMAIN_RELEASE_STATUS_UNCONFIRMED)
+        handle = _require_base_communicator(base_comm_handle)
+        if abort_initialization not in (0, 1):
+            raise ValueError("invalid domain release mode")
+        release = cw.comm_abort_domain_windows if abort_initialization else cw.comm_release_domain_windows
+        try:
+            release(int(handle), int(allocation_id), int(rank_count), int(domain_rank))
+        except CommMarkerCleanupError as exc:
+            struct.pack_into(
+                "<I",
+                req_buf,
+                _DOMAIN_RELEASE_STATUS_OFFSET,
+                _DOMAIN_RELEASE_STATUS_RECLAIMED_MARKER_CLEANUP_FAILED,
+            )
+            return int(allocation_id), exc
+        struct.pack_into("<I", req_buf, _DOMAIN_RELEASE_STATUS_OFFSET, _DOMAIN_RELEASE_STATUS_RECLAIMED)
+        return int(allocation_id), None
     finally:
         req_buf.release()
         req_shm.close()
-
-    handle = _require_base_communicator(base_comm_handle)
-    if abort_initialization not in (0, 1):
-        raise ValueError("invalid domain release mode")
-    release = cw.comm_abort_domain_windows if abort_initialization else cw.comm_release_domain_windows
-    release(int(handle), int(allocation_id), int(rank_count), int(domain_rank))
-    return int(allocation_id)
 
 
 def _require_base_communicator(handle: int) -> int:
@@ -3947,7 +3968,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     payload.release()
                     staged.close()
             elif sub_cmd == _CTRL_RELEASE_DOMAIN:
-                released = _handle_ctrl_release_domain(cw, buf, base_comm_handle=base_comm_handle)
+                released, marker_cleanup_error = _handle_ctrl_release_domain(cw, buf, base_comm_handle=base_comm_handle)
                 for registration, binding in tuple(ccu_bindings.items()):
                     if isinstance(binding, tuple) and binding[0] == released:
                         del ccu_bindings[registration]
@@ -3955,6 +3976,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 for key, (_, allocation) in tuple(ccu_contexts.items()):
                     if allocation == released:
                         del ccu_contexts[key]
+                if marker_cleanup_error is not None:
+                    raise marker_cleanup_error
             elif sub_cmd == _CTRL_COMM_INIT:
                 base_comm_handle = _handle_ctrl_comm_init(cw, buf)
             elif sub_cmd == _CTRL_HOST_DDR:
@@ -5485,6 +5508,10 @@ class _StartupCancelled(BaseException):
 
 class _DomainAdmissionStopped(RuntimeError):
     """The allocation was refused before any rank received a request."""
+
+
+class _DomainReleaseMarkerCleanupError(RuntimeError):
+    """Every rank confirmed physical window reclamation, but marker cleanup failed."""
 
 
 class InitCancelled(RuntimeError):
@@ -12676,21 +12703,27 @@ class Worker:
     def _drain_pending_domain_snapshot(self, resources: _RunResources, pending: list[CommDomainHandle]) -> None:
         """Free a snapshot while each source-queue claim stays durable."""
 
+        def _remove_pending(handle: CommDomainHandle) -> None:
+            with resources.domain_lock:
+                for index, candidate in enumerate(resources.pending_release_domains):
+                    if candidate is handle:
+                        del resources.pending_release_domains[index]
+                        break
+
         def _release(handle: CommDomainHandle) -> None:
             try:
                 if self._free_domain_after_fence(handle) is False:
                     return
+            except _DomainReleaseMarkerCleanupError:
+                _remove_pending(handle)
+                raise
             except BaseException:
                 self._defer_domain_retirement(handle)
                 raise
             # Retire only after exact-once backend success. An interruption
             # before this deletion leaves a replayable claim; an interruption
             # after it is safe because the allocation is already gone.
-            with resources.domain_lock:
-                for index, candidate in enumerate(resources.pending_release_domains):
-                    if candidate is handle:
-                        del resources.pending_release_domains[index]
-                        break
+            _remove_pending(handle)
 
         _raise_first(_release, pending)
 
@@ -12715,22 +12748,24 @@ class Worker:
 
         _raise_first(_release, pending)
 
+    @staticmethod
+    def _domain_free_reclaimed(results: dict[int, BaseException | None], key: int) -> bool:
+        return key in results and (results[key] is None or isinstance(results[key], _DomainReleaseMarkerCleanupError))
+
     def _defer_domain_retirement(self, handle: CommDomainHandle) -> None:
         local = not handle._global
         allocation_id = handle.allocation_id if local else handle.domain_id
         results = self._domain_free_results if local else self._global_domain_free_results
 
         def retire() -> None:
-            if allocation_id in results and results[allocation_id] is None:
+            if self._domain_free_reclaimed(results, allocation_id):
                 handle._freed = True
             if not handle.freed:
                 raise RuntimeError(f"domain {handle.name!r}: window reclamation is unconfirmed")
 
         with self._hierarchical_start_cv:
             self._cleanup_journal.add_once("domain-retirement", f"{local}:{allocation_id}", retire)
-            if self._ordered_cleanup_error is None and (
-                allocation_id not in results or results[allocation_id] is not None
-            ):
+            if self._ordered_cleanup_error is None and not self._domain_free_reclaimed(results, allocation_id):
                 self._ordered_cleanup_error = RuntimeError(
                     f"domain {handle.name!r}: release is unconfirmed; close Worker"
                 )
@@ -12773,10 +12808,13 @@ class Worker:
             local = not handle._global
             results = self._domain_free_results if local else self._global_domain_free_results
             key = handle.allocation_id if local else handle.domain_id
-            if self._worker is None and results.get(key, False) is not None:
+            if self._worker is None and not self._domain_free_reclaimed(results, key):
                 raise RuntimeError(f"domain {handle.name!r}: window reclamation is unconfirmed")
             release = self._release_domain_now if local else self._release_global_domain_now
             release(handle)
+        except _DomainReleaseMarkerCleanupError:
+            handle._freed = True  # noqa: SLF001 -- runtime owns this transition
+            raise
         except BaseException:
             self._defer_domain_retirement(handle)
             raise
@@ -12907,6 +12945,9 @@ class Worker:
                 name_prefix="shm-domain-release-lifecycle-",
                 after_success=retire_live_handle,
             )
+        except _DomainReleaseMarkerCleanupError:
+            retire_live_handle()
+            raise
         finally:
             # CPU exports are sealed. These borrows can close even if the
             # backend release was unconfirmed and still owes device cleanup.
@@ -12932,6 +12973,7 @@ class Worker:
         dw = self._worker
         assert dw is not None
         errors: dict[int, BaseException] = {}
+        completed: set[int] = set()
 
         def dispatch(chip_idx: int) -> None:
             try:
@@ -12941,8 +12983,18 @@ class Worker:
                     dw.control_alloc_domain(chip_idx, req_name, reply_shms[chip_idx].name)
                 else:
                     dw.control_release_domain(chip_idx, req_name)
+                completed.add(chip_idx)
             except BaseException as e:  # noqa: BLE001
                 errors[chip_idx] = e
+
+        def _release_confirmed(chip_idx: int) -> bool:
+            req_buf = getattr(request_shms[chip_idx], "buf", None)
+            if req_buf is None or len(req_buf) < _DOMAIN_REQ_HEADER.size:
+                return False
+            status = struct.unpack_from("<I", req_buf, _DOMAIN_RELEASE_STATUS_OFFSET)[0]
+            if chip_idx in completed:
+                return status == _DOMAIN_RELEASE_STATUS_RECLAIMED
+            return chip_idx in errors and status == _DOMAIN_RELEASE_STATUS_RECLAIMED_MARKER_CLEANUP_FAILED
 
         with self._domain_control_mu:
             if op == "alloc":
@@ -12951,16 +13003,22 @@ class Worker:
                 _start_and_join_threads(workers, dispatch, name_prefix=f"{op}_domain_chip_")
                 if errors:
                     first = next(iter(errors.items()))
-                    raise RuntimeError(
+                    message = (
                         f"{op}_domain(allocation_id={allocation_id}) failed on "
                         f"{len(errors)}/{len(workers)} chips; first error chip={first[0]}: {first[1]}"
                     )
+                    if op == "release" and workers and all(_release_confirmed(chip_idx) for chip_idx in workers):
+                        raise _DomainReleaseMarkerCleanupError(message)
+                    raise RuntimeError(message)
             except BaseException as error:
                 # Publish the result before the next collective can pass admission.
                 with self._alloc_id_lock:
                     if op == "alloc":
                         self._comm_domain_alloc_errors[allocation_id] = error
-                    elif self._comm_domain_error is None:
+                    elif self._comm_domain_error is None or (
+                        isinstance(self._comm_domain_error, _DomainReleaseMarkerCleanupError)
+                        and not isinstance(error, _DomainReleaseMarkerCleanupError)
+                    ):
                         self._comm_domain_error = error
                 raise
 
@@ -14140,6 +14198,23 @@ class Worker:
                 handle._released = True  # noqa: SLF001 -- runtime owns the transition
             try:
                 self._free_domain_after_fence(handle)
+            except _DomainReleaseMarkerCleanupError as exc:
+                self._defer_domain_retirement(handle)
+                if resources is not None:
+                    raise
+                reported = False
+
+                def _report_marker_error(err: BaseException = exc) -> None:
+                    nonlocal reported
+                    if not reported:
+                        reported = True
+                        raise err
+
+                self._cleanup_journal.add_once(
+                    "domain-marker-cleanup",
+                    f"{not handle._global}:{handle.allocation_id}",
+                    _report_marker_error,
+                )
             except BaseException:
                 self._defer_domain_retirement(handle)
                 if resources is not None:
@@ -18277,7 +18352,7 @@ class Worker:
 
         # Domain retirement reads the recorded release verdict. A failed child
         # exit must not hide that debt after the native owner has closed.
-        retirement_error = self._cleanup_journal.drive_kinds({"domain-retirement"})
+        retirement_error = self._cleanup_journal.drive_kinds({"domain-retirement", "domain-marker-cleanup"})
         if retirement_error is not None:
             if errors:
                 raise RuntimeError(f"{retirement_error}; {errors[0]}") from errors[0]

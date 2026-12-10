@@ -18,7 +18,12 @@ from pathlib import Path
 import pytest
 
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
-from tests.ut.py.hardware.test_kernel_mode_c_api import _CallerContexts, _load
+from tests.ut.py.hardware.test_kernel_mode_c_api import (
+    _CallerContexts,
+    _load,
+    _require_assertions_enabled,
+    _reset_caller_device,
+)
 
 _ROOT = Path(__file__).resolve().parents[4]
 
@@ -32,7 +37,7 @@ def _allocate_device(worker, lib, nbytes, borrowed):
     return allocation.value
 
 
-def _cleanup(worker, lib, contexts, device_buffers, host_buffers, streams):
+def _cleanup(worker, lib, device, contexts, device_buffers, host_buffers, streams):
     worker._close_chip_run_lane()
     for address in device_buffers:
         if contexts is not None:
@@ -54,6 +59,7 @@ def _cleanup(worker, lib, contexts, device_buffers, host_buffers, streams):
             assert lib.aclrtDestroyStream(stream) == 0
     if contexts is not None:
         contexts.close()
+        _reset_caller_device(lib, device)
     else:
         worker.finalize()
 
@@ -223,7 +229,7 @@ def _run(arch, runtime, device, depth, borrowed):
         # initialization and admission path is not under test here.
         handle_owner._chip_worker = None
         handle_owner._lifecycle = _Lifecycle.CLOSED
-        _cleanup(worker, lib, contexts, device_buffers, host_buffers, streams)
+        _cleanup(worker, lib, device, contexts, device_buffers, host_buffers, streams)
 
 
 @pytest.mark.parametrize("borrowed", [False, True])
@@ -259,4 +265,5 @@ def test_direct_chip_submit_orders_caller_work(arch, runtime, depth, borrowed, r
 
 
 if __name__ == "__main__":
+    _require_assertions_enabled()
     _run(sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), bool(int(sys.argv[5])))
