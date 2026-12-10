@@ -1802,6 +1802,11 @@ public:
         RunStreamPair::RetirementReceipt stream_retirement;
     };
 
+    bool observes_shared_program_streams(const PreparedExecution &run) const {
+        return !execution_mode_latch().is_kernel() && !run.caller_owns_submission && run.caller_stream == nullptr &&
+               run.streams.ready() && run.streams.aicpu == stream_aicpu_ && run.streams.aicore == stream_aicore_;
+    }
+
     /**
      * Whether `succ` may be ordered behind `pred` while both collect swimlane
      * diagnostics.

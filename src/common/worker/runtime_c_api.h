@@ -1234,6 +1234,9 @@ int simpler_poll_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 
 /** Optional terminal preflight. Observe physical completion without retiring execution or releasing run storage. */
 int simpler_query_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime);
+/** Optional host-only query after launch. Returns 1 if strong observation synchronizes the runner's shared
+ * Program streams and can finish before the next submission. Other backends retain eager refill. */
+int simpler_run_observes_shared_streams(DeviceContextHandle ctx, RuntimeHandle runtime);
 /** Bind a parent-owned cancellation word before launch. The word must remain
  * mapped until this native run is finalized; only its parent publishes 0 -> 1.
  * Unsupported backends leave the run unchanged. */

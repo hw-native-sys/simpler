@@ -2059,6 +2059,47 @@ def test_two_frame_observation_does_not_preempt_a_published_successor(monkeypatc
         harness.close()
 
 
+def test_two_frame_consumes_new_frame_before_observing_completed_run(monkeypatch):
+    harness = _TwoFrameLoopHarness(supports_concurrent_native_prepare=True, chip_runtime="host_build_graph")
+    ended = threading.Event()
+    frame_at_observation: list[int] = []
+    original_progress = _FakeChipRun._progress_observation
+    original_raise = _FakeChipRun._raise_if_failed
+
+    def progress(run):
+        if run.submission.slot_id != 0:
+            return original_progress(run)
+        if not ended.is_set():
+            harness.publish(1, 2, state=worker_mod._PREPARE_READY)
+            ended.set()
+        return True
+
+    def finish(run):
+        if run.submission.slot_id == 0 and ended.is_set():
+            frame_at_observation.append(_mailbox_load_i32(harness.frame_state_addr(1)))
+            harness.cw._finish(run)
+            return
+        original_raise(run)
+
+    monkeypatch.setattr(_FakeChipRun, "_progress_observation", progress)
+    monkeypatch.setattr(
+        _FakeChipRun, "_execution_ended", property(lambda run: run.submission.slot_id == 0 and ended.is_set())
+    )
+    monkeypatch.setattr(_FakeChipRun, "_raise_if_failed", finish)
+    try:
+        harness.publish(0, 1)
+        harness.start()
+        assert harness.cw.launched[0].wait(5.0)
+        obs_addr = harness.mailbox_addr + harness._entry_offset(0) + worker_mod._OFF_ENTRY_OBSERVATION_REQUESTED
+        _mailbox_store_i32(obs_addr, 1)
+        harness.wait_state(0, worker_mod._TASK_DONE)
+        assert frame_at_observation == [worker_mod._IDLE]
+    finally:
+        harness.cw.completed[0].set()
+        harness.cw.completed[1].set()
+        harness.close()
+
+
 def test_two_frame_processes_control_while_native_run_is_active():
     harness = _TwoFrameLoopHarness()
     try:

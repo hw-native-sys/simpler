@@ -766,6 +766,9 @@ TEST(ChipRunLaneTest, UnactivatedSuccessorObservationDoesNotStartThePredecessors
 TEST(ChipRunLaneTest, CooperativeObservationOnlyAdvancesTheExecutingHead) {
     ChipWorker worker;
     prime_worker(worker);
+    worker.observes_shared_streams_fn_ = [](void *, void *) {
+        return 1;
+    };
     ChipRunLane lane(worker);
     ChipRun first = submit(lane, 101, 0);
     EXPECT_FALSE(first.progress_observation());
@@ -783,16 +786,92 @@ TEST(ChipRunLaneTest, CooperativeObservationOnlyAdvancesTheExecutingHead) {
     EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0", "prepare1"}));
 
     g_complete[0] = true;
-    EXPECT_TRUE(first.progress_observation());
+    EXPECT_FALSE(second.done());
     EXPECT_TRUE(first.execution_ended());
+    EXPECT_FALSE(second.progress_observation());
+    EXPECT_FALSE(second.launched());
+    EXPECT_TRUE(first.wait_until(ChipRun::Deadline::max()));
     EXPECT_FALSE(second.progress_observation());
     EXPECT_EQ(g_observation_slots.back(), 1U);
     EXPECT_EQ(g_completion_wait_count, 0U);
 
     g_complete[1] = true;
     EXPECT_TRUE(second.progress_observation());
-    EXPECT_TRUE(first.wait_until(ChipRun::Deadline::max()));
     EXPECT_TRUE(second.wait_until(ChipRun::Deadline::max()));
+    lane.close();
+    worker.finalize();
+}
+
+TEST(ChipRunLaneTest, ObservationRetiresAndFinishesBeforeLaunchingPreparedSuccessor) {
+    ChipWorker worker;
+    prime_worker(worker);
+    worker.observes_shared_streams_fn_ = [](void *, void *) {
+        return 1;
+    };
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0);
+    ChipRun second = submit(lane, 102, 1);
+    EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0", "prepare1"}));
+
+    g_complete[0] = true;
+    EXPECT_TRUE(first.progress_observation());
+    EXPECT_TRUE(first.execution_ended());
+    EXPECT_FALSE(second.launched());
+    EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0", "prepare1"}));
+
+    EXPECT_TRUE(first.wait_until(ChipRun::Deadline::max()));
+    EXPECT_TRUE(second.launched());
+    EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0", "prepare1", "wait0", "finalize0", "launch1"}));
+
+    g_complete[1] = true;
+    EXPECT_TRUE(second.wait_until(ChipRun::Deadline::max()));
+    lane.close();
+    worker.finalize();
+}
+
+TEST(ChipRunLaneTest, WaitUntilFinishesFrontBeforeLaunchingPreparedSuccessor) {
+    ChipWorker worker;
+    prime_worker(worker);
+    worker.observes_shared_streams_fn_ = [](void *, void *) {
+        return 1;
+    };
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0);
+    ChipRun second = submit(lane, 102, 1);
+    EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0", "prepare1"}));
+
+    g_complete[0] = true;
+    EXPECT_TRUE(first.wait_until(ChipRun::Deadline::max()));
+    EXPECT_TRUE(second.launched());
+    EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0", "prepare1", "wait0", "finalize0", "launch1"}));
+
+    g_complete[1] = true;
+    EXPECT_TRUE(second.wait_until(ChipRun::Deadline::max()));
+    lane.close();
+    worker.finalize();
+}
+
+TEST(ChipRunLaneTest, WaitingForSuccessorFinishesItsObservedPredecessor) {
+    ChipWorker worker;
+    prime_worker(worker);
+    worker.observes_shared_streams_fn_ = [](void *, void *) {
+        return 1;
+    };
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0);
+    ChipRun second = submit(lane, 102, 1);
+    EXPECT_FALSE(first.progress_observation());
+    g_complete[0] = true;
+    EXPECT_FALSE(second.done());
+    EXPECT_FALSE(second.launched());
+    g_complete[1] = true;
+    EXPECT_TRUE(second.wait_until(ChipRun::Clock::now() + std::chrono::seconds(1)));
+    EXPECT_EQ(
+        g_events, (std::vector<std::string>{
+                      "prepare0", "launch0", "prepare1", "wait0", "finalize0", "launch1", "wait1", "finalize1"
+                  })
+    );
+    EXPECT_TRUE(first.wait_until(ChipRun::Deadline::max()));
     lane.close();
     worker.finalize();
 }
