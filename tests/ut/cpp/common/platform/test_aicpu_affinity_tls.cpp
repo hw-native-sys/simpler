@@ -47,6 +47,23 @@ extern "C" int __wrap_pthread_key_create(pthread_key_t *key, void (*destructor)(
     if (fail_creation.exchange(false)) return EAGAIN;
     return __real_pthread_key_create(key, destructor);
 }
+TEST(AicpuAffinityTls, PhysicalPlacementIsScopedToTheObservedBinding) {
+    simpler::AffinityTlsKey key;
+    int32_t slot = 0;
+    ASSERT_EQ(key.bind(&slot, 4), 0);
+    EXPECT_EQ(key.observed_cpu(), 4);
+    ASSERT_TRUE(key.publish_physical_die(1));
+    EXPECT_EQ(key.physical_die(), 1);
+    ASSERT_EQ(key.bind(&slot), 0);
+    EXPECT_EQ(key.observed_cpu(), -1);
+    EXPECT_EQ(key.physical_die(), -1);
+    slot = -1;
+    ASSERT_EQ(key.bind(&slot, 4), 0);
+    EXPECT_EQ(key.observed_cpu(), -1);
+    EXPECT_FALSE(key.publish_physical_die(1));
+    ASSERT_EQ(key.bind(nullptr), 0);
+}
+
 TEST(AicpuAffinityTls, BoundCellKeepsThreadsIndependent) {
     int32_t index = -1;
     ASSERT_EQ(platform_aicpu_affinity_bind_thread(&index), 0);

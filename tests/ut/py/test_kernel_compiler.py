@@ -47,6 +47,8 @@ def test_host_orchestration_matches_runtime_sanitizer_toolchain(monkeypatch, pla
         ("a5sim", "host_build_graph", True),
         ("a5sim", "tensormap_and_ringbuffer", True),
         ("a5", "host_build_graph", True),
+        ("a5", "host_build_graph_aicpu", True),
+        ("a5sim", "host_build_graph_aicpu", True),
         ("a5", "tensormap_and_ringbuffer", False),
     ],
 )
@@ -94,12 +96,22 @@ def test_host_orchestration_is_a_self_contained_log_consumer(
     # build_config.py. The pool used to live here behind a framework_* entry point.
     assert "graph_recorder_pool.cpp" not in source_names
 
-    if target_runtime == "host_build_graph":
+    if target_runtime in ("host_build_graph", "host_build_graph_aicpu"):
         # assert_impl is a C++ symbol, so the .so carries its own copy rather than
         # leaving it for dlopen to resolve. The orchestration target needs only
         # that shared helper; it does not compile the arena implementation.
         assert "assert_support.cpp" in source_names
         assert "runtime_init.cpp" not in source_names
+
+
+def test_a5_aicpu_kernel_headers_match_its_full_arena():
+    from simpler_setup.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
+    compiler = KernelCompiler(platform="a5sim")
+    includes = [Path(path) for path in compiler.get_orchestration_include_dirs("host_build_graph_aicpu")]
+    full_arena = compiler.project_root / "src/a2a3/runtime/host_build_graph/runtime"
+    for header in ("tensor.h", "async_kernel_api.h"):
+        assert next(directory for directory in includes if (directory / header).is_file()) == full_arena
 
 
 def test_direct_compiler_command_uses_checkout_relative_paths(monkeypatch, tmp_path):

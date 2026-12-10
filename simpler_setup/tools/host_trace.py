@@ -249,7 +249,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", nargs="+")
     parser.add_argument("-o", "--output", type=Path, required=True)
-    parser.add_argument("--runtime", choices=["host_build_graph", "tensormap_and_ringbuffer"])
+    parser.add_argument("--runtime", choices=["host_build_graph", "host_build_graph_aicpu", "tensormap_and_ringbuffer"])
     parser.add_argument("--run-id", type=int, action="append", default=[])
     parser.add_argument("--native-pid", type=int)
     parser.add_argument("--host-phase-records", type=Path, action="append", default=[])

@@ -86,7 +86,8 @@ bool query_cpu_topo(uint32_t device_id, CpuTopology &out) {
 }  // namespace
 
 bool probe_aicpu_topology(
-    uint32_t device_id, const AicpuDeviceOccupancy &device_occupancy, AicpuTopology &out_topology
+    uint32_t device_id, const AicpuDeviceOccupancy &device_occupancy, AicpuTopology &out_topology,
+    bool hbg_aicpu_profile
 ) {
     out_topology = {};
     out_topology.device_occupancy = device_occupancy;
@@ -104,7 +105,7 @@ bool probe_aicpu_topology(
             topo.cpus[i] = {cpu.cpu_mask, cpu.cpu_id, cpu.is_share, cpu.phy_cpu_id, cpu.hyperthread_id};
         }
     }
-    return detail::build_aicpu_topology(device_occupancy, soc_name, available, topo, out_topology);
+    return detail::build_aicpu_topology(device_occupancy, soc_name, available, topo, out_topology, hbg_aicpu_profile);
 }
 
 }  // namespace simpler::a5

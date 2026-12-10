@@ -402,6 +402,9 @@ class RuntimeCompiler:
                     place_binary(trigger, od / trigger.name)
                     topo_fallback = Path(cmake_source_dir) / "aicpu_cpu_topo_fallback.json"
                     place_binary(topo_fallback, od / topo_fallback.name)
+                    if (cmake_defines or {}).get("SIMPLER_RUNTIME_NAME") == "host_build_graph_aicpu":
+                        profile = Path(cmake_source_dir) / "hbg_aicpu_cpu_topo_fallback.json"
+                        place_binary(profile, od / profile.name)
                 return dest
             else:
                 with open(binary_path, "rb") as f:

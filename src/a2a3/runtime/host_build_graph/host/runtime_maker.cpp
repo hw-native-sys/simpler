@@ -74,6 +74,7 @@
 #include "host_build_graph/shared_memory.h"
 #include "host_build_graph/types.h"
 #include "host_build_graph/runtime.h"
+#include "host_scheduler_mode.h"
 #include "../../../../common/runtime_status/error_log.h"
 #include "../../../../common/task_interface/call_config.h"
 #include "../../../../common/worker/runtime_c_api.h"
@@ -1154,6 +1155,7 @@ int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr
     void *device_arena = api->acquire_pooled_runtime_arena();
     if (device_arena == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     runtime->set_prebuilt_arena(device_arena, plan->layout.off_runtime);
+    publish_full_arena_scheduler_mode(*runtime, *api);
     plan->committed = true;
     if (api->get_prepare_plan() != plan) {
         dep_gen_host_graph_restore_for_export(&plan->diagnostic_graph, plan->diagnostic_outcome);
@@ -1848,13 +1850,7 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
     return rc;
 }
 
-// host_build_graph resolves orchestration on the host, so it exports no AICPU
-// entries beyond the base {simpler_aicpu_exec, simpler_aicpu_init} — in
-// particular it does not export simpler_aicpu_register_callable. Reporting an
-// empty extra-symbol set keeps the common AICPU loader from looking for it.
+// The platform can require additional entry points before the first execution.
 extern "C" const char *const *runtime_extra_aicpu_symbols(size_t *count) {
-    if (count != nullptr) {
-        *count = 0;
-    }
-    return nullptr;
+    return full_arena_extra_aicpu_symbols(count);
 }

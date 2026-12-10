@@ -11813,8 +11813,10 @@ class Worker:
                 if config.workspace_engines and not self._config.get("enable_sdma", False):
                     raise ValueError("A2/A3 Host-domain SDMA requires Worker(enable_sdma=True)")
                 return config
-            if runtime not in ("tensormap_and_ringbuffer", "host_build_graph"):
-                raise ValueError("A5 Host-source MTE requires tensormap_and_ringbuffer or host_build_graph")
+            if runtime not in ("tensormap_and_ringbuffer", "host_build_graph", "host_build_graph_aicpu"):
+                raise ValueError(
+                    "A5 Host-source MTE requires tensormap_and_ringbuffer, host_build_graph or host_build_graph_aicpu"
+                )
             if any(engine != "urma" for engine in config.workspace_engines):
                 raise ValueError("Host-source domains support only the URMA workspace")
             if config.workspace_engines and runtime != "tensormap_and_ringbuffer":
@@ -17265,7 +17267,9 @@ class Worker:
     def scheduler_runtime_mode(self) -> int:
         """L2 only: which device-side scheduler the most recent bind selected.
 
-        A5 ``host_build_graph`` publishes 5 for its AICore calendar.
+        A5 ``host_build_graph`` publishes 5 for its AICore calendar. The A5
+        ``host_build_graph_aicpu`` scheduler publishes 3 for recorded Graphs
+        and 4 for ordinary tasks.
         A zero value means this runtime has not published a scheduler mode.
         Pair it with `scheduler_mode_publish_count` to identify a fresh
         publication.

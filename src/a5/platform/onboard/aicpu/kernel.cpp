@@ -17,6 +17,7 @@
 #include <driver/ascend_hal_base.h>
 
 #include "common/unified_log.h"
+#include "common/aicpu_die_map.h"
 #include "common/kernel_args.h"
 #include "common/l0_profiling.h"
 #include "common/platform_config.h"
@@ -124,6 +125,12 @@ static int execute_platform_task(void *arg, Runtime *runtime, const PlatformEntr
     if (runtime == nullptr) {
         LOG_ERROR("%s", "Invalid runtime_args: null pointer");
         return -1;
+    }
+
+    if (k_args->aicpu_cpu_die_map != simpler::a5::kUnknownAicpuDieMap) {
+        const int32_t die =
+            simpler::a5::aicpu_die_from_map(k_args->aicpu_cpu_die_map, platform_aicpu_affinity_thread_cpu());
+        if (!platform_aicpu_affinity_set_thread_die(die)) return -1;
     }
 
     // Publish the phase-buffer base so the finer preamble/so_load/graph_build/

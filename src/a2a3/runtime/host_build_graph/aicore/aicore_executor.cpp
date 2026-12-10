@@ -287,7 +287,7 @@ __aicore__ __attribute__((weak)) void aicore_execute(__gm__ Runtime *runtime, in
             uint64_t end_time = chip_swimlane_enabled ? get_sys_cnt_aicore() : 0;
 
             if (pmu_enabled) {
-                pmu_aicore_end();
+                pmu_aicore_finish_task(task_id);
             }
 
             if (dump_args_enabled) {

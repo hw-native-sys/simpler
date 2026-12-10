@@ -142,6 +142,13 @@ add_custom_command(TARGET host_runtime POST_BUILD
         "$<TARGET_FILE_DIR:host_runtime>/aicpu_cpu_topo_fallback.json"
 )
 
+if(SIMPLER_RUNTIME_NAME STREQUAL "host_build_graph_aicpu")
+    add_custom_command(TARGET host_runtime POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/hbg_aicpu_cpu_topo_fallback.json"
+            "$<TARGET_FILE_DIR:host_runtime>/hbg_aicpu_cpu_topo_fallback.json")
+endif()
+
 # C++ standard (applied only to C++ files)
 set_target_properties(host_runtime PROPERTIES
     CXX_STANDARD 17

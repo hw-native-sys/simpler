@@ -34,6 +34,15 @@ class TestRuntimeBuilderDiscovery:
         runtimes = builder.list_runtimes()
         assert "host_build_graph" in runtimes
 
+    def test_a5_aicpu_hbg_is_selectable_only_on_a5_and_opt_in(self):
+        from simpler_setup.platform_info import default_build_runtimes, discover_runtimes  # noqa: PLC0415
+
+        runtime = "host_build_graph_aicpu"
+        assert runtime in discover_runtimes("a5")
+        assert runtime not in default_build_runtimes("a5")
+        assert "host_build_graph" in default_build_runtimes("a5")
+        assert all(runtime not in discover_runtimes(arch) for arch in ("a2a3", "wse"))
+
     def test_runtime_dir_resolves_to_project_root(self, default_test_platform, test_arch):
         """runtime_dir resolves to src/{arch}/runtime/ under the project root."""
         from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415

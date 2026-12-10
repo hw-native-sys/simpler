@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import sys
 from pathlib import Path
@@ -45,11 +46,14 @@ def run(device_ids, platform: str, **kwargs) -> int:
 
 
 def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--runtime", default=RUNTIME, choices=(RUNTIME, "host_build_graph_aicpu"))
+    options, workload_args = parser.parse_known_args(argv)
     driver = _load_tmr_driver()
     return driver.main(
-        argv,
+        workload_args,
         case_name=CASE_NAME,
-        runtime=RUNTIME,
+        runtime=options.runtime,
         orchestration_source=ORCHESTRATION_SOURCE,
         runtime_env={},
     )

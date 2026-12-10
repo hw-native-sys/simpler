@@ -142,8 +142,9 @@ struct KernelArgs {
     uint32_t enable_profiling_flag{0};  // Profiling umbrella bitmask; dump_args|chip_swimlane|pmu|dep_gen|scope_stats
     // Keep the common 192-byte header span; runtime-specific information
     // is carried only by DeviceRuntimeLaunchDesc.
-    uint64_t l0_handoff_slot{0};  // Retained successor only. Points to this run's L0DataHeader in GM.
-    uint32_t reserved[5]{};
+    uint64_t l0_handoff_slot{0};    // Retained successor only. Points to this run's L0DataHeader in GM.
+    uint32_t aicpu_cpu_die_map{0};  // Packed physical-die hints for the HBG AICPU scheduler.
+    uint32_t reserved[4]{};
 
     // Opaque always-false guard read by the AICore SIMT meta anchor (AIV
     // KERNEL_ENTRY). The host never sets it non-zero; its only purpose is to be

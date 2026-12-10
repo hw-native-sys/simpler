@@ -58,7 +58,12 @@ from simpler_setup import parallel_scheduler as _ps  # noqa: E402
 from simpler_setup import test_coverage as _test_coverage  # noqa: E402
 from simpler_setup import test_environments as _test_environments  # noqa: E402
 from simpler_setup.log_config import DEFAULT_LOG_LEVEL, configure_logging  # noqa: E402
-from simpler_setup.platform_info import ARCHS  # noqa: E402
+from simpler_setup.platform_info import (  # noqa: E402
+    ARCHS,
+    discover_runtimes,
+    parse_platform,
+    runtime_builds_by_default,
+)
 from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: E402
 from simpler_setup.scene_test import (  # noqa: E402
     SceneTestLevel,
@@ -846,6 +851,11 @@ def pytest_collection_modifyitems(session, config, items):  # noqa: PLR0912
     keep: list = []
     deselected: list = list(environment_deselected)
 
+    optional_runtimes = set()
+    if platform and not runtime_filter:
+        arch, _ = parse_platform(platform)
+        optional_runtimes = {name for name in discover_runtimes(arch) if not runtime_builds_by_default(arch, name)}
+
     for item in environment_items:
         # Pre-existing skip markers (e.g. explicit ``@pytest.mark.skip``)
         # stay put — the user asked for a visible skip, not a silent drop.
@@ -875,7 +885,8 @@ def pytest_collection_modifyitems(session, config, items):  # noqa: PLR0912
             ):
                 deselected.append(item)
                 continue
-            if runtime_filter and getattr(cls, "_st_runtime", None) != runtime_filter:
+            scene_runtime = getattr(cls, "_st_runtime", None)
+            if scene_runtime in optional_runtimes or (runtime_filter and scene_runtime != runtime_filter):
                 deselected.append(item)
                 continue
             if level_filter is not None and item_level != level_filter:
@@ -911,7 +922,14 @@ def pytest_collection_modifyitems(session, config, items):  # noqa: PLR0912
         # test_explicit_fatal_reports and friends from running under every
         # runtime's subprocess.
         runtime_marker = item.get_closest_marker("runtime")
-        if runtime_marker and runtime_marker.args and runtime_filter and runtime_marker.args[0] != runtime_filter:
+        if (
+            runtime_marker
+            and runtime_marker.args
+            and (
+                runtime_marker.args[0] in optional_runtimes
+                or (runtime_filter and runtime_marker.args[0] != runtime_filter)
+            )
+        ):
             deselected.append(item)
             continue
 
