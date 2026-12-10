@@ -13,8 +13,9 @@ import numpy as np
 import pytest
 
 from tests.st.wse.host_build_graph.dsv41.operators.wo_projection import program
+from tests.st.wse.host_build_graph.dsv41.operators.wo_projection.validation import check_contract
 
-pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph")]
+pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(4)]
 
 
 def test_binding_placement():
@@ -51,6 +52,27 @@ def test_binding_encoded_shards():
         assert not np.any(raw[layout["Partial"] :])
 
 
+def test_binding_contract_checks_every_owner():
+    state = {
+        "codes": [np.zeros((8, 1024), dtype="u1") for _ in range(8)],
+        "scales": [np.zeros((8, 32), dtype="u1") for _ in range(8)],
+        "fp32_total": np.ones((8, 5120), dtype="<f4"),
+    }
+    actual = {
+        "codes": np.zeros((64, 8, 128), dtype="u1"),
+        "scales": np.zeros((64, 8, 4), dtype="u1"),
+        "partial_bits": np.full((64, 8, 5120), 0x3F800000, dtype="<u4"),
+        "complete_bits": np.full((64, 8, 5120), 0x3F80, dtype="<u2"),
+    }
+    check_contract(actual, state)
+    for values in actual.values():
+        saved = values[63, -1, -1].copy()
+        values[63, -1, -1] ^= 1
+        with pytest.raises(AssertionError, match="logical owner 63"):
+            check_contract(actual, state)
+        values[63, -1, -1] = saved
+
+
 @pytest.mark.parametrize("case", program.CASES)
 def test_wo_projection(case, dsv41_workspace, st_platform):
     from simpler.task_interface import CallConfig
@@ -59,7 +81,8 @@ def test_wo_projection(case, dsv41_workspace, st_platform):
     from tests.st.wse.host_build_graph.dsv41.reference.operators import wo_projection as golden
 
     inputs = golden.make_inputs(case)
-    expected = golden.reference(inputs)
+    reference_state = {}
+    expected = golden.reference(inputs, state=reference_state)
     programs = program.build(
         build_root=dsv41_workspace.root / "build", pto_isa_root=ensure_pto_isa_root(), platform=st_platform
     )
@@ -71,6 +94,7 @@ def test_wo_projection(case, dsv41_workspace, st_platform):
         config = CallConfig()
         config.output_prefix = str(dsv41_workspace.root / case)
         program.run(worker, handles, binding, config)
+        check_contract(program.download_contract(worker, binding), reference_state)
         actual = program.download(worker, binding)
         for name in expected:
             error = actual[name] - expected[name]

@@ -20,6 +20,6 @@ def test_l25_c1_reuse(dsv41_workspace):
         pytest.skip("Provide genuine verified L20/L24 outputs via DSV41_RUN_ROOT")
     result = program.run(dsv41_workspace.root / "layer")
     assert len(result["metrics"]) == 110
-    assert result["stages"] == 65
+    assert result["stages"] == program.EXPECTED_NATIVE_INVOCATIONS
     assert result["replicas"]["status"] == "PASS"
     assert len(result["replicas"]["checks"]) == 34

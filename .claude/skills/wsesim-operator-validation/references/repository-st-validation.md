@@ -114,9 +114,13 @@ Require all of the following from one complete run:
 
 - `execution-ledger.json`: every actual native phase covering all 33 logical source
   stages in one session, with measured times and complete four-Device dispatch
-  records. The Device-local adaptation has 65 invocations, including explicit
-  publish/consume phases for six bridges; disclose this decomposition rather than
-  claiming 33 unchanged native entries. No stages may be spliced from separate runs.
+  records. Derive the expected count from the actual schedule: 58 non-WO calls
+  plus `sum(len(wo.phases(stage)) for stage in range(len(wo.STAGES)))`. The current
+  WO schedule contributes five calls, giving 63, including explicit publish/consume
+  phases for six bridges. The previous 65-call results are historical evidence;
+  the modified full layer is unverified until a fresh complete run passes. Disclose
+  this decomposition rather than claiming 33 unchanged native entries. Keep ordered
+  stage coverage checks; count alone is insufficient. No stages may be spliced from separate runs.
 - `results.json`: every one of the 110 original terminal fields passes its
   original shape, dtype and floating/exact comparison. Partial cache/attention
   runs and ten independent initialized operators are not a complete chain.

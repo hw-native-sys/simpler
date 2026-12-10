@@ -98,20 +98,26 @@ def wo(config, fa):
     return grouped_wo(mx_decode(*quantize(x, "ocp_e4m3")), wa, sa, wb, sb, widths=(128,) * 8)
 
 
-def grouped_wo(x, wa, sa, wb, sb, *, widths=None):
+def grouped_wo(x, wa, sa, wb, sb, *, widths=None, state=None):
     """WO-A K128 panels, contiguous MX32 groups and ordered WO-B partial sums."""
     widths = (128,) * 8 if widths is None else widths
     if sum(widths) != 1024 or min(widths) <= 0:
         raise ValueError("WO shards must cover one full 1024-column group")
     total = np.zeros((8, 5120), dtype=np.float32)
     mids = []
+    if state is not None:
+        state["codes"], state["scales"] = [], []
     for group in range(8):
         weight = mx_decode(
             wa[group].transpose(0, 2, 1).reshape(1024, 4096), sa[group].transpose(1, 0, 2).reshape(1024, 128)
         )
         mid = bf16(panel_dot(x[:, group], weight))
         mids.append(mid)
-        hidden = mx_decode(*quantize(mid, "ocp_e4m3"))
+        codes, scales = quantize(mid, "ocp_e4m3")
+        if state is not None:
+            state["codes"].append(codes.copy())
+            state["scales"].append(scales.copy())
+        hidden = mx_decode(codes, scales)
         k = slice(1024 * group, 1024 * (group + 1))
         scale_rows = slice(16 * group, 16 * (group + 1))
         weight = mx_decode(
@@ -123,4 +129,6 @@ def grouped_wo(x, wa, sa, wb, sb, *, widths=None):
             end = first + width
             total += panel_dot(hidden[:, first:end], weight[:, first:end])
             first = end
+    if state is not None:
+        state["fp32_total"] = total.copy()
     return bf16(total), np.stack(mids)

@@ -35,7 +35,7 @@ def make_inputs(case):
     )
 
 
-def reference(inputs):
+def reference(inputs, *, state=None):
     x = mx_decode(inputs["codes"], inputs["scales"]).reshape(8, 8, 4096)
-    value, _ = grouped_wo(x, inputs["wa"], inputs["sa"], inputs["wb"], inputs["sb"], widths=(128,) * 8)
+    value, _ = grouped_wo(x, inputs["wa"], inputs["sa"], inputs["wb"], inputs["sb"], widths=(128,) * 8, state=state)
     return dict(attention_out=value.reshape(8, 80, 64).transpose(1, 0, 2))

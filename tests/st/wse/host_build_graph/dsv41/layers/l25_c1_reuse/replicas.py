@@ -19,8 +19,10 @@ from .front_pipeline import CL, FA, QL
 
 
 def verify_replicas(s):
-    if len(s.ledger) != 65:
-        raise AssertionError("Replica acceptance requires the complete 65-invocation native graph")
+    from .program import EXPECTED_NATIVE_INVOCATIONS  # noqa: PLC0415 -- Avoid the program/replica module cycle.
+
+    if len(s.ledger) != EXPECTED_NATIVE_INVOCATIONS:
+        raise AssertionError(f"Replica acceptance requires the complete {EXPECTED_NATIVE_INVOCATIONS}-invocation graph")
     modules = tail._components()
     wo = modules["wo_projection"]
     hf = modules["hc_ffn"]

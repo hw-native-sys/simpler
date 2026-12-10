@@ -245,3 +245,27 @@ def download(worker, binding):
     finally:
         worker.release_buffer(buffer)
     return {"attention_out": (result.astype("<u4") << 16).view("<f4")}
+
+
+def download_contract(worker, binding):
+    """Read all retained quantization fields and complete replicas without device writes."""
+    import numpy as np
+
+    result = {}
+    for name, field, dtype, shape in (
+        ("codes", "Q", "u1", (8, 128)),
+        ("scales", "S", "u1", (8, 4)),
+        ("partial_bits", "Partial", "<u4", (8, 5120)),
+        ("complete_bits", "Complete", "<u2", (8, 5120)),
+    ):
+        values = np.empty((64, *shape), dtype=dtype)
+        nbytes = values[0].nbytes
+        buffer = worker.create_buffer(nbytes)
+        try:
+            for rank in range(64):
+                worker.copy_from(buffer, binding["arenas"][rank] + LAYOUT[field])
+                values[rank] = np.frombuffer(buffer.shm.buf, dtype=dtype).reshape(shape)
+        finally:
+            worker.release_buffer(buffer)
+        result[name] = values
+    return result

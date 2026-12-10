@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from tests.st.wse.host_build_graph.dsv41.operators.window_cache import program as cache
+from tests.st.wse.host_build_graph.dsv41.operators.wo_projection import program as wo
 
 from . import attention_pipeline as attention
 from . import front_pipeline as front
@@ -24,6 +25,11 @@ from .build_front import build as build_front
 from .fixtures import prepare
 from .replicas import verify_replicas
 from .session import Session
+
+# The existing non-WO graph contributes 58 real invocations. WO contributes
+# its actual public phase schedule, currently 1 + 1 + 2 + 1, rather than seven.
+# This count update does not establish acceptance of the modified full layer.
+EXPECTED_NATIVE_INVOCATIONS = 58 + sum(len(wo.phases(stage)) for stage in range(len(wo.STAGES)))
 
 
 def compare(actual, expected):
@@ -94,7 +100,7 @@ def run(work):
             "pass": all(v["pass"] for v in metrics.values()),
             "predecessors": inputs.incoming["provenance"],
         }
-        assert result["stages"] == 65
+        assert result["stages"] == EXPECTED_NATIVE_INVOCATIONS
         assert result["pass"], "Original layer golden mismatch"
         result["replicas"] = verify_replicas(session)
         (work / "results.json").write_text(json.dumps(result, indent=2))
