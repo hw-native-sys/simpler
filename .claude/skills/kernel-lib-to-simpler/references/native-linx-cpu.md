@@ -32,9 +32,24 @@ limits and distinct accumulator/destination requirements. Keep private Tile
 liveness bounded across loops and helper calls.
 
 Ordinary Tensors still bind each Core's actual SRAM slice. A global view does
-not transfer data. Keep WSE `BlockGroup`, native system groups and explicit DMA
-for inter-PE/inter-Core exchange. This backend does not support LINX SharedTile
-or Core4 collectives as a substitute for those WSE protocols.
+not transfer data or imply a shared-GM allocation. The selected wsesim can issue
+direct PTO loads/stores to admitted SRAM of another Core on the same Device;
+the memory_access ST scene demonstrates both directions. Use WSE Group/BlockGroup
+readiness and reuse boundaries. DMA is an option when local staging is needed,
+not a mandatory GM round trip for same-Device communication. Other Devices'
+SRAM is not mapped by this backend.
+
+Inspect the actual launch adapter before retaining a Core4 instruction. At the
+recorded pin, `GMOV` is available in the CPU headers but exchanging with another
+PE requires `linx_cpu::runCore` and its shared Core context. The selected WSE
+`linx_kernel_entry.h` binds PE identity only, so compilation alone does not prove
+a peer GMOV can execute. Do not launch nested CPU threads, replace the WSE
+launcher, or change thread identity inside an operator. If the source collective
+must be lowered to supported PTO storage operations and native PE synchronization,
+preserve the real producer PE's bit patterns and all rendezvous/reuse boundaries,
+and itemize the extra instructions/storage in the source-change report. Never
+replace a peer operand with the invoking PE's value or treat a self-copy as a
+successful Core4 exchange. Recheck assembly/type APIs at the selected pin too.
 
 ## Arithmetic and capture seams
 
@@ -48,7 +63,7 @@ bypass a compile failure. Keep original dimensions and logical replicas.
 At pin `b226bae3`, `operations.hpp::matrix` seeds an accumulating instruction
 from its previous accumulator, then performs an FP32 FMA for each K element.
 Do not infer the original platform's rounding from the `_ACC` spelling.
-The locally available source-platform lock selects `SuperScalarModel`
+The recorded source-platform example selects `SuperScalarModel`
 `34c110137a5c039f0283118749450e7966556118`, which
 implements MX accumulation as `MatrixMul` from zero, followed by `MatrixAdd`
 of the explicit previous Tile. Its original `golden/projection.py::panel_dot`

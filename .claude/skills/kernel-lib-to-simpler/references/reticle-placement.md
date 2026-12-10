@@ -16,15 +16,15 @@ Check the chosen Core pool has capacity and its live allocations do not overlap 
 
 Do not apply this formula first and then rewrite every collective into shared-GM phases to compensate for splitting its members. Prefer a source-axis mapping that preserves the original helper and entry structure when the mathematical, replica and resource contracts permit it. If no such mapping exists, describe the necessary communication changes explicitly; balance alone does not establish a faithful migration.
 
-For WO's 64 compute/allreduce owners and 80 gather owners, `device_ids=[0,1,2,3]`, `core_pool_start=0` gives the following physical occupancy. This is a balance example, not a valid local-collective decomposition by itself: preserve the original full reductions and replicas through a justified partition or explicit inter-Device phases.
+For 64 compute participants and 80 output participants, `device_ids=[0,1,2,3]`, `core_pool_start=0` gives the following example occupancy. Derive the actual roles from the selected source: output participation may mean directed reduction rather than a separate gather. This map alone does not establish local collective feasibility or authorize a different reduction/copy contract.
 
 | Stage | Local Cores | Participants per reticle |
 | ----- | ----------- | ------------------------ |
-| project_wo_a / project_wo_b / reduce_wo | 0–15 | 16 |
-| gather_segments | 0–19 | 20 |
+| Computation | 0–15 | 16 |
+| Output production | 0–19 | 20 |
 | Idle after accounting for both roles | 20–29 | 10 |
 
-Core 0–15 execute computation and later gather; Core 16–19 execute only gather. There are 80 used Cores overall, not 120. A mapping `device=owner//30, core=owner%30` instead gives compute counts 30/30/4/0 and gather counts 30/30/20/0; that unnecessary concentration does not meet the balanced four-reticle standalone target.
+Core 0–15 execute computation and output production; Core 16–19 execute only output production. There are 80 used Cores overall, not 120. A mapping `device=owner//30, core=owner%30` instead gives compute counts 30/30/4/0 and output counts 30/30/20/0; that unnecessary concentration does not meet the balanced four-reticle standalone target.
 
 Update tensor allocations, weight/input slices, orchestration placement, physical group members, Host bindings and output downloads together. Keep group membership ordered by **logical rank**, not sorted by physical endpoint. A changed physical location must not change arithmetic order, BF16 rounding points, original barriers or required replicas. Describing a different map in a report does not implement it.
 
