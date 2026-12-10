@@ -308,6 +308,7 @@ from .startup_artifacts import StartupArtifactSpec
 from .startup_preparation import NodeStartupHook, normalize_startup_artifacts, normalize_startup_hooks
 from .task_interface import (
     MAILBOX_ARGS_CAPACITY,
+    MAILBOX_ERROR_DEFERRED,
     MAILBOX_ERROR_MSG_SIZE,
     MAILBOX_FRAME_SIZE,
     MAILBOX_OFF_ERROR_MSG,
@@ -330,6 +331,7 @@ from .task_interface import (
     CommBufferSpec,
     CommDomainHandle,
     CommMarkerCleanupError,
+    CommTeardownDeferred,
     DeviceMemoryInfo,
     ExecutionContextRefused,
     GlobalCommDomainHandle,
@@ -1503,6 +1505,34 @@ def _raise_first(step, items) -> None:
                 first_error = exc
     if first_error is not None:
         raise first_error
+
+
+def _raise_cleanup_first(step, items) -> None:
+    """Apply ``step`` to every item; terminal cleanup failures outrank clean deferrals."""
+    first_terminal: BaseException | None = None
+    first_deferred_interrupt: BaseException | None = None
+    first_deferred: CommTeardownDeferred | None = None
+    for item in items:
+        try:
+            step(item)
+        except CommTeardownDeferred as exc:
+            if first_deferred is None:
+                first_deferred = exc
+        except _DeferredReleaseInterrupted as exc:
+            if first_deferred_interrupt is None:
+                first_deferred_interrupt = exc
+        except BaseException as exc:  # noqa: BLE001
+            if _is_deferred_join_interrupt(exc):
+                if first_deferred_interrupt is None:
+                    first_deferred_interrupt = exc
+            elif first_terminal is None:
+                first_terminal = exc
+    if first_terminal is not None:
+        raise first_terminal
+    if first_deferred_interrupt is not None:
+        raise first_deferred_interrupt
+    if first_deferred is not None:
+        raise first_deferred
 
 
 @dataclass
@@ -4047,6 +4077,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
         except CommMarkerCleanupError as e:
             code = _CTRL_ERR_MARKER_CLEANUP_FAILED
             msg = _format_exc(f"chip_process dev={device_id} ctrl={int(sub_cmd)}", e)
+        except CommTeardownDeferred as e:
+            code = MAILBOX_ERROR_DEFERRED
+            msg = _format_exc(f"chip_process dev={device_id} ctrl={int(sub_cmd)}", e)
         except Exception as e:  # noqa: BLE001
             code = 1
             if sub_cmd in (_CTRL_REGISTER, _CTRL_UNREGISTER):
@@ -4106,6 +4139,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         msg = (msg + "; " if msg else "") + _format_exc(
                             f"chip_process dev={device_id} stop chip run lane admission", stop_error
                         )
+                    if code == MAILBOX_ERROR_DEFERRED:
+                        code = 1
+                        msg = msg or f"chip_process dev={device_id} ctrl={int(sub_cmd)}: shutdown requested"
                     _mailbox_store_i32(_buffer_field_addr(buf, _OFF_SHUTDOWN), _SHUTDOWN_REQUESTED)
         return code, msg
 
@@ -5392,6 +5428,10 @@ class CleanupJournal:
             return
         self.add(kind, identity, cleanup_fn)
 
+    def discard(self, kind: str, identity: str) -> None:
+        key = (kind, identity)
+        self._entries = [entry for entry in self._entries if (entry[0], entry[1]) != key]
+
     def extend(self, entries):
         self._entries.extend(entries)
 
@@ -5406,27 +5446,45 @@ class CleanupJournal:
     def errors(self):
         return list(self._errors)
 
-    def drive(self, only: set[tuple[str, str]] | None = None):
+    def drive(self, only: set[tuple[str, str]] | None = None) -> BaseException | None:
         errors = []
-        remaining = []
-        for kind, identity, cleanup_fn in self._entries:
+        terminal_errors = []
+        deferred_interrupts = []
+        deferred_errors = []
+        succeeded = []
+        for entry in list(self._entries):
+            kind, identity, cleanup_fn = entry
             if only is not None and (kind, identity) not in only:
-                remaining.append((kind, identity, cleanup_fn))
                 continue
             try:
                 cleanup_fn()
+            except CommTeardownDeferred as exc:
+                errors.append(exc)
+                deferred_errors.append(exc)
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
-                remaining.append((kind, identity, cleanup_fn))
-        self._entries = remaining
+                if _is_deferred_join_interrupt(exc):
+                    deferred_interrupts.append(exc)
+                else:
+                    terminal_errors.append(exc)
+            else:
+                succeeded.append(entry)
+        if succeeded:
+            self._entries = [entry for entry in self._entries if not any(entry is done for done in succeeded)]
         if errors:
             self._errors.extend(errors)
-        return errors[0] if errors else None
+        if terminal_errors:
+            return terminal_errors[0]
+        if deferred_interrupts:
+            return deferred_interrupts[0]
+        if deferred_errors:
+            return deferred_errors[0]
+        return None
 
     def has_kind(self, kind: str) -> bool:
         return any(entry_kind == kind for entry_kind, _identity, _cleanup in self._entries)
 
-    def drive_kinds(self, kinds: set[str]):
+    def drive_kinds(self, kinds: set[str]) -> BaseException | None:
         """Drive every retained entry whose resource kind is in ``kinds``."""
         return self.drive({(kind, identity) for kind, identity, _cleanup in self._entries if kind in kinds})
 
@@ -5472,7 +5530,12 @@ class _CloseAttempt:
         return False if outcome is None else outcome.incomplete
 
     def publish(
-        self, error: BaseException | None, incomplete: bool, *, cleanup_complete: bool = False
+        self,
+        error: BaseException | None,
+        incomplete: bool,
+        *,
+        cleanup_complete: bool = False,
+        fallback_error: BaseException | None = None,
     ) -> _CloseOutcome:
         """Install the attempt's only outcome despite pre-commit interruptions."""
         effective_error = error
@@ -5484,7 +5547,11 @@ class _CloseAttempt:
                     committed = self._outcome
                     if committed is not None:
                         return committed
-                    candidate = _CloseOutcome(effective_error, effective_incomplete, effective_cleanup_complete)
+                    candidate = _CloseOutcome(
+                        effective_error if effective_error is not None else fallback_error,
+                        effective_incomplete,
+                        effective_cleanup_complete,
+                    )
                     self._outcome = candidate
                     return candidate
                 except BaseException as exc:  # noqa: BLE001, PERF203
@@ -5502,7 +5569,7 @@ class _CloseAttempt:
                 raise
             if effective_error is None:
                 effective_error = exc
-            return self.publish(effective_error, True)
+            return self.publish(effective_error, True, fallback_error=fallback_error)
 
 
 class _StartupCancelled(BaseException):
@@ -5521,6 +5588,20 @@ class _DomainAdmissionStopped(RuntimeError):
 
 class _DomainReleaseMarkerCleanupError(RuntimeError):
     """Every rank confirmed physical window reclamation, but marker cleanup failed."""
+
+
+class _DeferredReleaseInterrupted(BaseException):
+    """Confirmed collective deferral whose joiner received a KeyboardInterrupt."""
+
+    def __init__(self, interrupt: KeyboardInterrupt, deferred: CommTeardownDeferred) -> None:
+        super().__init__(str(interrupt))
+        self.interrupt = interrupt
+        self.deferred = deferred
+
+
+def _is_deferred_join_interrupt(exc: BaseException) -> bool:
+    """Return whether ``exc`` is an interrupted join with a confirmed deferral."""
+    return isinstance(exc, KeyboardInterrupt) and isinstance(exc.__cause__, CommTeardownDeferred)
 
 
 class InitCancelled(RuntimeError):
@@ -5551,6 +5632,7 @@ class _RunResources:
     ccu_bindings: dict[tuple[int, bytes], bytes] = field(default_factory=dict)
     pending_release_domains: list[CommDomainHandle] = field(default_factory=list)
     retained_domain_uses: dict[int, CommDomainHandle] = field(default_factory=dict)
+    sweep_attempted_domain_ids: set[int] = field(default_factory=set)
     domains_fenced: bool = False
     live_global_domains: dict[str, GlobalCommDomainHandle] = field(default_factory=dict)
     pending_release_global_domains: list[GlobalCommDomainHandle] = field(default_factory=list)
@@ -5608,6 +5690,8 @@ class _RunFinalizationCursor:
     steps: tuple[tuple[str, Any], ...]
     next_step: int = 0
     cleanup_error: BaseException | None = None
+    deferred_error: CommTeardownDeferred | None = None
+    deferred_interrupt: KeyboardInterrupt | None = None
     boundary_error: BaseException | None = None
     incomplete: bool = False
 
@@ -5616,6 +5700,10 @@ class _RunFinalizationCursor:
         return self.next_step == len(self.steps)
 
     def _remember_cleanup_error(self, exc: BaseException) -> None:
+        if isinstance(exc, CommTeardownDeferred):
+            if self.deferred_error is None:
+                self.deferred_error = exc
+            return
         if self.cleanup_error is None:
             self.cleanup_error = exc
 
@@ -5628,6 +5716,11 @@ class _RunFinalizationCursor:
         name, operation = self.steps[index]
         try:
             operation()
+        except _DeferredReleaseInterrupted as exc:
+            self._remember_cleanup_error(exc.deferred)
+            if self.deferred_interrupt is None:
+                exc.interrupt.__cause__ = exc.deferred
+                self.deferred_interrupt = exc.interrupt
         except Exception as exc:  # noqa: BLE001
             self._remember_cleanup_error(exc)
         self.next_step = index + 1
@@ -6735,6 +6828,7 @@ class Worker:
         # keep ``Worker.init()`` cheap — it only forks chip children and
         # starts the C++ scheduler; no comm work happens there.
         self._comm_domain_error: BaseException | None = None
+        self._close_sweep_terminal_error: BaseException | None = None
         self._comm_domain_alloc_errors: dict[int, BaseException] = {}
         self._comm_base_ready: bool = False
         self._comm_generation: CommGeneration | None = None
@@ -11813,7 +11907,6 @@ class Worker:
         if config.memory_source == AddressSpace.HOST:
             if self.level != 3 or self._config.get("platform") not in ("a2a3", "a5"):
                 raise ValueError("Host-source domains require onboard L3 A2/A3 or A5")
-            runtime = self._config.get("runtime")
             if self._config.get("platform") == "a2a3":
                 if runtime != "tensormap_and_ringbuffer":
                     raise ValueError("A2/A3 Host-source domains require tensormap_and_ringbuffer")
@@ -11823,11 +11916,9 @@ class Worker:
                     raise ValueError("A2/A3 Host-domain SDMA requires Worker(enable_sdma=True)")
                 return config
             if runtime not in ("tensormap_and_ringbuffer", "host_build_graph"):
-                raise ValueError("A5 Host-source MTE requires tensormap_and_ringbuffer or host_build_graph")
+                raise ValueError("A5 Host-source domains require tensormap_and_ringbuffer or host_build_graph")
             if any(engine != "urma" for engine in config.workspace_engines):
                 raise ValueError("Host-source domains support only the URMA workspace")
-            if config.workspace_engines and runtime != "tensormap_and_ringbuffer":
-                raise ValueError("Host-source URMA requires the A5 tensormap_and_ringbuffer runtime")
         if config.workspace_engines:
             if self.level != 3:
                 raise ValueError("workspace_engines selection is supported only on L3 domains")
@@ -11846,8 +11937,10 @@ class Worker:
                 if platform == "a5" and (rdma.qp_num != 1 or rdma.base_port is not None or rdma.roce_ips):
                     raise ValueError("non-default RdmaConfig is supported only by A3 IN_DIE domains")
             if "urma" in config.workspace_engines:
-                if self._config.get("runtime") != "tensormap_and_ringbuffer":
-                    raise ValueError("URMA domain workspaces require the A5 tensormap_and_ringbuffer runtime")
+                if runtime not in ("tensormap_and_ringbuffer", "host_build_graph"):
+                    raise ValueError(
+                        "URMA domain workspaces require the A5 tensormap_and_ringbuffer or host_build_graph runtime"
+                    )
                 if config.memory_source == AddressSpace.HOST and config.members != tuple(range(len(config.members))):
                     raise ValueError("Host-source URMA requires ranks in dense prefix order")
         return config
@@ -12015,20 +12108,33 @@ class Worker:
                     for table in (handle._resources.live_domains, handle._resources.live_global_domains)
                 )
             )
-        first_error = None
+        first_terminal: BaseException | None = None
+        first_deferred_interrupt: BaseException | None = None
+        first_deferred: CommTeardownDeferred | None = None
         for handle in handles:
             while True:
                 try:
                     handle.wait()
                     break
+                except CommTeardownDeferred as error:
+                    if first_deferred is None:
+                        first_deferred = error
+                    break
                 except BaseException as error:  # noqa: BLE001 -- drain every accepted use before unwinding
-                    if first_error is None:
-                        first_error = error
+                    if _is_deferred_join_interrupt(error):
+                        if first_deferred_interrupt is None:
+                            first_deferred_interrupt = error
+                    elif first_terminal is None:
+                        first_terminal = error
                     with self._hierarchical_start_cv:
                         if isinstance(error, Exception) or handle not in self._accepted_run_handles:
                             break
-        if first_error is not None:
-            raise first_error
+        if first_terminal is not None:
+            raise first_terminal
+        if first_deferred_interrupt is not None:
+            raise first_deferred_interrupt
+        if first_deferred is not None:
+            raise first_deferred
 
     @contextlib.contextmanager
     def _domain_request_scope(self, handle: CommDomainHandle):
@@ -12045,17 +12151,28 @@ class Worker:
                     raise RuntimeError("nested domain requests are not supported")
                 handle._request_required = True
                 handle._request_owner = threading.get_ident()
+            request_failed = False
             try:
                 self._drain_domain_request_runs(handle)
                 handle._require_ready()
                 yield handle
+            except BaseException:
+                request_failed = True
+                raise
             finally:
                 try:
                     self._drain_domain_request_runs(handle)
+                except CommTeardownDeferred:
+                    if not request_failed:
+                        raise
                 except BaseException as error:
-                    with handle._request_lock:
-                        handle._request_error = error
-                    raise
+                    if _is_deferred_join_interrupt(error):
+                        if not request_failed:
+                            raise
+                    else:
+                        with handle._request_lock:
+                            handle._request_error = error
+                        raise
                 finally:
                     with handle._request_lock:
                         handle._request_owner = None
@@ -12646,7 +12763,7 @@ class Worker:
         seal_host_mappings(handle._host_mappings)
         self._drop_domain_allocs(handle.allocation_id)
         with resources.domain_lock:
-            if not resources.retired:
+            if not resources.retired and not handle._release_deferred:
                 # Publish the fence-owned claim before retiring either live
                 # registry. If append is interrupted, those registries still
                 # make the allocation reachable by the end-of-run/close sweep.
@@ -12663,7 +12780,17 @@ class Worker:
         # An earlier consumer can still own the storage after this run retires.
         # Its retained-use record keeps the handle reachable after name removal.
         try:
-            self._free_domain_after_fence(handle)
+            if self._free_domain_after_fence(handle):
+                self._discard_deferred_domain_release(handle)
+        except CommTeardownDeferred:
+            self._defer_retryable_domain_release(handle)
+            raise
+        except _DeferredReleaseInterrupted as interrupted:
+            attempt = handle._active_release_attempt  # noqa: SLF001 -- owned by the public release caller
+            if attempt is not None and attempt.owner_thread_id == threading.get_ident():
+                attempt.join_interrupt = interrupted.interrupt
+                raise interrupted.deferred
+            raise interrupted.interrupt from interrupted.deferred
         except BaseException:
             self._defer_domain_retirement(handle)
             raise
@@ -12688,10 +12815,23 @@ class Worker:
             resources.live_global_domains.clear()
             resources.live_domains.clear()
 
+        straggler_ids = {id(handle) for handle in stragglers}
+
         def retire_use(handle: CommDomainHandle) -> None:
             try:
-                if handle.released:
+                if (
+                    handle.released
+                    and id(handle) not in straggler_ids
+                    and id(handle) not in resources.sweep_attempted_domain_ids
+                ):
                     self._free_domain_after_fence(handle)
+            except CommTeardownDeferred:
+                resources.sweep_attempted_domain_ids.add(id(handle))
+                self._defer_retryable_domain_release(handle)
+                raise
+            except _DeferredReleaseInterrupted:
+                resources.sweep_attempted_domain_ids.add(id(handle))
+                raise
             except BaseException:
                 self._defer_domain_retirement(handle)
                 raise
@@ -12700,12 +12840,12 @@ class Worker:
                     handle._run_uses.pop(id(resources), None)
                 resources.retained_domain_uses.pop(handle.allocation_id, None)
 
-        _raise_first(
+        _raise_cleanup_first(
             lambda drain: drain(),
             (
                 lambda: self._drain_pending_domain_snapshot(resources, stragglers),
                 lambda: self._drain_pending_global_domain_snapshot(resources, global_stragglers),
-                lambda: _raise_first(retire_use, list(resources.retained_domain_uses.values())),
+                lambda: _raise_cleanup_first(retire_use, list(resources.retained_domain_uses.values())),
             ),
         )
 
@@ -12726,6 +12866,15 @@ class Worker:
             except _DomainReleaseMarkerCleanupError:
                 _remove_pending(handle)
                 raise
+            except CommTeardownDeferred:
+                resources.sweep_attempted_domain_ids.add(id(handle))
+                self._defer_retryable_domain_release(handle)
+                _remove_pending(handle)
+                raise
+            except _DeferredReleaseInterrupted:
+                resources.sweep_attempted_domain_ids.add(id(handle))
+                _remove_pending(handle)
+                raise
             except BaseException:
                 self._defer_domain_retirement(handle)
                 raise
@@ -12734,7 +12883,7 @@ class Worker:
             # after it is safe because the allocation is already gone.
             _remove_pending(handle)
 
-        _raise_first(_release, pending)
+        _raise_cleanup_first(_release, pending)
 
     def _drain_pending_global_domain_snapshot(
         self,
@@ -12745,7 +12894,25 @@ class Worker:
 
         def _release(handle: GlobalCommDomainHandle) -> None:
             try:
-                self._free_global_domain_after_fence(handle)
+                if self._free_global_domain_after_fence(handle) is False:
+                    return
+            except CommTeardownDeferred:
+                resources.sweep_attempted_domain_ids.add(id(handle))
+                self._defer_retryable_domain_release(handle)
+                with resources.domain_lock:
+                    for index, candidate in enumerate(resources.pending_release_global_domains):
+                        if candidate is handle:
+                            del resources.pending_release_global_domains[index]
+                            break
+                raise
+            except _DeferredReleaseInterrupted:
+                resources.sweep_attempted_domain_ids.add(id(handle))
+                with resources.domain_lock:
+                    for index, candidate in enumerate(resources.pending_release_global_domains):
+                        if candidate is handle:
+                            del resources.pending_release_global_domains[index]
+                            break
+                raise
             except BaseException:
                 self._defer_domain_retirement(handle)
                 raise
@@ -12755,7 +12922,7 @@ class Worker:
                         del resources.pending_release_global_domains[index]
                         break
 
-        _raise_first(_release, pending)
+        _raise_cleanup_first(_release, pending)
 
     @staticmethod
     def _domain_free_reclaimed(results: dict[int, BaseException | None], key: int) -> bool:
@@ -12768,11 +12935,13 @@ class Worker:
 
         def retire() -> None:
             if self._domain_free_reclaimed(results, allocation_id):
-                handle._freed = True
+                handle._mark_freed()  # noqa: SLF001 -- runtime owns this transition
             if not handle.freed:
                 raise RuntimeError(f"domain {handle.name!r}: window reclamation is unconfirmed")
 
         with self._hierarchical_start_cv:
+            handle._mark_release_terminal()  # noqa: SLF001 -- runtime owns this transition
+            self._cleanup_journal.discard("domain-deferred", f"{local}:{allocation_id}")
             self._cleanup_journal.add_once("domain-retirement", f"{local}:{allocation_id}", retire)
             if self._ordered_cleanup_error is None and not self._domain_free_reclaimed(results, allocation_id):
                 self._ordered_cleanup_error = RuntimeError(
@@ -12810,8 +12979,45 @@ class Worker:
         # locks, so it cannot run while holding the per-domain use lock.
         return self._free_domain_without_active_uses(handle)
 
+    def _discard_deferred_domain_release(self, handle: CommDomainHandle) -> None:
+        local = not handle._global  # noqa: SLF001 -- runtime owns domain identity
+        key = handle.allocation_id if local else handle.domain_id
+        with self._hierarchical_start_cv:
+            self._cleanup_journal.discard("domain-deferred", f"{local}:{key}")
+
+    def _defer_retryable_domain_release(self, handle: CommDomainHandle) -> None:
+        handle._mark_release_deferred()  # noqa: SLF001 -- runtime owns the release state
+        local = not handle._global  # noqa: SLF001 -- runtime owns domain identity
+        allocation_id = handle.allocation_id if local else handle.domain_id
+
+        def retry() -> None:
+            if handle.freed:
+                self._discard_deferred_domain_release(handle)
+                return
+            table = self._live_domains if local else self._live_global_domains
+            try:
+                freed = self._free_domain_after_fence(handle) if local else self._free_global_domain_after_fence(handle)
+            except CommTeardownDeferred:
+                raise
+            except _DeferredReleaseInterrupted as interrupted:
+                raise interrupted.interrupt from interrupted.deferred
+            except BaseException:
+                if table.get(handle.name) is handle:
+                    table.pop(handle.name)
+                raise
+            if freed or handle.freed:
+                self._discard_deferred_domain_release(handle)
+                if table.get(handle.name) is handle:
+                    table.pop(handle.name)
+                return
+            raise CommTeardownDeferred(f"domain {handle.name!r}: active uses have not retired")
+
+        with self._hierarchical_start_cv:
+            self._cleanup_journal.add_once("domain-deferred", f"{local}:{allocation_id}", retry)
+
     def _free_domain_without_active_uses(self, handle: CommDomainHandle) -> bool:
         if handle.freed:
+            self._discard_deferred_domain_release(handle)
             return True
         try:
             local = not handle._global
@@ -12822,12 +13028,18 @@ class Worker:
             release = self._release_domain_now if local else self._release_global_domain_now
             release(handle)
         except _DomainReleaseMarkerCleanupError:
-            handle._freed = True  # noqa: SLF001 -- runtime owns this transition
+            handle._mark_freed()  # noqa: SLF001 -- confirmed physical reclamation
+            self._discard_deferred_domain_release(handle)
+            raise
+        except CommTeardownDeferred:
+            raise
+        except _DeferredReleaseInterrupted:
             raise
         except BaseException:
             self._defer_domain_retirement(handle)
             raise
-        handle._freed = True  # noqa: SLF001 -- runtime owns this transition
+        handle._mark_freed()  # noqa: SLF001 -- runtime owns this transition
+        self._discard_deferred_domain_release(handle)
         return True
 
     def _execute_pending_domain_releases(self, resources: _RunResources) -> None:
@@ -12884,6 +13096,9 @@ class Worker:
                 self._domain_free_results[handle.allocation_id] = unpublished_outcome
                 try:
                     self._release_domain_claimed(handle)
+                except CommTeardownDeferred:
+                    self._domain_free_results.pop(handle.allocation_id, None)
+                    raise
                 except BaseException as exc:
                     self._domain_free_results[handle.allocation_id] = exc
                     raise
@@ -12892,12 +13107,18 @@ class Worker:
             # caller's async-exception boundary while contenders remain behind
             # _domain_free_mu. A KeyboardInterrupt after helper completion can
             # propagate, but a retry already observes the committed outcome.
-            _run_isolated_call(
-                result,
-                release_claim,
-                name_prefix="simpler-domain-free-",
-                after_success=lambda: self._domain_free_results.__setitem__(handle.allocation_id, None),
-            )
+            try:
+                _run_isolated_call(
+                    result,
+                    release_claim,
+                    name_prefix="simpler-domain-free-",
+                    after_success=lambda: self._domain_free_results.__setitem__(handle.allocation_id, None),
+                )
+            except KeyboardInterrupt as interrupt:
+                if not isinstance(result.error, CommTeardownDeferred):
+                    raise
+                self._defer_retryable_domain_release(handle)
+                raise _DeferredReleaseInterrupted(interrupt, result.error) from result.error
             if result.error is not None:
                 raise result.error
             if not result.completed:
@@ -13014,14 +13235,32 @@ class Worker:
             try:
                 _start_and_join_threads(workers, dispatch, name_prefix=f"{op}_domain_chip_")
                 if errors:
-                    first = next(iter(errors.items()))
+                    ordered = sorted(errors.items())
+                    if (
+                        op == "release"
+                        and len(errors) == len(workers)
+                        and all(isinstance(err, CommTeardownDeferred) for err in errors.values())
+                    ):
+                        first_err = ordered[0][1]
+                        raise CommTeardownDeferred(
+                            f"{op}_domain(allocation_id={allocation_id}) deferred across "
+                            f"{len(errors)}/{len(workers)} chips: {first_err}"
+                        ) from first_err
+                    terminal_errors = [
+                        (chip_idx, err) for chip_idx, err in ordered if not isinstance(err, CommTeardownDeferred)
+                    ]
+                    primary_chip, primary_err = terminal_errors[0] if terminal_errors else ordered[0]
+                    details = "; ".join(f"chip={chip_idx}: {err}" for chip_idx, err in ordered)
                     message = (
                         f"{op}_domain(allocation_id={allocation_id}) failed on "
-                        f"{len(errors)}/{len(workers)} chips; first error chip={first[0]}: {first[1]}"
+                        f"{len(errors)}/{len(workers)} chips; primary error chip={primary_chip}: {primary_err} "
+                        f"[{details}]"
                     )
                     if op == "release" and workers and all(_release_confirmed(chip_idx) for chip_idx in workers):
-                        raise _DomainReleaseMarkerCleanupError(message)
-                    raise RuntimeError(message)
+                        raise _DomainReleaseMarkerCleanupError(message) from primary_err
+                    raise RuntimeError(message) from primary_err
+            except CommTeardownDeferred:
+                raise
             except BaseException as error:
                 # Publish the result before the next collective can pass admission.
                 with self._alloc_id_lock:
@@ -14022,7 +14261,7 @@ class Worker:
             return
         self._drop_domain_allocs(self._domain_provenance_key(handle))
         with resources.domain_lock:
-            if not resources.retired:
+            if not resources.retired and not handle._release_deferred:
                 resources.requires_ordered_cleanup = True
                 resources.pending_release_global_domains.append(handle)
                 if resources.live_global_domains.get(handle.name) is handle:
@@ -14031,13 +14270,28 @@ class Worker:
                     self._live_global_domains.pop(handle.name)
                 return
         try:
-            self._free_global_domain_after_fence(handle)
+            if self._free_global_domain_after_fence(handle):
+                self._discard_deferred_domain_release(handle)
+        except CommTeardownDeferred:
+            self._defer_retryable_domain_release(handle)
+            raise
+        except _DeferredReleaseInterrupted as interrupted:
+            attempt = handle._active_release_attempt  # noqa: SLF001 -- owned by the public release caller
+            if attempt is not None and attempt.owner_thread_id == threading.get_ident():
+                attempt.join_interrupt = interrupted.interrupt
+                raise interrupted.deferred
+            raise interrupted.interrupt from interrupted.deferred
         except BaseException:
             self._defer_domain_retirement(handle)
             raise
+        with resources.domain_lock:
+            if resources.live_global_domains.get(handle.name) is handle:
+                resources.live_global_domains.pop(handle.name)
+            if self._live_global_domains.get(handle.name) is handle:
+                self._live_global_domains.pop(handle.name)
 
-    def _free_global_domain_after_fence(self, handle: GlobalCommDomainHandle) -> None:
-        self._free_domain_after_fence(handle)
+    def _free_global_domain_after_fence(self, handle: GlobalCommDomainHandle) -> bool:
+        return self._free_domain_after_fence(handle)
 
     def _release_global_domain_now(self, handle: GlobalCommDomainHandle) -> None:
         with self._global_domain_free_mu:
@@ -14054,16 +14308,25 @@ class Worker:
                 )
                 try:
                     self._release_global_domain_claimed(handle)
+                except CommTeardownDeferred:
+                    self._global_domain_free_results.pop(handle.domain_id, None)
+                    raise
                 except BaseException as exc:
                     self._global_domain_free_results[handle.domain_id] = exc
                     raise
 
-            _run_isolated_call(
-                result,
-                release_claim,
-                name_prefix="simpler-global-domain-free-",
-                after_success=lambda: self._global_domain_free_results.__setitem__(handle.domain_id, None),
-            )
+            try:
+                _run_isolated_call(
+                    result,
+                    release_claim,
+                    name_prefix="simpler-global-domain-free-",
+                    after_success=lambda: self._global_domain_free_results.__setitem__(handle.domain_id, None),
+                )
+            except KeyboardInterrupt as interrupt:
+                if not isinstance(result.error, CommTeardownDeferred):
+                    raise
+                self._defer_retryable_domain_release(handle)
+                raise _DeferredReleaseInterrupted(interrupt, result.error) from result.error
             if result.error is not None:
                 raise result.error
             if not result.completed:
@@ -14114,20 +14377,47 @@ class Worker:
     ) -> None:
         live_domains = self._live_global_domains if resources is None else resources.live_global_domains
 
+        first_terminal_error: BaseException | None = None
+
         def _release(handle: GlobalCommDomainHandle) -> None:
+            nonlocal first_terminal_error
             if handle.retain_after_run and not handle.released and not include_retained:
                 return
-            handle._released = True  # noqa: SLF001 -- runtime owns this transition
+            if not handle.released:
+                handle._released = True  # noqa: SLF001 -- runtime owns this transition
             try:
                 self._free_global_domain_after_fence(handle)
-            except BaseException:
+            except CommTeardownDeferred:
+                if resources is not None:
+                    resources.sweep_attempted_domain_ids.add(id(handle))
+                self._defer_retryable_domain_release(handle)
+                raise
+            except _DeferredReleaseInterrupted as interrupted:
+                if resources is not None:
+                    resources.sweep_attempted_domain_ids.add(id(handle))
+                    raise
+                raise interrupted.interrupt from interrupted.deferred
+            except BaseException as exc:
                 self._defer_domain_retirement(handle)
                 if resources is not None:
                     raise
+                if first_terminal_error is None:
+                    first_terminal_error = exc
+                if self._close_sweep_terminal_error is None:
+                    self._close_sweep_terminal_error = exc
             if live_domains.get(handle.name) is handle:
                 live_domains.pop(handle.name)
 
-        _raise_first(_release, list(live_domains.values())[::-1])
+        try:
+            _raise_cleanup_first(_release, list(live_domains.values())[::-1])
+        except BaseException as exc:
+            if (
+                resources is None
+                and first_terminal_error is not None
+                and (isinstance(exc, CommTeardownDeferred) or _is_deferred_join_interrupt(exc))
+            ):
+                raise first_terminal_error from None
+            raise
 
     def _copy_borrowed_domain(self, handle, domain_rank, offset, nbytes, data=None) -> bytes:
         state = self._global_node_domain_for_ref(handle.ref)
@@ -14198,6 +14488,14 @@ class Worker:
         close continues through native teardown before reporting unconfirmed debt.
         """
         live_domains = self._live_domains if resources is None else resources.live_domains
+        first_terminal_error: BaseException | None = None
+
+        def _record_sweep_terminal_error(exc: BaseException) -> None:
+            nonlocal first_terminal_error
+            if first_terminal_error is None:
+                first_terminal_error = exc
+            if self._close_sweep_terminal_error is None:
+                self._close_sweep_terminal_error = exc
 
         def _release(handle: CommDomainHandle) -> None:
             if handle.retain_after_run and not handle.released and not include_retained:
@@ -14227,16 +14525,37 @@ class Worker:
                     f"{not handle._global}:{handle.allocation_id}",
                     _report_marker_error,
                 )
-            except BaseException:
+                _record_sweep_terminal_error(exc)
+            except CommTeardownDeferred:
+                if resources is not None:
+                    resources.sweep_attempted_domain_ids.add(id(handle))
+                self._defer_retryable_domain_release(handle)
+                raise
+            except _DeferredReleaseInterrupted as interrupted:
+                if resources is not None:
+                    resources.sweep_attempted_domain_ids.add(id(handle))
+                    raise
+                raise interrupted.interrupt from interrupted.deferred
+            except BaseException as exc:
                 self._defer_domain_retirement(handle)
                 if resources is not None:
                     raise
+                _record_sweep_terminal_error(exc)
             if self._live_domains.get(handle.name) is handle:
                 self._live_domains.pop(handle.name)
             if live_domains.get(handle.name) is handle:
                 live_domains.pop(handle.name)
 
-        _raise_first(_release, list(live_domains.values())[::-1])
+        try:
+            _raise_cleanup_first(_release, list(live_domains.values())[::-1])
+        except BaseException as exc:
+            if (
+                resources is None
+                and first_terminal_error is not None
+                and (isinstance(exc, CommTeardownDeferred) or _is_deferred_join_interrupt(exc))
+            ):
+                raise first_terminal_error from None
+            raise
 
     # ------------------------------------------------------------------
     # memory management — forward to C++ Orchestrator, which holds
@@ -17164,6 +17483,8 @@ class Worker:
                 cursor.incomplete = True
 
         cleanup_error = None if cursor is None else cursor.cleanup_error
+        deferred_error = None if cursor is None else cursor.deferred_error
+        deferred_interrupt = None if cursor is None else cursor.deferred_interrupt
         boundary_error = outer_error if cursor is None else cursor.boundary_error
         incomplete = cursor is None or cursor.incomplete or not cursor.exhausted
         abandonment_error: RuntimeError | None = None
@@ -17172,7 +17493,11 @@ class Worker:
                 "RunHandle finalization stopped at an ambiguous cleanup boundary; the run is retained until "
                 "whole-tree teardown and no further work is admitted"
             )
-            abandonment_error.__cause__ = boundary_error if boundary_error is not None else cleanup_error
+            abandonment_error.__cause__ = (
+                boundary_error
+                if boundary_error is not None
+                else (cleanup_error or deferred_interrupt or deferred_error)
+            )
 
         # Poison/cleanup publication precedes accepted-set removal under the
         # same lifecycle lock. A successor therefore sees either the accepted
@@ -17186,8 +17511,12 @@ class Worker:
                     result = cleanup_error
                 elif boundary_error is not None:
                     result = boundary_error
-                else:
+                elif abandonment_error is not None:
                     result = abandonment_error
+                elif deferred_interrupt is not None:
+                    result = deferred_interrupt
+                else:
+                    result = deferred_error
                 handle._cache_finalization_error(result)
                 with self._hierarchical_start_cv:
                     if incomplete:
@@ -17456,6 +17785,9 @@ class Worker:
         deferred_native_cleanup_error: RuntimeError | None = None
         attempt: _CloseAttempt | None = None
         result: BaseException | None = None
+        deferred_run_interrupt: BaseException | None = None
+        deferred_run_error: CommTeardownDeferred | None = None
+        deferred_teardown_exc: BaseException | None = None
         published: _CloseOutcome | None = None
         teardown_tree = False
         teardown_completed = False
@@ -17596,7 +17928,13 @@ class Worker:
                         else:
                             handle.wait(remaining)
                     except BaseException as exc:  # noqa: BLE001
-                        if result is None:
+                        if isinstance(exc, CommTeardownDeferred):
+                            if deferred_run_error is None:
+                                deferred_run_error = exc
+                        elif _is_deferred_join_interrupt(exc):
+                            if deferred_run_interrupt is None:
+                                deferred_run_interrupt = exc
+                        elif result is None:
                             result = exc
                         if (
                             isinstance(handle, PreparedSubmission)
@@ -17644,9 +17982,14 @@ class Worker:
             if teardown_tree:
                 self._teardown_ready_tree()
                 teardown_completed = True
+            if not teardown_completed and result is None and deferred_run_error is not None:
+                result = deferred_run_error
         except BaseException as exc:  # noqa: BLE001
             if result is None:
-                result = exc
+                if attempt is not None and (isinstance(exc, CommTeardownDeferred) or _is_deferred_join_interrupt(exc)):
+                    deferred_teardown_exc = exc
+                else:
+                    result = exc
         finally:
             if attempt is not None:
                 had_live = True  # conservative default if a read below is interrupted
@@ -17678,7 +18021,13 @@ class Worker:
                             result = retained_error
                     had_live = self._has_live_resources()
                     journal_pending = not self._cleanup_journal.empty
-                    if teardown_tree and result is None and had_live and not journal_pending:
+                    if (
+                        teardown_tree
+                        and result is None
+                        and deferred_teardown_exc is None
+                        and had_live
+                        and not journal_pending
+                    ):
                         result = RuntimeError(
                             "Worker.close(): teardown left resources un-reclaimed (leaked): "
                             f"{self._describe_live_resources()}"
@@ -17690,7 +18039,10 @@ class Worker:
                     # its refs are released after completion, outside the lock. A
                     # detach failure folds into `result` so every observer of this
                     # attempt sees the SAME outcome — never one success + one error.
-                    if not (result is not None and not self._teardown_attempted):
+                    has_pending_outcome = (
+                        result is not None or deferred_run_interrupt is not None or deferred_teardown_exc is not None
+                    )
+                    if not (has_pending_outcome and not self._teardown_attempted):
                         with self._registry_lock:
                             detached_registry = (
                                 self._callable_registry,
@@ -17712,15 +18064,30 @@ class Worker:
                     # publishing completion, but never turn a stuck output into
                     # an unbounded wait or a new close failure.
                     _flush_host_log_or_warn("Worker.close()")
+                    fallback_error = (
+                        deferred_run_interrupt if deferred_run_interrupt is not None else deferred_teardown_exc
+                    )
                     # The immutable outcome reference is the completion flag and
                     # result. A reader can therefore never observe completion
                     # without its error/incomplete payload. Publication precedes
                     # notification; bounded re-checks cover a skipped wakeup.
                     published = None
-                    incomplete = result is not None or had_live
+                    incomplete = result is not None or fallback_error is not None or had_live
                     while published is None:
                         try:
-                            published = attempt.publish(result, incomplete, cleanup_complete=cleanup_complete)
+                            if fallback_error is None:
+                                published = attempt.publish(
+                                    result,
+                                    incomplete,
+                                    cleanup_complete=cleanup_complete,
+                                )
+                            else:
+                                published = attempt.publish(
+                                    result,
+                                    incomplete,
+                                    cleanup_complete=cleanup_complete,
+                                    fallback_error=fallback_error,
+                                )
                         except BaseException as exc:  # noqa: BLE001, PERF203
                             if attempt.done:
                                 raise
@@ -18229,12 +18596,52 @@ class Worker:
         # Register the whole pre-transport ownership set before driving it. The
         # journal attempts every independent action and removes only successful
         # entries. Any survivor fences the transport teardown below.
-        pre_transport_keys: set[tuple[str, str]] = set()
+        terminal_domain_err: BaseException | None = None
+        deferred_domain_err = self._cleanup_journal.drive_kinds({"domain-deferred"})
+        if deferred_domain_err is not None and not isinstance(deferred_domain_err, CommTeardownDeferred):
+            terminal_domain_err = deferred_domain_err
+        if self._cleanup_journal.has_kind("domain-deferred") or (
+            deferred_domain_err is not None and isinstance(deferred_domain_err, CommTeardownDeferred)
+        ):
+            fence_err = terminal_domain_err if terminal_domain_err is not None else deferred_domain_err
+            if fence_err is not None:
+                errors.append(fence_err)
+                if not startup_abort:
+                    raise fence_err
+
+        domain_keys: set[tuple[str, str]] = set()
         for kind, identity, cleanup in (
             ("region", "all region instances", self._sweep_region_instances),
             ("domain", "all Global CommDomains", self._release_all_live_global_domains),
             ("domain", "Global CommDomain nodes", self._release_all_global_domain_nodes),
             ("domain", "all CommDomains", self._release_all_live_domains),
+        ):
+            self._cleanup_journal.add_once(kind, identity, cleanup)
+            domain_keys.add((kind, identity))
+        self._close_sweep_terminal_error = None
+        try:
+            domain_err = self._cleanup_journal.drive(domain_keys)
+        finally:
+            sweep_terminal_err = self._close_sweep_terminal_error
+            self._close_sweep_terminal_error = None
+        if self._cleanup_journal.has_kind("domain-deferred") or (
+            domain_err is not None
+            and (isinstance(domain_err, CommTeardownDeferred) or _is_deferred_join_interrupt(domain_err))
+        ):
+            deferred_terminal_err = terminal_domain_err if terminal_domain_err is not None else sweep_terminal_err
+            fence_err = (
+                deferred_terminal_err
+                if deferred_terminal_err is not None
+                else (domain_err if domain_err is not None else RuntimeError("domain teardown deferred"))
+            )
+            errors.append(fence_err)
+            if not startup_abort:
+                raise fence_err
+        if domain_err is not None:
+            errors.append(domain_err)
+
+        pre_transport_keys: set[tuple[str, str]] = set()
+        for kind, identity, cleanup in (
             ("provenance", "child allocation provenance", self._clear_child_prov),
             ("remote", "active remote slot references", self._release_active_remote_slot_refs),
             ("remote", "pending remote frees", self._flush_pending_remote_frees),
@@ -18250,8 +18657,9 @@ class Worker:
         journal_err = self._cleanup_journal.drive(pre_transport_keys)
         if journal_err is not None:
             errors.append(journal_err)
-            if not startup_abort:
-                raise journal_err
+        pre_transport_err = domain_err if domain_err is not None else journal_err
+        if pre_transport_err is not None and not startup_abort:
+            raise pre_transport_err
 
         # Session shutdown is the remote transport barrier: never run it in the
         # same all-attempt batch as pending remote frees.
@@ -18366,9 +18774,12 @@ class Worker:
         # exit must not hide that debt after the native owner has closed.
         retirement_error = self._cleanup_journal.drive_kinds({"domain-retirement", "domain-marker-cleanup"})
         if retirement_error is not None:
-            if errors:
-                raise RuntimeError(f"{retirement_error}; {errors[0]}") from errors[0]
+            cause = terminal_domain_err if terminal_domain_err is not None else (errors[0] if errors else None)
+            if cause is not None:
+                raise RuntimeError(f"{retirement_error}; {cause}") from cause
             raise retirement_error
+        if terminal_domain_err is not None:
+            raise terminal_domain_err
         if errors:
             raise errors[0]
 
@@ -18389,7 +18800,7 @@ class Worker:
                 handle._host_mappings.clear()
                 with handle._run_use_lock:
                     handle._released = True
-                    handle._freed = True
+                    handle._mark_freed()  # noqa: SLF001 -- runtime owns this transition
                     handle._release_fn = None
                     handle._run_uses.pop(id(resources), None)
                     resources.retained_domain_uses.pop(handle.allocation_id, None)

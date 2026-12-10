@@ -239,7 +239,10 @@ callable is a **Python orchestration function** `f(orch, args, cfg)`, where
 | `alloc_child_tensor(worker_id, shapes, dtype) -> Buffer` | Allocates a caller-owned buffer on the selected child chip. Release it with `orch.free(handle)`. |
 | `free(handle)` | Releases a device allocation through its registered chip owner after all accepted uses retire. |
 
-Onboard A2/A3 and A5 TMR L3 domains may select `memory_source=AddressSpace.HOST`.
+Onboard A2/A3 and A5 L3 domains may select `memory_source=AddressSpace.HOST`.
+A5 supports synchronous Host-source MTE and an optional URMA workspace in
+`host_build_graph` and `tensormap_and_ringbuffer`. Cross-rank Host-source URMA
+has been verified on a UB Host–Device link. A5 HCCS validation is pending.
 Each rank has a Host window. L3 accesses it with `buffer.shm.buf` and selects named
 slices with `domain.buffer_range(name)`. Both allocation methods accept a synchronous
 `initializer(domain)` for new Host domains. See [A5 Host-source domains](../../a5-host-comm-domain.md)
@@ -249,6 +252,13 @@ and [A2/A3 Host-source windows](../../comm-domain.md#a2a3-host-source-windows).
 `domain.ref` is immutable across nodes; `local_context(rank)` requires a local mapping.
 Borrowed handles reject `release()` and `with`. Cached Tensor use enrolls later runs automatically;
 release waits for accepted tasks, and unknown cleanup remains tracked and reported with `freed=False`.
+When all participating ranks defer a collective release (`CommTeardownDeferred` from
+`simpler.task_interface`, subclass of `RuntimeError`), views stay revoked and callers can retry
+`domain.release()` or `worker.close()` after active uses retire; inside `with domain.request():`,
+an error already raised by the request body takes precedence over an exit-time `CommTeardownDeferred`.
+Repeated `release()` is a no-op after successful reclamation or an accepted in-callback mark, and
+after a terminal cleanup failure it returns without re-running backend teardown (check `domain.freed`
+for physical reclamation; unconfirmed cleanup obligations stay tracked for `worker.close()`).
 For scalar-only ref/context tasks, the owner's callback must call `get_domain(name_or_ref)`;
 a child lookup does not enroll the owner's run.
 

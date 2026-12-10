@@ -847,6 +847,17 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                         RunBoundaryMarks::Position::WholeOperatorEnd, prepared.identity, streams.aicpu
                     );
             }
+            if (prepared.urma_report_target != nullptr) {
+                const int rc = rtMemcpyAsync(
+                    prepared.urma_report_target, sizeof(UrmaDrainReport),
+                    reinterpret_cast<const void *>(prepared.urma_report_source), sizeof(UrmaDrainReport),
+                    RT_MEMCPY_DEVICE_TO_HOST, streams.aicpu
+                );
+                if (rc != 0) {
+                    LOG_ERROR("URMA drain report enqueue failed: %d", rc);
+                    return rc;
+                }
+            }
             const int boundary_rc = record_run_boundary(prepared, RunCompletionFence::StreamRole::Aicpu, stream_id);
             if (!prepared.caller_owns_submission && boundary_rc == 0 && whole_operator)
                 note_whole_operator_boundary(prepared);
@@ -862,10 +873,14 @@ int DeviceRunner::poll_execution(const ActiveExecution &active) {
     if (active.prepared == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
     const NativeRunIdentity &identity = active.prepared->identity;
     const RunProgressState state = run_progress_.state_of(identity);
-    if (state == RunProgressState::DeviceComplete || state == RunProgressState::Drained) {
+    if (state == RunProgressState::DeviceComplete) {
         return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
     }
+    if (state == RunProgressState::Drained) {
+        return active.prepared->physical_complete ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_ERROR;
+    }
     if (state != RunProgressState::Submitted) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+    if (!active.prepared->resources_owned) return SIMPLER_NATIVE_RUN_POLL_ERROR;
 
     // The state machine above still gates the query — it owns this set's sticky
     // terminal result for this run. What it no longer decides is completion:

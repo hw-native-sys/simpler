@@ -69,6 +69,12 @@ struct Result {
     }
 };
 
+enum class TeardownVoteOutcome {
+    READY,
+    DEFERRED,
+    FAILED,
+};
+
 struct WaitOptions {
     std::chrono::milliseconds timeout{std::chrono::seconds(120)};
     std::chrono::milliseconds poll_interval{std::chrono::milliseconds(50)};
@@ -199,6 +205,48 @@ inline Result wait_for_marker(
     );
 }
 
+inline TeardownVoteOutcome coordinate_teardown_vote(
+    const std::string &rootinfo_path, int rank, int nranks, uint64_t run_token, const std::string &vote_tag_prefix,
+    uint64_t attempt, bool local_ready, WaitOptions options = {}
+) {
+    if (!options.abort_path.empty() && std::ifstream(options.abort_path).good()) {
+        return TeardownVoteOutcome::FAILED;
+    }
+    if (nranks <= 0 || rank < 0 || rank >= nranks) return TeardownVoteOutcome::FAILED;
+    if (nranks == 1) return local_ready ? TeardownVoteOutcome::READY : TeardownVoteOutcome::DEFERRED;
+    const std::string tag = vote_tag_prefix + std::to_string(attempt);
+    if (!publish_marker(marker_path(rootinfo_path, run_token, tag, rank), local_ready ? "R" : "D")) {
+        return TeardownVoteOutcome::FAILED;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + options.timeout;
+    while (true) {
+        if (!options.abort_path.empty() && std::ifstream(options.abort_path).good()) {
+            return TeardownVoteOutcome::FAILED;
+        }
+        bool all_voted = true;
+        bool any_deferred = !local_ready;
+        for (int peer = 0; peer < nranks; ++peer) {
+            std::ifstream vote_file(marker_path(rootinfo_path, run_token, tag, peer));
+            char vote = 0;
+            if (vote_file.good() && vote_file.get(vote)) {
+                if (vote == 'D') {
+                    any_deferred = true;
+                    continue;
+                }
+                if (vote == 'R') continue;
+            }
+            all_voted = false;
+        }
+        if (all_voted) return any_deferred ? TeardownVoteOutcome::DEFERRED : TeardownVoteOutcome::READY;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return TeardownVoteOutcome::FAILED;
+        const auto remaining = std::chrono::duration_cast<std::chrono::steady_clock::duration>(deadline - now);
+        const auto interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(options.poll_interval);
+        std::this_thread::sleep_for(interval < remaining ? interval : remaining);
+    }
+}
+
 inline std::string release_path(const std::string &rootinfo_path, uint64_t run_token, int rank) {
     // Deliberately outside cleanup()'s barrier_<rootinfo>_*.ready namespace.
     // A subsequent rank-0 init must not remove this file before its follower
@@ -320,21 +368,25 @@ inline Result retire_allocation(
             record_cleanup_error(result, path, ec);
         }
     }
-    // RDMA all-gather rounds vary by allocation (including port negotiation).
-    // Only exact numeric-round names for this allocation, run and member are owned here.
+    // RDMA all-gather rounds and teardown vote attempts vary in count by
+    // allocation. Sweep only exact numeric-round names for this allocation, run and member.
     const auto rdma_prefix = "barrier_" + handshake_prefix(rootinfo_path) + "_" + prefix + "rdma_";
+    const auto vote_prefix = "barrier_" + handshake_prefix(rootinfo_path) + "_" + prefix + "release_vote_";
     const auto dir = handshake_dir(rootinfo_path);
     std::error_code ec;
     std::filesystem::directory_iterator entry(dir, ec), end;
     while (!ec && entry != end) {
         const auto name = entry->path().filename().string();
-        if (name.rfind(rdma_prefix, 0) == 0) {
+        std::size_t round_start = 0;
+        if (name.rfind(rdma_prefix, 0) == 0) round_start = rdma_prefix.size();
+        else if (name.rfind(vote_prefix, 0) == 0) round_start = vote_prefix.size();
+        if (round_start != 0) {
             for (int peer = 0; peer < nranks; ++peer) {
                 const auto suffix = "_" + run_token_hex(run_token) + "_" + std::to_string(peer) + ".ready";
-                if (name.size() <= rdma_prefix.size() + suffix.size() ||
+                if (name.size() <= round_start + suffix.size() ||
                     name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0)
                     continue;
-                const auto round = name.substr(rdma_prefix.size(), name.size() - rdma_prefix.size() - suffix.size());
+                const auto round = name.substr(round_start, name.size() - round_start - suffix.size());
                 if (round.find_first_not_of("0123456789") != std::string::npos) continue;
                 std::error_code entry_ec;
                 if (!std::filesystem::is_regular_file(entry->symlink_status(entry_ec)) && !entry_ec)

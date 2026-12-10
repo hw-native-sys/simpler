@@ -55,6 +55,7 @@ def _run_controls(  # noqa: PLR0913 -- explicit fields exercise the native contr
     rdma_local_ip="",
     host_shm_name="",
     abort_initialization=False,
+    release_results=None,
 ):
     cw = MagicMock(
         spec_set=(
@@ -68,6 +69,7 @@ def _run_controls(  # noqa: PLR0913 -- explicit fields exercise the native contr
         )
     )
     cw.comm_init.side_effect = init_results
+    cw.comm_release_domain_windows.side_effect = release_results
     cw.comm_alloc_domain_windows.return_value = (0xC7, 0xB000, 4096)
     responses = []
     owner = worker_mod.mint_owner_instance_id()
@@ -182,6 +184,23 @@ def _run_controls(  # noqa: PLR0913 -- explicit fields exercise the native contr
         assert reply_buf is not None
         published = worker_mod._DOMAIN_REPLY_HEADER.unpack_from(reply_buf, 0)
     return cw, responses, published
+
+
+def test_release_deferral_uses_structured_mailbox_result_and_allows_retry(monkeypatch):
+    cw, responses, _ = _run_controls(
+        monkeypatch,
+        [0x1234],
+        [
+            worker_mod._CTRL_COMM_INIT,
+            worker_mod._CTRL_ALLOC_DOMAIN,
+            worker_mod._CTRL_RELEASE_DOMAIN,
+            worker_mod._CTRL_RELEASE_DOMAIN,
+        ],
+        release_results=[worker_mod.CommTeardownDeferred("rank still holds an active lease"), None],
+    )
+    assert [err for err, _ in responses] == [0, 0, worker_mod.MAILBOX_ERROR_DEFERRED, 0]
+    assert "rank still holds an active lease" in responses[2][1]
+    assert cw.comm_release_domain_windows.call_count == 2
 
 
 def test_unpublished_domain_abort_reaches_the_creating_chip(monkeypatch):

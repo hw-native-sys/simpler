@@ -22,18 +22,26 @@ import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
-from multiprocessing import shared_memory
+from multiprocessing import get_context, shared_memory
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
+import simpler.task_interface as task_interface_mod
 import simpler.worker as worker_mod
 from simpler.buffer import AccessMode, AddressSpace, buffer_reference, wrap_vmm_window
 from simpler.comm_domain import HostBufferMapping
 from simpler.orchestrator import _callback_run
-from simpler.task_interface import CommBufferSpec, CommDomainHandle, DataType, GlobalCommDomainHandle, TaskArgs
+from simpler.task_interface import (
+    CommBufferSpec,
+    CommDomainHandle,
+    CommTeardownDeferred,
+    DataType,
+    GlobalCommDomainHandle,
+    TaskArgs,
+)
 from simpler.worker import Worker
 
 
@@ -474,6 +482,17 @@ def test_context_exit_and_worker_close(domain_worker):
     assert saved[0].freed and not saved[1].freed
     worker.close()
     assert saved[1].released and saved[1].freed
+    extra_release_calls = 0
+    orig_release = saved[1]._release_fn
+
+    def unexpected_release(domain_handle):
+        nonlocal extra_release_calls
+        extra_release_calls += 1
+        return orig_release(domain_handle)
+
+    saved[1]._release_fn = unexpected_release
+    saved[1].release()
+    assert saved[1].freed and extra_release_calls == 0
 
 
 def test_missing_lookup(domain_worker):
@@ -1893,3 +1912,1293 @@ def test_a3_host_domain_reclaims_backing_after_lost_reply(domain_worker, monkeyp
         with pytest.raises(RuntimeError, match="killed by signal"):
             worker.close()
     assert all(not backing_exists(name) for name in names)
+
+
+class _DeferredDomainRelease:
+    """Intercept per-rank release calls until the test allows the real RPC."""
+
+    def __init__(self, native, gate=None):
+        assert native is not None
+        self._native = native
+        self._gate = gate
+        self._lock = threading.Lock()
+        self.entered = threading.Event()
+        self.call_count = 0
+        self.deferred = True
+
+    def control_release_domain(self, chip_idx, req_name):
+        with self._lock:
+            self.call_count += 1
+            self.entered.set()
+        if self._gate is not None:
+            assert self._gate.wait(timeout=5.0)
+        if self.deferred:
+            raise CommTeardownDeferred(f"chip {chip_idx} busy")
+        return self._native.control_release_domain(chip_idx, req_name)
+
+    def __getattr__(self, name):
+        return getattr(self._native, name)
+
+
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+def test_l3_deferred_domain_release_is_retryable_without_poisoning_worker(domain_worker, monkeypatch):
+    worker, members = domain_worker
+    domain = _retained(worker, members)
+    release = _DeferredDomainRelease(worker._worker)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_worker", release)
+            with pytest.raises(CommTeardownDeferred):
+                domain.release()
+            assert not domain.freed
+            assert domain.released
+            with pytest.raises(RuntimeError, match="released"):
+                domain[0]
+            with pytest.raises(RuntimeError, match="released"):
+                domain.device_context(members[0])
+            assert domain._release_deferred
+            assert domain.name in worker._live_domains
+            assert domain.allocation_id not in worker._domain_free_results
+            assert worker._comm_domain_error is None
+            assert worker._ordered_cleanup_error is None
+            assert release.call_count == len(members)
+            release.deferred = False
+            domain.release()
+        assert domain.freed
+        assert worker.live_domains == {}
+        assert worker._domain_free_results[domain.allocation_id] is None
+        assert worker._comm_domain_error is None
+        assert worker._ordered_cleanup_error is None
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("auto_sweep", [False, True], ids=["explicit-in-run", "automatic-sweep"])
+@pytest.mark.parametrize("retry_via_close", [False, True], ids=["explicit-retry", "close-retry"])
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+def test_l3_run_end_sweep_deferred_domain_release_retries_and_admits_work(
+    domain_worker, monkeypatch, auto_sweep, retry_via_close
+):
+    worker, members = domain_worker
+    release = _DeferredDomainRelease(worker._worker)
+
+    saved = []
+
+    def allocate_in_run(orch, _args, _cfg):
+        domain = orch.allocate_domain(**_request(members, retain_after_run=not auto_sweep))
+        saved.append(domain)
+        if not auto_sweep:
+            domain.release()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_worker", release)
+        with pytest.raises(CommTeardownDeferred):
+            worker.run(allocate_in_run)
+        domain = saved[0]
+        assert not domain.freed
+        assert domain.released
+        assert domain._release_deferred
+        assert worker._ordered_cleanup_error is None
+        assert worker._comm_domain_error is None
+        assert release.call_count == len(members)
+        assert worker._cleanup_journal.has_kind("domain-deferred")
+        assert not worker._cleanup_journal.has_kind("domain-retirement")
+
+        # Clean deferral during run-end sweep must not block subsequent worker admission.
+        worker.run(lambda orch, _args, _cfg: None)
+
+        release.deferred = False
+        if not retry_via_close:
+            domain.release()
+            assert domain.freed
+            assert worker.live_domains == {}
+            assert worker._domain_free_results[domain.allocation_id] is None
+            assert worker._cleanup_journal.empty
+            assert release.call_count == 2 * len(members)
+        worker.close()
+        assert domain.freed
+        assert worker._cleanup_journal.empty
+        assert release.call_count == 2 * len(members)
+
+
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+def test_l3_concurrent_domain_release_joins_single_gated_rpc(domain_worker, monkeypatch):
+    worker, members = domain_worker
+    domain = _retained(worker, members)
+    gate = threading.Event()
+    release = _DeferredDomainRelease(worker._worker, gate)
+
+    def run_pair():
+        outcomes: list[object] = [None, None]
+        done_events = [threading.Event(), threading.Event()]
+
+        def caller(idx):
+            try:
+                domain.release()
+                outcomes[idx] = "ok"
+            except BaseException as exc:  # noqa: BLE001
+                outcomes[idx] = exc
+            finally:
+                done_events[idx].set()
+
+        t0 = threading.Thread(target=caller, args=(0,))
+        t1 = threading.Thread(target=caller, args=(1,))
+        t0.start()
+        assert release.entered.wait(timeout=5.0)
+        attempt = domain._active_release_attempt
+        assert attempt is not None
+        orig_done = attempt.done
+        t1_waiting = threading.Event()
+
+        class _DoneProxy:
+            def set(self):
+                orig_done.set()
+
+            def wait(self, timeout=None):
+                t1_waiting.set()
+                return orig_done.wait(timeout=timeout)
+
+        attempt.done = _DoneProxy()
+        t1.start()
+        assert t1_waiting.wait(timeout=5.0)
+        assert not done_events[0].is_set()
+        assert not done_events[1].is_set()
+        gate.set()
+        t0.join(timeout=5.0)
+        t1.join(timeout=5.0)
+        assert not t0.is_alive() and not t1.is_alive()
+        return outcomes
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_worker", release)
+            round1 = run_pair()
+            assert all(isinstance(item, CommTeardownDeferred) for item in round1), round1
+            assert release.call_count == len(members)
+            assert not domain.freed
+            assert domain._release_deferred
+
+            release.entered.clear()
+            gate.clear()
+            release.deferred = False
+            round2 = run_pair()
+            assert round2 == ["ok", "ok"]
+            assert release.call_count == 2 * len(members)
+            assert domain.freed
+            assert not domain._release_deferred
+    finally:
+        gate.set()
+        worker.close()
+
+
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+def test_l3_concurrent_domain_release_preserves_per_attempt_outcome(domain_worker, monkeypatch):
+    worker, members = domain_worker
+    domain = _retained(worker, members)
+    gate = threading.Event()
+    release = _DeferredDomainRelease(worker._worker, gate)
+    t1_woke = threading.Event()
+    release_t1 = threading.Event()
+
+    outcomes: list[object] = [None, None, None]
+
+    def caller(idx):
+        try:
+            domain.release()
+            outcomes[idx] = "ok"
+        except BaseException as exc:  # noqa: BLE001
+            outcomes[idx] = exc
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_worker", release)
+            t0 = threading.Thread(target=caller, args=(0,))
+            t0.start()
+            assert release.entered.wait(timeout=5.0)
+            attempt = domain._active_release_attempt
+            assert attempt is not None
+            orig_done = attempt.done
+
+            t1_waiting = threading.Event()
+
+            class _DoneProxy:
+                def set(self):
+                    orig_done.set()
+
+                def wait(self, timeout=None):
+                    t1_waiting.set()
+                    ok = orig_done.wait(timeout=timeout)
+                    t1_woke.set()
+                    assert release_t1.wait(timeout=5.0)
+                    return ok
+
+            attempt.done = _DoneProxy()
+            t1 = threading.Thread(target=caller, args=(1,))
+            t1.start()
+            assert t1_waiting.wait(timeout=5.0)
+
+            gate.set()
+            t0.join(timeout=5.0)
+            assert not t0.is_alive()
+            assert t1_woke.wait(timeout=5.0)
+
+            release.deferred = False
+            t2 = threading.Thread(target=caller, args=(2,))
+            t2.start()
+            t2.join(timeout=5.0)
+            assert not t2.is_alive()
+            assert outcomes[2] == "ok"
+            assert domain.freed
+
+            release_t1.set()
+            t1.join(timeout=5.0)
+            assert not t1.is_alive()
+            assert isinstance(outcomes[0], CommTeardownDeferred)
+            assert isinstance(outcomes[1], CommTeardownDeferred)
+            assert release.call_count == 2 * len(members)
+    finally:
+        gate.set()
+        release_t1.set()
+        worker.close()
+
+
+@pytest.mark.parametrize("deferred_first", [True, False], ids=["defer-before-fatal", "fatal-before-defer"])
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+def test_l3_mixed_rank_teardown_caches_terminal_primary_both_orders(domain_worker, monkeypatch, deferred_first):
+    worker, members = domain_worker
+    domain = _retained(worker, members)
+    dw = worker._worker
+    assert dw is not None
+    first_done = threading.Event()
+
+    class _MixedRankProxy:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def control_release_domain(self, chip_idx, req_name):
+            if deferred_first:
+                if chip_idx == 0:
+                    first_done.set()
+                    raise CommTeardownDeferred("chip 0 local run still active")
+                assert first_done.wait(timeout=5.0)
+                if chip_idx == 1:
+                    raise RuntimeError("reclamation unconfirmed on rank 1")
+                raise CommTeardownDeferred(f"chip {chip_idx} deferred")
+            if chip_idx == 1:
+                first_done.set()
+                raise RuntimeError("reclamation unconfirmed on rank 1")
+            assert first_done.wait(timeout=5.0)
+            raise CommTeardownDeferred(f"chip {chip_idx} local run still active")
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_worker", _MixedRankProxy(dw))
+        with pytest.raises(RuntimeError) as exc_info:
+            domain.release()
+        message = str(exc_info.value)
+        assert "primary error chip=1: reclamation unconfirmed on rank 1" in message
+        assert "chip=0:" in message
+        assert worker._comm_domain_error is exc_info.value
+    assert worker._comm_domain_error is not None
+    worker._expected_domain_debt = True
+
+
+@pytest.mark.parametrize("defer_first", [True, False], ids=["defer-before-terminal", "terminal-before-defer"])
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+def test_l3_mixed_cleanup_failure_precedes_domain_deferral_both_orders(domain_worker, monkeypatch, defer_first):
+    worker, members = domain_worker
+
+    def release_domains(orch, _args, _cfg):
+        d1 = orch.allocate_domain(**_request(members, name="d1"))
+        d1.release()
+        if not defer_first:
+            d2 = orch.allocate_domain(**_request(members, name="d2"))
+            d2.release()
+
+    with monkeypatch.context() as patch:
+        orig_release_run = worker._orch._release_run
+
+        def patched_free(handle):
+            if defer_first:
+                raise CommTeardownDeferred(f"{handle.name} deferred")
+            if handle.name == "d1":
+                raise RuntimeError("terminal domain reclamation failed")
+            raise CommTeardownDeferred(f"{handle.name} deferred")
+
+        def patched_release_run(run_id):
+            orig_release_run(run_id)
+            if defer_first:
+                raise RuntimeError("native release boom")
+
+        patch.setattr(worker, "_free_domain_after_fence", patched_free)
+        patch.setattr(worker._orch, "_release_run", patched_release_run)
+        with pytest.raises(RuntimeError) as exc_info:
+            worker.run(release_domains)
+        assert not isinstance(exc_info.value, CommTeardownDeferred)
+        assert worker._ordered_cleanup_error is not None
+        with pytest.raises(RuntimeError, match="ordered cleanup failed"):
+            worker.run(lambda orch, _args, _cfg: None)
+    if not defer_first:
+        worker._expected_domain_debt = True
+
+
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+def test_l3_close_deferred_domain_release_keeps_transports_and_retries_cleanly(domain_worker, monkeypatch):
+    worker, members = domain_worker
+    domain = _retained(worker, members)
+    release = _DeferredDomainRelease(worker._worker)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_worker", release)
+        with pytest.raises(CommTeardownDeferred):
+            worker.close()
+        assert not domain.freed
+        assert domain._release_deferred
+        assert worker._ordered_cleanup_error is None
+        assert worker._comm_domain_error is None
+        assert worker._worker is not None
+        assert worker._cleanup_journal.has_kind("domain-deferred")
+        assert not worker._cleanup_journal.has_kind("domain-retirement")
+        assert release.call_count == len(members)
+
+        release.deferred = False
+        worker.close()
+        assert domain.freed
+        assert worker._cleanup_journal.empty
+        assert release.call_count == 2 * len(members)
+
+
+def _install_deferred_release_gate(monkeypatch):
+    ctx = get_context("fork")
+    retired = ctx.Event()
+    release_pids = ctx.Array("q", 5)
+    run_loop = worker_mod._run_chip_main_loop
+
+    def gated_loop(cw, *args, **kwargs):
+        class ChipWithRetirementGate:
+            def __getattr__(self, name):
+                return getattr(cw, name)
+
+            def comm_release_domain_windows(self, *release_args, **release_kwargs):
+                with release_pids.get_lock():
+                    release_pids[0] += 1
+                    index = release_pids[0]
+                    if index < len(release_pids):
+                        release_pids[index] = os.getpid()
+                if not retired.is_set():
+                    raise CommTeardownDeferred("a URMA queue still has an active lease")
+                return cw.comm_release_domain_windows(*release_args, **release_kwargs)
+
+        return run_loop(ChipWithRetirementGate(), *args, **kwargs)
+
+    monkeypatch.setattr(worker_mod, "_run_chip_main_loop", gated_loop)
+    return retired, release_pids
+
+
+def _inject_next_domain_free_interrupt(monkeypatch, interrupt: KeyboardInterrupt) -> None:
+    original_join = threading.Thread.join
+
+    def interrupt_release_join(thread, *args, **kwargs):
+        if thread.name.startswith("simpler-domain-free-"):
+            monkeypatch.setattr(threading.Thread, "join", original_join)
+            raise interrupt
+        return original_join(thread, *args, **kwargs)
+
+    monkeypatch.setattr(threading.Thread, "join", interrupt_release_join)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("interrupt_join", [False, True], ids=["deferred", "interrupted-join"])
+def test_l3_collective_deferral_retries_through_two_chip_mailboxes(monkeypatch, interrupt_join):
+    # Inject the backend outcome in the forked children below the serve loop
+    # and the C++ LocalMailboxEndpoint.
+    retired, release_pids = _install_deferred_release_gate(monkeypatch)
+    with _domain_worker(3) as (worker, members):
+        domain = _retained(worker, members)
+        try:
+            if interrupt_join:
+                interrupt = KeyboardInterrupt("domain release join interrupted")
+                _inject_next_domain_free_interrupt(monkeypatch, interrupt)
+                with pytest.raises(KeyboardInterrupt) as observed:
+                    domain.release()
+                assert observed.value is interrupt
+            else:
+                with pytest.raises(CommTeardownDeferred, match="deferred across 2/2 chips"):
+                    domain.release()
+            assert release_pids[0] == 2
+            first_round = set(release_pids[1:3])
+            assert len(first_round) == 2 and 0 not in first_round and os.getpid() not in first_round
+            assert domain.released and not domain.freed
+            assert worker._live_domains[domain.name] is domain
+            assert worker._cleanup_journal.has_kind("domain-deferred")
+            assert domain.allocation_id not in worker._domain_free_results
+            assert worker._comm_domain_error is None
+            assert worker._ordered_cleanup_error is None
+            with pytest.raises(RuntimeError, match="released"):
+                domain[0]
+            with pytest.raises(RuntimeError, match="released"):
+                domain.device_context(members[0])
+
+            retired.set()
+            domain.release()
+            assert release_pids[0] == 4
+            assert set(release_pids[3:5]) == first_round
+            assert domain.freed and not worker.live_domains
+            assert not worker._cleanup_journal.has_kind("domain-deferred")
+            assert worker._comm_domain_error is None
+            assert worker._ordered_cleanup_error is None
+        finally:
+            retired.set()
+
+
+@pytest.mark.timeout(30)
+def test_l3_close_interrupted_join_preserves_collective_deferral_retry(monkeypatch):
+    retired, release_pids = _install_deferred_release_gate(monkeypatch)
+    with _domain_worker(3) as (worker, members):
+        domain = _retained(worker, members)
+        try:
+            interrupt = KeyboardInterrupt("close release join interrupted")
+            _inject_next_domain_free_interrupt(monkeypatch, interrupt)
+            with pytest.raises(KeyboardInterrupt) as observed:
+                worker.close()
+            assert observed.value is interrupt
+            assert release_pids[0] == 2
+            first_round = set(release_pids[1:3])
+            assert len(first_round) == 2 and 0 not in first_round and os.getpid() not in first_round
+            assert domain.released and not domain.freed
+            assert domain._release_deferred
+            assert worker._cleanup_journal.has_kind("domain-deferred")
+            assert worker._worker is not None and worker._chip_pids
+            assert worker._live_domains[domain.name] is domain
+            assert worker._comm_domain_error is None
+            assert worker._ordered_cleanup_error is None
+
+            retired.set()
+            worker.close()
+            assert release_pids[0] == 4
+            assert set(release_pids[3:5]) == first_round
+            assert domain.freed and not worker.live_domains
+            assert not worker._cleanup_journal.has_kind("domain-deferred")
+            assert worker._worker is None and not worker._chip_pids
+            assert worker._comm_domain_error is None
+            assert worker._ordered_cleanup_error is None
+        finally:
+            retired.set()
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("domain_scope", ["same-run", "retained-use"])
+def test_l3_run_wait_interrupted_join_preserves_collective_deferral_retry(monkeypatch, domain_scope):
+    retired, release_pids = _install_deferred_release_gate(monkeypatch)
+    with _domain_worker(3) as (worker, members):
+        saved = []
+        retained_domain = _retained(worker, members) if domain_scope == "retained-use" else None
+
+        def release_in_orch(orch, _args, _cfg):
+            if retained_domain is None:
+                dom = orch.allocate_domain(**_request(members, retain_after_run=False))
+                saved.append(dom)
+                dom.release()
+            else:
+                dom = orch.get_domain(retained_domain.name)
+                saved.append(dom)
+                dom.release()
+
+        try:
+            run = worker.submit(release_in_orch)
+            domain = saved[0]
+            interrupt = KeyboardInterrupt("run wait release join interrupted")
+            _inject_next_domain_free_interrupt(monkeypatch, interrupt)
+            with pytest.raises(KeyboardInterrupt) as observed:
+                run.wait()
+            assert observed.value is interrupt
+            assert release_pids[0] == 2
+            first_round = set(release_pids[1:3])
+            assert len(first_round) == 2 and 0 not in first_round and os.getpid() not in first_round
+            assert domain.released and not domain.freed
+            assert domain._release_deferred
+            assert worker._cleanup_journal.has_kind("domain-deferred")
+            assert domain.allocation_id not in worker._domain_free_results
+            assert worker._comm_domain_error is None
+            assert worker._ordered_cleanup_error is None
+            assert not worker._abandoned_run_handles
+
+            retired.set()
+            domain.release()
+            assert release_pids[0] == 4
+            assert set(release_pids[3:5]) == first_round
+            assert domain.freed and not worker.live_domains
+            assert not worker._cleanup_journal.has_kind("domain-deferred")
+            assert worker._comm_domain_error is None
+            assert worker._ordered_cleanup_error is None
+            worker.close()
+        finally:
+            retired.set()
+
+
+@pytest.mark.timeout(30)
+def test_l3_concurrent_release_interrupted_join_preserves_causes_and_retries(monkeypatch):
+    retired, release_pids = _install_deferred_release_gate(monkeypatch)
+    interrupt = KeyboardInterrupt("ctrl-c during concurrent deferred join")
+    _inject_next_domain_free_interrupt(monkeypatch, interrupt)
+
+    with _domain_worker(3) as (worker, members):
+        domain = _retained(worker, members)
+        entered = threading.Event()
+        proceed = threading.Event()
+        t1_waiting = threading.Event()
+        orig_release_now = worker._release_domain_now
+        outcomes: list[object] = [None, None]
+
+        def gated_release_now(handle):
+            entered.set()
+            assert proceed.wait(timeout=5.0)
+            return orig_release_now(handle)
+
+        @contextmanager
+        def bypass_serialization(_handle):
+            yield
+
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(worker, "_release_domain_now", gated_release_now)
+                patch.setattr(domain, "_release_scope", bypass_serialization)
+
+                def caller(idx):
+                    try:
+                        domain.release()
+                        outcomes[idx] = "ok"
+                    except BaseException as exc:  # noqa: BLE001
+                        outcomes[idx] = exc
+
+                t0 = threading.Thread(target=caller, args=(0,))
+                t0.start()
+                assert entered.wait(timeout=5.0)
+                attempt = domain._active_release_attempt
+                assert attempt is not None
+                orig_done = attempt.done
+
+                class _DoneProxy:
+                    def set(self):
+                        orig_done.set()
+
+                    def wait(self, timeout=None):
+                        t1_waiting.set()
+                        return orig_done.wait(timeout=timeout)
+
+                attempt.done = _DoneProxy()
+                t1 = threading.Thread(target=caller, args=(1,))
+                t1.start()
+                assert t1_waiting.wait(timeout=5.0)
+                proceed.set()
+                t0.join(timeout=5.0)
+                t1.join(timeout=5.0)
+                assert not t0.is_alive() and not t1.is_alive()
+
+            assert outcomes[0] is interrupt
+            assert isinstance(outcomes[1], CommTeardownDeferred)
+            assert outcomes[0].__cause__ is outcomes[1]
+            assert isinstance(outcomes[1].__cause__, CommTeardownDeferred)
+            assert "a URMA queue still has an active lease" in str(outcomes[1].__cause__)
+            assert release_pids[0] == 2
+            first_round = set(release_pids[1:3])
+            assert len(first_round) == 2 and 0 not in first_round and os.getpid() not in first_round
+            assert not domain.freed
+            assert domain._release_deferred
+            assert domain._active_release_attempt is None
+            assert worker._comm_domain_error is None
+            assert worker._ordered_cleanup_error is None
+
+            retired.set()
+            domain.release()
+            assert release_pids[0] == 4
+            assert set(release_pids[3:5]) == first_round
+            assert domain.freed and not worker.live_domains
+            worker.close()
+        finally:
+            proceed.set()
+            retired.set()
+
+
+@pytest.mark.timeout(30)
+def test_l3_domain_request_terminal_failure_outranks_interrupted_join():
+    with _domain_worker(3) as (worker, members):
+        domain = _retained(worker, members)
+        calls = 0
+        terminal_error = RuntimeError("terminal second run boom")
+        interrupt = KeyboardInterrupt("ctrl-c during domain request exit join")
+        accepted_handles: Any = worker._accepted_run_handles
+
+        class _ControlledHandle:
+            def __init__(self) -> None:
+                self._resources = SimpleNamespace(
+                    request_domains=(domain,),
+                    live_domains={},
+                    live_global_domains={},
+                )
+
+            def wait(self) -> None:
+                nonlocal calls
+                calls += 1
+                with worker._hierarchical_start_cv:
+                    accepted_handles.discard(self)
+                if calls == 1:
+                    try:
+                        raise CommTeardownDeferred("deferred across 2/2 chips")
+                    except CommTeardownDeferred as deferred:
+                        raise interrupt from deferred
+                raise terminal_error
+
+        handles = (_ControlledHandle(), _ControlledHandle())
+        try:
+            with pytest.raises(RuntimeError, match="terminal second run boom") as exc_info:
+                with domain.request():
+                    with worker._hierarchical_start_cv:
+                        accepted_handles.update(handles)
+
+            assert calls == 2
+            assert exc_info.value is terminal_error
+            assert domain._request_error is terminal_error
+            assert not isinstance(domain._request_error, KeyboardInterrupt)
+            assert not domain.freed
+            assert worker._comm_domain_error is None
+        finally:
+            with worker._hierarchical_start_cv:
+                for handle in handles:
+                    accepted_handles.discard(handle)
+            worker.close()
+
+
+@pytest.mark.timeout(30)
+def test_l3_domain_request_body_error_beats_interrupted_exit_drain(monkeypatch):
+    retired, release_pids = _install_deferred_release_gate(monkeypatch)
+    interrupt = KeyboardInterrupt("ctrl-c during domain request body failure unwind")
+    _inject_next_domain_free_interrupt(monkeypatch, interrupt)
+
+    with _domain_worker(3) as (worker, members):
+        domain = _retained(worker, members)
+        body_error = RuntimeError("domain request body failed")
+
+        def release_in_orch(orch, _args, _cfg):
+            orch.get_domain(domain.name).release()
+
+        try:
+            with pytest.raises(RuntimeError, match="domain request body failed") as exc_info:
+                with domain.request():
+                    worker.submit(release_in_orch)
+                    raise body_error
+
+            assert exc_info.value is body_error
+            assert domain._request_error is None
+            assert release_pids[0] == 2
+            first_round = set(release_pids[1:3])
+            assert len(first_round) == 2 and 0 not in first_round and os.getpid() not in first_round
+            assert not domain.freed
+            assert worker._comm_domain_error is None
+
+            retired.set()
+            domain.release()
+            assert release_pids[0] == 4
+            assert set(release_pids[3:5]) == first_round
+            assert domain.freed and not worker.live_domains
+            worker.close()
+        finally:
+            retired.set()
+
+
+def test_l3_close_surfaces_deferred_run_interrupt_when_teardown_retry_succeeds(monkeypatch):
+    worker = Worker(
+        level=3,
+        l2_transport="mailbox",
+        platform="a2a3sim",
+        runtime="tensormap_and_ringbuffer",
+        device_ids=[0, 1],
+        num_sub_workers=0,
+        comm_profile="sim",
+        global_device_ranks=[10, 20],
+    )
+    members = [1, 0]
+    interrupt = KeyboardInterrupt("ctrl-c during draining join before retry succeeds")
+    worker.init()
+    try:
+        domain = _retained(worker, members)
+        dw = worker._worker
+        assert dw is not None
+        calls = 0
+
+        class _DeferOnceThenSucceed:
+            def control_release_domain(self, chip_idx, req_name):
+                nonlocal calls
+                calls += 1
+                if calls <= len(members):
+                    raise CommTeardownDeferred(f"chip {chip_idx} busy")
+                return dw.control_release_domain(chip_idx, req_name)
+
+            def __getattr__(self, name):
+                return getattr(dw, name)
+
+        def release_in_orch(orch, _args, _cfg):
+            orch.get_domain(domain.name).release()
+
+        with monkeypatch.context() as patch:
+            _inject_next_domain_free_interrupt(patch, interrupt)
+            patch.setattr(worker, "_worker", _DeferOnceThenSucceed())
+            worker.submit(release_in_orch)
+            with pytest.raises(KeyboardInterrupt, match="ctrl-c during draining join") as exc_info:
+                worker.close()
+            assert exc_info.value is interrupt
+            assert domain.freed
+            assert worker._worker is None and not worker._chip_pids and not worker._chip_shms
+    finally:
+        try:
+            worker.close()
+        except KeyboardInterrupt as exc:
+            if exc is not interrupt:
+                raise
+
+
+def test_cleanup_journal_drive_prioritizes_terminal_over_deferred_join_interrupt():
+    journal = worker_mod.CleanupJournal()
+    terminal_error = RuntimeError("terminal journal boom")
+
+    def deferred_interrupt_cleanup():
+        try:
+            raise CommTeardownDeferred("deferred")
+        except CommTeardownDeferred as deferred:
+            raise KeyboardInterrupt("ctrl-c during journal retry") from deferred
+
+    def terminal_cleanup():
+        raise terminal_error
+
+    journal.add_once("domain-deferred", "d1", deferred_interrupt_cleanup)
+    journal.add_once("domain-deferred", "d2", terminal_cleanup)
+    assert journal.drive() is terminal_error
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("body_fails", [False, True], ids=["release-deferred", "preserve-body-error"])
+def test_l3_domain_request_exit_deferral_retries_across_two_ranks(monkeypatch, body_fails):
+    ctx = get_context("fork")
+    retired = ctx.Event()
+    release_pids = ctx.Array("q", 5)
+    run_loop = worker_mod._run_chip_main_loop
+
+    def gated_loop(cw, *args, **kwargs):
+        class ChipWithRetirementGate:
+            def __getattr__(self, name):
+                return getattr(cw, name)
+
+            def comm_release_domain_windows(self, *release_args, **release_kwargs):
+                with release_pids.get_lock():
+                    release_pids[0] += 1
+                    index = release_pids[0]
+                    if index < len(release_pids):
+                        release_pids[index] = os.getpid()
+                if not retired.is_set():
+                    raise CommTeardownDeferred("a URMA queue still has an active lease")
+                return cw.comm_release_domain_windows(*release_args, **release_kwargs)
+
+        return run_loop(ChipWithRetirementGate(), *args, **kwargs)
+
+    monkeypatch.setattr(worker_mod, "_run_chip_main_loop", gated_loop)
+    with _domain_worker(3) as (worker, members):
+        domain = _retained(worker, members)
+
+        def release_in_orch(orch, _args, _cfg):
+            orch.get_domain(domain.name).release()
+
+        try:
+            body_error = RuntimeError("domain request failed")
+            expected_type = RuntimeError if body_fails else CommTeardownDeferred
+            expected_message = "domain request failed" if body_fails else "deferred across 2/2 chips"
+            with pytest.raises(expected_type, match=expected_message) as observed:
+                with domain.request():
+                    worker.submit(release_in_orch)
+                    if body_fails:
+                        raise body_error
+            if body_fails:
+                assert observed.value is body_error
+            assert release_pids[0] == 2
+            first_round = set(release_pids[1:3])
+            assert len(first_round) == 2 and 0 not in first_round and os.getpid() not in first_round
+            assert domain._request_error is None
+            assert domain._request_owner is None
+            assert domain.released and not domain.freed
+            assert worker._comm_domain_error is None
+            assert worker._ordered_cleanup_error is None
+            with pytest.raises(RuntimeError, match="released"):
+                domain[0]
+            with pytest.raises(RuntimeError, match="released"):
+                domain.device_context(members[0])
+
+            retired.set()
+            domain.release()
+            assert release_pids[0] == 4
+            assert set(release_pids[3:5]) == first_round
+            assert domain.freed and not worker.live_domains
+            assert worker._comm_domain_error is None
+            assert worker._ordered_cleanup_error is None
+        finally:
+            retired.set()
+
+
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+def test_l3_close_draining_deferred_run_succeeds_when_retry_succeeds(domain_worker, monkeypatch):
+    worker, members = domain_worker
+    domain = _retained(worker, members)
+    release = _DeferredDomainRelease(worker._worker)
+    orig_teardown = worker._teardown_ready_tree
+
+    def release_in_orch(orch, _args, _cfg):
+        orch.get_domain(domain.name).release()
+
+    def stop_deferring_before_retry():
+        release.deferred = False
+        return orig_teardown()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_worker", release)
+        patch.setattr(worker, "_teardown_ready_tree", stop_deferring_before_retry)
+        run = worker.submit(release_in_orch)
+        worker.close()
+        worker.close()
+
+    assert domain.freed and domain._release_complete and not domain._release_deferred
+    assert worker._cleanup_journal.empty
+    assert worker.live_domains == {}
+    assert release.call_count == 2 * len(members)
+    with pytest.raises(CommTeardownDeferred):
+        run.wait()
+
+
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+@pytest.mark.parametrize("interrupt_join", [False, True], ids=["plain-deferral", "interrupted-join"])
+def test_l3_close_draining_deferred_run_surfaces_terminal_retry_failure(domain_worker, monkeypatch, interrupt_join):
+    worker, members = domain_worker
+    domain = _retained(worker, members)
+    dw = worker._worker
+    assert dw is not None
+    calls = 0
+
+    class _DeferThenFail:
+        def control_release_domain(self, chip_idx, req_name):
+            nonlocal calls
+            calls += 1
+            if calls <= len(members):
+                raise CommTeardownDeferred(f"chip {chip_idx} busy")
+            raise RuntimeError("terminal retry boom")
+
+        def __getattr__(self, name):
+            return getattr(dw, name)
+
+    def release_in_orch(orch, _args, _cfg):
+        orch.get_domain(domain.name).release()
+
+    with monkeypatch.context() as patch:
+        if interrupt_join:
+            _inject_next_domain_free_interrupt(patch, KeyboardInterrupt("ctrl-c during draining join"))
+        patch.setattr(worker, "_worker", _DeferThenFail())
+        run = worker.submit(release_in_orch)
+        with pytest.raises(RuntimeError, match="terminal retry boom") as exc_info:
+            worker.close()
+        assert not isinstance(exc_info.value, CommTeardownDeferred)
+        assert not isinstance(exc_info.value, KeyboardInterrupt)
+        assert worker._worker is None and not worker._chip_pids and not worker._chip_shms
+
+    assert not domain.freed
+    assert not worker._cleanup_journal.has_kind("domain-deferred")
+    assert worker._cleanup_journal.has_kind("domain-retirement")
+    expected_run_exc = KeyboardInterrupt if interrupt_join else CommTeardownDeferred
+    with pytest.raises(expected_run_exc):
+        run.wait()
+    worker._expected_domain_debt = True
+
+
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+def test_l3_release_interrupt_after_registration_wakes_waiter_and_retries(domain_worker, monkeypatch):
+    worker, members = domain_worker
+    domain = _retained(worker, members)
+    entered = threading.Event()
+    interrupt_gate = threading.Event()
+    orig_seal = task_interface_mod.seal_host_mappings
+    outcomes: list[object] = [None, None]
+
+    def interrupting_seal(mappings, *args, **kwargs):
+        if len(list(mappings)) == 0 and not entered.is_set():
+            entered.set()
+            assert interrupt_gate.wait(timeout=5.0)
+            raise KeyboardInterrupt("injected between registration and backend call")
+        return orig_seal(mappings, *args, **kwargs)
+
+    @contextmanager
+    def bypass_serialization(_handle):
+        yield
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(task_interface_mod, "seal_host_mappings", interrupting_seal)
+            patch.setattr(domain, "_release_scope", bypass_serialization)
+
+            def caller(idx):
+                try:
+                    domain.release()
+                    outcomes[idx] = "ok"
+                except BaseException as exc:  # noqa: BLE001
+                    outcomes[idx] = exc
+
+            t0 = threading.Thread(target=caller, args=(0,))
+            t0.start()
+            assert entered.wait(timeout=5.0)
+            attempt = domain._active_release_attempt
+            assert attempt is not None
+            orig_done = attempt.done
+            t1_waiting = threading.Event()
+
+            class _DoneProxy:
+                def set(self):
+                    orig_done.set()
+
+                def wait(self, timeout=None):
+                    t1_waiting.set()
+                    return orig_done.wait(timeout=timeout)
+
+            attempt.done = _DoneProxy()
+            t1 = threading.Thread(target=caller, args=(1,))
+            t1.start()
+            assert t1_waiting.wait(timeout=5.0)
+            interrupt_gate.set()
+            t0.join(timeout=5.0)
+            t1.join(timeout=5.0)
+            assert not t0.is_alive() and not t1.is_alive()
+            assert isinstance(outcomes[0], KeyboardInterrupt)
+            assert isinstance(outcomes[1], KeyboardInterrupt)
+            assert domain._active_release_attempt is None
+            assert not domain.freed
+
+        domain.release()
+        assert domain.freed
+        assert worker.live_domains == {}
+    finally:
+        interrupt_gate.set()
+        worker.close()
+
+
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+def test_l3_concurrent_release_interrupt_during_done_set_wakes_waiter_once(domain_worker, monkeypatch):
+    worker, members = domain_worker
+    domain = _retained(worker, members)
+    entered = threading.Event()
+    release_gate = threading.Event()
+    t1_waiting = threading.Event()
+    orig_release_now = worker._release_domain_now
+    backend_rounds = 0
+    set_calls = 0
+    outcomes: list[object] = [None, None]
+
+    def gated_release_now(handle):
+        nonlocal backend_rounds
+        backend_rounds += 1
+        entered.set()
+        assert release_gate.wait(timeout=5.0)
+        return orig_release_now(handle)
+
+    @contextmanager
+    def bypass_serialization(_handle):
+        yield
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_release_domain_now", gated_release_now)
+            patch.setattr(domain, "_release_scope", bypass_serialization)
+
+            def caller(idx):
+                try:
+                    domain.release()
+                    outcomes[idx] = "ok"
+                except BaseException as exc:  # noqa: BLE001
+                    outcomes[idx] = exc
+
+            t0 = threading.Thread(target=caller, args=(0,))
+            t0.start()
+            assert entered.wait(timeout=5.0)
+            attempt = domain._active_release_attempt
+            assert attempt is not None
+            orig_done = attempt.done
+
+            class _DoneProxy:
+                def set(self):
+                    nonlocal set_calls
+                    set_calls += 1
+                    if set_calls == 1:
+                        raise KeyboardInterrupt("injected during attempt.done.set()")
+                    orig_done.set()
+
+                def wait(self, timeout=None):
+                    t1_waiting.set()
+                    return orig_done.wait(timeout=timeout)
+
+            attempt.done = _DoneProxy()
+            t1 = threading.Thread(target=caller, args=(1,))
+            t1.start()
+            assert t1_waiting.wait(timeout=5.0)
+            release_gate.set()
+            t0.join(timeout=5.0)
+            t1.join(timeout=5.0)
+            assert not t0.is_alive() and not t1.is_alive()
+            assert isinstance(outcomes[0], KeyboardInterrupt)
+            assert outcomes[1] == "ok"
+            assert backend_rounds == 1
+            assert set_calls == 2
+            assert domain._active_release_attempt is None
+            assert domain.freed
+            assert worker.live_domains == {}
+    finally:
+        release_gate.set()
+        worker.close()
+
+
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+def test_l3_deferred_then_terminal_failure_clears_deferred_journal_entry(domain_worker, monkeypatch):
+    worker, members = domain_worker
+    failing = _retained(worker, members)
+    other: list[CommDomainHandle] = []
+    worker.run(lambda orch, _args, _cfg: other.append(orch.allocate_domain(**_request(members, name="other"))))
+    surviving = other[0]
+    dw = worker._worker
+    assert dw is not None
+    mode = "defer"
+
+    class _DeferThenTerminal:
+        def control_release_domain(self, chip_idx, req_name):
+            if mode == "defer":
+                raise CommTeardownDeferred(f"chip {chip_idx} busy")
+            if mode == "fail":
+                raise RuntimeError("terminal second attempt")
+            return dw.control_release_domain(chip_idx, req_name)
+
+        def __getattr__(self, name):
+            return getattr(dw, name)
+
+    worker._expected_domain_debt = True
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_worker", _DeferThenTerminal())
+        with pytest.raises(CommTeardownDeferred):
+            failing.release()
+        assert worker._cleanup_journal.has_kind("domain-deferred")
+
+        mode = "fail"
+        with pytest.raises(RuntimeError, match="terminal second attempt"):
+            failing.release()
+        assert not worker._cleanup_journal.has_kind("domain-deferred")
+        assert worker._cleanup_journal.has_kind("domain-retirement")
+
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        worker.close()
+    assert surviving.freed
+
+
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+def test_l3_close_mixed_deferred_and_terminal_domains_fences_buffers_until_retry(domain_worker, monkeypatch):
+    worker, members = domain_worker
+    dom_a = _retained(worker, members)
+    created: list[CommDomainHandle] = []
+    worker.run(
+        lambda orch, _args, _cfg: created.append(
+            orch.allocate_domain(**_request(members, name="dom_b", retain_after_run=True))
+        )
+    )
+    dom_b = created[0]
+    buf = worker.create_buffer(16)
+    assert worker._buffers
+
+    orig_release_now = worker._release_domain_now
+    calls = {"dom_a": 0, "dom_b": 0}
+    block_a = True
+    b_attempts = 0
+
+    def selective_release_now(handle):
+        nonlocal b_attempts
+        if handle is dom_a:
+            calls["dom_a"] += 1
+            if block_a:
+                raise CommTeardownDeferred("dom_a busy")
+        elif handle is dom_b:
+            calls["dom_b"] += 1
+            b_attempts += 1
+            if b_attempts == 1:
+                raise CommTeardownDeferred("dom_b busy")
+            raise RuntimeError("dom_b terminal retry boom")
+        return orig_release_now(handle)
+
+    worker._expected_domain_debt = True
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_release_domain_now", selective_release_now)
+        with pytest.raises(CommTeardownDeferred):
+            dom_a.release()
+        with pytest.raises(CommTeardownDeferred):
+            dom_b.release()
+        calls["dom_a"] = 0
+        calls["dom_b"] = 0
+
+        with pytest.raises(RuntimeError, match="dom_b terminal retry boom"):
+            worker.close()
+        assert calls["dom_a"] == 1
+        assert calls["dom_b"] == 1
+        assert worker._worker is not None and worker._buffers and buf is not None
+
+        block_a = False
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            worker.close()
+        assert dom_a.freed
+        assert not worker._buffers
+        assert worker._worker is None and not worker._chip_pids and not worker._chip_shms
+
+
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+def test_l3_close_unreleased_retained_domain_deferral_preserves_buffers_until_retry(domain_worker, monkeypatch):
+    worker, members = domain_worker
+    domain = _retained(worker, members)
+    _ = worker.create_buffer(16)
+    dw = worker._worker
+    assert dw is not None
+    defer = True
+
+    class _DeferUnreleased:
+        def control_release_domain(self, chip_idx, req_name):
+            if defer:
+                raise CommTeardownDeferred(f"chip {chip_idx} busy")
+            return dw.control_release_domain(chip_idx, req_name)
+
+        def __getattr__(self, name):
+            return getattr(dw, name)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_worker", _DeferUnreleased())
+        with pytest.raises(CommTeardownDeferred):
+            worker.close()
+        assert not domain.freed
+        assert domain._release_deferred
+        assert worker._worker is not None and worker._buffers and worker._chip_pids
+
+        defer = False
+        worker.close()
+        assert domain.freed
+        assert not domain._release_deferred
+        assert not worker._buffers
+        assert worker._worker is None and not worker._chip_pids and not worker._chip_shms
+
+
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+def test_l3_pending_release_completion_does_not_clobber_concurrent_deferral(domain_worker, monkeypatch):
+    worker, members = domain_worker
+    domain = _retained(worker, members)
+    release = _DeferredDomainRelease(worker._worker)
+    release.deferred = False
+    entered = threading.Event()
+    proceed = threading.Event()
+    orig_release = domain._release_fn
+    assert orig_release is not None
+
+    def delayed_pending_release(handle):
+        orig_release(handle)
+        entered.set()
+        assert proceed.wait(timeout=5.0)
+
+    run = worker.submit(lambda orch, _args, _cfg: orch.get_domain(domain.name))
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_worker", release)
+            patch.setattr(domain, "_release_fn", delayed_pending_release)
+            t = threading.Thread(target=domain.release)
+            t.start()
+            assert entered.wait(timeout=5.0)
+
+            release.deferred = True
+            with pytest.raises(CommTeardownDeferred):
+                run.wait()
+            assert domain._release_deferred
+
+            proceed.set()
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+            assert domain._release_deferred and not domain._release_complete and not domain.freed
+
+            release.deferred = False
+            domain.release()
+            assert domain.freed and not domain._release_deferred
+    finally:
+        proceed.set()
+        worker.close()
+
+
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+def test_l3_split_collective_deferral_and_success_is_terminal(domain_worker, monkeypatch):
+    worker, members = domain_worker
+    domain = _retained(worker, members)
+    dw = worker._worker
+    assert dw is not None
+
+    class _SplitDeferralBackend:
+        def control_release_domain(self, chip_idx, req_name):
+            if chip_idx == members[0]:
+                raise CommTeardownDeferred(f"chip {chip_idx} busy")
+
+        def __getattr__(self, name):
+            return getattr(dw, name)
+
+    worker._expected_domain_debt = True
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_worker", _SplitDeferralBackend())
+            with pytest.raises(RuntimeError, match="failed on 1/2 chips") as exc_info:
+                domain.release()
+            assert not isinstance(exc_info.value, CommTeardownDeferred)
+        assert worker._comm_domain_error is not None
+        assert not domain._release_deferred
+    finally:
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            worker.close()
+
+
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+def test_l3_global_domain_handle_deferral_uses_retryable_journal(domain_worker, monkeypatch):
+    worker, members = domain_worker
+    domain = _retained(worker, members)
+    res = worker_mod._RunResources()
+    res.retired = True
+    handle = GlobalCommDomainHandle(
+        name="global_dom",
+        members=(worker_mod.GlobalDomainMember(0, 0, members[0], 0),),
+        buffers=(),
+        domain_id=domain.allocation_id,
+        generation=1,
+        mapping_size=domain.mapping_size,
+        retain_after_run=True,
+        _release_fn=lambda candidate: worker._release_global_domain_handle(candidate, res),
+        _release_scope=worker._domain_release_scope,
+    )
+    defer = True
+    worker._live_global_domains[handle.name] = handle
+
+    def fake_free(candidate):
+        if defer:
+            raise CommTeardownDeferred("global peer busy")
+        candidate._mark_freed()
+        return True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_free_domain_after_fence", fake_free)
+        with pytest.raises(CommTeardownDeferred):
+            worker._release_global_domain_handle(handle, res)
+        assert worker._ordered_cleanup_error is None
+        assert worker._cleanup_journal.has_kind("domain-deferred")
+        assert handle._release_deferred
+
+        defer = False
+        handle.release()
+        assert handle.freed
+        assert not worker._cleanup_journal.has_kind("domain-deferred")
+    worker.close()

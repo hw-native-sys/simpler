@@ -229,6 +229,7 @@ struct alignas(128) PercounterControl {
     uint64_t task_timing_offset;  // Optional task-timing tail with one private row per lane.
     // The host upload clears these before either processor starts, including on replay.
     alignas(64) uint32_t rejected_exit[PLATFORM_MAX_CORES];
+    alignas(128) UrmaDrainReport urma_drain;
 };
 static_assert(
     offsetof(PercounterControl, async_registered) % 128 == 0,
@@ -239,6 +240,9 @@ static_assert(
     offsetof(PercounterControl, lane_error) / 128 != offsetof(PercounterControl, async_registered) / 128,
     "the supervisor's error word must not share a line with the counts lanes increment"
 );
+static_assert(offsetof(PercounterControl, urma_drain) % 128 == 0);
+static_assert(offsetof(PercounterControl, urma_drain) / 128 != offsetof(PercounterControl, lane_error) / 128);
+static_assert(offsetof(PercounterControl, urma_drain) / 128 != offsetof(PercounterControl, async_registered) / 128);
 static_assert(std::is_trivially_copyable_v<PercounterControl> && std::is_standard_layout_v<PercounterControl>);
 
 }  // namespace simpler::percounter

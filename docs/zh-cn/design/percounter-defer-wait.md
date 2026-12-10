@@ -5,25 +5,25 @@
 A5 `percounter` 的 kernel 可以登记完成条件后返回。物理 lane 继续执行其他任务；
 逻辑任务及 Graph shell 的完成计数器，等待所有条件满足后才发布。
 用户接口沿用 `get_async_ctx`、`save_expected_notification_counter` 和
-`register_completion_condition`，无需预先声明 kernel 是否会 defer。
+`register_completion_condition`。在 HBG 编排中，对可能登记条件的任务设置
+`launch_spec.set_may_defer(true)`，日历据此准备登记槽。
 
 ## 支持范围
 
 | 项目 | 合同 |
 | ---- | ---- |
 | 任务形状 | 普通 AIC/AIV、SPMD、MIX 掩码 3/5/6/7、sync-start cohort、Graph body、dispatch predicate |
-| 每次 kernel 调用的条件数 | 0 到 4；超出时返回 `ASYNC_WAIT_OVERFLOW` |
+| 每次 kernel 调用的条件数 | 0 到 64；超出时返回 `ASYNC_WAIT_OVERFLOW` |
 | COUNTER | 对齐的 int32 通知，非负阈值；负样本（含 `INT32_MIN`）保持 pending |
-| 其他可观察 token | SDMA event record 的单调阈值、CCU event 的消费式检查 |
-| 检查者 | 执行该 kernel 的 lane；AICPU 仅监督进度与终止 |
+| 其他可观察 token | SDMA event record 的单调阈值、CCU event 的消费式检查、URMA 队列的 BB/CQE 目标 |
+| 检查者 | 到达依赖边界的 Core 可以领取完成记录；phase 退出也会检查剩余登记 |
 | 用户要求 | kernel 返回后不再修改本次登记；通知必须有可推进的实际生产者 |
 
-SDMA 提交互斥字没有在本 runtime 中配置；能观察一个已有 token 不表示支持
-所有产生该 token 的提交接口。CPU 和设备共用当前记录格式，没有历史格式分支。
+CPU 和设备共用当前记录格式。SDMA 共享通道的提交由同一物理簇的互斥字串行化。
 
 ## 数据与资源
 
-每个 lane 有一份固定的 `AsyncGroupData` 注册区和四个 `DeferredCompletionEntry`。
+每个 lane 有一份固定的 `AsyncGroupData` 注册区，容纳 64 个 `DeferredCompletionEntry`。
 Host 在每份 prepared payload 的 `GlobalContext` 中预填同一个 lane 的注册区地址、
 边界和 run epoch；设备启动时初始化注册区并写回。正常 dispatch 不改这些地址。
 
@@ -32,14 +32,14 @@ Host 在每份 prepared payload 的 `GlobalContext` 中预填同一个 lane 的�
 `PercounterAsyncCompletion`。复制和注册区复位都完成写回后，注册区可供下一次调用使用。
 后续条件检查不占用注册区，因此等待任务的数量不会阻止通知 kernel 执行。
 
-完成记录按本次图的实际 `(task, block, subtask)` 调用数预留，每条 192 字节。
+完成记录按日历中可能延迟完成的 `(task, block, subtask)` 调用数预留。
 每次调用至多产生一条记录，因此即使所有调用都 defer，也不会因固定 per-lane 槽数耗尽而等待。
 Graph 的调用数来自每个实例的 body 形状；MIX 的每个活跃 subtask 单独计数。
 记录只在实际发生 defer 时分配和初始化；Host 上传前缀不包含这些记录。
 
 每条记录保存任务、shell、sink 标志、尚未满足的条件位图和条件副本。
-每个 lane 独占自己的链表，链接使用区域内的索引加一，零为空。
-无跨 lane 的条件记录访问或复用；条件满足时从链表摘除。
+记录位于 GM，完成链表通过相对索引链接，零为空。观察依赖的 Core 可以领取记录。
+同一时刻由一个 Core 检查该记录并发布完成。
 
 ## 执行与发布
 
@@ -47,7 +47,7 @@ Graph 的调用数来自每个实例的 body 形状；MIX 的每个活跃 subtas
 2. kernel 使用既有接口向固定注册区登记；kernel 返回的 store barrier 先于状态读取。
 3. 有条件时校验类型、对齐、阈值、保留字段、登记错误及未结束的 reservation。
 4. 分配完成记录、复制条件和发布目标、复位注册区，并完成相关 cache writeback。
-5. lane 在 checkpoint 轮询自己的链表。无 pending 记录时只检查本地空链表标记。
+5. 观察依赖的 Core 领取待结算记录。phase 退出检查尚未结算的记录。
 6. 条件全部满足后补上本调用的完成份额；若是 body sink，同时补上 shell 的份额。
 
 COUNTER 的 pending 检查只做一次 GM 样本读取和有符号范围/阈值比较。
@@ -102,7 +102,8 @@ HBG 在 bind 时发布 Graph。AICPU 根据本次调用准备参数，日历 lan
 `tests/st/a5/host_build_graph/defer_wait_shapes` 验证普通/SPMD/MIX/cohort/Graph/谓词形状。
 `tests/st/a5/host_build_graph/async_completion` 验证 64 条条件的容量、Counter 通知和 SDMA 完成。
 URMA 设备侧单测验证发送者与队列行匹配，以及 CQ 结算时的回绕和错误处理。
-Host 当前发布空的 HBG URMA 绑定，实际 HBG Run 尚不开放 URMA 提交。
+Host 发布日历时将本次 Run 的 URMA 通信域写入绑定表，设备据此提交请求。没有 URMA 域时绑定表为空。
+Host 源 URMA 传输已在 DT 的 UB 链路验证，A5 HCCS 链路仍待实机验证。
 CPU 测试还验证末尾 defer 的退出门槛和 group 乱序结算。
 
 性能比较分别报告无 defer 的主线 percounter 与当前实现，以及含 defer 的对应工作负载。

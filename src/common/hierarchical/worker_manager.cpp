@@ -10,6 +10,7 @@
  */
 
 #include "worker_manager.h"
+#include "worker/comm_teardown_error.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -1923,6 +1924,9 @@ void LocalMailboxEndpoint::wait_control_done(const char *op_name, double timeout
         write_mailbox_state(consumed_state);
         if (err == COMM_RECLAMATION_MARKER_CLEANUP_FAILED) {
             throw CommMarkerCleanupError(std::string(op_name) + " failed on child: " + msg);
+        }
+        if (err == MAILBOX_ERROR_DEFERRED && consumed_state == MailboxState::IDLE) {
+            throw CommTeardownDeferred(std::string(op_name) + " deferred on child: " + msg);
         }
         throw std::runtime_error(std::string(op_name) + " failed on child: " + msg);
     }

@@ -83,6 +83,8 @@ enum {
     SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_PUBLICATION = PTO_RUNTIME_ERR_BASE - 10,
     /* Ordinary execution continued after a recoverable Core Swimlane setup failure. */
     SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION = PTO_RUNTIME_ERR_BASE - 11,
+    /* The Run has no valid URMA retirement proof. Queue and operand ownership stays unresolved. */
+    SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED = PTO_RUNTIME_ERR_BASE - 12,
 };
 
 /**

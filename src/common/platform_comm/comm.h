@@ -430,6 +430,18 @@ int comm_prepare_ccu_run(
 int comm_release_domain_windows(CommHandle h, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank);
 
 /**
+ * Participate in the collective domain-release readiness vote as not locally ready
+ * without freeing any windows so peers defer together and retry safely.
+ */
+int comm_defer_domain_release_vote(CommHandle h, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank);
+
+/**
+ * Participate in the collective communicator-destroy readiness vote as not locally
+ * ready without tearing down the communicator so peers defer together and retry.
+ */
+int comm_defer_destroy_vote(CommHandle h);
+
+/**
  * Roll back an unpublished domain without a release collective. The parent
  * must have joined all allocation requests and proved the domain was never
  * exposed to device users. Successful participants can abort even when another
@@ -502,8 +514,9 @@ void comm_notify_cleanup_failed(CommHandle h);
 /**
  * Destroy the communicator and release all resources.
  *
- * The handle is consumed except when COMM_RECLAMATION_UNCONFIRMED is returned.
- * That result retains the owner and its dependent stream/device environment.
+ * COMM_DOMAIN_ADMISSION_STOPPED refuses destruction before releasing anything, so the handle can be retried.
+ * COMM_RECLAMATION_UNCONFIRMED retains the owner and its dependent stream/device environment for teardown.
+ * Other outcomes consume the handle.
  *
  * @param h  Handle from comm_init().
  * @return 0 on success, non-zero on failure.

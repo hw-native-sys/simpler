@@ -739,6 +739,7 @@ private:
     using CreateCommStreamFn = void *(*)(void *);
     using DestroyCommStreamFn = int (*)(void *, void *);
     using CommInitFn = void *(*)(int, int, void *, const char *);
+    using BindUrmaCommFn = void (*)(DeviceContextHandle, void *);
     using CommAllocWindowsFn = int (*)(void *, size_t, uint64_t *);
     using CommGetLocalWindowBaseFn = int (*)(void *, uint64_t *);
     using CommGetWindowSizeFn = int (*)(void *, size_t *);
@@ -778,21 +779,30 @@ private:
         uint64_t device_ctx = 0;
         uint64_t local_window_base = 0;
         size_t window_size = 0;
+        int nranks = 0;
     };
 
     void *create_comm_stream_checked(const char *op_name);
     int destroy_comm_stream_best_effort(void *stream, int *rc);
     CommSession *find_comm_session(uint64_t comm_handle);
-    CommSession *create_comm_session(void *handle, void *stream, bool is_base);
+    CommSession *create_comm_session(void *handle, void *stream, bool is_base, int nranks = 0);
     int destroy_comm_session(CommSession &session);
+    int destroy_comm_sessions();
     void release_domain_windows(
         uint64_t comm_handle, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank, bool abort_initialization
+    );
+    enum class CommReleaseMode { LocalAbort, Collective, CollectiveWithVote };
+    template <typename Begin, typename Vote, typename Release, typename Finish>
+    int run_comm_release(
+        void *handle, bool has_owner, CommReleaseMode mode, const char *invalid_owner, Begin begin, Vote vote,
+        Release release, Finish finish
     );
     uint64_t create_base_comm(int rank, int nranks, const std::string &rootinfo_path);
     int clear_comm_sessions();
     bool has_recoverable_ccu_runs() const noexcept;
     void notify_comm_session_cleanup_failed(const CommSession &session) const noexcept;
     void notify_comm_cleanup_failed() const noexcept;
+    void notify_untracked_comm_handle_cleanup_failed(void *handle) const noexcept;
     void retain_unconfirmed_comm_cleanup() noexcept;
     void retain_unconfirmed_ccu_cleanup() noexcept;
     void retain_unconfirmed_comm_stream(void *stream);
@@ -803,6 +813,9 @@ private:
     void observe_native_ccu_producers();
     void fence_chip_run_lane_impl(bool require_peer_barrier) noexcept;
     void release_standalone_ccu_fence() noexcept;
+    bool has_irrecoverable_comm_failure() const noexcept;
+    bool has_retryable_comm_deferral() const noexcept;
+    void require_comm_reclamation_permanently_safe() const;
     void require_comm_reclamation_safe() const;
 
     std::shared_ptr<RuntimeModule> runtime_module_;
@@ -924,6 +937,7 @@ private:
     CreateCommStreamFn create_comm_stream_fn_ = nullptr;
     DestroyCommStreamFn destroy_comm_stream_fn_ = nullptr;
     CommInitFn comm_init_fn_ = nullptr;
+    BindUrmaCommFn bind_urma_comm_fn_ = nullptr;
     CommAllocWindowsFn comm_alloc_windows_fn_ = nullptr;
     CommGetLocalWindowBaseFn comm_get_local_window_base_fn_ = nullptr;
     CommGetWindowSizeFn comm_get_window_size_fn_ = nullptr;
@@ -932,6 +946,7 @@ private:
     CommAllocHostDomainWindowsFn comm_alloc_host_domain_windows_fn_ = nullptr;
     CommReleaseDomainWindowsFn comm_release_domain_windows_fn_ = nullptr;
     CommReleaseDomainWindowsFn comm_abort_domain_windows_fn_ = nullptr;
+    CommReleaseDomainWindowsFn comm_defer_domain_release_vote_fn_ = nullptr;
     using CommRegisterDomainCcuFn = int (*)(
         void *, uint64_t, uint64_t, uint32_t, const void *, size_t, const uint8_t *, const uint8_t *, uint64_t *
     );
@@ -954,6 +969,7 @@ private:
     CommBarrierFn comm_barrier_fn_ = nullptr;
     CommNotifyCleanupFailedFn comm_notify_cleanup_failed_fn_ = nullptr;
     CommDestroyFn comm_destroy_fn_ = nullptr;
+    CommDestroyFn comm_defer_destroy_vote_fn_ = nullptr;
     KernelSupportedFn kernel_supported_fn_ = nullptr;
     KernelInitFn kernel_init_fn_ = nullptr;
     KernelPrepareCallableFn kernel_prepare_callable_fn_ = nullptr;
@@ -961,9 +977,11 @@ private:
     void *device_ctx_ = nullptr;
     std::vector<CommSession> comm_sessions_;
     std::unordered_map<uint64_t, size_t> comm_session_index_;
+    std::unordered_set<uint64_t> consumed_comm_handles_;
     std::unordered_set<uint64_t> global_domain_ids_;
     std::unordered_set<uint64_t> unmapped_global_domain_ids_;
     uint64_t base_comm_handle_ = 0;
+    bool pending_session_marker_error_ = false;
     // Only matching, confirmed stream stop retires a launched CCU generation.
     std::set<std::tuple<uint64_t, uint64_t, uint64_t>> unstopped_ccu_runs_;
     std::set<std::tuple<uint64_t, uint64_t, uint64_t>> unconfirmed_ccu_runs_;
@@ -1060,7 +1078,7 @@ private:
         bool permits_prepared_successor{false};
     };
     /** What the storage tag says after a finalize that reached the C entry. */
-    enum class RunStorageTag : uint8_t { Destroyed, Canonical, Noncanonical };
+    enum class RunStorageTag : uint8_t { Destroyed, Canonical, Retained, Noncanonical };
     /** Which operation a lease is being taken for; decides blocking and the admitted phases. */
     enum class NativeRunOp : uint8_t {
         Launch,

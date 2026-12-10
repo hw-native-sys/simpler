@@ -20,6 +20,7 @@
 #include "common/chip_swimlane_extension.h"
 #include "common/calendar_phase_exchange.h"
 #include "common/launch_entry_args.h"
+#include "platform_comm/urma_run_lease.h"
 #include "host/scheduler_notifications.h"
 
 /**
@@ -336,6 +337,8 @@ public:
 
     void set_calendar_phase_group(const CalendarPhaseGroup *group) { calendar_phase_group_ = group; }
     const CalendarPhaseGroup *calendar_phase_group() const { return calendar_phase_group_; }
+
+    UrmaRunLease urma;
 
     bool launch_owns_execution_image() const { return ops_->launch_owns_execution_image; }
     CalendarFeedbackMode calendar_feedback_mode() const { return calendar_feedback_mode_; }

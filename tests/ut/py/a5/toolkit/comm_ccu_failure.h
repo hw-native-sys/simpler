@@ -108,6 +108,7 @@ add_ccu_abort_registration(CommHandle h, uint64_t id, uint32_t mission_count = 1
 
 static void test_ccu_abort_retry(const std::string &failure) {
     CommHandle_ h{};
+    h.nranks = 1;
     char folder[] = "/tmp/simpler-ccu-retry-XXXXXX";
     assert(mkdtemp(folder));
     h.rootinfo_path = std::string(folder) + "/root";

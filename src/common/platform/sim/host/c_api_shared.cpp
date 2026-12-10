@@ -712,21 +712,37 @@ int device_domain_owner_registered_ctx(DeviceContextHandle ctx, uint64_t session
     }
 }
 
+static int domain_release_start_rc(CallerDeviceBuffers::DomainReleaseStartStatus status) {
+    switch (status) {
+    case CallerDeviceBuffers::DomainReleaseStartStatus::Reserved:
+        return 0;
+    case CallerDeviceBuffers::DomainReleaseStartStatus::Busy:
+        return SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
+    case CallerDeviceBuffers::DomainReleaseStartStatus::InvalidState:
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
+    return PTO_RUNTIME_ERR_INVALID_STATE;
+}
+
+static bool valid_domain_release_outcome(int outcome) {
+    return outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED || outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED ||
+           outcome == SIMPLER_DOMAIN_RELEASE_UNCONFIRMED;
+}
+
 int device_begin_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session) {
     if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
-        return static_cast<SimDeviceRunnerBase *>(ctx)->begin_domain_session_release(session) ?
-                   0 :
-                   PTO_RUNTIME_ERR_INVALID_STATE;
+        return domain_release_start_rc(static_cast<SimDeviceRunnerBase *>(ctx)->start_domain_session_release(session));
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 }
 
-int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int confirmed) {
+int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int outcome) {
     if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    if (!valid_domain_release_outcome(outcome)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     try {
-        return static_cast<SimDeviceRunnerBase *>(ctx)->finish_domain_session_release(session, confirmed != 0) ?
+        return static_cast<SimDeviceRunnerBase *>(ctx)->finish_domain_session_release(session, outcome) ?
                    0 :
                    PTO_RUNTIME_ERR_INVALID_STATE;
     } catch (...) {
@@ -737,20 +753,19 @@ int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t s
 int device_begin_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation) {
     if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
-        return static_cast<SimDeviceRunnerBase *>(ctx)->begin_domain_buffer_release(session, allocation) ?
-                   0 :
-                   PTO_RUNTIME_ERR_INVALID_STATE;
+        return domain_release_start_rc(
+            static_cast<SimDeviceRunnerBase *>(ctx)->start_domain_buffer_release(session, allocation)
+        );
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 }
 
-int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int confirmed) {
+int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int outcome) {
     if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    if (!valid_domain_release_outcome(outcome)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     try {
-        return static_cast<SimDeviceRunnerBase *>(ctx)->finish_domain_buffer_release(
-                   session, allocation, confirmed != 0
-               ) ?
+        return static_cast<SimDeviceRunnerBase *>(ctx)->finish_domain_buffer_release(session, allocation, outcome) ?
                    0 :
                    PTO_RUNTIME_ERR_INVALID_STATE;
     } catch (...) {
@@ -1112,7 +1127,7 @@ static SimNativeRunContext *native_run_context(DeviceContextHandle ctx, RuntimeH
     if (ctx == nullptr || runtime == nullptr) return nullptr;
     uint64_t magic = 0;
     std::memcpy(&magic, runtime, sizeof(magic));
-    if (magic != SimNativeRunContext::kMagic) {
+    if (!is_live_native_run_magic(magic)) {
         LOG_ERROR("%s: runtime does not contain a prepared native run", operation);
         return nullptr;
     }
@@ -1206,7 +1221,7 @@ static int prepare_native_run(
     }
     uint64_t magic = 0;
     std::memcpy(&magic, runtime, sizeof(magic));
-    if (magic == SimNativeRunContext::kMagic) {
+    if (is_live_native_run_magic(magic)) {
         LOG_ERROR("simpler_prepare_run: runtime already contains a prepared run; finalize it before reuse");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -1731,6 +1746,7 @@ int simpler_run(
     if (rc != 0) return rc;
     rc = simpler_launch_run(ctx, runtime);
     if (rc == 0) rc = simpler_wait_run(ctx, runtime);
+    if (rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE) return rc;
     int finalize_rc = simpler_finalize_run(ctx, runtime);
     return finalize_rc != 0 ? finalize_rc : rc;
 }

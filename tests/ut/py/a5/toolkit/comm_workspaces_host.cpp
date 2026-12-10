@@ -370,6 +370,11 @@ static void test_peer_import_rollback(CommHandle h, uint64_t &next_id) {
             marker << "1";
             assert(marker.good());
         }
+        assert(
+            file_marker_handshake::publish_marker(
+                barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(id, "release_vote_0"), 1), "R"
+            )
+        );
         uint64_t base = 0;
         size_t size = 0;
         const int rc = comm_alloc_domain_windows(h, id, ranks, 2, 0, 4096, mask, &ctx, &base, &size);
@@ -668,6 +673,12 @@ static void test_host_domain(const std::string &scenario) {
         assert(subcomm_creates == 1 && ctx != 0 && base != 0);
         const auto release = domain_barrier_tag(2, "release");
         assert(file_marker_handshake::publish_marker(barrier_marker_path(h->rootinfo_path, h->run_token, release, 0)));
+        const auto release_vote = domain_barrier_tag(2, "release_vote_0");
+        assert(
+            file_marker_handshake::publish_marker(
+                barrier_marker_path(h->rootinfo_path, h->run_token, release_vote, 0), "R"
+            )
+        );
         assert(comm_release_domain_windows(peer.get(), 2, 2, 1) == 0);
         assert(peer->domain_allocations.empty() && mappings.empty() && registered_hosts.empty());
         std::filesystem::remove_all(folder);
@@ -680,6 +691,11 @@ static void test_host_domain(const std::string &scenario) {
             std::ofstream marker(barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(0, phase), 1));
             marker << "1";
         }
+        assert(
+            file_marker_handshake::publish_marker(
+                barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(0, "release_vote_0"), 1), "R"
+            )
+        );
         assert(comm_alloc_domain_windows(h.get(), 0, ranks, 2, 0, 4096, 2, &device_context, &base, &size) == 0);
         base = size = 0;
         assert(live[1] == 1);
@@ -803,6 +819,11 @@ static void test_host_domain(const std::string &scenario) {
         std::ofstream marker(barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(1, phase), 1));
         marker << "1";
     }
+    assert(
+        file_marker_handshake::publish_marker(
+            barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(1, "release_vote_0"), 1), "R"
+        )
+    );
     if (fail_host_unregister) {
         assert(file_marker_handshake::publish_failure(file_marker_handshake::failure_path(h->rootinfo_path, 1)));
         if (destroy) {
@@ -811,6 +832,11 @@ static void test_host_domain(const std::string &scenario) {
                     file_marker_handshake::publish_marker(barrier_marker_path(h->rootinfo_path, h->run_token, tag, 1))
                 );
             }
+            assert(
+                file_marker_handshake::publish_marker(
+                    barrier_marker_path(h->rootinfo_path, h->run_token, "destroy_vote_0", 1), "R"
+                )
+            );
         }
         const int cleanup_rc = destroy ? comm_destroy(h.get()) :
                                abort   ? comm_abort_domain_windows(h.get(), 1, 2, 0) :
@@ -894,6 +920,11 @@ static void test_host_mte_domain(const std::string &scenario) {
                     barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(id, phase), 1)
                 )
             );
+        assert(
+            file_marker_handshake::publish_marker(
+                barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(id, "release_vote_0"), 1), "R"
+            )
+        );
     };
     auto allocate = [&](uint64_t id, uint64_t &context) {
         prepare_peer(id);
@@ -1121,6 +1152,12 @@ int main(int argc, char **argv) {
                 marker << "1";
                 assert(marker.good());
             }
+            assert(
+                file_marker_handshake::publish_marker(
+                    barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(id, "release_vote_0"), 1),
+                    "R"
+                )
+            );
         }
         uint64_t base = 0;
         size_t size = 0;
@@ -1355,6 +1392,11 @@ int main(int argc, char **argv) {
             )
         );
     }
+    assert(
+        file_marker_handshake::publish_marker(
+            file_marker_handshake::marker_path(h->rootinfo_path, h->run_token, "destroy_vote_0", 1), "R"
+        )
+    );
     assert(comm_destroy(h) == 0);
     assert(live[0] == 0 && live[1] == 0 && live[2] == 0);
     assert(mappings.empty() && physical_handles == 0);

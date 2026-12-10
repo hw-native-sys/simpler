@@ -529,11 +529,17 @@ inline int publish_calendar_state(
     const uint64_t calendar_offset = (layout.total_size + alignment - 1) & ~(alignment - 1);
     const size_t calendar_upload = calendar.bytes.size();
     const uint64_t calendar_end = calendar_offset + calendar_header.execution_bytes;
-    uint64_t allocation_size = calendar_end;
+    uint64_t bindings_offset = 0;
+    uint64_t bindings_end = calendar_end;
+    const auto &urma_domains = api->urma.domains;
+    const int bindings_rc =
+        checked_urma_bindings_layout(calendar_end, urma_domains.size(), &bindings_offset, &bindings_end);
+    if (bindings_rc != 0) return bindings_rc;
+    uint64_t allocation_size = bindings_end;
     uint64_t dump_offset = 0;
     if (dump.layout.total_size != 0) {
-        if (calendar_end > SIZE_MAX - alignment) return PTO_RUNTIME_ERR_INTERNAL;
-        dump_offset = (calendar_end + alignment - 1) & ~(alignment - 1);
+        if (bindings_end > SIZE_MAX - alignment) return PTO_RUNTIME_ERR_INTERNAL;
+        dump_offset = (bindings_end + alignment - 1) & ~(alignment - 1);
         if (dump.layout.total_size > SIZE_MAX - dump_offset) return PTO_RUNTIME_ERR_INTERNAL;
         allocation_size = dump_offset + dump.layout.total_size;
     }
@@ -655,6 +661,19 @@ inline int publish_calendar_state(
         auto *control = region_at<PercounterControl>(host_base, layout.control_offset);
         control->calendar_sample_epoch = collect_sample ? api->run_epoch() : 0;
         control->calendar_sample_completed_epoch = 0;
+        if (!urma_domains.empty()) {
+            auto *bindings = region_at<UrmaRunBinding>(host_base, bindings_offset);
+            for (size_t i = 0; i < urma_domains.size(); ++i)
+                bindings[i] = urma_domains[i].binding;
+            control->urma = {bindings_offset - layout.control_offset, static_cast<uint32_t>(urma_domains.size()), 0};
+            control->urma_drain = {};
+            api->urma.report_address = device_base + layout.control_offset + offsetof(PercounterControl, urma_drain);
+            api->urma.report_epoch = control->async_run_epoch;
+            runtime->add_pending_metadata(
+                static_cast<std::byte *>(device_state) + bindings_offset, bindings, bindings_end - bindings_offset,
+                HostPhaseKind::Count, {}
+            );
+        }
         control->calendar_offset = calendar_offset - layout.control_offset;
         control->image_bytes = allocation_size - layout.control_offset;
         control->profiling_address = reinterpret_cast<uint64_t>(device_profiling);

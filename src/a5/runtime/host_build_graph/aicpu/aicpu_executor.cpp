@@ -23,6 +23,7 @@
 #include "args_dump_service.h"
 #include "calendar_task_timing.h"
 #include "supervisor.h"
+#include "urma_shutdown_drain.h"
 #include "aicore_scheduler_error.h"
 #include "aicpu/aicpu_device_config.h"
 #include "aicpu/cache_maintenance.h"
@@ -65,6 +66,12 @@ static uint64_t scheduler_timeout_cycles() {
     const int32_t timeout_ms = get_scheduler_timeout_ms();
     return timeout_ms > 0 ? static_cast<uint64_t>(timeout_ms) * (PLATFORM_PROF_SYS_CNT_FREQ / 1000) :
                             SCHEDULER_TIMEOUT_CYCLES;
+}
+
+static UrmaDrainState finish_urma_queues(Runtime *runtime, bool cores_retired) {
+    auto *control = simpler::percounter::percounter_control(runtime);
+    if (control == nullptr || control->urma.count == 0) return UrmaDrainState::READY;
+    return simpler::percounter::drain_urma_on_shutdown(*control, scheduler_timeout_cycles(), cores_retired);
 }
 
 template <typename Predicate>
@@ -230,6 +237,7 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
             const int32_t shutdown_rc =
                 abort_aicore_startup(runtime, get_platform_regs(), get_platform_run_result_epoch());
             terminal_.record_participant(-SIMPLER_ERROR_INVALID_ARGS, shutdown_rc);
+            (void)finish_urma_queues(runtime, shutdown_rc == 0);
             terminal_publisher_.take(run_terminal_select(false, read_runtime_status(runtime), terminal_), nullptr, 0);
             handoff_run_terminal();
         }
@@ -425,6 +433,7 @@ int32_t AicpuExecutor::finish_failed_init(Runtime *runtime, int32_t shutdown_rc)
     const int32_t nthreads = aicpu_thread_num_;
     const bool last = init_failure_arrived_.fetch_add(1, std::memory_order_acq_rel) + 1 == nthreads;
     if (last) {
+        (void)finish_urma_queues(runtime, aicore_lifecycle_.cores_retired());
         terminal_publisher_.take(run_terminal_select(false, header_status, terminal_), nullptr, 0);
         if (args_dump_services_allocated_this_init_ && aicore_lifecycle_.cores_retired()) {
             for (int32_t thread = 0; thread < args_dump_service_count_; ++thread)
@@ -457,6 +466,8 @@ int32_t AicpuExecutor::finish_failed_init(Runtime *runtime, int32_t shutdown_rc)
                    return !init_failed_.load(std::memory_order_acquire);
                })) {
         record_lifecycle_timeout(runtime, "initialization barrier");
+        while (init_failed_.load(std::memory_order_acquire))
+            SPIN_WAIT_HINT();
     }
     return init_rc;
 }
@@ -550,6 +561,9 @@ int32_t AicpuExecutor::snapshot_run_terminal(Runtime *runtime, bool cores_retire
     // A lane can report an error after publishing its final completion.
     // After the shutdown partitions arrive, one settle covers every lane.
     const int32_t header_status = settle_run_error(runtime);
+    const auto urma_state = finish_urma_queues(runtime, cores_retired);
+    if (urma_state != UrmaDrainState::READY && header_status == 0 && !terminal_.has_failure())
+        terminal_.record_participant(0, SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED);
     // The header is one cache line a core may still be writing when retirement
     // was not proved, so what it returns cannot make such a run Ok. It can
     // still make it worse: `run_terminal_select` reports a header or

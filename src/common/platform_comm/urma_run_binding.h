@@ -14,8 +14,46 @@
 #include <stdint.h>
 #include <type_traits>
 
-// The AIV queue reader returns one of these values in its 32-bit result word.
 enum class UrmaQueueState : uint32_t { PENDING = 0, READY = 1, FAILED = 2 };
+
+enum class UrmaDrainState : uint32_t { UNPROVEN = 0, READY, CORES_NOT_RETIRED, TIMED_OUT, FAILED };
+
+enum class UrmaDrainReason : uint32_t {
+    NONE = 0,
+    BINDING,
+    WORKSPACE,
+    QUEUE_METADATA,
+    QUEUE_READ,
+    OWNER,
+    QUEUE_COUNTERS,
+    CQE_PENDING,
+    CQE_ERROR,
+    CQE_PREFIX,
+    PUBLISH,
+    BUDGET,
+};
+
+// The last AICPU participant publishes the epoch after the verdict and its diagnostic fields.
+struct alignas(64) UrmaDrainReport {
+    uint64_t completed_epoch{0};
+    UrmaDrainState state{UrmaDrainState::UNPROVEN};
+    uint32_t domain_index{0};
+    uint32_t row{0};
+    uint32_t sq_head{0};
+    uint32_t sq_tail{0};
+    uint32_t cq_tail{0};
+    uint32_t sq_depth{0};
+    uint32_t cq_depth{0};
+    UrmaDrainReason reason{UrmaDrainReason::NONE};
+    int32_t cqe_error{0};
+    uint64_t owner{0};
+    uint64_t reserved{0};
+};
+static_assert(std::is_trivially_copyable_v<UrmaDrainReport> && std::is_standard_layout_v<UrmaDrainReport>);
+static_assert(sizeof(UrmaDrainReport) == 64 && alignof(UrmaDrainReport) == 64);
+static_assert(__builtin_offsetof(UrmaDrainReport, completed_epoch) == 0);
+static_assert(__builtin_offsetof(UrmaDrainReport, state) == 8);
+static_assert(__builtin_offsetof(UrmaDrainReport, owner) == 48);
 
 // Independent queue claims occupy separate A5 GM contention units.
 struct alignas(128) UrmaRowOwner {

@@ -58,6 +58,7 @@
 #include <vector>
 
 #include "arg_direction.h"
+#include "comm_teardown_error.h"
 #include "call_argument_snapshot.h"
 #include "callable.h"
 #include "callable_protocol.h"
@@ -2201,6 +2202,7 @@ NB_MODULE(_task_interface, m) {
     nb::exception<CoreSwimlaneCaptureFailed>(m, "CoreSwimlaneCaptureFailed", PyExc_RuntimeError);
     nb::exception<RunPreparationRefused>(m, "RunPreparationRefused", PyExc_RuntimeError);
     nb::exception<CommMarkerCleanupError>(m, "CommMarkerCleanupError", PyExc_RuntimeError);
+    nb::exception<CommTeardownDeferred>(m, "CommTeardownDeferred", PyExc_RuntimeError);
 
     // --- DataType enum ---
     nb::enum_<DataType>(m, "DataType")

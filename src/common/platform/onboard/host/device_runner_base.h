@@ -78,6 +78,7 @@
 #include "host/diagnostic_credit_signal.h"
 #include "host/device_fault_monitor.h"
 #include "host/device_health_state.h"
+#include "platform_comm/urma_run_lease.h"
 #include "host/dfx_run_config.h"
 #include "host/caller_device_buffers.h"
 #include "host/child_memory_host_view.h"
@@ -405,7 +406,7 @@ public:
     // device and RTS context without changing them. Also used for abandoning
     // an unlaunched run.
     int enter_run_thread();
-    int validate_caller_stream(rtStream_t caller);
+    int validate_caller_stream(rtStream_t caller, bool reject_capture = false);
     // A borrowed environment must be current before resource mutation. An
     // owned environment has no caller binding to validate; enter_run_thread
     // performs its thread attachment before device work.
@@ -547,21 +548,39 @@ public:
         return caller_device_buffers_.has_domain_owner(session, allocation);
     }
 
+    CallerDeviceBuffers::DomainReleaseStartStatus start_domain_session_release(uint64_t session) {
+        return caller_device_buffers_.start_domain_session_release(session);
+    }
+
     bool begin_domain_session_release(uint64_t session) {
         return caller_device_buffers_.begin_domain_session_release(session);
     }
 
-    bool finish_domain_session_release(uint64_t session, bool confirmed) {
-        return caller_device_buffers_.finish_domain_session_release(session, confirmed);
+    bool finish_domain_session_release(uint64_t session, int outcome) {
+        if (outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED)
+            return caller_device_buffers_.defer_domain_session_release(session);
+        if (outcome != SIMPLER_DOMAIN_RELEASE_CONFIRMED && outcome != SIMPLER_DOMAIN_RELEASE_UNCONFIRMED) return false;
+        return caller_device_buffers_.finish_domain_session_release(
+            session, outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED
+        );
+    }
+
+    CallerDeviceBuffers::DomainReleaseStartStatus start_domain_buffer_release(uint64_t session, uint64_t allocation) {
+        return caller_device_buffers_.start_domain_release(session, allocation);
     }
 
     bool begin_domain_buffer_release(uint64_t session, uint64_t allocation) {
         return caller_device_buffers_.begin_domain_release(session, allocation);
     }
 
-    bool finish_domain_buffer_release(uint64_t session, uint64_t allocation, bool confirmed) {
-        return confirmed ? caller_device_buffers_.finish_domain_release(session, allocation) :
-                           caller_device_buffers_.mark_domain_release_unconfirmed(session, allocation);
+    bool finish_domain_buffer_release(uint64_t session, uint64_t allocation, int outcome) {
+        if (outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED)
+            return caller_device_buffers_.defer_domain_release(session, allocation);
+        if (outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED)
+            return caller_device_buffers_.finish_domain_release(session, allocation);
+        if (outcome == SIMPLER_DOMAIN_RELEASE_UNCONFIRMED)
+            return caller_device_buffers_.mark_domain_release_unconfirmed(session, allocation);
+        return false;
     }
 
     /** Detach only the exact currently reserved capture carrier from its retained references. */
@@ -1316,7 +1335,8 @@ public:
      */
     RunRecordRead device_run_result_read_status(uint32_t pipeline_slot, uint64_t run_epoch) const;
     int request_peer_cancel(uint32_t pipeline_slot, uint64_t run_epoch);
-    int peer_cancel_wait_timeout_ms() const { return timeout_config_.stream_sync_timeout_ms; }
+    int stream_sync_timeout_ms() const { return timeout_config_.stream_sync_timeout_ms; }
+    int peer_cancel_wait_timeout_ms() const { return stream_sync_timeout_ms(); }
 
     /**
      * The boundary completion this run's own drain or poll observed, or
@@ -1605,6 +1625,8 @@ public:
      */
     virtual bool can_accept_run() const = 0;
 
+    const std::shared_ptr<UrmaCommContext> &urma_comm_context() const { return urma_comm_; }
+
     /**
      * Whether the shared c_api may admit a new run on this runner.
      *
@@ -1686,6 +1708,8 @@ public:
             launch_aicpu_num(other.launch_aicpu_num),
             kernel_args(std::move(other.kernel_args)),
             prepared_resources(std::move(other.prepared_resources)),
+            urma_report_source(std::exchange(other.urma_report_source, 0)),
+            urma_report_target(std::exchange(other.urma_report_target, nullptr)),
             streams(std::exchange(other.streams, RunStreams{})),
             stream_owner(std::exchange(other.stream_owner, nullptr)),
             stream_lifetime(std::move(other.stream_lifetime)),
@@ -1728,6 +1752,8 @@ public:
         int launch_aicpu_num{0};
         KernelArgsHelper kernel_args{};
         std::shared_ptr<const PreparedRunResources> prepared_resources;
+        uint64_t urma_report_source{0};
+        void *urma_report_target{nullptr};
         // Bound before publication under the execution claim, unchanged through
         // retirement. The runner retains its Core stream and the caller owns
         // an aliased CPU stream. Neither preparation nor moving this state
@@ -3107,6 +3133,7 @@ protected:
         NativeRunPreparationState preparation_state{NativeRunPreparationState::Preparing};
         NativeRunIdentity identity{};
     };
+    const std::shared_ptr<UrmaCommContext> urma_comm_ = std::make_shared<UrmaCommContext>();
     mutable std::mutex native_run_mu_;
     RunResourceSlots<NativeRunReservation> native_run_reservations_;
     struct NativeRunObservation {

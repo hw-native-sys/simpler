@@ -25,6 +25,15 @@
  */
 inline constexpr uint64_t kNativeRunContextMagic = UINT64_C(0x534d504c52554e31);  // "SMPLRUN1"
 
+// Live carrier retained past finalize because queue reclamation failed;
+// callers still observe the original execution error, while ChipWorker
+// treats it as irrecoverable rather than a retryable context refusal.
+inline constexpr uint64_t kNativeRunContextRetainedMagic = UINT64_C(0x534d504c52455431);  // "SMPLRET1"
+
+inline constexpr bool is_live_native_run_magic(uint64_t magic) noexcept {
+    return magic == kNativeRunContextMagic || magic == kNativeRunContextRetainedMagic;
+}
+
 // Host-only result in the destroyed carrier's storage; no device image changes.
 inline constexpr uint64_t kNativeRunPrepareReleasedMagic = UINT64_C(0x534d504c5052454c);  // "SMPLPREL"
 inline constexpr size_t kNativeRunPrepareReleaseBytes = 2 * sizeof(uint64_t);
