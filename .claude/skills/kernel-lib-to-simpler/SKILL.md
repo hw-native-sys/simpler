@@ -19,7 +19,7 @@ The invocation supplies the task's inputs and destinations; this skill does not 
 
 Resolve entry symbols and tensor inputs/outputs from the selected source's build/deployment contract and the target ABI, rather than imposing a skill-specific interface. Read applicable `AGENTS.md` and Simpler `CLAUDE.md`. Keep inputs, simulator implementations and unrelated operators unchanged unless authorized. Independent migration assignments derive code from raw input and native examples, without reading prior migration solutions.
 
-This skill produces native code, a migration handoff and the source-change report specified below. It does not run numerical tests, execute simulation, collect traces, generate simulation reports or package artifacts. Those tasks use the separate [operator validation and simulation delivery skill](../wsesim-operator-validation/SKILL.md) when requested.
+This skill produces native code, migrated verification sources, a migration handoff and the source-change report specified below. Preparing runnable tests is part of migration; executing numerical tests, simulation, capture, simulation reports and packaging belongs to the separate [operator validation and simulation delivery skill](../wsesim-operator-validation/SKILL.md) when requested.
 
 ## Establish the source contract
 
@@ -48,6 +48,14 @@ Port the required source collective helpers, including `exchange::` and `allredu
 Keep deployment recognizable against the original `deploy.py`: preserve named regions, hierarchical grouping/partition loops, allocation and binding relationships, logical task order and producer/consumer edges. Translate these steps to native Host binding and C++ orchestration at their corresponding level; do not recreate deploykit's Context/Scope DSL or replace the source structure with an opaque stage/phase interpreter. Reticle placement should follow the source partition axes before applying a balancing formula.
 
 Device-local Groups and unsupported cross-Device SRAM access are real limits. First examine whether an independent-axis reticle partition can preserve the source collective and entry structure without changing its mathematics, required replicas or live ranges. If it cannot, record the specific limitation and the smallest necessary phase/transport change; never present a changed entry sequence as a structurally unchanged port or hide it behind the original function name. See [native groups](references/wse-groups.md#keep-synchronization-inside-the-original-entry).
+
+## Preserve original verification code
+
+Migrate the selected revision's verification alongside its kernel and deployment: `application.py` case declarations and `example`/`compare`/`final_checks` flow, `golden.py`, required shared input/reference helpers and applicable Host contract tests. Keep original case names and scenario aliases, dimensions, seeds, input bytes/encodings, reference mathematics, output names, owner ordering, shard reconstruction, tolerances, failing-element budgets and failure conditions directly comparable. Preserve a source scenario alias as an alias rather than counting it as an independent input.
+
+Adapt only imports, caller-selected fixture/work paths, native compilation/launch, output collection and the target test framework. Retain original reference/comparison helpers where possible; do not replace the original final-check path with a separate validator, compute expected data from migrated kernels, or distribute a whole-output error budget across independently judged shards. Any necessary verification change needs its source counterpart, concrete reason and semantic impact in the source-change report. Import-only and formatting changes need no invented semantic justification.
+
+Deliver necessary tests at the invocation's assigned source locations, not solely as external audit scripts. Record original-to-target test/function mappings, required dependencies and commands in the handoff; identify unmigrated checks as incomplete. Add target-specific placement, Group, DMA, ownership and reuse checks separately, without replacing, weakening or silently strengthening original numerical acceptance. Distinguish source verification, added platform checks and unexecuted validation in the report.
 
 ## Repository destination and clean test inputs
 

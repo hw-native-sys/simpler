@@ -59,7 +59,8 @@ The layer imports the same native programs, not a separate mathematical port.
 
 For one component, select its directory, for example
 `tests/st/wse/host_build_graph/dsv41/operators/wo_projection`, with
-`--device 4-7 --max-parallel 1`.
+`--device 0-3 --max-parallel 1`. Current WO bindings select physical Devices0-3;
+a skipped 4-7 case is not placement-remapping acceptance.
 
 The current ten components are `hc_qa`, `qa_norm`, `window_qkv`, `window_cache`,
 `c1_reuse_fa`, `wo_input`, `wo_projection`, `hc_ffn`, `gate` and `ffn`.
@@ -75,9 +76,16 @@ all internal cases ran. Validate distinguishable generations using the same
 Worker/buffers and original zero/nonfinite/tail/empty/remapped cases where
 provided. Preserve every required gathered/allreduce replica.
 
-Check actual placement and protocol evidence as well as values. WO requires
-16 compute/allreduce and 20 gather owners per reticle, all 64 full reduction
-replicas and all 80 output shards. C1 requires exact fetched/decoded records,
+Apply the [verification-fidelity audit](operator-validation.md#verification-fidelity)
+to original cases, final checks and Host tests before executing them. Keep
+original numerical results separate from added platform/protocol results.
+
+Check actual placement and protocol evidence as well as values. Current WO,
+from kernel-lib `905c503cf`, requires 16 producers and 20 output/reduction
+owners per reticle, all 64 distinct partial publications and all 80 compact
+output shards. It has no full reduction replicas or separate gather. Preserve
+the original whole-output ratio precision check instead of introducing an
+obsolete replica requirement. C1 requires exact fetched/decoded records,
 local SRAM ownership, ordered groups and all four reticles participating in
 one attention invocation. Preserve originating stderr and close a failed Worker
 before retrying; do not classify a candidate failure as a numerical pass.
@@ -112,20 +120,22 @@ against `device-dataflow.json` and native DMA/group records.
 
 Require all of the following from one complete run:
 
-- `execution-ledger.json`: every actual native phase covering all 33 logical source
-  stages in one session, with measured times and complete four-Device dispatch
+- `execution-ledger.json`: every actual native phase covering the selected logical source
+  entries in one session, with measured times and complete four-Device dispatch
   records. Derive the expected count from the actual schedule: 58 non-WO calls
   plus `sum(len(wo.phases(stage)) for stage in range(len(wo.STAGES)))`. The current
-  WO schedule contributes five calls, giving 63, including explicit publish/consume
+  WO schedule contributes two calls, giving 60, including explicit publish/consume
   phases for six bridges. The previous 65-call results are historical evidence;
   the modified full layer is unverified until a fresh complete run passes. Disclose
-  this decomposition rather than claiming 33 unchanged native entries. Keep ordered
+  this decomposition rather than claiming unchanged native entry boundaries. Keep ordered
   stage coverage checks; count alone is insufficient. No stages may be spliced from separate runs.
 - `results.json`: every one of the 110 original terminal fields passes its
   original shape, dtype and floating/exact comparison. Partial cache/attention
   runs and ten independent initialized operators are not a complete chain.
-- `internal-replicas.json`: all 34 post-run read-only checks pass, including
-  required full replicas, all 80 WO shards and actual cache/FA/Gate/FFN bridges.
+- `internal-replicas.json`: all 33 current post-run read-only checks pass, including
+  source-required replicas, all 64 distinct WO partial publications, all 80 WO
+  output-to-HC-FFN bridges and actual cache/FA/Gate/FFN bridges. Derive changes
+  from source contracts, not from a desired historical check count.
 - The C1 attention stage has one four-device grouped invocation, 20 active
   Cores/80 PEs per reticle and four ordered 20-PE head Groups per Device,
   IDs0-3, each with twenty complete rounds. Selection-header gathering uses
