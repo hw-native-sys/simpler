@@ -402,6 +402,12 @@ request after an in-flight control command completes over it. Both sides write
 it before the `SHUTDOWN` state store and read it at the top of every serve-loop
 iteration alongside the state word.
 
+If the parent observes child exit while waiting for a control reply, it closes
+the endpoint. A published `CONTROL_DONE` for `CTRL_RELEASE_DOMAIN` still
+settles that release, including a marker cleanup error after reclamation.
+Other control requests report the observed child exit, so a pending
+`CTRL_MALLOC` fails before the caller can register the address as a buffer.
+
 `MAILBOX_OFF_TEARDOWN_REPORT` carries the chip child's observation of its own
 device teardown, published once on the control base frame after the child's
 `ChipWorker::finalize()` returns or raises. It is a record rather than a state

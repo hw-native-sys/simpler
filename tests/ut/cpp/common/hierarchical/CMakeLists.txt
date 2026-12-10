@@ -102,9 +102,11 @@ hierarchical_case(test_pipeline_contract_loader.cpp
         SIM_CONTEXT_PATH="${SIMPLER_REPO_ROOT}/build/lib/libcpu_sim_context.so"
         RUNTIME_LIBRARY_ROOT="${SIMPLER_REPO_ROOT}/build/lib")
 
+hierarchical_case(test_mailbox_registration.cpp TIMEOUT 30)
 simpler_ut_glob_cases(hierarchical_case)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_mailbox_registration PRIVATE "LINKER:--wrap=waitpid")
     target_link_options(test_device_execution_owners PRIVATE "LINKER:--wrap=pthread_atfork")
     # libstdc++ condition_variable::wait(unique_lock<mutex>&), called by the predicate overload.
     target_link_options(test_three_run_capacity PRIVATE

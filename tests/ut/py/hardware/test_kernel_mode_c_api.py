@@ -1002,6 +1002,7 @@ def _run_auto_prepare(arch, runtime, device):
     rc = lib.rtSetDevice(device)
     assert rc == 0, f"rtSetDevice({device}) failed with {rc}"
     contexts = _CallerContexts(lib, device)
+    contexts.open_alternate()
     ctx = lib.create_device_context()
     assert ctx
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
@@ -1751,9 +1752,13 @@ class _CallerContexts:
         lib.simpler_unregister_callable.argtypes = [ctypes.c_void_p, ctypes.c_int32]
         self.owner, self.alternate = ctypes.c_void_p(), ctypes.c_void_p()
         assert lib.aclrtGetCurrentContext(ctypes.byref(self.owner)) == 0
-        assert lib.aclrtCreateContext(ctypes.byref(self.alternate), device) == 0
+
+    def open_alternate(self):
+        alternate = ctypes.c_void_p()
+        assert self.lib.aclrtCreateContext(ctypes.byref(alternate), self.device) == 0
+        self.alternate = alternate
         assert self.alternate.value != self.owner.value
-        assert lib.aclrtSetCurrentContext(self.owner) == 0
+        assert self.lib.aclrtSetCurrentContext(self.owner) == 0
 
     @contextmanager
     def other(self):
@@ -1771,8 +1776,9 @@ class _CallerContexts:
             assert current.value == self.alternate.value  # simpler must not switch it back
 
     def close(self):
-        assert self.lib.aclrtDestroyContext(self.alternate) == 0
-        assert self.lib.aclrtSetCurrentContext(self.owner) == 0
+        if self.alternate.value:
+            assert self.lib.aclrtDestroyContext(self.alternate) == 0
+            assert self.lib.aclrtSetCurrentContext(self.owner) == 0
 
 
 def _native_run_storage(lib):
@@ -1839,6 +1845,7 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
     lib.rtSetDevice.argtypes = [ctypes.c_int]
     assert lib.rtSetDevice(device) == 0
     contexts = _CallerContexts(lib, device)
+    contexts.open_alternate()
     faults.arm_acl_guard()
     config = CallConfig()
     # No kernel is launched; two threads are the smallest legal explicit shape

@@ -183,6 +183,7 @@ def _run(arch, device, scenario):
     lib.rtSetDevice.argtypes = [ctypes.c_int]
     assert lib.rtSetDevice(device) == 0
     contexts = _CallerContexts(lib, device)
+    contexts.open_alternate()
     ctx, caller = lib.create_device_context(), ctypes.c_void_p()
     assert ctx
     assert lib.aclrtCreateStream(ctypes.byref(caller)) == 0

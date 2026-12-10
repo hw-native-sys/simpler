@@ -99,6 +99,7 @@ def _run(arch, runtime, device, depth, borrowed):
         lib.rtSetDevice.argtypes = [ctypes.c_int]
         assert lib.rtSetDevice(device) == 0
         contexts = _CallerContexts(lib, device)
+        contexts.open_alternate()
     worker = _ChipWorker()
     worker.configure_launch_depth(depth)
     worker.init(

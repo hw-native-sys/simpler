@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -25,7 +26,7 @@ from tests.ut.py.hardware.test_kernel_mode_c_api import (
 )
 
 
-def _run(arch, runtime, device, borrowed):  # noqa: PLR0912 -- one subprocess owns caller resources through retirement
+def _run(arch, runtime, device, borrowed):  # noqa: PLR0912, PLR0915 -- one subprocess owns caller resources through retirement
     from simpler.buffer import Buffer  # noqa: PLC0415
     from simpler.task_interface import (  # noqa: PLC0415
         DataType,
@@ -38,13 +39,6 @@ def _run(arch, runtime, device, borrowed):  # noqa: PLR0912 -- one subprocess ow
 
     lib = _load(arch, "onboard", runtime)
     lib.rtSetDevice.argtypes = [ctypes.c_int]
-    contexts = None
-    if borrowed:
-        assert lib.rtSetDevice(device) == 0
-        contexts = _CallerContexts(lib, device)
-    owner = Worker(level=2, device_id=device, platform=arch, runtime=runtime)
-    handle = owner.register(_callable(arch, runtime))
-    owner.init(borrowed_context_generation=77 if borrowed else None)
     lib.aclrtMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_int]
     lib.aclrtFree.argtypes = [ctypes.c_void_p]
     lib.aclrtCreateStream.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
@@ -64,12 +58,25 @@ def _run(arch, runtime, device, borrowed):  # noqa: PLR0912 -- one subprocess ow
     lib.aclrtDestroyEvent.argtypes = [ctypes.c_void_p]
     lib.aclrtRecordEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.aclrtStreamWaitEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    device_acquired = False
+    contexts = None
+    owner = None
+    worker_init_attempted = False
     streams = [ctypes.c_void_p(), ctypes.c_void_p()]
     handoffs = [ctypes.c_void_p(), ctypes.c_void_p()]
     device_buffers, host_buffers, sources, runs, outputs = [], [], [], [], []
     size = 128 * 128
     nbytes = size * ctypes.sizeof(ctypes.c_float)
     try:
+        if borrowed:
+            assert lib.rtSetDevice(device) == 0
+            device_acquired = True
+            contexts = _CallerContexts(lib, device)
+            contexts.open_alternate()
+        owner = Worker(level=2, device_id=device, platform=arch, runtime=runtime)
+        handle = owner.register(_callable(arch, runtime))
+        worker_init_attempted = True
+        owner.init(borrowed_context_generation=77 if borrowed else None)
         for stream in streams:
             assert lib.aclrtCreateStream(ctypes.byref(stream)) == 0
         for event in handoffs:
@@ -136,40 +143,45 @@ def _run(arch, runtime, device, borrowed):  # noqa: PLR0912 -- one subprocess ow
             run.wait()
             assert run.done
     finally:
-        # A failed drain stops cleanup before caller allocations can be released.
-        for run in runs:
-            run.wait()
-        # Caller copies and event waits outlive the kernel completion fence.
-        for stream in streams:
-            if stream.value:
-                assert lib.aclrtSynchronizeStreamWithTimeout(stream, 60000) == 0
-        for event in handoffs:
-            if event.value:
-                assert lib.aclrtDestroyEvent(event) == 0
-        for backing in sources:
-            backing.close()
-        for pointers, free in ((device_buffers, lib.aclrtFree), (host_buffers, lib.aclrtFreeHost)):
-            for ptr in pointers:
-                assert free(ptr) == 0
-        worker_closed = False
-        if borrowed:
-            assert contexts is not None
-            owner.close()
-            worker_closed = True
+        body_error = sys.exc_info()[1]
+        try:
+            # A failed drain stops cleanup before caller allocations can be released.
+            for run in runs:
+                run.wait()
+            # Caller copies and event waits outlive the kernel completion fence.
             for stream in streams:
-                assert lib.aclrtSynchronizeStreamWithTimeout(stream, 60000) == 0
-            current = ctypes.c_void_p()
-            assert lib.aclrtGetCurrentContext(ctypes.byref(current)) == 0
-            assert current.value == contexts.owner.value
-        for stream in streams:
-            if stream.value:
-                assert lib.aclrtDestroyStream(stream) == 0
-        if not borrowed:
-            owner.close()
-        if contexts is not None:
-            contexts.close()
-            if worker_closed:
+                if stream.value:
+                    assert lib.aclrtSynchronizeStreamWithTimeout(stream, 60000) == 0
+            for event in handoffs:
+                if event.value:
+                    assert lib.aclrtDestroyEvent(event) == 0
+            for backing in sources:
+                backing.close()
+            for pointers, free in ((device_buffers, lib.aclrtFree), (host_buffers, lib.aclrtFreeHost)):
+                for ptr in pointers:
+                    assert free(ptr) == 0
+            if borrowed and owner is not None and worker_init_attempted:
+                assert contexts is not None
+                owner.close()
+                for stream in streams:
+                    if stream.value:
+                        assert lib.aclrtSynchronizeStreamWithTimeout(stream, 60000) == 0
+                current = ctypes.c_void_p()
+                assert lib.aclrtGetCurrentContext(ctypes.byref(current)) == 0
+                assert current.value == contexts.owner.value
+            for stream in streams:
+                if stream.value:
+                    assert lib.aclrtDestroyStream(stream) == 0
+            if not borrowed and owner is not None and worker_init_attempted:
+                owner.close()
+            if contexts is not None:
+                contexts.close()
+            if device_acquired:
                 _reset_caller_device(lib, device)
+        except Exception as cleanup_error:
+            if body_error is None:
+                raise
+            print(f"caller-stream cleanup failed: {cleanup_error}", file=sys.stderr)
 
 
 @pytest.mark.parametrize("borrowed", [False, True])
@@ -203,6 +215,102 @@ def test_public_worker_orders_caller_work(arch, runtime, borrowed, task_queue, r
         env=environment,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _mock_borrowed_env(monkeypatch, *, init_error=None, close_error=None, compile_error=None):
+    import simpler.worker as worker_mod  # noqa: PLC0415
+
+    events = {"init": 0, "close": 0, "contexts_closed": 0, "resets": []}
+
+    fake_lib = Mock()
+    fake_lib.rtSetDevice.return_value = 0
+    fake_lib.aclrtSetCurrentContext.return_value = 0
+
+    def get_context(ptr):
+        ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0] = 0x1234
+        return 0
+
+    def create_context(ptr, _device):
+        ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0] = 0x5678
+        return 0
+
+    def destroy_context(ptr):
+        assert ptr.value == 0x5678
+        events["contexts_closed"] += 1
+        return 0
+
+    fake_lib.aclrtGetCurrentContext.side_effect = get_context
+    fake_lib.aclrtCreateContext.side_effect = create_context
+    fake_lib.aclrtDestroyContext.side_effect = destroy_context
+
+    class FakeWorker:
+        def __init__(self, **_kwargs):
+            pass
+
+        def register(self, _callable_obj):
+            return object()
+
+        def init(self, **_kwargs):
+            events["init"] += 1
+            if init_error is not None:
+                raise init_error
+
+        def close(self):
+            events["close"] += 1
+            if close_error is not None:
+                raise close_error
+
+    def fake_callable(_arch, _runtime):
+        if compile_error is not None:
+            raise compile_error
+        return object()
+
+    monkeypatch.setattr(sys.modules[__name__], "_load", lambda *_args: fake_lib)
+    monkeypatch.setattr(sys.modules[__name__], "_callable", fake_callable)
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_reset_caller_device",
+        lambda lib, device: events["resets"].append((lib, device)),
+    )
+    monkeypatch.setattr(worker_mod, "Worker", FakeWorker)
+    return fake_lib, events
+
+
+def test_borrowed_preparation_failure_closes_contexts_and_resets_device(monkeypatch):
+    fake_lib, events = _mock_borrowed_env(monkeypatch, compile_error=RuntimeError("compile failed"))
+    with pytest.raises(RuntimeError, match="compile failed"):
+        _run("a5", "host_build_graph", 0, borrowed=True)
+    assert events["init"] == 0
+    assert events["close"] == 0
+    assert events["contexts_closed"] == 1
+    assert events["resets"] == [(fake_lib, 0)]
+
+
+@pytest.mark.parametrize("destroy_rc", [0, 1])
+def test_borrowed_context_setup_failure_releases_only_confirmed_device(monkeypatch, destroy_rc):
+    lib, events = _mock_borrowed_env(monkeypatch)
+    lib.aclrtSetCurrentContext.side_effect = [1, 0]
+    lib.aclrtDestroyContext.side_effect = lambda _ctx: destroy_rc
+    with pytest.raises(AssertionError):
+        _run("a5", "host_build_graph", 0, borrowed=True)
+    lib.aclrtDestroyContext.assert_called_once()
+    assert lib.aclrtDestroyContext.call_args.args[0].value == 0x5678
+    assert events["init"] == 0
+    assert events["resets"] == ([(lib, 0)] if destroy_rc == 0 else [])
+
+
+def test_borrowed_init_close_failure_skips_device_reset(monkeypatch, capsys):
+    _fake_lib, events = _mock_borrowed_env(
+        monkeypatch,
+        init_error=RuntimeError("init failed"),
+        close_error=RuntimeError("close failed"),
+    )
+    with pytest.raises(RuntimeError, match="init failed"):
+        _run("a5", "host_build_graph", 0, borrowed=True)
+    assert events["init"] == 1
+    assert events["close"] == 1
+    assert events["resets"] == []
+    assert "close failed" in capsys.readouterr().err
 
 
 if __name__ == "__main__":

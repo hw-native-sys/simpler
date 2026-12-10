@@ -25,15 +25,24 @@
  */
 
 #include <gtest/gtest.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
+#include <thread>
 #include <vector>
 
+#include "platform_comm/comm.h"
 #include "ring.h"
+#include "worker/chip_worker.h"
 #include "worker_manager.h"
 
 namespace {
@@ -149,4 +158,142 @@ TEST(MailboxRegistration, AnUndersizedSubRegistrationIsRefused) {
     std::vector<char> region = canary_region(mailbox_size(1) - 1);
     EXPECT_THROW(manager.add_sub(region.data(), region.size()), std::invalid_argument);
     EXPECT_TRUE(all_canary(region.data(), region.data() + region.size()));
+}
+
+namespace {
+void wait_for_control_request(char *region) {
+    auto *state = reinterpret_cast<const volatile int32_t *>(region + MAILBOX_OFF_STATE);
+    while (static_cast<MailboxState>(__atomic_load_n(state, __ATOMIC_ACQUIRE)) != MailboxState::CONTROL_REQUEST) {
+        std::this_thread::yield();
+    }
+}
+
+void publish_control_reply(char *region, int32_t err) {
+    std::memcpy(region + MAILBOX_OFF_ERROR, &err, sizeof(err));
+    if (err == COMM_RECLAMATION_MARKER_CLEANUP_FAILED) {
+        std::snprintf(region + MAILBOX_OFF_ERROR_MSG, MAILBOX_ERROR_MSG_SIZE, "marker cleanup failed");
+    }
+    auto *state = reinterpret_cast<volatile int32_t *>(region + MAILBOX_OFF_STATE);
+    __atomic_store_n(state, static_cast<int32_t>(MailboxState::CONTROL_DONE), __ATOMIC_RELEASE);
+}
+}  // namespace
+
+#ifdef __linux__
+// Publish between the parent's CONTROL_REQUEST observation and its successful reap.
+struct ReapReply {
+    char *region;
+    int32_t error;
+};
+static thread_local ReapReply reply_during_reap{};
+extern "C" pid_t __real_waitpid(pid_t, int *, int);
+extern "C" pid_t __wrap_waitpid(pid_t pid, int *status, int options) {
+    if (reply_during_reap.region == nullptr || pid != getpid()) return __real_waitpid(pid, status, options);
+    auto *state = reinterpret_cast<const volatile int32_t *>(reply_during_reap.region + MAILBOX_OFF_STATE);
+    EXPECT_EQ(static_cast<MailboxState>(__atomic_load_n(state, __ATOMIC_ACQUIRE)), MailboxState::CONTROL_REQUEST);
+    publish_control_reply(reply_during_reap.region, reply_during_reap.error);
+    *status = 0;
+    return pid;
+}
+
+TEST(MailboxRegistration, ReplyPublishedDuringReapSettlesOnlyTheCurrentRequest) {
+    std::vector<char> region(mailbox_size(1), 0);
+    LocalMailboxEndpoint endpoint(0, region.data(), region.size(), getpid(), 1);
+    reply_during_reap = {region.data(), COMM_RECLAMATION_MARKER_CLEANUP_FAILED};
+    EXPECT_THROW(endpoint.control_release_domain("req-shm"), CommMarkerCleanupError);
+    reply_during_reap = {};
+
+    EXPECT_THROW(endpoint.control_free(1), std::runtime_error);
+    const auto *state = reinterpret_cast<const volatile int32_t *>(region.data() + MAILBOX_OFF_STATE);
+    EXPECT_EQ(static_cast<MailboxState>(__atomic_load_n(state, __ATOMIC_ACQUIRE)), MailboxState::SHUTDOWN);
+}
+
+TEST(MailboxRegistration, SuccessfulDomainReleaseDuringReapSettlesReclamation) {
+    std::vector<char> region(mailbox_size(1), 0);
+    LocalMailboxEndpoint endpoint(0, region.data(), region.size(), getpid(), 1);
+    reply_during_reap = {region.data(), 0};
+    EXPECT_NO_THROW(endpoint.control_release_domain("req-shm"));
+    reply_during_reap = {};
+
+    EXPECT_THROW(endpoint.control_malloc(64), std::runtime_error);
+}
+
+TEST(MailboxRegistration, SuccessfulMallocReplyDuringReapCannotGrantDeviceMemory) {
+    std::vector<char> region(mailbox_size(1), 0);
+    LocalMailboxEndpoint endpoint(0, region.data(), region.size(), getpid(), 1);
+    const uint64_t device_address = 0x12340000;
+    std::memcpy(region.data() + CTRL_OFF_RESULT, &device_address, sizeof(device_address));
+    reply_during_reap = {region.data(), 0};
+    try {
+        const auto ptr = endpoint.control_malloc(64);
+        ADD_FAILURE() << "malloc returned " << ptr << " from an exited child";
+    } catch (const std::runtime_error &exc) {
+        EXPECT_NE(std::string(exc.what()).find("exited"), std::string::npos) << exc.what();
+    }
+    reply_during_reap = {};
+
+    EXPECT_THROW(endpoint.control_free(device_address), std::runtime_error);
+}
+#endif
+
+TEST(MailboxRegistration, ControlReleaseDomainMarkerCleanupErrorRequiresControlDone) {
+    const size_t bytes = mailbox_size(1);
+    std::vector<char> region(bytes, 0);
+    LocalMailboxEndpoint endpoint(0, region.data(), region.size(), /*child_pid=*/-1, /*granted_sets=*/1);
+
+    const uint64_t device_address = 0x12340000;
+    std::thread child([&]() {
+        wait_for_control_request(region.data());
+        publish_control_reply(region.data(), COMM_RECLAMATION_MARKER_CLEANUP_FAILED);
+        wait_for_control_request(region.data());
+        std::memcpy(region.data() + CTRL_OFF_RESULT, &device_address, sizeof(device_address));
+        publish_control_reply(region.data(), 0);
+    });
+
+    EXPECT_THROW(endpoint.control_release_domain("req-shm"), CommMarkerCleanupError);
+    const auto *state = reinterpret_cast<const volatile int32_t *>(region.data() + MAILBOX_OFF_STATE);
+    EXPECT_EQ(static_cast<MailboxState>(__atomic_load_n(state, __ATOMIC_ACQUIRE)), MailboxState::IDLE);
+    EXPECT_EQ(endpoint.control_malloc(64), device_address);
+    child.join();
+}
+
+TEST(MailboxRegistration, ControlReleaseDomainChildExitBeforeControlDoneThrowsPlainRuntimeError) {
+    const size_t bytes = mailbox_size(1);
+    void *mapped = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(mapped, MAP_FAILED);
+    char *region = static_cast<char *>(mapped);
+
+    const pid_t child_pid = fork();
+    ASSERT_GE(child_pid, 0);
+    if (child_pid == 0) {
+        auto *state = reinterpret_cast<volatile int32_t *>(region + MAILBOX_OFF_STATE);
+        while (static_cast<MailboxState>(__atomic_load_n(state, __ATOMIC_ACQUIRE)) != MailboxState::CONTROL_REQUEST) {
+            usleep(100);
+        }
+        int32_t err = COMM_RECLAMATION_MARKER_CLEANUP_FAILED;
+        std::memcpy(region + MAILBOX_OFF_ERROR, &err, sizeof(err));
+        std::snprintf(region + MAILBOX_OFF_ERROR_MSG, MAILBOX_ERROR_MSG_SIZE, "marker cleanup failed");
+        _exit(1);
+    }
+
+    struct Cleanup {
+        pid_t pid;
+        void *addr;
+        size_t len;
+        ~Cleanup() {
+            int status = 0;
+            waitpid(pid, &status, 0);
+            munmap(addr, len);
+        }
+    } cleanup{child_pid, mapped, bytes};
+
+    LocalMailboxEndpoint endpoint(0, region, bytes, child_pid, /*granted_sets=*/1);
+    try {
+        endpoint.control_release_domain("req-shm");
+        FAIL() << "expected plain std::runtime_error on child exit";
+    } catch (const CommMarkerCleanupError &) {
+        FAIL() << "child exit before CONTROL_DONE must not throw CommMarkerCleanupError";
+    } catch (const std::runtime_error &exc) {
+        const std::string msg(exc.what());
+        EXPECT_TRUE(msg.find("exited") != std::string::npos || msg.find("child") != std::string::npos) << msg;
+    }
 }

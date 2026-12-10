@@ -121,6 +121,7 @@ def _run(arch, runtime, device, borrowed, root, diagnostic):
             assert rc == 0, f"rtSetDevice({device}) failed with {rc}"
             device_acquired = True
             contexts = _CallerContexts(lib, device)
+            contexts.open_alternate()
         worker = Worker(level=2, device_id=device, platform=arch, runtime=runtime)
         handle = worker.register(_callable(arch, runtime))
         worker.init(borrowed_context_generation=77 if borrowed else None)
