@@ -10,6 +10,7 @@ deferred completion under the `tensormap_and_ringbuffer` runtime.
 | [`Network1 domain tensors`](../../a2a3/tensormap_and_ringbuffer/l4_network1/test_domain_tensor_network1.py) | a2a3 | The same kernel contract on Fabric-local, TCP and MPI topologies. |
 | [`async_notify/`](async_notify/) | a2a3, a5 | A notification-counter producer releases its dependent consumers only after deferred completion. |
 | [`deferred_notify/`](deferred_notify/) | a2a3, a2a3sim, a5sim | A peer notification publishes the remote rank's mailbox contents before the consumer reads them. |
+| [`Network1 SDMA peer fetch`](../../a2a3/tensormap_and_ringbuffer/sdma_network1/test_sdma_remote_l2.py) | a2a3 | One L3 dispatches to a local and a remote L2. Worker-provided SDMA fetches 64 KiB of peer Device-domain data in both directions; dependent consumers and domain release are checked. |
 
 These are runtime-mechanism tests rather than public communication-API
 tutorials. For a direct `Worker` communication-domain walkthrough, see

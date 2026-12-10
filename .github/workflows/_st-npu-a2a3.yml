@@ -119,7 +119,7 @@ jobs:
           done
 
       # The framework environment has its own dependency-isolated job. The remaining
-      # three selections are disjoint and exhaustive over this corpus: a test with
+      # three selections are disjoint and exhaustive over the non-Network1 corpus: a test with
       # neither marker lands here, `sdma` alone in the demo task, and
       # `sdma_fault` in the isolated one whether or not it also carries `sdma`.
       # Each names `examples tests/st`, so a case cannot fall between them by
@@ -137,7 +137,7 @@ jobs:
         if: inputs.manual_mode != 'only'
         run: |
           source /usr/local/Ascend/cann/set_env.sh
-          SDMA_TESTS="examples tests/st -m 'sdma and not sdma_fault'"
+          SDMA_TESTS="examples tests/st -m 'sdma and not sdma_fault' --exclude-level 4"
           task-submit --timeout "${CLIENT_TIMEOUT_S:-1800}" --max-time 1800 --device auto --device-num 2 \
             --run ".venv/bin/python -m pytest $SDMA_TESTS --platform a2a3 --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout 600 --environment-receipts --verify-feature-coverage --coverage-partition sdma --junitxml outputs/default-ci/sdma.xml"
 
