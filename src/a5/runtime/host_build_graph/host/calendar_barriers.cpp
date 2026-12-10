@@ -22,10 +22,14 @@ namespace simpler::percounter::range_calendar_detail {
 
 namespace {
 
+CalendarBarrierKind source_barrier_kind(CalendarBarrierKind kind) {
+    if (kind == CalendarBarrierKind::CubeToMix) return CalendarBarrierKind::Cube;
+    if (kind == CalendarBarrierKind::VectorToMix) return CalendarBarrierKind::Vector;
+    return kind;
+}
+
 uint32_t calendar_barrier_domain(CalendarBarrierKind kind) {
-    if (kind == CalendarBarrierKind::CubeToMix) kind = CalendarBarrierKind::Cube;
-    if (kind == CalendarBarrierKind::VectorToMix) kind = CalendarBarrierKind::Vector;
-    return static_cast<uint32_t>(kind) - 1;
+    return static_cast<uint32_t>(source_barrier_kind(kind)) - 1;
 }
 
 void validate_calendar_wave_domain(
@@ -130,7 +134,7 @@ void validate_calendar_wave_cuts(
 
 // A cut is a shared event between rows. A row cannot start until the previous
 // row on its lane, its local join, and all of its data producers can finish.
-std::vector<size_t> order_calendar_cuts(
+std::optional<std::vector<size_t>> order_calendar_cuts(
     const CalendarPhase &phase, const RangeCalendarTemplate &table, uint32_t clusters,
     const std::vector<size_t> &existing
 ) {
@@ -176,7 +180,7 @@ std::vector<size_t> order_calendar_cuts(
         }
     }
     std::vector<size_t> order, result;
-    if (!calendar_event_order(parents, order)) return result;
+    if (!calendar_event_order(parents, order)) return std::nullopt;
     for (size_t event : order) {
         if (event < cuts) continue;
         const size_t cut = event - cuts;
@@ -186,10 +190,10 @@ std::vector<size_t> order_calendar_cuts(
 }
 
 template <typename Ordered>
-std::vector<size_t> add_calendar_cuts(
+std::optional<std::vector<size_t>> add_calendar_cuts(
     const CalendarPhase &phase, RangeCalendarTemplate &table, uint32_t clusters,
     const std::vector<CalendarBarrierKind> &kinds, const std::vector<std::vector<int32_t>> &ordinary_fanins,
-    bool allow_entries, const Ordered &ordered
+    bool allow_entries, const Ordered &ordered, size_t *cut_order_checks
 ) {
     const size_t task_count = phase.tasks.size();
     table.entry_kinds.resize(task_count, CalendarBarrierKind::None);
@@ -262,27 +266,56 @@ std::vector<size_t> add_calendar_cuts(
         if (!std::all_of(ordinary_fanins[task].begin(), ordinary_fanins[task].end(), before)) continue;
         candidates.push_back(2 * task);
     }
-    const auto set = [&](size_t candidate, bool value) {
-        const size_t task = candidate / 2;
-        if (candidate % 2 == 0) table.entry_kinds[task] = value ? kinds[task] : CalendarBarrierKind::None;
-        else exits[task] = value;
+    if (candidates.empty() && existing.empty()) return std::vector<size_t>{};
+    const auto check_order = [&]() {
+        if (cut_order_checks != nullptr) ++*cut_order_checks;
+        return order_calendar_cuts(phase, table, clusters, existing);
     };
-    for (size_t event : candidates)
-        set(event, true);
-    auto order = candidates.empty() ? existing : order_calendar_cuts(phase, table, clusters, existing);
-    if (!candidates.empty() && order.empty()) {
-        // A cycle can involve multiple candidates. Keep each cut that still
-        // leaves a topological order along with the admitted cuts.
-        for (size_t event : candidates)
-            set(event, false);
-        order = existing;
-        for (size_t event : candidates) {
-            set(event, true);
-            auto attempt = order_calendar_cuts(phase, table, clusters, existing);
-            if (attempt.empty()) set(event, false);
-            else order = std::move(attempt);
+    const auto set_cuts = [&](size_t begin, size_t end, bool enabled) {
+        for (size_t i = begin; i < end; ++i) {
+            const size_t cut = candidates[i];
+            const size_t task = cut / 2;
+            if (cut % 2 == 0) table.entry_kinds[task] = enabled ? kinds[task] : CalendarBarrierKind::None;
+            else exits[task] = enabled;
+        }
+    };
+    // A cut only adds ordering constraints, so an acyclic batch proves every
+    // prefix safe. Retry a shorter prefix after a cycle. Only reject a single
+    // cut once all earlier candidates have been decided.
+    std::optional<std::vector<size_t>> order;
+    if (candidates.empty()) order = check_order();
+    size_t accepted_run = 0;
+    size_t single_window = 1;
+    for (size_t first = 0, width = candidates.size(); first < candidates.size();) {
+        const size_t count = std::min(width, candidates.size() - first);
+        const size_t end = first + count;
+        set_cuts(first, end, true);
+        auto attempt = check_order();
+        if (!attempt) {
+            set_cuts(first, end, false);
+            // An existing cycle survives every optional-cut rollback. With no existing
+            // cuts, a successful first singleton also proves the underlying layout.
+            if (!order && (!existing.empty() || count == 1)) {
+                order = check_order();
+                if (!order) return std::nullopt;
+            }
+            if (count == 1) {
+                ++first;
+                // Stay in singleton mode across a recurring gap between rejections. Limit
+                // growth after an isolated conflict at the end of a long accepted run.
+                single_window = std::min(2 * single_window, accepted_run + 1);
+                accepted_run = 0;
+            }
+            width = std::max<size_t>(1, std::min(count / 2, accepted_run));
+        } else {
+            order = std::move(attempt);
+            first = end;
+            accepted_run += count;
+            if (count > 1) single_window = 1;
+            width = accepted_run > single_window ? std::min(2 * count, accepted_run) : 1;
         }
     }
+    if (!order) return std::nullopt;
     for (size_t event : candidates) {
         const size_t task = event / 2;
         if (event % 2 != 0 || !table.has_entry(task)) continue;
@@ -324,14 +357,14 @@ std::vector<size_t> add_calendar_cuts(
             }))
             exits[producer] = false;
     }
-    order.erase(
+    order->erase(
         std::remove_if(
-            order.begin(), order.end(),
+            order->begin(), order->end(),
             [&](size_t event) {
                 return event % 2 == 0 ? !table.has_entry(event / 2) : !exits[event / 2];
             }
         ),
-        order.end()
+        order->end()
     );
     return order;
 }
@@ -569,8 +602,9 @@ void plan_calendar_entry_barriers(
 
 bool plan_calendar_barriers(
     const CalendarPhase &phase, const std::vector<std::vector<int32_t>> &ordinary_fanins, RangeCalendarTemplate &table,
-    std::vector<CalendarBarrierKind> &schedule
+    std::vector<CalendarBarrierKind> &schedule, size_t *cut_order_checks
 ) {
+    if (cut_order_checks != nullptr) *cut_order_checks = 0;
     const size_t task_count = phase.tasks.size();
     const uint32_t clusters = table.worker_count / PLATFORM_CORES_PER_BLOCKDIM;
     const auto barrier_candidate = [&](const TaskInput &task) {
@@ -754,6 +788,7 @@ bool plan_calendar_barriers(
             // An all-role rendezvous drains earlier handoffs. Bound the
             // number of notifications that can be outstanding between them.
             constexpr uint32_t flag_capacity = 15;
+            bool retained_handoff = false;
             uint32_t pending_to_cube = 0;
             uint32_t pending_to_vector = 0;
             for (size_t task = 0; task < task_count; ++task) {
@@ -773,7 +808,10 @@ bool plan_calendar_barriers(
                 }
                 pending += notifications;
                 kinds[task] = kind;
+                retained_handoff = true;
             }
+            // Only retained handoffs require the common task-ID order between existing cuts.
+            if (!retained_handoff) handoffs.clear();
         }
 
         // Every lane of a completion group crosses its barriers in task order.
@@ -802,10 +840,23 @@ bool plan_calendar_barriers(
             }
         }
 
-        const auto order = add_calendar_cuts(phase, table, clusters, kinds, ordinary_fanins, !row_has_timing, ordered);
-        prove_calendar_cut_waits(table, order, kinds, ordinary_fanins, table.barrier_inputs, table.aligned_entry);
-        schedule.reserve(order.size());
-        for (size_t event : order)
+        const auto admit_cuts = [&]() {
+            return add_calendar_cuts(
+                phase, table, clusters, kinds, ordinary_fanins, !row_has_timing, ordered, cut_order_checks
+            );
+        };
+        auto order = admit_cuts();
+        if (!order && !table.handoffs.empty()) {
+            // The handoff ordinal chain conflicts with the lane/fanin order. Restore
+            // ordinary sender barriers and reconsider receiver entries before proving waits.
+            table.handoffs.clear();
+            std::transform(kinds.begin(), kinds.end(), kinds.begin(), source_barrier_kind);
+            order = admit_cuts();
+        }
+        if (!order) return false;
+        prove_calendar_cut_waits(table, *order, kinds, ordinary_fanins, table.barrier_inputs, table.aligned_entry);
+        schedule.reserve(order->size());
+        for (size_t event : *order)
             schedule.push_back(event % 2 == 0 ? table.entry_kinds[event / 2] : kinds[event / 2]);
         for (size_t task = 0; task < task_count; ++task) {
             auto &inputs = table.barrier_inputs[task];
