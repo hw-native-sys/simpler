@@ -2397,5 +2397,28 @@ TEST(CalendarPhases, PreservesGraphSinkFlagsWhenReusingPreparedPlanAcrossRepeate
     EXPECT_EQ(sink_rows, 2U);
 }
 
+TEST(CalendarPhases, PreservesSinkCountersInOrdinarySinglePhaseCalendarWithOuterSinks) {
+    // Ordinary 0-Graph single-phase calendar (inputs.size() == 1, graphs.invocation_count == 0)
+    // skips externally_observed population on line 365; phase_counters_unobserved must stay false
+    // so top-level outer sinks retain completion counters for AICPU supervision and SRAM binding.
+    const std::vector<std::vector<int32_t>> outer_fanins{{}, {0}};
+    auto outer = cube_tasks(outer_fanins);
+    const GraphPlanInput graphs{nullptr, 0, nullptr, 0};
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(outer, graphs, &phases));
+    ASSERT_EQ(phases.size(), 1U);
+    ASSERT_TRUE(phases[0].allow_cross_group_handoffs);
+
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phases[0].tasks, 1, {}, plan.get()));
+    std::vector<RangeCalendarInput> inputs{{&phases[0], std::move(plan), false}};
+    const std::vector<bool> outer_sinks{false, true};
+
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar(inputs, graphs, outer.size(), 1, &image, nullptr, &outer_sinks, &outer));
+    EXPECT_NE(image.completion.tasks[1].slot, UINT32_MAX);
+    EXPECT_TRUE(image.barrier_only_completion.empty() || !image.barrier_only_completion[1]);
+}
+
 }  // namespace
 }  // namespace simpler::percounter

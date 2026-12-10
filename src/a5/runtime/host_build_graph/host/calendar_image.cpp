@@ -283,8 +283,10 @@ bool build_range_calendar(
         const bool shell_is_outer_sink = shell_id >= 0 && is_outer_sink(static_cast<uint32_t>(shell_id));
         const bool need_shell_counter =
             graph != nullptr && (shell_is_outer_sink || (p + 1 < inputs.size() && !hw_synchronized_exit));
-        const bool phase_counters_unobserved = outer_sinks != nullptr && phase.allow_cross_group_handoffs &&
-                                               !phase_has_deferred && (hw_synchronized_exit || p + 1 == inputs.size());
+        const bool ordinary = inputs.size() == 1 && graphs.invocation_count == 0;
+        const bool phase_counters_unobserved = !ordinary && outer_sinks != nullptr &&
+                                               phase.allow_cross_group_handoffs && !phase_has_deferred &&
+                                               (hw_synchronized_exit || p + 1 == inputs.size());
         // A sole exit issues its completion credit only on return or deferred settlement.
         uint32_t single_sink = UINT32_MAX;
         if (graph != nullptr && need_shell_counter) {
@@ -305,7 +307,6 @@ bool build_range_calendar(
         const int32_t shell = invocation == nullptr ? -1 : static_cast<int32_t>(invocation->shell_task_id);
         if (shell >= 0) image.graph_shells.push_back(static_cast<uint32_t>(shell));
         const uint32_t base = graph == nullptr ? 0 : body_base[phase.invocation];
-        const bool ordinary = inputs.size() == 1 && graphs.invocation_count == 0;
         const auto *prepared = ordinary ? plan.prepared.get() : nullptr;
         const RangeCalendarTemplate *layout;
         if (prepared != nullptr) {
