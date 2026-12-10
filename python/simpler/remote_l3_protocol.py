@@ -101,6 +101,7 @@ class ControlName(enum.IntEnum):
     FLUSH_DIAGNOSTICS = 33
     ALLOC_L2_DEVICE_BUFFER = 34
     COMMITTED_DEVICE_MEMORY = 35
+    MPI_SUB_CONTROL = 38
 
 
 class RemoteRegistryTarget(enum.IntEnum):
@@ -629,7 +630,8 @@ def decode_remote_task_args(data: bytes) -> RemoteTaskArgsWire:
         raise ValueError("remote_wire: inline payload exceeds maximum")
     inline_payload = reader.raw(inline_len, "inline payload")
     reader.done("RemoteTaskArgs")
-    for tensor, sidecar in zip(tensors, sidecars, strict=True):
+    for index, tensor in enumerate(tensors):
+        sidecar = sidecars[index]
         if sidecar.present:
             assert sidecar.desc is not None
             _validate_desc(sidecar.desc, len(inline_payload), tensor.buffer.address_space)

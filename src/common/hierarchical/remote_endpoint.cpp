@@ -16,6 +16,7 @@
 #include <netdb.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -29,6 +30,7 @@
 #include <cstdint>
 #include <future>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -52,6 +54,71 @@ struct ResolveTcpResult {
     std::string error_message;
     std::vector<TcpAddress> addresses;
 };
+
+// Only reachable element offsets participate in the copy. A sliding
+// window along each stride bounds sparse traversal by the staged extent.
+std::vector<uint8_t> host_view_copy_mask(const Tensor &view) {
+    std::array<uint32_t, MAX_TENSOR_DIMS> dims{};
+    size_t dimension_count = 0;
+    for (uint32_t dim = 0; dim < view.ndims; ++dim) {
+        if (view.shapes[dim] > 1 && view.strides[dim] > 0) dims[dimension_count++] = dim;
+    }
+    std::sort(dims.begin(), dims.begin() + dimension_count, [&](uint32_t a, uint32_t b) {
+        return view.strides[a] < view.strides[b];
+    });
+    size_t contiguous = 1;
+    size_t first_sparse = 0;
+    for (; first_sparse < dimension_count; ++first_sparse) {
+        const auto dim = dims[first_sparse];
+        if (view.strides[dim] > contiguous) break;
+        contiguous += (view.shapes[dim] - 1) * view.strides[dim];
+    }
+    if (first_sparse == dimension_count) return {};
+
+    const auto elements = tensor_extent_bytes(view) / get_element_size(view.dtype);
+    std::vector<uint8_t> reachable(elements, 0);
+    std::vector<uint8_t> next(elements, 0);
+    std::fill_n(reachable.begin(), contiguous, 1);
+    size_t prefix = contiguous;
+    for (size_t index = first_sparse; index < dimension_count; ++index) {
+        const auto dim = dims[index];
+        const size_t stride = view.strides[dim];
+        const size_t count = view.shapes[dim];
+        const size_t span = count * stride;
+        const size_t limit = prefix + span - stride;
+        for (size_t residue = 0; residue < stride; ++residue) {
+            size_t active = 0;
+            for (size_t i = residue; i < limit; i += stride) {
+                active += reachable[i];
+                if (i >= span) active -= reachable[i - span];
+                next[i] = active != 0;
+            }
+        }
+        reachable.swap(next);
+        prefix = limit;
+    }
+    return reachable;
+}
+
+void copy_host_view(
+    uint8_t *dst, const uint8_t *src, size_t size, size_t element_size, const std::vector<uint8_t> &reachable
+) {
+    if (reachable.empty()) {
+        std::memcpy(dst, src, size);
+        return;
+    }
+    size_t begin = 0;
+    while (begin < reachable.size()) {
+        while (begin < reachable.size() && !reachable[begin])
+            ++begin;
+        auto end = begin;
+        while (end < reachable.size() && reachable[end])
+            ++end;
+        if (end != begin)
+            std::memcpy(dst + begin * element_size, src + begin * element_size, (end - begin) * element_size);
+        begin = end;
+    }
+}
 
 uint32_t read_le_u32(const uint8_t *data) {
     return static_cast<uint32_t>(data[0]) | (static_cast<uint32_t>(data[1]) << 8) |
@@ -1465,6 +1532,124 @@ void RemoteL3Endpoint::finish_progress_command(uint64_t sequence) {
     command_cv_.notify_all();
 }
 
+remote_l3::TaskPayloadWire RemoteL3Endpoint::build_sub_task_payload(
+    const Ring &ring, const TaskSlotState &slot, int32_t group_index, std::vector<HostWriteback> &host_writebacks
+) {
+    struct Backing {
+        BufferDescriptor descriptor;
+        size_t size;
+        size_t inline_offset{0};
+        uint8_t *base{nullptr};
+    };
+    const TaskArgs &args = slot.args(group_index);
+    if (!args.ccu_bindings().empty()) throw std::invalid_argument("MPI SubWorker requires Host arguments");
+    std::vector<Backing> backings;
+    std::vector<size_t> backing_indices;
+    for (int32_t i = 0; i < args.tensor_count(); ++i) {
+        const auto &tensor = args.tensor(i);
+        const auto &desc = tensor.buffer;
+        const auto transfer = args.transfer(i);
+        if (desc.address_space != static_cast<uint8_t>(AddressSpace::HOST) ||
+            (transfer != TensorTransfer::NONE && transfer != TensorTransfer::H2D)) {
+            throw std::invalid_argument("MPI SubWorker requires Host tensor arguments with NONE or H2D transfer");
+        }
+        const auto extent = tensor_extent_bytes(tensor);
+        if (extent == 0 || tensor.byte_offset > desc.nbytes || extent > desc.nbytes - tensor.byte_offset) {
+            throw std::invalid_argument("MPI SubWorker tensor view exceeds its backing");
+        }
+        const auto end = tensor.byte_offset + extent;
+        if (end > remote_l3::MAX_INLINE_PAYLOAD_BYTES) {
+            throw std::invalid_argument("MPI SubWorker Host tensor staging exceeds the inline byte limit");
+        }
+        const auto found = std::find_if(backings.begin(), backings.end(), [&](const auto &backing) {
+            return backing.descriptor.identity == desc.identity;
+        });
+        backing_indices.push_back(static_cast<size_t>(found - backings.begin()));
+        if (found == backings.end()) {
+            backings.push_back({desc, static_cast<size_t>(end)});
+        } else {
+            if (!(found->descriptor == desc))
+                throw std::invalid_argument("MPI SubWorker arguments disagree about their shared Host backing");
+            found->size = std::max(found->size, static_cast<size_t>(end));
+        }
+    }
+
+    remote_l3::TaskPayloadWire payload;
+    payload.callable_digest = slot.callable.digest;
+    payload.config = slot.config;
+    auto &wire = payload.args;
+    for (auto &backing : backings) {
+        if (backing.size > remote_l3::MAX_INLINE_PAYLOAD_BYTES - wire.inline_payload.size())
+            throw std::invalid_argument("MPI SubWorker Host tensor staging exceeds the inline byte limit");
+        backing.inline_offset = wire.inline_payload.size();
+        wire.inline_payload.resize(backing.inline_offset + backing.size);
+        const auto &desc = backing.descriptor;
+        if (is_fork_host_buffer(desc)) {
+            uint64_t base = 0;
+            std::memcpy(&base, desc.body, sizeof(base));
+            if (base == 0 || base > std::numeric_limits<uintptr_t>::max() - backing.size)
+                throw std::invalid_argument("MPI SubWorker Host tensor address range overflows");
+            backing.base = reinterpret_cast<uint8_t *>(base);
+        } else {
+            backing.base = ring.resolve_local_heap(desc);
+        }
+    }
+
+    size_t writeback_size = 0;
+    for (int32_t i = 0; i < args.tensor_count(); ++i) {
+        Tensor tensor = args.tensor(i);
+        const auto &backing = backings[backing_indices[static_cast<size_t>(i)]];
+        const auto access = static_cast<AccessMode>(tensor.buffer.access);
+        auto tag = args.tag(i);
+        if (tag == TensorArgType::NO_DEP) {
+            // The scheduler has consumed NO_DEP. SUB carries only the copy direction.
+            if (access == AccessMode::READ) tag = TensorArgType::INPUT;
+            if (access == AccessMode::WRITE) tag = TensorArgType::OUTPUT_EXISTING;
+        }
+        const bool reads = tag != TensorArgType::OUTPUT && tag != TensorArgType::OUTPUT_EXISTING;
+        const bool writes = tag != TensorArgType::INPUT;
+        if ((reads && access == AccessMode::WRITE) || (writes && access == AccessMode::READ))
+            throw std::invalid_argument("MPI SubWorker Host tensor access does not cover the task argument direction");
+
+        auto *address = backing.base + tensor.byte_offset;
+        const auto extent = static_cast<size_t>(tensor_extent_bytes(tensor));
+        const auto element_size = get_element_size(tensor.dtype);
+        auto copy_mask = host_view_copy_mask(tensor);
+        if (reads)
+            copy_host_view(
+                wire.inline_payload.data() + backing.inline_offset + tensor.byte_offset, address, extent, element_size,
+                copy_mask
+            );
+        if (writes) {
+            if (extent > remote_l3::MAX_INLINE_PAYLOAD_BYTES - writeback_size)
+                throw std::invalid_argument("MPI SubWorker Host tensor writeback exceeds the inline byte limit");
+            writeback_size += extent;
+            host_writebacks.push_back({address, extent, element_size, std::move(copy_mask)});
+        }
+
+        RemoteTensorSidecar sidecar{};
+        sidecar.present = true;
+        auto &desc = sidecar.desc;
+        desc.address_space = RemoteAddressSpace::HOST_INLINE;
+        desc.owner_worker_id = 0;
+        desc.nbytes = backing.size;
+        desc.inline_payload_offset = backing.inline_offset;
+        desc.inline_payload_len = backing.size;
+        desc.flags = remote_l3::host_inline_l3_args_flags(tag, args.transfer(i));
+        if (writes) desc.flags |= remote_l3::HOST_INLINE_WRITEBACK;
+        tensor.buffer.backend_kind = static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR);
+        tensor.buffer.nbytes = backing.size;
+        tensor.buffer.body_len = 0;
+        std::memset(tensor.buffer.body, 0, sizeof(tensor.buffer.body));
+        wire.tensors.push_back(tensor);
+        wire.transfers.push_back(args.transfer(i));
+        wire.remote_desc.push_back(sidecar);
+    }
+    for (int32_t i = 0; i < args.scalar_count(); ++i)
+        wire.scalars.push_back(args.scalar(i));
+    return payload;
+}
+
 bool RemoteL3Endpoint::try_post_pending_task() {
     if (control_active_) return false;
     if (pending_task_.sequence == 0) {
@@ -1486,7 +1671,11 @@ void RemoteL3Endpoint::submit_progress(Ring *ring, const WorkerDispatch &dispatc
     TaskSlotState *slot = ring->slot_state(dispatch.task_slot);
     if (slot == nullptr) throw std::out_of_range("RemoteL3Endpoint::submit_progress: invalid task slot");
     std::vector<HostWriteback> host_writebacks;
-    auto payload = remote_l3::encode_task_payload(build_task_payload(*slot, dispatch.group_index, host_writebacks));
+    auto payload = remote_l3::encode_task_payload(
+        caps_.kind == WorkerEndpointKind::MPI_SUB ?
+            build_sub_task_payload(*ring, *slot, dispatch.group_index, host_writebacks) :
+            build_task_payload(*slot, dispatch.group_index, host_writebacks)
+    );
 
     std::lock_guard<std::mutex> command_lk(command_mu_);
     if (transport_->supports_deferred_progress()) {
@@ -1584,7 +1773,8 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
         if (decoded.error_code == 0) {
             size_t offset = 0;
             for (const auto &writeback : pending_task_.host_writebacks) {
-                std::memcpy(writeback.destination, decoded.host_writeback.data() + offset, writeback.size);
+                const auto *source = decoded.host_writeback.data() + offset;
+                copy_host_view(writeback.destination, source, writeback.size, writeback.element_size, writeback.mask);
                 offset += writeback.size;
             }
             progress.completion.outcome = EndpointOutcome::SUCCESS;
@@ -1602,6 +1792,7 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
 }
 
 void RemoteL3Endpoint::request_peer_cancel(RunId run_id) {
+    if (caps_.kind == WorkerEndpointKind::MPI_SUB) return;
     std::lock_guard<std::mutex> lock(command_mu_);
     if (!pending_task_.occupied || pending_task_.run_id != run_id || pending_task_.peer_cancel_sent ||
         progress_stop_requested_) {
@@ -1666,10 +1857,21 @@ bool RemoteL3Endpoint::report_submission_error(const WorkerDispatch &dispatch, c
 remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
     remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target, double timeout_s
 ) {
+    const auto sub_deadline =
+        caps_.kind == WorkerEndpointKind::MPI_SUB ?
+            std::optional(deadline_from_now(timeout_s > 0.0 ? timeout_s : transport_->command_timeout_s())) :
+            std::nullopt;
     std::unique_lock<std::mutex> command_lk(command_mu_);
-    command_cv_.wait(command_lk, [this] {
+    auto ready = [this] {
         return (!pending_task_.occupied && !control_active_) || progress_stop_requested_;
-    });
+    };
+    if (sub_deadline) {
+        if (!command_cv_.wait_until(command_lk, *sub_deadline, ready))
+            throw std::runtime_error("MPI SubWorker control timed out waiting for the command lane");
+        (void)remaining_seconds(*sub_deadline, "MPI SubWorker control timed out before publication");
+    } else {
+        command_cv_.wait(command_lk, ready);
+    }
     if (progress_stop_requested_) {
         throw std::runtime_error(
             progress_stop_reason_.empty() ? "RemoteL3Endpoint progress stopped" : progress_stop_reason_
@@ -1771,6 +1973,39 @@ void RemoteL3Endpoint::control_remote_prepare_register(
         remote_l3::ControlName::PREPARE_REGISTER_CALLABLE,
         remote_l3::encode_register_callable_command(target_registry, callable_kind, digest_array(digest), 1, bytes)
     );
+}
+
+void RemoteL3Endpoint::control_generic(
+    uint64_t sub_cmd, const char *shm_name, size_t payload_size, double timeout_s, const uint8_t *digest
+) {
+    if (caps_.kind != WorkerEndpointKind::MPI_SUB) {
+        return WorkerEndpoint::control_generic(sub_cmd, shm_name, payload_size, timeout_s, digest);
+    }
+    std::vector<uint8_t> command;
+    put_u64(command, sub_cmd);
+    const auto identity = digest_array(digest);
+    command.insert(command.end(), identity.begin(), identity.end());
+    if (payload_size != 0) {
+        if (shm_name == nullptr || payload_size > remote_l3::MAX_FRAME_PAYLOAD_BYTES - command.size() - 256) {
+            throw std::invalid_argument("MPI SubWorker: invalid control payload size");
+        }
+        const size_t prefix = command.size();
+        command.resize(prefix + payload_size);
+        const int fd = shm_open(shm_name, O_RDONLY, 0);
+        if (fd < 0) throw std::runtime_error("MPI SubWorker: cannot open registration payload");
+        size_t done = 0;
+        while (done < payload_size) {
+            const ssize_t count = read(fd, command.data() + prefix + done, payload_size - done);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) {
+                close(fd);
+                throw std::runtime_error("MPI SubWorker: incomplete registration payload");
+            }
+            done += static_cast<size_t>(count);
+        }
+        close(fd);
+    }
+    run_control(remote_l3::ControlName::MPI_SUB_CONTROL, command, false, timeout_s);
 }
 
 void RemoteL3Endpoint::control_prepare(const uint8_t *digest) {

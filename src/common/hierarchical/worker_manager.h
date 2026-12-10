@@ -529,6 +529,7 @@ enum class WorkerEndpointKind : int32_t {
     REMOTE_L3 = 1,
     MPI_GROUP_MAILBOX = 2,
     REMOTE_L2 = 3,
+    MPI_SUB = 4,
 };
 
 struct WorkerEndpointCaps {
@@ -1157,6 +1158,7 @@ public:
         int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1
     );
     void add_next_level_endpoint(std::unique_ptr<WorkerEndpoint> endpoint);
+    void add_sub_endpoint(std::unique_ptr<WorkerEndpoint> endpoint);
     void add_sub(void *mailbox, size_t mailbox_bytes, int child_pid = -1);
 
     // `on_complete` and `on_accept` are non-throwing contracts: the endpoint lane invokes
@@ -1286,6 +1288,7 @@ private:
     std::vector<LocalNextLevelEntry> next_level_entries_;
     std::vector<LocalSubEntry> sub_entries_;
     std::vector<std::unique_ptr<WorkerEndpoint>> next_level_endpoint_entries_;
+    std::vector<std::unique_ptr<WorkerEndpoint>> sub_endpoint_entries_;
 
     std::vector<std::unique_ptr<WorkerThread>> next_level_threads_;
     std::vector<std::unique_ptr<WorkerThread>> sub_threads_;

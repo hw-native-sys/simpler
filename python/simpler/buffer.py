@@ -1136,6 +1136,7 @@ class ImportedBuffer:
     capabilities: frozenset[BufferCapability] = frozenset()
     mapping_offset: int = 0
     mapping_key: tuple[bytes, int, int] | None = None
+    staged_view: memoryview | None = None
 
 
 @dataclass
@@ -1143,7 +1144,9 @@ class MappedArg:
     """A Python compute (sub-worker) task arg: a ``Tensor`` materialized into this process, exposing a
     ``buffer`` at the view origin plus the view geometry. The callable computes with e.g.
     ``torch.frombuffer(arg.buffer, dtype=<from arg.dtype>, count=prod(arg.shapes))`` — reads/writes
-    land in the shared backing the owner sees, except when the descriptor's ``access`` is
+    for a shared-backed argument are visible to its owner. Staged arguments use a private
+    copy whose writable views reach the parent on successful completion. Failed tasks discard
+    staged writes. The view is read-only when the descriptor's ``access`` is
     ``AccessMode.READ``, where ``buffer`` is a read-only view (a ``FORK_COW`` backing's writes are
     invisible to the owner and are the reason ``access`` is forced to ``READ`` for it).
     """
@@ -1159,7 +1162,9 @@ class MappedArg:
         """A memoryview over the mapped backing at this view's origin (``byte_offset``); read-only
         when the descriptor's ``access`` is ``AccessMode.READ``."""
         ib = self.imported
-        if ib.shm is not None:
+        if ib.staged_view is not None:
+            base = ib.staged_view
+        elif ib.shm is not None:
             base = ib.shm.buf
             assert base is not None
             if ib.mapping_key is not None:

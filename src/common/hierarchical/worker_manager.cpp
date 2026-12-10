@@ -74,6 +74,8 @@ const char *endpoint_kind_name(WorkerEndpointKind kind) {
         return "remote_l3";
     case WorkerEndpointKind::REMOTE_L2:
         return "remote_l2";
+    case WorkerEndpointKind::MPI_SUB:
+        return "mpi_sub";
     }
     return "unknown";
 }
@@ -1664,6 +1666,11 @@ void WorkerManager::add_next_level_endpoint(std::unique_ptr<WorkerEndpoint> endp
     next_level_endpoint_entries_.push_back(std::move(endpoint));
 }
 
+void WorkerManager::add_sub_endpoint(std::unique_ptr<WorkerEndpoint> endpoint) {
+    if (!endpoint) throw std::invalid_argument("WorkerManager::add_sub_endpoint: null endpoint");
+    sub_endpoint_entries_.push_back(std::move(endpoint));
+}
+
 void WorkerManager::add_sub(void *mailbox, size_t mailbox_bytes, int child_pid) {
     // A SUB endpoint takes the default grant, and its region carries the same
     // entry table at the same offsets, so it is held to the same extent.
@@ -1727,16 +1734,20 @@ void WorkerManager::start(
         }
     };
     make_next_level_threads();
-    for (auto &endpoint : next_level_endpoint_entries_) {
-        auto wt = std::make_unique<WorkerThread>();
-        wt->start(ring, on_complete, on_accept, on_staged, std::move(endpoint));
-        wt->set_on_ended(on_ended);
-        wt->set_observation_demand(observation_demand);
-        wt->set_activation_permission(activation_permission);
-        next_level_threads_.push_back(std::move(wt));
-    }
-    next_level_endpoint_entries_.clear();
+    auto start_remote = [&](auto &entries, auto &threads) {
+        for (auto &endpoint : entries) {
+            auto wt = std::make_unique<WorkerThread>();
+            wt->start(ring, on_complete, on_accept, on_staged, std::move(endpoint));
+            wt->set_on_ended(on_ended);
+            wt->set_observation_demand(observation_demand);
+            wt->set_activation_permission(activation_permission);
+            threads.push_back(std::move(wt));
+        }
+        entries.clear();
+    };
+    start_remote(next_level_endpoint_entries_, next_level_threads_);
     make_sub_threads(sub_entries_, sub_threads_);
+    start_remote(sub_endpoint_entries_, sub_threads_);
 }
 
 void WorkerManager::stop_workers() {

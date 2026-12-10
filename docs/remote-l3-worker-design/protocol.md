@@ -149,7 +149,19 @@ TASK frames carry the raw digest from the submitted parent-facing
 `TaskArgs` tags. For a staged Host argument sent to a nested Direct MPI L3,
 `HOST_INLINE_L3_ARGS` also carries the tag so the receiver can restore it for
 inner orchestration.
-A TASK frame always resolves `callable_hash_digest` in the remote TASK
+A same-host Direct MPI CPU SubWorker uses the standard TASK payload with inline
+Host staging. The parent Scheduler copies readable views at dispatch, once
+their dependencies are ready. Views of the same backing share one staged byte
+range and keep their byte offsets. On success, the completion carries writable
+views back to the parent, which applies them before releasing dependent tasks.
+A failed task returns an error without Host writes. The staged arena and the
+writeback payload each have a 1 MiB per-task limit. The arena counts each
+backing through its highest referenced byte.
+The ordered MPI_SUB_CONTROL command carries the Python callable registration or
+unregistration before dispatch. CPU ranks are deployed with their direct
+parent and do not carry devices or participate in Fabric domains.
+
+A remote L3 TASK frame resolves `callable_hash_digest` in the remote TASK
 dispatcher registry. The dispatcher is not a Worker: it resolves the digest to
 its private orchestration callable slot, materializes the remote arguments, and
 then invokes the embedded `inner_worker = Worker(level=3)`. The endpoint uses

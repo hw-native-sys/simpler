@@ -240,6 +240,9 @@ public:
     void request_peer_cancel(RunId run_id) override;
     void shutdown_child() override;
     void control_prepare(const uint8_t *digest) override;
+    void control_generic(
+        uint64_t sub_cmd, const char *shm_name, size_t payload_size, double timeout_s, const uint8_t *digest
+    ) override;
     uint64_t control_committed_device_memory() override;
     DeviceMemoryInfo control_device_memory_info() override;
     DfxFlushReport control_dfx_flush(double timeout_s) override;
@@ -284,6 +287,8 @@ private:
     struct HostWriteback {
         uint8_t *destination;
         size_t size;
+        size_t element_size{1};
+        std::vector<uint8_t> mask{};
     };
 
     struct PendingTask {
@@ -304,6 +309,9 @@ private:
     remote_l3::TaskPayloadWire build_task_payload(
         const TaskSlotState &slot, int32_t group_index, std::vector<HostWriteback> &host_writebacks
     ) const;
+    static remote_l3::TaskPayloadWire build_sub_task_payload(
+        const Ring &ring, const TaskSlotState &slot, int32_t group_index, std::vector<HostWriteback> &host_writebacks
+    );
     // The caller holds command_mu_; this mutates pending_task_ and wakes waiters.
     void finish_progress_command(uint64_t sequence);
     bool try_post_pending_task();

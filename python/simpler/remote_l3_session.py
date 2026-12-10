@@ -53,6 +53,7 @@ from .callable_identity import (
     CallableHandle,
     build_chip_callable_descriptor,
     build_python_import_descriptor,
+    build_python_serialized_descriptor,
     compute_callable_hashid,
     hashid_to_digest,
     parse_python_import_target,
@@ -82,6 +83,7 @@ from .remote_l3_protocol import (
     HELLO_FEATURE_REMOTE_CHIP,
     HOST_INLINE_WRITEBACK,
     HOST_TCP_TRANSPORT_PROFILE,
+    MAX_ERROR_BYTES,
     MAX_INLINE_PAYLOAD_BYTES,
     PROTOCOL_VERSION,
     CallableKind,
@@ -344,7 +346,8 @@ def _health_loop(
 
 def _format_remote_error(prefix: str, exc: BaseException) -> str:
     text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-    return f"{prefix}: {text}"[:4096]
+    encoded = f"{prefix}: {text}".encode("utf-8", errors="replace")
+    return encoded[:MAX_ERROR_BYTES].decode("utf-8", errors="ignore")
 
 
 def _validate_python_import_command(command_payload: bytes) -> tuple[bytes, str, Callable[..., Any]]:
@@ -393,7 +396,14 @@ def _prepare_register_callable(
 ) -> tuple[bytes, CallableKind, RemoteRegistryTarget, Any]:
     command = decode_register_callable_command(command_payload)
     if command.callable_kind == CallableKind.PYTHON_SERIALIZED:
-        raise ValueError("PYTHON_SERIALIZED is not negotiated for remote protocol v1")
+        if not manifest.get("mpi_nested_python_subworkers"):
+            raise ValueError("PYTHON_SERIALIZED is not negotiated")
+        if command.target_registry != RemoteRegistryTarget.INNER_L3_WORKER or command.payload_version != 1:
+            raise ValueError("PYTHON_SERIALIZED requires INNER_L3_WORKER and payload version 1")
+        descriptor = build_python_serialized_descriptor(command.payload)
+        if hashid_to_digest(compute_callable_hashid(descriptor)) != command.digest:
+            raise ValueError("PYTHON_SERIALIZED callable hashid does not match canonical descriptor")
+        return command.digest, command.callable_kind, command.target_registry, command.payload
     if command.target_registry == RemoteRegistryTarget.REMOTE_TASK_DISPATCHER:
         if command.callable_kind != CallableKind.PYTHON_IMPORT:
             raise ValueError("REMOTE_TASK_DISPATCHER only accepts PYTHON_IMPORT in protocol v1")
@@ -819,7 +829,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     prepared_dispatcher: dict[bytes, Callable[..., Any]] = {}
     prepared_inner: dict[tuple[CallableKind, bytes], Any] = {}
     inner_handles: dict[tuple[CallableKind, bytes], CallableHandle] = dict(manifest_inner_handles or {})
-    chip_handle_stacks = {key: [handle] for key, handle in inner_handles.items()} if inner_worker.level == 2 else {}
+    repeated_handles = {key: [handle] for key, handle in inner_handles.items()} if inner_worker.level == 2 else {}
     next_buffer_id = 1
     next_export_id = 1
     next_import_id = 1
@@ -936,9 +946,13 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             key = (kind, digest)
                             if key not in prepared_inner:
                                 raise KeyError("COMMIT_REGISTER_CALLABLE inner digest was not prepared")
-                            target = prepared_inner.pop(key)
+                            target = prepared_inner[key]
                             if kind == CallableKind.PYTHON_IMPORT:
                                 handle = inner_worker._register_child_python_import(target, digest=digest)  # noqa: SLF001
+                            elif kind == CallableKind.PYTHON_SERIALIZED and manifest.get(
+                                "mpi_nested_python_subworkers"
+                            ):
+                                handle = inner_worker._register_child_mpi_python(target, digest)  # noqa: SLF001
                             elif kind == CallableKind.CHIP_CALLABLE:
                                 handle = (
                                     inner_worker.register(target)
@@ -952,9 +966,10 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             else:
                                 raise ValueError("COMMIT_REGISTER_CALLABLE unsupported inner callable kind")
                             inner_handles[key] = handle
-                            if inner_worker.level == 2:
-                                chip_handle_stacks.setdefault(key, []).append(handle)
+                            if inner_worker.level == 2 or kind == CallableKind.PYTHON_SERIALIZED:
+                                repeated_handles.setdefault(key, []).append(handle)
                             _publish_inner_handle(digest, handle)
+                            del prepared_inner[key]
                         else:
                             raise ValueError("COMMIT_REGISTER_CALLABLE target/kind mismatch")
                         _control_reply(
@@ -984,16 +999,20 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             RemoteRegistryTarget.REMOTE_CHIP_WORKER,
                         ):
                             key = (kind, digest)
-                            prepared_inner.pop(key, None)
-                            if inner_worker.level == 2:
-                                handles = chip_handle_stacks.get(key, [])
+                            was_prepared = prepared_inner.pop(key, None) is not None
+                            if kind == CallableKind.PYTHON_SERIALIZED and was_prepared:
+                                # An uncertain COMMIT may still have only a PREPARE. Keep earlier registrations.
+                                pass
+                            elif inner_worker.level == 2 or kind == CallableKind.PYTHON_SERIALIZED:
+                                handles = repeated_handles.get(key, [])
                                 if handles:
                                     inner_worker.unregister(handles[-1])
                                     handles.pop()
                                 if handles:
                                     inner_handles[key] = handles[-1]
+                                    _publish_inner_handle(digest, handles[-1])
                                 else:
-                                    chip_handle_stacks.pop(key, None)
+                                    repeated_handles.pop(key, None)
                                     inner_handles.pop(key, None)
                                     _unpublish_inner_handle(digest)
                             else:

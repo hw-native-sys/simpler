@@ -391,6 +391,11 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
 
     verify = worker.register(verify_shared)
 
+    def fill_intermediate(args):
+        torch.frombuffer(args[0].buffer, dtype=torch.float32).fill_(2.0)
+
+    produce = worker.register(fill_intermediate)
+
     def run(handle, left, right, expected, tag=TensorArgType.INPUT):
         out.fill_(-77)
 
@@ -427,13 +432,29 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
 
         worker.run(read_shared)
 
-        def reject_private(orch, _args, _cfg):
+        def use_heap_intermediate(orch, _args, config):
+            shared = worker.alloc_shared_tensor(shape, DataType.FLOAT32).tensor(shape, DataType.FLOAT32)
+            producer = TaskArgs()
+            producer.add_tensor(shared, TensorArgType.OUTPUT_EXISTING)
+            orch.submit_sub(produce, producer)
+            consumer = TaskArgs()
+            consumer.add_tensor(shared, TensorArgType.INPUT)
+            consumer.add_tensor(make_tensor_arg(worker, rhs), TensorArgType.INPUT)
+            consumer.add_tensor(make_tensor_arg(worker, out), TensorArgType.OUTPUT_EXISTING)
+            orch.submit_next_level(second, consumer, config, worker=0)
+
+        out.fill_(-77)
+        worker.run(use_heap_intermediate)
+        torch.testing.assert_close(out, torch.full_like(out, 7), rtol=0, atol=0)
+
+        private_input = torch.full(shape, 7.0)
+
+        def read_private(orch, _args, _cfg):
             private = TaskArgs()
-            private.add_tensor(make_tensor_arg(worker, torch.zeros(shape)))
+            private.add_tensor(make_tensor_arg(worker, private_input), TensorArgType.INPUT)
             orch.submit_sub(verify, private)
 
-        with pytest.raises(ValueError, match="exec SubWorker requires"):
-            worker.run(reject_private)
+        worker.run(read_private)
 
         def reject(orch, _args, config):
             task = TaskArgs()

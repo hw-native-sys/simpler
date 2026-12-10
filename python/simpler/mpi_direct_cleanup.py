@@ -90,7 +90,7 @@ class MpiDirectCleanupLedger:
     def __init__(self, topology: MpiDirectTopology, job_id: str, session_id: int) -> None:
         self._reports = {0: MpiDirectCleanupReport(job_id, session_id, 0, None, f"L{topology.controller_level}")}
         self._reports.update(
-            (spec.rank, MpiDirectCleanupReport(job_id, session_id, spec.rank, spec.worker_id, f"L{spec.level}"))
+            (spec.rank, MpiDirectCleanupReport(job_id, session_id, spec.rank, spec.worker_id, spec.role))
             for spec in topology.executors
         )
         self._lock = threading.Lock()

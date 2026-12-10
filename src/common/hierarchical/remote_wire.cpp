@@ -151,6 +151,7 @@ bool valid_control_name(uint32_t v) {
     case ControlName::RELEASE_DOMAIN:
     case ControlName::UNMAP_DOMAIN:
     case ControlName::DEVICE_MEMORY_INFO:
+    case ControlName::MPI_SUB_CONTROL:
     case ControlName::FLUSH_DIAGNOSTICS:
     case ControlName::ALLOC_L2_DEVICE_BUFFER:
     case ControlName::COMMITTED_DEVICE_MEMORY:
