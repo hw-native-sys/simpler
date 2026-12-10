@@ -3457,7 +3457,7 @@ int DeviceRunnerBase::bind_callable_to_runtime(
     );
     // Tell the AICPU which orch_so_table_ slot this run dispatches. The orch SO
     // descriptor itself was delivered at register time via RegisterCallableArgs.
-    runtime.set_active_callable_id(callable_id);
+    runtime.set_active_callable_id(callable_id, state.chip_buffer_hash);
     bind_runtime_input_cache_proofs(runtime, tables.input_cache_proofs);
 
     // Per-run binding (tensor args, GM heap, SM alloc). host_orch_func_ptr is

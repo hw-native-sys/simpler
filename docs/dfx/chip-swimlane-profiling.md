@@ -141,12 +141,46 @@ Each type is numbered from zero using the complete captured core list, so idle
 cores keep their indices. A 32-AIC, 64-AIV capture shows active lanes from
 `AIC0`–`AIC31` followed by `AIV0`–`AIV63`. Task details retain the global worker ID.
 
-To export a native Perfetto file from the converted L2 JSON, install
-`perfetto==0.59.1` in the project environment and run
+For a native L1 or L2 Perfetto file, install `perfetto==0.59.1` and run
+`python -m simpler_setup.tools.swimlane_converter chip_swimlane_records.json -o graph.pftrace`.
+An existing converted JSON can also be packed with
 `python -m simpler_setup.tools.l2_pftrace trace.json trace.pftrace`.
+
+A5 HBG calendar captures with native Graphs include a Host-side `graph_instances`
+table. `G0#1/t2` means local task 2 in the second invocation of Graph definition
+G0 (labels start at zero). A definition is scoped to the registered callable
+content. Each invocation is identified by its rank, run epoch and Graph shell. Choose the colour grouping when exporting the same
+capture to a native Perfetto file:
+
+| Converter option | Worker slices | L2 handoff bars |
+| ---------------- | ------------- | --------------- |
+| `--graph-color-by graph` (default) | Up to eight hue families for the visible definitions. Local tasks alternate shades and the members of a task share a colour. | Pale shade of the destination definition. |
+| `--graph-color-by instance` | One solid colour for all kernels, blocks and lanes of an invocation. Repeated invocations of a definition receive separate colours in shell order. | Same colour as the destination invocation. The label identifies both endpoints. |
+
+For example, add `--graph-color-by instance -o by-instance.pftrace` to the
+converter command to follow the transition from `G0#0` to `G0#1`. Each slice
+keeps its measured start and end, including gaps and overlaps between kernels.
+Inner scheduling slices retain their function and operation labels. Instance
+mode draws from the native hue range, so it can distinguish more than eight
+invocations. Use the instance labels to identify close colours in a large trace.
+The Chrome JSON importer may colour by slice name; the native file carries
+the colour correlation keys.
+
 The native format preserves physical track order, task colors and dependency
 arrows across ranks. Counter series emitted by `--overhead` appear as native
-Perfetto counter tracks.
+Perfetto counter tracks. For a recorded model window, export to `.json` or
+`.json.gz` to retain the clock domain and the link to its Host preparation file.
+
+Native traces embed the converter's complete JSON metadata in the Perfetto
+metadata table. For an offline capture, inspect it in Perfetto SQL:
+
+```sql
+SELECT str_value FROM metadata WHERE name = 'cr-simpler.swimlane';
+```
+
+Check `trace_status` and `cross_domain_latency_available` before interpreting
+Host-to-device gaps. For a multi-rank export, `cross_rank_uncertainty_ns`
+gives the uncertainty of the relative placement.
 
 ### A5 HBG calendar
 
@@ -220,6 +254,18 @@ a notification, and is labeled separately from a simple barrier publication.
 Short lane-local record staging stays in the calling range. A spill to the GM
 timing buffer is measured as its own call. A handoff's unbracketed time may
 also include fences or unmeasured callees of its enclosing range or loop.
+
+At a range boundary, `percounter_calendar_wait_range · exit` measures the
+whole call on the worker assigned the exit waits. L2 reads the clock twice
+on that path and emits one record for calls lasting at least 1 µs, after
+issuing the range's tail notification. The slice details list the tasks
+and cumulative completion thresholds from the host calendar. The call
+duration covers all targets together. The existing entry checkpoints bound
+`percounter_calendar_execute_range · entry wait`, including the work around
+the entry wait call. The converter uses these boundaries to partition the
+handoff without sampling individual polls or adding device timestamps for
+short local operations. The uncovered interval before the next range entry can
+include tail notification, recording overhead and preparation of the next range.
 
 On each worker the Scheduler View shows preparation from the first observed row
 entry to its kernel start, followed by handoffs from each kernel return to the
@@ -1134,18 +1180,22 @@ and ends at `end_time_us`; the kernel-only duration remains available as
 `kernel-duration-us`, and the receive→start setup interval remains
 available as `local_setup_us` in the task's hover args.
 
-**Task labeling (AICore View and AICPU View) depends entirely on
-whether a `deps.json` is present** (see
+**Task labels in the AICore and AICPU views** use the kernel name when
+`deps.json` identifies it (see
 [§3.5](#35-dependency-arrows-from-dep_gen)). Here `<task-id>` is the
 runtime-specific display label: HBG uses `tY`, `gXtY`, or `pY`; TMR
 uses `rXtY` for every ring, including `r0tY`.
+
+For A5 HBG L1/L2 Graph members with a captured definition, the Worker label
+adds the invocation and local task, for example `G0#0/t2 · task` when the
+kernel name is unavailable. Other tasks follow these rules.
 
 - **With `deps.json`** — each task shows `func_name(<task-id>)` (or
   `func_<id>(<task-id>)` when no name map), and dependency arrows are
   drawn in the task views.
 - **Without `deps.json`** — the host never records `func_id` (it's
   `-1` on disk), so the converter cannot tell tasks apart by
-  function. Every task in **both** views is labeled `task(<task-id>)` —
+  function. The fallback label in both views is `task(<task-id>)` —
   distinguished only by id — and no arrows are drawn (the converter
   prints a one-line hint). Re-run with `--enable-dep-gen` (or join an
   existing `deps.json`) to recover names and arrows.

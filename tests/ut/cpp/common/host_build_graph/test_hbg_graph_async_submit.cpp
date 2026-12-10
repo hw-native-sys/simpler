@@ -703,27 +703,30 @@ TEST(HbgGraphAsyncSubmit, CalendarOptionsCarryThePublicGraphIdentityAndPreserveZ
     const GraphTaskArgs args{};
     const simpler::hbg::GraphSubmitOptions zero{uint64_t{0}};
     const simpler::hbg::GraphSubmitOptions other{uint64_t{31}};
-    const uint64_t explicit_id = 0xA1C310;
+    // The explicit ID is also a real loaded function address.
+    const uint64_t explicit_id = rt_graph_function_id(&default_graph_body);
+    using simpler::hbg::GraphIdSource;
     const SubmitConfig config{1};
-    const auto expect_hint = [&](uint64_t graph_id, uint64_t calendar_hash) {
+    const auto expect_hint = [&](uint64_t graph_id, uint64_t calendar_hash, GraphIdSource source) {
         ASSERT_TRUE(fake.begin_calendar_hint.has_value());
         EXPECT_EQ(fake.begin_calendar_hint->graph_id, graph_id);
         EXPECT_EQ(fake.begin_calendar_hint->calendar_hash, calendar_hash);
+        EXPECT_EQ(fake.begin_calendar_hint->id_source, source);
     };
     {
         ScopeGuard scope;
         EXPECT_FALSE(rt_submit_graph(&default_graph_body, args, zero).has_error);
-        expect_hint(rt_graph_function_id(&default_graph_body), 0);
+        expect_hint(rt_graph_function_id(&default_graph_body), 0, GraphIdSource::Function);
         EXPECT_FALSE(rt_submit_graph(explicit_id, &default_graph_body, args, other).has_error);
-        expect_hint(explicit_id, 31);
+        expect_hint(explicit_id, 31, GraphIdSource::Explicit);
         EXPECT_FALSE(rt_submit_graph(&default_graph_body, args, config, zero).has_error);
-        expect_hint(rt_graph_function_id(&default_graph_body), 0);
+        expect_hint(rt_graph_function_id(&default_graph_body), 0, GraphIdSource::Function);
         EXPECT_FALSE(rt_submit_graph(explicit_id, &default_graph_body, args, config, other).has_error);
-        expect_hint(explicit_id, 31);
+        expect_hint(explicit_id, 31, GraphIdSource::Explicit);
         EXPECT_FALSE(rt_submit_graph(&config_graph_body, args, config, other).has_error);
-        expect_hint(rt_graph_function_id(&config_graph_body), 31);
+        expect_hint(rt_graph_function_id(&config_graph_body), 31, GraphIdSource::Function);
         EXPECT_FALSE(rt_submit_graph(explicit_id, &config_graph_body, args, config, zero).has_error);
-        expect_hint(explicit_id, 0);
+        expect_hint(explicit_id, 0, GraphIdSource::Explicit);
         EXPECT_FALSE(rt_submit_graph(&default_graph_body, args).has_error);
         EXPECT_FALSE(fake.begin_calendar_hint.has_value());
     }

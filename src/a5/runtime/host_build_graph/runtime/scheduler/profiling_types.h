@@ -240,6 +240,7 @@ enum class PercounterTaskEventKind : uint32_t {
     HandoffRelayBarrier,
     HandoffSpillRow,
     HandoffMixArrival,
+    RangeExitWait,
 };
 
 struct PercounterTaskEvent {

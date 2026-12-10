@@ -85,7 +85,7 @@ void Runtime::set_prebuilt_arena(void *arena_base, size_t runtime_off) {
 void *Runtime::get_prebuilt_arena_base() const { return dev.prebuilt_arena_base_; }
 size_t Runtime::get_prebuilt_runtime_offset() const { return dev.prebuilt_runtime_offset_; }
 
-void Runtime::set_active_callable_id(int32_t callable_id) { dev.active_callable_id_ = callable_id; }
+void Runtime::set_active_callable_id(int32_t callable_id, uint64_t) { dev.active_callable_id_ = callable_id; }
 
 int32_t Runtime::get_active_callable_id() const { return dev.active_callable_id_; }
 

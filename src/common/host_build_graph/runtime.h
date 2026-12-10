@@ -394,6 +394,7 @@ private:
         // `CallableArtifacts` owns them for the callable's lifetime, so neither
         // the SO bytes nor the symbol names have a home in here.
         int32_t active_callable_id_;
+        uint64_t callable_content_hash_{0};
 
         // Host view of the active callable's registration-owned object-address
         // table, borrowed for as long as that callable stays registered, plus
@@ -613,8 +614,9 @@ public:
     // The callable this runtime is stamped with. The platform stores it once the
     // id is known to be registered, and reads it back on the prepare path to
     // resolve that callable again.
-    void set_active_callable_id(int32_t callable_id);
+    void set_active_callable_id(int32_t callable_id, uint64_t content_hash = 0);
     int32_t get_active_callable_id() const;
+    uint64_t callable_content_hash() const { return host_.callable_content_hash_; }
 
     /**
      * The active callable's CoreCallable object address for `func_id`, read

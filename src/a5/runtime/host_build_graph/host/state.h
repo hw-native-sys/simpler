@@ -736,7 +736,10 @@ inline int publish_calendar_state(
             );
         }
     }
-    retain_profile_state(runtime, api, device_profiling, layout, folded, inline_completed_task_ids);
+    retain_profile_state(
+        runtime, api, device_profiling, layout, folded, inline_completed_task_ids, graph.invocations, calendar_hints,
+        calendar
+    );
     runtime->publish_scheduler_bootstrap(
         SCHEDULER_RUNTIME_MODE_CALENDAR, device_base + layout.control_offset, lifecycle_notify,
         device_base + layout.control_offset + offsetof(PercounterControl, rejected_exit)

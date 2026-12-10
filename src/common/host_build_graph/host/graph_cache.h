@@ -27,12 +27,26 @@ struct GraphSubmitOptions {
     std::optional<uint64_t> calendar_hash;
 };
 
+enum class GraphIdSource : uint64_t { Function, Explicit };
+
 // The bucket belongs to this invocation. config_id is stable for this registered
 // orchestration library and names the exact Graph and Config identity.
 struct GraphCalendarHint {
     uint64_t graph_id;
     std::optional<uint64_t> calendar_hash;
-    uint64_t config_id{0};
+    // The registry assigns size()+1 per retained Config object. Its index and
+    // the provenance tag share one word across the orchestration library boundary.
+    uint64_t config_id : 63;
+    GraphIdSource id_source : 1;
+
+    GraphCalendarHint(
+        uint64_t graph, std::optional<uint64_t> hash, uint64_t config = 0,
+        GraphIdSource source = GraphIdSource::Explicit
+    ) :
+        graph_id(graph),
+        calendar_hash(hash),
+        config_id(config),
+        id_source(source) {}
 };
 
 }  // namespace simpler::hbg

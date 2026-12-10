@@ -1081,7 +1081,7 @@ int SimDeviceRunnerBase::bind_callable_to_runtime(
     );
     // The AICPU dispatches the orch SO via this callable_id; the SO descriptor
     // was already delivered at launch_device_register time.
-    runtime.set_active_callable_id(callable_id);
+    runtime.set_active_callable_id(callable_id, state.chip_buffer_hash);
 
     // Per-run binding. host_orch_func_ptr + signature come from CallableState and
     // stay inside the runner — no longer returned to the c_api.

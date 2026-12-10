@@ -36,6 +36,8 @@ test = [
     "pytest>=6.0",
     "pytest-timeout>=2.3",
     "pytest-xdist>=3.0",
+    "perfetto==0.59.1",
+    "protobuf>=6.31.1",
     "PyYAML>=6.0",
     "torch>=2.3",
     "safetensors>=0.4",

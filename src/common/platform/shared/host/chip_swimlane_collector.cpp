@@ -2753,6 +2753,8 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
             LOG_INFO("  aicore_tasks: %zu records", total);
         }
     }
+    if (const auto *graphs = extension(ChipSwimlaneExtensionSection::GraphInstances))
+        outfile << ",\n  \"graph_instances\": " << *graphs;
     if (const auto *task_events = extension(ChipSwimlaneExtensionSection::CalendarTaskEvents)) {
         outfile << ",\n  \"" << chip_swimlane_extension_section_name(ChipSwimlaneExtensionSection::CalendarTaskEvents)
                 << "\": " << *task_events;
