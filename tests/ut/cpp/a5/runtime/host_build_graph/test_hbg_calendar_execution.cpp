@@ -598,6 +598,103 @@ TEST_F(CalendarDeferTest, RejectsInvalidCallableBeforeCheckingItsInputWait) {
     EXPECT_EQ(done, 0U);
 }
 
+TEST_F(CalendarDeferTest, PlainRowWaitsForTheCounterSelectedByItsInlineHint) {
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow row;
+        CalendarDispatch dispatch;
+        CalendarWait external;
+    } program{};
+    DispatchPayload args{};
+    const PercounterKernelFunc increment = [](int64_t *args) {
+        ++args[0];
+    };
+    program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(increment);
+    program.dispatch.args_address = reinterpret_cast<uint64_t>(&args);
+    program.dispatch.waits_offset = offsetof(Program, external) - offsetof(Program, dispatch);
+    program.dispatch.inline_wait = {reinterpret_cast<uint64_t>(&done) | CALENDAR_WAIT_NOTIFY, 1};
+    program.external = {reinterpret_cast<uint64_t>(&shell_done) | CALENDAR_WAIT_NOTIFY, 1};
+    program.row.block_count = program.row.wait_count = 1;
+    CalendarRange range{};
+    range.rows_offset = offsetof(Program, row);
+    range.row_count = 1;
+    range.binding_offset = offsetof(Program, dispatch);
+    PercounterSsbufRegion cluster{};
+    producer.bind_ssbuf(&cluster);
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    const auto run = [&] {
+        return percounter_calendar_execute_range<false, false, true>(
+            producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0
+        );
+    };
+    for (bool use_inline : {false, true}) {
+        SCOPED_TRACE(use_inline);
+        program.row.flags = use_inline ? CALENDAR_EXEC_INLINE_WAIT : 0;
+        done = use_inline ? 0 : 1;
+        shell_done = use_inline ? 1 : 0;
+        args.args[0] = 0;
+        EXPECT_FALSE(run());
+        EXPECT_EQ(args.args[0], 0);
+        std::swap(done, shell_done);
+        ASSERT_TRUE(run());
+        EXPECT_EQ(args.args[0], 1);
+    }
+}
+
+TEST_F(CalendarDeferTest, GraphSuccessorsUseOnlyBindingsInThePublishedSlice) {
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow rows[3];
+        CalendarDispatch dispatches[3];
+        CalendarExecutionExtra extra;
+        CalendarWait publication;
+    } program{};
+    DispatchPayload args{};
+    const PercounterKernelFunc first = [](int64_t *args) {
+        args[0] = args[0] * 10 + 1;
+    };
+    const PercounterKernelFunc second = [](int64_t *args) {
+        args[0] = args[0] * 10 + 2;
+    };
+    const auto *base = reinterpret_cast<const uint8_t *>(&program);
+    for (uint32_t i = 0; i < 3; ++i) {
+        program.rows[i].dispatch_and_barriers = i * sizeof(CalendarDispatch);
+        program.rows[i].block_count = 1;
+        if (i != 0) program.rows[i].flags |= CALENDAR_EXEC_SYNC_START;
+        if (i < 2) program.rows[i].flags |= CALENDAR_EXEC_PREFETCH_SUCCESSOR;
+        auto &dispatch = program.dispatches[i];
+        dispatch.extra_offset = offsetof(Program, extra) - offsetof(Program, dispatches);
+        dispatch.args_address = reinterpret_cast<uint64_t>(&args);
+    }
+    program.dispatches[0].kernel_entry = reinterpret_cast<uint64_t>(first);
+    program.dispatches[1].kernel_entry = reinterpret_cast<uint64_t>(second);
+    alignas(8) uint64_t ready = 2;
+    program.publication = {reinterpret_cast<uint64_t>(&ready) | CALENDAR_WAIT_GM_TARGET, 3};
+    PercounterSsbufRegion cluster{};
+    producer.bind_ssbuf(&cluster);
+    CalendarRange range{};
+    range.rows_offset = offsetof(Program, rows);
+    range.binding_offset = offsetof(Program, dispatches);
+    range.row_count = 2;
+    range.graph_shell_id = 0;
+    ASSERT_TRUE(execute_profiled_range(producer, base, sizeof(program), range, 0, 0));
+    EXPECT_EQ(args.args[0], 12);
+
+    range.rows_offset += 2 * sizeof(CalendarExecutionRow);
+    range.phase_row_offset = 2;
+    range.row_count = range.entry_wait_count = 1;
+    range.entry_wait_offset = offsetof(Program, publication);
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    EXPECT_FALSE(execute_profiled_range(producer, base, sizeof(program), range, 0, 1));
+    EXPECT_EQ(control.lane_error, 0U);
+    EXPECT_EQ(args.args[0], 12);
+    program.dispatches[2].kernel_entry = reinterpret_cast<uint64_t>(first);
+    percounter_gm_store(ready, uint64_t{3});
+    lifecycle = 0;
+    ASSERT_TRUE(execute_profiled_range(producer, base, sizeof(program), range, 0, 1));
+    EXPECT_EQ(args.args[0], 121);
+}
+
 TEST_F(CalendarDeferTest, PlainMixUsesPerLaneOrdinalsForArrivalsAndRelease) {
     struct Program {
         CalendarRangeHeader header;

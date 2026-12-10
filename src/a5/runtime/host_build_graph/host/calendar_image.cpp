@@ -239,7 +239,7 @@ bool build_range_calendar(
                 return true;
             };
             const auto &role_bindings = tmpl.binding_indexes[task];
-            const bool inline_wait = ordinary && producers.size() == 1 && !fanin && group == UINT32_MAX;
+            const bool inline_wait = ordinary && waits.has_inline_wait(task);
             uint32_t wait_offset = 0;
             if (tmpl.polls_task_fanins[task] && !inline_wait) {
                 wait_offset = image.allocate<CalendarWait>(producers.size() + fanin);

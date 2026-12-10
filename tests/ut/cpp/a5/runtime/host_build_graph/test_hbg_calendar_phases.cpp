@@ -252,6 +252,9 @@ TEST(CalendarPhases, AdjacentFullMixReusesThePrecedingExit) {
         EXPECT_EQ(row.flags & CALENDAR_EXEC_BARRIER_RECEIVE, 0U);
         EXPECT_NE(row.flags & CALENDAR_EXEC_COMPLETION_BARRIER, 0U);
         EXPECT_EQ(row.wait_count, 0U);
+        const auto previous = image.load<CalendarExecutionRow>(range.rows_offset);
+        EXPECT_NE(previous.flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR, 0U);
+        EXPECT_EQ(row.dispatch_and_barriers & CALENDAR_BARRIER_TAG_MASK, 0U);
         ASSERT_EQ(range.row_count, 3U);
         for (uint32_t i = 0; i < range.row_count; ++i) {
             const auto current = image.load<CalendarExecutionRow>(range.rows_offset + i * sizeof(CalendarExecutionRow));
@@ -335,6 +338,8 @@ TEST(CalendarPhases, FullCubeBarrierKeepsDeferredAndIndependentInputs) {
             const auto producer = image.load<CalendarExecutionRow>(range.rows_offset);
             EXPECT_NE(producer.flags & CALENDAR_EXEC_COMPLETION_BARRIER, 0U);
             const auto consumer = image.load<CalendarExecutionRow>(range.rows_offset + sizeof(CalendarExecutionRow));
+            EXPECT_NE(producer.flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR, 0U);
+            EXPECT_EQ(consumer.flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR, 0U);
             EXPECT_EQ(consumer.wait_count, 1U);
             const auto dispatch = image.load<CalendarDispatch>(
                 range.binding_offset + calendar_dispatch_offset(consumer.dispatch_and_barriers)
@@ -1031,6 +1036,21 @@ TEST(CalendarPhases, ConsumersKeepTheSharedPredecessorThreshold) {
     tables.counters[2].prefetch = calendar_argument_prefetch(3, 6, 8192);
     ASSERT_TRUE(bind_range_calendar(image, 0, layout, &tables, slots));
     const auto range = image.load<CalendarRange>(header.range_offset);
+    unsigned inline_rows = 0;
+    for (uint32_t r = 0; r < header.range_count; ++r) {
+        const auto worker = image.load<CalendarRange>(header.range_offset + r * sizeof(CalendarRange));
+        for (uint32_t i = 0; i < worker.row_count; ++i) {
+            const auto row = image.load<CalendarExecutionRow>(worker.rows_offset + i * sizeof(CalendarExecutionRow));
+            const auto offset = worker.binding_offset + calendar_dispatch_offset(row.dispatch_and_barriers);
+            const auto dispatch = image.load<CalendarDispatch>(offset);
+            const bool polls = row.wait_count != 0 || (row.flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0;
+            const bool packed =
+                worker.binding_offset + dispatch.waits_offset == offset + offsetof(CalendarDispatch, inline_wait);
+            EXPECT_EQ((row.flags & CALENDAR_EXEC_INLINE_WAIT) != 0, polls && packed);
+            inline_rows += polls && packed;
+        }
+    }
+    EXPECT_GT(inline_rows, 0U);
     for (const uint32_t consumer : {2U, 3U}) {
         ASSERT_EQ(image.dispatches[consumer].global_task, consumer);
         const auto dispatch_offset = image.dispatches[consumer].offset;
@@ -1328,7 +1348,9 @@ TEST(CalendarPhases, SharesAivInputsWithAClusterSibling) {
     EXPECT_EQ(owner.wait_count, 1);
     EXPECT_EQ(follower.wait_count, 0);
     EXPECT_EQ(owner.mix_delta, 0U);
+    EXPECT_NE(owner.flags & CALENDAR_EXEC_ZERO_MIX_DELTA, 0U);
     EXPECT_EQ(follower.mix_delta, 1U);
+    EXPECT_EQ(follower.flags & CALENDAR_EXEC_ZERO_MIX_DELTA, 0U);
     for (uint32_t worker : {1, 2}) {
         EXPECT_EQ(aiv_row(worker, 1).wait_count, 0);
         EXPECT_EQ(aiv_row(worker, 1).flags & (CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER), 0);

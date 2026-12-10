@@ -209,11 +209,22 @@ bool emit_template(
                 }
                 image.uses_cluster_input_share = true;
             }
+            if (mix_delta == 0) flags |= CALENDAR_EXEC_ZERO_MIX_DELTA;
             if (allow_barriers && wait_count != 0 && paced_rows[i]) flags |= CALENDAR_EXEC_PACED_WAIT;
             // A cluster follower can fall back to its producer's original DONE wait.
-            result.polls_task_fanins[task] =
-                result.polls_task_fanins[task] || wait_count != 0 || (flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0;
+            if (wait_count != 0 || (flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0) {
+                result.polls_task_fanins[task] = true;
+                if (allow_barriers && waits.has_inline_wait(task)) flags |= CALENDAR_EXEC_INLINE_WAIT;
+            }
             if (graph != nullptr && graph->tasks[task].sink) flags |= CALENDAR_EXEC_SINK;
+            constexpr uint16_t prefetchable = CALENDAR_EXEC_SYNC_START | CALENDAR_EXEC_BARRIER_RECEIVE;
+            constexpr uint16_t non_call = CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_PREDICATE;
+            if (i != begin && (flags & prefetchable) != 0 && (flags & non_call) == 0) {
+                const auto previous_offset = offset - sizeof(CalendarExecutionRow);
+                auto previous = image.load<CalendarExecutionRow>(previous_offset);
+                previous.flags |= CALENDAR_EXEC_PREFETCH_SUCCESSOR;
+                image.store(previous_offset, previous);
+            }
             uint32_t dispatch = binding * sizeof(CalendarDispatch);
             if ((flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0 && !encode_barrier(true, dispatch)) return false;
             if ((flags & CALENDAR_EXEC_COMPLETION_BARRIER) != 0 && !encode_barrier(false, dispatch)) return false;
