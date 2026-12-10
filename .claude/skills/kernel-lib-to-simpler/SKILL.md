@@ -1,6 +1,6 @@
 ---
 name: kernel-lib-to-wsesim
-description: Migrate an original wse-kernel-lib operator and deployment into native Simpler WSE in-core and orchestration sources. Use for source migration; numerical validation, simulation capture and report exports belong to wsesim-operator-validation.
+description: Migrate an original wse-kernel-lib operator and deployment into native Simpler WSE sources with directly comparable PTO computation, common collectives and a per-operator source-change report. Numerical validation, simulation capture and simulation reports belong to wsesim-operator-validation.
 ---
 
 # Migrate an original kernel-lib operator to Simpler
@@ -11,7 +11,7 @@ The input is an **original operator directory inside wse-kernel-lib**, usually `
 
 An assignment names the original checkout/operator, target Simpler checkout/branch, writable source directory and topology. Read applicable `AGENTS.md` and Simpler `CLAUDE.md`. Keep inputs, simulator implementations and unrelated operators unchanged unless authorized. Independent migration assignments derive code from raw input and native examples, without reading prior migration solutions.
 
-This skill produces native code and a migration handoff. It does not run numerical tests, execute simulation, collect traces, generate reports, create output directories or package artifacts. Those tasks use the separate [operator validation and simulation delivery skill](../wsesim-operator-validation/SKILL.md) when requested.
+This skill produces native code, a migration handoff and the source-change report specified below. It does not run numerical tests, execute simulation, collect traces, generate simulation reports or package artifacts. Those tasks use the separate [operator validation and simulation delivery skill](../wsesim-operator-validation/SKILL.md) when requested.
 
 ## Establish the source contract
 
@@ -28,6 +28,8 @@ Separate logical owner numbering from physical placement. For a uniform standalo
 ## Preserve the source structure
 
 Make the original and migrated computational code directly comparable. Retain source function names, helper boundaries, PTO instruction order, loop nesting, intermediate names, rounding points and guards wherever the target permits. Change platform entry/address binding and unsupported PTO details locally. Do not rewrite separate source algorithms into a generic projection engine, flatten their control flow, or move source operations between entries merely to make a port uniform. A passing earlier migration is evidence, not the template for another rewrite.
+
+Use the original PTO instructions wherever the selected target supports their source semantics. Every instruction replacement, expansion or removal requires a concrete API/implementation reason and an entry in the per-operator source-change report. An identical instruction name can still have different semantics; preserve the source numerical contract when a necessary native instruction sequence differs.
 
 Use Simpler's `kernel_entry(int64_t *args)` ABI, with ordinary Tensor/scalar arguments decoded at the entry and passed directly to computational helpers. Do not carry over `SocKernelContext` or introduce an operator `Context`, `Core` facade, hidden argument runtime or method-based state container. Native Tensor and Group descriptors remain ordinary API objects. When compilation requires one `kernel_entry` per object, use thin wrappers around the corresponding source functions; keep one copy of their computational bodies.
 
@@ -46,6 +48,7 @@ Only source, static small contracts and necessary test support belong in ST. Do 
 ## Implement native code
 
 - Keep arithmetic in `incore/` using the pinned native LINX APIs and the source's computational structure. Inspect actual Tile types, physical layouts, scale orientation, rounding and temporaries. Native LINX Tiles own private instruction storage; do not import the retired A2/A3 `TileType`/`GlobalTensor`/`TASSIGN` conventions or add an adapter that changes the selected target. Bind application SRAM with ordinary Tensor descriptors and native global views; use disjoint live Tile/accumulator operands as required by the selected instruction.
+- Device in-core and common collective implementations must not introduce C/C++ standard-library or libc implementations of computation, movement, conversion or errors: no `memcpy`/`memmove`/`memset`, `std::copy`/`fill`, `std::bit_cast`, standard math functions, exceptions or standard containers. Do not add their library headers. Use native PTO operations such as `TLOAD`/`TSTORE` for copies with correct live shapes, strides and bounds. Retain the original explicit scalar tail/metadata handling and compiler builtins only where the source requires them; do not turn these into a bulk-copy or matrix fallback. Required native ABI/PTO headers can have their own implementation dependencies. Host orchestration constructs native launch/binding objects and must not perform replacement payload computation or movement to evade this device rule.
 - Keep placement/bindings in `orchestration/`. Use `WseLaunchSpec.block_args` and stable Tensor/argument storage. `CoreTaskArgs` is nonmovable: use a final-sized container or other stable storage. `.slice()` is only a view and never moves data. Count actual Chip/Core ABI slots.
 - Bind private inputs, weights and intermediates to the executing Core's own application SRAM. Use ordinary Tensor descriptors rather than a custom address transport. For an arena, record every logical sub-tensor's offset, extent, dtype and owner.
 - Use one L3 Worker with the selected branch's explicit local transport, `device_ids=[0,1,2,3]`, `num_sub_workers=0`. Physical `device_id` means reticle; child `worker_id` indexes that list. Obtain windows through `worker.device_memory(worker_id=...).get_base_addr(...)`. These devices share home GM domain 0; independent L2 Workers do not automatically share GM.
@@ -76,4 +79,12 @@ Leave native in-core/orchestration and necessary registration/binding sources in
 
 Review source and target side by side before handoff: each computational helper and original deployment step must have a recognizable counterpart. Identify the imported common collective implementation and list necessary ABI, PTO, placement or entry-boundary differences with their concrete causes. Numerical success alone does not accept an unnecessary structural rewrite.
 
-Source generation is not numerical or simulation acceptance. Hand the code and contract to the separate validation skill; report exports are outside migration scope.
+## Per-operator source-change report
+
+Write a Chinese Markdown report to the caller's `output/mitigation-report/<operator>.md`; in this workspace that is `workspace/output/mitigation-report/<operator>.md`. Use the exact `mitigation-report` directory name. Keep a separate report for each operator and update that file for the current migration. This is a source-migration deliverable, distinct from the validation skill's four simulation reports and timestamp packages.
+
+Record original/target revisions and paths, the source-to-target kernel/helper and deployment-step mapping, imported common collective provenance, native argument binding, placement and any changed entry boundaries. For every PTO replacement, expansion or removal, show the original and migrated operation and function location, the demonstrated target limitation, and the impact on arithmetic order, conversions, storage/liveness, synchronization and replicas. Include necessary shape/layout or transport adaptations even if instruction spelling is unchanged. When no instruction replacements are needed, say so explicitly rather than omitting this section.
+
+State which source instructions and deployment ordering remain unchanged, the device-library restriction review, actual compilation commands/results, and unresolved limitations. Label unexecuted numerical/protocol validation as unverified. Keep build trees, raw logs, fixtures and probes outside both ST and this report directory; reference their external work locations instead of copying them into the report.
+
+Source generation and its change report are not numerical or simulation acceptance. Hand the code and contract to the separate validation skill for execution and simulation deliverables.
