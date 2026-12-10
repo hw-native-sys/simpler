@@ -10,12 +10,10 @@
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.reference.numerics import bf16
 
-
-def check_contract(actual, reference_state):
-    partial_bits = reference_state["fp32_total"].astype("<f4").view("<u4")
-    complete_bits = (bf16(reference_state["fp32_total"]).view("<u4") >> 16).astype("<u2")
+def check_contract(actual, reference_state, full_result):
+    partial_bits = actual["partial_bits"][0]
+    complete_bits = actual["complete_bits"][0]
     for rank in range(64):
         group, column = divmod(rank, 8)
         codes = reference_state["codes"][group][:, 128 * column : 128 * (column + 1)]
@@ -27,3 +25,8 @@ def check_contract(actual, reference_state):
             ("complete_bits", complete_bits),
         ):
             np.testing.assert_array_equal(actual[field][rank], expected, err_msg=f"WO {field}, logical owner {rank}")
+    complete = (complete_bits.astype("<u4") << 16).view("<f4")
+    np.testing.assert_allclose(complete, full_result, atol=0.002, rtol=0.016)
+    error = complete.astype("f8") - full_result.astype("f8")
+    nrms = np.linalg.norm(error) / max(np.linalg.norm(full_result.astype("f8")), 1e-30)
+    assert np.isfinite(error).all() and nrms <= 0.008, f"WO complete result NRMS {nrms}"

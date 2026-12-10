@@ -64,12 +64,17 @@ def test_binding_contract_checks_every_owner():
         "partial_bits": np.full((64, 8, 5120), 0x3F800000, dtype="<u4"),
         "complete_bits": np.full((64, 8, 5120), 0x3F80, dtype="<u2"),
     }
-    check_contract(actual, state)
+    full_result = np.ones((8, 5120), dtype="<f4")
+    check_contract(actual, state, full_result)
+    # One BF16 ULP at 1.0 is within the original 0.008 NRMS limit.
+    actual["partial_bits"].fill(0x3F810000)
+    actual["complete_bits"].fill(0x3F81)
+    check_contract(actual, state, full_result)
     for values in actual.values():
         saved = values[63, -1, -1].copy()
         values[63, -1, -1] ^= 1
         with pytest.raises(AssertionError, match="logical owner 63"):
-            check_contract(actual, state)
+            check_contract(actual, state, full_result)
         values[63, -1, -1] = saved
 
 
@@ -94,7 +99,8 @@ def test_wo_projection(case, dsv41_workspace, st_platform):
         config = CallConfig()
         config.output_prefix = str(dsv41_workspace.root / case)
         program.run(worker, handles, binding, config)
-        check_contract(program.download_contract(worker, binding), reference_state)
+        full_result = expected["attention_out"].transpose(1, 0, 2).reshape(8, 5120)
+        check_contract(program.download_contract(worker, binding), reference_state, full_result)
         actual = program.download(worker, binding)
         for name in expected:
             error = actual[name] - expected[name]

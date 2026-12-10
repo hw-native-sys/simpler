@@ -37,8 +37,12 @@ head Groups per Device. Selection gathering uses two local forty-PE token Groups
 Each Device independently owns Group IDs0-7; shared GM does not merge them.
 No Host completion boundary serializes ready Device pairs. Unavoidable cross-Device
 collectives use explicit publication/consumption phases. The thirty-three logical
-source stages map to sixty-five native invocations, preserving all 110 original
-terminal fields and required replicas. Each bridge publishes to shared home GM,
+source stages currently map to 63 native invocations: 58 non-WO calls plus
+`sum(len(wo.phases(stage)) for stage in range(len(wo.STAGES)))`, currently five.
+The full layer is **UNVERIFIED** for this schedule; previous successful
+sixty-five-call runs are historical evidence and do not establish current acceptance.
+All 110 original terminal fields and required replicas remain acceptance requirements.
+Each bridge publishes to shared home GM,
 completes the four-Device producer invocation, then explicitly DMA-pulls into
 consumer-local SRAM before its consumer invocation acknowledges reuse.
 
