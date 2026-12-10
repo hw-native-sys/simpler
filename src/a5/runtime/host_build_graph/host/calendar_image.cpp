@@ -66,8 +66,8 @@ uint32_t sole_sink(const CalendarPhase &phase) {
 
 void materialize_fused_fanins(
     const CalendarPhase &phase, const std::vector<uint32_t> &body_base, const CalendarWaitPlan &waits,
-    const std::vector<bool> &externally_observed, RangeCalendarImage &image,
-    std::vector<uint32_t> &fused_consumers, std::vector<bool> &fused_producers
+    const std::vector<bool> &externally_observed, RangeCalendarImage &image, std::vector<uint32_t> &fused_consumers,
+    std::vector<bool> &fused_producers
 ) {
     if (waits.fused_fanin_credits.empty()) return;
     fused_consumers.assign(phase.tasks.size(), UINT32_MAX);
@@ -136,7 +136,7 @@ bool build_range_calendar(
 
     const uint32_t workers = clusters * 3;
     std::vector<std::vector<RangeRecord>> ranges(workers);
-    std::map<const CalendarPlan *, RangeCalendarTemplate> templates;
+    std::map<std::pair<const CalendarPlan *, bool>, RangeCalendarTemplate> templates;
     // Precompute per-phase deferral, inter-phase Mix barriers (eliding barriers
     // between outer-DAG-independent phases), and 2-phase-ahead Graph MATERIALIZED
     // lookahead so Graph phases can also be marked CALENDAR_RANGE_HOST_IMMUTABLE.
@@ -195,8 +195,7 @@ bool build_range_calendar(
             const bool next_is_graph = next_inv >= 0;
             bool packed_overlap = false;
             if (next_is_graph) {
-                if (graph_packed_ranges == nullptr ||
-                    static_cast<size_t>(next_inv) >= graph_packed_ranges->size()) {
+                if (graph_packed_ranges == nullptr || static_cast<size_t>(next_inv) >= graph_packed_ranges->size()) {
                     for (uint32_t q = last_barrier_phase; q <= p; ++q) {
                         if (inputs[q].phase->invocation >= 0) {
                             packed_overlap = true;
@@ -218,10 +217,9 @@ bool build_range_calendar(
                     }
                 }
             }
-            const bool can_elide =
-                outer_tasks != nullptr && !phase_deferred[p + 1] && !packed_overlap &&
-                (!next_is_graph || last_barrier_phase > 0) &&
-                !has_dep_since(p + 1, last_barrier_phase);
+            const bool can_elide = outer_tasks != nullptr && !phase_deferred[p + 1] && !packed_overlap &&
+                                   (!next_is_graph || last_barrier_phase > 0) &&
+                                   !has_dep_since(p + 1, last_barrier_phase);
             if (can_elide) {
                 phase_elided_barrier[p] = true;
             } else {
@@ -249,9 +247,12 @@ bool build_range_calendar(
                 phase_folded_materialized[p] = true;
                 phase_host_immutable[p] = true;
             } else if (prev_bar1 >= 0) {
+                // Only one full-core Mix barrier precedes p (intervening phases had elided
+                // barriers, so idle workers may not have observed prev_bar1 before entering p).
+                // Keep phase_host_immutable[p] false until an intervening full-core Mix barrier
+                // (prev_bar2) guarantees every worker has already waited on materialization.
                 lookahead_mat_phases[prev_bar1].push_back(p);
                 phase_folded_materialized[p] = true;
-                if (prev_bar1 < static_cast<int32_t>(p) - 1) phase_host_immutable[p] = true;
             }
             if (phase_exit_mix_barrier[p]) {
                 prev_bar2 = prev_bar1;
@@ -282,9 +283,8 @@ bool build_range_calendar(
         const bool shell_is_outer_sink = shell_id >= 0 && is_outer_sink(static_cast<uint32_t>(shell_id));
         const bool need_shell_counter =
             graph != nullptr && (shell_is_outer_sink || (p + 1 < inputs.size() && !hw_synchronized_exit));
-        const bool phase_counters_unobserved =
-            outer_sinks != nullptr && phase.allow_cross_group_handoffs && !phase_has_deferred &&
-            (hw_synchronized_exit || p + 1 == inputs.size());
+        const bool phase_counters_unobserved = outer_sinks != nullptr && phase.allow_cross_group_handoffs &&
+                                               !phase_has_deferred && (hw_synchronized_exit || p + 1 == inputs.size());
         // A sole exit issues its completion credit only on return or deferred settlement.
         uint32_t single_sink = UINT32_MAX;
         if (graph != nullptr && need_shell_counter) {
@@ -296,14 +296,12 @@ bool build_range_calendar(
                     single_sink = sink;
             }
         }
-        const bool plain_calls =
-            (graph == nullptr || single_sink != UINT32_MAX || !need_shell_counter) &&
-            std::all_of(phase.tasks.begin(), phase.tasks.end(), [](const TaskInput &task) {
-                return task.active_mask != 0 && !task.has_predicate && !task.may_defer;
-            });
-        const uint32_t range_flags =
-            (plain_calls ? CALENDAR_RANGE_PLAIN_CALLS : 0U) |
-            (phase_host_immutable[p] ? CALENDAR_RANGE_HOST_IMMUTABLE : 0U);
+        const bool plain_calls = (graph == nullptr || single_sink != UINT32_MAX || !need_shell_counter) &&
+                                 std::all_of(phase.tasks.begin(), phase.tasks.end(), [](const TaskInput &task) {
+                                     return task.active_mask != 0 && !task.has_predicate && !task.may_defer;
+                                 });
+        const uint32_t range_flags = (plain_calls ? CALENDAR_RANGE_PLAIN_CALLS : 0U) |
+                                     (phase_host_immutable[p] ? CALENDAR_RANGE_HOST_IMMUTABLE : 0U);
         const int32_t shell = invocation == nullptr ? -1 : static_cast<int32_t>(invocation->shell_task_id);
         if (shell >= 0) image.graph_shells.push_back(static_cast<uint32_t>(shell));
         const uint32_t base = graph == nullptr ? 0 : body_base[phase.invocation];
@@ -318,10 +316,11 @@ bool build_range_calendar(
             used_prepared_ordinary = true;
             layout = &prepared->layout;
         } else {
-            auto [entry, inserted] = templates.try_emplace(input.plan.get());
+            const bool template_needs_sinks = graph != nullptr && need_shell_counter;
+            auto [entry, inserted] = templates.try_emplace({input.plan.get(), template_needs_sinks});
             layout = &entry->second;
             if (inserted) {
-                if (!need_shell_counter && plan.prepared != nullptr &&
+                if (!template_needs_sinks && plan.prepared != nullptr &&
                     plan.prepared->layout.worker_count == workers &&
                     plan.prepared->layout.rows.size() == plan.rows.size()) {
                     entry->second = plan.prepared->layout;
@@ -333,8 +332,7 @@ bool build_range_calendar(
                         return false;
                     std::memcpy(
                         image.bytes.data() + new_rows_offset,
-                        plan.prepared->prefix.data() + plan.prepared->layout.rows_offset,
-                        rows_bytes + joins_bytes
+                        plan.prepared->prefix.data() + plan.prepared->layout.rows_offset, rows_bytes + joins_bytes
                     );
                     entry->second.rows_offset = new_rows_offset;
                     image.uses_cluster_input_share |= plan.prepared->uses_cluster_input_share;
@@ -363,7 +361,8 @@ bool build_range_calendar(
             if (!phase_counters_unobserved) {
                 std::vector<bool> consumed_in_phase(phase.tasks.size(), false);
                 for (const auto &row : phase.fanins) {
-                    for (int32_t pred : row) consumed_in_phase[pred] = true;
+                    for (int32_t pred : row)
+                        consumed_in_phase[pred] = true;
                 }
                 for (size_t task = 0; task < phase.tasks.size(); ++task) {
                     if (!consumed_in_phase[task]) externally_observed[task] = true;
@@ -615,12 +614,12 @@ bool build_range_calendar(
             if (first == last) {
                 if (use_exit_mix_barrier) {
                     ranges[worker].push_back(
-                        {{0, 0, 0, 0, 0, sequence_base, 0,
-                          worker_checks_next_mat ? next_mat_wait_offset : 0,
+                        {{0, 0, 0, 0, 0, sequence_base, 0, worker_checks_next_mat ? next_mat_wait_offset : 0,
                           worker_checks_next_mat ? next_mat_wait_count : 0U,
                           shell < 0 ? UINT32_MAX : static_cast<uint32_t>(shell), 0, 0,
                           CALENDAR_RANGE_EXIT_MIX_BARRIER | CALENDAR_RANGE_PLAIN_CALLS},
-                         0, -1}
+                         0,
+                         -1}
                     );
                 }
                 continue;

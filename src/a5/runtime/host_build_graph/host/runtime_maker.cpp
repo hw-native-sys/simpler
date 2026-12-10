@@ -678,7 +678,8 @@ bool bind_recorded_graphs(
             constexpr uint64_t reserve_limit = INT32_MAX;
             if (disjoint_bytes <= reserve_limit) {
                 const uint64_t aligned = CHIP_ALIGN_UP(required_heap, PACKED_OUTPUT_ALIGN);
-                disjoint_bytes = aligned > reserve_limit - disjoint_bytes ? reserve_limit + 1 : disjoint_bytes + aligned;
+                disjoint_bytes =
+                    aligned > reserve_limit - disjoint_bytes ? reserve_limit + 1 : disjoint_bytes + aligned;
             }
         }
     }
@@ -686,16 +687,17 @@ bool bind_recorded_graphs(
 
     const uint64_t top = allocator.heap_used_bytes();
     const uint64_t padding = max_required_heap == 0 ? 0 : CHIP_ALIGN_UP(top, PACKED_OUTPUT_ALIGN) - top;
-    const bool fits_capacity =
-        heap_capacity == 0 ||
-        (top <= heap_capacity && padding <= heap_capacity - top && disjoint_bytes <= heap_capacity - top - padding);
+    const bool fits_capacity = heap_capacity == 0 || (top <= heap_capacity && padding <= heap_capacity - top &&
+                                                      disjoint_bytes <= heap_capacity - top - padding);
     const bool use_disjoint =
         nonempty_outputs > 1 && disjoint_bytes <= static_cast<uint64_t>(INT32_MAX) - padding && fits_capacity;
     if (use_disjoint) {
         void *base = nullptr;
         void *end = nullptr;
         if (!allocator.reserve_deferred_heap(static_cast<int32_t>(padding + disjoint_bytes), &base, &end)) {
-            LOG_ERROR("host-orch: could not reserve %" PRIu64 " bytes for disjoint Graph packed outputs", disjoint_bytes);
+            LOG_ERROR(
+                "host-orch: could not reserve %" PRIu64 " bytes for disjoint Graph packed outputs", disjoint_bytes
+            );
             return false;
         }
         char *cursor = static_cast<char *>(base) + padding;

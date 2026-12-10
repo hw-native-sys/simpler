@@ -2269,7 +2269,9 @@ TEST(CalendarPhases, ElidesInterPhaseMixBarrierForIndependentPhasesAndGuardsPack
     EXPECT_NE(elided_range(0).flags & CALENDAR_RANGE_EXIT_MIX_BARRIER, 0U);
     EXPECT_EQ(elided_range(1).flags & CALENDAR_RANGE_EXIT_MIX_BARRIER, 0U);
     EXPECT_NE(elided_range(2).flags & CALENDAR_RANGE_EXIT_MIX_BARRIER, 0U);
-    EXPECT_NE(elided_range(2).flags & CALENDAR_RANGE_HOST_IMMUTABLE, 0U);
+    // Only one Mix barrier (p=0) precedes Graph 1 (p=2); workers idle in p=1 have not yet
+    // waited on p=0's Mix barrier, so p=2 must NOT be marked CALENDAR_RANGE_HOST_IMMUTABLE.
+    EXPECT_EQ(elided_range(2).flags & CALENDAR_RANGE_HOST_IMMUTABLE, 0U);
 
     // Overlapping packed outputs force the separating Mix barrier back to prevent scratch aliasing.
     const std::vector<std::pair<uint64_t, uint64_t>> shared_packed{{0x1000, 0x2000}, {0x1000, 0x2000}};
@@ -2341,6 +2343,58 @@ TEST(CalendarPhases, HoistsOneHopReadyVectorTasksIntoCubeAncestorPhaseOnly) {
     EXPECT_EQ(phases[1].invocation, 0);
     EXPECT_EQ(phases[2].invocation, -1);
     EXPECT_EQ(phases[2].task_ids, (std::vector<uint32_t>{2U, 4U}));
+}
+
+TEST(CalendarPhases, PreservesGraphSinkFlagsWhenReusingPreparedPlanAcrossRepeatedInvocations) {
+    // Repeated Graph template with two independent body sinks. Invocation 0 is followed by a
+    // Mix barrier (need_shell_counter == false) and caches plan->prepared; invocation 1 is an
+    // outer sink (need_shell_counter == true) and must still emit CALENDAR_EXEC_SINK rows.
+    HostGraphTemplate body;
+    const BodyTaskShape shapes[]{{1, false, false, 1, 1}, {1, false, false, 1, 1}};
+    const int32_t offsets[]{0, 0, 0};
+    ASSERT_EQ(build_graph_template(shapes, 2, offsets, nullptr, 0, 3, &body).status, TemplateStatus::OK);
+
+    // outer: 0 (ord) -> 1 (Graph 0, non-sink) -> 2 (Graph 1, outer sink)
+    const std::vector<std::vector<int32_t>> outer_fanins{{}, {0}, {1}};
+    auto outer = cube_tasks(outer_fanins);
+    outer[1].graph_invocation = 0;
+    outer[2].graph_invocation = 1;
+    const GraphInvocationInput invocations[]{{1, 0}, {2, 0}};
+    const GraphPlanInput graphs{&body, 1, invocations, 2};
+
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(outer, graphs, &phases));
+    ASSERT_EQ(phases.size(), 3U);
+
+    auto shared_graph_plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phases[1].tasks, 1, {}, shared_graph_plan.get()));
+    {
+        auto prepared = std::make_shared<range_calendar_detail::PreparedOrdinaryCalendar>();
+        ASSERT_TRUE(range_calendar_detail::prepare_ordinary_calendar(phases[1], *shared_graph_plan, 1, *prepared));
+        shared_graph_plan->prepared = std::move(prepared);
+    }
+    auto ord_plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phases[0].tasks, 1, {}, ord_plan.get()));
+
+    std::vector<RangeCalendarInput> inputs{
+        {&phases[0], std::move(ord_plan), false},
+        {&phases[1], shared_graph_plan, false},
+        {&phases[2], shared_graph_plan, false},
+    };
+    const std::vector<bool> outer_sinks{false, false, true};
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar(inputs, graphs, outer.size(), 1, &image, nullptr, &outer_sinks, &outer));
+
+    const auto hdr = image.load<CalendarRangeHeader>(0);
+    // Worker 0 executes range 0 (ord), range 1 (Graph 0), range 2 (Graph 1).
+    const auto g1_range = image.load<CalendarRange>(hdr.range_offset + 2 * sizeof(CalendarRange));
+    ASSERT_EQ(g1_range.row_count, 2U);
+    uint32_t sink_rows = 0;
+    for (uint32_t r = 0; r < g1_range.row_count; ++r) {
+        const auto row = image.load<CalendarExecutionRow>(g1_range.rows_offset + r * sizeof(CalendarExecutionRow));
+        if ((row.flags & CALENDAR_EXEC_SINK) != 0) ++sink_rows;
+    }
+    EXPECT_EQ(sink_rows, 2U);
 }
 
 }  // namespace

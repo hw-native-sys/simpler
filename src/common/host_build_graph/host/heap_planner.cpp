@@ -426,14 +426,32 @@ uint64_t coalesce_raw_graph_outputs_if_needed(
 
     void *const shared_base = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE + shared_offset);
     void *const shared_end = static_cast<char *>(shared_base) + max_graph_size;
+    void *const empty_base = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE);
+    const uint64_t coalesced_end = HEAP_VIRTUAL_BASE + coalesced_peak;
     for (int32_t i = 0; i < total_tasks; ++i) {
         auto &storage = orch.sm_header->tasks.storage_at(i);
-        if (storage.slot.task_kind != TaskKind::GRAPH) continue;
         const uint64_t base = reinterpret_cast<uint64_t>(storage.task.packed_buffer_base);
         const uint64_t end = reinterpret_cast<uint64_t>(storage.task.packed_buffer_end);
-        if (end > base) {
+        if (storage.slot.task_kind == TaskKind::GRAPH && end > base) {
             storage.task.packed_buffer_base = shared_base;
             storage.task.packed_buffer_end = shared_end;
+        } else if (end <= base && (base > coalesced_end || end > coalesced_end)) {
+            storage.task.packed_buffer_base = empty_base;
+            storage.task.packed_buffer_end = empty_base;
+        }
+        if (storage.slot.task_kind == TaskKind::GRAPH && storage.task.graph_execution_bytes == 0 &&
+            storage.task.graph_execution_address > coalesced_end) {
+            storage.task.graph_execution_address = HEAP_VIRTUAL_BASE;
+        }
+        for (int32_t j = 0; j < storage.payload.tensor_count; ++j) {
+            auto &t = storage.payload.tensor_data()[j];
+            if (t.buffer.size == 0 && t.buffer.addr > coalesced_end) {
+                t.buffer.addr = HEAP_VIRTUAL_BASE;
+            }
+        }
+        if ((storage.payload.predicate.op == PredicateOp::NONE || storage.payload.predicate.elem_size == 0) &&
+            storage.payload.predicate.addr > coalesced_end) {
+            storage.payload.predicate.addr = HEAP_VIRTUAL_BASE;
         }
     }
     return coalesced_peak;

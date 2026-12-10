@@ -1122,7 +1122,9 @@ inline __aicore__ bool percounter_calendar_execute_range_pipelined(
         );
         __gm__ CalendarTiming *sample = samples != nullptr ? samples + i : nullptr;
         __gm__ CalendarPmuCell *measurement = pmu != nullptr && !control_row ? pmu + i : nullptr;
-        bool inputs_ordered = range_entry_ordered;
+        const bool has_row_input_wait =
+            (flags & (CALENDAR_EXEC_INPUT_FOLLOWER | CALENDAR_EXEC_FANIN)) != 0 || join != nullptr || wait_count != 0;
+        bool inputs_ordered = range_entry_ordered && !has_row_input_wait;
         range_entry_ordered = false;
 #if defined(__CCE_AICORE__) && __NPU_ARCH__ == 3510
         // A completion barrier already advances binding of the next row.
@@ -1196,8 +1198,9 @@ inline __aicore__ bool percounter_calendar_execute_range_pipelined(
                 }
             }
         }
-        if (!has_successor && !special_dispatch && next_range != nullptr && next_range->row_count != 0 &&
-            (next_range->flags & CALENDAR_RANGE_HOST_IMMUTABLE) != 0 && next_range->entry_wait_count == 0 &&
+        if (!has_successor && !special_dispatch && !deferred_entry_mix_wait && next_range != nullptr &&
+            next_range->row_count != 0 && (next_range->flags & CALENDAR_RANGE_HOST_IMMUTABLE) != 0 &&
+            next_range->entry_wait_count == 0 &&
             (exit_mix_on_last_row || (!exit_mix_barrier && range.exit_wait_count == 0))) {
             const auto *next_rows =
                 reinterpret_cast<const __gm__ CalendarExecutionRow *>(image + next_range->rows_offset);
@@ -1241,7 +1244,7 @@ inline __aicore__ bool percounter_calendar_execute_range_pipelined(
             } else {
                 percounter_wait_calendar_barrier(CalendarBarrierKind::Mix);
                 percounter_memory_barrier();
-                inputs_ordered = true;
+                if (!has_row_input_wait) inputs_ordered = true;
             }
         }
         const auto wait_mix_inputs = [&]() __aicore__ {
@@ -1290,8 +1293,10 @@ inline __aicore__ bool percounter_calendar_execute_range_pipelined(
                     for (uint32_t i = 0; i < count; ++i)
                         if (!percounter_calendar_wait_wave_defer(cfg, defer_waits + i, pending_wave_defer))
                             return false;
-                    if (pending_wave_defer)
+                    if (pending_wave_defer) {
+                        inputs_ordered = false;
                         percounter_confirm_l2_wait(cfg, begin, PercounterWaitSource::DeferredCompletion);
+                    }
                 }
             }
         }

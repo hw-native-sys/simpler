@@ -461,9 +461,7 @@ inline int publish_calendar_state(
                 }
             }
             auto initial = std::make_shared<CalendarPlan>();
-            if (!build_static_calendar(
-                    phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}
-                ))
+            if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}))
                 break;
             if (phase.allow_cross_group_handoffs) {
                 using namespace range_calendar_detail;

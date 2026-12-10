@@ -41,8 +41,7 @@ public:
 
     bool append_phase(
         const CalendarPhase &phase, uint32_t body_base, uint32_t shell, uint64_t sink_credits,
-        const std::vector<bool> &fused_producers, uint32_t single_sink = UINT32_MAX,
-        bool synchronized_from_prev = true
+        const std::vector<bool> &fused_producers, uint32_t single_sink = UINT32_MAX, bool synchronized_from_prev = true
     ) {
         if (phase.tasks.empty() || phase.task_ids.size() != phase.tasks.size() ||
             phase.fanins.size() != phase.tasks.size() ||

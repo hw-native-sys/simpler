@@ -554,4 +554,52 @@ TEST_F(HbgHeapPlannerTest, CountsReusedBuffersInATaskChain) {
     EXPECT_EQ(stats.reused_buffer_count, 1u);
 }
 
+TEST_F(HbgHeapPlannerTest, CoalescedRawFallbackNormalizesEmptyGraphAndZeroSizeTensorBeyondShrunkHeap) {
+    auto ord = produce();
+    CoreTaskArgs zero_args;
+    Tensor zero_ref = ord.get_ref(0);
+    zero_ref.buffer.addr = HEAP_VIRTUAL_BASE + 3 * kBufferBytes;
+    zero_ref.buffer.size = 0;
+    zero_args.add_input(zero_ref);
+    auto consumer = submit(zero_args);
+
+    auto g0 = produce();
+    auto g1 = produce();
+    auto g_empty = produce();
+
+    void *base = nullptr;
+    void *end = nullptr;
+    ASSERT_TRUE(orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(2 * kBufferBytes), &base, &end));
+    char *gbase = static_cast<char *>(base);
+
+    auto configure_graph = [&](TaskId id, char *pbase, char *pend) {
+        auto &st = entry(id);
+        st.slot.task_kind = TaskKind::GRAPH;
+        st.payload.tensor_count = 0;
+        st.task.packed_buffer_base = pbase;
+        st.task.packed_buffer_end = pend;
+    };
+    configure_graph(g0.task_id(), gbase, gbase + kBufferBytes);
+    configure_graph(g1.task_id(), gbase + kBufferBytes, gbase + 2 * kBufferBytes);
+    configure_graph(g_empty.task_id(), gbase + 2 * kBufferBytes, gbase + 2 * kBufferBytes);
+
+    const uint64_t raw_before = orch.task_allocator.heap_used_bytes();
+    HeapPlanOptions options{};
+    options.max_host_bytes = 1;
+    options.heap_capacity = raw_before - kBufferBytes;
+    HeapPlanStats stats{};
+    ASSERT_TRUE(plan(stats, options));
+    EXPECT_TRUE(stats.fell_back_to_raw);
+    EXPECT_LE(stats.planned_heap_bytes, options.heap_capacity);
+
+    const uint64_t shrunk_end = HEAP_VIRTUAL_BASE + stats.planned_heap_bytes;
+    const auto &st_empty = entry(g_empty.task_id());
+    EXPECT_EQ(st_empty.task.packed_buffer_base, st_empty.task.packed_buffer_end);
+    EXPECT_LE(reinterpret_cast<uint64_t>(st_empty.task.packed_buffer_base), shrunk_end);
+
+    const auto &st_consumer = entry(consumer.task_id());
+    EXPECT_EQ(st_consumer.payload.tensor_data()[0].buffer.size, 0u);
+    EXPECT_LE(st_consumer.payload.tensor_data()[0].buffer.addr, shrunk_end);
+}
+
 }  // namespace
