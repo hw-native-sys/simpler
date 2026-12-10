@@ -241,6 +241,11 @@ struct alignas(128) PercounterControl {
     uint64_t lane_error_detail;
     UrmaRunBindings urma;
 
+    // The host arms a cold PGO sample; the platform's final callback commits its epoch.
+    // This cache line occupies padding before the shared AICore counters.
+    alignas(64) uint64_t calendar_sample_epoch;
+    uint64_t calendar_sample_completed_epoch;
+
     // Allocation precedes the corresponding block's completed publication.
     // Both counters are monotone; equality after all blocks ran permits exit.
     alignas(128) uint64_t async_registered;

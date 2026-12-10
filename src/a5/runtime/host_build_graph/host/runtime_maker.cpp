@@ -1746,14 +1746,9 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     return 0;
 }
 
-extern "C" bool runtime_has_completion_feedback_impl(const Runtime *runtime) {
+extern "C" const std::function<void(const HostApi &)> *runtime_completion_feedback_impl(const Runtime *runtime) {
     const auto publication = runtime->prepared_publication();
-    return publication && static_cast<bool>(publication->on_execution_complete);
-}
-
-extern "C" void runtime_collect_completion_feedback_impl(const Runtime *runtime, const HostApi *api) {
-    const auto publication = runtime->prepared_publication();
-    if (publication && publication->on_execution_complete) publication->on_execution_complete(*api);
+    return publication && publication->on_execution_complete ? &publication->on_execution_complete : nullptr;
 }
 
 /**

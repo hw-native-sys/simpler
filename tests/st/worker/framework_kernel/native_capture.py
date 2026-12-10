@@ -98,7 +98,7 @@ class _Model:
     second_ticket: object = None
 
 
-def _record(torch, worker, handle, config, stream, bridge, example, model, queue, *, two_nodes=False):
+def _record(torch, worker, handle, config, stream, bridge, example, model, queue, *, second_args=None):
     frame = model.frame
     a, rhs, output = frame["tensors"]
     result = frame["result"]
@@ -116,10 +116,10 @@ def _record(torch, worker, handle, config, stream, bridge, example, model, queue
         with torch.npu.graph(model.graph, stream=stream, capture_error_mode="global"):
             try:
 
-                def enqueue(anchor=None):
+                def enqueue(args, anchor=None):
                     ticket = worker.prepare_submission(
                         handle,
-                        frame["args"],
+                        args,
                         config,
                         caller_stream=stream.npu_stream,
                         keepalive=(stream, *frame["buffers"], *frame["tensors"]),
@@ -129,13 +129,13 @@ def _record(torch, worker, handle, config, stream, bridge, example, model, queue
                     queued.check()
                     return ticket
 
-                model.ticket = enqueue()
+                model.ticket = enqueue(frame["args"])
                 torch.add(output, output, out=result)
-                if two_nodes:
+                if second_args is not None:
                     # result observes the first node. The second must independently
                     # restore output, and shares the first node's destroy notice.
                     output.zero_()
-                    model.second_ticket = enqueue(model.ticket._native_submission)
+                    model.second_ticket = enqueue(second_args, model.ticket._native_submission)
             except BaseException as error:
                 recording_error = error
                 raise
@@ -243,7 +243,11 @@ def _retained_child(args, example_path, roots, shim):
         models = [_Model(torch.npu.NPUGraph(), frame, 3 + index) for index, frame in enumerate(frames)]
         roots.append(models)
         for index, model in enumerate(models):
-            _record(torch, worker, handle, config, stream, bridge, example, model, queue, two_nodes=index == 0)
+            second_args = model.frame["args"] if index == 0 else None
+            if index == 0 and args.platform == "a5" and args.runtime == "host_build_graph":
+                # Same add and byte count, but a distinct cold calendar key in the same model.
+                second_args = helpers._frame_args(model.frame["buffers"], (1, *helpers.SHAPE))
+            _record(torch, worker, handle, config, stream, bridge, example, model, queue, second_args=second_args)
             for retained in models[: index + 1]:
                 _require_live(retained.ticket, retained.frame, queue)
 

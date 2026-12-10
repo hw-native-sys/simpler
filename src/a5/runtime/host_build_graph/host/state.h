@@ -472,6 +472,9 @@ inline int publish_calendar_state(
                 if (!prepare_ordinary_calendar(phase, *initial, cluster_count, *prepared)) break;
                 initial->prepared = std::move(prepared);
             }
+            event.status = "MISS";
+            entry.plan = initial;
+            if (api->calendar_feedback_mode() == CalendarFeedbackMode::Disabled) continue;
             const auto sample = std::make_shared<CalendarTraining>();
             sample->cache = cache;
             sample->baseline = initial;
@@ -482,10 +485,8 @@ inline int publish_calendar_state(
             sample->copy_tasks(phase.tasks);
             cache->training.insert_or_assign(sample->key, initial);
             sample->owns_training = true;
-            entry.plan = std::move(initial);
             entry.sample = true;
             training[n] = sample;
-            event.status = "MISS";
         }
         if (!build_range_calendar(
                 range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
@@ -545,12 +546,29 @@ inline int publish_calendar_state(
     }
     void *device_state = nullptr;
     void *host_base = nullptr;
-    if (api->acquire_scheduler_state_storage(
-            static_cast<size_t>(allocation_size), alignof(PercounterControl), &device_state, &host_base
-        ) != 0 ||
+    if (api->acquire_scheduler_state_storage(allocation_size, alignof(PercounterControl), &device_state, &host_base) !=
+            0 ||
         device_state == nullptr || host_base == nullptr) {
         LOG_ERROR("A5 HBG calendar: failed to obtain %" PRIu64 " scheduler state bytes", layout.total_size);
         return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    std::shared_ptr<void> sample_owner;
+    bool collect_sample = calendar_header.sample_index_offset != 0;
+    if (collect_sample && api->calendar_feedback_mode() == CalendarFeedbackMode::Background) {
+        // Reserve ordinary execution capacity first so a held sample cannot
+        // prevent the next same-sized run from binding.
+        void *sample_device = nullptr;
+        void *sample_host = nullptr;
+        const int rc = api->acquire_calendar_sample_storage(
+            allocation_size, alignof(PercounterControl), &sample_device, &sample_host, sample_owner
+        );
+        if (rc == 0 && sample_device != nullptr && sample_host != nullptr && sample_owner) {
+            device_state = sample_device;
+            host_base = sample_host;
+        } else {
+            training.clear();
+            collect_sample = false;
+        }
     }
     const uint64_t device_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device_state));
     void *device_profiling = nullptr;
@@ -642,6 +660,8 @@ inline int publish_calendar_state(
 
     {
         auto *control = region_at<PercounterControl>(host_base, layout.control_offset);
+        control->calendar_sample_epoch = collect_sample ? api->run_epoch() : 0;
+        control->calendar_sample_completed_epoch = 0;
         control->calendar_offset = calendar_offset - layout.control_offset;
         control->image_bytes = allocation_size - layout.control_offset;
         control->profiling_address = reinterpret_cast<uint64_t>(device_profiling);
@@ -720,10 +740,21 @@ inline int publish_calendar_state(
             calendar.phase_slot_count, calendar.fanin_slot_count, calendar.fused_fanins.size(), fusion_counts[2],
             fusion_counts[3], fusion_counts[4]
         );
-        if (calendar_header.sample_index_offset != 0) {
+        if (collect_sample) {
             runtime->on_pending_execution_complete(
-                [training = std::move(training), offsets = std::move(calendar.sample_offsets),
-                 timings_base = device_base + calendar_offset](const HostApi &run_api) {
+                [sample_owner = std::move(sample_owner), training = std::move(training),
+                 offsets = std::move(calendar.sample_offsets), timings_base = device_base + calendar_offset,
+                 completed =
+                     device_base + layout.control_offset + offsetof(PercounterControl, calendar_sample_completed_epoch),
+                 expected = control->calendar_sample_epoch](const HostApi &run_api) {
+                    uint64_t epoch = 0;
+                    const int rc =
+                        run_api.copy_from_device(&epoch, reinterpret_cast<const void *>(completed), sizeof(epoch));
+                    if (rc != 0) {
+                        LOG_WARN("A5 calendar: sample epoch readback failed: %d", rc);
+                        return;
+                    }
+                    if (epoch != expected) return;
                     for (size_t p = 0; p < training.size(); ++p) {
                         if (training[p] == nullptr) continue;
                         try {

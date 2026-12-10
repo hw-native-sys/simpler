@@ -2145,6 +2145,68 @@ TEST_F(HbgCalendarStorageTest, ASameSizedRunReusesItsSlotStorageAndAllocatesNoth
     EXPECT_EQ(published_scheduler_target(runtime), target);
 }
 
+#if __has_include("scheduler/wire_types.h")
+TEST_F(HbgCalendarStorageTest, OneImageBudgetServesTwoColdCallsAndRetriesWhenCapacityReturns) {
+    struct Probe {
+        std::shared_ptr<void> cache;
+        bool allow_second_image{false};
+        int sample_requests{0};
+        bool can_use(uint32_t slot) const {
+            return allow_second_image || g_fake->scheduler_slots[slot].device ||
+                   !g_fake->scheduler_slots[1 - slot].device;
+        }
+    } probe;
+    auto ops = fake_ops();
+    ops.acquire_callable_calendar_cache = [](void *ctx, int32_t, HostCalendarCacheFactory factory) {
+        auto &cache = static_cast<Probe *>(ctx)->cache;
+        if (!cache) cache = factory();
+        return cache;
+    };
+    // Slot zero models the ordinary device allocation, slot one the optional sample.
+    ops.acquire_scheduler_state_storage = [](void *ctx, uint32_t slot, size_t bytes, size_t alignment, void **dev,
+                                             void **host, SchedulerStorageKind kind) {
+        if (!static_cast<Probe *>(ctx)->can_use(slot)) return -1;
+        return fake_acquire_scheduler_state_storage(ctx, slot, bytes, alignment, dev, host, kind);
+    };
+    ops.acquire_calendar_sample_storage = [](void *ctx, uint32_t, size_t bytes, size_t alignment, void **dev,
+                                             void **host, std::shared_ptr<void> *owner) {
+        auto &p = *static_cast<Probe *>(ctx);
+        ++p.sample_requests;
+        if (!p.can_use(1)) return -1;
+        *owner = p.cache;
+        return fake_acquire_scheduler_state_storage(
+            ctx, 1, bytes, alignment, dev, host, SchedulerStorageKind::Execution
+        );
+    };
+    api_ = HostApi(&probe, 0, RegionBanks{}, 11, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background);
+    Runtime runtime;
+    init_runtime(runtime);
+    auto cleanup = cleanup_runtime(runtime);
+    install_callable_tables(runtime);
+    eps_ = {ordinary_orch_entry, capture_orch_bind};
+    ChipStorageTaskArgs args;
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_NE(calendar_control(runtime), nullptr);
+        EXPECT_EQ(probe.sample_requests, attempt);
+        EXPECT_EQ(slot(0).grows, 1);
+        EXPECT_EQ(slot(1).grows, 0);
+        EXPECT_EQ(calendar_control(runtime)->calendar_sample_epoch, 0u);
+        EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    }
+
+    probe.allow_second_image = true;
+    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_NE(calendar_control(runtime), nullptr);
+    EXPECT_EQ(slot(0).grows, 1);
+    EXPECT_EQ(slot(1).grows, 1);
+    EXPECT_EQ(calendar_control(runtime)->calendar_sample_epoch, 11u);
+    EXPECT_TRUE(runtime.pending_publication().on_execution_complete);
+}
+#endif
+
 TEST_F(HbgCalendarStorageTest, PhaseStorageUsesThisInvocationRatherThanTheRunnerLevel) {
     Runtime runtime;
     init_runtime(runtime);

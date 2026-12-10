@@ -13,6 +13,7 @@
 #include <cstdint>
 using aclError = int;
 using aclrtStream = void *;
+using aclrtContext = void *;
 using aclrtEvent = void *;
 using aclmdlRI = void *;
 constexpr int ACL_SUCCESS = 0;
@@ -39,6 +40,8 @@ enum aclmdlRICaptureMode {
 extern "C" {
 const char *aclGetRecentErrMsg();
 int aclFinalize();
+int aclrtGetCurrentContext(aclrtContext *out);
+int aclrtSetCurrentContext(aclrtContext context);
 int aclrtGetMemInfo(int, size_t *, size_t *);
 int aclrtCreateEventExWithFlag(aclrtEvent *, uint32_t);
 int aclrtDestroyEvent(aclrtEvent);

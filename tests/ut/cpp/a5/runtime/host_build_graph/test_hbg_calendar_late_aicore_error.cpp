@@ -47,16 +47,18 @@ constexpr uint64_t kEpoch = 0x5100'0000'0000'0007ULL;
 /** A finished calendar run: one participant, the audited path claimed, nothing failed. */
 class CalendarFinalizer : public ::testing::Test {
 protected:
-    void SetUp() override {
+    void SetUp() override { begin_run(1, reinterpret_cast<uint64_t>(&result_storage), kEpoch); }
+
+    void begin_run(int32_t participants, uint64_t private_result, uint64_t epoch) {
         runtime.set_worker_count(8);
         runtime.set_gm_sm_ptr(&header_storage);
         runtime.publish_scheduler_bootstrap(
             SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&run_control),
             reinterpret_cast<uint64_t>(&lifecycle)
         );
-        executor.aicpu_thread_num_ = 1;
-        executor.normal_path_claims_.store(1);
-        ASSERT_EQ(aicpu_begin_native_invocation(1, reinterpret_cast<uint64_t>(&result_storage), kEpoch), 0);
+        executor.aicpu_thread_num_ = participants;
+        executor.normal_path_claims_.store(participants);
+        ASSERT_EQ(aicpu_begin_native_invocation(participants, private_result, epoch), 0);
     }
 
     std::atomic<int32_t> &header() { return header_storage.sched_error_code; }
@@ -157,6 +159,59 @@ TEST_F(CalendarFinalizer, AnUnprovedStopCannotPublishTheSuccessItsParticipantsCl
     EXPECT_NE(terminal.state, DeviceRunTerminalState::Succeeded)
         << "a run that could not prove its cores stopped published a success";
     EXPECT_EQ(header().load(), SIMPLER_ERROR_NONE) << "no write on a clean path";
+}
+
+// Ordinary eager execution has no private result region. Its cold calendar
+// sample still needs the terminal decision from all platform callbacks.
+class CalendarEagerSample : public CalendarFinalizer {
+protected:
+    void SetUp() override { begin_run(2, /*private_result=*/0, kEpoch); }
+
+    void handoff_success(uint64_t requested_epoch) {
+        run_control.calendar_sample_epoch = requested_epoch;
+        executor.snapshot_run_terminal(&runtime, /*cores_retired=*/true);
+        executor.handoff_run_terminal();
+    }
+};
+
+TEST_F(CalendarEagerSample, LastSuccessfulCallbackPublishesEpochWithoutPrivateResult) {
+    handoff_success(kEpoch);
+    EXPECT_EQ(run_control.calendar_sample_completed_epoch, 0u);
+
+    EXPECT_EQ(aicpu_finish_native_invocation(1, 0), 0);
+    EXPECT_EQ(run_control.calendar_sample_completed_epoch, 0u);
+    EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
+    EXPECT_EQ(run_control.calendar_sample_completed_epoch, kEpoch);
+}
+
+TEST_F(CalendarEagerSample, LatePlatformErrorPreventsPublishingSuccessfulRuntimeSample) {
+    handoff_success(kEpoch);
+    EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
+    EXPECT_EQ(run_control.calendar_sample_completed_epoch, 0u);
+
+    constexpr int32_t platform_error = -57;
+    EXPECT_EQ(aicpu_finish_native_invocation(1, platform_error), platform_error);
+    EXPECT_EQ(run_control.calendar_sample_completed_epoch, 0u);
+}
+
+TEST_F(CalendarEagerSample, StaleRequestCannotPublishTheCurrentEpoch) {
+    handoff_success(kEpoch - 1);
+    EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
+    EXPECT_EQ(aicpu_finish_native_invocation(1, 0), 0);
+    EXPECT_EQ(run_control.calendar_sample_completed_epoch, 0u);
+}
+
+TEST_F(CalendarEagerSample, NextRunWithoutARequestLeavesPreviousCompletionUntouched) {
+    handoff_success(kEpoch);
+    ASSERT_EQ(aicpu_finish_native_invocation(0, 0), 0);
+    ASSERT_EQ(aicpu_finish_native_invocation(1, 0), 0);
+    ASSERT_EQ(run_control.calendar_sample_completed_epoch, kEpoch);
+
+    begin_run(2, /*private_result=*/0, kEpoch + 1);
+    handoff_success(/*requested_epoch=*/0);
+    EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
+    EXPECT_EQ(aicpu_finish_native_invocation(1, 0), 0);
+    EXPECT_EQ(run_control.calendar_sample_completed_epoch, kEpoch);
 }
 
 }  // namespace

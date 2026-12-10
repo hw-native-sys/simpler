@@ -45,6 +45,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -616,8 +617,9 @@ public:
      */
     int acquire_scheduler_state_storage(
         uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **device_out, void **host_out,
-        SchedulerStorageKind kind
+        SchedulerStorageKind kind, std::shared_ptr<void> *sample_owner = nullptr
     );
+    void submit_calendar_feedback(std::function<void()> feedback);
     virtual int
     acquire_scheduler_notifications(uint32_t, SchedulerNotificationPurpose, size_t, SchedulerDoneNotifications *) {
         return -1;
@@ -3294,6 +3296,10 @@ protected:
     };
     RunResourceSlots<SchedulerBindStorage> scheduler_state_storage_;
     std::shared_ptr<RetainedSchedulerStorage> shared_scheduler_state_;
+    std::mutex calendar_feedback_mutex_;
+    std::future<void> calendar_feedback_;
+    bool can_start_calendar_feedback_locked() const;
+    void drain_calendar_feedback();
     // Host mirror of the runtime shared memory, one retained buffer per pipeline
     // slot — see HostApi acquire_sm_mirror. A host-side orchestrator writes its
     // whole shared-memory image here and the bind ships the live prefix, so the
