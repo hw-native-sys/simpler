@@ -2491,3 +2491,56 @@ TEST(NativeRunOperationLeaseTest, FinalizeSurfacesSessionMarkerCleanupErrorAfter
     EXPECT_EQ(destroyed_order.size(), 2U);
     EXPECT_TRUE(notified_handles.empty());
 }
+
+TEST(NativeRunOperationLeaseTest, StopAndCleanupNativeRunsChecksLanePoisonAfterNativeRunTeardown) {
+    static ChipWorker *g_cleanup_worker = nullptr;
+    auto poison_lane_on_cleanup = [](void *, void *runtime, int) -> int {
+        uint64_t cleared = 0;
+        std::memcpy(runtime, &cleared, sizeof(cleared));
+        if (g_cleanup_worker != nullptr && g_cleanup_worker->run_lane_ != nullptr) {
+            g_cleanup_worker->run_lane_->detach_after_failed_teardown(
+                std::make_exception_ptr(std::runtime_error("cleanup poisoned lane"))
+            );
+        }
+        return 0;
+    };
+
+    // Subcase A: poisoning run_lane_ during cleanup_native_runs_noexcept sets comm_reclamation_unconfirmed_.
+    {
+        ChipWorker worker;
+        prime(worker, 1);
+        (void)prepare(worker, 0, 1);
+        ASSERT_EQ(worker.unproven_native_run_count(), 1u);
+        worker.run_lane_ = std::make_unique<ChipRunLane>(worker);
+        g_cleanup_worker = &worker;
+        worker.finalize_run_fn_ = poison_lane_on_cleanup;
+
+        (void)worker.stop_and_cleanup_native_runs();
+        g_cleanup_worker = nullptr;
+
+        EXPECT_EQ(worker.unproven_native_run_count(), 0u);
+        EXPECT_TRUE(worker.run_lane_->poisoned());
+        EXPECT_TRUE(worker.comm_reclamation_unconfirmed_);
+        worker.run_lane_.reset();
+    }
+
+    // Subcase B: ccu_terminal_reclaimed_ suppresses comm_reclamation_unconfirmed_ even if cleanup poisons the lane.
+    {
+        ChipWorker worker;
+        prime(worker, 1);
+        (void)prepare(worker, 0, 2);
+        ASSERT_EQ(worker.unproven_native_run_count(), 1u);
+        worker.run_lane_ = std::make_unique<ChipRunLane>(worker);
+        worker.ccu_terminal_reclaimed_ = true;
+        g_cleanup_worker = &worker;
+        worker.finalize_run_fn_ = poison_lane_on_cleanup;
+
+        (void)worker.stop_and_cleanup_native_runs();
+        g_cleanup_worker = nullptr;
+
+        EXPECT_EQ(worker.unproven_native_run_count(), 0u);
+        EXPECT_TRUE(worker.run_lane_->poisoned());
+        EXPECT_FALSE(worker.comm_reclamation_unconfirmed_);
+        worker.run_lane_.reset();
+    }
+}

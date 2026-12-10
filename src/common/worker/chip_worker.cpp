@@ -864,7 +864,6 @@ std::exception_ptr ChipWorker::stop_and_cleanup_native_runs() {
         } catch (...) {
             lane_error = std::current_exception();
         }
-        comm_reclamation_unconfirmed_ |= run_lane_->poisoned() && !ccu_terminal_reclaimed_;
     }
     {
         std::unique_lock<std::mutex> lock(native_run_mu_);
@@ -878,6 +877,9 @@ std::exception_ptr ChipWorker::stop_and_cleanup_native_runs() {
         });
     }
     cleanup_native_runs_noexcept();
+    if (run_lane_ != nullptr && !ccu_terminal_reclaimed_) {
+        comm_reclamation_unconfirmed_ |= run_lane_->poisoned();
+    }
     return lane_error;
 }
 

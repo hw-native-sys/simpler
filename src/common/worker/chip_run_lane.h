@@ -144,6 +144,7 @@ public:
 
 private:
     friend class ChipWorker;
+    void set_parked_wait_hook_for_test(std::function<void()> hook);
     void release_terminal_fence() noexcept;
     int32_t with_callable_addition(const std::function<int32_t()> &operation);
     std::pair<int, bool> observe_framework_submissions();

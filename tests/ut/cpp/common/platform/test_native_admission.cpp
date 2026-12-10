@@ -7303,4 +7303,271 @@ TEST_F(NativeAdmissionTest, CancelledPreparationKeepsCompletedArenaInitializatio
     EXPECT_EQ(control().uploads.size(), uploads);
 }
 
+TEST_F(NativeAdmissionTest, CallerSubmitNotStartedRetrySucceedsWithoutDuplicateReferenceConflict) {
+    Runner runner;
+    ASSERT_EQ(initialize_capture_runner(runner), 0);
+    void *buf = device_malloc_ctx(&runner, 256);
+    ASSERT_NE(buf, nullptr);
+    const CallerBufferSpan span{reinterpret_cast<uint64_t>(buf), 256};
+    Attempt attempt(runner, 0, 9650);
+    use_caller_preparation(attempt);
+    ASSERT_EQ(device_borrow_caller_buffers_ctx(&runner, &span, 1, attempt.descriptor.pipeline_slot + 1), 0);
+    ASSERT_EQ(attempt.prepare(), 0);
+
+    auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+    int caller;
+    runner.launch_refusal_rc = SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
+    EXPECT_EQ(
+        simpler_submit_run_on_stream(&runner, attempt.storage, &caller), SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL
+    );
+    EXPECT_FALSE(state->caller_owns_submission);
+    EXPECT_EQ(state->phase.load(std::memory_order_acquire), NativeRunPhase::Prepared);
+    EXPECT_NE(device_free_caller_buffer_ctx(&runner, buf), 0);
+
+    runner.launch_refusal_rc = 0;
+    ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
+    EXPECT_TRUE(state->caller_owns_submission);
+    EXPECT_NE(device_free_caller_buffer_ctx(&runner, buf), 0);
+
+    ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+    EXPECT_TRUE(attempt.empty());
+    EXPECT_EQ(device_free_caller_buffer_ctx(&runner, buf), 0);
+}
+
+TEST_F(NativeAdmissionTest, CallerSubmitNotStartedDirectFinalizePreservesErrorAndReleasesReference) {
+    // Subcase A: non-retryable NotStarted launch failures keep their exact error across finalize and release ref.
+    for (int refusal_rc : {-989, static_cast<int>(PTO_RUNTIME_ERR_INTERNAL)}) {
+        SCOPED_TRACE(refusal_rc);
+        Runner runner;
+        ASSERT_EQ(initialize_capture_runner(runner), 0);
+        void *buf = device_malloc_ctx(&runner, 256);
+        ASSERT_NE(buf, nullptr);
+        const CallerBufferSpan span{reinterpret_cast<uint64_t>(buf), 256};
+        Attempt attempt(runner, 0, 9651);
+        use_caller_preparation(attempt);
+        ASSERT_EQ(device_borrow_caller_buffers_ctx(&runner, &span, 1, attempt.descriptor.pipeline_slot + 1), 0);
+        ASSERT_EQ(attempt.prepare(), 0);
+
+        auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+        int caller;
+        runner.launch_refusal_rc = refusal_rc;
+        EXPECT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), refusal_rc);
+        EXPECT_FALSE(state->caller_owns_submission);
+
+        EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), refusal_rc);
+        EXPECT_TRUE(attempt.empty());
+        EXPECT_EQ(device_free_caller_buffer_ctx(&runner, buf), 0);
+    }
+
+    // Subcase B: retryable NotStarted directly finalized (even after transient enter_run_thread refusal) returns 0.
+    {
+        struct TransientContextGate {
+            int fail_on_call{0};
+            int calls{0};
+        } gate;
+        Runner runner;
+        ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL), 0);
+        KernelContextOps ops{
+            &gate,
+            fake_current_device,
+            [](void *ctx, void **context) noexcept -> int {
+                static int token;
+                *context = &token;
+                auto *g = static_cast<TransientContextGate *>(ctx);
+                if (g != nullptr && g->fail_on_call > 0 && ++g->calls == g->fail_on_call) return -6261;
+                return 0;
+            },
+            fake_create_hidden_stream,
+            fake_destroy_hidden_stream,
+            fake_create_event,
+            fake_destroy_event
+        };
+        ASSERT_EQ(runner.kernel_execution_state().initialize(0, ops), 0);
+        ASSERT_EQ(runner.warm_capture_result_caches(), 0);
+        ASSERT_EQ(runner.kernel_execution_state().mark_ready_enqueued(), 0);
+
+        void *buf = device_malloc_ctx(&runner, 256);
+        ASSERT_NE(buf, nullptr);
+        const CallerBufferSpan span{reinterpret_cast<uint64_t>(buf), 256};
+        Attempt attempt(runner, 0, 9652);
+        use_caller_preparation(attempt);
+        ASSERT_EQ(device_borrow_caller_buffers_ctx(&runner, &span, 1, attempt.descriptor.pipeline_slot + 1), 0);
+        ASSERT_EQ(attempt.prepare(), 0);
+
+        auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+        int caller;
+        runner.launch_refusal_rc = SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
+        EXPECT_EQ(
+            simpler_submit_run_on_stream(&runner, attempt.storage, &caller),
+            SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL
+        );
+        EXPECT_FALSE(state->caller_owns_submission);
+
+        gate.calls = 0;
+        gate.fail_on_call = 2;
+        EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), -6261);
+        EXPECT_NE(device_free_caller_buffer_ctx(&runner, buf), 0);
+        gate.fail_on_call = 0;
+
+        EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+        EXPECT_TRUE(attempt.consume_release());
+        EXPECT_TRUE(attempt.empty());
+        EXPECT_EQ(device_free_caller_buffer_ctx(&runner, buf), 0);
+    }
+}
+
+TEST_F(NativeAdmissionTest, CallerSubmitPartialRetainsClaimUntilDualStreamSyncCompletes) {
+    class CallerStreamRunner : public Runner {
+    public:
+        LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) override {
+            if (prepared.caller_stream != nullptr) prepared.streams.aicpu = prepared.caller_stream;
+            return Runner::launch_execution_impl(prepared, std::move(permit));
+        }
+    };
+    CallerStreamRunner runner;
+    ASSERT_EQ(initialize_capture_runner(runner), 0);
+    void *buf = device_malloc_ctx(&runner, 256);
+    ASSERT_NE(buf, nullptr);
+    const CallerBufferSpan span{reinterpret_cast<uint64_t>(buf), 256};
+    Attempt attempt(runner, 0, 9653);
+    use_caller_preparation(attempt);
+    ASSERT_EQ(device_borrow_caller_buffers_ctx(&runner, &span, 1, attempt.descriptor.pipeline_slot + 1), 0);
+    ASSERT_EQ(attempt.prepare(), 0);
+
+    Attempt contender(runner, 1, 9654);
+    use_caller_preparation(contender);
+    ASSERT_EQ(contender.prepare(), 0);
+    auto *contender_state = static_cast<NativeRunContext<DeviceRunnerBase> *>(contender.storage);
+
+    auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+    const auto hidden_aicpu = state->prepared_execution->streams.aicpu;
+    const auto aicore_stream = state->prepared_execution->streams.aicore;
+    ASSERT_NE(hidden_aicpu, nullptr);
+    int caller;
+    runner.partial_launch = true;
+    runner.launch_refusal_rc = -77;
+    EXPECT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), -77);
+    EXPECT_TRUE(state->caller_owns_submission);
+    EXPECT_TRUE(state->runner_claimed);
+    EXPECT_TRUE(runner.native_run_active());
+    ASSERT_NE(state->active_execution, nullptr);
+    EXPECT_EQ(state->active_execution->progress, LaunchProgress::Partial);
+
+    LaunchPermit contender_permit;
+    EXPECT_FALSE(runner.try_acquire_native_run(contender.storage, contender_state->identity(), &contender_permit));
+
+    control().stream_sync_hook = [&] {
+        if (!control().observed_streams.empty() && control().observed_streams.back() == aicore_stream) {
+            control().stream_sync_rc = -996;
+        } else {
+            control().stream_sync_rc = 0;
+        }
+    };
+    EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), -996);
+    EXPECT_FALSE(attempt.empty());
+    EXPECT_TRUE(state->runner_claimed);
+    EXPECT_FALSE(runner.try_acquire_native_run(contender.storage, contender_state->identity(), &contender_permit));
+    EXPECT_NE(device_free_caller_buffer_ctx(&runner, buf), 0);
+
+    control().stream_sync_hook = {};
+    control().stream_sync_rc = 0;
+    control().observed_streams.clear();
+    EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), -77);
+    EXPECT_TRUE(attempt.empty());
+    EXPECT_FALSE(runner.native_run_active());
+    EXPECT_NE(
+        std::find(control().observed_streams.begin(), control().observed_streams.end(), &caller),
+        control().observed_streams.end()
+    );
+    EXPECT_NE(
+        std::find(control().observed_streams.begin(), control().observed_streams.end(), aicore_stream),
+        control().observed_streams.end()
+    );
+    EXPECT_EQ(
+        std::find(control().observed_streams.begin(), control().observed_streams.end(), hidden_aicpu),
+        control().observed_streams.end()
+    );
+
+    EXPECT_TRUE(runner.try_acquire_native_run(contender.storage, contender_state->identity(), &contender_permit));
+    runner.release_native_run(contender.storage);
+    ASSERT_EQ(simpler_finalize_run(&runner, contender.storage), 0);
+    EXPECT_EQ(device_free_caller_buffer_ctx(&runner, buf), 0);
+}
+
+TEST_F(NativeAdmissionTest, CallerSubmitBackendExceptionRetainsClaimUntilDualStreamSyncCompletes) {
+    class CallerStreamRunner : public Runner {
+    public:
+        LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) override {
+            if (prepared.caller_stream != nullptr) prepared.streams.aicpu = prepared.caller_stream;
+            return Runner::launch_execution_impl(prepared, std::move(permit));
+        }
+    };
+    CallerStreamRunner runner;
+    ASSERT_EQ(initialize_capture_runner(runner), 0);
+    void *buf = device_malloc_ctx(&runner, 256);
+    ASSERT_NE(buf, nullptr);
+    const CallerBufferSpan span{reinterpret_cast<uint64_t>(buf), 256};
+    Attempt attempt(runner, 0, 9655);
+    use_caller_preparation(attempt);
+    ASSERT_EQ(device_borrow_caller_buffers_ctx(&runner, &span, 1, attempt.descriptor.pipeline_slot + 1), 0);
+    ASSERT_EQ(attempt.prepare(), 0);
+
+    Attempt contender(runner, 1, 9656);
+    use_caller_preparation(contender);
+    ASSERT_EQ(contender.prepare(), 0);
+    auto *contender_state = static_cast<NativeRunContext<DeviceRunnerBase> *>(contender.storage);
+
+    auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+    const auto hidden_aicpu = state->prepared_execution->streams.aicpu;
+    const auto aicore_stream = state->prepared_execution->streams.aicore;
+    ASSERT_NE(hidden_aicpu, nullptr);
+    int caller;
+    runner.launch_throws = true;
+    EXPECT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_TRUE(state->caller_owns_submission);
+    EXPECT_TRUE(state->runner_claimed);
+    EXPECT_TRUE(runner.native_run_active());
+    ASSERT_NE(state->active_execution, nullptr);
+    EXPECT_EQ(state->active_execution->progress, LaunchProgress::Partial);
+
+    LaunchPermit contender_permit;
+    EXPECT_FALSE(runner.try_acquire_native_run(contender.storage, contender_state->identity(), &contender_permit));
+
+    control().stream_sync_hook = [&] {
+        if (!control().observed_streams.empty() && control().observed_streams.back() == aicore_stream) {
+            control().stream_sync_rc = -996;
+        } else {
+            control().stream_sync_rc = 0;
+        }
+    };
+    EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), -996);
+    EXPECT_FALSE(attempt.empty());
+    EXPECT_FALSE(runner.try_acquire_native_run(contender.storage, contender_state->identity(), &contender_permit));
+    EXPECT_NE(device_free_caller_buffer_ctx(&runner, buf), 0);
+
+    control().stream_sync_hook = {};
+    control().stream_sync_rc = 0;
+    control().observed_streams.clear();
+    EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_TRUE(attempt.empty());
+    EXPECT_FALSE(runner.native_run_active());
+    EXPECT_NE(
+        std::find(control().observed_streams.begin(), control().observed_streams.end(), &caller),
+        control().observed_streams.end()
+    );
+    EXPECT_NE(
+        std::find(control().observed_streams.begin(), control().observed_streams.end(), aicore_stream),
+        control().observed_streams.end()
+    );
+    EXPECT_EQ(
+        std::find(control().observed_streams.begin(), control().observed_streams.end(), hidden_aicpu),
+        control().observed_streams.end()
+    );
+
+    EXPECT_TRUE(runner.try_acquire_native_run(contender.storage, contender_state->identity(), &contender_permit));
+    runner.release_native_run(contender.storage);
+    ASSERT_EQ(simpler_finalize_run(&runner, contender.storage), 0);
+    EXPECT_EQ(device_free_caller_buffer_ctx(&runner, buf), 0);
+}
+
 }  // namespace native_admission_test
