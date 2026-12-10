@@ -9,12 +9,26 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include <cstdint>
-namespace wo {
-inline constexpr uint64_t Codes = 0, Scales = 32768, Wa = 33792, Sa = 558080, Wb = 574464, Sb = 1229824;
-inline constexpr uint64_t Mid = 1250304, Q = 1254400, S = 1255424, Partial = 1255552, Complete = 1419392;
-inline constexpr uint64_t Scratch = 1501312, Stage = 1517696, Output = 1681536, Observe = 1682560, Bytes = 1682688;
-inline constexpr uint64_t SharedPartial = 0, SharedReduced = 64ull * 8 * 5120 * 4,
-                          SharedComplete = 2ull * 64 * 8 * 5120 * 4;
-inline constexpr uint64_t SharedBytes = SharedComplete + 64ull * 8 * 5120 * 2;
-}  // namespace wo
+namespace wo_projection {
+inline constexpr uint64_t Codes = 0;
+inline constexpr uint64_t Scales = 32768;
+inline constexpr uint64_t Wa = 33792;
+inline constexpr uint64_t Sa = 558080;
+inline constexpr uint64_t Wb = 574464;
+inline constexpr uint64_t Sb = 1229824;
+inline constexpr uint64_t Mid = 1250304;
+inline constexpr uint64_t MidBf = 1254400;
+inline constexpr uint64_t Q = 1256448;
+inline constexpr uint64_t S = 1257472;
+inline constexpr uint64_t Partial = 1257600;
+inline constexpr uint64_t Complete = 1421440;
+inline constexpr uint64_t Scratch = 1503360;
+inline constexpr uint64_t Output = 1503872;
+inline constexpr uint64_t ArenaBytes = 1504896;
+inline constexpr uint64_t PartialBytes = 163840;
+inline constexpr uint64_t CompleteBytes = 81920;
+inline constexpr uint64_t PublishedPartial = 0;
+inline constexpr uint64_t Reduced = 10485760;
+inline constexpr uint64_t PublishedComplete = 10649600;
+inline constexpr uint64_t GmBytes = 15892480;
+}  // namespace wo_projection

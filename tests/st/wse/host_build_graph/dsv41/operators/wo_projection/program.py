@@ -6,267 +6,242 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Independent original-input WO migration runner; no deploykit transformation."""
+# ruff: noqa: PLC0415 -- Source-only binding checks must not load runtime binaries.
+"""Original WO deployment partitions and native registration/binding entry points."""
 
-import hashlib
-import json
-import os
-import time
 from pathlib import Path
 
-import numpy as np
-from simpler import Worker
-from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, ChipCallable, CoreCallable, DataType, TaskArgs, TensorArgType
-
-from simpler_setup.kernel_compiler import KernelCompiler
 from tests.st.wse.host_build_graph.dsv41.common.layout import read_layout
-from tests.st.wse.host_build_graph.dsv41.common.workspace import artifact_path, device_ids
-from tests.st.wse.host_build_graph.dsv41.reference.attention import grouped_wo
-from tests.st.wse.host_build_graph.dsv41.reference.numerics import mx_decode
-from tests.st.wse.host_build_graph.dsv41.reference.operators import wo_projection as golden
-from tests.st.wse.host_build_graph.dsv41.reference.quant import quantize
 
-SOURCE_DIR = Path(__file__).resolve().parent
-
-LAYOUT = read_layout(SOURCE_DIR / "kernels" / "incore/layout.h")
-
-BYTES = 1682688
-
-SHARED_BYTES = 64 * 8 * 5120 * 4 * 2 + 64 * 8 * 5120 * 2
-
-STAGES = ["project_wo_a", "project_wo_b", "reduce_wo", "gather_segments"]
+HERE = Path(__file__).parent
+LAYOUT = read_layout(HERE / "kernels/incore/layout.h")
+ENTRIES = (
+    (101, "project_wo_a", 16),
+    (103, "project_wo_b", 16),
+    (104, "reduce_wo", 16),
+    (120, "gather_segments", 20),
+)
+CASES = ("fixed_batch", "native_grouped_projection")
+STAGES = tuple(name for _, name, _ in ENTRIES)
+BYTES = LAYOUT["ArenaBytes"]
+SHARED_BYTES = LAYOUT["GmBytes"]
 
 
 def phases(stage):
-    """Encode native publication/reduction/readout boundaries without changing logical stage IDs."""
-    return tuple(stage + 4 * phase for phase in range(4 if stage == 2 else 1))
+    return (0, 1) if STAGES[stage] == "reduce_wo" else (0,)
 
 
-def sha(value):
-    return hashlib.sha256(np.ascontiguousarray(value).tobytes()).hexdigest()
+def owner_endpoint(rank, devices=(0, 1, 2, 3)):
+    """Return physical Device/Core; the configured-list index is separate."""
+    if not 0 <= rank < 80 or len(devices) != 4:
+        raise ValueError("WO requires 80 logical owners on four reticles")
+    return devices[rank % 4], rank // 4
 
 
-def compile_all():
-    compiler = KernelCompiler("wsesim")
-    inc = compiler.get_orchestration_include_dirs("host_build_graph") + [str(SOURCE_DIR / "kernels" / "incore")]
-    children = []
-    for i, stage in enumerate(STAGES):
-        binary = compiler.compile_incore(
-            str(SOURCE_DIR / "kernels" / "incore" / f"{stage}.cpp"),
-            core_type="",
-            extra_include_dirs=inc,
-            build_dir=str(artifact_path(__file__, "build")),
+def compile_sources(compiler, *, build_root, pto_isa_root):
+    """Compile only; no Worker, fixture generation or numerical execution."""
+    build_root = Path(build_root).resolve()
+    if HERE in build_root.parents or build_root == HERE:
+        raise ValueError("Build artifacts must be outside the operator source directory")
+    build_root.mkdir(parents=True, exist_ok=True)
+    includes = compiler.get_orchestration_include_dirs("host_build_graph")
+    result = {}
+    for kernel_id, name, cores in ENTRIES:
+        directory = build_root / name
+        directory.mkdir(exist_ok=True)
+        children = [
+            (
+                kernel_id,
+                compiler.compile_incore(
+                    str(HERE / f"kernels/incore/{name}.cpp"),
+                    core_type="",
+                    pto_isa_root=str(pto_isa_root),
+                    extra_include_dirs=includes,
+                    build_dir=str(directory),
+                ),
+            )
+        ]
+        if name == "reduce_wo":
+            children.append(
+                (
+                    105,
+                    compiler.compile_incore(
+                        str(HERE / "kernels/incore/replicate_wo.cpp"),
+                        core_type="",
+                        pto_isa_root=str(pto_isa_root),
+                        extra_include_dirs=includes,
+                        build_dir=str(directory),
+                    ),
+                )
+            )
+        result[name] = (
+            kernel_id,
+            cores,
+            children,
+            compiler.compile_orchestration(
+                "host_build_graph", str(HERE / f"kernels/orchestration/{name}.cpp"), build_dir=str(directory)
+            ),
         )
-        children.append((i, CoreCallable.build(signature=[D.INOUT, D.INOUT, D.SCALAR, D.SCALAR], binary=binary)))
-    orch = compiler.compile_orchestration(
-        "host_build_graph",
-        str(SOURCE_DIR / "kernels" / "orchestration/native.cpp"),
-        build_dir=str(artifact_path(__file__, "build")),
-    )
-    return [
-        ChipCallable.build(
-            signature=[D.INOUT] * (21 if i == 3 else 17) + [D.SCALAR],
-            func_name="wo_orchestration",
-            config_name="wo_config",
-            binary=orch,
-            children=children,
-        )
-        for i in range(4)
-    ]
-
-
-def inputs(case):
-    data = golden.make_inputs("native_grouped_projection" if case == "native_grouped_projection" else "fixed_batch")
-    if case == "zero":
-        data = dict(data, codes=np.zeros_like(data["codes"]), scales=np.zeros_like(data["scales"]))
-    elif case == "generation2":
-        data = dict(data, codes=np.bitwise_xor(data["codes"], np.uint8(128)))
-    return (data, golden)
-
-
-def arena(rank, data):
-    a = np.zeros(BYTES, np.uint8)
-    g, j = divmod(rank, 8)
-
-    def put(name, value):
-        b = np.ascontiguousarray(value).view(np.uint8).ravel()
-        start = LAYOUT[name]
-        a[start : start + len(b)] = b
-
-    put("Codes", data["codes"].reshape(8, 8, 4096)[:, g])
-    put("Scales", data["scales"].reshape(8, 8, 128)[:, g])
-    put("Wa", data["wa"][g, 4 * j : 4 * j + 4].transpose(1, 0, 2).reshape(4096, 128))
-    put("Sa", data["sa"][g, :, 128 * j : 128 * j + 128, :].transpose(1, 0, 2).reshape(128, 128))
-    k = rank * 128
-    put("Wb", data["wb"][:, k : k + 128, :].transpose(1, 0, 2).reshape(128, 5120))
-    put("Sb", data["sb"][2 * rank : 2 * rank + 2].transpose(1, 0, 2).reshape(5120, 4))
-    return a
-
-
-def upload(worker, address, data):
-    view = np.ascontiguousarray(data).view(np.uint8).ravel()
-    handle = worker.create_buffer(view.nbytes)
-    handle.shm.buf[:] = view.tobytes()
-    worker.copy_to(address, handle)
-    worker.release_buffer(handle)
-
-
-def download(worker, address, size):
-    handle = worker.create_buffer(size)
-    worker.copy_from(handle, address)
-    result = np.frombuffer(bytes(handle.shm.buf), np.uint8).copy()
-    worker.release_buffer(handle)
     return result
 
 
-def bf(b):
-    return (b.view("<u2").astype("<u4") << 16).view("<f4")
+def build(*, build_root, pto_isa_root, platform="wsesim"):
+    from simpler.task_interface import ArgDirection as D
+    from simpler.task_interface import ChipCallable, CoreCallable
+
+    from simpler_setup.kernel_compiler import KernelCompiler
+
+    binaries = compile_sources(KernelCompiler(platform), build_root=build_root, pto_isa_root=pto_isa_root)
+    return {
+        name: ChipCallable.build(
+            signature=[D.INOUT] * (cores + 1) + [D.SCALAR],
+            func_name="aicpu_orchestration_entry",
+            config_name="aicpu_orchestration_config",
+            binary=orchestration,
+            children=[
+                (child_id, CoreCallable.build(signature=[D.INOUT, D.INOUT, D.SCALAR], binary=incore))
+                for child_id, incore in children
+            ],
+        )
+        for name, (kernel_id, cores, children, orchestration) in binaries.items()
+    }
 
 
-def check(actual, expected):
-    diff = np.abs(actual - expected)
-    tol = 0.002 + 0.016 * np.abs(expected)
-    nrms = float(np.sqrt(np.mean((actual - expected) ** 2)) / max(float(np.sqrt(np.mean(expected**2))), 1e-30))
-    return dict(
-        max_abs=float(diff.max()),
-        nrms=nrms,
-        tolerance_bad=int(np.sum(diff > tol)),
-        pass_original_tolerance=bool((diff <= tol).all() and nrms <= 0.008),
-    )
+def compile_all():
+    from simpler_setup.pto_isa import ensure_pto_isa_root
+    from tests.st.wse.host_build_graph.dsv41.common.workspace import artifact_path
+
+    programs = build(build_root=artifact_path(__file__, "build"), pto_isa_root=ensure_pto_isa_root())
+    return [programs[name] for name in STAGES]
 
 
-def run(cases, out):
-    programs = compile_all()
-    if cases == ["compile"]:
-        return
-    worker = Worker(
+def arena(rank, inputs):
+    """Original per-owner K-major weights and N-major scales, plus optional encoded input."""
+    import numpy as np
+
+    if not 0 <= rank < 64:
+        raise ValueError("Only compute owners hold projection weights")
+    group, column = divmod(rank, 8)
+    result = np.zeros(BYTES, dtype="u1")
+    fields = {
+        "Wa": inputs["wa"][group, 4 * column : 4 * (column + 1)].transpose(1, 0, 2),
+        "Sa": inputs["sa"][group, :, 128 * column : 128 * (column + 1)].transpose(1, 0, 2),
+        "Wb": inputs["wb"][:, 128 * rank : 128 * (rank + 1)].transpose(1, 0, 2),
+        "Sb": inputs["sb"][2 * rank : 2 * (rank + 1)].transpose(1, 0, 2),
+    }
+    if "codes" in inputs:
+        fields["Codes"] = np.asarray(inputs["codes"]).reshape(8, 8, 4096)[:, group]
+    if "scales" in inputs:
+        fields["Scales"] = np.asarray(inputs["scales"]).reshape(8, 8, 128)[:, group]
+    for name, value in fields.items():
+        data = np.ascontiguousarray(value, dtype="u1").reshape(-1)
+        result[LAYOUT[name] : LAYOUT[name] + len(data)] = data
+    return result
+
+
+def make_worker(devices=(0, 1, 2, 3)):
+    from simpler.worker import Worker
+
+    if len(devices) != 4 or sorted(devices) != list(range(min(devices), min(devices) + 4)) or min(devices) % 4:
+        raise ValueError("Select one aligned quartet sharing home GM")
+    return Worker(
         level=3,
-        transport="local",
         platform="wsesim",
         runtime="host_build_graph",
-        device_ids=device_ids(),
+        transport="local",
+        device_ids=list(devices),
         num_sub_workers=0,
     )
-    handles = [worker.register(p) for p in programs]
-    results = []
+
+
+def register(worker, programs):
+    return {name: worker.register(program) for name, program in programs.items()}
+
+
+def bind_inputs(worker, inputs, *, devices=(0, 1, 2, 3), local_offset=0, gm_offset=4096):
+    """Bind original encoded inputs and weights; all intermediate payloads stay on device."""
+    import numpy as np
+
+    if local_offset < 0 or gm_offset < 0 or local_offset % 128 or gm_offset % 128:
+        raise ValueError("Arena offsets must be nonnegative and 128-byte aligned")
+    memory = [worker.device_memory(worker_id=child) for child in range(4)]
+    arenas = []
+    for rank in range(80):
+        physical_device, core = owner_endpoint(rank, sorted(devices))
+        base = memory[devices.index(physical_device)].get_base_addr(coreid=core)
+        if local_offset > base.nbytes or LAYOUT["ArenaBytes"] > base.nbytes - local_offset:
+            raise ValueError("WO local arena exceeds application SRAM")
+        arenas.append(base + local_offset)
+    gm = []
+    for child in range(4):
+        base = memory[child].get_base_addr(memory="global")
+        if gm_offset > base.nbytes or LAYOUT["GmBytes"] > base.nbytes - gm_offset:
+            raise ValueError("WO exchange arena exceeds home GM")
+        gm.append(base + gm_offset)
+
+    def upload(address, data):
+        payload = np.ascontiguousarray(data, dtype="u1").tobytes()
+        buffer = worker.create_buffer(len(payload))
+        try:
+            buffer.shm.buf[:] = payload
+            worker.copy_to(address, buffer)
+        finally:
+            worker.release_buffer(buffer)
+
+    # Match deploy.py's group partition, followed by out_tile/n/K partitions.
+    for group in range(8):
+        for column in range(8):
+            rank = 8 * group + column
+            upload(arenas[rank], arena(rank, inputs))
+    return {"arenas": arenas, "gm": gm, "devices": tuple(devices)}
+
+
+def task_args(binding, cores, phase=0):
+    from simpler.task_interface import DataType, TaskArgs, TensorArgType
+
+    result = []
+    for child in range(4):
+        ordinal = binding["devices"][child] % 4
+        args = TaskArgs()
+        for core in range(cores):
+            args.add_tensor(
+                binding["arenas"][4 * core + ordinal].tensor(shapes=(LAYOUT["ArenaBytes"],), dtype=DataType.UINT8),
+                TensorArgType.INOUT,
+            )
+        args.add_tensor(
+            binding["gm"][child].tensor(shapes=(LAYOUT["GmBytes"],), dtype=DataType.UINT8), TensorArgType.INOUT
+        )
+        args.add_scalar(phase)
+        result.append(args)
+    return result
+
+
+def run(worker, handles, binding, config=None):
+    """Complete each real dependency before consuming or reusing its shared-GM payload."""
+    bindings = {(16, 0): task_args(binding, 16), (16, 1): task_args(binding, 16, 1), (20, 0): task_args(binding, 20)}
+
+    def grouped(name, cores, phase=0):
+        def submit(orch, _args, _config):
+            return orch.submit_next_level_group(handles[name], bindings[cores, phase], config, workers=[0, 1, 2, 3])
+
+        worker.submit(submit).wait()
+
+    grouped("project_wo_a", 16)
+    grouped("project_wo_b", 16)
+    grouped("reduce_wo", 16)
+    grouped("reduce_wo", 16, 1)
+    grouped("gather_segments", 20)
+
+
+def download(worker, binding):
+    import numpy as np
+
+    result = np.empty((80, 8, 64), dtype="<u2")
+    buffer = worker.create_buffer(1024)
     try:
-        worker.init()
-        memory = [worker.device_memory(worker_id=d) for d in range(4)]
-        local = [[memory[d].get_base_addr(coreid=c) for c in range(20)] for d in range(4)]
-        gm = [m.get_base_addr(memory="global") + 4096 for m in memory]
-        for ci, case in enumerate(cases):
-            started = time.monotonic()
-            data, golden = inputs(case)
-            print("INPUT", case, flush=True)
-            expected = golden.reference(data)["attention_out"]
-            np.save(artifact_path(__file__, "fixtures") / f"{case}.expected.npy", expected)
-            for rank in range(80):
-                value = arena(rank, data) if rank < 64 else np.zeros(BYTES, np.uint8)
-                upload(worker, local[rank % 4][rank // 4], value)
-            stage_times = {}
-            for stage in range(4):
-                for phase, code in enumerate(phases(stage)):
-                    taskargs = []
-                    count = 20 if stage == 3 else 16
-                    for d in range(4):
-                        a = TaskArgs()
-                        for c in range(count):
-                            a.add_tensor(local[d][c].tensor(shapes=(BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT)
-                        a.add_tensor(gm[d].tensor(shapes=(SHARED_BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT)
-                        a.add_scalar(code)
-                        taskargs.append(a)
-                    config = CallConfig()
-                    config.enable_chip_swimlane = 2
-                    directory = out / f"{ci}_{case}" / STAGES[stage] / f"phase{phase}"
-                    directory.mkdir(parents=True, exist_ok=True)
-                    config.output_prefix = str(directory)
-
-                    def launch(orch, _a, _c):
-                        orch.submit_next_level_group(handles[stage], taskargs, config, workers=[0, 1, 2, 3])
-
-                    tick = time.monotonic()
-                    worker.submit(launch).wait(timeout=int(os.environ.get("WO_TASK_TIMEOUT", "300")))
-                    stage_times[STAGES[stage]] = stage_times.get(STAGES[stage], 0) + time.monotonic() - tick
-                    print("STAGE", case, STAGES[stage], stage_times[STAGES[stage]], flush=True)
-            outputs = []
-            complete = []
-            fp32 = []
-            observed = []
-            quant_codes = []
-            quant_scales = []
-            for rank in range(80):
-                address = local[rank % 4][rank // 4]
-                outputs.append(bf(download(worker, address + LAYOUT["Output"], 1024)).reshape(8, 64))
-                observed.append(download(worker, address + LAYOUT["Observe"], 128).view("<u4").reshape(4, 8).tolist())
-                if rank < 64:
-                    quant_codes.append(download(worker, address + LAYOUT["Q"], 1024).reshape(8, 128))
-                    quant_scales.append(download(worker, address + LAYOUT["S"], 32).reshape(8, 4))
-                    complete.append(bf(download(worker, address + LAYOUT["Complete"], 81920)).reshape(8, 5120))
-                    fp32.append(download(worker, address + LAYOUT["Partial"], 163840).view("<f4").reshape(8, 5120))
-            actual = np.stack(outputs)
-            full = expected.transpose(1, 0, 2).reshape(8, 5120)
-            replicas = np.stack(complete)
-            partials = np.stack(fp32)
-
-            _, midpoint = grouped_wo(
-                mx_decode(data["codes"], data["scales"]).reshape(8, 8, 4096),
-                data["wa"],
-                data["sa"],
-                data["wb"],
-                data["sb"],
-                widths=(128,) * 8,
-            )
-            qc, qs = quantize(midpoint, "ocp_e4m3")
-            stats = check(actual, expected)
-            stats["quant_codes_exact"] = bool(
-                all(np.array_equal(quant_codes[r], qc[r // 8, :, 128 * (r % 8) : 128 * (r % 8 + 1)]) for r in range(64))
-            )
-            stats["quant_scales_exact"] = bool(
-                all(np.array_equal(quant_scales[r], qs[r // 8, :, 4 * (r % 8) : 4 * (r % 8 + 1)]) for r in range(64))
-            )
-            stats["replicas"] = check(replicas, np.broadcast_to(full, replicas.shape))
-            stats["replica_bits_equal"] = bool(np.all(replicas.view("<u4") == replicas[0].view("<u4")))
-            stats["fp32_replica_bits_equal"] = bool(np.all(partials.view("<u4") == partials[0].view("<u4")))
-            stats["observed_placement_pass"] = all(
-                (
-                    o[pe][:3] == [r // 4, pe, r] and o[pe][3] == (15 if r < 64 else 8)
-                    for r, o in enumerate(observed)
-                    for pe in range(4)
-                )
-            )
-            stats["compute_counts"] = [16] * 4
-            stats["gather_counts"] = [20] * 4
-            stats.update(
-                case=case,
-                input_hashes={k: sha(v) for k, v in data.items()},
-                actual_sha=sha(actual),
-                expected_sha=sha(expected),
-                elapsed=time.monotonic() - started,
-                stage_seconds=stage_times,
-                observed=observed,
-            )
-            np.savez(
-                artifact_path(__file__, "fixtures") / f"{case}.actual.npz",
-                attention_out=actual,
-                complete=replicas,
-                partial=partials,
-            )
-            results.append(stats)
-            (out / "results.json").write_text(json.dumps(results, indent=2))
-            print(
-                "RESULT",
-                case,
-                json.dumps({k: v for k, v in stats.items() if k not in ["observed", "input_hashes"]}),
-                flush=True,
-            )
-            if (
-                not stats["pass_original_tolerance"]
-                or not stats["replicas"]["pass_original_tolerance"]
-                or (not stats["observed_placement_pass"])
-                or (not stats["quant_codes_exact"])
-                or (not stats["quant_scales_exact"])
-            ):
-                raise AssertionError("full WO acceptance failed; inspect results.json")
+        for rank in range(80):
+            worker.copy_from(buffer, binding["arenas"][rank] + LAYOUT["Output"])
+            result[rank] = np.frombuffer(buffer.shm.buf, dtype="<u2").reshape(8, 64)
     finally:
-        worker.close()
+        worker.release_buffer(buffer)
+    return {"attention_out": (result.astype("<u4") << 16).view("<f4")}

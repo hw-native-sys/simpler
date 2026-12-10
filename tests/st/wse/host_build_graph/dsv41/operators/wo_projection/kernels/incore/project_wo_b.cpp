@@ -10,8 +10,17 @@
  */
 #include "common.h"
 extern "C" void kernel_entry(int64_t *args) {
-    auto *arena = own_arena(args);
-    for (unsigned col = 1280 * get_pe_id(); col < 1280 * (get_pe_id() + 1); col += 32)
-        project<128, 5120>(arena, wo::Q, wo::S, wo::Wb, wo::Sb, col, reinterpret_cast<float *>(arena + wo::Partial));
-    record(args, 1);
+    auto *arena = wo_projection::pointer<uint8_t>(args[0]);
+    [[maybe_unused]] auto *gm = wo_projection::pointer<uint8_t>(args[1]);
+    const unsigned rank = args[2], pe = get_pe_id();
+    auto *partial = reinterpret_cast<float *>(arena + wo_projection::Partial);
+    wo_projection::project_wo_b(
+        reinterpret_cast<wo_projection::F8 *>(arena + wo_projection::Q),
+        reinterpret_cast<wo_projection::E8 *>(arena + wo_projection::S),
+        reinterpret_cast<wo_projection::F8 *>(arena + wo_projection::Wb),
+        reinterpret_cast<wo_projection::E8 *>(arena + wo_projection::Sb), partial, rank, pe
+    );
+    wo_projection::publish_wo_partial(
+        partial, reinterpret_cast<float *>(gm + wo_projection::PublishedPartial), rank, pe
+    );
 }

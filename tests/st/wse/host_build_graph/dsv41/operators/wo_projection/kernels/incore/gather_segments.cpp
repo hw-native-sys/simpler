@@ -9,16 +9,16 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "common.h"
-#include <wse/group.h>
 extern "C" void kernel_entry(int64_t *args) {
-    auto *arena = own_arena(args), *shared = bytes(args[1]);
+    auto *arena = wo_projection::pointer<uint8_t>(args[0]);
+    [[maybe_unused]] auto *gm = wo_projection::pointer<uint8_t>(args[1]);
     const unsigned rank = args[2], pe = get_pe_id();
     auto lane = wse::init_group(args, pe);
-    if (lane.rank() != rank / 4 || lane.size() != 20) throw std::runtime_error("WO gather logical lane rank mismatch");
-    lane.sync();
-    auto *src = reinterpret_cast<BF *>(shared + wo::SharedComplete) + 40960 * (rank % 64) + 64 * rank + 16 * pe;
-    auto *dst = reinterpret_cast<BF *>(arena + wo::Output) + 16 * pe;
-    dma(args, dst, src, 8, 32, 10240, 128);
-    lane.sync();
-    record(args, 3);
+    exchange::Segment spans[8];
+    for (unsigned token = 0; token < 8; ++token)
+        spans[token] = {rank % 64, 2 * (5120 * token + 64 * rank), 128 * token, 128};
+    exchange::gather_segments(
+        args, lane, pe, spans, 8, gm + wo_projection::PublishedComplete, wo_projection::CompleteBytes,
+        arena + wo_projection::Output, 1024
+    );
 }
