@@ -664,6 +664,12 @@ public:
         active.prepared->physical_complete = true;
         return DrainOutcome::device_error(stream_error, true);
     }
+
+    int complete_prepared_stop(PreparedExecution &prepared) {
+        const int rc = discharge_boundary_waits(prepared, true);
+        if (rc == 0) prepared.physical_complete = true;
+        return rc;
+    }
 };
 
 }  // namespace
@@ -868,7 +874,7 @@ TEST_F(NativeAdmissionTest, FinalizeWaitBindRefusalKeepsUrmaRunRetryable) {
     runner.fail_bind_on_call = 2;
     runner.bind_error = 107002;
 
-    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 107002);
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
     EXPECT_EQ(runner.bind_calls, 2);
     EXPECT_EQ(runner.drain_calls, 0);
     EXPECT_FALSE(lease.verification_failed());
@@ -880,6 +886,155 @@ TEST_F(NativeAdmissionTest, FinalizeWaitBindRefusalKeepsUrmaRunRetryable) {
     EXPECT_EQ(simpler_finalize_run(&runner, run.storage), -4381);
     EXPECT_EQ(runner.drain_calls, 1);
     EXPECT_TRUE(receipt.queue.expired());
+    EXPECT_TRUE(receipt.owner.expired());
+    EXPECT_TRUE(run.empty());
+}
+
+TEST_F(NativeAdmissionTest, CachedWaitSkipsContextBindWithoutUrma) {
+    ReportRunner runner;
+    Attempt run(runner, 0, 35);
+    ASSERT_EQ(run.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, run.storage), 0);
+    runner.stream_error = -4381;
+    runner.chip_stopped = true;
+
+    EXPECT_EQ(simpler_wait_run(&runner, run.storage), -4381);
+    const int binds = runner.bind_calls;
+    runner.fail_bind_on_call = binds + 1;
+    runner.bind_error = 107002;
+    EXPECT_EQ(simpler_wait_run(&runner, run.storage), -4381);
+    EXPECT_EQ(runner.bind_calls, binds);
+
+    runner.fail_bind_on_call = 0;
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), -4381);
+    EXPECT_TRUE(run.empty());
+}
+
+TEST_F(NativeAdmissionTest, CachedWaitSkipsContextBindAfterUrmaReady) {
+    ReportRunner runner;
+    Attempt run(runner, 0, 36);
+    ASSERT_EQ(run.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, run.storage), 0);
+    UrmaReportFixture receipt;
+    receipt.install(run);
+    runner.stream_error = -4381;
+    runner.chip_stopped = true;
+
+    EXPECT_EQ(simpler_wait_run(&runner, run.storage), -4381);
+    EXPECT_TRUE(receipt.queue.expired());
+    const int binds = runner.bind_calls;
+    runner.fail_bind_on_call = binds + 1;
+    runner.bind_error = 107002;
+    EXPECT_EQ(simpler_wait_run(&runner, run.storage), -4381);
+    EXPECT_EQ(runner.bind_calls, binds);
+
+    runner.fail_bind_on_call = 0;
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), -4381);
+    EXPECT_TRUE(receipt.owner.expired());
+    EXPECT_TRUE(run.empty());
+}
+
+TEST_F(NativeAdmissionTest, CachedWaitSkipsContextBindAfterUrmaVerificationFailure) {
+    for (const int stream_error : {-4371, 0}) {
+        SCOPED_TRACE(stream_error);
+        EXPECT_EXIT(
+            {
+                ReportRunner runner;
+                Attempt run(runner, 0, 37);
+                if (run.prepare() != 0 || simpler_launch_run(&runner, run.storage) != 0) std::_Exit(2);
+                UrmaReportFixture receipt;
+                receipt.install(run);
+                receipt.report->state = UrmaDrainState::FAILED;
+                runner.stream_error = stream_error;
+                runner.chip_stopped = true;
+                auto &lease = static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage)->host_api.urma;
+
+                const int expected = stream_error == 0 ? SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED : stream_error;
+                EXPECT_EQ(simpler_wait_run(&runner, run.storage), expected);
+                EXPECT_TRUE(lease.verification_failed());
+                const int binds = runner.bind_calls;
+                runner.fail_bind_on_call = binds + 1;
+                runner.bind_error = 107002;
+                EXPECT_EQ(simpler_wait_run(&runner, run.storage), expected);
+                EXPECT_EQ(runner.bind_calls, binds);
+                EXPECT_FALSE(receipt.queue.expired());
+                EXPECT_FALSE(receipt.owner.expired());
+                std::_Exit(::testing::Test::HasFailure() ? 3 : 0);
+            },
+            ::testing::ExitedWithCode(0), ""
+        );
+    }
+}
+
+TEST_F(NativeAdmissionTest, FirstWaitBindRefusalRemainsRetryable) {
+    ReportRunner runner;
+    Attempt run(runner, 0, 38);
+    ASSERT_EQ(run.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, run.storage), 0);
+    UrmaReportFixture receipt;
+    receipt.install(run);
+    runner.stream_error = -4381;
+    runner.chip_stopped = true;
+    auto &lease = static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage)->host_api.urma;
+    const int binds = runner.bind_calls;
+    runner.fail_bind_on_call = binds + 1;
+    runner.bind_error = 107002;
+
+    EXPECT_EQ(simpler_wait_run(&runner, run.storage), SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
+    EXPECT_EQ(runner.bind_calls, binds + 1);
+    EXPECT_EQ(runner.drain_calls, 0);
+    EXPECT_FALSE(lease.verification_failed());
+    EXPECT_FALSE(receipt.queue.expired());
+
+    EXPECT_EQ(simpler_wait_run(&runner, run.storage), -4381);
+    EXPECT_EQ(runner.drain_calls, 1);
+    EXPECT_TRUE(receipt.queue.expired());
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), -4381);
+    EXPECT_TRUE(receipt.owner.expired());
+    EXPECT_TRUE(run.empty());
+}
+
+TEST_F(NativeAdmissionTest, RepeatWaitWithUnprovenUrmaBindsAndRecovers) {
+    ReportRunner runner;
+    Attempt run(runner, 0, 39);
+    ASSERT_EQ(run.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, run.storage), 0);
+    UrmaReportFixture receipt;
+    receipt.install(run);
+    UrmaDrainReport device_report{};
+    device_report.completed_epoch = 27;
+    device_report.state = UrmaDrainState::READY;
+    *receipt.report = UrmaDrainReport{};
+    auto &carrier = *static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage);
+    auto &lease = carrier.host_api.urma;
+    lease.report_address = reinterpret_cast<uint64_t>(&device_report);
+
+    const auto reads = control().d2h_calls;
+    runner.drain_result = DrainOutcome::device_error(-4381, false);
+    EXPECT_EQ(simpler_wait_run(&runner, run.storage), -4381);
+    EXPECT_TRUE(carrier.result_observed);
+    EXPECT_EQ(runner.drain_calls, 1);
+    EXPECT_EQ(control().d2h_calls, reads);
+    EXPECT_TRUE(lease.needs_drain());
+    EXPECT_FALSE(lease.verification_failed());
+    EXPECT_FALSE(receipt.queue.expired());
+
+    ASSERT_EQ(runner.complete_prepared_stop(*carrier.active_execution->prepared), 0);
+    const int binds = runner.bind_calls;
+    runner.fail_bind_on_call = binds + 1;
+    runner.bind_error = 107002;
+    EXPECT_EQ(simpler_wait_run(&runner, run.storage), -4381);
+    EXPECT_EQ(runner.bind_calls, binds + 1);
+    EXPECT_EQ(runner.drain_calls, 1);
+    EXPECT_EQ(control().d2h_calls, reads);
+    EXPECT_FALSE(lease.verification_failed());
+    EXPECT_FALSE(receipt.queue.expired());
+
+    EXPECT_EQ(simpler_wait_run(&runner, run.storage), -4381);
+    EXPECT_EQ(runner.drain_calls, 1);
+    EXPECT_EQ(control().d2h_calls, reads + 1u);
+    EXPECT_TRUE(receipt.queue.expired());
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), -4381);
     EXPECT_TRUE(receipt.owner.expired());
     EXPECT_TRUE(run.empty());
 }

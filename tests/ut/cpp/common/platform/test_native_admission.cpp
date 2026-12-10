@@ -3572,7 +3572,7 @@ TEST_F(NativeAdmissionTest, LostDrainAttachmentPreservesSubmittedOwnershipAndAll
             Attempt active(runner, 0, 10);
             if (active.prepare() != 0 || simpler_launch_run(&runner, active.storage) != 0) std::_Exit(1);
             control().attach_rc = -77;
-            if (simpler_wait_run(&runner, active.storage) != -77) std::_Exit(2);
+            if (simpler_wait_run(&runner, active.storage) != SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE) std::_Exit(2);
             if (!runner.accepts_new_run() || !runner.holds_epoch(10) || active.empty()) std::_Exit(3);
             if (runner.drain_calls != 0 || runner.quarantine_calls != 0 || runner.reservations() != 1) std::_Exit(4);
             control().attach_rc = 0;
@@ -3741,7 +3741,8 @@ TEST_F(NativeAdmissionTest, UndrainedFinalizationRetainsCallableCodeAndTables) {
                 if (failure < 2) control().attach_rc = -77;
                 else if (failure == 2) runner.drain_throws = true;
                 const int rc = failure < 2 ? -77 : failure == 2 ? PTO_RUNTIME_ERR_INTERNAL : -4321;
-                if (failure == 0 && simpler_wait_run(&runner, active.storage) != rc) std::_Exit(2);
+                if (failure == 0 && simpler_wait_run(&runner, active.storage) != SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE)
+                    std::_Exit(2);
                 if (simpler_finalize_run(&runner, active.storage) != rc) std::_Exit(3);
                 control().attach_rc = 0;
                 if (runner.accepts_new_run()) std::_Exit(4);
@@ -7301,6 +7302,167 @@ TEST_F(NativeAdmissionTest, CancelledPreparationKeepsCompletedArenaInitializatio
     runner.configure_arena_initialization(0, true);
     ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
     EXPECT_EQ(control().uploads.size(), uploads);
+}
+
+TEST_F(NativeAdmissionTest, PolledHostOutputFinalizeNestedBindRefusalRetainsAndDelivers) {
+    class BindFailingFencedRunner final : public FencedCompletionRunner {
+    public:
+        int bind_calls{0};
+        int fail_bind_on_call{0};
+        int bind_error{0};
+
+        int bind_current_thread(int device_id) override {
+            ++bind_calls;
+            if (fail_bind_on_call > 0 && bind_calls == fail_bind_on_call) return bind_error;
+            return FencedCompletionRunner::bind_current_thread(device_id);
+        }
+    } runner;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    runner.use_inout_argument();
+    Attempt call(runner, 0, 10);
+    ASSERT_EQ(call.prepare(), 0);
+    const auto upload = std::find_if(control().uploads.begin(), control().uploads.end(), [&](const auto &item) {
+        return item.second == call.bytes.data();
+    });
+    ASSERT_NE(upload, control().uploads.end());
+    void *const backing = upload->first;
+    ASSERT_EQ(simpler_launch_run(&runner, call.storage), 0);
+    std::memset(backing, 0x42, call.bytes.size());
+    ASSERT_EQ(simpler_poll_run(&runner, call.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+
+    runner.bind_calls = 0;
+    runner.fail_bind_on_call = 2;
+    runner.bind_error = 107002;
+    EXPECT_EQ(simpler_finalize_run(&runner, call.storage), SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
+    EXPECT_EQ(runner.bind_calls, 2);
+    EXPECT_EQ(runner.drain_calls, 0);
+    EXPECT_FALSE(call.empty());
+    EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), 0x71));
+
+    runner.fail_bind_on_call = 0;
+    EXPECT_EQ(simpler_finalize_run(&runner, call.storage), 0);
+    EXPECT_EQ(runner.drain_calls, 1);
+    EXPECT_TRUE(call.empty());
+    EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), 0x42));
+}
+
+TEST_F(NativeAdmissionTest, LaneWaitBindRefusalWithholdsHostOutputThroughWorkerClose) {
+    FencedCompletionRunner runner;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    runner.use_inout_argument();
+    Attempt call(runner, 0, 1);
+    ChipWorker worker;
+    bind_program_lane(worker, runner);
+    worker.validate_execution_context_fn_ = simpler_validate_execution_context;
+    worker.destroy_device_context_fn_ = [](void *) {};
+    worker.run_lane_ = std::make_unique<ChipRunLane>(worker);
+
+    ChipRun run = worker.submit_chip_run(1, call.args, call.config, PipelineSlotLease{0, 0, 1}, 101, 201);
+    const auto upload = std::find_if(control().uploads.begin(), control().uploads.end(), [&](const auto &item) {
+        return item.second == call.bytes.data();
+    });
+    ASSERT_NE(upload, control().uploads.end());
+    void *const backing = upload->first;
+    std::memset(backing, 0x42, call.bytes.size());
+    ASSERT_TRUE(run.done());
+
+    control().attach_rc = 107002;
+    EXPECT_THROW(run.wait_until(ChipRun::Deadline::max()), std::runtime_error);
+    control().attach_rc = 0;
+    EXPECT_TRUE(run.lane_poisoned());
+    EXPECT_EQ(program_lane_wait_results, std::vector<int>{SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE});
+    EXPECT_EQ(runner.drain_calls, 0);
+
+    EXPECT_NO_THROW(worker.finalize());
+    EXPECT_EQ(program_lane_wait_results, (std::vector<int>{SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE, 0}));
+    EXPECT_EQ(runner.drain_calls, 1);
+    EXPECT_EQ(std::count(control().downloads.begin(), control().downloads.end(), backing), 0);
+    EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), 0x71));
+    EXPECT_TRUE(worker.native_runs_.empty());
+    EXPECT_EQ(runner.reservations(), 0u);
+}
+
+TEST_F(NativeAdmissionTest, WorkerFirstWaitBindRefusalRetriesBackendAndPreservesOutcome) {
+    for (const int stream_error : {0, -4381}) {
+        SCOPED_TRACE(stream_error);
+        FencedCompletionRunner runner;
+        ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+        runner.use_inout_argument();
+        ChipWorker worker;
+        bind_program_lane(worker, runner);
+        worker.validate_execution_context_fn_ = simpler_validate_execution_context;
+        auto reset_worker = RAIIScopeGuard([&]() {
+            control().attach_rc = 0;
+            control().stream_sync_rc = 0;
+            control().observed_streams.clear();
+            worker.initialized_ = false;
+            worker.device_ctx_ = nullptr;
+        });
+
+        std::vector<uint8_t> host_bytes(16, 0x71);
+        ChipTensor tensor;
+        const uint32_t shape[] = {static_cast<uint32_t>(host_bytes.size())};
+        tensor.init_external(host_bytes.data(), host_bytes.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
+        ChipStorageTaskArgs args;
+        args.add_tensor(tensor);
+        CallConfig config{};
+        config.aicpu_thread_num = 2;
+        for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
+            config.runtime_env.ring_task_window[ring] = 4;
+            config.runtime_env.ring_heap[ring] = test_heap_capacity();
+            config.runtime_env.ring_dep_pool[ring] = 4;
+        }
+
+        const size_t upload_begin = control().uploads.size();
+        const ChipWorkerNativeRun run =
+            worker.prepare_native_run(1, &args, config, PipelineSlotLease{0, 0, 1}, 101, 201);
+        const auto upload = std::find_if(
+            control().uploads.begin() + static_cast<std::ptrdiff_t>(upload_begin), control().uploads.end(),
+            [&](const auto &item) {
+                return item.second == host_bytes.data();
+            }
+        );
+        ASSERT_NE(upload, control().uploads.end());
+        void *const device_backing = upload->first;
+        worker.launch_native_run(run);
+        std::memset(device_backing, 0x42, host_bytes.size());
+
+        control().observed_streams.clear();
+        control().attach_rc = 107002;
+        EXPECT_THROW(worker.wait_native_run(run), std::runtime_error);
+        EXPECT_EQ(runner.drain_calls, 0);
+        EXPECT_TRUE(control().observed_streams.empty());
+        ASSERT_EQ(program_lane_wait_results.size(), 1u);
+        EXPECT_EQ(program_lane_wait_results.back(), SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
+
+        control().attach_rc = 0;
+        control().stream_sync_rc = stream_error;
+        EXPECT_NO_THROW(worker.wait_native_run(run));
+        EXPECT_EQ(runner.drain_calls, 1);
+        EXPECT_FALSE(control().observed_streams.empty());
+        ASSERT_EQ(program_lane_wait_results.size(), 2u);
+        EXPECT_EQ(program_lane_wait_results.back(), stream_error);
+
+        control().stream_sync_rc = 0;
+        if (stream_error == 0) {
+            EXPECT_NO_THROW(worker.finalize_native_run(run));
+            EXPECT_EQ(host_bytes, std::vector<uint8_t>(host_bytes.size(), 0x42));
+        } else {
+            bool threw = false;
+            try {
+                worker.finalize_native_run(run);
+            } catch (const std::runtime_error &error) {
+                threw = true;
+                const std::string message = error.what();
+                EXPECT_NE(message.find("-4381"), std::string::npos);
+                EXPECT_EQ(message.find("107002"), std::string::npos);
+            }
+            EXPECT_TRUE(threw);
+            EXPECT_EQ(host_bytes, std::vector<uint8_t>(host_bytes.size(), 0x71));
+        }
+        EXPECT_TRUE(worker.native_runs_.empty());
+        EXPECT_EQ(runner.reservations(), 0u);
+    }
 }
 
 }  // namespace native_admission_test

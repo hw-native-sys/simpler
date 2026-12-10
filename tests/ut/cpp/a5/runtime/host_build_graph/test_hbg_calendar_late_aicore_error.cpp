@@ -24,12 +24,16 @@
 // first case.
 //
 // The executor's struct is defined in its own translation unit, so this test
-// compiles that unit rather than duplicating anything from it. Nothing here
-// runs `run()`, touches a register, or starts a thread: the finalizer is
-// entered directly with the state a finished run leaves behind. That the
-// production call sits inside the completion gate's finalizer — the
-// all-participant boundary — is reviewed statically and is not what these cases
-// establish.
+// compiles that unit rather than duplicating anything from it. In the finalizer
+// cases below, nothing runs `run()`, touches a register, or starts a thread:
+// the finalizer is entered directly with the state a finished run leaves
+// behind. The failed-init barrier cases below start one non-last participant
+// thread via `std::async` to gate on the initialization timeout before the last
+// participant arrives. That the production finalizer call sits inside the
+// completion gate's finalizer — the all-participant boundary — is reviewed
+// statically and is not what these cases establish.
+#include "aicpu/aicpu_device_config.h"
+#include "common/host_build_graph/hbg_urma_shutdown_fixture.h"
 #include "common/native_invocation_evidence.h"
 #include "host_build_graph/shared_memory.h"
 #include "scheduler/wire_types.h"
@@ -37,8 +41,31 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
+#include <future>
 #include <string>
+
+class AicoreLifecycleTestPeer {
+public:
+    static void seed_retired(AicoreLifecycle &lifecycle, int32_t cores) {
+        lifecycle.core_count_ = cores;
+        lifecycle.retired_core_count_.store(cores, std::memory_order_release);
+    }
+};
+
+namespace {
+std::function<uint64_t()> g_sys_cnt_hook;
+}  // namespace
+
+uint64_t get_sys_cnt_aicpu() {
+    if (g_sys_cnt_hook) return g_sys_cnt_hook();
+    static std::atomic<uint64_t> fallback_ticks{1};
+    return fallback_ticks.fetch_add(1, std::memory_order_relaxed);
+}
+void write_reg(uint64_t, RegId, uint64_t) {}
+uint64_t read_reg(uint64_t, RegId) { return 0; }
 
 namespace {
 
@@ -212,6 +239,123 @@ TEST_F(CalendarEagerSample, NextRunWithoutARequestLeavesPreviousCompletionUntouc
     EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
     EXPECT_EQ(aicpu_finish_native_invocation(1, 0), 0);
     EXPECT_EQ(run_control.calendar_sample_completed_epoch, kEpoch);
+}
+
+class FailedInitBarrier : public CalendarFinalizer {
+protected:
+    void SetUp() override {
+        set_scheduler_timeout_ms(1);
+        g_sys_cnt_hook = {};
+    }
+
+    void TearDown() override {
+        g_sys_cnt_hook = {};
+        set_scheduler_timeout_ms(0);
+    }
+
+    void run_non_last_timeout_case(bool with_urma) {
+        HbgUrmaShutdownQueueFixture urma_queue;
+
+        begin_run(2, reinterpret_cast<uint64_t>(&result_storage), kEpoch);
+        if (with_urma) {
+            urma_queue.init(kEpoch);
+            urma_queue.post();
+            runtime.publish_scheduler_bootstrap(
+                SCHEDULER_RUNTIME_MODE_CALENDAR, HbgUrmaShutdownQueueFixture::address(&urma_queue.image.control),
+                HbgUrmaShutdownQueueFixture::address(&lifecycle)
+            );
+            AicoreLifecycleTestPeer::seed_retired(executor.aicore_lifecycle_, 1);
+        }
+        executor.init_failed_.store(true, std::memory_order_release);
+
+        constexpr uint64_t kStartTicks = 1000;
+        const uint64_t timeout_ticks = PLATFORM_PROF_SYS_CNT_FREQ / 1000;
+        std::atomic<int> clock_calls{0};
+        std::promise<void> entered_wait;
+        std::shared_future<void> entered_wait_future = entered_wait.get_future().share();
+        std::promise<void> release_timeout;
+        std::shared_future<void> release_timeout_future = release_timeout.get_future().share();
+        bool timeout_released = false;
+        const auto release_waiter = [&] {
+            if (!timeout_released) {
+                timeout_released = true;
+                release_timeout.set_value();
+            }
+        };
+
+        g_sys_cnt_hook = [&]() -> uint64_t {
+            const int call = clock_calls.fetch_add(1, std::memory_order_acq_rel);
+            if (call == 0) return kStartTicks;
+            if (call == 1) {
+                entered_wait.set_value();
+                release_timeout_future.wait();
+            }
+            return kStartTicks + timeout_ticks;
+        };
+
+        auto non_last = std::async(std::launch::async, [&] {
+            return executor.finish_failed_init(&runtime, 0);
+        });
+
+        entered_wait_future.wait();
+        EXPECT_EQ(region.published, 0u);
+        EXPECT_EQ(device_run_result_terminal(region, kEpoch).state, DeviceRunTerminalState::Undecided);
+        EXPECT_TRUE(executor.init_failed_.load(std::memory_order_acquire));
+        EXPECT_EQ(executor.aicpu_thread_num_, 2);
+        EXPECT_EQ(executor.init_failure_arrived_.load(std::memory_order_acquire), 1);
+        if (with_urma) {
+            EXPECT_EQ(urma_queue.image.control.urma_drain.completed_epoch, 0u);
+            EXPECT_EQ(urma_queue.image.control.urma_drain.state, UrmaDrainState::UNPROVEN);
+            EXPECT_EQ(urma_queue.sq_tail, 0u);
+            EXPECT_EQ(urma_queue.cq_tail, 0u);
+            EXPECT_EQ(urma_queue.cq_db, 0u);
+        }
+
+        release_waiter();
+        const int32_t rc0 = non_last.get();
+        EXPECT_EQ(rc0, -SIMPLER_ERROR_INVALID_ARGS);
+        EXPECT_EQ(aicpu_finish_native_invocation(0, rc0), 0);
+
+        EXPECT_EQ(region.published, 0u);
+        EXPECT_EQ(device_run_result_terminal(region, kEpoch).state, DeviceRunTerminalState::Undecided);
+        EXPECT_TRUE(executor.init_failed_.load(std::memory_order_acquire));
+        EXPECT_EQ(executor.aicpu_thread_num_, 2);
+        EXPECT_EQ(executor.init_failure_arrived_.load(std::memory_order_acquire), 1);
+        if (with_urma) {
+            EXPECT_EQ(urma_queue.image.control.urma_drain.completed_epoch, 0u);
+            EXPECT_EQ(urma_queue.image.control.urma_drain.state, UrmaDrainState::UNPROVEN);
+            EXPECT_EQ(urma_queue.sq_tail, 0u);
+            EXPECT_EQ(urma_queue.cq_tail, 0u);
+            EXPECT_EQ(urma_queue.cq_db, 0u);
+        }
+
+        const int32_t rc1 = executor.finish_failed_init(&runtime, 0);
+        EXPECT_EQ(rc1, -SIMPLER_ERROR_INVALID_ARGS);
+        EXPECT_EQ(aicpu_finish_native_invocation(1, rc1), rc1);
+
+        EXPECT_FALSE(executor.init_failed_.load(std::memory_order_acquire));
+        EXPECT_EQ(executor.aicpu_thread_num_, 0);
+        EXPECT_EQ(executor.init_failure_arrived_.load(std::memory_order_acquire), 0);
+        const DeviceRunTerminal terminal = device_run_result_terminal(region, kEpoch);
+        EXPECT_EQ(terminal.state, DeviceRunTerminalState::Failed);
+        EXPECT_EQ(terminal.code, -SIMPLER_ERROR_INVALID_ARGS);
+        EXPECT_EQ(terminal.source, DeviceRunCodeSource::Header);
+        if (with_urma) {
+            EXPECT_EQ(urma_queue.image.control.urma_drain.state, UrmaDrainState::READY);
+            EXPECT_EQ(urma_queue.image.control.urma_drain.completed_epoch, kEpoch);
+            EXPECT_EQ(urma_queue.sq_tail, 1u);
+            EXPECT_EQ(urma_queue.cq_tail, 1u);
+            EXPECT_EQ(urma_queue.cq_db, 1u);
+        }
+    }
+};
+
+TEST_F(FailedInitBarrier, NonLastParticipantExitsBoundedlyWithoutUrmaBeforeLastArrival) {
+    run_non_last_timeout_case(false);
+}
+
+TEST_F(FailedInitBarrier, NonLastParticipantExitsBoundedlyWithUrmaBeforeLastArrival) {
+    run_non_last_timeout_case(true);
 }
 
 }  // namespace

@@ -1140,8 +1140,11 @@ int simpler_prepare_run_with_calendar_selection(
 );
 
 /** Prepare a Kernel run for caller-owned submission. Reject writable HOST controls
- * before orchestration. The caller keeps the original handle, stream and device
- * tensors through the final execution and retries finalization on cleanup failure. */
+ * before orchestration; on A5 onboard host_build_graph, return
+ * PTO_RUNTIME_ERR_UNSUPPORTED before acquiring any queue claim when scalar arguments
+ * match an URMA context published by this worker. The caller keeps the original handle,
+ * stream and device tensors through the final execution and retries finalization on
+ * cleanup failure. */
 int simpler_prepare_caller_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
     const NativeRunDescriptor *descriptor
@@ -1168,9 +1171,12 @@ int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 
 /**
  * Check the execution environment before per-call preparation. Program mode
- * also rejects capture. Kernel mode leaves stream submission to RTS.
- * No run is admitted or published. A successful check does not reserve the stream;
- * the caller serializes capture changes and keeps it live through finalization.
+ * queries RTS capture status and rejects capture. The generic Kernel pre-check
+ * skips the RTS capture query and leaves stream submission to RTS (runs bound
+ * to an A5 HBG URMA domain enforce capture rejection in
+ * simpler_launch_run_on_stream). No run is admitted or published. A successful
+ * check does not reserve the stream; the caller serializes capture changes and
+ * keeps it live through finalization.
  */
 int simpler_validate_caller_stream(DeviceContextHandle ctx, void *caller_stream);
 
@@ -1183,10 +1189,13 @@ int simpler_validate_execution_context(DeviceContextHandle ctx);
 
 /**
  * Submit a prepared native run between the caller stream's preceding and
- * following work. Kernel submission does not query RTS capture status.
- * The caller keeps its stream, original run and external tensors alive through
- * finalization, including all uses by a model recorded on the stream. A non-null predecessor
- * follows the joined-launch contract.
+ * following work. Kernel submission skips the RTS capture query unless the
+ * prepared eager run is bound to an A5 HBG URMA domain; when bound to an URMA
+ * domain, it queries RTS capture status, returns PTO_RUNTIME_ERR_UNSUPPORTED
+ * for any status other than NONE, and propagates the SDK status code if the
+ * query fails. The caller keeps its stream, original run and external tensors
+ * alive through finalization, including all uses by a model recorded on the
+ * stream. A non-null predecessor follows the joined-launch contract.
  *
  * Host recording support does not qualify the runtime's device replay reset
  * protocol; repeated hardware replay still requires that implementation.
@@ -1288,6 +1297,8 @@ int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runt
  * operation failed before observation; retain the run for retry. Every other
  * return records the observer result, not proof of physical completion; use
  * poll or wait_run_completion to establish that separate fact.
+ * On A5 onboard HBG, a failed bind while retrying URMA drain verification
+ * preserves an observed execution error and leaves the queue claim held.
  * The reserved incomplete code is never a terminal run result. Host consumers
  * and runtime modules must be rebuilt together for this contract.
  */

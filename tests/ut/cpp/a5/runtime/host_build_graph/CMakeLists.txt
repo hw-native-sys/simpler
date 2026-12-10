@@ -80,7 +80,7 @@ a5_hbg_case(test_hbg_submit_poison.cpp ORCH)
 a5_hbg_case(test_hbg_report_epoch.cpp
     SOURCES ${HBG_COMMON_SHARED_DIR}/runtime.cpp)
 
-a5_hbg_case(test_hbg_calendar_late_aicore_error.cpp
+a5_hbg_case(test_hbg_calendar_late_aicore_error.cpp TIMEOUT 20
     INCLUDES ${A5_HBG_DIR}/aicpu
     SOURCES
         ${A5_HBG_DIR}/aicpu/steps.cpp
@@ -88,6 +88,9 @@ a5_hbg_case(test_hbg_calendar_late_aicore_error.cpp
         ${A5_HBG_DIR}/aicpu/args_dump_service.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/args_dump_aicpu.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/aicpu_device_config.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/chip_swimlane_collector_aicpu.cpp
+        ${SIMPLER_SRC}/a5/platform/shared/aicpu/pmu_collector_aicpu.cpp
+        ${SIMPLER_SRC}/a5/platform/shared/aicpu/l0_collector_aicpu.cpp
         ${HBG_COMMON_SHARED_DIR}/runtime.cpp
         ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp
     COMPILE_OPTIONS -ffunction-sections -fdata-sections
