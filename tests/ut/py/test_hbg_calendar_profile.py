@@ -30,7 +30,7 @@ def test_nested_kernel_in_step_exports_without_double_counting(tmp_path, level, 
     phases = [
         ("scalar_window", 10, 100, 0),
         ("scalar_percounter_step", 20, 80, 1),
-        ("scalar_percounter_calendar_execute_range", 30, 70, 2),
+        ("scalar_percounter_calendar_execute_lane", 30, 70, 2),
     ]
     if memory_event:
         phases.append((f"scalar_{memory_event}", 32, 35, 3))
@@ -45,7 +45,7 @@ def test_nested_kernel_in_step_exports_without_double_counting(tmp_path, level, 
     profile = data["scalar_profiles"][0]
     assert profile["complete"]
     assert profile["kernel_cycles"] == 20
-    assert profile["exclusive_cycles"]["scalar_percounter_calendar_execute_range"] == (17 if memory_event else 20)
+    assert profile["exclusive_cycles"]["scalar_percounter_calendar_execute_lane"] == (17 if memory_event else 20)
     assert profile["exclusive_cycles"]["scalar_percounter_step"] == 20
     assert sum(profile["exclusive_cycles"].values()) == 90
     trace = tmp_path / "trace.json"
@@ -67,7 +67,7 @@ def test_nested_kernel_in_step_exports_without_double_counting(tmp_path, level, 
         "per_call" if level == 4 else "disabled"
     )
     names = {e["name"] for e in output["traceEvents"] if e["ph"] == "X" and e["pid"] == 2}
-    assert {"step", "percounter_calendar_execute_range"} <= names
+    assert {"step", "percounter_calendar_execute_lane"} <= names
     if memory_event:
         assert memory_event in names
     assert not any(name.startswith("scheduler_") for name in names)
@@ -91,7 +91,7 @@ def test_calendar_scheduler_tracks_preserve_role_and_defer_actor(tmp_path, level
         "unmatched_deferred_updates": 0,
         "folded_task_ids": [],
         "inline_completed_task_ids": [],
-        "range_records": [
+        "boundary_records": [
             {
                 "kind": kind,
                 "cycles": cycles,
@@ -99,15 +99,9 @@ def test_calendar_scheduler_tracks_preserve_role_and_defer_actor(tmp_path, level
                 "worker_id": 0,
                 "cluster_index": 0,
                 "cluster_lane": 0,
-                "range_index": 2,
-                "graph_shell_id": 5,
-                **extra,
+                "boundary": 2,
             }
-            for kind, cycles, extra in [
-                ("range_enter_begin", 6, {}),
-                ("graph_ready_observed", 13, {"watermark": 16}),
-                ("range_entered", 15, {}),
-            ]
+            for kind, cycles in [("sync_all_issued", 21), ("sync_all_received", 25)]
         ],
         "records": [
             {
@@ -149,9 +143,10 @@ def test_calendar_scheduler_tracks_preserve_role_and_defer_actor(tmp_path, level
         },
         {
             "aicpu_thread_id": 1,
-            "graph_shell_id": 5,
-            "graph_watermark_published_cycles": 12,
-            "watermark": 16,
+            "graph_prepare_start_cycles": 9,
+            "graph_prepare_end_cycles": 20,
+            "graph_tasks_prepared": 16,
+            "calendar_bytes_written": 512,
         },
     ]
     path = tmp_path / "raw.json"
@@ -182,14 +177,12 @@ def test_calendar_scheduler_tracks_preserve_role_and_defer_actor(tmp_path, level
     done = next(e for e in scheduler if e["ph"] == "i" and e["args"]["kind"] == "deferred_completion_issue")
     assert register["tid"] != done["tid"]
     assert done["args"]["source_worker_id"] == register["args"]["worker_id"]
-    assert any(e.get("pid") == 6 and e["ph"] == "X" and e["args"]["graph_shell_id"] == 5 for e in events)
-    assert any(e.get("pid") == 6 and e["name"] == "Graph watermark published" for e in events)
-    published = next(e for e in events if e.get("pid") == 6 and e["name"] == "Graph watermark published")
-    observed = next(
-        e for e in scheduler if e.get("cat") == "calendar_range" and e["args"]["kind"] == "graph_ready_observed"
-    )
-    assert observed["ts"] > published["ts"]
-    assert observed["args"]["watermark"] == 16
+    assert any(e.get("pid") == 6 and e["ph"] == "X" and e["args"].get("graph_shell_id") == 5 for e in events)
+    prepared = next(e for e in events if e.get("pid") == 6 and e["name"] == "Prepare Calendar")
+    sync = next(e for e in scheduler if e.get("cat") == "calendar_boundary" and e["ph"] == "X")
+    assert prepared["args"]["graph_tasks_prepared"] == 16
+    assert sync["ts"] >= prepared["ts"] + prepared["dur"]
+    assert sync["args"]["boundary"] == 2
 
 
 def test_same_runtime_calendar_tag_controls_current_aicore_wire(tmp_path):
@@ -313,7 +306,7 @@ def test_l2_function_span_crosses_remote_return_without_splitting_or_double_coun
             kernel_start_cycles=4,
             finish_cycles=10,
             row_begin_cycles=1,
-            range_index=9,
+            row_index=9,
             kernel_completion_cycles=12,
         ),
         event("kernel_end", 2, 1, 17, dispatch_cycles=3, kernel_start_cycles=13, finish_cycles=17),
@@ -331,12 +324,12 @@ def test_l2_function_span_crosses_remote_return_without_splitting_or_double_coun
             kernel_start_cycles=30,
             finish_cycles=34,
             row_begin_cycles=24,
-            range_index=9,
+            row_index=9,
         ),
     ]
     raw = dict(
         records=samples,
-        range_records=[],
+        boundary_records=[],
         dropped=0,
         unmatched_deferred_updates=0,
         folded_task_ids=[],
@@ -408,7 +401,7 @@ def test_l2_function_span_crosses_remote_return_without_splitting_or_double_coun
 )
 def test_consumer_wait_observation_partitions_handoff(source, details, label):
     coordinates = dict(
-        run_epoch=1, block_index=0, block_count=1, worker_id=1, cluster_index=0, cluster_lane=1, range_index=0
+        run_epoch=1, block_index=0, block_count=1, worker_id=1, cluster_index=0, cluster_lane=1, row_index=0
     )
     previous = dict(
         coordinates,
@@ -435,7 +428,7 @@ def test_consumer_wait_observation_partitions_handoff(source, details, label):
     )
     raw = dict(
         records=[previous, current],
-        range_records=[],
+        boundary_records=[],
         dropped=0,
         unmatched_deferred_updates=0,
         folded_task_ids=[],
@@ -478,7 +471,7 @@ def test_control_wait_uses_its_own_observation_without_a_kernel_dispatch():
     )
     raw = dict(
         records=[control],
-        range_records=[],
+        boundary_records=[],
         dropped=0,
         unmatched_deferred_updates=0,
         folded_task_ids=[],
@@ -575,13 +568,14 @@ def test_invocations_with_reused_shells_in_different_epochs():
     assert "graph_instance" not in unknown
 
 
-def test_l2_range_exit_wait_reports_one_call_with_its_completion_targets():
+@pytest.mark.parametrize("boundary", [0, 2])
+def test_l2_calendar_exit_wait_reports_one_call_with_its_completion_targets(boundary):
     lane = dict(run_epoch=2, worker_id=0, cluster_index=0, cluster_lane=0)
     targets = [{"task_id": 6, "target": 32}, {"task_id": 15, "target": 96}]
-    exit_wait = dict(lane, kind="range_exit_wait", range_index=1, cycles=12, end_cycles=18, wait_targets=targets)
+    exit_wait = dict(lane, kind="calendar_exit_wait", cycles=12, end_cycles=18, boundary=boundary, wait_targets=targets)
     capture = dict(
         records=[],
-        range_records=[exit_wait],
+        boundary_records=[exit_wait],
         dropped=0,
         unmatched_deferred_updates=0,
         folded_task_ids=[],
@@ -590,8 +584,9 @@ def test_l2_range_exit_wait_reports_one_call_with_its_completion_targets():
     decoded = scheduler_view.decode_capture(scheduler_view.parse_capture(capture), float)
     spans = [e for e in scheduler_view.trace_events(decoded, 3, str) if e["cat"] != "__metadata"]
     (wait,) = spans
-    assert (wait["ph"], wait["ts"], wait["dur"], wait["name"]) == ("X", 12, 6, "percounter_calendar_wait_range · exit")
-    assert wait["args"]["function"] == "percounter_calendar_wait_range"
+    assert (wait["ph"], wait["ts"], wait["dur"], wait["name"]) == ("X", 12, 6, "percounter_calendar_wait_exit")
+    assert wait["args"]["function"] == "percounter_calendar_wait_exit"
+    assert wait["args"]["boundary"] == boundary
     assert wait["args"]["wait_targets"] == targets
     # A measured exit call belongs to the previous range, inside the same worker handoff.
     previous = dict(
@@ -600,15 +595,14 @@ def test_l2_range_exit_wait_reports_one_call_with_its_completion_targets():
         task_id=15,
         block_index=0,
         block_count=1,
-        range_index=1,
+        row_index=1,
         dispatch_us=2,
         kernel_start_us=3,
         time_us=10,
     )
-    current = dict(previous, task_id=16, range_index=2, row_begin_us=22, dispatch_us=22, kernel_start_us=22, time_us=25)
-    entry = dict(lane, kind="range_enter_begin", range_index=2, time_us=20)
+    current = dict(previous, task_id=16, row_index=2, row_begin_us=22, dispatch_us=22, kernel_start_us=22, time_us=25)
     handoffs = scheduler_view.handoff_events(
-        {**decoded, "records": [previous, current], "range_records": [*decoded["range_records"], entry]},
+        {**decoded, "records": [previous, current], "boundary_records": decoded["boundary_records"]},
         {},
         {},
         {},
@@ -617,12 +611,10 @@ def test_l2_range_exit_wait_reports_one_call_with_its_completion_targets():
         str,
     )
     (handoff,) = handoffs
-    assert handoff["args"]["function_inclusive_us"] == {"percounter_calendar_wait_range": 6}
-    assert handoff["args"]["unbracketed_code_regions_us"] == {
-        "percounter_calendar_execute_range · previous range tail": 2,
-        "previous range tail to next range entry": entry["time_us"] - (wait["ts"] + wait["dur"]),
-        "percounter_calendar_execute_range · next row setup": 2,
-    }
+    assert handoff["args"]["function_inclusive_us"] == {"percounter_calendar_wait_exit": 6}
+    assert handoff["args"]["unbracketed_code_regions_us"] == {"advance to next row": 6}
     assert handoff["args"]["outside_measured_slices_us"] == 6
     with pytest.raises(ValueError, match="exit wait"):
-        scheduler_view.parse_capture({**capture, "range_records": [{**exit_wait, "end_cycles": 11}]})
+        scheduler_view.parse_capture({**capture, "boundary_records": [{**exit_wait, "end_cycles": 11}]})
+    with pytest.raises(ValueError, match="boundary index"):
+        scheduler_view.parse_capture({**capture, "boundary_records": [{**exit_wait, "boundary": -1}]})

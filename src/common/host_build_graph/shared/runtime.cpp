@@ -46,6 +46,9 @@ Runtime::Runtime() {
     dev.graph_section_bytes = 0;
     dev.graph_section_offset = 0;
     dev.image_section = {};
+    dev.calendar_start_gate_local = 0;
+    dev.calendar_start_gate_config = 0;
+    dev.calendar_start_gate_epoch = 0;
     dev.graph_section_source = static_cast<uint32_t>(GraphSectionSource::None);
     dev.sm_image_bytes = 0;
     dev.gm_sm_ptr_ = nullptr;

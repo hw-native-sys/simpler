@@ -34,6 +34,7 @@
  *     outlives the run and is freed once at Worker finalization.
  */
 
+#include "common/calendar_start_gate.h"
 #include "host/scheduler_notification_address.h"
 #include "host/scheduler_notifications.h"
 
@@ -172,6 +173,20 @@ prepared_run_config_compatible_impl(const HostApi *api, const uint64_t *, const 
 
 extern "C" int set_run_ccu_workspace_impl(Runtime *runtime, uint64_t address) {
     runtime->dev.ccu_workspace_addr = address;
+    return 0;
+}
+
+extern "C" int runtime_calendar_phase_selection_supported_impl() { return 1; }
+
+extern "C" int
+set_run_calendar_start_gate_impl(Runtime *runtime, uint64_t local_address, uint64_t config_address, uint64_t epoch) {
+    if (local_address == 0 || local_address % CALENDAR_START_GATE_ALIGNMENT != 0 ||
+        local_address > UINT64_MAX - CALENDAR_START_GATE_CONFIG_OFFSET ||
+        config_address != local_address + CALENDAR_START_GATE_CONFIG_OFFSET || epoch == 0)
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    runtime->dev.calendar_start_gate_local = local_address;
+    runtime->dev.calendar_start_gate_config = config_address;
+    runtime->dev.calendar_start_gate_epoch = epoch;
     return 0;
 }
 
@@ -1199,6 +1214,7 @@ int32_t run_host_orchestration(
     plan.heap_bytes = heap_bytes;
     plan.image_bytes = image_bytes;
     plan.total_tasks = total_tasks;
+    plan.phase_anchors = std::move(orchestrator.phase_anchors);
     plan.bind_usage = bind_usage;
     LOG_TIMING(
         "host-orch: heap_plan tasks=%d buffers=%u reused=%u raw=%" PRIu64 " planned=%" PRIu64 " plan_us=%" PRIu64

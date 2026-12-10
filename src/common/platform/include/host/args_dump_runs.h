@@ -254,7 +254,7 @@ classify(const CutProofs &cut, const RecordProofs &rec, const HostLoss &loss, ui
 class ErrorSummary {
 public:
     void record(uint64_t epoch, Verdict v, const char *detail) {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         counts_[static_cast<size_t>(v)]++;
         if (verdict_publishes(v) && epoch > highest_published_) highest_published_ = epoch;
         if (verdict_succeeds(v)) return;
@@ -262,7 +262,7 @@ public:
     }
 
     void record_fatal(const char *detail) {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         fatal_++;
         if (fatal_msg_[0] == '\0' && detail != nullptr) {
             std::snprintf(fatal_msg_, sizeof(fatal_msg_), "%s", detail);
@@ -272,7 +272,7 @@ public:
 
     /** A buffer arrived for an epoch that is sealed or was never admitted. */
     void record_unknown_epoch(uint64_t buffer_epoch, uint64_t records) {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         unknown_epoch_buffers_++;
         unknown_epoch_records_ += records;
         error_recorded_ = true;
@@ -280,12 +280,12 @@ public:
     }
 
     bool has_error() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         return error_recorded_;
     }
 
     uint64_t published_count() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         return counts_[static_cast<size_t>(Verdict::Published)] +
                counts_[static_cast<size_t>(Verdict::PublishedEmpty)] +
                counts_[static_cast<size_t>(Verdict::PublishedShort)] +
@@ -295,7 +295,7 @@ public:
 
     /** One bounded line for a flush or close failure. Never empty on error. */
     std::string report() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         char buf[kErrorMsgBytes * 3];
         int n = std::snprintf(
             buf, sizeof(buf),
@@ -351,7 +351,7 @@ public:
         uint64_t unknown_epoch_buffers{0};
     };
     Counts counts() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         Counts c;
         c.published = count_of(Verdict::Published);
         c.recorded_aggregate = count_of(Verdict::RecordedAggregate);

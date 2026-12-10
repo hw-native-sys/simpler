@@ -55,22 +55,25 @@ TEST(IncoreDispatch, InitializesEachCallableForItsPhysicalCore) {
             CalendarExecutionExtra extra;
         } program{};
         program.row.block_count = 1;
+        program.row.dispatch_and_barriers = offsetof(Program, dispatch);
         program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(observe_and_dirty);
         program.dispatch.args_address = reinterpret_cast<uint64_t>(&payload);
-        program.dispatch.extra_offset = offsetof(Program, extra) - offsetof(Program, dispatch);
-        CalendarRange range{};
-        range.rows_offset = offsetof(Program, row);
-        range.binding_offset = offsetof(Program, dispatch);
-        range.row_count = 1;
-        range.flags = CALENDAR_RANGE_PLAIN_CALLS;
-        constexpr auto execute = percounter_calendar_execute_range<false, false, true>;
+        program.dispatch.extra_offset = offsetof(Program, extra);
+        CalendarLane calendar{};
+        calendar.rows_offset = offsetof(Program, row);
+        calendar.row_count = 1;
+        calendar.business_end = 1;
+        calendar.flags = CALENDAR_LANE_PLAIN_CALLS;
 #else
         payload.function_bin_addr = reinterpret_cast<uint64_t>(observe_and_dirty);
 #endif
         for (int dispatch = 0; dispatch < 2; ++dispatch) {
             payload.args[0] = -1;
 #ifdef TEST_CALENDAR_DISPATCH
-            ASSERT_TRUE(execute(cfg, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0));
+            CalendarSyncState boundaries{};
+            ASSERT_TRUE((percounter_calendar_execute_lane<false, false, true>(
+                cfg, reinterpret_cast<const uint8_t *>(&program), sizeof(program), calendar, boundaries
+            )));
 #else
             execute_task(&payload, lane == 0 ? CoreType::AIC : CoreType::AIV);
 #endif

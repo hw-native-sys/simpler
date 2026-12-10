@@ -195,7 +195,7 @@ inline Verdict classify(const CutProofs &cut, const RecordProofs &rec, uint64_t 
 class ErrorSummary {
 public:
     void record(uint64_t epoch, Verdict v, const char *detail) {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         counts_[static_cast<size_t>(v)]++;
         if (verdict_succeeds(v)) {
             if (epoch > highest_published_) highest_published_ = epoch;
@@ -212,7 +212,7 @@ public:
      * what makes it visible, not the epoch.
      */
     void record_fatal(const char *detail) {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         fatal_++;
         if (fatal_msg_[0] == '\0' && detail != nullptr) {
             std::snprintf(fatal_msg_, sizeof(fatal_msg_), "%s", detail);
@@ -235,7 +235,7 @@ public:
      * report one advance once.
      */
     void observe_transport(uint64_t seen) {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         if (seen <= transport_mark_) return;
         const uint64_t advance = seen - transport_mark_;
         transport_mark_ = seen;
@@ -258,7 +258,7 @@ public:
      * exactly what the caller observes first.
      */
     void rebaseline_transport(uint64_t seen) {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         transport_mark_ = seen;
     }
 
@@ -271,7 +271,7 @@ public:
      * counter.
      */
     void record_unknown_epoch(uint64_t buffer_epoch, uint64_t records) {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         unknown_epoch_buffers_++;
         unknown_epoch_records_ += records;
         char detail[kErrorMsgBytes];
@@ -283,18 +283,18 @@ public:
     }
 
     bool has_error() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         return error_recorded_;
     }
 
     uint64_t fatal_count() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         return fatal_;
     }
 
     /** One bounded line for a flush or close failure. Never empty on error. */
     std::string report() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         char buf[kErrorMsgBytes * 3];
         int n = std::snprintf(
             buf, sizeof(buf),
@@ -357,7 +357,7 @@ public:
         bool has_error{false};
     };
     Counts counts() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         Counts c;
         c.published = counts_[static_cast<size_t>(Verdict::Published)];
         c.published_empty = counts_[static_cast<size_t>(Verdict::PublishedEmpty)];
@@ -760,7 +760,7 @@ public:
 
         size_t slot = 0;
         {
-            std::lock_guard<std::mutex> lk(mu_);
+            std::scoped_lock lk(mu_);
             bool found = false;
             for (size_t i = 0; i < epochs_.size(); i++) {
                 if (epochs_[i].state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Free)) {
@@ -842,13 +842,13 @@ public:
     }
 
     bool recorded_window_open(uint64_t epoch) const {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock lock(mu_);
         const int slot = find_slot(epoch);
         return slot >= 0 && epochs_[static_cast<size_t>(slot)].recorded_window;
     }
 
     bool recorded_windows_open() const {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock lock(mu_);
         for (const auto &epoch : epochs_)
             if (epoch.recorded_window &&
                 epoch.state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Free))
@@ -857,7 +857,7 @@ public:
     }
 
     void note_recorded_protection(uint64_t epoch, const char *state) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock lock(mu_);
         const int found = find_slot(epoch);
         if (found >= 0 && epochs_[static_cast<size_t>(found)].recorded_window)
             epochs_[static_cast<size_t>(found)].protection_state = state;
@@ -875,7 +875,7 @@ public:
     std::optional<std::string> available_destination(const std::string &path) const {
         const auto destination = publication_destination(path);
         if (!destination) return std::nullopt;
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock lock(mu_);
         for (const auto &epoch : epochs_)
             if (epoch.state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Free) &&
                 epoch.csv_path == *destination)
@@ -912,7 +912,7 @@ public:
      */
     int run_terminal_bank_index(uint64_t run_epoch) const {
         if (run_epoch == 0) return -1;
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         for (const Epoch<Frozen> &epoch : epochs_) {
             if (epoch.state.load(std::memory_order_acquire) == static_cast<int>(EpochState::Free)) continue;
             if (epoch.epoch.load(std::memory_order_acquire) != run_epoch) continue;
@@ -940,7 +940,7 @@ public:
         if (run_epoch == 0) return;
         bool discarded = false;
         {
-            std::lock_guard<std::mutex> lk(mu_);
+            std::scoped_lock lk(mu_);
             for (Epoch<Frozen> &epoch : epochs_) {
                 if (epoch.state.load(std::memory_order_acquire) == static_cast<int>(EpochState::Free)) continue;
                 if (epoch.epoch.load(std::memory_order_acquire) != run_epoch) continue;
@@ -966,7 +966,7 @@ public:
 
     /** Whether no admitted epoch is still unpublished. */
     bool retained_runs_idle() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         for (const Epoch<Frozen> &epoch : epochs_) {
             if (epoch.state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Free)) return false;
         }
@@ -986,7 +986,7 @@ public:
         if (!retains_runs()) return false;
         if (!ready_.load(std::memory_order_acquire)) return false;
         if (fatal_.load(std::memory_order_acquire)) return false;
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         for (const Epoch<Frozen> &epoch : epochs_) {
             if (epoch.state.load(std::memory_order_acquire) == static_cast<int>(EpochState::Free)) return true;
         }
@@ -1032,7 +1032,7 @@ public:
         }
 
         {
-            std::lock_guard<std::mutex> lk(mu_);
+            std::scoped_lock lk(mu_);
             epoch.target_installed = true;
             epoch.closed_at = std::chrono::steady_clock::now();
             const uint64_t watermark = close_watermark_.load(std::memory_order_acquire);
@@ -1050,7 +1050,7 @@ public:
         if (!ready_.load(std::memory_order_acquire)) return true;
         size_t slot = 0;
         {
-            std::lock_guard<std::mutex> lk(mu_);
+            std::scoped_lock lk(mu_);
             const int found = find_slot(run_epoch);
             // No slot under this identity: nothing of this run's to withdraw,
             // and nothing of anyone else's that this may touch.
@@ -1093,7 +1093,7 @@ public:
             // Nothing was launched against this bank, so no core can be writing
             // it: this return needs no proof about the device, and without it
             // the slot release would park a bank that is plainly free.
-            std::lock_guard<std::mutex> lk(mu_);
+            std::scoped_lock lk(mu_);
             epoch.terminal_bank.release();
         }
         release_slot(slot);
@@ -1169,7 +1169,7 @@ public:
         if (collector_shard < 0 || static_cast<size_t>(collector_shard) >= views_.size()) return;
         ShardEpochView view;
         {
-            std::lock_guard<std::mutex> lk(mu_);
+            std::scoped_lock lk(mu_);
             for (size_t slot = 0; slot < epochs_.size(); slot++) {
                 if (epochs_[slot].state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Admitting)) {
                     continue;
@@ -1193,7 +1193,7 @@ public:
     void note_transport_progress() {
         if (!ready_.load(std::memory_order_acquire)) return;
         {
-            std::lock_guard<std::mutex> lk(mu_);
+            std::scoped_lock lk(mu_);
             progress_++;
         }
         cv_.notify_all();
@@ -1246,7 +1246,7 @@ public:
         }
         if (fatal_.load(std::memory_order_acquire)) {
             if (error != nullptr) {
-                std::lock_guard<std::mutex> lk(mu_);
+                std::scoped_lock lk(mu_);
                 *error = "PMU collector is fatal: " + fatal_reason_ + "; " + errors_.report();
             }
             return false;
@@ -1264,7 +1264,7 @@ public:
     void finish() {
         if (!ready_.load(std::memory_order_acquire)) return;
         {
-            std::lock_guard<std::mutex> lk(mu_);
+            std::scoped_lock lk(mu_);
             close_watermark_.store(UINT64_MAX, std::memory_order_release);
             progress_++;
         }
@@ -1280,7 +1280,7 @@ public:
     void stop_writer() {
         if (!writer_.joinable()) return;
         {
-            std::lock_guard<std::mutex> lk(mu_);
+            std::scoped_lock lk(mu_);
             // A held writer must not be joined while it is holding: releasing
             // here is what keeps a test that unwound mid-case from hanging
             // teardown.
@@ -1398,7 +1398,7 @@ public:
      */
     void hold_writer_for_test(bool held) {
         {
-            std::lock_guard<std::mutex> lk(mu_);
+            std::scoped_lock lk(mu_);
             writer_held_.store(held, std::memory_order_release);
             progress_++;
         }
@@ -1456,7 +1456,7 @@ private:
             // The one return that needs no proof about the device: this run was
             // refused before it was launched, so no core was ever handed this
             // bank and none can be writing it.
-            std::lock_guard<std::mutex> lk(mu_);
+            std::scoped_lock lk(mu_);
             epoch.terminal_bank.release();
         }
         release_slot(slot);
@@ -1520,7 +1520,7 @@ private:
         while (writer_running_.load(std::memory_order_acquire)) {
             uint64_t seen = 0;
             {
-                std::lock_guard<std::mutex> lk(mu_);
+                std::scoped_lock lk(mu_);
                 seen = progress_;
             }
             try {
@@ -1567,7 +1567,7 @@ private:
             if (epoch.state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Admitting)) continue;
             bool closed = false;
             {
-                std::lock_guard<std::mutex> lk(mu_);
+                std::scoped_lock lk(mu_);
                 closed = epoch.target_installed;
             }
             if (!closed) continue;
@@ -1767,7 +1767,7 @@ private:
     void release_slot(size_t slot) {
         Epoch<Frozen> &epoch = epochs_[slot];
         {
-            std::lock_guard<std::mutex> lk(mu_);
+            std::scoped_lock lk(mu_);
             epoch.recorded_window = false;
             epoch.csv_path.clear();
             epoch.csv_header.clear();
@@ -1836,7 +1836,7 @@ private:
     void set_fatal(const char *reason) {
         bool first = false;
         {
-            std::lock_guard<std::mutex> lk(mu_);
+            std::scoped_lock lk(mu_);
             if (!fatal_.load(std::memory_order_acquire)) {
                 fatal_.store(true, std::memory_order_release);
                 try {

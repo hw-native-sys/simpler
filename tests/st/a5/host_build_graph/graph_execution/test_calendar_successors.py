@@ -42,8 +42,8 @@ class TestCalendarSuccessors(SceneTestCase):
     }
     CASES = [
         {"name": "ordinary_sync_successor", "platforms": ["a5sim", "a5"], "params": {"rows": 3, "graph": False}},
-        # The 16-row Graph slice boundary falls between two different kernels.
-        {"name": "graph_two_slices", "platforms": ["a5sim", "a5"], "params": {"rows": 18, "graph": True}},
+        # Consecutive Graph rows reuse the same successor path even on longer lanes.
+        {"name": "graph_long_calendar", "platforms": ["a5sim", "a5"], "params": {"rows": 18, "graph": True}},
     ]
 
     def generate_args(self, params):

@@ -31,7 +31,9 @@ struct ProfileOwner {
     std::vector<int64_t> folded_task_indices;
     std::vector<int64_t> inline_completed_task_indices;
     std::string graph_instances;
-    std::map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> range_exit_targets;
+    std::string task_id_ranges;
+    // Worker, followed by the boundary ordinal (zero for final lane exit).
+    std::map<std::pair<uint32_t, uint32_t>, std::vector<std::pair<uint32_t, uint32_t>>> exit_targets;
 };
 std::mutex owners_mutex;
 std::unordered_map<Runtime *, ProfileOwner> owners;
@@ -93,14 +95,12 @@ const char *task_event_name(PercounterTaskEventKind kind) {
         return "handoff_spill_row";
     case PercounterTaskEventKind::SkippedRowWait:
         break;  // Folded into its skipped row on export.
-    case PercounterTaskEventKind::RangeEnterBegin:
-        return "range_enter_begin";
-    case PercounterTaskEventKind::GraphReadyObserved:
-        return "graph_ready_observed";
-    case PercounterTaskEventKind::RangeEntered:
-        return "range_entered";
-    case PercounterTaskEventKind::RangeExitWait:
-        return "range_exit_wait";
+    case PercounterTaskEventKind::SyncAllIssued:
+        return "sync_all_issued";
+    case PercounterTaskEventKind::SyncAllReceived:
+        return "sync_all_received";
+    case PercounterTaskEventKind::CalendarExitWait:
+        return "calendar_exit_wait";
     }
     throw std::runtime_error("invalid percounter task event kind");
 }
@@ -216,11 +216,11 @@ bool export_timing(const ProfileOwner &owner) {
                                  source == PercounterWaitSource::AdvanceCalendarBarrier;
             if (l2->l2_row_begin == 0 || l2->l2_row_begin > timing->dispatch)
                 throw std::runtime_error("invalid L2 calendar row start");
-            task_events << ",\"range_index\":" << timing->l2_range_index
-                        << ",\"row_begin_cycles\":" << l2->l2_row_begin;
+            task_events << ",\"row_index\":" << timing->l2_row_index << ",\"row_begin_cycles\":" << l2->l2_row_begin;
             if ((l2->completion_event & 2U) != 0)
                 task_events << ",\"kernel_completion_cycles\":" << (l2->completion_event >> 2);
-            append_wait_observation(task_events, l2->wait, barrier ? timing->start : timing->dispatch);
+            if (l2->wait.detail != 0)
+                append_wait_observation(task_events, l2->wait, barrier ? timing->start : timing->dispatch);
         }
         if (skipped_wait != nullptr) append_wait_observation(task_events, *skipped_wait, event.cycles);
         if (event.kind >= PercounterTaskEventKind::HandoffLoadBinding &&
@@ -257,8 +257,8 @@ bool export_timing(const ProfileOwner &owner) {
                 kernels << ',';
             }
             first_task = false;
-            kernels << '[' << worker << ',' << TaskId::to_uint64(task.task_token) << ',' << registration << ','
-                    << task.start << ',' << task.kernel_end << ",0," << epoch << ','
+            kernels << '[' << worker << ',' << TaskId::to_uint64(task_token(percounter_order_task_id(task.entry)))
+                    << ',' << registration << ',' << task.start << ',' << task.kernel_end << ",0," << epoch << ','
                     << percounter_order_block_idx(task.entry) << ',' << percounter_order_block_num(task.entry) << ']';
             tasks << '[' << worker << ',' << registration << ',' << task.dispatch << ',' << finish << ',' << epoch
                   << ']';
@@ -302,32 +302,31 @@ bool export_timing(const ProfileOwner &owner) {
                 (event.kind != PercounterTaskEventKind::CompletionIssue || event.entry != skipped_entry))
                 throw std::runtime_error("L2 skipped wait has no matching issue");
 
-            if (event.kind == PercounterTaskEventKind::RangeEnterBegin ||
-                event.kind == PercounterTaskEventKind::GraphReadyObserved ||
-                event.kind == PercounterTaskEventKind::RangeEntered ||
-                event.kind == PercounterTaskEventKind::RangeExitWait) {
+            if (event.kind == PercounterTaskEventKind::SyncAllIssued ||
+                event.kind == PercounterTaskEventKind::SyncAllReceived ||
+                event.kind == PercounterTaskEventKind::CalendarExitWait) {
                 if (!first_range) range_events << ',';
                 first_range = false;
                 range_events << "{\"kind\":\"" << task_event_name(event.kind) << "\",\"cycles\":" << event.cycles
                              << ",\"run_epoch\":" << epoch << ",\"worker_id\":" << worker
                              << ",\"cluster_index\":" << header.cluster_index
-                             << ",\"cluster_lane\":" << header.cluster_lane
-                             << ",\"range_index\":" << static_cast<uint32_t>(event.entry);
-                const auto shell = event.entry >> 32;
-                if (shell != UINT32_MAX) range_events << ",\"graph_shell_id\":" << shell;
-                if (event.kind == PercounterTaskEventKind::GraphReadyObserved)
-                    range_events << ",\"watermark\":" << event.detail;
-                if (event.kind == PercounterTaskEventKind::RangeExitWait) {
-                    if (event.detail <= event.cycles) throw std::runtime_error("invalid calendar exit wait interval");
-                    range_events << ",\"end_cycles\":" << event.detail << ",\"wait_targets\":[";
+                             << ",\"cluster_lane\":" << header.cluster_lane;
+                if (event.kind == PercounterTaskEventKind::CalendarExitWait) {
+                    if (event.detail <= event.cycles || event.entry > UINT32_MAX)
+                        throw std::runtime_error("invalid calendar exit wait interval");
+                    range_events << ",\"boundary\":" << event.entry << ",\"end_cycles\":" << event.detail
+                                 << ",\"wait_targets\":[";
                     bool first = true;
-                    for (const auto &[id, target] : owner.range_exit_targets.at(static_cast<uint32_t>(event.entry))) {
+                    const auto key = std::pair{static_cast<uint32_t>(worker), static_cast<uint32_t>(event.entry)};
+                    for (const auto &[id, target] : owner.exit_targets.at(key)) {
                         if (!first) range_events << ',';
                         first = false;
                         range_events << "{\"task_id\":" << TaskId::to_uint64(task_token(id)) << ",\"target\":" << target
                                      << '}';
                     }
                     range_events << ']';
+                } else {
+                    range_events << ",\"boundary\":" << event.entry;
                 }
                 range_events << '}';
                 continue;
@@ -341,9 +340,17 @@ bool export_timing(const ProfileOwner &owner) {
             if (event.kind == PercounterTaskEventKind::DeferRegistered &&
                 !deferred_entries.emplace(event.detail, std::pair{event.entry, worker}).second)
                 throw std::runtime_error("duplicate percounter deferred group");
+            if (!capture_scalar &&
+                (event.kind == PercounterTaskEventKind::RowBegin ||
+                 event.kind == PercounterTaskEventKind::InputsReady ||
+                 event.kind == PercounterTaskEventKind::MixReleaseObserved ||
+                 event.kind == PercounterTaskEventKind::Ready || event.kind == PercounterTaskEventKind::LocalRetired))
+                continue;
             emit_task_event(
                 worker, event, nullptr, nullptr, SIZE_MAX,
-                !capture_scalar && event.kind == PercounterTaskEventKind::CompletionIssue ? &skipped_wait : nullptr
+                !capture_scalar && skipped_wait.detail != 0 && event.kind == PercounterTaskEventKind::CompletionIssue ?
+                    &skipped_wait :
+                    nullptr
             );
             skipped_wait.detail = 0;
             if (event.kind == PercounterTaskEventKind::RowBegin && event.detail != 0) {
@@ -451,7 +458,7 @@ bool export_timing(const ProfileOwner &owner) {
     }
     if (unmatched_updates != 0 && dropped_events == 0)
         throw std::runtime_error("percounter deferred completion has no producer task");
-    task_events << "],\"range_records\":[" << range_events.str() << "],\"dropped\":" << dropped_events
+    task_events << "],\"boundary_records\":[" << range_events.str() << "],\"dropped\":" << dropped_events
                 << ",\"unmatched_deferred_updates\":" << unmatched_updates;
     const auto emit_task_ids = [&](const char *name, const std::vector<int64_t> &indices) {
         task_events << ",\"" << name << "\":[";
@@ -486,7 +493,13 @@ bool export_timing(const ProfileOwner &owner) {
                   << ",\"sinks_observed_cycles\":" << timing.sinks_observed_cycles
                   << ",\"observe_end_cycles\":" << timing.observe_end_cycles
                   << ",\"shutdown_start_cycles\":" << timing.shutdown_start_cycles
-                  << ",\"shutdown_end_cycles\":" << timing.shutdown_end_cycles << '}';
+                  << ",\"shutdown_end_cycles\":" << timing.shutdown_end_cycles;
+        if (timing.graph_prepare_start_cycles != 0)
+            lifecycle << ",\"graph_prepare_start_cycles\":" << timing.graph_prepare_start_cycles
+                      << ",\"graph_prepare_end_cycles\":" << timing.graph_prepare_end_cycles
+                      << ",\"graph_tasks_prepared\":" << timing.graph_tasks_prepared
+                      << ",\"calendar_bytes_written\":" << timing.calendar_bytes_written;
+        lifecycle << '}';
     }
     for (const auto &graph : invocations) {
         if (graph.materialize_start_cycles == 0 || graph.materialize_end_cycles == 0) continue;
@@ -494,14 +507,6 @@ bool export_timing(const ProfileOwner &owner) {
         lifecycle << ",\"graph_shell_id\":" << graph.shell_task_id
                   << ",\"materialize_start_cycles\":" << graph.materialize_start_cycles
                   << ",\"materialize_end_cycles\":" << graph.materialize_end_cycles << '}';
-        for (const auto &watermark :
-             read_records<PercounterGraphReadyTiming>(owner, graph.ready_timing_offset, graph.ready_timing_count)) {
-            if (watermark.cycles == 0) throw std::runtime_error("missing percounter Graph ready timestamp");
-            begin_lifecycle(graph.materializer_thread_id);
-            lifecycle << ",\"graph_shell_id\":" << graph.shell_task_id
-                      << ",\"graph_watermark_published_cycles\":" << watermark.cycles
-                      << ",\"watermark\":" << watermark.watermark << '}';
-        }
     }
     lifecycle << ']';
     return publish(owner, ChipSwimlaneExtensionSection::AicoreTasks, kernels) &&
@@ -516,7 +521,8 @@ void retain_profile_state(
     Runtime *runtime, const HostApi *api, void *device, const PercounterLayout &layout,
     const std::vector<int64_t> &folded_task_indices, const std::vector<int64_t> &inline_completed_task_indices,
     const std::vector<GraphInvocationInput> &invocations,
-    const std::map<int32_t, simpler::hbg::GraphCalendarHint> &hints, const RangeCalendarImage &calendar
+    const std::map<int32_t, simpler::hbg::GraphCalendarHint> &hints, const RangeCalendarImage &calendar,
+    const GraphPlanInput &graph_plan
 ) {
     if (layout.profiling_level == 0 || (layout.profiling_level == 1 && invocations.empty())) return;
     std::ostringstream graphs;
@@ -543,18 +549,42 @@ void retain_profile_state(
         }
         graphs << ']';
     }
-    ProfileOwner owner{api, device, layout, folded_task_indices, inline_completed_task_indices, graphs.str(), {}};
-    if (layout.profiling_level == 2) {
+    std::ostringstream mapping;
+    if (!invocations.empty()) {
+        mapping << '[';
+        uint64_t body = layout.table_task_count;
+        for (size_t i = 0; i < invocations.size(); ++i) {
+            const auto &invocation = invocations[i];
+            const uint64_t end = body + graph_plan.templates[invocation.template_index].tasks.size();
+            if (i != 0) mapping << ',';
+            mapping << '[' << api->run_epoch() << ',' << body << ',' << end << ','
+                    << TaskId::to_uint64(TaskId::make_sub_task(invocation.shell_task_id, 0)) << ']';
+            body = end;
+        }
+        mapping << ']';
+    }
+    ProfileOwner owner{api,          device,        layout, folded_task_indices, inline_completed_task_indices,
+                       graphs.str(), mapping.str(), {}};
+    if (layout.profiling_level >= 2) {
         std::unordered_map<uint32_t, uint32_t> completion_tasks;
         for (const auto &patch : calendar.waits)
             if (patch.kind == RangeCalendarImage::WaitKind::COMPLETION)
                 completion_tasks.emplace(patch.offset, patch.index);
         const auto header = calendar.load<CalendarRangeHeader>(0);
-        for (uint32_t i = 0; i < header.range_count; ++i) {
-            const auto range = calendar.load<CalendarRange>(header.range_offset + i * sizeof(CalendarRange));
-            for (uint32_t j = 0; j < range.exit_wait_count; ++j) {
-                const auto task = completion_tasks.at(range.exit_wait_offset + j * sizeof(CalendarWait));
-                owner.range_exit_targets[i].emplace_back(task, calendar.completion.tasks.at(task).target);
+        for (uint32_t worker = 0; worker < header.worker_count; ++worker) {
+            const auto first = calendar.load<uint32_t>(header.worker_index_offset + worker * sizeof(uint32_t));
+            const auto last = calendar.load<uint32_t>(header.worker_index_offset + (worker + 1) * sizeof(uint32_t));
+            for (uint32_t i = first; i < last; ++i) {
+                const auto range = calendar.load<CalendarRange>(header.range_offset + i * sizeof(CalendarRange));
+                // Assembly attaches this wait table to the immediately following SyncAll,
+                // or retains it on the final lane when the range reaches the lane exit.
+                const uint32_t boundary = range.boundary_before < header.boundary_count ? range.boundary_before + 1 : 0;
+                for (uint32_t j = 0; j < range.exit_wait_count; ++j) {
+                    const auto task = completion_tasks.at(range.exit_wait_offset + j * sizeof(CalendarWait));
+                    owner.exit_targets[{worker, boundary}].emplace_back(
+                        task, calendar.completion.tasks.at(task).target
+                    );
+                }
             }
         }
     }
@@ -576,6 +606,10 @@ bool publish_calendar_profiling(Runtime *runtime) {
     if (!owner.graph_instances.empty())
         owner.api->publish_chip_swimlane_extension(
             ChipSwimlaneExtensionSection::GraphInstances, owner.graph_instances.data(), owner.graph_instances.size()
+        );
+    if (owner.layout.profiling_level == 1 && !owner.task_id_ranges.empty())
+        owner.api->publish_chip_swimlane_extension(
+            ChipSwimlaneExtensionSection::CalendarTaskIdRanges, owner.task_id_ranges.data(), owner.task_id_ranges.size()
         );
     return true;
 }

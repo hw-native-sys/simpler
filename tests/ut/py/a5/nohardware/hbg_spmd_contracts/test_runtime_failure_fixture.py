@@ -179,7 +179,7 @@ def _calendar_capture(epoch=2, *, returned=True):
         "aicore_tasks": [[0, 0, 0, start, end, 0, epoch, 0, 1]],
         "calendar_task_events": {
             "records": [kernel_end if returned else {**kernel_end, "kind": "ready", "cycles": start}],
-            "range_records": [],
+            "boundary_records": [],
             "dropped": 0,
             "unmatched_deferred_updates": 0,
             "folded_task_ids": [],

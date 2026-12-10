@@ -81,7 +81,6 @@ struct alignas(128) PercounterAsyncCompletion {
     uint64_t pending_mask;
     uint64_t completion_add_cmd;
     uint64_t calendar_sample;
-    uint64_t calendar_shell_add_cmd;
     uint32_t urma_sender_plus_one;  // Source AIV; any lane may observe this record.
     alignas(64) DeferredCompletionEntry entries[PERCOUNTER_ASYNC_CAPACITY];
 };
@@ -100,14 +99,13 @@ struct alignas(64) PercounterGraphTemplate {
     uint64_t task_count;
 };
 
-// Each invocation owns its publication cache line.
+// Each invocation owns its preparation record.
 struct alignas(64) PercounterGraphInvocation {
     uint64_t template_offset;
-    // The body sinks contribute to this top-level task's counter.
+    // Host task that owns the invocation storage and boundary arguments.
     uint64_t shell_task_id;
     // Percounter id of body task 0; body task i is `body_base + i`.
     uint64_t body_base;
-    uint64_t calendar_ready;
 };
 static_assert(sizeof(PercounterGraphInvocation) == 64, "a graph invocation owns exactly one cache line");
 static_assert(
@@ -118,49 +116,22 @@ struct alignas(64) PercounterGraphProfile {
     uint64_t shell_task_id;
     uint64_t body_base;
     uint64_t materialize_start_cycles;
-    uint64_t ready_timing_offset;
     uint64_t materialize_end_cycles;
     uint64_t materializer_thread_id;
-    uint64_t ready_timing_count;
 };
-static_assert(sizeof(PercounterGraphProfile) == 64, "each materializer owns a separate profile cache line");
-static_assert(
-    std::is_trivially_copyable_v<PercounterGraphProfile> && std::is_standard_layout_v<PercounterGraphProfile>
-);
+static_assert(sizeof(PercounterGraphProfile) == 64);
 
-/**
- * The AICPU threads' shared state while they materialize the invocations.
- *
- * Only AICPU threads touch it, and their caches are coherent with each other, so
- * its fields take plain atomics. The invocation records are in priority order,
- * so drawing `next` hands out the most urgent body first.
- */
+// The cursors distribute invocation setup and disjoint body-task chunks.
 struct alignas(64) PercounterGraphPrepare {
-    uint64_t next;  // invocations claimed
-    uint8_t reserved0[56];
-    alignas(64) uint64_t prepared;  // invocations whose every body task is published
-    uint64_t first_publish_cycles;  // when the first body tasks were published; 0 = not yet
-    uint64_t prepared_cycles;       // when the last invocation was finished
-    uint64_t error;                 // first failure, a SchedulerGraphResult
+    uint64_t next_invocation;
+    uint64_t next_task;
+    alignas(64) uint64_t error;
     uint64_t error_invocation;
-    uint8_t reserved1[24];
 };
-static_assert(sizeof(PercounterGraphPrepare) == 128, "the prepare record is two cache lines");
+static_assert(sizeof(PercounterGraphPrepare) == 128);
 static_assert(
     std::is_trivially_copyable_v<PercounterGraphPrepare> && std::is_standard_layout_v<PercounterGraphPrepare>
 );
-
-/**
- * Body tasks one AICPU draw materializes before it publishes them. Smaller
- * gets the first body task to a lane sooner; larger flushes and publishes less
- * often.
- */
-inline constexpr int32_t PERCOUNTER_GRAPH_SLICE_TASKS = 16;
-
-struct PercounterGraphReadyTiming {
-    uint64_t cycles;
-    uint64_t watermark;
-};
 
 struct alignas(64) PercounterAicpuTiming {
     uint64_t ready_publish_start_cycles;
@@ -170,6 +141,10 @@ struct alignas(64) PercounterAicpuTiming {
     uint64_t observe_end_cycles;
     uint64_t shutdown_start_cycles;
     uint64_t shutdown_end_cycles;
+    uint64_t graph_prepare_start_cycles;
+    uint64_t graph_prepare_end_cycles;
+    uint64_t graph_tasks_prepared;
+    uint64_t calendar_bytes_written;
 };
 
 // Calendar plan and DFX key: [block count:16, block index:16, task ID:32].
@@ -252,9 +227,6 @@ struct alignas(128) PercounterControl {
     uint64_t async_settled;
     uint64_t aicpu_profile_offset;
     uint64_t task_timing_offset;  // Optional task-timing tail with one private row per lane.
-    uint64_t calendar_indices_address;
-    uint64_t calendar_ranges_address;
-    uint64_t calendar_epoch_address;
     // The host upload clears these before either processor starts, including on replay.
     alignas(64) uint32_t rejected_exit[PLATFORM_MAX_CORES];
 };

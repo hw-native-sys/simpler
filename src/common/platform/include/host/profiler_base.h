@@ -1458,7 +1458,7 @@ protected:
     HandoffTrust settle_handoff_trust(DataHeader *header) {
         HandoffTrust settled = handoff_trust_.load(std::memory_order_acquire);
         if (settled != HandoffTrust::kUnsettled) return settled;
-        std::lock_guard<std::mutex> lk(handoff_schema_mu_);
+        std::scoped_lock lk(handoff_schema_mu_);
         // A sibling may have settled it while this shard waited for the lock.
         settled = handoff_trust_.load(std::memory_order_relaxed);
         if (settled != HandoffTrust::kUnsettled) return settled;
@@ -1514,7 +1514,7 @@ protected:
 
     /** Forget a previous region's declaration. Called with the new context. */
     void reset_handoff_identity_trust() {
-        std::lock_guard<std::mutex> lk(handoff_schema_mu_);
+        std::scoped_lock lk(handoff_schema_mu_);
         handoff_schema_attempts_ = 0;
         handoff_trust_.store(HandoffTrust::kUnsettled, std::memory_order_release);
     }
@@ -2129,7 +2129,7 @@ protected:
         // their own epoch value while a shard, which only ever adopts the
         // newest, could skip the older one entirely — so the older waiter would
         // time out and quarantine a bucket that was in fact released.
-        std::lock_guard<std::mutex> lk(control_mu_);
+        std::scoped_lock lk(control_mu_);
         if (!simpler::dfx::runs::counter_headroom(control_epoch_.load(std::memory_order_relaxed))) {
             note_counter_exhausted("retained-run control epoch");
             return false;
@@ -2165,7 +2165,7 @@ private:
         if (!cut_counter_exhausted_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
         LOG_ERROR("%s: %s counter is out of headroom; no further cut is trustworthy", Module::kSubsystemName, what);
         {
-            std::lock_guard<std::mutex> lk(cut_mu_);
+            std::scoped_lock lk(cut_mu_);
             cut_cv_.notify_all();
         }
         notify_transport_progress(0);
@@ -2179,7 +2179,7 @@ private:
      * blocked and is woken here. There is no window in between.
      */
     void cut_notify_ack() {
-        std::lock_guard<std::mutex> lk(cut_mu_);
+        std::scoped_lock lk(cut_mu_);
         cut_cv_.notify_all();
     }
 

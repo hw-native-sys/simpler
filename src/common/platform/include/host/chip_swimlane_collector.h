@@ -1098,7 +1098,7 @@ public:
     /** This epoch's charged transport loss: {buffers, records}. */
     std::pair<uint64_t, uint64_t> transport_loss_for_test(uint64_t run_epoch) const {
         for (const auto &bucket : retained_runs_) {
-            std::lock_guard<std::mutex> lk(bucket.loss_mu);
+            std::scoped_lock lk(bucket.loss_mu);
             if (bucket.loss_state == LossState::Free || bucket.loss_epoch != run_epoch) continue;
             return {bucket.transport_retired, bucket.transport_retired_records};
         }
@@ -1119,7 +1119,7 @@ public:
      */
     void set_pre_charge_hook_for_test(std::function<void()> hook) {
         auto next = hook ? std::make_shared<std::function<void()>>(std::move(hook)) : nullptr;
-        std::lock_guard<std::mutex> lk(pre_charge_hook_mu_);
+        std::scoped_lock lk(pre_charge_hook_mu_);
         pre_charge_hook_ = std::move(next);
     }
 
@@ -1163,7 +1163,7 @@ public:
      */
     PendingRunMetadata pending_metadata_for_test(uint64_t run_epoch) const {
         PendingRunMetadata out;
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         for (const auto &bucket : retained_runs_) {
             if (bucket.state.load(std::memory_order_acquire) == static_cast<int>(EpochState::Free)) continue;
             if (bucket.epoch.load(std::memory_order_acquire) != run_epoch) continue;
@@ -1566,7 +1566,7 @@ private:
     std::shared_ptr<std::function<void()>> pre_charge_hook_;
     /** The hook as of now, kept alive for as long as the caller holds it. */
     std::shared_ptr<std::function<void()>> pre_charge_hook() const {
-        std::lock_guard<std::mutex> lk(pre_charge_hook_mu_);
+        std::scoped_lock lk(pre_charge_hook_mu_);
         return pre_charge_hook_;
     }
     HandoffReport handoff_report_{};

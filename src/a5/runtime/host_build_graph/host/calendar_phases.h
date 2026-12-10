@@ -118,6 +118,7 @@ inline bool build_graph_phase(const HostGraphTemplate &body, int32_t invocation,
         task.sync_start = sync;
         task.has_predicate = src.has_predicate;
         task.may_defer = src.may_defer;
+        task.barrier_resources_available = true;
         task.active_mask = mask;
         task.timing_slot = src.timing_slot;
         phase.task_ids.push_back(static_cast<uint32_t>(id));
@@ -125,6 +126,14 @@ inline bool build_graph_phase(const HostGraphTemplate &body, int32_t invocation,
         phase.fanins.emplace_back(body.fanin_indices.begin() + begin, body.fanin_indices.begin() + end);
     }
     bind_fanins(phase);
+    if (std::any_of(phase.tasks.begin(), phase.tasks.end(), [](const TaskInput &task) {
+            return task.active_mask != 0;
+        })) {
+        std::vector<std::vector<int32_t>> folded_fanins;
+        std::vector<int64_t> folded;
+        if (!percounter_fold_dependency_tasks(phase.tasks, folded_fanins, folded)) return false;
+        if (!folded.empty()) phase.fanins.swap(folded_fanins);
+    }
     return true;
 }
 
@@ -170,6 +179,7 @@ inline bool plan_calendar_phases(
 
     // The outer table is topological. By the time we visit a Graph shell,
     // any other Graph in its predecessor closure has already been emitted.
+    size_t anchor_cursor = 0;
     for (const auto &shell : outer) {
         if (shell.graph_invocation < 0) continue;
 
@@ -183,6 +193,15 @@ inline bool plan_calendar_phases(
                 }
             }
         };
+        // A phase anchor has dependencies outside the local DAG. Preserve its
+        // submitted position relative to every Graph even on the cold plan.
+        const size_t shell_id = graph.invocations[shell.graph_invocation].shell_task_id;
+        for (; anchor_cursor < shell_id; ++anchor_cursor) {
+            if (outer[anchor_cursor].phase_anchor && !scheduled[anchor_cursor]) {
+                scheduled[anchor_cursor] = true;
+                ancestors.push_back(static_cast<uint32_t>(anchor_cursor));
+            }
+        }
         collect_producers(shell);
         for (size_t i = 0; i < ancestors.size(); ++i)
             collect_producers(outer[ancestors[i]]);

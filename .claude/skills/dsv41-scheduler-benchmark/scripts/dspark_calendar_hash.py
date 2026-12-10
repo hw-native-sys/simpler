@@ -21,7 +21,7 @@ import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -189,6 +189,7 @@ def gate_runtime_scope(runtime):
         return
 
     from device_start_gate import file_stamp, validate_runtime_gate
+    from simpler.comm_generation import CommGeneration
 
     manifest = validate_runtime_gate(runtime, "host_build_graph")
     if any(file_stamp(item["source"]) != item["stamp"] for item in manifest["original_binaries"].values()):
@@ -222,7 +223,11 @@ def gate_runtime_scope(runtime):
             dispatcher_path=runtime.parent / "dispatcher/libsimpler_aicpu_dispatcher.so",
         )
 
-    with patch.object(RuntimeBuilder, "get_binaries", gated_binaries):
+    with ExitStack() as stack:
+        generation = CommGeneration()
+        stack.callback(generation.close)
+        stack.enter_context(patch.dict(os.environ, {"DSPARK_GATE_ROOTINFO": generation.rootinfo_path}))
+        stack.enter_context(patch.object(RuntimeBuilder, "get_binaries", gated_binaries))
         yield identity
 
 
@@ -370,6 +375,7 @@ def read_arm_trace(stream, kind):
     trace = SimpleNamespace(
         device_ids=defaultdict(dict),
         gates=defaultdict(dict),
+        calendar_gates=defaultdict(dict),
         launch_ts=defaultdict(dict),
         aicore=defaultdict(dict),
         cache_events=defaultdict(Counter),
@@ -383,12 +389,13 @@ def read_arm_trace(stream, kind):
     for line in stream:
         fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
         name = fields.get("name")
-        if "[DEVICE_START_GATE]" in line:
+        if "[DEVICE_START_GATE]" in line or "[CALENDAR_START_GATE]" in line:
+            gates = trace.calendar_gates if "[CALENDAR_START_GATE]" in line else trace.gates
             epoch, device, peer = (int(fields[key]) for key in ("epoch", "device", "peer_epoch"))
             start, end = (int(fields[f"gate_{boundary}_cycles"]) for boundary in ("begin", "end"))
-            if peer != epoch or start <= 0 or end < start or device in trace.gates[epoch]:
+            if peer != epoch or start <= 0 or end < start or device in gates[epoch]:
                 raise ValueError(f"invalid gate rendezvous: {line.rstrip()}")
-            trace.gates[epoch][device] = (int(fields["rank"]), end)
+            gates[epoch][device] = (int(fields["rank"]), end)
         elif "[STRACE]" in line:
             if name == "chip.run.runner_run.aicpu_launch":
                 record_rank_value(trace.launch_ts, fields, int(fields["ts"]))
@@ -421,18 +428,9 @@ def read_arm_trace(stream, kind):
 
 def start_timing(trace, invocations):
     enqueue_skew = []
-    offset_spread = []
     for invocation in invocations:
         launch = trace.launch_ts[invocation].values()
         enqueue_skew.append((max(launch) - min(launch)) / 1000.0)
-        if trace.gates:
-            offsets = []
-            for pid, (_, start_tick, frequency) in trace.aicore[invocation].items():
-                _, gate_end = trace.gates[invocation][trace.device_ids[invocation][pid]]
-                if start_tick < gate_end or frequency <= 0:
-                    raise ValueError(f"business AICore started before its gate at invocation {invocation}, pid {pid}")
-                offsets.append((start_tick - gate_end) * 1e6 / frequency)
-            offset_spread.append(max(offsets) - min(offsets))
 
     def distribution(values):
         return {
@@ -440,10 +438,31 @@ def start_timing(trace, invocations):
             "p95_us": statistics.quantiles(values, n=20, method="inclusive")[-1],
         }
 
+    def gate_spread(gates):
+        if not gates:
+            return None
+        spreads = []
+        for invocation in invocations:
+            offsets = []
+            for pid, (_, start_tick, frequency) in trace.aicore[invocation].items():
+                _, gate_end = gates[invocation][trace.device_ids[invocation][pid]]
+                if start_tick < gate_end or frequency <= 0:
+                    raise ValueError(f"business AICore started before its gate at invocation {invocation}, pid {pid}")
+                offsets.append((start_tick - gate_end) * 1e6 / frequency)
+            spreads.append(max(offsets) - min(offsets))
+        return distribution(spreads)
+
     return {
         "gate_epochs_per_rank": len(trace.gates),
         "host_aicpu_enqueue_skew": distribution(enqueue_skew),
-        "gate_end_to_aicore_start_offset_spread": distribution(offset_spread) if trace.gates else None,
+        "gate_end_to_aicore_start_offset_spread": gate_spread(trace.gates),
+        "calendar_gate_epochs_per_rank": len(trace.calendar_gates),
+        "verified_start_gate_epochs_per_rank": {
+            gate: len(epochs)
+            for gate, epochs in (("device", trace.gates), ("calendar", trace.calendar_gates))
+            if epochs
+        },
+        "calendar_gate_end_to_aicore_start_offset_spread": gate_spread(trace.calendar_gates),
     }
 
 
@@ -484,11 +503,19 @@ def parse_arm(output, *, require_start_gate=False):
         set(row) != ranks or any(count != 1 for count in row.values()) for row in trace.lookups_per_launch.values()
     ):
         raise ValueError(f"{output} did not identify one 32-row Markov Graph lookup per dispatch and rank")
-    if (require_start_gate or trace.gates) and (
-        set(trace.gates) != expected_invocations
-        or any(set(row) != devices or {event[0] for event in row.values()} != {0, 1} for row in trace.gates.values())
+    for gates, required, label in (
+        (trace.gates, require_start_gate and not trace.calendar_gates, "device start"),
+        (
+            trace.calendar_gates,
+            bool(trace.calendar_gates) or (require_start_gate and not trace.gates),
+            "calendar start",
+        ),
     ):
-        raise ValueError(f"{output} is missing matching gate peer epochs")
+        if (required or gates) and (
+            set(gates) != expected_invocations
+            or any(set(row) != devices or {event[0] for event in row.values()} != {0, 1} for row in gates.values())
+        ):
+            raise ValueError(f"{output} is missing matching {label} gate peer epochs")
     plans = len(requests) if kind == "graph_args" else 1
     steady_keys = {}
     for pid, events in trace.cache_events.items():
@@ -556,7 +583,7 @@ def compare(args):
         arm: parse_arm(path, require_start_gate=args.require_start_gate)
         for arm, path in (("exact", args.exact), ("bucket", args.bucket))
     }
-    for key in ("gate_epochs_per_rank", "devices", "runtime_identity", "active_requests_order"):
+    for key in ("verified_start_gate_epochs_per_rank", "devices", "runtime_identity", "active_requests_order"):
         if records["exact"][key] != records["bucket"][key]:
             raise ValueError(f"EP2 arms differ in {key}")
     exact_outputs = torch.load(args.exact / "decode-outputs.pt", map_location="cpu", weights_only=True)
@@ -583,7 +610,8 @@ def compare(args):
         for count in ACTIVE_REQUESTS
     }
     trained_before_sampling = all(not any(record["measured_graph_misses"].values()) for record in records.values())
-    start_gate_verified = all(record["gate_epochs_per_rank"] > 0 for record in records.values())
+    gates = records["exact"]["verified_start_gate_epochs_per_rank"]
+    start_gate_verified = bool(gates)
     result = {
         **records,
         "run_order": sorted(records, key=lambda arm: records[arm]["started_at_ns"]),
@@ -598,6 +626,7 @@ def compare(args):
         "performance_limits_pct": REGRESSION_LIMITS,
         "trained_before_sampling": trained_before_sampling,
         "start_gate_verified": start_gate_verified,
+        "verified_start_gate_epochs_per_rank": gates,
         "within_performance_limits": trained_before_sampling
         and start_gate_verified
         and all(

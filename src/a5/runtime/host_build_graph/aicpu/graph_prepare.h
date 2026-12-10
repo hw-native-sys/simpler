@@ -8,18 +8,10 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-/**
- * Materializing Graph bodies for percounter's lanes.
- *
- * The Host supplies the calendar rows and the offsets of their bindings.
- * AICPU threads that do not supervise localize each invocation and materialize
- * its descriptors and argument spans in slices, independently of fanin.
- * Calendar rows wait for the invocation's materialized prefix before loading
- * their kernel and argument bindings.
- */
-
 #pragma once
 
+#include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cstdint>
 
@@ -42,270 +34,328 @@ inline T *percounter_region(PercounterControl *control, uint64_t offset) {
     return reinterpret_cast<T *>(reinterpret_cast<uint8_t *>(control) + offset);
 }
 
-/**
- * Drop whatever this AICPU's caches hold of the lines the materializing threads
- * read or partly rewrite. Leader only, after the host's upload and before any
- * thread materializes.
- *
- * The templates and invocation records remain live through every materializer.
- */
-inline void percounter_graph_prepare_init(PercounterControl *control) {
-    const uint64_t invocation_count = control->graph_invocation_count;
-    if (invocation_count == 0) return;
+template <typename T>
+inline bool calendar_span(uint64_t offset, uint64_t count, uint64_t bytes) {
+    return offset % alignof(T) == 0 && offset <= bytes && count <= (bytes - offset) / sizeof(T);
+}
+
+inline bool validate_calendar_assembly(PercounterControl *control, const CalendarRangeHeader &header) {
+    if (header.source_bytes < sizeof(header) || header.execution_bytes < header.source_bytes ||
+        !calendar_span<uint8_t>(control->calendar_offset, header.execution_bytes, control->image_bytes) ||
+        !calendar_span<CalendarLane>(header.lanes_offset, header.worker_count, header.source_bytes))
+        return false;
+    if (control->graph_invocation_count == 0)
+        return header.boundary_count == 0 && header.source_bytes == header.execution_bytes;
+
+    if (header.boundary_count == 0 || header.progress_notify == 0 ||
+        uint64_t{header.boundary_count} + header.worker_count > CALENDAR_COUNT_MASK ||
+        !calendar_span<uint64_t>(header.boundary_arrivals_offset, header.boundary_count, header.source_bytes) ||
+        !calendar_span<uint32_t>(header.worker_index_offset, header.worker_count + 1, header.source_bytes) ||
+        !calendar_span<CalendarRange>(header.range_offset, header.range_count, header.source_bytes) ||
+        !calendar_span<CalendarDispatchPatch>(header.patch_offset, control->task_count, header.source_bytes) ||
+        (header.sample_index_offset != 0 &&
+         !calendar_span<uint32_t>(header.sample_index_offset, header.range_count, header.source_bytes)) ||
+        !calendar_span<PercounterGraphInvocation>(
+            control->graph_invocations_offset, control->graph_invocation_count, control->calendar_offset
+        ) ||
+        !calendar_span<PercounterGraphPrepare>(control->graph_prepare_offset, 1, control->calendar_offset) ||
+        control->graph_storage_address == 0 || control->graph_storage_address % alignof(ChipTaskStorage) != 0 ||
+        control->callable_addresses_address == 0 || control->callable_addresses_count > SIZE_MAX / sizeof(uint64_t))
+        return false;
+
+    const auto *base = reinterpret_cast<const uint8_t *>(&header);
+    cache_invalidate_range(base, header.source_bytes);
+    const auto *indices = reinterpret_cast<const uint32_t *>(base + header.worker_index_offset);
+    const auto *lanes = reinterpret_cast<const CalendarLane *>(base + header.lanes_offset);
+    if (indices[0] != 0 || indices[header.worker_count] != header.range_count) return false;
+    uint64_t previous_end = header.source_bytes;
+    for (uint32_t i = 0; i < header.worker_count; ++i) {
+        const auto &lane = lanes[i];
+        if (indices[i] > indices[i + 1] || indices[i + 1] > header.range_count ||
+            lane.row_count < header.boundary_count || lane.business_end > lane.row_count ||
+            lane.rows_offset < previous_end ||
+            !calendar_span<CalendarExecutionRow>(lane.rows_offset, lane.row_count, header.execution_bytes))
+            return false;
+        previous_end = lane.rows_offset + uint64_t{lane.row_count} * sizeof(CalendarExecutionRow);
+        if (lane.diagnostics_offset == 0) continue;
+        if (lane.diagnostics_offset < previous_end ||
+            !calendar_span<CalendarRowDiagnostics>(lane.diagnostics_offset, lane.row_count, header.execution_bytes))
+            return false;
+        previous_end = lane.diagnostics_offset + uint64_t{lane.row_count} * sizeof(CalendarRowDiagnostics);
+    }
+
+    const auto *invocations = percounter_region<PercounterGraphInvocation>(control, control->graph_invocations_offset);
+    cache_invalidate_range(invocations, control->graph_invocation_count * sizeof(*invocations));
+    cache_invalidate_range(
+        percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset),
+        sizeof(PercounterGraphPrepare)
+    );
     cache_invalidate_range(
         reinterpret_cast<const void *>(control->callable_addresses_address),
-        static_cast<size_t>(control->callable_addresses_count) * sizeof(uint64_t)
+        control->callable_addresses_count * sizeof(uint64_t)
     );
-    cache_invalidate_range(
-        percounter_region<uint8_t>(control, control->graph_invocations_offset),
-        static_cast<size_t>(invocation_count) * sizeof(PercounterGraphInvocation)
-    );
-    cache_invalidate_range(
-        percounter_region<uint8_t>(control, control->graph_prepare_offset), sizeof(PercounterGraphPrepare)
-    );
-    const auto *invocations = percounter_region<PercounterGraphInvocation>(control, control->graph_invocations_offset);
-    for (uint64_t k = 0; k < invocation_count; ++k) {
-        const auto *tmpl = percounter_region<PercounterGraphTemplate>(control, invocations[k].template_offset);
-        cache_invalidate_range(tmpl, sizeof(*tmpl));
-    }
-}
-
-inline void percounter_graph_prepare_fail(PercounterGraphPrepare *prepare, uint64_t rank, SchedulerGraphResult why) {
-    // The invocation is claimed first, and carries `rank + 1` so that zero
-    // still means none: readers gate on `error`, so writing it first would let
-    // one report a failure against an invocation number not yet stored.
-    uint64_t unclaimed = 0;
-    if (!__atomic_compare_exchange_n(
-            &prepare->error_invocation, &unclaimed, rank + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
-        ))
-        return;
-    uint64_t expected = 0;
-    __atomic_compare_exchange_n(
-        &prepare->error, &expected, static_cast<uint64_t>(why), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
-    );
-}
-
-/** Materialize and publish the invocation at `rank`. Returns false on any failure, already recorded. */
-inline bool percounter_prepare_invocation(
-    PercounterControl *control, PercounterGraphPrepare *prepare, uint64_t rank, const GraphImageView &view,
-    int32_t thread_idx
-) {
-    auto *invocation = percounter_region<PercounterGraphInvocation>(control, control->graph_invocations_offset) + rank;
-    auto *profiling = reinterpret_cast<uint8_t *>(control->profiling_address);
-    PercounterGraphProfile *profile = nullptr;
-    PercounterGraphReadyTiming *ready_timing = nullptr;
-    if (profiling != nullptr) {
-        profile = reinterpret_cast<PercounterGraphProfile *>(profiling + control->graph_profiles_offset) + rank;
-        cache_invalidate_range(profile, sizeof(*profile));
-        ready_timing = reinterpret_cast<PercounterGraphReadyTiming *>(profiling + profile->ready_timing_offset);
-        profile->materializer_thread_id = thread_idx;
-        profile->materialize_start_cycles = get_sys_cnt_aicpu();
-    }
-    const auto *tmpl = percounter_region<const PercounterGraphTemplate>(control, invocation->template_offset);
-    const uint64_t body_base = invocation->body_base;
-
-    auto *storage = reinterpret_cast<ChipTaskStorage *>(control->graph_storage_address);
-    if (storage == nullptr || invocation->shell_task_id >= control->graph_storage_count) {
-        percounter_graph_prepare_fail(prepare, rank, SchedulerGraphResult::INVALID_TASK_ID);
-        return false;
-    }
-    cache_invalidate_range(&storage[invocation->shell_task_id], sizeof(ChipTaskStorage));
-    ChipTaskSlotState &outer = storage[invocation->shell_task_id].slot;
-    GraphExecution *execution = graph_execution_localize(outer, view, GraphArgumentStorage::KERNEL_ARGUMENTS);
-    if (execution == nullptr || static_cast<uint64_t>(execution->task_count) != tmpl->task_count) {
-        LOG_ERROR(
-            "A5 HBG calendar: Graph localization rank=%" PRIu64 " shell=%" PRIu64 " expected=%" PRIu64 " actual=%d",
-            rank, invocation->shell_task_id, tmpl->task_count, execution == nullptr ? -1 : execution->task_count
-        );
-        percounter_graph_prepare_fail(prepare, rank, SchedulerGraphResult::INVALID_ARGUMENTS);
-        return false;
-    }
-    auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, control->calendar_offset);
-    cache_invalidate_range(calendar, sizeof(*calendar));
-    const auto *patches = reinterpret_cast<const CalendarDispatchPatch *>(
-                              reinterpret_cast<const uint8_t *>(calendar) + calendar->patch_offset
-                          ) +
-                          body_base;
-    cache_invalidate_range(patches, static_cast<size_t>(tmpl->task_count) * sizeof(*patches));
-    void *dump_image =
-        control->args_dump_offset == 0 ? nullptr : percounter_region<void>(control, control->args_dump_offset);
-    const uint64_t argument_bytes = outer.to_descriptor().graph_execution_bytes;
-    int32_t materialized = 0;
-    uint32_t ready_count = 0;
-    while (true) {
-        // At the slice boundary, so a failure anywhere stops this invocation
-        // too rather than only the taking of the next one. A graph's
-        // invocations are many slices each, which is most of what a cancelled
-        // teardown would otherwise still wait for.
-        if (__atomic_load_n(&prepare->error, __ATOMIC_ACQUIRE) != 0) return false;
-        int32_t made = 0;
-        const GraphMaterializeResult result =
-            graph_execution_materialize_slice(outer, *execution, view, PERCOUNTER_GRAPH_SLICE_TASKS, &made);
-        if (result != GraphMaterializeResult::PENDING && result != GraphMaterializeResult::MATERIALIZED) {
-            LOG_ERROR(
-                "A5 HBG calendar: Graph materialization rank=%" PRIu64 " result=%d materialized=%d", rank,
-                static_cast<int>(result), execution->materialized_tasks
-            );
-            percounter_graph_prepare_fail(prepare, rank, SchedulerGraphResult::INVALID_ARGUMENTS);
+    uint64_t body_end = control->table_task_count;
+    for (uint64_t rank = 0; rank < control->graph_invocation_count; ++rank) {
+        const auto &invocation = invocations[rank];
+        if (invocation.body_base != body_end || invocation.shell_task_id >= control->graph_storage_count ||
+            !calendar_span<PercounterGraphTemplate>(invocation.template_offset, 1, control->calendar_offset))
             return false;
-        }
-        const int32_t end = execution->materialized_tasks;
-        for (int32_t i = materialized; i < end; ++i) {
-            const auto &task = execution->task_at(i);
-            const auto &payload = task.payload;
-            if (dump_image != nullptr &&
-                !bind_calendar_args_dump_child(dump_image, body_base + i, task, execution, argument_bytes)) {
-                percounter_graph_prepare_fail(prepare, rank, SchedulerGraphResult::INVALID_ARGUMENTS);
-                return false;
-            }
-            if (payload.tensor_count > 0)
-                cache_flush_range(
-                    payload.tensor_data(), static_cast<size_t>(payload.tensor_count) * sizeof(*payload.tensor_data())
-                );
-            auto *arguments = execution->kernel_arguments(i);
-            cache_flush_range(arguments, (payload.tensor_count + payload.scalar_count) * sizeof(uint64_t));
-
-            const uint32_t predicate_offset = patches[i].predicate_extra_offset;
-            if (predicate_offset != 0) {
-                auto *extra = reinterpret_cast<CalendarExecutionExtra *>(
-                    reinterpret_cast<uint8_t *>(calendar) + predicate_offset
-                );
-                cache_invalidate_range(extra, sizeof(*extra));
-                cache_flush_range(&payload.predicate, sizeof(payload.predicate));
-                extra->predicate_address = reinterpret_cast<uint64_t>(&payload.predicate);
-                cache_flush_range(extra, sizeof(*extra));
-            }
-            const auto *entries = reinterpret_cast<const uint64_t *>(control->callable_addresses_address);
-            for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane) {
-                const uint32_t offset = patches[i].dispatch_offsets[lane];
-                if (offset == 0) continue;
-                const int32_t kernel = task.task.kernel_id[lane];
-                if (kernel < 0 || static_cast<uint64_t>(kernel) >= control->callable_addresses_count ||
-                    entries == nullptr || entries[kernel] == 0) {
-                    percounter_graph_prepare_fail(prepare, rank, SchedulerGraphResult::INVALID_CALLABLE);
-                    return false;
-                }
-                auto *binding = reinterpret_cast<CalendarDispatch *>(reinterpret_cast<uint8_t *>(calendar) + offset);
-                cache_invalidate_range(binding, sizeof(*binding));
-                binding->kernel_entry = entries[kernel];
-                binding->args_address = reinterpret_cast<uint64_t>(arguments);
-                cache_flush_range(binding, sizeof(*binding));
-            }
-        }
-        wmb();
-        __atomic_store_n(&invocation->calendar_ready, static_cast<uint64_t>(end), __ATOMIC_RELEASE);
-        cache_flush_range(&invocation->calendar_ready, sizeof(invocation->calendar_ready));
-        materialized = end;
-        if (made > 0) {
-            uint64_t expected = 0;
-            const uint64_t now = get_sys_cnt_aicpu();
-            if (ready_timing != nullptr) ready_timing[ready_count++] = {now, static_cast<uint64_t>(end)};
-            __atomic_compare_exchange_n(
-                &prepare->first_publish_cycles, &expected, now, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
-            );
-        }
-        if (result == GraphMaterializeResult::MATERIALIZED) break;
+        const auto *definition = percounter_region<PercounterGraphTemplate>(control, invocation.template_offset);
+        cache_invalidate_range(definition, sizeof(*definition));
+        if (definition->task_count == 0 || definition->task_count > SUB_TASK_MAX_NUM ||
+            body_end > control->task_count || definition->task_count > control->task_count - body_end)
+            return false;
+        body_end += definition->task_count;
     }
-    if (profile != nullptr) {
-        profile->materialize_end_cycles = get_sys_cnt_aicpu();
-        profile->ready_timing_count = ready_count;
-        if (ready_count != 0) cache_flush_range(ready_timing, ready_count * sizeof(*ready_timing));
-        cache_flush_range(profile, sizeof(*profile));
-    }
-    return true;
+    return body_end == control->task_count;
 }
 
-/**
- * Take invocations until none is left or one has failed. Any AICPU thread may
- * call this; the threads share the work through the prepare record.
- */
-inline void percounter_prepare_graphs(Runtime *runtime, PercounterControl *control, int32_t thread_idx) {
-    if (control == nullptr || control->graph_invocation_count == 0) return;
-    auto *prepare = percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
-    const GraphImageView view = graph_image_view_for_reader(*runtime);
-    const uint64_t invocation_count = control->graph_invocation_count;
-    while (__atomic_load_n(&prepare->error, __ATOMIC_ACQUIRE) == 0) {
-        const uint64_t rank = __atomic_fetch_add(&prepare->next, uint64_t{1}, __ATOMIC_ACQ_REL);
-        if (rank >= invocation_count) return;
-        if (!view.valid()) {
-            LOG_ERROR("A5 HBG calendar: invalid Graph image for invocation=%" PRIu64 "", rank);
-            percounter_graph_prepare_fail(prepare, rank, SchedulerGraphResult::INVALID_ARGUMENTS);
+// Zero is unclaimed; UINT64_MAX attributes the first failure to a lane image.
+inline void calendar_prepare_fail(PercounterGraphPrepare &progress, uint64_t invocation, SchedulerGraphResult error) {
+    uint64_t unclaimed = 0;
+    if (__atomic_compare_exchange_n(
+            &progress.error_invocation, &unclaimed, invocation, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+        ))
+        __atomic_store_n(&progress.error, static_cast<uint64_t>(error), __ATOMIC_RELEASE);
+}
+
+inline bool calendar_prepare_failed(const PercounterGraphPrepare &progress) {
+    return __atomic_load_n(&progress.error_invocation, __ATOMIC_ACQUIRE) != 0;
+}
+
+inline bool assemble_calendar_lane(uint8_t *base, const CalendarRangeHeader &header, uint32_t worker) {
+    const auto *indices = reinterpret_cast<const uint32_t *>(base + header.worker_index_offset);
+    const auto *sources = reinterpret_cast<const CalendarRange *>(base + header.range_offset);
+    const auto *sample_offsets = header.sample_index_offset == 0 ?
+                                     nullptr :
+                                     reinterpret_cast<const uint32_t *>(base + header.sample_index_offset);
+    const auto &lane = reinterpret_cast<const CalendarLane *>(base + header.lanes_offset)[worker];
+    auto *rows = reinterpret_cast<CalendarExecutionRow *>(base + lane.rows_offset);
+    auto *diagnostics = lane.diagnostics_offset == 0 ?
+                            nullptr :
+                            reinterpret_cast<CalendarRowDiagnostics *>(base + lane.diagnostics_offset);
+    uint32_t cursor = 0;
+    uint32_t boundary = 0;
+    uint32_t waits = 0;
+    uint32_t wait_count = 0;
+    uint32_t previous_business = UINT32_MAX;
+    const auto append_boundaries = [&](uint32_t until, uint32_t sequence) {
+        if (until < boundary || until > header.boundary_count || until - boundary > lane.row_count - cursor)
+            return false;
+        while (boundary < until) {
+            if (cursor != 0) rows[cursor - 1].flags |= CALENDAR_EXEC_NEXT_SYNC_ALL;
+            ++boundary;
+            const uint32_t next_sequence = boundary == until ? sequence : 0;
+            rows[cursor] = {
+                waits,
+                boundary,
+                static_cast<uint16_t>(next_sequence),
+                static_cast<uint16_t>(next_sequence >> 16),
+                static_cast<uint16_t>(wait_count),
+                CALENDAR_EXEC_SYNC_ALL
+            };
+            if (diagnostics != nullptr) diagnostics[cursor] = {};
+            ++cursor;
+            waits = 0;
+            wait_count = 0;
+        }
+        return true;
+    };
+
+    for (uint32_t index = indices[worker]; index < indices[worker + 1]; ++index) {
+        const auto &range = sources[index];
+        if ((index != indices[worker] && range.boundary_before <= boundary) ||
+            !append_boundaries(range.boundary_before, range.sequence_base) || range.row_count == 0 ||
+            range.row_count > lane.row_count - cursor || range.exit_wait_count > UINT16_MAX ||
+            !calendar_span<CalendarWait>(range.exit_wait_offset, range.exit_wait_count, header.source_bytes) ||
+            !calendar_span<CalendarExecutionRow>(range.rows_offset, range.row_count, header.source_bytes) ||
+            !calendar_span<CalendarDispatch>(range.binding_offset, 1, header.source_bytes))
+            return false;
+        const auto *source = reinterpret_cast<const CalendarExecutionRow *>(base + range.rows_offset);
+        const uint32_t sample = sample_offsets == nullptr ? 0 : sample_offsets[index];
+        for (uint32_t i = 0; i < range.row_count; ++i) {
+            const auto source_offset = static_cast<uint32_t>(range.rows_offset + i * sizeof(CalendarExecutionRow));
+            rows[cursor] = calendar_resolve_row(source[i], source_offset, range.binding_offset);
+            if (i == 0 && previous_business != UINT32_MAX && calendar_row_prefetchable(rows[cursor].flags))
+                rows[previous_business].flags |= CALENDAR_EXEC_PREFETCH_SUCCESSOR;
+            previous_business = cursor;
+            if (diagnostics != nullptr) diagnostics[cursor] = calendar_row_diagnostics(sample, range.pmu_offset, i);
+            ++cursor;
+        }
+        waits = range.exit_wait_offset;
+        wait_count = range.exit_wait_count;
+    }
+    return append_boundaries(header.boundary_count, 0) && cursor == lane.row_count;
+}
+
+inline uint64_t assemble_calendar_lanes(
+    PercounterControl *control, PercounterGraphPrepare &progress, int thread, int threads,
+    const std::atomic<bool> &failed
+) {
+    auto *base = percounter_region<uint8_t>(control, control->calendar_offset);
+    const auto &header = *reinterpret_cast<const CalendarRangeHeader *>(base);
+    const auto *lanes = reinterpret_cast<const CalendarLane *>(base + header.lanes_offset);
+    uint64_t bytes = 0;
+    for (uint32_t worker = thread; worker < header.worker_count; worker += threads) {
+        if (failed.load(std::memory_order_acquire) || calendar_prepare_failed(progress)) break;
+        if (!assemble_calendar_lane(base, header, worker)) {
+            calendar_prepare_fail(progress, UINT64_MAX, SchedulerGraphResult::INVALID_ARGUMENTS);
+            break;
+        }
+        const auto &lane = lanes[worker];
+        const uint64_t rows = uint64_t{lane.row_count} * sizeof(CalendarExecutionRow);
+        cache_flush_range(base + lane.rows_offset, rows);
+        bytes += rows;
+        if (lane.diagnostics_offset != 0) {
+            const uint64_t records = uint64_t{lane.row_count} * sizeof(CalendarRowDiagnostics);
+            cache_flush_range(base + lane.diagnostics_offset, records);
+            bytes += records;
+        }
+    }
+    return bytes;
+}
+
+inline PercounterGraphProfile *calendar_graph_profile(PercounterControl *control, uint64_t rank) {
+    if (control->profiling_address == 0 || rank >= control->graph_invocation_count ||
+        !calendar_span<PercounterGraphProfile>(control->graph_profiles_offset, rank + 1, control->profiling_bytes))
+        return nullptr;
+    return reinterpret_cast<PercounterGraphProfile *>(control->profiling_address + control->graph_profiles_offset) +
+           rank;
+}
+
+inline void localize_calendar_graphs(
+    Runtime *runtime, PercounterControl *control, PercounterGraphPrepare &progress, int thread,
+    const std::atomic<bool> &failed
+) {
+    auto *invocations = percounter_region<PercounterGraphInvocation>(control, control->graph_invocations_offset);
+    auto *storage = reinterpret_cast<ChipTaskStorage *>(control->graph_storage_address);
+    const auto view = graph_image_view_for_reader(*runtime);
+    while (!failed.load(std::memory_order_acquire) && !calendar_prepare_failed(progress)) {
+        const auto rank = __atomic_fetch_add(&progress.next_invocation, uint64_t{1}, __ATOMIC_RELAXED);
+        if (rank >= control->graph_invocation_count) return;
+        auto &invocation = invocations[rank];
+        if (auto *profile = calendar_graph_profile(control, rank)) {
+            cache_invalidate_range(profile, sizeof(*profile));
+            profile->materializer_thread_id = thread;
+            profile->materialize_start_cycles = get_sys_cnt_aicpu();
+            cache_flush_range(profile, sizeof(*profile));
+        }
+        auto &outer = storage[invocation.shell_task_id];
+        cache_invalidate_range(&outer, sizeof(outer));
+        auto *execution = graph_execution_localize(outer.slot, view, GraphArgumentStorage::KERNEL_ARGUMENTS);
+        const auto *definition = percounter_region<PercounterGraphTemplate>(control, invocation.template_offset);
+        GraphImageValue object{};
+        if (execution == nullptr || static_cast<uint64_t>(execution->task_count) != definition->task_count ||
+            !graph_image_decode_framed(view, execution->graph_image_offset, &object) ||
+            !graph_execution_check_partition(*execution, view, object)) {
+            calendar_prepare_fail(progress, rank + 1, SchedulerGraphResult::INVALID_ARGUMENTS);
             return;
         }
-        if (!percounter_prepare_invocation(control, prepare, rank, view, thread_idx)) return;
-        if (__atomic_add_fetch(&prepare->prepared, uint64_t{1}, __ATOMIC_ACQ_REL) == invocation_count)
-            __atomic_store_n(&prepare->prepared_cycles, get_sys_cnt_aicpu(), __ATOMIC_RELEASE);
     }
 }
 
-/**
- * Stop the assistants from taking further work, for a run that has failed
- * elsewhere.
- *
- * They take the next invocation only while `error` reads zero, so a failure
- * this record does not carry leaves them preparing every invocation that is
- * left. The completion gate waits for each of them, so that work is added to
- * a teardown the scheduler watchdog no longer bounds -- long enough, on a
- * graph of any size, for the op-execute timeout to fire and bury the error
- * that started it.
- *
- * First writer wins, as in percounter_graph_prepare_fail: a materialization
- * failure already here names the invocation it happened on, which this does
- * not, so it is the better record of the two.
- */
-inline void percounter_graph_prepare_stop(PercounterControl *control, uint64_t error) {
-    if (control->graph_invocation_count == 0 || error == 0) return;
-    auto *prepare = percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
-    uint64_t expected = 0;
-    __atomic_compare_exchange_n(&prepare->error, &expected, error, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+inline SchedulerGraphResult bind_calendar_graph_task(
+    PercounterControl *control, const CalendarRangeHeader &header, GraphExecution &execution, uint64_t id, int32_t local
+) {
+    auto *base = reinterpret_cast<uint8_t *>(const_cast<CalendarRangeHeader *>(&header));
+    const auto &patch = reinterpret_cast<const CalendarDispatchPatch *>(base + header.patch_offset)[id];
+    const auto &child = execution.task_at(local);
+    const auto &payload = child.payload;
+    auto *args = execution.kernel_arguments(local);
+    if (control->args_dump_offset != 0 && !bind_calendar_args_dump_child(
+                                              percounter_region<void>(control, control->args_dump_offset), id, child,
+                                              &execution, execution.outer_slot->to_descriptor().graph_execution_bytes
+                                          ))
+        return SchedulerGraphResult::INVALID_ARGUMENTS;
+    if (payload.tensor_count != 0)
+        cache_flush_range(payload.tensor_data(), payload.tensor_count * sizeof(*payload.tensor_data()));
+    if (payload.tensor_count + payload.scalar_count != 0)
+        cache_flush_range(args, (payload.tensor_count + payload.scalar_count) * sizeof(*args));
+    if (patch.predicate_extra_offset != 0) {
+        if (!calendar_span<CalendarExecutionExtra>(patch.predicate_extra_offset, 1, header.source_bytes))
+            return SchedulerGraphResult::INVALID_ARGUMENTS;
+        auto *extra = reinterpret_cast<CalendarExecutionExtra *>(base + patch.predicate_extra_offset);
+        extra->predicate_address = reinterpret_cast<uint64_t>(&payload.predicate);
+        cache_flush_range(&payload.predicate, sizeof(payload.predicate));
+        cache_flush_range(extra, sizeof(*extra));
+    }
+    const auto *entries = reinterpret_cast<const uint64_t *>(control->callable_addresses_address);
+    for (uint32_t role = 0; role < PLATFORM_CORES_PER_BLOCKDIM; ++role) {
+        const uint32_t offset = patch.dispatch_offsets[role];
+        if (offset == 0) continue;
+        const auto kernel = child.task.kernel_id[role];
+        if (kernel < 0 || static_cast<uint64_t>(kernel) >= control->callable_addresses_count || entries[kernel] == 0)
+            return SchedulerGraphResult::INVALID_CALLABLE;
+        if (!calendar_span<CalendarDispatch>(offset, 1, header.source_bytes))
+            return SchedulerGraphResult::INVALID_ARGUMENTS;
+        auto *dispatch = reinterpret_cast<CalendarDispatch *>(base + offset);
+        dispatch->kernel_entry = entries[kernel];
+        dispatch->args_address = reinterpret_cast<uint64_t>(args);
+        cache_flush_range(dispatch, sizeof(*dispatch));
+    }
+    return SchedulerGraphResult::OK;
 }
 
-/**
- * The first materialization failure, as a SchedulerGraphResult, or 0.
- *
- * `report` names the invocation it happened on, which only the first reader
- * of a given failure should do: a second line for one failure reads as a
- * second failure.
- */
-inline uint64_t percounter_graph_prepare_error(PercounterControl *control, bool report = true) {
-    if (control->graph_invocation_count == 0) return 0;
-    auto *prepare = percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
-    const uint64_t error = __atomic_load_n(&prepare->error, __ATOMIC_ACQUIRE);
-    if (error != 0 && report) {
-        // Zero where a teardown published the failure rather than an
-        // invocation's own materialization, which names none.
-        const uint64_t claimed = __atomic_load_n(&prepare->error_invocation, __ATOMIC_ACQUIRE);
-        if (claimed == 0) {
-            LOG_ERROR(
-                "A5 HBG calendar: Graph materialization stopped over %" PRIu64 " invocation(s): %" PRIu64,
-                control->graph_invocation_count, error
+inline uint64_t bind_calendar_graphs(
+    Runtime *runtime, PercounterControl *control, PercounterGraphPrepare &progress, const std::atomic<bool> &failed
+) {
+    constexpr uint64_t tasks_per_claim = 16;
+    const auto *invocations = percounter_region<PercounterGraphInvocation>(control, control->graph_invocations_offset);
+    auto *storage = reinterpret_cast<ChipTaskStorage *>(control->graph_storage_address);
+    const auto &header = *percounter_region<CalendarRangeHeader>(control, control->calendar_offset);
+    const auto view = graph_image_view_for_reader(*runtime);
+    uint64_t prepared = 0;
+    while (!failed.load(std::memory_order_acquire) && !calendar_prepare_failed(progress)) {
+        uint64_t id =
+            control->table_task_count + __atomic_fetch_add(&progress.next_task, tasks_per_claim, __ATOMIC_RELAXED);
+        if (id >= control->task_count) break;
+        const uint64_t end = std::min(control->task_count, id + tasks_per_claim);
+        const auto *invocation = std::upper_bound(
+                                     invocations, invocations + control->graph_invocation_count, id,
+                                     [](uint64_t task, const PercounterGraphInvocation &current) {
+                                         return task < current.body_base;
+                                     }
+                                 ) -
+                                 1;
+        while (id < end) {
+            auto *execution = graph_execution_from_outer_slot(storage[invocation->shell_task_id].slot);
+            const auto first = static_cast<int32_t>(id - invocation->body_base);
+            const auto last = static_cast<int32_t>(
+                std::min(end - invocation->body_base, static_cast<uint64_t>(execution->task_count))
             );
-        } else {
-            LOG_ERROR(
-                "A5 HBG calendar: Graph invocation %" PRIu64 " (of %" PRIu64 ") failed to materialize: %" PRIu64,
-                claimed - 1, control->graph_invocation_count, error
-            );
+            GraphImageValue object{};
+            if (!graph_image_decode_framed(view, execution->graph_image_offset, &object) ||
+                !graph_execution_materialize_interval(*execution, view, object, first, last)) {
+                calendar_prepare_fail(progress, invocation - invocations + 1, SchedulerGraphResult::INVALID_ARGUMENTS);
+                return prepared;
+            }
+            for (int32_t local = first; local < last; ++local, ++id) {
+                const auto result = bind_calendar_graph_task(control, header, *execution, id, local);
+                if (result != SchedulerGraphResult::OK) {
+                    calendar_prepare_fail(progress, invocation - invocations + 1, result);
+                    return prepared;
+                }
+                ++prepared;
+            }
+            ++invocation;
         }
     }
-    return error;
+    return prepared;
 }
 
-/** One line per run: how soon the first body was runnable and when the last was. */
-inline void percounter_graph_prepare_report(PercounterControl *control, uint64_t start_cycles) {
-    if (control->graph_invocation_count == 0) return;
-    auto *prepare = percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
-    const uint64_t first = __atomic_load_n(&prepare->first_publish_cycles, __ATOMIC_ACQUIRE);
-    const uint64_t done = __atomic_load_n(&prepare->prepared_cycles, __ATOMIC_ACQUIRE);
-    const auto us = [start_cycles](uint64_t cycles) -> double {
-        if (cycles < start_cycles) return 0.0;
-        return static_cast<double>(cycles - start_cycles) * 1e6 / static_cast<double>(PLATFORM_PROF_SYS_CNT_FREQ);
-    };
-    LOG_INFO(
-        "A5 HBG calendar: %" PRIu64 " Graph invocations prepared %" PRIu64 "; first body published at +%.1f us, "
-        "last at +%.1f us",
-        control->graph_invocation_count, __atomic_load_n(&prepare->prepared, __ATOMIC_ACQUIRE),
-        first != 0 ? us(first) : -1.0, done != 0 ? us(done) : -1.0
-    );
+inline void publish_calendar_graphs(PercounterControl *control) {
+    auto *invocations = percounter_region<PercounterGraphInvocation>(control, control->graph_invocations_offset);
+    auto *storage = reinterpret_cast<ChipTaskStorage *>(control->graph_storage_address);
+    for (uint64_t rank = 0; rank < control->graph_invocation_count; ++rank) {
+        auto &invocation = invocations[rank];
+        auto *execution = graph_execution_from_outer_slot(storage[invocation.shell_task_id].slot);
+        graph_execution_publish_materialized(*execution);
+        if (auto *profile = calendar_graph_profile(control, rank)) {
+            cache_invalidate_range(profile, sizeof(*profile));
+            profile->materialize_end_cycles = get_sys_cnt_aicpu();
+            cache_flush_range(profile, sizeof(*profile));
+        }
+    }
 }
 
 }  // namespace simpler::percounter

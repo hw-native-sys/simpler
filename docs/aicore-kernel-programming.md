@@ -231,6 +231,16 @@ other inputs, including any deferred completion from other producers.
 Calling `get_async_ctx` without enabling deferred completion reports
 `SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED`.
 
+### External ordering constraints on A5 HBG
+
+Ordinary tasks that depend on ordering outside the local DAG (for example,
+publishing or synchronously polling a remote signal) must use
+`args.launch_spec.set_phase_anchor(true)`. The Host preserves their submitted
+position relative to Graph invocations in cold and trained calendars.
+This attribute is independent of deferred completion and does not order
+tasks within the same phase; express local dependencies using DAG edges.
+Tasks recorded inside a Graph already remain inside that invocation.
+
 ### Logical vs physical block_dim
 
 `get_block_num(args)` returns the **logical** block count baked into

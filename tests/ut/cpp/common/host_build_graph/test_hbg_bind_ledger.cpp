@@ -3028,44 +3028,40 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
         const std::vector<uint8_t> image(image_source, image_source + pending.bytes);
         const size_t target_bytes = std::min(pending.bytes, pending.mutable_prefix_bytes);
         if (a5) {
-            ASSERT_LT(target_bytes, pending.bytes);
+            EXPECT_EQ(target_bytes, pending.bytes);
             EXPECT_EQ(fake_.requested_arena_bytes, target_bytes);
+            EXPECT_TRUE(pending.image_references.empty());
 #if __has_include("scheduler/wire_types.h")
-            // Packet construction only. The zero-offset consumption path runs
-            // end to end in the hardware Program packet probe
-            // (tests/st/a2a3/kernel_capture/test_hbg_program_packet.py).
+            // The calendar and epoch are staged as scheduler prerequisites,
+            // independently of the execution image.
             using namespace simpler::percounter;
-            ASSERT_EQ(pending.image_references.size(), 3u);
             const auto *control = calendar_control(runtime);
             ASSERT_NE(control, nullptr);
             const auto base = runtime.dev.scheduler_bootstrap.worker_context_base;
-            const auto &ranges = pending.image_references[0];
-            const auto &indices = pending.image_references[1];
-            const auto &epoch = pending.image_references[2];
-            EXPECT_EQ(ranges.device_field_address, base + offsetof(PercounterControl, calendar_ranges_address));
-            EXPECT_EQ(indices.device_field_address, base + offsetof(PercounterControl, calendar_indices_address));
-            EXPECT_EQ(epoch.device_field_address, base + offsetof(PercounterControl, calendar_epoch_address));
-            ASSERT_LE(target_bytes, ranges.image_offset);
-            EXPECT_EQ(ranges.image_offset % alignof(CalendarRange), 0u);
-            ASSERT_LT(ranges.image_offset, indices.image_offset);
-            ASSERT_LT(indices.image_offset, epoch.image_offset);
-            ASSERT_EQ(epoch.image_offset + sizeof(uint64_t), pending.bytes);
-            uint64_t image_epoch = 0;
-            std::memcpy(&image_epoch, image.data() + epoch.image_offset, sizeof(image_epoch));
-            EXPECT_EQ(image_epoch, control->async_run_epoch);
+            EXPECT_NE(control->async_run_epoch, 0u);
             const auto &calendar_region = pending.prerequisites.front();
+            EXPECT_EQ(reinterpret_cast<uint64_t>(calendar_region.device_target), base + control->calendar_offset);
             CalendarRangeHeader header{};
             ASSERT_GE(calendar_region.bytes, sizeof(header));
             std::memcpy(&header, calendar_region.source, sizeof(header));
-            EXPECT_EQ(header.range_offset, 0u);
-            EXPECT_EQ(header.worker_index_offset, 0u);
+            EXPECT_EQ(header.source_bytes, calendar_region.bytes);
+            ASSERT_LE(header.source_bytes, header.execution_bytes);
+            ASSERT_LE(control->calendar_offset, control->image_bytes);
+            EXPECT_LE(header.execution_bytes, control->image_bytes - control->calendar_offset);
+            ASSERT_GE(header.range_offset, sizeof(header));
+            EXPECT_EQ(header.range_offset % alignof(CalendarRange), 0u);
+            ASSERT_LT(header.range_offset, header.worker_index_offset);
             EXPECT_EQ(
-                indices.image_offset - ranges.image_offset, sizeof(CalendarRange) * std::max(1u, header.range_count)
+                header.worker_index_offset - header.range_offset,
+                sizeof(CalendarRange) * std::max(1u, header.range_count)
             );
             uint32_t last_index = 0;
-            const size_t end = indices.image_offset + sizeof(uint32_t) * (uint64_t{header.worker_count} + 1);
-            ASSERT_LE(end, epoch.image_offset);
-            std::memcpy(&last_index, image.data() + end - sizeof(last_index), sizeof(last_index));
+            const size_t end = header.worker_index_offset + sizeof(uint32_t) * (uint64_t{header.worker_count} + 1);
+            ASSERT_LE(end, calendar_region.bytes);
+            std::memcpy(
+                &last_index, static_cast<const uint8_t *>(calendar_region.source) + end - sizeof(last_index),
+                sizeof(last_index)
+            );
             EXPECT_EQ(last_index, header.range_count);
 #endif
         } else {

@@ -182,11 +182,22 @@ public:
 
     // Covers every kernel role of this launch. A5 HBG can omit deferred
     // completion handling when all roles are declared synchronous.
-    bool may_defer() const { return may_defer_; }
-    void set_may_defer(bool v) { may_defer_ = v; }
+    bool may_defer() const { return (flags_ & MAY_DEFER) != 0; }
+    void set_may_defer(bool v) { set_flag(MAY_DEFER, v); }
+
+    // Preserve the submitted order relative to Graph invocations for an
+    // ordinary task with ordering constraints outside the local DAG.
+    bool phase_anchor() const { return (flags_ & PHASE_ANCHOR) != 0; }
+    void set_phase_anchor(bool v) { set_flag(PHASE_ANCHOR, v); }
 
 private:
     int16_t block_num_{1};
     bool require_sync_start_{false};
-    bool may_defer_{false};
+    static constexpr uint8_t MAY_DEFER = 1u << 0;
+    static constexpr uint8_t PHASE_ANCHOR = 1u << 1;
+    uint8_t flags_{0};
+
+    void set_flag(uint8_t flag, bool v) {
+        flags_ = v ? static_cast<uint8_t>(flags_ | flag) : static_cast<uint8_t>(flags_ & ~flag);
+    }
 };

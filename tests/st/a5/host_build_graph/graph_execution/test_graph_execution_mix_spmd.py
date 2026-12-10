@@ -114,9 +114,9 @@ class TestGraphExecutionMixSpmdHostBuildGraphA5(SceneTestCase):
         assert len(captures) == 1, captures
         data = read_perf_data(captures[0])
         assert data["scheduler_model"] == CALENDAR_MODEL
-        ranges = data["calendar_task_events"]["range_records"]
-        observed_shells = {event["graph_shell_id"] for event in ranges if event["kind"] == "graph_ready_observed"}
-        assert len(observed_shells) == 3
+        boundaries = data["calendar_task_events"]["boundary_records"]
+        receipts = {event["boundary"] for event in boundaries if event["kind"] == "sync_all_received"}
+        assert receipts == {1, 2, 3, 4}
         cohorts = defaultdict(list)
         for row in data["tasks"]:
             cohorts[row["task_id"]].append(row)

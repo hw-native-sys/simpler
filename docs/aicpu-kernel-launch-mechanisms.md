@@ -233,8 +233,10 @@ a separate section of the same packet. The native AICPU entry checks the
 section bounds before restoration. A3 restores the mutable prefix to the working
 arena and binds the device fields to their offsets in the RTS snapshot. Large
 images use partitioned cache maintenance; all participants finish before reference
-repair and task initialization release scheduling. On A5 HBG, the entry restores the mutable task prefix to its working arena and
-publishes direct references to the Calendar ranges, worker indices and run epoch. When direct references are present, the
+repair and task initialization release scheduling. On A5 HBG, the entry restores
+the mutable task prefix to its working arena. Ordered prerequisite copies stage
+the Calendar and run epoch in scheduler state, and AICPU assembles the
+executable lane calendars before START. When direct references are present, the
 snapshot data starts at an actual 64-byte-aligned device address. Simpler
 retains this arena separately so it stays valid through device retirement and
 any retained model use. Simulation delivers the image through a synchronous copy.

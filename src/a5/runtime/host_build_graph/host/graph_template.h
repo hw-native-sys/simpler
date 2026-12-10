@@ -128,7 +128,6 @@ inline TemplateResult build_graph_template(
         task.prefetch = shape.prefetch;
         if (!dummy) task.timing_slot = shape.timing_slot;
         task.sink = !has_consumer[static_cast<size_t>(i)];
-        if (task.sink) next.sink_subtask_total += task.subtask_total;
         if (!dummy && task.may_defer) next.defer_rows += task.subtask_total;
         next.executable_blocks += task.block_num;
         next.mix_task_count += placement == TaskPlacement::MIX;

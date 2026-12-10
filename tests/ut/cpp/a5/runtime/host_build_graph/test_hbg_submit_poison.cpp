@@ -76,6 +76,36 @@ protected:
     }
 };
 
+TEST_F(HbgSubmitPoisonTest, PhaseAnchorIsAnIndependentHostOnlyAttribute) {
+    CoreTaskArgs args;
+    EXPECT_FALSE(args.launch_spec.phase_anchor());
+    EXPECT_FALSE(args.launch_spec.may_defer());
+    args.launch_spec.set_phase_anchor(true);
+    args.launch_spec.set_may_defer(true);
+    EXPECT_TRUE(args.launch_spec.phase_anchor());
+    args.launch_spec.set_may_defer(false);
+    EXPECT_TRUE(args.launch_spec.phase_anchor());
+
+    orch.begin_scope();
+    MixedKernels kernels{};
+    kernels.aiv0_kernel_id = 0;
+    const auto anchored = orch.submit_task(kernels, args).task_id();
+    ASSERT_TRUE(anchored.is_valid());
+    ASSERT_EQ(orch.phase_anchors, (std::vector<int32_t>{anchored.local_id()}));
+    EXPECT_FALSE(sm_handle->header->tasks.get_slot_state_by_task_id(anchored.local_id()).may_defer);
+
+    args.launch_spec.set_phase_anchor(false);
+    args.launch_spec.set_may_defer(true);
+    const auto deferred = orch.submit_task(kernels, args).task_id();
+    ASSERT_TRUE(deferred.is_valid());
+    EXPECT_EQ(orch.phase_anchors, (std::vector<int32_t>{anchored.local_id()}));
+    EXPECT_TRUE(sm_handle->header->tasks.get_slot_state_by_task_id(deferred.local_id()).may_defer);
+    orch.end_scope();
+
+    ASSERT_TRUE(orch.init(sm_handle->sm_base, gm_heap.data(), gm_heap.size(), CHIP_DEFAULT_GRAPH_TASKS));
+    EXPECT_TRUE(orch.phase_anchors.empty());
+}
+
 TEST_F(HbgSubmitPoisonTest, EveryDeviceReadFieldIsWrittenOverPoison) {
     poison_task_table();
     orch.begin_scope();

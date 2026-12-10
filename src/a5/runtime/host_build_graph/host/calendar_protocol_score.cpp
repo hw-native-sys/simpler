@@ -36,14 +36,13 @@ bool evaluate_calendar_protocol(
     const auto &layout = prepared->layout;
 
     std::vector<CalendarRowProtocol> rows(plan.rows.size());
-    // A late MIX acquire is available on the ordinary, non-deferred path.
-    const bool plain = std::none_of(phase.tasks.begin(), phase.tasks.end(), [](const TaskInput &task) {
-        return task.may_defer || task.has_predicate || task.active_mask == 0 ||
-               task.timing_slot != TASK_TIMING_SLOT_NONE;
+    const bool plain_run = std::none_of(phase.tasks.begin(), phase.tasks.end(), [](const TaskInput &task) {
+        return task.may_defer || task.timing_slot != TASK_TIMING_SLOT_NONE;
     });
     const uint32_t workers = clusters * calendar_detail::lane_count;
     for (uint32_t worker = 0; worker < workers; ++worker) {
         const bool cube = worker < clusters;
+        const bool plain = plain_run && layout.plain_workers[worker];
         const uint32_t end = plan.indices[worker + 1];
         for (uint32_t i = plan.indices[worker]; i < end; ++i) {
             const auto row = prepared->row(i);

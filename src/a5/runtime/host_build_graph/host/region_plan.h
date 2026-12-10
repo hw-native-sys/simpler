@@ -67,7 +67,6 @@ struct PercounterLayout {
     uint64_t profile_buffers_offset;
     uint64_t aicpu_profile_offset;
     uint64_t graph_profiles_offset;
-    uint64_t graph_ready_timing_offset;
     uint64_t task_records_offset;
     uint64_t task_record_stride;
     uint64_t scalar_records_offset;
@@ -99,7 +98,6 @@ struct HostGraphTemplate {
     std::vector<HostBodyTask> tasks;
     std::vector<int32_t> fanin_offsets;
     std::vector<int32_t> fanin_indices;
-    uint64_t sink_subtask_total{0};
     uint64_t executable_blocks{0};
     uint64_t mix_task_count{0};
     uint64_t defer_rows{0};
@@ -127,7 +125,8 @@ struct ExternalAddresses {
 inline bool plan_layout(
     uint64_t table_task_count, uint64_t block_total, PercounterLayout *layout, uint32_t cluster_count,
     uint64_t mix_task_count = 0, const GraphLayoutInput &graph = {}, uint64_t defer_rows = 0,
-    uint32_t profiling_level = 0, bool uses_cluster_input_share = false, uint32_t task_timing_workers = 0
+    uint32_t profiling_level = 0, bool uses_cluster_input_share = false, uint32_t task_timing_workers = 0,
+    uint32_t boundary_count = 0
 ) {
     if (layout == nullptr || cluster_count == 0 || cluster_count > SCHEDULER_CLUSTER_CAPACITY ||
         task_timing_workers > SCHEDULER_WORKER_CAPACITY || graph.body_task_count > UINT32_MAX ||
@@ -142,7 +141,10 @@ inline bool plan_layout(
     next.task_record_capacity = static_cast<uint32_t>(std::min(block_total, uint64_t{65536}));
     if (profiling_level >= 2) {
         constexpr uint32_t events_per_block = 12;
-        next.event_record_capacity = std::min(next.task_record_capacity, 2048U) * events_per_block;
+        const uint64_t event_capacity =
+            uint64_t{std::min(next.task_record_capacity, 2048U)} * events_per_block + uint64_t{boundary_count} * 3;
+        if (event_capacity > UINT32_MAX) return false;
+        next.event_record_capacity = static_cast<uint32_t>(event_capacity);
     }
     next.task_count = task_count;
     next.table_task_count = table_task_count;
@@ -160,7 +162,7 @@ inline bool plan_layout(
     };
 #define PERCOUNTER_RESERVE(count, type, field) reserve((count), sizeof(type), alignof(type), next.field)
     if (!PERCOUNTER_RESERVE(1, PercounterControl, control_offset) ||
-        !PERCOUNTER_RESERVE(table_task_count, uint64_t, sinks_offset) ||
+        !PERCOUNTER_RESERVE(graph.invocation_count == 0 ? table_task_count : 0, uint64_t, sinks_offset) ||
         !PERCOUNTER_RESERVE(task_count, PercounterCounter, counters_offset) ||
         !PERCOUNTER_RESERVE(cluster_count, pto2::resident::AsyncSdmaSubmissionGuard, sdma_guards_offset) ||
         (graph.invocation_count != 0 &&
@@ -201,10 +203,7 @@ inline bool plan_layout(
         return false;
 #undef PERCOUNTER_RESERVE
     next.profiling_upload_bytes = cursor;
-    const uint64_t ready_records = graph.body_task_count / PERCOUNTER_GRAPH_SLICE_TASKS + graph.invocation_count;
-    if ((ready_records != 0 &&
-         !reserve(ready_records, sizeof(PercounterGraphReadyTiming), 64, next.graph_ready_timing_offset)) ||
-        !scheduler_layout_checked_align(
+    if (!scheduler_layout_checked_align(
             uint64_t{next.task_record_capacity} * percounter_task_record_bytes(profiling_level), 64,
             &next.task_record_stride
         ) ||
@@ -288,6 +287,9 @@ struct TaskInput {
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
     bool barrier_resources_available{false};
     bool may_defer{false};
+    bool phase_anchor{false};
+
+    bool can_move_between_phases() const { return !may_defer && !phase_anchor; }
 };
 
 // Fold only top-level joins with no payload, predicate or sync-start.
@@ -367,8 +369,9 @@ inline bool build_tables(
             consumed[producer] = true;
         }
     }
-    for (size_t id = 0; id < tasks.size(); ++id)
-        if (!tasks[id].inline_completed && !consumed[id]) sinks[control->sink_count++] = id;
+    if (graph.invocation_count == 0)
+        for (size_t id = 0; id < tasks.size(); ++id)
+            if (!tasks[id].inline_completed && !consumed[id]) sinks[control->sink_count++] = id;
 
     auto *templates = region_at<PercounterGraphTemplate>(base, layout.graph_templates_offset);
     for (size_t i = 0; i < graph.template_count; ++i)
@@ -377,7 +380,6 @@ inline bool build_tables(
     auto *graph_profiles =
         profiling == nullptr ? nullptr : region_at<PercounterGraphProfile>(profiling, layout.graph_profiles_offset);
     uint64_t body_id = tasks.size();
-    uint64_t ready_timing_offset = layout.graph_ready_timing_offset;
     for (size_t rank = 0; rank < graph.invocation_count; ++rank) {
         const auto &invocation = graph.invocations[rank];
         if (invocation.template_index >= graph.template_count || invocation.shell_task_id < 0 ||
@@ -393,10 +395,6 @@ inline bool build_tables(
         if (graph_profiles != nullptr) {
             graph_profiles[rank].body_base = body_id;
             graph_profiles[rank].shell_task_id = static_cast<uint64_t>(invocation.shell_task_id);
-            graph_profiles[rank].ready_timing_offset = ready_timing_offset;
-            ready_timing_offset +=
-                ((body.tasks.size() + PERCOUNTER_GRAPH_SLICE_TASKS - 1) / PERCOUNTER_GRAPH_SLICE_TASKS) *
-                sizeof(PercounterGraphReadyTiming);
         }
         body_id += body.tasks.size();
     }

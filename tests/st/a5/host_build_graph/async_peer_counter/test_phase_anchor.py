@@ -1,0 +1,99 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""An ordinary synchronous remote waiter remains behind the Graph that publishes its peer signal."""
+
+import pytest
+import torch
+from simpler.task_interface import ArgDirection as D
+from simpler.task_interface import CallConfig, CommBufferSpec, DataType, TaskArgs, TensorArgType
+from simpler.worker import Worker
+
+from simpler_setup.scene_test import _pto_isa_compile_cache_token, compile_chip_callable_spec
+
+from .helpers import HERE, SIGNAL_WORDS, close_after_failure, l3_case, stage
+
+pytestmark = [
+    pytest.mark.platforms(["a5sim", "a5"]),
+    pytest.mark.runtime("host_build_graph"),
+    pytest.mark.device_count(2),
+]
+
+
+def compile_phase_anchor(platform):
+    spec = {
+        "orchestration": {
+            "source": str(HERE / "kernels/orchestration/phase_anchor.cpp"),
+            "function_name": "aicpu_orchestration_entry",
+            "signature": [D.INOUT, D.INOUT, D.SCALAR, D.SCALAR],
+        },
+        "incores": [
+            {
+                "func_id": 0,
+                "source": str(HERE / "kernels/aiv/phase_anchor.cpp"),
+                "core_type": "aiv",
+                "signature": [D.INOUT] * 2,
+            }
+        ],
+    }
+    return compile_chip_callable_spec(
+        spec, platform, "host_build_graph", (str(HERE), platform, "phase_anchor", _pto_isa_compile_cache_token())
+    )
+
+
+@l3_case
+def test_graph_phase_anchor_peer_wait_cold_and_hot(st_platform, st_device_ids):
+    callable_ = compile_phase_anchor(st_platform)
+    worker = Worker(
+        level=3,
+        platform=st_platform,
+        runtime="host_build_graph",
+        device_ids=list(map(int, st_device_ids[:2])),
+        num_sub_workers=0,
+    )
+    results = [torch.zeros(SIGNAL_WORDS, dtype=torch.int32).share_memory_() for _ in range(2)]
+    zeros = torch.zeros(SIGNAL_WORDS, dtype=torch.int32)
+    try:
+        handle = worker.register(callable_)
+        worker.init()
+        staging = [worker.create_buffer(SIGNAL_WORDS * 4) for _ in range(2)]
+        for buffer in staging:
+            stage(buffer, zeros)
+
+        def orchestrate(orch, _args, _config):
+            domain = orch.get_or_allocate_domain(
+                name="phase_anchor",
+                members=[0, 1],
+                window_size=SIGNAL_WORDS * 4,
+                buffers=[CommBufferSpec(name="signal", dtype="int32", count=SIGNAL_WORDS, nbytes=SIGNAL_WORDS * 4)],
+                retain_after_run=True,
+            )
+            for rank in range(2):
+                orch.copy_to(domain[rank].buffers["signal"], staging[rank])
+            for rank in range(2):
+                args = TaskArgs()
+                args.add_tensor(
+                    domain[rank].buffers["signal"].tensor((SIGNAL_WORDS,), DataType.INT32), TensorArgType.INOUT
+                )
+                args.add_tensor(
+                    worker.make_tensor_arg(results[rank], (SIGNAL_WORDS,), DataType.INT32), TensorArgType.INOUT
+                )
+                args.add_scalar(domain.device_context(rank))
+                args.add_scalar(rank)
+                orch.submit_next_level(handle, args, CallConfig(), worker=rank)
+
+        # Keep the callable, domain and inputs stable across the cold and PGO
+        # rounds so the hot path can use the trained phase membership.
+        for _ in range(6):
+            for result in results:
+                result.zero_()
+            worker.submit(orchestrate, config=CallConfig()).wait(timeout=30)
+            assert [int(result[0]) for result in results] == [1, 1]
+    finally:
+        close_after_failure(worker)

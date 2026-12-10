@@ -389,6 +389,7 @@ static bool prepare_task(
     out->slot_state->active_mask = active_mask;
     out->slot_state->task_attrs = task_attrs;
     out->slot_state->may_defer = args.launch_spec.may_defer();
+    if (args.launch_spec.phase_anchor()) orch->phase_anchors.push_back(out->alloc_result.task_id);
     out->slot_state->task_kind = active_mask.is_empty() ? TaskKind::DUMMY : TaskKind::KERNEL;
     orch->ready_queue_populations.add_task(active_mask, task_attrs, out->slot_state->task_kind);
     // payload.fanin_count is left untouched here: submit_task_common zeroes it before

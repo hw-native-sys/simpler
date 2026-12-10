@@ -1912,6 +1912,7 @@ void aicpu_orchestration_entry(const ChipTaskArgs& orch_args) {
                 params_t28.add_inout(ext_draft_moe_workspace);
                 params_t28.add_scalar(query_tokens_inline330114);
                 params_t28.add_scalar(draft_moe_workspace_ctx);
+                params_t28.launch_spec.set_phase_anchor(true);
                 params_t28.launch_spec.set_block_num(spmd_core_num);
                 rt_submit_aiv_task(34, params_t28);
                 ret__tmp_v0_guarded_0_1 = sublayer_inline342945;
@@ -1948,6 +1949,7 @@ void aicpu_orchestration_entry(const ChipTaskArgs& orch_args) {
                 params_t29.add_inout(x_next_inline342933);
                 params_t29.add_scalar(query_tokens_inline330114);
                 params_t29.add_scalar(draft_moe_workspace_ctx);
+                params_t29.launch_spec.set_phase_anchor(true);
                 params_t29.launch_spec.set_block_num(spmd_core_num_1);
                 params_t29.launch_spec.set_require_sync_start(true);
                 MixedKernels mixed_29 = {35, 36, 36};
@@ -5411,6 +5413,7 @@ void aicpu_orchestration_entry(const ChipTaskArgs& orch_args) {
                     params_t130.add_inout(ext_target_fwd_moe_workspace);
                     params_t130.add_scalar(local_moe_tokens_inline344011);
                     params_t130.add_scalar(target_fwd_moe_workspace_ctx);
+                    params_t130.launch_spec.set_phase_anchor(true);
                     params_t130.launch_spec.set_block_num(spmd_core_num_4);
                     rt_submit_aiv_task(144, params_t130);
                     ret__tmp_v0_guarded_0_8 = sublayer_inline383418;
@@ -5447,6 +5450,7 @@ void aicpu_orchestration_entry(const ChipTaskArgs& orch_args) {
                     params_t131.add_inout(next_hidden_inline344055);
                     params_t131.add_scalar(local_moe_tokens_inline344011);
                     params_t131.add_scalar(target_fwd_moe_workspace_ctx);
+                    params_t131.launch_spec.set_phase_anchor(true);
                     params_t131.launch_spec.set_block_num(spmd_core_num_5);
                     params_t131.launch_spec.set_require_sync_start(true);
                     MixedKernels mixed_131 = {145, 146, 146};
@@ -9682,6 +9686,7 @@ void aicpu_orchestration_entry(const ChipTaskArgs& orch_args) {
                     params_t259.add_inout(ext_target_fwd_moe_workspace);
                     params_t259.add_scalar(local_moe_tokens_inline383944);
                     params_t259.add_scalar(target_fwd_moe_workspace_ctx);
+                    params_t259.launch_spec.set_phase_anchor(true);
                     params_t259.launch_spec.set_block_num(spmd_core_num_6);
                     rt_submit_aiv_task(144, params_t259);
                     ret__tmp_v0_guarded_0_21 = sublayer_inline423928;
@@ -9718,6 +9723,7 @@ void aicpu_orchestration_entry(const ChipTaskArgs& orch_args) {
                     params_t260.add_inout(next_hidden_inline383993);
                     params_t260.add_scalar(local_moe_tokens_inline383944);
                     params_t260.add_scalar(target_fwd_moe_workspace_ctx);
+                    params_t260.launch_spec.set_phase_anchor(true);
                     params_t260.launch_spec.set_block_num(spmd_core_num_7);
                     params_t260.launch_spec.set_require_sync_start(true);
                     MixedKernels mixed_260 = {145, 146, 146};

@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "common/chip_swimlane_extension.h"
+#include "common/calendar_phase_exchange.h"
 #include "common/launch_entry_args.h"
 #include "host/scheduler_notifications.h"
 
@@ -332,6 +333,9 @@ public:
     using AcquireSplitStaging = int (*)(
         void *runner_ctx, uint32_t slot, size_t input_bytes, size_t retained_bytes, void **input, void **retained
     );
+
+    void set_calendar_phase_group(const CalendarPhaseGroup *group) { calendar_phase_group_ = group; }
+    const CalendarPhaseGroup *calendar_phase_group() const { return calendar_phase_group_; }
 
     bool launch_owns_execution_image() const { return ops_->launch_owns_execution_image; }
     CalendarFeedbackMode calendar_feedback_mode() const { return calendar_feedback_mode_; }
@@ -680,4 +684,5 @@ private:
     std::optional<DiagnosticConfig> diagnostics_;
     AcquireSplitStaging acquire_split_staging_;
     CalendarFeedbackMode calendar_feedback_mode_;
+    const CalendarPhaseGroup *calendar_phase_group_{nullptr};
 };

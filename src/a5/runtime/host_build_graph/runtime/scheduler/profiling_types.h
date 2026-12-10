@@ -19,7 +19,7 @@ enum class ProfilePhase : uint8_t {
     Resolve,
     Fanin,
     LoadBinding,
-    ExecuteRange,
+    ExecuteLane,
     Complete,
     Step,
     Claim,
@@ -49,8 +49,7 @@ enum class ProfilePhase : uint8_t {
     TraceFinishBarrier,
     BypassStoreIssue,
     DsbDdr,
-    RangeEnter,
-    RangeExit,
+    BoundarySync,
     MixRendezvous,
     OutputFence,
     SocSramRead,
@@ -77,8 +76,8 @@ constexpr const char *profile_phase_name(ProfilePhase kind) {
         return "scalar_percounter_probe_fanin";
     case ProfilePhase::LoadBinding:
         return "scalar_percounter_load_calendar_binding";
-    case ProfilePhase::ExecuteRange:
-        return "scalar_percounter_calendar_execute_range";
+    case ProfilePhase::ExecuteLane:
+        return "scalar_percounter_calendar_execute_lane";
     case ProfilePhase::Complete:
         return "scalar_percounter_publish_completion";
     case ProfilePhase::Step:
@@ -137,10 +136,8 @@ constexpr const char *profile_phase_name(ProfilePhase kind) {
         return "scalar_bypass_store_issue";
     case ProfilePhase::DsbDdr:
         return "scalar_dsb_ddr";
-    case ProfilePhase::RangeEnter:
-        return "scalar_calendar_range_enter";
-    case ProfilePhase::RangeExit:
-        return "scalar_calendar_range_exit";
+    case ProfilePhase::BoundarySync:
+        return "scalar_calendar_boundary_sync";
     case ProfilePhase::MixRendezvous:
         return "scalar_calendar_mix_rendezvous";
     case ProfilePhase::OutputFence:
@@ -186,8 +183,8 @@ struct PercounterTaskTiming {
     uint64_t dispatch;
     uint64_t start;
     union {
-        uint64_t finish;          // L3/L4 post-fence timestamp.
-        uint32_t l2_range_index;  // L2 identifies consecutive calls in the same per-lane range.
+        uint64_t finish;        // L3/L4 post-fence timestamp.
+        uint32_t l2_row_index;  // L2 position in the continuous lane calendar.
     };
     TaskId task_token;
     uint64_t entry;
@@ -206,7 +203,10 @@ struct PercounterL2TaskTiming {
     PercounterWaitObservation wait;
 };
 
-inline constexpr uint64_t percounter_task_record_bytes(uint32_t level) {
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    inline constexpr uint64_t percounter_task_record_bytes(uint32_t level) {
     return level == 2 ? sizeof(PercounterL2TaskTiming) : sizeof(PercounterTaskTiming);
 }
 
@@ -228,11 +228,7 @@ enum class PercounterTaskEventKind : uint32_t {
     DeferredCompletionIssue,
     DeferPollBegin,
     DeferSignalReady,
-    RangeEnterBegin,
-    GraphReadyObserved,
-    RangeEntered,
     SkippedRowWait,
-    // L2 local intervals use cycles for entry and detail for return.
     HandoffLoadBinding,
     HandoffWaitBarrier,
     HandoffPrefetchBinding,
@@ -240,7 +236,9 @@ enum class PercounterTaskEventKind : uint32_t {
     HandoffRelayBarrier,
     HandoffSpillRow,
     HandoffMixArrival,
-    RangeExitWait,
+    SyncAllIssued,
+    SyncAllReceived,
+    CalendarExitWait,
 };
 
 struct PercounterTaskEvent {
