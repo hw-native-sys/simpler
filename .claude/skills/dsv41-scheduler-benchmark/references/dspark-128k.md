@@ -109,22 +109,34 @@ native Markov path publishes proposals into it. Record the initial prefix and ac
 for every rank. Use the selected Lib manifest sampling for daily parity
 and record shorter sampling explicitly.
 
-## Paired scheduler comparisons
+## Paired scheduler timing
 
-Freeze the same inputs and business kernels for both runtime versions and
-prepare both on CPU. For a scheduler A/B, keep the same physical cards and
-rank mapping across all passes. Warm up within each pass and collect five
-timed dispatches per pass in A, B, B, A order. The
-[onboard reservation rule](../../../rules/running-onboard.md) requires
-a separate submission for each pass on the shared queue. Record each
-pass's `TASK_DEVICE` and keep its warmup samples out of the comparison.
+The native `run` above provides daily-style timing and device IDs. Use
+paired scheduler deltas from this entrypoint for diagnosis. A synchronized
+comparison also needs device-side release evidence for every timed dispatch.
 
-Before each measured dispatch, synchronize all participating ranks on the
-device. Start the measured interval after the synchronized release, and
-retain evidence that every rank passed the gate for that dispatch. The
-[device-start gate](../scripts/device_start_gate.py) covers EP2. For EP8,
-use a verified eight-rank gate and retain matching evidence for all eight
-ranks. Label timings without this evidence as diagnostic.
+For a short diagnostic A/B, prepare four fresh pass directories (`A1`, `B1`,
+`B2`, `A2`) on CPU under their respective runtime environments. For each
+pass set `PASS_DIR` to its directory and `EP` to the card count (2 or 8).
+
+```bash
+"$PYTHON" "$SCRIPT" prepare --lib "$LIB" --output "$PASS_DIR" --ep "$EP" --batch "$BATCH" --rounds 5
+```
+
+This freezes five measured rounds while retaining the Lib manifest warmup.
+Replay each prepared directory once in A, B, B, A order, holding the input,
+business kernels, physical cards and rank mapping fixed. Follow the
+[onboard reservation rule](../../../rules/running-onboard.md) and submit
+each pass separately. Keep its `prepared.json`, `raw-result.json` (including
+the allocated devices), and queue task ID and log in that pass's directory.
+Save the log with `task-submit --log "$TASK_ID" > "$PASS_DIR/device.log"`
+after the task completes.
+The default prepare command still uses the Lib manifest sampling.
+
+For an EP2 experiment that records and checks device-side synchronization,
+follow the [pinned historical TP2 start-gate workflow](https://github.com/hw-native-sys/simpler/blob/d805d5a6721b32ab4cec6be075fd8fa567415fd1/.claude/skills/dsv41-scheduler-benchmark/references/dspark-8k.md#graph-calendar-key-comparison-on-ep2).
+A synchronized scheduler comparison requires release evidence for every
+rank and every timed dispatch. Use a separately verified gate for EP8.
 
 ## Timing, trace and Ideal
 
@@ -218,10 +230,10 @@ Check the user-wide queue quota before each submission. After both jobs finish,
 run `compare --exact "$TRIAL/exact/first-1" --bucket "$TRIAL/bucket/first-1"
 --output "$TRIAL/comparison.json"` with the same adapter.
 The comparison checks that each dispatch has one 32-row Markov cache
-lookup per rank. Confirm that `trained_before_sampling` is true before
-interpreting performance deltas. For a formal scheduler A/B comparison,
-use the device-start gate for both arms and pass `--require-start-gate`
-to the comparison command.
+lookup per rank. This TP1 recipe is a functional smoke test. The comparison
+records whether the cache was trained before sampling and whether it could
+verify device-start gate evidence. The synchronized EP2 workflow is the
+pinned historical TP2 recipe above.
 
 ## Optional prefill requests
 

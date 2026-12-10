@@ -171,8 +171,9 @@ def prepare(args, daily, case):
     if (output / "prepared.json").exists():
         raise ValueError("use a new output directory")
     original = golden.run
-    manifest = daily.load_manifest("a5")
-    sampling = manifest["sampling"]
+    sampling = dict(daily.load_manifest("a5")["sampling"])
+    if args.rounds is not None:
+        sampling["rounds"] = args.rounds
     os.environ["PYPTO_BENCH"] = "0"
     os.environ["PYPTO_LIB_A5_RUNTIME"] = args.runtime
     prepared = None
@@ -589,12 +590,15 @@ def main():
     parser.add_argument(
         "--batch", type=int, choices=(8, 64), help="Requests per card for inspect or prepare (default: 8)"
     )
+    parser.add_argument("--rounds", type=int, help="Measured rounds to freeze at prepare time (default: Lib manifest)")
     parser.add_argument("--runtime", choices=tuple(ARTIFACT_RUNTIME), default="host_build_graph")
     parser.add_argument("--trace-level", type=int, choices=(1, 2, 3, 4), default=1)
     parser.add_argument("--trace-root", type=Path, help="Existing capture tree to scan with export-trace")
     args = parser.parse_args()
     if args.batch is not None and args.stage not in ("inspect", "prepare"):
         parser.error("--batch applies to inspect and prepare. Replay uses the batch in the prepared bundle.")
+    if args.rounds is not None and (args.stage != "prepare" or args.rounds < 1):
+        parser.error("--rounds requires prepare and a positive measured round count")
     args.output = args.output.resolve()
     if args.stage == "export-trace":
         if args.trace_root is not None:

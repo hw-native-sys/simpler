@@ -61,6 +61,53 @@ class DSparkBenchmarkTests(unittest.TestCase):
         self.assertEqual(large["device_count"], default["device_count"])
         self.assertEqual(large["case_id"], default["case_id"].replace("-b8-", "-b64-"))
 
+    def test_prepare_freezes_optional_round_count(self):
+        defaults = {"rounds": 100, "warmup": 10}
+        runtime = {"decode": "host_build_graph"}
+        golden = SimpleNamespace(ScalarSpec=object, TensorSpec=object, runner=Mock(), run=Mock())
+        modules = {"golden": golden, "cloudpickle": Mock(), "torch": Mock()}
+        daily = SimpleNamespace(
+            load_manifest=lambda platform: {"sampling": defaults},
+            cached_native_only=nullcontext,
+            write_json=Mock(),
+        )
+
+        def run_entry(*args, **kwargs):
+            golden.run(specs=[], config={})
+            return {"_draft_hc_head_reference": Mock()}
+
+        previous = Path.cwd()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            golden.run.return_value = SimpleNamespace(passed=True, work_dir=str(root / "build"))
+            try:
+                with (
+                    patch.dict("sys.modules", modules),
+                    patch.dict(os.environ),
+                    patch.object(bench, "run_entry", run_entry),
+                    patch.object(bench, "apply_fixture", return_value={}),
+                    patch.object(bench, "compile_cached", return_value=runtime),
+                ):
+                    for rounds, expected in ((None, 100), (5, 5)):
+                        with self.subTest(rounds=rounds):
+                            args = SimpleNamespace(
+                                output=root / str(expected),
+                                lib=root,
+                                ep=2,
+                                stage="prepare",
+                                batch=8,
+                                rounds=rounds,
+                                lib_commit="lib",
+                                runtime="host_build_graph",
+                            )
+                            bench.prepare(args, daily, bench.make_case(2))
+                            self.assertEqual(
+                                daily.write_json.call_args.args[1]["sampling"], {"rounds": expected, "warmup": 10}
+                            )
+            finally:
+                os.chdir(previous)
+        self.assertEqual(defaults, {"rounds": 100, "warmup": 10})
+
     def test_replay_failures_preserve_diagnostics(self):
         run_arguments = {}
         head_dtype = object()
@@ -119,7 +166,7 @@ class DSparkBenchmarkTests(unittest.TestCase):
             meta = {
                 "case": bench.make_case(8),
                 "fixture": {"initial_draft_count": 0, "batch_per_card": 8, "target_rows_per_card": 32},
-                "sampling": {"warmup": 3, "rounds": 4},
+                "sampling": {"warmup": 3, "rounds": 5},
                 "runtime_dir": str(output),
             }
             modules = {
@@ -138,7 +185,7 @@ class DSparkBenchmarkTests(unittest.TestCase):
                     patch.dict(os.environ, TASK_DEVICE="0,1,2,3,4,5,6,7"),
                     patch.object(bench, "run_entry", native_entry),
                     patch.object(
-                        bench, "restore_inouts_between_dispatches", return_value=nullcontext(SimpleNamespace(count=7))
+                        bench, "restore_inouts_between_dispatches", return_value=nullcontext(SimpleNamespace(count=8))
                     ),
                 ):
                     with self.assertRaisesRegex(AssertionError, "Compact slot token"):
@@ -148,6 +195,7 @@ class DSparkBenchmarkTests(unittest.TestCase):
                     self.assertEqual(payload["benchmark"]["device_wall_samples"], [{"0": [9000.0]}])
                     self.assertEqual(run_arguments["golden_data"], str(output / "frozen/data"))
                     self.assertEqual(run_arguments["window_memory_source"], "device")
+                    self.assertEqual(os.environ["PYPTO_BENCH_ROUNDS"], "5")
                     stats = None
                     with self.assertRaisesRegex(RuntimeError, "collected no timing samples"):
                         bench.replay(args, daily, meta)
