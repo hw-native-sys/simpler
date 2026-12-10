@@ -39,6 +39,9 @@ struct AicpuExecutor {
     std::atomic<int32_t> hs_release_arrived_{0};
     std::atomic<int32_t> hs_thread_seq_{0};
     std::atomic<int32_t> init_failure_arrived_{0};
+    std::atomic<int32_t> graph_setup_arrived_{0};
+    std::atomic<int32_t> graph_binding_arrived_{0};
+    bool prepare_graphs_{false};
 
     int32_t aicpu_thread_num_{0};
 
@@ -91,6 +94,7 @@ struct AicpuExecutor {
     // Configure the discovered cores and publish READY, between the handshake
     // and register release. Leader only.
     int32_t post_handshake_init(Runtime *runtime);
+    void prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nthreads);
     // Publish READY to the workers that this thread discovered.
     void publish_partition(Runtime *runtime, int32_t tidx, int32_t nthreads);
     // Whether this runtime accepts the published bootstrap. A rejection still

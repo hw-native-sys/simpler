@@ -212,10 +212,8 @@ static_assert(std::is_standard_layout_v<GraphScalarInheritance>);
 static_assert(sizeof(GraphScalarInheritance) == 4, "the image's scalar section assumes this layout");
 static_assert(std::is_trivially_copyable_v<GraphSubTask>);
 static_assert(std::is_standard_layout_v<GraphSubTask>);
-// graph_pack_image assigns this struct field by field, so its interior padding
-// is the one part of the sub-task section no writer reaches. Nothing reads it
-// either, but pinning the size makes a new field's padding cost visible in the diff
-// that adds it rather than silently.
+// graph_pack_image writes the fields over a zeroed image. Keep the size and
+// padding of every sub-task visible in changes to the wire layout.
 static_assert(sizeof(GraphSubTask) == 80, "a GraphSubTask field changed the wire layout");
 static_assert(offsetof(GraphSubTask, active_mask) == 12);
 static_assert(std::is_trivially_copyable_v<GraphPredicate>);

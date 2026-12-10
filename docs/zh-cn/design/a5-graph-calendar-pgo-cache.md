@@ -46,6 +46,8 @@ Graph 的录制、复用与校验继续用 `graph_key` 和 Config 身份。`grap
 
 冷路径继续使用现有初始 Calendar、设备采样和 Host PGO。待训练记录与已发布计划使用同一个完整键，兼容的并发准备可以共享已构造的初始计划，同一键由一个在途训练拥有采样。单次 bind 内有多个匹配调用时，沿用由最后一个匹配调用提供样本的规则。成功完成且样本有效后发布不可变的 `CalendarPlan`。bind 失败、执行失败或样本无效时，待训练记录随现有资源清理释放，后续提交可以重新训练。
 
+普通日历与 Graph body 共用局部 Vector lane 重排候选。Host 只在候选 lane 的前序行与采样一致时使用实测就绪时间，尝试把独立 Vector block 移到同一后继同步任务之前、有效就绪时间更早的 lane。重排不改变任务依赖、block 编号或同步 cohort，且必须通过完整日历协议回放，预测耗时不得增加。AICPU 仍按 Host 决定的布局展开，不引入 Graph 专用排布逻辑。
+
 每个调用使用本次 Graph 独立物化实参、kernel entry 和 predicate，并使用本次准备的计数器，按现有 Graph 边界规则执行。可跨调用共享不可变的计划和调度行布局。已 bind 的运行和直接 replay 继续执行其已准备的镜像。实际 SoC SRAM 计数槽租约继续在 bind 时申请并校验。 [Graph 镜像与逐次绑定](https://github.com/hw-native-sys/simpler/blob/e5c0a697e90f100bb2d4445d1b8afda7f54ed3cb/src/a5/runtime/percounter/host/calendar_image.h#L313-L375) · [现有训练流程](https://github.com/hw-native-sys/simpler/blob/e5c0a697e90f100bb2d4445d1b8afda7f54ed3cb/src/a5/runtime/percounter/host/calendar_cache.h#L130-L170)
 
 ## 实施落点

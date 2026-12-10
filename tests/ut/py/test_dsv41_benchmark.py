@@ -323,6 +323,99 @@ class DSparkBenchmarkTests(unittest.TestCase):
         self.assertEqual(trace.lookup_keys[7], ["markov"])
         self.assertEqual(trace.lookups_per_launch[1], {7: 1})
 
+    def test_calendar_comparison_verifies_matching_start_gate_epochs(self):
+        adapter_spec = importlib.util.spec_from_file_location(
+            "dspark_calendar_hash", SCRIPT.with_name("dspark_calendar_hash.py")
+        )
+        assert adapter_spec is not None and adapter_spec.loader is not None
+        adapter = importlib.util.module_from_spec(adapter_spec)
+        with patch.dict("sys.modules", {"dspark_benchmark": bench}):
+            adapter_spec.loader.exec_module(adapter)
+        order = list(adapter.ACTIVE_REQUESTS) * 4
+        common = dict.fromkeys(
+            ("case", "fixture", "lib_commit", "fixture_source_sha256", "fixture_inputs_sha256"), "same"
+        )
+        common.update(sampling={"warmup": 8, "rounds": 8}, business_kernel_sha256={"kernel": "same"})
+
+        def make_arm(path, mode, gate):
+            path.mkdir(exist_ok=True)
+            (path / "prepared.json").write_text(json.dumps({**common, "calendar_mode": mode}))
+            (path / "device-status.json").write_text(
+                json.dumps(
+                    {
+                        "devices": [0, 1],
+                        "passed": True,
+                        "inout_resets": len(order),
+                        "active_requests_order": order,
+                        "runtime_identity": "same",
+                        "started_at_ns": 1,
+                        "command": [],
+                    }
+                )
+            )
+            kind = "graph_args" if mode == "exact" else "graph_bucket"
+            lines = []
+            for inv, count in enumerate(order, 1):
+                key = str(count) if mode == "exact" else "shared"
+                for rank in range(2):
+                    pid = 10 + rank
+                    miss = inv <= (4 if mode == "exact" else 1)
+                    lines.append(f"A5 calendar: {'MISS' if miss else 'HIT'} rows=32 pid={pid} kind={kind} key={key}")
+                    if miss:
+                        lines.append(f"A5 calendar: STORE rows=32 pid={pid} kind={kind} key={key} training_us=5")
+                    fields = f"pid={pid} inv={inv}"
+                    lines.extend(
+                        (
+                            f"[STRACE] name=chip.run.runner_run.aicpu_launch {fields} ts=1000",
+                            f"[STRACE] name=chip.run.runner_run.device_wall {fields} dev_id={rank}",
+                            f"[STRACE] name=chip.run.runner_run.aicore_wall {fields} dur=10000 "
+                            "aicore_start_cycle=120 aicore_cnt_hz=100000000",
+                        )
+                    )
+                    if gate:
+                        lines.append(
+                            f"[{gate}_START_GATE] epoch={inv} peer_epoch={inv} device={rank} rank={rank} "
+                            "gate_begin_cycles=10 gate_end_cycles=100"
+                        )
+            (path / "benchmark.strace.log").write_text("\n".join(lines) + "\n")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = SimpleNamespace(
+                exact=root / "exact",
+                bucket=root / "bucket",
+                output=root / "result.json",
+                reference_outputs=None,
+                require_start_gate=True,
+            )
+            tensor = Mock()
+            tensor.numel.return_value = 1
+            outputs = {count: dict.fromkeys(adapter.OUTPUTS, tensor) for count in adapter.ACTIVE_REQUESTS}
+            torch = SimpleNamespace(load=Mock(return_value=outputs), equal=Mock(return_value=True))
+            with patch.dict("sys.modules", {"torch": torch}):
+                for gate, kind in (("CALENDAR", "calendar"), ("DEVICE", "device")):
+                    with self.subTest(gate=gate):
+                        make_arm(args.exact, "exact", gate)
+                        make_arm(args.bucket, "bucket", gate)
+                        adapter.compare(args)
+                        result = json.loads(args.output.read_text())
+                        self.assertTrue(result["start_gate_verified"])
+                        self.assertTrue(result["within_performance_limits"])
+                        self.assertEqual(result["verified_start_gate_epochs_per_rank"], {kind: len(order)})
+                make_arm(args.exact, "exact", "CALENDAR")
+                make_arm(args.bucket, "bucket", "DEVICE")
+                with self.assertRaisesRegex(ValueError, "differ in verified_start_gate_epochs_per_rank"):
+                    adapter.compare(args)
+                make_arm(args.bucket, "bucket", None)
+                with self.assertRaisesRegex(ValueError, "missing matching"):
+                    adapter.compare(args)
+                args.require_start_gate = False
+                make_arm(args.exact, "exact", None)
+                adapter.compare(args)
+                result = json.loads(args.output.read_text())
+                self.assertFalse(result["start_gate_verified"])
+                self.assertFalse(result["within_performance_limits"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -257,6 +257,7 @@ inline bool graph_execution_storage_bytes(
 // host snapshot), and no view is ever stored where another thread could read it
 // after its owner returned. `graph_image_view.h` holds the view and its decoders.
 struct GraphImageView;
+struct GraphImageValue;
 
 // On A2/A3, M initializes and publishes the shell, then copies the recorded fanin
 // into the execution before publishing the first prepared task prefix.
@@ -273,6 +274,16 @@ GraphMaterializeResult graph_execution_materialize_slice(
     ChipTaskSlotState &outer_slot, GraphExecution &execution, const GraphImageView &image, int32_t max_tasks,
     int32_t *tasks_materialized = nullptr
 );
+
+// A scheduler that materializes the whole Graph before dispatch may validate
+// the argument partition once, write disjoint intervals, then publish on join.
+bool graph_execution_check_partition(
+    const GraphExecution &execution, const GraphImageView &image, const GraphImageValue &object
+);
+bool graph_execution_materialize_interval(
+    GraphExecution &execution, const GraphImageView &image, const GraphImageValue &object, int32_t begin, int32_t end
+);
+void graph_execution_publish_materialized(GraphExecution &execution);
 
 // M release-publishes the shell after initializing its execution header. A caller
 // may arrive before that publication; nullptr is valid and external readiness

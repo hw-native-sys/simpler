@@ -1082,6 +1082,11 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
         if not calendar_capture or level < 2 or scheduler_task_producer != "aicore":
             raise ValueError("calendar_task_events requires an AICore-produced HBG calendar L2 or higher capture")
         calendar_events_raw = calendar_scheduler_view.parse_capture(data["calendar_task_events"])
+    calendar_task_ranges = {}
+    if "calendar_task_id_ranges" in data:
+        if not calendar_capture or level != 1:
+            raise ValueError("calendar_task_id_ranges requires a level 1 HBG calendar capture")
+        calendar_task_ranges = calendar_scheduler_view.parse_calendar_task_ranges(data["calendar_task_id_ranges"])
     decode_task_id_fields = runtime.task_id_fields
 
     def task_id_fields(task_token, core_id, run_epoch):
@@ -1249,7 +1254,7 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
             _track(record.get("claim_start_cycles", 0))
             _track(record.get("kernel_start_cycles", 0))
             _track(record.get("wait_start_cycles", 0))
-        for record in calendar_events_raw["range_records"]:
+        for record in calendar_events_raw["boundary_records"]:
             _track(record["cycles"])
             _track(record.get("end_cycles", 0))
     for thread_records in sched_phases_raw:
@@ -1283,7 +1288,8 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
         "shutdown_start_cycles",
         "shutdown_end_cycles",
         "materialize_start_cycles",
-        "graph_watermark_published_cycles",
+        "graph_prepare_start_cycles",
+        "graph_prepare_end_cycles",
         "materialize_end_cycles",
     )
     for record in lifecycle_raw:
@@ -1371,7 +1377,9 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
             r2s_cycles = int(r2s_cycles)
             run_epoch = int(run_epoch)
             core_id = int(core_id)
-            task_token = int(task_token)
+            task_token = calendar_scheduler_view.calendar_task_token(
+                calendar_task_ranges.get(run_epoch, ()), int(task_token)
+            )
             start_us = _to_us(int(start_cycles))
             end_us = _to_us(int(end_cycles))
             receive_us = _to_us(int(start_cycles) - r2s_cycles)
@@ -2613,6 +2621,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             ("Publish core READY", "ready_publish_start_time_us", "ready_publish_end_time_us"),
             ("Observe run completion", "observe_start_time_us", "observe_end_time_us"),
             ("Wait for shutdown", "shutdown_start_time_us", "shutdown_end_time_us"),
+            ("Prepare Calendar", "graph_prepare_start_time_us", "graph_prepare_end_time_us"),
             ("Materialize Graph", "materialize_start_time_us", "materialize_end_time_us"),
         )
         seen_threads = set()
@@ -2635,8 +2644,9 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             shell = record.get("graph_shell_id")
             if shell is not None:
                 identity["graph_shell_id"] = shell
-            if "watermark" in record:
-                identity["watermark"] = record["watermark"]
+            if "graph_tasks_prepared" in record:
+                identity["graph_tasks_prepared"] = record["graph_tasks_prepared"]
+                identity["calendar_bytes_written"] = record["calendar_bytes_written"]
             for name, start_field, end_field in lifecycle_intervals:
                 start = float(record.get(start_field, 0.0))
                 end = float(record.get(end_field, 0.0))
@@ -2655,10 +2665,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                     }
                 )
 
-            for field, label in (
-                ("graph_watermark_published_time_us", "Graph watermark published"),
-                ("sinks_observed_time_us", "Sinks and deferred completions observed"),
-            ):
+            for field, label in (("sinks_observed_time_us", "Sinks and deferred completions observed"),):
                 if field in record and record[field] >= 0:
                     events.append(
                         {

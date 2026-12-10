@@ -125,8 +125,7 @@ void check_calendar_worker(int worker_id, CoreType type, bool assigned) {
     constexpr int workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
     struct Calendar {
         CalendarRangeHeader header;
-        uint32_t indices[workers + 1];
-        CalendarRange ranges[2];
+        CalendarLane lanes[workers];
         CalendarExecutionRow row;
         CalendarDispatch dispatch;
         CalendarExecutionExtra extra;
@@ -143,15 +142,17 @@ void check_calendar_worker(int worker_id, CoreType type, bool assigned) {
     control.calendar_offset = offsetof(Image, calendar);
     control.image_bytes = sizeof(image);
     auto &calendar = image.calendar;
-    calendar.header = {workers, offsetof(Calendar, indices), offsetof(Calendar, ranges), 2};
+    calendar.header.worker_count = workers;
+    calendar.header.lanes_offset = offsetof(Calendar, lanes);
+    calendar.header.source_bytes = sizeof(Calendar);
+    calendar.header.execution_bytes = sizeof(Calendar);
     // Workers 0 (AIC) and 3 (AIV) each execute a single row.
-    for (int i = 1; i <= workers; ++i)
-        calendar.indices[i] = i <= 3 ? 1 : 2;
-    for (auto &range : calendar.ranges) {
-        range.rows_offset = offsetof(Calendar, row);
-        range.row_count = 1;
-        range.binding_offset = offsetof(Calendar, dispatch);
+    for (int lane : {0, 3}) {
+        calendar.lanes[lane].rows_offset = offsetof(Calendar, row);
+        calendar.lanes[lane].row_count = 1;
+        calendar.lanes[lane].business_end = 1;
     }
+    calendar.row.dispatch_and_barriers = offsetof(Calendar, dispatch);
     calendar.row.block_count = 1;
     DispatchPayload arguments{};
     auto kernel = +[](int64_t *args) {
@@ -159,8 +160,7 @@ void check_calendar_worker(int worker_id, CoreType type, bool assigned) {
     };
     calendar.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
     calendar.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
-    calendar.dispatch.extra_offset = offsetof(Calendar, extra) - offsetof(Calendar, dispatch);
-    calendar.extra.shell_task_id = -1;
+    calendar.dispatch.extra_offset = offsetof(Calendar, extra);
 
     auto runtime = std::make_unique<Runtime>();
     runtime->set_worker_count(workers);

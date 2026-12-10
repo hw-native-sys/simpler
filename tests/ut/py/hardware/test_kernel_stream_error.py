@@ -30,7 +30,7 @@ _RESIDENT_TIMEOUT_SIGNATURES = (
     r"simpler_aicpu_exec: aicpu_execute failed with rc=-100(?!\d)",
 )
 _RESIDENT_PROGRESS_TIMEOUT_LOG = (
-    "A5 HBG calendar: no progress; 0 of 1 sinks complete, 0 deferred completions outstanding"
+    "A5 HBG calendar: no progress; 0 of 1 completion credits observed, 0 deferred completions outstanding"
 )
 _RESIDENT_TIMEOUT_LOG = f"aicpu_execute: runtime failed with rc=-100\n{_RESIDENT_PROGRESS_TIMEOUT_LOG}\n"
 _RESIDENT_TIMEOUT_PROFILE = {
@@ -42,7 +42,7 @@ _RESIDENT_OBSERVERS = ["prepare", "launch", "peek", "caller_sync"]
 _RESIDENT_SHAPES = ((4, 2), (1, 0), (7, 0), (7, 2))
 
 
-def _resident_timeout_evidence(logs):
+def _resident_timeout_evidence(logs, *, graph=False):
     runtime_errors, progress_timeouts = [], []
     root = logs.resolve()
     for path in sorted(logs.rglob("*.log")):
@@ -52,19 +52,33 @@ def _resident_timeout_evidence(logs):
             item = {"path": str(path.relative_to(logs)), "line": line}
             if any(re.search(pattern, line) for pattern in _RESIDENT_TIMEOUT_SIGNATURES):
                 runtime_errors.append(item)
-            if _RESIDENT_PROGRESS_TIMEOUT_LOG in line:
+            if graph:
+                match = re.search(
+                    r"A5 HBG calendar: no progress; (\d+) of (\d+) completion credits observed, "
+                    r"0 deferred completions outstanding",
+                    line,
+                )
+                if match:
+                    observed, target = map(int, match.groups())
+                    # This fixture has one Graph with an entry and an exit
+                    # boundary, and one stalled AIV task. Only the boundary
+                    # reporter can publish credit before the exit releases
+                    # the lanes. The target includes all three lanes per cluster.
+                    if observed in (1, 2) and target > 2 and (target - 2) % 3 == 0:
+                        progress_timeouts.append(item)
+            elif _RESIDENT_PROGRESS_TIMEOUT_LOG in line:
                 progress_timeouts.append(item)
     assert runtime_errors, f"No calendar device -100 signature in owned log directory {logs}"
     assert progress_timeouts, f"No calendar progress timeout in owned log directory {logs}"
     return runtime_errors + progress_timeouts
 
 
-def _wait_for_resident_timeout_evidence(logs, shape):
+def _wait_for_resident_timeout_evidence(logs, shape, *, graph=False):
     started = time.monotonic()
     deadline = started + 5.0
     while True:
         try:
-            evidence = _resident_timeout_evidence(logs)
+            evidence = _resident_timeout_evidence(logs, graph=graph)
         except (AssertionError, FileNotFoundError):
             evidence = []
         remaining = deadline - time.monotonic()
@@ -269,6 +283,37 @@ def test_resident_timeout_accepts_its_owned_device_status(tmp_path, signature):
     status = signature.removesuffix(r"(?!\d)")
     (tmp_path / "device.log").write_text(f"{status}\n{_RESIDENT_PROGRESS_TIMEOUT_LOG}\n")
     assert len(_resident_timeout_evidence(tmp_path)) == 2
+
+
+@pytest.mark.parametrize(
+    "observed,target,outstanding,qualified",
+    [
+        (1, 110, 0, True),
+        (2, 110, 0, True),
+        (1, 5, 0, True),
+        (0, 1, 0, False),
+        (0, 110, 0, False),
+        (3, 110, 0, False),
+        (110, 110, 0, False),
+        (2, 109, 0, False),
+        (1, 110, 1, False),
+    ],
+)
+def test_graph_timeout_requires_its_boundary_and_lane_credit_evidence(
+    tmp_path, observed, target, outstanding, qualified
+):
+    (tmp_path / "device.log").write_text(
+        "aicpu_execute: runtime failed with rc=-100\n"
+        f"A5 HBG calendar: no progress; {observed} of {target} completion credits observed, "
+        f"{outstanding} deferred completions outstanding\n"
+    )
+    if qualified:
+        assert len(_resident_timeout_evidence(tmp_path, graph=True)) == 2
+        with pytest.raises(AssertionError, match="No calendar progress timeout"):
+            _resident_timeout_evidence(tmp_path)
+    else:
+        with pytest.raises(AssertionError, match="No calendar progress timeout"):
+            _resident_timeout_evidence(tmp_path, graph=True)
 
 
 @pytest.mark.parametrize(
@@ -1002,8 +1047,10 @@ def test_kernel_error_reaches_caller_stream(runtime, error_origin, failure, requ
         assert observed["scheduler_runtime_mode"] == 5, observed
         assert observed["scheduler_mode_publish_count"] > 0, observed
         if failure:
-            assert observed["resident_timeout_evidence"], observed
-            _resident_timeout_evidence(logs)
+            assert observed["resident_timeout_evidence"], _resident_failure_context(
+                logs, result.stdout, result.stderr, records
+            )
+            _resident_timeout_evidence(logs, graph=True)
 
 
 @pytest.mark.requires_hardware
@@ -1178,7 +1225,7 @@ def _probe(arch, runtime, error_origin, device, failure, output):
     rc = lib.aclrtSynchronizeStreamWithTimeout(caller, 60000)
     elapsed = time.monotonic() - started
     evidence = (
-        _wait_for_resident_timeout_evidence(Path(os.environ["ASCEND_PROCESS_LOG_PATH"]), (4, 2))
+        _wait_for_resident_timeout_evidence(Path(os.environ["ASCEND_PROCESS_LOG_PATH"]), (4, 2), graph=True)
         if calendar_graph and failure
         else []
     )

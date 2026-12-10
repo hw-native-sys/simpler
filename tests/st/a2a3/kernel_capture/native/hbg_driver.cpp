@@ -30,8 +30,8 @@ using capture_test::check;
 using capture_test::require;
 
 static uint64_t expected_image_references() {
-    // A2/A3 binds the initial task table. A5 binds Calendar ranges, worker indices and the run epoch.
-    return std::strcmp(get_platform(), "a2a3") == 0 ? 1u : 3u;
+    // A2/A3 binds the initial task table. A5 stages the Calendar as a separate metadata region.
+    return std::strcmp(get_platform(), "a2a3") == 0 ? 1u : 0u;
 }
 
 static std::vector<uint8_t> read(const char *path) {

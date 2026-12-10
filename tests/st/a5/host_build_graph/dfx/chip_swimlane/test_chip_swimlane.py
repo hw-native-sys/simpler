@@ -112,10 +112,8 @@ def test_l1_rotates_and_reuses_buffers(st_platform, st_device_ids, tmp_path):
 
 def _check_task_milestones(milestones, blocks, level):
     assert milestones["dropped"] == milestones["unmatched_deferred_updates"] == 0
-    range_records = milestones["range_records"]
-    if level >= 3:
-        assert range_records
-    assert all(record["cycles"] > 0 for record in range_records)
+    boundary_records = milestones["boundary_records"]
+    assert all(record["cycles"] > 0 for record in boundary_records)
     per_block = defaultdict(list)
     for event in milestones["records"]:
         if event["kind"] in (
@@ -142,7 +140,7 @@ def _check_task_milestones(milestones, blocks, level):
         assert kernel["cycles"] <= kernel["finish_cycles"] <= completion["cycles"]
         if level == 2:
             assert kernel["finish_cycles"] == kernel["cycles"]
-            assert kernel["range_index"] >= 0 and 0 < kernel["row_begin_cycles"] <= kernel["dispatch_cycles"]
+            assert kernel["row_index"] >= 0 and 0 < kernel["row_begin_cycles"] <= kernel["dispatch_cycles"]
         if level >= 3:
             assert by_kind["row_begin"]["cycles"] <= by_kind["inputs_ready"]["cycles"] <= by_kind["ready"]["cycles"]
             assert by_kind["ready"]["cycles"] <= kernel["dispatch_cycles"]
@@ -205,6 +203,10 @@ def test_profile_levels(st_platform, st_device_ids, tmp_path, levels):
                     assert timing["finish_boundary"] == ("kernel_return" if level == 2 else "output_fence")
                     assert {(r[0], r[1], r[4]) for r in timing["records"]} == {(r[0], r[2], r[6]) for r in rows}
                     _check_task_milestones(raw["calendar_task_events"], blocks, level)
+                    assert all(
+                        event["kind"] == "calendar_exit_wait" and event["boundary"] == 0
+                        for event in raw["calendar_task_events"]["boundary_records"]
+                    )
                     assert any(
                         0 < r["ready_publish_start_cycles"] <= r["ready_publish_end_cycles"]
                         for r in raw["aicpu_lifecycle_records"]
@@ -240,7 +242,7 @@ def test_profile_levels(st_platform, st_device_ids, tmp_path, levels):
                         }
                         assert binding_tasks and binding_tasks <= {row[1] for row in rows}
                         assert {
-                            "scalar_percounter_calendar_execute_range",
+                            "scalar_percounter_calendar_execute_lane",
                             "scalar_soc_sram_add_issue",
                             "scalar_ssbuf_store",
                         } <= kinds

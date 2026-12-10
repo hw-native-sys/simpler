@@ -261,7 +261,7 @@ public:
         // the storage those banks name is safe to free is the one question
         // `release_backing` asks, and it is asked below.
         {
-            std::lock_guard<std::mutex> lk(quarantine_mu_);
+            std::scoped_lock lk(quarantine_mu_);
             for (auto &parked : quarantined_)
                 parked.release();
         }
@@ -401,7 +401,7 @@ public:
         // and there is nothing here that could tell the two apart.
         if (!reservation.held()) return false;
         {
-            std::lock_guard<std::mutex> lk(quarantine_mu_);
+            std::scoped_lock lk(quarantine_mu_);
             for (auto &parked : quarantined_) {
                 if (parked.held()) continue;
                 parked = std::move(reservation);
@@ -425,7 +425,7 @@ public:
      */
     bool reclaim(uint64_t run_epoch) {
         if (run_epoch == 0) return false;
-        std::lock_guard<std::mutex> lk(quarantine_mu_);
+        std::scoped_lock lk(quarantine_mu_);
         for (auto &parked : quarantined_) {
             if (!parked.held() || parked.run_epoch() != run_epoch) continue;
             parked.release();
@@ -436,7 +436,7 @@ public:
 
     /** Banks held for a stop proof that never came. */
     size_t quarantined_banks() const {
-        std::lock_guard<std::mutex> lk(quarantine_mu_);
+        std::scoped_lock lk(quarantine_mu_);
         size_t held = 0;
         for (const auto &parked : quarantined_) {
             if (parked.held()) held++;

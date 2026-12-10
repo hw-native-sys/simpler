@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include "calendar_phases.h"
+#include "calendar_lane_refinement.h"
 #include "calendar_protocol_score.h"
 #include "calendar_template.h"
 #include "common/host_api.h"
@@ -39,6 +40,16 @@ namespace simpler::percounter {
 using CalendarKey = std::vector<uint64_t>;
 
 enum class CalendarKeyKind : uint64_t { OUTER, GRAPH_ARGS, GRAPH_BUCKET };
+
+inline CalendarKey make_ordinary_phase_key(uint64_t outer_signature, const CalendarPhase &phase) {
+    CalendarKey key{static_cast<uint64_t>(CalendarKeyKind::OUTER), outer_signature, phase.task_ids.size()};
+    key.insert(key.end(), phase.task_ids.begin(), phase.task_ids.end());
+    for (const auto &fanins : phase.fanins) {
+        key.push_back(fanins.size());
+        key.insert(key.end(), fanins.begin(), fanins.end());
+    }
+    return key;
+}
 
 inline const char *calendar_key_kind_name(CalendarKeyKind kind) {
     switch (kind) {
@@ -138,12 +149,76 @@ graph_structure_difference(const HostGraphTemplate &expected, const HostGraphTem
     return std::nullopt;
 }
 
+struct SampledCalendar {
+    std::shared_ptr<const CalendarPlan> plan;
+    std::vector<CalendarRowCost> costs;
+};
+
+inline constexpr size_t CALENDAR_COHORT_SAMPLE_COUNT = 3;
+
+inline bool calendar_sample_cohort(const TaskInput &task) {
+    return task.sync_start && !task.inline_completed && !task.has_predicate && !task.may_defer;
+}
+
+struct CalendarCohortSamples {
+    uint64_t group_id{0};
+    uint64_t seed_id{0};
+    std::vector<std::vector<CalendarRowCost>> observations;
+
+    void add(uint64_t group, uint64_t seed, std::vector<CalendarRowCost> sample) {
+        if (group_id != group || seed_id != seed ||
+            (!observations.empty() && observations.front().size() != sample.size())) {
+            observations.clear();
+            group_id = group;
+            seed_id = seed;
+        }
+        observations.push_back(std::move(sample));
+    }
+};
+
+// A synchronized task can include waiting for its peers in its measured
+// occupancy. Keep a complete real observation of the least delayed cohort,
+// rather than independently minimizing its individual blocks across runs.
+// Ordinary and asynchronous tasks retain the first observation.
+inline std::vector<CalendarRowCost> calendar_cohort_costs(
+    const std::vector<TaskInput> &tasks, const calendar_detail::Shape &shape,
+    const std::vector<std::vector<CalendarRowCost>> &observations
+) {
+    auto costs = observations.front();
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        if (!calendar_sample_cohort(tasks[i])) continue;
+        const auto &task = shape.tasks[i];
+        const size_t begin = task.first_row;
+        const size_t count = task.role_count * static_cast<uint32_t>(tasks[i].block_num);
+        const auto latency = [&](const std::vector<CalendarRowCost> &sample) {
+            std::pair<uint64_t, uint64_t> result{};
+            for (size_t row = begin; row < begin + count; ++row) {
+                const auto value = sample[row].output_latency();
+                result.first = std::max(result.first, value);
+                result.second += value;
+            }
+            return result;
+        };
+        auto best = latency(costs);
+        for (size_t n = 1; n < observations.size(); ++n) {
+            const auto value = latency(observations[n]);
+            if (value >= best) continue;
+            best = value;
+            std::copy_n(observations[n].begin() + begin, count, costs.begin() + begin);
+        }
+    }
+    return costs;
+}
+
 struct CalendarCache {
     std::mutex mutex;
     std::unordered_map<uint64_t, HostGraphTemplate> graph_structures;
     std::unordered_map<CalendarKey, uint64_t, CalendarKeyHash> outer_signatures;
     std::map<CalendarKey, std::weak_ptr<const CalendarPlan>> training;
-    std::unordered_map<CalendarKey, std::shared_ptr<const CalendarPlan>, CalendarKeyHash> plans;
+    std::unordered_map<CalendarKey, CalendarCohortSamples, CalendarKeyHash> cohort_samples;
+    std::unordered_map<CalendarKey, SampledCalendar, CalendarKeyHash> plans;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> ordinary_phase_placements;
+    std::map<std::pair<uint64_t, uint64_t>, std::vector<uint32_t>> collective_phase_placements;
 };
 
 inline std::shared_ptr<void> make_calendar_cache() { return std::make_shared<CalendarCache>(); }
@@ -194,7 +269,7 @@ inline CalendarKey make_calendar_key(
             {task.active_mask, static_cast<uint64_t>(task.block_num), static_cast<uint64_t>(task.subtask_count),
              task.sync_start, task.inline_completed, static_cast<uint64_t>(task.fanin_count),
              static_cast<uint64_t>(task.graph_invocation), task.has_predicate, task.barrier_resources_available,
-             task.may_defer, static_cast<uint64_t>(task.timing_slot)}
+             task.may_defer, task.phase_anchor, static_cast<uint64_t>(task.timing_slot)}
         );
         for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane) {
             if ((task.active_mask & (1U << lane)) != 0) key.push_back(metadata[id].kernel_ids[lane]);
@@ -225,6 +300,36 @@ inline std::optional<CalendarRowCost> calendar_sample_cost(const CalendarTiming 
     };
 }
 
+inline constexpr CalendarEventCosts calendar_event_costs{
+    .row_prepare_cycles = 55,
+    .direct_observe_cycles = 1010,
+    .fanin_credit_cycles = 1750,
+    .fanin_observe_cycles = 1550,
+    .entry_cycles = 249,
+    .done_publish_cycles = 46,
+    .retire_after_occupancy_cycles = 59,
+    .barrier_entry_cycles = 200,
+    .barrier_exit_cycles = 200,
+};
+inline constexpr CalendarPriorityCosts calendar_priority_costs{
+    .row_cycles = calendar_event_costs.row_prepare_cycles + calendar_event_costs.entry_cycles +
+                  calendar_event_costs.retire_after_occupancy_cycles,
+    .observation_cycles = calendar_event_costs.fanin_observe_cycles * 3 / 2,
+    .credit_cycles = calendar_event_costs.direct_observe_cycles * 3 / 2,
+};
+inline constexpr CalendarPlacementOptions
+ranked_calendar_options(uint64_t window = 0, bool backfill = false, uint32_t vector_batches = 1) {
+    return {
+        .block_order = CalendarBlockOrder::LONGEST_OUTPUT_FIRST,
+        .priority_window_cycles = window,
+        .ranking = CalendarPriority::WORK_AND_WAIT,
+        .fill_wait_gaps = backfill,
+        .independent_vector_batches = vector_batches,
+        .side_branch_window = PLATFORM_PROF_SYS_CNT_FREQ / 5000,
+        .stable_mix_blocks = true,
+    };
+}
+
 struct CalendarTraining {
     std::shared_ptr<CalendarCache> cache;
     CalendarKey key;
@@ -233,12 +338,14 @@ struct CalendarTraining {
     std::vector<TaskInput> tasks;
     std::vector<int32_t> fanin;
     bool owns_training{false};
-    bool allow_fused_fanins{false};
+    bool cache_prepared_prefix{false};
+    bool retain_costs{false};
     bool allow_cross_group_handoffs{true};
+    std::optional<uint64_t> sample_group;
 
     ~CalendarTraining() {
         if (!owns_training) return;
-        const std::lock_guard<std::mutex> lock(cache->mutex);
+        const std::scoped_lock lock(cache->mutex);
         cache->training.erase(key);
     }
 
@@ -314,67 +421,88 @@ struct CalendarTraining {
             costs[order[i]] = *cost;
             deferred_rows += records[i].defer_register != 0;
         }
-        constexpr CalendarEventCosts event_costs{
-            .row_prepare_cycles = 55,
-            .direct_observe_cycles = 1010,
-            .fanin_credit_cycles = 1750,
-            .fanin_observe_cycles = 1550,
-            .entry_cycles = 249,
-            .done_publish_cycles = 46,
-            .retire_after_occupancy_cycles = 59,
-            .barrier_entry_cycles = 200,
-            .barrier_exit_cycles = 200,
-        };
+        std::vector<std::vector<CalendarRowCost>> complete_samples;
+        if (sample_group) {
+            calendar_detail::Shape shape;
+            if (!calendar_detail::describe(tasks, cluster_count, costs, &shape)) {
+                LOG_WARN("A5 calendar: invalid cohort sample costs");
+                return;
+            }
+            {
+                const std::scoped_lock lock(cache->mutex);
+                auto &pending = cache->cohort_samples[key];
+                pending.add(*sample_group, calendar_plan_id(*baseline), std::move(costs));
+                LOG_INFO(
+                    "A5 calendar: COHORT_SAMPLE count=%zu target=%zu pid=%d key=%016" PRIx64,
+                    pending.observations.size(), CALENDAR_COHORT_SAMPLE_COUNT, getpid(), calendar_key_id(key)
+                );
+                if (pending.observations.size() < CALENDAR_COHORT_SAMPLE_COUNT) return;
+                complete_samples = std::move(pending.observations);
+                cache->cohort_samples.erase(key);
+            }
+            costs = calendar_cohort_costs(tasks, shape, complete_samples);
+        } else {
+            const std::scoped_lock lock(cache->mutex);
+            cache->cohort_samples.erase(key);
+        }
         uint64_t baseline_cycles = 0;
         const auto training_start = std::chrono::steady_clock::now();
-        const bool score_protocol = allow_fused_fanins;
-        const auto phase = score_protocol ? event_phase() : CalendarPhase{};
+        const auto phase = event_phase();
         using namespace range_calendar_detail;
         const auto score = [&](const CalendarPlan &plan, uint64_t *cycles, const PreparedOrdinaryCalendar *prepared) {
-            if (score_protocol)
-                return evaluate_calendar_protocol(
-                    phase, cluster_count, plan, costs, event_costs, cycles, true, prepared
-                );
-            return evaluate_calendar_events(tasks, cluster_count, plan, costs, event_costs, cycles);
+            return evaluate_calendar_protocol(
+                phase, cluster_count, plan, costs, calendar_event_costs, cycles, true, prepared
+            );
         };
         if (!score(*baseline, &baseline_cycles, nullptr)) {
             LOG_WARN("A5 calendar: could not evaluate the sampled placement");
             return;
         }
+        std::vector<uint64_t> sample_baselines;
+        for (const auto &sample : complete_samples) {
+            uint64_t cycles = 0;
+            if (!evaluate_calendar_protocol(
+                    phase, cluster_count, *baseline, sample, calendar_event_costs, &cycles, true
+                ))
+                return;
+            sample_baselines.push_back(cycles);
+        }
+        auto selected_sample_scores = sample_baselines;
+        // The combined low-wait costs are not one measured execution. Require
+        // every candidate to also improve or tie the seed on each complete
+        // observation before using the combined whole-calendar prediction.
+        const auto passes_samples = [&](const CalendarPlan &plan, const PreparedOrdinaryCalendar *prepared) {
+            std::vector<uint64_t> scores;
+            for (size_t i = 0; i < complete_samples.size(); ++i) {
+                uint64_t cycles = 0;
+                if (!evaluate_calendar_protocol(
+                        phase, cluster_count, plan, complete_samples[i], calendar_event_costs, &cycles, true, prepared
+                    ) ||
+                    cycles > sample_baselines[i])
+                    return false;
+                scores.push_back(cycles);
+            }
+            selected_sample_scores = std::move(scores);
+            return true;
+        };
 
         struct Variant {
             const char *name;
             CalendarPlacementOptions placement;
         };
-        constexpr uint64_t side_branch_window = PLATFORM_PROF_SYS_CNT_FREQ / 5000;
-        constexpr auto ranked = [](uint64_t window = 0, bool backfill = false, uint32_t vector_batches = 1) {
-            return CalendarPlacementOptions{
-                .block_order = CalendarBlockOrder::LONGEST_OUTPUT_FIRST,
-                .priority_window_cycles = window,
-                .ranking = CalendarPriority::WORK_AND_WAIT,
-                .fill_wait_gaps = backfill,
-                .independent_vector_batches = vector_batches,
-            };
-        };
         constexpr Variant variants[] = {
             {"submission", {}},
-            {"wait_aware", ranked()},
-            {"backfill", ranked(20000, true)},
-            {"vector_2", ranked(20000, true, 2)},
-            {"vector_4", ranked(20000, true, 4)},
-            {"vector_8", ranked(20000, true, 8)},
-            {"vector_16", ranked(20000, true, 16)},
-            {"vector_4_early", ranked(0, false, 4)},
-            {"vector_8_early", ranked(0, false, 8)},
+            {"wait_aware", ranked_calendar_options()},
+            {"backfill", ranked_calendar_options(20000, true)},
+            {"vector_2", ranked_calendar_options(20000, true, 2)},
+            {"vector_4", ranked_calendar_options(20000, true, 4)},
+            {"vector_8", ranked_calendar_options(20000, true, 8)},
+            {"vector_16", ranked_calendar_options(20000, true, 16)},
+            {"vector_4_early", ranked_calendar_options(0, false, 4)},
+            {"vector_8_early", ranked_calendar_options(0, false, 8)},
         };
         std::vector<CalendarRowCost> planning_costs;
-        constexpr CalendarPriorityCosts placement_costs{
-            .row_cycles =
-                event_costs.row_prepare_cycles + event_costs.entry_cycles + event_costs.retire_after_occupancy_cycles,
-            .observation_cycles = event_costs.fanin_observe_cycles * 3 / 2,
-            .credit_cycles = event_costs.direct_observe_cycles * 3 / 2,
-        };
-        if (!calendar_placement_costs(tasks, cluster_count, costs, placement_costs, &planning_costs)) return;
+        if (!calendar_placement_costs(tasks, cluster_count, costs, calendar_priority_costs, &planning_costs)) return;
         std::shared_ptr<CalendarPlan> selected_candidate;
         std::shared_ptr<PreparedOrdinaryCalendar> selected_preparation;
         uint64_t selected_cycles = baseline_cycles;
@@ -384,25 +512,48 @@ struct CalendarTraining {
         if (report_ideal) ideal_candidates.emplace_back(selected_variant, baseline);
         const auto consider = [&](const char *name, const std::shared_ptr<CalendarPlan> &candidate) {
             PreparedOrdinaryCalendar prepared;
-            if (score_protocol && !prepare_ordinary_calendar(phase, *candidate, cluster_count, prepared)) return;
+            if (!prepare_ordinary_calendar(phase, *candidate, cluster_count, prepared)) return;
             uint64_t predicted = 0;
             if (!score(*candidate, &predicted, &prepared)) return;
             LOG_INFO("A5 calendar: TRIAL variant=%s cycles=%" PRIu64 " pid=%d", name, predicted, getpid());
             if (report_ideal) ideal_candidates.emplace_back(name, candidate);
-            if (predicted >= selected_cycles) return;
+            if (predicted >= selected_cycles || !passes_samples(*candidate, &prepared)) return;
             selected_candidate = candidate;
-            if (score_protocol) selected_preparation = std::make_shared<PreparedOrdinaryCalendar>(std::move(prepared));
+            if (cache_prepared_prefix)
+                selected_preparation = std::make_shared<PreparedOrdinaryCalendar>(std::move(prepared));
             selected_cycles = predicted;
             selected_variant = name;
         };
         for (const auto &variant : variants) {
             auto candidate = std::make_shared<CalendarPlan>();
             auto options = variant.placement;
-            options.side_branch_window = score_protocol ? side_branch_window : 0;
-            options.stable_mix_blocks = score_protocol;
+            options.side_branch_window = PLATFORM_PROF_SYS_CNT_FREQ / 5000;
+            options.stable_mix_blocks = true;
             const auto &weights = options.ranking == CalendarPriority::WORK_AND_WAIT ? planning_costs : costs;
             if (!build_static_calendar(tasks, cluster_count, weights, candidate.get(), options)) continue;
             consider(variant.name, candidate);
+        }
+        SampledLaneRefinement refinement;
+        if (refine_sampled_vector_lanes(
+                phase, cluster_count, selected_candidate ? *selected_candidate : *baseline, costs, *baseline, records,
+                calendar_event_costs, refinement
+            )) {
+            auto candidate = std::make_shared<CalendarPlan>(std::move(refinement.plan));
+            range_calendar_detail::PreparedOrdinaryCalendar prepared;
+            if ((!cache_prepared_prefix ||
+                 range_calendar_detail::prepare_ordinary_calendar(phase, *candidate, cluster_count, prepared)) &&
+                passes_samples(*candidate, cache_prepared_prefix ? &prepared : nullptr)) {
+                selected_candidate = std::move(candidate);
+                if (cache_prepared_prefix)
+                    selected_preparation = std::make_shared<PreparedOrdinaryCalendar>(std::move(prepared));
+                selected_cycles = refinement.selected_cycles;
+                selected_variant = "measured_vector_lanes";
+                if (report_ideal) ideal_candidates.emplace_back(selected_variant, selected_candidate);
+                LOG_TIMING(
+                    "A5 calendar: measured lane refinement moved=%u base_cycles=%" PRIu64 " selected_cycles=%" PRIu64,
+                    refinement.moved, refinement.baseline_cycles, refinement.selected_cycles
+                );
+            }
         }
         if (selected_preparation) selected_candidate->prepared = std::move(selected_preparation);
         auto selected = selected_candidate ? std::move(selected_candidate) : baseline;
@@ -423,8 +574,15 @@ struct CalendarTraining {
         if (report_ideal) {
             report_ideal_candidates(ideal_candidates, costs, training_start);
         }
-        const std::lock_guard<std::mutex> lock(cache->mutex);
-        if (cache->plans.try_emplace(key, std::move(selected)).second) {
+        const std::scoped_lock lock(cache->mutex);
+        SampledCalendar entry{std::move(selected), retain_costs ? std::move(costs) : std::vector<CalendarRowCost>{}};
+        if (cache->plans.try_emplace(key, std::move(entry)).second) {
+            for (size_t i = 0; i < selected_sample_scores.size(); ++i)
+                LOG_INFO(
+                    "A5 calendar: COHORT_SCORE sample=%zu base_cycles=%" PRIu64 " selected_cycles=%" PRIu64
+                    " pid=%d key=%016" PRIx64,
+                    i + 1, sample_baselines[i], selected_sample_scores[i], getpid(), calendar_key_id(key)
+                );
             LOG_INFO(
                 "A5 calendar: STORE plan=%016" PRIx64 " rows=%u changed=%u pid=%d base_cycles=%" PRIu64
                 " selected_cycles=%" PRIu64 " deferred_rows=%zu variant=%s training_us=%" PRIu64

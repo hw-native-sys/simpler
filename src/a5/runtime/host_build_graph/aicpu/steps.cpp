@@ -61,9 +61,8 @@ int32_t AicpuExecutor::supervise(Runtime *runtime, int32_t thread_idx) {
     );
 }
 
-// Materialize Graph bodies before servicing diagnostics until shutdown.
+// Service diagnostics until shutdown.
 void AicpuExecutor::await_shutdown(Runtime *runtime, int32_t thread_idx) {
-    simpler::percounter::percounter_assist(runtime, thread_idx);
     auto *timing =
         simpler::percounter::percounter_aicpu_timing(simpler::percounter::percounter_control(runtime), thread_idx);
     if (timing != nullptr) timing->shutdown_start_cycles = get_sys_cnt_aicpu();

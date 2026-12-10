@@ -69,6 +69,8 @@
 
 #include "device_memory_info.h"
 #include "../runtime_status/error_codes.h"
+#include "../platform/include/common/calendar_phase_exchange.h"
+#include "../platform/include/common/calendar_start_gate.h"
 
 // simpler_run takes a pointer to the C++ CallConfig POD (task_interface/
 // call_config.h). Forward-declared so this C-linkage header needn't pull the
@@ -1088,6 +1090,31 @@ int simpler_run(
 int simpler_prepare_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
     const NativeRunDescriptor *descriptor
+);
+
+/**
+ * Optional A5 HBG pre-START rendezvous for all explicitly declared ranks.
+ * The caller initializes each mapped device window and the config/address
+ * table described by CalendarStartGateConfig; storage stays live until run
+ * retirement. Both Graph and ordinary runs use the same rendezvous.
+ */
+typedef struct CalendarStartGate {
+    uint64_t local_address;
+    uint64_t config_address;
+    uint64_t epoch;
+} CalendarStartGate;
+
+int simpler_prepare_run_with_calendar_start_gate(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
+    const NativeRunDescriptor *descriptor, const CalendarStartGate *gate
+);
+
+/** Prepare with an explicit host phase-selection group and optional start gate.
+ *  The group is borrowed until this synchronous prepare returns.
+ */
+int simpler_prepare_run_with_calendar_selection(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
+    const NativeRunDescriptor *descriptor, const CalendarPhaseGroup *group, const CalendarStartGate *gate
 );
 
 /** Prepare a Kernel run for caller-owned submission. Reject writable HOST controls

@@ -80,7 +80,7 @@ public:
             throw std::invalid_argument("a context must be granted at least one run-resource set");
         }
         std::vector<SetState> built(granted);
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock lock(mu_);
         for (const SetState &state : sets_) {
             if (state.in_use || state.quarantined || state.generation != 0) {
                 throw std::logic_error("the run-resource grant cannot change after a set has been handed out");
@@ -96,7 +96,7 @@ public:
         if (admission_depth == 0 || admission_depth > granted_) {
             throw std::invalid_argument("run-resource admission depth is outside the arena's grant");
         }
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock lock(mu_);
         for (uint32_t slot = 0; slot < admission_depth; ++slot) {
             SetState &state = sets_[slot];
             if (state.in_use || state.quarantined) continue;
@@ -111,12 +111,12 @@ public:
     }
 
     bool owns(const PipelineSlotLease &lease) const {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock lock(mu_);
         return owns_locked(lease);
     }
 
     bool release(const PipelineSlotLease &lease) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock lock(mu_);
         if (!matches_generation_locked(lease)) return false;
         if (sets_[lease.slot_id].quarantined) return false;
         // Releasing the current generation twice is deliberately idempotent.
@@ -133,7 +133,7 @@ public:
      * than it was granted by failing repeatedly.
      */
     bool quarantine(const PipelineSlotLease &lease) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock lock(mu_);
         if (!matches_generation_locked(lease)) return false;
         sets_[lease.slot_id].quarantined = true;
         sets_[lease.slot_id].in_use = false;
@@ -141,7 +141,7 @@ public:
     }
 
     bool quarantined(uint32_t slot_id) const {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock lock(mu_);
         return slot_id < sets_.size() && sets_[slot_id].quarantined;
     }
 
@@ -149,7 +149,7 @@ public:
 
     /** How many sets a run could take right now. */
     uint32_t free_count() const {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock lock(mu_);
         uint32_t free_sets = 0;
         for (const SetState &state : sets_) {
             if (!state.in_use && !state.quarantined) ++free_sets;
@@ -159,7 +159,7 @@ public:
 
     /** How many sets runs hold right now. */
     uint32_t live_count() const {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock lock(mu_);
         uint32_t live = 0;
         for (const SetState &state : sets_) {
             if (state.in_use && !state.quarantined) ++live;
@@ -168,7 +168,7 @@ public:
     }
 
     uint32_t quarantined_count() const {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock lock(mu_);
         uint32_t withdrawn = 0;
         for (const SetState &state : sets_) {
             if (state.quarantined) ++withdrawn;
@@ -222,7 +222,7 @@ private:
 class PipelineSlotGenerationFilter {
 public:
     void resize(uint32_t granted) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock lock(mu_);
         newest_.assign(granted, 0);
     }
 
@@ -231,13 +231,13 @@ public:
     // is the whole reason it exists — preparation can fail after this check, and
     // a generation spent on a run that then falls back is not recoverable.
     bool is_admissible(const PipelineSlotLease &lease) const {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock lock(mu_);
         if (lease.slot_id >= newest_.size()) return false;
         return lease.generation >= newest_[lease.slot_id];
     }
 
     bool admit(const PipelineSlotLease &lease) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock lock(mu_);
         if (lease.slot_id >= newest_.size()) return false;
         uint64_t &newest = newest_[lease.slot_id];
         if (lease.generation < newest) return false;
@@ -246,7 +246,7 @@ public:
     }
 
     void reset() {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock lock(mu_);
         std::fill(newest_.begin(), newest_.end(), 0);
     }
 

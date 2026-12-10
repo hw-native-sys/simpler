@@ -36,12 +36,14 @@ struct RangeCalendarTemplate {
     std::vector<CalendarRow> rows;
     std::vector<CalendarLocalJoin> joins;
     std::vector<std::array<uint32_t, 3>> binding_indexes;
+    std::vector<bool> plain_workers;
     std::vector<bool> polls_task_fanins;
     std::vector<CompletionObserver> completion_observers;
     std::vector<bool> exit_barriers;
     std::vector<int32_t> barrier_predecessors;
     std::vector<CalendarBarrierKind> handoffs;
     std::vector<CalendarBarrierKind> entry_kinds;
+    std::vector<CalendarBarrierKind> barrier_schedule;
     std::vector<std::vector<int32_t>> barrier_inputs;
     std::vector<bool> aligned_entry;
     CalendarWaitPlan barrier_waits;
@@ -78,8 +80,8 @@ bool plan_calendar_barriers(
 );
 
 bool emit_template(
-    RangeCalendarImage &image, const CalendarPhase &phase, const CalendarPlan &plan, const HostGraphTemplate *graph,
-    uint32_t clusters, bool allow_barriers, RangeCalendarTemplate &result
+    RangeCalendarImage &image, const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters,
+    RangeCalendarTemplate &result, bool phase_exit_sync = false
 );
 
 }  // namespace range_calendar_detail

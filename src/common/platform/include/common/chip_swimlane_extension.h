@@ -23,7 +23,8 @@ enum class ChipSwimlaneExtensionSection : uint32_t {
     AicpuLifecycleRecords = 3,
     CalendarTaskEvents = 4,
     GraphInstances = 5,
-    Count = 6,
+    CalendarTaskIdRanges = 6,
+    Count = 7,
 };
 
 inline constexpr bool chip_swimlane_extension_section_is_valid(ChipSwimlaneExtensionSection section) {
@@ -44,6 +45,8 @@ inline constexpr const char *chip_swimlane_extension_section_name(ChipSwimlaneEx
         return "calendar_task_events";
     case ChipSwimlaneExtensionSection::GraphInstances:
         return "graph_instances";
+    case ChipSwimlaneExtensionSection::CalendarTaskIdRanges:
+        return "calendar_task_id_ranges";
     case ChipSwimlaneExtensionSection::Count:
         break;
     }

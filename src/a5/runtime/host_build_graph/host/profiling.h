@@ -21,7 +21,8 @@ void retain_profile_state(
     Runtime *runtime, const HostApi *api, void *device, const PercounterLayout &layout,
     const std::vector<int64_t> &folded_task_indices, const std::vector<int64_t> &inline_completed_task_indices,
     const std::vector<GraphInvocationInput> &invocations,
-    const std::map<int32_t, simpler::hbg::GraphCalendarHint> &hints, const RangeCalendarImage &calendar
+    const std::map<int32_t, simpler::hbg::GraphCalendarHint> &hints, const RangeCalendarImage &calendar,
+    const GraphPlanInput &graph_plan
 );
 bool publish_calendar_profiling(Runtime *runtime);
 void release_calendar_profiling(Runtime *runtime);

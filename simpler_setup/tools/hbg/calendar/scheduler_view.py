@@ -8,13 +8,14 @@
 # -----------------------------------------------------------------------------------------------------------
 """Task/block timing lanes for device-side Calendar scheduling."""
 
+from bisect import bisect_right
 from collections import defaultdict
 
 INPUT_WAIT = "input_wait"
 
 _HANDOFF_FUNCTIONS = {
     "handoff_mix_arrival": "percounter_calendar_enter::wait_local",
-    "handoff_prefetch_binding": "percounter_calendar_execute_range",
+    "handoff_prefetch_binding": "percounter_calendar_execute_lane",
     "handoff_signal_barrier": "percounter_signal_calendar_barrier",
     "handoff_relay_barrier": "percounter_signal_calendar_barrier",
     "handoff_spill_row": "percounter_append_l2_row",
@@ -65,11 +66,10 @@ _WAIT_LABELS = {
     "deferred_completion": "Deferred input completion observed",
 }
 
-_RANGE_LABELS = {
-    "range_enter_begin": "Wait for range",
-    "graph_ready_observed": "Graph watermark observed",
-    "range_entered": "Range entered",
-    "range_exit_wait": "percounter_calendar_wait_range · exit",
+_BOUNDARY_LABELS = {
+    "sync_all_issued": "Issue SyncAll",
+    "sync_all_received": "Receive SyncAll",
+    "calendar_exit_wait": "percounter_calendar_wait_exit",
 }
 
 _DEFER_EVENTS = {
@@ -115,22 +115,25 @@ def parse_capture(section):
             raise ValueError(f"invalid calendar_task_events.{field}")
     for row in section["records"]:
         _validate_task_event(row)
-    ranges = section.get("range_records")
-    if not isinstance(ranges, list):
-        raise ValueError("calendar_task_events must contain a range_records array")
-    for row in ranges:
-        if not isinstance(row, dict) or row.get("kind") not in _RANGE_LABELS:
-            raise ValueError("invalid calendar range event kind")
-        for field in ("cycles", "run_epoch", "worker_id", "cluster_index", "cluster_lane", "range_index"):
+    boundaries = section.get("boundary_records")
+    if not isinstance(boundaries, list):
+        raise ValueError("calendar_task_events must contain a boundary_records array")
+    for row in boundaries:
+        if not isinstance(row, dict) or row.get("kind") not in _BOUNDARY_LABELS:
+            raise ValueError("invalid calendar boundary event kind")
+        for field in ("cycles", "run_epoch", "worker_id", "cluster_index", "cluster_lane"):
             if type(row.get(field)) is not int or row[field] < 0:
-                raise ValueError(f"invalid calendar range event {field}")
-        if not 0 <= row["cluster_lane"] < len(_ROLES) or row["cycles"] == 0:
-            raise ValueError("invalid calendar range coordinates or timestamp")
-        if row["kind"] == "graph_ready_observed" and (
-            type(row.get("graph_shell_id")) is not int or type(row.get("watermark")) is not int
+                raise ValueError(f"invalid calendar boundary event {field}")
+        if row["cluster_lane"] >= len(_ROLES) or row["cycles"] == 0:
+            raise ValueError("invalid calendar boundary coordinates or timestamp")
+        # A lane's final exit wait has no following SyncAll (ordinal zero).
+        if (
+            type(row.get("boundary")) is not int
+            or row["boundary"] < 0
+            or (row["boundary"] == 0 and row["kind"] != "calendar_exit_wait")
         ):
-            raise ValueError("invalid calendar Graph watermark event")
-        if row["kind"] == "range_exit_wait":
+            raise ValueError("invalid calendar boundary index")
+        if row["kind"] == "calendar_exit_wait":
             targets = row.get("wait_targets")
             if (
                 type(row.get("end_cycles")) is not int
@@ -148,6 +151,30 @@ def parse_capture(section):
             ):
                 raise ValueError("invalid calendar exit wait")
     return section
+
+
+def parse_calendar_task_ranges(section):
+    """Index physical task intervals by epoch and their first runtime-minted ID."""
+    if not isinstance(section, list):
+        raise ValueError("calendar_task_id_ranges must be an array")
+    ranges = defaultdict(list)
+    for row in section:
+        if not isinstance(row, list) or len(row) != 4 or any(type(value) is not int or value < 0 for value in row):
+            raise ValueError("invalid calendar task ID range")
+        epoch, first, end, token = row
+        if not first < end or (ranges[epoch] and first < ranges[epoch][-1][1]):
+            raise ValueError("invalid calendar task ID interval")
+        ranges[epoch].append((first, end, token))
+    return ranges
+
+
+def calendar_task_token(ranges, physical_id):
+    index = bisect_right(ranges, (physical_id, float("inf"))) - 1
+    if index >= 0:
+        first, end, token = ranges[index]
+        if physical_id < end:
+            return token + physical_id - first
+    return physical_id
 
 
 def _validate_wait_observation(row):
@@ -206,8 +233,8 @@ def _validate_local_timing(row):
             type(row["row_begin_cycles"]) is not int or not 0 < row["row_begin_cycles"] <= dispatch
         ):
             raise ValueError("invalid local calendar row start")
-        if "range_index" in row and (type(row["range_index"]) is not int or row["range_index"] < 0):
-            raise ValueError("invalid calendar range index")
+        if "row_index" in row and (type(row["row_index"]) is not int or row["row_index"] < 0):
+            raise ValueError("invalid calendar row index")
     if row["kind"] == "handoff_mix_arrival":
         mask = row.get("peer_lane_mask")
         if type(mask) is not int or not 0 < mask < 8 or mask & (1 << row["cluster_lane"]):
@@ -254,13 +281,13 @@ def _validate_task_event(row):
 def decode_capture(section, to_us):
     return {
         **section,
-        "range_records": [
+        "boundary_records": [
             {
                 **row,
                 "time_us": to_us(row["cycles"]),
-                **({"end_us": to_us(row["end_cycles"])} if row["kind"] == "range_exit_wait" else {}),
+                **({"end_us": to_us(row["end_cycles"])} if "end_cycles" in row else {}),
             }
-            for row in section["range_records"]
+            for row in section["boundary_records"]
         ],
         "records": [
             {
@@ -471,7 +498,7 @@ def trace_events(capture, pid, task_name, *, include_output_fence=False):
     yield _meta(pid, "process_name", {"name": "Scheduler View"})
     yield _meta(pid, "process_sort_index", {"sort_index": 3})
     lanes = {}
-    ranges = capture.get("range_records", [])
+    ranges = capture.get("boundary_records", [])
     for row in capture["records"] + ranges:
         worker = row["worker_id"]
         if worker not in lanes:
@@ -479,7 +506,7 @@ def trace_events(capture, pid, task_name, *, include_output_fence=False):
             lanes[worker] = {"pid": pid, "tid": order + 1}
             yield _meta(pid, "thread_name", {"name": name}, order + 1)
             yield _meta(pid, "thread_sort_index", {"sort_index": order}, order + 1)
-    yield from _range_events(ranges, lanes)
+    yield from _boundary_events(ranges, lanes)
     rows_by_execution = defaultdict(list)
     deferred_by_group = defaultdict(dict)
 
@@ -522,14 +549,14 @@ def trace_events(capture, pid, task_name, *, include_output_fence=False):
                         "dur": row["time_us"] - kernel["row_begin_us"],
                         "name": (
                             f"{task_name(row['task_id'])} [{row['block_index']}]"
-                            " · GM access · Read row flags and set up binding · percounter_calendar_execute_range"
+                            " · GM access · Read row flags and set up binding · percounter_calendar_execute_lane"
                         ),
                         "args": {
                             "run_epoch": row["run_epoch"],
                             "worker_id": worker,
                             "task_id": row["task_id"],
                             "block_index": row["block_index"],
-                            "function": "percounter_calendar_execute_range",
+                            "function": "percounter_calendar_execute_lane",
                             "operation_class": "GM access",
                             "start_cycles": kernel["row_begin_cycles"],
                             "end_cycles": row["cycles"],
@@ -686,23 +713,13 @@ def _handoff_breakdown(spans, index, start, end):
     return detail, remaining, crosses_boundary
 
 
-def _unbracketed_regions(previous, current, start, end, remaining, range_marks):
+def _unbracketed_regions(previous, current, start, end, remaining):
     """Partition the caller remainder at local clock observations, without assigning it to an unmeasured callee."""
     marks = []
     if previous is not None and "kernel_completion_us" in previous:
         marks.append(("return to completion checkpoint", round(previous["kernel_completion_us"] * 1000)))
     if previous is not None and "row_begin_us" in current:
         label = "advance to next row"
-        if previous.get("range_index") != current.get("range_index"):
-            lane = current["run_epoch"], current["worker_id"]
-            exit_begin = range_marks.get((*lane, previous.get("range_index"), "range_exit_wait"))
-            enter_begin = range_marks.get((*lane, current.get("range_index"), "range_enter_begin"))
-            label = "previous range tail to next row"
-            if exit_begin is not None and start <= exit_begin <= end:
-                marks.append(("percounter_calendar_execute_range · previous range tail", exit_begin))
-            if enter_begin is not None and start <= enter_begin <= end:
-                marks.append(("previous range tail to next range entry", enter_begin))
-                label = "percounter_calendar_execute_range · next row setup"
         marks.append((label, round(current["row_begin_us"] * 1000)))
     marks.extend((("row setup to dispatch", round(current["dispatch_us"] * 1000)), ("dispatch to kernel start", end)))
     result = {}
@@ -723,11 +740,6 @@ def handoff_events(capture, edges_by_epoch, kernel_ids, block_counts, measured, 
 
     by_worker, latest_return, latest_issue = _handoff_checkpoints(capture, edges_by_epoch, kernel_ids, block_counts)
     covered = _measured_spans_by_lane(measured, pid)
-    range_marks = {
-        (row["run_epoch"], row["worker_id"], row["range_index"], row["kind"]): round(row["time_us"] * 1000)
-        for row in capture.get("range_records", ())
-        if row["kind"] in ("range_enter_begin", "range_exit_wait")
-    }
 
     for (epoch, worker), rows in by_worker.items():
         rows.sort(key=lambda row: row["kernel_start_us"])
@@ -769,15 +781,9 @@ def handoff_events(capture, edges_by_epoch, kernel_ids, block_counts, measured, 
                 identity.update(from_task=previous["task_id"], from_block=previous["block_index"], handoff_us=duration)
                 if "kernel_completion_us" in previous:
                     identity["kernel_completion_us"] = previous["kernel_completion_us"]
-            identity["unbracketed_code_regions_us"] = _unbracketed_regions(
-                previous, current, start, end, remaining, range_marks
-            )
-            if "range_index" in current:
-                identity["unbracketed_enclosing_function"] = (
-                    "percounter_calendar_execute_range"
-                    if previous is None or previous.get("range_index") == current["range_index"]
-                    else "percounter_calendar_loop"
-                )
+            identity["unbracketed_code_regions_us"] = _unbracketed_regions(previous, current, start, end, remaining)
+            if "row_index" in current:
+                identity["unbracketed_enclosing_function"] = "percounter_calendar_execute_lane"
             # Remote checkpoints describe the DAG, not the function running on this worker.
             if key in latest_return:
                 identity["predecessor_last_kernel_return_us"], identity["last_return_task"] = latest_return[key]
@@ -800,46 +806,41 @@ def _defer_marker_id(row):
     return f"calendar-defer/{row['run_epoch']}/{row['deferred_group']}/{row['kind']}"
 
 
-def _range_events(rows, lanes):
+def _boundary_events(rows, lanes):
     ranges = defaultdict(dict)
     for row in rows:
-        worker, index, kind = row["worker_id"], row["range_index"], row["kind"]
-        if kind == "range_exit_wait":
+        worker, kind = row["worker_id"], row["kind"]
+        if kind == "calendar_exit_wait":
             yield {
                 **lanes[worker],
-                "cat": "calendar_range",
+                "cat": "calendar_boundary",
                 "ph": "X",
                 "ts": row["time_us"],
                 "dur": row["end_us"] - row["time_us"],
-                "name": _RANGE_LABELS[kind],
-                "args": {**row, "function": "percounter_calendar_wait_range", "operation_class": "Notification wait"},
+                "name": _BOUNDARY_LABELS[kind],
+                "args": {**row, "function": "percounter_calendar_wait_exit", "operation_class": "Notification wait"},
             }
             continue
+        index = row["boundary"]
         ranges[row["run_epoch"], worker, index][kind] = row
-        graph = row.get("graph_shell_id")
-        label = f"Graph {graph} · " if graph is not None else ""
         yield {
             **lanes[worker],
-            "cat": "calendar_range",
+            "cat": "calendar_boundary",
             "ph": "i",
             "s": "t",
             "ts": row["time_us"],
-            "name": label + _RANGE_LABELS[kind],
+            "name": f"Boundary {index} · {_BOUNDARY_LABELS[kind]}",
             "args": row,
         }
     for (_epoch, worker, _index), stages in ranges.items():
-        begin, end = stages.get("range_enter_begin"), stages.get("range_entered")
+        begin, end = stages.get("sync_all_issued"), stages.get("sync_all_received")
         if begin is not None and end is not None and begin["time_us"] < end["time_us"]:
             yield {
                 **lanes[worker],
-                "cat": "calendar_range",
+                "cat": "calendar_boundary",
                 "ph": "X",
                 "ts": begin["time_us"],
                 "dur": end["time_us"] - begin["time_us"],
-                "name": "percounter_calendar_execute_range · entry wait",
-                "args": {
-                    **begin,
-                    "function": "percounter_calendar_execute_range",
-                    "callee": "percounter_calendar_wait_range",
-                },
+                "name": "SyncAll",
+                "args": begin,
             }

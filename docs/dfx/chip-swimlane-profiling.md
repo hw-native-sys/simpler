@@ -188,8 +188,8 @@ gives the uncertainty of the relative placement.
 | ----- | ------ | ----- |
 | L0 | AICore wall from the first kernel start to the last kernel's output fence | Coarse run wall in strace when enabled |
 | L1 | Actual kernel entry to return for every task, block and participating role | Assists streaming the AICore records |
-| L2 | Per-member wait entry and first successful confirmation, dispatch, kernel entry and return, and DONE issue. The wait summary identifies the confirming path. Range, Graph and deferred completion observations retain their run and task identities | Core READY publication, Graph materialization and each published watermark, sink and deferred completion observation, and assistant shutdown wait |
-| L3 | Adds the per-member output fence, row begin, inputs satisfied, local MIX release, READY and row retirement, plus scalar intervals for decoding, dependency checks, argument binding, fences and completion work. Reports omitted intervals shorter than 1 µs | L2 records |
+| L2 | `SyncAll` issue and receive, row begin, inputs satisfied, READY, kernel return, output fence, DONE issue, and row retirement. Defer records link registration with the polling core, signal observation and DONE issue | Core READY publication, per-thread Calendar preparation with task and byte totals, completion observation, and assistant shutdown wait |
+| L3 | Adds scalar intervals for row decoding, boundary synchronization, dependency checks, local MIX rendezvous, argument binding, output fences and completion work. Reports omitted intervals shorter than 1 µs | L2 records |
 | L4 | Adds instrumented GM, SSBUF and SoC SRAM operations and retains sub-µs scalar intervals. SoC SRAM reads show the address and observed word. Atomic ADD and OR show the command address and operand at issue | L2 records and existing Host preparation capture |
 
 The L2 scheduler record ends at kernel return. L3 and L4 also record the end of the output fence.
@@ -203,10 +203,9 @@ block and role. **Scheduler View** uses the same core names and records the
 calendar transitions before and after the kernel interval. At L3 and L4, MIX followers mark
 when they observe the local release. The participating lane responsible for
 dependencies records when its inputs are satisfied and when it can enter.
-**AICPU Lifecycle** uses the executing AICPU thread for each operation. Match
-Graph materialization to an AICore wait by the shell task and the watermark.
-Publication is timestamped after the AICPU cache flush, and observation is
-timestamped after the first successful AICore test of the required value.
+**AICPU Lifecycle** uses the executing AICPU thread for each operation.
+All Calendar preparation intervals end before START. Scheduler View identifies
+each synchronization by its boundary ordinal and physical lane.
 
 The A5 HBG calendar reserves task timing records per worker. L2 uses 88 bytes per record to capture the
 row start, input wait and completion checkpoint. L3 and L4 use a 48-byte record for kernel and output-fence
@@ -235,37 +234,27 @@ Deferred completion links registration, the polling core's first check,
 its signal observation and its DONE issue to the original producer.
 DAG arrows from `deps.json` reach visible consumers. In L2, a handoff bar belongs
 to the worker on which its timestamps were captured. Within
-`percounter_calendar_execute_range`, `percounter_load_calendar_binding`
+`percounter_calendar_execute_lane`, `percounter_load_calendar_binding`
 reads the row, dispatch and callable from GM. A binding prepared during the
 preceding row's completion barrier is reused on entry. Predicate selection can
-postpone the callable read. The range invokes the kernel directly, publishes
+postpone the callable read. The lane invokes the kernel, publishes
 completion and advances the row. Dispatch and local completion timestamps
 remain available in the interval details alongside the first successful input
 confirmation.
 
-L2 separates functions that access GM from waits for cross-core notifications.
-The GM binding and prefetch intervals include cached accesses and local
-instructions inside their measured bounds. For a row bound on entry, the
-row-entry and first binding timestamps also delimit the range executor's GM
-row read and setup. A binding prepared by a predecessor already has its own
-measured interval. A MIX relay on the Cube both waits for arrivals and sends
-a notification, and is labeled separately from a simple barrier publication.
+L2 separates observed binding work from waits for cross-core notifications.
+Binding intervals include the work in the call that reads the row's callable
+and argument metadata. A binding prepared by a predecessor has its own
+measured interval. The lane's row index and entry timestamps identify each
+business row, without identifying a Graph or an assembly range.
 
-Short lane-local record staging stays in the calling range. A spill to the GM
-timing buffer is measured as its own call. A handoff's unbracketed time may
-also include fences or unmeasured callees of its enclosing range or loop.
-
-At a range boundary, `percounter_calendar_wait_range · exit` measures the
-whole call on the worker assigned the exit waits. L2 reads the clock twice
-on that path and emits one record for calls lasting at least 1 µs, after
-issuing the range's tail notification. The slice details list the tasks
-and cumulative completion thresholds from the host calendar. The call
-duration covers all targets together. The existing entry checkpoints bound
-`percounter_calendar_execute_range · entry wait`, including the work around
-the entry wait call. The converter uses these boundaries to partition the
-handoff without sampling individual polls or adding device timestamps for
-short local operations. The uncovered interval before the next range entry can
-include tail notification, recording overhead and preparation of the next range.
+SyncAll issue and receive records identify the hardware handoff. A final
+`percounter_calendar_wait_exit` interval measures the whole call on the
+worker assigned the outstanding completion waits. L2 emits one record for
+a final wait lasting at least 1 µs, with the tasks and cumulative completion
+thresholds from the host calendar. Handoff summaries keep measured intervals
+separate from uncovered caller time; they do not attribute the uncovered
+time to an unmeasured callee.
 
 On each worker the Scheduler View shows preparation from the first observed row
 entry to its kernel start, followed by handoffs from each kernel return to the

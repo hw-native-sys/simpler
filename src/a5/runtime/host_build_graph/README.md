@@ -3,26 +3,23 @@
 The Host places each kernel block and role on an AICore and uploads a calendar
 for each physical lane. A lane executes its rows in order. Ordinary tasks and
 Graph invocations can appear in the same submission. The Host partitions the
-outer DAG by dependency and uses a separate range for each Graph body.
+outer DAG into phases and inserts `SyncAll` control rows at Graph boundaries.
 
 ## Image and execution
 
 | Storage | Contents and operations |
 | ------- | ----------------------- |
-| GM | Per-lane range indexes, calendar rows, bound kernel entries and arguments, and dependency descriptors. AICPU materializes a Graph's arguments and publishes a prefix watermark after flushing the bindings. |
+| GM | Continuous rows per lane, dispatch bindings and dependency descriptors. AICPU fills the final rows and binds all Graph arguments before START. |
 | SSBUF | Per-cluster rendezvous tokens for MIX roles and eligible blocks of the same consumer, and the block context read by each kernel. |
-| SoC SRAM | Run-wide START and EXIT, logical DONE counts, defer indicators, and range tail arrivals. |
+| SoC SRAM | Run-wide START and EXIT, logical DONE counts, defer indicators, and Graph-run progress credits. |
 | SPR | Each core acknowledges quiescence through its own COND nonce. |
 
-Several invocations can share the placement of a Graph body. Each invocation
-has its own argument bindings and completion targets. A lane waits for the
-required prefix of bindings before reading a body range. At a range end, it
-checks the exit dependencies assigned by the Host before publishing its tail
-arrival. A Graph shell receives completion credits from its body's sinks and
-publishes completion only when all those credits have arrived.
-
-Within a range, a lane checks the dependencies attached to its row and calls the
-bound kernel with the block index and block count in its invocation context.
+Several invocations can share a Graph's read-only source rows. Each invocation
+owns its argument bindings and completion targets. AICPU threads materialize
+disjoint task ranges, write the final lane rows, and join before the leader
+publishes START. A lane checks each business row's dependencies and calls the
+bound kernel with its block index and block count.
+A lane's plain-call flag is derived from the rows assigned to that lane.
 A MIX block uses a local SSBUF rendezvous across its participating roles.
 For `sync_start`, the Host places the entire cohort on distinct compatible lanes.
 Each block can enter after its own lane and dependencies are ready. The kernel
@@ -31,27 +28,48 @@ The kernel's output barrier precedes completion publication.
 
 ### Graph boundaries
 
-Graph invocations in an A5 HBG run execute serially. The phase after a Graph
-waits for its shell to reach logical completion. At either Graph boundary, a
-Vector lane can use the existing SSBUF release when its first row and the Cube
-leader's first row belong to the same unconditional MIX block and join. The
-Cube leader still waits for the previous phase. Every Graph lane checks its own
-materialization watermark before reading the corresponding bindings.
+Graph invocations execute serially. The Host places external producers before
+the entry boundary and external successors after the exit boundary. Every
+physical lane issues and receives each `SyncAll` in order, including lanes with
+no business rows. The output fence and assigned deferred waits precede the
+issue. A lane acquires visibility before the next business kernel reads its
+inputs.
+Adjacent Graphs share the boundary between them.
+After sampling, the Host can move ordinary tasks within their legal
+dependency windows when the calendar predicts a shorter combined duration.
+Each local search pass budgets actual phase recomputations, including the
+origin and destination, and bounds paired-candidate checks independently.
+The Host caches independent placements by outer DAG
+signature and collective placements by signature and participant group ID.
+Collective choices never replace the independent placement.
+An ordinary task that publishes or waits for a remote signal, or has any
+other ordering constraint not represented by the local DAG, must declare
+`args.launch_spec.set_phase_anchor(true)` at submission. This preserves its
+submitted position relative to Graph invocations on both initial and sampled
+calendars, including collective placement. A synchronous kernel can wait for
+a remote signal even when `may_defer` is false. Express local ordering
+constraints as DAG edges; the anchor does not create dependencies between
+tasks inside a phase. Graph body tasks already stay within their invocation.
+Each phase uses the same placement, completion barrier, and input wait
+planning as a single-phase calendar. The Host folds dependency-only Graph
+rows when the phase can carry their dependencies directly. After issuing a
+`SyncAll`, a lane can prepare the successor call using its immutable binding.
+The lane waits for the handoff before acquiring the successor's inputs and
+entering its kernel.
 
-The Host assigns these serial invocations the same packed output address range.
-The range's capacity is the maximum `Graph::required_heap` in the run. Each
-shell carries that range and its own execution storage address. AICPU can prepare
-later bindings while kernels in an earlier Graph are using the packed outputs.
-Tensors passed through a Graph boundary retain their caller's storage.
+The Host assigns serial invocations the same packed output address range,
+sized to the maximum `Graph::required_heap` in the run. Each invocation has
+separate execution storage for its arguments. Tensors passed through a Graph
+boundary retain their caller's storage.
 
 For kernels inside a Graph, every deferred wait (`defer_wait`) must settle
 within that invocation. A deferred wait must never depend on a later Graph
 invocation making progress. Express dependencies between Graph invocations as
 explicit DAG edges.
 If an independent ordinary task produces the signal on the same device, make it
-a predecessor of the Graph so the Host schedules it in an earlier range.
+a predecessor of the Graph so the Host schedules it in an earlier phase.
 If that task must first observe the defer registration inside the Graph, put it
-inside the same Graph so both operations can execute before the shell completes.
+inside the same Graph so both operations can execute before the invocation exits.
 Place a task that publishes a deferred condition before any same-lane task that
 waits for that condition and express the constraint in the submitted ordering.
 
@@ -71,13 +89,15 @@ atomically. ADD and OR have no return value. A consumer observes the resulting
 word with a separate load from SET. The kernel output fence precedes either
 completion command on the producer.
 
-The Host leases all required SoC SRAM words for DONE, range tail and
-fan-in counters. Quota exhaustion fails bind before launch. This makes the
+The Host leases all required SoC SRAM words for DONE, fan-in and Graph-run progress. Quota exhaustion fails bind before launch. This makes the
 counter demand visible at the point of failure so it can be investigated.
 The `complete SoC SRAM lease required` error reports `requested`, `received`
 and `status`. Check the requested slot count and the SDK allocation error in
 the preceding `scheduler notification acquire failed` message when diagnosing
-quota exhaustion. The AICPU clears the calendar counters before it releases the lanes.
+quota exhaustion. The AICPU clears the calendar counters before it releases the lanes. The
+last physical lane contributes one progress credit when it issues each
+boundary. Each lane contributes another after its final work and boundary.
+The supervisor also waits for all asynchronous registrations to settle.
 
 One additional SoC SRAM SET slot carries START and EXIT for all workers in the
 run. Each lane samples its previous value before publishing its startup report.
@@ -125,14 +145,19 @@ a task that may defer.
    count is short and the task's defer bit is set, it visits the task's
    registration records in GM and can claim any unowned record with a CAS.
 3. The owner alone polls the signals in that record. Once all of them are
-   satisfied, it issues one DONE ADD for the producing block and role. If the
-   producer is a Graph sink with an independent shell counter, the owner also
-   issues its shell credit. A unique sink whose credit target matches the
-   shell's shares its DONE counter with the shell. For both synchronous return
-   and deferred settlement, its DONE ADD also completes the shell.
+   satisfied, it issues one DONE ADD for the producing block and role.
 4. The remaining successors observe the DONE threshold and can proceed. A
    phase exit services registrations for tasks without a polling successor in
    that phase.
+
+Dependencies within a phase use the same completion protocol regardless of
+Graph membership. At a phase boundary, all lanes participate in the hardware
+SyncAll after their business rows and assigned deferred-completion waits.
+Cross-phase dependencies are ordered by that rendezvous, not by Graph shell
+counters. For a calendar with these boundaries, the supervisor observes a
+separate progress counter with one credit per boundary and one per retired
+lane; it also waits for all registered deferred completions to settle. An
+ordinary calendar without boundaries retains its sink-completion observation.
 
 The scheduler waits for dependency completion and orders kernel entry after
 observing DONE. A MIX leader can use the barrier before its SSBUF release to
@@ -186,8 +211,8 @@ Within a cluster, eligible consumer blocks can share an input-ready observation
 through SSBUF. The lane assigned to service a deferred producer continues to
 poll it directly.
 
-A single ordinary phase without Graph invocations can fuse the DONE counts of
-independent producers that have one common remaining consumer. Each producer
+A phase can fuse the DONE counts of independent producers that have one common
+remaining consumer. Each producer
 keeps its own defer bit and a lane that can service its registrations. The
 consumer waits for the combined count. Wide groups use a bounded,
 cluster-dependent interval between unsuccessful reads to reduce contention
@@ -216,6 +241,17 @@ estimated end time. For an ordinary single-phase submission it also keeps the
 emitted execution rows and wait plan. The cache key includes the task timing slots. Each bind
 resolves addresses and counters for the current invocation.
 
+For a declared multi-rank calendar group, a calendar containing unconditional
+synchronous cohorts collects three valid samples on the same initial
+placement. For each such cohort, the cost model uses the whole observation
+with the shortest maximum completion latency, breaking ties by total latency.
+Other rows retain their first measurement. The Host evaluates candidates on
+the combined cost model and requires each accepted candidate to be no worse
+than the initial placement on every complete original observation. This
+reduces the effect of variable peer waits without inventing block-level
+measurements or assuming knowledge of the inter-rank communication edges.
+The rule applies to both ordinary and Graph calendars.
+
 A repeated Graph in the same submission samples its last matching invocation.
 
 A Graph submission can supply `GraphSubmitOptions::calendar_hash` to share an
@@ -237,6 +273,9 @@ Calendar cache diagnostics label each `MISS`, `REUSE`, `HIT` and `STORE`
 as `kind=graph_bucket`, `kind=graph_args` or `kind=outer`. The `key` field
 identifies the lookup key in logs. A successful `STORE` records one trained
 plan, and `REUSE` denotes an in-flight initial plan.
+`COHORT_SAMPLE` reports progress toward the three valid observations, and
+`COHORT_SCORE` records the selected and initial placements' predictions on
+each original observation.
 
 Chip Swimlane is a separate diagnostic stream. It can display actual kernel runs
 and scheduler events for all invocations, including the rows for which online

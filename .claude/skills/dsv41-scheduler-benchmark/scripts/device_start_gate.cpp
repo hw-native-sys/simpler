@@ -9,9 +9,9 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-// Test-only facade over an unchanged runtime, linked as libhost_runtime_impl.so.
+// Test-only facade over the runtime linked as libhost_runtime_impl.so.
 // All unwrapped exports resolve through that DT_NEEDED dependency. A facade is
-// deliberately limited to one two-rank communicator and serial native runs.
+// limited to one explicitly declared communicator and serial native runs.
 #include <acl/acl.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -21,8 +21,12 @@
 #include <chrono>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <thread>
+#include <vector>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -35,6 +39,7 @@
 namespace {
 namespace fs = std::filesystem;
 constexpr size_t kWindowBytes = 512;
+constexpr size_t kCalendarGateOffset = kWindowBytes;
 constexpr size_t kResultOffset = 256;
 constexpr int kHostTimeoutSeconds = 10;
 constexpr int kStreamTimeoutMs = 50000;
@@ -60,6 +65,9 @@ struct Api {
     decltype(&comm_init) init;
     decltype(&comm_destroy) destroy;
     decltype(&comm_alloc_windows) alloc;
+    decltype(&simpler_prepare_run) prepare;
+    decltype(&simpler_prepare_run_with_calendar_start_gate) prepare_calendar{};
+    decltype(&simpler_prepare_run_with_calendar_selection) prepare_selection{};
     decltype(&simpler_launch_run_on_stream) launch;
 
     Api() {
@@ -69,7 +77,16 @@ struct Api {
         init = required<decltype(init)>(module, "comm_init");
         destroy = required<decltype(destroy)>(module, "comm_destroy");
         alloc = required<decltype(alloc)>(module, "comm_alloc_windows");
+        prepare = required<decltype(prepare)>(module, "simpler_prepare_run");
         launch = required<decltype(launch)>(module, "simpler_launch_run_on_stream");
+        if (dlsym(module, "runtime_calendar_phase_selection_supported_impl") != nullptr) {
+            prepare_selection =
+                required<decltype(prepare_selection)>(module, "simpler_prepare_run_with_calendar_selection");
+        }
+        if (dlsym(module, "set_run_calendar_start_gate_impl") != nullptr) {
+            prepare_calendar =
+                required<decltype(prepare_calendar)>(module, "simpler_prepare_run_with_calendar_start_gate");
+        }
     }
 };
 
@@ -90,12 +107,15 @@ struct Gate {
     aclrtFuncHandle function{};
     aclrtContext context{};
     DeviceContextHandle runner{};
-    fs::path markers;
+    std::string marker_prefix;
     uint64_t local_base{};
     uint64_t peer_base{};
     uint64_t epoch{};
     uint64_t verified_epoch{};
     int rank{-1};
+    uint32_t ranks{0};
+    uint64_t group_id{0};
+    uint64_t exchange_sequence{0};
     int device{-1};
     bool failed{};
 };
@@ -110,38 +130,64 @@ void marker(const fs::path &path) {
 }
 
 fs::path marker_path(const Gate &state, const std::string &phase, int rank) {
-    return state.markers / (phase + ".rank" + std::to_string(rank));
+    return state.marker_prefix + phase + ".rank" + std::to_string(rank);
 }
 
 void rendezvous(const Gate &state, const std::string &phase) {
     marker(marker_path(state, phase, state.rank));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kHostTimeoutSeconds);
-    const auto peer = marker_path(state, phase, 1 - state.rank);
-    const auto failed = marker_path(state, "failed", 1 - state.rank);
-    while (!fs::exists(peer)) {
-        if (fs::exists(failed)) throw std::runtime_error("peer failed before device-start gate release");
-        if (std::chrono::steady_clock::now() >= deadline)
-            throw std::runtime_error("device-start gate enqueue rendezvous timed out: " + phase);
+    for (uint32_t rank = 0; rank < state.ranks; ++rank) {
+        if (rank == static_cast<uint32_t>(state.rank)) continue;
+        const auto peer = marker_path(state, phase, static_cast<int>(rank));
+        const auto failed = marker_path(state, "failed", static_cast<int>(rank));
+        while (!fs::exists(peer)) {
+            if (fs::exists(failed)) throw std::runtime_error("peer failed before device-start gate release");
+            if (std::chrono::steady_clock::now() >= deadline)
+                throw std::runtime_error("device-start gate enqueue rendezvous timed out: " + phase);
+            std::this_thread::yield();
+        }
     }
-    if (fs::exists(failed)) throw std::runtime_error("peer rejected device-start gate");
 }
 
-fs::path marker_directory(const std::string &rootinfo) {
-    // The initialized communicator's rootinfo contains a fresh run identity.
-    // Hash its bytes without depending on its private header representation.
-    std::ifstream input(rootinfo, std::ios::binary);
-    if (!input) throw std::runtime_error("cannot read initialized gate rootinfo");
-    uint64_t hash = 14695981039346656037ULL;
-    size_t count = 0;
-    char byte;
-    while (input.get(byte)) {
-        hash = (hash ^ static_cast<unsigned char>(byte)) * 1099511628211ULL;
-        ++count;
+// The fixture's communicator already has a private root-info generation.
+// The runtime's scoring callback is transport-neutral; this adapter exchanges
+// equal-sized host messages in that private generation, not physical card IDs.
+int phase_allgather(void *opaque, const void *local, size_t bytes, void *peers, size_t peer_bytes) {
+    auto &state = *static_cast<Gate *>(opaque);
+    try {
+        if (bytes == 0 || state.ranks == 0 || bytes > SIZE_MAX / state.ranks || peer_bytes != bytes * state.ranks)
+            return -1;
+        const auto phase = "phase-selection-" + std::to_string(state.exchange_sequence++);
+        const auto path = marker_path(state, phase, state.rank);
+        const auto tmp = path.string() + ".tmp";
+        if (fs::exists(path)) throw std::runtime_error("stale phase-selection message");
+        {
+            std::ofstream output(tmp, std::ios::binary | std::ios::trunc);
+            output.write(static_cast<const char *>(local), static_cast<std::streamsize>(bytes));
+            output.close();
+            if (!output) throw std::runtime_error("publish phase-selection message");
+        }
+        fs::rename(tmp, path);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        for (uint32_t rank = 0; rank < state.ranks; ++rank) {
+            const auto peer = marker_path(state, phase, static_cast<int>(rank));
+            while (!fs::exists(peer)) {
+                if (fs::exists(marker_path(state, "failed", static_cast<int>(rank))) ||
+                    std::chrono::steady_clock::now() >= deadline)
+                    throw std::runtime_error("phase-selection exchange timed out");
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+            if (fs::file_size(peer) != bytes) throw std::runtime_error("phase-selection message shape mismatch");
+            std::ifstream input(peer, std::ios::binary);
+            input.read(static_cast<char *>(peers) + rank * bytes, static_cast<std::streamsize>(bytes));
+            if (!input) throw std::runtime_error("read phase-selection message");
+        }
+        return 0;
+    } catch (const std::exception &error) {
+        std::fprintf(stderr, "[calendar-phase-exchange] %s\n", error.what());
+        state.failed = true;
+        return -1;
     }
-    if (!input.eof() || count == 0) throw std::runtime_error("invalid initialized gate rootinfo");
-    auto path = fs::path(rootinfo + ".markers-" + std::to_string(hash));
-    fs::create_directories(path);
-    return path;
 }
 
 void report_failure(const char *operation, const char *reason) noexcept {
@@ -149,7 +195,7 @@ void report_failure(const char *operation, const char *reason) noexcept {
     if (!gate) return;
     gate->failed = true;
     try {
-        if (!gate->markers.empty()) {
+        if (!gate->marker_prefix.empty()) {
             const auto path = marker_path(*gate, "failed", gate->rank);
             const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
             if (fd >= 0) close(fd);
@@ -163,13 +209,12 @@ void require_context(const Gate &state) {
     if (current != state.context) throw std::runtime_error("multiple execution contexts are unsupported");
 }
 
-void verify_previous_gate(Gate &state) {
-    if (state.epoch == state.verified_epoch) return;
+void verify_gate(const Gate &state, size_t offset, const char *label) {
     std::array<uint64_t, 4> result{};
     check(
         aclrtMemcpy(
-            result.data(), sizeof(result), reinterpret_cast<void *>(state.local_base + kResultOffset), sizeof(result),
-            ACL_MEMCPY_DEVICE_TO_HOST
+            result.data(), sizeof(result), reinterpret_cast<void *>(state.local_base + offset + kResultOffset),
+            sizeof(result), ACL_MEMCPY_DEVICE_TO_HOST
         ),
         "read completed device-start gate evidence"
     );
@@ -177,12 +222,18 @@ void verify_previous_gate(Gate &state) {
         throw std::runtime_error("device-start gate did not confirm this epoch's peer arrival");
     std::fprintf(
         stderr,
-        "[DEVICE_START_GATE] rank=%d device=%d epoch=%llu peer_epoch=%llu gate_begin_cycles=%llu "
+        "[%s] rank=%d device=%d epoch=%llu peer_epoch=%llu gate_begin_cycles=%llu "
         "gate_end_cycles=%llu\n",
-        state.rank, state.device, static_cast<unsigned long long>(result[0]),
+        label, state.rank, state.device, static_cast<unsigned long long>(result[0]),
         static_cast<unsigned long long>(result[1]), static_cast<unsigned long long>(result[2]),
         static_cast<unsigned long long>(result[3])
     );
+}
+
+void verify_previous_gate(Gate &state) {
+    if (state.epoch == state.verified_epoch) return;
+    if (api().prepare_calendar != nullptr) verify_gate(state, kCalendarGateOffset, "CALENDAR_START_GATE");
+    else verify_gate(state, 0, "DEVICE_START_GATE");
     state.verified_epoch = state.epoch;
 }
 }  // namespace
@@ -195,23 +246,41 @@ comm_init(int rank, int nranks, void *stream, const char *rootinfo_path) {
         return nullptr;
     }
     try {
-        if (gate || nranks != 2 || rank < 0 || rank > 1 || stream == nullptr || rootinfo_path == nullptr ||
-            *rootinfo_path == '\0')
-            throw std::runtime_error("exactly one two-rank communicator per process is required");
+        const bool native_gate = api().prepare_calendar != nullptr;
+        if (gate || nranks < 2 || nranks > static_cast<int>(COMM_MAX_RANK_NUM) || (!native_gate && nranks != 2) ||
+            rank < 0 || rank >= nranks || stream == nullptr || rootinfo_path == nullptr || *rootinfo_path == '\0')
+            throw std::runtime_error("invalid device-start participant group");
         auto state = std::make_unique<Gate>();
         state->rank = rank;
+        state->ranks = static_cast<uint32_t>(nranks);
         check(aclrtGetCurrentContext(&state->context), "aclrtGetCurrentContext");
         check(aclrtGetDevice(&state->device), "aclrtGetDevice");
         gate = std::move(state);
         gate->business = api().init(rank, nranks, stream, rootinfo_path);
         if (gate->business == nullptr) throw std::runtime_error("business comm_init returned null");
         check(aclrtSetCurrentContext(gate->context), "restore execution context");
-        const std::string gate_root = std::string(rootinfo_path) + ".device-start-gate";
-        gate->communicator = api().init(rank, nranks, stream, gate_root.c_str());
+        const char *gate_root = std::getenv("DSPARK_GATE_ROOTINFO");
+        if (gate_root == nullptr || *gate_root == '\0' || std::string(rootinfo_path) == gate_root)
+            throw std::runtime_error("device-start gate requires a separate communication generation");
+        gate->marker_prefix = std::string(gate_root) + ".gate-";
+        gate->group_id = UINT64_C(14695981039346656037);
+        for (const unsigned char c : gate->marker_prefix) {
+            gate->group_id = (gate->group_id ^ c) * UINT64_C(1099511628211);
+        }
+        if (gate->group_id == 0) gate->group_id = 1;
+        gate->communicator = api().init(rank, nranks, stream, gate_root);
         if (gate->communicator == nullptr) throw std::runtime_error("gate comm_init returned null");
         check(aclrtSetCurrentContext(gate->context), "restore gate context");
         uint64_t context_address{};
-        check(api().alloc(gate->communicator, kWindowBytes, &context_address), "gate comm_alloc_windows");
+        static_assert(CALENDAR_START_GATE_MAX_RANKS == COMM_MAX_RANK_NUM);
+        const size_t config_bytes = sizeof(CalendarStartGateConfig) + gate->ranks * sizeof(uint64_t);
+        const size_t arrivals_offset =
+            (CALENDAR_START_GATE_CONFIG_OFFSET + config_bytes + CALENDAR_START_GATE_ALIGNMENT - 1) &
+            ~(size_t{CALENDAR_START_GATE_ALIGNMENT} - 1);
+        const size_t window_bytes =
+            native_gate ? kCalendarGateOffset + arrivals_offset + gate->ranks * CALENDAR_START_GATE_ALIGNMENT :
+                          kWindowBytes;
+        check(api().alloc(gate->communicator, window_bytes, &context_address), "gate comm_alloc_windows");
         check(aclrtSetCurrentContext(gate->context), "restore allocated gate context");
         check(aclrtCreateStream(&gate->stream), "aclrtCreateStream");
         CommContext context{};
@@ -222,19 +291,38 @@ comm_init(int rank, int nranks, void *stream, const char *rootinfo_path) {
             ),
             "read gate CommContext"
         );
-        if (context.rankId != static_cast<uint32_t>(rank) || context.rankNum != 2 || context.winSize < kWindowBytes)
+        if (context.rankId != static_cast<uint32_t>(rank) || context.rankNum != gate->ranks ||
+            context.winSize < window_bytes)
             throw std::runtime_error("gate communication topology mismatch");
         gate->local_base = context.windowsIn[rank];
-        gate->peer_base = context.windowsIn[1 - rank];
-        if (gate->local_base == 0 || gate->peer_base == 0 || gate->local_base % 128 != 0 || gate->peer_base % 128 != 0)
-            throw std::runtime_error("gate requires non-null 128-byte-aligned peer windows");
+        for (uint32_t peer = 0; peer < gate->ranks; ++peer)
+            if (context.windowsIn[peer] == 0 || context.windowsIn[peer] % CALENDAR_START_GATE_ALIGNMENT != 0)
+                throw std::runtime_error("gate requires aligned participant windows");
         check(
-            aclrtMemset(reinterpret_cast<void *>(gate->local_base), kWindowBytes, 0, kWindowBytes), "zero gate window"
+            aclrtMemset(reinterpret_cast<void *>(gate->local_base), window_bytes, 0, window_bytes), "zero gate window"
         );
-        const auto kernel = module_directory() / "device_start_gate.o";
-        check(aclrtBinaryLoadFromFile(kernel.c_str(), nullptr, &gate->binary), "load gate binary");
-        check(aclrtBinaryGetFunction(gate->binary, "dsv41_device_start_gate", &gate->function), "resolve gate entry");
-        gate->markers = marker_directory(gate_root);
+        if (native_gate) {
+            std::vector<uint64_t> config((config_bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+            CalendarStartGateConfig header{static_cast<uint32_t>(rank), gate->ranks, arrivals_offset};
+            std::memcpy(config.data(), &header, sizeof(header));
+            for (uint32_t peer = 0; peer < gate->ranks; ++peer)
+                config[sizeof(header) / sizeof(uint64_t) + peer] = context.windowsIn[peer] + kCalendarGateOffset;
+            const uint64_t destination = gate->local_base + kCalendarGateOffset + CALENDAR_START_GATE_CONFIG_OFFSET;
+            check(
+                aclrtMemcpy(
+                    reinterpret_cast<void *>(destination), config_bytes, config.data(), config_bytes,
+                    ACL_MEMCPY_HOST_TO_DEVICE
+                ),
+                "configure calendar start participants"
+            );
+        } else {
+            gate->peer_base = context.windowsIn[1 - rank];
+            const auto kernel = module_directory() / "device_start_gate.o";
+            check(aclrtBinaryLoadFromFile(kernel.c_str(), nullptr, &gate->binary), "load gate binary");
+            check(
+                aclrtBinaryGetFunction(gate->binary, "dsv41_device_start_gate", &gate->function), "resolve gate entry"
+            );
+        }
         rendezvous(*gate, "initialized");
         std::fprintf(
             stderr, "[device-start-gate] rank=%d device=%d ready; device barrier precedes RunWall\n", rank, gate->device
@@ -246,6 +334,28 @@ comm_init(int rank, int nranks, void *stream, const char *rootinfo_path) {
     }
 }
 
+extern "C" __attribute__((visibility("default"))) int simpler_prepare_run(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
+    const NativeRunDescriptor *descriptor
+) {
+    if (api().prepare_calendar == nullptr || descriptor == nullptr)
+        return api().prepare(ctx, runtime, callable_id, args, config, descriptor);
+    std::unique_lock<std::mutex> lock(gate_mutex, std::try_to_lock);
+    if (!lock.owns_lock() || !gate || gate->failed || gate->epoch >= INT_MAX) return PTO_RUNTIME_ERR_INVALID_STATE;
+    const uint64_t local = gate->local_base + kCalendarGateOffset;
+    const CalendarStartGate start{local, local + CALENDAR_START_GATE_CONFIG_OFFSET, gate->epoch + 1};
+    const char *selection = std::getenv("DSPARK_PHASE_SELECTION");
+    const bool coordinate = selection == nullptr || std::string(selection) == "group";
+    if (!coordinate && std::string(selection) != "independent") return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (coordinate && api().prepare_selection != nullptr) {
+        const CalendarPhaseGroup group{
+            gate->group_id, static_cast<uint32_t>(gate->rank), gate->ranks, gate.get(), phase_allgather
+        };
+        return api().prepare_selection(ctx, runtime, callable_id, args, config, descriptor, &group, &start);
+    }
+    return api().prepare_calendar(ctx, runtime, callable_id, args, config, descriptor, &start);
+}
+
 extern "C" __attribute__((visibility("default"))) int
 simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     std::unique_lock<std::mutex> lock(gate_mutex, std::try_to_lock);
@@ -254,7 +364,7 @@ simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
         return PTO_RUNTIME_ERR_UNSUPPORTED;
     }
     try {
-        if (!gate || gate->failed) throw std::runtime_error("no healthy two-rank device-start gate");
+        if (!gate || gate->failed) throw std::runtime_error("no healthy device-start group");
         require_context(*gate);
         if (gate->runner != nullptr && gate->runner != ctx)
             throw std::runtime_error("multiple runners are unsupported");
@@ -265,6 +375,11 @@ simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
         verify_previous_gate(*gate);
         if (gate->epoch >= INT_MAX) throw std::runtime_error("gate epoch exhausted");
         const uint64_t epoch = ++gate->epoch;
+        if (api().prepare_calendar != nullptr) {
+            check(api().launch(ctx, runtime, gate->stream, nullptr), "enqueue native run with calendar start gate");
+            rendezvous(*gate, "enqueued-" + std::to_string(epoch));
+            return 0;
+        }
         std::array<uint64_t, 3> args{gate->local_base, gate->peer_base, epoch};
         aclrtLaunchKernelAttr engine{};
         engine.id = ACL_RT_LAUNCH_KERNEL_ATTR_ENGINE_TYPE;
@@ -324,7 +439,7 @@ extern "C" __attribute__((visibility("default"))) int comm_destroy(CommHandle ha
         check(api().destroy(gate->communicator), "destroy gate communicator");
         gate->communicator = nullptr;
         check(aclrtSetCurrentContext(gate->context), "restore destruction context");
-        check(aclrtBinaryUnLoad(gate->binary), "unload gate binary");
+        if (gate->binary != nullptr) check(aclrtBinaryUnLoad(gate->binary), "unload gate binary");
         gate->binary = nullptr;
         check(aclrtDestroyStream(gate->stream), "destroy gate caller stream");
         gate->stream = nullptr;

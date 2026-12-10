@@ -789,7 +789,7 @@ int finalize_device(DeviceContextHandle ctx) {
         SimDeviceRunnerBase *runner = static_cast<SimDeviceRunnerBase *>(ctx);
         // Teardown clears the registry, so it is ordered against registration
         // and unregistration. Initialization still relies on the caller contract.
-        std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
+        std::scoped_lock lock(runner->callable_registration_mutex());
         if (runner->native_runs_outstanding()) {
             LOG_ERROR("finalize_device: native run must be finalized first");
             return PTO_RUNTIME_ERR_INTERNAL;
@@ -986,7 +986,7 @@ int simpler_register_callable_v2(
     if (rc != 0) return rc;
     auto *runner = static_cast<SimDeviceRunnerBase *>(ctx);
     try {
-        std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
+        std::scoped_lock lock(runner->callable_registration_mutex());
         if (runner->execution_mode_latch().is_kernel()) {
             LOG_ERROR("simpler_register_callable_v2: kernel mode is not supported by the simulator");
             return PTO_RUNTIME_ERR_INVALID_STATE;
@@ -1020,7 +1020,7 @@ int simpler_register_callable_v2(
 int simpler_register_callable(DeviceContextHandle ctx, int32_t callable_id, const void *callable) {
     if (ctx == NULL || callable == NULL) return PTO_RUNTIME_ERR_INTERNAL;
     auto *runner = static_cast<SimDeviceRunnerBase *>(ctx);
-    std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
+    std::scoped_lock lock(runner->callable_registration_mutex());
     return register_callable_locked(ctx, callable_id, callable, "simpler_register_callable");
 }
 
@@ -1166,9 +1166,9 @@ static int cleanup_failed_prepare(SimNativeRunContext *state, int execution_rc) 
     return execution_rc;
 }
 
-int simpler_prepare_run(
+static int prepare_native_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
-    const NativeRunDescriptor *descriptor
+    const NativeRunDescriptor *descriptor, const CalendarPhaseGroup *phase_group
 ) {
     // The thread owns capture/prepare state even when a recursive call names
     // another runner or disables capture. Hold admission through all cleanup.
@@ -1231,6 +1231,7 @@ int simpler_prepare_run(
                                       pipeline_resource_banks_for_slot(*contract, descriptor->pipeline_slot) :
                                       RegionBanks{};
         state = new (runtime) SimNativeRunContext(runner, *config, trace_hid, *descriptor, &g_host_api_ops, banks);
+        state->host_api.set_calendar_phase_group(phase_group);
         if (!runner->try_acquire_native_run(state, state->identity(), &state->launch_permit)) {
             LOG_ERROR("simpler_prepare_run: another native run is active on this device context");
             destroy_native_run_context(state);
@@ -1272,6 +1273,7 @@ int simpler_prepare_run(
             );
         }
         if (rc != 0) return cleanup_failed_prepare(state, rc);
+        state->host_api.set_calendar_phase_group(nullptr);
         // The bind prepared this run's device image into staging the slot owns;
         // this publishes it, before anything else touches the device arena. Two
         // calls rather than one because the write is orderable on its own: the
@@ -1314,6 +1316,28 @@ int simpler_prepare_run(
         publish_released_preparation(runtime, descriptor->run_epoch);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+}
+
+int runtime_calendar_phase_selection_supported_impl(void) __attribute__((weak));
+
+int simpler_prepare_run(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
+    const NativeRunDescriptor *descriptor
+) {
+    return prepare_native_run(ctx, runtime, callable_id, args, config, descriptor, nullptr);
+}
+
+int simpler_prepare_run_with_calendar_selection(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
+    const NativeRunDescriptor *descriptor, const CalendarPhaseGroup *group, const CalendarStartGate *gate
+) {
+    if (group == nullptr || group->group_id == 0 || group->size < 2 || group->rank >= group->size ||
+        group->allgather == nullptr)
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (gate != nullptr || runtime_calendar_phase_selection_supported_impl == nullptr ||
+        runtime_calendar_phase_selection_supported_impl() == 0)
+        return PTO_RUNTIME_ERR_UNSUPPORTED;
+    return prepare_native_run(ctx, runtime, callable_id, args, config, descriptor, group);
 }
 
 int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
@@ -1767,7 +1791,7 @@ int simpler_unregister_callable(DeviceContextHandle ctx, int32_t callable_id) {
     if (ctx == NULL) return PTO_RUNTIME_ERR_INTERNAL;
     try {
         SimDeviceRunnerBase *runner = static_cast<SimDeviceRunnerBase *>(ctx);
-        std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
+        std::scoped_lock lock(runner->callable_registration_mutex());
         if (runner->native_run_active()) {
             LOG_ERROR(
                 "simpler_unregister_callable: native run must be finalized before mutating the callable registry"
