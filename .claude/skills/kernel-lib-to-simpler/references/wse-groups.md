@@ -1,6 +1,6 @@
 # Native group migration
 
-The assigned checkout is the authority. Runtime repairs are committed on `publish/groupsync` and consumed by rebasing `publish/groupsync-operators`; record the actual target revision. Read `src/wse/docs/groups-and-peer-dma.md`, its implementation status, `wse/group.h`, and `tests/st/wse/host_build_graph/groups/` before coding. Treat those examples as API references, not substitutes for the source operator. Validate native LINX arithmetic/PE binding together with WSE groups; passing a scalar-only rendezvous does not establish that integration.
+The invocation's target checkout and paired runtime revision are the authority. Record them before coding; this reference does not select a branch or authorize runtime changes. Read the target's `src/wse/docs/groups-and-peer-dma.md`, implementation status, `wse/group.h`, and native groups examples. Treat those examples as API references, not substitutes for the source operator. Validate native LINX arithmetic/PE binding together with WSE groups; passing a scalar-only rendezvous does not establish that integration.
 
 ## Bind ordered membership in orchestration
 
@@ -20,7 +20,7 @@ Current admission permits one **system-group-bearing kernel task per device invo
 
 Initialize `auto block = wse::init_block_group(args)` and each needed `auto lane = wse::init_group(args, id)` at the original entry. Reinitializing a handle is local/idempotent and does not allocate an ID or reset barrier counters. Preserve the original conditional control flow: every selected member must reach the same barrier sequence.
 
-Keep source collective calls recognizable. Required `exchange::` and `allreduce::` implementations belong in shared `dsv41/common/`, with minimal adaptation of native group/transport primitives. Retain their rank/chunk loops and readiness/reuse barriers there instead of expanding each call into an operator-specific state machine. A common helper does not make an illegal address domain legal; first check source-axis placement that keeps the original members on one Device. Group merging and reticle balancing must not become reasons for an unrelated computational rewrite.
+Keep source collective calls recognizable. Required `exchange::` and `allreduce::` implementations belong in the invocation's shared-common destination, with minimal adaptation of native group/transport primitives. Retain their rank/chunk loops and readiness/reuse barriers there instead of expanding each call into an operator-specific state machine. A common helper does not make an illegal address domain legal; first check source-axis placement that keeps the original members on one Device. Group merging and reticle balancing must not become reasons for an unrelated computational rewrite.
 
 Keep the original `block.sync()` and `lane.sync()` positions, rank reduction order, BF16 conversion points and necessary full-result copies. Drain relevant PTO operations before a publication barrier. `sync()` establishes participating release/acquire visibility but does not complete DMA; call `dma_wait` before the barrier when needed. A source-reuse barrier follows **all** relevant reads. `dma_release` frees an event slot only.
 

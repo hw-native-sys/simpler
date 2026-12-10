@@ -1,6 +1,6 @@
 # Native LINX CPU target
 
-Read this for `publish/groupsync` integrations on mainline `8fe68ce7e` or later.
+Read this when the invocation selects the native WSE LINX CPU backend.
 The recorded starting ISA pin is `b226bae3f4908b808f460882563df14c4d11b01f`;
 the selected checkout's actual `pto_isa.pin` remains authoritative.
 
