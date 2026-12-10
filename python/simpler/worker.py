@@ -295,7 +295,7 @@ from .global_comm_domain import (
 )
 from .host_ddr import HostMappingRegistry
 from .host_ddr_l3 import ChildHostMappings, ParentHostMappings
-from .mpi_direct_topology import MpiDirectExecutorSpec, MpiDirectTopology, build_l4_mpi_topology
+from .mpi_direct_topology import MpiDirectExecutorSpec, MpiDirectTopology, build_l4_mpi_topology, supports_a3_direct_mpi
 from .mpi_direct_worker_launch import _WorkerMpiLaunch
 from .orchestrator import (
     Orchestrator,
@@ -6920,16 +6920,19 @@ class Worker:
         self._host_group_mutex = threading.RLock()
         self._host_group_teardown_thread: int | None = None
         self._owned_mpi_launch: _WorkerMpiLaunch | None = None
+        platform = self._config.get("platform", "a2a3")
+        runtime = self._config.get("runtime", "tensormap_and_ringbuffer")
         self._use_default_l3_mpi = (
             level == 3
             and l2_transport is None
             and bool(self._config.get("device_ids"))
-            and self._config.get("platform", "a2a3") in ("a2a3", "a2a3sim")
-            and self._config.get("runtime", "tensormap_and_ringbuffer") == "tensormap_and_ringbuffer"
+            and supports_a3_direct_mpi(platform, runtime)
+            # HBG wider native FIFO uses the local runtime.
+            and (runtime != "host_build_graph" or self._pipeline_depth_request <= _DEFAULT_PIPELINE_DEPTH_REQUEST)
         )
         if self._use_default_l3_mpi:
-            self._config.setdefault("platform", "a2a3")
-            self._config.setdefault("runtime", "tensormap_and_ringbuffer")
+            self._config.setdefault("platform", platform)
+            self._config.setdefault("runtime", runtime)
         if explicit_mpi or self._l4_mpi_deployment is not None:
             with self._hierarchical_start_cv:
                 self._configure_owned_mpi_locked(controller_host, device_ips, mpi_python_executable)
@@ -7848,7 +7851,10 @@ class Worker:
                     remaining,
                     session_timeout,
                     spec.level,
-                    stage_l3_host_buffers=self._mpi_l3_stages_host(spec.worker_id),
+                    stage_l3_host_buffers=spec.level == 3 and self._mpi_l3_stages_host(spec.worker_id),
+                    stage_l2_host_none=(
+                        spec.level == 2 and spec.platform in ("a2a3", "a2a3sim") and spec.runtime == "host_build_graph"
+                    ),
                 )
             self._remaining_until(deadline, "direct MPI L3 activation")
             self._observe_mpi_sessions()
