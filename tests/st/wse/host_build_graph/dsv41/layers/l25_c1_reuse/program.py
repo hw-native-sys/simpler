@@ -26,7 +26,7 @@ from .fixtures import prepare
 from .replicas import verify_replicas
 from .session import Session
 
-# The graph has 58 non-WO invocations and five WO invocations (1 + 1 + 2 + 1).
+# The graph has 58 non-WO invocations and WO's declared communication phases.
 EXPECTED_NATIVE_INVOCATIONS = 58 + sum(len(wo.phases(stage)) for stage in range(len(wo.STAGES)))
 
 

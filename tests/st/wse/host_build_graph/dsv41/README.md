@@ -2,8 +2,13 @@
 
 This directory contains the native LINX implementations migrated from
 `wse-kernel-lib` revision `d5ea5eec30e377f84c153164c7e4df2ad2767a6d`.
-The original kernels, deployments and independent NumPy references define the
-arithmetic, entry boundaries, ordered collectives and full-replica contracts.
+WO is independently migrated from `905c503cf3446ca451de3b11add676dc61c4757e`:
+one `project_wo` source entry, 64 K128 producers and 80 directed H64 output owners.
+It has no complete-output replicas or all-gather. Its original precision rule is
+`atol=1e-2`, `rtol=1/128`, with at most a 0.005 failing-element fraction.
+Other components retain their declared source revisions. The original kernels,
+deployments and independent NumPy references define the arithmetic, entry boundaries,
+ordered collectives and required replicas.
 
 ## Source layout
 
@@ -27,7 +32,8 @@ these components and adds its fused front entries and device bridge.
 Tests explicitly build `tests/st/wse/configs/l25_c1_reuse_30core.json` in an
 external directory: four reticles, thirty Cores per reticle, four PEs per Core.
 The canonical thirty-six-Core model and its libraries remain unchanged.
-Choose one aligned contiguous quartet, such as `--device 0-3` or `--device 4-7`.
+The current WO integration selects `--device 0-3` for standalone and layer runs.
+Other components can select an aligned contiguous quartet such as `--device 4-7`.
 These devices share one home GM domain. Python child indices remain 0 through 3;
 Host orchestration rebases logical reticles and ordered group members onto the
 actual physical devices. Mixed-domain quartets are rejected.
@@ -36,12 +42,18 @@ C1 attention submits all four Devices together, with four local twenty-PE
 head Groups per Device. Selection gathering uses two local forty-PE token Groups.
 Each Device independently owns Group IDs0-7; shared GM does not merge them.
 No Host completion boundary serializes ready Device pairs. Unavoidable cross-Device
-collectives use explicit publication/consumption phases. The thirty-three logical
-source stages currently map to 63 native invocations: 58 non-WO calls plus
-`sum(len(wo.phases(stage)) for stage in range(len(wo.STAGES)))`, currently five.
+collectives use explicit publication/consumption phases. The mixed-revision layer
+currently has 60 native invocations: 58 non-WO calls plus
+`sum(len(wo.phases(stage)) for stage in range(len(wo.STAGES)))`, currently two.
 The full layer is **UNVERIFIED** for this schedule; previous successful
 sixty-five-call runs are historical evidence and do not establish current acceptance.
-All 110 original terminal fields and required replicas remain acceptance requirements.
+All 110 layer terminal fields and each component's current replica contracts remain
+acceptance requirements. WO checks all64 distinct partial publications, all80 compact
+outputs and their exact bridge to HC-FFN; it does not require obsolete complete replicas.
+WO's standalone placement currently selects physical Devices0..3 and twenty Cores
+per Device. Its four Device-local PE lanes publish once before the cross-Device
+completion boundary; consumers then DMA each rank's block into their own SRAM.
+Completion of every consumer precedes shared-mailbox or staging reuse.
 Each bridge publishes to shared home GM,
 completes the four-Device producer invocation, then explicitly DMA-pulls into
 consumer-local SRAM before its consumer invocation acknowledges reuse.

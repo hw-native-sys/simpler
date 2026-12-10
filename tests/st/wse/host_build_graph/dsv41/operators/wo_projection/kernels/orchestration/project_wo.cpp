@@ -8,34 +8,34 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#pragma once
 #include "orchestration_api.h"
-#include "../incore/layout.h"
 #include <stdexcept>
 #include <vector>
-namespace wo_projection {
-inline void launch(const ChipTaskArgs &args, unsigned child, unsigned cores, bool collective) {
-    const unsigned ordinal = rt_wse_device_id() % 4;
-    if (ordinal >= 4) throw std::invalid_argument("WO reticle ordinal must be in [0,4)");
-    if (collective) {
-        for (unsigned pe = 0; pe < 4; ++pe) {
+
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 22}; }
+
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+    const auto device = rt_wse_device_id();
+    const auto phase = args.scalar<uint32_t>(0);
+    if (device > 3 || phase > 1 || rt_available_core_count() != 30)
+        throw std::invalid_argument("WO requires devices0..3, thirty Cores and publication/reduction phases");
+    if (phase == 0) {
+        for (uint32_t pe = 0; pe < 4; ++pe) {
             std::vector<wse::GroupMember> members;
-            for (unsigned core = 0; core < cores; ++core)
-                members.push_back({uint32_t(rt_wse_device_id()), core, pe});
+            for (uint32_t core = 0; core < 20; ++core)
+                members.push_back({device, core, pe});
             rt_define_wse_group(pe, members);
         }
     }
     CoreTaskArgs blocks[20], invocation;
     WseLaunchSpec launch;
-    for (unsigned core = 0; core < cores; ++core) {
-        blocks[core].add_inout(args.tensor(core).ref());
-        blocks[core].add_inout(args.tensor(cores).ref());
-        blocks[core].add_scalar(4 * core + ordinal);
+    if (phase == 0) launch.group_ids = {0, 1, 2, 3};
+    for (uint32_t core = 0; core < 20; ++core) {
+        blocks[core].add_inout(args.tensor(core).ref(), args.tensor(20).ref());
+        blocks[core].add_scalar(4 * core + device, phase);
         launch.placement.emplace_back(core, std::vector<uint32_t>{0, 1, 2, 3});
         launch.block_args.push_back(&blocks[core]);
     }
-    if (collective) launch.group_ids = {0, 1, 2, 3};
-    invocation.launch_spec.set_block_num(cores);
-    rt_submit_wse_task(child, invocation, launch);
+    invocation.launch_spec.set_block_num(20);
+    rt_submit_wse_task(0, invocation, launch);
 }
-}  // namespace wo_projection

@@ -62,14 +62,18 @@ def verify_replicas(s):
     for field in ["Qa", "Packed", "Coefficients"]:
         equal_replicas("hc_qa." + field, range(80), hcl[field]["offset"], hcl[field]["bytes"], dense)
     equal_replicas("window_kv.Partial", range(80, 120), M + QL["Partial"], 16384, dense)
-    complete = equal_replicas("wo_projection.Complete", range(64), 8 * M + wo.LAYOUT["Complete"], 81920, dense)
-    equal_replicas("wo_projection.Partial", range(64), 8 * M + wo.LAYOUT["Partial"], 163840, dense)
+    for owner in range(64):
+        assert read(dense(owner), 8 * M + wo.LAYOUT["Partial"], 163840) == s.download(
+            s.gm[0] + tail.GM_OFF["wo"] + owner * 163840, 163840
+        ), ("wo_projection.Partial publication", owner)
+    checks.append({"name": "wo_projection.Partial publications", "producers": 64, "all_declared_bytes_match": True})
     shards = np.stack(
         [np.frombuffer(read(dense(r), 8 * M + wo.LAYOUT["Output"], 1024), "<u2").reshape(8, 64) for r in range(80)]
     )
-    full = shards.transpose(1, 0, 2).reshape(8, 5120).copy().tobytes()
-    assert complete == full
-    checks.append({"name": "all80 WO Output shards reconstruct all64 complete BF16 copies", "pass": True})
+    assert shards.shape == (80, 8, 64)
+    for owner, shard in enumerate(shards):
+        assert shard.tobytes() == read(dense(owner), 10 * M + hf.L["Attention"]["offset"], 1024), owner
+    checks.append({"name": "all80 WO Output to HC-FFN Attention", "all_declared_bytes_match": True})
     for field in ["Statistics", "Coefficients"]:
         equal_replicas("hc_ffn." + field, range(80), 10 * M + hf.L[field]["offset"], hf.L[field]["bytes"], dense)
     for slot, (up, down) in enumerate(zip(ffn.source.EXPERT_UP, ffn.source.DOWN_GROUPS)):
@@ -123,7 +127,7 @@ def verify_replicas(s):
         "checks": checks,
     }
     (s.work / "internal-replicas.json").write_text(json.dumps(result, indent=2))
-    if len(checks) != 34:
+    if len(checks) != 33:
         raise AssertionError("Layer replica/bridge check set differs from the complete contract")
     print("FULL_LAYER_INTERNAL_REPLICAS_PASS", len(checks), flush=True)
     return result

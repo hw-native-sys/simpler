@@ -6,266 +6,207 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-# ruff: noqa: PLC0415 -- Source-only binding checks must not load runtime binaries.
-"""Original WO deployment partitions and native registration/binding entry points."""
+# ruff: noqa: PLC0415 -- Native bindings load only when building or executing.
+"""Original WO group/K128 shards with native four-Device bindings."""
 
 from pathlib import Path
 
-from tests.st.wse.host_build_graph.dsv41.common.layout import read_layout
+import numpy as np
 
 HERE = Path(__file__).parent
-LAYOUT = read_layout(HERE / "kernels/incore/layout.h")
-ENTRIES = (
-    (101, "project_wo_a", 16),
-    (103, "project_wo_b", 16),
-    (104, "reduce_wo", 16),
-    (120, "gather_segments", 20),
+STAGES = ("project_wo",)
+LAYOUT = dict(
+    Codes=0,
+    Scales=32768,
+    Wa=33792,
+    Sa=558080,
+    Wb=574464,
+    Sb=1229824,
+    Partial=1250304,
+    Output=1414144,
+    ClippedMail=1415168,
+    ScaleMail=1419264,
+    Staging=1419776,
 )
-CASES = ("fixed_batch", "native_grouped_projection")
-STAGES = tuple(name for _, name, _ in ENTRIES)
-BYTES = LAYOUT["ArenaBytes"]
-SHARED_BYTES = LAYOUT["GmBytes"]
+BYTES = 1441792
+SHARED_BYTES = 64 * 8 * 5120 * 4
+CORE_COUNTS = (20,)
+SOURCE_REVISION = "905c503cf3446ca451de3b11add676dc61c4757e"
 
 
 def phases(stage):
-    return (0, 1) if STAGES[stage] == "reduce_wo" else (0,)
+    if stage != 0:
+        raise ValueError("WO has one original entry")
+    return (0, 1)
 
 
-def owner_endpoint(rank, devices=(0, 1, 2, 3)):
-    """Return physical Device/Core; the configured-list index is separate."""
-    if not 0 <= rank < 80 or len(devices) != 4:
-        raise ValueError("WO requires 80 logical owners on four reticles")
-    return devices[rank % 4], rank // 4
+def placement(owner):
+    if not 0 <= owner < 80:
+        raise ValueError("WO has eighty logical output owners")
+    return owner % 4, owner // 4
 
 
-def compile_sources(compiler, *, build_root, pto_isa_root):
-    """Compile only; no Worker, fixture generation or numerical execution."""
-    build_root = Path(build_root).resolve()
-    if HERE in build_root.parents or build_root == HERE:
-        raise ValueError("Build artifacts must be outside the operator source directory")
-    build_root.mkdir(parents=True, exist_ok=True)
-    includes = compiler.get_orchestration_include_dirs("host_build_graph")
-    result = {}
-    for kernel_id, name, cores in ENTRIES:
-        directory = build_root / name
-        directory.mkdir(exist_ok=True)
-        children = [
-            (
-                kernel_id,
-                compiler.compile_incore(
-                    str(HERE / f"kernels/incore/{name}.cpp"),
-                    core_type="",
-                    pto_isa_root=str(pto_isa_root),
-                    extra_include_dirs=includes,
-                    build_dir=str(directory),
-                ),
-            )
-        ]
-        if name == "reduce_wo":
-            children.append(
-                (
-                    105,
-                    compiler.compile_incore(
-                        str(HERE / "kernels/incore/replicate_wo.cpp"),
-                        core_type="",
-                        pto_isa_root=str(pto_isa_root),
-                        extra_include_dirs=includes,
-                        build_dir=str(directory),
-                    ),
-                )
-            )
-        result[name] = (
-            kernel_id,
-            cores,
-            children,
-            compiler.compile_orchestration(
-                "host_build_graph", str(HERE / f"kernels/orchestration/{name}.cpp"), build_dir=str(directory)
-            ),
-        )
+def arena(owner, inputs):
+    """Pack deploy.py's group -> out_tile/K partitions into executing-Core SRAM."""
+    if not 0 <= owner < 120:
+        raise ValueError("WO requires a 120-Core physical die")
+    result = np.zeros(BYTES, np.uint8)
+    if owner >= 64:
+        return result
+    group, rank = divmod(owner, 8)
+
+    def put(name, value, size):
+        raw = np.ascontiguousarray(value).view(np.uint8).reshape(-1)
+        if raw.size != size:
+            raise ValueError(f"WO field {name} requires {size} bytes, got {raw.size}")
+        result[LAYOUT[name] : LAYOUT[name] + size] = raw
+
+    codes = np.asarray(inputs["codes"]).reshape(8, 8, 4096)
+    scales = np.asarray(inputs["scales"]).reshape(8, 8, 128)
+    put("Codes", codes[:, group], 32768)
+    put("Scales", scales[:, group], 1024)
+    # group_scope owns Wa N1024 and Wb K1024; its eight column scopes own N128/K128.
+    group_wa = inputs["wa"][group]
+    group_sa = inputs["sa"][group]
+    group_wb = inputs["wb"][:, group * 1024 : (group + 1) * 1024]
+    group_sb = inputs["sb"][group * 16 : (group + 1) * 16]
+    wa = group_wa[rank * 4 : (rank + 1) * 4]
+    sa = group_sa[:, rank * 128 : (rank + 1) * 128]
+    wb = group_wb[:, rank * 128 : (rank + 1) * 128]
+    sb = group_sb[rank * 2 : (rank + 1) * 2]
+    put("Wa", wa.transpose(1, 0, 2), 524288)
+    put("Sa", sa.transpose(1, 0, 2), 16384)
+    put("Wb", wb.transpose(1, 0, 2), 655360)
+    put("Sb", sb.transpose(1, 0, 2), 20480)
     return result
 
 
-def build(*, build_root, pto_isa_root, platform="wsesim"):
+def compile_all(build_root=None, *, pto_isa_root=None):
     from simpler.task_interface import ArgDirection as D
     from simpler.task_interface import ChipCallable, CoreCallable
 
     from simpler_setup.kernel_compiler import KernelCompiler
 
-    binaries = compile_sources(KernelCompiler(platform), build_root=build_root, pto_isa_root=pto_isa_root)
-    return {
-        name: ChipCallable.build(
-            signature=[D.INOUT] * (cores + 1) + [D.SCALAR],
+    compiler = KernelCompiler("wsesim")
+    includes = compiler.get_orchestration_include_dirs("host_build_graph")
+    directories = {}
+    for kind in ("incore", "orchestration"):
+        path = Path(build_root) / kind if build_root is not None else None
+        if path is not None:
+            path.mkdir(parents=True, exist_ok=True)
+        directories[kind] = str(path) if path is not None else None
+    incore = compiler.compile_incore(
+        str(HERE / "kernels/incore/project_wo.cpp"),
+        core_type="",
+        pto_isa_root=pto_isa_root,
+        extra_include_dirs=includes,
+        build_dir=directories["incore"],
+    )
+    child = CoreCallable.build(signature=[D.INOUT, D.INOUT, D.SCALAR, D.SCALAR], binary=incore)
+    orchestration = compiler.compile_orchestration(
+        "host_build_graph",
+        str(HERE / "kernels/orchestration/project_wo.cpp"),
+        build_dir=directories["orchestration"],
+    )
+    return [
+        ChipCallable.build(
+            signature=[D.INOUT] * 21 + [D.SCALAR],
             func_name="aicpu_orchestration_entry",
             config_name="aicpu_orchestration_config",
             binary=orchestration,
-            children=[
-                (child_id, CoreCallable.build(signature=[D.INOUT, D.INOUT, D.SCALAR], binary=incore))
-                for child_id, incore in children
-            ],
+            children=[(0, child)],
         )
-        for name, (kernel_id, cores, children, orchestration) in binaries.items()
-    }
+    ]
 
 
-def compile_all():
-    from simpler_setup.pto_isa import ensure_pto_isa_root
-    from tests.st.wse.host_build_graph.dsv41.common.workspace import artifact_path
-
-    programs = build(build_root=artifact_path(__file__, "build"), pto_isa_root=ensure_pto_isa_root())
-    return [programs[name] for name in STAGES]
-
-
-def arena(rank, inputs):
-    """Original per-owner K-major weights and N-major scales, plus optional encoded input."""
-    import numpy as np
-
-    if not 0 <= rank < 64:
-        raise ValueError("Only compute owners hold projection weights")
-    group, column = divmod(rank, 8)
-    result = np.zeros(BYTES, dtype="u1")
-    fields = {
-        "Wa": inputs["wa"][group, 4 * column : 4 * (column + 1)].transpose(1, 0, 2),
-        "Sa": inputs["sa"][group, :, 128 * column : 128 * (column + 1)].transpose(1, 0, 2),
-        "Wb": inputs["wb"][:, 128 * rank : 128 * (rank + 1)].transpose(1, 0, 2),
-        "Sb": inputs["sb"][2 * rank : 2 * (rank + 1)].transpose(1, 0, 2),
-    }
-    if "codes" in inputs:
-        fields["Codes"] = np.asarray(inputs["codes"]).reshape(8, 8, 4096)[:, group]
-    if "scales" in inputs:
-        fields["Scales"] = np.asarray(inputs["scales"]).reshape(8, 8, 128)[:, group]
-    for name, value in fields.items():
-        data = np.ascontiguousarray(value, dtype="u1").reshape(-1)
-        result[LAYOUT[name] : LAYOUT[name] + len(data)] = data
-    return result
-
-
-def make_worker(devices=(0, 1, 2, 3)):
-    from simpler.worker import Worker
-
-    if len(devices) != 4 or sorted(devices) != list(range(min(devices), min(devices) + 4)) or min(devices) % 4:
-        raise ValueError("Select one aligned quartet sharing home GM")
-    return Worker(
-        level=3,
-        platform="wsesim",
-        runtime="host_build_graph",
-        transport="local",
-        device_ids=list(devices),
-        num_sub_workers=0,
-    )
-
-
-def register(worker, programs):
-    return {name: worker.register(program) for name, program in programs.items()}
-
-
-def bind_inputs(worker, inputs, *, devices=(0, 1, 2, 3), local_offset=0, gm_offset=4096):
-    """Bind original encoded inputs and weights; all intermediate payloads stay on device."""
-    import numpy as np
-
-    if local_offset < 0 or gm_offset < 0 or local_offset % 128 or gm_offset % 128:
-        raise ValueError("Arena offsets must be nonnegative and 128-byte aligned")
-    memory = [worker.device_memory(worker_id=child) for child in range(4)]
-    arenas = []
-    for rank in range(80):
-        physical_device, core = owner_endpoint(rank, sorted(devices))
-        base = memory[devices.index(physical_device)].get_base_addr(coreid=core)
-        if local_offset > base.nbytes or LAYOUT["ArenaBytes"] > base.nbytes - local_offset:
-            raise ValueError("WO local arena exceeds application SRAM")
-        arenas.append(base + local_offset)
-    gm = []
-    for child in range(4):
-        base = memory[child].get_base_addr(memory="global")
-        if gm_offset > base.nbytes or LAYOUT["GmBytes"] > base.nbytes - gm_offset:
-            raise ValueError("WO exchange arena exceeds home GM")
-        gm.append(base + gm_offset)
-
-    def upload(address, data):
-        payload = np.ascontiguousarray(data, dtype="u1").tobytes()
-        buffer = worker.create_buffer(len(payload))
-        try:
-            buffer.shm.buf[:] = payload
-            worker.copy_to(address, buffer)
-        finally:
-            worker.release_buffer(buffer)
-
-    # Match deploy.py's group partition, followed by out_tile/n/K partitions.
-    for group in range(8):
-        for column in range(8):
-            rank = 8 * group + column
-            upload(arenas[rank], arena(rank, inputs))
-    return {"arenas": arenas, "gm": gm, "devices": tuple(devices)}
-
-
-def task_args(binding, cores, phase=0):
+def task_args(local, shared, phase):
     from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-    result = []
-    for child in range(4):
-        ordinal = binding["devices"][child] % 4
-        args = TaskArgs()
-        for core in range(cores):
-            args.add_tensor(
-                binding["arenas"][4 * core + ordinal].tensor(shapes=(LAYOUT["ArenaBytes"],), dtype=DataType.UINT8),
-                TensorArgType.INOUT,
-            )
-        args.add_tensor(
-            binding["gm"][child].tensor(shapes=(LAYOUT["GmBytes"],), dtype=DataType.UINT8), TensorArgType.INOUT
-        )
-        args.add_scalar(phase)
-        result.append(args)
-    return result
+    if len(local) != 20 or phase not in phases(0):
+        raise ValueError("WO binds twenty resident Cores and one declared phase")
+    args = TaskArgs()
+    for base in local:
+        args.add_tensor(base.tensor(shapes=(BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT)
+    args.add_tensor(shared.tensor(shapes=(SHARED_BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT)
+    args.add_scalar(phase)
+    return args
 
 
-def run(worker, handles, binding, config=None):
-    """Complete each real dependency before consuming or reusing its shared-GM payload."""
-    bindings = {(16, 0): task_args(binding, 16), (16, 1): task_args(binding, 16, 1), (20, 0): task_args(binding, 20)}
+def run(case, work, repeats=2, *, pto_isa_root=None):
+    from simpler.task_interface import CallConfig
+    from simpler.worker import Worker
 
-    def grouped(name, cores, phase=0):
-        def submit(orch, _args, _config):
-            return orch.submit_next_level_group(handles[name], bindings[cores, phase], config, workers=[0, 1, 2, 3])
+    from tests.st.wse.host_build_graph.dsv41.reference.operators import wo_projection as source
 
-        worker.submit(submit).wait()
+    from .validation import validate
 
-    grouped("project_wo_a", 16)
-    grouped("project_wo_b", 16)
-    grouped("reduce_wo", 16)
-    grouped("reduce_wo", 16, 1)
-    grouped("gather_segments", 20)
-
-
-def download(worker, binding):
-    import numpy as np
-
-    result = np.empty((80, 8, 64), dtype="<u2")
-    buffer = worker.create_buffer(1024)
+    work = Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    inputs = source.make_inputs(case)
+    expected = source.reference(inputs)["attention_out"]
+    worker = Worker(
+        level=3,
+        transport="local",
+        platform="wsesim",
+        runtime="host_build_graph",
+        device_ids=[0, 1, 2, 3],
+        num_sub_workers=0,
+    )
+    handle = worker.register(compile_all(work / "build", pto_isa_root=pto_isa_root)[0])
     try:
-        for rank in range(80):
-            worker.copy_from(buffer, binding["arenas"][rank] + LAYOUT["Output"])
-            result[rank] = np.frombuffer(buffer.shm.buf, dtype="<u2").reshape(8, 64)
+        worker.init()
+        memory = [worker.device_memory(worker_id=d) for d in range(4)]
+        local = [[m.get_base_addr(coreid=c) for c in range(20)] for m in memory]
+        shared = [m.get_base_addr(memory="global") + 32 * 1024 * 1024 for m in memory]
+
+        def upload(address, raw):
+            buffer = worker.create_buffer(len(raw))
+            try:
+                buffer.shm.buf[:] = raw
+                worker.copy_to(address, buffer)
+            finally:
+                worker.release_buffer(buffer)
+
+        def download(address, size):
+            buffer = worker.create_buffer(size)
+            try:
+                worker.copy_from(buffer, address)
+                return bytes(buffer.shm.buf)
+            finally:
+                worker.release_buffer(buffer)
+
+        for group in range(8):
+            for rank in range(8):
+                owner = 8 * group + rank
+                d, c = placement(owner)
+                upload(local[d][c], arena(owner, inputs).tobytes())
+        for owner in range(64, 80):
+            d, c = placement(owner)
+            upload(local[d][c], arena(owner, inputs).tobytes())
+        results = []
+        for iteration in range(repeats):
+            for phase in phases(0):
+                tasks = [task_args(local[d], shared[d], phase) for d in range(4)]
+                config = CallConfig()
+                config.output_prefix = str(work / f"reuse{iteration}" / f"project_wo.phase{phase}")
+
+                def launch(orch, _args, _config):
+                    orch.submit_next_level_group(handle, tasks, config, workers=[0, 1, 2, 3])
+
+                worker.submit(launch).wait(timeout=1800)
+            actual = np.stack(
+                [
+                    np.frombuffer(download(local[d][c] + LAYOUT["Output"], 1024), "<u2").reshape(8, 64)
+                    for d, c in (placement(r) for r in range(80))
+                ]
+            )
+            actual = (actual.astype("<u4") << 16).view("<f4")
+            results.append(validate(actual, expected, source))
+            for owner in range(64):
+                d, c = placement(owner)
+                assert download(local[d][c] + LAYOUT["Partial"], 163840) == download(
+                    shared[0] + owner * 163840, 163840
+                ), ("partial publication", owner)
+        return results
     finally:
-        worker.release_buffer(buffer)
-    return {"attention_out": (result.astype("<u4") << 16).view("<f4")}
-
-
-def download_contract(worker, binding):
-    """Read all retained quantization fields and complete replicas without device writes."""
-    import numpy as np
-
-    result = {}
-    for name, field, dtype, shape in (
-        ("codes", "Q", "u1", (8, 128)),
-        ("scales", "S", "u1", (8, 4)),
-        ("partial_bits", "Partial", "<u4", (8, 5120)),
-        ("complete_bits", "Complete", "<u2", (8, 5120)),
-    ):
-        values = np.empty((64, *shape), dtype=dtype)
-        nbytes = values[0].nbytes
-        buffer = worker.create_buffer(nbytes)
-        try:
-            for rank in range(64):
-                worker.copy_from(buffer, binding["arenas"][rank] + LAYOUT[field])
-                values[rank] = np.frombuffer(buffer.shm.buf, dtype=dtype).reshape(shape)
-        finally:
-            worker.release_buffer(buffer)
-        result[name] = values
-    return result
+        worker.close()

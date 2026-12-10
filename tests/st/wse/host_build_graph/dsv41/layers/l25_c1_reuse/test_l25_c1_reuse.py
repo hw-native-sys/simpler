@@ -22,4 +22,4 @@ def test_l25_c1_reuse(dsv41_workspace):
     assert len(result["metrics"]) == 110
     assert result["stages"] == program.EXPECTED_NATIVE_INVOCATIONS
     assert result["replicas"]["status"] == "PASS"
-    assert len(result["replicas"]["checks"]) == 34
+    assert len(result["replicas"]["checks"]) == 33

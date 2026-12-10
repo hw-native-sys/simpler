@@ -321,7 +321,7 @@ def execute(session):
         "wo_projection",
         OFF["WoProjection"],
         wo.BYTES,
-        [16, 16, 16, 20],
+        wo.CORE_COUNTS,
         GM_OFF["wo"],
         wo.SHARED_BYTES,
         [f"wo_projection.{name}" for name in wo.STAGES],

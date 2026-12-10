@@ -6,27 +6,13 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Read-only assertions against intermediates exposed by the original reference."""
-
-import numpy as np
+"""The original directed-output shape and ratio precision contract."""
 
 
-def check_contract(actual, reference_state, full_result):
-    partial_bits = actual["partial_bits"][0]
-    complete_bits = actual["complete_bits"][0]
-    for rank in range(64):
-        group, column = divmod(rank, 8)
-        codes = reference_state["codes"][group][:, 128 * column : 128 * (column + 1)]
-        scales = reference_state["scales"][group][:, 4 * column : 4 * (column + 1)]
-        for field, expected in (
-            ("codes", codes),
-            ("scales", scales),
-            ("partial_bits", partial_bits),
-            ("complete_bits", complete_bits),
-        ):
-            np.testing.assert_array_equal(actual[field][rank], expected, err_msg=f"WO {field}, logical owner {rank}")
-    complete = (complete_bits.astype("<u4") << 16).view("<f4")
-    np.testing.assert_allclose(complete, full_result, atol=0.002, rtol=0.016)
-    error = complete.astype("f8") - full_result.astype("f8")
-    nrms = np.linalg.norm(error) / max(np.linalg.norm(full_result.astype("f8")), 1e-30)
-    assert np.isfinite(error).all() and nrms <= 0.008, f"WO complete result NRMS {nrms}"
+def validate(actual, expected, source):
+    if actual.shape != (80, 8, 64) or expected.shape != (80, 8, 64):
+        raise AssertionError("WO requires all eighty compact output-owner shards")
+    metrics = source.compare_output(actual, expected)
+    if not metrics["passed"]:
+        raise AssertionError(f"Original WO precision contract failed: {metrics}")
+    return metrics

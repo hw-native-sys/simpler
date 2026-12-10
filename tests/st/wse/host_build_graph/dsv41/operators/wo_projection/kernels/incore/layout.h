@@ -9,26 +9,22 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include <cstdint>
+
 namespace wo_projection {
-inline constexpr uint64_t Codes = 0;
-inline constexpr uint64_t Scales = 32768;
-inline constexpr uint64_t Wa = 33792;
-inline constexpr uint64_t Sa = 558080;
-inline constexpr uint64_t Wb = 574464;
-inline constexpr uint64_t Sb = 1229824;
-inline constexpr uint64_t Mid = 1250304;
-inline constexpr uint64_t MidBf = 1254400;
-inline constexpr uint64_t Q = 1256448;
-inline constexpr uint64_t S = 1257472;
-inline constexpr uint64_t Partial = 1257600;
-inline constexpr uint64_t Complete = 1421440;
-inline constexpr uint64_t Scratch = 1503360;
-inline constexpr uint64_t Output = 1503872;
-inline constexpr uint64_t ArenaBytes = 1504896;
-inline constexpr uint64_t PartialBytes = 163840;
-inline constexpr uint64_t CompleteBytes = 81920;
-inline constexpr uint64_t PublishedPartial = 0;
-inline constexpr uint64_t Reduced = 10485760;
-inline constexpr uint64_t PublishedComplete = 10649600;
-inline constexpr uint64_t GmBytes = 15892480;
+constexpr uint64_t Codes = 0;
+constexpr uint64_t Scales = 32768;
+constexpr uint64_t Wa = 33792;
+constexpr uint64_t Sa = 558080;
+constexpr uint64_t Wb = 574464;
+constexpr uint64_t Sb = 1229824;
+constexpr uint64_t Partial = 1250304;
+constexpr uint64_t Output = 1414144;
+constexpr uint64_t ClippedMail = 1415168;
+constexpr uint64_t ScaleMail = 1419264;
+constexpr uint64_t Staging = 1419776;
+constexpr uint64_t ArenaBytes = 1441792;
+constexpr uint64_t PartialBytes = 8 * 5120 * sizeof(float);
+constexpr uint64_t SharedBytes = 64 * PartialBytes;
+static_assert(Staging + 4 * 8 * 32 * sizeof(float) <= ArenaBytes);
 }  // namespace wo_projection
