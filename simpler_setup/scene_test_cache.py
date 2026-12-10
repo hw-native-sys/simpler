@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from .compile_paths import compiler_visible_path
+from .elf_parser import ExtractedText
 from .environment import PROJECT_ROOT
 
 logger = logging.getLogger(__name__)
@@ -34,7 +35,7 @@ logger = logging.getLogger(__name__)
 KERNEL_CACHE_DIR = PROJECT_ROOT / "build" / "cache" / "kernels"
 
 _CACHE_VERSION = 1
-_INCORE_CACHE_VERSION = 1
+_INCORE_CACHE_VERSION = 2
 _BINARY_FILE = "callable.bin"
 _INCORE_DIR = "incore"
 _INCORE_BINARY_FILE = "artifact.bin"
@@ -263,20 +264,39 @@ def _touch(key: str) -> None:
     _touch_entry(entry)
 
 
-def _load_bytes(key: str, binary_path: Path, manifest_path: Path, version: int) -> bytes | None:
+def _binary_manifest(key: str, raw: bytes, version: int, *, alignment: int | None = None) -> dict[str, Any]:
+    digest = hashlib.sha256()
+    if alignment is not None:
+        digest.update(alignment.to_bytes(4, "little"))
+    digest.update(raw)
+    manifest: dict[str, Any] = {
+        "version": version,
+        "key": key,
+        "size": len(raw),
+        "sha256": digest.hexdigest(),
+    }
+    if alignment is not None:
+        manifest["alignment"] = alignment
+    return manifest
+
+
+def _load_bytes(
+    key: str, binary_path: Path, manifest_path: Path, version: int, *, require_text_alignment: bool = False
+) -> bytes | None:
     try:
         manifest = json.loads(manifest_path.read_text())
         raw = binary_path.read_bytes()
     except (OSError, json.JSONDecodeError):
         return None
-    if manifest != {
-        "version": version,
-        "key": key,
-        "size": len(raw),
-        "sha256": hashlib.sha256(raw).hexdigest(),
-    }:
-        return None
-    return raw
+    if require_text_alignment:
+        if not isinstance(manifest, dict) or "alignment" not in manifest:
+            return None
+        try:
+            text = ExtractedText._from_bytes(raw, manifest["alignment"])
+        except (TypeError, ValueError):
+            return None
+        return text if manifest == _binary_manifest(key, raw, version, alignment=text.alignment) else None
+    return raw if manifest == _binary_manifest(key, raw, version) else None
 
 
 def _load(key: str):
@@ -295,14 +315,18 @@ def _load(key: str):
     return callable_obj
 
 
-def _publish_bytes(key: str, raw: bytes, entry: Path, binary_path: Path, manifest_path: Path, version: int) -> None:
+def _publish_bytes(
+    key: str,
+    raw: bytes,
+    entry: Path,
+    binary_path: Path,
+    manifest_path: Path,
+    version: int,
+    *,
+    alignment: int | None = None,
+) -> None:
     entry.mkdir(parents=True, exist_ok=True)
-    manifest = {
-        "version": version,
-        "key": key,
-        "size": len(raw),
-        "sha256": hashlib.sha256(raw).hexdigest(),
-    }
+    manifest = _binary_manifest(key, raw, version, alignment=alignment)
     suffix = f".{os.getpid()}.{uuid.uuid4().hex}.tmp"
     binary_tmp = entry / f"{binary_path.name}{suffix}"
     manifest_tmp = entry / f"{_MANIFEST_FILE}{suffix}"
@@ -436,10 +460,21 @@ def get_or_compile(key: str, compile_fn: Callable[[], Any]):
         return callable_obj
 
 
-def get_or_compile_incore(key: str, compile_fn: Callable[[], bytes]) -> bytes:
-    """Load one incore binary or compile and atomically publish it."""
+def get_or_compile_incore(key: str, compile_fn: Callable[[], bytes], *, require_text_alignment: bool = False) -> bytes:
+    """Load or compile an incore artifact. Hardware text requires alignment metadata covered by the cache digest."""
+
+    def compile_artifact() -> tuple[bytes, int | None]:
+        binary = compile_fn()
+        if not require_text_alignment:
+            return binary, None
+        if type(binary) is not ExtractedText:
+            raise TypeError("hardware incore compilation must return ExtractedText with alignment metadata")
+        return binary, binary.alignment
+
     entry, binary_path, manifest_path = _incore_entry_paths(key)
-    cached = _load_bytes(key, binary_path, manifest_path, _INCORE_CACHE_VERSION)
+    cached = _load_bytes(
+        key, binary_path, manifest_path, _INCORE_CACHE_VERSION, require_text_alignment=require_text_alignment
+    )
     if cached is not None:
         _touch_entry(entry)
         logger.info("[SceneTestCache] incore hit: %s", key[:12])
@@ -447,16 +482,18 @@ def get_or_compile_incore(key: str, compile_fn: Callable[[], bytes]) -> bytes:
 
     with _entry_lock(f"incore-{key}") as lock_file:
         if lock_file is None:
-            return compile_fn()
-        cached = _load_bytes(key, binary_path, manifest_path, _INCORE_CACHE_VERSION)
+            return compile_artifact()[0]
+        cached = _load_bytes(
+            key, binary_path, manifest_path, _INCORE_CACHE_VERSION, require_text_alignment=require_text_alignment
+        )
         if cached is not None:
             _touch_entry(entry)
             logger.info("[SceneTestCache] incore hit after wait: %s", key[:12])
             return cached
         logger.info("[SceneTestCache] incore miss: %s", key[:12])
-        binary = compile_fn()
+        binary, alignment = compile_artifact()
         try:
-            _publish_bytes(key, binary, entry, binary_path, manifest_path, _INCORE_CACHE_VERSION)
+            _publish_bytes(key, binary, entry, binary_path, manifest_path, _INCORE_CACHE_VERSION, alignment=alignment)
         except OSError as error:
             logger.warning(
                 "[SceneTestCache] incore publish failed for %s (%s: %s); artifact not cached",

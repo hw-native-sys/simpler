@@ -1942,7 +1942,7 @@ def compile_chip_callable_spec(spec, platform, runtime, cache_key):
                 # The cached representation is determined only by platform, which is in the artifact key.
                 return binary if is_sim else extract_text_section(binary)
 
-            return get_or_compile_incore(incore_artifact_key, compile_missing_incore)
+            return get_or_compile_incore(incore_artifact_key, compile_missing_incore, require_text_alignment=not is_sim)
 
         max_workers = min(current_compile_workers(), len(incores) + 1)
         with ThreadPoolExecutor(max_workers=max_workers) as executor:

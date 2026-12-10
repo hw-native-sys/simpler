@@ -49,7 +49,7 @@
 #include "ccu_module_package.h"
 #include "core_input_cache_proof.h"
 
-inline constexpr uint32_t CHIP_CALLABLE_WIRE_VERSION = 2U;
+inline constexpr uint32_t CHIP_CALLABLE_WIRE_VERSION = 3U;
 
 // signature contains sig_count validated entries.
 inline int32_t count_scalar_args(const ArgDirection *signature, int32_t sig_count) {
@@ -77,7 +77,8 @@ struct Callable<void, MaxSig, 0> {
     int32_t sig_count_;
     uint32_t binary_size_;
     uint64_t resolved_addr_;
-    char storage_[];
+    uint32_t binary_align_;
+    alignas(8) char storage_[];
 
     ArgDirection sig(int32_t i) const {
         if (i < 0 || i >= sig_count_) throw std::out_of_range("Callable: sig index out of range");
@@ -87,6 +88,7 @@ struct Callable<void, MaxSig, 0> {
     uint32_t binary_size() const { return binary_size_; }
     uint64_t resolved_addr() const { return resolved_addr_; }
     void set_resolved_addr(uint64_t addr) { resolved_addr_ = addr; }
+    uint32_t binary_align() const { return binary_align_; }
     CoreInputCacheProof input_cache_proof() const {
         CoreInputCacheProof proof{};
         if constexpr (MaxSig == CORE_MAX_TENSOR_ARGS) std::memcpy(&proof, storage_, sizeof(proof));
@@ -107,8 +109,9 @@ private:
     Callable() = default;
 
     template <int MS>
-    friend std::vector<uint8_t>
-    make_callable(const ArgDirection *sig, int32_t sig_count, const void *binary, uint32_t binary_size);
+    friend std::vector<uint8_t> make_callable(
+        const ArgDirection *sig, int32_t sig_count, const void *binary, uint32_t binary_size, uint32_t binary_align
+    );
 };
 
 // ============================================================================
@@ -134,14 +137,12 @@ struct Callable {
     uint32_t wire_version_;
     uint32_t ccu_modules_offset_;
     uint32_t ccu_modules_size_;
-    // Children live in storage_ at CALLABLE_ALIGN-aligned offsets, but the
-    // all-uint32 header above can leave offsetof(storage_) at 4-mod-8, which
-    // would place an 8-byte-aligned Child (CoreCallable has a uint64) on a
-    // misaligned address — UB on reference binding (caught by UBSan). It can
-    // also leave it at 8-mod-16, which under-aligns a5 SIMT kernel binaries
-    // (mscatter et al. require a 16-byte-aligned code address). Align storage_
-    // to CALLABLE_CHILD_ALIGN (>= alignof(Child)) so every child — and the
-    // kernel binary inside it — lands at the strictest required alignment.
+    // Children live in storage_ at per-child aligned offsets chosen so each
+    // child binary lands on its ELF-required alignment relative to the start of
+    // ChipCallable. The all-uint32 header above can otherwise leave
+    // offsetof(storage_) at 4-mod-8 or 8-mod-16; aligning storage_ to
+    // CALLABLE_CHILD_ALIGN (>= alignof(Child)) keeps both storage_ and every
+    // child struct aligned on host and device.
     alignas(CALLABLE_CHILD_ALIGN) char storage_[];
 
     ArgDirection sig(int32_t i) const {
@@ -201,13 +202,14 @@ private:
 using CoreCallable = Callable<void, CORE_MAX_TENSOR_ARGS, 0>;
 using ChipCallable = Callable<CoreCallable, CHIP_MAX_TENSOR_ARGS, CHIP_MAX_CHILDREN>;
 
-// storage_ holds CoreCallable children at CALLABLE_ALIGN-aligned offsets; the
-// child kernel binary's device address is offsetof(storage_) + child_offset +
-// CoreCallable::binary_data_offset(). The latter two are CALLABLE_ALIGN (64)
-// multiples, so storage_ alignment alone decides the binary's alignment.
-// CALLABLE_CHILD_ALIGN (16) must cover both: child() reference binding without
-// UB (needs alignof(CoreCallable) = 8) and a5 SIMT kernel-binary fetch (needs
-// 16). Assert both invariants so a future header tweak can't silently regress.
+// storage_ holds CoreCallable children at offsets padded so each child kernel
+// binary's offset from ChipCallable's base (offsetof(storage_) + child_offset +
+// CoreCallable::binary_data_offset()) is a multiple of its extracted alignment
+// with a CALLABLE_CHILD_ALIGN floor. Untagged children only have the layout
+// floor and cannot be uploaded onboard. Because offsetof(storage_) and
+// CoreCallable::binary_data_offset() are multiples of CALLABLE_CHILD_ALIGN (16),
+// every child_offset is also a multiple of CALLABLE_CHILD_ALIGN, covering
+// child() reference binding (alignof(CoreCallable) = 8) and the 16-byte SIMT floor.
 static_assert(
     CALLABLE_CHILD_ALIGN >= alignof(CoreCallable), "CALLABLE_CHILD_ALIGN must not under-align CoreCallable children"
 );
@@ -248,19 +250,49 @@ static_assert(offsetof(CoreCallable, signature_) == 0, "CoreCallable wire ABI: s
 static_assert(offsetof(CoreCallable, sig_count_) == 128, "CoreCallable wire ABI: sig_count offset changed");
 static_assert(offsetof(CoreCallable, binary_size_) == 132, "CoreCallable wire ABI: binary_size offset changed");
 static_assert(offsetof(CoreCallable, resolved_addr_) == 136, "CoreCallable wire ABI: resolved_addr offset changed");
-static_assert(offsetof(CoreCallable, storage_) == 144, "CoreCallable wire ABI: storage offset changed");
-static_assert(sizeof(CoreCallable) == 144, "CoreCallable wire ABI: header size changed");
+static_assert(offsetof(CoreCallable, binary_align_) == 144, "CoreCallable wire ABI: binary_align offset changed");
+static_assert(offsetof(CoreCallable, storage_) == 152, "CoreCallable wire ABI: storage offset changed");
+static_assert(sizeof(CoreCallable) == 152, "CoreCallable wire ABI: header size changed");
 static_assert(CoreCallable::binary_data_offset() == 192, "CoreCallable wire ABI: binary data offset changed");
 static_assert(offsetof(CoreCallable, storage_) + sizeof(CoreInputCacheProof) <= CoreCallable::binary_data_offset());
+
+inline uint32_t resolve_callable_binary_align(uint32_t requested) {
+    if (requested == CALLABLE_BINARY_ALIGN_UNKNOWN) return CALLABLE_BINARY_ALIGN_UNKNOWN;
+    if (requested > CALLABLE_MAX_BINARY_ALIGN || (requested & (requested - 1)) != 0) {
+        throw std::invalid_argument(
+            "make_callable: binary_align " + std::to_string(requested) + " must be a power of two within [1, " +
+            std::to_string(CALLABLE_MAX_BINARY_ALIGN) + "]"
+        );
+    }
+    return requested < CALLABLE_CHILD_ALIGN ? CALLABLE_CHILD_ALIGN : requested;
+}
+
+inline bool try_compute_aligned_child_offset(
+    size_t header_size, size_t storage_cursor, size_t child_binary_offset, uint32_t child_binary_align,
+    size_t *out_child_offset
+) {
+    if (child_binary_align == CALLABLE_BINARY_ALIGN_UNKNOWN) child_binary_align = CALLABLE_CHILD_ALIGN;
+    if (out_child_offset == nullptr || !is_valid_callable_binary_align(child_binary_align)) return false;
+    const size_t align = static_cast<size_t>(child_binary_align);
+    if (storage_cursor > std::numeric_limits<size_t>::max() - header_size) return false;
+    const size_t min_child_abs = header_size + storage_cursor;
+    if (min_child_abs > std::numeric_limits<size_t>::max() - child_binary_offset) return false;
+    const size_t min_text_abs = min_child_abs + child_binary_offset;
+    if (min_text_abs > std::numeric_limits<size_t>::max() - (align - 1)) return false;
+    const size_t aligned_text_abs = (min_text_abs + (align - 1)) & ~(align - 1);
+    *out_child_offset = aligned_text_abs - header_size - child_binary_offset;
+    return true;
+}
 
 // ============================================================================
 // Factory: make_callable for static leaf
 // ============================================================================
 
 template <int MaxSig>
-std::vector<uint8_t>
-make_callable(const ArgDirection *sig, int32_t sig_count, const void *binary, uint32_t binary_size) {
-    if (sig_count > MaxSig) {
+std::vector<uint8_t> make_callable(
+    const ArgDirection *sig, int32_t sig_count, const void *binary, uint32_t binary_size, uint32_t binary_align
+) {
+    if (sig_count < 0 || sig_count > MaxSig) {
         throw std::invalid_argument(
             "make_callable: requested tensor count " + std::to_string(sig_count) + " exceeds supported tensor count " +
             std::to_string(MaxSig)
@@ -268,6 +300,9 @@ make_callable(const ArgDirection *sig, int32_t sig_count, const void *binary, ui
     }
     if (sig_count > 0 && sig == nullptr)
         throw std::invalid_argument("make_callable: sig is required when sig_count > 0");
+    if (binary_size > 0 && binary == nullptr)
+        throw std::invalid_argument("make_callable: binary is required when binary_size > 0");
+    const uint32_t resolved_align = resolve_callable_binary_align(binary_align);
 
     CoreInputCacheProof proof{};
     if constexpr (MaxSig == CORE_MAX_TENSOR_ARGS) {
@@ -293,10 +328,17 @@ make_callable(const ArgDirection *sig, int32_t sig_count, const void *binary, ui
     obj->sig_count_ = sig_count;
     obj->binary_size_ = binary_size;
     obj->resolved_addr_ = 0;
+    obj->binary_align_ = resolved_align;
     if constexpr (MaxSig == CORE_MAX_TENSOR_ARGS) std::memcpy(obj->storage_, &proof, sizeof(proof));
     if (binary_size > 0) std::memcpy(buf.data() + aligned_header, binary, binary_size);
 
     return buf;
+}
+
+template <int MaxSig>
+std::vector<uint8_t>
+make_callable(const ArgDirection *sig, int32_t sig_count, const void *binary, uint32_t binary_size) {
+    return make_callable<MaxSig>(sig, sig_count, binary, binary_size, CALLABLE_BINARY_ALIGN_UNKNOWN);
 }
 
 // ============================================================================
@@ -320,17 +362,33 @@ std::vector<uint8_t> make_callable(
             std::to_string(MaxSig)
         );
     }
-    if (child_count > MaxChildren) throw std::invalid_argument("make_callable: child_count exceeds MaxChildren");
+    if (child_count < 0 || child_count > MaxChildren)
+        throw std::invalid_argument("make_callable: child_count exceeds MaxChildren");
+    if (child_count > 0 && (child_func_ids == nullptr || child_buffers == nullptr))
+        throw std::invalid_argument("make_callable: child arrays are required when child_count > 0");
 
     using T = Callable<Child, MaxSig, MaxChildren>;
     size_t header_size = offsetof(T, storage_);
 
-    uint32_t offset = binary_size;
-    uint32_t child_offsets[MaxChildren];
+    size_t offset = binary_size;
+    std::vector<uint32_t> child_offsets(static_cast<size_t>(child_count), 0);
     for (int32_t i = 0; i < child_count; ++i) {
-        offset = callable_align_up(offset);
-        child_offsets[i] = offset;
-        offset += static_cast<uint32_t>(child_buffers[i].size());
+        const auto &child_buf = child_buffers[i];
+        if (child_buf.size() < Child::binary_data_offset())
+            throw std::invalid_argument("make_callable: child buffer is truncated");
+        const auto *child_hdr = reinterpret_cast<const Child *>(child_buf.data());
+        size_t aligned_offset = 0;
+        if (!try_compute_aligned_child_offset(
+                header_size, offset, Child::binary_data_offset(), child_hdr->binary_align(), &aligned_offset
+            )) {
+            throw std::invalid_argument("make_callable: invalid child binary alignment");
+        }
+        if (aligned_offset > std::numeric_limits<uint32_t>::max() ||
+            child_buf.size() > std::numeric_limits<uint32_t>::max() - aligned_offset) {
+            throw std::invalid_argument("make_callable: storage exceeds wire size limit");
+        }
+        child_offsets[static_cast<size_t>(i)] = static_cast<uint32_t>(aligned_offset);
+        offset = aligned_offset + child_buf.size();
     }
     size_t total_size = header_size + offset;
     std::vector<uint8_t> buf(total_size, 0);
@@ -368,9 +426,11 @@ std::vector<uint8_t> make_callable(
 
     for (int32_t i = 0; i < child_count; ++i) {
         obj->child_func_ids_[i] = child_func_ids[i];
-        obj->child_offsets_[i] = child_offsets[i];
+        obj->child_offsets_[i] = child_offsets[static_cast<size_t>(i)];
         if (!child_buffers[i].empty()) {
-            std::memcpy(obj->storage_ + child_offsets[i], child_buffers[i].data(), child_buffers[i].size());
+            std::memcpy(
+                obj->storage_ + child_offsets[static_cast<size_t>(i)], child_buffers[i].data(), child_buffers[i].size()
+            );
         }
     }
     obj->child_count_ = child_count;
@@ -433,10 +493,16 @@ inline void validate_chip_callable_buffer(const void *raw, size_t size) {
     size_t end = callable->binary_size_;
     for (int32_t i = 0; i < callable->child_count_; ++i) {
         const size_t offset = callable->child_offsets_[i];
-        if (offset % CALLABLE_ALIGN != 0 || offset < end || offset > storage_size ||
+        if (offset % CALLABLE_CHILD_ALIGN != 0 || offset < end || offset > storage_size ||
             CoreCallable::binary_data_offset() > storage_size - offset)
             throw std::invalid_argument("invalid ChipCallable child range");
         const auto &child = callable->child(i);
+        size_t expected_offset = 0;
+        if (!try_compute_aligned_child_offset(
+                header_size, end, CoreCallable::binary_data_offset(), child.binary_align_, &expected_offset
+            ) ||
+            offset != expected_offset)
+            throw std::invalid_argument("invalid ChipCallable child alignment");
         if (child.sig_count_ < 0 || child.sig_count_ > CORE_MAX_TENSOR_ARGS ||
             child.binary_size_ > storage_size - offset - CoreCallable::binary_data_offset())
             throw std::invalid_argument("invalid CoreCallable header fields");

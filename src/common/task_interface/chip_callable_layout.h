@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -34,7 +35,8 @@ struct ChipCallableLayout {
     size_t header_size;          // offsetof(ChipCallable, storage_)
     size_t total_size;           // header_size + storage_used
     uint64_t content_hash;       // FNV-1a 64 over the callable image
-    uint64_t aicore_image_hash;  // FNV-1a 64 over func ids and child binaries
+    uint64_t aicore_image_hash;  // FNV-1a 64 over func ids, alignments, and child binaries
+    uint32_t max_code_align;     // strictest binary_align() across children (>= CALLABLE_CHILD_ALIGN)
 };
 
 /**
@@ -49,11 +51,16 @@ inline ChipCallableLayout compute_chip_callable_layout(const ChipCallable *calla
     size_t storage_used = static_cast<size_t>(callable->binary_size());
     const int32_t child_count = callable->child_count();
     uint64_t aicore_image_hash = simpler::common::utils::fnv1a_64(&child_count, sizeof(child_count));
+    uint32_t max_code_align = CALLABLE_CHILD_ALIGN;
     for (int32_t i = 0; i < callable->child_count(); ++i) {
         const CoreCallable &c = callable->child(i);
         const int32_t func_id = callable->child_func_id(i);
         const uint32_t binary_size = c.binary_size();
+        const uint32_t binary_align = c.binary_align();
+        if (binary_align > max_code_align) max_code_align = binary_align;
         aicore_image_hash = simpler::common::utils::fnv1a_64_append(aicore_image_hash, &func_id, sizeof(func_id));
+        aicore_image_hash =
+            simpler::common::utils::fnv1a_64_append(aicore_image_hash, &binary_align, sizeof(binary_align));
         aicore_image_hash =
             simpler::common::utils::fnv1a_64_append(aicore_image_hash, &binary_size, sizeof(binary_size));
         aicore_image_hash = simpler::common::utils::fnv1a_64_append(
@@ -70,7 +77,44 @@ inline ChipCallableLayout compute_chip_callable_layout(const ChipCallable *calla
     }
     const size_t total_size = kHeaderSize + storage_used;
     const uint64_t hash = simpler::common::utils::fnv1a_64(callable, total_size);
-    return ChipCallableLayout{kHeaderSize, total_size, hash, aicore_image_hash};
+    return ChipCallableLayout{kHeaderSize, total_size, hash, aicore_image_hash, max_code_align};
+}
+
+struct AlignedChipCallableAlloc {
+    size_t block_align;
+    size_t alloc_bytes;
+};
+
+inline AlignedChipCallableAlloc compute_aligned_chip_callable_alloc(size_t payload_bytes, uint32_t max_code_align) {
+    const size_t block_align = std::max<size_t>(CALLABLE_ALIGN, static_cast<size_t>(max_code_align));
+    const size_t headroom = block_align > CALLABLE_ALIGN ? (block_align - 1) : 0;
+    return AlignedChipCallableAlloc{block_align, payload_bytes + headroom};
+}
+
+inline bool align_chip_callable_device_base(uint64_t raw_addr, size_t block_align, uint64_t *aligned_addr) {
+    if (aligned_addr == nullptr || block_align == 0 || (block_align & (block_align - 1)) != 0) return false;
+    const uint64_t mask = static_cast<uint64_t>(block_align) - 1;
+    if (raw_addr > UINT64_MAX - mask) return false;
+    *aligned_addr = (raw_addr + mask) & ~mask;
+    return true;
+}
+
+inline int32_t chip_callable_first_child_without_hardware_alignment(const ChipCallable &callable) {
+    for (int32_t i = 0; i < callable.child_count(); ++i) {
+        if (!is_valid_callable_binary_align(callable.child(i).binary_align())) return i;
+    }
+    return -1;
+}
+
+inline bool chip_callable_scratch_entries_are_aligned(const ChipCallable *patched_scratch) {
+    if (patched_scratch == nullptr) return false;
+    for (int32_t i = 0; i < patched_scratch->child_count(); ++i) {
+        const CoreCallable &child = patched_scratch->child(i);
+        const uint32_t align = child.binary_align();
+        if (!is_valid_callable_binary_align(align)) return false;
+        if ((child.resolved_addr() & (static_cast<uint64_t>(align) - 1)) != 0) return false;
+    }
+    return true;
 }
 
 /**

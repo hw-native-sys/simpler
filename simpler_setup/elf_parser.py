@@ -53,7 +53,38 @@ _SHT_RELA = 4
 _SHF_ALLOC = 2
 
 # Hardware incore cache keys include the validation contract of extracted text.
-ELF_TEXT_POLICY_VERSION = 2
+ELF_TEXT_POLICY_VERSION = 3
+MAX_TEXT_ALIGNMENT = 1 << 20
+
+
+class ExtractedText(bytes):
+    """Result of text extraction with the object's read-only section alignment."""
+
+    _alignment: int
+
+    def __new__(cls, *args, **kwargs) -> "ExtractedText":
+        raise TypeError("Use extract_text_section() to create ExtractedText")
+
+    @property
+    def alignment(self) -> int:
+        return self._alignment
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("ExtractedText metadata is read-only")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("ExtractedText metadata is read-only")
+
+    @classmethod
+    def _from_bytes(cls, data: bytes, alignment: int) -> "ExtractedText":
+        if not isinstance(alignment, int) or isinstance(alignment, bool):
+            raise TypeError(f"Text alignment must be an int, got {type(alignment).__name__}")
+        if alignment < 1 or alignment > MAX_TEXT_ALIGNMENT or (alignment & (alignment - 1)) != 0:
+            raise ValueError(f"Text alignment {alignment} must be a power of two within [1, {MAX_TEXT_ALIGNMENT}]")
+        obj = bytes.__new__(cls, data)
+        object.__setattr__(obj, "_alignment", alignment)
+        return obj
+
 
 # Elf64_Sym: st_name(4) st_info(1) st_other(1) st_shndx(2) st_value(8) st_size(8)
 _SYM_SIZE = 24
@@ -69,7 +100,7 @@ MH_MAGIC_64 = 0xFEEDFACF
 LC_SEGMENT_64 = 0x19
 
 
-def extract_text_section(obj_input: Union[str, Path, bytes]) -> bytes:
+def extract_text_section(obj_input: Union[str, Path, bytes]) -> ExtractedText:
     """
     Extract .text section from an ELF64 or Mach-O .o file.
 
@@ -109,7 +140,18 @@ def extract_text_section(obj_input: Union[str, Path, bytes]) -> bytes:
     raise ValueError(f"Not a valid ELF or Mach-O file: {source_name}")
 
 
-def _extract_text_elf64(elf_data: bytes, source_name: str) -> bytes:
+def _parse_elf_text_alignment(sh_addralign: int, source_name: str) -> int:
+    if sh_addralign == 0:
+        return 1
+    if sh_addralign > MAX_TEXT_ALIGNMENT or (sh_addralign & (sh_addralign - 1)) != 0:
+        raise ValueError(
+            f"Invalid ELF: .text sh_addralign ({sh_addralign}) must be 0 or a power of two "
+            f"<= {MAX_TEXT_ALIGNMENT} in {source_name}"
+        )
+    return sh_addralign
+
+
+def _extract_text_elf64(elf_data: bytes, source_name: str) -> ExtractedText:
     """Extract .text from ELF64 data; reject incomplete text-only images."""
     if len(elf_data) < 64:
         raise ValueError(f"Data too small to be a valid ELF: {source_name}")
@@ -146,6 +188,7 @@ def _extract_text_elf64(elf_data: bytes, source_name: str) -> bytes:
     text_size = 0
     text_index = -1
     text_addr = 0
+    text_align = 1
     out_of_line: list[tuple[str, int]] = []
     text_relocs: list[tuple[str, int]] = []
     read_only_data: list[tuple[str, int]] = []
@@ -164,6 +207,8 @@ def _extract_text_elf64(elf_data: bytes, source_name: str) -> bytes:
         if sh_type == _SHT_PROGBITS and section_name == ".text":
             if sh_size > len(elf_data) or sh_offset > len(elf_data) - sh_size:
                 raise ValueError(f"Invalid ELF: .text section data is out of bounds in {source_name}")
+            sh_addralign = struct.unpack("<Q", elf_data[section_offset + 48 : section_offset + 56])[0]
+            text_align = _parse_elf_text_alignment(sh_addralign, source_name)
             text_data = elf_data[sh_offset : sh_offset + sh_size]
             text_size = sh_size
             text_index = i
@@ -199,8 +244,8 @@ def _extract_text_elf64(elf_data: bytes, source_name: str) -> bytes:
 
     _check_entry_is_first(elf_data, source_name, e_shoff, e_shnum, text_index, text_addr)
 
-    logger.debug(f"Loaded .text section from {source_name} (size: {text_size} bytes)")
-    return text_data
+    logger.debug(f"Loaded .text section from {source_name} (size: {text_size} bytes, align: {text_align})")
+    return ExtractedText._from_bytes(text_data, text_align)
 
 
 def _check_entry_is_first(
@@ -299,7 +344,7 @@ def _raise_unresolved_text_error(
     )
 
 
-def _extract_text_macho64(data: bytes, source_name: str) -> bytes:
+def _extract_text_macho64(data: bytes, source_name: str) -> ExtractedText:
     """Extract __text section from Mach-O 64-bit data."""
     # Mach-O 64-bit header: magic(4) + cputype(4) + cpusubtype(4) + filetype(4)
     #                        + ncmds(4) + sizeofcmds(4) + flags(4) + reserved(4) = 32 bytes
@@ -332,9 +377,17 @@ def _extract_text_macho64(data: bytes, source_name: str) -> bytes:
                 if sectname == "__text":
                     s_size = struct.unpack("<Q", data[sect_off + 40 : sect_off + 48])[0]
                     s_offset = struct.unpack("<I", data[sect_off + 48 : sect_off + 52])[0]
+                    s_align_log2 = struct.unpack("<I", data[sect_off + 52 : sect_off + 56])[0]
+                    if s_align_log2 > 20:
+                        raise ValueError(
+                            f"Invalid Mach-O: __text align exponent ({s_align_log2}) exceeds 20 in {source_name}"
+                        )
+                    text_align = 1 << s_align_log2
                     text_data = data[s_offset : s_offset + s_size]
-                    logger.debug(f"Loaded __text section from {source_name} (size: {s_size} bytes)")
-                    return text_data
+                    logger.debug(
+                        f"Loaded __text section from {source_name} (size: {s_size} bytes, align: {text_align})"
+                    )
+                    return ExtractedText._from_bytes(text_data, text_align)
 
         offset += cmdsize
 
