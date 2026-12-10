@@ -154,6 +154,8 @@ bool valid_control_name(uint32_t v) {
     case ControlName::MPI_SUB_CONTROL:
     case ControlName::FLUSH_DIAGNOSTICS:
     case ControlName::ALLOC_L2_DEVICE_BUFFER:
+    case ControlName::ALLOC_SHARED_L2_DEVICE_BUFFER:
+    case ControlName::LEASE_L2_DEVICE_BUFFER:
     case ControlName::COMMITTED_DEVICE_MEMORY:
     case ControlName::COPY_TO_DOMAIN:
     case ControlName::COPY_FROM_DOMAIN:

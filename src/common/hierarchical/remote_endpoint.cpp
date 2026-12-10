@@ -1895,7 +1895,9 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
             command_lk.unlock();
         }
         transport_->submit_frame(remote_l3::encode_frame(header, remote_l3::encode_control(control)));
-        auto reply_bytes = transport_->wait_for_reply(remote_l3::FrameType::CONTROL_REPLY, sequence, timeout_s);
+        auto reply_bytes = control_name == remote_l3::ControlName::LEASE_L2_DEVICE_BUFFER ?
+                               transport_->wait_for_recoverable_control_reply(sequence, timeout_s) :
+                               transport_->wait_for_reply(remote_l3::FrameType::CONTROL_REPLY, sequence, timeout_s);
         if (!command_lk.owns_lock()) command_lk.lock();
         auto reply = remote_l3::decode_frame(reply_bytes);
         if (reply.header.session_id != session_id_ || reply.header.worker_id != caps_.worker_id) {
