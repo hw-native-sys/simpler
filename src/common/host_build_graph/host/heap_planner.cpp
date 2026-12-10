@@ -412,6 +412,17 @@ bool pack_graph_heap(
     return true;
 }
 
+HeapPlanOptions HeapPlanOptions::for_bind(uint64_t raw_heap_bytes, uint64_t device_capacity) {
+    HeapPlanOptions options{/*respect_early_dispatch=*/true};
+    if (raw_heap_bytes > device_capacity) {
+        // Falling back to the uncompressed layout would make this graph unlaunchable.
+        // Keep the more expensive search bounded on large or uncompressible graphs.
+        options.max_host_bytes = 512ULL * 1024 * 1024;
+        options.max_conflict_checks = 512ULL * 1000 * 1000;
+    }
+    return options;
+}
+
 bool plan_and_rewrite_host_heap(
     OrchestratorState &orch, int32_t total_tasks, const HeapPlanOptions &options, HeapPlanStats *stats
 ) {
