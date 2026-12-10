@@ -237,6 +237,33 @@ bool emit_template(
         }
         if (next_barrier() != CalendarBarrierKind::None) return false;
     }
+
+    auto &observers = result.completion_observers;
+    observers.assign(phase.tasks.size(), CompletionObserver::PhaseExit);
+    for (size_t task = 0; task < phase.tasks.size(); ++task) {
+        if (!result.polls_task_fanins[task]) continue;
+        for (int32_t predecessor : waits.task_fanins[task]) {
+            if (predecessor < 0 || static_cast<size_t>(predecessor) >= observers.size()) return false;
+            observers[predecessor] = CompletionObserver::DoneWait;
+        }
+    }
+    if (!schedule.empty()) {
+        for (const auto &producers : result.barrier_inputs) {
+            for (int32_t producer : producers) {
+                if (observers[producer] != CompletionObserver::DoneWait)
+                    observers[producer] = CompletionObserver::BarrierOnly;
+            }
+        }
+        // Follower fallback waits are known only after all lanes have been encoded.
+        // Bake the final classification into the reusable rows before copying the prefix.
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (observers[percounter_order_task_id(rows[i].entry)] != CompletionObserver::BarrierOnly) continue;
+            const uint32_t offset = result.rows_offset + i * sizeof(CalendarExecutionRow);
+            auto row = image.load<CalendarExecutionRow>(offset);
+            row.flags |= CALENDAR_EXEC_BARRIER_ONLY_COMPLETION;
+            image.store(offset, row);
+        }
+    }
     return true;
 }
 

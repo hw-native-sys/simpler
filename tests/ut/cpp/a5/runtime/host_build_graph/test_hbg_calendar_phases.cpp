@@ -386,6 +386,13 @@ TEST(CalendarPhases, FullCubeBarrierKeepsCreditsForConsumerOutsideItsGroup) {
     EXPECT_EQ(image.barrier_count, 1U);
     EXPECT_FALSE(image.barrier_only_completion[0]);
     EXPECT_NE(image.completion.tasks[0].slot, UINT32_MAX);
+    const auto header = image.load<CalendarRangeHeader>(0);
+    for (uint32_t worker = 0; worker < clusters; ++worker) {
+        const auto range = image.load<CalendarRange>(header.range_offset + worker * sizeof(CalendarRange));
+        const auto producer = image.load<CalendarExecutionRow>(range.rows_offset);
+        EXPECT_NE(producer.flags & CALENDAR_EXEC_COMPLETION_BARRIER, 0U);
+        EXPECT_EQ(producer.flags & CALENDAR_EXEC_BARRIER_ONLY_COMPLETION, 0U);
+    }
 }
 
 TEST(CalendarPhases, CompletionBarrierCoversConsumersBehindAnEarlierRow) {
@@ -412,17 +419,29 @@ TEST(CalendarPhases, CompletionBarrierCoversConsumersBehindAnEarlierRow) {
         RangeCalendarImage image;
         ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), clusters, &image));
 
-        const auto header = image.load<CalendarRangeHeader>(0);
-        EXPECT_EQ(header.barrier_count, 1U);
-        EXPECT_TRUE(image.barrier_only_completion[0]);
-        EXPECT_EQ(image.completion.tasks[0].slot, UINT32_MAX);
-        for (uint32_t worker = 0; worker < clusters; ++worker) {
-            const auto range = image.load<CalendarRange>(header.range_offset + worker * sizeof(CalendarRange));
-            ASSERT_EQ(range.row_count, 3U);
-            for (uint32_t row = 1; row < range.row_count; ++row) {
-                const auto consumer =
-                    image.load<CalendarExecutionRow>(range.rows_offset + row * sizeof(CalendarExecutionRow));
-                EXPECT_EQ(consumer.wait_count, 0U);
+        auto prepared = std::make_shared<range_calendar_detail::PreparedOrdinaryCalendar>();
+        ASSERT_TRUE(prepare_ordinary_calendar(phases[0], *plan, clusters, *prepared));
+        plan->prepared = prepared;
+        RangeCalendarImage cached;
+        ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), clusters, &cached));
+        for (const auto *bound : {&image, &cached}) {
+            const auto header = bound->load<CalendarRangeHeader>(0);
+            ASSERT_EQ(header.barrier_count, 1U);
+            EXPECT_TRUE(bound->barrier_only_completion[0]);
+            EXPECT_EQ(bound->completion.tasks[0].slot, UINT32_MAX);
+            ASSERT_EQ(header.range_count, mix ? 3 * clusters : clusters);
+            for (uint32_t worker = 0; worker < header.range_count; ++worker) {
+                const auto range = bound->load<CalendarRange>(header.range_offset + worker * sizeof(CalendarRange));
+                ASSERT_EQ(range.row_count, worker < clusters ? 3U : 1U);
+                const auto producer = bound->load<CalendarExecutionRow>(range.rows_offset);
+                EXPECT_NE(producer.flags & CALENDAR_EXEC_BARRIER_ONLY_COMPLETION, 0U);
+                EXPECT_EQ(producer.flags, prepared->row(plan->indices[worker]).flags);
+                for (uint32_t row = 1; row < range.row_count; ++row) {
+                    const auto consumer =
+                        bound->load<CalendarExecutionRow>(range.rows_offset + row * sizeof(CalendarExecutionRow));
+                    EXPECT_EQ(consumer.wait_count, 0U);
+                    EXPECT_EQ(consumer.flags & CALENDAR_EXEC_BARRIER_ONLY_COMPLETION, 0U);
+                }
             }
         }
     }

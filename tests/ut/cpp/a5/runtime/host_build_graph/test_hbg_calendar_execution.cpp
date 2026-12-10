@@ -584,6 +584,116 @@ TEST_F(CalendarDeferTest, RejectsInvalidCallableBeforeCheckingItsInputWait) {
     EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_CALLABLE));
     EXPECT_EQ(control.lane_error_task, 8U);
     EXPECT_EQ(done, 0U);
+
+    // A plain L0 row can report the same failure using only its dispatch.
+    PercounterControl plain_control{};
+    producer.control = &plain_control;
+    program.dispatch.profile_task_id = program.extra.task_id;
+    program.dispatch.extra_offset = 0;
+    EXPECT_FALSE((percounter_calendar_execute_range<false, false, true>(
+        producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0
+    )));
+    EXPECT_EQ(plain_control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_CALLABLE));
+    EXPECT_EQ(plain_control.lane_error_task, 8U);
+    EXPECT_EQ(done, 0U);
+}
+
+TEST_F(CalendarDeferTest, PlainMixUsesPerLaneOrdinalsForArrivalsAndRelease) {
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow rows[3];
+        CalendarLocalJoin join;
+        CalendarDispatch dispatch;
+    } program{};
+    DispatchPayload arguments{};
+    const PercounterKernelFunc kernel = [](int64_t *) {};
+    program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
+    program.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
+    program.join = {{2, 1, 3}, 0};
+    constexpr uint32_t base = 8;
+    PercounterSsbufRegion cluster{};
+    const auto run = [&](uint32_t lane) {
+        auto cfg = producer;
+        cfg.cluster_lane = lane;
+        cfg.bind_ssbuf(&cluster);
+        CalendarRange range{};
+        range.rows_offset = offsetof(Program, rows);
+        range.row_count = program.join.arrive[lane];
+        range.binding_offset = offsetof(Program, dispatch);
+        range.sequence_base = base;
+        for (auto &row : program.rows)
+            row = {0, 0, 0, 1, 0, static_cast<uint16_t>(lane)};
+        const uint32_t index = range.row_count - 1;
+        program.rows[index].mix_delta =
+            offsetof(Program, join) - (range.rows_offset + index * sizeof(CalendarExecutionRow));
+        return percounter_calendar_execute_range<false, false, true>(
+            cfg, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0
+        );
+    };
+
+    // EXIT makes a missing peer token fail deterministically at its first slow poll.
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    percounter_ssbuf_store_field(&cluster.mix.release[0], base + 1);
+    EXPECT_FALSE(run(1));
+    EXPECT_EQ(percounter_ssbuf_load_field(&cluster.mix.arrive[1]), base + 1);
+    percounter_ssbuf_store_field(&cluster.mix.arrive[2], base + 2);
+    EXPECT_FALSE(run(0));
+    EXPECT_EQ(percounter_ssbuf_load_field(&cluster.mix.release[0]), base + 1);
+    EXPECT_FALSE(run(2));
+    EXPECT_EQ(percounter_ssbuf_load_field(&cluster.mix.arrive[2]), base + 3);
+    ASSERT_TRUE(run(0));
+    EXPECT_EQ(percounter_ssbuf_load_field(&cluster.mix.release[0]), base + 2);
+    EXPECT_TRUE(run(1));
+    EXPECT_TRUE(run(2));
+}
+
+TEST_F(CalendarDeferTest, SharedInputUsesTheOwnerOrdinalAcrossPlainAndSegmentedRanges) {
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow rows[2];
+        CalendarDispatch dispatch;
+        CalendarWait wait;
+        CalendarExecutionExtra extra;
+    } program{};
+    const PercounterKernelFunc kernel = [](int64_t *) {};
+    DispatchPayload arguments{};
+    program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
+    program.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
+    program.dispatch.waits_offset = offsetof(Program, wait) - offsetof(Program, dispatch);
+    program.dispatch.extra_offset = offsetof(Program, extra) - offsetof(Program, dispatch);
+    program.wait = {reinterpret_cast<uint64_t>(&done) | CALENDAR_WAIT_NOTIFY, 1};
+    constexpr uint32_t base = 8;
+    for (const bool plain : {true, false}) {
+        SCOPED_TRACE(plain);
+        const uint32_t offset = plain ? 0 : 4;
+        const uint32_t owner_ordinal = offset + 2;
+        PercounterSsbufRegion cluster{};
+        const auto run = [&](uint32_t lane) {
+            auto cfg = producer;
+            cfg.cluster_lane = lane;
+            cfg.bind_ssbuf(&cluster);
+            CalendarRange range{};
+            range.rows_offset = offsetof(Program, rows);
+            range.binding_offset = offsetof(Program, dispatch);
+            range.sequence_base = base;
+            range.phase_row_offset = lane == 1 ? offset : 0;
+            range.row_count = lane == 1 ? 2 : 1;
+            const auto execute = plain ? percounter_calendar_execute_range<false, false, true> :
+                                         percounter_calendar_execute_range<false, false>;
+            return execute(cfg, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0);
+        };
+        program.rows[0] = {0, 0, 0, 1, 0, 1};
+        program.rows[1] = {0, 0, 0, 2, 1, 1 | CALENDAR_EXEC_INPUT_OWNER};
+        done = 1;
+        ASSERT_TRUE(run(1));
+        EXPECT_EQ(percounter_ssbuf_load_field(&cluster.mix.release[1]), base + owner_ordinal);
+        program.rows[0] = {0, owner_ordinal, 1, 2, 0, 1 | CALENDAR_EXEC_INPUT_FOLLOWER};
+        done = 0;
+        lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+        EXPECT_TRUE(run(2));
+        percounter_ssbuf_store_field(&cluster.mix.release[1], base + owner_ordinal - 1);
+        EXPECT_FALSE(run(2));
+    }
 }
 
 TEST_F(CalendarDeferTest, ReadyRowsCompleteWithoutSamplingExit) {
@@ -891,8 +1001,29 @@ TEST_F(CalendarDeferTest, FollowerCanProceedWhenDoneWasPublishedButTheOwnerIsDel
     LaneConfig follower = producer;
     follower.cluster_lane = 2;
     follower.bind_ssbuf(&cluster);
-    EXPECT_TRUE(percounter_calendar_wait_cluster_input(follower, direct, 1, 0));
+    EXPECT_TRUE(percounter_calendar_wait_cluster_input(
+        follower,
+        [&] {
+            return &direct;
+        },
+        1, 0
+    ));
     EXPECT_EQ(percounter_ssbuf_load_field(&cluster.mix.release[1]), 0U);
+}
+
+TEST_F(CalendarDeferTest, ReleasedFollowerBindsTheFallbackWaitOnce) {
+    PercounterSsbufRegion cluster{};
+    LaneConfig follower = producer;
+    follower.cluster_lane = 2;
+    follower.bind_ssbuf(&cluster);
+    percounter_ssbuf_store_release(&cluster.mix.release[1], 1);
+    uint32_t reads = 0;
+    const auto table = [&] {
+        ++reads;
+        return &wait;
+    };
+    EXPECT_TRUE(percounter_calendar_wait_cluster_input(follower, table, 1, 0));
+    EXPECT_EQ(reads, 1U);
 }
 
 TEST_F(CalendarDeferTest, FollowerCanSettleItsOwnInputWhenTheOwnerCannotPublish) {
@@ -902,7 +1033,13 @@ TEST_F(CalendarDeferTest, FollowerCanSettleItsOwnInputWhenTheOwnerCannotPublish)
     LaneConfig follower = producer;
     follower.cluster_lane = 2;
     follower.bind_ssbuf(&cluster);
-    ASSERT_TRUE(percounter_calendar_wait_cluster_input(follower, wait, 1, 0));
+    uint32_t reads = 0;
+    const auto table = [&] {
+        ++reads;
+        return &wait;
+    };
+    ASSERT_TRUE(percounter_calendar_wait_cluster_input(follower, table, 1, 0));
+    EXPECT_EQ(reads, 1U);
     EXPECT_EQ(done, defer_bit | 1);
     EXPECT_EQ(control.async_settled, 1U);
     EXPECT_EQ(percounter_ssbuf_load_field(&cluster.mix.release[1]), 0U);
@@ -921,10 +1058,26 @@ TEST_F(CalendarDeferTest, SummaryFollowersCanUseTheCounterWithoutAnOwnerToken) {
         // A sticky defer bit and one credit never satisfy a two-credit input gate.
         done = defer_bit | 1;
         lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
-        EXPECT_FALSE(percounter_calendar_wait_cluster_input<true>(follower, header, 1, 0));
+        EXPECT_FALSE(
+            percounter_calendar_wait_cluster_input<true>(
+                follower,
+                [&] {
+                    return &header;
+                },
+                1, 0
+            )
+        );
         lifecycle = 0;
         done = defer_bit | 2;
-        EXPECT_TRUE(percounter_calendar_wait_cluster_input<true>(follower, header, 1, 0));
+        EXPECT_TRUE(
+            percounter_calendar_wait_cluster_input<true>(
+                follower,
+                [&] {
+                    return &header;
+                },
+                1, 0
+            )
+        );
         EXPECT_EQ(percounter_ssbuf_load_field(&cluster.mix.release[1]), 0U);
         EXPECT_EQ(control.async_settled, 0U);
     }

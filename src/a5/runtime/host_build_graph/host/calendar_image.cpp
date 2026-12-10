@@ -163,26 +163,14 @@ bool build_range_calendar(
         if (ordinary) {
             materialize_fused_fanins(phase, waits, image, fused_consumers, fused_producers);
         }
-        std::vector<bool> polled(phase.tasks.size(), false);
-        for (size_t task = 0; task < phase.tasks.size(); ++task) {
-            if (!tmpl.polls_task_fanins[task]) continue;
-            for (int32_t predecessor : waits.task_fanins[task]) {
-                if (predecessor < 0 || static_cast<size_t>(predecessor) >= polled.size()) return false;
-                polled[predecessor] = true;
-            }
-        }
         auto no_counter = fused_producers;
         if (image.barrier_count != 0) {
             image.barrier_only_completion.resize(total_tasks);
             no_counter.resize(phase.tasks.size());
-            for (const auto &producers : tmpl.barrier_inputs) {
-                for (int32_t predecessor : producers) {
-                    if (polled[predecessor]) continue;
-                    const uint32_t global = physical_task(predecessor, phase, body_base);
-                    no_counter[predecessor] = true;
-                    image.barrier_only_completion[global] = true;
-                    polled[predecessor] = true;
-                }
+            for (uint32_t task = 0; task < phase.tasks.size(); ++task) {
+                if (tmpl.completion_observers[task] != CompletionObserver::BarrierOnly) continue;
+                image.barrier_only_completion[physical_task(task, phase, body_base)] = true;
+                no_counter[task] = true;
             }
         }
         // A sole exit issues its completion credit only on return or deferred settlement.
@@ -204,7 +192,7 @@ bool build_range_calendar(
 
         std::vector<uint32_t> exit_tasks;
         for (uint32_t task = 0; task < phase.tasks.size(); ++task)
-            if (!polled[task] && phase.tasks[task].active_mask != 0)
+            if (tmpl.completion_observers[task] == CompletionObserver::PhaseExit && phase.tasks[task].active_mask != 0)
                 exit_tasks.push_back(physical_task(task, phase, body_base));
         const uint32_t exit_offset = image.allocate<CalendarWait>(exit_tasks.size());
         if (!exit_tasks.empty() && exit_offset == 0) return false;
