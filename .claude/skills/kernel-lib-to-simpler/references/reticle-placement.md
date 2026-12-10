@@ -4,7 +4,7 @@ Logical rank/owner identifies a mathematical shard and its output order. A physi
 
 ## Uniform standalone operators on four reticles
 
-First choose data shards whose collective dependencies remain within one Device, following the [partition recommendation](../SKILL.md#preserve-group-and-dma-semantics). For equal-cost independent participants, distribute owners over all four configured reticles, with counts differing by at most one where feasible. A possible placement for an ordered device list is:
+First read the original deployment's nested partition axes and choose data shards whose collective dependencies remain within one Device, following the [partition recommendation](../SKILL.md#preserve-group-and-dma-semantics). Preserve that recognizable grouping structure before choosing a physical mapping. For equal-cost independent participants, distribute owners over all four configured reticles, with counts differing by at most one where feasible. A possible placement for an ordered device list is:
 
 ```text
 child_worker_index(r) = r % len(device_ids)
@@ -13,6 +13,8 @@ local_core(r)         = core_pool_start + r // len(device_ids)
 ```
 
 Check the chosen Core pool has capacity and its live allocations do not overlap other stages. The participant-local rank `r`, source logical owner and physical flattened Core number are distinct. The formula is an example policy for uniform independent owners, not a replacement for explicit user placement or a topology-sensitive source contract.
+
+Do not apply this formula first and then rewrite every collective into shared-GM phases to compensate for splitting its members. Prefer a source-axis mapping that preserves the original helper and entry structure when the mathematical, replica and resource contracts permit it. If no such mapping exists, describe the necessary communication changes explicitly; balance alone does not establish a faithful migration.
 
 For WO's 64 compute/allreduce owners and 80 gather owners, `device_ids=[0,1,2,3]`, `core_pool_start=0` gives the following physical occupancy. This is a balance example, not a valid local-collective decomposition by itself: preserve the original full reductions and replicas through a justified partition or explicit inter-Device phases.
 

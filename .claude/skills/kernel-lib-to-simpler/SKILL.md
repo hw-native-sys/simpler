@@ -25,6 +25,18 @@ Use the assigned target. Operator work belongs on `publish/groupsync-operators`,
 
 Separate logical owner numbering from physical placement. For a uniform standalone workload on this four-reticle target, distribute participating owners across all four reticles as evenly as capacity and the source contract allow. Read [reticle placement](references/reticle-placement.md); retaining logical owners 0–63 does not require filling physical Cores 0–63 consecutively. A contiguous-prefix mapping that leaves reticle 3 idle is not the default for this target.
 
+## Preserve the source structure
+
+Make the original and migrated computational code directly comparable. Retain source function names, helper boundaries, PTO instruction order, loop nesting, intermediate names, rounding points and guards wherever the target permits. Change platform entry/address binding and unsupported PTO details locally. Do not rewrite separate source algorithms into a generic projection engine, flatten their control flow, or move source operations between entries merely to make a port uniform. A passing earlier migration is evidence, not the template for another rewrite.
+
+Use Simpler's `kernel_entry(int64_t *args)` ABI, with ordinary Tensor/scalar arguments decoded at the entry and passed directly to computational helpers. Do not carry over `SocKernelContext` or introduce an operator `Context`, `Core` facade, hidden argument runtime or method-based state container. Native Tensor and Group descriptors remain ordinary API objects. When compilation requires one `kernel_entry` per object, use thin wrappers around the corresponding source functions; keep one copy of their computational bodies.
+
+Port the required source collective helpers, including `exchange::` and `allreduce::`, into `dsv41/common/` for operators to call. Preserve their namespaces, meaningful interfaces, rank/chunk iteration, reduction order, publication and reuse barriers as far as supported. Adapt group binding, peer addressing and supported transport at the narrowest common primitive. Do not inline or independently reimplement a collective protocol in every operator, or introduce a framework-sized compatibility layer. Read [native composition](references/native-composition.md) for the boundary between reusable computation and transport.
+
+Keep deployment recognizable against the original `deploy.py`: preserve named regions, hierarchical grouping/partition loops, allocation and binding relationships, logical task order and producer/consumer edges. Translate these steps to native Host binding and C++ orchestration at their corresponding level; do not recreate deploykit's Context/Scope DSL or replace the source structure with an opaque stage/phase interpreter. Reticle placement should follow the source partition axes before applying a balancing formula.
+
+Device-local Groups and unsupported cross-Device SRAM access are real limits. First examine whether an independent-axis reticle partition can preserve the source collective and entry structure without changing its mathematics, required replicas or live ranges. If it cannot, record the specific limitation and the smallest necessary phase/transport change; never present a changed entry sequence as a structurally unchanged port or hide it behind the original function name. See [native groups](references/wse-groups.md#keep-synchronization-inside-the-original-entry).
+
 ## Repository destination and clean test inputs
 
 For repository-integrated DSv41 work, place operator code in `tests/st/wse/host_build_graph/dsv41/operators/<operator>/kernels/{incore,orchestration}/` and the composed layer under the neighboring `layers/<layer>/`. Keep reusable native registration/Host bindings in `program.py` and necessary pytest entry points in `test_<name>.py`. Share the operator sources with the layer rather than making another copy. Independent original NumPy reference code and the minimal input/placement helpers belong under `dsv41/reference/` and `dsv41/common/`.
@@ -33,7 +45,7 @@ Only source, static small contracts and necessary test support belong in ST. Do 
 
 ## Implement native code
 
-- Keep arithmetic in `incore/` using the pinned native LINX APIs. Inspect actual Tile types, physical layouts, scale orientation, rounding and temporaries. Native LINX Tiles own private instruction storage; do not import the retired A2/A3 `TileType`/`GlobalTensor`/`TASSIGN` conventions or add an adapter that changes the selected target. Bind application SRAM with ordinary Tensor descriptors and native global views; use disjoint live Tile/accumulator operands as required by the selected instruction.
+- Keep arithmetic in `incore/` using the pinned native LINX APIs and the source's computational structure. Inspect actual Tile types, physical layouts, scale orientation, rounding and temporaries. Native LINX Tiles own private instruction storage; do not import the retired A2/A3 `TileType`/`GlobalTensor`/`TASSIGN` conventions or add an adapter that changes the selected target. Bind application SRAM with ordinary Tensor descriptors and native global views; use disjoint live Tile/accumulator operands as required by the selected instruction.
 - Keep placement/bindings in `orchestration/`. Use `WseLaunchSpec.block_args` and stable Tensor/argument storage. `CoreTaskArgs` is nonmovable: use a final-sized container or other stable storage. `.slice()` is only a view and never moves data. Count actual Chip/Core ABI slots.
 - Bind private inputs, weights and intermediates to the executing Core's own application SRAM. Use ordinary Tensor descriptors rather than a custom address transport. For an arena, record every logical sub-tensor's offset, extent, dtype and owner.
 - Use one L3 Worker with the selected branch's explicit local transport, `device_ids=[0,1,2,3]`, `num_sub_workers=0`. Physical `device_id` means reticle; child `worker_id` indexes that list. Obtain windows through `worker.device_memory(worker_id=...).get_base_addr(...)`. These devices share home GM domain 0; independent L2 Workers do not automatically share GM.
@@ -61,5 +73,7 @@ Read [native groups](references/wse-groups.md) and [DMA/data lifetime](reference
 ## Source handoff
 
 Leave native in-core/orchestration and necessary registration/binding sources in the assigned worktree. Add a concise Chinese handoff recording revisions, entry/child IDs, tensor contracts, placement formulas, group IDs/ordered members, barriers, lifetimes, original golden/case locations and unresolved implementation limits. Describe changed transport without claiming hardware timing equivalence.
+
+Review source and target side by side before handoff: each computational helper and original deployment step must have a recognizable counterpart. Identify the imported common collective implementation and list necessary ABI, PTO, placement or entry-boundary differences with their concrete causes. Numerical success alone does not accept an unnecessary structural rewrite.
 
 Source generation is not numerical or simulation acceptance. Hand the code and contract to the separate validation skill; report exports are outside migration scope.
