@@ -8,8 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#pragma once
 #include <pto/pto-inst.hpp>
+#include "tensor.h"
 #include <wse/group.h>
 #include <wse/pipe_sync.h>
 #include "../../../../common/directed_reduce_transport.h"
@@ -248,3 +248,11 @@ inline void project_wo(const int64_t *args, uint8_t *base, float *partials, unsi
     }
 }
 }  // namespace wo_projection
+
+extern "C" void kernel_entry(int64_t *args) {
+    const auto &local = *reinterpret_cast<const Tensor *>(args[0]);
+    const auto &shared = *reinterpret_cast<const Tensor *>(args[1]);
+    auto *base = reinterpret_cast<uint8_t *>(local.buffer.addr) + local.start_offset;
+    auto *partials = reinterpret_cast<float *>(shared.buffer.addr + shared.start_offset);
+    wo_projection::project_wo(args, base, partials, static_cast<unsigned>(args[2]), static_cast<unsigned>(args[3]));
+}

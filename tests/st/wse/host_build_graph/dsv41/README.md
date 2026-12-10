@@ -22,6 +22,28 @@ ordered collectives and required replicas.
   deployment framework dependencies have been removed.
 - `common/`: scoped external workspace paths and physical group mapping.
 
+WO retains its original verification filenames beside its native adapter:
+
+| Original kernel-lib file | Native file relative to this directory |
+| --- | --- |
+| `models/dsv41/operators/wo_projection/kernel.cpp` | `operators/wo_projection/kernels/incore/kernel.cpp` |
+| `models/dsv41/operators/wo_projection/deploy.py` | `operators/wo_projection/program.py` input packing/bindings and `kernels/orchestration/project_wo.cpp` placement; a necessary split across native Host/C++ APIs |
+| `examples/dsv41/operators/wo_projection/application.py` | `operators/wo_projection/application.py` |
+| `examples/dsv41/operators/wo_projection/golden.py` | `operators/wo_projection/golden.py` |
+| `examples/dsv41/golden/projection.py` and input/encoding helpers | Corresponding `reference/<original-name>.py` files |
+| `examples/dsv41/cases/wo_mx32_boundary/{application,golden}.py` | `operators/wo_projection/cases/wo_mx32_boundary/{application,golden}.py` |
+| `tests/test_dsv41_golden_contract.py` | `tests/ut/py/wse/dsv41/test_dsv41_golden_contract.py` from the repository root; WO owner-slice and scoped reference-dependency contracts only |
+
+`operators/wo_projection/program.py` adapts native compilation, launch and
+output collection. It executes the retained `application.example` and registered
+original final checks. `application.build_spec` describes the native sources;
+the original deploykit build/deploy interface is replaced by this native binding
+and C++ orchestration. Additional adapter checks live in
+`tests/ut/py/wse/dsv41/test_wo_application.py`. They are Host checks, not simulated
+operator numerical evidence. The two original cases and the boundary alias have
+ST entries; the alias reuses `native_grouped_projection`, not a third independent
+input. The old renamed WO reference and independent validator are not retained.
+
 The ten components are `hc_qa`, `qa_norm`, `window_qkv`, `window_cache`,
 `c1_reuse_fa`, `wo_input`, `wo_projection`, `hc_ffn`, `gate` and `ffn`.
 Static layout/placement contracts remain with their kernels. The layer shares

@@ -13,7 +13,8 @@ from pathlib import Path
 
 import numpy as np
 
-HERE = Path(__file__).parent
+from . import application
+
 STAGES = ("project_wo",)
 LAYOUT = dict(
     Codes=0,
@@ -87,8 +88,9 @@ def compile_all(build_root=None, *, pto_isa_root=None):
 
     from simpler_setup.kernel_compiler import KernelCompiler
 
-    compiler = KernelCompiler("wsesim")
-    includes = compiler.get_orchestration_include_dirs("host_build_graph")
+    spec = application.build_spec(dict(build_root=build_root, pto_isa_root=pto_isa_root))
+    compiler = KernelCompiler(spec["platform"])
+    includes = compiler.get_orchestration_include_dirs(spec["runtime"])
     directories = {}
     for kind in ("incore", "orchestration"):
         path = Path(build_root) / kind if build_root is not None else None
@@ -96,16 +98,16 @@ def compile_all(build_root=None, *, pto_isa_root=None):
             path.mkdir(parents=True, exist_ok=True)
         directories[kind] = str(path) if path is not None else None
     incore = compiler.compile_incore(
-        str(HERE / "kernels/incore/project_wo.cpp"),
+        str(spec["incore"]),
         core_type="",
-        pto_isa_root=pto_isa_root,
+        pto_isa_root=spec["pto_isa_root"],
         extra_include_dirs=includes,
         build_dir=directories["incore"],
     )
     child = CoreCallable.build(signature=[D.INOUT, D.INOUT, D.SCALAR, D.SCALAR], binary=incore)
     orchestration = compiler.compile_orchestration(
-        "host_build_graph",
-        str(HERE / "kernels/orchestration/project_wo.cpp"),
+        spec["runtime"],
+        str(spec["orchestration"]),
         build_dir=directories["orchestration"],
     )
     return [
@@ -132,18 +134,20 @@ def task_args(local, shared, phase):
     return args
 
 
-def run(case, work, repeats=2, *, pto_isa_root=None):
+def check_outputs(case, actual, *, final_check, application_module=application):
+    """Adapt native owner views to the original registered final-check interface."""
+    errors, elements = application_module.final_checks[final_check](case, {"attention_out": actual})
+    if errors:
+        raise AssertionError("\n".join(errors))
+    return dict(passed=True, elements=elements, final_check=final_check)
+
+
+def run(case, work, repeats=2, *, pto_isa_root=None, application_module=application):
     from simpler.task_interface import CallConfig
     from simpler.worker import Worker
 
-    from tests.st.wse.host_build_graph.dsv41.reference.operators import wo_projection as source
-
-    from .validation import validate
-
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    inputs = source.make_inputs(case)
-    expected = source.reference(inputs)["attention_out"]
     worker = Worker(
         level=3,
         transport="local",
@@ -175,16 +179,20 @@ def run(case, work, repeats=2, *, pto_isa_root=None):
             finally:
                 worker.release_buffer(buffer)
 
-        for group in range(8):
-            for rank in range(8):
-                owner = 8 * group + rank
-                d, c = placement(owner)
-                upload(local[d][c], arena(owner, inputs).tobytes())
-        for owner in range(64, 80):
-            d, c = placement(owner)
-            upload(local[d][c], arena(owner, inputs).tobytes())
         results = []
-        for iteration in range(repeats):
+
+        def execute(inputs):
+            for group in range(8):
+                for rank in range(8):
+                    owner = 8 * group + rank
+                    d, c = placement(owner)
+                    raw = arena(owner, inputs)
+                    # Later generations refresh only inputs/weights, retaining prior intermediates.
+                    upload(local[d][c], raw[: LAYOUT["Partial"]].tobytes() if iteration else raw.tobytes())
+            if iteration == 0:
+                for owner in range(64, 80):
+                    d, c = placement(owner)
+                    upload(local[d][c], arena(owner, inputs).tobytes())
             for phase in phases(0):
                 tasks = [task_args(local[d], shared[d], phase) for d in range(4)]
                 config = CallConfig()
@@ -194,19 +202,23 @@ def run(case, work, repeats=2, *, pto_isa_root=None):
                     orch.submit_next_level_group(handle, tasks, config, workers=[0, 1, 2, 3])
 
                 worker.submit(launch).wait(timeout=1800)
-            actual = np.stack(
-                [
-                    np.frombuffer(download(local[d][c] + LAYOUT["Output"], 1024), "<u2").reshape(8, 64)
-                    for d, c in (placement(r) for r in range(80))
-                ]
-            )
-            actual = (actual.astype("<u4") << 16).view("<f4")
-            results.append(validate(actual, expected, source))
+            shards = {}
+            for owner in range(80):
+                d, c = placement(owner)
+                bits = np.frombuffer(download(local[d][c] + LAYOUT["Output"], 1024), "<u2").reshape(8, 64)
+                shards[owner] = (bits.astype("<u4") << 16).view("<f4")
             for owner in range(64):
                 d, c = placement(owner)
                 assert download(local[d][c] + LAYOUT["Partial"], 163840) == download(
                     shared[0] + owner * 163840, 163840
                 ), ("partial publication", owner)
+            return {"attention_out": shards}
+
+        def compare(actual, *, final_check):
+            results.append(check_outputs(case, actual, final_check=final_check, application_module=application_module))
+
+        for iteration in range(repeats):
+            application_module.example(case, execute, compare)
         return results
     finally:
         worker.close()

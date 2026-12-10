@@ -14,7 +14,7 @@ import numpy as np
 
 from tests.st.wse.host_build_graph.dsv41.reference.generated_inputs import generated
 from tests.st.wse.host_build_graph.dsv41.reference.numerics import bf16, mx_decode
-from tests.st.wse.host_build_graph.dsv41.reference.projection import panel_dot
+from tests.st.wse.host_build_graph.dsv41.reference.projection import grouped_wo_logical
 from tests.st.wse.host_build_graph.dsv41.reference.quant import quantize
 
 # Same rule as the nearest PyPTO-Lib DSv4.1 observation, fused WO + HC Post BF16 output.
@@ -22,29 +22,6 @@ from tests.st.wse.host_build_graph.dsv41.reference.quant import quantize
 ATOL = 1e-2
 RTOL = 1 / 128
 MAX_ERROR_RATIO = 0.005
-
-
-def grouped_wo_logical(x, wa, sa, wb, sb, *, widths=None):
-    """WO-A K128 panels, contiguous MX32 groups and ordered WO-B partial sums."""
-    widths = (128,) * 8 if widths is None else widths
-    if sum(widths) != 1024 or min(widths) <= 0:
-        raise ValueError("WO shards must cover one full 1024-column group")
-    total = np.zeros((len(x), 5120), dtype=np.float32)
-    mids = []
-    for group in range(8):
-        weight = mx_decode(wa[group], sa[group])
-        mid = bf16(panel_dot(x[:, group], weight))
-        mids.append(mid)
-        hidden = mx_decode(*quantize(mid, "ocp_e4m3"))
-        k = slice(1024 * group, 1024 * (group + 1))
-        scale_rows = slice(32 * group, 32 * (group + 1))
-        weight = mx_decode(wb[:, k], sb[:, scale_rows])
-        first = 0
-        for width in widths:
-            end = first + width
-            total += panel_dot(hidden[:, first:end], weight[:, first:end])
-            first = end
-    return bf16(total), np.stack(mids)
 
 
 def make_inputs(case):

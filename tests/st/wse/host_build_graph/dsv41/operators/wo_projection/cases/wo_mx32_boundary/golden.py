@@ -6,13 +6,13 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""The original directed-output shape and ratio precision contract."""
+from ... import golden as operator
+
+operator_cases = {"cross_core_peaks": "native_grouped_projection"}
 
 
-def validate(actual, expected, source):
-    if actual.shape != (80, 8, 64) or expected.shape != (80, 8, 64):
-        raise AssertionError("WO requires all eighty compact output-owner shards")
-    metrics = source.compare_output(actual, expected)
-    if not metrics["passed"]:
-        raise AssertionError(f"Original WO precision contract failed: {metrics}")
-    return metrics
+def make_inputs(case):
+    return operator.make_inputs(operator_cases[case])
+
+
+reference = operator.reference
