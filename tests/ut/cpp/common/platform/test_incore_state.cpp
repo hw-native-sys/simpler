@@ -10,6 +10,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <string_view>
 
 #include "aicore/incore_state.h"
 
@@ -18,9 +19,8 @@ constexpr uint64_t kCountMode = 1ULL << 56;
 constexpr uint64_t kAtomicType = 7ULL << 6;
 constexpr uint64_t kUnrelated = (1ULL << 46) | (1ULL << 49) | (1ULL << 51) | (1ULL << 53) | (1ULL << 59);
 constexpr uint64_t kProtected = (1ULL << 48) | 1ULL;
-#if __NPU_ARCH__ == 3510
 constexpr uint64_t kOneCopy = (1ULL << 21) | 1ULL;
-#endif
+constexpr bool kIsA5 = std::string_view{SIMPLER_PLATFORM_NAME} == "a5sim";
 
 struct Registers {
     uint64_t ctrl = kCountMode | kAtomicType | kUnrelated;
@@ -63,14 +63,14 @@ TEST(IncoreState, VectorInitializesMaskAndCopiesForEitherPmuPolicy) {
         EXPECT_EQ(regs.mask_low, ~uint64_t{0});
         EXPECT_EQ(regs.padding, 7U);
         EXPECT_EQ(regs.gm_to_l1, 3U);
-#if __NPU_ARCH__ == 3510
-        EXPECT_EQ(regs.ctrl, protected_bits | (1ULL << 60) | (1ULL << 3));
-        EXPECT_EQ(regs.store_config, 0x24U);
-        EXPECT_EQ(regs.gm_to_ub, kOneCopy);
-        EXPECT_EQ(regs.ub_to_gm, kOneCopy);
-#else
-        EXPECT_EQ(regs.ctrl, kUnrelated | protected_bits);
-#endif
+        if constexpr (kIsA5) {
+            EXPECT_EQ(regs.ctrl, protected_bits | (1ULL << 60) | (1ULL << 3));
+            EXPECT_EQ(regs.store_config, 0x24U);
+            EXPECT_EQ(regs.gm_to_ub, kOneCopy);
+            EXPECT_EQ(regs.ub_to_gm, kOneCopy);
+        } else {
+            EXPECT_EQ(regs.ctrl, kUnrelated | protected_bits);
+        }
     }
 }
 
@@ -84,15 +84,15 @@ TEST(IncoreState, CubeResetsMatrixLoadState) {
         EXPECT_EQ(regs.padding, 0U);
         EXPECT_EQ(regs.mask_high, 0U);
         EXPECT_EQ(regs.mask_low, 17U);
-#if __NPU_ARCH__ == 2201
-        EXPECT_EQ(regs.l1_limit, 0U);
-        EXPECT_EQ(regs.ctrl, kUnrelated | kCountMode | protected_bits);
-#else
-        EXPECT_EQ(regs.ctrl, protected_bits | (1ULL << 60) | (1ULL << 3));
-        EXPECT_EQ(regs.store_config, 0x24U);
-        EXPECT_EQ(regs.gm_to_l1, kOneCopy);
-        EXPECT_EQ(regs.gm_to_ub, 5U);
-        EXPECT_EQ(regs.ub_to_gm, 9U);
-#endif
+        if constexpr (kIsA5) {
+            EXPECT_EQ(regs.ctrl, protected_bits | (1ULL << 60) | (1ULL << 3));
+            EXPECT_EQ(regs.store_config, 0x24U);
+            EXPECT_EQ(regs.gm_to_l1, kOneCopy);
+            EXPECT_EQ(regs.gm_to_ub, 5U);
+            EXPECT_EQ(regs.ub_to_gm, 9U);
+        } else {
+            EXPECT_EQ(regs.l1_limit, 0U);
+            EXPECT_EQ(regs.ctrl, kUnrelated | kCountMode | protected_bits);
+        }
     }
 }

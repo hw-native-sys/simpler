@@ -1133,7 +1133,7 @@ inline __aicore__ bool percounter_calendar_execute_lane(
         }
         const bool has_prefetch_successor = prefetch_next != rows + row_count;
 #endif
-#if defined(__CCE_AICORE__) && __NPU_ARCH__ == 3510
+#if defined(__CCE_AICORE__)
         // A completion barrier already advances binding of the next row.
         // Otherwise overlap its instruction fetch with this row's wait and call.
         if (!has_barrier && !special_dispatch && !task_timing && has_prefetch_successor &&
@@ -1177,14 +1177,12 @@ inline __aicore__ bool percounter_calendar_execute_lane(
                 dc_preload(line, 0);
                 if constexpr (PlainCalls) {
                     const auto *next_dispatch = reinterpret_cast<const __gm__ volatile CalendarDispatch *>(line);
-#if __NPU_ARCH__ == 3510
                     if ((flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR) != 0) {
                         if (const uint64_t function = next_dispatch->kernel_entry; function != 0) {
                             percounter_preload_calendar_entry(function);
                             successor_prefetched_entry = function;
                         }
                     }
-#endif
                     successor_arguments_prefetched = percounter_prefetch_calendar_arguments(*next_dispatch);
                 }
             }

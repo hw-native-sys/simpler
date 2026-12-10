@@ -11,13 +11,9 @@
 
 #include "aicore/incore_state.h"
 
-#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 2201 && __NPU_ARCH__ != 3510)
-#error "Unsupported NPU architecture for incore state initialization"
-#endif
-
 // The mixed executor uses a distinct link entry for each ISA.
 #ifdef __DAV_VEC__
-__aicore__ __attribute__((weak)) void init_aiv_incore_state() { init_native_incore_state(); }
+__aicore__ __attribute__((weak)) void init_aiv_incore_state() { init_incore_registers(); }
 #else
-__aicore__ __attribute__((weak)) void init_aic_incore_state() { init_native_incore_state(); }
+__aicore__ __attribute__((weak)) void init_aic_incore_state() { init_incore_registers(); }
 #endif
