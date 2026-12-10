@@ -1028,6 +1028,7 @@ assert _DOMAIN_RELEASE_STATUS_OFFSET + 4 == _DOMAIN_REQ_HEADER.size
 _DOMAIN_RELEASE_STATUS_UNCONFIRMED = 0
 _DOMAIN_RELEASE_STATUS_RECLAIMED = 1
 _DOMAIN_RELEASE_STATUS_RECLAIMED_MARKER_CLEANUP_FAILED = 2
+_CTRL_ERR_MARKER_CLEANUP_FAILED = -9
 
 # Domain-allocation reply shm layout: 40-byte header + buffer_ptrs (u64).
 _DOMAIN_REPLY_HEADER = struct.Struct("<QQQQI4x")
@@ -4043,6 +4044,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 )
             else:
                 raise RuntimeError(f"unknown control sub-command {int(sub_cmd)}")
+        except CommMarkerCleanupError as e:
+            code = _CTRL_ERR_MARKER_CLEANUP_FAILED
+            msg = _format_exc(f"chip_process dev={device_id} ctrl={int(sub_cmd)}", e)
         except Exception as e:  # noqa: BLE001
             code = 1
             if sub_cmd in (_CTRL_REGISTER, _CTRL_UNREGISTER):
@@ -4072,6 +4076,11 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 if code == 0:
                     code = 1
                     msg = _format_exc(f"chip_process dev={device_id} ctrl={int(sub_cmd)} region ownership", flag_error)
+                elif code == _CTRL_ERR_MARKER_CLEANUP_FAILED:
+                    code = 1
+                    msg = (msg + "; " if msg else "") + _format_exc(
+                        f"chip_process dev={device_id} ctrl={int(sub_cmd)} region ownership", flag_error
+                    )
                 conservative = False
                 try:
                     cw.set_exported_device_regions_live(True)
@@ -12994,7 +13003,10 @@ class Worker:
             status = struct.unpack_from("<I", req_buf, _DOMAIN_RELEASE_STATUS_OFFSET)[0]
             if chip_idx in completed:
                 return status == _DOMAIN_RELEASE_STATUS_RECLAIMED
-            return chip_idx in errors and status == _DOMAIN_RELEASE_STATUS_RECLAIMED_MARKER_CLEANUP_FAILED
+            return (
+                isinstance(errors.get(chip_idx), CommMarkerCleanupError)
+                and status == _DOMAIN_RELEASE_STATUS_RECLAIMED_MARKER_CLEANUP_FAILED
+            )
 
         with self._domain_control_mu:
             if op == "alloc":

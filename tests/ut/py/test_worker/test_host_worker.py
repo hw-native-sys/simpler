@@ -6544,6 +6544,69 @@ class TestRunHandle:
             assert calls == {0: 1, 1: 1}
             assert handle.freed is False
 
+    def test_domain_release_child_exit_before_control_done_preserves_error_and_never_replays(self):
+        for case in ("exit_before_status", "exit_after_status_before_control_done"):
+            worker = Worker(level=3, num_sub_workers=0)
+            worker._config = {"platform": "a5"}
+            calls: dict[int, int] = {0: 0, 1: 0}
+
+            class FakeExitingControlWorker:
+                def control_release_domain(self, chip_idx: int, req_name: str) -> None:
+                    calls[chip_idx] += 1
+                    shm = SharedMemory(name=req_name)
+                    try:
+                        assert shm.buf is not None
+                        if chip_idx == 1:
+                            struct.pack_into(
+                                "<I",
+                                shm.buf,
+                                worker_mod._DOMAIN_RELEASE_STATUS_OFFSET,
+                                worker_mod._DOMAIN_RELEASE_STATUS_RECLAIMED,
+                            )
+                            return
+                        if case == "exit_after_status_before_control_done":
+                            struct.pack_into(
+                                "<I",
+                                shm.buf,
+                                worker_mod._DOMAIN_RELEASE_STATUS_OFFSET,
+                                worker_mod._DOMAIN_RELEASE_STATUS_RECLAIMED_MARKER_CLEANUP_FAILED,
+                            )
+                    finally:
+                        shm.close()
+                    raise RuntimeError("control_release_domain: child process exited before CONTROL_DONE")
+
+            worker._worker = cast(Any, FakeExitingControlWorker())
+            handle = worker_mod.CommDomainHandle(
+                name=f"exit-{case}",
+                workers=(0, 1),
+                contexts={},
+                allocation_id=10,
+                _domain_size=2,
+                _domain_ranks={0: 0, 1: 1},
+                _release_fn=lambda _released: None,
+            )
+            worker._live_domains[handle.name] = handle
+
+            with pytest.raises(RuntimeError, match="child process exited before CONTROL_DONE") as caught:
+                worker._free_domain_without_active_uses(handle)
+            assert not isinstance(caught.value, worker_mod._DomainReleaseMarkerCleanupError)
+            assert handle.freed is False
+            assert worker._ordered_cleanup_error is not None
+            err = worker._cleanup_journal.drive_kinds({"domain-retirement"})
+            assert isinstance(err, RuntimeError) and "window reclamation is unconfirmed" in str(err)
+            assert calls == {0: 1, 1: 1}
+
+            with pytest.raises(RuntimeError, match="child process exited before CONTROL_DONE"):
+                worker._release_domain_now(handle)
+            assert calls == {0: 1, 1: 1}
+            assert handle.freed is False
+
+            # Closing live domains must also observe the cached error without replaying physical release.
+            worker._live_domains[handle.name] = handle
+            worker._release_all_live_domains()
+            assert calls == {0: 1, 1: 1}
+            assert handle.freed is False
+
     def test_allocate_domain_outside_graph_construction_is_rejected(self):
         worker = Worker(level=3, num_sub_workers=0)
         worker._worker = cast(Any, object())

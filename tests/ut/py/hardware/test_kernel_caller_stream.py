@@ -89,6 +89,7 @@ def _run(arch, runtime, device, faults_path=None):
     lib.rtSetDevice.argtypes = [ctypes.c_int]
     assert lib.rtSetDevice(device) == 0
     contexts = _CallerContexts(lib, device)
+    contexts.open_alternate()
     for name in ("aclrtCreateStream",):
         getattr(lib, name).argtypes = [ctypes.POINTER(ctypes.c_void_p)]
     lib.aclrtDestroyStream.argtypes = [ctypes.c_void_p]
