@@ -68,7 +68,7 @@ python test_my_kernel.py -p a2a3sim
 
 # On hardware (SDMA demos and the isolated fault case use separate tasks)
 pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4
-pytest examples tests/st -m "sdma and not sdma_fault" --platform a2a3 --device 4-5
+pytest examples tests/st -m "sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device 4-5
 pytest examples tests/st -m sdma_fault --platform a2a3 --device 4
 ```
 

@@ -339,6 +339,56 @@ def test_report_requires_both_a2a3_sdma_receipts(execution, tmp_path):
     assert "### sdma\n" in rendered and "### sdma_fault\n" in rendered
 
 
+@pytest.mark.parametrize("manual", ["exclude", "include"])
+def test_a2a3_report_verifies_network1_excluded_sdma_receipts(execution, tmp_path, manual):
+    source = (
+        SOURCE
+        + """
+@pytest.mark.sdma
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+def test_sdma():
+    pass
+
+@pytest.mark.sdma_fault
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+def test_sdma_fault():
+    pass
+
+@pytest.mark.sdma
+class TestNetwork1:
+    _st_level = 4
+    _st_runtime = "tensormap_and_ringbuffer"
+    CASES = [{"name": "network1", "platforms": ["a2a3"]}]
+    def test_run(self):
+        raise AssertionError("Network1 must not run in single-host partitions")
+"""
+    )
+    for partition, selection, exclusion in (
+        ("main", "not sdma and not sdma_fault", ["--exclude-level", "4"]),
+        ("sdma", "sdma and not sdma_fault", ["--exclude-level", "4"]),
+        ("sdma_fault", "sdma_fault", []),
+    ):
+        result, _, _ = execution(
+            source,
+            "--verify-feature-coverage",
+            *exclusion,
+            "--manual",
+            manual if partition == "main" else "exclude",
+            "-m",
+            selection,
+            "--coverage-partition",
+            partition,
+            "--junitxml",
+            str(tmp_path / f"{partition}.xml"),
+            require_capture=partition == "main",
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+    assert report(tmp_path, "default", "a2a3", manual) == 0
+    document = json.loads((tmp_path / "coverage-summary.json").read_text())
+    assert set(document["partitions"]) == {"main", "sdma", "sdma_fault"}
+    assert all(partition["verification_status"] == "verified" for partition in document["partitions"].values())
+
+
 def test_manual_only_report_does_not_require_sdma(execution, tmp_path):
     source = SOURCE.replace("def test_program_hbg():", "@pytest.mark.manual\ndef test_program_hbg():")
     result, plan, _ = execution(
@@ -476,4 +526,8 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
         assert args[args.index("--exclude-level") + 1] == "4"
     else:
         assert (session_limit, device_limit) == ("600", "1800")
-        assert "--manual" not in args and "--exclude-level" not in args
+        assert "--manual" not in args
+        if filename == "sdma":
+            assert args[args.index("--exclude-level") + 1] == "4"
+        else:
+            assert "--exclude-level" not in args

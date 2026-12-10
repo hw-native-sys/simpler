@@ -25,7 +25,7 @@ def expected_partitions(environment, platform, manual):
         return [("results", "all", manual, None)]
     partitions = [("main", "main" if platform == "a2a3" else "all", manual, 4)]
     if platform == "a2a3" and manual != "only":
-        partitions += [("sdma", "sdma", "exclude", None), ("sdma_fault", "sdma_fault", "exclude", None)]
+        partitions += [("sdma", "sdma", "exclude", 4), ("sdma_fault", "sdma_fault", "exclude", None)]
     return partitions
 
 

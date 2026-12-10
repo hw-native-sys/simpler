@@ -77,7 +77,7 @@ python -m simpler_setup.tools.scene_test_compile examples tests/st \
 
 # SDMA demos and the fault-injection case use separate device tasks, as in CI.
 # The fault case is selected by @pytest.mark.sdma_fault (issue #1425).
-pytest examples tests/st -m "sdma and not sdma_fault" --platform a2a3 --device 4-5
+pytest examples tests/st -m "sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device 4-5
 pytest examples tests/st -m sdma_fault --platform a2a3 --device 4
 
 # A5 runs the non-network1 corpus, including SDMA tests, on both host architectures
