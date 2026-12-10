@@ -544,9 +544,10 @@ inline int publish_calendar_state(
             entry.sample = true;
             training[n] = sample;
         }
-        if (!build_range_calendar(
+        if (!build_cached_range_calendar(
                 range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
-                api->pmu_enabled() ? task_metadata.data() : nullptr
+                api->pmu_enabled() ? task_metadata.data() : nullptr, cache.get(),
+                {&inputs, runtime->dev.chip_swimlane_level, runtime->dev.dump_args_level}
             )) {
             LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
             return PTO_RUNTIME_ERR_INTERNAL;

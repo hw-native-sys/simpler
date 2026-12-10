@@ -27,6 +27,7 @@ struct SchedulerTaskMetadata;
 namespace simpler::percounter {
 
 struct CalendarPlan;
+struct CalendarCache;
 
 struct RangeCalendarInput {
     const CalendarPhase *phase;
@@ -122,6 +123,20 @@ private:
 bool build_range_calendar(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
     uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks = nullptr
+);
+
+// The outer DAG and diagnostic levels select the run's placement and diagnostic layout.
+struct RangeCalendarContext {
+    const std::vector<TaskInput> *outer_tasks{nullptr};
+    uint32_t profiling_level{0};
+    uint32_t args_dump_level{0};
+};
+
+// Selected plans are immutable once published. Phase and Graph storage is borrowed only for this call.
+bool build_cached_range_calendar(
+    const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
+    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache,
+    RangeCalendarContext context = {}
 );
 
 bool bind_range_calendar(

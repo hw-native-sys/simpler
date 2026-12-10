@@ -160,8 +160,27 @@ inline std::vector<CalendarRowCost> calendar_cohort_costs(
     return costs;
 }
 
+struct RangeCalendarImage;
+
+struct CachedRangeCalendar {
+    struct PhaseTemplate {
+        // Pin the selected plan for as long as its address is a cache key.
+        std::shared_ptr<const CalendarPlan> plan;
+        CalendarKey shape;
+        range_calendar_detail::PreparedRangeTemplate prepared;
+    };
+    using Templates = std::map<const CalendarPlan *, std::shared_ptr<const PhaseTemplate>>;
+
+    CalendarKey key;
+    Templates templates;
+    std::shared_ptr<const RangeCalendarImage> image;
+};
+
 struct CalendarCache {
+    static constexpr size_t max_range_images = 8;
     std::mutex mutex;
+    // Most recently used first. A phase template lives with the images that use it.
+    std::vector<std::shared_ptr<const CachedRangeCalendar>> range_images;
     std::unordered_map<CalendarKey, uint64_t, CalendarKeyHash> outer_signatures;
     std::map<CalendarKey, std::weak_ptr<const CalendarPlan>> training;
     std::unordered_map<CalendarKey, CalendarCohortSamples, CalendarKeyHash> cohort_samples;

@@ -111,11 +111,11 @@ bool bind_range_calendar(
         }
     }
     for (const auto &patch : image.dispatches) {
-        auto record = image.load<CalendarDispatch>(patch.offset);
         const auto &counter = counters[patch.global_task];
         const bool barrier_only =
             !image.barrier_only_completion.empty() && image.barrier_only_completion[patch.global_task];
         if (counter.completion_notify_address == 0 && !barrier_only) return false;
+        auto record = image.load<CalendarDispatch>(patch.offset);
         record.done_add_cmd = barrier_only ? 0 : range_add_command(counter);
         if (!patch.graph_body) {
             record.kernel_entry = counter.function_addresses[patch.role];
@@ -141,9 +141,10 @@ bool bind_range_calendar(
     }
     for (const auto &patch : image.extras) {
         if (patch.graph_body) continue;
-        auto extra = image.load<CalendarExecutionExtra>(patch.offset);
-        extra.predicate_address = counters[patch.global_task].predicate_address;
-        image.store(patch.offset, extra);
+        image.store(
+            patch.offset + offsetof(CalendarExecutionExtra, predicate_address),
+            counters[patch.global_task].predicate_address
+        );
     }
     return true;
 }

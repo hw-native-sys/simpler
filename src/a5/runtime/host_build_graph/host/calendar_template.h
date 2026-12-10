@@ -69,6 +69,18 @@ bool prepare_ordinary_calendar(
     const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, PreparedOrdinaryCalendar &prepared
 );
 
+struct PreparedRangeTemplate {
+    RangeCalendarTemplate layout;
+    std::vector<CalendarExecutionRow> execution_rows;
+    bool uses_cluster_input_share{false};
+};
+
+bool prepare_range_template(
+    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, PreparedRangeTemplate &prepared
+);
+
+uint32_t append_range_template(RangeCalendarImage &image, const PreparedRangeTemplate &prepared);
+
 inline bool calendar_handoff_receives(CalendarBarrierKind kind, uint32_t lane) {
     return (kind == CalendarBarrierKind::CubeToMix && lane != 0) ||
            (kind == CalendarBarrierKind::VectorToMix && lane == 0);
