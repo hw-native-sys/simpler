@@ -21,7 +21,7 @@ import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,14 +30,18 @@ from unittest.mock import patch
 import dspark_benchmark as dspark
 
 ORCH = Path("next_levels/l2_decode_fwd_dspark/orchestration/l2_decode_fwd_dspark.cpp")
-REGION = re.compile(
-    r"(?P<collapse>    // Spmd hc_collapse_norm_spmd_10: hc_collapse_norm_10\n"
-    r".*?    TaskOutputTensors task_207_outs = rt_submit_aiv_task\(160, params_t207\);\n)"
-    r"(?P<between>    int64_t hidden_rows_inline315195 = .*?)"
-    r"(?P<select>    // Spmd lm_head_select_rows_spmd_0: lm_head_select_rows_0\n"
-    r".*?    TaskOutputTensors task_208_outs = rt_submit_aiv_task\(161, params_t208\);\n)"
-    r"    TaskId selected_ready_inline315200 = task_208_outs\.task_id\(\);\n",
-    re.S,
+MARKOV_SELECT = re.compile(
+    r"(?P<indent> +)// Spmd lm_head_select_rows_spmd: lm_head_select_rows\n"
+    r"(?P=indent)CoreTaskArgs (?P<params>params_t\d+);\n"
+    r"(?P=indent)(?P=params)\.add_output\((?P<output>selected_hidden_inline\d+)\);\n"
+    r"(?P=indent)(?P=params)\.add_input\(proposal_row_indices\);\n"
+    r"(?P=indent)(?P=params)\.add_input\(markov_normalized\);\n"
+    r"(?P=indent)(?P=params)\.add_scalar\((?P<storage>storage_rows_inline\d+)\);\n"
+    r"(?P=indent)(?P=params)\.add_scalar\((?P<rows>rows_inline\d+)\);\n"
+    r"(?P=indent)(?P=params)\.add_scalar\((?P<hidden_rows>hidden_rows_inline\d+)\);\n"
+    r"(?P=indent)(?P=params)\.launch_spec\.set_block_num\((?P<workers>workers_inline\d+)\);\n"
+    r"(?P=indent)TaskOutputTensors (?P<result>task_\d+_outs) = rt_submit_aiv_task\("
+    r"(?P<kernel>\d+), (?P=params)\);\n"
 )
 OUTPUTS = (
     "state_tokens",
@@ -45,72 +49,71 @@ OUTPUTS = (
     "active_widths",
     "accepted_ids",
     "accepted_counts",
-    "num_sampled",
-    "last_sampled",
     "draft_ids",
+    "target_sampled_ids",
+    "confidences",
     "committed",
 )
-ACTIVE_REQUESTS = (1, 6, 11, 12)
+ACTIVE_REQUESTS = (1, 3, 7, 8)
 TARGET_ROWS_PER_REQUEST = dspark.TARGET_ROWS // dspark.BATCH
-MARKOV_ROWS_PER_REQUEST = 5
+MARKOV_ROWS_PER_REQUEST = dspark.ROWS_PER_REQUEST - 1
+MARKOV_SELECT_ROWS = 32
 WALL_METRICS = ("p50_aicore_wall_us", "p95_aicore_wall_us")
 REGRESSION_LIMITS: dict[str, float] = dict(zip(WALL_METRICS, (5.0, 10.0)))
 
 
 def wrap_orchestration(source: str, mode: str) -> str:
-    """Record only the local Markov head prologue before the existing TP push."""
-    matches = list(REGION.finditer(source))
+    """Record the fixed 32-row storage branch of TP1 Markov row selection."""
+    matches = list(MARKOV_SELECT.finditer(source))
     if (
         len(matches) != 1
         or source.count('extern "C" {') != 1
-        or source.count("task_208_outs") != 2
-        or source.count("int64_t live_rows = ") != 1
-        or f"int64_t markov_rows = (B_DYN * {MARKOV_ROWS_PER_REQUEST});" not in source
+        or "int64_t markov_batch = std::max<int64_t>(submitted_requests, 1);" not in source
+        or f"int64_t markov_rows = (markov_batch * {MARKOV_ROWS_PER_REQUEST});" not in source
     ):
-        raise ValueError("prepared artifact does not contain the expected DSpark Markov prologue")
+        raise ValueError("prepared artifact does not contain the expected DSpark B8/TP1 Markov row selection")
     match = matches[0]
-    tensors = (
-        "ext_markov_final_norm_weight",
-        "mix_flat_inline315109",
-        "x_flat_inline315108",
-        "markov_row_indices",
-        "markov_flat_hidden",
-        "markov_normalized",
-        "selected_hidden_inline315199",
-    )
-    scalars = ("tokens_inline315107", "active_rows_inline315106", "hidden_rows_inline315195")
-    body = match["collapse"] + "\n" + match["select"]
-    if any(not re.search(rf"\b{name}\b", body) for name in (*tensors, *scalars)):
-        raise ValueError("prepared Markov prologue argument bindings changed")
-    # Shape determines the existing block count. The kernel still receives the three
-    # invocation scalars by inheritance, including active_rows on every run.
-    original_shape = "((tokens_inline315107 + 1) / 2)"
-    if body.count(original_shape) != 1:
-        raise ValueError("prepared Markov prologue launch spec changed")
-    body = body.replace(original_shape, "((int64_t{graph.tensor(2).ref().shapes[0]} + 1) / 2)")
-    values = {name: f"graph.tensor({i}).ref()" for i, name in enumerate(tensors)}
-    values.update({name: f"graph.scalar({i})" for i, name in enumerate(scalars)})
-    for name, value in values.items():
-        body = re.sub(rf"\b{name}\b", value, body)
-    body = re.sub(r"TaskOutputTensors task_20[78]_outs = ", "", body)
+    if re.search(rf"\b{match['result']}\b", source[match.end() :]) or not re.search(
+        rf"if \(\(selected_rows_inline\d+ <= 32\)\) \{{\n"
+        rf" +int64_t {match['rows']} = .*;\n"
+        rf" +int64_t row_blocks_inline\d+ = .*;\n"
+        rf" +int64_t {match['storage']} = \(row_blocks_inline\d+ \* 32\);",
+        source[: match.start()],
+    ):
+        raise ValueError("prepared Markov row selection has a different launch or dependency contract")
     helper = (
-        "namespace {\nvoid submit_markov_head_prologue(const GraphTaskArgs &graph) {\n"
-        + body
-        + '}\n}  // namespace\n\nextern "C" {'
+        "namespace {\n"
+        "struct MarkovSelectConfig : simpler::hbg::ConfigBase {\n"
+        "    explicit MarkovSelectConfig(int64_t workers) : workers(workers) {}\n"
+        "    int64_t workers;\n"
+        "    uint64_t hash() const { return simpler::hbg::config_hash(workers); }\n"
+        "    bool operator==(const MarkovSelectConfig &other) const { return workers == other.workers; }\n"
+        "};\n"
+        "void submit_markov_row_select(const GraphTaskArgs &graph, const MarkovSelectConfig &config) {\n"
+        "    CoreTaskArgs params;\n"
+        "    params.add_output(graph.tensor(2).ref());\n"
+        "    params.add_input(graph.tensor(0).ref());\n"
+        "    params.add_input(graph.tensor(1).ref());\n"
+        "    params.add_scalar(graph.scalar(0));\n"
+        "    params.add_scalar(graph.scalar(1));\n"
+        "    params.add_scalar(graph.scalar(2));\n"
+        "    params.launch_spec.set_block_num(config.workers);\n"
+        f"    rt_submit_aiv_task({match['kernel']}, params);\n"
+        '}\n}  // namespace\n\nextern "C" {'
     )
-    options = "" if mode == "exact" else ", simpler::hbg::GraphSubmitOptions{.calendar_hash = 0}"
-    submit = (
-        match["between"]
-        + "    GraphTaskArgs markov_prologue;\n"
-        + f"    markov_prologue.add_input({', '.join(tensors[:4])});\n"
-        + f"    markov_prologue.add_output({', '.join(tensors[4:])});\n"
-        + "    // The active requests form a prefix. Normalize their Markov rows and zero the padded rows.\n"
-        + f"    int64_t active_rows = std::min<int64_t>({scalars[1]}, "
-        + f"(live_rows / {TARGET_ROWS_PER_REQUEST}) * {MARKOV_ROWS_PER_REQUEST});\n"
-        + f"    markov_prologue.add_scalar({scalars[0]}, active_rows, {scalars[2]});\n"
-        + "    TaskId selected_ready_inline315200 =\n"
-        + f"        rt_submit_graph(&submit_markov_head_prologue, markov_prologue{options}).task_id;\n"
+    # Scalar values and tensor views can vary across requests. The bucket only
+    # aliases submissions that have the same storage width and launch size.
+    geometry = f"(static_cast<uint64_t>({match['storage']}) << 32) | static_cast<uint64_t>({match['workers']})"
+    options = "" if mode == "exact" else ", simpler::hbg::GraphSubmitOptions{.calendar_hash = " + geometry + "}"
+    config = f"MarkovSelectConfig{{{match['workers']}}}"
+    statements = (
+        "GraphTaskArgs markov_select;",
+        "markov_select.add_input(proposal_row_indices, markov_normalized);",
+        f"markov_select.add_output({match['output']});",
+        f"markov_select.add_scalar({match['storage']}, {match['rows']}, {match['hidden_rows']});",
+        f"rt_submit_graph(&submit_markov_row_select, markov_select, {config}{options});",
     )
+    submit = "".join(f"{match['indent']}{stmt}\n" for stmt in statements)
     modified = source[: match.start()] + submit + source[match.end() :]
     return modified.replace('extern "C" {', helper, 1)
 
@@ -142,9 +145,11 @@ def kernel_hashes(runtime_dir):
 def prepare(args, daily):
     frozen = read_json(args.fixture / "prepared.json")
     if frozen["case"] != dspark.make_case(2) or set(frozen["artifact_runtimes"].values()) != {"host_build_graph"}:
-        raise ValueError("expected the frozen DSpark 8K EP2 HBG calendar fixture")
+        raise ValueError("expected the frozen DSpark B8 S4 128K EP2 HBG calendar fixture")
     if args.lib_commit != frozen["lib_commit"]:
         raise ValueError("use the Lib revision that produced the frozen fixture")
+    if frozen.get("fixture", {}).get("initial_draft_count") != 0:
+        raise ValueError("Calendar hash replay needs an empty-draft fixture; rerun DSpark prepare on CPU")
     original_build = Path(frozen["runtime_dir"])
     source = (original_build / ORCH).read_text(encoding="utf-8")
     wrapped = wrap_orchestration(source, args.mode)
@@ -233,7 +238,6 @@ def run(args, daily, meta):
     from golden import runner
     from pypto.ir import DistributedConfig
     from pypto.runtime import bench
-    from utils import ENGRAM_SHARD_ROWS, EngramPayloadSource
 
     devices = [int(value) for value in os.environ["TASK_DEVICE"].split(",")]
     if len(devices) != 2 or len(set(devices)) != 2:
@@ -252,6 +256,9 @@ def run(args, daily, meta):
     )
     os.chdir(args.output)
     entry = dspark.run_entry(args.lib, daily, meta["case"], devices, "dspark_calendar_entry")
+    dspark.validate_replay_topology(entry, meta)
+    if entry["ENGRAM_STORAGE"] != "device":
+        raise ValueError("Calendar hash replay requires the prepared device Engram fixture")
     with (args.output / "inputs.pkl").open("rb") as stream:
         specs, config = cloudpickle.load(stream)
     config = dict(config, distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0))
@@ -279,7 +286,7 @@ def run(args, daily, meta):
         if rounds:
             record_outputs(tensors)
         elif not torch.equal(tensors["slot_ids"], slots.expand(len(devices), -1)):
-            raise ValueError("expected the B12 fixture with all slots active")
+            raise ValueError("expected the B8 fixture with all slots active")
         for name, value in frozen.items():
             tensors[name].view(torch.uint8).copy_(value)
         for name in OUTPUTS:
@@ -308,24 +315,22 @@ def run(args, daily, meta):
     with (
         gate_runtime_scope(gate_runtime) as runtime_identity,
         daily.cached_native_only(),
-        ExitStack() as sources,
+        entry["engram_projection_codegen"](),
         patch.object(runner, "_ordered_args", restore),
         patch.object(runner, "_run_l3_resident", snapshot),
         patch.object(bench, "_parse_stats_from_strace", capture),
         patch.object(bench, "_STRACE_LOG_LEVEL", "info"),
     ):
-        windows = [
-            sources.enter_context(EngramPayloadSource([(None, 0, 2 * ENGRAM_SHARD_ROWS * 256)])) for _ in devices
-        ]
         started_at_ns = time.time_ns()
         result = golden.run(
+            a5_default_runtime="host_build_graph",
             fn=entry["l3_decode_fwd_dspark"],
             specs=specs,
             config=config,
             golden_fn=None,
             golden_data=str(data),
             runtime_dir=meta["runtime_dir"],
-            window_sources={"engram_payload": windows},
+            window_memory_source="device",
             persistent=True,
             reset_persistent_windows=False,
         )
@@ -370,7 +375,11 @@ def read_arm_trace(stream, kind):
         cache_events=defaultdict(Counter),
         training_us=defaultdict(dict),
         lookup_keys=defaultdict(list),
+        miss_invocations=defaultdict(list),
+        lookups_per_launch=defaultdict(dict),
+        calendar_kinds=set(),
     )
+    pending_lookups = Counter()
     for line in stream:
         fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
         name = fields.get("name")
@@ -383,12 +392,16 @@ def read_arm_trace(stream, kind):
         elif "[STRACE]" in line:
             if name == "chip.run.runner_run.aicpu_launch":
                 record_rank_value(trace.launch_ts, fields, int(fields["ts"]))
+                record_rank_value(trace.lookups_per_launch, fields, pending_lookups.pop(int(fields["pid"]), 0))
             elif name == "chip.run.runner_run.device_wall":
                 record_rank_value(trace.device_ids, fields, int(fields["dev_id"]))
             elif name == "chip.run.runner_run.aicore_wall":
                 values = tuple(int(fields[key]) for key in ("dur", "aicore_start_cycle", "aicore_cnt_hz"))
                 record_rank_value(trace.aicore, fields, values)
-        elif "A5 calendar: " in line and fields.get("kind") == kind:
+        elif "A5 calendar: " in line and "kind" in fields:
+            trace.calendar_kinds.add(fields["kind"])
+            if fields["kind"] != kind or fields.get("rows") != str(MARKOV_SELECT_ROWS):
+                continue
             event = line.split("A5 calendar: ", 1)[1].split()[0]
             pid, key = int(fields["pid"]), fields["key"]
             if event == "STORE":
@@ -397,6 +410,9 @@ def read_arm_trace(stream, kind):
                 if event == "HIT" and key not in trace.training_us[pid]:
                     raise ValueError(f"hit before successful PGO publication for pid {pid}, key {key}")
                 trace.lookup_keys[pid].append(key)
+                pending_lookups[pid] += 1
+                if event == "MISS":
+                    trace.miss_invocations[pid].append(len(trace.lookup_keys[pid]))
             else:
                 raise ValueError(f"unexpected graph cache event: {line.rstrip()}")
             trace.cache_events[pid][event] += 1
@@ -448,6 +464,8 @@ def parse_arm(output, *, require_start_gate=False):
     kind = "graph_args" if meta["calendar_mode"] == "exact" else "graph_bucket"
     with (output / "benchmark.strace.log").open(encoding="utf-8") as stream:
         trace = read_arm_trace(stream, kind)
+    if kind not in trace.calendar_kinds and "unified_graph" in trace.calendar_kinds:
+        raise ValueError(f"{output} used a unified Graph calendar; this comparison requires per-Graph cache keys")
     ranks = set(trace.cache_events)
     expected_invocations = set(range(1, total + 1))
     if (
@@ -462,22 +480,32 @@ def parse_arm(output, *, require_start_gate=False):
         )
     ):
         raise ValueError(f"{output} is missing timing, physical device or Graph cache evidence for either rank")
+    if set(trace.lookups_per_launch) != expected_invocations or any(
+        set(row) != ranks or any(count != 1 for count in row.values()) for row in trace.lookups_per_launch.values()
+    ):
+        raise ValueError(f"{output} did not identify one 32-row Markov Graph lookup per dispatch and rank")
     if (require_start_gate or trace.gates) and (
         set(trace.gates) != expected_invocations
         or any(set(row) != devices or {event[0] for event in row.values()} != {0, 1} for row in trace.gates.values())
     ):
         raise ValueError(f"{output} is missing matching gate peer epochs")
     plans = len(requests) if kind == "graph_args" else 1
-    expected = Counter(MISS=plans, STORE=plans, HIT=total - plans)
+    steady_keys = {}
     for pid, events in trace.cache_events.items():
         keys = trace.lookup_keys[pid]
+        # The initial exact binding can have a cold key distinct from the
+        # same active-request count on later dispatches.
+        recurring = keys[1:] if kind == "graph_args" else keys
+        trained = len(set(keys))
+        expected = Counter(MISS=trained, STORE=trained, HIT=total - trained)
         if (
             events != expected
             or len(keys) != total
-            or len(set(keys)) != plans
-            or any(key != keys[index % plans] for index, key in enumerate(keys))
+            or len(set(recurring)) != plans
+            or any(key != recurring[index % plans] for index, key in enumerate(recurring))
         ):
             raise ValueError(f"unexpected {kind} cache activity on pid {pid}: {events}, keys={keys}")
+        steady_keys[pid] = recurring[:plans]
     samples = {i: max(event[0] for event in trace.aicore[i].values()) / 1000.0 for i in range(warmup + 1, total + 1)}
     by_variant = {count: [] for count in ACTIVE_REQUESTS}
     for invocation, wall in samples.items():
@@ -495,7 +523,8 @@ def parse_arm(output, *, require_start_gate=False):
         "training_us_by_key_and_pid": trace.training_us,
         "training_us_by_pid": {pid: sum(costs.values()) for pid, costs in trace.training_us.items()},
         "graph_events_by_pid": trace.cache_events,
-        "keys_by_pid": {pid: values[:plans] for pid, values in trace.lookup_keys.items()},
+        "keys_by_pid": steady_keys,
+        "measured_graph_misses": {pid: [inv for inv in trace.miss_invocations[pid] if inv > warmup] for pid in ranks},
         **wall_summary(list(samples.values())),
         "active_request_variants": {
             count: {"normalized_rows": count * MARKOV_ROWS_PER_REQUEST, "rounds": len(values), **wall_summary(values)}
@@ -542,7 +571,7 @@ def compare(args):
         reference = torch.load(args.reference_outputs, map_location="cpu", weights_only=True)
         for name in OUTPUTS:
             if not torch.equal(exact_outputs[dspark.BATCH][name], reference[name]):
-                raise ValueError(f"Full-B12 DSpark output differs from the unwrapped reference for {name}")
+                raise ValueError(f"Full-B8 DSpark output differs from the unwrapped reference for {name}")
 
     def deltas(exact_stats, bucket_stats):
         return {name: 100 * (bucket_stats[name] / exact_stats[name] - 1) for name in WALL_METRICS}
@@ -553,6 +582,8 @@ def compare(args):
         )
         for count in ACTIVE_REQUESTS
     }
+    trained_before_sampling = all(not any(record["measured_graph_misses"].values()) for record in records.values())
+    start_gate_verified = all(record["gate_epochs_per_rank"] > 0 for record in records.values())
     result = {
         **records,
         "run_order": sorted(records, key=lambda arm: records[arm]["started_at_ns"]),
@@ -565,7 +596,11 @@ def compare(args):
         "percentage_delta": deltas(records["exact"], records["bucket"]),
         "active_request_variant_percentage_deltas": variant_deltas,
         "performance_limits_pct": REGRESSION_LIMITS,
-        "within_performance_limits": all(
+        "trained_before_sampling": trained_before_sampling,
+        "start_gate_verified": start_gate_verified,
+        "within_performance_limits": trained_before_sampling
+        and start_gate_verified
+        and all(
             delta <= REGRESSION_LIMITS[name] for variant in variant_deltas.values() for name, delta in variant.items()
         ),
     }
@@ -603,8 +638,8 @@ def main():
     daily = dspark.daily_runner(args.lib)
     if args.stage == "prepare":
         args.fixture, args.scratch = args.fixture.resolve(), args.scratch.resolve()
-        if args.warmup < len(ACTIVE_REQUESTS) or args.rounds < 2 * len(ACTIVE_REQUESTS):
-            parser.error("each variant needs at least one warmup and two measured rounds")
+        if min(args.warmup, args.rounds) < 2 * len(ACTIVE_REQUESTS):
+            parser.error("each variant needs at least two warmup and two measured rounds")
         prepare(args, daily)
     else:
         meta = read_json(args.output / "prepared.json")
