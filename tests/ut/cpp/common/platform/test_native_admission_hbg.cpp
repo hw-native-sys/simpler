@@ -8,18 +8,24 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <future>
 #include "aicpu/hbg_execution_image.h"
 #include "host/platform_compile_info.h"
 #include "fixture.h"
 #include "kernel_platform_ops.h"
 #include "host/raii_scope_guard.h"
 #include "host_build_graph/host/dep_gen_host_graph.h"
+#include "platform_comm/comm.h"
 
 extern "C" int args_dump_capture_supported_impl(void);
 extern "C" int publish_run_image_impl(Runtime *, const HostApi *);
+extern "C" const std::function<void(const HostApi &)> *runtime_completion_feedback_impl(const Runtime *)
+    __attribute__((weak));
 
 #if defined(SIMPLER_TEST_LINKER_WRAP)
 extern "C" void set_binding_release_result(void *, int);
@@ -29,6 +35,28 @@ extern "C" int binding_release_call_count();
 extern "C" int actual_publication_rc();
 extern "C" int actual_binding_release_rc();
 #endif
+
+namespace {
+struct UrmaAcquireProbe {
+    int backend_rc;
+    int calls = 0;
+    uint64_t bound_context = 0;
+    int accepted = 0;
+};
+}  // namespace
+
+extern "C" int
+acquire_hbg_urma_run(void *handle, const uint64_t *scalars, int32_t count, UrmaRunLease *, bool allow_acquire) {
+    auto &probe = *static_cast<UrmaAcquireProbe *>(handle);
+    EXPECT_EQ(count, 1);
+    EXPECT_NE(scalars, nullptr);
+    ++probe.calls;
+    if (count == 1 && scalars != nullptr && probe.bound_context != 0 && scalars[0] == probe.bound_context) {
+        if (!allow_acquire) return PTO_RUNTIME_ERR_UNSUPPORTED;
+        ++probe.accepted;
+    }
+    return probe.backend_rc;
+}
 
 namespace native_admission_test {
 TEST_F(NativeAdmissionTest, ExternalImageIsCopiedAfterOwnedPacketStaging) {
@@ -526,6 +554,336 @@ TEST_F(NativeAdmissionTest, RealHbgCallbackAndOwnedInputsSurviveNativeParkExactl
     EXPECT_TRUE(candidate.empty());
 }
 
+TEST_F(NativeAdmissionTest, UrmaAcquireRefusalsUseHostPrepareCodesAndReleaseCarrier) {
+    struct Case {
+        int backend_rc;
+        bool overlap;
+        int prepare_rc;
+    };
+    for (const auto &c : {
+             Case{COMM_DOMAIN_ADMISSION_STOPPED, false, PTO_RUNTIME_ERR_INVALID_STATE},
+             Case{COMM_DOMAIN_ADMISSION_STOPPED, true, PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE},
+             Case{COMM_DOMAIN_URMA_CONFIG_INVALID, false, PTO_RUNTIME_ERR_INTERNAL},
+         }) {
+        SCOPED_TRACE(c.prepare_rc);
+        Runner runner;
+        UrmaAcquireProbe probe{c.backend_rc};
+        runner.urma_comm_context()->handle.store(&probe);
+        Attempt predecessor(runner, 0, 20);
+        if (c.overlap) {
+            ASSERT_EQ(predecessor.prepare(), 0);
+            ASSERT_EQ(simpler_launch_run(&runner, predecessor.storage), 0);
+            ASSERT_TRUE(runner.native_run_active());
+        }
+
+        Attempt refused(runner, 1, 21);
+        refused.args.tensor(0).address_space = AddressSpace::DEVICE;
+        refused.args.tensor(0).transfer = TensorTransfer::NONE;
+        refused.args.add_scalar(uint64_t{0x10000});
+        EXPECT_EQ(refused.prepare(), c.prepare_rc);
+        EXPECT_EQ(probe.calls, 1);
+        EXPECT_TRUE(refused.consume_release());
+
+        if (c.overlap) {
+            EXPECT_EQ(simpler_wait_run(&runner, predecessor.storage), 0);
+            EXPECT_EQ(simpler_finalize_run(&runner, predecessor.storage), 0);
+        }
+    }
+}
+
+TEST_F(NativeAdmissionTest, LiveOrdinaryRunStillQueriesTheChipBoundary) {
+    Runner runner;
+    Attempt run(runner, 0, 20);
+    ASSERT_EQ(run.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, run.storage), 0);
+    auto &state = *static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage);
+    auto &prepared = *state.active_execution->prepared;
+    ASSERT_TRUE(state.host_api.urma.domains.empty());
+    prepared.resources_owned = true;
+    prepared.physical_complete = true;
+    EXPECT_EQ(simpler_query_run_completion(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+}
+
+namespace {
+
+struct UrmaReportFixture {
+    std::shared_ptr<UrmaDrainReport> report = std::make_shared<UrmaDrainReport>();
+    std::weak_ptr<void> owner;
+    std::weak_ptr<void> queue;
+
+    void install(Attempt &run) {
+        auto &lease = static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage)->host_api.urma;
+        auto domain = std::make_shared<int>(1);
+        auto claim = std::make_shared<int>(2);
+        owner = domain;
+        queue = claim;
+        lease.domains.push_back({{}, std::move(domain), std::move(claim)});
+        lease.report_address = reinterpret_cast<uint64_t>(report.get());
+        lease.report_epoch = 27;
+        report->completed_epoch = 27;
+        report->state = UrmaDrainState::READY;
+        lease.host_report = report;
+    }
+};
+
+class ReportRunner final : public Runner {
+public:
+    bool chip_stopped{false};
+    bool poll_error{false};
+    int stream_error{0};
+    int fail_bind_on_call{0};
+    int bind_error{0};
+    int bind_calls{0};
+    int drain_calls{0};
+
+    int initialize_kernel() {
+        static int binary;
+        aicore_bin_handle_ = &binary;
+        control().loader_start_rc = 0;
+        int rc = execution_mode_latch().latch(SIMPLER_MODE_KERNEL);
+        if (rc == 0) rc = kernel_execution_state().initialize(0, make_onboard_kernel_context_ops());
+        return rc == 0 ? kernel_execution_state().mark_ready_enqueued() : rc;
+    }
+
+    int bind_current_thread(int device_id) override {
+        ++bind_calls;
+        if (fail_bind_on_call > 0 && bind_calls == fail_bind_on_call) return bind_error;
+        return Runner::bind_current_thread(device_id);
+    }
+
+    int poll_execution(const ActiveExecution &) override {
+        if (poll_error) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+        return chip_stopped ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+    }
+
+    DrainOutcome drain_execution(ActiveExecution &active) override {
+        ++drain_calls;
+        const auto outcome = Runner::drain_execution(active);
+        if (!outcome.physical_complete) return outcome;
+        active.prepared->physical_complete = true;
+        return DrainOutcome::device_error(stream_error, true);
+    }
+};
+
+}  // namespace
+
+TEST_F(NativeAdmissionTest, UrmaReportRetiresQueuesOnlyAfterPhysicalProof) {
+    ReportRunner runner;
+    Attempt run(runner, 0, 20);
+    ASSERT_EQ(run.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, run.storage), 0);
+    UrmaReportFixture receipt;
+    receipt.install(run);
+    const auto reads = control().d2h_calls;
+    auto &carrier = *static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage);
+    auto &prepared = *carrier.active_execution->prepared;
+
+    EXPECT_EQ(simpler_poll_run(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+    runner.chip_stopped = true;
+    prepared.resources_owned = true;
+    EXPECT_EQ(simpler_query_run_completion(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    prepared.resources_owned = false;
+    EXPECT_FALSE(receipt.queue.expired());
+    EXPECT_EQ(control().d2h_calls, reads);
+    EXPECT_EQ(simpler_wait_run(&runner, run.storage), 0);
+    EXPECT_TRUE(receipt.queue.expired());
+    EXPECT_FALSE(receipt.owner.expired());
+    EXPECT_EQ(control().d2h_calls, reads);
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+    EXPECT_TRUE(run.empty());
+    EXPECT_TRUE(receipt.owner.expired());
+}
+
+TEST_F(NativeAdmissionTest, InvalidUrmaProofKeepsTheRunAndFirstError) {
+    struct Case {
+        UrmaDrainState state;
+        uint64_t epoch;
+        int error;
+    };
+    for (const auto scenario : {
+             Case{UrmaDrainState::READY, 26, 0},
+             Case{UrmaDrainState::UNPROVEN, 27, 0},
+             Case{UrmaDrainState::FAILED, 27, -4371},
+             Case{UrmaDrainState::CORES_NOT_RETIRED, 27, 0},
+         }) {
+        SCOPED_TRACE(static_cast<unsigned>(scenario.state));
+        // The absence of proof deliberately makes normal destruction illegal.
+        EXPECT_EXIT(
+            {
+                ReportRunner runner;
+                Attempt run(runner, 0, 24);
+                if (run.prepare() != 0 || simpler_launch_run(&runner, run.storage) != 0) std::_Exit(2);
+                UrmaReportFixture receipt;
+                receipt.install(run);
+                receipt.report->state = scenario.state;
+                receipt.report->completed_epoch = scenario.epoch;
+                runner.chip_stopped = true;
+                runner.stream_error = scenario.error;
+                const auto reads = control().d2h_calls;
+                EXPECT_EQ(simpler_poll_run(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_ERROR);
+                EXPECT_EQ(control().d2h_calls, reads);
+
+                const int expected = scenario.error == 0 ? SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED : scenario.error;
+                EXPECT_EQ(simpler_wait_run(&runner, run.storage), expected);
+                EXPECT_EQ(simpler_finalize_run(&runner, run.storage), expected);
+                uint64_t retained_magic = 0;
+                std::memcpy(&retained_magic, run.storage, sizeof(retained_magic));
+                EXPECT_EQ(retained_magic, kNativeRunContextRetainedMagic);
+                EXPECT_FALSE(run.empty());
+                EXPECT_FALSE(receipt.queue.expired());
+                EXPECT_FALSE(receipt.owner.expired());
+
+                receipt.report->state = UrmaDrainState::READY;
+                receipt.report->completed_epoch = 27;
+                EXPECT_EQ(simpler_finalize_run(&runner, run.storage), expected);
+                EXPECT_FALSE(receipt.queue.expired());
+                std::_Exit(::testing::Test::HasFailure() ? 3 : 0);
+            },
+            ::testing::ExitedWithCode(0), ""
+        );
+    }
+}
+
+TEST_F(NativeAdmissionTest, SimplerRunDoesNotWaitAgainWithoutAChipStopProof) {
+    Runner runner;
+    Attempt run(runner, 0, 124);
+    runner.drain_result = DrainOutcome::device_error(SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE, false);
+    EXPECT_EQ(
+        simpler_run(&runner, run.storage, 1, &run.args, &run.config, &run.descriptor),
+        SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE
+    );
+    EXPECT_EQ(runner.drain_calls, 1);
+    EXPECT_FALSE(run.empty());
+    runner.drain_result = DrainOutcome::device_complete(0);
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+    EXPECT_TRUE(run.empty());
+}
+
+TEST_F(NativeAdmissionTest, FinalizingPreparedUrmaRunReturnsItsQueueClaim) {
+    Runner runner;
+    Attempt run(runner, 0, 30);
+    ASSERT_EQ(run.prepare(), 0);
+    auto &carrier = *static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage);
+    ASSERT_FALSE(carrier.launch_not_started_proven);
+    auto owner = std::make_shared<int>(1);
+    auto claim = std::make_shared<int>(2);
+    const std::weak_ptr<void> held = owner;
+    const std::weak_ptr<void> queue_held = claim;
+    carrier.host_api.urma.domains.push_back({{}, std::move(owner), std::move(claim)});
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+    EXPECT_TRUE(held.expired());
+    EXPECT_TRUE(queue_held.expired());
+    EXPECT_TRUE(run.empty());
+}
+
+TEST_F(NativeAdmissionTest, SimplerWaitRunIsIdempotentWhenLaunchNotStartedWithUrmaDomains) {
+    Runner runner;
+    Attempt run(runner, 0, 30);
+    ASSERT_EQ(run.prepare(), 0);
+    auto &carrier = *static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage);
+    carrier.phase.store(NativeRunPhase::Running, std::memory_order_release);
+    carrier.launch_not_started_proven = true;
+    carrier.completion_rc = 0;
+    auto owner = std::make_shared<int>(1);
+    carrier.host_api.urma.domains.push_back({{}, owner, owner});
+    ASSERT_TRUE(carrier.host_api.urma.needs_drain());
+
+    EXPECT_EQ(simpler_wait_run(&runner, run.storage), 0);
+    EXPECT_EQ(simpler_wait_run(&runner, run.storage), 0);
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+    EXPECT_TRUE(run.consume_release());
+    EXPECT_FALSE(run.consume_release());
+    EXPECT_TRUE(run.empty());
+}
+
+TEST_F(NativeAdmissionTest, PollRejectsUnownedUnprovenRunWithoutReleasingQueueClaim) {
+    ReportRunner runner;
+    Attempt run(runner, 0, 31);
+    ASSERT_EQ(run.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, run.storage), 0);
+    UrmaReportFixture receipt;
+    receipt.install(run);
+    auto &carrier = *static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage);
+    runner.poll_error = true;
+
+    EXPECT_EQ(simpler_poll_run(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_ERROR);
+    EXPECT_FALSE(receipt.queue.expired());
+    EXPECT_FALSE(carrier.host_api.urma.verification_failed());
+    EXPECT_FALSE(run.empty());
+
+    runner.poll_error = false;
+    runner.chip_stopped = true;
+    EXPECT_EQ(simpler_wait_run(&runner, run.storage), 0);
+    EXPECT_TRUE(receipt.queue.expired());
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+    EXPECT_TRUE(run.empty());
+}
+
+TEST_F(NativeAdmissionTest, WaitRecoversUrmaReportViaSyncFallbackWhenAicpuStreamAbortedCopy) {
+    ReportRunner runner;
+    Attempt run(runner, 0, 32);
+    ASSERT_EQ(run.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, run.storage), 0);
+    UrmaReportFixture receipt;
+    receipt.install(run);
+    UrmaDrainReport device_report{};
+    device_report.completed_epoch = 27;
+    device_report.state = UrmaDrainState::READY;
+    *receipt.report = UrmaDrainReport{};
+    auto &lease = static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage)->host_api.urma;
+    lease.report_address = reinterpret_cast<uint64_t>(&device_report);
+    runner.stream_error = -4381;
+    const auto reads = control().d2h_calls;
+
+    runner.chip_stopped = true;
+    EXPECT_EQ(simpler_poll_run(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_ERROR);
+    EXPECT_EQ(control().d2h_calls, reads);
+    EXPECT_FALSE(receipt.queue.expired());
+    EXPECT_FALSE(lease.verification_failed());
+    EXPECT_EQ(simpler_wait_run(&runner, run.storage), -4381);
+    EXPECT_EQ(control().d2h_calls, reads + 1u);
+    EXPECT_TRUE(receipt.queue.expired());
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), -4381);
+    EXPECT_TRUE(receipt.owner.expired());
+    EXPECT_TRUE(run.empty());
+}
+
+TEST_F(NativeAdmissionTest, FinalizeWaitBindRefusalKeepsUrmaRunRetryable) {
+    ReportRunner runner;
+    Attempt run(runner, 0, 34);
+    ASSERT_EQ(run.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, run.storage), 0);
+    UrmaReportFixture receipt;
+    receipt.install(run);
+    UrmaDrainReport device_report{};
+    device_report.completed_epoch = 27;
+    device_report.state = UrmaDrainState::READY;
+    *receipt.report = UrmaDrainReport{};
+    auto &lease = static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage)->host_api.urma;
+    lease.report_address = reinterpret_cast<uint64_t>(&device_report);
+    runner.stream_error = -4381;
+    runner.chip_stopped = true;
+    runner.bind_calls = 0;
+    runner.fail_bind_on_call = 2;
+    runner.bind_error = 107002;
+
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 107002);
+    EXPECT_EQ(runner.bind_calls, 2);
+    EXPECT_EQ(runner.drain_calls, 0);
+    EXPECT_FALSE(lease.verification_failed());
+    EXPECT_FALSE(receipt.queue.expired());
+    uint64_t magic = 0;
+    std::memcpy(&magic, run.storage, sizeof(magic));
+    EXPECT_EQ(magic, kNativeRunContextMagic);
+
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), -4381);
+    EXPECT_EQ(runner.drain_calls, 1);
+    EXPECT_TRUE(receipt.queue.expired());
+    EXPECT_TRUE(receipt.owner.expired());
+    EXPECT_TRUE(run.empty());
+}
+
 TEST_F(NativeAdmissionTest, RealHbgCallbackSurvivesNativeParkAndAicpuSubmissionFailureExactlyOnce) {
     auto owned_runner = make_fenced_completion_runner(-88);
     Runner &runner = *owned_runner;
@@ -702,6 +1060,110 @@ public:
 };
 }  // namespace
 
+TEST_F(NativeAdmissionTest, CallerOwnedUrmaIsRefusedBeforeAcquisitionAndEagerCanUseTheDomain) {
+    HbgImageCaptureRunner capture_runner;
+    ASSERT_EQ(capture_runner.initialize_kernel(), 0);
+    UrmaAcquireProbe probe{0};
+    probe.bound_context = 0x10000;
+    capture_runner.urma_comm_context()->handle.store(&probe);
+
+    Attempt captured(capture_runner, 0, 32);
+    captured.caller_owned = true;
+    captured.args.tensor(0).address_space = AddressSpace::DEVICE;
+    captured.args.tensor(0).transfer = TensorTransfer::NONE;
+    captured.args.add_scalar(probe.bound_context);
+    ASSERT_EQ(captured.prepare(), PTO_RUNTIME_ERR_UNSUPPORTED);
+    EXPECT_EQ(probe.calls, 1);
+    EXPECT_EQ(probe.accepted, 0);
+    EXPECT_EQ(capture_runner.native_run_claim_count(), 0u);
+    EXPECT_TRUE(captured.consume_release());
+
+    ReportRunner eager_runner;
+    eager_runner.urma_comm_context()->handle.store(&probe);
+    Attempt eager(eager_runner, 0, 33);
+    eager.args.add_scalar(probe.bound_context);
+    ASSERT_EQ(eager.prepare(), 0);
+    EXPECT_EQ(probe.calls, 2);
+    EXPECT_EQ(probe.accepted, 1);
+    ASSERT_EQ(simpler_launch_run(&eager_runner, eager.storage), 0);
+    UrmaReportFixture receipt;
+    receipt.install(eager);
+    eager_runner.chip_stopped = true;
+    EXPECT_EQ(simpler_wait_run(&eager_runner, eager.storage), 0);
+    EXPECT_TRUE(receipt.queue.expired());
+    EXPECT_EQ(simpler_finalize_run(&eager_runner, eager.storage), 0);
+    EXPECT_TRUE(receipt.owner.expired());
+    EXPECT_TRUE(eager.empty());
+}
+
+TEST_F(NativeAdmissionTest, BackgroundCalendarFeedbackDoesNotRetainUrmaDomainLease) {
+    if (runtime_completion_feedback_impl == nullptr) GTEST_SKIP() << "A5 completion feedback";
+    ReportRunner runner;
+    ASSERT_EQ(runner.initialize_kernel(), 0);
+    Attempt run(runner, 0, 34);
+    run.args.tensor(0).address_space = AddressSpace::DEVICE;
+    run.args.tensor(0).transfer = TensorTransfer::NONE;
+    ASSERT_EQ(run.prepare(), 0);
+    auto &carrier = *static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage);
+    ASSERT_EQ(carrier.host_api.calendar_feedback_mode(), CalendarFeedbackMode::Background);
+    ASSERT_NE(carrier.runtime, nullptr);
+
+    std::promise<void> entered;
+    std::promise<void> release;
+    bool released = false;
+    auto gate = release.get_future().share();
+    auto release_gate = RAIIScopeGuard([&] {
+        if (!released) {
+            release.set_value();
+            released = true;
+        }
+    });
+    ASSERT_NE(carrier.runtime->prepared_publication(), nullptr);
+    auto publication = *carrier.runtime->prepared_publication();
+    publication.on_execution_complete = [&entered, gate](const HostApi &) {
+        entered.set_value();
+        gate.wait();
+    };
+    carrier.runtime->retain_prepared_publication(std::move(publication));
+
+    int caller_stream = 0;
+    ASSERT_EQ(simpler_launch_run_on_stream(&runner, run.storage, &caller_stream, nullptr), 0);
+    UrmaReportFixture receipt;
+    receipt.install(run);
+    runner.chip_stopped = true;
+    EXPECT_EQ(simpler_poll_run(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+    EXPECT_TRUE(receipt.queue.expired());
+    EXPECT_TRUE(receipt.owner.expired());
+    EXPECT_TRUE(run.empty());
+    release.set_value();
+    released = true;
+    EXPECT_EQ(runner.finalize(), 0);
+}
+
+TEST_F(NativeAdmissionTest, KernelModeLaunchOnStreamRejectsRecordingStreamWhenUrmaBound) {
+    HbgImageCaptureRunner runner;
+    ASSERT_EQ(runner.initialize_kernel(), 0);
+    Attempt run(runner, 0, 33);
+    run.args.tensor(0).address_space = AddressSpace::DEVICE;
+    run.args.tensor(0).transfer = TensorTransfer::NONE;
+    ASSERT_EQ(run.prepare(), 0);
+    auto &carrier = *static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage);
+    auto owner = std::make_shared<int>(1);
+    auto claim = std::make_shared<int>(2);
+    carrier.host_api.urma.domains.push_back({{}, std::move(owner), std::move(claim)});
+
+    int caller_stream = 0;
+    control().recording_active = true;
+    auto reset_recording = RAIIScopeGuard([] {
+        control().recording_active = false;
+    });
+    EXPECT_EQ(simpler_launch_run_on_stream(&runner, run.storage, &caller_stream, nullptr), PTO_RUNTIME_ERR_UNSUPPORTED);
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+    EXPECT_TRUE(run.empty());
+}
+
 TEST_F(NativeAdmissionTest, RetainedRunSharesDeviceWorkspaceAcrossSlots) {
     HbgImageCaptureRunner runner;
     ASSERT_EQ(runner.initialize_kernel(), 0);
@@ -788,6 +1250,26 @@ TEST_F(NativeAdmissionTest, CallerOwnedOrdinaryRunsReuseOneSlotBeforeEitherFinal
     EXPECT_EQ(simpler_finalize_run(&runner, second.storage), 0);
     EXPECT_TRUE(second_backing.expired());
     EXPECT_EQ(runner.free_caller_buffer(buffers[1]), 0);
+}
+
+TEST_F(NativeAdmissionTest, CallerOwnedHbgWithoutUrmaFinalizesWithoutReplay) {
+    HbgImageCaptureRunner runner;
+    ASSERT_EQ(runner.initialize_kernel(), 0);
+    Attempt run(runner, 0, 101813);
+    run.caller_owned = true;
+    run.args.tensor(0).address_space = AddressSpace::DEVICE;
+    run.args.tensor(0).transfer = TensorTransfer::NONE;
+    ASSERT_EQ(run.prepare(), 0);
+    auto reset_recording = RAIIScopeGuard([] {
+        control().recording_active = false;
+    });
+    int caller;
+    control().recording_active = true;
+    ASSERT_EQ(simpler_submit_run_on_stream(&runner, run.storage, &caller), 0);
+    control().recording_active = false;
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+    EXPECT_TRUE(run.empty());
+    EXPECT_EQ(runner.native_run_claim_count(), 0u);
 }
 
 TEST_F(NativeAdmissionTest, CallerOwnedPartialSubmissionRetainsItsClaimUntilBothStreamsDrain) {

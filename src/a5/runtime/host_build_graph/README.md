@@ -182,8 +182,8 @@ A single predecessor can have multiple registrations when different blocks or
 roles defer. Each registration has its own owner and can contain up to 64
 signals.
 
-The device URMA implementation requires a run binding. The calendar leaves
-that binding empty during Host publication.
+During Host publication, the calendar fills `PercounterControl::urma` with the
+run's URMA domain bindings. The table is empty when the run has no URMA domains.
 
 The sending AIV reserves every target of a URMA request before posting its
 first WQE. Each target identifies the domain, the physical queue row, and the

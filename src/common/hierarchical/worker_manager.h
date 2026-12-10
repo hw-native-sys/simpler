@@ -107,6 +107,8 @@ static constexpr uint32_t MAILBOX_TASK_PROTOCOL_VERSION = 8;
 // `<ExceptionType>: <short message>` produced by the child-side Python loops;
 // anything longer is truncated + NUL-terminated.
 static constexpr size_t MAILBOX_ERROR_MSG_SIZE = 256;
+// A collective release may be retried once every participant has retired its uses.
+static constexpr int32_t MAILBOX_ERROR_DEFERRED = 2;
 
 /**
  * Request frames: how many payload hand-offs may be outstanding at once.

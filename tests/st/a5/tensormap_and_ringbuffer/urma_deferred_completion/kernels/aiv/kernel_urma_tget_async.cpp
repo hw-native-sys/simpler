@@ -61,7 +61,7 @@ inline __aicore__ void submit_repeated(
     }
     if (entries_per_request == 0 || ctx.completion_count == nullptr ||
         static_cast<uint64_t>(*ctx.completion_count - before) != static_cast<uint64_t>(entries_per_request) * repeats) {
-        pto2::detail::set_urma_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+        pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
         pto2::detail::defer_flush(ctx);
     }
 }
@@ -98,8 +98,17 @@ inline __aicore__ bool submit_descriptor_transfer(
         const uint32_t offset = i * part;
         const uint32_t count = i + 1 == repeats ? elems - offset : part;
         const bool wait_native = native_wait && i == 1;
-        // Both siblings have registered A before either can enter native B.
-        if (wait_native && !rendezvous(scratch, lane, Put ? 1 : 2)) return false;
+        if (wait_native) {
+            const auto *info = reinterpret_cast<const __gm__ pto::comm::urma::UrmaInfo *>(workspace);
+            const uint32_t sender = session.qpIdxBase / session.cfg.urma.qpCount;
+            const uint64_t expected = info->gatherRuntimeBase + uint64_t{sender} * info->gatherRuntimeStride;
+            pto::comm::urma::detail::UrmaGatherRuntimeView runtime{};
+            if (!pto::comm::urma::detail::GetUrmaGatherRuntime(session, runtime) ||
+                reinterpret_cast<uint64_t>(runtime.header) != expected)
+                return false;
+            // Both siblings have registered A before either can enter native B.
+            if (!rendezvous(scratch, lane, Put ? 1 : 2)) return false;
+        }
 
         pto::comm::AsyncEvent event;
         if constexpr (Put) {
@@ -174,7 +183,7 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     auto *local = tensor_data(window_tensor);
     const uint64_t remote_offset =
         reinterpret_cast<uint64_t>(tensor_data(remote_window_tensor)) - comm->windowsIn[comm->rankId];
-    auto *remote = pto2::urma_backend::peer_mr_ptr<float>(workspace, peer, remote_offset);
+    auto *remote = simpler::urma::peer_mr_ptr<float>(workspace, peer, remote_offset);
     if (args[6] >= 2) {
 #if defined(PTO_URMA_SUPPORTED)
         const uint32_t lane = get_sub_block_id(args);
@@ -192,7 +201,7 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
             const uint32_t quarter = half / 2;
             const uint32_t other_peer = (comm->rankId + 2) % ranks;
             const uint64_t input_offset = reinterpret_cast<uint64_t>(local) - comm->windowsIn[comm->rankId];
-            auto *other_input = pto2::urma_backend::peer_mr_ptr<float>(workspace, other_peer, input_offset);
+            auto *other_input = simpler::urma::peer_mr_ptr<float>(workspace, other_peer, input_offset);
             // The first half of the readback contains disjoint tensor and Gather PUTs.
             auto put_dst = global_data(remote, quarter);
             auto put_src = global_data(local + offset, quarter);
@@ -218,7 +227,8 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
             );
         }
         if (!ok) {
-            pto2::detail::set_urma_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+            if (ctx.completion_error_code && *ctx.completion_error_code == SIMPLER_ERROR_NONE)
+                pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
             pto2::detail::defer_flush(ctx);
         }
 #else

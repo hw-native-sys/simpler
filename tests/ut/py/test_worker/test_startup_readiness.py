@@ -1289,13 +1289,18 @@ class TestLevel2Lifecycle:
                 super().__init__()
                 object.__setattr__(self, "_armed", True)
 
-            def publish(self, error, incomplete, *, cleanup_complete=False):
+            def publish(self, error, incomplete, *, cleanup_complete=False, fallback_error=None):
                 if self._armed:
                     object.__setattr__(self, "_armed", False)
                     entered.set()
                     assert release.wait(10.0)
                     raise interrupt
-                return super().publish(error, incomplete, cleanup_complete=cleanup_complete)
+                return super().publish(
+                    error,
+                    incomplete,
+                    cleanup_complete=cleanup_complete,
+                    fallback_error=fallback_error,
+                )
 
             @property
             def done(self):

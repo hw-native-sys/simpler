@@ -48,6 +48,15 @@ def _require_compatible_cann_headers(cann, compiler):
 
 @pytest.fixture(scope="module")
 def urma_lifecycle_binary(tmp_path_factory):
+    return _build_urma_lifecycle(tmp_path_factory)
+
+
+@pytest.fixture(scope="module")
+def hbg_urma_lifecycle_binary(tmp_path_factory):
+    return _build_urma_lifecycle(tmp_path_factory, hbg=True)
+
+
+def _build_urma_lifecycle(tmp_path_factory, *, hbg=False):
     build = tmp_path_factory.mktemp("urma_lifecycle")
     cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/cann"))
     compiler = shlex.split(os.environ["CXX"]) if os.environ.get("CXX") else [shutil.which("g++-15") or "c++"]
@@ -84,6 +93,7 @@ def urma_lifecycle_binary(tmp_path_factory):
             "-std=c++17",
             "-UNDEBUG",
             "-DPTO_COMM_WORKSPACE_RDMA_SUPPORTED=1",
+            *(['-DSIMPLER_RUNTIME_NAME="host_build_graph"'] if hbg else []),
             "-ffunction-sections",
             "-fdata-sections",
             "-Wl,--gc-sections",
@@ -144,6 +154,29 @@ def test_urma_lifecycle(urma_lifecycle_binary, scenario):
     )
 
 
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "hbg_lease",
+        "hbg_capture_rejected",
+        "hbg_owner_allocation_failure",
+        "hbg_owner_clear_failure",
+        "lease_owner_allocation_failure",
+        "overlap_subset",
+        "overlap_reordered",
+        "deferred_teardown_refuses_scalar_acquire",
+        "deferred_release_retry",
+        "deferred_destroy_retry",
+        "vote_allows_other_drain_and_abort",
+        "destroy_vote_releases_urma_context_lock",
+    ],
+)
+@pytest.mark.requires_toolkit
+@pytest.mark.platforms(["a5"])
+def test_hbg_run_keeps_urma_storage_until_drained(hbg_urma_lifecycle_binary, scenario):
+    subprocess.run([str(hbg_urma_lifecycle_binary), scenario], check=True, timeout=20)
+
+
 @pytest.mark.parametrize("compile_success", [True, False])
 def test_urma_fixture_uses_selected_host_compiler(tmp_path, tmp_path_factory, monkeypatch, compile_success):
     marker = tmp_path / "compiler-arguments.json"
@@ -177,6 +210,7 @@ def test_urma_fixture_checks_sdk_capabilities(tmp_path, tmp_path_factory, monkey
     compiler = shutil.which("g++-15") or shutil.which("c++")
     if compiler is None:
         pytest.skip("requires a host C++ compiler")
+    assert compiler is not None
     if missing != "sdk":
         headers = tmp_path / "include/hccl"
         headers.mkdir(parents=True)

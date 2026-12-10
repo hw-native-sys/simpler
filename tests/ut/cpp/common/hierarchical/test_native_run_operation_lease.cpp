@@ -1784,13 +1784,18 @@ TEST(NativeRunOperationLeaseTest, ConsumedCommErrorStillReleasesSessionAndStream
 }
 
 TEST(NativeRunOperationLeaseTest, FailedCommStreamDestroyRetainsStreamWithoutRetryingConsumedHandle) {
+    static std::vector<void *> notified_handles;
     for (int backend_rc : {0, -1}) {
         SCOPED_TRACE(backend_rc);
+        notified_handles.clear();
         ChipWorker worker;
         prime(worker);
         worker.finalize_device_fn_ = stub_finalize_device;
         worker.comm_destroy_fn_ = stub_destroy_comm;
         worker.destroy_comm_stream_fn_ = stub_destroy_comm_stream;
+        worker.comm_notify_cleanup_failed_fn_ = [](void *handle) {
+            notified_handles.push_back(handle);
+        };
         int comm_placeholder = 0;
         int stream_placeholder = 0;
         const uint64_t comm = reinterpret_cast<uint64_t>(&comm_placeholder);
@@ -1806,7 +1811,9 @@ TEST(NativeRunOperationLeaseTest, FailedCommStreamDestroyRetainsStreamWithoutRet
         EXPECT_EQ(worker.base_comm_handle_, 0u);
         EXPECT_EQ(g_comm_free_calls, 1);
         EXPECT_EQ(g_comm_stream_free_calls, 1);
+        EXPECT_TRUE(notified_handles.empty());
         EXPECT_THROW(worker.comm_destroy(comm), std::runtime_error);
+        EXPECT_TRUE(notified_handles.empty());
         EXPECT_THROW(worker.finalize(), std::runtime_error);
         EXPECT_EQ(g_comm_free_calls, 1);
         EXPECT_EQ(g_comm_stream_free_calls, 1);

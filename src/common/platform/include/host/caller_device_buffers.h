@@ -117,6 +117,8 @@ class CallerDeviceBuffers {
     };
 
 public:
+    enum class DomainReleaseStartStatus { Reserved, Busy, InvalidState };
+
     // Compute borrows use pipeline-slot IDs; external buffer leases use the high-bit namespace.
     static constexpr uint64_t EXTERNAL_BORROW_MIN_ID = uint64_t{1} << 63;
 
@@ -412,7 +414,6 @@ public:
         std::scoped_lock lk(mu_);
         std::size_t count = 0;
         for (const auto &[base, entry] : allocations_) {
-            (void)base;
             if (entry.release_refused) ++count;
         }
         return count;
@@ -471,20 +472,36 @@ public:
         return true;
     }
 
-    /** Revoke new uses, then reserve the sole platform release when no consumer remains. */
-    bool begin_domain_release(uint64_t session, uint64_t allocation) {
+    DomainReleaseStartStatus start_domain_release(uint64_t session, uint64_t allocation) {
         std::scoped_lock lk(mu_);
-        if (domain_session_releases_.find(session) != domain_session_releases_.end()) return false;
+        if (domain_session_releases_.find(session) != domain_session_releases_.end())
+            return DomainReleaseStartStatus::InvalidState;
         const auto found = domain_owners_.find(std::make_pair(session, allocation));
-        if (found == domain_owners_.end()) return false;
+        if (found == domain_owners_.end()) return DomainReleaseStartStatus::InvalidState;
         auto &owner = found->second;
         if (owner.state == DomainReleaseState::RELEASING || owner.state == DomainReleaseState::UNCONFIRMED)
-            return false;
+            return DomainReleaseStartStatus::InvalidState;
         owner.state = DomainReleaseState::REVOKED;
         for (uint64_t base : owner.bases)
             allocations_.at(base).revoked = true;
-        if (domain_busy_locked(owner)) return false;
+        if (domain_quarantined_locked(owner)) return DomainReleaseStartStatus::InvalidState;
+        if (domain_busy_locked(owner)) return DomainReleaseStartStatus::Busy;
         owner.state = DomainReleaseState::RELEASING;
+        return DomainReleaseStartStatus::Reserved;
+    }
+
+    /** Revoke new uses, then reserve the sole platform release when no consumer remains. */
+    bool begin_domain_release(uint64_t session, uint64_t allocation) {
+        return start_domain_release(session, allocation) == DomainReleaseStartStatus::Reserved;
+    }
+
+    /** A backend refusal before release drops the reservation and keeps all views revoked. */
+    bool defer_domain_release(uint64_t session, uint64_t allocation) {
+        std::scoped_lock lk(mu_);
+        if (domain_session_releases_.find(session) != domain_session_releases_.end()) return false;
+        const auto found = domain_owners_.find(std::make_pair(session, allocation));
+        if (found == domain_owners_.end() || found->second.state != DomainReleaseState::RELEASING) return false;
+        found->second.state = DomainReleaseState::REVOKED;
         return true;
     }
 
@@ -521,35 +538,58 @@ public:
         return domain_owners_.find(std::make_pair(session, allocation)) != domain_owners_.end();
     }
 
-    /** Revoke a whole session before one implicit backend destruction.
-     * Reservation is all-or-none; a busy session remains revoked until its users retire.
-     * An individually reserved or ambiguous release cannot be consumed a second time.
-     */
-    bool begin_domain_session_release(uint64_t session) {
-        if (session == 0) return false;
+    DomainReleaseStartStatus start_domain_session_release(uint64_t session) {
+        if (session == 0) return DomainReleaseStartStatus::InvalidState;
         std::scoped_lock lk(mu_);
         const auto pending = domain_session_releases_.find(session);
-        if (pending != domain_session_releases_.end() && pending->second != DomainReleaseState::REVOKED) return false;
+        if (pending != domain_session_releases_.end() && pending->second != DomainReleaseState::REVOKED)
+            return DomainReleaseStartStatus::InvalidState;
         for (const auto &[key, owner] : domain_owners_) {
             if (key.first == session &&
                 (owner.state == DomainReleaseState::RELEASING || owner.state == DomainReleaseState::UNCONFIRMED))
-                return false;
+                return DomainReleaseStartStatus::InvalidState;
         }
         // Allocate the reservation before changing any owner.
         domain_session_releases_[session] = DomainReleaseState::REVOKED;
         bool busy = false;
+        bool quarantined = false;
         for (auto &[key, owner] : domain_owners_) {
             if (key.first != session) continue;
             owner.state = DomainReleaseState::REVOKED;
             for (uint64_t base : owner.bases)
                 allocations_.at(base).revoked = true;
+            quarantined = domain_quarantined_locked(owner) || quarantined;
             busy = domain_busy_locked(owner) || busy;
         }
-        if (busy) return false;
+        if (quarantined) return DomainReleaseStartStatus::InvalidState;
+        if (busy) return DomainReleaseStartStatus::Busy;
         for (auto &[key, owner] : domain_owners_) {
             if (key.first == session) owner.state = DomainReleaseState::RELEASING;
         }
         domain_session_releases_.at(session) = DomainReleaseState::RELEASING;
+        return DomainReleaseStartStatus::Reserved;
+    }
+
+    /** Revoke a whole session before one implicit backend destruction.
+     * Reservation is all-or-none; a busy session remains revoked until its users retire.
+     * An individually reserved or ambiguous release cannot be consumed a second time.
+     */
+    bool begin_domain_session_release(uint64_t session) {
+        return start_domain_session_release(session) == DomainReleaseStartStatus::Reserved;
+    }
+
+    /** A backend refusal before close drops the session reservation and keeps every view revoked. */
+    bool defer_domain_session_release(uint64_t session) {
+        std::scoped_lock lk(mu_);
+        const auto pending = domain_session_releases_.find(session);
+        if (pending == domain_session_releases_.end() || pending->second != DomainReleaseState::RELEASING) return false;
+        for (const auto &[key, owner] : domain_owners_) {
+            if (key.first == session && owner.state != DomainReleaseState::RELEASING) return false;
+        }
+        for (auto &[key, owner] : domain_owners_) {
+            if (key.first == session) owner.state = DomainReleaseState::REVOKED;
+        }
+        pending->second = DomainReleaseState::REVOKED;
         return true;
     }
 
@@ -588,26 +628,21 @@ public:
 private:
     void release_locked(Identity identity, bool keep) {
         const auto borrowed = borrows_.find(identity);
-        if (borrowed != borrows_.end()) {
-            if (keep) {
+        const auto written = writes_.find(identity);
+        if (keep) {
+            if (borrowed != borrows_.end()) {
                 for (const uint64_t base : borrowed->second.bases)
                     mark_release_refused(base);
             }
-            borrows_.erase(borrowed);
-        }
-        const auto written = writes_.find(identity);
-        if (written == writes_.end()) return;
-        if (keep) {
-            for (const uint64_t base : written->second.bases) {
-                // Both marks, for the same reason: a consumer that may still be writing these
-                // bytes may still be reading them too, so the pages cannot go back either. The
-                // borrow usually said that already — this reaches the allocation a run declared
-                // through a declaration even if no admission borrow was taken.
-                mark_write_unproven(base);
-                mark_release_refused(base);
+            if (written != writes_.end()) {
+                for (const uint64_t base : written->second.bases) {
+                    mark_write_unproven(base);
+                    mark_release_refused(base);
+                }
             }
         }
-        writes_.erase(written);
+        if (borrowed != borrows_.end()) borrows_.erase(borrowed);
+        if (written != writes_.end()) writes_.erase(written);
     }
 
     /** One registered extent, its owner kind and facts that can outlive every run. */
@@ -644,6 +679,14 @@ private:
             for (uint64_t one : written.bases) {
                 if (one == base) return true;
             }
+        }
+        return false;
+    }
+
+    bool domain_quarantined_locked(const DomainOwner &owner) const {
+        for (uint64_t base : owner.bases) {
+            const auto entry = allocations_.find(base);
+            if (entry != allocations_.end() && entry->second.release_refused) return true;
         }
         return false;
     }

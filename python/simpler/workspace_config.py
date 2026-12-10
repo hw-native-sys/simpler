@@ -96,8 +96,8 @@ class UrmaConfig:
             object.__setattr__(self, name, operator.index(value))
         if not 1 <= self.jetties_per_aiv <= 8:
             raise ValueError("jetties_per_aiv must be between 1 and 8; the device also limits rows per peer")
-        if self.sq_depth != 0 and (self.sq_depth < 1 or self.sq_depth >= 2**31 or self.sq_depth & (self.sq_depth - 1)):
-            raise ValueError("sq_depth must be zero or a power of two below 2**31")
+        if self.sq_depth != 0 and (self.sq_depth < 1 or self.sq_depth > 65536 or self.sq_depth & (self.sq_depth - 1)):
+            raise ValueError("sq_depth must be zero or a power of two at most 65536")
 
 
 WorkspaceEngineConfig = Union[SdmaConfig, UrmaConfig, RdmaConfig, CcuConfig]

@@ -26,8 +26,12 @@
 #include "platform_comm/domain_allocation_views.h"
 #include "platform_comm/comm_context.h"
 #include "platform_comm/comm_domain_onboard.h"
+#include "platform_comm/urma_run_lease.h"
+#include "runtime_status/error_codes.h"
+#include "comm/async/backends/urma/queue_drain.h"
 #include "comm/ccu/ccu_domain_owner.h"
 #include "ccu_domain_backend_hcomm.h"
+#include "urma_comm_context.h"
 #include "task_interface/ccu_module_package.h"
 
 #include "common/unified_log.h"
@@ -38,8 +42,12 @@
 #include "host/runtime_timeout_config.h"
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <string_view>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cctype>
 #include <climits>
 #include <cerrno>
@@ -53,12 +61,14 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <map>
 #include <set>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -98,6 +108,12 @@ static inline HcclResult hccl_comm_destroy(HcclComm c) { return HcclCommDestroy(
 // EnablePeerAccess routes are left to aclrtResetDevice at finalize: they are
 // process-global and per device-pair, so releasing them per allocation would
 // tear down a route a concurrent allocation still uses.
+#ifdef SIMPLER_RUNTIME_NAME
+static constexpr bool hbg_urma = std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph";
+#else
+static constexpr bool hbg_urma = false;
+#endif
+
 struct DomainPeerWindow {
     void *address = nullptr;
     aclrtDrvMemHandle handle = nullptr;
@@ -141,7 +157,7 @@ struct DomainAllocation {
     bool host_shm_owned = false;
     bool host_registered = false;
     bool initialized = false;
-    bool cleanup_failed = false;
+    std::atomic<bool> cleanup_failed{false};
     CommWorkspaceConfig workspace_config{1, 0, COMM_CCU_MODE_SCHED, 1, 0, {}};
     uint32_t urma_aiv_count = pto::comm::urma::kUrmaAutoAivCount;
     CcuCallableRegistration *ccu = nullptr;
@@ -152,6 +168,11 @@ struct DomainAllocation {
     HcclComm urma_comm = nullptr;
     pto::comm::Workspace urma_workspace{};
     void *urma_workspace_addr = nullptr;
+    void *urma_row_owner_storage = nullptr;
+    uint64_t urma_row_owner = 0;
+    uint64_t published_urma_context = 0;
+    std::atomic<uint32_t> active_urma_leases{0};
+    std::atomic_bool urma_run_active{false};
     pto::comm::Workspace rdma_workspace{};
     void *rdma_workspace_addr = nullptr;
     CommContext *device_ctx = nullptr;  // aclrtMalloc'd CommContext mirror
@@ -159,6 +180,8 @@ struct DomainAllocation {
     SimplerCcuWorkspace ccu_workspace{};
     void *ccu_workspace_addr = nullptr;
     size_t mapping_size = 0;
+    uint64_t release_vote_attempt = 0;
+    std::atomic_bool release_requested{false};
 };
 
 struct CcuRunSet {
@@ -179,6 +202,10 @@ struct CommHandle_ {
     file_marker_handshake::GenerationLease generation_lease;
     bool domain_admission_stopped = false;
     bool domain_release_failed = false;
+    // Collectives serialize with one another. Domain admission only takes the short registry lock.
+    std::mutex domain_collectives_mutex;
+    std::mutex urma_domains_mutex;
+    std::weak_ptr<UrmaCommContext> run_context;
     std::optional<uint64_t> last_allocation_id;
 
     // Caller-owned: supplied to comm_init, never created or destroyed here.
@@ -189,7 +216,7 @@ struct CommHandle_ {
     CommContext *device_ctx = nullptr;
     bool owns_device_ctx = false;
     std::vector<CommContext *> derived_contexts;
-    std::map<uint64_t, std::unique_ptr<DomainAllocation>> domain_allocations;
+    std::map<uint64_t, std::shared_ptr<DomainAllocation>> domain_allocations;
     std::map<uint64_t, std::unique_ptr<CcuCallableRegistration>> ccu_registrations;
     uint64_t next_ccu_registration = 1;
     std::map<uint64_t, CcuRunSet> ccu_run_sets;
@@ -197,7 +224,10 @@ struct CommHandle_ {
     simpler::ccu::HcommMissionStreamPool ccu_stream_pool;
     std::unordered_set<uint64_t> ccu_abort_pending_registrations;
     bool ccu_admission_closed = false;
-    bool cleanup_failed = false;
+    std::atomic_bool cleanup_failed{false};
+    std::atomic_bool destroy_requested{false};
+    uint64_t destroy_vote_attempt = 0;
+    std::optional<std::chrono::milliseconds> teardown_vote_timeout_for_test;
     pto::comm::Workspace sdma_workspace{};
     void *sdma_workspace_addr = nullptr;
 };
@@ -475,6 +505,106 @@ extern "C" CommHandle comm_init(int rank, int nranks, void *stream, const char *
 } catch (...) {
     LOG_ERROR("[comm rank %d] comm_init: unknown exception", rank);
     return nullptr;
+}
+
+namespace {
+
+namespace urma_backend = simpler::comm::async::urma;
+using PtoUrmaInfo = pto::comm::urma::UrmaInfo;
+using PtoUrmaSq = pto::comm::urma::UrmaWQCtx;
+using PtoUrmaCq = pto::comm::urma::UrmaCqCtx;
+static_assert(sizeof(PtoUrmaInfo) == sizeof(urma_backend::DrainWorkspace));
+static_assert(offsetof(PtoUrmaInfo, rowsPerPeer) == urma_backend::kInfoRows);
+static_assert(offsetof(PtoUrmaInfo, rankCount) == urma_backend::kInfoRankCount);
+static_assert(offsetof(PtoUrmaInfo, sqPtr) == urma_backend::kInfoSq);
+static_assert(offsetof(PtoUrmaInfo, scqPtr) == urma_backend::kInfoScq);
+static_assert(offsetof(PtoUrmaInfo, layout) == urma_backend::kInfoLayout);
+static_assert(offsetof(PtoUrmaInfo, jettyCount) == urma_backend::kInfoJettyCount);
+static_assert(offsetof(PtoUrmaInfo, jettiesPerCore) == urma_backend::kInfoJettiesPerCore);
+static_assert(sizeof(PtoUrmaSq) == sizeof(urma_backend::DrainSq));
+static_assert(offsetof(PtoUrmaSq, headAddr) == offsetof(urma_backend::DrainSq, head));
+static_assert(offsetof(PtoUrmaSq, tailAddr) == urma_backend::kWqTail);
+static_assert(offsetof(PtoUrmaSq, depth) == urma_backend::kWqDepth);
+static_assert(offsetof(PtoUrmaSq, submittedWqeCount) == offsetof(urma_backend::DrainSq, submitted_cqes));
+static_assert(sizeof(PtoUrmaCq) == sizeof(urma_backend::DrainCq));
+static_assert(offsetof(PtoUrmaCq, bufAddr) == urma_backend::kCqBuf);
+static_assert(offsetof(PtoUrmaCq, tailAddr) == urma_backend::kCqTail);
+static_assert(offsetof(PtoUrmaCq, dbAddr) == urma_backend::kCqDb);
+static_assert(offsetof(PtoUrmaCq, cqeShiftSize) == urma_backend::kCqShift);
+static_assert(offsetof(PtoUrmaCq, depth) == urma_backend::kCqDepth);
+static_assert(offsetof(PtoUrmaCq, dbMode) == urma_backend::kCqDbMode);
+static_assert(static_cast<uint32_t>(pto::comm::urma::UrmaDbMode::SW_DB) == urma_backend::kDbModeSw);
+static_assert(static_cast<uint32_t>(pto::comm::urma::UrmaLayout::PER_PEER) == urma_backend::kLayoutPerPeer);
+static_assert(pto::comm::urma::kUrmaMaxRowsPerPeer == urma_backend::kMaxDrainRowsPerPeer);
+
+struct UrmaDomainReader {
+    template <typename T>
+    bool read(uint64_t address, T &value) const {
+        return aclrtMemcpy(
+                   &value, sizeof(value), reinterpret_cast<const void *>(address), sizeof(value),
+                   ACL_MEMCPY_DEVICE_TO_HOST
+               ) == ACL_SUCCESS;
+    }
+};
+
+UrmaRunBinding urma_run_binding(const DomainAllocation &alloc) {
+    const uint32_t jetties = alloc.workspace_config.urma_jetties_per_aiv;
+    return {
+        reinterpret_cast<uint64_t>(alloc.urma_workspace.addr),
+        alloc.urma_workspace.bytes,
+        alloc.urma_row_owner,
+        static_cast<uint32_t>(alloc.rank),
+        alloc.urma_aiv_count * jetties,
+        static_cast<uint32_t>(alloc.nranks),
+        jetties
+    };
+}
+
+}  // namespace
+
+// Only this Worker's published CommContext addresses can authorize queue access.
+extern "C" int
+acquire_hbg_urma_run(void *handle, const uint64_t *scalars, int32_t count, UrmaRunLease *use, bool allow_acquire) try {
+    if constexpr (!hbg_urma) return 0;
+    if (count == 0) return 0;
+    if (!handle || !scalars || count < 0 || !use || !use->domains.empty()) return COMM_DOMAIN_URMA_CONFIG_INVALID;
+    auto *h = static_cast<CommHandle_ *>(handle);
+    std::lock_guard guard(h->urma_domains_mutex);
+    UrmaRunLease acquired;
+    for (auto &[id, allocation] : h->domain_allocations) {
+        auto &a = *allocation;
+        if (a.published_urma_context == 0 ||
+            std::find(scalars, scalars + count, a.published_urma_context) == scalars + count)
+            continue;
+        if (!allow_acquire) return PTO_RUNTIME_ERR_UNSUPPORTED;
+        if (a.cleanup_failed || h->cleanup_failed) return COMM_DOMAIN_URMA_CONFIG_INVALID;
+        if (a.release_requested || h->destroy_requested) return COMM_DOMAIN_ADMISSION_STOPPED;
+        if (a.urma_run_active.exchange(true)) return COMM_DOMAIN_ADMISSION_STOPPED;
+        std::shared_ptr<void> queue_claim(allocation.get(), [keep_alive = allocation](void *) noexcept {
+            keep_alive->urma_run_active.store(false, std::memory_order_release);
+        });
+        a.active_urma_leases.fetch_add(1, std::memory_order_relaxed);
+        std::shared_ptr<void> owner(allocation.get(), [keep_alive = allocation](void *) noexcept {
+            keep_alive->active_urma_leases.fetch_sub(1, std::memory_order_release);
+        });
+        acquired.domains.push_back({urma_run_binding(a), std::move(owner), std::move(queue_claim)});
+    }
+    *use = std::move(acquired);
+    return 0;
+} catch (const std::exception &error) {
+    LOG_ERROR("URMA Run could not acquire domain ownership: %s", error.what());
+    return COMM_DOMAIN_URMA_CONFIG_INVALID;
+} catch (...) {
+    LOG_ERROR("URMA Run could not acquire domain ownership");
+    return COMM_DOMAIN_URMA_CONFIG_INVALID;
+}
+
+void bind_hbg_urma_comm(CommHandle comm, const std::shared_ptr<UrmaCommContext> &context) {
+    if constexpr (hbg_urma) {
+        std::lock_guard lock(context->mutex);
+        comm->run_context = context;
+        context->handle.store(comm, std::memory_order_release);
+    }
 }
 
 namespace {
@@ -951,6 +1081,22 @@ static bool validate_urma_ranks(CommHandle h, const uint32_t *rank_ids, size_t r
     return true;
 }
 
+static int init_urma_row_owners(DomainAllocation &alloc, uint32_t rank_count) {
+    constexpr uint64_t mask = alignof(UrmaRowOwner) - 1;
+    // Rank count and rows per peer were bounded before the HCCL allocation.
+    const uint64_t rows = uint64_t{rank_count} * alloc.urma_aiv_count * alloc.workspace_config.urma_jetties_per_aiv;
+    const uint64_t bytes = rows * sizeof(UrmaRowOwner);
+    if (aclrtMalloc(&alloc.urma_row_owner_storage, bytes + mask, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS)
+        return COMM_DOMAIN_URMA_INIT_FAILED;
+    const auto storage = reinterpret_cast<uint64_t>(alloc.urma_row_owner_storage);
+    if (storage == 0 || storage > UINT64_MAX - bytes - mask) return COMM_DOMAIN_URMA_INIT_FAILED;
+    const auto owners = (storage + mask) & ~mask;
+    if (aclrtMemset(reinterpret_cast<void *>(owners), bytes, 0, bytes) != ACL_SUCCESS)
+        return COMM_DOMAIN_URMA_INIT_FAILED;
+    alloc.urma_row_owner = owners;
+    return 0;
+}
+
 static int init_urma_workspace(
     CommHandle h, uint64_t allocation_id, const uint32_t *rank_ids, uint32_t rank_count, uint32_t domain_rank,
     DomainAllocation &alloc
@@ -1012,10 +1158,13 @@ static int init_urma_workspace(
         return COMM_DOMAIN_URMA_INIT_FAILED;
     }
     alloc.urma_workspace = workspace;
-    if (workspace.addr != alloc.urma_workspace_addr || workspace.bytes == 0 || workspace.bytes > workspace_size) {
+    if (workspace.addr != alloc.urma_workspace_addr || workspace.bytes < sizeof(pto::comm::urma::UrmaInfo) ||
+        workspace.bytes > workspace_size ||
+        reinterpret_cast<uintptr_t>(workspace.addr) % pto::comm::urma::kCacheLineSize != 0) {
         LOG_ERROR("[comm rank %d] URMA manager returned an invalid workspace descriptor", h->rank);
         return COMM_DOMAIN_URMA_WORKSPACE_INVALID;
     }
+    if constexpr (hbg_urma) return init_urma_row_owners(alloc, rank_count);
     return 0;
 } catch (const std::exception &e) {
     LOG_ERROR("[comm] URMA workspace initialization threw: %s", e.what());
@@ -1025,43 +1174,16 @@ static int init_urma_workspace(
     return COMM_DOMAIN_URMA_INIT_FAILED;
 }
 
-template <typename T>
-static bool read_urma_device(uint64_t address, T &value) {
-    return address != 0 &&
-           aclrtMemcpy(
-               &value, sizeof(value), reinterpret_cast<const void *>(address), sizeof(value), ACL_MEMCPY_DEVICE_TO_HOST
-           ) == ACL_SUCCESS;
-}
-
-static bool urma_domain_drained(const DomainAllocation &alloc) {
-    if (alloc.urma_workspace.impl == nullptr || alloc.urma_workspace.bytes == 0) return true;
-    using namespace pto::comm::urma;
-    UrmaInfo info{};
-    if (!read_urma_device(reinterpret_cast<uint64_t>(alloc.urma_workspace.addr), info) ||
-        info.layout != UrmaLayout::PER_PEER || info.rankCount != static_cast<uint32_t>(alloc.nranks) ||
-        info.rowsPerPeer == 0 || static_cast<uint64_t>(info.rankCount) * info.rowsPerPeer != info.jettyCount ||
-        info.sqPtr == 0 || info.scqPtr == 0)
+static bool domain_drained(DomainAllocation &alloc) {
+    if (alloc.cleanup_failed || alloc.active_urma_leases.load(std::memory_order_acquire) != 0 ||
+        alloc.urma_run_active.load(std::memory_order_acquire))
         return false;
-    for (uint32_t row = 0; row < info.jettyCount; ++row) {
-        if (row / info.rowsPerPeer == static_cast<uint32_t>(alloc.rank)) continue;
-        UrmaWQCtx sq{};
-        UrmaCqCtx cq{};
-        uint32_t submitted_bb = 0, completed_bb = 0, completed_cqe = 0;
-        if (!read_urma_device(info.sqPtr + sizeof(sq) * row, sq) ||
-            !read_urma_device(info.scqPtr + sizeof(cq) * row, cq) || !read_urma_device(sq.headAddr, submitted_bb) ||
-            !read_urma_device(sq.tailAddr, completed_bb) || !read_urma_device(cq.tailAddr, completed_cqe) ||
-            submitted_bb != completed_bb || sq.submittedWqeCount != completed_cqe)
-            return false;
-    }
-    return true;
-}
-
-static bool domain_drained(const DomainAllocation &alloc) {
-    if (alloc.cleanup_failed) return false;
     if (!alloc.initialized) return true;  // Failed initialization never publishes device users.
     for (const auto &[id, registration] : alloc.registrations)
         if (!registration->prepared_allocations.empty() || !registration->owner->drained()) return false;
-    return alloc.active_ccu_run == 0 && (!alloc.ccu || alloc.ccu->owner->drained()) && urma_domain_drained(alloc);
+    return alloc.active_ccu_run == 0 && (!alloc.ccu || alloc.ccu->owner->drained()) &&
+           (alloc.urma_workspace.impl == nullptr || alloc.urma_workspace.bytes == 0 ||
+            urma_backend::stopped_queues_empty(UrmaDomainReader{}, urma_run_binding(alloc)));
 }
 
 // Callers establish local/peer quiescence before closing a published domain.
@@ -1088,6 +1210,11 @@ static bool close_domain_resources(DomainAllocation &alloc) {
     if (alloc.urma_workspace_addr != nullptr) {
         if (aclrtFree(alloc.urma_workspace_addr) != ACL_SUCCESS) return false;
         alloc.urma_workspace_addr = nullptr;
+    }
+    if (alloc.urma_row_owner_storage != nullptr) {
+        if (aclrtFree(alloc.urma_row_owner_storage) != ACL_SUCCESS) return false;
+        alloc.urma_row_owner_storage = nullptr;
+        alloc.urma_row_owner = 0;
     }
     pto::comm::DestroyWorkspace(&alloc.rdma_workspace);
     if (alloc.rdma_workspace_addr != nullptr) {
@@ -2272,6 +2399,8 @@ static int allocate_domain_windows(
     uint64_t *local_window_base_out, size_t *actual_window_size_out, const CommWorkspaceConfig *workspace_config
 ) try {
     if (!h || !rank_ids || !device_ctx_out || !local_window_base_out || !actual_window_size_out) return -1;
+    std::lock_guard collective_lock(h->domain_collectives_mutex);
+    if (h->destroy_requested) return COMM_DOMAIN_ADMISSION_STOPPED;
     if (host_shm_name != nullptr) {
         if (!comm_domain_onboard::valid_host_shm_name(host_shm_name)) return -1;
         if ((workspace_mask & ~comm_workspace_bit(CommWorkspaceKind::URMA)) != 0)
@@ -2314,7 +2443,7 @@ static int allocate_domain_windows(
     const uint32_t jetties = config.urma_jetties_per_aiv;
     const uint32_t depth = config.urma_sq_depth;
     if (jetties == 0 || jetties > pto::comm::urma::kUrmaMaxJettiesPerCore ||
-        (depth != 0 && ((depth & (depth - 1)) != 0 || depth >= (1u << 31))) ||
+        (depth != 0 && ((depth & (depth - 1)) != 0 || depth > simpler::comm::async::urma::kCqeEntryIdxMask + 1u)) ||
         (!urma_requested && (jetties != 1 || depth != 0))) {
         return COMM_DOMAIN_URMA_CONFIG_INVALID;
     }
@@ -2360,10 +2489,13 @@ static int allocate_domain_windows(
             return COMM_DOMAIN_URMA_CONFIG_INVALID;
         }
     }
-    h->last_allocation_id = allocation_id;
-    h->domain_admission_stopped = true;
-    auto entry = h->domain_allocations.emplace(allocation_id, std::make_unique<DomainAllocation>()).first;
-    auto &alloc = entry->second;
+    auto alloc = std::make_shared<DomainAllocation>();
+    {
+        std::lock_guard domain_lock(h->urma_domains_mutex);
+        h->last_allocation_id = allocation_id;
+        h->domain_admission_stopped = true;
+        h->domain_allocations.emplace(allocation_id, alloc);
+    }
     alloc->workspace_config = config;
     alloc->urma_aiv_count = aiv_count;
     alloc->rank = static_cast<int>(domain_rank);
@@ -2391,11 +2523,16 @@ static int allocate_domain_windows(
         LOG_ERROR("[comm rank %d] alloc_domain: initialization failed with code %d; local abort required", h->rank, rc);
         return COMM_INITIALIZATION_ABORT_REQUIRED;
     }
-    alloc->initialized = true;
+    {
+        std::lock_guard domain_lock(h->urma_domains_mutex);
+        if (h->cleanup_failed) return COMM_RECLAMATION_UNCONFIRMED;
+        alloc->initialized = true;
+        if (alloc->urma_row_owner != 0) alloc->published_urma_context = reinterpret_cast<uint64_t>(alloc->device_ctx);
+        h->domain_admission_stopped = false;
+    }
     *device_ctx_out = reinterpret_cast<uint64_t>(alloc->device_ctx);
     *local_window_base_out = reinterpret_cast<uint64_t>(alloc->local_buf);
     *actual_window_size_out = alloc->mapping_size;
-    h->domain_admission_stopped = false;
     return 0;
 } catch (const std::exception &e) {
     LOG_ERROR("[comm] alloc_domain: exception: %s", e.what());
@@ -2471,6 +2608,7 @@ extern "C" int comm_register_ccu_callable(
             h->ccu_admission_closed || (workspace_mask & comm_workspace_bit(CommWorkspaceKind::CCU)) == 0 ||
             rank_count != static_cast<size_t>(h->nranks))
             return -1;
+        if (h->destroy_requested) return COMM_DOMAIN_ADMISSION_STOPPED;
         const std::vector<uint32_t> ranks(rank_ids, rank_ids + rank_count);
         std::unordered_set<uint32_t> unique;
         for (size_t index = 0; index < ranks.size(); ++index)
@@ -2546,6 +2684,7 @@ extern "C" int comm_register_domain_ccu(
         if (domain == h->domain_allocations.end() || !domain->second->initialized || !domain->second->ccu_channels)
             return -1;
         if (domain->second->cleanup_failed) return COMM_RECLAMATION_UNCONFIRMED;
+        if (h->destroy_requested || domain->second->release_requested) return COMM_DOMAIN_ADMISSION_STOPPED;
         auto &allocation = *domain->second;
         const auto modules = unpack_ccu_modules(module_package, module_package_size);
         simpler::ccu::ExpectedBuildIdentity identity{};
@@ -2616,7 +2755,7 @@ extern "C" int comm_release_ccu_registration(CommHandle h, uint64_t id) try {
     }
     if (!registration.prepared_allocations.empty()) return -1;
     if (registration.owner && !registration.owner->close()) {
-        h->cleanup_failed = true;
+        comm_notify_cleanup_failed(h);
         return COMM_RECLAMATION_UNCONFIRMED;
     }
     const auto domain = h->domain_allocations.find(registration.allocation_id);
@@ -2624,6 +2763,7 @@ extern "C" int comm_release_ccu_registration(CommHandle h, uint64_t id) try {
     h->ccu_registrations.erase(found);
     return 0;
 } catch (...) {
+    comm_notify_cleanup_failed(h);
     return COMM_RECLAMATION_UNCONFIRMED;
 }
 
@@ -2676,16 +2816,19 @@ extern "C" int comm_prepare_ccu_run_set(
         if (!h || h->cleanup_failed || h->ccu_admission_closed || !ids || !count || !generation || !set_id ||
             !workspace)
             return -1;
+        if (h->destroy_requested) return COMM_DOMAIN_ADMISSION_STOPPED;
         std::set<uint64_t> unique(ids, ids + count);
         std::set<std::pair<uint64_t, uint32_t>> locations;
         for (auto id : unique) {
             auto found = h->ccu_registrations.find(id);
             if (found == h->ccu_registrations.end()) return -1;
             auto &registration = *found->second;
+            auto alloc_it = h->domain_allocations.find(registration.allocation_id);
             if (!registration.owner || registration.owner->closed() || registration.ccu_id == UINT32_MAX ||
-                !h->domain_allocations.count(registration.allocation_id) ||
+                alloc_it == h->domain_allocations.end() ||
                 !locations.emplace(registration.allocation_id, registration.ccu_id).second)
                 return -1;
+            if (alloc_it->second->release_requested) return COMM_DOMAIN_ADMISSION_STOPPED;
         }
         const auto id = h->next_ccu_run_set++;
         auto &run = h->ccu_run_sets[id];
@@ -2842,6 +2985,7 @@ extern "C" int comm_prepare_ccu_run(
     CommHandle h, uint64_t registration_id, uint64_t generation, uint64_t allocation_id, uint64_t *workspace
 ) try {
     if (!h || h->cleanup_failed || h->ccu_admission_closed) return -1;
+    if (h->destroy_requested) return COMM_DOMAIN_ADMISSION_STOPPED;
     auto registered = h->ccu_registrations.find(registration_id);
     if (workspace == nullptr || registered == h->ccu_registrations.end()) return -1;
     auto &registration = *registered->second;
@@ -2849,6 +2993,7 @@ extern "C" int comm_prepare_ccu_run(
     if (allocation == h->domain_allocations.end() || !allocation->second->initialized ||
         allocation->second->ccu_workspace_addr == nullptr)
         return -1;
+    if (allocation->second->release_requested) return COMM_DOMAIN_ADMISSION_STOPPED;
     for (const auto rank : allocation->second->rank_ids)
         if (std::find(registration.rank_ids.begin(), registration.rank_ids.end(), rank) == registration.rank_ids.end())
             return -1;
@@ -2945,10 +3090,23 @@ comm_control_ccu_run(CommHandle h, uint64_t registration_id, uint32_t operation,
     return COMM_RECLAMATION_UNCONFIRMED;
 }
 
+static file_marker_handshake::TeardownVoteOutcome
+run_teardown_vote(CommHandle h, int rank, int rank_count, const std::string &tag, uint64_t attempt, bool local_ready) {
+    file_marker_handshake::WaitOptions options;
+    options.abort_path = host_cleanup_failure_path(h);
+    options.poll_interval = std::chrono::milliseconds(10);
+    if (h->teardown_vote_timeout_for_test) options.timeout = *h->teardown_vote_timeout_for_test;
+    return file_marker_handshake::coordinate_teardown_vote(
+        h->rootinfo_path, rank, rank_count, h->run_token, tag, attempt, local_ready, options
+    );
+}
+
 static int release_domain_windows(
     CommHandle h, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank, bool collective
 ) try {
     if (!h) return -1;
+    std::lock_guard collective_lock(h->domain_collectives_mutex);
+    std::unique_lock domain_lock(h->urma_domains_mutex);
     auto it = h->domain_allocations.find(allocation_id);
     if (it == h->domain_allocations.end()) {
         LOG_ERROR(
@@ -2970,21 +3128,42 @@ static int release_domain_windows(
         publish_host_cleanup_failure(h);
         return COMM_RECLAMATION_UNCONFIRMED;
     }
-    if (!h->ccu_abort_pending_registrations.empty()) return COMM_RECLAMATION_UNCONFIRMED;
+    const bool ccu_abort_pending = !h->ccu_abort_pending_registrations.empty();
+    if (!collective && ccu_abort_pending) return COMM_RECLAMATION_UNCONFIRMED;
     if (collective && !alloc->initialized) return COMM_INITIALIZATION_ABORT_REQUIRED;
-    const bool prior_admission_stopped = h->domain_admission_stopped;
-    h->domain_admission_stopped = true;
-    if (!domain_drained(*alloc) ||
-        (collective && !file_barrier(
-                           h->rootinfo_path, static_cast<int>(domain_rank), static_cast<int>(rank_count),
-                           domain_barrier_tag(allocation_id, "release"), h->run_token, 120, host_cleanup_failure_path(h)
-                       )) ||
-        !close_domain_resources(*alloc)) {
+    alloc->release_requested = true;
+    const bool local_ready = !ccu_abort_pending && alloc->active_urma_leases.load(std::memory_order_acquire) == 0;
+    const auto attempt = collective ? alloc->release_vote_attempt++ : 0;
+    domain_lock.unlock();
+    const auto fail_reclaim = [&] {
         alloc->cleanup_failed = true;
+        h->domain_admission_stopped = true;
         h->cleanup_failed = true;
         publish_host_cleanup_failure(h);
         LOG_ERROR("[comm rank %d] release_domain: reclamation unconfirmed; retaining owner", h->rank);
         return COMM_RECLAMATION_UNCONFIRMED;
+    };
+    if (local_ready && !domain_drained(*alloc)) return fail_reclaim();
+    if (collective) {
+        const auto vote = run_teardown_vote(
+            h, static_cast<int>(domain_rank), static_cast<int>(rank_count),
+            domain_barrier_tag(allocation_id, "release_vote_"), attempt, local_ready
+        );
+        if (vote == file_marker_handshake::TeardownVoteOutcome::DEFERRED) {
+            return ccu_abort_pending ? static_cast<int>(COMM_RECLAMATION_UNCONFIRMED) :
+                                       static_cast<int>(COMM_DOMAIN_ADMISSION_STOPPED);
+        }
+        if (vote != file_marker_handshake::TeardownVoteOutcome::READY) return fail_reclaim();
+    } else if (!local_ready) {
+        return COMM_DOMAIN_ADMISSION_STOPPED;
+    }
+    const bool prior_admission_stopped = h->domain_admission_stopped;
+    if ((collective && !file_barrier(
+                           h->rootinfo_path, static_cast<int>(domain_rank), static_cast<int>(rank_count),
+                           domain_barrier_tag(allocation_id, "release"), h->run_token, 120, host_cleanup_failure_path(h)
+                       )) ||
+        h->cleanup_failed || !close_domain_resources(*alloc)) {
+        return fail_reclaim();
     }
     for (auto entry = h->ccu_registrations.begin(); entry != h->ccu_registrations.end();) {
         if (entry->second->allocation_id == allocation_id && entry->second->ccu_id != UINT32_MAX)
@@ -3010,6 +3189,7 @@ static int release_domain_windows(
             marker_rc = COMM_RECLAMATION_MARKER_CLEANUP_FAILED;
         }
     }
+    domain_lock.lock();
     h->domain_allocations.erase(it);
     h->domain_admission_stopped =
         h->domain_release_failed || (prior_admission_stopped && (collective || h->last_allocation_id != allocation_id));
@@ -3034,6 +3214,57 @@ comm_release_domain_windows(CommHandle h, uint64_t allocation_id, size_t rank_co
 extern "C" int
 comm_abort_domain_windows(CommHandle h, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank) {
     return release_domain_windows(h, allocation_id, rank_count, domain_rank, false);
+}
+
+extern "C" int
+comm_defer_domain_release_vote(CommHandle h, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank) try {
+    if (!h) return -1;
+    std::lock_guard collective_lock(h->domain_collectives_mutex);
+    std::unique_lock domain_lock(h->urma_domains_mutex);
+    auto it = h->domain_allocations.find(allocation_id);
+    if (it == h->domain_allocations.end()) {
+        LOG_ERROR(
+            "[comm rank %d] defer_domain_release_vote: allocation_id=%llu not found", h->rank,
+            static_cast<unsigned long long>(allocation_id)
+        );
+        return -1;
+    }
+    auto &alloc = it->second;
+    if (static_cast<size_t>(alloc->nranks) != rank_count || static_cast<uint32_t>(alloc->rank) != domain_rank) {
+        LOG_ERROR(
+            "[comm rank %d] defer_domain_release_vote: caller (rank_count=%zu, domain_rank=%u) "
+            "disagrees with alloc-time (nranks=%d, rank=%d)",
+            h->rank, rank_count, domain_rank, alloc->nranks, alloc->rank
+        );
+        return -1;
+    }
+    if (h->cleanup_failed) {
+        publish_host_cleanup_failure(h);
+        return COMM_RECLAMATION_UNCONFIRMED;
+    }
+    if (!alloc->initialized) return COMM_INITIALIZATION_ABORT_REQUIRED;
+    alloc->release_requested = true;
+    const auto attempt = alloc->release_vote_attempt++;
+    domain_lock.unlock();
+    const auto vote = run_teardown_vote(
+        h, static_cast<int>(domain_rank), static_cast<int>(rank_count),
+        domain_barrier_tag(allocation_id, "release_vote_"), attempt, false
+    );
+    if (vote == file_marker_handshake::TeardownVoteOutcome::DEFERRED) return COMM_DOMAIN_ADMISSION_STOPPED;
+    alloc->cleanup_failed = true;
+    h->cleanup_failed = true;
+    publish_host_cleanup_failure(h);
+    return COMM_RECLAMATION_UNCONFIRMED;
+} catch (const std::exception &e) {
+    LOG_ERROR("[comm] defer_domain_release_vote: exception: %s", e.what());
+    if (h) h->cleanup_failed = true;
+    publish_host_cleanup_failure(h);
+    return COMM_RECLAMATION_UNCONFIRMED;
+} catch (...) {
+    LOG_ERROR("[comm] defer_domain_release_vote: unknown exception");
+    if (h) h->cleanup_failed = true;
+    publish_host_cleanup_failure(h);
+    return COMM_RECLAMATION_UNCONFIRMED;
 }
 
 extern "C" int
@@ -3066,34 +3297,60 @@ extern "C" void comm_notify_cleanup_failed(CommHandle h) {
 
 extern "C" int comm_destroy(CommHandle h) try {
     if (!h) return -1;
+    std::unique_lock collective_lock(h->domain_collectives_mutex);
+    std::unique_lock domain_lock(h->urma_domains_mutex);
+    bool local_ready = true;
+    for (const auto &entry : h->domain_allocations) {
+        if (entry.second->active_urma_leases.load(std::memory_order_acquire) != 0) {
+            local_ready = false;
+            break;
+        }
+    }
 
     if (h->cleanup_failed) {
         publish_host_cleanup_failure(h);
         return COMM_RECLAMATION_UNCONFIRMED;
     }
-    if (!h->ccu_abort_pending_registrations.empty()) return COMM_RECLAMATION_UNCONFIRMED;
-    h->cleanup_failed = true;
     const auto unconfirmed = [h] {
+        h->cleanup_failed = true;
         publish_host_cleanup_failure(h);
         return COMM_RECLAMATION_UNCONFIRMED;
     };
+    const bool ccu_abort_pending = !h->ccu_abort_pending_registrations.empty();
+    if (ccu_abort_pending) local_ready = false;
+    h->destroy_requested = true;
+    const auto attempt = h->destroy_vote_attempt++;
+    domain_lock.unlock();
     file_marker_handshake::WaitOptions options;
     options.abort_path = host_cleanup_failure_path(h);
-    // Every participant checks its queues before announcing quiescence to peers.
-    for (const auto &entry : h->domain_allocations) {
-        if (!domain_drained(*entry.second)) return unconfirmed();
+    // Every locally ready participant checks its queues before voting quiescence to peers.
+    if (local_ready) {
+        for (const auto &entry : h->domain_allocations) {
+            if (!domain_drained(*entry.second)) return unconfirmed();
+        }
+        for (const auto &[id, registration] : h->ccu_registrations) {
+            if (registration->owner && !registration->owner->closed() && !registration->owner->drained()) {
+                return unconfirmed();
+            }
+        }
     }
-    for (const auto &[id, registration] : h->ccu_registrations)
-        if (registration->owner && !registration->owner->closed() && !registration->owner->drained())
-            return unconfirmed();
+    {
+        const auto vote = run_teardown_vote(h, h->rank, h->nranks, "destroy_vote_", attempt, local_ready);
+        if (vote == file_marker_handshake::TeardownVoteOutcome::DEFERRED) {
+            return ccu_abort_pending ? static_cast<int>(COMM_RECLAMATION_UNCONFIRMED) :
+                                       static_cast<int>(COMM_DOMAIN_ADMISSION_STOPPED);
+        }
+        if (vote != file_marker_handshake::TeardownVoteOutcome::READY) return unconfirmed();
+    }
     const auto destroy_handshake =
         file_marker_handshake::destroy_barrier(h->rootinfo_path, h->rank, h->nranks, h->run_token, options);
-    if (!destroy_handshake.ok()) return unconfirmed();
+    if (!destroy_handshake.ok() || h->cleanup_failed) return unconfirmed();
 
     // Allocation IDs impose the same child-communicator close order on all ranks.
     while (!h->domain_allocations.empty()) {
         auto entry = std::prev(h->domain_allocations.end());
         if (!close_domain_resources(*entry->second)) return unconfirmed();
+        std::lock_guard lock(h->urma_domains_mutex);
         h->domain_allocations.erase(entry);
     }
     for (auto &[id, registration] : h->ccu_registrations)
@@ -3145,6 +3402,13 @@ extern "C" int comm_destroy(CommHandle h) try {
         }
     }
 
+    // Serialize the final detachment with a prepare that may still have loaded this handle.
+    if (auto run_context = h->run_context.lock()) {
+        std::lock_guard context_lock(run_context->mutex);
+        if (run_context->handle.load(std::memory_order_relaxed) == h)
+            run_context->handle.store(nullptr, std::memory_order_release);
+    }
+    collective_lock.unlock();
     delete h;
     return rc;
 } catch (const std::exception &e) {
@@ -3154,6 +3418,34 @@ extern "C" int comm_destroy(CommHandle h) try {
     return COMM_RECLAMATION_UNCONFIRMED;
 } catch (...) {
     LOG_ERROR("[comm] comm_destroy: unknown exception");
+    if (h) h->cleanup_failed = true;
+    publish_host_cleanup_failure(h);
+    return COMM_RECLAMATION_UNCONFIRMED;
+}
+
+extern "C" int comm_defer_destroy_vote(CommHandle h) try {
+    if (!h) return -1;
+    std::lock_guard collective_lock(h->domain_collectives_mutex);
+    std::unique_lock domain_lock(h->urma_domains_mutex);
+    if (h->cleanup_failed) {
+        publish_host_cleanup_failure(h);
+        return COMM_RECLAMATION_UNCONFIRMED;
+    }
+    h->destroy_requested = true;
+    const auto attempt = h->destroy_vote_attempt++;
+    domain_lock.unlock();
+    const auto vote = run_teardown_vote(h, h->rank, h->nranks, "destroy_vote_", attempt, false);
+    if (vote == file_marker_handshake::TeardownVoteOutcome::DEFERRED) return COMM_DOMAIN_ADMISSION_STOPPED;
+    h->cleanup_failed = true;
+    publish_host_cleanup_failure(h);
+    return COMM_RECLAMATION_UNCONFIRMED;
+} catch (const std::exception &e) {
+    LOG_ERROR("[comm] comm_defer_destroy_vote: exception: %s", e.what());
+    if (h) h->cleanup_failed = true;
+    publish_host_cleanup_failure(h);
+    return COMM_RECLAMATION_UNCONFIRMED;
+} catch (...) {
+    LOG_ERROR("[comm] comm_defer_destroy_vote: unknown exception");
     if (h) h->cleanup_failed = true;
     publish_host_cleanup_failure(h);
     return COMM_RECLAMATION_UNCONFIRMED;

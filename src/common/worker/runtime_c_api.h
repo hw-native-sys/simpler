@@ -598,14 +598,20 @@ int device_domain_owner_registered_ctx(DeviceContextHandle ctx, uint64_t session
 /** Reserve all enrolled session owners atomically before an implicit backend close. */
 int device_begin_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session);
 
-/** Confirm the backend close, or quarantine all its enrolled owners. */
-int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int confirmed);
+enum {
+    SIMPLER_DOMAIN_RELEASE_UNCONFIRMED = 0,
+    SIMPLER_DOMAIN_RELEASE_CONFIRMED = 1,
+    SIMPLER_DOMAIN_RELEASE_DEFERRED = 2,  // Backend proved it did not start release. Keep revoked views for retry.
+};
+
+/** Settle a reserved backend close using a SIMPLER_DOMAIN_RELEASE_* result. */
+int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int outcome);
 
 /** Revoke new loans and reserve one platform release; refuses while any consumer remains. */
 int device_begin_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation);
 
-/** Confirm a successful release, or quarantine an ambiguous result without authorizing a retry. */
-int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int confirmed);
+/** Settle a reserved allocation release using a SIMPLER_DOMAIN_RELEASE_* result. */
+int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int outcome);
 
 /**
  * Drop `borrow_id`'s reference, or keep it for the process's remaining life.
@@ -1043,7 +1049,12 @@ int simpler_register_callable_v2(
  * platform release-stores the acceptance value only after the real
  * kernel-launch marker; the sink is not retained after this blocking call.
  *
- * @return 0 on success, negative on error (no prep state, NULL ctx/config, etc.).
+ * On A5 HBG, AICPU settles URMA queues before its stream completes.
+ * An unverified drain keeps the Run and its borrowed buffers live.
+ *
+ * @return 0 on success or an error code. On SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE,
+ * keep the context, runtime storage, and borrowed buffers alive while retrying
+ * simpler_finalize_run().
  */
 int simpler_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
@@ -1277,6 +1288,8 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime);
  * ActiveExecution alone does not. The original launch error remains observable.
  * Onboard binding-cleanup failure keeps the carrier live for a finalize retry;
  * returned copyback is not repeated and the carrier cannot be launched again.
+ * An unverified A5 HBG URMA drain retains the queue claim, domain and borrowed
+ * buffers for device recovery and preserves any earlier execution error.
  */
 int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 

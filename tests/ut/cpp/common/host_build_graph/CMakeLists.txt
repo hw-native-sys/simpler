@@ -278,6 +278,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         -Wl,--wrap=pthread_cond_timedwait -Wl,--wrap=pthread_mutex_lock)
 endif()
 
+hbg_case(test_hbg_urma_shutdown.cpp ARCHS a5 ORCH
+    INCLUDES ${SIMPLER_SRC}/a5/runtime/host_build_graph)
+
 # Everything else here is a case of this runtime with nothing beyond the
 # directory's own contract, built for both arches. Declaring one above takes it
 # out of this sweep, so the exceptions are the declarations themselves.

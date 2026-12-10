@@ -4537,10 +4537,10 @@ static_assert(sizeof(aclmdlRICaptureStatus) == sizeof(uint32_t));
 static_assert(alignof(aclmdlRICaptureStatus) == alignof(uint32_t));
 static_assert(ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE == 1);
 
-int DeviceRunnerBase::validate_caller_stream(rtStream_t caller) {
+int DeviceRunnerBase::validate_caller_stream(rtStream_t caller, bool reject_capture) {
     if (caller == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     int rc = enter_run_thread();
-    if (rc != 0 || execution_mode_latch().is_kernel()) return rc;
+    if (rc != 0 || (execution_mode_latch().is_kernel() && !reject_capture)) return rc;
     aclmdlRICaptureStatus status = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
     aclmdlRI model = nullptr;
     rc = aclmdlRICaptureGetInfo(caller, &status, &model);
