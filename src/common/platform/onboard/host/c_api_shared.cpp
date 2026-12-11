@@ -1243,6 +1243,9 @@ static int record_callable_on_runner(
     DeviceRunnerBase *runner, int32_t callable_id, const void *callable, bool *needs_aicpu_register
 ) {
     *needs_aicpu_register = false;
+    const auto *chip_callable = static_cast<const ChipCallable *>(callable);
+    const bool disable_pgo = chip_callable->calendar_pgo_disabled();
+    if (disable_pgo && !simpler_callable_calendar_pgo_opt_out_supported()) return PTO_RUNTIME_ERR_UNSUPPORTED;
     CallableArtifacts artifacts;
     auto chip_buffer_guard = RAIIScopeGuard([runner, &artifacts]() {
         if (artifacts.chip_buffer_hash != 0) {
@@ -1250,7 +1253,7 @@ static int record_callable_on_runner(
         }
     });
     const HostApi host_api(runner, 0, 0, 0, &g_host_api_ops);
-    int rc = register_callable_impl(reinterpret_cast<const ChipCallable *>(callable), &host_api, &artifacts);
+    int rc = register_callable_impl(chip_callable, &host_api, &artifacts);
     if (rc != 0) return rc;
 
     auto host_dlopen_guard = RAIIScopeGuard([&artifacts]() {
@@ -1264,7 +1267,7 @@ static int record_callable_on_runner(
     if (artifacts.host_dlopen_handle != nullptr) {
         rc = runner->record_host_orch_callable(
             callable_id, artifacts.chip_buffer_hash, artifacts.aicore_image_hash, artifacts.host_dlopen_handle,
-            artifacts.host_orch_func_ptr, std::move(artifacts.signature)
+            artifacts.host_orch_func_ptr, std::move(artifacts.signature), disable_pgo
         );
         if (rc != 0) return rc;
         host_dlopen_guard.dismiss();
@@ -3734,6 +3737,10 @@ int simpler_abort_run_plan_ctx(DeviceContextHandle ctx, uint32_t pipeline_slot, 
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+}
+
+int simpler_callable_calendar_pgo_opt_out_supported(void) {
+    return runtime_calendar_pgo_supported_impl != nullptr && runtime_calendar_pgo_supported_impl() != 0;
 }
 
 int simpler_disable_calendar_pgo_ctx(DeviceContextHandle ctx) {

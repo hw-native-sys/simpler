@@ -682,6 +682,8 @@ public:
     std::pair<uint64_t, uint64_t> get_fixed_memory_window(int32_t core_id) const;
 
 private:
+    void require_callable_calendar_pgo_support(const ChipCallable &callable) const;
+
     struct DeviceGroup {
         std::string directory;
         std::vector<int32_t> device_ids;

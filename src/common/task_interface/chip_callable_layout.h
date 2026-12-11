@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "callable.h"
 #include "utils/fnv1a_64.h"
@@ -38,6 +39,27 @@ struct ChipCallableLayout {
     uint64_t aicore_image_hash;  // FNV-1a 64 over func ids, alignments, and child binaries
     uint32_t max_code_align;     // strictest binary_align() across children (>= CALLABLE_CHILD_ALIGN)
 };
+
+inline uint64_t chip_callable_image_hash(const ChipCallable *callable, size_t total_size) {
+    using simpler::common::utils::fnv1a_64;
+    using simpler::common::utils::fnv1a_64_append;
+    if (!callable->calendar_pgo_disabled()) return fnv1a_64(callable, total_size);
+
+    // The per-registration PGO policy lives on the host. Hash the same
+    // bytes that the device receives, with only that policy bit cleared.
+    constexpr size_t flags_offset = offsetof(ChipCallable, wire_version_and_flags_);
+    const uint32_t device_flags = callable->wire_version_and_flags_ & ~CHIP_CALLABLE_DISABLE_CALENDAR_PGO;
+    constexpr size_t tail_offset = flags_offset + sizeof(device_flags);
+    const auto *bytes = reinterpret_cast<const uint8_t *>(callable);
+    uint64_t hash = fnv1a_64(bytes, flags_offset);
+    hash = fnv1a_64_append(hash, &device_flags, sizeof(device_flags));
+    return fnv1a_64_append(hash, bytes + tail_offset, total_size - tail_offset);
+}
+
+inline void copy_chip_callable_image(const ChipCallable *callable, size_t total_size, uint8_t *scratch) {
+    std::memcpy(scratch, callable, total_size);
+    reinterpret_cast<ChipCallable *>(scratch)->wire_version_and_flags_ &= ~CHIP_CALLABLE_DISABLE_CALENDAR_PGO;
+}
 
 /**
  * Compute byte-size and content hash for a ChipCallable buffer.
@@ -76,7 +98,7 @@ inline ChipCallableLayout compute_chip_callable_layout(const ChipCallable *calla
         if (ccu_end > storage_used) storage_used = ccu_end;
     }
     const size_t total_size = kHeaderSize + storage_used;
-    const uint64_t hash = simpler::common::utils::fnv1a_64(callable, total_size);
+    const uint64_t hash = chip_callable_image_hash(callable, total_size);
     return ChipCallableLayout{kHeaderSize, total_size, hash, aicore_image_hash, max_code_align};
 }
 

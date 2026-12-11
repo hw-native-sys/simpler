@@ -9,15 +9,15 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "orchestration_api.h"
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 3}; }
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 4}; }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const auto device = uint32_t(rt_wse_device_id());
-    const bool grouped = (device % 2) == 0;
+    const bool grouped = args.scalar<uint32_t>(0) != 0;
     WseLaunchSpec launch;
     launch.placement = {{2, {0}}};
     if (grouped) {
-        const uint32_t pe = device == args.scalar<uint32_t>(0) ? 1 : 0;
-        if (pe && args.scalar<uint32_t>(1)) {
+        const uint32_t pe = args.scalar<uint32_t>(1);
+        if (pe && args.scalar<uint32_t>(2)) {
             rt_define_wse_group(0, {{device, 2, pe}, {device, 2, pe}});
         } else {
             rt_define_wse_group(0, {{device, 2, pe}});

@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from multiprocessing.shared_memory import SharedMemory
 from types import SimpleNamespace
 from typing import Any, Optional, cast
@@ -113,6 +114,7 @@ from ._harness import (
     ObservedCondition,
     chip_callable,
     fake_chip_l3,
+    install_fake_chip,
     requires_sim_binaries,
 )
 
@@ -3219,14 +3221,73 @@ class TestLifecycle:
             assert _slot_for(hw, handle) >= 0
 
     @requires_sim_binaries
-    def test_prepare_chip_callable_surfaces_chip_child_register_failure(self, monkeypatch):
-        # The broadcast reaches the chip child rather than terminating in the
-        # parent: a native register that raises on the child comes back to the
-        # caller as REGISTER_PARTIAL_FAILURE, and the handle is rolled back.
+    def test_prepare_chip_callable_surfaces_chip_child_register_failure_on_retry(self, monkeypatch):
         with fake_chip_l3(monkeypatch, register_error="injected chip register failure") as hw:
-            with pytest.raises(RuntimeError, match="REGISTER_PARTIAL_FAILURE"):
-                hw.register(chip_callable())
-            assert hw._callable_registry == {}
+            target = chip_callable()
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="REGISTER_PARTIAL_FAILURE") as exc:
+                    hw.register(target)
+                assert "injected chip register failure" in str(exc.value)
+                assert hw._callable_registry == {}
+
+    def test_l2_concurrent_callable_opt_out_propagates_native_failure(self, monkeypatch, tmp_path):
+        from simpler_setup.runtime_builder import RuntimeBinaries, RuntimeBuilder  # noqa: PLC0415
+
+        install_fake_chip(monkeypatch)
+        binaries = RuntimeBinaries(host_path=tmp_path / "host.so", aicpu_path=None, aicore_path=tmp_path / "core.so")
+        monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda _builder, _runtime: binaries)
+        worker = Worker(level=2, platform="a5sim", runtime="host_build_graph", device_id=0)
+        native_entered = threading.Event()
+        release_native = threading.Event()
+        second_progress = threading.Event()
+        target = chip_callable()
+        try:
+            worker.init()
+            chip = worker._chip_worker
+            assert chip is not None
+            native_register = chip.register_callable
+            transaction_lock = worker._callable_transaction_lock
+
+            def register_native(cid, registered_target):
+                if registered_target is target:
+                    return native_register(cid, registered_target)
+                native_entered.set()
+                assert release_native.wait(10)
+                raise RuntimeError("runtime does not support callable-level Calendar PGO opt-out")
+
+            def observe_transaction_lock(digest):
+                lock = transaction_lock(digest)
+                if native_entered.is_set():
+                    second_progress.set()
+                return lock
+
+            def register_again():
+                try:
+                    return worker.register(target, disable_pgo=True)
+                finally:
+                    second_progress.set()
+
+            monkeypatch.setattr(chip, "register_callable", register_native)
+            monkeypatch.setattr(worker, "_callable_transaction_lock", observe_transaction_lock)
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                try:
+                    first = executor.submit(worker.register, target, disable_pgo=True)
+                    assert native_entered.wait(5)
+                    second = executor.submit(register_again)
+                    assert second_progress.wait(5)
+                finally:
+                    release_native.set()
+                for attempt in (first, second):
+                    with pytest.raises(RuntimeError, match="callable-level Calendar PGO opt-out"):
+                        attempt.result(timeout=5)
+
+            assert not worker._identity_registry
+            assert not worker._callable_registry
+            assert not worker._live_handles
+            handle = worker.register(target)
+            worker.unregister(handle)
+        finally:
+            worker.close()
 
     def test_prepare_chip_callable_at_cid_overflow_raises(self):
         # cid budget is enforced under the new dynamic-prepare path.

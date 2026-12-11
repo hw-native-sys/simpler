@@ -710,6 +710,8 @@ int simpler_init(
 static int
 register_callable_locked(DeviceContextHandle ctx, int32_t callable_id, const void *callable, const char *entry) {
     if (ctx == NULL || callable == NULL) return PTO_RUNTIME_ERR_INTERNAL;
+    const auto *chip_callable = static_cast<const ChipCallable *>(callable);
+    if (chip_callable->calendar_pgo_disabled()) return PTO_RUNTIME_ERR_UNSUPPORTED;
     WseHostRunner *runner = static_cast<WseHostRunner *>(ctx);
     if (runner->native_run_active()) {
         LOG_ERROR("%s: native run must be finalized before mutating the callable registry", entry);
@@ -728,7 +730,7 @@ register_callable_locked(DeviceContextHandle ctx, int32_t callable_id, const voi
             }
         });
         const HostApi host_api(runner, 0, 0, 0, &g_host_api_ops);
-        int rc = register_callable_impl(reinterpret_cast<const ChipCallable *>(callable), &host_api, &artifacts);
+        int rc = register_callable_impl(chip_callable, &host_api, &artifacts);
         if (rc != 0) {
             return rc;
         }

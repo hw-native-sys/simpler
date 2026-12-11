@@ -1162,12 +1162,25 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     execution_environment_.reset();
 }
 
+void ChipWorker::require_callable_calendar_pgo_support(const ChipCallable &callable) const {
+    if (!callable.calendar_pgo_disabled()) return;
+    const auto supported = runtime_module_->optional<decltype(&simpler_callable_calendar_pgo_opt_out_supported)>(
+        "simpler_callable_calendar_pgo_opt_out_supported"
+    );
+    if (supported == nullptr || supported() == 0)
+        throw std::runtime_error(
+            "runtime does not support callable-level Calendar PGO opt-out. "
+            "Rebuild the runtime binaries with pip install --no-build-isolation -e ."
+        );
+}
+
 int32_t ChipWorker::register_callable(const void *callable, size_t callable_size) {
     if (!initialized_) throw std::runtime_error("ChipWorker not initialized; call init() first");
     validate_execution_context();
     if (register_callable_v2_fn_ == nullptr)
         throw std::runtime_error("runtime does not support versioned callable registration");
     CcuCallableArtifacts artifacts = CcuCallableArtifacts::capture(callable, callable_size);
+    require_callable_calendar_pgo_support(*static_cast<const ChipCallable *>(callable));
     auto registration = [&] {
         int32_t id = -1;
         const int rc = register_callable_v2_fn_(device_ctx_, callable, callable_size, &id);
@@ -1193,7 +1206,9 @@ void ChipWorker::register_callable(int32_t callable_id, const void *callable) {
             ": callable ID is already registered in the host artifact table"
         );
     }
-    CcuCallableArtifacts artifacts = CcuCallableArtifacts::capture(*static_cast<const ChipCallable *>(callable));
+    const auto &chip_callable = *static_cast<const ChipCallable *>(callable);
+    require_callable_calendar_pgo_support(chip_callable);
+    CcuCallableArtifacts artifacts = CcuCallableArtifacts::capture(chip_callable);
     auto registration = [&] {
         const int rc = register_callable_fn_(device_ctx_, callable_id, callable);
         if (rc != 0) throw std::runtime_error("register_callable failed with code " + std::to_string(rc));

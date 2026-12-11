@@ -974,7 +974,7 @@ int SimDeviceRunnerBase::record_device_orch_callable(
 
 int SimDeviceRunnerBase::record_host_orch_callable(
     int32_t callable_id, uint64_t chip_buffer_hash, void *host_dlopen_handle, void *host_orch_func_ptr,
-    std::vector<ArgDirection> signature
+    std::vector<ArgDirection> signature, bool calendar_pgo_disabled
 ) {
     if (callable_id < 0 || callable_id >= MAX_REGISTERED_CALLABLE_IDS) {
         LOG_ERROR(
@@ -999,6 +999,7 @@ int SimDeviceRunnerBase::record_host_orch_callable(
     state.chip_buffer_hash = chip_buffer_hash;
     state.host_dlopen_handle = host_dlopen_handle;
     state.host_orch_func_ptr = host_orch_func_ptr;
+    state.calendar_pgo_disabled = calendar_pgo_disabled;
     state.signature = std::move(signature);
     const bool inserted = callables_.emplace(callable_id, std::move(state)).second;
     if (!inserted) {
@@ -1038,6 +1039,7 @@ std::shared_ptr<void> SimDeviceRunnerBase::acquire_callable_host_state(
     const std::lock_guard<std::mutex> lock(callable_registration_mu_);
     auto it = callables_.find(callable_id);
     if (it == callables_.end() || it->second.host_dlopen_handle == nullptr) return {};
+    if (is_calendar_cache && it->second.calendar_pgo_disabled) return {};
     auto &state = is_calendar_cache ? it->second.calendar_cache : it->second.graph_config_structures;
     if (state == nullptr) state = factory();
     return state;
@@ -1741,7 +1743,7 @@ uint64_t SimDeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *ca
             dlclose(h);
         delete[] scratch;
     });
-    std::memcpy(scratch, callable, layout.total_size);
+    copy_chip_callable_image(callable, layout.total_size, scratch);
 
     // Per-child dlopen + dlsym kernel_entry + register pto-sim hooks, then
     // patch the child's resolved_addr_ to the function pointer.
