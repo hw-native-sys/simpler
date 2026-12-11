@@ -264,9 +264,8 @@ Three layers cooperate; the split is the same across architectures:
   `CTRL` SPR bit 0, with a `pipe_barrier(PIPE_ALL)` either side of each
   toggle. That shape is the toolchain's: `metrics_prof_start` /
   `metrics_prof_stop` in `__clang_cce_aicore_functions.h` (CANN 9.0.0
-  BiSheng) set and clear the same bit 0 fenced the same way, and its `#if`
-  covers `__DAV_C220_VEC__`, `__DAV_C220_CUBE__` and `__NPU_ARCH__ == 3510`
-  — both architectures here. `set_ctrl` is a scalar-pipe write while the
+  BiSheng) set and clear the same bit 0 on A2/A3 and A5, with the same
+  fences. `set_ctrl` is a scalar-pipe write while the
   measured work runs on the other pipes, so the fences are what order the
   enable against the kernel body. Conforming to that contract is not
   evidence about what the counters hold afterwards.

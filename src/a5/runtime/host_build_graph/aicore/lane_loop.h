@@ -322,7 +322,7 @@ percounter_prepare_lane_binding(__gm__ PercounterControl *control, int block_idx
     return binding;
 }
 
-#if defined(__CCE_AICORE__) && __NPU_ARCH__ == 3510
+#if defined(__CCE_AICORE__)
 inline __aicore__ void percounter_preload_calendar_entry(uint64_t function) {
     constexpr uint64_t instruction_window = 2048;
     const auto *code = reinterpret_cast<const void *>(function & ~(instruction_window - 1));
@@ -369,7 +369,7 @@ inline __aicore__ bool percounter_prepare_kernel_call(
         );
         return false;
     }
-#if defined(__CCE_AICORE__) && __NPU_ARCH__ == 3510
+#if defined(__CCE_AICORE__)
     constexpr uint16_t synchronized = CALENDAR_EXEC_SYNC_START | CALENDAR_EXEC_BARRIER_RECEIVE;
     if (!prefetched_entry && (row_flags & synchronized) != 0) {
         // Fetch the 2 KiB instruction window containing the resolved entry
@@ -423,17 +423,7 @@ inline __aicore__ bool percounter_run_task(
         if (cfg.scalar != nullptr) ++cfg.scalar->depth;
     }
 #if defined(__CCE_AICORE__) && defined(__DAV_VEC__)
-    // Apply the A5 vector-core defaults directly before entering the callable.
-    constexpr uint64_t pmu_enable = 1ULL;
-    constexpr uint64_t fp_saturation = 1ULL << 48;
-    constexpr uint64_t default_ctrl = (1ULL << 60) | (1ULL << 3);
-    constexpr uint64_t single_copy = (1ULL << 21) | 1ULL;
-    set_atomic_none();
-    set_ctrl((get_ctrl() & (fp_saturation | pmu_enable)) | default_ctrl);
-    set_st_atomic_cfg(0b00100100);
-    set_vector_mask(~uint64_t{0}, ~uint64_t{0});
-    set_loop_size_ubtoout(single_copy);
-    set_loop_size_outtoub(single_copy);
+    init_incore_registers();
 #else
     init_incore_state(cfg.cluster_lane != 0);
 #endif

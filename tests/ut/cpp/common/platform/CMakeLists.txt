@@ -41,17 +41,9 @@ endmacro()
 platform_case(test_incore_state.cpp PER_ARCH
     SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/aicore/incore_state.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/support/incore_state/vector.cpp
-    INCLUDES ${SIMPLER_COMMON_PLATFORM_DIR}
+    INCLUDES ${SIMPLER_COMMON_PLATFORM_DIR} ${SIMPLER_SRC}/@arch@/platform/onboard/aicore
+    INCLUDES_BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/support/incore_state
     DEFINES __CCE_AICORE__=1)
-foreach(arch a2a3 a5)
-    set(target test_${arch}_incore_state)
-    target_include_directories(${target} BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support/incore_state)
-    if(arch STREQUAL "a2a3")
-        target_compile_definitions(${target} PRIVATE __NPU_ARCH__=2201)
-    else()
-        target_compile_definitions(${target} PRIVATE __NPU_ARCH__=3510)
-    endif()
-endforeach()
 
 # Hand a PMU case the arch discriminator it needs, for every runtime the case
 # was built against. a5 declares write_reg out-of-line with a 64-bit value
