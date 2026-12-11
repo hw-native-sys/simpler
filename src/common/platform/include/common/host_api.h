@@ -39,7 +39,8 @@ struct RegionBanks {
 enum class SchedulerStorageKind { Execution, Profiling };
 enum class CalendarFeedbackMode { Synchronous, Background, Disabled };
 
-using HostCalendarCacheFactory = std::shared_ptr<void> (*)();
+enum class CallableHostStateKind { CalendarCache, GraphConfigStructures };
+using HostCallableStateFactory = std::shared_ptr<void> (*)();
 
 // Borrowed source views, valid through stage_launch_metadata; the platform
 // captures values and never takes ownership of the source containers.
@@ -314,8 +315,8 @@ struct HostApiOps {
     int (*stage_owned_references)(
         void *, uint32_t, const HostMetadataRegion *, size_t, std::vector<HbgImageReference> *
     ) = nullptr;
-    std::shared_ptr<void> (*acquire_callable_calendar_cache)(
-        void *runner_ctx, int32_t callable_id, HostCalendarCacheFactory factory
+    std::shared_ptr<void> (*acquire_callable_host_state)(
+        void *runner_ctx, int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory
     ) = nullptr;
     // A cold eager sample needs its own device generation through background readback.
     int (*acquire_calendar_sample_storage)(
@@ -501,9 +502,11 @@ public:
         if (ops_->set_prepare_plan != nullptr)
             ops_->set_prepare_plan(runner_ctx_, pipeline_slot_, run_epoch_, std::move(plan));
     }
-    std::shared_ptr<void> acquire_callable_calendar_cache(int32_t callable_id, HostCalendarCacheFactory factory) const {
-        if (ops_->acquire_callable_calendar_cache == nullptr) return {};
-        return ops_->acquire_callable_calendar_cache(runner_ctx_, callable_id, factory);
+    std::shared_ptr<void> acquire_callable_host_state(
+        int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory
+    ) const {
+        if (ops_->acquire_callable_host_state == nullptr) return {};
+        return ops_->acquire_callable_host_state(runner_ctx_, callable_id, kind, factory);
     }
     int acquire_sm_mirror(size_t bytes, size_t alignment, void **addr_out) const {
         if (ops_->acquire_sm_mirror == nullptr) {

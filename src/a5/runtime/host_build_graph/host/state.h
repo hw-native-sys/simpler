@@ -144,13 +144,68 @@ inline TemplateResult gather_graph_inputs(
     return TemplateResult{};
 }
 
+struct GraphStructureDifference {
+    int64_t task;
+    const char *field;
+    uint64_t expected;
+    uint64_t actual;
+};
+
+inline std::optional<GraphStructureDifference>
+graph_structure_difference(const HostGraphTemplate &expected, const HostGraphTemplate &actual) {
+    if (expected.tasks.size() != actual.tasks.size())
+        return GraphStructureDifference{-1, "task_count", expected.tasks.size(), actual.tasks.size()};
+    for (size_t task = 0; task < expected.tasks.size(); ++task) {
+        const auto &before = expected.tasks[task];
+        const auto &after = actual.tasks[task];
+        const int64_t id = static_cast<int64_t>(task);
+        const auto expected_begin = expected.fanin_offsets[task];
+        const auto actual_begin = actual.fanin_offsets[task];
+        const auto expected_count = expected.fanin_offsets[task + 1] - expected_begin;
+        const auto actual_count = actual.fanin_offsets[task + 1] - actual_begin;
+        const GraphStructureDifference fields[] = {
+            {id, "block_num", before.block_num, after.block_num},
+            {id, "active_mask", before.active_mask, after.active_mask},
+            {id, "subtask_total", before.subtask_total, after.subtask_total},
+            {id, "sync_start", before.sync_start, after.sync_start},
+            {id, "has_predicate", before.has_predicate, after.has_predicate},
+            {id, "sink", before.sink, after.sink},
+            {id, "may_defer", before.may_defer, after.may_defer},
+            {id, "fanin_count", static_cast<uint64_t>(expected_count), static_cast<uint64_t>(actual_count)},
+        };
+        for (const auto &field : fields)
+            if (field.expected != field.actual) return field;
+        for (size_t lane = 0; lane < before.kernel_ids.size(); ++lane) {
+            if ((before.active_mask & (1U << lane)) && before.kernel_ids[lane] != after.kernel_ids[lane])
+                return GraphStructureDifference{
+                    id, "kernel_id", static_cast<uint64_t>(before.kernel_ids[lane]),
+                    static_cast<uint64_t>(after.kernel_ids[lane])
+                };
+        }
+        for (int32_t edge = 0; edge < expected_count; ++edge) {
+            const auto expected_fanin = expected.fanin_indices[expected_begin + edge];
+            const auto actual_fanin = actual.fanin_indices[actual_begin + edge];
+            if (expected_fanin != actual_fanin)
+                return GraphStructureDifference{
+                    id, "fanin", static_cast<uint64_t>(expected_fanin), static_cast<uint64_t>(actual_fanin)
+                };
+        }
+    }
+    return std::nullopt;
+}
+
+struct GraphConfigStructures {
+    std::mutex mutex;
+    std::unordered_map<uint64_t, HostGraphTemplate> by_config;
+};
+
 inline bool validate_graph_config_structures(
-    CalendarCache &cache, const GraphInputs &graph,
+    GraphConfigStructures &structures, const GraphInputs &graph,
     const std::map<int32_t, simpler::hbg::GraphCalendarHint> &calendar_hints
 ) {
     std::vector<bool> checked(graph.templates.size(), false);
     std::unordered_map<uint64_t, const HostGraphTemplate *> pending;
-    const std::scoped_lock lock(cache.mutex);
+    const std::scoped_lock lock(structures.mutex);
     for (const auto &invocation : graph.invocations) {
         const auto index = invocation.template_index;
         if (checked[index]) continue;
@@ -164,9 +219,9 @@ inline bool validate_graph_config_structures(
         }
         const auto &identity = hint->second;
         const auto &body = graph.templates[index];
-        const auto saved = cache.graph_structures.find(identity.config_id);
+        const auto saved = structures.by_config.find(identity.config_id);
         const HostGraphTemplate *expected = nullptr;
-        if (saved == cache.graph_structures.end()) {
+        if (saved == structures.by_config.end()) {
             const auto [entry, inserted] = pending.try_emplace(identity.config_id, &body);
             if (inserted) continue;
             expected = entry->second;
@@ -184,7 +239,7 @@ inline bool validate_graph_config_structures(
         }
     }
     for (const auto &[id, body] : pending)
-        cache.graph_structures.try_emplace(id, *body);
+        structures.by_config.try_emplace(id, *body);
     return true;
 }
 
@@ -354,13 +409,20 @@ inline int publish_calendar_state(
     const bool simulated = std::strcmp(get_platform(), "a5sim") == 0;
     for (auto &phase : phases)
         phase.allow_cross_group_handoffs = !simulated;
+    const auto callable_id = runtime->get_active_callable_id();
+    if (!graph.invocations.empty()) {
+        auto structures = std::static_pointer_cast<GraphConfigStructures>(api->acquire_callable_host_state(
+            callable_id, CallableHostStateKind::GraphConfigStructures, []() -> std::shared_ptr<void> {
+                return std::make_shared<GraphConfigStructures>();
+            }
+        ));
+        if (structures != nullptr && !validate_graph_config_structures(*structures, graph, calendar_hints))
+            return PTO_RUNTIME_ERR_INTERNAL;
+    }
     {
         auto cache = std::static_pointer_cast<CalendarCache>(
-            api->acquire_callable_calendar_cache(runtime->get_active_callable_id(), make_calendar_cache)
+            api->acquire_callable_host_state(callable_id, CallableHostStateKind::CalendarCache, make_calendar_cache)
         );
-        if (cache != nullptr && !graph.invocations.empty() &&
-            !validate_graph_config_structures(*cache, graph, calendar_hints))
-            return PTO_RUNTIME_ERR_INTERNAL;
         const auto *phase_group = api->calendar_phase_group();
         std::optional<uint64_t> outer_signature_id;
         if (cache != nullptr &&
@@ -404,13 +466,13 @@ inline int publish_calendar_state(
                 const auto &invocation = graph.invocations[phase.invocation];
                 auto &recorded_graph = graph.graphs[invocation.template_index];
                 const auto hint = calendar_hints.find(static_cast<int32_t>(invocation.shell_task_id));
-                if (hint != calendar_hints.end() && hint->second.calendar_hash.has_value()) {
-                    const auto calendar_hash = *hint->second.calendar_hash;
+                const auto calendar_hash = hint != calendar_hints.end() ? hint->second.calendar_hash : std::nullopt;
+                if (calendar_hash.has_value()) {
                     if (recorded_graph.signature.empty())
                         recorded_graph.signature =
                             make_graph_calendar_signature(graph.templates[invocation.template_index], cluster_count);
                     key =
-                        make_bucket_graph_calendar_key(hint->second.graph_id, calendar_hash, recorded_graph.signature);
+                        make_bucket_graph_calendar_key(hint->second.graph_id, *calendar_hash, recorded_graph.signature);
                 } else {
                     if (recorded_graph.exact.empty()) {
                         recorded_graph.exact.resize((recorded_graph.bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));

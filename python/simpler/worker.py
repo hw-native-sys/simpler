@@ -4852,6 +4852,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     launch_depth: int = 1,
     collect_across_runs: bool = False,
     pipeline_depth_request: int = 0,
+    disable_pgo: bool = False,
     automatic_admission: bool = False,
     fork_inherited: bool = True,
     expected_parent_pid: int | None = None,
@@ -4892,6 +4893,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
             # be decided while nothing has been built against the old one. The parent reads back
             # what was granted after INIT_READY and cannot change it.
             requested_pipeline_depth=pipeline_depth_request,
+            disable_pgo=disable_pgo,
         )
         if automatic_admission:
             # After init, which is what binds the runtime and installs the
@@ -6529,6 +6531,10 @@ class Worker:
               NEXT_LEVEL children + SubWorker×M. Children are added via
               add_worker() before init(). An L4 with deployment= declares the
               entire Direct MPI tree at construction and starts it in init().
+
+    ``disable_pgo=True`` disables online Calendar PGO for an A5 HBG Worker
+    (L2 or L3, including simulation). It is a temporary DFX option for
+    diagnosing cache growth and is discouraged in production releases.
     """
 
     def __init__(  # noqa: PLR0915 -- one constructor installs this Worker's level, registries, and owner state
@@ -6537,8 +6543,18 @@ class Worker:
         *,
         device_ips: Sequence[str | None] | None = None,
         deployment: Mapping[str, Any] | None = None,
+        disable_pgo: bool = False,
         **config,
     ) -> None:
+        if not isinstance(disable_pgo, bool):
+            raise TypeError("disable_pgo must be a bool")
+        if disable_pgo and (
+            level not in (2, 3)
+            or config.get("platform") not in ("a5", "a5sim")
+            or config.get("runtime") != "host_build_graph"
+        ):
+            raise ValueError("disable_pgo=True requires an A5 host_build_graph Worker at level 2 or 3")
+        self._disable_pgo = disable_pgo
         controller_host = config.pop("controller_host", None)
         if "remote_devices" in config:
             raise TypeError("Worker.remote_devices was removed; use device_ids and device_ips")
@@ -10582,6 +10598,7 @@ class Worker:
             collect_across_runs=bool(self._config.get("collect_across_runs", False)),
             workspace_budget_bytes=workspace_budget,
             borrowed_context_generation=borrowed_context_generation,
+            disable_pgo=self._disable_pgo,
         )
 
         # Pre-warm any registered ChipCallable so the first run(handle, …)
@@ -10965,6 +10982,7 @@ class Worker:
                             ),
                             collect_across_runs=bool(self._config.get("collect_across_runs", False)),
                             pipeline_depth_request=chip_pipeline_depth_request,
+                            disable_pgo=self._disable_pgo,
                             automatic_admission=self._automatic_admission_requested,
                         )
                     except BaseException as e:  # noqa: BLE001

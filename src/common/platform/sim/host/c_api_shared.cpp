@@ -140,6 +140,7 @@ int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int e
 int release_run_bindings_impl(Runtime *runtime, const HostApi *api);
 const std::function<void(const HostApi &)> *runtime_completion_feedback_impl(const Runtime *runtime)
     __attribute__((weak));
+int runtime_calendar_pgo_supported_impl(void) __attribute__((weak));
 /**
  * Whether this runtime has a producer that reads a task's arguments at that
  * task's own boundaries.
@@ -358,9 +359,10 @@ static int acquire_run_image_staging(
     }
 }
 
-static std::shared_ptr<void>
-acquire_callable_calendar_cache(void *runner_ctx, int32_t callable_id, HostCalendarCacheFactory factory) {
-    return static_cast<SimDeviceRunnerBase *>(runner_ctx)->acquire_callable_calendar_cache(callable_id, factory);
+static std::shared_ptr<void> acquire_callable_host_state(
+    void *runner_ctx, int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory
+) {
+    return static_cast<SimDeviceRunnerBase *>(runner_ctx)->acquire_callable_host_state(callable_id, kind, factory);
 }
 
 static uint64_t upload_chip_callable_buffer_wrapper(void *runner_ctx, const void *callable) {
@@ -612,7 +614,7 @@ static const HostApiOps g_host_api_ops = {
     .get_orchestration_scratch = get_orchestration_scratch,
     .set_orchestration_scratch = set_orchestration_scratch,
     .acquire_scheduler_notifications = acquire_scheduler_notifications,
-    .acquire_callable_calendar_cache = acquire_callable_calendar_cache,
+    .acquire_callable_host_state = acquire_callable_host_state,
 };
 
 /* ===========================================================================
@@ -1868,6 +1870,20 @@ size_t committed_device_memory_ctx(DeviceContextHandle ctx) {
         return static_cast<SimDeviceRunnerBase *>(ctx)->committed_device_memory();
     } catch (...) {
         return 0;
+    }
+}
+
+int simpler_disable_calendar_pgo_ctx(DeviceContextHandle ctx) {
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (runtime_calendar_pgo_supported_impl == nullptr || runtime_calendar_pgo_supported_impl() == 0)
+        return PTO_RUNTIME_ERR_UNSUPPORTED;
+    auto *runner = static_cast<SimDeviceRunnerBase *>(ctx);
+    try {
+        if (runner->execution_mode_latch().is_latched()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        runner->disable_calendar_pgo();
+        return 0;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
 }
 

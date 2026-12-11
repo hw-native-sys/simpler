@@ -661,6 +661,14 @@ int get_fixed_memory_window_ctx(DeviceContextHandle ctx, int32_t core_id, uint64
 int simpler_set_retain_runs_ctx(DeviceContextHandle ctx, int32_t enabled);
 
 /**
+ * Bypass the A5 HBG online Calendar PGO cache and training for this context.
+ * Call before the context claims an execution mode. Returns
+ * PTO_RUNTIME_ERR_INVALID_STATE after a mode claim or
+ * PTO_RUNTIME_ERR_UNSUPPORTED for other runtimes. Temporary DFX interface.
+ */
+int simpler_disable_calendar_pgo_ctx(DeviceContextHandle ctx);
+
+/**
  * Raise how many retained runs this context's swimlane collector may hold open
  * at once, and report whether it was granted.
  *

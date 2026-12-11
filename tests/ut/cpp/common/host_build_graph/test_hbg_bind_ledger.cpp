@@ -2146,6 +2146,35 @@ TEST_F(HbgCalendarStorageTest, ASameSizedRunReusesItsSlotStorageAndAllocatesNoth
 }
 
 #if __has_include("scheduler/wire_types.h")
+TEST_F(HbgCalendarStorageTest, StaticOrdinaryCalendarSkipsSampleStorageAndFeedback) {
+    int sample_requests = 0;
+    auto ops = fake_ops();
+    ops.acquire_callable_host_state = [](void *, int32_t, CallableHostStateKind kind, HostCallableStateFactory) {
+        EXPECT_EQ(kind, CallableHostStateKind::CalendarCache);
+        return std::shared_ptr<void>{};
+    };
+    ops.acquire_calendar_sample_storage = [](void *ctx, uint32_t, size_t, size_t, void **, void **,
+                                             std::shared_ptr<void> *) {
+        ++*static_cast<int *>(ctx);
+        return -1;
+    };
+    api_ =
+        HostApi(&sample_requests, 0, RegionBanks{}, 11, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background);
+    Runtime runtime;
+    init_runtime(runtime);
+    auto cleanup = cleanup_runtime(runtime);
+    install_callable_tables(runtime);
+    eps_ = {ordinary_orch_entry, capture_orch_bind};
+
+    ChipStorageTaskArgs args;
+    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    const auto *control = calendar_control(runtime);
+    ASSERT_NE(control, nullptr);
+    EXPECT_EQ(control->calendar_sample_epoch, 0u);
+    EXPECT_EQ(sample_requests, 0);
+    EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
+}
+
 TEST_F(HbgCalendarStorageTest, OneImageBudgetServesTwoColdCallsAndRetriesWhenCapacityReturns) {
     struct Probe {
         std::shared_ptr<void> cache;
@@ -2157,7 +2186,9 @@ TEST_F(HbgCalendarStorageTest, OneImageBudgetServesTwoColdCallsAndRetriesWhenCap
         }
     } probe;
     auto ops = fake_ops();
-    ops.acquire_callable_calendar_cache = [](void *ctx, int32_t, HostCalendarCacheFactory factory) {
+    ops.acquire_callable_host_state = [](void *ctx, int32_t, CallableHostStateKind kind,
+                                         HostCallableStateFactory factory) {
+        EXPECT_EQ(kind, CallableHostStateKind::CalendarCache);
         auto &cache = static_cast<Probe *>(ctx)->cache;
         if (!cache) cache = factory();
         return cache;

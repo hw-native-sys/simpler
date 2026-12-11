@@ -7,7 +7,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Graph Calendar PGO cache reuse through independent level-2 runs."""
+"""Graph Calendar PGO and Config validation through chip runs."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import DataType, TaskArgs, TensorArgType, _flush_host_log
+from simpler.task_interface import DataType, TaskArgs, TensorArgType, _bind_host_log_session_directory, _flush_host_log
 from simpler.worker import Worker
 
 from simpler_setup.scene_test import compile_chip_callable_spec
@@ -34,7 +34,9 @@ pytestmark = [
     pytest.mark.device_count(1),
 ]
 
-_EVENT = re.compile(r"A5 calendar: (MISS|REUSE|HIT|STORE) [^\n]*kind=(graph_bucket|graph_args) key=([0-9a-f]{16})\b")
+_EVENT = re.compile(
+    r"A5 calendar: (MISS|REUSE|HIT|STORE) [^\n]*kind=(graph_bucket|graph_args|outer) key=([0-9a-f]{16})\b"
+)
 _CORE_STRIDE = 16
 _OUT_ELEMENTS = 32 * _CORE_STRIDE
 _PRIMARY_GRAPH = 1
@@ -94,20 +96,26 @@ def _expected_output(blocks, invocation):
     return expected
 
 
+def _graph_args(buffers, shape, blocks, invocation, prefix=None):
+    args = TaskArgs()
+    for buffer in buffers:
+        args.add_tensor(buffer.tensor(shape, DataType.FLOAT32), TensorArgType.INOUT)
+    args.add_scalar(blocks)
+    for item in (invocation, prefix):
+        args.add_scalar(item.graph if item else 0)
+        args.add_scalar(item.mark if item else 0)
+        args.add_scalar(item.bucket if item and item.bucket is not None else -1)
+    return args
+
+
 def _run(worker, handle, buffers, invocation, *, blocks=2, prefix=None, shape_blocks=False, tensor_elements=None):
     sentinel = torch.full((_OUT_ELEMENTS,), -1.0, dtype=torch.float32)
-    args = TaskArgs()
     shape = (blocks * 64,) if shape_blocks else sentinel.shape
     if tensor_elements is not None:
         shape = (tensor_elements,)
     for buffer in buffers:
         worker.copy_to(buffer, sentinel)
-        args.add_tensor(buffer.tensor(shape, DataType.FLOAT32), TensorArgType.INOUT)
-    args.add_scalar(0 if shape_blocks else blocks)
-    for item in (invocation, prefix):
-        args.add_scalar(item.graph if item else 0)
-        args.add_scalar(item.mark if item else 0)
-        args.add_scalar(item.bucket if item and item.bucket is not None else -1)
+    args = _graph_args(buffers, shape, 0 if shape_blocks else blocks, invocation, prefix)
     worker.run(handle, args)
     assert worker.scheduler_runtime_mode == 5
     for buffer, item in zip(buffers, (invocation, prefix)):
@@ -117,16 +125,21 @@ def _run(worker, handle, buffers, invocation, *, blocks=2, prefix=None, shape_bl
 
 
 def _expect_events(log, kind, *actions):
-    observed = _EVENT.findall(log)
+    observed = [event for event in _EVENT.findall(log) if (event[1] == "outer") == (kind == "outer")]
     assert [(action, observed_kind) for action, observed_kind, _ in observed] == [
         (action, kind) for action in actions
     ], log
     return tuple(key for _, _, key in observed)
 
 
+def _expect_static_calendar(log):
+    assert "A5 calendar: ranges=" in log
+    assert re.search(r"A5 calendar: (MISS|REUSE|HIT|STORE|COHORT_SAMPLE)\b", log) is None, log
+
+
 @contextmanager
-def _calendar_worker(platform, device_id):
-    worker = Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device_id)
+def _calendar_worker(platform, device_id, **options):
+    worker = Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device_id, **options)
     buffers = []
     try:
         worker.init()
@@ -208,11 +221,91 @@ def test_graph_calendar_keeps_exact_argument_lookup(calendar_worker, st_platform
     assert _expect_events(drain_host_log(capfd), "graph_args", "HIT") == (stored,)
 
 
-def test_graph_calendar_rejects_structure_change_for_equal_config(calendar_worker, st_platform, capfd, drain_host_log):
-    worker, (out_a, out_b, prefix_out) = calendar_worker
+def test_graph_calendar_runs_without_pgo(st_platform, st_device_ids, caplog, capfd, drain_host_log):
+    caplog.set_level(logging.INFO, logger="simpler")
+    target = _build_callable(st_platform)
+    with _calendar_worker(st_platform, st_device_ids[0], disable_pgo=True) as (worker, (out_a, _, prefix_out)):
+        handle = worker.register(target)
+        for mark, bucket in enumerate((0, 0, 77, None), start=1):
+            _run(worker, handle, (out_a, prefix_out), _Invocation(mark=mark, bucket=bucket))
+            _expect_static_calendar(drain_host_log(capfd))
+
+
+@pytest.mark.parametrize("disable_pgo", [False, True], ids=["pgo-on", "pgo-off"])
+def test_outer_calendar_respects_worker_pgo_setting(
+    st_platform, st_device_ids, caplog, capfd, drain_host_log, disable_pgo
+):
+    caplog.set_level(logging.INFO, logger="simpler")
+    target = _build_callable(st_platform, entry="aicpu_orchestration_entry_outer")
+    with _calendar_worker(st_platform, st_device_ids[0], disable_pgo=disable_pgo) as (worker, (out, _, prefix_out)):
+        handle = worker.register(target)
+        invocation = _Invocation(mark=1)
+        for actions in (("MISS", "STORE"), ("HIT",)):
+            _run(worker, handle, (out, prefix_out), invocation)
+            log = drain_host_log(capfd)
+            assert "graph_invocations=0" in log, log
+            if disable_pgo:
+                _expect_static_calendar(log)
+            else:
+                _expect_events(log, "outer", *actions)
+
+
+@pytest.mark.platforms(["a5sim"])
+def test_graph_calendar_runs_without_pgo_in_l3_worker(st_platform, st_device_ids, caplog):
+    caplog.set_level(logging.INFO, logger="simpler")
+    log_dir = Path(_bind_host_log_session_directory())
+    worker = Worker(
+        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, disable_pgo=True
+    )
+    try:
+        handle = worker.register(_build_callable(st_platform))
+        worker.init()
+        (pid,) = worker._chip_pids  # noqa: SLF001
+        child_log = log_dir / f"host.{pid}.log"
+        start = child_log.stat().st_size if child_log.exists() else 0
+        memory = worker.device_memory(worker_id=0)
+        host = worker.create_buffer(_OUT_ELEMENTS * 4)
+        buffers = (memory.malloc(host.nbytes), memory.malloc(host.nbytes))
+        sentinel = _expected_output(2, None)
+
+        def submit(orch, args, config):
+            orch.submit_next_level(handle, args, config, worker=0)
+
+        with host.host_view() as host_view:
+            for mark, bucket in enumerate((0, 0, 77, None), start=1):
+                invocation = _Invocation(mark=mark, bucket=bucket)
+                ctypes.memmove(host.base, sentinel.data_ptr(), host.nbytes)
+                for buffer in buffers:
+                    worker.copy_to(buffer, host)
+                worker.run(submit, _graph_args(buffers, sentinel.shape, 2, invocation))
+                for buffer, item in zip(buffers, (invocation, None)):
+                    worker.copy_from(host, buffer)
+                    output = torch.frombuffer(bytearray(host_view), dtype=torch.float32)
+                    torch.testing.assert_close(output, _expected_output(2, item), atol=0, rtol=0)
+    finally:
+        worker.close()
+
+    with child_log.open("rb") as stream:
+        stream.seek(start)
+        log = stream.read().decode()
+    assert log.count("A5 calendar: ranges=") == 4, log
+    _expect_static_calendar(log)
+
+
+@pytest.mark.parametrize("disable_pgo", [False, True], ids=["pgo-on", "pgo-off"])
+def test_graph_calendar_rejects_structure_change_for_equal_config(
+    st_platform, st_device_ids, caplog, capfd, drain_host_log, disable_pgo
+):
+    caplog.set_level(logging.INFO, logger="simpler")
+    with _calendar_worker(st_platform, st_device_ids[0], disable_pgo=disable_pgo) as (worker, buffers):
+        _check_structure_mismatch(worker, buffers, st_platform, lambda: drain_host_log(capfd), disable_pgo)
+
+
+def _check_structure_mismatch(worker, buffers, st_platform, read_log, disable_pgo):
+    out_a, out_b, prefix_out = buffers
     handle = worker.register(_build_callable(st_platform))
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=1), blocks=4, shape_blocks=True)
-    _, four = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
+    first = read_log()
 
     for bucket in (0, 77, None):
         prefix = _Invocation(mark=1, graph=_OTHER_GRAPH) if bucket == 77 else None
@@ -226,17 +319,26 @@ def test_graph_calendar_rejects_structure_change_for_equal_config(calendar_worke
                 prefix=prefix,
                 shape_blocks=True,
             )
-        log = drain_host_log(capfd)
+        log = read_log()
         assert re.search(r"Graph .*task=0 field=block_num expected=4 actual=8", log), log
         assert not _EVENT.search(log), log
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=1), blocks=8)
-    miss, eight = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
-    assert miss == eight != four
+    new_config = read_log()
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=2), blocks=8)
-    assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (eight,)
+    same_new_config = read_log()
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=2), blocks=4, shape_blocks=True)
-    assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (four,)
+    original_config = read_log()
+
+    if not disable_pgo:
+        _, four = _expect_events(first, "graph_bucket", "MISS", "STORE")
+        miss, eight = _expect_events(new_config, "graph_bucket", "MISS", "STORE")
+        assert miss == eight != four
+        assert _expect_events(same_new_config, "graph_bucket", "HIT") == (eight,)
+        assert _expect_events(original_config, "graph_bucket", "HIT") == (four,)
+    else:
+        for log in (first, new_config, same_new_config, original_config):
+            _expect_static_calendar(log)
 
 
 def test_graph_calendar_reuses_bucket_across_heap_offsets(calendar_worker, st_platform, capfd, drain_host_log):

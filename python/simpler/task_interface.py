@@ -1782,6 +1782,7 @@ def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and
     manage_workspace: bool = False,
     requested_pipeline_depth: int = 0,
     borrowed_context_generation: int | None = None,
+    disable_pgo: bool = False,
 ) -> None:
     """Bind one native chip runtime from binary paths and initialize its host logger.
 
@@ -1792,6 +1793,8 @@ def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and
     sim_context_path = getattr(bins, "sim_context_path", None)
     sdma_warmup_path = getattr(bins, "sdma_warmup_path", None)
     init_options = {}
+    if disable_pgo:
+        init_options["disable_pgo"] = True
     if borrowed_context_generation is not None:
         init_options["borrowed_context_generation"] = borrowed_context_generation
         # Borrowed bootstrap takes no Program-owned SDMA warmup ELF.
@@ -1848,7 +1851,7 @@ class ChipWorker:
         self._run_lock = threading.Lock()
         self._argument_imports: ImportRegistry | None = None
 
-    def init(
+    def init(  # noqa: PLR0913 -- one-time configuration for this chip context
         self,
         device_id: int,
         # Structurally typed: any object exposing the *_path attributes below.
@@ -1863,6 +1866,8 @@ class ChipWorker:
         workspace_budget_bytes: int = 0,
         manage_workspace: bool = False,
         requested_pipeline_depth: int = 0,
+        *,
+        disable_pgo: bool = False,
     ):
         """Attach the calling thread to ``device_id``, load the host runtime
         library, and cache platform binaries.
@@ -1965,12 +1970,18 @@ class ChipWorker:
                 docs/dfx/args-dump.md.
             dfx_session: The name this option shipped under, accepted as an
                 alias. Giving both spellings different values is an error.
+            disable_pgo: Defaults to False. Set True to bypass online Calendar
+                PGO for A5 host_build_graph. Other runtimes reject True.
+                Temporary DFX option for cache investigation. Its use is
+                discouraged in production releases.
 
         For tests that need to drive the binding directly with arbitrary path
         strings (e.g. to assert dlopen failure on `/nonexistent/foo.so`), call
         `_ChipWorker.init(...)` from `_task_interface` instead of going
         through this wrapper.
         """
+        if not isinstance(disable_pgo, bool):
+            raise TypeError("disable_pgo must be a bool")
         with self._lifecycle_lock:
             if self._init_in_progress:
                 raise RuntimeError("ChipWorker.init() is already in progress")
@@ -1991,6 +2002,7 @@ class ChipWorker:
                 workspace_budget_bytes=workspace_budget_bytes,
                 manage_workspace=manage_workspace,
                 requested_pipeline_depth=requested_pipeline_depth,
+                disable_pgo=disable_pgo,
             )
             for slot_id, callable_obj in list(self._callable_registry.items()):
                 self._impl.register_callable(int(slot_id), callable_obj)

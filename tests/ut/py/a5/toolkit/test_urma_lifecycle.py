@@ -59,7 +59,8 @@ def hbg_urma_lifecycle_binary(tmp_path_factory):
 def _build_urma_lifecycle(tmp_path_factory, *, hbg=False):
     build = tmp_path_factory.mktemp("urma_lifecycle")
     cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/cann"))
-    compiler = shlex.split(os.environ["CXX"]) if os.environ.get("CXX") else [shutil.which("g++-15") or "c++"]
+    # The compiler driver selects the matching C++ exception runtime.
+    compiler = shlex.split(os.environ.get("CXX") or "c++")
     _require_compatible_cann_headers(cann, compiler)
     isa = Path(ensure_pto_isa_root())
     sdma = build / "pto/comm/async/sdma/sdma_workspace_manager.hpp"
@@ -104,7 +105,6 @@ def _build_urma_lifecycle(tmp_path_factory, *, hbg=False):
             "-ldl",
             "-lrt",
             "-pthread",
-            "-lgcc_s",
             "-o",
             str(binary),
         ],
@@ -207,7 +207,7 @@ def test_urma_fixture_uses_selected_host_compiler(tmp_path, tmp_path_factory, mo
 
 @pytest.mark.parametrize("missing", ["sdk", "acquire", "tag_limit", None])
 def test_urma_fixture_checks_sdk_capabilities(tmp_path, tmp_path_factory, monkeypatch, missing):
-    compiler = shutil.which("g++-15") or shutil.which("c++")
+    compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("requires a host C++ compiler")
     assert compiler is not None

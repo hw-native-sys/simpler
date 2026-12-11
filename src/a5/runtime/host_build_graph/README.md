@@ -224,6 +224,22 @@ without a completed proof use ordinary fan-in.
 
 ## Online PGO and tracing
 
+Online Calendar PGO is enabled by default. For temporary DFX investigation of
+cache growth, construct an A5 HBG Worker with `disable_pgo=True`.
+
+```python
+from simpler import Worker
+
+worker = Worker(level=2, platform="a5", runtime="host_build_graph", device_id=0, disable_pgo=True)
+worker.init()
+```
+
+The setting also applies to the chip children of an L3 Worker. The Worker
+builds static calendars for each invocation and bypasses Calendar PGO cache
+lookups, training samples, and plan publication. The Callable still retains
+Graph Config values and their recorded task structures for validation across
+binds. That state can grow when requests introduce new Graph Configs.
+
 The first run of a shape executes a calendar generated from the submitted DAG
 and execution shapes. Sampled rows record kernel start, output barrier
 completion, defer registration and defer settlement. These samples distinguish
@@ -265,8 +281,8 @@ representative members.
 
 Within a registered Callable, a Graph ID and equal Config must record the same
 body structure in each bind. Put construction choices such as a shape-derived
-block count in Config equality. Before any Calendar lookup or training, bind
-reports the first structural difference against the previously recorded body.
+block count in Config equality. Bind reports the first structural difference
+against the previously recorded body before any Calendar lookup or training.
 The check applies to both explicit buckets and the exact argument path.
 
 Calendar cache diagnostics label each `MISS`, `REUSE`, `HIT` and `STORE`

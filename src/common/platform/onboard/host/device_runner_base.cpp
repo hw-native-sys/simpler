@@ -3252,14 +3252,17 @@ int DeviceRunnerBase::unregister_callable(int32_t callable_id) {
 
 bool DeviceRunnerBase::has_callable(int32_t callable_id) const { return callables_.count(callable_id) != 0; }
 
-std::shared_ptr<void>
-DeviceRunnerBase::acquire_callable_calendar_cache(int32_t callable_id, std::shared_ptr<void> (*factory)()) {
+std::shared_ptr<void> DeviceRunnerBase::acquire_callable_host_state(
+    int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory
+) {
+    const bool is_calendar_cache = kind == CallableHostStateKind::CalendarCache;
+    if (is_calendar_cache && calendar_pgo_disabled_) return {};
     const std::lock_guard<std::mutex> lock(callable_registration_mu_);
     auto it = callables_.find(callable_id);
     if (it == callables_.end() || it->second.host_dlopen_handle == nullptr) return {};
-    auto &cache = it->second.calendar_cache;
-    if (cache == nullptr) cache = factory();
-    return cache;
+    auto &state = is_calendar_cache ? it->second.calendar_cache : it->second.graph_config_structures;
+    if (state == nullptr) state = factory();
+    return state;
 }
 
 int DeviceRunnerBase::ensure_dma_workspace_provisioned() {
