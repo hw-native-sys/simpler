@@ -2732,9 +2732,11 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
 
     calendar_l2_events = calendar_task_events if chip_swimlane_level == 2 else None
     if calendar_task_events is not None:
+        if chip_swimlane_level is None or chip_swimlane_level not in (2, 3, 4):
+            raise ValueError("calendar_task_events requires chip_swimlane_level 2, 3, or 4")
         events.extend(
             calendar_scheduler_view.trace_events(
-                calendar_task_events, pid=3, task_name=task_display, include_output_fence=chip_swimlane_level in (3, 4)
+                calendar_task_events, pid=3, task_name=task_display, level=chip_swimlane_level
             )
         )
 

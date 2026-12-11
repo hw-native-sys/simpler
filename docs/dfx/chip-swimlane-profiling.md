@@ -258,10 +258,33 @@ time to an unmeasured callee.
 
 On each worker the Scheduler View shows preparation from the first observed row
 entry to its kernel start, followed by handoffs from each kernel return to the
-next kernel start. The measured calls and input waits appear inside it.
+next kernel start. The arrow names successive executions on that worker.
+`Finish` labels the returning task's completion work, `Prepare` labels the
+task whose binding is being loaded, and `Wait` labels the task awaiting an
+input or MIX member. A worker can preload its next task before finishing
+the previous task's completion barrier. `Begin processing … on this core`
+marks entry into the task's calendar row, even when the binding was preloaded.
+`Inputs ready` marks the consumer's first recorded confirmation. When a HWTS
+acquire and its input observation share the same start clock, one bar ends at
+the timestamp recorded after confirmation. The marker shows when readiness was
+observed. An explicit `wait_function` identifies the path taken. The bar also
+includes confirmation overhead, so it contributes to notification wait time only.
+Calendar-wide synchronization and exit waits are labeled `Calendar boundary`.
 Click the handoff to see inclusive times per recorded function and operation class, and the
 wall time outside the union of measured slices. A wait with only a recorded
 source has its own slice and carries no individual function attribution.
+For a handoff with a recorded row index and more than 1 µs of caller time
+outside measured slices in total, the view draws each uncovered interval.
+The labels give its actual bounding checkpoints or measured calls and the
+enclosing function. Dispatch to kernel start lies within `percounter_run_task`.
+The handoff's `phase_exclusive_us` partitions its wall time by owner. A
+measured successor binding counts as preparation even during the outgoing
+row. Caller time up to the outgoing kernel's completion checkpoint counts as
+`Finish`. The remaining gap before the next row begins counts as `Finish`
+only for consecutive row indices with no intervening non-kernel DONE on the
+same worker. Otherwise it is an `Unresolved row transition`, including when
+a control or predicate-skipped row ran between kernels. Recorded waits retain
+their owner. Caller time after the incoming row begins counts as preparation.
 When a measured slice crosses a handoff boundary, the summary appears as an
 instant with the same timing details. The last predecessor return and DONE
 issue are shown as DAG references. L3/L4 records additional Scalar functions.
