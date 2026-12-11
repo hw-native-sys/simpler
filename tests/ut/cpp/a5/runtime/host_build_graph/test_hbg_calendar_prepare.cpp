@@ -593,11 +593,11 @@ TEST_F(CalendarPrepare, CorruptDispatchOffsetFailsAndRetryReassembles) {
 
 TEST_F(CalendarPrepare, LevelZeroAndUnmanagedBackingPrepareFreshBindings) {
     ASSERT_NO_FATAL_FAILURE(build({2}, false, 0));
-    for (bool managed : {false, false, true, true}) {
-        bool hit = managed && residency.magic != 0;
+    const std::array<std::pair<bool, bool>, 4> runs{{{false, false}, {false, false}, {true, false}, {true, true}}};
+    for (const auto [managed, expected_hit] : runs) {
         ASSERT_NO_FATAL_FAILURE(upload(managed));
         ASSERT_EQ(percounter_aicpu_timing(control(), 0), nullptr);
-        ASSERT_NO_FATAL_FAILURE(prepare(0, hit));
+        ASSERT_NO_FATAL_FAILURE(prepare(0, expected_hit));
     }
 }
 
