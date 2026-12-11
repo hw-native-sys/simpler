@@ -52,7 +52,7 @@ static bool write_l0_events_json(
     std::ofstream out(temp.path, std::ios::trunc);
     if (!raw || !out) return false;
 
-    out << "{\"format\":\"simpler_a5_l0_events_v2\",\"run_epoch\":" << run_epoch
+    out << "{\"format\":\"simpler_a5_l0_events_v5\",\"run_epoch\":" << run_epoch
         << ",\"physical_core_id\":" << physical_core_id << ",\"raw_file\":\"" << raw_path.filename().string()
         << "\",\"raw_bytes\":" << raw_bytes << ",\"system_counter_frequency_hz\":" << PLATFORM_PROF_SYS_CNT_FREQ
         << ",\"core_frequency_hz\":" << core_frequency_hz << ",\"core_frequency_source\":\""
@@ -77,17 +77,32 @@ static bool write_l0_events_json(
         write_nullable_integer(interval.block_id);
         out << ',' << static_cast<unsigned int>(interval.clip_flags) << ']';
     };
+    std::vector<L0TraceEvent> marks;
     while (raw && out) {
         raw.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         const auto count = raw.gcount();
         if (count <= 0) break;
         decoder.feed(bytes.data(), static_cast<size_t>(count), [&](const L0TraceEvent &event) {
+            if (event.kind == L0TraceKind::MarkStamp) marks.push_back(event);
             intervals.accept(event, emit_interval);
         });
     }
     if (!raw.eof() || !out) return false;
     const auto &interval_stats = intervals.finish(emit_interval);
     const auto &stats = decoder.finish();
+    out << "],\"mark_columns\":[\"anchor_syscnt\",\"elapsed_cycles\",\"pipe\",\"mark_id\",\"block_id\"],"
+           "\"marks\":[";
+    bool first_mark = true;
+    for (const auto &mark : marks) {
+        if (!first_mark) out << ',';
+        first_mark = false;
+        out << '[';
+        write_nullable_integer(mark.anchor_syscnt);
+        out << ',' << mark.elapsed_cycles << ',' << static_cast<unsigned int>(mark.ctrl_type) << ',' << mark.payload
+            << ',';
+        write_nullable_integer(mark.block_id);
+        out << ']';
+    }
     out << "],\"interval_count\":" << interval_count
         << ",\"interval_stats\":{\"clipped_start\":" << interval_stats.clipped_start
         << ",\"clipped_end\":" << interval_stats.clipped_end << "},\"stats\":{\"start_stamps\":" << stats.start_stamps

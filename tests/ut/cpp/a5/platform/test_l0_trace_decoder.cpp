@@ -165,7 +165,7 @@ TEST(L0TraceDecoder, EndMarkerRequiresANewStartAndFlagsUnexpectedFiller) {
 
 TEST(L0TraceDecoder, MalformedAndTruncatedGroupsFailCompleteness) {
     std::vector<uint8_t> bytes;
-    append_word(bytes, 0x00010002u);
+    append_word(bytes, 0x70010002u);
     append_word(bytes, 0xE0000003u);
     append_word(bytes, 0xF0000004u);
     append_word(bytes, 0xE0000005u);
