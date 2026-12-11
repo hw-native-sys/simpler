@@ -477,7 +477,9 @@ if __name__ == "__main__":
     _exercise_retry_after_publish_failure(sys.argv[1], int(sys.argv[2]))
 
 
-def test_graph_only_pgo_reuses_graph_without_outer_cache_or_sampling(calendar_worker, st_platform, capfd, drain_host_log):
+def test_graph_only_pgo_reuses_graph_without_outer_cache_or_sampling(
+    calendar_worker, st_platform, capfd, drain_host_log
+):
     worker, (out_a, out_b, outer_out) = calendar_worker
     handle = worker.register(_build_callable(st_platform, entry="aicpu_orchestration_entry_prefill_mixed"))
 
