@@ -21,7 +21,7 @@
 // Wire contract: parent and forked child move CallConfig with one memcpy.
 TEST(CallConfig, WireLayoutMatchesConstant) {
     EXPECT_EQ(sizeof(RuntimeEnv), RUNTIME_ENV_UINT64_FIELD_COUNT * sizeof(uint64_t));
-    EXPECT_EQ(sizeof(CallConfig), 8 * sizeof(int32_t) + RUNTIME_ENV_UINT64_FIELD_COUNT * sizeof(uint64_t) + 1024);
+    EXPECT_EQ(sizeof(CallConfig), 10 * sizeof(int32_t) + RUNTIME_ENV_UINT64_FIELD_COUNT * sizeof(uint64_t) + 1024);
 }
 
 TEST(CallConfig, RuntimeEnvArraysStayAlignedInEveryArrayElement) {
@@ -56,6 +56,22 @@ TEST(CallConfig, L0RingSizeFitsThePerCoreByteLength) {
     }
     for (int32_t size : {-1, 4096}) {
         cfg.core_swimlane_ring_size_mib = size;
+        EXPECT_THROW(cfg.validate(), std::invalid_argument);
+    }
+}
+
+TEST(CallConfig, CalendarPgoModeAcceptsDefinedValuesOnly) {
+    CallConfig cfg;
+    EXPECT_EQ(cfg.calendar_pgo_mode, CallConfig::kCalendarPgoDefault);
+    EXPECT_FALSE(cfg.diagnostics_any());
+    for (int32_t mode :
+         {CallConfig::kCalendarPgoDefault, CallConfig::kCalendarPgoGraphOnly, CallConfig::kCalendarPgoDisabled}) {
+        cfg.calendar_pgo_mode = mode;
+        EXPECT_FALSE(cfg.diagnostics_any());
+        EXPECT_NO_THROW(cfg.validate());
+    }
+    for (int32_t mode : {-1, 3}) {
+        cfg.calendar_pgo_mode = mode;
         EXPECT_THROW(cfg.validate(), std::invalid_argument);
     }
 }
