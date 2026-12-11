@@ -12031,6 +12031,7 @@ class Worker:
             members, window_size, buffers, retain_after_run, topology, workspace_engines, memory_source
         )
         runtime = self._config.get("runtime")
+        a5_domain_runtimes = ("tensormap_and_ringbuffer", "host_build_graph", "percounter")
         if config.memory_source == AddressSpace.HOST:
             if self.level != 3 or self._config.get("platform") not in ("a2a3", "a5"):
                 raise ValueError("Host-source domains require onboard L3 A2/A3 or A5")
@@ -12042,8 +12043,8 @@ class Worker:
                 if config.workspace_engines and not self._config.get("enable_sdma", False):
                     raise ValueError("A2/A3 Host-domain SDMA requires Worker(enable_sdma=True)")
                 return config
-            if runtime not in ("tensormap_and_ringbuffer", "host_build_graph"):
-                raise ValueError("A5 Host-source domains require tensormap_and_ringbuffer or host_build_graph")
+            if runtime not in a5_domain_runtimes:
+                raise ValueError(f"A5 Host-source domains require one of {a5_domain_runtimes}")
             if any(engine != "urma" for engine in config.workspace_engines):
                 raise ValueError("Host-source domains support only the URMA workspace")
         if config.workspace_engines:
@@ -12064,10 +12065,8 @@ class Worker:
                 if platform == "a5" and (rdma.qp_num != 1 or rdma.base_port is not None or rdma.roce_ips):
                     raise ValueError("non-default RdmaConfig is supported only by A3 IN_DIE domains")
             if "urma" in config.workspace_engines:
-                if runtime not in ("tensormap_and_ringbuffer", "host_build_graph"):
-                    raise ValueError(
-                        "URMA domain workspaces require the A5 tensormap_and_ringbuffer or host_build_graph runtime"
-                    )
+                if runtime not in a5_domain_runtimes:
+                    raise ValueError(f"URMA domain workspaces require one of the A5 runtimes {a5_domain_runtimes}")
                 if config.memory_source == AddressSpace.HOST and config.members != tuple(range(len(config.members))):
                     raise ValueError("Host-source URMA requires ranks in dense prefix order")
         return config

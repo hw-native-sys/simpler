@@ -2644,7 +2644,8 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
     const std::string *scheduler_tasks_extension = extension(ChipSwimlaneExtensionSection::SchedulerTasks);
     const std::string *aicpu_lifecycle_extension = extension(ChipSwimlaneExtensionSection::AicpuLifecycleRecords);
     constexpr bool calendar =
-        std::string_view{SIMPLER_RUNTIME_NAME} == "host_build_graph" &&
+        (std::string_view{SIMPLER_RUNTIME_NAME} == "host_build_graph" ||
+         std::string_view{SIMPLER_RUNTIME_NAME} == "percounter") &&
         (std::string_view{SIMPLER_PLATFORM_NAME} == "a5" || std::string_view{SIMPLER_PLATFORM_NAME} == "a5sim");
 
     // Every stream is independently useful for DFX. In particular, a legal

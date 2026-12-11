@@ -109,7 +109,8 @@ static inline HcclResult hccl_comm_destroy(HcclComm c) { return HcclCommDestroy(
 // process-global and per device-pair, so releasing them per allocation would
 // tear down a route a concurrent allocation still uses.
 #ifdef SIMPLER_RUNTIME_NAME
-static constexpr bool hbg_urma = std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph";
+static constexpr std::string_view runtime_name{SIMPLER_RUNTIME_NAME};
+static constexpr bool hbg_urma = runtime_name == "host_build_graph" || runtime_name == "percounter";
 #else
 static constexpr bool hbg_urma = false;
 #endif
