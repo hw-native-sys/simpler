@@ -11,6 +11,10 @@ deferred completion under the `tensormap_and_ringbuffer` runtime.
 | [`async_notify/`](async_notify/) | a2a3, a5 | A notification-counter producer releases its dependent consumers only after deferred completion. |
 | [`deferred_notify/`](deferred_notify/) | a2a3, a2a3sim, a5sim | A peer notification publishes the remote rank's mailbox contents before the consumer reads them. |
 | [`Network1 SDMA peer fetch`](../../a2a3/tensormap_and_ringbuffer/sdma_network1/test_sdma_remote_l2.py) | a2a3 | One L3 dispatches to a local and a remote L2. Worker-provided SDMA fetches 64 KiB of peer Device-domain data in both directions; dependent consumers and domain release are checked. |
+| [`L4 local SDMA peer fetch`](../../a2a3/tensormap_and_ringbuffer/sdma_l4_local/test_sdma_l4_local.py) | a2a3 | One L4 coordinates two local L3s, each owning one L2. SDMA fetches 64 KiB of peer Device-domain data in both directions; dependent consumers and domain release are checked. |
+
+The L4 local SDMA test is a `NODE` scene because all participants run on one
+Host. Its `sdma` marker selects the single-Host SDMA CI partition.
 
 These are runtime-mechanism tests rather than public communication-API
 tutorials. For a direct `Worker` communication-domain walkthrough, see
