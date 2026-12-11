@@ -72,7 +72,7 @@ bool graph_tensor_heap_extent_valid(const simpler::hbg::TensorData &tensor, uint
 
 // Each reader has its own launch-argument view. The scheduler needs only the
 // fanin rows and indices, retained in this execution after the view expires.
-bool copy_graph_fanin(GraphExecution &execution, const GraphImageView &image, const GraphImageValue &object) {
+bool prepare_graph_topology(GraphExecution &execution, const GraphImageView &image, const GraphImageValue &object) {
     const Graph &graph = object.graph;
     if (graph.task_count != execution.task_count || graph.edge_count != execution.edge_count) return false;
     int32_t *rows = execution.fanin_offsets;
@@ -100,6 +100,7 @@ bool copy_graph_fanin(GraphExecution &execution, const GraphImageView &image, co
             execution.fanin_indices[edge] = producer;
         }
     }
+    execution.topology_prepared = true;
     return true;
 }
 
@@ -188,10 +189,9 @@ bool graph_predicate_resolve(
     return true;
 }
 
-}  // namespace
-
-GraphExecution *graph_execution_initialize_shell(
-    ChipTaskSlotState &outer_slot, const GraphImageView &image, GraphArgumentStorage argument_storage
+GraphExecution *initialize_graph_shell(
+    ChipTaskSlotState &outer_slot, const GraphImageView &image, GraphArgumentStorage argument_storage,
+    GraphImageValue &object
 ) {
     if (outer_slot.task_kind != TaskKind::GRAPH) return nullptr;
     const auto &task = outer_slot.to_descriptor();
@@ -200,7 +200,6 @@ GraphExecution *graph_execution_initialize_shell(
     // The descriptor names the Graph by its offset inside this run's
     // section; the bytes are reached through the caller's own view of that
     // section and never through an address any other thread could hold.
-    GraphImageValue object{};
     if (!graph_image_decode_framed(image, task.graph_image_offset, &object)) {
         return nullptr;
     }
@@ -264,23 +263,36 @@ GraphExecution *graph_execution_initialize_shell(
     return execution;
 }
 
+}  // namespace
+
+GraphExecution *graph_execution_initialize_shell(
+    ChipTaskSlotState &outer_slot, const GraphImageView &image, GraphArgumentStorage argument_storage
+) {
+    GraphImageValue object{};
+    return initialize_graph_shell(outer_slot, image, argument_storage, object);
+}
+
 bool graph_execution_prepare_topology(GraphExecution &execution, const GraphImageView &image) {
     if (execution.topology_prepared) return true;
     GraphImageValue object{};
-    if (!graph_image_decode_framed(image, execution.graph_image_offset, &object) ||
-        !copy_graph_fanin(execution, image, object)) {
-        return false;
-    }
-    execution.topology_prepared = true;
-    return true;
+    return graph_image_decode_framed(image, execution.graph_image_offset, &object) &&
+           prepare_graph_topology(execution, image, object);
 }
 
 GraphExecution *graph_execution_localize(
     ChipTaskSlotState &outer_slot, const GraphImageView &image, GraphArgumentStorage argument_storage
 ) {
-    GraphExecution *execution = graph_execution_initialize_shell(outer_slot, image, argument_storage);
+    GraphImageValue object{};
+    return graph_execution_localize(outer_slot, image, argument_storage, object);
+}
+
+GraphExecution *graph_execution_localize(
+    ChipTaskSlotState &outer_slot, const GraphImageView &image, GraphArgumentStorage argument_storage,
+    GraphImageValue &object
+) {
+    GraphExecution *execution = initialize_graph_shell(outer_slot, image, argument_storage, object);
     if (execution == nullptr) return nullptr;
-    if (!graph_execution_prepare_topology(*execution, image)) {
+    if (!prepare_graph_topology(*execution, image, object)) {
         execution->retired_tasks.store(execution->task_count, std::memory_order_relaxed);
         graph_execution_mark_completed(*execution);
         outer_slot.graph_context = nullptr;

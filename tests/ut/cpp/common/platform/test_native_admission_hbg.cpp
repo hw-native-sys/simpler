@@ -1410,6 +1410,49 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageUsesRtsSnapshotThroughRepeatedReplay
     cleanup.dismiss();
 }
 
+TEST_F(NativeAdmissionTest, PreparedSchedulerGenerationsProtectRowsFromOtherLayoutsAndPrivateSamples) {
+    Runner runner;
+    SchedulerStorageResidency graph{128, 128, 384};
+    void *device = nullptr;
+    void *host = nullptr;
+    const auto acquire = [&](uint32_t slot, SchedulerStorageResidency &rows, std::shared_ptr<void> *owner = nullptr) {
+        return runner.acquire_scheduler_state_storage(
+            slot, 512, 128, &device, &host, SchedulerStorageKind::Execution, &rows, owner
+        );
+    };
+    ASSERT_EQ(acquire(0, graph), 0);
+    auto *original = static_cast<uint8_t *>(device);
+    void *record = graph.address;
+    ASSERT_NE(record, nullptr);
+    std::memset(record, 0x71, 128);
+    std::memset(original + graph.rows_begin, 0xd7, graph.rows_end - graph.rows_begin);
+    ASSERT_EQ(acquire(1, graph), 0);
+    EXPECT_EQ(device, original);
+    EXPECT_EQ(graph.address, record);
+    EXPECT_EQ(static_cast<uint8_t *>(record)[127], 0x71);
+    std::shared_ptr<void> owner;
+    ASSERT_EQ(acquire(2, graph, &owner), 0);
+    EXPECT_NE(device, original);
+    ASSERT_NE(graph.address, nullptr);
+    EXPECT_NE(graph.address, record);
+    EXPECT_EQ(static_cast<uint8_t *>(graph.address)[127], 0u);
+    EXPECT_TRUE(owner);
+
+    // A different captured upload covers part of the first preparation's row
+    // interval. Even if it stops before AICPU validation, the rows stay intact.
+    SchedulerStorageResidency other{128, 256, 384};
+    ASSERT_EQ(acquire(3, other), 0);
+    EXPECT_NE(device, original);
+    std::memset(device, 0xff, other.rows_begin);
+    runner.admission_poisoned = true;
+    EXPECT_NE(acquire(0, graph), 0);
+    EXPECT_EQ(graph.address, nullptr);
+    EXPECT_EQ(device, nullptr);
+    runner.admission_poisoned = false;
+    EXPECT_EQ(original[255], 0xd7);
+    EXPECT_EQ(static_cast<uint8_t *>(record)[127], 0x71);
+}
+
 TEST_F(NativeAdmissionTest, SchedulerScratchIsSharedAndProfilingStorageIsPrivate) {
     Runner runner;
     DfxRunConfig profiled;

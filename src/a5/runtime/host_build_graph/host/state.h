@@ -639,8 +639,11 @@ inline int publish_calendar_state(
     }
     void *device_state = nullptr;
     void *host_base = nullptr;
-    if (api->acquire_scheduler_state_storage(allocation_size, alignof(PercounterControl), &device_state, &host_base) !=
-            0 ||
+    SchedulerStorageResidency residency{sizeof(CalendarRowResidency), calendar_offset + calendar_upload, calendar_end};
+    if (api->acquire_scheduler_state_storage(
+            allocation_size, alignof(PercounterControl), &device_state, &host_base, SchedulerStorageKind::Execution,
+            &residency
+        ) != 0 ||
         device_state == nullptr || host_base == nullptr) {
         LOG_ERROR("A5 HBG calendar: failed to obtain %" PRIu64 " scheduler state bytes", allocation_size);
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -652,10 +655,12 @@ inline int publish_calendar_state(
         // prevent the next same-sized run from binding.
         void *sample_device = nullptr;
         void *sample_host = nullptr;
+        SchedulerStorageResidency sample_residency{residency.record_bytes, residency.rows_begin, residency.rows_end};
         const int rc = api->acquire_calendar_sample_storage(
-            allocation_size, alignof(PercounterControl), &sample_device, &sample_host, sample_owner
+            allocation_size, alignof(PercounterControl), &sample_device, &sample_host, sample_owner, &sample_residency
         );
         if (rc == 0 && sample_device != nullptr && sample_host != nullptr && sample_owner) {
+            residency = sample_residency;
             device_state = sample_device;
             host_base = sample_host;
         } else {
@@ -776,6 +781,7 @@ inline int publish_calendar_state(
 
     {
         auto *control = region_at<PercounterControl>(host_base, layout.control_offset);
+        control->row_residency_address = reinterpret_cast<uint64_t>(residency.address);
         control->calendar_sample_epoch = collect_sample ? api->run_epoch() : 0;
         control->calendar_sample_completed_epoch = 0;
         if (!urma_domains.empty()) {

@@ -484,12 +484,12 @@ public:
      * Same contract as the onboard runner's: grow-only per slot, host side
      * prepared before the "device" one (host memory here too), the previous
      * block kept when a replacement cannot be allocated, one failed-release
-     * record per slot that refuses further growth, and no clearing — the
-     * caller writes the whole range it uses before shipping it.
+     * record per slot that refuses further growth. Managed execution
+     * storage also protects its device-written calendar rows between launches.
      */
     int acquire_scheduler_state_storage(
         uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out,
-        SchedulerStorageKind kind
+        SchedulerStorageKind kind, SchedulerStorageResidency *residency = nullptr
     );
     std::shared_ptr<void> get_orchestration_scratch(uint32_t slot) const {
         return slot < orchestration_scratch_.size() ? orchestration_scratch_[slot] : std::shared_ptr<void>{};

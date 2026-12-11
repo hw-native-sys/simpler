@@ -145,6 +145,114 @@ TEST_F(RetainedSchedulerStorageTest, PreparedOwnerCanRetryFailedReleaseWithoutLo
     EXPECT_EQ(device.frees, frees);
 }
 
+TEST_F(RetainedSchedulerStorageTest, DeviceOnlyPrefixSurvivesCompatibleUploadsAndStartsZeroOnGrowth) {
+    int clears = 0;
+    auto acquire_rows = [&](size_t bytes, SchedulerStorageResidency &rows) {
+        return storage.acquire(
+            bytes, kAlign,
+            [&](size_t n) {
+                return device.alloc(n);
+            },
+            [&](void *p) {
+                return device.free(p);
+            },
+            &device_out, &host_out, &rows,
+            [&](void *p, size_t n) {
+                EXPECT_EQ(n, kAlign);
+                std::memset(p, 0, n);
+                ++clears;
+                return 0;
+            }
+        );
+    };
+    SchedulerStorageResidency rows{kAlign, 256, 512};
+    ASSERT_EQ(acquire_rows(1024, rows), RetainedSchedulerStorage::Status::Ok);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(rows.address) % kAlign, 0u);
+    ASSERT_EQ(static_cast<std::byte *>(rows.address) + kAlign, device_out);
+    EXPECT_EQ(storage.device_bytes(), 1024 + kAlign);
+    std::vector<std::byte> zero(kAlign);
+    EXPECT_EQ(std::memcmp(rows.address, zero.data(), kAlign), 0);
+    std::memset(rows.address, 0xa5, kAlign);
+    std::memset(host_out, 0xa1, 1024);
+    std::memcpy(device_out, host_out, rows.rows_begin);
+    std::memcpy(
+        static_cast<std::byte *>(device_out) + rows.rows_end, static_cast<std::byte *>(host_out) + rows.rows_end,
+        1024 - rows.rows_end
+    );
+    void *first = device_out;
+    EXPECT_EQ(acquire_rows(768, rows), RetainedSchedulerStorage::Status::Ok);
+    EXPECT_EQ(device_out, first);
+    EXPECT_EQ(static_cast<uint8_t *>(rows.address)[kAlign - 1], 0xa5);
+    EXPECT_EQ(clears, 1);
+    SchedulerStorageResidency ordinary{kAlign, 64, 64};
+    ASSERT_EQ(acquire_rows(128, ordinary), RetainedSchedulerStorage::Status::Ok);
+    EXPECT_EQ(ordinary.address, rows.address);
+    ASSERT_EQ(acquire_rows(1024, rows), RetainedSchedulerStorage::Status::Ok);
+    EXPECT_EQ(clears, 1);
+    ASSERT_EQ(acquire_rows(2048, rows), RetainedSchedulerStorage::Status::Ok);
+    EXPECT_EQ(clears, 2);
+    EXPECT_EQ(std::memcmp(rows.address, zero.data(), kAlign), 0);
+}
+
+TEST_F(RetainedSchedulerStorageTest, RecycledDeviceAddressCannotInheritItsOldRecord) {
+    alignas(kAlign) std::byte memory[512]{};
+    SchedulerStorageResidency rows{kAlign, 64, 128};
+    auto acquire_rows = [&] {
+        return storage.acquire_device(
+            256, kAlign,
+            [&](size_t bytes) -> void * {
+                return bytes <= sizeof(memory) ? memory : nullptr;
+            },
+            [](void *) {
+                return 0;
+            },
+            &device_out, &rows,
+            [](void *p, size_t n) {
+                std::memset(p, 0, n);
+                return 0;
+            }
+        );
+    };
+    ASSERT_EQ(acquire_rows(), RetainedSchedulerStorage::Status::Ok);
+    std::memset(rows.address, 0xf3, rows.record_bytes);
+    void *first = device_out;
+    storage.abandon();
+    ASSERT_EQ(acquire_rows(), RetainedSchedulerStorage::Status::Ok);
+    EXPECT_EQ(device_out, first);
+    EXPECT_EQ(static_cast<uint8_t *>(rows.address)[0], 0u);
+}
+
+TEST_F(RetainedSchedulerStorageTest, FailedPrefixInitializationPreservesThePreviousGeneration) {
+    SchedulerStorageResidency rows{kAlign, 128, 256};
+    const auto get = [&](size_t bytes, bool fail_clear) {
+        return storage.acquire_device(
+            bytes, kAlign,
+            [&](size_t n) {
+                return device.alloc(n);
+            },
+            [&](void *p) {
+                return device.free(p);
+            },
+            &device_out, &rows,
+            [&](void *p, size_t n) {
+                if (fail_clear) return -1;
+                std::memset(p, 0, n);
+                return 0;
+            }
+        );
+    };
+    ASSERT_EQ(get(512, false), RetainedSchedulerStorage::Status::Ok);
+    void *first = device_out;
+    std::memset(rows.address, 0x84, kAlign);
+    ASSERT_EQ(get(1024, true), RetainedSchedulerStorage::Status::DeviceUnavailable);
+    EXPECT_EQ(device_out, nullptr);
+    EXPECT_EQ(rows.address, nullptr);
+    EXPECT_EQ(device.live.size(), 1u);
+    ASSERT_EQ(get(512, true), RetainedSchedulerStorage::Status::Ok);
+    EXPECT_EQ(device_out, first);
+    EXPECT_EQ(static_cast<uint8_t *>(rows.address)[0], 0x84);
+}
+
 TEST_F(RetainedSchedulerStorageTest, AFirstAcquireAllocatesBothSidesAligned) {
     ASSERT_EQ(acquire(4096), RetainedSchedulerStorage::Status::Ok);
     EXPECT_EQ(device.allocs, 1);

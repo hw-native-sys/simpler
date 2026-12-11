@@ -81,8 +81,10 @@ inline void percounter_reset_calendar_notifications(const CalendarRangeHeader &c
  * partial bring-up must fail here rather than place lanes on clusters that do
  * not exist.
  */
-inline int32_t
-percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uint64_t scheduler_timeout_cycles) {
+inline int32_t percounter_post_handshake_init(
+    Runtime *runtime, AicoreLifecycle &lifecycle, uint64_t scheduler_timeout_cycles, bool &has_large_graph_invocations,
+    bool &reuse_calendar_rows
+) {
     PercounterControl *control = percounter_control(runtime);
     if (control == nullptr || runtime->dev.host_total_tasks < 0) return -1;
 
@@ -153,7 +155,8 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
     auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, offset);
     cache_invalidate_range(calendar, sizeof(*calendar));
     if (calendar->worker_count != static_cast<uint32_t>(aic_count) * PLATFORM_CORES_PER_BLOCKDIM ||
-        !validate_calendar_assembly(control, *calendar) ||
+        control->row_residency_address % alignof(CalendarRowResidency) != 0 ||
+        !validate_calendar_assembly(control, *calendar, has_large_graph_invocations) ||
         !calendar_span<uint64_t>(calendar->notify_slots_offset, calendar->notify_slots_count, calendar->source_bytes)) {
         LOG_ERROR("A5 HBG calendar: invalid execution image or worker topology");
         return -1;
@@ -197,6 +200,7 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
             }
         }
     }
+    reuse_calendar_rows = select_calendar_row_residency(control, *calendar);
     percounter_reset_calendar_notifications(*calendar);
     wmb();
     LOG_INFO("A5 HBG calendar: topology %d clusters x %d AIV", aic_count, PLATFORM_AIV_CORES_PER_BLOCKDIM);

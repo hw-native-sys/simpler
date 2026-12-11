@@ -631,12 +631,13 @@ public:
     );
     /**
      * Prepare slot-local initialization bytes and select a device destination.
-     * Serialized launches share a capacity-fitting scratch destination.
+     * Serialized launches share scratch when capacity and the device-written row span fit.
      * Profiling storage remains private to the run through readback.
      */
     int acquire_scheduler_state_storage(
         uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **device_out, void **host_out,
-        SchedulerStorageKind kind, std::shared_ptr<void> *sample_owner = nullptr
+        SchedulerStorageKind kind, SchedulerStorageResidency *residency = nullptr,
+        std::shared_ptr<void> *sample_owner = nullptr
     );
     void submit_calendar_feedback(std::function<void()> feedback);
     virtual int

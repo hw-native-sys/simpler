@@ -1584,8 +1584,9 @@ void DeviceRunnerBase::get_graph_staging(uint32_t pipeline_slot, void **addr, si
 
 int DeviceRunnerBase::acquire_scheduler_state_storage(
     uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out,
-    SchedulerStorageKind kind, std::shared_ptr<void> *sample_owner
+    SchedulerStorageKind kind, SchedulerStorageResidency *residency, std::shared_ptr<void> *sample_owner
 ) {
+    if (residency != nullptr) residency->address = nullptr;
     if (device_out != nullptr) *device_out = nullptr;
     if (host_out != nullptr) *host_out = nullptr;
     if (pipeline_slot >= scheduler_state_storage_.size()) return -1;
@@ -1623,7 +1624,10 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
         [this](void *ptr) {
             return mem_alloc_.free(ptr);
         },
-        device_out
+        device_out, residency,
+        [this](void *prefix, size_t length) {
+            return device_memset(prefix, 0, length);
+        }
     );
     if (status == RetainedSchedulerStorage::Status::Ok) {
         if (private_generation) retired_prepared_schedulers_.push_back(storage);
@@ -4726,7 +4730,7 @@ int DeviceRunnerBase::retain_prepared_run_resources(
     auto &scheduler_storage = scheduler_state_storage_[slot];
     auto &scheduler = scheduler_storage.execution.device;
     auto &scheduler_profile = scheduler_storage.profiling.device;
-    if (scheduler) cost.scheduler_bytes = scheduler->device_capacity();
+    if (scheduler) cost.scheduler_bytes = scheduler->device_bytes();
     if (scheduler_profile) cost.reported_bytes = scheduler_profile->device_capacity();
     {
         std::lock_guard<std::mutex> result_lock(run_result_mu_);

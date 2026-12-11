@@ -18,6 +18,115 @@ namespace simpler::percounter {
 
 namespace {
 
+// Fast 128-bit 4-lane avalanche hash over the little-endian calendar wire representation.
+// Processes 32 bytes per iteration to keep Host bind overhead under ~50 us on large calendars.
+class CalendarRecipeHash {
+public:
+    CalendarRecipeHash() = default;
+
+    void append(const void *data, size_t size) {
+        const auto *source = static_cast<const uint8_t *>(data);
+        bytes_ += size;
+        if (used_ != 0) {
+            const size_t take = std::min(size, sizeof(tail_) - used_);
+            std::memcpy(tail_ + used_, source, take);
+            used_ += take;
+            source += take;
+            size -= take;
+            if (used_ == sizeof(tail_)) {
+                absorb_block(tail_);
+                used_ = 0;
+            }
+        }
+        while (size >= sizeof(tail_)) {
+            absorb_block(source);
+            source += sizeof(tail_);
+            size -= sizeof(tail_);
+        }
+        if (size != 0) {
+            std::memcpy(tail_, source, size);
+            used_ = size;
+        }
+    }
+
+    void finish(uint64_t (&digest)[2]) {
+        if (used_ != 0) {
+            std::memset(tail_ + used_, 0, sizeof(tail_) - used_);
+            absorb_block(tail_);
+            used_ = 0;
+        }
+        uint64_t lo = mix64(s0_ ^ bytes_ ^ 0x9e3779b97f4a7c15ULL);
+        uint64_t hi = mix64(s1_ ^ (bytes_ * 0xbf58476d1ce4e5b9ULL) ^ 0x243f6a8885a308d3ULL);
+        lo = mix64(lo ^ rotl(s2_, 17) ^ s3_);
+        hi = mix64(hi ^ rotl(s3_, 29) ^ s2_);
+        lo = mix64(lo ^ hi);
+        hi = mix64(hi ^ rotl(lo, 31));
+        digest[0] = lo;
+        digest[1] = hi;
+    }
+
+private:
+    static constexpr uint64_t kMul0 = 0x9e3779b185ebca87ULL;
+    static constexpr uint64_t kMul1 = 0xc2b2ae3d27d4eb4fULL;
+    static constexpr uint64_t kMul2 = 0x165667b19e3779f9ULL;
+    static constexpr uint64_t kMul3 = 0x85ebca77c2b2ae63ULL;
+
+    uint64_t s0_{0x243f6a8885a308d3ULL};
+    uint64_t s1_{0x13198a2e03707344ULL};
+    uint64_t s2_{0xa4093822299f31d0ULL};
+    uint64_t s3_{0x082efa98ec4e6c89ULL};
+    uint64_t bytes_{0};
+    uint8_t tail_[32]{};
+    size_t used_{0};
+
+    static inline uint64_t rotl(uint64_t v, unsigned bits) { return (v << bits) | (v >> (64 - bits)); }
+
+    static inline uint64_t mix64(uint64_t v) {
+        v ^= v >> 30;
+        v *= 0xbf58476d1ce4e5b9ULL;
+        v ^= v >> 27;
+        v *= 0x94d049bb133111ebULL;
+        return v ^ (v >> 31);
+    }
+
+    static inline uint64_t load_le64(const uint8_t *p) {
+        uint64_t v;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    }
+
+    inline void absorb_block(const uint8_t *p) {
+        s0_ = rotl(s0_ ^ (load_le64(p + 0) * kMul0), 27) * kMul1;
+        s1_ = rotl(s1_ ^ (load_le64(p + 8) * kMul1), 31) * kMul2;
+        s2_ = rotl(s2_ ^ (load_le64(p + 16) * kMul2), 29) * kMul3;
+        s3_ = rotl(s3_ ^ (load_le64(p + 24) * kMul3), 33) * kMul0;
+        s0_ ^= s2_ >> 19;
+        s1_ ^= s3_ >> 23;
+        s2_ ^= s1_ >> 17;
+        s3_ ^= s0_ >> 21;
+    }
+};
+
+void stamp_calendar_row_recipe(RangeCalendarImage &image, CalendarRangeHeader &header) {
+    CalendarRecipeHash hash;
+    const uint32_t layout[]{header.source_bytes,        header.execution_bytes, header.worker_count,
+                            header.boundary_count,      header.range_count,     header.lanes_offset,
+                            header.worker_index_offset, header.range_offset,    header.sample_index_offset};
+    hash.append(layout, sizeof(layout));
+    const auto *source = image.bytes.data();
+    hash.append(source + header.lanes_offset, header.worker_count * sizeof(CalendarLane));
+    hash.append(source + header.worker_index_offset, (header.worker_count + 1) * sizeof(uint32_t));
+    hash.append(source + header.range_offset, header.range_count * sizeof(CalendarRange));
+    for (uint32_t i = 0; i < header.range_count; ++i) {
+        const auto range = image.load<CalendarRange>(header.range_offset + i * sizeof(CalendarRange));
+        hash.append(source + range.rows_offset, range.row_count * sizeof(CalendarExecutionRow));
+    }
+    if (header.sample_index_offset != 0)
+        hash.append(source + header.sample_index_offset, header.range_count * sizeof(uint32_t));
+    hash.finish(header.row_recipe_hash);
+    image.store(0, header);
+}
+
 uint64_t range_add_command(const PercounterCounter &counter) {
     return a5_soc_sram_add_address(counter.completion_notify_address);
 }
@@ -145,6 +254,8 @@ bool bind_range_calendar(
         extra.predicate_address = counters[patch.global_task].predicate_address;
         image.store(patch.offset, extra);
     }
+    // Stamp the immutable row-assembly recipe (final rows reference exit waits by offset/count only).
+    if (header.boundary_count != 0) stamp_calendar_row_recipe(image, header);
     return true;
 }
 

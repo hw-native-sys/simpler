@@ -178,17 +178,20 @@ public:
     static RetainedSchedulerStorage::Status acquire_scheduler(
         std::shared_ptr<RetainedSchedulerStorage> &cache,
         std::vector<std::shared_ptr<RetainedSchedulerStorage>> &retired, size_t bytes, size_t alignment,
-        Allocate allocate, Free free, void **device_out
+        Allocate allocate, Free free, void **device_out, SchedulerStorageResidency *residency = nullptr,
+        const RetainedSchedulerStorage::ClearPrefix &clear = {}
     ) {
-        if (cache && (cache.use_count() == 1 || cache->covers_device(bytes, alignment)))
-            return cache->acquire_device(bytes, alignment, allocate, free, device_out);
-        // A launch can keep naming a smaller generation after a successor grows.
-        if (cache) retired.reserve(retired.size() + 1);
+        if (cache && (cache.use_count() == 1 || cache->covers_device(bytes, alignment, residency)))
+            return cache->acquire_device(bytes, alignment, allocate, free, device_out, residency, clear);
+        // A captured launch can keep naming its generation after a resize or layout change.
+        retired.reserve(retired.size() + 1);
         auto next = std::make_shared<RetainedSchedulerStorage>();
-        const auto status = next->acquire_device(bytes, alignment, allocate, free, device_out);
+        const auto status = next->acquire_device(bytes, alignment, allocate, free, device_out, residency, clear);
         if (status == RetainedSchedulerStorage::Status::Ok) {
             if (cache) retired.push_back(cache);
             cache = std::move(next);
+        } else if (next->held_after_failed_release()) {
+            retired.push_back(std::move(next));
         }
         return status;
     }

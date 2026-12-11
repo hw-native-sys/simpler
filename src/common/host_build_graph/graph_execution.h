@@ -270,6 +270,11 @@ GraphExecution *graph_execution_localize(
     ChipTaskSlotState &outer_slot, const GraphImageView &image,
     GraphArgumentStorage argument_storage = GraphArgumentStorage::SCALARS
 );
+// Returns the framed object decoded from this reader's view for immediate materialization.
+GraphExecution *graph_execution_localize(
+    ChipTaskSlotState &outer_slot, const GraphImageView &image, GraphArgumentStorage argument_storage,
+    GraphImageValue &object
+);
 GraphMaterializeResult graph_execution_materialize_slice(
     ChipTaskSlotState &outer_slot, GraphExecution &execution, const GraphImageView &image, int32_t max_tasks,
     int32_t *tasks_materialized = nullptr

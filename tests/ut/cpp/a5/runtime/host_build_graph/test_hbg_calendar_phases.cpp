@@ -2533,6 +2533,61 @@ TEST(CalendarPhases, KeepsHardwareCompletionWithinRepeatedGraphPhases) {
     EXPECT_EQ(consumer.wait_count, 0U);
 }
 
+TEST(CalendarPhases, BoundRowRecipeHashesExactSpans) {
+    RangeCalendarImage image;
+    CalendarRangeHeader header{};
+    image.bytes.resize(sizeof(header));
+    header.worker_count = header.boundary_count = header.range_count = 1;
+    header.lanes_offset = image.allocate<CalendarLane>(1);
+    header.worker_index_offset = image.append_table(std::array<uint32_t, 2>{0, 1});
+    header.range_offset = image.allocate<CalendarRange>(1);
+    const auto rows = image.allocate<CalendarExecutionRow>(1);
+    const auto waits = image.allocate<CalendarWait>(1);
+    header.sample_index_offset = image.allocate<uint32_t>(1);
+    header.notify_slots_offset = image.allocate<uint64_t>(1);
+    header.notify_slots_count = 1;
+    const auto sample = image.allocate<CalendarTiming>(1);
+    const auto dispatch = image.allocate<CalendarDispatchLine>(CALENDAR_DISPATCH_REPLICAS);
+    header.boundary_arrivals_offset = image.allocate<uint64_t>(1);
+    header.source_bytes = image.bytes.size();
+    const uint32_t final_rows = CHIP_ALIGN_UP(header.source_bytes, 128);
+    const uint32_t diagnostics = CHIP_ALIGN_UP(final_rows + 2 * sizeof(CalendarExecutionRow), 128);
+    header.execution_bytes = diagnostics + 2 * sizeof(CalendarRowDiagnostics);
+    image.store(header.lanes_offset, CalendarLane{final_rows, 2, 2, diagnostics, waits, 1, 0, 0});
+    image.store(header.range_offset, CalendarRange{rows, 1, dispatch, 7, waits, 1, 1, 0, sizeof(CalendarDispatchLine)});
+    image.store(rows, CalendarExecutionRow{0, 0, 0, 1, 0, 0});
+    image.store(waits, CalendarWait{0x1021, 4});
+    image.store(header.sample_index_offset, sample);
+    image.store(0, header);
+
+    PercounterControl control{};
+    const auto recipe = [&] {
+        EXPECT_TRUE(bind_range_calendar(image, {}, &control, {0x1000}));
+        const auto bound = image.load<CalendarRangeHeader>(0);
+        return std::array<uint64_t, 2>{bound.row_recipe_hash[0], bound.row_recipe_hash[1]};
+    };
+    // Deterministic 128-bit digest of the 132 immutable row-recipe wire bytes.
+    // Dynamic leased notification addresses inside CalendarWait and CalendarDispatch do not affect final rows.
+    const auto expected = recipe();
+    ASSERT_NE(expected, (std::array<uint64_t, 2>{0, 0}));
+    ASSERT_EQ(recipe(), expected);
+    image.store(dispatch, CalendarDispatch{0xa000, 0xb000, 0, 0, 0});
+    EXPECT_EQ(recipe(), expected);
+    image.store(waits, CalendarWait{0x2041, 8});
+    EXPECT_EQ(recipe(), expected);
+    for (uint32_t offset :
+         {rows, header.lanes_offset + static_cast<uint32_t>(offsetof(CalendarLane, diagnostics_offset)),
+          header.worker_index_offset,
+          header.range_offset + static_cast<uint32_t>(offsetof(CalendarRange, exit_wait_offset)),
+          header.range_offset + static_cast<uint32_t>(offsetof(CalendarRange, sequence_base)),
+          header.sample_index_offset}) {
+        SCOPED_TRACE(offset);
+        image.bytes[offset] ^= std::byte{1};
+        EXPECT_NE(recipe(), expected);
+        image.bytes[offset] ^= std::byte{1};
+    }
+}
+
 TEST(CalendarPhases, SameBoundariesOnActiveAndEmptyLanes) {
     const BodyTaskShape cube{1, false, false, 1, 1};
     BodyTaskShape deferred_cube = cube;
@@ -2588,7 +2643,7 @@ TEST(CalendarPhases, SameBoundariesOnActiveAndEmptyLanes) {
     for (uint32_t worker = 0; worker < header.worker_count; ++worker) {
         SCOPED_TRACE(worker);
         constexpr uint32_t replica = CALENDAR_DISPATCH_REPLICAS - 1;
-        ASSERT_TRUE(assemble_calendar_lane(base, wire, worker, replica));
+        ASSERT_TRUE(prepare_calendar_lane<true>(base, wire, worker, replica));
         const auto &lane = lanes[worker];
         EXPECT_EQ(lane.dispatch_replica_stride, 0U);
         std::vector<uint32_t> expected_dispatches;
@@ -2627,7 +2682,7 @@ TEST(CalendarPhases, SameBoundariesOnActiveAndEmptyLanes) {
         if (worker != 0) EXPECT_EQ(lane.business_end, 0U);
     }
     --lanes[0].row_count;
-    EXPECT_FALSE(assemble_calendar_lane(base, wire, 0, 0));
+    EXPECT_FALSE(prepare_calendar_lane<true>(base, wire, 0, 0));
 }
 
 TEST(CalendarPhases, AssembledLaneHintsFollowBusinessRowsAcrossControls) {
@@ -2664,7 +2719,7 @@ TEST(CalendarPhases, AssembledLaneHintsFollowBusinessRowsAcrossControls) {
     const auto &wire = *reinterpret_cast<const CalendarRangeHeader *>(base);
     const auto *lanes = reinterpret_cast<const CalendarLane *>(base + wire.lanes_offset);
     for (uint32_t worker = 0; worker < 2; ++worker) {
-        ASSERT_TRUE(assemble_calendar_lane(base, wire, worker, 0));
+        ASSERT_TRUE(prepare_calendar_lane<true>(base, wire, worker, 0));
         const auto &lane = lanes[worker];
         const auto *rows = reinterpret_cast<const CalendarExecutionRow *>(base + lane.rows_offset);
         std::vector<CalendarExecutionRow> business;

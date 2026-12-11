@@ -764,8 +764,9 @@ void SimDeviceRunnerBase::get_graph_staging(uint32_t pipeline_slot, void **addr,
 
 int SimDeviceRunnerBase::acquire_scheduler_state_storage(
     uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out,
-    SchedulerStorageKind kind
+    SchedulerStorageKind kind, SchedulerStorageResidency *residency
 ) {
+    if (residency != nullptr) residency->address = nullptr;
     if (device_out != nullptr) *device_out = nullptr;
     if (host_out != nullptr) *host_out = nullptr;
     if (pipeline_slot >= scheduler_state_storage_.size()) return -1;
@@ -783,7 +784,10 @@ int SimDeviceRunnerBase::acquire_scheduler_state_storage(
         [this](void *ptr) {
             return mem_alloc_.free(ptr);
         },
-        device_out, host_out
+        device_out, host_out, residency,
+        [this](void *prefix, size_t length) {
+            return device_memset(prefix, 0, length);
+        }
     );
     if (status == RetainedSchedulerStorage::Status::Ok) return 0;
     LOG_ERROR(

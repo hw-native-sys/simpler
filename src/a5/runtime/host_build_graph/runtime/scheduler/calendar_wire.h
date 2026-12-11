@@ -96,7 +96,31 @@ struct CalendarRangeHeader {
     uint32_t source_bytes{0};
     uint32_t execution_bytes{0};
     uint64_t progress_notify{0};
+#if !defined(__CCE_AICORE__)
+    // Host and AICPU own the assembly recipe. Lanes read only the preceding wire prefix.
+    uint64_t row_recipe_hash[2]{};
+#endif
 };
+
+#if !defined(__CCE_AICORE__)
+inline constexpr uint64_t kCalendarRowResidencyMagic = 0x43414c524f575331ULL;
+
+// Device-owned receipt for the last complete assembly in this allocation.
+struct alignas(128) CalendarRowResidency {
+    uint64_t magic;
+    uint64_t device_base;
+    uint64_t calendar_offset;
+    uint32_t source_bytes;
+    uint32_t execution_bytes;
+    uint32_t worker_count;
+    uint32_t boundary_count;
+    uint32_t range_count;
+    uint64_t row_recipe_hash[2];
+    uint8_t dispatch_replica_by_worker[PLATFORM_MAX_CORES];
+};
+static_assert(sizeof(CalendarRowResidency) == 256 && alignof(CalendarRowResidency) == 128);
+static_assert(std::is_trivially_copyable_v<CalendarRowResidency> && std::is_standard_layout_v<CalendarRowResidency>);
+#endif
 
 struct CalendarRange {
     uint32_t rows_offset;
@@ -291,7 +315,11 @@ struct CalendarDispatchPatch {
     uint32_t dispatch_replica_stride;
 };
 
+#if defined(__CCE_AICORE__)
 static_assert(sizeof(CalendarRangeHeader) == 72);
+#else
+static_assert(offsetof(CalendarRangeHeader, row_recipe_hash) == 72 && sizeof(CalendarRangeHeader) == 88);
+#endif
 static_assert(std::is_trivially_copyable_v<CalendarRangeHeader> && std::is_standard_layout_v<CalendarRangeHeader>);
 static_assert(sizeof(CalendarRange) == 36);
 static_assert(sizeof(CalendarLane) == 32);

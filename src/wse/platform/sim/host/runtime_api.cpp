@@ -252,7 +252,7 @@ acquire_retained_temp(void *runner_ctx, uint32_t pipeline_slot, size_t bytes, vo
 
 static int acquire_scheduler_state_storage(
     void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out,
-    SchedulerStorageKind kind
+    SchedulerStorageKind kind, SchedulerStorageResidency *
 ) {
     if (runner_ctx == nullptr || kind == SchedulerStorageKind::Profiling) return -1;
     return guarded_runner_call<&WseHostRunner::acquire_scheduler_state_storage>(
