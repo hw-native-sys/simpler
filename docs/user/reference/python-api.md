@@ -25,7 +25,7 @@ from simpler_setup import KernelCompiler, SceneTestCase, scene_test
 ## `Worker`
 
 ```python
-Worker(level: int, *, device_ips=None, deployment=None, **config)
+Worker(level: int, *, device_ips=None, deployment=None, disable_pgo=False, **config)
 ```
 
 The recognized placement and configuration keys are:
@@ -40,6 +40,7 @@ The recognized placement and configuration keys are:
 | `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
 | `num_sub_workers` | L3+ | number of host-side Python SubWorkers |
 | `enable_sdma` | a2a3 | provisions the SDMA workspace; defaults to `False` |
+| `disable_pgo` | A5 HBG L2/L3, including simulation | uses static calendars for temporary diagnostics; defaults to `False` |
 | `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal HOST argument staging (retained temporary storage, and read-only input staging on A2/A3 HBG) and three pooled arenas; both owned and borrowed contexts manage these regions by default |
 | `heap_ring_size` | all | heap ring sizing |
 | `remote_heap_ring_size`, `remote_session_timeout_s` | L4 | remote-session sizing and timeout |

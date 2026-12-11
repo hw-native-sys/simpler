@@ -538,7 +538,9 @@ public:
         std::vector<ArgDirection> signature
     );
     int unregister_callable(int32_t callable_id);
-    std::shared_ptr<void> acquire_callable_calendar_cache(int32_t callable_id, std::shared_ptr<void> (*factory)());
+    std::shared_ptr<void>
+    acquire_callable_host_state(int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory);
+    void disable_calendar_pgo() { calendar_pgo_disabled_ = true; }
     bool has_callable(int32_t callable_id) const;
 
     /**
@@ -1212,6 +1214,7 @@ protected:
         void *host_dlopen_handle{nullptr};
         void *host_orch_func_ptr{nullptr};
         std::shared_ptr<void> calendar_cache;
+        std::shared_ptr<void> graph_config_structures;
     };
     std::unordered_map<int32_t, CallableState> callables_;
     // Held by every registration/unregistration entry point and by
@@ -1219,6 +1222,7 @@ protected:
     // an explicit-ID claim of the same slot; runs, initialization and destroy
     // are serialized by their callers instead.
     std::mutex callable_registration_mu_;
+    bool calendar_pgo_disabled_{false};
     std::unordered_set<int32_t> aicpu_seen_callable_ids_;
     size_t aicpu_dlopen_total_{0};
     size_t host_dlopen_total_{0};

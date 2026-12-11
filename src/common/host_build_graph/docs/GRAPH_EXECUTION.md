@@ -149,8 +149,9 @@ and Graph after checking the current task structure and available cores. Each
 invocation binds its own Graph and arguments. The Graph cache uses
 the Graph identity and Config independently of the Calendar bucket.
 
-A5 HBG also checks the recorded body structure across binds of the
-same Callable. Equal Configs for a Graph ID must produce the same task layout.
+A5 HBG checks the recorded body structure across binds of the same Callable,
+including when online Calendar PGO is disabled. Equal Configs for a Graph ID
+must produce the same task layout.
 If a tensor shape controls a construction choice such as the block count,
 include that choice in the Config. A mismatch fails bind before Calendar
 lookup or training, including submissions with no bucket or a different bucket.

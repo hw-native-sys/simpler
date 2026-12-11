@@ -178,6 +178,7 @@ int copy_in_run_inputs_impl(const Runtime *runtime, const HostApi *api);
 int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched);
 const std::function<void(const HostApi &)> *runtime_completion_feedback_impl(const Runtime *runtime)
     __attribute__((weak));
+int runtime_calendar_pgo_supported_impl(void) __attribute__((weak));
 /**
  * End the tensor bindings the bind recorded, releasing each the way its
  * provenance requires.
@@ -479,9 +480,10 @@ static void set_prepare_plan(void *runner_ctx, uint32_t slot, uint64_t epoch, st
     static_cast<DeviceRunnerBase *>(runner_ctx)->set_prepare_plan(slot, epoch, std::move(plan));
 }
 
-static std::shared_ptr<void>
-acquire_callable_calendar_cache(void *runner_ctx, int32_t callable_id, HostCalendarCacheFactory factory) {
-    return static_cast<DeviceRunnerBase *>(runner_ctx)->acquire_callable_calendar_cache(callable_id, factory);
+static std::shared_ptr<void> acquire_callable_host_state(
+    void *runner_ctx, int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory
+) {
+    return static_cast<DeviceRunnerBase *>(runner_ctx)->acquire_callable_host_state(callable_id, kind, factory);
 }
 
 static int
@@ -756,7 +758,7 @@ static const HostApiOps g_host_api_ops = {
     .acquire_scheduler_notifications = acquire_scheduler_notifications,
     .launch_owns_execution_image = true,
     .stage_owned_references = stage_owned_references,
-    .acquire_callable_calendar_cache = acquire_callable_calendar_cache,
+    .acquire_callable_host_state = acquire_callable_host_state,
     .acquire_calendar_sample_storage = acquire_calendar_sample_storage,
 };
 
@@ -3729,6 +3731,20 @@ int simpler_abort_run_plan_ctx(DeviceContextHandle ctx, uint32_t pipeline_slot, 
     if (ctx == NULL) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     try {
         return static_cast<DeviceRunnerBase *>(ctx)->abort_run_plan(pipeline_slot, run_epoch);
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int simpler_disable_calendar_pgo_ctx(DeviceContextHandle ctx) {
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (runtime_calendar_pgo_supported_impl == nullptr || runtime_calendar_pgo_supported_impl() == 0)
+        return PTO_RUNTIME_ERR_UNSUPPORTED;
+    auto *runner = static_cast<DeviceRunnerBase *>(ctx);
+    try {
+        if (runner->execution_mode_latch().is_latched()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        runner->disable_calendar_pgo();
+        return 0;
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }

@@ -33,6 +33,93 @@ from simpler.task_interface import (
     Tensor,
     TensorArgType,
 )
+from simpler.worker import Worker
+
+from simpler_setup.runtime_builder import RuntimeBuilder
+
+
+@pytest.mark.parametrize("disable_pgo", [None, 1, "true"])
+def test_worker_rejects_non_boolean_disable_pgo(disable_pgo):
+    with pytest.raises(TypeError, match="disable_pgo must be a bool"):
+        Worker(level=2, platform="a5sim", runtime="host_build_graph", disable_pgo=disable_pgo)
+    with pytest.raises(TypeError, match="disable_pgo must be a bool"):
+        ChipWorker().init(device_id=0, bins=None, disable_pgo=disable_pgo)
+
+
+@pytest.mark.parametrize(
+    ("level", "platform", "runtime"),
+    [
+        (1, "a5sim", "host_build_graph"),
+        (2, "a2a3sim", "host_build_graph"),
+        (3, "a5sim", "tensormap_and_ringbuffer"),
+    ],
+)
+def test_worker_rejects_disabling_pgo_outside_a5_hbg(level, platform, runtime):
+    with pytest.raises(ValueError, match="requires an A5 host_build_graph Worker at level 2 or 3"):
+        Worker(level=level, platform=platform, runtime=runtime, disable_pgo=True)
+
+
+@pytest.mark.parametrize(
+    ("platform", "runtime"),
+    [
+        pytest.param("a2a3sim", "host_build_graph", marks=pytest.mark.ut_arches("a2a3")),
+        pytest.param("a5sim", "tensormap_and_ringbuffer", marks=pytest.mark.ut_arches("a5")),
+    ],
+)
+def test_chip_worker_rejects_disabling_pgo_on_unsupported_runtime(platform, runtime):
+    bins = RuntimeBuilder(platform).get_binaries(runtime)
+    worker = ChipWorker()
+    try:
+        with pytest.raises(RuntimeError, match="this runtime module cannot disable Calendar PGO"):
+            worker.init(device_id=0, bins=bins, disable_pgo=True)
+        assert not worker.initialized
+        worker.init(device_id=0, bins=bins)
+        assert worker.initialized
+    finally:
+        worker.finalize()
+    assert not worker.initialized
+
+
+@pytest.mark.ut_arches("a5")
+def test_calendar_pgo_c_api_rejects_late_changes():
+    bins = RuntimeBuilder("a5sim").get_binaries("host_build_graph")
+    ctypes.CDLL(str(bins.sim_context_path), mode=ctypes.RTLD_GLOBAL)
+    runtime = ctypes.CDLL(str(bins.host_path), mode=ctypes.RTLD_LOCAL)
+    pointer, size = ctypes.c_void_p, ctypes.c_size_t
+    runtime.create_device_context.argtypes = []
+    runtime.create_device_context.restype = pointer
+    runtime.destroy_device_context.argtypes = [pointer]
+    runtime.destroy_device_context.restype = None
+    runtime.simpler_disable_calendar_pgo_ctx.argtypes = [pointer]
+    runtime.simpler_disable_calendar_pgo_ctx.restype = ctypes.c_int
+    runtime.simpler_init.argtypes = [
+        pointer,
+        ctypes.c_int,
+        pointer,
+        size,
+        pointer,
+        size,
+        pointer,
+        size,
+        pointer,
+        ctypes.c_int,
+        pointer,
+        ctypes.c_uint64,
+    ]
+    runtime.simpler_init.restype = ctypes.c_int
+    runtime.finalize_device.argtypes = [pointer]
+    runtime.finalize_device.restype = ctypes.c_int
+    ctx = runtime.create_device_context()
+    assert ctx
+    try:
+        assert runtime.simpler_disable_calendar_pgo_ctx(ctx) == 0
+        assert runtime.simpler_init(ctx, 0, None, 0, None, 0, None, 0, None, 0, None, 0) == 0
+        try:
+            assert runtime.simpler_disable_calendar_pgo_ctx(ctx) == -1003  # PTO_RUNTIME_ERR_INVALID_STATE
+        finally:
+            assert runtime.finalize_device(ctx) == 0
+    finally:
+        runtime.destroy_device_context(ctx)
 
 
 @pytest.fixture

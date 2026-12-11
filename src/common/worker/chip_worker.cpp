@@ -292,7 +292,7 @@ void ChipWorker::init(
     const std::string &dispatcher_path, int device_id, const CallConfig *prewarm_config, bool enable_sdma,
     const std::string &sim_context_path, const std::string &sdma_warmup_path, bool collect_across_runs,
     uint64_t workspace_budget_bytes, bool manage_workspace, uint32_t requested_pipeline_depth,
-    std::optional<uint64_t> borrowed_context_generation
+    std::optional<uint64_t> borrowed_context_generation, bool disable_pgo
 ) {
     if (finalized_) {
         throw std::runtime_error("ChipWorker already finalized; cannot reinitialize");
@@ -596,6 +596,12 @@ void ChipWorker::init(
     }
 
     try {
+        if (disable_pgo) {
+            const auto disable_calendar_pgo =
+                module->optional<decltype(&simpler_disable_calendar_pgo_ctx)>("simpler_disable_calendar_pgo_ctx");
+            if (disable_calendar_pgo == nullptr || disable_calendar_pgo(device_ctx_) != 0)
+                throw std::runtime_error("ChipWorker::init: this runtime module cannot disable Calendar PGO");
+        }
         // The grant reaches the runtime before anything can name a set, so every
         // per-run resource behind the ABI is built to the count this context
         // actually uses. A module that exports no such entry keeps its own

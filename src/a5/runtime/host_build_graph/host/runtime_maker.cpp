@@ -178,6 +178,8 @@ extern "C" int set_run_ccu_workspace_impl(Runtime *runtime, uint64_t address) {
 
 extern "C" int runtime_calendar_phase_selection_supported_impl() { return 1; }
 
+extern "C" int runtime_calendar_pgo_supported_impl() { return 1; }
+
 extern "C" int
 set_run_calendar_start_gate_impl(Runtime *runtime, uint64_t local_address, uint64_t config_address, uint64_t epoch) {
     if (local_address == 0 || local_address % CALENDAR_START_GATE_ALIGNMENT != 0 ||

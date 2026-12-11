@@ -168,13 +168,16 @@ public:
     /// and simulator virtual devices do not participate in that reservation.
     /// Logical terminal close without confirmed cleanup retains the device
     /// reservation until process exit; it does not establish device recovery.
+    /// disable_pgo=true bypasses A5 HBG online Calendar PGO for temporary DFX
+    /// use. Its use is discouraged in production releases.
 
     void init(
         const std::string &host_lib_path, const std::string &aicpu_path, const std::string &aicore_path,
         const std::string &dispatcher_path, int device_id, const CallConfig *prewarm_config = nullptr,
         bool enable_sdma = false, const std::string &sim_context_path = "", const std::string &sdma_warmup_path = "",
         bool collect_across_runs = false, uint64_t workspace_budget_bytes = 0, bool manage_workspace = false,
-        uint32_t requested_pipeline_depth = 0, std::optional<uint64_t> borrowed_context_generation = std::nullopt
+        uint32_t requested_pipeline_depth = 0, std::optional<uint64_t> borrowed_context_generation = std::nullopt,
+        bool disable_pgo = false
     );
 
     /**
