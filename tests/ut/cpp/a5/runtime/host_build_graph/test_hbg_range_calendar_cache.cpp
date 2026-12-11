@@ -460,29 +460,27 @@ TEST_F(RangeCalendarCacheTest, ConcurrentBuildersAndBindersShareImmutableSources
 }
 
 TEST_F(RangeCalendarCacheTest, SamePlanWithDifferentPhaseShapesEmitsDistinctBarrierTemplates) {
-    // Build a Cube -> MIX Graph body matching TaskTimingSlotKeepsTheSoftwareMixRelease:
-    // without timing_slot the MIX task receives the Cube->MIX hardware entry barrier (mix_delta == 0);
-    // with timing_slot enabled on a second invocation sharing the exact same CalendarPlan,
-    // the MIX task must disable CALENDAR_EXEC_BARRIER_RECEIVE and retain software MIX release (mix_delta != 0).
-    BodyTaskShape cube{1, true, false, 2, 2};
+    // Two untimed phases sharing the same CalendarPlan but differing in MIX
+    // entry-barrier eligibility (barrier_resources_available) must emit distinct
+    // templates in both uncached and cached assembly.
+    BodyTaskShape cube{1, false, false, 2, 2};
+    BodyTaskShape vec{2, true, false, 4, 4};
     BodyTaskShape mix{7, true, false, 2, 6};
-    const BodyTaskShape body_shape[]{cube, mix};
-    const int32_t body_offsets[]{0, 0, 1};
-    const int32_t body_fanins[]{0};
+    const BodyTaskShape body_shape[]{cube, vec, mix};
+    const int32_t body_offsets[]{0, 0, 1, 3};
+    const int32_t body_fanins[]{0, 0, 1};
     ASSERT_EQ(
-        build_graph_template(body_shape, 2, body_offsets, body_fanins, 1, 6, &bodies[0]).status, TemplateStatus::OK
+        build_graph_template(body_shape, 3, body_offsets, body_fanins, 3, 6, &bodies[0]).status, TemplateStatus::OK
     );
     bodies[1] = bodies[0];
-    constexpr int32_t timing_slot = NUM_TASK_TIMING_SLOTS - 1;
-    bodies[1].tasks[1].timing_slot = timing_slot;
     invocations[1].template_index = 1;
 
     rebuild_phases();
     ASSERT_EQ(phases.size(), 4U);
-    phases[1].tasks[0].barrier_resources_available = true;
-    phases[2].tasks[0].barrier_resources_available = true;
-    phases[1].tasks[1].timing_slot = TASK_TIMING_SLOT_NONE;
-    phases[2].tasks[1].timing_slot = timing_slot;
+    phases[1].tasks[1].barrier_resources_available = true;
+    phases[1].tasks[2].barrier_resources_available = true;
+    phases[2].tasks[1].barrier_resources_available = false;
+    phases[2].tasks[2].barrier_resources_available = false;
 
     auto shared_body_plan = std::make_shared<CalendarPlan>();
     ASSERT_TRUE(
@@ -501,15 +499,15 @@ TEST_F(RangeCalendarCacheTest, SamePlanWithDifferentPhaseShapesEmitsDistinctBarr
     ASSERT_EQ(plan_templates.size(), 2U);
     EXPECT_NE(plan_templates[0], plan_templates[1]);
 
-    // Directly verify barrier flags, local joins, and rows_offset separation on both images.
-    const uint32_t phase1_mix_global = outer_count + 1;
-    const uint32_t phase2_mix_global = outer_count + static_cast<uint32_t>(bodies[0].tasks.size()) + 1;
+    const uint32_t phase1_mix_global = outer_count + 2;
+    const uint32_t phase2_mix_global = outer_count + static_cast<uint32_t>(bodies[0].tasks.size()) + 2;
     for (const RangeCalendarImage *img : {&uncached, &cached}) {
         const auto header = img->load<CalendarRangeHeader>(0);
         uint32_t phase1_rows_offset = 0;
         uint32_t phase2_rows_offset = 0;
         size_t phase1_checked = 0;
         size_t phase2_checked = 0;
+        size_t phase2_waits = 0;
         for (uint32_t r = 0; r < header.range_count; ++r) {
             const auto range = img->load<CalendarRange>(header.range_offset + r * sizeof(CalendarRange));
             for (uint32_t i = 0; i < range.row_count; ++i) {
@@ -520,26 +518,157 @@ TEST_F(RangeCalendarCacheTest, SamePlanWithDifferentPhaseShapesEmitsDistinctBarr
                 );
                 if (dispatch.profile_task_id == phase1_mix_global) {
                     phase1_rows_offset = range.rows_offset;
-                    const auto extra = img->load<CalendarExecutionExtra>(dispatch.extra_offset);
-                    EXPECT_EQ(extra.timing_slot, TASK_TIMING_SLOT_NONE);
                     EXPECT_NE(row.flags & CALENDAR_EXEC_BARRIER_RECEIVE, 0U);
                     EXPECT_EQ(row.mix_delta, 0U);
+                    EXPECT_EQ(row.wait_count, 0U);
                     ++phase1_checked;
                 } else if (dispatch.profile_task_id == phase2_mix_global) {
                     phase2_rows_offset = range.rows_offset;
-                    const auto extra = img->load<CalendarExecutionExtra>(dispatch.extra_offset);
-                    EXPECT_EQ(extra.timing_slot, timing_slot);
                     EXPECT_EQ(row.flags & CALENDAR_EXEC_BARRIER_RECEIVE, 0U);
                     EXPECT_NE(row.mix_delta, 0U);
+                    if (row.wait_count != 0) ++phase2_waits;
                     ++phase2_checked;
                 }
             }
         }
         EXPECT_EQ(phase1_checked, 3 * clusters);
         EXPECT_EQ(phase2_checked, 3 * clusters);
+        EXPECT_GT(phase2_waits, 0U);
         EXPECT_NE(phase1_rows_offset, phase2_rows_offset);
-        EXPECT_TRUE(img->has_task_timing);
+        EXPECT_FALSE(img->has_task_timing);
     }
+}
+
+TEST_F(RangeCalendarCacheTest, RunWideTaskTimingDisablesEntryBarriersAcrossAllPhasesInBothOrders) {
+    // AICore disables hardware entry barriers across the entire run whenever any
+    // task has a timing slot. Verify that Host matches that run-wide mode in both
+    // cached and uncached assembly across all-untimed, [untimed, timed], and
+    // [timed, untimed] runs (both cold builds and warm cache hits).
+    BodyTaskShape cube{1, false, false, 2, 2};
+    BodyTaskShape vec{2, true, false, 4, 4};
+    BodyTaskShape mix{7, true, false, 2, 6};
+    const BodyTaskShape body_shape[]{cube, vec, mix};
+    const int32_t body_offsets[]{0, 0, 1, 3};
+    const int32_t body_fanins[]{0, 0, 1};
+    ASSERT_EQ(
+        build_graph_template(body_shape, 3, body_offsets, body_fanins, 3, 6, &bodies[0]).status, TemplateStatus::OK
+    );
+    bodies[1] = bodies[0];
+    invocations[1].template_index = 1;
+
+    rebuild_phases();
+    ASSERT_EQ(phases.size(), 4U);
+    phases[1].tasks[1].barrier_resources_available = true;
+    phases[1].tasks[2].barrier_resources_available = true;
+    phases[2].tasks[1].barrier_resources_available = true;
+    phases[2].tasks[2].barrier_resources_available = true;
+
+    auto shared_body_plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(
+        build_static_calendar(phases[1].tasks, clusters, {}, shared_body_plan.get(), {.stable_mix_blocks = true})
+    );
+    inputs[1].plan = shared_body_plan;
+    inputs[2].plan = shared_body_plan;
+
+    constexpr int32_t timing_slot = NUM_TASK_TIMING_SLOTS - 1;
+    const uint32_t phase1_mix_global = outer_count + 2;
+    const uint32_t phase2_mix_global = outer_count + static_cast<uint32_t>(bodies[0].tasks.size()) + 2;
+
+    struct MixPhaseSummary {
+        size_t rows{0};
+        size_t entry_barriers{0};
+        size_t software_mix_sync{0};
+        size_t software_waits{0};
+        int32_t timing_slot{TASK_TIMING_SLOT_NONE};
+    };
+    const auto inspect_mix_phase = [&](const RangeCalendarImage &img, uint32_t target_global) {
+        MixPhaseSummary summary{};
+        const auto header = img.load<CalendarRangeHeader>(0);
+        for (uint32_t r = 0; r < header.range_count; ++r) {
+            const auto range = img.load<CalendarRange>(header.range_offset + r * sizeof(CalendarRange));
+            for (uint32_t i = 0; i < range.row_count; ++i) {
+                const auto row = img.load<CalendarExecutionRow>(range.rows_offset + i * sizeof(CalendarExecutionRow));
+                if ((row.flags & CALENDAR_EXEC_CONTROL) != 0) continue;
+                const auto dispatch = img.load<CalendarDispatch>(
+                    range.binding_offset + calendar_dispatch_offset(row.dispatch_and_barriers)
+                );
+                if (dispatch.profile_task_id != target_global) continue;
+                const auto extra = img.load<CalendarExecutionExtra>(dispatch.extra_offset);
+                if (summary.rows == 0) summary.timing_slot = extra.timing_slot;
+                else EXPECT_EQ(extra.timing_slot, summary.timing_slot);
+                if ((row.flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0) ++summary.entry_barriers;
+                if (row.mix_delta != 0) ++summary.software_mix_sync;
+                if (row.wait_count != 0) ++summary.software_waits;
+                ++summary.rows;
+            }
+        }
+        return summary;
+    };
+
+    const auto check_run = [&](int32_t slot1, int32_t slot2, bool expect_timing) {
+        bodies[0].tasks[2].timing_slot = slot1;
+        bodies[1].tasks[2].timing_slot = slot2;
+        phases[1].tasks[2].timing_slot = slot1;
+        phases[2].tasks[2].timing_slot = slot2;
+
+        // Run twice: first build may be cold (against existing cache entries), second is a warm hit.
+        for (int pass = 0; pass < 2; ++pass) {
+            RangeCalendarImage uncached, cached;
+            ASSERT_TRUE(build_range_calendar(inputs, graphs(), outer_count, clusters, &uncached, pmu));
+            ASSERT_TRUE(build_cached_range_calendar(inputs, graphs(), outer_count, clusters, &cached, pmu, &cache));
+            expect_same_image(uncached, cached);
+
+            for (const RangeCalendarImage *img : {&uncached, &cached}) {
+                EXPECT_EQ(img->has_task_timing, expect_timing);
+                const auto p1 = inspect_mix_phase(*img, phase1_mix_global);
+                const auto p2 = inspect_mix_phase(*img, phase2_mix_global);
+                EXPECT_EQ(p1.rows, 3 * clusters);
+                EXPECT_EQ(p2.rows, 3 * clusters);
+                EXPECT_EQ(p1.timing_slot, slot1);
+                EXPECT_EQ(p2.timing_slot, slot2);
+                if (expect_timing) {
+                    EXPECT_EQ(p1.entry_barriers, 0U);
+                    EXPECT_EQ(p2.entry_barriers, 0U);
+                    EXPECT_EQ(p1.software_mix_sync, 3 * clusters);
+                    EXPECT_EQ(p2.software_mix_sync, 3 * clusters);
+                    EXPECT_GT(p1.software_waits, 0U);
+                    EXPECT_GT(p2.software_waits, 0U);
+                } else {
+                    EXPECT_EQ(p1.entry_barriers, 3 * clusters);
+                    EXPECT_EQ(p2.entry_barriers, 3 * clusters);
+                    EXPECT_EQ(p1.software_mix_sync, 0U);
+                    EXPECT_EQ(p2.software_mix_sync, 0U);
+                    EXPECT_EQ(p1.software_waits, 0U);
+                    EXPECT_EQ(p2.software_waits, 0U);
+                }
+            }
+        }
+    };
+
+    // 1. All-untimed run populates the cache with an entry-barrier template for shared_body_plan.
+    ASSERT_NO_FATAL_FAILURE(check_run(TASK_TIMING_SLOT_NONE, TASK_TIMING_SLOT_NONE, false));
+    ASSERT_EQ(cache.range_images.size(), 1U);
+    const auto untimed_templates = templates_for_plan(*cache.range_images.front(), shared_body_plan.get());
+    ASSERT_EQ(untimed_templates.size(), 1U);
+
+    // 2. Mixed [untimed, timed] must NOT reuse the entry-barrier template for its untimed phase.
+    ASSERT_NO_FATAL_FAILURE(check_run(TASK_TIMING_SLOT_NONE, timing_slot, true));
+    ASSERT_EQ(cache.range_images.size(), 2U);
+    const auto mixed_ut_templates = templates_for_plan(*cache.range_images.front(), shared_body_plan.get());
+    ASSERT_EQ(mixed_ut_templates.size(), 2U);
+    EXPECT_NE(mixed_ut_templates[0], untimed_templates[0]);
+    EXPECT_NE(mixed_ut_templates[1], untimed_templates[0]);
+
+    // 3. Mixed [timed, untimed] (reversed phase order) must also suppress entry barriers on both phases
+    //    and reuse the non-entry-barrier templates from [untimed, timed].
+    ASSERT_NO_FATAL_FAILURE(check_run(timing_slot, TASK_TIMING_SLOT_NONE, true));
+    ASSERT_EQ(cache.range_images.size(), 3U);
+    const auto mixed_tu_templates = templates_for_plan(*cache.range_images.front(), shared_body_plan.get());
+    EXPECT_EQ(mixed_tu_templates, mixed_ut_templates);
+
+    // 4. All-untimed run again still hits the cached entry-barrier image.
+    ASSERT_NO_FATAL_FAILURE(check_run(TASK_TIMING_SLOT_NONE, TASK_TIMING_SLOT_NONE, false));
+    ASSERT_EQ(cache.range_images.size(), 3U);
 }
 
 TEST_F(RangeCalendarCacheTest, EphemeralPlanSkipsFullImageCacheWhileReusingStablePhaseTemplates) {

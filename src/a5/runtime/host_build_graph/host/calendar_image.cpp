@@ -108,13 +108,30 @@ bool append_phase_shape(CalendarKey &key, const CalendarPhase &phase) {
     return true;
 }
 
+bool inputs_have_task_timing(const std::vector<RangeCalendarInput> &inputs) {
+    return std::any_of(inputs.begin(), inputs.end(), [](const RangeCalendarInput &input) {
+        if (input.phase == nullptr) return false;
+        return std::any_of(input.phase->tasks.begin(), input.phase->tasks.end(), [](const TaskInput &task) {
+            return task.timing_slot >= 0 && task.timing_slot < NUM_TASK_TIMING_SLOTS;
+        });
+    });
+}
+
 bool range_calendar_key(
     CalendarKey &key, const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
     uint32_t clusters, const SchedulerTaskMetadata *pmu_outer_tasks
 ) {
     if (!graphs.templates || !graphs.invocations) return false;
-    key = {outer_count,  clusters, pmu_outer_tasks != nullptr, graphs.template_count, graphs.invocation_count,
-           inputs.size()};
+    const bool allow_entry_barriers = !inputs_have_task_timing(inputs);
+    key = {
+        outer_count,
+        clusters,
+        pmu_outer_tasks != nullptr,
+        static_cast<uint64_t>(allow_entry_barriers),
+        graphs.template_count,
+        graphs.invocation_count,
+        inputs.size()
+    };
     for (size_t i = 0; i < graphs.template_count; ++i) {
         const auto &body = graphs.templates[i];
         key.push_back(body.tasks.size());
@@ -179,9 +196,12 @@ bool prepare_range_templates(
 ) {
     by_input.clear();
     by_input.reserve(inputs.size());
+    const bool allow_entry_barriers = !inputs_have_task_timing(inputs);
     for (const auto &input : inputs) {
         if (!input.phase || !input.plan) return false;
-        CachedRangeCalendar::PhaseTemplateKey key{input.plan.get(), {clusters}};
+        CachedRangeCalendar::PhaseTemplateKey key{
+            input.plan.get(), {clusters, static_cast<uint64_t>(allow_entry_barriers)}
+        };
         if (!append_phase_shape(key.shape, *input.phase)) return false;
         auto [entry, first] = templates.try_emplace(std::move(key));
         if (!first) {
@@ -200,7 +220,8 @@ bool prepare_range_templates(
         if (!entry->second) {
             auto candidate = std::make_shared<CachedRangeCalendar::PhaseTemplate>();
             candidate->plan = input.plan;
-            if (!prepare_range_template(*input.phase, *input.plan, clusters, candidate->prepared)) return false;
+            if (!prepare_range_template(*input.phase, *input.plan, clusters, candidate->prepared, allow_entry_barriers))
+                return false;
             entry->second = std::move(candidate);
         }
         by_input.push_back(entry->second.get());
@@ -246,6 +267,7 @@ bool assemble_range_calendar(
     std::map<const CachedRangeCalendar::PhaseTemplate *, uint32_t> prepared_offsets;
     std::vector<CalendarBarrierKind> barrier_schedule;
     uint32_t sequence_base = 0;
+    const bool allow_entry_barriers = !inputs_have_task_timing(inputs);
     bool has_deferred_tasks = false;
     for (uint32_t p = 0; p < inputs.size(); ++p) {
         const auto &input = inputs[p];
@@ -275,11 +297,15 @@ bool assemble_range_calendar(
                 if (rows_offset == 0) return false;
                 layout = &source.layout;
             } else {
-                CachedRangeCalendar::PhaseTemplateKey key{input.plan.get(), {clusters}};
+                CachedRangeCalendar::PhaseTemplateKey key{
+                    input.plan.get(), {clusters, static_cast<uint64_t>(allow_entry_barriers)}
+                };
                 if (!append_phase_shape(key.shape, phase)) return false;
                 auto [entry, inserted] = templates.try_emplace(std::move(key));
                 layout = &entry->second;
-                if (inserted && !emit_template(image, phase, plan, clusters, entry->second, has_graph)) return false;
+                if (inserted &&
+                    !emit_template(image, phase, plan, clusters, entry->second, has_graph, allow_entry_barriers))
+                    return false;
                 rows_offset = layout->rows_offset;
             }
             const auto &schedule = layout->barrier_schedule;

@@ -261,11 +261,15 @@ For multi-phase Graph submissions, `CalendarCache` adds a two-level Host cache
 on top of the selected `CalendarPlan`s:
 
 - **Phase templates** (`CachedRangeCalendar::PhaseTemplate`), keyed by
-  `(CalendarPlan identity, phase execution shape)`, cache the emitted execution
-  rows, local joins, barrier schedule, and wait plan for a phase. Two phases
-  sharing the same `CalendarPlan` but differing in execution shape (for example
-  `timing_slot` or handoff eligibility) receive distinct templates in both
-  cached and uncached assembly.
+  `(CalendarPlan identity, clusters, run-wide entry-barrier mode, phase execution shape)`,
+  cache the emitted execution rows, local joins, barrier schedule, and wait plan
+  for a phase. Two phases sharing the same `CalendarPlan` but differing in
+  execution shape (for example handoff eligibility) or in the run-wide entry-
+  barrier mode receive distinct templates in both cached and uncached assembly.
+  Because AICore gates hardware entry barriers on run-wide task timing
+  (`cfg.task_timing_slots != nullptr`), any timed task in a multi-phase run
+  disables hardware entry barriers and keeps software MIX synchronization and
+  waits across all phases of that run.
 - **Unbound range images** (`RangeCalendarImage`), bounded to 8 most-recently-
   used entries per Callable, cache the complete unbound image when every
   participating phase uses a reusable (published or training-table-backed)

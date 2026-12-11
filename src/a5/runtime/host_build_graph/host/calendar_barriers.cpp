@@ -602,7 +602,7 @@ void plan_calendar_entry_barriers(
 
 bool plan_calendar_barriers(
     const CalendarPhase &phase, const std::vector<std::vector<int32_t>> &ordinary_fanins, RangeCalendarTemplate &table,
-    std::vector<CalendarBarrierKind> &schedule, size_t *cut_order_checks
+    std::vector<CalendarBarrierKind> &schedule, size_t *cut_order_checks, bool allow_entry_barriers
 ) {
     if (cut_order_checks != nullptr) *cut_order_checks = 0;
     const size_t task_count = phase.tasks.size();
@@ -715,11 +715,15 @@ bool plan_calendar_barriers(
             if (producer >= 0 && !exits[producer]) producer = first;
 
         auto &handoffs = table.handoffs;
-        const bool row_has_timing = std::any_of(phase.tasks.begin(), phase.tasks.end(), [](const TaskInput &task) {
-            return task.timing_slot >= 0 && task.timing_slot < NUM_TASK_TIMING_SLOTS;
-        });
-        if (!row_has_timing) plan_calendar_entry_barriers(phase, table, join_roles, kinds, ordered);
-        for (size_t task = 0; phase.allow_cross_group_handoffs && !row_has_timing && task < task_count; ++task) {
+        // AICore gates hardware entry barriers on run-wide task timing, so any
+        // timed task in the run disables entry barriers and cross-group handoffs.
+        const bool suppress_entry_barriers =
+            !allow_entry_barriers || std::any_of(phase.tasks.begin(), phase.tasks.end(), [](const TaskInput &task) {
+                return task.timing_slot >= 0 && task.timing_slot < NUM_TASK_TIMING_SLOTS;
+            });
+        if (!suppress_entry_barriers) plan_calendar_entry_barriers(phase, table, join_roles, kinds, ordered);
+        for (size_t task = 0; phase.allow_cross_group_handoffs && !suppress_entry_barriers && task < task_count;
+             ++task) {
             if (table.has_entry(task)) continue;
             const auto producer = covered[task];
             if (producer < 0 || kinds[task] != CalendarBarrierKind::Mix || bridge_role[task] < 0 ||
@@ -842,7 +846,7 @@ bool plan_calendar_barriers(
 
         const auto admit_cuts = [&]() {
             return add_calendar_cuts(
-                phase, table, clusters, kinds, ordinary_fanins, !row_has_timing, ordered, cut_order_checks
+                phase, table, clusters, kinds, ordinary_fanins, !suppress_entry_barriers, ordered, cut_order_checks
             );
         };
         auto order = admit_cuts();

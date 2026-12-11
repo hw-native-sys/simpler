@@ -76,7 +76,8 @@ struct PreparedRangeTemplate {
 };
 
 bool prepare_range_template(
-    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, PreparedRangeTemplate &prepared
+    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, PreparedRangeTemplate &prepared,
+    bool allow_entry_barriers = true
 );
 
 uint32_t append_range_template(RangeCalendarImage &image, const PreparedRangeTemplate &prepared);
@@ -89,12 +90,12 @@ inline bool calendar_handoff_receives(CalendarBarrierKind kind, uint32_t lane) {
 // When requested, report all full event-graph checks during cut planning for this phase.
 bool plan_calendar_barriers(
     const CalendarPhase &phase, const std::vector<std::vector<int32_t>> &ordinary_fanins, RangeCalendarTemplate &table,
-    std::vector<CalendarBarrierKind> &schedule, size_t *cut_order_checks = nullptr
+    std::vector<CalendarBarrierKind> &schedule, size_t *cut_order_checks = nullptr, bool allow_entry_barriers = true
 );
 
 bool emit_template(
     RangeCalendarImage &image, const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters,
-    RangeCalendarTemplate &result, bool phase_exit_sync = false
+    RangeCalendarTemplate &result, bool phase_exit_sync = false, bool allow_entry_barriers = true
 );
 
 }  // namespace range_calendar_detail
