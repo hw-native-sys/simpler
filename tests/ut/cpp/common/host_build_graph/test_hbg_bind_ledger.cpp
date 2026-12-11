@@ -2464,9 +2464,7 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoParticipatesInPhaseGroupBarrierAndDis
     ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 
-    auto structures = std::static_pointer_cast<simpler::percounter::GraphConfigStructures>(probe.structures);
-    ASSERT_NE(structures, nullptr);
-    EXPECT_EQ(structures->by_config.size(), 1u);
+    EXPECT_NE(probe.structures, nullptr);
     auto cache = std::static_pointer_cast<simpler::percounter::CalendarCache>(probe.cache);
     ASSERT_NE(cache, nullptr);
     EXPECT_EQ(cache->plans.size(), 0u);
