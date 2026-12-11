@@ -533,3 +533,142 @@ TEST_P(A5MultiJettyCompletionTest, CompletedFirstJettyCannotHideSecondJettyError
 }
 
 INSTANTIATE_TEST_SUITE_P(ConditionOrder, A5MultiJettyCompletionTest, ::testing::Bool());
+
+// =============================================================================
+// Append-time merging: same-resource SDMA/URMA conditions share one slot
+// =============================================================================
+
+TEST(A5UrmaCompletionMerge, CounterAppendKeepsSeparateSlots) {
+    auto waits = std::make_unique<AsyncWaitList>();
+    auto &entry = waits->entries[0];
+    int32_t error = SIMPLER_ERROR_NONE;
+    for (uint32_t i = 0; i < 3; ++i) {
+        ASSERT_TRUE(
+            waits->append_condition_locked(entry, 0x1000, 0, i + 1, ASYNC_ENGINE_SDMA, COMPLETION_TYPE_COUNTER, error)
+        );
+    }
+    EXPECT_EQ(error, SIMPLER_ERROR_NONE);
+    ASSERT_EQ(entry.condition_count, 3);
+    for (uint32_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(entry.conditions[i].expected_value, i + 1);
+    }
+    EXPECT_EQ(entry.waiting_completion_count, 3);
+}
+
+TEST(A5UrmaCompletionMerge, CounterDifferentAddressesDoNotMerge) {
+    auto waits = std::make_unique<AsyncWaitList>();
+    auto &entry = waits->entries[0];
+    int32_t error = SIMPLER_ERROR_NONE;
+    for (uint32_t i = 0; i < 3; ++i) {
+        ASSERT_TRUE(waits->append_condition_locked(
+            entry, 0x1000 + i * 16, 0, i + 1, ASYNC_ENGINE_SDMA, COMPLETION_TYPE_COUNTER, error
+        ));
+    }
+    EXPECT_EQ(error, SIMPLER_ERROR_NONE);
+    EXPECT_EQ(entry.condition_count, 3);
+    EXPECT_EQ(entry.waiting_completion_count, 3);
+}
+
+TEST(A5UrmaCompletionMerge, SdmaAppendFoldsLaterPostId) {
+    auto waits = std::make_unique<AsyncWaitList>();
+    auto &entry = waits->entries[0];
+    int32_t error = SIMPLER_ERROR_NONE;
+    for (uint32_t i = 0; i < 3; ++i) {
+        ASSERT_TRUE(waits->append_condition_locked(
+            entry, 0x2000, 100 + i, 0, ASYNC_ENGINE_SDMA, COMPLETION_TYPE_SDMA_EVENT_RECORD, error
+        ));
+    }
+    EXPECT_EQ(error, SIMPLER_ERROR_NONE);
+    ASSERT_EQ(entry.condition_count, 1);
+    EXPECT_EQ(entry.conditions[0].backend_cookie, 102u);
+    EXPECT_EQ(entry.waiting_completion_count, 1);
+}
+
+TEST(A5UrmaCompletionMerge, UrmaAppendFoldsLaterTarget) {
+    auto waits = std::make_unique<AsyncWaitList>();
+    auto &entry = waits->entries[0];
+    constexpr uint64_t kWorkspace = 0x100000;
+    int32_t error = SIMPLER_ERROR_NONE;
+    for (uint32_t target = 1; target <= 3; ++target) {
+        ASSERT_TRUE(waits->append_condition_locked(
+            entry, target, kWorkspace, target, ASYNC_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, error
+        ));
+    }
+    EXPECT_EQ(error, SIMPLER_ERROR_NONE);
+    ASSERT_EQ(entry.condition_count, 1);
+    EXPECT_EQ(entry.conditions[0].expected_value, 3u);
+    EXPECT_EQ(static_cast<uint32_t>(entry.conditions[0].addr), 3u);
+    EXPECT_EQ(entry.waiting_completion_count, 1);
+}
+
+TEST(A5UrmaCompletionMerge, UrmaAppendDropsCoveredTarget) {
+    auto waits = std::make_unique<AsyncWaitList>();
+    auto &entry = waits->entries[0];
+    constexpr uint64_t kWorkspace = 0x100000;
+    int32_t error = SIMPLER_ERROR_NONE;
+    ASSERT_TRUE(waits->append_condition_locked(
+        entry, 3, kWorkspace, 3, ASYNC_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, error
+    ));
+    ASSERT_TRUE(waits->append_condition_locked(
+        entry, 1, kWorkspace, 1, ASYNC_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, error
+    ));
+    EXPECT_EQ(error, SIMPLER_ERROR_NONE);
+    ASSERT_EQ(entry.condition_count, 1);
+    EXPECT_EQ(entry.conditions[0].expected_value, 3u);
+    EXPECT_EQ(entry.waiting_completion_count, 1);
+}
+
+TEST(A5UrmaCompletionMerge, UrmaAppendSeparatesRows) {
+    auto waits = std::make_unique<AsyncWaitList>();
+    auto &entry = waits->entries[0];
+    constexpr uint64_t kWorkspace = 0x100000;
+    int32_t error = SIMPLER_ERROR_NONE;
+    for (uint32_t target = 1; target <= 3; ++target) {
+        ASSERT_TRUE(waits->append_condition_locked(
+            entry, target, kWorkspace, target, ASYNC_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, error
+        ));
+    }
+    for (uint32_t target = 1; target <= 2; ++target) {
+        ASSERT_TRUE(waits->append_condition_locked(
+            entry, (uint64_t{1} << 32) | target, kWorkspace, target, ASYNC_ENGINE_URMA,
+            COMPLETION_TYPE_URMA_EVENT_HANDLE, error
+        ));
+    }
+    EXPECT_EQ(error, SIMPLER_ERROR_NONE);
+    ASSERT_EQ(entry.condition_count, 2);
+    EXPECT_EQ(entry.waiting_completion_count, 2);
+}
+
+TEST(A5UrmaCompletionMerge, UrmaAppendKeepsIncomparableWatermarks) {
+    auto waits = std::make_unique<AsyncWaitList>();
+    auto &entry = waits->entries[0];
+    constexpr uint64_t kWorkspace = 0x100000;
+    int32_t error = SIMPLER_ERROR_NONE;
+    ASSERT_TRUE(waits->append_condition_locked(
+        entry, 1, kWorkspace, 5, ASYNC_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, error
+    ));
+    ASSERT_TRUE(waits->append_condition_locked(
+        entry, 5, kWorkspace, 1, ASYNC_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, error
+    ));
+    EXPECT_EQ(error, SIMPLER_ERROR_NONE);
+    ASSERT_EQ(entry.condition_count, 2);
+    EXPECT_EQ(entry.waiting_completion_count, 2);
+}
+
+TEST(A5UrmaCompletionMerge, UrmaAppendAfterSatisfiedAddsSlot) {
+    auto waits = std::make_unique<AsyncWaitList>();
+    auto &entry = waits->entries[0];
+    constexpr uint64_t kWorkspace = 0x100000;
+    int32_t error = SIMPLER_ERROR_NONE;
+    ASSERT_TRUE(waits->append_condition_locked(
+        entry, 1, kWorkspace, 1, ASYNC_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, error
+    ));
+    entry.conditions[0].satisfied = true;
+    entry.waiting_completion_count = 0;
+    ASSERT_TRUE(waits->append_condition_locked(
+        entry, 2, kWorkspace, 2, ASYNC_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, error
+    ));
+    EXPECT_EQ(error, SIMPLER_ERROR_NONE);
+    ASSERT_EQ(entry.condition_count, 2);
+    EXPECT_EQ(entry.waiting_completion_count, 1);
+}

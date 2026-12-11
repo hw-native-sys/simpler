@@ -892,7 +892,9 @@ TEST_P(A5UrmaChunkedSubmission, BothQueueTargetsSurviveCounterWrap) {
         ASSERT_EQ(waits.count, 1);
         EXPECT_EQ(waits.entries[0].waiting_completion_count, remaining);
     };
-    expect_pending(3);
+    // The two row-6 targets (bb=0/cqe=0 and bb=1/cqe=1) fold into the later
+    // one at append time, so the entry tracks two conditions instead of three.
+    expect_pending(2);
     for (uint32_t sequence : {UINT32_MAX - 1, UINT32_MAX, 0u})
         set_cqe(6, sequence, true);
     expect_pending(1);
