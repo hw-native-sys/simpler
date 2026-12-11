@@ -2946,7 +2946,8 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
         chip_dev, payload_size, alloc_plan.block_align, callable->child_count(), table_len, layout.content_hash
     );
     log_callable_image(
-        device_id_, this, layout.content_hash, chip_dev, payload_size,
+        device_id_, this, layout.content_hash,
+        {raw_dev, chip_dev, alloc_plan.alloc_bytes, payload_size, alloc_plan.block_align},
         *reinterpret_cast<const ChipCallable *>(scratch.data())
     );
     return chip_dev;
@@ -2985,7 +2986,7 @@ int DeviceRunnerBase::release_chip_callable_buffer(uint64_t hash) {
             );
         } else {
             LOG_TIMING(
-                "Callable image freed: device=%d runner=%p chip_hash=0x%lx chip_dev=0x%lx upload_bytes=%zu", device_id_,
+                "Callable image freed: device=%d runner=%p chip_hash=0x%lx chip_dev=0x%lx alloc_bytes=%zu", device_id_,
                 static_cast<void *>(this), hash, it->second.chip_dev, it->second.total_size
             );
         }
@@ -3848,7 +3849,7 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
                 continue;
             }
             LOG_TIMING(
-                "Callable image freed: device=%d runner=%p chip_hash=0x%lx chip_dev=0x%lx upload_bytes=%zu", device_id_,
+                "Callable image freed: device=%d runner=%p chip_hash=0x%lx chip_dev=0x%lx alloc_bytes=%zu", device_id_,
                 static_cast<void *>(this), it->first, it->second.chip_dev, it->second.total_size
             );
             it = chip_callable_buffers_.erase(it);

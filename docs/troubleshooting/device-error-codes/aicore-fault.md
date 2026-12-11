@@ -47,17 +47,33 @@ example of making this distinction.
 
 ## Match the PC to the uploaded callable
 
-Onboard runtimes emit `Callable image`, `Callable code`, and `Callable registration`
-records at the default **TIMING** threshold. Keep the complete per-process host
-log, including registration, alongside the device log. An explicit WARN/ERROR
-threshold suppresses the publication records.
+Onboard runtimes emit `Callable image`, `Callable code`, and
+`Callable registration` at the default TIMING threshold. An explicit
+WARN or ERROR threshold suppresses these records. Save stderr when running
+without file capture and keep the complete per-process Host log alongside
+the device log.
 
-Each `Callable code` record names `device`, `runner`, `chip_hash`, `chip_dev`,
-`func_id`, `code_begin`, `code_end_exclusive`, `code_bytes`, and `code_fnv1a64`.
-The addresses and fingerprint describe the patched **host source of a successful
-H2D**, not a device readback. The fingerprint is FNV-1a over that child's code
-bytes; it is neither a hash of the whole ELF nor proof that device memory stayed
-unchanged afterwards.
+- `Callable image` identifies the device, runner and image hash. It records
+  the device allocation base (`alloc_base`), the aligned image base
+  (`chip_dev`), the skipped bytes (`alignment_shift`), the image alignment,
+  and allocated and uploaded sizes. `header_bytes` and `orchestration_bytes`
+  describe the leading regions of the image.
+- `Callable code` reports each `func_id` and its `child_offset` and
+  `text_offset` in bytes from `chip_dev`. `child_padding` is the gap before
+  the child, measured from the end of orchestration for the first child or
+  from the preceding child's code end. The record also contains `text_align`,
+  `code_begin`, `code_end_exclusive`, `code_bytes`, and the FNV-1a fingerprint
+  of the code bytes.
+
+To check placement, compare `alloc_base + alignment_shift` with `chip_dev`,
+then compare `chip_dev + text_offset` with `code_begin` and check
+`code_begin % text_align == 0`. To verify the compiler's requirement
+independently, read `sh_addralign` for `.text` from the original linked ELF.
+The logged `text_align` is the effective requirement: Simpler raises
+requirements below 16 bytes to its 16-byte child alignment floor.
+The addresses and fingerprint describe the patched
+**host source of a successful H2D**, not a device readback or a hash of the
+entire ELF.
 
 For a failed run boundary, `Run device failure` is emitted before recovery. It
 links `run_epoch`, `generation`, `dispatch_id`, `pipeline_slot`, and `cid` to
