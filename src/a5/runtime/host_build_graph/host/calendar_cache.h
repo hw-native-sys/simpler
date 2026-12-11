@@ -163,13 +163,21 @@ inline std::vector<CalendarRowCost> calendar_cohort_costs(
 struct RangeCalendarImage;
 
 struct CachedRangeCalendar {
+    struct PhaseTemplateKey {
+        const CalendarPlan *plan{nullptr};
+        CalendarKey shape;
+
+        bool operator==(const PhaseTemplateKey &other) const { return plan == other.plan && shape == other.shape; }
+        bool operator<(const PhaseTemplateKey &other) const {
+            return plan < other.plan || (plan == other.plan && shape < other.shape);
+        }
+    };
     struct PhaseTemplate {
         // Pin the selected plan for as long as its address is a cache key.
         std::shared_ptr<const CalendarPlan> plan;
-        CalendarKey shape;
         range_calendar_detail::PreparedRangeTemplate prepared;
     };
-    using Templates = std::map<const CalendarPlan *, std::shared_ptr<const PhaseTemplate>>;
+    using Templates = std::map<PhaseTemplateKey, std::shared_ptr<const PhaseTemplate>>;
 
     CalendarKey key;
     Templates templates;

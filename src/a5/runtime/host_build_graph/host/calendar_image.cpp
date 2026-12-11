@@ -110,31 +110,11 @@ bool append_phase_shape(CalendarKey &key, const CalendarPhase &phase) {
 
 bool range_calendar_key(
     CalendarKey &key, const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, const SchedulerTaskMetadata *pmu_outer_tasks, RangeCalendarContext context
+    uint32_t clusters, const SchedulerTaskMetadata *pmu_outer_tasks
 ) {
     if (!graphs.templates || !graphs.invocations) return false;
-    key = {
-        outer_count,
-        clusters,
-        pmu_outer_tasks != nullptr,
-        graphs.template_count,
-        graphs.invocation_count,
-        inputs.size(),
-        context.profiling_level,
-        context.args_dump_level,
-        context.outer_tasks != nullptr
-    };
-    if (context.outer_tasks) {
-        if (context.outer_tasks->size() != outer_count) return false;
-        for (const auto &task : *context.outer_tasks) {
-            if (task.fanin_count < 0 || (task.fanin_count != 0 && !task.fanin_ids)) return false;
-            key.insert(
-                key.end(), {static_cast<uint32_t>(task.graph_invocation), task.phase_anchor, task.inline_completed,
-                            static_cast<uint32_t>(task.fanin_count)}
-            );
-            if (task.fanin_count != 0) key.insert(key.end(), task.fanin_ids, task.fanin_ids + task.fanin_count);
-        }
-    }
+    key = {outer_count,  clusters, pmu_outer_tasks != nullptr, graphs.template_count, graphs.invocation_count,
+           inputs.size()};
     for (size_t i = 0; i < graphs.template_count; ++i) {
         const auto &body = graphs.templates[i];
         key.push_back(body.tasks.size());
@@ -181,6 +161,7 @@ bool range_calendar_key(
 }
 
 using RangeImages = std::vector<std::shared_ptr<const CachedRangeCalendar>>;
+using PhaseTemplatesByInput = std::vector<const CachedRangeCalendar::PhaseTemplate *>;
 
 // Called under the callable cache mutex. The caller owns the result while cloning or binding.
 std::shared_ptr<const CachedRangeCalendar> find_range_image(RangeImages &images, const CalendarKey &key) {
@@ -194,26 +175,35 @@ std::shared_ptr<const CachedRangeCalendar> find_range_image(RangeImages &images,
 
 bool prepare_range_templates(
     const std::vector<RangeCalendarInput> &inputs, uint32_t clusters, const RangeImages &previous,
-    CachedRangeCalendar::Templates &templates
+    CachedRangeCalendar::Templates &templates, PhaseTemplatesByInput &by_input
 ) {
+    by_input.clear();
+    by_input.reserve(inputs.size());
     for (const auto &input : inputs) {
-        auto [entry, first] = templates.try_emplace(input.plan.get());
-        if (!first) continue;
-        CalendarKey shape{clusters};
-        if (!append_phase_shape(shape, *input.phase)) return false;
-        for (const auto &image : previous) {
-            const auto found = image->templates.find(input.plan.get());
-            if (found != image->templates.end() && found->second->shape == shape) {
-                entry->second = found->second;
-                break;
+        if (!input.phase || !input.plan) return false;
+        CachedRangeCalendar::PhaseTemplateKey key{input.plan.get(), {clusters}};
+        if (!append_phase_shape(key.shape, *input.phase)) return false;
+        auto [entry, first] = templates.try_emplace(std::move(key));
+        if (!first) {
+            by_input.push_back(entry->second.get());
+            continue;
+        }
+        if (input.cacheable) {
+            for (const auto &image : previous) {
+                const auto found = image->templates.find(entry->first);
+                if (found != image->templates.end()) {
+                    entry->second = found->second;
+                    break;
+                }
             }
         }
-        if (entry->second) continue;
-        auto candidate = std::make_shared<CachedRangeCalendar::PhaseTemplate>();
-        candidate->plan = input.plan;
-        candidate->shape = std::move(shape);
-        if (!prepare_range_template(*input.phase, *input.plan, clusters, candidate->prepared)) return false;
-        entry->second = std::move(candidate);
+        if (!entry->second) {
+            auto candidate = std::make_shared<CachedRangeCalendar::PhaseTemplate>();
+            candidate->plan = input.plan;
+            if (!prepare_range_template(*input.phase, *input.plan, clusters, candidate->prepared)) return false;
+            entry->second = std::move(candidate);
+        }
+        by_input.push_back(entry->second.get());
     }
     return true;
 }
@@ -221,7 +211,7 @@ bool prepare_range_templates(
 bool assemble_range_calendar(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
     uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks,
-    const CachedRangeCalendar::Templates *prepared_templates
+    const PhaseTemplatesByInput *prepared_templates
 ) {
     if (clusters == 0 || clusters > PLATFORM_MAX_BLOCKDIM || out == nullptr) return false;
     RangeCalendarImage image;
@@ -252,8 +242,8 @@ bool assemble_range_calendar(
     if (boundary_count > CALENDAR_COUNT_MASK - workers) return false;
     std::vector<bool> plain_lanes(workers, true);
     std::vector<std::vector<RangeRecord>> ranges(workers);
-    std::map<const CalendarPlan *, RangeCalendarTemplate> templates;
-    std::map<const CalendarPlan *, uint32_t> prepared_offsets;
+    std::map<CachedRangeCalendar::PhaseTemplateKey, RangeCalendarTemplate> templates;
+    std::map<const CachedRangeCalendar::PhaseTemplate *, uint32_t> prepared_offsets;
     std::vector<CalendarBarrierKind> barrier_schedule;
     uint32_t sequence_base = 0;
     bool has_deferred_tasks = false;
@@ -277,14 +267,17 @@ bool assemble_range_calendar(
             rows_offset = layout->rows_offset;
         } else {
             if (prepared_templates != nullptr) {
-                const auto &source = prepared_templates->at(input.plan.get())->prepared;
-                auto [entry, inserted] = prepared_offsets.try_emplace(input.plan.get());
+                const auto *phase_template = (*prepared_templates)[p];
+                const auto &source = phase_template->prepared;
+                auto [entry, inserted] = prepared_offsets.try_emplace(phase_template);
                 if (inserted) entry->second = append_range_template(image, source);
                 rows_offset = entry->second;
                 if (rows_offset == 0) return false;
                 layout = &source.layout;
             } else {
-                auto [entry, inserted] = templates.try_emplace(input.plan.get());
+                CachedRangeCalendar::PhaseTemplateKey key{input.plan.get(), {clusters}};
+                if (!append_phase_shape(key.shape, phase)) return false;
+                auto [entry, inserted] = templates.try_emplace(std::move(key));
                 layout = &entry->second;
                 if (inserted && !emit_template(image, phase, plan, clusters, entry->second, has_graph)) return false;
                 rows_offset = layout->rows_offset;
@@ -611,12 +604,25 @@ bool build_range_calendar(
 
 bool build_cached_range_calendar(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache,
-    RangeCalendarContext context
+    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache
 ) {
     if (cache == nullptr || graphs.invocation_count == 0)
         return build_range_calendar(inputs, graphs, outer_count, clusters, out, pmu_outer_tasks);
     if (!out || clusters == 0 || clusters > PLATFORM_MAX_BLOCKDIM) return false;
+    const bool cacheable = std::all_of(inputs.begin(), inputs.end(), [](const RangeCalendarInput &input) {
+        return input.cacheable;
+    });
+    if (!cacheable) {
+        RangeImages previous;
+        {
+            const std::scoped_lock lock(cache->mutex);
+            previous = cache->range_images;
+        }
+        CachedRangeCalendar::Templates local_templates;
+        PhaseTemplatesByInput phase_templates;
+        return prepare_range_templates(inputs, clusters, previous, local_templates, phase_templates) &&
+               assemble_range_calendar(inputs, graphs, outer_count, clusters, out, pmu_outer_tasks, &phase_templates);
+    }
     std::shared_ptr<const CachedRangeCalendar> recent;
     {
         const std::scoped_lock lock(cache->mutex);
@@ -624,7 +630,7 @@ bool build_cached_range_calendar(
     }
     CalendarKey key;
     if (recent) key.reserve(recent->key.size());
-    if (!range_calendar_key(key, inputs, graphs, outer_count, clusters, pmu_outer_tasks, context)) return false;
+    if (!range_calendar_key(key, inputs, graphs, outer_count, clusters, pmu_outer_tasks)) return false;
     if (recent && recent->key == key) {
         *out = *recent->image;
         return true;
@@ -642,8 +648,9 @@ bool build_cached_range_calendar(
     }
     auto entry = std::make_shared<CachedRangeCalendar>();
     entry->key = std::move(key);
-    if (!prepare_range_templates(inputs, clusters, previous, entry->templates) ||
-        !assemble_range_calendar(inputs, graphs, outer_count, clusters, out, pmu_outer_tasks, &entry->templates))
+    PhaseTemplatesByInput phase_templates;
+    if (!prepare_range_templates(inputs, clusters, previous, entry->templates, phase_templates) ||
+        !assemble_range_calendar(inputs, graphs, outer_count, clusters, out, pmu_outer_tasks, &phase_templates))
         return false;
     entry->image = std::make_shared<const RangeCalendarImage>(*out);
     {

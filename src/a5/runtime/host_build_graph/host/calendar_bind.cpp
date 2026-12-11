@@ -115,28 +115,46 @@ bool bind_range_calendar(
         const bool barrier_only =
             !image.barrier_only_completion.empty() && image.barrier_only_completion[patch.global_task];
         if (counter.completion_notify_address == 0 && !barrier_only) return false;
-        auto record = image.load<CalendarDispatch>(patch.offset);
-        record.done_add_cmd = barrier_only ? 0 : range_add_command(counter);
+        const uint32_t base_offset = patch.offset;
+        const uint64_t done_add_cmd = barrier_only ? 0 : range_add_command(counter);
+        // Update fields in place and copy raw bytes to replicas so struct padding stays deterministically zero.
+        image.store(base_offset + offsetof(CalendarDispatch, done_add_cmd), done_add_cmd);
         if (!patch.graph_body) {
-            record.kernel_entry = counter.function_addresses[patch.role];
-            record.args_address = counter.arguments_address;
-            record.prefetch_word = calendar_argument_prefetch_word(counter.prefetch);
+            image.store(base_offset + offsetof(CalendarDispatch, kernel_entry), counter.function_addresses[patch.role]);
+            image.store(base_offset + offsetof(CalendarDispatch, args_address), counter.arguments_address);
+            image.store(
+                base_offset + offsetof(CalendarDispatch, prefetch_word),
+                calendar_argument_prefetch_word(counter.prefetch)
+            );
         }
-        for (uint32_t replica = 0; replica < CALENDAR_DISPATCH_REPLICAS; ++replica) {
+        const uint32_t base_waits_offset = image.load<uint32_t>(base_offset + offsetof(CalendarDispatch, waits_offset));
+        const bool has_inline_wait = base_waits_offset == base_offset + offsetof(CalendarDispatch, inline_wait);
+        for (uint32_t replica = 1; replica < CALENDAR_DISPATCH_REPLICAS; ++replica) {
             const uint32_t displacement = replica * patch.replica_stride;
-            auto copy = record;
-            if (!patch.graph_body && replica != 0 && counter.argument_replica_base != 0) {
+            const uint32_t replica_offset = base_offset + displacement;
+            std::memcpy(
+                image.bytes.data() + replica_offset, image.bytes.data() + base_offset, sizeof(CalendarDispatch)
+            );
+            if (!patch.graph_body && counter.argument_replica_base != 0) {
                 auto prefetch = counter.prefetch;
                 prefetch.tensor_distance = prefetch.tensor_bytes;
-                copy.prefetch_word = calendar_argument_prefetch_word(prefetch);
-                copy.args_address =
+                image.store(
+                    replica_offset + offsetof(CalendarDispatch, prefetch_word),
+                    calendar_argument_prefetch_word(prefetch)
+                );
+                image.store(
+                    replica_offset + offsetof(CalendarDispatch, args_address),
                     counter.argument_replica_base + prefetch.tensor_bytes +
-                    (replica - 1) * calendar_argument_copy_bytes(prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor));
+                        (replica - 1) *
+                            calendar_argument_copy_bytes(prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor))
+                );
             }
             // External waits and extras use image offsets. Only an inline wait moves with its dispatch.
-            if (record.waits_offset == patch.offset + offsetof(CalendarDispatch, inline_wait))
-                copy.waits_offset += displacement;
-            image.store(patch.offset + displacement, copy);
+            if (has_inline_wait) {
+                image.store(
+                    replica_offset + offsetof(CalendarDispatch, waits_offset), base_waits_offset + displacement
+                );
+            }
         }
     }
     for (const auto &patch : image.extras) {
