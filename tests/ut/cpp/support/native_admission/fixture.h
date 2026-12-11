@@ -117,7 +117,7 @@ public:
     void allocate_callable() {
         void *allocation = mem_alloc_.alloc(64);
         ASSERT_NE(allocation, nullptr);
-        chip_callable_buffers_[1] = ChipCallableBuffer{reinterpret_cast<uint64_t>(allocation), 64, 1};
+        chip_callable_buffers_[1] = ChipCallableBuffer{reinterpret_cast<uint64_t>(allocation), allocation, 64, 1};
     }
     int callable_refcount() const { return chip_callable_buffers_.at(1).refcount; }
     void note_device_suspicion() { device_health_.note_own_device_fault(1); }

@@ -3256,16 +3256,27 @@ NB_MODULE(_task_interface, m) {
         .def_static(
             "build",
             [](std::vector<ArgDirection> signature, nb::bytes binary) -> PyCoreCallable {
+                if (binary.size() > std::numeric_limits<uint32_t>::max())
+                    throw std::invalid_argument("CoreCallable binary exceeds wire size limit");
+                uint32_t binary_align = CALLABLE_BINARY_ALIGN_UNKNOWN;
+                if (!PyBytes_CheckExact(binary.ptr())) {
+                    const nb::object extracted_type =
+                        nb::module_::import_("simpler_setup.elf_parser").attr("ExtractedText");
+                    if (reinterpret_cast<PyObject *>(Py_TYPE(binary.ptr())) == extracted_type.ptr()) {
+                        binary_align = nb::cast<uint32_t>(nb::getattr(binary, "alignment"));
+                    }
+                }
                 auto bin_ptr = reinterpret_cast<const void *>(binary.c_str());
                 auto bin_size = static_cast<uint32_t>(binary.size());
                 auto buf = make_callable<CORE_MAX_TENSOR_ARGS>(
-                    signature.data(), static_cast<int32_t>(signature.size()), bin_ptr, bin_size
+                    signature.data(), static_cast<int32_t>(signature.size()), bin_ptr, bin_size, binary_align
                 );
                 return PyCoreCallable{std::move(buf)};
             },
             nb::arg("signature"), nb::arg("binary"),
-            "Build a CoreCallable from a signature list and binary bytes. The dump "
-            "maps signature entry i to payload slot i positionally."
+            "Build a CoreCallable from a signature list and binary bytes. Hardware kernels require the result of "
+            "extract_text_section(); simulator shared libraries use plain bytes. "
+            "The dump maps signature entry i to payload slot i positionally."
         )
 
         .def(
@@ -3292,6 +3303,14 @@ NB_MODULE(_task_interface, m) {
             "Size of the binary payload in bytes."
         )
 
+        .def_prop_ro(
+            "binary_align",
+            [](const PyCoreCallable &self) -> uint32_t {
+                return self.get().binary_align();
+            },
+            "Effective hardware code alignment in bytes, or 0 for input without extracted alignment."
+        )
+
         .def(
             "buffer_ptr",
             [](const PyCoreCallable &self) -> uint64_t {
@@ -3311,7 +3330,8 @@ NB_MODULE(_task_interface, m) {
         .def("__repr__", [](const PyCoreCallable &self) -> std::string {
             const auto &c = self.get();
             std::ostringstream os;
-            os << "CoreCallable(sig_count=" << c.sig_count() << ", binary_size=" << c.binary_size() << ")";
+            os << "CoreCallable(sig_count=" << c.sig_count() << ", binary_size=" << c.binary_size()
+               << ", binary_align=" << c.binary_align() << ")";
             return os.str();
         });
 
@@ -3521,7 +3541,8 @@ NB_MODULE(_task_interface, m) {
             [](const PyChipCallable &self, int32_t i) -> uint32_t {
                 return self.get().child_offset(i);
             },
-            nb::arg("i"), "Return the byte offset of child i within storage (must be multiple of 64)."
+            nb::arg("i"),
+            "Return the byte offset of child i's CoreCallable object from the start of ChipCallable storage."
         )
 
         .def(

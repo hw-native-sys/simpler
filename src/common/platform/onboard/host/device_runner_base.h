@@ -3034,8 +3034,9 @@ protected:
     // bytes share one entry across cids; refcount drops on unregister and
     // finalize bulk-frees any leftovers.
     struct ChipCallableBuffer {
-        uint64_t chip_dev{0};  // device GM address of the ChipCallable header
-        size_t total_size{0};  // byte size of the device allocation, tables included
+        uint64_t chip_dev{0};       // aligned device GM address of the ChipCallable header
+        void *alloc_base{nullptr};  // raw device allocation returned by mem_alloc_.alloc()
+        size_t total_size{0};       // byte size of the device allocation, alignment headroom and tables included
         int refcount{0};
         // The entry exists only so a release whose free failed still has an
         // owner to retry through, and names no callable a caller may use: its
@@ -3054,6 +3055,10 @@ protected:
         // runtime whose device scheduler dispatches from them.
         uint64_t entry_table_dev{0};
         uint32_t table_len{0};
+
+        void *allocation_ptr() const noexcept {
+            return alloc_base != nullptr ? alloc_base : reinterpret_cast<void *>(chip_dev);
+        }
     };
     std::unordered_map<uint64_t, ChipCallableBuffer> chip_callable_buffers_;
 

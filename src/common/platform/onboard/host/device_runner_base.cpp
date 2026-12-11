@@ -2750,6 +2750,15 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
         return 0;
     }
 
+    const int32_t invalid_child = chip_callable_first_child_without_hardware_alignment(*callable);
+    if (invalid_child >= 0) {
+        LOG_ERROR(
+            "Chip callable child func_id=%d is missing valid hardware text alignment; use extract_text_section()",
+            callable->child_func_id(invalid_child)
+        );
+        return 0;
+    }
+
     ChipCallableLayout layout{};
     try {
         layout = compute_chip_callable_layout(callable);
@@ -2793,11 +2802,15 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
     static_assert(sizeof(size_t) >= 8, "the chip-callable tail sizing below assumes a 64-bit size_t");
     static_assert(
         static_cast<uint64_t>(offsetof(ChipCallable, storage_)) + UINT32_MAX + UINT32_MAX +
-                CoreCallable::binary_data_offset() + 2 * CALLABLE_ALIGN +
+                CoreCallable::binary_data_offset() + 2 * CALLABLE_ALIGN + CALLABLE_MAX_BINARY_ALIGN +
                 2 * static_cast<uint64_t>(CHIP_MAX_FUNC_ID) * sizeof(uint64_t) <
             static_cast<uint64_t>(SIZE_MAX),
-        "a ChipCallable plus both function tables must not be able to overflow size_t"
+        "a ChipCallable plus alignment headroom and both function tables must not overflow size_t"
     );
+    if (!is_valid_callable_binary_align(layout.max_code_align)) {
+        LOG_ERROR("Chip callable declares unsupported code alignment=%u", layout.max_code_align);
+        return 0;
+    }
     uint32_t table_len = 0;
     int32_t bad_func_id = 0;
     if (!chip_callable_table_length(callable, CHIP_MAX_FUNC_ID, &table_len, &bad_func_id)) {
@@ -2811,25 +2824,27 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
     };
     const size_t object_table_off = align_up(layout.total_size);
     const size_t entry_table_off = align_up(object_table_off + table_bytes);
-    const size_t alloc_size = want_entry_table ? entry_table_off + table_bytes : object_table_off + table_bytes;
+    const size_t payload_size = want_entry_table ? entry_table_off + table_bytes : object_table_off + table_bytes;
+    const AlignedChipCallableAlloc alloc_plan =
+        compute_aligned_chip_callable_alloc(payload_size, layout.max_code_align);
 
     // Every host allocation this upload needs is taken before the device one,
     // so no allocation that can throw sits between the device block's creation
     // and the publication that gives it an owner. What runs in between — the
     // scratch fill, the patch, the table fill and the copy — allocates nothing.
-    std::vector<uint8_t> scratch(alloc_size);
+    std::vector<uint8_t> scratch(payload_size);
     std::vector<uint64_t> object_table(table_len, 0);
     auto input_cache_proofs = chip_callable_input_cache_proofs(callable, table_len);
     std::vector<uint64_t> entry_table;
     if (want_entry_table) entry_table.assign(table_len, 0);
 
-    void *gm_addr = mem_alloc_.alloc(alloc_size);
+    void *gm_addr = mem_alloc_.alloc(alloc_plan.alloc_bytes);
     if (gm_addr == nullptr) {
-        LOG_ERROR("Failed to allocate device GM for ChipCallable buffer (size=%zu)", alloc_size);
+        LOG_ERROR("Failed to allocate device GM for ChipCallable buffer (size=%zu)", alloc_plan.alloc_bytes);
         return 0;
     }
-    const uint64_t chip_dev = reinterpret_cast<uint64_t>(gm_addr);
-    assert((chip_dev & (CALLABLE_ALIGN - 1)) == 0 && "device alloc must be CALLABLE_ALIGN-byte aligned");
+    const uint64_t raw_dev = reinterpret_cast<uint64_t>(gm_addr);
+    assert((raw_dev & (CALLABLE_ALIGN - 1)) == 0 && "device alloc must be CALLABLE_ALIGN-byte aligned");
 
     // Ownership of the device block until the map entry has it. Only the
     // publication below can still fail once the copy has succeeded, and it
@@ -2841,9 +2856,20 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
     auto block_guard = RAIIScopeGuard([&]() {
         if (published) return;
         if (mem_alloc_.free(gm_addr) != 0) {
-            LOG_ERROR("Upload rollback: free of chip_dev=0x%lx failed — block leaks until device reset", chip_dev);
+            LOG_ERROR("Upload rollback: free of alloc_base=%p failed — block leaks until device reset", gm_addr);
         }
     });
+
+    uint64_t chip_dev = 0;
+    if (!align_chip_callable_device_base(raw_dev, alloc_plan.block_align, &chip_dev) || chip_dev < raw_dev ||
+        payload_size > alloc_plan.alloc_bytes - static_cast<size_t>(chip_dev - raw_dev) ||
+        (chip_dev & (alloc_plan.block_align - 1)) != 0) {
+        LOG_ERROR(
+            "Failed to align ChipCallable device base (raw_dev=0x%lx, block_align=%zu, alloc_bytes=%zu)", raw_dev,
+            alloc_plan.block_align, alloc_plan.alloc_bytes
+        );
+        return 0;
+    }
 
     // Fill the host scratch with each child's resolved_addr_ fixed up to the
     // device-side address of that child's binary code (so the AICPU dispatch
@@ -2851,6 +2877,13 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
     // on the right device offset).
     std::memcpy(scratch.data(), callable, layout.total_size);
     patch_chip_callable_scratch_for_device(callable, layout, chip_dev, scratch.data());
+    if (!chip_callable_scratch_entries_are_aligned(reinterpret_cast<const ChipCallable *>(scratch.data()))) {
+        LOG_ERROR(
+            "Chip callable child code address violates required ELF alignment (chip_dev=0x%lx, block_align=%zu)",
+            chip_dev, alloc_plan.block_align
+        );
+        return 0;
+    }
 
     // The function tables go in the alignment-padded tail of that same scratch,
     // so the one copy below delivers them alongside the code their entries
@@ -2864,7 +2897,9 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
         if (want_entry_table) std::memcpy(scratch.data() + entry_table_off, entry_table.data(), table_bytes);
     }
 
-    int rc = rtMemcpy(gm_addr, alloc_size, scratch.data(), alloc_size, RT_MEMCPY_HOST_TO_DEVICE);
+    int rc = rtMemcpy(
+        reinterpret_cast<void *>(chip_dev), payload_size, scratch.data(), payload_size, RT_MEMCPY_HOST_TO_DEVICE
+    );
     if (rc != 0) {
         LOG_ERROR("rtMemcpy chip callable H2D failed: %d", rc);
         ACL_LOG_ERROR_DETAIL(rc);
@@ -2880,7 +2915,8 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
                     "Upload rollback: free of chip_dev=0x%lx failed — retaining ownership for retry at close", chip_dev
                 );
                 chip_callable_buffers_.emplace(
-                    layout.content_hash, ChipCallableBuffer{chip_dev, alloc_size, 0, /*release_pending=*/true}
+                    layout.content_hash,
+                    ChipCallableBuffer{chip_dev, gm_addr, alloc_plan.alloc_bytes, 0, /*release_pending=*/true}
                 );
             } else {
                 LOG_ERROR("Upload rollback: free of chip_dev=0x%lx failed — block leaks until device reset", chip_dev);
@@ -2895,7 +2931,7 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
     // vectors moved in afterwards through `std::vector`'s noexcept move
     // assignment, so the insertion is the last thing that can fail and no
     // caller can reach a published entry whose tables are missing.
-    ChipCallableBuffer retained{chip_dev, alloc_size, 1};
+    ChipCallableBuffer retained{chip_dev, gm_addr, alloc_plan.alloc_bytes, 1};
     retained.table_len = table_len;
     if (table_len != 0) {
         retained.object_table_dev = chip_dev + object_table_off;
@@ -2906,11 +2942,11 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
     inserted.first->second.input_cache_proofs = std::move(input_cache_proofs);
     published = true;
     LOG_DEBUG(
-        "Uploaded chip callable: chip_dev=0x%lx, size=%zu, child_count=%d, table_len=%u, hash=0x%lx", chip_dev,
-        alloc_size, callable->child_count(), table_len, layout.content_hash
+        "Uploaded chip callable: chip_dev=0x%lx, size=%zu, block_align=%zu, child_count=%d, table_len=%u, hash=0x%lx",
+        chip_dev, payload_size, alloc_plan.block_align, callable->child_count(), table_len, layout.content_hash
     );
     log_callable_image(
-        device_id_, this, layout.content_hash, chip_dev, alloc_size,
+        device_id_, this, layout.content_hash, chip_dev, payload_size,
         *reinterpret_cast<const ChipCallable *>(scratch.data())
     );
     return chip_dev;
@@ -2934,7 +2970,7 @@ int DeviceRunnerBase::release_chip_callable_buffer(uint64_t hash) {
         // block with no owner able to retry it, and the next close would report
         // success over a live allocation. The refcount stays at zero, so a later
         // release or finalize retries the free rather than double-counting it.
-        const int free_rc = mem_alloc_.free(reinterpret_cast<void *>(it->second.chip_dev));
+        const int free_rc = mem_alloc_.free(it->second.allocation_ptr());
         if (free_rc != 0 && retains_failed_callable_release()) {
             LOG_ERROR(
                 "release_chip_callable_buffer: free of chip_dev=0x%lx failed: %d — retaining ownership for retry",
@@ -3793,7 +3829,7 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     // lookup with an address from the one that just ended.
     if (!abandon_device_resources) {
         for (auto it = chip_callable_buffers_.begin(); it != chip_callable_buffers_.end();) {
-            const int free_rc = mem_alloc_.free(reinterpret_cast<void *>(it->second.chip_dev));
+            const int free_rc = mem_alloc_.free(it->second.allocation_ptr());
             if (free_rc != 0) {
                 capture(free_rc);
                 if (retains_failed_callable_release()) {

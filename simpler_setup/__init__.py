@@ -8,7 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Scene test setup — compilation toolchain, test framework, and platform discovery."""
 
-from .elf_parser import extract_text_section
+from .elf_parser import ExtractedText, extract_text_section
 from .kernel_compiler import KernelCompiler
 from .platform_info import parse_platform
 from .pto_isa import ensure_pto_isa_root
@@ -27,6 +27,7 @@ from .torch_interop import make_chip_tensor_arg, torch_dtype_to_datatype
 
 __all__ = [
     "CallableNamespace",
+    "ExtractedText",
     "KernelCompiler",
     "RuntimeBuilder",
     "Scalar",

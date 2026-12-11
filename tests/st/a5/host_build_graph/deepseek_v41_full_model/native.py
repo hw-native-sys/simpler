@@ -214,7 +214,7 @@ def compile_program(*, cache_only=False):
             with compile_slot():
                 return _compile_incore(compiler, kernel, includes)
 
-        binary = get_or_compile_incore(key, build)
+        binary = get_or_compile_incore(key, build, require_text_alignment=True)
         return kernel["func_id"], CoreCallable.build(signature=kernel["signature"], binary=binary)
 
     def build():

@@ -282,6 +282,23 @@ orchestration submits. `ChipCallable` exposes `binary_size` and
 including for callables loaded from cached bytes. The tensor count is
 `sig_count - scalar_count`.
 
+For a hardware kernel, pass the result of `simpler_setup.extract_text_section()`
+directly to `CoreCallable.build()`. The alignment is read from the object file
+and cannot be supplied or overridden through this API. Extraction fails if the
+section or its alignment cannot be read. For an extracted kernel,
+`CoreCallable.binary_align` reports the effective alignment, with a 16-byte
+minimum and a 1 MiB limit. A hardware registration rejects a child that lacks
+extracted alignment metadata before uploading it.
+
+Simulator shared libraries are passed as plain `bytes`. They do not use the
+hardware upload path, and `CoreCallable.binary_align` reports 0 when there is
+no extracted alignment.
+
+`ChipCallable.child_offset(i)` returns the offset of the child object from
+the start of the parent's storage area. The child's executable code starts
+after its own header. The storage-relative child offset is not the code
+address and need not be a multiple of 64.
+
 Public `Worker` calls use `TaskArgs` containing address-free `Tensor` views at
 every level. The L2 leaf resolves those views into the internal
 `ChipStorageTaskArgs` / `ChipTensor` representation; callers do not pass that
@@ -497,7 +514,8 @@ Compilation and test scaffolding. Exported from the package root:
 | ---- | --- |
 | `KernelCompiler` | `compile_incore(source_path, core_type, pto_isa_root, extra_include_dirs)`, `compile_orchestration(runtime_name, source_path)`, `get_orchestration_include_dirs(runtime)` |
 | `ensure_pto_isa_root()` | Clones/updates the pinned pto-isa checkout and returns its path |
-| `extract_text_section(binary)` | Required on hardware platforms before wrapping a kernel `.o` |
+| `extract_text_section(binary)` | Extract hardware code as `ExtractedText` |
+| `ExtractedText` | The extractor's `bytes` result carrying read-only section alignment |
 | `scene_test(level, runtime)` / `SceneTestCase` | The decorator and base class for declarative examples and tests |
 | `TensorArg`, `Scalar`, `TaskArgsBuilder`, `CallableNamespace` | Scene-test arg construction; `TensorArg` is separate from the runtime `Tensor` type |
 | `make_chip_tensor_arg`, `torch_dtype_to_datatype` | torch interop |

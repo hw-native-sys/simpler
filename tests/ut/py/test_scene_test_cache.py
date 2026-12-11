@@ -21,6 +21,7 @@ instances die while the extension is still live.
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -35,6 +36,7 @@ from _task_interface import ArgDirection, ChipCallable  # pyright: ignore[report
 # Importing the names directly from the submodule avoids that ambiguity.
 from simpler_setup import compile_paths, scene_test_cache
 from simpler_setup.compile_pool import compile_worker_budget
+from simpler_setup.elf_parser import ExtractedText
 from simpler_setup.scene_test import (
     SceneTestCase,
     _compile_cache,
@@ -273,7 +275,9 @@ def test_a5_hbg_registered_scene_is_independent_of_decoder(monkeypatch, tmp_path
 
     _configure_fake_compilation(monkeypatch, tmp_path)
     spec, _ = _cacheable_spec(tmp_path)
-    monkeypatch.setattr("simpler_setup.elf_parser.extract_text_section", lambda binary: binary)
+    monkeypatch.setattr(
+        "simpler_setup.elf_parser.extract_text_section", lambda binary: ExtractedText._from_bytes(binary, 4)
+    )
     key = ("TestScene", "a5", "host_build_graph", "pin")
     monkeypatch.setattr(
         a5_input_cache, "annotate_a5_hbg_text", lambda *_: pytest.fail("registered artifact ran decoder")
@@ -735,3 +739,56 @@ def test_source_scan_is_memoized_per_file(monkeypatch, tmp_path):
 
     assert reads.count(header.resolve()) == 1
     assert len(reads) == 4
+
+
+def test_incore_cache_preserves_extracted_text_alignment(monkeypatch, tmp_path):
+    monkeypatch.setattr(scene_test_cache, "KERNEL_CACHE_DIR", tmp_path / "cache")
+    key = "a" * 64
+    first = scene_test_cache.get_or_compile_incore(
+        key, lambda: ExtractedText._from_bytes(b"\x01\x02\x03\x04", 256), require_text_alignment=True
+    )
+    second = scene_test_cache.get_or_compile_incore(
+        key, lambda: pytest.fail("expected cached incore hit"), require_text_alignment=True
+    )
+    assert first == b"\x01\x02\x03\x04"
+    assert second == b"\x01\x02\x03\x04"
+    assert getattr(first, "alignment", None) == 256
+    assert getattr(second, "alignment", None) == 256
+
+
+@pytest.mark.parametrize("bad_alignment", [None, 3, 128, True])
+def test_hardware_incore_cache_recompiles_when_text_alignment_is_invalid(monkeypatch, tmp_path, bad_alignment):
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setattr(scene_test_cache, "KERNEL_CACHE_DIR", cache_dir)
+    key = "b" * 64
+    calls = 0
+
+    def compile_text():
+        nonlocal calls
+        calls += 1
+        return ExtractedText._from_bytes(b"text", 256)
+
+    scene_test_cache.get_or_compile_incore(key, compile_text, require_text_alignment=True)
+    manifest_path = cache_dir / "incore" / key / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    if bad_alignment is None:
+        del manifest["alignment"]
+    else:
+        manifest["alignment"] = bad_alignment
+    manifest_path.write_text(json.dumps(manifest))
+
+    repaired = scene_test_cache.get_or_compile_incore(key, compile_text, require_text_alignment=True)
+    assert calls == 2
+    assert repaired == b"text"
+    assert isinstance(repaired, ExtractedText)
+    assert repaired.alignment == 256
+    assert json.loads(manifest_path.read_text())["alignment"] == 256
+
+
+def test_sim_incore_cache_hits_without_text_alignment(monkeypatch, tmp_path):
+    monkeypatch.setattr(scene_test_cache, "KERNEL_CACHE_DIR", tmp_path / "cache")
+    key = "c" * 64
+    scene_test_cache.get_or_compile_incore(key, lambda: b"sim-so")
+    cached = scene_test_cache.get_or_compile_incore(key, lambda: pytest.fail("expected cached simulator binary"))
+    assert type(cached) is bytes
+    assert cached == b"sim-so"
