@@ -52,6 +52,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -273,9 +274,12 @@ public:
         return handle;
     }
 
-    void *vmm_reserve_with_check(uint64_t bytes) const {
+    void *vmm_reserve_with_check(uint64_t bytes, bool huge_pages = false) const {
         void *va = nullptr;
-        acl_check(aclrtReserveMemAddress(&va, static_cast<size_t>(bytes), 0, nullptr, 0), "aclrtReserveMemAddress");
+        acl_check(
+            aclrtReserveMemAddress(&va, static_cast<size_t>(bytes), 0, nullptr, huge_pages ? kAclHugePageType : 0),
+            "aclrtReserveMemAddress"
+        );
         return va;
     }
 
@@ -313,6 +317,23 @@ public:
             aclrtMemImportFromShareableHandle(shareable, device_id, &handle), "aclrtMemImportFromShareableHandle"
         );
         return handle;
+    }
+
+    void *vmm_import_fabric_with_check(std::string_view fabric) const {
+        std::array<uint8_t, 128> mutable_handle{};
+        if (fabric.size() != mutable_handle.size()) {
+            throw std::invalid_argument("invalid ACL fabric handle size");
+        }
+        std::memcpy(mutable_handle.data(), fabric.data(), mutable_handle.size());
+        auto import = reinterpret_cast<int (*)(void *, int, uint64_t, void **)>(
+            resolve_symbol("aclrtMemImportFromShareableHandleV2")
+        );
+        void *physical_handle = nullptr;
+        acl_check(
+            import(mutable_handle.data(), kAclMemShareHandleTypeFabric, 0, &physical_handle),
+            "aclrtMemImportFromShareableHandleV2"
+        );
+        return physical_handle;
     }
 
     int vmm_unmap(void *va) const { return aclrtUnmapMem(va); }
@@ -362,6 +383,8 @@ private:
     static constexpr int kAclMemLocationTypeDevice = 1;
     static constexpr int kAclRtMemAllocGranularityMinimum = 0;
     static constexpr int kAclRtMemAccessReadwrite = 0x3;
+    static constexpr int kAclMemShareHandleTypeFabric = 0x2;
+    static constexpr uint64_t kAclHugePageType = 1;
     static constexpr uint64_t kAclRtVmmExportFlagDisablePidValidation = 0x1ULL;
 
     void *lib_{nullptr};
@@ -972,7 +995,8 @@ RegionHandle import_sim_region(
 
 RegionHandle import_onboard_region(
     int device_id, uint64_t shareable_handle, uint64_t mapping_bytes, const std::string &owner_token,
-    const char *device_error, const char *size_error, const char *owner_error, void *borrowed_context = nullptr
+    const char *device_error, const char *size_error, const char *owner_error, void *borrowed_context = nullptr,
+    std::string_view fabric_handle = {}
 ) {
     if (device_id < 0) {
         throw std::invalid_argument(device_error);
@@ -994,8 +1018,10 @@ RegionHandle import_onboard_region(
         region.bind_acl_device();
         auto &api = acl_api();
         region.shareable_handle = shareable_handle;
-        region.vmm_handle = api.vmm_import_shareable_with_check(shareable_handle, device_id);
-        void *mapped_addr = api.vmm_reserve_with_check(mapping_bytes);
+        const bool fabric = !fabric_handle.empty();
+        region.vmm_handle = fabric ? api.vmm_import_fabric_with_check(fabric_handle) :
+                                     api.vmm_import_shareable_with_check(shareable_handle, device_id);
+        void *mapped_addr = api.vmm_reserve_with_check(mapping_bytes, fabric);
         region.device_addr = reinterpret_cast<uint64_t>(mapped_addr);
         api.vmm_map_with_check(mapped_addr, mapping_bytes, region.vmm_handle);
         // MapMem grants access to the importing device.
@@ -4561,6 +4587,14 @@ NB_MODULE(_task_interface, m) {
             "Pair to comm_alloc_domain_windows: collectively release the per-rank pool."
         )
         .def(
+            "comm_query_domain_fabric_handle",
+            [](ChipWorker &self, uint64_t comm_handle, uint64_t allocation_id) {
+                const auto handle = self.comm_query_domain_fabric_handle(comm_handle, allocation_id);
+                return nb::bytes(handle.empty() ? "" : reinterpret_cast<const char *>(handle.data()), handle.size());
+            },
+            nb::arg("comm_handle"), nb::arg("allocation_id")
+        )
+        .def(
             "comm_abort_domain_windows", &ChipWorker::comm_abort_domain_windows, nb::arg("comm_handle"),
             nb::arg("allocation_id"), nb::arg("rank_count"), nb::arg("domain_rank"),
             "Locally roll back a domain the coordinating owner has never published to device users."
@@ -4703,6 +4737,14 @@ NB_MODULE(_task_interface, m) {
         return import_onboard_region(
             device, shareable, size, token, "invalid buffer device", "invalid mapping size",
             "missing buffer export identity", context
+        );
+    });
+    m.def("_buffer_import_fabric", [](int device, const nb::bytes &shareable, uint64_t size, const std::string &token) {
+        if (shareable.size() == 0) throw std::invalid_argument("empty ACL fabric handle");
+        void *context = acl_api().current_context_with_check(device);
+        return import_onboard_region(
+            device, 0, size, token, "invalid domain window device", "invalid window mapping size",
+            "missing domain window lease identity", context, {shareable.c_str(), shareable.size()}
         );
     });
     m.def("_buffer_mapped_base", [](uint64_t handle) {

@@ -288,6 +288,7 @@ private:
     // FIFO whose head launches only when every requested worker is idle.
     NextLevelReadyQueues ready_next_level_queues_;
     ReadyQueue ready_sub_queue_;
+    DirectedSubReadyQueues targeted_sub_queues_;
     Orchestrator orchestrator_;
     std::shared_ptr<SchedulerTransportProgress> transport_progress_;
     Scheduler scheduler_;

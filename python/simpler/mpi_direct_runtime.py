@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, TypedDict, cast
 
 from ._parent_cancel import SessionCancellation
+from .buffer_export import _ExternalExportsActive
 from .mpi_direct_bootstrap import receive_startup
 from .mpi_direct_cleanup import MpiDirectCleanupReport, _RankCleanupReporter, _RankFailureDrain, cleanup_failure
 from .mpi_direct_protocol import (
@@ -467,6 +468,9 @@ class MpiDirectControllerContext:
         for worker in reversed(self._workers):
             try:
                 worker.close()
+            except _ExternalExportsActive:
+                self._closed = False
+                raise
             except BaseException as exc:  # noqa: BLE001
                 close_errors.append(exc)
         if not self._progress.draining_failure and not self._hub.all_routes_shutdown:
@@ -831,6 +835,8 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
     cleanup_errors: list[BaseException] = []
     fatal_error: BaseException | None = None
     try:
+        if spec.level == 3:
+            worker._retired_forwarded_exports = {}
         kwargs: _CommandLoopOptions = {"cleanup_errors": cleanup_errors, "cancellation": cancellation}
         if parent_progress is not None:
             kwargs["forward_mapped_host"] = True

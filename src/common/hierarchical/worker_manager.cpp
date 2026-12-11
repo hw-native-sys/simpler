@@ -669,6 +669,9 @@ WorkerThread::submit_dispatch(WorkerDispatch d, size_t lane_index, RunId expecte
     bool published = true;
     try {
         endpoint_->submit_progress(ring_, d);
+    } catch (const TaskPublicationRefused &e) {
+        published = false;
+        complete_unpublished_dispatch(d, EndpointOutcome::TASK_FAILURE, e.what());
     } catch (const std::exception &e) {
         published = false;
         fail_submission(d, std::string("submit_progress failed: ") + e.what());
@@ -700,10 +703,8 @@ WorkerThread::submit_dispatch(WorkerDispatch d, size_t lane_index, RunId expecte
         );
     }
 #endif
-    // fail_submission has already delivered this dispatch's terminal and stopped
-    // the worker, so the caller must not report it again — but it is not a
-    // submission either, and saying so is what lets the caller distinguish a run
-    // that is live from one that is already failed.
+    // Publication failures are handled here or by the endpoint. The caller must
+    // neither report them again nor count them as submitted.
     return published ? SubmitDispatchResult::SUBMITTED : SubmitDispatchResult::PUBLICATION_REPORTED;
 }
 
@@ -921,14 +922,18 @@ void WorkerThread::fail_submission(const WorkerDispatch &dispatch, const std::st
         endpoint_->request_progress_stop();
     }
     if (endpoint_owned) return;
+    complete_unpublished_dispatch(
+        dispatch, EndpointOutcome::ENDPOINT_FAILURE, "WorkerThread endpoint rejected publication: " + reason
+    );
+}
 
+void WorkerThread::complete_unpublished_dispatch(
+    const WorkerDispatch &dispatch, EndpointOutcome outcome, std::string reason
+) {
     WorkerEndpointProgress progress;
     progress.kind = WorkerProgressKind::COMPLETED;
     progress.dispatch = dispatch;
-    progress.completion = WorkerCompletion{
-        dispatch.task_slot, dispatch.group_index, EndpointOutcome::ENDPOINT_FAILURE,
-        "WorkerThread endpoint rejected publication: " + reason
-    };
+    progress.completion = WorkerCompletion{dispatch.task_slot, dispatch.group_index, outcome, std::move(reason)};
     finish_progress_dispatch(progress);
 }
 
@@ -1797,17 +1802,21 @@ void WorkerManager::request_observation(RunId run_id) {
 }
 
 WorkerThread *WorkerManager::get_worker_by_id(WorkerType type, int32_t worker_id) const {
-    auto &threads = (type == WorkerType::NEXT_LEVEL) ? next_level_threads_ : sub_threads_;
-    for (auto &wt : threads) {
+    if (type == WorkerType::SUB) {
+        return worker_id >= 0 && static_cast<size_t>(worker_id) < sub_threads_.size() ? sub_threads_[worker_id].get() :
+                                                                                        nullptr;
+    }
+    for (auto &wt : next_level_threads_) {
         if (wt->worker_id() == worker_id) return wt.get();
     }
     return nullptr;
 }
 
-std::vector<int32_t> WorkerManager::next_level_worker_ids() const {
+std::vector<int32_t> WorkerManager::worker_ids(WorkerType type) const {
+    const auto &threads = (type == WorkerType::NEXT_LEVEL) ? next_level_threads_ : sub_threads_;
     std::vector<int32_t> worker_ids;
-    worker_ids.reserve(next_level_threads_.size());
-    for (const auto &worker : next_level_threads_) {
+    worker_ids.reserve(threads.size());
+    for (const auto &worker : threads) {
         worker_ids.push_back(worker->worker_id());
     }
     return worker_ids;
@@ -2707,6 +2716,11 @@ std::vector<uint8_t> WorkerManager::control_remote_domain(
     case remote_l3::ControlName::COPY_TO_DOMAIN:
     case remote_l3::ControlName::COPY_FROM_DOMAIN:
         return wt->control_remote_domain(control_name, command_bytes, group_target);
+    case remote_l3::ControlName::RETIRE_L3_DEVICE_EXPORT:
+        if (group_target || wt->caps().kind != WorkerEndpointKind::REMOTE_L3) {
+            throw std::runtime_error("device export retirement requires a single L3 endpoint");
+        }
+        return wt->control_remote_domain(control_name, command_bytes, false);
     default:
         throw std::runtime_error("control_remote_domain: control name is not a domain operation");
     }
@@ -2721,6 +2735,8 @@ std::vector<uint8_t> WorkerManager::control_remote_l2_memory(
     }
     switch (control_name) {
     case remote_l3::ControlName::ALLOC_L2_DEVICE_BUFFER:
+    case remote_l3::ControlName::ALLOC_SHARED_L2_DEVICE_BUFFER:
+    case remote_l3::ControlName::LEASE_L2_DEVICE_BUFFER:
     case remote_l3::ControlName::FREE_REMOTE_BUFFER:
     case remote_l3::ControlName::COPY_TO_REMOTE:
     case remote_l3::ControlName::COPY_FROM_REMOTE:

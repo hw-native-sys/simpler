@@ -83,8 +83,10 @@ private:
 
     void cancel_route(int32_t worker_id, const std::string &message);
     bool enqueue(int32_t worker_id, MpiDirectTag tag, const std::vector<uint8_t> &frame, double timeout_s);
-    std::optional<std::vector<uint8_t>>
-    receive(int32_t worker_id, remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s);
+    std::optional<std::vector<uint8_t>> receive(
+        int32_t worker_id, remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s,
+        bool expire_on_timeout = true
+    );
     void expect_hello_ready(int32_t worker_id, double timeout_s, bool remote_chip = false, bool l3_host_args = false);
     void throw_if_terminal_locked() const;
     void throw_if_route_terminal_locked(const Route &route) const;
@@ -114,8 +116,10 @@ public:
 
     void expect_hello_ready(bool remote_chip = false, bool l3_host_args = false);
     void submit_frame(const std::vector<uint8_t> &frame) override;
+    bool try_submit_lease_frame(const std::vector<uint8_t> &frame) override;
     std::vector<uint8_t>
     wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s = -1.0) override;
+    std::optional<std::vector<uint8_t>> wait_for_lease_reply(uint64_t sequence, double timeout_s) override;
     double command_timeout_s() const override { return runtime_timeout_s_; }
     void submit_progress_frame(const std::vector<uint8_t> &frame) override;
     bool supports_deferred_progress() const override { return deferred_progress_; }

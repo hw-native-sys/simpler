@@ -228,16 +228,51 @@ callable is a **Python orchestration function** `f(orch, args, cfg)`, where
 
 | Method | Notes |
 | ------ | ----- |
-| `submit_next_level(callable_handle, args, config=None, *, worker: int) -> TaskHandle` | Hands a callable to one exact NEXT_LEVEL child and returns an opaque handle for explicit task dependencies |
+| `submit_next_level(callable_handle, args, config=None, *, worker: int, completion=None) -> TaskHandle` | Hands a callable to one exact NEXT_LEVEL child and returns an opaque handle for explicit task dependencies |
 | `submit_next_level_group(callable_handle, args_list, config=None, *, workers: list[int]) -> TaskHandle` | Submits one group DAG node and returns its opaque handle |
-| `submit_sub(callable_handle, args=None)` | Schedules a registered host-side Python callable |
+| `submit_sub(callable_handle, args=None, *, worker=None, completion=None)` | Schedules a registered host-side Python callable on the local pool or one selected subworker |
 | `allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | L3/L4 creation returning `CommDomainHandle`; legacy L3 `workers=` and chip-id indexing remain supported |
 | `get_or_allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | Reuse the same live handle after full configuration validation, or create it |
 | `get_domain(name_or_ref)` / `release_domain(handle)` | Creator-local name lookup or borrowing by `CommDomainRef`; only the creator owns release |
 | `copy_to_domain(handle, rank, data, ...)` / `copy_from_domain(handle, rank, nbytes, ...)` | Synchronous bounded staging for Device-source domains before task submission. L3 requires declared slices. |
 | `alloc(shape, dtype) -> Buffer` | Allocates an orchestration intermediate on the shared heap and registers it for use as a message queue payload. The runtime reclaims it after its consumers and scope finish. |
-| `alloc_child_tensor(worker_id, shapes, dtype) -> Buffer` | Allocates a caller-owned buffer on the selected child chip. Release it with `orch.free(handle)`. |
+| `alloc_child_tensor(worker_id, shapes, dtype, *, exportable=False) -> Buffer` | Allocates a caller-owned buffer on the selected child chip. A2/A3 accepts `exportable=True` for same-host VMM sharing, including Direct MPI L2. Release exports before freeing the buffer. |
+| `export_child_buffer(buffer)` / `release_child_export(exported)` | Lease an exportable child allocation to a trusted process on the chip's host and confirm its retirement |
 | `free(handle)` | Releases a device allocation through its registered chip owner after all accepted uses retire. |
+
+Create a fresh `simpler.task_interface.TaskCompletion` for each submission whose
+result is needed inside the callback. After successful submission, `.done` reports
+terminal state; `.wait(timeout=seconds)` returns `True` on success, `False` on wait
+expiry, or raises the task error. Omit timeout to wait until completion. Timeout
+leaves work in flight: retain buffers until the result is consumed.
+
+Direct MPI L4 Host processes declare `role: "subworker"`, a worker ID and host,
+with no compute/card binding, devices or children. Register a `RemoteCallable`
+for selected IDs and submit `fn(TaskArgs)` via `submit_sub(..., worker=id)`.
+Application code owns card mappings, graph dependencies and device-context access.
+The same function can run on several targets: submit independent tasks before
+waiting. Each process keeps its own lane; local/remote IDs use the handle's namespace.
+Host-only jobs use the supervisor; `Worker(deployment=...)` still requires direct L2.
+
+For existing KV allocations, create the buffer with `exportable=True` and
+send the resulting `BufferExport` to a consumer on the chip's host. That
+consumer maps it with `simpler.buffer_export.BufferMapping` in the ACL context
+for the exported device.
+After the consumer closes its mapping, an L4 owner can call
+`worker.retire_remote_device_export(l3_id, exported)` outside its run. This
+retires the matching L3 export even if that L3 has stopped admitting runs.
+Complete this handshake after normal L3 release too: its final ACK reclaims
+retirement history. Retry the same token and descriptor after a pending reply;
+ACK retries never repeat RETIRE. After this API returns, the old token no
+longer provides replay proof. Unacknowledged and unknown records remain protected.
+
+For retained Device-source A3 Fabric domains (local L3 or global, including
+Direct MPI L4), `worker.export_comm_domain_window(domain, domain_rank)` leases
+one logical rank window. Use `simpler.buffer_export.DomainWindowMapping` on
+that host/device's ACL context; `address(offset, nbytes)` enforces window bounds.
+Retain allocation/domain and context until transfers complete, registrations
+are removed and mappings close. Release with `release_child_export` for child
+allocations or `worker.release_comm_domain_window` for domain windows.
 
 Onboard A2/A3 and A5 L3 domains may select `memory_source=AddressSpace.HOST`.
 A5 supports synchronous Host-source MTE and an optional URMA workspace in

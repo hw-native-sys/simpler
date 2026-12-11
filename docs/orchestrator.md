@@ -37,7 +37,8 @@ public:
                                     const CallConfig &config,
                                     int32_t worker,
                                     const std::vector<int32_t> &eligible_worker_ids = {},
-                                    const RemoteTaskArgsSidecar &remote_sidecar = {});
+                                    const RemoteTaskArgsSidecar &remote_sidecar = {},
+                                    std::shared_ptr<TaskCompletion> completion = {});
     SubmitResult submit_next_level_group(const CallableIdentity &callable,
                                           const std::vector<TaskArgs> &args_list,
                                           const CallConfig &config,
@@ -45,7 +46,9 @@ public:
                                           const std::vector<std::vector<int32_t>> &eligible_worker_ids = {},
                                           const std::vector<RemoteTaskArgsSidecar> &remote_sidecars = {});
     SubmitResult submit_sub(const CallableIdentity &callable,
-                            const TaskArgs &args);
+                            const TaskArgs &args,
+                            std::optional<int32_t> worker_id = std::nullopt,
+                            std::shared_ptr<TaskCompletion> completion = {});
     SubmitResult submit_sub_group(const CallableIdentity &callable,
                                    const std::vector<TaskArgs> &args_list);
 
@@ -84,8 +87,11 @@ submit-time error. Naming a producer that has already completed or reached
 The monotonic `run_id` prevents a stale handle from accidentally naming a slot
 reused after the Ring resets.
 
-**Status**: `submit_sub` takes only `(CallableIdentity, args)` — no
-`config`, since SUB has no per-call config.
+For individual `submit_next_level` and `submit_sub` calls, callers can also supply
+a fresh `TaskCompletion`. The scheduler publishes its terminal outcome before
+reclaiming the task slot. This allows the caller to observe the result before
+the orchestration function returns, including after the task's nested scope
+has closed. The run fence still reports failures and covers run-wide cleanup.
 
 The run lifecycle and outer `scope_begin` / `scope_end` are invoked from Python
 `Worker.submit` through private bindings. They are not part of the user-facing
@@ -148,8 +154,10 @@ Orchestrator validates exact placement, worker existence, local-vs-remote
 compatibility, remote handle access rights for the tensor tag, bare host
 pointers, and remote null OUTPUT tensors before committing the slot.
 For NEXT_LEVEL tasks, `worker`/`workers` are required stable worker ids rather
-than C++ worker-thread vector indices. SUB submit APIs expose no worker
-selection and use the shared SUB ready queue.
+than C++ worker-thread vector indices. `submit_sub(..., worker=id)` uses a
+per-target FIFO for local SUB or an independent Direct MPI Host rank declared
+with `role: "subworker"`. MPI targets have separate command/completion lanes;
+application code owns card mappings. Untargeted submissions use the local pool.
 
 ---
 

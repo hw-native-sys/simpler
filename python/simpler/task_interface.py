@@ -90,6 +90,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     RunPreparationRefused,
     RuntimeEnv,
     TaskArgs,
+    TaskCompletion,
     TaskHandle,
     TaskState,
     TensorArgType,
@@ -255,6 +256,7 @@ __all__ = [
     "TensorArgType",
     "TensorTransfer",
     "TaskArgs",
+    "TaskCompletion",
     "TaskHandle",
     "RemoteAddressSpace",
     "RemoteBufferHandle",
@@ -1251,6 +1253,7 @@ class CommDomainHandle:
         "requested_window_size",
         "memory_source",
         "_host_mappings",
+        "_fabric_windows",
         "_ccu_register_fn",
         "_ccu_registrations",
         "_ccu_registration_lock",
@@ -1288,6 +1291,7 @@ class CommDomainHandle:
         self.name = name
         self.memory_source = memory_source
         self._host_mappings = []
+        self._fabric_windows: tuple[tuple[bytes, int, int], ...] = ()
         self._ccu_register_fn = None
         self._ccu_registrations = {}
         self._ccu_registration_lock = threading.RLock()

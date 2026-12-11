@@ -17,6 +17,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <exception>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -29,8 +30,15 @@ class RemoteL3Transport {
 public:
     virtual ~RemoteL3Transport() = default;
     virtual void submit_frame(const std::vector<uint8_t> &frame) = 0;
+    virtual bool try_submit_lease_frame(const std::vector<uint8_t> &frame) {
+        submit_frame(frame);
+        return true;
+    }
     virtual std::vector<uint8_t>
     wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s = -1.0) = 0;
+    virtual std::optional<std::vector<uint8_t>> wait_for_lease_reply(uint64_t sequence, double timeout_s) {
+        return wait_for_reply(remote_l3::FrameType::CONTROL_REPLY, sequence, timeout_s);
+    }
     virtual double command_timeout_s() const { return 30.0; }
     virtual void submit_progress_frame(const std::vector<uint8_t> &frame) = 0;
     virtual bool supports_deferred_progress() const { return false; }
@@ -47,6 +55,31 @@ public:
         const std::vector<uint8_t> &frame, uint64_t task_slot, int32_t group_index, int32_t group_size
     );
     virtual void shutdown() {}
+};
+
+class DeviceLeaseControlNotSent : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class DeviceLeaseNotCreated : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class DeviceLeaseReplyPending : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class DeviceLeaseRejected : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class DeviceLeaseReleaseReady : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
 };
 
 class RemoteL3SocketTransport : public RemoteL3Transport {
@@ -232,6 +265,7 @@ public:
     );
 
     const WorkerEndpointCaps &caps() const override { return caps_; }
+    const char *task_publication_blocker() override;
     void submit_progress(Ring *ring, const WorkerDispatch &dispatch) override;
     bool poll_progress(WorkerEndpointProgress &progress) override;
     void request_progress_stop() noexcept override;
@@ -297,6 +331,14 @@ private:
         std::vector<uint8_t> frame;
         std::vector<HostWriteback> host_writebacks;
     } pending_task_;
+    struct PendingLeaseReply {
+        uint64_t sequence;
+        remote_l3::ControlName command_name;
+        std::vector<uint8_t> command_bytes;
+    };
+    std::optional<PendingLeaseReply> pending_lease_reply_;
+    static constexpr char kPendingLeaseTaskError[] =
+        "RemoteL3Endpoint: reconcile the device lease before submitting a task";
     bool control_active_{false};
     bool progress_stop_requested_{false};
     std::string progress_stop_reason_;

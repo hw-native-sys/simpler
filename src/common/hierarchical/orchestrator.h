@@ -37,6 +37,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -101,7 +102,7 @@ public:
     void init(
         TensorMap *tensormap, Ring *allocator, Scope *scope, ReadyQueue *ready_sub_queue,
         NextLevelReadyQueues *ready_next_level_queues, WorkerManager *manager = nullptr,
-        std::function<void()> ready_notify_cb = {}
+        std::function<void()> ready_notify_cb = {}, DirectedSubReadyQueues *targeted_sub_queues = nullptr
     );
 
     // Allocate an intermediate buffer from the Worker's HeapRing (MAP_SHARED, visible to forked child
@@ -142,7 +143,8 @@ public:
     // `worker_id`: exact stable NEXT_LEVEL worker id that runs this task.
     SubmitResult submit_next_level(
         const CallableIdentity &callable, const TaskArgs &args, const CallConfig &config, int32_t worker_id,
-        const std::vector<int32_t> &eligible_worker_ids = {}, const RemoteTaskArgsSidecar &remote_sidecar = {}
+        const std::vector<int32_t> &eligible_worker_ids = {}, const RemoteTaskArgsSidecar &remote_sidecar = {},
+        std::shared_ptr<TaskCompletion> completion = {}
     );
 
     // Submit a group of NEXT_LEVEL tasks: N args -> N worker selections, 1 DAG node.
@@ -154,7 +156,10 @@ public:
     );
 
     // Submit a SUB task by registered callable identity.
-    SubmitResult submit_sub(const CallableIdentity &callable, const TaskArgs &args);
+    SubmitResult submit_sub(
+        const CallableIdentity &callable, const TaskArgs &args, std::optional<int32_t> worker_id = std::nullopt,
+        std::shared_ptr<TaskCompletion> completion = {}
+    );
 
     // Submit a group of SUB tasks: N args -> N workers, 1 DAG node.
     SubmitResult submit_sub_group(const CallableIdentity &callable, const std::vector<TaskArgs> &args_list);
@@ -370,6 +375,7 @@ private:
     std::function<void()> ready_notify_cb_;
     std::function<void(OrchestratorTestPoint)> test_hook_;
     ReadyQueue *ready_sub_queue_ = nullptr;
+    DirectedSubReadyQueues *targeted_sub_queues_ = nullptr;
     NextLevelReadyQueues *ready_next_level_queues_ = nullptr;
 
     mutable std::mutex runs_mu_;
@@ -508,7 +514,12 @@ private:
         WorkerType worker_type, const CallableIdentity &callable, const CallConfig &config,
         std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids = {},
         std::vector<std::vector<int32_t>> eligible_worker_ids = {},
-        std::vector<RemoteTaskArgsSidecar> remote_sidecars = {}
+        std::vector<RemoteTaskArgsSidecar> remote_sidecars = {}, std::shared_ptr<TaskCompletion> completion = {}
+    );
+    SubmitResult build_task_slot(
+        const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
+        const CallConfig &config, std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids,
+        std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion
     );
 
     // Size, in aligned bytes, an OUTPUT tensor should occupy in the HeapRing.

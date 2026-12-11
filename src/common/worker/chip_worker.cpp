@@ -517,6 +517,8 @@ void ChipWorker::init(
         comm_alloc_host_domain_windows_fn_ =
             module->optional<CommAllocHostDomainWindowsFn>("comm_alloc_host_domain_windows");
         comm_release_domain_windows_fn_ = module->required<CommReleaseDomainWindowsFn>("comm_release_domain_windows");
+        comm_query_domain_fabric_handle_fn_ =
+            module->optional<CommQueryDomainFabricHandleFn>("comm_query_domain_fabric_handle");
         comm_abort_domain_windows_fn_ = module->required<CommReleaseDomainWindowsFn>("comm_abort_domain_windows");
         comm_defer_domain_release_vote_fn_ =
             module->optional<CommReleaseDomainWindowsFn>("comm_defer_domain_release_vote");
@@ -1109,6 +1111,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     comm_alloc_domain_windows_fn_ = nullptr;
     comm_alloc_host_domain_windows_fn_ = nullptr;
     comm_release_domain_windows_fn_ = nullptr;
+    comm_query_domain_fabric_handle_fn_ = nullptr;
     comm_abort_domain_windows_fn_ = nullptr;
     comm_defer_domain_release_vote_fn_ = nullptr;
     comm_register_domain_ccu_fn_ = nullptr;
@@ -3628,6 +3631,18 @@ void ChipWorker::control_tracked_ccu_runs(uint32_t control) {
     }
     if (failure != nullptr) std::rethrow_exception(failure);
     require_comm_cleanup_confirmed();
+}
+
+std::vector<uint8_t> ChipWorker::comm_query_domain_fabric_handle(uint64_t comm_handle, uint64_t allocation_id) {
+    require_comm_cleanup_confirmed();
+    if (comm_query_domain_fabric_handle_fn_ == nullptr) return {};
+    std::vector<uint8_t> handle(COMM_FABRIC_HANDLE_BYTES);
+    const int rc = comm_query_domain_fabric_handle_fn_(
+        reinterpret_cast<void *>(comm_handle), allocation_id, handle.data(), handle.size()
+    );
+    if (rc == 0) return {};
+    if (rc != 1) throw std::runtime_error("comm_query_domain_fabric_handle failed");
+    return handle;
 }
 
 void ChipWorker::comm_release_domain_windows(
