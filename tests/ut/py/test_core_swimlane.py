@@ -27,6 +27,7 @@ def _tensor_record(  # noqa: PLR0913
     dtype="UINT8",
     shape=None,
     strides=None,
+    is_contiguous=True,
     start_offset=0,
     stage="before_dispatch",
     role="input",
@@ -46,6 +47,7 @@ def _tensor_record(  # noqa: PLR0913
         "dtype": dtype,
         "shape": shape,
         "strides": strides,
+        "is_contiguous": is_contiguous,
         "start_offset": start_offset,
         "bin_offset": bin_offset,
         "bin_size": bin_size,
@@ -121,12 +123,32 @@ def test_restore_arg_loads_before_dispatch_payload_and_emits_memcpy(tmp_path):
     assert "aclrtMemset(d_t0" not in host
 
 
+@pytest.mark.parametrize("recorded", [True, False])
+def test_tmr_replay_writes_recorded_contiguity(tmp_path, recorded):
+    record = _tensor_record(slot=0, shape=[64, 1], strides=[1, 64], is_contiguous=recorded, start_offset=3)
+    manifest = _write_dump(tmp_path, [record])
+    count, args = _reconstruct(manifest)
+    host = core_swimlane.emit_replay_host(count, args)
+    assert f"t0Bytes, 3ULL, shp, strd, 2, {core_swimlane.DTYPE_RAW['UINT8']}, {int(recorded)});" in host
+
+
+@pytest.mark.parametrize("field", [{}, {"is_contiguous": None}, {"is_contiguous": 1}, {"is_contiguous": "false"}])
+def test_tensor_record_requires_boolean_contiguity(tmp_path, field):
+    record = _tensor_record(slot=6)
+    del record["is_contiguous"]
+    record.update(field)
+    manifest = _write_dump(tmp_path, [record])
+    with pytest.raises(ValueError, match="tensor arg 6 requires a boolean is_contiguous"):
+        _reconstruct(manifest)
+
+
 def test_restore_arg_scatters_logical_payload_into_strided_physical_view(tmp_path):
     logical = struct.pack("<4H", 10, 20, 30, 40)
     record = _tensor_record(
         dtype="UINT16",
         shape=[2, 2],
         strides=[3, 1],
+        is_contiguous=False,
         start_offset=1,
         bin_size=len(logical),
     )
@@ -312,6 +334,7 @@ def test_default_tensor_initialization_remains_zero_fill():
         "dtype": "UINT8",
         "shape": [4],
         "strides": [1],
+        "is_contiguous": True,
         "start_offset": 0,
     }
 

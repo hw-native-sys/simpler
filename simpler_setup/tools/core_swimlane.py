@@ -377,14 +377,15 @@ def reconstruct_task_args(manifest: Path, func_id_list, task_id=None):
     tensor_count = len(tensors)
     # Args need NOT start at arg_index 0 or be contiguous: a kernel dispatched as
     # a non-first MIX subtask reads its tensors at an offset (e.g. mixed_example's
-    # ADD reads args[3..5], MUL reads args[6..8]). So validate only that every arg
-    # slot is distinct and each tensor has a shape; the kernel reads args[slot],
-    # and the replay places each tensor at its real slot (decoupled from the
+    # ADD reads args[3..5], MUL reads args[6..8]). The kernel reads args[slot],
+    # so the replay places each tensor at its real slot (decoupled from the
     # 0-based descriptor-array index — see emit_replay_host).
     seen = set()
     for t in tensors:
         if not t.get("shape"):
             raise ValueError(f"tensor arg {t['arg_index']} has empty shape")
+        if not isinstance(t.get("is_contiguous"), bool):
+            raise ValueError(f"tensor arg {t['arg_index']} requires a boolean is_contiguous")
         if t["arg_index"] in seen:
             raise ValueError(f"duplicate tensor arg_index {t['arg_index']}")
         seen.add(t["arg_index"])
@@ -405,6 +406,7 @@ def reconstruct_task_args(manifest: Path, func_id_list, task_id=None):
                 "dtype": dt,
                 "shape": shape,
                 "strides": strides,
+                "is_contiguous": t["is_contiguous"],
                 "start_offset": int(t.get("start_offset", 0)),
                 "role": t.get("role"),
                 "stage": t.get("stage"),
@@ -433,15 +435,6 @@ def _extent_elem(shape, strides):
         if s > 0:
             e += (s - 1) * stride
     return e
-
-
-def _is_contiguous(shape, strides, start_offset):
-    exp = 1
-    for s, stride in zip(reversed(shape), reversed(strides)):
-        if stride != exp:
-            return False
-        exp *= s
-    return start_offset == 0
 
 
 def _logical_numel(shape):
@@ -771,7 +764,7 @@ def _emit_tensor_alloc_descs(args):
         shape, strides, dt = a["shape"], a["strides"], a["dtype"]
         esz = DTYPE_SIZE[dt]
         buf_bytes = (a["start_offset"] + _extent_elem(shape, strides)) * esz
-        contig = 1 if _is_contiguous(shape, strides, a["start_offset"]) else 0
+        contig = int(a["is_contiguous"])
         ndims = len(shape)
         shp = ", ".join(str(x) for x in shape)
         strd = ", ".join(str(x) for x in strides)
@@ -854,7 +847,7 @@ def emit_replay_host(tensor_count: int, args, block_num: int = 1) -> str:
         }}                                                                     \\
     }} while (0)
 
-// 128B Tensor descriptor — offsets pinned by static_assert in tensor.h:
+// 128B TMR Tensor descriptor:
 //   buffer.addr@0 buffer.size@8 start_offset@24 ndims@36 dtype@40
 //   is_contiguous@42 shapes@44 strides@72.
 static void make_desc(void *dst128, uint64_t dev_addr, uint64_t buf_bytes,

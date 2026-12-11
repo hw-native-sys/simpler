@@ -1415,6 +1415,35 @@ TEST_F(TrbRuntimeTempBufferTest, RejectsUnsupportedTransferBeforeReadingEarlierA
     }
 }
 
+TEST_F(TrbRuntimeTempBufferTest, HostBindingStagesOnlyTheDenseSingletonViewAndPreservesStrides) {
+    Runtime runtime = make_runtime();
+    std::vector<uint8_t> storage(127, 0x37);
+    const uint32_t shape[] = {64, 1};
+    const ArgDirection sig[] = {ArgDirection::IN};
+    const uint32_t gapped_strides[] = {2, 64};
+    ChipStorageTaskArgs gapped;
+    gapped.add_tensor(make_tensor_strided(storage.data(), shape, gapped_strides, 2, DataType::UINT8));
+    EXPECT_EQ(bind_runtime(runtime, api_, gapped, sig, 1), PTO_RUNTIME_ERR_UNSUPPORTED);
+    EXPECT_EQ(fake_.device_malloc_count, 0);
+    EXPECT_TRUE(runtime.tensor_leases_.empty());
+
+    const uint32_t dense_strides[] = {1, 64};
+    ChipStorageTaskArgs dense;
+    dense.add_tensor(make_tensor_strided(storage.data(), shape, dense_strides, 2, DataType::UINT8));
+    ASSERT_EQ(bind_runtime(runtime, api_, dense, sig, 1), 0);
+    ASSERT_EQ(runtime.tensor_leases_.size(), 1u);
+    EXPECT_EQ(runtime.tensor_leases_[0].size, 64u);
+    ASSERT_EQ(stage_inputs(runtime), 0);
+    ASSERT_NE(runtime.tensor_leases_[0].dev_ptr, nullptr);
+    EXPECT_EQ(std::memcmp(runtime.tensor_leases_[0].dev_ptr, storage.data(), 64), 0);
+    ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
+    const auto &bound = runtime.get_orch_args().tensor(0);
+    EXPECT_TRUE(bound.is_contiguous);
+    EXPECT_EQ(bound.strides[0], 1u);
+    EXPECT_EQ(bound.strides[1], 64u);
+    EXPECT_EQ(finish_run(runtime, 0), 0);
+}
+
 TEST_F(TrbRuntimeTempBufferTest, RejectsUnsupportedHostLayoutBeforeReadingEarlierArguments) {
     Runtime runtime = make_runtime();
     const uint32_t shape[] = {2, 2};

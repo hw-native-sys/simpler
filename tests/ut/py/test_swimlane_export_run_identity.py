@@ -23,6 +23,7 @@ skips; the compatibility and error cases below do not need it and always run.
 from __future__ import annotations
 
 import json
+import struct
 import subprocess
 from collections import defaultdict
 from pathlib import Path
@@ -30,6 +31,7 @@ from pathlib import Path
 import pytest
 from _capture_builder import Capture
 
+from simpler_setup.tools import core_swimlane
 from simpler_setup.tools._runtime_dispatch import CALENDAR_MODEL, HBG_RUNTIME, TMR_RUNTIME
 from simpler_setup.tools.swimlane_converter import (
     generate_chrome_trace_json,
@@ -79,9 +81,8 @@ def _collectors(handle=_COLLECTOR_HANDLE) -> dict[tuple[str, str], Path]:
     return exported
 
 
-def _export_two_runs(tmp_path: Path, arch: str, runtime: str) -> Path:
-    """Produce a two-run capture with the real exporter and return its JSON path."""
-    exported = _collectors()
+def _run_exporter(tmp_path: Path, arch: str, runtime: str, handle: str, case: str) -> None:
+    exported = _collectors(handle)
     if not any(path.exists() for path in exported.values()):
         pytest.skip(f"{_PYUT_MANIFEST.parent} is configured but not built; run cmake --build tests/ut/cpp/build")
     binary = exported[(arch, runtime)]
@@ -89,7 +90,7 @@ def _export_two_runs(tmp_path: Path, arch: str, runtime: str) -> Path:
     # target having failed or been excluded, which is not a skip.
     assert binary.exists(), f"the tree is built but {binary} is absent"
     completed = subprocess.run(
-        [str(binary), "--gtest_filter=*ExportsTwoRunsDistinctly*"],
+        [str(binary), f"--gtest_filter=*{case}"],
         cwd=tmp_path,
         capture_output=True,
         text=True,
@@ -97,9 +98,39 @@ def _export_two_runs(tmp_path: Path, arch: str, runtime: str) -> Path:
         check=False,
     )
     assert completed.returncode == 0, f"exporter case failed:\n{completed.stdout}\n{completed.stderr}"
+
+
+def _export_two_runs(tmp_path: Path, arch: str, runtime: str) -> Path:
+    _run_exporter(tmp_path, arch, runtime, _COLLECTOR_HANDLE, "ExportsTwoRunsDistinctly")
     path = tmp_path / _EXPORT_SUBDIR / "chip_swimlane_records.json"
     assert path.exists(), f"the exporter wrote no artifact under {tmp_path}"
     return path
+
+
+@pytest.mark.parametrize(("arch", "runtime"), _COLLECTOR_BUILDS)
+def test_singleton_strides_in_args_dump_and_tmr_replay(tmp_path, arch, runtime):
+    _run_exporter(tmp_path, arch, runtime, "args_dump_retained_runs", "ExportsSingletonStridesForReplay")
+    manifest = tmp_path / "singleton-replay" / "args_dump" / "args_dump.json"
+    data = json.loads(manifest.read_text())
+    _, count, args, _ = core_swimlane.reconstruct_task_args(manifest, [5])
+    assert count == 2
+    payload = (manifest.parent / data["bin_file"]).read_bytes()
+    for record in data["args"]:
+        slot = record["arg_index"]
+        stride = slot + 1
+        assert record["shape"] == [64, 1] and record["strides"] == [stride, 64]
+        assert record["is_contiguous"] is (slot == 0)
+        assert args[slot]["strides"] == record["strides"]
+        assert args[slot]["is_contiguous"] is record["is_contiguous"]
+        start = record["bin_offset"]
+        assert record["bin_size"] == 64 * 4
+        assert struct.unpack_from("<64i", payload, start) == tuple(range(0, 64 * stride, stride))
+
+    if runtime == TMR_RUNTIME:
+        host = core_swimlane.emit_replay_host(count, args)
+        for slot in range(count):
+            assert f"const uint32_t strd[] = {{{slot + 1}, 64}};" in host
+            assert f"t{slot}Bytes, 0ULL, shp, strd, 2, {core_swimlane.DTYPE_RAW['INT32']}, {int(slot == 0)});" in host
 
 
 @pytest.mark.parametrize(("arch", "runtime"), _COLLECTOR_BUILDS)

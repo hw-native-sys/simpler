@@ -194,7 +194,7 @@ struct RetainedArgsDumpFixture {
         if (flush_device) dump_args_flush(kLane);
     }
 
-    void record_tensor(int32_t task_id, uint32_t arg_index, uint64_t elements = kTensorElements) {
+    ArgsDumpInfo tensor_info(int32_t task_id, uint32_t arg_index, uint64_t elements) {
         ArgsDumpInfo info{};
         info.task_id = simpler::ut::test_task_id(task_id);
         info.role = ArgsDumpRole::INPUT;
@@ -209,7 +209,11 @@ struct RetainedArgsDumpFixture {
         info.ndims = 1;
         info.shapes[0] = static_cast<uint32_t>(elements);
         info.strides[0] = 1;
-        ASSERT_EQ(dump_arg_record(kLane, info), 0);
+        return info;
+    }
+
+    void record_tensor(int32_t task_id, uint32_t arg_index, uint64_t elements = kTensorElements) {
+        ASSERT_EQ(dump_arg_record(kLane, tensor_info(task_id, arg_index, elements)), 0);
     }
 
     /**
@@ -288,6 +292,33 @@ TEST(ArgsDumpRetainedRuns, TwoRunsKeepTheirOwnPayloadFileAndManifest) {
     // Both runs' charges came back with their slots.
     EXPECT_EQ(st.open_epochs, 0u);
     EXPECT_EQ(st.open_collected_records, 0u);
+}
+
+// The Python replay test consumes this artifact from the test's private working directory.
+TEST(ArgsDumpRetainedRuns, ExportsSingletonStridesForReplay) {
+    RetainedArgsDumpFixture fx("singleton");
+    const auto prefix = fs::current_path() / "singleton-replay";
+    ASSERT_TRUE(fx.begin(201, prefix));
+    fx.tensor.resize(2 * kTensorElements);
+    for (size_t i = 0; i < fx.tensor.size(); ++i)
+        fx.tensor[i] = static_cast<int32_t>(i);
+    set_platform_run_result(0, 201);
+    dump_args_init(1, DumpArgsLevel::FULL);
+    for (uint32_t slot = 0; slot < 2; ++slot) {
+        auto info = fx.tensor_info(0x700, slot, kTensorElements);
+        info.ndims = 2;
+        info.shapes[1] = 1;
+        info.strides[0] = slot + 1;
+        info.strides[1] = kTensorElements;
+        ASSERT_EQ(dump_arg_record(kLane, info), 0);
+    }
+    dump_args_flush(kLane);
+    fx.close(201);
+    std::string error;
+    ASSERT_TRUE(fx.flush(&error)) << error;
+    const auto manifest = read_file(prefix / "args_dump" / "args_dump.json");
+    EXPECT_NE(manifest.find(R"("is_contiguous": true, "shape": [64, 1], "strides": [1, 64])"), std::string::npos);
+    EXPECT_NE(manifest.find(R"("is_contiguous": false, "shape": [64, 1], "strides": [2, 64])"), std::string::npos);
 }
 
 TEST(ArgsDumpRetainedRuns, SuccessorAdmissionDoesNotChangeAPredecessorsSelection) {

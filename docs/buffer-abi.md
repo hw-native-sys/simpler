@@ -210,9 +210,10 @@ Device readers use the staged address. This lets repeated small inputs reuse
 storage without creating an RTS capture stream and model for each bind.
 HBG also accepts HOST/NONE with a declared IN/OUT/INOUT direction; TMR device
 orchestration returns UNSUPPORTED for it. Invalid location/transfer pairs return
-INVALID_ARGUMENT before tensor content copying or device allocation. HOST/H2D also requires canonical
-row-major strides and zero `ChipTensor.start_offset`, including for OUT arguments:
-the binders allocate and copy `numel * element_size` bytes from `buffer.addr`,
+INVALID_ARGUMENT before tensor content copying or device allocation. HOST/H2D also requires
+contiguous storage and zero `ChipTensor.start_offset`, including for OUT arguments.
+Any positive stride on a size-one dimension describes the same packed bytes.
+The binders allocate and copy `numel * element_size` bytes from `buffer.addr`
 without packing strided views or rebasing an element offset. Unsupported HOST
 layouts return UNSUPPORTED in the same whole-call preflight. Overlapping HOST/H2D
 views are also rejected when either callable parameter may write: independent
@@ -264,7 +265,13 @@ chip runtime, so neither an L3 builder nor an L2 caller has anything to put ther
 they live on `simpler::{hbg,tmr}::Tensor`, which `Runtime::set_orch_args` adopts
 each argument into. The same goes for `is_contiguous` and `extent_elem_cache`:
 derived from `shapes`/`strides`, and cached only where a hot path reads them per
-task.
+task. Contiguity follows PyTorch's rule for nonempty tensors: dimensions of
+size one do not constrain their stride. For example, shape `(64, 1)` with
+strides `(1, 64)` is contiguous and permits a zero-copy runtime reshape;
+strides `(2, 64)` still describe gapped storage. The boundary descriptor and
+runtime caches use the same rule. HBG graph images, TMR tensor copies, and
+TensorMap entries preserve the original strides and element extent. An explicit
+reshape computes row-major strides for the new shape.
 
 So a merged struct would carry ~70 B that the AICore never reads, in a type whose
 size is pinned at two cache lines precisely because the scheduler walks it per
@@ -371,6 +378,13 @@ internal wire callers. Both use the same geometry validator.
 negative step are unsupported, and a singleton dimension's stride is never
 normalized away. `byte_offset` is a **byte** offset and must be a multiple of the
 dtype size.
+
+HBG and TMR argument dumps preserve the original strides and record
+`is_contiguous` as a required JSON boolean for each tensor. Core Swimlane reads
+both fields from the manifest. Its replay generator uses the TMR descriptor
+layout, where the flag is at byte 42. The HBG descriptor has the flag at byte 39.
+The HBG tests cover the exported metadata and payload, and the TMR tests also
+check the generated replay descriptor arguments.
 
 ## Submitting a task
 
