@@ -420,10 +420,13 @@ inline int publish_calendar_state(
             return PTO_RUNTIME_ERR_INTERNAL;
     }
     {
-        auto cache = std::static_pointer_cast<CalendarCache>(
-            api->acquire_callable_host_state(callable_id, CallableHostStateKind::CalendarCache, make_calendar_cache)
-        );
         const auto pgo_mode = api->calendar_pgo_mode();
+        std::shared_ptr<CalendarCache> cache;
+        if (pgo_mode != CalendarPgoMode::Disabled) {
+            cache = std::static_pointer_cast<CalendarCache>(
+                api->acquire_callable_host_state(callable_id, CallableHostStateKind::CalendarCache, make_calendar_cache)
+            );
+        }
         const bool use_ordinary_cache = cache != nullptr && pgo_mode == CalendarPgoMode::Default;
         const bool use_graph_cache = cache != nullptr && pgo_mode != CalendarPgoMode::Disabled;
         const auto *phase_group = api->calendar_phase_group();

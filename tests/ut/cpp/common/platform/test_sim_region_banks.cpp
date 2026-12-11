@@ -132,4 +132,34 @@ TEST(SimRegionBanks, PrepareRoutesEachRegionFromTheContract) {
         EXPECT_EQ(simpler_finalize_run(&runner, storage.handle()), 0);
     }
 }
+
+TEST(SimRegionBanksTest, InvalidCalendarPgoModeRejectedAndContextRemainsReusable) {
+    contract = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 1, {}};
+    ASSERT_TRUE(is_valid_pipeline_contract(&contract));
+    PreparableRunner runner;
+    ASSERT_TRUE(runner.stand_up());
+    RuntimeStorage storage;
+    NativeRunDescriptor descriptor{};
+    descriptor.pipeline_slot = 0;
+    descriptor.arena_bank = 0;
+    descriptor.run_epoch = 1;
+    for (int32_t invalid : {-1, 3, 99}) {
+        CallConfig bad{};
+        bad.calendar_pgo_mode = invalid;
+        EXPECT_EQ(
+            simpler_prepare_run(&runner, storage.handle(), kCallableId, nullptr, &bad, &descriptor),
+            PTO_RUNTIME_ERR_INVALID_ARGUMENT
+        );
+        EXPECT_EQ(
+            simpler_run(&runner, storage.handle(), kCallableId, nullptr, &bad, &descriptor),
+            PTO_RUNTIME_ERR_INVALID_ARGUMENT
+        );
+    }
+    CallConfig valid{};
+    valid.calendar_pgo_mode = static_cast<int32_t>(CalendarPgoMode::GraphOnly);
+    ASSERT_EQ(simpler_prepare_run(&runner, storage.handle(), kCallableId, nullptr, &valid, &descriptor), 0);
+    const auto *state = static_cast<const NativeRunContext<SimDeviceRunnerBase> *>(storage.handle());
+    EXPECT_EQ(state->host_api.calendar_pgo_mode(), CalendarPgoMode::GraphOnly);
+    EXPECT_EQ(simpler_finalize_run(&runner, storage.handle()), 0);
+}
 }  // namespace

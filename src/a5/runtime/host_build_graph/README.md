@@ -266,8 +266,11 @@ per-dispatch Calendar caching and PGO:
 - `1` / `"graph_only"`: keep Graph phase caching (`graph_bucket` / `graph_args`)
   and PGO training active, while ordinary phases skip `outer_signatures`, phase
   placement, plan cache access, device sampling, and background PGO training.
-  Once all Graph phases hit, lanes stay on the non-diagnostic AICore fast path
-  even when outer ordinary tasks or arguments change every invocation.
+  Once all Graph phases hit, PGO-sampling-triggered diagnostic overhead is
+  eliminated even when outer ordinary tasks or arguments change every
+  invocation; independent diagnostics (such as PMU, task timing, profiling, or
+  args dump) and lane eligibility still determine whether AICore executes
+  `PlainCalls`.
 - `2` / `"disabled"`: build static calendars without cache lookup, sampling, or
   PGO training for all phases. Graph Config structure validation remains active.
 

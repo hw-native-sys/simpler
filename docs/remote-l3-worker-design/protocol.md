@@ -176,7 +176,7 @@ encoded frame through `RemoteL3Transport`. The simulation session runner
 resolves the digest in its dispatcher registry, materializes the sidecar
 descriptors, and calls `inner_worker.run()`.
 
-`RemoteTaskArgsWire` in SLR3 v6 contains:
+`RemoteTaskArgsWire` in SLR3 v7 contains:
 
 ```text
 tensor_count: uint32

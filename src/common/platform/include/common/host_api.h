@@ -40,6 +40,11 @@ enum class SchedulerStorageKind { Execution, Profiling };
 enum class CalendarFeedbackMode { Synchronous, Background, Disabled };
 enum class CalendarPgoMode : int32_t { Default = 0, GraphOnly = 1, Disabled = 2 };
 
+inline constexpr bool is_valid_calendar_pgo_mode(int32_t mode) noexcept {
+    return mode >= static_cast<int32_t>(CalendarPgoMode::Default) &&
+           mode <= static_cast<int32_t>(CalendarPgoMode::Disabled);
+}
+
 enum class CallableHostStateKind { CalendarCache, GraphConfigStructures };
 using HostCallableStateFactory = std::shared_ptr<void> (*)();
 

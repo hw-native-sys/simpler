@@ -36,6 +36,7 @@
 #include <functional>
 #include <future>
 #include <mutex>
+#include <thread>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -2404,6 +2405,7 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoParticipatesInPhaseGroupBarrierAndDis
     struct Probe {
         std::shared_ptr<void> cache;
         std::shared_ptr<void> structures;
+        int cache_acquires{0};
         int sample_requests{0};
         int phase_exchanges{0};
     } probe;
@@ -2411,6 +2413,7 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoParticipatesInPhaseGroupBarrierAndDis
     ops.acquire_callable_host_state = [](void *ctx, int32_t, CallableHostStateKind kind,
                                          HostCallableStateFactory factory) {
         auto &p = *static_cast<Probe *>(ctx);
+        if (kind == CallableHostStateKind::CalendarCache) ++p.cache_acquires;
         auto &slot = kind == CallableHostStateKind::GraphConfigStructures ? p.structures : p.cache;
         if (!slot) slot = factory();
         return slot;
@@ -2465,10 +2468,92 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoParticipatesInPhaseGroupBarrierAndDis
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 
     EXPECT_NE(probe.structures, nullptr);
-    auto cache = std::static_pointer_cast<simpler::percounter::CalendarCache>(probe.cache);
-    ASSERT_NE(cache, nullptr);
-    EXPECT_EQ(cache->plans.size(), 0u);
-    EXPECT_EQ(cache->outer_signatures.size(), 0u);
+    EXPECT_EQ(probe.cache_acquires, 0);
+    EXPECT_EQ(probe.cache, nullptr);
+}
+
+TEST_F(HbgCalendarStorageTest, CalendarPgoMixedModeTwoRankGroupExchangeSucceeds) {
+    struct RankProbe {
+        int rank{0};
+        std::vector<uint8_t> peer_status;
+        std::vector<uint8_t> sent_status;
+        std::shared_ptr<void> cache;
+        std::shared_ptr<void> structures;
+        int cache_acquires{0};
+        int exchanges{0};
+    };
+
+    const auto run_rank = [&](int rank, CalendarPgoMode mode, RankProbe &probe) {
+        auto ops = fake_ops();
+        ops.acquire_callable_host_state = [](void *ctx, int32_t, CallableHostStateKind kind,
+                                             HostCallableStateFactory factory) {
+            auto &p = *static_cast<RankProbe *>(ctx);
+            if (kind == CallableHostStateKind::CalendarCache) ++p.cache_acquires;
+            auto &slot = kind == CallableHostStateKind::GraphConfigStructures ? p.structures : p.cache;
+            if (!slot) slot = factory();
+            return slot;
+        };
+        CalendarPhaseGroup group{};
+        group.group_id = 11;
+        group.rank = rank;
+        group.size = 2;
+        group.context = &probe;
+        group.allgather = [](void *ctx, const void *send, size_t bytes, void *recv, size_t peer_bytes) {
+            if (peer_bytes < bytes * 2) return -1;
+            auto &p = *static_cast<RankProbe *>(ctx);
+            ++p.exchanges;
+            p.sent_status.assign(static_cast<const uint8_t *>(send), static_cast<const uint8_t *>(send) + bytes);
+            const uint8_t *peer = p.peer_status.size() == bytes ? p.peer_status.data() : p.sent_status.data();
+            auto *out = static_cast<uint8_t *>(recv);
+            if (p.rank == 0) {
+                std::memcpy(out, p.sent_status.data(), bytes);
+                std::memcpy(out + bytes, peer, bytes);
+            } else {
+                std::memcpy(out, peer, bytes);
+                std::memcpy(out + bytes, p.sent_status.data(), bytes);
+            }
+            return 0;
+        };
+
+        Runtime runtime;
+        init_runtime(runtime);
+        auto cleanup = cleanup_runtime(runtime);
+        install_callable_tables(runtime);
+        api_ = HostApi(
+            &probe, 0, RegionBanks{}, 1, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
+            CalendarFeedbackMode::Disabled, mode
+        );
+        api_.set_calendar_phase_group(&group);
+        ChipStorageTaskArgs args;
+        args.add_scalar(0);
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    };
+
+    eps_ = {prefill_graph_and_changing_ordinary_orch_entry, capture_orch_bind};
+
+    // Capture the real status payload produced by a Disabled rank, then exchange it
+    // against a Default rank (and vice versa) to cover mixed-mode group fallback.
+    RankProbe disabled_rank{1};
+    ASSERT_NO_FATAL_FAILURE(run_rank(1, CalendarPgoMode::Disabled, disabled_rank));
+    EXPECT_EQ(disabled_rank.cache_acquires, 0);
+    EXPECT_EQ(disabled_rank.cache, nullptr);
+    EXPECT_EQ(disabled_rank.exchanges, 1);
+    ASSERT_FALSE(disabled_rank.sent_status.empty());
+
+    RankProbe default_rank{0, disabled_rank.sent_status};
+    ASSERT_NO_FATAL_FAILURE(run_rank(0, CalendarPgoMode::Default, default_rank));
+    EXPECT_GT(default_rank.cache_acquires, 0);
+    EXPECT_NE(default_rank.cache, nullptr);
+    EXPECT_EQ(default_rank.exchanges, 1);
+    EXPECT_NE(default_rank.sent_status, disabled_rank.sent_status);
+
+    RankProbe disabled_with_default_peer{1, default_rank.sent_status};
+    ASSERT_NO_FATAL_FAILURE(run_rank(1, CalendarPgoMode::Disabled, disabled_with_default_peer));
+    EXPECT_EQ(disabled_with_default_peer.cache_acquires, 0);
+    EXPECT_EQ(disabled_with_default_peer.cache, nullptr);
+    EXPECT_EQ(disabled_with_default_peer.exchanges, 1);
 }
 #endif
 
