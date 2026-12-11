@@ -31,13 +31,17 @@ header directory during the build.
 
 ```bash
 source /path/to/ascend-toolkit/set_env.sh
-export PTO_ROCE_IPS=192.0.2.1,192.0.2.2
 python -m pytest examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo \
     --platform a2a3 --device 0,1 --manual only
 ```
 
-Replace the example IPs with the **device RoCE** addresses in domain member
-order. Omit `PTO_ROCE_IPS` when the provider can discover an unambiguous
-address on each device. Set `HCCL_SOCKET_IFNAME` if communicator bootstrap
-needs a particular Host interface. The A3 scene requires a RoCE-enabled pair
-and is selected explicitly with `--manual only`.
+The scene requests `workspace_engines=("rdma",)`, so PTO queries the
+configured device RoCE addresses. Each card must expose a single usable RoCE
+IPv4 address to PTO. If an address is missing or ambiguous, the demo cannot
+allocate its domain. The example does not take an IP argument or read an IP
+from the environment.
+
+SDK applications that need to specify the addresses can allocate a domain with
+`workspace_engines={"rdma": RdmaConfig(roce_ips=...)}` and supply one device RoCE
+IP per member, in domain member order. `HCCL_SOCKET_IFNAME` selects the Host
+interface for communicator bootstrap, not the device RoCE address.

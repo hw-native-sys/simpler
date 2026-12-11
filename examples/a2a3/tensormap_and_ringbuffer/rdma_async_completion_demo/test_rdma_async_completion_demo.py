@@ -9,12 +9,9 @@
 # -----------------------------------------------------------------------------------------------------------
 """Two-rank A3 IN_DIE RDMA PUT and GET."""
 
-import os
-
 import torch
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
-from simpler.workspace_config import RdmaConfig
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _rehosted_buffer_for
@@ -26,13 +23,11 @@ SIGNATURE = [D.IN, D.IN, D.IN, D.OUT, D.IN, D.IN]
 
 
 def rdma_host_orchestration(orch, callables, task_args, config):
-    ips = os.getenv("PTO_ROCE_IPS")
-    rdma = RdmaConfig(roce_ips=tuple(ip.strip() for ip in ips.split(",")) if ips else ())
     buffers = [CommBufferSpec(name=name, dtype="float32", count=COUNT, nbytes=COUNT * 4) for name in SLOTS]
     domain = orch.get_or_allocate_domain(
         name=DOMAIN,
         members=[0, 1],
-        workspace_engines={"rdma": rdma},
+        workspace_engines=("rdma",),
         window_size=sum(buffer.nbytes for buffer in buffers),
         buffers=buffers,
         retain_after_run=True,

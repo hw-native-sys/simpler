@@ -11,9 +11,11 @@
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
+from simpler.workspace_config import RdmaConfig, normalize_workspace_configs
 
 from examples.a2a3.tensormap_and_ringbuffer.rdma_async_completion_demo import test_rdma_async_completion_demo as demo
 from examples.a5.tensormap_and_ringbuffer.rdma_deferred_completion_demo import test_rdma_deferred_completion_demo as a5
@@ -55,3 +57,18 @@ def test_both_destinations_receive_the_corresponding_peer_source(scene_type):
     assert torch.equal(args.get_dst_0, args.get_src_1)
     assert torch.equal(args.put_dst_1, args.put_src_0)
     assert torch.equal(args.get_dst_1, args.get_src_0)
+
+
+def test_a3_demo_requests_default_rdma_config_even_with_ip_environment(monkeypatch):
+    monkeypatch.setenv("PTO_ROCE_IPS", "192.0.2.1,192.0.2.2")
+
+    class StopAtDomainAllocationError(Exception):
+        pass
+
+    def check_domain_config(*, workspace_engines, **_):
+        assert normalize_workspace_configs(workspace_engines) == (("rdma", RdmaConfig()),)
+        raise StopAtDomainAllocationError
+
+    orch = SimpleNamespace(get_or_allocate_domain=check_domain_config)
+    with pytest.raises(StopAtDomainAllocationError):
+        demo.rdma_host_orchestration(orch, None, None, None)
