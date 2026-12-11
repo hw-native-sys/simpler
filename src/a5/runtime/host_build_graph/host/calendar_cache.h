@@ -115,15 +115,17 @@ inline bool calendar_sample_cohort(const TaskInput &task) {
 struct CalendarCohortSamples {
     uint64_t group_id{0};
     uint64_t seed_id{0};
+    uint64_t last_seen_epoch{0};
     std::vector<std::vector<CalendarRowCost>> observations;
 
-    void add(uint64_t group, uint64_t seed, std::vector<CalendarRowCost> sample) {
+    void add(uint64_t group, uint64_t seed, std::vector<CalendarRowCost> sample, uint64_t epoch = 0) {
         if (group_id != group || seed_id != seed ||
             (!observations.empty() && observations.front().size() != sample.size())) {
             observations.clear();
             group_id = group;
             seed_id = seed;
         }
+        last_seen_epoch = epoch;
         observations.push_back(std::move(sample));
     }
 };
@@ -227,7 +229,12 @@ public:
             std::piecewise_construct, std::forward_as_tuple(std::move(key)),
             std::forward_as_tuple(std::forward<Args>(args)...)
         );
-        index_.emplace(&entries_.front().first, entries_.begin());
+        try {
+            index_.emplace(&entries_.front().first, entries_.begin());
+        } catch (...) {
+            entries_.pop_front();
+            throw;
+        }
         evict_excess(std::forward<OnEvict>(on_evict));
         return {&entries_.front().second, true};
     }
@@ -255,6 +262,15 @@ public:
         const auto entry = it->second;
         index_.erase(it);
         entries_.erase(entry);
+        return true;
+    }
+
+    const Value *oldest() const { return entries_.empty() ? nullptr : &entries_.back().second; }
+
+    bool pop_oldest() {
+        if (entries_.empty()) return false;
+        index_.erase(&entries_.back().first);
+        entries_.pop_back();
         return true;
     }
 
@@ -363,13 +379,18 @@ private:
 struct CalendarCache {
     static constexpr size_t DEFAULT_MAX_OUTER_SIGNATURES = 128;
     static constexpr size_t DEFAULT_MAX_COHORT_SAMPLES = 64;
+    static constexpr size_t DEFAULT_COHORT_STALE_WINDOW = CalendarPlanCache::DEFAULT_MAX_GRAPH_BUCKET;
     static constexpr size_t DEFAULT_MAX_ORDINARY_PLACEMENTS = 128;
     static constexpr size_t DEFAULT_MAX_COLLECTIVE_PLACEMENTS = 128;
+
+    enum class CohortSampleStatus : uint8_t { Ready, Pending, Deferred };
 
     std::mutex mutex;
     // Monotonic ID prevents evicted outer signatures from colliding with plans
     // or collective placements still keyed by earlier signature IDs.
     uint64_t next_outer_signature_id{0};
+    uint64_t cohort_sample_epoch{0};
+    size_t cohort_stale_window{DEFAULT_COHORT_STALE_WINDOW};
     BoundedLruMap<CalendarKey, uint64_t, CalendarKeyHash> outer_signatures{DEFAULT_MAX_OUTER_SIGNATURES};
     std::map<CalendarKey, std::weak_ptr<const CalendarPlan>> training;
     BoundedLruMap<CalendarKey, CalendarCohortSamples, CalendarKeyHash> cohort_samples{DEFAULT_MAX_COHORT_SAMPLES};
@@ -390,6 +411,37 @@ struct CalendarCache {
             id
         );
         return id;
+    }
+
+    // Bounded admission for multi-rank cohort training: once admitted, an active
+    // key retains its slot until it collects CALENDAR_COHORT_SAMPLE_COUNT
+    // observations and publishes (freeing its slot). When full, new keys are
+    // deferred rather than evicting active entries, unless the oldest entry has
+    // gone unobserved for at least cohort_stale_window cohort finishes.
+    CohortSampleStatus record_cohort_sample(
+        const CalendarKey &key, uint64_t group, uint64_t seed, std::vector<CalendarRowCost> sample,
+        std::vector<std::vector<CalendarRowCost>> *complete_samples, size_t *observed_count
+    ) {
+        const uint64_t epoch = ++cohort_sample_epoch;
+        auto *pending = cohort_samples.find_and_touch(key);
+        if (pending == nullptr) {
+            if (cohort_samples.size() >= cohort_samples.max_entries()) {
+                const auto *tail = cohort_samples.oldest();
+                if (tail == nullptr || epoch < tail->last_seen_epoch ||
+                    epoch - tail->last_seen_epoch < cohort_stale_window) {
+                    if (observed_count != nullptr) *observed_count = 0;
+                    return CohortSampleStatus::Deferred;
+                }
+                cohort_samples.pop_oldest();
+            }
+            pending = cohort_samples.try_emplace(key).first;
+        }
+        pending->add(group, seed, std::move(sample), epoch);
+        if (observed_count != nullptr) *observed_count = pending->observations.size();
+        if (pending->observations.size() < CALENDAR_COHORT_SAMPLE_COUNT) return CohortSampleStatus::Pending;
+        if (complete_samples != nullptr) *complete_samples = std::move(pending->observations);
+        cohort_samples.erase(key);
+        return CohortSampleStatus::Ready;
     }
 };
 
@@ -602,15 +654,24 @@ struct CalendarTraining {
             }
             {
                 const std::scoped_lock lock(cache->mutex);
-                auto &pending = cache->cohort_samples.get_or_emplace(key);
-                pending.add(*sample_group, calendar_plan_id(*baseline), std::move(costs));
-                LOG_INFO(
-                    "A5 calendar: COHORT_SAMPLE count=%zu target=%zu pid=%d key=%016" PRIx64,
-                    pending.observations.size(), CALENDAR_COHORT_SAMPLE_COUNT, getpid(), calendar_key_id(key)
+                size_t observed_count = 0;
+                const auto status = cache->record_cohort_sample(
+                    key, *sample_group, calendar_plan_id(*baseline), std::move(costs), &complete_samples,
+                    &observed_count
                 );
-                if (pending.observations.size() < CALENDAR_COHORT_SAMPLE_COUNT) return;
-                complete_samples = std::move(pending.observations);
-                cache->cohort_samples.erase(key);
+                if (status == CalendarCache::CohortSampleStatus::Deferred) {
+                    LOG_INFO(
+                        "A5 calendar: COHORT_SAMPLE_DEFERRED size=%zu limit=%zu pid=%d key=%016" PRIx64,
+                        cache->cohort_samples.size(), cache->cohort_samples.max_entries(), getpid(),
+                        calendar_key_id(key)
+                    );
+                    return;
+                }
+                LOG_INFO(
+                    "A5 calendar: COHORT_SAMPLE count=%zu target=%zu pid=%d key=%016" PRIx64, observed_count,
+                    CALENDAR_COHORT_SAMPLE_COUNT, getpid(), calendar_key_id(key)
+                );
+                if (status != CalendarCache::CohortSampleStatus::Ready) return;
             }
             costs = calendar_cohort_costs(tasks, shape, complete_samples);
         } else {

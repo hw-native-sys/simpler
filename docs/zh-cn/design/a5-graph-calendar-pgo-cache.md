@@ -53,7 +53,7 @@ Graph 的录制、复用与校验继续用 `graph_key` 和 Config 身份。`grap
 ## 实施落点
 
 1. 扩展公共 Graph 提交重载和 Host orchestration 调用边界，让原始 `graph_id` 与可选桶号在公共的外层任务提交点进入 `GraphPendingUpload`。录制首次提交、在途 Graph 和已录制 Graph 路径走这个提交点。在 `bind_recorded_graphs` 按 shell task ID 取出调用元数据并传给 A5 Calendar planner。元数据留在 Host 侧，设备 Graph 和 Calendar wire layout 沿用当前协议。其他支持 Graph 提交的 runtime 接受同一 API，按各自已有的调度方式运行。 [现有外层任务提交点](https://github.com/hw-native-sys/simpler/blob/e5c0a697e90f100bb2d4445d1b8afda7f54ed3cb/src/common/host_build_graph/host/graph_submit.cpp#L432-L477)
-2. 在 Calendar `state.h` 和 `calendar_cache.h` 接入显式桶查找。每个 bind 内对同一已解析 Graph 复用结构签名计算结果。复用现有训练中和训练完成的缓存容器，避免在 Worker 内额外保留每次调用的实参或 Graph 镜像。各缓存表按分区实施有界 LRU 驱逐（默认上限：`plans` 分区 `OUTER` 128、`GRAPH_ARGS` 256、`GRAPH_BUCKET` 512；`outer_signatures` 128、`cohort_samples` 64、`ordinary_phase_placements` 128、`collective_phase_placements` 128），防止普通阶段抖动驱逐热的 Graph 桶计划；超出分区上限时驱逐最久未使用的条目，后续再次命中同键时将报 `MISS` 并重新训练。
+2. 在 Calendar `state.h` 和 `calendar_cache.h` 接入显式桶查找。每个 bind 内对同一已解析 Graph 复用结构签名计算结果。复用现有训练中和训练完成的缓存容器，避免在 Worker 内额外保留每次调用的实参或 Graph 镜像。各缓存表按分区实施有界 LRU 驱逐（默认上限：`plans` 分区 `OUTER` 128、`GRAPH_ARGS` 256、`GRAPH_BUCKET` 512；`outer_signatures` 128、`cohort_samples` 64、`ordinary_phase_placements` 128、`collective_phase_placements` 128），防止普通阶段抖动驱逐热的 Graph 桶计划；超出分区上限时驱逐最久未使用的条目，后续再次命中同键时将报 `MISS` 并重新训练。对多 rank 同步 `cohort_samples` 采用有界准入而非直接 LRU 淘汰：已接纳的活跃键保留槽位直至凑满 3 次观测并发布后释放，表满时新键暂缓准入，仅在最旧条目超过 `cohort_stale_window`（默认 512 次 cohort 采样）未再出现时回收，避免大于 64 键的固定轮转长期无法完成训练。若单次混合 Graph bind 的普通阶段数超过 `OUTER` 分区上限（默认 128），跨阶段普通排布会明确退化为跳过重排并保持默认阶段排布（多 rank 仍正常参与组状态交换）。
 3. 沿用现有 `MISS`、`REUSE`、`HIT`、`STORE` 诊断，补足区分 Graph 阶段和结果归属所需的信息。单测直接核对 plan 和训练项数量，场景测试通过正常提交入口核对事件和结果。接口落地时同步更新 Graph 执行文档和 A5 Calendar PGO 文档。
 
 A5 日历调度器位于 `host_build_graph` runtime。

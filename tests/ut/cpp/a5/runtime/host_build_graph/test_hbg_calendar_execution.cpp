@@ -191,6 +191,49 @@ TEST(GraphCalendarCache, BoundsCohortSamplesAndCollectivePlacementsUnderChurn) {
     EXPECT_EQ(cache.collective_phase_placements.size(), CalendarCache::DEFAULT_MAX_COLLECTIVE_PLACEMENTS);
 }
 
+TEST(GraphCalendarCache, BoundedLruMapRollsBackListNodeOnIndexAllocationFailure) {
+    struct FaultState {
+        size_t calls{0};
+        size_t fail_on_call{0};
+    };
+    static FaultState *active_fault = nullptr;
+    struct FaultyHash {
+        size_t operator()(uint64_t key) const {
+            if (active_fault != nullptr && active_fault->fail_on_call != 0 &&
+                ++active_fault->calls == active_fault->fail_on_call) {
+                throw std::bad_alloc();
+            }
+            return std::hash<uint64_t>{}(key);
+        }
+    };
+
+    BoundedLruMap<uint64_t, int, FaultyHash> map(4);
+    ASSERT_TRUE(map.try_emplace(1, 10).second);
+    ASSERT_EQ(map.size(), 1U);
+
+    // Call 1 happens in find_and_touch(key); call 2 happens in index_.emplace(...)
+    // after entries_.emplace_front(...) has already inserted a list node.
+    FaultState fault{0, 2};
+    active_fault = &fault;
+    EXPECT_THROW((void)map.try_emplace(2, 20), std::bad_alloc);
+    active_fault = nullptr;
+
+    EXPECT_EQ(map.size(), 1U);
+    EXPECT_EQ(map.find(2), nullptr);
+    ASSERT_NE(map.find(1), nullptr);
+    EXPECT_EQ(*map.find(1), 10);
+
+    // Retrying after the transient failure succeeds without creating a duplicate node.
+    const auto [value, inserted] = map.try_emplace(2, 20);
+    EXPECT_TRUE(inserted);
+    ASSERT_NE(value, nullptr);
+    EXPECT_EQ(*value, 20);
+    EXPECT_EQ(map.size(), 2U);
+    EXPECT_FALSE(map.try_emplace(2, 99).second);
+    EXPECT_EQ(map.size(), 2U);
+    EXPECT_EQ(*map.find(2), 20);
+}
+
 TEST(CalendarSdma, SharesOneFreshGuardPerChannelGroupAcrossLanes) {
     using namespace pto2::resident;
     constexpr uint32_t cluster_count = 2;

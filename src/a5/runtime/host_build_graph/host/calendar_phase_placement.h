@@ -335,28 +335,35 @@ inline void use_sampled_ordinary_placement(
     const auto initial_dependencies = dependency_phases;
     std::vector<std::vector<CalendarRowCost>> task_costs(outer.size());
     std::vector<const SampledCalendar *> samples(phases.size());
-    bool ready = slots.size() >= 2;
-    for (auto p : slots) {
-        const auto &phase = phases[p];
-        const auto *entry = cache.plans.find_and_touch(make_ordinary_phase_key(signature, phase));
-        if (entry == nullptr || entry->costs.empty()) {
-            ready = false;
-            break;
-        }
-        samples[p] = entry;
-        const auto &costs = entry->costs;
-        size_t offset = 0;
-        for (uint32_t id : phase.task_ids) {
-            const size_t count = static_cast<size_t>(outer[id].block_num) * outer[id].subtask_count;
-            if (count > costs.size() - offset) {
+    // Cross-phase ordinary placement requires simultaneous cost samples for every
+    // ordinary phase in the bind. When a bind exceeds the OUTER plan partition
+    // capacity, skip cross-phase re-placement cleanly without thrashing OUTER LRU
+    // entries while still participating in any multi-rank status exchange below.
+    const bool fits_outer_cache = slots.size() <= cache.plans.max_entries(CalendarKeyKind::OUTER);
+    bool ready = slots.size() >= 2 && fits_outer_cache;
+    if (ready) {
+        for (auto p : slots) {
+            const auto &phase = phases[p];
+            const auto *entry = cache.plans.find_and_touch(make_ordinary_phase_key(signature, phase));
+            if (entry == nullptr || entry->costs.empty()) {
                 ready = false;
                 break;
             }
-            task_costs[id].assign(costs.begin() + offset, costs.begin() + offset + count);
-            offset += count;
+            samples[p] = entry;
+            const auto &costs = entry->costs;
+            size_t offset = 0;
+            for (uint32_t id : phase.task_ids) {
+                const size_t count = static_cast<size_t>(outer[id].block_num) * outer[id].subtask_count;
+                if (count > costs.size() - offset) {
+                    ready = false;
+                    break;
+                }
+                task_costs[id].assign(costs.begin() + offset, costs.begin() + offset + count);
+                offset += count;
+            }
+            if (offset != costs.size()) ready = false;
+            if (!ready) break;
         }
-        if (offset != costs.size()) ready = false;
-        if (!ready) break;
     }
     if (group != nullptr) {
         const auto *collective = cache.collective_phase_placements.find_and_touch({signature, group->group_id});
