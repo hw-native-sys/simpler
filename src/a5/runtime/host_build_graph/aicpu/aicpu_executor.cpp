@@ -180,6 +180,7 @@ void AicpuExecutor::prepare_calendar(
 ) {
     using namespace simpler::percounter;
     auto &progress = *percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
+    (void)timing;
     if constexpr (Measure) timing->graph_prepare_start_cycles = get_sys_cnt_aicpu();
     const auto join = [&](std::atomic<int32_t> &arrived) {
         if (calendar_prepare_failed(progress)) init_failed_.store(true, std::memory_order_release);
@@ -205,6 +206,7 @@ void AicpuExecutor::prepare_calendar(
     const auto written = reuse_calendar_rows_ ?
                              uint64_t{0} :
                              prepare_calendar_lanes<true, Measure>(control, progress, tidx, nthreads, init_failed_);
+    (void)written;
     if constexpr (Measure) {
         timing->calendar_row_cache_hit = reuse_calendar_rows_;
         timing->calendar_bytes_written = written;

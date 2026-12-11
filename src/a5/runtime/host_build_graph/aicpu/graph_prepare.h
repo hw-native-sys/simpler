@@ -400,6 +400,8 @@ inline void prepare_calendar_invocations(
     Runtime *runtime, PercounterControl *control, PercounterGraphPrepare &progress, int thread,
     const std::atomic<bool> &failed, bool fuse, PercounterAicpuTiming *timing
 ) {
+    (void)thread;
+    (void)timing;
     auto *invocations = percounter_region<PercounterGraphInvocation>(control, control->graph_invocations_offset);
     auto *storage = reinterpret_cast<ChipTaskStorage *>(control->graph_storage_address);
     const auto &header = *percounter_region<CalendarRangeHeader>(control, control->calendar_offset);
@@ -452,6 +454,7 @@ inline void bind_calendar_graph_chunks(
     Runtime *runtime, PercounterControl *control, PercounterGraphPrepare &progress, const std::atomic<bool> &failed,
     PercounterAicpuTiming *timing
 ) {
+    (void)timing;
     constexpr uint64_t tasks_per_claim = 16;
     const auto *invocations = percounter_region<PercounterGraphInvocation>(control, control->graph_invocations_offset);
     auto *storage = reinterpret_cast<ChipTaskStorage *>(control->graph_storage_address);
