@@ -133,9 +133,7 @@ def _ordered_track_events(streams, starts, ends, tied_ticks):
     rows_by_tick = defaultdict(list)
     for key, stream in streams.items():
         order = (
-            _handoff_packet_order
-            if any(e["cat"] == "calendar_handoff" and e["ph"] == "X" for _, _, e in stream)
-            else lambda row: row[0]
+            _handoff_packet_order if any(e["cat"] == "calendar_handoff" for _, _, e in stream) else lambda row: row[0]
         )
         for ts, phase, event in sorted(stream, key=order):
             rows_by_tick[ts].append((key, phase, event))
@@ -171,7 +169,8 @@ def _handoff_packet_order(row):
     ts, phase, event = row
     # A parent handoff must open before a child starting at the same tick and
     # close after a child ending there. Keep zero-duration begin/end pairs together.
-    if event["cat"] == "calendar_handoff" and event["ph"] == "X":
+    if event["cat"] == "calendar_handoff":
+        # An instant summary must also precede point markers at the same tick.
         return ts, 1 if phase == "e" else 2
     ends_here = phase == "e" and event["ph"] == "X" and round(event["dur"] * 1000) > 0
     return ts, 0 if ends_here else 3
