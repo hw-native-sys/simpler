@@ -357,6 +357,182 @@ TEST(CalendarPhases, FullMixCutRejectsATaskWithBlocksOnBothSides) {
     EXPECT_EQ(image.load<CalendarRangeHeader>(0).barrier_count, 0U);
 }
 
+// Each group has three candidate entries. Putting task 7 before the Cube entry on C1
+// makes the Vector entry at task 3 conflict with it. The later Cube entry at 9 is independent.
+void check_entry_cut_groups(uint32_t groups, uint32_t conflicting_groups, size_t max_checks) {
+    CalendarPhase phase;
+    phase.fanins.resize(10 * groups);
+    std::array<std::vector<uint32_t>, 6> lanes;
+    for (uint32_t group = 0; group < groups; ++group) {
+        const int32_t base = 10 * group;
+        phase.fanins[base + 2] = {base};
+        phase.fanins[base + 3] = {base + 1};
+        phase.fanins[base + 6] = {base + 4};
+        phase.fanins[base + 7] = {base + 5};
+        phase.fanins[base + 9] = {base + 8};
+        std::array<std::vector<uint32_t>, 6> rows{{{0, 2, 4, 8, 9}, {7, 2, 9}, {1, 6, 3}, {3, 5}, {3}, {3}}};
+        if (group >= conflicting_groups) std::swap(rows[1][0], rows[1][1]);
+        for (size_t worker = 0; worker < lanes.size(); ++worker)
+            for (auto task : rows[worker])
+                lanes[worker].push_back(base + task);
+    }
+    phase.tasks = cube_tasks(phase.fanins);
+    for (uint32_t group = 0; group < groups; ++group) {
+        const auto base = 10 * group;
+        for (auto task : {1, 3, 5, 6}) {
+            phase.tasks[base + task].core_type_index = 1;
+            phase.tasks[base + task].active_mask = 2;
+        }
+        for (auto task : {2, 3, 9}) {
+            phase.tasks[base + task].barrier_resources_available = true;
+            phase.tasks[base + task].block_num = task == 3 ? 4 : 2;
+        }
+    }
+    range_calendar_detail::RangeCalendarTemplate table;
+    table.worker_count = lanes.size();
+    std::vector<uint32_t> blocks(phase.tasks.size());
+    for (const auto &lane : lanes) {
+        table.indexes.push_back(table.rows.size());
+        for (auto task : lane)
+            table.rows.push_back(
+                {percounter_order_entry(task, blocks[task]++, phase.tasks[task].block_num), CALENDAR_NO_JOIN}
+            );
+    }
+    table.indexes.push_back(table.rows.size());
+    std::vector<CalendarBarrierKind> schedule;
+    size_t checks = 0;
+    ASSERT_TRUE(range_calendar_detail::plan_calendar_barriers(phase, phase.fanins, table, schedule, &checks));
+    ASSERT_EQ(table.entry_kinds.size(), phase.tasks.size());
+    for (uint32_t group = 0; group < groups; ++group) {
+        SCOPED_TRACE(group);
+        const auto base = group * 10;
+        EXPECT_EQ(table.entry_kinds[base + 2], CalendarBarrierKind::Cube);
+        EXPECT_EQ(
+            table.entry_kinds[base + 3],
+            group < conflicting_groups ? CalendarBarrierKind::None : CalendarBarrierKind::Vector
+        );
+        EXPECT_EQ(table.entry_kinds[base + 9], CalendarBarrierKind::Cube);
+    }
+    EXPECT_EQ(std::count(schedule.begin(), schedule.end(), CalendarBarrierKind::Cube), 2 * groups);
+    EXPECT_EQ(schedule.size(), 3 * groups - conflicting_groups);
+    ::testing::Test::RecordProperty("cut_order_checks", static_cast<int>(checks));
+    EXPECT_GT(checks, 0U);
+    EXPECT_LE(checks, max_checks);
+}
+
+TEST(CalendarPhases, ConflictFreeEntriesNeedOneFullGraphCheck) { check_entry_cut_groups(20, 0, 1); }
+
+TEST(CalendarPhases, SparseEntryConflictsStillAdmitLongBatches) { check_entry_cut_groups(20, 1, 15); }
+
+TEST(CalendarPhases, PeriodicEntryConflictsStayWithinTheSequentialCheckCount) {
+    // One combined check followed by at most one per candidate in the sequential fallback.
+    check_entry_cut_groups(20, 20, 1 + 3 * 20);
+}
+
+void check_handoff_exit_order(bool add_live_handoff) {
+    constexpr uint32_t clusters = 2;
+    CalendarPhase phase;
+    phase.fanins = {{}, {0}, {1}, {}, {3}, {}};
+    std::vector<uint32_t> masks{7, 2, 7, 1, 1, 2};
+    if (add_live_handoff) {
+        // t6 is a deferred side input. A full Cube t7 can hand off to MIX t8 after the prefix.
+        phase.fanins.insert(phase.fanins.end(), {{2}, {6}, {6, 7}});
+        masks.insert(masks.end(), {2, 1, 7});
+    }
+    phase.tasks = cube_tasks(phase.fanins);
+    const uint64_t vector_cycles = add_live_handoff ? 64 : 4;
+    std::vector<CalendarRowCost> costs;
+    for (size_t i = 0; i < masks.size(); ++i) {
+        auto &task = phase.tasks[i];
+        task.active_mask = masks[i];
+        task.is_mix = masks[i] == 7;
+        task.core_type_index = masks[i] == 2 ? 1 : 0;
+        task.subtask_count = __builtin_popcount(masks[i]);
+        task.block_num = masks[i] == 2 ? 2 * clusters : clusters;
+        task.sync_start = i >= 6;
+        task.may_defer = i == 6 || i == 7;
+        task.barrier_resources_available = i != 6;
+        costs.insert(costs.end(), task.block_num * task.subtask_count, CalendarRowCost{i == 5 ? vector_cycles : 1, 0});
+    }
+    for (const auto &options : {CalendarPlacementOptions{}, ranked_calendar_options()}) {
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, costs, &plan, options));
+        // Cube lanes place t3, t4, t0, t2. The MIX join at t0 orders t4 before
+        // Vector t1. The proposed t1 -> t2 handoff cannot follow the t3 exit on Cube.
+        using range_calendar_detail::RangeCalendarTemplate;
+        std::array<RangeCalendarTemplate, 2> layouts;
+        for (size_t i = 0; i < layouts.size(); ++i) {
+            phase.allow_cross_group_handoffs = i != 0;
+            auto &layout = layouts[i];
+            layout.worker_count = 3 * clusters;
+            layout.indexes = plan.indices;
+            layout.rows = plan.rows;
+            layout.joins = plan.joins;
+            size_t checks = 0;
+            ASSERT_TRUE(
+                range_calendar_detail::plan_calendar_barriers(
+                    phase, plan.waits.task_fanins, layout, layout.barrier_schedule, &checks
+                )
+            );
+            // With a live bridge the full set and then the existing cuts fail. The
+            // ordinary plan accepts every compatible cut in a single check.
+            EXPECT_EQ(checks, add_live_handoff && phase.allow_cross_group_handoffs ? 3U : 1U);
+            EXPECT_EQ(layout.handoffs, std::vector<CalendarBarrierKind>{});
+            ASSERT_EQ(layout.entry_kinds.size(), masks.size());
+            EXPECT_EQ(layout.entry_kinds[2], CalendarBarrierKind::Mix);
+        }
+        EXPECT_EQ(layouts[0].barrier_schedule, layouts[1].barrier_schedule);
+        EXPECT_EQ(layouts[0].exit_barriers, layouts[1].exit_barriers);
+        EXPECT_EQ(layouts[0].entry_kinds, layouts[1].entry_kinds);
+        EXPECT_EQ(layouts[0].barrier_predecessors, layouts[1].barrier_predecessors);
+        EXPECT_EQ(layouts[0].aligned_entry, layouts[1].aligned_entry);
+        EXPECT_EQ(layouts[0].barrier_inputs, layouts[1].barrier_inputs);
+        for (size_t i = 0; i < plan.rows.size(); ++i)
+            EXPECT_EQ(layouts[0].rows[i].local_join, layouts[1].rows[i].local_join);
+        for (size_t i = 0; i < plan.joins.size(); ++i)
+            EXPECT_EQ(layouts[0].joins[i].leader_lane, layouts[1].joins[i].leader_lane);
+        EXPECT_EQ(layouts[0].barrier_waits.task_fanins, layouts[1].barrier_waits.task_fanins);
+        EXPECT_EQ(layouts[0].barrier_waits.row_waits, layouts[1].barrier_waits.row_waits);
+    }
+}
+
+TEST(CalendarPhases, ARejectedVectorToMixHandoffLeavesNoTaskIdOrderBetweenExits) { check_handoff_exit_order(false); }
+
+TEST(CalendarPhases, MixedHandoffsRebuildCyclicExistingCutsWithOrdinaryWaits) { check_handoff_exit_order(true); }
+
+TEST(CalendarPhases, ARejectedCutDistinguishesAnEmptyScheduleFromACyclicLayout) {
+    for (const bool cyclic_without_cut : {false, true}) {
+        SCOPED_TRACE(cyclic_without_cut);
+        CalendarPhase phase;
+        phase.fanins = {{}, {0}, {}, {2}, {3}};
+        if (cyclic_without_cut) phase.fanins[2] = {1};
+        phase.tasks = cube_tasks(phase.fanins);
+        phase.tasks[1].barrier_resources_available = true;
+        phase.tasks[1].block_num = 2;
+        phase.tasks[3].active_mask = 2;
+        phase.tasks[3].core_type_index = 1;
+
+        // The entry at t1 would join its two blocks. C0:t1 -> t2 -> V0:t3 ->
+        // C1:t4 must finish before C1:t1. A data edge t1 -> t2 alone also closes that cycle.
+        range_calendar_detail::RangeCalendarTemplate table;
+        table.worker_count = 6;
+        table.indexes = {0, 3, 5, 6, 6, 6, 6};
+        std::vector<uint32_t> next_block(phase.tasks.size());
+        for (const uint32_t id : {0, 1, 2, 4, 1, 3}) {
+            const uint32_t block = next_block[id]++;
+            table.rows.push_back({percounter_order_entry(id, block, phase.tasks[id].block_num), CALENDAR_NO_JOIN});
+        }
+        size_t checks = 0;
+        EXPECT_EQ(
+            range_calendar_detail::plan_calendar_barriers(phase, phase.fanins, table, table.barrier_schedule, &checks),
+            !cyclic_without_cut
+        );
+        EXPECT_TRUE(table.barrier_schedule.empty());
+        EXPECT_LE(checks, 3U);
+        EXPECT_GE(checks, 2U);
+    }
+}
+
 TEST(CalendarPhases, FullCubeBarrierKeepsDeferredAndIndependentInputs) {
     constexpr uint32_t clusters = 2;
     const std::vector<std::vector<int32_t>> fanins{{}, {}, {0, 1}};

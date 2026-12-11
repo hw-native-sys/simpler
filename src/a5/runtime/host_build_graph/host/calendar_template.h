@@ -74,9 +74,10 @@ inline bool calendar_handoff_receives(CalendarBarrierKind kind, uint32_t lane) {
            (kind == CalendarBarrierKind::VectorToMix && lane == 0);
 }
 
+// When requested, report all full event-graph checks during cut planning for this phase.
 bool plan_calendar_barriers(
     const CalendarPhase &phase, const std::vector<std::vector<int32_t>> &ordinary_fanins, RangeCalendarTemplate &table,
-    std::vector<CalendarBarrierKind> &schedule
+    std::vector<CalendarBarrierKind> &schedule, size_t *cut_order_checks = nullptr
 );
 
 bool emit_template(
