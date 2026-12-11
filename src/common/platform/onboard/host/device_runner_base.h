@@ -1450,7 +1450,7 @@ public:
      */
     int record_host_orch_callable(
         int32_t callable_id, uint64_t chip_buffer_hash, uint64_t aicore_image_hash, void *host_dlopen_handle,
-        void *host_orch_func_ptr, std::vector<ArgDirection> signature
+        void *host_orch_func_ptr, std::vector<ArgDirection> signature, bool calendar_pgo_disabled
     );
 
     /**
@@ -3094,6 +3094,7 @@ protected:
         // hbg path (host already dlopen'd the orch SO)
         void *host_dlopen_handle{nullptr};
         void *host_orch_func_ptr{nullptr};
+        bool calendar_pgo_disabled{false};
         std::shared_ptr<void> calendar_cache;
         std::shared_ptr<void> graph_config_structures;
     };

@@ -75,7 +75,7 @@ multi-host job.
 
 | Method | Notes |
 | ------ | ----- |
-| `register(target, *, workers=None) -> CallableHandle` | Accepts a `ChipCallable` or, at L3+, a Python callable. Pre-init registrations enter the startup snapshot; post-init registration installs the callable on eligible live targets before returning |
+| `register(target, *, workers=None, disable_pgo=False) -> CallableHandle` | Accepts a `ChipCallable` or, at L3+, a Python callable. A5 HBG L2/L3 workers can opt a chip callable out of Calendar PGO. Pre-init registrations enter the startup snapshot; post-init registration installs the callable on eligible live targets before returning |
 | `unregister(handle_or_slot)` | Releases a registration; the last L2 use must be [safely retired](#native-framework-queue-submission) |
 | `add_worker(worker) -> int` | Attaches a child before `init()` in an individually assembled tree and returns its ID |
 | `add_remote_worker(spec: RemoteWorkerSpec) -> int` | L4; see the remote-L3 design doc |

@@ -250,19 +250,51 @@ def test_outer_calendar_respects_worker_pgo_setting(
                 _expect_events(log, "outer", *actions)
 
 
+def test_outer_calendar_respects_callable_pgo_setting(st_platform, st_device_ids, caplog, capfd, drain_host_log):
+    caplog.set_level(logging.DEBUG, logger="simpler")
+    target = _build_callable(st_platform, entry="aicpu_orchestration_entry_outer")
+    with _calendar_worker(st_platform, st_device_ids[0]) as (worker, (out, _, prefix_out)):
+        prefill = worker.register(target, disable_pgo=True)
+        decode = worker.register(target)
+        assert prefill.hashid != decode.hashid
+
+        log = drain_host_log(capfd)
+        assert len(re.findall(r"Uploaded chip callable(?: \(sim\))?:", log)) == 1, log
+
+        invocation = _Invocation(mark=1)
+        _run(worker, prefill, (out, prefix_out), invocation)
+        _expect_static_calendar(drain_host_log(capfd))
+        _run(worker, decode, (out, prefix_out), invocation)
+        _expect_events(drain_host_log(capfd), "outer", "MISS", "STORE")
+        _run(worker, prefill, (out, prefix_out), invocation)
+        _expect_static_calendar(drain_host_log(capfd))
+        worker.unregister(prefill)
+        _run(worker, decode, (out, prefix_out), invocation)
+        _expect_events(drain_host_log(capfd), "outer", "HIT")
+
+
 @pytest.mark.platforms(["a5sim"])
-def test_graph_calendar_runs_without_pgo_in_l3_worker(st_platform, st_device_ids, caplog):
+@pytest.mark.parametrize("disable_at", ["worker", "startup", "dynamic"])
+def test_graph_calendar_runs_without_pgo_in_l3_worker(st_platform, st_device_ids, caplog, disable_at):
     caplog.set_level(logging.INFO, logger="simpler")
     log_dir = Path(_bind_host_log_session_directory())
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, disable_pgo=True
+        level=3,
+        platform=st_platform,
+        runtime="host_build_graph",
+        device_ids=st_device_ids,
+        disable_pgo=disable_at == "worker",
     )
     try:
-        handle = worker.register(_build_callable(st_platform))
+        target = _build_callable(st_platform)
+        if disable_at != "dynamic":
+            handle = worker.register(target, disable_pgo=disable_at == "startup")
         worker.init()
         (pid,) = worker._chip_pids  # noqa: SLF001
         child_log = log_dir / f"host.{pid}.log"
         start = child_log.stat().st_size if child_log.exists() else 0
+        if disable_at == "dynamic":
+            handle = worker.register(target, disable_pgo=True)
         memory = worker.device_memory(worker_id=0)
         host = worker.create_buffer(_OUT_ELEMENTS * 4)
         buffers = (memory.malloc(host.nbytes), memory.malloc(host.nbytes))
@@ -292,18 +324,19 @@ def test_graph_calendar_runs_without_pgo_in_l3_worker(st_platform, st_device_ids
     _expect_static_calendar(log)
 
 
-@pytest.mark.parametrize("disable_pgo", [False, True], ids=["pgo-on", "pgo-off"])
+@pytest.mark.parametrize("disable_at", [None, "worker", "callable"], ids=["pgo-on", "pgo-off", "callable-pgo-off"])
 def test_graph_calendar_rejects_structure_change_for_equal_config(
-    st_platform, st_device_ids, caplog, capfd, drain_host_log, disable_pgo
+    st_platform, st_device_ids, caplog, capfd, drain_host_log, disable_at
 ):
     caplog.set_level(logging.INFO, logger="simpler")
-    with _calendar_worker(st_platform, st_device_ids[0], disable_pgo=disable_pgo) as (worker, buffers):
-        _check_structure_mismatch(worker, buffers, st_platform, lambda: drain_host_log(capfd), disable_pgo)
+    target = _build_callable(st_platform)
+    with _calendar_worker(st_platform, st_device_ids[0], disable_pgo=disable_at == "worker") as (worker, buffers):
+        handle = worker.register(target, disable_pgo=disable_at == "callable")
+        _check_structure_mismatch(worker, buffers, handle, lambda: drain_host_log(capfd), disable_at is not None)
 
 
-def _check_structure_mismatch(worker, buffers, st_platform, read_log, disable_pgo):
+def _check_structure_mismatch(worker, buffers, handle, read_log, disable_pgo):
     out_a, out_b, prefix_out = buffers
-    handle = worker.register(_build_callable(st_platform))
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=1), blocks=4, shape_blocks=True)
     first = read_log()
 

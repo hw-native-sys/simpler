@@ -2232,7 +2232,20 @@ def _chip_descriptor_context(worker: Worker) -> tuple[str, str]:
     return first
 
 
-def _build_callable_registration(worker: Worker, target, *, workers: list[int] | None = None) -> _CallableRegistration:
+def _build_callable_registration(
+    worker: Worker, target, *, workers: list[int] | None = None, disable_pgo: bool = False
+) -> _CallableRegistration:
+    if not isinstance(disable_pgo, bool):
+        raise TypeError("disable_pgo must be a bool")
+    if disable_pgo:
+        if (
+            not isinstance(target, ChipCallable)
+            or worker.level not in (2, 3)
+            or worker._config.get("platform") not in ("a5", "a5sim")  # noqa: SLF001
+            or worker._config.get("runtime") != "host_build_graph"  # noqa: SLF001
+        ):
+            raise ValueError("disable_pgo=True requires a ChipCallable on an A5 host_build_graph L2 or L3 Worker")
+        target = target._with_calendar_pgo_disabled()  # noqa: SLF001
     if isinstance(target, RemoteCallable):
         if workers is None or len(workers) == 0:
             raise ValueError("Worker.register(RemoteCallable): workers must be an explicit non-empty list")
@@ -3871,7 +3884,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     if digest in identity_table:
                         identity_refs[digest] = identity_refs.get(digest, 1) + 1
                     else:
-                        cid = _install_local_identity(registry, identity_table, identity_refs, digest, callable_obj)
+                        cid = _allocate_local_slot(registry)
                         # Self-heal when a prior unregister popped the local
                         # identity table but failed before clearing device
                         # prepared state for the reusable private slot.
@@ -3883,6 +3896,10 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             prepared.discard(int(cid))
                         cw.register_callable_from_blob(int(cid), callable_obj.buffer_ptr())
                         prepared.add(int(cid))
+                        # The native slot is ready before the digest can be resolved.
+                        registry[cid] = callable_obj
+                        identity_refs[digest] = 1
+                        identity_table[digest] = cid
                 finally:
                     shm_buf.release()
                     # Release the local mmap as soon as prepare returns;
@@ -9290,12 +9307,16 @@ class Worker:
                 return handle
         return None
 
-    def register(self, target, *, workers: list[int] | None = None) -> CallableHandle:
+    def register(self, target, *, workers: list[int] | None = None, disable_pgo: bool = False) -> CallableHandle:
         """Register a callable for dispatch and return an opaque handle.
 
         Integer execution slots remain private to the local target process.
         Submit APIs consume the returned handle and dispatch by its stable
         SHA-256 callable identity.
+
+        ``disable_pgo=True`` opts a ChipCallable out of Calendar PGO on an A5
+        host_build_graph L2 or L3 Worker. The option is part of the callable
+        identity. Worker-level opt-out applies to every registration.
 
         A post-init dynamic register re-validates eligibility against the
         frozen topology (``_eligible_target_need``), same as init().
@@ -9304,7 +9325,7 @@ class Worker:
             raise TypeError("Worker.register(RemoteCallable): remote L3 dispatch requires a level >= 4 parent")
         if self.level == 2 and not isinstance(target, ChipCallable):
             raise TypeError("Worker.register: level 2 only supports ChipCallable targets")
-        reg = _build_callable_registration(self, target, workers=workers)
+        reg = _build_callable_registration(self, target, workers=workers, disable_pgo=disable_pgo)
         if isinstance(target, RemoteCallable):
             if not self._remote_worker_specs and not self._mpi_l3_groups and not self._mpi_direct_worker_specs:
                 raise RuntimeError("Worker.register(RemoteCallable): add at least one remote worker first")
@@ -9349,7 +9370,7 @@ class Worker:
                 if not isinstance(target, ChipCallable):
                     with self._python_registry_guard(reg.digest):
                         return self._post_start_register_python(reg)
-                return self._post_start_register_chip(reg, target)
+                return self._post_start_register_chip(reg, reg.target)
 
         # L2 installs a NEW registration while holding the lifecycle lock, so
         # init cannot start and finish its pre-warm snapshot between the epoch
@@ -9362,8 +9383,8 @@ class Worker:
                 with self._registry_lock:
                     handle, _is_new = self._install_registration_locked(reg)
                 return handle
-        with self._operation_lease("register"):
-            return self._post_start_register_l2(reg, target)
+        with self._operation_lease("register"), self._callable_transaction_lock(reg.digest):
+            return self._post_start_register_l2(reg, reg.target)
 
     def _chip_registry_guard(self, digest: bytes):
         if self._l4_mpi_deployment is None and (self.level != 3 or not self._remote_like_worker_ids()):
@@ -9404,9 +9425,9 @@ class Worker:
         """Publish a post-READY L2 registration and pre-warm its device slot, so
         the very first ``run(handle, …)`` is a clean cache hit.
 
-        Caller holds an ``_operation_lease``. L2 has no child subtree to
-        broadcast to, so the lease covers only publication and the local
-        pre-warm.
+        Caller holds the operation lease and the digest's transaction lock.
+        Repeated registrations can reuse the slot once the native registration
+        succeeds or retry after the failed handle has been rolled back.
         """
         with self._registry_lock:
             handle, is_new = self._install_registration_locked(reg)

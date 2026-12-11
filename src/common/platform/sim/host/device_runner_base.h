@@ -535,7 +535,7 @@ public:
     );
     int record_host_orch_callable(
         int32_t callable_id, uint64_t chip_buffer_hash, void *host_dlopen_handle, void *host_orch_func_ptr,
-        std::vector<ArgDirection> signature
+        std::vector<ArgDirection> signature, bool calendar_pgo_disabled
     );
     int unregister_callable(int32_t callable_id);
     std::shared_ptr<void>
@@ -1213,6 +1213,7 @@ protected:
         // hbg path
         void *host_dlopen_handle{nullptr};
         void *host_orch_func_ptr{nullptr};
+        bool calendar_pgo_disabled{false};
         std::shared_ptr<void> calendar_cache;
         std::shared_ptr<void> graph_config_structures;
     };

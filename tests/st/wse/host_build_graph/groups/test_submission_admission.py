@@ -45,14 +45,13 @@ def run_probe(tmp_path, platform, physical, monkeypatch, invalid=None):
             platform,
             Path(__file__).parent / "kernels",
             "admission_probe_orch.cpp",
-            [D.INOUT, D.SCALAR, D.SCALAR],
+            [D.INOUT, D.SCALAR, D.SCALAR, D.SCALAR],
             [("admission_probe.cpp", [D.INOUT, D.SCALAR])],
         )
     )
     spec = json.loads((environment.PROJECT_ROOT / "src/wse/platform/config/default_simulation.json").read_text())
     width = spec["hardware"]["devices_per_gm_domain"]
     domains = sorted({device // width for device in devices})
-    even = next(device for device in reversed(physical) if device % 2 == 0)
     try:
         worker.init()
         assert len(directories) == 1
@@ -75,7 +74,9 @@ def run_probe(tmp_path, platform, physical, monkeypatch, invalid=None):
                 offsets.append((domains.index(device // width) * stride + offset, sentinel))
                 args = TaskArgs()
                 args.add_tensor(address.tensor(shapes=(1,), dtype=DataType.UINT32), TensorArgType.INOUT)
-                args.add_scalar(even if invalid else 0xFFFFFFFF)
+                # Every scheduler allocation exercises both submission kinds.
+                args.add_scalar(int(child % 2 == 0))
+                args.add_scalar(int(invalid is not None and child == 0))
                 args.add_scalar(int(invalid == "orchestration"))
                 bindings.append(args)
             config = CallConfig()
@@ -95,7 +96,10 @@ def run_probe(tmp_path, platform, physical, monkeypatch, invalid=None):
                     backing.seek(offset)
                     actual = array("I", backing.read(4))[0]
                     assert actual == (sentinel if invalid else 42)
-            assert not list(root.rglob("invocation-*"))
+            # A rejected submission can cancel peers before native admission.
+            # Worker shutdown removes their shared admission storage.
+            if invalid is None:
+                assert not list(root.rglob("invocation-*"))
     finally:
         with contextlib.suppress(RuntimeError):
             worker.close()

@@ -3410,6 +3410,15 @@ NB_MODULE(_task_interface, m) {
         )
 
         .def(
+            "_with_calendar_pgo_disabled",
+            [](const PyChipCallable &self) {
+                auto copy = self;
+                reinterpret_cast<ChipCallable *>(copy.buffer_.data())->disable_calendar_pgo();
+                return copy;
+            }
+        )
+
+        .def(
             "_with_input_cache_proofs",
             [](const PyChipCallable &self, nb::callable annotate) {
                 std::optional<PyChipCallable> copy;

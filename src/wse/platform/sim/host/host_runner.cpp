@@ -1338,7 +1338,7 @@ uint64_t WseHostRunner::upload_chip_callable_buffer(const ChipCallable *callable
             dlclose(h);
         delete[] scratch;
     });
-    std::memcpy(scratch, callable, layout.total_size);
+    copy_chip_callable_image(callable, layout.total_size, scratch);
 
     // Resolve each child's native PE entry before publishing the callable.
     for (int32_t i = 0; i < callable->child_count(); ++i) {

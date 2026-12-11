@@ -216,7 +216,7 @@ TEST(KernelEntryValidation, CallableImageValidatesCcuPackageBeforeHashing) {
         auto *callable = reinterpret_cast<ChipCallable *>(image.data());
         switch (variant) {
         case 0:
-            ++callable->wire_version_;
+            ++callable->wire_version_and_flags_;
             break;
         case 1:
             callable->ccu_modules_offset_ = UINT32_MAX;

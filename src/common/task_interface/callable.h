@@ -50,6 +50,8 @@
 #include "core_input_cache_proof.h"
 
 inline constexpr uint32_t CHIP_CALLABLE_WIRE_VERSION = 3U;
+inline constexpr uint32_t CHIP_CALLABLE_WIRE_VERSION_MASK = 0xffffU;
+inline constexpr uint32_t CHIP_CALLABLE_DISABLE_CALENDAR_PGO = 1U << 16;
 
 // signature contains sig_count validated entries.
 inline int32_t count_scalar_args(const ArgDirection *signature, int32_t sig_count) {
@@ -134,7 +136,8 @@ struct Callable {
     int32_t child_count_;
     char config_name_[CALLABLE_FUNC_NAME_MAX];
     uint32_t config_name_len_;
-    uint32_t wire_version_;
+    // The low half is the wire version. The high half carries callable flags.
+    uint32_t wire_version_and_flags_;
     uint32_t ccu_modules_offset_;
     uint32_t ccu_modules_size_;
     // Children live in storage_ at per-child aligned offsets chosen so each
@@ -156,6 +159,8 @@ struct Callable {
     uint32_t func_name_len() const { return func_name_len_; }
     const char *config_name() const { return config_name_; }
     uint32_t config_name_len() const { return config_name_len_; }
+    bool calendar_pgo_disabled() const { return (wire_version_and_flags_ & CHIP_CALLABLE_DISABLE_CALENDAR_PGO) != 0; }
+    void disable_calendar_pgo() { wire_version_and_flags_ |= CHIP_CALLABLE_DISABLE_CALENDAR_PGO; }
     std::vector<std::vector<uint8_t>> ccu_modules() const {
         return unpack_ccu_modules(storage_ + ccu_modules_offset_, ccu_modules_size_);
     }
@@ -241,7 +246,9 @@ static_assert(offsetof(ChipCallable, config_name_) == 17488, "ChipCallable wire 
 static_assert(
     offsetof(ChipCallable, config_name_len_) == 17552, "ChipCallable wire ABI: config_name_len offset changed"
 );
-static_assert(offsetof(ChipCallable, wire_version_) == 17556, "ChipCallable wire ABI: version offset changed");
+static_assert(
+    offsetof(ChipCallable, wire_version_and_flags_) == 17556, "ChipCallable wire ABI: version and flags offset changed"
+);
 static_assert(offsetof(ChipCallable, ccu_modules_offset_) == 17560, "ChipCallable wire ABI: CCU module offset changed");
 static_assert(offsetof(ChipCallable, ccu_modules_size_) == 17564, "ChipCallable wire ABI: CCU module size changed");
 static_assert(offsetof(ChipCallable, storage_) == 17568, "ChipCallable wire ABI: storage offset changed");
@@ -398,7 +405,7 @@ std::vector<uint8_t> make_callable(
         obj->signature_[i] = sig[i];
     obj->sig_count_ = sig_count;
     obj->binary_size_ = binary_size;
-    obj->wire_version_ = CHIP_CALLABLE_WIRE_VERSION;
+    obj->wire_version_and_flags_ = CHIP_CALLABLE_WIRE_VERSION;
 
     // Store func_name (null-terminated, truncated to CALLABLE_FUNC_NAME_MAX-1)
     std::memset(obj->func_name_, 0, CALLABLE_FUNC_NAME_MAX);
@@ -467,8 +474,11 @@ inline void validate_chip_callable_buffer(const void *raw, size_t size) {
     constexpr size_t header_size = offsetof(ChipCallable, storage_);
     if (raw == nullptr || size < header_size) throw std::invalid_argument("ChipCallable header is truncated");
     const auto *callable = static_cast<const ChipCallable *>(raw);
-    if (callable->wire_version_ != CHIP_CALLABLE_WIRE_VERSION)
+    if ((callable->wire_version_and_flags_ & CHIP_CALLABLE_WIRE_VERSION_MASK) != CHIP_CALLABLE_WIRE_VERSION)
         throw std::invalid_argument("unsupported ChipCallable wire version; rebuild the artifact");
+    if ((callable->wire_version_and_flags_ & ~(CHIP_CALLABLE_WIRE_VERSION_MASK | CHIP_CALLABLE_DISABLE_CALENDAR_PGO)) !=
+        0)
+        throw std::invalid_argument("unsupported ChipCallable flags");
     const size_t storage_size = size - header_size;
     if (callable->sig_count_ < 0 || callable->sig_count_ > CHIP_MAX_TENSOR_ARGS)
         throw std::invalid_argument(

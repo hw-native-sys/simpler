@@ -2875,7 +2875,7 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
     // device-side address of that child's binary code (so the AICPU dispatch
     // path's `reinterpret_cast<CoreCallable*>(addr)->resolved_addr()` lands
     // on the right device offset).
-    std::memcpy(scratch.data(), callable, layout.total_size);
+    copy_chip_callable_image(callable, layout.total_size, scratch.data());
     patch_chip_callable_scratch_for_device(callable, layout, chip_dev, scratch.data());
     if (!chip_callable_scratch_entries_are_aligned(reinterpret_cast<const ChipCallable *>(scratch.data()))) {
         LOG_ERROR(
@@ -3188,7 +3188,7 @@ int DeviceRunnerBase::record_device_orch_callable(
 
 int DeviceRunnerBase::record_host_orch_callable(
     int32_t callable_id, uint64_t chip_buffer_hash, uint64_t aicore_image_hash, void *host_dlopen_handle,
-    void *host_orch_func_ptr, std::vector<ArgDirection> signature
+    void *host_orch_func_ptr, std::vector<ArgDirection> signature, bool calendar_pgo_disabled
 ) {
     if (callable_id < 0 || callable_id >= MAX_REGISTERED_CALLABLE_IDS) {
         LOG_ERROR(
@@ -3214,6 +3214,7 @@ int DeviceRunnerBase::record_host_orch_callable(
     state.aicore_image_hash = aicore_image_hash;
     state.host_dlopen_handle = host_dlopen_handle;
     state.host_orch_func_ptr = host_orch_func_ptr;
+    state.calendar_pgo_disabled = calendar_pgo_disabled;
     state.signature = std::move(signature);
     const bool inserted = callables_.emplace(callable_id, std::move(state)).second;
     if (!inserted) {
@@ -3261,6 +3262,7 @@ std::shared_ptr<void> DeviceRunnerBase::acquire_callable_host_state(
     const std::lock_guard<std::mutex> lock(callable_registration_mu_);
     auto it = callables_.find(callable_id);
     if (it == callables_.end() || it->second.host_dlopen_handle == nullptr) return {};
+    if (is_calendar_cache && it->second.calendar_pgo_disabled) return {};
     auto &state = is_calendar_cache ? it->second.calendar_cache : it->second.graph_config_structures;
     if (state == nullptr) state = factory();
     return state;

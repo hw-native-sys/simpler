@@ -240,6 +240,25 @@ lookups, training samples, and plan publication. The Callable still retains
 Graph Config values and their recorded task structures for validation across
 binds. That state can grow when requests introduce new Graph Configs.
 
+L2 and L3 workers can also disable PGO for individual chip callables at
+registration. Leave Worker-level PGO enabled to use PGO for Decode and static
+calendars for Prefill in the same Worker.
+
+```python
+from simpler import Worker
+
+mixed_worker = Worker(level=2, platform="a5", runtime="host_build_graph", device_id=0)
+prefill = mixed_worker.register(prefill_callable, disable_pgo=True)
+decode = mixed_worker.register(decode_callable)
+mixed_worker.init()
+```
+
+The choice is fixed for each registration and contributes to its callable
+identity. Registrations of the same callable share its device image across PGO
+settings. Worker-level `disable_pgo=True` disables PGO for every registration.
+Both settings preserve Graph Config structure validation. A runtime without
+per-callable support rejects the opt-out during native registration.
+
 The first run of a shape executes a calendar generated from the submitted DAG
 and execution shapes. Sampled rows record kernel start, output barrier
 completion, defer registration and defer settlement. These samples distinguish

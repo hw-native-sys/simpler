@@ -59,6 +59,19 @@ def test_worker_rejects_disabling_pgo_outside_a5_hbg(level, platform, runtime):
         Worker(level=level, platform=platform, runtime=runtime, disable_pgo=True)
 
 
+def test_register_validates_callable_pgo_option():
+    target = ChipCallable.build(signature=[], func_name="test", binary=b"x", children=[])
+    worker = Worker(level=2, platform="a2a3sim", runtime="host_build_graph")
+    try:
+        with pytest.raises(TypeError, match="disable_pgo must be a bool"):
+            worker.register(target, disable_pgo=1)  # pyright: ignore[reportArgumentType] -- exercise runtime validation
+        with pytest.raises(ValueError, match="requires a ChipCallable on an A5 host_build_graph"):
+            worker.register(target, disable_pgo=True)
+        assert worker.register(target).hashid
+    finally:
+        worker.close()
+
+
 @pytest.mark.parametrize(
     ("platform", "runtime"),
     [

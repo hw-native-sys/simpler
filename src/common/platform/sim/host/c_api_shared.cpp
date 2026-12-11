@@ -931,6 +931,9 @@ int simpler_init(
 static int
 register_callable_locked(DeviceContextHandle ctx, int32_t callable_id, const void *callable, const char *entry) {
     if (ctx == NULL || callable == NULL) return PTO_RUNTIME_ERR_INTERNAL;
+    const auto *chip_callable = static_cast<const ChipCallable *>(callable);
+    const bool disable_pgo = chip_callable->calendar_pgo_disabled();
+    if (disable_pgo && !simpler_callable_calendar_pgo_opt_out_supported()) return PTO_RUNTIME_ERR_UNSUPPORTED;
     SimDeviceRunnerBase *runner = static_cast<SimDeviceRunnerBase *>(ctx);
     if (runner->native_run_active()) {
         LOG_ERROR("%s: native run must be finalized before mutating the callable registry", entry);
@@ -949,7 +952,7 @@ register_callable_locked(DeviceContextHandle ctx, int32_t callable_id, const voi
             }
         });
         const HostApi host_api(runner, 0, 0, 0, &g_host_api_ops);
-        int rc = register_callable_impl(reinterpret_cast<const ChipCallable *>(callable), &host_api, &artifacts);
+        int rc = register_callable_impl(chip_callable, &host_api, &artifacts);
         if (rc != 0) {
             return rc;
         }
@@ -963,7 +966,7 @@ register_callable_locked(DeviceContextHandle ctx, int32_t callable_id, const voi
         if (artifacts.host_dlopen_handle != nullptr) {
             rc = runner->record_host_orch_callable(
                 callable_id, artifacts.chip_buffer_hash, artifacts.host_dlopen_handle, artifacts.host_orch_func_ptr,
-                std::move(artifacts.signature)
+                std::move(artifacts.signature), disable_pgo
             );
             if (rc == 0) {
                 host_dlopen_guard.dismiss();
@@ -1871,6 +1874,10 @@ size_t committed_device_memory_ctx(DeviceContextHandle ctx) {
     } catch (...) {
         return 0;
     }
+}
+
+int simpler_callable_calendar_pgo_opt_out_supported(void) {
+    return runtime_calendar_pgo_supported_impl != nullptr && runtime_calendar_pgo_supported_impl() != 0;
 }
 
 int simpler_disable_calendar_pgo_ctx(DeviceContextHandle ctx) {

@@ -271,7 +271,7 @@ protected:
             dlclose(orch_handle);
             return -1;
         }
-        return runner_.record_host_orch_callable(callable_id, hash_of(chip), orch_handle, orch_entry, {});
+        return runner_.record_host_orch_callable(callable_id, hash_of(chip), orch_handle, orch_entry, {}, false);
     }
 
     PoolRunner runner_;

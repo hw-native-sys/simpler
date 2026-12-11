@@ -668,6 +668,9 @@ int simpler_set_retain_runs_ctx(DeviceContextHandle ctx, int32_t enabled);
  */
 int simpler_disable_calendar_pgo_ctx(DeviceContextHandle ctx);
 
+/** Return 1 if callable registration honors the per-callable Calendar PGO policy. */
+int simpler_callable_calendar_pgo_opt_out_supported(void);
+
 /**
  * Raise how many retained runs this context's swimlane collector may hold open
  * at once, and report whether it was granted.
