@@ -17,6 +17,7 @@
 #include "args_dump_service.h"
 #include "aicpu/device_run_result_aicpu.h"
 #include "common/run_terminal_accumulator.h"
+#include "platform_comm/urma_run_binding.h"
 #include "utils/thread_completion_gate.h"
 
 class Runtime;
@@ -38,10 +39,24 @@ struct AicpuExecutor {
     std::atomic<int32_t> hs_arrived_{0};
     std::atomic<int32_t> hs_release_arrived_{0};
     std::atomic<int32_t> hs_thread_seq_{0};
+    struct alignas(64) EarlyGraphThreadState {
+        uint64_t start_cycles{0};
+        uint64_t end_cycles{0};
+        uint64_t tasks_prepared{0};
+        uint64_t bytes_written{0};
+        bool partition_done{false};
+    };
+
     std::atomic<int32_t> init_failure_arrived_{0};
-    std::atomic<int32_t> graph_setup_arrived_{0};
-    std::atomic<int32_t> graph_binding_arrived_{0};
+    std::atomic<int32_t> graph_assembly_arrived_{0};
+    std::atomic<int32_t> early_bootstrap_arrived_{0};
+    std::atomic<int32_t> early_graph_state_{0};
+    std::atomic<bool> early_orders_ready_{false};
+    std::atomic<bool> early_graph_invalid_{false};
+    std::atomic<bool> graph_prepare_initialized_{false};
+    EarlyGraphThreadState early_graph_threads_[PLATFORM_MAX_AICPU_THREADS]{};
     bool prepare_graphs_{false};
+    bool need_sync_prepare_calendar_{false};
 
     int32_t aicpu_thread_num_{0};
 
@@ -61,7 +76,10 @@ struct AicpuExecutor {
 
     std::atomic<bool> shutdown_ready_{false};
     std::atomic<int32_t> shutdown_signaled_{0};
+    std::atomic<int32_t> retirement_arrived_{0};
     std::atomic<int32_t> run_status_{0};
+    bool parallel_urma_drained_{false};
+    UrmaDrainReport urma_partition_reports_[PLATFORM_MAX_AICPU_THREADS]{};
 
     // AICPU owns only the AICore launch/teardown lifecycle. AICore owns graph
     // calendar dependency checks and task execution.
@@ -81,6 +99,7 @@ struct AicpuExecutor {
     // Copy one pending argument record for this thread, if the run dumps args.
     bool service_args_dump(int32_t thread_idx);
     void deinit(Runtime *runtime);
+    void reset_early_graph_state();
     void reset_entry_state();
     int32_t finish_failed_init(Runtime *runtime, int32_t shutdown_rc);
     // Decide this run's terminal record while the state it reads is still
@@ -94,6 +113,8 @@ struct AicpuExecutor {
     // Configure the discovered cores and publish READY, between the handshake
     // and register release. Leader only.
     int32_t post_handshake_init(Runtime *runtime);
+    bool early_graph_idle_step(Runtime *runtime, int32_t tidx, int32_t nthreads);
+    void flush_early_graph_timing(Runtime *runtime, int32_t tidx);
     void prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nthreads);
     // Publish READY to the workers that this thread discovered.
     void publish_partition(Runtime *runtime, int32_t tidx, int32_t nthreads);

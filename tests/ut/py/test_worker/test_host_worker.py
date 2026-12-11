@@ -14,6 +14,7 @@ Each test verifies a distinct aspect of the L3 scheduling pipeline.
 """
 
 import _thread
+import contextlib
 import ctypes
 import dis
 import gc
@@ -46,6 +47,7 @@ from simpler.callable_identity import (
 from simpler.task_interface import (
     MAILBOX_ERROR_MSG_SIZE,
     MAILBOX_OFF_ERROR_MSG,
+    CallConfig,
     ChipCallable,
     CommMarkerCleanupError,
     DataType,
@@ -809,7 +811,10 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
             assert _mailbox_extent(shm) == extent
             return _mailbox_addr(shm)
 
-        def add_next_level_worker(self, mailbox_addr: int, mailbox_bytes: int, pid: int, granted_sets: int) -> None:
+        def add_next_level_worker(
+            self, mailbox_addr: int, mailbox_bytes: int, pid: int, granted_sets: int, is_direct_chip: bool = False
+        ) -> None:
+            assert is_direct_chip is True
             self.next_level_calls.append((int(mailbox_addr), int(mailbox_bytes), int(pid), int(granted_sets)))
 
         def init(self) -> None:
@@ -1020,6 +1025,12 @@ class _FakeChipRun:
     def preparation_disposition(self):
         return SimpleNamespace(value=self._disposition)
 
+    def _prepare_front(self) -> None:
+        self.prepare_at_front = True
+        self._lane._launch_front()
+        if self.terminal and self.error is not None:
+            raise self.error
+
     def activate(self) -> None:
         self.activated = True
         self._lane._launch_front()
@@ -1211,7 +1222,8 @@ class _FakeNativeRunImpl:
             run.error = run.error or RuntimeError("fake chip run lane is poisoned")
             self._finish(run)
             return
-        if not run.activated or run._launched or run.terminal:
+        prepare_front = getattr(run, "prepare_at_front", False)
+        if (not run.activated and not prepare_front) or run._launched or run.terminal:
             return
         if run.token is None:
             try:
@@ -1221,6 +1233,8 @@ class _FakeNativeRunImpl:
                 run.terminal = True
                 self._runs.remove(run)
                 return
+        if not run.activated:
+            return
         try:
             self._launch_native_run(run.token)
             run._launched = True
@@ -1991,6 +2005,27 @@ def test_two_frame_hbg_lone_prepare_ready_stages_before_native_prepare():
         _mailbox_store_i32(harness.state_addr(0), worker_mod._ACTIVATE)
         assert harness.cw.launched[0].wait(5.0)
         assert harness.cw.prepared[0].is_set()
+        harness.cw.completed[0].set()
+        harness.wait_state(0, worker_mod._TASK_DONE)
+    finally:
+        harness.close()
+
+
+def test_two_frame_active_prepare_ready_prepares_at_front_before_activation():
+    harness = _TwoFrameLoopHarness(
+        supports_concurrent_native_prepare=True,
+        chip_runtime="host_build_graph",
+    )
+    try:
+        harness.publish(0, 1, state=worker_mod._ACTIVE_PREPARE_READY)
+        harness.start()
+        harness.wait_state(0, worker_mod._FRAME_STAGED)
+        assert harness.preparation_disposition(0) == worker_mod._NATIVE_PREPARED
+        assert harness.cw.prepared[0].is_set()
+        assert not harness.cw.launched[0].is_set()
+
+        _mailbox_store_i32(harness.state_addr(0), worker_mod._ACTIVATE)
+        assert harness.cw.launched[0].wait(5.0)
         harness.cw.completed[0].set()
         harness.wait_state(0, worker_mod._TASK_DONE)
     finally:
@@ -10145,6 +10180,94 @@ def test_peer_cancel_before_activation_preserves_owner_proof(monkeypatch, prepar
         assert terminals == [worker_mod._TASK_FAILED]
     finally:
         harness.close()
+
+
+@contextlib.contextmanager
+def _two_card_cohort_worker():
+    harnesses = (
+        _TwoFrameLoopHarness(supports_concurrent_native_prepare=True),
+        _TwoFrameLoopHarness(supports_concurrent_native_prepare=True),
+    )
+    native_worker = worker_mod._Worker(3, 1 << 20)
+    try:
+        for h in harnesses:
+            native_worker.add_next_level_worker(h.mailbox_addr, worker_mod.mailbox_size(2), -1, 2, True)
+            h.start()
+        native_worker.configure_pipeline_depth(2)
+        native_worker.init()
+        yield harnesses[0], harnesses[1], native_worker.get_orchestrator()
+    finally:
+        with contextlib.suppress(BaseException):
+            native_worker.close()
+        harnesses[1].close()
+        harnesses[0].close()
+
+
+def test_parent_cancel_wakes_active_cohort_staged_member_and_finishes_run(monkeypatch):
+    prepare_entered_1 = threading.Event()
+    release_prepare_1 = threading.Event()
+    staged0 = threading.Event()
+    terminals = ([], [])
+    store = worker_mod._mailbox_store_i32
+    entry_count = (worker_mod.mailbox_size(2) - worker_mod.MAILBOX_RUN_ENTRY_TABLE_OFFSET) // (
+        worker_mod.MAILBOX_RUN_ENTRY_STRIDE
+    )
+    try:
+        with _two_card_cohort_worker() as (harness0, harness1, native_orch):
+            orig_prepare_1 = harness1.cw._prepare
+
+            def gated_prepare_1(run):
+                prepare_entered_1.set()
+                assert release_prepare_1.wait(5.0)
+                orig_prepare_1(run)
+
+            monkeypatch.setattr(harness1.cw, "_prepare", gated_prepare_1)
+            entry_addrs = (
+                {harness0.state_addr(i) for i in range(entry_count)},
+                {harness1.state_addr(i) for i in range(entry_count)},
+            )
+
+            def observe_store(address, value):
+                if address in entry_addrs[0] and value == worker_mod._FRAME_STAGED:
+                    staged0.set()
+                for idx in (0, 1):
+                    if address in entry_addrs[idx] and value in (worker_mod._TASK_DONE, worker_mod._TASK_FAILED):
+                        terminals[idx].append(value)
+                store(address, value)
+
+            monkeypatch.setattr(worker_mod, "_mailbox_store_i32", observe_store)
+            run_id = native_orch._begin_run()
+            native_orch._scope_begin()
+            native_orch.submit_next_level_group(
+                harness0.digest, "CHIP_CALLABLE", "LOCAL_CHIP", [TaskArgs(), TaskArgs()], CallConfig(), [0, 1]
+            )
+            native_orch._scope_end()
+            native_orch._close_run_submission(run_id)
+            assert staged0.wait(5.0) and prepare_entered_1.wait(5.0)
+
+            native_orch._request_parent_cancel(run_id)
+            release_prepare_1.set()
+            with pytest.raises(RuntimeError):
+                assert native_orch._wait_run_for(run_id, 5.0)
+            native_orch._release_run(run_id)
+            assert not harness0.cw.launched[0].is_set() and not harness1.cw.launched[0].is_set()
+            assert terminals == ([worker_mod._TASK_FAILED], [worker_mod._TASK_FAILED])
+    finally:
+        release_prepare_1.set()
+
+
+def test_two_card_mailbox_open_callback_receives_worker0_reply_before_returning():
+    with _two_card_cohort_worker() as (harness0, harness1, native_orch):
+        run_id = native_orch._begin_run()
+        native_orch._scope_begin()
+        native_orch.submit_next_level(harness0.digest, "CHIP_CALLABLE", "LOCAL_CHIP", TaskArgs(), CallConfig(), 0)
+        assert harness0.cw.launched[0].wait(2.0), "worker 0 task did not launch before submission closed"
+        harness0.cw.completed[0].set()
+        native_orch._scope_end()
+        native_orch._close_run_submission(run_id)
+        assert native_orch._wait_run_for(run_id, 5.0)
+        native_orch._release_run(run_id)
+        assert not harness1.cw.launched[0].is_set()
 
 
 @pytest.fixture

@@ -52,6 +52,7 @@ struct ChipRunState {
     Phase phase{Phase::QUEUED};
     ChipRunPreparationDisposition disposition{ChipRunPreparationDisposition::VALIDATED_ONLY};
     bool pipeline_leased{true};
+    bool prepare_at_front{false};
     bool activated{false};
     bool crossed_launch_fence{false};
     bool depth_one_fallback{false};
@@ -666,7 +667,7 @@ struct ChipRunLaneState {
             }
             return;
         }
-        if (!run->activated || run->phase == ChipRunState::Phase::LAUNCHED ||
+        if ((!run->activated && !run->prepare_at_front) || run->phase == ChipRunState::Phase::LAUNCHED ||
             run->phase == ChipRunState::Phase::TERMINAL) {
             return;
         }
@@ -688,6 +689,7 @@ struct ChipRunLaneState {
             }
             run->resource_wait = false;
         }
+        if (!run->activated) return;
         // Read before the attempt, so a release landing between the two cannot
         // be missed by a waiter that parks on it.
         const uint64_t generation_before = credit_generation();
@@ -1488,6 +1490,25 @@ void ChipRun::expire_credit_deadline_for_test() {
     std::lock_guard<std::mutex> lk(lane_->mu);
     run_->credit_deadline_set = true;
     run_->credit_deadline = Clock::now() - std::chrono::milliseconds(1);
+}
+
+void ChipRun::prepare_front() {
+    if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
+    lane_->validate_process();
+    std::lock_guard<std::mutex> lk(lane_->mu);
+    if (run_->owner == ChipRunOwner::Caller)
+        throw std::logic_error("the caller owns submission and finalization of this run");
+    if (run_->phase == ChipRunState::Phase::TERMINAL) {
+        lane_->rethrow_run_error(run_);
+        return;
+    }
+    lane_->require_reclamation_allowed();
+    lane_->worker->validate_execution_context();
+    run_->prepare_at_front = true;
+    lane_->launch_front();
+    if (run_->phase == ChipRunState::Phase::TERMINAL) {
+        lane_->rethrow_run_error(run_);
+    }
 }
 
 void ChipRun::activate() {

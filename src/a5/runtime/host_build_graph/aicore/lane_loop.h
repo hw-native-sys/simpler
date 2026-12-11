@@ -49,11 +49,13 @@ namespace {
 typedef void (*PercounterKernelFunc)(__gm__ int64_t *);
 
 // The lifecycle word is shared by all lanes, including ones idle for the entire graph.
-inline constexpr uint64_t PERCOUNTER_EXIT_POLL_CYCLES = 16 * (PLATFORM_PROF_SYS_CNT_FREQ / 1000000);  // 16 us
+inline constexpr uint64_t PERCOUNTER_EXIT_POLL_CYCLES = 384;
+inline constexpr uint64_t PERCOUNTER_EXIT_POLL_STRIDE_CYCLES = 4;
 
 struct LaneConfig {
     uint32_t dispatch_replica{0};
     mutable bool defer_enabled{true};
+    __gm__ volatile uint64_t *graph_ready_state{nullptr};
     __gm__ ChipSwimlaneActiveHead *profile_head{nullptr};
     ChipSwimlaneAicoreLocalState *profile{nullptr};
     PercounterScalarTrace *scalar{nullptr};
@@ -287,9 +289,37 @@ struct PercounterLaneBinding {
     uint64_t image_bytes;
     uint64_t calendar_offset;
     uint64_t profiling_level;
+    uint32_t barrier_count;
     bool valid_task_count;
     bool args_dump_enabled;
 };
+
+inline __aicore__ void
+percounter_warm_calendar_metadata(__gm__ PercounterControl *control, int block_idx, PercounterLaneBinding &binding) {
+    const uint64_t offset = binding.calendar_offset;
+    if (block_idx < 0 || offset < sizeof(PercounterControl) || offset % alignof(CalendarRangeHeader) != 0 ||
+        offset > binding.image_bytes || sizeof(CalendarRangeHeader) > binding.image_bytes - offset)
+        return;
+    const auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, offset);
+    const uint64_t max_bytes = binding.image_bytes - offset;
+    if (calendar->barrier_count != 0) {
+        const uint64_t barrier_offset = calendar->barrier_kinds_offset;
+        const uint64_t barrier_bytes = uint64_t{calendar->barrier_count} * sizeof(CalendarBarrierKind);
+        if (barrier_offset >= sizeof(CalendarRangeHeader) && barrier_offset % alignof(CalendarBarrierKind) == 0 &&
+            barrier_offset <= max_bytes && barrier_bytes <= max_bytes - barrier_offset)
+            binding.barrier_count = calendar->barrier_count;
+    }
+#if defined(__CCE_AICORE__)
+    const uint64_t bytes = calendar->source_bytes;
+    const uint32_t workers = calendar->worker_count;
+    if (bytes >= sizeof(CalendarRangeHeader) && bytes <= max_bytes && static_cast<uint32_t>(block_idx) < workers &&
+        calendar->lanes_offset >= sizeof(CalendarRangeHeader) && calendar->lanes_offset % alignof(CalendarLane) == 0 &&
+        calendar->lanes_offset <= bytes && uint64_t{workers} * sizeof(CalendarLane) <= bytes - calendar->lanes_offset) {
+        auto *preload_base = reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ CalendarRangeHeader *>(calendar));
+        dc_preload(preload_base, calendar->lanes_offset + static_cast<uint32_t>(block_idx) * sizeof(CalendarLane));
+    }
+#endif
+}
 
 inline __aicore__ PercounterLaneBinding
 percounter_prepare_lane_binding(__gm__ PercounterControl *control, int block_idx, uint32_t cluster_count) {
@@ -300,8 +330,10 @@ percounter_prepare_lane_binding(__gm__ PercounterControl *control, int block_idx
     const uint64_t run_epoch = control->async_run_epoch;
     // The host owns these fields. AICPU publishes topology and endpoints at START.
     PercounterLaneBinding binding{};
-    binding.group =
-        percounter_init_async_record(control, block_idx, group_offset, entries_offset, run_epoch, cluster_count);
+    if (control->async_groups_offset >= sizeof(PercounterControl)) {
+        binding.group =
+            percounter_init_async_record(control, block_idx, group_offset, entries_offset, run_epoch, cluster_count);
+    }
     binding.group_offset = group_offset;
     binding.entries_offset = entries_offset;
     binding.run_epoch = run_epoch;
@@ -319,6 +351,7 @@ percounter_prepare_lane_binding(__gm__ PercounterControl *control, int block_idx
     binding.profiling_level = control->profiling_level;
     binding.valid_task_count = control->table_task_count <= control->task_count;
     binding.args_dump_enabled = control->args_dump_offset != 0;
+    percounter_warm_calendar_metadata(control, block_idx, binding);
     return binding;
 }
 
@@ -480,35 +513,13 @@ inline __aicore__ void percounter_clear_mix_signal() {
 #include "calendar_args_dump.h"
 #include "calendar_loop.h"
 
-inline __aicore__ const __gm__ CalendarRangeHeader *
-percounter_lane_calendar(__gm__ PercounterControl *control, const PercounterLaneBinding &binding) {
-    const uint64_t offset = binding.calendar_offset;
-    if (offset < sizeof(PercounterControl) || offset % alignof(CalendarRangeHeader) != 0 ||
-        offset > binding.image_bytes || sizeof(CalendarRangeHeader) > binding.image_bytes - offset)
-        return nullptr;
-    return scheduler_state_at<CalendarRangeHeader>(control, offset);
-}
-
-inline __aicore__ void percounter_bind_lane_barriers(
-    LaneConfig &cfg, __gm__ PercounterControl *control, const PercounterLaneBinding &binding
-) {
-    const auto *calendar = percounter_lane_calendar(control, binding);
-    if (calendar == nullptr || calendar->barrier_count == 0) return;
-    const auto *barriers = percounter_calendar_table<CalendarBarrierKind>(
-        reinterpret_cast<const __gm__ uint8_t *>(calendar), binding.image_bytes - binding.calendar_offset,
-        calendar->barrier_kinds_offset, calendar->barrier_count
-    );
-    if (barriers != nullptr) cfg.barrier_count = calendar->barrier_count;
-}
-
 template <bool Empty = false>
 inline __aicore__ AicoreWorkWindow run_percounter_lane(
     __gm__ PercounterControl *control, int block_idx, CoreType core_type, __gm__ volatile uint32_t *lifecycle_notify,
     const PercounterLaneBinding &binding
 ) {
-    // The caller invalidates the data cache after observing AICPU READY.
-    // Configuration is immutable after that publication; use cached loads here.
-    // Progress, dependency and exit words retain their bypass/atomic accesses.
+    // Host-built configuration is already cached, and AICPU's topology sector at
+    // the tail of PercounterControl is untouched before START; use cached loads here.
     const bool is_aic = core_type == CoreType::AIC;
     SchedulerClusterCoordinate coordinate{-1, -1};
     const uint64_t cluster_count = control->cluster_count;
@@ -527,7 +538,7 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
 
     LaneConfig cfg{};
     cfg.dispatch_replica = control->dispatch_replica_by_worker[block_idx];
-    percounter_bind_lane_barriers(cfg, control, binding);
+    cfg.barrier_count = binding.barrier_count;
     cfg.lifecycle_notify = lifecycle_notify;
     PercounterScalarTrace scalar{};
     PercounterScalarBinding scalar_binding;
@@ -580,6 +591,17 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
     cfg.cluster_lane = coordinate.cluster_lane;
     cfg.cluster_count = static_cast<uint32_t>(cluster_count);
     cfg.aiv_per_cluster = static_cast<uint32_t>(aiv_per_cluster);
+    if (control->graph_invocation_count != 0 && coordinate.cluster_index >= 0 &&
+        static_cast<uint32_t>(coordinate.cluster_index) < SCHEDULER_CLUSTER_CAPACITY) {
+        const uint64_t prepare_offset = control->graph_prepare_offset;
+        if (prepare_offset >= sizeof(PercounterControl) && prepare_offset % alignof(PercounterGraphPrepare) == 0 &&
+            prepare_offset <= binding.image_bytes &&
+            sizeof(PercounterGraphPrepare) <= binding.image_bytes - prepare_offset) {
+            cfg.graph_ready_state = &scheduler_state_at<PercounterGraphPrepare>(control, prepare_offset)
+                                         ->cluster_ready[coordinate.cluster_index]
+                                         .state;
+        }
+    }
     if (control->urma.count != 0 && !is_aic) {
 #if defined(__CCE_AICORE__) && defined(__DAV_VEC__)
         cfg.urma_sender_plus_one = static_cast<uint32_t>(get_block_idx() * get_subblockdim() + get_subblockid()) + 1;
@@ -671,7 +693,7 @@ inline __aicore__ PercounterAdmission percounter_wait_for_admission(
     // The timeout is bypass-loaded. START acquires the remaining launch image.
     const uint64_t timeout_cycles = control != nullptr ? percounter_gm_read(control->scheduler_timeout_cycles) : 0;
     const uint64_t ready_wait_start = get_sys_cnt_aicore();
-    const uint64_t poll_cycles = 512U + 16U * static_cast<uint32_t>(block_idx);
+    const uint64_t poll_cycles = 80U + 2U * static_cast<uint32_t>(block_idx);
     bool timed_out = false;
     for (;;) {
         const uint32_t signal = percounter_soc_sram_read(lifecycle);
@@ -680,7 +702,10 @@ inline __aicore__ PercounterAdmission percounter_wait_for_admission(
                 return request != nullptr && percounter_ack_rejected_exit(*request, signal) ?
                            PercounterAdmission::Rejected :
                            PercounterAdmission::Retire;
-            if (control != nullptr && !timed_out) return PercounterAdmission::Start;
+            if (control != nullptr && !timed_out) {
+                percounter_memory_barrier();
+                return PercounterAdmission::Start;
+            }
         }
         if (control != nullptr && !timed_out &&
             scheduler_watchdog_expired(ready_wait_start, get_sys_cnt_aicore(), timeout_cycles)) {
@@ -724,11 +749,8 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
     // A preceding invocation may have left the physical core in atomic store mode.
     set_atomic_none();
 #endif
-    PercounterLaneBinding binding{};
+    const int32_t clusters = runtime->dev.worker_count / PLATFORM_CORES_PER_BLOCKDIM;
     if (valid_control) {
-        const int32_t clusters = runtime->dev.worker_count / PLATFORM_CORES_PER_BLOCKDIM;
-        percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(control));
-        binding = percounter_prepare_lane_binding(control, block_idx, static_cast<uint32_t>(clusters));
         const int32_t vector_rank = block_idx - clusters;
         // START follows discovery of every lane. The V0 report includes the
         // completion of this cluster's SSBUF initialization.
@@ -755,6 +777,13 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
     dcci(handshake, SINGLE_CACHE_LINE, CACHELINE_OUT);
     dsb((mem_dsb_t)0);
 
+    PercounterLaneBinding binding{};
+    if (valid_control) {
+        percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(control));
+        if constexpr (!Empty)
+            binding = percounter_prepare_lane_binding(control, block_idx, static_cast<uint32_t>(clusters));
+    }
+
     // The rejection slots are available even when the calendar control is malformed.
     auto *requests = reinterpret_cast<__gm__ uint32_t *>(runtime->dev.scheduler_bootstrap.rejected_exit_address);
     const auto admission = percounter_wait_for_admission(
@@ -763,7 +792,6 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
     );
     if (admission == PercounterAdmission::Rejected) return;
     if (admission == PercounterAdmission::Start) {
-        percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(control));
         write_reg(RegId::COND, AICORE_IDLE_VALUE);
         const auto work_window = run_percounter_lane<Empty>(control, block_idx, core_type, lifecycle, binding);
         handshake->work_start_cycle = work_window.start_cycle;
@@ -772,9 +800,11 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
         dsb((mem_dsb_t)0);
         // A finished lane can be idle for most of the run. Space its SRAM reads
         // so retired lanes do not consume the active workers' notification bandwidth.
+        const uint64_t poll_cycles =
+            PERCOUNTER_EXIT_POLL_CYCLES + PERCOUNTER_EXIT_POLL_STRIDE_CYCLES * static_cast<uint32_t>(block_idx);
         while ((percounter_soc_sram_read(*lifecycle) & AICORE_LIFECYCLE_EXIT_BIT) == 0) {
             const uint64_t poll_start = get_sys_cnt_aicore();
-            while (get_sys_cnt_aicore() - poll_start < PERCOUNTER_EXIT_POLL_CYCLES)
+            while (get_sys_cnt_aicore() - poll_start < poll_cycles)
                 SPIN_WAIT_HINT();
         }
     }

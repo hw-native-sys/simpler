@@ -416,6 +416,102 @@ class DSparkBenchmarkTests(unittest.TestCase):
                 self.assertFalse(result["start_gate_verified"])
                 self.assertFalse(result["within_performance_limits"])
 
+    def test_restore_inouts_keeps_prefix_cache_pools_resident_and_restores_recurrent_state(self):
+        class FakeTensor:
+            def __init__(self, payload, *, shared=True):
+                self.payload = list(payload)
+                self.dtype = "uint8"
+                self.device = SimpleNamespace(type="cpu")
+                self._shared = shared
+
+            def view(self, _dtype):
+                return self
+
+            def copy_(self, other):
+                self.payload[:] = other.payload
+                return self
+
+            def is_contiguous(self):
+                return True
+
+            def is_shared(self):
+                return self._shared
+
+        class FakeProgram:
+            @staticmethod
+            def prepare(*args, **kwargs):
+                return kwargs
+
+        recurrent_names = ("state_cache_pool", "state_meta", "state_tokens")
+        param_names = ("weights", *sorted(bench.RESIDENT_INOUT_CACHE_POOLS), *recurrent_names)
+        entry_source = (
+            "def l3_decode_fwd_dspark("
+            + ", ".join(f"{n}: pl.{'In' if n == 'weights' else 'InOut'}[T]" for n in param_names)
+            + "):\n    pass\n"
+        )
+        specs = [
+            SimpleNamespace(name=n, resident=None if n in bench.RESIDENT_INOUT_CACHE_POOLS else "stacked")
+            for n in param_names
+        ]
+        frozen_files = {f"{n}.pt": FakeTensor([10 * (i + 1), 11 * (i + 1)]) for i, n in enumerate(recurrent_names)}
+        loaded_paths = []
+
+        def fake_load(path, **kwargs):
+            loaded_paths.append(Path(path).name)
+            return frozen_files[Path(path).name]
+
+        readback_seen = []
+        runner = SimpleNamespace(
+            _ordered_args=lambda ordered_specs, tensors, scalars, **kwargs: tuple(ordered_specs),
+            _readback_resident_outputs=lambda rt, resident_specs, handles, tensors: readback_seen.extend(
+                s.name for s in resident_specs
+            ),
+            _share_in_place=lambda upload: None,
+        )
+        modules = {
+            "golden": SimpleNamespace(runner=runner),
+            "torch": SimpleNamespace(load=fake_load, uint8="uint8"),
+            "pypto": SimpleNamespace(),
+            "pypto.ir": SimpleNamespace(),
+            "pypto.ir.distributed_compiled_program": SimpleNamespace(DistributedCompiledProgram=FakeProgram),
+        }
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entry = root / "decode_fwd_dspark.py"
+            entry.write_text(entry_source, encoding="utf-8")
+            with patch.dict("sys.modules", modules):
+                with self.assertRaisesRegex(ValueError, "Invalid resident DSpark InOut exclusion set"):
+                    bench.load_frozen_inouts(entry, specs, root, exclude={"state_meta"})
+                for pair in bench.RESIDENT_INOUT_CACHE_PAIRS:
+                    for member in pair:
+                        with self.assertRaisesRegex(ValueError, "must not be split"):
+                            bench.load_frozen_inouts(entry, specs, root, exclude={member})
+                with bench.restore_inouts_between_dispatches(entry, specs, root) as resets:
+                    by_name = {spec.name: spec for spec in specs}
+                    for pool in bench.RESIDENT_INOUT_CACHE_POOLS:
+                        self.assertEqual(by_name[pool].resident, "stacked")
+                    for recurrent in recurrent_names:
+                        self.assertIsNone(by_name[recurrent].resident)
+                    self.assertEqual(sorted(loaded_paths), sorted(frozen_files))
+
+                    live = {n: FakeTensor([0, 0] if n in recurrent_names else [90]) for n in param_names}
+                    runner._share_in_place(live)
+                    prepare_kwargs = FakeProgram.prepare(FakeProgram())
+                    self.assertEqual(
+                        prepare_kwargs["inherited_host_tensors"],
+                        tuple(live[name] for name in sorted({"weights", *bench.RESIDENT_INOUT_CACHE_POOLS})),
+                    )
+                    runner._ordered_args(specs, live, {})
+                    self.assertEqual(resets.count, 1)
+                    for i, n in enumerate(recurrent_names):
+                        self.assertEqual(live[n].payload, [10 * (i + 1), 11 * (i + 1)])
+                    self.assertEqual(live["compressed_cache_pool"].payload, [90])
+
+                    runner._readback_resident_outputs(None, specs, [], live)
+                    self.assertNotIn("compressed_cache_pool", readback_seen)
+                    self.assertIn("weights", readback_seen)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -103,11 +103,25 @@ timing samples on a validation failure and refuses a validated summary.
 Keep failed samples labeled diagnostic. This synthetic fixture has the
 entry's own checks and supplies no independent trained-model golden.
 
-Replay restores frozen InOut state before every benchmark dispatch and
-both profiling passes. The fixture starts with an empty draft pool so the
-native Markov path publishes proposals into it. Record the initial prefix and actual target rows
-for every rank. Use the selected Lib manifest sampling for daily parity
-and record shorter sampling explicitly.
+Replay keeps the paired long-context KV cache and scale pools
+(`window_cache_pool` / `window_cache_scale_pool`,
+`compressed_cache_pool` / `compressed_cache_scale_pool`,
+`index_cache_pool` / `index_cache_scale_pool`, and
+`draft_window_cache` / `draft_window_cache_scale`) device-resident across
+rounds without per-dispatch H2D re-upload or end-of-run D2H readback, while
+restoring all recurrent `InOut` state (`state_cache_pool`, `state_meta`,
+`state_tokens`, and any other non-resident `InOut`) from the frozen bundle
+before every benchmark dispatch and before both profiling passes. Because the
+restored `state_meta` resets every request's committed cursor to
+`START_POSITION = 131072` with `initial_draft_count = 0`, each dispatch reads
+the unmodified `[0, START_POSITION)` prefix and deterministically overwrites
+the `[START_POSITION, START_POSITION + ROWS_PER_REQUEST)` tail slots before
+consulting them; splitting any `(cache, scale)` pair is rejected. `summarize`
+verifies `inout_restores == warmup + rounds` (or `2` for trace passes) together
+with the native compact MTP pool, state commit, and metadata output checks.
+Record the initial prefix and actual target rows for every rank. Use the
+selected Lib manifest sampling for daily parity and record shorter sampling
+explicitly.
 
 ## Paired scheduler timing
 

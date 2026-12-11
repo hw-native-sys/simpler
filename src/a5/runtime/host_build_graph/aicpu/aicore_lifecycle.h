@@ -23,12 +23,18 @@ class AicoreLifecycleTestPeer;
 
 class AicoreLifecycle {
 public:
+    using HandshakeIdleCallback = bool (*)(void *context, Runtime *runtime, int32_t tidx, int32_t nthreads);
+
     int32_t pre_handshake_init(Runtime *runtime, int32_t aicpu_thread_num, uint64_t regs_base);
-    void handshake_partition(Runtime *runtime, int32_t tidx, int32_t nthreads);
+    void handshake_partition(
+        Runtime *runtime, int32_t tidx, int32_t nthreads, HandshakeIdleCallback idle_step = nullptr,
+        void *idle_context = nullptr
+    );
     int32_t validate_discovery();
     int32_t initialize_pmu(Runtime *runtime);
     void publish_lifecycle_start() const;
     int32_t release_partition(Runtime *runtime, int32_t thread_idx, bool start_execution);
+    bool uses_lifecycle_broadcast() const { return lifecycle_notify_ != nullptr; }
     void signal_shutdown_partition(int32_t thread_idx);
     int32_t finish_shutdown_partition(int32_t thread_idx, Runtime *runtime);
     /**

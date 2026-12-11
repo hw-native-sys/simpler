@@ -607,7 +607,7 @@ inline int publish_calendar_state(
         if (dump.layout.total_size > SIZE_MAX - dump_offset) return PTO_RUNTIME_ERR_INTERNAL;
         allocation_size = dump_offset + dump.layout.total_size;
     }
-    // Host uploads ordinary argument copies. AICPU fills Graph copies before START.
+    // Host uploads ordinary argument copies. AICPU fills Graph copies before each Graph entry boundary.
     if (allocation_size > SIZE_MAX - (alignment - 1)) return PTO_RUNTIME_ERR_INTERNAL;
     const uint64_t copies_begin = (allocation_size + alignment - 1) & ~(alignment - 1);
     allocation_size = copies_begin;
@@ -883,8 +883,8 @@ inline int publish_calendar_state(
     );
     const bool has_idle_tail = calendar.range_worker_end[0] < cluster_count ||
                                calendar.range_worker_end[1] < static_cast<uint32_t>(worker_count);
-    if (has_idle_tail && (layout.profiling_level == 0 || layout.profiling_level == 2) && dump_offset == 0 &&
-        !api->pmu_enabled() && !calendar.has_task_timing &&
+    if (has_idle_tail && graph.invocations.empty() && (layout.profiling_level == 0 || layout.profiling_level == 2) &&
+        dump_offset == 0 && !api->pmu_enabled() && !calendar.has_task_timing &&
         std::none_of(range_inputs.begin(), range_inputs.end(), [](const auto &input) {
             return input.sample;
         })) {
