@@ -607,8 +607,15 @@ void SchedulerContext::dispatch_shape(
 
 template <typename StageFn, typename ResidualMixFn>
 void SchedulerContext::run_staging_order(
-    int32_t thread_idx, bool pmu_active, StageFn &&stage, ResidualMixFn &&residual_mix
+    ChipReadyQueue (&queues)[NUM_RESOURCE_SHAPES], int32_t thread_idx, bool pmu_active, StageFn &&stage,
+    ResidualMixFn &&residual_mix
 ) {
+    // An enqueue racing this snapshot is picked up on a subsequent dispatch pass.
+    if (std::none_of(queues, queues + NUM_RESOURCE_SHAPES, [](ChipReadyQueue &queue) {
+            return queue.size() != 0;
+        })) {
+        return;
+    }
     using Phase = CoreTracker::DispatchPhase;
     static constexpr ResourceShape order[2][2] = {
         {ResourceShape::AIC, ResourceShape::AIV},
@@ -644,7 +651,7 @@ void SchedulerContext::dispatch_ready_tasks(
     // fed from ready_sync_queues; an oversized cohort arms the stop-the-world drain
     // (stop_dispatch), which also short-circuits the regular tier below.
     run_staging_order(
-        thread_idx, pmu_active,
+        sched_->ready_sync_queues, thread_idx, pmu_active,
         [&](ResourceShape shape, CoreTracker::DispatchPhase phase) {
             dispatch_shape(
                 thread_idx, sched_->ready_sync_queues, shape, phase, tracker, stop_dispatch, made_progress, try_pushed,
@@ -660,7 +667,7 @@ void SchedulerContext::dispatch_ready_tasks(
 
     // Tier 1: regular ready work.
     run_staging_order(
-        thread_idx, pmu_active,
+        sched_->ready_queues, thread_idx, pmu_active,
         [&](ResourceShape shape, CoreTracker::DispatchPhase phase) {
             dispatch_shape(
                 thread_idx, sched_->ready_queues, shape, phase, tracker, stop_dispatch, made_progress, try_pushed,
@@ -972,7 +979,7 @@ int32_t SchedulerContext::try_early_dispatch(
     // enters drain, so the stage callback always reports "no stop".
     LaneMask observed = LaneMask::none();
     run_staging_order(
-        thread_idx, pmu_active,
+        sched_->early_dispatch_queues, thread_idx, pmu_active,
         [&](ResourceShape shape, CoreTracker::DispatchPhase phase) {
             total_staged += early_dispatch_shape(thread_idx, shape, phase, observed);
             return false;
@@ -1391,10 +1398,10 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
                 uint64_t graph_prepare_t0 =
                     chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES ? get_sys_cnt_aicpu() : 0;
 #endif
+                constexpr int32_t kGraphPrepareBatchTasks = 16;
                 int32_t tasks_materialized = 0;
                 GraphMaterializeResult result = sched_->prepare_graph_task(
-                    *prepare_slot, graph_image_view_for_reader(*runtime), GRAPH_MATERIALIZE_SLICE_TASKS,
-                    &tasks_materialized
+                    *prepare_slot, graph_image_view_for_reader(*runtime), kGraphPrepareBatchTasks, &tasks_materialized
                 );
                 if (result == GraphMaterializeResult::PENDING || result == GraphMaterializeResult::BUSY) {
                     if (!sched_->push_graph_prepare(prepare_slot, prepare_task_id, thread_idx)) {

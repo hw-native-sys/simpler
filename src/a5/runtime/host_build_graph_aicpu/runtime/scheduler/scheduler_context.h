@@ -392,7 +392,10 @@ private:
     // Shared MIX/idle/pending order. Pure stages filter physical lanes in their
     // leaf queries; residual_mix() refreshes the prefix for peer-idle hints.
     template <typename StageFn, typename ResidualMixFn>
-    void run_staging_order(int32_t thread_idx, bool pmu_active, StageFn &&stage, ResidualMixFn &&residual_mix);
+    void run_staging_order(
+        ChipReadyQueue (&queues)[NUM_RESOURCE_SHAPES], int32_t thread_idx, bool pmu_active, StageFn &&stage,
+        ResidualMixFn &&residual_mix
+    );
 
     // Returns true if any *other* scheduler thread currently has an idle core
     // matching `shape`. Used as a scheduling hint on the PENDING dispatch path
