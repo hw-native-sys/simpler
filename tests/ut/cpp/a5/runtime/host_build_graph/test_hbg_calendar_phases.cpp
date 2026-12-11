@@ -1034,10 +1034,10 @@ TEST(CalendarPhases, ImageAndEventScoringRejectMismatchedWaitTableDimensions) {
     ASSERT_TRUE(evaluate_calendar_events(phase.tasks, 1, *plan, {}, {}, &cycles));
 
     using range_calendar_detail::CalendarWaitPlan;
-    const auto expect_rejected = [&](const char *name, auto member) {
+    const auto expect_rejected = [&](const char *name, auto member, size_t size = 0) {
         SCOPED_TRACE(name);
         auto malformed = std::make_shared<CalendarPlan>(*plan);
-        (malformed->waits.*member).clear();
+        (malformed->waits.*member).resize(size);
         RangeCalendarImage rejected;
         EXPECT_FALSE(build_range_calendar({{&phase, malformed, false}}, {}, tasks.size(), 1, &rejected));
         EXPECT_FALSE(evaluate_calendar_events(phase.tasks, 1, *malformed, {}, {}, &cycles));
@@ -1047,6 +1047,14 @@ TEST(CalendarPhases, ImageAndEventScoringRejectMismatchedWaitTableDimensions) {
     expect_rejected("row_input_owners", &CalendarWaitPlan::row_input_owners);
     expect_rejected("task_fanins", &CalendarWaitPlan::task_fanins);
     expect_rejected("summarized_fanins", &CalendarWaitPlan::summarized_fanins);
+    expect_rejected("fused_fanin_credits", &CalendarWaitPlan::fused_fanin_credits, tasks.size() - 1);
+
+    for (const size_t size : {size_t{0}, tasks.size()}) {
+        SCOPED_TRACE(size);
+        plan->waits.fused_fanin_credits.assign(size, 0);
+        EXPECT_TRUE(build_range_calendar({{&phase, plan, false}}, {}, tasks.size(), 1, &image));
+        EXPECT_TRUE(evaluate_calendar_events(phase.tasks, 1, *plan, {}, {}, &cycles, true));
+    }
 }
 
 TEST(CalendarPhases, RejectsMismatchedWaitTablesBeforeExtendingImage) {

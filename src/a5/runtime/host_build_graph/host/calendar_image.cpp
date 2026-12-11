@@ -201,9 +201,9 @@ bool build_range_calendar(
                 return true;
             };
             const auto &role_bindings = tmpl.binding_indexes[task];
-            const bool inline_wait = waits.has_inline_wait(task);
+            const auto storage = tmpl.wait_storage[task];
             uint32_t wait_offset = 0;
-            if (tmpl.polls_task_fanins[task] && !inline_wait) {
+            if (storage == WaitStorage::Table) {
                 wait_offset = image.allocate<CalendarWait>(producers.size() + fanin);
                 if (wait_offset == 0 || !emit_waits(wait_offset)) return false;
             }
@@ -257,7 +257,7 @@ bool build_range_calendar(
                 if (index == UINT32_MAX) continue;
                 const auto offset = static_cast<uint32_t>(bindings + index * sizeof(CalendarDispatch));
                 uint32_t role_wait_offset = wait_offset;
-                if (tmpl.polls_task_fanins[task] && inline_wait) {
+                if (storage == WaitStorage::Inline) {
                     role_wait_offset = offset + offsetof(CalendarDispatch, inline_wait);
                     if (!emit_waits(role_wait_offset)) return false;
                 }

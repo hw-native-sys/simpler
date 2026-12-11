@@ -114,7 +114,7 @@ bool emit_template(
 
     result.binding_indexes.resize(phase.tasks.size());
     result.plain_workers.assign(workers, true);
-    result.polls_task_fanins.resize(phase.tasks.size());
+    result.wait_storage.assign(phase.tasks.size(), WaitStorage::None);
     for (size_t task = 0; task < phase.tasks.size(); ++task) {
         result.binding_indexes[task].fill(UINT32_MAX);
         const auto mask = phase.tasks[task].active_mask;
@@ -203,8 +203,10 @@ bool emit_template(
             if (wait_count != 0 && paced_rows[i]) flags |= CALENDAR_EXEC_PACED_WAIT;
             // A cluster follower can fall back to its producer's original DONE wait.
             if (wait_count != 0 || (flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0) {
-                result.polls_task_fanins[task] = true;
-                if (waits.has_inline_wait(task)) flags |= CALENDAR_EXEC_INLINE_WAIT;
+                auto &storage = result.wait_storage[task];
+                if (storage == WaitStorage::None)
+                    storage = waits.has_inline_wait(task) ? WaitStorage::Inline : WaitStorage::Table;
+                if (storage == WaitStorage::Inline) flags |= CALENDAR_EXEC_INLINE_WAIT;
             }
             if (i != begin && calendar_row_prefetchable(flags)) {
                 const auto previous_offset = offset - sizeof(CalendarExecutionRow);
@@ -239,7 +241,7 @@ bool emit_template(
     auto &observers = result.completion_observers;
     observers.assign(phase.tasks.size(), CompletionObserver::PhaseExit);
     for (size_t task = 0; task < phase.tasks.size(); ++task) {
-        if (!result.polls_task_fanins[task]) continue;
+        if (result.wait_storage[task] == WaitStorage::None) continue;
         for (int32_t predecessor : waits.task_fanins[task]) {
             if (predecessor < 0 || static_cast<size_t>(predecessor) >= observers.size()) return false;
             observers[predecessor] = CompletionObserver::DoneWait;
