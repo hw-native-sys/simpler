@@ -21,18 +21,19 @@ description: Benchmark DeepSeek V4.1 Flash decode on Ascend A5 and export HBG ca
 
 When a request covers both Lib operators and DSpark, present one row per case in a combined report. Include the topology, timing metric, rank aggregation, median, device-wall median when collected, and run status. Link the underlying samples. Compute A/B deltas only across matching timing metrics and aggregation.
 
-For the full-network reproduction, use L1 task timing and a complete dependency
-DAG to compute the finite-resource Ideal for the same selected rank and
-dispatch. Include Graph children and their internal and boundary edges, and
-model 32 AIC plus 64 AIV. Report the replay method, lower bounds, validation
-status and actual span. The [full decode reference](references/dspark-128k.md)
-also defines unprofiled fixed-rank and per-round-fastest reductions.
+For full-network Ideal, report **Graph** and **No Graph** at zero gap by
+default. Add the 1 µs dependency-gap estimates when requested. Honor requests
+for a single graph mode.
+Use a matched pair of builds with independent L1 captures and complete
+dependencies for both. Follow the [full decode reference](references/dspark-128k.md#timing-trace-and-ideal)
+for the No Graph fixture, rank matching and report columns.
 
 Keep `effective_us`, Device wall and AICore wall labeled separately.
 The optional calendar-candidate estimate uses `IDEAL_TRIAL` and
 `IDEAL_BEST` from a cold-PGO diagnostic run with the Simpler Host logger at
 DEBUG. Replay every legal candidate from the same training iteration and
-sample costs, taking the zero-gap and 1-us-gap minima independently.
+sample costs. Report the zero-gap minimum by default and find the 1-us-gap
+minimum independently when requested.
 The 1-us model charges a launch group with a predecessor after its inputs
 and cores are available. Record each winning candidate, iteration, process,
 rank and device-counter frequency. Verify the reported candidate counts.

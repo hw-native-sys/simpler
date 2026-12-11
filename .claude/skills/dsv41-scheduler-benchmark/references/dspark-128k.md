@@ -156,27 +156,65 @@ task-submit --device auto --device-num 8 --max-time 180 "${env_args[@]}" \
 "$PYTHON" "$SCRIPT" export-trace --output "$OUT" --trace-level 1
 ```
 
-Use the shortest complete L1 Worker span for the requested workload and
-compute Ideal from that same rank and dispatch. Preserve all ranks.
-For each actual compute task, verify the block count and active AIC/AIV
-slots, kernel name map, epoch and program identity. Include Graph children,
-internal dependencies, outer predecessors, child roots, leaf completions
-and outer successors. Use the current TaskId API for child identities.
-A shell-only dependency export is insufficient. The exporter rejects
-unmatched task/block coverage, leaving expansion or a new capture required.
+### Graph and No Graph Ideal
 
-The reproduction's Ideal is a feasible finite-resource scheduling estimate
-using 32 AIC and 64 AIV, measured task/block durations and the complete DAG.
-Account for multiple waves when block resource demand exceeds capacity.
-Validate the replay's dependency ordering and resource usage. Report the
-dependency and resource lower bounds as well as the feasible estimate.
-State the heuristic or solver and its limitations. L1 tasks containing
-communication retain their measured peer wait.
+Prepare a matched pair for each requested full-decode shape. Keep Lib, PyPTO,
+Simpler, the scheduler, build flags, frozen inputs, device IDs and rank mapping
+fixed. Use separate CPU-prepared bundles and device submissions for the two
+modes. Restore the same initial state before each profiling pass.
+
+- **Graph.** Use the selected Lib revision's native Graph scopes. Retain
+  children, internal dependencies, outer predecessors, child roots, leaf
+  completions and outer successors. If dep-gen only exports shells, fill in
+  the missing edges from the same runtime revision and use its TaskId API to
+  identify children.
+- **No Graph.** Use a verified Graph-disable option if the selected version
+  exposes one. Otherwise, in an isolated Lib fixture, remove the `pl.graph`
+  wrappers around the target and drafter orchestration while preserving their
+  bodies, control flow, kernel calls, tensor dataflow and explicit
+  synchronization. In V4.1 Flash, start with `decode_fwd.py` and
+  `dspark_drafter.py` and check the full entry for other active Graph scopes.
+  Save the fixture diff. Verify that the generated orchestration submits the
+  former children as ordinary tasks and that the replay has no Graph
+  invocations. Offline shell expansion retains the boundary edges for the
+  Graph estimate.
+
+Run the native validation in both modes and check that the business work and
+outputs agree for the frozen inputs. Capture dep-gen and L1 timing separately
+within each mode. Pair the passes with the runtime's dispatch identities and
+verify the rank, program and execution epoch of each capture. Check that the
+complete DAG and name map cover all timed tasks, block counts and active
+AIC/AIV slots. Keep incomplete graphs or failed validation out of the
+comparison and record the reason for any missing result.
+
+Use the fastest complete L1 Worker span in the reported performance mode
+(normally Graph) to select the comparison rank. Compute both sets of estimates
+from their own dependencies and timing on that same logical rank. Preserve all
+ranks. Label any separately reported fastest No Graph rank and its results.
+
+Use the same finite-resource scheduling model for both modes. Model 32 AIC
+and 64 AIV, measured task durations, and ordered waves for launches that
+exceed the pool. Solve at zero gap by default. For an optional 1 µs estimate,
+add a startup delay after all dependencies of each dependent compute task
+are ready. Charge the delay without occupying cores. Validate precedence and
+resource use. Record the solver or heuristic, dependency and resource lower
+bounds, and validation status. Measured task durations that include communication retain peer wait,
+so the two estimates can reflect different task costs as well as different
+dependency constraints.
+
+Report both modes and keep any primary performance percentage paired with
+the same mode's Ideal and AICore wall. Add `Graph Ideal +1 µs` and
+`No Graph Ideal +1 µs` only when requested.
+
+| Case / rank | Graph Ideal | No Graph Ideal | Graph Device wall (AICore wall) |
+| ----------- | ----------- | -------------- | ------------------------------- |
+| B8 / r0 | — | — | — |
 
 The separate `IDEAL_TRIAL` / `IDEAL_BEST` diagnostic evaluates the runtime's
 legal calendar candidates at a given Host training iteration. Preserve
 DEBUG logging, verify candidate counts, device-counter frequency, rank and
-calendar key, and report the zero-gap and 1-us-gap winners independently.
+calendar key, and report the zero-gap winner. Report the separately selected
+1-us-gap winner when requested.
 Label this estimate by method and capture. A percentage against an L0
 median from another capture is a cross-sample comparison. A local-rank
 replay provides a local-rank estimate; a joint whole-graph estimate also
