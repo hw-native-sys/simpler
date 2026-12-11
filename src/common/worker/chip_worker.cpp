@@ -377,6 +377,7 @@ void ChipWorker::init(
         launch_run_joined_fn_ = module->required<SimplerJoinedLaunchFn>("simpler_launch_run_joined");
         poll_run_fn_ = module->required<SimplerNativeRunFn>("simpler_poll_run");
         query_run_completion_fn_ = module->optional<SimplerNativeRunFn>("simpler_query_run_completion");
+        observes_shared_streams_fn_ = module->optional<SimplerNativeRunFn>("simpler_run_observes_shared_streams");
         peer_cancel_fn_ = module->optional<decltype(&simpler_bind_peer_cancel)>("simpler_bind_peer_cancel");
         wait_run_fn_ = module->required<SimplerNativeRunFn>("simpler_wait_run");
         wait_run_completion_fn_ = module->required<SimplerNativeRunFn>("simpler_wait_run_completion");
@@ -1051,6 +1052,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     launch_run_joined_fn_ = nullptr;
     poll_run_fn_ = nullptr;
     query_run_completion_fn_ = nullptr;
+    observes_shared_streams_fn_ = nullptr;
     peer_cancel_fn_ = nullptr;
     wait_run_fn_ = nullptr;
     wait_run_completion_fn_ = nullptr;
@@ -1927,7 +1929,8 @@ void ChipWorker::note_native_run_wait(uint64_t run_epoch, void *storage, int rc)
     if (physical == SIMPLER_NATIVE_RUN_POLL_COMPLETE) note_native_run_completion(run_epoch, 0, false);
 }
 
-ChipWorker::NativeLaunch ChipWorker::launch_native_run(const ChipWorkerNativeRun &run, void *caller_stream) {
+ChipWorker::NativeLaunch
+ChipWorker::launch_native_run(const ChipWorkerNativeRun &run, void *caller_stream, bool *observes_shared_streams) {
     validate_execution_process();
     require_ccu_run_admission();
     void *storage = nullptr;
@@ -1986,11 +1989,15 @@ ChipWorker::NativeLaunch ChipWorker::launch_native_run(const ChipWorkerNativeRun
         note_native_run_launched(run.run_epoch);
     }
     if (failure != nullptr) std::rethrow_exception(failure);
+    if (observes_shared_streams)
+        *observes_shared_streams =
+            observes_shared_streams_fn_ && observes_shared_streams_fn_(device_ctx_, storage) == 1;
     return NativeLaunch::Launched;
 }
 
 bool ChipWorker::launch_native_run_joined(
-    const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &predecessor, void *caller_stream
+    const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &predecessor, void *caller_stream,
+    bool *observes_shared_streams
 ) {
     validate_execution_process();
     require_ccu_run_admission();
@@ -2069,6 +2076,9 @@ bool ChipWorker::launch_native_run_joined(
         note_native_run_launched(run.run_epoch);
     }
     if (failure != nullptr) std::rethrow_exception(failure);
+    if (!declined && observes_shared_streams)
+        *observes_shared_streams =
+            observes_shared_streams_fn_ && observes_shared_streams_fn_(device_ctx_, storage) == 1;
     return !declined;
 }
 

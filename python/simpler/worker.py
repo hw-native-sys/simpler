@@ -4663,6 +4663,14 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_LAUNCHED)
                             staged.launched_published = True
                             continue
+                        if not staged.observation_requested and _mailbox_load_i32(
+                            staged.entry_addr + _OFF_ENTRY_OBSERVATION_REQUESTED
+                        ):
+                            if _read_run_entry_identity(staged.entry_buf) != staged.identity:
+                                shutdown_message = f"chip_process dev={device_id}: stale observation request identity"
+                                stop_progress = True
+                                break
+                            staged.observation_requested = True
                         if staged.observation_requested:
                             run_complete = bool(staged.chip_run._progress_observation())
                         else:

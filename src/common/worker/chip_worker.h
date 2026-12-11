@@ -240,7 +240,9 @@ public:
      * this run's failure.
      */
     enum class NativeLaunch : int { Launched, DiagnosticCreditFull };
-    NativeLaunch launch_native_run(const ChipWorkerNativeRun &run, void *caller_stream = nullptr);
+    NativeLaunch launch_native_run(
+        const ChipWorkerNativeRun &run, void *caller_stream = nullptr, bool *observes_shared_streams = nullptr
+    );
     void validate_caller_stream(void *caller_stream);
     void validate_execution_context() const;
     /**
@@ -258,7 +260,8 @@ public:
      * `launch_native_run` does.
      */
     bool launch_native_run_joined(
-        const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &predecessor, void *caller_stream = nullptr
+        const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &predecessor, void *caller_stream = nullptr,
+        bool *observes_shared_streams = nullptr
     );
     bool poll_native_run(const ChipWorkerNativeRun &run);
     void bind_peer_cancel(const ChipWorkerNativeRun &run, const int32_t *request);
@@ -858,6 +861,7 @@ private:
     SimplerJoinedLaunchFn launch_run_joined_fn_ = nullptr;
     SimplerNativeRunFn poll_run_fn_ = nullptr;
     SimplerNativeRunFn query_run_completion_fn_ = nullptr;
+    SimplerNativeRunFn observes_shared_streams_fn_ = nullptr;
     decltype(&simpler_bind_peer_cancel) peer_cancel_fn_ = nullptr;
     SimplerNativeRunFn wait_run_fn_ = nullptr;
     SimplerNativeRunFn wait_run_completion_fn_ = nullptr;

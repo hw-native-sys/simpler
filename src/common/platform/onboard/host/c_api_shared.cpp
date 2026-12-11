@@ -2909,6 +2909,12 @@ retire_completed_native_run(OnboardNativeRunContext *state, NativeRetirementMode
     return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
 }
 
+int simpler_run_observes_shared_streams(DeviceContextHandle ctx, RuntimeHandle runtime) {
+    auto *state = native_run_context(ctx, runtime, "simpler_run_observes_shared_streams");
+    return state && state->active_execution && state->active_execution->prepared &&
+           state->runner->observes_shared_program_streams(*state->active_execution->prepared);
+}
+
 int simpler_query_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) {
     try {
         OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_query_run_completion");
