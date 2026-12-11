@@ -124,6 +124,73 @@ TEST(GraphCalendarCache, InterruptedTrainingReleasesItsOwnKeyForRetry) {
     EXPECT_TRUE(cache->training.emplace(key, plan).second);
 }
 
+TEST(GraphCalendarCache, BoundsOuterSignaturesWithMonotonicIdsAndEvictsPlacements) {
+    CalendarCache cache;
+    cache.outer_signatures.set_max_entries(4);
+    std::vector<uint64_t> ids;
+    for (uint64_t i = 0; i < 4; ++i) {
+        const uint64_t id = cache.intern_outer_signature({i});
+        ids.push_back(id);
+        cache.ordinary_phase_placements.insert_or_assign(id, {static_cast<uint32_t>(i)});
+    }
+    EXPECT_EQ(ids, (std::vector<uint64_t>{0, 1, 2, 3}));
+    // Touch key {0} so key {1} becomes the least recently used entry.
+    EXPECT_EQ(cache.intern_outer_signature({0}), 0U);
+    const uint64_t fifth = cache.intern_outer_signature({4});
+    EXPECT_EQ(fifth, 4U);
+    EXPECT_EQ(cache.outer_signatures.size(), 4U);
+    EXPECT_EQ(cache.outer_signatures.count({0}), 1U);
+    EXPECT_EQ(cache.outer_signatures.count({1}), 0U);
+    EXPECT_EQ(cache.ordinary_phase_placements.count(1), 0U);
+    EXPECT_EQ(cache.ordinary_phase_placements.count(0), 1U);
+    // Re-interning an evicted signature allocates a fresh ID rather than reusing an older one.
+    const uint64_t reinterned = cache.intern_outer_signature({1});
+    EXPECT_EQ(reinterned, 5U);
+    EXPECT_EQ(cache.outer_signatures.size(), 4U);
+    for (uint64_t i = 6; i < 500; ++i) {
+        const uint64_t id = cache.intern_outer_signature({i});
+        EXPECT_EQ(id, i);
+    }
+    EXPECT_EQ(cache.outer_signatures.size(), 4U);
+    EXPECT_LE(cache.ordinary_phase_placements.size(), CalendarCache::DEFAULT_MAX_ORDINARY_PLACEMENTS);
+}
+
+TEST(GraphCalendarCache, PartitionedPlanCacheIsolatesGraphBucketsFromOuterChurn) {
+    CalendarCache cache;
+    const auto plan = std::make_shared<const CalendarPlan>();
+    const CalendarKey bucket_key = make_bucket_graph_calendar_key(7, 99, {4, 1});
+    const CalendarKey graph_args_key{static_cast<uint64_t>(CalendarKeyKind::GRAPH_ARGS), 1, 2};
+    ASSERT_TRUE(cache.plans.try_emplace(bucket_key, SampledCalendar{plan, {}}).second);
+    ASSERT_TRUE(cache.plans.try_emplace(graph_args_key, SampledCalendar{plan, {}}).second);
+
+    const CalendarKey pinned_outer{static_cast<uint64_t>(CalendarKeyKind::OUTER), 0};
+    ASSERT_TRUE(cache.plans.try_emplace(pinned_outer, SampledCalendar{plan, {}}).second);
+    for (uint64_t i = 1; i <= CalendarPlanCache::DEFAULT_MAX_OUTER * 4; ++i) {
+        ASSERT_NE(cache.plans.find_and_touch(pinned_outer), nullptr);
+        const CalendarKey outer_key{static_cast<uint64_t>(CalendarKeyKind::OUTER), i};
+        ASSERT_TRUE(cache.plans.try_emplace(outer_key, SampledCalendar{plan, {}}).second);
+    }
+    EXPECT_EQ(cache.plans.size(CalendarKeyKind::OUTER), CalendarPlanCache::DEFAULT_MAX_OUTER);
+    EXPECT_EQ(cache.plans.count(pinned_outer), 1U);
+    EXPECT_EQ(cache.plans.count(bucket_key), 1U);
+    EXPECT_EQ(cache.plans.count(graph_args_key), 1U);
+    EXPECT_EQ(cache.plans.size(CalendarKeyKind::GRAPH_BUCKET), 1U);
+    EXPECT_EQ(cache.plans.size(CalendarKeyKind::GRAPH_ARGS), 1U);
+}
+
+TEST(GraphCalendarCache, BoundsCohortSamplesAndCollectivePlacementsUnderChurn) {
+    CalendarCache cache;
+    for (uint64_t i = 0; i < 300; ++i) {
+        const CalendarKey key{static_cast<uint64_t>(CalendarKeyKind::OUTER), i};
+        cache.cohort_samples.get_or_emplace(key).add(1, 1, {{10, 0}});
+        cache.ordinary_phase_placements.insert_or_assign(i, {1});
+        cache.collective_phase_placements.insert_or_assign({i, 1}, {1});
+    }
+    EXPECT_EQ(cache.cohort_samples.size(), CalendarCache::DEFAULT_MAX_COHORT_SAMPLES);
+    EXPECT_EQ(cache.ordinary_phase_placements.size(), CalendarCache::DEFAULT_MAX_ORDINARY_PLACEMENTS);
+    EXPECT_EQ(cache.collective_phase_placements.size(), CalendarCache::DEFAULT_MAX_COLLECTIVE_PLACEMENTS);
+}
+
 TEST(CalendarSdma, SharesOneFreshGuardPerChannelGroupAcrossLanes) {
     using namespace pto2::resident;
     constexpr uint32_t cluster_count = 2;

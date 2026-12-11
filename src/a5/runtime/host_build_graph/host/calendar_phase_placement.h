@@ -305,10 +305,10 @@ inline void use_sampled_ordinary_placement(
     uint32_t clusters, std::vector<CalendarPhase> &phases, const CalendarPhaseGroup *group = nullptr
 ) {
     const std::unique_lock<std::mutex> lock(cache.mutex);
-    const auto cached = cache.ordinary_phase_placements.find(signature);
+    const auto *cached = cache.ordinary_phase_placements.find_and_touch(signature);
     const auto use_independent = [&] {
-        if (cached == cache.ordinary_phase_placements.end()) return false;
-        apply_ordinary_placement(outer, cached->second, phases);
+        if (cached == nullptr) return false;
+        apply_ordinary_placement(outer, *cached, phases);
         return true;
     };
     if (group == nullptr && use_independent()) return;
@@ -338,13 +338,13 @@ inline void use_sampled_ordinary_placement(
     bool ready = slots.size() >= 2;
     for (auto p : slots) {
         const auto &phase = phases[p];
-        const auto entry = cache.plans.find(make_ordinary_phase_key(signature, phase));
-        if (entry == cache.plans.end() || entry->second.costs.empty()) {
+        const auto *entry = cache.plans.find_and_touch(make_ordinary_phase_key(signature, phase));
+        if (entry == nullptr || entry->costs.empty()) {
             ready = false;
             break;
         }
-        samples[p] = &entry->second;
-        const auto &costs = entry->second.costs;
+        samples[p] = entry;
+        const auto &costs = entry->costs;
         size_t offset = 0;
         for (uint32_t id : phase.task_ids) {
             const size_t count = static_cast<size_t>(outer[id].block_num) * outer[id].subtask_count;
@@ -359,10 +359,9 @@ inline void use_sampled_ordinary_placement(
         if (!ready) break;
     }
     if (group != nullptr) {
-        const auto collective = cache.collective_phase_placements.find({signature, group->group_id});
-        const bool selected = collective != cache.collective_phase_placements.end();
-        const uint64_t membership =
-            selected ? membership_fingerprint(collective->second.empty() ? initial : collective->second) : 0;
+        const auto *collective = cache.collective_phase_placements.find_and_touch({signature, group->group_id});
+        const bool selected = collective != nullptr;
+        const uint64_t membership = selected ? membership_fingerprint(collective->empty() ? initial : *collective) : 0;
         const auto status = exchange_phase_status(
             *group, phase_group_shape(outer, initial, dependency_phases, slots), outer.size(), slots.size(), ready,
             selected, membership
@@ -371,7 +370,7 @@ inline void use_sampled_ordinary_placement(
             group = nullptr;
             if (use_independent()) return;
         } else if (status.selected) {
-            apply_ordinary_placement(outer, collective->second, phases);
+            apply_ordinary_placement(outer, *collective, phases);
             return;
         } else if (!status.ready) {
             return;  // All ranks keep their original phases until every rank has measurements.
@@ -435,14 +434,13 @@ inline void use_sampled_ordinary_placement(
             *group, outer, initial, initial_dependencies, slots, before_refinement, positions, rescore
         );
         if (positions == initial) positions.clear();
-        const auto entry =
-            cache.collective_phase_placements.insert_or_assign({signature, group->group_id}, std::move(positions))
-                .first;
-        apply_ordinary_placement(outer, entry->second, phases);
+        const auto &entry =
+            cache.collective_phase_placements.insert_or_assign({signature, group->group_id}, std::move(positions));
+        apply_ordinary_placement(outer, entry, phases);
     } else {
         if (greedy.moves == 0 && paired.moves == 0 && refinement.moves == 0) positions.clear();
-        const auto entry = cache.ordinary_phase_placements.insert_or_assign(signature, std::move(positions)).first;
-        apply_ordinary_placement(outer, entry->second, phases);
+        const auto &entry = cache.ordinary_phase_placements.insert_or_assign(signature, std::move(positions));
+        apply_ordinary_placement(outer, entry, phases);
     }
     LOG_TIMING(
         "A5 calendar: phase placement moved=%u rescores=%u estimated_cycles=%" PRIu64, greedy.moves, greedy.rescores,
