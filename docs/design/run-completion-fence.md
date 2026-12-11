@@ -107,6 +107,12 @@ same admission loop. Idle or entry-pressure delivery and close also finish retai
 results; physical progress never requires a whole-stream observation merely to
 admit a successor. One-resource-set and staged execution use the same child loop.
 
+When a Program runs on the runner's shared bootstrap streams and someone is
+waiting for its result, the lane finishes its stream-wide observation before
+launching the next call onto the idle lane. A successor may still prepare.
+Independent streams, caller-owned submissions and already launched successors
+keep their normal progress order.
+
 A still-unobserved call that the lane already rejects does not publish Program
 HOST outputs during finalization. The internal finalization operation receives
 that delivery decision before copyback, while retaining the call's actual native
