@@ -233,6 +233,11 @@ public:
     bool run_cancel_cleanup_failed(RunId run_id) const;
     // Non-allocating query after endpoint publication, outside admission locks.
     bool run_observation_requested(RunId run_id) const noexcept;
+    bool run_submission_closed(RunId run_id) const noexcept;
+    bool run_launch_barrier_allowed(RunId run_id) const noexcept;
+    bool run_failed_or_cancelled(RunId run_id) const noexcept;
+    void set_run_launch_barrier_allowed(RunId run_id, bool allowed);
+    void disable_building_run_launch_barrier();
     bool run_failed(RunId run_id) const;
     bool can_dispatch_run(RunId run_id) const;
 

@@ -117,6 +117,7 @@ void Scheduler::start(const Config &cfg) {
     }
     dispatch_round_count_.store(0, std::memory_order_relaxed);
     reservation_stall_episode_.reset();
+    coordinated_wave_ = {};
     dispatch_mode_.store(DispatchMode::RUNNING, std::memory_order_relaxed);
     running_.store(true, std::memory_order_release);
     sched_thread_ = std::thread(&Scheduler::run, this);
@@ -345,6 +346,8 @@ void Scheduler::run() {
         // existing endpoint-owned work drains but no new slot enters a worker.
         if (dispatch_mode_.load(std::memory_order_acquire) == DispatchMode::RUNNING) {
             dispatch_ready(wake_advanced || drained != 0);
+        } else {
+            progress_coordinated_wave(std::nullopt, {});
         }
 
 #if SIMPLER_HOST_STRACE
@@ -506,23 +509,28 @@ void Scheduler::dispatch_ready(bool scan_preparable) {
     std::optional<RunId> run_snapshot;
     if (cfg_.active_run_cb) {
         RunId active_run = cfg_.active_run_cb();
-        if (active_run == INVALID_RUN_ID) return;
+        if (active_run == INVALID_RUN_ID) {
+            progress_coordinated_wave(std::nullopt, {});
+            return;
+        }
         run_snapshot = active_run;
-        cfg_.manager->activate_prepared_run(active_run);
+        promote_prepared_run(active_run);
     }
 
     // Group reservations and every queue pop in one pass belong to the same
     // whole-run FIFO head, even if a completion advances the head mid-pass.
+    NextLevelGroupDispatchResult last_group_result;
     bool group_arrived_between_phases = false;
     do {
-        const NextLevelGroupDispatchResult group_result = dispatch_next_level_group(run_snapshot);
-        update_reservation_stall(group_result);
+        last_group_result = dispatch_next_level_group(run_snapshot);
+        update_reservation_stall(last_group_result);
         if (cfg_.after_group_phase_cb) cfg_.after_group_phase_cb();
         group_arrived_between_phases = dispatch_next_level_singles(
-            group_result.reserved_worker_ids, run_snapshot, group_result.blocked_group_slot == INVALID_SLOT
+            last_group_result.reserved_worker_ids, run_snapshot, last_group_result.blocked_group_slot == INVALID_SLOT
         );
     } while (group_arrived_between_phases);
     dispatch_sub_ready(run_snapshot);
+    progress_coordinated_wave(run_snapshot, last_group_result.reserved_worker_ids);
 
     // Publish the active run before staging successors: native endpoint FIFOs
     // order dispatch ids, and an inactive successor cannot lead its predecessor.
@@ -567,6 +575,140 @@ void Scheduler::dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, 
     } else {
         worker->dispatch(dispatch);
     }
+}
+
+void Scheduler::dispatch_claimed_prepared_active(WorkerThread *worker, WorkerDispatch dispatch) {
+    dispatched_total_.fetch_add(1, std::memory_order_relaxed);
+    worker->dispatch_prepared_active(dispatch);
+}
+
+void Scheduler::promote_prepared_run(RunId active_run) {
+    if (active_run == INVALID_RUN_ID) return;
+    const bool multi_sync_pool = cfg_.manager->active_prepare_sync_worker_count() >= 2;
+    const bool run_barrier_allowed =
+        multi_sync_pool && (!cfg_.run_launch_barrier_allowed_cb || cfg_.run_launch_barrier_allowed_cb(active_run)) &&
+        (!coordinated_wave_.active || coordinated_wave_.run_id == active_run);
+    if (!run_barrier_allowed) {
+        cfg_.manager->activate_prepared_run(active_run);
+        return;
+    }
+
+    const bool submission_closed = !cfg_.run_submission_closed_cb || cfg_.run_submission_closed_cb(active_run);
+    const std::vector<int32_t> worker_ids = cfg_.manager->next_level_worker_ids();
+    size_t participant_count = 0;
+    for (int32_t worker_id : worker_ids) {
+        WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
+        if (worker == nullptr || !worker->caps().supports_active_prepare_sync) continue;
+        const bool staged = worker->staged_awaiting_activation(active_run);
+        const bool ready = !worker->has_staged_run(active_run) && cfg_.ready_next_level_queues != nullptr &&
+                           !cfg_.ready_next_level_queues->single_empty(worker_id, active_run);
+        if (staged || ready) ++participant_count;
+    }
+    const bool join_existing_wave = coordinated_wave_.active && coordinated_wave_.run_id == active_run;
+    const bool coordinate_promotion = !submission_closed || join_existing_wave || participant_count >= 2;
+
+    for (int32_t worker_id : worker_ids) {
+        WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
+        if (worker == nullptr) continue;
+        const bool coordinate_worker = coordinate_promotion && worker->caps().supports_active_prepare_sync;
+        if (!worker->activate_prepared(active_run, /*request_activation=*/!coordinate_worker)) continue;
+        if (coordinate_worker && worker->active_awaiting_activation(active_run)) {
+            add_to_coordinated_wave(active_run, worker_id, /*wait_for_submission_close=*/!submission_closed);
+        }
+    }
+}
+
+void Scheduler::add_to_coordinated_wave(RunId run_id, int32_t worker_id, bool wait_for_submission_close) {
+    if (!coordinated_wave_.active) {
+        coordinated_wave_.active = true;
+        coordinated_wave_.run_id = run_id;
+        coordinated_wave_.wait_for_submission_close = wait_for_submission_close;
+        coordinated_wave_.worker_ids.clear();
+    } else if (wait_for_submission_close) {
+        coordinated_wave_.wait_for_submission_close = true;
+    }
+    if (std::find(coordinated_wave_.worker_ids.begin(), coordinated_wave_.worker_ids.end(), worker_id) ==
+        coordinated_wave_.worker_ids.end()) {
+        coordinated_wave_.worker_ids.push_back(worker_id);
+    }
+}
+
+bool Scheduler::has_unpromoted_staged_peer(RunId run_id) const {
+    for (int32_t worker_id : cfg_.manager->next_level_worker_ids()) {
+        if (std::find(coordinated_wave_.worker_ids.begin(), coordinated_wave_.worker_ids.end(), worker_id) !=
+            coordinated_wave_.worker_ids.end()) {
+            continue;
+        }
+        WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
+        if (worker != nullptr && worker->caps().supports_active_prepare_sync &&
+            worker->staged_awaiting_activation(run_id)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Scheduler::has_pending_sync_single(RunId run_id, const std::unordered_set<int32_t> &reserved_worker_ids) const {
+    for (int32_t worker_id : cfg_.ready_next_level_queues->worker_ids()) {
+        if (reserved_worker_ids.find(worker_id) != reserved_worker_ids.end()) continue;
+        WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
+        if (worker == nullptr || !worker->caps().supports_active_prepare_sync || !worker->can_dispatch()) continue;
+        if (!cfg_.ready_next_level_queues->single_empty(worker_id, run_id)) return true;
+    }
+    return false;
+}
+
+void Scheduler::progress_coordinated_wave(
+    const std::optional<RunId> &run_snapshot, const std::unordered_set<int32_t> &reserved_worker_ids
+) {
+    if (!coordinated_wave_.active) return;
+
+    const RunId wave_run = coordinated_wave_.run_id;
+    const bool stopping = dispatch_mode_.load(std::memory_order_acquire) != DispatchMode::RUNNING;
+    const bool run_changed = run_snapshot.has_value() && *run_snapshot != wave_run;
+    const bool no_active_run = cfg_.active_run_cb && !run_snapshot.has_value();
+    const bool run_failed = (cfg_.run_failed_cb && cfg_.run_failed_cb(wave_run)) || run_changed || no_active_run;
+
+    bool any_missing = false;
+    bool all_staged = true;
+    for (int32_t worker_id : coordinated_wave_.worker_ids) {
+        WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
+        if (worker == nullptr || !worker->active_awaiting_activation(wave_run)) {
+            any_missing = true;
+            break;
+        }
+        if (!worker->active_is_staged(wave_run)) all_staged = false;
+    }
+
+    if (run_failed || any_missing || stopping) {
+        // Cancel unlaunched peers before waking their activation poll so a
+        // broken collective wave abandons without entering device execution.
+        if (run_failed || any_missing) cfg_.manager->request_peer_cancel(wave_run);
+        for (int32_t worker_id : coordinated_wave_.worker_ids) {
+            WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
+            if (worker != nullptr) (void)worker->activate_active_now(wave_run);
+        }
+        coordinated_wave_ = {};
+        return;
+    }
+
+    const bool barrier_allowed = !cfg_.run_launch_barrier_allowed_cb || cfg_.run_launch_barrier_allowed_cb(wave_run);
+    if (barrier_allowed && has_unpromoted_staged_peer(wave_run)) return;
+    if (coordinated_wave_.wait_for_submission_close && barrier_allowed) {
+        if (cfg_.run_submission_closed_cb && !cfg_.run_submission_closed_cb(wave_run)) return;
+        // A late single can be enqueued by the orchestrator right before
+        // submission closes and after this round's single scan; defer one round
+        // so that worker joins the wave before peers activate.
+        if (has_pending_sync_single(wave_run, reserved_worker_ids)) return;
+    }
+
+    if (!all_staged) return;
+
+    for (int32_t worker_id : coordinated_wave_.worker_ids) {
+        WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
+        if (worker != nullptr) (void)worker->activate_active_now(wave_run);
+    }
+    coordinated_wave_ = {};
 }
 
 void Scheduler::dispatch_preparable_next_level_singles() {
@@ -770,8 +912,20 @@ Scheduler::NextLevelGroupDispatchResult Scheduler::dispatch_next_level_group(con
             commit_group_vectors_locked(s, prepared);
             reset_group_state_locked(s, GroupMemberState::RUNNING);
         }
-        for (int32_t i = 0; i < group_size; ++i) {
-            dispatch_claimed(workers[static_cast<size_t>(i)], WorkerDispatch{slot, i}, /*prepared=*/false);
+        const bool can_coordinate_group = group_size >= 2 && s.run_id != INVALID_RUN_ID &&
+                                          (!coordinated_wave_.active || coordinated_wave_.run_id == s.run_id) &&
+                                          std::all_of(workers.begin(), workers.end(), [](const WorkerThread *worker) {
+                                              return worker->caps().supports_active_prepare_sync;
+                                          });
+        if (can_coordinate_group) {
+            for (int32_t i = 0; i < group_size; ++i) {
+                dispatch_claimed_prepared_active(workers[static_cast<size_t>(i)], WorkerDispatch{slot, i});
+                add_to_coordinated_wave(s.run_id, s.target_worker_id(i), /*wait_for_submission_close=*/false);
+            }
+        } else {
+            for (int32_t i = 0; i < group_size; ++i) {
+                dispatch_claimed(workers[static_cast<size_t>(i)], WorkerDispatch{slot, i}, /*prepared=*/false);
+            }
         }
     }
     return {};
@@ -815,6 +969,24 @@ bool Scheduler::dispatch_next_level_singles(
     const std::unordered_set<int32_t> &reserved_worker_ids, const std::optional<RunId> &run_snapshot,
     bool verify_group_barrier
 ) {
+    const bool multi_sync_pool = cfg_.manager->active_prepare_sync_worker_count() >= 2;
+    const bool run_barrier_allowed =
+        run_snapshot.has_value() && *run_snapshot != INVALID_RUN_ID && multi_sync_pool &&
+        (!cfg_.run_launch_barrier_allowed_cb || cfg_.run_launch_barrier_allowed_cb(*run_snapshot));
+    const bool submission_closed =
+        !run_snapshot.has_value() || !cfg_.run_submission_closed_cb || cfg_.run_submission_closed_cb(*run_snapshot);
+    size_t ready_sync_singles = 0;
+    if (run_barrier_allowed && submission_closed) {
+        for (int32_t wid : cfg_.ready_next_level_queues->worker_ids()) {
+            if (reserved_worker_ids.find(wid) != reserved_worker_ids.end()) continue;
+            WorkerThread *candidate = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, wid);
+            if (candidate == nullptr || !candidate->caps().supports_active_prepare_sync || !candidate->can_dispatch()) {
+                continue;
+            }
+            if (!cfg_.ready_next_level_queues->single_empty(wid, *run_snapshot)) ++ready_sync_singles;
+        }
+    }
+
     for (int32_t worker_id : cfg_.ready_next_level_queues->worker_ids()) {
         if (reserved_worker_ids.find(worker_id) != reserved_worker_ids.end()) continue;
 
@@ -850,7 +1022,16 @@ bool Scheduler::dispatch_next_level_singles(
             }
             if (cfg_.before_claim_cb) cfg_.before_claim_cb(slot);
             if (!claim_for_dispatch(s)) continue;
-            dispatch_claimed(worker, WorkerDispatch{slot, 0}, /*prepared=*/false);
+            const bool join_existing_wave = coordinated_wave_.active && coordinated_wave_.run_id == s.run_id;
+            const bool coordinate_single = run_barrier_allowed && worker->caps().supports_active_prepare_sync &&
+                                           (!coordinated_wave_.active || coordinated_wave_.run_id == s.run_id) &&
+                                           (!submission_closed || ready_sync_singles >= 2 || join_existing_wave);
+            if (coordinate_single) {
+                dispatch_claimed_prepared_active(worker, WorkerDispatch{slot, 0});
+                add_to_coordinated_wave(s.run_id, worker_id, /*wait_for_submission_close=*/!submission_closed);
+            } else {
+                dispatch_claimed(worker, WorkerDispatch{slot, 0}, /*prepared=*/false);
+            }
             break;
         }
     }

@@ -542,6 +542,7 @@ struct WorkerEndpointCaps {
     bool supports_control{true};
     uint32_t max_inflight_tasks{1};
     bool supports_frame_staging{false};
+    bool supports_active_prepare_sync{false};
     bool supports_host_staging{false};
     std::string transport{"local-mailbox"};
 };
@@ -578,7 +579,7 @@ public:
      */
     virtual size_t available_request_transport();
     virtual bool poll_progress(WorkerEndpointProgress &progress);
-    virtual bool activate_progress(RunId run_id);
+    virtual bool activate_progress(RunId run_id, uint64_t dispatch_id = 0);
     virtual void request_progress_stop() noexcept;
     virtual void request_observation(RunId) {}
     virtual void request_peer_cancel(RunId) {}
@@ -671,14 +672,15 @@ public:
     // checks that turn a child that dies before publishing TASK_DONE /
     // CONTROL_DONE into a reported failure instead of an endless spin-poll.
     LocalMailboxEndpoint(
-        int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1
+        int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
+        bool supports_active_prepare_sync = false
     );
 
     const WorkerEndpointCaps &caps() const override { return caps_; }
     void submit_progress(Ring *ring, const WorkerDispatch &dispatch) override;
     size_t available_request_transport() override;
     bool poll_progress(WorkerEndpointProgress &progress) override;
-    bool activate_progress(RunId run_id) override;
+    bool activate_progress(RunId run_id, uint64_t dispatch_id = 0) override;
     void request_progress_stop() noexcept override;
     void request_observation(RunId run_id) override;
     void request_peer_cancel(RunId run_id) override;
@@ -898,13 +900,20 @@ public:
 
     // Submit a dispatch to the endpoint. Non-blocking.
     void dispatch(WorkerDispatch d);
+    // Publish a prepare-only dispatch on the active lane so the child prepares
+    // the frame immediately and holds launch until `activate_active_now`.
+    void dispatch_prepared_active(WorkerDispatch d);
     void dispatch_prepared(WorkerDispatch d);
     // Complete a slot the scheduler already claimed when publication fails.
     // No endpoint capacity was consumed, but the run-level acceptance waiter
     // still needs its conservative terminal fallback.
     void complete_unpublished(WorkerDispatch d, const std::string &error_message);
+    bool active_awaiting_activation(RunId run_id) const;
+    bool active_is_staged(RunId run_id) const;
+    bool activate_active_now(RunId run_id);
     bool has_staged_run(RunId run_id) const;
-    bool activate_prepared(RunId run_id);
+    bool staged_awaiting_activation(RunId run_id) const;
+    bool activate_prepared(RunId run_id, bool request_activation = true);
 
     /**
      * Authorize the staged run to launch its device work now, without moving it
@@ -1050,6 +1059,8 @@ private:
 
     struct LaneState {
         bool occupied{false};
+        bool prepare_only{false};
+        bool staged{false};
         bool activation_requested{false};
         // The endpoint owns the sticky intent, including publication delayed
         // until staging. Promotion preserves this fact with the dispatch.
@@ -1093,7 +1104,11 @@ private:
     std::vector<LaneState> lanes_;
     // Scratch for `progress`'s activation pass, sized beside `lanes_` so that
     // path allocates nothing. The progress thread is its only reader and writer.
-    std::vector<RunId> activation_scratch_;
+    struct PendingActivation {
+        RunId run_id{INVALID_RUN_ID};
+        uint64_t dispatch_id{0};
+    };
+    std::vector<PendingActivation> activation_scratch_;
     std::unordered_set<uint64_t> accepted_dispatch_ids_;
     std::unordered_map<uint64_t, std::string> accept_errors_;
 
@@ -1113,6 +1128,13 @@ private:
     size_t staged_lane_of_locked(RunId run_id) const {
         for (size_t index = kFirstStagedLane; index < kFirstStagedLane + staged_lane_count(); ++index) {
             if (lanes_[index].occupied && lanes_[index].run_id == run_id) return index;
+        }
+        return lanes_.size();
+    }
+    /** Any lane holding `dispatch_id`, or `lanes_.size()` when none does. */
+    size_t lane_for_dispatch_locked(uint64_t dispatch_id) const {
+        for (size_t index = 0; index < kFirstStagedLane + staged_lane_count(); ++index) {
+            if (lanes_[index].occupied && lanes_[index].dispatch_id == dispatch_id) return index;
         }
         return lanes_.size();
     }
@@ -1155,9 +1177,13 @@ public:
     // forked child.
     // `child_pid` is the forked child servicing `mailbox`; pass -1 when the
     // caller owns no waitable child.
-    void add_next_level(void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1);
+    void add_next_level(
+        void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
+        bool supports_active_prepare_sync = false
+    );
     void add_next_level_at(
-        int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1
+        int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
+        bool supports_active_prepare_sync = false
     );
     void add_next_level_endpoint(std::unique_ptr<WorkerEndpoint> endpoint);
     void add_sub_endpoint(std::unique_ptr<WorkerEndpoint> endpoint);
@@ -1187,6 +1213,7 @@ public:
 
     WorkerThread *get_worker_by_id(WorkerType type, int32_t worker_id) const;
     std::vector<int32_t> next_level_worker_ids() const;
+    size_t active_prepare_sync_worker_count() const;
 
     // SUB has no worker-selection API. Pick any idle SUB worker not already
     // selected for the same group dispatch.
@@ -1281,6 +1308,7 @@ private:
         size_t mailbox_bytes{0};
         int child_pid{-1};
         uint32_t granted_sets{1};
+        bool supports_active_prepare_sync{false};
     };
     struct LocalSubEntry {
         void *mailbox{nullptr};

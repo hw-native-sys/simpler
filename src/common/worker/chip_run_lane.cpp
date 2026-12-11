@@ -1490,6 +1490,37 @@ void ChipRun::expire_credit_deadline_for_test() {
     run_->credit_deadline = Clock::now() - std::chrono::milliseconds(1);
 }
 
+bool ChipRun::prepare() {
+    if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
+    lane_->validate_process();
+    std::lock_guard<std::mutex> lk(lane_->mu);
+    if (run_->owner == ChipRunOwner::Caller)
+        throw std::logic_error("the caller owns submission and finalization of this run");
+    if (run_->phase == ChipRunState::Phase::TERMINAL) return false;
+    if (run_->phase != ChipRunState::Phase::QUEUED || run_->activated || lane_->admission_stopped) return true;
+    lane_->require_reclamation_allowed();
+    lane_->worker->validate_execution_context();
+    if (lane_->poison != nullptr) {
+        run_->error = lane_->poison;
+        run_->poison_error = lane_->poison;
+        lane_->retire_unlaunched(run_);
+        return false;
+    }
+    if (lane_->execution_at(0) != run_) return true;
+    if (lane_->cancel_before_launch(run_)) return false;
+    try {
+        lane_->prepare(run_);
+    } catch (const ChipWorker::PreparedRunResourceWait &) {
+        run_->resource_wait = true;
+        return true;
+    } catch (...) {
+        lane_->fail_prepare(run_);
+        return false;
+    }
+    run_->resource_wait = false;
+    return true;
+}
+
 void ChipRun::activate() {
     if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();

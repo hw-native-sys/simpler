@@ -432,6 +432,7 @@ void Orchestrator::fail_run_submission(RunId run_id, std::exception_ptr error) {
     // remains part of the failed run's terminal fence.
     cancel_unstarted_run(run, message);
     run->completion_cv.notify_all();
+    if (ready_notify_cb_) ready_notify_cb_();
     finish_run_if_ready(run);
 }
 
@@ -569,6 +570,59 @@ bool Orchestrator::run_cancel_cleanup_failed(RunId run_id) const {
 bool Orchestrator::run_observation_requested(RunId run_id) const noexcept {
     const auto run = find_run(run_id);
     return run != nullptr && run->observation_requested.load(std::memory_order_acquire);
+}
+
+bool Orchestrator::run_submission_closed(RunId run_id) const noexcept {
+    try {
+        const auto run = find_run(run_id);
+        if (run == nullptr) return true;
+        std::lock_guard<std::mutex> lk(run->completion_mu);
+        return run->submission_closed;
+    } catch (...) {
+        return true;
+    }
+}
+
+bool Orchestrator::run_launch_barrier_allowed(RunId run_id) const noexcept {
+    try {
+        const auto run = find_run(run_id);
+        return run != nullptr && run->launch_barrier_allowed.load(std::memory_order_acquire);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool Orchestrator::run_failed_or_cancelled(RunId run_id) const noexcept {
+    try {
+        const auto run = find_run(run_id);
+        if (run == nullptr) return true;
+        std::lock_guard<std::mutex> lk(run->completion_mu);
+        return run->submission_failed || static_cast<bool>(run->first_error) ||
+               run->parent_cancel_requested.load(std::memory_order_acquire);
+    } catch (...) {
+        return true;
+    }
+}
+
+void Orchestrator::set_run_launch_barrier_allowed(RunId run_id, bool allowed) {
+    const auto run = find_run(run_id);
+    if (run == nullptr) return;
+    run->launch_barrier_allowed.store(allowed, std::memory_order_release);
+    if (!allowed && ready_notify_cb_) ready_notify_cb_();
+}
+
+void Orchestrator::disable_building_run_launch_barrier() {
+    std::shared_ptr<RunState> run;
+    {
+        std::lock_guard<std::mutex> lk(runs_mu_);
+        if (building_run_id_ != INVALID_RUN_ID) {
+            auto it = runs_.find(building_run_id_);
+            if (it != runs_.end()) run = it->second;
+        }
+    }
+    if (run == nullptr) return;
+    run->launch_barrier_allowed.store(false, std::memory_order_release);
+    if (ready_notify_cb_) ready_notify_cb_();
 }
 
 bool Orchestrator::run_failed(RunId run_id) const {
@@ -1124,7 +1178,10 @@ uint64_t Orchestrator::alloc(const std::vector<uint32_t> &shape, DataType dtype,
     // ring as any tasks submitted inside that scope — an alloc inside a
     // nested `with orch.scope():` uses the nested ring and reclaims
     // independently of the outer ring (Strict-1).
-    AllocResult ar = allocator_->alloc(aligned, scope_->current_depth());
+    AllocResult ar = allocator_->alloc(aligned, scope_->current_depth(), [this, &run] {
+        run->launch_barrier_allowed.store(false, std::memory_order_release);
+        if (ready_notify_cb_) ready_notify_cb_();
+    });
     if (ar.slot == INVALID_SLOT) {
         throw std::runtime_error("Orchestrator::alloc: allocator shutdown");
     }

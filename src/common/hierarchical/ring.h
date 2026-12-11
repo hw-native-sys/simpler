@@ -57,6 +57,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -118,8 +119,10 @@ public:
     // Blocks on the selected ring's cv; throws `std::runtime_error` on
     // timeout. Returns the sentinel `{INVALID_SLOT, nullptr, 0, 0}` on
     // `shutdown()`. `bytes` is rounded up to `HEAP_ALIGN`. Passing `0`
-    // skips the heap bump entirely (slot-only allocation).
-    AllocResult alloc(uint64_t bytes = 0, int32_t scope_depth = 0);
+    // skips the heap bump entirely (slot-only allocation). When provided,
+    // `on_wait` is invoked once outside the ring lock before blocking on a full
+    // ring so a caller can release deferred work that will free heap space.
+    AllocResult alloc(uint64_t bytes = 0, int32_t scope_depth = 0, const std::function<void()> &on_wait = {});
 
     uint8_t *resolve_local_heap(const BufferDescriptor &descriptor) const;
     BufferDescriptor shared_descriptor(uint64_t address, uint64_t nbytes, const CanonicalIdentity &identity) const;

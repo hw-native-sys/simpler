@@ -2505,6 +2505,14 @@ def _publish_native_promotion(entry_addr: int, entry_buf: memoryview, identity: 
     return True
 
 
+def _prepare_staged_chip_run(chip_run: Any) -> bool:
+    """Run native prepare for an unactivated staged chip run; return True if retired before staging."""
+    prepare = getattr(chip_run, "prepare", None)
+    if prepare is None:
+        return False
+    return not bool(prepare())
+
+
 class _RequestHeaderInvalid(Exception):
     """A request frame header no publication into this endpoint could have written.
 
@@ -4380,6 +4388,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 if import_registry.host_mappings is not None:
                     import_registry.host_mappings.release(staged.identity)
                 raise
+            if not staged.activated and _prepare_staged_chip_run(staged.chip_run):
+                discard_unlaunched_ccu(staged)
+                return
             if staged.config.enable_core_swimlane and chip_platform == "a5" and chip_runtime in _A5_L0_RUNTIMES:
                 _mailbox_store_i32(mailbox_addr + _OFF_A5_L0_USED, 1)
             raw_disposition = staged.chip_run.preparation_disposition
@@ -11296,7 +11307,13 @@ class Worker:
         if device_ids:
             _require_matching_pids(self._chip_shms, self._chip_pids, "chip")
             for shm, pid, granted_sets in zip(self._chip_shms, self._chip_pids, self._chip_run_resource_set_counts):
-                dw.add_next_level_worker(_native_mailbox_addr(dw, shm), _mailbox_extent(shm), pid, granted_sets)
+                dw.add_next_level_worker(
+                    _native_mailbox_addr(dw, shm),
+                    _mailbox_extent(shm),
+                    pid,
+                    granted_sets,
+                    supports_active_prepare_sync=True,
+                )
 
         # Register Worker children as NEXT_LEVEL (L4+)
         if self._next_level_shms and not hasattr(dw, "add_next_level_worker_at"):
@@ -17404,6 +17421,10 @@ class Worker:
         mappings = self._l3_host_mappings() if has_map or supported else self._host_group_mappings
         return host_args, mappings
 
+    def _configure_l3_run_launch_barrier(self, run_id: int) -> None:
+        if self._orch is not None and self._region_instance_registry._instances:
+            self._orch._set_run_launch_barrier_allowed(run_id, False)
+
     def _submit_l3_locked(self, callable, args, cfg: CallConfig) -> RunHandle:
         host_args, mappings = self._prepare_l3_host_args(args)
         assert self._orch is not None
@@ -17411,6 +17432,7 @@ class Worker:
         if getattr(cfg, "output_prefix", ""):
             _bind_host_log_session_directory()
         run_id = self._orch._begin_run()
+        self._configure_l3_run_launch_barrier(run_id)
         resources = _RunResources()
         handle = RunHandle(self, run_id, (callable, args, cfg), resources)
         with self._hierarchical_start_cv:

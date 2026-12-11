@@ -623,7 +623,7 @@ public:
         return true;
     }
 
-    bool activate_progress(RunId) override { return true; }
+    bool activate_progress(RunId, uint64_t = 0) override { return true; }
 
     void control_prepare(const uint8_t *) override {
         if (prepare_count_ != nullptr) prepare_count_->fetch_add(1, std::memory_order_relaxed);
@@ -638,10 +638,13 @@ private:
 
 class DeterministicProgressEndpoint final : public WorkerEndpoint {
 public:
-    explicit DeterministicProgressEndpoint(int32_t worker_id = 0, uint32_t max_inflight_tasks = 2) {
+    explicit DeterministicProgressEndpoint(
+        int32_t worker_id = 0, uint32_t max_inflight_tasks = 2, bool supports_active_prepare_sync = false
+    ) {
         caps_.worker_id = worker_id;
         caps_.max_inflight_tasks = max_inflight_tasks;
-        caps_.supports_frame_staging = true;
+        caps_.supports_frame_staging = max_inflight_tasks > 1;
+        caps_.supports_active_prepare_sync = supports_active_prepare_sync;
     }
 
     const WorkerEndpointCaps &caps() const override {
@@ -695,7 +698,7 @@ public:
         return true;
     }
 
-    bool activate_progress(RunId run_id) override {
+    bool activate_progress(RunId run_id, uint64_t target_dispatch_id = 0) override {
         ProgressCall call(*this);
         std::lock_guard<std::mutex> lk(mu_);
         ++activation_attempts_[run_id];
@@ -705,7 +708,7 @@ public:
             activation_while_older_run_outstanding_.insert(run_id);
         }
         for (const auto &[dispatch_id, outstanding] : outstanding_) {
-            (void)dispatch_id;
+            if (target_dispatch_id != 0 && dispatch_id != target_dispatch_id) continue;
             if (outstanding.dispatch.prepare_only && outstanding.run_id == run_id) {
                 if (declined_activation_attempts_ != 0) {
                     --declined_activation_attempts_;
@@ -725,6 +728,29 @@ public:
         stop_requested_ = true;
         ++stop_request_count_;
         if (stop_request_count_ >= stop_terminalization_request_) terminalize_outstanding_locked();
+        cv_.notify_all();
+    }
+
+    void request_peer_cancel(RunId run_id) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        peer_cancel_runs_.insert(run_id);
+        cv_.notify_all();
+    }
+
+    bool peer_cancel_requested(RunId run_id) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return peer_cancel_runs_.count(run_id) != 0;
+    }
+
+    void emit_failed(const WorkerDispatch &dispatch, const std::string &message) {
+        std::lock_guard<std::mutex> lk(mu_);
+        WorkerEndpointProgress progress;
+        progress.kind = WorkerProgressKind::COMPLETED;
+        progress.dispatch = dispatch;
+        progress.completion = WorkerCompletion{
+            dispatch.task_slot, dispatch.group_index, EndpointOutcome::TASK_FAILURE, message, caps_.worker_id
+        };
+        events_.push_back(std::move(progress));
         cv_.notify_all();
     }
 
@@ -935,6 +961,7 @@ private:
     std::unordered_map<uint64_t, Outstanding> outstanding_;
     std::deque<WorkerEndpointProgress> events_;
     std::set<RunId> activated_runs_;
+    std::set<RunId> peer_cancel_runs_;
     std::map<RunId, size_t> activation_attempts_;
     std::set<RunId> activation_while_older_run_outstanding_;
     size_t declined_activation_attempts_{0};
@@ -1714,9 +1741,9 @@ TEST(WorkerManagerTest, AcceptedMailboxActivationPublishesAfterTheFrameArrivesWi
     class CountingMailboxEndpoint final : public LocalMailboxEndpoint {
     public:
         using LocalMailboxEndpoint::LocalMailboxEndpoint;
-        bool activate_progress(RunId run_id) override {
+        bool activate_progress(RunId run_id, uint64_t dispatch_id = 0) override {
             ++attempts;
-            return LocalMailboxEndpoint::activate_progress(run_id);
+            return LocalMailboxEndpoint::activate_progress(run_id, dispatch_id);
         }
         size_t attempts{0};
     };
@@ -2117,8 +2144,10 @@ TEST(WorkerManagerTest, TwoFrameLeaseSlotsDoNotDefineFifoOrAcceptance) {
     ASSERT_NE(active_slot, INVALID_SLOT);
     ASSERT_NE(staged_slot, INVALID_SLOT);
 
-    LocalMailboxEndpoint endpoint(/*worker_id=*/0, mailbox.data(), mailbox.size(), /*child_pid=*/-1,
-                                  /*granted_sets=*/2);
+    LocalMailboxEndpoint endpoint(
+        /*worker_id=*/0, mailbox.data(), mailbox.size(), /*child_pid=*/-1,
+        /*granted_sets=*/2
+    );
     WorkerDispatch active{active_slot, 0, /*dispatch_id=*/41, /*prepare_only=*/false};
     WorkerDispatch staged{staged_slot, 0, /*dispatch_id=*/42, /*prepare_only=*/true};
     endpoint.submit_progress(&allocator, active);
@@ -2182,8 +2211,10 @@ TEST(WorkerManagerTest, CapacityOneMailboxUsesTheProgressTaskFrame) {
     state->is_group_ = true;
     state->task_args_list.resize(3);
 
-    LocalMailboxEndpoint endpoint(/*worker_id=*/0, mailbox.data(), mailbox.size(), /*child_pid=*/-1,
-                                  /*granted_sets=*/1);
+    LocalMailboxEndpoint endpoint(
+        /*worker_id=*/0, mailbox.data(), mailbox.size(), /*child_pid=*/-1,
+        /*granted_sets=*/1
+    );
     EXPECT_FALSE(endpoint.caps().supports_frame_staging);
 
     WorkerDispatch dispatch{task_slot, 1, /*dispatch_id=*/41, /*prepare_only=*/false};
@@ -2325,8 +2356,10 @@ TEST(WorkerManagerTest, TransportSaturationResumesOnTheAcknowledgedFrame) {
 
     // Granted three sets against two request frames: the widths differ on purpose, which is the
     // state row 28 is about.
-    LocalMailboxEndpoint endpoint(/*worker_id=*/0, mailbox.data(), mailbox.size(), /*child_pid=*/-1,
-                                  /*granted_sets=*/3);
+    LocalMailboxEndpoint endpoint(
+        /*worker_id=*/0, mailbox.data(), mailbox.size(), /*child_pid=*/-1,
+        /*granted_sets=*/3
+    );
     ASSERT_EQ(endpoint.available_request_transport(), MAILBOX_REQUEST_FRAMES);
 
     endpoint.submit_progress(&allocator, WorkerDispatch{slots[0], 0, /*dispatch_id=*/81, /*prepare_only=*/false});
@@ -2643,8 +2676,10 @@ TEST(WorkerManagerTest, StaleFrameIdentityWithholdsCompletionUntilChildQuiesces)
     ASSERT_NE(slot0, INVALID_SLOT);
     ASSERT_NE(slot1, INVALID_SLOT);
 
-    LocalMailboxEndpoint endpoint(/*worker_id=*/0, mailbox.data(), mailbox.size(), /*child_pid=*/-1,
-                                  /*granted_sets=*/2);
+    LocalMailboxEndpoint endpoint(
+        /*worker_id=*/0, mailbox.data(), mailbox.size(), /*child_pid=*/-1,
+        /*granted_sets=*/2
+    );
     endpoint.submit_progress(&allocator, WorkerDispatch{slot0, 0, /*dispatch_id=*/51, /*prepare_only=*/false});
     endpoint.submit_progress(&allocator, WorkerDispatch{slot1, 0, /*dispatch_id=*/52, /*prepare_only=*/true});
 
@@ -5911,4 +5946,518 @@ TEST_F(GroupSchedulerFixture, GroupDependencyChain) {
     if (worker_b.is_running.load()) worker_b.complete();
     wait_consumed(b.task_slot);
     (void)a;  // suppress unused
+}
+
+// ---------------------------------------------------------------------------
+// Coordinated active-lane multi-chip launch tests (zero sleeps; explicit gates)
+// ---------------------------------------------------------------------------
+
+class CoordinatedLaunchFixture : public ::testing::Test {
+protected:
+    TensorMap tensormap;
+    Ring allocator;
+    Scope scope;
+    ReadyQueue ready_sub_queue;
+    NextLevelReadyQueues ready_next_level_queues;
+    WorkerManager manager;
+    Orchestrator orch;
+    Scheduler scheduler;
+    CallConfig cfg;
+
+    DeterministicProgressEndpoint *ep0{nullptr};
+    DeterministicProgressEndpoint *ep1{nullptr};
+    bool started{false};
+
+    void
+    start_workers(bool sync0 = true, bool sync1 = true, uint32_t max_inflight = 1, uint64_t heap_bytes = 256 * 1024) {
+        allocator.init(heap_bytes, /*timeout_ms=*/5000);
+        auto e0 = std::make_unique<DeterministicProgressEndpoint>(0, max_inflight, sync0);
+        auto e1 = std::make_unique<DeterministicProgressEndpoint>(1, max_inflight, sync1);
+        ep0 = e0.get();
+        ep1 = e1.get();
+        manager.add_next_level_endpoint(std::move(e0));
+        manager.add_next_level_endpoint(std::move(e1));
+        manager.start(
+            &allocator,
+            [this](WorkerCompletion completion) {
+                orch.mark_task_ended(completion.task_slot, completion.group_index);
+                scheduler.worker_done(std::move(completion));
+            },
+            [this](WorkerDispatch dispatch) {
+                orch.mark_task_accepted(dispatch.task_slot);
+            },
+            [this](WorkerDispatch dispatch) {
+                TaskSlotState *slot = allocator.slot_state(dispatch.task_slot);
+                if (slot != nullptr) orch.notify_run_staged(slot->run_id);
+            },
+            [this](WorkerCompletion ended) {
+                orch.mark_task_ended(ended.task_slot, ended.group_index);
+            }
+        );
+        ready_next_level_queues.reset(manager.next_level_worker_ids());
+        orch.init(&tensormap, &allocator, &scope, &ready_sub_queue, &ready_next_level_queues, &manager, [this] {
+            scheduler.notify_ready();
+        });
+        orch.configure_pipeline_depth(max_inflight);
+
+        Scheduler::Config scfg;
+        scfg.ring = &allocator;
+        scfg.ready_sub_queue = &ready_sub_queue;
+        scfg.ready_next_level_queues = &ready_next_level_queues;
+        scfg.manager = &manager;
+        scfg.enqueue_ready_cb = [this](TaskSlot slot) {
+            orch.enqueue_ready(slot);
+        };
+        scfg.active_run_cb = [this] {
+            return orch.dispatchable_run_id();
+        };
+        scfg.preparable_runs_cb = [this] {
+            return orch.preparable_run_ids();
+        };
+        scfg.can_stage_run_on_worker_cb = [this](RunId run_id, int32_t worker_id) {
+            return orch.can_stage_run_on_worker(run_id, worker_id);
+        };
+        scfg.run_submission_closed_cb = [this](RunId run_id) {
+            return orch.run_submission_closed(run_id);
+        };
+        scfg.run_launch_barrier_allowed_cb = [this](RunId run_id) {
+            return orch.run_launch_barrier_allowed(run_id);
+        };
+        scfg.run_failed_cb = [this](RunId run_id) {
+            return orch.run_failed_or_cancelled(run_id);
+        };
+        scfg.on_consumed_cb = [this](TaskSlot slot) {
+            orch.on_consumed(slot);
+        };
+        scfg.on_task_failed_cb = [this](TaskSlot slot, const std::string &message) {
+            orch.report_task_error(slot, message);
+        };
+        scheduler.start(scfg);
+        orch.set_scheduler_loop_mutex(&scheduler.loop_mutex());
+        started = true;
+    }
+
+    void wait_dispatch_rounds(uint64_t delta) {
+        const uint64_t target = scheduler.dispatch_round_count() + delta;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (scheduler.dispatch_round_count() < target && std::chrono::steady_clock::now() < deadline) {
+            scheduler.notify_ready();
+            std::this_thread::yield();
+        }
+        ASSERT_GE(scheduler.dispatch_round_count(), target);
+    }
+
+    void TearDown() override {
+        if (!started) return;
+        scheduler.stop();
+        manager.stop();
+        allocator.shutdown();
+    }
+};
+
+TEST_F(CoordinatedLaunchFixture, GroupDispatchesPreparedAndActivatesOnlyAfterAllMembersStage) {
+    start_workers();
+    const RunId run_id = orch.begin_run();
+    orch.scope_begin();
+    TaskArgs a0 = single_tensor_args(0x1101, TensorArgType::OUTPUT);
+    TaskArgs a1 = single_tensor_args(0x1102, TensorArgType::OUTPUT);
+    (void)orch.submit_next_level_group(C(1), {a0, a1}, cfg, {0, 1});
+    orch.scope_end();
+    orch.close_run_submission(run_id);
+
+    ASSERT_TRUE(ep0->wait_submitted(1));
+    ASSERT_TRUE(ep1->wait_submitted(1));
+    const WorkerDispatch d0 = ep0->submitted().front();
+    const WorkerDispatch d1 = ep1->submitted().front();
+    EXPECT_TRUE(d0.prepare_only);
+    EXPECT_TRUE(d1.prepare_only);
+
+    // Worker 0 finishes preparation alone; activation must wait for worker 1.
+    ep0->emit_staged(d0, MailboxPreparationDisposition::NATIVE_PREPARED);
+    wait_dispatch_rounds(3);
+    EXPECT_EQ(ep0->activation_attempts(run_id), 0u);
+    EXPECT_EQ(ep1->activation_attempts(run_id), 0u);
+
+    // Once worker 1 stages too, both workers activate together.
+    ep1->emit_staged(d1, MailboxPreparationDisposition::NATIVE_PREPARED);
+    ASSERT_TRUE(ep0->wait_activated(run_id));
+    ASSERT_TRUE(ep1->wait_activated(run_id));
+
+    ep0->emit(WorkerProgressKind::COMPLETED, d0);
+    ep1->emit(WorkerProgressKind::COMPLETED, d1);
+    EXPECT_NO_THROW(orch.wait_run(run_id));
+    orch.release_run(run_id);
+}
+
+TEST_F(CoordinatedLaunchFixture, BuildingSinglesPrepareImmediatelyAndActivateOnlyAfterCloseAndAllStaged) {
+    start_workers();
+    const RunId run_id = orch.begin_run();
+    orch.scope_begin();
+
+    // Rank 0 is submitted while the run is still building; it prepares right away.
+    (void)orch.submit_next_level(C(2), single_tensor_args(0x1201, TensorArgType::OUTPUT), cfg, 0);
+    ASSERT_TRUE(ep0->wait_submitted(1));
+    const WorkerDispatch d0 = ep0->submitted().front();
+    EXPECT_TRUE(d0.prepare_only);
+
+    ep0->emit_staged(d0, MailboxPreparationDisposition::NATIVE_PREPARED);
+    wait_dispatch_rounds(3);
+    EXPECT_EQ(ep0->activation_attempts(run_id), 0u);
+
+    // Rank 1 arrives later in the same run; it also dispatches prepare-only.
+    (void)orch.submit_next_level(C(2), single_tensor_args(0x1202, TensorArgType::OUTPUT), cfg, 1);
+    ASSERT_TRUE(ep1->wait_submitted(1));
+    const WorkerDispatch d1 = ep1->submitted().front();
+    EXPECT_TRUE(d1.prepare_only);
+
+    orch.scope_end();
+    orch.close_run_submission(run_id);
+
+    // Submission is closed, but rank 1 has not staged yet; neither rank activates.
+    wait_dispatch_rounds(3);
+    EXPECT_EQ(ep0->activation_attempts(run_id), 0u);
+    EXPECT_EQ(ep1->activation_attempts(run_id), 0u);
+
+    // Rank 1 finishes staging; both ranks activate together.
+    ep1->emit_staged(d1, MailboxPreparationDisposition::NATIVE_PREPARED);
+    ASSERT_TRUE(ep0->wait_activated(run_id));
+    ASSERT_TRUE(ep1->wait_activated(run_id));
+
+    ep0->emit(WorkerProgressKind::COMPLETED, d0);
+    ep1->emit(WorkerProgressKind::COMPLETED, d1);
+    EXPECT_NO_THROW(orch.wait_run(run_id));
+    orch.release_run(run_id);
+}
+
+TEST_F(CoordinatedLaunchFixture, PrepareFailurePeerCancelsAndReleasesStagedPeers) {
+    start_workers();
+    const RunId run_id = orch.begin_run();
+    orch.scope_begin();
+    (void)orch.submit_next_level(C(3), single_tensor_args(0x1301, TensorArgType::OUTPUT), cfg, 0);
+    (void)orch.submit_next_level(C(3), single_tensor_args(0x1302, TensorArgType::OUTPUT), cfg, 1);
+    orch.scope_end();
+    orch.close_run_submission(run_id);
+
+    ASSERT_TRUE(ep0->wait_submitted(1));
+    ASSERT_TRUE(ep1->wait_submitted(1));
+    const WorkerDispatch d0 = ep0->submitted().front();
+    const WorkerDispatch d1 = ep1->submitted().front();
+
+    ep0->emit_staged(d0, MailboxPreparationDisposition::NATIVE_PREPARED);
+    ep1->emit_failed(d1, "prepare failed on rank 1");
+
+    // Staged peer 0 receives peer-cancel and activation so it abandons cleanly.
+    ASSERT_TRUE(ep0->wait_activated(run_id));
+    EXPECT_TRUE(ep0->peer_cancel_requested(run_id));
+
+    ep0->emit_failed(d0, "peer failed before activation");
+    EXPECT_THROW(orch.wait_run(run_id), std::runtime_error);
+    orch.release_run(run_id);
+}
+
+TEST_F(CoordinatedLaunchFixture, FailRunSubmissionPeerCancelsAndReleasesStagedPeers) {
+    start_workers();
+    const RunId run_id = orch.begin_run();
+    orch.scope_begin();
+    (void)orch.submit_next_level(C(4), single_tensor_args(0x1401, TensorArgType::OUTPUT), cfg, 0);
+    ASSERT_TRUE(ep0->wait_submitted(1));
+    const WorkerDispatch d0 = ep0->submitted().front();
+    ep0->emit_staged(d0, MailboxPreparationDisposition::NATIVE_PREPARED);
+
+    orch.scope_end();
+    orch.fail_run_submission(run_id, std::make_exception_ptr(std::runtime_error("graph build error")));
+
+    ASSERT_TRUE(ep0->wait_activated(run_id));
+    EXPECT_TRUE(ep0->peer_cancel_requested(run_id));
+
+    ep0->emit_failed(d0, "peer failed before activation");
+    EXPECT_THROW(orch.wait_run(run_id), std::runtime_error);
+    orch.release_run(run_id);
+}
+
+TEST_F(CoordinatedLaunchFixture, DisabledLaunchBarrierDispatchesImmediatelyDuringBuilding) {
+    start_workers();
+    const RunId run_id = orch.begin_run();
+    orch.set_run_launch_barrier_allowed(run_id, false);
+    orch.scope_begin();
+
+    (void)orch.submit_next_level(C(5), single_tensor_args(0x1501, TensorArgType::OUTPUT), cfg, 0);
+    ASSERT_TRUE(ep0->wait_submitted(1));
+    const WorkerDispatch d0 = ep0->submitted().front();
+    EXPECT_FALSE(d0.prepare_only);
+
+    // Completes and is consumed before submission closes (required for mid-callback host-device comm).
+    ep0->emit(WorkerProgressKind::COMPLETED, d0);
+    orch.scope_end();
+    const auto consumed_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (allocator.slot_state(d0.task_slot)->state.load(std::memory_order_acquire) != TaskState::CONSUMED &&
+           std::chrono::steady_clock::now() < consumed_deadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_EQ(allocator.slot_state(d0.task_slot)->state.load(std::memory_order_acquire), TaskState::CONSUMED);
+    orch.close_run_submission(run_id);
+    EXPECT_NO_THROW(orch.wait_run(run_id));
+    orch.release_run(run_id);
+}
+
+TEST_F(CoordinatedLaunchFixture, HeapBackPressureReleasesLaunchBarrierAndAllowsReuse) {
+    start_workers(/*sync0=*/true, /*sync1=*/true, /*max_inflight=*/1, /*heap_bytes=*/4096);
+    const RunId run_id = orch.begin_run();
+    orch.scope_begin();
+
+    // First nested scope allocates 3072 of 4096 bytes and submits one task reading it.
+    orch.scope_begin();
+    const CanonicalIdentity id0 = wire_tensor(0x1601).buffer.identity;
+    (void)orch.alloc(std::vector<uint32_t>{3072}, DataType::UINT8, id0);
+    (void)orch.submit_next_level(C(6), single_tensor_args(0x1601, TensorArgType::INPUT), cfg, 0);
+    orch.scope_end();
+
+    ASSERT_TRUE(ep0->wait_submitted(1));
+    const WorkerDispatch d0 = ep0->submitted().front();
+    EXPECT_TRUE(d0.prepare_only);
+    ep0->emit_staged(d0, MailboxPreparationDisposition::NATIVE_PREPARED);
+    wait_dispatch_rounds(3);
+    EXPECT_EQ(ep0->activation_attempts(run_id), 0u);
+
+    // Complete task 0 once heap back-pressure releases the launch barrier.
+    std::thread completer([this, run_id, d0] {
+        if (ep0->wait_activated(run_id)) {
+            ep0->emit(WorkerProgressKind::COMPLETED, d0);
+        }
+    });
+
+    // Second nested scope needs 2048 bytes in the same 4096-byte ring (only
+    // 1024 bytes remain at the end); back-pressure must disable the launch
+    // barrier so task 0 executes, advances tail to 3072, and allows wraparound.
+    orch.scope_begin();
+    const CanonicalIdentity id1 = wire_tensor(0x1602).buffer.identity;
+    EXPECT_NO_THROW((void)orch.alloc(std::vector<uint32_t>{2048}, DataType::UINT8, id1));
+    (void)orch.submit_next_level(C(6), single_tensor_args(0x1602, TensorArgType::INPUT), cfg, 0);
+    orch.scope_end();
+
+    completer.join();
+    ASSERT_TRUE(ep0->wait_submitted(2));
+    const WorkerDispatch d1 = ep0->submitted().back();
+    EXPECT_FALSE(d1.prepare_only);
+    ep0->emit(WorkerProgressKind::COMPLETED, d1);
+
+    orch.scope_end();
+    orch.close_run_submission(run_id);
+    EXPECT_NO_THROW(orch.wait_run(run_id));
+    orch.release_run(run_id);
+}
+
+TEST_F(CoordinatedLaunchFixture, StagedSuccessorsWaitForAllPeersBeforeActivating) {
+    start_workers(/*sync0=*/true, /*sync1=*/true, /*max_inflight=*/2);
+
+    const RunId run1 = orch.begin_run();
+    orch.scope_begin();
+    (void)orch.submit_next_level(C(7), single_tensor_args(0x1701, TensorArgType::OUTPUT), cfg, 0);
+    (void)orch.submit_next_level(C(7), single_tensor_args(0x1702, TensorArgType::OUTPUT), cfg, 1);
+    orch.scope_end();
+    orch.close_run_submission(run1);
+
+    ASSERT_TRUE(ep0->wait_submitted(1));
+    ASSERT_TRUE(ep1->wait_submitted(1));
+    const WorkerDispatch r1_d0 = ep0->submitted().front();
+    const WorkerDispatch r1_d1 = ep1->submitted().front();
+    ep0->emit_staged(r1_d0, MailboxPreparationDisposition::NATIVE_PREPARED);
+    ep1->emit_staged(r1_d1, MailboxPreparationDisposition::NATIVE_PREPARED);
+    ASSERT_TRUE(ep0->wait_activated(run1));
+    ASSERT_TRUE(ep1->wait_activated(run1));
+
+    // Submit run 2 while run 1 is active so both peers stage run 2 in their staged lanes.
+    const RunId run2 = orch.begin_run();
+    orch.scope_begin();
+    (void)orch.submit_next_level(C(8), single_tensor_args(0x1703, TensorArgType::OUTPUT), cfg, 0);
+    (void)orch.submit_next_level(C(8), single_tensor_args(0x1704, TensorArgType::OUTPUT), cfg, 1);
+    orch.scope_end();
+    orch.close_run_submission(run2);
+
+    ASSERT_TRUE(ep0->wait_submitted(2));
+    ASSERT_TRUE(ep1->wait_submitted(2));
+    const WorkerDispatch r2_d0 = ep0->submitted().back();
+    const WorkerDispatch r2_d1 = ep1->submitted().back();
+    EXPECT_TRUE(r2_d0.prepare_only);
+    EXPECT_TRUE(r2_d1.prepare_only);
+
+    // Peer 0 finishes staging run 2 while peer 1 is still preparing.
+    ep0->emit_staged(r2_d0, MailboxPreparationDisposition::NATIVE_PREPARED);
+
+    // Complete run 1 so run 2 becomes the FIFO head and promotes both staged lanes.
+    ep0->emit(WorkerProgressKind::COMPLETED, r1_d0);
+    ep1->emit(WorkerProgressKind::COMPLETED, r1_d1);
+    EXPECT_NO_THROW(orch.wait_run(run1));
+    orch.release_run(run1);
+
+    // Peer 0 must remain held until peer 1 also finishes staging run 2.
+    wait_dispatch_rounds(4);
+    EXPECT_EQ(ep0->activation_attempts(run2), 0u);
+    EXPECT_EQ(ep1->activation_attempts(run2), 0u);
+
+    // Peer 1 finishes staging; both peers activate together.
+    ep1->emit_staged(r2_d1, MailboxPreparationDisposition::NATIVE_PREPARED);
+    ASSERT_TRUE(ep0->wait_activated(run2));
+    ASSERT_TRUE(ep1->wait_activated(run2));
+
+    ep0->emit(WorkerProgressKind::COMPLETED, r2_d0);
+    ep1->emit(WorkerProgressKind::COMPLETED, r2_d1);
+    EXPECT_NO_THROW(orch.wait_run(run2));
+    orch.release_run(run2);
+}
+
+TEST(WorkerManagerTest, SuccessiveGroupsInOneRunActivateCurrentDispatchEntry) {
+    alignas(8) std::array<char, MAILBOX_SIZE> mailbox0{};
+    alignas(8) std::array<char, MAILBOX_SIZE> mailbox1{};
+    TensorMap tensormap;
+    Ring allocator;
+    Scope scope;
+    ReadyQueue ready_sub_queue;
+    NextLevelReadyQueues ready_next_level_queues;
+    WorkerManager manager;
+    Orchestrator orch;
+    Scheduler scheduler;
+    CallConfig cfg;
+
+    allocator.init(/*heap_bytes=*/0);
+    auto ep0 = std::make_unique<LocalMailboxEndpoint>(
+        0, mailbox0.data(), mailbox0.size(), /*child_pid=*/-1, /*granted_sets=*/2,
+        /*supports_active_prepare_sync=*/true
+    );
+    auto ep1 = std::make_unique<LocalMailboxEndpoint>(
+        1, mailbox1.data(), mailbox1.size(), /*child_pid=*/-1, /*granted_sets=*/2,
+        /*supports_active_prepare_sync=*/true
+    );
+    manager.add_next_level_endpoint(std::move(ep0));
+    manager.add_next_level_endpoint(std::move(ep1));
+    manager.start(
+        &allocator,
+        [&](WorkerCompletion completion) {
+            orch.mark_task_ended(completion.task_slot, completion.group_index);
+            scheduler.worker_done(std::move(completion));
+        },
+        [&](WorkerDispatch dispatch) {
+            orch.mark_task_accepted(dispatch.task_slot);
+        },
+        [&](WorkerDispatch dispatch) {
+            TaskSlotState *slot = allocator.slot_state(dispatch.task_slot);
+            if (slot != nullptr) orch.notify_run_staged(slot->run_id);
+        },
+        [&](WorkerCompletion ended) {
+            orch.mark_task_ended(ended.task_slot, ended.group_index);
+        }
+    );
+    ready_next_level_queues.reset(manager.next_level_worker_ids());
+    orch.init(&tensormap, &allocator, &scope, &ready_sub_queue, &ready_next_level_queues, &manager, [&] {
+        scheduler.notify_ready();
+    });
+
+    Scheduler::Config scfg;
+    scfg.ring = &allocator;
+    scfg.ready_sub_queue = &ready_sub_queue;
+    scfg.ready_next_level_queues = &ready_next_level_queues;
+    scfg.manager = &manager;
+    scfg.enqueue_ready_cb = [&](TaskSlot slot) {
+        orch.enqueue_ready(slot);
+    };
+    scfg.active_run_cb = [&] {
+        return orch.dispatchable_run_id();
+    };
+    scfg.run_submission_closed_cb = [&](RunId run_id) {
+        return orch.run_submission_closed(run_id);
+    };
+    scfg.run_launch_barrier_allowed_cb = [&](RunId run_id) {
+        return orch.run_launch_barrier_allowed(run_id);
+    };
+    scfg.run_failed_cb = [&](RunId run_id) {
+        return orch.run_failed_or_cancelled(run_id);
+    };
+    scfg.on_consumed_cb = [&](TaskSlot slot) {
+        orch.on_consumed(slot);
+    };
+    scfg.on_task_failed_cb = [&](TaskSlot slot, const std::string &message) {
+        orch.report_task_error(slot, message);
+    };
+    scheduler.start(scfg);
+    orch.set_scheduler_loop_mutex(&scheduler.loop_mutex());
+
+    auto wait_frame_ready = [](std::array<char, MAILBOX_SIZE> &mailbox, MailboxState expected) -> size_t {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < deadline) {
+            for (size_t frame = 0; frame < MAILBOX_REQUEST_FRAMES; ++frame) {
+                int32_t raw = 0;
+                __atomic_load(
+                    reinterpret_cast<const int32_t *>(test_task_frame(mailbox, frame) + MAILBOX_OFF_STATE), &raw,
+                    __ATOMIC_ACQUIRE
+                );
+                if (static_cast<MailboxState>(raw) == expected) return frame;
+            }
+            std::this_thread::yield();
+        }
+        return MAILBOX_REQUEST_FRAMES;
+    };
+    auto wait_entry_state = [](const MailboxRunEntry *entry, MailboxState expected) -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (test_entry_state(entry) == expected) return true;
+            std::this_thread::yield();
+        }
+        return false;
+    };
+
+    const RunId run_id = orch.begin_run();
+    orch.scope_begin();
+    TaskArgs g1_a0 = single_tensor_args(0x1801, TensorArgType::OUTPUT);
+    TaskArgs g1_a1 = single_tensor_args(0x1802, TensorArgType::OUTPUT);
+    TaskArgs g2_a0 = single_tensor_args(0x1803, TensorArgType::OUTPUT);
+    TaskArgs g2_a1 = single_tensor_args(0x1804, TensorArgType::OUTPUT);
+    (void)orch.submit_next_level_group(C(9), {g1_a0, g1_a1}, cfg, {0, 1});
+    (void)orch.submit_next_level_group(C(10), {g2_a0, g2_a1}, cfg, {0, 1});
+    orch.scope_end();
+    orch.close_run_submission(run_id);
+
+    // First group stages and activates on entry 0 of both mailboxes.
+    const size_t g1_f0 = wait_frame_ready(mailbox0, MailboxState::PREPARE_READY);
+    const size_t g1_f1 = wait_frame_ready(mailbox1, MailboxState::PREPARE_READY);
+    ASSERT_LT(g1_f0, MAILBOX_REQUEST_FRAMES);
+    ASSERT_LT(g1_f1, MAILBOX_REQUEST_FRAMES);
+    const size_t g1_e0 = test_frame_entry_index(mailbox0, g1_f0);
+    const size_t g1_e1 = test_frame_entry_index(mailbox1, g1_f1);
+    test_child_consume_frame(mailbox0, g1_f0, MailboxPreparationDisposition::NATIVE_PREPARED);
+    test_child_consume_frame(mailbox1, g1_f1, MailboxPreparationDisposition::NATIVE_PREPARED);
+    ASSERT_TRUE(wait_entry_state(test_entry(mailbox0, g1_e0), MailboxState::ACTIVATE));
+    ASSERT_TRUE(wait_entry_state(test_entry(mailbox1, g1_e1), MailboxState::ACTIVATE));
+
+    // Report TASK_ENDED (not TASK_DONE) so the lanes free up while group 1's
+    // entries remain occupied in both LocalMailboxEndpoints.
+    set_test_entry_state(test_entry(mailbox0, g1_e0), MailboxState::TASK_ENDED);
+    set_test_entry_state(test_entry(mailbox1, g1_e1), MailboxState::TASK_ENDED);
+
+    // Second group dispatches and stages into distinct entries while group 1's entries stay occupied.
+    const size_t g2_f0 = wait_frame_ready(mailbox0, MailboxState::PREPARE_READY);
+    const size_t g2_f1 = wait_frame_ready(mailbox1, MailboxState::PREPARE_READY);
+    ASSERT_LT(g2_f0, MAILBOX_REQUEST_FRAMES);
+    ASSERT_LT(g2_f1, MAILBOX_REQUEST_FRAMES);
+    const size_t g2_e0 = test_frame_entry_index(mailbox0, g2_f0);
+    const size_t g2_e1 = test_frame_entry_index(mailbox1, g2_f1);
+    ASSERT_NE(g2_e0, g1_e0);
+    ASSERT_NE(g2_e1, g1_e1);
+    test_child_consume_frame(mailbox0, g2_f0, MailboxPreparationDisposition::NATIVE_PREPARED);
+    test_child_consume_frame(mailbox1, g2_f1, MailboxPreparationDisposition::NATIVE_PREPARED);
+
+    // Activation must target group 2's dispatch entries, not group 1's already-activated entries.
+    ASSERT_TRUE(wait_entry_state(test_entry(mailbox0, g2_e0), MailboxState::ACTIVATE));
+    ASSERT_TRUE(wait_entry_state(test_entry(mailbox1, g2_e1), MailboxState::ACTIVATE));
+
+    // Complete all entries so the run retires cleanly.
+    set_test_entry_state(test_entry(mailbox0, g1_e0), MailboxState::TASK_DONE);
+    set_test_entry_state(test_entry(mailbox1, g1_e1), MailboxState::TASK_DONE);
+    set_test_entry_state(test_entry(mailbox0, g2_e0), MailboxState::TASK_DONE);
+    set_test_entry_state(test_entry(mailbox1, g2_e1), MailboxState::TASK_DONE);
+    EXPECT_NO_THROW(orch.wait_run(run_id));
+    orch.release_run(run_id);
+
+    scheduler.stop();
+    manager.stop();
+    allocator.shutdown();
 }

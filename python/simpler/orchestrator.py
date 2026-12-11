@@ -904,7 +904,9 @@ class Orchestrator:
         if self._worker is None:
             raise RuntimeError("create_worker_chip_region requires an Orchestrator bound to a Worker")
         with self._control_admission("create_worker_chip_region"):
-            return self._worker._create_worker_chip_region(int(worker_id), int(payload_bytes), int(counter_bytes))
+            region = self._worker._create_worker_chip_region(int(worker_id), int(payload_bytes), int(counter_bytes))
+            self._disable_building_run_launch_barrier()
+            return region
 
     def create_worker_chip_queue(
         self, *, worker_id: object, depth: object, input_arena_bytes: object, output_arena_bytes: object
@@ -914,13 +916,15 @@ class Orchestrator:
             raise RuntimeError("create_worker_chip_queue requires an Orchestrator bound to a Worker")
         from .worker_chip_message_queue import create_worker_chip_queue  # noqa: PLC0415
 
-        return create_worker_chip_queue(
+        queue = create_worker_chip_queue(
             self,
             worker_id=worker_id,
             depth=depth,
             input_arena_bytes=input_arena_bytes,
             output_arena_bytes=output_arena_bytes,
         )
+        self._disable_building_run_launch_barrier()
+        return queue
 
     # ------------------------------------------------------------------
     # Nested scope (Strict-1 per-scope rings)
@@ -1109,6 +1113,16 @@ class Orchestrator:
 
     def _run_cancel_cleanup_failed(self, run_id: int) -> bool:
         return bool(self._o._run_cancel_cleanup_failed(run_id))
+
+    def _set_run_launch_barrier_allowed(self, run_id: int, allowed: bool) -> None:
+        setter = getattr(self._o, "_set_run_launch_barrier_allowed", None)
+        if setter is not None:
+            setter(run_id, bool(allowed))
+
+    def _disable_building_run_launch_barrier(self) -> None:
+        disable = getattr(self._o, "_disable_building_run_launch_barrier", None)
+        if disable is not None:
+            disable()
 
     def _release_run(self, run_id: int) -> None:
         self._o._release_run(run_id)
