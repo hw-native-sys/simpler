@@ -35,8 +35,9 @@ from simpler.buffer import (
     remote_sidecar_tensor,
     wrap_vmm_window,
 )
+from simpler.callable_identity import build_python_serialized_descriptor, compute_callable_hashid, hashid_to_digest
 from simpler.task_interface import CallConfig, DataType, TaskArgs
-from simpler.worker import RunHandle, Worker, _RunResources, _SharedExclusiveLock
+from simpler.worker import RunHandle, Worker, _pack_py_callable_payload, _RunResources, _SharedExclusiveLock
 
 
 def _manifest(**extra):
@@ -53,6 +54,64 @@ def _manifest(**extra):
     }
     manifest.update(extra)
     return manifest
+
+
+@pytest.mark.parametrize("duplicate_committed", [False, True])
+def test_nested_python_register_rollback_preserves_previous_registration(monkeypatch, duplicate_committed):
+    payload = _pack_py_callable_payload(lambda: None)
+    digest = hashid_to_digest(compute_callable_hashid(build_python_serialized_descriptor(payload)))
+    registry = wire.RemoteRegistryTarget.INNER_L3_WORKER
+    kind = wire.CallableKind.PYTHON_SERIALIZED
+    reference = wire.encode_digest_callable_command(registry, kind, digest)
+    register = wire.encode_register_callable_command(registry, kind, digest, 1, payload)
+    operations = [
+        (wire.ControlName.PREPARE_REGISTER_CALLABLE, register),
+        (wire.ControlName.COMMIT_REGISTER_CALLABLE, reference),
+        (wire.ControlName.PREPARE_REGISTER_CALLABLE, register),
+    ]
+    if duplicate_committed:
+        operations.append((wire.ControlName.COMMIT_REGISTER_CALLABLE, reference))
+    operations.append((wire.ControlName.UNREGISTER_CALLABLE, reference))
+    requests = iter(
+        [
+            SimpleNamespace(header=wire.FrameHeader(wire.FrameType.CONTROL, 1, 0, seq), payload=(name, payload))
+            for seq, (name, payload) in enumerate(operations, 1)
+        ]
+        + [SimpleNamespace(header=wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, 0))]
+    )
+    first, duplicate = object(), object()
+    worker = Mock(level=3)
+    worker._register_child_mpi_python.side_effect = [first, duplicate]
+    replies = Mock()
+    monkeypatch.setattr(remote_l3_session, "_publish_inner_handle", Mock())
+    monkeypatch.setattr(remote_l3_session, "_unpublish_inner_handle", Mock())
+    monkeypatch.setattr(remote_l3_session, "send_frame", Mock())
+    monkeypatch.setattr(remote_l3_session, "read_frame", lambda _conn: next(requests))
+    monkeypatch.setattr(remote_l3_session, "_control_reply", replies)
+    monkeypatch.setattr(
+        remote_l3_session,
+        "decode_control",
+        lambda command: SimpleNamespace(control_name=command[0], command_bytes=command[1], control_version=1),
+    )
+    remote_l3_session._run_command_loop(Mock(), _manifest(mpi_nested_python_subworkers=True), worker)
+
+    assert replies.call_count == len(operations)
+    assert all(reply.args[-2] == 0 for reply in replies.call_args_list)
+    if duplicate_committed:
+        worker.unregister.assert_called_once_with(duplicate)
+    else:
+        worker.unregister.assert_not_called()
+
+
+@pytest.mark.parametrize("malformed_payload", [True, False])
+def test_prepare_nested_serialized_callable_rejects_invalid_descriptor(malformed_payload):
+    valid_payload = _pack_py_callable_payload(lambda: None)
+    payload = b"callable" if malformed_payload else valid_payload
+    command = wire.encode_register_callable_command(
+        wire.RemoteRegistryTarget.INNER_L3_WORKER, wire.CallableKind.PYTHON_SERIALIZED, bytes(32), 1, payload
+    )
+    with pytest.raises(ValueError, match="payload too small" if malformed_payload else "canonical descriptor"):
+        remote_l3_session._prepare_register_callable(command, _manifest(mpi_nested_python_subworkers=True))
 
 
 @pytest.mark.parametrize("command_fails", [False, True])

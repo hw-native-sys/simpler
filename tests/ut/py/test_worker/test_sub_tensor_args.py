@@ -176,6 +176,34 @@ def test_make_tensor_arg_share_memory_output_across_fork():
         hw.close()
 
 
+def test_default_cpu_l3_reads_plain_tensor_at_pipeline_depth_five():
+    source = torch.arange(4, dtype=torch.float32)
+    target = torch.zeros_like(source).share_memory_()
+    worker = Worker(level=3, num_sub_workers=1, pipeline_depth=5)
+
+    def copy(args):
+        source_view = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
+        target_view = torch.frombuffer(args[1].buffer, dtype=torch.float32, count=4)
+        target_view.copy_(source_view)
+
+    try:
+        handle = worker.register(copy)
+        worker.init()
+
+        def graph(orch, _args, _config):
+            args = TaskArgs()
+            tensor = worker.make_tensor_arg(source, shapes=(4,), dtype=_F32)
+            assert tensor.buffer.backend_kind == BackendKind.FORK_COW
+            args.add_tensor(tensor, TensorArgType.INPUT)
+            args.add_tensor(worker.make_tensor_arg(target, shapes=(4,), dtype=_F32), TensorArgType.OUTPUT_EXISTING)
+            orch.submit_sub(handle, args)
+
+        worker.run(graph)
+        torch.testing.assert_close(target, source)
+    finally:
+        worker.close()
+
+
 def test_alloc_shared_tensor_managed_intermediate_deps_and_share():
     # A runtime-managed HeapRing intermediate (alloc_shared_tensor) named as a Tensor: sub-A writes
     # it (INOUT → depends on the alloc slot + becomes producer), sub-B reads it (INPUT → depends on the

@@ -201,6 +201,10 @@ local card, and the target IPv4 address for a remote card. Worker IDs follow
 the input order even when the launcher groups MPI ranks by host. Set
 `controller_host` when the routes to remote hosts use different local addresses.
 
+A standalone CPU-only L3 created with `Worker(level=3, num_sub_workers=N)`
+uses local mailbox subworkers. Set `l2_transport="mpi"` to run its Python
+subworkers as MPI ranks on the controller host.
+
 Direct MPI supports regular Host tensors from `Worker.create_buffer()`, local
 Python subworkers, prewarming, and chip diagnostics. Use
 `Worker.flush_diagnostics()` to wait for reports from L2 and
@@ -219,9 +223,10 @@ before marking it complete. The ChipCallable signature determines the
 transfer direction. TaskArgs tags control dependency tracking. The combined
 inline payload is limited to 1 MiB per task. Writable views within each task
 must be disjoint. The submission checks these restrictions before scheduling.
-CPU SubWorkers started by Direct MPI can map `Worker.create_buffer()` and
-file-descriptor-backed shared CPU tensors. Use `Worker.create_buffer()` for
-Host storage without a shareable file descriptor. Use `device_memory(worker_id=...)`
+CPU SubWorkers started by Direct MPI copy readable Host arguments at dispatch
+and return writable arguments on success. Views of one backing retain their
+offsets and aliases. The staged arena and the writeback payload each have a
+1 MiB limit per task. Use `device_memory(worker_id=...)`
 and `committed_device_memory(worker_id)` to manage and query ordinary device
 allocations on the selected L2.
 

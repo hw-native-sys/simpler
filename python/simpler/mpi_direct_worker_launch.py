@@ -205,10 +205,12 @@ class _WorkerMpiLaunch:
             runtime=runtime,
             comm_profile=profile,
             global_device_ranks=tuple(config.get("global_device_ranks", ())),
+            num_sub_workers=config.get("num_sub_workers", 0),
         )
         if config.get("enable_sdma", False):
             for executor in deployment["executor_ranks"]:
-                executor["enable_sdma"] = True
+                if executor["level"] == 2:
+                    executor["enable_sdma"] = True
         if config.get("collect_across_runs", False):
             for executor in deployment["executor_ranks"]:
                 executor["collect_across_runs"] = True
@@ -334,6 +336,8 @@ class _WorkerMpiLaunch:
     def close(self, *, startup_abort: bool) -> None:
         global _restart_required  # noqa: PLW0603 -- prevent reusing a process with outstanding MPI operations
         if self._closed:
+            if not startup_abort and self._proc is not None and self._proc.poll() is None:
+                raise RuntimeError("MPI Worker supervisor is still draining; retry close after it exits")
             return
         self._closed = True
         proc, control, progress, reporter = self._proc, self._control, self._progress, self._reporter

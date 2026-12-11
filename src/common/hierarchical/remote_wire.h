@@ -96,6 +96,7 @@ enum class ControlName : uint32_t {
     FLUSH_DIAGNOSTICS = 33,
     ALLOC_L2_DEVICE_BUFFER = 34,
     COMMITTED_DEVICE_MEMORY = 35,
+    MPI_SUB_CONTROL = 38,
 };
 
 enum class ReadyState : uint32_t {
