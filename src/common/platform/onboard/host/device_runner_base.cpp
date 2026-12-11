@@ -1612,6 +1612,9 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
     const bool private_generation = own_sample || kind == SchedulerStorageKind::Profiling;
     auto &storage = private_generation ? reported_storage : shared_scheduler_state_;
     if (private_generation) retired_prepared_schedulers_.reserve(retired_prepared_schedulers_.size() + 1);
+    // Kernel mode may prepare during GLOBAL stream capture, where synchronous
+    // aclrtMemset and stream synchronization are forbidden on the prepare path.
+    SchedulerStorageResidency *active_residency = execution_mode_latch().is_kernel() ? nullptr : residency;
     const RetainedSchedulerStorage::Status status = PreparedRunResources::acquire_scheduler(
         storage, retired_prepared_schedulers_, bytes, alignment,
         [this](size_t raw_bytes) -> void * {
@@ -1624,7 +1627,7 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
         [this](void *ptr) {
             return mem_alloc_.free(ptr);
         },
-        device_out, residency,
+        device_out, active_residency,
         [this](void *prefix, size_t length) {
             return device_memset(prefix, 0, length);
         }

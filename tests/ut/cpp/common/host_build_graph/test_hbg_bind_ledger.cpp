@@ -2154,7 +2154,7 @@ TEST_F(HbgCalendarStorageTest, StaticOrdinaryCalendarSkipsSampleStorageAndFeedba
         return std::shared_ptr<void>{};
     };
     ops.acquire_calendar_sample_storage = [](void *ctx, uint32_t, size_t, size_t, void **, void **,
-                                             std::shared_ptr<void> *) {
+                                             std::shared_ptr<void> *, SchedulerStorageResidency *) {
         ++*static_cast<int *>(ctx);
         return -1;
     };
