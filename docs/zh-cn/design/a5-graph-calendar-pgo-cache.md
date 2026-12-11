@@ -42,7 +42,7 @@ Graph 的录制、复用与校验继续用 `graph_key` 和 Config 身份。`grap
 
 ### 训练、重新绑定和释放
 
-**跨 run 的复用保证。** 同一个 Worker 的 Callable 注册项持有 `CalendarCache`，一次 run 结束后缓存继续存活。run A 成功完成并用有效样本发布 plan 后，run B 重新执行 host bind。只要还是同一个 Callable 注册项，且 Graph、桶号和调度签名都相同，run B 就命中该 plan。两次 bind 各自分配 Graph 的 `graph_key`，Calendar 使用跨 run 稳定的 `graph_id`。注销 Callable 或结束 Worker 后，新注册项从冷缓存开始。 [Callable 缓存所有权](https://github.com/hw-native-sys/simpler/blob/e5c0a697e90f100bb2d4445d1b8afda7f54ed3cb/src/common/platform/onboard/host/device_runner_base.cpp#L2906-L2938) · [完成反馈时机](https://github.com/hw-native-sys/simpler/blob/e5c0a697e90f100bb2d4445d1b8afda7f54ed3cb/src/common/platform/onboard/host/c_api_shared.cpp#L2532-L2552)
+**跨 run 的复用保证。** 同一个 Worker 的 Callable 注册项持有 `CalendarCache`，一次 run 结束后缓存继续存活。run A 成功完成并用有效样本发布 plan 后，run B 重新执行 host bind。只要还是同一个 Callable 注册项，且 Graph、桶号和调度签名都相同，且对应条目仍驻留在缓存分区内，run B 就命中该 plan；若旧条目已因分区 LRU 容量上限被驱逐，后续 bind 会上报 `MISS` 并重新训练。两次 bind 各自分配 Graph 的 `graph_key`，Calendar 使用跨 run 稳定的 `graph_id`。注销 Callable 或结束 Worker 后，新注册项从冷缓存开始。 [Callable 缓存所有权](https://github.com/hw-native-sys/simpler/blob/e5c0a697e90f100bb2d4445d1b8afda7f54ed3cb/src/common/platform/onboard/host/device_runner_base.cpp#L2906-L2938) · [完成反馈时机](https://github.com/hw-native-sys/simpler/blob/e5c0a697e90f100bb2d4445d1b8afda7f54ed3cb/src/common/platform/onboard/host/c_api_shared.cpp#L2532-L2552)
 
 冷路径继续使用现有初始 Calendar、设备采样和 Host PGO。待训练记录与已发布计划使用同一个完整键，兼容的并发准备可以共享已构造的初始计划，同一键由一个在途训练拥有采样。单次 bind 内有多个匹配调用时，沿用由最后一个匹配调用提供样本的规则。成功完成且样本有效后发布不可变的 `CalendarPlan`。bind 失败、执行失败或样本无效时，待训练记录随现有资源清理释放，后续提交可以重新训练。
 
@@ -53,7 +53,7 @@ Graph 的录制、复用与校验继续用 `graph_key` 和 Config 身份。`grap
 ## 实施落点
 
 1. 扩展公共 Graph 提交重载和 Host orchestration 调用边界，让原始 `graph_id` 与可选桶号在公共的外层任务提交点进入 `GraphPendingUpload`。录制首次提交、在途 Graph 和已录制 Graph 路径走这个提交点。在 `bind_recorded_graphs` 按 shell task ID 取出调用元数据并传给 A5 Calendar planner。元数据留在 Host 侧，设备 Graph 和 Calendar wire layout 沿用当前协议。其他支持 Graph 提交的 runtime 接受同一 API，按各自已有的调度方式运行。 [现有外层任务提交点](https://github.com/hw-native-sys/simpler/blob/e5c0a697e90f100bb2d4445d1b8afda7f54ed3cb/src/common/host_build_graph/host/graph_submit.cpp#L432-L477)
-2. 在 Calendar `state.h` 和 `calendar_cache.h` 接入显式桶查找。每个 bind 内对同一已解析 Graph 复用结构签名计算结果。复用现有训练中和训练完成的缓存容器，避免在 Worker 内额外保留每次调用的实参或 Graph 镜像。计划数量随实际访问的桶和结构变体数增长，因此节省量取决于 Lib 的桶划分。
+2. 在 Calendar `state.h` 和 `calendar_cache.h` 接入显式桶查找。每个 bind 内对同一已解析 Graph 复用结构签名计算结果。复用现有训练中和训练完成的缓存容器，避免在 Worker 内额外保留每次调用的实参或 Graph 镜像。各缓存表按分区实施有界 LRU 驱逐（默认上限：`plans` 分区 `OUTER` 128、`GRAPH_ARGS` 256、`GRAPH_BUCKET` 512；`outer_signatures` 128、`cohort_samples` 64、`ordinary_phase_placements` 128、`collective_phase_placements` 128），防止普通阶段抖动驱逐热的 Graph 桶计划；超出分区上限时驱逐最久未使用的条目，后续再次命中同键时将报 `MISS` 并重新训练。
 3. 沿用现有 `MISS`、`REUSE`、`HIT`、`STORE` 诊断，补足区分 Graph 阶段和结果归属所需的信息。单测直接核对 plan 和训练项数量，场景测试通过正常提交入口核对事件和结果。接口落地时同步更新 Graph 执行文档和 A5 Calendar PGO 文档。
 
 A5 日历调度器位于 `host_build_graph` runtime。
