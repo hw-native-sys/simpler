@@ -33,6 +33,10 @@
  * HostApi binding during prepare; later phases never recover them from a
  * runner field or thread-local. The object is address-stable through finalize.
  */
+static_assert(static_cast<int32_t>(CalendarPgoMode::Default) == CallConfig::kCalendarPgoDefault);
+static_assert(static_cast<int32_t>(CalendarPgoMode::GraphOnly) == CallConfig::kCalendarPgoGraphOnly);
+static_assert(static_cast<int32_t>(CalendarPgoMode::Disabled) == CallConfig::kCalendarPgoDisabled);
+
 template <typename Runner>
 struct NativeRunContext {
     static constexpr uint64_t kMagic = kNativeRunContextMagic;
@@ -58,7 +62,7 @@ struct NativeRunContext {
         host_api(
             runner_in, descriptor_in.pipeline_slot, banks_in, descriptor_in.run_epoch, host_api_ops,
             HostApi::DiagnosticConfig{static_cast<uint32_t>(config_in.enable_chip_swimlane), config_in.enable_pmu > 0},
-            split_staging, feedback_mode
+            split_staging, feedback_mode, static_cast<CalendarPgoMode>(config_in.calendar_pgo_mode)
         ),
         trace_hid(trace_hid_in) {
         // Publish the storage tag only after every potentially-throwing member

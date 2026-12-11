@@ -23,7 +23,14 @@ from pathlib import Path
 import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import DataType, TaskArgs, TensorArgType, _bind_host_log_session_directory, _flush_host_log
+from simpler.task_interface import (
+    CallConfig,
+    DataType,
+    TaskArgs,
+    TensorArgType,
+    _bind_host_log_session_directory,
+    _flush_host_log,
+)
 from simpler.worker import Worker
 
 from simpler_setup.scene_test import compile_chip_callable_spec
@@ -37,6 +44,7 @@ pytestmark = [
 _EVENT = re.compile(
     r"A5 calendar: (MISS|REUSE|HIT|STORE) [^\n]*kind=(graph_bucket|graph_args|outer) key=([0-9a-f]{16})\b"
 )
+_ANY_EVENT = _EVENT
 _CORE_STRIDE = 16
 _OUT_ELEMENTS = 32 * _CORE_STRIDE
 _PRIMARY_GRAPH = 1
@@ -108,7 +116,18 @@ def _graph_args(buffers, shape, blocks, invocation, prefix=None):
     return args
 
 
-def _run(worker, handle, buffers, invocation, *, blocks=2, prefix=None, shape_blocks=False, tensor_elements=None):
+def _run(
+    worker,
+    handle,
+    buffers,
+    invocation,
+    *,
+    blocks=2,
+    prefix=None,
+    shape_blocks=False,
+    tensor_elements=None,
+    config=None,
+):
     sentinel = torch.full((_OUT_ELEMENTS,), -1.0, dtype=torch.float32)
     shape = (blocks * 64,) if shape_blocks else sentinel.shape
     if tensor_elements is not None:
@@ -116,7 +135,7 @@ def _run(worker, handle, buffers, invocation, *, blocks=2, prefix=None, shape_bl
     for buffer in buffers:
         worker.copy_to(buffer, sentinel)
     args = _graph_args(buffers, shape, 0 if shape_blocks else blocks, invocation, prefix)
-    worker.run(handle, args)
+    worker.run(handle, args, config=config)
     assert worker.scheduler_runtime_mode == 5
     for buffer, item in zip(buffers, (invocation, prefix)):
         result = torch.empty_like(sentinel)
@@ -456,3 +475,69 @@ def test_graph_calendar_retries_after_failed_bind(st_device_ids, tmp_path):
 
 if __name__ == "__main__":
     _exercise_retry_after_publish_failure(sys.argv[1], int(sys.argv[2]))
+
+
+def test_graph_only_pgo_reuses_graph_without_outer_cache_or_sampling(calendar_worker, st_platform, capfd, drain_host_log):
+    worker, (out_a, out_b, outer_out) = calendar_worker
+    handle = worker.register(_build_callable(st_platform, entry="aicpu_orchestration_entry_prefill_mixed"))
+
+    graph_only = CallConfig()
+    graph_only.calendar_pgo_mode = "graph_only"
+
+    _run(
+        worker,
+        handle,
+        (out_a, outer_out),
+        _Invocation(mark=1, bucket=0),
+        prefix=_Invocation(mark=2, graph=_OTHER_GRAPH),
+        config=graph_only,
+    )
+    events = _ANY_EVENT.findall(drain_host_log(capfd))
+    assert [(action, kind) for action, kind, _ in events] == [
+        ("MISS", "graph_bucket"),
+        ("STORE", "graph_bucket"),
+    ], events
+    stored_graph_key = events[1][2]
+
+    for step in range(2, 6):
+        _run(
+            worker,
+            handle,
+            (out_b if step % 2 == 0 else out_a, outer_out),
+            _Invocation(mark=step, bucket=0),
+            prefix=_Invocation(mark=step + 1, graph=_OTHER_GRAPH),
+            config=graph_only,
+        )
+        events = _ANY_EVENT.findall(drain_host_log(capfd))
+        assert events == [("HIT", "graph_bucket", stored_graph_key)], events
+
+    # Default mode on the same Worker still caches ordinary phases and reuses the trained Graph bucket.
+    _run(
+        worker,
+        handle,
+        (out_a, outer_out),
+        _Invocation(mark=6, bucket=0),
+        prefix=_Invocation(mark=7, graph=_OTHER_GRAPH),
+    )
+    events = _ANY_EVENT.findall(drain_host_log(capfd))
+    assert ("HIT", "graph_bucket", stored_graph_key) in events, events
+    assert any(action == "MISS" and kind == "outer" for action, kind, _ in events), events
+    assert any(action == "STORE" and kind == "outer" for action, kind, _ in events), events
+
+
+def test_disabled_pgo_skips_all_calendar_cache_events(calendar_worker, st_platform, capfd, drain_host_log):
+    worker, (out_a, out_b, outer_out) = calendar_worker
+    handle = worker.register(_build_callable(st_platform, entry="aicpu_orchestration_entry_prefill_mixed"))
+
+    disabled = CallConfig()
+    disabled.calendar_pgo_mode = "disabled"
+    for step in (1, 2):
+        _run(
+            worker,
+            handle,
+            (out_a if step == 1 else out_b, outer_out),
+            _Invocation(mark=step, bucket=0),
+            prefix=_Invocation(mark=step + 1, graph=_OTHER_GRAPH),
+            config=disabled,
+        )
+        assert _ANY_EVENT.findall(drain_host_log(capfd)) == []

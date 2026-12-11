@@ -72,6 +72,8 @@ class _CallConfig(ctypes.Structure):
         ("enable_dep_gen", ctypes.c_int32),
         ("enable_scope_stats", ctypes.c_int32),
         ("core_swimlane_ring_size_mib", ctypes.c_int32),
+        ("calendar_pgo_mode", ctypes.c_int32),
+        ("calendar_pgo_reserved_", ctypes.c_int32),
         ("runtime_env", ctypes.c_uint64 * _RUNTIME_ENV_UINT64_FIELDS),
         ("output_prefix", ctypes.c_char * _OUTPUT_PREFIX_BYTES),
     ]

@@ -69,9 +69,11 @@ Encoding rules:
 - Reserved fields must be written as zero and rejected when non-zero unless a
   later protocol version assigns them.
 
-SLR3 v6 encodes the following `CallConfigWire` fields in order.
-Every TASK carries both the L0 switch and the per-physical-subcore ring size.
-A size of zero leaves the size unspecified. Positive sizes are expressed in MiB.
+SLR3 v7 encodes the following `CallConfigWire` fields in order.
+Every TASK carries the L0 switch, the per-physical-subcore ring size, and the
+per-dispatch A5 HBG Calendar PGO mode (`0 = default`, `1 = graph_only`,
+`2 = disabled`). A ring size of zero leaves the size unspecified; positive
+sizes are expressed in MiB.
 
 ```text
 aicpu_thread_num: int32
@@ -82,16 +84,16 @@ enable_pmu: int32
 enable_dep_gen: int32
 enable_scope_stats: int32
 core_swimlane_ring_size_mib: int32
+calendar_pgo_mode: int32
 output_prefix: string(max=1024)
 ```
 
 The local codec implementation in `src/common/hierarchical/remote_wire.*`
 encodes these fields explicitly and rejects drift through decode-time bounds
 checks. The local fork/shm mailbox copies the packed `CallConfig` directly.
-Mailbox task protocol v8 stores `enable_core_swimlane` at byte offset 8 and
-`core_swimlane_ring_size_mib` at byte offset 28. This moves `runtime_env` from offset
-24 to 32 and shifts `output_prefix` by eight bytes. The v7 and v8 mailbox
-layouts are incompatible.
+Mailbox task protocol v9 stores `calendar_pgo_mode` at byte offset 32 with four
+reserved bytes at offset 36 so `runtime_env` remains 8-byte aligned at offset
+40.
 
 A remote TASK argument is a `TensorWire`, defined with the rest of the TASK
 payload below.

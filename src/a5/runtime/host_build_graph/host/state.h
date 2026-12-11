@@ -423,9 +423,12 @@ inline int publish_calendar_state(
         auto cache = std::static_pointer_cast<CalendarCache>(
             api->acquire_callable_host_state(callable_id, CallableHostStateKind::CalendarCache, make_calendar_cache)
         );
+        const auto pgo_mode = api->calendar_pgo_mode();
+        const bool use_ordinary_cache = cache != nullptr && pgo_mode == CalendarPgoMode::Default;
+        const bool use_graph_cache = cache != nullptr && pgo_mode != CalendarPgoMode::Disabled;
         const auto *phase_group = api->calendar_phase_group();
         std::optional<uint64_t> outer_signature_id;
-        if (cache != nullptr &&
+        if (use_ordinary_cache &&
             (phase_group != nullptr || std::any_of(phases.begin(), phases.end(), [](const auto &phase) {
                  return phase.invocation < 0;
              }))) {
@@ -452,7 +455,8 @@ inline int publish_calendar_state(
             const auto &phase = phases[n];
             auto &entry = range_inputs[n];
             entry.phase = &phase;
-            if (cache == nullptr) {
+            const bool cache_phase = phase.invocation < 0 ? use_ordinary_cache : use_graph_cache;
+            if (!cache_phase) {
                 auto initial = std::make_shared<CalendarPlan>();
                 if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}))
                     break;

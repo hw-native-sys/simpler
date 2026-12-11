@@ -121,4 +121,23 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry_alternate(
     aicpu_orchestration_entry(args);
 }
 
+__attribute__((visibility("default"))) void aicpu_orchestration_entry_prefill_mixed(const ChipTaskArgs &args) {
+    const BlockCount blocks(static_cast<int32_t>(args.scalar<int64_t>(0)));
+    const auto graph_id = args.scalar<uint64_t>(1);
+    const auto mark = args.scalar<int64_t>(2);
+    const auto bucket = args.scalar<int64_t>(3);
+    const auto outer_mark = args.scalar<int64_t>(5);
+    submit_graph(graph_id, args.tensor(0).ref(), blocks, mark, bucket);
+
+    CoreTaskArgs outer_stamp;
+    outer_stamp.add_inout(args.tensor(1).ref());
+    outer_stamp.launch_spec.set_block_num(blocks.value);
+    rt_submit_aic_task(0, outer_stamp);
+
+    CoreTaskArgs outer_mark_task;
+    outer_mark_task.add_inout(args.tensor(1).ref());
+    outer_mark_task.add_scalar(outer_mark);
+    rt_submit_aiv_task(1, outer_mark_task);
+}
+
 }  // extern "C"
