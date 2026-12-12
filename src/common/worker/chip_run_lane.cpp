@@ -1223,8 +1223,9 @@ struct ChipRunLaneState {
      *         stopped admitting, lost its worker, or this run is no longer the
      *         front it was waiting as.
      */
-    bool
-    park_for_credit(std::unique_lock<std::mutex> &lk, const std::shared_ptr<ChipRunState> &run, int caller_budget_ms) {
+    bool park_for_credit(
+        std::unique_lock<std::timed_mutex> &lk, const std::shared_ptr<ChipRunState> &run, int caller_budget_ms
+    ) {
         const uint64_t seen = run->credit_blocked_generation;
         int budget = credit_wait_budget_ms(run);
         if (caller_budget_ms >= 0 && caller_budget_ms < budget) budget = caller_budget_ms;
@@ -1289,8 +1290,8 @@ struct ChipRunLaneState {
     // Immutable across fork; read before mu or the mutable worker pointer.
     const pid_t process_id{getpid()};
     ChipWorker *worker;
-    mutable std::mutex mu;
-    std::condition_variable resource_changed;
+    mutable std::timed_mutex mu;
+    std::condition_variable_any resource_changed;
     std::deque<std::shared_ptr<ChipRunState>> fifo;
     std::vector<std::shared_ptr<ChipRunState>> completed;
     // The observed run that retired the last active execution owns the idle streams until finish().
@@ -1314,7 +1315,7 @@ ChipRun::ChipRun(std::shared_ptr<ChipRunLaneState> lane, std::shared_ptr<ChipRun
 bool ChipRun::done() {
     if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();
-    std::unique_lock<std::mutex> lk(lane_->mu, std::try_to_lock);
+    std::unique_lock lk(lane_->mu, std::try_to_lock);
     if (!lk.owns_lock()) return false;
     if (run_->owner == ChipRunOwner::Caller) return run_->native_context_destroyed && run_->caller_last_use_proven;
     return lane_->progress(run_);
@@ -1323,7 +1324,7 @@ bool ChipRun::done() {
 bool ChipRun::progress_observation() {
     if (!lane_ || !run_) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();
-    std::lock_guard<std::mutex> lock(lane_->mu);
+    std::lock_guard lock(lane_->mu);
     if (run_->owner != ChipRunOwner::Lane) throw std::logic_error("cooperative observation requires lane ownership");
     return lane_->progress(run_, /*observation_requested=*/true);
 }
@@ -1333,7 +1334,7 @@ bool ChipRun::retire_framework(bool wait_for_own_completion, Deadline deadline) 
     lane_->validate_process();
     while (true) {
         {
-            std::lock_guard<std::mutex> lock(lane_->mu);
+            std::lock_guard lock(lane_->mu);
             if (run_->owner != ChipRunOwner::FrameworkObserver)
                 throw std::logic_error("run has no framework observation owner");
             if (run_->framework_transferred) return true;
@@ -1381,15 +1382,24 @@ bool ChipRun::retire_framework(bool wait_for_own_completion, Deadline deadline) 
 bool ChipRun::framework_transferred() const {
     if (!lane_ || !run_) return false;
     lane_->validate_process();
-    std::lock_guard<std::mutex> lock(lane_->mu);
+    std::lock_guard lock(lane_->mu);
     return run_->framework_transferred;
 }
 
 bool ChipRun::wait_until(Deadline deadline) {
     if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();
+    const bool unbounded = deadline == Deadline::max();
+    // Another observer may hold the lane throughout a blocking native wait.
+    auto lock_lane = [&] {
+        std::unique_lock lock(lane_->mu, std::defer_lock);
+        if (unbounded) lock.lock();
+        else lock.try_lock_until(deadline);
+        return lock;
+    };
     {
-        std::unique_lock<std::mutex> lock(lane_->mu);
+        auto lock = lock_lane();
+        if (!lock) return false;
         if (lane_->retention_fenced && run_->phase == ChipRunState::Phase::TERMINAL) {
             lane_->rethrow_run_error(run_);
             return true;
@@ -1415,11 +1425,11 @@ bool ChipRun::wait_until(Deadline deadline) {
             return complete;
         }
     }
-    const bool unbounded = deadline == Deadline::max();
     while (true) {
         std::shared_ptr<ChipRunState> blocked_front;
         {
-            std::unique_lock<std::mutex> lk(lane_->mu);
+            auto lk = lock_lane();
+            if (!lk) return false;
             lane_->require_reclamation_allowed();
             if (run_->owner == ChipRunOwner::FrameworkObserver && run_->error != nullptr &&
                 !run_->native_context_destroyed) {
@@ -1443,8 +1453,7 @@ bool ChipRun::wait_until(Deadline deadline) {
                 lane_->rethrow_run_error(run_);
                 return true;
             }
-            if (lane_->launch_observer && !run_->crossed_launch_fence) {
-                if (!unbounded && Clock::now() >= deadline) return false;
+            if (unbounded && lane_->launch_observer && !run_->crossed_launch_fence) {
                 lane_->finish(lane_->launch_observer);
                 continue;
             }
@@ -1470,7 +1479,8 @@ bool ChipRun::wait_until(Deadline deadline) {
                     std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
                 caller_budget_ms = left <= 0 ? 0 : static_cast<int>(left);
             }
-            std::unique_lock<std::mutex> lk(lane_->mu);
+            auto lk = lock_lane();
+            if (!lk) return false;
             (void)lane_->park_for_credit(lk, blocked_front, caller_budget_ms);
         }
         if (Clock::now() >= deadline) return false;
@@ -1479,13 +1489,13 @@ bool ChipRun::wait_until(Deadline deadline) {
 
 ChipRun::Deadline ChipRun::credit_deadline_for_test() const {
     if (lane_ == nullptr || run_ == nullptr) return Deadline{};
-    std::lock_guard<std::mutex> lk(lane_->mu);
+    std::lock_guard lk(lane_->mu);
     return run_->credit_deadline_set ? run_->credit_deadline : Deadline{};
 }
 
 void ChipRun::expire_credit_deadline_for_test() {
     if (lane_ == nullptr || run_ == nullptr) return;
-    std::lock_guard<std::mutex> lk(lane_->mu);
+    std::lock_guard lk(lane_->mu);
     run_->credit_deadline_set = true;
     run_->credit_deadline = Clock::now() - std::chrono::milliseconds(1);
 }
@@ -1493,7 +1503,7 @@ void ChipRun::expire_credit_deadline_for_test() {
 void ChipRun::activate() {
     if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();
-    std::lock_guard<std::mutex> lk(lane_->mu);
+    std::lock_guard lk(lane_->mu);
     if (run_->owner == ChipRunOwner::Caller)
         throw std::logic_error("the caller owns submission and finalization of this run");
     if (run_->phase == ChipRunState::Phase::TERMINAL) {
@@ -1513,7 +1523,7 @@ void ChipRun::bind_peer_cancel(const int32_t *request) {
     if (lane_ == nullptr || run_ == nullptr || request == nullptr)
         throw std::runtime_error("invalid peer cancel binding");
     lane_->validate_process();
-    std::lock_guard<std::mutex> lk(lane_->mu);
+    std::lock_guard lk(lane_->mu);
     // Eager successor preparation can finish with an error before submit returns its handle.
     if (run_->phase == ChipRunState::Phase::TERMINAL && !run_->crossed_launch_fence) lane_->rethrow_run_error(run_);
     if (run_->phase != ChipRunState::Phase::QUEUED && run_->phase != ChipRunState::Phase::PREPARED)
@@ -1527,7 +1537,7 @@ void ChipRun::bind_peer_cancel(const int32_t *request) {
 void ChipRun::abandon() {
     if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();
-    std::lock_guard<std::mutex> lk(lane_->mu);
+    std::lock_guard lk(lane_->mu);
     if (run_->owner == ChipRunOwner::Caller)
         throw std::logic_error("the caller owns submission and finalization of this run");
     if (run_->phase == ChipRunState::Phase::TERMINAL) return;
@@ -1562,35 +1572,35 @@ void ChipRun::abandon() {
 bool ChipRun::launched() const {
     if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();
-    std::lock_guard<std::mutex> lk(lane_->mu);
+    std::lock_guard lk(lane_->mu);
     return run_->crossed_launch_fence;
 }
 
 bool ChipRun::execution_ended() const {
     if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();
-    std::lock_guard<std::mutex> lk(lane_->mu);
+    std::lock_guard lk(lane_->mu);
     return run_->phase == ChipRunState::Phase::ENDED;
 }
 
 bool ChipRun::lane_poisoned() const {
     if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();
-    std::lock_guard<std::mutex> lk(lane_->mu);
+    std::lock_guard lk(lane_->mu);
     return lane_->poison != nullptr;
 }
 
 bool ChipRun::owner_recovery_required() const {
     if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();
-    std::lock_guard<std::mutex> lk(lane_->mu);
+    std::lock_guard lk(lane_->mu);
     return !run_->native_context_destroyed || !run_->caller_last_use_proven;
 }
 
 void ChipRun::finalize_after_last_use() {
     if (!run_) return;
     lane_->validate_process();
-    std::lock_guard<std::mutex> lock(lane_->mu);
+    std::lock_guard lock(lane_->mu);
     if (run_->owner != ChipRunOwner::Caller) throw std::logic_error("run has no caller-owned lifetime");
     if (run_->native_context_destroyed) return;
     if (run_->native_run.run_epoch == 0) lane_->rethrow_run_error(run_);
@@ -1612,14 +1622,14 @@ void ChipRun::finalize_after_last_use() {
 bool ChipRun::carrier_retired_for_submission() const {
     if (lane_ == nullptr || run_ == nullptr) return true;
     lane_->validate_process();
-    std::lock_guard<std::mutex> lock(lane_->mu);
+    std::lock_guard lock(lane_->mu);
     return run_->native_context_destroyed;
 }
 
 ChipRunPreparationDisposition ChipRun::preparation_disposition() const {
     if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();
-    std::lock_guard<std::mutex> lk(lane_->mu);
+    std::lock_guard lk(lane_->mu);
     return run_->disposition;
 }
 
@@ -1638,7 +1648,7 @@ ChipRun ChipRunLane::submit(
     NativeRunProvenance provenance
 ) {
     state_->validate_process();
-    std::lock_guard<std::mutex> lk(state_->mu);
+    std::lock_guard lk(state_->mu);
     try {
         state_->require_usable();
     } catch (const ExecutionContextRefused &) {
@@ -1734,7 +1744,7 @@ ChipRun ChipRunLane::submit(
     std::shared_ptr<ChipRunCancelFlag> peer_cancel
 ) {
     state_->validate_process();
-    std::unique_lock<std::mutex> lk(state_->mu);
+    std::unique_lock lk(state_->mu);
     state_->require_usable();
     if (caller_stream != nullptr) state_->worker->validate_caller_stream(caller_stream);
     if (state_->generations.empty()) throw std::runtime_error("chip run lane has no runtime slots");
@@ -1859,7 +1869,7 @@ ChipRun ChipRunLane::submit(
 
 int32_t ChipRunLane::with_callable_addition(const std::function<int32_t()> &operation) {
     state_->validate_process();
-    std::lock_guard<std::mutex> lock(state_->mu);
+    std::lock_guard lock(state_->mu);
     if (state_->closed || state_->worker == nullptr) throw std::runtime_error("chip run lane is closed");
     state_->worker->validate_execution_context();
     return operation();
@@ -1867,7 +1877,7 @@ int32_t ChipRunLane::with_callable_addition(const std::function<int32_t()> &oper
 
 std::pair<int, bool> ChipRunLane::observe_framework_submissions() {
     state_->validate_process();
-    std::lock_guard<std::mutex> lock(state_->mu);
+    std::lock_guard lock(state_->mu);
     state_->require_reclamation_allowed();
     if (state_->worker == nullptr) throw std::runtime_error("chip run lane has no observation owner");
     return state_->observe_framework();
@@ -1875,7 +1885,7 @@ std::pair<int, bool> ChipRunLane::observe_framework_submissions() {
 
 void ChipRunLane::drain() {
     state_->validate_process();
-    std::unique_lock<std::mutex> lk(state_->mu);
+    std::unique_lock lk(state_->mu);
     state_->require_reclamation_allowed();
     if (state_->worker != nullptr) state_->worker->validate_execution_context();
     if (std::any_of(state_->fifo.begin(), state_->fifo.end(), [](const auto &run) {
@@ -1912,7 +1922,7 @@ void ChipRunLane::close(bool report_run_error) {
     // between the read and the call, and released again before the gate is
     // touched — `close_credit_gate` drains callers who need that mutex.
     {
-        std::lock_guard<std::mutex> validate(state_->mu);
+        std::lock_guard validate(state_->mu);
         state_->require_reclamation_allowed();
         if (state_->worker != nullptr) state_->worker->validate_execution_context();
         if (std::any_of(state_->fifo.begin(), state_->fifo.end(), [](const auto &run) {
@@ -1933,7 +1943,7 @@ void ChipRunLane::close(bool report_run_error) {
     // only once detaching is a fact.
     (void)close_credit_gate(state_->credit_gate);
 
-    std::unique_lock<std::mutex> lk(state_->mu);
+    std::unique_lock lk(state_->mu);
     if (state_->closed) {
         if (report_run_error && state_->poison != nullptr) std::rethrow_exception(state_->poison);
         return;
@@ -1958,7 +1968,7 @@ void ChipRunLane::close(bool report_run_error) {
 
 void ChipRunLane::detach_after_failed_teardown(std::exception_ptr error) noexcept {
     if (!state_->in_current_process()) return;
-    std::lock_guard<std::mutex> lk(state_->mu);
+    std::lock_guard lk(state_->mu);
     state_->closed = true;
     state_->poison = error;
     auto terminalize = [&](const auto &runs) {
@@ -1974,7 +1984,7 @@ void ChipRunLane::detach_after_failed_teardown(std::exception_ptr error) noexcep
 }
 
 void ChipRunLane::stop_admission_for_close() {
-    std::lock_guard<std::mutex> lk(state_->mu);
+    std::lock_guard lk(state_->mu);
     if (std::any_of(state_->fifo.begin(), state_->fifo.end(), [](const auto &run) {
             return run->owner == ChipRunOwner::Caller;
         }))
@@ -1985,7 +1995,7 @@ void ChipRunLane::stop_admission_for_close() {
 
 void ChipRunLane::stop_admission() noexcept {
     if (!state_->in_current_process()) return;
-    std::lock_guard<std::mutex> lk(state_->mu);
+    std::lock_guard lk(state_->mu);
     state_->admission_stopped = true;
     if (state_->retention_fenced) return;
     try {
@@ -1998,7 +2008,7 @@ void ChipRunLane::stop_admission() noexcept {
 
 void ChipRunLane::fence_admission() noexcept {
     if (!state_->in_current_process()) return;
-    std::lock_guard<std::mutex> lock(state_->mu);
+    std::lock_guard lock(state_->mu);
     state_->admission_stopped = true;
     state_->retention_fenced = true;
     state_->resource_changed.notify_all();
@@ -2006,12 +2016,12 @@ void ChipRunLane::fence_admission() noexcept {
 
 void ChipRunLane::release_terminal_fence() noexcept {
     if (!state_->in_current_process()) return;
-    std::lock_guard<std::mutex> lock(state_->mu);
+    std::lock_guard lock(state_->mu);
     state_->retention_fenced = false;
 }
 
 bool ChipRunLane::poisoned() const {
     state_->validate_process();
-    std::lock_guard<std::mutex> lk(state_->mu);
+    std::lock_guard lk(state_->mu);
     return state_->poison != nullptr;
 }

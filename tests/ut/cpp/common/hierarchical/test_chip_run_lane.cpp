@@ -851,7 +851,7 @@ TEST(ChipRunLaneTest, WaitUntilFinishesFrontBeforeLaunchingPreparedSuccessor) {
     worker.finalize();
 }
 
-TEST(ChipRunLaneTest, WaitingForSuccessorFinishesItsObservedPredecessor) {
+TEST(ChipRunLaneTest, OnlyAnUnboundedSuccessorWaitFinishesItsObservedPredecessor) {
     ChipWorker worker;
     prime_worker(worker);
     worker.observes_shared_streams_fn_ = [](void *, void *) {
@@ -865,7 +865,9 @@ TEST(ChipRunLaneTest, WaitingForSuccessorFinishesItsObservedPredecessor) {
     EXPECT_FALSE(second.done());
     EXPECT_FALSE(second.launched());
     g_complete[1] = true;
-    EXPECT_TRUE(second.wait_until(ChipRun::Clock::now() + std::chrono::seconds(1)));
+    EXPECT_FALSE(second.wait_until(ChipRun::Clock::now() + std::chrono::milliseconds(20)));
+    EXPECT_FALSE(second.launched());
+    EXPECT_TRUE(second.wait_until(ChipRun::Deadline::max()));
     EXPECT_EQ(
         g_events, (std::vector<std::string>{
                       "prepare0", "launch0", "prepare1", "wait0", "finalize0", "launch1", "wait1", "finalize1"
@@ -1094,11 +1096,12 @@ TEST(ChipRunLaneTest, DirectGenerationDoesNotConsumeTheFirstPipelineLease) {
     worker.finalize();
 }
 
-TEST(ChipRunLaneTest, DoneReturnsPendingWhileAnotherObserverHoldsTheLane) {
+TEST(ChipRunLaneTest, PollAndBoundedWaitReturnWhileAnotherObserverHoldsTheLane) {
     ChipWorker worker;
     prime_worker(worker);
     ChipRunLane lane(worker);
     ChipRun run = lane.submit(1, ChipStorageTaskArgs{}, CallConfig{});
+    ChipRun successor = lane.submit(2, ChipStorageTaskArgs{}, CallConfig{});
     {
         std::lock_guard<std::mutex> lock(g_wait_mu);
         g_release_wait = false;
@@ -1114,7 +1117,8 @@ TEST(ChipRunLaneTest, DoneReturnsPendingWhileAnotherObserverHoldsTheLane) {
         });
     }
     auto poller = std::async(std::launch::async, [&] {
-        return run.done();
+        EXPECT_FALSE(run.done());
+        return successor.wait_until(ChipRun::Clock::now() + std::chrono::milliseconds(20));
     });
     const auto polled = poller.wait_for(std::chrono::seconds(5));
     {
@@ -1128,6 +1132,7 @@ TEST(ChipRunLaneTest, DoneReturnsPendingWhileAnotherObserverHoldsTheLane) {
     EXPECT_FALSE(poller.get());
     EXPECT_TRUE(waiter.get());
     EXPECT_TRUE(run.done());
+    EXPECT_TRUE(successor.wait_until(ChipRun::Deadline::max()));
 }
 
 TEST(ChipRunLaneTest, DirectCapacityTwoPreparesSuccessorAndBackpressuresThird) {
