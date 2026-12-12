@@ -27,7 +27,7 @@ LANES = ("SCALAR", "VECTOR", "CUBE", "MTE1", "MTE2", "MTE3", "FIXP")
 CORE_FREQUENCY_FIELDS = {1: "aic_frequency_hz", 2: "aiv_frequency_hz"}
 MAX_PHYSICAL_CORES = 108  # A5 PLATFORM_MAX_CORES bounds the native core-type array.
 _CAPTURE_FILENAME = "core_swimlane.bin"
-_CAPTURE_MAGIC = b"CSWIM001"
+_CAPTURE_MAGIC = b"CSWIM002"
 _CAPTURE_TRAILER = struct.Struct("<Q8s")
 _MAX_METADATA_BYTES = 1 << 20  # Fixed-size fields for at most 108 physical cores.
 
@@ -65,6 +65,8 @@ def _read_capture(stream: BinaryIO) -> dict:
     if not isinstance(metadata, dict) or not isinstance(metadata.get("cores"), list) or not metadata["cores"]:
         raise ValueError("Core Swimlane capture has no core metadata")
 
+    _uint64(metadata, "execution_sequence", minimum=1)
+    _uint64(metadata, "recording_key", minimum=1)
     seen = set()
     remaining = payload_size
     for core in metadata["cores"]:
@@ -109,7 +111,7 @@ def _decode_records(stream: BinaryIO, metadata: dict, decoder_library: Path, scr
     export.restype = ctypes.c_bool
     aic_hz = _uint64(metadata, "aic_frequency_hz")
     aiv_hz = _uint64(metadata, "aiv_frequency_hz")
-    run_epoch = _uint64(metadata, "run_epoch")
+    execution_sequence = _uint64(metadata, "execution_sequence")
     cores = metadata["cores"]
     core_types = (ctypes.c_uint32 * (max(core["physical_core_id"] for core in cores) + 1))()
     for core in cores:
@@ -131,18 +133,18 @@ def _decode_records(stream: BinaryIO, metadata: dict, decoder_library: Path, scr
                     raise ValueError(f"Core Swimlane capture truncated at physical core {core_id}")
                 dest.write(block)
                 remaining -= len(block)
-        if not export(os.fsencode(scratch), run_epoch, aic_hz, aiv_hz, core_types, len(core_types)):
+        if not export(os.fsencode(scratch), execution_sequence, aic_hz, aiv_hz, core_types, len(core_types)):
             raise ValueError(f"raw Core Swimlane decode failed for physical core {core_id}")
         raw.unlink()
         records = scratch / f"core_{core_id}.events.json"
         data = json.loads(records.read_text(encoding="utf-8"))
         records.unlink()
-        if data.get("format") != "simpler_a5_l0_events_v2":
+        if data.get("format") != "simpler_a5_l0_events_v3":
             raise ValueError("incompatible Core Swimlane decoder library; use the A5 decoder built with this tool")
         if (
             data["physical_core_id"] != core_id
             or data["raw_file"] != raw.name
-            or data["run_epoch"] != run_epoch
+            or data["execution_sequence"] != execution_sequence
             or data["raw_bytes"] != size
             or data["core_frequency_hz"] != _uint64(metadata, CORE_FREQUENCY_FIELDS[core["core_type"]])
         ):
@@ -195,8 +197,9 @@ def _capture_metadata(capture: dict, sys_hz: int) -> dict:
     )
     transport_complete = False if incomplete_cores else capture.get("raw_transport_complete")
     metadata = {
-        "format": "simpler_a5_core_swimlane_v1",
-        "run_epoch": capture["run_epoch"],
+        "format": "simpler_a5_core_swimlane_v2",
+        "execution_sequence": _uint64(capture, "execution_sequence"),
+        "recording_key": _uint64(capture, "recording_key"),
         "system_counter_frequency_hz": sys_hz,
         "capture_complete": capture.get("capture_complete"),
         "raw_transport_complete": transport_complete,

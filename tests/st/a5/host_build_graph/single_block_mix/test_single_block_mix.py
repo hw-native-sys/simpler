@@ -141,6 +141,8 @@ class TestSingleBlockMixHostBuildGraphA5(SceneTestCase):
 
 def _check_mix_payloads(manifest, payload, level, args, params):
     assert manifest["dump_args_level"] == level
+    assert type(manifest["execution_sequence"]) is int and manifest["execution_sequence"] > 0
+    assert manifest["execution_status"] == 0
     assert manifest["dropped_records_complete"] is True and manifest["dropped_records"] == 0
     assert not manifest.get("counts_unknown", False)
     assert not manifest.get("host_discarded_args", 0) and not manifest.get("metadata_discarded_records", 0)
@@ -151,8 +153,7 @@ def _check_mix_payloads(manifest, payload, level, args, params):
         assert records == [] and manifest["total_args"] == 0 and payload == b""
         return
     assert len(records) == manifest["total_args"] == TASK_COUNT * 9
-    epochs = {record["run_epoch"] for record in records}
-    assert len(epochs) == 1 and all(type(epoch) is int and epoch > 0 for epoch in epochs)
+    assert {record["run_epoch"] for record in records} == {0}
     inputs = (args.a, args.b, None, args.d, args.e, None, args.g, args.h, None)
     outputs = {2: args.c, 5: args.f, 8: args.i}
     seen, intervals = set(), []

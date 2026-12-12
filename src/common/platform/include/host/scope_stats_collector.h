@@ -61,6 +61,7 @@
 #include <array>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -69,6 +70,7 @@
 
 #include "common/platform_config.h"
 #include "common/scope_stats.h"
+#include "common/dfx_execution.h"
 #include "common/unified_log.h"
 #include "host/collected_record.h"
 #include "host/diagnostic_run_banks.h"
@@ -86,6 +88,9 @@ struct ScopeStatsReadyBufferInfo {
     void *dev_buffer_ptr;
     void *host_buffer_ptr;
     uint32_t buffer_seq;
+    uint64_t recording_key{0};
+    uint64_t execution_sequence{0};
+    uint32_t record_count{0};
 };
 
 /**
@@ -131,6 +136,11 @@ struct ScopeStatsModule {
             );
             return std::nullopt;
         }
+        if ((entry.recording_key & DFX_RECORDING_KEY_TAG) != 0 &&
+            (entry.execution_sequence == 0 || entry.record_count > PLATFORM_SCOPE_STATS_RECORDS_PER_BUFFER)) {
+            LOG_ERROR("ScopeStatsModule: invalid ready entry execution identity or record count");
+            return std::nullopt;
+        }
         ScopeStatsBufferState *state = get_scope_stats_buffer_state(shm, static_cast<int>(entry.instance_index));
         profiling_common::EntrySite<ScopeStatsModule> site;
         site.kind = 0;
@@ -141,6 +151,9 @@ struct ScopeStatsModule {
         site.info.dev_buffer_ptr = reinterpret_cast<void *>(entry.buffer_ptr);
         site.info.host_buffer_ptr = nullptr;  // filled by ProfilerAlgorithms
         site.info.buffer_seq = entry.buffer_seq;
+        site.info.recording_key = entry.recording_key;
+        site.info.execution_sequence = entry.execution_sequence;
+        site.info.record_count = entry.record_count;
         return site;
     }
 
@@ -263,6 +276,8 @@ public:
     );
     /** After producer stop, settle pool readers; writer failure remains diagnostic loss. */
     int close_recorded_window(uint64_t run_epoch);
+    int close_execution_window(uint64_t key, const std::vector<DfxExecutionEndRecord> &ends);
+    bool settle_execution_end(uint64_t key, const DfxExecutionEndRecord &end);
     bool recorded_window_open(uint64_t run_epoch) const;
     bool recorded_windows_open() const;
 
@@ -472,6 +487,8 @@ private:
     // Bound by begin_run, including producerless runs; direct legacy collectors
     // without an admission retain their existing identity-observation behavior.
     std::optional<uint64_t> ordinary_run_epoch_;
+    std::optional<DfxExecutionEndRecord> ordinary_execution_end_;
+    uint64_t ordinary_execution_buffers_{0};
     uint64_t total_collected_ = 0;
     uint64_t refused_records_ = 0;
 
@@ -496,6 +513,13 @@ private:
         simpler::dfx::scope_stats_runs::RecordBlocks records;
         uint64_t received{0};
         uint64_t refused{0};
+        std::map<uint64_t, simpler::dfx::scope_stats_runs::ExecutionReceipt> executions;
+        size_t execution_metadata_bytes{0};
+
+        size_t release() noexcept {
+            executions.clear();
+            return records.release() + std::exchange(execution_metadata_bytes, 0);
+        }
     };
     std::array<RunReceipts, simpler::dfx::runs::kMaxOpenEpochs> run_receipts_{};
     // Records that arrived stamped with a run this collector holds no open
@@ -521,6 +545,7 @@ private:
 
     /** Claim `run_epoch` its own receipts. False when every entry is in use. */
     bool open_run_receipts(uint64_t run_epoch);
+    simpler::dfx::scope_stats_runs::ExecutionReceipt *execution_receipt(RunReceipts &owner, uint64_t sequence);
     /** Hand one run its receipts and close its entry. */
     bool take_run_receipts(uint64_t run_epoch, simpler::dfx::scope_stats_runs::RunExport *into);
     /** Release one run's receipts without publishing them. */
@@ -531,7 +556,7 @@ private:
     ScopeStatsDataHeader *scope_stats_header() const { return get_scope_stats_header(shm_host_); }
     ScopeStatsBufferState *scope_stats_state(int idx = 0) const { return get_scope_stats_buffer_state(shm_host_, idx); }
 
-    void append_buffer_records(const void *buf_host_ptr);
+    void append_buffer_records(const void *buf_host_ptr, const ScopeStatsReadyBufferInfo *info = nullptr);
 
     /**
      * Render host-owned artifact values. `extra` describes retained collection
@@ -543,7 +568,8 @@ private:
         std::FILE *fp, const simpler::dfx::scope_stats_runs::DeviceSnapshot &device,
         const simpler::dfx::scope_stats_runs::RecordBlocks &records,
         const simpler::dfx::scope_stats_runs::Collection *extra,
-        const simpler::dfx::scope_stats_runs::CapacityMetadata *host_only_capacities = nullptr
+        const simpler::dfx::scope_stats_runs::CapacityMetadata *host_only_capacities = nullptr,
+        uint32_t archive_index = 0
     );
 
     /** Read the shared mirror only while establishing a checked terminal snapshot. */
@@ -576,6 +602,7 @@ private:
     struct Slot {
         SlotState state{SlotState::Free};
         bool recorded_window{false};
+        std::optional<DfxExecutionEndRecord> program_execution_end;
         uint64_t run_epoch{0};
         std::string output_dir;
         simpler::dfx::scope_stats_runs::CapacityMetadata capacities;
@@ -621,13 +648,20 @@ private:
     );
 
     /** `run_close`'s body, wrapped by the boundary's exception guard. */
-    void run_close_locked_path(uint64_t run_epoch, bool device_execution_complete);
+    int close_recording(uint64_t key, const std::vector<DfxExecutionEndRecord> *ends);
+    void run_close_locked_path(
+        uint64_t run_epoch, bool device_execution_complete, const std::vector<DfxExecutionEndRecord> *ends = nullptr
+    );
 
     void quarantine_locked(uint64_t run_epoch, const char *detail);
     void writer_loop();
     void ensure_writer_started();
     void stop_writer();
-    int publish_export(const simpler::dfx::scope_stats_runs::RunExport &data);
+    int publish_export(
+        const simpler::dfx::scope_stats_runs::RunExport &data, const std::filesystem::path &dir,
+        const simpler::dfx::scope_stats_runs::Collection &collection, uint32_t archive_index = 0
+    );
+    int publish_execution_exports(const simpler::dfx::scope_stats_runs::RunExport &data, bool *incomplete);
 
     std::function<void()> credit_notifier_;
     simpler::dfx::credit::RunTerminalBanks terminal_banks_{};

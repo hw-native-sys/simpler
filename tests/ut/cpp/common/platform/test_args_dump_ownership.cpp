@@ -50,6 +50,7 @@
 
 #include "aicpu/args_dump_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "common/args_dump.h"
 #include "common/memory_barrier.h"
 #include "host/args_dump_collector.h"
@@ -298,6 +299,7 @@ struct OwnershipFixture {
         set_dump_args_enabled(false);
         set_platform_dump_base(0);
         set_platform_run_result(0, 0);
+        simpler::dfx::device_execution::current.recording_key = 0;
         collector.finish_retained_runs();
         collector.stop();
         (void)collector.finalize(nullptr, ownership_free);
@@ -325,6 +327,7 @@ struct OwnershipFixture {
      */
     void produce(uint64_t epoch, int args, bool flush_at_end = true) {
         set_platform_run_result(/*region_base=*/0, epoch);
+        simpler::dfx::device_execution::current.recording_key = epoch;
         dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
         for (int i = 0; i < args; i++)
             record_tensor(0x900 + i, static_cast<uint32_t>(i));
@@ -441,6 +444,7 @@ TEST(ArgsDumpOwnership, ACloseReturnsOnlyAfterEveryPublishedBufferIsReceived) {
 
     ASSERT_TRUE(fx.begin(2301, fx.root.prefix("run-a")));
     set_platform_run_result(/*region_base=*/0, 2301);
+    simpler::dfx::device_execution::current.recording_key = 2301;
     dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
     for (int i = 0; i < kRecords; i++)
         fx.record_tensor(0xA00 + i, static_cast<uint32_t>(i % 8));
@@ -494,6 +498,7 @@ TEST(ArgsDumpOwnership, EachRecordHoldsItsOwnTasksDataAtItsOwnInstant) {
 
     ASSERT_TRUE(fx.begin(2501, fx.root.prefix("run-a")));
     set_platform_run_result(/*region_base=*/0, 2501);
+    simpler::dfx::device_execution::current.recording_key = 2501;
     dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
 
     // Task A: input is 11, and A writes 22 over the same buffer.
@@ -787,6 +792,7 @@ TEST(ArgsDumpRunTerminal, AClaimedRunThatRecordedNothingIsAProvedEmptyManifest) 
     MappedOwnershipFixture fx("mapped-claimed-empty");
     ASSERT_TRUE(fx.begin(6801, fx.root.prefix("run-a")));
     set_platform_run_result(/*region_base=*/0, 6801);
+    simpler::dfx::device_execution::current.recording_key = 6801;
     dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
     dump_args_close_run(kLane);
     EXPECT_EQ(fx.close(6801), 0) << "a producer that claimed the run and settled zeroes was read as unproved";
@@ -1016,6 +1022,7 @@ TEST(ArgsDumpOwnership, OrdinaryPayloadAllocationLossSettlesButFailsQuality) {
     OwnershipFixture fx("ordinary-allocation-loss", false);
     fx.collector.begin_run(fx.root.prefix("ordinary").string(), DumpArgsLevel::FULL, 7202);
     set_platform_run_result(0, 7202);
+    simpler::dfx::device_execution::current.recording_key = 7202;
     dump_args_init(1, DumpArgsLevel::FULL);
     std::vector<int32_t> payload(257, 123);
     ArgsDumpInfo info{};
@@ -1051,6 +1058,7 @@ TEST(ArgsDumpOwnership, OrdinaryPayloadAllocationLossSettlesButFailsQuality) {
     // succeeds even while the collector-wide quality report remains sticky.
     fx.collector.begin_run(fx.root.prefix("ordinary-empty").string(), DumpArgsLevel::FULL, 7203);
     set_platform_run_result(0, 7203);
+    simpler::dfx::device_execution::current.recording_key = 7203;
     dump_args_init(1, DumpArgsLevel::FULL);
     EXPECT_EQ(fx.collector.close_ordinary_run(true), 0);
     EXPECT_FALSE(fx.flush(&error));

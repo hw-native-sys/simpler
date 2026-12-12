@@ -141,8 +141,12 @@ class TestScopeStats(SceneTestCase):
         # outer (executor) + inner SIMPLER_SCOPE, each emitting a begin and an end
         # record → ≥4 records.
         assert len(records) >= 4, f"expected ≥4 begin/end records, got {records!r}"
+        assert meta["execution_sequence"] > 0, meta
+        assert meta["execution_status"] == meta["execution_dropped_records"] == 0, meta
+        assert meta["total"] == len(records), meta
         for rec in records:
             assert _REQUIRED_RECORD_FIELDS <= rec.keys(), f"record missing fields: {rec!r}"
+            assert rec["run_epoch"] == 0, rec
 
 
 if __name__ == "__main__":

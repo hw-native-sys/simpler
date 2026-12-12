@@ -25,7 +25,6 @@
 #include <vector>
 
 #include "common/l0_profiling.h"
-#include "worker/native_run_execution.h"
 
 // One set of BIU channels per device runner, shared by its TMR capture slots.
 class L0CaptureChannels {
@@ -82,7 +81,7 @@ public:
     L0RingSize ring_size() const { return ring_size_; }
     const std::vector<void *> &buffers() const { return buffers_; }
     L0ConfigArgs config_args(uint64_t dfx_shm) const;
-    int reset_epoch(uint64_t run_epoch, uint64_t register_table);
+    void set_register_table(uint64_t register_table) { reg_addr_table_ = register_table; }
     int read_terminal_snapshot(const std::atomic<bool> *abandon = nullptr);
     bool terminal_range(size_t core, L0RingRange *range) const;
     bool copied_snapshots(size_t core, L0CoreRegSnapshot &start, L0CoreEndSnapshot &end) const;
@@ -90,11 +89,9 @@ public:
     bool active() const { return device_id_ >= 0; }
     int device_id() const { return device_id_; }
     bool device_io_failed() const { return device_io_failed_; }
-    uint64_t run_epoch() const { return run_epoch_; }
 
 private:
     int device_id_{-1};
-    uint64_t run_epoch_{0};
     uint64_t reg_addr_table_{0};
     Free free_;
     L0RingSize ring_size_;
@@ -123,13 +120,12 @@ public:
         int device_id, int core_count, L0RingSize size, Alloc alloc_cb, Free free_cb,
         const std::vector<void *> *paired_rings = nullptr
     );
-    int prepare_slot(const NativeRunIdentity &identity, uint64_t register_table);
-    int
-    start_slot(const NativeRunIdentity &identity, const std::string &output_prefix, const L0CaptureChannels &channels);
-    int collect_slot(const NativeRunIdentity &identity, const std::atomic<bool> *abandon = nullptr);
-    int withdraw_slot(const NativeRunIdentity &identity, bool session_stopped = false);
+    int initialize_device_slot(uint64_t register_table, L0ConfigArgs &config);
+    int collect_device_slot(
+        uint64_t execution_sequence, uint64_t recording_key, const std::string &output_prefix,
+        const L0CaptureChannels &channels, bool continuous, const std::atomic<bool> *abandon
+    );
     void finalize_capture(bool abandon_device_resources);
-    int configure_run(const NativeRunIdentity &identity, const std::function<int(L0ConfigArgs &)> &launch);
 
     bool device_io_failed() const { return device_io_failed_.load(std::memory_order_acquire); }
 
@@ -141,11 +137,11 @@ private:
     bool write_capture_metadata(std::ostream &output, bool copy_ok) const;
     // Caller holds capture_mutex_; release follows producer completion or abandonment.
     int release_capture(bool abandon_device_resources);
-    void end_epoch();
+    void clear_output();
     L0CaptureSession session_;
     Free free_;
     std::mutex capture_mutex_;
-    std::optional<NativeRunIdentity> capture_owner_;
+    uint64_t execution_sequence_{0};
     uint64_t aic_frequency_hz_{0};
     uint64_t aiv_frequency_hz_{0};
     struct CoreOutput {
@@ -161,6 +157,7 @@ private:
     size_t shm_size_{0};
     std::vector<CoreOutput> outputs_;
     bool output_failed_{false};
+    uint64_t recording_key_{0};
     bool terminal_pending_{false};
     bool continuous_{false};
     std::filesystem::path output_dir_;

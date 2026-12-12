@@ -41,6 +41,7 @@
 
 #include "aicpu/args_dump_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "common/args_dump.h"
 #include "common/memory_barrier.h"
 #include "host/args_dump_collector.h"
@@ -111,6 +112,7 @@ protected:
         set_dump_args_enabled(false);
         set_platform_dump_base(0);
         set_platform_run_result(0, 0);
+        simpler::dfx::device_execution::current.recording_key = 0;
         collector_.finalize(nullptr, args_dump_test_free);
         std::filesystem::remove_all(dir_);
     }
@@ -126,6 +128,7 @@ protected:
     // collection window spanning several runs will look like.
     void run_once_without_begin_run(uint64_t epoch, int args) {
         set_platform_run_result(/*region_base=*/0, epoch);
+        simpler::dfx::device_execution::current.recording_key = epoch;
         dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
         for (int i = 0; i < args; i++) {
             record_scalar(static_cast<uint32_t>(0x500 + i), static_cast<uint32_t>(i));
@@ -212,6 +215,7 @@ TEST_F(ArgsDumpRunIdentityTest, OrdinaryPayloadAcknowledgementsRemainMonotonicAc
         SCOPED_TRACE(epoch);
         collector_.begin_run(dir_.string(), DumpArgsLevel::FULL, epoch);
         set_platform_run_result(0, epoch);
+        simpler::dfx::device_execution::current.recording_key = epoch;
         dump_args_init(1, DumpArgsLevel::FULL);
         uint32_t value = static_cast<uint32_t>(epoch);
         ArgsDumpInfo info{};
@@ -252,6 +256,7 @@ TEST_F(ArgsDumpRunIdentityTest, DeviceEntryStartsRunAccountingWithoutResettingLi
     const uint32_t head = state_->free_queue.head;
     const uint32_t tail = state_->free_queue.tail;
     set_platform_run_result(0, 81);
+    simpler::dfx::device_execution::current.recording_key = 81;
 
     dump_args_init(1, DumpArgsLevel::FULL);
 
@@ -274,6 +279,7 @@ TEST(ArgsDumpRunIdentity, UnusedCollectorLanesDoNotReportInitializationFailure) 
     set_dump_args_enabled(true);
     set_platform_dump_base(reinterpret_cast<uint64_t>(shm));
     set_platform_run_result(0, 71);
+    simpler::dfx::device_execution::current.recording_key = 71;
     collector.begin_run(dir.string(), DumpArgsLevel::FULL, 71);
     dump_args_init(1, DumpArgsLevel::FULL);
     ASSERT_NE(get_dump_buffer_state(shm, 0)->current_buf_ptr, 0u);
@@ -294,6 +300,7 @@ TEST(ArgsDumpRunIdentity, UnusedCollectorLanesDoNotReportInitializationFailure) 
     set_dump_args_enabled(false);
     set_platform_dump_base(0);
     set_platform_run_result(0, 0);
+    simpler::dfx::device_execution::current.recording_key = 0;
     collector.finalize(nullptr, args_dump_test_free);
     std::filesystem::remove_all(dir);
 }
@@ -301,6 +308,7 @@ TEST(ArgsDumpRunIdentity, UnusedCollectorLanesDoNotReportInitializationFailure) 
 TEST_F(ArgsDumpRunIdentityTest, AnUnstartedInvocationCannotRecoverItsPredecessor) {
     collector_.begin_run(dir_.string(), DumpArgsLevel::FULL, 91);
     set_platform_run_result(0, 91);
+    simpler::dfx::device_execution::current.recording_key = 91;
     dump_args_init(1, DumpArgsLevel::FULL);
     record_scalar(0x900, 0);
     ASSERT_NE(state_->current_buf_ptr, 0u);
@@ -478,6 +486,7 @@ TEST_F(ArgsDumpRunIdentityTest, APublishedBufferIsNotAlsoRetainedByTheDevice) {
     // draw the one the host has not given back.
     collector_.begin_run(dir_.string(), DumpArgsLevel::FULL, 52);
     set_platform_run_result(/*region_base=*/0, /*run_epoch=*/52);
+    simpler::dfx::device_execution::current.recording_key = /*run_epoch=*/52;
     dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
     const uint64_t acquired = state_->current_buf_ptr;
     EXPECT_NE(acquired, 0u) << "init drew nothing after the previous run released its buffer";

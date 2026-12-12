@@ -33,7 +33,7 @@ read_core_swimlane_capture(const std::filesystem::path &path, bool read_payload 
     std::array<char, 16> trailer{};
     const auto trailer_size = static_cast<std::streamoff>(trailer.size());
     if (size < trailer_size || !file.seekg(size - trailer_size).read(trailer.data(), trailer_size) ||
-        std::string_view(trailer.data() + 8, 8) != "CSWIM001") {
+        std::string_view(trailer.data() + 8, 8) != "CSWIM002") {
         ADD_FAILURE() << "Missing or invalid Core Swimlane trailer in " << path;
         return {};
     }

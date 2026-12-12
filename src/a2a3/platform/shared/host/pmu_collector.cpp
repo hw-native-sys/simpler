@@ -274,7 +274,7 @@ std::string PmuCollector::build_csv_header(const PmuEventConfig *events) const {
         header += ',';
         header += name;
     }
-    header += ",event_type,run_epoch\n";
+    header += ",event_type,run_epoch,execution_sequence\n";
     return header;
 }
 
@@ -307,6 +307,10 @@ bool PmuCollector::begin_run(const std::string &csv_path, PmuEventType event_typ
     csv_path_ = *destination;
     event_type_ = event_type;
     ordinary_run_epoch_ = run_epoch;
+    ordinary_execution_sequence_.store(0, std::memory_order_relaxed);
+    ordinary_received_buffers_.store(0, std::memory_order_relaxed);
+    ordinary_execution_mismatch_.store(false, std::memory_order_relaxed);
+    ordinary_execution_end_.reset();
 
     reset_collector_shards();
     if (csv_file_.is_open()) {
@@ -545,7 +549,7 @@ void PmuCollector::append_buffer_to_csv_shard(
             }
             rows << ',' << r.pmu_counters[k];
         }
-        rows << ',' << static_cast<uint32_t>(event_type_) << ',' << run_epoch << '\n';
+        rows << ',' << static_cast<uint32_t>(event_type_) << ',' << run_epoch << ',' << buf->execution_sequence << '\n';
     }
     if (!rows.good()) {
         LOG_ERROR("PmuCollector: failed to write CSV shard file: %s", csv_shard_paths_[shard].c_str());
@@ -624,6 +628,15 @@ bool PmuCollector::flush_collector_shards_to_csv() {
 // ---------------------------------------------------------------------------
 
 void PmuCollector::on_buffer_collected(const PmuReadyBufferInfo &info, int collector_shard) {
+    const auto *buffer = static_cast<const PmuBuffer *>(info.host_buffer_ptr);
+    if (buffer == nullptr) return;
+    if ((info.execution_sequence != 0 || buffer->execution_sequence != 0) &&
+        (info.recording_key != buffer->run_epoch || info.execution_sequence != buffer->execution_sequence ||
+         info.record_count != buffer->count)) {
+        retained_runs_.note_execution_buffer_loss(info.recording_key, info.execution_sequence, info.record_count);
+        LOG_ERROR("PMU ready descriptor and copied payload disagree");
+        return;
+    }
     // A retaining collector routes by the buffer's own run identity, so a
     // predecessor's late buffer lands in that run's file with that run's
     // columns rather than in whatever run is currently admitting.
@@ -639,6 +652,15 @@ void PmuCollector::on_buffer_collected(const PmuReadyBufferInfo &info, int colle
             collector_shard
         );
         return;
+    }
+    if (info.execution_sequence != 0) {
+        uint64_t expected = 0;
+        if ((!ordinary_execution_sequence_.compare_exchange_strong(expected, info.execution_sequence) &&
+             expected != info.execution_sequence) ||
+            info.recording_key != ordinary_run_epoch_.load(std::memory_order_relaxed)) {
+            ordinary_execution_mismatch_.store(true, std::memory_order_relaxed);
+        }
+        ordinary_received_buffers_.fetch_add(1, std::memory_order_relaxed);
     }
     append_buffer_to_csv_shard(
         static_cast<int>(info.core_index), static_cast<int>(info.thread_index), info.host_buffer_ptr, collector_shard
@@ -656,6 +678,15 @@ void PmuCollector::on_buffer_collected(const PmuReadyBufferInfo &info, int colle
 // the next run's init is its only return. Host's job here is purely accounting +
 // sanity assertion — recovering would mask AICPU flush bugs.
 
+bool PmuCollector::settle_execution_end(uint64_t key, const DfxExecutionEndRecord &end) {
+    if (retains_runs()) return retained_runs_.settle_execution_end(key, end);
+    if (key != ordinary_run_epoch_.load(std::memory_order_relaxed) || key != end.recording_key ||
+        end.execution_sequence == 0 || (end.enabled_features & dfx_feature_bit(DfxExecutionFeature::Pmu)) == 0)
+        return false;
+    ordinary_execution_end_ = end;
+    return true;
+}
+
 void PmuCollector::reconcile_counters() {
     if (shm_host_ == nullptr) return;
     // A retaining collector reconciles per epoch, at its close and in its
@@ -664,6 +695,17 @@ void PmuCollector::reconcile_counters() {
     // teardown rather than per run. Reaching here would read a successor's
     // counters and merge in place under a path an epoch owns.
     if (retains_runs()) return;
+    if (ordinary_execution_end_.has_value()) {
+        const auto &end = *ordinary_execution_end_;
+        const auto &counts = dfx_feature_end(end, DfxExecutionFeature::Pmu);
+        const uint64_t sequence = ordinary_execution_sequence_.load(std::memory_order_relaxed);
+        if (ordinary_execution_mismatch_.load(std::memory_order_relaxed) ||
+            (sequence != 0 && sequence != end.execution_sequence) ||
+            ordinary_received_buffers_.load(std::memory_order_relaxed) != counts.published_buffers || end.status != 0 ||
+            counts.status != 0) {
+            retained_runs_.note_collector_failure("ordinary PMU execution end does not match settled ready buffers");
+        }
+    }
     retained_runs_.reconcile_transport();
 
     rmb();
@@ -921,7 +963,7 @@ uint64_t PmuCollector::write_buffer_rows(
             }
             out << ',' << r.pmu_counters[k];
         }
-        out << ',' << event_type << ',' << buffer_epoch << '\n';
+        out << ',' << event_type << ',' << buffer_epoch << ',' << buf->execution_sequence << '\n';
     }
     return n;
 }

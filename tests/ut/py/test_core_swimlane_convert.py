@@ -55,7 +55,8 @@ def raw_data():
 @pytest.fixture
 def capture_metadata():
     return {
-        "run_epoch": 42,
+        "execution_sequence": 42,
+        "recording_key": 23,
         "capture_mode": "continuous",
         "range_semantics": "best_effort",
         "system_counter_frequency_hz": 1_000_000_000,
@@ -77,7 +78,7 @@ def capture_metadata():
 
 def write_capture(path, raw, metadata):
     encoded = json.dumps(metadata).encode("utf-8")
-    path.write_bytes(raw + encoded + struct.pack("<Q8s", len(encoded), b"CSWIM001"))
+    path.write_bytes(raw + encoded + struct.pack("<Q8s", len(encoded), b"CSWIM002"))
 
 
 @pytest.fixture
@@ -102,8 +103,8 @@ def test_core_swimlane_convert_reads_raw_capture(capture, decoder_library):
 
     output = capture.parent / "core_swimlane.json"
     trace = json.loads(output.read_text())
-    assert trace["metadata"]["format"] == "simpler_a5_core_swimlane_v1"
-    assert trace["metadata"]["run_epoch"] == 42
+    assert trace["metadata"]["format"] == "simpler_a5_core_swimlane_v2"
+    assert trace["metadata"]["execution_sequence"] == 42
     assert trace["metadata"]["capture_complete"] is True
     assert trace["metadata"]["clock_domain"] == "device_syscnt"
     [interval] = trace["traceEvents"]
@@ -226,7 +227,7 @@ def test_core_swimlane_convert_rejects_capture_as_output(capture, decoder_librar
 
     assert error.value.code == 1
     assert "output must differ from the capture" in capsys.readouterr().err
-    assert read_capture_metadata(capture)["run_epoch"] == 42
+    assert read_capture_metadata(capture)["execution_sequence"] == 42
 
 
 def test_core_swimlane_convert_rejects_only_untimed_core(capture, raw_data, capture_metadata, decoder_library, capsys):
@@ -272,7 +273,7 @@ def test_metadata_reader_checks_container_boundaries(capture, capture_metadata, 
         invalid = {
             "short": encoded[:15],
             "magic": encoded[:-1] + b"Z",
-            "length": encoded[:-16] + struct.pack("<Q8s", len(encoded), b"CSWIM001"),
+            "length": encoded[:-16] + struct.pack("<Q8s", len(encoded), b"CSWIM002"),
         }
         capture.write_bytes(invalid[alteration])
 
@@ -284,7 +285,7 @@ def test_metadata_reader_rejects_an_oversized_footer(capture):
     size = (1 << 20) + 1
     with capture.open("wb") as stream:
         stream.seek(size)
-        stream.write(struct.pack("<Q8s", size, b"CSWIM001"))
+        stream.write(struct.pack("<Q8s", size, b"CSWIM002"))
 
     with pytest.raises(ValueError, match="metadata length"):
         read_capture_metadata(capture)

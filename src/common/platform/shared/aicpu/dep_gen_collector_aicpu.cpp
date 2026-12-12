@@ -30,7 +30,7 @@
 
 #include <cstring>
 
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/diagnostic_run_terminal_aicpu.h"
 #include "aicpu/profiler_device_engine.h"
 #include "common/diagnostic_run_terminal.h"
@@ -84,6 +84,11 @@ static inline void saturating_add(volatile uint32_t &counter, uint32_t by) {
     counter = (by >= UINT32_MAX - current) ? UINT32_MAX : current + by;
 }
 
+static void dep_gen_account_lost_records(volatile uint32_t &counter, uint32_t count) {
+    saturating_add(counter, count);
+    simpler::dfx::device_execution::count_dropped(DfxExecutionFeature::DepGen, count);
+}
+
 extern "C" void set_platform_dep_gen_base(uint64_t dep_gen_data_base) { g_platform_dep_gen_base = dep_gen_data_base; }
 
 extern "C" uint64_t get_platform_dep_gen_base() { return g_platform_dep_gen_base; }
@@ -120,8 +125,8 @@ void dep_gen_aicpu_close_run() {
     counts.live_at_close = live_at_close;
 
     simpler::dfx::terminal::publish(
-        s_run_terminal_bank, DEP_GEN_TERMINAL_PRODUCERS, DEP_GEN_TERMINAL_PRODUCER, get_platform_run_result_epoch(),
-        counts
+        s_run_terminal_bank, DEP_GEN_TERMINAL_PRODUCERS, DEP_GEN_TERMINAL_PRODUCER,
+        simpler::dfx::device_execution::recording_key(), counts
     );
 }
 
@@ -157,13 +162,20 @@ struct DepGenDeviceModule {
     static void set_count(Buffer *buffer, uint32_t count) { buffer->count = count; }
 
     static void write_ready_entry(Context ctx, uint32_t tail, uint64_t buffer_ptr, uint32_t buffer_seq) {
-        ctx.header->queues[ctx.thread_idx][tail].instance_index = 0;
-        ctx.header->queues[ctx.thread_idx][tail].buffer_ptr = buffer_ptr;
-        ctx.header->queues[ctx.thread_idx][tail].buffer_seq = buffer_seq;
+        auto &entry = ctx.header->queues[ctx.thread_idx][tail];
+        const auto *buffer = reinterpret_cast<const DepGenBuffer *>(buffer_ptr);
+        const uint32_t count = buffer->count;
+        entry.instance_index = 0;
+        entry.record_count = count <= UINT16_MAX ? static_cast<uint16_t>(count) : UINT16_MAX;
+        entry.buffer_ptr = buffer_ptr;
+        entry.buffer_seq = buffer_seq;
+        entry.recording_key = simpler::dfx::device_execution::recording_key();
+        entry.execution_sequence = simpler::dfx::device_execution::sequence();
+        simpler::dfx::device_execution::count_ready(DfxExecutionFeature::DepGen);
     }
 
     static void account_dropped(Context, State *state, uint32_t count) {
-        saturating_add(state->dropped_record_count, count);
+        dep_gen_account_lost_records(state->dropped_record_count, count);
     }
     // Reported once per successful commit, with the count read before the
     // ready-queue tail advanced. What reached the host is not derivable from
@@ -174,7 +186,8 @@ struct DepGenDeviceModule {
         saturating_add(state->published_buffer_count, 1);
     }
     static void on_pop_success(Context, State *state, Buffer *buffer) {
-        buffer->run_epoch = get_platform_run_result_epoch();
+        buffer->run_epoch = simpler::dfx::device_execution::recording_key();
+        buffer->execution_sequence = simpler::dfx::device_execution::sequence();
         buffer->local_seq = state->current_buf_seq;
     }
     static void on_current_cleared(Context, State *) {}
@@ -214,6 +227,7 @@ void dep_gen_aicpu_init() {
     void *base = reinterpret_cast<void *>(get_platform_dep_gen_base());
     if (base == nullptr) {
         LOG_ERROR("dep_gen_aicpu_init: dep_gen_data_base is NULL");
+        simpler::dfx::device_execution::note_feature_status(DfxExecutionFeature::DepGen, -1);
         return;
     }
     s_pre_init_drop_reported = false;
@@ -234,7 +248,8 @@ void dep_gen_aicpu_init() {
     s_dep_gen_state->published_record_count = 0;
     s_dep_gen_state->published_buffer_count = 0;
     simpler::dfx::terminal::begin_run(
-        s_run_terminal_bank, DEP_GEN_TERMINAL_PRODUCERS, DEP_GEN_TERMINAL_PRODUCER, get_platform_run_result_epoch()
+        s_run_terminal_bank, DEP_GEN_TERMINAL_PRODUCERS, DEP_GEN_TERMINAL_PRODUCER,
+        simpler::dfx::device_execution::recording_key()
     );
 
     rmb();
@@ -255,7 +270,8 @@ void dep_gen_aicpu_init() {
     if (retained != 0) {
         DepGenBuffer *buf = reinterpret_cast<DepGenBuffer *>(retained);
         buf->count = 0;
-        buf->run_epoch = get_platform_run_result_epoch();
+        buf->run_epoch = simpler::dfx::device_execution::recording_key();
+        buf->execution_sequence = simpler::dfx::device_execution::sequence();
         buf->local_seq = 0;
         wmb();
         s_dep_gen_state->current_buf_seq = 0;
@@ -281,6 +297,8 @@ void dep_gen_aicpu_record_submit(
         return;
     }
     if (s_dep_gen_state == nullptr) {
+        simpler::dfx::device_execution::count_dropped(DfxExecutionFeature::DepGen, 1);
+        simpler::dfx::device_execution::note_feature_status(DfxExecutionFeature::DepGen, -1);
         if (!s_pre_init_drop_reported) {
             s_pre_init_drop_reported = true;
             LOG_ERROR(
@@ -307,7 +325,7 @@ void dep_gen_aicpu_record_submit(
                 "further records are dropped because no ready queue is selected"
             );
         }
-        saturating_add(s_dep_gen_state->dropped_record_count, 1);
+        dep_gen_account_lost_records(s_dep_gen_state->dropped_record_count, 1);
         wmb();
         return;
     }
@@ -322,7 +340,7 @@ void dep_gen_aicpu_record_submit(
     if (cur_ptr == 0) {
         DepGenBuffer *recovered = try_pop_dep_gen_buffer(s_dep_gen_state->current_buf_seq);
         if (recovered == nullptr) {
-            saturating_add(s_dep_gen_state->dropped_record_count, 1);
+            dep_gen_account_lost_records(s_dep_gen_state->dropped_record_count, 1);
             wmb();
             return;
         }
@@ -351,7 +369,7 @@ void dep_gen_aicpu_record_submit(
         if (cur_ptr == 0) {
             DepGenBuffer *recovered = try_pop_dep_gen_buffer(s_dep_gen_state->current_buf_seq);
             if (recovered == nullptr) {
-                saturating_add(s_dep_gen_state->dropped_record_count, 1);
+                dep_gen_account_lost_records(s_dep_gen_state->dropped_record_count, 1);
                 wmb();
                 return;
             }
@@ -368,7 +386,7 @@ void dep_gen_aicpu_record_submit(
         // under us. Drop the record and bail rather than write past the end
         // of buf->records[].
         LOG_ERROR("dep_gen: invalid capacity %d (local_count=%u), dropping record", capacity, local_count);
-        saturating_add(s_dep_gen_state->dropped_record_count, 1);
+        dep_gen_account_lost_records(s_dep_gen_state->dropped_record_count, 1);
         wmb();
         return;
     }
@@ -379,6 +397,7 @@ void dep_gen_aicpu_record_submit(
             "dep_gen: chain (%d records for %d deps) exceeds buffer capacity (%d slots), truncating to %d deps", needed,
             dc, capacity, dc_fit
         );
+        simpler::dfx::device_execution::note_feature_status(DfxExecutionFeature::DepGen, -1);
         dc = dc_fit;
         needed = dep_gen_records_needed_for(dc);
     }
@@ -390,6 +409,7 @@ void dep_gen_aicpu_record_submit(
         // The runtime's Arg also caps at CORE_MAX_TENSOR_ARGS, so this should
         // never trip; clamp defensively to keep the writer crash-free.
         LOG_ERROR("dep_gen: tensor_count %d > CORE_MAX_TENSOR_ARGS (%d), truncating", tc, CORE_MAX_TENSOR_ARGS);
+        simpler::dfx::device_execution::note_feature_status(DfxExecutionFeature::DepGen, -1);
         tc = CORE_MAX_TENSOR_ARGS;
     }
 
@@ -531,7 +551,7 @@ void dep_gen_aicpu_flush() {
         // run's init reuse it in place, which is the only return available to
         // AICPU.
         LOG_ERROR("dep_gen: flush failed (ready_queue full), %u records dropped", committed);
-        saturating_add(s_dep_gen_state->dropped_record_count, committed);
+        dep_gen_account_lost_records(s_dep_gen_state->dropped_record_count, committed);
         buf->count = 0;
         wmb();
     }

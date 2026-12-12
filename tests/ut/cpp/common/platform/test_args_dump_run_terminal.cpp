@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "common/args_dump.h"
 #include "common/diagnostic_run_terminal.h"
 #include "host/diagnostic_run_credit.h"
@@ -96,11 +97,13 @@ protected:
         set_platform_dump_base(reinterpret_cast<uint64_t>(shm_.get()));
         set_platform_dump_args_run_terminal(reinterpret_cast<uint64_t>(bank_.data()));
         set_platform_run_result(/*region_base=*/0, kEpoch);
+        simpler::dfx::device_execution::current.recording_key = kEpoch;
         dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
     }
 
     void TearDown() override {
         set_platform_run_result(0, 0);
+        simpler::dfx::device_execution::current.recording_key = 0;
         set_platform_dump_args_run_terminal(0);
         set_platform_dump_base(0);
         set_dump_args_enabled(false);
@@ -219,6 +222,7 @@ TEST_F(ArgsDumpRunTerminalTest, TheSuccessorsInitStartsItsOwnAccounting) {
     // until that run's own close, so the predecessor's snapshot is neither
     // readable nor attributable to anyone.
     set_platform_run_result(0, kEpoch + 1);
+    simpler::dfx::device_execution::current.recording_key = kEpoch + 1;
     state_->free_queue.buffer_ptrs[1] = reinterpret_cast<uint64_t>(meta_.get());
     state_->free_queue.tail = 2;
     dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
@@ -248,6 +252,7 @@ TEST_F(ArgsDumpRunTerminalTest, ARunWithoutAnIdentityWritesNoEntryAtEitherEnd) {
     const uint32_t claimed_unknown = terminal().counts_unknown;
 
     set_platform_run_result(0, 0);
+    simpler::dfx::device_execution::current.recording_key = 0;
     dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
     EXPECT_EQ(terminal().run_epoch, kEpoch) << "an init with no identity claimed a bank";
 
@@ -312,11 +317,13 @@ protected:
         set_platform_dump_base(reinterpret_cast<uint64_t>(shm_.get()));
         set_platform_dump_args_run_terminal(reinterpret_cast<uint64_t>(bank_.data()));
         set_platform_run_result(/*region_base=*/0, kEpoch);
+        simpler::dfx::device_execution::current.recording_key = kEpoch;
         dump_args_init(kLanes, DumpArgsLevel::FULL);
     }
 
     void TearDown() override {
         set_platform_run_result(0, 0);
+        simpler::dfx::device_execution::current.recording_key = 0;
         set_platform_dump_args_run_terminal(0);
         set_platform_dump_base(0);
         set_dump_args_enabled(false);

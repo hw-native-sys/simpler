@@ -77,7 +77,7 @@ def test_framework_diagnostic_selection(runtime, task_queue, framework_module, t
     assert summary["verified"] and summary["observed"] == [8.0, 12.0, 16.0, 20.0]
     assert summary["calls"] == 4 and summary["selections"] == [[0, 0], [1, 2], [3, 4], [0, 0]]
     assert summary["caller_configs_mutated"]
-    assert len(summary["run_epochs"]) == len(set(summary["run_epochs"])) == 2
-    assert all(epoch > 0 for epoch in summary["run_epochs"])
+    sequences = summary["execution_sequences"]
+    assert len(sequences) == 2 and 0 < sequences[0] < sequences[1]
     assert len(summary["callback_threads"]) == 4
     assert all((thread != summary["caller_thread"]) == (task_queue == "1") for thread in summary["callback_threads"])

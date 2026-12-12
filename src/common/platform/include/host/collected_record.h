@@ -33,5 +33,6 @@ struct CollectedRecord {
     // Buffer generation within that run. Restarts per run, so it identifies a
     // buffer only together with `run_epoch` — never a cross-run ordering key.
     uint32_t local_seq;
-    uint32_t reserved;
+    // Host-local partition within a recorded Chip Swimlane window.
+    uint32_t archive_index;
 };

@@ -246,7 +246,8 @@ def load_kernel_meta(test_path: Path, func_id: int, platform: str):
 
 def _case_from_manifest(manifest: Path, class_name: str) -> str:
     """Recover the case name from the dump dir `<ClassName>_<Case>_<YYYYMMDD>_<HHMMSS>`."""
-    run_dir = manifest.parent.parent.name  # args_dump's parent = the run dir
+    args_dir = next((path for path in manifest.parents if path.name == "args_dump"), manifest.parent)
+    run_dir = args_dir.parent.name
     m = re.match(rf"{re.escape(class_name)}_(.+)_\d{{8}}_\d{{6}}$", run_dir)
     return m.group(1) if m else "case"
 
@@ -343,10 +344,9 @@ def reconstruct_task_args(manifest: Path, func_id_list, task_id=None):
     `task_id` pins a specific instance; default = lowest.
     """
     data = json.loads(manifest.read_text())
-    if data.get("recorded_window"):
-        raise ValueError(
-            "recorded ArgsDump samples do not identify a single invocation; inspect entries with dump_viewer"
-        )
+    sequence = data.get("execution_sequence")
+    if data.get("recorded_window") and (not isinstance(sequence, int) or sequence <= 0):
+        raise ValueError("recorded Args Dump requires a manifest with a positive execution_sequence")
     entries = data["args"]
 
     def fids(t):

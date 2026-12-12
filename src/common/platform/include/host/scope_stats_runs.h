@@ -30,6 +30,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <optional>
@@ -37,6 +38,7 @@
 #include <vector>
 
 #include "common/scope_stats.h"
+#include "common/dfx_execution.h"
 #include "host/chip_swimlane_runs.h"
 #include "host/diagnostic_run_credit.h"
 #include "host/scope_stats_capacity.h"
@@ -155,6 +157,18 @@ struct Collection {
     uint64_t received{0};
     uint64_t retained{0};
     bool recorded_window{false};
+    uint64_t execution_sequence{0};
+    int32_t execution_status{0};
+    uint64_t execution_dropped_records{0};
+};
+
+struct ExecutionReceipt {
+    uint32_t archive_index{0};
+    uint64_t received_buffers{0};
+    uint64_t retired_buffers{0};
+    uint64_t received_records{0};
+    uint64_t retired_records{0};
+    uint64_t retained_records{0};
 };
 
 /**
@@ -172,6 +186,16 @@ struct RunExport {
     DeviceSnapshot device{};
     Collection collection{};
     RecordBlocks records{};
+    bool partition_executions{false};
+    std::map<uint64_t, ExecutionReceipt> executions;
+    std::vector<DfxExecutionEndRecord> execution_ends;
+    size_t execution_metadata_bytes{0};
+
+    size_t release() noexcept {
+        std::vector<DfxExecutionEndRecord>().swap(execution_ends);
+        executions.clear();
+        return records.release() + std::exchange(execution_metadata_bytes, 0);
+    }
 };
 
 /**

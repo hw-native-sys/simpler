@@ -279,7 +279,7 @@ def _calendar_worker_lanes(core_types):
 
 
 def _decode_recorded_window(raw):  # noqa: PLR0912, PLR0915
-    """Keep received intervals without inventing a replay identity or task join."""
+    """Keep received intervals and the device's collection metadata."""
     level = int(raw.get("chip_swimlane_level"))
     if level not in (1, 2, 3, 4):
         raise ValueError(f"Unsupported chip_swimlane_level: {level} (expected 1, 2, 3, or 4)")
@@ -437,6 +437,7 @@ def _decode_recorded_window(raw):  # noqa: PLR0912, PLR0915
         "scheduler_model": scheduler_model,
         "tasks": device,
         "host_preparation": host,
+        "host_preparation_source": metadata.get("host_preparation_file"),
         "timeline_metadata": {
             "recorded_window": True,
             "clock_domain": "device_syscnt_cycles",
@@ -657,7 +658,10 @@ def _capture_run_epoch(raw):
     collection = (raw.get("metadata") or {}).get("collection")
     if not isinstance(collection, dict):
         return None
-    epoch = collection.get("run_epoch")
+    # Device execution boundaries own the artifact. The native epoch, when
+    # supplied, identifies only the corresponding Host STRACE root span.
+    identity_field = "host_span_run_epoch" if collection.get("execution_end") else "run_epoch"
+    epoch = collection.get(identity_field)
     return epoch if isinstance(epoch, int) and not isinstance(epoch, bool) and epoch > 0 else None
 
 
@@ -718,7 +722,8 @@ def _matching_capture_host_windows(raw, spans, sidecar):
     # must be among them; logs carrying no `run_epoch` predate it, and absence
     # is not contradiction.
     epoch = _capture_run_epoch(raw)
-    if epoch is None:
+    collection = (raw.get("metadata") or {}).get("collection") or {}
+    if epoch is None and not collection.get("execution_end"):
         epochs = {row[6] for row in raw.get("aicore_tasks", []) if len(row) >= 7}
         if len(epochs) == 1:
             observed = next(iter(epochs))
@@ -6081,6 +6086,12 @@ def _convert_recorded_window(data, input_path, output_path):
     timeline = dict(data["timeline_metadata"])
     if data.get("scheduler_model") is not None:
         timeline["scheduler_model"] = data["scheduler_model"]
+    source_name = data.get("host_preparation_source")
+    if isinstance(source_name, str) and source_name and Path(source_name).name == source_name:
+        source = input_path.with_name(source_name)
+        if source.exists():
+            _require_separate_output(source, output_path)
+        timeline["host_preparation_source"] = os.path.relpath(source, output_path.parent)
     companion = output_path.with_name(f"{output_path.stem}.host-preparation.{uuid.uuid4().hex}.json")
     destinations = [output_path, companion] if data["host_preparation"] else [output_path]
     for destination in destinations:
@@ -6095,7 +6106,9 @@ def _convert_recorded_window(data, input_path, output_path):
         if data["host_preparation"]:
             companion.unlink(missing_ok=True)
         raise
-    print(f"Recorded-window observations: {output_path} (no replay identity or Host alignment)")
+    end = (timeline.get("collection") or {}).get("execution_end")
+    label = f"Device execution {end['sequence']}" if isinstance(end, dict) and "sequence" in end else "Model window"
+    print(f"{label} observations written to {output_path}")
     return 0
 
 

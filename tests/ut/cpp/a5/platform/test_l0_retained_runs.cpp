@@ -63,8 +63,7 @@ protected:
                     while (alignment < bytes)
                         alignment <<= 1;
                     if (posix_memalign(&ptr, alignment, bytes) != 0) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
-                    if (continuous) expected_ack = static_cast<uint8_t *>(ptr) + bytes - sizeof(uint32_t);
-                } else ptr = std::malloc(bytes);
+                } else if (posix_memalign(&ptr, 64, bytes) != 0) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
                 if (ptr) allocations.push_back(ptr);
                 return ptr ? 0 : SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
             },
@@ -89,55 +88,96 @@ protected:
         );
     }
 
-    // Emulate a single stopped AIC. All addresses below are ordinary host
-    // allocations behind this test's profiling-copy and HAL fixtures.
-    int configure(const NativeRunIdentity &identity, uint64_t &ring, bool untrustworthy = false) {
-        return owner.configure_run(identity, [&](L0ConfigArgs &args) {
-            const bool first = configurations++ == 0;
-            const uint32_t mode =
-                continuous ? (first ? L0_CONFIG_CONTINUOUS_FIRST : L0_CONFIG_CONTINUOUS_NEXT) : (first ? 0u : 1u);
-            EXPECT_EQ(args.reuse_l0_layout, mode);
-            EXPECT_EQ(args.buffer_len, expected_ring.length());
-            EXPECT_EQ(args.buffer_capacity, expected_ring.capacity());
-            ring = *reinterpret_cast<const uint64_t *>(args.gm_addr_table);
-            auto &start = *reinterpret_cast<L0CoreRegSnapshot *>(args.snapshots);
-            start.requested_base = start.observed_base = ring;
-            start.observed_len = args.buffer_len;
-            if (continuous) {
-                start.preflight_status = L0_DFX_PREFLIGHT_LIVE_MEASURED;
-                start.initial_samp_wrt = 100;
-                start.initial_samp_wrt_after = 104;
-                const auto guard = l0_readback_guard_offset(start.initial_wptr, args.buffer_len);
-                *reinterpret_cast<uint32_t *>(ring + guard) = L0_DFX_READBACK_GUARD;
-            }
-            start.observed_global_en = 1;
-            auto &end = *reinterpret_cast<L0CoreEndSnapshot *>(args.end_snapshots);
-            end.wptr = 16;
-            end.samp_wrt_before = start.initial_samp_wrt + 16;
-            end.samp_wrt = end.samp_wrt_before + (continuous ? 4 : 0);
-            end.reserved = untrustworthy ? L0_DFX_STATUS_UNTRUSTWORTHY : L0_DFX_STATUS_STAGED;
-            auto *state = l0_dfx_state(reinterpret_cast<void *>(args.dfx_shm), 0);
-            state->producer_stopped = continuous ? 0 : 1;
-            state->run_retired = continuous ? 1 : 0;
-            state->core_type = L0_DFX_CORE_TYPE_AIC;
-            std::memset(reinterpret_cast<void *>(ring), static_cast<int>(identity.run_epoch), 16);
-            return 0;
-        });
+    static uint64_t key(uint64_t identity) { return DFX_RECORDING_KEY_TAG | identity; }
+
+    int run_begin(uint64_t identity, const std::string &directory, uint32_t requested = 0) {
+        uint64_t address = 0;
+        const int rc = owner.run_begin(key(identity), directory, requested, &address);
+        if (rc == 0) {
+            control = reinterpret_cast<L0ExecutionControl *>(address);
+            expected_ack = &control->stop_ack;
+        }
+        return rc;
     }
 
-    CoreSwimlaneCaptureFile capture(const NativeRunIdentity &identity, bool read_payload = false) const {
-        return read_core_swimlane_capture(
-            path / "core_swimlane" / "raw" / ("run_" + std::to_string(identity.run_epoch)) / "core_swimlane.bin",
-            read_payload
+    int run_close(uint64_t identity, bool device_execution_complete) {
+        auto terminal = ends.find(key(identity));
+        return owner.run_close(
+            key(identity), device_execution_complete, terminal != ends.end() ? &terminal->second : nullptr
         );
     }
 
-    std::string raw(const NativeRunIdentity &identity) const { return capture(identity, true).payload; }
+    bool withdraw(uint64_t sequence) { return owner.withdraw(DFX_RECORDING_KEY_TAG | sequence); }
+
+    // Emulate Device claim, retirement and END using host-backed fixture GM.
+    int configure(uint64_t identity, uint64_t &ring, bool untrustworthy = false) {
+        bool submitted;
+        const int rc = owner.submit_warmup(
+            [](uint64_t) {
+                return 0;
+            },
+            submitted
+        );
+        if (rc != 0) return rc;
+        const auto index = configurations % control->slot_count;
+        auto &credit = control->credits[index];
+        if (credit.host_release_sequence != credit.device_lease_sequence)
+            return SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
+        ++configurations;
+        auto args = control->configs[index];
+        args.execution_sequence = identity;
+        reinterpret_cast<L0DataHeader *>(args.dfx_shm)->config = args;
+        credit.device_lease_sequence = args.execution_sequence;
+        auto &terminal = ends[key(identity)];
+        terminal.execution_sequence = args.execution_sequence;
+        terminal.recording_key = key(identity);
+        terminal.enabled_features = dfx_feature_bit(DfxExecutionFeature::CoreSwimlane);
+        auto &feature = dfx_feature_end(terminal, DfxExecutionFeature::CoreSwimlane);
+        feature.resource = index + 1;
+        feature.published_buffers = 1;
+        EXPECT_EQ(args.buffer_len, expected_ring.length());
+        EXPECT_EQ(args.buffer_capacity, expected_ring.capacity());
+        ring = *reinterpret_cast<const uint64_t *>(args.gm_addr_table);
+        auto &start = *reinterpret_cast<L0CoreRegSnapshot *>(args.snapshots);
+        start = {};
+        start.requested_base = start.observed_base = ring;
+        start.observed_len = args.buffer_len;
+        if (continuous) {
+            start.preflight_status = L0_DFX_PREFLIGHT_LIVE_MEASURED;
+            start.initial_samp_wrt = 100;
+            start.initial_samp_wrt_after = 104;
+            const auto guard = l0_readback_guard_offset(start.initial_wptr, args.buffer_len);
+            *reinterpret_cast<uint32_t *>(ring + guard) = L0_DFX_READBACK_GUARD;
+        }
+        start.observed_global_en = 1;
+        auto &end = *reinterpret_cast<L0CoreEndSnapshot *>(args.end_snapshots);
+        end = {};
+        end.wptr = 16;
+        end.samp_wrt_before = start.initial_samp_wrt + 16;
+        end.samp_wrt = end.samp_wrt_before + (continuous ? 4 : 0);
+        end.reserved = untrustworthy ? L0_DFX_STATUS_UNTRUSTWORTHY : L0_DFX_STATUS_STAGED;
+        auto *state = l0_dfx_state(reinterpret_cast<void *>(args.dfx_shm), 0);
+        state->producer_stopped = continuous ? 0 : 1;
+        state->run_retired = continuous ? 1 : 0;
+        state->core_type = L0_DFX_CORE_TYPE_AIC;
+        std::memset(reinterpret_cast<void *>(ring), static_cast<int>(identity), 16);
+        return 0;
+    }
+
+    CoreSwimlaneCaptureFile capture(uint64_t identity, bool read_payload = false) const {
+        return read_core_swimlane_capture(
+            path / "core_swimlane" / "raw" / ("run_" + std::to_string(identity)) / "core_swimlane.bin", read_payload
+        );
+    }
+
+    std::string raw(uint64_t identity) const { return capture(identity, true).payload; }
 
     void *expected_ack{nullptr};
     int allocation_error{SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE};
     L0RetainedRuns owner;
-    NativeRunIdentity a{41, 1, 101, 0}, b{42, 1, 102, 1}, c{43, 1, 103, 0};
+    L0ExecutionControl *control{nullptr};
+    std::unordered_map<uint64_t, DfxExecutionEndRecord> ends;
+    uint64_t a{41}, b{42}, c{43};
     std::vector<void *> allocations;
     std::atomic<int> notifications{0};
     size_t configurations{0};
@@ -169,76 +209,109 @@ TEST_F(L0RetainedOwner, SuccessorConfiguresItsOwnRingWhilePredecessorPublication
         0
     );
     EXPECT_TRUE(allocations.empty());
-    ASSERT_EQ(owner.run_begin(a, path.string()), 0);
+    ASSERT_EQ(run_begin(a, path.string()), 0);
     const size_t both_slots = allocations.size();
     EXPECT_EQ(rings_allocated, 2u);
     const int channels = l0_test_hal_open_channels();
     ASSERT_GT(channels, 0);
     uint64_t first, second, reused;
     ASSERT_EQ(configure(a, first), 0);
-    ASSERT_EQ(owner.run_close(a, true), 0);
+    ASSERT_EQ(run_close(a, true), 0);
     ASSERT_EQ(writing.wait_for(std::chrono::seconds(1)), std::future_status::ready);
     ASSERT_TRUE(owner.can_admit());
-    ASSERT_EQ(owner.run_begin(b, path.string()), 0);
+    ASSERT_EQ(run_begin(b, path.string()), 0);
     ASSERT_EQ(configure(b, second), 0);
     EXPECT_NE(first, second);
     EXPECT_TRUE((first >> 32) == (second >> 32) || static_cast<uint32_t>(first) == static_cast<uint32_t>(second));
     EXPECT_EQ(allocations.size(), both_slots);
     EXPECT_EQ(l0_test_hal_open_channels(), channels);
-    EXPECT_FALSE(owner.can_admit());
-    EXPECT_EQ(owner.run_begin(c, path.string()), SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL);
+    ASSERT_EQ(run_begin(c, path.string()), 0);
+    EXPECT_EQ(configure(c, reused), SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL);
     EXPECT_FALSE(owner.flush(0, nullptr));
-    ASSERT_EQ(owner.run_close(b, true), 0);
+    ASSERT_EQ(run_close(b, true), 0);
     gate->set_value();
     ASSERT_TRUE(owner.flush(5000, nullptr));
-    EXPECT_EQ(raw(a), std::string(16, static_cast<char>(a.run_epoch)));
-    EXPECT_EQ(raw(b), std::string(16, static_cast<char>(b.run_epoch)));
+    EXPECT_EQ(raw(a), std::string(16, static_cast<char>(a)));
+    EXPECT_EQ(raw(b), std::string(16, static_cast<char>(b)));
     EXPECT_TRUE(owner.can_admit());
-    ASSERT_EQ(owner.run_begin(c, path.string()), 0);
-    EXPECT_EQ(owner.run_close(a, true), 0);
+    EXPECT_EQ(run_close(a, true), 0);
     ASSERT_EQ(configure(c, reused), 0);
     EXPECT_EQ(reused, first);
     EXPECT_EQ(allocations.size(), both_slots);
-    ASSERT_EQ(owner.run_close(c, true), 0);
+    ASSERT_EQ(run_close(c, true), 0);
     EXPECT_EQ(owner.finish(), 0);
-    EXPECT_EQ(raw(c), std::string(16, static_cast<char>(c.run_epoch)));
+    EXPECT_EQ(raw(c), std::string(16, static_cast<char>(c)));
     EXPECT_EQ(notifications.load(), 3);
     EXPECT_EQ(stops, 1);
     EXPECT_TRUE(allocations.empty());
     EXPECT_EQ(l0_test_hal_open_channels(), 0);
 }
 
+TEST_F(L0RetainedOwner, WarmupBeforeAnyExecutionStopsBeforeReleasingRings) {
+    ASSERT_EQ(initialize(false), 0);
+    ASSERT_EQ(run_begin(a, path.string()), 0);
+    bool submitted;
+    uint64_t warmed_pool = 0;
+    ASSERT_EQ(
+        owner.submit_warmup(
+            [&](uint64_t pool) {
+                warmed_pool = pool;
+                return 0;
+            },
+            submitted
+        ),
+        0
+    );
+    ASSERT_TRUE(submitted);
+    EXPECT_EQ(warmed_pool, reinterpret_cast<uint64_t>(control));
+    EXPECT_EQ(control->credits[0].device_lease_sequence, 0u);
+    ASSERT_EQ(
+        owner.submit_warmup(
+            [](uint64_t) {
+                return -1;
+            },
+            submitted
+        ),
+        0
+    );
+    EXPECT_FALSE(submitted);
+    ASSERT_TRUE(withdraw(a));
+    EXPECT_EQ(owner.finish(), 0);
+    EXPECT_EQ(stops, 1);
+    EXPECT_TRUE(allocations.empty());
+}
+
 TEST_F(L0RetainedOwner, OrdinaryModeUsesOneSlotAndClosePublishesBeforeReturning) {
     ASSERT_EQ(initialize(false), 0);
-    ASSERT_EQ(owner.run_begin(a, path.string()), 0);
+    ASSERT_EQ(run_begin(a, path.string()), 0);
     const auto one_slot = allocations.size();
     EXPECT_EQ(rings_allocated, 1u);
     EXPECT_FALSE(owner.can_admit());
-    EXPECT_EQ(owner.run_begin(b, path.string()), SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL);
-    ASSERT_TRUE(owner.withdraw(a.run_epoch));
-    ASSERT_EQ(owner.run_begin(b, path.string()), 0);
+    ASSERT_EQ(run_begin(b, path.string()), 0);
+    ASSERT_TRUE(withdraw(a));
+    EXPECT_EQ(control->credits[0].device_lease_sequence, 0u);
     EXPECT_EQ(allocations.size(), one_slot);
     uint64_t ring;
     ASSERT_EQ(configure(b, ring), 0);
-    ASSERT_EQ(owner.run_close(b, true), 0);
-    EXPECT_EQ(raw(b), std::string(16, static_cast<char>(b.run_epoch)));
+    ASSERT_EQ(run_close(b, true), 0);
+    EXPECT_EQ(raw(b), std::string(16, static_cast<char>(b)));
     EXPECT_EQ(owner.finish(), 0);
 }
 
 TEST_F(L0RetainedOwner, DefaultRingAllocationFailureLeavesOrdinaryWorkerReadyToRetry) {
     ASSERT_EQ(initialize(false), 0);
     fail_at_ring = 1;
-    EXPECT_EQ(owner.run_begin(a, path.string()), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
+    EXPECT_EQ(run_begin(a, path.string()), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
     EXPECT_FALSE(owner.poisoned());
     EXPECT_TRUE(allocations.empty());
     EXPECT_EQ(l0_test_hal_open_channels(), 0);
     EXPECT_FALSE(std::filesystem::exists(path / "core_swimlane"));
 
-    ASSERT_EQ(owner.run_begin(b, path.string()), 0);
+    ASSERT_EQ(run_begin(b, path.string()), 0);
     uint64_t ring;
     ASSERT_EQ(configure(b, ring), 0);
-    ASSERT_EQ(owner.run_close(b, true), 0);
-    EXPECT_EQ(raw(b), std::string(16, static_cast<char>(b.run_epoch)));
+    ASSERT_EQ(run_close(b, true), 0);
+    EXPECT_EQ(raw(b), std::string(16, static_cast<char>(b)));
 }
 
 TEST_F(L0RetainedOwner, FailureReservingTheRingPairRollsBackBeforeOpeningAnyChannel) {
@@ -252,12 +325,12 @@ TEST_F(L0RetainedOwner, FailureReservingTheRingPairRollsBackBeforeOpeningAnyChan
         ),
         0
     );
-    EXPECT_NE(owner.run_begin(a, path.string()), 0);
+    EXPECT_NE(run_begin(a, path.string()), 0);
     EXPECT_FALSE(owner.poisoned());
     EXPECT_TRUE(allocations.empty());
     EXPECT_EQ(l0_test_hal_open_channels(), 0);
-    EXPECT_EQ(owner.run_begin(b, path.string()), 0);
-    EXPECT_TRUE(owner.withdraw(b.run_epoch));
+    EXPECT_EQ(run_begin(b, path.string()), 0);
+    EXPECT_TRUE(withdraw(b));
     EXPECT_EQ(owner.finish(), 0);
 }
 
@@ -272,46 +345,17 @@ TEST_F(L0RetainedOwner, SerialRetainedRunsAlternateAndWithdrawLeavesThePreviousB
         0
     );
     uint64_t first, second;
-    ASSERT_EQ(owner.run_begin(a, path.string()), 0);
+    ASSERT_EQ(run_begin(a, path.string()), 0);
     ASSERT_EQ(configure(a, first), 0);
-    ASSERT_EQ(owner.run_close(a, true), 0);
+    ASSERT_EQ(run_close(a, true), 0);
     ASSERT_TRUE(owner.flush(5000, nullptr));
-    ASSERT_EQ(owner.run_begin(b, path.string()), 0);
-    bool handoff_on_exec = false;
-    ASSERT_EQ(
-        owner.configure_run(
-            b,
-            [](L0ConfigArgs &) {
-                ADD_FAILURE() << "The successor must wait for its exec submission";
-                return -1;
-            },
-            &handoff_on_exec
-        ),
-        0
-    );
-    ASSERT_TRUE(handoff_on_exec);
-    // AICore launch failed before the business AICPU callback could run.
-    ASSERT_TRUE(owner.withdraw(b.run_epoch));
-    EXPECT_FALSE(owner.poisoned());
-    ASSERT_EQ(owner.run_begin(c, path.string()), 0);
-    uint64_t rejected_ring = 0;
-    EXPECT_EQ(
-        owner.configure_run(
-            c,
-            [&](L0ConfigArgs &args) {
-                rejected_ring = *reinterpret_cast<const uint64_t *>(args.gm_addr_table);
-                return -7;  // The exec submission was refused.
-            }
-        ),
-        -7
-    );
-    ASSERT_TRUE(owner.withdraw(c.run_epoch));
-    EXPECT_FALSE(owner.poisoned());
-    ASSERT_EQ(owner.run_begin(c, path.string()), 0);
+    ASSERT_EQ(run_begin(b, path.string()), 0);
+    EXPECT_EQ(control->credits[1].device_lease_sequence, 0u);
+    ASSERT_TRUE(withdraw(b));
+    ASSERT_EQ(run_begin(c, path.string()), 0);
     ASSERT_EQ(configure(c, second), 0);
-    EXPECT_EQ(rejected_ring, second);
     EXPECT_NE(first, second);
-    ASSERT_EQ(owner.run_close(c, true), 0);
+    ASSERT_EQ(run_close(c, true), 0);
     ASSERT_EQ(owner.finish(), 0);
     EXPECT_EQ(stops, 1);
     const auto metadata = capture(c).metadata;
@@ -339,7 +383,7 @@ TEST_F(L0RetainedOwner, LastRunOverwrittenDuringCopyCannotPublishCompleteData) {
         0
     );
     expected_ring.mib = 1;
-    ASSERT_EQ(owner.run_begin(a, path.string(), expected_ring.mib), 0);
+    ASSERT_EQ(run_begin(a, path.string(), expected_ring.mib), 0);
     uint64_t ring;
     ASSERT_EQ(configure(a, ring), 0);
     // Wrap after the data transfer but before publication. Checking the guard
@@ -349,7 +393,7 @@ TEST_F(L0RetainedOwner, LastRunOverwrittenDuringCopyCannotPublishCompleteData) {
         if (source == reinterpret_cast<void *>(ring)) std::memset(reinterpret_cast<void *>(ring), 0, len);
     };
     copy_fault::arm(copies);
-    ASSERT_EQ(owner.run_close(a, true), 0);
+    ASSERT_EQ(run_close(a, true), 0);
     EXPECT_FALSE(owner.flush(5000, nullptr));
     EXPECT_FALSE(owner.poisoned());
     const auto saved = capture(a);
@@ -369,10 +413,10 @@ TEST_F(L0RetainedOwner, RejectedLiveWindowKeepsObservedCursorsInCaptureMetadata)
         ),
         0
     );
-    ASSERT_EQ(owner.run_begin(a, path.string()), 0);
+    ASSERT_EQ(run_begin(a, path.string()), 0);
     uint64_t ring;
     ASSERT_EQ(configure(a, ring, true), 0);
-    ASSERT_EQ(owner.run_close(a, true), 0);
+    ASSERT_EQ(run_close(a, true), 0);
     EXPECT_NE(owner.finish(), 0);
     EXPECT_FALSE(owner.poisoned());
     const auto saved = capture(a);
@@ -412,7 +456,7 @@ TEST(L0RingPairs, EveryPairCanSwitchOneRegisterWordAtAWindowBoundary) {
     }
 }
 
-TEST_F(L0RetainedOwner, AmbiguousConfigurationSubmissionStillRequiresFinalStop) {
+TEST_F(L0RetainedOwner, MissingEndQuarantinesRingsUntilReset) {
     ASSERT_EQ(
         initialize(
             true,
@@ -422,30 +466,15 @@ TEST_F(L0RetainedOwner, AmbiguousConfigurationSubmissionStillRequiresFinalStop) 
         ),
         0
     );
-    ASSERT_EQ(owner.run_begin(a, path.string()), 0);
-    EXPECT_THROW(
-        owner.configure_run(
-            a,
-            [](L0ConfigArgs &) -> int {
-                throw std::runtime_error("submission unknown");
-            }
-        ),
-        std::runtime_error
-    );
-    EXPECT_EQ(
-        owner.configure_run(
-            a,
-            [](L0ConfigArgs &) -> int {
-                ADD_FAILURE() << "resubmitted an ambiguous launch";
-                return 0;
-            }
-        ),
-        PTO_RUNTIME_ERR_INVALID_STATE
-    );
+    ASSERT_EQ(run_begin(a, path.string()), 0);
+    uint64_t ring;
+    ASSERT_EQ(configure(a, ring), 0);
+    ends.erase(key(a));
+    EXPECT_NE(run_close(a, false), 0);
     EXPECT_NE(owner.finish(), 0);
-    EXPECT_EQ(stops, 1);
-    EXPECT_FALSE(owner.poisoned());
-    EXPECT_TRUE(allocations.empty());
+    EXPECT_TRUE(owner.poisoned());
+    EXPECT_NE(allocations.size(), 0u);
+    EXPECT_EQ(control->credits[0].host_release_sequence, 0u);
 }
 
 TEST_F(L0RetainedOwner, FailedSessionStopQuarantinesBothRingsAndChannelHandles) {
@@ -458,11 +487,11 @@ TEST_F(L0RetainedOwner, FailedSessionStopQuarantinesBothRingsAndChannelHandles) 
         ),
         0
     );
-    ASSERT_EQ(owner.run_begin(a, path.string()), 0);
+    ASSERT_EQ(run_begin(a, path.string()), 0);
     const auto live = allocations;
     uint64_t ring;
     ASSERT_EQ(configure(a, ring), 0);
-    ASSERT_EQ(owner.run_close(a, true), 0);
+    ASSERT_EQ(run_close(a, true), 0);
     stop_error = -57;
     EXPECT_EQ(owner.finish(), stop_error);
     EXPECT_EQ(stops, 1);
@@ -486,9 +515,9 @@ TEST_P(L0SessionMode, DeviceAllocationErrorReturnsOriginalStatusAndBlocksNewRuns
     );
     fail_at_ring = GetParam() ? 2 : 1;
     allocation_error = 507899;
-    EXPECT_EQ(owner.run_begin(a, path.string()), allocation_error);
+    EXPECT_EQ(run_begin(a, path.string()), allocation_error);
     EXPECT_TRUE(owner.poisoned());
-    EXPECT_EQ(owner.run_begin(b, path.string()), PTO_RUNTIME_ERR_INVALID_STATE);
+    EXPECT_EQ(run_begin(b, path.string()), PTO_RUNTIME_ERR_INVALID_STATE);
     EXPECT_EQ(l0_test_hal_open_channels(), 0);
 }
 
@@ -505,20 +534,20 @@ TEST_P(L0SessionMode, StoppedProducerWithUnwritableOutputAllowsNextCapture) {
     );
     auto regular_file = path / "file";
     std::ofstream(regular_file).put('x');
-    ASSERT_EQ(owner.run_begin(a, regular_file.string()), 0);
+    ASSERT_EQ(run_begin(a, regular_file.string()), 0);
     uint64_t ring;
     ASSERT_EQ(configure(a, ring), 0);
-    EXPECT_EQ(owner.run_close(a, true) == 0, retained);
+    EXPECT_EQ(run_close(a, true) == 0, retained);
     std::string error;
     EXPECT_EQ(owner.flush(5000, &error), !retained);
-    if (retained) EXPECT_NE(error.find(std::to_string(a.run_epoch)), std::string::npos);
+    if (retained) EXPECT_NE(error.find(std::to_string(a)), std::string::npos);
     EXPECT_FALSE(owner.poisoned());
 
-    ASSERT_EQ(owner.run_begin(b, path.string()), 0);
+    ASSERT_EQ(run_begin(b, path.string()), 0);
     ASSERT_EQ(configure(b, ring), 0);
-    ASSERT_EQ(owner.run_close(b, true), 0);
+    ASSERT_EQ(run_close(b, true), 0);
     EXPECT_EQ(owner.finish() != 0, retained);
-    EXPECT_EQ(raw(b), std::string(16, static_cast<char>(b.run_epoch)));
+    EXPECT_EQ(raw(b), std::string(16, static_cast<char>(b)));
     EXPECT_TRUE(allocations.empty());
 }
 
@@ -534,25 +563,26 @@ TEST_P(L0SessionMode, FirstCaptureLatchesLengthAndLaterZeroInheritsIt) {
         0
     );
     expected_ring = {1};
-    EXPECT_EQ(owner.run_begin(a, path.string(), 4096), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(run_begin(a, path.string(), 4096), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
     EXPECT_TRUE(allocations.empty());
-    ASSERT_EQ(owner.run_begin(a, path.string(), expected_ring.mib), 0);
+    ASSERT_EQ(run_begin(a, path.string(), expected_ring.mib), 0);
     const size_t sets = retained ? 2 : 1;
     EXPECT_EQ(rings_allocated, sets);
     EXPECT_EQ(owner.validate_ring_size(0), 0);
     EXPECT_EQ(owner.validate_ring_size(1), 0);
     EXPECT_EQ(owner.validate_ring_size(2), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
-    EXPECT_EQ(owner.run_begin(b, path.string(), 2), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(run_begin(b, path.string(), 2), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
     EXPECT_FALSE(owner.poisoned());
     uint64_t ring;
     ASSERT_EQ(configure(a, ring), 0);
-    ASSERT_EQ(owner.run_close(a, true), 0);
-    ASSERT_EQ(owner.run_begin(b, path.string(), 0), 0);
+    ASSERT_EQ(run_close(a, true), 0);
+    ASSERT_TRUE(owner.flush(5000, nullptr));
+    ASSERT_EQ(run_begin(b, path.string(), 0), 0);
     ASSERT_EQ(configure(b, ring), 0);
-    ASSERT_EQ(owner.run_close(b, true), 0);
+    ASSERT_EQ(run_close(b, true), 0);
     EXPECT_EQ(rings_allocated, sets);
     EXPECT_EQ(owner.finish(), 0);
-    EXPECT_EQ(raw(b), std::string(16, static_cast<char>(b.run_epoch)));
+    EXPECT_EQ(raw(b), std::string(16, static_cast<char>(b)));
     EXPECT_EQ(owner.validate_ring_size(2), 0);
 }
 
@@ -574,12 +604,12 @@ TEST_F(L0RetainedOwner, FaultStopJoinsWriterAndPreservesSessionUntilReset) {
         0
     );
     expected_ring = {1};
-    ASSERT_EQ(owner.run_begin(a, path.string(), 1), 0);
+    ASSERT_EQ(run_begin(a, path.string(), 1), 0);
     const auto live = allocations;
     const int channels = l0_test_hal_open_channels();
     uint64_t ring;
     ASSERT_EQ(configure(a, ring), 0);
-    ASSERT_EQ(owner.run_close(a, true), 0);
+    ASSERT_EQ(run_close(a, true), 0);
     ASSERT_EQ(writing.wait_for(std::chrono::seconds(1)), std::future_status::ready);
 
     owner.request_stop_for_device_failure();
@@ -606,8 +636,8 @@ TEST_F(L0RetainedOwner, FaultStopJoinsWriterAndPreservesSessionUntilReset) {
     EXPECT_FALSE(owner.poisoned());
     EXPECT_EQ(owner.validate_ring_size(2), 0);
     ASSERT_EQ(initialize(false), 0);
-    ASSERT_EQ(owner.run_begin(b, path.string(), 1), 0);
-    ASSERT_TRUE(owner.withdraw(b.run_epoch));
+    ASSERT_EQ(run_begin(b, path.string(), 1), 0);
+    ASSERT_TRUE(withdraw(b));
     EXPECT_EQ(owner.finish(), 0);
     EXPECT_EQ(allocations, live);
 }
@@ -622,10 +652,10 @@ TEST_F(L0RetainedOwner, FailedWriterBindQuarantinesAllGMAndWakesFlush) {
         ),
         0
     );
-    ASSERT_EQ(owner.run_begin(a, path.string()), 0);
+    ASSERT_EQ(run_begin(a, path.string()), 0);
     uint64_t ring;
     ASSERT_EQ(configure(a, ring), 0);
-    ASSERT_EQ(owner.run_close(a, true), 0);
+    ASSERT_EQ(run_close(a, true), 0);
     std::string error;
     EXPECT_FALSE(owner.flush(5000, &error));
     EXPECT_TRUE(owner.poisoned());

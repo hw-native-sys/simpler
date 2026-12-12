@@ -224,12 +224,14 @@ private:
     }
     int start_l0_capture(PreparedExecution &prepared);
     bool l0_can_admit_joined_run() const override { return l0_runs_.can_admit(); }
-    bool withdraw_l0_run(uint64_t epoch) noexcept override;
+    bool withdraw_l0_run(uint64_t recording_key) noexcept override;
     bool flush_l0_runs(int timeout_ms, std::string *error) override { return l0_runs_.flush(timeout_ms, error); }
     int launch_l0_payload(rtStream_t stream, const L0ConfigArgs &config);
-    int launch_l0_config(PreparedExecution &prepared, LaunchProgressSink &sink, bool &handoff_on_exec);
+    int warmup_l0_sampler(rtStream_t stream, LaunchProgressSink &sink);
     int stop_l0_session(void *ack);
-    int close_l0_run(PreparedExecution &prepared, bool device_execution_complete) noexcept;
+    int close_l0_run(
+        PreparedExecution &prepared, bool device_execution_complete, const DfxExecutionEndRecord *end
+    ) noexcept;
     int teardown_collectors_after_run(PreparedExecution &prepared, bool device_execution_complete);
 
     int finalize_impl() override;
@@ -457,7 +459,8 @@ private:
      * shared and publishes nothing.
      */
     void emit_device_dep_gen_graph(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped,
+        const DfxExecutionEndRecord *end = nullptr
     );
 
     // Per-run collector teardown: stops mgmt + poll threads on every collector

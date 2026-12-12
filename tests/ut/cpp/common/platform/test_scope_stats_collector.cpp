@@ -14,6 +14,7 @@
 #include <gtest/gtest.h>
 
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/scope_stats_collector_aicpu.h"
 
 #include <atomic>
@@ -153,6 +154,7 @@ namespace {
 // begin/end pairs through the real producer, then run-end flush.
 void produce_run(uint64_t run_epoch, void *shm_dev, int n, const char *site) {
     set_platform_run_result(/*region_base=*/0, run_epoch);
+    simpler::dfx::device_execution::current.recording_key = run_epoch;
     set_scope_stats_enabled(true);
     set_platform_scope_stats_base(reinterpret_cast<uint64_t>(shm_dev));
     scope_stats_aicpu_set_orch_thread_idx(0);
@@ -210,6 +212,7 @@ TEST(ScopeStatsCollectorTest, DeviceFailureJoinsReadersWithoutDrainingPendingDev
         // readers can consume it until the fatal stop has closed device draining.
         if (host_handed) {
             set_platform_run_result(0, 81);
+            simpler::dfx::device_execution::current.recording_key = 81;
             set_scope_stats_enabled(true);
             set_platform_scope_stats_base(reinterpret_cast<uint64_t>(shm));
             scope_stats_aicpu_set_orch_thread_idx(0);
@@ -300,6 +303,7 @@ TEST(ScopeStatsRunIdentityTest, HostCopyKeepsItsRunAfterTheBufferIsReused) {
     // Leave a partial buffer as the *current* one (no flush) — the shape
     // reconcile_counters() recovers host-side.
     set_platform_run_result(0, 33);
+    simpler::dfx::device_execution::current.recording_key = 33;
     set_scope_stats_enabled(true);
     set_platform_scope_stats_base(reinterpret_cast<uint64_t>(shm));
     scope_stats_aicpu_set_orch_thread_idx(0);
@@ -409,6 +413,7 @@ TEST(ScopeStatsRunIdentityTest, DeviceEntryOwnsAccountingAndHeldBufferWithoutATe
     set_scope_stats_enabled(true);
     set_platform_scope_stats_base(reinterpret_cast<uint64_t>(shm));
     set_platform_run_result(0, 22);
+    simpler::dfx::device_execution::current.recording_key = 22;
 
     scope_stats_aicpu_begin_run();
 
@@ -426,6 +431,7 @@ TEST(ScopeStatsRunIdentityTest, DeviceEntryOwnsAccountingAndHeldBufferWithoutATe
     EXPECT_EQ(state->run_epoch, 22u);
     set_platform_scope_stats_base(0);
     set_platform_run_result(0, 0);
+    simpler::dfx::device_execution::current.recording_key = 0;
     collector.finalize(nullptr, test_free);
 }
 
@@ -436,6 +442,7 @@ TEST(ScopeStatsRunIdentityTest, AnUnstartedRunCannotRecoverOrExportItsPredecesso
     set_platform_scope_stats_base(reinterpret_cast<uint64_t>(shm));
     set_platform_scope_stats_run_terminal(0);
     set_platform_run_result(0, 11);
+    simpler::dfx::device_execution::current.recording_key = 11;
     set_scope_stats_enabled(true);
     scope_stats_aicpu_set_orch_thread_idx(0);
     scope_stats_aicpu_begin_run();
@@ -455,6 +462,7 @@ TEST(ScopeStatsRunIdentityTest, AnUnstartedRunCannotRecoverOrExportItsPredecesso
 
     set_platform_scope_stats_base(0);
     set_platform_run_result(0, 0);
+    simpler::dfx::device_execution::current.recording_key = 0;
     collector.finalize(nullptr, test_free);
     std::filesystem::remove_all(root);
 }
@@ -468,6 +476,7 @@ TEST(ScopeStatsRunIdentityTest, FailedTerminalReadInvalidatesAnEarlierSuccessful
     set_platform_scope_stats_base(reinterpret_cast<uint64_t>(shm));
     set_platform_scope_stats_run_terminal(0);
     set_platform_run_result(0, 11);
+    simpler::dfx::device_execution::current.recording_key = 11;
     scope_stats_aicpu_begin_run();
     ASSERT_TRUE(collector.reconcile_counters());
     const auto root =
@@ -482,6 +491,7 @@ TEST(ScopeStatsRunIdentityTest, FailedTerminalReadInvalidatesAnEarlierSuccessful
 
     set_platform_scope_stats_base(0);
     set_platform_run_result(0, 0);
+    simpler::dfx::device_execution::current.recording_key = 0;
     collector.finalize(nullptr, test_free);
     std::filesystem::remove_all(root);
 }
@@ -493,6 +503,7 @@ TEST(ScopeStatsRunIdentityTest, DisabledProducerLifecycleLeavesAResidentPoolUnto
     set_platform_scope_stats_base(reinterpret_cast<uint64_t>(shm));
     set_platform_scope_stats_run_terminal(0);
     set_platform_run_result(0, 11);
+    simpler::dfx::device_execution::current.recording_key = 11;
     set_scope_stats_enabled(true);
     scope_stats_aicpu_set_orch_thread_idx(0);
     scope_stats_aicpu_begin_run();
@@ -518,6 +529,7 @@ TEST(ScopeStatsRunIdentityTest, DisabledProducerLifecycleLeavesAResidentPoolUnto
     // Sim retains its resident base across OFF invocations.
     set_scope_stats_enabled(false);
     set_platform_run_result(0, 22);
+    simpler::dfx::device_execution::current.recording_key = 22;
     scope_stats_aicpu_begin_run();
     scope_stats_aicpu_flush_buffers();
     scope_stats_aicpu_close_run();
@@ -528,6 +540,7 @@ TEST(ScopeStatsRunIdentityTest, DisabledProducerLifecycleLeavesAResidentPoolUnto
     set_platform_scope_stats_run_terminal(0);
     set_platform_scope_stats_base(0);
     set_platform_run_result(0, 0);
+    simpler::dfx::device_execution::current.recording_key = 0;
     collector.finalize(nullptr, test_free);
 }
 

@@ -141,7 +141,7 @@ class PeerCounterRunner:
         self.diagnostics = diagnostics
         assert diagnostics in (0, 2)
         self.iteration = 0
-        self.prior_run_epochs = [None, None]
+        self.prior_sequences = [0, 0]
         self.diag = [torch.zeros((DIAG_ROWS, DIAG_WORDS), dtype=torch.int64).share_memory_() for _ in range(2)]
         self.output = [empty_payload().share_memory_() for _ in range(2)]
         self.registration = [torch.full((DIAG_WORDS,), GUARD, dtype=torch.int64).share_memory_() for _ in range(2)]
@@ -259,12 +259,12 @@ class PeerCounterRunner:
         assert len(tasks) == expected_executions and all(len(row) == 9 for row in tasks)
         events = parse_capture(raw["calendar_task_events"])
         assert not events["dropped"] and not events["unmatched_deferred_updates"]
-        epochs = {row[6] for row in tasks}
-        assert len(epochs) == 1
-        (epoch,) = epochs
-        prior = self.prior_run_epochs[rank]
-        assert prior is None or epoch > prior, (rank, prior, epoch)
-        self.prior_run_epochs[rank] = epoch
+        assert {row[6] for row in tasks} == {0}
+        end = raw["metadata"]["collection"]["execution_end"]
+        assert end["status"] == 0, end
+        sequence = end["sequence"]
+        assert sequence > self.prior_sequences[rank], (rank, self.prior_sequences[rank], sequence)
+        self.prior_sequences[rank] = sequence
         waiter_ids = set(range(expected_waiters))
         registrations = [row for row in events["records"] if row["kind"] == "defer_registered"]
         completions = [row for row in events["records"] if row["kind"] == "deferred_completion_issue"]
@@ -276,7 +276,7 @@ class PeerCounterRunner:
         # A COUNTER already satisfied at kernel return can publish ordinary DONE.
         assert deferred <= waiter_ids and deferred.isdisjoint(direct)
         assert waiter_ids <= deferred | direct
-        return {"run_epoch": epoch, "executions": expected_executions, "deferred_groups": len(groups)}
+        return {"execution_sequence": sequence, "executions": expected_executions, "deferred_groups": len(groups)}
 
     def _check_business_progress(self, count, capacity, epoch, value_tag):
         expected_rows = ({READY_WAIT, PUBLISHER}, {*range(count), *range(MAX_ROWS, MAX_ROWS + count), GATE, READY_SEND})

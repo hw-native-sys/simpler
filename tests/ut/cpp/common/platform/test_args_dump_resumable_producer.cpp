@@ -19,6 +19,7 @@
 
 #include "aicpu/args_dump_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "support/test_task_id.h"
 #include "common/diagnostic_run_terminal.h"
 
@@ -48,12 +49,14 @@ protected:
         set_dump_args_enabled(true);
         set_platform_dump_base(reinterpret_cast<uint64_t>(shared.get()));
         set_platform_run_result(0, 123);
+        simpler::dfx::device_execution::current.recording_key = 123;
         dump_args_init(2, DumpArgsLevel::FULL);
     }
     void TearDown() override {
         set_platform_dump_args_run_terminal(0);
         set_platform_dump_base(0);
         set_platform_run_result(0, 0);
+        simpler::dfx::device_execution::current.recording_key = 0;
         set_dump_args_enabled(false);
     }
     ArgsDumpInfo tensor(uint32_t elements = 8) {
@@ -179,6 +182,7 @@ TEST_F(ResumableDumpTest, SmallerRunRejectsWritesToRemovedLane) {
         dump_args_close_run(lane);
     }
     set_platform_run_result(0, 124);
+    simpler::dfx::device_execution::current.recording_key = 124;
     dump_args_init(1, DumpArgsLevel::FULL);
 
     EXPECT_EQ(dump_arg_record(1, tensor()), -1);

@@ -46,24 +46,25 @@ def _expected_boundaries():
     return [("(unknown):0", "begin", 0), (site, "begin", 1), (site, "end", 1), ("(unknown):0", "end", 0)]
 
 
-def _check_export(path, *, recorded, replays, epoch):
+def _check_export(path, *, recorded):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     metadata, records = rows[0], rows[1:]
+    sequence = metadata["execution_sequence"]
+    assert sequence > 0 and metadata["execution_status"] == 0, metadata
+    assert metadata["execution_dropped_records"] == 0, metadata
     if recorded:
         assert metadata["recorded_window"] is True, metadata
         assert metadata["counts_unknown"] is True, metadata
-        assert metadata["collection_verdict"] == "partial_cut_unknown", metadata
+        assert metadata["collection_verdict"] == "published", metadata
         assert all(metadata[key] is None for key in ("fatal", "dropped", "total")), metadata
         assert metadata["host_received_records"] == metadata["host_retained_records"] == len(records), metadata
     else:
         assert not metadata.get("recorded_window"), metadata
         assert metadata["fatal"] is False and metadata["dropped"] == 0, metadata
         assert metadata["total"] == len(records), metadata
-    assert len(records) == 4 * replays, (metadata, records)
-    assert [
-        (record["site"], record["phase"], record["depth"]) for record in records
-    ] == _expected_boundaries() * replays
-    assert {record["run_epoch"] for record in records} == ({epoch} if replays else set()), records
+    assert len(records) == 4, (metadata, records)
+    assert [(record["site"], record["phase"], record["depth"]) for record in records] == _expected_boundaries()
+    assert {record["run_epoch"] for record in records} == {0}, records
     fields = (
         "task_window_start",
         "task_window_end",
@@ -79,45 +80,46 @@ def _check_export(path, *, recorded, replays, epoch):
         assert len(metadata[f"{resource}_max"]) == 4, metadata
         assert all(value > 0 for value in metadata[f"{resource}_max"]), metadata
     assert metadata["tensormap_max"] > 0, metadata
-    if replays:
-        ends = [record for record in records if record["phase"] == "end"]
-        assert any(record["task_window_end"] > 0 for record in ends), records
-        assert any(record["heap_end"] > 0 for record in ends), records
+    ends = [record for record in records if record["phase"] == "end"]
+    assert any(record["task_window_end"] > 0 for record in ends), records
+    assert any(record["heap_end"] > 0 for record in ends), records
     [report] = process(path)
     html = report.read_text()
     if recorded:
         assert "Raw boundary samples" in html and "total paired scopes" not in html
     else:
         assert "2 total paired scopes" in html
-    return metadata
+    return sequence
 
 
-def _fixture_export(path, *, recorded, replays):
+def _fixture_export(path, *, recorded):
     records = []
-    for _ in range(replays):
-        for site, phase, depth in _expected_boundaries():
-            advanced = int(phase == "end")
-            records.append(
-                {
-                    "site": site,
-                    "phase": phase,
-                    "depth": depth,
-                    "ring": depth,
-                    "run_epoch": _EPOCH,
-                    "buf_seq": 0,
-                    "task_window_start": 0,
-                    "task_window_end": advanced,
-                    "heap_start": 0,
-                    "heap_end": advanced * 65536,
-                    "dep_pool_start": 0,
-                    "dep_pool_end": advanced,
-                    "tensormap": 0,
-                }
-            )
+    for site, phase, depth in _expected_boundaries():
+        advanced = int(phase == "end")
+        records.append(
+            {
+                "site": site,
+                "phase": phase,
+                "depth": depth,
+                "ring": depth,
+                "run_epoch": 0,
+                "buf_seq": 0,
+                "task_window_start": 0,
+                "task_window_end": advanced,
+                "heap_start": 0,
+                "heap_end": advanced * 65536,
+                "dep_pool_start": 0,
+                "dep_pool_end": advanced,
+                "tensormap": 0,
+            }
+        )
     metadata = {
         "fatal": False,
         "dropped": 0,
         "total": len(records),
+        "execution_sequence": 23,
+        "execution_status": 0,
+        "execution_dropped_records": 0,
         "task_window_max": [64] * 4,
         "heap_max": [1048576] * 4,
         "dep_pool_max": [1024] * 4,
@@ -130,32 +132,34 @@ def _fixture_export(path, *, recorded, replays):
             dropped=None,
             total=None,
             counts_unknown=True,
-            collection_verdict="partial_cut_unknown",
+            collection_verdict="published",
             host_received_records=len(records),
             host_retained_records=len(records),
         )
     path.write_text("\n".join(json.dumps(row) for row in [metadata, *records]) + "\n")
 
 
-@pytest.mark.parametrize(("recorded", "replays"), [(True, 0), (True, 3), (False, 1)])
-def test_scope_capture_artifact_checker_accepts_controlled_schema(tmp_path, recorded, replays):
+@pytest.mark.parametrize("recorded", [True, False])
+def test_scope_capture_artifact_checker_accepts_controlled_schema(tmp_path, recorded):
     # Controlled rows exercise the checker, not the device producer or RTS.
     path = tmp_path / "scope_stats.jsonl"
-    _fixture_export(path, recorded=recorded, replays=replays)
-    _check_export(path, recorded=recorded, replays=replays, epoch=_EPOCH)
+    _fixture_export(path, recorded=recorded)
+    _check_export(path, recorded=recorded)
 
 
 @pytest.mark.parametrize(
-    "defect", ["missing_boundary", "different_epoch", "known_totals", "unknown_capacity", "no_work"]
+    "defect", ["missing_boundary", "native_epoch", "missing_sequence", "known_totals", "unknown_capacity", "no_work"]
 )
 def test_scope_capture_artifact_checker_rejects_incomplete_evidence(tmp_path, defect):
     path = tmp_path / "scope_stats.jsonl"
-    _fixture_export(path, recorded=True, replays=3)
+    _fixture_export(path, recorded=True)
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     if defect == "missing_boundary":
         rows.pop()
-    elif defect == "different_epoch":
-        rows[-1]["run_epoch"] += 1
+    elif defect == "native_epoch":
+        rows[-1]["run_epoch"] = _EPOCH
+    elif defect == "missing_sequence":
+        rows[0]["execution_sequence"] = 0
     elif defect == "known_totals":
         rows[0]["total"] = 4
     elif defect == "unknown_capacity":
@@ -165,7 +169,7 @@ def test_scope_capture_artifact_checker_rejects_incomplete_evidence(tmp_path, de
             row["heap_end"] = 0
     path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
     with pytest.raises((AssertionError, TypeError)):
-        _check_export(path, recorded=True, replays=3, epoch=_EPOCH)
+        _check_export(path, recorded=True)
 
 
 def _flush(lib, ctx):
@@ -174,10 +178,11 @@ def _flush(lib, ctx):
     assert rc == 0, (rc, error.value.decode(errors="replace"))
 
 
-def _run(device, root, replays):
+def _run(device, root, replays, image=None):
     arch = "a2a3"
-    chip = _callable(arch, _RUNTIME)
-    image = ctypes.string_at(int(chip.buffer_ptr()), int(chip.buffer_size()))
+    if image is None:
+        chip = _callable(arch, _RUNTIME)
+        image = ctypes.string_at(int(chip.buffer_ptr()), int(chip.buffer_size()))
     lib = _load(arch, "onboard", _RUNTIME)
     _bind(lib)
     lib.simpler_wait_run.argtypes = [ctypes.c_void_p] * 2
@@ -198,14 +203,14 @@ def _run(device, root, replays):
     )
     assert lib.simpler_kernel_mode_prepare_callable(ctx, 0, image, len(image)) == 0
     model = _Model(lib, ctx, caller, config, (_EPOCH,))
-    artifact = root / "scope_stats/scope_stats.jsonl"
-    assert not artifact.exists(), "recording/source retirement published an execution artifact"
+    archive = root / "scope_stats"
+    pattern = "recording_*/execution_*/scope_stats.jsonl"
+    assert not list(archive.glob(pattern)), "recording/source retirement published an execution artifact"
     assert lib.simpler_unregister_callable(ctx, 0) != 0
     for value in (2, 7, 19)[:replays]:
         model.replay(value)
     model.close()
     _flush(lib, ctx)
-    _check_export(artifact, recorded=True, replays=replays, epoch=_EPOCH)
 
     eager_root = root / "eager"
     eager_root.mkdir()
@@ -219,7 +224,6 @@ def _run(device, root, replays):
     assert lib.simpler_wait_run(ctx, eager.run) == 0
     eager.close()
     _flush(lib, ctx)
-    _check_export(eager_root / "scope_stats/scope_stats.jsonl", recorded=False, replays=1, epoch=_EPOCH + 1)
     assert lib.simpler_unregister_callable(ctx, 0) == 0
     assert lib.finalize_device(ctx) == 0
     lib.destroy_device_context(ctx)
@@ -227,6 +231,19 @@ def _run(device, root, replays):
     contexts.close()
     _reset_caller_device(lib, device)
     print(f"TMR_SCOPE_CAPTURE_PASS replays={replays} samples={4 * replays} eager_samples=4", flush=True)
+
+
+def _check_outputs(root, replays):
+    paths = sorted(
+        (root / "scope_stats").glob("recording_*/execution_*/scope_stats.jsonl"),
+        key=lambda path: int(path.parent.name.rsplit("_", 1)[1]),
+    )
+    assert len(paths) == replays, paths
+    sequences = [_check_export(path, recorded=True) for path in paths]
+    assert sequences == sorted(set(sequences))
+    assert [path.parent.name for path in paths] == [f"execution_{sequence}" for sequence in sequences]
+    eager_sequence = _check_export(root / "eager/scope_stats/scope_stats.jsonl", recorded=False)
+    assert all(sequence < eager_sequence for sequence in sequences)
 
 
 @pytest.mark.requires_hardware
@@ -245,6 +262,7 @@ def test_tmr_scope_capture_exports_real_replay_boundaries(replays, tmp_path, req
     (tmp_path / "native.log").write_text(result.stdout + result.stderr)
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"TMR_SCOPE_CAPTURE_PASS replays={replays}" in result.stdout
+    _check_outputs(tmp_path, replays)
 
 
 if __name__ == "__main__":

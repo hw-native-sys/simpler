@@ -123,8 +123,9 @@ def _check_dump(folder, invocation, level):
     assert artifacts == sorted([manifest, binary]), artifacts
     records = data["args"]
     assert len(records) == 6
-    epochs = {record["run_epoch"] for record in records}
-    assert len(epochs) == 1 and all(type(epoch) is int and epoch > 0 for epoch in epochs)
+    sequence = data["execution_sequence"]
+    assert type(sequence) is int and sequence > 0 and data["execution_status"] == 0
+    assert {record["run_epoch"] for record in records} == {0}
     tasks = {}
     for record in records:
         assert record["kind"] == "tensor" and record["dtype"] == "FLOAT32"
@@ -171,7 +172,7 @@ def _check_dump(folder, invocation, level):
     ordered = sorted(intervals)
     assert ordered[0][0] == 0 and ordered[-1][1] == len(payload)
     assert all(left[1] == right[0] for left, right in zip(ordered, ordered[1:]))
-    return next(iter(epochs))
+    return sequence
 
 
 def _task_args(worker, backing, a, b, out):
@@ -221,9 +222,9 @@ def _check_outputs(frames, torch):
 
 
 def _check_dump_contract(root):
-    epochs = [_check_dump(root / str(index), index, level) for index, level in enumerate(LEVELS)]
-    assert len({epoch for epoch in epochs if epoch is not None}) == 2
-    return epochs
+    sequences = [_check_dump(root / str(index), index, level) for index, level in enumerate(LEVELS)]
+    assert sequences[1] < sequences[2], sequences
+    return sequences
 
 
 def run(runtime, device, bridge_path, root, *, platform="a2a3"):
@@ -299,7 +300,7 @@ def run(runtime, device, bridge_path, root, *, platform="a2a3"):
         for frame in frames:
             for buffer in frame["buffers"]:
                 buffer.close()
-        epochs = _check_dump_contract(root)
+        sequences = _check_dump_contract(root)
         assert not _dump_files(poison)
         assert all(reference() is not None for reference in references)
         summary = dict(
@@ -312,7 +313,7 @@ def run(runtime, device, bridge_path, root, *, platform="a2a3"):
             refusals=[],
             levels=list(LEVELS),
             shape=list(SHAPE),
-            run_epochs=epochs,
+            execution_sequences=sequences,
             payload_counts=[0, 6, 3, 0],
             records_per_enabled_call=6,
             scheduler_modes=[frame.get("scheduler_mode") for frame in frames],

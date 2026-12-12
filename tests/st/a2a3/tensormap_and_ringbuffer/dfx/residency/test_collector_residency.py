@@ -71,10 +71,9 @@ EXPECTED_EDGES = 6
 
 # An aicore_tasks record is
 # [core_id, task_token, reg_task_id, start_cycles, end_cycles,
-#  receive_to_start_cycles, run_epoch].
+#  receive_to_start_cycles, reserved].
 RECORD_START = 3
 RECORD_END = 4
-RECORD_EPOCH = 6
 
 
 @scene_test(level=2, runtime="tensormap_and_ringbuffer")
@@ -130,11 +129,11 @@ class TestCollectorResidency(SceneTestCase):
         args.f[:] = (args.a + args.b + 1) * (args.a + args.b + 2) + (args.a + args.b)
 
     @staticmethod
-    def _aicore_records(prefix):
+    def _swimlane(prefix):
         path = prefix / "chip_swimlane_records.json"
         assert path.exists(), f"chip_swimlane_records.json missing under {prefix}"
         with path.open() as f:
-            return json.load(f).get("aicore_tasks", [])
+            return json.load(f)
 
     @staticmethod
     def _deps(prefix):
@@ -176,8 +175,8 @@ class TestCollectorResidency(SceneTestCase):
 
         assert len(set(artifacts)) == len(artifacts), "the runs shared an output prefix; the test proves nothing"
 
-        # Every run's set must be complete on its own, including the one that
-        # rebuilt the pools at a new shape.
+        # A pool rebuild must preserve the device sequence and discard all previous rows.
+        previous_sequence = previous_end = 0
         for run_index, prefix in enumerate(artifacts):
             deps = self._deps(prefix)
             tasks, edges = deps.get("tasks", []), deps.get("edges", [])
@@ -186,41 +185,21 @@ class TestCollectorResidency(SceneTestCase):
                 f"means an earlier run's records were not cleared from the in-memory set."
             )
             assert len(edges) == EXPECTED_EDGES, f"run {run_index}: expected {EXPECTED_EDGES} edges, got {len(edges)}"
-            assert self._aicore_records(prefix), (
-                f"run {run_index}: swimlane captured no records. An unreset collected counter makes "
-                f"reconcile drop the whole run."
-            )
-
-        # The runs are sequential, so each one's records must lie entirely after
-        # the previous one's. Re-exported stale records fail this while matching
-        # on every other observable.
-        previous_end = None
-        previous_epoch = None
-        for run_index, prefix in enumerate(artifacts):
-            records = self._aicore_records(prefix)
-            first_start = min(record[RECORD_START] for record in records)
-            last_end = max(record[RECORD_END] for record in records)
-            # The time window is a proxy; the stamped identity is the direct
-            # discriminator. A re-exported stale record carries the epoch of the
-            # run that produced it, so it cannot pass as this run's.
-            epochs = {record[RECORD_EPOCH] for record in records}
-            assert len(epochs) == 1, f"run {run_index}'s export mixes epochs {sorted(epochs)}"
-            epoch = epochs.pop()
-            assert epoch != 0, f"run {run_index}'s records carry no run identity"
-            if previous_epoch is not None:
-                assert epoch > previous_epoch, (
-                    f"run {run_index} exported epoch {epoch}, which does not follow run "
-                    f"{run_index - 1}'s {previous_epoch}. A resident collector that re-exports the "
-                    f"previous run's merged records shows up here as a repeated epoch."
+            swimlane = self._swimlane(prefix)
+            end = swimlane["metadata"]["collection"]["execution_end"]
+            assert end["sequence"] > previous_sequence, (run_index, end)
+            assert previous_end <= end["start_cycle"] < end["end_cycle"], (run_index, end)
+            assert (end["status"], end["dropped_records"]) == (0, 0), end
+            records = swimlane["aicore_tasks"]
+            assert len(records) == EXPECTED_TASKS, (run_index, records)
+            for record in records:
+                assert end["start_cycle"] <= record[RECORD_START] <= record[RECORD_END] <= end["end_cycle"], (
+                    run_index,
+                    end,
+                    record,
                 )
-            previous_epoch = epoch
-            if previous_end is not None:
-                assert first_start > previous_end, (
-                    f"run {run_index}'s records start at {first_start}, which is not after run "
-                    f"{run_index - 1}'s last record end {previous_end}. A resident collector that keeps "
-                    f"the previous run's merged records re-exports them under this run's prefix."
-                )
-            previous_end = last_end
+            previous_sequence = end["sequence"]
+            previous_end = end["end_cycle"]
 
 
 if __name__ == "__main__":

@@ -31,10 +31,7 @@ KERNELS_BASE = "../../../../../../examples/a2a3/tensormap_and_ringbuffer/vector_
 # Required leading columns — keep in sync with build_csv_header() in
 # pmu_collector.cpp. Counter columns follow these and vary per event_type.
 _REQUIRED_HEADER_PREFIX = ("thread_id", "core_id", "task_id", "func_id", "core_type", "pmu_total_cycles")
-# Run identity is the last column, after the variable-length counter block. It
-# says which run produced the row; without it, attribution rests entirely on the
-# host clearing its state between runs.
-_REQUIRED_TRAILING_COLUMNS = ("event_type", "run_epoch")
+_REQUIRED_TRAILING_COLUMNS = ("event_type", "run_epoch", "execution_sequence")
 
 
 @scene_test(level=2, runtime="tensormap_and_ringbuffer")
@@ -122,19 +119,16 @@ class TestPmu(SceneTestCase):
         # / batches per-task PMU sampling.
         assert len(lines) >= 2, f"pmu.csv has no data rows (only header): {lines}"
 
-        # Every row carries a run identity, and it is the one the producer
-        # stamped rather than the zero a buffer starts life with. A row whose
-        # column count disagrees with the header would make this read the wrong
-        # field, so check the shape first.
-        epoch_index = header_cols.index("run_epoch")
-        epochs = set()
+        key_index = header_cols.index("run_epoch")
+        sequence_index = header_cols.index("execution_sequence")
+        identities = set()
         for row in lines[1:]:
             cols = row.split(",")
             assert len(cols) == len(header_cols), f"row has {len(cols)} columns, header has {len(header_cols)}: {row}"
-            epochs.add(cols[epoch_index])
-        assert epochs, "no data rows to check run_epoch on"
-        assert "0" not in epochs, f"a row carries run_epoch=0, i.e. no identity was stamped: {sorted(epochs)}"
-        assert len(epochs) == 1, f"a single run produced more than one run_epoch: {sorted(epochs)}"
+            identities.add((int(cols[key_index]), int(cols[sequence_index])))
+        assert len(identities) == 1, f"PMU rows mix execution identities: {identities}"
+        recording_key, sequence = identities.pop()
+        assert recording_key > 0 and sequence > 0, (recording_key, sequence)
 
 
 if __name__ == "__main__":

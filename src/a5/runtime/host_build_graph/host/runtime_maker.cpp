@@ -451,9 +451,9 @@ static void release_run_tensor_leases(Runtime *runtime, const HostApi *api) {
 
 namespace {
 
-extern "C" bool publish_runtime_chip_swimlane_extensions(Runtime *runtime) noexcept {
+extern "C" bool publish_runtime_chip_swimlane_extensions(Runtime *runtime, uint64_t recording_key) noexcept {
     try {
-        return runtime == nullptr || simpler::percounter::publish_calendar_profiling(runtime);
+        return runtime == nullptr || simpler::percounter::publish_calendar_profiling(runtime, recording_key);
     } catch (...) {
         return false;
     }

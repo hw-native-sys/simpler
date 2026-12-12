@@ -40,6 +40,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -51,6 +52,7 @@
 #include "common/memory_barrier.h"
 #include "common/platform_config.h"
 #include "common/args_dump.h"
+#include "common/dfx_execution.h"
 #include "common/unified_log.h"
 #include "data_type.h"
 #include "host/args_dump_runs.h"
@@ -78,6 +80,9 @@ struct DumpReadyBufferInfo {
     void *dev_buffer_ptr;
     void *host_buffer_ptr;
     uint32_t buffer_seq;
+    uint64_t recording_key{0};
+    uint64_t execution_sequence{0};
+    uint32_t record_count{0};
 };
 
 struct DumpModule {
@@ -119,6 +124,11 @@ struct DumpModule {
             );
             return std::nullopt;
         }
+        if ((entry.recording_key & DFX_RECORDING_KEY_TAG) != 0 &&
+            (entry.execution_sequence == 0 || entry.record_count > PLATFORM_DUMP_RECORDS_PER_BUFFER)) {
+            LOG_ERROR("DumpModule: invalid ready entry execution identity or record count");
+            return std::nullopt;
+        }
         DumpBufferState *state = get_dump_buffer_state(shm, static_cast<int>(entry.thread_index));
         profiling_common::EntrySite<DumpModule> site;
         site.kind = 0;
@@ -128,6 +138,9 @@ struct DumpModule {
         site.info.dev_buffer_ptr = reinterpret_cast<void *>(entry.buffer_ptr);
         site.info.host_buffer_ptr = nullptr;  // filled by ProfilerAlgorithms
         site.info.buffer_seq = entry.buffer_seq;
+        site.info.recording_key = entry.recording_key;
+        site.info.execution_sequence = entry.execution_sequence;
+        site.info.record_count = entry.record_count;
         return site;
     }
 
@@ -169,6 +182,7 @@ struct DumpedArg {
     // a later run re-stamps it in place. 0 means the producer had no run
     // identity to stamp.
     uint64_t run_epoch;
+    uint64_t execution_sequence;
     uint32_t local_seq;  // Producing buffer's position within its own run
     TaskId task_id;
     int32_t func_ids[ARGS_DUMP_MAX_FUNC_IDS];  // task's active-subtask set (mix membership); -1 unknown
@@ -353,6 +367,8 @@ public:
     bool begin_recorded_window(uint64_t epoch, const std::string &path, DumpArgsLevel level);
     bool recorded_window_open(uint64_t epoch) const;
     int close_recorded_window(uint64_t epoch);
+    int close_execution_window(uint64_t key, const std::vector<DfxExecutionEndRecord> &ends);
+    bool settle_execution_end(uint64_t key, const DfxExecutionEndRecord &end);
     void on_handoff_retired(const profiling_common::RetiredHandoff<DumpModule> &retired);
 
     /**
@@ -620,6 +636,8 @@ private:
     DumpUnregisterCallback bank_unregister_cb_{nullptr};
 
     uint64_t run_epoch_{0};
+    std::optional<DfxExecutionEndRecord> ordinary_execution_end_;
+    std::atomic<uint64_t> ordinary_execution_buffers_{0};
 
     // Per-thread arena pointers (device + host shadow)
     struct ArenaInfo {
@@ -739,6 +757,18 @@ private:
         DumpArgsLevel level{DumpArgsLevel::OFF};
         bool recorded_window{false};
         std::atomic<bool> recorded_transport_loss{false};
+        struct ExecutionReceipt {
+            uint64_t received_buffers{0};
+            uint64_t retired_buffers{0};
+            uint64_t received_records{0};
+            uint64_t retired_records{0};
+        };
+        std::map<uint64_t, ExecutionReceipt> execution_receipts;
+        std::vector<DfxExecutionEndRecord> execution_ends;
+        size_t execution_metadata_bytes{0};
+        bool partition_executions{false};
+        const char *execution_end_error{nullptr};
+        std::optional<DfxExecutionEndRecord> program_execution_end;
 
         // One metadata bucket per collector shard plus one the close boundary
         // owns for what it recovers, so a recovered buffer never shares a
@@ -856,6 +886,8 @@ private:
     int retained_find_slot(uint64_t run_epoch) const;
     void retained_release_slot(size_t slot);
     void retained_credit_epoch(size_t slot);
+    bool record_execution_handoff(const DumpReadyBufferInfo &info, bool retired);
+    bool retained_publish_execution_manifests(RetainedEpoch &epoch);
     bool retained_bucket_reserve_one(RetainedEpoch &epoch, size_t bucket);
     void retained_service();
     void retained_seal(size_t slot);

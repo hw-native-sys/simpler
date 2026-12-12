@@ -44,7 +44,7 @@ def _submit_frame(frame, runs):
 def _check_exports(root: Path, runtime: str):
     from simpler_setup.tools.swimlane_converter import read_perf_data  # noqa: PLC0415
 
-    epochs = []
+    sequences = []
     for index, (level, event) in enumerate(_SELECTIONS):
         folder = root / str(index)
         swimlane, pmu = folder / "chip_swimlane_records.json", folder / "pmu.csv"
@@ -59,29 +59,28 @@ def _check_exports(root: Path, runtime: str):
         data = read_perf_data(swimlane)
         assert data["runtime"] == runtime and data["chip_swimlane_level"] == level, (index, data)
         assert data["tasks"], (index, data)
-        task_epochs = {int(task["run_epoch"]) for task in data["tasks"]}
-        assert len(task_epochs) == 1 and 0 not in task_epochs, (index, task_epochs)
+        end = json.loads(swimlane.read_text())["metadata"]["collection"]["execution_end"]
+        sequence = end["sequence"]
+        assert type(sequence) is int and sequence > 0, end
+        assert end["status"] == end["dropped_records"] == 0, end
+        assert {task["run_epoch"] for task in data["tasks"]} == {0}, (index, data)
         if level >= 3:
             assert any(data.get("scheduler_records", [])), (index, data)
-            assert {
-                int(record["run_epoch"]) for stream in data["scheduler_records"] for record in stream
-            } == task_epochs
+            assert {record["run_epoch"] for stream in data["scheduler_records"] for record in stream} == {0}
         else:
             assert not data.get("scheduler_records"), (index, data)
         with pmu.open(newline="") as source:
             rows = list(csv.DictReader(source))
         assert rows and {int(row["event_type"]) for row in rows} == {event}, (index, rows)
         assert all(int(row["pmu_total_cycles"]) > 0 for row in rows), (index, rows)
-        pmu_epochs = {int(row["run_epoch"]) for row in rows}
-        # Both producers stamp get_platform_run_result_epoch(), not separate
-        # collector-local counters.
-        assert pmu_epochs == task_epochs, (index, pmu_epochs, task_epochs)
-        epoch = next(iter(task_epochs))
-        assert epoch not in epochs, (index, epoch, epochs)
-        epochs.append(epoch)
+        keys = {int(row["run_epoch"]) for row in rows}
+        assert len(keys) == 1 and min(keys) > 0, (index, keys)
+        assert {int(row["execution_sequence"]) for row in rows} == {sequence}, (index, rows, end)
+        assert not sequences or sequence > sequences[-1], (index, sequence, sequences)
+        sequences.append(sequence)
     poison = root / "poison"
     assert not list(poison.rglob("*")), list(poison.rglob("*"))
-    return epochs
+    return sequences
 
 
 def run(runtime: str, device: int, bridge_path: Path, root: Path, *, platform="a2a3"):
@@ -143,7 +142,7 @@ def run(runtime: str, device: int, bridge_path: Path, root: Path, *, platform="a
             for buffer in frame["buffers"]:
                 buffer.close()
         retired = True
-        epochs = _check_exports(root, runtime)
+        sequences = _check_exports(root, runtime)
         summary = dict(
             platform=platform,
             runtime=runtime,
@@ -151,7 +150,7 @@ def run(runtime: str, device: int, bridge_path: Path, root: Path, *, platform="a
             calls=len(runs),
             selections=_SELECTIONS,
             observed=observed,
-            run_epochs=epochs,
+            execution_sequences=sequences,
             caller_thread=caller_thread,
             callback_threads=[call.thread_id for call in queued],
             caller_configs_mutated=all(

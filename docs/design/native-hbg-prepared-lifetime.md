@@ -99,4 +99,4 @@ For diagnostics, the original run owns its window and associated collector
 resources. Before finalization, stop other producers sharing the pool. After
 finalization, flush diagnostics to observe artifact publication. See the
 [ScopeStats contract](../dfx/scope-stats.md#native-tmr-capturereplay-collection)
-and the [PMU contract](../dfx/pmu-profiling.md#native-a3-capturereplay).
+and the [PMU contract](../dfx/pmu-profiling.md#native-capture-and-replay).

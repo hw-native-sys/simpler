@@ -219,6 +219,7 @@ struct PmuBuffer {
     // after the buffer is recycled.
     volatile uint64_t run_epoch;  // 0 when the producer had no run identity
     volatile uint32_t local_seq;  // Buffer's position within its own run
+    uint64_t execution_sequence;
 } __attribute__((aligned(64)));
 
 // Identity lives in the alignment tail `count` already had, so the buffer does
@@ -283,13 +284,15 @@ static_assert(sizeof(PmuBufferState) == 192, "PmuBufferState must be 192 bytes")
  * When a PmuBuffer is full, AICPU adds this entry to the thread's ready queue.
  */
 struct PmuReadyQueueEntry {
-    uint32_t core_index;  // Core index (0 ~ num_cores-1)
-    uint32_t pad0;
-    uint64_t buffer_ptr;  // Device pointer to the full PmuBuffer
-    uint32_t buffer_seq;  // Sequence number for ordering
-    uint32_t pad1;
+    uint16_t core_index;
+    uint16_t record_count;
+    uint32_t buffer_seq;
+    uint64_t buffer_ptr;
+    uint64_t recording_key;
+    uint64_t execution_sequence;
 } __attribute__((aligned(32)));
 
+static_assert(PLATFORM_MAX_CORES <= UINT16_MAX && PLATFORM_PMU_RECORDS_PER_BUFFER <= UINT16_MAX);
 static_assert(sizeof(PmuReadyQueueEntry) == 32, "PmuReadyQueueEntry must be 32 bytes");
 
 /**

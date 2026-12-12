@@ -288,3 +288,57 @@ TEST(NativeInvocationEntry, SharedAdapterFinishesAfterWorkAndItsCleanup) {
     EXPECT_TRUE(cleaned);
     EXPECT_EQ(device_run_result_terminal(storage.result, 7).state, DeviceRunTerminalState::Succeeded);
 }
+
+TEST(NativeInvocationEntry, AttributableRejectionFinishesDiagnosticsOnceAfterCleanup) {
+    static struct {
+        int configured;
+        int finished;
+        int32_t status;
+        bool retired;
+    } diagnostics;
+    diagnostics = {};
+
+    NativeInvocationEntry entry{2, 0, 7, aicpu_begin_native_invocation, [] {}, aicpu_finish_native_invocation};
+    entry.preflight_status = -79;
+    entry.dfx_execution_control = 23;
+    entry.dfx_recording_key = 53;
+    entry.configure_dfx = [](uint64_t control, uint64_t key, uint32_t) {
+        EXPECT_EQ(control, 23u);
+        EXPECT_EQ(key, 53u);
+        ++diagnostics.configured;
+        return 0;
+    };
+    entry.finish_dfx = [](int32_t status) {
+        EXPECT_TRUE(diagnostics.retired);
+        ++diagnostics.finished;
+        diagnostics.status = status;
+    };
+
+    const int32_t status = NativeInvocationEntry::initialize(&entry);
+    ASSERT_EQ(status, -79);
+    EXPECT_EQ(diagnostics.configured, 1);
+    EXPECT_EQ(
+        entry.complete(
+            {1, status, false},
+            [] {
+                return 0;
+            }
+        ),
+        0
+    );
+    EXPECT_EQ(diagnostics.finished, 0);
+    EXPECT_EQ(
+        entry.complete(
+            {0, status, false},
+            [] {
+                return 0;
+            },
+            [] {
+                diagnostics.retired = true;
+            }
+        ),
+        status
+    );
+    EXPECT_EQ(diagnostics.finished, 1);
+    EXPECT_EQ(diagnostics.status, status);
+}

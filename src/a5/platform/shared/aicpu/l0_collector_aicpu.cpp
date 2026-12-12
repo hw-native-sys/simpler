@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstdint>
 
+#include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/platform_regs.h"
 #include "common/l0_profiling.h"
 #include "common/memory_barrier.h"
@@ -33,7 +34,7 @@ struct L0LiveCapture {
     L0CoreRegSnapshot *initial{nullptr};
     L0CoreEndSnapshot *end_snapshots{nullptr};
     L0DataHeader *dfx{nullptr};
-    uint64_t run_epoch{0};
+    uint64_t execution_sequence{0};
     uint32_t core_count{0};
     uint32_t ring_len{0};
     uint32_t ring_capacity{0};
@@ -53,7 +54,7 @@ struct ContinuousL0Session {
     uint32_t count{0};
     uint32_t len{0};
     uint32_t capacity{0};
-    uint64_t epoch{0};
+    uint64_t sequence{0};
     bool verified{false};
     std::array<uint64_t, PLATFORM_MAX_CORES> bases{};  // zero for unavailable or unverified
 };
@@ -76,11 +77,6 @@ static bool sample_l0_cursor(uint64_t reg, uint32_t *wptr, uint32_t *samp_wrt) {
 
 extern "C" bool is_l0_swimlane_enabled() { return g_l0_live_enabled.load(std::memory_order_acquire); }
 
-extern "C" void set_l0_swimlane_enabled(bool enable, uint64_t run_epoch) {
-    if (!g_l0_live_enabled.load(std::memory_order_acquire)) return;
-    if (!enable || g_l0_live.run_epoch != run_epoch) g_l0_live_enabled.store(false, std::memory_order_release);
-}
-
 void l0_live_capture_note_core_type(uint32_t physical_core_id, bool is_aic) {
     if (!g_l0_live_enabled.load(std::memory_order_acquire)) return;
     const auto &live = g_l0_live;
@@ -91,13 +87,13 @@ void l0_live_capture_note_core_type(uint32_t physical_core_id, bool is_aic) {
 static int redirect_live_l0_capture(const L0ConfigArgs &next) {
     auto &session = g_continuous;
     const bool retired = g_continuous_retired.load(std::memory_order_acquire);
-    if (!retired || !session.verified || next.run_epoch <= session.epoch ||
+    if (!retired || !session.verified || next.execution_sequence <= session.sequence ||
         next.reg_addr_table != reinterpret_cast<uint64_t>(session.regs) || next.core_count != session.count ||
         next.buffer_len != session.len || next.buffer_capacity != session.capacity) {
         LOG_ERROR(
-            "Core Swimlane handoff rejected: epoch=%llu->%llu retired=%u verified=%u same_reg_table=%u cores=%u->%u "
+            "Core Swimlane handoff rejected: sequence=%llu->%llu retired=%u verified=%u same_reg_table=%u cores=%u->%u "
             "ring_len=%u->%u capacity=%u->%u",
-            static_cast<unsigned long long>(session.epoch), static_cast<unsigned long long>(next.run_epoch),
+            static_cast<unsigned long long>(session.sequence), static_cast<unsigned long long>(next.execution_sequence),
             unsigned(retired), unsigned(session.verified),
             unsigned(next.reg_addr_table == reinterpret_cast<uint64_t>(session.regs)), session.count, next.core_count,
             session.len, next.buffer_len, session.capacity, next.buffer_capacity
@@ -119,9 +115,9 @@ static int redirect_live_l0_capture(const L0ConfigArgs &next) {
         if (new_base == 0 || std::max(old_base, new_base) - std::min(old_base, new_base) < session.capacity ||
             ((changed >> 32) != 0 && static_cast<uint32_t>(changed) != 0)) {
             LOG_ERROR(
-                "Core Swimlane handoff rejected: epoch=%llu core=%u old_base=%llx new_base=%llx capacity=%u",
-                static_cast<unsigned long long>(next.run_epoch), core, static_cast<unsigned long long>(old_base),
-                static_cast<unsigned long long>(new_base), session.capacity
+                "Core Swimlane handoff rejected: sequence=%llu core=%u old_base=%llx new_base=%llx capacity=%u",
+                static_cast<unsigned long long>(next.execution_sequence), core,
+                static_cast<unsigned long long>(old_base), static_cast<unsigned long long>(new_base), session.capacity
             );
             return -1;
         }
@@ -148,18 +144,110 @@ static int redirect_live_l0_capture(const L0ConfigArgs &next) {
         start.preflight_status = L0_DFX_PREFLIGHT_LIVE_HANDOFF;
     }
     wmb();
-    session.epoch = next.run_epoch;
-    g_l0_live = {session.regs,        buffers, initial, ends, dfx, next.run_epoch, next.core_count, next.buffer_len,
-                 next.buffer_capacity};
+    session.sequence = next.execution_sequence;
+    g_l0_live = {
+        session.regs,        buffers, initial, ends, dfx, next.execution_sequence, next.core_count, next.buffer_len,
+        next.buffer_capacity
+    };
     g_l0_live_enabled.store(true, std::memory_order_release);
     return 0;
 }
 
-int handoff_l0_capture(uint64_t slot_header, uint64_t epoch, uint64_t regs) {
-    auto config = reinterpret_cast<const L0DataHeader *>(slot_header)->config;
-    if (config.dfx_shm != slot_header || config.run_epoch != epoch || config.reg_addr_table != regs) return -1;
-    config.reuse_l0_layout = L0_CONFIG_CONTINUOUS_NEXT;
-    return configure_l0_capture(config);
+// The session can arm the sampler before AICore launch. Only the native
+// execution entry is allowed to lease the ring and publish its sequence.
+static uint32_t g_live_slot = L0_EXECUTION_SLOT_COUNT;
+static L0ExecutionControl *g_resident_control{};
+
+static bool valid_control(L0ExecutionControl &control) {
+    cache_invalidate_range(&control, offsetof(L0ExecutionControl, credits));
+    rmb();
+    return control.slot_count == (control.continuous ? L0_EXECUTION_SLOT_COUNT : 1u);
+}
+
+static bool prepare_config(L0ConfigArgs &config, uint32_t mode, uint64_t sequence) {
+    auto *header = reinterpret_cast<L0DataHeader *>(config.dfx_shm);
+    if (header == nullptr || config.core_count == 0 || config.core_count > PLATFORM_MAX_CORES ||
+        config.snapshots == 0 || config.end_snapshots == 0 || config.execution_sequence != 0)
+        return false;
+
+    config.execution_sequence = sequence;
+    config.reuse_l0_layout = mode;
+    header->config = config;
+    auto *starts = reinterpret_cast<L0CoreRegSnapshot *>(config.snapshots);
+    auto *ends = reinterpret_cast<L0CoreEndSnapshot *>(config.end_snapshots);
+    for (uint32_t core = 0; core < config.core_count; ++core) {
+        starts[core] = {};
+        ends[core] = {};
+    }
+    return true;
+}
+
+static int warmup_l0_capture(uint64_t control_addr) {
+    if (control_addr == 0 || g_resident_control != nullptr) return -1;
+    auto &control = *reinterpret_cast<L0ExecutionControl *>(control_addr);
+    if (!valid_control(control)) return -1;
+    auto first = control.configs[0];
+    if (!prepare_config(first, control.continuous ? L0_CONFIG_CONTINUOUS_FIRST : 0u, 0)) return -1;
+    const int rc = configure_l0_capture(first);
+    if (rc != 0) return rc;
+    if (!g_l0_live_enabled.exchange(false, std::memory_order_acq_rel)) return -1;
+    g_resident_control = &control;
+    return 0;
+}
+
+int bind_core_swimlane_execution(uint64_t control_addr) {
+    using namespace simpler::dfx::device_execution;
+    if (control_addr == 0) return 0;
+    constexpr auto feature = DfxExecutionFeature::CoreSwimlane;
+    auto fail = [] {
+        note_feature_status(DfxExecutionFeature::CoreSwimlane, -1);
+        return -1;
+    };
+    const uint64_t execution = sequence();
+    auto &control = *reinterpret_cast<L0ExecutionControl *>(control_addr);
+    if (execution == 0 || !enabled(feature) || g_resident_control != &control || !valid_control(control)) return fail();
+    const bool first = g_live_slot == L0_EXECUTION_SLOT_COUNT;
+    const uint32_t index = first || !control.continuous ? 0 : 1u - g_live_slot;
+    auto &credit = control.credits[index];
+    cache_invalidate_range(const_cast<const uint64_t *>(&credit.device_lease_sequence), sizeof(uint64_t));
+    rmb();
+    const uint64_t previous = credit.device_lease_sequence;
+    const uint64_t wait_start = get_sys_cnt_aicpu();
+    do {
+        cache_invalidate_range(const_cast<const uint64_t *>(&credit.host_release_sequence), sizeof(uint64_t));
+        rmb();
+        if (credit.host_release_sequence == previous) break;
+        if (credit.host_release_sequence > previous ||
+            get_sys_cnt_aicpu() - wait_start >= PLATFORM_DFX_BACKPRESSURE_TIMEOUT_CYCLES) {
+            return fail();
+        }
+        SPIN_WAIT_HINT();
+    } while (true);
+
+    auto config = control.configs[index];
+    if (!first && !prepare_config(config, control.continuous ? L0_CONFIG_CONTINUOUS_NEXT : 1u, execution))
+        return fail();
+    if (first && (previous != 0 || g_l0_live.dfx != reinterpret_cast<const L0DataHeader *>(config.dfx_shm) ||
+                  g_l0_live.execution_sequence != 0)) {
+        return fail();
+    }
+
+    credit.device_lease_sequence = execution;
+    wmb();
+    cache_flush_range(const_cast<const uint64_t *>(&credit.device_lease_sequence), sizeof(uint64_t));
+    set_feature_resource(feature, index + 1);
+    g_live_slot = index;
+    if (first) {
+        g_l0_live.dfx->config.execution_sequence = execution;
+        g_l0_live.execution_sequence = execution;
+        if (control.continuous) g_continuous.sequence = execution;
+        g_l0_live_enabled.store(true, std::memory_order_release);
+        return 0;
+    }
+
+    const int rc = configure_l0_capture(config);
+    note_feature_status(feature, rc);
+    return rc;
 }
 
 void l0_live_capture_task_start(uint32_t core) {
@@ -202,10 +290,17 @@ void l0_live_capture_task_start(uint32_t core) {
     l0_dfx_state(live.dfx, core)->capture_error = L0_DFX_CAPTURE_OK;
 }
 
-static int stop_continuous_session(uint64_t ack_addr) {
-    if (ack_addr == 0 || g_continuous.regs == nullptr) return -1;
-    bool stopped = g_continuous.verified;
-    for (uint32_t core = 0; core < g_continuous.count; ++core) {
+static int stop_sampler_session(uint64_t ack_addr) {
+    if (ack_addr == 0) return -1;
+    if (g_continuous.regs == nullptr && g_resident_control && g_live_slot == L0_EXECUTION_SLOT_COUNT) {
+        // A canceled first execution can leave a warmed single ring with no
+        // native terminal snapshot to disable its sampler.
+        g_l0_live_enabled.store(true, std::memory_order_release);
+        simpler_aicpu_l0_snapshot();
+        if (!g_l0_reuse_ready.load(std::memory_order_acquire)) return -1;
+    }
+    bool stopped = g_continuous.regs == nullptr || g_continuous.verified;
+    for (uint32_t core = 0; g_continuous.regs && core < g_continuous.count; ++core) {
         if (g_continuous.bases[core] == 0) continue;
         const uint64_t reg = g_continuous.regs[core];
         write_reg(reg, RegId::L0_GLOBAL_EN, 0);
@@ -216,13 +311,16 @@ static int stop_continuous_session(uint64_t ack_addr) {
     g_l0_live_enabled.store(false, std::memory_order_release);
     g_continuous_retired.store(false, std::memory_order_release);
     g_continuous.regs = nullptr;
+    g_resident_control = nullptr;
+    g_live_slot = L0_EXECUTION_SLOT_COUNT;
     *reinterpret_cast<volatile uint32_t *>(ack_addr) = 1;
     wmb();
     return 0;
 }
 
 int configure_l0_capture(const L0ConfigArgs &config) {
-    if (config.reuse_l0_layout == L0_CONFIG_STOP_SESSION) return stop_continuous_session(config.dfx_shm);
+    if (config.reuse_l0_layout == L0_CONFIG_STOP_SESSION) return stop_sampler_session(config.dfx_shm);
+    if (config.reuse_l0_layout == L0_CONFIG_WARMUP) return warmup_l0_capture(config.dfx_shm);
     if (config.reg_addr_table == 0 || config.gm_addr_table == 0 || config.snapshots == 0 || config.end_snapshots == 0 ||
         config.core_count == 0 || config.core_count > PLATFORM_MAX_CORES || config.buffer_len == 0 ||
         config.dfx_shm == 0 || config.buffer_capacity < config.buffer_len) {
@@ -293,7 +391,7 @@ int configure_l0_capture(const L0ConfigArgs &config) {
         g_continuous.count = config.core_count;
         g_continuous.len = config.buffer_len;
         g_continuous.capacity = config.buffer_capacity;
-        g_continuous.epoch = config.run_epoch;
+        g_continuous.sequence = config.execution_sequence;
         g_continuous.verified = true;
         g_continuous_retired.store(false, std::memory_order_relaxed);
         for (uint32_t core = 0; core < config.core_count; ++core) {
@@ -325,7 +423,7 @@ int configure_l0_capture(const L0ConfigArgs &config) {
         snapshots,
         reinterpret_cast<L0CoreEndSnapshot *>(config.end_snapshots),
         dfx,
-        config.run_epoch,
+        config.execution_sequence,
         config.core_count,
         config.buffer_len,
         config.buffer_capacity
@@ -368,6 +466,7 @@ extern "C" void simpler_aicpu_l0_snapshot() {
         }
         wmb();
         g_continuous_retired.store(true, std::memory_order_release);
+        simpler::dfx::device_execution::count_ready(DfxExecutionFeature::CoreSwimlane);
         return;
     }
 
@@ -434,4 +533,5 @@ extern "C" void simpler_aicpu_l0_snapshot() {
     }
     wmb();
     g_l0_reuse_ready.store(all_stopped, std::memory_order_release);
+    simpler::dfx::device_execution::count_ready(DfxExecutionFeature::CoreSwimlane);
 }

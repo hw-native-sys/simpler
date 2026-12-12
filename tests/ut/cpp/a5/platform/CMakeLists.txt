@@ -50,7 +50,10 @@ set_tests_properties(test_a5_aicore_retirement PROPERTIES TIMEOUT 20)
 
 a5_platform_case(test_l0_aicpu_lifecycle.cpp
     SOURCES ${SIMPLER_SRC}/a5/platform/shared/aicpu/l0_collector_aicpu.cpp
-        ${HOST_LOG_TEST_SOURCES})
+        ${SIMPLER_SRC}/common/platform/sim/aicpu/device_time.cpp
+        ${SIMPLER_SRC}/common/platform/sim/aicpu/cache_ops.cpp
+        ${HOST_LOG_TEST_SOURCES}
+    INCLUDES ${SIMPLER_SRC}/common/platform/sim/aicpu)
 add_library(l0_test_hal SHARED support/l0_capture/hal_fixture.cpp)
 set_target_properties(l0_test_hal PROPERTIES OUTPUT_NAME ascend_hal SUFFIX ".so"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/l0_test_driver")

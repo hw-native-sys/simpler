@@ -438,6 +438,17 @@ def _summary_html(meta: dict, pairs_by_ring: dict[int, list[tuple[dict, dict]]],
 
 
 def _recorded_window_html(meta: dict, records: list[dict], jsonl_name: str, sample_count: int, jsonl_href: str) -> str:
+    execution = meta.get("execution_sequence")
+    heading = f"Device execution {int(execution)}" if execution is not None else "Recorded collection window"
+    dropped = meta.get("execution_dropped_records")
+    dropped_text = str(int(dropped)) if dropped is not None else "unknown"
+    sample_scope = (
+        "These boundary samples belong to one Device execution."
+        if execution is not None
+        else "Replays carry the same window identity. Buffer sequence is not a replay identifier. "
+        "Samples are not paired across replays; per-scope allocation, duration and peak are not inferred. "
+        "An empty window does not prove zero replays or zero loss."
+    )
     counts = []
     for key, label in (("host_received_records", "Host received"), ("host_retained_records", "Host retained")):
         count = meta.get(key)
@@ -447,9 +458,8 @@ def _recorded_window_html(meta: dict, records: list[dict], jsonl_name: str, samp
     received, retained = meta.get("host_received_records"), meta.get("host_retained_records")
     storage_loss = ""
     if received is not None and retained is not None and received > retained:
-        storage_loss = (
-            f"<p>Host storage did not retain {int(received - retained)} received samples; device loss is unknown.</p>"
-        )
+        suffix = "; device loss is unknown" if dropped is None else ""
+        storage_loss = f"<p>Host storage did not retain {int(received - retained)} received samples{suffix}.</p>"
     capacities = []
     for resource, info in RESOURCES.items():
         values = meta.get(f"{resource}_max")
@@ -490,13 +500,11 @@ def _recorded_window_html(meta: dict, records: list[dict], jsonl_name: str, samp
     )
     return (
         '<header class="report-head"><p class="eyebrow">scope_stats report</p>'
-        f"<h1>{_esc(jsonl_name)}</h1><h2>Recorded collection window</h2>"
+        f"<h1>{_esc(jsonl_name)}</h1><h2>{heading}</h2>"
         '<div class="run-meta"><span class="status warn">Device statistics unknown</span>'
-        "<span>Device total: unknown</span><span>Device dropped: unknown</span>"
+        f"<span>Device total: unknown</span><span>Device dropped: {dropped_text}</span>"
         f"<span>Device fatal: unknown</span>{''.join(counts)}</div>"
-        '<p class="subtle">Replays carry the same window identity. Buffer sequence is not a replay identifier. '
-        "Samples are not paired across replays; per-scope allocation, duration and peak are not inferred. "
-        f"An empty window does not prove zero replays or zero loss.</p>{storage_loss}</header>"
+        f'<p class="subtle">{sample_scope}</p>{storage_loss}</header>'
         '<section class="panel"><h2>Bound capacities</h2>'
         "<p>These capacities were saved when the node was prepared.</p>"
         "<table><thead><tr><th>Resource</th><th>Scope</th><th>Capacity</th></tr></thead>"

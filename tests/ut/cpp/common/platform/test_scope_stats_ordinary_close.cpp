@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/scope_stats_collector_aicpu.h"
 #include "device_runner_base.h"
 #include "host/profiling_copy.h"
@@ -167,6 +168,7 @@ protected:
         set_platform_scope_stats_base(reinterpret_cast<uint64_t>(shm_));
         set_platform_scope_stats_run_terminal(0);
         set_platform_run_result(0, kRunEpoch);
+        simpler::dfx::device_execution::current.recording_key = kRunEpoch;
         scope_stats_aicpu_set_orch_thread_idx(0);
         scope_stats_aicpu_begin_run();
     }
@@ -177,6 +179,7 @@ protected:
         set_platform_scope_stats_base(0);
         set_platform_scope_stats_run_terminal(0);
         set_platform_run_result(0, 0);
+        simpler::dfx::device_execution::current.recording_key = 0;
         runner_.collector().stop();
         runner_.collector().finalize(nullptr, close_free);
         fs::remove_all(root_);
@@ -293,6 +296,7 @@ protected:
         next_capacities.required = capacity_required;
         collector.begin_run(kRunEpoch + 1, &next_capacities);
         set_platform_run_result(0, kRunEpoch + 1);
+        simpler::dfx::device_execution::current.recording_key = kRunEpoch + 1;
         scope_stats_aicpu_begin_run();
         // The actual producer's open scope supplies the same site's end in
         // the new epoch. The old queued begin cannot belong to that scope.
@@ -472,6 +476,7 @@ TEST_F(ScopeStatsOrdinaryClose, EmptyUnknownCloseRemovesOnlyThePreviousArtifactA
     auto &collector = runner_.collector();
     collector.begin_run(kRunEpoch + 1, &capacities_);
     set_platform_run_result(0, kRunEpoch + 1);
+    simpler::dfx::device_execution::current.recording_key = kRunEpoch + 1;
     scope_stats_aicpu_begin_run();
     record("unpublished_next.cpp");
     ASSERT_EQ(collector.total_collected(), 0u);
@@ -501,6 +506,7 @@ TEST_F(ScopeStatsOrdinaryClose, NextCompletedRunClearsUnknownCollectionState) {
     runner_.collector().begin_run(kRunEpoch + 1, &capacities_);
     start_collector();
     set_platform_run_result(0, kRunEpoch + 1);
+    simpler::dfx::device_execution::current.recording_key = kRunEpoch + 1;
     scope_stats_aicpu_begin_run();
     record("next.cpp");
     close(/*complete=*/true, /*stopped=*/false, kRunEpoch + 1);

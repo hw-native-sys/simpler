@@ -92,14 +92,31 @@ def _reconstruct(manifest):
     return tensor_count, kargs
 
 
-def test_recorded_aggregate_cannot_reconstruct_one_task_invocation(tmp_path):
+def test_recorded_manifest_requires_an_execution_sequence(tmp_path):
     manifest = _write_dump(tmp_path, [_tensor_record(), _tensor_record(bin_offset=4)], b"12345678")
     data = json.loads(manifest.read_text())
     data["recorded_window"] = True
-    data["dropped_records"] = None
     manifest.write_text(json.dumps(data))
-    with pytest.raises(ValueError, match="recorded.*single invocation"):
+    with pytest.raises(ValueError, match="recorded.*execution_sequence"):
         core_swimlane.reconstruct_task_args(manifest, [0, 1])
+
+
+def test_recorded_execution_manifest_reconstructs_and_restores_payload(tmp_path):
+    run_dir = tmp_path / "VectorExample_vector_20261209_020000"
+    run_dir.mkdir()
+    manifest = _write_dump(run_dir, [_tensor_record()], b"1234")
+    data = json.loads(manifest.read_text())
+    data.update(recorded_window=True, execution_sequence=23)
+    execution_dir = manifest.parent / "recording_0" / "execution_23"
+    execution_dir.mkdir(parents=True)
+    (manifest.parent / "args.bin").rename(execution_dir / "args.bin")
+    archived = execution_dir / manifest.name
+    archived.write_text(json.dumps(data))
+
+    tensor_count, args = _reconstruct(archived)
+    core_swimlane.restore_arg_payloads(archived, args, [6])
+    assert tensor_count == 1 and args[0]["restore_data"] == b"1234"
+    assert core_swimlane._case_from_manifest(archived, "VectorExample") == "vector"
 
 
 def test_restore_arg_loads_before_dispatch_payload_and_emits_memcpy(tmp_path):

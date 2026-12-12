@@ -271,12 +271,12 @@ private:
 // Convert closed raw L0 files into structured per-core records. Capture and
 // transport have already completed; a conversion failure does not change them.
 bool export_l0_event_records(
-    const std::filesystem::path &run_dir, uint64_t run_epoch, uint64_t aic_frequency_hz, uint64_t aiv_frequency_hz,
-    const std::vector<uint32_t> &physical_core_types
+    const std::filesystem::path &run_dir, uint64_t execution_sequence, uint64_t aic_frequency_hz,
+    uint64_t aiv_frequency_hz, const std::vector<uint32_t> &physical_core_types
 );
 
 // Offline tools can load this entry without creating a device context.
 extern "C" bool simpler_export_l0_event_records(
-    const char *run_dir, uint64_t run_epoch, uint64_t aic_frequency_hz, uint64_t aiv_frequency_hz,
+    const char *run_dir, uint64_t execution_sequence, uint64_t aic_frequency_hz, uint64_t aiv_frequency_hz,
     const uint32_t *physical_core_types, size_t core_count
 ) noexcept;

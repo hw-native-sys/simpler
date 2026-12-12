@@ -592,6 +592,34 @@ def test_native_exports_retain_clock_and_completeness_metadata(tmp_path, monkeyp
     assert read_metadata(repacked) == expected
 
 
+def test_device_execution_trace_preserves_shared_host_preparation(tmp_path):
+    raw_path = tmp_path / "records_e19.json"
+    preparation_path = tmp_path / "host_preparation.json"
+    preparation_path.write_text("{}")
+    trace_dir = tmp_path / "traces"
+    trace_dir.mkdir()
+    trace_path = trace_dir / "execution.json"
+    end = {"sequence": 19, "recording_key": 3}
+    capture = Capture(runtime=HBG_RUNTIME)
+    capture.aicore_task(task_id=4, core_id=0, start=10, end=20)
+    capture.metadata(
+        collection={"recorded_window": True, "execution_end": end},
+        host_preparation_file=preparation_path.name,
+    )
+    raw = capture.build()
+    raw_path.write_text(json.dumps(raw))
+    data = sc._decode_perf_data(raw)
+
+    assert sc._convert_recorded_window(data, raw_path, trace_path) == 0
+    trace = json.loads(trace_path.read_text())
+    assert trace["metadata"]["collection"]["execution_end"] == end
+    assert (trace_dir / trace["metadata"]["host_preparation_source"]).resolve() == preparation_path
+    assert sum(event["ph"] == "X" for event in trace["traceEvents"]) == 1
+    with pytest.raises(ValueError, match="must not replace its raw input"):
+        sc._convert_recorded_window(data, raw_path, preparation_path)
+    assert preparation_path.read_text() == "{}"
+
+
 def test_l3_directory_merge_uses_common_host_origin_and_rank_namespaces(tmp_path):
     root = tmp_path / "dfx_outputs"
     _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)

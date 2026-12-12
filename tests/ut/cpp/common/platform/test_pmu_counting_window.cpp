@@ -35,7 +35,7 @@
 #include <unistd.h>
 #include <vector>
 
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "support/dfx_execution_test.h"
 #include "aicpu/platform_regs.h"
 #include "aicpu/pmu_collector_aicpu.h"
 #include "common/memory_barrier.h"
@@ -136,7 +136,7 @@ protected:
         set_pmu_enabled(false);
         set_platform_pmu_base(0);
         set_platform_pmu_reg_addrs(0);
-        set_platform_run_result(0, 0);
+        simpler::ut::bind_test_dfx_execution(0, DfxExecutionFeature::Pmu);
         collector_.finalize(nullptr, pmu_test_free);
         std::filesystem::remove_all(dir_);
     }
@@ -156,7 +156,7 @@ protected:
     // what each core's window holds while the run is open, and what it holds
     // once the run's own teardown has closed it, is all this case reads.
     void open_run(uint64_t epoch, int num_cores = kCores, PmuEventType event_type = PmuEventType::PIPE_UTILIZATION) {
-        set_platform_run_result(/*region_base=*/0, epoch);
+        simpler::ut::bind_test_dfx_execution(epoch, DfxExecutionFeature::Pmu);
         pmu_aicpu_init(kPhysical, num_cores, event_type);
     }
 

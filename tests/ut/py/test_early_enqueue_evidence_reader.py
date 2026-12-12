@@ -84,7 +84,14 @@ def _refill_scene_body(relative_path):
         "_JOIN_SPAN",
         "_OWNER_ARTIFACTS",
     }
-    functions = {"_golden", "_attributes", "_join_records", "_established_pairs", "_find_artifacts"}
+    functions = {
+        "_golden",
+        "_attributes",
+        "_join_records",
+        "_established_pairs",
+        "_find_artifacts",
+        "_assert_ordered_ends",
+    }
     methods = {"_refill_owns_its_records", "_drain"}
     nodes = []
     for node in source.body:
@@ -246,7 +253,7 @@ def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path, 
         job = jobs[index]
         assert prefix == job.prefix and input_value == (5, 11, 17, 23, 29, 35)[index]
         return {
-            "epoch": job.epoch,
+            "execution_end": {"sequence": 101 + index, "start_cycle": 10 * index + 1, "end_cycle": 10 * index + 9},
             "run_id": job.epoch,
             "owner_instance_id": "controlled-owner",
             "host_pid": 4242,

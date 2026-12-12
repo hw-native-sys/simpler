@@ -260,6 +260,13 @@ struct ProfilerDerivedShardAwareCollector<
     static constexpr bool value = true;
 };
 
+template <typename Derived, typename = void>
+struct ProfilerDerivedDeviceControl : std::false_type {};
+
+template <typename Derived>
+struct ProfilerDerivedDeviceControl<Derived, std::void_t<decltype(std::declval<Derived &>().poll_device_control())>>
+    : std::true_type {};
+
 // Common subsystem callback signatures. All four collectors (PMU / ArgsDump
 // / ChipSwimlane / DepGen) used to declare their own typedefs with identical
 // shapes; these are the canonical types stashed in ProfilerBase via
@@ -2227,6 +2234,9 @@ private:
             // polling it flat out for the whole budget would burn a core.
             bool found_any = false;
             bool retired_or_delivered = false;
+            if constexpr (ProfilerDerivedDeviceControl<Derived>::value) {
+                if (queue_start == 0) retired_or_delivered = static_cast<Derived *>(this)->poll_device_control();
+            }
             for (int q = queue_start; q < queue_count_; q += queue_stride) {
                 // Entry boundary: nothing of this queue's head is half-processed
                 // here, so the capture and its stage-1 check see a

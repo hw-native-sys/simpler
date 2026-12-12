@@ -55,6 +55,9 @@ public:
         const DfxRunConfig &dfx, uint64_t run_epoch, simpler::dfx::runs::AdmissionRefusal *why = nullptr
     ) override;
     bool dep_gen_can_admit_joined_run(uint64_t run_epoch) const override;
+    bool settle_dep_gen_execution(uint64_t key, const DfxExecutionEndRecord &end) override {
+        return dep_gen_collector_.settle_execution_end(key, end);
+    }
     uint64_t dep_gen_run_terminal_bank(uint64_t run_epoch) const override;
     int open_dep_gen_run_terminal_banks(const DfxRunConfig &dfx) override;
     void install_dep_gen_credit_release_notifier(const std::function<void()> &notify) override;
@@ -100,7 +103,7 @@ private:
      */
     void emit_device_dep_gen_graph(
         const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
-    );
+    ) override;
 
     // Per-run collector teardown: releases shared memory back to mem_alloc_.
     // Idempotent. Mirrors the onboard helper.

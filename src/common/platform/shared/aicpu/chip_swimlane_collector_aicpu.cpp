@@ -26,7 +26,7 @@
 #include "aicpu/cache_maintenance.h"
 #include "aicpu/platform_regs.h"
 #include "aicpu/profiler_device_engine.h"
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "common/memory_barrier.h"
 #include "common/platform_config.h"
 #include "common/unified_log.h"
@@ -153,6 +153,8 @@ void set_chip_swimlane_recorded_window(bool recorded_window) { g_chip_swimlane_r
 
 bool is_chip_swimlane_recorded_window() { return g_chip_swimlane_recorded_window; }
 
+static uint64_t chip_swimlane_buffer_routing_key() { return simpler::dfx::device_execution::recording_key(); }
+
 // Copy one producer's settled counters into its terminal entry and publish it.
 //
 // Called at that producer's last write of the run, after every path that can
@@ -165,7 +167,7 @@ bool is_chip_swimlane_recorded_window() { return g_chip_swimlane_recorded_window
 static void close_run_terminal(int producer_index, const ChipSwimlaneActiveHead *head) {
     if (g_platform_chip_swimlane_run_terminal_bank == 0 || head == nullptr) return;
     if (producer_index < 0 || producer_index >= PLATFORM_RUN_TERMINAL_PRODUCERS) return;
-    const uint64_t epoch = get_platform_run_result_epoch();
+    const uint64_t epoch = chip_swimlane_buffer_routing_key();
     // Zero is the "no snapshot" state; a run without an identity leaves the
     // entry as it is rather than claiming this bank.
     if (epoch == 0) return;
@@ -191,6 +193,36 @@ extern "C" uint64_t get_platform_chip_swimlane_aicore_rotation_table() {
 ChipSwimlaneLevel get_chip_swimlane_level() { return g_chip_swimlane_level; }
 
 static constexpr uint64_t kChipSwimlaneQueueBackpressureWaitCycles = PLATFORM_DFX_BACKPRESSURE_TIMEOUT_CYCLES;
+
+void chip_swimlane_aicpu_note_execution_status(int32_t status) {
+    simpler::dfx::device_execution::note_feature_status(DfxExecutionFeature::ChipSwimlane, status);
+}
+
+extern "C" int32_t
+configure_dfx_execution_aicpu(uint64_t control_addr, uint64_t recording_key, uint32_t enabled_features) {
+    return simpler::dfx::device_execution::begin(control_addr, recording_key, enabled_features);
+}
+
+extern "C" void aicpu_finish_dfx_execution(int32_t native_status) {
+    if (simpler::dfx::device_execution::sequence() == 0) return;
+    uint64_t dropped_records = 0;
+    if (simpler::dfx::device_execution::enabled(DfxExecutionFeature::ChipSwimlane) &&
+        s_chip_swimlane_header != nullptr) {
+        auto *base = reinterpret_cast<void *>(g_platform_chip_swimlane_base);
+        // The shared heads are AICPU-owned. AICore writes records in the
+        // payload only, so this does not read unretired AICore buffers.
+        for (int core = 0; core < PLATFORM_MAX_CORES; ++core) {
+            dropped_records += get_perf_buffer_state(base, core)->head.dropped_record_count;
+            dropped_records += get_aicore_buffer_state(base, core)->head.dropped_record_count;
+        }
+        for (int thread = 0; thread < PLATFORM_MAX_AICPU_THREADS; ++thread) {
+            dropped_records += get_sched_phase_buffer_state(base, thread)->head.dropped_record_count;
+            dropped_records += get_orch_phase_buffer_state(base, thread)->head.dropped_record_count;
+        }
+    }
+    simpler::dfx::device_execution::count_dropped(DfxExecutionFeature::ChipSwimlane, dropped_records);
+    finish_dfx_execution_aicpu(native_status);
+}
 
 template <typename BufferT>
 struct ChipSwimlaneDeviceModule {
@@ -223,11 +255,8 @@ struct ChipSwimlaneDeviceModule {
     static uint32_t count(Buffer *buffer) { return buffer->count; }
     static void set_count(Buffer *buffer, uint32_t count) { buffer->count = count; }
 
-    // The hand-off's identity travels with it. `record_count` is the caller's
-    // snapshot, taken while this producer still owned the buffer; `run_epoch`
-    // is this run's, read from the device's own run identity rather than from
-    // the buffer, because the buffer is exactly what a failing host read cannot
-    // reach. Both land before the engine's `wmb()` and the tail advance.
+    // The ready entry carries the execution's routing identity independently of
+    // the payload. The caller snapshots `record_count` while it owns the buffer.
     static void
     write_ready_entry(Context ctx, uint32_t tail, uint64_t buffer_ptr, uint32_t buffer_seq, uint32_t record_count) {
         ctx.header->queues[ctx.thread_idx][tail].core_index = ctx.core_index;
@@ -235,7 +264,9 @@ struct ChipSwimlaneDeviceModule {
         ctx.header->queues[ctx.thread_idx][tail].buffer_ptr = buffer_ptr;
         ctx.header->queues[ctx.thread_idx][tail].buffer_seq = buffer_seq;
         ctx.header->queues[ctx.thread_idx][tail].record_count = record_count;
-        ctx.header->queues[ctx.thread_idx][tail].run_epoch = get_platform_run_result_epoch();
+        ctx.header->queues[ctx.thread_idx][tail].run_epoch = chip_swimlane_buffer_routing_key();
+        ctx.header->queues[ctx.thread_idx][tail].execution_sequence = simpler::dfx::device_execution::sequence();
+        simpler::dfx::device_execution::count_ready(DfxExecutionFeature::ChipSwimlane);
     }
 
     static void account_dropped(Context, State *state, uint32_t count) {
@@ -261,7 +292,8 @@ struct ChipSwimlaneDeviceModule {
         // the `enqueue_ready` that hands the buffer to the host. One hook covers
         // the AICPU task pool and both phase pools; the AICore pool is primed
         // and rotated by AICPU directly and stamped at those sites instead.
-        buffer->run_epoch = get_platform_run_result_epoch();
+        buffer->run_epoch = chip_swimlane_buffer_routing_key();
+        buffer->execution_sequence = simpler::dfx::device_execution::sequence();
         buffer->local_seq = state->head.current_buf_seq;
         if (ctx.current_buf != nullptr) {
             *ctx.current_buf = buffer;
@@ -499,7 +531,8 @@ void chip_swimlane_aicpu_init(int worker_count, ChipSwimlaneLevel level) {
             // and the *previous* run's epoch on a reused one.
             ChipSwimlaneAicpuTaskBuffer *buf = reinterpret_cast<ChipSwimlaneAicpuTaskBuffer *>(buf_ptr);
             buf->count = 0;
-            buf->run_epoch = get_platform_run_result_epoch();
+            buf->run_epoch = chip_swimlane_buffer_routing_key();
+            buf->execution_sequence = simpler::dfx::device_execution::sequence();
             buf->local_seq = 0;
             wmb();
             state->head.current_buf_ptr = buf_ptr;
@@ -544,7 +577,8 @@ void chip_swimlane_aicpu_init(int worker_count, ChipSwimlaneLevel level) {
             // storage last held.
             ChipSwimlaneAicoreTaskBuffer *ac_buf = reinterpret_cast<ChipSwimlaneAicoreTaskBuffer *>(ac_buf_ptr);
             ac_buf->count = 0;
-            ac_buf->run_epoch = get_platform_run_result_epoch();
+            ac_buf->run_epoch = chip_swimlane_buffer_routing_key();
+            ac_buf->execution_sequence = simpler::dfx::device_execution::sequence();
             ac_buf->local_seq = 0;
             // Covers a predecessor that never reached its flush — a kernel the
             // op-execute watchdog reaped mid-run leaves `live` describing records
@@ -736,7 +770,8 @@ static void aicore_rotate(int core_id, int thread_idx, uint32_t new_buf_first_re
     ac_state->free_queue.head = head + 1;
     ChipSwimlaneAicoreTaskBuffer *new_buf = reinterpret_cast<ChipSwimlaneAicoreTaskBuffer *>(new_buf_ptr);
     new_buf->count = 0;
-    new_buf->run_epoch = get_platform_run_result_epoch();
+    new_buf->run_epoch = chip_swimlane_buffer_routing_key();
+    new_buf->execution_sequence = simpler::dfx::device_execution::sequence();
     new_buf->local_seq = seq + 1;
 
     wmb();
@@ -877,7 +912,8 @@ static Buffer *reserve_staged_record(
         if (address == 0) return nullptr;
         buffer = reinterpret_cast<Buffer *>(address);
         buffer->count = 0;
-        buffer->run_epoch = get_platform_run_result_epoch();
+        buffer->run_epoch = chip_swimlane_buffer_routing_key();
+        buffer->execution_sequence = simpler::dfx::device_execution::sequence();
         buffer->local_seq = pool->head.current_buf_seq;
         wmb();
         pool->head.current_buf_ptr = address;

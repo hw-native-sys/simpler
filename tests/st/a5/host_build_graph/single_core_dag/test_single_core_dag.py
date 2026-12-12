@@ -124,6 +124,8 @@ class TestHbgSingleCoreDag(SceneTestCase):
             perf_path = output_prefix / "chip_swimlane_records.json"
             raw = json.loads(perf_path.read_text())
             assert raw["metadata"]["scheduler_model"] == "calendar"
+            end = raw["metadata"]["collection"]["execution_end"]
+            assert end["sequence"] > 0 and end["status"] == 0
             aicore_rows = raw["aicore_tasks"]
             assert aicore_rows, "AICore task records are missing"
             if level >= 2:
@@ -132,8 +134,7 @@ class TestHbgSingleCoreDag(SceneTestCase):
                 scheduler_rows = scheduler_tasks["records"]
                 aicore_by_key = {(int(row[0]), int(row[2])): row for row in aicore_rows}
                 assert {(int(row[0]), int(row[1])) for row in scheduler_rows} == set(aicore_by_key)
-                # HBG stamps both streams from the same host-side run epoch.
-                assert {int(row[6]) for row in aicore_rows} == {int(row[4]) for row in scheduler_rows}
+                assert {int(row[6]) for row in aicore_rows} == {int(row[4]) for row in scheduler_rows} == {0}
                 for core_id, reg_task_id, dispatch_cycles, finish_cycles, _run_epoch in scheduler_rows:
                     aicore_row = aicore_by_key[(int(core_id), int(reg_task_id))]
                     assert 0 < dispatch_cycles <= aicore_row[3] <= aicore_row[4] <= finish_cycles

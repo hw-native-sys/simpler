@@ -24,6 +24,6 @@ void retain_profile_state(
     const std::map<int32_t, simpler::hbg::GraphCalendarHint> &hints, const RangeCalendarImage &calendar,
     const GraphPlanInput &graph_plan
 );
-bool publish_calendar_profiling(Runtime *runtime);
+bool publish_calendar_profiling(Runtime *runtime, uint64_t recording_key);
 void release_calendar_profiling(Runtime *runtime);
 }  // namespace simpler::percounter

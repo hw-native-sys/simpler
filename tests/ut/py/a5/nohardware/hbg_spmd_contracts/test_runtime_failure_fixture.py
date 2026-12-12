@@ -158,12 +158,12 @@ def test_resident_log_bind_failure_precedes_worker_creation(native, monkeypatch,
     assert events == ["compile", "bind"]
 
 
-def _calendar_capture(epoch=2, *, returned=True):
+def _calendar_capture(epoch=2, *, returned=True, failed=False):
     start, end = 100, 2_500_000_100
     kernel_end = {
         "kind": "kernel_end",
         "task_id": 0,
-        "run_epoch": epoch,
+        "run_epoch": 0,
         "worker_id": 0,
         "cluster_index": 0,
         "cluster_lane": 0,
@@ -175,8 +175,17 @@ def _calendar_capture(epoch=2, *, returned=True):
         "finish_cycles": end,
     }
     return {
-        "metadata": {"runtime": "host_build_graph", "scheduler_model": "calendar", "clock_freq_hz": 1_000_000_000},
-        "aicore_tasks": [[0, 0, 0, start, end, 0, epoch, 0, 1]],
+        "metadata": {
+            "runtime": "host_build_graph",
+            "scheduler_model": "calendar",
+            "clock_freq_hz": 1_000_000_000,
+            "collection": {
+                "host_span_run_epoch": epoch,
+                "execution_end": {"sequence": 100 + epoch, "status": -100 if failed else 0},
+                "verdict": "partial_cut_unknown" if failed else "published",
+            },
+        },
+        "aicore_tasks": [[0, 0, 0, start, end, 0, 0, 0, 1]],
         "calendar_task_events": {
             "records": [kernel_end if returned else {**kernel_end, "kind": "ready", "cycles": start}],
             "boundary_records": [],
@@ -202,7 +211,7 @@ def test_completed_calendar_capture_requires_retirement(native, damage):
     raw = _calendar_capture()
     events = raw["calendar_task_events"]["records"]
     if damage != "missing_retire":
-        events.append({**events[0], "kind": "local_retired", "run_epoch": 1 if damage == "wrong_epoch" else 2})
+        events.append({**events[0], "kind": "local_retired", "run_epoch": 1 if damage == "wrong_epoch" else 0})
     if damage is None:
         native._check_successful_capture(raw)
     else:
@@ -407,6 +416,8 @@ def test_partial_buffer_release_does_not_retry_a_confirmed_free(native, monkeypa
         ("a5sim", 507018, None, AssertionError),
         ("a5", 507018, "missing", FileNotFoundError),
         ("a5", 507018, "epoch", AssertionError),
+        ("a5sim", -100, "sequence", AssertionError),
+        ("a5sim", -100, "status", AssertionError),
         ("a5", 507018, "metadata", AssertionError),
         ("a5", 507018, "dropped", AssertionError),
         ("a5", 507018, "returned", AssertionError),
@@ -541,9 +552,16 @@ def _check_fault_buffer_policy(
         if validate_records and owner.poisoned and damage == "missing":
             raise FileNotFoundError("controlled missing owned capture")
         epoch = owner.scheduler_mode_publish_count
+        raw = _calendar_capture(
+            epoch=epoch, returned=not (owner.poisoned and damage == "returned"), failed=owner.poisoned
+        )
+        collection = raw["metadata"]["collection"]
         if owner.poisoned and damage == "epoch":
-            epoch -= 1
-        raw = _calendar_capture(epoch=epoch, returned=not (owner.poisoned and damage == "returned"))
+            collection["host_span_run_epoch"] -= 1
+        if owner.poisoned and damage == "sequence":
+            collection["execution_end"]["sequence"] -= 1
+        if owner.poisoned and damage == "status":
+            collection["execution_end"]["status"] = 0
         if owner.poisoned and damage == "metadata":
             raw["metadata"]["scheduler_model"] = "unknown"
         if owner.poisoned and damage == "dropped":

@@ -28,6 +28,7 @@
 
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "common/chip_swimlane_profiling.h"
 #include "host/chip_swimlane_collector.h"
 #include "profiler_test_allocator.h"
@@ -55,7 +56,7 @@ void arm_run(ChipSwimlaneCollector &collector, int num_aicore, uint32_t slot, ui
     ASSERT_NE(shm, nullptr);
     collector.begin_run(prefix, ChipSwimlaneLevel::TASK_TIMING);
 
-    set_platform_run_result(/*region_base=*/0, epoch);
+    simpler::dfx::device_execution::current.recording_key = epoch;
     set_chip_swimlane_enabled(true);
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
     set_platform_chip_swimlane_aicore_rotation_table(0);
@@ -104,6 +105,107 @@ void collect_published(ChipSwimlaneCollector &collector, uint32_t from_tail) {
 }
 
 }  // namespace
+
+TEST(ChipSwimlaneAicoreAccountingTest, ReplaysPublishDistinctEndsWithTheirReadyBuffers) {
+    ChipSwimlaneCollector collector;
+    ASSERT_EQ(init_collector(collector, 1), 0);
+    void *shm = collector.get_chip_swimlane_setup_device_ptr();
+    auto *header = get_chip_swimlane_header(shm);
+    ASSERT_NE(header, nullptr);
+
+    const uint64_t recording_key = DFX_RECORDING_KEY_TAG | 3100;
+    DfxExecutionEndQueue queue{};
+    const uint64_t native_epoch = 3080;
+    const uint64_t first_slot = DFX_EXECUTION_END_CAPACITY - 1;
+    queue.head = first_slot;
+    queue.tail = first_slot;
+    set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
+    set_platform_chip_swimlane_aicore_rotation_table(0);
+    set_platform_chip_swimlane_run_terminal_bank(0);
+
+    constexpr uint32_t features =
+        dfx_feature_bit(DfxExecutionFeature::ChipSwimlane) | dfx_feature_bit(DfxExecutionFeature::ArgsDump);
+    const int cores[] = {0};
+    for (uint64_t offset = 0; offset < 2; ++offset) {
+        set_platform_run_result(0, native_epoch + offset);
+        set_chip_swimlane_enabled(true);
+        set_chip_swimlane_recorded_window(true);
+        const int reserved = configure_dfx_execution_aicpu(reinterpret_cast<uint64_t>(&queue), recording_key, features);
+        set_chip_swimlane_recorded_window(false);
+        ASSERT_EQ(reserved, 0);
+        chip_swimlane_aicpu_init(1, ChipSwimlaneLevel::TASK_TIMING);
+        dispatch_aicore(collector, 0, 1, 0);
+        chip_swimlane_aicpu_flush(0, cores, 1);
+        ASSERT_EQ(queue.tail, first_slot + offset);
+        ASSERT_EQ(header->queue_tails[0], offset + 1);
+
+        const uint64_t sequence = first_slot + offset + 1;
+        const auto &ready = header->queues[0][offset];
+        const auto *buffer = reinterpret_cast<const ChipSwimlaneAicoreTaskBuffer *>(ready.buffer_ptr);
+        ASSERT_NE(buffer, nullptr);
+        EXPECT_EQ(ready.run_epoch, recording_key);
+        EXPECT_EQ(ready.execution_sequence, sequence);
+        EXPECT_EQ(buffer->run_epoch, recording_key);
+        EXPECT_EQ(buffer->execution_sequence, sequence);
+
+        const int32_t status = offset == 0 ? 0 : -1;
+        simpler::dfx::device_execution::count_ready(DfxExecutionFeature::ArgsDump);
+        simpler::dfx::device_execution::note_feature_status(DfxExecutionFeature::ArgsDump, -5);
+        aicpu_finish_dfx_execution(status);
+        ASSERT_EQ(queue.tail, sequence);
+        const auto &end = queue.records[(sequence - 1) % DFX_EXECUTION_END_CAPACITY];
+        EXPECT_EQ(end.execution_sequence, sequence);
+        EXPECT_EQ(end.recording_key, recording_key);
+        EXPECT_EQ(dfx_feature_end(end, DfxExecutionFeature::ChipSwimlane).published_buffers, 1u);
+        EXPECT_EQ(dfx_feature_end(end, DfxExecutionFeature::ChipSwimlane).dropped_records, 0u);
+        EXPECT_EQ(end.enabled_features, features);
+        EXPECT_EQ(dfx_feature_end(end, DfxExecutionFeature::ArgsDump).published_buffers, 1u);
+        EXPECT_EQ(dfx_feature_end(end, DfxExecutionFeature::ArgsDump).status, -5);
+        EXPECT_EQ(dfx_feature_end(end, DfxExecutionFeature::ChipSwimlane).status, 0);
+        EXPECT_EQ(end.status, status);
+        EXPECT_GE(end.end_cycle, end.start_cycle);
+    }
+    EXPECT_EQ(queue.records[first_slot].execution_sequence, first_slot + 1);
+
+    set_chip_swimlane_enabled(true);
+    const auto control = reinterpret_cast<uint64_t>(&queue);
+    ASSERT_EQ(configure_dfx_execution_aicpu(control, recording_key, features), 0);
+    aicpu_finish_dfx_execution(-2);
+    const uint64_t rejected_sequence = first_slot + 3;
+    EXPECT_EQ(queue.tail, rejected_sequence);
+    const auto &rejected_end = queue.records[(rejected_sequence - 1) % DFX_EXECUTION_END_CAPACITY];
+    EXPECT_EQ(rejected_end.execution_sequence, rejected_sequence);
+    EXPECT_EQ(rejected_end.recording_key, recording_key);
+    EXPECT_EQ(dfx_feature_end(rejected_end, DfxExecutionFeature::ChipSwimlane).published_buffers, 0u);
+    EXPECT_EQ(rejected_end.status, -2);
+
+    // An impossible acknowledgement latches a service failure.
+    queue.head = rejected_sequence + 1;
+    EXPECT_NE(configure_dfx_execution_aicpu(control, recording_key, features), 0);
+    EXPECT_EQ(queue.failed, 1u);
+    EXPECT_EQ(queue.tail, rejected_sequence);
+    collector.finalize(nullptr, aicore_test_free);
+}
+
+TEST(ChipSwimlaneAicoreAccountingTest, MissingRecordingKeyFailsEvenWithNativeEpoch) {
+    ChipSwimlaneCollector collector;
+    ASSERT_EQ(init_collector(collector, 1), 0);
+    void *shm = collector.get_chip_swimlane_setup_device_ptr();
+    DfxExecutionEndQueue queue{};
+    set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
+    set_platform_run_result(0, 3070);
+    set_chip_swimlane_enabled(true);
+    EXPECT_NE(
+        configure_dfx_execution_aicpu(
+            reinterpret_cast<uint64_t>(&queue), 0, dfx_feature_bit(DfxExecutionFeature::ChipSwimlane)
+        ),
+        0
+    );
+    aicpu_finish_dfx_execution(-1);
+    EXPECT_EQ(queue.failed, 1u);
+    EXPECT_EQ(queue.tail, 0u);
+    collector.finalize(nullptr, aicore_test_free);
+}
 
 // The balanced case: every dispatched record was written, accepted, and the
 // device dropped none. This is the arm the mismatch cases below differ from.
@@ -423,7 +525,7 @@ TEST(ChipSwimlaneAicoreAccountingTest, FailedArmDoesNotLeaveThePriorIdentityCurr
     // Records stamped with the FIRST run's epoch now arrive. If the failed arm
     // had left that epoch current, they would match and balance.
     void *shm = collector.get_chip_swimlane_setup_device_ptr();
-    set_platform_run_result(/*region_base=*/0, kFirst);
+    simpler::dfx::device_execution::current.recording_key = kFirst;
     set_chip_swimlane_enabled(true);
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
     set_platform_chip_swimlane_aicore_rotation_table(0);

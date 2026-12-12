@@ -30,7 +30,7 @@
 #include <vector>
 
 #include "aicpu/dep_gen_collector_aicpu.h"
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "support/dfx_execution_test.h"
 #include "common/dep_gen.h"
 #include "common/memory_barrier.h"
 #include "host/dep_gen_collector.h"
@@ -95,7 +95,7 @@ protected:
         dep_gen_aicpu_finalize();
         set_dep_gen_enabled(false);
         set_platform_dep_gen_base(0);
-        set_platform_run_result(0, 0);
+        simpler::ut::bind_test_dfx_execution(0, DfxExecutionFeature::DepGen);
         collector_.finalize(nullptr, dep_gen_test_free);
     }
 
@@ -109,7 +109,7 @@ protected:
     // The same device sequence with the host's per-run clear left out, which is
     // what a collection window spanning several runs will look like.
     void run_once_without_begin_run(uint64_t epoch, int submits, int orch_idx_at_flush = 0) {
-        set_platform_run_result(/*region_base=*/0, epoch);
+        simpler::ut::bind_test_dfx_execution(epoch, DfxExecutionFeature::DepGen);
         dep_gen_aicpu_set_orch_thread_idx(0);
         dep_gen_aicpu_init();
         for (int i = 0; i < submits; i++) {
@@ -143,6 +143,9 @@ protected:
             info.dev_buffer_ptr = reinterpret_cast<void *>(entry.buffer_ptr);
             info.host_buffer_ptr = reinterpret_cast<void *>(entry.buffer_ptr);
             info.buffer_seq = entry.buffer_seq;
+            info.recording_key = entry.recording_key;
+            info.execution_sequence = entry.execution_sequence;
+            info.record_count = entry.record_count;
             collector_.on_buffer_collected(info);
             collected++;
         }
@@ -260,7 +263,7 @@ TEST_F(DepGenRunIdentityTest, IdleRunsDoNotConsumeABufferEach) {
 // belongs to the engine's tests.
 TEST_F(DepGenRunIdentityTest, AFailedFlushChargesDroppedOnceAndKeepsTheBuffer) {
     collector_.begin_run();
-    set_platform_run_result(/*region_base=*/0, /*run_epoch=*/41);
+    simpler::ut::bind_test_dfx_execution(41, DfxExecutionFeature::DepGen);
     dep_gen_aicpu_set_orch_thread_idx(0);
     dep_gen_aicpu_init();
 
@@ -287,7 +290,7 @@ TEST_F(DepGenRunIdentityTest, AFailedFlushChargesDroppedOnceAndKeepsTheBuffer) {
 
     // Reusable in place: the next run takes it and re-stamps it.
     collector_.begin_run();
-    set_platform_run_result(/*region_base=*/0, /*run_epoch=*/42);
+    simpler::ut::bind_test_dfx_execution(42, DfxExecutionFeature::DepGen);
     dep_gen_aicpu_init();
     EXPECT_EQ(state_->current_buf_ptr, held) << "init drew a replacement instead of reusing the retained buffer";
     const auto *reused = reinterpret_cast<const DepGenBuffer *>(held);
@@ -311,7 +314,7 @@ TEST_F(DepGenRunIdentityTest, APublishedBufferIsNotAlsoRetainedByTheDevice) {
     // Nothing is retained, so the next run draws from the pool — and it must not
     // draw the one the host has not given back.
     collector_.begin_run();
-    set_platform_run_result(/*region_base=*/0, /*run_epoch=*/52);
+    simpler::ut::bind_test_dfx_execution(52, DfxExecutionFeature::DepGen);
     dep_gen_aicpu_init();
     const uint64_t acquired = state_->current_buf_ptr;
     EXPECT_NE(acquired, 0u) << "init drew nothing after the previous run released its buffer";
@@ -335,6 +338,30 @@ TEST_F(DepGenRunIdentityTest, AZeroRecordRunStillYieldsAnEmptyGraph) {
     ASSERT_NE(records, nullptr) << "a zero-record run was refused a graph, so no deps.json would be written";
     EXPECT_TRUE(records->empty());
     EXPECT_EQ(epoch, 0u) << "no buffer was stamped, so there is no run identity to report";
+    const auto end = simpler::ut::finish_test_dfx_execution();
+    ASSERT_TRUE(collector_.settle_execution_end(71, end));
+    ASSERT_NE(collector_.window_records(&epoch), nullptr);
+    EXPECT_EQ(epoch, 71u) << "the Device execution end identifies the empty graph";
+}
+
+TEST_F(DepGenRunIdentityTest, ExecutionEndProvesItsReadyBufferCountBeforeGraphPublication) {
+    run_once(/*epoch=*/73, /*submits=*/2);
+    ASSERT_EQ(collect_published(), 1);
+    auto end = simpler::ut::finish_test_dfx_execution();
+    ASSERT_NE(end.execution_sequence, 0u);
+    ASSERT_EQ(dfx_feature_end(end, DfxExecutionFeature::DepGen).published_buffers, 1u);
+    EXPECT_FALSE(collector_.settle_execution_end(74, end));
+    ASSERT_TRUE(collector_.settle_execution_end(73, end));
+    EXPECT_TRUE(collector_.reconcile_report().clean);
+    EXPECT_FALSE(collector_.settle_execution_end(73, end));
+
+    collector_.begin_run();
+    run_once(/*epoch=*/75, /*submits=*/2);
+    ASSERT_EQ(collect_published(), 1);
+    end = simpler::ut::finish_test_dfx_execution();
+    ++dfx_feature_end(end, DfxExecutionFeature::DepGen).published_buffers;
+    ASSERT_TRUE(collector_.settle_execution_end(75, end));
+    EXPECT_FALSE(collector_.reconcile_report().clean);
 }
 
 // The accessor refuses only what it cannot answer. One deps.json describes one

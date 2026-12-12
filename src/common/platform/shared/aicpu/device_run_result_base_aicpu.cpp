@@ -66,7 +66,7 @@ extern "C" bool aicpu_accept_runtime_terminal(RunTerminalSelection selection, co
 extern "C" void aicpu_wait_for_native_invocation_callbacks() { g_native_completion.wait_for_callbacks(); }
 extern "C" void aicpu_request_success_epoch(uint64_t *target) { g_success_epoch_target = target; }
 
-extern "C" int32_t aicpu_finish_native_invocation(int32_t callback_index, int32_t status) {
+extern "C" int32_t aicpu_finish_native_invocation(int32_t callback_index, int32_t status, void (*finish_dfx)(int32_t)) {
     return g_native_completion.finish(
         callback_index, status,
         [](RunTerminalSelection result, const void *payload, size_t bytes) {
@@ -81,9 +81,10 @@ extern "C" int32_t aicpu_finish_native_invocation(int32_t callback_index, int32_
             }
             return base == 0 ? NativeTerminalPublication::NotRequested : NativeTerminalPublication::Published;
         },
-        [] {
+        [finish_dfx](int32_t final_status) {
             if (g_native_storage != nullptr)
                 cache_flush_range(&g_native_storage->evidence, sizeof(g_native_storage->evidence));
+            if (finish_dfx != nullptr) finish_dfx(final_status);
         }
     );
 }

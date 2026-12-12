@@ -32,4 +32,5 @@ extern "C" void aicpu_wait_for_native_invocation_callbacks();
 // A cold runtime may retain a success-only epoch in its own sampling storage.
 // The closing platform callback publishes it only after every callback has returned.
 extern "C" void aicpu_request_success_epoch(uint64_t *target);
-extern "C" int32_t aicpu_finish_native_invocation(int32_t callback_index, int32_t status);
+extern "C" int32_t
+aicpu_finish_native_invocation(int32_t callback_index, int32_t status, void (*finish_dfx)(int32_t) = nullptr);

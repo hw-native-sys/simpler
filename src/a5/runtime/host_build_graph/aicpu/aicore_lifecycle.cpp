@@ -30,6 +30,7 @@
 #include "aicpu/device_run_result_base_aicpu.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_time.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/platform_regs.h"
 #include "aicpu/pmu_collector_aicpu.h"
 #include "common/l0_profiling.h"
@@ -357,11 +358,18 @@ int32_t AicoreLifecycle::finish_shutdown_partition(int32_t thread_idx, Runtime *
     wmb();
     retired_core_count_.fetch_add(proved, std::memory_order_acq_rel);
 
-    int32_t partition_core_ids[kMaxWorkers];
-    int32_t partition_count = 0;
-    for (int32_t i = lo; i < hi; ++i)
-        partition_core_ids[partition_count++] = i;
-    if (is_chip_swimlane_enabled()) chip_swimlane_aicpu_flush(thread_idx, partition_core_ids, partition_count);
+    if (is_chip_swimlane_enabled()) {
+        int32_t partition_core_ids[kMaxWorkers];
+        int32_t partition_count = 0;
+        if (is_chip_swimlane_recorded_window()) {
+            for (size_t i = 0; i < count; ++i)
+                if (released[i]) partition_core_ids[partition_count++] = core_ids[i];
+        } else {
+            for (int32_t i = lo; i < hi; ++i)
+                partition_core_ids[partition_count++] = i;
+        }
+        chip_swimlane_aicpu_flush(thread_idx, partition_core_ids, partition_count);
+    }
     return rc;
 }
 
@@ -403,11 +411,14 @@ bool AicoreLifecycle::settle_run_diagnostics(Runtime *runtime, bool graph_comple
         get_chip_swimlane_level() >= ChipSwimlaneLevel::SCHEDULE_TIMING &&
         !publish_calendar_swimlane(runtime, core_count_)) {
         LOG_ERROR("A5 HBG recorded Swimlane task publication was incomplete");
-        return false;
+        chip_swimlane_aicpu_note_execution_status(-1);
     }
 #endif
     if (!is_pmu_enabled()) return true;
-    if (!pmu_initialized_) return false;
+    if (!pmu_initialized_) {
+        simpler::dfx::device_execution::note_feature_status(DfxExecutionFeature::Pmu, -1);
+        return true;
+    }
 
     // Every core, from the one participant that reaches here: the records are
     // written against each executing core's own buffer, so the publication and
@@ -452,7 +463,8 @@ bool AicoreLifecycle::settle_run_diagnostics(Runtime *runtime, bool graph_comple
     // asked for. A core that did not prove it stopped is never restored — that
     // return is above, before anything touches a register.
     pmu_aicpu_finalize(core_ids, core_count_);
-    return settled;
+    if (!settled) simpler::dfx::device_execution::note_feature_status(DfxExecutionFeature::Pmu, -1);
+    return true;
 }
 
 void AicoreLifecycle::deinit() {

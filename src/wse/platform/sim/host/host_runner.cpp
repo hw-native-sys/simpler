@@ -1140,12 +1140,12 @@ void WseHostRunner::finish_retained_runs() {
     host_graph_exporter_.finish_retained_runs();
 }
 
-bool WseHostRunner::seal_host_dep_gen_graph(const DfxRunConfig &dfx, uint64_t run_epoch) noexcept {
+bool WseHostRunner::seal_host_dep_gen_graph(const DfxRunConfig &dfx) noexcept {
     if (!dfx.dep_gen_enabled || !host_graph_exporter_.retains_runs()) return true;
     // The hand-off is passed in rather than called: this base names no runtime
     // symbol, and the weak `take` a device-capturing runtime links reports that
     // there is nothing here to publish.
-    return host_graph_exporter_.seal(run_epoch, dfx.output_prefix, &dep_gen_host_graph_take);
+    return host_graph_exporter_.seal(dfx.output_prefix, &dep_gen_host_graph_take);
 }
 
 void WseHostRunner::write_host_phase_records_artifact(const std::string &output_prefix, uint32_t pipeline_slot) {

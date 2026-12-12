@@ -140,16 +140,21 @@ def _capture(prefix):
     return paths[0], json.loads(paths[0].read_text())
 
 
-def _check_calendar_capture(raw, native_graph):
+def _check_calendar_capture(raw, native_graph, failed):
     metadata = raw["metadata"]
     assert metadata["runtime"] == "host_build_graph"
     assert metadata["scheduler_model"] == "calendar"
     events = parse_capture(raw["calendar_task_events"])
     assert events["dropped"] == events["unmatched_deferred_updates"] == 0
     assert any(row["kind"] == "sync_all_received" for row in events["boundary_records"]) == native_graph
-    epochs = {row["run_epoch"] for row in events["records"]}
-    assert len(epochs) == 1
-    return epochs.pop()
+    assert {row["run_epoch"] for row in events["records"]} == {0}
+    collection = metadata["collection"]
+    end = collection["execution_end"]
+    assert end["sequence"] > 0 and collection["host_span_run_epoch"] > 0
+    assert (end["status"] != 0) == failed, end
+    if failed:
+        assert collection["verdict"] in ("partial_cut_unknown", "partial_safe"), collection
+    return end["sequence"], collection["host_span_run_epoch"]
 
 
 def _check_successful_capture(raw):
@@ -660,9 +665,10 @@ def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and
                     }
                 )
                 continue
-            run_epoch = _check_calendar_capture(raw, native_graph)
+            sequence, run_epoch = _check_calendar_capture(raw, native_graph, failed)
             proof_call.update(capture=str(path), capture_run_epoch=run_epoch)
             if failed:
+                assert sequence > evidence[-1]["execution_sequence"]
                 assert run_epoch > evidence[-1]["run_epoch"]
                 assert healthy_root is not None
                 root_id, launched = healthy_root
@@ -715,6 +721,7 @@ def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and
                 {
                     "capture": str(path.relative_to(artifacts)),
                     "failed": failed,
+                    "execution_sequence": sequence,
                     "run_epoch": run_epoch,
                     "output_verified": not (failed and nonreturning),
                     "native_error": str(error.value) if failed else None,

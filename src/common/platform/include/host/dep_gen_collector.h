@@ -70,6 +70,7 @@
 #include "host/dep_gen_runs.h"
 #include "host/diagnostic_run_banks.h"
 #include "host/profiler_base.h"
+#include "common/dfx_execution.h"
 
 // ---------------------------------------------------------------------------
 // dep_gen Module (drives BufferPoolManager<DepGenModule>)
@@ -87,6 +88,9 @@ struct DepGenReadyBufferInfo {
     void *dev_buffer_ptr;
     void *host_buffer_ptr;
     uint32_t buffer_seq;
+    uint64_t recording_key{0};
+    uint64_t execution_sequence{0};
+    uint32_t record_count{0};
 };
 
 struct DepGenModule {
@@ -143,6 +147,9 @@ struct DepGenModule {
         site.info.dev_buffer_ptr = reinterpret_cast<void *>(entry.buffer_ptr);
         site.info.host_buffer_ptr = nullptr;  // filled by ProfilerAlgorithms
         site.info.buffer_seq = entry.buffer_seq;
+        site.info.recording_key = entry.recording_key;
+        site.info.execution_sequence = entry.execution_sequence;
+        site.info.record_count = entry.record_count;
         return site;
     }
 
@@ -224,6 +231,7 @@ public:
      * collector threads are idle.
      */
     bool begin_run();
+    bool settle_execution_end(uint64_t key, const DfxExecutionEndRecord &end);
 
     /**
      * Reset the host state one run owns: its records, its receipt counters and
@@ -525,7 +533,9 @@ public:
     const std::vector<DepGenRecord> *window_records(uint64_t *run_epoch_out = nullptr) const {
         if (records_by_run_.size() > 1) return nullptr;
         if (records_by_run_.empty()) {
-            if (run_epoch_out != nullptr) *run_epoch_out = 0;
+            if (run_epoch_out != nullptr) {
+                *run_epoch_out = ordinary_execution_.end.has_value() ? ordinary_execution_.end->recording_key : 0;
+            }
             return &kNoRecords;
         }
         const auto &entry = *records_by_run_.begin();
@@ -664,6 +674,18 @@ private:
      * single store above stays in use on the unmapped path, where only one run
      * can be admitted at a time and the graph's bytes must not change.
      */
+    struct ExecutionReceipt {
+        uint64_t recording_key{0};
+        uint64_t sequence{0};
+        uint64_t buffers{0};
+        bool mismatched{false};
+        std::optional<DfxExecutionEndRecord> end;
+
+        void receive(uint64_t key, uint64_t seq);
+        bool matches() const;
+    };
+    ExecutionReceipt ordinary_execution_;
+
     struct RunReceipts {
         uint64_t run_epoch{0};
         bool open{false};
@@ -671,6 +693,7 @@ private:
         uint64_t received{0};
         uint64_t refused{0};
         bool clamped{false};
+        ExecutionReceipt execution;
     };
     std::array<RunReceipts, simpler::dfx::runs::kMaxOpenEpochs> run_receipts_{};
 

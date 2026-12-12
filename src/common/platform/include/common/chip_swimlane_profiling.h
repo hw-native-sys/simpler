@@ -59,6 +59,7 @@
 #include <vector>
 
 #include "common/core_type.h"
+#include "common/dfx_execution.h"
 #include "common/host_phase_kind.h"
 #include "common/platform_config.h"
 #include "common/scheduler_profiling.h"
@@ -229,6 +230,7 @@ struct TypedBuffer {
     // `ChipSwimlaneActiveHead::current_buf_seq`, which AICore reads as a
     // rotation generation and which must keep that meaning.
     uint32_t local_seq;
+    uint64_t execution_sequence;  // Device execution boundary, or zero for run-scoped collection.
 } __attribute__((aligned(64)));
 
 using ChipSwimlaneAicpuTaskBuffer = TypedBuffer<ChipSwimlaneAicpuTaskRecord, PLATFORM_PROF_BUFFER_SIZE>;
@@ -567,8 +569,9 @@ enum class ChipSwimlaneBufferKind : uint32_t {
  * pushes this entry. Host memory manager retrieves entries from the queue.
  *
  * The entry carries the hand-off's own identity, not only where the bytes are:
- * `run_epoch` says which run produced them and `record_count` how many records
- * the producer committed. Both are captured while the producer still owns the
+ * `run_epoch` identifies the collection owner, `execution_sequence` identifies
+ * the device execution when it has an END record, and `record_count` identifies
+ * how many records the producer committed. These are captured while it owns the
  * buffer and are written before the tail advance publishes the entry, so a
  * payload the host later cannot read is still attributable. Reading them back
  * out of the buffer is not an alternative — that is exactly the read which
@@ -583,7 +586,7 @@ enum class ChipSwimlaneBufferKind : uint32_t {
  * `ChipSwimlaneDataHeader::handoff_schema`: the host reads these fields only
  * from a producer that declared this schema, and treats every other hand-off
  * as carrying no identity. A `static_assert` cannot stand in for that -- two
- * builds with different field meanings have the same 32-byte entry.
+ * builds can use different layouts or field meanings.
  */
 struct ReadyQueueEntry {
     uint32_t core_index;          // Core index (0 ~ num_cores-1), or thread_idx for phase entries
@@ -592,19 +595,17 @@ struct ReadyQueueEntry {
     uint32_t buffer_seq;          // Sequence number for ordering
     uint32_t record_count;        // Records the producer committed in this buffer
     uint64_t run_epoch;           // Run that produced them; 0 = no identity published
-} __attribute__((aligned(32)));
+    uint64_t execution_sequence;  // Device execution boundary, or zero for run-scoped collection.
+} __attribute__((aligned(64)));
 
-// ABI lock. The entry is written by the AICPU .so and read by the host .so, so
-// layout drift between them is undetectable at runtime. `record_count` takes
-// the slot the explicit padding held and `run_epoch` the tail padding the
-// 32-byte alignment already reserved, so the queue arrays keep their size:
-// the device region does not grow for either field.
-static_assert(sizeof(ReadyQueueEntry) == 32, "ReadyQueueEntry must stay 32 bytes");
-static_assert(alignof(ReadyQueueEntry) == 32, "ReadyQueueEntry must stay 32-byte aligned");
+// A queue slot is one cache line so adjacent producer shards cannot share it.
+static_assert(sizeof(ReadyQueueEntry) == 64, "ReadyQueueEntry must be one cache line");
+static_assert(alignof(ReadyQueueEntry) == 64, "ReadyQueueEntry must be cache-line aligned");
 static_assert(offsetof(ReadyQueueEntry, buffer_ptr) == 8, "ReadyQueueEntry::buffer_ptr offset drift");
 static_assert(offsetof(ReadyQueueEntry, buffer_seq) == 16, "ReadyQueueEntry::buffer_seq offset drift");
 static_assert(offsetof(ReadyQueueEntry, record_count) == 20, "ReadyQueueEntry::record_count offset drift");
 static_assert(offsetof(ReadyQueueEntry, run_epoch) == 24, "ReadyQueueEntry::run_epoch offset drift");
+static_assert(offsetof(ReadyQueueEntry, execution_sequence) == 32, "ReadyQueueEntry execution sequence offset drift");
 static_assert(__is_trivially_copyable(ReadyQueueEntry), "ReadyQueueEntry must be memcpy-able");
 static_assert(__is_standard_layout(ReadyQueueEntry), "ReadyQueueEntry must be standard-layout");
 
@@ -659,8 +660,7 @@ struct ChipSwimlaneDataHeader {
      * so the host can tell a producer that publishes `ReadyQueueEntry`'s
      * identity fields from one whose build predates them and leaves those bytes
      * as whatever the storage last held. Without it the host would have to read
-     * an unknown value as a run id; a `static_assert` cannot help, because two
-     * builds of different schemas have the same 32-byte entry.
+     * an unknown value as a run id.
      *
      * The host refuses to trust `run_epoch` / `record_count` unless this equals
      * `kChipSwimlaneHandoffSchema`, so a mixed pair degrades to "no identity
@@ -673,13 +673,13 @@ struct ChipSwimlaneDataHeader {
      * yet initialized.
      */
     uint32_t handoff_schema;
+
 } __attribute__((aligned(64)));
 
 /**
- * Bumped whenever the meaning of a ready-entry field changes, not its size.
- * 1 — `record_count` and `run_epoch` are published by the producer.
+ * Bumped whenever the ready-entry layout or field semantics change.
  */
-constexpr uint32_t kChipSwimlaneHandoffSchema = 1;
+constexpr uint32_t kChipSwimlaneHandoffSchema = 2;
 
 // ABI lock for the merged header. The phase metadata fields and the
 // core_to_thread[] array are read by both host and AICPU .so's; silent

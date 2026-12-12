@@ -21,6 +21,7 @@
 constexpr uint32_t L0_CONFIG_CONTINUOUS_FIRST = 2;
 constexpr uint32_t L0_CONFIG_CONTINUOUS_NEXT = 3;
 constexpr uint32_t L0_CONFIG_STOP_SESSION = 4;
+constexpr uint32_t L0_CONFIG_WARMUP = 5;
 
 struct L0ConfigArgs {
     uint64_t reg_addr_table{0};
@@ -28,7 +29,7 @@ struct L0ConfigArgs {
     uint64_t snapshots{0};
     uint64_t end_snapshots{0};
     uint64_t dfx_shm{0};
-    uint64_t run_epoch{0};
+    uint64_t execution_sequence{0};
     uint32_t core_count{0};
     uint32_t buffer_len{0};
     uint32_t buffer_capacity{0};
@@ -123,9 +124,28 @@ constexpr uint32_t L0_DFX_CAPTURE_RANGE_ERROR = 2;
 constexpr uint32_t L0_DFX_CAPTURE_READBACK_UNVERIFIED = 3;
 
 struct alignas(64) L0DataHeader {
-    L0ConfigArgs config;  // Prepared once per epoch with the slot metadata.
+    L0ConfigArgs config;
 };
 static_assert(sizeof(L0DataHeader) == 64);
+
+constexpr uint32_t L0_EXECUTION_SLOT_COUNT = 2;
+
+struct L0ExecutionSlotCredit {
+    alignas(64) volatile uint64_t host_release_sequence;
+    alignas(64) volatile uint64_t device_lease_sequence;
+};
+
+struct L0ExecutionControl {
+    alignas(64) uint32_t slot_count;
+    uint32_t continuous;
+    L0ConfigArgs configs[L0_EXECUTION_SLOT_COUNT];
+    L0ExecutionSlotCredit credits[L0_EXECUTION_SLOT_COUNT];
+    alignas(64) uint32_t stop_ack;
+};
+
+static_assert(sizeof(L0ExecutionSlotCredit) == 128);
+static_assert(offsetof(L0ExecutionSlotCredit, device_lease_sequence) == 64);
+static_assert(std::is_trivially_copyable_v<L0ExecutionControl> && std::is_standard_layout_v<L0ExecutionControl>);
 
 inline size_t l0_dfx_data_size(uint32_t num_cores) {
     return sizeof(L0DataHeader) + static_cast<size_t>(num_cores) * sizeof(L0BufferState);
@@ -250,13 +270,11 @@ inline L0RingRange l0_continuous_ring_range(
 extern "C" void simpler_aicpu_l0_snapshot();
 
 int configure_l0_capture(const L0ConfigArgs &config);
-int handoff_l0_capture(uint64_t slot_header, uint64_t epoch, uint64_t regs);
+int bind_core_swimlane_execution(uint64_t control_addr);
 
 // Called once for each physical worker after its handshake, before task dispatch.
 void l0_live_capture_task_start(uint32_t physical_core_id);
 
-// Only a live capture configured for the invocation epoch can remain enabled.
-extern "C" void set_l0_swimlane_enabled(bool enable, uint64_t run_epoch);
 extern "C" bool is_l0_swimlane_enabled();
 
 // Publish the physical ID and type retained by handshake before taking the terminal snapshot.

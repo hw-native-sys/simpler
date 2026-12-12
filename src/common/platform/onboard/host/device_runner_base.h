@@ -78,6 +78,7 @@
 #include "host/diagnostic_credit_signal.h"
 #include "host/device_fault_monitor.h"
 #include "host/device_health_state.h"
+#include "host/dfx_execution_coordinator.h"
 #include "platform_comm/urma_run_lease.h"
 #include "host/dfx_run_config.h"
 #include "host/caller_device_buffers.h"
@@ -1719,6 +1720,11 @@ public:
             caller_stream(std::exchange(other.caller_stream, nullptr)),
             caller_owns_submission(other.caller_owns_submission),
             diagnostic_window_open(std::exchange(other.diagnostic_window_open, false)),
+            caller_dfx_open(std::exchange(other.caller_dfx_open, 0)),
+            caller_dfx_error(other.caller_dfx_error),
+            caller_chip_end_rejected(other.caller_chip_end_rejected),
+            dfx_execution_sealed(other.dfx_execution_sealed),
+            dfx_execution_ends(std::move(other.dfx_execution_ends)),
             closing_backing(std::move(other.closing_backing)),
             closing_callable(std::move(other.closing_callable)),
             resources_owned(std::exchange(other.resources_owned, false)),
@@ -1778,6 +1784,11 @@ public:
         rtStream_t caller_stream{nullptr};
         bool caller_owns_submission{false};
         bool diagnostic_window_open{false};
+        uint32_t caller_dfx_open{0};
+        int caller_dfx_error{0};
+        bool caller_chip_end_rejected{false};
+        bool dfx_execution_sealed{false};
+        std::vector<DfxExecutionEndRecord> dfx_execution_ends;
         std::vector<WorkspaceManager::BackingIdentity> closing_backing;
         std::shared_ptr<const PreparedRunResources::CallableUse> closing_callable;
         bool resources_owned{false};
@@ -2108,7 +2119,7 @@ public:
      * Reports whether a graph that should have been published was. A failure is
      * sticky until a flush reports it and never changes the run's result.
      */
-    bool seal_host_dep_gen_graph(const DfxRunConfig &dfx, uint64_t run_epoch) noexcept;
+    bool seal_host_dep_gen_graph(const DfxRunConfig &dfx) noexcept;
     bool host_graph_retains_runs() const { return host_graph_exporter_.retains_runs(); }
 
     /**
@@ -2228,7 +2239,7 @@ public:
     bool host_clock_alignment_log_required(uint32_t pipeline_slot) const {
         return pipeline_slot < host_phase_runs_.size() && host_phase_runs_[pipeline_slot].needs_clock_alignment();
     }
-    void publish_host_phase_records_to_swimlane(uint32_t pipeline_slot);
+    void publish_host_phase_records_to_swimlane(uint32_t pipeline_slot, uint64_t chip_recording_key);
     /**
      * Hand this run's host-phase state to the resident collector, under the
      * execution claim — the first point at which writing the collector cannot
@@ -2578,7 +2589,11 @@ protected:
      * reports no retained snapshot, and the existing reconcile remains the
      * authoritative accounting either way.
      */
-    uint64_t arm_chip_swimlane_run_terminal_bank(uint64_t run_epoch);
+    int bind_dfx_execution(KernelArgs &args, uint32_t features);
+    int open_dfx_execution(const KernelArgs &args);
+    int settle_dfx_execution(PreparedExecution &prepared, bool device_execution_complete);
+    const DfxExecutionEndRecord *program_dfx_end(const PreparedExecution &prepared) const;
+    uint64_t arm_chip_swimlane_run_terminal_bank(uint64_t recording_key);
 
     /**
      * Resolve this run's block_dim: every cluster the device has, i.e.
@@ -2849,7 +2864,7 @@ protected:
      * does not, because that run held its admission while others observed it
      * taken.
      */
-    void undo_admission_attempt(const DfxRunConfig &dfx, uint64_t run_epoch) noexcept;
+    void undo_admission_attempt(const DfxRunConfig &dfx, uint64_t run_epoch, uint64_t chip_recording_key) noexcept;
 
     /**
      * Give back what `start_shared_collectors_for_run` admitted for a run that
@@ -2866,7 +2881,9 @@ protected:
      * restoration — the state every waiter already saw — from a quarantine,
      * where the capacity they saw is gone for good and they must be told.
      */
-    bool withdraw_unlaunched_collectors_for_run(const DfxRunConfig &dfx, uint64_t run_epoch) noexcept;
+    bool withdraw_unlaunched_collectors_for_run(
+        const DfxRunConfig &dfx, uint64_t run_epoch, uint64_t chip_recording_key
+    ) noexcept;
 
     /**
      * Close one run's PMU window: either today's drain and reconcile, or, when
@@ -2924,7 +2941,8 @@ protected:
      * diagnosis.
      */
     int teardown_shared_collectors_after_run(
-        const DfxRunConfig &dfx, uint32_t pipeline_slot, uint64_t run_epoch, bool device_execution_complete
+        const DfxRunConfig &dfx, uint32_t pipeline_slot, uint64_t run_epoch, uint64_t chip_recording_key,
+        bool device_execution_complete
     );
 
     /**
@@ -3642,6 +3660,9 @@ protected:
     bool credit_notifiers_installed_{false};
 
     ChipSwimlaneCollector chip_swimlane_collector_;
+    simpler::dfx::ExecutionCoordinator dfx_execution_;
+    std::mutex dfx_execution_setup_mu_;
+    void *dfx_execution_gm_{nullptr};
     // Not a collector: the state the runtime's bind writes into, read by
     // whichever per-event views the run enabled. Its two readers are gated
     // independently, so it belongs to neither. One per pipeline slot, because a

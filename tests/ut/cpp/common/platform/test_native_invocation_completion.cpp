@@ -338,7 +338,8 @@ TEST(NativeInvocationCompletion, PublishedKernelFailureRemainsANonzeroEntryResul
             EXPECT_EQ(
                 completion.finish(
                     0, 0, publish,
-                    [&] {
+                    [&](int32_t status) {
+                        EXPECT_EQ(status, code);
                         ++completed;
                     }
                 ),
@@ -348,7 +349,8 @@ TEST(NativeInvocationCompletion, PublishedKernelFailureRemainsANonzeroEntryResul
             EXPECT_EQ(
                 completion.finish(
                     1, 0, publish,
-                    [&] {
+                    [&](int32_t status) {
+                        EXPECT_EQ(status, code);
                         ++completed;
                     }
                 ),

@@ -49,6 +49,7 @@
 
 #include <gtest/gtest.h>
 
+#include "aicpu/dfx_execution_aicpu.h"
 #include "device_runner_base.h"
 #include "host/args_dump_collector.h"
 #include "host/dep_gen_collector.h"
@@ -518,13 +519,8 @@ TYPED_TEST(RunTerminalStopAfterTheWriter, AWithdrawnRunGivesItsBankBackWithNoPro
 namespace {
 
 /**
- * A sim runner that launches nothing, standing its ArgsDump owner up the way
- * the arch runner does.
- *
- * The teardown under test is the production base's, and the proved case reaches
- * it the way the arch runner does: through `settle_run_with_joined_producers`,
- * which is where the simulated platform's stop proof is written. So what a case
- * supplies is the run's own result, and the proof comes from production code.
+ * The runner sees a failed execution END even when the producer join is unproved.
+ * Only the native stop proof permits reuse of that recording's terminal bank.
  */
 class SettlementRunner : public SimDeviceRunnerBase {
 public:
@@ -546,11 +542,45 @@ public:
         return true;
     }
 
-    uint64_t dump_bank_of(uint64_t run_epoch) const { return dump_collector_.run_terminal_bank_address(run_epoch); }
+    PreparedExecution prepare_dump_run(uint64_t native_epoch, const std::string &prefix) {
+        CallConfig config;
+        config.enable_dump_args = true;
+        std::snprintf(config.output_prefix, sizeof(config.output_prefix), "%s", prefix.c_str());
+        return PreparedExecution(NativeRunIdentity{native_epoch}, runtime_, config, 0);
+    }
+
+    int start_failed_run(PreparedExecution &prepared, DiagnosticAdmission *admission = nullptr) {
+        KernelArgs args{};
+        const int arm_rc = arm_dfx_execution(prepared, args, /*device_dep_gen=*/false);
+        if (arm_rc != 0) return arm_rc;
+        RunLocalDfxMetadata metadata{};
+        metadata.dfx_recording_key = prepared.dfx_recording_key;
+        const int rc = start_shared_collectors_for_run(prepared.dfx, prepared.identity.run_epoch, metadata, admission);
+        if (rc != 0) return rc;
+        if (!open_dfx_execution(args)) return PTO_RUNTIME_ERR_INTERNAL;
+        const int begin_rc = simpler::dfx::device_execution::begin(
+            args.dfx_execution_control, args.dfx_recording_key, args.dfx_enabled_features
+        );
+        if (begin_rc != 0) return begin_rc;
+        finish_dfx_execution_aicpu(PTO_RUNTIME_ERR_INTERNAL);
+        return 0;
+    }
+
+    int settle_failed_run(const PreparedExecution &prepared) {
+        return settle_run_after_producer_stop(
+            prepared.dfx, prepared.pipeline_slot, prepared.identity.run_epoch, /*device_execution_complete=*/false,
+            prepared.dfx_recording_key
+        );
+    }
+
+    uint64_t dump_bank_of(const PreparedExecution &prepared) const {
+        return dump_collector_.run_terminal_bank_address(prepared.dfx_recording_key);
+    }
     size_t dump_banks_in_use() const { return dump_collector_.run_terminal_banks_in_use(); }
     bool dump_host_state_released() const { return dump_collector_.retained_runs_idle(); }
 
     void shut_down() {
+        finish_dfx_execution_service();
         dump_collector_.hold_retained_writer_for_test(false);
         dump_collector_.finish_retained_runs();
         dump_collector_.stop();
@@ -571,15 +601,10 @@ public:
     int finalize() override { return 0; }
     int ensure_binaries_loaded() override { return 0; }
     int invoke_device_register(const RegisterCallableArgs &) override { return 0; }
-};
 
-/** One owner on, writing under `prefix`. */
-DfxRunConfig args_dump_only(const std::string &prefix) {
-    CallConfig config;
-    config.enable_dump_args = true;
-    std::snprintf(config.output_prefix, sizeof(config.output_prefix), "%s", prefix.c_str());
-    return DfxRunConfig::from(config);
-}
+private:
+    Runtime runtime_;
+};
 
 }  // namespace
 
@@ -592,19 +617,17 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AFailedTeardownThatProvedTheStop
     SettlementRunner runner;
     ASSERT_TRUE(runner.stand_up());
 
-    const DfxRunConfig dfx = args_dump_only(root.prefix(kFirstRun));
-    const RunLocalDfxMetadata metadata{};
-    ASSERT_EQ(runner.start_shared_collectors_for_run(dfx, kFirstRun, metadata), 0);
-    ASSERT_NE(runner.dump_bank_of(kFirstRun), 0u) << "the admitted run was given no terminal bank";
+    auto first = runner.prepare_dump_run(kFirstRun, root.prefix(kFirstRun));
+    ASSERT_EQ(runner.start_failed_run(first), 0);
+    ASSERT_NE(runner.dump_bank_of(first), 0u) << "the admitted run was given no terminal bank";
 
     // The stop, performed through the production seam, and then the production
     // settlement reading what that stop left. No boolean is handed in.
     runner.stop_run_producers(kFirstRun, [] {});
-    const int rc =
-        runner.settle_run_after_producer_stop(dfx, /*pipeline_slot=*/0, kFirstRun, /*device_execution_complete=*/false);
+    const int rc = runner.settle_failed_run(first);
     EXPECT_EQ(rc, 0) << "the failed teardown reported an ownership failure of its own";
 
-    EXPECT_EQ(runner.dump_bank_of(kFirstRun), 0u)
+    EXPECT_EQ(runner.dump_bank_of(first), 0u)
         << "a teardown that proved every producer stopped still withdrew this run's bank";
     EXPECT_FALSE(runner.dump_host_state_released()) << "the failed run's host state went with the device storage";
 
@@ -623,10 +646,9 @@ TEST(RunTerminalStopSettlementThroughTheRunner, TheStopRunsBeforeTheSettlementAn
     SettlementRunner runner;
     ASSERT_TRUE(runner.stand_up());
 
-    const DfxRunConfig dfx = args_dump_only(root.prefix(kFirstRun));
-    const RunLocalDfxMetadata metadata{};
-    ASSERT_EQ(runner.start_shared_collectors_for_run(dfx, kFirstRun, metadata), 0);
-    const uint64_t held = runner.dump_bank_of(kFirstRun);
+    auto first = runner.prepare_dump_run(kFirstRun, root.prefix(kFirstRun));
+    ASSERT_EQ(runner.start_failed_run(first), 0);
+    const uint64_t held = runner.dump_bank_of(first);
     ASSERT_NE(held, 0u);
 
     bool stop_ran = false;
@@ -634,7 +656,7 @@ TEST(RunTerminalStopSettlementThroughTheRunner, TheStopRunsBeforeTheSettlementAn
     bool proof_raised_during_stop = true;
     runner.stop_run_producers(kFirstRun, [&] {
         stop_ran = true;
-        bank_still_held_during_stop = runner.dump_bank_of(kFirstRun) == held;
+        bank_still_held_during_stop = runner.dump_bank_of(first) == held;
         proof_raised_during_stop = runner.run_producers_stopped(kFirstRun);
     });
 
@@ -644,11 +666,8 @@ TEST(RunTerminalStopSettlementThroughTheRunner, TheStopRunsBeforeTheSettlementAn
     EXPECT_TRUE(runner.run_producers_stopped(kFirstRun)) << "a completed stop left no proof";
     EXPECT_FALSE(runner.run_producers_stopped(kSecondRun)) << "one run's stop answered for another";
 
-    EXPECT_EQ(
-        runner.settle_run_after_producer_stop(dfx, /*pipeline_slot=*/0, kFirstRun, /*device_execution_complete=*/false),
-        0
-    );
-    EXPECT_EQ(runner.dump_bank_of(kFirstRun), 0u) << "the settlement did not act on the stop it was given";
+    EXPECT_EQ(runner.settle_failed_run(first), 0);
+    EXPECT_EQ(runner.dump_bank_of(first), 0u) << "the settlement did not act on the stop it was given";
 
     runner.shut_down();
 }
@@ -661,10 +680,9 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AStopThatThrewLeavesNoProofAndWi
     SettlementRunner runner;
     ASSERT_TRUE(runner.stand_up());
 
-    const DfxRunConfig dfx = args_dump_only(root.prefix(kSecondRun));
-    const RunLocalDfxMetadata metadata{};
-    ASSERT_EQ(runner.start_shared_collectors_for_run(dfx, kSecondRun, metadata), 0);
-    const uint64_t held = runner.dump_bank_of(kSecondRun);
+    auto second = runner.prepare_dump_run(kSecondRun, root.prefix(kSecondRun));
+    ASSERT_EQ(runner.start_failed_run(second), 0);
+    const uint64_t held = runner.dump_bank_of(second);
     ASSERT_NE(held, 0u);
 
     EXPECT_THROW(
@@ -679,13 +697,8 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AStopThatThrewLeavesNoProofAndWi
     EXPECT_FALSE(runner.run_producers_stopped(kSecondRun))
         << "a stop that threw still claimed its producers had stopped";
 
-    EXPECT_EQ(
-        runner.settle_run_after_producer_stop(
-            dfx, /*pipeline_slot=*/0, kSecondRun, /*device_execution_complete=*/false
-        ),
-        0
-    );
-    EXPECT_EQ(runner.dump_bank_of(kSecondRun), held) << "a run whose stop failed handed its bank to the next one";
+    EXPECT_EQ(runner.settle_failed_run(second), 0);
+    EXPECT_EQ(runner.dump_bank_of(second), held) << "a run whose stop failed handed its bank to the next one";
 
     runner.shut_down();
 }
@@ -702,37 +715,26 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AReturnedBankIsTheNextRunsAndAWi
     OutputRoot root("runner-reuse");
     SettlementRunner runner;
     ASSERT_TRUE(runner.stand_up());
-    const RunLocalDfxMetadata metadata{};
 
-    const DfxRunConfig stopped = args_dump_only(root.prefix(kFirstRun));
-    ASSERT_EQ(runner.start_shared_collectors_for_run(stopped, kFirstRun, metadata), 0);
-    const uint64_t returned = runner.dump_bank_of(kFirstRun);
+    auto first = runner.prepare_dump_run(kFirstRun, root.prefix(kFirstRun));
+    ASSERT_EQ(runner.start_failed_run(first), 0);
+    const uint64_t returned = runner.dump_bank_of(first);
     ASSERT_NE(returned, 0u) << "the admitted run was given no terminal bank";
     runner.stop_run_producers(kFirstRun, [] {});
-    ASSERT_EQ(
-        runner.settle_run_after_producer_stop(
-            stopped, /*pipeline_slot=*/0, kFirstRun, /*device_execution_complete=*/false
-        ),
-        0
-    );
+    ASSERT_EQ(runner.settle_failed_run(first), 0);
     EXPECT_EQ(runner.dump_banks_in_use(), 0u) << "a stopped failed run kept its bank";
 
-    const DfxRunConfig unstopped = args_dump_only(root.prefix(kSecondRun));
-    ASSERT_EQ(runner.start_shared_collectors_for_run(unstopped, kSecondRun, metadata), 0);
+    auto second = runner.prepare_dump_run(kSecondRun, root.prefix(kSecondRun));
+    ASSERT_EQ(runner.start_failed_run(second), 0);
     // The storage really came back: this run holds the very bank the first one
     // returned, which a pool that merely stopped counting it would not give.
-    EXPECT_EQ(runner.dump_bank_of(kSecondRun), returned) << "the bank a proved stop returned was not re-issued";
+    EXPECT_EQ(runner.dump_bank_of(second), returned) << "the bank a proved stop returned was not re-issued";
     ASSERT_FALSE(runner.run_producers_stopped(kSecondRun)) << "the previous run's proof carried into this one";
     ASSERT_TRUE(runner.run_producers_stopped(kFirstRun))
         << "admitting a successor erased a predecessor's own stop proof";
-    ASSERT_EQ(
-        runner.settle_run_after_producer_stop(
-            unstopped, /*pipeline_slot=*/0, kSecondRun, /*device_execution_complete=*/false
-        ),
-        0
-    );
+    ASSERT_EQ(runner.settle_failed_run(second), 0);
     EXPECT_EQ(runner.dump_banks_in_use(), 1u) << "a run whose producers were never stopped gave its bank back";
-    EXPECT_EQ(runner.dump_bank_of(kSecondRun), returned) << "a withheld run's bank moved while it was withheld";
+    EXPECT_EQ(runner.dump_bank_of(second), returned) << "a withheld run's bank moved while it was withheld";
 
     runner.shut_down();
 }
@@ -747,31 +749,20 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AdmissionAfterTheseTwoRunsIsRefu
     OutputRoot root("runner-admission-reason");
     SettlementRunner runner;
     ASSERT_TRUE(runner.stand_up());
-    const RunLocalDfxMetadata metadata{};
 
-    const DfxRunConfig stopped = args_dump_only(root.prefix(kFirstRun));
-    ASSERT_EQ(runner.start_shared_collectors_for_run(stopped, kFirstRun, metadata), 0);
+    auto first = runner.prepare_dump_run(kFirstRun, root.prefix(kFirstRun));
+    ASSERT_EQ(runner.start_failed_run(first), 0);
     runner.stop_run_producers(kFirstRun, [] {});
-    ASSERT_EQ(
-        runner.settle_run_after_producer_stop(
-            stopped, /*pipeline_slot=*/0, kFirstRun, /*device_execution_complete=*/false
-        ),
-        0
-    );
+    ASSERT_EQ(runner.settle_failed_run(first), 0);
 
-    const DfxRunConfig unstopped = args_dump_only(root.prefix(kSecondRun));
-    ASSERT_EQ(runner.start_shared_collectors_for_run(unstopped, kSecondRun, metadata), 0);
-    ASSERT_EQ(
-        runner.settle_run_after_producer_stop(
-            unstopped, /*pipeline_slot=*/0, kSecondRun, /*device_execution_complete=*/false
-        ),
-        0
-    );
+    auto second = runner.prepare_dump_run(kSecondRun, root.prefix(kSecondRun));
+    ASSERT_EQ(runner.start_failed_run(second), 0);
+    ASSERT_EQ(runner.settle_failed_run(second), 0);
     ASSERT_EQ(runner.dump_banks_in_use(), 1u);
 
     SettlementRunner::DiagnosticAdmission admission;
-    const DfxRunConfig third = args_dump_only(root.prefix(kForeignRun));
-    EXPECT_NE(runner.start_shared_collectors_for_run(third, kForeignRun, metadata, &admission), 0);
+    auto third = runner.prepare_dump_run(kForeignRun, root.prefix(kForeignRun));
+    EXPECT_NE(runner.start_failed_run(third, &admission), 0);
     EXPECT_EQ(admission.refusal, simpler::dfx::runs::AdmissionRefusal::Capacity)
         << "a refusal for want of an output slot was reported as this owner being unusable";
     EXPECT_EQ(runner.dump_banks_in_use(), 1u) << "the refused admission took a bank, or the withheld run's bank moved";
@@ -789,21 +780,18 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AFailedTeardownWithoutTheProofWi
     SettlementRunner runner;
     ASSERT_TRUE(runner.stand_up());
 
-    const DfxRunConfig dfx = args_dump_only(root.prefix(kSecondRun));
-    const RunLocalDfxMetadata metadata{};
-    ASSERT_EQ(runner.start_shared_collectors_for_run(dfx, kSecondRun, metadata), 0);
-    const uint64_t held = runner.dump_bank_of(kSecondRun);
+    auto second = runner.prepare_dump_run(kSecondRun, root.prefix(kSecondRun));
+    ASSERT_EQ(runner.start_failed_run(second), 0);
+    const uint64_t held = runner.dump_bank_of(second);
     ASSERT_NE(held, 0u);
 
     // No stop performed, which is the onboard platform's permanent state: that
     // base does not even offer the proof as an argument.
     ASSERT_FALSE(runner.run_producers_stopped(kSecondRun));
-    const int rc = runner.settle_run_after_producer_stop(
-        dfx, /*pipeline_slot=*/0, kSecondRun, /*device_execution_complete=*/false
-    );
+    const int rc = runner.settle_failed_run(second);
     EXPECT_EQ(rc, 0);
 
-    EXPECT_EQ(runner.dump_bank_of(kSecondRun), held)
+    EXPECT_EQ(runner.dump_bank_of(second), held)
         << "a teardown with no stop proof handed this run's bank to the next one";
 
     runner.shut_down();
