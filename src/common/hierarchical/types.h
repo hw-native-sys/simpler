@@ -157,6 +157,11 @@ struct RunState {
     // dispatched when the waiter arrives. Publication reads it once per entry.
     std::atomic<bool> observation_requested{false};
     std::atomic<bool> parent_cancel_requested{false};
+    // Whether the scheduler may hold active-lane prepared dispatches for this
+    // run until submission closes so peer chips launch together. Disabled when
+    // the run uses mid-callback host-device communication (e.g. worker-chip
+    // regions or queues) that requires device execution before submission close.
+    std::atomic<bool> launch_barrier_allowed{true};
     std::mutex cancel_sweep_mu;
     mutable std::mutex completion_mu;
     std::condition_variable completion_cv;

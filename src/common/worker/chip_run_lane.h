@@ -53,6 +53,7 @@ public:
     bool retire_framework(bool wait_for_own_completion, Deadline deadline = Deadline::max());
     bool framework_transferred() const;
     bool wait_until(Deadline deadline);
+    bool prepare();
     void activate();
     void abandon();
     // Release a caller-owned submission after its last possible execution.

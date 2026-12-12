@@ -609,10 +609,10 @@ def test_remote_worker_id_stays_stable_when_local_worker_is_added_later(monkeypa
         def add_sub_worker(self, *args):
             pass
 
-        def add_next_level_worker(self, *args):
+        def add_next_level_worker(self, *args, **kwargs):
             pass
 
-        def add_next_level_worker_at(self, *args):
+        def add_next_level_worker_at(self, *args, **kwargs):
             pass
 
         def configure_pipeline_depth(self, depth, pending_depth=0, launch_depth=1):

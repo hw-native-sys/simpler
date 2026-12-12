@@ -157,7 +157,7 @@ BufferDescriptor Ring::shared_descriptor(uint64_t address, uint64_t nbytes, cons
 // alloc — picks a ring by scope depth, reserves slot + heap slab
 // ---------------------------------------------------------------------------
 
-AllocResult Ring::alloc(uint64_t bytes, int32_t scope_depth) {
+AllocResult Ring::alloc(uint64_t bytes, int32_t scope_depth, const std::function<void()> &on_wait) {
     int32_t ring_idx = ring_idx_for_scope(scope_depth);
     HeapRing &ring = rings_[static_cast<size_t>(ring_idx)];
 
@@ -177,6 +177,7 @@ AllocResult Ring::alloc(uint64_t bytes, int32_t scope_depth) {
     void *heap_ptr = nullptr;
     uint64_t heap_end = 0;
     int32_t ring_slot_idx = 0;
+    bool wait_notified = false;
     {
         std::unique_lock<std::mutex> rlk(ring.mu);
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_);
@@ -192,6 +193,15 @@ AllocResult Ring::alloc(uint64_t bytes, int32_t scope_depth) {
             }
             if (try_bump_ring_heap_locked(ring, aligned, heap_ptr, heap_end)) {
                 break;
+            }
+            // Release any deferred launch barrier before waiting on this ring
+            // so staged tasks holding allocations can execute and reclaim space.
+            if (on_wait && !wait_notified) {
+                wait_notified = true;
+                rlk.unlock();
+                on_wait();
+                rlk.lock();
+                continue;
             }
             // Heap full on THIS ring. Wait for a release on this ring (other
             // rings stay usable) or a shutdown.

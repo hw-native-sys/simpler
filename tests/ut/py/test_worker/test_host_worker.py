@@ -809,7 +809,15 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
             assert _mailbox_extent(shm) == extent
             return _mailbox_addr(shm)
 
-        def add_next_level_worker(self, mailbox_addr: int, mailbox_bytes: int, pid: int, granted_sets: int) -> None:
+        def add_next_level_worker(
+            self,
+            mailbox_addr: int,
+            mailbox_bytes: int,
+            pid: int,
+            granted_sets: int,
+            supports_active_prepare_sync: bool = False,
+        ) -> None:
+            assert supports_active_prepare_sync is True
             self.next_level_calls.append((int(mailbox_addr), int(mailbox_bytes), int(pid), int(granted_sets)))
 
         def init(self) -> None:
@@ -10246,3 +10254,81 @@ def test_peer_cancel_before_activation_discards_unstarted_ccu(monkeypatch, peer_
         reclaim.assert_called_once_with()
     else:
         reclaim.assert_not_called()
+
+
+def test_chip_loop_prepares_staged_run_and_skips_frame_staged_on_prepare_failure(peer_cancel_ccu_loop):
+    harness = peer_cancel_ccu_loop
+    prepare_calls: list[int] = []
+
+    orig_submit = harness.cw._submit_chip_run_materialized
+
+    def submit_with_prepare(cid, args, config, slot_id, generation, run_id, dispatch_id, *rest, **kwargs):
+        run = orig_submit(cid, args, config, slot_id, generation, run_id, dispatch_id, *rest, **kwargs)
+
+        def prepare() -> bool:
+            prepare_calls.append(int(dispatch_id))
+            if int(dispatch_id) == 2:
+                run.error = RuntimeError("prepare failed in child")
+                run.terminal = True
+                if run in harness.cw._runs:
+                    harness.cw._runs.remove(run)
+                return False
+            return True
+
+        run.prepare = prepare  # type: ignore[attr-defined]
+        return run
+
+    harness.cw._submit_chip_run_materialized = submit_with_prepare  # type: ignore[method-assign]
+    # First run: PREPARE_READY invokes prepare(), reaches FRAME_STAGED, then activates and completes.
+    harness.publish(0, 1, state=worker_mod._PREPARE_READY)
+    harness.wait_state(0, worker_mod._FRAME_STAGED)
+    assert prepare_calls == [1]
+    assert not harness.cw.launched[0].is_set()
+    _mailbox_store_i32(harness.state_addr(0), worker_mod._ACTIVATE)
+    assert harness.cw.launched[0].wait(5.0)
+    harness.cw.completed[0].set()
+    harness.wait_state(0, worker_mod._TASK_DONE)
+
+    # Second run: prepare() fails and retires the run directly to TASK_FAILED without FRAME_STAGED.
+    observed_states: list[int] = []
+    orig_store = worker_mod._mailbox_store_i32
+
+    def record_state(address: int, value: int) -> None:
+        if address == harness.state_addr(1):
+            observed_states.append(value)
+        orig_store(address, value)
+
+    worker_mod._mailbox_store_i32 = record_state  # type: ignore[assignment]
+    try:
+        harness.publish(1, 2, state=worker_mod._PREPARE_READY)
+        harness.wait_state(1, worker_mod._TASK_FAILED)
+    finally:
+        worker_mod._mailbox_store_i32 = orig_store  # type: ignore[assignment]
+    assert prepare_calls == [1, 2]
+    assert worker_mod._FRAME_STAGED not in observed_states
+    assert worker_mod._TASK_FAILED in observed_states
+    harness.stop()
+
+
+def test_orchestrator_region_and_queue_creation_disable_building_launch_barrier(monkeypatch):
+    import contextlib
+    from unittest.mock import Mock
+
+    import simpler.worker_chip_message_queue as queue_mod
+    from simpler.orchestrator import Orchestrator
+
+    native_orch = SimpleNamespace(_disable_building_run_launch_barrier=Mock())
+    worker = SimpleNamespace(_create_worker_chip_region=Mock(return_value="region-handle"))
+    orch = Orchestrator(native_orch, worker)  # type: ignore[arg-type]
+    monkeypatch.setattr(orch, "_control_admission", lambda _api: contextlib.nullcontext())
+
+    assert orch.create_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=16) == "region-handle"
+    native_orch._disable_building_run_launch_barrier.assert_called_once_with()
+
+    native_orch._disable_building_run_launch_barrier.reset_mock()
+    monkeypatch.setattr(queue_mod, "create_worker_chip_queue", lambda *_args, **_kwargs: "queue-handle")
+    assert (
+        orch.create_worker_chip_queue(worker_id=0, depth=2, input_arena_bytes=64, output_arena_bytes=64)
+        == "queue-handle"
+    )
+    native_orch._disable_building_run_launch_barrier.assert_called_once_with()

@@ -3869,6 +3869,7 @@ NB_MODULE(_task_interface, m) {
     nb::class_<ChipRun>(m, "_ChipRun")
         .def("done", &ChipRun::done)
         .def("_progress_observation", &ChipRun::progress_observation, nb::call_guard<nb::gil_scoped_release>())
+        .def("prepare", &ChipRun::prepare, nb::call_guard<nb::gil_scoped_release>())
         .def("activate", &ChipRun::activate)
         .def(
             "bind_peer_cancel",

@@ -585,6 +585,11 @@ inline void bind_worker(nb::module_ &m) {
         .def("_run_done", &Orchestrator::run_done, nb::arg("run_id"))
         .def("_run_cancel_cleanup_failed", &Orchestrator::run_cancel_cleanup_failed, nb::arg("run_id"))
         .def(
+            "_set_run_launch_barrier_allowed", &Orchestrator::set_run_launch_barrier_allowed, nb::arg("run_id"),
+            nb::arg("allowed")
+        )
+        .def("_disable_building_run_launch_barrier", &Orchestrator::disable_building_run_launch_barrier)
+        .def(
             "_current_run_failed_for_test", &Orchestrator::current_building_run_failed_for_test,
             "Report whether an asynchronous failure has reached the run whose graph is still being built."
         )
@@ -619,13 +624,15 @@ inline void bind_worker(nb::module_ &m) {
 
         .def(
             "add_next_level_worker",
-            [](Worker &self, uint64_t mailbox_ptr, uint64_t mailbox_bytes, int child_pid, uint32_t granted_sets) {
+            [](Worker &self, uint64_t mailbox_ptr, uint64_t mailbox_bytes, int child_pid, uint32_t granted_sets,
+               bool supports_active_prepare_sync) {
                 self.add_worker(
                     WorkerType::NEXT_LEVEL, reinterpret_cast<void *>(mailbox_ptr), static_cast<size_t>(mailbox_bytes),
-                    child_pid, granted_sets
+                    child_pid, granted_sets, supports_active_prepare_sync
                 );
             },
             nb::arg("mailbox_ptr"), nb::arg("mailbox_bytes"), nb::arg("child_pid") = -1, nb::arg("granted_sets") = 1,
+            nb::arg("supports_active_prepare_sync") = false,
             "Add a NEXT_LEVEL sub-worker. `mailbox_ptr` is the address of a MAP_SHARED region and "
             "`mailbox_bytes` is how much of it the caller mapped, which must cover "
             "`mailbox_size(granted_sets)`; the child process loop is "
@@ -635,14 +642,15 @@ inline void bind_worker(nb::module_ &m) {
         .def(
             "add_next_level_worker_at",
             [](Worker &self, int32_t worker_id, uint64_t mailbox_ptr, uint64_t mailbox_bytes, int child_pid,
-               uint32_t granted_sets) {
+               uint32_t granted_sets, bool supports_active_prepare_sync) {
                 self.add_next_level_worker(
                     worker_id, reinterpret_cast<void *>(mailbox_ptr), static_cast<size_t>(mailbox_bytes), child_pid,
-                    granted_sets
+                    granted_sets, supports_active_prepare_sync
                 );
             },
             nb::arg("worker_id"), nb::arg("mailbox_ptr"), nb::arg("mailbox_bytes"), nb::arg("child_pid") = -1,
-            nb::arg("granted_sets") = 1, "Add a NEXT_LEVEL sub-worker with an explicit worker id."
+            nb::arg("granted_sets") = 1, nb::arg("supports_active_prepare_sync") = false,
+            "Add a NEXT_LEVEL sub-worker with an explicit worker id."
         )
         .def(
             "configure_pipeline_depth", &Worker::configure_pipeline_depth, nb::arg("depth"),

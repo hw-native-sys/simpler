@@ -160,18 +160,24 @@ Worker::~Worker() {
     if (initialized_) close();
 }
 
-void Worker::add_worker(WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets) {
+void Worker::add_worker(
+    WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets,
+    bool supports_active_prepare_sync
+) {
     if (initialized_) throw std::runtime_error("Worker: add_worker after init");
     if (type == WorkerType::NEXT_LEVEL) {
-        manager_.add_next_level(mailbox, mailbox_bytes, child_pid, granted_sets);
+        manager_.add_next_level(mailbox, mailbox_bytes, child_pid, granted_sets, supports_active_prepare_sync);
     } else manager_.add_sub(mailbox, mailbox_bytes, child_pid);
 }
 
 void Worker::add_next_level_worker(
-    int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets
+    int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets,
+    bool supports_active_prepare_sync
 ) {
     if (initialized_) throw std::runtime_error("Worker: add_next_level_worker after init");
-    manager_.add_next_level_at(worker_id, mailbox, mailbox_bytes, child_pid, granted_sets);
+    manager_.add_next_level_at(
+        worker_id, mailbox, mailbox_bytes, child_pid, granted_sets, supports_active_prepare_sync
+    );
 }
 
 void Worker::add_remote_l3_socket(
@@ -307,6 +313,15 @@ void Worker::init() {
     };
     cfg.early_launch_runs_cb = [this] {
         return orchestrator_.early_launch_run_ids();
+    };
+    cfg.run_submission_closed_cb = [this](RunId run_id) {
+        return orchestrator_.run_submission_closed(run_id);
+    };
+    cfg.run_launch_barrier_allowed_cb = [this](RunId run_id) {
+        return orchestrator_.run_launch_barrier_allowed(run_id);
+    };
+    cfg.run_failed_cb = [this](RunId run_id) {
+        return orchestrator_.run_failed_or_cancelled(run_id);
     };
     cfg.on_consumed_cb = [this](TaskSlot slot) {
         orchestrator_.on_consumed(slot);

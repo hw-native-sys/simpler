@@ -282,7 +282,7 @@ void WorkerEndpoint::submit_progress(Ring *, const WorkerDispatch &) {
 }
 bool WorkerEndpoint::poll_progress(WorkerEndpointProgress &) { return false; }
 size_t WorkerEndpoint::available_request_transport() { return std::numeric_limits<size_t>::max(); }
-bool WorkerEndpoint::activate_progress(RunId) { return false; }
+bool WorkerEndpoint::activate_progress(RunId, uint64_t) { return false; }
 void WorkerEndpoint::request_progress_stop() noexcept {}
 void WorkerEndpoint::report_progress_error(const std::string &) { request_progress_stop(); }
 bool WorkerEndpoint::report_submission_error(const WorkerDispatch &, const std::string &reason) {
@@ -326,7 +326,8 @@ void validate_mailbox_region(const char *who, const void *mailbox, size_t mailbo
 }  // namespace
 
 LocalMailboxEndpoint::LocalMailboxEndpoint(
-    int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets
+    int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets,
+    bool supports_active_prepare_sync
 ) :
     mailbox_(mailbox),
     granted_sets_(granted_sets),
@@ -351,6 +352,7 @@ LocalMailboxEndpoint::LocalMailboxEndpoint(
     // needs somewhere for a successor to go while a predecessor runs.
     caps_.max_inflight_tasks = static_cast<uint32_t>(entries_.size());
     caps_.supports_frame_staging = granted_sets > 1;
+    caps_.supports_active_prepare_sync = supports_active_prepare_sync;
     next_liveness_check_ = std::chrono::steady_clock::now() + kChildLivenessPollPeriod;
 }
 
@@ -531,12 +533,15 @@ void WorkerThread::start(
         // hold, which is exactly the capacity it just published.
         lanes_.assign(endpoint_->caps().max_inflight_tasks, LaneState{});
         execution_ended_dispatch_ids_.assign(endpoint_->caps().max_inflight_tasks + MAILBOX_REQUEST_FRAMES, 0);
-        activation_scratch_.assign(endpoint_->caps().max_inflight_tasks, INVALID_RUN_ID);
+        activation_scratch_.assign(endpoint_->caps().max_inflight_tasks, PendingActivation{});
     }
 }
 
 void WorkerThread::dispatch(WorkerDispatch d) {
     d.prepare_only = false;
+    const RunId run_id = (ring_ != nullptr && ring_->slot_state(d.task_slot) != nullptr) ?
+                             ring_->slot_state(d.task_slot)->run_id :
+                             INVALID_RUN_ID;
     bool lane_occupied = false;
     {
         std::lock_guard<std::mutex> lane_lk(lane_mu_);
@@ -544,7 +549,9 @@ void WorkerThread::dispatch(WorkerDispatch d) {
         if (active.occupied) {
             lane_occupied = true;
         } else {
+            active = {};
             active.occupied = true;
+            active.run_id = run_id;
         }
     }
     if (lane_occupied) {
@@ -575,6 +582,63 @@ void WorkerThread::dispatch(WorkerDispatch d) {
     }
 }
 
+void WorkerThread::dispatch_prepared_active(WorkerDispatch d) {
+    d.prepare_only = true;
+    if (!caps().supports_active_prepare_sync) {
+        complete_unpublished(
+            d, "WorkerThread::dispatch_prepared_active: endpoint does not support active prepare sync"
+        );
+        return;
+    }
+    if (ring_ == nullptr) {
+        complete_unpublished(d, "WorkerThread::dispatch_prepared_active: null ring");
+        return;
+    }
+    TaskSlotState *slot = ring_->slot_state(d.task_slot);
+    if (slot == nullptr || slot->run_id == INVALID_RUN_ID) {
+        complete_unpublished(d, "WorkerThread::dispatch_prepared_active: dispatch has no run identity");
+        return;
+    }
+    bool lane_occupied = false;
+    {
+        std::lock_guard<std::mutex> lane_lk(lane_mu_);
+        LaneState &active = lane(LaneKind::ACTIVE);
+        if (active.occupied) {
+            lane_occupied = true;
+        } else {
+            active = {};
+            active.occupied = true;
+            active.prepare_only = true;
+            active.run_id = slot->run_id;
+        }
+    }
+    if (lane_occupied) {
+        complete_unpublished(d, "WorkerThread::dispatch_prepared_active: active lane is occupied");
+        return;
+    }
+    SubmitDispatchResult result;
+    try {
+        result = submit_dispatch(d, kActiveLane, slot->run_id);
+    } catch (const std::exception &e) {
+        release_lane_unconditional(kActiveLane);
+        complete_unpublished(d, std::string("WorkerThread::dispatch_prepared_active: submit failed: ") + e.what());
+        return;
+    } catch (...) {
+        release_lane_unconditional(kActiveLane);
+        complete_unpublished(d, "WorkerThread::dispatch_prepared_active: submit failed");
+        return;
+    }
+    if (result == SubmitDispatchResult::SUBMITTED || result == SubmitDispatchResult::PUBLICATION_REPORTED) return;
+    release_lane_unconditional(kActiveLane);
+    if (result == SubmitDispatchResult::STOPPING) {
+        complete_unpublished(d, "WorkerThread::dispatch_prepared_active: worker is stopping");
+    } else if (result == SubmitDispatchResult::CAPACITY_EXCEEDED) {
+        complete_unpublished(d, "WorkerThread::dispatch_prepared_active: endpoint capacity exceeded");
+    } else {
+        complete_unpublished(d, "WorkerThread::dispatch_prepared_active: active lane identity changed before submit");
+    }
+}
+
 void WorkerThread::dispatch_prepared(WorkerDispatch d) {
     d.prepare_only = true;
     if (!caps().supports_frame_staging) {
@@ -596,7 +660,9 @@ void WorkerThread::dispatch_prepared(WorkerDispatch d) {
         staged_index = free_staged_lane_locked();
         if (staged_index < lanes_.size()) {
             LaneState &staged = lane_at(staged_index);
+            staged = {};
             staged.occupied = true;
+            staged.prepare_only = true;
             staged.run_id = slot->run_id;
         }
     }
@@ -709,7 +775,7 @@ WorkerThread::submit_dispatch(WorkerDispatch d, size_t lane_index, RunId expecte
     return published ? SubmitDispatchResult::SUBMITTED : SubmitDispatchResult::PUBLICATION_REPORTED;
 }
 
-bool WorkerThread::activate_prepared(RunId run_id) {
+bool WorkerThread::activate_prepared(RunId run_id, bool request_activation) {
     if (run_id == INVALID_RUN_ID) return false;
     std::lock_guard<std::mutex> admission_lk(admission_mu_);
     if (shutdown_.load(std::memory_order_acquire)) return false;
@@ -720,7 +786,7 @@ bool WorkerThread::activate_prepared(RunId run_id) {
     LaneState &staged = lane_at(staged_index);
     if (staged.dispatch_id == 0) return false;
     active = staged;
-    active.activation_requested = true;
+    if (request_activation) active.activation_requested = true;
     staged = {};
     return true;
 }
@@ -744,9 +810,67 @@ bool WorkerThread::authorize_staged_launch(RunId run_id) {
     return true;
 }
 
+bool WorkerThread::active_awaiting_activation(RunId run_id) const {
+    if (run_id == INVALID_RUN_ID) return false;
+    std::lock_guard<std::mutex> lane_lk(lane_mu_);
+    const LaneState &active = lane(LaneKind::ACTIVE);
+    return active.occupied && active.prepare_only && active.run_id == run_id && !active.activation_requested;
+}
+
+bool WorkerThread::active_is_staged(RunId run_id) const {
+    if (run_id == INVALID_RUN_ID) return false;
+    std::lock_guard<std::mutex> lane_lk(lane_mu_);
+    const LaneState &active = lane(LaneKind::ACTIVE);
+    return active.occupied && active.prepare_only && active.run_id == run_id && active.staged;
+}
+
+bool WorkerThread::activate_active_now(RunId run_id) {
+    if (run_id == INVALID_RUN_ID) return false;
+    std::lock_guard<std::mutex> admission_lk(admission_mu_);
+    if (shutdown_.load(std::memory_order_acquire)) return false;
+    uint64_t dispatch_id = 0;
+    {
+        std::lock_guard<std::mutex> lane_lk(lane_mu_);
+        LaneState &active = lane(LaneKind::ACTIVE);
+        if (!active.occupied || !active.prepare_only || active.run_id != run_id || active.dispatch_id == 0 ||
+            active.activation_requested) {
+            return false;
+        }
+        dispatch_id = active.dispatch_id;
+        active.activation_requested = true;
+    }
+    bool handed_off = false;
+    try {
+        handed_off = endpoint_->activate_progress(run_id, dispatch_id);
+    } catch (const std::exception &e) {
+        fail_progress_driver(std::string("activate_progress failed: ") + e.what());
+        return false;
+    } catch (...) {
+        fail_progress_driver("activate_progress failed with unknown exception");
+        return false;
+    }
+    if (handed_off) {
+        std::lock_guard<std::mutex> lane_lk(lane_mu_);
+        LaneState &active = lane(LaneKind::ACTIVE);
+        if (active.occupied && active.run_id == run_id && active.dispatch_id == dispatch_id) {
+            active.activation_handed_off = true;
+        }
+    }
+    return true;
+}
+
 bool WorkerThread::has_staged_run(RunId run_id) const {
     std::lock_guard<std::mutex> lane_lk(lane_mu_);
     return staged_lane_of_locked(run_id) < lanes_.size();
+}
+
+bool WorkerThread::staged_awaiting_activation(RunId run_id) const {
+    if (run_id == INVALID_RUN_ID) return false;
+    std::lock_guard<std::mutex> lane_lk(lane_mu_);
+    const size_t staged_index = staged_lane_of_locked(run_id);
+    if (staged_index >= lanes_.size()) return false;
+    const LaneState &staged = lanes_[staged_index];
+    return staged.occupied && staged.prepare_only && !staged.activation_requested;
 }
 
 bool WorkerThread::can_stage() const {
@@ -857,8 +981,8 @@ void WorkerThread::progress() {
     // precedes every callout that could re-enter, so nothing observes it
     // half-written. Sized in `start` alongside `lanes_`, whose count is fixed
     // from then on.
-    std::vector<RunId> &activate = activation_scratch_;
-    std::fill(activate.begin(), activate.end(), INVALID_RUN_ID);
+    std::vector<PendingActivation> &activate = activation_scratch_;
+    std::fill(activate.begin(), activate.end(), PendingActivation{});
     {
         std::lock_guard<std::mutex> admission_lk(admission_mu_);
         if (!shutdown_.load(std::memory_order_acquire)) {
@@ -868,18 +992,19 @@ void WorkerThread::progress() {
                     const LaneState &dispatch_lane = lanes_[index];
                     if (dispatch_lane.occupied && dispatch_lane.activation_requested &&
                         !dispatch_lane.activation_handed_off) {
-                        activate[index] = dispatch_lane.run_id;
+                        activate[index] = PendingActivation{dispatch_lane.run_id, dispatch_lane.dispatch_id};
                     }
                 }
             }
             for (size_t index = 0; index < activate.size(); ++index) {
-                if (activate[index] == INVALID_RUN_ID) continue;
+                if (activate[index].run_id == INVALID_RUN_ID) continue;
                 try {
-                    if (endpoint_->activate_progress(activate[index])) {
+                    if (endpoint_->activate_progress(activate[index].run_id, activate[index].dispatch_id)) {
                         changed = true;
                         std::lock_guard<std::mutex> lane_lk(lane_mu_);
                         LaneState &dispatch_lane = lanes_[index];
-                        if (dispatch_lane.occupied && dispatch_lane.run_id == activate[index]) {
+                        if (dispatch_lane.occupied && dispatch_lane.run_id == activate[index].run_id &&
+                            dispatch_lane.dispatch_id == activate[index].dispatch_id) {
                             dispatch_lane.activation_handed_off = true;
                         }
                     }
@@ -948,9 +1073,11 @@ void WorkerThread::finish_progress_dispatch(const WorkerEndpointProgress &progre
         // Recording the disposition here is what lets the authorization refuse.
         {
             std::lock_guard<std::mutex> lane_lk(lane_mu_);
-            const size_t staged_index = staged_lane_for_dispatch_locked(dispatch.dispatch_id);
-            if (staged_index < lanes_.size()) {
-                lane_at(staged_index).preparation_disposition = progress.preparation_disposition;
+            const size_t lane_index = lane_for_dispatch_locked(dispatch.dispatch_id);
+            if (lane_index < lanes_.size()) {
+                LaneState &dispatch_lane = lane_at(lane_index);
+                dispatch_lane.staged = true;
+                dispatch_lane.preparation_disposition = progress.preparation_disposition;
             }
         }
         // Announced because this is one of the two orders in which a staged run
@@ -1598,12 +1725,13 @@ void LocalMailboxEndpoint::release_entry_locked(size_t index) {
     record = EntryRecord{};
 }
 
-bool LocalMailboxEndpoint::activate_progress(RunId run_id) {
+bool LocalMailboxEndpoint::activate_progress(RunId run_id, uint64_t dispatch_id) {
     std::unique_lock<std::mutex> lk(progress_mu_);
     if (endpoint_poisoned_) return false;
     for (size_t index = 0; index < entries_.size(); ++index) {
         EntryRecord &record = entries_[index];
         if (!record.occupied || !record.dispatch.prepare_only || record.run_id != run_id) continue;
+        if (dispatch_id != 0 && record.dispatch.dispatch_id != dispatch_id) continue;
 #if SIMPLER_HOST_STRACE
         std::optional<simpler::host_trace::SpanScope> activate_trace;
         if (simpler::host_trace::enabled()) {
@@ -1648,18 +1776,24 @@ bool LocalMailboxEndpoint::report_submission_error(const WorkerDispatch &dispatc
 // WorkerManager
 // =============================================================================
 
-void WorkerManager::add_next_level(void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets) {
+void WorkerManager::add_next_level(
+    void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets, bool supports_active_prepare_sync
+) {
     add_next_level_at(
-        static_cast<int32_t>(next_level_entries_.size()), mailbox, mailbox_bytes, child_pid, granted_sets
+        static_cast<int32_t>(next_level_entries_.size()), mailbox, mailbox_bytes, child_pid, granted_sets,
+        supports_active_prepare_sync
     );
 }
 
 void WorkerManager::add_next_level_at(
-    int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets
+    int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets,
+    bool supports_active_prepare_sync
 ) {
     if (worker_id < 0) throw std::invalid_argument("WorkerManager::add_next_level_at: negative worker_id");
     validate_mailbox_region("WorkerManager::add_next_level_at", mailbox, mailbox_bytes, granted_sets);
-    next_level_entries_.push_back(LocalNextLevelEntry{worker_id, mailbox, mailbox_bytes, child_pid, granted_sets});
+    next_level_entries_.push_back(
+        LocalNextLevelEntry{worker_id, mailbox, mailbox_bytes, child_pid, granted_sets, supports_active_prepare_sync}
+    );
 }
 
 void WorkerManager::add_next_level_endpoint(std::unique_ptr<WorkerEndpoint> endpoint) {
@@ -1711,7 +1845,8 @@ void WorkerManager::start(
         for (const auto &entry : next_level_entries_) {
             auto wt = std::make_unique<WorkerThread>();
             auto endpoint = std::make_unique<LocalMailboxEndpoint>(
-                entry.worker_id, entry.mailbox, entry.mailbox_bytes, entry.child_pid, entry.granted_sets
+                entry.worker_id, entry.mailbox, entry.mailbox_bytes, entry.child_pid, entry.granted_sets,
+                entry.supports_active_prepare_sync
             );
             wt->start(ring, on_complete, on_accept, on_staged, std::move(endpoint));
             wt->set_on_ended(on_ended);
@@ -1822,6 +1957,14 @@ std::vector<int32_t> WorkerManager::next_level_worker_ids() const {
         worker_ids.push_back(worker->worker_id());
     }
     return worker_ids;
+}
+
+size_t WorkerManager::active_prepare_sync_worker_count() const {
+    size_t count = 0;
+    for (const auto &worker : next_level_threads_) {
+        if (worker->caps().supports_active_prepare_sync) ++count;
+    }
+    return count;
 }
 
 WorkerThread *WorkerManager::pick_idle_sub_excluding(const std::vector<WorkerThread *> &exclude) const {

@@ -119,6 +119,11 @@ public:
         // active run is still executing, or INVALID_RUN_ID. Omitted by callers
         // configured at launch depth one, which authorize nothing.
         std::function<RunId()> early_launch_run_cb;
+        // Run lifecycle queries used to coordinate multi-chip active-lane launches.
+        // Omitted by callers that do not use run-scoped launch barriers.
+        std::function<bool(RunId)> run_submission_closed_cb;
+        std::function<bool(RunId)> run_launch_barrier_allowed_cb;
+        std::function<bool(RunId)> run_failed_cb;
         // Called when a task reaches CONSUMED (TensorMap cleanup + ring release).
         std::function<void(TaskSlot)> on_consumed_cb;
         /**
@@ -213,6 +218,18 @@ private:
     // needs a lock the two paths do not currently share.
     std::optional<ReservationStallEpisode> reservation_stall_episode_;
 
+    // Active-lane prepare-then-activate wave owned by sched_thread_. Holds
+    // peer worker launches until every participant finishes host-side staging
+    // (and, for building-phase singles, until the run's graph submission closes),
+    // then activates every participant back-to-back.
+    struct CoordinatedWave {
+        bool active{false};
+        RunId run_id{INVALID_RUN_ID};
+        bool wait_for_submission_close{false};
+        std::vector<int32_t> worker_ids;
+    };
+    CoordinatedWave coordinated_wave_;
+
     void run();
     void on_task_complete(const WorkerCompletion &completion);
     void poison_task(TaskSlot slot, const std::string &root_message);
@@ -220,6 +237,14 @@ private:
     void try_consume(TaskSlot slot);
     void dispatch_ready(bool scan_preparable);
     void dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, bool prepared);
+    void dispatch_claimed_prepared_active(WorkerThread *worker, WorkerDispatch dispatch);
+    void promote_prepared_run(RunId active_run);
+    void add_to_coordinated_wave(RunId run_id, int32_t worker_id, bool wait_for_submission_close);
+    void progress_coordinated_wave(
+        const std::optional<RunId> &run_snapshot, const std::unordered_set<int32_t> &reserved_worker_ids
+    );
+    bool has_unpromoted_staged_peer(RunId run_id) const;
+    bool has_pending_sync_single(RunId run_id, const std::unordered_set<int32_t> &reserved_worker_ids) const;
     void dispatch_preparable_next_level_singles();
     void stage_preparable_run(RunId run_id);
     NextLevelGroupDispatchResult dispatch_next_level_group(const std::optional<RunId> &run_snapshot);

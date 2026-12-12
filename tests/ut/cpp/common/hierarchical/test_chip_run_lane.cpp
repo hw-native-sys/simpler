@@ -2997,3 +2997,89 @@ TEST(ChipRunLaneTest, AclModelRetentionRefusesInactiveCaptureWithoutEmitting) {
     state->retire();
     worker->finalize();
 }
+
+TEST(ChipRunLaneTest, ExplicitPreparePreparesIdleFrontWithoutLaunching) {
+    ChipWorker worker;
+    prime_worker(worker, /*depth=*/1);
+    worker.run_lane_ = std::make_unique<ChipRunLane>(worker);
+
+    auto run = submit(*worker.run_lane_, 1, 0, /*activate=*/false);
+    EXPECT_TRUE(g_events.empty());
+    EXPECT_EQ(run.preparation_disposition(), ChipRunPreparationDisposition::VALIDATED_ONLY);
+    EXPECT_FALSE(run.launched());
+    EXPECT_FALSE(run.done());
+
+    EXPECT_TRUE(run.prepare());
+    EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0"}));
+    EXPECT_EQ(run.preparation_disposition(), ChipRunPreparationDisposition::NATIVE_PREPARED);
+    EXPECT_FALSE(run.launched());
+    EXPECT_FALSE(run.done());
+
+    // Repeated prepare on an already-prepared run is a no-op.
+    EXPECT_TRUE(run.prepare());
+    EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0"}));
+
+    run.activate();
+    EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0"}));
+    EXPECT_TRUE(run.launched());
+
+    g_complete[0] = true;
+    EXPECT_TRUE(run.wait_until(ChipRun::Clock::now()));
+    EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0", "wait0", "finalize0"}));
+    EXPECT_NO_THROW(worker.finalize());
+}
+
+TEST(ChipRunLaneTest, ExplicitPrepareFailureRetiresWithoutLaunching) {
+    ChipWorker worker;
+    prime_worker(worker, /*depth=*/1);
+    g_prepare_rc[0] = -1;
+    worker.run_lane_ = std::make_unique<ChipRunLane>(worker);
+
+    auto run = submit(*worker.run_lane_, 1, 0, /*activate=*/false);
+    EXPECT_FALSE(run.prepare());
+    EXPECT_TRUE(run.done());
+    EXPECT_FALSE(run.launched());
+    EXPECT_FALSE(worker.run_lane_->poisoned());
+    EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0"}));
+    EXPECT_THROW(run.wait_until(ChipRun::Clock::now()), RunPreparationRefused);
+    EXPECT_NO_THROW(worker.finalize());
+}
+
+TEST(ChipRunLaneTest, ExplicitPrepareRespectsPeerCancelBeforePrepare) {
+    ChipWorker worker;
+    prime_worker(worker, /*depth=*/1);
+    worker.run_lane_ = std::make_unique<ChipRunLane>(worker);
+
+    int32_t cancel_requested = 1;
+    auto run = submit(*worker.run_lane_, 1, 0, /*activate=*/false);
+    run.bind_peer_cancel(&cancel_requested);
+    EXPECT_FALSE(run.prepare());
+    EXPECT_TRUE(run.done());
+    EXPECT_FALSE(run.launched());
+    EXPECT_TRUE(g_events.empty());
+    EXPECT_THROW(run.wait_until(ChipRun::Clock::now()), std::runtime_error);
+    EXPECT_NO_THROW(worker.finalize());
+}
+
+TEST(ChipRunLaneTest, ExplicitPrepareOnStagedSuccessorDoesNotPollActiveFront) {
+    ChipWorker worker;
+    prime_worker(worker, /*depth=*/2);
+    worker.run_lane_ = std::make_unique<ChipRunLane>(worker);
+
+    auto first = submit(*worker.run_lane_, 1, 0, /*activate=*/true);
+    EXPECT_TRUE(first.launched());
+    const int polls_before = g_poll_count;
+
+    auto second = submit(*worker.run_lane_, 2, 1, /*activate=*/false);
+    EXPECT_TRUE(second.prepare());
+    EXPECT_EQ(g_poll_count, polls_before);
+    EXPECT_FALSE(second.launched());
+
+    g_complete[0] = true;
+    EXPECT_TRUE(first.wait_until(ChipRun::Clock::now()));
+    second.activate();
+    EXPECT_TRUE(second.launched());
+    g_complete[1] = true;
+    EXPECT_TRUE(second.wait_until(ChipRun::Clock::now()));
+    EXPECT_NO_THROW(worker.finalize());
+}

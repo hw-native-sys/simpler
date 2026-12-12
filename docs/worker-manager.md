@@ -128,8 +128,10 @@ public:
                const std::function<void(WorkerDispatch)> &on_accept,
                std::unique_ptr<WorkerEndpoint> endpoint);
     void stop();
-    void dispatch(WorkerDispatch d);          // submit on the active lane
-    void dispatch_prepared(WorkerDispatch d); // submit on the staged lane
+    void dispatch(WorkerDispatch d);                 // submit on the active lane
+    void dispatch_prepared_active(WorkerDispatch d); // prepare-only on the active lane
+    void dispatch_prepared(WorkerDispatch d);        // submit on the staged lane
+    bool activate_active_now(RunId run_id);
     bool activate_prepared(RunId run_id);
     void progress();                          // called only by Scheduler
     bool idle() const;                        // active lane is free
@@ -157,11 +159,14 @@ parent does not fork children.
 `WorkerDispatch` begins with `{task_slot, group_index}`. `WorkerThread` assigns
 `dispatch_id` under the lane lock before endpoint submission. A submission
 failure terminalizes that same identity exactly once. It also sets
-`prepare_only` for the one staged successor. The endpoint combines this carrier
-with `slot.run_id`, `slot.pipeline_lease`, `slot.callable`, `slot.task_args`,
-and `slot.config` read from `ring->slot_state(task_slot)`. The task frame's
-protocol/run/slot/generation/dispatch trailer makes frame reuse and late child
-publication detectable.
+`prepare_only` for staged successors and for active-lane coordinated waves on
+endpoints advertising `supports_active_prepare_sync` (multi-chip groups,
+multi-chip ready or promoted singles, and any single submitted while run
+submission remains open on a worker with at least two capable endpoints). The
+endpoint combines this carrier with `slot.run_id`, `slot.pipeline_lease`,
+`slot.callable`, `slot.task_args`, and `slot.config` read from
+`ring->slot_state(task_slot)`. The task frame's protocol/run/slot/generation/dispatch
+trailer makes frame reuse and late child publication detectable.
 
 The two capacity lanes have different meanings:
 
@@ -282,26 +287,34 @@ The ordinary active dispatch and the staged successor use distinct initial
 states:
 
 ```text
-active:    IDLE -> TASK_READY    -> FRAME_STAGED -> TASK_LAUNCHED
-                                                   -> TASK_DONE | TASK_FAILED
-successor: IDLE -> PREPARE_READY -> FRAME_STAGED -> ACTIVATE
-                                                   -> TASK_LAUNCHED
-                                                   -> TASK_DONE | TASK_FAILED
+active (immediate):   IDLE -> TASK_READY    -> FRAME_STAGED -> TASK_LAUNCHED
+                                                             -> TASK_DONE | TASK_FAILED
+active (coordinated): IDLE -> PREPARE_READY -> FRAME_STAGED -> ACTIVATE
+                                                             -> TASK_LAUNCHED
+                                                             -> TASK_DONE | TASK_FAILED
+successor:            IDLE -> PREPARE_READY -> FRAME_STAGED -> ACTIVATE
+                                                             -> TASK_LAUNCHED
+                                                             -> TASK_DONE | TASK_FAILED
 ```
 
 `FRAME_STAGED` means the child validated the frame identity and arguments,
 resolved the callable digest, rewrote any mapped host addresses, and retained
-an immutable snapshot. The state does not by itself distinguish validation-only
-staging from completed native preparation. When both an HBG successor and its
-already-active predecessor are non-diagnostic, the child prepares a
-generation-bound native token in the successor's leased inactive bank before
-publishing `FRAME_STAGED`. A successor that arrives before any active claim
-publishes validation-only, allowing the parent to activate it; native prepare
-follows that activation or a later predecessor claim without another mailbox
-state transition. HBG tasks adjacent to diagnostic state and all TMR tasks keep
-the same two-frame protocol but defer native prepare because their shared
-diagnostic or device-scratch state cannot be rewritten while another run is
-active.
+an immutable snapshot. For an unactivated `PREPARE_READY` dispatch sitting at
+the idle front of its `ChipRunLane` (used for coordinated active-lane waves on
+local chip endpoints advertising `supports_active_prepare_sync`, including
+single tasks submitted while submission remains open when at least two capable
+endpoints exist), the child also calls `ChipRun::prepare()` before publishing
+`FRAME_STAGED`, so host-side graph binding and input staging finish in parallel
+across peer chips before the parent activates the wave back-to-back. If the
+prepare waits for run resources, the child stages the run validated-only, and
+the wave can activate before its native binding finishes. If
+`ChipRun::prepare()` retires a failed run, the child skips `FRAME_STAGED` and
+delivers `TASK_FAILED` directly so the parent cancels and abandons unlaunched
+peers. When both an HBG successor and its already-active predecessor are
+non-diagnostic, the child prepares a generation-bound native token in the
+successor's leased inactive bank before publishing `FRAME_STAGED`. HBG tasks
+adjacent to diagnostic state and all TMR successor tasks keep the same protocol
+and defer native prepare until their predecessor finishes.
 
 An HBG token remains unlaunched and unaccepted until activation, and no backend
 launches a successor until the predecessor is polled and finalized. Shutdown,
