@@ -977,7 +977,7 @@ TEST(GraphImageObject, RejectsHeaderFramingAnotherGraph) {
 // graph_execution_storage_layout behind it -- and this pins the contract rather than
 // either implementation: whichever layer moves, a Graph with no tasks must not
 // localize. It matters because every CSR section is fetched with `task_count + 1`, so a
-// -1 that reached copy_graph_fanin would ask for zero elements, get a live pointer,
+// -1 that reached prepare_graph_topology would ask for zero elements, get a live pointer,
 // and read fanin_offsets one slot before the array.
 TEST(GraphImageObject, RejectsNonPositiveSubTaskCount) {
     constexpr uint64_t GRAPH_KEY_VALUE = 0x4567;

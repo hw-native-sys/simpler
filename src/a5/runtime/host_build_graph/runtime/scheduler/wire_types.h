@@ -146,7 +146,11 @@ struct alignas(64) PercounterAicpuTiming {
     uint64_t graph_prepare_end_cycles;
     uint64_t graph_tasks_prepared;
     uint64_t calendar_bytes_written;
+    uint64_t graph_bind_end_cycles;
+    uint64_t graph_replica_bytes_written;
+    uint64_t calendar_row_cache_hit;
 };
+static_assert(sizeof(PercounterAicpuTiming) == 128 && alignof(PercounterAicpuTiming) == 64);
 
 // Calendar plan and DFX key: [block count:16, block index:16, task ID:32].
 inline constexpr uint32_t PERCOUNTER_ORDER_BLOCK_IDX_SHIFT = 32;
@@ -221,6 +225,7 @@ struct alignas(128) PercounterControl {
     // This cache line occupies padding before the shared AICore counters.
     alignas(64) uint64_t calendar_sample_epoch;
     uint64_t calendar_sample_completed_epoch;
+    uint64_t row_residency_address{0};
 
     // Allocation precedes the corresponding block's completed publication.
     // Both counters are monotone; equality after all blocks ran permits exit.

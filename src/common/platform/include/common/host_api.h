@@ -22,6 +22,7 @@
 #include "common/launch_entry_args.h"
 #include "platform_comm/urma_run_lease.h"
 #include "host/scheduler_notifications.h"
+#include "utils/retained_scheduler_storage.h"
 
 /**
  * The arena bank selected for each pooled device region of one run.
@@ -153,9 +154,11 @@ struct HostApiOps {
     // The bind builds scheduler state at host_out for publication to device_out.
     // Both bases satisfy alignment and cover bytes. Onboard shares execution
     // scratch across ordered launches and retains profiling storage per run.
+    // If requested and supported, residency receives a zero-initialized device
+    // prefix owned by this physical scheduler generation.
     int (*acquire_scheduler_state_storage)(
         void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out,
-        SchedulerStorageKind kind
+        SchedulerStorageKind kind, SchedulerStorageResidency *residency
     );
     // Records which device-side scheduler a bind selected, so a caller can
     // observe the choice after the run. The runtime publishes the same value
@@ -320,7 +323,7 @@ struct HostApiOps {
     ) = nullptr;
     // A cold eager sample needs its own device generation through background readback.
     int (*acquire_calendar_sample_storage)(
-        void *, uint32_t, size_t, size_t, void **, void **, std::shared_ptr<void> *
+        void *, uint32_t, size_t, size_t, void **, void **, std::shared_ptr<void> *, SchedulerStorageResidency *
     ) = nullptr;
 };
 
@@ -466,23 +469,26 @@ public:
     }
     int acquire_scheduler_state_storage(
         size_t bytes, size_t alignment, void **device_out, void **host_out,
-        SchedulerStorageKind kind = SchedulerStorageKind::Execution
+        SchedulerStorageKind kind = SchedulerStorageKind::Execution, SchedulerStorageResidency *residency = nullptr
     ) const {
+        if (residency) residency->address = nullptr;
         if (ops_->acquire_scheduler_state_storage == nullptr) {
             if (device_out != nullptr) *device_out = nullptr;
             if (host_out != nullptr) *host_out = nullptr;
             return -1;
         }
         return ops_->acquire_scheduler_state_storage(
-            runner_ctx_, pipeline_slot_, bytes, alignment, device_out, host_out, kind
+            runner_ctx_, pipeline_slot_, bytes, alignment, device_out, host_out, kind, residency
         );
     }
     int acquire_calendar_sample_storage(
-        size_t bytes, size_t alignment, void **device, void **host, std::shared_ptr<void> &owner
+        size_t bytes, size_t alignment, void **device, void **host, std::shared_ptr<void> &owner,
+        SchedulerStorageResidency *residency
     ) const {
+        if (residency) residency->address = nullptr;
         if (ops_->acquire_calendar_sample_storage == nullptr) return -1;
         return ops_->acquire_calendar_sample_storage(
-            runner_ctx_, pipeline_slot_, bytes, alignment, device, host, &owner
+            runner_ctx_, pipeline_slot_, bytes, alignment, device, host, &owner, residency
         );
     }
     std::shared_ptr<void> get_orchestration_scratch() const {

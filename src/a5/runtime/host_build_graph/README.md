@@ -9,15 +9,28 @@ outer DAG into phases and inserts `SyncAll` control rows at Graph boundaries.
 
 | Storage | Contents and operations |
 | ------- | ----------------------- |
-| GM | Continuous rows per lane, dispatch bindings and dependency descriptors. AICPU fills the final rows and binds all Graph arguments before START. |
+| GM | Continuous rows per lane, dispatch bindings and dependency descriptors. AICPU validates the final row layout and binds all Graph arguments before START. |
 | SSBUF | Per-cluster rendezvous tokens for MIX roles and eligible blocks of the same consumer, and the block context read by each kernel. |
 | SoC SRAM | Run-wide START and EXIT, logical DONE counts, defer indicators, and Graph-run progress credits. |
 | SPR | Each core acknowledges quiescence through its own COND nonce. |
 
 Several invocations can share a Graph's read-only source rows. Each invocation
-owns its argument bindings and completion targets. AICPU threads materialize
-disjoint task ranges, write the final lane rows, and join before the leader
-publishes START. A lane checks each business row's dependencies and calls the
+owns its argument bindings and completion targets. When every Graph has at most
+32 children, one AICPU thread localizes, materializes, binds and publishes each
+shell. Calendars with a larger Graph distribute disjoint child intervals across
+threads after shell setup. All threads join before the leader enters the start gate.
+
+Each managed scheduler allocation has a device-owned residency record outside
+the Host upload ranges. After validation, AICPU reuses its assembled rows and
+diagnostics when the calendar location, dimensions, row recipe digest and
+physical worker replica map match. An ordinary run clears the record. A Graph
+miss publishes a new record after all threads finish preparation successfully.
+At profiling level 2 and above, each thread's `graph_bind_end_cycles` marks the
+transition from Graph binding to row preparation. `graph_replica_bytes_written`
+counts its argument replica writes. A `calendar_row_cache_hit` of 1 pairs with
+zero `calendar_bytes_written`.
+
+A lane checks each business row's dependencies and calls the
 bound kernel with its block index and block count.
 A lane's plain-call flag is derived from the rows assigned to that lane.
 A MIX block uses a local SSBUF rendezvous across its participating roles.

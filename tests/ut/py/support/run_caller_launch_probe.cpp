@@ -701,8 +701,25 @@ extern "C" aclError aclrtSetCurrentContext(aclrtContext context) {
     current_rts_context = context;
     return 0;
 }
+extern "C" aclError aclrtMemset(void *dst, size_t capacity, int32_t value, size_t bytes) {
+    if (bytes > capacity) return -1;
+    if (bytes == 0) return 0;
+    if (dst == nullptr) return -1;
+    if (old_device_address(dst)) {
+        ++stale_resource_calls;
+        return -983;
+    }
+    std::memset(dst, value, bytes);
+    return 0;
+}
 extern "C" aclError aclrtMemsetAsync(void *dst, size_t capacity, int32_t value, size_t bytes, aclrtStream) {
     if (bytes > capacity) return -1;
+    if (bytes == 0) return 0;
+    if (dst == nullptr) return -1;
+    if (old_device_address(dst)) {
+        ++stale_resource_calls;
+        return -983;
+    }
     std::memset(dst, value, bytes);
     return 0;
 }

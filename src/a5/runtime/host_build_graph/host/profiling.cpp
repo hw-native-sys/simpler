@@ -483,8 +483,8 @@ bool export_timing(const ProfileOwner &owner) {
     };
     for (size_t thread = 0; thread < aicpu.size(); ++thread) {
         const auto &timing = aicpu[thread];
-        if (timing.ready_publish_start_cycles == 0 && timing.observe_start_cycles == 0 &&
-            timing.shutdown_start_cycles == 0)
+        if (timing.graph_prepare_start_cycles == 0 && timing.ready_publish_start_cycles == 0 &&
+            timing.observe_start_cycles == 0 && timing.shutdown_start_cycles == 0)
             continue;
         begin_lifecycle(thread);
         lifecycle << ",\"ready_publish_start_cycles\":" << timing.ready_publish_start_cycles
@@ -496,7 +496,10 @@ bool export_timing(const ProfileOwner &owner) {
                   << ",\"shutdown_end_cycles\":" << timing.shutdown_end_cycles;
         if (timing.graph_prepare_start_cycles != 0)
             lifecycle << ",\"graph_prepare_start_cycles\":" << timing.graph_prepare_start_cycles
+                      << ",\"graph_bind_end_cycles\":" << timing.graph_bind_end_cycles
                       << ",\"graph_prepare_end_cycles\":" << timing.graph_prepare_end_cycles
+                      << ",\"graph_replica_bytes_written\":" << timing.graph_replica_bytes_written
+                      << ",\"calendar_row_cache_hit\":" << timing.calendar_row_cache_hit
                       << ",\"graph_tasks_prepared\":" << timing.graph_tasks_prepared
                       << ",\"calendar_bytes_written\":" << timing.calendar_bytes_written;
         lifecycle << '}';

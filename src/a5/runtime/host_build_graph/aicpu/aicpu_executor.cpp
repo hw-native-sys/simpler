@@ -168,9 +168,20 @@ static int32_t read_runtime_status(Runtime *runtime) {
 void AicpuExecutor::prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nthreads) {
     using namespace simpler::percounter;
     auto *control = percounter_control(runtime);
+    if (auto *timing = percounter_aicpu_timing(control, tidx))
+        prepare_calendar<true>(runtime, tidx, nthreads, control, timing);
+    else prepare_calendar<false>(runtime, tidx, nthreads, control, nullptr);
+}
+
+template <bool Measure>
+void AicpuExecutor::prepare_calendar(
+    Runtime *runtime, int32_t tidx, int32_t nthreads, simpler::percounter::PercounterControl *control,
+    simpler::percounter::PercounterAicpuTiming *timing
+) {
+    using namespace simpler::percounter;
     auto &progress = *percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
-    auto *timing = percounter_aicpu_timing(control, tidx);
-    if (timing != nullptr) timing->graph_prepare_start_cycles = get_sys_cnt_aicpu();
+    (void)timing;
+    if constexpr (Measure) timing->graph_prepare_start_cycles = get_sys_cnt_aicpu();
     const auto join = [&](std::atomic<int32_t> &arrived) {
         if (calendar_prepare_failed(progress)) init_failed_.store(true, std::memory_order_release);
         wmb();
@@ -184,12 +195,20 @@ void AicpuExecutor::prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nth
         );
     };
 
-    localize_calendar_graphs(runtime, control, progress, tidx, init_failed_);
-    join(graph_setup_arrived_);
-    const uint64_t prepared = bind_calendar_graphs(runtime, control, progress, init_failed_);
-    const uint64_t written = assemble_calendar_lanes(control, progress, tidx, nthreads, init_failed_);
-    if (timing != nullptr) {
-        timing->graph_tasks_prepared = prepared;
+    prepare_calendar_invocations<Measure>(
+        runtime, control, progress, tidx, init_failed_, !has_large_graph_invocations_, timing
+    );
+    if (has_large_graph_invocations_) {
+        join(graph_setup_arrived_);
+        bind_calendar_graph_chunks<Measure>(runtime, control, progress, init_failed_, timing);
+    }
+    if constexpr (Measure) timing->graph_bind_end_cycles = get_sys_cnt_aicpu();
+    const auto written = reuse_calendar_rows_ ?
+                             uint64_t{0} :
+                             prepare_calendar_lanes<true, Measure>(control, progress, tidx, nthreads, init_failed_);
+    (void)written;
+    if constexpr (Measure) {
+        timing->calendar_row_cache_hit = reuse_calendar_rows_;
         timing->calendar_bytes_written = written;
         timing->graph_prepare_end_cycles = get_sys_cnt_aicpu();
         cache_flush_range(timing, sizeof(*timing));
@@ -197,10 +216,16 @@ void AicpuExecutor::prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nth
     join(graph_binding_arrived_);
     if (tidx != 0) return;
     if (!init_failed_.load(std::memory_order_acquire)) {
-        publish_calendar_graphs(control);
+        if (has_large_graph_invocations_) publish_calendar_graphs<Measure>(control);
+        if (!reuse_calendar_rows_)
+            publish_calendar_row_residency(
+                control, *percounter_region<CalendarRangeHeader>(control, control->calendar_offset)
+            );
         wmb();
         return;
     }
+    if (reuse_calendar_rows_)
+        invalidate_calendar_row_residency(*reinterpret_cast<CalendarRowResidency *>(control->row_residency_address));
     const auto error = __atomic_load_n(&progress.error, __ATOMIC_ACQUIRE);
     if (error == 0 || runtime->get_gm_sm_ptr() == nullptr) return;
     const uint64_t failed = __atomic_load_n(&progress.error_invocation, __ATOMIC_ACQUIRE);

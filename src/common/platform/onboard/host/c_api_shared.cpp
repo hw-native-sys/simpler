@@ -384,12 +384,12 @@ static int acquire_split_staging(
 
 static int acquire_scheduler_state_storage(
     void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out,
-    SchedulerStorageKind kind
+    SchedulerStorageKind kind, SchedulerStorageResidency *residency
 ) {
     if (runner_ctx == nullptr) return -1;
     try {
         return static_cast<DeviceRunnerBase *>(runner_ctx)
-            ->acquire_scheduler_state_storage(pipeline_slot, bytes, alignment, device_out, host_out, kind);
+            ->acquire_scheduler_state_storage(pipeline_slot, bytes, alignment, device_out, host_out, kind, residency);
     } catch (...) {
         return -1;
     }
@@ -397,13 +397,13 @@ static int acquire_scheduler_state_storage(
 
 static int acquire_calendar_sample_storage(
     void *runner_ctx, uint32_t slot, size_t bytes, size_t alignment, void **device, void **host,
-    std::shared_ptr<void> *owner
+    std::shared_ptr<void> *owner, SchedulerStorageResidency *residency
 ) {
     if (runner_ctx == nullptr) return -1;
     try {
         return static_cast<DeviceRunnerBase *>(runner_ctx)
             ->acquire_scheduler_state_storage(
-                slot, bytes, alignment, device, host, SchedulerStorageKind::Execution, owner
+                slot, bytes, alignment, device, host, SchedulerStorageKind::Execution, residency, owner
             );
     } catch (...) {
         return -1;

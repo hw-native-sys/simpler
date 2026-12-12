@@ -21,6 +21,11 @@
 
 class Runtime;
 
+namespace simpler::percounter {
+struct PercounterControl;
+struct PercounterAicpuTiming;
+}  // namespace simpler::percounter
+
 struct AicpuExecutor {
     // ===== Thread management state =====
     std::atomic<int32_t> thread_idx_{0};
@@ -42,6 +47,8 @@ struct AicpuExecutor {
     std::atomic<int32_t> graph_setup_arrived_{0};
     std::atomic<int32_t> graph_binding_arrived_{0};
     bool prepare_graphs_{false};
+    bool has_large_graph_invocations_{false};
+    bool reuse_calendar_rows_{false};
 
     int32_t aicpu_thread_num_{0};
 
@@ -95,6 +102,11 @@ struct AicpuExecutor {
     // and register release. Leader only.
     int32_t post_handshake_init(Runtime *runtime);
     void prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nthreads);
+    template <bool Measure>
+    void prepare_calendar(
+        Runtime *runtime, int32_t tidx, int32_t nthreads, simpler::percounter::PercounterControl *control,
+        simpler::percounter::PercounterAicpuTiming *timing
+    );
     // Publish READY to the workers that this thread discovered.
     void publish_partition(Runtime *runtime, int32_t tidx, int32_t nthreads);
     // Whether this runtime accepts the published bootstrap. A rejection still

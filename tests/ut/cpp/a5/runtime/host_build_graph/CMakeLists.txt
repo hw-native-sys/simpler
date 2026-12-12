@@ -63,6 +63,23 @@ else()
     set(_gc_link_option -Wl,--gc-sections)
 endif()
 
+a5_hbg_case(test_hbg_calendar_prepare.cpp TIMEOUT 30
+    INCLUDES ${A5_HBG_DIR} ${A5_HBG_DIR}/aicpu
+    SOURCES
+        ${A5_HBG_CALENDAR_SOURCES}
+        ${A5_HBG_DIR}/aicpu/aicpu_executor.cpp
+        ${A5_HBG_DIR}/aicpu/steps.cpp
+        ${A5_HBG_DIR}/aicpu/args_dump_service.cpp
+        ${SIMPLER_SRC}/a5/platform/onboard/aicpu/inner_platform_regs.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/aicpu_device_config.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/chip_swimlane_collector_aicpu.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/platform_entry_args.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/platform_aicpu_affinity.cpp
+        ${HBG_COMMON_SHARED_DIR}/runtime.cpp
+        ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections
+    LINK_OPTIONS ${_gc_link_option})
+
 # The register-layer tests exercise the ACK and release sequence. This case
 # exercises selection and retirement of its owners.
 a5_hbg_case(test_hbg_retirement_wiring.cpp

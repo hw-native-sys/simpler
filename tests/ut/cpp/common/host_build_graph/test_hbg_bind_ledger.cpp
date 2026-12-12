@@ -660,7 +660,7 @@ int fake_publish_graph_section(
 }
 int fake_acquire_scheduler_state_storage(
     void *runner_ctx, uint32_t slot, size_t bytes, size_t alignment, void **device_out, void **host_out,
-    SchedulerStorageKind kind
+    SchedulerStorageKind kind, SchedulerStorageResidency * = nullptr
 ) {
     *device_out = nullptr;
     *host_out = nullptr;
@@ -2154,7 +2154,7 @@ TEST_F(HbgCalendarStorageTest, StaticOrdinaryCalendarSkipsSampleStorageAndFeedba
         return std::shared_ptr<void>{};
     };
     ops.acquire_calendar_sample_storage = [](void *ctx, uint32_t, size_t, size_t, void **, void **,
-                                             std::shared_ptr<void> *) {
+                                             std::shared_ptr<void> *, SchedulerStorageResidency *) {
         ++*static_cast<int *>(ctx);
         return -1;
     };
@@ -2180,6 +2180,7 @@ TEST_F(HbgCalendarStorageTest, OneImageBudgetServesTwoColdCallsAndRetriesWhenCap
         std::shared_ptr<void> cache;
         bool allow_second_image{false};
         int sample_requests{0};
+        simpler::percounter::CalendarRowResidency records[2]{};
         bool can_use(uint32_t slot) const {
             return allow_second_image || g_fake->scheduler_slots[slot].device ||
                    !g_fake->scheduler_slots[1 - slot].device;
@@ -2195,16 +2196,21 @@ TEST_F(HbgCalendarStorageTest, OneImageBudgetServesTwoColdCallsAndRetriesWhenCap
     };
     // Slot zero models the ordinary device allocation, slot one the optional sample.
     ops.acquire_scheduler_state_storage = [](void *ctx, uint32_t slot, size_t bytes, size_t alignment, void **dev,
-                                             void **host, SchedulerStorageKind kind) {
-        if (!static_cast<Probe *>(ctx)->can_use(slot)) return -1;
+                                             void **host, SchedulerStorageKind kind,
+                                             SchedulerStorageResidency *residency) {
+        auto &p = *static_cast<Probe *>(ctx);
+        if (!p.can_use(slot)) return -1;
+        if (residency) residency->address = &p.records[slot];
         return fake_acquire_scheduler_state_storage(ctx, slot, bytes, alignment, dev, host, kind);
     };
     ops.acquire_calendar_sample_storage = [](void *ctx, uint32_t, size_t bytes, size_t alignment, void **dev,
-                                             void **host, std::shared_ptr<void> *owner) {
+                                             void **host, std::shared_ptr<void> *owner,
+                                             SchedulerStorageResidency *residency) {
         auto &p = *static_cast<Probe *>(ctx);
         ++p.sample_requests;
         if (!p.can_use(1)) return -1;
         *owner = p.cache;
+        residency->address = &p.records[1];
         return fake_acquire_scheduler_state_storage(
             ctx, 1, bytes, alignment, dev, host, SchedulerStorageKind::Execution
         );
@@ -2223,6 +2229,7 @@ TEST_F(HbgCalendarStorageTest, OneImageBudgetServesTwoColdCallsAndRetriesWhenCap
         EXPECT_EQ(slot(0).grows, 1);
         EXPECT_EQ(slot(1).grows, 0);
         EXPECT_EQ(calendar_control(runtime)->calendar_sample_epoch, 0u);
+        EXPECT_EQ(calendar_control(runtime)->row_residency_address, reinterpret_cast<uint64_t>(&probe.records[0]));
         EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
         ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
@@ -2234,6 +2241,7 @@ TEST_F(HbgCalendarStorageTest, OneImageBudgetServesTwoColdCallsAndRetriesWhenCap
     EXPECT_EQ(slot(0).grows, 1);
     EXPECT_EQ(slot(1).grows, 1);
     EXPECT_EQ(calendar_control(runtime)->calendar_sample_epoch, 11u);
+    EXPECT_EQ(calendar_control(runtime)->row_residency_address, reinterpret_cast<uint64_t>(&probe.records[1]));
     EXPECT_TRUE(runtime.pending_publication().on_execution_complete);
 }
 #endif
@@ -2263,6 +2271,7 @@ TEST_F(HbgCalendarStorageTest, PhaseStorageUsesThisInvocationRatherThanTheRunner
     ASSERT_NE(control, nullptr);
     EXPECT_EQ(control->profiling_address, reinterpret_cast<uint64_t>(fake_.scheduler_profiles[0].device_published));
     EXPECT_EQ(control->profiling_bytes, fake_.scheduler_profiles[0].capacity);
+    EXPECT_EQ(control->row_residency_address, 0u);
 #endif
     ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
     EXPECT_EQ(api_.chip_swimlane_level(), 0U) << "the runner still describes the predecessor";

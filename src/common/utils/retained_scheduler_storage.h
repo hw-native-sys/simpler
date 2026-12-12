@@ -13,24 +13,31 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <new>
 #include <utility>
+
+// A device-only prefix stores the proof for rows in [rows_begin, rows_end).
+// Offsets are relative to the scheduler base. Equal offsets mean an ordinary
+// image with no assembled rows. The host uploads only outside the interval.
+struct SchedulerStorageResidency {
+    size_t record_bytes;
+    size_t rows_begin;
+    size_t rows_end;
+    void *address{nullptr};
+};
 
 /**
  * One pipeline slot's retained pair of blocks for device-side scheduler state:
  * the device block the scheduler reads and the host block a bind builds that
  * state in before the single H2D that ships it.
  *
- * Grow-only and per slot. A request that fits the retained capacity is answered
- * with no allocation.
+ * A request can reuse the retained allocation when its capacity, alignment
+ * and protected row interval cover the new image.
  *
- * Neither block is cleared here or on handover. The caller writes every byte of
- * the length it asks for before shipping it, so a retained block carries
- * nothing between runs. The host side is a raw `new[]` of a trivially-typed
- * array rather than a container for the same reason: a container's growth would
- * zero a capacity the caller overwrites and copy bytes that mean nothing
- * between runs.
+ * The host prepares the uploaded regions. An optional, aligned device prefix
+ * is zeroed on fresh allocation. The device alone updates it thereafter.
  *
  * Both sides hold two addresses that are equal only when the allocator returns
  * an already-aligned block: the raw allocation, which is what a free takes, and
@@ -76,6 +83,8 @@ public:
         GrowthRefused = 4,
     };
 
+    using ClearPrefix = std::function<int(void *, size_t)>;
+
     RetainedSchedulerStorage() = default;
     RetainedSchedulerStorage(const RetainedSchedulerStorage &) = delete;
     RetainedSchedulerStorage &operator=(const RetainedSchedulerStorage &) = delete;
@@ -87,8 +96,9 @@ public:
     template <class DeviceAlloc, class DeviceFree>
     Status acquire(
         size_t bytes, size_t alignment, DeviceAlloc device_alloc, DeviceFree device_free, void **device_out,
-        void **host_out
+        void **host_out, SchedulerStorageResidency *residency = nullptr, const ClearPrefix &clear = {}
     ) {
+        if (residency != nullptr) residency->address = nullptr;
         if (device_out != nullptr) *device_out = nullptr;
         if (host_out != nullptr) *host_out = nullptr;
         if (device_out == nullptr || host_out == nullptr || bytes == 0 || alignment == 0 ||
@@ -105,39 +115,62 @@ public:
             host_capacity_ = bytes;
         }
 
-        const auto status = acquire_device(bytes, alignment, device_alloc, device_free, device_out);
+        const auto status = acquire_device(bytes, alignment, device_alloc, device_free, device_out, residency, clear);
         if (status == Status::Ok) *host_out = host_addr_;
         return status;
     }
 
-    bool covers_device(size_t bytes, size_t alignment) const {
-        return bytes != 0 && alignment != 0 && (alignment & (alignment - 1)) == 0 &&
-               fits(device_addr_, device_capacity_, bytes, alignment);
+    bool covers_device(size_t bytes, size_t alignment, const SchedulerStorageResidency *residency = nullptr) const {
+        if (!bytes || !alignment || (alignment & (alignment - 1)) ||
+            !fits(device_addr_, device_capacity_, bytes, alignment))
+            return false;
+        if (!residency) return record_bytes_ == 0;
+        if (record_bytes_ != residency->record_bytes) return false;
+        if (residency->rows_begin == residency->rows_end) return rows_begin_ == rows_end_ || bytes <= rows_begin_;
+        // A prepared upload may execute even if its subsequent AICPU launch
+        // fails. Every upload sharing this generation must spare its row span.
+        return rows_begin_ == residency->rows_begin && rows_end_ == residency->rows_end;
     }
 
     // Onboard binds build their initialization data in slot-local host memory.
     template <class DeviceAlloc, class DeviceFree>
     Status acquire_device(
-        size_t bytes, size_t alignment, DeviceAlloc device_alloc, DeviceFree device_free, void **device_out
+        size_t bytes, size_t alignment, DeviceAlloc device_alloc, DeviceFree device_free, void **device_out,
+        SchedulerStorageResidency *residency = nullptr, const ClearPrefix &clear = {}
     ) {
+        if (residency) residency->address = nullptr;
         if (device_out == nullptr) return Status::InvalidRequest;
         *device_out = nullptr;
         if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0 || bytes > SIZE_MAX - (alignment - 1))
             return Status::InvalidRequest;
-        if (!covers_device(bytes, alignment)) {
+        const size_t padded_bytes = bytes + alignment - 1;
+        const size_t prefix = residency ? residency->record_bytes : 0;
+        if (residency && (!clear || !prefix || prefix % alignment != 0 || prefix > SIZE_MAX - padded_bytes ||
+                          residency->rows_begin > residency->rows_end || residency->rows_end > bytes))
+            return Status::InvalidRequest;
+        if (!covers_device(bytes, alignment, residency)) {
             if (failed_release_ != nullptr) return Status::GrowthRefused;
-            void *allocation = device_alloc(bytes + alignment - 1);
+            void *allocation = device_alloc(padded_bytes + prefix);
             if (allocation == nullptr) return Status::DeviceUnavailable;
+            auto *base = static_cast<std::byte *>(align_up(allocation, alignment));
+            if (prefix && clear(base, prefix) != 0) {
+                if (device_free(allocation) != 0) failed_release_ = allocation;
+                return Status::DeviceUnavailable;
+            }
             void *previous = device_allocation_;
             device_allocation_ = allocation;
-            device_addr_ = align_up(allocation, alignment);
+            device_addr_ = base + prefix;
             device_capacity_ = bytes;
+            record_bytes_ = prefix;
+            rows_begin_ = residency ? residency->rows_begin : 0;
+            rows_end_ = residency ? residency->rows_end : 0;
             if (previous != nullptr && device_free(previous) != 0) {
                 failed_release_ = previous;
             }
         }
 
         *device_out = device_addr_;
+        if (residency) residency->address = static_cast<std::byte *>(device_addr_) - prefix;
         return Status::Ok;
     }
 
@@ -190,6 +223,7 @@ public:
     void *device_addr() const { return device_addr_; }
     void *host_addr() const { return host_addr_; }
     size_t device_capacity() const { return device_capacity_; }
+    size_t device_bytes() const { return device_addr_ ? device_capacity_ + record_bytes_ : 0; }
     size_t host_capacity() const { return host_capacity_; }
     /**
      * The raw allocation whose release failed, or null. Refuses growth while
@@ -220,6 +254,9 @@ private:
     void *device_allocation_{nullptr};
     void *device_addr_{nullptr};
     size_t device_capacity_{0};
+    size_t record_bytes_{0};
+    size_t rows_begin_{0};
+    size_t rows_end_{0};
     void *failed_release_{nullptr};
     std::unique_ptr<std::byte[]> host_storage_;
     void *host_addr_{nullptr};
