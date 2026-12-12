@@ -23,7 +23,11 @@ from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.program import bu
 
 from .application import cases, example
 
-pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(4)]
+pytestmark = [
+    pytest.mark.platforms(["wsesim"]),
+    pytest.mark.runtime("host_build_graph"),
+    pytest.mark.device_count(4, aligned=True),
+]
 
 
 def compare(actual, expected, *, exact=False, atol=0, rtol=0, max_nrms=None):

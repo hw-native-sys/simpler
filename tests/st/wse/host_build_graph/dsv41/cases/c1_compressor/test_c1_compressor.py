@@ -16,11 +16,14 @@ import pytest
 from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
-from simpler_setup.environment import PROJECT_ROOT
 from tests.st.wse.host_build_graph.dsv41.cases.c1_compressor import application
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program
 
-pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(4)]
+pytestmark = [
+    pytest.mark.platforms(["wsesim"]),
+    pytest.mark.runtime("host_build_graph"),
+    pytest.mark.device_count(4, aligned=True),
+]
 
 
 def _collect(worker, deployment):
@@ -55,8 +58,7 @@ def _compare(actual, expected, *, atol=None, rtol=None, max_nrms=None):
 
 @pytest.mark.parametrize("case", application.cases)
 def test_c1_compressor(case, tmp_path, compressor_profile, request, st_platform, st_device_ids):
-    pto_root = PROJECT_ROOT.parents[1] / "deps/pto-isa" / (PROJECT_ROOT / "pto_isa.pin").read_text().strip()
-    callable_ = program.build(platform=st_platform, build_dir=tmp_path / "build", pto_isa_root=str(pto_root))
+    callable_ = program.build(platform=st_platform, build_dir=tmp_path / "build")
     config = CallConfig()
     level = request.config.getoption("--enable-chip-swimlane")
     if level is not None:
