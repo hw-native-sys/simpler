@@ -197,6 +197,93 @@ def test_child_map_does_not_require_outer_map(l3, platform, outer_none):
     ]
 
 
+@pytest.mark.parametrize("successor_needs_recovery", [False, True])
+def test_failed_run_releases_only_proven_successor_buffers(l3, monkeypatch, successor_needs_recovery):
+    from simpler import worker as worker_module  # noqa: PLC0415
+
+    from tests.ut.py.test_worker.test_host_worker import _FakeChipRun, _TwoFrameLoopHarness  # noqa: PLC0415
+
+    exclusive = l3.worker.create_buffer(128)
+    successor_args = _args(l3.native)
+    successor_args.add_tensor(exclusive.tensor((4,), DataType.INT32), transfer=TensorTransfer.MAP)
+    harness = _TwoFrameLoopHarness(owner_instance_id=l3.table.identity.owner_instance_id)
+    harness.registry[7] = SimpleNamespace(sig_count=2, sig=lambda _index: worker_module.ArgDirection.IN)
+    monkeypatch.setattr(worker_module, "ImportRegistry", lambda _context: l3.imports[0])
+    monkeypatch.setattr(
+        _FakeChipRun,
+        "_owner_recovery_required",
+        property(lambda run: run.submission.slot_id == 0 or successor_needs_recovery or not run.terminal),
+    )
+    uses_at_failure = []
+    store = worker_module._mailbox_store_i32
+
+    def record_failure(addr, value):
+        if addr == harness.state_addr(1) and value == worker_module._TASK_FAILED:
+            uses_at_failure.append(set(l3.children[0]._uses.values()))
+        store(addr, value)
+
+    monkeypatch.setattr(worker_module, "_mailbox_store_i32", record_failure)
+    # Bridge the native orchestrator boundary to the real child mailbox loop.
+    frames = iter(enumerate((worker_module._TASK_READY, worker_module._PREPARE_READY)))
+    payloads = []
+    monkeypatch.setattr(worker_module, "read_args_from_blob", lambda *_args: payloads.pop(0))
+
+    def publish(_digest, _kind, _namespace, args, _config, rank, *_rest):
+        assert rank == 0
+        index, state = next(frames)
+        payloads.append(args)
+        harness.publish(index, index + 1, state=state)
+        if index == 0:
+            assert harness.cw.launched[0].wait(5)
+        else:
+            harness.wait_state(1, worker_module._FRAME_STAGED)
+
+    def wait_for_failure(run_id):
+        assert run_id == 5  # Parent run ID encoded by the two-frame harness.
+        harness.wait_state(0, worker_module._TASK_FAILED)
+        harness.wait_state(1, worker_module._TASK_FAILED)
+        start = harness._entry_offset(0) + worker_module._OFF_ENTRY_ERROR_TEXT
+        message = bytes(harness.buf[start : start + worker_module.MAILBOX_ERROR_MSG_SIZE]).split(b"\0", 1)[0]
+        raise RuntimeError(message.decode())
+
+    def submit_pair(orch, _outer, config):
+        orch.submit_next_level(l3.handle, _args(l3.native), config, worker=0)
+        orch.submit_next_level(l3.handle, successor_args, config, worker=0)
+
+    l3.native_orch._begin_run.side_effect = lambda: 5
+    l3.native_orch.submit_next_level.side_effect = publish
+    l3.native_orch._wait_run.side_effect = wait_for_failure
+    l3.native_orch._run_cancel_cleanup_failed.return_value = False
+    l3.native_orch._release_run.side_effect = None  # Only the child loop retires child uses.
+    try:
+        harness.start()
+        pending = l3.worker.submit(submit_pair, TaskArgs())
+        harness.cw.poll_errors[(0, 11)] = RuntimeError("predecessor failed")
+        with pytest.raises(RuntimeError, match="predecessor failed"):
+            pending.wait()
+        assert not harness.cw.launched[1].is_set()
+        expected_uses = {frozenset({l3.table.identity})}
+        if successor_needs_recovery:
+            expected_uses.add(frozenset({l3.table.identity, exclusive.identity}))
+        assert uses_at_failure == [expected_uses]
+        if successor_needs_recovery:
+            with pytest.raises(RuntimeError, match="failed on children") as error:
+                l3.worker.release_buffer(exclusive)
+            assert "in-flight or unproven uses" in str(error.value.__cause__)
+        else:
+            l3.worker.release_buffer(exclusive)
+            assert exclusive.closed and exclusive.unlinked
+        with pytest.raises(RuntimeError, match="failed on children") as error:
+            l3.worker.release_buffer(l3.table)
+        assert "in-flight or unproven uses" in str(error.value.__cause__)
+    finally:
+        l3.chips[0]._quiesce_host_uses.return_value = True
+        try:
+            l3.worker.close()
+        finally:
+            harness.close()
+
+
 def test_cached_maps_allow_callback_subviews_and_group_dispatch(l3):
     def callback(orch, args, config):
         view = l3.table.tensor((2,), DataType.INT32, byte_offset=24)

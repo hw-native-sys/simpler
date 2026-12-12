@@ -491,6 +491,8 @@ def test_failed_import_retains_cleanup_record_without_native_unmap(group, monkey
         ("refused", None),
         ("bind-refused", None),
         ("bind-unknown", None),
+        ("allocation-refused", None),
+        ("unknown-oom", None),
         ("unknown", None),
         ("materialization-failed", None),
         ("activation-safe", "immediate"),
@@ -514,6 +516,9 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
     args = args_for(group.native)
     group.parent.acquire(1, args, 0)
     key = (3, 1, 0, 1, 1, 0, 0, 1)
+    peer_key = (3, 1, 1, 1, 2, 0, 0, 1)
+    if outcome == "allocation-refused":
+        child.acquire(peer_key, args)
     staged = SimpleNamespace(
         identity=key,
         pending_args=args,
@@ -533,6 +538,10 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
         assert chip_args.tensor(0).data == 0x400010
         if outcome == "refused":
             raise worker_module.RunPreparationRefused("refused safely")
+        if outcome == "allocation-refused":
+            raise worker_module._UnadmittedAllocationError("run admission allocation failed")
+        if outcome == "unknown-oom":
+            raise MemoryError("allocation failed after admission")
         if outcome == "unknown":
             raise RuntimeError("native admission unknown")
         if outcome in ("bind-refused", "bind-unknown"):
@@ -569,13 +578,23 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
             namespace["submit_run"](staged)
             if activation == "delayed":
                 namespace["activate_run"](staged)
-    assert (key in child._uses) == (outcome in ("accepted", "unknown", "bind-unknown", "activation-unproven"))
+    assert (key in child._uses) == (
+        outcome in ("accepted", "unknown", "bind-unknown", "unknown-oom", "activation-unproven")
+    )
     assert child.holds_resources
     if outcome == "materialization-failed":
         native.assert_not_called()
     else:
         native.assert_called_once()
-    if outcome == "unknown":
+    if outcome == "allocation-refused":
+        group.parent.release(1)
+        with pytest.raises(RuntimeError, match="failed on children") as error:
+            group.table.close()
+        assert "in-flight or unproven uses" in str(error.value.__cause__)
+        child.release(peer_key)
+        group.table.close()
+        assert group.table.closed
+    if outcome in ("unknown", "unknown-oom"):
         # The caller has no ChipRun to observe, but terminal cleanup reaches
         # the native owner and preserves backing until it proves last use.
         group.chips[0]._quiesce_host_uses = Mock(return_value=True)

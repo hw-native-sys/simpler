@@ -110,6 +110,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _region_vmm_granularity,
     _set_host_span_level_prefix,
     _snapshot_local_task_args,
+    _UnadmittedAllocationError,
     _worker_host_mapped_region_ack_cleanup_error,
     _worker_host_mapped_region_import_onboard,
     _worker_host_mapped_region_import_sim,
@@ -4376,7 +4377,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 )
                 staged.pending_args = None  # type: ignore[attr-defined]
                 staged.chip_run.bind_peer_cancel(staged.entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED)
-            except RunPreparationRefused:
+            except (RunPreparationRefused, _UnadmittedAllocationError):
                 if import_registry.host_mappings is not None:
                     import_registry.host_mappings.release(staged.identity)
                 raise
@@ -4830,9 +4831,16 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 try:
                     if not staged.ccu_started:
                         discard_unlaunched_ccu(staged)
-                    if staged.chip_run.launched and staged.chip_run.done():
-                        publish_completed_run(staged)
-                        continue
+                    if staged.chip_run.launched:
+                        if staged.chip_run.done():
+                            publish_completed_run(staged)
+                            continue
+                    elif (
+                        import_registry.host_mappings is not None
+                        and not staged.ccu_started
+                        and not staged.chip_run._owner_recovery_required
+                    ):
+                        import_registry.host_mappings.release(staged.identity)
                 except Exception as e:  # noqa: BLE001
                     fail_run(staged, _format_exc(f"chip_process dev={device_id}: chip run completion", e))
                     continue

@@ -104,6 +104,7 @@ hierarchical_case(test_pipeline_contract_loader.cpp
 
 hierarchical_case(test_mailbox_registration.cpp TIMEOUT 30)
 simpler_ut_glob_cases(hierarchical_case)
+target_sources(test_chip_run_lane_joined_launch PRIVATE ${CMAKE_SOURCE_DIR}/support/chip_run_allocation_fault.cpp)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(test_mailbox_registration PRIVATE "LINKER:--wrap=waitpid")
