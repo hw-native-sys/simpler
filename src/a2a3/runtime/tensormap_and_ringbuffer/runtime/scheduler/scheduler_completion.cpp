@@ -536,6 +536,294 @@ void SchedulerContext::check_running_cores_for_completion(
 // sync_start drain protocol
 // =============================================================================
 
+CoreTracker::BitStates
+SchedulerContext::compute_local_ready_slots(int32_t owner, ResourceShape shape, LaneMask lanes) const {
+    const CoreTracker &tracker = core_trackers_[owner];
+    if (shape == ResourceShape::MIX) {
+        return tracker.get_mix_running_cluster_offset_states(lanes);
+    }
+    return tracker.get_idle_core_offset_states(shape);
+}
+
+bool SchedulerContext::has_local_gated_work(int32_t owner) const {
+    const CoreTracker &tracker = core_trackers_[owner];
+    CoreTracker::BitStates busy = tracker.get_all_running_cores();
+    while (busy.has_value()) {
+        int32_t offset = busy.pop_first();
+        const CoreExecState &core = core_exec_states_[tracker.get_core_id_by_offset(offset)];
+        if (core.running_slot_state != nullptr && core.running_slot_state->payload != nullptr &&
+            core.running_slot_state->payload->early_dispatch_state.load(std::memory_order_acquire) ==
+                EARLY_DISPATCH_STAGING) {
+            return true;
+        }
+        if (core.pending_slot_state != nullptr && core.pending_slot_state->payload != nullptr &&
+            core.pending_slot_state->payload->early_dispatch_state.load(std::memory_order_acquire) ==
+                EARLY_DISPATCH_STAGING) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SchedulerContext::enter_ready_drain(int32_t owner, ChipTaskSlotState *slot_state, int32_t block_num) {
+    if (slot_state == nullptr || slot_state->payload == nullptr || !slot_state->task_attrs.requires_sync_start() ||
+        block_num <= 0 || slot_state->next_block_idx.load(std::memory_order_acquire) != 0 ||
+        slot_state->payload->early_dispatch_state.load(std::memory_order_acquire) == EARLY_DISPATCH_STAGING ||
+        SchedulerState::owns_early_sync_drain(*slot_state->payload) || active_sched_threads_ <= 0 ||
+        active_sched_threads_ > MAX_AICPU_THREADS) {
+        return enter_drain_mode(slot_state, block_num);
+    }
+
+    int32_t expected = 0;
+    if (!drain_state_.sync_start_pending.compare_exchange_strong(
+            expected, -1, std::memory_order_acquire, std::memory_order_relaxed
+        )) {
+        return false;
+    }
+
+    uint64_t next_attempt = sync_start_drain_next_attempt(drain_state_.drain_attempt.load(std::memory_order_relaxed));
+    drain_state_.drain_attempt.store(next_attempt, std::memory_order_release);
+    drain_state_.pending_task.store(slot_state, std::memory_order_release);
+    drain_state_.drain_stage_go.store(0, std::memory_order_relaxed);
+    drain_state_.drain_stage_done_mask.store(0, std::memory_order_relaxed);
+    drain_state_.drain_running_staged.store(0, std::memory_order_relaxed);
+
+    if (has_local_gated_work(owner)) {
+        drain_state_.sync_start_pending.store(block_num, std::memory_order_release);
+        return true;
+    }
+
+    ResourceShape shape = slot_state->active_mask.to_shape();
+    LaneMask lanes = slot_state->active_mask;
+    ready_wave_.gen = next_attempt;
+    ready_wave_.block_num = block_num;
+    ready_wave_.shape = shape;
+    ready_wave_.lanes = lanes;
+    for (int32_t o = 0; o < MAX_AICPU_THREADS; o++) {
+        ready_wave_.slice_first[o] = 0;
+        ready_wave_.slice_count[o] = 0;
+    }
+
+    CoreTracker::BitStates local_slots = compute_local_ready_slots(owner, shape, lanes);
+    int32_t my_avail = local_slots.count();
+    ReadyWaveLocal &local = ready_wave_local_[owner];
+    local.gen = next_attempt;
+    local.gated_checked_gen = next_attempt;
+    local.offered = my_avail;
+    local.frozen_slots = local_slots;
+
+    if (my_avail >= block_num) {
+        int32_t start = 0;
+        int32_t got = slot_state->claim_block_range(block_num, block_num, start);
+        always_assert(start == 0 && got == block_num);
+        ready_wave_.slice_first[owner] = 0;
+        ready_wave_.slice_count[owner] = block_num;
+        ready_wave_.remaining.store(1, std::memory_order_relaxed);
+        ready_wave_.offer.store(
+            READY_WAVE_OFFER_COMMITTED | (static_cast<uint64_t>(my_avail) << (owner * READY_WAVE_OFFER_BITS)),
+            std::memory_order_relaxed
+        );
+        ready_wave_.state.store(ReadyWaveState::Publishing, std::memory_order_release);
+    } else {
+        ready_wave_.remaining.store(0, std::memory_order_relaxed);
+        ready_wave_.offer.store(
+            static_cast<uint64_t>(my_avail) << (owner * READY_WAVE_OFFER_BITS), std::memory_order_relaxed
+        );
+        ready_wave_.state.store(ReadyWaveState::Collecting, std::memory_order_release);
+    }
+
+    drain_state_.sync_start_pending.store(READY_SS_GATE, std::memory_order_release);
+    return true;
+}
+
+int32_t SchedulerContext::publish_ready_wave_slice(
+    int32_t owner, ChipTaskSlotState &slot, ResourceShape shape, int32_t first, int32_t count,
+    CoreTracker::BitStates slots
+) {
+    if (count <= 0) return 0;
+#if SIMPLER_DFX
+    const bool phases = chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES;
+    const uint64_t prep_t0 = phases ? get_sys_cnt_aicpu() : 0;
+#endif
+    PublishHandle handles[CoreTracker::MAX_CORE_PER_THREAD];
+    int32_t offsets[CoreTracker::MAX_CORE_PER_THREAD];
+    for (int32_t i = 0; i < count; i++) {
+        always_assert(slots.has_value());
+        offsets[i] = slots.pop_first();
+    }
+    const bool is_mix = (shape == ResourceShape::MIX);
+    prefetch_block_dst(owner, offsets[0], is_mix);
+    int n = 0;
+    for (int32_t i = 0; i < count; i++) {
+        if (i + 1 < count) prefetch_block_dst(owner, offsets[i + 1], is_mix);
+        n += prepare_block_for_dispatch(owner, offsets[i], slot, shape, /*to_pending=*/false, first + i, &handles[n]);
+    }
+    wmb();
+    uint64_t issue_ts = 0;
+#if SIMPLER_DFX
+    uint64_t pub_t0 = 0;
+    if (phases) {
+        pub_t0 = get_sys_cnt_aicpu();
+        chip_swimlane_aicpu_record_sched_phase(
+            owner, SchedPhaseKind::DrainPrepare, prep_t0, pub_t0, sched_chip_swimlane_[owner].sched_loop_count,
+            static_cast<uint32_t>(n)
+        );
+    }
+    if (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHEDULE_TIMING) {
+        issue_ts = pub_t0 != 0 ? pub_t0 : get_sys_cnt_aicpu();
+    }
+#endif
+    for (int i = 0; i < n; i++) {
+        publish_subtask_to_core(handles[i], issue_ts, owner);
+    }
+#if SIMPLER_DFX
+    if (phases) {
+        chip_swimlane_aicpu_record_sched_phase(
+            owner, SchedPhaseKind::DrainPublish, pub_t0, get_sys_cnt_aicpu(),
+            sched_chip_swimlane_[owner].sched_loop_count, static_cast<uint32_t>(n)
+        );
+        sched_chip_swimlane_[owner].phase_dispatch_count -= n;
+    }
+#endif
+    sched_->record_published_blocks(slot, count);
+    return count;
+}
+
+int32_t SchedulerContext::service_ready_sync_wave(int32_t owner) {
+    const uint64_t gen = drain_state_.drain_attempt.load(std::memory_order_acquire);
+    if (drain_state_.sync_start_pending.load(std::memory_order_acquire) != READY_SS_GATE || is_completed()) {
+        return 0;
+    }
+    ReadyWaveLocal &local = ready_wave_local_[owner];
+    if (local.published_gen == gen) return 0;
+#if SIMPLER_DFX
+    const uint64_t drain_t0 = (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) ? get_sys_cnt_aicpu() : 0;
+#endif
+    if (local.gen != gen) {
+        local.gen = gen;
+        local.offered = 0;
+        local.frozen_slots = {};
+    }
+
+    ReadyWaveState st = ready_wave_.state.load(std::memory_order_acquire);
+    if (st == ReadyWaveState::Collecting) {
+        if (local.gated_checked_gen != gen) {
+            local.gated_checked_gen = gen;
+            if (has_local_gated_work(owner)) {
+                uint64_t cur = ready_wave_.offer.load(std::memory_order_acquire);
+                while ((cur & (READY_WAVE_OFFER_COMMITTED | READY_WAVE_OFFER_FALLBACK)) == 0) {
+                    if (ready_wave_.offer.compare_exchange_weak(
+                            cur, cur | READY_WAVE_OFFER_FALLBACK, std::memory_order_acq_rel, std::memory_order_acquire
+                        )) {
+                        drain_state_.sync_start_pending.store(ready_wave_.block_num, std::memory_order_release);
+                        ready_wave_.state.store(ReadyWaveState::Fallback, std::memory_order_release);
+                        return 0;
+                    }
+                }
+            }
+        }
+
+        const ResourceShape shape = ready_wave_.shape;
+        const LaneMask lanes = ready_wave_.lanes;
+        const int32_t target = ready_wave_.block_num;
+        if (local.offered < target && (ready_wave_.offer.load(std::memory_order_acquire) &
+                                       (READY_WAVE_OFFER_COMMITTED | READY_WAVE_OFFER_FALLBACK)) == 0) {
+            CoreTracker::BitStates slots = compute_local_ready_slots(owner, shape, lanes);
+            int32_t avail = slots.count();
+            if (avail > local.offered) {
+                const int32_t shift = owner * READY_WAVE_OFFER_BITS;
+                uint64_t cur = ready_wave_.offer.load(std::memory_order_acquire);
+                while ((cur & (READY_WAVE_OFFER_COMMITTED | READY_WAVE_OFFER_FALLBACK)) == 0) {
+                    uint64_t next = (cur & ~(READY_WAVE_OFFER_MASK << shift)) | (static_cast<uint64_t>(avail) << shift);
+                    int32_t total = 0;
+                    for (int32_t o = 0; o < active_sched_threads_; o++) {
+                        total += static_cast<int32_t>((next >> (o * READY_WAVE_OFFER_BITS)) & READY_WAVE_OFFER_MASK);
+                    }
+                    const bool commit = total >= target;
+                    if (commit) {
+                        next |= READY_WAVE_OFFER_COMMITTED;
+                    }
+                    if (ready_wave_.offer.compare_exchange_weak(
+                            cur, next, std::memory_order_acq_rel, std::memory_order_acquire
+                        )) {
+                        local.offered = avail;
+                        local.frozen_slots = slots;
+                        if (commit) {
+                            ChipTaskSlotState *slot = drain_state_.pending_task.load(std::memory_order_acquire);
+                            int32_t start = 0;
+                            int32_t got = slot->claim_block_range(target, target, start);
+                            always_assert(start == 0 && got == target);
+                            int32_t cursor = 0;
+                            int32_t participants = 0;
+                            for (int32_t o = 0; o < active_sched_threads_; o++) {
+                                int32_t offered =
+                                    static_cast<int32_t>((next >> (o * READY_WAVE_OFFER_BITS)) & READY_WAVE_OFFER_MASK);
+                                int32_t take = std::min(offered, target - cursor);
+                                ready_wave_.slice_first[o] = cursor;
+                                ready_wave_.slice_count[o] = take;
+                                cursor += take;
+                                if (take > 0) participants++;
+                            }
+                            always_assert(cursor == target && participants >= 1);
+                            ready_wave_.remaining.store(participants, std::memory_order_relaxed);
+                            ready_wave_.state.store(ReadyWaveState::Publishing, std::memory_order_release);
+                            st = ReadyWaveState::Publishing;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (st == ReadyWaveState::Collecting && !core_trackers_[owner].has_any_running_cores()) {
+            for (int32_t spin = 0; spin < READY_WAVE_IDLE_SPIN_LIMIT; spin++) {
+                if (is_completed() ||
+                    drain_state_.sync_start_pending.load(std::memory_order_acquire) != READY_SS_GATE) {
+                    return 0;
+                }
+                st = ready_wave_.state.load(std::memory_order_acquire);
+                if (st != ReadyWaveState::Collecting) break;
+                SPIN_WAIT_HINT();
+            }
+        }
+    }
+
+    if (st != ReadyWaveState::Publishing || is_completed()) return 0;
+
+    local.published_gen = gen;
+    const int32_t count = ready_wave_.slice_count[owner];
+    if (count == 0) return 0;
+
+    const int32_t first = ready_wave_.slice_first[owner];
+    ChipTaskSlotState *slot = drain_state_.pending_task.load(std::memory_order_acquire);
+    const int32_t published =
+        publish_ready_wave_slice(owner, *slot, ready_wave_.shape, first, count, local.frozen_slots);
+
+    const int32_t prev = ready_wave_.remaining.fetch_sub(1, std::memory_order_acq_rel);
+    if (prev > 1) {
+        while (!is_completed() && drain_state_.drain_attempt.load(std::memory_order_acquire) == gen &&
+               drain_state_.sync_start_pending.load(std::memory_order_acquire) == READY_SS_GATE) {
+            SPIN_WAIT_HINT();
+        }
+    } else {
+        if (!is_completed()) {
+            sched_->propagate_dispatch_fanin(*slot);
+        }
+        drain_state_.pending_task.store(nullptr, std::memory_order_relaxed);
+        ready_wave_.state.store(ReadyWaveState::Idle, std::memory_order_relaxed);
+        drain_state_.sync_start_pending.store(0, std::memory_order_release);
+    }
+#if SIMPLER_DFX
+    if (drain_t0 != 0 && published > 0) {
+        chip_swimlane_aicpu_record_sched_phase(
+            owner, SchedPhaseKind::Drain, drain_t0, get_sys_cnt_aicpu(), sched_chip_swimlane_[owner].sched_loop_count,
+            static_cast<uint32_t>(published)
+        );
+    }
+#endif
+    return published;
+}
+
 // Take ownership of slot_state and signal all threads to enter drain mode.
 // Returns true if this thread won the CAS and owns the drain slot.
 // Returns false if another thread already holds drain; caller must re-push slot_state.
@@ -743,7 +1031,7 @@ void SchedulerContext::handle_drain_mode(
         if (is_completed()) return;
         block_num = drain_state_.sync_start_pending.load(std::memory_order_acquire);
     } while (block_num < 0);
-    if (block_num == 0) return;
+    if (block_num == 0 || block_num == READY_SS_GATE) return;
 
     uint32_t all_acked = (1u << active_sched_threads_) - 1;
     uint64_t drain_attempt = drain_state_.drain_attempt.load(std::memory_order_acquire);
