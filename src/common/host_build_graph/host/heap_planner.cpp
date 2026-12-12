@@ -12,12 +12,14 @@
 #include "host_build_graph/host/heap_planner.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -74,7 +76,7 @@ struct CompAncGraph {
             const bool is_ed = respect_early_dispatch && (ed_flags[v] & ED_FLAG_CANDIDATE) != 0;
             for (int32_t p : fanins[v]) {
                 const uint64_t *src = row(p);
-                for (size_t w = 0; w < words; ++w)
+                for (size_t w = 0; w < (static_cast<size_t>(p) + 63) / 64; ++w)
                     dst[w] |= src[w];
                 if (!is_ed) {
                     dst[static_cast<size_t>(p) >> 6] |= (1ULL << (static_cast<unsigned>(p) & 63u));
@@ -93,6 +95,54 @@ struct BufferLifetime {
     const uint64_t *common_comp_anc{nullptr};
     std::vector<uint64_t> owned_common_comp_anc;
 };
+
+// Bind rebuilds the task image even when consecutive calls have the same execution lifetimes.
+// Keep one address-independent placement per Host runtime library. The key contains every input to
+// placement, including search limits; full equality is required before applying any offsets.
+struct HeapPlacement {
+    std::vector<uint64_t> key;
+    std::vector<uint64_t> offsets;
+    uint64_t peak{0};
+    uint64_t host_bytes{0};
+    uint32_t reused{0};
+};
+
+std::vector<uint64_t> placement_key(
+    const std::vector<HeapBuffer> &buffers, const std::vector<std::vector<int32_t>> &fanins,
+    const std::vector<uint8_t> &ed_flags, const HeapPlanOptions &options, uint64_t raw_bytes
+) {
+    // Small graphs are cheap to pack. Bound the retained key and offsets together to 4 MiB per library.
+    constexpr size_t min_buffers = 256;
+    constexpr size_t max_words = (4 * 1024 * 1024) / sizeof(uint64_t);
+    if (buffers.size() < min_buffers || buffers.size() > max_words || fanins.size() > max_words) return {};
+    size_t words = 6 + 2 * fanins.size() + 4 * buffers.size();
+    for (const auto &deps : fanins)
+        words += deps.size();
+    for (const auto &buf : buffers)
+        words += buf.users.size();
+    if (words + buffers.size() > max_words) return {};
+
+    std::vector<uint64_t> key;
+    key.reserve(words);
+    key.insert(
+        key.end(), {raw_bytes, options.respect_early_dispatch, options.max_host_bytes, options.max_conflict_checks,
+                    fanins.size(), buffers.size()}
+    );
+    for (size_t task = 0; task < fanins.size(); ++task) {
+        key.push_back(ed_flags[task]);
+        key.push_back(fanins[task].size());
+        key.insert(key.end(), fanins[task].begin(), fanins[task].end());
+    }
+    for (const auto &buf : buffers) {
+        key.insert(key.end(), {buf.vaddr, buf.vsize, buf.pinned, buf.users.size()});
+        key.insert(key.end(), buf.users.begin(), buf.users.end());
+    }
+    return key;
+}
+
+uint64_t aligned_live_size(const HeapBuffer &buf) {
+    return buf.pinned || !buf.users.empty() ? CHIP_ALIGN_UP(buf.vsize, CHIP_ALIGN_SIZE) : 0;
+}
 
 bool refresh_buffer_lifetime(
     const HeapBuffer &buf, const CompAncGraph &graph, BufferLifetime &lt, std::vector<uint64_t> &earlier_users,
@@ -180,7 +230,23 @@ struct PhysicalSlot {
     std::vector<SlotMember> members;
 };
 
-using SlotMap = std::map<std::pair<uint64_t, uint64_t>, PhysicalSlot>;
+using Span = std::pair<uint64_t, uint64_t>;
+// Placement scans spans in address order for each buffer. Keep keys contiguous;
+// the slot index stays stable when insertion moves the smaller key entries.
+struct SlotIndex {
+    std::vector<std::pair<Span, size_t>> entries;
+    std::vector<PhysicalSlot> slots;
+
+    PhysicalSlot &get(const Span &span) {
+        const auto pos = std::lower_bound(entries.begin(), entries.end(), span, [](const auto &entry, const Span &key) {
+            return entry.first < key;
+        });
+        if (pos != entries.end() && pos->first == span) return slots[pos->second];
+        entries.emplace(pos, span, slots.size());
+        slots.emplace_back();
+        return slots.back();
+    }
+};
 
 bool slot_conflicts(
     const PhysicalSlot &slot, const BufferLifetime &lt_cur, bool cur_pinned,
@@ -199,7 +265,8 @@ bool slot_conflicts(
 
 bool find_lowest_offset(
     size_t idx, const std::vector<HeapBuffer> &buffers, const std::vector<BufferLifetime> &lifetimes,
-    const SlotMap &slots, uint64_t align, uint64_t &conflict_checks, uint64_t max_conflict_checks, uint64_t &offset_out
+    const SlotIndex &slots, uint64_t align, uint64_t &conflict_checks, uint64_t max_conflict_checks,
+    uint64_t &offset_out
 ) {
     const bool cur_pinned = buffers[idx].pinned;
     const auto &lt_cur = lifetimes[idx];
@@ -209,12 +276,12 @@ bool find_lowest_offset(
     // Slots are ordered by (begin, end). Any slot with begin >= candidate + size (and
     // all subsequent slots) cannot overlap [candidate, candidate + size), and any
     // earlier conflicting slot already pushed candidate past its end.
-    for (const auto &[span, slot] : slots) {
+    for (const auto &[span, index] : slots.entries) {
         if (span.first >= candidate && span.first - candidate >= size) break;
         if (span.second <= candidate) continue;
         if (max_conflict_checks > 0 && conflict_checks >= max_conflict_checks) return false;
         ++conflict_checks;
-        if (slot_conflicts(slot, lt_cur, cur_pinned, lifetimes)) {
+        if (slot_conflicts(slots.slots[index], lt_cur, cur_pinned, lifetimes)) {
             candidate = CHIP_ALIGN_UP(span.second, align);
         }
     }
@@ -238,13 +305,7 @@ bool prepare_buffers_and_order(
         std::sort(buf.users.begin(), buf.users.end());
         buf.users.erase(std::unique(buf.users.begin(), buf.users.end()), buf.users.end());
         buf.new_offset = 0;
-        if (buf.pinned) {
-            buf.aligned_size = CHIP_ALIGN_UP(buf.vsize, CHIP_ALIGN_SIZE);
-        } else if (buf.users.empty()) {
-            buf.aligned_size = 0;
-        } else {
-            buf.aligned_size = CHIP_ALIGN_UP(buf.vsize, CHIP_ALIGN_SIZE);
-        }
+        buf.aligned_size = aligned_live_size(buf);
         if (!refresh_buffer_lifetime(
                 buf, graph, lifetimes[i], earlier_users, ancestor_union, min_users, host_bytes, max_host_bytes
             )) {
@@ -267,7 +328,9 @@ bool pack_pure_dag(
     std::vector<HeapBuffer> &buffers, const std::vector<BufferLifetime> &lifetimes, const std::vector<size_t> &order,
     uint64_t align, uint64_t max_conflict_checks, uint64_t &peak_out
 ) {
-    SlotMap slots;
+    SlotIndex slots;
+    slots.entries.reserve(order.size());
+    slots.slots.reserve(order.size());
     uint64_t conflict_checks = 0;
     uint64_t peak = 0;
     for (size_t idx : order) {
@@ -278,7 +341,7 @@ bool pack_pure_dag(
         buffers[idx].new_offset = offset;
         const uint64_t end = offset + buffers[idx].aligned_size;
         peak = std::max(peak, end);
-        auto &slot = slots[{offset, end}];
+        auto &slot = slots.get({offset, end});
         if (buffers[idx].pinned) {
             slot.has_pinned = true;
         } else {
@@ -410,6 +473,17 @@ bool pack_graph_heap(
         peak_out = restore_original_offsets(buffers, 0);
     }
     return true;
+}
+
+HeapPlanOptions HeapPlanOptions::for_bind(uint64_t raw_heap_bytes, uint64_t device_capacity) {
+    HeapPlanOptions options{/*respect_early_dispatch=*/true};
+    if (raw_heap_bytes > device_capacity) {
+        // Falling back to the uncompressed layout would make this graph unlaunchable.
+        // Keep the more expensive search bounded on large or uncompressible graphs.
+        options.max_host_bytes = 512ULL * 1024 * 1024;
+        options.max_conflict_checks = 512ULL * 1000 * 1000;
+    }
+    return options;
 }
 
 bool plan_and_rewrite_host_heap(
@@ -592,40 +666,68 @@ bool plan_and_rewrite_host_heap(
         }
     }
 
-    // Pure-DAG lifetime reuse with zero added dependencies.
-    CompAncGraph graph;
-    if (!graph.init(total_tasks, fanins, ed_flags, options.respect_early_dispatch)) return false;
-
-    std::vector<BufferLifetime> lifetimes;
-    std::vector<size_t> order;
-    if (!prepare_buffers_and_order(buffers, graph, lifetimes, order, host_bytes, options.max_host_bytes)) {
-        if (stats != nullptr) {
-            stats->planned_heap_bytes = raw_heap_bytes;
-            stats->buffer_count = static_cast<uint32_t>(buffers.size());
-            stats->estimated_host_bytes = host_bytes;
-            stats->fell_back_to_raw = true;
-            finish_timing(stats);
-        }
-        return true;
-    }
-
+    // Concurrent binds can plan independently; an immutable snapshot stays live until its reader finishes.
+    static std::shared_ptr<const HeapPlacement> last_placement;
+    auto key = placement_key(buffers, fanins, ed_flags, options, raw_heap_bytes);
+    const auto previous = key.empty() ? nullptr : std::atomic_load(&last_placement);
     uint64_t planned_peak = 0;
-    if (!pack_pure_dag(buffers, lifetimes, order, PACKED_OUTPUT_ALIGN, options.max_conflict_checks, planned_peak)) {
-        if (stats != nullptr) {
-            stats->planned_heap_bytes = raw_heap_bytes;
-            stats->buffer_count = static_cast<uint32_t>(buffers.size());
-            stats->estimated_host_bytes = host_bytes;
-            stats->fell_back_to_raw = true;
-            finish_timing(stats);
-        }
-        return true;
-    }
-
-    // Monotonicity guard: never exceed the raw bump allocation.
+    uint32_t reused_buffers = 0;
     bool fell_back_to_raw = false;
-    if (planned_peak > raw_heap_bytes) {
-        fell_back_to_raw = true;
-        planned_peak = restore_original_offsets(buffers, HEAP_VIRTUAL_BASE);
+    if (previous && key == previous->key) {
+        for (size_t i = 0; i < buffers.size(); ++i) {
+            buffers[i].aligned_size = aligned_live_size(buffers[i]);
+            buffers[i].new_offset = previous->offsets[i];
+        }
+        planned_peak = previous->peak;
+        reused_buffers = previous->reused;
+        host_bytes = previous->host_bytes;
+    } else {
+        CompAncGraph graph;
+        if (!graph.init(total_tasks, fanins, ed_flags, options.respect_early_dispatch)) return false;
+
+        std::vector<BufferLifetime> lifetimes;
+        std::vector<size_t> order;
+        if (!prepare_buffers_and_order(buffers, graph, lifetimes, order, host_bytes, options.max_host_bytes)) {
+            if (stats != nullptr) {
+                stats->planned_heap_bytes = raw_heap_bytes;
+                stats->buffer_count = static_cast<uint32_t>(buffers.size());
+                stats->estimated_host_bytes = host_bytes;
+                stats->fell_back_to_raw = true;
+                finish_timing(stats);
+            }
+            return true;
+        }
+
+        if (!pack_pure_dag(buffers, lifetimes, order, PACKED_OUTPUT_ALIGN, options.max_conflict_checks, planned_peak)) {
+            if (stats != nullptr) {
+                stats->planned_heap_bytes = raw_heap_bytes;
+                stats->buffer_count = static_cast<uint32_t>(buffers.size());
+                stats->estimated_host_bytes = host_bytes;
+                stats->fell_back_to_raw = true;
+                finish_timing(stats);
+            }
+            return true;
+        }
+
+        // Monotonicity guard: never exceed the raw bump allocation.
+        if (planned_peak > raw_heap_bytes) {
+            fell_back_to_raw = true;
+            planned_peak = restore_original_offsets(buffers, HEAP_VIRTUAL_BASE);
+        }
+
+        if (!fell_back_to_raw && (stats != nullptr || !key.empty()))
+            reused_buffers = count_reused_buffers(buffers, lifetimes);
+        if (!fell_back_to_raw && !key.empty()) {
+            HeapPlacement placement;
+            placement.key = std::move(key);
+            placement.peak = planned_peak;
+            placement.reused = reused_buffers;
+            placement.host_bytes = host_bytes;
+            placement.offsets.reserve(buffers.size());
+            for (const auto &buf : buffers)
+                placement.offsets.push_back(buf.new_offset);
+            std::atomic_store(&last_placement, std::make_shared<const HeapPlacement>(std::move(placement)));
+        }
     }
 
     // Rewrite virtual heap addresses in place across task descriptors, tensors, and predicates.
@@ -689,7 +791,7 @@ bool plan_and_rewrite_host_heap(
     if (stats != nullptr) {
         stats->planned_heap_bytes = planned_peak;
         stats->buffer_count = static_cast<uint32_t>(buffers.size());
-        stats->reused_buffer_count = fell_back_to_raw ? 0 : count_reused_buffers(buffers, lifetimes);
+        stats->reused_buffer_count = reused_buffers;
         stats->estimated_host_bytes = host_bytes;
         stats->fell_back_to_raw = fell_back_to_raw;
         finish_timing(stats);

@@ -311,6 +311,30 @@ TEST_F(HbgHeapPlannerTest, ConflictCheckCapFallsBackToRawLayout) {
     EXPECT_EQ(addr(third), raw2);
 }
 
+class HbgHeapCapacityTest : public HbgHeapPlannerTest,
+                            public ::testing::WithParamInterface<bool> {};
+
+TEST_P(HbgHeapCapacityTest, FitsPublishedDeviceCapacityWithBoundedPlanning) {
+    // Independent outputs must coexist. Only the last output, after the first
+    // producer has completed, can reuse its slot. A full search exceeds 16M checks.
+    constexpr uint64_t buffers = 6000;
+    auto first = produce();
+    for (uint64_t i = 1; i < buffers - 1; ++i)
+        produce();
+    auto last = produce({first.task_id()});
+    const uint64_t raw = buffers * kBufferBytes;
+    const bool raw_fits = GetParam();
+    const uint64_t capacity = raw_fits ? raw : raw - kBufferBytes;
+    HeapPlanStats stats{};
+    ASSERT_TRUE(plan(stats, HeapPlanOptions::for_bind(raw, capacity)));
+    EXPECT_EQ(stats.raw_heap_bytes, raw);
+    EXPECT_LE(stats.planned_heap_bytes, capacity);
+    EXPECT_EQ(stats.fell_back_to_raw, raw_fits);
+    EXPECT_EQ(addr(first) == addr(last), !raw_fits);
+}
+
+INSTANTIATE_TEST_SUITE_P(RawLayoutFits, HbgHeapCapacityTest, ::testing::Bool());
+
 TEST_F(HbgHeapPlannerTest, DeferredHeapGraphTaskSortsAndPinsCorrectly) {
     // Task 0 is a GRAPH task whose heap is reserved after task 1 (out of task-id order).
     CoreTaskArgs graph_args;

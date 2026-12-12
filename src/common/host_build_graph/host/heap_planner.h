@@ -32,6 +32,8 @@ struct HeapBuffer {
 };
 
 struct HeapPlanOptions {
+    static HeapPlanOptions for_bind(uint64_t raw_heap_bytes, uint64_t device_capacity);
+
     bool respect_early_dispatch{false};
     // Bounds on the estimate for the ancestry matrix, owned ancestry rows, buffer records and lifetimes,
     // and on placement conflict checks. The memory estimate excludes auxiliary containers. Zero disables the bound.
