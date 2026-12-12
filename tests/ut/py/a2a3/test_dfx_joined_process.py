@@ -13,6 +13,8 @@ import json
 import os
 import signal
 import socket
+import subprocess
+import sys
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -60,6 +62,8 @@ def _hung_executor_after_release(socket_path, record):
     if descendant == 0:
         while True:
             signal.pause()
+    # Root chip workers form a separate process group within the owner session.
+    os.setpgid(descendant, descendant)
     entered = threading.Event()
 
     def stuck_submit():
@@ -99,12 +103,60 @@ def test_timeout_after_release_stops_a_stuck_executor_and_its_descendant(tmp_pat
                 assert channel.recv(16) == b"released"
             # Expire only after the real callback confirms submission is stuck
             # past release. No machine-speed window establishes this scenario.
-            return [], [], []
+            return []
 
-        monkeypatch.setattr(process.select, "select", deadline_after_release)
+        monkeypatch.setattr(process.selectors.DefaultSelector, "select", deadline_after_release)
         with pytest.raises(TimeoutError, match="gate scenario.*timeout"):
             process.run_isolated(_hung_executor_after_release, (socket_path, str(record)), tmp_path)
 
+    _assert_owner_reclaimed(record)
+
+
+@pytest.mark.skipif(not Path("/proc").is_dir(), reason="Linux process and POSIX-shm ownership")
+def test_external_sigterm_reclaims_isolated_owner(tmp_path):
+    record = tmp_path / "owner.json"
+    socket_path = str(tmp_path / "stage.sock")
+    controller_code = (
+        "import sys; from tests.ut.py.a2a3.test_dfx_joined_process import _hung_executor_after_release, process; "
+        "process.run_isolated(_hung_executor_after_release, tuple(sys.argv[1:3]), sys.argv[3])"
+    )
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(socket_path)
+        listener.listen(1)
+        listener.settimeout(10)
+        controller = subprocess.Popen([sys.executable, "-c", controller_code, socket_path, str(record), str(tmp_path)])
+        try:
+            with listener.accept()[0] as channel:
+                assert channel.recv(16) == b"released"
+            (payload,) = tmp_path.glob("gate-owner-*.pickle")
+            token = payload.stem.removeprefix("gate-owner-")
+            marker = Path("/dev/shm", f"sp-{token[:8]}-gate-owner")
+            assert marker.exists()
+            controller.terminate()
+            assert controller.wait(timeout=5) == -signal.SIGTERM
+            _assert_owner_reclaimed(record)
+            assert not marker.exists()
+            assert not payload.exists()
+        finally:
+            controller.kill()
+            controller.wait(timeout=2)
+            # Recover only this test's owner if a regression leaves it running.
+            for payload in tmp_path.glob("gate-owner-*.pickle"):
+                if record.exists():
+                    owner = json.loads(record.read_text())
+                    cmdline = Path("/proc", str(owner["pid"]), "cmdline")
+                    try:
+                        owner_args = cmdline.read_bytes().split(b"\0")
+                    except (FileNotFoundError, ProcessLookupError):
+                        owner_args = []
+                    if os.fsencode(payload) in owner_args:
+                        process.stop_session(owner["pid"])
+                    Path("/dev/shm", owner["name"]).unlink(missing_ok=True)
+                token = payload.stem.removeprefix("gate-owner-")
+                Path("/dev/shm", f"sp-{token[:8]}-gate-owner").unlink(missing_ok=True)
+
+
+def _assert_owner_reclaimed(record):
     owner = json.loads(record.read_text())
     assert not Path("/proc", str(owner["pid"])).exists(), "scenario owner was not reaped"
     descendant = Path("/proc", str(owner["descendant"]), "stat")

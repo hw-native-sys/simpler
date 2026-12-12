@@ -403,27 +403,8 @@ def test_mission_failure_allows_terminal_cleanup(st_platform, st_device_ids, tmp
             worker.run(fail_round)
         run_error = failed_run.value
         assert retained, "failure occurred before CCU domain creation and fault injection"
-        for device in st_device_ids[:2]:
-            logs = list(log_root.glob(f"debug/device-{device}/device-*.log"))
-            assert logs, f"no device logs for {fault} on device {device} under {log_root}"
-            evidence = "\n".join(log.read_text(errors="replace") for log in logs)
-            assert evidence.strip(), f"empty device logs for {fault} on device {device} under {log_root}"
-            assert any(
-                all(
-                    field in line
-                    for field in (
-                        "ASYNC_WAIT reason=scheduler_timeout",
-                        "normal_done=1",
-                        "engine=CCU type=4",
-                        "cookie=0x1",
-                        "retired=0",
-                    )
-                )
-                for line in evidence.splitlines()
-            ), f"unexpected scheduler timeout evidence for {fault}"
         with pytest.raises(RuntimeError):
             worker.run(lambda *_: None)
-        print(f"CCU {fault} observed; further run admission rejected", flush=True)
     finally:
         exit_records = bytearray()
         close_error = None
@@ -456,6 +437,27 @@ def test_mission_failure_allows_terminal_cleanup(st_platform, st_device_ids, tmp
                 os.kill(pid, 0)
         worker._close_framework()
         print(f"CCU chip children reached controlled exit: {child_exits}", flush=True)
+
+    # Device timeout logs may still be buffered until the chip children exit.
+    for device in st_device_ids[:2]:
+        logs = list(log_root.glob(f"debug/device-{device}/device-*.log"))
+        assert logs, f"no device logs for {fault} on device {device} under {log_root}"
+        evidence = "\n".join(log.read_text(errors="replace") for log in logs)
+        assert evidence.strip(), f"empty device logs for {fault} on device {device} under {log_root}"
+        assert any(
+            all(
+                field in line
+                for field in (
+                    "ASYNC_WAIT reason=scheduler_timeout",
+                    "normal_done=1",
+                    "engine=CCU type=4",
+                    "cookie=0x1",
+                    "retired=0",
+                )
+            )
+            for line in evidence.splitlines()
+        ), f"unexpected scheduler timeout evidence for {fault} on device {device} under {log_root}"
+    print(f"CCU {fault} observed; further run admission rejected", flush=True)
 
     monkeypatch.setattr(os, "_exit", child_exit)
     from tests.st.a5.tensormap_and_ringbuffer.ccu_window_transfer.test_ccu_window_transfer import (  # noqa: PLC0415

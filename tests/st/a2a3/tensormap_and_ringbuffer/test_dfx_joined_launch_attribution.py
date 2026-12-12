@@ -94,7 +94,6 @@ import struct
 from collections import Counter
 from pathlib import Path
 
-import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
@@ -111,12 +110,6 @@ from tests.st.a2a3.tensormap_and_ringbuffer.dfx_joined_launch.process import run
 
 KERNELS_BASE = "dfx_joined_launch/kernels"
 _CHAIN_LENGTH = 64
-
-
-@pytest.fixture(scope="class", autouse=True)
-def _native_notify_adapter(st_platform):
-    if not st_platform.endswith("sim"):
-        build_notify_helper()
 
 
 #: What each run of a pair fills its two inputs with — `value` and `value + 1`. No two runs share
