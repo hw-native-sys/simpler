@@ -227,10 +227,12 @@ TEST(CalendarLifecycle, EarlyAndLateWorkersAcknowledgeOnlyTheirOwnRejectedExitAc
     // With only a retained EXIT the worker waits for this launch's START.
     const uint32_t retained = signal;
     signal = 2;
+    uint32_t observed = retained;
     EXPECT_EQ(
-        percounter_wait_for_admission(&control, 1, &control.rejected_exit[1], signal, retained),
+        percounter_wait_for_admission(&control, 1, &control.rejected_exit[1], signal, retained, &observed),
         PercounterAdmission::Start
     );
+    EXPECT_EQ(observed, signal);
     EXPECT_EQ(control.lane_error, 0u);
 }
 
@@ -313,6 +315,58 @@ TEST_F(CalendarDeferTest, RegistrationSetsFlagWithoutReleasingTheTask) {
     EXPECT_EQ(done, defer_bit | 1);
     EXPECT_EQ(control.async_settled, 1U);
     EXPECT_GE(sample.defer_completion, sample.defer_register);
+}
+
+TEST(CalendarSync, WindowOnlySignalsTheNextWaitFreeBoundary) {
+    CalendarSyncState sync{2};
+    CalendarExecutionRow next{0, 1, 0, 0, 0, CALENDAR_EXEC_SYNC_ALL};
+    EXPECT_TRUE(sync.can_issue_after_window(next));
+    next.wait_count = 1;
+    EXPECT_FALSE(sync.can_issue_after_window(next));
+    next.wait_count = 0;
+    for (uint16_t flags : {CALENDAR_EXEC_CONTROL, CALENDAR_EXEC_PREDICATE, CALENDAR_EXEC_NEXT_SYNC_ALL}) {
+        next.flags = flags;
+        EXPECT_FALSE(sync.can_issue_after_window(next));
+    }
+    next.flags = CALENDAR_EXEC_SYNC_ALL;
+    next.mix_delta = 2;
+    EXPECT_FALSE(sync.can_issue_after_window(next));
+    sync.received = 1;
+    EXPECT_TRUE(sync.can_issue_after_window(next));
+    next.mix_delta = 1;
+    EXPECT_FALSE(sync.can_issue_after_window(next));
+    sync.received = 2;
+    next.mix_delta = 3;
+    EXPECT_FALSE(sync.can_issue_after_window(next));
+}
+
+TEST_F(CalendarDeferTest, ControlRowConsumesPreissuedBoundaryWithoutAnotherCredit) {
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow rows[2];
+    } program{};
+    program.rows[0] = {0, 1, 0, 0, 0, CALENDAR_EXEC_SYNC_ALL | CALENDAR_EXEC_NEXT_SYNC_ALL};
+    program.rows[1] = {0, 2, 0, 0, 0, CALENDAR_EXEC_SYNC_ALL};
+    const CalendarLane lane{offsetof(Program, rows), 2, 0};
+    uint64_t arrivals[2]{};
+    CalendarSyncState sync{2};
+    sync.participants = 1;
+    sync.arrivals = arrivals;
+    sync.boundary_credit = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+    PercounterSsbufRegion cluster{};
+    producer.bind_ssbuf(&cluster);
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    ASSERT_TRUE(sync.can_issue_after_window(program.rows[0]));
+    sync.issue(producer);
+    ASSERT_EQ(done, 1U);
+    ASSERT_TRUE((percounter_calendar_execute_lane<false, false, true>(
+        producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), lane, sync
+    )));
+    EXPECT_EQ(arrivals[0], 1U);
+    EXPECT_EQ(arrivals[1], 1U);
+    EXPECT_EQ(done, 2U);
+    EXPECT_EQ(sync.received, 2U);
+    EXPECT_FALSE(sync.issued);
 }
 
 TEST_F(CalendarDeferTest, SyncAllPublishesOnlyAfterDeferredCompletion) {
