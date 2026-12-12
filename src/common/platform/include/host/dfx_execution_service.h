@@ -12,7 +12,7 @@
 
 #include <atomic>
 #include <chrono>
-#include <mutex>
+#include <optional>
 
 #include "common/dfx_execution.h"
 #include "common/memory_barrier.h"
@@ -23,6 +23,7 @@ namespace simpler::dfx {
 // supplies the transport and receives an END before it can be acknowledged.
 class ExecutionService {
 public:
+    enum class Admission { Accepted, Busy, Invalid };
     uint64_t allocate_recording_key() {
         uint64_t ordinal = next_recording_ordinal_.load(std::memory_order_relaxed);
         while (ordinal <= DFX_MAX_RECORDING_ORDINAL) {
@@ -41,19 +42,19 @@ public:
 
     // The control region was replaced. Recording keys are never reused.
     void reset_transport() {
-        const std::lock_guard<std::mutex> lock(mutex_);
         head_ = 0;
         accepted_sequence_ = 0;
         ack_stalled_since_ = {};
     }
 
-    // A transient read error or a known-unapplied ACK leaves drained false.
-    // A permanent error returns its reason and the owner can report failure.
+    // Only the reader thread touches the transport. A transient read or ACK
+    // failure preserves head and delivery state for the next poll.
+    uint64_t acknowledged() const { return head_; }
+
     template <typename Read, typename Write, typename Receive>
-    const char *
-    drain(DfxExecutionEndQueue &queue, Read read, Write write, Receive receive, bool *progressed, bool *drained) {
-        const std::lock_guard<std::mutex> lock(mutex_);
-        *drained = false;
+    const char *drain(
+        DfxExecutionEndQueue &queue, Read read, Write write, Receive receive, std::optional<uint64_t> &observed_tail
+    ) {
         constexpr size_t producer_bytes =
             offsetof(DfxExecutionEndQueue, records) - offsetof(DfxExecutionEndQueue, tail);
         if (read(&queue.tail, producer_bytes) != 0) return nullptr;
@@ -62,6 +63,7 @@ public:
         const uint64_t tail = queue.tail;
         if (tail < accepted_sequence_ || tail - head_ > DFX_EXECUTION_END_CAPACITY)
             return "invalid device execution-end queue positions";
+        observed_tail = tail;
         while (head_ != tail) {
             const uint64_t next = head_ + 1;
             if (accepted_sequence_ == head_) {
@@ -71,7 +73,11 @@ public:
                 if (record.execution_sequence != next || !is_recording_key(record.recording_key) ||
                     record.end_cycle < record.start_cycle)
                     return "invalid device execution-end record";
-                if (!receive(record)) return "execution end has no unique open owner or exceeded the host budget";
+                // Retry the same device slot once a publisher returns credit.
+                // An accepted slot is never delivered again on an ACK retry.
+                const auto admission = receive(record);
+                if (admission == Admission::Busy) return nullptr;
+                if (admission != Admission::Accepted) return "execution end has no unique open owner";
                 accepted_sequence_ = next;
             }
             queue.head = next;
@@ -92,15 +98,12 @@ public:
             }
             head_ = next;
             ack_stalled_since_ = {};
-            if (progressed != nullptr) *progressed = true;
         }
-        *drained = true;
         return device_failed ? "device failed to publish an execution end" : nullptr;
     }
 
 private:
     std::atomic<uint64_t> next_recording_ordinal_{1};
-    std::mutex mutex_;
     uint64_t head_{};
     uint64_t accepted_sequence_{};
     std::chrono::steady_clock::time_point ack_stalled_since_{};

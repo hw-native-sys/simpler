@@ -56,6 +56,7 @@
 #include "common/unified_log.h"
 #include "data_type.h"
 #include "host/args_dump_runs.h"
+#include "host/dfx_execution_publish.h"
 #include "host/diagnostic_run_banks.h"
 #include "host/profiler_base.h"
 #include "host/profiling_copy.h"
@@ -367,7 +368,10 @@ public:
     bool begin_recorded_window(uint64_t epoch, const std::string &path, DumpArgsLevel level);
     bool recorded_window_open(uint64_t epoch) const;
     int close_recorded_window(uint64_t epoch);
-    int close_execution_window(uint64_t key, const std::vector<DfxExecutionEndRecord> &ends);
+    // Called in device sequence order. Pending keeps the END with the service
+    // until the last buffer and its queued payload writes have settled.
+    simpler::dfx::PublishResult publish_execution(const DfxExecutionEndRecord &end);
+    int close_execution_window(uint64_t key);
     bool settle_execution_end(uint64_t key, const DfxExecutionEndRecord &end);
     void on_handoff_retired(const profiling_common::RetiredHandoff<DumpModule> &retired);
 
@@ -695,6 +699,24 @@ private:
     // Both callers hold writer_start_mutex_ across configuration reads and payload routing.
     void start_writer_thread_once();
 
+    struct ExecutionReceipt {
+        uint64_t received_buffers{0};
+        uint64_t retired_buffers{0};
+        uint64_t received_records{0};
+        uint64_t retired_records{0};
+
+        // Recorded executions stream directly to their own payload file.
+        // Each active receive callback and queued write pins this map node.
+        std::atomic<uint64_t> pending{0};
+        uint64_t sequence{0};
+        std::vector<DumpedArg> args;
+        size_t charged{0};
+        uint64_t next_offset{0};
+        uint64_t bytes_written{0};
+        bool write_failed{false};
+    };
+    static constexpr size_t kReceiptBytes = sizeof(std::pair<const uint64_t, ExecutionReceipt>) + 4 * sizeof(void *);
+
     // One writer routes owned payloads to the ordinary or window-specific file.
     struct PayloadWriteRequest {
         uint32_t thread_index;
@@ -704,6 +726,7 @@ private:
         int epoch_slot{-1};
         uint64_t epoch{0};
         std::vector<uint8_t> bytes;
+        ExecutionReceipt *execution{nullptr};
     };
     // Resident callbacks and ordinary admission share configuration, including progress timestamps.
     std::mutex writer_start_mutex_;
@@ -757,17 +780,14 @@ private:
         DumpArgsLevel level{DumpArgsLevel::OFF};
         bool recorded_window{false};
         std::atomic<bool> recorded_transport_loss{false};
-        struct ExecutionReceipt {
-            uint64_t received_buffers{0};
-            uint64_t retired_buffers{0};
-            uint64_t received_records{0};
-            uint64_t retired_records{0};
-        };
         std::map<uint64_t, ExecutionReceipt> execution_receipts;
-        std::vector<DfxExecutionEndRecord> execution_ends;
-        size_t execution_metadata_bytes{0};
-        bool partition_executions{false};
-        const char *execution_end_error{nullptr};
+        uint64_t last_published_sequence{0};
+        std::mutex recording_mutex;
+        std::filesystem::path recording_dir;
+        bool live_executions() const {
+            return recorded_window && (epoch.load(std::memory_order_relaxed) & DFX_RECORDING_KEY_TAG) != 0;
+        }
+        std::filesystem::path execution_directory(uint64_t sequence);
         std::optional<DfxExecutionEndRecord> program_execution_end;
 
         // One metadata bucket per collector shard plus one the close boundary
@@ -886,9 +906,13 @@ private:
     int retained_find_slot(uint64_t run_epoch) const;
     void retained_release_slot(size_t slot);
     void retained_credit_epoch(size_t slot);
-    bool record_execution_handoff(const DumpReadyBufferInfo &info, bool retired);
-    bool retained_publish_execution_manifests(RetainedEpoch &epoch);
-    bool retained_bucket_reserve_one(RetainedEpoch &epoch, size_t bucket);
+    // Both the END consumer and the data readers access receipts under retained_mu_.
+    ExecutionReceipt *execution_receipt(RetainedEpoch &epoch, uint64_t sequence);
+    bool
+    record_execution_handoff(const DumpReadyBufferInfo &info, bool retired, ExecutionReceipt **execution = nullptr);
+    static simpler::dfx::args_dump::Verdict
+    publish_execution_manifest(RetainedEpoch &epoch, ExecutionReceipt &receipt, const DfxExecutionEndRecord &end);
+    bool retained_bucket_reserve_one(RetainedEpoch &epoch, size_t bucket, ExecutionReceipt *execution);
     void retained_service();
     void retained_seal(size_t slot);
     bool retained_publish_manifest(RetainedEpoch &epoch, simpler::dfx::args_dump::Verdict verdict);
@@ -922,10 +946,15 @@ private:
      * is still this run's output, and its loss is still this run's loss.
      */
     bool retained_append_record(
-        RetainedEpoch &epoch, size_t bucket, DumpedArg &&arg, uint32_t lane, bool has_payload, bool transport_published
+        RetainedEpoch &epoch, size_t bucket, ExecutionReceipt *execution, DumpedArg &&arg, uint32_t lane,
+        bool has_payload, bool transport_published
     );
     void retained_withdraw_unpublished_slot(size_t slot);
     void payload_writer_loop();
+    static bool write_execution_payload(
+        RetainedEpoch &epoch, ExecutionReceipt &receipt, const std::vector<uint8_t> &bytes,
+        std::optional<std::ofstream> &payload, bool more_for_execution
+    );
     bool retained_drain_payload_batch(int max_requests);
     void complete_ordinary_payload();
     bool retained_wait_for_processing(RetainedEpoch &epoch, uint64_t run_epoch);

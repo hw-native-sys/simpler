@@ -246,7 +246,11 @@ int aclrtStreamGetId(aclrtStream, int32_t *out) {
 }
 int aclmdlRICaptureThreadExchangeMode(aclmdlRICaptureMode *mode) {
     auto &c = native_admission_transport::control();
-    if (++c.capture_mode_exchanges == c.fail_capture_mode_exchange) return -872;
+    if (std::this_thread::get_id() == c.caller_thread) {
+        if (++c.capture_mode_exchanges == c.fail_capture_mode_exchange) return -872;
+    } else {
+        ++c.reader_capture_mode_exchanges;
+    }
     static thread_local auto current = ACL_MODEL_RI_CAPTURE_MODE_GLOBAL;
     std::swap(current, *mode);
     return 0;

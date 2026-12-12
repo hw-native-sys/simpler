@@ -76,6 +76,7 @@
 #include "host/diagnostic_run_banks.h"
 #include "host/profiler_base.h"
 #include "host/scope_stats_runs.h"
+#include "host/dfx_execution_publish.h"
 #include "host/scope_stats_capacity.h"
 
 // ---------------------------------------------------------------------------
@@ -262,8 +263,8 @@ public:
     //
     // Ordinary retention is off unless configured before init. Its run boundary
     // keeps the receive drain and terminal read, handing rendering and file IO
-    // to the writer. Recorded windows use that writer independently of the
-    // ordinary retention setting.
+    // to the writer. The DFX service publishes a recorded Kernel execution
+    // as soon as its END and all expected buffer receipts are present.
 
     /** Latch retention and this collector's own host byte budget. */
     void configure_retained_runs(bool retain_across_runs, size_t budget_bytes);
@@ -276,7 +277,8 @@ public:
     );
     /** After producer stop, settle pool readers; writer failure remains diagnostic loss. */
     int close_recorded_window(uint64_t run_epoch);
-    int close_execution_window(uint64_t key, const std::vector<DfxExecutionEndRecord> &ends);
+    int close_execution_window(uint64_t key);
+    simpler::dfx::PublishResult publish_execution(const DfxExecutionEndRecord &end);
     bool settle_execution_end(uint64_t key, const DfxExecutionEndRecord &end);
     bool recorded_window_open(uint64_t run_epoch) const;
     bool recorded_windows_open() const;
@@ -510,6 +512,9 @@ private:
     struct RunReceipts {
         uint64_t run_epoch{0};
         bool open{false};
+        bool live{false};
+        uint64_t published_through{0};
+        uint64_t lost_receipt_through{0};
         simpler::dfx::scope_stats_runs::RecordBlocks records;
         uint64_t received{0};
         uint64_t refused{0};
@@ -517,8 +522,11 @@ private:
         size_t execution_metadata_bytes{0};
 
         size_t release() noexcept {
+            size_t bytes = records.release() + std::exchange(execution_metadata_bytes, 0);
+            for (auto &entry : executions)
+                bytes += entry.second.records.release();
             executions.clear();
-            return records.release() + std::exchange(execution_metadata_bytes, 0);
+            return bytes;
         }
     };
     std::array<RunReceipts, simpler::dfx::runs::kMaxOpenEpochs> run_receipts_{};
@@ -544,7 +552,7 @@ private:
     void report_foreign_epoch_records() noexcept;
 
     /** Claim `run_epoch` its own receipts. False when every entry is in use. */
-    bool open_run_receipts(uint64_t run_epoch);
+    bool open_run_receipts(uint64_t run_epoch, bool live);
     simpler::dfx::scope_stats_runs::ExecutionReceipt *execution_receipt(RunReceipts &owner, uint64_t sequence);
     /** Hand one run its receipts and close its entry. */
     bool take_run_receipts(uint64_t run_epoch, simpler::dfx::scope_stats_runs::RunExport *into);
@@ -568,8 +576,7 @@ private:
         std::FILE *fp, const simpler::dfx::scope_stats_runs::DeviceSnapshot &device,
         const simpler::dfx::scope_stats_runs::RecordBlocks &records,
         const simpler::dfx::scope_stats_runs::Collection *extra,
-        const simpler::dfx::scope_stats_runs::CapacityMetadata *host_only_capacities = nullptr,
-        uint32_t archive_index = 0
+        const simpler::dfx::scope_stats_runs::CapacityMetadata *host_only_capacities = nullptr
     );
 
     /** Read the shared mirror only while establishing a checked terminal snapshot. */
@@ -605,6 +612,7 @@ private:
         std::optional<DfxExecutionEndRecord> program_execution_end;
         uint64_t run_epoch{0};
         std::string output_dir;
+        std::filesystem::path recording_dir;
         simpler::dfx::scope_stats_runs::CapacityMetadata capacities;
         // The device bank this run's producer publishes into, held from
         // admission until the host has copied the accounting out of it. Every
@@ -648,10 +656,7 @@ private:
     );
 
     /** `run_close`'s body, wrapped by the boundary's exception guard. */
-    int close_recording(uint64_t key, const std::vector<DfxExecutionEndRecord> *ends);
-    void run_close_locked_path(
-        uint64_t run_epoch, bool device_execution_complete, const std::vector<DfxExecutionEndRecord> *ends = nullptr
-    );
+    void run_close_locked_path(uint64_t run_epoch, bool device_execution_complete);
 
     void quarantine_locked(uint64_t run_epoch, const char *detail);
     void writer_loop();
@@ -659,9 +664,8 @@ private:
     void stop_writer();
     int publish_export(
         const simpler::dfx::scope_stats_runs::RunExport &data, const std::filesystem::path &dir,
-        const simpler::dfx::scope_stats_runs::Collection &collection, uint32_t archive_index = 0
+        const simpler::dfx::scope_stats_runs::Collection &collection
     );
-    int publish_execution_exports(const simpler::dfx::scope_stats_runs::RunExport &data, bool *incomplete);
 
     std::function<void()> credit_notifier_;
     simpler::dfx::credit::RunTerminalBanks terminal_banks_{};

@@ -182,17 +182,21 @@ bool ScopeStatsCollector::recorded_windows_open() const {
     return false;
 }
 
-int ScopeStatsCollector::close_recorded_window(uint64_t run_epoch) { return close_recording(run_epoch, nullptr); }
-
-int ScopeStatsCollector::close_execution_window(uint64_t key, const std::vector<DfxExecutionEndRecord> &ends) {
-    uint64_t previous = 0;
-    for (const auto &end : ends) {
-        if (end.recording_key != key || end.execution_sequence <= previous ||
-            (end.enabled_features & dfx_feature_bit(DfxExecutionFeature::ScopeStats)) == 0)
-            return PTO_RUNTIME_ERR_INVALID_STATE;
-        previous = end.execution_sequence;
+int ScopeStatsCollector::close_execution_window(uint64_t key) {
+    if (!recorded_window_open(key)) return 0;
+    // The last-use fence and service drain precede this check. Any remaining
+    // handoff has no matching END and must never leak into another recording.
+    quiesce();
+    report_foreign_epoch_records();
+    bool orphan = false;
+    {
+        std::lock_guard<std::mutex> lock(records_mutex_);
+        for (const auto &entry : run_receipts_)
+            if (entry.open && entry.run_epoch == key) orphan = !entry.executions.empty();
     }
-    return close_recording(key, &ends);
+    if (orphan) note_host_failure("Scope Stats buffers have no matching execution end");
+    abandon_run(key);
+    return 0;
 }
 
 bool ScopeStatsCollector::settle_execution_end(uint64_t key, const DfxExecutionEndRecord &end) {
@@ -214,7 +218,7 @@ bool ScopeStatsCollector::settle_execution_end(uint64_t key, const DfxExecutionE
     return ordinary_execution_end_->execution_sequence == end.execution_sequence;
 }
 
-int ScopeStatsCollector::close_recording(uint64_t run_epoch, const std::vector<DfxExecutionEndRecord> *ends) {
+int ScopeStatsCollector::close_recorded_window(uint64_t run_epoch) {
     {
         std::lock_guard<std::mutex> lock(retained_mu_);
         for (const auto &slot : slots_)
@@ -223,7 +227,7 @@ int ScopeStatsCollector::close_recording(uint64_t run_epoch, const std::vector<D
     }
     if (!recorded_window_open(run_epoch)) return 0;
     try {
-        run_close_locked_path(run_epoch, true, ends);
+        run_close_locked_path(run_epoch, true);
     } catch (...) {
         note_host_failure("closing a recorded collection window failed");
     }
@@ -328,8 +332,10 @@ bool ScopeStatsCollector::open_run_slot(
         }
         admitted = free_slot;
     }
+    const bool live = recorded_window && (run_epoch & DFX_RECORDING_KEY_TAG) != 0;
     try {
-        ensure_writer_started();
+        // Kernel executions already have a publisher on the DFX service.
+        if (!live) ensure_writer_started();
     } catch (...) {
         // Starting the writer is the one step after the slot is taken that can
         // fail, so the slot is given back rather than held by a run that will
@@ -347,7 +353,7 @@ bool ScopeStatsCollector::open_run_slot(
     // be open. The producer initializes counters and held buffers on-device in
     // both collection modes; host admission only owns the collection window.
     if (recorded_window || terminal_banks_.opened()) {
-        if (!open_run_receipts(run_epoch)) {
+        if (!open_run_receipts(run_epoch, live)) {
             {
                 std::lock_guard<std::mutex> lk(retained_mu_);
                 slots_[admitted] = Slot{};
@@ -404,9 +410,7 @@ void ScopeStatsCollector::run_close(uint64_t run_epoch, bool device_execution_co
     }
 }
 
-void ScopeStatsCollector::run_close_locked_path(
-    uint64_t run_epoch, bool device_execution_complete, const std::vector<DfxExecutionEndRecord> *ends
-) {
+void ScopeStatsCollector::run_close_locked_path(uint64_t run_epoch, bool device_execution_complete) {
     const bool recorded_window = recorded_window_open(run_epoch);
     if ((!retain_across_runs_ && !recorded_window) || !retained_ready_) return;
 
@@ -550,14 +554,6 @@ void ScopeStatsCollector::run_close_locked_path(
         }
     } handoff{this, &data, &handed_over};
 
-    if (ends != nullptr) {
-        size_t bytes = 0;
-        if (!runs::checked_bytes(ends->size(), sizeof(DfxExecutionEndRecord), &bytes) || !host_budget_.charge(bytes))
-            return;
-        data.execution_metadata_bytes += bytes;
-        data.execution_ends = *ends;
-        data.partition_executions = true;
-    }
     {
         std::lock_guard<std::mutex> lk(retained_mu_);
         // The slot is *not* released here: it stays held until the artifact is
@@ -575,7 +571,8 @@ void ScopeStatsCollector::run_close_locked_path(
             if (const auto &end = slots_[i].program_execution_end) {
                 const auto &summary = dfx_feature_end(*end, DfxExecutionFeature::ScopeStats);
                 const auto found = data.executions.find(end->execution_sequence);
-                const auto receipt = found == data.executions.end() ? scope_runs::ExecutionReceipt{} : found->second;
+                const scope_runs::ExecutionReceipt empty;
+                const auto &receipt = found == data.executions.end() ? empty : found->second;
                 if (receipt.received_buffers + receipt.retired_buffers != summary.published_buffers ||
                     data.executions.size() > static_cast<size_t>(found != data.executions.end())) {
                     data.collection.counts_unknown = true;
@@ -605,8 +602,7 @@ void ScopeStatsCollector::run_close_locked_path(
 // ---------------------------------------------------------------------------
 
 int ScopeStatsCollector::publish_export(
-    const scope_runs::RunExport &data, const std::filesystem::path &dir, const scope_runs::Collection &collection,
-    uint32_t archive_index
+    const scope_runs::RunExport &data, const std::filesystem::path &dir, const scope_runs::Collection &collection
 ) {
     if (throw_in_writer_) throw std::bad_alloc();
     std::error_code ec;
@@ -654,7 +650,7 @@ int ScopeStatsCollector::publish_export(
 
         rc = render_jsonl_to(
             fp, data.device, data.records, &collection,
-            data.aggregate_capacities ? &*data.aggregate_capacities : nullptr, archive_index
+            data.aggregate_capacities ? &*data.aggregate_capacities : nullptr
         );
         // A close failure is a write failure: the bytes may never have reached
         // the file, so it must not be published under the name that means
@@ -677,49 +673,88 @@ int ScopeStatsCollector::publish_export(
     return 0;
 }
 
-int ScopeStatsCollector::publish_execution_exports(const scope_runs::RunExport &data, bool *incomplete) {
-    const auto &ends = data.execution_ends;
-    for (const auto &[sequence, receipt] : data.executions) {
-        const auto end = std::lower_bound(ends.begin(), ends.end(), sequence, [](const auto &record, uint64_t id) {
-            return record.execution_sequence < id;
-        });
-        if (end == ends.end() || end->execution_sequence != sequence) return PTO_RUNTIME_ERR_INTERNAL;
+simpler::dfx::PublishResult ScopeStatsCollector::publish_execution(const DfxExecutionEndRecord &end) {
+    using simpler::dfx::PublishResult;
+    const uint64_t key = end.recording_key;
+    const auto sequence = end.execution_sequence;
+    if (!sequence || !(end.enabled_features & dfx_feature_bit(DfxExecutionFeature::ScopeStats)))
+        return PublishResult::Failed;
+    const auto &summary = dfx_feature_end(end, DfxExecutionFeature::ScopeStats);
+    scope_runs::RunExport data;
+    data.run_epoch = key;
+    // The coordinator pins this registration until the one Scope Stats
+    // publisher has returned. The reader can continue to append later runs.
+    Slot *slot = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(retained_mu_);
+        for (auto &candidate : slots_)
+            if (candidate.state == SlotState::Open && candidate.recorded_window && candidate.run_epoch == key)
+                slot = &candidate;
+        if (!slot) return PublishResult::Failed;
+        if (writer_paused_) return PublishResult::Pending;
+        data.aggregate_capacities = slot->capacities;
     }
-    if (ends.empty()) return data.records.size() == 0 ? 0 : PTO_RUNTIME_ERR_INTERNAL;
-    const auto root = std::filesystem::path(data.output_dir) / "scope_stats";
-    std::error_code ec;
-    std::filesystem::create_directories(root, ec);
-    if (ec) return PTO_RUNTIME_ERR_INTERNAL;
-    std::filesystem::path recording;
-    for (uint64_t index = 0;; ++index) {
-        recording = root / ("recording_" + std::to_string(index));
-        if (std::filesystem::create_directory(recording, ec)) break;
-        if (ec || index == UINT64_MAX) return PTO_RUNTIME_ERR_INTERNAL;
+    auto &collection = data.collection;
+    bool invalid = false;
+    {
+        std::lock_guard<std::mutex> lock(records_mutex_);
+        RunReceipts *owner = nullptr;
+        for (auto &entry : run_receipts_)
+            if (entry.open && entry.live && entry.run_epoch == key) owner = &entry;
+        if (!owner || sequence <= owner->published_through) return PublishResult::Failed;
+        const auto it = owner->executions.find(sequence);
+        const uint64_t buffers =
+            it == owner->executions.end() ? 0 : it->second.received_buffers + it->second.retired_buffers;
+        if (buffers < summary.published_buffers && sequence > owner->lost_receipt_through)
+            return PublishResult::Pending;
+        invalid = buffers != summary.published_buffers;
+        if (it != owner->executions.end()) {
+            auto &receipt = it->second;
+            collection.received = receipt.received_records + receipt.retired_records;
+            collection.retained = receipt.retained_records;
+            data.records = std::move(receipt.records);
+            owner->executions.erase(it);
+            owner->execution_metadata_bytes -= scope_runs::kExecutionReceiptBytes;
+            data.execution_metadata_bytes = scope_runs::kExecutionReceiptBytes;
+        }
+        owner->published_through = sequence;
     }
-    for (const auto &end : ends) {
-        const auto &summary = dfx_feature_end(end, DfxExecutionFeature::ScopeStats);
-        const auto found = data.executions.find(end.execution_sequence);
-        const auto receipt = found == data.executions.end() ? scope_runs::ExecutionReceipt{} : found->second;
-        if (receipt.received_buffers + receipt.retired_buffers != summary.published_buffers)
-            return PTO_RUNTIME_ERR_INTERNAL;
-        scope_runs::Collection collection;
-        collection.counts_unknown = true;
-        collection.recorded_window = true;
-        collection.received = receipt.received_records + receipt.retired_records;
-        collection.retained = receipt.retained_records;
-        collection.execution_sequence = end.execution_sequence;
-        collection.execution_status = summary.status != 0 ? summary.status : end.status;
-        collection.execution_dropped_records = summary.dropped_records;
-        const bool lost = collection.received != collection.retained || summary.dropped_records != 0 ||
-                          collection.execution_status != 0;
-        *incomplete = *incomplete || lost;
-        collection.verdict = lost ? runs::Verdict::PartialSafe : runs::Verdict::Published;
-        const int rc = publish_export(
-            data, recording / ("execution_" + std::to_string(end.execution_sequence)), collection, receipt.archive_index
+    collection.counts_unknown = true;
+    collection.recorded_window = true;
+    collection.execution_sequence = sequence;
+    collection.execution_status = summary.status != 0 ? summary.status : end.status;
+    collection.execution_dropped_records = summary.dropped_records;
+    const bool lost =
+        collection.received != collection.retained || summary.dropped_records != 0 || collection.execution_status != 0;
+    collection.verdict = lost ? runs::Verdict::PartialSafe : runs::Verdict::Published;
+    int rc = PTO_RUNTIME_ERR_INTERNAL;
+    try {
+        if (!invalid) {
+            auto &dir = slot->recording_dir;
+            if (dir.empty())
+                dir =
+                    simpler::dfx::reserve_recording_directory(std::filesystem::path(slot->output_dir) / "scope_stats");
+            if (!dir.empty()) rc = publish_export(data, dir / ("execution_" + std::to_string(sequence)), collection);
+        }
+    } catch (...) {}
+    host_budget_.credit(data.release());
+    std::lock_guard<std::mutex> lock(retained_mu_);
+    stats_.refused_records += collection.received - collection.retained;
+    if (rc != 0) {
+        ++stats_.write_failed;
+        run_errors_.record(
+            key, runs::Verdict::WriteFailed,
+            invalid ? "Scope Stats buffer counts disagree with execution end" :
+                      "Scope Stats execution could not be published"
         );
-        if (rc != 0) return rc;
+    } else if (lost) {
+        ++stats_.partial;
+        run_errors_.record(key, runs::Verdict::PartialSafe, "execution Scope Stats samples were incomplete");
+    } else {
+        ++stats_.published;
+        return PublishResult::Published;
     }
-    return 0;
+    return PublishResult::Failed;
 }
 
 void ScopeStatsCollector::writer_loop() {
@@ -750,11 +785,8 @@ void ScopeStatsCollector::writer_loop() {
         // no file under the final name — so it settles as one.
         int rc = PTO_RUNTIME_ERR_INTERNAL;
         bool threw = false;
-        bool execution_loss = false;
         try {
-            rc = data.partition_executions ?
-                     publish_execution_exports(data, &execution_loss) :
-                     publish_export(data, std::filesystem::path(data.output_dir) / "scope_stats", data.collection);
+            rc = publish_export(data, std::filesystem::path(data.output_dir) / "scope_stats", data.collection);
         } catch (...) {
             threw = true;
         }
@@ -772,11 +804,6 @@ void ScopeStatsCollector::writer_loop() {
                 threw ? "publishing the artifact failed to allocate" : "the artifact could not be published"
             );
             if (threw) stats_.host_failures++;
-        } else if (execution_loss) {
-            stats_.partial++;
-            run_errors_.record(
-                data.run_epoch, runs::Verdict::PartialSafe, "execution Scope Stats samples were incomplete"
-            );
         } else if (data.collection.recorded_window && data.collection.retained == data.collection.received) {
             // A fixed capture tag cannot prove replay totals; this unknown is
             // declared in the artifact and is not a failed publication.

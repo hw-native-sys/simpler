@@ -204,7 +204,7 @@ figure does not certify that every attempted sample reached the host.
 
 ### Native TMR capture/replay collection
 
-On Ascend TMR, native Kernel capture can collect ScopeStats on each actual
+On A2/A3 TMR, native Kernel capture can collect ScopeStats on each actual
 execution. The
 [common capture contract](../design/native-capture-common-contract.md) describes
 the supported combinations. The TMR orchestration loop emits scope records.
@@ -213,9 +213,9 @@ the supported combinations. The TMR orchestration loop emits scope records.
 | ---- | ---------- | ------------------- |
 | Before capture | `simpler_prepare_caller_run` with ScopeStats enabled and a nonempty output prefix | Registers the output location and stable collector addresses |
 | During capture | `simpler_submit_run_on_stream` | Records the device launches |
-| Replay | RTS model execution | Device probes publish ready buffers and the shared DFX end record identifies the execution |
-| After the last use | Destroy or cancel the model and call `simpler_finalize_run` | Drains the stream and readers and hands records to the writer |
-| After finalization | `simpler_flush_diagnostics_ctx` | Waits for publication and reports export failures |
+| Replay | RTS model execution | Host matches ready buffers to the shared DFX end record, publishes a JSONL file and releases the record blocks |
+| While the model is live | Synchronize the caller stream and optionally call `simpler_flush_diagnostics_ctx` | Waits for publication through the observed ENDs and reports any loss |
+| After the last use | Destroy or cancel the model and call `simpler_finalize_run` | Drains remaining work, checks for unmatched buffers and releases the recording |
 
 The caller keeps its run, context, stream and tensors alive through cleanup.
 A failed drain leaves the original run available for retry. Model replays and

@@ -430,9 +430,10 @@ public:
     bool recorded_window_open(uint64_t epoch) const { return retained_runs_.recorded_window_open(epoch); }
     bool recorded_windows_open() const { return retained_runs_.recorded_windows_open(); }
     bool settle_execution_end(uint64_t key, const DfxExecutionEndRecord &end);
-    int close_execution_window(uint64_t key, const std::vector<DfxExecutionEndRecord> &ends) {
-        return retained_runs_.close_execution_window(key, ends);
+    simpler::dfx::PublishResult publish_execution(const DfxExecutionEndRecord &end) {
+        return retained_runs_.publish_execution(end);
     }
+    int close_execution_window(uint64_t key) { return retained_runs_.close_execution_window(key); }
 
     /**
      * Close one run's collection window while it still holds the execution
@@ -474,7 +475,9 @@ public:
      */
     void hold_retained_writer_for_test(bool held) { retained_runs_.hold_writer_for_test(held); }
 
-    void set_recorded_end_budget_for_test(size_t bytes) { retained_runs_.set_recorded_end_budget_for_test(bytes); }
+    void set_recorded_receipt_limit_for_test(size_t limit) {
+        retained_runs_.set_recorded_receipt_limit_for_test(limit);
+    }
 
     /**
      * Deliver one already-filled buffer through the real routing path, on the

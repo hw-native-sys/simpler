@@ -47,6 +47,7 @@
 #include "host/chip_swimlane_runs.h"
 #include "host/host_phase_records.h"
 #include "host/collected_record.h"
+#include "host/dfx_execution_publish.h"
 #include "host/dfx_execution_service.h"
 #include "common/memory_barrier.h"
 #include "common/platform_config.h"
@@ -1615,12 +1616,17 @@ private:
     enum class LossState : uint8_t { Free, Open, Sealed };
 
     struct ExecutionReceipt {
-        uint32_t archive_index{0};
+        // Program stores its rows in the ordinary shard arrays. For a live
+        // recording the receipt owns them until the service detaches it.
+        std::unique_ptr<RunExport> live;
+        size_t charged_bytes{0};
         std::optional<DfxExecutionEndRecord> end;
         std::array<uint64_t, kProducerClasses> received_buffers{};
         std::array<uint64_t, kProducerClasses> received_records{};
         uint64_t retired_buffers{0};
         uint64_t retired_records{0};
+
+        uint64_t settled_buffers() const;
     };
 
     /**
@@ -1705,6 +1711,9 @@ private:
         // Records inside those buffers, from the descriptors that named them.
         uint64_t transport_retired_records{0};
         bool device_execution_ends{false};
+        // The service delivers ENDs in order for each key. This watermark
+        // prevents a late buffer from recreating an already released receipt.
+        uint64_t last_published_sequence{0};
         std::map<uint64_t, ExecutionReceipt> executions;
         // Host bytes this epoch holds, charged before each retained allocation
         // by whichever collector shard made it and credited when the storage is
@@ -1906,8 +1915,11 @@ public:
      */
     void run_close(uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped = false);
 
-    // The runner supplies ENDs after closing this recording's Device use.
+    // A Program submission has one END, consumed at its ordinary run close.
     bool accept_execution_end(const DfxExecutionEndRecord &record);
+
+    // The service retries a live END until all its ready buffers settle.
+    simpler::dfx::PublishResult publish_execution(const DfxExecutionEndRecord &end);
 
     /**
      * Hold one recorded node's receipts and one prepared metadata snapshot.
@@ -1924,8 +1936,9 @@ public:
     /**
      * Close after the caller proves every use of the recorded node quiescent.
      * Waits for reader references and the transport cut to retire, independently
-     * of file publication. A pending processing cut can retry with the same
-     * owner; failed reader/cut retirement retains storage until reader join.
+     * of file publication. A retry resumes an in-flight cut or arms a new
+     * one if no slot was available or capture failed. Failed retirement
+     * retains storage until reader join.
      */
     bool close_recorded_window(uint64_t run_epoch, int timeout_ms);
 
@@ -2090,8 +2103,9 @@ private:
     bool publish_sealed_run(size_t slot);
     std::mutex seal_mutex_;
     int publish_run_file(RunExport &data, const std::string &path);
-    int publish_recorded_executions(EpochBucket &bucket, simpler::dfx::runs::Verdict *verdict);
-    ExecutionReceipt *get_execution_receipt(size_t slot, uint64_t sequence);
+    int publish_host_preparation(EpochBucket &bucket);
+    void collect_execution_rows(size_t slot, ExecutionReceipt &receipt, const ReadyBufferInfo &info, uint32_t count);
+    ExecutionReceipt *get_execution_receipt(size_t slot, uint64_t sequence, bool *late = nullptr);
     /**
      * Publish the collector's fatal state and wake every waiter, allocating
      * nothing.
@@ -2133,12 +2147,10 @@ private:
      * Make room for `count` more records in one instance's vector, charged to
      * the epoch before the allocation happens.
      *
-     * The charge is **twice** the bytes the vector retains, because that is
-     * what the epoch actually costs: the seal builds a merged copy of every
-     * record while the per-shard vectors are still allocated, so the peak is
-     * two copies. Paying for both here is what makes the seal unable to refuse
-     * — a merge that ran out of budget at that point could only answer by
-     * dropping records it had already accepted.
+     * The charge covers two copies. Ordinary sealing builds a merged copy
+     * while the per-shard vectors still exist. A live stream goes directly
+     * to the writer, but its old and new allocations can coexist during
+     * vector growth.
      *
      * False means the records are not to be kept: either the byte arithmetic
      * was not representable or the budget declined. A failed allocation hands
@@ -2146,7 +2158,7 @@ private:
      * charged for memory that does not exist.
      */
     template <typename T>
-    bool reserve_run_records(std::vector<T> &dst, uint32_t count, size_t slot) {
+    bool reserve_run_records(std::vector<T> &dst, uint32_t count, size_t slot, ExecutionReceipt *live = nullptr) {
         const size_t want = dst.size() + static_cast<size_t>(count);
         // With no retained run this is the reservation the legacy path has
         // always made, exceptions and all: nothing about the default path's
@@ -2158,9 +2170,17 @@ private:
         if (want <= dst.capacity()) return true;
         size_t bytes = 0;
         if (!simpler::dfx::runs::checked_bytes(want - dst.capacity(), 2 * sizeof(T), &bytes)) return false;
-        if (!charge_run_bytes(slot, bytes)) return false;
+        if (live != nullptr) {
+            // A live allocation refusal only affects this execution. A later
+            // one may fit as soon as the writer releases its predecessor.
+            if (!host_budget_.charge(bytes)) return false;
+            retained_runs_[slot].charged_bytes.fetch_add(bytes, std::memory_order_acq_rel);
+        } else if (!charge_run_bytes(slot, bytes)) {
+            return false;
+        }
         try {
             dst.reserve(want);
+            if (live != nullptr) live->charged_bytes += bytes;
         } catch (const std::bad_alloc &) {
             credit_run_bytes(slot, bytes);
             return false;
@@ -2341,21 +2361,16 @@ private:
 
     // Per-buffer-kind handlers used by on_buffer_collected. `slot` names the
     // epoch store the records belong to; the legacy path always passes 0.
-    void copy_perf_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot, uint32_t archive_index = 0);
-    void
-    copy_sched_phase_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot, uint32_t archive_index = 0);
-    void
-    copy_orch_phase_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot, uint32_t archive_index = 0);
+    void copy_perf_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot);
+    void copy_sched_phase_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot);
+    void copy_orch_phase_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot);
     /**
      * `expected_epoch` is the identity that owns the slot this buffer resolved
      * to, not the most recently armed run. With a retained run the two differ
      * for every late predecessor buffer, which is the case the per-epoch stores
      * exist to serve.
      */
-    void copy_aicore_buffer(
-        const ReadyBufferInfo &info, int collector_shard, size_t slot, uint64_t expected_epoch,
-        uint32_t archive_index = 0
-    );
+    void copy_aicore_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot, uint64_t expected_epoch);
 
     void reset_epoch_store(size_t slot, bool reset_merged_view);
     void merge_epoch_store(size_t slot);

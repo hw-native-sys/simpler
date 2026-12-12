@@ -217,6 +217,7 @@ void ScopeStatsCollector::on_buffer_collected(const ScopeStatsReadyBufferInfo &i
     try {
         append_buffer_records(info.host_buffer_ptr, &info);
     } catch (...) {
+        if (info.recording_key & DFX_RECORDING_KEY_TAG) on_handoff_retired({true, info});
         note_host_failure("a collected buffer could not be taken into host storage");
     }
 }
@@ -242,18 +243,21 @@ void ScopeStatsCollector::on_handoff_retired(const profiling_common::RetiredHand
 simpler::dfx::scope_stats_runs::ExecutionReceipt *
 ScopeStatsCollector::execution_receipt(RunReceipts &owner, uint64_t sequence) {
     if (auto receipt = owner.executions.find(sequence); receipt != owner.executions.end()) return &receipt->second;
-    if (sequence == 0 || owner.executions.size() >= UINT32_MAX) return nullptr;
-    constexpr size_t charge =
-        sizeof(std::pair<const uint64_t, simpler::dfx::scope_stats_runs::ExecutionReceipt>) + 4 * sizeof(void *);
-    if (!host_budget_.charge(charge)) return nullptr;
-    const auto index = static_cast<uint32_t>(owner.executions.size() + 1);
+    if (sequence <= owner.published_through) return nullptr;
+    constexpr size_t charge = simpler::dfx::scope_stats_runs::kExecutionReceiptBytes;
+    // A refused receipt cannot be reconstructed by waiting for the reader.
+    // Keep the failure bounded even when no metadata allocation is possible.
+    if (!host_budget_.charge(charge)) {
+        owner.lost_receipt_through = std::max(owner.lost_receipt_through, sequence);
+        return nullptr;
+    }
     try {
         auto &receipt = owner.executions.try_emplace(sequence).first->second;
-        receipt.archive_index = index;
         owner.execution_metadata_bytes += charge;
         return &receipt;
     } catch (const std::bad_alloc &) {
         host_budget_.credit(charge);
+        owner.lost_receipt_through = std::max(owner.lost_receipt_through, sequence);
         return nullptr;
     }
 }
@@ -266,13 +270,14 @@ void ScopeStatsCollector::append_buffer_records(const void *buf_host_ptr, const 
         (info->recording_key != buf->run_epoch || info->execution_sequence == 0 ||
          info->execution_sequence != buf->execution_sequence || info->record_count != n ||
          info->buffer_seq != buf->local_seq)) {
+        on_handoff_retired({true, *info});
         note_host_failure("a Scope Stats descriptor and its buffer disagree on the execution identity");
         return;
     }
     if (n > static_cast<uint32_t>(PLATFORM_SCOPE_STATS_RECORDS_PER_BUFFER)) {
         n = static_cast<uint32_t>(PLATFORM_SCOPE_STATS_RECORDS_PER_BUFFER);
     }
-    if (n == 0) return;
+    if (n == 0 && (!info || !info->execution_sequence)) return;
 
     std::scoped_lock lock(records_mutex_);
     // Identity comes from the same 64-byte header copy that carried `count`,
@@ -314,6 +319,7 @@ void ScopeStatsCollector::append_buffer_records(const void *buf_host_ptr, const 
             foreign_epoch_pending_report_ = true;
             return;
         }
+        if (owner->live) store = &execution->records;
         ++execution->received_buffers;
         execution->received_records += n;
     } else if (info != nullptr && ordinary_match && info->execution_sequence != 0) {
@@ -321,9 +327,7 @@ void ScopeStatsCollector::append_buffer_records(const void *buf_host_ptr, const 
     }
 
     for (uint32_t i = 0; i < n; i++) {
-        const CollectedScopeStatsRecord record{
-            buf->records[i], run_epoch, local_seq, execution != nullptr ? execution->archive_index : 0
-        };
+        const CollectedScopeStatsRecord record{buf->records[i], run_epoch, local_seq};
         const bool stored = store->append(
             record,
             [this, owner](size_t bytes) {
@@ -353,7 +357,7 @@ void ScopeStatsCollector::append_buffer_records(const void *buf_host_ptr, const 
     if (received != &total_collected_) total_collected_ += n;
 }
 
-bool ScopeStatsCollector::open_run_receipts(uint64_t run_epoch) {
+bool ScopeStatsCollector::open_run_receipts(uint64_t run_epoch, bool live) {
     std::scoped_lock lock(records_mutex_);
     for (const RunReceipts &entry : run_receipts_) {
         // One identity, one entry: a repeated admission of the same run would
@@ -367,6 +371,9 @@ bool ScopeStatsCollector::open_run_receipts(uint64_t run_epoch) {
         entry.run_epoch = run_epoch;
         entry.received = 0;
         entry.refused = 0;
+        entry.live = live;
+        entry.published_through = 0;
+        entry.lost_receipt_through = 0;
         entry.open = true;
         return true;
     }
@@ -666,7 +673,7 @@ simpler::dfx::scope_stats_runs::DeviceSnapshot ScopeStatsCollector::snapshot_unc
 
 int ScopeStatsCollector::render_jsonl_to(
     std::FILE *fp, const DeviceSnapshot &device, const RecordBlocks &records, const Collection *extra,
-    const simpler::dfx::scope_stats_runs::CapacityMetadata *host_only_capacities, uint32_t archive_index
+    const simpler::dfx::scope_stats_runs::CapacityMetadata *host_only_capacities
 ) {
     DeviceSnapshot metadata = device;
     if (host_only_capacities != nullptr && host_only_capacities->values) {
@@ -741,9 +748,6 @@ int ScopeStatsCollector::render_jsonl_to(
     char line[640];
     for (size_t i = 0; i < records.size(); i++) {
         const CollectedScopeStatsRecord &collected = records[i];
-        if (archive_index != 0 && collected.archive_index != archive_index) continue;
-        if (extra != nullptr && extra->recorded_window && extra->execution_sequence != 0 && archive_index == 0)
-            continue;
         const ScopeStatsRecord &rec = collected.record;
         const int site_len = static_cast<int>(strnlen(rec.site_file_basename, sizeof(rec.site_file_basename)));
         const char *phase = (rec.phase == SCOPE_STATS_PHASE_BEGIN) ? "begin" : "end";

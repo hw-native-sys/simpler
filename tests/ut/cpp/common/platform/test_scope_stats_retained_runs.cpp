@@ -1499,7 +1499,10 @@ TEST(ScopeStatsRetainedRuns, DeviceEndPartitionsReusedScopeSitesAndZeroSampleExe
     auto reset_device = RAIIScopeGuard([] {
         simpler::dfx::device_execution::current = {};
     });
-    for (int execution : {1, 2, 3}) {
+    using simpler::dfx::PublishResult;
+    const auto baseline = fx.collector.retained_run_stats_for_test().charged_bytes;
+    constexpr int rounds = 3 * DFX_EXECUTION_END_CAPACITY;
+    for (int execution = 1; execution <= rounds; ++execution) {
         set_platform_run_result(0, 92300 + execution);
         ASSERT_EQ(
             simpler::dfx::device_execution::begin(
@@ -1516,13 +1519,17 @@ TEST(ScopeStatsRetainedRuns, DeviceEndPartitionsReusedScopeSitesAndZeroSampleExe
         scope_stats_aicpu_flush_buffers();
         scope_stats_aicpu_close_run();
         finish_dfx_execution_aicpu(0);
-    }
-    const std::vector<DfxExecutionEndRecord> ends(queue.records, queue.records + 3);
-    ASSERT_EQ(fx.collector.close_execution_window(key, ends), 0);
-    std::string error;
-    ASSERT_TRUE(fx.flush(&error)) << error;
-    EXPECT_FALSE(fs::exists(fx.root.artifact("capture")));
-    for (int execution : {1, 2, 3}) {
+        const auto &end = queue.records[(execution - 1) % DFX_EXECUTION_END_CAPACITY];
+        queue.head = queue.tail;
+        fx.collector.quiesce();
+        fx.collector.pause_writer_for_test(true);
+        EXPECT_EQ(fx.collector.publish_execution(end), PublishResult::Pending);
+        fx.collector.pause_writer_for_test(false);
+        ASSERT_EQ(fx.collector.publish_execution(end), PublishResult::Published);
+        const auto stats = fx.collector.retained_run_stats_for_test();
+        EXPECT_EQ(stats.open_slots, 1u);
+        EXPECT_EQ(stats.charged_bytes, baseline);
+        EXPECT_EQ(stats.published, static_cast<uint64_t>(execution));
         const auto dir =
             fx.root.prefix("capture") / "scope_stats" / "recording_0" / ("execution_" + std::to_string(execution));
         const auto body = read_file(dir / "scope_stats.jsonl");
@@ -1532,9 +1539,49 @@ TEST(ScopeStatsRetainedRuns, DeviceEndPartitionsReusedScopeSitesAndZeroSampleExe
             EXPECT_NE(body.find("\"task_window_start\": " + std::to_string(execution)), std::string::npos);
         }
     }
+    std::string error;
+    EXPECT_FALSE(fs::exists(fx.root.artifact("capture")));
+    ASSERT_EQ(fx.collector.close_execution_window(key), 0);
+    ASSERT_TRUE(fx.flush(&error)) << error;
     constexpr uint64_t unused = DFX_RECORDING_KEY_TAG | 2;
     ASSERT_TRUE(fx.collector.begin_recorded_window(unused, fx.root.prefix("unused").string(), capacities));
-    ASSERT_EQ(fx.collector.close_execution_window(unused, {}), 0);
+    ASSERT_EQ(fx.collector.close_execution_window(unused), 0);
     ASSERT_TRUE(fx.flush(&error)) << error;
     EXPECT_FALSE(fs::exists(fx.root.prefix("unused") / "scope_stats"));
+}
+
+TEST(ScopeStatsRetainedRuns, MismatchedLivePayloadIsRetiredAndSuccessorStillPublishes) {
+    RetainedFixture fx("scope-live-mismatch", false);
+    constexpr uint64_t key = DFX_RECORDING_KEY_TAG | 42;
+    const scope_runs::CapacityMetadata capacities{false, std::nullopt};
+    ASSERT_TRUE(fx.collector.begin_recorded_window(key, fx.root.prefix("capture").string(), capacities));
+    const auto baseline = fx.collector.retained_run_stats_for_test().charged_bytes;
+    ScopeStatsBuffer buffer{};
+    buffer.count = 1;
+    buffer.run_epoch = key;
+    buffer.execution_sequence = 2;
+    ScopeStatsReadyBufferInfo info{};
+    info.host_buffer_ptr = &buffer;
+    info.recording_key = key;
+    info.record_count = 1;
+    DfxExecutionEndRecord end{};
+    end.recording_key = key;
+    end.enabled_features = dfx_feature_bit(DfxExecutionFeature::ScopeStats);
+    dfx_feature_end(end, DfxExecutionFeature::ScopeStats).published_buffers = 1;
+    using simpler::dfx::PublishResult;
+    for (uint64_t sequence : {1, 2}) {
+        end.execution_sequence = info.execution_sequence = sequence;
+        EXPECT_EQ(fx.collector.publish_execution(end), PublishResult::Pending);
+        fx.collector.on_buffer_collected(info);
+        const auto result = fx.collector.publish_execution(end);
+        EXPECT_EQ(result, sequence == 1 ? PublishResult::Failed : PublishResult::Published);
+        EXPECT_EQ(fx.collector.retained_run_stats_for_test().charged_bytes, baseline);
+        const auto dir =
+            fx.root.prefix("capture") / "scope_stats" / "recording_0" / ("execution_" + std::to_string(sequence));
+        const auto body = read_file(dir / "scope_stats.jsonl");
+        EXPECT_EQ(record_lines(body), sequence - 1);
+    }
+    ASSERT_EQ(fx.collector.close_execution_window(key), 0);
+    std::string error;
+    EXPECT_FALSE(fx.flush(&error));
 }

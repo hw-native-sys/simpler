@@ -1722,7 +1722,6 @@ public:
             diagnostic_window_open(std::exchange(other.diagnostic_window_open, false)),
             caller_dfx_open(std::exchange(other.caller_dfx_open, 0)),
             caller_dfx_error(other.caller_dfx_error),
-            caller_chip_end_rejected(other.caller_chip_end_rejected),
             dfx_execution_sealed(other.dfx_execution_sealed),
             dfx_execution_ends(std::move(other.dfx_execution_ends)),
             closing_backing(std::move(other.closing_backing)),
@@ -1786,7 +1785,6 @@ public:
         bool diagnostic_window_open{false};
         uint32_t caller_dfx_open{0};
         int caller_dfx_error{0};
-        bool caller_chip_end_rejected{false};
         bool dfx_execution_sealed{false};
         std::vector<DfxExecutionEndRecord> dfx_execution_ends;
         std::vector<WorkspaceManager::BackingIdentity> closing_backing;
@@ -3660,7 +3658,6 @@ protected:
     bool credit_notifiers_installed_{false};
 
     ChipSwimlaneCollector chip_swimlane_collector_;
-    simpler::dfx::ExecutionCoordinator dfx_execution_;
     std::mutex dfx_execution_setup_mu_;
     void *dfx_execution_gm_{nullptr};
     // Not a collector: the state the runtime's bind writes into, read by
@@ -3680,6 +3677,8 @@ protected:
     // successor is still counting under.
     AicorePmuLease pmu_lease_;
     ScopeStatsCollector scope_stats_collector_;
+    // Stop publication before any collector captured by its callbacks is destroyed.
+    simpler::dfx::ExecutionCoordinator dfx_execution_;
     // The host-built graph's owner. Not a device collector: nothing it holds
     // is written by the device, and no run boundary reads it.
     simpler::dfx::host_graph::HostGraphExporter host_graph_exporter_;

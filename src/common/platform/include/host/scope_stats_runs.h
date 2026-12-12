@@ -163,13 +163,16 @@ struct Collection {
 };
 
 struct ExecutionReceipt {
-    uint32_t archive_index{0};
+    RecordBlocks records;
     uint64_t received_buffers{0};
     uint64_t retired_buffers{0};
     uint64_t received_records{0};
     uint64_t retired_records{0};
     uint64_t retained_records{0};
 };
+
+inline constexpr size_t kExecutionReceiptBytes =
+    sizeof(std::pair<const uint64_t, ExecutionReceipt>) + 4 * sizeof(void *);
 
 /**
  * One run's whole artifact, owned by the writer thread once it is handed over.
@@ -186,13 +189,10 @@ struct RunExport {
     DeviceSnapshot device{};
     Collection collection{};
     RecordBlocks records{};
-    bool partition_executions{false};
     std::map<uint64_t, ExecutionReceipt> executions;
-    std::vector<DfxExecutionEndRecord> execution_ends;
     size_t execution_metadata_bytes{0};
 
     size_t release() noexcept {
-        std::vector<DfxExecutionEndRecord>().swap(execution_ends);
         executions.clear();
         return records.release() + std::exchange(execution_metadata_bytes, 0);
     }

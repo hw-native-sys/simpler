@@ -51,6 +51,8 @@ namespace fs = std::filesystem;
 
 namespace {
 
+using simpler::dfx::PublishResult;
+
 void *retained_alloc(size_t size) { return profiler_test_calloc(size); }
 
 int retained_free(void *ptr) {
@@ -232,6 +234,34 @@ struct RetainedArgsDumpFixture {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         return stats().open_collected_records >= records;
+    }
+
+    void replay(DfxExecutionEndQueue &queue, uint64_t key, uint32_t args) {
+        auto reset_device = RAIIScopeGuard([] {
+            simpler::dfx::device_execution::current = {};
+        });
+        set_platform_run_result(0, 91200 + queue.tail);
+        ASSERT_EQ(
+            simpler::dfx::device_execution::begin(
+                reinterpret_cast<uint64_t>(&queue), key, dfx_feature_bit(DfxExecutionFeature::ArgsDump)
+            ),
+            0
+        );
+        dump_args_init(1, DumpArgsLevel::FULL);
+        for (uint32_t i = 0; i < args; ++i)
+            record_tensor(750, i);
+        dump_args_flush(kLane);
+        finish_dfx_execution_aicpu(0);
+    }
+
+    PublishResult publish(const DfxExecutionEndRecord &end) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto result = collector.publish_execution(end);
+            if (result != PublishResult::Pending) return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return PublishResult::Pending;
     }
 };
 
@@ -833,31 +863,13 @@ TEST(ArgsDumpRetainedRuns, DeviceEndKeepsEachReplayPayloadInItsOwnArtifact) {
     const auto prefix = fx.root.prefix("capture");
     ASSERT_TRUE(fx.collector.begin_recorded_window(key, prefix.string(), DumpArgsLevel::FULL));
     DfxExecutionEndQueue queue{};
-    auto reset_device = RAIIScopeGuard([] {
-        simpler::dfx::device_execution::current = {};
-    });
     for (int execution : {1, 2, 3}) {
-        set_platform_run_result(0, 91200 + execution);
-        ASSERT_EQ(
-            simpler::dfx::device_execution::begin(
-                reinterpret_cast<uint64_t>(&queue), key, dfx_feature_bit(DfxExecutionFeature::ArgsDump)
-            ),
-            0
-        );
-        dump_args_init(1, DumpArgsLevel::FULL);
-        if (execution != 2) {
-            std::fill(fx.tensor.begin(), fx.tensor.end(), execution);
-            fx.record_tensor(750, 0);
-        }
-        dump_args_flush(kLane);
-        finish_dfx_execution_aicpu(0);
+        std::fill(fx.tensor.begin(), fx.tensor.end(), execution);
+        ASSERT_NO_FATAL_FAILURE(fx.replay(queue, key, execution == 2 ? 0 : 1));
     }
-    const std::vector<DfxExecutionEndRecord> ends(queue.records, queue.records + 3);
-    ASSERT_EQ(fx.collector.close_execution_window(key, ends), 0);
-    std::string error;
-    ASSERT_TRUE(fx.flush(&error)) << error;
-    EXPECT_FALSE(fs::exists(fx.root.manifest("capture")));
     for (int execution : {1, 2, 3}) {
+        ASSERT_EQ(fx.publish(queue.records[execution - 1]), PublishResult::Published);
+        ASSERT_TRUE(fx.collector.recorded_window_open(key));
         const auto dir = fx.root.run_dir("capture") / "recording_0" / ("execution_" + std::to_string(execution));
         const auto manifest = read_file(dir / "args_dump.json");
         EXPECT_EQ(manifest_number(manifest, "execution_sequence"), execution);
@@ -872,34 +884,138 @@ TEST(ArgsDumpRetainedRuns, DeviceEndKeepsEachReplayPayloadInItsOwnArtifact) {
         }
     }
 
+    EXPECT_EQ(fx.collector.publish_execution(queue.records[2]), PublishResult::Failed);
+    ASSERT_EQ(fx.collector.close_execution_window(key), 0);
+    std::string error;
+    ASSERT_TRUE(fx.flush(&error)) << error;
+    EXPECT_FALSE(fs::exists(fx.root.manifest("capture")));
     constexpr uint64_t unused = DFX_RECORDING_KEY_TAG | 2;
     ASSERT_TRUE(fx.collector.begin_recorded_window(unused, fx.root.prefix("unused").string(), DumpArgsLevel::FULL));
-    ASSERT_EQ(fx.collector.close_execution_window(unused, {}), 0);
+    ASSERT_EQ(fx.collector.close_execution_window(unused), 0);
     ASSERT_TRUE(fx.flush(&error)) << error;
     EXPECT_TRUE(fs::is_empty(fx.root.run_dir("unused")));
 }
 
-TEST(ArgsDumpRetainedRuns, CompletionMetadataOverBudgetDoesNotHoldTheRecordedWindow) {
+TEST(ArgsDumpRetainedRuns, EachReplayReturnsItsBudgetWhileTheRecordingStaysOpen) {
     constexpr size_t budget_bytes = simpler::dfx::runs::kMinWorkingSetBytes + (1u << 20);
     RetainedArgsDumpFixture fx("args-end-budget", budget_bytes);
     constexpr uint64_t key = DFX_RECORDING_KEY_TAG | 1;
     ASSERT_TRUE(fx.collector.begin_recorded_window(key, fx.root.prefix("capture").string(), DumpArgsLevel::FULL));
-
-    std::vector<DfxExecutionEndRecord> ends(budget_bytes / sizeof(DfxExecutionEndRecord) + 1);
-    for (size_t i = 0; i < ends.size(); ++i) {
-        ends[i].execution_sequence = i + 1;
-        ends[i].recording_key = key;
-        ends[i].enabled_features = dfx_feature_bit(DfxExecutionFeature::ArgsDump);
+    const auto baseline = fx.stats().charged_bytes;
+    DfxExecutionEndQueue queue{};
+    fx.collector.hold_retained_writer_for_test(true);
+    for (size_t i = 0; i < 4 * DFX_EXECUTION_END_CAPACITY; ++i) {
+        const uint32_t args = i == 0 ? 100 : 2;
+        ASSERT_NO_FATAL_FAILURE(fx.replay(queue, key, args));
+        const auto &end = queue.records[i % DFX_EXECUTION_END_CAPACITY];
+        if (i == 0) {
+            ASSERT_TRUE(fx.wait_for_collected(args));
+            EXPECT_GT(fx.stats().charged_bytes, baseline);
+            EXPECT_EQ(fx.collector.publish_execution(end), PublishResult::Pending);
+            EXPECT_TRUE(fs::is_empty(fx.root.run_dir("capture")));
+            fx.collector.hold_retained_writer_for_test(false);
+        }
+        ASSERT_EQ(fx.publish(end), PublishResult::Published) << i;
+        const auto dir = fx.root.run_dir("capture") / "recording_0" / ("execution_" + std::to_string(i + 1));
+        EXPECT_EQ(fs::file_size(dir / "args.bin"), args * kTensorBytes);
+        EXPECT_EQ(manifest_number(read_file(dir / "args_dump.json"), "bin_offset"), 0);
+        queue.head = queue.tail;
+        EXPECT_EQ(fx.stats().charged_bytes, baseline) << i;
     }
-    ASSERT_EQ(fx.collector.close_execution_window(key, ends), 0);
+    ASSERT_EQ(fx.collector.close_execution_window(key), 0);
+    std::string error;
+    EXPECT_TRUE(fx.flush(&error)) << error;
+}
+
+TEST(ArgsDumpRetainedRuns, EndWaitsForRetiredHandoffAndPublishesTheLossOnce) {
+    RetainedArgsDumpFixture fx("args-end-retired");
+    constexpr uint64_t key = DFX_RECORDING_KEY_TAG | 1;
+    ASSERT_TRUE(fx.collector.begin_recorded_window(key, fx.root.prefix("capture").string(), DumpArgsLevel::FULL));
+    const auto baseline = fx.stats().charged_bytes;
+    DfxExecutionEndRecord end{};
+    end.recording_key = key;
+    end.execution_sequence = 1;
+    end.enabled_features = dfx_feature_bit(DfxExecutionFeature::ArgsDump);
+    dfx_feature_end(end, DfxExecutionFeature::ArgsDump).published_buffers = 1;
+    EXPECT_EQ(fx.collector.publish_execution(end), PublishResult::Pending);
+    EXPECT_TRUE(fs::is_empty(fx.root.run_dir("capture")));
+
+    DumpReadyBufferInfo info{};
+    info.recording_key = key;
+    info.execution_sequence = 1;
+    info.record_count = 2;
+    fx.collector.on_handoff_retired({true, info});
+    EXPECT_EQ(fx.collector.publish_execution(end), PublishResult::Failed);
+    EXPECT_EQ(fx.stats().charged_bytes, baseline);
+    const auto path = fx.root.run_dir("capture") / "recording_0/execution_1/args_dump.json";
+    const auto manifest = read_file(path);
+    EXPECT_EQ(manifest_string(manifest, "collection_verdict"), "published_short");
+    EXPECT_EQ(manifest_number(manifest, "metadata_discarded_records"), 2);
+    fx.collector.on_handoff_retired({true, info});
+    EXPECT_EQ(fx.stats().charged_bytes, baseline);
+    EXPECT_EQ(read_file(path), manifest);
+    ASSERT_EQ(fx.collector.close_execution_window(key), 0);
     std::string error;
     EXPECT_FALSE(fx.flush(&error));
-    EXPECT_NE(error.find("execution-end metadata exceeded the host budget"), std::string::npos) << error;
-    EXPECT_FALSE(fx.collector.recorded_window_open(key));
-    EXPECT_FALSE(fs::exists(fx.root.run_dir("capture") / "recording_0"));
+}
 
-    ASSERT_TRUE(fx.collector.begin_recorded_window(
-        DFX_RECORDING_KEY_TAG | 2, fx.root.prefix("future").string(), DumpArgsLevel::FULL
-    ));
-    EXPECT_EQ(fx.collector.close_execution_window(DFX_RECORDING_KEY_TAG | 2, {}), 0);
+TEST(ArgsDumpRetainedRuns, UnmatchedExecutionFailsCloseAndReleasesItsReceipts) {
+    RetainedArgsDumpFixture fx("args-end-orphan");
+    constexpr uint64_t key = DFX_RECORDING_KEY_TAG | 1;
+    ASSERT_TRUE(fx.collector.begin_recorded_window(key, fx.root.prefix("capture").string(), DumpArgsLevel::FULL));
+    const auto baseline = fx.stats().charged_bytes;
+    DumpReadyBufferInfo info{};
+    info.recording_key = key;
+    info.execution_sequence = 1;
+    fx.collector.on_handoff_retired({true, info});
+    EXPECT_GT(fx.stats().charged_bytes, baseline);
+    ASSERT_EQ(fx.collector.close_execution_window(key), 0);
+    std::string error;
+    EXPECT_FALSE(fx.flush(&error));
+    EXPECT_FALSE(fx.collector.recorded_window_open(key));
+    EXPECT_EQ(fx.stats().charged_bytes, baseline);
+    EXPECT_TRUE(fs::is_empty(fx.root.run_dir("capture")));
+}
+
+TEST(ArgsDumpRetainedRuns, ClosingWithAnUnsettledEndReportsMissingBuffers) {
+    RetainedArgsDumpFixture fx("args-end-missing");
+    constexpr uint64_t key = DFX_RECORDING_KEY_TAG | 1;
+    ASSERT_TRUE(fx.collector.begin_recorded_window(key, fx.root.prefix("capture").string(), DumpArgsLevel::FULL));
+    const auto baseline = fx.stats().charged_bytes;
+    DfxExecutionEndRecord end{};
+    end.recording_key = key;
+    end.execution_sequence = 1;
+    end.enabled_features = dfx_feature_bit(DfxExecutionFeature::ArgsDump);
+    dfx_feature_end(end, DfxExecutionFeature::ArgsDump).published_buffers = 1;
+    EXPECT_EQ(fx.collector.publish_execution(end), PublishResult::Pending);
+    ASSERT_EQ(fx.collector.close_execution_window(key), 0);
+    std::string error;
+    EXPECT_FALSE(fx.flush(&error));
+    EXPECT_EQ(fx.stats().charged_bytes, baseline);
+    EXPECT_TRUE(fs::is_empty(fx.root.run_dir("capture")));
+}
+
+TEST(ArgsDumpRetainedRuns, WriteFailureReleasesTheExecutionAndAllowsTheNextReplay) {
+    RetainedArgsDumpFixture fx("args-end-write-failure");
+    constexpr uint64_t key = DFX_RECORDING_KEY_TAG | 1;
+    ASSERT_TRUE(fx.collector.begin_recorded_window(key, fx.root.prefix("capture").string(), DumpArgsLevel::FULL));
+    const auto baseline = fx.stats().charged_bytes;
+    DfxExecutionEndQueue queue{};
+    const auto root = fx.root.run_dir("capture");
+    ASSERT_TRUE(fs::remove(root));
+    ASSERT_TRUE(std::ofstream(root).good());
+    for (int execution : {1, 2}) {
+        ASSERT_NO_FATAL_FAILURE(fx.replay(queue, key, 1));
+        EXPECT_EQ(
+            fx.publish(queue.records[execution - 1]), execution == 1 ? PublishResult::Failed : PublishResult::Published
+        );
+        EXPECT_EQ(fx.stats().charged_bytes, baseline);
+        if (execution == 1) ASSERT_TRUE(fs::remove(root));
+    }
+    EXPECT_FALSE(fs::exists(root / "recording_0/execution_1/args_dump.json"));
+    EXPECT_TRUE(fs::exists(root / "recording_0/execution_2/args_dump.json"));
+    ASSERT_EQ(fx.collector.close_execution_window(key), 0);
+    std::string error;
+    EXPECT_FALSE(fx.flush(&error));
+    EXPECT_NE(error.find("write_failed=1"), std::string::npos) << error;
 }

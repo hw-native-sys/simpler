@@ -16,6 +16,7 @@
 #include <limits>
 #include <utility>
 #include <string>
+#include <thread>
 #include <vector>
 namespace native_admission_transport {
 struct AsyncCopy {
@@ -100,7 +101,10 @@ struct Control {
     std::vector<void *> observed_streams;
     bool events_complete{true};
     bool recording_active{false};
+    // CANN capture modes belong to the thread that exchanges them.
+    std::thread::id caller_thread{std::this_thread::get_id()};
     size_t capture_mode_exchanges{0};
+    size_t reader_capture_mode_exchanges{0};
     size_t fail_capture_mode_exchange{0};
     int event_wait_rc{0};
     std::vector<std::pair<void *, const void *>> uploads;

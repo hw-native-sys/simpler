@@ -1243,14 +1243,21 @@ recording's data for collection or publication. The fixed-output path writes
 `swimlane-*/records_e<sequence>.json`. Optional Host STRACE provenance lets the
 converter place these traces on the Host timeline.
 
-Recording a Kernel model prepares the launch without running it, and its
-recording key stays fixed across all replays. Caller-stream eager and each
-replay publish independently as `swimlane-*/records_e<sequence>.json` when the
-application finalizes and flushes diagnostics. A model destroyed before its
-first replay produces zero device execution files. Its one-time Host
-preparation, when available, is shared across the model's traces.
+A Kernel model keeps one recording key across replays. For caller-stream eager
+and each replay, the Host service waits until the number of received and
+retired buffers matches the count in the END. Since the END and data travel on
+separate queues, either can arrive first. The service writes
+`swimlane-*/records_e<sequence>.json` as soon as that execution settles, even
+when it has no task records. It then releases the execution's rows and
+receipts while the recording remains open for later replays. Transport loss
+or dropped records result in a partial trace and a diagnostics flush error.
 
-Convert that file with the same command:
+When Host preparation records are available, the service writes
+`host_preparation.json` once alongside the first trace. If the model closes
+before its first replay, it writes the preparation alone. Data received
+without a matching END causes a diagnostics flush error at close.
+
+Convert an execution file with the same command:
 
 ```bash
 python -m simpler_setup.tools.swimlane_converter path/to/records_e1.json -o observations.json
