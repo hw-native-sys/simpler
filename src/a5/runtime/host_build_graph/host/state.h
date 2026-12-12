@@ -432,8 +432,7 @@ inline int publish_calendar_state(
             auto signature = make_calendar_key(*runtime, inputs, task_metadata);
             {
                 const std::scoped_lock lock(cache->mutex);
-                auto &signatures = cache->outer_signatures;
-                outer_signature_id = signatures.try_emplace(std::move(signature), signatures.size()).first->second;
+                outer_signature_id = cache->intern_outer_signature(std::move(signature));
             }
             if (phase_group != nullptr || !graph.invocations.empty())
                 calendar_phase_detail::use_sampled_ordinary_placement(
@@ -502,8 +501,8 @@ inline int publish_calendar_state(
             event.kind = static_cast<CalendarKeyKind>(key.front());
             if (log_cache_events) event.key_id = calendar_key_id(key);
             std::unique_lock<std::mutex> lock(cache->mutex);
-            if (const auto found = cache->plans.find(key); found != cache->plans.end()) {
-                entry.plan = found->second.plan;
+            if (const auto *found = cache->plans.find_and_touch(key); found != nullptr) {
+                entry.plan = found->plan;
                 event.status = "HIT";
                 continue;
             }

@@ -15,8 +15,10 @@
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -113,15 +115,17 @@ inline bool calendar_sample_cohort(const TaskInput &task) {
 struct CalendarCohortSamples {
     uint64_t group_id{0};
     uint64_t seed_id{0};
+    uint64_t last_seen_epoch{0};
     std::vector<std::vector<CalendarRowCost>> observations;
 
-    void add(uint64_t group, uint64_t seed, std::vector<CalendarRowCost> sample) {
+    void add(uint64_t group, uint64_t seed, std::vector<CalendarRowCost> sample, uint64_t epoch = 0) {
         if (group_id != group || seed_id != seed ||
             (!observations.empty() && observations.front().size() != sample.size())) {
             observations.clear();
             group_id = group;
             seed_id = seed;
         }
+        last_seen_epoch = epoch;
         observations.push_back(std::move(sample));
     }
 };
@@ -160,14 +164,285 @@ inline std::vector<CalendarRowCost> calendar_cohort_costs(
     return costs;
 }
 
+struct PairUint64Hash {
+    size_t operator()(const std::pair<uint64_t, uint64_t> &value) const {
+        const uint64_t pair[2]{value.first, value.second};
+        return static_cast<size_t>(calendar_fingerprint(pair, sizeof(pair)));
+    }
+};
+
+// Fixed-capacity LRU map storing each key once inside its list node so
+// pointer/reference lookups remain valid across splices while the caller holds
+// the owning mutex.
+template <class Key, class Value, class Hash = std::hash<Key>>
+class BoundedLruMap {
+public:
+    explicit BoundedLruMap(size_t max_entries = 128) :
+        max_entries_(std::max<size_t>(1, max_entries)) {}
+    BoundedLruMap(const BoundedLruMap &) = delete;
+    BoundedLruMap &operator=(const BoundedLruMap &) = delete;
+
+    size_t size() const { return entries_.size(); }
+    bool empty() const { return entries_.empty(); }
+    size_t max_entries() const { return max_entries_; }
+
+    void set_max_entries(size_t limit) {
+        max_entries_ = std::max<size_t>(1, limit);
+        evict_excess([](const Key &, const Value &) {});
+    }
+
+    size_t count(const Key &key) const { return index_.count(&key); }
+
+    const Value *find(const Key &key) const {
+        const auto it = index_.find(&key);
+        return it == index_.end() ? nullptr : &it->second->second;
+    }
+
+    Value *find(const Key &key) {
+        const auto it = index_.find(&key);
+        return it == index_.end() ? nullptr : &it->second->second;
+    }
+
+    Value *find_and_touch(const Key &key) {
+        const auto it = index_.find(&key);
+        if (it == index_.end()) return nullptr;
+        entries_.splice(entries_.begin(), entries_, it->second);
+        return &it->second->second;
+    }
+
+    const Value &at(const Key &key) const {
+        const auto *value = find(key);
+        if (value == nullptr) throw std::out_of_range("BoundedLruMap::at");
+        return *value;
+    }
+
+    Value &at(const Key &key) {
+        auto *value = find(key);
+        if (value == nullptr) throw std::out_of_range("BoundedLruMap::at");
+        return *value;
+    }
+
+    template <class OnEvict, class... Args>
+    std::pair<Value *, bool> try_emplace_with_evict(Key key, OnEvict &&on_evict, Args &&...args) {
+        if (auto *existing = find_and_touch(key); existing != nullptr) return {existing, false};
+        entries_.emplace_front(
+            std::piecewise_construct, std::forward_as_tuple(std::move(key)),
+            std::forward_as_tuple(std::forward<Args>(args)...)
+        );
+        try {
+            index_.emplace(&entries_.front().first, entries_.begin());
+        } catch (...) {
+            entries_.pop_front();
+            throw;
+        }
+        evict_excess(std::forward<OnEvict>(on_evict));
+        return {&entries_.front().second, true};
+    }
+
+    template <class... Args>
+    std::pair<Value *, bool> try_emplace(Key key, Args &&...args) {
+        return try_emplace_with_evict(std::move(key), [](const Key &, const Value &) {}, std::forward<Args>(args)...);
+    }
+
+    std::pair<Value *, bool> emplace(Key key, Value value) { return try_emplace(std::move(key), std::move(value)); }
+
+    Value &insert_or_assign(Key key, Value value) {
+        if (auto *existing = find_and_touch(key); existing != nullptr) {
+            *existing = std::move(value);
+            return *existing;
+        }
+        return *try_emplace(std::move(key), std::move(value)).first;
+    }
+
+    Value &get_or_emplace(Key key) { return *try_emplace(std::move(key)).first; }
+
+    bool erase(const Key &key) {
+        const auto it = index_.find(&key);
+        if (it == index_.end()) return false;
+        const auto entry = it->second;
+        index_.erase(it);
+        entries_.erase(entry);
+        return true;
+    }
+
+    const Value *oldest() const { return entries_.empty() ? nullptr : &entries_.back().second; }
+
+    bool pop_oldest() {
+        if (entries_.empty()) return false;
+        index_.erase(&entries_.back().first);
+        entries_.pop_back();
+        return true;
+    }
+
+    void clear() {
+        index_.clear();
+        entries_.clear();
+    }
+
+private:
+    using EntryList = std::list<std::pair<Key, Value>>;
+    using EntryIterator = typename EntryList::iterator;
+
+    struct KeyPtrHash {
+        size_t operator()(const Key *key) const { return Hash{}(*key); }
+    };
+    struct KeyPtrEqual {
+        bool operator()(const Key *a, const Key *b) const { return *a == *b; }
+    };
+
+    template <class OnEvict>
+    void evict_excess(OnEvict &&on_evict) {
+        while (entries_.size() > max_entries_) {
+            const auto &victim = entries_.back();
+            on_evict(victim.first, victim.second);
+            index_.erase(&victim.first);
+            entries_.pop_back();
+        }
+    }
+
+    size_t max_entries_;
+    EntryList entries_;
+    std::unordered_map<const Key *, EntryIterator, KeyPtrHash, KeyPtrEqual> index_;
+};
+
+// Partition cached plans by CalendarKeyKind so churning ordinary-phase keys
+// cannot evict warm Graph bucket plans.
+class CalendarPlanCache {
+public:
+    static constexpr size_t DEFAULT_MAX_OUTER = 128;
+    static constexpr size_t DEFAULT_MAX_GRAPH_ARGS = 256;
+    static constexpr size_t DEFAULT_MAX_GRAPH_BUCKET = 512;
+
+    CalendarPlanCache() :
+        buckets_{
+            BoundedLruMap<CalendarKey, SampledCalendar, CalendarKeyHash>{DEFAULT_MAX_OUTER},
+            BoundedLruMap<CalendarKey, SampledCalendar, CalendarKeyHash>{DEFAULT_MAX_GRAPH_ARGS},
+            BoundedLruMap<CalendarKey, SampledCalendar, CalendarKeyHash>{DEFAULT_MAX_GRAPH_BUCKET},
+        } {}
+
+    CalendarPlanCache(const CalendarPlanCache &) = delete;
+    CalendarPlanCache &operator=(const CalendarPlanCache &) = delete;
+
+    size_t size() const { return buckets_[0].size() + buckets_[1].size() + buckets_[2].size(); }
+    size_t size(CalendarKeyKind kind) const { return bucket(kind).size(); }
+    size_t max_entries(CalendarKeyKind kind) const { return bucket(kind).max_entries(); }
+    void set_max_entries(CalendarKeyKind kind, size_t limit) { bucket(kind).set_max_entries(limit); }
+
+    size_t count(const CalendarKey &key) const { return bucket(key).count(key); }
+    const SampledCalendar *find(const CalendarKey &key) const { return bucket(key).find(key); }
+    SampledCalendar *find_and_touch(const CalendarKey &key) { return bucket(key).find_and_touch(key); }
+    const SampledCalendar &at(const CalendarKey &key) const { return bucket(key).at(key); }
+
+    std::pair<SampledCalendar *, bool> try_emplace(CalendarKey key, SampledCalendar value) {
+        return bucket(key).try_emplace(std::move(key), std::move(value));
+    }
+
+    std::pair<SampledCalendar *, bool> emplace(CalendarKey key, SampledCalendar value) {
+        return try_emplace(std::move(key), std::move(value));
+    }
+
+    bool erase(const CalendarKey &key) { return bucket(key).erase(key); }
+
+private:
+    static size_t bucket_index(CalendarKeyKind kind) {
+        switch (kind) {
+        case CalendarKeyKind::OUTER:
+            return 0;
+        case CalendarKeyKind::GRAPH_ARGS:
+            return 1;
+        case CalendarKeyKind::GRAPH_BUCKET:
+            return 2;
+        }
+        return 0;
+    }
+
+    static size_t bucket_index(const CalendarKey &key) {
+        return key.empty() ? 0 : bucket_index(static_cast<CalendarKeyKind>(key.front()));
+    }
+
+    BoundedLruMap<CalendarKey, SampledCalendar, CalendarKeyHash> &bucket(CalendarKeyKind kind) {
+        return buckets_[bucket_index(kind)];
+    }
+    const BoundedLruMap<CalendarKey, SampledCalendar, CalendarKeyHash> &bucket(CalendarKeyKind kind) const {
+        return buckets_[bucket_index(kind)];
+    }
+    BoundedLruMap<CalendarKey, SampledCalendar, CalendarKeyHash> &bucket(const CalendarKey &key) {
+        return buckets_[bucket_index(key)];
+    }
+    const BoundedLruMap<CalendarKey, SampledCalendar, CalendarKeyHash> &bucket(const CalendarKey &key) const {
+        return buckets_[bucket_index(key)];
+    }
+
+    std::array<BoundedLruMap<CalendarKey, SampledCalendar, CalendarKeyHash>, 3> buckets_;
+};
+
 struct CalendarCache {
+    static constexpr size_t DEFAULT_MAX_OUTER_SIGNATURES = 128;
+    static constexpr size_t DEFAULT_MAX_COHORT_SAMPLES = 64;
+    static constexpr size_t DEFAULT_COHORT_STALE_WINDOW = CalendarPlanCache::DEFAULT_MAX_GRAPH_BUCKET;
+    static constexpr size_t DEFAULT_MAX_ORDINARY_PLACEMENTS = 128;
+    static constexpr size_t DEFAULT_MAX_COLLECTIVE_PLACEMENTS = 128;
+
+    enum class CohortSampleStatus : uint8_t { Ready, Pending, Deferred };
+
     std::mutex mutex;
-    std::unordered_map<CalendarKey, uint64_t, CalendarKeyHash> outer_signatures;
+    // Monotonic ID prevents evicted outer signatures from colliding with plans
+    // or collective placements still keyed by earlier signature IDs.
+    uint64_t next_outer_signature_id{0};
+    uint64_t cohort_sample_epoch{0};
+    size_t cohort_stale_window{DEFAULT_COHORT_STALE_WINDOW};
+    BoundedLruMap<CalendarKey, uint64_t, CalendarKeyHash> outer_signatures{DEFAULT_MAX_OUTER_SIGNATURES};
     std::map<CalendarKey, std::weak_ptr<const CalendarPlan>> training;
-    std::unordered_map<CalendarKey, CalendarCohortSamples, CalendarKeyHash> cohort_samples;
-    std::unordered_map<CalendarKey, SampledCalendar, CalendarKeyHash> plans;
-    std::unordered_map<uint64_t, std::vector<uint32_t>> ordinary_phase_placements;
-    std::map<std::pair<uint64_t, uint64_t>, std::vector<uint32_t>> collective_phase_placements;
+    BoundedLruMap<CalendarKey, CalendarCohortSamples, CalendarKeyHash> cohort_samples{DEFAULT_MAX_COHORT_SAMPLES};
+    CalendarPlanCache plans;
+    BoundedLruMap<uint64_t, std::vector<uint32_t>> ordinary_phase_placements{DEFAULT_MAX_ORDINARY_PLACEMENTS};
+    BoundedLruMap<std::pair<uint64_t, uint64_t>, std::vector<uint32_t>, PairUint64Hash> collective_phase_placements{
+        DEFAULT_MAX_COLLECTIVE_PLACEMENTS
+    };
+
+    uint64_t intern_outer_signature(CalendarKey signature) {
+        if (const auto *existing = outer_signatures.find_and_touch(signature); existing != nullptr) return *existing;
+        const uint64_t id = next_outer_signature_id++;
+        outer_signatures.try_emplace_with_evict(
+            std::move(signature),
+            [&](const CalendarKey &, uint64_t evicted_id) {
+                ordinary_phase_placements.erase(evicted_id);
+            },
+            id
+        );
+        return id;
+    }
+
+    // Bounded admission for multi-rank cohort training: once admitted, an active
+    // key retains its slot until it collects CALENDAR_COHORT_SAMPLE_COUNT
+    // observations and publishes (freeing its slot). When full, new keys are
+    // deferred rather than evicting active entries, unless the oldest entry has
+    // gone unobserved for at least cohort_stale_window cohort finishes.
+    CohortSampleStatus record_cohort_sample(
+        const CalendarKey &key, uint64_t group, uint64_t seed, std::vector<CalendarRowCost> sample,
+        std::vector<std::vector<CalendarRowCost>> *complete_samples, size_t *observed_count
+    ) {
+        const uint64_t epoch = ++cohort_sample_epoch;
+        auto *pending = cohort_samples.find_and_touch(key);
+        if (pending == nullptr) {
+            if (cohort_samples.size() >= cohort_samples.max_entries()) {
+                const auto *tail = cohort_samples.oldest();
+                if (tail == nullptr || epoch < tail->last_seen_epoch ||
+                    epoch - tail->last_seen_epoch < cohort_stale_window) {
+                    if (observed_count != nullptr) *observed_count = 0;
+                    return CohortSampleStatus::Deferred;
+                }
+                cohort_samples.pop_oldest();
+            }
+            pending = cohort_samples.try_emplace(key).first;
+        }
+        pending->add(group, seed, std::move(sample), epoch);
+        if (observed_count != nullptr) *observed_count = pending->observations.size();
+        if (pending->observations.size() < CALENDAR_COHORT_SAMPLE_COUNT) return CohortSampleStatus::Pending;
+        if (complete_samples != nullptr) *complete_samples = std::move(pending->observations);
+        cohort_samples.erase(key);
+        return CohortSampleStatus::Ready;
+    }
 };
 
 inline std::shared_ptr<void> make_calendar_cache() { return std::make_shared<CalendarCache>(); }
@@ -379,15 +654,24 @@ struct CalendarTraining {
             }
             {
                 const std::scoped_lock lock(cache->mutex);
-                auto &pending = cache->cohort_samples[key];
-                pending.add(*sample_group, calendar_plan_id(*baseline), std::move(costs));
-                LOG_INFO(
-                    "A5 calendar: COHORT_SAMPLE count=%zu target=%zu pid=%d key=%016" PRIx64,
-                    pending.observations.size(), CALENDAR_COHORT_SAMPLE_COUNT, getpid(), calendar_key_id(key)
+                size_t observed_count = 0;
+                const auto status = cache->record_cohort_sample(
+                    key, *sample_group, calendar_plan_id(*baseline), std::move(costs), &complete_samples,
+                    &observed_count
                 );
-                if (pending.observations.size() < CALENDAR_COHORT_SAMPLE_COUNT) return;
-                complete_samples = std::move(pending.observations);
-                cache->cohort_samples.erase(key);
+                if (status == CalendarCache::CohortSampleStatus::Deferred) {
+                    LOG_INFO(
+                        "A5 calendar: COHORT_SAMPLE_DEFERRED size=%zu limit=%zu pid=%d key=%016" PRIx64,
+                        cache->cohort_samples.size(), cache->cohort_samples.max_entries(), getpid(),
+                        calendar_key_id(key)
+                    );
+                    return;
+                }
+                LOG_INFO(
+                    "A5 calendar: COHORT_SAMPLE count=%zu target=%zu pid=%d key=%016" PRIx64, observed_count,
+                    CALENDAR_COHORT_SAMPLE_COUNT, getpid(), calendar_key_id(key)
+                );
+                if (status != CalendarCache::CohortSampleStatus::Ready) return;
             }
             costs = calendar_cohort_costs(tasks, shape, complete_samples);
         } else {
