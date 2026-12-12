@@ -120,12 +120,12 @@ public:
     // hand back. launch_run() readies the pair under the execution claim.
     void mark_run_streams_stale() override { run_streams_.mark_stale(); }
 
-    // A Program successor takes its own pair. A shared/caller successor must
-    // still wait for a stale shared Core stream to be replaceable.
+    // Kernel uses its context-owned hidden streams. Program successors use
+    // their pool and wait for a stale shared Core stream to be replaceable.
     bool ready_to_join_launch() const override {
+        if (execution_mode_latch().is_kernel()) return borrowed_run_streams().ready();
         const auto &shared = run_streams_.shared_pair();
-        return (!execution_mode_latch().is_kernel() && shared.live_owner_count() == 0) ||
-               !shared.aicore_replacement_pending();
+        return shared.live_owner_count() == 0 || !shared.aicore_replacement_pending();
     }
 
     // Boundary markers may have been recorded on any owned pair. All pairs must

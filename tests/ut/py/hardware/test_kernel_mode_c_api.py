@@ -749,6 +749,12 @@ def _run_borrowed_bringup(arch: str, runtime: str, device_id: int):
             )  # fmt: skip
             == 0
         )
+        if arch == "a2a3":
+            # Readiness belongs to the hidden Kernel streams, not the unused
+            # Program stream pool. Closing the context must revoke it.
+            lib.supports_joined_native_launch_ctx.argtypes = [ctypes.c_void_p]
+            lib.supports_joined_native_launch_ctx.restype = ctypes.c_int
+            assert lib.supports_joined_native_launch_ctx(ctx) == 1
         # The claim is exclusive for the context's whole life.
         assert (
             lib.simpler_init(
@@ -769,6 +775,8 @@ def _run_borrowed_bringup(arch: str, runtime: str, device_id: int):
         )
         assert lib.finalize_device(ctx) == 0
         closed = True
+        if arch == "a2a3":
+            assert lib.supports_joined_native_launch_ctx(ctx) == 0
     finally:
         # Destroying after a clean close is allowed; an unclosed kernel
         # context would be refused and leaked instead.

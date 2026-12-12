@@ -7008,6 +7008,61 @@ public:
         return FencedCompletionRunner::launch_execution_impl(prepared, std::move(permit));
     }
 };
+
+// CPU submission leaves over real Kernel init, prepare, ordering and retirement.
+class JoinedKernelArenaRunner : public ColdKernelRunner {
+public:
+    std::function<void()> at_submission;
+    size_t cross_run_waits{0};
+    NativeRunJoin last_join{};
+    void *last_predecessor_boundary{nullptr};
+
+    LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) override {
+        ++launch_calls;
+        if (at_submission) at_submission();
+        prepared.streams = borrowed_run_streams();
+        const int rc = arm_run_fence(prepared);
+        if (rc != 0) return {rc, LaunchProgress::NotStarted, {}};
+        return exact_launch_transaction(
+            prepared.identity, std::move(permit),
+            [&](LaunchProgressSink &sink) {
+                if (prepared.join.predecessor_owner != nullptr) {
+                    void *boundary = nullptr;
+                    int wait_rc = open_cross_run_wait(prepared, &boundary);
+                    if (wait_rc != 0) return wait_rc;
+                    wait_rc = aclrtStreamWaitEvent(prepared.streams.aicpu, boundary);
+                    sink.mark_submitted();
+                    const int commit_rc = commit_boundary_wait(QueuedStreamWaits::Shape::CrossRun, prepared);
+                    if (wait_rc != 0) return wait_rc;
+                    if (commit_rc != 0) return commit_rc;
+                    wait_rc = record_cross_run_proof(prepared, prepared.streams.aicpu);
+                    if (wait_rc != 0) return wait_rc;
+                    ++cross_run_waits;
+                    last_join = prepared.join;
+                    last_predecessor_boundary = boundary;
+                }
+                const int entry_rc = queue_run_entry(prepared, sink);
+                if (entry_rc != 0) return entry_rc;
+                sink.mark_submitted();
+                return record_run_boundary(prepared, RunCompletionFence::StreamRole::Aicore);
+            },
+            [&](LaunchProgressSink &sink) {
+                void *boundary = nullptr;
+                int wait_rc = open_own_boundary_wait(prepared, &boundary);
+                if (wait_rc != 0) return wait_rc;
+                wait_rc = aclrtStreamWaitEvent(prepared.streams.aicpu, boundary);
+                sink.mark_submitted();
+                const int commit_rc = commit_boundary_wait(QueuedStreamWaits::Shape::Own, prepared);
+                if (wait_rc != 0) return wait_rc;
+                if (commit_rc != 0) return commit_rc;
+                const int boundary_rc = record_run_boundary(prepared, RunCompletionFence::StreamRole::Aicpu);
+                if (boundary_rc != 0) return boundary_rc;
+                if (prepared.joinable_boundary) note_whole_operator_boundary(prepared);
+                return queue_caller_exit(prepared);
+            }
+        );
+    }
+};
 }  // namespace
 
 TEST_F(NativeAdmissionTest, ProgramPreparationInitializesArenaWithoutManualOptIn) {
@@ -7344,6 +7399,303 @@ TEST_F(NativeAdmissionTest, JoinedA3TmrPrepareKeepsInitializedArenaResident) {
     runner.release_native_run_reservation(&successor);
     runner.release_native_run(&owner);
     runner.release_native_run_reservation(&owner);
+}
+
+TEST_F(NativeAdmissionTest, KernelSuccessorReusesOnlyItsOrderedInitializedArena) {
+    if constexpr (!PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE ||
+                  std::string_view(SIMPLER_RUNTIME_NAME) != "tensormap_and_ringbuffer")
+        GTEST_SKIP() << "A3 TMR Kernel only";
+    Runner runner;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL), 0);
+    std::array<uint8_t, 64> source{}, target{};
+    source.fill(19);
+    cache_arena_region(runner, target.data(), source.data(), source.size());
+    const auto image = cached_arena_region(runner);
+    runner.configure_arena_initialization(0, true);
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    int owner = 0, successor = 0;
+    const NativeRunIdentity identity{90, 90, 90, 0};
+    const NativeRunIdentity next_identity{91, 91, 91, 1};
+    LaunchPermit permit, next_permit;
+    ASSERT_TRUE(runner.try_reserve_native_run(&owner, 0, 0, true));
+    ASSERT_TRUE(runner.try_acquire_native_run(&owner, identity, &permit));
+    ASSERT_TRUE(runner.try_reserve_native_run(&successor, 1, 0, true));
+    runner.configure_arena_initialization(1, true);
+    target.fill(31);
+    const auto uploads = control().uploads.size();
+    ASSERT_EQ(runner.stage_launch_metadata(1, &image, 1, nullptr), 0);
+    EXPECT_EQ(runner.result_storage(1).args.staged_launch_metadata.size(), 0u);
+    EXPECT_EQ(control().uploads.size(), uploads);
+    EXPECT_EQ(target.front(), 31);
+
+    const NativeRunJoin wrong_generation{&owner, NativeRunIdentity{90, 89, 90, 0}};
+    EXPECT_FALSE(runner.try_acquire_native_run(&successor, next_identity, &next_permit, &wrong_generation));
+    const NativeRunJoin join{&owner, identity};
+    ASSERT_TRUE(runner.try_acquire_native_run(&successor, next_identity, &next_permit, &join));
+    EXPECT_EQ(runner.revalidate_reused_arena(1), 0);
+    EXPECT_EQ(control().uploads.size(), uploads);
+
+    runner.invalidate_arena_initialization();
+    EXPECT_EQ(runner.revalidate_reused_arena(1), PTO_RUNTIME_ERR_UNSUPPORTED);
+    EXPECT_EQ(control().uploads.size(), uploads);
+    EXPECT_EQ(target.front(), 31);
+    runner.release_native_run(&owner);
+    runner.release_native_run_reservation(&owner);
+    EXPECT_EQ(runner.revalidate_reused_arena(1), 0);
+    EXPECT_EQ(control().uploads.size(), uploads + 1);
+    EXPECT_EQ(target, source);
+    runner.release_native_run(&successor);
+    runner.release_native_run_reservation(&successor);
+}
+
+TEST_F(NativeAdmissionTest, KernelSuccessorRejectsReplacedArenaGeneration) {
+    if constexpr (!PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE ||
+                  std::string_view(SIMPLER_RUNTIME_NAME) != "tensormap_and_ringbuffer")
+        GTEST_SKIP() << "A3 TMR Kernel only";
+    Runner runner;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL), 0);
+    std::array<uint8_t, 64> source{}, target{}, replacement{};
+    cache_arena_region(runner, target.data(), source.data(), source.size());
+    const auto image = cached_arena_region(runner);
+    runner.configure_arena_initialization(0, true);
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    int owner = 0, successor = 0;
+    const NativeRunIdentity identity{90, 90, 90, 0};
+    const NativeRunIdentity next_identity{91, 91, 91, 1};
+    LaunchPermit permit, next_permit;
+    ASSERT_TRUE(runner.try_reserve_native_run(&owner, 0, 0, true));
+    ASSERT_TRUE(runner.try_acquire_native_run(&owner, identity, &permit));
+    ASSERT_TRUE(runner.try_reserve_native_run(&successor, 1, 0, true));
+    runner.configure_arena_initialization(1, true);
+    ASSERT_EQ(runner.stage_launch_metadata(1, &image, 1, nullptr), 0);
+    EXPECT_EQ(runner.result_storage(1).args.staged_launch_metadata.size(), 0u);
+    cache_arena_region(runner, target.data(), replacement.data(), replacement.size());
+    const NativeRunJoin join{&owner, identity};
+    ASSERT_TRUE(runner.try_acquire_native_run(&successor, next_identity, &next_permit, &join));
+    const auto uploads = control().uploads.size();
+    EXPECT_EQ(runner.revalidate_reused_arena(1), PTO_RUNTIME_ERR_INVALID_STATE);
+    EXPECT_EQ(control().uploads.size(), uploads);
+    runner.release_native_run(&owner);
+    runner.release_native_run_reservation(&owner);
+    EXPECT_EQ(runner.revalidate_reused_arena(1), PTO_RUNTIME_ERR_INVALID_STATE);
+    EXPECT_EQ(control().uploads.size(), uploads);
+    runner.release_native_run(&successor);
+    runner.release_native_run_reservation(&successor);
+}
+
+TEST_F(NativeAdmissionTest, InitializedKernelSuccessorPreparesAndLaunchesBehindItsExactPredecessor) {
+    if constexpr (!PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE ||
+                  std::string_view(SIMPLER_RUNTIME_NAME) != "tensormap_and_ringbuffer")
+        GTEST_SKIP() << "A3 TMR Kernel only";
+    JoinedKernelArenaRunner runner;
+    ASSERT_EQ(initialize_cold_kernel_runner(runner, 2), 0);
+    ASSERT_EQ(runner.kernel_execution_state().mark_ready_enqueued(), 0);
+    Attempt pred(runner, 0, 10200), succ(runner, 1, 10201);
+    for (Attempt *attempt : {&pred, &succ}) {
+        attempt->args.tensor(0).address_space = AddressSpace::DEVICE;
+        attempt->args.tensor(0).transfer = TensorTransfer::NONE;
+        attempt->descriptor.joinable_boundary = 1;
+    }
+    int caller;
+    ASSERT_EQ(pred.prepare(), 0);
+    const auto *arena = runner.acquire_pooled_runtime_arena(0);
+    ASSERT_NE(arena, nullptr);
+    ASSERT_TRUE(runner.result_storage(0).args.arena_initialization_enabled);
+    ASSERT_EQ(arena_upload_count(arena), 1u);
+    ASSERT_EQ(simpler_launch_run_on_stream(&runner, pred.storage, &caller, nullptr), 0);
+    auto *pred_state = static_cast<NativeRunContext<DeviceRunnerBase> *>(pred.storage);
+    const auto identity = pred_state->identity();
+    const auto boundary = runner.boundary_events(identity)[0];
+    ASSERT_NE(boundary, nullptr);
+    ASSERT_TRUE(runner.has_whole_operator_boundary(identity));
+
+    ASSERT_EQ(succ.prepare(), 0);
+    const auto &args = runner.result_storage(1).args;
+    EXPECT_TRUE(args.arena_initialization_enabled);
+    EXPECT_EQ(args.staged_launch_metadata.size(), 0u);
+    EXPECT_EQ(args.reused_arena_image.region.device_target, arena);
+    EXPECT_NE(args.reused_arena_image.region.host_source, nullptr);
+    EXPECT_GT(args.reused_arena_image.region.bytes, 0u);
+    EXPECT_EQ(arena_upload_count(arena), 1u);
+    // This API supplies the caller stream and invokes simpler_launch_run_joined.
+    ASSERT_EQ(simpler_launch_run_on_stream(&runner, succ.storage, &caller, pred.storage), 0);
+    EXPECT_EQ(runner.launch_calls, 2);
+    EXPECT_EQ(runner.cross_run_waits, 1u);
+    EXPECT_EQ(runner.last_join.predecessor_owner, pred_state);
+    EXPECT_TRUE(runner.last_join.predecessor_identity == identity);
+    EXPECT_EQ(runner.last_predecessor_boundary, boundary);
+    EXPECT_EQ(runner.native_run_claim_count(), 2u);
+    EXPECT_EQ(arena_upload_count(arena), 1u);
+
+    ASSERT_EQ(simpler_wait_run(&runner, pred.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, pred.storage), 0);
+    ASSERT_EQ(simpler_wait_run(&runner, succ.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, succ.storage), 0);
+    EXPECT_TRUE(pred.empty());
+    EXPECT_TRUE(succ.empty());
+    EXPECT_EQ(runner.native_run_claim_count(), 0u);
+    EXPECT_EQ(runner.reservations(), 0u);
+    EXPECT_EQ(runner.queued_boundary_wait_count(), 0u);
+}
+
+TEST_F(NativeAdmissionTest, LateKernelErrorDeclinesJoinAndSameSuccessorLaunchesAfterRetirement) {
+    if constexpr (!PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE ||
+                  std::string_view(SIMPLER_RUNTIME_NAME) != "tensormap_and_ringbuffer")
+        GTEST_SKIP() << "A3 TMR Kernel only";
+    JoinedKernelArenaRunner runner;
+    ASSERT_EQ(initialize_cold_kernel_runner(runner, 3), 0);
+    ASSERT_EQ(runner.kernel_execution_state().mark_ready_enqueued(), 0);
+    Attempt old(runner, 2, 10210), pred(runner, 0, 10211), succ(runner, 1, 10212);
+    for (Attempt *attempt : {&old, &pred, &succ}) {
+        attempt->args.tensor(0).address_space = AddressSpace::DEVICE;
+        attempt->args.tensor(0).transfer = TensorTransfer::NONE;
+        attempt->descriptor.joinable_boundary = 1;
+    }
+    auto cleanup = RAIIScopeGuard([&] {
+        control().stream_sync_rc = 0;
+        for (Attempt *attempt : {&old, &succ, &pred})
+            if (!attempt->empty()) (void)simpler_finalize_run(&runner, attempt->storage);
+    });
+    int caller;
+    ASSERT_EQ(old.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run_on_stream(&runner, old.storage, &caller, nullptr), 0);
+    ASSERT_EQ(simpler_poll_run(&runner, old.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    ASSERT_EQ(runner.native_run_claim_count(), 0u);
+    ASSERT_EQ(runner.reservations(), 0u);
+    ASSERT_EQ(pred.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run_on_stream(&runner, pred.storage, &caller, nullptr), 0);
+    ASSERT_EQ(succ.prepare(), 0);
+    const auto image = runner.result_storage(1).args.reused_arena_image.region;
+    ASSERT_NE(image.device_target, nullptr);
+    ASSERT_EQ(image.device_target, runner.acquire_pooled_runtime_arena(0));
+    ASSERT_EQ(runner.result_storage(1).args.staged_launch_metadata.size(), 0u);
+    const auto uploads = arena_upload_count(image.device_target);
+    const auto submissions = runner.launch_calls;
+
+    // Observe a retired run's error while its newer predecessor is still Running.
+    control().stream_sync_rc = -735;
+    EXPECT_EQ(simpler_wait_run(&runner, old.storage), -735);
+    control().stream_sync_rc = 0;
+    ASSERT_TRUE(runner.accepts_new_run());
+    ASSERT_TRUE(runner.kernel_execution_state().accepts_dispatch());
+    ASSERT_EQ(simpler_launch_run_on_stream(&runner, succ.storage, &caller, pred.storage), PTO_RUNTIME_ERR_UNSUPPORTED);
+    const auto *succ_state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(succ.storage);
+    EXPECT_EQ(succ_state->phase.load(), NativeRunPhase::Prepared);
+    EXPECT_FALSE(succ_state->runner_claimed);
+    ASSERT_NE(succ_state->prepared_execution, nullptr);
+    EXPECT_EQ(succ_state->prepared_execution->join.predecessor_owner, nullptr);
+    EXPECT_TRUE(succ_state->launch_not_started_proven);
+    EXPECT_EQ(succ_state->active_execution, nullptr);
+    EXPECT_EQ(runner.launch_calls, submissions);
+    EXPECT_EQ(runner.cross_run_waits, 0u);
+    EXPECT_EQ(arena_upload_count(image.device_target), uploads);
+    EXPECT_EQ(runner.native_run_claim_count(), 1u);
+    EXPECT_EQ(runner.reservations(), 2u);
+    EXPECT_EQ(simpler_finalize_run(&runner, old.storage), -735);
+    ASSERT_EQ(simpler_finalize_run(&runner, pred.storage), 0);
+    EXPECT_TRUE(old.empty());
+    EXPECT_TRUE(pred.empty());
+    EXPECT_EQ(runner.native_run_claim_count(), 0u);
+    EXPECT_EQ(runner.reservations(), 1u);
+    ASSERT_EQ(simpler_launch_run_on_stream(&runner, succ.storage, &caller, nullptr), 0);
+    EXPECT_EQ(runner.acquire_pooled_runtime_arena(0), image.device_target);
+    EXPECT_EQ(arena_upload_count(image.device_target), uploads + 1);
+    EXPECT_EQ(runner.launch_calls, submissions + 1);
+    ASSERT_EQ(simpler_wait_run(&runner, succ.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, succ.storage), 0);
+    EXPECT_FALSE(succ.consume_release());  // The retry submitted work, not an abandoned preparation.
+    EXPECT_TRUE(succ.empty());
+    EXPECT_EQ(runner.native_run_claim_count(), 0u);
+    EXPECT_EQ(runner.reservations(), 0u);
+    EXPECT_EQ(runner.queued_boundary_wait_count(), 0u);
+    cleanup.dismiss();
+}
+
+TEST_F(NativeAdmissionTest, LateKernelErrorRefreshesPreparedSuccessorBeforeSubmission) {
+    if constexpr (!PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE ||
+                  std::string_view(SIMPLER_RUNTIME_NAME) != "tensormap_and_ringbuffer")
+        GTEST_SKIP() << "A3 TMR Kernel only";
+    JoinedKernelArenaRunner runner;
+    ASSERT_EQ(initialize_cold_kernel_runner(runner, 2), 0);
+    ASSERT_EQ(runner.kernel_execution_state().mark_ready_enqueued(), 0);
+    Attempt old(runner, 0, 10220), next(runner, 1, 10221);
+    for (Attempt *attempt : {&old, &next}) {
+        attempt->args.tensor(0).address_space = AddressSpace::DEVICE;
+        attempt->args.tensor(0).transfer = TensorTransfer::NONE;
+    }
+    auto cleanup = RAIIScopeGuard([&] {
+        control().stream_sync_rc = 0;
+        runner.at_submission = {};
+        for (Attempt *attempt : {&old, &next})
+            if (!attempt->empty()) (void)simpler_finalize_run(&runner, attempt->storage);
+    });
+    int caller;
+    ASSERT_EQ(old.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run_on_stream(&runner, old.storage, &caller, nullptr), 0);
+    ASSERT_EQ(simpler_poll_run(&runner, old.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    ASSERT_EQ(next.prepare(), 0);
+    const auto image = runner.result_storage(1).args.reused_arena_image.region;
+    ASSERT_NE(image.device_target, nullptr);
+    ASSERT_EQ(image.device_target, runner.acquire_pooled_runtime_arena(0));
+    ASSERT_NE(image.host_source, nullptr);
+    ASSERT_GT(image.bytes, 0u);
+    const auto *source = static_cast<const uint8_t *>(image.host_source);
+    const std::vector<uint8_t> initial_image(source, source + image.bytes);
+    const auto uploads = arena_upload_count(image.device_target);
+    control().stream_sync_rc = -735;
+    EXPECT_EQ(simpler_wait_run(&runner, old.storage), -735);
+    control().stream_sync_rc = 0;
+    std::memset(image.device_target, 0xA5, image.bytes);
+    ASSERT_NE(std::memcmp(image.device_target, initial_image.data(), image.bytes), 0);
+    bool checked = false;
+    runner.at_submission = [&] {
+        EXPECT_EQ(std::memcmp(image.device_target, initial_image.data(), image.bytes), 0);
+        EXPECT_EQ(arena_upload_count(image.device_target), uploads + 1);
+        checked = true;
+    };
+    ASSERT_EQ(simpler_launch_run_on_stream(&runner, next.storage, &caller, nullptr), 0);
+    EXPECT_TRUE(checked);
+    runner.at_submission = {};
+    EXPECT_EQ(simpler_finalize_run(&runner, old.storage), -735);
+    ASSERT_EQ(simpler_finalize_run(&runner, next.storage), 0);
+    EXPECT_TRUE(old.empty());
+    EXPECT_TRUE(next.empty());
+    EXPECT_EQ(runner.native_run_claim_count(), 0u);
+    EXPECT_EQ(runner.reservations(), 0u);
+    EXPECT_EQ(runner.queued_boundary_wait_count(), 0u);
+    cleanup.dismiss();
+}
+
+TEST_F(NativeAdmissionTest, IneligibleCachedKernelArenaReuseKeepsPublicationOrdered) {
+    for (uint32_t slot : {0u, 1u}) {
+        if (slot != 0 && PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE &&
+            std::string_view(SIMPLER_RUNTIME_NAME) == "tensormap_and_ringbuffer")
+            continue;
+        SCOPED_TRACE(slot);
+        Runner runner;
+        ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL), 0);
+        std::array<uint8_t, 64> source{}, target{};
+        source.fill(19);
+        cache_arena_region(runner, target.data(), source.data(), source.size());
+        const auto image = cached_arena_region(runner);
+        runner.configure_arena_initialization(0, true);
+        ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+        int owner = 0;
+        const NativeRunIdentity identity{10230, 10230, 10230, 0};
+        LaunchPermit permit;
+        ASSERT_TRUE(runner.try_reserve_native_run(&owner, 0, 0, true));
+        ASSERT_TRUE(runner.try_acquire_native_run(&owner, identity, &permit));
+        runner.configure_arena_initialization(slot, true);
+        target.fill(31);
+        const auto uploads = control().uploads.size();
+        ASSERT_EQ(runner.stage_launch_metadata(slot, &image, 1, nullptr), 0);
+        EXPECT_EQ(runner.result_storage(slot).args.staged_launch_metadata.size(), source.size());
+        EXPECT_EQ(runner.result_storage(slot).args.reused_arena_image.region.device_target, nullptr);
+        EXPECT_EQ(control().uploads.size(), uploads);
+        EXPECT_EQ(target.front(), 31);
+        runner.release_native_run(&owner);
+        runner.release_native_run_reservation(&owner);
+    }
 }
 
 TEST_F(NativeAdmissionTest, LaunchFailureRevokesArenaInitializationBeforeTheNextPreparation) {

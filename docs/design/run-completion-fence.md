@@ -850,7 +850,16 @@ invocation therefore cannot authorize a later fast reset merely by completing it
 physical fence. Host errors continue to revoke cached initialization for future
 preparations; an already submitted successor checks device readiness at entry.
 Device-wide fault quarantine and SDK result observation remain independent of
-this initialization proof. The A5 and Kernel host publication policies are unchanged.
+this initialization proof. The A5 host publication policy is unchanged.
+
+## A2/A3 Kernel TMR arena reuse
+
+Preparation may retain an initialized image while one predecessor owns another
+slot. Launch checks the predecessor owner and identity, then revalidates the
+image and generation. If only readiness was revoked, the joined attempt returns
+`PTO_RUNTIME_ERR_UNSUPPORTED` without submitting work or refreshing a live arena.
+The same prepared run can refresh under an exclusive claim after retirement.
+A replaced image or generation remains an error, not a retryable refusal.
 
 ## Borrowed TMR eager invocation ownership
 

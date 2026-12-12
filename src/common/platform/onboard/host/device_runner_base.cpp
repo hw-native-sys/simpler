@@ -1490,11 +1490,17 @@ int DeviceRunnerBase::stage_launch_metadata(
         const bool ordered_tmr_reuse = PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE &&
                                        std::string_view(SIMPLER_RUNTIME_NAME) == "tensormap_and_ringbuffer" &&
                                        execution_mode_latch().is_latched() && !execution_mode_latch().is_kernel();
+        const bool deferred_kernel_reuse = PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE &&
+                                           std::string_view(SIMPLER_RUNTIME_NAME) == "tensormap_and_ringbuffer" &&
+                                           execution_mode_latch().is_kernel() && active_native_run_count_ == 1 &&
+                                           active_native_runs_[0].identity.pipeline_slot != pipeline_slot;
         if (cached && prebuilt_runtime_arena_cache_.initialized() &&
-            (active_native_run_count_ == 0 || ordered_tmr_reuse)) {
+            (active_native_run_count_ == 0 || ordered_tmr_reuse || deferred_kernel_reuse)) {
             // Ordered A3 TMR entry checks the device arena's recovery state after
             // the predecessor boundary, so it needs no exclusive Host refresh.
-            if (active_native_run_count_ == 0)
+            // Kernel reuse is provisional until launch validates its ordered
+            // claim and the cache's exact identity and generation.
+            if (active_native_run_count_ == 0 || deferred_kernel_reuse)
                 slot.reused_arena_image = {image, prebuilt_runtime_arena_cache_.generation()};
             return slot.staged_launch_metadata.prepare(nullptr, 0);
         }
@@ -1547,11 +1553,20 @@ int DeviceRunnerBase::revalidate_reused_arena(uint32_t slot) {
     // identity must still name that image, while a late result observer may
     // have revoked initialization after physical retirement of a predecessor.
     std::lock_guard<std::mutex> lock(native_run_mu_);
-    if (active_native_run_count_ != 1 || active_native_runs_[0].identity.pipeline_slot != slot ||
-        reuse.generation != prebuilt_runtime_arena_cache_.generation() ||
+    const bool sole_current = active_native_run_count_ == 1 && active_native_runs_[0].identity.pipeline_slot == slot;
+    // A second claim requires the newest predecessor's exact owner and
+    // NativeRunIdentity in try_acquire_native_run().
+    const bool ordered_kernel_pair = PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE &&
+                                     std::string_view(SIMPLER_RUNTIME_NAME) == "tensormap_and_ringbuffer" &&
+                                     execution_mode_latch().is_kernel() && active_native_run_count_ == 2 &&
+                                     active_native_runs_[1].identity.pipeline_slot == slot &&
+                                     active_native_runs_[0].identity.pipeline_slot != slot;
+    if ((!sole_current && !ordered_kernel_pair) || reuse.generation != prebuilt_runtime_arena_cache_.generation() ||
         !prebuilt_runtime_arena_cache_.owns_image(image.device_target, image.host_source, image.bytes))
         return PTO_RUNTIME_ERR_INVALID_STATE;
     if (prebuilt_runtime_arena_cache_.initialized()) return 0;
+    // Refresh requires exclusive ownership after the predecessor retires.
+    if (ordered_kernel_pair) return PTO_RUNTIME_ERR_UNSUPPORTED;
     if (!accepts_new_run()) return PTO_RUNTIME_ERR_INTERNAL;
 
     const int rc = rtMemcpy(image.device_target, image.bytes, image.host_source, image.bytes, RT_MEMCPY_HOST_TO_DEVICE);

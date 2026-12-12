@@ -143,6 +143,24 @@ prepared; run N+2 blocks before its host callback until an admission slot is
 free. Whole-run FIFO admission and queued device waits keep the device segments
 ordered even when several submitted runs await host finalization.
 
+On A2/A3 TMR, a Kernel successor may retain an already initialized arena image
+while one predecessor is active. Preparation records the exact image identity
+and cache generation; it does not upload into the predecessor's live arena.
+Launch must acquire an ordered claim naming the predecessor's owner and full
+run identity. It rechecks the image and generation before submission. A revoked
+initialization proof refuses a joined launch; only an exclusively owned arena
+can be refreshed. A replaced image is refused even after the predecessor retires.
+This does not enable arena reuse on A5 or HBG, or concurrent device execution.
+
+On A2/A3, Kernel joined-launch readiness follows its context-owned hidden
+streams, not the Program stream pool. Stream readiness alone grants no storage ownership:
+borrowed buffers must still have registered native owners and retained loans
+through completion and error cleanup. Framework adapters own any framework
+storage references and release callbacks; retaining a Python tensor wrapper is
+not a substitute for registering its storage with the native owner table.
+Captured submissions keep their caller-ordered publication and retained-model
+lifetime contract; the eager reuse check does not relax it.
+
 The op-execute watchdog is not a reason to avoid queueing. It counts execution
 time, not time spent waiting behind another operation: on a2a3, three two-second
 operations queued on one stream under a three-second budget all completed, while
