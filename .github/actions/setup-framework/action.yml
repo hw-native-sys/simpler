@@ -56,7 +56,7 @@ runs:
           requirements+=("$requirement")
         done < <(python simpler_setup/test_environments.py requirements torch_npu)
         # Explicit local wheels shadow inherited distributions without changing them.
-        python -m pip install --ignore-installed --no-deps "$(python simpler_setup/test_environments.py requirements torch_npu torch)" --index-url https://mirrors.nju.edu.cn/pytorch/whl/cpu
+        python -m pip install --ignore-installed --no-deps "$(python simpler_setup/test_environments.py requirements torch_npu torch)" --index-url https://download.pytorch.org/whl/cpu
         python -m pip install --ignore-installed --no-deps "$(python simpler_setup/test_environments.py requirements torch_npu torch_npu)"
         python -m pip install --ignore-installed --no-deps 'nanobind>=2,<3'
         python -m pip install -c "$constraints" "${requirements[@]}" \

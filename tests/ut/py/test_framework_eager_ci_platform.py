@@ -123,7 +123,7 @@ def test_install_body_builds_the_selected_sdk(tmp_path, platform_name, shell_bui
             "--no-deps",
             requirements[0],
             "--index-url",
-            "https://mirrors.nju.edu.cn/pytorch/whl/cpu",
+            "https://download.pytorch.org/whl/cpu",
         ],
         ["-m", "pip", "install", "--ignore-installed", "--no-deps", requirements[1]],
         ["-m", "pip", "install", "--ignore-installed", "--no-deps", "nanobind>=2,<3"],

@@ -765,7 +765,7 @@ discovered and included by Daily without another workflow edit.
 
 The dedicated environment uses `--system-site-packages` and installs local,
 pinned wheels for CPU Torch 2.7.1 and torch_npu 2.7.1.post4. CPU Torch comes
-from the NJU PyTorch CPU mirror; other framework setup packages use the Aliyun
+from the official PyTorch CPU index. Other framework packages use the Aliyun
 PyPI mirror. Pip uses the runner's existing download cache across jobs; a cache
 hit still queries the index before installing the cached wheel into the fresh
 venv. The pins constrain
