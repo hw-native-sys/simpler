@@ -45,16 +45,17 @@ int main(int argc, char **argv) {
     require(
         argc == 6 || (argc == 7 && std::strcmp(argv[6], "heap") == 0) || argc == 8 ||
             (argc == 9 && (std::strcmp(argv[8], "swimlane") == 0 || std::strcmp(argv[8], "swimlane-l2") == 0 ||
-                           std::strcmp(argv[8], "argsdump") == 0)),
-        "usage: device callable cpu core dispatcher [diagnostic-output replay [swimlane|swimlane-l2|argsdump]]"
+                           std::strcmp(argv[8], "argsdump") == 0 || std::strcmp(argv[8], "mixed") == 0)),
+        "usage: device callable cpu core dispatcher [diagnostic-output replay [swimlane|swimlane-l2|argsdump|mixed]]"
     );
-    const bool pmu = argc == 8;
+    const bool mixed = argc == 9 && std::strcmp(argv[8], "mixed") == 0;
+    const bool pmu = argc == 8 || mixed;
     const bool shared_heap = argc == 7;
     const bool swimlane_l2 = argc == 9 && std::strcmp(argv[8], "swimlane-l2") == 0;
-    const bool swimlane = swimlane_l2 || (argc == 9 && std::strcmp(argv[8], "swimlane") == 0);
-    const bool args_dump = argc == 9 && std::strcmp(argv[8], "argsdump") == 0;
+    const bool swimlane = mixed || swimlane_l2 || (argc == 9 && std::strcmp(argv[8], "swimlane") == 0);
+    const bool args_dump = mixed || (argc == 9 && std::strcmp(argv[8], "argsdump") == 0);
     const bool execute_models = argc <= 7 || std::atoi(argv[7]) != 0;
-    require(!args_dump || std::atoi(argv[7]) == 0 || std::atoi(argv[7]) == 3, "argsdump-replays");
+    require(mixed || !args_dump || std::atoi(argv[7]) == 0 || std::atoi(argv[7]) == 3, "argsdump-replays");
     const int device = std::atoi(argv[1]);
     const auto callable = read(argv[2]), cpu = read(argv[3]), core = read(argv[4]), dispatcher = read(argv[5]);
     check(aclInit(nullptr), "acl-init");
@@ -123,6 +124,7 @@ int main(int argc, char **argv) {
             if (pmu) config.enable_pmu = capture ? (callable_id == 0 ? 2 : 4) : 7;
             if (swimlane) config.enable_chip_swimlane = swimlane_l2 ? 2 : 4;
             if (args_dump) config.enable_dump_args = capture ? 3 : 1;
+            if (mixed) config.enable_dep_gen = 1;
             const char *leaf = capture ? (callable_id == 0 ? "a" : "b") : "eager";
             std::snprintf(config.output_prefix, sizeof(config.output_prefix), "%s/%s", argv[6], leaf);
         }
@@ -181,7 +183,15 @@ int main(int argc, char **argv) {
         config.enable_chip_swimlane = 1;
         std::snprintf(config.output_prefix, sizeof(config.output_prefix), "%s/unused", argv[6]);
     }
-    if (args_dump && execute_models) {
+    if (mixed && execute_models) {
+        for (int round = 0; round < 10; ++round)
+            check(aclmdlRIExecuteAsync(model_a, caller), "queued-model-execute");
+        check(aclrtSynchronizeStreamWithTimeout(caller, 10000), "queued-model-sync");
+        for (auto &value : expected[0])
+            value += 10 * (-3 + 7);
+        verify("queued-a");
+        replay(model_b, 1, 5 + 7, "individual-b");
+    } else if (args_dump && execute_models) {
         for (int round = 0; round < 3; ++round) {
             replay_dump(model_a, 0, -3, round, "argsdump-a");
             if (round < 2) replay_dump(model_b, 1, 5, round, "argsdump-b");
@@ -240,7 +250,9 @@ int main(int argc, char **argv) {
         verify("eager");
     };
     if (swimlane || args_dump || shared_heap) run_eager();
-    if (args_dump) {
+    if (mixed) {
+        if (execute_models) replay(model_b, 1, 5 + 7, "mixed-b-after-eager");
+    } else if (args_dump) {
         // B's final replay follows an eager call with a different frozen dump level.
         if (execute_models) replay_dump(model_b, 1, 5, 2, "argsdump-b-after-eager");
     } else if (execute_models) {
@@ -265,7 +277,8 @@ int main(int argc, char **argv) {
     check(aclrtDestroyContext(owner), "destroy-owner");
     check(aclrtResetDevice(device), "reset-device");
     check(aclFinalize(), "acl-finalize");
-    if (args_dump)
+    if (mixed) std::printf("mixed_dfx PASS models=2 replays=%d eager=1 elements=16\n", execute_models ? 12 : 0);
+    else if (args_dump)
         std::printf("argsdump_retained_models PASS models=2 replays=%d eager=1 elements=16\n", execute_models ? 6 : 0);
     else
         std::printf(

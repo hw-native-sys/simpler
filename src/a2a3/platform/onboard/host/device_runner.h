@@ -368,7 +368,8 @@ private:
      * reached at all.
      */
     void emit_device_dep_gen_graph(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped,
+        const DfxExecutionEndRecord *end = nullptr
     );
 
     // Quarantine needs no current device; recovery may drain an owned device.

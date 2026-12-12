@@ -30,6 +30,7 @@
 
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "common/chip_swimlane_profiling.h"
 #include "host/chip_swimlane_collector.h"
 #include "profiler_test_allocator.h"
@@ -60,7 +61,7 @@ void arm_run(
     ASSERT_NE(shm, nullptr);
     collector.begin_run(prefix, level);
 
-    set_platform_run_result(/*region_base=*/0, epoch);
+    simpler::dfx::device_execution::current.recording_key = epoch;
     set_chip_swimlane_enabled(true);
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
     set_platform_chip_swimlane_aicore_rotation_table(0);
@@ -148,7 +149,7 @@ TEST(ChipSwimlaneRunTerminalTest, SnapshotSurvivesTheSuccessorsCounterReset) {
     ASSERT_EQ(get_perf_buffer_state(shm, 0)->head.total_record_count, 3u)
         << "the host's arming cleared a predecessor's counters — that write is the race this moved to the device";
 
-    set_platform_run_result(/*region_base=*/0, kEpoch + 1);
+    simpler::dfx::device_execution::current.recording_key = kEpoch + 1;
     chip_swimlane_aicpu_init(/*worker_count=*/1, ChipSwimlaneLevel::SCHEDULE_TIMING);
     ASSERT_EQ(get_perf_buffer_state(shm, 0)->head.total_record_count, 0u)
         << "the producer's init no longer clears the live counters — this test's premise is gone";
@@ -509,20 +510,9 @@ TEST(ChipSwimlaneRunTerminalTest, BanksAreHeldByEpochAndComeBackOnRelease) {
     EXPECT_EQ(collector.run_terminal_bank_of(kFirst), first) << "another run's release moved a held bank";
 }
 
-// Contract row 37, the collector half of the ordinary fallback: the banks are a fixed device
-// resource and the grant is as wide as a context asked for, so a run beyond the bank count is a
-// normal state rather than a fault. What it must not be is a hole in the diagnostics it *can*
-// take, or a theft of a bank a live run is still holding.
-//
-// What this proves, exactly: that a run armed with **no** bank keeps collecting everything else,
-// publishes into nobody's storage, and that the bank a holder releases is then handed to it and
-// reads back under its own epoch. The arming and the release here are the test's own calls, so
-// this is the collector's behaviour — it is not evidence about who decides to wait, or about the
-// runner function that turns a refusal into the zero the device reads. That function is driven
-// for real in `test_sim_callable_pool.cpp`'s
-// `TheSimRunnerHandsDiagnosticBanksOutByEpochAndRefusesBeyondTheBankCount`, on the sim runner;
-// the onboard runner's own copy of it compiles into no `cpput` target and is reached only by the
-// onboard scene suites under CI.
+// The collector can receive buffers without a terminal bank and must leave every
+// live snapshot intact. The sim runner's capacity refusal and retry are covered
+// separately in test_sim_callable_pool.cpp.
 TEST(ChipSwimlaneRunTerminalTest, ARunThatFoundNoBankStillCollectsAndIsServedOnTheNextRelease) {
     ChipSwimlaneCollector collector;
     ASSERT_EQ(init_collector(collector, /*num_aicore=*/1, ChipSwimlaneLevel::SCHEDULE_TIMING), 0);
@@ -566,7 +556,7 @@ TEST(ChipSwimlaneRunTerminalTest, ARunThatFoundNoBankStillCollectsAndIsServedOnT
     EXPECT_EQ(collector.run_terminal_bank_of(kWaiting), -1);
 
     collector.begin_run("no-bank", ChipSwimlaneLevel::SCHEDULE_TIMING);
-    set_platform_run_result(/*region_base=*/0, kWaiting);
+    simpler::dfx::device_execution::current.recording_key = kWaiting;
     set_chip_swimlane_enabled(true);
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
     set_platform_chip_swimlane_aicore_rotation_table(0);
@@ -652,7 +642,7 @@ TEST(ChipSwimlaneRunTerminalTest, NoBankIsArmedWithoutARegionASlotOrAnEpoch) {
     constexpr uint64_t kEpoch = 501;
     void *shm = collector.get_chip_swimlane_setup_device_ptr();
     collector.begin_run("unarmed", ChipSwimlaneLevel::SCHEDULE_TIMING);
-    set_platform_run_result(/*region_base=*/0, kEpoch);
+    simpler::dfx::device_execution::current.recording_key = kEpoch;
     set_chip_swimlane_enabled(true);
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
     set_platform_chip_swimlane_aicore_rotation_table(0);

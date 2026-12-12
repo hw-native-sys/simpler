@@ -197,7 +197,7 @@ TEST_F(HostGraphExporterTest, ARetainedGraphIsPublishedInTheBackground) {
     OutputRoot root("retained");
 
     exporter_.pause_publication_for_test(true);
-    ASSERT_TRUE(exporter_.seal(11, root.prefix("run-a"), &take_stub));
+    ASSERT_TRUE(exporter_.seal(root.prefix("run-a"), &take_stub));
     // Publication stays paused until the baseline includes the held slot's charge.
     const size_t charged_while_held = exporter_.stats_for_test().charged_bytes;
     exporter_.pause_publication_for_test(false);
@@ -219,7 +219,7 @@ TEST_F(HostGraphExporterTest, RetentionOffPublishesNothingAndReportsNothing) {
     configure(false);
     OutputRoot root("off");
 
-    EXPECT_TRUE(exporter_.seal(21, root.prefix("run-a"), &take_stub));
+    EXPECT_TRUE(exporter_.seal(root.prefix("run-a"), &take_stub));
     EXPECT_FALSE(fs::exists(root.artifact("run-a")));
 
     std::string error;
@@ -239,8 +239,8 @@ TEST_F(HostGraphExporterTest, AThirdGraphIsWrittenInlineRatherThanRefused) {
 
     // Held publications keep both slots occupied, so the third seal finds none.
     exporter_.pause_publication_for_test(true);
-    ASSERT_TRUE(exporter_.seal(31, root.prefix("run-a"), &take_stub));
-    ASSERT_TRUE(exporter_.seal(32, root.prefix("run-b"), &take_stub));
+    ASSERT_TRUE(exporter_.seal(root.prefix("run-a"), &take_stub));
+    ASSERT_TRUE(exporter_.seal(root.prefix("run-b"), &take_stub));
     EXPECT_EQ(exporter_.stats_for_test().open_slots, 2u) << "two unpublished graphs is the retention bound";
 
     // On its own thread only because the hold reaches its publication too; the
@@ -248,7 +248,7 @@ TEST_F(HostGraphExporterTest, AThirdGraphIsWrittenInlineRatherThanRefused) {
     // wait is on the in-flight count, which the declaration moves, not on the
     // completed one, which the hold is stopping.
     std::thread sealing([&] {
-        EXPECT_TRUE(exporter_.seal(33, root.prefix("run-c"), &take_stub));
+        EXPECT_TRUE(exporter_.seal(root.prefix("run-c"), &take_stub));
     });
     const bool wrote_inline = wait_for_state([this] {
         return exporter_.stats_for_test().inline_in_flight == 1;
@@ -289,7 +289,7 @@ TEST_F(HostGraphExporterTest, ABudgetRefusalWritesInlineAndSettlesItsCharges) {
     OutputRoot root("budget");
     reset_take(/*tasks=*/120000);
 
-    ASSERT_TRUE(exporter_.seal(41, root.prefix("run-a"), &take_stub));
+    ASSERT_TRUE(exporter_.seal(root.prefix("run-a"), &take_stub));
     // The refusal is what the name claims settles, so it is asserted: a charge
     // that took and was not credited would leave this above the graph's own
     // payload, which the budget is sized below.
@@ -311,7 +311,7 @@ TEST_F(HostGraphExporterTest, AnUncapturedGraphFailsTheFlush) {
     OutputRoot root("uncaptured");
     g_take_outcome.store(static_cast<int>(hg::TakeOutcome::NotCaptured));
 
-    EXPECT_FALSE(exporter_.seal(51, root.prefix("run-a"), &take_stub));
+    EXPECT_FALSE(exporter_.seal(root.prefix("run-a"), &take_stub));
     EXPECT_FALSE(fs::exists(root.artifact("run-a")));
 
     std::string error;
@@ -326,7 +326,7 @@ TEST_F(HostGraphExporterTest, AnIncompleteCaptureFailsTheFlush) {
     OutputRoot root("incomplete");
     g_take_outcome.store(static_cast<int>(hg::TakeOutcome::Incomplete));
 
-    EXPECT_FALSE(exporter_.seal(61, root.prefix("run-a"), &take_stub));
+    EXPECT_FALSE(exporter_.seal(root.prefix("run-a"), &take_stub));
     EXPECT_FALSE(fs::exists(root.artifact("run-a")));
 
     std::string error;
@@ -339,7 +339,7 @@ TEST_F(HostGraphExporterTest, AnEmptyGraphPublishesAnEmptyGraph) {
     OutputRoot root("empty");
     reset_take(/*tasks=*/0);
 
-    ASSERT_TRUE(exporter_.seal(71, root.prefix("run-a"), &take_stub));
+    ASSERT_TRUE(exporter_.seal(root.prefix("run-a"), &take_stub));
     std::string error;
     EXPECT_TRUE(exporter_.flush_retained_runs(-1, &error)) << error;
 
@@ -359,7 +359,7 @@ TEST_F(HostGraphExporterTest, AnOccupiedDestinationFailsWithoutClobbering) {
         pre << "not this run's graph";
     }
 
-    ASSERT_TRUE(exporter_.seal(81, root.prefix("run-a"), &take_stub));
+    ASSERT_TRUE(exporter_.seal(root.prefix("run-a"), &take_stub));
     std::string error;
     EXPECT_FALSE(exporter_.flush_retained_runs(-1, &error));
 
@@ -379,7 +379,7 @@ TEST_F(HostGraphExporterTest, AForeignTemporaryIsRefusedAndKept) {
         pre << "someone else's staging";
     }
 
-    ASSERT_TRUE(exporter_.seal(91, root.prefix("run-a"), &take_stub));
+    ASSERT_TRUE(exporter_.seal(root.prefix("run-a"), &take_stub));
     std::string error;
     EXPECT_FALSE(exporter_.flush_retained_runs(-1, &error));
     EXPECT_FALSE(fs::exists(root.artifact("run-a")));
@@ -392,7 +392,7 @@ TEST_F(HostGraphExporterTest, AForeignTemporaryIsRefusedAndKept) {
 /** A destination with no room for the file name is refused by name. */
 TEST_F(HostGraphExporterTest, AnOverlongDestinationIsRefused) {
     configure(true);
-    EXPECT_FALSE(exporter_.seal(101, std::string(hg::kMaxOutputDirBytes, 'd'), &take_stub));
+    EXPECT_FALSE(exporter_.seal(std::string(hg::kMaxOutputDirBytes, 'd'), &take_stub));
 
     std::string error;
     EXPECT_FALSE(exporter_.flush_retained_runs(0, &error));
@@ -422,7 +422,7 @@ TEST_F(HostGraphExporterTest, AFlushWaitsForAnInlineWriteAlreadyUnderWay) {
     exporter_.pause_publication_for_test(true);
     std::atomic<bool> sealed{false};
     std::thread sealing([&] {
-        (void)exporter_.seal(113, root.prefix("run-c"), &take_stub);
+        (void)exporter_.seal(root.prefix("run-c"), &take_stub);
         sealed.store(true);
     });
     const bool registered = wait_for_state([&] {
@@ -456,7 +456,7 @@ TEST_F(HostGraphExporterTest, FinishWaitsForAnOpenLeaseAndRefusesTheNextSeal) {
 
     g_take_pause.store(true);
     std::thread sealing([&] {
-        (void)exporter_.seal(121, root.prefix("run-a"), &take_stub);
+        (void)exporter_.seal(root.prefix("run-a"), &take_stub);
     });
     while (!g_take_entered.load())
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -481,7 +481,7 @@ TEST_F(HostGraphExporterTest, FinishWaitsForAnOpenLeaseAndRefusesTheNextSeal) {
 
     // Admission is closed: a later seal takes no lease, writes nothing, and
     // reads no torn-down state.
-    EXPECT_FALSE(exporter_.seal(122, root.prefix("run-b"), &take_stub));
+    EXPECT_FALSE(exporter_.seal(root.prefix("run-b"), &take_stub));
     EXPECT_FALSE(fs::exists(root.artifact("run-b")));
     EXPECT_EQ(exporter_.stats_for_test().lease_refused, 1u);
 }
@@ -511,7 +511,7 @@ TEST_F(HostGraphExporterTest, ACloseKeepsItsConsumerForTheSealItAdmittedAndRefus
     local->configure_retained_runs(true, simpler::dfx::runs::kDefaultBudgetBytes);
 
     // One published graph, so a writer exists and is idle with an empty queue.
-    ASSERT_TRUE(local->seal(151, root.prefix("run-a"), &take_stub));
+    ASSERT_TRUE(local->seal(root.prefix("run-a"), &take_stub));
     std::string error;
     ASSERT_TRUE(local->flush_retained_runs(-1, &error)) << error;
     ASSERT_TRUE(fs::exists(root.artifact("run-a")));
@@ -521,7 +521,7 @@ TEST_F(HostGraphExporterTest, ACloseKeepsItsConsumerForTheSealItAdmittedAndRefus
     g_take_entered.store(false);
     g_take_pause.store(true);
     std::thread sealing([local, prefix = root.prefix("run-b")] {
-        EXPECT_TRUE(local->seal(152, prefix, &take_stub));
+        EXPECT_TRUE(local->seal(prefix, &take_stub));
     });
     const bool admitted = wait_for_state([] {
         return g_take_entered.load();
@@ -544,7 +544,7 @@ TEST_F(HostGraphExporterTest, ACloseKeepsItsConsumerForTheSealItAdmittedAndRefus
         EXPECT_FALSE(state->finished.load()) << "a close must not return while an admitted seal is in flight";
         // A seal arriving now is refused by the lease, which is taken before
         // the hand-off — so it cannot block on the held one above.
-        EXPECT_FALSE(local->seal(153, root.prefix("run-c"), &take_stub));
+        EXPECT_FALSE(local->seal(root.prefix("run-c"), &take_stub));
         EXPECT_FALSE(fs::exists(root.artifact("run-c")));
     } else {
         ADD_FAILURE() << "the close never closed admission";
@@ -578,7 +578,7 @@ TEST_F(HostGraphExporterTest, TheDestructorPublishesAndJoinsWithoutFinish) {
     {
         hg::HostGraphExporter local;
         local.configure_retained_runs(true, simpler::dfx::runs::kDefaultBudgetBytes);
-        ASSERT_TRUE(local.seal(131, root.prefix("run-a"), &take_stub));
+        ASSERT_TRUE(local.seal(root.prefix("run-a"), &take_stub));
         // No finish() — the init-failure path destroys a context without one.
     }
     EXPECT_TRUE(fs::exists(root.artifact("run-a")));
@@ -592,7 +592,7 @@ TEST_F(HostGraphExporterTest, AFlushTimeoutClaimsNothing) {
     // Queued and held inside its publication: declared work that cannot finish
     // inside the budget, which is the only thing a timeout may be about.
     exporter_.pause_publication_for_test(true);
-    ASSERT_TRUE(exporter_.seal(141, root.prefix("run-a"), &take_stub));
+    ASSERT_TRUE(exporter_.seal(root.prefix("run-a"), &take_stub));
 
     std::string error;
     EXPECT_FALSE(exporter_.flush_retained_runs(10, &error));
@@ -629,12 +629,11 @@ TEST_F(HostGraphExporterTest, AFlushTimeoutClaimsNothing) {
 TEST_F(HostGraphExporterTest, AThrowingPublicationLeavesNoTemporaryBehind) {
     configure(true);
     OutputRoot root("throwing");
-    uint64_t epoch = 200;
 
     // Calibration over the region the injection covers: the publication past
     // the hold. Bounded because the sweep pays for each point.
     exporter_.pause_publication_for_test(true);
-    ASSERT_TRUE(exporter_.seal(epoch++, root.prefix("calibrate"), &take_stub));
+    ASSERT_TRUE(exporter_.seal(root.prefix("calibrate"), &take_stub));
     g_alloc_count.store(0, std::memory_order_relaxed);
     exporter_.pause_publication_for_test(false);
     std::string error;
@@ -648,7 +647,7 @@ TEST_F(HostGraphExporterTest, AThrowingPublicationLeavesNoTemporaryBehind) {
         // Queued and held at the top of `publish`, before any of its own
         // allocations, so arming here puts the failure inside the publication.
         exporter_.pause_publication_for_test(true);
-        ASSERT_TRUE(exporter_.seal(epoch++, root.prefix(run.c_str()), &take_stub)) << "n=" << n;
+        ASSERT_TRUE(exporter_.seal(root.prefix(run.c_str()), &take_stub)) << "n=" << n;
         arm_alloc_failure(n);
         exporter_.pause_publication_for_test(false);
         try {
@@ -664,7 +663,7 @@ TEST_F(HostGraphExporterTest, AThrowingPublicationLeavesNoTemporaryBehind) {
         // Whatever that publication did, the destination must still be
         // reservable: a leaked temporary makes this second attempt fail to
         // stage, and the artifact never appears.
-        ASSERT_TRUE(exporter_.seal(epoch++, root.prefix(run.c_str()), &take_stub)) << "n=" << n;
+        ASSERT_TRUE(exporter_.seal(root.prefix(run.c_str()), &take_stub)) << "n=" << n;
         std::string clean_error;
         (void)exporter_.flush_retained_runs(-1, &clean_error);
         EXPECT_TRUE(fs::exists(root.artifact(run.c_str())))

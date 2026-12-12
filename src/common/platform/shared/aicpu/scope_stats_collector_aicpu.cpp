@@ -21,7 +21,7 @@
 #include "aicpu/scope_stats_collector_aicpu.h"
 #include <cstring>
 
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/diagnostic_run_terminal_aicpu.h"
 #include "aicpu/profiler_device_engine.h"
 #include "common/diagnostic_run_terminal.h"
@@ -151,10 +151,16 @@ struct ScopeStatsDeviceModule {
         ctx.header->queues[ctx.thread_idx][tail].instance_index = 0;
         ctx.header->queues[ctx.thread_idx][tail].buffer_ptr = buffer_ptr;
         ctx.header->queues[ctx.thread_idx][tail].buffer_seq = buffer_seq;
+        const auto *buffer = reinterpret_cast<const ScopeStatsBuffer *>(buffer_ptr);
+        ctx.header->queues[ctx.thread_idx][tail].record_count = buffer->count;
+        ctx.header->queues[ctx.thread_idx][tail].recording_key = buffer->run_epoch;
+        ctx.header->queues[ctx.thread_idx][tail].execution_sequence = buffer->execution_sequence;
+        simpler::dfx::device_execution::count_ready(DfxExecutionFeature::ScopeStats);
     }
 
     static void account_dropped(Context, State *state, uint32_t count) {
         saturating_add(state->dropped_record_count, count);
+        simpler::dfx::device_execution::count_dropped(DfxExecutionFeature::ScopeStats, count);
     }
     // Reported once per successful commit, with the count read before the
     // ready-queue tail advanced. What the producer handed over is not derivable
@@ -176,7 +182,8 @@ struct ScopeStatsDeviceModule {
     // kernel entry before `aicpu_execute`, and every acquisition here happens
     // inside it. Zero means the host provided no run identity.
     static void on_pop_success(Context, State *state, Buffer *buffer) {
-        buffer->run_epoch = get_platform_run_result_epoch();
+        buffer->run_epoch = simpler::dfx::device_execution::recording_key();
+        buffer->execution_sequence = simpler::dfx::device_execution::sequence();
         buffer->local_seq = state->current_buf_seq;
     }
     static void on_current_cleared(Context, State *) {}
@@ -245,6 +252,7 @@ void append_record_snapshot(
     saturating_add(s_scope_stats_state->total_record_count, 1);
     if (buf == nullptr) {
         saturating_add(s_scope_stats_state->dropped_record_count, 1);
+        simpler::dfx::device_execution::count_dropped(DfxExecutionFeature::ScopeStats, 1);
         return;
     }
     ScopeStatsRecord &rec = buf->records[idx];
@@ -317,16 +325,17 @@ extern "C" void scope_stats_aicpu_begin_run() {
     if (s_scope_stats_state->current_buf_ptr != 0) {
         auto *held = reinterpret_cast<ScopeStatsBuffer *>(s_scope_stats_state->current_buf_ptr);
         held->count = 0;
-        held->run_epoch = get_platform_run_result_epoch();
+        held->run_epoch = simpler::dfx::device_execution::recording_key();
+        held->execution_sequence = simpler::dfx::device_execution::sequence();
         held->local_seq = s_scope_stats_state->current_buf_seq;
     }
     wmb();
-    s_scope_stats_state->run_epoch = get_platform_run_result_epoch();
+    s_scope_stats_state->run_epoch = simpler::dfx::device_execution::recording_key();
     wmb();
 
     simpler::dfx::terminal::begin_run(
         s_run_terminal_bank, SCOPE_STATS_TERMINAL_PRODUCERS, SCOPE_STATS_TERMINAL_PRODUCER,
-        get_platform_run_result_epoch()
+        simpler::dfx::device_execution::recording_key()
     );
 }
 
@@ -349,7 +358,7 @@ extern "C" void scope_stats_aicpu_close_run() {
 
     simpler::dfx::terminal::publish(
         s_run_terminal_bank, SCOPE_STATS_TERMINAL_PRODUCERS, SCOPE_STATS_TERMINAL_PRODUCER,
-        get_platform_run_result_epoch(), counts
+        simpler::dfx::device_execution::recording_key(), counts
     );
 }
 
@@ -381,6 +390,7 @@ void scope_stats_aicpu_flush_buffers() {
     } else {
         LOG_ERROR("scope_stats: flush failed (ready_queue full), %u records dropped", committed);
         saturating_add(s_scope_stats_state->dropped_record_count, committed);
+        simpler::dfx::device_execution::count_dropped(DfxExecutionFeature::ScopeStats, committed);
         buf->count = 0;
         // The pointer stays: an unsuccessful enqueue handed nothing over, and
         // only this producer can give the buffer back — by reusing it, which the

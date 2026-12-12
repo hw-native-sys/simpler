@@ -82,7 +82,7 @@ public:
     // It is invoked only by the last unique contributor, and must not throw.
     template <typename Publish>
     int32_t finish(int32_t callback_index, int32_t rc, Publish &&publish) {
-        return finish(callback_index, rc, static_cast<Publish &&>(publish), [] {});
+        return finish(callback_index, rc, static_cast<Publish &&>(publish), [](int32_t) {});
     }
 
     template <typename Publish, typename Complete>
@@ -96,7 +96,7 @@ public:
         if (finished_.fetch_add(1, std::memory_order_acq_rel) + 1 != expected_) return 0;
         if (invalid_handoff_) {
             if (evidence_ != nullptr) evidence_->complete_unknown(NativeInvocationEvidence::Kind::InvalidTerminal);
-            complete();
+            complete(kInternalError);
             return kInternalError;
         }
         RunTerminalSelection result = runtime_terminal_;
@@ -107,7 +107,7 @@ public:
         }
         if (result.verdict == DeviceRunVerdict::None) {
             if (evidence_ != nullptr) evidence_->complete_unknown(NativeInvocationEvidence::Kind::MissingTerminal);
-            complete();
+            complete(kInternalError);
             return kInternalError;
         }
         const void *payload = bytes != 0 ? payload_ : nullptr;
@@ -117,11 +117,12 @@ public:
                 result, payload, bytes, publication == NativeTerminalPublication::Published,
                 publication != NativeTerminalPublication::NotRequested
             );
-        complete();
         // A published result and completed cleanup do not turn a computation
         // failure into a successful stream result, including without a Host observer.
-        return publication != NativeTerminalPublication::InvalidState || result.code != 0 ? result.code :
-                                                                                            kInternalError;
+        const int32_t status =
+            publication != NativeTerminalPublication::InvalidState || result.code != 0 ? result.code : kInternalError;
+        complete(status);
+        return status;
     }
 
 private:

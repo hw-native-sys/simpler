@@ -142,8 +142,11 @@ struct KernelArgs {
     uint32_t enable_profiling_flag{0};  // Profiling umbrella bitmask; dump_args|chip_swimlane|pmu|dep_gen|scope_stats
     // Keep the common 192-byte header span; runtime-specific information
     // is carried only by DeviceRuntimeLaunchDesc.
-    uint64_t l0_handoff_slot{0};  // Retained successor only. Points to this run's L0DataHeader in GM.
-    uint32_t reserved[5]{};
+    uint64_t l0_execution_control{0};  // Core Swimlane ring pool in GM.
+    // Collector-owned routing key shared by every execution of one recording.
+    uint64_t dfx_recording_key{0};
+    uint64_t dfx_execution_control{0};
+    uint32_t dfx_enabled_features{0};
 
     // Opaque always-false guard read by the AICore SIMT meta anchor (AIV
     // KERNEL_ENTRY). The host never sets it non-zero; its only purpose is to be
@@ -170,6 +173,8 @@ static_assert(
 static_assert(
     offsetof(KernelArgs, args_dump_run_terminal_bank) == 104, "KernelArgs::args_dump_run_terminal_bank offset drift"
 );
+static_assert(offsetof(KernelArgs, dfx_recording_key) == 152, "DFX recording key offset drift");
+static_assert(offsetof(KernelArgs, dfx_execution_control) == 160, "DFX execution control offset drift");
 static_assert(offsetof(KernelArgs, force_simt_anchor) == 172, "SIMT anchor offset drift");
 static_assert(offsetof(KernelArgs, runtime_section) == 184, "runtime descriptor section offset drift");
 static_assert(sizeof(KernelArgs) == 192, "KernelArgs launch-payload size drift");

@@ -29,7 +29,7 @@
 #include <cstring>
 
 #include "aicpu/platform_regs.h"
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/diagnostic_run_terminal_aicpu.h"
 #include "aicpu/profiler_device_engine.h"
 #include "common/diagnostic_run_terminal.h"
@@ -70,6 +70,11 @@ static uint64_t s_pmu_reg_addrs[PLATFORM_MAX_CORES] = {0};
 // the sentinel the host reads as "unknown" instead.
 static inline void pmu_saturating_add(volatile uint32_t &counter, uint32_t by) {
     counter = diagnostic_terminal_add_u32(counter, by);
+}
+
+static void pmu_account_lost_records(volatile uint32_t &counter, uint32_t count) {
+    pmu_saturating_add(counter, count);
+    simpler::dfx::device_execution::count_dropped(DfxExecutionFeature::Pmu, count);
 }
 
 static constexpr uint64_t kPmuQueueBackpressureWaitCycles = PLATFORM_DFX_BACKPRESSURE_TIMEOUT_CYCLES;
@@ -158,13 +163,20 @@ struct PmuDeviceModule {
     static void set_count(Buffer *buffer, uint32_t count) { buffer->count = count; }
 
     static void write_ready_entry(Context ctx, uint32_t tail, uint64_t buffer_ptr, uint32_t buffer_seq) {
-        ctx.header->queues[ctx.thread_idx][tail].core_index = static_cast<uint32_t>(ctx.core_id);
-        ctx.header->queues[ctx.thread_idx][tail].buffer_ptr = buffer_ptr;
-        ctx.header->queues[ctx.thread_idx][tail].buffer_seq = buffer_seq;
+        auto &entry = ctx.header->queues[ctx.thread_idx][tail];
+        const auto *buffer = reinterpret_cast<const PmuBuffer *>(buffer_ptr);
+        const uint32_t count = buffer->count;
+        entry.core_index = static_cast<uint16_t>(ctx.core_id);
+        entry.record_count = count <= UINT16_MAX ? static_cast<uint16_t>(count) : UINT16_MAX;
+        entry.buffer_ptr = buffer_ptr;
+        entry.buffer_seq = buffer_seq;
+        entry.recording_key = simpler::dfx::device_execution::recording_key();
+        entry.execution_sequence = simpler::dfx::device_execution::sequence();
+        simpler::dfx::device_execution::count_ready(DfxExecutionFeature::Pmu);
     }
 
     static void account_dropped(Context, State *state, uint32_t count) {
-        pmu_saturating_add(state->dropped_record_count, count);
+        pmu_account_lost_records(state->dropped_record_count, count);
     }
     // Reported once per successful commit, with the count read before the
     // ready-queue tail advanced. What reached the host is not derivable from
@@ -175,7 +187,8 @@ struct PmuDeviceModule {
         pmu_saturating_add(state->published_buffer_count, 1);
     }
     static void on_pop_success(Context, State *state, Buffer *buffer) {
-        buffer->run_epoch = get_platform_run_result_epoch();
+        buffer->run_epoch = simpler::dfx::device_execution::recording_key();
+        buffer->execution_sequence = simpler::dfx::device_execution::sequence();
         buffer->local_seq = state->current_buf_seq;
     }
     static void on_current_cleared(Context, State *) {}
@@ -232,6 +245,12 @@ void pmu_aicpu_init(const uint32_t *physical_core_ids, int num_cores, PmuEventTy
     void *pmu_base = reinterpret_cast<void *>(get_platform_pmu_base());
     if (pmu_base == nullptr) {
         LOG_ERROR("pmu_aicpu_init: pmu_data_base is NULL");
+        simpler::dfx::device_execution::note_feature_status(DfxExecutionFeature::Pmu, -1);
+        return;
+    }
+    if (physical_core_ids == nullptr || num_cores < 0 || num_cores > PLATFORM_MAX_CORES) {
+        LOG_ERROR("pmu_aicpu_init: invalid physical core list with %d cores", num_cores);
+        simpler::dfx::device_execution::note_feature_status(DfxExecutionFeature::Pmu, -1);
         return;
     }
 
@@ -241,10 +260,6 @@ void pmu_aicpu_init(const uint32_t *physical_core_ids, int num_cores, PmuEventTy
     // for this core" (sim or misconfigured) — subsequent record/stop become no-ops.
     uint64_t *pmu_regs_array = reinterpret_cast<uint64_t *>(get_platform_pmu_reg_addrs());
     for (int i = 0; i < num_cores; i++) {
-        if (i >= PLATFORM_MAX_CORES) {
-            LOG_ERROR("pmu_aicpu_init: num_cores %d exceeds PLATFORM_MAX_CORES %d", num_cores, PLATFORM_MAX_CORES);
-            break;
-        }
         s_pmu_reg_addrs[i] = pmu_regs_array ? pmu_regs_array[physical_core_ids[i]] : 0;
     }
 
@@ -273,9 +288,10 @@ void pmu_aicpu_init(const uint32_t *physical_core_ids, int num_cores, PmuEventTy
         // table entry the measurement came through.
         const uint32_t payload =
             (physical_core_ids[i] & PMU_NOTE_PHYSICAL_MASK) | ((observed & 0x1FFFFu) << PMU_NOTE_PHYSICAL_BITS);
-        g_pmu_ctrl_readback_note[i] = (observed & REG_MMIO_PMU_CTRL_0_ENABLE_VAL) == REG_MMIO_PMU_CTRL_0_ENABLE_VAL ?
-                                          diagnostic_terminal_make_note(PMU_NOTE_ENABLED, payload) :
-                                          diagnostic_terminal_make_note(PMU_NOTE_DISABLED, payload);
+        const bool enabled = (observed & REG_MMIO_PMU_CTRL_0_ENABLE_VAL) == REG_MMIO_PMU_CTRL_0_ENABLE_VAL;
+        g_pmu_ctrl_readback_note[i] = enabled ? diagnostic_terminal_make_note(PMU_NOTE_ENABLED, payload) :
+                                                diagnostic_terminal_make_note(PMU_NOTE_DISABLED, payload);
+        if (!enabled) simpler::dfx::device_execution::note_feature_status(DfxExecutionFeature::Pmu, -1);
     }
 
     // Pop initial PmuBuffer from each core's free_queue
@@ -291,13 +307,14 @@ void pmu_aicpu_init(const uint32_t *physical_core_ids, int num_cores, PmuEventTy
         state->published_buffer_count = 0;
         if (s_run_terminal_bank != 0) {
             simpler::dfx::terminal::begin_run(
-                s_run_terminal_bank, PLATFORM_MAX_CORES, i, get_platform_run_result_epoch()
+                s_run_terminal_bank, PLATFORM_MAX_CORES, i, simpler::dfx::device_execution::recording_key()
             );
             // After the claim, into the entry that claim just stamped: the note
             // belongs to this core's producer and to this run's epoch, and
             // `note_run` refuses an entry carrying any other.
             simpler::dfx::terminal::note_run(
-                s_run_terminal_bank, PLATFORM_MAX_CORES, i, get_platform_run_result_epoch(), g_pmu_ctrl_readback_note[i]
+                s_run_terminal_bank, PLATFORM_MAX_CORES, i, simpler::dfx::device_execution::recording_key(),
+                g_pmu_ctrl_readback_note[i]
             );
         }
 
@@ -319,7 +336,8 @@ void pmu_aicpu_init(const uint32_t *physical_core_ids, int num_cores, PmuEventTy
         if (retained != 0) {
             PmuBuffer *buf = reinterpret_cast<PmuBuffer *>(retained);
             buf->count = 0;
-            buf->run_epoch = get_platform_run_result_epoch();
+            buf->run_epoch = simpler::dfx::device_execution::recording_key();
+            buf->execution_sequence = simpler::dfx::device_execution::sequence();
             buf->local_seq = 0;
             wmb();
             state->current_buf_seq = 0;
@@ -360,7 +378,7 @@ void pmu_aicpu_record_task(int core_id, int thread_idx, TaskId task_id, uint32_t
     if (cur_ptr == 0) {
         pmu_buf = try_pop_pmu_buffer(core_id, state, state->current_buf_seq);
         if (pmu_buf == nullptr) {
-            pmu_saturating_add(state->dropped_record_count, 1);
+            pmu_account_lost_records(state->dropped_record_count, 1);
             wmb();
             return;
         }
@@ -377,7 +395,7 @@ void pmu_aicpu_record_task(int core_id, int thread_idx, TaskId task_id, uint32_t
         if (cur_ptr == 0) {
             pmu_buf = try_pop_pmu_buffer(core_id, state, state->current_buf_seq);
             if (pmu_buf == nullptr) {
-                pmu_saturating_add(state->dropped_record_count, 1);
+                pmu_account_lost_records(state->dropped_record_count, 1);
                 wmb();
                 return;
             }
@@ -462,7 +480,7 @@ void pmu_aicpu_flush_buffers(int thread_idx, const int *cur_thread_cores, int co
                 "Thread %d: Core %d failed to flush PMU buffer (ready_queue full), %u records lost!", thread_idx,
                 core_id, buf->count
             );
-            pmu_saturating_add(state->dropped_record_count, buf->count);
+            pmu_account_lost_records(state->dropped_record_count, buf->count);
             buf->count = 0;
             wmb();
         }
@@ -492,7 +510,7 @@ void pmu_aicpu_close_run(int core_id) {
     counts.live_at_close = live_at_close;
 
     simpler::dfx::terminal::publish(
-        s_run_terminal_bank, PLATFORM_MAX_CORES, core_id, get_platform_run_result_epoch(), counts
+        s_run_terminal_bank, PLATFORM_MAX_CORES, core_id, simpler::dfx::device_execution::recording_key(), counts
     );
 }
 
@@ -538,6 +556,7 @@ void pmu_aicpu_finalize(const int *cur_thread_cores, int core_num) {
             // distinction this observation exists to draw. The init code stays
             // in its own field for the reader to pair with this one.
             const bool held = (observed & REG_MMIO_PMU_CTRL_0_ENABLE_VAL) == REG_MMIO_PMU_CTRL_0_ENABLE_VAL;
+            if (!held) simpler::dfx::device_execution::note_feature_status(DfxExecutionFeature::Pmu, -1);
             if (s_run_terminal_bank != 0 && diagnostic_terminal_note_code(init_note) != PMU_NOTE_NO_WINDOW) {
                 // Into the entry this core's own init claimed and stamped, in
                 // the field reserved for a second observation so the init one
@@ -545,7 +564,7 @@ void pmu_aicpu_finalize(const int *cur_thread_cores, int core_num) {
                 // other epoch, so a close that arrives for a run whose entry a
                 // successor already took writes nothing.
                 simpler::dfx::terminal::note_run_close(
-                    s_run_terminal_bank, PLATFORM_MAX_CORES, core_id, get_platform_run_result_epoch(),
+                    s_run_terminal_bank, PLATFORM_MAX_CORES, core_id, simpler::dfx::device_execution::recording_key(),
                     diagnostic_terminal_make_note(held ? PMU_NOTE_HELD : PMU_NOTE_LOST, payload)
                 );
             }

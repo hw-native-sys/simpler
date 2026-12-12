@@ -28,7 +28,7 @@
 #include <cstring>
 #include <vector>
 
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "support/dfx_execution_test.h"
 #include "common/diagnostic_run_terminal.h"
 #include "host/diagnostic_run_credit.h"
 #include "support/test_task_id.h"
@@ -222,12 +222,12 @@ protected:
         for (auto &entry : bank_)
             diagnostic_terminal_reset(&entry);
         set_platform_dep_gen_run_terminal(reinterpret_cast<uint64_t>(bank_.data()));
-        set_platform_run_result(/*region_base=*/0, kEpoch);
+        simpler::ut::bind_test_dfx_execution(kEpoch, DfxExecutionFeature::DepGen);
         dep_gen_aicpu_set_orch_thread_idx(0);
     }
 
     void TearDown() override {
-        set_platform_run_result(0, 0);
+        simpler::ut::bind_test_dfx_execution(0, DfxExecutionFeature::DepGen);
         set_platform_dep_gen_run_terminal(0);
         DepGenCollectorAicpuTest::TearDown();
     }
@@ -290,7 +290,7 @@ TEST_F(DepGenTerminalTest, AnUnflushedBufferIsReportedLiveAndStillConserves) {
 }
 
 TEST_F(DepGenTerminalTest, ARunWithoutAnIdentityPublishesNothing) {
-    set_platform_run_result(0, 0);
+    simpler::ut::bind_test_dfx_execution(0, DfxExecutionFeature::DepGen);
     record_one_submit(simpler::ut::test_task_id(0x13));
     dep_gen_aicpu_flush();
     dep_gen_aicpu_close_run();
@@ -311,7 +311,7 @@ TEST_F(DepGenTerminalTest, TheRunsCountersStartAtItsOwnDeviceInit) {
 
     // The successor's device init is what zeroes them, with no host reset in
     // between — which is the whole point of moving the reset to the producer.
-    set_platform_run_result(0, kEpoch + 1);
+    simpler::ut::bind_test_dfx_execution(kEpoch + 1, DfxExecutionFeature::DepGen);
     dep_gen_aicpu_init();
     ASSERT_EQ(state_->current_buf_ptr, reinterpret_cast<uint64_t>(buffer_));
     EXPECT_EQ(state_->total_record_count, 0u);

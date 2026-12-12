@@ -528,10 +528,9 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
         // that failure and still arrives here.
         const bool cores_retired = aicore_lifecycle_.cores_retired();
         const int32_t header_status = snapshot_run_terminal(runtime, cores_retired);
-        (void)aicore_lifecycle_.settle_run_diagnostics(
-            runtime,
-            header_status == 0 && run_status_.load(std::memory_order_acquire) == 0 && args_dump_services_stopped()
-        );
+        const int32_t graph_status = header_status != 0 ? header_status : run_status_.load(std::memory_order_acquire);
+        const bool graph_completed = graph_status == 0 && args_dump_services_stopped();
+        const bool diagnostics_settled = aicore_lifecycle_.settle_run_diagnostics(runtime, graph_completed);
         if (cores_retired) {
             AicoreWorkWindow work_window{};
             if (aicore_lifecycle_.retired_work_window(work_window, true)) {
@@ -549,6 +548,9 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
                       "retirement"
             );
         }
+        int32_t diagnostic_status = graph_status != 0 ? graph_status : terminal_.code();
+        if (diagnostic_status == 0 && (!graph_completed || !diagnostics_settled)) diagnostic_status = -1;
+        chip_swimlane_aicpu_note_execution_status(diagnostic_status);
     });
     return run_rc;
 }

@@ -42,9 +42,9 @@ std::atomic<int> finishes{0};
 std::atomic<bool> retired{false};
 uint64_t report_epoch = 42;
 bool expire_immediately = false;
-int32_t finish(int32_t index, int32_t rc) {
+int32_t finish(int32_t index, int32_t rc, void (*finish_dfx)(int32_t)) {
     if (finishes.fetch_add(1) == 2 && !retired.load()) std::_Exit(20);
-    return aicpu_finish_native_invocation(index, rc);
+    return aicpu_finish_native_invocation(index, rc, finish_dfx);
 }
 template <typename Descriptor>
 void set_empty_launch_tail(Descriptor &desc) {

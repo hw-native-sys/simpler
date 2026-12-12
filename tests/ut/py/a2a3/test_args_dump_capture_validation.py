@@ -37,11 +37,14 @@ def _outputs(root, replays):
         ("b", 1000, 5, replays, True),
         ("eager", -24680, 17, 1, False),
     ):
-        directory = root / leaf / "args_dump"
-        directory.mkdir(parents=True)
-        payload = bytearray()
-        entries = []
         for index in range(rounds):
+            sequence = {"a": 1, "b": replays + 2, "eager": replays + 1}[leaf] + index
+            directory = root / leaf / "args_dump"
+            if recorded:
+                directory = directory / "recording_0" / f"execution_{sequence}"
+            directory.mkdir(parents=True)
+            payload = bytearray()
+            entries = []
             seed = initial + 100 * index
             for task, scalar, before, after in (
                 (1, increment, seed, seed + increment),
@@ -50,7 +53,7 @@ def _outputs(root, replays):
                 base = dict(
                     task_id=f"0x{task:016x}",
                     func_id=[task],
-                    run_epoch=1,
+                    run_epoch=0,
                     role="inout",
                     dtype="INT32",
                     is_contiguous=True,
@@ -84,24 +87,25 @@ def _outputs(root, replays):
                         )
                     )
                     payload.extend(struct.pack("<16i", *(value + 7 * i for i in range(16))))
-        manifest = dict(
-            args=entries,
-            total_args=len(entries),
-            bin_file="samples.bin" if payload else None,
-            dump_args_level=3 if recorded else 1,
-            dropped_records=None if recorded else 0,
-        )
-        if recorded:
-            manifest.update(
-                recorded_window=True,
-                counts_unknown=True,
-                dropped_records_complete=False,
-                collection_verdict="aggregate_counts_unknown",
-                host_discarded_args=0,
-                metadata_discarded_records=0,
+            manifest = dict(
+                args=entries,
+                total_args=len(entries),
+                bin_file="samples.bin",
+                dump_args_level=3 if recorded else 1,
+                execution_sequence=sequence,
+                execution_status=0,
+                dropped_records=0,
+                dropped_records_complete=True,
             )
-        (directory / "args_dump.json").write_text(json.dumps(manifest))
-        if payload:
+            if recorded:
+                manifest.update(
+                    recorded_window=True,
+                    counts_unknown=False,
+                    collection_verdict="published",
+                    host_discarded_args=0,
+                    metadata_discarded_records=0,
+                )
+            (directory / "args_dump.json").write_text(json.dumps(manifest))
             (directory / "samples.bin").write_bytes(payload)
 
 
@@ -114,7 +118,7 @@ def test_args_dump_native_validator_accepts_complete_samples(tmp_path, replays):
 @pytest.mark.parametrize("corruption", ["missing_scalar", "extra_tensor"])
 def test_args_dump_native_validator_rejects_lost_or_duplicate_occurrences(tmp_path, corruption):
     _outputs(tmp_path, 3)
-    directory = tmp_path / "a/args_dump"
+    directory = tmp_path / "a/args_dump/recording_0/execution_2"
     manifest_path = directory / "args_dump.json"
     manifest = json.loads(manifest_path.read_text())
     if corruption == "missing_scalar":

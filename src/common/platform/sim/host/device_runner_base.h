@@ -62,6 +62,7 @@
 #include "common/unified_log.h"
 #include "platform_comm/comm.h"
 #include "host/execution_mode_latch.h"
+#include "host/dfx_execution_coordinator.h"
 #include "host/caller_device_buffers.h"
 #include "host/memory_allocator.h"
 #include "host/chip_swimlane_collector.h"
@@ -151,6 +152,7 @@ public:
             pipeline_slot(other.pipeline_slot),
             num_aicore(other.num_aicore),
             launch_aicpu_num(other.launch_aicpu_num),
+            dfx_recording_key(other.dfx_recording_key),
             artifact_identity(other.artifact_identity) {}
         PreparedExecution &operator=(PreparedExecution &&) = delete;
 
@@ -172,6 +174,7 @@ public:
         uint32_t pipeline_slot{UINT32_MAX};
         int num_aicore{0};
         int launch_aicpu_num{0};
+        uint64_t dfx_recording_key{0};
         /**
          * This run's whole published identity, copied from its descriptor.
          *
@@ -277,7 +280,7 @@ public:
      * Reports whether a graph that should have been published was. A failure is
      * sticky until a flush reports it and never changes the run's result.
      */
-    bool seal_host_dep_gen_graph(const DfxRunConfig &dfx, uint64_t run_epoch) noexcept;
+    bool seal_host_dep_gen_graph(const DfxRunConfig &dfx) noexcept;
     bool host_graph_retains_runs() const { return host_graph_exporter_.retains_runs(); }
 
     /** Reserve the runner's single active native execution through finalize. */
@@ -622,14 +625,14 @@ public:
     void set_pmu_enabled(bool enabled) { pmu_enabled_ = enabled; }
     /** The runner's applied PMU selection, used by legacy HostApi callers; see the onboard base. */
     bool pmu_enabled() const { return pmu_enabled_; }
-    /** One run's host-side JSON section, addressed by that run's epoch; see the onboard base. */
+    /** One recording's host-side JSON section. */
     bool publish_chip_swimlane_extension(
-        uint64_t run_epoch, ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
+        uint64_t recording_key, ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
     ) {
         // Handed on as the caller's bytes: the collector copies them once,
         // inside the charge its per-run budget admitted, so no payload-sized
         // temporary is materialized on a path that may refuse it.
-        return chip_swimlane_collector_.set_json_extension(run_epoch, section, json_value, json_size);
+        return chip_swimlane_collector_.set_json_extension(recording_key, section, json_value, json_size);
     }
     /** Hand one slot's host-phase state to the run about to bind into it. */
     void begin_host_phase_run(uint32_t pipeline_slot, const DfxRunConfig &dfx);
@@ -652,14 +655,14 @@ public:
         return state != nullptr && state->host_orchestrated;
     }
     /** Hand this pass's records to the swimlane reader, just before its export. */
-    void publish_host_phase_records_to_swimlane(uint32_t pipeline_slot);
+    void publish_host_phase_records_to_swimlane(uint32_t pipeline_slot, uint64_t recording_key);
     /**
      * Publish arch-specific runtime metadata into the swimlane export, between
      * the host-phase handoff and the export itself — the only point at which the
      * collector holds this run's records but has not yet serialized them. a5
      * overrides it; every other arch has nothing to add.
      */
-    virtual void publish_chip_swimlane_runtime_extensions() {}
+    virtual void publish_chip_swimlane_runtime_extensions(uint64_t) {}
     /**
      * Open this run's collection window on the four shared diagnostics
      * collectors it enables, and start their mgmt + poll threads. Each block is
@@ -700,7 +703,7 @@ public:
      * does not, because that run held its admission while others observed it
      * taken.
      */
-    void undo_admission_attempt(const DfxRunConfig &dfx, uint64_t run_epoch) noexcept;
+    void undo_admission_attempt(const DfxRunConfig &dfx, uint64_t dfx_recording_key) noexcept;
 
     /**
      * Give back what the call above admitted for a run that submitted nothing.
@@ -711,7 +714,7 @@ public:
      * restoration — the state every waiter already saw — from a quarantine,
      * where the capacity they saw is gone for good and they must be told.
      */
-    bool withdraw_unlaunched_collectors_for_run(const DfxRunConfig &dfx, uint64_t run_epoch) noexcept;
+    bool withdraw_unlaunched_collectors_for_run(const DfxRunConfig &dfx, uint64_t dfx_recording_key) noexcept;
 
     /**
      * Close one run's PMU window: either today's drain and reconcile, or, when
@@ -768,18 +771,17 @@ public:
     int flush_diagnostics(int timeout_ms, std::string *error);
     void finish_retained_runs();
     /**
-     * Resolve and reserve this run's chip-swimlane terminal-snapshot bank, and
-     * return its device address for KernelArgs.
-     *
-     * The bank is the slice of the collector's retained region into which each
-     * producer copies its settled record totals at its last flush, so those
-     * totals survive the next run's counter reset. Indexed by the run's actual
-     * pipeline slot; returns 0 whenever no bank can be resolved (swimlane off,
-     * collector not initialized, slot out of range, or no run identity), which
-     * the device reads as "publish no snapshot". Diagnostic-only and never a
-     * prepare failure. Mirrors the onboard base.
+     * Bind the execution queue and recording key to this launch. Chip Swimlane
+     * also reserves a terminal bank by recording key. Exhaustion returns
+     * SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL with the bank address cleared.
+     * A retry of the same prepared execution keeps its recording key.
      */
-    uint64_t arm_chip_swimlane_run_terminal_bank(uint64_t run_epoch);
+    int arm_dfx_execution(PreparedExecution &prepared, KernelArgs &kernel_args, bool device_dep_gen);
+    bool open_dfx_execution(const KernelArgs &kernel_args);
+    int settle_dfx_execution(uint64_t key, bool device_execution_complete);
+    virtual bool settle_dep_gen_execution(uint64_t, const DfxExecutionEndRecord &) { return false; }
+    virtual void emit_device_dep_gen_graph(const DfxRunConfig &, uint64_t, bool, bool) {}
+    void finish_dfx_execution_service() { dfx_execution_.forget_transport(); }
 
     /**
      * This context's diagnostic credit progress, for a blocked admission.
@@ -869,9 +871,8 @@ public:
      * `dep_gen_replay_emit_deps_json` export) inline their own teardown after
      * calling this helper, as on onboard.
      *
-     * `run_epoch` identifies the run whose retained terminal snapshot is read
-     * back, which happens only when `device_execution_complete` says the caller
-     * observed this run's completion.
+     * `dfx_recording_key` identifies the collector state and terminal bank.
+     * A retained terminal snapshot requires a completed device execution.
      *
      * `device_producers_stopped` is the separate fact that no producer can
      * still be writing into this run's terminal bank. A simulated device's
@@ -881,14 +882,12 @@ public:
      * never licenses reading a snapshot the run did not complete.
      */
     /**
-     * Returns non-zero when a collector's close reported an ownership failure
-     * the caller must surface — today only retained ArgsDump. A caller folds it
-     * into its own rc behind any device error, which stays the more useful
-     * diagnosis.
+     * Returns non-zero for a synchronous Chip Swimlane archive or ArgsDump
+     * ownership failure. The caller gives an execution failure precedence.
      */
     int teardown_shared_collectors_after_run(
-        const DfxRunConfig &dfx, uint32_t pipeline_slot, uint64_t run_epoch, bool device_execution_complete,
-        bool device_producers_stopped
+        const DfxRunConfig &dfx, uint32_t pipeline_slot, bool device_execution_complete, bool device_producers_stopped,
+        uint64_t dfx_recording_key
     );
 
     /**
@@ -928,11 +927,21 @@ public:
      * only that decides whether a snapshot is read.
      */
     int settle_run_after_producer_stop(
-        const DfxRunConfig &dfx, uint32_t pipeline_slot, uint64_t run_epoch, bool device_execution_complete
+        const DfxRunConfig &dfx, uint32_t pipeline_slot, uint64_t run_epoch, bool device_execution_complete,
+        uint64_t dfx_recording_key = 0
     ) {
-        return teardown_shared_collectors_after_run(
-            dfx, pipeline_slot, run_epoch, device_execution_complete, run_producers_stopped(run_epoch)
+        const bool producers_stopped = run_producers_stopped(run_epoch);
+        int dfx_rc = 0;
+        if (dfx_recording_key != 0) {
+            if (producers_stopped) dfx_rc = settle_dfx_execution(dfx_recording_key, device_execution_complete);
+            else dfx_execution_.abandon(dfx_recording_key);
+        }
+        const bool dfx_complete = device_execution_complete && dfx_rc == 0;
+        const int close_rc = teardown_shared_collectors_after_run(
+            dfx, pipeline_slot, dfx_complete, producers_stopped, dfx_recording_key
         );
+        emit_device_dep_gen_graph(dfx, dfx_recording_key, dfx_complete, producers_stopped);
+        return close_rc != 0 ? close_rc : dfx_rc;
     }
     // The run whose producers `stop_run_producers` stopped, or zero. Zero is
     // the identity no run carries, so every run that has not reached its stop
@@ -1269,6 +1278,7 @@ protected:
      */
     bool credit_notifiers_installed_{false};
 
+    simpler::dfx::ExecutionCoordinator dfx_execution_;
     ChipSwimlaneCollector chip_swimlane_collector_;
     // Not a collector: the pool the runtime's prepare path writes into, read by
     // whichever per-event views the run enabled. Its two readers are gated

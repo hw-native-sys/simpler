@@ -39,7 +39,7 @@
 #include <unistd.h>
 #include <vector>
 
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "support/dfx_execution_test.h"
 #include "aicpu/platform_regs.h"
 #include "aicpu/pmu_collector_aicpu.h"
 #include "common/memory_barrier.h"
@@ -171,7 +171,7 @@ protected:
     void TearDown() override {
         set_pmu_enabled(false);
         set_platform_pmu_base(0);
-        set_platform_run_result(0, 0);
+        simpler::ut::bind_test_dfx_execution(0, DfxExecutionFeature::Pmu);
         collector_.finalize(nullptr, pmu_test_free);
         std::filesystem::remove_all(dir_);
     }
@@ -184,7 +184,7 @@ protected:
     }
 
     void run_once_without_begin_run(uint64_t epoch, int records) {
-        set_platform_run_result(/*region_base=*/0, epoch);
+        simpler::ut::bind_test_dfx_execution(epoch, DfxExecutionFeature::Pmu);
         const uint32_t core_ids[] = {0};
         pmu_aicpu_init(core_ids, /*num_cores=*/1, PmuEventType::PIPE_UTILIZATION);
         if (records > 0) fill_records(state_->current_buf_ptr, records);
@@ -218,6 +218,9 @@ protected:
             info.dev_buffer_ptr = reinterpret_cast<void *>(entry.buffer_ptr);
             info.host_buffer_ptr = reinterpret_cast<void *>(entry.buffer_ptr);
             info.buffer_seq = entry.buffer_seq;
+            info.recording_key = entry.recording_key;
+            info.execution_sequence = entry.execution_sequence;
+            info.record_count = entry.record_count;
             collector_.on_buffer_collected(info, /*collector_shard=*/0);
             collected++;
         }
@@ -352,7 +355,7 @@ TEST_F(PmuRunIdentityTest, IdleRunsDoNotConsumeABufferEach) {
 // here; the gate's own timeout is not, and belongs to the engine's tests.
 TEST_F(PmuRunIdentityTest, AFailedFlushChargesDroppedOnceAndKeepsTheBuffer) {
     collector_.begin_run(csv_.string(), PmuEventType::PIPE_UTILIZATION);
-    set_platform_run_result(/*region_base=*/0, /*run_epoch=*/41);
+    simpler::ut::bind_test_dfx_execution(41, DfxExecutionFeature::Pmu);
     const uint32_t core_ids[] = {0};
     pmu_aicpu_init(core_ids, /*num_cores=*/1, PmuEventType::PIPE_UTILIZATION);
 
@@ -376,7 +379,7 @@ TEST_F(PmuRunIdentityTest, AFailedFlushChargesDroppedOnceAndKeepsTheBuffer) {
 
     // Reusable in place: the next run takes it and re-stamps it.
     collector_.begin_run(csv_.string(), PmuEventType::PIPE_UTILIZATION);
-    set_platform_run_result(/*region_base=*/0, /*run_epoch=*/42);
+    simpler::ut::bind_test_dfx_execution(42, DfxExecutionFeature::Pmu);
     pmu_aicpu_init(core_ids, /*num_cores=*/1, PmuEventType::PIPE_UTILIZATION);
     EXPECT_EQ(state_->current_buf_ptr, held) << "init drew a replacement instead of reusing the retained buffer";
     const auto *reused = reinterpret_cast<const PmuBuffer *>(held);
@@ -397,7 +400,7 @@ TEST_F(PmuRunIdentityTest, APublishedBufferIsNotAlsoRetainedByTheDevice) {
         << "the buffer was both published and left in the free queue";
 
     collector_.begin_run(csv_.string(), PmuEventType::PIPE_UTILIZATION);
-    set_platform_run_result(/*region_base=*/0, /*run_epoch=*/52);
+    simpler::ut::bind_test_dfx_execution(52, DfxExecutionFeature::Pmu);
     const uint32_t core_ids[] = {0};
     pmu_aicpu_init(core_ids, /*num_cores=*/1, PmuEventType::PIPE_UTILIZATION);
     const uint64_t acquired = state_->current_buf_ptr;

@@ -24,7 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/diagnostic_run_terminal_aicpu.h"
 #include "aicpu/profiler_device_engine.h"
 #include "callable_limits.h"
@@ -88,6 +88,7 @@ static inline void account_dropped_records(int thread_idx, DumpBufferState *stat
     if (dropped_records == 0) {
         return;
     }
+    simpler::dfx::device_execution::count_dropped(DfxExecutionFeature::ArgsDump, dropped_records);
     if (thread_idx >= 0 && thread_idx < PLATFORM_MAX_AICPU_THREADS) {
         saturating_add_u32(s_records_dropped[thread_idx], dropped_records);
     }
@@ -147,7 +148,8 @@ void dump_args_close_run(int thread_idx) {
     // reached its sentinel is reported as saturation by the figures themselves.
 
     simpler::dfx::terminal::publish(
-        s_run_terminal_bank, PLATFORM_MAX_AICPU_THREADS, thread_idx, get_platform_run_result_epoch(), counts
+        s_run_terminal_bank, PLATFORM_MAX_AICPU_THREADS, thread_idx, simpler::dfx::device_execution::recording_key(),
+        counts
     );
 }
 
@@ -477,13 +479,18 @@ struct DumpDeviceModule {
         ctx.header->queues[ctx.thread_idx][tail].thread_index = static_cast<uint32_t>(ctx.thread_idx);
         ctx.header->queues[ctx.thread_idx][tail].buffer_ptr = buffer_ptr;
         ctx.header->queues[ctx.thread_idx][tail].buffer_seq = buffer_seq;
+        ctx.header->queues[ctx.thread_idx][tail].record_count = record_count;
+        ctx.header->queues[ctx.thread_idx][tail].recording_key = buffer->run_epoch;
+        ctx.header->queues[ctx.thread_idx][tail].execution_sequence = buffer->execution_sequence;
+        simpler::dfx::device_execution::count_ready(DfxExecutionFeature::ArgsDump);
     }
 
     static void account_dropped(Context ctx, State *state, uint32_t count) {
         account_dropped_records(ctx.thread_idx, state, count);
     }
     static void on_pop_success(Context ctx, State *state, Buffer *buffer) {
-        buffer->run_epoch = get_platform_run_result_epoch();
+        buffer->run_epoch = simpler::dfx::device_execution::recording_key();
+        buffer->execution_sequence = simpler::dfx::device_execution::sequence();
         buffer->local_seq = state->current_buf_seq;
         s_current_dump_buf[ctx.thread_idx] = buffer;
     }
@@ -686,7 +693,8 @@ void dump_args_init(int num_dump_threads, DumpArgsLevel level) {
         if (retained != 0) {
             DumpMetaBuffer *buf = reinterpret_cast<DumpMetaBuffer *>(retained);
             buf->count = 0;
-            buf->run_epoch = get_platform_run_result_epoch();
+            buf->run_epoch = simpler::dfx::device_execution::recording_key();
+            buf->execution_sequence = simpler::dfx::device_execution::sequence();
             buf->local_seq = 0;
             wmb();
             state->current_buf_seq = 0;
@@ -703,7 +711,7 @@ void dump_args_init(int num_dump_threads, DumpArgsLevel level) {
             state->current_buf_ptr = 0;
         }
         wmb();
-        state->run_epoch = get_platform_run_result_epoch();
+        state->run_epoch = simpler::dfx::device_execution::recording_key();
         wmb();
     }
 
@@ -725,7 +733,7 @@ void dump_args_init(int num_dump_threads, DumpArgsLevel level) {
         // accounting unknown — so claiming the whole dimensioned array would
         // make every run with fewer lanes than the platform maximum unknown.
         simpler::dfx::terminal::begin_run(
-            s_run_terminal_bank, PLATFORM_MAX_AICPU_THREADS, t, get_platform_run_result_epoch()
+            s_run_terminal_bank, PLATFORM_MAX_AICPU_THREADS, t, simpler::dfx::device_execution::recording_key()
         );
     }
 }

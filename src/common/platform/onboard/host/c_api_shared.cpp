@@ -111,16 +111,14 @@ static_assert(__builtin_offsetof(OnboardNativeRunContext, magic) == 0, "native-r
  * thread, which is the whole reason this call site exists, but the file is
  * written off the submit path. The synchronous branch below is unchanged.
  */
-static void emit_host_dep_gen_graph(
-    DeviceRunnerBase *runner, const CallConfig &config, uint64_t run_epoch, const char *trace_attrs
-) {
+static void emit_host_dep_gen_graph(DeviceRunnerBase *runner, const CallConfig &config, const char *trace_attrs) {
     if (config.enable_dep_gen == 0 || !dep_gen_host_graph_active()) return;
     if (runner->host_graph_retains_runs()) {
         // The graph moves out of this thread's capture into storage the
         // exporter owns, and the file is published off this path. A failure is
         // the exporter's sticky error, which `flush_diagnostics` and `close`
         // report; this run's result is unchanged either way.
-        if (!runner->seal_host_dep_gen_graph(DfxRunConfig::from(config), run_epoch)) {
+        if (!runner->seal_host_dep_gen_graph(DfxRunConfig::from(config))) {
             LOG_ERROR("dep_gen host graph was not handed to the background writer (%s)", trace_attrs);
         }
         return;
@@ -2320,7 +2318,7 @@ static int prepare_native_run(
             LOG_ERROR("simpler_prepare_run: publishing this run's image failed: %d (%s)", rc, state->trace_attrs);
             return cleanup_failed_prepare(state, rc, thread_attached);
         }
-        emit_host_dep_gen_graph(runner, state->config, state->descriptor.run_epoch, state->trace_attrs);
+        emit_host_dep_gen_graph(runner, state->config, state->trace_attrs);
         // This run's own input bytes, into the buffers its bind just named.
         {
             STRACE("chip.run.stage_inputs");
@@ -3275,9 +3273,10 @@ static int finalize_native_run(
         if (rc != 0) return rc;
         prepared->physical_complete = true;
     }
-    if (prepared && prepared->diagnostic_window_open) {
-        const int rc = state->runner->close_caller_diagnostics(*prepared);
-        if (rc != 0) return rc;
+    int caller_diagnostics_rc = 0;
+    if (prepared) {
+        caller_diagnostics_rc = state->runner->close_caller_diagnostics(*prepared);
+        if (caller_diagnostics_rc != 0 && prepared->diagnostic_window_open) return caller_diagnostics_rc;
     }
     note_workspace_fact(
         state, launched || caller_submitted ? WorkspaceManager::RunFact::Launched :
@@ -3514,7 +3513,7 @@ static int finalize_native_run(
     if (result_release_rc != 0) return result_release_rc;
     if (l0_capture_rc != 0) return l0_capture_rc;
     if (no_submission && !launched) publish_released_preparation(state, run_epoch);
-    return (launched || caller_owned) ? execution_rc : 0;
+    return caller_diagnostics_rc;
 } catch (...) {
     return PTO_RUNTIME_ERR_INTERNAL;
 }

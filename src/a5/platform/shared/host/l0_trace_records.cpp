@@ -29,7 +29,7 @@
 
 static bool write_l0_events_json(
     const std::filesystem::path &run_dir, const std::filesystem::path &raw_path, uint32_t physical_core_id,
-    uint64_t run_epoch, uint64_t raw_bytes, uint64_t core_frequency_hz
+    uint64_t execution_sequence, uint64_t raw_bytes, uint64_t core_frequency_hz
 ) {
     const std::string stem = "core_" + std::to_string(physical_core_id);
     const auto json_path = run_dir / (stem + ".events.json");
@@ -52,7 +52,7 @@ static bool write_l0_events_json(
     std::ofstream out(temp.path, std::ios::trunc);
     if (!raw || !out) return false;
 
-    out << "{\"format\":\"simpler_a5_l0_events_v2\",\"run_epoch\":" << run_epoch
+    out << "{\"format\":\"simpler_a5_l0_events_v3\",\"execution_sequence\":" << execution_sequence
         << ",\"physical_core_id\":" << physical_core_id << ",\"raw_file\":\"" << raw_path.filename().string()
         << "\",\"raw_bytes\":" << raw_bytes << ",\"system_counter_frequency_hz\":" << PLATFORM_PROF_SYS_CNT_FREQ
         << ",\"core_frequency_hz\":" << core_frequency_hz << ",\"core_frequency_source\":\""
@@ -121,8 +121,8 @@ static std::optional<uint32_t> l0_raw_core_id(const std::filesystem::path &path)
 }
 
 bool export_l0_event_records(
-    const std::filesystem::path &run_dir, uint64_t run_epoch, uint64_t aic_frequency_hz, uint64_t aiv_frequency_hz,
-    const std::vector<uint32_t> &physical_core_types
+    const std::filesystem::path &run_dir, uint64_t execution_sequence, uint64_t aic_frequency_hz,
+    uint64_t aiv_frequency_hz, const std::vector<uint32_t> &physical_core_types
 ) {
     std::map<uint32_t, std::filesystem::path> cores;
     std::error_code ec;
@@ -147,20 +147,20 @@ bool export_l0_event_records(
         const uint32_t type = physical_core_types[core];
         if (type != aic_type && type != aiv_type) return false;
         const uint64_t hz = type == aic_type ? aic_frequency_hz : aiv_frequency_hz;
-        if (!write_l0_events_json(run_dir, raw_path, core, run_epoch, bytes, hz)) ok = false;
+        if (!write_l0_events_json(run_dir, raw_path, core, execution_sequence, bytes, hz)) ok = false;
     }
     return ok;
 }
 
 extern "C" bool simpler_export_l0_event_records(
-    const char *run_dir, uint64_t run_epoch, uint64_t aic_frequency_hz, uint64_t aiv_frequency_hz,
+    const char *run_dir, uint64_t execution_sequence, uint64_t aic_frequency_hz, uint64_t aiv_frequency_hz,
     const uint32_t *physical_core_types, size_t core_count
 ) noexcept {
     if (run_dir == nullptr || physical_core_types == nullptr || core_count == 0 || core_count > PLATFORM_MAX_CORES)
         return false;
     try {
         return export_l0_event_records(
-            run_dir, run_epoch, aic_frequency_hz, aiv_frequency_hz,
+            run_dir, execution_sequence, aic_frequency_hz, aiv_frequency_hz,
             std::vector<uint32_t>(physical_core_types, physical_core_types + core_count)
         );
     } catch (...) {

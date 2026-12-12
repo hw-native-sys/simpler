@@ -54,6 +54,7 @@
 #include "chip_callable_layout.h"
 #include "device_runner_base.h"
 #include "cpu_sim_context.h"
+#include "host/raii_scope_guard.h"
 #include "host/sim_thread_start_gate.h"
 #include "runtime.h"
 #include "profiler_test_allocator.h"
@@ -157,10 +158,6 @@ public:
     void release_all() { release_callable_state(); }
     void release_retained_orchestration() { release_sm_mirrors(); }
 
-    // The diagnostic bank surface, which is a runner method rather than a pool one: the sim
-    // runner has its own copy of it and its own collector instance, so this is where a parity
-    // claim about banks can be made against sim code rather than against shared code.
-    uint64_t arm_terminal_bank(uint64_t run_epoch) { return arm_chip_swimlane_run_terminal_bank(run_epoch); }
     ChipSwimlaneCollector &swimlane() { return chip_swimlane_collector_; }
 
     size_t pool_size() const { return chip_callable_buffers_.size(); }
@@ -536,24 +533,28 @@ TEST_F(SimCallablePoolTest, ReRegisteringRebuildsTheTables) {
     EXPECT_NE(second.entry_table[0], 0u);
 }
 
-// Contract rows 37 and 39, where they meet: `arm_chip_swimlane_run_terminal_bank` is the
-// production function that turns "no bank is free" into the zero the device reads, and the sim
-// runner has its own copy of it and its own collector. This drives that function, not the
-// collector beneath it.
-//
-// Both of its zero-returning branches are covered: a collector with no shared region, where the
-// acquire succeeds and the *arm* refuses — the branch that must give the credit back, since
-// keeping it would retire one of the fixed banks per failed arm — and a full bank table, where
-// the acquire itself refuses.
-//
-// On what this says about parity more widely: the lane and the operation lease are shared code
-// a sim build links unchanged, but the C entry points beneath them are not — sim has its own
-// `prepare` / `launch` / `poll` / `wait` / `finalize`. So this is a parity claim about the bank
-// surface specifically, and the lifecycle rows are not transferred to sim by it.
-TEST_F(SimCallablePoolTest, TheSimRunnerHandsDiagnosticBanksOutByEpochAndRefusesBeyondTheBankCount) {
-    // No region yet, so the acquire inside the runner succeeds and the arm refuses. Zero reaches
-    // the device, and the bank it briefly took is not lost.
-    EXPECT_EQ(runner_.arm_terminal_bank(6001), 0u) << "the sim runner armed a bank with no shared region to arm it in";
+TEST_F(SimCallablePoolTest, TheSimRunnerReservesDiagnosticBanksByRecordingKeyAndRefusesBeyondCapacity) {
+    ASSERT_EQ(runner_.attach_current_thread(0), 0);
+    auto cleanup = RAIIScopeGuard([&] {
+        runner_.finish_dfx_execution_service();
+        runner_.swimlane().finalize(nullptr, sim_bank_free);
+        pto_cpu_sim_bind_device(-1);
+        pto_cpu_sim_release_device(0);
+    });
+    Runtime runtime;
+    CallConfig config{};
+    config.enable_chip_swimlane = static_cast<int32_t>(ChipSwimlaneLevel::SCHEDULE_TIMING);
+    KernelArgs args{};
+    auto arm = [&](PoolRunner::PreparedExecution &prepared) {
+        return runner_.arm_dfx_execution(prepared, args, /*device_dep_gen=*/false);
+    };
+
+    // A failed arm must return its credit even before the collector has shared storage.
+    PoolRunner::PreparedExecution uninitialized(NativeRunIdentity{}, runtime, config, 0);
+    EXPECT_EQ(arm(uninitialized), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_TRUE(simpler::dfx::ExecutionService::is_recording_key(uninitialized.dfx_recording_key));
+    EXPECT_EQ(runner_.swimlane().run_terminal_bank_of(uninitialized.dfx_recording_key), -1);
+    EXPECT_EQ(args.chip_swimlane_run_terminal_bank, 0u);
 
     ASSERT_EQ(
         runner_.swimlane().initialize(
@@ -563,26 +564,31 @@ TEST_F(SimCallablePoolTest, TheSimRunnerHandsDiagnosticBanksOutByEpochAndRefuses
         0
     );
 
+    std::vector<PoolRunner::PreparedExecution> recordings;
     std::vector<uint64_t> armed;
     for (int index = 0; index < PLATFORM_RUN_TERMINAL_BANKS; index++) {
-        const uint64_t address = runner_.arm_terminal_bank(7000 + static_cast<uint64_t>(index));
-        EXPECT_NE(address, 0u) << "epoch " << (7000 + index)
-                               << " found no bank while the table was not yet full; a refused arm kept its credit";
-        armed.push_back(address);
+        auto &prepared = recordings.emplace_back(NativeRunIdentity{}, runtime, config, 0);
+        ASSERT_EQ(arm(prepared), 0);
+        EXPECT_TRUE(simpler::dfx::ExecutionService::is_recording_key(prepared.dfx_recording_key));
+        EXPECT_EQ(args.dfx_recording_key, prepared.dfx_recording_key);
+        EXPECT_NE(args.dfx_execution_control, 0u);
+        EXPECT_NE(args.chip_swimlane_run_terminal_bank, 0u);
+        armed.push_back(args.chip_swimlane_run_terminal_bank);
     }
     EXPECT_EQ(std::set<uint64_t>(armed.begin(), armed.end()).size(), armed.size())
         << "two live runs were armed into one bank";
 
-    // Beyond the count: zero, which is what the device reads as "publish no snapshot".
-    EXPECT_EQ(runner_.arm_terminal_bank(7999), 0u) << "the sim runner invented an address for a run with no bank";
-    // A holder re-arming gets its own storage back rather than a second bank.
-    EXPECT_EQ(runner_.arm_terminal_bank(7000), armed[0]);
+    PoolRunner::PreparedExecution waiting(NativeRunIdentity{}, runtime, config, 0);
+    EXPECT_EQ(arm(waiting), SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL);
+    EXPECT_EQ(args.chip_swimlane_run_terminal_bank, 0u);
+    const uint64_t waiting_key = waiting.dfx_recording_key;
+    ASSERT_EQ(arm(recordings[0]), 0);
+    EXPECT_EQ(args.chip_swimlane_run_terminal_bank, armed[0]);
 
-    // And the same release-then-serve order the onboard runner has.
-    runner_.swimlane().release_run_terminal_bank(7001);
-    EXPECT_EQ(runner_.arm_terminal_bank(7999), armed[1]) << "the released bank was not the one handed on";
-
-    runner_.swimlane().finalize(nullptr, sim_bank_free);
+    runner_.swimlane().release_run_terminal_bank(recordings[1].dfx_recording_key);
+    ASSERT_EQ(arm(waiting), 0);
+    EXPECT_EQ(args.dfx_recording_key, waiting_key);
+    EXPECT_EQ(args.chip_swimlane_run_terminal_bank, armed[1]);
 }
 
 // Exercise the real runner storage and teardown helper; no device execution

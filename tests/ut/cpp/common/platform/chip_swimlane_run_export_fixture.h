@@ -32,8 +32,10 @@
 #include <string>
 #include <vector>
 
+#include <gtest/gtest.h>
+
 #include "aicpu/chip_swimlane_collector_aicpu.h"
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "common/chip_swimlane_profiling.h"
 #include "host/chip_swimlane_collector.h"
 #include "support/test_task_id.h"
@@ -113,7 +115,13 @@ inline void populate(ChipSwimlaneCollector &collector, PhaseBuffers &buffers, co
     void *shm = collector.get_chip_swimlane_setup_device_ptr();
     collector.begin_run(output_prefix, ChipSwimlaneLevel::SCHED_PHASES);
 
-    set_platform_run_result(/*region_base=*/0, kEpoch);
+    DfxExecutionEndQueue queue{};
+    ASSERT_EQ(
+        configure_dfx_execution_aicpu(
+            reinterpret_cast<uint64_t>(&queue), kEpoch, dfx_feature_bit(DfxExecutionFeature::ChipSwimlane)
+        ),
+        0
+    );
     set_chip_swimlane_enabled(true);
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
     set_platform_chip_swimlane_aicore_rotation_table(0);
@@ -137,6 +145,9 @@ inline void populate(ChipSwimlaneCollector &collector, PhaseBuffers &buffers, co
     }
     const int cores[] = {0, 1};
     chip_swimlane_aicpu_flush(/*thread_idx=*/0, cores, /*core_num=*/kNumAicore);
+    aicpu_finish_dfx_execution(0);
+    ASSERT_EQ(queue.tail, 1u);
+    ASSERT_EQ(queue.records[0].recording_key, kEpoch);
     auto *header = get_chip_swimlane_header(shm);
     for (uint32_t i = 0; i < header->queue_tails[0]; i++) {
         const ReadyQueueEntry &entry = header->queues[0][i];

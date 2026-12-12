@@ -166,7 +166,10 @@ struct KernelArgs {
 
     // Keep the common 192-byte header span; runtime-specific information
     // is carried only by DeviceRuntimeLaunchDesc.
-    uint32_t reserved[8]{};
+    uint64_t dfx_recording_key{0};
+    uint64_t dfx_execution_control{0};
+    uint32_t dfx_enabled_features{0};
+    uint32_t reserved[2]{};
 
     uint32_t runtime_descriptor_bytes{0};
     RuntimeDescriptorSection runtime_section{};
@@ -187,6 +190,8 @@ static_assert(
 static_assert(
     offsetof(KernelArgs, args_dump_run_terminal_bank) == 112, "KernelArgs::args_dump_run_terminal_bank offset drift"
 );
+static_assert(offsetof(KernelArgs, dfx_recording_key) == 152, "DFX recording key offset drift");
+static_assert(offsetof(KernelArgs, dfx_execution_control) == 160, "DFX execution control offset drift");
 static_assert(offsetof(KernelArgs, runtime_section) == 184, "runtime descriptor section offset drift");
 static_assert(sizeof(KernelArgs) == 192, "KernelArgs launch-payload size drift");
 static_assert(alignof(KernelArgs) == 8, "KernelArgs launch-payload alignment drift");

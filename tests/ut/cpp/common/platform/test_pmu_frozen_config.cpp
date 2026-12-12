@@ -46,7 +46,7 @@
 #include <utility>
 #include <vector>
 
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "support/dfx_execution_test.h"
 #include "aicpu/platform_regs.h"
 #include "aicpu/pmu_collector_aicpu.h"
 #include "common/memory_barrier.h"
@@ -171,7 +171,7 @@ std::vector<std::string> csv_column(const std::string &content, const std::strin
  * and nothing here touches it.
  */
 void produce_one_run(void *shm, uint64_t epoch, int records, PmuEventType event_type) {
-    set_platform_run_result(/*region_base=*/0, epoch);
+    simpler::ut::bind_test_dfx_execution(epoch, DfxExecutionFeature::Pmu);
     const uint32_t core_ids[] = {0};
     pmu_aicpu_init(core_ids, /*num_cores=*/1, event_type);
     PmuBufferState *state = get_pmu_buffer_state(shm, 0);
@@ -275,7 +275,7 @@ TEST(PmuFrozenConfig, APendingRunKeepsItsColumnsAcrossASuccessorsAdmission) {
 
     set_pmu_enabled(false);
     set_platform_pmu_base(0);
-    set_platform_run_result(0, 0);
+    simpler::ut::bind_test_dfx_execution(0, DfxExecutionFeature::Pmu);
     collector.finish_retained_runs();
     collector.stop();
     collector.finalize(nullptr, frozen_free);
@@ -329,7 +329,7 @@ TEST(PmuFrozenConfig, TheDefaultPathBeginsItsRunBeforeItsThreadsStart) {
 
     set_pmu_enabled(false);
     set_platform_pmu_base(0);
-    set_platform_run_result(0, 0);
+    simpler::ut::bind_test_dfx_execution(0, DfxExecutionFeature::Pmu);
     collector.stop();
     collector.finalize(nullptr, frozen_free);
 }
@@ -433,7 +433,7 @@ TEST(PmuFrozenConfig, ALateRowKeepsItsOwnRunsColumnsAfterASuccessorsAdmission) {
 
     set_pmu_enabled(false);
     set_platform_pmu_base(0);
-    set_platform_run_result(0, 0);
+    simpler::ut::bind_test_dfx_execution(0, DfxExecutionFeature::Pmu);
     collector.finish_retained_runs();
     collector.stop();
     collector.finalize(nullptr, frozen_free);

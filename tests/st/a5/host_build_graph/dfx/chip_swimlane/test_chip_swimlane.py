@@ -73,7 +73,7 @@ def test_l1_rotates_and_reuses_buffers(st_platform, st_device_ids, tmp_path):
             args = TaskArgs()
             args.add_tensor(buffer.tensor(shapes=(EXECUTIONS * STRIDE,), dtype=DataType.FLOAT32), TensorArgType.INOUT)
             args.add_scalar(BLOCKS)
-            epochs = set()
+            previous_sequence = 0
             for run, level in enumerate((1, 0, 1)):
                 host.zero_()
                 worker.copy_to(buffer, host)
@@ -101,9 +101,11 @@ def test_l1_rotates_and_reuses_buffers(st_platform, st_device_ids, tmp_path):
                 assert all(r[4] >= r[3] > 0 and r[8] == BLOCKS for r in rows)
                 assert {r[7] for r in rows if r[1] == 0} == set(range(BLOCKS))
                 assert max(Counter(r[0] for r in rows).values()) > 1024
-                current_epochs = {r[6] for r in rows}
-                assert len(current_epochs) == 1 and not epochs.intersection(current_epochs)
-                epochs.update(current_epochs)
+                end = capture["metadata"]["collection"]["execution_end"]
+                assert end["sequence"] > previous_sequence and end["status"] == end["dropped_records"] == 0, end
+                assert {row[6] for row in rows} == {0}
+                assert all(end["start_cycle"] <= row[3] <= row[4] <= end["end_cycle"] for row in rows), end
+                previous_sequence = end["sequence"]
         finally:
             memory.free(buffer)
     finally:

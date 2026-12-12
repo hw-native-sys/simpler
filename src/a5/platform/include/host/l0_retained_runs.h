@@ -14,6 +14,9 @@
 #include <array>
 #include <condition_variable>
 #include <thread>
+#include <unordered_map>
+
+#include "common/dfx_execution.h"
 
 #include "host/l0_capture_collector.h"
 
@@ -44,15 +47,11 @@ public:
     );
     bool can_admit() const;
     int validate_ring_size(uint32_t requested_mib) const;
-    int run_begin(const NativeRunIdentity &identity, const std::string &output_prefix, uint32_t requested_mib = 0);
-    // Before AICore submission, defer a retained successor to the business exec.
-    // Only the callback that submits work may commit the slot and advance the GM pair.
-    int configure_run(
-        const NativeRunIdentity &identity, const std::function<int(L0ConfigArgs &)> &launch,
-        bool *handoff_on_exec = nullptr
-    );
-    int run_close(const NativeRunIdentity &identity, bool device_execution_complete);
-    bool withdraw(uint64_t epoch);
+    int
+    run_begin(uint64_t recording_key, const std::string &output_prefix, uint32_t requested_mib, uint64_t *control_addr);
+    int submit_warmup(const std::function<int(uint64_t)> &submit, bool &submitted);
+    int run_close(uint64_t recording_key, bool device_execution_complete, const DfxExecutionEndRecord *end);
+    bool withdraw(uint64_t recording_key);
     bool flush(int timeout_ms, std::string *error);
     int finish();
     // Fault reporting can run from a configuration callback under mutex_.
@@ -62,12 +61,13 @@ public:
     bool poisoned() const { return poisoned_.load(std::memory_order_acquire); }
 
 private:
-    enum class Phase { Free, Admitted, Queued, Writing };
+    enum class Phase { Free, Queued, Writing };
     struct Slot {
         std::optional<L0CaptureCollector> collector;
-        NativeRunIdentity identity{};
+        uint64_t recording_key{0};
+        uint64_t execution_sequence{0};
+        std::string output_prefix;
         Phase phase{Phase::Free};
-        bool configured{false};
         uint64_t close_sequence{0};
     };
 
@@ -77,12 +77,11 @@ private:
     void release_backing(bool abandon = false);
     void discard_backing();
     void clear_session();
-    Slot *find(uint64_t epoch);
     Slot *next_job();
     void writer_loop();
     int publish(Slot &slot);
     void release(Slot &slot);
-    int withdraw(Slot &slot);
+    int return_credit(Slot &slot);
 
     mutable std::mutex mutex_;
     std::mutex finish_mutex_;
@@ -94,21 +93,21 @@ private:
     std::atomic<uint32_t> ring_size_mib_{0};
     uint64_t register_table_{0};
     void *ring_pair_arena_{nullptr};
-    void *stop_ack_{nullptr};
-    size_t next_gm_slot_{0};
+    L0ExecutionControl *control_{nullptr};
+    std::unordered_map<uint64_t, std::string> pending_;
     std::function<int(void *)> stop_live_;
     L0CaptureCollector::Alloc alloc_;
     L0CaptureCollector::Free free_;
     std::function<int()> bind_thread_;
     std::function<void()> notify_credit_;
     bool retained_{false};
-    bool configured_layout_{false};
-    bool session_stop_required_{false};
+    bool warmup_submitted_{false};
+
     std::atomic<bool> enabled_{false};
     bool stopping_{false};
     std::atomic<bool> poisoned_{false};
     uint64_t close_sequence_{0};
-    uint64_t failed_epoch_{0};
+    uint64_t failed_sequence_{0};
     int publish_error_{0};
     std::thread writer_;
 };

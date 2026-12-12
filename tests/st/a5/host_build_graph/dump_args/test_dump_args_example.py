@@ -50,6 +50,8 @@ class _ArgumentDumpScene(SceneTestCase):
         manifest_path = current.pop()
         folder = manifest_path.parent
         manifest = json.loads(manifest_path.read_text())
+        assert manifest["execution_sequence"] > 0 and manifest["execution_status"] == 0
+        assert {row["run_epoch"] for row in manifest["args"]} == {0}
         payload = b"" if manifest["bin_file"] is None else (folder / manifest["bin_file"]).read_bytes()
         self._check_dump(manifest, payload, level)
 
@@ -110,8 +112,6 @@ def _check_task_payloads(manifest, payload, level, *, native=False):
     assert manifest["dropped_records"] == 0 and not manifest.get("counts_unknown", False)
     assert not manifest.get("host_discarded_args", 0) and not manifest.get("metadata_discarded_records", 0)
     records = manifest["args"]
-    epochs = {record["run_epoch"] for record in records}
-    assert len(epochs) == 1 and all(type(epoch) is int and epoch > 0 for epoch in epochs)
     expected = {
         (0, 0, "before_dispatch"): 2.0,
         (0, 1, "before_dispatch"): 3.0,
@@ -218,8 +218,6 @@ class TestEmptyArgumentDumpA5(_ArgumentDumpScene):
             (1, "before_dispatch", "inout"),
             (1, "after_completion", "inout"),
         }
-        epochs = {arg["run_epoch"] for arg in manifest["args"]}
-        assert len(epochs) == 1 and all(type(epoch) is int and epoch > 0 for epoch in epochs)
         for arg in manifest["args"]:
             assert int(arg["task_id"], 16) == 0 and arg["func_id"] == [0]
             assert arg["kind"] == "tensor" and arg["dtype"] == "FLOAT32"
@@ -265,10 +263,7 @@ class TestNativeGraphWaveArgumentDumpA5(_ArgumentDumpScene):
         assert not manifest.get("host_discarded_args", 0) and not manifest.get("metadata_discarded_records", 0)
         records = manifest["args"]
         assert len(records) == manifest["total_args"] == 3
-        assert len({row["run_epoch"] for row in records}) == 1
-        assert all(
-            row["run_epoch"] > 0 and int(row["task_id"], 16) == TaskId.make_sub_task(0, 0).raw for row in records
-        )
+        assert all(int(row["task_id"], 16) == TaskId.make_sub_task(0, 0).raw for row in records)
         assert all(row["func_id"] == [0, 1, 2] for row in records)
         tensors = {row["stage"]: row for row in records if row["kind"] == "tensor"}
         assert set(tensors) == {"before_dispatch", "after_completion"}

@@ -173,9 +173,9 @@ sample (`begin` or `end`). `heap_start`/`heap_end` are monotonic cumulative
 bytes, not wrapping ring offsets:
 
 ```json
-{"fatal": false, "dropped": 0, "total": 4, "task_window_max": [8, 4], "heap_max": [268435456, 268435456], "dep_pool_max": [1024, 1024], "tensormap_max": 65536}
-{"site": "example_orchestration.cpp:77", "phase": "begin", "depth": 1, "ring": 1, "task_window_start": 0, "task_window_end": 0, "heap_start": 0, "heap_end": 0, "dep_pool_start": 1, "dep_pool_end": 1, "tensormap": 0, "run_epoch": 7, "buf_seq": 0}
-{"site": "example_orchestration.cpp:77", "phase": "end", "depth": 1, "ring": 1, "task_window_start": 0, "task_window_end": 4, "heap_start": 0, "heap_end": 8192, "dep_pool_start": 1, "dep_pool_end": 6, "tensormap": 5, "run_epoch": 7, "buf_seq": 0}
+{"fatal": false, "dropped": 0, "total": 4, "task_window_max": [8, 4], "heap_max": [268435456, 268435456], "dep_pool_max": [1024, 1024], "tensormap_max": 65536, "execution_sequence": 23, "execution_status": 0, "execution_dropped_records": 0}
+{"site": "example_orchestration.cpp:77", "phase": "begin", "depth": 1, "ring": 1, "task_window_start": 0, "task_window_end": 0, "heap_start": 0, "heap_end": 0, "dep_pool_start": 1, "dep_pool_end": 1, "tensormap": 0, "run_epoch": 0, "buf_seq": 0}
+{"site": "example_orchestration.cpp:77", "phase": "end", "depth": 1, "ring": 1, "task_window_start": 0, "task_window_end": 4, "heap_start": 0, "heap_end": 8192, "dep_pool_start": 1, "dep_pool_end": 6, "tensormap": 5, "run_epoch": 0, "buf_seq": 0}
 ```
 
 Metadata line (line 1):
@@ -204,57 +204,40 @@ figure does not certify that every attempted sample reached the host.
 
 ### Native TMR capture/replay collection
 
-A3 native Kernel capture supports ScopeStats as the only enabled diagnostic
-family. It uses the same caller-owned preparation and submission APIs as
-DFX-off capture. Program has no eager/capture mode selection. HBG has no ScopeStats device
-producer; enabling this flag does not add one. A5 capture and framework graph
-capture are outside this collection contract.
+On Ascend TMR, native Kernel capture can collect ScopeStats on each actual
+execution. The
+[common capture contract](../design/native-capture-common-contract.md) describes
+the supported combinations. The TMR orchestration loop emits scope records.
 
 | When | API/action | ScopeStats lifetime |
 | ---- | ---------- | ------------------- |
-| Before capture | `simpler_prepare_caller_run` with ScopeStats enabled and a nonempty output prefix | Reserves the bounded collection window and arms stable device addresses |
-| During capture | `simpler_submit_run_on_stream` | Records the device probes |
-| Replay | RTS model execution | Device probes append samples to this run's window |
+| Before capture | `simpler_prepare_caller_run` with ScopeStats enabled and a nonempty output prefix | Registers the output location and stable collector addresses |
+| During capture | `simpler_submit_run_on_stream` | Records the device launches |
+| Replay | RTS model execution | Device probes publish ready buffers and the shared DFX end record identifies the execution |
 | After the last use | Destroy or cancel the model and call `simpler_finalize_run` | Drains the stream and readers and hands records to the writer |
 | After finalization | `simpler_flush_diagnostics_ctx` | Waits for publication and reports export failures |
 
-The caller keeps its run, context, stream and tensors alive through successful
-cleanup. A failed drain leaves the original run available for retry.
+The caller keeps its run, context, stream and tensors alive through cleanup.
+A failed drain leaves the original run available for retry. Model replays and
+eager runs sharing this collector pool execute in one caller-ordered domain.
+Before finalizing any run, the caller finishes all producers sharing the pool and
+starts none until finalization returns. The caller supplies ordering for any raw
+replay issued on a different stream.
 
-All ScopeStats-enabled model replays and eager runs sharing this context's
-collector pool execute in one caller-ordered domain, without concurrent
-producers. Each outstanding run owns its collection window.
-Before finalizing any run, the caller finishes all such producers sharing
-the pool and starts none until finalization returns. Closing one collection window
-does not close another live window. The retained caller stream's synchronization
-cannot prove that raw replays on other streams have stopped; the caller supplies
-that ordering. No whole-context stream synchronization is added by this rule.
+The Host verifies the received buffer count for each DFX end record and writes
+`<output_prefix>/scope_stats/recording_<ordinal>/execution_<sequence>/scope_stats.jsonl`.
+The first line contains `execution_sequence`, `execution_status`,
+`execution_dropped_records`, the known bound capacities, observed Host counts
+and `recorded_window: true`. The older `total`, `dropped` and `fatal` snapshot
+fields remain null for recorded output. The execution-specific counters come from
+the device's DFX end record. The HTML report displays raw boundaries and bound
+capacities for that execution. Ordinary eager reports retain their paired-scope
+charts.
 
-One retained node collects a model-lifetime aggregate at
-`<output_prefix>/scope_stats/scope_stats.jsonl`. Its metadata includes
-`"recorded_window": true`, known bound capacities and known
-`host_received_records` / `host_retained_records`. Device `total`, `dropped`
-and `fatal` are `null`, with `counts_unknown=true` and
-`collection_verdict="partial_cut_unknown"`: each replay overwrites those device
-counters, so a final read cannot establish cumulative counts. This expected
-uncertainty does not make a successfully published, otherwise healthy aggregate
-fail diagnostic flush. Actual host-storage refusal or writer failure is reported
-through diagnostic flush; it does not change an otherwise successful computation
-or restore already-settled device ownership.
-
-`run_epoch` identifies this collection window and is identical across its replays;
-`buf_seq` identifies a producer buffer, not a replay. The HTML report therefore
-shows **raw boundary samples and bound capacities**, without pairing begin/end
-records or computing per-scope allocation, duration or peaks. Otherwise a lost
-end from one replay and a lost begin from another could create a fictitious
-scope. Ordinary eager reports keep their paired-scope charts.
-
-Destroying an unexecuted model exports an empty recorded window with zero Host
-counts and unknown device counters. Such a file does not claim that a replay
-executed or that no samples were lost. Preparation can refuse a diagnostic
-request before capture when the finite export slots or Host budget are exhausted.
-During execution, collection can lose samples without introducing a functional
-dependency on DFX.
+A replay with zero samples publishes a metadata-only JSONL file. A model with zero
+replays publishes no execution files. Context admission can refuse a diagnostic
+request if bounded collection storage is exhausted. Diagnostic flush reports
+collection and publication failures separately from task computation.
 
 The native qualification is
 `tests/ut/py/a2a3/hardware/test_tmr_scope_capture.py`: it checks cold recording without user
@@ -271,9 +254,8 @@ the ordinary boundary stops chasing device publications, finishes entries
 already handed to host ownership, and joins its host readers. It does not
 read final shared accounting or recover the producer's unpublished buffer.
 Host-thread exit does not authorize freeing device allocations. Published
-buffers left in the device queue retain their original epoch; after restart,
-an admitted ordinary collector rejects and reports records from another epoch
-rather than importing them into its new run.
+buffers left in the device queue retain their original recording key. After
+restart, the collector rejects and reports records owned by a different key.
 
 If this run has host-owned samples, they are exported with this metadata:
 
@@ -317,8 +299,8 @@ has. The default (`collect_across_runs=False`) path continues to attempt export 
 run boundary.
 
 The four collection-quality keys below are used by background exports and
-by unproven ordinary closes. Proven ordinary exports keep their original
-seven-key metadata line:
+by unproven ordinary closes. The execution sequence, status and dropped record
+count accompany Ascend execution output.
 
 | Field | Type | Meaning |
 | ----- | ---- | ------- |
@@ -332,7 +314,7 @@ buffer named in `current_buf_ptr`, possibly containing unsettled records and
 still stamped with the run that acquired it.
 Before handshake and orchestration configuration, the next enabled run's AICPU
 leader resets the four producer counters and re-stamps the held buffer's `count`,
-`run_epoch` and `local_seq`. This device
+recording key, execution sequence and `local_seq`. This device
 entry runs after the preceding producer has stopped. Ordinary/unmapped collection
 settles the predecessor's host boundary before reuse; mapped retained collection
 uses its device terminal's `live_at_close`, even when host sealing happens later.
@@ -380,8 +362,8 @@ Per-sample lines, oldest-first:
 | `dep_pool_start` | int | Scheduler-published dependency-list pool tail at this boundary |
 | `dep_pool_end` | int | Scheduler-published dependency-list pool top at this boundary |
 | `tensormap` | int | Tensormap entries in use |
-| `run_epoch` | uint | Ordinary run identity, or a fixed recorded-window identity across all replays. Copied from the producer buffer before pool reuse. `0` means the producer had no identity to stamp |
-| `buf_seq` | uint | Generation from the producer's persistent rotation counter, so it identifies a buffer only together with `run_epoch` — not a cross-run ordering key |
+| `run_epoch` | uint | Reserved row field. Ascend execution archives write `0` and identify the execution in the first metadata line |
+| `buf_seq` | uint | Generation from the producer's persistent buffer rotation counter |
 
 `start`/`end` are the ring's tail/head pointers at that boundary — see
 the metric formulas in [§1](#reading-the-report) for how a scope's peak

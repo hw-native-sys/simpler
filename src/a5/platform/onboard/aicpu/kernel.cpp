@@ -29,6 +29,7 @@
 #include "aicpu/device_log.h"
 #include "aicpu/device_phase_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/device_time.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/platform_regs.h"
@@ -96,10 +97,6 @@ static void bind_platform_task(KernelArgs *k_args) {
     set_chip_swimlane_recorded_window(
         SIMPLER_GET_DFX_FLAG(k_args->enable_profiling_flag, SIMPLER_DFX_FLAG_SWIMLANE_RECORDED_WINDOW)
     );
-    static_assert((SIMPLER_DFX_FLAG_L0_SWIMLANE & SIMPLER_DFX_FLAG_SWIMLANE_RECORDED_WINDOW) == 0);
-    set_l0_swimlane_enabled(
-        SIMPLER_GET_DFX_FLAG(k_args->enable_profiling_flag, SIMPLER_DFX_FLAG_L0_SWIMLANE), k_args->run_result_epoch
-    );
     set_platform_pmu_base(k_args->pmu_data_base);
     set_platform_pmu_run_terminal(k_args->pmu_run_terminal_bank);
     set_pmu_enabled(SIMPLER_GET_DFX_FLAG(k_args->enable_profiling_flag, SIMPLER_DFX_FLAG_PMU));
@@ -151,15 +148,15 @@ static int execute_platform_task(void *arg, Runtime *runtime, const PlatformEntr
 }
 
 // The entry gate calls this once, before any scheduler can dispatch a task.
-struct L0HandoffEntry {
+struct CoreSwimlaneEntry {
     NativeInvocationEntry &invocation;
     const KernelArgs &args;
 
     static int32_t initialize(void *context) {
-        const auto &entry = *static_cast<const L0HandoffEntry *>(context);
+        const auto &entry = *static_cast<const CoreSwimlaneEntry *>(context);
         const int rc = NativeInvocationEntry::initialize(&entry.invocation);
         if (rc != 0) return rc;
-        return handoff_l0_capture(entry.args.l0_handoff_slot, entry.args.run_result_epoch, entry.args.regs);
+        return bind_core_swimlane_execution(entry.args.l0_execution_control);
     }
 };
 
@@ -186,13 +183,17 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
             return restore_calendar_execution_image(image, bytes, cache_invalidate_range, cache_flush_range);
         },
         runtime_view.execution_image_bytes(),
-        rejected_payload ? -1 : 0
+        rejected_payload ? -1 : 0,
+        args->dfx_execution_control,
+        args->dfx_recording_key,
+        args->dfx_enabled_features,
+        configure_dfx_execution_aicpu,
+        aicpu_finish_dfx_execution
     };
-    L0HandoffEntry handoff{invocation, *args};
+    CoreSwimlaneEntry core_swimlane{invocation, *args};
     const auto entry = platform_aicpu_entry_gate_filter(
         runtime->get_aicpu_allowed_cpus(), runtime->get_aicpu_allowed_cpu_count(), invocation.callbacks,
-        args->l0_handoff_slot ? AicpuEntryGateInitializer{L0HandoffEntry::initialize, &handoff} :
-                                invocation.initializer()
+        AicpuEntryGateInitializer{CoreSwimlaneEntry::initialize, &core_swimlane}
     );
     const int status = invocation.complete(
         entry,

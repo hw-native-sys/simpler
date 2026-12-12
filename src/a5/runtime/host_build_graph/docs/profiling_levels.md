@@ -28,10 +28,16 @@ completion transitions, including deferred completion. The AICPU view
 shows range materialization and supervision. PGO training uses separate timing
 slots selected by the Host.
 
-Each execution is identified by run epoch, task ID, block, and role. A Graph
-child's task ID names the invocation as well as the child. An argument capture
+Each Program capture identifies the device execution in
+`metadata.collection.execution_end.sequence`. Within that execution, task ID,
+block, and role identify a kernel. A Graph child's task ID names the invocation
+as well as the child. An argument capture
 records inputs before dispatch and selected outputs after the last participant
 finishes. PMU samples likewise refer to the kernel's actual task and lane.
+
+After the simulator joins all producer threads, a failed execution can still
+publish its Chip Swimlane records with a nonzero END status and a partial
+collection verdict. An onboard abort can leave the recording incomplete.
 
 Use [device-log profiling](device_log_profiling.md) for launch and completion
 errors and the [runtime design](RUNTIME_LOGIC.md) for storage and retirement.

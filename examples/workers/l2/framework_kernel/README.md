@@ -231,10 +231,10 @@ submits two vector-add tasks in nested scopes; the final Torch successor checks
 config and output prefix. Only the two enabled calls may export records to their
 original prefixes.
 
-TMR checks six ordered root/outer/inner boundaries, distinct run epochs, and
-cumulative task/heap allocation frontiers. HBG exports metadata only because
-it has no device scope producer. These checks establish diagnostic attribution;
-they do not measure live allocations, overlap or performance. Retirement and
+Both runtimes check that the two enabled calls report successful executions
+with increasing sequences. TMR also checks six ordered root/outer/inner
+boundaries and cumulative task/heap allocation frontiers. HBG exports metadata
+only because it has no device scope producer. Retirement and
 export occur after the final framework completion boundary. Unknown outcomes
 retain the caller and runtime owners.
 
@@ -243,7 +243,7 @@ swimlane level 1 / PMU event 2, level 3 / event 4, then off again. Each actual
 submit is followed by changes to the original CallConfig selectors and output
 prefix. After the final framework boundary, handle retirement exports the
 submitted selections to their original destinations. The checks require
-correct successors, distinct enabled-run epochs and matching PMU/swimlane
+correct successors, ordered execution sequences and matching PMU/swimlane
 attribution; off calls and the mutated poison destination produce no records.
 This covers PMU and chip swimlane only, not ScopeStats, args dump or dependency
 graph export. Native admission and diagnostic collection may wait; this is
@@ -325,7 +325,7 @@ not an ordering of opaque task IDs.
 Four queued calls select argument capture OFF/FULL/HYBRID/OFF. On A2/A3 and A5,
 both runtimes accept all four calls. FULL checks all
 six task arguments; HYBRID checks the three marked arguments. Exact payload
-bytes, before/after stages, geometry, epoch and completeness are checked after
+bytes, before/after stages, geometry, execution sequence and completeness are checked after
 the final framework boundary and retirement. Torch successors independently
 check final outputs and caller backing guards. Mutating the accepted caller
 config and prefix must not change the selected capture or export destination.

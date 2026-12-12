@@ -94,6 +94,8 @@ void ArgsDumpCollector::begin_run(const std::string &output_prefix, DumpArgsLeve
     std::filesystem::remove(run_dir / "args_dump.json");
     run_dir_ = std::move(run_dir);
     run_epoch_ = run_epoch;
+    ordinary_execution_end_.reset();
+    ordinary_execution_buffers_.store(0, std::memory_order_relaxed);
     dump_args_level_ = dump_args_level;
     reset_collector_shards();
     total_dropped_record_count_.store(0, std::memory_order_relaxed);
@@ -388,6 +390,13 @@ void ArgsDumpCollector::process_dump_buffer(
     // after this and a later run re-stamps it, so it may not be consulted again.
     const uint64_t run_epoch = buf->run_epoch;
     const uint32_t local_seq = buf->local_seq;
+    const uint64_t execution_sequence = buf->execution_sequence;
+    if (transport_published && ((run_epoch | info.recording_key) & DFX_RECORDING_KEY_TAG) != 0 &&
+        (info.recording_key != run_epoch || info.execution_sequence == 0 ||
+         info.execution_sequence != execution_sequence || info.record_count != count || info.buffer_seq != local_seq)) {
+        retained_errors_.record_unknown_epoch(info.recording_key, info.record_count);
+        return;
+    }
 
     // The buffer stamp selects its retained or recorded window before any
     // record is read. Ordinary retained runs fold every delivery into their
@@ -402,6 +411,8 @@ void ArgsDumpCollector::process_dump_buffer(
         const int slot = shard_views_[shard].slot_for(run_epoch);
         if (slot >= 0) {
             epoch = &retained_epochs_[static_cast<size_t>(slot)];
+            if (execution_sequence != 0 && !record_execution_handoff(info, false))
+                epoch->recorded_transport_loss.store(true, std::memory_order_release);
             const auto lane = static_cast<size_t>(info.thread_index);
             if (lane < epoch->receipts.size()) {
                 if (epoch->recorded_window) {
@@ -417,6 +428,8 @@ void ArgsDumpCollector::process_dump_buffer(
             return;
         } else if (shard >= collected_by_collector_.size()) {
             return;
+        } else if (execution_sequence != 0) {
+            ordinary_execution_buffers_.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -511,7 +524,8 @@ void ArgsDumpCollector::process_dump_buffer(
     for (uint32_t i = 0; i < count; i++) {
         const ArgsDumpRecord &rec = buf->records[i];
         DumpedArg dt{};
-        dt.run_epoch = run_epoch;
+        dt.run_epoch = execution_sequence != 0 ? 0 : run_epoch;
+        dt.execution_sequence = execution_sequence;
         dt.local_seq = local_seq;
         dt.task_id = rec.task_id;
         // rec is read from device shared memory (untrusted): clamp func_count so a
@@ -937,7 +951,11 @@ int ArgsDumpCollector::export_dump_files() {
             bin_file_.clear();
         }
     }
-    const bool artifact_failed = ordinary_artifact_failed_.load(std::memory_order_acquire);
+    const bool end_mismatch =
+        ordinary_execution_end_ &&
+        ordinary_execution_buffers_.load(std::memory_order_acquire) !=
+            dfx_feature_end(*ordinary_execution_end_, DfxExecutionFeature::ArgsDump).published_buffers;
+    const bool artifact_failed = ordinary_artifact_failed_.load(std::memory_order_acquire) || end_mismatch;
 
     merge_collector_shards();
     if (collected_.empty() && ordinary_discarded_metadata_.load(std::memory_order_relaxed) == 0) {
@@ -1002,6 +1020,10 @@ int ArgsDumpCollector::export_dump_files() {
     meta.metadata_discarded_records = ordinary_discarded_metadata_.load(std::memory_order_relaxed);
     meta.dropped_records = total_dropped_record_count_.load(std::memory_order_relaxed);
     meta.dropped_records_complete = dropped_records_complete_;
+    if (ordinary_execution_end_) {
+        meta.execution_sequence = ordinary_execution_end_->execution_sequence;
+        meta.execution_status = dfx_feature_end(*ordinary_execution_end_, DfxExecutionFeature::ArgsDump).status;
+    }
     if (dump_args_level_ != DumpArgsLevel::HYBRID || bytes_written_.load() != 0) {
         meta.bin_file = "args.bin";
     }

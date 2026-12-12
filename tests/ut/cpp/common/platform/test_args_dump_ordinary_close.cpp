@@ -28,6 +28,7 @@
 
 #include "aicpu/args_dump_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "device_runner_base.h"
 #include "support/test_task_id.h"
 #include "profiler_test_allocator.h"
@@ -169,6 +170,7 @@ protected:
         set_dump_args_enabled(true);
         set_platform_dump_base(reinterpret_cast<uint64_t>(shm_));
         set_platform_run_result(0, kRunEpoch);
+        simpler::dfx::device_execution::current.recording_key = kRunEpoch;
         dump_args_init(1, DumpArgsLevel::FULL);
     }
 
@@ -176,6 +178,7 @@ protected:
         set_dump_args_enabled(false);
         set_platform_dump_base(0);
         set_platform_run_result(0, 0);
+        simpler::dfx::device_execution::current.recording_key = 0;
         runner_.collector().stop();
         (void)runner_.collector().finalize(nullptr, close_free);
         fs::remove_all(root_);
@@ -377,6 +380,7 @@ TEST_F(ArgsDumpOrdinaryClose, UnknownCloseSettlesHostDrainLossBeforeTheNextRun) 
     collector.begin_run(next.string(), DumpArgsLevel::FULL, kRunEpoch + 1);
     start_collector();
     set_platform_run_result(0, kRunEpoch + 1);
+    simpler::dfx::device_execution::current.recording_key = kRunEpoch + 1;
     dump_args_init(1, DumpArgsLevel::FULL);
     record_tensor(kHeldValue, 1);
     dump_args_flush(0);

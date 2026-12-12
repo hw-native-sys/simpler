@@ -219,7 +219,7 @@ public:
 
     // Transfer this thread's completed dependency graph to retained export during prepare.
     // False means the graph was dropped and diagnostics failed; never falls back to sync export.
-    bool seal_host_dep_gen_graph(const DfxRunConfig &dfx, uint64_t run_epoch) noexcept;
+    bool seal_host_dep_gen_graph(const DfxRunConfig &dfx) noexcept;
     bool host_graph_retains_runs() const { return host_graph_exporter_.retains_runs(); }
 
     /** Reserve the runner's single active native execution through finalize. */

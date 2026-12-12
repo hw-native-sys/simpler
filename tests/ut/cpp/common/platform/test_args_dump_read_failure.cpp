@@ -15,6 +15,7 @@
 
 #include "aicpu/args_dump_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "host/profiling_copy.h"
 #include "support/test_task_id.h"
 
@@ -155,6 +156,7 @@ protected:
         set_dump_args_enabled(false);
         set_platform_dump_base(0);
         set_platform_run_result(0, 0);
+        simpler::dfx::device_execution::current.recording_key = 0;
         collector.finalize(nullptr, release);
         std::filesystem::remove_all(root);
     }
@@ -168,6 +170,7 @@ protected:
     void begin(uint64_t epoch) {
         collector.begin_run(root.string(), DumpArgsLevel::FULL, epoch);
         set_platform_run_result(0, epoch);
+        simpler::dfx::device_execution::current.recording_key = epoch;
         dump_args_init(dump_thread_count(), DumpArgsLevel::FULL);
     }
 
@@ -333,6 +336,7 @@ TEST_P(ArgsDumpReadFailure, FailedReadCannotRecoverCachedRecordsAndCanRetry) {
     };
     collector.begin_run((root / "old").string(), DumpArgsLevel::FULL, 11);
     set_platform_run_result(0, 11);
+    simpler::dfx::device_execution::current.recording_key = 11;
     dump_args_init(1, DumpArgsLevel::FULL);
     record(11);
     tracked_buffer_source = reinterpret_cast<const void *>(get_dump_buffer_state(device, 0)->current_buf_ptr);
@@ -342,6 +346,7 @@ TEST_P(ArgsDumpReadFailure, FailedReadCannotRecoverCachedRecordsAndCanRetry) {
 
     collector.begin_run((root / "new").string(), DumpArgsLevel::FULL, 22);
     set_platform_run_result(0, 22);
+    simpler::dfx::device_execution::current.recording_key = 22;
     dump_args_init(1, DumpArgsLevel::FULL);
     record(42);
     // Matching identity isolates the copy-result guard from the epoch guard:
@@ -530,6 +535,7 @@ TEST_P(ArgsDumpReadFailure, RecordedCloseReplacesAFailedCursorSnapshotAfterReade
     });
     ASSERT_TRUE(collector.begin_recorded_window(9951, root.string(), DumpArgsLevel::FULL));
     set_platform_run_result(0, 9951);
+    simpler::dfx::device_execution::current.recording_key = 9951;
     dump_args_init(dump_thread_count(), DumpArgsLevel::FULL);
     ASSERT_EQ(record(41), 0);
     dump_args_flush(0);
@@ -562,6 +568,7 @@ TEST_P(ArgsDumpReadFailure, FailedCutRetirementNeverReusesStorageUnderAnUnacknow
     });
     ASSERT_TRUE(collector.begin_recorded_window(9961, root.string(), DumpArgsLevel::FULL));
     set_platform_run_result(0, 9961);
+    simpler::dfx::device_execution::current.recording_key = 9961;
     dump_args_init(dump_thread_count(), DumpArgsLevel::FULL);
     collector.quiesce();
     cursor_collector = &collector;

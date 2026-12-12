@@ -82,7 +82,12 @@ def test_supervisor_bounds_returned_kernel_with_uncompleted_dependency(
             assert len(set(epochs)) == 1, f"missing or ambiguous AICore abort receipt\n{evidence}"
             return
         assert len(captures) == 1, captures
-        records = json.loads(captures[0].read_text())["aicore_tasks"]
+        capture = json.loads(captures[0].read_text())
+        collection = capture["metadata"]["collection"]
+        end = collection["execution_end"]
+        assert end["sequence"] > 0 and end["status"] == expected_code, end
+        assert collection["verdict"] in ("partial_cut_unknown", "partial_safe"), collection
+        records = capture["aicore_tasks"]
         # NEVER records waiter task 0 and dependent consumer task 1 without a publisher.
         # Cooperative retirement publishes the returned-kernel trace.
         assert len(records) == 1, records

@@ -78,9 +78,9 @@ def test_framework_argument_dump_contract(runtime, task_queue, framework_module,
     assert summary["calls"] == summary["accepted_calls"] == 4 and summary["refusals"] == []
     assert summary["payload_counts"] == [0, 6, 3, 0] and summary["records_per_enabled_call"] == 6
     assert summary["payloads_verified"]
-    epochs = summary["run_epochs"]
-    assert len(epochs) == 4 and epochs[0] is None and epochs[3] is None
-    assert all(type(epoch) is int and epoch > 0 for epoch in epochs[1:3]) and epochs[1] != epochs[2]
+    sequences = summary["execution_sequences"]
+    assert len(sequences) == 4 and sequences[0] is None and sequences[3] is None
+    assert all(type(sequence) is int and sequence > 0 for sequence in sequences[1:3]) and sequences[1] < sequences[2]
     if platform == "a5" and runtime == "host_build_graph":
         assert summary["scheduler_modes"] == [None, 5, 5, None]
     assert len(summary["callback_threads"]) == 4

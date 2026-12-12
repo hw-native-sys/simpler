@@ -303,7 +303,10 @@ def main():
         manifest = json.load(f)
 
     if manifest.get("recorded_window"):
-        print("Recorded window: raw samples; aggregate device counts and dropped records are unknown.")
+        if sequence := manifest.get("execution_sequence"):
+            print(f"Device execution {sequence}: raw samples, dropped records={manifest.get('dropped_records')}.")
+        else:
+            print("Recorded window: raw samples; aggregate device counts and dropped records are unknown.")
         print(f"Collection verdict: {manifest.get('collection_verdict', 'unknown')}")
         print(
             f"Observed losses: host_discarded_args={manifest.get('host_discarded_args', 0)}, "
@@ -334,7 +337,10 @@ def main():
             and manifest.get("recorded_window")
             and not any([args.task, args.stage, args.role, args.arg is not None])
         ):
-            print("No samples were exported in this recorded window.")
+            if sequence := manifest.get("execution_sequence"):
+                print(f"No samples were exported for Device execution {sequence}.")
+            else:
+                print("No samples were exported in this recorded window.")
             return
         print("No args match the given filters.", file=sys.stderr)
         sys.exit(1)

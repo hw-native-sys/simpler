@@ -90,7 +90,7 @@ void close_run_boundary(
     if (publication_failure) {
         // State first, and it allocates nothing. Describing the failure comes
         // after, where throwing costs only the description.
-        collector.note_host_state_incomplete();
+        collector.note_host_state_incomplete(run_epoch);
         log_boundary_failure("a run's host state did not fully publish", publication_failure);
     }
     try {

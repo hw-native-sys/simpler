@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <map>
 #include <new>
 #include <memory>
 #include <optional>
@@ -46,6 +47,7 @@
 #include "host/chip_swimlane_runs.h"
 #include "host/host_phase_records.h"
 #include "host/collected_record.h"
+#include "host/dfx_execution_service.h"
 #include "common/memory_barrier.h"
 #include "common/platform_config.h"
 #include "common/unified_log.h"
@@ -104,6 +106,7 @@ struct ReadyBufferInfo {
      */
     uint32_t record_count;  // Records the producer says this buffer carries
     uint64_t run_epoch;     // Run that produced them; 0 = no identity published
+    uint64_t execution_sequence{0};
 };
 
 struct ChipSwimlaneModule {
@@ -321,6 +324,7 @@ struct ChipSwimlaneModule {
         // "no identity published" rather than a wrong one.
         site.info.record_count = identity_trusted ? entry.record_count : 0;
         site.info.run_epoch = identity_trusted ? entry.run_epoch : 0;
+        site.info.execution_sequence = identity_trusted ? entry.execution_sequence : 0;
 
         // A count larger than the buffer this entry selects cannot have come
         // from a correct producer, and believing it would invent records for a
@@ -676,6 +680,7 @@ public:
         std::vector<HostPhaseRecord> submit_records, std::vector<HostPhaseRecord> upload_records,
         uint64_t submitted_tasks, uint64_t total_records, uint64_t dropped_records
     );
+    bool set_host_phase_records_for_run(uint64_t key, const simpler::dfx::HostPhaseRecordStore &records);
     /**
      * Export collected records as a Chrome Trace Event JSON (swimlane view).
      * Writes <output_prefix>/chip_swimlane_records.json — directory is captured at
@@ -822,6 +827,7 @@ public:
         RunTerminalClassSnapshot aicore_task;
         RunTerminalClassSnapshot sched_phase;
         RunTerminalClassSnapshot orch_phase;
+        std::array<uint32_t, PLATFORM_MAX_AICPU_THREADS> scheduler_dropped_records{};
     };
 
     /**
@@ -883,6 +889,7 @@ public:
      * again every round, and the banks come back as runs retire.
      */
     bool can_take_run_terminal_bank(uint64_t run_epoch) const;
+    bool has_free_run_terminal_bank() const;
 
     /**
      * Give back the bank `run_epoch` held, so another run may take it.
@@ -1252,6 +1259,12 @@ public:
          */
         NativeRunArtifactIdentity artifact_identity{};
         bool recorded_window{false};
+        bool device_execution_ends{false};
+        // Correlation with the existing Host chip.run span, outside collection routing.
+        uint64_t host_span_run_epoch{0};
+        uint64_t recording_ordinal{0};
+        std::optional<DfxExecutionEndRecord> execution_end;
+        bool has_host_preparation_file{false};
         bool legacy_destination{false};
         HandoffReport handoff{};
     };
@@ -1601,6 +1614,15 @@ private:
      */
     enum class LossState : uint8_t { Free, Open, Sealed };
 
+    struct ExecutionReceipt {
+        uint32_t archive_index{0};
+        std::optional<DfxExecutionEndRecord> end;
+        std::array<uint64_t, kProducerClasses> received_buffers{};
+        std::array<uint64_t, kProducerClasses> received_records{};
+        uint64_t retired_buffers{0};
+        uint64_t retired_records{0};
+    };
+
     /**
      * One open epoch. Slots are the capacity bound: a bucket occupies one in
      * every state except `Free`, and only publication (or a terminal release
@@ -1650,6 +1672,7 @@ private:
          * whose published section, were dropped.
          */
         bool admission_metadata_complete{true};
+        bool host_inputs_closed{false};
         /**
          * Guards this bucket's loss accounting as one unit: the identity it is
          * being charged against, what that identity may still accept, and the
@@ -1681,6 +1704,8 @@ private:
         uint64_t transport_retired{0};
         // Records inside those buffers, from the descriptors that named them.
         uint64_t transport_retired_records{0};
+        bool device_execution_ends{false};
+        std::map<uint64_t, ExecutionReceipt> executions;
         // Host bytes this epoch holds, charged before each retained allocation
         // by whichever collector shard made it and credited when the storage is
         // actually released.
@@ -1853,6 +1878,13 @@ public:
         simpler::dfx::runs::AdmissionRefusal *why = nullptr
     );
 
+    /** Open the Host collection owner of one Device execution. */
+    bool run_begin_execution(
+        uint64_t key, const std::string &output_prefix, ChipSwimlaneLevel level, const CoreType *core_types,
+        int core_type_count, bool host_orchestrated, const NativeRunArtifactIdentity *artifact_identity,
+        simpler::dfx::runs::AdmissionRefusal *why, uint64_t host_span_run_epoch = 0
+    );
+
     /**
      * Install this run's target and hand it to the writer.
      *
@@ -1874,10 +1906,14 @@ public:
      */
     void run_close(uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped = false);
 
+    // The runner supplies ENDs after closing this recording's Device use.
+    bool accept_execution_end(const DfxExecutionEndRecord &record);
+
     /**
      * Hold one recorded node's receipts and one prepared metadata snapshot.
      * This does not change the ordinary retention policy. Device record arrays
      * in `metadata` must be empty; the collector receives those from its pools.
+     * A window with Device ENDs takes a collector recording key.
      */
     bool begin_recorded_window(
         uint64_t run_epoch, const RunExport &metadata, const CoreType *core_types = nullptr, int core_type_count = 0,
@@ -1973,6 +2009,7 @@ public:
      * the failure is the caller's, after this returns.
      */
     void note_host_state_incomplete();
+    void note_host_state_incomplete(uint64_t key);
 
     /**
      * Report that a run's epoch could not be closed.
@@ -2018,9 +2055,10 @@ private:
         uint64_t run_epoch, const std::string &output_prefix, ChipSwimlaneLevel level, const CoreType *core_types,
         int core_type_count, bool host_orchestrated, const NativeRunArtifactIdentity *artifact_identity,
         simpler::dfx::runs::AdmissionRefusal *why, const RunExport *recorded_metadata,
-        const simpler::dfx::HostPhaseRecordStore *host_records = nullptr
+        const simpler::dfx::HostPhaseRecordStore *host_records = nullptr, uint64_t host_span_run_epoch = 0
     );
     void install_run_cut(size_t slot);
+    static bool execution_receipt_settled(uint64_t sequence, const ExecutionReceipt &receipt);
 
     /**
      * Spawn the writer. A no-op before a run can be retained, and idempotent.
@@ -2052,6 +2090,8 @@ private:
     bool publish_sealed_run(size_t slot);
     std::mutex seal_mutex_;
     int publish_run_file(RunExport &data, const std::string &path);
+    int publish_recorded_executions(EpochBucket &bucket, simpler::dfx::runs::Verdict *verdict);
+    ExecutionReceipt *get_execution_receipt(size_t slot, uint64_t sequence);
     /**
      * Publish the collector's fatal state and wake every waiter, allocating
      * nothing.
@@ -2165,6 +2205,7 @@ private:
     // directory is its own and lives on its bucket; this is not a path.
     uint64_t artifact_dir_index_{0};
     std::array<EpochBucket, ChipSwimlaneModule::kMaxOpenEpochs> retained_runs_{};
+    std::atomic<size_t> execution_end_windows_{0};
     /**
      * How many of `retained_runs_` this collector may use.
      *
@@ -2228,7 +2269,7 @@ private:
     bool producer_index_in_range(ProfBufferType type, uint32_t index) const;
     bool read_buffer_identity(
         const ReadyBufferInfo &info, uint64_t *epoch_out, uint32_t *count_out, uint32_t *capacity_out,
-        uint32_t *local_seq_out = nullptr
+        uint32_t *local_seq_out = nullptr, uint64_t *execution_sequence_out = nullptr
     ) const;
 
     /**
@@ -2300,16 +2341,21 @@ private:
 
     // Per-buffer-kind handlers used by on_buffer_collected. `slot` names the
     // epoch store the records belong to; the legacy path always passes 0.
-    void copy_perf_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot);
-    void copy_sched_phase_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot);
-    void copy_orch_phase_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot);
+    void copy_perf_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot, uint32_t archive_index = 0);
+    void
+    copy_sched_phase_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot, uint32_t archive_index = 0);
+    void
+    copy_orch_phase_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot, uint32_t archive_index = 0);
     /**
      * `expected_epoch` is the identity that owns the slot this buffer resolved
      * to, not the most recently armed run. With a retained run the two differ
      * for every late predecessor buffer, which is the case the per-epoch stores
      * exist to serve.
      */
-    void copy_aicore_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot, uint64_t expected_epoch);
+    void copy_aicore_buffer(
+        const ReadyBufferInfo &info, int collector_shard, size_t slot, uint64_t expected_epoch,
+        uint32_t archive_index = 0
+    );
 
     void reset_epoch_store(size_t slot, bool reset_merged_view);
     void merge_epoch_store(size_t slot);

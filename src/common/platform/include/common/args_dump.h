@@ -156,6 +156,7 @@ struct DumpMetaBuffer {
     // stays unique across runs and its identity is the record's.
     volatile uint64_t run_epoch;  // 0 when the producer had no run identity
     volatile uint32_t local_seq;  // Buffer's position within its own run
+    uint64_t execution_sequence;
 } __attribute__((aligned(64)));
 
 // Identity lives in the alignment tail `count` already had, so the buffer does
@@ -250,10 +251,12 @@ struct DumpReadyQueueEntry {
     uint32_t pad0;
     uint64_t buffer_ptr;  // Device pointer to the full DumpMetaBuffer
     uint32_t buffer_seq;  // Sequence number for ordering
-    uint32_t pad1;
-} __attribute__((aligned(32)));
+    uint32_t record_count;
+    uint64_t recording_key;
+    uint64_t execution_sequence;
+} __attribute__((aligned(64)));
 
-static_assert(sizeof(DumpReadyQueueEntry) == 32, "DumpReadyQueueEntry must be 32 bytes");
+static_assert(sizeof(DumpReadyQueueEntry) == 64, "DumpReadyQueueEntry must occupy one cache line");
 
 // =============================================================================
 // DumpDataHeader - Fixed Header

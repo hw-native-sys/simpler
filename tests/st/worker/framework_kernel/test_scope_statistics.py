@@ -78,11 +78,8 @@ def test_framework_scope_statistics_each_invocation(runtime, task_queue, framewo
     assert summary["selections"] == [False, True, True, False] and summary["observed"] == [10, 16, 22, 28]
     assert summary["caller_configs_mutated"] and summary["caller_tensors_retained"]
     assert summary["metadata_only"] == (runtime == "host_build_graph")
-    epochs = summary["run_epochs"]
-    if runtime == "tensormap_and_ringbuffer":
-        assert len(epochs) == len(set(epochs)) == 2 and all(epoch > 0 for epoch in epochs)
-    else:
-        assert epochs == []
+    sequences = summary["execution_sequences"]
+    assert len(sequences) == 2 and 0 < sequences[0] < sequences[1]
     assert len(summary["user_scope_sites"]) == 2
     assert len(summary["callback_threads"]) == 4
     assert all((thread != summary["caller_thread"]) == (task_queue == "1") for thread in summary["callback_threads"])

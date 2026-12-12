@@ -222,7 +222,9 @@ struct DepGenBuffer {
     // pointed back here would report the wrong run.
     volatile uint64_t run_epoch;  // 0 when the producer had no run identity
     volatile uint32_t local_seq;  // Buffer's position within its own run
-    uint32_t _pad0[11];           // Pad the header to 64 B; isolates count's cache line.
+    uint32_t _pad0;
+    uint64_t execution_sequence;
+    uint32_t _pad1[8];  // Pad the header to one cache line.
 
     // Records (flexible-size, up to PLATFORM_DEP_GEN_RECORDS_PER_BUFFER)
     DepGenRecord records[PLATFORM_DEP_GEN_RECORDS_PER_BUFFER];
@@ -308,13 +310,15 @@ static_assert(sizeof(DepGenBufferState) == 192, "DepGenBufferState must be 192 b
  * onto the per-thread ready queue for host pickup.
  */
 struct DepGenReadyQueueEntry {
-    uint32_t instance_index;  // Always 0 for dep_gen (single instance)
-    uint32_t _pad0;
-    uint64_t buffer_ptr;  // Device pointer to the full DepGenBuffer
+    uint16_t instance_index;
+    uint16_t record_count;
     uint32_t buffer_seq;
-    uint32_t _pad1;
+    uint64_t buffer_ptr;
+    uint64_t recording_key;
+    uint64_t execution_sequence;
 } __attribute__((aligned(32)));
 
+static_assert(PLATFORM_DEP_GEN_RECORDS_PER_BUFFER <= UINT16_MAX);
 static_assert(sizeof(DepGenReadyQueueEntry) == 32, "DepGenReadyQueueEntry must be 32 bytes");
 
 // =============================================================================

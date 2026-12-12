@@ -30,6 +30,7 @@
 
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "common/chip_swimlane_profiling.h"
 #include "host/chip_swimlane_collector.h"
 #include "profiler_test_allocator.h"
@@ -59,7 +60,7 @@ void arm_run(ChipSwimlaneCollector &collector, int num_aicore, uint32_t slot, ui
     ASSERT_NE(shm, nullptr);
     collector.begin_run(prefix, ChipSwimlaneLevel::SCHEDULE_TIMING);
 
-    set_platform_run_result(/*region_base=*/0, epoch);
+    simpler::dfx::device_execution::current.recording_key = epoch;
     set_chip_swimlane_enabled(true);
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
     set_platform_chip_swimlane_aicore_rotation_table(0);

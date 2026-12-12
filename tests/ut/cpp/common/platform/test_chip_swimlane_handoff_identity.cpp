@@ -56,12 +56,13 @@ namespace {
 TEST(SwimlaneHandoffIdentityTest, ReadyEntryCarriesIdentityWithoutGrowing) {
     // The device queue arrays are sized from this, so a change here is a change
     // to every ready queue's footprint on the device.
-    EXPECT_EQ(sizeof(ReadyQueueEntry), 32u);
-    EXPECT_EQ(alignof(ReadyQueueEntry), 32u);
+    EXPECT_EQ(sizeof(ReadyQueueEntry), 64u);
+    EXPECT_EQ(alignof(ReadyQueueEntry), 64u);
     EXPECT_EQ(offsetof(ReadyQueueEntry, buffer_ptr), 8u);
     EXPECT_EQ(offsetof(ReadyQueueEntry, buffer_seq), 16u);
     EXPECT_EQ(offsetof(ReadyQueueEntry, record_count), 20u);
     EXPECT_EQ(offsetof(ReadyQueueEntry, run_epoch), 24u);
+    EXPECT_EQ(offsetof(ReadyQueueEntry, execution_sequence), 32u);
 }
 
 TEST(SwimlaneHandoffIdentityTest, OnlyADeclaredSchemaMakesTheIdentityFieldsReadable) {

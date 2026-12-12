@@ -602,19 +602,19 @@ public:
     /**
      * Publish one host-side JSON section as this run's.
      *
-     * The run epoch travels with it, taken from this instance rather than from
-     * the runner: a runner serves every run and a retained predecessor
-     * publishes while its successor is already admitted, so only the caller's
-     * own identity says whose section this is.
+     * The recording key identifies the owner even when a successor has been
+     * admitted before this section is copied. A host-only producer can use
+     * the run identity in this HostApi instance.
      */
     bool publish_chip_swimlane_extension(
-        ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
+        ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size, uint64_t recording_key = 0
     ) const noexcept {
         if (ops_->publish_chip_swimlane_extension == nullptr || !chip_swimlane_extension_section_is_valid(section) ||
             json_value == nullptr)
             return false;
         try {
-            return ops_->publish_chip_swimlane_extension(runner_ctx_, run_epoch_, section, json_value, json_size);
+            const uint64_t owner = recording_key != 0 ? recording_key : run_epoch_;
+            return ops_->publish_chip_swimlane_extension(runner_ctx_, owner, section, json_value, json_size);
         } catch (...) {
             return false;
         }

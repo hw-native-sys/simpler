@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include "common/dfx_execution.h"
+
 #include <string>
 
 #include "call_config.h"
@@ -47,6 +49,7 @@ struct RunLocalDfxMetadata {
      */
     const NativeRunArtifactIdentity *artifact_identity{nullptr};
     const simpler::dfx::scope_stats_runs::CapacityMetadata *scope_stats_capacity{nullptr};
+    uint64_t dfx_recording_key{0};
 };
 
 /**
@@ -76,6 +79,17 @@ struct DfxRunConfig {
     bool chip_swimlane_enabled() const { return chip_swimlane_level != ChipSwimlaneLevel::DISABLED; }
     bool core_swimlane_enabled() const { return enable_core_swimlane; }
     bool dump_args_enabled() const { return dump_args_level != DumpArgsLevel::OFF; }
+
+    uint32_t device_features(bool device_dep_gen) const {
+        uint32_t features = 0;
+        if (chip_swimlane_enabled()) features |= dfx_feature_bit(DfxExecutionFeature::ChipSwimlane);
+        if (dump_args_enabled()) features |= dfx_feature_bit(DfxExecutionFeature::ArgsDump);
+        if (pmu_enabled) features |= dfx_feature_bit(DfxExecutionFeature::Pmu);
+        if (scope_stats_enabled) features |= dfx_feature_bit(DfxExecutionFeature::ScopeStats);
+        if (dep_gen_enabled && device_dep_gen) features |= dfx_feature_bit(DfxExecutionFeature::DepGen);
+        if (core_swimlane_enabled()) features |= dfx_feature_bit(DfxExecutionFeature::CoreSwimlane);
+        return features;
+    }
 
     /** Mirrors CallConfig::diagnostics_any(). */
     bool diagnostics_any() const {

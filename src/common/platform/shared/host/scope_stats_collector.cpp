@@ -197,6 +197,8 @@ void ScopeStatsCollector::begin_run(
     device_snapshot_ = {};
     ordinary_capacities_ = capacities == nullptr ? simpler::dfx::scope_stats_runs::CapacityMetadata{} : *capacities;
     ordinary_run_epoch_ = run_epoch;
+    ordinary_execution_end_.reset();
+    ordinary_execution_buffers_ = 0;
     ordinary_stop_unproved_ = false;
     const size_t charged = records_.release();
     if (retain_across_runs_ && charged > 0) host_budget_.credit(charged);
@@ -213,22 +215,60 @@ void ScopeStatsCollector::on_buffer_collected(const ScopeStatsReadyBufferInfo &i
     // here. A host failure below becomes a reported, persistent diagnostic
     // error rather than an escape that terminates the chip subprocess.
     try {
-        append_buffer_records(info.host_buffer_ptr);
+        append_buffer_records(info.host_buffer_ptr, &info);
     } catch (...) {
         note_host_failure("a collected buffer could not be taken into host storage");
     }
 }
 
-void ScopeStatsCollector::on_handoff_retired(const profiling_common::RetiredHandoff<ScopeStatsModule> &) {
+void ScopeStatsCollector::on_handoff_retired(const profiling_common::RetiredHandoff<ScopeStatsModule> &retired) {
+    if (retired.identified && retired.info.recording_key != 0 && retired.info.execution_sequence != 0) {
+        std::lock_guard<std::mutex> lock(records_mutex_);
+        for (auto &owner : run_receipts_) {
+            if (!owner.open || owner.run_epoch != retired.info.recording_key) continue;
+            if (auto *receipt = execution_receipt(owner, retired.info.execution_sequence)) {
+                ++receipt->retired_buffers;
+                receipt->retired_records += retired.info.record_count;
+                return;
+            }
+            break;
+        }
+    }
     if (recorded_windows_open()) {
         note_host_failure("a ready buffer was retired without delivery while a recorded window was open");
     }
 }
 
-void ScopeStatsCollector::append_buffer_records(const void *buf_host_ptr) {
+simpler::dfx::scope_stats_runs::ExecutionReceipt *
+ScopeStatsCollector::execution_receipt(RunReceipts &owner, uint64_t sequence) {
+    if (auto receipt = owner.executions.find(sequence); receipt != owner.executions.end()) return &receipt->second;
+    if (sequence == 0 || owner.executions.size() >= UINT32_MAX) return nullptr;
+    constexpr size_t charge =
+        sizeof(std::pair<const uint64_t, simpler::dfx::scope_stats_runs::ExecutionReceipt>) + 4 * sizeof(void *);
+    if (!host_budget_.charge(charge)) return nullptr;
+    const auto index = static_cast<uint32_t>(owner.executions.size() + 1);
+    try {
+        auto &receipt = owner.executions.try_emplace(sequence).first->second;
+        receipt.archive_index = index;
+        owner.execution_metadata_bytes += charge;
+        return &receipt;
+    } catch (const std::bad_alloc &) {
+        host_budget_.credit(charge);
+        return nullptr;
+    }
+}
+
+void ScopeStatsCollector::append_buffer_records(const void *buf_host_ptr, const ScopeStatsReadyBufferInfo *info) {
     if (throw_in_collector_) throw std::bad_alloc();
     const ScopeStatsBuffer *buf = reinterpret_cast<const ScopeStatsBuffer *>(buf_host_ptr);
     uint32_t n = buf->count;
+    if (info != nullptr && ((buf->run_epoch | info->recording_key) & DFX_RECORDING_KEY_TAG) != 0 &&
+        (info->recording_key != buf->run_epoch || info->execution_sequence == 0 ||
+         info->execution_sequence != buf->execution_sequence || info->record_count != n ||
+         info->buffer_seq != buf->local_seq)) {
+        note_host_failure("a Scope Stats descriptor and its buffer disagree on the execution identity");
+        return;
+    }
     if (n > static_cast<uint32_t>(PLATFORM_SCOPE_STATS_RECORDS_PER_BUFFER)) {
         n = static_cast<uint32_t>(PLATFORM_SCOPE_STATS_RECORDS_PER_BUFFER);
     }
@@ -267,9 +307,23 @@ void ScopeStatsCollector::append_buffer_records(const void *buf_host_ptr) {
     uint64_t *received = owner == nullptr ? &total_collected_ : &owner->received;
     uint64_t *refused = owner == nullptr ? &refused_records_ : &owner->refused;
     const bool charged_store = owner != nullptr || retain_across_runs_;
+    simpler::dfx::scope_stats_runs::ExecutionReceipt *execution = nullptr;
+    if (owner != nullptr && (run_epoch & DFX_RECORDING_KEY_TAG) != 0) {
+        execution = execution_receipt(*owner, buf->execution_sequence);
+        if (execution == nullptr) {
+            foreign_epoch_pending_report_ = true;
+            return;
+        }
+        ++execution->received_buffers;
+        execution->received_records += n;
+    } else if (info != nullptr && ordinary_match && info->execution_sequence != 0) {
+        ++ordinary_execution_buffers_;
+    }
 
     for (uint32_t i = 0; i < n; i++) {
-        const CollectedScopeStatsRecord record{buf->records[i], run_epoch, local_seq, 0};
+        const CollectedScopeStatsRecord record{
+            buf->records[i], run_epoch, local_seq, execution != nullptr ? execution->archive_index : 0
+        };
         const bool stored = store->append(
             record,
             [this, owner](size_t bytes) {
@@ -288,6 +342,7 @@ void ScopeStatsCollector::append_buffer_records(const void *buf_host_ptr) {
             if (received != &total_collected_) total_collected_ += n;
             return;
         }
+        if (execution != nullptr) ++execution->retained_records;
     }
     *received += n;
     // The collector-wide arrival count stays truthful on both paths: it is this
@@ -307,7 +362,7 @@ bool ScopeStatsCollector::open_run_receipts(uint64_t run_epoch) {
     }
     for (RunReceipts &entry : run_receipts_) {
         if (entry.open) continue;
-        const size_t charged = entry.records.release();
+        const size_t charged = entry.release();
         if (charged > 0) host_budget_.credit(charged);
         entry.run_epoch = run_epoch;
         entry.received = 0;
@@ -325,6 +380,8 @@ bool ScopeStatsCollector::take_run_receipts(uint64_t run_epoch, simpler::dfx::sc
         into->records = std::move(entry.records);
         into->collection.received = entry.received;
         into->collection.retained = entry.received - entry.refused;
+        into->executions = std::move(entry.executions);
+        into->execution_metadata_bytes = std::exchange(entry.execution_metadata_bytes, 0);
         entry.records = simpler::dfx::scope_stats_runs::RecordBlocks{};
         entry.open = false;
         entry.run_epoch = 0;
@@ -339,7 +396,7 @@ void ScopeStatsCollector::drop_run_receipts(uint64_t run_epoch) {
         std::scoped_lock lock(records_mutex_);
         for (RunReceipts &entry : run_receipts_) {
             if (!entry.open || entry.run_epoch != run_epoch) continue;
-            charged = entry.records.release();
+            charged = entry.release();
             entry.open = false;
             entry.run_epoch = 0;
             entry.received = 0;
@@ -609,7 +666,7 @@ simpler::dfx::scope_stats_runs::DeviceSnapshot ScopeStatsCollector::snapshot_unc
 
 int ScopeStatsCollector::render_jsonl_to(
     std::FILE *fp, const DeviceSnapshot &device, const RecordBlocks &records, const Collection *extra,
-    const simpler::dfx::scope_stats_runs::CapacityMetadata *host_only_capacities
+    const simpler::dfx::scope_stats_runs::CapacityMetadata *host_only_capacities, uint32_t archive_index
 ) {
     DeviceSnapshot metadata = device;
     if (host_only_capacities != nullptr && host_only_capacities->values) {
@@ -671,12 +728,22 @@ int ScopeStatsCollector::render_jsonl_to(
     }
     if (extra != nullptr && extra->recorded_window && std::fprintf(fp, ", \"recorded_window\": true") < 0)
         return PTO_RUNTIME_ERR_INTERNAL;
+    if (extra != nullptr && extra->execution_sequence != 0 &&
+        std::fprintf(
+            fp,
+            ", \"execution_sequence\": %" PRIu64 ", \"execution_status\": %d, \"execution_dropped_records\": %" PRIu64,
+            extra->execution_sequence, extra->execution_status, extra->execution_dropped_records
+        ) < 0)
+        return PTO_RUNTIME_ERR_INTERNAL;
     if (std::fprintf(fp, "}\n") < 0) return PTO_RUNTIME_ERR_INTERNAL;
 
     LineSink sink(fp);
     char line[640];
     for (size_t i = 0; i < records.size(); i++) {
         const CollectedScopeStatsRecord &collected = records[i];
+        if (archive_index != 0 && collected.archive_index != archive_index) continue;
+        if (extra != nullptr && extra->recorded_window && extra->execution_sequence != 0 && archive_index == 0)
+            continue;
         const ScopeStatsRecord &rec = collected.record;
         const int site_len = static_cast<int>(strnlen(rec.site_file_basename, sizeof(rec.site_file_basename)));
         const char *phase = (rec.phase == SCOPE_STATS_PHASE_BEGIN) ? "begin" : "end";
@@ -689,7 +756,7 @@ int ScopeStatsCollector::render_jsonl_to(
             "\"tensormap\": %d, \"run_epoch\": %" PRIu64 ", \"buf_seq\": %u}\n",
             site_len, rec.site_file_basename, rec.site_line, phase, rec.depth, rec.ring_id, rec.task_start,
             rec.task_end, rec.heap_start, rec.heap_end, rec.dep_pool_start, rec.dep_pool_end, rec.tensormap_used,
-            collected.run_epoch, collected.local_seq
+            (collected.run_epoch & DFX_RECORDING_KEY_TAG) != 0 ? uint64_t{0} : collected.run_epoch, collected.local_seq
         );
         if (n > 0) sink.append(line, static_cast<size_t>(n < static_cast<int>(sizeof(line)) ? n : sizeof(line) - 1));
     }
@@ -727,20 +794,33 @@ int ScopeStatsCollector::write_jsonl(const std::string &output_dir) {
     }
 
     // This verdict describes only the host collection; it settles no device references.
-    const Collection unknown{
+    Collection collection{
         simpler::dfx::runs::Verdict::CutUnknown, true, records_.size() + refused_records_, records_.size()
     };
+    bool end_mismatch = false;
+    if (ordinary_execution_end_) {
+        const auto &end = *ordinary_execution_end_;
+        const auto &summary = dfx_feature_end(end, DfxExecutionFeature::ScopeStats);
+        end_mismatch = ordinary_execution_buffers_ != summary.published_buffers;
+        if (!ordinary_stop_unproved_ && !end_mismatch) {
+            collection.verdict = simpler::dfx::runs::Verdict::Published;
+            collection.counts_unknown = false;
+        }
+        collection.execution_sequence = end.execution_sequence;
+        collection.execution_status = summary.status != 0 ? summary.status : end.status;
+        collection.execution_dropped_records = summary.dropped_records;
+    }
     const int rc = render_jsonl_to(
-        fp, device_snapshot_, records_, ordinary_stop_unproved_ ? &unknown : nullptr,
+        fp, device_snapshot_, records_, ordinary_stop_unproved_ || ordinary_execution_end_ ? &collection : nullptr,
         ordinary_stop_unproved_ ? &ordinary_capacities_ : nullptr
     );
-    std::fclose(fp);
+    const int close_rc = std::fclose(fp);
 
     LOG_INFO(
         "scope_stats: wrote %lu host records (device accounting %s) to %s", static_cast<unsigned long>(records_.size()),
         ordinary_stop_unproved_ ? "unknown" : "checked", path.c_str()
     );
-    return rc;
+    return rc == 0 && close_rc == 0 && !end_mismatch ? 0 : PTO_RUNTIME_ERR_INTERNAL;
 }
 
 // ---------------------------------------------------------------------------
@@ -765,7 +845,7 @@ void ScopeStatsCollector::finalize(ScopeStatsUnregisterCallback unregister_cb, c
         // keeps its records in its own entry, and the reader threads are joined
         // by now, so this is the first point at which they are nobody's.
         for (RunReceipts &entry : run_receipts_) {
-            (void)entry.records.release();
+            (void)entry.release();
             entry = RunReceipts{};
         }
         foreign_epoch_records_ = 0;

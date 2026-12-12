@@ -30,10 +30,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <thread>
 #include <system_error>
+#include <utility>
 
 #include "common/memory_barrier.h"
 #include "common/unified_log.h"
@@ -100,6 +102,9 @@ void ArgsDumpCollector::RetainedEpoch::reset_run_state(size_t bucket_count, int 
     fixed_charge = 0;
     recorded_window = false;
     recorded_transport_loss.store(false, std::memory_order_relaxed);
+    partition_executions = false;
+    execution_end_error = nullptr;
+    program_execution_end.reset();
 }
 
 void ArgsDumpCollector::configure_retained_runs(bool enabled, size_t budget_bytes) {
@@ -285,11 +290,101 @@ bool ArgsDumpCollector::destination_available(const std::filesystem::path &desti
     return true;
 }
 
-void ArgsDumpCollector::on_handoff_retired(const profiling_common::RetiredHandoff<DumpModule> &) {
+bool ArgsDumpCollector::record_execution_handoff(const DumpReadyBufferInfo &info, bool retired) {
+    if (info.recording_key == 0 || info.execution_sequence == 0) return false;
+    std::lock_guard<std::mutex> lock(retained_mu_);
+    const int found = retained_find_slot(info.recording_key);
+    if (found < 0) {
+        if (!retain_across_runs_ && retired && info.recording_key == run_epoch_) {
+            ordinary_execution_buffers_.fetch_add(1, std::memory_order_relaxed);
+            ordinary_drain_loss_.store(true, std::memory_order_release);
+            return true;
+        }
+        return false;
+    }
+    RetainedEpoch &epoch = retained_epochs_[static_cast<size_t>(found)];
+    if (epoch.state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Admitting)) return false;
+    auto receipt = epoch.execution_receipts.find(info.execution_sequence);
+    if (receipt == epoch.execution_receipts.end()) {
+        constexpr size_t charge =
+            sizeof(std::pair<const uint64_t, RetainedEpoch::ExecutionReceipt>) + 4 * sizeof(void *);
+        if (!retained_budget_.charge(charge)) return false;
+        try {
+            receipt = epoch.execution_receipts.try_emplace(info.execution_sequence).first;
+        } catch (const std::bad_alloc &) {
+            retained_budget_.credit(charge);
+            return false;
+        }
+        epoch.execution_metadata_bytes += charge;
+    }
+    if (retired) {
+        ++receipt->second.retired_buffers;
+        receipt->second.retired_records += info.record_count;
+    } else {
+        ++receipt->second.received_buffers;
+        receipt->second.received_records += info.record_count;
+    }
+    return true;
+}
+
+void ArgsDumpCollector::on_handoff_retired(const profiling_common::RetiredHandoff<DumpModule> &retired) {
+    if (retired.identified && record_execution_handoff(retired.info, true)) return;
     std::lock_guard<std::mutex> lock(retained_mu_);
     for (auto &epoch : retained_epochs_)
         if (epoch.state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Free) && epoch.recorded_window)
             epoch.recorded_transport_loss.store(true, std::memory_order_release);
+}
+
+int ArgsDumpCollector::close_execution_window(uint64_t key, const std::vector<DfxExecutionEndRecord> &ends) {
+    {
+        std::lock_guard<std::mutex> lock(retained_mu_);
+        const int found = retained_find_slot(key);
+        if (found < 0) return 0;
+        auto &epoch = retained_epochs_[static_cast<size_t>(found)];
+        if (!epoch.recorded_window) return PTO_RUNTIME_ERR_INVALID_STATE;
+        if (epoch.target_installed) return 0;
+        if (!epoch.partition_executions) {
+            uint64_t previous = 0;
+            for (const auto &end : ends) {
+                if (end.recording_key != key || end.execution_sequence <= previous ||
+                    (end.enabled_features & dfx_feature_bit(DfxExecutionFeature::ArgsDump)) == 0)
+                    return PTO_RUNTIME_ERR_INVALID_STATE;
+                previous = end.execution_sequence;
+            }
+            size_t bytes = 0;
+            if (!simpler::dfx::runs::checked_bytes(ends.size(), sizeof(DfxExecutionEndRecord), &bytes) ||
+                !retained_budget_.charge(bytes)) {
+                epoch.execution_end_error = "execution-end metadata exceeded the host budget";
+            } else {
+                try {
+                    epoch.execution_ends = ends;
+                    epoch.execution_metadata_bytes += bytes;
+                } catch (const std::bad_alloc &) {
+                    retained_budget_.credit(bytes);
+                    epoch.execution_end_error = "execution-end metadata could not be copied";
+                }
+            }
+            epoch.partition_executions = true;
+        }
+    }
+    return close_recorded_window(key);
+}
+
+bool ArgsDumpCollector::settle_execution_end(uint64_t key, const DfxExecutionEndRecord &end) {
+    if (end.recording_key != key || end.execution_sequence == 0 ||
+        (end.enabled_features & dfx_feature_bit(DfxExecutionFeature::ArgsDump)) == 0)
+        return false;
+    std::lock_guard<std::mutex> lock(retained_mu_);
+    const int found = retained_find_slot(key);
+    if (found >= 0) {
+        auto &epoch = retained_epochs_[static_cast<size_t>(found)];
+        if (epoch.recorded_window || epoch.target_installed) return false;
+        if (!epoch.program_execution_end) epoch.program_execution_end = end;
+        return epoch.program_execution_end->execution_sequence == end.execution_sequence;
+    }
+    if (retain_across_runs_ || key != run_epoch_) return false;
+    if (!ordinary_execution_end_) ordinary_execution_end_ = end;
+    return ordinary_execution_end_->execution_sequence == end.execution_sequence;
 }
 
 int ArgsDumpCollector::close_recorded_window(uint64_t epoch) {
@@ -1308,12 +1403,29 @@ void ArgsDumpCollector::retained_seal(size_t slot) {
         epoch.payload_opened = false;
     }
 
+    if (epoch.execution_end_error != nullptr) {
+        retained_finish_epoch(slot, Verdict::WriteFailed, epoch.execution_end_error);
+        return;
+    }
+
     simpler::dfx::args_dump::HostLoss loss;
     loss.discarded_args = epoch.discarded_args.load(std::memory_order_relaxed);
     loss.discarded_metadata_records = epoch.discarded_metadata_records.load(std::memory_order_relaxed);
     loss.io_failed = epoch.io_failed.load(std::memory_order_relaxed);
     const uint64_t collected = epoch.collected_records.load(std::memory_order_relaxed);
     Verdict verdict = classify(epoch.cut, epoch.records, loss, collected);
+    if (epoch.program_execution_end) {
+        const auto &end = *epoch.program_execution_end;
+        const auto found = epoch.execution_receipts.find(end.execution_sequence);
+        const uint64_t settled = found == epoch.execution_receipts.end() ?
+                                     0 :
+                                     found->second.received_buffers + found->second.retired_buffers;
+        if (settled != dfx_feature_end(end, DfxExecutionFeature::ArgsDump).published_buffers ||
+            epoch.execution_receipts.size() > static_cast<size_t>(found != epoch.execution_receipts.end()) ||
+            epoch.recorded_transport_loss.load(std::memory_order_acquire)) {
+            verdict = Verdict::CountsUnknown;
+        }
+    }
     if (epoch.recorded_window && verdict == Verdict::CountsUnknown && epoch.records.processing_proved &&
         epoch.cut.cut_known && epoch.cut.failed_queues == 0 && epoch.cut.stage2_done) {
         if (loss.io_failed) verdict = Verdict::WriteFailed;
@@ -1338,7 +1450,9 @@ void ArgsDumpCollector::retained_seal(size_t slot) {
     );
 
     if (simpler::dfx::args_dump::verdict_publishes(verdict)) {
-        if (!retained_publish_manifest(epoch, verdict)) {
+        const bool published = epoch.partition_executions ? retained_publish_execution_manifests(epoch) :
+                                                            retained_publish_manifest(epoch, verdict);
+        if (!published) {
             // The temporary manifest and the payload file stay as the evidence,
             // and the next run under this destination is refused until they are
             // read and removed.
@@ -1346,6 +1460,157 @@ void ArgsDumpCollector::retained_seal(size_t slot) {
         }
     }
     retained_finish_epoch(slot, verdict, detail);
+}
+
+bool ArgsDumpCollector::retained_publish_execution_manifests(RetainedEpoch &epoch) {
+    if (epoch.recorded_transport_loss.load(std::memory_order_acquire) ||
+        epoch.io_failed.load(std::memory_order_acquire))
+        return false;
+    const auto &ends = epoch.execution_ends;
+    for (const auto &[sequence, receipt] : epoch.execution_receipts) {
+        auto end = std::lower_bound(ends.begin(), ends.end(), sequence, [](const auto &row, uint64_t id) {
+            return row.execution_sequence < id;
+        });
+        if (end == ends.end() || end->execution_sequence != sequence) return false;
+    }
+    for (const auto &end : ends) {
+        const auto receipt = epoch.execution_receipts.find(end.execution_sequence);
+        const uint64_t settled = receipt == epoch.execution_receipts.end() ?
+                                     0 :
+                                     receipt->second.received_buffers + receipt->second.retired_buffers;
+        if (settled != dfx_feature_end(end, DfxExecutionFeature::ArgsDump).published_buffers) return false;
+    }
+
+    std::filesystem::path recording;
+    std::error_code ec;
+    if (!ends.empty()) {
+        for (uint64_t index = 0;; ++index) {
+            recording = epoch.run_dir / ("recording_" + std::to_string(index));
+            if (std::filesystem::create_directory(recording, ec)) break;
+            if (ec || index == UINT64_MAX) return false;
+        }
+    }
+    const uint64_t staging_bytes = epoch.payload_bytes_written.load(std::memory_order_relaxed);
+    std::ifstream staging(epoch.token.payload_path, std::ios::binary);
+    if (!staging) return false;
+    std::array<char, 64 * 1024> transfer{};
+    for (auto &bucket : epoch.buckets) {
+        std::sort(bucket.begin(), bucket.end(), [](const DumpedArg &left, const DumpedArg &right) {
+            if (left.execution_sequence == right.execution_sequence) return arg_order_before(left, right);
+            return left.execution_sequence < right.execution_sequence;
+        });
+    }
+    bool all_complete = true;
+    for (const auto &end : ends) {
+        const auto sequence = end.execution_sequence;
+        const auto &summary = dfx_feature_end(end, DfxExecutionFeature::ArgsDump);
+        const auto dir = recording / ("execution_" + std::to_string(sequence));
+        if (!std::filesystem::create_directory(dir, ec)) return false;
+        simpler::dfx::args_dump::ManifestMeta meta;
+        meta.run_dir_name = dir.filename().string();
+        meta.dump_args_level = static_cast<uint32_t>(epoch.level);
+        meta.retained = true;
+        meta.recorded_window = true;
+        meta.execution_sequence = sequence;
+        meta.execution_status = summary.status != 0 ? summary.status : end.status;
+        meta.dropped_records = summary.dropped_records;
+        const auto receipt = epoch.execution_receipts.find(sequence);
+        using BucketCursor = std::vector<DumpedArg>::iterator;
+        struct Range {
+            BucketCursor first;
+            BucketCursor last;
+        };
+        std::vector<Range> ranges;
+        ranges.reserve(epoch.buckets.size());
+        for (auto &bucket : epoch.buckets) {
+            const auto first =
+                std::lower_bound(bucket.begin(), bucket.end(), sequence, [](const DumpedArg &arg, uint64_t id) {
+                    return arg.execution_sequence < id;
+                });
+            const auto last = std::upper_bound(first, bucket.end(), sequence, [](uint64_t id, const DumpedArg &arg) {
+                return id < arg.execution_sequence;
+            });
+            ranges.push_back({first, last});
+            for (auto row = first; row != last; ++row) {
+                const auto &arg = *row;
+                ++meta.total_args;
+                if (arg.stage == ArgsDumpStage::BEFORE_DISPATCH) ++meta.before_dispatch;
+                else ++meta.after_completion;
+                if (arg.role == ArgsDumpRole::INPUT) ++meta.input_args;
+                if (arg.role == ArgsDumpRole::OUTPUT) ++meta.output_args;
+                if (arg.role == ArgsDumpRole::INOUT) ++meta.inout_args;
+                if (arg.truncated) ++meta.truncated_args;
+                if (arg.host_discarded) ++meta.host_discarded_args;
+                if (arg.payload_size != 0) meta.bin_file = "args.bin";
+            }
+        }
+        if (receipt != epoch.execution_receipts.end()) {
+            if (meta.total_args > receipt->second.received_records) return false;
+            meta.metadata_discarded_records =
+                receipt->second.received_records - meta.total_args + receipt->second.retired_records;
+        }
+        const bool complete = meta.host_discarded_args == 0 && meta.metadata_discarded_records == 0 &&
+                              summary.dropped_records == 0 && meta.execution_status == 0;
+        all_complete = all_complete && complete;
+        meta.verdict = simpler::dfx::args_dump::verdict_name(complete ? Verdict::Published : Verdict::PublishedShort);
+        std::ofstream payload;
+        if (!meta.bin_file.empty()) {
+            payload.open(dir / meta.bin_file, std::ios::binary);
+            if (!payload) return false;
+        }
+        const auto tmp = dir / "args_dump.json.tmp";
+        std::ofstream json(tmp);
+        if (!json) return false;
+        simpler::dfx::args_dump::write_manifest_prologue(json, meta);
+        bool first = true;
+        uint64_t next_offset = 0;
+        while (true) {
+            auto next = ranges.end();
+            for (auto range = ranges.begin(); range != ranges.end(); ++range) {
+                if (range->first == range->last) continue;
+                if (next == ranges.end() || arg_order_before(*range->first, *next->first)) next = range;
+            }
+            if (next == ranges.end()) break;
+            auto &arg = *next->first++;
+            if (arg.payload_size != 0) {
+                if (arg.bin_offset > staging_bytes || arg.payload_size > staging_bytes - arg.bin_offset ||
+                    arg.bin_offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()))
+                    return false;
+                staging.seekg(static_cast<std::streamoff>(arg.bin_offset));
+                uint64_t remaining = arg.payload_size;
+                while (remaining != 0) {
+                    const auto size = static_cast<std::streamsize>(std::min<uint64_t>(remaining, transfer.size()));
+                    if (!staging.read(transfer.data(), size) || !payload.write(transfer.data(), size)) return false;
+                    remaining -= static_cast<uint64_t>(size);
+                }
+                arg.bin_offset = next_offset;
+                next_offset += arg.payload_size;
+            }
+            if (!first) json << ",\n";
+            first = false;
+            simpler::dfx::args_dump::write_arg_json(json, arg);
+        }
+        simpler::dfx::args_dump::write_manifest_epilogue(json);
+        if (payload.is_open()) {
+            payload.close();
+            if (!payload) return false;
+        }
+        json.close();
+        if (!json) return false;
+        std::filesystem::rename(tmp, dir / "args_dump.json", ec);
+        if (ec) return false;
+    }
+    staging.close();
+    std::filesystem::remove(epoch.token.payload_path, ec);
+    if (ec) return false;
+    std::filesystem::remove(epoch.token.manifest_tmp, ec);
+    if (ec) return false;
+    if (!all_complete)
+        retained_errors_.record(
+            epoch.epoch.load(std::memory_order_acquire), Verdict::PublishedShort,
+            "execution argument records were incomplete"
+        );
+    return true;
 }
 
 bool ArgsDumpCollector::retained_publish_manifest(RetainedEpoch &epoch, Verdict verdict) {
@@ -1365,6 +1630,10 @@ bool ArgsDumpCollector::retained_publish_manifest(RetainedEpoch &epoch, Verdict 
     meta.recorded_window = epoch.recorded_window;
     if (epoch.recorded_window) meta.dropped_records_complete = false;
     meta.retained = true;
+    if (epoch.program_execution_end) {
+        meta.execution_sequence = epoch.program_execution_end->execution_sequence;
+        meta.execution_status = dfx_feature_end(*epoch.program_execution_end, DfxExecutionFeature::ArgsDump).status;
+    }
     meta.host_discarded_args = epoch.discarded_args.load(std::memory_order_relaxed);
     meta.metadata_discarded_records = epoch.discarded_metadata_records.load(std::memory_order_relaxed);
     meta.counts_unknown = epoch.recorded_window || !simpler::dfx::args_dump::verdict_succeeds(verdict);
@@ -1457,6 +1726,9 @@ bool ArgsDumpCollector::retained_publish_manifest(RetainedEpoch &epoch, Verdict 
 
 void ArgsDumpCollector::retained_credit_epoch(size_t slot) {
     RetainedEpoch &epoch = retained_epochs_[slot];
+    epoch.execution_receipts.clear();
+    std::vector<DfxExecutionEndRecord>().swap(epoch.execution_ends);
+    retained_budget_.credit(std::exchange(epoch.execution_metadata_bytes, 0));
     for (size_t b = 0; b < epoch.buckets.size(); b++) {
         // The vector's storage goes back with its charge, in that order: the
         // charge covers this bucket's capacity, so crediting before the release

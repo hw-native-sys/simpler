@@ -251,6 +251,7 @@ void DepGenCollector::begin_run_host_state() {
         host_clamped_ = false;
         refused_records_ = 0;
         foreign_epoch_records_ = 0;
+        ordinary_execution_ = ExecutionReceipt{};
         charged = retained_records_.release();
     }
     if (charged > 0) credit_record_block(charged);
@@ -451,7 +452,60 @@ void DepGenCollector::drop_run_receipts(uint64_t run_epoch) {
 // ---------------------------------------------------------------------------
 
 void DepGenCollector::on_buffer_collected(const DepGenReadyBufferInfo &info) {
+    const auto *buffer = static_cast<const DepGenBuffer *>(info.host_buffer_ptr);
+    if (buffer == nullptr) return;
+    if ((info.execution_sequence != 0 || buffer->execution_sequence != 0) &&
+        (info.recording_key != buffer->run_epoch || info.execution_sequence != buffer->execution_sequence ||
+         info.record_count != buffer->count)) {
+        std::scoped_lock lock(records_mutex_);
+        foreign_epoch_records_ += std::max<uint32_t>(info.record_count, 1);
+        LOG_ERROR("DepGen ready descriptor and copied payload disagree");
+        return;
+    }
+    if (info.execution_sequence != 0) {
+        std::scoped_lock lock(records_mutex_);
+        const auto owner = std::find_if(run_receipts_.begin(), run_receipts_.end(), [&info](const RunReceipts &entry) {
+            return entry.open && entry.run_epoch == info.recording_key;
+        });
+        auto &receipt = owner != run_receipts_.end() ? owner->execution : ordinary_execution_;
+        receipt.receive(info.recording_key, info.execution_sequence);
+    }
     append_buffer_records(info.host_buffer_ptr);
+}
+
+void DepGenCollector::ExecutionReceipt::receive(uint64_t key, uint64_t seq) {
+    if (buffers != 0 && (recording_key != key || sequence != seq)) mismatched = true;
+    recording_key = key;
+    sequence = seq;
+    ++buffers;
+}
+
+bool DepGenCollector::ExecutionReceipt::matches() const {
+    if (!end.has_value()) return true;
+    const auto &counts = dfx_feature_end(*end, DfxExecutionFeature::DepGen);
+    return !mismatched && end->status == 0 && counts.status == 0 && counts.dropped_records == 0 &&
+           counts.published_buffers == buffers &&
+           (buffers == 0 || (recording_key == end->recording_key && sequence == end->execution_sequence));
+}
+
+bool DepGenCollector::settle_execution_end(uint64_t key, const DfxExecutionEndRecord &end) {
+    if (key == 0 || end.recording_key != key || end.execution_sequence == 0 ||
+        (end.enabled_features & dfx_feature_bit(DfxExecutionFeature::DepGen)) == 0)
+        return false;
+    std::scoped_lock lock(records_mutex_);
+    for (auto &owner : run_receipts_) {
+        if (owner.open && owner.run_epoch == key) {
+            if (owner.execution.end.has_value()) return false;
+            owner.execution.end = end;
+            return true;
+        }
+    }
+    if (retain_across_runs_ && retained_ready_ &&
+        (terminal_banks_.opened() || !retained_epoch_open_ || retained_epoch_ != key))
+        return false;
+    if (ordinary_execution_.end.has_value()) return false;
+    ordinary_execution_.end = end;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -482,7 +536,8 @@ DepGenCollector::reconcile_report_from_terminal(uint64_t run_epoch, simpler::dfx
         }
         clamped = owner != nullptr ? owner->clamped : host_clamped_;
         const uint64_t refused = owner != nullptr ? owner->refused : refused_records_;
-        foreign = foreign_epoch_records_ > 0 || refused > 0;
+        foreign = foreign_epoch_records_ > 0 || refused > 0 ||
+                  !(owner != nullptr ? owner->execution : ordinary_execution_).matches();
         received = owner != nullptr ? owner->received : total_collected_;
     }
     return simpler::dfx::dep_gen_runs::reconcile_from_terminal(
@@ -568,7 +623,7 @@ simpler::dfx::dep_gen_runs::ReconcileReport DepGenCollector::reconcile_report() 
         // this is a consistent read rather than a racing one.
         std::scoped_lock lock(records_mutex_);
         out.host_clamped = host_clamped_;
-        out.identity_foreign = foreign_epoch_records_ > 0 || refused_records_ > 0;
+        out.identity_foreign = foreign_epoch_records_ > 0 || refused_records_ > 0 || !ordinary_execution_.matches();
     }
     out.reset_unpublished = reset_unpublished_;
     if (out.host_clamped || out.identity_foreign || out.reset_unpublished) clean = false;

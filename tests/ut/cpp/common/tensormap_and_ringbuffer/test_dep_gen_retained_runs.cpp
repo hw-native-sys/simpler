@@ -41,7 +41,7 @@
 #include <vector>
 
 #include "aicpu/dep_gen_collector_aicpu.h"
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "support/dfx_execution_test.h"
 #include "common/dep_gen.h"
 #include "common/memory_barrier.h"
 #include "host/dep_gen_collector.h"
@@ -114,7 +114,7 @@ protected:
         dep_gen_aicpu_finalize();
         set_dep_gen_enabled(false);
         set_platform_dep_gen_base(0);
-        set_platform_run_result(0, 0);
+        simpler::ut::bind_test_dfx_execution(0, DfxExecutionFeature::DepGen);
         collector_.finalize(nullptr, retained_free);
     }
 
@@ -129,7 +129,7 @@ protected:
      * isolated task set.
      */
     void produce_chain(uint64_t epoch, int submits, uint32_t first_task_id) {
-        set_platform_run_result(/*region_base=*/0, epoch);
+        simpler::ut::bind_test_dfx_execution(epoch, DfxExecutionFeature::DepGen);
         dep_gen_aicpu_init();
         const int32_t kernel_ids[3] = {-1, -1, -1};
         for (int i = 0; i < submits; i++) {
@@ -244,7 +244,7 @@ TEST_F(DepGenRetainedTest, AnEmptyRunPublishesAnEmptyGraphUnderItsOwnEpoch) {
     OutputRoot root("empty-run");
 
     ASSERT_TRUE(admit(9201, root.prefix("run-a")));
-    set_platform_run_result(0, 9201);
+    simpler::ut::bind_test_dfx_execution(9201, DfxExecutionFeature::DepGen);
     dep_gen_aicpu_init();
     dep_gen_aicpu_flush();
     close(9201);
@@ -512,7 +512,7 @@ TEST_F(DepGenRetainedTest, RetentionOffProducesTheSameBytesAsRetentionOn) {
     set_platform_dep_gen_base(reinterpret_cast<uint64_t>(shm));
     ASSERT_TRUE(plain.begin_run());
     plain.start(retained_thread_factory);
-    set_platform_run_result(0, 10202);
+    simpler::ut::bind_test_dfx_execution(10202, DfxExecutionFeature::DepGen);
     dep_gen_aicpu_init();
     const int32_t kernel_ids[3] = {-1, -1, -1};
     for (int i = 0; i < 4; i++) {
@@ -621,7 +621,7 @@ TEST_F(DepGenMappedTest, AnOverflowChainStillPublishes) {
     OutputRoot root("mapped-overflow");
     configure_mapped();
     ASSERT_TRUE(admit(9201, root.prefix("run-a")));
-    set_platform_run_result(/*region_base=*/0, 9201);
+    simpler::ut::bind_test_dfx_execution(9201, DfxExecutionFeature::DepGen);
     dep_gen_aicpu_init();
 
     // A submit whose dependency list spills into a chain: the producer charges

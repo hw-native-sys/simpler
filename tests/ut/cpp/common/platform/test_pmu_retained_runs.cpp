@@ -43,7 +43,7 @@
 #include <utility>
 #include <vector>
 
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "support/dfx_execution_test.h"
 #include "aicpu/platform_regs.h"
 #include "aicpu/pmu_collector_aicpu.h"
 #include "common/memory_barrier.h"
@@ -186,6 +186,7 @@ struct RetainedPmuFixture {
     int num_threads;
     void *shm = nullptr;
     PmuDataHeader *header = nullptr;
+    std::vector<DfxExecutionEndRecord> execution_ends;
 
     RetainedPmuFixture(const char *name, int cores = 1, int threads = 1, bool retention = true) :
         root(name),
@@ -205,7 +206,7 @@ struct RetainedPmuFixture {
     ~RetainedPmuFixture() {
         set_pmu_enabled(false);
         set_platform_pmu_base(0);
-        set_platform_run_result(0, 0);
+        simpler::ut::bind_test_dfx_execution(0, DfxExecutionFeature::Pmu);
         // Ordered teardown, each step idempotent: publish what is left, join the
         // writer and the readers, then free.
         collector.finish_retained_runs();
@@ -221,8 +222,8 @@ struct RetainedPmuFixture {
     }
 
     /** The device side of one run: acquire a buffer, fill it, publish it. */
-    void produce(uint64_t epoch, int records, int core = 0, int thread = 0) {
-        set_platform_run_result(/*region_base=*/0, epoch);
+    void produce(uint64_t epoch, int records, int core = 0, int thread = 0, bool finish = true) {
+        simpler::ut::bind_test_dfx_execution(epoch, DfxExecutionFeature::Pmu);
         std::vector<uint32_t> core_ids;
         for (int c = 0; c < num_cores; c++)
             core_ids.push_back(static_cast<uint32_t>(c));
@@ -230,6 +231,31 @@ struct RetainedPmuFixture {
         if (records > 0) fill_records(state(core)->current_buf_ptr, records, core);
         const int cores[] = {core};
         pmu_aicpu_flush_buffers(thread, cores, /*core_num=*/1);
+        if (finish) remember_execution();
+    }
+
+    void remember_execution() {
+        const auto end = simpler::ut::finish_test_dfx_execution();
+        if (end.execution_sequence != 0) execution_ends.push_back(end);
+    }
+
+    int close_recording(uint64_t key) {
+        remember_execution();
+        std::vector<DfxExecutionEndRecord> ends;
+        for (const auto &end : execution_ends)
+            if (end.recording_key == key) ends.push_back(end);
+        return collector.close_execution_window(key, ends);
+    }
+
+    fs::path execution_csv(const fs::path &root_csv, uint64_t key, size_t index = 0) const {
+        for (const auto &end : execution_ends) {
+            if (end.recording_key != key) continue;
+            if (index-- == 0)
+                return root_csv.parent_path() / ("execution_" + std::to_string(end.execution_sequence)) /
+                       root_csv.filename();
+        }
+        ADD_FAILURE() << "No matching Device execution";
+        return {};
     }
 
     /**
@@ -491,14 +517,14 @@ TEST(PmuRetainedRuns, ALateBufferForASealedRunIsABoundedCollectorError) {
 
     // A second run, and a buffer still carrying the sealed run's identity.
     ASSERT_TRUE(fx.begin(902, b));
-    set_platform_run_result(/*region_base=*/0, 902);
+    simpler::ut::bind_test_dfx_execution(901, DfxExecutionFeature::Pmu);
     const uint32_t core_ids[] = {0};
     pmu_aicpu_init(core_ids, /*num_cores=*/1, PmuEventType::PIPE_UTILIZATION);
     auto *buf = reinterpret_cast<PmuBuffer *>(fx.state(0)->current_buf_ptr);
     ASSERT_NE(buf, nullptr);
     buf->records[0].task_id = simpler::ut::test_task_id(0x1);
     buf->count = 1;
-    buf->run_epoch = 901;  // the sealed run's identity, on a live buffer
+    ASSERT_EQ(buf->run_epoch, 901u);  // the sealed run's identity, on a live buffer
     wmb();
     const int cores[] = {0};
     pmu_aicpu_flush_buffers(/*thread_idx=*/0, cores, /*core_num=*/1);
@@ -616,7 +642,7 @@ TEST(PmuRetainedRuns, AFailureSurvivesACollectorRebuild) {
 
     set_pmu_enabled(false);
     set_platform_pmu_base(0);
-    set_platform_run_result(0, 0);
+    simpler::ut::bind_test_dfx_execution(0, DfxExecutionFeature::Pmu);
     collector.finish_retained_runs();
     collector.stop();
     collector.finalize(nullptr, retained_free);
@@ -640,7 +666,7 @@ TEST(PmuRetainedRuns, RetentionOffKeepsTheSingleRunPath) {
     set_pmu_enabled(true);
     set_platform_pmu_base(reinterpret_cast<uint64_t>(shm));
     set_platform_pmu_reg_addrs(0);
-    set_platform_run_result(/*region_base=*/0, 1201);
+    simpler::ut::bind_test_dfx_execution(1201, DfxExecutionFeature::Pmu);
     const uint32_t core_ids[] = {0};
     pmu_aicpu_init(core_ids, /*num_cores=*/1, PmuEventType::PIPE_UTILIZATION);
     auto *state = get_pmu_buffer_state(shm, 0);
@@ -666,6 +692,9 @@ TEST(PmuRetainedRuns, RetentionOffKeepsTheSingleRunPath) {
         info.dev_buffer_ptr = reinterpret_cast<void *>(entry.buffer_ptr);
         info.host_buffer_ptr = reinterpret_cast<void *>(entry.buffer_ptr);
         info.buffer_seq = entry.buffer_seq;
+        info.recording_key = entry.recording_key;
+        info.execution_sequence = entry.execution_sequence;
+        info.record_count = entry.record_count;
         collector.on_buffer_collected(info, /*collector_shard=*/0);
     }
     collector.reconcile_counters();
@@ -679,7 +708,7 @@ TEST(PmuRetainedRuns, RetentionOffKeepsTheSingleRunPath) {
 
     set_pmu_enabled(false);
     set_platform_pmu_base(0);
-    set_platform_run_result(0, 0);
+    simpler::ut::bind_test_dfx_execution(0, DfxExecutionFeature::Pmu);
     collector.finalize(nullptr, retained_free);
 }
 
@@ -723,9 +752,10 @@ struct MappedPmuFixture : RetainedPmuFixture {
 
     /** One run's device side, closed through every core's own entry. */
     void produce_run(uint64_t epoch, int records, int core = 0, int thread = 0) {
-        produce(epoch, records, core, thread);
+        produce(epoch, records, core, thread, /*finish=*/false);
         for (int c = 0; c < num_cores; c++)
             pmu_aicpu_close_run(c);
+        remember_execution();
     }
 };
 
@@ -749,8 +779,9 @@ TEST(PmuRunTerminal, ACoreThatNeverPublishedLeavesTheRunUnknown) {
     ASSERT_TRUE(fx.begin(8101, csv));
     // Core 0 records and publishes; core 1 is a participant this collector
     // brought up and never closes. The survivors must not be read as the run.
-    fx.produce(8101, /*records=*/2, /*core=*/0);
+    fx.produce(8101, /*records=*/2, /*core=*/0, /*thread=*/0, /*finish=*/false);
     pmu_aicpu_close_run(0);
+    fx.remember_execution();
     fx.close(8101);
 
     std::string error;
@@ -867,7 +898,7 @@ TEST(PmuRetainedRuns, FatalLossSurvivesConfirmedResetWithoutInvokingReleaseCallb
     EXPECT_NE(error.find("abandoned=1"), std::string::npos) << error;
 }
 
-TEST(PmuRecordedWindow, ReplaysKeepEveryRowWithFrozenColumnsAndUnknownDeviceTotals) {
+TEST(PmuRecordedWindow, ReplaysKeepEachExecutionAndItsFrozenColumns) {
     RetainedPmuFixture fx("recorded-replays", 1, 1, false);
     const auto csv = fx.root.csv("capture");
     ASSERT_TRUE(fx.collector.begin_recorded_window(1801, csv.string(), PmuEventType::MEMORY, "held"));
@@ -887,19 +918,35 @@ TEST(PmuRecordedWindow, ReplaysKeepEveryRowWithFrozenColumnsAndUnknownDeviceTota
     fx.collector.reconcile_counters();
     fx.produce(1801, 2);
     fx.collector.quiesce();
-    ASSERT_EQ(fx.collector.close_recorded_window(1801), 0);
+    ASSERT_EQ(fx.close_recording(1801), 0);
     std::string error;
     ASSERT_TRUE(fx.flush(&error)) << error;
-    const auto tasks = csv_column(read_file(csv), "task_id");
-    ASSERT_EQ(tasks.size(), 6u);
-    EXPECT_EQ(tasks[0], tasks[2]);
-    EXPECT_EQ(tasks[0], tasks[4]);
-    EXPECT_EQ(csv_column(read_file(csv), "event_type"), std::vector<std::string>(6, "4"));
-    const auto metadata = read_file(csv.parent_path() / "pmu.collection.json");
-    EXPECT_NE(metadata.find("\"written_records\": 6"), std::string::npos);
-    EXPECT_NE(metadata.find("\"device_total_records\": null"), std::string::npos);
-    EXPECT_NE(metadata.find("aggregate_counts_unknown"), std::string::npos);
+    EXPECT_FALSE(fs::exists(csv));
+    std::string first_task;
+    for (size_t replay = 0; replay < 3; ++replay) {
+        const auto output = fx.execution_csv(csv, 1801, replay);
+        const auto tasks = csv_column(read_file(output), "task_id");
+        ASSERT_EQ(tasks.size(), 2u);
+        if (replay == 0) first_task = tasks[0];
+        EXPECT_EQ(tasks[0], first_task);
+        EXPECT_EQ(csv_column(read_file(output), "event_type"), std::vector<std::string>(2, "4"));
+        const auto sequence = output.parent_path().filename().string().substr(std::strlen("execution_"));
+        EXPECT_EQ(csv_column(read_file(output), "execution_sequence"), std::vector<std::string>(2, sequence));
+        const auto metadata = read_file(output.parent_path() / "pmu.collection.json");
+        EXPECT_NE(metadata.find("\"written_records\": 2"), std::string::npos);
+        EXPECT_NE(metadata.find("\"device_total_records\": 2"), std::string::npos);
+        EXPECT_NE(metadata.find("\"recording_key\": 1801"), std::string::npos);
+        EXPECT_NE(metadata.find("\"published_buffers\": 1},\n  \"pmu_protection\""), std::string::npos);
+    }
     EXPECT_EQ(csv_column(read_file(eager), "run_epoch"), std::vector<std::string>({"1802"}));
+    const auto eager_end = std::find_if(fx.execution_ends.begin(), fx.execution_ends.end(), [](const auto &end) {
+        return end.recording_key == 1802;
+    });
+    ASSERT_NE(eager_end, fx.execution_ends.end());
+    EXPECT_EQ(
+        csv_column(read_file(eager), "execution_sequence"),
+        std::vector<std::string>({std::to_string(eager_end->execution_sequence)})
+    );
     EXPECT_FALSE(fs::exists(eager.parent_path() / "pmu.collection.json"));
 }
 
@@ -908,23 +955,35 @@ TEST(PmuRecordedWindow, ZeroReplayAndDestinationReuseCannotPublishStaleRecordedS
     const auto csv = fx.root.csv("same-destination");
     ASSERT_TRUE(fx.collector.begin_recorded_window(1811, csv.string(), PmuEventType::MEMORY, "absent"));
     fx.produce(1811, 1);
-    ASSERT_EQ(fx.collector.close_recorded_window(1811), 0);
+    ASSERT_EQ(fx.close_recording(1811), 0);
     std::string error;
     ASSERT_TRUE(fx.flush(&error)) << error;
-    const auto metadata = csv.parent_path() / "pmu.collection.json";
-    ASSERT_TRUE(fs::exists(metadata));
+    const auto previous = fx.execution_csv(csv, 1811);
+    const auto metadata = previous.parent_path() / "pmu.collection.json";
+    const auto previous_content = read_file(metadata);
+    ASSERT_FALSE(previous_content.empty());
     ASSERT_TRUE(fx.collector.begin_run(csv.string(), PmuEventType::PIPE_UTILIZATION, 1812));
-    EXPECT_FALSE(fs::exists(metadata));
     fx.produce(1812, 1);
     fx.collector.quiesce();
     fx.collector.reconcile_counters();
-    EXPECT_FALSE(fs::exists(metadata));
     ASSERT_TRUE(fx.collector.begin_recorded_window(1813, csv.string(), PmuEventType::MEMORY, "absent"));
-    ASSERT_EQ(fx.collector.close_recorded_window(1813), 0);
+    ASSERT_EQ(fx.close_recording(1813), 0);
     ASSERT_TRUE(fx.flush(&error)) << error;
-    EXPECT_TRUE(csv_column(read_file(csv), "task_id").empty());
-    EXPECT_NE(read_file(metadata).find("\"written_records\": 0"), std::string::npos);
-    EXPECT_NE(read_file(metadata).find("\"run_epoch\": 1813"), std::string::npos);
+    EXPECT_EQ(read_file(metadata), previous_content);
+    EXPECT_EQ(csv_column(read_file(csv), "event_type"), std::vector<std::string>(1, "2"));
+    EXPECT_FALSE(fs::exists(csv.parent_path() / "pmu.collection.json"));
+}
+
+TEST(PmuRecordedWindow, MissingAcceptedPayloadIsNotPublishedAsACompleteExecution) {
+    RetainedPmuFixture fx("recorded-missing-payload", 1, 1, false);
+    const auto csv = fx.root.csv("capture");
+    ASSERT_TRUE(fx.collector.begin_recorded_window(1814, csv.string(), PmuEventType::MEMORY, "held"));
+    fx.produce(1814, 1);
+    ++dfx_feature_end(fx.execution_ends.back(), DfxExecutionFeature::Pmu).published_buffers;
+    ASSERT_EQ(fx.close_recording(1814), 0);
+    std::string error;
+    EXPECT_FALSE(fx.flush(&error));
+    EXPECT_FALSE(fs::exists(fx.execution_csv(csv, 1814)));
 }
 
 TEST(PmuRecordedWindow, DestinationRefusalPreservesTheCurrentOwnersMetadata) {
@@ -952,15 +1011,18 @@ TEST(PmuRecordedWindow, TwoIndependentWindowsDoNotChangeOrdinaryRetention) {
     fx.collector.quiesce();
     fx.produce(1832, 2);
     fx.collector.quiesce();
-    ASSERT_EQ(fx.collector.close_recorded_window(1831), 0);
+    ASSERT_EQ(fx.close_recording(1831), 0);
     EXPECT_TRUE(fx.collector.recorded_window_open(1832));
     fx.produce(1832, 2);
     fx.collector.quiesce();
-    ASSERT_EQ(fx.collector.close_recorded_window(1832), 0);
+    ASSERT_EQ(fx.close_recording(1832), 0);
     std::string error;
     ASSERT_TRUE(fx.flush(&error)) << error;
-    EXPECT_EQ(csv_column(read_file(a), "event_type"), std::vector<std::string>(1, "4"));
-    EXPECT_EQ(csv_column(read_file(b), "event_type"), std::vector<std::string>(4, "2"));
+    EXPECT_EQ(csv_column(read_file(fx.execution_csv(a, 1831)), "event_type"), std::vector<std::string>(1, "4"));
+    for (size_t replay = 0; replay < 2; ++replay)
+        EXPECT_EQ(
+            csv_column(read_file(fx.execution_csv(b, 1832, replay)), "event_type"), std::vector<std::string>(2, "2")
+        );
     EXPECT_FALSE(fx.collector.retains_runs());
 }
 
@@ -969,81 +1031,103 @@ TEST(PmuRecordedWindow, WriterFailureDoesNotReopenSettledResourceRelease) {
     const auto csv = fx.root.csv("capture");
     ASSERT_TRUE(fx.collector.begin_recorded_window(1841, csv.string(), PmuEventType::MEMORY, "refused"));
     // An incompatible destination guarantees rename failure without root-sensitive permissions.
-    fs::create_directory(csv.parent_path() / "pmu.collection.json");
     fx.produce(1841, 1);
-    ASSERT_EQ(fx.collector.close_recorded_window(1841), 0);
+    const auto metadata = fx.execution_csv(csv, 1841).parent_path() / "pmu.collection.json";
+    fs::create_directories(metadata);
+    ASSERT_EQ(fx.close_recording(1841), 0);
     std::string error;
     EXPECT_FALSE(fx.flush(&error));
-    EXPECT_TRUE(fs::is_directory(csv.parent_path() / "pmu.collection.json"));
+    EXPECT_TRUE(fs::is_directory(metadata));
     EXPECT_FALSE(evidence_files(csv.parent_path()).empty());
-    EXPECT_EQ(fx.collector.close_recorded_window(1841), 0);
+    EXPECT_EQ(fx.close_recording(1841), 0);
 }
 
-TEST(PmuRecordedWindow, UnattributedLateTrafficCannotBecomeHealthyAggregateUnknown) {
+TEST(PmuRecordedWindow, RefusedEndStorageRetiresWindowAndFailsFlush) {
+    RetainedPmuFixture fx("recorded-end-budget", 1, 1, false);
+    const auto csv = fx.root.csv("refused");
+    fx.collector.set_recorded_end_budget_for_test(0);
+    ASSERT_TRUE(fx.collector.begin_recorded_window(1842, csv.string(), PmuEventType::MEMORY, "held"));
+    fx.produce(1842, 0);
+    ASSERT_EQ(fx.close_recording(1842), 0);
+    std::string error;
+    EXPECT_FALSE(fx.flush(&error));
+    EXPECT_NE(error.find("PMU execution END storage exceeded the Host budget"), std::string::npos) << error;
+    EXPECT_FALSE(fs::exists(fx.execution_csv(csv, 1842)));
+    EXPECT_FALSE(fx.collector.recorded_window_open(1842));
+    EXPECT_TRUE(fx.collector.retained_runs_idle());
+    EXPECT_EQ(fx.close_recording(1842), 0);
+}
+
+TEST(PmuRecordedWindow, UnattributedLateTrafficCannotBecomeHealthyEmptyExecution) {
     RetainedPmuFixture fx("recorded-unknown-traffic", 1, 1, true);
     const auto csv = fx.root.csv("capture");
     ASSERT_TRUE(fx.collector.begin_recorded_window(1851, csv.string(), PmuEventType::MEMORY, "occupied"));
     fx.produce(9999, 1);
     fx.collector.quiesce();
-    ASSERT_EQ(fx.collector.close_recorded_window(1851), 0);
+    ASSERT_EQ(fx.close_recording(1851), 0);
     std::string error;
     EXPECT_FALSE(fx.flush(&error));
-    const auto metadata = read_file(csv.parent_path() / "pmu.collection.json");
-    EXPECT_NE(metadata.find("\"collector_unknown_epoch_buffers\": 1"), std::string::npos);
-    EXPECT_EQ(metadata.find("aggregate_counts_unknown"), std::string::npos);
-    EXPECT_NE(metadata.find("\"transport_retired_buffers\": null"), std::string::npos);
+    EXPECT_FALSE(fs::exists(csv));
+    EXPECT_EQ(fx.stats().errors.unknown_epoch_buffers, 1u);
 }
 
-TEST(PmuRecordedWindow, UnmappableTransportRetirementRemainsUnattributedAndFailsFlush) {
+TEST(PmuRecordedWindow, IdentifiedTransportRetirementFailsThisExecution) {
     RetainedPmuFixture fx("recorded-transport-retirement", 1, 1, false);
     const auto csv = fx.root.csv("capture");
     ASSERT_TRUE(fx.collector.begin_recorded_window(1861, csv.string(), PmuEventType::MEMORY, "held"));
+    simpler::ut::bind_test_dfx_execution(1861, DfxExecutionFeature::Pmu);
     uint64_t unmapped = 0;
     const uint32_t tail = fx.header->queue_tails[0];
     auto &entry = fx.header->queues[0][tail % PLATFORM_PMU_READYQUEUE_SIZE];
     entry.core_index = 0;
     entry.buffer_ptr = reinterpret_cast<uint64_t>(&unmapped);
     entry.buffer_seq = 0;
+    entry.recording_key = 1861;
+    entry.execution_sequence = simpler::dfx::device_execution::sequence();
+    entry.record_count = 2;
+    simpler::dfx::device_execution::count_ready(DfxExecutionFeature::Pmu);
     wmb();
     fx.header->queue_tails[0] = tail + 1;
     wmb();
-    ASSERT_EQ(fx.collector.close_recorded_window(1861), 0);
+    ASSERT_EQ(fx.close_recording(1861), 0);
     std::string error;
     EXPECT_FALSE(fx.flush(&error));
-    const auto metadata = read_file(csv.parent_path() / "pmu.collection.json");
-    EXPECT_NE(metadata.find("\"collector_transport_retired_buffers\": 1"), std::string::npos);
-    EXPECT_NE(metadata.find("\"transport_retired_buffers\": null"), std::string::npos);
-    EXPECT_EQ(metadata.find("aggregate_counts_unknown"), std::string::npos);
+    const auto metadata = read_file(fx.execution_csv(csv, 1861).parent_path() / "pmu.collection.json");
+    EXPECT_NE(metadata.find("\"transport_retired_buffers\": 1"), std::string::npos);
+    EXPECT_NE(metadata.find("\"transport_retired_records\": 2"), std::string::npos);
+    EXPECT_NE(metadata.find("published_short"), std::string::npos);
 }
 
 TEST(PmuRecordedWindow, ClampedProducerBufferIsLossRatherThanExpectedUnknownAccounting) {
     RetainedPmuFixture fx("recorded-clamped", 1, 1, false);
     const auto csv = fx.root.csv("capture");
     ASSERT_TRUE(fx.collector.begin_recorded_window(1871, csv.string(), PmuEventType::MEMORY, "held"));
-    set_platform_run_result(0, 1871);
+    simpler::ut::bind_test_dfx_execution(1871, DfxExecutionFeature::Pmu);
     const uint32_t physical[] = {0};
     pmu_aicpu_init(physical, 1, PmuEventType::MEMORY);
     fx.fill_records(fx.state(0)->current_buf_ptr, PLATFORM_PMU_RECORDS_PER_BUFFER, 0);
     reinterpret_cast<PmuBuffer *>(fx.state(0)->current_buf_ptr)->count = PLATFORM_PMU_RECORDS_PER_BUFFER + 1;
     const int core[] = {0};
     pmu_aicpu_flush_buffers(0, core, 1);
-    ASSERT_EQ(fx.collector.close_recorded_window(1871), 0);
+    ASSERT_EQ(fx.close_recording(1871), 0);
     std::string error;
     EXPECT_FALSE(fx.flush(&error));
-    const auto metadata = read_file(csv.parent_path() / "pmu.collection.json");
+    const auto metadata = read_file(fx.execution_csv(csv, 1871).parent_path() / "pmu.collection.json");
     EXPECT_NE(metadata.find("\"clamped_buffers\": 1"), std::string::npos);
-    EXPECT_EQ(metadata.find("aggregate_counts_unknown"), std::string::npos);
+    EXPECT_NE(metadata.find("published_short"), std::string::npos);
 }
 
 TEST(PmuRecordedWindow, TerminalBankRefusalPreservesPreviouslyPublishedMetadata) {
     MappedPmuFixture fx("recorded-bank-refusal");
     const auto csv = fx.root.csv("previous");
     ASSERT_TRUE(fx.collector.begin_recorded_window(1900, csv.string(), PmuEventType::MEMORY, "held"));
-    ASSERT_EQ(fx.collector.close_recorded_window(1900), 0);
+    fx.produce(1900, 0);
+    ASSERT_EQ(fx.close_recording(1900), 0);
     std::string error;
     ASSERT_TRUE(fx.flush(&error)) << error;
-    const auto metadata = csv.parent_path() / "pmu.collection.json";
-    const auto previous_csv = read_file(csv), previous_metadata = read_file(metadata);
+    const auto previous = fx.execution_csv(csv, 1900);
+    const auto metadata = previous.parent_path() / "pmu.collection.json";
+    const auto previous_csv = read_file(previous), previous_metadata = read_file(metadata);
     ASSERT_FALSE(previous_metadata.empty());
     for (size_t bank = 0; bank < PLATFORM_DIAGNOSTIC_TERMINAL_BANKS; bank++) {
         const auto epoch = 1901 + bank;
@@ -1055,7 +1139,7 @@ TEST(PmuRecordedWindow, TerminalBankRefusalPreservesPreviouslyPublishedMetadata)
     simpler::dfx::runs::AdmissionRefusal why{};
     EXPECT_FALSE(fx.collector.run_begin(1910, csv.string(), PmuEventType::MEMORY, &why));
     EXPECT_EQ(why, simpler::dfx::runs::AdmissionRefusal::Capacity);
-    EXPECT_EQ(read_file(csv), previous_csv);
+    EXPECT_EQ(read_file(previous), previous_csv);
     EXPECT_EQ(read_file(metadata), previous_metadata);
 }
 
@@ -1089,12 +1173,13 @@ TEST(PmuRecordedWindow, DirectoryAliasesCannotTakeAnOpenWindowsDestination) {
         if (admitted) EXPECT_TRUE(fx.collector.abandon_run(1922));
         EXPECT_TRUE(fx.collector.begin_run(fx.root.csv("distinct").string(), PmuEventType::PIPE_UTILIZATION, 1923));
         fx.produce(1920, 1);
-        ASSERT_EQ(fx.collector.close_recorded_window(1920), 0);
+        ASSERT_EQ(fx.close_recording(1920), 0);
         std::string error;
         ASSERT_TRUE(fx.flush(&error)) << error;
-        EXPECT_EQ(csv_column(read_file(csv), "event_type"), std::vector<std::string>({"4"}));
-        EXPECT_EQ(csv_column(read_file(csv), "run_epoch"), std::vector<std::string>({"1920"}));
-        EXPECT_EQ(csv_column(read_file(csv), "pmu_total_cycles"), std::vector<std::string>({"4000"}));
+        const auto output = fx.execution_csv(csv, 1920);
+        EXPECT_EQ(csv_column(read_file(output), "event_type"), std::vector<std::string>({"4"}));
+        EXPECT_EQ(csv_column(read_file(output), "run_epoch"), std::vector<std::string>({"1920"}));
+        EXPECT_EQ(csv_column(read_file(output), "pmu_total_cycles"), std::vector<std::string>({"4000"}));
     }
 }
 
@@ -1118,14 +1203,17 @@ TEST(PmuRecordedWindow, PublicationReplacesTheFinalSymlinkRatherThanItsTarget) {
         std::ofstream previous(target);
         previous << "unrelated target";
     }
-    fs::create_symlink(target, csv);
     ASSERT_TRUE(fx.collector.begin_recorded_window(1940, csv.string(), PmuEventType::MEMORY, "held"));
-    ASSERT_EQ(fx.collector.close_recorded_window(1940), 0);
+    fx.produce(1940, 0);
+    const auto output = fx.execution_csv(csv, 1940);
+    fs::create_directories(output.parent_path());
+    fs::create_symlink(target, output);
+    ASSERT_EQ(fx.close_recording(1940), 0);
     std::string error;
     ASSERT_TRUE(fx.flush(&error)) << error;
-    EXPECT_FALSE(fs::is_symlink(csv));
+    EXPECT_FALSE(fs::is_symlink(output));
     EXPECT_EQ(read_file(target), "unrelated target");
-    EXPECT_NE(read_file(csv).find("thread_id,core_id"), std::string::npos);
+    EXPECT_NE(read_file(output).find("thread_id,core_id"), std::string::npos);
 }
 
 TEST(PmuRecordedWindow, AdmittedRelativeDestinationsSurviveWorkingDirectoryChanges) {
@@ -1153,7 +1241,7 @@ TEST(PmuRecordedWindow, AdmittedRelativeDestinationsSurviveWorkingDirectoryChang
             fs::current_path(other);
             fx.produce(1950, 1);
             if (recorded) {
-                EXPECT_EQ(fx.collector.close_recorded_window(1950), 0);
+                EXPECT_EQ(fx.close_recording(1950), 0);
                 std::string error;
                 EXPECT_TRUE(fx.flush(&error)) << error;
             } else {
@@ -1161,9 +1249,10 @@ TEST(PmuRecordedWindow, AdmittedRelativeDestinationsSurviveWorkingDirectoryChang
                 fx.collector.reconcile_counters();
             }
         }
-        EXPECT_EQ(csv_column(read_file(csv), "event_type"), std::vector<std::string>({"4"}));
-        EXPECT_EQ(csv_column(read_file(csv), "run_epoch"), std::vector<std::string>({"1950"}));
-        EXPECT_EQ(csv_column(read_file(csv), "pmu_total_cycles"), std::vector<std::string>({"4000"}));
+        const auto output = recorded ? fx.execution_csv(csv, 1950) : csv;
+        EXPECT_EQ(csv_column(read_file(output), "event_type"), std::vector<std::string>({"4"}));
+        EXPECT_EQ(csv_column(read_file(output), "run_epoch"), std::vector<std::string>({"1950"}));
+        EXPECT_EQ(csv_column(read_file(output), "pmu_total_cycles"), std::vector<std::string>({"4000"}));
         EXPECT_FALSE(fs::exists(other / "published" / "pmu.csv"));
     }
 }

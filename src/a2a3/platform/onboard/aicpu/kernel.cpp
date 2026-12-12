@@ -27,6 +27,7 @@
 #include "aicpu/device_log.h"
 #include "aicpu/device_phase_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/device_time.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/pmu_collector_aicpu.h"
@@ -165,7 +166,12 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
             return restore_hbg_execution_image(image, bytes, cache_invalidate_range, cache_flush_range);
         },
         runtime_view.execution_image_bytes(),
-        rejected_payload ? -1 : 0
+        rejected_payload ? -1 : 0,
+        args->dfx_execution_control,
+        args->dfx_recording_key,
+        args->dfx_enabled_features,
+        configure_dfx_execution_aicpu,
+        aicpu_finish_dfx_execution
     };
     const auto entry = platform_aicpu_entry_gate_filter(
         runtime->get_aicpu_allowed_cpus(), runtime->get_aicpu_allowed_cpu_count(), invocation.callbacks,

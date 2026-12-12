@@ -25,6 +25,7 @@ _COLUMNS = [
     "cycles",
     "event_type",
     "run_epoch",
+    "execution_sequence",
 ]
 
 
@@ -34,24 +35,34 @@ def _artifact(tmp_path, *, rows=3):
         writer = csv.writer(output)
         writer.writerow(_COLUMNS)
         for _ in range(rows):
-            writer.writerow([0, 1, "0x0000000000000900", 2, 0, 4000, 7, 2, 710])
+            writer.writerow([0, 1, "0x0000000000000900", 2, 0, 4000, 7, 2, 710, 4])
     metadata = {
         "recorded_window": True,
-        "counts_unknown": True,
-        "run_epoch": 710,
+        "counts_unknown": False,
+        "recording_key": 710,
         "event_type": 2,
-        "device_total_records": None,
-        "device_dropped_records": None,
-        "device_fatal": None,
+        "device_total_records": rows,
+        "device_dropped_records": 0,
+        "device_fatal": False,
         "written_records": rows,
-        "transport_retired_buffers": None,
+        "received_buffers": int(bool(rows)),
+        "transport_retired_buffers": 0,
+        "transport_retired_records": 0,
         "collector_transport_retired_buffers": 0,
         "collector_unknown_epoch_buffers": 0,
         "clamped_buffers": 0,
         "pmu_protection": "held",
         "csv_file": "pmu.csv",
         "columns": _COLUMNS,
-        "collection_verdict": "aggregate_counts_unknown",
+        "collection_verdict": "published" if rows else "published_empty",
+        "execution_end": {
+            "sequence": 4,
+            "start_cycle": 90,
+            "end_cycle": 98,
+            "status": 0,
+            "feature_status": 0,
+            "published_buffers": int(bool(rows)),
+        },
     }
     return path, metadata
 
@@ -67,7 +78,7 @@ def test_recorded_quality_preserves_zero_and_duplicate_task_samples(tmp_path, ro
     report = read_pmu_samples(path, recorded=True)
     assert len(report["records"]) == rows
     assert len({row["task_id"] for row in report["records"]}) == bool(rows)
-    assert report["collection"]["device_total_records"] is None
+    assert report["collection"]["device_total_records"] == rows
     main([str(path), "--recorded"])
     assert json.loads(capsys.readouterr().out)["records"] == rows
 
@@ -76,10 +87,13 @@ def test_recorded_quality_preserves_zero_and_duplicate_task_samples(tmp_path, ro
     "change",
     [
         {"written_records": 1},
-        {"run_epoch": 711},
+        {"received_buffers": 0},
+        {"recording_key": 711},
         {"event_type": 4},
-        {"device_total_records": 3},
-        {"counts_unknown": False},
+        {"device_total_records": 4},
+        {"counts_unknown": True},
+        {"device_dropped_records": 1},
+        {"execution_end": None},
         {"collection_verdict": "write_failed"},
         {"columns": _COLUMNS[:-1]},
         {"collector_transport_retired_buffers": 1},

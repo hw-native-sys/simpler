@@ -770,12 +770,8 @@ def _wait_for_one_launched_frame(worker, timeout):
         raise AssertionError("no run reached its device launch fence")
 
 
-# Record rows are positional, and both streams end with the epoch their producer stamped:
-#   aicore_tasks    [core, task_token, reg_task_id, start, end, receive_to_start, run_epoch]
-#   scheduler_tasks [core, reg_task_id, dispatch_time, finish_time, run_epoch]
-# `reg_task_id` is a per-core dispatch sequence, not a run-unique name: two runs, and two
-# cores within one run, may legitimately carry the same value. Ownership is read from the
-# trailing `run_epoch` only.
+# AICore rows place the cycle interval at [3:5], scheduler rows at [2:4].
+# Each row has one trailing reserved column.
 _STREAM_WIDTHS = {"aicore_tasks": 7, "scheduler_tasks": 5}
 
 
@@ -802,18 +798,17 @@ def _record_rows(artifact, stream, where):
 def _assert_per_run_artifacts(artifacts, found_paths, *, expected_level):
     """Each collecting run published its own complete artifact, and only its own.
 
-    Separate from the overlap assertions because it checks a different thing: not that the runs
-    overlapped, but that overlapping did not let one run's collection reach the other's file.
-    Ownership is read from the per-record ``run_epoch``, the one field whose value names a run:
-    the file's own rows say which run they belong to rather than the filename saying it for them.
+    Task registrations repeat across runs. The execution interval in each artifact
+    bounds both streams even when another run shares its ready queues.
     """
     assert len(artifacts) >= 2, (
         f"expected one swimlane artifact per collecting run, found {len(artifacts)}; the prefix held {found_paths}"
     )
 
-    epochs = [a["metadata"]["collection"]["run_epoch"] for a in artifacts]
-    assert len(set(epochs)) == len(epochs), f"two artifacts claimed the same run epoch: {epochs}"
-    assert all(e != 0 for e in epochs), f"an artifact published the no-identity epoch: {epochs}"
+    ends = sorted((a["metadata"]["collection"]["execution_end"] for a in artifacts), key=lambda end: end["sequence"])
+    for first, second in zip(ends[:-1], ends[1:], strict=True):
+        assert 0 < first["sequence"] < second["sequence"], (first, second)
+        assert first["end_cycle"] <= second["start_cycle"], (first, second)
 
     # Which submission each artifact belongs to, published by the collector from
     # the identity its own run was prepared with. Without it a reader has the
@@ -841,8 +836,10 @@ def _assert_per_run_artifacts(artifacts, found_paths, *, expected_level):
 
     for artifact in artifacts:
         collection = artifact["metadata"]["collection"]
-        epoch = collection["run_epoch"]
-        where = f"run {epoch}"
+        end = collection["execution_end"]
+        where = f"execution {end['sequence']}"
+        assert 0 < end["start_cycle"] < end["end_cycle"] and end["published_buffers"] > 0, end
+        assert (end["status"], end["dropped_records"]) == (0, 0), end
 
         # The level the run asked for is the level its file says it collected at. A run that
         # silently took its neighbour's level is the shared-level-word hazard the admission
@@ -887,17 +884,16 @@ def _assert_per_run_artifacts(artifacts, found_paths, *, expected_level):
             f"writer emits when the run's own copy never reached the bucket: {core_types}"
         )
 
-        # Record ownership, on the records themselves. Two runs collecting at once share every
-        # pool and every ready queue, so a buffer routed by the wrong epoch is the failure this
-        # checks. `aicore_tasks` is present at every level; `scheduler_tasks` only from level 2,
-        # so the streams checked follow the level rather than being assumed, and each one has to
-        # carry rows on its own -- a stream that published nothing is unchecked, not clean.
         streams = ["aicore_tasks"] + (["scheduler_tasks"] if expected_level >= 2 else [])
         for stream in streams:
             rows = _record_rows(artifact, stream, where)
             assert rows, f"{where} published no {stream} records, so that stream's ownership is unchecked"
+            start = 3 if stream == "aicore_tasks" else 2
             for row in rows:
-                assert row[-1] == epoch, f"{where} published a {stream} record stamped for run {row[-1]}: {row}"
+                assert row[-1] == 0, (where, stream, row)
+                assert end["start_cycle"] <= row[start] <= row[start + 1] <= end["end_cycle"], (
+                    f"{where} published a {stream} record outside its execution interval: {row}, {end}"
+                )
 
 
 def _swimlane_artifacts(output_prefix):

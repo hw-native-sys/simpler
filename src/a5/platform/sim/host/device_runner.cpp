@@ -91,7 +91,7 @@ extern "C" __attribute__((weak, visibility("hidden"))) int dep_gen_host_graph_em
 // Each host_runtime.so links one runtime source set. A5 HBG replaces this
 // no-op with the publisher for its resident scheduler state.
 extern "C" __attribute__((weak, visibility("hidden"))) bool publish_runtime_chip_swimlane_extensions(
-    Runtime * /*runtime*/
+    Runtime * /*runtime*/, uint64_t /*recording_key*/
 ) noexcept {
     return true;
 }
@@ -652,20 +652,19 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                 set_scope_stats_enabled_func_(prepared.dfx.scope_stats_enabled);
                 set_platform_scope_stats_base_func_(kernel_args_.scope_stats_data_base);
 
-                // This run's own core types, resolved from its own prepared
-                // runtime and handed to admission. The resident copy the
-                // collector keeps was set during arming and belongs to
-                // whichever run launched last, so the bucket takes its own.
                 std::vector<CoreType> core_types;
-                if (prepared.dfx.chip_swimlane_enabled() && chip_swimlane_collector_.is_initialized()) {
+                if (prepared.dfx.chip_swimlane_enabled()) {
                     core_types.resize(static_cast<size_t>(num_aicore));
                     for (int i = 0; i < num_aicore; i++)
                         core_types[static_cast<size_t>(i)] = runtime.core_type_rule(i);
                 }
                 const RunLocalDfxMetadata run_metadata{
-                    core_types.empty() ? nullptr : core_types.data(), static_cast<int>(core_types.size()),
-                    host_orchestrated_for_slot(prepared.pipeline_slot), &prepared.artifact_identity,
-                    &prepared.scope_stats_capacity
+                    core_types.empty() ? nullptr : core_types.data(),
+                    static_cast<int>(core_types.size()),
+                    host_orchestrated_for_slot(prepared.pipeline_slot),
+                    &prepared.artifact_identity,
+                    &prepared.scope_stats_capacity,
+                    prepared.dfx_recording_key
                 };
                 // One all-or-nothing admission across every enabled owner.
                 // A capacity shortage is reported as its own code and nothing
@@ -687,8 +686,8 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                 // all-or-nothing guard takes, so a decline here neither wakes its
                 // own retry nor hides a withdrawal that restored nothing.
                 simpler::dfx::runs::AdmissionRefusal dep_why = simpler::dfx::runs::AdmissionRefusal::None;
-                if (int dep_rc = admit_dep_gen_run(prepared.dfx, prepared.identity.run_epoch, &dep_why); dep_rc != 0) {
-                    undo_admission_attempt(prepared.dfx, prepared.identity.run_epoch);
+                if (int dep_rc = admit_dep_gen_run(prepared.dfx, prepared.dfx_recording_key, &dep_why); dep_rc != 0) {
+                    undo_admission_attempt(prepared.dfx, prepared.dfx_recording_key);
                     return dep_why == simpler::dfx::runs::AdmissionRefusal::Capacity ?
                                SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL :
                                dep_rc;
@@ -700,7 +699,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                 // refused would hand the device a bank it does not hold. All
                 // four are pushed including the zeroes, so a successor never
                 // inherits its predecessor's address from resident state.
-                resolve_run_terminal_banks(prepared.dfx, prepared.identity.run_epoch, kernel_args_);
+                resolve_run_terminal_banks(prepared.dfx, prepared.dfx_recording_key, kernel_args_);
                 set_platform_dump_args_run_terminal_func_(kernel_args_.args_dump_run_terminal_bank);
                 set_platform_pmu_run_terminal_func_(kernel_args_.pmu_run_terminal_bank);
                 set_platform_dep_gen_run_terminal_func_(kernel_args_.dep_gen_run_terminal_bank);
@@ -711,16 +710,11 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                 }
                 reset_device_phase_buffer(&run->phase_buf, over_launch);
                 set_platform_phase_base_func_(reinterpret_cast<uint64_t>(&run->phase_buf));
-                // This slot's run-result region and this run's epoch. The two
-                // travel together: the epoch is what the collectors stamp onto
-                // every buffer they acquire, and it is also what decides whose
-                // record a reader of the region gets. The simulated device side
-                // writes the region directly, so a run's own status and
-                // diagnostic scene are readable without naming shared state a
-                // later run resets.
+                // The native result binding identifies the invocation's status.
                 set_platform_run_result_func_(
                     run_result_region_base(prepared.pipeline_slot), prepared.identity.run_epoch
                 );
+                if (!open_dfx_execution(kernel_args_)) return PTO_RUNTIME_ERR_INTERNAL;
                 sim_t0 = std::chrono::steady_clock::now();
                 run_completion_.reset(static_cast<size_t>(over_launch) + static_cast<size_t>(num_aicore));
             } catch (...) {
@@ -771,8 +765,10 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                             bind_aicpu_thread_func_(nullptr);
                         });
                         if (!run->startup.arrive_and_wait(affinity_error)) return;
-                        auto invocation =
-                            native_invocation_functions_.bind(over_launch, result_base, kernel_args_.run_result_epoch);
+                        auto invocation = native_invocation_functions_.bind(
+                            over_launch, result_base, kernel_args_.run_result_epoch, kernel_args_.dfx_execution_control,
+                            kernel_args_.dfx_recording_key, kernel_args_.dfx_enabled_features
+                        );
                         const auto entry = run->entry_gate.enter(launch_aicpu_num, invocation.initializer());
                         const int rc = invocation.complete(
                             entry,
@@ -787,7 +783,11 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                                 }
                                 return status;
                             },
-                            [] {},
+                            [this, run] {
+                                (void)native_invocation_functions_.abort_sim_startup(
+                                    run->runtime, kernel_args_.regs, kernel_args_.run_result_epoch
+                                );
+                            },
                             [this] {
                                 return bind_aicpu_thread_func_(nullptr);
                             }
@@ -917,15 +917,11 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         // a diagnostics ownership failure only logs on it.
         const int error_teardown_rc = settle_run_after_producer_stop(
             dfx, active.prepared->pipeline_slot, active.prepared->identity.run_epoch,
-            /*device_execution_complete=*/false
+            /*device_execution_complete=*/false, active.prepared->dfx_recording_key
         );
         if (error_teardown_rc != 0) {
             LOG_ERROR("Diagnostics teardown reported %d on the error path; the run error is kept", error_teardown_rc);
         }
-        emit_device_dep_gen_graph(
-            dfx, active.prepared->identity.run_epoch, /*device_execution_complete=*/false,
-            /*device_producers_stopped=*/true
-        );
         return DrainOutcome::device_error(runtime_rc, true);
     }
 
@@ -934,10 +930,8 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     // told the run succeeded would read files whose completeness nothing
     // established.
     const int teardown_rc = settle_run_after_producer_stop(
-        dfx, active.prepared->pipeline_slot, active.prepared->identity.run_epoch, /*device_execution_complete=*/true
-    );
-    emit_device_dep_gen_graph(
-        dfx, active.prepared->identity.run_epoch, /*device_execution_complete=*/true, /*device_producers_stopped=*/true
+        dfx, active.prepared->pipeline_slot, active.prepared->identity.run_epoch, /*device_execution_complete=*/true,
+        active.prepared->dfx_recording_key
     );
 
     print_handshake_results();
@@ -1057,6 +1051,7 @@ void DeviceRunner::unload_executor_binaries() {
 
 int DeviceRunner::finalize() {
     cleanup_active_run();
+    finish_dfx_execution_service();
     if (device_id_ == -1 && aicpu_so_handle_ == nullptr && aicore_so_handle_ == nullptr) {
         return 0;
     }
@@ -1129,9 +1124,10 @@ int DeviceRunner::finalize() {
 // Performance Profiling Implementation
 // =============================================================================
 
-void DeviceRunner::publish_chip_swimlane_runtime_extensions() {
+void DeviceRunner::publish_chip_swimlane_runtime_extensions(uint64_t recording_key) {
     if (active_run_ == nullptr) return;
-    if (!publish_runtime_chip_swimlane_extensions(active_run_->runtime)) {
+    if (!publish_runtime_chip_swimlane_extensions(active_run_->runtime, recording_key)) {
+        chip_swimlane_collector_.note_host_state_incomplete(recording_key);
         LOG_WARN("Runtime chip-swimlane extension publication failed");
     }
 }
@@ -1212,11 +1208,6 @@ int DeviceRunner::arm_collectors_for_run(const Runtime &runtime, PreparedExecuti
     // that state.
     publish_host_phase_run_to_collector(prepared.pipeline_slot);
 
-    // This run's bank, so a run that arms none publishes 0 rather than whatever
-    // the last run left. `kernel_args_` is a runner member that outlives the run,
-    // so the reset is load-bearing here, not defensive.
-    kernel_args_.chip_swimlane_run_terminal_bank = 0;
-
     int rc = 0;
     if (dfx.chip_swimlane_enabled()) {
         rc = init_chip_swimlane(num_aicore, aicpu_thread_num, device_id_, dfx.chip_swimlane_level);
@@ -1224,18 +1215,9 @@ int DeviceRunner::arm_collectors_for_run(const Runtime &runtime, PreparedExecuti
             LOG_ERROR("init_chip_swimlane failed: %d", rc);
             return rc;
         }
-        // Publish per-core core_type to the collector so the level=1 host
-        // emit path can label lanes without an AICPU record.
-        std::vector<CoreType> core_types(num_aicore);
-        for (int i = 0; i < num_aicore; i++) {
-            core_types[i] = runtime.core_type_rule(i);
-        }
-        chip_swimlane_collector_.set_core_types(core_types.data(), num_aicore);
-        // After the init that publishes the region base: the bank is a slice of
-        // that region, and it is resolved per run because it is keyed on this
-        // run's pipeline slot and identity, not on the device's.
-        kernel_args_.chip_swimlane_run_terminal_bank = arm_chip_swimlane_run_terminal_bank(prepared.identity.run_epoch);
     }
+    if (int dfx_rc = arm_dfx_execution(prepared, kernel_args_, !dep_gen_host_graph_active()); dfx_rc != 0)
+        return dfx_rc;
 
     if (dfx.dump_args_enabled()) {
         rc = init_args_dump(runtime, device_id_, dfx.dump_args_level);

@@ -46,11 +46,11 @@ Analysis CLIs that consume these outputs are documented in
 ## Core Swimlane on A5 hardware
 
 Onboard A5 `tensormap_and_ringbuffer` and `host_build_graph` support Core Swimlane hardware
-capture. Pass `--enable-core-swimlane` to a scene test, or set
+capture in Program Mode. Pass `--enable-core-swimlane` to a scene test, or set
 `CallConfig.enable_core_swimlane = True` and provide an output prefix. The runtime
-publishes one `core_swimlane/raw/run_<epoch>/core_swimlane.bin` per enabled run. The
-file contains the raw samples, per-core lengths and types, clock frequencies and
-completeness information.
+publishes one `core_swimlane/raw/run_<execution_sequence>/core_swimlane.bin` per enabled run. The
+file contains the raw samples, per-core lengths and types, clock frequencies,
+completeness information, the recording key and the device execution sequence.
 
 Set `--core-swimlane-ring-size-mib 96` alongside `--enable-core-swimlane` to request a
 96 MiB payload ring per physical sub-core. The Python equivalent is
@@ -62,12 +62,16 @@ capture if the samples on its busiest sub-core exceed the default capacity.
 Requesting a different explicit size on a later enabled run returns an error.
 Use a new worker to change the size.
 
-The first Core Swimlane request allocates the device buffers and opens the HAL channels.
+The first Core Swimlane request establishes a shared ring pool and opens the HAL channels.
+The service arms the sampler on the first ring set before the first AICore worker launch.
+At entry, the AICPU acquires the ring set, tags the capture with the device execution
+sequence and redirects the sampler for later executions. The common DFX execution end
+identifies the ring set for the collector. The collector returns its credit after readback
+and file publication.
 An ordinary worker uses one set. A worker with `collect_across_runs=True` reserves
 two sets on the first request. Each set holds one run. Its rings consume
 `physical_subcores × (ring_size_mib × 1 MiB + 64 KiB)` of GM, plus a small
-address table, snapshots and per-core status. The paired GM allocation also
-reserves a 4-byte stop acknowledgement beyond both rings. With 108 sub-cores and the default
+address table, snapshots and per-core status. The shared control stores a stop acknowledgement. With 108 sub-cores and the default
 size, the rings use 438.75 MiB per set or 877.5 MiB for two sets, before alignment.
 Subsequent runs reuse these allocations and the open channels until worker teardown.
 The paired allocation can include alignment padding so a live base switch changes a
@@ -88,8 +92,8 @@ pointer and byte count after its handshake and before its first business kernel
 can be dispatched. Task sampling starts from that cursor even if setup samples
 have already wrapped the ring. In retained mode the first configuration enables
 `GLOBAL_EN`. At retirement the collector records the end cursor and leaves the
-sampler running. The next collected run carries its GM slot in the business AICPU
-launch. One thread switches GM before the entry gate releases the schedulers. Each
+sampler running. The next collected run takes the other ring set from the shared pool.
+One thread switches GM before the entry gate releases the schedulers. Each
 participating core then records a fresh start cursor after handshake. Samples
 written between the two windows can be discarded.
 Only session teardown clears `GLOBAL_EN` on the verified cores.
@@ -142,7 +146,7 @@ A healthy worker can collect again on its next run.
 
 After the runtime has finished publishing the capture, use the Core Swimlane tool
 and the A5 decoder built with that tool to decode it offline. Set `OUTPUT_PREFIX`
-to the capture's output prefix. This command decodes run epoch 1.
+to the capture's output prefix. This command decodes device execution sequence 1.
 
 ```bash
 python -m simpler_setup.tools.core_swimlane convert "$OUTPUT_PREFIX/core_swimlane/raw/run_1/core_swimlane.bin" \

@@ -24,6 +24,7 @@
 #include "aicpu/cache_maintenance.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "host/chip_swimlane_collector.h"
 #include "support/test_task_id.h"
 #include "profiler_test_allocator.h"
@@ -154,7 +155,7 @@ TEST(ChipSwimlaneCollectorTest, InitStampsTheFirstBufferOfAShortRun) {
     collector.begin_run("short-run", ChipSwimlaneLevel::SCHEDULE_TIMING);
 
     constexpr uint64_t kEpoch = 77;
-    set_platform_run_result(/*region_base=*/0, kEpoch);
+    simpler::dfx::device_execution::current.recording_key = kEpoch;
     set_chip_swimlane_enabled(true);
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
     set_platform_chip_swimlane_aicore_rotation_table(0);
@@ -256,7 +257,7 @@ void host_push_free_queue(ChipSwimlaneFreeQueue &fq, uint64_t buf_ptr) {
 // One run's device-side sequence at the given level, with `dispatches` AICore
 // dispatches and `completes` AICPU task records.
 void run_once(void *shm, uint64_t epoch, ChipSwimlaneLevel level, int dispatches, int completes) {
-    set_platform_run_result(/*region_base=*/0, epoch);
+    simpler::dfx::device_execution::current.recording_key = epoch;
     set_chip_swimlane_enabled(true);
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
     set_platform_chip_swimlane_aicore_rotation_table(0);
@@ -328,7 +329,7 @@ TEST(ChipSwimlaneBufferReturnTest, SelfScheduledCorePublishesItsTail) {
     );
     void *shm = collector.get_chip_swimlane_setup_device_ptr();
     collector.begin_run("self-scheduled", ChipSwimlaneLevel::TASK_TIMING);
-    set_platform_run_result(0, 12);
+    simpler::dfx::device_execution::current.recording_key = 12;
     set_chip_swimlane_enabled(true);
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
     set_platform_chip_swimlane_aicore_rotation_table(0);
@@ -366,7 +367,7 @@ TEST(ChipSwimlaneBufferReturnTest, SelfScheduledCoreRotatesAndReusesHostReturned
     );
     collector.begin_run("self-scheduled-rotation", ChipSwimlaneLevel::TASK_TIMING);
     void *shm = collector.get_chip_swimlane_setup_device_ptr();
-    set_platform_run_result(0, 13);
+    simpler::dfx::device_execution::current.recording_key = 13;
     set_chip_swimlane_enabled(true);
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
     set_platform_chip_swimlane_aicore_rotation_table(0);
@@ -436,7 +437,7 @@ TEST(ChipSwimlaneBufferReturnTest, SelfScheduledPollingKeepsEachRetirementPartit
     );
     collector.begin_run("self-scheduled-partitions", ChipSwimlaneLevel::TASK_TIMING);
     void *shm = collector.get_chip_swimlane_setup_device_ptr();
-    set_platform_run_result(0, 14);
+    simpler::dfx::device_execution::current.recording_key = 14;
     set_chip_swimlane_enabled(true);
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
     set_platform_chip_swimlane_aicore_rotation_table(0);
@@ -522,7 +523,7 @@ TEST(ChipSwimlaneBufferReturnTest, AFailedEnqueueChargesDroppedOnceAndKeepsTheBu
     void *shm = collector.get_chip_swimlane_setup_device_ptr();
     collector.begin_run("full", ChipSwimlaneLevel::SCHEDULE_TIMING);
 
-    set_platform_run_result(/*region_base=*/0, /*run_epoch=*/5);
+    simpler::dfx::device_execution::current.recording_key = 5;
     set_chip_swimlane_enabled(true);
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
     set_platform_chip_swimlane_aicore_rotation_table(0);
@@ -556,7 +557,7 @@ TEST(ChipSwimlaneBufferReturnTest, AFailedEnqueueChargesDroppedOnceAndKeepsTheBu
     // The retained buffer is reusable: the next run's init takes it in place
     // and re-stamps it rather than drawing a replacement.
     collector.begin_run("full-next", ChipSwimlaneLevel::SCHEDULE_TIMING);
-    set_platform_run_result(/*region_base=*/0, /*run_epoch=*/6);
+    simpler::dfx::device_execution::current.recording_key = 6;
     chip_swimlane_aicpu_init(/*worker_count=*/1, ChipSwimlaneLevel::SCHEDULE_TIMING);
     EXPECT_EQ(pool->head.current_buf_ptr, held) << "init drew a replacement instead of reusing the retained buffer";
     const auto *reused = reinterpret_cast<const ChipSwimlaneAicpuTaskBuffer *>(held);
@@ -586,7 +587,7 @@ TEST(ChipSwimlaneBufferReturnTest, AFailedAicoreEnqueueChargesDroppedOnceAndKeep
     void *shm = collector.get_chip_swimlane_setup_device_ptr();
     collector.begin_run("aicore-full", ChipSwimlaneLevel::TASK_TIMING);
 
-    set_platform_run_result(/*region_base=*/0, /*run_epoch=*/11);
+    simpler::dfx::device_execution::current.recording_key = 11;
     set_chip_swimlane_enabled(true);
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
     set_platform_chip_swimlane_aicore_rotation_table(0);
@@ -615,7 +616,7 @@ TEST(ChipSwimlaneBufferReturnTest, AFailedAicoreEnqueueChargesDroppedOnceAndKeep
 
     // Reusable in place, re-stamped and re-zeroed by the next run's init.
     collector.begin_run("aicore-full-next", ChipSwimlaneLevel::TASK_TIMING);
-    set_platform_run_result(/*region_base=*/0, /*run_epoch=*/12);
+    simpler::dfx::device_execution::current.recording_key = 12;
     chip_swimlane_aicpu_init(/*worker_count=*/1, ChipSwimlaneLevel::TASK_TIMING);
     EXPECT_EQ(ac_state->head.current_buf_ptr, held)
         << "init drew a replacement instead of reusing the retained AICore buffer";
@@ -743,7 +744,7 @@ TEST(ChipSwimlaneBufferReturnTest, APublishedAicoreBufferIsReturnedByTheHostAndR
         const int records = (epoch == kLastEpoch) ? 1 : 3;
 
         collector.begin_run("aicore-publish-cycle", ChipSwimlaneLevel::TASK_TIMING);
-        set_platform_run_result(/*region_base=*/0, epoch);
+        simpler::dfx::device_execution::current.recording_key = epoch;
         set_chip_swimlane_enabled(true);
         set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
         set_platform_chip_swimlane_aicore_rotation_table(0);
@@ -834,7 +835,7 @@ protected:
     }
 
     void TearDown() override {
-        set_platform_run_result(0, 0);
+        simpler::dfx::device_execution::current.recording_key = 0;
         set_chip_swimlane_enabled(false);
         collector_.finalize(nullptr, swimlane_test_free);
     }
@@ -843,7 +844,7 @@ protected:
     // caller decides whether the host's per-run clear happens, because whether it
     // does is the thing under test.
     void device_run(uint64_t epoch, int dispatches) {
-        set_platform_run_result(/*region_base=*/0, epoch);
+        simpler::dfx::device_execution::current.recording_key = epoch;
         chip_swimlane_aicpu_init(/*worker_count=*/1, ChipSwimlaneLevel::TASK_TIMING);
         for (int i = 0; i < dispatches; i++) {
             chip_swimlane_aicpu_on_aicore_dispatch(/*core_id=*/0, /*thread_idx=*/0, static_cast<uint32_t>(i + 1));
@@ -962,7 +963,7 @@ TEST_F(ChipSwimlaneAccountingTest, DispatchesWithNoBufferAreDroppedNotCarriedInt
     wmb();
 
     collector_.begin_run("starved", ChipSwimlaneLevel::TASK_TIMING);
-    set_platform_run_result(/*region_base=*/0, /*run_epoch=*/61);
+    simpler::dfx::device_execution::current.recording_key = 61;
     chip_swimlane_aicpu_init(/*worker_count=*/1, ChipSwimlaneLevel::TASK_TIMING);
     ASSERT_EQ(ac_state->head.current_buf_ptr, 0u) << "init found a buffer; the starvation setup did not take";
 
@@ -1012,7 +1013,7 @@ TEST_F(ChipSwimlaneAccountingTest, ARotatedBufferReachesTheHostOnlyOnItsGatingAc
     auto *ac_state = get_aicore_buffer_state(shm_, 0);
 
     collector_.begin_run("ack-gate", ChipSwimlaneLevel::TASK_TIMING);
-    set_platform_run_result(/*region_base=*/0, /*run_epoch=*/71);
+    simpler::dfx::device_execution::current.recording_key = 71;
     chip_swimlane_aicpu_init(/*worker_count=*/1, ChipSwimlaneLevel::TASK_TIMING);
 
     const uint64_t rotated = ac_state->head.current_buf_ptr;
@@ -1138,7 +1139,7 @@ protected:
     }
 
     void TearDown() override {
-        set_platform_run_result(0, 0);
+        simpler::dfx::device_execution::current.recording_key = 0;
         set_chip_swimlane_enabled(false);
         collector_.finalize(nullptr, swimlane_test_free);
     }
@@ -1172,7 +1173,7 @@ protected:
     // in the cycle domain. Deliberately no begin_run(): the host's per-run clear
     // is the implicit boundary this format has to stop depending on.
     void device_run(uint64_t epoch, int dispatches, uint64_t time_base) {
-        set_platform_run_result(/*region_base=*/0, epoch);
+        simpler::dfx::device_execution::current.recording_key = epoch;
         chip_swimlane_aicpu_init(/*worker_count=*/1, ChipSwimlaneLevel::SCHEDULE_TIMING);
         auto *ac_state = get_aicore_buffer_state(shm_, 0);
         auto *buf = reinterpret_cast<ChipSwimlaneAicoreTaskBuffer *>(ac_state->head.current_buf_ptr);

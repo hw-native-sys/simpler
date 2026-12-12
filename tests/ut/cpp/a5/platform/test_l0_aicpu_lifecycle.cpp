@@ -23,6 +23,7 @@
 
 #include "common/l0_profiling.h"
 #include "aicpu/platform_regs.h"
+#include "aicpu/dfx_execution_aicpu.h"
 
 static std::array<std::array<uint64_t, 64>, 2> regs{};
 static uint32_t register_accesses = 0;
@@ -67,7 +68,7 @@ struct L0CaptureFixture {
         args.snapshots = reinterpret_cast<uint64_t>(starts.data());
         args.end_snapshots = reinterpret_cast<uint64_t>(ends.data());
         args.dfx_shm = reinterpret_cast<uint64_t>(dfx);
-        args.run_epoch = 42;
+        args.execution_sequence = 42;
         args.core_count = 2;
         args.buffer_len = ring_len;
         args.buffer_capacity = ring_capacity == 0 ? ring_len : ring_capacity;
@@ -77,7 +78,6 @@ struct L0CaptureFixture {
     void configure(uint32_t ring_len = 64, uint32_t ring_capacity = 0) {
         auto args = config(ring_len, ring_capacity);
         ASSERT_EQ(configure_l0_capture(args), 0);
-        set_l0_swimlane_enabled(true, args.run_epoch);
     }
 };
 
@@ -191,7 +191,7 @@ TEST(L0AicpuLifecycle, RetainedSuccessorSkipsKnownUnavailableCoreThroughConfigAn
     second.ring_addresses = {0x30000, 0x40000};
     auto successor = second.config();
     successor.reg_addr_table = reinterpret_cast<uint64_t>(first.register_addresses.data());
-    successor.run_epoch++;
+    successor.execution_sequence++;
     successor.reuse_l0_layout = 1;
     ASSERT_EQ(configure_l0_capture(successor), 0);
     simpler_aicpu_l0_snapshot();
@@ -205,10 +205,11 @@ TEST(L0AicpuLifecycle, RetainedSuccessorSkipsKnownUnavailableCoreThroughConfigAn
 
     // A run with L0 off neither consumes the stop proof nor re-probes a core.
     const auto after_second = register_accesses;
-    set_l0_swimlane_enabled(false, ++successor.run_epoch);
+    ++successor.execution_sequence;
+    ASSERT_EQ(bind_core_swimlane_execution(0), 0);
     simpler_aicpu_l0_snapshot();
     EXPECT_EQ(register_accesses, after_second);
-    successor.run_epoch++;
+    successor.execution_sequence++;
     ASSERT_EQ(configure_l0_capture(successor), 0);
     simpler_aicpu_l0_snapshot();
     EXPECT_TRUE(accesses_by_core[1].empty());
@@ -233,8 +234,8 @@ TEST(L0AicpuLifecycle, LiveGmHandoffKeepsGateAndRoutesSamplesWithoutCursorReads)
     EXPECT_EQ(glitch_filter, 0u);
     auto successor = second.config(len);
     successor.reg_addr_table = first.config(len).reg_addr_table;
-    successor.run_epoch++;
-    second.dfx->config = successor;
+    successor.execution_sequence++;
+    successor.reuse_l0_layout = L0_CONFIG_CONTINUOUS_NEXT;
     auto emit = [&](uint32_t word) {
         auto &core = regs[0];
         ASSERT_EQ(core[static_cast<unsigned>(RegId::L0_GLOBAL_EN)], 1u);
@@ -262,10 +263,12 @@ TEST(L0AicpuLifecycle, LiveGmHandoffKeepsGateAndRoutesSamplesWithoutCursorReads)
     EXPECT_EQ(first.ends[0].wptr, 4u);
     emit(0xf0);  // idle sample between the payloads
     accesses_by_core = {};
-    EXPECT_NE(handoff_l0_capture(successor.dfx_shm, cold.run_epoch, successor.reg_addr_table), 0);
+    auto stale = successor;
+    stale.execution_sequence = cold.execution_sequence;
+    EXPECT_NE(configure_l0_capture(stale), 0);
     EXPECT_TRUE(accesses_by_core[0].empty());
     EXPECT_TRUE(accesses_by_core[1].empty());
-    ASSERT_EQ(handoff_l0_capture(successor.dfx_shm, successor.run_epoch, successor.reg_addr_table), 0);
+    ASSERT_EQ(configure_l0_capture(successor), 0);
     const RegisterTrace switch_trace{{Access::Write, RegId::L0_BASE_LO}};
     EXPECT_EQ(accesses_by_core[0], switch_trace);
     EXPECT_TRUE(accesses_by_core[1].empty());
@@ -284,7 +287,6 @@ TEST(L0AicpuLifecycle, LiveGmHandoffKeepsGateAndRoutesSamplesWithoutCursorReads)
     EXPECT_EQ(payload[1][0], 0u);
     EXPECT_EQ(payload[1][3], 0xb2u);
 
-    set_l0_swimlane_enabled(true, successor.run_epoch);
     ASSERT_TRUE(is_l0_swimlane_enabled());
     accesses_by_core = {};
     simpler_aicpu_l0_snapshot();
@@ -321,7 +323,7 @@ TEST(L0AicpuLifecycle, LiveGmHandoffChecksEveryAddressBeforeFirstMmio) {
     ASSERT_EQ(configure_l0_capture(cold), 0);
     auto successor = second.config();
     successor.reg_addr_table = first.config().reg_addr_table;
-    successor.run_epoch++;
+    successor.execution_sequence++;
     successor.reuse_l0_layout = L0_CONFIG_CONTINUOUS_NEXT;
     EXPECT_NE(configure_l0_capture(successor), 0);
     simpler_aicpu_l0_snapshot();
@@ -446,7 +448,7 @@ TEST(L0AicpuLifecycle, RetainedSuccessorRequiresTerminalStopBeforeAnyRegisterAcc
     first.configure();
     auto successor = second.config();
     successor.reg_addr_table = reinterpret_cast<uint64_t>(first.register_addresses.data());
-    successor.run_epoch++;
+    successor.execution_sequence++;
     successor.reuse_l0_layout = 1;
     const auto before_stop = register_accesses;
     EXPECT_NE(configure_l0_capture(successor), 0);
@@ -509,65 +511,13 @@ TEST(L0AicpuLifecycle, ConcurrentTerminalRequestDoesNotTouchAnOwnedSnapshot) {
     EXPECT_EQ(capture.ends[1].reserved, L0_DFX_STATUS_STAGED);
 }
 
-TEST(L0AicpuLifecycle, DisabledNextRunDoesNotTouchPreviousCapture) {
-    L0CaptureFixture capture;
-    capture.configure();
-    EXPECT_TRUE(is_l0_swimlane_enabled());
-    set_l0_swimlane_enabled(false, 0);
-    EXPECT_FALSE(is_l0_swimlane_enabled());
-    const uint32_t accesses_before = register_accesses;
-
-    simpler_aicpu_l0_snapshot();
-
-    EXPECT_EQ(register_accesses, accesses_before);
-    EXPECT_EQ(l0_dfx_state(capture.dfx, 0)->producer_stopped, 0u);
-    EXPECT_EQ(l0_dfx_state(capture.dfx, 1)->producer_stopped, 0u);
-}
-
-TEST(L0AicpuLifecycle, MatchingRunBindingsPreserveLiveCapture) {
-    L0CaptureFixture capture;
-    capture.configure(2u << 20);
-
-    for (int i = 0; i < 3; ++i) {
-        set_l0_swimlane_enabled(true, 42);
-        EXPECT_TRUE(is_l0_swimlane_enabled());
-    }
-
-    set_l0_swimlane_enabled(false, 0);
-}
-
-TEST(L0AicpuLifecycle, MismatchedRunBindingDoesNotTouchPreviousCapture) {
-    L0CaptureFixture capture;
-    capture.configure(2u << 20);
-    const uint32_t accesses_before = register_accesses;
-
-    set_l0_swimlane_enabled(true, 43);
-    simpler_aicpu_l0_snapshot();
-
-    EXPECT_FALSE(is_l0_swimlane_enabled());
-    EXPECT_EQ(register_accesses, accesses_before);
-}
-
-TEST(L0AicpuLifecycle, DisabledCaptureCannotRearmWithoutConfiguration) {
-    L0CaptureFixture capture;
-    capture.configure();
-    set_l0_swimlane_enabled(false, 0);
-    const uint32_t accesses_before = register_accesses;
-
-    set_l0_swimlane_enabled(true, 42);
-    simpler_aicpu_l0_snapshot();
-
-    EXPECT_FALSE(is_l0_swimlane_enabled());
-    EXPECT_EQ(register_accesses, accesses_before);
-}
-
-TEST(L0AicpuLifecycle, CompletedCaptureCannotRearmWithoutConfiguration) {
+TEST(L0AicpuLifecycle, DisabledInvocationDoesNotTouchRetiredCapture) {
     L0CaptureFixture capture;
     capture.configure();
     simpler_aicpu_l0_snapshot();
     const uint32_t accesses_before = register_accesses;
 
-    set_l0_swimlane_enabled(true, 42);
+    ASSERT_EQ(bind_core_swimlane_execution(0), 0);
     simpler_aicpu_l0_snapshot();
 
     EXPECT_FALSE(is_l0_swimlane_enabled());
@@ -613,7 +563,7 @@ TEST(L0AicpuLifecycle, ConfigRetriesTornCursorAnchor) {
 
     EXPECT_EQ(capture.starts[0].initial_wptr, 8u);
     EXPECT_EQ(capture.starts[0].initial_samp_wrt, 8u);
-    set_l0_swimlane_enabled(false, 0);
+    simpler_aicpu_l0_snapshot();
 }
 
 TEST(L0AicpuLifecycle, ConfigRejectsUnstableCursorAnchor) {
@@ -623,7 +573,64 @@ TEST(L0AicpuLifecycle, ConfigRejectsUnstableCursorAnchor) {
     EXPECT_EQ(capture.starts[0].preflight_status, L0_DFX_PREFLIGHT_UNSTABLE_CURSOR);
     EXPECT_EQ(l0_dfx_state(capture.dfx, 0)->capture_error, L0_DFX_CAPTURE_RANGE_ERROR);
 
-    set_l0_swimlane_enabled(false, 0);
+    simpler_aicpu_l0_snapshot();
+}
+
+TEST(L0AicpuLifecycle, DeviceSequenceClaimsEachRingAndPublishesItsResource) {
+    using namespace simpler::dfx::device_execution;
+    constexpr auto feature = DfxExecutionFeature::CoreSwimlane;
+    constexpr uint32_t len = 128u << 10;
+    constexpr uint32_t capacity = len + L0_DFX_TAIL_HEADROOM_BYTES;
+    alignas(4 * len) static std::array<std::array<uint32_t, capacity / 4>, 2> payload{};
+    L0CaptureFixture first;
+    L0CaptureFixture second;
+    first.ring_addresses[0] = reinterpret_cast<uint64_t>(payload[0].data());
+    second.ring_addresses[0] = reinterpret_cast<uint64_t>(payload[1].data());
+    unavailable_core = 1;
+    L0ExecutionControl pool{};
+    pool.slot_count = 2;
+    pool.continuous = 1;
+    pool.configs[0] = first.config(len, capacity);
+    pool.configs[1] = second.config(len, capacity);
+    for (auto &config : pool.configs) {
+        config.reg_addr_table = pool.configs[0].reg_addr_table;
+        config.execution_sequence = 0;
+    }
+    L0ConfigArgs warmup{};
+    warmup.reuse_l0_layout = L0_CONFIG_WARMUP;
+    warmup.dfx_shm = reinterpret_cast<uint64_t>(&pool);
+    ASSERT_EQ(configure_l0_capture(warmup), 0);
+    EXPECT_FALSE(is_l0_swimlane_enabled());
+    EXPECT_EQ(pool.credits[0].device_lease_sequence, 0u);
+    const auto accesses_before_first_claim = register_accesses;
+
+    DfxExecutionEndQueue ends{};
+    constexpr uint64_t recording = DFX_RECORDING_KEY_TAG | 7;
+    for (uint64_t sequence = 1; sequence <= 3; ++sequence) {
+        ASSERT_EQ(begin(reinterpret_cast<uint64_t>(&ends), recording, dfx_feature_bit(feature)), 0);
+        ASSERT_EQ(bind_core_swimlane_execution(reinterpret_cast<uint64_t>(&pool)), 0);
+        EXPECT_TRUE(is_l0_swimlane_enabled());
+        if (sequence == 1) EXPECT_EQ(register_accesses, accesses_before_first_claim);
+        const auto index = (sequence - 1) % 2;
+        EXPECT_EQ(pool.credits[index].device_lease_sequence, sequence);
+        EXPECT_EQ(reinterpret_cast<L0DataHeader *>(pool.configs[index].dfx_shm)->config.execution_sequence, sequence);
+        simpler_aicpu_l0_snapshot();
+        finish_dfx_execution_aicpu(0);
+        const auto &end = ends.records[sequence - 1];
+        EXPECT_EQ(end.execution_sequence, sequence);
+        EXPECT_EQ(end.recording_key, recording);
+        EXPECT_EQ(dfx_feature_end(end, feature).resource, index + 1);
+        EXPECT_EQ(dfx_feature_end(end, feature).published_buffers, 1u);
+        ends.head = sequence;
+        // Keep the predecessor owned until the successor has also retired.
+        if (sequence == 2) pool.credits[0].host_release_sequence = 1;
+    }
+    uint32_t ack = 0;
+    L0ConfigArgs stop{};
+    stop.reuse_l0_layout = L0_CONFIG_STOP_SESSION;
+    stop.dfx_shm = reinterpret_cast<uint64_t>(&ack);
+    EXPECT_EQ(configure_l0_capture(stop), 0);
+    EXPECT_EQ(ack, 1u);
 }
 
 TEST(L0RingRange, DetectsOverwriteAndSplitsWrappedCopy) {

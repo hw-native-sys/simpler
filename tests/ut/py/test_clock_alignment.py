@@ -506,7 +506,8 @@ def _background_capture(tmp_path, epoch):
 # records and containment alone cannot say which invocation produced a capture.
 # The run each capture names is what resolves it, and it resolves to that run's
 # own window rather than to whichever one sorted first.
-def test_background_capture_epoch_picks_its_own_overlapping_invocation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("uses_device_end", [False, True])
+def test_background_capture_epoch_picks_its_own_overlapping_invocation(tmp_path, monkeypatch, uses_device_end):
     log = tmp_path / "host_clock_alignment.42.log"
     log.write_text(
         "\n".join(
@@ -518,6 +519,14 @@ def test_background_capture_epoch_picks_its_own_overlapping_invocation(tmp_path,
     anchors = {}
     for epoch in (11, 12):
         path = _background_capture(tmp_path, epoch)
+        if uses_device_end:
+            raw = json.loads(path.read_text())
+            collection = raw["metadata"]["collection"]
+            collection["host_span_run_epoch"] = collection.pop("run_epoch")
+            collection["execution_end"] = {"sequence": epoch - 10}
+            for row in raw["aicore_tasks"]:
+                row[6] = 0
+            path.write_text(json.dumps(raw))
         _convert(monkeypatch, path)
         alignment = json.loads(path.read_text())["metadata"]["clock_alignment"]
         assert alignment["status"] == "bounded", f"epoch {epoch} did not resolve to one invocation"

@@ -100,12 +100,12 @@ checked cleanup on its actual execution streams.
 
 Diagnostic-enabled models and eager runs sharing a collector pool execute in
 one caller-ordered domain. Stop all producers using that pool before finalizing
-any one of its runs. Each run closes its own window. Aggregate sample and
-publication semantics are specified in the
+any one of its runs. Each run closes its own window. Sampling and publication
+semantics are specified in the
 [ScopeStats capture contract](../dfx/scope-stats.md#native-tmr-capturereplay-collection),
-the [PMU capture contract](../dfx/pmu-profiling.md#native-a3-capturereplay),
-the [ArgsDump capture contract](../dfx/args-dump.md#35-native-a3-capturereplay-collection)
-and the [Swimlane capture contract](../dfx/chip-swimlane-profiling.md#recorded-kernel-model-windows).
+the [PMU capture contract](../dfx/pmu-profiling.md#native-capture-and-replay),
+the [ArgsDump capture contract](../dfx/args-dump.md#35-native-kernel-capturereplay-collection)
+and the [Swimlane capture contract](../dfx/chip-swimlane-profiling.md#device-execution-and-recorded-kernel-models).
 
 ## Completion and errors
 
@@ -153,22 +153,28 @@ reconstruction and lifetime checks. Bounded capture-refusal, partial-submission
 and timeout cases do not establish arbitrary device-fault recovery or kernel-stop
 guarantees.
 
-ScopeStats alone is supported for native A3 TMR capture, under the serialized
-producer contract above. Its separate consumer checks actual replay-produced
-samples and a subsequent ordinary eager run; DFX-off capture tests and ordinary
-ScopeStats tests do not establish that combination. Recorded windows export
-aggregate raw boundary samples, not exact per-replay totals or paired scopes.
-HBG has no ScopeStats device producer. PMU alone uses the real A3 AICPU
-task-completion producer on TMR and HBG; its aggregate raw rows carry frozen
-event columns and explicit unknown cumulative device accounting. Neither PMU
-rows nor fixed task IDs identify individual replays. ArgsDump alone samples
-actual task input/output boundaries on A3 TMR/HBG, retaining each occurrence
-and its payload independently. Its recorded manifest explicitly leaves
-aggregate device totals unknown; task IDs do not define replay boundaries.
-Swimlane alone preserves repeated raw device intervals on A3 TMR/HBG.
-Its Host preparation context uses a separate clock and does not describe replay
-Host activity. Fixed IDs do not define replay boundaries or dependency joins.
-Other capture diagnostic families and combinations remain unsupported.
+Native Kernel capture supports Chip Swimlane, Args Dump and PMU on A5 and
+A2/A3. A2/A3 TMR also supports Scope Stats. These features may be enabled
+together where their Device producers are available. Hardware Core Swimlane
+and Device DepGen remain Program features. HBG can emit the Host DepGen graph
+while preparing the callable, including for a captured model.
+
+AICPU assigns an execution sequence when the Device actually enters an eager
+execution or replay. Each enabled Device collector publishes payload through
+its existing ready queue. The final AICPU callback publishes one shared END
+containing the recording key, execution sequence, Device cycles and each
+feature's independent result. Host copies the END before crediting its queue
+slot and checks each collector's data against it before writing the output.
+A full END queue applies bounded backpressure at Device entry. If credit
+cannot be established, the service reports an error and refuses the execution.
+
+A recorded model carries a stable recording key and its Device service
+addresses. Replay assigns a fresh execution sequence on Device without running
+Host orchestration. Output tools can join Device artifacts by execution
+sequence within the runner and match Chip Swimlane Device cycles to CANN
+profiling. Host preparation artifacts describe the single Host capture and
+use their own clock. A captured model that never executes produces no Device
+execution files.
 
 A3 qualification does not qualify A5 or framework graph integration. Native CPU
 tests and SIM behavior do not establish RTS model support. Permanent missing

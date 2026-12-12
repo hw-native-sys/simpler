@@ -55,6 +55,9 @@ extern "C" void set_chip_swimlane_enabled(bool enable);
 extern "C" bool is_chip_swimlane_enabled();
 void set_chip_swimlane_recorded_window(bool recorded_window);
 bool is_chip_swimlane_recorded_window();
+// The shared invocation publishes after every producer has finished.
+extern "C" void aicpu_finish_dfx_execution(int32_t native_status);
+void chip_swimlane_aicpu_note_execution_status(int32_t status);
 
 // AICore head-table device pointer (= KernelArgs::chip_swimlane_aicore_rotation_table).
 // Published by the host before AICPU init runs; AICPU init fills the table

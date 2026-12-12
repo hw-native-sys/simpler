@@ -126,7 +126,9 @@ struct ScopeStatsBuffer {
     // Together with `run_epoch` it identifies a buffer within that run;
     // it is not a cross-run ordering key.
     uint32_t local_seq;
-    uint32_t _pad1[11];  // Pad the header to 64 B; isolates count's cache line.
+    uint32_t _pad1;
+    uint64_t execution_sequence;
+    uint32_t _pad2[8];
 
     ScopeStatsRecord records[PLATFORM_SCOPE_STATS_RECORDS_PER_BUFFER];
 } __attribute__((aligned(64)));
@@ -178,8 +180,10 @@ struct ScopeStatsReadyQueueEntry {
     uint32_t _pad0;
     uint64_t buffer_ptr;  // Device pointer to the full ScopeStatsBuffer
     uint32_t buffer_seq;
-    uint32_t _pad1;
-} __attribute__((aligned(32)));
+    uint32_t record_count;
+    uint64_t recording_key;
+    uint64_t execution_sequence;
+} __attribute__((aligned(64)));
 
 // scope_stats data fixed header, located at the start of the shared region.
 // Per-thread ready queues match the ProfilerBase contract (poll over

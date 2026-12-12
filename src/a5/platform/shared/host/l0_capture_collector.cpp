@@ -11,6 +11,8 @@
 
 #include "host/l0_capture_collector.h"
 
+#include "common/dfx_execution.h"
+
 #include <dlfcn.h>
 #include <unistd.h>
 
@@ -30,6 +32,7 @@
 #include "common/acl_hal_device.h"
 #include "common/unified_log.h"
 #include "host/profiling_copy.h"
+#include "runtime_status/error_codes.h"
 #include "host/aligned_allocation.h"
 #include "host/raii_scope_guard.h"
 
@@ -161,7 +164,6 @@ int L0CaptureSession::reset(bool abandon) noexcept {
     configured_snapshots_.clear();
     terminal_snapshots_.clear();
     device_id_ = -1;
-    run_epoch_ = 0;
     reg_addr_table_ = 0;
     free_ = {};
     return rc;
@@ -224,29 +226,6 @@ int L0CaptureSession::reserve(
     return 0;
 }
 
-int L0CaptureSession::reset_epoch(uint64_t run_epoch, uint64_t register_table) {
-    if (!active() || device_io_failed_ || register_table == 0) return PTO_RUNTIME_ERR_INVALID_STATE;
-    reg_addr_table_ = register_table;
-    run_epoch_ = run_epoch;
-    configured_snapshots_.clear();
-    terminal_snapshots_.clear();
-    int io_rc = rtMemset(
-        snapshots_, buffers_.size() * sizeof(L0CoreRegSnapshot), 0, buffers_.size() * sizeof(L0CoreRegSnapshot)
-    );
-    if (io_rc == 0) {
-        io_rc = rtMemset(
-            end_snapshots_, buffers_.size() * sizeof(L0CoreEndSnapshot), 0, buffers_.size() * sizeof(L0CoreEndSnapshot)
-        );
-    }
-    if (io_rc != 0) {
-        LOG_ERROR("Core Swimlane: device initialization I/O failed: %d", io_rc);
-        device_io_failed_ = true;
-        reset(/*abandon_device_resources=*/true);
-        return io_rc;
-    }
-    return 0;
-}
-
 L0ConfigArgs L0CaptureSession::config_args(uint64_t dfx_shm) const {
     return L0ConfigArgs{
         reg_addr_table_,
@@ -254,7 +233,7 @@ L0ConfigArgs L0CaptureSession::config_args(uint64_t dfx_shm) const {
         reinterpret_cast<uint64_t>(snapshots_),
         reinterpret_cast<uint64_t>(end_snapshots_),
         dfx_shm,
-        run_epoch_,
+        0,
         static_cast<uint32_t>(buffers_.size()),
         ring_size_.length(),
         ring_size_.capacity(),
@@ -356,63 +335,43 @@ int L0CaptureCollector::reserve_slot(
     return release_rc != 0 ? release_rc : rc;
 }
 
-int L0CaptureCollector::prepare_slot(const NativeRunIdentity &identity, uint64_t register_table) {
+int L0CaptureCollector::initialize_device_slot(uint64_t register_table, L0ConfigArgs &config) {
     std::lock_guard<std::mutex> lock(capture_mutex_);
-    if (capture_owner_ || !session_.active() || device_io_failed()) return PTO_RUNTIME_ERR_INVALID_STATE;
-    int rc = session_.reset_epoch(identity.run_epoch, register_table);
-    if (session_.device_io_failed()) device_io_failed_.store(true);
-    if (rc == 0) rc = reset_shm();
-    if (rc == 0) capture_owner_ = identity;
-    return rc;
+    if (!session_.active() || device_io_failed()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (register_table == 0) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    session_.set_register_table(register_table);
+    config = session_.config_args(reinterpret_cast<uint64_t>(shm_dev_));
+    return reset_shm();
 }
 
-int L0CaptureCollector::configure_run(
-    const NativeRunIdentity &identity, const std::function<int(L0ConfigArgs &)> &launch
+int L0CaptureCollector::collect_device_slot(
+    uint64_t execution_sequence, uint64_t recording_key, const std::string &output_prefix,
+    const L0CaptureChannels &channels, bool continuous, const std::atomic<bool> *abandon
 ) {
     std::lock_guard<std::mutex> lock(capture_mutex_);
-    if (!capture_owner_ || *capture_owner_ != identity || output_dir_.empty()) return PTO_RUNTIME_ERR_INVALID_STATE;
-    auto config = session_.config_args(reinterpret_cast<uint64_t>(shm_dev_));
-    // Paired backing stays pinned to session stop, even after this run retires.
-    // A callback that throws after submitting the config leaves its producer unconfirmed.
-    const bool previously_submitted = terminal_pending_;
+    if (execution_sequence == 0 || recording_key == 0 || !channels.active() || device_io_failed() ||
+        terminal_pending_) {
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
     terminal_pending_ = true;
-    const int rc = launch(config);
-    if (rc != 0) terminal_pending_ = previously_submitted;
-    else
-        continuous_ =
-            config.reuse_l0_layout == L0_CONFIG_CONTINUOUS_FIRST || config.reuse_l0_layout == L0_CONFIG_CONTINUOUS_NEXT;
-    return rc;
-}
-
-int L0CaptureCollector::start_slot(
-    const NativeRunIdentity &identity, const std::string &output_prefix, const L0CaptureChannels &channels
-) {
-    std::lock_guard<std::mutex> lock(capture_mutex_);
-    if (!capture_owner_ || *capture_owner_ != identity || !channels.active()) return PTO_RUNTIME_ERR_INVALID_STATE;
-    output_dir_ =
-        std::filesystem::path(output_prefix) / "core_swimlane" / "raw" / ("run_" + std::to_string(identity.run_epoch));
+    execution_sequence_ = execution_sequence;
+    recording_key_ = recording_key;
+    continuous_ = continuous;
     aic_frequency_hz_ = channels.aic_frequency_hz();
     aiv_frequency_hz_ = channels.aiv_frequency_hz();
-    return 0;
-}
-
-int L0CaptureCollector::collect_slot(const NativeRunIdentity &identity, const std::atomic<bool> *abandon) {
-    std::lock_guard<std::mutex> lock(capture_mutex_);
-    if (!capture_owner_ || *capture_owner_ != identity || !terminal_pending_) return PTO_RUNTIME_ERR_INVALID_STATE;
     int rc = PTO_RUNTIME_ERR_INTERNAL;
     try {
+        output_dir_ = std::filesystem::path(output_prefix) / "core_swimlane" / "raw" /
+                      ("run_" + std::to_string(execution_sequence));
         if (!abandon || !abandon->load()) rc = collect_retired_buffers(abandon);
     } catch (const std::exception &error) {
         LOG_WARN("Core Swimlane collection failed: %s", error.what());
-        rc = PTO_RUNTIME_ERR_INTERNAL;
-    } catch (...) {
-        rc = PTO_RUNTIME_ERR_INTERNAL;
-    }
+    } catch (...) {}
     if (terminal_pending_ || session_.device_io_failed() || (abandon && abandon->load())) {
         device_io_failed_.store(true);
         if (rc == 0) rc = PTO_RUNTIME_ERR_INVALID_STATE;
     }
-    end_epoch();
+    clear_output();
     return rc;
 }
 
@@ -423,6 +382,10 @@ bool L0CaptureCollector::terminal_observed(const L0BufferState &state) const {
 int L0CaptureCollector::collect_retired_buffers(const std::atomic<bool> *abandon) {
     int rc = copy_from_device(shm_host_.get(), shm_dev_, shm_size_);
     if (rc != 0) return rc;
+    if (reinterpret_cast<const L0DataHeader *>(shm_host_.get())->config.execution_sequence != execution_sequence_) {
+        LOG_ERROR("Core Swimlane slot terminal belongs to a different execution");
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
     // Each fresh per-core terminal belongs to the current metadata slot.
     terminal_pending_ = false;
     for (uint32_t core = 0; core < session_.buffers().size(); ++core) {
@@ -450,27 +413,20 @@ int L0CaptureCollector::collect_retired_buffers(const std::atomic<bool> *abandon
     if (rc == 0) rc = copy_terminal_ranges(output, abandon);
     const bool complete = write_capture_metadata(output, rc == 0);
     output.close();
-    if (output) std::filesystem::rename(staged_path, output_dir_ / "core_swimlane.bin", ec);
+    bool published = false;
+    if (output) published = ::link(staged_path.c_str(), (output_dir_ / "core_swimlane.bin").c_str()) == 0;
     if (rc != 0) return rc;
-    return output && !ec && complete ? 0 : PTO_RUNTIME_ERR_INTERNAL;
+    return published && complete ? 0 : PTO_RUNTIME_ERR_INTERNAL;
 }
 
-int L0CaptureCollector::withdraw_slot(const NativeRunIdentity &identity, bool session_stopped) {
-    std::lock_guard<std::mutex> lock(capture_mutex_);
-    if (!capture_owner_ || *capture_owner_ != identity) return 0;
-    // A submitted config may have enabled DMA even if the run itself failed.
-    if (terminal_pending_ && !session_stopped) device_io_failed_.store(true);
-    end_epoch();
-    return device_io_failed() ? PTO_RUNTIME_ERR_INVALID_STATE : 0;
-}
-
-void L0CaptureCollector::end_epoch() {
+void L0CaptureCollector::clear_output() {
     outputs_.clear();
     output_dir_.clear();
     output_failed_ = false;
     terminal_pending_ = false;
+    recording_key_ = 0;
     continuous_ = false;
-    capture_owner_.reset();
+    execution_sequence_ = 0;
 }
 
 void L0CaptureCollector::finalize_capture(bool abandon_device_resources) {
@@ -487,7 +443,7 @@ int L0CaptureCollector::release_capture(bool abandon_device_resources) {
     shm_dev_ = nullptr;
     shm_host_.reset();
     free_ = {};
-    end_epoch();
+    clear_output();
     return rc;
 }
 
@@ -588,7 +544,8 @@ bool L0CaptureCollector::write_capture_metadata(std::ostream &output, bool copy_
         raw_bytes += out.bytes;
     }
     std::ostringstream manifest;
-    manifest << "{\n  \"run_epoch\": " << session_.run_epoch() << ",\n  \"capture_mode\": \""
+    manifest << "{\n  \"execution_sequence\": " << execution_sequence_
+             << ",\n  \"recording_key\": " << (recording_key_ & ~DFX_RECORDING_KEY_TAG) << ",\n  \"capture_mode\": \""
              << (continuous_ ? "continuous" : "stopped") << "\""
              << ",\n  \"range_semantics\": \"" << (continuous_ ? "best_effort" : "stopped") << "\""
              << ",\n  \"system_counter_frequency_hz\": " << PLATFORM_PROF_SYS_CNT_FREQ
@@ -617,7 +574,7 @@ bool L0CaptureCollector::write_capture_metadata(std::ostream &output, bool copy_
                         "Core Swimlane run=%llu core=%zu incomplete live window: preflight=%u terminal=%u "
                         "initial_wptr=%u "
                         "initial_samp_wrt=%u..%u end_wptr=%u end_samp_wrt=%u..%u",
-                        static_cast<unsigned long long>(session_.run_epoch()), core, start.preflight_status,
+                        static_cast<unsigned long long>(execution_sequence_), core, start.preflight_status,
                         end.reserved, start.initial_wptr, start.initial_samp_wrt, start.initial_samp_wrt_after,
                         end.wptr, end.samp_wrt_before, end.samp_wrt
                     );
@@ -640,6 +597,6 @@ bool L0CaptureCollector::write_capture_metadata(std::ostream &output, bool copy_
     }
     output.write(metadata.data(), static_cast<std::streamsize>(metadata.size()));
     output.write(length.data(), length.size());
-    output.write("CSWIM001", 8);
+    output.write("CSWIM002", 8);
     return capture_complete;
 }

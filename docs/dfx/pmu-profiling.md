@@ -101,7 +101,8 @@ Common columns (in order, identical across architectures):
 | `pmu_total_cycles` | 64-bit `PMU_CNT_TOTAL` snapshot |
 | event-specific counters | Counter columns selected by the event type |
 | `event_type` | Numeric event type used for the run |
-| `run_epoch` | Which run produced the row — the process-unique run identity |
+| `run_epoch` | Recording key assigned by the DFX service |
+| `execution_sequence` | Device execution sequence assigned when the invocation starts |
 
 The number of counter columns varies by event type — each event group
 populates a different subset of the hardware counter slots, and the
@@ -941,13 +942,11 @@ host drain/replenish path has more buffer headroom.
 - [task-flow.md](../task-flow.md) — where AICPU dispatch and completion
   sit in the per-task state machine.
 
-## Native A3 capture/replay
+## Native capture and replay
 
-PMU alone is supported by native Kernel cold capture on A3 TMR and HBG.
-Both use their AICPU task-completion PMU producer and the common native
-caller-owned run path. Program has no eager/capture mode selection. A5,
-framework graph capture and combinations with other diagnostic families are
-not supported by this contract.
+Native Kernel capture on supported A3 and A5 runtime paths collects PMU at
+Device task completion. PMU shares the execution end with the other enabled
+Device diagnostics. Program execution keeps its existing CSV publication.
 
 Before RTS CaptureBegin, call `simpler_prepare_caller_run` with
 `CallConfig.enable_pmu > 0` and an `output_prefix`. Prepare snapshots the resolved event group, including a valid
@@ -973,51 +972,34 @@ ready samples into Host shards. A failed stream proof keeps the same run,
 window and lease for cleanup retry. Successful resource release is independent
 of later CSV publication or diagnostic flush failure.
 
-### Aggregate samples and quality
+### Per-execution samples and quality
 
-Replays reuse task IDs and one fixed diagnostic window identity. Every replay's
-device entry resets its counters, so the final replay's counters cannot certify
-cumulative device totals, device drops or fatal status. The output preserves all
-received rows, including repeated task IDs. Neither `run_epoch` nor a buffer's
-sequence identifies a replay. Do not deduplicate those rows or infer exact
-per-replay duration, grouping or completeness.
+Each replay writes `execution_<sequence>/pmu.csv` with its own
+`pmu.collection.json`. The recording key stays fixed for replays of the same
+node. The Device sequence identifies each actual execution. The CSV keeps the
+`run_epoch` column name and stores the recording key in that column. The
+`execution_sequence` column identifies the particular execution in all CSV modes. Task IDs
+can repeat across executions and are preserved in their respective files.
 
-A recorded output consists of `pmu.csv` with the existing columns and the mandatory
-`pmu.collection.json`. The latter records `recorded_window: true`, frozen event
-selection/columns, actual `written_records`, observed protection and
-`counts_unknown: true`. Cumulative `device_total_records`,
-`device_dropped_records` and `device_fatal` are null. Transport retirements that
-cannot be attributed to a window also remain null at window level; the descriptor
-exposes the known collector-wide retirement and unknown-epoch counts separately.
-A healthy recorded result has `collection_verdict: "aggregate_counts_unknown"`
-and can flush successfully. Real transport/Host loss, clamped buffers, failed
-ownership proofs and write failures still fail diagnostic flush. Retained eager
-results keep strict accounting and CSV-only output. Ordinary eager collection
-with retention disabled keeps its existing warning-only reconciliation for
-device drops and count mismatches.
+The collection metadata records the sequence, Device cycle interval, native and
+PMU status, and the number of ready buffers that Device committed. The collector
+checks those buffers against its settled receipts and records per-execution
+loss. A successful execution can produce zero rows. Zero replay produces no
+execution directory. Retired, clamped or missing payload and file write failures
+still fail diagnostic flush.
 
-End/cancel the model, finalize its original run, and successfully call the
-existing `simpler_flush_diagnostics_ctx` before consuming the recorded pair.
-Neither file's existence alone proves success. Metadata is invalidated before
-an accepted destination is reused, including ordinary CSV reuse, and published
-last; failed publication preserves temporary evidence and never preserves a stale
-recorded success descriptor. Zero-replay release publishes a fresh header-only
-CSV and zero `written_records`, rather than exposing older samples. Zero rows by
-themselves do not prove that no replay was attempted.
-
-Use the checked reader after successful flush:
+End or cancel the model, finalize the original run, and successfully call
+`simpler_flush_diagnostics_ctx` before consuming the recorded pair. The CSV
+uses the frozen event group and columns. Publication preserves temp files when
+a write fails. Use the checked reader after successful flush.
 
 ```bash
-python -m simpler_setup.tools.pmu_samples path/to/pmu.csv --recorded
+python -m simpler_setup.tools.pmu_samples path/to/execution_4/pmu.csv --recorded
 ```
 
-Or call `read_pmu_samples(path, recorded=True)` from the same module. It validates
-the descriptor against the actual CSV columns, event/window identity and row
-count, rejects known loss and preserves repeated task samples. The CLI prints
-sample count and quality; it does not manufacture aggregate cycle totals.
-Existing `csv.DictReader` consumers may inspect raw rows but cannot assess
-recorded completeness. An ordinary eager result needs no sidecar and can be read
-without `--recorded`.
+`read_pmu_samples(path, recorded=True)` validates the metadata against the CSV
+identity, columns, row count and execution end. An ordinary eager or Program
+result keeps the fixed `pmu.csv` path and can be read without `--recorded`.
 
 Collection uses the existing bounded paired PMU pool and two finite export slots.
 The initial A3 buffer pool is two 32,832-byte buffers per core, plus header/core

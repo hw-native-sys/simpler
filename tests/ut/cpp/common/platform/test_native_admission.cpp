@@ -28,6 +28,7 @@
 #include <string_view>
 #include <tuple>
 #include <vector>
+#include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/scope_stats_collector_aicpu.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
@@ -4626,6 +4627,24 @@ TEST_F(NativeAdmissionTest, ContextFinalizeCannotSweepResultBackingAfterReadOrFr
 }
 
 namespace {
+KernelArgs recording_args(const Attempt &attempt) {
+    const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+    const auto &args = state->prepared_execution->kernel_args.args;
+    EXPECT_TRUE(simpler::dfx::ExecutionService::is_recording_key(args.dfx_recording_key));
+    EXPECT_NE(args.dfx_recording_key, attempt.descriptor.run_epoch);
+    return args;
+}
+
+void replay_without_payload(const KernelArgs &args) {
+    ASSERT_EQ(
+        simpler::dfx::device_execution::begin(
+            args.dfx_execution_control, args.dfx_recording_key, args.dfx_enabled_features
+        ),
+        0
+    );
+    finish_dfx_execution_aicpu(0);
+}
+
 class ScopeCaptureRunner : public FencedCompletionRunner {
 public:
     ScopeCaptureRunner() {
@@ -4671,17 +4690,29 @@ public:
             if (setup_rc != 0) return {setup_rc, LaunchProgress::NotStarted, {}};
             const int bank_rc = open_run_terminal_banks_for_enabled_owners(prepared.dfx);
             if (bank_rc != 0) return {bank_rc, LaunchProgress::NotStarted, {}};
+            auto &args = prepared.kernel_args.args;
+            const int bind_rc = bind_dfx_execution(args, dfx_feature_bit(DfxExecutionFeature::ScopeStats));
+            if (bind_rc != 0) return {bind_rc, LaunchProgress::NotStarted, {}};
             const RunLocalDfxMetadata metadata{
-                nullptr, 0, false, &prepared.artifact_identity, &prepared.scope_stats_capacity
+                nullptr, 0, false, &prepared.artifact_identity, &prepared.scope_stats_capacity, args.dfx_recording_key
             };
             DiagnosticAdmission admission;
             const int rc =
                 start_shared_collectors_for_run(prepared.dfx, prepared.identity.run_epoch, metadata, &admission);
             if (rc != 0) return {rc, LaunchProgress::NotStarted, {}};
-            resolve_run_terminal_banks(prepared.dfx, prepared.identity.run_epoch, prepared.kernel_args);
+            resolve_run_terminal_banks(prepared.dfx, args.dfx_recording_key, prepared.kernel_args);
+            const int open_rc = open_dfx_execution(args);
+            if (open_rc != 0) return {open_rc, LaunchProgress::NotStarted, {}};
         }
         auto result = FencedCompletionRunner::launch_execution_impl(prepared, std::move(permit));
         if (result.rc == 0 && emit_scope_records) {
+            const auto &args = prepared.kernel_args.args;
+            EXPECT_EQ(
+                simpler::dfx::device_execution::begin(
+                    args.dfx_execution_control, args.dfx_recording_key, args.dfx_enabled_features
+                ),
+                0
+            );
             set_scope_stats_enabled(true);
             set_platform_scope_stats_base(prepared.kernel_args.args.scope_stats_data_base);
             set_platform_scope_stats_run_terminal(prepared.kernel_args.args.scope_stats_run_terminal_bank);
@@ -4693,6 +4724,7 @@ public:
             scope_stats_end(0, 1, 3, 1024, 3072, 1, 3, 4);
             scope_stats_aicpu_flush_buffers();
             scope_stats_aicpu_close_run();
+            finish_dfx_execution_aicpu(0);
             EXPECT_EQ(queue_caller_exit(prepared), 0);
             ++scope_submissions;
         }
@@ -4703,15 +4735,17 @@ public:
         const int rc = FencedCompletionRunner::retire_completed_execution(active);
         if (rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE && close_scope) {
             auto &prepared = *active.prepared;
+            EXPECT_EQ(settle_dfx_execution(prepared, prepared.physical_complete), 0);
             prepared.retirement_diagnostics_rc = teardown_shared_collectors_after_run(
-                prepared.dfx, prepared.pipeline_slot, prepared.identity.run_epoch, prepared.physical_complete
+                prepared.dfx, prepared.pipeline_slot, prepared.identity.run_epoch,
+                prepared.kernel_args.args.dfx_recording_key, prepared.physical_complete
             );
         }
         return rc;
     }
     bool emit_scope_records{false};
     int scope_submissions{0};
-    bool window(uint64_t epoch) const { return scope_stats_collector_.recorded_window_open(epoch); }
+    bool window(uint64_t key) const { return scope_stats_collector_.recorded_window_open(key); }
     bool ordinary_retention() const { return scope_stats_collector_.retains_runs(); }
     bool flush(std::string *error) { return scope_stats_collector_.flush_retained_runs(5000, error); }
     bool supported{true};
@@ -4790,7 +4824,9 @@ TEST_F(NativeAdmissionTest, EagerScopeCollectionPreservesItsOrdinaryRetentionPol
             GTEST_SKIP() << "runtime has no ScopeStats producer";
         int caller;
         ASSERT_EQ(simpler_launch_run_on_stream(&runner, attempt.storage, &caller, nullptr), 0);
-        EXPECT_FALSE(runner.window(state->identity().run_epoch));
+        const auto key = state->active_execution->prepared->kernel_args.args.dfx_recording_key;
+        EXPECT_TRUE(simpler::dfx::ExecutionService::is_recording_key(key));
+        EXPECT_FALSE(runner.window(key));
         EXPECT_EQ(runner.scope_submissions, 1);
         ASSERT_EQ(simpler_poll_run(&runner, attempt.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
         ASSERT_EQ(simpler_wait_run(&runner, attempt.storage), 0);
@@ -4803,6 +4839,7 @@ TEST_F(NativeAdmissionTest, EagerScopeCollectionPreservesItsOrdinaryRetentionPol
         EXPECT_NE(text.find("native-eager.cpp"), std::string::npos) << text;
         EXPECT_EQ(std::count(text.begin(), text.end(), '\n'), 3);
         EXPECT_NE(text.find("\"total\": 2"), std::string::npos) << text;
+        EXPECT_NE(text.find(R"("execution_sequence": 1)"), std::string::npos) << text;
         if (retain) {
             EXPECT_NE(text.find("\"host_received_records\": 2"), std::string::npos) << text;
             EXPECT_NE(text.find("\"counts_unknown\": false"), std::string::npos) << text;
@@ -4826,6 +4863,7 @@ TEST_F(NativeAdmissionTest, CallerScopeWindowSurvivesFailedFinalizeWithoutEnabli
         return;
     }
     ASSERT_EQ(prepare_rc, 0);
+    const auto recording = recording_args(attempt);
     int caller;
     auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
     auto release = RAIIScopeGuard([&] {
@@ -4833,22 +4871,27 @@ TEST_F(NativeAdmissionTest, CallerScopeWindowSurvivesFailedFinalizeWithoutEnabli
         (void)simpler_finalize_run(&runner, attempt.storage);
     });
     EXPECT_FALSE(runner.ordinary_retention());
-    EXPECT_TRUE(runner.window(9600));
+    EXPECT_TRUE(runner.window(recording.dfx_recording_key));
     EXPECT_NE(state->prepared_execution->kernel_args.args.scope_stats_data_base, 0u);
     EXPECT_EQ(state->prepared_execution->kernel_args.args.scope_stats_run_terminal_bank, 0u);
     ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
+    replay_without_payload(recording);
 
-    EXPECT_TRUE(runner.window(9600));
+    EXPECT_TRUE(runner.window(recording.dfx_recording_key));
     control().stream_sync_rc = -996;
     EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), -996);
-    EXPECT_TRUE(runner.window(9600));
+    EXPECT_TRUE(runner.window(recording.dfx_recording_key));
     control().stream_sync_rc = 0;
     ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
     release.dismiss();
-    EXPECT_FALSE(runner.window(9600));
+    EXPECT_FALSE(runner.window(recording.dfx_recording_key));
     std::string error;
     EXPECT_TRUE(runner.flush(&error)) << error;
-    EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(diagnostic_path) / "scope_stats/scope_stats.jsonl"));
+    EXPECT_TRUE(
+        std::filesystem::exists(
+            std::filesystem::path(diagnostic_path) / "scope_stats/recording_0/execution_1/scope_stats.jsonl"
+        )
+    );
 }
 
 TEST_F(NativeAdmissionTest, UnsupportedCaptureDiagnosticsRefuseBeforePoolMutation) {
@@ -5048,6 +5091,7 @@ TEST_F(NativeAdmissionTest, CallerPmuWindowSurvivesFailedFinalize) {
     attempt.config.enable_pmu = 2;
     std::strncpy(attempt.config.output_prefix, diagnostic_path.c_str(), sizeof(attempt.config.output_prefix) - 1);
     ASSERT_EQ(attempt.prepare(), 0);
+    const auto recording = recording_args(attempt);
     auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
     int caller;
     auto release = RAIIScopeGuard([&] {
@@ -5060,6 +5104,7 @@ TEST_F(NativeAdmissionTest, CallerPmuWindowSurvivesFailedFinalize) {
     EXPECT_NE(state->prepared_execution->kernel_args.args.pmu_data_base, 0u);
     EXPECT_EQ(state->prepared_execution->kernel_args.args.pmu_run_terminal_bank, 0u);
     ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
+    replay_without_payload(recording);
 
     EXPECT_EQ(control().pmu_stop_calls, 0u);
     control().stream_sync_rc = -996;
@@ -5071,7 +5116,7 @@ TEST_F(NativeAdmissionTest, CallerPmuWindowSurvivesFailedFinalize) {
     EXPECT_EQ(control().pmu_stop_calls, 1u);
     std::string error;
     EXPECT_TRUE(runner.flush(&error)) << error;
-    EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(diagnostic_path) / "pmu.collection.json"));
+    EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(diagnostic_path) / "execution_1/pmu.collection.json"));
 }
 
 namespace {
@@ -5093,7 +5138,7 @@ public:
         if (prepared.caller_owns_submission) return Runner::launch_execution_impl(prepared, std::move(permit));
         return FencedCompletionRunner::launch_execution_impl(prepared, std::move(permit));
     }
-    bool window(uint64_t epoch) const { return dump_collector_.recorded_window_open(epoch); }
+    bool window(uint64_t key) const { return dump_collector_.recorded_window_open(key); }
     bool ordinary_retention() const { return dump_collector_.retains_runs(); }
     bool flush(std::string *error) { return dump_collector_.flush_retained_runs(5000, error); }
     int prepare_collector_storage(const Runtime &, PreparedExecution &prepared) override {
@@ -5128,6 +5173,7 @@ TEST_F(NativeAdmissionTest, CallerArgsDumpWindowLivesUntilOriginalRunFinalizatio
     attempt.config.enable_dump_args = static_cast<int>(DumpArgsLevel::FULL);
     std::strncpy(attempt.config.output_prefix, diagnostic_path.c_str(), sizeof(attempt.config.output_prefix) - 1);
     ASSERT_EQ(attempt.prepare(), 0);
+    const auto recording = recording_args(attempt);
     auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
     int caller;
     auto cleanup = RAIIScopeGuard([&] {
@@ -5136,14 +5182,15 @@ TEST_F(NativeAdmissionTest, CallerArgsDumpWindowLivesUntilOriginalRunFinalizatio
     });
     EXPECT_EQ(runner.arm_calls, 1);
     EXPECT_FALSE(runner.ordinary_retention());
-    EXPECT_TRUE(runner.window(9800));
+    EXPECT_TRUE(runner.window(recording.dfx_recording_key));
     EXPECT_NE(state->prepared_execution->kernel_args.args.dump_data_base, 0u);
     EXPECT_EQ(state->prepared_execution->kernel_args.args.args_dump_run_terminal_bank, 0u);
     control().recording_active = true;
     ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
     control().recording_active = false;
+    replay_without_payload(recording);
     EXPECT_TRUE(state->caller_owns_submission);
-    EXPECT_TRUE(runner.window(9800));
+    EXPECT_TRUE(runner.window(recording.dfx_recording_key));
     EXPECT_EQ(runner.arm_calls, 1);
 
     control().stream_sync_rc = -996;
@@ -5153,7 +5200,11 @@ TEST_F(NativeAdmissionTest, CallerArgsDumpWindowLivesUntilOriginalRunFinalizatio
     cleanup.dismiss();
     std::string error;
     EXPECT_TRUE(runner.flush(&error)) << error;
-    EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(diagnostic_path) / "args_dump/args_dump.json"));
+    EXPECT_TRUE(
+        std::filesystem::exists(
+            std::filesystem::path(diagnostic_path) / "args_dump/recording_0/execution_1/args_dump.json"
+        )
+    );
 }
 
 TEST_F(NativeAdmissionTest, UnsubmittedRecordingPreservesItsArgsDumpWindowUntilExplicitClose) {
@@ -5169,6 +5220,7 @@ TEST_F(NativeAdmissionTest, UnsubmittedRecordingPreservesItsArgsDumpWindowUntilE
         attempt.config.enable_dump_args = static_cast<int>(DumpArgsLevel::FULL);
         std::strncpy(attempt.config.output_prefix, diagnostic_path.c_str(), sizeof(attempt.config.output_prefix) - 1);
         ASSERT_EQ(attempt.prepare(), 0);
+        const auto key = recording_args(attempt).dfx_recording_key;
         int caller;
         auto cleanup = RAIIScopeGuard([&] {
             control().recording_active = false;
@@ -5179,14 +5231,17 @@ TEST_F(NativeAdmissionTest, UnsubmittedRecordingPreservesItsArgsDumpWindowUntilE
         control().recording_active = true;
         EXPECT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), -989);
         control().recording_active = false;
-        EXPECT_TRUE(runner.window(9850));
+        EXPECT_TRUE(runner.window(key));
         EXPECT_EQ(runner.arm_calls, 1);
         EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), -989);
         EXPECT_TRUE(attempt.empty());
         cleanup.dismiss();
         std::string error;
         EXPECT_TRUE(runner.flush(&error)) << error;
-        EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(diagnostic_path) / "args_dump/args_dump.json"));
+        EXPECT_FALSE(runner.window(key));
+        const auto root = std::filesystem::path(diagnostic_path) / "args_dump";
+        EXPECT_FALSE(std::filesystem::exists(root / "args_dump.json"));
+        EXPECT_FALSE(std::filesystem::exists(root / "recording_0"));
     }
 }
 
@@ -5234,14 +5289,16 @@ TEST_F(NativeAdmissionTest, UnavailablePmuProtectionDoesNotRejectBusinessCapture
     std::strncpy(attempt.config.output_prefix, diagnostic_path.c_str(), sizeof(attempt.config.output_prefix) - 1);
     control().pmu_start_rc = -10;
     ASSERT_EQ(attempt.prepare(), 0);
+    const auto recording = recording_args(attempt);
     int caller;
 
     ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
+    replay_without_payload(recording);
     EXPECT_EQ(control().pmu_start_calls, 1u);
     EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
     std::string error;
     EXPECT_TRUE(runner.flush(&error)) << error;
-    std::ifstream file(std::filesystem::path(diagnostic_path) / "pmu.collection.json");
+    std::ifstream file(std::filesystem::path(diagnostic_path) / "execution_1/pmu.collection.json");
     std::string metadata{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
     EXPECT_NE(metadata.find("occupied"), std::string::npos);
 }
@@ -6632,12 +6689,18 @@ public:
         host.records.finish(2, 9800);
     }
     bool flush(std::string *error) { return chip_swimlane_collector_.flush_retained_runs(5000, error); }
-    bool window(uint64_t epoch) const { return chip_swimlane_collector_.recorded_window_open(epoch); }
+    bool window(uint64_t key) const { return chip_swimlane_collector_.recorded_window_open(key); }
+    bool windows_idle() const { return chip_swimlane_collector_.retained_runs_idle(); }
     bool ordinary_retention() const { return chip_swimlane_collector_.retains_runs(); }
     void close_timeout(int milliseconds) { timeout_config_.stream_sync_timeout_ms = milliseconds; }
-    void produce_one(uint64_t epoch) {
+    void produce_one(const KernelArgs &args) {
+        ASSERT_EQ(
+            simpler::dfx::device_execution::begin(
+                args.dfx_execution_control, args.dfx_recording_key, args.dfx_enabled_features
+            ),
+            0
+        );
         void *shm = chip_swimlane_collector_.get_chip_swimlane_setup_device_ptr();
-        set_platform_run_result(0, epoch);
         ::set_chip_swimlane_enabled(true);
         set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
         set_platform_chip_swimlane_aicore_rotation_table(0);
@@ -6650,6 +6713,7 @@ public:
         buffer->records[0].end_time = 200;
         const int cores[] = {0};
         chip_swimlane_aicpu_flush(0, cores, 1);
+        finish_dfx_execution_aicpu(0);
     }
     int arm_calls{0};
 };
@@ -6665,6 +6729,7 @@ TEST_F(NativeAdmissionTest, CallerSwimlaneWindowPublishesAtOriginalRunFinalizati
     std::strncpy(attempt.config.output_prefix, diagnostic_path.c_str(), sizeof(attempt.config.output_prefix) - 1);
     runner.seed_host_records = true;
     ASSERT_EQ(attempt.prepare(), 0);
+    const auto recording = recording_args(attempt);
     int caller;
     auto release = RAIIScopeGuard([&] {
         (void)simpler_finalize_run(&runner, attempt.storage);
@@ -6673,19 +6738,21 @@ TEST_F(NativeAdmissionTest, CallerSwimlaneWindowPublishesAtOriginalRunFinalizati
     EXPECT_FALSE(runner.ordinary_retention());
     auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
     EXPECT_EQ(state->prepared_execution->kernel_args.args.chip_swimlane_run_terminal_bank, 0u);
-    EXPECT_TRUE(runner.window(9800));
+    EXPECT_TRUE(runner.window(recording.dfx_recording_key));
     ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
 
-    EXPECT_TRUE(runner.window(9800));
+    EXPECT_TRUE(runner.window(recording.dfx_recording_key));
     control().stream_sync_rc = -996;
     EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), -996);
-    EXPECT_TRUE(runner.window(9800));
+    EXPECT_TRUE(runner.window(recording.dfx_recording_key));
     control().stream_sync_rc = 0;
     ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
     release.dismiss();
     std::string error;
     EXPECT_TRUE(runner.flush(&error)) << error;
-    const auto path = std::filesystem::path(diagnostic_path) / "swimlane-0/records_e9800.json";
+    const auto directory = std::filesystem::path(diagnostic_path) / "swimlane-0";
+    EXPECT_FALSE(std::filesystem::exists(directory / "records_e1.json"));
+    const auto path = directory / "host_preparation.json";
     std::ifstream artifact(path);
     ASSERT_TRUE(artifact.is_open());
     const std::string text{std::istreambuf_iterator<char>(artifact), std::istreambuf_iterator<char>()};
@@ -6710,6 +6777,7 @@ TEST_F(NativeAdmissionTest, SwimlaneReleaseRetriesPendingCutAfterEventRetirement
     attempt.config.enable_chip_swimlane = 1;
     std::strcpy(attempt.config.output_prefix, diagnostic_path.c_str());
     ASSERT_EQ(attempt.prepare(), 0);
+    const auto recording = recording_args(attempt);
     int caller;
     ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
 
@@ -6720,12 +6788,12 @@ TEST_F(NativeAdmissionTest, SwimlaneReleaseRetriesPendingCutAfterEventRetirement
         gate.release();
         runner.close_timeout(5000);
     });
-    runner.produce_one(9808);
+    runner.produce_one(recording);
     ASSERT_TRUE(gate.wait_entered()) << "the real producer record must reach collector allocation";
     runner.close_timeout(0);
     const int first_close = simpler_finalize_run(&runner, attempt.storage);
     ASSERT_EQ(first_close, PTO_RUNTIME_ERR_INTERNAL);
-    EXPECT_TRUE(runner.window(9808));
+    EXPECT_TRUE(runner.window(recording.dfx_recording_key));
     swimlane_record_gate.store(nullptr);
     gate.release();
     runner.close_timeout(5000);
@@ -6733,7 +6801,7 @@ TEST_F(NativeAdmissionTest, SwimlaneReleaseRetriesPendingCutAfterEventRetirement
     cleanup.dismiss();
     std::string error;
     ASSERT_TRUE(runner.flush(&error)) << error;
-    EXPECT_FALSE(runner.window(9808));
+    EXPECT_FALSE(runner.window(recording.dfx_recording_key));
 }
 
 #endif
@@ -6748,7 +6816,7 @@ TEST_F(NativeAdmissionTest, SwimlanePermanentPathRefusalDoesNotAdvertiseCapacity
     attempt.config.enable_chip_swimlane = 1;
     std::strcpy(attempt.config.output_prefix, diagnostic_path.c_str());
     EXPECT_EQ(attempt.prepare(), PTO_RUNTIME_ERR_INTERNAL);
-    EXPECT_FALSE(runner.window(9809));
+    EXPECT_TRUE(runner.windows_idle());
 }
 
 TEST_F(NativeAdmissionTest, UnsupportedSwimlaneCaptureRefusesBeforePoolMutation) {
@@ -6788,7 +6856,7 @@ public:
 };
 }  // namespace
 
-TEST_F(NativeAdmissionTest, MixedCaptureDiagnosticsRefuseBeforeAnySharedPoolMutation) {
+TEST_F(NativeAdmissionTest, CaptureDiagnosticsReachStorageOnlyForSupportedCombinations) {
     const bool args_dump_supported = args_dump_capture_supported_impl() != 0;
     unsigned checked = 0;
     for (unsigned selection = 1; selection < 32; ++selection) {
@@ -6807,8 +6875,12 @@ TEST_F(NativeAdmissionTest, MixedCaptureDiagnosticsRefuseBeforeAnySharedPoolMuta
         attempt.config.enable_core_swimlane = (selection & 16) != 0;
         std::strcpy(attempt.config.output_prefix, "unused-mixed-diagnostic-refusal");
         const auto pmu_starts = control().pmu_start_calls;
-        EXPECT_EQ(attempt.prepare(), PTO_RUNTIME_ERR_UNSUPPORTED);
-        EXPECT_EQ(runner.arm_calls, 0);
+        const bool scope_supported = std::string_view(SIMPLER_RUNTIME_NAME) == "tensormap_and_ringbuffer";
+        const bool supported =
+            !attempt.config.enable_core_swimlane && (!attempt.config.enable_scope_stats || scope_supported);
+        // The storage stub returns an internal error on every admitted configuration.
+        EXPECT_EQ(attempt.prepare(), supported ? PTO_RUNTIME_ERR_INTERNAL : PTO_RUNTIME_ERR_UNSUPPORTED);
+        EXPECT_EQ(runner.arm_calls, supported ? 1 : 0);
         EXPECT_EQ(runner.reservations(), 0u);
         EXPECT_EQ(control().pmu_start_calls, pmu_starts);
     }
@@ -6844,7 +6916,7 @@ public:
             reinterpret_cast<uint64_t>(dump_collector_.get_dump_shm_device_ptr());
         return rc;
     }
-    bool args_window(uint64_t epoch) const { return dump_collector_.recorded_window_open(epoch); }
+    bool args_window(uint64_t key) const { return dump_collector_.recorded_window_open(key); }
     bool flush_args(std::string *error) { return dump_collector_.flush_retained_runs(5000, error); }
 };
 }  // namespace
@@ -6869,29 +6941,34 @@ TEST_F(NativeAdmissionTest, SeparateCallerRunsKeepIndependentDiagnosticWindows) 
         (void)simpler_finalize_run(&runner, swimlane.storage);
         (void)simpler_finalize_run(&runner, args.storage);
     });
-    auto capture = [&](Attempt &attempt) {
-        ASSERT_EQ(attempt.prepare(), 0);
-        ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
-    };
-    capture(swimlane);
-    capture(args);
-    ASSERT_TRUE(runner.window(9950));
-    ASSERT_TRUE(runner.args_window(9951));
+    ASSERT_EQ(swimlane.prepare(), 0);
+    const auto chip_recording = recording_args(swimlane);
+    ASSERT_EQ(simpler_submit_run_on_stream(&runner, swimlane.storage, &caller), 0);
+    ASSERT_EQ(args.prepare(), 0);
+    const auto dump_recording = recording_args(args);
+    ASSERT_EQ(simpler_submit_run_on_stream(&runner, args.storage, &caller), 0);
+    ASSERT_NE(chip_recording.dfx_recording_key, dump_recording.dfx_recording_key);
+    replay_without_payload(dump_recording);
+    replay_without_payload(chip_recording);
+    ASSERT_TRUE(runner.window(chip_recording.dfx_recording_key));
+    ASSERT_TRUE(runner.args_window(dump_recording.dfx_recording_key));
     control().stream_sync_rc = -996;
     EXPECT_EQ(simpler_finalize_run(&runner, swimlane.storage), -996);
-    EXPECT_TRUE(runner.window(9950));
-    EXPECT_TRUE(runner.args_window(9951));
+    EXPECT_TRUE(runner.window(chip_recording.dfx_recording_key));
+    EXPECT_TRUE(runner.args_window(dump_recording.dfx_recording_key));
     control().stream_sync_rc = 0;
     ASSERT_EQ(simpler_finalize_run(&runner, swimlane.storage), 0);
-    EXPECT_TRUE(runner.args_window(9951));
+    EXPECT_TRUE(runner.args_window(dump_recording.dfx_recording_key));
     std::string error;
     EXPECT_TRUE(runner.flush(&error)) << error;
-    EXPECT_FALSE(runner.window(9950));
+    EXPECT_FALSE(runner.window(chip_recording.dfx_recording_key));
     ASSERT_EQ(simpler_finalize_run(&runner, args.storage), 0);
     EXPECT_TRUE(runner.flush_args(&error)) << error;
-    EXPECT_FALSE(runner.args_window(9951));
-    EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(swimlane_prefix) / "swimlane-0/records_e9950.json"));
-    EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(args_prefix) / "args_dump/args_dump.json"));
+    EXPECT_FALSE(runner.args_window(dump_recording.dfx_recording_key));
+    EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(swimlane_prefix) / "swimlane-0/records_e2.json"));
+    EXPECT_TRUE(
+        std::filesystem::exists(std::filesystem::path(args_prefix) / "args_dump/recording_0/execution_1/args_dump.json")
+    );
     cleanup.dismiss();
 }
 

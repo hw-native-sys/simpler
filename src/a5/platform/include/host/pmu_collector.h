@@ -96,6 +96,9 @@ struct PmuReadyBufferInfo {
     void *dev_buffer_ptr;
     void *host_buffer_ptr;
     uint32_t buffer_seq;
+    uint64_t recording_key{0};
+    uint64_t execution_sequence{0};
+    uint32_t record_count{0};
 };
 
 struct PmuModule {
@@ -164,6 +167,9 @@ struct PmuModule {
         site.info.dev_buffer_ptr = reinterpret_cast<void *>(entry.buffer_ptr);
         site.info.host_buffer_ptr = nullptr;  // filled by ProfilerAlgorithms
         site.info.buffer_seq = entry.buffer_seq;
+        site.info.recording_key = entry.recording_key;
+        site.info.execution_sequence = entry.execution_sequence;
+        site.info.record_count = entry.record_count;
         return site;
     }
 
@@ -267,6 +273,12 @@ public:
      * records to CSV.
      */
     void on_buffer_collected(const PmuReadyBufferInfo &info, int collector_shard);
+    void on_handoff_retired(const profiling_common::RetiredHandoff<PmuModule> &retired) {
+        if (retired.identified)
+            retained_runs_.note_execution_buffer_loss(
+                retired.info.recording_key, retired.info.execution_sequence, retired.info.record_count
+            );
+    }
 
     /**
      * After stop(), perform purely-passive accounting:
@@ -417,7 +429,10 @@ public:
     }
     bool recorded_window_open(uint64_t epoch) const { return retained_runs_.recorded_window_open(epoch); }
     bool recorded_windows_open() const { return retained_runs_.recorded_windows_open(); }
-    int close_recorded_window(uint64_t epoch) { return retained_runs_.close_recorded_window(epoch); }
+    bool settle_execution_end(uint64_t key, const DfxExecutionEndRecord &end);
+    int close_execution_window(uint64_t key, const std::vector<DfxExecutionEndRecord> &ends) {
+        return retained_runs_.close_execution_window(key, ends);
+    }
 
     /**
      * Close one run's collection window while it still holds the execution
@@ -458,6 +473,8 @@ public:
      * `simpler::dfx::pmu::RetainedRuns::hold_writer_for_test`.
      */
     void hold_retained_writer_for_test(bool held) { retained_runs_.hold_writer_for_test(held); }
+
+    void set_recorded_end_budget_for_test(size_t bytes) { retained_runs_.set_recorded_end_budget_for_test(bytes); }
 
     /**
      * Deliver one already-filled buffer through the real routing path, on the
@@ -558,6 +575,9 @@ private:
     );
     uint64_t buffer_run_epoch(const void *buf_host_ptr) const;
     uint64_t buffer_record_count(const void *buf_host_ptr) const;
+    static uint64_t buffer_execution_sequence(const void *buffer) {
+        return static_cast<const PmuBuffer *>(buffer)->execution_sequence;
+    }
     uint64_t write_buffer_rows(
         std::ofstream &out, const FrozenRunConfig &frozen, int core_id, int thread_idx, const void *buf_host_ptr,
         uint64_t buffer_epoch, bool *clamped
@@ -646,6 +666,11 @@ private:
     // Constructed with a reference to this collector, so it stays a member and
     // is never copied.
     std::atomic<uint64_t> ordinary_run_epoch_{0};
+    std::atomic<uint64_t> ordinary_execution_sequence_{0};
+    std::atomic<uint64_t> ordinary_received_buffers_{0};
+    std::atomic<bool> ordinary_execution_mismatch_{false};
+    std::optional<DfxExecutionEndRecord> ordinary_execution_end_;
+
     RetainedRunTable retained_runs_{*this};
 };
 

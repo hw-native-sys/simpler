@@ -149,8 +149,8 @@ An existing converted JSON can also be packed with
 A5 HBG calendar captures with native Graphs include a Host-side `graph_instances`
 table. `G0#1/t2` means local task 2 in the second invocation of Graph definition
 G0 (labels start at zero). A definition is scoped to the registered callable
-content. Each invocation is identified by its rank, run epoch and Graph shell. Choose the colour grouping when exporting the same
-capture to a native Perfetto file:
+content. Within one execution, the rank and Graph shell identify an invocation.
+Choose the colour grouping when exporting the same capture to a native Perfetto file:
 
 | Converter option | Worker slices | L2 handoff bars |
 | ---------------- | ------------- | --------------- |
@@ -315,7 +315,7 @@ local distortion is visible even when the two wall times are close.
 
 Raw A5 HBG captures declare `metadata.scheduler_model = "calendar"` and
 `metadata.runtime = "host_build_graph"`. L1 rows include block index and block
-count after the run epoch. L2 adds `calendar_task_events` and the AICPU
+count after the zero-valued `run_epoch` column. L2 adds `calendar_task_events` and the AICPU
 lifecycle timestamps. L3 and L4 use the same run identity for scheduler phase
 streams. For integer-cycle accounting, run:
 
@@ -415,7 +415,7 @@ cannot hold them. Each admitted run reserves its own directory under the prefix
 <output_prefix>/rank0/d0/
 ├── dispatch_identity.json          # the submission that produced the run
 └── swimlane-0/
-    └── records_e<run_epoch>.json   # that run's records, and nothing else
+    └── records_e<sequence>.json    # one device execution
 ```
 
 `swimlane-<k>` is a reservation index taken by exclusive `mkdir`, not an
@@ -502,6 +502,19 @@ layers to be aware of:**
     "num_cores": <int>,                // == len(core_types)
     "core_types": ["aic"|"aiv", ...],  // indexed by core_id
     "core_to_thread": [<int>, ...],    // optional; level >= 3 only
+    "collection": {
+      "execution_end": {
+        "sequence": <int>,             // device execution within this service
+        "recording_key": <int>,        // shared across replays of one recording
+        "start_cycle": <int>,
+        "end_cycle": <int>,
+        "status": <int>,
+        "published_buffers": <int>,
+        "dropped_records": <int>
+      },
+      "host_span_run_epoch": <int>,    // optional Program link to Host STRACE
+      "verdict": <str>
+    },
 
     // The block below is present only on a capture carrying Host orchestration
     // records. The two *_clock_domain fields name the KIND of clock each side
@@ -546,11 +559,8 @@ layers to be aware of:**
   //   scheduler_tasks.records: [core_id, reg_task_id,
   //                             dispatch_cycles, finish_cycles, run_epoch]
   //
-  // run_epoch is the trailing column on every per-task row and the first
-  // component of the join key. reg_task_id restarts at 0 each run and a
-  // graph's task ids repeat when it re-executes, so (core_id, reg_task_id)
-  // is unique only within one run. Readers join on
-  // (run_epoch, core_id, reg_task_id).
+  // Program files contain one execution. The run_epoch column is zero.
+  // A5 HBG appends block_index and block_count to aicore_tasks rows.
   "aicore_tasks": [[...], ...],
   "scheduler_tasks": {
     "producer": "<aicpu|aicore>",
@@ -585,50 +595,29 @@ layers to be aware of:**
 }
 ```
 
-All timestamps on disk are raw `get_sys_cnt` cycles (uint64). The
-join key between `aicore_tasks` and `scheduler_tasks.records` is
-`(run_epoch, core_id, reg_task_id)` — *not* `task_token`, because SPMD
-`block_num > num_cores` and MIX cluster spread can dispatch the same
-`task_token` to the same core multiple times. `run_epoch` leads the key
-because `core_id, reg_task_id` alone is unique only *within* a run:
-`reg_task_id` restarts at 0 every run, and a graph re-executed later reuses
-its task ids. AICore is the
-canonical producer of `task_token`; the Scheduler producer stamps the
-dispatch / finish timestamps and the per-core join token.
+Within a Program file, the converter joins `aicore_tasks` and
+`scheduler_tasks.records` by `(run_epoch, core_id, reg_task_id)`. The row
+`run_epoch` is zero throughout a device execution file. The execution sequence
+in `metadata.collection.execution_end` distinguishes executions on the same
+service, including repeated launches of a graph that reuse the same task IDs.
+The optional `host_span_run_epoch` links the Program capture to its native
+`chip.run` span in Host STRACE.
 
-**A host-side section belongs to the run that published it.** `aicore_tasks`
-and `scheduler_tasks` are published by the runtime through
-`HostApi::publish_chip_swimlane_extension`, which carries the publishing run's
-own epoch, and a retaining collector stores the section in that run's bucket.
-That addressing is load-bearing under a joined launch: the successor is admitted
-while the predecessor is still executing, so the predecessor publishes *after*
-the admission that would have cleared any shared slot — one resident slot then
-belongs to neither run, and the collector would hand the predecessor's rows to
-the successor's artifact (where their `run_epoch` column, correctly, matches
-nothing the successor executed) while refusing the successor's own publication
-as a double write. A section naming a run the collector does not hold open is
-refused rather than stored anywhere, and the per-run host budget is charged at
-the publication, against that run's bucket, measured from the caller's bytes so
-a payload the budget refuses is never copied. A section is accepted only while
-that run's bucket is still `Admitting` — the window between its `run_begin` and
-its `run_close` — because after the close the bucket's storage belongs to the
-writer that may publish and release it at any moment.
+Device timestamps are raw `get_sys_cnt` cycles (uint64). AICore supplies the
+`task_token`, which can repeat on one core when SPMD blocks outnumber the
+cores or MIX work spans clusters. The scheduler supplies the dispatch and
+finish times and the per-core `reg_task_id` that identifies the dispatch.
 
-The platform task and phase rows carry no schema version. They are written by platform C++ in
-this repo and read by `swimlane_converter.py` from the same checkout and the
-same build, so a declared number could never disagree with the rows it
-describes — and a producer wrong about its own rows would stamp a wrong number
-too. The reader therefore requires the shape those producers write: seven-column
-`aicore_tasks` rows, five-column `scheduler_tasks` rows, and a `run_epoch` on
-every phase record. A row of any other width is a producer this reader does not
-read, which is the real defect rather than an older file.
+**Host sections belong to their recording.** A5 HBG publishes Calendar
+sections through `HostApi::publish_chip_swimlane_extension`. The recording
+key selects the open collector entry, even if the Host has already admitted
+a successor. The collector charges the publication against that entry's
+budget before copying the payload. It refuses unknown keys and closed
+entries. Once the entry closes, the writer owns its data.
 
-**A capture taken before the run-identity writers landed (#2293, #2298) is not
-supported and there is no conversion path.** Those writers added the trailing
-`run_epoch` column to both task streams and the field to every phase record, so a
-capture from before them is rejected outright rather than read with the field
-missing. Re-capture with a current build; a saved artifact from an earlier one is
-readable only by the checkout that wrote it.
+Use the converter from the same checkout as the runtime. It requires seven
+columns in each AICore task row (nine for A5 HBG), five in each scheduler
+task row and a `run_epoch` field in each device phase record.
 
 #### Reader output (µs domain)
 
@@ -1236,13 +1225,30 @@ standalone HBG P-thread `resolve` bars. It excludes only `resolve` records whose
 timestamps are contained by a TMR `complete` or `dummy` parent, preventing the
 nested TMR work from being counted twice.
 
-#### Recorded Kernel model windows
+#### Device execution and recorded Kernel models
 
-On A3 and A5, a native Kernel model can retain Swimlane records across cold capture and
-replay. Capture prepares the model without executing its kernels. Destroying the
-model and finalizing its original run closes its collection window; flushing
-diagnostics finishes writing `swimlane-*/records_e<epoch>.json`. Program has no
-eager/capture mode selection.
+On A2/A3 and A5, including simulation, Chip Swimlane uses the common DFX
+execution service. A native submission or a Kernel model recording carries
+one recording key. At each actual execution, the device reserves a sequence
+before scheduling. The AICPU publishes one execution END after the final
+invocation callback, after the ready queues have received their last buffers.
+The END carries the recording key, device time range, status and counts of
+published buffers and dropped records. The service waits for space before
+execution starts and reports a diagnostics failure if its wait expires.
+
+The Host uses the recording key and device sequence to join payloads and ENDs.
+A Program successor can submit while the Host still holds the preceding
+recording's data for collection or publication. The fixed-output path writes
+`chip_swimlane_records.json`. Retained Program output uses
+`swimlane-*/records_e<sequence>.json`. Optional Host STRACE provenance lets the
+converter place these traces on the Host timeline.
+
+Recording a Kernel model prepares the launch without running it, and its
+recording key stays fixed across all replays. Caller-stream eager and each
+replay publish independently as `swimlane-*/records_e<sequence>.json` when the
+application finalizes and flushes diagnostics. A model destroyed before its
+first replay produces zero device execution files. Its one-time Host
+preparation, when available, is shared across the model's traces.
 
 Convert that file with the same command:
 
@@ -1253,29 +1259,25 @@ python -m simpler_setup.tools.swimlane_converter path/to/records_e1.json -o obse
 `metadata.collection.recorded_window` selects the recorded-window reader. Every
 received interval is preserved, including repeated task IDs and identical
 timestamps. Trace event arguments retain the population, original stream and
-record indices, fixed window epoch, and raw timestamps. The epoch identifies the
-recorded node; it is not a replay number. Scheduler and AICore observations are
+record indices and raw timestamps. The device execution sequence is in
+`metadata.collection.execution_end`. Scheduler and AICore observations are
 separate tracks, without inferred task joins, dependency arrows or invocation
 overhead statistics.
 
-The device trace uses relative device SysCnt time. When Host preparation records
-exist, the trace's `host_preparation_file` names a unique companion containing
-that **one-time preparation** on its separate Host monotonic clock. Replacing a
-device trace publishes its companion first; a failed replacement preserves the
-previous trace and its companion. It is not repeated Host activity for each
-replay. There are no replay-local Host anchors, so saved/sibling Host logs cannot
-align these windows; explicit Host placement, dependency/overhead analysis and
-multi-rank merging are refused. Conversion preserves the original records file;
-output paths that alias it are refused.
+The device trace uses relative device SysCnt time. Kernel execution traces
+reference the shared `host_preparation.json` through `host_preparation_source`
+when it is available. Convert that file separately to view the one-time
+preparation on its Host monotonic clock. There are no replay-local Host anchors, so
+saved/sibling Host logs cannot align these windows. Explicit Host placement,
+dependency/overhead analysis and multi-rank merging are refused. Conversion
+preserves the original records and rejects output paths that alias them.
 
 `counts_unknown: true` and null cumulative device totals/drop/fatal fields mean
 the collector cannot infer those totals across replays. Numeric Host receipts and
 known transport, budget or writer loss remain evidence of actual observations and
-quality. An empty recorded artifact is valid for a model destroyed without replay;
-it does not establish a replay count or zero cumulative loss. A5 HBG publishes
-L2 and higher task observations after each successful replay reaches core
-retirement. Ordinary runs export the Calendar task and scalar detail described
-above.
+quality. A5 HBG publishes L2 and higher Kernel task observations after each
+successful replay reaches core retirement. Its Program path exports the Calendar
+task and scalar detail described above.
 
 ### 3.4 Adding human-readable names
 

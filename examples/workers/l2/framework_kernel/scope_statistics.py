@@ -71,9 +71,12 @@ def _check_scope_artifact(path: Path, runtime: str):
     assert metadata["total"] == len(records), (metadata, records)
     assert not metadata.get("counts_unknown", False), metadata
     assert metadata.get("collection_verdict", "published") == "published", metadata
+    sequence = metadata["execution_sequence"]
+    assert type(sequence) is int and sequence > 0, metadata
+    assert metadata["execution_status"] == metadata["execution_dropped_records"] == 0, metadata
     if runtime == "host_build_graph":
         assert not records, records
-        return None
+        return sequence
     assert runtime == "tensormap_and_ringbuffer"
     assert len(records) == 6, records
     outer, inner = _scope_sites()
@@ -86,8 +89,7 @@ def _check_scope_artifact(path: Path, runtime: str):
         ("(unknown):0", "end", 0, 0),
     ]
     assert [(r["site"], r["phase"], r["depth"], r["ring"]) for r in records] == expected, records
-    epochs = {r["run_epoch"] for r in records}
-    assert len(epochs) == 1 and type(next(iter(epochs))) is int and next(iter(epochs)) > 0, epochs
+    assert {r["run_epoch"] for r in records} == {0}, records
     for key in ("task_window_max", "heap_max", "dep_pool_max"):
         assert len(metadata[key]) == 4 and all(type(n) is int and n > 0 for n in metadata[key]), metadata
     assert metadata["tensormap_max"] > 0, metadata
@@ -100,11 +102,11 @@ def _check_scope_artifact(path: Path, runtime: str):
     for begin, end in ((records[1], records[4]), (records[2], records[3])):
         assert end["task_window_end"] > begin["task_window_end"], (begin, end)
     assert records[4]["heap_end"] > records[1]["heap_end"], records
-    return next(iter(epochs))
+    return sequence
 
 
 def _check_exports(root: Path, runtime: str):
-    epochs = []
+    sequences = []
     for index, enabled in enumerate(_SELECTIONS):
         folder = root / str(index)
         artifacts = list(folder.rglob("scope_stats.jsonl"))
@@ -113,12 +115,11 @@ def _check_exports(root: Path, runtime: str):
             continue
         expected = folder / "scope_stats/scope_stats.jsonl"
         assert artifacts == [expected], (index, artifacts)
-        epoch = _check_scope_artifact(expected, runtime)
-        if epoch is not None:
-            assert epoch not in epochs, (index, epoch, epochs)
-            epochs.append(epoch)
+        sequence = _check_scope_artifact(expected, runtime)
+        assert not sequences or sequence > sequences[-1], (index, sequence, sequences)
+        sequences.append(sequence)
     assert not list((root / "poison").rglob("scope_stats.jsonl")), "post-submit prefix mutation affected export"
-    return epochs
+    return sequences
 
 
 def _submit_frame(frame, runs):
@@ -181,7 +182,7 @@ def run(runtime: str, device: int, bridge_path: Path, root: Path, *, platform="a
             observed.append(value[0, 0].item())
         for run_handle in runs:
             run_handle.wait()
-        epochs = _check_exports(root, runtime)
+        sequences = _check_exports(root, runtime)
         worker.close()
         for frame in frames:
             for buffer in frame["buffers"]:
@@ -194,7 +195,7 @@ def run(runtime: str, device: int, bridge_path: Path, root: Path, *, platform="a
             calls=len(runs),
             selections=list(_SELECTIONS),
             observed=observed,
-            run_epochs=epochs,
+            execution_sequences=sequences,
             user_scope_sites=_scope_sites(),
             metadata_only=runtime == "host_build_graph",
             caller_thread=caller_thread,

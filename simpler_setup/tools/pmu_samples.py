@@ -30,7 +30,16 @@ def _read_rows(path):
     with path.open(newline="", encoding="utf-8") as source:
         reader = csv.DictReader(source)
         columns = reader.fieldnames
-        if not columns or tuple(columns[:6]) != _PREFIX or columns[-2:] != ["event_type", "run_epoch"]:
+        if (
+            not columns
+            or tuple(columns[:6]) != _PREFIX
+            or columns[-3:]
+            != [
+                "event_type",
+                "run_epoch",
+                "execution_sequence",
+            ]
+        ):
             raise ValueError("invalid PMU CSV columns")
         if len(set(columns)) != len(columns):
             raise ValueError("duplicate PMU CSV columns")
@@ -46,6 +55,20 @@ def _read_rows(path):
         except ValueError as error:
             raise ValueError("invalid PMU numeric row") from error
     return columns, rows
+
+
+def _check_execution_end(collection):
+    end = collection.get("execution_end")
+    if not isinstance(end, dict) or not _count(end.get("sequence"), "execution sequence"):
+        raise ValueError("recorded PMU output has no execution end")
+    if _count(end.get("end_cycle"), "end_cycle") < _count(end.get("start_cycle"), "start_cycle"):
+        raise ValueError("PMU execution cycle interval is reversed")
+    if any(type(end.get(name)) is not int or end[name] != 0 for name in ("status", "feature_status")):
+        raise ValueError("PMU execution reported a device error")
+    if _count(end.get("published_buffers"), "published_buffers") != _count(
+        collection.get("received_buffers"), "received_buffers"
+    ):
+        raise ValueError("PMU execution buffer count does not match collection")
 
 
 def read_pmu_samples(path: str | Path, *, recorded: bool = False) -> dict:
@@ -65,27 +88,39 @@ def read_pmu_samples(path: str | Path, *, recorded: bool = False) -> dict:
         collection = json.load(source)
     if not isinstance(collection, dict):
         raise ValueError("invalid PMU collection descriptor")
-    if collection.get("recorded_window") is not True or collection.get("counts_unknown") is not True:
-        raise ValueError("recorded PMU output must declare unknown aggregate device counts")
-    if any(
-        collection.get(key, 0) is not None
-        for key in ("device_total_records", "device_dropped_records", "device_fatal", "transport_retired_buffers")
-    ):
-        raise ValueError("recorded PMU output must not invent device or per-window transport counts")
+    if collection.get("recorded_window") is not True or collection.get("counts_unknown") is not False:
+        raise ValueError("recorded PMU output must have settled execution counts")
+    _check_execution_end(collection)
+    if collection.get("device_fatal") is not False:
+        raise ValueError("PMU collection has no successful device terminal state")
     if collection.get("csv_file") != path.name or collection.get("columns") != columns:
         raise ValueError("PMU collection descriptor does not match the CSV")
-    epoch = _count(collection.get("run_epoch"), "run_epoch")
+    key = _count(collection.get("recording_key"), "recording_key")
     event = _count(collection.get("event_type"), "event_type")
-    if not epoch or event not in (1, 2, 4, 5, 6, 7, 8):
+    if not key or event not in (1, 2, 4, 5, 6, 7, 8):
         raise ValueError("invalid PMU window selection")
     if _count(collection.get("written_records"), "written_records") != len(rows):
         raise ValueError("PMU collection row count does not match the CSV")
-    if any(int(row["run_epoch"]) != epoch or int(row["event_type"]) != event for row in rows):
+    if _count(collection.get("device_total_records"), "device_total_records") != len(rows):
+        raise ValueError("PMU device record count does not match the CSV")
+    sequence = collection["execution_end"]["sequence"]
+    if any(
+        int(row["run_epoch"]) != key or int(row["event_type"]) != event or int(row["execution_sequence"]) != sequence
+        for row in rows
+    ):
         raise ValueError("PMU rows do not match the frozen window selection")
-    for name in ("collector_transport_retired_buffers", "collector_unknown_epoch_buffers", "clamped_buffers"):
+    for name in (
+        "device_dropped_records",
+        "transport_retired_buffers",
+        "transport_retired_records",
+        "collector_transport_retired_buffers",
+        "collector_unknown_epoch_buffers",
+        "clamped_buffers",
+    ):
         if _count(collection.get(name), name) != 0:
             raise ValueError(f"PMU collection has observed loss or unattributed traffic: {name}")
-    if collection.get("collection_verdict") != "aggregate_counts_unknown":
+    expected_verdict = "published" if rows else "published_empty"
+    if collection.get("collection_verdict") != expected_verdict:
         raise ValueError("PMU collection was not successfully published")
     if collection.get("pmu_protection") not in ("held", "occupied", "refused", "absent"):
         raise ValueError("PMU collection has no driver protection observation")

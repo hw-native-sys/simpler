@@ -290,9 +290,10 @@ The dump artifacts land under the per-task output prefix
     └── [args.bin]      # eager for partial/full; present for hybrid only with selected tensor payload
 ```
 
-Ordinary non-retained filenames are fixed (no per-file timestamp). Recorded
-windows and ordinary calls with `collect_across_runs=True` use distinct named
-payload files; always follow `bin_file` in the published manifest. With ordinary
+Ordinary non-retained filenames are fixed. Recorded executions use separate
+directories described in [§3.5](#35-native-kernel-capturereplay-collection).
+Program calls with `collect_across_runs=True` use separately named payload files.
+Follow `bin_file` in the published manifest. With ordinary
 retention disabled, once at least one record reaches the collector,
 `partial` and `full` create `args.bin`, which may be empty when no tensor
 payload was selected or recorded. `hybrid` with records but no selected tensor
@@ -412,14 +413,12 @@ with aligned columns, and a detail listing with multi-dim indices —
 diff-friendly against golden tensors and pasteable into a
 spreadsheet.
 
-For a recorded window, the viewer first reports unknown aggregate accounting
-and observed host/metadata losses. Printed indices refer to the original
-manifest, even after filtering. `--index N` selects that same entry. Recorded
-exports include `entry_NNNNNN` in each filename: equal task, stage and argument
-IDs from different executions remain separate files. Ordinary export filenames
-are unchanged. A host-discarded payload is explicitly labelled; selected
-payload ranges must fit the binary named by the manifest. An empty recorded
-window is valid and contains no samples to export.
+Pass a recorded execution directory to the viewer to see its Device sequence,
+sample count and observed loss. Printed indices refer to the original
+manifest after filtering. `--index N` selects that entry. Recorded exports
+include `entry_NNNNNN` in each filename to distinguish samples with equal task,
+stage and argument IDs. The viewer labels host-discarded payloads explicitly and
+checks selected payload ranges against the binary named by the manifest.
 
 ### 3.4 Add dump support to a new test
 
@@ -459,53 +458,45 @@ The A5 mirror at `tests/st/a5/host_build_graph/dump_args` checks the same
 intermediate payloads through the AICore-scheduled ordinary and native Graph
 paths, including Mix waves and ranked empty views (§3.1.1).
 
-### 3.5 Native A3 capture/replay collection
+### 3.5 Native Kernel capture/replay collection
 
-ArgsDump alone can accompany native Kernel capture on A3 TMR and HBG. It uses
-the [common capture and resource lifetime](../design/native-capture-common-contract.md)
-path. Prepare the caller-owned run before `CaptureBegin` and record its stream
-submission. The original run holds the dump pool and output window for replay
-through finalization after model destruction. Caller
-IO remains caller-owned and stream-ordered. Program has no eager/capture mode selection.
+Args Dump supports native Kernel capture on Ascend TMR and HBG where task-time
+argument capture is supported. The
+[common capture and resource lifetime](../design/native-capture-common-contract.md)
+describes which diagnostic combinations are available. Prepare the caller-owned
+run before `CaptureBegin` and record its stream submission. Caller IO stays
+stream-ordered. Diagnostic producers sharing a context's collector pool execute
+serially in one caller-ordered domain. Finish all producers sharing that pool
+before finalizing any model run and wait until finalization returns before
+starting another. Multiple models may retain their recording keys independently.
 
-Diagnostic producers sharing a context's collector pool execute serially in one
-caller-ordered domain. Before finalizing any model run, finish
-all producers sharing that pool and start none until finalization returns. Multiple
-model windows may remain retained; closing one does not close the others.
+The device samples inputs before dispatch and outputs after completion,
+including INOUT at both points. Each actual execution publishes a shared DFX
+end record with its sequence, status, published buffer count and dropped sample
+count. The Host verifies the buffer receipts and publishes one
+`<output_prefix>/args_dump/recording_<ordinal>/execution_<sequence>/args_dump.json`
+per execution. Its `bin_file`, when present, points to the payload beside it.
+Offsets address only bytes from that execution. Task IDs can repeat across files.
 
-The task hooks sample inputs before dispatch and outputs after completion,
-including INOUT at both points. Replaying a model repeats these hooks without
-Host orchestration or a new Host-side run. Captured task IDs and diagnostic
-`run_epoch` may repeat: the epoch routes the window and is not a replay number.
-Manifest order is export order, not a cross-lane execution timeline.
-
-The settled artifact is the existing `args_dump.json` plus its named `bin_file`.
-Do not assume the payload is named `args.bin`. A healthy recorded manifest has:
+A healthy recorded manifest includes the following fields.
 
 ```json
 {
   "recorded_window": true,
-  "counts_unknown": true,
-  "dropped_records": null,
-  "dropped_records_complete": false,
-  "collection_verdict": "aggregate_counts_unknown"
+  "execution_sequence": 23,
+  "execution_status": 0,
+  "dropped_records": 0,
+  "collection_verdict": "published"
 }
 ```
 
-Observed entry, role, stage, truncation and host-loss counts remain meaningful.
-The final replay's device counters cannot certify an aggregate replay total.
-Healthy recorded publication can therefore settle with
-`flush_diagnostics() == 0` while aggregate completeness remains unknown. Known
-collection loss or file publication failure still fails the diagnostic flush;
-it does not decide whether ordinary task computation executes. A zero-replay
-model publishes zero entries and `bin_file: null`. Truncated or discarded data
-never certifies a complete tensor.
-
-Repeated entries are raw samples, not paired replay invocations. Inspect them
-with `dump_viewer --index N` or export them all. `core_swimlane` refuses to
-reconstruct a task from a recorded aggregate before grouping task IDs, because
-that grouping could combine arguments from different executions. Ordinary
-single-run reconstruction remains available.
+An execution that produced no samples still publishes a manifest with no
+entries. Destroying a model before its first replay produces no Args Dump
+execution artifact. Truncated and discarded samples identify incomplete tensors.
+The diagnostic flush reports collection or publication failure separately from
+task computation. Run `dump_viewer` on a specific execution directory to
+inspect or export its arguments. Pass that execution's `args_dump.json` to
+`core_swimlane --dump-json` to reconstruct a selected task for the simulator.
 
 ## 4. Capabilities
 

@@ -112,16 +112,22 @@ public:
         return true;
     }
 
+    RunLocalDfxMetadata recording_metadata() {
+        RunLocalDfxMetadata metadata{};
+        metadata.dfx_recording_key = dfx_execution_.allocate_recording_key();
+        return metadata;
+    }
+
     /** Take a slot directly, the way a run ahead of this one holds one. */
-    bool admit_directly(uint64_t run_epoch, const std::string &prefix) {
+    bool admit_directly(uint64_t recording_key, const std::string &prefix) {
         scope_stats_collector_.start([](std::function<void()> fn) {
             return std::thread(std::move(fn));
         });
-        return scope_stats_collector_.run_begin(run_epoch, prefix);
+        return scope_stats_collector_.run_begin(recording_key, prefix);
     }
 
     /** Give a slot back the way a writer does: outside any suppression. */
-    void release_directly(uint64_t run_epoch) { scope_stats_collector_.abandon_run(run_epoch); }
+    void release_directly(uint64_t recording_key) { scope_stats_collector_.abandon_run(recording_key); }
 
     bool owner_holds_nothing() { return scope_stats_collector_.retained_runs_idle(); }
 
@@ -151,7 +157,9 @@ public:
         if (attach_current_thread(kSimDeviceId) != 0) return false;
         set_retain_runs(false);
         if (pmu_collector_.init(1, 1, rollback_alloc, nullptr, rollback_free, kSimDeviceId) != 0) return false;
-        return pmu_collector_.begin_run(csv.string(), PmuEventType::PIPE_UTILIZATION, 5400);
+        return pmu_collector_.begin_run(
+            csv.string(), PmuEventType::PIPE_UTILIZATION, dfx_execution_.allocate_recording_key()
+        );
     }
 
     bool pmu_readers_started() const { return pmu_collector_.collector_threads_started(); }
@@ -230,10 +238,11 @@ TEST(DiagnosticRollbackNotificationTest, AReleaseOutsideAnUndoIsAlwaysPublished)
     OutputRoot root("positive-control");
     RollbackRunner runner;
     ASSERT_TRUE(runner.stand_up_scope_stats());
-    ASSERT_TRUE(runner.admit_directly(5100, (root.base / "ahead").string()));
+    const auto key = runner.recording_metadata().dfx_recording_key;
+    ASSERT_TRUE(runner.admit_directly(key, (root.base / "ahead").string()));
 
     const uint64_t before = runner.credit_generation();
-    runner.release_directly(5100);
+    runner.release_directly(key);
     EXPECT_GT(runner.credit_generation(), before) << "an ordinary release raised nothing a waiter could observe";
     EXPECT_TRUE(runner.owner_holds_nothing());
 
@@ -251,19 +260,20 @@ TEST(DiagnosticRollbackNotificationTest, ARestoringUndoWakesNobody) {
     ASSERT_TRUE(runner.stand_up_scope_stats());
 
     const DfxRunConfig dfx = scope_stats_only(root.base / "attempt");
-    const RunLocalDfxMetadata metadata{};
+    const auto metadata = runner.recording_metadata();
     ASSERT_EQ(runner.start_shared_collectors_for_run(dfx, 5200, metadata), 0) << "the attempt was not admitted at all";
     ASSERT_FALSE(runner.owner_holds_nothing()) << "an admitted run left the owner reading as idle";
 
     const uint64_t before = runner.credit_generation();
-    runner.undo_admission_attempt(dfx, 5200);
+    runner.undo_admission_attempt(dfx, metadata.dfx_recording_key);
 
     EXPECT_EQ(runner.credit_generation(), before) << "undoing this attempt woke the thread that made it";
     EXPECT_TRUE(runner.owner_holds_nothing()) << "the undo did not give the admitted slot back";
     // And the slot really is re-admissible, which is the property the waiter
     // would have been told about if there were anything to tell.
-    EXPECT_TRUE(runner.admit_directly(5201, (root.base / "after").string()));
-    runner.release_directly(5201);
+    const auto next_key = runner.recording_metadata().dfx_recording_key;
+    EXPECT_TRUE(runner.admit_directly(next_key, (root.base / "after").string()));
+    runner.release_directly(next_key);
 
     runner.shut_down();
 }
@@ -280,7 +290,7 @@ TEST(DiagnosticRollbackNotificationTest, AnUndoThatQuarantinedThisRunPublishesIt
     ASSERT_TRUE(runner.stand_up_args_dump());
 
     const DfxRunConfig dfx = args_dump_only(root.base / "attempt");
-    const RunLocalDfxMetadata metadata{};
+    const auto metadata = runner.recording_metadata();
     ASSERT_EQ(runner.start_shared_collectors_for_run(dfx, 5320, metadata), 0) << "the attempt was not admitted at all";
     // Joining the reader shards is what makes the withdrawal unprovable: no
     // shard is left to acknowledge that it dropped its reference, exactly as
@@ -289,7 +299,7 @@ TEST(DiagnosticRollbackNotificationTest, AnUndoThatQuarantinedThisRunPublishesIt
     runner.join_args_dump_shards();
 
     const uint64_t before = runner.credit_generation();
-    runner.undo_admission_attempt(dfx, 5320);
+    runner.undo_admission_attempt(dfx, metadata.dfx_recording_key);
 
     EXPECT_NE(runner.credit_generation(), before) << "a quarantining withdrawal woke nobody";
     EXPECT_EQ(credit_wait(runner, before), static_cast<int>(credit::CreditWait::Advanced))
@@ -313,7 +323,7 @@ TEST(DiagnosticRollbackNotificationTest, AnUndoTheWriterAlreadyOwnsThisRunPublis
     runner.hold_writer(true);
 
     const DfxRunConfig dfx = args_dump_only(root.base / "attempt");
-    const RunLocalDfxMetadata metadata{};
+    const auto metadata = runner.recording_metadata();
     ASSERT_EQ(runner.start_shared_collectors_for_run(dfx, 5300, metadata), 0) << "the attempt was not admitted at all";
     // `device_execution_complete=false` is the cheap close: it reads nothing
     // device-side, and it installs the writer's target exactly as the proved
@@ -322,7 +332,7 @@ TEST(DiagnosticRollbackNotificationTest, AnUndoTheWriterAlreadyOwnsThisRunPublis
     // withdrawal's own decision, not the boundary's.
     ASSERT_EQ(
         runner.close_args_dump_run_boundary(
-            dfx, 5300, /*device_execution_complete=*/false, /*device_producers_stopped=*/false
+            dfx, metadata.dfx_recording_key, /*device_execution_complete=*/false, /*device_producers_stopped=*/false
         ),
         0
     );
@@ -330,7 +340,7 @@ TEST(DiagnosticRollbackNotificationTest, AnUndoTheWriterAlreadyOwnsThisRunPublis
     // After the close, which publishes its own progress: what is measured here
     // is the undo alone.
     const uint64_t before = runner.credit_generation();
-    runner.undo_admission_attempt(dfx, 5300);
+    runner.undo_admission_attempt(dfx, metadata.dfx_recording_key);
 
     EXPECT_NE(runner.credit_generation(), before) << "a withdrawal that restored nothing woke nobody";
     EXPECT_EQ(credit_wait(runner, before), static_cast<int>(credit::CreditWait::Advanced))
@@ -349,11 +359,11 @@ TEST(DiagnosticRollbackNotificationTest, TheSameUndoBeforeTheWriterTakesTheRunWa
     ASSERT_TRUE(runner.stand_up_args_dump());
 
     const DfxRunConfig dfx = args_dump_only(root.base / "attempt");
-    const RunLocalDfxMetadata metadata{};
+    const auto metadata = runner.recording_metadata();
     ASSERT_EQ(runner.start_shared_collectors_for_run(dfx, 5310, metadata), 0);
 
     const uint64_t before = runner.credit_generation();
-    runner.undo_admission_attempt(dfx, 5310);
+    runner.undo_admission_attempt(dfx, metadata.dfx_recording_key);
 
     EXPECT_EQ(runner.credit_generation(), before) << "undoing this attempt woke the thread that made it";
     EXPECT_EQ(credit_wait(runner, before), static_cast<int>(credit::CreditWait::TimedOut));
@@ -363,9 +373,10 @@ TEST(DiagnosticRollbackNotificationTest, TheSameUndoBeforeTheWriterTakesTheRunWa
     // owned, and this collector refuses a second run under them — which is a
     // different refusal from the one being measured here.
     const DfxRunConfig next = args_dump_only(root.base / "next-attempt");
-    ASSERT_EQ(runner.start_shared_collectors_for_run(next, 5311, metadata), 0)
+    const auto next_metadata = runner.recording_metadata();
+    ASSERT_EQ(runner.start_shared_collectors_for_run(next, 5311, next_metadata), 0)
         << "the withdrawn slot was not available to the next attempt";
-    runner.undo_admission_attempt(next, 5311);
+    runner.undo_admission_attempt(next, next_metadata.dfx_recording_key);
 
     runner.shut_down_args_dump();
 }
@@ -463,7 +474,8 @@ TEST(DiagnosticRollbackNotificationTest, OrdinaryPmuDestinationRefusalStopsBefor
     CallConfig config;
     config.enable_pmu = static_cast<int>(PmuEventType::MEMORY);
     std::snprintf(config.output_prefix, sizeof(config.output_prefix), "%s", refused.c_str());
-    const int rc = runner.start_shared_collectors_for_run(DfxRunConfig::from(config), 5401, RunLocalDfxMetadata{});
+    const int rc =
+        runner.start_shared_collectors_for_run(DfxRunConfig::from(config), 5401, runner.recording_metadata());
     EXPECT_NE(rc, 0);
     EXPECT_FALSE(runner.pmu_readers_started());
     EXPECT_TRUE(fs::is_directory(refused / "pmu.collection.json"));
@@ -481,7 +493,7 @@ TEST(DiagnosticRollbackNotificationTest, OrdinaryPmuAcceptedDestinationStartsRea
     CallConfig config;
     config.enable_pmu = static_cast<int>(PmuEventType::MEMORY);
     std::snprintf(config.output_prefix, sizeof(config.output_prefix), "%s", root.base.c_str());
-    EXPECT_EQ(runner.start_shared_collectors_for_run(DfxRunConfig::from(config), 5402, RunLocalDfxMetadata{}), 0);
+    EXPECT_EQ(runner.start_shared_collectors_for_run(DfxRunConfig::from(config), 5402, runner.recording_metadata()), 0);
     EXPECT_TRUE(runner.pmu_readers_started());
     runner.shut_down_pmu();
 }

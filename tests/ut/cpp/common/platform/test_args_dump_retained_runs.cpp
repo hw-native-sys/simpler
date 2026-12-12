@@ -39,9 +39,11 @@
 
 #include "aicpu/args_dump_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "common/args_dump.h"
 #include "common/memory_barrier.h"
 #include "host/args_dump_collector.h"
+#include "host/raii_scope_guard.h"
 #include "support/test_task_id.h"
 #include "profiler_test_allocator.h"
 
@@ -162,6 +164,7 @@ struct RetainedArgsDumpFixture {
         set_dump_args_enabled(false);
         set_platform_dump_base(0);
         set_platform_run_result(0, 0);
+        simpler::dfx::device_execution::current.recording_key = 0;
         // Ordered teardown, each step idempotent: publish what is left, join the
         // writer and the readers, then free.
         collector.finish_retained_runs();
@@ -188,6 +191,7 @@ struct RetainedArgsDumpFixture {
     /** The device side of one run: init, record `args` tensors, flush. */
     void produce(uint64_t epoch, int args, bool flush_device = true) {
         set_platform_run_result(/*region_base=*/0, epoch);
+        simpler::dfx::device_execution::current.recording_key = epoch;
         dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
         for (int i = 0; i < args; i++)
             record_tensor(0x700 + i, static_cast<uint32_t>(i));
@@ -302,8 +306,7 @@ TEST(ArgsDumpRetainedRuns, ExportsSingletonStridesForReplay) {
     fx.tensor.resize(2 * kTensorElements);
     for (size_t i = 0; i < fx.tensor.size(); ++i)
         fx.tensor[i] = static_cast<int32_t>(i);
-    set_platform_run_result(0, 201);
-    dump_args_init(1, DumpArgsLevel::FULL);
+    fx.produce(201, 0, /*flush_device=*/false);
     for (uint32_t slot = 0; slot < 2; ++slot) {
         auto info = fx.tensor_info(0x700, slot, kTensorElements);
         info.ndims = 2;
@@ -329,6 +332,7 @@ TEST(ArgsDumpRetainedRuns, SuccessorAdmissionDoesNotChangeAPredecessorsSelection
     for (auto epoch : {297u, 298u}) {
         const auto level = epoch == 297 ? DumpArgsLevel::PARTIAL : DumpArgsLevel::HYBRID;
         set_platform_run_result(0, epoch);
+        simpler::dfx::device_execution::current.recording_key = epoch;
         dump_args_init(/*num_dump_threads=*/1, level);
         EXPECT_EQ(is_dump_args_selective_mode(), level == DumpArgsLevel::PARTIAL);
         fx.record_tensor(0x700, 0);
@@ -547,6 +551,7 @@ TEST(ArgsDumpRetainedRuns, ABudgetRefusedPayloadKeepsItsMetadataAndFailsTheFlush
 
     ASSERT_TRUE(fx.begin(801, fx.root.prefix("run-a")));
     set_platform_run_result(/*region_base=*/0, 801);
+    simpler::dfx::device_execution::current.recording_key = 801;
     dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
     // One tensor whose payload is twice the whole working set, so no ordering
     // of the other charges can make room for it.
@@ -664,6 +669,7 @@ TEST(ArgsDumpRetainedRuns, FinalizeCarriesAFailureTheEarlierFlushAlreadyReported
 
     ASSERT_TRUE(collector.run_begin(1101, root.prefix("run-a").string(), DumpArgsLevel::FULL));
     set_platform_run_result(/*region_base=*/0, 1101);
+    simpler::dfx::device_execution::current.recording_key = 1101;
     dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
     dump_args_flush(kLane);
     // No fence: the run is incomplete and the flush says so.
@@ -674,6 +680,7 @@ TEST(ArgsDumpRetainedRuns, FinalizeCarriesAFailureTheEarlierFlushAlreadyReported
     set_dump_args_enabled(false);
     set_platform_dump_base(0);
     set_platform_run_result(0, 0);
+    simpler::dfx::device_execution::current.recording_key = 0;
     collector.finish_retained_runs();
     collector.stop();
     // The same failure, on the one channel a caller has after its flush: a
@@ -706,6 +713,7 @@ TEST(ArgsDumpRetainedRuns, RetentionOffKeepsTheSingleRunOutput) {
     collector.begin_run(root.prefix("run-a").string(), DumpArgsLevel::FULL, 1201);
     std::vector<int32_t> tensor(kTensorElements, 3);
     set_platform_run_result(/*region_base=*/0, 1201);
+    simpler::dfx::device_execution::current.recording_key = 1201;
     dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
     ArgsDumpInfo info{};
     info.task_id = simpler::ut::test_task_id(0x1200);
@@ -747,6 +755,7 @@ TEST(ArgsDumpRetainedRuns, RetentionOffKeepsTheSingleRunOutput) {
     set_dump_args_enabled(false);
     set_platform_dump_base(0);
     set_platform_run_result(0, 0);
+    simpler::dfx::device_execution::current.recording_key = 0;
     collector.stop();
     EXPECT_EQ(collector.finalize(nullptr, retained_free), 0);
 }
@@ -816,4 +825,81 @@ TEST(ArgsDumpRetainedRuns, FatalLossSurvivesConfirmedResetWithoutInvokingRelease
     std::string error;
     EXPECT_FALSE(collector.flush_retained_runs(100, &error));
     EXPECT_NE(error.find("abandoned=1"), std::string::npos) << error;
+}
+
+TEST(ArgsDumpRetainedRuns, DeviceEndKeepsEachReplayPayloadInItsOwnArtifact) {
+    RetainedArgsDumpFixture fx("args-end-replays");
+    constexpr uint64_t key = DFX_RECORDING_KEY_TAG | 1;
+    const auto prefix = fx.root.prefix("capture");
+    ASSERT_TRUE(fx.collector.begin_recorded_window(key, prefix.string(), DumpArgsLevel::FULL));
+    DfxExecutionEndQueue queue{};
+    auto reset_device = RAIIScopeGuard([] {
+        simpler::dfx::device_execution::current = {};
+    });
+    for (int execution : {1, 2, 3}) {
+        set_platform_run_result(0, 91200 + execution);
+        ASSERT_EQ(
+            simpler::dfx::device_execution::begin(
+                reinterpret_cast<uint64_t>(&queue), key, dfx_feature_bit(DfxExecutionFeature::ArgsDump)
+            ),
+            0
+        );
+        dump_args_init(1, DumpArgsLevel::FULL);
+        if (execution != 2) {
+            std::fill(fx.tensor.begin(), fx.tensor.end(), execution);
+            fx.record_tensor(750, 0);
+        }
+        dump_args_flush(kLane);
+        finish_dfx_execution_aicpu(0);
+    }
+    const std::vector<DfxExecutionEndRecord> ends(queue.records, queue.records + 3);
+    ASSERT_EQ(fx.collector.close_execution_window(key, ends), 0);
+    std::string error;
+    ASSERT_TRUE(fx.flush(&error)) << error;
+    EXPECT_FALSE(fs::exists(fx.root.manifest("capture")));
+    for (int execution : {1, 2, 3}) {
+        const auto dir = fx.root.run_dir("capture") / "recording_0" / ("execution_" + std::to_string(execution));
+        const auto manifest = read_file(dir / "args_dump.json");
+        EXPECT_EQ(manifest_number(manifest, "execution_sequence"), execution);
+        EXPECT_EQ(manifest_number(manifest, "total_args"), execution == 2 ? 0 : 1);
+        if (execution == 2) {
+            EXPECT_FALSE(fs::exists(dir / "args.bin"));
+        } else {
+            const std::vector<int32_t> expected(kTensorElements, execution);
+            EXPECT_EQ(
+                read_file(dir / "args.bin"), std::string(reinterpret_cast<const char *>(expected.data()), kTensorBytes)
+            );
+        }
+    }
+
+    constexpr uint64_t unused = DFX_RECORDING_KEY_TAG | 2;
+    ASSERT_TRUE(fx.collector.begin_recorded_window(unused, fx.root.prefix("unused").string(), DumpArgsLevel::FULL));
+    ASSERT_EQ(fx.collector.close_execution_window(unused, {}), 0);
+    ASSERT_TRUE(fx.flush(&error)) << error;
+    EXPECT_TRUE(fs::is_empty(fx.root.run_dir("unused")));
+}
+
+TEST(ArgsDumpRetainedRuns, CompletionMetadataOverBudgetDoesNotHoldTheRecordedWindow) {
+    constexpr size_t budget_bytes = simpler::dfx::runs::kMinWorkingSetBytes + (1u << 20);
+    RetainedArgsDumpFixture fx("args-end-budget", budget_bytes);
+    constexpr uint64_t key = DFX_RECORDING_KEY_TAG | 1;
+    ASSERT_TRUE(fx.collector.begin_recorded_window(key, fx.root.prefix("capture").string(), DumpArgsLevel::FULL));
+
+    std::vector<DfxExecutionEndRecord> ends(budget_bytes / sizeof(DfxExecutionEndRecord) + 1);
+    for (size_t i = 0; i < ends.size(); ++i) {
+        ends[i].execution_sequence = i + 1;
+        ends[i].recording_key = key;
+        ends[i].enabled_features = dfx_feature_bit(DfxExecutionFeature::ArgsDump);
+    }
+    ASSERT_EQ(fx.collector.close_execution_window(key, ends), 0);
+    std::string error;
+    EXPECT_FALSE(fx.flush(&error));
+    EXPECT_NE(error.find("execution-end metadata exceeded the host budget"), std::string::npos) << error;
+    EXPECT_FALSE(fx.collector.recorded_window_open(key));
+    EXPECT_FALSE(fs::exists(fx.root.run_dir("capture") / "recording_0"));
+
+    ASSERT_TRUE(fx.collector.begin_recorded_window(
+        DFX_RECORDING_KEY_TAG | 2, fx.root.prefix("future").string(), DumpArgsLevel::FULL
+    ));
+    EXPECT_EQ(fx.collector.close_execution_window(DFX_RECORDING_KEY_TAG | 2, {}), 0);
 }
