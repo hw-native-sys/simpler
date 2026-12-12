@@ -43,7 +43,10 @@ struct PercounterMixSignal {
 
 struct alignas(64) PercounterSsbufRegion {
     PercounterMixSignal mix;
-    uint8_t reserved[PERCOUNTER_CONTEXT_SSBUF_OFFSET - PERCOUNTER_SSBUF_REGION_OFFSET - sizeof(PercounterMixSignal)];
+    volatile uint32_t start[PLATFORM_AIV_CORES_PER_BLOCKDIM];
+    uint8_t reserved
+        [PERCOUNTER_CONTEXT_SSBUF_OFFSET - PERCOUNTER_SSBUF_REGION_OFFSET - sizeof(PercounterMixSignal) -
+         sizeof(start)];
     PercounterInvocationContextSlot contexts[PLATFORM_CORES_PER_BLOCKDIM];
 };
 static_assert(sizeof(PercounterSsbufRegion) <= PERCOUNTER_SSBUF_REGION_SIZE);

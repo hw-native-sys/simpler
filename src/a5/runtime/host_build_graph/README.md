@@ -26,6 +26,18 @@ Each block can enter after its own lane and dependencies are ready. The kernel
 handles any synchronization between blocks of the cohort.
 The kernel's output barrier precedes completion publication.
 
+On A5, a lane can bind one to eight consecutive unconditional calls in a
+local window. Each window holds at most 256 bytes of call metadata.
+The lane prefetches argument slots and Tensor descriptors, then installs the
+block context in SSBUF when it reaches each call. Hardware barriers, output
+fences and DONE credits retain their per-row order. An entry signal already
+issued by the preceding row is consumed once. Both AIC and AIV reset their
+kernel registers using the initializer compiled for their own instruction set.
+
+A control row, predicate, local join or software dependency wait ends the
+window. A window never crosses a Graph boundary. Calendars with deferred
+tasks, profiling, argument capture or task timing use the ordinary row loop.
+
 ### Graph boundaries
 
 Graph invocations execute serially. The Host places external producers before
@@ -34,6 +46,10 @@ physical lane issues and receives each `SyncAll` in order, including lanes with
 no business rows. The output fence and assigned deferred waits precede the
 issue. A lane acquires visibility before the next business kernel reads its
 inputs.
+When a `SyncAll` with no assigned waits ends a call-window scan, the lane
+can signal the next boundary as soon as the window succeeds. The control
+row bypasses window binding. It still advances the boundary ordinal and
+consumes the release exactly once.
 Adjacent Graphs share the boundary between them.
 After sampling, the Host can move ordinary tasks within their legal
 dependency windows when the calendar predicts a shorter combined duration.
@@ -53,9 +69,11 @@ tasks inside a phase. Graph body tasks already stay within their invocation.
 Each phase uses the same placement, completion barrier, and input wait
 planning as a single-phase calendar. The Host folds dependency-only Graph
 rows when the phase can carry their dependencies directly. After issuing a
-`SyncAll`, a lane can prepare the successor call using its immutable binding.
-The lane waits for the handoff before acquiring the successor's inputs and
-entering its kernel.
+`SyncAll`, a lane can bind a window of successor calls when the first call
+has no other input wait. It reads only immutable bindings while the release
+is pending. It consumes the release before signaling the next barrier and
+orders input reads before the kernel call. A call with a separate wait
+retains the ordinary input checks.
 
 The Host assigns serial invocations the same packed output address range,
 sized to the maximum `Graph::required_heap` in the run. Each invocation has
@@ -101,6 +119,34 @@ The supervisor also waits for all asynchronous registrations to settle.
 
 One additional SoC SRAM SET slot carries START and EXIT for all workers in the
 run. Each lane samples its previous value before publishing its startup report.
+After reporting, an active A5 lane can use the discovery interval to prepare
+its local SSBUF context from the launch shape and Host metadata. It invalidates
+the data cache before this preparation. Until START, cached reads must stay
+off every cache line the AICPU can update.
+
+An ordinary calendar with hardware barriers can stage an entire lane that
+fits in one local window of at most eight calls. The calls must have no
+predicates, software input waits or software MIX rendezvous. The Host binds
+all four ordinary dispatch replicas to equivalent read-only argument slots
+and descriptors. Every replica uses the same kernel entry, completion
+credits and tensor buffers. A lane divides the logical cluster range into
+four reader groups and stages only a replica on its own physical die.
+A group on the other die, a partial window, Graph assembly, deferred work
+or diagnostic collection retains the normal binding and replica selection.
+
+A staged lane checks the header's worker count against its launch shape.
+The supervisor already validates that same count against all discovered
+workers before issuing START. Only after acquiring START can a lane
+prefetch the first argument vector and issue the staged calls. This path
+retains hardware synchronization, per-call completion and final exit waits.
+
+Each AIV initializes its own SSBUF mailbox with the prior lifecycle word
+before reporting. After acquiring START the AIC forwards it to both AIVs.
+They also sample the global lifecycle word every 64 polls so they can see
+EXIT even when discovery fails. The two mailboxes occupy reserved space
+before the private invocation contexts. Context offsets and the SoC SRAM
+lease count stay unchanged.
+
 After discovery and calendar initialization, the AICPU leader publishes the next
 even generation with a direct store to SET. The AICPU publishes EXIT to the
 same address with the low bit set. If discovery fails, the AICPU first records

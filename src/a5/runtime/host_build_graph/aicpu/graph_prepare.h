@@ -47,7 +47,8 @@ inline bool validate_calendar_assembly(PercounterControl *control, const Calenda
         !calendar_span<CalendarLane>(header.lanes_offset, header.worker_count, header.source_bytes))
         return false;
     if (control->graph_invocation_count == 0)
-        return header.boundary_count == 0 && header.source_bytes == header.execution_bytes;
+        return header.boundary_count == 0 && header.progress_notify == 0 &&
+               header.source_bytes == header.execution_bytes;
 
     if (header.boundary_count == 0 || header.progress_notify == 0 ||
         uint64_t{header.boundary_count} + header.worker_count > CALENDAR_COUNT_MASK ||
