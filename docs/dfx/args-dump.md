@@ -473,10 +473,22 @@ starting another. Multiple models may retain their recording keys independently.
 The device samples inputs before dispatch and outputs after completion,
 including INOUT at both points. Each actual execution publishes a shared DFX
 end record with its sequence, status, published buffer count and dropped sample
-count. The Host verifies the buffer receipts and publishes one
+count. The host receives the end record and argument buffers on independent
+queues. As each payload reaches host memory, the collector can acknowledge its
+device arena space. A background writer appends the bytes directly to that
+execution's `args.bin`.
+
+The DFX service waits for the announced buffers and their payload writes, then
+publishes
 `<output_prefix>/args_dump/recording_<ordinal>/execution_<sequence>/args_dump.json`
-per execution. Its `bin_file`, when present, points to the payload beside it.
-Offsets address only bytes from that execution. Task IDs can repeat across files.
+by atomic rename. The manifest marks the execution ready for readers. Its
+`bin_file`, when present, names the payload beside it. Offsets address only
+bytes from that execution. Task IDs can repeat across files.
+
+Publication releases the execution's host metadata and buffer receipts while
+the recording stays open. Later replays can already be collecting. Finalization
+checks for unmatched buffers and releases the recording. It does not copy
+payloads again or republish earlier executions.
 
 A healthy recorded manifest includes the following fields.
 

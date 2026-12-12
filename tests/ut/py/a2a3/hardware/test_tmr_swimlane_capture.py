@@ -106,8 +106,14 @@ def _run(device, root, replays):
     config.output_prefix = str(root / "unused").encode()
     for value in (2, 7, 19)[:replays]:
         model.replay(value)
+    # Synchronization proves the replay has run. Its artifacts must become
+    # visible without destroying the model or releasing its registration.
+    _flush(lib, ctx)
+    live = {p.name: p.stat().st_mtime_ns for p in root.glob("swimlane-*/records_e*.json")}
+    assert set(live) == {f"records_e{i}.json" for i in range(1, replays + 1)}
     model.close()
     _flush(lib, ctx)
+    assert {p.name: p.stat().st_mtime_ns for p in root.glob("swimlane-*/records_e*.json")} == live
     eager_root = root / "eager"
     config.output_prefix = str(eager_root).encode()
     config.enable_chip_swimlane = 4

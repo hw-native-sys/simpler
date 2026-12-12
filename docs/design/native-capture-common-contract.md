@@ -163,10 +163,31 @@ AICPU assigns an execution sequence when the Device actually enters an eager
 execution or replay. Each enabled Device collector publishes payload through
 its existing ready queue. The final AICPU callback publishes one shared END
 containing the recording key, execution sequence, Device cycles and each
-feature's independent result. Host copies the END before crediting its queue
-slot and checks each collector's data against it before writing the output.
-A full END queue applies bounded backpressure at Device entry. If credit
-cannot be established, the service reports an error and refuses the execution.
+feature's independent result.
+
+The Host service uses a dedicated reader for the END queue. During Kernel
+capture this thread polls with its own CANN capture mode set to relaxed. The
+caller retains its original mode. The reader copies each END into one of eight
+slots before acknowledging the Device queue entry. Each enabled feature processes its ENDs in execution
+order. Payloads and ENDs can arrive in either order. A feature publishes when
+all of its expected buffers have been delivered or retired, including the case
+of zero buffers. It releases the execution's storage after publication. Other
+features can continue collecting and publishing during a slow write.
+
+The last feature to finish an END frees its Host slot. If all eight slots are
+busy the reader leaves the next END in GM. Once the eight-entry Device queue
+also fills, Device entry waits for credit up to the existing backpressure
+timeout. Missing receipts after 30 seconds fail the transport. A write failure
+is reported by diagnostic flush and leaves subsequent executions eligible to
+publish.
+
+The caller can synchronize its stream and call `simpler_flush_diagnostics_ctx`
+while the model is still live. Flush waits for publication through the observed
+Device queue tail within the supplied timeout. It does not synchronize the
+stream. After last use, `simpler_finalize_run` fences outstanding work, waits
+for this recording's publications and releases its collectors. A timeout
+leaves the registration available for retry. Program continues to settle its
+single END at its execution fence.
 
 A recorded model carries a stable recording key and its Device service
 addresses. Replay assigns a fresh execution sequence on Device without running

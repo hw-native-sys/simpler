@@ -4635,6 +4635,15 @@ KernelArgs recording_args(const Attempt &attempt) {
     return args;
 }
 
+bool await_archive(const std::filesystem::path &path) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!std::filesystem::exists(path)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return true;
+}
+
 void replay_without_payload(const KernelArgs &args) {
     ASSERT_EQ(
         simpler::dfx::device_execution::begin(
@@ -4643,6 +4652,195 @@ void replay_without_payload(const KernelArgs &args) {
         0
     );
     finish_dfx_execution_aicpu(0);
+}
+
+TEST(ExecutionCoordinatorTest, SlowPublisherBackpressuresBothQueuesAndCloseCanRetry) {
+    using simpler::dfx::PublishResult;
+    constexpr auto slow = DfxExecutionFeature::ChipSwimlane;
+    constexpr auto fast = DfxExecutionFeature::ArgsDump;
+    constexpr auto capacity = DFX_EXECUTION_END_CAPACITY;
+    constexpr uint32_t mask = dfx_feature_bit(slow) | dfx_feature_bit(fast);
+    std::atomic<bool> blocked{true};
+    std::atomic<size_t> slow_count{0};
+    std::atomic<size_t> fast_count{0};
+    std::atomic<bool> reordered{false};
+    simpler::dfx::ExecutionCoordinator service;
+    ASSERT_TRUE(service.start(nullptr, {}, {}, [](auto work) {
+        return std::thread(std::move(work));
+    }));
+    KernelArgs args{};
+    args.dfx_enabled_features = mask;
+    args.dfx_recording_key = service.allocate_recording_key();
+    args.dfx_execution_control = reinterpret_cast<uint64_t>(service.device_pointer());
+    ASSERT_TRUE(service.open_live(args.dfx_recording_key, mask, [&](auto feature, const auto &end) {
+        if (feature == slow && blocked.load()) return PublishResult::Pending;
+        auto &count = feature == slow ? slow_count : fast_count;
+        if (++count != end.execution_sequence) reordered.store(true);
+        return PublishResult::Published;
+    }));
+    for (size_t i = 0; i < capacity * 2; ++i)
+        replay_without_payload(args);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (fast_count.load() < capacity && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(fast_count.load(), capacity);
+    EXPECT_EQ(slow_count.load(), 0u);
+    EXPECT_FALSE(service.flush(0));
+    bool complete = false;
+    EXPECT_FALSE(service.seal_live(args.dfx_recording_key, 0, complete));
+    const auto &queue = *static_cast<DfxExecutionEndQueue *>(service.device_pointer());
+    EXPECT_EQ(queue.tail - queue.head, capacity);
+    blocked.store(false);
+    ASSERT_TRUE(service.flush(5000));
+    EXPECT_EQ(slow_count.load(), capacity * 2);
+    for (size_t i = 0; i < capacity * 4; ++i)
+        replay_without_payload(args);
+    ASSERT_TRUE(service.seal_live(args.dfx_recording_key, 5000, complete));
+    EXPECT_TRUE(complete);
+    EXPECT_EQ(slow_count.load(), capacity * 6);
+    EXPECT_EQ(fast_count.load(), capacity * 6);
+    EXPECT_FALSE(reordered.load());
+    EXPECT_EQ(service.error(), nullptr);
+}
+
+TEST(ExecutionCoordinatorTest, StalledDeviceReadDoesNotBlockFlushOrCloseBeyondDeadline) {
+    DfxExecutionEndQueue device{};
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool reading = false;
+    bool release = false;
+    simpler::dfx::ExecutionCoordinator service;
+    ASSERT_TRUE(service.start(
+        &device,
+        [](void *dst, const void *src, size_t size) {
+            std::memcpy(dst, src, size);
+            return 0;
+        },
+        [&](void *dst, const void *src, size_t size) {
+            std::unique_lock<std::mutex> lock(mutex);
+            reading = true;
+            cv.notify_all();
+            cv.wait_for(lock, std::chrono::seconds(5), [&] {
+                return release;
+            });
+            std::memcpy(dst, src, size);
+            return 0;
+        },
+        [](auto work) {
+            return std::thread(std::move(work));
+        }
+    ));
+    const auto key = service.allocate_recording_key();
+    ASSERT_TRUE(service.open_live(key, dfx_feature_bit(DfxExecutionFeature::Pmu), [](auto, const auto &) {
+        return simpler::dfx::PublishResult::Published;
+    }));
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] {
+            return reading;
+        }));
+    }
+    bool complete = false;
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_FALSE(service.flush(1));
+    EXPECT_FALSE(service.seal_live(key, 1, complete));
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(1));
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        release = true;
+        cv.notify_all();
+    }
+    ASSERT_TRUE(service.seal_live(key, 5000, complete));
+    EXPECT_TRUE(complete);
+}
+
+TEST(ExecutionCoordinatorTest, StopInterruptsFlushWithOutstandingPublications) {
+    std::atomic<bool> entered{false};
+    simpler::dfx::ExecutionCoordinator service;
+    ASSERT_TRUE(service.start(nullptr, {}, {}, [](auto work) {
+        return std::thread(std::move(work));
+    }));
+    KernelArgs args{};
+    args.dfx_enabled_features = dfx_feature_bit(DfxExecutionFeature::ScopeStats);
+    args.dfx_recording_key = service.allocate_recording_key();
+    args.dfx_execution_control = reinterpret_cast<uint64_t>(service.device_pointer());
+    ASSERT_TRUE(service.open_live(args.dfx_recording_key, args.dfx_enabled_features, [&](auto, const auto &) {
+        entered.store(true);
+        return simpler::dfx::PublishResult::Pending;
+    }));
+    replay_without_payload(args);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!entered.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(entered.load());
+    auto result = std::async(std::launch::async, [&] {
+        return service.flush(5000);
+    });
+    EXPECT_EQ(result.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+    service.stop();
+    EXPECT_EQ(result.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    EXPECT_FALSE(result.get());
+}
+
+TEST(ExecutionCoordinatorTest, DeviceFailureStillPublishesCommittedEndsWhenDataArrivesLater) {
+    std::atomic<bool> arrived{false};
+    std::atomic<size_t> published{0};
+    simpler::dfx::ExecutionCoordinator service;
+    ASSERT_TRUE(service.start(nullptr, {}, {}, [](auto work) {
+        return std::thread(std::move(work));
+    }));
+    const auto key = service.allocate_recording_key();
+    constexpr auto mask = dfx_feature_bit(DfxExecutionFeature::ArgsDump);
+    auto &queue = *static_cast<DfxExecutionEndQueue *>(service.device_pointer());
+    queue.records[0] = DfxExecutionEndRecord{1, key, 1, 2, 0, mask, {}};
+    queue.tail = 1;
+    queue.failed = 1;
+    ASSERT_TRUE(service.open_live(key, mask, [&](auto, const auto &) {
+        if (!arrived.load()) return simpler::dfx::PublishResult::Pending;
+        ++published;
+        return simpler::dfx::PublishResult::Published;
+    }));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (service.error() == nullptr && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_NE(service.error(), nullptr);
+    EXPECT_FALSE(service.flush(5));
+    arrived.store(true);
+    bool complete = true;
+    ASSERT_TRUE(service.seal_live(key, 5000, complete));
+    EXPECT_FALSE(complete);
+    EXPECT_EQ(published.load(), 1u);
+}
+
+TEST(ExecutionCoordinatorTest, FailedPublicationReturnsCreditAndDoesNotHideLaterExecutions) {
+    using simpler::dfx::PublishResult;
+    std::vector<uint64_t> written;
+    simpler::dfx::ExecutionCoordinator service;
+    ASSERT_TRUE(service.start(nullptr, {}, {}, [](auto work) {
+        return std::thread(std::move(work));
+    }));
+    KernelArgs args{};
+    args.dfx_enabled_features = dfx_feature_bit(DfxExecutionFeature::ScopeStats);
+    args.dfx_recording_key = service.allocate_recording_key();
+    args.dfx_execution_control = reinterpret_cast<uint64_t>(service.device_pointer());
+    ASSERT_TRUE(service.open_live(args.dfx_recording_key, args.dfx_enabled_features, [&](auto, const auto &end) {
+        if (end.execution_sequence == 1) return PublishResult::Failed;
+        if (end.execution_sequence == 2) throw std::bad_alloc();
+        written.push_back(end.execution_sequence);
+        return PublishResult::Published;
+    }));
+    constexpr size_t rounds = DFX_EXECUTION_END_CAPACITY * 4;
+    for (size_t i = 0; i < rounds; ++i)
+        replay_without_payload(args);
+    ASSERT_TRUE(service.flush(5000));
+    ASSERT_EQ(written.size(), rounds - 2);
+    for (size_t i = 0; i < written.size(); ++i)
+        EXPECT_EQ(written[i], i + 3);
+    EXPECT_NE(service.error(), nullptr);
+    bool complete = false;
+    ASSERT_TRUE(service.seal_live(args.dfx_recording_key, 5000, complete));
+    EXPECT_TRUE(complete);
+    EXPECT_NE(service.error(), nullptr);
 }
 
 class ScopeCaptureRunner : public FencedCompletionRunner {
@@ -4876,6 +5074,9 @@ TEST_F(NativeAdmissionTest, CallerScopeWindowSurvivesFailedFinalizeWithoutEnabli
     EXPECT_EQ(state->prepared_execution->kernel_args.args.scope_stats_run_terminal_bank, 0u);
     ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
     replay_without_payload(recording);
+    ASSERT_TRUE(
+        await_archive(std::filesystem::path(diagnostic_path) / "scope_stats/recording_0/execution_1/scope_stats.jsonl")
+    );
 
     EXPECT_TRUE(runner.window(recording.dfx_recording_key));
     control().stream_sync_rc = -996;
@@ -5105,6 +5306,7 @@ TEST_F(NativeAdmissionTest, CallerPmuWindowSurvivesFailedFinalize) {
     EXPECT_EQ(state->prepared_execution->kernel_args.args.pmu_run_terminal_bank, 0u);
     ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
     replay_without_payload(recording);
+    ASSERT_TRUE(await_archive(std::filesystem::path(diagnostic_path) / "execution_1/pmu.collection.json"));
 
     EXPECT_EQ(control().pmu_stop_calls, 0u);
     control().stream_sync_rc = -996;
@@ -5189,6 +5391,9 @@ TEST_F(NativeAdmissionTest, CallerArgsDumpWindowLivesUntilOriginalRunFinalizatio
     ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
     control().recording_active = false;
     replay_without_payload(recording);
+    ASSERT_TRUE(
+        await_archive(std::filesystem::path(diagnostic_path) / "args_dump/recording_0/execution_1/args_dump.json")
+    );
     EXPECT_TRUE(state->caller_owns_submission);
     EXPECT_TRUE(runner.window(recording.dfx_recording_key));
     EXPECT_EQ(runner.arm_calls, 1);
@@ -5908,6 +6113,10 @@ TEST_F(NativeAdmissionTest, NativeDiagnosticPrepareBeforeBeginInitializesRotated
     ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
 
     EXPECT_EQ(runner.finalize(), 0);
+    // The dedicated DFX reader switches its own mode and restores it when
+    // joined. Preparation and teardown leave the caller's capture mode alone.
+    EXPECT_EQ(control().capture_mode_exchanges, exchanges);
+    EXPECT_EQ(control().reader_capture_mode_exchanges, 2u);
 }
 
 TEST_F(NativeAdmissionTest, FailedEagerResultAllocationCannotBecomeUsableBeforeCheckedFree) {
@@ -6950,6 +7159,8 @@ TEST_F(NativeAdmissionTest, SeparateCallerRunsKeepIndependentDiagnosticWindows) 
     ASSERT_NE(chip_recording.dfx_recording_key, dump_recording.dfx_recording_key);
     replay_without_payload(dump_recording);
     replay_without_payload(chip_recording);
+    ASSERT_TRUE(await_archive(std::filesystem::path(swimlane_prefix) / "swimlane-0/records_e2.json"));
+    ASSERT_TRUE(await_archive(std::filesystem::path(args_prefix) / "args_dump/recording_0/execution_1/args_dump.json"));
     ASSERT_TRUE(runner.window(chip_recording.dfx_recording_key));
     ASSERT_TRUE(runner.args_window(dump_recording.dfx_recording_key));
     control().stream_sync_rc = -996;

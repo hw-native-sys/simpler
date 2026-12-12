@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -33,6 +34,7 @@
 #include "common/dfx_execution.h"
 #include "common/unified_log.h"
 #include "host/chip_swimlane_runs.h"
+#include "host/dfx_execution_publish.h"
 #include "host/diagnostic_run_banks.h"
 #include "runtime_status/error_codes.h"
 
@@ -578,6 +580,10 @@ struct ExecutionReceipt {
     uint64_t retired_buffers{0};
     uint64_t retired_records{0};
     uint64_t clamped_buffers{0};
+    size_t appending{0};
+    std::once_flag directory_once;
+    bool directory_claimed{false};
+    bool io_failed{false};
 };
 
 /**
@@ -607,8 +613,10 @@ struct Epoch {
     std::vector<uint64_t> shard_rows;
     std::mutex execution_mu;
     std::map<uint64_t, ExecutionReceipt> executions;
-    std::vector<DfxExecutionEndRecord> execution_ends;
-    const char *recorded_end_error{nullptr};
+    std::optional<DfxExecutionEndRecord> program_execution_end;
+    uint64_t last_settled_sequence{0};
+    Verdict recorded_verdict{Verdict::PublishedEmpty};
+    bool directory_failed{false};
     std::atomic<bool> io_failed{false};
     // A buffer arrived with a count past its capacity, so records beyond it are
     // unreachable. Set by a collector shard, read once by the writer.
@@ -630,8 +638,10 @@ struct Epoch {
     void reset_run_state(size_t shard_count) {
         shard_rows.assign(shard_count, 0);
         executions.clear();
-        execution_ends.clear();
-        recorded_end_error = nullptr;
+        program_execution_end.reset();
+        last_settled_sequence = 0;
+        recorded_verdict = Verdict::PublishedEmpty;
+        directory_failed = false;
         io_failed.store(false, std::memory_order_relaxed);
         clamped.store(false, std::memory_order_relaxed);
         records = RecordProofs{};
@@ -874,38 +884,77 @@ public:
             epochs_[static_cast<size_t>(found)].protection_state = state;
     }
 
-    // Caller has stopped every producer sharing this pool. The drain transfers
-    // all rows into host shards; file publication remains the background writer's.
-    int close_execution_window(uint64_t key, const std::vector<DfxExecutionEndRecord> &ends) {
+    // The service serializes ENDs per recording and joins publication before close.
+    // Readers may append to other sequences throughout the merge and rename.
+    PublishResult publish_execution(const DfxExecutionEndRecord &end) {
+        int slot;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            slot = find_slot(end.recording_key);
+            if (slot < 0) return PublishResult::Failed;
+            const auto &epoch = epochs_[static_cast<size_t>(slot)];
+            if (!epoch.recorded_window || epoch.target_installed ||
+                epoch.state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Admitting) ||
+                (end.enabled_features & dfx_feature_bit(DfxExecutionFeature::Pmu)) == 0)
+                return PublishResult::Failed;
+        }
+        auto &epoch = epochs_[static_cast<size_t>(slot)];
+        const uint64_t sequence = end.execution_sequence;
+        const auto expected = dfx_feature_end(end, DfxExecutionFeature::Pmu).published_buffers;
+        typename decltype(epoch.executions)::node_type node;
+        {
+            std::lock_guard<std::mutex> lock(epoch.execution_mu);
+            if (sequence <= epoch.last_settled_sequence) {
+                epoch.recorded_verdict = Verdict::CutUnproved;
+                return PublishResult::Failed;
+            }
+            const auto found = epoch.executions.find(sequence);
+            uint64_t settled = 0;
+            if (found != epoch.executions.end()) {
+                if (found->second.appending != 0) return PublishResult::Pending;
+                settled = found->second.received_buffers + found->second.retired_buffers;
+            }
+            if (settled < expected && !epoch.io_failed.load(std::memory_order_relaxed)) {
+                // A pending END with no buffers yet also needs a receipt so the
+                // final cut can distinguish a lost payload from zero replays.
+                if (found != epoch.executions.end() || execution_receipt(epoch, sequence))
+                    return PublishResult::Pending;
+            }
+            if (found != epoch.executions.end()) node = epoch.executions.extract(found);
+            epoch.last_settled_sequence = sequence;
+            if (settled != expected) {
+                epoch.recorded_verdict = Verdict::CutUnproved;
+                return PublishResult::Failed;
+            }
+        }
+        observe_transport();
+        ExecutionReceipt empty;
+        auto &receipt = node.empty() ? empty : node.mapped();
+        Verdict verdict = Verdict::WriteFailed;
+        if (!receipt.io_failed) {
+            try {
+                verdict = publish_recorded_execution(epoch, end, receipt);
+            } catch (const std::exception &) {
+                // Preserve the temporary shards as evidence, just like a failed rename.
+            }
+        }
+        if (!receipt.directory_claimed) epoch.directory_failed = true;
+        if (verdict_succeeds(epoch.recorded_verdict) && verdict != Verdict::PublishedEmpty)
+            epoch.recorded_verdict = verdict;
+        return verdict_succeeds(verdict) ? PublishResult::Published : PublishResult::Failed;
+    }
+
+    // All producers sharing this pool have stopped. Only the final transport
+    // cut and orphan check remain, even when the recording was never replayed.
+    int close_execution_window(uint64_t key) {
         {
             std::lock_guard<std::mutex> lock(mu_);
             const int found = find_slot(key);
             if (found < 0) return 0;
-            auto &epoch = epochs_[static_cast<size_t>(found)];
+            const auto &epoch = epochs_[static_cast<size_t>(found)];
             if (!epoch.recorded_window) return PTO_RUNTIME_ERR_INVALID_STATE;
             if (epoch.target_installed) return 0;
-            uint64_t previous = 0;
-            for (const auto &end : ends) {
-                if (end.recording_key != key || end.execution_sequence <= previous ||
-                    (end.enabled_features & dfx_feature_bit(DfxExecutionFeature::Pmu)) == 0) {
-                    return PTO_RUNTIME_ERR_INVALID_STATE;
-                }
-                previous = end.execution_sequence;
-            }
-            size_t bytes = 0;
-            if (!simpler::dfx::runs::checked_bytes(ends.size(), sizeof(DfxExecutionEndRecord), &bytes) ||
-                bytes > recorded_end_budget_bytes_) {
-                epoch.recorded_end_error = "PMU execution END storage exceeded the Host budget";
-            } else {
-                try {
-                    epoch.execution_ends = ends;
-                } catch (const std::bad_alloc &) {
-                    epoch.recorded_end_error = "PMU execution END storage allocation failed";
-                }
-            }
         }
-        // The producer fence permits resource retirement even when publication cannot proceed.
-        // The writer records that distinct result for the diagnostic flush.
         owner_.quiesce();
         run_close(key, true);
         return 0;
@@ -919,7 +968,7 @@ public:
         if (epoch.recorded_window || epoch.target_installed || key != end.recording_key ||
             end.execution_sequence == 0 || (end.enabled_features & dfx_feature_bit(DfxExecutionFeature::Pmu)) == 0)
             return false;
-        epoch.execution_ends = {end};
+        epoch.program_execution_end = end;
         return true;
     }
 
@@ -1480,9 +1529,8 @@ public:
         if (credit_notifier_) credit_notifier_();
     }
 
-    void set_recorded_end_budget_for_test(size_t bytes) {
-        std::lock_guard<std::mutex> lock(mu_);
-        recorded_end_budget_bytes_ = bytes;
+    void set_recorded_receipt_limit_for_test(size_t limit) {
+        recorded_receipt_limit_.store(limit, std::memory_order_relaxed);
     }
 
     RetainedRunStats stats() const {
@@ -1503,15 +1551,33 @@ public:
     }
 
 private:
-    static std::string execution_shard_path(const Epoch<Frozen> &epoch, uint64_t sequence, size_t shard) {
-        return epoch.csv_path + ".e" + std::to_string(epoch.epoch.load(std::memory_order_relaxed)) + ".x" +
-               std::to_string(sequence) + ".shard" + std::to_string(shard) + ".tmp";
+    // Different runners can issue the same recording key and sequence. Claim
+    // this directory before the first shard opens, or at END for an empty run.
+    // Concurrent shards share one result without holding the receipt-map lock.
+    static std::string claim_execution_csv(const Epoch<Frozen> &epoch, uint64_t sequence, ExecutionReceipt &receipt) {
+        const std::filesystem::path base(epoch.csv_path);
+        const auto directory = base.parent_path() / ("execution_" + std::to_string(sequence));
+        std::call_once(receipt.directory_once, [&] {
+            std::error_code error;
+            std::filesystem::create_directories(base.parent_path(), error);
+            receipt.directory_claimed = !error && std::filesystem::create_directory(directory, error);
+            if (!receipt.directory_claimed) {
+                LOG_ERROR(
+                    "PmuCollector: cannot claim PMU execution directory %s: %s", directory.c_str(),
+                    error ? error.message().c_str() : "directory already exists"
+                );
+            }
+        });
+        return receipt.directory_claimed ? (directory / base.filename()).string() : std::string{};
     }
 
-    static ExecutionReceipt *execution_receipt(Epoch<Frozen> &epoch, uint64_t sequence) {
+    ExecutionReceipt *execution_receipt(Epoch<Frozen> &epoch, uint64_t sequence) {
+        if (sequence <= epoch.last_settled_sequence) {
+            errors_.record(epoch.epoch.load(std::memory_order_relaxed), Verdict::CutUnproved, "late PMU buffer");
+            return nullptr;
+        }
         if (auto found = epoch.executions.find(sequence); found != epoch.executions.end()) return &found->second;
-        constexpr size_t entry_bytes = sizeof(std::pair<const uint64_t, ExecutionReceipt>) + 4 * sizeof(void *);
-        if (sequence != 0 && epoch.executions.size() < simpler::dfx::runs::kDefaultBudgetBytes / entry_bytes) {
+        if (epoch.executions.size() < recorded_receipt_limit_.load(std::memory_order_relaxed)) {
             try {
                 return &epoch.executions.try_emplace(sequence).first->second;
             } catch (...) {}
@@ -1526,26 +1592,30 @@ private:
         {
             std::lock_guard<std::mutex> lock(epoch.execution_mu);
             receipt = execution_receipt(epoch, sequence);
+            if (receipt == nullptr) return;
+            ++receipt->appending;  // Pins this entry until its shard stream has closed.
         }
-        if (receipt == nullptr) return;
 
-        const auto path = execution_shard_path(epoch, sequence, shard);
-        std::ofstream file(path, std::ios::out | std::ios::app);
-        if (!file.is_open()) {
-            epoch.io_failed.store(true, std::memory_order_relaxed);
-            return;
-        }
         bool clamped = false;
-        const uint64_t rows = owner_.write_buffer_rows(
-            file, epoch.frozen, core, thread, buffer, epoch.epoch.load(std::memory_order_relaxed), &clamped
-        );
-        file.close();
-        if (file.fail()) {
-            epoch.io_failed.store(true, std::memory_order_relaxed);
-            return;
+        bool written = false;
+        uint64_t rows = 0;
+        try {
+            const auto csv = claim_execution_csv(epoch, sequence, *receipt);
+            const uint64_t key = epoch.epoch.load(std::memory_order_relaxed);
+            std::ofstream file;
+            if (!csv.empty()) file.open(shard_temp_path(csv, key, shard), std::ios::out | std::ios::app);
+            if (file.is_open()) {
+                rows = owner_.write_buffer_rows(file, epoch.frozen, core, thread, buffer, key, &clamped);
+                file.close();
+                written = !file.fail();
+            }
+        } catch (const std::exception &) {
+            // Count this buffer as received even if its write failed. END must settle.
         }
         std::lock_guard<std::mutex> lock(epoch.execution_mu);
+        --receipt->appending;
         ++receipt->received_buffers;
+        if (!written) receipt->io_failed = true;
         receipt->shard_rows[shard] += rows;
         if (clamped) ++receipt->clamped_buffers;
     }
@@ -1750,16 +1820,21 @@ private:
         // Proved released: the files are the writer's alone from here.
         const bool shards_closed = close_shards(slot);
         if (epoch.recorded_window) {
-            observe_transport();
-            Verdict verdict = Verdict::WriteFailed;
-            const char *detail = epoch.recorded_end_error;
-            if (detail == nullptr) {
-                detail = "per-execution PMU collection";
-                try {
-                    verdict = publish_recorded_executions(epoch, shards_closed);
-                } catch (const std::bad_alloc &) {
-                    detail = "PMU publication allocation failed";
-                }
+            Verdict verdict = epoch.recorded_verdict;
+            const char *detail = "per-execution PMU collection";
+            if (epoch.io_failed.load(std::memory_order_relaxed)) {
+                verdict = Verdict::WriteFailed;
+                detail = "PMU execution receipt storage failed";
+            } else if (epoch.directory_failed) {
+                verdict = Verdict::WriteFailed;
+                detail = "PMU execution directory already exists or could not be created";
+            } else if (!shards_closed) {
+                verdict = Verdict::WriteFailed;
+            } else if (epoch.cut.counters_exhausted) {
+                verdict = Verdict::CounterExhausted;
+            } else if (!epoch.cut.cut_known || epoch.cut.failed_queues != 0 || !epoch.cut.stage2_done ||
+                       !epoch.executions.empty()) {
+                verdict = Verdict::CutUnproved;
             }
             finish_epoch(slot, verdict, detail);
             return;
@@ -1777,11 +1852,12 @@ private:
 
         observe_transport();
         Verdict verdict = classify(epoch.cut, records, collected, io_failed);
-        if (!epoch.execution_ends.empty()) {
-            const auto &end = epoch.execution_ends.front();
+        if (epoch.program_execution_end) {
+            const auto &end = *epoch.program_execution_end;
             const auto &counts = dfx_feature_end(end, DfxExecutionFeature::Pmu);
             const auto found = epoch.executions.find(end.execution_sequence);
-            const ExecutionReceipt receipt = found != epoch.executions.end() ? found->second : ExecutionReceipt{};
+            const ExecutionReceipt empty;
+            const auto &receipt = found != epoch.executions.end() ? found->second : empty;
             if (epoch.executions.size() > (found != epoch.executions.end() ? 1u : 0u) ||
                 counts.published_buffers != receipt.received_buffers + receipt.retired_buffers) {
                 verdict = Verdict::CutUnproved;
@@ -1821,64 +1897,30 @@ private:
         finish_epoch(slot, verdict, detail);
     }
 
-    Verdict publish_recorded_executions(const Epoch<Frozen> &epoch, bool shards_closed) {
-        if (!shards_closed || epoch.io_failed.load(std::memory_order_relaxed)) return Verdict::WriteFailed;
-        if (epoch.cut.counters_exhausted) return Verdict::CounterExhausted;
-        if (!epoch.cut.cut_known || epoch.cut.failed_queues != 0 || !epoch.cut.stage2_done) return Verdict::CutUnproved;
-
-        for (const auto &[sequence, receipt] : epoch.executions) {
-            const auto end = std::lower_bound(
-                epoch.execution_ends.begin(), epoch.execution_ends.end(), sequence,
-                [](const DfxExecutionEndRecord &entry, uint64_t seq) {
-                    return entry.execution_sequence < seq;
-                }
-            );
-            if (end == epoch.execution_ends.end() || end->execution_sequence != sequence ||
-                dfx_feature_end(*end, DfxExecutionFeature::Pmu).published_buffers !=
-                    receipt.received_buffers + receipt.retired_buffers) {
-                return Verdict::CutUnproved;
-            }
+    Verdict publish_recorded_execution(
+        const Epoch<Frozen> &epoch, const DfxExecutionEndRecord &end, ExecutionReceipt &receipt
+    ) {
+        const auto csv = claim_execution_csv(epoch, end.execution_sequence, receipt);
+        if (csv.empty()) return Verdict::WriteFailed;
+        const auto &counts = dfx_feature_end(end, DfxExecutionFeature::Pmu);
+        std::vector<std::string> paths;
+        std::vector<uint64_t> shard_rows;
+        uint64_t rows = 0;
+        for (size_t shard = 0; shard < epoch.shard_rows.size(); ++shard) {
+            paths.push_back(shard_temp_path(csv, end.recording_key, shard));
+            shard_rows.push_back(receipt.shard_rows[shard]);
+            rows += receipt.shard_rows[shard];
         }
-        for (const auto &end : epoch.execution_ends) {
-            if (dfx_feature_end(end, DfxExecutionFeature::Pmu).published_buffers != 0 &&
-                epoch.executions.find(end.execution_sequence) == epoch.executions.end()) {
-                return Verdict::CutUnproved;
-            }
+        const bool short_output = receipt.retired_buffers != 0 || receipt.clamped_buffers != 0 ||
+                                  counts.dropped_records != 0 || end.status != 0 || counts.status != 0;
+        const Verdict verdict =
+            short_output ? Verdict::PublishedShort : (rows == 0 ? Verdict::PublishedEmpty : Verdict::Published);
+        if (!merge_shards_and_publish(csv, end.recording_key, epoch.csv_header, paths, shard_rows) ||
+            !publish_collection_metadata(epoch, csv, end, receipt, rows, verdict)) {
+            return Verdict::WriteFailed;
         }
-        Verdict overall = Verdict::PublishedEmpty;
-        const std::filesystem::path base(epoch.csv_path);
-        for (const auto &end : epoch.execution_ends) {
-            const auto found = epoch.executions.find(end.execution_sequence);
-            const ExecutionReceipt receipt = found != epoch.executions.end() ? found->second : ExecutionReceipt{};
-            const auto &counts = dfx_feature_end(end, DfxExecutionFeature::Pmu);
-            const auto directory = base.parent_path() / ("execution_" + std::to_string(end.execution_sequence));
-            std::error_code error;
-            std::filesystem::create_directories(directory, error);
-            if (error) return Verdict::WriteFailed;
-            const auto csv = (directory / base.filename()).string();
-            std::vector<std::string> paths;
-            std::vector<uint64_t> shard_rows;
-            uint64_t rows = 0;
-            for (size_t shard = 0; shard < epoch.shard_rows.size(); ++shard) {
-                paths.push_back(execution_shard_path(epoch, end.execution_sequence, shard));
-                shard_rows.push_back(receipt.shard_rows[shard]);
-                rows += receipt.shard_rows[shard];
-            }
-            const bool short_output = receipt.retired_buffers != 0 || receipt.clamped_buffers != 0 ||
-                                      counts.dropped_records != 0 || end.status != 0 || counts.status != 0;
-            const Verdict verdict =
-                short_output ? Verdict::PublishedShort : (rows == 0 ? Verdict::PublishedEmpty : Verdict::Published);
-            if (!invalidate_collection_metadata(csv) ||
-                !merge_shards_and_publish(csv, end.recording_key, epoch.csv_header, paths, shard_rows) ||
-                !publish_collection_metadata(epoch, csv, end, receipt, rows, verdict)) {
-                return Verdict::WriteFailed;
-            }
-            remove_shard_temps(paths);
-            if (verdict == Verdict::PublishedShort ||
-                (overall == Verdict::PublishedEmpty && verdict == Verdict::Published))
-                overall = verdict;
-        }
-        return overall;
+        remove_shard_temps(paths);
+        return verdict;
     }
 
     bool publish_collection_metadata(
@@ -1984,7 +2026,8 @@ private:
             epoch.csv_path.clear();
             epoch.csv_header.clear();
             epoch.shard_paths.clear();
-            std::vector<DfxExecutionEndRecord>{}.swap(epoch.execution_ends);
+            epoch.program_execution_end.reset();
+            epoch.executions.clear();
             epoch.shard_rows.assign(epoch.shard_rows.size(), 0);
             epoch.target_installed = false;
             epoch.clamped.store(false, std::memory_order_relaxed);
@@ -2084,7 +2127,8 @@ private:
     mutable std::mutex mu_;
     std::condition_variable cv_;
     uint64_t progress_{0};
-    size_t recorded_end_budget_bytes_{simpler::dfx::runs::kDefaultBudgetBytes};
+    static constexpr size_t kReceiptBytes = sizeof(std::pair<const uint64_t, ExecutionReceipt>) + 4 * sizeof(void *);
+    std::atomic<size_t> recorded_receipt_limit_{simpler::dfx::runs::kDefaultBudgetBytes / kReceiptBytes};
     // The highest run epoch whose close a flush must wait for. UINT64_MAX once
     // `finish` has stopped admission.
     std::atomic<uint64_t> close_watermark_{0};

@@ -944,9 +944,10 @@ host drain/replenish path has more buffer headroom.
 
 ## Native capture and replay
 
-Native Kernel capture on supported A3 and A5 runtime paths collects PMU at
-Device task completion. PMU shares the execution end with the other enabled
-Device diagnostics. Program execution keeps its existing CSV publication.
+Native Kernel eager calls and capture replays on supported A3 and A5 runtime
+paths collect PMU at Device task completion. PMU shares the execution end
+record with the other enabled Device diagnostics. Program execution keeps its
+existing CSV publication.
 
 Before RTS CaptureBegin, call `simpler_prepare_caller_run` with
 `CallConfig.enable_pmu > 0` and an `output_prefix`. Prepare snapshots the resolved event group, including a valid
@@ -966,16 +967,32 @@ All PMU-enabled models and eager producers sharing one context's pool must run
 in one caller-ordered domain. Multiple run windows may coexist. Before
 finalizing any run, stop **all** producers sharing that pool, including
 raw replays on other streams, and start none until finalization returns. Closing one
-window does not close another. The caller's promise plus the retained stream's
-synchronization establishes the device boundary; reader quiescence transfers its
-ready samples into Host shards. A failed stream proof keeps the same run,
-window and lease for cleanup retry. Successful resource release is independent
-of later CSV publication or diagnostic flush failure.
+window leaves the others active. Stream synchronization establishes the
+final Device boundary. The collector drains pending work and checks for
+unmatched buffers before releasing the window. A failed stream proof keeps
+the same run, window and lease for cleanup retry. Diagnostic errors still
+surface through flush after resource release.
 
 ### Per-execution samples and quality
 
-Each replay writes `execution_<sequence>/pmu.csv` with its own
-`pmu.collection.json`. The recording key stays fixed for replays of the same
+Execution numbers can restart when a new runner starts. Use a fresh
+`output_prefix` for each runner. The first PMU reader to receive a buffer
+atomically creates `execution_<sequence>/` before opening any shard files.
+For an execution without buffers, the Host DFX service creates the directory
+when it processes the end record. An existing directory, even an empty one,
+causes this execution's PMU publication and diagnostic flush to fail. Its
+contents stay intact and later sequences can still publish.
+
+PMU readers stream rows into temporary files inside the claimed directory,
+one file per reader shard. The Host DFX service waits for all
+buffers counted in that execution's end record to arrive or be accounted for
+as transport losses. The end record may arrive first. Once all shard writes
+have finished, the service merges them into `execution_<sequence>/pmu.csv`
+and publishes `pmu.collection.json` in the same directory last. It releases
+the per-execution receipt and removes successful shard files while the model
+is still open. Readers can collect the next execution during the merge.
+
+The recording key stays fixed for replays of the same
 node. The Device sequence identifies each actual execution. The CSV keeps the
 `run_epoch` column name and stores the recording key in that column. The
 `execution_sequence` column identifies the particular execution in all CSV modes. Task IDs
@@ -988,18 +1005,21 @@ loss. A successful execution can produce zero rows. Zero replay produces no
 execution directory. Retired, clamped or missing payload and file write failures
 still fail diagnostic flush.
 
-End or cancel the model, finalize the original run, and successfully call
-`simpler_flush_diagnostics_ctx` before consuming the recorded pair. The CSV
-uses the frozen event group and columns. Publication preserves temp files when
-a write fails. Use the checked reader after successful flush.
+The metadata file marks publication of that pair. A CSV alone can still be
+in the process of publication. Use the checked reader to inspect an individual
+execution while the model remains open. To verify the whole recording, end
+or cancel the model, finalize the original run, and check
+`simpler_flush_diagnostics_ctx`. Failed writes preserve temporary files for
+diagnosis.
 
 ```bash
 python -m simpler_setup.tools.pmu_samples path/to/execution_4/pmu.csv --recorded
 ```
 
 `read_pmu_samples(path, recorded=True)` validates the metadata against the CSV
-identity, columns, row count and execution end. An ordinary eager or Program
-result keeps the fixed `pmu.csv` path and can be read without `--recorded`.
+identity, columns, row count and execution end. Program and single-run
+collection outside the native Kernel recording path keep the fixed `pmu.csv`
+path and can be read without `--recorded`.
 
 Collection uses the existing bounded paired PMU pool and two finite export slots.
 The initial A3 buffer pool is two 32,832-byte buffers per core, plus header/core

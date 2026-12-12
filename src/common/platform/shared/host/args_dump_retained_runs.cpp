@@ -30,7 +30,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <thread>
@@ -102,9 +101,18 @@ void ArgsDumpCollector::RetainedEpoch::reset_run_state(size_t bucket_count, int 
     fixed_charge = 0;
     recorded_window = false;
     recorded_transport_loss.store(false, std::memory_order_relaxed);
-    partition_executions = false;
-    execution_end_error = nullptr;
+    last_published_sequence = 0;
+    recording_dir.clear();
     program_execution_end.reset();
+}
+
+std::filesystem::path ArgsDumpCollector::RetainedEpoch::execution_directory(uint64_t sequence) {
+    // Only the payload writer and the END publisher reserve paths. Neither
+    // holds a lock needed by a collector shard while touching the filesystem.
+    std::lock_guard<std::mutex> lock(recording_mutex);
+    if (recording_dir.empty()) recording_dir = simpler::dfx::reserve_recording_directory(run_dir);
+    if (recording_dir.empty()) return {};
+    return recording_dir / ("execution_" + std::to_string(sequence));
 }
 
 void ArgsDumpCollector::configure_retained_runs(bool enabled, size_t budget_bytes) {
@@ -290,7 +298,23 @@ bool ArgsDumpCollector::destination_available(const std::filesystem::path &desti
     return true;
 }
 
-bool ArgsDumpCollector::record_execution_handoff(const DumpReadyBufferInfo &info, bool retired) {
+ArgsDumpCollector::ExecutionReceipt *ArgsDumpCollector::execution_receipt(RetainedEpoch &epoch, uint64_t sequence) {
+    auto found = epoch.execution_receipts.find(sequence);
+    if (found != epoch.execution_receipts.end()) return &found->second;
+    if (!retained_budget_.charge(kReceiptBytes)) return nullptr;
+    try {
+        auto &receipt = epoch.execution_receipts.try_emplace(sequence).first->second;
+        receipt.sequence = sequence;
+        return &receipt;
+    } catch (const std::bad_alloc &) {
+        retained_budget_.credit(kReceiptBytes);
+        return nullptr;
+    }
+}
+
+bool ArgsDumpCollector::record_execution_handoff(
+    const DumpReadyBufferInfo &info, bool retired, ExecutionReceipt **execution
+) {
     if (info.recording_key == 0 || info.execution_sequence == 0) return false;
     std::lock_guard<std::mutex> lock(retained_mu_);
     const int found = retained_find_slot(info.recording_key);
@@ -304,25 +328,25 @@ bool ArgsDumpCollector::record_execution_handoff(const DumpReadyBufferInfo &info
     }
     RetainedEpoch &epoch = retained_epochs_[static_cast<size_t>(found)];
     if (epoch.state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Admitting)) return false;
-    auto receipt = epoch.execution_receipts.find(info.execution_sequence);
-    if (receipt == epoch.execution_receipts.end()) {
-        constexpr size_t charge =
-            sizeof(std::pair<const uint64_t, RetainedEpoch::ExecutionReceipt>) + 4 * sizeof(void *);
-        if (!retained_budget_.charge(charge)) return false;
-        try {
-            receipt = epoch.execution_receipts.try_emplace(info.execution_sequence).first;
-        } catch (const std::bad_alloc &) {
-            retained_budget_.credit(charge);
-            return false;
-        }
-        epoch.execution_metadata_bytes += charge;
+    if (info.execution_sequence <= epoch.last_published_sequence) {
+        retained_errors_.record_unknown_epoch(info.recording_key, info.record_count);
+        return true;
+    }
+    auto *receipt = execution_receipt(epoch, info.execution_sequence);
+    if (receipt == nullptr) {
+        epoch.recorded_transport_loss.store(true, std::memory_order_release);
+        return false;
+    }
+    if (execution != nullptr && epoch.live_executions()) {
+        *execution = receipt;
+        (*execution)->pending.fetch_add(1, std::memory_order_relaxed);
     }
     if (retired) {
-        ++receipt->second.retired_buffers;
-        receipt->second.retired_records += info.record_count;
+        ++receipt->retired_buffers;
+        receipt->retired_records += info.record_count;
     } else {
-        ++receipt->second.received_buffers;
-        receipt->second.received_records += info.record_count;
+        ++receipt->received_buffers;
+        receipt->received_records += info.record_count;
     }
     return true;
 }
@@ -335,37 +359,65 @@ void ArgsDumpCollector::on_handoff_retired(const profiling_common::RetiredHandof
             epoch.recorded_transport_loss.store(true, std::memory_order_release);
 }
 
-int ArgsDumpCollector::close_execution_window(uint64_t key, const std::vector<DfxExecutionEndRecord> &ends) {
+simpler::dfx::PublishResult ArgsDumpCollector::publish_execution(const DfxExecutionEndRecord &end) {
+    using simpler::dfx::PublishResult;
+    if (end.execution_sequence == 0 || (end.enabled_features & dfx_feature_bit(DfxExecutionFeature::ArgsDump)) == 0)
+        return PublishResult::Failed;
+
+    RetainedEpoch *epoch;
+    decltype(RetainedEpoch::execution_receipts)::node_type node;
+    const auto expected = dfx_feature_end(end, DfxExecutionFeature::ArgsDump).published_buffers;
+    uint64_t settled;
+    {
+        std::lock_guard<std::mutex> lock(retained_mu_);
+        const int slot = retained_find_slot(end.recording_key);
+        if (slot < 0) return PublishResult::Failed;
+        epoch = &retained_epochs_[static_cast<size_t>(slot)];
+        if (!epoch->live_executions() || epoch->target_installed ||
+            epoch->state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Admitting) ||
+            end.execution_sequence <= epoch->last_published_sequence)
+            return PublishResult::Failed;
+
+        // An END can arrive first. The receipt also makes an unresolved
+        // END visible to the final cut if the service times out waiting.
+        auto *receipt = execution_receipt(*epoch, end.execution_sequence);
+        if (receipt == nullptr) {
+            epoch->last_published_sequence = end.execution_sequence;
+            epoch->recorded_transport_loss.store(true, std::memory_order_release);
+            return PublishResult::Failed;
+        }
+        if (receipt->pending.load(std::memory_order_acquire) != 0) return PublishResult::Pending;
+        settled = receipt->received_buffers + receipt->retired_buffers;
+        if (settled < expected && !epoch->recorded_transport_loss.load(std::memory_order_acquire))
+            return PublishResult::Pending;
+
+        // A late handoff cannot recreate this execution after we drop the lock.
+        epoch->last_published_sequence = end.execution_sequence;
+        node = epoch->execution_receipts.extract(end.execution_sequence);
+    }
+
+    Verdict verdict = Verdict::CountsUnknown;
+    if (settled == expected) {
+        try {
+            verdict = publish_execution_manifest(*epoch, node.mapped(), end);
+        } catch (...) {
+            verdict = Verdict::WriteFailed;
+        }
+    }
+    const size_t charge = kReceiptBytes + node.mapped().charged;
+    node = {};
+    retained_budget_.credit(charge);
+    if (verdict == Verdict::Published) return PublishResult::Published;
+    retained_errors_.record(end.recording_key, verdict, "execution argument records were incomplete or unwritable");
+    return PublishResult::Failed;
+}
+
+int ArgsDumpCollector::close_execution_window(uint64_t key) {
     {
         std::lock_guard<std::mutex> lock(retained_mu_);
         const int found = retained_find_slot(key);
         if (found < 0) return 0;
-        auto &epoch = retained_epochs_[static_cast<size_t>(found)];
-        if (!epoch.recorded_window) return PTO_RUNTIME_ERR_INVALID_STATE;
-        if (epoch.target_installed) return 0;
-        if (!epoch.partition_executions) {
-            uint64_t previous = 0;
-            for (const auto &end : ends) {
-                if (end.recording_key != key || end.execution_sequence <= previous ||
-                    (end.enabled_features & dfx_feature_bit(DfxExecutionFeature::ArgsDump)) == 0)
-                    return PTO_RUNTIME_ERR_INVALID_STATE;
-                previous = end.execution_sequence;
-            }
-            size_t bytes = 0;
-            if (!simpler::dfx::runs::checked_bytes(ends.size(), sizeof(DfxExecutionEndRecord), &bytes) ||
-                !retained_budget_.charge(bytes)) {
-                epoch.execution_end_error = "execution-end metadata exceeded the host budget";
-            } else {
-                try {
-                    epoch.execution_ends = ends;
-                    epoch.execution_metadata_bytes += bytes;
-                } catch (const std::bad_alloc &) {
-                    retained_budget_.credit(bytes);
-                    epoch.execution_end_error = "execution-end metadata could not be copied";
-                }
-            }
-            epoch.partition_executions = true;
-        }
+        if (!retained_epochs_[static_cast<size_t>(found)].live_executions()) return PTO_RUNTIME_ERR_INVALID_STATE;
     }
     return close_recorded_window(key);
 }
@@ -490,28 +542,32 @@ bool ArgsDumpCollector::run_begin(
     epoch.level = dump_args_level;
     epoch.recorded_window = recorded_window;
 
-    // One exclusive token owns both this run's payload file and its temporary
-    // manifest, reserved before either is opened.
-    if (!simpler::dfx::args_dump::reserve_output_token(run_dir, run_epoch, &epoch.token)) {
-        LOG_ERROR(
-            "Args dump: run %llu refused, no exclusive output name pair was available in %s",
-            static_cast<unsigned long long>(run_epoch), run_dir.c_str()
-        );
-        retained_errors_.record(run_epoch, Verdict::NameUnavailable, "no exclusive output name pair was available");
-        return false;
+    // Recorded payload files are created per actual execution. An unused
+    // recording owns no output token and leaves no staging files behind.
+    if (!epoch.live_executions()) {
+        // One exclusive token owns both this run's payload file and its temporary
+        // manifest, reserved before either is opened.
+        if (!simpler::dfx::args_dump::reserve_output_token(run_dir, run_epoch, &epoch.token)) {
+            LOG_ERROR(
+                "Args dump: run %llu refused, no exclusive output name pair was available in %s",
+                static_cast<unsigned long long>(run_epoch), run_dir.c_str()
+            );
+            retained_errors_.record(run_epoch, Verdict::NameUnavailable, "no exclusive output name pair was available");
+            return false;
+        }
+        // Append only. The exclusive reservation is what makes that safe, and it is
+        // also what keeps an in-progress run from ever truncating a published pair.
+        epoch.payload_file.open(epoch.token.payload_path, std::ios::binary | std::ios::app);
+        if (!epoch.payload_file.is_open()) {
+            LOG_ERROR(
+                "Args dump: run %llu refused, could not open %s", static_cast<unsigned long long>(run_epoch),
+                epoch.token.payload_path.c_str()
+            );
+            epoch.payload_file.clear();
+            return false;
+        }
+        epoch.payload_opened = true;
     }
-    // Append only. The exclusive reservation is what makes that safe, and it is
-    // also what keeps an in-progress run from ever truncating a published pair.
-    epoch.payload_file.open(epoch.token.payload_path, std::ios::binary | std::ios::app);
-    if (!epoch.payload_file.is_open()) {
-        LOG_ERROR(
-            "Args dump: run %llu refused, could not open %s", static_cast<unsigned long long>(run_epoch),
-            epoch.token.payload_path.c_str()
-        );
-        epoch.payload_file.clear();
-        return false;
-    }
-    epoch.payload_opened = true;
 
     // Per-lane admission snapshots. The device's published and dropped counters
     // are never reset on this path — a predecessor's writer is still
@@ -533,7 +589,7 @@ bool ArgsDumpCollector::run_begin(
                 "Args dump: run %llu refused, lane %d counters were not readable",
                 static_cast<unsigned long long>(run_epoch), t
             );
-            epoch.payload_file.close();
+            if (epoch.payload_opened) epoch.payload_file.close();
             epoch.payload_file.clear();
             epoch.payload_opened = false;
             return false;
@@ -551,7 +607,7 @@ bool ArgsDumpCollector::run_begin(
                 "Args dump: run %llu refused, lane %d payload counter is out of headroom",
                 static_cast<unsigned long long>(run_epoch), t
             );
-            epoch.payload_file.close();
+            if (epoch.payload_opened) epoch.payload_file.close();
             epoch.payload_file.clear();
             epoch.payload_opened = false;
             return false;
@@ -571,7 +627,7 @@ bool ArgsDumpCollector::run_begin(
                 "Args dump: run %llu refused, every per-run terminal bank is in use",
                 static_cast<unsigned long long>(run_epoch)
             );
-            epoch.payload_file.close();
+            if (epoch.payload_opened) epoch.payload_file.close();
             epoch.payload_file.clear();
             epoch.payload_opened = false;
             return false;
@@ -690,13 +746,14 @@ bool ArgsDumpCollector::abandon_run(uint64_t run_epoch) {
 // Receive path
 // ---------------------------------------------------------------------------
 
-bool ArgsDumpCollector::retained_bucket_reserve_one(RetainedEpoch &epoch, size_t bucket) {
-    if (bucket >= epoch.buckets.size()) return false;
-    std::vector<DumpedArg> &records = epoch.buckets[bucket];
+bool ArgsDumpCollector::retained_bucket_reserve_one(RetainedEpoch &epoch, size_t bucket, ExecutionReceipt *execution) {
+    if (bucket >= epoch.buckets.size() || (epoch.live_executions() && execution == nullptr)) return false;
+    auto &records = execution ? execution->args : epoch.buckets[bucket];
     if (records.size() < records.capacity()) return true;
 
     const size_t old_cap = records.capacity();
-    const size_t new_cap = old_cap == 0 ? kBucketInitialRecords : old_cap * 2;
+    const size_t initial = execution ? 8 : kBucketInitialRecords;
+    const size_t new_cap = old_cap == 0 ? initial : old_cap * 2;
     size_t old_bytes = 0;
     size_t new_bytes = 0;
     if (!simpler::dfx::runs::checked_bytes(old_cap, sizeof(DumpedArg), &old_bytes)) return false;
@@ -713,27 +770,32 @@ bool ArgsDumpCollector::retained_bucket_reserve_one(RetainedEpoch &epoch, size_t
         return false;
     }
     retained_budget_.credit(old_bytes);
-    epoch.bucket_charged[bucket] = new_bytes;
+    if (execution) execution->charged = new_bytes;
+    else epoch.bucket_charged[bucket] = new_bytes;
     return true;
 }
 
 bool ArgsDumpCollector::retained_append_record(
-    RetainedEpoch &epoch, size_t bucket, DumpedArg &&arg, uint32_t lane, bool has_payload, bool transport_published
+    RetainedEpoch &epoch, size_t bucket, ExecutionReceipt *execution, DumpedArg &&arg, uint32_t lane, bool has_payload,
+    bool transport_published
 ) {
     if (bucket >= epoch.buckets.size()) return false;
+    auto &records = execution ? execution->args : epoch.buckets[bucket];
     DumpedArg record = std::move(arg);
     if (!has_payload) {
         record.bin_offset = 0;
         record.bytes.clear();
         // The slot was reserved before anything else this record needed, so
         // this append cannot allocate and cannot fail.
-        epoch.buckets[bucket].push_back(std::move(record));
+        records.push_back(std::move(record));
         return true;
     }
 
     const uint64_t payload_size = record.payload_size;
     const int slot = static_cast<int>(&epoch - retained_epochs_.data());
-    PayloadWriteRequest item{lane, slot, epoch.epoch.load(std::memory_order_acquire), std::move(record.bytes)};
+    PayloadWriteRequest item{
+        lane, slot, epoch.epoch.load(std::memory_order_acquire), std::move(record.bytes), execution
+    };
     bool queued = false;
     {
         // One commit: the node is taken first and the offset is allocated only
@@ -749,8 +811,10 @@ bool ArgsDumpCollector::retained_append_record(
             queued = false;
         }
         if (queued) {
-            record.bin_offset = epoch.next_bin_offset;
-            epoch.next_bin_offset += payload_size;
+            auto &offset = execution ? execution->next_offset : epoch.next_bin_offset;
+            record.bin_offset = offset;
+            offset += payload_size;
+            if (execution) execution->pending.fetch_add(1, std::memory_order_relaxed);
             epoch.queued_payloads.fetch_add(1, std::memory_order_relaxed);
             // Host ownership, committed with the offset: from here the arena
             // bytes this payload came from are free whatever the disk does,
@@ -782,11 +846,11 @@ bool ArgsDumpCollector::retained_append_record(
         if (transport_published && lane < discarded_payload_counts_.size()) {
             discarded_payload_counts_[lane].fetch_add(1, std::memory_order_release);
         }
-        epoch.buckets[bucket].push_back(std::move(record));
+        records.push_back(std::move(record));
         return false;
     }
     record.bytes.clear();
-    epoch.buckets[bucket].push_back(std::move(record));
+    records.push_back(std::move(record));
     write_cv_.notify_one();
     return true;
 }
@@ -1194,15 +1258,42 @@ void ArgsDumpCollector::complete_ordinary_payload() {
     write_cv_.notify_all();
 }
 
+bool ArgsDumpCollector::write_execution_payload(
+    RetainedEpoch &epoch, ExecutionReceipt &receipt, const std::vector<uint8_t> &bytes,
+    std::optional<std::ofstream> &payload, bool more_for_execution
+) {
+    if (receipt.write_failed) return false;
+    try {
+        if (!payload) {
+            const auto dir = epoch.execution_directory(receipt.sequence);
+            if (dir.empty() || (receipt.bytes_written == 0 && !std::filesystem::create_directory(dir))) return false;
+            payload.emplace(dir / "args.bin", std::ios::binary | std::ios::app);
+        }
+        payload->write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        if (!more_for_execution) payload->close();
+        if (!*payload) return false;
+        receipt.bytes_written += bytes.size();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 bool ArgsDumpCollector::retained_drain_payload_batch(int max_requests) {
     bool drained_any = false;
+    // Reuse one stream across adjacent requests. The next request pins the
+    // same receipt until its final write and close have completed.
+    std::optional<std::ofstream> payload;
     for (int taken = 0; taken < max_requests; taken++) {
         PayloadWriteRequest request;
+        bool more_for_execution = false;
         {
             std::scoped_lock<std::mutex> lock(write_mutex_);
             if (write_queue_.empty()) break;
             request = std::move(write_queue_.front());
             write_queue_.pop();
+            more_for_execution = request.execution && taken + 1 < max_requests && !write_queue_.empty() &&
+                                 write_queue_.front().execution == request.execution;
         }
         drained_any = true;
         const size_t payload_bytes = request.bytes.size();
@@ -1229,6 +1320,7 @@ bool ArgsDumpCollector::retained_drain_payload_batch(int max_requests) {
             complete_ordinary_payload();
             continue;
         }
+        ExecutionReceipt *execution = nullptr;
         if (request.epoch_slot >= 0 && static_cast<size_t>(request.epoch_slot) < retained_epochs_.size()) {
             RetainedEpoch &epoch = retained_epochs_[static_cast<size_t>(request.epoch_slot)];
             if (epoch.epoch.load(std::memory_order_acquire) != request.epoch) {
@@ -1242,6 +1334,11 @@ bool ArgsDumpCollector::retained_drain_payload_batch(int max_requests) {
                 // wrapping into an unbounded seal wait.
                 epoch.queued_payloads.store(0, std::memory_order_relaxed);
                 retained_errors_.record_unknown_epoch(request.epoch, 1);
+            } else if (request.execution != nullptr) {
+                execution = request.execution;
+                if (!write_execution_payload(epoch, *execution, request.bytes, payload, more_for_execution))
+                    execution->write_failed = true;
+                if (!more_for_execution || execution->write_failed) payload.reset();
             } else if (payload_bytes > 0) {
                 epoch.payload_file.write(
                     reinterpret_cast<const char *>(request.bytes.data()), static_cast<std::streamsize>(payload_bytes)
@@ -1259,6 +1356,7 @@ bool ArgsDumpCollector::retained_drain_payload_batch(int max_requests) {
         std::vector<uint8_t>().swap(request.bytes);
         retained_budget_.credit(payload_bytes + kRetainedQueueNodeBytes);
         bytes_written_ += payload_bytes;
+        if (execution) execution->pending.fetch_sub(1, std::memory_order_release);
     }
     return drained_any;
 }
@@ -1403,11 +1501,6 @@ void ArgsDumpCollector::retained_seal(size_t slot) {
         epoch.payload_opened = false;
     }
 
-    if (epoch.execution_end_error != nullptr) {
-        retained_finish_epoch(slot, Verdict::WriteFailed, epoch.execution_end_error);
-        return;
-    }
-
     simpler::dfx::args_dump::HostLoss loss;
     loss.discarded_args = epoch.discarded_args.load(std::memory_order_relaxed);
     loss.discarded_metadata_records = epoch.discarded_metadata_records.load(std::memory_order_relaxed);
@@ -1449,168 +1542,69 @@ void ArgsDumpCollector::retained_seal(size_t slot) {
         epoch.records.device_execution_complete ? 1 : 0, epoch.records.terminal_readable ? 1 : 0
     );
 
-    if (simpler::dfx::args_dump::verdict_publishes(verdict)) {
-        const bool published = epoch.partition_executions ? retained_publish_execution_manifests(epoch) :
-                                                            retained_publish_manifest(epoch, verdict);
-        if (!published) {
-            // The temporary manifest and the payload file stay as the evidence,
-            // and the next run under this destination is refused until they are
-            // read and removed.
-            verdict = Verdict::WriteFailed;
-        }
+    if (epoch.live_executions()) {
+        // The service has already consumed all ENDs. Any remaining receipt
+        // belongs to data with no matching END, including a late delivery.
+        if (!epoch.execution_receipts.empty() || epoch.recorded_transport_loss.load(std::memory_order_acquire))
+            verdict = Verdict::CountsUnknown;
+    } else if (simpler::dfx::args_dump::verdict_publishes(verdict) && !retained_publish_manifest(epoch, verdict)) {
+        verdict = Verdict::WriteFailed;
     }
     retained_finish_epoch(slot, verdict, detail);
 }
 
-bool ArgsDumpCollector::retained_publish_execution_manifests(RetainedEpoch &epoch) {
-    if (epoch.recorded_transport_loss.load(std::memory_order_acquire) ||
-        epoch.io_failed.load(std::memory_order_acquire))
-        return false;
-    const auto &ends = epoch.execution_ends;
-    for (const auto &[sequence, receipt] : epoch.execution_receipts) {
-        auto end = std::lower_bound(ends.begin(), ends.end(), sequence, [](const auto &row, uint64_t id) {
-            return row.execution_sequence < id;
-        });
-        if (end == ends.end() || end->execution_sequence != sequence) return false;
-    }
-    for (const auto &end : ends) {
-        const auto receipt = epoch.execution_receipts.find(end.execution_sequence);
-        const uint64_t settled = receipt == epoch.execution_receipts.end() ?
-                                     0 :
-                                     receipt->second.received_buffers + receipt->second.retired_buffers;
-        if (settled != dfx_feature_end(end, DfxExecutionFeature::ArgsDump).published_buffers) return false;
-    }
+Verdict ArgsDumpCollector::publish_execution_manifest(
+    RetainedEpoch &epoch, ExecutionReceipt &receipt, const DfxExecutionEndRecord &end
+) {
+    if (receipt.write_failed || receipt.bytes_written != receipt.next_offset) return Verdict::WriteFailed;
+    if (receipt.args.size() > receipt.received_records) return Verdict::CountsUnknown;
 
-    std::filesystem::path recording;
-    std::error_code ec;
-    if (!ends.empty()) {
-        for (uint64_t index = 0;; ++index) {
-            recording = epoch.run_dir / ("recording_" + std::to_string(index));
-            if (std::filesystem::create_directory(recording, ec)) break;
-            if (ec || index == UINT64_MAX) return false;
-        }
+    const auto &summary = dfx_feature_end(end, DfxExecutionFeature::ArgsDump);
+    const auto dir = epoch.execution_directory(end.execution_sequence);
+    if (dir.empty() || (receipt.bytes_written == 0 && !std::filesystem::create_directory(dir)))
+        return Verdict::WriteFailed;
+
+    simpler::dfx::args_dump::ManifestMeta meta;
+    meta.run_dir_name = dir.filename().string();
+    meta.dump_args_level = static_cast<uint32_t>(epoch.level);
+    meta.retained = true;
+    meta.recorded_window = true;
+    meta.execution_sequence = end.execution_sequence;
+    meta.execution_status = summary.status != 0 ? summary.status : end.status;
+    meta.dropped_records = summary.dropped_records;
+    meta.total_args = receipt.args.size();
+    meta.metadata_discarded_records = receipt.received_records - meta.total_args + receipt.retired_records;
+    if (receipt.bytes_written != 0) meta.bin_file = "args.bin";
+    for (const auto &arg : receipt.args) {
+        if (arg.stage == ArgsDumpStage::BEFORE_DISPATCH) ++meta.before_dispatch;
+        else ++meta.after_completion;
+        if (arg.role == ArgsDumpRole::INPUT) ++meta.input_args;
+        if (arg.role == ArgsDumpRole::OUTPUT) ++meta.output_args;
+        if (arg.role == ArgsDumpRole::INOUT) ++meta.inout_args;
+        if (arg.truncated) ++meta.truncated_args;
+        if (arg.host_discarded) ++meta.host_discarded_args;
     }
-    const uint64_t staging_bytes = epoch.payload_bytes_written.load(std::memory_order_relaxed);
-    std::ifstream staging(epoch.token.payload_path, std::ios::binary);
-    if (!staging) return false;
-    std::array<char, 64 * 1024> transfer{};
-    for (auto &bucket : epoch.buckets) {
-        std::sort(bucket.begin(), bucket.end(), [](const DumpedArg &left, const DumpedArg &right) {
-            if (left.execution_sequence == right.execution_sequence) return arg_order_before(left, right);
-            return left.execution_sequence < right.execution_sequence;
-        });
+    const bool complete = receipt.retired_buffers == 0 && meta.host_discarded_args == 0 &&
+                          meta.metadata_discarded_records == 0 && summary.dropped_records == 0 &&
+                          meta.execution_status == 0;
+    const Verdict verdict = complete ? Verdict::Published : Verdict::PublishedShort;
+    meta.verdict = simpler::dfx::args_dump::verdict_name(verdict);
+    std::sort(receipt.args.begin(), receipt.args.end(), arg_order_before);
+    const auto tmp = dir / "args_dump.json.tmp";
+    std::ofstream json(tmp);
+    if (!json) return Verdict::WriteFailed;
+    simpler::dfx::args_dump::write_manifest_prologue(json, meta);
+    bool first = true;
+    for (const auto &arg : receipt.args) {
+        if (!first) json << ",\n";
+        first = false;
+        simpler::dfx::args_dump::write_arg_json(json, arg);
     }
-    bool all_complete = true;
-    for (const auto &end : ends) {
-        const auto sequence = end.execution_sequence;
-        const auto &summary = dfx_feature_end(end, DfxExecutionFeature::ArgsDump);
-        const auto dir = recording / ("execution_" + std::to_string(sequence));
-        if (!std::filesystem::create_directory(dir, ec)) return false;
-        simpler::dfx::args_dump::ManifestMeta meta;
-        meta.run_dir_name = dir.filename().string();
-        meta.dump_args_level = static_cast<uint32_t>(epoch.level);
-        meta.retained = true;
-        meta.recorded_window = true;
-        meta.execution_sequence = sequence;
-        meta.execution_status = summary.status != 0 ? summary.status : end.status;
-        meta.dropped_records = summary.dropped_records;
-        const auto receipt = epoch.execution_receipts.find(sequence);
-        using BucketCursor = std::vector<DumpedArg>::iterator;
-        struct Range {
-            BucketCursor first;
-            BucketCursor last;
-        };
-        std::vector<Range> ranges;
-        ranges.reserve(epoch.buckets.size());
-        for (auto &bucket : epoch.buckets) {
-            const auto first =
-                std::lower_bound(bucket.begin(), bucket.end(), sequence, [](const DumpedArg &arg, uint64_t id) {
-                    return arg.execution_sequence < id;
-                });
-            const auto last = std::upper_bound(first, bucket.end(), sequence, [](uint64_t id, const DumpedArg &arg) {
-                return id < arg.execution_sequence;
-            });
-            ranges.push_back({first, last});
-            for (auto row = first; row != last; ++row) {
-                const auto &arg = *row;
-                ++meta.total_args;
-                if (arg.stage == ArgsDumpStage::BEFORE_DISPATCH) ++meta.before_dispatch;
-                else ++meta.after_completion;
-                if (arg.role == ArgsDumpRole::INPUT) ++meta.input_args;
-                if (arg.role == ArgsDumpRole::OUTPUT) ++meta.output_args;
-                if (arg.role == ArgsDumpRole::INOUT) ++meta.inout_args;
-                if (arg.truncated) ++meta.truncated_args;
-                if (arg.host_discarded) ++meta.host_discarded_args;
-                if (arg.payload_size != 0) meta.bin_file = "args.bin";
-            }
-        }
-        if (receipt != epoch.execution_receipts.end()) {
-            if (meta.total_args > receipt->second.received_records) return false;
-            meta.metadata_discarded_records =
-                receipt->second.received_records - meta.total_args + receipt->second.retired_records;
-        }
-        const bool complete = meta.host_discarded_args == 0 && meta.metadata_discarded_records == 0 &&
-                              summary.dropped_records == 0 && meta.execution_status == 0;
-        all_complete = all_complete && complete;
-        meta.verdict = simpler::dfx::args_dump::verdict_name(complete ? Verdict::Published : Verdict::PublishedShort);
-        std::ofstream payload;
-        if (!meta.bin_file.empty()) {
-            payload.open(dir / meta.bin_file, std::ios::binary);
-            if (!payload) return false;
-        }
-        const auto tmp = dir / "args_dump.json.tmp";
-        std::ofstream json(tmp);
-        if (!json) return false;
-        simpler::dfx::args_dump::write_manifest_prologue(json, meta);
-        bool first = true;
-        uint64_t next_offset = 0;
-        while (true) {
-            auto next = ranges.end();
-            for (auto range = ranges.begin(); range != ranges.end(); ++range) {
-                if (range->first == range->last) continue;
-                if (next == ranges.end() || arg_order_before(*range->first, *next->first)) next = range;
-            }
-            if (next == ranges.end()) break;
-            auto &arg = *next->first++;
-            if (arg.payload_size != 0) {
-                if (arg.bin_offset > staging_bytes || arg.payload_size > staging_bytes - arg.bin_offset ||
-                    arg.bin_offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()))
-                    return false;
-                staging.seekg(static_cast<std::streamoff>(arg.bin_offset));
-                uint64_t remaining = arg.payload_size;
-                while (remaining != 0) {
-                    const auto size = static_cast<std::streamsize>(std::min<uint64_t>(remaining, transfer.size()));
-                    if (!staging.read(transfer.data(), size) || !payload.write(transfer.data(), size)) return false;
-                    remaining -= static_cast<uint64_t>(size);
-                }
-                arg.bin_offset = next_offset;
-                next_offset += arg.payload_size;
-            }
-            if (!first) json << ",\n";
-            first = false;
-            simpler::dfx::args_dump::write_arg_json(json, arg);
-        }
-        simpler::dfx::args_dump::write_manifest_epilogue(json);
-        if (payload.is_open()) {
-            payload.close();
-            if (!payload) return false;
-        }
-        json.close();
-        if (!json) return false;
-        std::filesystem::rename(tmp, dir / "args_dump.json", ec);
-        if (ec) return false;
-    }
-    staging.close();
-    std::filesystem::remove(epoch.token.payload_path, ec);
-    if (ec) return false;
-    std::filesystem::remove(epoch.token.manifest_tmp, ec);
-    if (ec) return false;
-    if (!all_complete)
-        retained_errors_.record(
-            epoch.epoch.load(std::memory_order_acquire), Verdict::PublishedShort,
-            "execution argument records were incomplete"
-        );
-    return true;
+    simpler::dfx::args_dump::write_manifest_epilogue(json);
+    json.close();
+    if (!json) return Verdict::WriteFailed;
+    std::filesystem::rename(tmp, dir / "args_dump.json");
+    return verdict;
 }
 
 bool ArgsDumpCollector::retained_publish_manifest(RetainedEpoch &epoch, Verdict verdict) {
@@ -1726,9 +1720,11 @@ bool ArgsDumpCollector::retained_publish_manifest(RetainedEpoch &epoch, Verdict 
 
 void ArgsDumpCollector::retained_credit_epoch(size_t slot) {
     RetainedEpoch &epoch = retained_epochs_[slot];
+    size_t charge = epoch.execution_receipts.size() * kReceiptBytes;
+    for (const auto &entry : epoch.execution_receipts)
+        charge += entry.second.charged;
     epoch.execution_receipts.clear();
-    std::vector<DfxExecutionEndRecord>().swap(epoch.execution_ends);
-    retained_budget_.credit(std::exchange(epoch.execution_metadata_bytes, 0));
+    retained_budget_.credit(charge);
     for (size_t b = 0; b < epoch.buckets.size(); b++) {
         // The vector's storage goes back with its charge, in that order: the
         // charge covers this bucket's capacity, so crediting before the release
@@ -1787,6 +1783,7 @@ void ArgsDumpCollector::retained_release_slot(size_t slot) {
         // with them.
         std::scoped_lock<std::mutex> lock(retained_mu_);
         epoch.run_dir.clear();
+        epoch.recording_dir.clear();
         epoch.token = simpler::dfx::args_dump::OutputToken{};
         epoch.target_installed = false;
         epoch.next_bin_offset = 0;

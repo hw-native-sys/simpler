@@ -209,8 +209,12 @@ def _run(device, root, replays, image=None):
     assert lib.simpler_unregister_callable(ctx, 0) != 0
     for value in (2, 7, 19)[:replays]:
         model.replay(value)
+    _flush(lib, ctx)
+    live = {p: p.stat().st_mtime_ns for p in archive.glob(pattern)}
+    assert len(live) == replays
     model.close()
     _flush(lib, ctx)
+    assert {p: p.stat().st_mtime_ns for p in archive.glob(pattern)} == live
 
     eager_root = root / "eager"
     eager_root.mkdir()

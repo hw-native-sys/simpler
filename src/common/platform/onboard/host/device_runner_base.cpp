@@ -4302,7 +4302,17 @@ int DeviceRunnerBase::bind_dfx_execution(KernelArgs &args, uint32_t features) {
                     return copy_from_device(dst, src, size);
                 },
                 [this](std::function<void()> fn) {
-                    return create_thread(std::move(fn));
+                    if (!execution_mode_latch().is_kernel()) return create_thread(std::move(fn));
+                    // Global capture rejects unrelated synchronous GM polls.
+                    // Only this dedicated reader accesses the END ring. Its
+                    // copies do not touch model data or the caller's stream.
+                    return create_thread([read = std::move(fn)] {
+                        auto mode = ACL_MODEL_RI_CAPTURE_MODE_RELAXED;
+                        const int exchange = aclmdlRICaptureThreadExchangeMode(&mode);
+                        if (exchange != 0) LOG_WARN("DFX reader capture mode exchange failed: %d", exchange);
+                        read();
+                        if (exchange == 0) (void)aclmdlRICaptureThreadExchangeMode(&mode);
+                    });
                 }
             ))
             return PTO_RUNTIME_ERR_INTERNAL;
@@ -4966,8 +4976,21 @@ int DeviceRunnerBase::prepare_caller_diagnostics(PreparedExecution &prepared) {
         // Replay overwrites terminal counters; none can certify a window total.
         prepared.kernel_args.args.scope_stats_run_terminal_bank = 0;
     }
-    rc = open_dfx_execution(args);
-    if (rc != 0) return rc;
+    const auto publish = [this](DfxExecutionFeature feature, const DfxExecutionEndRecord &end) {
+        switch (feature) {
+        case DfxExecutionFeature::ChipSwimlane:
+            return chip_swimlane_collector_.publish_execution(end);
+        case DfxExecutionFeature::ArgsDump:
+            return dump_collector_.publish_execution(end);
+        case DfxExecutionFeature::Pmu:
+            return pmu_collector_.publish_execution(end);
+        case DfxExecutionFeature::ScopeStats:
+            return scope_stats_collector_.publish_execution(end);
+        default:
+            return simpler::dfx::PublishResult::Failed;
+        }
+    };
+    if (!dfx_execution_.open_live(key, features, publish)) return PTO_RUNTIME_ERR_INTERNAL;
     rollback_window.dismiss();
     prepared.caller_dfx_open = opened;
     prepared.diagnostic_window_open = true;
@@ -4998,21 +5021,12 @@ int DeviceRunnerBase::close_caller_diagnostics(PreparedExecution &prepared) {
     const uint64_t key = prepared.kernel_args.args.dfx_recording_key;
     if (!prepared.dfx_execution_sealed) {
         bool complete = false;
-        if (!dfx_execution_.seal(key, timeout_config_.stream_sync_timeout_ms, prepared.dfx_execution_ends, &complete))
+        if (!dfx_execution_.seal_live(key, timeout_config_.stream_sync_timeout_ms, complete))
             return PTO_RUNTIME_ERR_INTERNAL;
         prepared.dfx_execution_sealed = true;
         if (!complete) {
             LOG_ERROR("DFX replay completion is incomplete: %s", dfx_execution_.error());
             prepared.caller_dfx_error = PTO_RUNTIME_ERR_INTERNAL;
-        }
-        if (prepared.caller_dfx_open & dfx_feature_bit(DfxExecutionFeature::ChipSwimlane)) {
-            for (const auto &end : prepared.dfx_execution_ends) {
-                if (!chip_swimlane_collector_.accept_execution_end(end)) {
-                    prepared.caller_chip_end_rejected = true;
-                    prepared.caller_dfx_error = PTO_RUNTIME_ERR_INTERNAL;
-                    break;
-                }
-            }
         }
     }
     int rc = 0;
@@ -5027,22 +5041,20 @@ int DeviceRunnerBase::close_caller_diagnostics(PreparedExecution &prepared) {
         else if (rc == 0) rc = feature_rc;
     };
     close(DfxExecutionFeature::ChipSwimlane, [&] {
-        if (prepared.caller_chip_end_rejected)
-            return chip_swimlane_collector_.abandon_run(key) ? 0 : PTO_RUNTIME_ERR_INTERNAL;
         return chip_swimlane_collector_.close_recorded_window(key, timeout_config_.stream_sync_timeout_ms) ?
                    0 :
                    PTO_RUNTIME_ERR_INTERNAL;
     });
     close(DfxExecutionFeature::ArgsDump, [&] {
-        return dump_collector_.close_execution_window(key, prepared.dfx_execution_ends);
+        return dump_collector_.close_execution_window(key);
     });
     close(DfxExecutionFeature::Pmu, [&] {
-        const int pmu_rc = pmu_collector_.close_execution_window(key, prepared.dfx_execution_ends);
+        const int pmu_rc = pmu_collector_.close_execution_window(key);
         if (pmu_rc == 0) pmu_lease_.release(key);
         return pmu_rc;
     });
     close(DfxExecutionFeature::ScopeStats, [&] {
-        return scope_stats_collector_.close_execution_window(key, prepared.dfx_execution_ends);
+        return scope_stats_collector_.close_execution_window(key);
     });
     prepared.diagnostic_window_open = prepared.caller_dfx_open != 0;
     return rc != 0 ? rc : prepared.caller_dfx_error;
@@ -6338,11 +6350,8 @@ bool DeviceRunnerBase::withdraw_unlaunched_collectors_for_run(
 }
 
 int DeviceRunnerBase::flush_diagnostics(int timeout_ms, std::string *error) {
-    // Both retaining collectors, inside the one call and the one budget: each
-    // is serviced with the time left rather than re-acquiring the caller's
-    // whole timeout, so the bound never doubles. Both are always attempted —
-    // the first one's failure must not hide the second's — and the call fails
-    // if either does, naming each.
+    // The execution service and all collectors share one deadline. Report
+    // every failure even if a preceding wait consumed the whole budget.
     //
     // Deliberately not gated on `retains_runs()`: PMU keeps a sticky error
     // record for the runner's whole life, so a failure recorded before a
@@ -6361,8 +6370,10 @@ int DeviceRunnerBase::flush_diagnostics(int timeout_ms, std::string *error) {
     std::string dep_gen_error;
     std::string host_graph_error;
     std::string l0_error;
+    const bool drained = dfx_execution_.flush(remaining_ms());
     const char *transport_error = dfx_execution_.error();
-    const std::string execution_error = transport_error != nullptr ? transport_error : "";
+    const std::string execution_error =
+        transport_error != nullptr ? transport_error : (drained ? "" : "timed out waiting for DFX publications");
     bool ok = execution_error.empty();
     // Gated on whether this collector has ever retained, not on whether it
     // retains now: the same reason PMU's arm below is ungated. A failure

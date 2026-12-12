@@ -25,6 +25,7 @@
  */
 
 #include "host/args_dump_collector.h"
+#include "host/raii_scope_guard.h"
 
 #include "data_type.h"
 
@@ -394,6 +395,7 @@ void ArgsDumpCollector::process_dump_buffer(
     if (transport_published && ((run_epoch | info.recording_key) & DFX_RECORDING_KEY_TAG) != 0 &&
         (info.recording_key != run_epoch || info.execution_sequence == 0 ||
          info.execution_sequence != execution_sequence || info.record_count != count || info.buffer_seq != local_seq)) {
+        record_execution_handoff(info, true);
         retained_errors_.record_unknown_epoch(info.recording_key, info.record_count);
         return;
     }
@@ -404,6 +406,10 @@ void ArgsDumpCollector::process_dump_buffer(
     // producer-held data at close. Recorded windows only compare the delivery
     // witness with the buffer header: sequences repeat across graph replays.
     RetainedEpoch *epoch = forced_epoch;
+    ExecutionReceipt *execution = nullptr;
+    auto finish_receive = RAIIScopeGuard([&] {
+        if (execution) execution->pending.fetch_sub(1, std::memory_order_release);
+    });
     size_t shard = forced_bucket;
     if (forced_epoch == nullptr) {
         shard = normalize_collector_shard(collector_shard);
@@ -411,7 +417,7 @@ void ArgsDumpCollector::process_dump_buffer(
         const int slot = shard_views_[shard].slot_for(run_epoch);
         if (slot >= 0) {
             epoch = &retained_epochs_[static_cast<size_t>(slot)];
-            if (execution_sequence != 0 && !record_execution_handoff(info, false))
+            if (execution_sequence != 0 && !record_execution_handoff(info, false, &execution))
                 epoch->recorded_transport_loss.store(true, std::memory_order_release);
             const auto lane = static_cast<size_t>(info.thread_index);
             if (lane < epoch->receipts.size()) {
@@ -576,7 +582,7 @@ void ArgsDumpCollector::process_dump_buffer(
         // The metadata slot is charged and reserved before anything else this
         // record needs, so every failure below can record the loss without
         // allocating: the append it lands in cannot fail afterwards.
-        if (epoch != nullptr && !retained_bucket_reserve_one(*epoch, shard)) {
+        if (epoch != nullptr && !retained_bucket_reserve_one(*epoch, shard, execution)) {
             epoch->discarded_metadata_records.fetch_add(1, std::memory_order_relaxed);
             // A published payload is settled here or its arena barrier would
             // never clear; a recovered one was never in the equation.
@@ -661,7 +667,7 @@ void ArgsDumpCollector::process_dump_buffer(
         bool has_payload = dt.kind == ArgsDumpKind::TENSOR && !dt.bytes.empty();
         if (epoch != nullptr) {
             if (!retained_append_record(
-                    *epoch, shard, std::move(dt), info.thread_index, has_payload, transport_published
+                    *epoch, shard, execution, std::move(dt), info.thread_index, has_payload, transport_published
                 ) &&
                 payload_charged) {
                 // The commit released the bytes and its own charge.

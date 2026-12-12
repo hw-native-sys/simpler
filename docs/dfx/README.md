@@ -17,6 +17,14 @@ Analysis CLIs that consume these outputs are documented in
 | [DFX Backpressure](backpressure-design.md) | Per-lane block-on-contention across collectors |
 | [DFX Buffer Capacity Audit (a2a3)](dfx-buffer-capacity-audit.md) | Per-buffer capacity accounting and overflow behavior |
 
+## Native Kernel diagnostics
+
+Each Device execution publishes one shared END. The Host service checks each
+enabled collector's buffers against that END, writes the execution's files and
+releases its storage while the model is still usable. This applies to caller
+streams and replay. For ordering, flush, failure behavior and the list of
+supported collectors, see the [native capture contract](../design/native-capture-common-contract.md#support-and-qualification-limits).
+
 ## Timing and scheduling
 
 | Document | What it covers |
