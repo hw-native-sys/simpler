@@ -131,13 +131,11 @@ extern "C" int set_run_ccu_workspace_impl(Runtime *runtime, uint64_t address) {
  * arena, orchestrates and dispatches until every task completes, retires the
  * cores, and destroys the runtime context, all across its own span.
  *
- * a5 submits every run on two persistent bootstrap streams, and a run's own
- * AICore boundary is queued on the AICPU stream ahead of its whole-operator
- * boundary record. A successor's AICPU payload therefore enters that stream's
- * FIFO behind the predecessor's record, which is itself behind a wait on the
- * predecessor's AICore kernel end — so the serial reuse the single instance
- * needs is the order the platform already constructs. Only the host-side
- * submission overlaps; the device still runs one whole operator at a time.
+ * The predecessor's AICPU stream waits for its own AICore completion before
+ * recording the whole-operator boundary. The successor's AICPU stream waits
+ * on that event before the entry fork, even when the runs use different
+ * caller streams. Host submissions may overlap, but the device uses the
+ * pooled regions one operator at a time.
  *
  * The bind cannot rewrite those regions beside a live run either:
  * `prepared_run_config_compatible_impl` below answers yes only on a

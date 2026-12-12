@@ -2163,9 +2163,8 @@ int DeviceRunner::init_dep_gen(int num_threads, int device_id, KernelArgsHelper 
 // =============================================================================
 
 int RunRetentionProbePeer::retire_predecessor_ownership(DeviceRunnerBase &, PreparedExecution &) {
-    // Nothing to retire: the streams are the runner's for its whole lifetime,
-    // so a successor's launch waits on no ownership a predecessor holds, and
-    // each run's poll state belongs to the resource set it holds.
+    // A successor needs no transfer of stream ownership from its predecessor.
+    // A supplied caller stream remains caller-owned.
     return 0;
 }
 

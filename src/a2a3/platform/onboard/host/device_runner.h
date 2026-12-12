@@ -349,10 +349,9 @@ private:
     // step that touches the stream, and its failure grades the run Partial.
     int queue_own_boundary_wait(PreparedExecution &prepared, rtStream_t aicpu_stream, void *core_done);
 
-    // Order this run behind the whole-operator boundary of the predecessor its
-    // join names, on its own AICore stream, and record the event that proves the
-    // wait consumed. Its AICPU side needs no edge: the pair's AICPU stream
-    // already holds the predecessor's kernel and boundary ahead of this run's.
+    // The successor's AICPU stream (caller stream when supplied) waits on the
+    // predecessor's whole-operator boundary and records proof of consumption
+    // before the entry fork. The two runs may use different streams.
     int queue_cross_run_wait(PreparedExecution &prepared, rtStream_t waiter_stream, LaunchProgressSink &sink);
 
     // Emit the device-orchestration dep_gen graph, on both the success and the
