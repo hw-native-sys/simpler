@@ -187,6 +187,7 @@ struct NativeRunContext {
     // The synchronous output reader is not repeated after it has returned.
     bool caller_prepared{false};
     bool caller_owns_submission{false};
+    bool caller_launch_failed{false};
     bool copyback_returned{false};
     bool failure_reported{false};
     int copyback_rc{0};

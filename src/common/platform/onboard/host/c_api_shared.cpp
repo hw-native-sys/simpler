@@ -2486,11 +2486,16 @@ int simpler_submit_run_on_stream(DeviceContextHandle ctx, RuntimeHandle runtime,
     try {
         int rc = state->runner->validate_caller_stream(caller_stream);
         if (rc != 0) return rc;
-        rc = state->runner->prepare_caller_submission(state, *state->prepared_execution);
-        if (rc != 0) return rc;
-        state->caller_owns_submission = true;
+        // A NotStarted retry reuses this carrier's retained buffer reference and workspace record.
+        if (!state->prepared_execution->caller_owns_submission) {
+            rc = state->runner->prepare_caller_submission(state, *state->prepared_execution);
+            if (rc != 0) return rc;
+        }
         state->prepared_execution->caller_stream = caller_stream;
         rc = launch_prepared_run(state, nullptr);
+        state->caller_owns_submission = !state->launch_not_started_proven;
+        state->caller_launch_failed = rc != 0 && state->launch_not_started_proven &&
+                                      state->phase.load(std::memory_order_acquire) == NativeRunPhase::Complete;
         if (rc == 0) {
             state->runner->yield_caller_submission(state, state->identity());
             state->runner_reserved = state->runner_claimed = false;
@@ -3269,6 +3274,8 @@ static int finalize_native_run(
     auto *prepared =
         state->active_execution ? state->active_execution->prepared.get() : state->prepared_execution.get();
     const bool caller_submitted = state->caller_owns_submission && state->active_execution != nullptr;
+    const bool caller_reference = prepared != nullptr && prepared->caller_owns_submission;
+    const bool caller_launch_failed = state->caller_launch_failed;
     if (caller_submitted && prepared == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     if (caller_submitted && !prepared->physical_complete) {
         const int rc = state->runner->finish_caller_submission(*state->active_execution);
@@ -3490,7 +3497,7 @@ static int finalize_native_run(
             const int backing_rc = state->runner->reclaim_caller_backing(*prepared);
             if (backing_rc != 0) return backing_rc;
         }
-        if (caller_owned) state->runner->release_caller_submission(state);
+        if (caller_owned || caller_reference) state->runner->release_caller_submission(state);
     }
     if (state->retired_host_staging != nullptr && state->runner->accepts_new_run()) {
         state->runner->free_tensor(state->retired_host_staging);
@@ -3506,7 +3513,7 @@ static int finalize_native_run(
     }
     if (validation_rc != 0) return validation_rc;
     if (resources_rc != 0) return resources_rc;
-    if ((launched || caller_owned) && execution_rc != 0) return execution_rc;
+    if ((launched || caller_owned || caller_launch_failed) && execution_rc != 0) return execution_rc;
     // Last: a standalone workspace-reclamation or result-release failure is
     // still a failure, and with nothing above it to report this is where the
     // caller learns of it.
