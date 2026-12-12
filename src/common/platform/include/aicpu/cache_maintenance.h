@@ -16,6 +16,7 @@
 namespace aicpu_cache_maintenance {
 
 void invalidate_range_impl(const void *addr, size_t size);
+void invalidate_ranges_impl(const void *const *ranges, size_t count, size_t bytes_per_range);
 void flush_range_impl(const void *addr, size_t size);
 void flush_ranges_impl(const void *const *ranges, size_t count, size_t bytes_per_range);
 
@@ -25,6 +26,11 @@ void flush_ranges_impl(const void *const *ranges, size_t count, size_t bytes_per
 // Coherent A5 and sim are no-ops; callers provide their protocol's barriers.
 inline void cache_invalidate_range(const void *addr, size_t size) {
     aicpu_cache_maintenance::invalidate_range_impl(addr, size);
+}
+
+// Disjoint ranges with the same size. All clean-invalidations complete before return.
+inline void cache_invalidate_ranges(const void *const *ranges, size_t count, size_t bytes_per_range) {
+    aicpu_cache_maintenance::invalidate_ranges_impl(ranges, count, bytes_per_range);
 }
 
 inline void cache_flush_range(const void *addr, size_t size) { aicpu_cache_maintenance::flush_range_impl(addr, size); }

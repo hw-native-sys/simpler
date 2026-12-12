@@ -1170,11 +1170,18 @@ void AicpuExecutor::reset_entry_state() {
 
 void AicpuExecutor::deinit(Runtime *runtime) {
     // Onboard's aligned control prefix is local, not a GM Runtime allocation.
-    // The resident descriptor remains the simulator contract. Shared worker
-    // state still needs the original cache maintenance on every completion.
+    // The resident descriptor remains the simulator contract.
     const auto view = get_platform_entry_args(platform_aicpu_affinity_thread_idx());
     if (view.runtime_descriptor_bytes == 0) cache_invalidate_range(runtime, sizeof(runtime->dev));
-    cache_invalidate_range(runtime->get_workers(), sizeof(RuntimeSharedState));
+    // Both workers and teardown_gates across all RUNTIME_MAX_WORKER slots were
+    // clean-invalidated per normal-path owner before RETIREMENT_RELEASED when
+    // all_shared_state_clean_invalidated() holds. Simulator, sub-chip worker
+    // counts, fatal shutdown, handshake failure, partial retirement, or
+    // retirement error retain the full sweep before sched_ctx_.deinit() resets
+    // those fields.
+    if (view.runtime_descriptor_bytes == 0 || !sched_ctx_.all_shared_state_clean_invalidated()) {
+        cache_invalidate_range(runtime->get_workers(), sizeof(RuntimeSharedState));
+    }
 
     sched_ctx_.deinit();
 
