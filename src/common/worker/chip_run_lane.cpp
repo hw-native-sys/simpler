@@ -570,7 +570,10 @@ struct ChipRunLaneState {
             finalized = no_submission_released;
             const std::exception_ptr finalize_error = std::current_exception();
             if (run->error == nullptr) run->error = finalize_error;
-            if (!finalized) poison_with(run, joined_failure != nullptr ? joined_failure : finalize_error);
+            if (!finalized) {
+                worker->withhold_native_run_outputs(run->native_run.run_epoch);
+                poison_with(run, joined_failure != nullptr ? joined_failure : finalize_error);
+            }
         }
         if (joined_failure != nullptr && !no_submission_released) poison_with(run, joined_failure);
         if (prior_poison != nullptr && run->error == nullptr) run->error = prior_poison;

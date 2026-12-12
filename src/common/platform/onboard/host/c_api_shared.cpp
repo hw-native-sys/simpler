@@ -3047,12 +3047,24 @@ static int wait_native_run_result(DeviceContextHandle ctx, RuntimeHandle runtime
     if (state->caller_owns_submission) return PTO_RUNTIME_ERR_UNSUPPORTED;
     if (state->phase.load(std::memory_order_acquire) == NativeRunPhase::Prepared) return PTO_RUNTIME_ERR_INTERNAL;
 
-    // Context refusal precedes observation and remains retryable.
-    const int attach_rc = state->runner->enter_run_thread();
-    if (attach_rc != 0) return attach_rc;
+    if (state->result_observed && (!state->host_api.urma.needs_drain() || state->host_api.urma.verification_failed() ||
+                                   (!state->active_execution && state->launch_not_started_proven))) {
+        return native_run_completion_with_urma(*state);
+    }
+
+    // A repeat wait may need the device only to verify the URMA drain.
+    int attach_rc = PTO_RUNTIME_ERR_INTERNAL;
+    try {
+        attach_rc = state->runner->enter_run_thread();
+    } catch (...) {
+        attach_rc = PTO_RUNTIME_ERR_INTERNAL;
+    }
+    if (attach_rc != 0) {
+        LOG_ERROR("simpler_wait_run: enter_run_thread failed: %d (%s)", attach_rc, state->trace_attrs);
+        if (state->result_observed && state->completion_rc != 0) return state->completion_rc;
+        return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+    }
     if (state->result_observed) {
-        if (!state->host_api.urma.needs_drain() || (!state->active_execution && state->launch_not_started_proven))
-            return native_run_completion_with_urma(*state);
         const bool chip_stopped = state->active_execution && state->active_execution->prepared &&
                                   state->active_execution->prepared->physical_complete;
         return finish_native_run_wait(*state, chip_stopped);
@@ -3285,8 +3297,7 @@ static int finalize_native_run(
     );
     if (!transfer && launched && (!state->result_observed || state->host_api.urma.needs_drain())) {
         execution_rc = wait_native_run_result(ctx, runtime);
-        if (state->host_api.urma.needs_drain() ||
-            (execution_rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE && !state->physical_complete)) {
+        if (state->host_api.urma.needs_drain() || execution_rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE) {
             if (state->host_api.urma.verification_failed()) {
                 state->magic = kNativeRunContextRetainedMagic;
             }

@@ -1084,6 +1084,8 @@ private:
         int pending_rc{0};
         bool pending_rc_set{false};
         bool result_observed{false};
+        // A terminal lane failure forbids delivery even if a later cleanup wait succeeds.
+        bool outputs_withheld{false};
         bool permits_prepared_successor{false};
     };
     /** What the storage tag says after a finalize that reached the C entry. */
@@ -1246,6 +1248,7 @@ private:
     /** Record that a run's device work is over, and the error it carries, if any. */
     void note_native_run_completion(uint64_t run_epoch, int rc, bool result_observed = true) noexcept;
     void note_native_run_result(uint64_t run_epoch, int rc) noexcept;
+    void withhold_native_run_outputs(uint64_t run_epoch) noexcept;
     void note_native_run_wait(uint64_t run_epoch, void *storage, int rc) noexcept;
     /** Remove an entry that never got past preparation. */
     void drop_preparing_native_run(uint64_t run_epoch) noexcept;

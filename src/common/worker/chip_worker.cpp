@@ -1937,6 +1937,12 @@ void ChipWorker::note_native_run_result(uint64_t run_epoch, int rc) noexcept {
     }
 }
 
+void ChipWorker::withhold_native_run_outputs(uint64_t run_epoch) noexcept {
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    const auto it = native_runs_.find(run_epoch);
+    if (it != native_runs_.end()) it->second->outputs_withheld = true;
+}
+
 void ChipWorker::note_native_run_wait(uint64_t run_epoch, void *storage, int rc) noexcept {
     note_native_run_result(run_epoch, rc);
     // An error verdict does not establish last use. A nonblocking backend poll
@@ -2362,6 +2368,7 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_epoch(
         persisted_rc = it->second->pending_rc;
         persisted = it->second->pending_rc_set;
         result_observed = it->second->result_observed;
+        deliver_outputs = deliver_outputs && !it->second->outputs_withheld;
     } catch (...) {
         outcome.captured = std::current_exception();
         clear_finalize_reservation_noexcept(run_epoch);

@@ -466,8 +466,6 @@ int32_t AicpuExecutor::finish_failed_init(Runtime *runtime, int32_t shutdown_rc)
                    return !init_failed_.load(std::memory_order_acquire);
                })) {
         record_lifecycle_timeout(runtime, "initialization barrier");
-        while (init_failed_.load(std::memory_order_acquire))
-            SPIN_WAIT_HINT();
     }
     return init_rc;
 }
