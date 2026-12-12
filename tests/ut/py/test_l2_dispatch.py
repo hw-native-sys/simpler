@@ -331,7 +331,8 @@ def test_a_standalone_resource_function_needs_no_runtime_marker():
     ]
 
 
-def test_a_runtime_less_resource_child_is_narrowed_by_nodeid_alone():
+@pytest.mark.parametrize("require_direct_mpi", [False, True])
+def test_a_runtime_less_resource_child_is_narrowed_by_nodeid_alone(monkeypatch, require_direct_mpi):
     # The child marker is separate from runtime selection, so a runtime-agnostic
     # job needs only its nodeid and the marker.
     cf = _load_root_conftest()
@@ -340,11 +341,19 @@ def test_a_runtime_less_resource_child_is_narrowed_by_nodeid_alone():
     )
     config = _Config(xdist_active=False, xdist_blocked=False)
 
+    getoption = config.getoption
+    monkeypatch.setattr(
+        config,
+        "getoption",
+        lambda name, default=None: require_direct_mpi if name == "--require-direct-mpi" else getoption(name, default),
+    )
+
     command = cf._resource_child_command(spec, [4, 5], "a2a3", "exclude", config)
 
     assert "--runtime" not in command
     assert "--resource-child" in command
     assert "t.py::test_two_rank" in command
+    assert ("--require-direct-mpi" in command) == require_direct_mpi
 
 
 def test_an_item_no_phase_runs_is_reported_as_unclaimed():

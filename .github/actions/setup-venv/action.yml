@@ -10,6 +10,10 @@ inputs:
     description: Arguments passed to pip install after torch, for example ".[test]" or "-e .[test]".
     required: false
     default: ""
+  direct-mpi:
+    description: Install the pinned MPI runtime and development wheel before building Simpler on Linux.
+    required: false
+    default: "false"
   install-torch:
     description: Install the CPU torch wheel before packages.
     required: false
@@ -88,6 +92,18 @@ runs:
         if [ -n "$BUILD_PACKAGES" ]; then
           pip install $BUILD_PACKAGES
         fi
+        MPI_BUILD_ARGS=()
+        if [ "${{ inputs.direct-mpi }}" = "true" ]; then
+          # Install into this venv even if the runner exposes a system MPI package.
+          pip install --ignore-installed --only-binary=:all: -r tools/ci/direct-mpi-requirements.txt
+          export LD_LIBRARY_PATH="$VIRTUAL_ENV/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          MPI_BUILD_ARGS=(--config-settings="cmake.define.MPI_CXX_COMPILER=$VIRTUAL_ENV/bin/mpicxx")
+        fi
         if [ -n "$PACKAGES" ]; then
-          pip install $PACKAGES
+          pip install $PACKAGES "${MPI_BUILD_ARGS[@]}"
+        fi
+        if [ "${{ inputs.direct-mpi }}" = "true" ]; then
+          "$VIRTUAL_ENV/bin/mpiexec" -launcher fork -n 3 "$VIRTUAL_ENV/bin/python" tools/ci/verify_direct_mpi.py
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+          printf 'LD_LIBRARY_PATH=%s\n' "$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
         fi
