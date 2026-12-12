@@ -526,7 +526,10 @@ inline int publish_calendar_state(
             }
             event.status = "MISS";
             entry.plan = initial;
-            if (api->calendar_feedback_mode() == CalendarFeedbackMode::Disabled) continue;
+            if (api->calendar_feedback_mode() == CalendarFeedbackMode::Disabled) {
+                entry.cacheable = false;
+                continue;
+            }
             const auto sample = std::make_shared<CalendarTraining>();
             sample->cache = cache;
             sample->baseline = initial;
@@ -544,9 +547,9 @@ inline int publish_calendar_state(
             entry.sample = true;
             training[n] = sample;
         }
-        if (!build_range_calendar(
+        if (!build_cached_range_calendar(
                 range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
-                api->pmu_enabled() ? task_metadata.data() : nullptr
+                api->pmu_enabled() ? task_metadata.data() : nullptr, cache.get()
             )) {
             LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
             return PTO_RUNTIME_ERR_INTERNAL;

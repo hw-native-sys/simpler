@@ -273,8 +273,38 @@ DONE probes, fused producer counts, completion and lane retirement. It uses
 the latest ready block and the measured duration from the latest kernel entry
 of each cooperative cohort. The worker caches the placement with the smallest
 estimated end time. For an ordinary single-phase submission it also keeps the
-emitted execution rows and wait plan. The cache key includes the task timing slots. Each bind
-resolves addresses and counters for the current invocation.
+emitted execution rows and wait plan on `CalendarPlan::prepared`. The cache key
+includes the task timing slots.
+
+For multi-phase Graph submissions, `CalendarCache` adds a two-level Host cache
+on top of the selected `CalendarPlan`s:
+
+- **Phase templates** (`CachedRangeCalendar::PhaseTemplate`), keyed by
+  `(CalendarPlan identity, clusters, run-wide entry-barrier mode, phase execution shape)`,
+  cache the emitted execution rows, local joins, barrier schedule, and wait plan
+  for a phase. Two phases sharing the same `CalendarPlan` but differing in
+  execution shape (for example handoff eligibility) or in the run-wide entry-
+  barrier mode receive distinct templates in both cached and uncached assembly.
+  Because AICore gates hardware entry barriers on run-wide task timing
+  (`cfg.task_timing_slots != nullptr`), any timed task in a multi-phase run
+  disables hardware entry barriers and keeps software MIX synchronization and
+  waits across all phases of that run.
+- **Unbound range images** (`RangeCalendarImage`), bounded to 8 most-recently-
+  used entries per Callable, cache the complete unbound image when every
+  participating phase uses a reusable (published or training-table-backed)
+  `CalendarPlan`. The image key covers the exact inputs to image assembly
+  (selected plans, phase shapes and physical task IDs, Graph templates and
+  invocations, sampling flags, and PMU metadata).
+
+When a PGO update replaces one phase's `CalendarPlan`, the full image misses
+while unchanged phases reuse their prepared templates. When any phase uses a
+one-shot ephemeral plan (for example `CalendarFeedbackMode::Disabled` with no
+published plan for that phase), full-image caching is skipped so non-reusable
+images do not evict warm entries, while reusable phases still reuse cached
+templates. Each bind clones the immutable image outside the cache lock and
+rebinds all per-run state: SoC SRAM counter leases, completion and wait
+notifications, ordinary task kernel entries, argument addresses, argument
+replicas, predicates, and device buffers.
 
 For a declared multi-rank calendar group, a calendar containing unconditional
 synchronous cohorts collects three valid samples on the same initial

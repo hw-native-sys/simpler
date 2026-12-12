@@ -28,7 +28,7 @@ bool plan_paced_waits(const CalendarPhase &phase, const RangeCalendarTemplate &l
     paced.assign(layout.rows.size(), false);
     for (uint32_t worker = 0; worker < layout.worker_count; ++worker) {
         for (uint32_t i = layout.indexes[worker]; i < layout.indexes[worker + 1]; ++i) {
-            const auto id = percounter_order_task_id(layout.rows[i].entry);
+            const auto id = static_cast<size_t>(percounter_order_task_id(layout.rows[i].entry));
             if (id >= tasks) return false;
             const auto &task = phase.tasks[id];
             if (task.active_mask != 0 && !task.is_mix && !task.sync_start && !task.has_predicate &&
@@ -91,7 +91,7 @@ bool plan_paced_waits(const CalendarPhase &phase, const RangeCalendarTemplate &l
 
 bool emit_template(
     RangeCalendarImage &image, const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters,
-    RangeCalendarTemplate &result, bool phase_exit_sync
+    RangeCalendarTemplate &result, bool phase_exit_sync, bool allow_entry_barriers
 ) {
     const uint32_t workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
     if (!calendar_detail::valid_calendar_indices(plan, workers) ||
@@ -102,7 +102,8 @@ bool emit_template(
     result.rows = plan.rows;
     result.joins = plan.joins;
     auto &schedule = result.barrier_schedule;
-    if (!plan_calendar_barriers(phase, plan.waits.task_fanins, result, schedule)) return false;
+    if (!plan_calendar_barriers(phase, plan.waits.task_fanins, result, schedule, nullptr, allow_entry_barriers))
+        return false;
     const auto &rows = result.rows;
     const auto &joins = result.joins;
     const auto &indices = plan.indices;
@@ -290,6 +291,35 @@ bool prepare_ordinary_calendar(
     prepared.prefix = std::move(image.bytes);
     prepared.uses_cluster_input_share = image.uses_cluster_input_share;
     return true;
+}
+
+bool prepare_range_template(
+    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, PreparedRangeTemplate &prepared,
+    bool allow_entry_barriers
+) {
+    RangeCalendarImage image;
+    image.bytes.resize(sizeof(CalendarRangeHeader));
+    PreparedRangeTemplate result;
+    if (!emit_template(image, phase, plan, clusters, result.layout, true, allow_entry_barriers)) return false;
+    result.execution_rows.resize(result.layout.rows.size());
+    std::memcpy(
+        result.execution_rows.data(), image.bytes.data() + result.layout.rows_offset,
+        result.execution_rows.size() * sizeof(CalendarExecutionRow)
+    );
+    result.layout.rows_offset = 0;
+    result.uses_cluster_input_share = image.uses_cluster_input_share;
+    prepared = std::move(result);
+    return true;
+}
+
+uint32_t append_range_template(RangeCalendarImage &image, const PreparedRangeTemplate &prepared) {
+    // Joins immediately follow aligned rows in both images, so each row's relative join delta is invariant.
+    static_assert(alignof(CalendarExecutionRow) % alignof(CalendarLocalJoin) == 0);
+    const uint32_t rows_offset = image.append_table(prepared.execution_rows);
+    if (rows_offset == 0 || (!prepared.layout.joins.empty() && image.append_table(prepared.layout.joins) == 0))
+        return 0;
+    image.uses_cluster_input_share |= prepared.uses_cluster_input_share;
+    return rows_offset;
 }
 
 }  // namespace simpler::percounter::range_calendar_detail

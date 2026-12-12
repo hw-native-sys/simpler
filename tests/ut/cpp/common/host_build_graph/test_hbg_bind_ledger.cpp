@@ -64,6 +64,7 @@
 #include "scheduler/calendar_wire.h"
 #include "scheduler/scheduler_args_dump.h"
 #include "scheduler/wire_types.h"
+#include "calendar_cache.h"
 
 namespace {
 const simpler::percounter::PercounterControl *calendar_control(const Runtime &runtime) {
@@ -2236,6 +2237,109 @@ TEST_F(HbgCalendarStorageTest, OneImageBudgetServesTwoColdCallsAndRetriesWhenCap
     EXPECT_EQ(calendar_control(runtime)->calendar_sample_epoch, 11u);
     EXPECT_TRUE(runtime.pending_publication().on_execution_complete);
 }
+void single_graph_range_cache_orch_entry(const ChipTaskArgs &) {
+    auto &orch = *g_orch_runtime->orchestrator;
+    uint32_t data[16]{};
+    uint32_t shape[] = {16};
+    GraphTaskArgs boundary;
+    auto input = simpler::hbg::make_tensor_external(data, shape, 1);
+    boundary.add_input(input);
+    const simpler::hbg::GraphCalendarHint hint{1, 77, 1};
+    auto graph = orch.graph_begin(0x701, boundary, hint);
+    ASSERT_TRUE(graph.recording);
+    ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
+    CoreTaskArgs body_task;
+    body_task.add_input(graph.params->tensor(0).ref());
+    MixedKernels body_kernels{};
+    body_kernels.aic_kernel_id = 0;
+    ASSERT_TRUE(orch.submit_task(body_kernels, body_task).task_id().is_valid());
+    ASSERT_TRUE(orch.graph_end());
+    orch.graph_commit();
+}
+
+TEST_F(HbgCalendarStorageTest, FeedbackDisabledSkipsUnpublishedGraphImageCacheButHitsPublishedPlans) {
+    struct Probe {
+        std::shared_ptr<void> cache;
+        std::shared_ptr<void> structures;
+    } probe;
+    auto ops = fake_ops();
+    ops.acquire_callable_host_state = [](void *ctx, int32_t, CallableHostStateKind kind,
+                                         HostCallableStateFactory factory) {
+        auto &p = *static_cast<Probe *>(ctx);
+        auto &slot = kind == CallableHostStateKind::GraphConfigStructures ? p.structures : p.cache;
+        if (!slot) slot = factory();
+        return slot;
+    };
+    Runtime runtime;
+    init_runtime(runtime, 4);
+    auto cleanup = cleanup_runtime(runtime);
+    install_callable_tables(runtime);
+    eps_ = {single_graph_range_cache_orch_entry, capture_orch_bind};
+
+    // 1. Feedback Disabled with no published plan: ephemeral plans must not populate range_images.
+    for (uint64_t epoch = 1; epoch <= 3; ++epoch) {
+        api_ = HostApi(&probe, 0, RegionBanks{}, epoch, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Disabled);
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    }
+    auto cache = std::static_pointer_cast<simpler::percounter::CalendarCache>(probe.cache);
+    ASSERT_NE(cache, nullptr);
+    EXPECT_TRUE(cache->range_images.empty());
+    EXPECT_TRUE(cache->plans.empty());
+
+    // 2. Train once under Synchronous feedback so the Graph plan is published.
+    {
+        api_ = HostApi(&probe, 0, RegionBanks{}, 10, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Synchronous);
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        const auto *control = calendar_control(runtime);
+        ASSERT_NE(control, nullptr);
+        ASSERT_TRUE(runtime.pending_publication().on_execution_complete);
+        auto feedback = runtime.pending_publication().on_execution_complete;
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        auto *dev_control = reinterpret_cast<simpler::percounter::PercounterControl *>(
+            runtime.dev.scheduler_bootstrap.worker_context_base
+        );
+        auto *dev_image =
+            reinterpret_cast<uint8_t *>(runtime.dev.scheduler_bootstrap.worker_context_base + control->calendar_offset);
+        simpler::percounter::CalendarRangeHeader header{};
+        std::memcpy(&header, dev_image, sizeof(header));
+        const auto *ranges =
+            reinterpret_cast<const simpler::percounter::CalendarRange *>(dev_image + header.range_offset);
+        const auto *sample_indexes = reinterpret_cast<const uint32_t *>(dev_image + header.sample_index_offset);
+        for (uint32_t i = 0; i < header.range_count; ++i) {
+            if (sample_indexes[i] == 0) continue;
+            auto *timings = reinterpret_cast<simpler::percounter::CalendarTiming *>(dev_image + sample_indexes[i]);
+            for (uint32_t r = 0; r < ranges[i].row_count; ++r) {
+                timings[r].start = 100 + r * 50;
+                timings[r].end = timings[r].start + 40;
+                timings[r].defer_register = 0;
+                timings[r].defer_completion = 0;
+            }
+        }
+        dev_control->calendar_sample_completed_epoch = control->calendar_sample_epoch;
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        feedback(api_);
+    }
+    ASSERT_FALSE(cache->plans.empty());
+    cache->range_images.clear();
+
+    // 3. Feedback Disabled now selects the published plan, so range_images caches and hits it.
+    std::shared_ptr<const simpler::percounter::CachedRangeCalendar> cached_entry;
+    for (uint64_t epoch = 20; epoch <= 21; ++epoch) {
+        api_ = HostApi(&probe, 0, RegionBanks{}, epoch, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Disabled);
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        ASSERT_EQ(cache->range_images.size(), 1U);
+        if (epoch == 20) cached_entry = cache->range_images.front();
+        else EXPECT_EQ(cache->range_images.front(), cached_entry);
+    }
+}
+
 #endif
 
 TEST_F(HbgCalendarStorageTest, PhaseStorageUsesThisInvocationRatherThanTheRunnerLevel) {

@@ -15,6 +15,7 @@
 #include <map>
 #include <utility>
 
+#include "calendar_cache.h"
 #include "calendar_plan.h"
 #include "calendar_template.h"
 
@@ -60,19 +61,178 @@ void materialize_fused_fanins(
 }
 
 uint32_t emit_execution_extra(RangeCalendarImage &image, const CalendarExecutionExtra &execution, bool align_plain) {
-    if (!align_plain) return image.append_table(std::array{execution});
     struct alignas(CALENDAR_PREFETCH_LINE_BYTES) AlignedExtra {
         CalendarExecutionExtra value;
     };
     static_assert(sizeof(AlignedExtra) == CALENDAR_PREFETCH_LINE_BYTES);
-    return image.append_table(std::array{AlignedExtra{execution}});
+    const uint32_t offset = align_plain ? image.allocate<AlignedExtra>(1) : image.allocate<CalendarExecutionExtra>(1);
+    if (offset == 0) return 0;
+    // The allocated wire record and any trailing cache-line padding start at zero.
+    image.store(offset + offsetof(CalendarExecutionExtra, task_id), execution.task_id);
+    image.store(offset + offsetof(CalendarExecutionExtra, timing_slot), execution.timing_slot);
+    image.store(offset + offsetof(CalendarExecutionExtra, predicate_address), execution.predicate_address);
+    image.store(
+        offset + offsetof(CalendarExecutionExtra, barrier_defer_wait_offset), execution.barrier_defer_wait_offset
+    );
+    image.store(
+        offset + offsetof(CalendarExecutionExtra, barrier_defer_wait_count), execution.barrier_defer_wait_count
+    );
+    image.store(offset + offsetof(CalendarExecutionExtra, may_defer), execution.may_defer);
+    return offset;
 }
 
-}  // namespace
+// All variable-length sequences in the key are length-prefixed. TaskInput fanins
+// feed the wait planner and the phase-owned fanins feed the barrier and completion planners.
+template <class T>
+void append_sequence(CalendarKey &key, const std::vector<T> &values) {
+    key.push_back(values.size());
+    key.insert(key.end(), values.begin(), values.end());
+}
 
-bool build_range_calendar(
+bool append_phase_shape(CalendarKey &key, const CalendarPhase &phase) {
+    if (phase.fanins.size() != phase.tasks.size() || phase.task_ids.size() != phase.tasks.size()) return false;
+    key.insert(key.end(), {phase.allow_cross_group_handoffs, phase.tasks.size()});
+    for (size_t i = 0; i < phase.tasks.size(); ++i) {
+        const auto &task = phase.tasks[i];
+        if (task.fanin_count < 0 || (task.fanin_count != 0 && !task.fanin_ids)) return false;
+        key.insert(
+            key.end(), {task.core_type_index, task.is_mix, task.inline_completed, static_cast<uint32_t>(task.block_num),
+                        static_cast<uint32_t>(task.subtask_count), task.sync_start, task.has_predicate,
+                        static_cast<uint32_t>(task.graph_invocation), task.active_mask,
+                        static_cast<uint32_t>(task.timing_slot), task.barrier_resources_available, task.may_defer,
+                        task.phase_anchor, static_cast<uint32_t>(task.fanin_count)}
+        );
+        if (task.fanin_count != 0) key.insert(key.end(), task.fanin_ids, task.fanin_ids + task.fanin_count);
+        append_sequence(key, phase.fanins[i]);
+    }
+    return true;
+}
+
+bool inputs_have_task_timing(const std::vector<RangeCalendarInput> &inputs) {
+    return std::any_of(inputs.begin(), inputs.end(), [](const RangeCalendarInput &input) {
+        if (input.phase == nullptr) return false;
+        return std::any_of(input.phase->tasks.begin(), input.phase->tasks.end(), [](const TaskInput &task) {
+            return task.timing_slot >= 0 && task.timing_slot < NUM_TASK_TIMING_SLOTS;
+        });
+    });
+}
+
+bool range_calendar_key(
+    CalendarKey &key, const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
+    uint32_t clusters, const SchedulerTaskMetadata *pmu_outer_tasks
+) {
+    if (!graphs.templates || !graphs.invocations) return false;
+    const bool allow_entry_barriers = !inputs_have_task_timing(inputs);
+    key = {
+        outer_count,
+        clusters,
+        pmu_outer_tasks != nullptr,
+        static_cast<uint64_t>(allow_entry_barriers),
+        graphs.template_count,
+        graphs.invocation_count,
+        inputs.size()
+    };
+    for (size_t i = 0; i < graphs.template_count; ++i) {
+        const auto &body = graphs.templates[i];
+        key.push_back(body.tasks.size());
+        for (const auto &task : body.tasks) {
+            key.insert(
+                key.end(), {task.subtask_total, task.active_mask, task.block_num, task.sync_start, task.sink,
+                            task.has_predicate, task.may_defer, static_cast<uint32_t>(task.timing_slot),
+                            calendar_argument_prefetch_word(task.prefetch)}
+            );
+            key.insert(key.end(), task.kernel_ids.begin(), task.kernel_ids.end());
+        }
+        append_sequence(key, body.fanin_offsets);
+        append_sequence(key, body.fanin_indices);
+    }
+    for (size_t i = 0; i < graphs.invocation_count; ++i) {
+        const auto &invocation = graphs.invocations[i];
+        if (invocation.template_index >= graphs.template_count) return false;
+        key.insert(key.end(), {static_cast<uint64_t>(invocation.shell_task_id), invocation.template_index});
+    }
+    for (const auto &input : inputs) {
+        if (!input.phase || !input.plan) return false;
+        const auto &phase = *input.phase;
+        key.insert(
+            key.end(),
+            {reinterpret_cast<uintptr_t>(input.plan.get()), input.sample, static_cast<uint32_t>(phase.invocation)}
+        );
+        if (!append_phase_shape(key, phase)) return false;
+        append_sequence(key, phase.task_ids);
+        const bool body = phase.invocation >= 0;
+        if (body && static_cast<size_t>(phase.invocation) >= graphs.invocation_count) return false;
+        const size_t task_limit =
+            body ? graphs.templates[graphs.invocations[phase.invocation].template_index].tasks.size() : outer_count;
+        for (uint32_t id : phase.task_ids) {
+            if (id >= task_limit) return false;
+            if (!body && pmu_outer_tasks) {
+                const auto &metadata = pmu_outer_tasks[id];
+                key.push_back(metadata.active_mask.raw());
+                for (auto kernel : metadata.kernel_ids)
+                    key.push_back(kernel);
+            }
+        }
+    }
+    return true;
+}
+
+using RangeImages = std::vector<std::shared_ptr<const CachedRangeCalendar>>;
+using PhaseTemplatesByInput = std::vector<const CachedRangeCalendar::PhaseTemplate *>;
+
+// Called under the callable cache mutex. The caller owns the result while cloning or binding.
+std::shared_ptr<const CachedRangeCalendar> find_range_image(RangeImages &images, const CalendarKey &key) {
+    const auto found = std::find_if(images.begin(), images.end(), [&](const auto &entry) {
+        return entry->key == key;
+    });
+    if (found == images.end()) return nullptr;
+    std::rotate(images.begin(), found, std::next(found));
+    return images.front();
+}
+
+bool prepare_range_templates(
+    const std::vector<RangeCalendarInput> &inputs, uint32_t clusters, const RangeImages &previous,
+    CachedRangeCalendar::Templates &templates, PhaseTemplatesByInput &by_input
+) {
+    by_input.clear();
+    by_input.reserve(inputs.size());
+    const bool allow_entry_barriers = !inputs_have_task_timing(inputs);
+    for (const auto &input : inputs) {
+        if (!input.phase || !input.plan) return false;
+        CachedRangeCalendar::PhaseTemplateKey key{
+            input.plan.get(), {clusters, static_cast<uint64_t>(allow_entry_barriers)}
+        };
+        if (!append_phase_shape(key.shape, *input.phase)) return false;
+        auto [entry, first] = templates.try_emplace(std::move(key));
+        if (!first) {
+            by_input.push_back(entry->second.get());
+            continue;
+        }
+        if (input.cacheable) {
+            for (const auto &image : previous) {
+                const auto found = image->templates.find(entry->first);
+                if (found != image->templates.end()) {
+                    entry->second = found->second;
+                    break;
+                }
+            }
+        }
+        if (!entry->second) {
+            auto candidate = std::make_shared<CachedRangeCalendar::PhaseTemplate>();
+            candidate->plan = input.plan;
+            if (!prepare_range_template(*input.phase, *input.plan, clusters, candidate->prepared, allow_entry_barriers))
+                return false;
+            entry->second = std::move(candidate);
+        }
+        by_input.push_back(entry->second.get());
+    }
+    return true;
+}
+
+bool assemble_range_calendar(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks
+    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks,
+    const PhaseTemplatesByInput *prepared_templates
 ) {
     if (clusters == 0 || clusters > PLATFORM_MAX_BLOCKDIM || out == nullptr) return false;
     RangeCalendarImage image;
@@ -103,9 +263,11 @@ bool build_range_calendar(
     if (boundary_count > CALENDAR_COUNT_MASK - workers) return false;
     std::vector<bool> plain_lanes(workers, true);
     std::vector<std::vector<RangeRecord>> ranges(workers);
-    std::map<const CalendarPlan *, RangeCalendarTemplate> templates;
+    std::map<CachedRangeCalendar::PhaseTemplateKey, RangeCalendarTemplate> templates;
+    std::map<const CachedRangeCalendar::PhaseTemplate *, uint32_t> prepared_offsets;
     std::vector<CalendarBarrierKind> barrier_schedule;
     uint32_t sequence_base = 0;
+    const bool allow_entry_barriers = !inputs_have_task_timing(inputs);
     bool has_deferred_tasks = false;
     for (uint32_t p = 0; p < inputs.size(); ++p) {
         const auto &input = inputs[p];
@@ -117,16 +279,35 @@ bool build_range_calendar(
         const uint32_t base = graph == nullptr ? 0 : body_base[phase.invocation];
         const auto *prepared = !has_graph ? plan.prepared.get() : nullptr;
         const RangeCalendarTemplate *layout;
+        uint32_t rows_offset;
         if (prepared != nullptr) {
             image.bytes = prepared->prefix;
             image.barrier_kinds_offset = prepared->barrier_kinds_offset;
             image.barrier_count = prepared->barrier_count;
             image.uses_cluster_input_share = prepared->uses_cluster_input_share;
             layout = &prepared->layout;
+            rows_offset = layout->rows_offset;
         } else {
-            auto [entry, inserted] = templates.try_emplace(input.plan.get());
-            layout = &entry->second;
-            if (inserted && !emit_template(image, phase, plan, clusters, entry->second, has_graph)) return false;
+            if (prepared_templates != nullptr) {
+                const auto *phase_template = (*prepared_templates)[p];
+                const auto &source = phase_template->prepared;
+                auto [entry, inserted] = prepared_offsets.try_emplace(phase_template);
+                if (inserted) entry->second = append_range_template(image, source);
+                rows_offset = entry->second;
+                if (rows_offset == 0) return false;
+                layout = &source.layout;
+            } else {
+                CachedRangeCalendar::PhaseTemplateKey key{
+                    input.plan.get(), {clusters, static_cast<uint64_t>(allow_entry_barriers)}
+                };
+                if (!append_phase_shape(key.shape, phase)) return false;
+                auto [entry, inserted] = templates.try_emplace(std::move(key));
+                layout = &entry->second;
+                if (inserted &&
+                    !emit_template(image, phase, plan, clusters, entry->second, has_graph, allow_entry_barriers))
+                    return false;
+                rows_offset = layout->rows_offset;
+            }
             const auto &schedule = layout->barrier_schedule;
             if (schedule.size() > UINT32_MAX - barrier_schedule.size()) return false;
             barrier_schedule.insert(barrier_schedule.end(), schedule.begin(), schedule.end());
@@ -261,12 +442,12 @@ bool build_range_calendar(
                     role_wait_offset = offset + offsetof(CalendarDispatch, inline_wait);
                     if (!emit_waits(role_wait_offset)) return false;
                 }
+                image.store(offset + offsetof(CalendarDispatch, waits_offset), role_wait_offset);
+                image.store(offset + offsetof(CalendarDispatch, extra_offset), extra_offset);
                 image.store(
-                    offset,
-                    CalendarDispatch{
-                        0, 0, 0, role_wait_offset, extra_offset, calendar_argument_prefetch_word(prefetch), global
-                    }
+                    offset + offsetof(CalendarDispatch, prefetch_word), calendar_argument_prefetch_word(prefetch)
                 );
+                image.store(offset + offsetof(CalendarDispatch, profile_task_id), global);
                 image.dispatches.push_back({offset, global, graph != nullptr, role, replica_stride});
                 if (graph != nullptr && task_input.active_mask != 0) patch.dispatch_offsets[role] = offset;
             }
@@ -281,16 +462,17 @@ bool build_range_calendar(
         if (pmu_outer_tasks != nullptr) {
             if (pmu == 0) return false;
             for (uint32_t i = 0; i < plan.rows.size(); ++i) {
-                const auto row = image.load<CalendarExecutionRow>(tmpl.rows_offset + i * sizeof(CalendarExecutionRow));
+                const auto row = image.load<CalendarExecutionRow>(rows_offset + i * sizeof(CalendarExecutionRow));
                 if ((row.flags & CALENDAR_EXEC_CONTROL) != 0) continue;
                 const auto task = static_cast<uint32_t>(percounter_order_task_id(plan.rows[i].entry));
                 const uint32_t role = row.flags & CALENDAR_EXEC_ROLE_MASK;
                 const auto kernel_id = graph == nullptr ? pmu_outer_tasks[phase.task_ids[task]].kernel_ids[role] :
                                                           graph->tasks[phase.task_ids[task]].kernel_ids[role];
                 if (kernel_id == UINT16_MAX) return false;
-                CalendarPmuCell cell{};
-                cell.kernel_id = kernel_id;
-                image.store(pmu + i * sizeof(CalendarPmuCell), cell);
+                image.store(
+                    pmu + i * sizeof(CalendarPmuCell) + offsetof(CalendarPmuCell, kernel_id),
+                    static_cast<uint16_t>(kernel_id)
+                );
             }
         }
 
@@ -311,7 +493,7 @@ bool build_range_calendar(
             if (first == last) continue;
             plain_lanes[worker] = plain_lanes[worker] && tmpl.plain_workers[worker];
             const bool settles = worker == exit_worker && !exit_tasks.empty();
-            const uint32_t begin = tmpl.rows_offset + first * sizeof(CalendarExecutionRow);
+            const uint32_t begin = rows_offset + first * sizeof(CalendarExecutionRow);
             ranges[worker].push_back(
                 {{begin, last - first, bindings, sequence_base, settles ? exit_offset : 0,
                   settles ? static_cast<uint32_t>(exit_tasks.size()) : 0, has_graph ? boundary_base + p : 0,
@@ -434,6 +616,80 @@ bool build_range_calendar(
     header.execution_bytes = has_graph ? static_cast<uint32_t>(execution_end) : header.source_bytes;
     image.store(0, header);
     *out = std::move(image);
+    return true;
+}
+
+}  // namespace
+
+bool build_range_calendar(
+    const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
+    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks
+) {
+    return assemble_range_calendar(inputs, graphs, outer_count, clusters, out, pmu_outer_tasks, nullptr);
+}
+
+bool build_cached_range_calendar(
+    const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
+    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache
+) {
+    if (cache == nullptr || graphs.invocation_count == 0)
+        return build_range_calendar(inputs, graphs, outer_count, clusters, out, pmu_outer_tasks);
+    if (!out || clusters == 0 || clusters > PLATFORM_MAX_BLOCKDIM) return false;
+    const bool cacheable = std::all_of(inputs.begin(), inputs.end(), [](const RangeCalendarInput &input) {
+        return input.cacheable;
+    });
+    if (!cacheable) {
+        RangeImages previous;
+        {
+            const std::scoped_lock lock(cache->mutex);
+            previous = cache->range_images;
+        }
+        CachedRangeCalendar::Templates local_templates;
+        PhaseTemplatesByInput phase_templates;
+        return prepare_range_templates(inputs, clusters, previous, local_templates, phase_templates) &&
+               assemble_range_calendar(inputs, graphs, outer_count, clusters, out, pmu_outer_tasks, &phase_templates);
+    }
+    std::shared_ptr<const CachedRangeCalendar> recent;
+    {
+        const std::scoped_lock lock(cache->mutex);
+        if (!cache->range_images.empty()) recent = cache->range_images.front();
+    }
+    CalendarKey key;
+    if (recent) key.reserve(recent->key.size());
+    if (!range_calendar_key(key, inputs, graphs, outer_count, clusters, pmu_outer_tasks)) return false;
+    if (recent && recent->key == key) {
+        *out = *recent->image;
+        return true;
+    }
+    std::shared_ptr<const CachedRangeCalendar> hit;
+    RangeImages previous;
+    {
+        const std::scoped_lock lock(cache->mutex);
+        hit = find_range_image(cache->range_images, key);
+        if (!hit) previous = cache->range_images;
+    }
+    if (hit) {
+        *out = *hit->image;
+        return true;
+    }
+    auto entry = std::make_shared<CachedRangeCalendar>();
+    entry->key = std::move(key);
+    PhaseTemplatesByInput phase_templates;
+    if (!prepare_range_templates(inputs, clusters, previous, entry->templates, phase_templates) ||
+        !assemble_range_calendar(inputs, graphs, outer_count, clusters, out, pmu_outer_tasks, &phase_templates))
+        return false;
+    entry->image = std::make_shared<const RangeCalendarImage>(*out);
+    {
+        const std::scoped_lock lock(cache->mutex);
+        auto &images = cache->range_images;
+        if (!find_range_image(images, entry->key)) {
+            if (images.size() == CalendarCache::max_range_images) {
+                hit = std::move(images.back());
+                images.pop_back();
+            }
+            images.insert(images.begin(), std::move(entry));
+        }
+    }
     return true;
 }
 
