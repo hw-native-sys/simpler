@@ -77,10 +77,7 @@
  * - Runtime execution workflow
  */
 class DeviceRunner : public DeviceRunnerBase {
-    // #2267's retention probe. There is no stream pair here to retire — every
-    // run submits on the persistent bootstrap streams — so what the probe needs
-    // instead is the single-run poll slot, which a successor's launch takes
-    // over and no path restores.
+    // The retention probe leaves poll and drain state with each run's resource set.
     friend class RunRetentionProbePeer;
 
 public:
@@ -122,12 +119,9 @@ public:
     /**
      * Whether a run may be ordered behind another on this runner right now.
      *
-     * There is no stream ownership to wait for: every run submits on the two
-     * persistent bootstrap streams, which this runner holds for its lifetime.
-     * What does disqualify the runner is poison — a context that may not accept
-     * a new submission must not have ordering edges built into it either, and
-     * the boundary events such an edge would name are exactly the resources a
-     * poisoned runner has quarantined rather than proved retired.
+     * A joined launch waits on the predecessor's boundary event on its own
+     * AICPU stream, which may be a different caller stream. A poisoned runner
+     * quarantines its boundary events and cannot accept a new dependency.
      */
     bool ready_to_join_launch() const override { return can_accept_run(); }
 
@@ -317,11 +311,9 @@ private:
     // step that touches the stream, and its failure grades the run Partial.
     int queue_own_boundary_wait(PreparedExecution &prepared, rtStream_t aicpu_stream, void *core_done);
 
-    // Order this run behind the whole-operator boundary of the predecessor its
-    // join names, on the AICore stream it submits first, and record the event
-    // that proves the wait consumed. Its AICPU side needs no edge: that stream
-    // already holds the predecessor's kernel and boundary record ahead of this
-    // run's payload, and it is one FIFO.
+    // The successor's AICPU stream (caller stream when supplied) waits on the
+    // predecessor's whole-operator boundary and records proof of consumption
+    // before the entry fork. The two runs may use different streams.
     int queue_cross_run_wait(PreparedExecution &prepared, rtStream_t waiter_stream, LaunchProgressSink &sink);
 
     // Release execution-owned per-run resources. Idempotent so prepare rollback

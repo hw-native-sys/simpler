@@ -10,6 +10,7 @@
  */
 /** Real onboard workspace adapters and native prepare ownership over CPU transport. */
 #include "support/scheduler_notification_cache_fixture.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -7226,12 +7227,12 @@ public:
     std::function<void()> at_submission;
     size_t cross_run_waits{0};
     NativeRunJoin last_join{};
-    void *last_predecessor_boundary{nullptr};
 
     LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) override {
         ++launch_calls;
         if (at_submission) at_submission();
         prepared.streams = borrowed_run_streams();
+        if (prepared.caller_stream != nullptr) prepared.streams.aicpu = prepared.caller_stream;
         const int rc = arm_run_fence(prepared);
         if (rc != 0) return {rc, LaunchProgress::NotStarted, {}};
         return exact_launch_transaction(
@@ -7250,7 +7251,6 @@ public:
                     if (wait_rc != 0) return wait_rc;
                     ++cross_run_waits;
                     last_join = prepared.join;
-                    last_predecessor_boundary = boundary;
                 }
                 const int entry_rc = queue_run_entry(prepared, sink);
                 if (entry_rc != 0) return entry_rc;
@@ -7707,13 +7707,14 @@ TEST_F(NativeAdmissionTest, InitializedKernelSuccessorPreparesAndLaunchesBehindI
         attempt->args.tensor(0).transfer = TensorTransfer::NONE;
         attempt->descriptor.joinable_boundary = 1;
     }
-    int caller;
+    int pred_caller, succ_caller;
     ASSERT_EQ(pred.prepare(), 0);
     const auto *arena = runner.acquire_pooled_runtime_arena(0);
     ASSERT_NE(arena, nullptr);
     ASSERT_TRUE(runner.result_storage(0).args.arena_initialization_enabled);
     ASSERT_EQ(arena_upload_count(arena), 1u);
-    ASSERT_EQ(simpler_launch_run_on_stream(&runner, pred.storage, &caller, nullptr), 0);
+    control().trace_stream_events = true;
+    ASSERT_EQ(simpler_launch_run_on_stream(&runner, pred.storage, &pred_caller, nullptr), 0);
     auto *pred_state = static_cast<NativeRunContext<DeviceRunnerBase> *>(pred.storage);
     const auto identity = pred_state->identity();
     const auto boundary = runner.boundary_events(identity)[0];
@@ -7728,13 +7729,37 @@ TEST_F(NativeAdmissionTest, InitializedKernelSuccessorPreparesAndLaunchesBehindI
     EXPECT_NE(args.reused_arena_image.region.host_source, nullptr);
     EXPECT_GT(args.reused_arena_image.region.bytes, 0u);
     EXPECT_EQ(arena_upload_count(arena), 1u);
-    // This API supplies the caller stream and invokes simpler_launch_run_joined.
-    ASSERT_EQ(simpler_launch_run_on_stream(&runner, succ.storage, &caller, pred.storage), 0);
+    using Op = native_admission_transport::StreamEvent::Op;
+    const auto &events = control().stream_events;
+    const auto before_join = events.size();
+    EXPECT_EQ(
+        std::count_if(
+            events.begin(), events.end(),
+            [&](const auto &e) {
+                return e.op == Op::Record && e.event == boundary && e.stream == &pred_caller;
+            }
+        ),
+        1
+    );
+    ASSERT_EQ(simpler_launch_run_on_stream(&runner, succ.storage, &succ_caller, pred.storage), 0);
+    control().trace_stream_events = false;
+    const auto waits_on_pred = [&](const auto &e) {
+        return e.op == Op::Wait && e.event == boundary;
+    };
+    const auto first = events.begin() + before_join;
+    EXPECT_EQ(std::count_if(first, events.end(), waits_on_pred), 1);
+    const auto wait = std::find_if(first, events.end(), waits_on_pred);
+    ASSERT_NE(wait, events.end());
+    EXPECT_EQ(wait->stream, &succ_caller);
+    const auto proof = std::next(wait);
+    ASSERT_NE(proof, events.end());
+    EXPECT_EQ(proof->op, Op::Record);
+    EXPECT_EQ(proof->stream, &succ_caller);
+    EXPECT_NE(proof->event, boundary);
     EXPECT_EQ(runner.launch_calls, 2);
     EXPECT_EQ(runner.cross_run_waits, 1u);
     EXPECT_EQ(runner.last_join.predecessor_owner, pred_state);
     EXPECT_TRUE(runner.last_join.predecessor_identity == identity);
-    EXPECT_EQ(runner.last_predecessor_boundary, boundary);
     EXPECT_EQ(runner.native_run_claim_count(), 2u);
     EXPECT_EQ(arena_upload_count(arena), 1u);
 
