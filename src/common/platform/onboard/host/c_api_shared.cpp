@@ -2690,8 +2690,17 @@ static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJo
         rc = state->runner->enter_run_thread();
         // Independent caller submissions retain their own prepared backing;
         // their cache entry may already have been replaced by another node.
-        if (rc == 0 && !state->caller_prepared)
+        if (rc == 0 && !state->caller_prepared) {
             rc = state->runner->revalidate_reused_arena(state->descriptor.pipeline_slot);
+            // A matching image lost readiness while its predecessor still owns it.
+            // Decline only this join, before handing the prepared run to launch.
+            if (join != nullptr && kernel_mode && rc == PTO_RUNTIME_ERR_UNSUPPORTED) {
+                state->prepared_execution->join = {};
+                state->runner->release_native_run(state);
+                state->runner_claimed = false;
+                return rc;
+            }
+        }
         if (rc == 0) {
             state->launch_not_started_proven = false;
             DeviceRunnerBase::LaunchOutcome launch =
