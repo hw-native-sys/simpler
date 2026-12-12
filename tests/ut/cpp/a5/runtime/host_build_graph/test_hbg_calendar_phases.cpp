@@ -2634,6 +2634,21 @@ TEST(CalendarPhases, RejectsInconsistentGraphsAndPreservesThePreviousResult) {
     EXPECT_EQ(phases[0].task_ids, (std::vector<uint32_t>{0}));
 }
 
+TEST(CalendarPhases, OrdinaryCalendarRejectsGraphProgressSlot) {
+    PercounterControl control{};
+    CalendarRangeHeader header{};
+    header.worker_count = PLATFORM_CORES_PER_BLOCKDIM;
+    header.lanes_offset = sizeof(header);
+    header.source_bytes = header.lanes_offset + header.worker_count * sizeof(CalendarLane);
+    header.execution_bytes = header.source_bytes;
+    control.calendar_offset = sizeof(control);
+    control.image_bytes = control.calendar_offset + header.execution_bytes;
+    ASSERT_TRUE(validate_calendar_assembly(&control, header));
+
+    header.progress_notify = 32;
+    EXPECT_FALSE(validate_calendar_assembly(&control, header));
+}
+
 TEST(CalendarPhases, GraphPrefetchMatchesMaterializedArgumentAddresses) {
     const auto recorded_graph = make_test_graph_image(0x1234, 0x1000);
     const TestGraphImageObject object(recorded_graph);

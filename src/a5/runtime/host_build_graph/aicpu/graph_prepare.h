@@ -443,7 +443,7 @@ inline bool validate_calendar_assembly(
         return false;
     if (control->graph_invocation_count == 0)
         return header.boundary_count == 0 && header.boundary_graphs_offset == 0 && header.graph_order_offset == 0 &&
-               header.initial_graph_invocation == 0 && header.bootstrap_lane_cut == 0 &&
+               header.initial_graph_invocation == 0 && header.bootstrap_lane_cut == 0 && header.progress_notify == 0 &&
                header.source_bytes == header.execution_bytes;
 
     if (!validate_calendar_graph_spans(control, header)) return false;

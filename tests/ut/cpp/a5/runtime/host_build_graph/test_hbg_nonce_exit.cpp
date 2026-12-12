@@ -119,7 +119,7 @@ void check_exit(uint64_t epoch, CoreType type, uint32_t old_cond, ControlBase ba
     std::_Exit(0);
 }
 
-void check_calendar_worker(int worker_id, CoreType type, bool assigned) {
+void check_calendar_worker(int worker_id, CoreType type, bool assigned, bool exit_before_admission = false) {
     using namespace simpler::percounter;
     constexpr int clusters = 2;
     constexpr int workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
@@ -164,7 +164,7 @@ void check_calendar_worker(int worker_id, CoreType type, bool assigned) {
 
     auto runtime = std::make_unique<Runtime>();
     runtime->set_worker_count(workers);
-    alignas(32) uint32_t lifecycle = 0;
+    alignas(32) uint32_t lifecycle = 1;
     runtime->publish_scheduler_bootstrap(
         SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&control), reinterpret_cast<uint64_t>(&lifecycle),
         reinterpret_cast<uint64_t>(control.rejected_exit)
@@ -184,21 +184,23 @@ void check_calendar_worker(int worker_id, CoreType type, bool assigned) {
             std::chrono::seconds(2)
         ))
         std::_Exit(20);
-    publish_aicore_lifecycle_word(&lifecycle, 2);
-    if (!wait_until(
-            [&] {
-                return read_reg(address, RegId::COND) == AICORE_IDLE_VALUE;
-            },
-            std::chrono::seconds(2)
-        ))
-        std::_Exit(21);
-    if (assigned && !wait_until(
-                        [&] {
-                            return __atomic_load_n(&arguments.args[0], __ATOMIC_ACQUIRE) == 1;
-                        },
-                        std::chrono::seconds(2)
-                    ))
-        std::_Exit(22);
+    if (!exit_before_admission) {
+        publish_aicore_lifecycle_word(&lifecycle, 2);
+        if (!wait_until(
+                [&] {
+                    return read_reg(address, RegId::COND) == AICORE_IDLE_VALUE;
+                },
+                std::chrono::seconds(2)
+            ))
+            std::_Exit(21);
+        if (assigned && !wait_until(
+                            [&] {
+                                return __atomic_load_n(&arguments.args[0], __ATOMIC_ACQUIRE) == 1;
+                            },
+                            std::chrono::seconds(2)
+                        ))
+            std::_Exit(22);
+    }
     publish_aicore_lifecycle_word(&lifecycle, 2 | AICORE_LIFECYCLE_EXIT_BIT);
     auto &gate = runtime->get_teardown_gates()[worker_id];
     const AicoreExitTarget target{address, &gate, false};
@@ -206,8 +208,9 @@ void check_calendar_worker(int worker_id, CoreType type, bool assigned) {
     worker.join();
     if (gate.post_close_release != AICORE_POST_CLOSE_RELEASE || read_reg(address, RegId::COND) != gate.exit_request)
         std::_Exit(24);
-    if (control.lane_error != 0 || arguments.args[0] != static_cast<uint64_t>(assigned) ||
-        (ssbuf_lookups > 0) != assigned)
+    const bool executed = assigned && !exit_before_admission;
+    if (control.lane_error != 0 || arguments.args[0] != static_cast<uint64_t>(executed) ||
+        (ssbuf_lookups > 0) != executed)
         std::_Exit(25);
     std::_Exit(0);
 }
@@ -243,6 +246,10 @@ TEST(HbgNonceExitDeathTest, CalendarBeforeReadyWaitsForCurrentExit) {
 TEST(HbgNonceExitDeathTest, MissingOrMisalignedControlStillAcknowledgesCurrentExit) {
     for (auto base : {ControlBase::ABSENT, ControlBase::MISALIGNED})
         EXPECT_EXIT(check_exit(42, CoreType::AIC, AICORE_EXIT_NONCE_0, base), testing::ExitedWithCode(0), "");
+}
+
+TEST(HbgNonceExitDeathTest, AcceptedAivSeeingExitSkipsItsKernelAndAcknowledgesCond) {
+    EXPECT_EXIT(check_calendar_worker(3, CoreType::AIV, true, true), testing::ExitedWithCode(0), "");
 }
 
 TEST(HbgNonceExitDeathTest, CalendarWorkerLimitsPreserveExecutionAndRetirement) {
