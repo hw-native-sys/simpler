@@ -31,6 +31,9 @@ public:
     virtual void submit_frame(const std::vector<uint8_t> &frame) = 0;
     virtual std::vector<uint8_t>
     wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s = -1.0) = 0;
+    virtual std::vector<uint8_t> wait_for_recoverable_control_reply(uint64_t sequence, double timeout_s) {
+        return wait_for_reply(remote_l3::FrameType::CONTROL_REPLY, sequence, timeout_s);
+    }
     virtual double command_timeout_s() const { return 30.0; }
     virtual void submit_progress_frame(const std::vector<uint8_t> &frame) = 0;
     virtual bool supports_deferred_progress() const { return false; }
