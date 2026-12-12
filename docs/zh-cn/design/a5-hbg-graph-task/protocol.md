@@ -26,7 +26,7 @@ CntNotify DONE 与后续其他 STARS Wait 均须保持本页的 epoch、MIX/sync
 
 1. Host 绑定日历镜像、Call、依赖计数和本轮生命周期 CntNotify。每个 AIC/AIV 在上报物理身份前采样生命周期字。有 MIX 时，AIV0 先完成本簇 SSBUF 信号初始化。
 2. AICPU 收齐并校验报告，准备就绪后由 leader 向生命周期 CntNotify 的 SET 地址写入下一偶数代 START。各核观察到新代后按各自日历执行，逐行满足依赖和会合条件。
-3. AICPU 在同一地址发布本代 EXIT。已接纳的核将本核 teardown 请求中的 nonce 回写 COND。分区收齐应答或到达截止时间后，逐核释放应答匹配的核。缺失窗口或应答时保留仍可能被使用的 backing。
+3. AICPU 在同一地址发布本代 EXIT。已开工核在等待 EXIT 前已刷回非零工作时间窗口端点（空闲核沿用启动时已刷回的 `{0, 0}`），看到 EXIT 后各核仅需将本代 EXIT 写入 GM `Handshake::retired_lifecycle`、单次刷回并等待 `post_close_release`（非日历与 TMR 走 COND nonce）。分区收齐应答或到达截止时间后，逐核释放应答匹配的核并清零其 `retired_lifecycle`；缺失窗口或应答时保留仍可能被使用的 backing。
 
 [现行启动与失败清退](../../a5-hbg-aicore-walkthrough/01-initialization.md)
 

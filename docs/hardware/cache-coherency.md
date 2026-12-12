@@ -256,11 +256,14 @@ neither the premise nor the two edges above settle it. See
 
 The AICore reads the release word with `acknowledge_aicore_cond_nonce_and_wait`
 or `publish_aicore_epoch_and_wait` in
-`src/a2a3/platform/onboard/aicore/inner_kernel.h`: bypass `ld_dev` loads followed
-by a final `dsb(DSB_DDR)`. The release word is permission-to-return. It shares an
+`src/a2a3/platform/onboard/aicore/inner_kernel.h` (or directly via
+`wait_for_post_close_release` after publishing `Handshake::retired_lifecycle` in
+A5 HBG Calendar mode): bypass `ld_dev` loads followed by a final
+`dsb(DSB_DDR)`. The release word is permission-to-return. It shares an
 AICPU-owned 64-byte line with `exit_request`. AICore publishes its response in
-COND for the nonce protocol, or in its separate report line for stamped TMR;
-no GM ACK field or AICore writeback shares the CPU-owned control line.
+COND for the nonce protocol, in `retired_epoch` for stamped A2/A3 TMR, or in
+`Handshake::retired_lifecycle` for A5 HBG Calendar; no GM ACK field or AICore
+writeback shares the CPU-owned control line.
 `AicoreTeardownControl` has 64-byte size and alignment and requires matching
 host, AICPU and AICore builds.
 
@@ -294,11 +297,44 @@ still requires serialized execution or confirmed recovery. The retirement
 owner invalidates the startup report after acknowledgement, before a successor
 can reuse it. Host, AICPU and Core must be built with the same protocol.
 
+#### A5 HBG Calendar exit
+
+In A5 HBG Calendar mode (`lifecycle_notify_ != nullptr`), each core echoes the
+full EXIT generation in `Handshake::retired_lifecycle`. This word occupies
+offset 48 of the core's 64-byte report line.
+
+At startup the core clears the ACK and both work-window endpoints. It orders
+these stores and the identity fields before publishing a nonzero `aicore_done`
+with `OUT_OF_ORDER_STORE_BARRIER()`. A native launch orders `aicore_done`
+before `report_epoch` with a second barrier. The core writes back the line once
+with `dcci(SINGLE_CACHE_LINE, CACHELINE_OUT)` followed by `dsb(0)`. A replay
+can reuse the epoch, so it still needs a fresh `aicore_done`.
+
+After executing work, a `Start` lane writes back any nonzero work-window
+endpoints and waits for the writeback to finish before polling for EXIT.
+Idle lanes retain the zero endpoints from startup. A lane that observes
+EXIT before START skips execution. Each accepted lane stores the observed
+EXIT word in `retired_lifecycle`, writes back the report line, drains the
+writeback and bypass-polls its own `post_close_release`. A rejected lane
+acknowledges through its separate rejection slot.
+
+AICPU clears the release gates before START or early EXIT. It broadcasts
+EXIT before calling `platform_retire_calendar_handshake_group`. The helper
+checks each ACK with relaxed atomic loads against the exact broadcast word
+(`lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT` on normal shutdown). Once
+all cores match or the shared deadline expires, the helper issues
+`std::atomic_thread_fence(std::memory_order_acq_rel)` and `rmb()` once for
+the group. It sets `post_close_release` to 1 with a relaxed atomic store
+for each matching core. Calendar retirement skips register window closure
+and readback. AICPU clears the ACK when invalidating a released report,
+including on startup abort. Unacknowledged cores remain with host recovery.
+
 #### COND nonce fallback
 
-A2/A3 HBG, unstamped A2/A3 TMR and A5 HBG/TMR retain the COND nonce path
-through `platform_retire_aicore_group`. On these paths native report epochs
-commit the physical-core report independently of the exit nonce.
+A2/A3 HBG, unstamped A2/A3 TMR, A5 TMR, and non-calendar A5 HBG fallback runs
+(`lifecycle_notify_ == nullptr`) retain the COND nonce path through
+`platform_retire_aicore_group`. On these paths native report epochs commit the
+physical-core report independently of the exit nonce.
 
 | Order | AICPU | AICore |
 | ----- | ----- | ------ |
@@ -314,18 +350,17 @@ Selection uses the actual target's old COND, rather than a global launch parity:
 a physical core can skip intervening launches. Only this physical core writes
 its COND, and a uniquely claimed retirement publishes one request.
 
-A5 HBG resident shutdown can broadcast EXIT before the partition's retirement
-helper publishes its request. The Core waits for the reserved request before
-echoing it; this ordering does not require a second protocol or a request
-update. Its pre-READY failure and local-watchdog paths wait for actual AICPU
-DMB EXIT before reading the control, because AICPU resets it before that signal.
-Thus a prior request or RELEASE cannot let an early failure acknowledge or return.
+Non-calendar A5 HBG fallback paths accept EXIT before the request arrives by
+waiting for the request without requiring a second protocol. Early-failure
+paths on `platform_retire_aicore_group` wait for actual AICPU EXIT before
+reading the reused control because AICPU resets it before that signal; thus a
+prior request or RELEASE cannot let an early failure acknowledge or return.
 
-The Core's completion barrier precedes the request load and dependent COND
-write. AICPU accepts the MMIO nonce match itself; there is no following GM ACK
-load, ACK-line invalidate, or AICore ACK-line initialization/writeback.
-The a2a3 descriptor retains its Host DMA maintenance below; A5 uses
-completion ordering without descriptor-wide cache operations.
+On COND nonce paths, the Core's completion barrier precedes the request load
+and dependent COND write, and AICPU accepts the MMIO nonce match directly
+without a following GM ACK load. The a2a3 descriptor retains its Host DMA
+maintenance below; A5 uses completion ordering without descriptor-wide cache
+operations.
 
 The protocol proves a response to this retirement request without requiring an IDLE
 observation. A silent core retains EXIT, its open window and its closed return

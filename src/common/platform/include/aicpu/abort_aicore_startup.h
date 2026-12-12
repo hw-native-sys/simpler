@@ -18,8 +18,8 @@
 #include "common/unified_log.h"
 #include "runtime.h"
 
-// Stamped A2/A3 TMR cores acknowledge even an entry rejection through their
-// report. Runtimes without that ACK field use the COND nonce protocol.
+// Register-path startup abort uses retired_epoch for stamped A2/A3 TMR
+// and a COND nonce otherwise. A5 HBG Calendar uses a separate GM ACK.
 template <typename Target, typename Report>
 inline auto startup_abort_target(uint64_t reg, AicoreTeardownControl *gate, Report *report, uint64_t epoch)
     -> decltype(Target{reg, gate, &report->retired_epoch, epoch}) {
@@ -34,23 +34,40 @@ inline Target startup_abort_target(uint64_t reg, AicoreTeardownControl *gate, co
 #ifdef SIMPLER_HAS_AICORE_SOC_SRAM_LIFECYCLE
 namespace simpler::startup_abort {
 
-struct CalendarLifecycle {
-    volatile uint32_t *notify;
-    uint32_t *rejected;
-};
-
-template <typename Descriptor>
-auto calendar_lifecycle(const Descriptor &dev, int)
-    -> decltype(dev.scheduler_bootstrap.lifecycle_notify_address, CalendarLifecycle{}) {
-    return {
-        reinterpret_cast<volatile uint32_t *>(dev.scheduler_bootstrap.lifecycle_notify_address),
-        reinterpret_cast<uint32_t *>(dev.scheduler_bootstrap.rejected_exit_address),
-    };
+template <typename RuntimeType, typename GateType>
+inline auto try_retire_calendar_handshake(
+    RuntimeType *rt, const int32_t *ids, size_t count, GateType *gates, bool *released, int32_t &retire_rc, int
+) -> decltype(rt->dev.scheduler_bootstrap.lifecycle_notify_address, &rt->get_workers()[0].retired_lifecycle, bool{}) {
+    auto *notify = reinterpret_cast<volatile uint32_t *>(rt->dev.scheduler_bootstrap.lifecycle_notify_address);
+    if (notify == nullptr) return false;
+    const int32_t total = rt->dev.worker_count;
+    auto *rejected = reinterpret_cast<uint32_t *>(rt->dev.scheduler_bootstrap.rejected_exit_address);
+    const uint32_t previous = __atomic_load_n(notify, __ATOMIC_RELAXED);
+    const uint32_t exit = ((previous + 2U) & AICORE_LIFECYCLE_GENERATION_MASK) | AICORE_LIFECYCLE_EXIT_BIT;
+    AicoreHandshakeExitTarget hs_targets[PLATFORM_MAX_CORES];
+    bool has_target[PLATFORM_MAX_CORES]{};
+    for (size_t i = 0; i < count; ++i) {
+        has_target[ids[i]] = true;
+        hs_targets[i] = {&rt->get_workers()[ids[i]].retired_lifecycle, &gates[ids[i]]};
+    }
+    if (rejected != nullptr) {
+        for (int32_t i = 0; i < total; ++i) {
+            if (!has_target[i]) __atomic_store_n(&rejected[i], exit, __ATOMIC_RELEASE);
+        }
+        cache_flush_range(rejected, total * sizeof(*rejected));
+    }
+    publish_aicore_lifecycle_word(notify, exit);
+    retire_rc =
+        platform_retire_calendar_handshake_group(hs_targets, count, exit, platform_aicore_exit_deadline(), released);
+    for (size_t i = 0; i < count; ++i) {
+        if (released[i]) rt->get_workers()[ids[i]].retired_lifecycle = 0;
+    }
+    return true;
 }
 
-template <typename Descriptor>
-CalendarLifecycle calendar_lifecycle(const Descriptor &, long) {
-    return {};
+template <typename RuntimeType, typename GateType>
+inline bool try_retire_calendar_handshake(RuntimeType *, const int32_t *, size_t, GateType *, bool *, int32_t &, long) {
+    return false;
 }
 
 }  // namespace simpler::startup_abort
@@ -70,8 +87,8 @@ inline int32_t abort_aicore_startup(Runtime *runtime, uint64_t regs_base, uint64
         gates[i] = {};
     wmb();
 
-    AicoreExitTarget targets[PLATFORM_MAX_CORES];
-    int32_t ids[PLATFORM_MAX_CORES];
+    uint64_t reg_addrs[PLATFORM_MAX_CORES]{};
+    int32_t ids[PLATFORM_MAX_CORES]{};
     bool observed[PLATFORM_MAX_CORES]{};
     size_t count = 0;
     int32_t remaining = total;
@@ -89,44 +106,34 @@ inline int32_t abort_aicore_startup(Runtime *runtime, uint64_t regs_base, uint64
             // the same physical register window.
             bool duplicate = false;
             for (size_t j = 0; j < count; ++j)
-                duplicate |= targets[j].reg_addr == regs[physical];
+                duplicate |= reg_addrs[j] == regs[physical];
             if (duplicate) continue;
-            // `i` indexes both runtime->get_workers() and teardown_gates. The
-            // core-side exit path acknowledges through teardown_gates[block_idx],
-            // so this path relies on the launch block index and the worker report
-            // index being the same, as the normal retirement path does.
-            targets[count] = startup_abort_target<AicoreExitTarget>(regs[physical], &gates[i], report, epoch);
+            reg_addrs[count] = regs[physical];
             ids[count++] = i;
         }
     } while (remaining != 0 && get_sys_cnt_aicpu() <= discovery_deadline);
 
-#ifdef SIMPLER_HAS_AICORE_SOC_SRAM_LIFECYCLE
-    const auto lifecycle = simpler::startup_abort::calendar_lifecycle(runtime->dev, 0);
-    if (lifecycle.notify != nullptr) {
-        const uint32_t previous = __atomic_load_n(lifecycle.notify, __ATOMIC_RELAXED);
-        const uint32_t exit = ((previous + 2U) & AICORE_LIFECYCLE_GENERATION_MASK) | AICORE_LIFECYCLE_EXIT_BIT;
-        bool has_target[PLATFORM_MAX_CORES]{};
-        for (size_t i = 0; i < count; ++i) {
-            has_target[ids[i]] = true;
-            targets[i].uses_dispatch_register = false;
-        }
-        if (lifecycle.rejected != nullptr) {
-            for (int32_t i = 0; i < total; ++i) {
-                if (!has_target[i]) __atomic_store_n(&lifecycle.rejected[i], exit, __ATOMIC_RELEASE);
-            }
-            cache_flush_range(lifecycle.rejected, total * sizeof(*lifecycle.rejected));
-        }
-        publish_aicore_lifecycle_word(lifecycle.notify, exit);
-    } else
-#endif
-    // Unlike normal initialization, this must not publish IDLE: the core must
-    // see EXIT before touching any uninitialized task/profiling state.
-    {
-        for (size_t i = 0; i < count; ++i)
-            platform_open_aicore_exit_window(targets[i].reg_addr);
-    }
     bool released[PLATFORM_MAX_CORES];
-    const int32_t retire_rc = platform_retire_aicore_group(targets, count, platform_aicore_exit_deadline(), released);
+    int32_t retire_rc = 0;
+    bool retired_calendar = false;
+#ifdef SIMPLER_HAS_AICORE_SOC_SRAM_LIFECYCLE
+    retired_calendar =
+        simpler::startup_abort::try_retire_calendar_handshake(runtime, ids, count, gates, released, retire_rc, 0);
+#endif
+    // Unlike normal initialization, register fallback must not publish IDLE: the
+    // core must see EXIT before touching any uninitialized task/profiling state.
+    if (!retired_calendar) {
+        AicoreExitTarget targets[PLATFORM_MAX_CORES];
+        for (size_t i = 0; i < count; ++i) {
+            // `ids[i]` indexes both runtime->get_workers() and teardown_gates; keep
+            // the launch block index and worker report index aligned.
+            targets[i] = startup_abort_target<AicoreExitTarget>(
+                reg_addrs[i], &gates[ids[i]], &runtime->get_workers()[ids[i]], epoch
+            );
+            platform_open_aicore_exit_window(targets[i].reg_addr);
+        }
+        retire_rc = platform_retire_aicore_group(targets, count, platform_aicore_exit_deadline(), released);
+    }
     for (size_t i = 0; i < count; ++i) {
         if (!released[i]) continue;
         auto *report = &runtime->get_workers()[ids[i]];

@@ -29,10 +29,10 @@ capacity, completion and defer details.
 
 | Storage | Run data |
 | ------- | -------- |
-| GM | Graph images, compact task and argument image, per-lane calendar and binding tables, deferred registrations, sampled timing and diagnostic buffers |
+| GM | Graph images, compact task and argument image, per-lane calendar and binding tables, deferred registrations, `Handshake::retired_lifecycle`, sampled timing and diagnostic buffers |
 | SSBUF | Per-cluster rendezvous, current block context and the lane's defer marker |
 | SoC SRAM | DONE, START and boundary counters, including sticky defer bits |
-| SPR | Core launch and acknowledged exit |
+| SPR | Core launch and fallback `COND` nonce quiescence acknowledgement (non-calendar runs and TMR) |
 
 The task window covers all top-level submissions. Each Graph uses one outer
 slot, and its children get storage in the invocation's graph heap. Bind

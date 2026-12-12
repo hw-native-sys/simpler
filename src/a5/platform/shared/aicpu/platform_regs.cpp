@@ -18,6 +18,7 @@
  *   onboard/aicpu/inner_platform_regs.cpp -- direct MMIO offset for hardware
  */
 
+#include <atomic>
 #include <cstdint>
 #include "aicpu/device_time.h"
 #include "aicpu/platform_regs.h"
@@ -99,7 +100,7 @@ int32_t platform_retire_aicore_group(const AicoreExitTarget *targets, size_t cou
     // drain concurrently and a dead core's wait does not serialize behind the
     // cores ahead of it.
     for (size_t i = 0; i < count; ++i) {
-        if (targets[i].uses_dispatch_register) platform_signal_aicore_exit(targets[i].reg_addr);
+        platform_signal_aicore_exit(targets[i].reg_addr);
     }
     wmb();
 
@@ -131,7 +132,7 @@ int32_t platform_retire_aicore_group(const AicoreExitTarget *targets, size_t cou
     int32_t rc = 0;
     for (size_t i = 0; i < count; ++i) {
         if (acknowledged[i]) {
-            if (targets[i].uses_dispatch_register) platform_close_aicore_window(targets[i].reg_addr);
+            platform_close_aicore_window(targets[i].reg_addr);
         } else {
             rc = -1;
         }
@@ -148,6 +149,50 @@ int32_t platform_retire_aicore_group(const AicoreExitTarget *targets, size_t cou
     if (released != nullptr) {
         for (size_t i = 0; i < count; ++i)
             released[i] = acknowledged[i];
+    }
+    return rc;
+}
+
+int32_t platform_retire_calendar_handshake_group(
+    const AicoreHandshakeExitTarget *targets, size_t count, uint32_t expected_exit_signal, uint64_t deadline,
+    bool *released
+) {
+    if (released != nullptr) {
+        const size_t reportable = count < PLATFORM_MAX_CORES ? count : PLATFORM_MAX_CORES;
+        for (size_t i = 0; i < reportable; ++i)
+            released[i] = false;
+    }
+    if (count > PLATFORM_MAX_CORES || (count != 0 && targets == nullptr) || expected_exit_signal == 0) return -1;
+    if (count == 0) return 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (targets[i].retired_lifecycle == nullptr || targets[i].teardown == nullptr) return -1;
+    }
+
+    bool acknowledged[PLATFORM_MAX_CORES]{};
+    size_t remaining = count;
+    while (remaining != 0) {
+        for (size_t i = 0; i < count; ++i) {
+            if (acknowledged[i]) continue;
+            if (__atomic_load_n(targets[i].retired_lifecycle, __ATOMIC_RELAXED) == expected_exit_signal) {
+                acknowledged[i] = true;
+                --remaining;
+            }
+        }
+        if (remaining == 0 || get_sys_cnt_aicpu() > deadline) break;
+        SPIN_WAIT_HINT();
+    }
+    // Acquire before reading handshake data; release before post_close_release stores.
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    rmb();
+
+    int32_t rc = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (acknowledged[i]) {
+            __atomic_store_n(&targets[i].teardown->post_close_release, AICORE_POST_CLOSE_RELEASE, __ATOMIC_RELAXED);
+        } else {
+            rc = -1;
+        }
+        if (released != nullptr) released[i] = acknowledged[i];
     }
     return rc;
 }

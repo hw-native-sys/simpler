@@ -14,10 +14,15 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <thread>
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 
 #include "aicore/aicore.h"
 #include "aicore/aicore_profiling_state.h"
@@ -49,6 +54,38 @@ bool wait_until(Predicate predicate, std::chrono::milliseconds budget) {
     return true;
 }
 
+#if defined(__linux__)
+struct PollProbe {
+    pthread_t worker_thread{};
+    const volatile uint32_t *required_ack{nullptr};
+    uint32_t expected_ack{0};
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool pause{false};
+    unsigned visits{0};
+    unsigned resumed{0};
+    bool returned{false};
+};
+
+static std::atomic<PollProbe *> wait_poll_probe{nullptr};
+
+extern "C" int __real_sched_yield();
+extern "C" int __wrap_sched_yield() {
+    auto *probe = wait_poll_probe.load(std::memory_order_acquire);
+    if (probe == nullptr || !pthread_equal(pthread_self(), probe->worker_thread)) return __real_sched_yield();
+    if (probe->required_ack != nullptr && __atomic_load_n(probe->required_ack, __ATOMIC_ACQUIRE) != probe->expected_ack)
+        return __real_sched_yield();
+    std::unique_lock<std::mutex> lock(probe->mutex);
+    if (!probe->pause) return __real_sched_yield();
+    const unsigned visit = ++probe->visits;
+    probe->changed.notify_all();
+    probe->changed.wait(lock, [&] {
+        return !probe->pause || probe->resumed >= visit;
+    });
+    return 0;
+}
+#endif
+
 // The subprocess bounds withheld EXIT/request/release without leaking a spinner.
 enum class ControlBase { VALID, ABSENT, MISALIGNED };
 
@@ -63,6 +100,9 @@ void check_exit(uint64_t epoch, CoreType type, uint32_t old_cond, ControlBase ba
     auto &gate = runtime->get_teardown_gates()[0];
     gate.exit_request = AICORE_EXIT_NONCE_0;
     gate.post_close_release = AICORE_POST_CLOSE_RELEASE;
+    auto &worker_report = runtime->get_workers()[0];
+    // Pre-seed stale exit acknowledgement to prove startup clears it before reporting ready.
+    worker_report.retired_lifecycle = 0x12345679U;
     uint64_t control_address = reinterpret_cast<uint64_t>(&control);
     if (base == ControlBase::ABSENT) control_address = 0;
     if (base == ControlBase::MISALIGNED) ++control_address;
@@ -72,37 +112,66 @@ void check_exit(uint64_t epoch, CoreType type, uint32_t old_cond, ControlBase ba
         reinterpret_cast<uint64_t>(control.rejected_exit)
     );
     std::atomic<bool> returned{false};
+#if defined(__linux__)
+    PollProbe probe;
+    {
+        std::lock_guard<std::mutex> lock(probe.mutex);
+        probe.pause = true;
+    }
+    std::thread worker([&] {
+        probe.worker_thread = pthread_self();
+        wait_poll_probe.store(&probe, std::memory_order_release);
+        aicore_execute(runtime.get(), 0, type);
+        wait_poll_probe.store(nullptr, std::memory_order_release);
+        returned.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(probe.mutex);
+        probe.returned = true;
+        probe.changed.notify_all();
+    });
+#else
     std::thread worker([&] {
         aicore_execute(runtime.get(), 0, type);
         returned.store(true, std::memory_order_release);
     });
+#endif
     if (!wait_until(
             [&] {
-                return aicore_report_accepted(&runtime->get_workers()[0], epoch);
+                return aicore_report_accepted(&worker_report, epoch);
             },
             std::chrono::seconds(2)
         ))
         std::_Exit(10);
-    if (wait_until(
-            [&] {
-                return returned.load(std::memory_order_acquire);
-            },
-            std::chrono::milliseconds(20)
-        ))
-        std::_Exit(12);
+    if (__atomic_load_n(&worker_report.retired_lifecycle, __ATOMIC_ACQUIRE) != 0U) std::_Exit(11);
+#if defined(__linux__)
+    {
+        std::unique_lock<std::mutex> lock(probe.mutex);
+        if (!probe.changed.wait_for(lock, std::chrono::seconds(2), [&] {
+                return probe.visits >= 1 || probe.returned;
+            }))
+            std::_Exit(12);
+        if (probe.returned) std::_Exit(12);
+        probe.pause = false;
+        probe.changed.notify_all();
+    }
+#endif
     if (read_reg(address, RegId::COND) != old_cond) std::_Exit(13);
 
     // The production owners reset both words before READY or their first EXIT.
     std::memset(&gate, 0, sizeof(gate));
     wmb();
-    const AicoreExitTarget target{address, &gate, false};
+    const AicoreHandshakeExitTarget target{&worker_report.retired_lifecycle, &gate};
     std::atomic<int32_t> result{-2};
     std::thread caller([&] {
         result.store(
-            platform_retire_aicore_group(&target, 1, platform_aicore_exit_deadline()), std::memory_order_release
+            platform_retire_calendar_handshake_group(
+                &target, 1, AICORE_LIFECYCLE_EXIT_BIT, platform_aicore_exit_deadline()
+            ),
+            std::memory_order_release
         );
     });
-    if (result.load(std::memory_order_acquire) != -2 || gate.post_close_release != 0) std::_Exit(15);
+    if (result.load(std::memory_order_acquire) != -2 ||
+        __atomic_load_n(&gate.post_close_release, __ATOMIC_ACQUIRE) != 0)
+        std::_Exit(15);
     publish_aicore_lifecycle_word(&lifecycle, AICORE_LIFECYCLE_EXIT_BIT);
     if (!wait_until(
             [&] {
@@ -114,7 +183,8 @@ void check_exit(uint64_t epoch, CoreType type, uint32_t old_cond, ControlBase ba
     caller.join();
     worker.join();
     if (result.load() != 0 || read_reg(address, RegId::DATA_MAIN_BASE) != 0U ||
-        gate.post_close_release != AICORE_POST_CLOSE_RELEASE || read_reg(address, RegId::COND) != gate.exit_request)
+        gate.post_close_release != AICORE_POST_CLOSE_RELEASE || read_reg(address, RegId::COND) != old_cond ||
+        worker_report.retired_lifecycle != AICORE_LIFECYCLE_EXIT_BIT)
         std::_Exit(17);
     std::_Exit(0);
 }
@@ -203,10 +273,16 @@ void check_calendar_worker(int worker_id, CoreType type, bool assigned, bool exi
     }
     publish_aicore_lifecycle_word(&lifecycle, 2 | AICORE_LIFECYCLE_EXIT_BIT);
     auto &gate = runtime->get_teardown_gates()[worker_id];
-    const AicoreExitTarget target{address, &gate, false};
-    if (platform_retire_aicore_group(&target, 1, platform_aicore_exit_deadline()) != 0) std::_Exit(23);
+    auto &worker_report = runtime->get_workers()[worker_id];
+    const AicoreHandshakeExitTarget target{&worker_report.retired_lifecycle, &gate};
+    if (platform_retire_calendar_handshake_group(
+            &target, 1, 2U | AICORE_LIFECYCLE_EXIT_BIT, platform_aicore_exit_deadline()
+        ) != 0)
+        std::_Exit(23);
     worker.join();
-    if (gate.post_close_release != AICORE_POST_CLOSE_RELEASE || read_reg(address, RegId::COND) != gate.exit_request)
+    const uint32_t expected_cond = exit_before_admission ? AICORE_EXIT_NONCE_0 : AICORE_IDLE_VALUE;
+    if (gate.post_close_release != AICORE_POST_CLOSE_RELEASE || read_reg(address, RegId::COND) != expected_cond ||
+        worker_report.retired_lifecycle != (2U | AICORE_LIFECYCLE_EXIT_BIT))
         std::_Exit(24);
     const bool executed = assigned && !exit_before_admission;
     if (control.lane_error != 0 || arguments.args[0] != static_cast<uint64_t>(executed) ||
@@ -214,6 +290,280 @@ void check_calendar_worker(int worker_id, CoreType type, bool assigned, bool exi
         std::_Exit(25);
     std::_Exit(0);
 }
+
+void check_calendar_handshake_exit(
+    int worker_id, CoreType type, bool assigned, bool pre_start_retire, bool rejected_retire = false
+) {
+    using namespace simpler::percounter;
+    constexpr int clusters = 32;
+    constexpr int workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
+    struct Calendar {
+        CalendarRangeHeader header;
+        CalendarLane lanes[workers];
+        CalendarExecutionRow row;
+        CalendarDispatch dispatch;
+        CalendarExecutionExtra extra;
+    };
+    struct Image {
+        PercounterControl control;
+        pto2::resident::AsyncGroupData groups[workers];
+        Calendar calendar;
+    } image{};
+    auto &control = image.control;
+    control.cluster_count = clusters;
+    control.aiv_per_cluster = PLATFORM_AIV_CORES_PER_BLOCKDIM;
+    control.async_groups_offset = offsetof(Image, groups);
+    control.calendar_offset = offsetof(Image, calendar);
+    control.image_bytes = sizeof(image);
+    auto &calendar = image.calendar;
+    calendar.header.worker_count = workers;
+    calendar.header.lanes_offset = offsetof(Calendar, lanes);
+    calendar.header.source_bytes = sizeof(Calendar);
+    calendar.header.execution_bytes = sizeof(Calendar);
+    if (assigned) {
+        calendar.lanes[worker_id].rows_offset = offsetof(Calendar, row);
+        calendar.lanes[worker_id].row_count = 1;
+        calendar.lanes[worker_id].business_end = 1;
+    }
+    calendar.row.dispatch_and_barriers = offsetof(Calendar, dispatch);
+    calendar.row.block_count = 1;
+    DispatchPayload arguments{};
+    auto kernel = +[](int64_t *args) {
+        __atomic_fetch_add(args, INT64_C(1), __ATOMIC_RELEASE);
+    };
+    calendar.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
+    calendar.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
+    calendar.dispatch.extra_offset = offsetof(Calendar, extra);
+
+    auto runtime = std::make_unique<Runtime>();
+    runtime->set_worker_count(workers);
+    alignas(32) uint32_t lifecycle = 0;
+    runtime->publish_scheduler_bootstrap(
+        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&control), reinterpret_cast<uint64_t>(&lifecycle),
+        reinterpret_cast<uint64_t>(control.rejected_exit)
+    );
+    if (!assigned) {
+        runtime->dev.scheduler_bootstrap.calendar_worker_limits = 0;
+    }
+    const uint64_t address = reinterpret_cast<uint64_t>(registers.data());
+    write_reg(address, RegId::COND, AICORE_EXIT_NONCE_0);
+    report_epoch = 42;
+    auto &worker_report = runtime->get_workers()[worker_id];
+    worker_report.retired_lifecycle = 0xBEEF0001U;
+    std::thread worker([&] {
+        aicore_execute(runtime.get(), worker_id, type);
+    });
+    if (!wait_until(
+            [&] {
+                return aicore_report_accepted(&worker_report, report_epoch);
+            },
+            std::chrono::seconds(2)
+        ))
+        std::_Exit(30);
+    if (__atomic_load_n(&worker_report.retired_lifecycle, __ATOMIC_ACQUIRE) != 0U) std::_Exit(31);
+
+    auto &gate = runtime->get_teardown_gates()[worker_id];
+    constexpr uint32_t kExitSignal = 2U | AICORE_LIFECYCLE_EXIT_BIT;
+    if (rejected_retire) {
+        __atomic_store_n(&control.rejected_exit[worker_id], kExitSignal, __ATOMIC_RELEASE);
+        publish_aicore_lifecycle_word(&lifecycle, kExitSignal);
+        worker.join();
+        if (__atomic_load_n(&control.rejected_exit[worker_id], __ATOMIC_ACQUIRE) != 0U) std::_Exit(32);
+        if (worker_report.retired_lifecycle != 0U) std::_Exit(33);
+        std::_Exit(0);
+    }
+    if (pre_start_retire) {
+        publish_aicore_lifecycle_word(&lifecycle, kExitSignal);
+        const AicoreHandshakeExitTarget target{&worker_report.retired_lifecycle, &gate};
+        if (platform_retire_calendar_handshake_group(&target, 1, kExitSignal, platform_aicore_exit_deadline()) != 0)
+            std::_Exit(34);
+        worker.join();
+        if (gate.post_close_release != AICORE_POST_CLOSE_RELEASE ||
+            read_reg(address, RegId::COND) != AICORE_EXIT_NONCE_0 || worker_report.retired_lifecycle != kExitSignal)
+            std::_Exit(35);
+        std::_Exit(0);
+    }
+
+    publish_aicore_lifecycle_word(&lifecycle, 2);
+    if (!wait_until(
+            [&] {
+                return read_reg(address, RegId::COND) == AICORE_IDLE_VALUE;
+            },
+            std::chrono::seconds(2)
+        ))
+        std::_Exit(36);
+    if (assigned && !wait_until(
+                        [&] {
+                            return __atomic_load_n(&arguments.args[0], __ATOMIC_ACQUIRE) == 1;
+                        },
+                        std::chrono::seconds(2)
+                    ))
+        std::_Exit(37);
+    publish_aicore_lifecycle_word(&lifecycle, kExitSignal);
+
+    const AicoreHandshakeExitTarget target{&worker_report.retired_lifecycle, &gate};
+    if (platform_retire_calendar_handshake_group(&target, 1, kExitSignal, platform_aicore_exit_deadline()) != 0)
+        std::_Exit(38);
+    worker.join();
+    if (gate.post_close_release != AICORE_POST_CLOSE_RELEASE || read_reg(address, RegId::COND) != AICORE_IDLE_VALUE ||
+        worker_report.retired_lifecycle != kExitSignal)
+        std::_Exit(39);
+    std::_Exit(0);
+}
+
+#if defined(__linux__)
+void check_same_epoch_replay_and_release_wait(int worker_id, CoreType type, bool pre_start_retire) {
+    using namespace simpler::percounter;
+    constexpr int clusters = 2;
+    constexpr int workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
+    struct Calendar {
+        CalendarRangeHeader header;
+        CalendarLane lanes[workers];
+        CalendarExecutionRow row;
+        CalendarDispatch dispatch;
+        CalendarExecutionExtra extra;
+    };
+    struct Image {
+        PercounterControl control;
+        pto2::resident::AsyncGroupData groups[workers];
+        Calendar calendar;
+    } image{};
+    auto &control = image.control;
+    control.cluster_count = clusters;
+    control.aiv_per_cluster = PLATFORM_AIV_CORES_PER_BLOCKDIM;
+    control.async_groups_offset = offsetof(Image, groups);
+    control.calendar_offset = offsetof(Image, calendar);
+    control.image_bytes = sizeof(image);
+    auto &calendar = image.calendar;
+    calendar.header.worker_count = workers;
+    calendar.header.lanes_offset = offsetof(Calendar, lanes);
+    calendar.header.source_bytes = sizeof(Calendar);
+    calendar.header.execution_bytes = sizeof(Calendar);
+    calendar.lanes[worker_id].rows_offset = offsetof(Calendar, row);
+    calendar.lanes[worker_id].row_count = 1;
+    calendar.lanes[worker_id].business_end = 1;
+    calendar.row.dispatch_and_barriers = offsetof(Calendar, dispatch);
+    calendar.row.block_count = 1;
+    DispatchPayload arguments{};
+    auto kernel = +[](int64_t *args) {
+        __atomic_fetch_add(args, INT64_C(1), __ATOMIC_RELEASE);
+    };
+    calendar.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
+    calendar.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
+    calendar.dispatch.extra_offset = offsetof(Calendar, extra);
+
+    auto runtime = std::make_unique<Runtime>();
+    runtime->set_worker_count(workers);
+    alignas(32) uint32_t lifecycle = 1;
+    runtime->publish_scheduler_bootstrap(
+        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&control), reinterpret_cast<uint64_t>(&lifecycle),
+        reinterpret_cast<uint64_t>(control.rejected_exit)
+    );
+    const uint64_t address = reinterpret_cast<uint64_t>(registers.data());
+    constexpr uint64_t kEpoch = 42;
+    constexpr uint32_t kExitSignal = 2U | AICORE_LIFECYCLE_EXIT_BIT;
+    report_epoch = kEpoch;
+    auto &worker_report = runtime->get_workers()[worker_id];
+    auto &gate = runtime->get_teardown_gates()[worker_id];
+    worker_report.report_epoch = kEpoch;
+    worker_report.retired_lifecycle = kExitSignal;
+
+    for (int round = 0; round < 2; ++round) {
+        __atomic_store_n(&arguments.args[0], INT64_C(0), __ATOMIC_RELEASE);
+        control.lane_error = 0;
+        write_reg(address, RegId::COND, AICORE_EXIT_NONCE_0);
+        std::memset(&gate, 0, sizeof(gate));
+        __atomic_store_n(&lifecycle, 1U, __ATOMIC_RELEASE);
+        if (round > 0) aicore_invalidate_retired_report(&worker_report);
+
+        PollProbe probe;
+        probe.required_ack = &worker_report.retired_lifecycle;
+        probe.expected_ack = kExitSignal;
+        std::thread worker([&] {
+            probe.worker_thread = pthread_self();
+            wait_poll_probe.store(&probe, std::memory_order_release);
+            aicore_execute(runtime.get(), worker_id, type);
+            wait_poll_probe.store(nullptr, std::memory_order_release);
+            std::lock_guard<std::mutex> lock(probe.mutex);
+            probe.returned = true;
+            probe.changed.notify_all();
+        });
+        if (!wait_until(
+                [&] {
+                    return aicore_report_accepted(&worker_report, kEpoch);
+                },
+                std::chrono::seconds(2)
+            ))
+            std::_Exit(40 + round);
+        if (__atomic_load_n(&worker_report.retired_lifecycle, __ATOMIC_ACQUIRE) != 0U) std::_Exit(42 + round);
+        if (__atomic_load_n(&worker_report.work_start_cycle, __ATOMIC_ACQUIRE) != 0U ||
+            __atomic_load_n(&worker_report.work_end_cycle, __ATOMIC_ACQUIRE) != 0U)
+            std::_Exit(44 + round);
+
+        if (!pre_start_retire) {
+            publish_aicore_lifecycle_word(&lifecycle, 2);
+            if (!wait_until(
+                    [&] {
+                        return read_reg(address, RegId::COND) == AICORE_IDLE_VALUE;
+                    },
+                    std::chrono::seconds(2)
+                ))
+                std::_Exit(46 + round);
+            if (!wait_until(
+                    [&] {
+                        return __atomic_load_n(&arguments.args[0], __ATOMIC_ACQUIRE) == 1;
+                    },
+                    std::chrono::seconds(2)
+                ))
+                std::_Exit(48 + round);
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(probe.mutex);
+            probe.pause = true;
+        }
+        publish_aicore_lifecycle_word(&lifecycle, kExitSignal);
+
+        std::unique_lock<std::mutex> lock(probe.mutex);
+        auto await_release_poll = [&](unsigned visit) {
+            if (!probe.changed.wait_for(lock, std::chrono::seconds(3), [&] {
+                    return probe.visits >= visit || probe.returned;
+                }))
+                std::_Exit(50 + round);
+            if (probe.returned || probe.visits != visit) std::_Exit(52 + round);
+            if (__atomic_load_n(&worker_report.retired_lifecycle, __ATOMIC_ACQUIRE) != kExitSignal)
+                std::_Exit(54 + round);
+        };
+        // Core published ACK and is actively waiting at post_close_release.
+        await_release_poll(1);
+        if (__atomic_load_n(&gate.post_close_release, __ATOMIC_ACQUIRE) != 0U) std::_Exit(56 + round);
+        if (!pre_start_retire && worker_report.work_end_cycle < worker_report.work_start_cycle) std::_Exit(58 + round);
+        if (!pre_start_retire && worker_report.work_start_cycle == 0U) std::_Exit(58 + round);
+
+        // Wrong release value must not release the core.
+        __atomic_store_n(&gate.post_close_release, 2U, __ATOMIC_RELEASE);
+        probe.resumed = 1;
+        probe.changed.notify_all();
+        await_release_poll(2);
+
+        __atomic_store_n(&gate.post_close_release, 0U, __ATOMIC_RELEASE);
+        const AicoreHandshakeExitTarget target{&worker_report.retired_lifecycle, &gate};
+        if (platform_retire_calendar_handshake_group(&target, 1, kExitSignal, platform_aicore_exit_deadline()) != 0)
+            std::_Exit(60 + round);
+        if (__atomic_load_n(&gate.post_close_release, __ATOMIC_ACQUIRE) != AICORE_POST_CLOSE_RELEASE || probe.returned)
+            std::_Exit(62 + round);
+        probe.pause = false;
+        probe.changed.notify_all();
+        if (!probe.changed.wait_for(lock, std::chrono::seconds(3), [&] {
+                return probe.returned;
+            }))
+            std::_Exit(64 + round);
+        lock.unlock();
+        worker.join();
+    }
+    std::_Exit(0);
+}
+#endif
 }  // namespace
 
 Runtime::Runtime() :
@@ -248,7 +598,7 @@ TEST(HbgNonceExitDeathTest, MissingOrMisalignedControlStillAcknowledgesCurrentEx
         EXPECT_EXIT(check_exit(42, CoreType::AIC, AICORE_EXIT_NONCE_0, base), testing::ExitedWithCode(0), "");
 }
 
-TEST(HbgNonceExitDeathTest, AcceptedAivSeeingExitSkipsItsKernelAndAcknowledgesCond) {
+TEST(HbgNonceExitDeathTest, AcceptedAivSeeingExitSkipsItsKernelAndAcknowledgesHandshake) {
     EXPECT_EXIT(check_calendar_worker(3, CoreType::AIV, true, true), testing::ExitedWithCode(0), "");
 }
 
@@ -258,3 +608,21 @@ TEST(HbgNonceExitDeathTest, CalendarWorkerLimitsPreserveExecutionAndRetirement) 
     EXPECT_EXIT(check_calendar_worker(3, CoreType::AIV, true), testing::ExitedWithCode(0), "");
     EXPECT_EXIT(check_calendar_worker(4, CoreType::AIV, false), testing::ExitedWithCode(0), "");
 }
+
+TEST(HbgNonceExitDeathTest, CalendarHandshakeExitCoversStartPreStartRetireAndRejected) {
+    EXPECT_EXIT(check_calendar_handshake_exit(0, CoreType::AIC, true, false), testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check_calendar_handshake_exit(35, CoreType::AIV, true, false), testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check_calendar_handshake_exit(1, CoreType::AIC, false, false), testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check_calendar_handshake_exit(0, CoreType::AIC, true, true), testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check_calendar_handshake_exit(75, CoreType::AIV, true, true), testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check_calendar_handshake_exit(0, CoreType::AIC, true, false, true), testing::ExitedWithCode(0), "");
+}
+
+#if defined(__linux__)
+TEST(HbgNonceExitDeathTest, SameEpochReplayClearsMatchingAckAndWaitsForRelease) {
+    EXPECT_EXIT(check_same_epoch_replay_and_release_wait(0, CoreType::AIC, false), testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check_same_epoch_replay_and_release_wait(3, CoreType::AIV, false), testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check_same_epoch_replay_and_release_wait(0, CoreType::AIC, true), testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check_same_epoch_replay_and_release_wait(3, CoreType::AIV, true), testing::ExitedWithCode(0), "");
+}
+#endif

@@ -57,7 +57,7 @@ public:
      *
      * The one fact that licenses reading what a core wrote or writing the
      * registers it counts with. Arrival at the run's completion gate does not
-     * establish it: a partition whose `platform_retire_aicore_group` reported
+     * establish it: a partition whose retirement helper reported
      * an unreleased core returns that failure and still arrives.
      */
     bool cores_retired() const {
