@@ -27,6 +27,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _region_counter_notify,
     _region_counter_test,
     _region_counter_wait,
+    _worker_host_mapped_region_bind_device,
     _worker_host_mapped_region_close,
     _worker_host_mapped_region_mapped_base,
 )
@@ -51,6 +52,9 @@ from .comm_endpoints import (
     SingleOwnerPlan,
     UnsupportedRegionPlan,
     parse_endpoint_path,
+)
+from .comm_endpoints import (
+    RegionPartKind as PlannedRegionPartKind,
 )
 from .comm_provider import (
     ProviderReleaseStatus,
@@ -363,6 +367,7 @@ class DelegatedSingleOwnerRegionShape:
     provider_path: bytes
     first_hop_child_id: int
     provider_device_id: int
+    provider_platform: str
 
     @property
     def worker_id(self) -> int:
@@ -879,7 +884,9 @@ def validate_single_owner_region_shape(ctx: MaterializationContext) -> Delegated
         )
     _validate_part(plan.payload, provider, consumer)
     _validate_part(plan.counter, provider, consumer)
-    first_hop_child_id, provider_device_id = _resolve_delegated_provider_route(ctx.worker, provider.path)
+    first_hop_child_id, provider_device_id, provider_platform = _resolve_delegated_provider_route(
+        ctx.worker, provider.path
+    )
     return DelegatedSingleOwnerRegionShape(
         provider=provider,
         consumer=consumer,
@@ -887,10 +894,11 @@ def validate_single_owner_region_shape(ctx: MaterializationContext) -> Delegated
         provider_path=provider.path.encode("ascii"),
         first_hop_child_id=first_hop_child_id,
         provider_device_id=provider_device_id,
+        provider_platform=provider_platform,
     )
 
 
-def _resolve_delegated_provider_route(worker: Any, provider_path: str) -> tuple[int, int]:
+def _resolve_delegated_provider_route(worker: Any, provider_path: str) -> tuple[int, int, str]:
     root_level = int(getattr(worker, "level", -1))
     try:
         parsed = parse_endpoint_path(provider_path, root_level=root_level)
@@ -925,7 +933,7 @@ def _resolve_delegated_provider_route(worker: Any, provider_path: str) -> tuple[
                 RefusalReason.UNSUPPORTED_MEMBER_SHAPE,
                 f"provider worker_id {first_hop_child_id} is outside the current L3 device list",
             )
-        return first_hop_child_id, int(device_ids[first_hop_child_id])
+        return first_hop_child_id, int(device_ids[first_hop_child_id]), str(worker._config.get("platform", ""))
     children = {
         int(worker_id): child
         for worker_id, child in zip(
@@ -948,8 +956,10 @@ def _resolve_delegated_provider_route(worker: Any, provider_path: str) -> tuple[
                 "child provider path segments must include an index",
             )
         remainder.append(f"L{int(segment.level)}[{int(segment.index)}]")
-    _ignored_child_hop, provider_device_id = _resolve_delegated_provider_route(child, "/".join(remainder))
-    return first_hop_child_id, provider_device_id
+    _ignored_child_hop, provider_device_id, provider_platform = _resolve_delegated_provider_route(
+        child, "/".join(remainder)
+    )
+    return first_hop_child_id, provider_device_id, provider_platform
 
 
 def _deployment_kind(record: EndpointRecord) -> EndpointDeploymentKind:
@@ -1041,6 +1051,9 @@ def materialize_region_instance(ctx: MaterializationContext) -> RegionInstance: 
             request = _delegated_allocate_request(shape, ctx.plan, ctx.layout, session_instance_id, transaction_id)
             staged = encode_request(request, staged_capacity=max(ALLOCATE_REQUEST_HARD_CEILING, ALLOCATE_REPLY_BYTES))
             _validate_registry_matches_worker(ctx)
+            if shape.provider_platform == "a2a3":
+                # A3 needs the importing process bound before the provider maps the counter GM.
+                _worker_host_mapped_region_bind_device(shape.provider_device_id)
             raw_reply = dispatcher(memoryview(staged))
             if isinstance(raw_reply, (bytes, bytearray, memoryview)):
                 reply_payload = raw_reply
@@ -1133,11 +1146,11 @@ def materialize_region_instance(ctx: MaterializationContext) -> RegionInstance: 
                     ctx.plan.payload, instance.provider, instance.consumer, instance._payload_attachment
                 ),
             )
+            counter_mapping = instance._counter_attachment.native_lease
             instance._counter_part = CounterPart(
                 RegionPartSpan(offset=0, nbytes=int(spec.counter.logical_bytes)),
-                _select_host_vmm_copy_access(
-                    ctx.plan.counter, instance.provider, instance.consumer, instance._counter_attachment
-                ),
+                None,
+                handle=getattr(counter_mapping, "handle", counter_mapping),
             )
             instance._payload_local_view = outcome.payload_view
             instance._counter_local_view = outcome.counter_view
@@ -1370,7 +1383,7 @@ def _validate_part(part: RegionPartPlan, provider: EndpointRecord, consumer: End
             "Part attachments must match exactly the provider and host consumer",
         )
     _validate_provider_attachment(attachments[provider.identity])
-    _validate_consumer_attachment(attachments[consumer.identity])
+    _validate_consumer_attachment(attachments[consumer.identity], part.part)
 
 
 def _validate_provider_attachment(attachment: MemberAttachmentPlan) -> None:
@@ -1385,13 +1398,18 @@ def _validate_provider_attachment(attachment: MemberAttachmentPlan) -> None:
         )
 
 
-def _validate_consumer_attachment(attachment: MemberAttachmentPlan) -> None:
+def _validate_consumer_attachment(attachment: MemberAttachmentPlan, part: PlannedRegionPartKind) -> None:
+    expected_kind, expected_profile = (
+        (AdapterKind.DIRECT_MAP, AdapterProfile.HOST_SVM_MAP)
+        if part is PlannedRegionPartKind.COUNTER
+        else (AdapterKind.OWNER_DELEGATED_COPY, AdapterProfile.HOST_VMM_COPY)
+    )
     if (
         attachment.role is not AttachmentRole.CONSUMER
-        or attachment.adapter_kind is not AdapterKind.OWNER_DELEGATED_COPY
-        or attachment.adapter_profile is not AdapterProfile.HOST_VMM_COPY
+        or attachment.adapter_kind is not expected_kind
+        or attachment.adapter_profile is not expected_profile
     ):
         raise MaterializationRefusal(
             RefusalReason.UNSUPPORTED_ATTACHMENT,
-            "Host consumer attachment must use OWNER_DELEGATED_COPY/HOST_VMM_COPY",
+            f"Host {part.value} attachment must use {expected_kind.value}/{expected_profile.value}",
         )

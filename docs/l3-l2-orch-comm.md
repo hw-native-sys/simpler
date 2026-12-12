@@ -179,6 +179,9 @@ Python region is published into its run. An interruption during import, wrapper
 construction, or run publication closes the parent mapping and rolls back the
 child region instead of leaving either resource untracked.
 
+On A3, the Host binds the provider device before sending the allocation request
+so its device context is ready when the child maps the counter range.
+
 Every native payload, counter, and wait operation holds a lease on that parent
 mapping for the complete GIL-released access. Closing first rejects new leases,
 then waits for all active leases and the physical unmap to finish before it
@@ -226,13 +229,12 @@ ep.signal_wait(
 - `Add`: add the operand to the current counter value.
 
 `Add` is a convenience read-modify-write operation, not an atomic operation.
-On simulation, L3 counter reads and writes access the parent-side mapping
-directly. On onboard, L3 counter reads and writes use 4-byte ACL copy
-operations through the imported GM pointer; the parent does not CPU-dereference
-imported GM counters. The primitive layer requires only 4-byte counter-address
-alignment and does not force 64-byte counter offsets. This leaves room for one
-writer to pack a batch of related counters into the same cache line when that
-is the right protocol shape.
+L3 reads and writes counters directly through the parent-side mapping in both
+simulation and onboard. Onboard, the counter import grants the Host read/write
+access to the shared device memory, and the Host uses acquire loads and release
+stores. Payload transfers use ACL copies through the separate payload import.
+The primitive layer requires only 4-byte counter-address alignment, allowing
+one writer to pack related counters into the same cache line.
 
 The ownership invariant is still single-writer per 64-byte cache line: all
 counters in one cache line must have the same writer. Counters written by
@@ -257,11 +259,9 @@ ordered before the notify. A matched `signal_test` or `signal_wait` is the
 observe point before reading protected data. A failed `signal_test` does not
 establish observe semantics.
 
-That contract is not provided by Host-side `atomic_thread_fence` calls alone.
-Cross-agent payload and counter visibility comes from successful parent-side
-direct transfers, backend DMA ordering, endpoint cache maintenance on onboard
-builds, and wrapper-level sequencing that publishes only after prior writes are
-complete.
+Onboard, cross-agent visibility relies on ordering in the mapped counter
+accesses, backend DMA ordering for payload transfers, and endpoint cache
+maintenance. Wrappers publish the signal after prior writes complete.
 
 Primitive signal code does not impose sequence monotonicity and does not treat
 `observed > cmp_value` as a protocol error. Queue, stream, or channel wrappers

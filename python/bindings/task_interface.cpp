@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <array>
@@ -296,6 +297,13 @@ public:
         acl_check(aclrtMemSetAccess(va, static_cast<size_t>(bytes), &access, 1), "aclrtMemSetAccess");
     }
 
+    void vmm_set_host_access_with_check(void *va, uint64_t bytes) const {
+        LocalAclMemAccessDesc access{};
+        access.flags = kAclRtMemAccessReadwrite;
+        access.location.type = kAclMemLocationTypeHost;
+        acl_check(aclrtMemSetAccess(va, static_cast<size_t>(bytes), &access, 1), "aclrtMemSetAccess Host");
+    }
+
     uint64_t vmm_export_shareable_with_check(void *handle) const {
         uint64_t shareable = 0;
         acl_check(
@@ -332,25 +340,6 @@ public:
         memcpy_h2d_with_check(dst, static_cast<size_t>(nbytes), zeros.data(), static_cast<size_t>(nbytes));
     }
 
-    void vmm_release_collecting(void *va, void *handle, std::string &cleanup_error) const {
-        if (va != nullptr) {
-            int rc = aclrtUnmapMem(va);
-            if (rc != kAclSuccess) {
-                append_cleanup_error(cleanup_error, "aclrtUnmapMem failed with code " + std::to_string(rc));
-            }
-            rc = aclrtReleaseMemAddress(va);
-            if (rc != kAclSuccess) {
-                append_cleanup_error(cleanup_error, "aclrtReleaseMemAddress failed with code " + std::to_string(rc));
-            }
-        }
-        if (handle != nullptr) {
-            int rc = aclrtFreePhysical(handle);
-            if (rc != kAclSuccess) {
-                append_cleanup_error(cleanup_error, "aclrtFreePhysical failed with code " + std::to_string(rc));
-            }
-        }
-    }
-
 private:
     static constexpr int kAclSuccess = 0;
     static constexpr int kAclRepeatInitialize = 100002;
@@ -359,6 +348,7 @@ private:
     static constexpr int kAclMemHandleTypeNone = 0;
     static constexpr int kAclMemAllocationTypePinned = 0;
     static constexpr int kAclHbmMemNormal = 5;
+    static constexpr int kAclMemLocationTypeHost = 0;
     static constexpr int kAclMemLocationTypeDevice = 1;
     static constexpr int kAclRtMemAllocGranularityMinimum = 0;
     static constexpr int kAclRtMemAccessReadwrite = 0x3;
@@ -511,6 +501,7 @@ public:
     uint64_t mapping_bytes{0};
     void *borrowed_context{nullptr};
     bool vmm_mapped{false};
+    uint64_t host_counter_addr{0};
 
     void close() {
         std::string cleanup_error;
@@ -527,14 +518,15 @@ public:
         if (vmm_mapped) {
             api.vmm_unmap_with_check(reinterpret_cast<void *>(device_addr));
             vmm_mapped = false;
-        }
-        if (device_addr != 0) {
-            api.vmm_release_address_with_check(reinterpret_cast<void *>(device_addr));
-            device_addr = 0;
+            host_counter_addr = 0;
         }
         if (vmm_handle != nullptr) {
             api.vmm_free_physical_with_check(vmm_handle);
             vmm_handle = nullptr;
+        }
+        if (device_addr != 0) {
+            api.vmm_release_address_with_check(reinterpret_cast<void *>(device_addr));
+            device_addr = 0;
         }
     }
 
@@ -580,12 +572,17 @@ public:
     }
 
     int32_t load_counter(uint64_t offset) const {
-        int32_t value = 0;
-        copy_from(&value, offset, sizeof(value));
+        int32_t value = __atomic_load_n(counter_address(offset), __ATOMIC_ACQUIRE);
+        counter_fence();
         return value;
     }
 
-    void store_counter(uint64_t offset, int32_t value) const { copy_to(offset, &value, sizeof(value)); }
+    void store_counter(uint64_t offset, int32_t value) const {
+        volatile int32_t *address = counter_address(offset);
+        counter_fence();
+        __atomic_store_n(address, value, __ATOMIC_RELEASE);
+        counter_fence();
+    }
 
     void notify_counter(uint64_t offset, int32_t value, WorkerChipOrchNotifyOp op) const {
         if (offset % sizeof(int32_t) != 0) {
@@ -595,7 +592,7 @@ public:
             throw std::invalid_argument("region counter notify op is invalid");
         }
         if (op == WorkerChipOrchNotifyOp::Add) {
-            value = load_counter(offset) + value;
+            value = static_cast<int32_t>(static_cast<uint32_t>(load_counter(offset)) + static_cast<uint32_t>(value));
         }
         store_counter(offset, value);
     }
@@ -631,11 +628,28 @@ public:
                     kWaitStatusTimeout, kWaitErrorSignalTimeout, observed, false, std::string{"SIGNAL_WAIT timed out"}
                 );
             }
-            std::this_thread::sleep_for(std::chrono::nanoseconds(kWaitPollIntervalNs));
+            std::this_thread::sleep_for(std::chrono::microseconds(5));
         }
     }
 
 private:
+    volatile int32_t *counter_address(uint64_t offset) const {
+        validate_mapping_range_or_throw(offset, sizeof(int32_t));
+        uint64_t base = profile == RegionMappingProfile::SimPosixShm ? device_addr : host_counter_addr;
+        if (base == 0) {
+            throw std::runtime_error("region COUNTER has no Host mapping");
+        }
+        return reinterpret_cast<volatile int32_t *>(static_cast<uintptr_t>(base + offset));
+    }
+
+    static void counter_fence() {
+#if defined(__aarch64__)
+        __asm__ volatile("dsb sy" ::: "memory");
+#else
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+    }
+
     void close_collecting(std::string &cleanup_error) {
         if (borrowed_context != nullptr) {
             try {
@@ -657,32 +671,17 @@ private:
             }
             return;
         }
-        uint64_t mapped_addr = std::exchange(device_addr, 0);
-        uint64_t mapped_bytes = std::exchange(mapping_bytes, 0);
-        void *physical_handle = std::exchange(vmm_handle, nullptr);
-        int mapped_device_id = std::exchange(device_id, -1);
-        int mapped_fd = std::exchange(fd, -1);
-
         if (profile == RegionMappingProfile::OnboardVmm) {
-            if (mapped_addr == 0 && physical_handle == nullptr) {
-                return;
-            }
             try {
-                if (mapped_device_id < 0) {
-                    throw std::runtime_error("onboard mapped-region handle has no device id");
-                }
-                AclRuntimeApi &api = acl_api();
-                api.bind_device_with_check(mapped_device_id);
-                api.vmm_release_collecting(
-                    reinterpret_cast<void *>(static_cast<uintptr_t>(mapped_addr)), physical_handle, cleanup_error
-                );
-            } catch (const std::exception &exc) {
-                append_cleanup_error(cleanup_error, exc.what());
-            } catch (...) {
-                append_cleanup_error(cleanup_error, "onboard mapped-region cleanup failed");
+                close_buffer_mapping();
+            } catch (const std::exception &error) {
+                append_cleanup_error(cleanup_error, error.what());
             }
             return;
         }
+        uint64_t mapped_addr = std::exchange(device_addr, 0);
+        uint64_t mapped_bytes = std::exchange(mapping_bytes, 0);
+        int mapped_fd = std::exchange(fd, -1);
 
         if (mapped_addr != 0 &&
             munmap(reinterpret_cast<void *>(static_cast<uintptr_t>(mapped_addr)), mapped_bytes) != 0) {
@@ -699,7 +698,6 @@ private:
     static constexpr int kWaitStatusTimeout = -1;
     static constexpr int kWaitErrorNone = 0;
     static constexpr int kWaitErrorSignalTimeout = 7;
-    static constexpr int64_t kWaitPollIntervalNs = 50000;
 };
 
 class RegionEntry {
@@ -972,7 +970,8 @@ RegionHandle import_sim_region(
 
 RegionHandle import_onboard_region(
     int device_id, uint64_t shareable_handle, uint64_t mapping_bytes, const std::string &owner_token,
-    const char *device_error, const char *size_error, const char *owner_error, void *borrowed_context = nullptr
+    const char *device_error, const char *size_error, const char *owner_error, void *borrowed_context = nullptr,
+    bool map_counters = false
 ) {
     if (device_id < 0) {
         throw std::invalid_argument(device_error);
@@ -1000,6 +999,10 @@ RegionHandle import_onboard_region(
         api.vmm_map_with_check(mapped_addr, mapping_bytes, region.vmm_handle);
         // MapMem grants access to the importing device.
         region.vmm_mapped = true;
+        if (map_counters) {
+            api.vmm_set_host_access_with_check(mapped_addr, mapping_bytes);
+            region.host_counter_addr = region.device_addr;
+        }
     };
     if (borrowed_context != nullptr) {
         // Register before acquiring native resources so failed imports have a retry owner.
@@ -4778,17 +4781,18 @@ NB_MODULE(_task_interface, m) {
     );
     m.def(
         "_region_import_onboard",
-        [](int device_id, uint64_t shareable_handle, uint64_t mapping_bytes,
-           const std::string &owner_token) -> RegionHandle {
+        [](int device_id, uint64_t shareable_handle, uint64_t mapping_bytes, const std::string &owner_token,
+           bool map_counters) -> RegionHandle {
             return import_onboard_region(
                 device_id, shareable_handle, mapping_bytes, owner_token,
                 "onboard mapped-region import requires a non-negative device id",
                 "onboard mapped-region import requires a positive mapping size",
-                "mapped-region import requires a non-empty owner token"
+                "mapped-region import requires a non-empty owner token", nullptr, map_counters
             );
         },
         nb::arg("device_id"), nb::arg("shareable_handle"), nb::arg("mapping_bytes"), nb::arg("owner_token"),
-        nb::call_guard<nb::gil_scoped_release>(), "Import an onboard VMM mapped region."
+        nb::arg("map_counters") = false, nb::call_guard<nb::gil_scoped_release>(),
+        "Import an onboard VMM mapped region."
     );
     m.def(
         "_region_close",
@@ -4940,18 +4944,27 @@ NB_MODULE(_task_interface, m) {
         "Import a sim L3-L2 POSIX shm region for L3 Host mapped-region access."
     );
     m.def(
+        "_worker_host_mapped_region_bind_device",
+        [](int device_id) {
+            acl_api().bind_device_with_check(device_id);
+        },
+        nb::arg("device_id"), nb::call_guard<nb::gil_scoped_release>(),
+        "Bind the Host device context before provider allocation."
+    );
+    m.def(
         "_worker_host_mapped_region_import_onboard",
-        [](int device_id, uint64_t shareable_handle, uint64_t mapping_bytes,
-           const std::string &owner_token) -> RegionHandle {
+        [](int device_id, uint64_t shareable_handle, uint64_t mapping_bytes, const std::string &owner_token,
+           bool map_counters) -> RegionHandle {
             return import_onboard_region(
                 device_id, shareable_handle, mapping_bytes, owner_token,
                 "L3-L2 onboard mapped-region import requires a non-negative device id",
                 "L3-L2 onboard mapped-region import requires a positive mapping size",
-                "L3-L2 mapped-region import requires a non-empty Worker owner token"
+                "L3-L2 mapped-region import requires a non-empty Worker owner token", nullptr, map_counters
             );
         },
         nb::arg("device_id"), nb::arg("shareable_handle"), nb::arg("mapping_bytes"), nb::arg("owner_token"),
-        nb::call_guard<nb::gil_scoped_release>(), "Import an onboard VMM L3-L2 region for L3 Host mapped-region access."
+        nb::arg("map_counters") = false, nb::call_guard<nb::gil_scoped_release>(),
+        "Import an onboard VMM L3-L2 region for L3 Host mapped-region access."
     );
     m.def(
         "_worker_host_mapped_region_close",
