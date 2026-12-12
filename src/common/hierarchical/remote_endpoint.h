@@ -228,7 +228,7 @@ public:
     RemoteL3Endpoint(
         int32_t worker_id, uint64_t session_id, std::string transport_name,
         std::unique_ptr<RemoteL3Transport> transport, WorkerEndpointKind endpoint_kind = WorkerEndpointKind::REMOTE_L3,
-        bool stage_l3_host_buffers = false
+        bool stage_l3_host_buffers = false, bool stage_l2_host_none = false
     );
 
     const WorkerEndpointCaps &caps() const override { return caps_; }

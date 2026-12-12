@@ -739,16 +739,16 @@ inline void bind_worker(nb::module_ &m) {
             "add_remote_l3_mpi",
             [](Worker &self, int32_t worker_id, uint64_t session_id, const std::string &transport_name,
                const std::shared_ptr<MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,
-               int32_t remote_worker_level, bool stage_l3_host_buffers) {
+               int32_t remote_worker_level, bool stage_l3_host_buffers, bool stage_l2_host_none) {
                 nb::gil_scoped_release release;
                 self.add_remote_l3_mpi(
                     worker_id, session_id, transport_name, hub, attach_timeout_s, runtime_timeout_s,
-                    remote_worker_level, stage_l3_host_buffers
+                    remote_worker_level, stage_l3_host_buffers, stage_l2_host_none
                 );
             },
             nb::arg("worker_id"), nb::arg("session_id"), nb::arg("transport_name"), nb::arg("hub"),
             nb::arg("attach_timeout_s") = 30.0, nb::arg("runtime_timeout_s") = 30.0, nb::arg("remote_worker_level") = 3,
-            nb::arg("stage_l3_host_buffers") = false,
+            nb::arg("stage_l3_host_buffers") = false, nb::arg("stage_l2_host_none") = false,
             "Register a directed MPI-backed L2 or L3 endpoint after HELLO READY."
         )
 

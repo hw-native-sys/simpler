@@ -292,6 +292,9 @@ Rules:
   that bits 2–3 carry `TensorTransfer` (`NONE` or `H2D`) and bits 4–6 carry
   `TensorArgType`. The receiving L3 advertises this support in HELLO and
   restores both values before invoking its orchestration.
+  A Direct MPI A2/A3 `host_build_graph` L2 also accepts this metadata with
+  `NONE` so its Host graph can read a staged control tensor. The CHIP
+  signature supplies the copy direction and the corresponding wire tag.
 - For non-`HOST_INLINE` descriptors, `inline_payload_len` must be zero.
 - A tensor owned by endpoint 3 cannot be submitted to endpoint 5 unless the
   parent has first created an imported peer handle through `IMPORT_BUFFER`.

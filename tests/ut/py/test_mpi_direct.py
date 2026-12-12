@@ -87,15 +87,20 @@ def _topology_dict(*, second_host: str = "host-a") -> dict:
     }
 
 
-def test_l4_deployment_declares_callable_targets_before_init():
+@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+def test_l4_deployment_declares_callable_targets_before_init(runtime):
     declaration = {
         "controller_host": "192.0.2.10",
         "children": [
-            {"host": "192.0.2.20", "device_ids": [4], "platform": "a2a3sim"},
+            {"host": "192.0.2.20", "device_ids": [4], "platform": "a2a3sim", "runtime": runtime},
             {"host": "192.0.2.10", "device_ids": [4], "platform": "a2a3sim"},
         ],
     }
     with Worker(level=4, deployment=declaration) as worker:
+        launch = worker._owned_mpi_launch
+        assert launch is not None
+        child = launch.topology.children_of(0)[0]
+        assert child.runtime == launch.topology.children_of(child.rank)[0].runtime == runtime
         declaration["children"].clear()
         worker.register(RemoteCallable("app:dispatch"), workers=[0, 1])
         with pytest.raises(ValueError, match="workers must name"):
@@ -1771,7 +1776,10 @@ def test_health_timeout_is_independent_of_native_command_timeout(
         progress.assert_called_once_with(mpi, world, context._hub, health_timeout, failure=None)
         assert native.add_remote_l3_mpi.call_count == len(topology.executors)
         assert all(call.args[-2:] == (command_timeout, 3) for call in native.add_remote_l3_mpi.call_args_list)
-        assert all(call.kwargs == {"stage_l3_host_buffers": False} for call in native.add_remote_l3_mpi.call_args_list)
+        assert all(
+            call.kwargs == {"stage_l3_host_buffers": False, "stage_l2_host_none": False}
+            for call in native.add_remote_l3_mpi.call_args_list
+        )
     finally:
         worker._worker = None
         worker.close()

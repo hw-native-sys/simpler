@@ -119,7 +119,7 @@ from .remote_l3_protocol import (
     read_frame,
     send_frame,
 )
-from .task_interface import CallConfig, ChipCallable, TaskArgs, TensorArgType, get_element_size
+from .task_interface import CallConfig, ChipCallable, TaskArgs, TensorArgType, TensorTransfer, get_element_size
 from .worker import Worker, _level_capture_prefix, _NoBufferConsumerError
 
 sys.modules.setdefault("simpler.remote_l3_session", sys.modules[__name__])
@@ -663,7 +663,7 @@ def _close_inline_backings(backings: list[Buffer], release: Callable[[Buffer], N
     return first_error
 
 
-def _materialize_task_args(
+def _materialize_task_args(  # noqa: PLR0912 -- inline and resident Host buffers have separate owners
     args: RemoteTaskArgsWire,
     buffers: dict[tuple[int, ...], _RemoteBufferEntry],
     worker_id: int,
@@ -673,6 +673,7 @@ def _materialize_task_args(
     resolve_domain_context: Callable[[Any], int] | None = None,
     release_inline_buffer: Callable[[Buffer], None] | None = None,
     forward_mapped_host: bool = False,
+    chip_host_none: bool = False,
 ) -> tuple[TaskArgs, list[Buffer]]:
     """The wire ``TaskArgs`` a remote TASK's orchestration function receives.
 
@@ -705,8 +706,12 @@ def _materialize_task_args(
             l3_args = None
             if desc.address_space == RemoteAddressSpace.HOST_INLINE:
                 l3_args = decode_host_inline_l3_args(desc.flags, tensor.buffer.address_space)
-                if l3_args is not None and not forward_mapped_host:
-                    raise ValueError("staged Host argument metadata requires a nested Direct MPI L3")
+                if (
+                    l3_args is not None
+                    and not forward_mapped_host
+                    and not (chip_host_none and l3_args[1] == TensorTransfer.NONE)
+                ):
+                    raise ValueError("staged Host argument metadata requires a nested Direct MPI L3 or HBG L2")
                 writeback = bool(desc.flags & HOST_INLINE_WRITEBACK)
                 writeback_size += desc.nbytes * writeback
                 if writeback and (host_writebacks is None or writeback_size > MAX_INLINE_PAYLOAD_BYTES):
@@ -1537,6 +1542,12 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     ),
                     release_inline_buffer=release_inline_buffer,
                     forward_mapped_host=forward_mapped_host,
+                    chip_host_none=(
+                        inner_worker.level == 2
+                        and manifest.get("platform") in ("a2a3", "a2a3sim")
+                        and manifest.get("runtime") == "host_build_graph"
+                        and isinstance(manifest.get("mpi_worker_path"), str)
+                    ),
                 )
                 try:
                     task.config.output_prefix = _level_capture_prefix(task.config.output_prefix, inner_worker)

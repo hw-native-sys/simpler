@@ -22,6 +22,10 @@ from typing import Any
 from .remote_l3_limits import MAX_FRAME_BYTES
 
 
+def supports_a3_direct_mpi(platform: str, runtime: str) -> bool:
+    return platform in ("a2a3", "a2a3sim") and runtime in ("tensormap_and_ringbuffer", "host_build_graph")
+
+
 def _normalize_device_ips(device_ips: Sequence[str | None] | None, count: int) -> tuple[str | None, ...]:
     if device_ips is None:
         return (None,) * count
@@ -148,8 +152,8 @@ def build_l4_mpi_topology(deployment: Mapping[str, Any], *, num_sub_workers: int
             raise ValueError(f"L3 worker_id {worker_id} requires non-empty device_ids or Python subworkers")
         platform = child.get("platform", "a2a3")
         runtime = child.get("runtime", "tensormap_and_ringbuffer")
-        if platform not in ("a2a3", "a2a3sim") or runtime != "tensormap_and_ringbuffer":
-            raise ValueError("automatic L4 launch requires an A2/A3 tensor-map L3")
+        if not supports_a3_direct_mpi(platform, runtime):
+            raise ValueError("automatic L4 launch requires an A2/A3 tensor-map or host-built graph L3")
         executors.append(
             {
                 **child,
@@ -359,6 +363,12 @@ class MpiDirectTopology:
         return tuple(
             sorted((spec for spec in self.executors if spec.parent_rank == rank), key=lambda spec: spec.worker_id)
         )
+
+    def worker_path(self, rank: int) -> str:
+        if rank == 0:
+            return f"L{self.controller_level}"
+        spec = self.executor_for_rank(rank)
+        return f"{self.worker_path(spec.parent_rank)}/L{spec.level}[{spec.worker_id}]"
 
     def device_members(self, executor: MpiDirectExecutorSpec) -> tuple[tuple[int, str, int], ...]:
         """Return (device id, host, global device rank) in logical worker order."""

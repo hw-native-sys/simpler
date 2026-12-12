@@ -275,8 +275,9 @@ void validate_desc_against_inline_payload(
 
 }  // namespace
 
-std::vector<HostStagingRange>
-plan_host_staging(const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags) {
+std::vector<HostStagingRange> plan_host_staging(
+    const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags, bool allow_host_none
+) {
     std::vector<HostStagingRange> ranges;
     size_t inline_size = sidecar.inline_payload.size();
     for (int32_t i = 0; i < args.tensor_count(); ++i) {
@@ -284,7 +285,7 @@ plan_host_staging(const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bo
         const Tensor &ref = args.tensor(i);
         if (!is_fork_host_buffer(ref.buffer) || (!sidecar.tensors.empty() && sidecar.tensors[index].present)) continue;
         const auto transfer = args.transfer(i);
-        if (transfer != TensorTransfer::H2D && !(use_task_tags && transfer == TensorTransfer::NONE)) {
+        if (transfer != TensorTransfer::H2D && !(allow_host_none && transfer == TensorTransfer::NONE)) {
             throw std::invalid_argument("Direct MPI Host tensors require H2D transfer");
         }
         const uint64_t size = tensor_extent_bytes(ref);

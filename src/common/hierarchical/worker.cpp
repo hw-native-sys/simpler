@@ -211,7 +211,7 @@ void Worker::add_mpi_group_mailbox(
 void Worker::add_remote_l3_mpi(
     int32_t worker_id, uint64_t session_id, const std::string &transport_name,
     const std::shared_ptr<MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,
-    int32_t remote_worker_level, bool stage_l3_host_buffers
+    int32_t remote_worker_level, bool stage_l3_host_buffers, bool stage_l2_host_none
 ) {
     if (initialized_) throw std::runtime_error("Worker: add_remote_l3_mpi after init");
     const bool subworker = remote_worker_level == 0;
@@ -226,7 +226,7 @@ void Worker::add_remote_l3_mpi(
         std::make_unique<MpiDirectTransport>(hub, worker_id, attach_timeout_s, runtime_timeout_s, deferred_progress);
     transport->expect_hello_ready(remote_worker_level == 2, stage_l3_host_buffers);
     auto endpoint = std::make_unique<RemoteL3Endpoint>(
-        worker_id, session_id, transport_name, std::move(transport), kind, stage_l3_host_buffers
+        worker_id, session_id, transport_name, std::move(transport), kind, stage_l3_host_buffers, stage_l2_host_none
     );
     if (subworker) {
         manager_.add_sub_endpoint(std::move(endpoint));
