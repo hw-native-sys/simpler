@@ -1,4 +1,4 @@
-"""Generate a fixed-kernel contract and per-call report from a compiled graph.
+"""Generate a per-call admission contract and per-call report from a compiled graph.
 
 Run once per bound callable. Inputs are the generated KERNELS config, textual
 PTO IR bundle, generated orchestration and one deps.json per participating rank.
@@ -252,21 +252,97 @@ def analyze(graphs, catalog, sites, ir, wrappers):
         evidence[k] = reason
 
     reports = []
-    allowed = set(catalog)
-    seen = set()
     for graph in graphs:
         reasons, ids = analyze_rank(graph, catalog, evidence)
-        for t, reason in reasons.items():
-            seen.update(ids[t])
-            if reason:
-                allowed.difference_update(ids[t])
-        reports.append([dict(task=t, kernels=ids[t], reason=reason) for t, reason in reasons.items()])
-    allowed &= seen
-    for rows in reports:
-        for row in rows:
-            if row["reason"] is None and any(k not in allowed for k in row["kernels"]):
-                row["reason"] = "kernel-id-shared-with-rejected-call"
-    return sorted(set(catalog) - allowed), reports
+        reports.append([dict(task=t, kernels=ids[t], reason=reason) for t, reason in sorted(reasons.items())])
+    return reports
+
+
+def graph_signature(graph):
+    """Mirror the single ordinary Calendar phase, using global submission IDs."""
+    tasks = {int(t["task_id"]): t for t in graph["tasks"]}
+    bases = {v["tensor_id"]: int(v["buffer_addr"]) for v in graph["tensors"]}
+    parents = defaultdict(set)
+    for edge in graph["edges"]:
+        parents[int(edge["succ"])].add(int(edge["pred"]))
+    # Calendar folds dependency-only nodes before making a phase. Their
+    # executable inputs remain visible even when the intermediate node is gone.
+    visible = {}
+    for t in TopologicalSorter(parents).static_order():
+        visible[t] = {t} if t in tasks else set().union(*(visible[u] for u in parents[t]))
+    digest = 0xCBF29CE484222325
+
+    def word(value):
+        nonlocal digest
+        digest = ((digest ^ value) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+
+    intervals = {}
+    index = 0
+    word(len(tasks))
+    for t, task in sorted(tasks.items()):
+        deps = sorted(set().union(*(visible[u] for u in parents[t])))
+        for value in (
+            t,
+            *[k + 1 for k in task["kernel_ids"]],
+            task["block_num"],
+            task["early_dispatch"],
+            len(deps),
+            *deps,
+        ):
+            word(value)
+        word(len(task["args"]))
+        intervals[t] = []
+        for arg in task["args"]:
+            for char in arg["dtype"].encode("ascii"):
+                word(char)
+            word(0)
+            word(len(arg["shape"]))
+            word(int(arg["start_offset"]))
+            for size, stride in zip(arg["shape"], arg["strides"], strict=True):
+                word(size)
+                word(stride)
+            start, end, _ = extent(arg, bases)
+            intervals[t].append((index, start, end))
+            index += 1
+
+    # The live heap may reuse physical storage between ordered calls. Match
+    # the pairs that overlap without a dependency path, jointly on all views.
+    ancestors = ancestry(graph)
+    previous = []
+    for t, views in intervals.items():
+        for u in previous:
+            if u in ancestors.get(t, ()):
+                continue
+            for i, lo, hi in views:
+                for j, other_lo, other_hi in intervals[u]:
+                    if max(lo, other_lo) < min(hi, other_hi):
+                        word(i)
+                        word(j)
+        previous.append(t)
+    return digest
+
+
+def claim_contract(graphs, reports, fingerprint):
+    # Identical layouts share a record. If their declarations differ, a bit
+    # is enabled only when every indistinguishable rank certified that call.
+    variants = {}
+    keys = []
+    for graph, rows in zip(graphs, reports, strict=True):
+        key = graph_signature(graph)
+        keys.append(key)
+        mask = [row["reason"] is None for row in rows]
+        if key in variants:
+            mask = [a and b for a, b in zip(variants[key], mask, strict=True)]
+        variants[key] = mask
+    for key, rows in zip(keys, reports, strict=True):
+        for row, allowed in zip(rows, variants[key], strict=True):
+            if row["reason"] is None and not allowed:
+                row["reason"] = "same-call-rejected-on-indistinguishable-rank"
+    lines = [f"per-call-v1 {fingerprint:016x}"]
+    for key, mask in sorted(variants.items()):
+        bits = "".join("1" if bit else "0" for bit in mask)
+        lines.append(f"{key:016x} {bits or '-'}")
+    return "\n".join(lines) + "\n"
 
 
 def analyze_rank(graph, catalog, evidence):
@@ -316,15 +392,16 @@ def main():
     args = parser.parse_args()
     if not 0 < args.fingerprint < 2**64:
         parser.error("expected a nonzero 64-bit callable fingerprint")
-    fixed, reports = analyze(
-        [json.loads(p.read_text()) for p in args.graphs],
+    graphs = [json.loads(p.read_text()) for p in args.graphs]
+    reports = analyze(
+        graphs,
         kernel_catalog(args.config),
         ordinary_submissions(args.orchestration.read_text()),
         read_ir(args.ir),
         {(p.parent.name, p.stem): p.read_text() for p in args.wrappers.glob("*/*.cpp")},
     )
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "contract.txt").write_text(f"{args.fingerprint:016x}\n" + " ".join(map(str, fixed)) + "\n")
+    (args.out / "contract.txt").write_text(claim_contract(graphs, reports, args.fingerprint))
     (args.out / "decisions.json").write_text(json.dumps(reports, indent=2) + "\n")
     for rank, rows in enumerate(reports):
         print(rank, Counter(row["reason"] and row["reason"].split(":")[0] or "candidate" for row in rows))

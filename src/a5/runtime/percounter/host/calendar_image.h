@@ -45,8 +45,18 @@ bool calendar_completion_guards_orderable(
     const CalendarPhase &phase, const CalendarPlan &plan, const std::vector<CalendarCompletionGuard> &guards
 );
 
+// Same word encoding as the offline admission generator. Absolute allocation
+// addresses may change across binds, including DAG-ordered heap reuse.
+struct CalendarClaimSignature {
+    uint64_t hash{0xcbf29ce484222325ULL};
+    std::vector<std::array<uint64_t, 2>> views;
+    std::vector<size_t> view_starts{0};
+    void word(uint64_t value) { hash = (hash ^ value) * 0x100000001b3ULL; }
+    uint64_t finish(const std::vector<std::vector<int32_t>> &fanins);
+};
+
 bool read_calendar_claim_contract(
-    std::istream &input, uint64_t content_hash, uint32_t functions, std::vector<bool> &fixed
+    std::istream &input, uint64_t content_hash, uint64_t graph_hash, size_t calls, std::vector<bool> &movable
 );
 
 struct RangeCalendarInput {

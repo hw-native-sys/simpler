@@ -508,15 +508,48 @@ TEST_F(CalendarDeferTest, TwoSuccessorsSettleEveryDeferredGroupOnce) {
     EXPECT_GE(second_sample.defer_completion, second_sample.defer_register);
 }
 
-TEST(CalendarCompletionGuards, ContractBindsExceptionsToOneCallable) {
+TEST(CalendarCompletionGuards, ContractSelectsIndividualCallsWithinOneMatchedGraph) {
+    const std::string header = "per-call-v1 0000000000abcdef ";
+    const std::string key = "0000000000001234";
     std::vector<bool> mask;
-    std::istringstream good("abcdef 1 3");
-    ASSERT_TRUE(read_calendar_claim_contract(good, 0xabcdef, 4, mask));
-    EXPECT_EQ(mask, (std::vector<bool>{false, true, false, true}));
-    for (const auto *invalid : {"", "abcdee", "abcdef 4", "abcdef -1", "abcdef 0 0", "abcdef 0 x"}) {
+    // Forty invocations of the same kernel, three with conflicting views.
+    std::string calls(40, '1');
+    for (int i : {2, 15, 39})
+        calls[i] = '0';
+    std::istringstream good(header + "000000000000abcd 0 " + key + " " + calls);
+    ASSERT_TRUE(read_calendar_claim_contract(good, 0xabcdef, 0x1234, 40, mask));
+    ASSERT_EQ(mask.size(), 40U);
+    EXPECT_EQ(std::count(mask.begin(), mask.end(), true), 37);
+    for (int i : {2, 15, 39})
+        EXPECT_FALSE(mask[i]);
+    const auto accepted = mask;
+    for (const std::string invalid : {
+             "abcdef 1 3",
+             "per-call-v1 0000000000abcdee 0000000000001234 1",
+             "per-call-v1 0000000000abcdef 0000000000005678 1",
+             "per-call-v1 0000000000abcdef 0000000000001234 x",
+             "per-call-v1 0000000000abcdef 0000000000001234 10",
+             "per-call-v1 0000000000abcdef 0000000000001234 0 0000000000001234 1",
+             "per-call-v1 0000000000abcdef 0000000000001234 0 000000000000abcd",
+         }) {
         std::istringstream stream(invalid);
-        EXPECT_FALSE(read_calendar_claim_contract(stream, 0xabcdef, 4, mask));
+        EXPECT_FALSE(read_calendar_claim_contract(stream, 0xabcdef, 0x1234, 1, mask));
+        EXPECT_EQ(mask, accepted);
     }
+}
+
+TEST(CalendarCompletionGuards, ContractLayoutAllowsOrderedHeapReuseAndBindsUnorderedOverlap) {
+    const auto signature = [](uint64_t a, uint64_t b, bool ordered) {
+        CalendarClaimSignature graph;
+        graph.views = {{a, a + 16}, {b, b + 8}};
+        graph.view_starts = {0, 1, 2};
+        std::vector<std::vector<int32_t>> fanins(2);
+        if (ordered) fanins[1] = {0};
+        return graph.finish(fanins);
+    };
+    EXPECT_EQ(signature(64, 8, false), signature(1024, 4096, false));
+    EXPECT_NE(signature(64, 8, false), signature(64, 72, false));
+    EXPECT_EQ(signature(64, 8, true), signature(64, 72, true));
 }
 
 TEST(CalendarCompletionGuards, DynamicSuccessorAddsAReadableCounterAlongsideThePhysicalBarrier) {
