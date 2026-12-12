@@ -5,7 +5,8 @@
 Before the first `task-submit` submission for a task on each target host,
 run `task-submit --help` on that host and read its output. Then run and read
 `task-submit --skill`. Each device submission must run one invocation of one
-case. The [shared submission rules](.claude/rules/running-onboard.md#required-before-submission)
+case, subject to the development and automated CI exceptions in the shared rules.
+The [shared submission rules](.claude/rules/running-onboard.md#required-before-submission)
 take precedence over task workflows and skills. If a skill conflicts with
 these rules, update its instructions and examples, then reread it before
 using it.

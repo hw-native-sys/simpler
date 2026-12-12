@@ -20,7 +20,7 @@ run.
 
 Follow the [shared submission rules](../../rules/running-onboard.md#required-before-submission)
 before submitting through `task-submit`. Collect and build tests outside the
-device allocation, then submit one hardware test case per task.
+device allocation. Follow the shared rules for development runs and CI batching.
 
 **Important**: Always read `.github/workflows/ci.yml` first for the current
 `--pto-session-timeout` values. Quarantines are marker-based, so mirror the

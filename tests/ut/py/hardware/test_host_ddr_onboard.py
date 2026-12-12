@@ -65,7 +65,17 @@ def test_a3_map_reads_and_writes_shared_host_backing(request, runtime, tmp_path)
 
 
 def _preload_host_map_faults(env, tmp_path):
-    faults = tmp_path / "host_map_faults.so"
+    if (prepared := env.get("SIMPLER_UT_FIXTURE_DIR")) is not None:
+        faults = Path(prepared) / "host_map_faults.so"
+        if not faults.is_file():
+            raise FileNotFoundError(faults)
+    else:
+        faults = tmp_path / "host_map_faults.so"
+        _build_host_map_faults(faults, env)
+    env["LD_PRELOAD"] = str(faults) + (":" + env["LD_PRELOAD"] if env.get("LD_PRELOAD") else "")
+
+
+def _build_host_map_faults(faults, env):
     cann = Path(env["ASCEND_HOME_PATH"])
     includes = ("include", "pkg_inc", "pkg_inc/runtime", "pkg_inc/profiling")
     subprocess.run(
@@ -81,7 +91,6 @@ def _preload_host_map_faults(env, tmp_path):
         ],
         check=True,
     )
-    env["LD_PRELOAD"] = str(faults) + (":" + env["LD_PRELOAD"] if env.get("LD_PRELOAD") else "")
 
 
 @pytest.mark.requires_hardware

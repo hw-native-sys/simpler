@@ -436,6 +436,9 @@ def get_or_compile(key: str, compile_fn: Callable[[], Any]):
         logger.info("[SceneTestCache] hit: %s", key[:12])
         return cached
 
+    if os.environ.get("SIMPLER_REQUIRE_CACHED_CALLABLES") == "1":
+        raise FileNotFoundError(f"Missing prebuilt callable {key} in {KERNEL_CACHE_DIR}")
+
     with _entry_lock(key) as lock_file:
         if lock_file is None:
             return compile_fn()

@@ -56,6 +56,20 @@ def _build_chip_callable(tag: str) -> ChipCallable:
     )
 
 
+def test_prebuilt_only_run_loads_cached_callable_and_rejects_misses(tmp_path, monkeypatch):
+    monkeypatch.setattr(scene_test_cache, "KERNEL_CACHE_DIR", tmp_path)
+    key = "1" * 64
+    scene_test_cache.get_or_compile(key, lambda: _build_chip_callable("prepared"))
+    monkeypatch.setenv("SIMPLER_REQUIRE_CACHED_CALLABLES", "1")
+
+    def unexpected_compile():
+        pytest.fail("compilation ran during a prebuilt-only run")
+
+    assert scene_test_cache.get_or_compile(key, unexpected_compile) is not None
+    with pytest.raises(FileNotFoundError, match="Missing prebuilt callable"):
+        scene_test_cache.get_or_compile("2" * 64, unexpected_compile)
+
+
 def test_clear_compile_cache_drops_cached_chip_callables():
     """clear_compile_cache empties the dict so nanobind instances can die.
 
