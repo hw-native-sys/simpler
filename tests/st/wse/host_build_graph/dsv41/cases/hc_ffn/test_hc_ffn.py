@@ -19,7 +19,11 @@ from tests.st.wse.host_build_graph.dsv41.operators.hc_ffn.kernels.orchestration.
 from tests.st.wse.host_build_graph.dsv41.operators.hc_ffn.kernels.orchestration.layout import REGIONS
 from tests.st.wse.host_build_graph.dsv41.operators.hc_ffn.program import register
 
-pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(4)]
+pytestmark = [
+    pytest.mark.platforms(["wsesim"]),
+    pytest.mark.runtime("host_build_graph"),
+    pytest.mark.device_count(4, aligned=True),
+]
 
 
 def download(worker, address, nbytes):

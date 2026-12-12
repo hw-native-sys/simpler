@@ -298,9 +298,10 @@ def test_l2_dispatch_stays_serial_under_pdb_without_an_explicit_worker_count(mon
 
 
 class _Marker:
-    def __init__(self, name, *args):
+    def __init__(self, name, *args, **kwargs):
         self.name = name
         self.args = args
+        self.kwargs = kwargs
 
 
 class _Item:
@@ -401,6 +402,44 @@ def _leftover_session(items, on_run=None):
     for item in items:
         item.config = SimpleNamespace(hook=hook)
     return session, hook
+
+
+def _device_session(devices, aligned):
+    items = [
+        _Item("t.py::test_single", markers=[_Marker("device_count", 1)]),
+        _Item("t.py::test_four", markers=[_Marker("device_count", 4, aligned=aligned)]),
+    ]
+    session, _ = _leftover_session(items)
+    base = session.config.getoption
+    session.config.getoption = lambda name, default=None: devices if name == "--device" else base(name, default)
+    return session
+
+
+@pytest.mark.parametrize(("aligned", "expected"), [(True, "4-7"), (False, "5-8")])
+def test_resource_dispatch_waits_for_a_complete_block_only_when_aligned(monkeypatch, aligned, expected):
+    cf = _load_root_conftest()
+    session = _device_session("4-8", aligned)
+    devices = []
+    popen = cf.subprocess.Popen
+
+    def launch(command, **kwargs):
+        devices.append(command[command.index("--device") + 1])
+        return popen([command[0], "-c", "pass"], **kwargs)
+
+    monkeypatch.setattr(cf.subprocess, "Popen", launch)
+    assert cf.pytest_runtestloop(session) is True
+    assert session.testsfailed == 0
+    assert devices == ["4", expected]
+
+
+def test_resource_dispatch_rejects_an_impossible_block_before_launch(monkeypatch, capsys):
+    cf = _load_root_conftest()
+    session = _device_session("0,5,6,9", aligned=True)
+    monkeypatch.setattr(cf.subprocess, "Popen", lambda *a, **k: pytest.fail("dispatched an impossible batch"))
+
+    assert cf.pytest_runtestloop(session) is True
+    assert session.testsfailed == 1
+    assert "aligned block of 4" in capsys.readouterr().out
 
 
 def test_the_leftover_phase_runs_each_unclaimed_item_once_in_order():

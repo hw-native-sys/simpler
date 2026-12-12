@@ -24,7 +24,11 @@ from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 from . import application
 from .wo_mx32_boundary import application as boundary_application
 
-pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(4)]
+pytestmark = [
+    pytest.mark.platforms(["wsesim"]),
+    pytest.mark.runtime("host_build_graph"),
+    pytest.mark.device_count(4, aligned=True),
+]
 
 
 def collect_outputs(worker, deployment):
@@ -40,13 +44,11 @@ def collect_outputs(worker, deployment):
     return {"attention_out": shards}
 
 
-def run_case(
-    case, output, *, platform="wsesim", device_ids=(0, 1, 2, 3), chip_level=0, build_dir=None, pto_isa_root=None
-):
+def run_case(case, output, *, platform="wsesim", device_ids=(0, 1, 2, 3), chip_level=0, build_dir=None):
     selected_application = boundary_application if case in boundary_application.cases else application
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    programs = program.build(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
+    programs = program.build(platform, build_dir=build_dir)
     devices = tuple(device_ids)
     with Worker(
         level=3,
@@ -101,5 +103,4 @@ def test_wo_projection(case, tmp_path, st_platform, st_device_ids, wo_profile, r
         device_ids=tuple(st_device_ids),
         chip_level=requested_chip_level(request),
         build_dir=str(build_dir),
-        pto_isa_root=os.environ.get("PTO_ISA_ROOT"),
     )

@@ -86,7 +86,15 @@ python test_foo.py -p a2a3sim --level 2 --runtime tensormap_and_ringbuffer --cas
 
 ### Device-count constraints
 
-If any L3 case declares `device_count > len(--device pool)` the dispatcher fails the whole batch up front rather than deadlocking the scheduler. Either widen `--device` or reduce the case's `device_count`. When `device_count` exceeds the *currently free* pool (but fits within the total), the case waits for an in-flight job to finish and then claims its slot.
+Every resource job must fit the full `--device` pool. The dispatcher rejects
+the batch before launch if any request is impossible. Jobs that fit the pool
+wait for the required devices to become free.
+
+By default, `@pytest.mark.device_count(n)` accepts any `n` free IDs.
+`@pytest.mark.device_count(n, aligned=True)` requests consecutive IDs starting
+at a multiple of `n`. The WSE DSv4.1 cases use `n=4` to keep all four reticles
+in one GM domain. With `--device 4-8` they wait for IDs 4 through 7 even if
+IDs 5 through 8 are already free.
 
 ### Device pool size and maximum parallelism
 
@@ -192,7 +200,7 @@ pytest <nodeid> --resource-child --runtime <rt> --level 3 --device <alloc-range>
 pytest <nodeid> --resource-child --runtime <rt> --device <alloc-range>
 ```
 
-When a subprocess completes, its devices return to the free set and the queue is re-tried. Jobs that need more devices than currently free **wait**; jobs that need more than the whole pool **fail the batch up front**.
+When a subprocess completes, its devices return to the free set. The scheduler retries the head of the queue under the [device-count constraints](#device-count-constraints).
 
 ### L2 phase xdist fanout per device
 

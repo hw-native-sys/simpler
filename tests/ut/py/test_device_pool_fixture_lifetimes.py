@@ -154,6 +154,17 @@ def _fixture_value(fixture, values, lifetime):
     return value
 
 
+def test_direct_device_fixture_reserves_only_the_marked_block():
+    pool = DevicePool([0, 5, 6, 9, 7, 4])
+    node = SimpleNamespace(get_closest_marker=lambda name: pytest.mark.device_count(4, aligned=True))
+    values = {"request": SimpleNamespace(node=node), "device_pool": pool, "_l2_worker_pool": {}}
+    with ExitStack() as lifetime:
+        ids = _fixture_value(_ROOT_FIXTURES.st_device_ids, values, lifetime)
+        assert ids == [4, 5, 6, 7]
+        assert pool.allocate(2) == [0, 9]
+    assert pool.allocate(4) == [4, 5, 6, 7]
+
+
 @pytest.fixture
 def worker_transport(monkeypatch):
     class WorkerTransport:

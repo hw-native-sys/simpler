@@ -13,11 +13,10 @@ runs them as isolated subprocesses in parallel up to the device pool's
 capacity. Used by the pytest test dispatcher (conftest.py) and the standalone
 runner (scene_test.run_module) to parallelize Level-3 test cases.
 
-Concurrency bound: the caller's ``device_ids`` list size. No separate
-``--max-parallel`` knob — shrink ``-d`` to throttle.
+Concurrency is bounded by the caller's device pool and ``max_parallel``.
 
-Static safety: any job where ``device_count > len(device_ids)`` fails the
-whole batch up front (otherwise it would deadlock on the wait queue).
+Static safety: a job that cannot fit the full pool fails the whole batch
+up front (otherwise it would deadlock on the wait queue).
 
 Fail-fast: when ``fail_fast=True`` and any job fails, cancel the pending
 queue, SIGTERM running children, and return promptly.
@@ -52,6 +51,20 @@ class Job:
     nodeid: str | None = None  # pytest nodeid, when the caller has one
     isolated_process_group: bool = False
     output_path: str | None = None  # Optional live stdout/stderr log, independent of completion callbacks.
+    aligned_devices: bool = False  # Require one aligned block of device_count consecutive IDs.
+
+    def validate_pool(self, device_ids: list[int]) -> None:
+        if self.device_count <= 0:
+            raise ValueError(f"job {self.label!r} needs a positive device_count")
+        if self.device_count > len(device_ids):
+            raise ValueError(
+                f"job {self.label!r} needs {self.device_count} devices but pool has "
+                f"{len(device_ids)}; widen --device range or shrink the case's device_count"
+            )
+        if self.aligned_devices and not _aligned_block(device_ids, self.device_count):
+            raise ValueError(
+                f"job {self.label!r} needs an aligned block of {self.device_count} devices in {device_ids}"
+            )
 
 
 @dataclass
@@ -161,13 +174,30 @@ def _device_range_str(ids: list[int]) -> str:
     return ",".join(str(i) for i in s)
 
 
-def _acquire_devices(state: _RunState, count: int) -> list[int] | None:
-    """Try to grab ``count`` device ids from the free pool; None if short."""
-    if len(state.free_devices) < count:
-        return None
-    allocated = state.free_devices[:count]
-    state.free_devices = state.free_devices[count:]
-    return allocated
+def _aligned_block(available: list[int], count: int) -> list[int]:
+    # Jobs return IDs in completion order. An aligned block may span the free list.
+    free = set(available)
+    for start in available:
+        if start % count == 0:
+            block = range(start, start + count)
+            if free.issuperset(block):
+                return list(block)
+    return []
+
+
+def allocate_devices(available: list[int], count: int, *, aligned: bool = False) -> list[int]:
+    """Take a full allocation or return [] without changing the pool."""
+    if count <= 0 or len(available) < count:
+        return []
+    if not aligned:
+        allocated = available[:count]
+        del available[:count]
+        return allocated
+
+    block = _aligned_block(available, count)
+    for device in block:
+        available.remove(device)
+    return block
 
 
 def _release_devices(state: _RunState, ids: list[int]) -> None:
@@ -282,10 +312,8 @@ def run_jobs(
 ) -> list[JobResult]:
     """Run jobs concurrently up to the device-pool capacity.
 
-    Scheduling is FIFO: jobs are popped in order; if the head can't be placed
-    (not enough free devices right now, or ``max_parallel`` already reached),
-    we wait for a running job to finish rather than skip ahead. Simple and
-    predictable.
+    Scheduling is FIFO. The queue waits for a running job to finish when
+    the head cannot obtain its requested devices or ``max_parallel`` is reached.
 
     Args:
         jobs: jobs to dispatch, in preferred order.
@@ -310,14 +338,8 @@ def run_jobs(
         List of JobResult in completion order. Jobs cancelled under
         ``fail_fast`` do not appear.
     """
-    # Static check: no job can ever be placed if its device_count exceeds the
-    # total pool. Fail the batch before dispatching anything.
-    for j in jobs:
-        if j.device_count > len(device_ids):
-            raise ValueError(
-                f"job {j.label!r} needs {j.device_count} devices but pool has "
-                f"{len(device_ids)}; widen --device range or shrink the case's device_count"
-            )
+    for job in jobs:
+        job.validate_pool(device_ids)
 
     # Module-global is intentional: the conftest SIGALRM handler runs in a
     # signal context with no reference to this function's locals, so it has
@@ -328,15 +350,15 @@ def run_jobs(
     queue = list(jobs)
 
     def _try_launch_head() -> bool:
-        """Launch queue[0] if it fits; return True if launched or queue empty/blocked."""
+        """Return True only when the head job launches."""
         if not queue:
             return False
         # Respect the in-flight subprocess cap if one is set.
         if max_parallel is not None and len(state.running) >= max_parallel:
             return False
         head = queue[0]
-        allocated = _acquire_devices(state, head.device_count)
-        if allocated is None:
+        allocated = allocate_devices(state.free_devices, head.device_count, aligned=head.aligned_devices)
+        if not allocated:
             return False
         queue.pop(0)
         cmd = head.build_cmd(allocated)

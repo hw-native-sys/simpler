@@ -24,7 +24,11 @@ from tests.st.wse.host_build_graph.dsv41.operators.c1_reuse_fa.program import bu
 
 from .application import cases, example, final_checks
 
-pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(4)]
+pytestmark = [
+    pytest.mark.platforms(["wsesim"]),
+    pytest.mark.runtime("host_build_graph"),
+    pytest.mark.device_count(4, aligned=True),
+]
 
 
 @pytest.fixture(scope="module")
