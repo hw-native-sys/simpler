@@ -2012,6 +2012,10 @@ static int prepare_native_run(
     });
     if (ctx == nullptr || runtime == nullptr || config == nullptr || descriptor == nullptr)
         return PTO_RUNTIME_ERR_INTERNAL;
+    if (!is_valid_calendar_pgo_mode(config->calendar_pgo_mode)) {
+        LOG_ERROR("simpler_prepare_run: invalid calendar_pgo_mode=%d", config->calendar_pgo_mode);
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
     // Against the grant this context was given, not a compile-time width: a set
     // exists because this context was granted it, so a slot past the grant names
     // no resource here rather than one that happens to be laid out.

@@ -186,6 +186,7 @@ TEST(RemoteWire, TaskPayloadPreservesScopeStatsCallConfig) {
     payload.config.enable_scope_stats = 1;
     payload.config.enable_core_swimlane = 1;
     payload.config.core_swimlane_ring_size_mib = 128;
+    payload.config.calendar_pgo_mode = CallConfig::kCalendarPgoGraphOnly;
     const char *prefix = "/tmp/remote-scope";
     std::memcpy(payload.config.output_prefix, prefix, std::strlen(prefix));
     payload.args.tensors.push_back(remote_arg_tensor());
@@ -197,6 +198,7 @@ TEST(RemoteWire, TaskPayloadPreservesScopeStatsCallConfig) {
     EXPECT_EQ(decoded.config.enable_scope_stats, 1);
     EXPECT_EQ(decoded.config.enable_core_swimlane, 1);
     EXPECT_EQ(decoded.config.core_swimlane_ring_size_mib, 128);
+    EXPECT_EQ(decoded.config.calendar_pgo_mode, CallConfig::kCalendarPgoGraphOnly);
     EXPECT_STREQ(decoded.config.output_prefix, prefix);
 }
 

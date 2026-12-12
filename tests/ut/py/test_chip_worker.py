@@ -3531,6 +3531,7 @@ class TestMailboxConfigRoundtrip:
         cfg.enable_chip_swimlane = 3
         cfg.enable_core_swimlane = enable_l0
         cfg.core_swimlane_ring_size_mib = 128 if enable_l0 else 0
+        cfg.calendar_pgo_mode = "graph_only"
         cfg.enable_dump_args = 2
         cfg.enable_pmu = 5
         cfg.enable_dep_gen = True
@@ -3552,20 +3553,24 @@ class TestMailboxConfigRoundtrip:
             int(cfg.enable_dep_gen),
             int(cfg.enable_scope_stats),
             cfg.core_swimlane_ring_size_mib,
+            cfg.calendar_pgo_mode,
+            0,
             *cfg.runtime_env.ring_task_window,
             *cfg.runtime_env.ring_heap,
             *cfg.runtime_env.ring_dep_pool,
             cfg.output_prefix.encode(),
         )
 
-        assert _CFG_FMT.size == 1152
+        assert _CFG_FMT.size == 1160
         assert struct.unpack_from("=i", buf, _OFF_CONFIG + 28) == (cfg.core_swimlane_ring_size_mib,)
-        assert struct.unpack_from("=4Q", buf, _OFF_CONFIG + 32) == (16, 32, 128, 256)
+        assert struct.unpack_from("=i", buf, _OFF_CONFIG + 32) == (cfg.calendar_pgo_mode,)
+        assert struct.unpack_from("=4Q", buf, _OFF_CONFIG + 40) == (16, 32, 128, 256)
         decoded = _read_config_from_mailbox(memoryview(buf))
         assert decoded.aicpu_thread_num == 2
         assert decoded.enable_chip_swimlane == 3
         assert decoded.enable_core_swimlane is enable_l0
         assert decoded.core_swimlane_ring_size_mib == cfg.core_swimlane_ring_size_mib
+        assert decoded.calendar_pgo_mode == 1
         assert decoded.enable_dump_args == 2
         assert decoded.enable_pmu == 5
         assert decoded.enable_dep_gen is True
@@ -3604,11 +3609,13 @@ class TestMailboxConfigRoundtrip:
         source = CallConfig()
         source.enable_core_swimlane = True
         source.core_swimlane_ring_size_mib = 128
+        source.calendar_pgo_mode = "graph_only"
         source.output_prefix = "/tmp/out"
         decoded = _unpack_config(_pack_config(source))
         assert decoded is not None
         assert decoded.enable_core_swimlane
         assert decoded.core_swimlane_ring_size_mib == 128
+        assert decoded.calendar_pgo_mode == 1
 
     def test_rank_directory_covers_every_diagnostic(self):
         # rankN/dN separates one ChipWorker child's artifacts from its siblings',
@@ -3636,6 +3643,8 @@ class TestMailboxConfigRoundtrip:
                 int(cfg.enable_dep_gen),
                 int(cfg.enable_scope_stats),
                 cfg.core_swimlane_ring_size_mib,
+                cfg.calendar_pgo_mode,
+                0,
                 *cfg.runtime_env.ring_task_window,
                 *cfg.runtime_env.ring_heap,
                 *cfg.runtime_env.ring_dep_pool,

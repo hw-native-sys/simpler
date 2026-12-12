@@ -38,6 +38,12 @@ struct RegionBanks {
 
 enum class SchedulerStorageKind { Execution, Profiling };
 enum class CalendarFeedbackMode { Synchronous, Background, Disabled };
+enum class CalendarPgoMode : int32_t { Default = 0, GraphOnly = 1, Disabled = 2 };
+
+inline constexpr bool is_valid_calendar_pgo_mode(int32_t mode) noexcept {
+    return mode >= static_cast<int32_t>(CalendarPgoMode::Default) &&
+           mode <= static_cast<int32_t>(CalendarPgoMode::Disabled);
+}
 
 enum class CallableHostStateKind { CalendarCache, GraphConfigStructures };
 using HostCallableStateFactory = std::shared_ptr<void> (*)();
@@ -338,6 +344,8 @@ public:
 
     void set_calendar_phase_group(const CalendarPhaseGroup *group) { calendar_phase_group_ = group; }
     const CalendarPhaseGroup *calendar_phase_group() const { return calendar_phase_group_; }
+    void set_calendar_pgo_mode(CalendarPgoMode mode) { calendar_pgo_mode_ = mode; }
+    CalendarPgoMode calendar_pgo_mode() const { return calendar_pgo_mode_; }
 
     UrmaRunLease urma;
 
@@ -380,7 +388,8 @@ public:
     HostApi(
         void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, uint64_t run_epoch, const HostApiOps *ops,
         std::optional<DiagnosticConfig> diagnostics = std::nullopt, AcquireSplitStaging split_staging = nullptr,
-        CalendarFeedbackMode feedback_mode = CalendarFeedbackMode::Synchronous
+        CalendarFeedbackMode feedback_mode = CalendarFeedbackMode::Synchronous,
+        CalendarPgoMode pgo_mode = CalendarPgoMode::Default
     ) noexcept :
         runner_ctx_(runner_ctx),
         pipeline_slot_(pipeline_slot),
@@ -389,7 +398,8 @@ public:
         ops_(ops),
         diagnostics_(diagnostics),
         acquire_split_staging_(split_staging),
-        calendar_feedback_mode_(feedback_mode) {}
+        calendar_feedback_mode_(feedback_mode),
+        calendar_pgo_mode_(pgo_mode) {}
 
     // Compatibility constructor for callers whose regions share one bank.
     HostApi(
@@ -690,5 +700,6 @@ private:
     std::optional<DiagnosticConfig> diagnostics_;
     AcquireSplitStaging acquire_split_staging_;
     CalendarFeedbackMode calendar_feedback_mode_;
+    CalendarPgoMode calendar_pgo_mode_{CalendarPgoMode::Default};
     const CalendarPhaseGroup *calendar_phase_group_{nullptr};
 };

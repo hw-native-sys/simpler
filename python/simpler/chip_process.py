@@ -28,6 +28,7 @@ _CONFIG_FIELDS = (
     "enable_chip_swimlane",
     "enable_core_swimlane",
     "core_swimlane_ring_size_mib",
+    "calendar_pgo_mode",
     "enable_dump_args",
     "enable_pmu",
     "enable_dep_gen",

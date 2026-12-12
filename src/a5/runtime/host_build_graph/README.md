@@ -259,6 +259,21 @@ settings. Worker-level `disable_pgo=True` disables PGO for every registration.
 Both settings preserve Graph Config structure validation. A runtime without
 per-callable support rejects the opt-out during native registration.
 
+When Worker-level and per-callable PGO are enabled, `CallConfig.calendar_pgo_mode` controls
+per-dispatch Calendar caching and PGO:
+
+- `0` / `"default"`: cache and PGO-train both Graph phases and ordinary phases.
+- `1` / `"graph_only"`: keep Graph phase caching (`graph_bucket` / `graph_args`)
+  and PGO training active, while ordinary phases skip `outer_signatures`, phase
+  placement, plan cache access, device sampling, and background PGO training.
+  Once all Graph phases hit, PGO-sampling-triggered diagnostic overhead is
+  eliminated even when outer ordinary tasks or arguments change every
+  invocation; independent diagnostics (such as PMU, task timing, profiling, or
+  args dump) and lane eligibility still determine whether AICore executes
+  `PlainCalls`.
+- `2` / `"disabled"`: build static calendars without cache lookup, sampling, or
+  PGO training for all phases. Graph Config structure validation remains active.
+
 The first run of a shape executes a calendar generated from the submitted DAG
 and execution shapes. Sampled rows record kernel start, output barrier
 completion, defer registration and defer settlement. These samples distinguish

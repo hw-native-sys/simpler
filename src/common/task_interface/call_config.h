@@ -121,6 +121,8 @@ struct alignas(uint64_t) CallConfig {
     int32_t enable_dep_gen = 0;
     int32_t enable_scope_stats = 0;           // writes <output_prefix>/scope_stats/scope_stats.jsonl
     int32_t core_swimlane_ring_size_mib = 0;  // Per physical subcore; zero leaves the size unspecified.
+    int32_t calendar_pgo_mode = 0;            // 0 = default, 1 = graph_only, 2 = disabled
+    int32_t calendar_pgo_reserved_ = 0;       // Keeps runtime_env 8-byte aligned.
     RuntimeEnv runtime_env;                   // per-task ring sizing
     char output_prefix[1024] = {};
 
@@ -133,11 +135,22 @@ struct alignas(uint64_t) CallConfig {
 
     // The L0 sampler's byte-length register is uint32_t.
     static constexpr int32_t kMaxCoreSwimlaneRingSizeMiB = UINT32_MAX >> 20;
+    static constexpr int32_t kCalendarPgoDefault = 0;
+    static constexpr int32_t kCalendarPgoGraphOnly = 1;
+    static constexpr int32_t kCalendarPgoDisabled = 2;
 
     static void validate_core_swimlane_ring_size_mib(int32_t value) {
         if (value < 0 || value > kMaxCoreSwimlaneRingSizeMiB) {
             throw std::invalid_argument(
                 "CallConfig: core_swimlane_ring_size_mib must be in [0, 4095] MiB per physical subcore"
+            );
+        }
+    }
+
+    static void validate_calendar_pgo_mode(int32_t value) {
+        if (value < kCalendarPgoDefault || value > kCalendarPgoDisabled) {
+            throw std::invalid_argument(
+                "CallConfig: calendar_pgo_mode must be 0 (default), 1 (graph_only), or 2 (disabled)"
             );
         }
     }
@@ -155,14 +168,15 @@ struct alignas(uint64_t) CallConfig {
             );
         }
         validate_core_swimlane_ring_size_mib(core_swimlane_ring_size_mib);
+        validate_calendar_pgo_mode(calendar_pgo_mode);
         runtime_env.validate();
     }
 };
 #pragma pack(pop)
 static_assert(sizeof(RuntimeEnv) == RUNTIME_ENV_UINT64_FIELD_COUNT * sizeof(uint64_t), "RuntimeEnv wire layout drift");
 static_assert(
-    sizeof(CallConfig) == 8 * sizeof(int32_t) + RUNTIME_ENV_UINT64_FIELD_COUNT * sizeof(uint64_t) + 1024,
+    sizeof(CallConfig) == 10 * sizeof(int32_t) + RUNTIME_ENV_UINT64_FIELD_COUNT * sizeof(uint64_t) + 1024,
     "CallConfig wire layout drift"
 );
 static_assert(alignof(RuntimeEnv) == alignof(uint64_t) && alignof(CallConfig) == alignof(uint64_t));
-static_assert(offsetof(CallConfig, runtime_env) == 8 * sizeof(int32_t));
+static_assert(offsetof(CallConfig, runtime_env) == 10 * sizeof(int32_t));

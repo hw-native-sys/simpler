@@ -3725,6 +3725,38 @@ NB_MODULE(_task_interface, m) {
             },
             "Core Swimlane ring size in MiB per physical subcore (0 leaves it unspecified)."
         )
+        .def_prop_rw(
+            "calendar_pgo_mode",
+            [](const CallConfig &c) {
+                return c.calendar_pgo_mode;
+            },
+            [](CallConfig &c, nb::object v) {
+                if (PyBool_Check(v.ptr())) {
+                    throw std::invalid_argument(
+                        "calendar_pgo_mode: expected 'default' / 'graph_only' / 'disabled' or int 0..2, not bool"
+                    );
+                }
+                if (nb::isinstance<nb::str>(v)) {
+                    const std::string name = nb::cast<std::string>(v);
+                    if (name == "default") {
+                        c.calendar_pgo_mode = CallConfig::kCalendarPgoDefault;
+                    } else if (name == "graph_only") {
+                        c.calendar_pgo_mode = CallConfig::kCalendarPgoGraphOnly;
+                    } else if (name == "disabled") {
+                        c.calendar_pgo_mode = CallConfig::kCalendarPgoDisabled;
+                    } else {
+                        throw std::invalid_argument(
+                            "calendar_pgo_mode: unknown mode '" + name + "' (default / graph_only / disabled)"
+                        );
+                    }
+                    return;
+                }
+                const int32_t mode = nb::cast<int32_t>(v);
+                CallConfig::validate_calendar_pgo_mode(mode);
+                c.calendar_pgo_mode = mode;
+            },
+            "A5 HBG calendar PGO mode: 0/'default', 1/'graph_only', or 2/'disabled'."
+        )
         // Accepts the mode's name ("off" / "partial" / "hybrid" / "full"), a
         // Python bool (`True` == "partial", the mode a bare `--dump-args`
         // selects), or the raw int. Reads back as the int, which is what the
@@ -3816,6 +3848,9 @@ NB_MODULE(_task_interface, m) {
                << ", enable_dump_args=" << self.enable_dump_args << ", enable_pmu=" << self.enable_pmu
                << ", enable_dep_gen=" << (self.enable_dep_gen ? "True" : "False")
                << ", enable_scope_stats=" << (self.enable_scope_stats ? "True" : "False");
+            if (self.calendar_pgo_mode != CallConfig::kCalendarPgoDefault) {
+                os << ", calendar_pgo_mode=" << self.calendar_pgo_mode;
+            }
             if (self.runtime_env.any()) {
                 append_ring_values(os, "runtime_env.ring_task_window", true, self.runtime_env.ring_task_window);
                 append_ring_values(os, "runtime_env.ring_heap", true, self.runtime_env.ring_heap);

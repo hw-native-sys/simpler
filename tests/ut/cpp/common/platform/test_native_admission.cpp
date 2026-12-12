@@ -3090,6 +3090,27 @@ TEST_F(NativeAdmissionTest, AutomaticRegistrationDoesNotRetryFailedProgramInitia
     EXPECT_EQ(id, -1);
 }
 
+TEST_F(NativeAdmissionTest, InvalidCalendarPgoModeRejectedAndContextRemainsReusable) {
+    Runner runner;
+    for (int32_t invalid : {-1, 3, 99}) {
+        Attempt bad(runner, 0, 10 + static_cast<uint64_t>(invalid & 0xff));
+        bad.config.calendar_pgo_mode = invalid;
+        EXPECT_EQ(bad.prepare(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        EXPECT_TRUE(bad.empty());
+        EXPECT_EQ(
+            simpler_run(&runner, bad.storage, 1, &bad.args, &bad.config, &bad.descriptor),
+            PTO_RUNTIME_ERR_INVALID_ARGUMENT
+        );
+        EXPECT_TRUE(bad.empty());
+    }
+    Attempt valid(runner, 0, 20);
+    valid.config.calendar_pgo_mode = static_cast<int32_t>(CalendarPgoMode::GraphOnly);
+    EXPECT_EQ(simpler_run(&runner, valid.storage, 1, &valid.args, &valid.config, &valid.descriptor), 0);
+    EXPECT_TRUE(valid.empty());
+    EXPECT_EQ(runner.reservations(), 0u);
+    EXPECT_FALSE(runner.holds_epoch(20));
+}
+
 TEST_F(NativeAdmissionTest, EarlyPrepareFailureDoesNotBlockTheNormalRunComposition) {
     EXPECT_EQ(simpler_prepare_run(nullptr, nullptr, 0, nullptr, nullptr, nullptr), PTO_RUNTIME_ERR_INTERNAL);
     Runner runner;
