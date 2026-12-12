@@ -29,6 +29,7 @@ struct RangeCalendarImage;
 namespace range_calendar_detail {
 
 enum class CompletionObserver : uint8_t { PhaseExit, DoneWait, BarrierOnly };
+enum class WaitStorage : uint8_t { None, Inline, Table };
 
 struct RangeCalendarTemplate {
     uint32_t worker_count{0};
@@ -37,7 +38,7 @@ struct RangeCalendarTemplate {
     std::vector<CalendarLocalJoin> joins;
     std::vector<std::array<uint32_t, 3>> binding_indexes;
     std::vector<bool> plain_workers;
-    std::vector<bool> polls_task_fanins;
+    std::vector<WaitStorage> wait_storage;
     std::vector<CompletionObserver> completion_observers;
     std::vector<bool> exit_barriers;
     std::vector<int32_t> barrier_predecessors;

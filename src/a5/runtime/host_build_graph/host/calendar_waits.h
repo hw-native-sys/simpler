@@ -56,7 +56,8 @@ struct CalendarWaitPlan {
     bool has_dimensions(size_t row_count, size_t task_count) const {
         return row_waits.size() == row_count && row_assignments.size() == row_count &&
                row_input_owners.size() == row_count && task_fanins.size() == task_count &&
-               summarized_fanins.size() == task_count;
+               summarized_fanins.size() == task_count &&
+               (fused_fanin_credits.empty() || fused_fanin_credits.size() == task_count);
     }
 };
 
