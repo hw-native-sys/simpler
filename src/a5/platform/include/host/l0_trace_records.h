@@ -34,6 +34,7 @@ struct L0TraceStats {
     uint64_t start_stamps{0};
     uint64_t states{0};
     uint64_t relative_states{0};
+    uint64_t relative_marks{0};
     uint64_t mark_stamps{0};
     uint64_t unknown{0};
     uint64_t fillers{0};
@@ -45,14 +46,15 @@ struct L0TraceStats {
     uint64_t incomplete_start_groups{0};
 
     bool structurally_complete() const {
-        return (start_stamps > 0 || relative_states > 0) && malformed_start_groups == 0 && words_without_start == 0 &&
-               trailing_bytes == 0 && incomplete_start_groups == 0 && unexpected_fillers == 0 && unknown == 0;
+        return (start_stamps > 0 || relative_states > 0 || relative_marks > 0) && malformed_start_groups == 0 &&
+               words_without_start == 0 && trailing_bytes == 0 && incomplete_start_groups == 0 &&
+               unexpected_fillers == 0 && unknown == 0;
     }
 };
 
 // Decodes a single physical sub-core's GM byte stream. The caller supplies
 // ranges in write order, including a wrapped range split at the ring boundary.
-// An initial STATE prefix uses cycles relative to the first observed sample.
+// An initial STATE/MARK prefix uses cycles relative to the first observed record.
 class L0TraceDecoder {
 public:
     template <typename Emit>
@@ -82,7 +84,7 @@ private:
     template <typename Emit>
     void accept_word(uint32_t word, Emit &emit) {
         const uint8_t ctrl = static_cast<uint8_t>(word >> 28);
-        if (ctrl != 15) relative_prefix_ = false;
+        if (ctrl > 6 && ctrl != 15) relative_prefix_ = false;
         if (word == 0xEFFFFFFFu || word == 0xDDDDDDDDu) {
             if (start_words_used_ != 0) {
                 ++stats_.malformed_start_groups;
@@ -135,8 +137,11 @@ private:
             ++stats_.words_without_start;
             return;
         }
-        if (!relative_prefix_ || stats_.relative_states > 0) elapsed_cycles_ += word & 0xffffu;
-        if (relative_prefix_) ++stats_.relative_states;
+        if (!relative_prefix_ || stats_.relative_states || stats_.relative_marks) elapsed_cycles_ += word & 0xffffu;
+        if (relative_prefix_) {
+            if (ctrl == 15) ++stats_.relative_states;
+            else ++stats_.relative_marks;
+        }
         const auto kind = ctrl <= 6 ? L0TraceKind::MarkStamp : ctrl == 15 ? L0TraceKind::State : L0TraceKind::Unknown;
         if (kind == L0TraceKind::MarkStamp) ++stats_.mark_stamps;
         else if (kind == L0TraceKind::State) ++stats_.states;

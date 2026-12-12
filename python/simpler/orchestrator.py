@@ -421,6 +421,8 @@ class Orchestrator:
                 worker._adopt_remote_sidecar_refs((remote_sidecar,))
                 worker._record_touched_identities(c_args, provenance_locked=needs_prov)
             _admit_task_submission(self._worker)
+            if cfg.enable_core_swimlane and worker is not None and target_namespace == "LOCAL_CHIP" and not remote_chip:
+                worker._track_dispatched_core_swimlane(cfg)
             return self._o.submit_next_level(
                 digest, kind, target_namespace, c_args, cfg, cpp_worker_id, final_worker_ids, remote_sidecar
             )
@@ -586,6 +588,13 @@ class Orchestrator:
                 for c_args in c_args_list:
                     worker._record_touched_identities(c_args, provenance_locked=bool(member_checks))
             _admit_task_submission(self._worker)
+            if (
+                cfg.enable_core_swimlane
+                and worker is not None
+                and target_namespace == "LOCAL_CHIP"
+                and not all(remote_chips)
+            ):
+                worker._track_dispatched_core_swimlane(cfg)
             return self._o.submit_next_level_group(
                 digest, kind, target_namespace, c_args_list, cfg, worker_ids, worker_id_sets, remote_sidecars
             )

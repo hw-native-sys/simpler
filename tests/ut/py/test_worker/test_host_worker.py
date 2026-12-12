@@ -4932,7 +4932,7 @@ class TestRunHandle:
         def interrupted_wait(_self, _timeout=None):
             raise KeyboardInterrupt
 
-        monkeypatch.setattr(RunHandle, "wait", interrupted_wait)
+        monkeypatch.setattr(RunHandle, "_wait_for_completion", interrupted_wait)
         with pytest.raises(KeyboardInterrupt):
             handle._wait_for_serialization()
 

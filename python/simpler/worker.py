@@ -88,6 +88,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from multiprocessing import resource_tracker
 from multiprocessing.shared_memory import SharedMemory
+from pathlib import Path
 from typing import Any, NamedTuple, NoReturn, cast
 
 import cloudpickle
@@ -5659,6 +5660,7 @@ class _RemoteSlotRefClaim:
 class _RunResources:
     """Python resources whose lifetime ends at one native run fence."""
 
+    core_swimlane_prefixes: tuple[Path, ...] = ()
     remote_slot_refs: list[_RemoteSlotRefClaim | RemoteBufferHandle] = field(default_factory=list)
     live_domains: dict[str, CommDomainHandle] = field(default_factory=dict)
     request_domains: set[CommDomainHandle] = field(default_factory=set)
@@ -6015,7 +6017,14 @@ class RunHandle:
         except BaseException:  # noqa: BLE001
             return self._recover_and_publish_terminal(error)
 
-    def wait(self, timeout: float | None = None) -> None:  # noqa: PLR0912 -- one owner spans fence through publication
+    def wait(self, timeout: float | None = None) -> None:
+        """Wait for completion and render any synchronous A5 Core Swimlane capture."""
+        self._wait_for_completion(timeout)
+        if timeout is None:
+            for prefix in self._resources.core_swimlane_prefixes:
+                self._worker._render_core_swimlanes(prefix)
+
+    def _wait_for_completion(self, timeout: float | None) -> None:  # noqa: PLR0912 -- one owner spans fence through publication
         """Wait for completion, raising ``TimeoutError`` or the run's error."""
         # One owner spans the native fence through finalization. An interruption
         # before finalization clears that election; one after finalization starts
@@ -6121,7 +6130,7 @@ class RunHandle:
     def _wait_for_serialization(self) -> None:
         """Drain this run before another submission, without poisoning it."""
         try:
-            self.wait()
+            self._wait_for_completion(None)
         except Exception:
             # The result remains cached for this handle's public wait/result.
             pass
@@ -6139,7 +6148,7 @@ class RunHandle:
         admission check see the poison.
         """
         try:
-            self.wait()
+            self._wait_for_completion(None)
         except Exception:
             # Cached on the handle for its public wait()/result().
             pass
@@ -6783,6 +6792,9 @@ class Worker:
         self._prewarm_config: Any | None = None
 
         # Level-2 internals
+        self._core_swimlane_library: Path | None = None
+        self._core_swimlane_inputs: dict[Path, dict[Path, tuple[int, int]]] = {}
+        self._core_swimlane_lock = threading.Lock()
         self._chip_worker: _ChipWorker | None = None
         # Live direct-chip runs by the run id their RunHandle carries. The lane
         # is the admission authority and holds its own FIFO; this only maps a
@@ -10748,6 +10760,7 @@ class Worker:
         workspace_budget = self._validated_workspace_budget(platform)
         self._chip_worker = _ChipWorker()
         if platform == "a5":
+            self._core_swimlane_library = binaries.host_path
             device_id = int(device_id)
             # The binding accepts a C++ int, and native init rejects negatives before loading CANN.
             if 0 <= device_id < (1 << 31):
@@ -10850,6 +10863,8 @@ class Worker:
             # Exec children reconstruct RuntimeBinaries from the bootstrap payload;
             # forked children inherit the object.
             self._l3_bins = binaries
+            if platform == "a5":
+                self._core_swimlane_library = binaries.host_path
 
             # Allocate chip mailboxes, sized the same way.
             for i, _dev_id in enumerate(device_ids):
@@ -15912,6 +15927,9 @@ class Worker:
             if errors:
                 raise RuntimeError("; ".join(errors))
 
+        if timeout is None:
+            self._render_core_swimlanes()
+
     @staticmethod
     def _copy_extent(
         host_nbytes: int, device_offset: int, host_offset: int, nbytes: int | None, *, host_side: str, api: str
@@ -16579,6 +16597,41 @@ class Worker:
     # run — uniform entry point
     # ------------------------------------------------------------------
 
+    def _track_core_swimlane(self, config) -> Path | None:
+        if not getattr(config, "enable_core_swimlane", False) or self._core_swimlane_library is None:
+            return None
+        if not config.output_prefix:
+            return None
+        from simpler_setup.tools._core_swimlane_convert import published_captures  # noqa: PLC0415
+
+        prefix = Path(config.output_prefix).resolve()
+        with self._core_swimlane_lock:
+            if prefix not in self._core_swimlane_inputs:
+                self._core_swimlane_inputs[prefix] = published_captures(prefix)
+        return prefix
+
+    def _track_dispatched_core_swimlane(self, config: CallConfig) -> None:
+        resources = self._building_run_resources
+        if resources is None:
+            return
+        prefix = self._track_core_swimlane(config)
+        if prefix is not None and not self._config.get("collect_across_runs"):
+            if prefix not in resources.core_swimlane_prefixes:
+                resources.core_swimlane_prefixes += (prefix,)
+
+    def _render_core_swimlanes(self, prefix: Path | None = None, *, closing: bool = False) -> None:
+        if not self._core_swimlane_inputs:
+            return
+        from simpler_setup.tools._core_swimlane_convert import render_new_captures  # noqa: PLC0415
+
+        assert self._core_swimlane_library is not None
+        with self._core_swimlane_lock:
+            for target, previous in self._core_swimlane_inputs.items():
+                if prefix is None or target == prefix:
+                    render_new_captures(target, previous, self._core_swimlane_library)
+            if closing:
+                self._core_swimlane_inputs.clear()
+
     def submit(self, callable, args=None, config=None, *, caller_stream: int | None = None) -> RunHandle:
         """Submit one task (L2) or one DAG (L3+) and return its completion handle.
 
@@ -16631,7 +16684,10 @@ class Worker:
             submit_options["caller_stream"] = _nonzero_uint64(caller_stream, "caller_stream")
         try:
             with self._operation_lease("submit"):
+                prefix = self._track_core_swimlane(config) if self.level == 2 else None
                 result = self._submit_locked(callable, args, config, **submit_options)
+                if prefix is not None and not self._config.get("collect_across_runs"):
+                    result._resources.core_swimlane_prefixes = (prefix,)
         except BaseException as primary:
             self._teardown_delegated_fatal_if_safe(primary)
             raise
@@ -17931,6 +17987,7 @@ class Worker:
         outcome = self._close_impl()
         if outcome.error is not None:
             raise outcome.error
+        self._render_core_swimlanes(closing=True)
 
     def _close_framework(self) -> BaseException | None:
         """Return the original error only after this exact close outcome proves cleanup."""
@@ -17939,6 +17996,7 @@ class Worker:
             if outcome.error is not None:
                 raise outcome.error
             raise RuntimeError("Worker framework cleanup remains unconfirmed")
+        self._render_core_swimlanes(closing=True)
         return outcome.error
 
     def _close_impl(self) -> _CloseOutcome:  # noqa: PLR0912, PLR0915 -- one owner linearizes close, drain, teardown and immutable publication
