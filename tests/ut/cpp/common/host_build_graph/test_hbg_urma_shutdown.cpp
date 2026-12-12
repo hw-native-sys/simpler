@@ -13,9 +13,22 @@
 
 #include <array>
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 
 #include "aicpu/urma_shutdown_drain.h"
+
+namespace {
+
+constexpr uint64_t kDrainTimeoutCycles = 100;
+unsigned drain_clock_reads = 0;
+
+}  // namespace
+
+uint64_t get_sys_cnt_aicpu() {
+    if (++drain_clock_reads > 2) throw std::runtime_error("URMA drain read the clock again after the deadline");
+    return drain_clock_reads == 1 ? 0 : kDrainTimeoutCycles;
+}
 
 namespace {
 
@@ -188,6 +201,34 @@ TEST_F(HbgUrmaShutdown, UnpostedDoorbellTimesOutWithoutPublishingADifferentReque
     EXPECT_TRUE(memory.writes.empty());
 }
 
+TEST_F(HbgUrmaShutdown, BudgetExpirationDuringCqScanLeavesTailsUnchanged) {
+    constexpr uint32_t kDepth = 32;
+    alignas(64) uint64_t entries[kDepth][8]{};
+    sq_tail = cq_tail = cq_db = 2;
+    sq_head = sq_tail + 17;
+    auto &sq = workspace.sq[1];
+    sq.depth = kDepth;
+    sq.submitted_cqes = sq_head;
+    auto &cq = workspace.cq[1];
+    cq.buffer = address(entries);
+    cq.depth = kDepth;
+    for (uint32_t seq = cq_tail; seq < sq.submitted_cqes; ++seq) {
+        entries[seq][0] = (uint64_t{seq} << 32) | 4;
+    }
+
+    drain_clock_reads = 0;
+    const auto result =
+        simpler::percounter::inspect_shutdown_urma_device_partition(image.control, true, kDrainTimeoutCycles, 1, 2);
+
+    EXPECT_EQ(result.state, UrmaDrainState::TIMED_OUT);
+    EXPECT_EQ(result.reason, UrmaDrainReason::BUDGET);
+    EXPECT_EQ(result.row, 1u);
+    EXPECT_EQ(result.sq_head, 19u);
+    EXPECT_EQ(sq_tail, 2u);
+    EXPECT_EQ(cq_tail, 2u);
+    EXPECT_EQ(cq_db, 2u);
+}
+
 TEST_F(HbgUrmaShutdown, CqePrefixAccountsForAllBasicBlocksAcrossWrap) {
     sq_head = 1;
     sq_tail = UINT32_MAX;
@@ -259,6 +300,95 @@ TEST_F(HbgUrmaShutdown, InvalidBindingOffsetFailsWithoutReadingMemory) {
     EXPECT_EQ(result.state, UrmaDrainState::FAILED);
     EXPECT_EQ(result.reason, UrmaDrainReason::BINDING);
     EXPECT_EQ(memory.reads, 0u);
+}
+
+TEST(HbgUrmaShutdownParallel, PartitionedDrainRepairsDisjointRowsAndMergesEarliestFailure) {
+    constexpr uint32_t kRanks = 8;
+    constexpr uint32_t kRowsPerPeer = 4;
+    constexpr uint32_t kJetties = kRanks * kRowsPerPeer;
+    struct ParallelImage {
+        PercounterControl control{};
+        UrmaRunBinding binding{};
+    } img{};
+    struct ParallelWorkspace {
+        DrainWorkspace info{};
+        std::array<DrainSq, kJetties> sq{};
+        std::array<DrainCq, kJetties> cq{};
+    } ws{};
+    std::array<UrmaRowOwner, kJetties> owners{};
+    alignas(64) uint64_t cqes[kJetties][4][8]{};
+    std::array<uint32_t, kJetties> sq_heads{};
+    std::array<uint32_t, kJetties> sq_tails{};
+    std::array<uint32_t, kJetties> cq_tails{};
+    std::array<uint32_t, kJetties> cq_dbs{};
+
+    img.control.urma = {offsetof(ParallelImage, binding), 1, 0};
+    img.control.image_bytes = sizeof(img);
+    img.control.async_run_epoch = 99;
+    img.binding = {address(&ws), sizeof(ws), address(owners.data()), 0, kRowsPerPeer, kRanks, 1};
+    ws.info.rows_per_peer = kRowsPerPeer;
+    ws.info.rank_count = kRanks;
+    ws.info.sq = address(ws.sq.data());
+    ws.info.scq = address(ws.cq.data());
+    ws.info.jetty_count = kJetties;
+    ws.info.jetties_per_core = 1;
+    for (uint32_t r = 0; r < kJetties; ++r) {
+        ws.sq[r].head = address(&sq_heads[r]);
+        ws.sq[r].tail = address(&sq_tails[r]);
+        ws.sq[r].depth = 4;
+        ws.cq[r].buffer = address(cqes[r]);
+        ws.cq[r].tail = address(&cq_tails[r]);
+        ws.cq[r].doorbell = address(&cq_dbs[r]);
+        ws.cq[r].shift = 6;
+        ws.cq[r].depth = 4;
+        ws.cq[r].doorbell_mode = 1;
+        if (r / kRowsPerPeer != 0 && (r % 3 == 0)) {
+            sq_heads[r] = 1;
+            ws.sq[r].submitted_cqes = 1;
+            cqes[r][0][0] = 4;
+        }
+    }
+
+    QueueMemory mem;
+    constexpr int32_t kParts = 5;
+    std::array<UrmaDrainReport, kParts> reports{};
+    for (int32_t p = 0; p < kParts; ++p) {
+        reports[p] = simpler::percounter::inspect_shutdown_urma_partition(
+            img.control, true, mem,
+            [] {
+                return false;
+            },
+            p, kParts
+        );
+        EXPECT_EQ(reports[p].state, UrmaDrainState::READY);
+    }
+    const auto merged_ok = simpler::percounter::merge_shutdown_urma_reports(reports.data(), kParts);
+    EXPECT_EQ(merged_ok.state, UrmaDrainState::READY);
+    for (uint32_t r = 0; r < kJetties; ++r) {
+        if (r / kRowsPerPeer != 0 && (r % 3 == 0)) {
+            EXPECT_EQ(sq_tails[r], 1u);
+            EXPECT_EQ(cq_tails[r], 1u);
+        }
+    }
+
+    // Inject two counter mismatches on different partitions; merge must pick the lower row.
+    sq_heads[9] = 2;
+    ws.sq[9].submitted_cqes = 1;
+    sq_heads[27] = 2;
+    ws.sq[27].submitted_cqes = 1;
+    for (int32_t p = 0; p < kParts; ++p) {
+        reports[p] = simpler::percounter::inspect_shutdown_urma_partition(
+            img.control, true, mem,
+            [] {
+                return false;
+            },
+            p, kParts
+        );
+    }
+    const auto merged_fail = simpler::percounter::merge_shutdown_urma_reports(reports.data(), kParts);
+    EXPECT_EQ(merged_fail.state, UrmaDrainState::FAILED);
+    EXPECT_EQ(merged_fail.reason, UrmaDrainReason::QUEUE_COUNTERS);
+    EXPECT_EQ(merged_fail.row, 9u);
 }
 
 }  // namespace

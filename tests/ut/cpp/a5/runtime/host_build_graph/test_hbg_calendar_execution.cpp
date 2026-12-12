@@ -24,9 +24,11 @@ uint64_t get_aicore_report_epoch();
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -669,6 +671,189 @@ TEST_F(CalendarDeferTest, PlainMixUsesPerLaneOrdinalsForArrivalsAndRelease) {
     EXPECT_EQ(percounter_ssbuf_load_field(&cluster.mix.release[0]), base + 2);
     EXPECT_TRUE(run(1));
     EXPECT_TRUE(run(2));
+}
+
+struct GraphGateWorkerGuard {
+    uint64_t *ready_state;
+    uint32_t *lifecycle_word;
+    std::thread &thread;
+    ~GraphGateWorkerGuard() {
+        if (thread.joinable()) {
+            percounter_gm_store(*ready_state, PERCOUNTER_GRAPH_READY_FAILED);
+            __atomic_store_n(lifecycle_word, AICORE_LIFECYCLE_EXIT_BIT, __ATOMIC_RELEASE);
+            thread.join();
+        }
+    }
+};
+
+struct GraphGateStateImage {
+    PercounterControl control{};
+    PercounterGraphPrepare prepare{};
+    explicit GraphGateStateImage(uint64_t invocations) {
+        control.graph_invocation_count = invocations;
+        control.graph_prepare_offset = offsetof(GraphGateStateImage, prepare);
+        control.image_bytes = sizeof(GraphGateStateImage);
+    }
+    LaneConfig bind_lane(const LaneConfig &base, PercounterSsbufRegion &ssbuf, int32_t cluster, uint32_t replica = 0) {
+        LaneConfig cfg = base;
+        cfg.control = &control;
+        cfg.cluster_index = cluster;
+        cfg.dispatch_replica = replica;
+        cfg.graph_ready_state = &prepare.cluster_ready[cluster].state;
+        cfg.bind_ssbuf(&ssbuf);
+        return cfg;
+    }
+};
+
+inline bool wait_for_unready_gate(uint64_t &waits) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (percounter_gm_read(waits) == 0U && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    return percounter_gm_read(waits) >= 1U;
+}
+
+TEST_F(CalendarDeferTest, GraphEntrySyncAllWaitsForLocalClusterSectorAndLateReplica) {
+    for (const bool second_graph_replica : {false, true}) {
+        GraphGateStateImage state{second_graph_replica ? 2U : 1U};
+        struct Program {
+            CalendarRangeHeader header;
+            alignas(128) CalendarExecutionRow rows[3];
+            alignas(128) CalendarDispatchLine replicas[CALENDAR_DISPATCH_REPLICAS];
+            CalendarExecutionExtra extra;
+        } program{};
+
+        DispatchPayload first_args{}, second_args{};
+        second_args.args[0] = 41;
+        const PercounterKernelFunc add_one = [](int64_t *values) {
+            values[0] += 1;
+        };
+        const uint32_t replica = second_graph_replica ? 2U : 0U;
+        const int32_t cluster = second_graph_replica ? 0 : 2;
+        const uint64_t target_step = second_graph_replica ? 2U : 1U;
+        constexpr uint32_t first_off = offsetof(Program, replicas);
+        program.replicas[replica].records[0].kernel_entry = reinterpret_cast<uint64_t>(add_one);
+        program.replicas[replica].records[0].args_address = reinterpret_cast<uint64_t>(&first_args);
+        program.replicas[replica].records[0].extra_offset = program.replicas[replica].records[1].extra_offset =
+            offsetof(Program, extra);
+        program.rows[0] = {first_off, 0, 0, 1, 0, CALENDAR_EXEC_NEXT_SYNC_ALL};
+        program.rows[1] = {0, 1, 0,
+                           0, 0, static_cast<uint16_t>(CALENDAR_EXEC_SYNC_ALL | CALENDAR_EXEC_SYNC_GRAPH_ENTRY)};
+        program.rows[2] = {
+            first_off + static_cast<uint32_t>(sizeof(CalendarDispatch)),
+            0,
+            0,
+            1,
+            0,
+            static_cast<uint16_t>(second_graph_replica ? 0U : CALENDAR_EXEC_SYNC_START)
+        };
+        state.prepare.cluster_ready[1].state = uint64_t{1} << PERCOUNTER_GRAPH_READY_STEP_SHIFT;
+        if (second_graph_replica) {
+            state.prepare.cluster_ready[0].state = uint64_t{1} << PERCOUNTER_GRAPH_READY_STEP_SHIFT;
+        }
+
+        lifecycle = 0;
+        PercounterSsbufRegion ssbuf{};
+        const auto cfg = state.bind_lane(producer, ssbuf, cluster, replica);
+        CalendarLane lane{};
+        lane.rows_offset = offsetof(Program, rows);
+        lane.row_count = lane.business_end = 3;
+        if (second_graph_replica) {
+            lane.flags = CALENDAR_LANE_PLAIN_CALLS;
+            lane.dispatch_replica_stride = sizeof(CalendarDispatchLine);
+        }
+        uint64_t arrivals = 2;
+        uint64_t waits = 0;
+        bool finished = false;
+        std::thread worker([&] {
+            CalendarSyncState boundaries{1};
+            boundaries.graphs_entered = second_graph_replica ? 1U : 0U;
+            boundaries.participants = 3;
+            boundaries.arrivals = &arrivals;
+            boundaries.graph_ready_waits = &waits;
+            finished = percounter_calendar_execute_lane<false, false, true>(
+                cfg, reinterpret_cast<const uint8_t *>(&program), sizeof(program), lane, boundaries
+            );
+        });
+        GraphGateWorkerGuard cleanup{&state.prepare.cluster_ready[cluster].state, &lifecycle, worker};
+
+        ASSERT_TRUE(wait_for_unready_gate(waits));
+        EXPECT_EQ(first_args.args[0], 1);
+        EXPECT_EQ(percounter_gm_read(arrivals), 2U);
+        EXPECT_EQ(second_args.args[0], 41);
+
+        program.replicas[replica].records[1].kernel_entry = reinterpret_cast<uint64_t>(add_one);
+        program.replicas[replica].records[1].args_address = reinterpret_cast<uint64_t>(&second_args);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        percounter_gm_store(
+            state.prepare.cluster_ready[cluster].state, target_step << PERCOUNTER_GRAPH_READY_STEP_SHIFT
+        );
+
+        worker.join();
+        EXPECT_TRUE(finished);
+        EXPECT_EQ(state.control.lane_error, 0U);
+        EXPECT_EQ(percounter_gm_read(arrivals), 3U);
+        EXPECT_EQ(second_args.args[0], 42);
+    }
+}
+
+TEST_F(CalendarDeferTest, GraphPrepareFailureAndPredecessorAbortStopWaitingLanesWithoutSyncAll) {
+    for (const bool wait_then_abort : {false, true}) {
+        GraphGateStateImage state{2};
+        struct Program {
+            CalendarRangeHeader header;
+            CalendarExecutionRow rows[2];
+            CalendarDispatch dispatch;
+            CalendarExecutionExtra extra;
+        } program{};
+
+        DispatchPayload args{};
+        const PercounterKernelFunc kernel = [](int64_t *values) {
+            values[0] += 7;
+        };
+        program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
+        program.dispatch.args_address = reinterpret_cast<uint64_t>(&args);
+        program.dispatch.extra_offset = offsetof(Program, extra);
+        program.rows[0] = {offsetof(Program, dispatch), 0, 0, 1, 0, CALENDAR_EXEC_NEXT_SYNC_ALL};
+        program.rows[1] = {0, 1, 0,
+                           0, 0, static_cast<uint16_t>(CALENDAR_EXEC_SYNC_ALL | CALENDAR_EXEC_SYNC_GRAPH_ENTRY)};
+
+        const uint64_t ready_step1 = uint64_t{1} << PERCOUNTER_GRAPH_READY_STEP_SHIFT;
+        state.prepare.cluster_ready[0].state =
+            wait_then_abort ? ready_step1 : (ready_step1 | PERCOUNTER_GRAPH_READY_FAILED);
+
+        PercounterSsbufRegion cluster{};
+        const auto cfg = state.bind_lane(producer, cluster, /*cluster=*/0);
+        const CalendarLane lane{offsetof(Program, rows), 2, 2, 0, 0, 0, 0};
+        uint64_t arrival = 2;
+        uint64_t waits = 0;
+        done = 0;
+        bool finished = true;
+        std::thread worker([&] {
+            CalendarSyncState boundaries{1};
+            boundaries.graphs_entered = 1;
+            boundaries.boundary_credit = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+            boundaries.participants = 3;
+            boundaries.arrivals = &arrival;
+            boundaries.graph_ready_waits = &waits;
+            finished = percounter_calendar_execute_lane<false, false, true>(
+                cfg, reinterpret_cast<const uint8_t *>(&program), sizeof(program), lane, boundaries
+            );
+        });
+        GraphGateWorkerGuard cleanup{&state.prepare.cluster_ready[0].state, &lifecycle, worker};
+
+        if (wait_then_abort) {
+            ASSERT_TRUE(wait_for_unready_gate(waits));
+            ASSERT_EQ(lifecycle, 0U);
+            percounter_gm_store(state.prepare.cluster_ready[0].state, ready_step1 | PERCOUNTER_GRAPH_READY_FAILED);
+        }
+        worker.join();
+        EXPECT_FALSE(finished);
+        EXPECT_EQ(lifecycle, 0U);
+        EXPECT_EQ(state.control.lane_error, 0U);
+        EXPECT_EQ(args.args[0], 7);
+        EXPECT_EQ(done, 0U);
+        EXPECT_EQ(percounter_gm_read(arrival), 2U);
+    }
 }
 
 TEST_F(CalendarDeferTest, SharedInputUsesTheOwnerOrdinalInContinuousPhases) {

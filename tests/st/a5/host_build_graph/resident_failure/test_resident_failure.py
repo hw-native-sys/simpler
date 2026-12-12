@@ -146,7 +146,9 @@ def _check_calendar_capture(raw, native_graph, failed):
     assert metadata["scheduler_model"] == "calendar"
     events = parse_capture(raw["calendar_task_events"])
     assert events["dropped"] == events["unmatched_deferred_updates"] == 0
-    assert any(row["kind"] == "sync_all_received" for row in events["boundary_records"]) == native_graph
+    has_graph_record = any("graph_shell_id" in row for row in raw["aicpu_lifecycle_records"])
+    has_boundary = any(row["kind"] == "sync_all_received" for row in events["boundary_records"])
+    assert (has_graph_record or has_boundary) == native_graph
     assert {row["run_epoch"] for row in events["records"]} == {0}
     collection = metadata["collection"]
     end = collection["execution_end"]

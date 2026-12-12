@@ -87,10 +87,13 @@ public:
     // the Python child loop.
     // `child_pid` is the forked child servicing `mailbox`, or -1 when the
     // caller owns no waitable child.
-    void
-    add_worker(WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1);
+    void add_worker(
+        WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
+        bool supports_cohort_prepare = false
+    );
     void add_next_level_worker(
-        int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1
+        int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
+        bool supports_cohort_prepare = false
     );
 
     // Register a REMOTE_L3 endpoint only after its session runner completed

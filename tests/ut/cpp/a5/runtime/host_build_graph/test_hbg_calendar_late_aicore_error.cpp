@@ -37,8 +37,62 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <thread>
+
+namespace {
+
+thread_local bool g_is_non_leader_peer = false;
+
+struct ClockHookState {
+    std::atomic<bool> enabled{false};
+    std::atomic<uint64_t> extra_ticks{0};
+    AicpuExecutor *executor{nullptr};
+    std::mutex mu;
+    std::condition_variable cv;
+    uint32_t leader_wait_samples{0};
+    bool paused_once{false};
+    bool non_leader_paused{false};
+    bool release_non_leader{false};
+} g_clock_hook;
+
+}  // namespace
+
+uint64_t get_sys_cnt_aicpu() {
+    if (g_clock_hook.enabled.load(std::memory_order_acquire) && g_clock_hook.executor != nullptr &&
+        g_clock_hook.executor->hs_arrived_.load(std::memory_order_acquire) >= 2 &&
+        !g_clock_hook.executor->hs_config_done_.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> lk(g_clock_hook.mu);
+        if (g_is_non_leader_peer) {
+            if (!g_clock_hook.paused_once) {
+                g_clock_hook.paused_once = true;
+                g_clock_hook.non_leader_paused = true;
+                g_clock_hook.cv.notify_all();
+                g_clock_hook.cv.wait(lk, [] {
+                    return g_clock_hook.release_non_leader;
+                });
+            }
+        } else {
+            ++g_clock_hook.leader_wait_samples;
+            g_clock_hook.cv.notify_all();
+        }
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const uint64_t elapsed_ns =
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
+    constexpr uint64_t kNsPerSec = std::nano::den;
+    const uint64_t base = (elapsed_ns / kNsPerSec) * PLATFORM_PROF_SYS_CNT_FREQ +
+                          ((elapsed_ns % kNsPerSec) * PLATFORM_PROF_SYS_CNT_FREQ) / kNsPerSec;
+    return base + g_clock_hook.extra_ticks.load(std::memory_order_acquire);
+}
+
+int32_t platform_aicpu_affinity_thread_idx() { return -1; }
 
 namespace {
 
@@ -212,6 +266,232 @@ TEST_F(CalendarEagerSample, NextRunWithoutARequestLeavesPreviousCompletionUntouc
     EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
     EXPECT_EQ(aicpu_finish_native_invocation(1, 0), 0);
     EXPECT_EQ(run_control.calendar_sample_completed_epoch, kEpoch);
+}
+
+struct alignas(128) CalendarGraphMockImage {
+    static constexpr int32_t kWorkers = 6;
+    simpler::percounter::PercounterControl control{};
+    uint32_t sink_index{0};
+    simpler::percounter::PercounterGraphInvocation invocations[2]{};
+    simpler::percounter::PercounterGraphTemplate graph_template{1};
+    simpler::percounter::PercounterGraphPrepare prepare{};
+    alignas(128) simpler::percounter::CalendarRangeHeader calendar{};
+    simpler::percounter::CalendarLane lanes[kWorkers]{};
+    uint32_t worker_indices[kWorkers + 1]{};
+    uint32_t graph_order[2]{0, 1};
+    uint64_t notify_slot{0};
+    alignas(64) simpler::percounter::CalendarExecutionRow rows[kWorkers]{};
+    alignas(ChipTaskStorage) uint64_t dummy_storage{0};
+    uint64_t dummy_callable{0x1000};
+
+    void init(uint32_t workers, uint32_t graphs, uint32_t *progress_word) {
+        const uint64_t cal = offsetof(CalendarGraphMockImage, calendar);
+        notify_slot = calendar.progress_notify = reinterpret_cast<uint64_t>(progress_word);
+        calendar.worker_count = workers;
+        calendar.lanes_offset = static_cast<uint32_t>(offsetof(CalendarGraphMockImage, lanes) - cal);
+        calendar.worker_index_offset = static_cast<uint32_t>(offsetof(CalendarGraphMockImage, worker_indices) - cal);
+        calendar.graph_order_offset = static_cast<uint32_t>(offsetof(CalendarGraphMockImage, graph_order) - cal);
+        calendar.notify_slots_offset = static_cast<uint32_t>(offsetof(CalendarGraphMockImage, notify_slot) - cal);
+        calendar.notify_slots_count = 1;
+        calendar.source_bytes = static_cast<uint32_t>(offsetof(CalendarGraphMockImage, rows) - cal);
+        calendar.execution_bytes = static_cast<uint32_t>(sizeof(CalendarGraphMockImage) - cal);
+        for (uint32_t w = 0; w < workers; ++w)
+            lanes[w].rows_offset =
+                static_cast<uint32_t>(offsetof(CalendarGraphMockImage, rows) + w * sizeof(rows[0]) - cal);
+        for (uint32_t g = 0; g < graphs; ++g)
+            invocations[g] = {offsetof(CalendarGraphMockImage, graph_template), 0, 1 + g, 1, 0, 0, 0, 0};
+        control.task_count = 2 + graphs;
+        control.table_task_count = 2;
+        control.sink_count = 1;
+        control.sinks_offset = offsetof(CalendarGraphMockImage, sink_index);
+        control.graph_invocation_count = graphs;
+        control.graph_invocations_offset = offsetof(CalendarGraphMockImage, invocations);
+        control.graph_prepare_offset = offsetof(CalendarGraphMockImage, prepare);
+        control.calendar_offset = cal;
+        control.image_bytes = sizeof(CalendarGraphMockImage);
+        control.graph_storage_address = reinterpret_cast<uint64_t>(&dummy_storage);
+        control.graph_storage_count = 1;
+        control.callable_addresses_address = reinterpret_cast<uint64_t>(&dummy_callable);
+        control.callable_addresses_count = 1;
+    }
+};
+
+TEST_F(CalendarFinalizer, GraphPrepareErrorSettlesOnlyWhenInitialized) {
+    for (const bool initialized : {false, true}) {
+        header().store(SIMPLER_ERROR_NONE);
+        executor.reset_entry_state();
+        const uint64_t epoch = kEpoch + (initialized ? 2 : 1);
+        begin_run(1, reinterpret_cast<uint64_t>(&result_storage), epoch);
+        CalendarGraphMockImage image{};
+        uint32_t progress_word = 0;
+        image.init(3, 1, &progress_word);
+        if (initialized) {
+            simpler::percounter::reset_calendar_graph_prepare_counters(image.prepare, 0);
+            simpler::percounter::calendar_prepare_fail(
+                &image.control, image.prepare, 2, SchedulerGraphResult::ASYNC_COMPLETION_INVALID
+            );
+        } else {
+            image.prepare.error = static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT);
+            image.prepare.error_claim = 1;
+        }
+        runtime.publish_scheduler_bootstrap(
+            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            reinterpret_cast<uint64_t>(&lifecycle)
+        );
+        executor.graph_prepare_initialized_.store(initialized, std::memory_order_release);
+        const int32_t expected = initialized ? SIMPLER_ERROR_ASYNC_COMPLETION_INVALID : SIMPLER_ERROR_INVALID_ARGS;
+        EXPECT_EQ(executor.finish_failed_init(&runtime, /*shutdown_rc=*/0), -expected);
+        aicpu_finish_native_invocation(0, 0);
+        EXPECT_EQ(header().load(), expected);
+        EXPECT_EQ(device_run_result_terminal(region, epoch).code, -expected);
+    }
+}
+
+TEST_F(CalendarFinalizer, SupervisorLaneErrorAbortsPendingGraphGatesAndPreservesLaneError) {
+    CalendarGraphMockImage sup{};
+    uint32_t progress_word = 0;
+    sup.init(6, 2, &progress_word);
+    sup.control.lane_error = static_cast<uint64_t>(SchedulerGraphResult::ASYNC_COMPLETION_INVALID);
+    simpler::percounter::reset_calendar_graph_prepare_counters(
+        sup.prepare, simpler::percounter::calendar_full_lane_cut(sup.calendar)
+    );
+    sup.invocations[0].prep_state = simpler::percounter::PERCOUNTER_GRAPH_PREP_MATERIALIZED;
+    sup.prepare.published_step = sup.prepare.next_bind_step = 1;
+    sup.prepare.next_localize_step = 2;
+    runtime.set_worker_count(6);
+    runtime.publish_scheduler_bootstrap(
+        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&sup.control),
+        reinterpret_cast<uint64_t>(&lifecycle)
+    );
+    executor.graph_prepare_initialized_.store(true, std::memory_order_release);
+    EXPECT_EQ(
+        simpler::percounter::percounter_supervise(
+            &runtime, SCHEDULER_TIMEOUT_CYCLES, 2, 1,
+            [] {
+                return false;
+            }
+        ),
+        -SIMPLER_ERROR_ASYNC_COMPLETION_INVALID
+    );
+    EXPECT_EQ(sup.prepare.aborted, 1u);
+    EXPECT_EQ(header().load(), SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    for (uint32_t c = 0; c < SCHEDULER_CLUSTER_CAPACITY; ++c)
+        EXPECT_EQ(
+            sup.prepare.cluster_ready[c].state,
+            (uint64_t{1} << simpler::percounter::PERCOUNTER_GRAPH_READY_STEP_SHIFT) |
+                simpler::percounter::PERCOUNTER_GRAPH_READY_FAILED
+        );
+}
+
+TEST_F(CalendarFinalizer, DelayedNonLeaderPastEarlyBootstrapTimeoutExitsWithoutPublishingStart) {
+    constexpr int32_t kWorkers = 3;
+    CalendarGraphMockImage image{};
+    uint32_t progress_word = 0;
+    image.init(kWorkers, 1, &progress_word);
+
+    alignas(64) std::array<std::array<uint8_t, SIM_REG_TOTAL_SIZE>, kWorkers> core_regs{};
+    std::array<uint64_t, PLATFORM_MAX_CORES> reg_ptrs{};
+    for (int32_t w = 0; w < kWorkers; ++w)
+        reg_ptrs[w] = reinterpret_cast<uint64_t>(core_regs[w].data());
+    set_platform_regs(reinterpret_cast<uint64_t>(reg_ptrs.data()));
+
+    begin_run(/*participants=*/2, reinterpret_cast<uint64_t>(&result_storage), kEpoch + 9);
+    runtime.set_worker_count(kWorkers);
+    runtime.dev.aicpu_thread_num = 2;
+    lifecycle = 0;
+    runtime.publish_scheduler_bootstrap(
+        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+        reinterpret_cast<uint64_t>(&lifecycle), reinterpret_cast<uint64_t>(image.control.rejected_exit)
+    );
+    for (int32_t w = 0; w < kWorkers; ++w) {
+        auto &hs = runtime.get_workers()[w];
+        hs = {};
+        hs.physical_core_id = static_cast<uint32_t>(w);
+        hs.core_type = w == 0 ? CoreType::AIC : CoreType::AIV;
+        hs.aicore_done = 1;
+        hs.report_epoch = kEpoch + 9;
+    }
+
+    std::atomic<bool> stop_ack{false};
+    std::atomic<bool> saw_start{false};
+    std::thread responder([&] {
+        while (!stop_ack.load(std::memory_order_acquire)) {
+            const uint32_t word = __atomic_load_n(&lifecycle, __ATOMIC_ACQUIRE);
+            if (word != 0 && (word & AICORE_LIFECYCLE_EXIT_BIT) == 0) saw_start.store(true, std::memory_order_release);
+            for (int32_t w = 0; w < kWorkers; ++w) {
+                const uint32_t req = __atomic_load_n(&runtime.get_teardown_gates()[w].exit_request, __ATOMIC_ACQUIRE);
+                if (req != 0 && read_reg(reg_ptrs[w], RegId::COND) != req) write_reg(reg_ptrs[w], RegId::COND, req);
+            }
+            std::this_thread::yield();
+        }
+    });
+    {
+        std::lock_guard<std::mutex> lk(g_clock_hook.mu);
+        g_clock_hook.executor = &executor;
+        g_clock_hook.leader_wait_samples = 0;
+        g_clock_hook.paused_once = g_clock_hook.non_leader_paused = g_clock_hook.release_non_leader = false;
+        g_clock_hook.extra_ticks.store(0, std::memory_order_release);
+        g_clock_hook.enabled.store(true, std::memory_order_release);
+    }
+
+    int32_t leader_rc = 0, peer_rc = 0;
+    std::thread leader, peer;
+    struct Guard {
+        std::atomic<bool> &stop_flag;
+        std::thread &t0, &t1, &tr;
+        ~Guard() {
+            {
+                std::lock_guard<std::mutex> lk(g_clock_hook.mu);
+                g_clock_hook.release_non_leader = true;
+            }
+            g_clock_hook.cv.notify_all();
+            g_clock_hook.extra_ticks.fetch_add(SCHEDULER_TIMEOUT_CYCLES * 4ULL, std::memory_order_acq_rel);
+            if (t0.joinable()) t0.join();
+            if (t1.joinable()) t1.join();
+            stop_flag.store(true, std::memory_order_release);
+            if (tr.joinable()) tr.join();
+            g_clock_hook.enabled.store(false, std::memory_order_release);
+            g_clock_hook.extra_ticks.store(0, std::memory_order_release);
+            set_platform_regs(0);
+        }
+    } guard{stop_ack, leader, peer, responder};
+
+    leader = std::thread([&] {
+        leader_rc = executor.init(&runtime);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!executor.hs_setup_done_.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    ASSERT_TRUE(executor.hs_setup_done_.load(std::memory_order_acquire));
+
+    peer = std::thread([&] {
+        g_is_non_leader_peer = true;
+        peer_rc = executor.init(&runtime);
+        g_is_non_leader_peer = false;
+    });
+    {
+        std::unique_lock<std::mutex> lk(g_clock_hook.mu);
+        ASSERT_TRUE(g_clock_hook.cv.wait_for(lk, std::chrono::seconds(3), [] {
+            return g_clock_hook.non_leader_paused && g_clock_hook.leader_wait_samples >= 3;
+        }));
+    }
+    g_clock_hook.extra_ticks.fetch_add(SCHEDULER_TIMEOUT_CYCLES + 1024ULL, std::memory_order_acq_rel);
+    while (!executor.init_failed_.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    ASSERT_TRUE(executor.init_failed_.load(std::memory_order_acquire));
+
+    {
+        std::lock_guard<std::mutex> lk(g_clock_hook.mu);
+        g_clock_hook.release_non_leader = true;
+    }
+    g_clock_hook.cv.notify_all();
+    leader.join();
+    peer.join();
+
+    EXPECT_EQ(leader_rc, -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_EQ(peer_rc, -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_EQ(header().load(), SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_FALSE(saw_start.load(std::memory_order_acquire));
 }
 
 }  // namespace

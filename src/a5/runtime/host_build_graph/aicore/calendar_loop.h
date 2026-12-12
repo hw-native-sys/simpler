@@ -867,11 +867,13 @@ __attribute__((noinline, cold)) __aicore__ CalendarDispatchDecision percounter_d
 struct CalendarSyncState {
     uint32_t count;
     uint32_t received{0};
+    uint32_t graphs_entered{0};
     bool issued{false};
     uint64_t boundary_credit{0};
 #if defined(__CPU_SIM)
     uint32_t participants{0};
     __gm__ uint64_t *arrivals{nullptr};
+    __gm__ uint64_t *graph_ready_waits{nullptr};
 #endif
 
     inline __aicore__ void issue(const LaneConfig &cfg) {
@@ -880,8 +882,8 @@ struct CalendarSyncState {
 #else
         percounter_signal_calendar_barrier(CalendarBarrierKind::Mix);
 #endif
-        percounter_calendar_add(boundary_credit);
         issued = true;
+        percounter_calendar_add(boundary_credit);
         percounter_record_task_event(
             cfg, PercounterTaskEventKind::SyncAllIssued, received + 1, percounter_task_event_clock(cfg)
         );
@@ -896,8 +898,8 @@ struct CalendarSyncState {
 #else
         percounter_wait_calendar_barrier(CalendarBarrierKind::Mix);
 #endif
-        if (fence) percounter_memory_barrier();
         issued = false;
+        if (fence) percounter_memory_barrier();
         percounter_record_task_event(
             cfg, PercounterTaskEventKind::SyncAllReceived, received, percounter_task_event_clock(cfg)
         );
@@ -905,8 +907,70 @@ struct CalendarSyncState {
     }
 };
 
+inline __aicore__ bool
+percounter_calendar_wait_graph_ready(const LaneConfig &cfg, uint32_t target_step, CalendarSyncState &boundaries) {
+    (void)boundaries;
+    auto *ready = cfg.graph_ready_state;
+    if (ready == nullptr) {
+        percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+        return false;
+    }
+    const uint64_t required = uint64_t{target_step} << PERCOUNTER_GRAPH_READY_STEP_SHIFT;
+    uint64_t observed = percounter_gm_read(*ready);
+    if (__builtin_expect(observed < required, false)) {
+        if ((observed & PERCOUNTER_GRAPH_READY_FAILED) != 0) return false;
+        if constexpr (task_profile_compiled) {
+            if (cfg.task_events != nullptr && cfg.control != nullptr && cfg.control->graph_prepare_offset != 0) {
+                auto *prepare = reinterpret_cast<__gm__ PercounterGraphPrepare *>(
+                    reinterpret_cast<__gm__ uint8_t *>(cfg.control) + cfg.control->graph_prepare_offset
+                );
+                if (cfg.control->test_hold_ready_step == target_step &&
+                    percounter_gm_read(prepare->test_hold_waiter_observed) == 0) {
+                    percounter_gm_store<false>(prepare->test_hold_waiter_observed, uint64_t{1});
+                }
+            }
+        }
+#if defined(__CPU_SIM)
+        if (boundaries.graph_ready_waits != nullptr) {
+            percounter_gm_fetch_add(*boundaries.graph_ready_waits, uint64_t{1});
+        }
+#endif
+        const uint32_t retry_cycles =
+            128U + static_cast<uint32_t>(cfg.cluster_lane) * 16U + (static_cast<uint32_t>(cfg.cluster_index) & 7U) * 8U;
+        if (!percounter_calendar_wait(
+                cfg,
+                [&]() __aicore__ {
+                    observed = percounter_gm_read(*ready);
+                    return observed >= required || (observed & PERCOUNTER_GRAPH_READY_FAILED) != 0;
+                },
+                retry_cycles
+            ) ||
+            observed < required)
+            return false;
+    }
+    percounter_memory_barrier();
+    return true;
+}
+
+inline __aicore__ void percounter_observe_calendar_range(__gm__ void *begin, __gm__ void *end) {
+    if (begin >= end) return;
+    constexpr uintptr_t line_bytes = CALENDAR_PREFETCH_LINE_BYTES;
+    uintptr_t line = reinterpret_cast<uintptr_t>(begin) & ~(line_bytes - 1);
+    const uintptr_t limit = reinterpret_cast<uintptr_t>(end);
+    for (; line < limit; line += line_bytes) {
+        percounter_scalar_memory_issue(ProfilePhase::DcciSingle, 1, [=]() __aicore__ {
+#if defined(__CCE_AICORE__)
+            dcci(reinterpret_cast<__gm__ void *>(line), SINGLE_CACHE_LINE);
+#else
+            (void)line;
+#endif
+        });
+    }
+    percounter_memory_barrier();
+}
+
 template <bool CheckDefer, bool RecordDiagnostics, bool PlainCalls = false>
-inline __aicore__ bool percounter_calendar_execute_lane(
+inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lane(
     const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, const __gm__ CalendarLane &lane,
     CalendarSyncState &boundaries
 ) {
@@ -1006,6 +1070,25 @@ inline __aicore__ bool percounter_calendar_execute_lane(
                     cfg, image, bytes, row->dispatch_and_barriers, row->wait_count, row->mix_delta
                 ))
                 return false;
+            if (calendar_row_is_graph_entry_sync(flags)) {
+                if (!percounter_calendar_wait_graph_ready(cfg, ++boundaries.graphs_entered, boundaries)) return false;
+                // Invalidate any Scalar DCache lines covering or prefetched past
+                // this SyncAll row before reading the newly assembled Graph segment.
+                const uint32_t remaining_rows = row_count - (i + 1);
+                if (remaining_rows != 0) {
+                    constexpr uint32_t prefetch_guard_rows = 16;
+                    const uint32_t guard_count =
+                        remaining_rows > prefetch_guard_rows ? prefetch_guard_rows : remaining_rows;
+                    auto *next_rows = const_cast<__gm__ CalendarExecutionRow *>(row + 1);
+                    percounter_observe_calendar_range(next_rows, next_rows + guard_count);
+                    if constexpr (RecordDiagnostics) {
+                        if (diagnostics != nullptr) {
+                            auto *next_diags = const_cast<__gm__ CalendarRowDiagnostics *>(diagnostics + i + 1);
+                            percounter_observe_calendar_range(next_diags, next_diags + guard_count);
+                        }
+                    }
+                }
+            }
             if (!boundaries.issued) boundaries.issue(cfg);
             sequence_base = uint32_t{row->block_index} | (uint32_t{row->block_count} << 16);
             phase_begin = i + 1;
@@ -1131,14 +1214,16 @@ inline __aicore__ bool percounter_calendar_execute_lane(
         if (!call_prepared && !control_row && !has_predicate && !bind_call()) return false;
         call_prepared = false;
 #if defined(__CCE_AICORE__)
-        // Read-only prefetch follows the business rows. The dispatch cursor
-        // still consumes each control row before entering the successor.
+        // Read-only prefetch follows the business rows across already-bound
+        // boundaries, stopping before a Graph entry until its SyncAll acquires readiness.
+        const auto *row_end = rows + row_count;
         const auto *prefetch_next = row + 1;
         if (__builtin_expect(next_boundary, false)) {
-            while (prefetch_next != rows + row_count && calendar_row_is_sync_all(prefetch_next->flags))
+            while (prefetch_next != row_end && calendar_row_is_sync_all(prefetch_next->flags) &&
+                   !calendar_row_is_graph_entry_sync(prefetch_next->flags))
                 ++prefetch_next;
         }
-        const bool has_prefetch_successor = prefetch_next != rows + row_count;
+        const bool has_prefetch_successor = prefetch_next != row_end && !calendar_row_is_sync_all(prefetch_next->flags);
 #endif
 #if defined(__CCE_AICORE__)
         // A completion barrier already advances binding of the next row.
@@ -1344,6 +1429,7 @@ inline __aicore__ bool percounter_calendar_execute_lane(
                 }
             }
             const bool issue_sync_all = next_boundary && !has_barrier && i + 1 < row_count && row[1].wait_count == 0 &&
+                                        !calendar_row_is_graph_entry_sync(row[1].flags) &&
                                         row[1].mix_delta == boundaries.received + 1 &&
                                         boundaries.received < boundaries.count;
             bool async_touched = false;
@@ -1523,6 +1609,7 @@ inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t 
     const uint64_t credit =
         calendar->progress_notify == 0 ? 0 : percounter_soc_sram_add_address(calendar->progress_notify);
     CalendarSyncState boundaries{calendar->boundary_count};
+    if (calendar->initial_graph_invocation != 0) boundaries.graphs_entered = 1;
     if (worker + 1 == workers) boundaries.boundary_credit = credit;
 #if defined(__CPU_SIM)
     boundaries.participants = workers;

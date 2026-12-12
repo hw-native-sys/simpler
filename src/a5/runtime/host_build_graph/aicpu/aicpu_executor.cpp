@@ -165,48 +165,131 @@ static int32_t read_runtime_status(Runtime *runtime) {
 
 // ===== AicpuExecutor Method Implementations =====
 
+bool AicpuExecutor::early_graph_idle_step(Runtime *runtime, int32_t tidx, int32_t nthreads) {
+    const int32_t early_state = early_graph_state_.load(std::memory_order_acquire);
+    if (tidx < 0 || tidx >= PLATFORM_MAX_AICPU_THREADS || nthreads < 1 || nthreads > PLATFORM_MAX_AICPU_THREADS ||
+        early_state != 1)
+        return false;
+    const int32_t early_workers = nthreads > 1 ? nthreads - 1 : 1;
+    const int32_t early_idx = nthreads > 1 ? tidx - 1 : 0;
+    if (early_idx < 0 || early_idx >= early_workers) return false;
+    auto &thread_state = early_graph_threads_[tidx];
+    if (init_failed_.load(std::memory_order_acquire)) {
+        if (!thread_state.partition_done) {
+            thread_state.partition_done = true;
+            early_bootstrap_arrived_.fetch_add(1, std::memory_order_acq_rel);
+        }
+        return false;
+    }
+    auto *control = simpler::percounter::percounter_control(runtime);
+    auto *timing = simpler::percounter::percounter_aicpu_timing(control, tidx);
+    if (!thread_state.partition_done) {
+        thread_state.partition_done = true;
+        if (timing != nullptr && thread_state.start_cycles == 0) thread_state.start_cycles = get_sys_cnt_aicpu();
+        bool orders_ready = false;
+        if (!simpler::percounter::prepare_calendar_graph_bootstrap_partition(
+                control, early_idx, early_workers, &orders_ready, &thread_state.bytes_written
+            ))
+            early_graph_invalid_.store(true, std::memory_order_release);
+        if (orders_ready) early_orders_ready_.store(true, std::memory_order_release);
+        if (timing != nullptr) thread_state.end_cycles = get_sys_cnt_aicpu();
+        early_bootstrap_arrived_.fetch_add(1, std::memory_order_acq_rel);
+        return true;
+    }
+    if (early_graph_invalid_.load(std::memory_order_acquire) ||
+        (early_bootstrap_arrived_.load(std::memory_order_acquire) < early_workers &&
+         !early_orders_ready_.load(std::memory_order_acquire)))
+        return false;
+    const auto &header = *simpler::percounter::percounter_region<simpler::percounter::CalendarRangeHeader>(
+        control, control->calendar_offset
+    );
+    auto &progress = *simpler::percounter::percounter_region<simpler::percounter::PercounterGraphPrepare>(
+        control, control->graph_prepare_offset
+    );
+    if (simpler::percounter::calendar_start_ready(control, header, progress)) return false;
+    const uint64_t initial_steps = simpler::percounter::calendar_initial_ready_steps(header);
+    if (timing != nullptr && thread_state.start_cycles == 0) thread_state.start_cycles = get_sys_cnt_aicpu();
+    const bool active = simpler::percounter::calendar_graph_prepare_step(
+        runtime, control, tidx, &thread_state.tasks_prepared, &thread_state.bytes_written, initial_steps
+    );
+    if (timing != nullptr) thread_state.end_cycles = get_sys_cnt_aicpu();
+    return active;
+}
+
+void AicpuExecutor::flush_early_graph_timing(Runtime *runtime, int32_t tidx) {
+    if (tidx < 0 || tidx >= PLATFORM_MAX_AICPU_THREADS) return;
+    auto *control = simpler::percounter::percounter_control(runtime);
+    auto *timing = simpler::percounter::percounter_aicpu_timing(control, tidx);
+    if (timing == nullptr) return;
+    const auto &state = early_graph_threads_[tidx];
+    timing->graph_prepare_start_cycles = state.start_cycles;
+    timing->graph_prepare_end_cycles = state.end_cycles;
+    timing->graph_tasks_prepared = state.tasks_prepared;
+    timing->calendar_bytes_written = state.bytes_written;
+    cache_flush_range(timing, sizeof(*timing));
+}
+
+void AicpuExecutor::reset_early_graph_state() {
+    graph_assembly_arrived_.store(0, std::memory_order_relaxed);
+    early_bootstrap_arrived_.store(0, std::memory_order_relaxed);
+    early_graph_state_.store(0, std::memory_order_relaxed);
+    early_orders_ready_.store(false, std::memory_order_relaxed);
+    early_graph_invalid_.store(false, std::memory_order_relaxed);
+    graph_prepare_initialized_.store(false, std::memory_order_relaxed);
+    for (int32_t i = 0; i < PLATFORM_MAX_AICPU_THREADS; ++i)
+        early_graph_threads_[i] = {};
+    prepare_graphs_ = false;
+    need_sync_prepare_calendar_ = false;
+}
+
 void AicpuExecutor::prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nthreads) {
+    if (tidx < 0 || tidx >= PLATFORM_MAX_AICPU_THREADS) return;
     using namespace simpler::percounter;
     auto *control = percounter_control(runtime);
     auto &progress = *percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
+    const auto &calendar = *percounter_region<CalendarRangeHeader>(control, control->calendar_offset);
     auto *timing = percounter_aicpu_timing(control, tidx);
-    if (timing != nullptr) timing->graph_prepare_start_cycles = get_sys_cnt_aicpu();
-    const auto join = [&](std::atomic<int32_t> &arrived) {
-        if (calendar_prepare_failed(progress)) init_failed_.store(true, std::memory_order_release);
-        wmb();
-        arrived.fetch_add(1, std::memory_order_acq_rel);
-        join_initialization_phase(
-            runtime,
-            [&] {
-                return arrived.load(std::memory_order_acquire) == nthreads;
-            },
-            init_failed_
-        );
-    };
-
-    localize_calendar_graphs(runtime, control, progress, tidx, init_failed_);
-    join(graph_setup_arrived_);
-    const uint64_t prepared = bind_calendar_graphs(runtime, control, progress, init_failed_);
-    const uint64_t written = assemble_calendar_lanes(control, progress, tidx, nthreads, init_failed_);
+    const auto &early = early_graph_threads_[tidx];
+    if (timing != nullptr)
+        timing->graph_prepare_start_cycles = early.start_cycles != 0 ? early.start_cycles : get_sys_cnt_aicpu();
+    if (early_graph_state_.load(std::memory_order_acquire) == 0 &&
+        !percounter_reset_calendar_notifications_partition(calendar, tidx, nthreads))
+        init_failed_.store(true, std::memory_order_release);
+    const uint64_t required_steps = calendar_initial_ready_steps(calendar);
+    uint64_t tasks = 0;
+    uint64_t written = 0;
+    if (!wait_with_scheduler_timeout([&] {
+            if (init_failed_.load(std::memory_order_acquire) || calendar_prepare_failed(progress) ||
+                calendar_start_ready(control, calendar, progress))
+                return true;
+            (void)calendar_graph_prepare_step(runtime, control, tidx, &tasks, &written, required_steps);
+            return init_failed_.load(std::memory_order_acquire) || calendar_prepare_failed(progress) ||
+                   calendar_start_ready(control, calendar, progress);
+        })) {
+        record_lifecycle_timeout(runtime, "calendar initial graph prepare");
+        init_failed_.store(true, std::memory_order_release);
+    }
     if (timing != nullptr) {
-        timing->graph_tasks_prepared = prepared;
-        timing->calendar_bytes_written = written;
+        timing->graph_tasks_prepared = early.tasks_prepared + tasks;
+        timing->calendar_bytes_written = early.bytes_written + written;
         timing->graph_prepare_end_cycles = get_sys_cnt_aicpu();
         cache_flush_range(timing, sizeof(*timing));
     }
-    join(graph_binding_arrived_);
-    if (tidx != 0) return;
-    if (!init_failed_.load(std::memory_order_acquire)) {
-        publish_calendar_graphs(control);
-        wmb();
-        return;
+    if (calendar_prepare_failed(progress)) init_failed_.store(true, std::memory_order_release);
+    wmb();
+    graph_assembly_arrived_.fetch_add(1, std::memory_order_acq_rel);
+    if (early_graph_state_.load(std::memory_order_acquire) != 1 || init_failed_.load(std::memory_order_acquire)) {
+        join_initialization_phase(
+            runtime,
+            [&] {
+                return graph_assembly_arrived_.load(std::memory_order_acquire) == nthreads;
+            },
+            init_failed_
+        );
     }
-    const auto error = __atomic_load_n(&progress.error, __ATOMIC_ACQUIRE);
-    if (error == 0 || runtime->get_gm_sm_ptr() == nullptr) return;
-    const uint64_t failed = __atomic_load_n(&progress.error_invocation, __ATOMIC_ACQUIRE);
-    if (failed == UINT64_MAX) LOG_ERROR("A5 HBG: calendar row assembly failed, code=%" PRIu64, error);
-    else LOG_ERROR("A5 HBG: Graph invocation %" PRIu64 " failed to prepare, code=%" PRIu64, failed - 1, error);
-    (void)latch_aicore_scheduler_runtime_error(task_image_error_code(runtime->get_gm_sm_ptr()), error);
+    if (tidx != 0 || !init_failed_.load(std::memory_order_acquire)) return;
+    auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
+    (void)percounter_report_graph_prepare_error(progress, header);
 }
 
 int32_t AicpuExecutor::init(Runtime *runtime) {
@@ -267,6 +350,34 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
 
     if (is_leader) {
         LOG_INFO("AicpuExecutor: Initializing");
+        args_dump_services_allocated_this_init_ = false;
+        if (args_dump_services_ != nullptr) init_failed_.store(true, std::memory_order_release);
+        // The 0 → 1 fixup already applied above.
+        aicpu_thread_num_ = nthreads;
+
+        hs_arrived_.store(0, std::memory_order_relaxed);
+        hs_release_arrived_.store(0, std::memory_order_relaxed);
+        reset_early_graph_state();
+
+        int32_t early_state = 0;
+        if (!init_failed_.load(std::memory_order_acquire) && schedules_on_aicore(runtime)) {
+            auto *control = simpler::percounter::percounter_control(runtime);
+            if (control != nullptr) {
+                cache_invalidate_range(control, sizeof(*control));
+                if (simpler::percounter::valid_calendar_graph_prepare_region(control)) {
+                    auto *prepare = simpler::percounter::percounter_region<simpler::percounter::PercounterGraphPrepare>(
+                        control, control->graph_prepare_offset
+                    );
+                    simpler::percounter::clear_calendar_graph_prepare_error(*prepare);
+                }
+                if (control->graph_invocation_count != 0 && control->args_dump_offset == 0) {
+                    early_state = simpler::percounter::validate_calendar_graph_header(runtime, control) ? 1 : -1;
+                    if (early_state > 0) graph_prepare_initialized_.store(true, std::memory_order_release);
+                }
+            }
+        }
+        early_graph_state_.store(early_state, std::memory_order_release);
+
         const uint64_t ready_start = get_sys_cnt_aicpu();
         const int ready_rc = simpler::ccu::wait_local_ready(
             runtime->dev.ccu_workspace_addr,
@@ -281,13 +392,7 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
             LOG_ERROR("Local CCU READY initialization failed: %d", ready_rc);
             init_failed_.store(true, std::memory_order_release);
         }
-        args_dump_services_allocated_this_init_ = false;
-        if (args_dump_services_ != nullptr) init_failed_.store(true, std::memory_order_release);
-        // The 0 → 1 fixup already applied above.
-        aicpu_thread_num_ = nthreads;
 
-        hs_arrived_.store(0, std::memory_order_relaxed);
-        hs_release_arrived_.store(0, std::memory_order_relaxed);
         if (aicore_lifecycle_.pre_handshake_init(runtime, aicpu_thread_num_, get_platform_regs()) != 0) {
             init_failed_.store(true, std::memory_order_release);
         }
@@ -295,7 +400,9 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
     } else {
         join_initialization_phase(
             runtime,
-            [this] {
+            [this, runtime, tidx, nthreads] {
+                if (hs_setup_done_.load(std::memory_order_acquire)) return true;
+                (void)early_graph_idle_step(runtime, tidx, nthreads);
                 return hs_setup_done_.load(std::memory_order_acquire);
             },
             init_failed_
@@ -303,8 +410,17 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
     }
 
     // All threads: handshake this thread's slice of cores in parallel.
-    if (hs_setup_done_.load(std::memory_order_acquire) && aicore_lifecycle_.core_count() > 0) {
-        aicore_lifecycle_.handshake_partition(runtime, tidx, nthreads);
+    if (hs_setup_done_.load(std::memory_order_acquire)) {
+        if (aicore_lifecycle_.core_count() > 0) {
+            const auto idle_callback = [](void *ctx, Runtime *rt, int32_t thread, int32_t threads) {
+                return static_cast<AicpuExecutor *>(ctx)->early_graph_idle_step(rt, thread, threads);
+            };
+            aicore_lifecycle_.handshake_partition(runtime, tidx, nthreads, idle_callback, this);
+        }
+        if (nthreads == 1 && early_graph_state_.load(std::memory_order_acquire) > 0 &&
+            !early_graph_threads_[0].partition_done) {
+            (void)early_graph_idle_step(runtime, 0, 1);
+        }
     }
 
     // Barrier 1: every thread discovers its core slice before the leader builds
@@ -355,27 +471,65 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
                 }
             }
         }
-        const auto *control = simpler::percounter::percounter_control(runtime);
+        const bool early_graph_ok = early_graph_state_.load(std::memory_order_acquire) > 0;
+        if (!init_failed_.load(std::memory_order_acquire) && early_graph_ok) {
+            const int32_t early_workers = nthreads > 1 ? nthreads - 1 : 1;
+            join_initialization_phase(
+                runtime,
+                [this, early_workers] {
+                    return early_bootstrap_arrived_.load(std::memory_order_acquire) >= early_workers;
+                },
+                init_failed_
+            );
+            if (early_graph_invalid_.load(std::memory_order_acquire)) {
+                LOG_ERROR("A5 HBG calendar: invalid execution image or worker topology");
+                init_failed_.store(true, std::memory_order_release);
+            }
+        }
+        auto *control = simpler::percounter::percounter_control(runtime);
         prepare_graphs_ =
             !init_failed_.load(std::memory_order_acquire) && control != nullptr && control->graph_invocation_count != 0;
-        graph_setup_arrived_.store(0, std::memory_order_relaxed);
-        graph_binding_arrived_.store(0, std::memory_order_relaxed);
+        bool defer_prepare_to_run = false;
+        if (prepare_graphs_ && early_graph_ok) {
+            const auto &calendar = *simpler::percounter::percounter_region<simpler::percounter::CalendarRangeHeader>(
+                control, control->calendar_offset
+            );
+            const auto &progress = *simpler::percounter::percounter_region<simpler::percounter::PercounterGraphPrepare>(
+                control, control->graph_prepare_offset
+            );
+            defer_prepare_to_run = simpler::percounter::calendar_start_ready(control, calendar, progress);
+        }
+        need_sync_prepare_calendar_ = prepare_graphs_ && !defer_prepare_to_run;
+        graph_assembly_arrived_.store(0, std::memory_order_relaxed);
         hs_config_done_.store(true, std::memory_order_release);
     } else {
         join_initialization_phase(
             runtime,
-            [this] {
+            [this, runtime, tidx, nthreads] {
+                if (hs_config_done_.load(std::memory_order_acquire)) return true;
+                (void)early_graph_idle_step(runtime, tidx, nthreads);
                 return hs_config_done_.load(std::memory_order_acquire);
             },
             init_failed_
         );
     }
 
-    if (prepare_graphs_) prepare_calendar(runtime, tidx, nthreads);
+    if (need_sync_prepare_calendar_) prepare_calendar(runtime, tidx, nthreads);
+    else if (prepare_graphs_) flush_early_graph_timing(runtime, tidx);
 
     if (is_leader && !init_failed_.load(std::memory_order_acquire) && !wait_for_calendar_start_gate(runtime)) {
         record_lifecycle_timeout(runtime, "calendar start gate");
         init_failed_.store(true, std::memory_order_release);
+        if (graph_prepare_initialized_.load(std::memory_order_acquire)) {
+            auto *control = simpler::percounter::percounter_control(runtime);
+            if (simpler::percounter::valid_calendar_graph_prepare_region(control)) {
+                simpler::percounter::calendar_abort_pending_graph_prepare(
+                    control, *simpler::percounter::percounter_region<simpler::percounter::PercounterGraphPrepare>(
+                                 control, control->graph_prepare_offset
+                             )
+                );
+            }
+        }
     }
 
     // START publishes the finalized rows, bindings, counters and topology.
@@ -450,6 +604,8 @@ int32_t AicpuExecutor::finish_failed_init(Runtime *runtime, int32_t shutdown_rc)
         completion_gate_.reset();
         shutdown_ready_.store(false, std::memory_order_relaxed);
         shutdown_signaled_.store(0, std::memory_order_relaxed);
+        retirement_arrived_.store(0, std::memory_order_relaxed);
+        parallel_urma_drained_ = false;
         run_status_.store(0, std::memory_order_relaxed);
         init_done_.store(false, std::memory_order_relaxed);
         hs_setup_done_.store(false, std::memory_order_relaxed);
@@ -460,6 +616,7 @@ int32_t AicpuExecutor::finish_failed_init(Runtime *runtime, int32_t shutdown_rc)
         thread_idx_.store(0, std::memory_order_relaxed);
         aicpu_thread_num_ = 0;
         init_failure_arrived_.store(0, std::memory_order_relaxed);
+        reset_early_graph_state();
         init_failed_.store(false, std::memory_order_release);
         handoff_run_terminal();
     } else if (!wait_with_scheduler_timeout([this] {
@@ -486,8 +643,10 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
         );
         return -1;
     }
+    const bool broadcast_exit = aicore_lifecycle_.uses_lifecycle_broadcast();
     if (thread_idx == aicpu_thread_num_ - 1) {
         run_status_.store(supervise(runtime, thread_idx), std::memory_order_release);
+        if (broadcast_exit) aicore_lifecycle_.signal_shutdown_partition(thread_idx);
         shutdown_ready_.store(true, std::memory_order_release);
     } else {
         await_shutdown(runtime, thread_idx);
@@ -495,15 +654,31 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
 
     int32_t run_rc = run_status_.load(std::memory_order_acquire);
     if (args_dump_services_ != nullptr) args_dump_services_[thread_idx].stop();
-    aicore_lifecycle_.signal_shutdown_partition(thread_idx);
-    shutdown_signaled_.fetch_add(1, std::memory_order_acq_rel);
-    if (!wait_with_scheduler_timeout([this] {
-            return shutdown_signaled_.load(std::memory_order_acquire) >= aicpu_thread_num_;
-        })) {
-        record_lifecycle_timeout(runtime, "retirement barrier");
-        if (run_rc == 0) run_rc = -SIMPLER_ERROR_SCHEDULER_TIMEOUT;
+    if (!broadcast_exit) {
+        aicore_lifecycle_.signal_shutdown_partition(thread_idx);
+        shutdown_signaled_.fetch_add(1, std::memory_order_acq_rel);
+        if (!wait_with_scheduler_timeout([this] {
+                return shutdown_signaled_.load(std::memory_order_acquire) >= aicpu_thread_num_;
+            })) {
+            record_lifecycle_timeout(runtime, "retirement barrier");
+            if (run_rc == 0) run_rc = -SIMPLER_ERROR_SCHEDULER_TIMEOUT;
+        }
     }
     int32_t shutdown_rc = aicore_lifecycle_.finish_shutdown_partition(thread_idx, runtime);
+    if (auto *control = simpler::percounter::percounter_control(runtime);
+        control != nullptr && control->urma.count != 0 && aicpu_thread_num_ > 1) {
+        if (thread_idx == 0) parallel_urma_drained_ = true;
+        retirement_arrived_.fetch_add(1, std::memory_order_acq_rel);
+        if (!wait_with_scheduler_timeout([this] {
+                return retirement_arrived_.load(std::memory_order_acquire) >= aicpu_thread_num_;
+            })) {
+            record_lifecycle_timeout(runtime, "retirement barrier");
+            if (run_rc == 0) run_rc = -SIMPLER_ERROR_SCHEDULER_TIMEOUT;
+        }
+        urma_partition_reports_[thread_idx] = simpler::percounter::inspect_shutdown_urma_device_partition(
+            *control, aicore_lifecycle_.cores_retired(), scheduler_timeout_cycles(), thread_idx, aicpu_thread_num_
+        );
+    }
     // Both outcomes reach the terminal record before this thread's arrival, and
     // with the state that produced each: folding shutdown_rc into run_rc first
     // would publish a teardown failure as an execution one. Every exit above
@@ -563,7 +738,17 @@ int32_t AicpuExecutor::snapshot_run_terminal(Runtime *runtime, bool cores_retire
     // A lane can report an error after publishing its final completion.
     // After the shutdown partitions arrive, one settle covers every lane.
     const int32_t header_status = settle_run_error(runtime);
-    const auto urma_state = finish_urma_queues(runtime, cores_retired);
+    UrmaDrainState urma_state = UrmaDrainState::READY;
+    if (parallel_urma_drained_) {
+        if (auto *control = simpler::percounter::percounter_control(runtime);
+            control != nullptr && control->urma.count != 0) {
+            const auto report =
+                simpler::percounter::merge_shutdown_urma_reports(urma_partition_reports_, aicpu_thread_num_);
+            urma_state = simpler::percounter::publish_shutdown_urma_report(*control, report);
+        }
+    } else {
+        urma_state = finish_urma_queues(runtime, cores_retired);
+    }
     if (urma_state != UrmaDrainState::READY && header_status == 0 && !terminal_.has_failure())
         terminal_.record_participant(0, SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED);
     // The header is one cache line a core may still be writing when retirement
@@ -601,6 +786,9 @@ void AicpuExecutor::reset_entry_state() {
     normal_path_claims_.store(0, std::memory_order_release);
     shutdown_ready_.store(false, std::memory_order_release);
     shutdown_signaled_.store(0, std::memory_order_release);
+    retirement_arrived_.store(0, std::memory_order_release);
+    graph_prepare_initialized_.store(false, std::memory_order_release);
+    parallel_urma_drained_ = false;
     run_status_.store(0, std::memory_order_release);
     aicpu_thread_num_ = 0;
     init_done_.store(false, std::memory_order_release);
@@ -612,6 +800,7 @@ void AicpuExecutor::reset_entry_state() {
     hs_thread_seq_.store(0, std::memory_order_release);
     thread_idx_.store(0, std::memory_order_release);
     init_failure_arrived_.store(0, std::memory_order_release);
+    reset_early_graph_state();
 }
 
 void AicpuExecutor::deinit(Runtime * /*runtime*/) {

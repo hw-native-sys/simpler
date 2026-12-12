@@ -48,9 +48,16 @@ struct AicpuQueueMemory {
 };
 
 template <typename Memory, typename Expired>
-UrmaDrainReport
-inspect_shutdown_urma(const PercounterControl &control, bool cores_retired, const Memory &memory, Expired expired) {
+UrmaDrainReport inspect_shutdown_urma_partition(
+    const PercounterControl &control, bool cores_retired, const Memory &memory, Expired expired, int32_t part_idx,
+    int32_t part_count
+) {
     UrmaDrainReport report{};
+    if (part_idx < 0 || part_count <= 0 || part_idx >= part_count) {
+        report.state = UrmaDrainState::FAILED;
+        report.reason = UrmaDrainReason::BINDING;
+        return report;
+    }
     if (control.urma.count == 0) {
         report.state = UrmaDrainState::READY;
         return report;
@@ -78,10 +85,56 @@ inspect_shutdown_urma(const PercounterControl &control, bool cores_retired, cons
             report.reason = UrmaDrainReason::BINDING;
             return report;
         }
-        uint32_t row = 0;
+        uint32_t row_lo = 0;
+        uint32_t row_hi = UINT32_MAX;
+        if (part_count > 1) {
+            comm::async::urma::DrainWorkspace info{};
+            const bool valid_ws =
+                comm::async::urma::shutdown_detail::valid_address(
+                    binding.workspace, binding.workspace_bytes, alignof(comm::async::urma::DrainWorkspace)
+                ) &&
+                binding.workspace_bytes >= sizeof(info) && binding.local_rank < binding.rank_count &&
+                binding.jetties_per_core != 0 && binding.jetties_per_core <= comm::async::urma::kMaxJettiesPerCore &&
+                binding.rows_per_peer % binding.jetties_per_core == 0 && binding.row_owner != 0 &&
+                memory.read(binding.workspace, info) && info.layout == comm::async::urma::kLayoutPerPeer &&
+                info.rank_count == binding.rank_count && info.rows_per_peer != 0 &&
+                info.rows_per_peer <= comm::async::urma::kMaxDrainRowsPerPeer &&
+                info.jetties_per_core == binding.jetties_per_core &&
+                uint64_t{info.rank_count} * info.rows_per_peer == info.jetty_count &&
+                comm::async::urma::shutdown_detail::contains_rows(
+                    binding, info.sq, sizeof(comm::async::urma::DrainSq), info.jetty_count
+                ) &&
+                comm::async::urma::shutdown_detail::contains_rows(
+                    binding, info.scq, sizeof(comm::async::urma::DrainCq), info.jetty_count
+                ) &&
+                info.rows_per_peer == binding.rows_per_peer &&
+                comm::async::urma::shutdown_detail::valid_address(
+                    binding.row_owner, uint64_t{info.jetty_count} * sizeof(UrmaRowOwner), alignof(UrmaRowOwner)
+                );
+            if (valid_ws) {
+                row_lo = static_cast<uint32_t>(
+                    (uint64_t{info.jetty_count} * static_cast<uint32_t>(part_idx)) / static_cast<uint32_t>(part_count)
+                );
+                row_hi = static_cast<uint32_t>(
+                    (uint64_t{info.jetty_count} * static_cast<uint32_t>(part_idx + 1)) /
+                    static_cast<uint32_t>(part_count)
+                );
+                if (row_lo >= row_hi) continue;
+            }
+        }
+        uint32_t row = row_lo;
         for (;;) {
-            const auto state = comm::async::urma::scan_stopped_queues<true>(memory, binding, row, expired, report);
-            if (state == UrmaQueueState::READY) break;
+            bool slice_done = false;
+            const auto slice_expired = [&] {
+                if (row_hi != UINT32_MAX && report.row != UINT32_MAX && report.row >= row_hi) {
+                    slice_done = true;
+                    return true;
+                }
+                return expired();
+            };
+            const auto state =
+                comm::async::urma::scan_stopped_queues<true>(memory, binding, row, slice_expired, report);
+            if (state == UrmaQueueState::READY || slice_done) break;
             if (state == UrmaQueueState::FAILED) {
                 report.state = UrmaDrainState::FAILED;
                 return report;
@@ -98,17 +151,66 @@ inspect_shutdown_urma(const PercounterControl &control, bool cores_retired, cons
     return ready;
 }
 
-inline UrmaDrainState drain_urma_on_shutdown(PercounterControl &control, uint64_t timeout_cycles, bool cores_retired) {
+template <typename Memory, typename Expired>
+UrmaDrainReport
+inspect_shutdown_urma(const PercounterControl &control, bool cores_retired, const Memory &memory, Expired expired) {
+    return inspect_shutdown_urma_partition(control, cores_retired, memory, expired, 0, 1);
+}
+
+inline UrmaDrainReport merge_shutdown_urma_reports(const UrmaDrainReport *reports, int32_t count) {
+    UrmaDrainReport merged{};
+    merged.state = UrmaDrainState::READY;
+    bool has_issue = false;
+    const auto order_row = [](uint32_t row) -> int64_t {
+        return row == UINT32_MAX ? -1 : static_cast<int64_t>(row);
+    };
+    for (int32_t i = 0; i < count; ++i) {
+        const auto &r = reports[i];
+        if (r.state == UrmaDrainState::READY) continue;
+        if (r.state == UrmaDrainState::CORES_NOT_RETIRED) {
+            UrmaDrainReport unretired{};
+            unretired.state = UrmaDrainState::CORES_NOT_RETIRED;
+            return unretired;
+        }
+        if (!has_issue || r.domain_index < merged.domain_index ||
+            (r.domain_index == merged.domain_index && order_row(r.row) < order_row(merged.row))) {
+            merged = r;
+            has_issue = true;
+        }
+    }
+    return merged;
+}
+
+inline UrmaDrainState publish_shutdown_urma_report(PercounterControl &control, const UrmaDrainReport &report) {
     const AicpuQueueMemory memory;
-    const uint64_t start = get_sys_cnt_aicpu();
-    const auto report = inspect_shutdown_urma(control, cores_retired, memory, [&] {
-        return scheduler_watchdog_expired(start, get_sys_cnt_aicpu(), timeout_cycles);
-    });
     control.urma_drain = report;
     cache_flush_range(&control.urma_drain, sizeof(control.urma_drain));
     comm::async::HostAtomicIo{}.device_barrier();
     memory.write(reinterpret_cast<uint64_t>(&control.urma_drain.completed_epoch), control.async_run_epoch);
     return report.state;
+}
+
+inline UrmaDrainReport inspect_shutdown_urma_device_partition(
+    const PercounterControl &control, bool cores_retired, uint64_t timeout_cycles, int32_t part_idx, int32_t part_count
+) {
+    const AicpuQueueMemory memory;
+    const uint64_t start = get_sys_cnt_aicpu();
+    uint32_t checks = 0;
+    bool timed_out = false;
+    return inspect_shutdown_urma_partition(
+        control, cores_retired, memory,
+        [&] {
+            if (timed_out || (++checks & 15U) != 0) return timed_out;
+            timed_out = scheduler_watchdog_expired(start, get_sys_cnt_aicpu(), timeout_cycles);
+            return timed_out;
+        },
+        part_idx, part_count
+    );
+}
+
+inline UrmaDrainState drain_urma_on_shutdown(PercounterControl &control, uint64_t timeout_cycles, bool cores_retired) {
+    const auto report = inspect_shutdown_urma_device_partition(control, cores_retired, timeout_cycles, 0, 1);
+    return publish_shutdown_urma_report(control, report);
 }
 
 }  // namespace simpler::percounter

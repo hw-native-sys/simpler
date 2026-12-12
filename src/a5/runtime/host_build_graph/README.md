@@ -9,15 +9,27 @@ outer DAG into phases and inserts `SyncAll` control rows at Graph boundaries.
 
 | Storage | Contents and operations |
 | ------- | ----------------------- |
-| GM | Continuous rows per lane, dispatch bindings and dependency descriptors. AICPU fills the final rows and binds all Graph arguments before START. |
+| GM | Host-uploaded compact source ranges with uniform-stride dispatch replicas and startup row prefixes up to the first post-START Graph entry boundary, device-streamed remaining lane row segments, per-cluster Graph-ready sectors and dependency descriptors. Non-leader AICPU threads overlap counter reset, startup-prefix staging and any Phase-0 Graph materialization with leader startup and topology configuration before START, and all AICPU threads stream remaining lane row segments and Graph materializations in phase order while lanes run. |
 | SSBUF | Per-cluster rendezvous tokens for MIX roles and eligible blocks of the same consumer, and the block context read by each kernel. |
 | SoC SRAM | Run-wide START and EXIT, logical DONE counts, defer indicators, and Graph-run progress credits. |
 | SPR | Each core acknowledges quiescence through its own COND nonce. |
 
-Several invocations can share a Graph's read-only source rows. Each invocation
-owns its argument bindings and completion targets. AICPU threads materialize
-disjoint task ranges, write the final lane rows, and join before the leader
-publishes START. A lane checks each business row's dependencies and calls the
+Several invocations can share a Graph's read-only source rows. All phases in an
+image share one dispatch replica stride so the Host uploads only the compact
+source image (embedding pre-resolved startup row prefixes up to the first
+post-START Graph entry boundary using replica-zero offsets), while each lane
+selects its reader-group replica at entry. Only inter-phase transitions carry
+`SyncAll` control rows: an initial Graph at Phase 0 is materialized before START
+without a pre-entry barrier, and a final Graph phase settles unobserved deferred
+records at lane exit without a trailing barrier. Non-leader AICPU threads
+overlap notification counter reset, per-cluster readiness reset, startup-prefix
+staging and any Phase-0 Graph materialization with leader handshake setup and
+topology configuration; once the startup prefix and any Phase-0 Graph are ready,
+the leader publishes START immediately and all AICPU threads stream subsequent
+lane row segments and Graph materializations in phase execution order
+concurrently with AICore execution. Each physical cluster polls its own 128-byte
+Graph-ready sector at a Graph-entry `SyncAll` before entering the invocation's
+rows. A lane checks each business row's dependencies and calls the
 bound kernel with its block index and block count.
 A lane's plain-call flag is derived from the rows assigned to that lane.
 A MIX block uses a local SSBUF rendezvous across its participating roles.
@@ -52,10 +64,11 @@ constraints as DAG edges; the anchor does not create dependencies between
 tasks inside a phase. Graph body tasks already stay within their invocation.
 Each phase uses the same placement, completion barrier, and input wait
 planning as a single-phase calendar. The Host folds dependency-only Graph
-rows when the phase can carry their dependencies directly. After issuing a
-`SyncAll`, a lane can prepare the successor call using its immutable binding.
-The lane waits for the handoff before acquiring the successor's inputs and
-entering its kernel.
+rows when the phase can carry their dependencies directly. After confirming Graph readiness on a Graph-entry `SyncAll` and issuing the
+`SyncAll`, a lane prepares the successor call using its materialized binding.
+Cross-boundary prefetch stops before a Graph-entry `SyncAll` until readiness is
+acquired. The lane waits for the handoff before acquiring the successor's
+inputs and entering its kernel.
 
 The Host assigns serial invocations the same packed output address range,
 sized to the maximum `Graph::required_heap` in the run. Each invocation has
@@ -184,6 +197,9 @@ signals.
 
 During Host publication, the calendar fills `PercounterControl::urma` with the
 run's URMA domain bindings. The table is empty when the run has no URMA domains.
+After all AICores prove retirement, the active AICPU threads partition and
+validate/repair the stopped URMA queue rows in parallel before the finalizer
+merges and publishes `PercounterControl::urma_drain`.
 
 The sending AIV reserves every target of a URMA request before posting its
 first WQE. Each target identifies the domain, the physical queue row, and the

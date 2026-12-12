@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -36,6 +36,24 @@ ROWS_PER_REQUEST = 4
 START_POSITION = 131072
 TARGET_ROWS = BATCH * ROWS_PER_REQUEST
 ARTIFACT_RUNTIME = {"host_build_graph": "host_build_graph", "tensormap_and_ringbuffer": "tensormap_and_ringbuffer"}
+RESIDENT_INOUT_CACHE_POOLS = frozenset(
+    {
+        "window_cache_pool",
+        "window_cache_scale_pool",
+        "compressed_cache_pool",
+        "compressed_cache_scale_pool",
+        "index_cache_pool",
+        "index_cache_scale_pool",
+        "draft_window_cache",
+        "draft_window_cache_scale",
+    }
+)
+RESIDENT_INOUT_CACHE_PAIRS = (
+    ("window_cache_pool", "window_cache_scale_pool"),
+    ("compressed_cache_pool", "compressed_cache_scale_pool"),
+    ("index_cache_pool", "index_cache_scale_pool"),
+    ("draft_window_cache", "draft_window_cache_scale"),
+)
 
 
 def daily_runner(lib):
@@ -227,7 +245,7 @@ def prepare(args, daily, case):
         daily.write_json(output / "prepared.json", prepared)
 
 
-def load_frozen_inouts(entry, specs, data):
+def load_frozen_inouts(entry, specs, data, *, exclude=()):
     import torch
 
     module = ast.parse(entry.read_bytes(), filename=str(entry))
@@ -241,21 +259,81 @@ def load_frozen_inouts(entry, specs, data):
     }
     if not {"state_meta", "state_tokens"} <= names <= {spec.name for spec in specs}:
         raise ValueError("DSpark InOut signature changed")
+    excluded = set(exclude)
+    if not excluded <= names or excluded & {"state_meta", "state_tokens"}:
+        raise ValueError("Invalid resident DSpark InOut exclusion set")
+    for data_name, scale_name in RESIDENT_INOUT_CACHE_PAIRS:
+        if data_name in names and scale_name in names and ((data_name in excluded) != (scale_name in excluded)):
+            raise ValueError(f"Resident DSpark cache pair ({data_name}, {scale_name}) must not be split")
     return {
-        name: torch.load(data / "in" / f"{name}.pt", weights_only=True, mmap=True).view(torch.uint8) for name in names
+        name: torch.load(data / "in" / f"{name}.pt", weights_only=True, mmap=True).view(torch.uint8)
+        for name in sorted(names - excluded)
     }
 
 
 @contextmanager
+def _resident_cache_upload_and_readback_hooks(runner, specs, resident_caches):
+    try:
+        from pypto.ir.distributed_compiled_program import DistributedCompiledProgram
+    except ImportError:
+        DistributedCompiledProgram = None
+
+    original_readback = getattr(runner, "_readback_resident_outputs", None)
+    original_share = getattr(runner, "_share_in_place", None)
+    resident_names = {
+        spec.name
+        for spec in specs
+        if getattr(spec, "is_resident", False) or getattr(spec, "resident", None) is not None
+    }
+    inherited_uploads = []
+
+    with ExitStack() as stack:
+        if callable(original_readback):
+
+            def skip_cache_pool_readback(rt, resident_specs, resident_handles, tensors):
+                kept = [spec for spec in resident_specs if spec.name not in resident_caches]
+                return original_readback(rt, kept, resident_handles, tensors)
+
+            stack.enter_context(patch.object(runner, "_readback_resident_outputs", skip_cache_pool_readback))
+        if callable(original_share) and DistributedCompiledProgram is not None:
+            original_prepare = DistributedCompiledProgram.prepare
+
+            def share_and_collect_residents(upload):
+                result = original_share(upload)
+                inherited_uploads[:] = [
+                    tensor
+                    for name in sorted(resident_names)
+                    if (tensor := upload.get(name)) is not None
+                    and getattr(tensor, "device", None) is not None
+                    and tensor.device.type == "cpu"
+                    and tensor.is_contiguous()
+                    and tensor.is_shared()
+                ]
+                return result
+
+            def prepare_with_inherited(program, *p_args, **p_kwargs):
+                if inherited_uploads and p_kwargs.get("inherited_host_tensors") is None:
+                    p_kwargs["inherited_host_tensors"] = tuple(inherited_uploads)
+                return original_prepare(program, *p_args, **p_kwargs)
+
+            stack.enter_context(patch.object(runner, "_share_in_place", share_and_collect_residents))
+            stack.enter_context(patch.object(DistributedCompiledProgram, "prepare", prepare_with_inherited))
+        yield
+
+
+@contextmanager
 def restore_inouts_between_dispatches(entry, specs, data):
-    """Restore host InOut state before each resident benchmark dispatch."""
+    """Restore recurrent host InOut state before each dispatch while keeping prefix KV caches resident."""
     from golden import runner
 
-    frozen = load_frozen_inouts(entry, specs, data)
+    resident_caches = RESIDENT_INOUT_CACHE_POOLS & {spec.name for spec in specs}
+    frozen = load_frozen_inouts(entry, specs, data, exclude=resident_caches)
     original = runner._ordered_args
     resets = SimpleNamespace(count=0)
     for spec in specs:
-        if spec.name in frozen:
+        if spec.name in resident_caches:
+            spec.resident = "stacked"
+        elif spec.name in frozen:
             spec.resident = None
 
     def ordered_args(ordered_specs, tensors, scalars, **kwargs):
@@ -264,19 +342,29 @@ def restore_inouts_between_dispatches(entry, specs, data):
         resets.count += 1
         return original(ordered_specs, tensors, scalars, **kwargs)
 
-    with patch.object(runner, "_ordered_args", ordered_args):
+    with (
+        _resident_cache_upload_and_readback_hooks(runner, specs, resident_caches),
+        patch.object(runner, "_ordered_args", ordered_args),
+    ):
         yield resets
 
 
 @contextmanager
 def restore_inouts_between_trace_passes(entry, specs, data):
-    """Restore the same host InOut tensors before PyPTO's graph and timing dispatches."""
+    """Restore recurrent host InOut tensors before PyPTO's graph and timing dispatches."""
     import torch
+    from golden import runner
     from golden.runner import _strip_ssa_suffix
     from pypto.runtime import distributed_runner as runtime
 
-    frozen = load_frozen_inouts(entry, specs, data)
+    resident_caches = RESIDENT_INOUT_CACHE_POOLS & {spec.name for spec in specs}
+    frozen = load_frozen_inouts(entry, specs, data, exclude=resident_caches)
     resets = SimpleNamespace(count=0)
+    for spec in specs:
+        if spec.name in resident_caches:
+            spec.resident = "stacked"
+        elif spec.name in frozen:
+            spec.resident = None
 
     def with_restore(dispatch):
         # Both one-shot and prepared dispatch receive the live host tensors by name.
@@ -300,6 +388,7 @@ def restore_inouts_between_trace_passes(entry, specs, data):
 
     prepared = runtime.DistributedWorker
     with (
+        _resident_cache_upload_and_readback_hooks(runner, specs, resident_caches),
         patch.object(runtime, "_dispatch", with_restore(runtime._dispatch)),
         patch.object(prepared, "_submit_prepared_native", with_restore(prepared._submit_prepared_native)),
     ):
