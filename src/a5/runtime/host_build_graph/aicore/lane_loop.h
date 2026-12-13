@@ -398,6 +398,25 @@ inline __aicore__ bool percounter_prefetch_calendar_arguments(const __gm__ Calen
 }
 #endif
 
+inline __aicore__ void percounter_set_local_block(const LaneConfig &cfg, uint32_t block, uint32_t blocks) {
+    auto *context = cfg.lane_context;
+#if defined(__CCE_AICORE__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    // Both fields belong to the same lane. They form the aligned first
+    // word in SSBUF and become visible at the original entry fence.
+    static_assert(offsetof(PercounterInvocationContext, local) == 0 && offsetof(LocalContext, block_num) == 4);
+    static_assert(alignof(PercounterInvocationContext) >= 8 && sizeof(LocalContext) == sizeof(uint64_t));
+    using Word __attribute__((may_alias)) = uint64_t;
+    auto *out = reinterpret_cast<PERCOUNTER_SSBUF volatile Word *>(&context->local);
+    const uint64_t value = block | (uint64_t{blocks} << 32);
+    percounter_scalar_memory_issue(ProfilePhase::SsbufStore, 1, [=]() __aicore__ {
+        *out = value;
+    });
+#else
+    percounter_ssbuf_store_field(&context->local.block_idx, static_cast<int32_t>(block));
+    percounter_ssbuf_store_field(&context->local.block_num, static_cast<int32_t>(blocks));
+#endif
+}
+
 template <bool RecordDiagnostics, bool PlainCalls>
 inline __aicore__ bool percounter_prepare_kernel_call(
     const LaneConfig &cfg, const __gm__ CalendarDispatch &dispatch, const __gm__ CalendarExecutionExtra *extra,
@@ -432,9 +451,7 @@ inline __aicore__ bool percounter_prepare_kernel_call(
         if (timing_slot >= 0 && timing_slot < NUM_TASK_TIMING_SLOTS)
             call.timing_slot = cfg.task_timing_slots + timing_slot;
     }
-    auto *context = cfg.lane_context;
-    percounter_ssbuf_store_field(&context->local.block_idx, static_cast<int32_t>(block));
-    percounter_ssbuf_store_field(&context->local.block_num, static_cast<int32_t>(blocks));
+    percounter_set_local_block(cfg, block, blocks);
     return true;
 }
 

@@ -1183,8 +1183,7 @@ static inline __aicore__ bool percounter_issue_window(
             // Leave space in the trace for all unissued calls in the current run.
             if (!prefix && (local.barriers & CALENDAR_VECTOR_LOOKAHEAD)) stage(count - i);
         }
-        percounter_ssbuf_store_field(&cfg.lane_context->local.block_idx, static_cast<int32_t>(local.block));
-        percounter_ssbuf_store_field(&cfg.lane_context->local.block_num, static_cast<int32_t>(local.blocks));
+        percounter_set_local_block(cfg, local.block, local.blocks);
         CalendarKernelCall call{};
         call.kernel = local.kernel;
         call.arguments = local.arguments;
