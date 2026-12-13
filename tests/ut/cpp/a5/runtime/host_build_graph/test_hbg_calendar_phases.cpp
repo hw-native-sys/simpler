@@ -668,6 +668,54 @@ TEST(CalendarPhases, PartialVectorExitNeedsAProvenBoundaryOnEveryWorker) {
     }
 }
 
+TEST(CalendarPhases, IndependentVectorCanFollowTheNextCutAfterASharedRelease) {
+    // MIX2 -> V5 -> V2. A second V5 is independent of V2. It is
+    // already eligible at the MIX2 release because it only uses t0.
+    constexpr uint32_t clusters = 3;
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {2}, {0}, {3, 4}};
+    auto tasks = cube_tasks(fanins);
+    const int32_t sizes[]{3, 2, 5, 2, 5, 3};
+    for (unsigned i = 0; i < tasks.size(); ++i) {
+        auto &task = tasks[i];
+        task.block_num = sizes[i];
+        task.is_mix = i < 2 || i == 5;
+        task.active_mask = task.is_mix ? 7 : 2;
+        task.subtask_count = task.is_mix ? 3 : 1;
+        task.core_type_index = task.is_mix ? 0 : 1;
+        task.sync_start = task.is_mix;
+        task.barrier_resources_available = true;
+    }
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    const auto &phase = phases.front();
+    calendar_detail::Shape shape;
+    ASSERT_TRUE(calendar_detail::describe(phase.tasks, clusters, {}, &shape));
+    calendar_detail::PlacementState state{
+        std::vector<std::vector<calendar_detail::PackedRow>>(9), std::vector<uint64_t>(9), {}
+    };
+    for (uint32_t t = 0; t < tasks.size(); ++t) {
+        for (uint32_t b = 0; b < static_cast<uint32_t>(sizes[t]); ++b) {
+            const uint32_t v = t == 3 ? b + 4 : b;
+            const auto place =
+                tasks[t].is_mix ? calendar_detail::Placement{b, 7} : calendar_detail::Placement{v / 2, 2U << (v % 2)};
+            calendar_detail::append_block(&state, clusters, phase.tasks[t], shape.tasks[t], t, b, place, 0, {});
+        }
+    }
+    CalendarPlan plan;
+    ASSERT_TRUE(calendar_detail::pack(state, phase.tasks, shape.row_count, &plan));
+    range_calendar_detail::PreparedOrdinaryCalendar prepared;
+    ASSERT_TRUE(prepare_ordinary_calendar(phase, plan, clusters, prepared));
+    const auto &layout = prepared.layout;
+    unsigned arrivals = 0;
+    for (uint32_t i = 0; i < layout.rows.size(); ++i) {
+        if (layout.partial.at(i).exit == 2 || layout.partial.at(i).entry == 2) ++arrivals;
+        if (percounter_order_task_id(layout.rows[i].entry) == 3) EXPECT_EQ(prepared.row(i).wait_count, 0U);
+    }
+    EXPECT_EQ(arrivals, 6U);
+    uint64_t cycles = 0;
+    EXPECT_TRUE(evaluate_calendar_protocol(phase, clusters, plan, {}, {}, &cycles, true, &prepared));
+}
+
 TEST(CalendarPhases, VectorExitCanServeOnlyCubeReaders) {
     // V4 -> C1 -> V4. No Cube row precedes the sole consumer, so
     // only the Vector workers can participate in the producer exit.

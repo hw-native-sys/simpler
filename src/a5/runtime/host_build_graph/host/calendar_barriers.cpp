@@ -901,19 +901,38 @@ void add_partial_barriers(
         uint32_t first = 0;
         uint32_t end = cube ? clusters : workers;
         bool relay_cube_exit = false;
-        // A later placement of an independent full Vector wave may
-        // follow this cut if all its inputs precede the producer and
-        // none of its calls have already occupied a participating lane.
+        // An independent Vector wave may occupy passive lanes only
+        // after an existing generation has released every producer lane.
+        // Its inputs must have been ready before that common release.
+        const auto preceding_cut = [&]() -> int32_t {
+            if (source.active_mask != 2 || source.sync_start || blocks[t].empty() || table.partial.empty()) return -1;
+            int32_t common = -1;
+            for (const auto &[w, i] : blocks[t]) {
+                int32_t prior = table.partial[i].entry;
+                if (prior < 0 && i > table.indexes[w]) prior = table.partial[i - 1].exit;
+                if (prior < 0 || (common >= 0 && common != prior)) return -1;
+                common = prior;
+            }
+            return common;
+        }();
+        // A full Vector wave or an independent wide sibling can
+        // follow the cut if all inputs are ordered before it, and every
+        // block is on a distinct lane on the far side of the cut.
         const auto idle_wave = [&](uint32_t child) {
-            if (child >= t || source.active_mask != 2 || !can_pair(t) || !can_pair(child) ||
-                phase.tasks[child].active_mask != 2 || blocks[child].size() != workers - clusters)
+            if (source.active_mask != 2 || !can_pair(t) || !can_pair(child) || phase.tasks[child].active_mask != 2)
                 return false;
+            const bool sibling = child > t && blocks[child].size() > clusters && preceding_cut >= 0 &&
+                                 !phase.fanins[child].empty() &&
+                                 std::all_of(phase.fanins[child].begin(), phase.fanins[child].end(), [&](int32_t p) {
+                                     return ordered(preceding_cut, p);
+                                 });
+            if (!sibling && (child >= t || blocks[child].size() != workers - clusters)) return false;
             for (auto input : phase.fanins[child])
                 if (!ordered(t, input)) return false;
-            uint32_t expected = clusters;
+            uint32_t previous = clusters - 1;
             for (const auto &[worker, row] : blocks[child]) {
-                if (worker != expected || row < next[worker]) return false;
-                ++expected;
+                if (worker <= previous || row < next[worker]) return false;
+                previous = worker;
             }
             return true;
         };
