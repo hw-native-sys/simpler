@@ -34,7 +34,6 @@
 #include <string>
 #include <unordered_map>
 
-#include "host/run_progress_slots.h"
 #include "host/scheduler_notification_cache.h"
 
 #include "callable.h"
@@ -77,7 +76,6 @@
  * - Runtime execution workflow
  */
 class DeviceRunner : public DeviceRunnerBase {
-    // The retention probe leaves poll and drain state with each run's resource set.
     friend class RunRetentionProbePeer;
 
 public:
@@ -200,7 +198,8 @@ public:
 private:
     int run_stream_abort_error(const PreparedExecution &prepared) const;
     using FaultClock = std::chrono::steady_clock;
-    bool arm_calendar_fault(PreparedExecution &prepared, DeviceFaultMonitor &monitor, DeviceTaskFaultWatch notice);
+    CalendarFaultRecovery::Watch
+    arm_calendar_fault(const PreparedExecution &prepared, DeviceFaultMonitor &monitor, DeviceTaskFaultWatch notice);
     bool retire_calendar_fault(PreparedExecution &prepared, bool blocking);
     bool calendar_fault_pending(const PreparedExecution &prepared, bool sdk_error = false);
     CalendarFaultRecovery::Outcome recover_calendar_fault(const CalendarFaultRecovery::Run &fault, int failure);
@@ -286,25 +285,6 @@ private:
     // Order kernel enqueue against abort on the owned AICore stream.
     std::mutex calendar_submit_mu_;
 
-    // Where each run-resource set is in its run, and which run that is. Per set
-    // rather than per runner: with two runs launched a predecessor reaching
-    // `Drained` says nothing about a successor still executing. See
-    // `host/run_progress_slots.h` for the single-owner precondition the epoch
-    // check relies on.
-    RunProgressSlots run_progress_;
-
-protected:
-    /** The progress table holds one slot per run-resource set. */
-    ArchRunResourceStaging build_arch_run_resources(size_t granted) override {
-        ArchRunResourceStaging staged;
-        staged.run_progress = RunProgressSlots::build(granted);
-        return staged;
-    }
-    void commit_arch_run_resources(ArchRunResourceStaging &&staged) noexcept override {
-        run_progress_.commit(std::move(staged.run_progress));
-    }
-
-private:
     // Queue this run's own AICore boundary into the AICPU stream, ahead of the
     // AICPU boundary record that then covers the whole operator. The reservation
     // is taken by the caller, so a refusal costs only joinability; this is the
@@ -317,7 +297,7 @@ private:
     int queue_cross_run_wait(PreparedExecution &prepared, rtStream_t waiter_stream, LaunchProgressSink &sink);
 
     // Release execution-owned per-run resources. Idempotent so prepare rollback
-    // and drain share one path. `launched` publishes this set's terminal state,
+    // and drain share one path. `launched` publishes the execution's terminal state,
     // which only a run that reached the streams may claim. Discharges the queued
     // waits naming this run's boundaries first, and reads the poison only after
     // that, because the discharge is what may raise it. Collectors are not

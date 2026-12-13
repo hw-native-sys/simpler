@@ -425,7 +425,9 @@ int DeviceRunner::prepare_execution(
     std::unique_ptr<PreparedExecution> *prepared
 ) {
     if (prepared == nullptr || *prepared != nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-    auto execution = std::make_unique<PreparedExecution>(identity, runtime, config, pipeline_slot);
+    // The caller closes result backing even when a later preparation step fails.
+    *prepared = std::make_unique<PreparedExecution>(identity, runtime, config, pipeline_slot);
+    auto &execution = *prepared;
     if (execution->dfx.device_features(!dep_gen_host_graph_active()) != 0) {
         execution->kernel_args.args.dfx_recording_key = dfx_execution_.allocate_recording_key();
         if (execution->kernel_args.args.dfx_recording_key == 0) return SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
@@ -632,7 +634,6 @@ int DeviceRunner::prepare_execution(
         }
     }
     prepare_rollback.dismiss();
-    *prepared = std::move(execution);
     return 0;
 }
 
@@ -779,9 +780,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                 return PTO_RUNTIME_ERR_INTERNAL;
             }
 
-            if (!prepared.caller_owns_submission) run_progress_.claim(prepared.identity);
-            if (!prepared.caller_owns_submission)
-                (void)run_progress_.publish(prepared.identity, RunProgressState::Enqueuing);
+            if (!prepared.caller_owns_submission) prepared.device_progress.publish(RunProgressState::Enqueuing);
 
             // The successor's CPU stream may differ from its predecessor's.
             if (prepared.join.predecessor_owner != nullptr) {
@@ -803,8 +802,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                 (void)mark_run_boundary(RunBoundaryMarks::Position::AicoreStart, prepared.identity, streams.aicore);
 
             LOG_INFO("=== launch_aicore_kernel ===");
-            if (!prepared.caller_owns_submission)
-                (void)run_progress_.publish(prepared.identity, RunProgressState::Submitted);
+            if (!prepared.caller_owns_submission) prepared.device_progress.publish(RunProgressState::Submitted);
             const int launch_rc = submit_kernel([&] {
                 return launch_aicore_kernel(streams.aicore, prepared.kernel_args);
             });
@@ -926,22 +924,16 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
 
 int DeviceRunner::poll_execution(const ActiveExecution &active) {
     if (active.prepared == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
-    const NativeRunIdentity &identity = active.prepared->identity;
-    const RunProgressState state = run_progress_.state_of(identity);
+    PreparedExecution &prepared = *active.prepared;
+    const RunProgressState state = prepared.device_progress.state();
     if (state == RunProgressState::DeviceComplete) {
         return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
     }
     if (state == RunProgressState::Drained) {
-        return active.prepared->physical_complete ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_ERROR;
+        return prepared.physical_complete ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_ERROR;
     }
-    if (state != RunProgressState::Submitted) return SIMPLER_NATIVE_RUN_POLL_ERROR;
-    if (!active.prepared->resources_owned) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+    if (state != RunProgressState::Submitted || !prepared.resources_owned) return SIMPLER_NATIVE_RUN_POLL_ERROR;
 
-    // The state machine above still gates the query — it owns this set's sticky
-    // terminal result for this run. What it no longer decides is completion:
-    // that is this run's own boundaries, with the streams left as the evidence
-    // the no-boundary fallback inside poll_run_fence needs.
-    PreparedExecution &prepared = *active.prepared;
     if (run_stream_abort_error(prepared) != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
     if (calendar_fault_pending(prepared)) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
     const int rc = poll_run_fence(prepared);
@@ -949,7 +941,7 @@ int DeviceRunner::poll_execution(const ActiveExecution &active) {
         return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
     if (rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE) {
         if (!retire_calendar_fault(prepared, false)) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
-        (void)run_progress_.publish(identity, RunProgressState::DeviceComplete);
+        prepared.device_progress.publish(RunProgressState::DeviceComplete);
     }
     return rc;
 }
@@ -958,17 +950,17 @@ int DeviceRunner::run_stream_abort_error(const PreparedExecution &prepared) cons
     if (prepared.physical_complete) return 0;
     const int rc = calendar_stream_abort_rc_.load(std::memory_order_acquire);
     if (rc == 0 || prepared.streams.aicore != stream_aicore_) return 0;
-    // A query can prove this epoch complete before its explicit observer or
+    // A query can prove this execution complete before its explicit observer or
     // resource retirement runs. A successor's abort cannot erase that proof.
-    return run_progress_.state_of(prepared.identity) == RunProgressState::DeviceComplete ? 0 : rc;
+    return prepared.device_progress.state() == RunProgressState::DeviceComplete ? 0 : rc;
 }
 
-bool DeviceRunner::arm_calendar_fault(
-    PreparedExecution &prepared, DeviceFaultMonitor &monitor, DeviceTaskFaultWatch notice
+CalendarFaultRecovery::Watch DeviceRunner::arm_calendar_fault(
+    const PreparedExecution &prepared, DeviceFaultMonitor &monitor, DeviceTaskFaultWatch notice
 ) {
     try {
-        calendar_faults_.arm(
-            {prepared.identity, prepared.streams.aicore, std::move(notice)}, monitor,
+        return calendar_faults_.arm(
+            {prepared.identity, prepared.streams.aicore, std::move(notice), prepared.kernel_args.run_result}, monitor,
             [this, context = owned_context_](const CalendarFaultRecovery::Run &run, int failure) {
                 // Use the owned context only on a matched fault. No caller
                 // stream or borrowed context participates in this observer.
@@ -978,20 +970,18 @@ bool DeviceRunner::arm_calendar_fault(
         );
     } catch (const std::exception &error) {
         LOG_WARN("Could not arm A5 Calendar recovery: %s", error.what());
-        return false;
+        return {};
     }
-    return true;
 }
 
 bool DeviceRunner::retire_calendar_fault(PreparedExecution &prepared, bool blocking) {
-    if (!prepared.aicpu_fault_watch) return true;
-    if (!calendar_faults_.retire(prepared.identity.run_epoch, blocking)) return false;
-    prepared.aicpu_fault_watch = false;
+    if (!calendar_faults_.retire(prepared.aicpu_fault_watch, blocking)) return false;
+    prepared.aicpu_fault_watch.reset();
     return true;
 }
 
 bool DeviceRunner::calendar_fault_pending(const PreparedExecution &prepared, bool sdk_error) {
-    return prepared.aicpu_fault_watch && calendar_faults_.pending(prepared.identity.run_epoch, sdk_error);
+    return calendar_faults_.pending(prepared.aicpu_fault_watch, sdk_error);
 }
 
 CalendarFaultRecovery::Outcome
@@ -999,13 +989,13 @@ DeviceRunner::recover_calendar_fault(const CalendarFaultRecovery::Run &fault, in
     using Outcome = CalendarFaultRecovery::Outcome;
     const auto slot = fault.identity.pipeline_slot;
     const auto epoch = fault.identity.run_epoch;
-    const int read_rc = read_device_run_result(slot, epoch, /*failure_only=*/true);
+    const int read_rc = read_device_run_result(fault.run_result, /*failure_only=*/true);
     bool core_done = false;
     if (run_fence(slot).query_boundary(fault.identity, RunCompletionFence::StreamRole::Aicore, &core_done) == 0 &&
         core_done)
         return Outcome::Retired;
     if (read_rc != 0) return Outcome::Retry;
-    const DeviceRunTerminal terminal = device_run_terminal(slot, epoch);
+    const DeviceRunTerminal terminal = device_run_terminal(fault.run_result);
     if (terminal.state == DeviceRunTerminalState::Succeeded) return Outcome::Retired;
     if (terminal.state != DeviceRunTerminalState::Failed) return Outcome::Retry;
 
@@ -1032,7 +1022,7 @@ DeviceRunner::recover_calendar_fault(const CalendarFaultRecovery::Run &fault, in
 
 int DeviceRunner::settle_calendar_fault(PreparedExecution &prepared, int sdk_rc) {
     if (calendar_fault_pending(prepared, sdk_rc == ACL_ERROR_RT_AICPU_EXCEPTION))
-        calendar_faults_.wait(prepared.identity.run_epoch);
+        calendar_faults_.wait(prepared.aicpu_fault_watch);
     return sdk_rc;
 }
 
@@ -1286,8 +1276,7 @@ int DeviceRunner::retire_completed_execution(ActiveExecution &active) {
 DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     if (active.prepared == nullptr) return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL);
     PreparedExecution &prepared = *active.prepared;
-    const uint32_t pipeline_slot = prepared.pipeline_slot;
-    const RunProgressState state = run_progress_.state_of(prepared.identity);
+    const RunProgressState state = prepared.device_progress.state();
     if (state == RunProgressState::DeviceComplete) prepared.physical_complete = true;
     if (prepared.retirement_device_rc != 0)
         return DrainOutcome::device_error(prepared.retirement_device_rc, prepared.physical_complete);
@@ -1303,8 +1292,8 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     }
     if (!prepared.resources_owned || state == RunProgressState::Idle) {
         LOG_ERROR(
-            "drain_execution: slot %u does not describe run epoch %llu (owns=%d)", pipeline_slot,
-            static_cast<unsigned long long>(prepared.identity.run_epoch), static_cast<int>(prepared.resources_owned)
+            "drain_execution: slot %u has no active execution (owns=%d)", prepared.pipeline_slot,
+            static_cast<int>(prepared.resources_owned)
         );
         return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL);
     }
@@ -1505,7 +1494,7 @@ void DeviceRunner::cleanup_execution(PreparedExecution &prepared, bool launched)
     // it is and finalize's abandon owns that case.
     if (!abandon) retire_run_fence(prepared);
     prepared.resources_owned = false;
-    if (launched) (void)run_progress_.publish(prepared.identity, RunProgressState::Drained);
+    if (launched && !prepared.caller_owns_submission) prepared.device_progress.publish(RunProgressState::Drained);
 }
 
 void DeviceRunner::abandon_prepared_execution(PreparedExecution &prepared) noexcept {
@@ -2214,8 +2203,5 @@ int RunRetentionProbePeer::retire_predecessor_ownership(DeviceRunnerBase &, Prep
 }
 
 void RunRetentionProbePeer::adopt_drain_ownership(DeviceRunnerBase &, const PreparedExecution &) {
-    // Nothing to hand back: poll and drain read the state of the set the run
-    // being asked about holds, matched on that run's own epoch, so a
-    // successor's launch leaves its predecessor drainable through the ordinary
-    // entry.
+    // The predecessor keeps its own progress through retirement and slot reuse.
 }

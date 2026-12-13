@@ -888,12 +888,9 @@ public:
     }
     std::shared_ptr<PreparedSubmissionStorage> submission() { return submission_storage_[0]; }
     size_t pending_prepared_uses() const { return prepared_uses_.size(); }
+    using DeviceRunnerBase::discharge_boundary_waits;
     using DeviceRunnerBase::ensure_device_run_result_region;
     using DeviceRunnerBase::ensure_device_wall_buffer;
-    bool result_initialized(uint64_t epoch = 1) const { return result_region_snapshot(epoch, 0).initialized; }
-    void *result_region_ptr(uint64_t epoch = 1) const { return result_region_snapshot(epoch, 0).device_ptr; }
-    void release_result(uint64_t epoch = 1) { release_device_run_result(0, epoch, true); }
-    using DeviceRunnerBase::discharge_boundary_waits;
     using DeviceRunnerBase::slot_persistent_args;
     int finish_common() { return finalize_common(); }
     void *whole_event(const NativeRunIdentity &identity) {
@@ -1693,6 +1690,11 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
         const NativeRunIdentity reused_id{3, 2, 3, first_id.pipeline_slot};
         auto reused = launch(reused_runtime, reused_id);
         assert(reused.rc == 0 && reused.active != nullptr);
+        if (std::strcmp(get_platform(), "a5") == 0) {
+            // A late observer still sees the original proof after slot reuse.
+            assert(runner.poll_execution(*first.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+            assert(reused.active->prepared->device_progress.state() == RunProgressState::Submitted);
+        }
         assert(runner.retire_completed_execution(*reused.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
         reused.active.reset();
         assert(complete_proof(current_proof_records(), first_id, 0, 0, original.aicore, original.aicpu));
@@ -1816,9 +1818,21 @@ static void check_metadata_publication(int fault, bool drain_fails = false) {
     // exporter can be observed without replacing the drain's readiness check.
     if (std::strcmp(get_platform(), "a5") == 0) {
         outcome.active->prepared->resources_owned = true;
+        const auto &progress = outcome.active->prepared->device_progress;
+        assert(progress.state() == (fault == 0 ? RunProgressState::Submitted : RunProgressState::Enqueuing));
+        if (fault != 0) assert(runner.poll_execution(*outcome.active) == SIMPLER_NATIVE_RUN_POLL_ERROR);
         outcome.active->prepared->dfx.chip_swimlane_level = ChipSwimlaneLevel::TASK_TIMING;
         sync_error = drain_fails ? -779 : 0;
-        (void)runner.drain_execution(*outcome.active);
+        const auto drain = runner.drain_execution(*outcome.active);
+        assert(drain.device_rc == sync_error);
+        assert(progress.state() == RunProgressState::Drained);
+        // After a stream error only a full submission has a completed tail event.
+        const bool complete = !drain_fails || fault == 0;
+        assert(drain.physical_complete == complete);
+        assert(
+            runner.poll_execution(*outcome.active) ==
+            (complete ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_ERROR)
+        );
         sync_error = 0;
         assert(metadata_extensions == (fault == 0 ? 1 : 0));
     }
@@ -1905,12 +1919,12 @@ static void check_result_prepare_refusal() {
     for (int retry = 0; retry < 2; ++retry) {
         prepared.resources_owned = true;
         assert(runner.ensure_device_run_result_region(id, prepared.kernel_args, requested_native_result()) == 0);
-        assert(runner.result_initialized());
+        assert(prepared.kernel_args.run_result->lease.initialized());
         assert(runner.slot_persistent_args(0).staged_launch_metadata.size() == 0);
         runner.abandon_prepared_execution(prepared);
         assert(runner.slot_persistent_args(0).staged_launch_metadata.size() == 0);
     }
-    runner.release_result();
+    assert(runner.release_device_run_result(prepared.kernel_args.run_result, true) == 0);
     runner.finish();
 }
 // A failed DMA may already have written the flag. Neither outcome may
@@ -1922,22 +1936,22 @@ static void check_cancel_reuse(bool transfer_error) {
     const NativeRunIdentity id{41, 1, 1, 0};
     auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(id, runtime, CallConfig{}, 0);
     assert(runner.ensure_device_run_result_region(id, prepared->kernel_args, requested_native_result()) == 0);
-    auto *original = static_cast<NativeInvocationResultStorage *>(runner.result_region_ptr(41));
+    auto *original = static_cast<NativeInvocationResultStorage *>(prepared->kernel_args.run_result->lease.device_ptr());
     DeviceRunnerBase::ActiveExecution active(std::move(prepared), LaunchProgress::Complete);
     if (transfer_error) fail_cancel_after_write = &original->peer_cancel_requested;
     assert(runner.request_peer_cancel(active) == (transfer_error ? -786 : 0));
     fail_cancel_after_write = nullptr;
     assert(original->peer_cancel_requested != 0);
-    runner.release_result(41);
+    assert(runner.release_device_run_result(active.prepared->kernel_args.run_result, true) == 0);
     KernelArgsHelper next;
     assert(
         runner.ensure_device_run_result_region(NativeRunIdentity{42, 1, 2, 0}, next, requested_native_result()) == 0
     );
-    auto *successor = static_cast<NativeInvocationResultStorage *>(runner.result_region_ptr(42));
+    auto *successor = static_cast<NativeInvocationResultStorage *>(next.run_result->lease.device_ptr());
     assert(successor->peer_cancel_requested == 0);
     assert(runner.request_peer_cancel(active) == PTO_RUNTIME_ERR_INVALID_STATE);
     assert(successor->peer_cancel_requested == 0);
-    runner.release_result(42);
+    assert(runner.release_device_run_result(next.run_result, true) == 0);
     runner.finish();
 }
 
@@ -1962,34 +1976,35 @@ static void check_result_publication(bool has_caller, int failure_step) {
     fail_result_initialization = true;
     assert(runner.ensure_device_run_result_region(id, prepared->kernel_args, requested_native_result()) == -785);
     assert(prepared->kernel_args.args.run_result_data_base == 0);
-    assert(!runner.result_initialized());
+    const auto owner = prepared->kernel_args.run_result;
+    assert(owner && !owner->lease.initialized());
     // The allocator's uninitialized bytes can even forge success for this call.
     DeviceRunResultRegion forged{};
     forged.published = id.run_epoch;
     forged.verdict = static_cast<uint32_t>(DeviceRunVerdict::Ok);
-    std::memcpy(runner.result_region_ptr(), &forged, sizeof(forged));
+    std::memcpy(owner->lease.device_ptr(), &forged, sizeof(forged));
     const int failed_copies = copies;
-    assert(runner.read_device_run_result(0, id.run_epoch) == 0);
+    assert(runner.read_device_run_result(owner) == 0);
     assert(copies == failed_copies);
-    assert(runner.device_run_result_read_status(0, id.run_epoch) == RunRecordRead::NotAttempted);
-    assert(runner.device_run_terminal(0, id.run_epoch).state == DeviceRunTerminalState::Undecided);
+    assert(runner.device_run_result_read_status(owner) == RunRecordRead::NotAttempted);
+    assert(runner.device_run_terminal(owner).state == DeviceRunTerminalState::Undecided);
     fail_result_initialization = false;
     assert(runner.ensure_device_run_result_region(id, prepared->kernel_args, requested_native_result()) == 0);
-    assert(runner.result_initialized());
+    assert(owner->lease.initialized());
     const auto *result =
         reinterpret_cast<const NativeInvocationResultStorage *>(prepared->kernel_args.args.run_result_data_base);
     const NativeInvocationResultStorage zero{};
     assert(std::memcmp(result, &zero, sizeof(zero)) == 0);
     assert(slot.staged_launch_metadata.size() == 0);
-    assert(runner.read_device_run_result(0, id.run_epoch) == 0);
-    assert(runner.device_run_result_read_status(0, id.run_epoch) == RunRecordRead::Ok);
-    assert(runner.device_run_terminal(0, id.run_epoch).state == DeviceRunTerminalState::Undecided);
+    assert(runner.read_device_run_result(owner) == 0);
+    assert(runner.device_run_result_read_status(owner) == RunRecordRead::Ok);
+    assert(runner.device_run_terminal(owner).state == DeviceRunTerminalState::Undecided);
     assert(prepare_test_packet(prepared->kernel_args, runtime, runner.allocator(), slot) == 0);
     auto outcome = runner.launch_execution(std::move(prepared), NativeRunExecutionTestPeer::mint(id));
     assert(syncs == 0);
     if (failure_step != 0) {
         assert(outcome.rc == -777 && outcome.progress == LaunchProgress::Partial);
-        assert(runner.result_initialized());
+        assert(owner->lease.initialized());
     } else {
         assert(outcome.rc == 0 && outcome.progress == LaunchProgress::Complete);
         assert(trace.front() == "publish");
@@ -2001,8 +2016,8 @@ static void check_result_publication(bool has_caller, int failure_step) {
     KernelArgsHelper next;
     assert(runner.ensure_device_run_result_region(NativeRunIdentity{2, 1, 2, 0}, next, requested_native_result()) == 0);
     assert(next.args.run_result_data_base != reinterpret_cast<uint64_t>(result));
-    runner.release_result(2);
-    runner.release_result();
+    assert(runner.release_device_run_result(next.run_result, true) == 0);
+    assert(runner.release_device_run_result(owner, true) == 0);
     runner.finish();
 }
 static void check_timing_prepare_refusal() {
@@ -2159,7 +2174,6 @@ public:
         chip_callable_buffers_[1].refcount = 2;
     }
     void add_unrelated_callable() { callables_.emplace(2, CallableState{}); }
-    void *result_address(uint64_t epoch = 1) const { return result_region_snapshot(epoch, 0).device_ptr; }
     void *idle_result_address() const { return idle_result_device_ptr(); }
     void *shared_state_address() const { return submission_storage_[0]->args.shared_state; }
     int finish_common() { return finalize_common(); }
@@ -2337,7 +2351,7 @@ static void check_standalone_collector_close(const std::string &scenario) {
     // Inject the close failure after private worker initialization completes.
     sync_error = -739;
     std::weak_ptr<const PreparedRunResources> prepared_lifetime =
-        static_cast<NativeRunContext<DeviceRunnerBase> *>(storage)->prepared_execution->prepared_resources;
+        static_cast<NativeRunContext<DeviceRunnerBase> *>(storage)->prepared_execution->prepared_use->resources();
     if (scenario.rfind("unused", 0) == 0) {
         sync_error = 0;
         assert(simpler_finalize_run(runner, storage) == 0);
@@ -2503,15 +2517,18 @@ static void check_retained_submission_storage(bool grow) {
     assert(prepare_test_packet(prepared->kernel_args, runtime, runner.allocator(), old->args) == 0);
     std::memset(old->args.runtime_upload_source, 0x5a, old->args.runtime_upload_bytes);
     assert(runner.retain_prepared_run_resources(*prepared, 0) == 0);
-    auto retained = prepared->prepared_resources;
+    auto use = prepared->prepared_use;
+    auto retained = use->resources();
+    const auto result = prepared->kernel_args.run_result;
     prepared.reset();
     for (auto fact :
          {WorkspaceManager::RunFact::NoDeviceSubmission, WorkspaceManager::RunFact::CopybackReturned,
           WorkspaceManager::RunFact::BindingsReleased, WorkspaceManager::RunFact::ContextDestroyed})
-        runner.note_prepared_run_fact(id, fact);
+        runner.note_prepared_run_fact(use, fact);
+    use.reset();
     void *old_source = old->args.runtime_upload_source;
     void *old_device = old->args.shared_state;
-    void *old_result = runner.result_region_ptr(1);
+    void *old_result = result->lease.device_ptr();
     const auto old_source_bytes = old->args.runtime_upload_bytes;
     std::weak_ptr<PreparedSubmissionStorage> old_weak = old;
     old.reset();
@@ -2540,8 +2557,8 @@ static void check_retained_submission_storage(bool grow) {
     current.reset();
     retained.reset();
     // Observation retains its backing independently of the external resource lease.
-    runner.release_result();
-    runner.release_result(2);
+    assert(runner.release_device_run_result(result, true) == 0);
+    assert(runner.release_device_run_result(next_args.run_result, true) == 0);
     // A failed event destroy must not free any of its argument backing.
     failed_destroy_event = &tokens[16 + next_event - 1];
     assert(runner.reclaim_workspace_obsolete() == -778);
@@ -2579,19 +2596,21 @@ static void check_retained_temporary_storage(bool grow) {
     assert(runner.acquire_retained_temp(0, 128, &old, &capacity) == 0);
     std::memset(old, 0x5a, 128);
     assert(runner.retain_prepared_run_resources(*prepared, 0) == 0);
-    auto retained = prepared->prepared_resources;
+    auto use = prepared->prepared_use;
+    auto retained = use->resources();
     prepared.reset();
-    NativeRunIdentity stale = id;
-    ++stale.dispatch_id;
+    auto stale = std::make_shared<PreparedRunUse>(retained);
     for (auto fact :
          {WorkspaceManager::RunFact::NoDeviceSubmission, WorkspaceManager::RunFact::CopybackReturned,
           WorkspaceManager::RunFact::BindingsReleased, WorkspaceManager::RunFact::ContextDestroyed})
         runner.note_prepared_run_fact(stale, fact);
+    stale.reset();
     assert(runner.pending_prepared_uses() == 1);
     for (auto fact :
          {WorkspaceManager::RunFact::NoDeviceSubmission, WorkspaceManager::RunFact::CopybackReturned,
           WorkspaceManager::RunFact::BindingsReleased, WorkspaceManager::RunFact::ContextDestroyed})
-        runner.note_prepared_run_fact(id, fact);
+        runner.note_prepared_run_fact(use, fact);
+    use.reset();
     assert(runner.pending_prepared_uses() == 0);
     void *next = nullptr;
     assert(runner.acquire_retained_temp(0, grow ? 4096 : 128, &next, &capacity) == 0);
@@ -2671,7 +2690,8 @@ static int check_capture_submission(bool borrowed, int fault) {
 
     capture_kernel_packet = borrowed && runtime_launch_entry_args_plan(*state->runtime).supported;
     const bool rts_args = state->prepared_execution->kernel_args.uses_rts_runtime_args();
-    const auto retained = std::weak_ptr<const PreparedRunResources>(state->prepared_execution->prepared_resources);
+    const auto retained =
+        std::weak_ptr<const PreparedRunResources>(state->prepared_execution->prepared_use->resources());
     const int sync_count = syncs;
     int copyback_count = copyback_calls;
     const int resets = force_resets + normal_reset_calls;
@@ -2696,6 +2716,8 @@ static int check_capture_submission(bool borrowed, int fault) {
             (std::vector<std::string>(first_order, trace.end()) ==
              std::vector<std::string>{"record", "wait", "core", "record", "cpu", "wait", "record", "record"})
         );
+        if (std::strcmp(get_platform(), "a5") == 0)
+            assert(state->active_execution->prepared->device_progress.state() == RunProgressState::Idle);
         assert(simpler_poll_run(&runner, storage) == SIMPLER_NATIVE_RUN_POLL_ERROR);
         assert(simpler_wait_run(&runner, storage) == PTO_RUNTIME_ERR_UNSUPPORTED);
     } else {

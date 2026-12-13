@@ -46,15 +46,9 @@ struct FakeRunner {
         pooled_banks.push_back(bank);
     }
 
-    void record_run_epoch(uint64_t epoch) {
-        std::lock_guard<std::mutex> lock(mutex);
-        run_epochs.push_back(epoch);
-    }
-
     std::mutex mutex;
     std::vector<uint32_t> pipeline_slots;
     std::vector<uint32_t> arena_banks;
-    std::vector<uint64_t> run_epochs;
     std::vector<RegionBanks> bank_sets;
     std::vector<uint32_t> pooled_banks;
 };
@@ -95,18 +89,11 @@ const HostApiOps &bank_routing_ops() {
     return ops;
 }
 
-const void *get_run_result(void *runner_ctx, uint32_t, uint64_t run_epoch, size_t *bytes_out) {
-    static_cast<FakeRunner *>(runner_ctx)->record_run_epoch(run_epoch);
-    if (bytes_out != nullptr) *bytes_out = 0;
-    return nullptr;
-}
-
 const HostApiOps &fake_ops() {
     static const HostApiOps ops = []() {
         HostApiOps result{};
         result.set_retained_temp_buffer = set_retained_temp_buffer;
         result.setup_static_arena = setup_static_arena;
-        result.get_run_result = get_run_result;
         return result;
     }();
     return ops;
@@ -153,19 +140,24 @@ bool recording_extension_callback(void *, uint64_t recording_key, ChipSwimlaneEx
 
 }  // namespace
 
-TEST(HostApiTest, BoundRunnerSlotBankAndEpochSurviveConcurrentCrossThreadCalls) {
+TEST(HostApiTest, BoundRunnerSlotBankAndResultSurviveConcurrentCrossThreadCalls) {
     constexpr uint32_t kRunnerASlot = 1;
     constexpr uint32_t kRunnerABank = 3;
-    constexpr uint64_t kRunnerAEpoch = 41;
+    constexpr uint64_t kPublication = 41;
     constexpr uint32_t kRunnerBSlot = 7;
     constexpr uint32_t kRunnerBBank = 5;
-    constexpr uint64_t kRunnerBEpoch = 97;
     constexpr int kCallsPerThread = 128;
 
     FakeRunner runner_a;
     FakeRunner runner_b;
-    const HostApi api_a(&runner_a, kRunnerASlot, kRunnerABank, kRunnerAEpoch, &fake_ops());
-    const HostApi api_b(&runner_b, kRunnerBSlot, kRunnerBBank, kRunnerBEpoch, &fake_ops());
+    HostApi api_a(&runner_a, kRunnerASlot, kRunnerABank, kPublication, &fake_ops());
+    HostApi api_b(&runner_b, kRunnerBSlot, kRunnerBBank, kPublication, &fake_ops());
+    DeviceRunResultRegion a{}, b{};
+    a.published = b.published = kPublication;
+    a.payload_bytes = 1;
+    b.payload_bytes = 2;
+    api_a.bind_run_result(a);
+    api_b.bind_run_result(b);
     StartGate start_gate;
 
     std::thread first([&]() {
@@ -174,7 +166,8 @@ TEST(HostApiTest, BoundRunnerSlotBankAndEpochSurviveConcurrentCrossThreadCalls) 
             api_a.set_retained_temp_buffer(nullptr, 0);
             api_b.setup_static_arena(0, 0, 0);
             size_t bytes = 0;
-            api_a.run_result(&bytes);
+            EXPECT_EQ(api_a.run_result(&bytes), a.payload);
+            EXPECT_EQ(bytes, a.payload_bytes);
         }
     });
     std::thread second([&]() {
@@ -183,7 +176,8 @@ TEST(HostApiTest, BoundRunnerSlotBankAndEpochSurviveConcurrentCrossThreadCalls) 
             api_b.set_retained_temp_buffer(nullptr, 0);
             api_a.setup_static_arena(0, 0, 0);
             size_t bytes = 0;
-            api_b.run_result(&bytes);
+            EXPECT_EQ(api_b.run_result(&bytes), b.payload);
+            EXPECT_EQ(bytes, b.payload_bytes);
         }
     });
 
@@ -198,10 +192,6 @@ TEST(HostApiTest, BoundRunnerSlotBankAndEpochSurviveConcurrentCrossThreadCalls) 
     EXPECT_TRUE(all_equal(runner_a.arena_banks, kRunnerABank));
     EXPECT_TRUE(all_equal(runner_b.pipeline_slots, kRunnerBSlot));
     EXPECT_TRUE(all_equal(runner_b.arena_banks, kRunnerBBank));
-    EXPECT_EQ(runner_a.run_epochs.size(), kCallsPerThread);
-    EXPECT_EQ(runner_b.run_epochs.size(), kCallsPerThread);
-    EXPECT_TRUE(all_equal(runner_a.run_epochs, kRunnerAEpoch));
-    EXPECT_TRUE(all_equal(runner_b.run_epochs, kRunnerBEpoch));
 }
 
 TEST(HostApiTest, RoutesEachPooledRegionToItsSelectedBank) {

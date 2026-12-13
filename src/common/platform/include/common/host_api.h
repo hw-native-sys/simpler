@@ -264,13 +264,6 @@ struct HostApiOps {
         void *runner_ctx, uint64_t recording_key, ChipSwimlaneExtensionSection section, const char *json_value,
         size_t json_size
     );
-    // This live call's device-published result payload, or nullptr when absent
-    // or unpublished for its own `run_epoch`. The platform retains a call's
-    // result across pipeline-slot reuse; another epoch's payload is not this
-    // call's result. The platform validates the common result header, while
-    // the payload layout belongs to the runtime. See common/device_run_result.h
-    // for what "absent" does and does not mean.
-    const void *(*get_run_result)(void *runner_ctx, uint32_t pipeline_slot, uint64_t run_epoch, size_t *bytes_out);
     // Declare which caller device allocations this run produces. Taken from the orchestration
     // signature, which is the only place the direction of an argument is known, so a runtime that
     // gives a caller device tensor an output direction says so here. Holding an allocation is not
@@ -633,16 +626,9 @@ public:
     void bind_run_result(const DeviceRunResultRegion &region) noexcept { result_region_ = &region; }
 
     const void *run_result(size_t *bytes_out) const noexcept {
-        if (result_region_ != nullptr) {
-            const bool published = device_run_result_published(*result_region_, run_epoch_);
-            if (bytes_out != nullptr) *bytes_out = published ? result_region_->payload_bytes : 0;
-            return published ? result_region_->payload : nullptr;
-        }
-        if (ops_->get_run_result == nullptr) {
-            if (bytes_out != nullptr) *bytes_out = 0;
-            return nullptr;
-        }
-        return ops_->get_run_result(runner_ctx_, pipeline_slot_, run_epoch_, bytes_out);
+        const bool published = result_region_ != nullptr && device_run_result_published(*result_region_, run_epoch_);
+        if (bytes_out != nullptr) *bytes_out = published ? result_region_->payload_bytes : 0;
+        return published ? result_region_->payload : nullptr;
     }
 
     /**

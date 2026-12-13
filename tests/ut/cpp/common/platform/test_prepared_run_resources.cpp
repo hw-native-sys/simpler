@@ -341,31 +341,29 @@ TEST(PreparedRunResources, RetiredUnmanagedRegionFreesExactlyOnce) {
     EXPECT_EQ(frees, 1);
 }
 
-TEST(PreparedRunResources, PublishedOwnerLifetimeIsIndependentOfInternalUseCopies) {
-    auto backing = make_preparation();
-    PreparedRunUse use(backing);
-    auto published = PreparedRunResources::publish_owner(backing);
-    std::weak_ptr<const PreparedRunResources> owner = published;
-    std::weak_ptr<const PreparedRunResources> storage = backing;
-    auto internal_copy = use.resources();
-    auto another_internal_copy = internal_copy;
-    backing.reset();
-    EXPECT_FALSE(owner.expired());
-    EXPECT_EQ(published.get(), internal_copy.get());
-    published.reset();
-    EXPECT_TRUE(owner.expired());
-    EXPECT_FALSE(storage.expired());
-    EXPECT_FALSE(use.obligations_ended());
+TEST(PreparedRunResources, ExternalBackingSurvivesTheLastUseReference) {
+    auto use = std::make_shared<PreparedRunUse>(make_preparation());
+    std::weak_ptr<PreparedRunUse> use_witness = use;
+    std::weak_ptr<const PreparedRunResources> backing = use->resources();
+    auto retained = use->resources();
+    use->note(WorkspaceManager::RunFact::NoDeviceSubmission);
+    end_host_use(*use);
+    ASSERT_TRUE(use->obligations_ended());
+    use.reset();
+    EXPECT_TRUE(use_witness.expired());
+    EXPECT_FALSE(backing.expired());
+    retained.reset();
+    EXPECT_TRUE(backing.expired());
 }
 
 TEST(PreparedRunResources, OwnerCopiesKeepTheSameRegisteredLifetime) {
-    auto published = PreparedRunResources::publish_owner(make_preparation());
-    std::weak_ptr<const PreparedRunResources> owner = published;
-    auto copy = published;
-    published.reset();
-    EXPECT_FALSE(owner.expired());
+    auto use = std::make_shared<PreparedRunUse>(make_preparation());
+    std::weak_ptr<const PreparedRunResources> backing = use->resources();
+    auto copy = use;
+    use.reset();
+    EXPECT_FALSE(backing.expired());
     copy.reset();
-    EXPECT_TRUE(owner.expired());
+    EXPECT_TRUE(backing.expired());
 }
 
 TEST(PreparedRunResources, TemporaryLeasesEndAcrossIndependentOwnerThreads) {

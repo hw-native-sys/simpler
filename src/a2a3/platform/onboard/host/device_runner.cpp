@@ -373,7 +373,9 @@ int DeviceRunner::prepare_execution(
         LOG_ERROR("Core Swimlane hardware capture requires onboard A5");
         return PTO_RUNTIME_ERR_UNSUPPORTED;
     }
-    auto execution = std::make_unique<PreparedExecution>(identity, runtime, config, pipeline_slot);
+    // The caller closes result backing even when a later preparation step fails.
+    *prepared = std::make_unique<PreparedExecution>(identity, runtime, config, pipeline_slot);
+    auto &execution = *prepared;
     if (execution->dfx.device_features(!dep_gen_host_graph_active()) != 0) {
         execution->kernel_args.args.dfx_recording_key = dfx_execution_.allocate_recording_key();
         if (execution->kernel_args.args.dfx_recording_key == 0) return SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
@@ -541,7 +543,6 @@ int DeviceRunner::prepare_execution(
     rc = prepare_submission_resources(*execution);
     if (rc != 0) return rc;
     prepare_rollback.dismiss();
-    *prepared = std::move(execution);
     return 0;
 }
 

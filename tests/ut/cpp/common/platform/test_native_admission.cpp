@@ -27,6 +27,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <vector>
 #include "aicpu/dfx_execution_aicpu.h"
@@ -1534,28 +1535,19 @@ TEST_F(NativeAdmissionTest, KnownLaneFailureDoesNotPublishUnobservedProgramOutpu
 }
 
 TEST_F(NativeAdmissionTest, OptionalResultKernelHelperKeepsIdentityWithoutPrivateSideEffects) {
-    class ResultRunner : public FencedCompletionRunner {
-    public:
-        int prepare_result(const NativeRunIdentity &identity, KernelArgsHelper &args) {
-            return ensure_device_run_result_region(identity, args, {});
-        }
-        size_t result_epochs() const {
-            std::lock_guard<std::mutex> lock(run_result_mu_);
-            return run_result_storage_.size();
-        }
-    } runner;
+    FencedCompletionRunner runner;
     ASSERT_EQ(initialize_capture_runner(runner), 0);
     KernelArgsHelper args;
     const size_t allocations = control().allocations;
     const size_t uploads = control().uploads.size();
-    ASSERT_EQ(runner.prepare_result(NativeRunIdentity{94001, 1, 1, 0}, args), 0);
+    ASSERT_EQ(runner.ensure_device_run_result_region(NativeRunIdentity{94001, 1, 1, 0}, args, {}), 0);
     EXPECT_EQ(args.args.run_result_data_base, 0u);
     EXPECT_EQ(args.args.run_result_epoch, 94001u);
-    EXPECT_EQ(runner.result_epochs(), 0u);
+    EXPECT_EQ(runner.outstanding_result_count(), 0u);
     EXPECT_EQ(control().allocations, allocations);
     EXPECT_EQ(control().uploads.size(), uploads);
-    EXPECT_NE(runner.prepare_result(NativeRunIdentity{0, 1, 1, 0}, args), 0);
-    EXPECT_NE(runner.prepare_result(NativeRunIdentity{94002, 1, 1, 99}, args), 0);
+    EXPECT_NE(runner.ensure_device_run_result_region(NativeRunIdentity{0, 1, 1, 0}, args, {}), 0);
+    EXPECT_NE(runner.ensure_device_run_result_region(NativeRunIdentity{94002, 1, 1, 99}, args, {}), 0);
 }
 
 TEST_F(NativeAdmissionTest, OptionalResultNativeKernelPreparationsDoNotBindAPrivateRecord) {
@@ -1578,51 +1570,58 @@ TEST_F(NativeAdmissionTest, OptionalResultNativeKernelPreparationsDoNotBindAPriv
 }
 
 TEST_F(NativeAdmissionTest, FailedPrepareReportsResultFreeFailureAndKeepsItRetryable) {
-    class FailedPrepareRunner : public Runner {
+    class FailedPrepareRunner : public FencedCompletionRunner {
     public:
+        std::weak_ptr<OnboardRunResult> failed;
         int prepare_execution(
-            Runtime &, const CallConfig &, uint32_t, const NativeRunIdentity &, std::unique_ptr<PreparedExecution> *
+            Runtime &runtime, const CallConfig &config, uint32_t slot, const NativeRunIdentity &identity,
+            std::unique_ptr<PreparedExecution> *out
         ) override {
+            const int rc = FencedCompletionRunner::prepare_execution(runtime, config, slot, identity, out);
+            if (rc != 0) return rc;
+            const auto &result = (*out)->kernel_args.run_result;
+            failed = result;
+            set_result_retain_evidence(result);
+            control().selected_free = result->lease.device_ptr();
             return -4311;
         }
     } runner;
-    ASSERT_EQ(runner.prepare_result(0, 94009), 0);
-    ASSERT_EQ(runner.prepare_result(1, 94010), 0);
-    ASSERT_EQ(runner.close_result(1), 0);
-    control().selected_free = runner.result_region(0).device_ptr;
     control().selected_free_rc = -919;
     auto restore = RAIIScopeGuard([&] {
         control().selected_free_rc = 0;
     });
     Attempt attempt(runner, 0, 94009);
     EXPECT_EQ(attempt.prepare(), -919);
-    EXPECT_GT(control().selected_free_attempts, 0u);
+    EXPECT_EQ(control().selected_free_attempts, 1u);
     EXPECT_FALSE(attempt.consume_release());
-    EXPECT_TRUE(runner.result_region(0).found);
+    EXPECT_FALSE(runner.failed.expired());
     control().selected_free_rc = 0;
-    EXPECT_EQ(runner.close_result(0), 0);
-    EXPECT_FALSE(runner.result_region(0).found);
+    EXPECT_EQ(runner.finalize(), 0);
+    EXPECT_EQ(control().selected_free_attempts, 2u);
+    EXPECT_TRUE(runner.failed.expired());
 }
 
 TEST_F(NativeAdmissionTest, ReportedPoolIdleGrowthPreservesFreeFailureClassification) {
     MemoryAllocator allocator;
     ReportedPool pool(allocator);
     ReportedPool::Lease first, next;
-    ASSERT_EQ(pool.acquire(1, 0, 64, &first), 0);
-    ASSERT_EQ(pool.release(first, true), 0);
-    control().selected_free = first.device_ptr;
+    ASSERT_EQ(pool.acquire(0, 64, first), 0);
+    control().selected_free = first.device_ptr();
+    ASSERT_EQ(pool.recycle(0, first), 0);
     control().selected_free_rc = -918;
     auto restore = RAIIScopeGuard([&] {
         control().selected_free_rc = 0;
     });
     bool free_failure = false;
-    EXPECT_EQ(pool.acquire(2, 0, 128, &next, &free_failure), -918);
+    EXPECT_EQ(pool.acquire(0, 128, next, &free_failure), -918);
     EXPECT_TRUE(free_failure);
-    EXPECT_EQ(pool.idle_device_ptr(), first.device_ptr);
-    EXPECT_EQ(pool.live_count(), 1u);
+    EXPECT_EQ(pool.idle_device_ptr(), control().selected_free);
+    EXPECT_EQ(next.device_ptr(), nullptr);
+    EXPECT_EQ(allocator.get_allocation_count(), 1u);
     control().selected_free_rc = 0;
-    ASSERT_EQ(pool.acquire(2, 0, 128, &next, &free_failure), 0);
+    ASSERT_EQ(pool.acquire(0, 128, next, &free_failure), 0);
     EXPECT_FALSE(free_failure);
+    EXPECT_EQ(pool.release(next), 0);
     EXPECT_EQ(pool.finalize(), 0);
 }
 
@@ -2022,13 +2021,75 @@ TEST_F(NativeAdmissionTest, WorkspaceRetirementPreservesPendingOutputAcrossHostA
     }
 }
 
+TEST_F(NativeAdmissionTest, PreparedUsesWithEqualMetadataNeedTheirOwnWaitAndObservation) {
+    class ProofRunner : public Runner {
+    public:
+        using Runner::discharge_boundary_waits;
+        size_t pending() const { return prepared_uses_.size(); }
+    } runner;
+    Runtime runtime;
+    const NativeRunIdentity id{10, 10, 10, 0};
+    auto prepare = [&] {
+        auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(id, runtime, CallConfig{}, 0);
+        EXPECT_EQ(runner.retain_prepared_run_resources(*prepared, 0), 0);
+        runner.note_prepared_run_fact(prepared->prepared_use, Fact::Launched);
+        runner.note_prepared_run_fact(prepared->prepared_use, Fact::DrainProvedComplete);
+        return prepared;
+    };
+    auto observe = [&](const DeviceRunnerBase::PreparedExecution &prepared) {
+        for (auto fact : {Fact::CopybackReturned, Fact::BindingsReleased, Fact::ContextDestroyed})
+            runner.note_prepared_run_fact(prepared.prepared_use, fact);
+    };
+    auto first = prepare();
+    std::weak_ptr<const PreparedRunResources> first_backing = first->prepared_use->resources();
+    auto second = prepare();
+    std::weak_ptr<const PreparedRunResources> second_backing = second->prepared_use->resources();
+    ASSERT_NE(first_backing.lock(), second_backing.lock());
+
+    ASSERT_EQ(runner.discharge_boundary_waits(*second, true), 0);
+    observe(*first);
+    // The first use still needs its wait. The second still needs observation.
+    EXPECT_EQ(runner.pending(), 2u);
+    EXPECT_FALSE(first_backing.expired());
+    EXPECT_FALSE(second_backing.expired());
+    observe(*second);
+    second.reset();
+    EXPECT_TRUE(second_backing.expired());
+    EXPECT_FALSE(first_backing.expired());
+    ASSERT_EQ(runner.discharge_boundary_waits(*first, true), 0);
+    first.reset();
+    EXPECT_TRUE(first_backing.expired());
+    EXPECT_FALSE(runner.prepared_storage_in_use());
+}
+
+TEST_F(NativeAdmissionTest, DroppingPreparedExecutionDoesNotSettleItsOutstandingUse) {
+    Runner runner;
+    Runtime runtime;
+    auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(
+        NativeRunIdentity{10, 10, 10, 0}, runtime, CallConfig{}, 0
+    );
+    ASSERT_EQ(runner.retain_prepared_run_resources(*prepared, 0), 0);
+    std::weak_ptr<PreparedRunUse> outstanding = prepared->prepared_use;
+    runner.note_prepared_run_fact(prepared->prepared_use, Fact::NoDeviceSubmission);
+    prepared.reset();
+    ASSERT_FALSE(outstanding.expired());
+    EXPECT_TRUE(runner.prepared_storage_in_use());
+    auto retained = outstanding.lock()->resources();
+    for (auto fact : {Fact::CopybackReturned, Fact::BindingsReleased, Fact::ContextDestroyed})
+        runner.note_prepared_run_fact(outstanding.lock(), fact);
+    EXPECT_TRUE(outstanding.expired());
+    EXPECT_TRUE(runner.prepared_storage_in_use());
+    retained.reset();
+    EXPECT_FALSE(runner.prepared_storage_in_use());
+}
+
 TEST_F(NativeAdmissionTest, PreparedBackingSurvivesSlotReuseUntilItsObservationEnds) {
     FencedCompletionRunner runner;
     runner.use_inout_argument();
     Attempt first(runner, 0, 10);
     ASSERT_EQ(first.prepare(), 0);
     auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(first.storage);
-    const std::weak_ptr<const PreparedRunResources> original = state->prepared_execution->prepared_resources;
+    const std::weak_ptr<const PreparedRunResources> original = state->prepared_execution->prepared_use->resources();
     ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
     ASSERT_EQ(simpler_wait_run_completion(&runner, first.storage), 0);
     EXPECT_FALSE(original.expired());
@@ -2037,7 +2098,7 @@ TEST_F(NativeAdmissionTest, PreparedBackingSurvivesSlotReuseUntilItsObservationE
     Attempt successor(runner, 0, 20);
     ASSERT_EQ(successor.prepare(), 0);
     auto *next = static_cast<NativeRunContext<DeviceRunnerBase> *>(successor.storage);
-    EXPECT_NE(original.lock(), next->prepared_execution->prepared_resources);
+    EXPECT_NE(original.lock(), next->prepared_execution->prepared_use->resources());
     ASSERT_EQ(simpler_launch_run(&runner, successor.storage), 0);
     EXPECT_FALSE(original.expired());
     EXPECT_EQ(control().d2h_calls, 0u);
@@ -2308,7 +2369,7 @@ TEST_F(NativeAdmissionTest, CooperativeObservationKeepsProofWhileRetirementIsPen
     Attempt second(runner, 1, 20);
     ASSERT_EQ(first.prepare(), 0);
     auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(first.storage);
-    const std::weak_ptr<const PreparedRunResources> backing = state->prepared_execution->prepared_resources;
+    const std::weak_ptr<const PreparedRunResources> backing = state->prepared_execution->prepared_use->resources();
     ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
     ASSERT_EQ(second.prepare(), 0);
     const size_t reservations = runner.reservations();
@@ -3104,6 +3165,49 @@ TEST_F(NativeAdmissionTest, EarlyPrepareFailureDoesNotBlockTheNormalRunCompositi
     EXPECT_EQ(runner.workspace_live_consumers(), 0u);
 }
 
+TEST_F(NativeAdmissionTest, ExecutionMovePreservesProgressAcrossResourceSlotReuse) {
+    Runtime runtime;
+    Runner::PreparedExecution first({1, 1, 1, 0}, runtime, CallConfig{}, 0);
+    EXPECT_EQ(first.device_progress.state(), RunProgressState::Idle);
+    first.device_progress.publish(RunProgressState::Enqueuing);
+    Runner::PreparedExecution active(std::move(first));
+    EXPECT_EQ(first.device_progress.state(), RunProgressState::Idle);
+    EXPECT_EQ(active.device_progress.state(), RunProgressState::Enqueuing);
+
+    active.physical_complete = true;
+    active.device_progress.publish(RunProgressState::Drained);
+    Runner::PreparedExecution observed(std::move(active));
+    EXPECT_EQ(active.device_progress.state(), RunProgressState::Idle);
+    EXPECT_FALSE(active.physical_complete);
+    Runner::PreparedExecution successor({2, 2, 2, 0}, runtime, CallConfig{}, 0);
+    EXPECT_EQ(successor.device_progress.state(), RunProgressState::Idle);
+    successor.device_progress.publish(RunProgressState::Submitted);
+    EXPECT_EQ(observed.device_progress.state(), RunProgressState::Drained);
+    EXPECT_TRUE(observed.physical_complete);
+    EXPECT_EQ(successor.device_progress.state(), RunProgressState::Submitted);
+    EXPECT_FALSE(successor.physical_complete);
+}
+
+TEST_F(NativeAdmissionTest, DrainedPublishesTheExecutionsOwnCompletionProof) {
+    Runtime runtime;
+    Runner::PreparedExecution prepared({1, 1, 1, 0}, runtime, CallConfig{}, 0);
+    prepared.device_progress.publish(RunProgressState::Submitted);
+    std::promise<void> polling;
+    auto observed = std::async(std::launch::async, [&] {
+        polling.set_value();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (prepared.device_progress.state() != RunProgressState::Drained) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::yield();
+        }
+        return prepared.physical_complete;
+    });
+    polling.get_future().wait();
+    prepared.physical_complete = true;
+    prepared.device_progress.publish(RunProgressState::Drained);
+    EXPECT_TRUE(observed.get());
+}
+
 TEST_F(NativeAdmissionTest, OwnerAllocationFailureReturnsPreparedWithoutEnteringTheBackend) {
     Runner runner;
     Runtime runtime;
@@ -3153,7 +3257,7 @@ TEST_F(NativeAdmissionTest, CaptureColdPreparationsKeepTheirOwnersAndExclusiveEx
     use_caller_preparation(second);
     ASSERT_EQ(first.prepare(), 0);
     auto *first_state = static_cast<NativeRunContext<DeviceRunnerBase> *>(first.storage);
-    const auto first_resources = first_state->prepared_execution->prepared_resources;
+    const auto first_resources = first_state->prepared_execution->prepared_use->resources();
     std::array<void *, 3> backing;
     std::array<std::array<uint8_t, 64>, 3> original;
     for (size_t i = 0; i != backing.size(); ++i) {
@@ -3162,7 +3266,7 @@ TEST_F(NativeAdmissionTest, CaptureColdPreparationsKeepTheirOwnersAndExclusiveEx
     }
     ASSERT_EQ(second.prepare(), 0);
     auto *second_state = static_cast<NativeRunContext<DeviceRunnerBase> *>(second.storage);
-    EXPECT_NE(first_resources, second_state->prepared_execution->prepared_resources);
+    EXPECT_NE(first_resources, second_state->prepared_execution->prepared_use->resources());
     EXPECT_EQ(runner.reservations(), 2u);
     EXPECT_EQ(runner.native_run_claim_count(), 0u);
     EXPECT_EQ(control().d2h_calls, 0u);
@@ -3218,9 +3322,9 @@ TEST_F(NativeAdmissionTest, CaptureColdPreparationFailurePreservesTheEarlierBack
     use_caller_preparation(second);
     ASSERT_EQ(first.prepare(), 0);
     auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(first.storage);
-    const auto resources = state->prepared_execution->prepared_resources;
+    const auto resources = state->prepared_execution->prepared_use->resources();
     void *const first_heap = std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph" ?
-                                 runner.prepared_heap_base(0, 9300) :
+                                 resources->heap_base() :
                                  runner.acquire_pooled_gm_heap(0, arena_bank(0));
     ASSERT_NE(first_heap, nullptr);
     std::array<uint8_t, 64> original;
@@ -3233,7 +3337,7 @@ TEST_F(NativeAdmissionTest, CaptureColdPreparationFailurePreservesTheEarlierBack
     EXPECT_FALSE(allocation_not_reached);
     EXPECT_EQ(refused_host_allocation_count, allocation_failures + 1);
     EXPECT_EQ(runner.reservations(), 1u);
-    EXPECT_EQ(state->prepared_execution->prepared_resources, resources);
+    EXPECT_EQ(state->prepared_execution->prepared_use->resources(), resources);
     EXPECT_EQ(std::memcmp(original.data(), first_heap, original.size()), 0);
     second.descriptor.run_epoch = 9302;
     ASSERT_EQ(second.prepare(), 0);
@@ -3914,13 +4018,9 @@ TEST_F(NativeAdmissionTest, PerRegionBanksCommitEachRegionToItsOwnBank) {
     EXPECT_EQ(runner.finalize(), 0);
 }
 
-// A proven set reports what its commit committed, from the three bank regions
-// the set selected and the run-result region of its epoch. The sizes come from
-// the runtime's own arena request, so the case names them by source rather
-// than by a fixed number.
+// The cost includes the execution's result lease alongside the three bank regions.
 TEST_F(NativeAdmissionTest, AProvenSetReportsTheBytesItsCommitCommitted) {
-    Runner runner;
-    ASSERT_EQ(runner.prepare_result(0, 10), 0);
+    FencedCompletionRunner runner;
     Attempt attempt(runner, 0, 10);
     ASSERT_EQ(attempt.prepare(), 0);
     const RunResourceCost cost = runner.run_resource_cost(0);
@@ -3975,29 +4075,25 @@ TEST_F(NativeAdmissionTest, AWorkspaceBudgetThatCanHoldAnotherProvenSetKeepsTheE
     EXPECT_EQ(runner.admissible_run_resource_sets(), 2u);
 }
 
-TEST_F(NativeAdmissionTest, ParkResultFreeFailureEndsThePlanInsteadOfReportingWait) {
+TEST_F(NativeAdmissionTest, ParkingDuringBindKeepsAnIndependentResultWithMatchingMetadata) {
     Runner runner;
     ASSERT_EQ(staging(runner, 0, 20 * kUnit), 0);
     launched(runner, 0);
     ASSERT_EQ(runner.prepare_result(1, 20), 0);
-    ASSERT_EQ(runner.prepare_result(2, 30), 0);
-    ASSERT_EQ(runner.close_result(2), 0);
-    control().selected_free = runner.result_region(1).device_ptr;
-    control().selected_free_rc = -920;
-    auto restore = RAIIScopeGuard([&] {
-        control().selected_free_rc = 0;
-    });
+    const auto owner = runner.take_result(1);
+    control().selected_free = owner->lease.device_ptr();
     control().ceiling = control().bytes;
     Attempt candidate(runner, 1, 20, 40 * kUnit);
-    EXPECT_EQ(candidate.prepare(), -920);
-    EXPECT_EQ(control().selected_free_attempts, 1u);
+    NativeRunDescriptor parked{};
+    EXPECT_EQ(candidate.prepare(&parked), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+    EXPECT_EQ(control().selected_free_attempts, 0u);
     EXPECT_TRUE(candidate.empty());
     EXPECT_FALSE(candidate.consume_release());
-    EXPECT_EQ(runner.plan(1).phase, AutoAdmissionState::Phase::None);
-    EXPECT_FALSE(runner.plan(1).holds_token);
-    EXPECT_TRUE(runner.result_region(1).found);
-    control().selected_free_rc = 0;
-    EXPECT_EQ(runner.close_result(1), 0);
+    EXPECT_TRUE(runner.plan(1).holds_token);
+    EXPECT_EQ(owner->lease.device_ptr(), control().selected_free);
+    EXPECT_EQ(simpler_abort_run_plan_ctx(&runner, 1, &parked), 0);
+    EXPECT_EQ(runner.release_device_run_result(owner, true), 0);
+    EXPECT_EQ(control().selected_free_attempts, 1u);
     runner.retire(0);
 }
 
@@ -4582,6 +4678,145 @@ TEST_F(NativeAdmissionTest, ColdResultCopyFailureRetainsAllocationForInitializat
     EXPECT_EQ(runner.close_result(), 0);
 }
 
+TEST_F(NativeAdmissionTest, IndependentExecutionsWithIdenticalPublicationMetadataKeepSeparateResults) {
+    Runner runner;
+    const NativeRunIdentity identity{10019, 1, 1, 0};
+    KernelArgsHelper first;
+    KernelArgsHelper second;
+    ASSERT_EQ(runner.ensure_device_run_result_region(identity, first, {}), 0);
+    ASSERT_EQ(runner.ensure_device_run_result_region(identity, second, {}), 0);
+    ASSERT_NE(first.args.run_result_data_base, 0u);
+    ASSERT_NE(second.args.run_result_data_base, 0u);
+    ASSERT_NE(first.args.run_result_data_base, second.args.run_result_data_base);
+    EXPECT_EQ(runner.outstanding_result_count(), 2u);
+
+    auto &failure = reinterpret_cast<NativeInvocationResultStorage *>(first.args.run_result_data_base)->result;
+    failure.published = identity.run_epoch;
+    failure.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
+    failure.completion_code = -741;
+    failure.code_source = static_cast<uint32_t>(DeviceRunCodeSource::Header);
+    auto &success = reinterpret_cast<NativeInvocationResultStorage *>(second.args.run_result_data_base)->result;
+    success.published = identity.run_epoch;
+    success.verdict = static_cast<uint32_t>(DeviceRunVerdict::Ok);
+    KernelArgsHelper observed(std::move(first));
+    observed.release_run_view();
+    EXPECT_FALSE(first.run_result);
+    ASSERT_EQ(runner.read_device_run_result(second.run_result), 0);
+    EXPECT_EQ(runner.device_run_terminal(second.run_result).state, DeviceRunTerminalState::Succeeded);
+    EXPECT_EQ(runner.device_run_result_read_status(observed.run_result), RunRecordRead::NotAttempted);
+    ASSERT_EQ(runner.release_device_run_result(second.run_result, true), 0);
+    EXPECT_EQ(runner.outstanding_result_count(), 1u);
+    ASSERT_EQ(runner.read_device_run_result(observed.run_result), 0);
+    EXPECT_EQ(runner.device_run_terminal(observed.run_result).code, -741);
+    EXPECT_EQ(runner.release_device_run_result(observed.run_result, true), 0);
+    EXPECT_EQ(runner.outstanding_result_count(), 0u);
+    EXPECT_EQ(runner.finalize(), 0);
+}
+
+TEST_F(NativeAdmissionTest, LiveFailureReadRetriesAnInconclusiveObservationAndPublishesToHostApi) {
+    FencedCompletionRunner runner;
+    Attempt attempt(runner, 0, 10018);
+    ASSERT_EQ(attempt.prepare(), 0);
+    auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+    const auto &args = state->prepared_execution->kernel_args;
+    ASSERT_NE(args.args.run_result_data_base, 0u);
+    auto &record = reinterpret_cast<NativeInvocationResultStorage *>(args.args.run_result_data_base)->result;
+    record.published = attempt.descriptor.run_epoch + 1;
+    record.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
+    record.completion_code = -742;
+    record.code_source = static_cast<uint32_t>(DeviceRunCodeSource::Header);
+    record.payload_bytes = 1;
+    record.payload[0] = 0x37;
+    size_t bytes = 0;
+    ASSERT_EQ(runner.read_device_run_result(args.run_result), 0);
+    EXPECT_EQ(runner.device_run_terminal(args.run_result).state, DeviceRunTerminalState::Undecided);
+    EXPECT_EQ(state->host_api.run_result(&bytes), nullptr);
+    EXPECT_EQ(bytes, 0u);
+
+    control().copy_rc = -75;
+    EXPECT_EQ(runner.read_device_run_result(args.run_result, true), -75);
+    control().copy_rc = 0;
+    EXPECT_EQ(state->host_api.run_result(&bytes), nullptr);
+    record.published = attempt.descriptor.run_epoch;
+    ASSERT_EQ(runner.read_device_run_result(args.run_result, true), 0);
+    EXPECT_EQ(runner.device_run_terminal(args.run_result).code, -742);
+    const auto *payload = static_cast<const uint8_t *>(state->host_api.run_result(&bytes));
+    ASSERT_NE(payload, nullptr);
+    ASSERT_EQ(bytes, 1u);
+    EXPECT_EQ(payload[0], 0x37);
+    const auto reads = control().d2h_calls;
+    EXPECT_EQ(runner.read_device_run_result(args.run_result, true), 0);
+    EXPECT_EQ(control().d2h_calls, reads);
+    EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, ReleasingWithoutLastUseProofPreservesTheOriginalResult) {
+    Runner runner;
+    ASSERT_EQ(runner.prepare_result(0, 10020), 0);
+    const auto original = runner.result_region();
+    const auto first = runner.take_result(0);
+    EXPECT_EQ(runner.release_device_run_result(first, false), 0);
+    EXPECT_EQ(control().d2h_calls, 0u);
+    ASSERT_EQ(runner.prepare_result(0, 10021), 0);
+    EXPECT_NE(runner.result_region().device_ptr, original.device_ptr);
+    ASSERT_EQ(runner.close_result(), 0);
+    EXPECT_EQ(first->lease.device_ptr(), original.device_ptr);
+    EXPECT_EQ(runner.release_device_run_result(first, true), 0);
+    EXPECT_EQ(control().d2h_calls, 2u);
+}
+
+TEST_F(NativeAdmissionTest, CancellationTargetsAreFreedEvenWhenTheTransferReportsAnError) {
+    for (int copy_rc : {0, -73}) {
+        FencedCompletionRunner runner;
+        Attempt call(runner, 0, 10024);
+        ASSERT_EQ(call.prepare(), 0);
+        ASSERT_EQ(simpler_launch_run(&runner, call.storage), 0);
+        const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(call.storage);
+        auto &active = *state->active_execution;
+        control().copy_rc = copy_rc;
+        EXPECT_EQ(runner.request_peer_cancel(active), copy_rc);
+        control().copy_rc = 0;
+        control().selected_free = reinterpret_cast<void *>(active.prepared->kernel_args.args.run_result_data_base);
+        control().selected_free_attempts = 0;
+        ASSERT_EQ(simpler_wait_run(&runner, call.storage), 0);
+        EXPECT_EQ(control().selected_free_attempts, 0u);
+        ASSERT_EQ(simpler_finalize_run(&runner, call.storage), 0);
+        EXPECT_EQ(control().selected_free_attempts, 1u);
+        EXPECT_EQ(runner.idle_result_ptr(), nullptr);
+        control().selected_free = nullptr;
+    }
+}
+
+TEST_F(NativeAdmissionTest, ContextFinalizeRetriesOnlyTheOutstandingResultAfterPartialRelease) {
+    Runner runner;
+    auto cleanup = RAIIScopeGuard([&] {
+        control().copy_rc = 0;
+        control().selected_free_rc = 0;
+    });
+    ASSERT_EQ(runner.prepare_result(0, 10022), 0);
+    ASSERT_EQ(runner.prepare_result(1, 10023), 0);
+    control().selected_free = runner.result_region(0).device_ptr;
+    control().selected_free_rc = -83;
+    control().copy_rc = -77;
+    EXPECT_EQ(runner.finalize(), -77);
+    EXPECT_EQ(control().selected_free_attempts, 0u);
+    EXPECT_TRUE(runner.result_region(0).found);
+    EXPECT_TRUE(runner.result_region(1).found);
+    control().copy_rc = 0;
+    EXPECT_EQ(runner.finalize(), -83);
+    EXPECT_EQ(control().selected_free_attempts, 1u);
+    EXPECT_EQ(runner.result_region(0).device_ptr, control().selected_free);
+    EXPECT_TRUE(runner.result_region(0).evidence_observed);
+    EXPECT_FALSE(runner.result_region(1).found);
+    EXPECT_EQ(control().bytes, sizeof(NativeInvocationResultStorage));
+    control().selected_free_rc = 0;
+    control().copy_rc = -77;
+    EXPECT_EQ(runner.finalize(), 0);
+    EXPECT_EQ(control().selected_free_attempts, 2u);
+    EXPECT_FALSE(runner.result_region(0).found);
+    EXPECT_EQ(control().bytes, 0u);
+}
+
 TEST_F(NativeAdmissionTest, FailedEvidenceReadKeepsBackingThenRetryObservesAndReleasesOnce) {
     Runner runner;
     ASSERT_EQ(runner.prepare_result(), 0);
@@ -4621,7 +4856,6 @@ TEST_F(NativeAdmissionTest, FailedResultFreeRetainsObservedEvidenceWithoutRepeat
     storage->evidence.complete({DeviceRunVerdict::Error, -61, DeviceRunCodeSource::ThreadRc}, nullptr, 0, true);
     const auto bytes = control().bytes;
     control().free_rc = -91;
-    // The pool frees the region at finalize, which is now the failed-free path.
     EXPECT_EQ(runner.finalize(), -91);
     EXPECT_EQ(control().bytes, bytes);
     EXPECT_TRUE(runner.last_observed_result_region().evidence_observed);
@@ -5590,7 +5824,8 @@ TEST_F(NativeAdmissionTest, KernelEagerAndCallerRunsUseTheirRespectiveSubmission
         attempt.caller_owned = caller_owned;
         ASSERT_EQ(attempt.prepare(), 0);
         auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
-        const std::weak_ptr<const PreparedRunResources> resources = state->prepared_execution->prepared_resources;
+        const std::weak_ptr<const PreparedRunResources> resources =
+            state->prepared_execution->prepared_use->resources();
         control().capture_info_rc = -4255;
         if (caller_owned) {
             ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
@@ -5623,10 +5858,6 @@ public:
         device_id_ = -1;
         // Real Kernel init registers its binary; the PMU fixture's token is not one.
         aicore_bin_handle_ = nullptr;
-    }
-    size_t result_epoch_count() const {
-        std::lock_guard<std::mutex> lock(run_result_mu_);
-        return run_result_storage_.size();
     }
     LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) override {
         if (!prepared.caller_owns_submission)
@@ -5738,7 +5969,7 @@ TEST_F(NativeAdmissionTest, KernelInitialSharedStateReservationPrecedesTheFirstA
     EXPECT_EQ(control().capture_mode_exchanges, 0u);
     EXPECT_EQ(uploads_to(owner.shared_state), 1u);
     auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
-    const std::weak_ptr<const PreparedRunResources> backing = state->prepared_execution->prepared_resources;
+    const std::weak_ptr<const PreparedRunResources> backing = state->prepared_execution->prepared_use->resources();
     ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
     control().recording_active = false;
     EXPECT_FALSE(backing.expired());
@@ -5987,7 +6218,7 @@ TEST_F(NativeAdmissionTest, FiveLiveCallerRunsKeepDistinctRtsSnapshotsUntilFinal
         const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
         EXPECT_EQ(state->prepared_execution->kernel_args.args.run_result_data_base, 0u) << index;
         EXPECT_EQ(state->prepared_execution->kernel_args.args.run_result_epoch, attempt.descriptor.run_epoch);
-        EXPECT_EQ(runner.result_epoch_count(), 0u);
+        EXPECT_EQ(runner.outstanding_result_count(), 0u);
         auto &args = runner.result_storage(slot).args;
         EXPECT_EQ(std::count(runtimes.begin(), runtimes.end(), args.shared_state), 0);
 
@@ -6209,15 +6440,19 @@ TEST_F(NativeAdmissionTest, FailedEagerResultAllocationCannotBecomeUsableBeforeC
     cleanup.dismiss();
 }
 
-TEST_F(NativeAdmissionTest, AFailedResultFreeOnOneSlotDoesNotBlockAnotherSlot) {
-    Runner runner;
+static void *fail_result_allocation(Runner &runner, uint64_t epoch = 1) {
     control().failed_allocation_bytes = sizeof(NativeInvocationResultStorage);
     control().allocation_failure_with_storage = true;
     control().allocation_failure_rc = -747;
-    EXPECT_NE(runner.prepare_result(0, 20001), 0);
-    void *failed = runner.result_region(0, 20001).device_ptr;
-    ASSERT_NE(failed, nullptr);
+    EXPECT_EQ(runner.prepare_result(0, epoch), PTO_RUNTIME_ERR_INTERNAL);
     control().failed_allocation_bytes = 0;
+    return runner.result_region().device_ptr;
+}
+
+TEST_F(NativeAdmissionTest, AFailedResultFreeOnOneSlotDoesNotBlockAnotherSlot) {
+    Runner runner;
+    void *failed = fail_result_allocation(runner, 20001);
+    ASSERT_NE(failed, nullptr);
     // Releasing the failed preparation moves its allocation to the pool's
     // checked-free list for slot 0.
     EXPECT_EQ(runner.close_result(0), 0);
@@ -6227,7 +6462,7 @@ TEST_F(NativeAdmissionTest, AFailedResultFreeOnOneSlotDoesNotBlockAnotherSlot) {
     // A different slot must not inherit slot 0's failed free.
     ASSERT_EQ(runner.prepare_result(1, 20002), 0);
     EXPECT_EQ(control().selected_free_attempts, 0u);
-    EXPECT_TRUE(runner.result_region(1, 20002).initialized);
+    EXPECT_TRUE(runner.result_region(1).initialized);
     // Slot 0 retries its pending free and fails.
     EXPECT_EQ(runner.prepare_result(0, 20003), -751);
     EXPECT_EQ(control().selected_free_attempts, 1u);
@@ -6235,6 +6470,44 @@ TEST_F(NativeAdmissionTest, AFailedResultFreeOnOneSlotDoesNotBlockAnotherSlot) {
     ASSERT_EQ(runner.prepare_result(0, 20004), 0);
     EXPECT_EQ(control().selected_free_attempts, 2u);
     EXPECT_EQ(runner.finalize(), 0);
+}
+
+TEST_F(NativeAdmissionTest, RetryingTheSamePreparationFreesTheFailedAllocationBeforeInitialization) {
+    Runner runner;
+    auto cleanup = RAIIScopeGuard([&] {
+        control().selected_free_rc = 0;
+        control().failed_allocation_bytes = 0;
+    });
+    void *failed = fail_result_allocation(runner);
+    ASSERT_NE(failed, nullptr);
+    control().selected_free = failed;
+    control().selected_free_rc = -751;
+    EXPECT_EQ(runner.prepare_result(), -751);
+    EXPECT_EQ(control().selected_free_attempts, 1u);
+    EXPECT_EQ(uploads_to(failed), 0u);
+    EXPECT_FALSE(runner.result_region().initialized);
+    control().selected_free_rc = 0;
+    ASSERT_EQ(runner.prepare_result(), 0);
+    EXPECT_EQ(control().selected_free_attempts, 2u);
+    EXPECT_TRUE(runner.result_region().initialized);
+    EXPECT_EQ(runner.close_result(), 0);
+}
+
+TEST_F(NativeAdmissionTest, FailedDeferredFreeAllocationLeavesTheOriginalLeaseRetryable) {
+    Runner runner;
+    void *failed = fail_result_allocation(runner);
+    ASSERT_NE(failed, nullptr);
+    refuse_next_host_allocation = true;
+    const int rc = runner.close_result();
+    EXPECT_FALSE(std::exchange(refuse_next_host_allocation, false));
+    EXPECT_EQ(rc, PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(runner.result_region().device_ptr, failed);
+    EXPECT_EQ(runner.pending_failed_result_ptr(), nullptr);
+    ASSERT_EQ(runner.close_result(), 0);
+    EXPECT_FALSE(runner.result_region().found);
+    EXPECT_EQ(runner.pending_failed_result_ptr(), failed);
+    EXPECT_EQ(runner.finalize(), 0);
+    EXPECT_EQ(control().bytes, 0u);
 }
 
 TEST_F(NativeAdmissionTest, KernelInitWithoutDiagnosticsDoesNotAllocateResultStorage) {
@@ -6337,17 +6610,14 @@ TEST_F(NativeAdmissionTest, DefaultAllocatorReturnsNullButTracksFailedNonNullOut
 }
 
 TEST_F(NativeAdmissionTest, NoRecordKernelStillRejectsMissingEpochAndInvalidSlot) {
-    class ResultRunner : public ColdKernelRunner {
-    public:
-        using DeviceRunnerBase::ensure_device_run_result_region;
-    } runner;
+    ColdKernelRunner runner;
     ASSERT_EQ(initialize_cold_kernel_runner(runner, 2), 0);
     KernelArgsHelper args;
     const size_t allocations = control().allocations;
     EXPECT_NE(runner.ensure_device_run_result_region(NativeRunIdentity{0, 1, 1, 0}, args, {}), 0);
     EXPECT_NE(runner.ensure_device_run_result_region(NativeRunIdentity{1, 1, 1, 2}, args, {}), 0);
     EXPECT_EQ(control().allocations, allocations);
-    EXPECT_EQ(runner.result_epoch_count(), 0u);
+    EXPECT_EQ(runner.outstanding_result_count(), 0u);
     EXPECT_EQ(runner.finalize(), 0);
 }
 
@@ -6375,7 +6645,7 @@ TEST_F(NativeAdmissionTest, DiagnosticResultCopyFailureIsReportedOnlyWhenRequest
 TEST_F(NativeAdmissionTest, NativeDiagnosticPrepareReusesResultBackingAndKeepsReplayEvidence) {
     ColdKernelRunner runner;
     ASSERT_EQ(initialize_cold_kernel_runner(runner, 3), 0);
-    EXPECT_EQ(runner.result_epoch_count(), 0u);
+    EXPECT_EQ(runner.outstanding_result_count(), 0u);
     for (uint32_t slot = 0; slot < 3; ++slot)
         EXPECT_EQ(runner.result_region(slot).device_ptr, nullptr);
     ASSERT_EQ(runner.kernel_execution_state().mark_ready_enqueued(), 0);
@@ -6413,7 +6683,7 @@ TEST_F(NativeAdmissionTest, NativeDiagnosticPrepareReusesResultBackingAndKeepsRe
     });
     ASSERT_FALSE(control().recording_active);
     ASSERT_EQ(attempt.prepare(), 0);
-    EXPECT_EQ(runner.result_epoch_count(), 1u);
+    EXPECT_EQ(runner.outstanding_result_count(), 1u);
     auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
     EXPECT_EQ(
         state->prepared_execution->kernel_args.args.run_result_data_base, reinterpret_cast<uint64_t>(initial_result)
@@ -6429,14 +6699,12 @@ TEST_F(NativeAdmissionTest, NativeDiagnosticPrepareReusesResultBackingAndKeepsRe
         EXPECT_EQ(evidence.fault_count, 1u);
     }
     int caller;
-    const std::weak_ptr<const PreparedRunResources> backing = state->prepared_execution->prepared_resources;
+    const std::weak_ptr<const PreparedRunResources> backing = state->prepared_execution->prepared_use->resources();
     control().recording_active = true;
     ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
     control().recording_active = false;
     EXPECT_FALSE(backing.expired());
-    // The original run keeps this epoch's result lease, so the region is
-    // still owned by the epoch rather than parked in the idle cache.
-    EXPECT_EQ(runner.result_region(0, attempt.descriptor.run_epoch).device_ptr, initial_result);
+    EXPECT_EQ(state->active_execution->prepared->kernel_args.run_result->lease.device_ptr(), initial_result);
     ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
 
     EXPECT_TRUE(backing.expired());
