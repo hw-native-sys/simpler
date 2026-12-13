@@ -181,7 +181,9 @@ inline __aicore__ void percounter_commit_task_timing(const LaneConfig &cfg) {
     cfg.pending_task_valid = false;
 }
 
+template <bool Bounded = false>
 inline __aicore__ uint64_t percounter_task_event_clock(const LaneConfig &cfg) {
+    if constexpr (Bounded) return get_sys_cnt_aicore();
     if constexpr (task_profile_compiled) {
         if (cfg.task_events != nullptr) return get_sys_cnt_aicore();
     }
@@ -214,16 +216,27 @@ inline __aicore__ __gm__ PercounterTaskEvent *percounter_record_task_event(
     return nullptr;
 }
 
+template <bool Bounded = false>
 inline __aicore__ uint64_t percounter_l2_begin(const LaneConfig &cfg) {
+    if constexpr (Bounded) return get_sys_cnt_aicore();
     if constexpr (task_profile_compiled) {
         if (cfg.profile_level == 2) return get_sys_cnt_aicore();
     }
     return 0;
 }
 
+template <bool Bounded = false>
 inline __aicore__ void
 percounter_l2_interval(const LaneConfig &cfg, PercounterTaskEventKind kind, uint64_t entry, uint64_t begin) {
-    if constexpr (task_profile_compiled) {
+    if constexpr (Bounded) {
+        const auto end = get_sys_cnt_aicore();
+        auto &record = cfg.task_events[cfg.task_event_count++];
+        record.cycles = begin;
+        record.entry = entry;
+        record.detail = end;
+        record.kind = kind;
+        record.wait_detail = 0;
+    } else if constexpr (task_profile_compiled) {
         if (begin != 0) percounter_record_task_event(cfg, kind, entry, begin, get_sys_cnt_aicore());
     }
 }
@@ -385,7 +398,7 @@ inline __aicore__ bool percounter_prefetch_calendar_arguments(const __gm__ Calen
 }
 #endif
 
-template <bool RecordDiagnostics, bool PlainL0>
+template <bool RecordDiagnostics, bool PlainCalls>
 inline __aicore__ bool percounter_prepare_kernel_call(
     const LaneConfig &cfg, const __gm__ CalendarDispatch &dispatch, const __gm__ CalendarExecutionExtra *extra,
     uint32_t block, uint32_t blocks, uint16_t row_flags, uint64_t entry, CalendarKernelCall &call,
@@ -396,7 +409,7 @@ inline __aicore__ bool percounter_prepare_kernel_call(
     auto *payload = reinterpret_cast<__gm__ DispatchPayload *>(dispatch.args_address);
     if (function == 0 || payload == nullptr) {
         percounter_fail(
-            cfg, SchedulerGraphResult::INVALID_CALLABLE, PlainL0 ? dispatch.profile_task_id : extra->task_id,
+            cfg, SchedulerGraphResult::INVALID_CALLABLE, PlainCalls ? dispatch.profile_task_id : extra->task_id,
             row_flags & CALENDAR_EXEC_ROLE_MASK
         );
         return false;
@@ -425,7 +438,49 @@ inline __aicore__ bool percounter_prepare_kernel_call(
     return true;
 }
 
-template <bool RecordDiagnostics, typename AcquireInputs, typename OnReturn>
+// A synchronous lane has at most one timing per row. Reserve the full event
+// budget once, including space for the exit wait and prefetch lookahead.
+// Keep the checked writer for short buffers, deferred calls and control rows.
+inline __aicore__ bool percounter_can_write_plain_l2(const LaneConfig &cfg, uint32_t rows) {
+    return cfg.profile_level == 2 && cfg.profile == nullptr && cfg.profile_buffer != nullptr &&
+           cfg.profile_task_count != nullptr && cfg.task_records != nullptr && cfg.task_events != nullptr &&
+           uint64_t{*cfg.profile_task_count} + rows <= cfg.profile_buffer->task_capacity &&
+           cfg.task_event_count + 12ULL * rows + 8 <= cfg.task_event_capacity;
+}
+
+inline __aicore__ void percounter_prefetch_l2_records(const LaneConfig &cfg, bool has_next) {
+#if defined(__CCE_AICORE__)
+    if (has_next) {
+        auto *rows = reinterpret_cast<__gm__ PercounterL2TaskTiming *>(cfg.task_records);
+        auto *line = reinterpret_cast<__gm__ uint64_t *>(rows + *cfg.profile_task_count + 1);
+        dc_preload(line, 0);
+        dc_preload(line, 64);
+    }
+    auto *line = reinterpret_cast<__gm__ uint64_t *>(cfg.task_events + cfg.task_event_count + 3);
+    dc_preload(line, 0);
+    dc_preload(line, 64);
+#endif
+}
+
+inline __aicore__ void
+percounter_commit_plain_l2(const LaneConfig &cfg, uint64_t entry, uint64_t dispatch, uint64_t start, uint64_t end) {
+    auto &index = *cfg.profile_task_count;
+    auto *rows = reinterpret_cast<__gm__ PercounterL2TaskTiming *>(cfg.task_records);
+    auto &row = rows[index++];
+    row.timing.dispatch = dispatch;
+    row.timing.start = start;
+    row.timing.l2_row_index = cfg.profile_row_index;
+    TaskId::assign(row.timing.task_token, TaskId::make_global(static_cast<int32_t>(percounter_order_task_id(entry))));
+    row.timing.entry = entry;
+    row.timing.kernel_end = end;
+    row.completion_event = cfg.profile_completion_event;
+    row.l2_row_begin = cfg.profile_row_begin;
+    row.wait.begin = cfg.profile_wait.begin;
+    row.wait.ready = cfg.profile_wait.ready;
+    row.wait.detail = cfg.profile_wait.detail;
+}
+
+template <bool RecordDiagnostics, bool PlainL2 = false, typename AcquireInputs, typename OnReturn>
 inline __aicore__ bool percounter_run_task(
     const LaneConfig &cfg, const CalendarKernelCall &call, const __gm__ CalendarExecutionExtra *extra, uint64_t entry,
     __gm__ CalendarTiming *calendar_timing, __gm__ CalendarPmuCell *pmu, bool timing_enabled, bool inputs_ordered,
@@ -436,7 +491,7 @@ inline __aicore__ bool percounter_run_task(
     // A MIX leader can order its inputs before publishing release.
     if (!inputs_ordered) percounter_memory_barrier();
     __gm__ ChipSwimlaneAicoreTaskRecord *record = nullptr;
-    if (RecordDiagnostics && cfg.profile != nullptr) {
+    if (RecordDiagnostics && !PlainL2 && cfg.profile != nullptr) {
         record = chip_swimlane_aicore_wait_task_record(cfg.profile_head, cfg.profile);
         if (record == nullptr) {
             percounter_fail(cfg, SchedulerGraphResult::TIMEOUT);
@@ -471,9 +526,13 @@ inline __aicore__ bool percounter_run_task(
         OUT_OF_ORDER_STORE_BARRIER();
     }
     const uint64_t end_time =
-        record_window_end || calendar_timing != nullptr || timing_enabled ? get_sys_cnt_aicore() : 0;
+        record_window_end || calendar_timing != nullptr || (!PlainL2 && timing_enabled) ? get_sys_cnt_aicore() : 0;
     if (record_window_end) cfg.work_window.end_cycle = end_time;
     on_return();
+    if constexpr (PlainL2) {
+        percounter_commit_plain_l2(cfg, entry, receive_time, start_time, kernel_end);
+        return true;
+    }
     if (slot != nullptr && kernel_end > start_time) {
         if (start_time < slot->dispatch_cycle) slot->dispatch_cycle = start_time;
         if (kernel_end > slot->finish_cycle) slot->finish_cycle = kernel_end;

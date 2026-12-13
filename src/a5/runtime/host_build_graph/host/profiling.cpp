@@ -264,6 +264,15 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
             emit_task_event(
                 worker, {task.kernel_end, task.entry, task.start, PercounterTaskEventKind::KernelEnd}, &task, l2
             );
+            // A named HWTS wait is the sole input check. Its exact interval
+            // is already present in the row, including a late MIX acquire.
+            if (l2 != nullptr &&
+                (l2->wait.detail == static_cast<uint32_t>(PercounterWaitSource::WaitCalendarBarrier) ||
+                 l2->wait.detail == static_cast<uint32_t>(PercounterWaitSource::AdvanceCalendarBarrier))) {
+                emit_task_event(
+                    worker, {l2->wait.begin, task.entry, l2->wait.ready, PercounterTaskEventKind::HandoffWaitBarrier}
+                );
+            }
             if (l2 != nullptr && l2->completion_event != 0) {
                 emit_task_event(
                     worker, {l2->completion_event >> 2, task.entry, l2->completion_event & 1U,
