@@ -1419,7 +1419,10 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
         const uint16_t flags = call_prepared ? next_metadata.flags : row->flags;
 #if defined(__CCE_AICORE__)
         if constexpr ((!RecordDiagnostics || compact_l2) && !CheckDefer) {
-            if (!calendar_row_is_sync_all(flags) && !call_prepared && !pending_mix_release) {
+            // The sole intervening row is known to require an input check.
+            // The already bound run is eligible immediately after that row.
+            if ((!stage_next || !staged || early_count) && !calendar_row_is_sync_all(flags) && !call_prepared &&
+                !pending_mix_release) {
                 bool issue_sync = false;
                 const auto count = early_count ? early_count :
                                                  percounter_scan_window<compact_l2>(
@@ -1514,7 +1517,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
         if constexpr (PlainCalls) {
             // A forward scan can span several Scalar cache lines. Start the
             // metadata loads while binding this call, within its phase.
-            if ((flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR) && !boundaries.count &&
+            if (!staged && (flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR) && !boundaries.count &&
                 row_count - i > CALENDAR_WINDOW_SIZE) {
                 constexpr uint32_t rows_per_line = CALENDAR_PREFETCH_LINE_BYTES / sizeof(CalendarExecutionRow);
                 static_assert(2 * rows_per_line < CALENDAR_WINDOW_SIZE);
@@ -1646,7 +1649,8 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                    !calendar_row_is_graph_entry_sync(prefetch_next->flags))
                 ++prefetch_next;
         }
-        const bool has_prefetch_successor = prefetch_next != row_end && !calendar_row_is_sync_all(prefetch_next->flags);
+        const bool has_prefetch_successor =
+            !staged && prefetch_next != row_end && !calendar_row_is_sync_all(prefetch_next->flags);
 #endif
 #if defined(__CCE_AICORE__)
         // A completion barrier already advances binding of the next row.
