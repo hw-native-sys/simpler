@@ -159,9 +159,9 @@ parent does not fork children.
 failure terminalizes that same identity exactly once. It also sets
 `prepare_only` for the one staged successor. The endpoint combines this carrier
 with `slot.run_id`, `slot.pipeline_lease`, `slot.callable`, `slot.task_args`,
-and `slot.config` read from `ring->slot_state(task_slot)`. The task frame's
-protocol/run/slot/generation/dispatch trailer makes frame reuse and late child
-publication detectable.
+and `slot.config` read from `ring->slot_state(task_slot)`. The request frame
+names a run-state entry by index and generation. The entry holds the dispatch
+identity through completion, even after the frame has been reused.
 
 The two capacity lanes have different meanings:
 
@@ -199,13 +199,13 @@ small *run-state entries*:
 | ------ | ----: | -------: | -------------- |
 | control frame | 1 | 64 KiB | startup and control commands |
 | request frames `F` | `MAILBOX_REQUEST_FRAMES` (2) | 64 KiB | concurrent **hand-off** |
-| run-state entries `E` | `M = granted + K` | ~360 B | concurrent **in-flight runs** |
+| run-state entries `E` | `M = granted + K` | 384 B stride | concurrent **in-flight runs** |
 
 A request frame carries one submission's bytes — callable digest, config, lease,
 args blob — and nothing about the run's life. The child copies the blob out,
 echoes that frame's generation into the entry its header names, and the parent
 takes the frame back while the run it carried is still executing. A run-state
-entry carries the run itself: identity, state, run epoch, rc, inline error text,
+entry carries the run's identity, state, return code, inline error text,
 preparation disposition, and the acceptance word the *device* writes — which is
 why that word cannot live on the frame, since the frame is gone by then.
 
@@ -223,7 +223,7 @@ negotiated. **No launch is accepted without both an entry and a granted set.**
 | `F.state` (`TASK_READY`) | parent | child, acquire |
 | `E.frame_consumed_generation` | **child**, once | parent — a **level** |
 | `E.state` `FRAME_STAGED → ACTIVATE` | **parent**, identity-checked CAS | child, acquire |
-| `E.state` later, `E.run_epoch`, `E.error`, `E.error_text` | **child**; rc and text, then the state — its **final** access | parent, acquire |
+| `E.state` later, `E.error`, `E.error_text` | **child** writes the return code and text before the terminal state, its **final** access | parent, acquire |
 | `E.accepted` | **device**, at the kernel-launch marker | parent and child |
 
 Both reclaim decisions are levels rather than pulses, so an observation a poll
@@ -232,10 +232,8 @@ misses the next one sees. Every cross-side reference carries
 left over from a previous occupant of an entry is refused rather than acted on
 under the new identity.
 
-The Python child derives every entry field offset from the binding and checks
-each one against `offsetof` on the C++ struct at import: the child writes these
-words in the parent's address space, so a field it places differently is a store
-landing on another field in a live process, which no compiler can catch.
+At import, Python checks each entry offset against the C++ `offsetof` exported
+by the binding. Both sides must agree before a child writes to shared memory.
 
 `granted_sets` is the run-resource capacity contract, not a request-frame count.
 Each direct chip child publishes its resolved grant after `init`; the parent
@@ -326,21 +324,21 @@ The default unbounded control wait follows child liveness through this
 deferral. A finite timeout includes the deferral interval and poisons the
 endpoint if it expires with completion uncertain.
 
-Each task frame is bound to its pipeline lease slot and carries a protocol
-trailer with `{run_id, slot_id, generation, dispatch_id}`. Parent and child
-recheck that identity at staging, activation, acceptance, and completion. A
-stale identity, invalid state, unresolved control timeout, or dead child poisons
-the endpoint; the parent returns an endpoint-failure completion for every frame
-it still owns instead of reusing uncertain bytes. Those completions are withheld
-until the child process has exited (or a non-waitable test endpoint has marked
-every owned frame terminal), so releasing a run lease can never race native
-cleanup.
+Each run-state entry holds the protocol version and the dispatch identity
+`{run_id, slot_id, generation, dispatch_id, task_slot, group_index, group_size}`.
+Parent and child recheck that identity at staging, activation, acceptance,
+and completion. A stale identity, invalid state, unresolved control timeout,
+or dead child poisons the endpoint. The parent waits for child exit or for
+a non-waitable test endpoint to mark every owned entry terminal before
+releasing leases. When child exit triggers the failure, the parent preserves
+terminal results whose entry identity still matches. It reports an endpoint
+failure for the remaining entries.
 
 ### 3.3 Launch acceptance
 
-Launch acceptance is a sticky per-frame word, separate from `MailboxState`.
-The parent clears it only immediately before publishing a new task into an
-`IDLE` frame. The native launch call receives the word's address and sets it
+Launch acceptance is a sticky word in the run-state entry, separate from
+`MailboxState`. The parent clears it when allocating the entry.
+The native launch call receives the word's address and sets it
 only when the real launch boundary is crossed. `FRAME_STAGED`, `ACTIVATE`, and
 the parent-side progress bookkeeping never manufacture an ACK.
 
@@ -371,11 +369,14 @@ MAILBOX_OFF_TASK_ARGS_BLOB:       bytes [int32 T][int32 S]
                                         [Tensor x T][uint64_t x S]
 MAILBOX_OFF_TEARDOWN_REPORT:      SimplerTeardownReport (40 B)
 MAILBOX_OFF_SHUTDOWN:             int32 sticky shutdown request
-task-frame trailer:               protocol, run id, lease slot,
-                                  lease generation, dispatch id
-MAILBOX_OFF_ACCEPTED:             int32 sticky native-launch marker
+request-frame trailer:            entry index, entry generation, frame generation
 frame tail:                       fixed-size NUL-terminated error message
 ```
+
+In the run-state entry, four 32-bit status words precede the 64-bit entry
+generation and frame consumption acknowledgement. The eight identity words
+start at byte 32, followed by the error text at byte 96 and the capacity,
+observation and peer cancellation words.
 
 The C++ `MAILBOX_FRAME_SIZE`, `MAILBOX_RUN_ENTRY_STRIDE` and
 `MAILBOX_RUN_ENTRY_TABLE_OFFSET` constants and the `mailbox_size(granted_sets)`
@@ -390,7 +391,7 @@ registration will reject.
 (`MAILBOX_SIZE` is still exported as the size a caller gets when it does not size
 the region itself, which in practice is a fixture standing in for the facade.)
 Python derives frame slicing and offsets from those bindings where possible. `MAILBOX_ARGS_CAPACITY` ends before the teardown
-record, shutdown word, protocol trailer, acceptance word, and error-message
+record, shutdown word, request-frame trailer, and error-message
 tail.
 
 `MAILBOX_OFF_SHUTDOWN` carries the termination request on the control base

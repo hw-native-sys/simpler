@@ -102,7 +102,7 @@ bool mailbox_compare_exchange_state(char *frame, MailboxState expected, MailboxS
 static constexpr size_t MAILBOX_FRAME_SIZE = 65536;
 static constexpr size_t MAILBOX_CONTROL_FRAME = 0;
 static constexpr size_t MAILBOX_FIRST_TASK_FRAME = 1;
-static constexpr uint32_t MAILBOX_TASK_PROTOCOL_VERSION = 8;
+static constexpr uint32_t MAILBOX_TASK_PROTOCOL_VERSION = 9;
 
 // Error message region. 256 B of headroom is enough for
 // `<ExceptionType>: <short message>` produced by the child-side Python loops;
@@ -136,7 +136,7 @@ constexpr size_t mailbox_run_entry_count(size_t granted_sets) { return granted_s
  * One run's whole cross-process state, for its whole life.
  *
  * Separate from the request frame that delivered it, which is the point: a
- * 64 KiB frame is held only for the hand-off, and this ~360 B entry is held for
+ * 64 KiB frame is held only for the hand-off, and this small entry is held for
  * the run. POD and contiguous — it is written by a parent and read by its forked
  * child, so it carries no pointer and no C++ type with a vtable or an allocator.
  *
@@ -161,8 +161,6 @@ struct MailboxRunEntry {
        level, not a pulse: the parent compares it with the generation of the
        frame it published, so a missed observation is impossible. */
     uint64_t frame_consumed_generation;
-    /* Child, on activation. */
-    uint64_t run_epoch;
     /* Parent, before publishing; the identity the child checks its frame against. */
     uint64_t protocol;
     uint64_t run_id;
@@ -189,12 +187,8 @@ static_assert(
     std::is_trivially_copyable_v<MailboxRunEntry> && std::is_standard_layout_v<MailboxRunEntry>,
     "a run-state entry crosses a process boundary, so it must be POD and position-independent"
 );
-// This layout carries no version field, and `validate_mailbox_region` checks a
-// mapping against the `sizeof` of the process doing the checking — so both ends
-// of a version-skewed pair accept their own mapping and then disagree about
-// where a field starts. Parent and child are the same build here, which is what
-// makes that safe; a deployment that could pair different builds needs a
-// negotiated version before this struct grows again.
+// Parent and forked child share a build. Reading the protocol word itself
+// already requires both sides to agree on this layout.
 
 /** Stride between entries. Rounded up so every entry keeps 8-byte field alignment. */
 static constexpr size_t MAILBOX_RUN_ENTRY_STRIDE = (sizeof(MailboxRunEntry) + 63) & ~size_t{63};
@@ -207,7 +201,7 @@ static constexpr size_t MAILBOX_RUN_ENTRY_TABLE_OFFSET = MAILBOX_FRAME_SIZE * (1
  *
  * One control frame, `MAILBOX_REQUEST_FRAMES` request frames, and one run-state
  * entry per run the endpoint may hold plus the hand-offs in flight. Only the
- * entry table grows with the grant, so a deeper context costs ~360 B per run
+ * entry table grows with the grant, so a deeper context costs 384 B per run
  * rather than 64 KiB. The Python facade that creates the shared-memory region
  * reads this through the same binding, so both ends derive the size from one
  * place.
