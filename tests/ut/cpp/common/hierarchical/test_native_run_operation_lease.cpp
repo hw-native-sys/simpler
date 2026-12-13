@@ -814,11 +814,38 @@ TEST(NativeRunOperationLeaseTest, CapabilityQueryRefusesRatherThanWaiting) {
     });
     await_wait_entered();
 
+    EXPECT_EQ(worker.runtime_buffer_addr(ahead), 0u);
     EXPECT_FALSE(worker.supports_joined_diagnostic_launch(behind, ahead));
     EXPECT_EQ(g_query_calls, 0) << "a refused query still entered the backend";
 
     release_wait();
     waiter.join();
+}
+
+TEST(NativeRunOperationLeaseTest, StorageFollowsTheHandleAcrossSameSlotReuseAndReverseFinalization) {
+    ChipWorker worker;
+    prime(worker);
+    g_poll_rc = SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+    const auto first = prepare(worker, 0, 1);
+    const auto original = worker.runtime_buffer_addr(first);
+    ASSERT_NE(original, 0u);
+    worker.launch_native_run(first);
+    ASSERT_TRUE(worker.poll_native_run(first));
+
+    const auto second = prepare(worker, 0, 1);
+    const auto replacement = worker.runtime_buffer_addr(second);
+    EXPECT_NE(replacement, 0u);
+    EXPECT_NE(original, replacement);
+    EXPECT_EQ(worker.runtime_buffer_addr(first), original);
+
+    worker.launch_native_run(second);
+    worker.wait_native_run(second);
+    worker.finalize_native_run(second);
+    EXPECT_EQ(worker.runtime_buffer_addr(second), 0u);
+    EXPECT_EQ(worker.runtime_buffer_addr(first), original);
+    worker.wait_native_run(first);
+    worker.finalize_native_run(first);
+    EXPECT_EQ(worker.runtime_buffer_addr(first), 0u);
 }
 
 TEST(NativeRunOperationLeaseTest, EmptyHandleCannotActOnALiveRun) {
@@ -828,6 +855,7 @@ TEST(NativeRunOperationLeaseTest, EmptyHandleCannotActOnALiveRun) {
     EXPECT_FALSE(empty);
     const auto run = prepare(worker, 0, 1);
     ASSERT_TRUE(run);
+    EXPECT_EQ(worker.runtime_buffer_addr(empty), 0u);
     EXPECT_THROW(worker.launch_native_run(empty), std::runtime_error);
     EXPECT_THROW(worker.finalize_native_run(empty), std::runtime_error);
     EXPECT_EQ(g_finalize_calls, 0);
@@ -853,6 +881,7 @@ TEST(NativeRunOperationLeaseTest, LiveHandlesOnlyWorkOnTheirOwningWorker) {
     EXPECT_FALSE(worker.supports_joined_diagnostic_launch(behind, foreign_ahead));
     EXPECT_FALSE(worker.supports_joined_diagnostic_launch(foreign_behind, foreign_ahead));
     EXPECT_EQ(g_query_calls, 0);
+    EXPECT_EQ(worker.runtime_buffer_addr(foreign_ahead), 0u);
     EXPECT_THROW(worker.launch_native_run(foreign_behind), std::runtime_error);
     EXPECT_THROW(worker.poll_native_run(foreign_ahead), std::runtime_error);
     EXPECT_THROW(worker.wait_native_run(foreign_ahead), std::runtime_error);
@@ -879,6 +908,7 @@ TEST(NativeRunOperationLeaseTest, FinalizedHandleCannotReachAReplacementOnTheSam
     EXPECT_EQ(old.run_id(), 19u);
     EXPECT_EQ(old.dispatch_id(), 23u);
     EXPECT_NE(old.run_epoch(), current.run_epoch());
+    EXPECT_EQ(worker.runtime_buffer_addr(old), 0u);
     EXPECT_THROW(worker.launch_native_run(old), std::runtime_error);
     worker.launch_native_run(current);
     const auto behind = prepare(worker, 1, 2);
@@ -910,6 +940,7 @@ TEST(NativeRunOperationLeaseTest, ClosedWorkerHandlesCannotReachANewWorkerAtTheS
     owner.emplace();
     prime(*owner);
     const auto replacement = prepare(*owner, 0, 1);
+    EXPECT_EQ(owner->runtime_buffer_addr(second), 0u);
     EXPECT_THROW(owner->launch_native_run(second), std::runtime_error);
     owner->launch_native_run(replacement);
     EXPECT_THROW(owner->wait_native_run(first), std::runtime_error);
@@ -932,6 +963,7 @@ TEST(NativeRunOperationLeaseTest, UnknownTeardownIsIsolatedAndNeverReportsSucces
     g_finalize_corrupts = true;
     EXPECT_THROW(worker.finalize_native_run(run), std::runtime_error);
     EXPECT_TRUE(worker.has_isolated_native_run());
+    EXPECT_EQ(worker.runtime_buffer_addr(run), 0u);
     EXPECT_THROW(worker.control_ccu_terminal(ChipWorker::kCcuConfirmProducersStopped), std::runtime_error);
     // Nothing further reaches an isolated run, including another finalization.
     EXPECT_THROW(worker.finalize_native_run(run), std::runtime_error);
@@ -1048,8 +1080,8 @@ TEST(NativeRunOperationLeaseTest, WholeCloseCannotDetachAHostPreparationInProgre
                         return worker.native_runs_closing_;
                     }))
                     _exit(5);
+                if (worker.native_runs_.size() != 1 || !(*worker.native_runs_.begin())->storage.data()) _exit(3);
             }
-            if (worker.unproven_native_run_count() != 1 || worker.runtime_buffer_addrs().at(0) == 0) _exit(3);
             {
                 std::lock_guard<std::mutex> lk(g_mu);
                 g_prepare_released = true;
@@ -1932,7 +1964,7 @@ TEST(NativeRunOperationLeaseTest, ConfirmedTerminalCloseNeverReentersAPartialDes
     worker.destroy_device_context_fn_ = stub_destroy_device_context;
     const auto run = prepare(worker, 0, 1);
     worker.launch_native_run(run);
-    void *carrier = reinterpret_cast<void *>(worker.runtime_buffer_addrs().at(run.slot_id()));
+    void *carrier = reinterpret_cast<void *>(worker.runtime_buffer_addr(run));
     g_finalize_destroys = false;
     g_finalize_corrupts = true;
     EXPECT_NO_THROW(worker.finalize());
@@ -1960,7 +1992,7 @@ TEST(NativeRunOperationLeaseTest, AnUnprovenRunsStorageOutlivesTheWorkerThatHeld
         worker.destroy_device_context_fn_ = stub_destroy_device_context;
         const ChipWorkerNativeRun run = prepare(worker, 0, 1);
         worker.launch_native_run(run);
-        carrier = reinterpret_cast<void *>(worker.runtime_buffer_addrs().at(run.slot_id()));
+        carrier = reinterpret_cast<void *>(worker.runtime_buffer_addr(run));
         ASSERT_NE(carrier, nullptr);
 
         // A teardown that leaves the tag unreadable: the run is isolated, and
@@ -1970,7 +2002,9 @@ TEST(NativeRunOperationLeaseTest, AnUnprovenRunsStorageOutlivesTheWorkerThatHeld
         g_finalize_corrupts = true;
         EXPECT_THROW(worker.finalize(), std::runtime_error);
 
-        EXPECT_EQ(worker.runtime_buffer_addrs().at(run.slot_id()), 0u)
+        EXPECT_EQ(worker.runtime_buffer_addr(run), 0u);
+        ASSERT_EQ(worker.native_runs_.size(), 1u);
+        EXPECT_EQ((*worker.native_runs_.begin())->storage.data(), nullptr)
             << "the carrier's storage is still owned by a worker that is about to be destroyed";
         std::memcpy(carrier, &kCarrierWitness, sizeof(kCarrierWitness));
     }

@@ -921,7 +921,7 @@ TEST(DiagnosticCapacityRefusalPhaseTest, WithheldUnsubmittedDeliveryKeepsTheClea
     ASSERT_EQ(run.launch(), SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL);
     EXPECT_EQ(run.phase(), NativeRunPhase::Prepared);
     EXPECT_EQ(simpler_finalize_run_with_delivery(&run.runner, run.storage.handle(), 0), 0);
-    EXPECT_TRUE(consume_released_preparation(run.storage.handle(), get_runtime_size(), 9100));
+    EXPECT_TRUE(consume_released_preparation(run.storage.handle(), get_runtime_size(), &run.runner));
     EXPECT_EQ(run.runner.drain_calls, 0);
     EXPECT_FALSE(run.runner.native_runs_outstanding());
 }

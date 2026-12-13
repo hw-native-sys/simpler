@@ -1093,12 +1093,11 @@ int simpler_run(
  * run outside capture. Borrowed execution requires simpler_launch_run_on_stream;
  * the legacy simpler_kernel_mode_launch entry remains unsupported.
  *
- * A clean failed preparation writes a host-only release marker and this
- * descriptor's run_epoch into its destroyed carrier storage. This marker is
- * consumed by ChipWorker; zero only means destruction, not input release.
- * Missing, stale or unrecognized markers do not permit releasing inputs.
- * Failed prepare storage can be reused directly; prepare clears an unconsumed
- * release marker before constructing its next carrier.
+ * A clean failed preparation writes a host-only release marker into the
+ * destroyed carrier. Only the same context and storage can consume it, once,
+ * before reuse. Zero alone only proves destruction. The caller owns the
+ * storage exclusively through consumption. A new preparation discards an
+ * unconsumed marker before it can reject an invalid descriptor.
  *
  * Onboard prepare is non-reentrant on one thread within a loaded runtime
  * module, including calls for a different context or through simpler_run().
@@ -1297,7 +1296,7 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime);
  * Wait if needed, validate/copy results, and release the opaque prepared run.
  * Also safely aborts a run that was prepared but never launched.
  * A launch explicitly known not to have submitted execution-visible work
- * leaves its epoch release marker after successful cleanup. A returned
+ * leaves its release marker after successful cleanup. A returned
  * NotStarted transaction supplies that fact; a backend exception or an absent
  * ActiveExecution alone does not. The original launch error remains observable.
  * Onboard binding-cleanup failure keeps the carrier live for a finalize retry;

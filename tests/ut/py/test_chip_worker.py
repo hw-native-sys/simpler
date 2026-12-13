@@ -268,7 +268,9 @@ def kernel_symbol_runtime(tmp_path_factory):
         sentinels = source.with_suffix(".sentinels.cpp")
         library = source.with_suffix(".so")
         size = (
-            "0" if early_failure == "size" else ("sizeof(NativeRunDescriptor) + 24" if progress else "sizeof(uint64_t)")
+            "kNativeRunPrepareReleaseBytes - 1"
+            if early_failure == "size"
+            else ("sizeof(NativeRunDescriptor) + 24" if progress else "kNativeRunPrepareReleaseBytes")
         )
         alignment = "3 * alignof(uint64_t)" if early_failure == "alignment" else "alignof(uint64_t)"
         releasable = (
@@ -276,6 +278,7 @@ def kernel_symbol_runtime(tmp_path_factory):
         )
         source.write_text(
             '#include "runtime_c_api.h"\n'
+            '#include "native_run_storage_tag.h"\n'
             "#include <cstdlib>\n"
             "#include <cstdio>\n"
             "#include <memory>\n"

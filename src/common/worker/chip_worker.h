@@ -649,10 +649,9 @@ public:
      */
     void configure_launch_depth(unsigned depth);
 
-    /// Opaque host native-run storage address for every slot the contract
-    /// asked for. Two slots hold distinct storage; tests read this to prove
-    /// per-run state is not one buffer under two slot ids.
-    std::vector<uint64_t> runtime_buffer_addrs() const;
+    /// Diagnostic snapshot of this run's opaque host storage, or zero when
+    /// unavailable. The caller must exclude finalization while using the address.
+    uint64_t runtime_buffer_addr(const ChipWorkerNativeRun &run) const;
 
     /// Committed GM heap base of one arena bank on the bound runner, or 0 when
     /// that bank has never been committed or the platform shares one arena set.
@@ -1101,6 +1100,7 @@ private:
         BindPeerCancel,
         Poll,
         QueryCompletion,
+        InspectStorage,
         WaitCompletion,
         Wait,
         Finalize,

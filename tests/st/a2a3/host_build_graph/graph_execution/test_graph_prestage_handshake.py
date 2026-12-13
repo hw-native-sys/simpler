@@ -48,10 +48,10 @@ def gates(_isolated_l2_worker):
 class TaskImage:
     """Read typed offsets from the live run; the gate keeps its storage alive."""
 
-    def __init__(self, native, observer):
+    def __init__(self, native, address, observer):
         self.native = native
         self.layout = [observer.prestage_layout(i) for i in range(12)]
-        sm = observer.prestage_sm(native.runtime_buffer_addrs[0])
+        sm = observer.prestage_sm(address)
         assert sm, "held run has no shared task image"
         self.table = self.read(sm + self.layout[0])
 
@@ -194,8 +194,12 @@ class TestGraphPrestageHandshake(SceneTestCase):
             handle = worker.submit(registered, task_args, config=self._build_config({"aicpu_thread_num": 3}))
             gate.wait_entered()
             witness_gate.wait_entered()
-            image = TaskImage(worker._chip_worker, snapshot)
+            run = worker._chip_run_for(handle._run_id)
+            assert run is not None
             deadline = time.monotonic() + 8
+            while not (address := run._runtime_buffer_addr):
+                assert time.monotonic() < deadline, "held run has no native storage"
+            image = TaskImage(worker._chip_worker, address, snapshot)
             while not image.admitted(1) or not image.notified(1) or image.output(0, 3) != 1:
                 assert time.monotonic() < deadline, "independent producer branch never reached its publication frontier"
             # C uses the free core type. Its dependent tail requires a fresh S dispatch

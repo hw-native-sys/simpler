@@ -2440,10 +2440,13 @@ class ChipWorker:
     def runtime_slot_count(self):
         return self._impl.runtime_slot_count
 
-    @property
-    def runtime_buffer_addrs(self):
-        """Address of each opaque host native-run storage buffer, in slot order."""
-        return list(self._impl.runtime_buffer_addrs)
+    def runtime_buffer_addr(self, run):
+        """Return this native run's host storage address, or zero when unavailable.
+
+        The diagnostic snapshot does not retain the storage. Keep the run
+        alive and exclude finalization while using the address.
+        """
+        return int(self._impl.runtime_buffer_addr(run))
 
     def arena_bank_gm_heap_base(self, bank_id):
         """Committed GM heap base of one arena bank, or 0 when uncommitted."""

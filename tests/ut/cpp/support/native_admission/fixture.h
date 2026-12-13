@@ -281,7 +281,7 @@ struct Attempt {
         auto prepare_run = caller_owned ? simpler_prepare_caller_run : simpler_prepare_run;
         return prepare_run(&runner, storage, 1, &args, &config, &descriptor);
     }
-    bool consume_release() { return consume_released_preparation(storage, get_runtime_size(), descriptor.run_epoch); }
+    bool consume_release() { return consume_released_preparation(storage, get_runtime_size(), &runner); }
     bool empty() const {
         uint64_t magic;
         std::memcpy(&magic, storage, sizeof(magic));

@@ -64,6 +64,8 @@ public:
     bool launched() const;
     // Physical END awaiting result observation, distinct from cached TERMINAL.
     bool execution_ended() const;
+    /// Snapshot of this submission's native storage, or zero when unavailable.
+    uint64_t runtime_buffer_addr() const;
 
     /**
      * This run's diagnostic admission deadline, or a default-constructed
