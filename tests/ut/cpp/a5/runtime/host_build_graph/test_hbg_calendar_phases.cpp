@@ -3147,6 +3147,33 @@ TEST(CalendarPhases, UnmeasuredSiblingVectorsShareAFullWaveBeforeTheirNarrowTail
     }
 }
 
+TEST(CalendarPhases, PrepareTheLaterCubeInputBesideAnEarlierFullCube) {
+    // t0 -> t1 -> t2 (C3) -> t3 and independent t4 -> t5 (C3) -> t6.
+    // Without the tie, t4 can take all six Vector lanes before t1.
+    const std::vector<std::vector<int32_t>> inputs{{}, {0}, {1}, {2}, {}, {4}, {5}};
+    auto tasks = cube_tasks(inputs);
+    for (auto i : {1, 3, 4, 6}) {
+        tasks[i].active_mask = 2;
+        tasks[i].core_type_index = 1;
+    }
+    for (auto &task : tasks)
+        task.barrier_resources_available = true;
+    tasks[4].block_num = 6;
+    tasks[1].block_num = tasks[2].block_num = tasks[5].block_num = 3;
+    for (bool anchored : {false, true}) {
+        SCOPED_TRACE(anchored);
+        tasks[4].phase_anchor = anchored;
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(tasks, 3, {}, &plan));
+        for (unsigned lane = 0; lane < 3; ++lane) {
+            unsigned row = plan.indices[lane] + (lane == 0 ? 1 : 0);
+            ASSERT_LT(row, plan.indices[lane + 1]);
+            EXPECT_EQ(percounter_order_task_id(plan.rows[row].entry), anchored ? 5U : 2U);
+        }
+        EXPECT_EQ(tasks[4].fanin_count, 0);
+    }
+}
+
 TEST(CalendarPhases, UnmeasuredVectorTiePrefersTheWaveThatUnlocksCubeWork) {
     for (bool needs_both : {false, true}) {
         std::vector<std::vector<int32_t>> fanins{{}, {}, {1}};

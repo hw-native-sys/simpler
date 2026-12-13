@@ -326,6 +326,46 @@ inline bool prefer_ready_branch(const TaskInput &producer, const TaskInput &sink
            calendar_barrier_kind(sink, clusters) == CalendarBarrierKind::Mix;
 }
 
+// Two full Cube waves cannot run together. On an unmeasured calendar
+// an independent Vector producer can otherwise send the later wave
+// ahead of unrelated MIX work. Stage its input alongside the earlier
+// Cube and leave its Vector consumers free to overlap the second one.
+inline void pipeline_cube_waves(
+    const std::vector<TaskInput> &tasks, uint32_t clusters, std::vector<std::vector<uint32_t>> &successors,
+    std::vector<uint32_t> &prerequisites
+) {
+    const auto movable = [](const TaskInput &task) {
+        return !task.inline_completed && !task.sync_start && !task.has_predicate && task.can_move_between_phases();
+    };
+    int32_t previous = -1;
+    for (uint32_t id = 0; id < tasks.size(); ++id) {
+        const auto &cube = tasks[id];
+        if (calendar_barrier_kind(cube, clusters) != CalendarBarrierKind::Cube) continue;
+        const int32_t anchor = previous;
+        previous = -1;
+        if (!movable(cube) || cube.fanin_count != 1 || successors[id].size() != 1) continue;
+        const auto input = cube.fanin_ids[0];
+        const auto &prep = tasks[input];
+        const auto &reader = tasks[successors[id].front()];
+        if (prep.active_mask != 2 || successors[input].size() != 1 || !movable(prep) || reader.active_mask != 2 ||
+            reader.fanin_count != 1 || !movable(reader))
+            continue;
+        previous = input;
+        // Only order independent work forward. This is a placement
+        // constraint, never an extra runtime dependency or a wait.
+        if (anchor < 0 || anchor >= input ||
+            (prep.fanin_count && std::any_of(
+                                     prep.fanin_ids, prep.fanin_ids + prep.fanin_count,
+                                     [anchor](int32_t p) {
+                                         return p >= anchor;
+                                     }
+                                 )))
+            continue;
+        successors[anchor].push_back(input);
+        ++prerequisites[input];
+    }
+}
+
 // When two full Vector waves follow the same MIX, keep the one feeding
 // a nearby MIX adjacent to it. A branch with multiple later users can
 // use the Vector capacity beside the next fork of pure Cube work. This
@@ -751,6 +791,7 @@ inline bool build_static_calendar(
     if (costs.empty()) {
         schedule_vector_branches(tasks, cluster_count, successors, prerequisites);
         place_vector_tails(tasks, cluster_count, successors, prerequisites);
+        pipeline_cube_waves(tasks, cluster_count, successors, prerequisites);
     }
 
     // Tasks in each class have the same earliest available placement time.
