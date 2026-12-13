@@ -647,11 +647,15 @@ void add_partial_barriers(
     const CalendarPhase &phase, RangeCalendarTemplate &table, const std::vector<std::vector<int32_t>> &ordinary,
     std::vector<CalendarBarrierKind> &schedule, const Ordered &ordered
 ) {
-    if (std::any_of(phase.tasks.begin(), phase.tasks.end(), [](const TaskInput &task) {
-            return task.may_defer || task.has_predicate ||
-                   (task.timing_slot >= 0 && task.timing_slot < NUM_TASK_TIMING_SLOTS);
-        }))
-        return;
+    // An anchor can sit several calls beyond the proposed cut on a lane.
+    // Without remote edges we can prove DAG-ordered waits, but cannot add
+    // a rendezvous between independent branches anywhere in this phase.
+    bool allow_independent_waits = true;
+    for (const auto &task : phase.tasks) {
+        if (task.may_defer || task.has_predicate || (task.timing_slot >= 0 && task.timing_slot < NUM_TASK_TIMING_SLOTS))
+            return;
+        if (task.phase_anchor) allow_independent_waits = false;
+    }
     const size_t tasks = phase.tasks.size();
     const uint32_t workers = table.worker_count;
     const uint32_t clusters = workers / PLATFORM_CORES_PER_BLOCKDIM;
@@ -703,6 +707,52 @@ void add_partial_barriers(
 
     std::vector<std::vector<CalendarBarrierKind>> insertions(schedule.size() + 1);
     std::vector<uint32_t> last_row(workers), last_slot(workers);
+    // A terminal Vector input can follow a Cube cut directly before
+    // the next full MIX entry. The other Cubes must already be past
+    // the same preceding MIX and require only the Vector generation
+    // that this consumer crosses before waiting on its Cube.
+    std::vector<uint32_t> before_mix(workers), terminal;
+    const auto align_cube_exits = [&](uint32_t t) {
+        if (!allow_independent_waits || sinks[t].size() != 1 || table.partial.empty() || blocks[t].empty())
+            return false;
+        const auto id = [&](uint32_t i) {
+            return percounter_order_task_id(table.rows[i].entry);
+        };
+        const auto [worker, start] = blocks[t].front();
+        if (start + 1 == table.indexes[worker + 1] || table.partial[start].entry < 0) return false;
+        const auto group = id(start + 1);
+        if (!table.has_entry(group) || table.entry_kinds[group] != CalendarBarrierKind::Mix ||
+            phase.tasks[group].active_mask != 7 || blocks[group].size() != workers)
+            return false;
+        std::fill(before_mix.begin(), before_mix.end(), 0U);
+        for (const auto &[w, i] : blocks[group]) {
+            if (i == table.indexes[w] || before_mix[w] || table.partial[i].prefix >= 0) return false;
+            before_mix[w] = i;
+        }
+        for (const auto &[w, i] : blocks[t])
+            if (before_mix[w] != i + 1) return false;
+
+        const uint32_t sink = sinks[t].front();
+        const auto ready = table.partial[blocks[sink].front().second].entry;
+        if (ready < 0 || phase.tasks[ready].active_mask != 2) return false;
+        for (const auto &[w, i] : blocks[sink]) {
+            const auto owner = (w - clusters) / PLATFORM_AIV_CORES_PER_BLOCKDIM;
+            if (before_mix[w] != i + 1 || id(before_mix[owner] - 1) != t || table.partial[i].entry != ready ||
+                table.partial[i].relay_token || bounds[i].exit)
+                return false;
+        }
+        for (uint32_t w = 0; w < clusters; ++w) {
+            const auto i = before_mix[w] - 1;
+            const auto &row = table.partial[i];
+            if (row.entry != table.partial[start].entry || bounds[i].exit) return false;
+            if (id(i) == t) continue;
+            // No peer arrivals, unrelated input waits or later releases.
+            if (table.rows[i].local_join != CALENDAR_NO_JOIN || row.relay_source != ready ||
+                phase.tasks[id(i)].active_mask != 7 || phase.tasks[id(i)].sync_start)
+                return false;
+        }
+        return true;
+    };
     for (uint32_t t = 0; t < tasks; ++t) {
         auto *next = positions.data() + (t % history) * workers;
         std::fill_n(next, workers, 0U);
@@ -786,7 +836,10 @@ void add_partial_barriers(
             end = clusters;
             kind = CalendarBarrierKind::Cube;
             relay_cube_exit = true;
-            if (!fits_domain(kind)) continue;
+            if (!fits_domain(kind)) {
+                terminal.push_back(t);
+                continue;
+            }
         }
         const uint32_t begin = kind == CalendarBarrierKind::Vector ? clusters : 0;
         if (table.partial.empty()) table.partial.resize(table.rows.size());
@@ -855,6 +908,32 @@ void add_partial_barriers(
         insertions[first].push_back(kind);
     }
     if (table.partial.empty()) return;
+    // Try these only after all ordinary cuts have fixed their positions.
+    // Each added generation is the last Cube event before an existing
+    // shared MIX, irrespective of task numbering on the other branches.
+    for (const auto t : terminal) {
+        if (!align_cube_exits(t)) continue;
+        const auto pos = bounds[before_mix.front()].before;
+        if (pos >= schedule.size() || schedule[pos] != CalendarBarrierKind::Mix ||
+            !std::all_of(before_mix.begin(), before_mix.end(), [&](auto i) {
+                return bounds[i].before == pos;
+            }))
+            continue;
+        for (uint32_t w = 0; w < clusters; ++w) {
+            const auto i = before_mix[w] - 1;
+            table.partial[i].exit = t;
+            bounds[i].exit = true;
+        }
+        const auto sink = sinks[t].front();
+        for (const auto &[w, i] : blocks[sink]) {
+            const auto owner = (w - clusters) / PLATFORM_AIV_CORES_PER_BLOCKDIM;
+            auto &row = table.partial[i];
+            row.relay_source = static_cast<int32_t>(t);
+            row.relay_token = CALENDAR_CUBE_EXIT_TOKEN | (before_mix[owner] - table.indexes[owner]);
+        }
+        table.barrier_inputs[sink].push_back(t);
+        insertions[pos].push_back(CalendarBarrierKind::Cube);
+    }
     std::vector<CalendarBarrierKind> merged;
     for (size_t i = 0; i <= schedule.size(); ++i) {
         merged.insert(merged.end(), insertions[i].begin(), insertions[i].end());

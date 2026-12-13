@@ -726,6 +726,50 @@ TEST(CalendarPhases, BothVectorLanesCanConsumeALocalCubeExit) {
     }
 }
 
+TEST(CalendarPhases, TerminalVectorCanFollowACubeCutBeforeAFullMix) {
+    // After t2, two Cubes run t7 and the others run t4. Both t4 and
+    // t8 require t3. Each t8 receiver precedes the next full MIX (t6)
+    // on its lane. A synchronized t4 must retain the ordinary proof.
+    // If t4 can wait for the peer's t8, t8 must still depend only on t7 and t3.
+    for (const auto &[anchors, synchronized] :
+         {std::pair{0U, false}, {0U, true}, {1U, false}, {2U, false}, {3U, false}}) {
+        SCOPED_TRACE(anchors);
+        const bool aligned = !anchors && !synchronized;
+        const std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {2}, {3}, {4}, {5}, {2}, {7, 3}};
+        auto tasks = cube_tasks(fanins);
+        const uint32_t masks[] = {7, 7, 2, 2, 7, 2, 7, 1, 2};
+        const int32_t counts[] = {4, 2, 7, 2, 2, 2, 4, 2, 2};
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            auto &task = tasks[i];
+            task.active_mask = masks[i];
+            task.core_type_index = masks[i] == 2 ? 1 : 0;
+            task.is_mix = masks[i] == 7;
+            task.subtask_count = task.is_mix ? 3 : 1;
+            task.block_num = counts[i];
+            task.sync_start = i < 2 || (i == 4 && synchronized);
+            task.barrier_resources_available = true;
+        }
+        tasks[4].phase_anchor = anchors & 1;
+        tasks[8].phase_anchor = anchors & 2;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(phases.front().tasks, 4, {}, &plan, {.stable_mix_blocks = true}));
+        range_calendar_detail::PreparedOrdinaryCalendar prepared;
+        ASSERT_TRUE(prepare_ordinary_calendar(phases.front(), plan, 4, prepared));
+        unsigned exits = 0, followers = 0;
+        for (const auto &cut : prepared.layout.partial) {
+            if (cut.exit == 7) ++exits;
+            if (cut.relay_source == 7) ++followers;
+        }
+        EXPECT_EQ(exits, aligned ? 4U : 0U);
+        EXPECT_EQ(followers, aligned ? 2U : 0U);
+        EXPECT_EQ(prepared.layout.polls_task_fanins[8], !aligned);
+        uint64_t cycles = 0;
+        EXPECT_TRUE(evaluate_calendar_protocol(phases.front(), 4, plan, {}, {}, &cycles, true, &prepared));
+    }
+}
+
 TEST(CalendarPhases, SynchronizedCubeConsumersNeedProofForEveryPreviousCall) {
     // t5 uses two Cubes. One previously ran t0. Release both from
     // the Vector cut at t2 only when t0 is an ancestor of t2.
