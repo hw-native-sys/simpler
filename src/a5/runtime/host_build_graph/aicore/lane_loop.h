@@ -379,13 +379,13 @@ inline __aicore__ void percounter_preload_calendar_entry(uint64_t function) {
 #if defined(__CCE_AICORE__)
 inline __aicore__ void percounter_prefetch_arguments(__gm__ DispatchPayload *payload, uint64_t prefetch_word) {
     const auto prefetch = calendar_decode_argument_prefetch(prefetch_word);
-#pragma clang loop unroll_count(4)
+#pragma clang loop unroll(disable)
     for (uint32_t offset = 0; offset < prefetch.argument_bytes; offset += CALENDAR_PREFETCH_LINE_BYTES)
         dc_preload(payload->args, offset);
 
     auto *tensors =
         reinterpret_cast<__gm__ uint64_t *>(reinterpret_cast<uint64_t>(payload->args) - prefetch.tensor_distance);
-#pragma clang loop unroll_count(4)
+#pragma clang loop unroll(disable)
     for (uint32_t offset = 0; offset < prefetch.tensor_bytes; offset += sizeof(simpler::hbg::Tensor))
         dc_preload(tensors, offset);
 }
