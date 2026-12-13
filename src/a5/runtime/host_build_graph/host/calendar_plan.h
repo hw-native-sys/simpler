@@ -474,7 +474,7 @@ inline bool build_static_calendar(
             ++prerequisites[id];
         }
     }
-    // Use bottom-level ranks only after measurement. The cold run has a stable task-ID tie break.
+    // Use bottom-level ranks only with measured costs.
     if (!costs.empty()) {
         for (size_t id = tasks.size(); id-- > 0;) {
             for (uint32_t child : successors[id])
@@ -522,6 +522,34 @@ inline bool build_static_calendar(
             const auto margin = latest_input - finish[id];
             // Keep the extra delay bounded and leave at least half of the estimated slack untouched.
             if (margin / 2 >= options.side_branch_window) slack[id] = options.side_branch_window;
+        }
+    }
+
+    if (costs.empty()) {
+        // A group of parallel Vector branches with narrow tails can fit
+        // together. Keep a full wave together before inserting unrelated
+        // work between these producers and their short consumers.
+        for (const auto &group : successors) {
+            if (group.size() < 2) continue;
+            const auto shrink = [&](uint32_t t) {
+                const auto &wide = tasks[t];
+                if (wide.active_mask != 2 || wide.sync_start || wide.has_predicate || wide.may_defer ||
+                    successors[t].size() != 1 || wide.block_num > static_cast<int32_t>(cluster_count))
+                    return false;
+                const auto &tail = tasks[successors[t].front()];
+                return tail.active_mask == 2 && !tail.sync_start && !tail.has_predicate && !tail.may_defer &&
+                       tail.block_num < wide.block_num;
+            };
+            uint64_t blocks = 0;
+            for (auto t : group)
+                if (shrink(t)) blocks += tasks[t].block_num;
+            if (blocks < PLATFORM_AIV_CORES_PER_BLOCKDIM * cluster_count) continue;
+            for (auto t : group) {
+                if (!shrink(t)) continue;
+                priority[t] = 2;
+                auto &tail_priority = priority[successors[t].front()];
+                if (!tail_priority) tail_priority = 1;
+            }
         }
     }
 

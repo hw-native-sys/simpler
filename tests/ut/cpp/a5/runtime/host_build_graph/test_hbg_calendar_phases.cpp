@@ -2673,6 +2673,25 @@ TEST(CalendarPhases, UnmeasuredVectorWaveUsesDistinctLanesWithoutAddingSyncStart
     }
 }
 
+TEST(CalendarPhases, UnmeasuredSiblingVectorsShareAFullWaveBeforeTheirNarrowTails) {
+    // t1 competes with the two ready V2 -> V1 branches for four Vectors.
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {0}, {0}, {2}, {3}};
+    auto tasks = cube_tasks(fanins);
+    for (unsigned t = 1; t < tasks.size(); ++t) {
+        tasks[t].active_mask = 2;
+        tasks[t].core_type_index = 1;
+    }
+    tasks[0].block_num = tasks[2].block_num = tasks[3].block_num = 2;
+    tasks[1].block_num = 4;
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, 2, {}, &plan));
+    for (unsigned worker = 2; worker < 6; ++worker) {
+        ASSERT_LT(plan.indices[worker], plan.indices[worker + 1]);
+        const auto first = percounter_order_task_id(plan.rows[plan.indices[worker]].entry);
+        EXPECT_TRUE(first == 2 || first == 3);
+    }
+}
+
 TEST(CalendarPhases, SchedulesIndependentCubeWorkBeforeASideBranchWithSlack) {
     const std::vector<std::vector<int32_t>> fanins{{}, {}, {}, {0, 2}};
     auto tasks = cube_tasks(fanins);
