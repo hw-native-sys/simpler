@@ -617,7 +617,7 @@ static inline __attribute__((noinline)) __aicore__ bool percounter_stage_launch_
     if (displacement >= bytes) return false;
     const auto *base = image + displacement;
     for (uint32_t i = 0; i < total; ++i) {
-        if (!percounter_window_row(rows[i].flags, rows[i].wait_count)) return false;
+        if (!percounter_window_row(rows[i])) return false;
         const uint64_t offset = calendar_dispatch_offset(rows[i].dispatch_and_barriers);
         if (offset + displacement + sizeof(CalendarDispatch) > bytes) return false;
         dc_preload(reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ uint8_t *>(base) + offset), 0);

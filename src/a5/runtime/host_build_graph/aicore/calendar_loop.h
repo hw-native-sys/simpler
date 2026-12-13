@@ -1013,10 +1013,16 @@ struct CalendarLaunchWindow {
     uint32_t count;
 };
 
-static inline __aicore__ bool percounter_window_row(uint16_t flags, uint16_t waits) {
+inline constexpr uint16_t CALENDAR_LOCAL_RELEASE = 1U << 6;
+static inline __aicore__ bool percounter_window_row(const __gm__ CalendarExecutionRow &row) {
+    const uint16_t flags = row.flags;
     constexpr uint16_t helpers = CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_PREDICATE | CALENDAR_EXEC_FANIN |
                                  CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER;
-    return (flags & (helpers | CALENDAR_EXEC_ZERO_MIX_DELTA)) == CALENDAR_EXEC_ZERO_MIX_DELTA && waits == 0;
+    if ((flags & helpers) || row.wait_count) return false;
+    if (flags & CALENDAR_EXEC_ZERO_MIX_DELTA) return true;
+    // A packed release-only leader has no incoming local ordinal.
+    const auto word = row.mix_delta;
+    return word > CALENDAR_JOIN_RELEASE && word < (1U << CALENDAR_JOIN_PAYLOAD_SHIFT);
 }
 
 // Return the number bound. Only the active path reports a malformed
@@ -1049,6 +1055,7 @@ static inline __aicore__ uint32_t percounter_bind_window(
         call.block = row.block_index;
         call.blocks = row.block_count;
         call.barriers = static_cast<uint16_t>(tag & ~CALENDAR_DISPATCH_OFFSET_MASK);
+        if (!(row.flags & CALENDAR_EXEC_ZERO_MIX_DELTA)) call.barriers |= CALENDAR_LOCAL_RELEASE;
         if constexpr (Trace) {
             entries[i] = percounter_order_entry(binding->profile_task_id, call.block, call.blocks);
             auto &out = reinterpret_cast<__gm__ PercounterWindowTiming *>(
@@ -1064,7 +1071,7 @@ static inline __aicore__ uint32_t percounter_bind_window(
 template <bool Trace = false>
 static inline __aicore__ bool percounter_issue_window(
     const LaneConfig &cfg, const CalendarLocalCall *calls, uint32_t count, bool last, CalendarBarrierKind signaled,
-    const uint64_t *entries = nullptr, uint32_t row_index = 0
+    const uint64_t *entries = nullptr, uint32_t row_index = 0, uint32_t first_sequence = 1
 ) {
 #if defined(__DAV_CUBE__)
     constexpr bool cube = true;
@@ -1119,6 +1126,8 @@ static inline __aicore__ bool percounter_issue_window(
                 }
             }
             percounter_memory_barrier();
+            if ((local.barriers & CALENDAR_LOCAL_RELEASE) != 0)
+                percounter_ssbuf_store_field(&cfg.ssbuf->mix.release[cfg.cluster_lane], first_sequence + i);
             return true;
         };
         const auto publish = [&]() __aicore__ {
@@ -1160,7 +1169,7 @@ template <bool Trace>
 static inline __aicore__ bool percounter_execute_call_window(
     const LaneConfig &cfg, const __gm__ uint8_t *base, const __gm__ CalendarExecutionRow *rows, uint32_t count,
     bool last, CalendarBarrierKind signaled, uint64_t prefetched_entry, bool arguments_prefetched,
-    CalendarSyncState &boundaries, uint32_t row_index
+    CalendarSyncState &boundaries, uint32_t row_index, uint32_t first_sequence
 ) {
     CalendarLocalCall calls[CALENDAR_WINDOW_SIZE];
     // The binding phase records the identity while its dispatch line is
@@ -1180,7 +1189,7 @@ static inline __aicore__ bool percounter_execute_call_window(
         );
         return false;
     }
-    return percounter_issue_window<Trace>(cfg, calls, count, last, signaled, entries, row_index);
+    return percounter_issue_window<Trace>(cfg, calls, count, last, signaled, entries, row_index, first_sequence);
 }
 #endif
 
@@ -1280,7 +1289,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 uint32_t count = 0;
                 while (count < CALENDAR_WINDOW_SIZE && count < row_count - i) {
                     const auto &candidate = row[count];
-                    if (!percounter_window_row(candidate.flags, candidate.wait_count)) {
+                    if (!percounter_window_row(candidate)) {
                         issue_sync = boundaries.can_preissue(candidate);
                         break;
                     }
@@ -1299,7 +1308,8 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 if (count != 0) {
                     if (!percounter_execute_call_window<compact_l2>(
                             cfg, dispatch_base, row, count, !PlainCalls || i + count == lane.business_end,
-                            signaled_entry, successor_prefetched_entry, successor_arguments_prefetched, boundaries, i
+                            signaled_entry, successor_prefetched_entry, successor_arguments_prefetched, boundaries, i,
+                            sequence_base + i - phase_begin + 1
                         ))
                         return false;
                     // The window has acquired the prior release and fenced its last output.
@@ -1352,7 +1362,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 // A first call with no separate input checks can bind in the
                 // local window while the issued SyncAll is outstanding.
                 if (has_successor && (row[1].flags & CALENDAR_EXEC_BARRIER_RECEIVE) == 0 &&
-                    percounter_window_row(row[1].flags, row[1].wait_count)) {
+                    percounter_window_row(row[1])) {
                     ++boundaries.received;
                     continue;
                 }
