@@ -1600,7 +1600,8 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
 #endif
             const uint64_t function = next_dispatch->kernel_entry;
             if (function != 0) {
-                percounter_preload_calendar_entry(function);
+                if (reinterpret_cast<PercounterKernelFunc>(function) != call.kernel)
+                    percounter_preload_calendar_entry(function);
                 successor_prefetched_entry = function;
 #if defined(__DAV_VEC__)
                 if constexpr (PlainCalls) {
@@ -1631,7 +1632,8 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                     const auto *next_dispatch = reinterpret_cast<const __gm__ CalendarDispatch *>(line);
                     if ((flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR) != 0) {
                         if (const uint64_t function = next_dispatch->kernel_entry; function != 0) {
-                            percounter_preload_calendar_entry(function);
+                            if (reinterpret_cast<PercounterKernelFunc>(function) != call.kernel)
+                                percounter_preload_calendar_entry(function);
                             successor_prefetched_entry = function;
                         }
                     }
