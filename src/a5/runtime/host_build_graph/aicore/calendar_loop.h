@@ -1060,6 +1060,9 @@ static inline __aicore__ uint32_t percounter_scan_window(
             dc_preload(out, 64);
         }
         ++count;
+        // DONE without an exit barrier gives the next wave a natural
+        // start. Keep the binding pass out of the middle of that wave.
+        if (!(candidate.flags & (CALENDAR_EXEC_COMPLETION_BARRIER | CALENDAR_EXEC_BARRIER_ONLY_COMPLETION))) break;
     }
     return count;
 }

@@ -678,15 +678,11 @@ void add_partial_barriers(
         for (uint32_t i = table.indexes[w]; i < table.indexes[w + 1]; ++i)
             blocks[percounter_order_task_id(table.rows[i].entry)].emplace_back(w, i);
 
-    // A partial Vector barrier reaches every Vector. A MIX consumer can
-    // relay that proof from a participating Vector after its HWTS wait.
-    // An arrival alone is insufficient: it precedes the hardware wait.
-    // Keep both local arrival checks and change only the releasing lane.
-    const auto relay_to_cube = [&](uint32_t producer, uint32_t sink) {
+    // The Vector generation covers all local work only when every
+    // participant came from this producer or one of its ancestors.
+    const auto covers_local_join = [&](uint32_t producer, uint32_t sink) {
         const auto &task = phase.tasks[sink];
-        if (!task.is_mix || (task.active_mask & 1U) == 0 || task.sync_start || phase.fanins[sink].size() != 1 ||
-            phase.fanins[sink].front() != static_cast<int32_t>(producer) || blocks[sink].empty())
-            return false;
+        if (!task.is_mix || (task.active_mask & 1U) == 0) return false;
         for (const auto &[w, i] : blocks[sink]) {
             const auto group = table.rows[i].local_join;
             if (group == CALENDAR_NO_JOIN || group >= table.joins.size()) return false;
@@ -697,11 +693,6 @@ void add_partial_barriers(
             if (i == table.indexes[w]) continue;
             const auto prior = percounter_order_task_id(table.rows[i - 1].entry);
             if (prior != producer && !ordered(producer, prior)) return false;
-        }
-        for (const auto &[w, i] : blocks[sink]) {
-            if (w >= clusters) continue;  // One update per group, from its Cube row.
-            auto &join = table.joins[table.rows[i].local_join];
-            join.leader_lane = join.arrive[1] != 0 ? 1 : 2;
         }
         return true;
     };
@@ -788,19 +779,21 @@ void add_partial_barriers(
             last_row[w] = i;
             last_slot[w] = first;
         }
-        // All Vector workers acquire the same hardware cut. A pure Cube
+        // All Vector workers acquire the same hardware cut. A Cube
         // consumer can take this proof from AIV0 in its own cluster. The
         // sender must publish before it starts the following call.
         const auto follow_vector = [&](uint32_t sink) {
             const auto &task = phase.tasks[sink];
-            if (kind != CalendarBarrierKind::Vector || task.active_mask != 1 || task.sync_start ||
-                phase.fanins[sink].size() != 1 || phase.fanins[sink][0] != static_cast<int32_t>(t) ||
-                blocks[sink].empty())
+            if (kind != CalendarBarrierKind::Vector || task.sync_start || phase.fanins[sink].size() != 1 ||
+                phase.fanins[sink][0] != static_cast<int32_t>(t) || blocks[sink].empty() ||
+                (task.active_mask != 1 && !covers_local_join(t, sink)))
                 return false;
             // A phase's one-based row ordinals fit below the two tag
             // bits because the whole row array uses a 32-bit byte offset.
             static_assert(UINT32_MAX / sizeof(CalendarExecutionRow) < (1U << CALENDAR_VECTOR_SLOT_SHIFT));
             for (const auto &[worker, row] : blocks[sink]) {
+                if (task.is_mix) table.rows[row].local_join = CALENDAR_NO_JOIN;
+                if (worker >= clusters) continue;
                 const auto owner = clusters + PLATFORM_AIV_CORES_PER_BLOCKDIM * worker;
                 const auto cut = next[owner];
                 const auto &entry = table.partial[cut];
@@ -817,8 +810,7 @@ void add_partial_barriers(
         };
         if (table.barrier_inputs.empty()) table.barrier_inputs.resize(tasks);
         for (auto sink : sinks[t])
-            if (kind != CalendarBarrierKind::Vector || phase.tasks[sink].active_mask == 2 || relay_to_cube(t, sink) ||
-                follow_vector(sink))
+            if (kind != CalendarBarrierKind::Vector || phase.tasks[sink].active_mask == 2 || follow_vector(sink))
                 table.barrier_inputs[sink].push_back(t);
         insertions[first].push_back(kind);
     }

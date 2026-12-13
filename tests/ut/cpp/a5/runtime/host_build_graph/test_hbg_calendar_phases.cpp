@@ -632,7 +632,7 @@ TEST(CalendarPhases, PartialVectorExitNeedsAProvenBoundaryOnEveryWorker) {
     }
 }
 
-TEST(CalendarPhases, PartialVectorReleaseReachesCubeOnlyThroughAnOrderedLocalJoin) {
+TEST(CalendarPhases, PartialVectorReleaseBypassesOnlyOrderedLocalJoins) {
     for (bool independent : {false, true}) {
         SCOPED_TRACE(independent);
         // On C0, t0 must precede the Vector producer t2. Otherwise the
@@ -676,7 +676,10 @@ TEST(CalendarPhases, PartialVectorReleaseReachesCubeOnlyThroughAnOrderedLocalJoi
         const auto &layout = prepared.layout;
         ASSERT_FALSE(layout.partial.empty());
         ASSERT_EQ(layout.partial[2].exit, 2);
-        EXPECT_EQ(layout.joins[0].leader_lane, independent ? 0U : 1U);
+        EXPECT_EQ(layout.rows[1].local_join, independent ? 0U : CALENDAR_NO_JOIN);
+        EXPECT_EQ(layout.rows[3].local_join, layout.rows[1].local_join);
+        EXPECT_EQ(layout.rows[5].local_join, layout.rows[1].local_join);
+        EXPECT_EQ((prepared.row(1).flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0, !independent);
         EXPECT_EQ(layout.barrier_waits.task_fanins[3].empty(), !independent);
         uint64_t cycles = 0;
         EXPECT_TRUE(evaluate_calendar_protocol(phases.front(), 2, plan, {}, {}, &cycles, true, &prepared));
