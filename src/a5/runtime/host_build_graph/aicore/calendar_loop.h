@@ -1107,7 +1107,8 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
     const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, const __gm__ CalendarLane &lane,
     CalendarSyncState &boundaries
 ) {
-    static_assert(!PlainCalls || (!CheckDefer && !RecordDiagnostics));
+    static_assert(!PlainCalls || (!CheckDefer && (!RecordDiagnostics || TaskProfileCompilation<>::enabled)));
+    constexpr bool compact_l2 = PlainCalls && RecordDiagnostics;
     constexpr bool plain_l0 = PlainCalls && !task_profile_compiled;
     const uint32_t row_count = lane.row_count;
     const uint64_t displacement = uint64_t{cfg.dispatch_replica} * lane.dispatch_replica_stride;
@@ -1118,7 +1119,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
     const auto *dispatch_base = image + displacement;
     const auto *rows = percounter_calendar_table<CalendarExecutionRow>(image, bytes, lane.rows_offset, row_count);
     const __gm__ CalendarRowDiagnostics *diagnostics = nullptr;
-    if constexpr (RecordDiagnostics) {
+    if constexpr (RecordDiagnostics && !compact_l2) {
         if (lane.diagnostics_offset != 0)
             diagnostics =
                 percounter_calendar_table<CalendarRowDiagnostics>(image, bytes, lane.diagnostics_offset, row_count);
@@ -1131,8 +1132,8 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
     uint32_t sequence_base = 0;
     uint32_t phase_begin = 0;
     const bool profile_tasks = RecordDiagnostics && (cfg.profile != nullptr || cfg.profile_buffer != nullptr);
-    const bool args_dump = RecordDiagnostics && cfg.args_dump_enabled;
-    const bool task_timing = RecordDiagnostics && cfg.task_timing_slots != nullptr;
+    const bool args_dump = RecordDiagnostics && !compact_l2 && cfg.args_dump_enabled;
+    const bool task_timing = RecordDiagnostics && !compact_l2 && cfg.task_timing_slots != nullptr;
     CalendarKernelCall call{};
     CalendarExecutionRow next_metadata{};
     const __gm__ CalendarDispatch *next_binding = nullptr;
@@ -1811,6 +1812,13 @@ inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t 
                 }
                 return percounter_calendar_execute_lane<check_defer, false>(cfg, image, bytes, lane, boundaries);
             }
+        }
+        if constexpr (TaskProfileCompilation<>::enabled && !check_defer) {
+            // Keep synchronous L2 lanes on the same argument-prefetch and
+            // inline-wait path as L0 while collecting all row milestones.
+            if (lane.diagnostics_offset == 0 && cfg.pmu_reg_base == 0 && cfg.task_timing_slots == nullptr &&
+                !cfg.args_dump_enabled && cfg.profile_level == 2 && (lane.flags & CALENDAR_LANE_PLAIN_CALLS) != 0)
+                return percounter_calendar_execute_lane<false, true, true>(cfg, image, bytes, lane, boundaries);
         }
         return percounter_calendar_execute_lane<check_defer, true>(cfg, image, bytes, lane, boundaries);
     };
