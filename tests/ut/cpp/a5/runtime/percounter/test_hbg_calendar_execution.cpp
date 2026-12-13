@@ -27,9 +27,11 @@ uint64_t get_aicore_report_epoch();
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <sstream>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -818,6 +820,131 @@ TEST_F(CalendarDeferTest, ClaimedBlockRetiresAtItsOriginalCalendarRow) {
     EXPECT_EQ(done, 3U);
     EXPECT_EQ(arguments.args[0], 3);
     EXPECT_EQ(gate.calls.load(), 1U);
+}
+
+TEST_F(CalendarDeferTest, ChecksCalendarBetweenBoundedPoolBatches) {
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow home, tickets[7];
+        CalendarDispatch home_call, ticket_call;
+        CalendarExecutionExtra extra;
+        CalendarLane pool;
+        CalendarBlockClaim claims[7];
+        CalendarWait blocked;
+        uint32_t offsets[7], home_claim;
+        CalendarLocalJoin join;
+    } program{};
+    DispatchPayload home_args{}, ticket_args{};
+    const auto increment = +[](int64_t *args) {
+        ++args[0];
+    };
+    program.ticket_call.kernel_entry = reinterpret_cast<uint64_t>(increment);
+    program.home_call.kernel_entry = reinterpret_cast<uint64_t>(+[](int64_t *args) {
+        auto &lane = *reinterpret_cast<LaneConfig *>(args[1]);
+        args[0] += 1;
+        args[2] = lane.lane_context->local.block_idx;
+        args[3] = lane.lane_context->local.block_num;
+    });
+    home_args.args[1] = reinterpret_cast<int64_t>(&producer);
+    program.home_call.args_address = reinterpret_cast<uint64_t>(&home_args);
+    program.ticket_call.args_address = reinterpret_cast<uint64_t>(&ticket_args);
+    program.home_call.extra_offset = program.ticket_call.extra_offset = offsetof(Program, extra);
+    program.ticket_call.done_add_cmd = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+    program.home_call.inline_wait = {reinterpret_cast<uint64_t>(&done) | CALENDAR_WAIT_NOTIFY, 1};
+    program.blocked = {reinterpret_cast<uint64_t>(&second_input) | CALENDAR_WAIT_NOTIFY, 1};
+    program.home = {offsetof(Program, home_call), 0, 0, 1, 1, CALENDAR_EXEC_INLINE_WAIT};
+    program.claims[0].wait_count = 1;
+    program.claims[0].waits_offset = offsetof(Program, blocked);
+    for (uint32_t i = 0; i < 7; ++i) {
+        program.tickets[i] = {offsetof(Program, ticket_call), 0, static_cast<uint16_t>(i), 7, 0, 0};
+        program.offsets[i] = offsetof(Program, claims) + i * sizeof(CalendarBlockClaim);
+    }
+    program.pool.rows_offset = offsetof(Program, tickets);
+    program.pool.row_count = 3;
+    program.pool.claim_offsets_offset = offsetof(Program, offsets);
+    CalendarLane lane{};
+    lane.rows_offset = offsetof(Program, home);
+    lane.row_count = lane.business_end = 1;
+    lane.claim_offsets_offset = offsetof(Program, home_claim);
+    lane.helper_range_offset = offsetof(Program, pool);
+    CalendarSyncState boundaries{};
+    PercounterSsbufRegion region{};
+    producer.bind_ssbuf(&region);
+    const auto run = [&](auto budget) {
+        return percounter_calendar_execute_lane<false, false, true, true, decltype(budget)::value>(
+            producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), lane, boundaries
+        );
+    };
+    constexpr std::integral_constant<int, 1> one{};
+    constexpr std::integral_constant<int, 4> four{};
+    const auto run_bounded = [&](auto budget) {
+        auto result = std::async(std::launch::async, run, budget);
+        if (result.wait_for(std::chrono::seconds(2)) != std::future_status::ready)
+            percounter_gm_store(lifecycle, AICORE_LIFECYCLE_EXIT_BIT);
+        return result.get();
+    };
+    // Ticket zero is blocked. Ticket one releases the Calendar row. Ticket two is also ready.
+    ASSERT_TRUE(run_bounded(one));
+    EXPECT_EQ(home_args.args[0], 1);
+    EXPECT_EQ(home_args.args[2], 0);
+    EXPECT_EQ(home_args.args[3], 1);
+    EXPECT_EQ(ticket_args.args[0], 1);
+    EXPECT_EQ(program.claims[0].state, 0U);
+    EXPECT_GE(program.claims[1].state, 2U);
+    EXPECT_EQ(program.claims[2].state, 0U);
+
+    // This time the lane has reported to a MIX leader. No further ticket can be taken.
+    program.home.mix_delta = offsetof(Program, join);
+    program.join.leader_lane = 1;
+    program.join.arrive[0] = program.join.arrive[1] = 1;
+    program.claims[1].state = 0;
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    EXPECT_FALSE(run(one));
+    EXPECT_EQ(region.mix.arrive[0], 1U);
+    EXPECT_EQ(program.claims[1].state, 0U);
+    EXPECT_EQ(ticket_args.args[0], 1);
+
+    // Four initial misses count as four probes. The next batch takes 4, 5, 6, then wraps to 0.
+    lifecycle = done = 0;
+    program.home.mix_delta = 0;
+    program.pool.row_count = 7;
+    program.claims[0].waits_offset = offsetof(Program, home_call) + offsetof(CalendarDispatch, inline_wait);
+    for (uint32_t i = 1; i < 4; ++i) {
+        program.claims[i].waits_offset = offsetof(Program, blocked);
+        program.claims[i].wait_count = 1;
+    }
+    ASSERT_TRUE(run_bounded(four));
+    EXPECT_EQ(done, 4U);
+    EXPECT_EQ(home_args.args[0], 2);
+    EXPECT_GE(program.claims[0].state, 2U);
+    for (uint32_t i = 1; i < 4; ++i)
+        EXPECT_EQ(program.claims[i].state, 0U);
+
+    // A smaller pool stops after one lap: ticket 0 becomes ready during this batch and must not be retried.
+    program.pool.row_count = 3;
+    done = 0;
+    for (uint32_t i = 0; i < 3; ++i)
+        program.claims[i].state = 0;
+    program.claims[1].wait_count = program.claims[2].wait_count = 0;
+    ASSERT_TRUE(run_bounded(four));
+    EXPECT_EQ(done, 2U);
+    EXPECT_EQ(program.claims[0].state, 0U);
+    EXPECT_EQ(home_args.args[0], 3);
+
+    // A ready Calendar row follows four ready vector tickets, even when a fifth ticket is ready.
+    producer.cluster_lane = 1;
+    producer.cluster_count = 7;  // First vector worker starts at pool index zero.
+    producer.bind_ssbuf(&region);
+    program.home.flags |= 1;
+    program.pool.row_count = 7;
+    for (uint32_t i = 0; i < 7; ++i) {
+        program.tickets[i].flags = 1;
+        program.claims[i] = {};
+    }
+    ASSERT_TRUE(run_bounded(four));
+    EXPECT_EQ(done, 6U);
+    EXPECT_EQ(program.claims[4].state, 0U);
+    EXPECT_EQ(home_args.args[0], 4);
 }
 
 TEST_F(CalendarDeferTest, PacedWaitSeparatesExitCancellationFromInvalidMetadata) {

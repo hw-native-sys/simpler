@@ -978,11 +978,18 @@ inline __aicore__ bool percounter_calendar_help_range(
     return true;
 }
 
-template <bool CheckDefer, bool RecordDiagnostics, bool PlainCalls = false, bool ClaimedRows = false>
+#ifndef PERCOUNTER_DYNAMIC_PROBES_PER_CALENDAR_CHECK
+#define PERCOUNTER_DYNAMIC_PROBES_PER_CALENDAR_CHECK 1
+#endif
+
+template <
+    bool CheckDefer, bool RecordDiagnostics, bool PlainCalls = false, bool ClaimedRows = false,
+    int ProbesPerCheck = PERCOUNTER_DYNAMIC_PROBES_PER_CALENDAR_CHECK>
 inline __aicore__ bool percounter_calendar_execute_lane(
     const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, const __gm__ CalendarLane &lane,
     CalendarSyncState &boundaries
 ) {
+    static_assert(ProbesPerCheck > 0, "a probe batch must examine at least one ticket");
     static_assert(!PlainCalls || (!CheckDefer && !RecordDiagnostics));
     constexpr bool plain_l0 = PlainCalls && !task_profile_compiled;
     const uint32_t row_count = lane.row_count;
@@ -1084,12 +1091,20 @@ inline __aicore__ bool percounter_calendar_execute_lane(
         percounter_l2_interval(cfg, PercounterTaskEventKind::HandoffLoadBinding, entry, bind_begin);
         return call_prepared;
     };
+    const auto probe_batch = [&]() __aicore__ {
+        const uint32_t first = cursor;
+        for (int attempt = 0; attempt < ProbesPerCheck; ++attempt) {
+            if (!percounter_calendar_help_range(cfg, image, bytes, *pool, cursor, 1)) return false;
+            if (++cursor == pool->row_count) cursor = 0;
+            if (cursor == first) break;
+        }
+        return true;
+    };
     for (uint32_t i = 0; i < row_count; ++i) {
+        const bool may_help = ClaimedRows && pool && !call_prepared && !boundaries.issued && !pending_mix_release &&
+                              signaled_entry == CalendarBarrierKind::None;
         if constexpr (ClaimedRows) {
-            if (pool && !call_prepared && !pending_mix_release && signaled_entry == CalendarBarrierKind::None) {
-                if (!percounter_calendar_help_range(cfg, image, bytes, *pool, cursor, 1)) return false;
-                if (++cursor == pool->row_count) cursor = 0;
-            }
+            if (may_help && !probe_batch()) return false;
         }
         const auto *row = rows + i;
         const uint16_t flags = call_prepared ? next_metadata.flags : row->flags;
@@ -1226,6 +1241,45 @@ inline __aicore__ bool percounter_calendar_execute_lane(
             return bound;
         };
         const uint32_t wait_count = call_prepared ? next_metadata.wait_count : row->wait_count;
+        if constexpr (ClaimedRows) {
+            // Helping binds the helper block in lane-local memory. Finish probing before binding this row.
+            constexpr uint16_t fixed = CALENDAR_EXEC_SYNC_START | CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_PREDICATE |
+                                       CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER |
+                                       CALENDAR_EXEC_BARRIER_RECEIVE;
+            const bool fanin = (flags & CALENDAR_EXEC_FANIN) != 0;
+            const bool valid_pacing = !(flags & CALENDAR_EXEC_PACED_WAIT) || wait_count <= 2;
+            if (valid_pacing && may_help && !join && !(flags & fixed) && (fanin ? wait_count == 0 : wait_count != 0)) {
+                const auto *waits = (flags & CALENDAR_EXEC_INLINE_WAIT) != 0 ?
+                                        &dispatch->inline_wait :
+                                        reinterpret_cast<const __gm__ CalendarWait *>(image + dispatch->waits_offset);
+                const uint32_t count = fanin ? 1 : wait_count;
+                for (uint32_t w = 0; w < count; ++w) {
+                    const uint64_t cmd = waits[w].read_cmd;
+                    const uint64_t tag = cmd & CALENDAR_WAIT_TAG_MASK;
+                    // A fused summary with no assigned producers is a read-only threshold.
+                    if (tag != CALENDAR_WAIT_NOTIFY && !(fanin && tag == CALENDAR_WAIT_FUSED_FANIN)) break;
+                    const uint64_t goal = waits[w].target;
+                    const uint32_t target = static_cast<uint32_t>(goal);
+                    if (fanin && tag == CALENDAR_WAIT_NOTIFY && mix_delta > goal) break;
+                    if (tag == CALENDAR_WAIT_FUSED_FANIN &&
+                        (target == 0 || (goal >> 32) < 2 || (goal >> 32) > CALENDAR_FUSED_FANIN_MAX_PRODUCERS))
+                        break;
+                    auto *word = reinterpret_cast<__gm__ volatile uint32_t *>(cmd & ~CALENDAR_WAIT_TAG_MASK);
+                    if (!word || target > CALENDAR_COUNT_MASK) break;
+                    bool failed = false;
+                    if (!percounter_calendar_wait(
+                            cfg,
+                            [&]() __aicore__ {
+                                if ((percounter_soc_sram_read(*word) & CALENDAR_COUNT_MASK) >= target) return true;
+                                failed = !probe_batch();
+                                return failed;
+                            }
+                        ) ||
+                        failed)
+                        return false;
+                }
+            }
+        }
         // Predicated rows bind only once their data-dependent predicate selects the kernel.
         if (!call_prepared && !control_row && !has_predicate && !bind_call()) return false;
         call_prepared = false;
