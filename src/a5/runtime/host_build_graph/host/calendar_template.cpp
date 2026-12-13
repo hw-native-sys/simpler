@@ -275,6 +275,9 @@ bool emit_template(
             }
             if ((flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0 && !encode_barrier(true, dispatch)) return false;
             if ((flags & CALENDAR_EXEC_COMPLETION_BARRIER) != 0 && !encode_barrier(false, dispatch)) return false;
+            if (!cube && !result.partial.empty() && result.partial[i].entry >= 0 && result.partial[i].prefix < 0 &&
+                calendar_decode_barrier(dispatch & CALENDAR_BARRIER_TAG_MASK, false, true) == CalendarBarrierKind::Mix)
+                dispatch |= CALENDAR_VECTOR_LOOKAHEAD;
             if (cube && i != begin && mix_delta == 0 && wait_count == 0 &&
                 (flags & CALENDAR_EXEC_SEPARATE_INPUT) == 0) {
                 const uint32_t previous_offset = offset - sizeof(CalendarExecutionRow);

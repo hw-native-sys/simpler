@@ -573,6 +573,38 @@ TEST(CalendarPhases, IdleClusterCrossesTwoPartialMixBarriersBeforeItsNextCall) {
     EXPECT_GT(cycles, 0U);
 }
 
+TEST(CalendarPhases, OnlyPassiveVectorArrivalsCanStageAcrossAMixWait) {
+    constexpr uint32_t clusters = 3;
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {2}, {3}};
+    auto tasks = cube_tasks(fanins);
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        tasks[i].active_mask = 7;
+        tasks[i].is_mix = true;
+        tasks[i].subtask_count = 3;
+        tasks[i].block_num = i == 0 ? clusters : clusters - 1;
+        tasks[i].barrier_resources_available = true;
+    }
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(phases.front().tasks, clusters, {}, &plan, {.stable_mix_blocks = true}));
+    range_calendar_detail::PreparedOrdinaryCalendar prepared;
+    ASSERT_TRUE(prepare_ordinary_calendar(phases.front(), plan, clusters, prepared));
+    ASSERT_EQ(prepared.layout.partial.size(), plan.rows.size());
+    size_t staged = 0;
+    for (size_t w = clusters; w < clusters * 3; ++w) {
+        for (size_t i = plan.indices[w]; i < plan.indices[w + 1]; ++i) {
+            const auto &cut = prepared.layout.partial[i];
+            if (cut.prefix >= 0) continue;
+            const auto tag = prepared.row(i).dispatch_and_barriers;
+            const bool lookahead = (tag & CALENDAR_VECTOR_LOOKAHEAD) != 0;
+            EXPECT_EQ(lookahead, cut.entry >= 0);
+            staged += lookahead;
+        }
+    }
+    EXPECT_GT(staged, 0U);
+}
+
 TEST(CalendarPhases, PartialVectorExitNeedsAProvenBoundaryOnEveryWorker) {
     // V0,V1 run the producer. V2,V3 can arrive after its predecessor
     // only when both following tasks depend on that producer. C0 can

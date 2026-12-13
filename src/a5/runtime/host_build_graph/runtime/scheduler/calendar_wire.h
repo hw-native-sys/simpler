@@ -302,6 +302,8 @@ inline constexpr uint32_t CALENDAR_MIX_PREFIX = 1U << 4;
 inline constexpr uint32_t CALENDAR_CUBE_PROGRESS = 1U << 5;
 // On Vector lanes bit 5 qualifies the prefix as a Vector generation.
 inline constexpr uint32_t CALENDAR_VECTOR_PREFIX = 1U << 5;
+// On a Vector with no prefix this bit marks a passive MIX arrival.
+inline constexpr uint32_t CALENDAR_VECTOR_LOOKAHEAD = 1U << 5;
 inline constexpr uint32_t CALENDAR_RELAY_SLOT_SHIFT = 30;
 inline constexpr uint32_t CALENDAR_RELAY_PREFIX_SLOT = 0;
 inline constexpr uint32_t CALENDAR_RELAY_ENTRY_SLOT = 1;

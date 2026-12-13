@@ -1080,7 +1080,7 @@ template <bool Trace = false>
 static inline __aicore__ uint32_t percounter_bind_window(
     const __gm__ uint8_t *base, const __gm__ CalendarExecutionRow *rows, uint32_t count, uint64_t prefetched_entry,
     bool arguments_prefetched, CalendarLocalCall *calls, uint64_t *first_prefetch = nullptr,
-    const LaneConfig *profile = nullptr, uint64_t *entries = nullptr
+    const LaneConfig *profile = nullptr, uint64_t *entries = nullptr, uint32_t skip = 0
 ) {
     uint64_t previous_entry = prefetched_entry;
     for (uint32_t i = 0; i < count; ++i) {
@@ -1114,7 +1114,7 @@ static inline __aicore__ uint32_t percounter_bind_window(
             entries[i] = percounter_order_entry(binding->profile_task_id, call.block, call.blocks);
             auto &out = reinterpret_cast<__gm__ PercounterWindowTiming *>(
                 profile->task_records
-            )[*profile->profile_task_count + i];
+            )[*profile->profile_task_count + i + skip];
             out.bind_begin = begin;
             out.bind_end = get_sys_cnt_aicore();
         }
@@ -1122,10 +1122,11 @@ static inline __aicore__ uint32_t percounter_bind_window(
     return count;
 }
 
-template <bool Trace = false>
+template <bool Trace = false, typename Stage = std::nullptr_t>
 static inline __aicore__ bool percounter_issue_window(
     const LaneConfig &cfg, const CalendarLocalCall *calls, uint32_t count, bool last, CalendarBarrierKind signaled,
-    const uint64_t *entries = nullptr, uint32_t row_index = 0, uint32_t first_sequence = 1, uint32_t sequence_base = 0
+    const uint64_t *entries = nullptr, uint32_t row_index = 0, uint32_t first_sequence = 1, uint32_t sequence_base = 0,
+    Stage stage = nullptr
 ) {
 #if defined(__DAV_CUBE__)
     constexpr bool cube = true;
@@ -1158,6 +1159,10 @@ static inline __aicore__ bool percounter_issue_window(
         );
         if (entry != CalendarBarrierKind::None && (i != 0 || signaled == CalendarBarrierKind::None))
             percounter_signal_calendar_barrier(prefix ? prefix_kind : entry);
+        if constexpr (!cube && !std::is_same_v<Stage, std::nullptr_t>) {
+            // Leave space in the trace for the current run and the intervening input row.
+            if (!prefix && (local.barriers & CALENDAR_VECTOR_LOOKAHEAD)) stage(count - i + 1);
+        }
         percounter_ssbuf_store_field(&cfg.lane_context->local.block_idx, static_cast<int32_t>(local.block));
         percounter_ssbuf_store_field(&cfg.lane_context->local.block_num, static_cast<int32_t>(local.blocks));
         CalendarKernelCall call{};
@@ -1253,18 +1258,25 @@ static inline __aicore__ bool percounter_issue_window(
 }
 
 template <bool Trace>
+struct CalendarBatch {
+    CalendarLocalCall calls[CALENDAR_WINDOW_SIZE];
+    uint64_t entries[Trace ? CALENDAR_WINDOW_SIZE : 1];
+};
+
+template <bool Trace, bool CanStage>
 static inline __aicore__ bool percounter_execute_call_window(
     const LaneConfig &cfg, const __gm__ uint8_t *base, const __gm__ CalendarExecutionRow *rows, uint32_t count,
     bool last, CalendarBarrierKind signaled, uint64_t prefetched_entry, bool arguments_prefetched,
-    CalendarSyncState &boundaries, uint32_t row_index, uint32_t first_sequence, uint32_t sequence_base
+    CalendarSyncState &boundaries, uint32_t row_index, uint32_t first_sequence, uint32_t sequence_base,
+    uint32_t remaining, CalendarBatch<Trace> &batch, CalendarBatch<Trace> &later, uint32_t &staged
 ) {
-    CalendarLocalCall calls[CALENDAR_WINDOW_SIZE];
-    // The binding phase records the identity while its dispatch line is
-    // resident. Use the saved identity when the window issues this call.
-    uint64_t entries[Trace ? CALENDAR_WINDOW_SIZE : 1];
-    const auto bound = percounter_bind_window<Trace>(
-        base, rows, count, prefetched_entry, arguments_prefetched, calls, nullptr, &cfg, entries
-    );
+    auto *calls = batch.calls;
+    auto *entries = batch.entries;
+    const auto bound = staged ?
+                           count :
+                           percounter_bind_window<Trace>(
+                               base, rows, count, prefetched_entry, arguments_prefetched, calls, nullptr, &cfg, entries
+                           );
     if (boundaries.issued && !boundaries.acquire(cfg, bound != count)) return false;
     if (bound != count) {
         const auto &row = rows[bound];
@@ -1276,8 +1288,30 @@ static inline __aicore__ bool percounter_execute_call_window(
         );
         return false;
     }
+    staged = 0;
+    // After signaling a passive MIX arrival, use this wait to stage
+    // the next run across one ordinary input observation. Bind only
+    // immutable metadata. All waits and launches stay on their own rows.
+    auto stage = [&](uint32_t skip) __aicore__ {
+        if constexpr (CanStage) {
+            if (staged || boundaries.count || remaining - count <= 1) return;
+            const auto &bridge = rows[count];
+            const uint16_t flags = bridge.flags;
+            if (!(flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR) || (flags & CALENDAR_EXEC_COMPLETION_BARRIER) ||
+                (!bridge.wait_count && !(flags & CALENDAR_EXEC_INPUT_FOLLOWER)))
+                return;
+            bool ignored = false;
+            const auto *start = rows + count + 1;
+            const auto n =
+                percounter_scan_window<Trace>(cfg, start, remaining - count - 1, base, boundaries, ignored, skip);
+            if (n && percounter_bind_window<Trace>(
+                         base, start, n, 0, false, later.calls, nullptr, &cfg, later.entries, skip
+                     ) == n)
+                staged = n;
+        }
+    };
     return percounter_issue_window<Trace>(
-        cfg, calls, count, last, signaled, entries, row_index, first_sequence, sequence_base
+        cfg, calls, count, last, signaled, entries, row_index, first_sequence, sequence_base, stage
     );
 }
 #endif
@@ -1335,6 +1369,15 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
 #endif
 #if defined(__CCE_AICORE__)
     uint32_t early_count = 0;
+#if defined(__DAV_VEC__)
+    constexpr bool stage_next = PlainCalls;
+#else
+    constexpr bool stage_next = false;
+#endif
+    // Keep the active calls intact until the entire run has issued. Only
+    // a plain Vector lane can have another bound run waiting in parallel.
+    CalendarBatch<compact_l2> batches[stage_next ? 2 : 1];
+    uint32_t selected = 0, staged = 0;
 #endif
     uint64_t successor_prefetched_entry = 0;
     bool successor_arguments_prefetched = false;
@@ -1384,12 +1427,16 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                                                  );
                 early_count = 0;
                 if (count != 0) {
-                    if (!percounter_execute_call_window<compact_l2>(
+                    if (!percounter_execute_call_window<compact_l2, stage_next>(
                             cfg, dispatch_base, row, count, !PlainCalls || i + count == lane.business_end,
                             signaled_entry, successor_prefetched_entry, successor_arguments_prefetched, boundaries, i,
-                            sequence_base + i - phase_begin + 1, sequence_base
+                            sequence_base + i - phase_begin + 1, sequence_base, row_count - i, batches[selected],
+                            batches[stage_next ? selected ^ 1U : 0U], staged
                         ))
                         return false;
+                    if constexpr (stage_next) {
+                        if (staged) selected ^= 1U;
+                    }
                     // The window has acquired the prior release and fenced its last output.
                     if (issue_sync) boundaries.issue(cfg);
                     signaled_entry = CalendarBarrierKind::None;
@@ -1604,8 +1651,12 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
 #if defined(__CCE_AICORE__)
         // A completion barrier already advances binding of the next row.
         // Otherwise overlap its instruction fetch with this row's wait and call.
-        if (!has_barrier && !special_dispatch && !task_timing && has_prefetch_successor &&
-            (flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR) != 0) {
+        if (stage_next && staged) {
+            // This row has an input observation, so it cannot have been
+            // folded into a window. Consume the staged calls on the next row.
+            early_count = staged;
+        } else if (!has_barrier && !special_dispatch && !task_timing && has_prefetch_successor &&
+                   (flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR) != 0) {
             // Non-boundary plain lanes execute every row once. Discover
             // the window only when it will be the next thing consumed.
             if constexpr (PlainCalls) {
