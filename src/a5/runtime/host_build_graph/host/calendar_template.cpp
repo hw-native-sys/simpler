@@ -157,7 +157,7 @@ uint32_t adjacent_input_release(
 
 bool emit_template(
     RangeCalendarImage &image, const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters,
-    RangeCalendarTemplate &result, bool phase_exit_sync
+    RangeCalendarTemplate &result
 ) {
     const uint32_t workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
     if (!calendar_detail::valid_calendar_indices(plan, workers) ||
@@ -353,7 +353,7 @@ bool emit_template(
             }
         }
     }
-    if (phase_exit_sync) {
+    if (phase.phase_exit_sync) {
         // An explicit phase rendezvous observes synchronous exits without a DONE counter.
         for (size_t task = 0; task < observers.size(); ++task)
             if (observers[task] == CompletionObserver::PhaseExit && !phase.tasks[task].may_defer)

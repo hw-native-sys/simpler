@@ -541,12 +541,11 @@ inline int publish_calendar_state(
             sample->cluster_count = cluster_count;
             sample->cache_prepared_prefix = whole_calendar;
             sample->retain_costs = phase.invocation < 0 && !graph.invocations.empty();
-            sample->allow_cross_group_handoffs = phase.allow_cross_group_handoffs;
             if (phase_group != nullptr && phase_group->size > 1 &&
                 std::any_of(phase.tasks.begin(), phase.tasks.end(), calendar_sample_cohort))
                 sample->sample_group = phase_group->group_id;
             sample->key = std::move(key);
-            sample->copy_tasks(phase.tasks);
+            sample->copy_phase(phase);
             cache->training.insert_or_assign(sample->key, initial);
             sample->owns_training = true;
             entry.sample = true;

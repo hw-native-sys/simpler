@@ -284,12 +284,10 @@ struct CalendarTraining {
     CalendarKey key;
     std::shared_ptr<const CalendarPlan> baseline;
     uint32_t cluster_count{0};
-    std::vector<TaskInput> tasks;
-    std::vector<int32_t> fanin;
+    CalendarPhase phase;
     bool owns_training{false};
     bool cache_prepared_prefix{false};
     bool retain_costs{false};
-    bool allow_cross_group_handoffs{true};
     std::optional<uint64_t> sample_group;
 
     ~CalendarTraining() {
@@ -298,40 +296,20 @@ struct CalendarTraining {
         cache->training.erase(key);
     }
 
-    void copy_tasks(const std::vector<TaskInput> &source) {
-        tasks = source;
-        size_t edge_count = 0;
-        for (const auto &task : tasks)
-            edge_count += static_cast<size_t>(task.fanin_count);
-        fanin.reserve(edge_count);
-        for (auto &task : tasks) {
-            if (task.fanin_count == 0) {
-                task.fanin_ids = nullptr;
-                continue;
-            }
-            const size_t begin = fanin.size();
-            fanin.insert(fanin.end(), task.fanin_ids, task.fanin_ids + task.fanin_count);
-            task.fanin_ids = fanin.data() + begin;
-        }
-    }
-
-    CalendarPhase event_phase() const {
-        CalendarPhase phase;
-        phase.allow_cross_group_handoffs = allow_cross_group_handoffs;
-        phase.tasks = tasks;
-        phase.fanins.resize(tasks.size());
-        phase.task_ids.reserve(tasks.size());
-        for (uint32_t id = 0; id < tasks.size(); ++id) {
-            const auto &task = tasks[id];
-            phase.task_ids.push_back(id);
-            if (task.fanin_count == 0) continue;
-            phase.fanins[id].assign(task.fanin_ids, task.fanin_ids + task.fanin_count);
-        }
+    // Training finishes after the source phases have gone out of scope.
+    // Keep the same protocol and rebind task pointers to our own fanins.
+    void copy_phase(const CalendarPhase &source) {
+        phase.invocation = source.invocation;
+        phase.phase_exit_sync = source.phase_exit_sync;
+        phase.allow_cross_group_handoffs = source.allow_cross_group_handoffs;
+        phase.task_ids = source.task_ids;
+        phase.tasks = source.tasks;
+        phase.fanins = source.fanins;
         calendar_phase_detail::bind_fanins(phase);
-        return phase;
     }
 
     void finish(const HostApi &api, const void *device_timings) {
+        const auto &tasks = phase.tasks;
         const auto &order = baseline->logical_row_by_packed;
         std::vector<CalendarTiming> records(order.size());
         if (api.copy_from_device(records.data(), device_timings, records.size() * sizeof(records[0])) != 0) {
@@ -396,7 +374,6 @@ struct CalendarTraining {
         }
         uint64_t baseline_cycles = 0;
         const auto training_start = std::chrono::steady_clock::now();
-        const auto phase = event_phase();
         using namespace range_calendar_detail;
         const auto score = [&](const CalendarPlan &plan, uint64_t *cycles, const PreparedOrdinaryCalendar *prepared) {
             return evaluate_calendar_protocol(
@@ -556,7 +533,7 @@ struct CalendarTraining {
         const char *zero_variant = nullptr;
         const char *one_us_variant = nullptr;
         for (const auto &[variant, plan] : candidates) {
-            const auto replay = evaluate_static_calendar(tasks, cluster_count, *plan, costs, one_us);
+            const auto replay = evaluate_static_calendar(phase.tasks, cluster_count, *plan, costs, one_us);
             if (!replay) {
                 LOG_WARN(
                     "A5 calendar: ideal replay failed for variant=%s pid=%d key=%016" PRIx64, variant, getpid(), key_id

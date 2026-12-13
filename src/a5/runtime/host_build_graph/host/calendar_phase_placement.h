@@ -34,7 +34,7 @@ inline void apply_ordinary_placement(
             replanned.push_back(std::move(phases[phase]));
         } else if (!ids[phase].empty()) {
             const bool handoffs = phases[phase].allow_cross_group_handoffs;
-            append_ordinary_phase(outer, std::move(ids[phase]), local_ids, replanned);
+            append_ordinary_phase(outer, std::move(ids[phase]), local_ids, replanned, phases[phase].phase_exit_sync);
             replanned.back().allow_cross_group_handoffs = handoffs;
         }
     }
@@ -410,7 +410,7 @@ inline void use_sampled_ordinary_placement(
         }
         if (ids.empty()) return uint64_t{0};
         std::vector<CalendarPhase> phase;
-        append_ordinary_phase(outer, std::move(ids), local_ids, phase);
+        append_ordinary_phase(outer, std::move(ids), local_ids, phase, phases[slot].phase_exit_sync);
         phase.front().allow_cross_group_handoffs = phases[slot].allow_cross_group_handoffs;
         return score_ordinary_phase(phase.front(), clusters, costs);
     };

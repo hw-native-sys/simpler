@@ -642,6 +642,112 @@ std::vector<LaneBoundary> index_calendar_boundaries(
     return bounds;
 }
 
+using WorkerRows = std::vector<std::vector<std::pair<uint32_t, uint32_t>>>;
+
+// A partial Cube cohort may have an exclusive Vector consumer between
+// two full MIX cuts. If all Cube inputs arrive from the same Vector
+// cut, its otherwise idle members can collect local Cube returns.
+void plan_vector_collect(
+    const CalendarPhase &phase, RangeCalendarTemplate &table, const WorkerRows &blocks,
+    const std::vector<std::vector<uint32_t>> &sinks, const std::vector<CalendarBarrierKind> &schedule, uint32_t clusters
+) {
+    if (clusters > 32 || phase.invocation >= 0 || table.partial.empty() || table.entry_kinds.empty()) return;
+    const auto &tasks = phase.tasks;
+    const auto id = [&](uint32_t i) {
+        return static_cast<uint32_t>(percounter_order_task_id(table.rows[i].entry));
+    };
+    // A dispatch is shared by all blocks of a role. Verify that every
+    // Vector cut using the same dispatch comes from this one generation.
+    std::vector<int32_t> source(tasks.size(), -1);
+    WorkerRows recipients(tasks.size());
+    for (uint32_t w = clusters; w < table.worker_count; ++w) {
+        const auto lane = calendar_detail::worker_lane(clusters, w);
+        size_t cursor = 0;
+        for (uint32_t i = table.indexes[w]; i < table.indexes[w + 1]; ++i) {
+            const uint32_t t = id(i);
+            const auto &r = table.partial[i];
+            const bool enter =
+                table.has_entry(t) || (!table.handoffs.empty() && calendar_handoff_receives(table.handoffs[t], lane));
+            const bool leave = !table.exit_barriers.empty() && table.exit_barriers[t];
+            const auto observe = [&](int32_t src) {
+                while (cursor < schedule.size() && !calendar_barrier_participant(schedule[cursor], false))
+                    ++cursor;
+                if (cursor == schedule.size()) return false;
+                if (schedule[cursor++] != CalendarBarrierKind::Vector) return true;
+                if (src < 0 || (source[t] != -1 && source[t] != src)) source[t] = -2;
+                else source[t] = src;
+                if (src >= 0) recipients[src].emplace_back(w, i);
+                return true;
+            };
+            if (r.prefix >= 0 && !observe(r.prefix)) return;
+            if ((r.entry >= 0 || enter) && !observe(r.entry)) return;
+            if ((r.exit >= 0 || leave) && !observe(r.exit)) return;
+        }
+    }
+    // A Cube can only return to a Vector cut it has already observed.
+    // No member may have to execute a later kernel to complete that cut.
+    std::vector<uint32_t> masks(tasks.size());
+    for (uint32_t c = 0; c < tasks.size(); ++c) {
+        const auto &cube = tasks[c];
+        if (cube.active_mask != 1 || cube.sync_start || cube.fanin_count != 1 || sinks[c].size() != 1 ||
+            cube.block_num < 2 || !cube.barrier_resources_available ||
+            blocks[c].size() != static_cast<size_t>(cube.block_num))
+            continue;
+        const auto sink = sinks[c].front();
+        const auto src = cube.fanin_ids[0];
+        if (tasks[src].active_mask != 2 || tasks[src].fanin_count != 1 || tasks[sink].active_mask != 2 ||
+            tasks[sink].sync_start || blocks[sink].size() != 1 || tasks[sink].fanin_count != 1 ||
+            tasks[sink].fanin_ids[0] != static_cast<int32_t>(c) || !tasks[sink].barrier_resources_available ||
+            table.partial[blocks[sink][0].second].entry != src || source[sink] != src ||
+            recipients[src].size() != table.worker_count - clusters)
+            continue;
+        const int32_t prior = tasks[src].fanin_ids[0];
+        if (tasks[prior].active_mask != 2 || !tasks[prior].barrier_resources_available ||
+            !tasks[src].barrier_resources_available || table.has_entry(c) ||
+            (!table.exit_barriers.empty() && table.exit_barriers[c]))
+            continue;
+        // Each sending Cube waits for this very cut. It has no other
+        // outstanding dependency and must next rejoin the same full MIX.
+        uint32_t following = UINT32_MAX, mask = 0;
+        bool valid = true;
+        for (auto [w, i] : blocks[c]) {
+            const auto &r = table.partial[i];
+            if (w >= clusters || (mask & (1u << w)) || r.entry != prior || r.relay_source != src || !r.relay_token ||
+                table.rows[i].local_join != CALENDAR_NO_JOIN || r.exit >= 0 || i + 1 == table.indexes[w + 1] ||
+                table.partial[i + 1].prefix >= 0) {
+                valid = false;
+                break;
+            }
+            const auto next = id(i + 1);
+            if (following == UINT32_MAX) following = next;
+            if (following != next || table.entry_kinds[next] != CalendarBarrierKind::Mix ||
+                calendar_barrier_kind(tasks[next], clusters) != CalendarBarrierKind::Mix) {
+                valid = false;
+                break;
+            }
+            mask |= 1u << w;
+        }
+        if (!valid || !mask) continue;
+        uint32_t next_worker = clusters;
+        for (auto [w, i] : recipients[src]) {
+            const auto t = id(i);
+            if (w != next_worker++ || source[t] != src || masks[t] || !tasks[t].barrier_resources_available) {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid) continue;
+        masks[c] = mask;
+        for (const auto &receiver : recipients[src]) {
+            const auto i = receiver.second;
+            masks[id(i)] = mask;
+            table.partial[i].collect_cube = static_cast<int32_t>(c);
+        }
+        table.barrier_inputs[sink].push_back(c);
+    }
+    table.collect_mask = std::move(masks);
+}
+
 template <typename Ordered>
 void add_partial_barriers(
     const CalendarPhase &phase, RangeCalendarTemplate &table, const std::vector<std::vector<int32_t>> &ordinary,
@@ -677,7 +783,7 @@ void add_partial_barriers(
     // all of the producer's own blocks are added unconditionally.
     constexpr size_t history = calendar_wait_reach_width + 1;
     std::vector<uint32_t> positions(std::min(history, tasks) * workers);
-    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> blocks(tasks);
+    WorkerRows blocks(tasks);
     for (uint32_t w = 0; w < workers; ++w)
         for (uint32_t i = table.indexes[w]; i < table.indexes[w + 1]; ++i)
             blocks[percounter_order_task_id(table.rows[i].entry)].emplace_back(w, i);
@@ -1120,6 +1226,7 @@ void add_partial_barriers(
         if (i < schedule.size()) merged.push_back(schedule[i]);
     }
     schedule.swap(merged);
+    if (allow_independent_waits) plan_vector_collect(phase, table, blocks, sinks, schedule, clusters);
 }
 
 }  // namespace

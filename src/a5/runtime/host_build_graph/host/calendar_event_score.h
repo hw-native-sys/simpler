@@ -46,6 +46,7 @@ struct CalendarRowProtocol {
     int32_t partial_entry{-1};
     int32_t partial_exit{-1};
     int32_t relay_source{-1};
+    int32_t collect_cube{-1};
 };
 
 struct CalendarEventLayout {
@@ -363,6 +364,19 @@ inline bool replay_calendar_events(
                 graph.link(protocol_gate, ready, protocol_gate == initial ? 0 : costs.barrier_entry_cycles);
                 if (signals.relay_source >= 0)
                     graph.link(task_events[signals.relay_source].exit_barrier, ready, costs.barrier_entry_cycles);
+                if (signals.collect_cube >= 0) {
+                    // All sending Cubes already depend on the original Vector
+                    // gate. Only the portion after that gate waits for their
+                    // completion, never the gate itself.
+                    const auto producer = static_cast<uint32_t>(signals.collect_cube);
+                    if (producer >= tasks.size() || tasks[producer].fanin_count != 1) return false;
+                    const auto source = tasks[producer].fanin_ids[0];
+                    const auto output = task_events[producer].output;
+                    if (signals.partial_prefix == source) graph.link(output, protocol_gate, costs.barrier_entry_cycles);
+                    else if (signals.partial_entry == source) graph.link(output, ready, costs.barrier_entry_cycles);
+                    else if (signals.partial_exit == source) graph.link(output, retire, costs.barrier_entry_cycles);
+                    else return false;
+                }
                 graph.link(pending_exit, ready);
                 pending_exit = initial;
                 if (signals.exit_barrier) {

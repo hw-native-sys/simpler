@@ -49,8 +49,11 @@ struct RangeCalendarTemplate {
         // SSBUF ordinal instead of observing the global counter.
         int32_t relay_source{-1};
         uint32_t relay_token{0};
+        // An additional Vector generation follows the cut for this Cube's input.
+        int32_t collect_cube{-1};
     };
     std::vector<PartialWave> partial;
+    std::vector<uint32_t> collect_mask;
     std::vector<int32_t> barrier_predecessors;
     std::vector<CalendarBarrierKind> handoffs;
     std::vector<CalendarBarrierKind> entry_kinds;
@@ -93,7 +96,7 @@ bool plan_calendar_barriers(
 
 bool emit_template(
     RangeCalendarImage &image, const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters,
-    RangeCalendarTemplate &result, bool phase_exit_sync = false
+    RangeCalendarTemplate &result
 );
 
 }  // namespace range_calendar_detail

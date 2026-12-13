@@ -44,7 +44,7 @@ def compile_phase_anchor(platform, entry="aicpu_orchestration_entry"):
             }
         ],
     }
-    if entry in ("vector_wave_entry", "graph_wave_entry"):
+    if entry != "aicpu_orchestration_entry":
         for func_id, kind in enumerate(("aic", "aiv"), 1):
             spec["incores"].append(
                 {
@@ -54,6 +54,8 @@ def compile_phase_anchor(platform, entry="aicpu_orchestration_entry"):
                     "signature": [],
                 }
             )
+    if entry in ("cube_collect_entry", "cube_exit_entry"):
+        spec["incores"].append({**spec["incores"][0], "func_id": 3, "core_type": "aic"})
     return compile_chip_callable_spec(
         spec, platform, "host_build_graph", (str(HERE), platform, "phase_anchor", entry, _pto_isa_compile_cache_token())
     )
@@ -67,22 +69,42 @@ def test_graph_phase_anchor_peer_wait_cold_and_hot(st_platform, st_device_ids):
 
 @l3_case
 @pytest.mark.platforms(["a5"])
-@pytest.mark.parametrize("entry", ["vector_wave_entry", "graph_wave_entry"])
-def test_full_vector_wave_allows_independent_peer_publication(st_platform, st_device_ids, tmp_path, entry):
+@pytest.mark.parametrize(
+    "entry,waiter,sender,producer,reader",
+    [
+        ("vector_wave_entry", 2, 4, 2, 3),
+        ("graph_wave_entry", 2, 4, 2, 3),
+        ("cube_collect_entry", 3, 6, 3, 4),
+        ("cube_exit_entry", 4, 8, 7, 8),
+    ],
+)
+def test_full_vector_wave_allows_independent_peer_publication(
+    st_platform, st_device_ids, tmp_path, entry, waiter, sender, producer, reader
+):
     callable_ = compile_phase_anchor(st_platform, entry)
     _run_peer_wait(st_platform, st_device_ids, callable_, rounds=1, capture=tmp_path)
 
-    # At least one rank must enter its independent sender before its own
-    # waiter returns. Compare only timestamps from the same device.
+    # Compare only timestamps from the same device. An early peer can
+    # release one waiter before that rank has entered its own sender.
     overlaps = []
     for rank in range(2):
         (path,) = (tmp_path / f"rank_{rank}").rglob("chip_swimlane_records.json")
         rows = json.loads(path.read_text())["aicore_tasks"]
-        # TaskId::local_id() is the low word for ordinary tasks and Graph sub-tasks.
-        (wait_end,) = [end for _, task, _, _, end, _, block, _ in rows if task & 0xFFFFFFFF == 2 and block == 0]
-        sends = [start for _, task, _, start, _, _, block, _ in rows if task & 0xFFFFFFFF == 4 and block < 2]
-        assert len(sends) == 2
-        overlaps.append(min(sends) < wait_end)
+
+        # The low word holds the local index for both ordinary and Graph tasks.
+        by_task = {}
+        for row in rows:
+            by_task.setdefault(row[1] & 0xFFFFFFFF, []).append(row)
+
+        # In the MIX case only the Cube role of block zero polls the peer.
+        wait_rows = [row for row in by_task[waiter] if row[6] == 0]
+        if entry == "cube_exit_entry":
+            clusters = by_task[0][0][7]
+            wait_rows = [row for row in wait_rows if row[0] < clusters]
+        (wait_end,) = [row[4] for row in wait_rows]
+        send_start = min(row[3] for row in by_task[sender] if row[6] < 2)
+        overlaps.append(send_start < wait_end)
+        assert min(row[3] for row in by_task[reader]) >= max(row[4] for row in by_task[producer])
     assert any(overlaps)
 
 

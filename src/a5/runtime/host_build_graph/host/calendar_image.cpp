@@ -116,8 +116,7 @@ bool build_range_calendar(
             const auto &input = inputs[p];
             if (input.phase == nullptr || input.plan == nullptr) return false;
             auto [entry, inserted] = templates.try_emplace(input.plan.get());
-            if (inserted && !emit_template(image, *input.phase, *input.plan, clusters, entry->second, true))
-                return false;
+            if (inserted && !emit_template(image, *input.phase, *input.plan, clusters, entry->second)) return false;
             phase_templates[p] = &entry->second;
             const size_t lines = (size_t{entry->second.binding_count} + 1) / 2;
             const size_t guard_lines = (p > 0 && input.phase->invocation >= 0) ? 1 : 0;
@@ -171,7 +170,7 @@ bool build_range_calendar(
             } else {
                 auto [entry, inserted] = templates.try_emplace(input.plan.get());
                 layout = &entry->second;
-                if (inserted && !emit_template(image, phase, plan, clusters, entry->second, false)) return false;
+                if (inserted && !emit_template(image, phase, plan, clusters, entry->second)) return false;
             }
             const auto &schedule = layout->barrier_schedule;
             if (schedule.size() > UINT32_MAX - barrier_schedule.size()) return false;
@@ -318,7 +317,8 @@ bool build_range_calendar(
                 image.store(
                     offset,
                     CalendarDispatch{
-                        0, 0, 0, role_wait_offset, extra_offset, calendar_argument_prefetch_word(prefetch), global
+                        0, 0, 0, role_wait_offset, extra_offset, calendar_argument_prefetch_word(prefetch), global,
+                        tmpl.collect_mask.empty() || (role == 0 && task_input.is_mix) ? 0U : tmpl.collect_mask[task]
                     }
                 );
                 image.dispatches.push_back({offset, global, graph != nullptr, role, replica_stride});

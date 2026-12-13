@@ -8,6 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include <initializer_list>
+
 #include "orchestration_api.h"
 
 namespace {
@@ -95,4 +97,60 @@ extern "C" __attribute__((visibility("default"))) void vector_wave_entry(const C
 
 extern "C" __attribute__((visibility("default"))) void graph_wave_entry(const ChipTaskArgs &args) {
     run_wave(args, true);
+}
+
+namespace {
+constexpr MixedKernels vector_call{INVALID_KERNEL_ID, 2};
+constexpr MixedKernels cube_call{1};
+constexpr MixedKernels mix_call{1, 2, 2};
+constexpr MixedKernels sender{INVALID_KERNEL_ID, 0};
+constexpr MixedKernels cube_waiter{3};
+constexpr MixedKernels mix_waiter{3, 2, 2};
+
+struct PeerWaves {
+    const ChipTaskArgs &args;
+    TaskId operator()(MixedKernels kernels, int blocks, std::initializer_list<TaskId> deps, bool sync = false) const {
+        CoreTaskArgs task;
+        const bool waits = kernels.aic_kernel_id == cube_waiter.aic_kernel_id;
+        if (waits || kernels.aiv0_kernel_id == sender.aiv0_kernel_id) {
+            task.add_no_dep(args.tensor(0).ref(), args.tensor(1).ref());
+            task.add_scalar(args.scalar<int64_t>(0), args.scalar<int64_t>(1), int64_t{waits ? 2 : 1});
+            task.launch_spec.set_phase_anchor(true);
+        }
+        task.launch_spec.set_block_num(blocks);
+        task.launch_spec.set_require_sync_start(sync);
+        if (deps.size()) task.set_dependencies(deps.begin(), deps.size());
+        return rt_submit_task(kernels, task).task_id();
+    }
+};
+}  // namespace
+
+extern "C" __attribute__((visibility("default"))) void cube_collect_entry(const ChipTaskArgs &args) {
+    const PeerWaves submit{args};
+    const int n = rt_available_cluster_count();
+    const auto t0 = submit(mix_call, n, {}, true);
+    const auto t1 = submit(vector_call, 2 * n - 1, {t0});
+    const auto t2 = submit(vector_call, 2, {t1});
+    const auto t3 = submit(cube_waiter, 2, {t2});
+    const auto t4 = submit(vector_call, 1, {t3});
+    const auto t5 = submit(cube_call, 1, {t1});
+    // Only t4 needs t3. The other Vectors must remain free to publish.
+    const auto t6 = submit(sender, 1, {t2, t5});
+    submit(mix_call, n, {t2, t4, t6});
+}
+
+extern "C" __attribute__((visibility("default"))) void cube_exit_entry(const ChipTaskArgs &args) {
+    const PeerWaves submit{args};
+    const int n = rt_available_cluster_count();
+    const int half = n / 2;
+    const auto t0 = submit(mix_call, n, {}, true);
+    const auto t1 = submit(mix_call, half, {t0}, true);
+    const auto t2 = submit(vector_call, 2 * n - 1, {t1});
+    const auto t3 = submit(vector_call, 2, {t2});
+    const auto t4 = submit(mix_waiter, half, {t3});
+    const auto t5 = submit(vector_call, half, {t4});
+    submit(mix_call, n, {t5});
+    // The independent t7 branch can publish without waiting for t4's Cube.
+    const auto t7 = submit(cube_call, n - half, {t2});
+    submit(sender, half, {t7, t3});
 }

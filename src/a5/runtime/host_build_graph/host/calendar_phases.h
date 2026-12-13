@@ -31,6 +31,9 @@ struct CalendarPhase {
     // Ordinary phases carry outer task IDs; Graph phases carry body task IDs.
     int32_t invocation{-1};
     bool allow_cross_group_handoffs{true};
+    // Every phase in a calendar containing a Graph ends at a rendezvous,
+    // including ordinary work on either side of the invocation.
+    bool phase_exit_sync{false};
     std::vector<uint32_t> task_ids;
     std::vector<TaskInput> tasks;
     // Each TaskInput points into its row. Moving the phase transfers ownership
@@ -86,6 +89,7 @@ inline bool build_graph_phase(const HostGraphTemplate &body, int32_t invocation,
 
     auto &phase = phases.emplace_back();
     phase.invocation = invocation;
+    phase.phase_exit_sync = true;
     phase.task_ids.reserve(count);
     phase.tasks.reserve(count);
     phase.fanins.reserve(count);
@@ -140,10 +144,11 @@ inline bool build_graph_phase(const HostGraphTemplate &body, int32_t invocation,
 
 inline void append_ordinary_phase(
     const std::vector<TaskInput> &outer, std::vector<uint32_t> ids, std::vector<int32_t> &local_ids,
-    std::vector<CalendarPhase> &phases
+    std::vector<CalendarPhase> &phases, bool phase_exit_sync
 ) {
     if (ids.empty()) return;
     auto &phase = phases.emplace_back();
+    phase.phase_exit_sync = phase_exit_sync;
     phase.task_ids = std::move(ids);
     phase.tasks.reserve(phase.task_ids.size());
     phase.fanins.reserve(phase.task_ids.size());
@@ -207,7 +212,7 @@ inline bool plan_calendar_phases(
         for (size_t i = 0; i < ancestors.size(); ++i)
             collect_producers(outer[ancestors[i]]);
         std::sort(ancestors.begin(), ancestors.end());
-        append_ordinary_phase(outer, std::move(ancestors), local_ids, phases);
+        append_ordinary_phase(outer, std::move(ancestors), local_ids, phases, true);
 
         const auto &invocation = graph.invocations[shell.graph_invocation];
         if (!build_graph_phase(graph.templates[invocation.template_index], shell.graph_invocation, phases))
@@ -219,7 +224,7 @@ inline bool plan_calendar_phases(
     for (uint32_t id = 0; id < outer.size(); ++id) {
         if (!scheduled[id]) tail.push_back(id);
     }
-    append_ordinary_phase(outer, std::move(tail), local_ids, phases);
+    append_ordinary_phase(outer, std::move(tail), local_ids, phases, graph.invocation_count != 0);
     *out = std::move(phases);
     return true;
 }
