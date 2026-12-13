@@ -331,12 +331,13 @@ inline bool prefer_ready_branch(const TaskInput &producer, const TaskInput &sink
 // Cube and leave its Vector consumers free to overlap the second one.
 inline void pipeline_cube_waves(
     const std::vector<TaskInput> &tasks, uint32_t clusters, std::vector<std::vector<uint32_t>> &successors,
-    std::vector<uint32_t> &prerequisites
+    std::vector<uint32_t> &prerequisites, std::vector<uint64_t> &priority
 ) {
     const auto movable = [](const TaskInput &task) {
         return !task.inline_completed && !task.sync_start && !task.has_predicate && task.can_move_between_phases();
     };
     int32_t previous = -1;
+    uint32_t previous_width = 0;
     for (uint32_t id = 0; id < tasks.size(); ++id) {
         const auto &cube = tasks[id];
         if (calendar_barrier_kind(cube, clusters) != CalendarBarrierKind::Cube) continue;
@@ -349,7 +350,9 @@ inline void pipeline_cube_waves(
         if (prep.active_mask != 2 || successors[input].size() != 1 || !movable(prep) || reader.active_mask != 2 ||
             reader.fanin_count != 1 || !movable(reader))
             continue;
+        const uint32_t live = previous_width;
         previous = input;
+        previous_width = reader.block_num;
         // Only order independent work forward. This is a placement
         // constraint, never an extra runtime dependency or a wait.
         if (anchor < 0 || anchor >= input ||
@@ -362,6 +365,18 @@ inline void pipeline_cube_waves(
             continue;
         successors[anchor].push_back(input);
         ++prerequisites[input];
+
+        // In a tie with a full Vector wave, run two consecutive small
+        // readers while the earlier Cube output is still being consumed.
+        const auto output = successors[id].front();
+        if (successors[output].size() != 1) continue;
+        const auto tail = successors[output].front();
+        const auto &next = tasks[tail];
+        if (next.active_mask == 2 && next.fanin_count == 1 && movable(next) &&
+            live + static_cast<uint32_t>(std::max(reader.block_num, next.block_num)) <= 2 * clusters) {
+            priority[output] = std::max<uint64_t>(priority[output], 1);
+            priority[tail] = std::max<uint64_t>(priority[tail], 1);
+        }
     }
 }
 
@@ -790,7 +805,7 @@ inline bool build_static_calendar(
     if (costs.empty()) {
         schedule_vector_branches(tasks, cluster_count, successors, prerequisites);
         place_vector_tails(tasks, cluster_count, successors, prerequisites);
-        pipeline_cube_waves(tasks, cluster_count, successors, prerequisites);
+        pipeline_cube_waves(tasks, cluster_count, successors, prerequisites, priority);
     }
 
     // Tasks in each class have the same earliest available placement time.

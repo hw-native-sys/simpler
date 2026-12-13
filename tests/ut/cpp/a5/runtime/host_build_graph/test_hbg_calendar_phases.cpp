@@ -3196,11 +3196,11 @@ TEST(CalendarPhases, UnmeasuredSiblingVectorsShareAFullWaveBeforeTheirNarrowTail
 }
 
 TEST(CalendarPhases, PrepareTheLaterCubeInputBesideAnEarlierFullCube) {
-    // t0 -> t1 -> t2 (C3) -> t3 and independent t4 -> t5 (C3) -> t6.
+    // t0 -> t1 -> t2 (C3) -> t3 and independent t4 -> t5 (C3) -> t6 -> t7.
     // Without the tie, t4 can take all six Vector lanes before t1.
-    const std::vector<std::vector<int32_t>> inputs{{}, {0}, {1}, {2}, {}, {4}, {5}};
+    const std::vector<std::vector<int32_t>> inputs{{}, {0}, {1}, {2}, {}, {4}, {5}, {6}};
     auto tasks = cube_tasks(inputs);
-    for (auto i : {1, 3, 4, 6}) {
+    for (auto i : {1, 3, 4, 6, 7}) {
         tasks[i].active_mask = 2;
         tasks[i].core_type_index = 1;
     }
@@ -3219,6 +3219,17 @@ TEST(CalendarPhases, PrepareTheLaterCubeInputBesideAnEarlierFullCube) {
             EXPECT_EQ(percounter_order_task_id(plan.rows[row].entry), anchored ? 5U : 2U);
         }
         EXPECT_EQ(tasks[4].fanin_count, 0);
+    }
+    // t3 uses one Vector. Both consecutive readers must fit beside it.
+    tasks[4].phase_anchor = false;
+    for (int width : {5, 6}) {
+        tasks[7].block_num = width;
+        std::vector<std::vector<uint32_t>> users{{1}, {2}, {3}, {}, {5}, {6}, {7}, {}};
+        std::vector<uint32_t> required{0, 1, 1, 1, 0, 1, 1, 1};
+        std::vector<uint64_t> priority(tasks.size());
+        calendar_detail::pipeline_cube_waves(tasks, 3, users, required, priority);
+        EXPECT_EQ(priority[6], width == 5 ? 1U : 0U);
+        EXPECT_EQ(priority[7], priority[6]);
     }
 }
 
