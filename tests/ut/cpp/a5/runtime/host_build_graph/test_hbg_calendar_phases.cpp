@@ -3188,6 +3188,22 @@ TEST(CalendarPhases, PreferPartialMixFeedingAFullMixOnlyWhenFreeToMove) {
     }
 }
 
+TEST(CalendarPhases, UnmeasuredWideCubeCanUnlockASingleBlockJoin) {
+    const std::vector<std::vector<int32_t>> fanins{{}, {}, {}, {1, 2}};
+    auto tasks = cube_tasks(fanins);
+    tasks[0].block_num = 4;
+    tasks[1].block_num = 2;
+    tasks[2].active_mask = tasks[3].active_mask = 2;
+    tasks[2].core_type_index = tasks[3].core_type_index = 1;
+    for (int blocks : {1, 2}) {
+        tasks[3].block_num = blocks;
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(tasks, 4, {}, &plan));
+        ASSERT_LT(plan.indices[0], plan.indices[1]);
+        EXPECT_EQ(percounter_order_task_id(plan.rows[plan.indices[0]].entry), blocks == 1 ? 1U : 0U);
+    }
+}
+
 TEST(CalendarPhases, UnmeasuredCubeSiblingsGiveTheSerialTailFirstChoice) {
     // Both C2 branches fit at once. The second feeds one Vector and
     // keeps its first choice only if the other branch also fits.

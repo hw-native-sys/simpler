@@ -303,6 +303,29 @@ inline uint64_t append_block(
     return last;
 }
 
+// Only used to break ties in unmeasured placement. Prefer branches
+// that open another resource pool or feed a constrained next wave.
+inline bool prefer_ready_branch(const TaskInput &producer, const TaskInput &sink, uint32_t clusters) {
+    if (producer.sync_start || !producer.can_move_between_phases() || !sink.can_move_between_phases() ||
+        producer.has_predicate || sink.has_predicate)
+        return false;
+
+    // Release independent Cube work while other Vectors are busy.
+    if (calendar_barrier_kind(producer, clusters) == CalendarBarrierKind::Vector)
+        return sink.active_mask == 1 && sink.fanin_count == 1 && !sink.sync_start;
+
+    // A single-block join cannot hide a late input by running another
+    // block. Start its wide Cube producer when the pool is still free.
+    if (producer.active_mask == 1)
+        return producer.block_num >= static_cast<int32_t>((clusters + 1) / 2) && sink.active_mask == 2 &&
+               sink.block_num == 1 && sink.fanin_count > 1;
+
+    // Fill available clusters with a partial MIX before the full wave.
+    return producer.active_mask == 7 && producer.barrier_resources_available &&
+           producer.block_num < static_cast<int32_t>(clusters) &&
+           calendar_barrier_kind(sink, clusters) == CalendarBarrierKind::Mix;
+}
+
 // When two full Vector waves follow the same MIX, keep the one feeding
 // a nearby MIX adjacent to it. A branch with multiple later users can
 // use the Vector capacity beside the next fork of pure Cube work. This
@@ -645,19 +668,9 @@ inline bool build_static_calendar(
     }
 
     if (costs.empty()) {
-        // Break ties in favour of opening Cube work or filling the
-        // unused clusters of an ongoing branch before another full MIX.
         for (uint32_t id = 0; id < tasks.size(); ++id) {
-            const auto &producer = tasks[id];
-            if (producer.sync_start || !producer.can_move_between_phases() || successors[id].size() != 1) continue;
-            const auto &sink = tasks[successors[id].front()];
-            if (!sink.can_move_between_phases()) continue;
-            if (calendar_barrier_kind(producer, cluster_count) == CalendarBarrierKind::Vector &&
-                sink.active_mask == 1 && sink.fanin_count == 1 && !sink.sync_start && !sink.has_predicate)
-                priority[id] = 1;
-            else if (producer.active_mask == 7 && !producer.has_predicate && producer.barrier_resources_available &&
-                     producer.block_num < static_cast<int32_t>(cluster_count) &&
-                     calendar_barrier_kind(sink, cluster_count) == CalendarBarrierKind::Mix)
+            if (successors[id].size() == 1 &&
+                prefer_ready_branch(tasks[id], tasks[successors[id].front()], cluster_count))
                 priority[id] = 1;
         }
         // A group of parallel Vector branches with narrow tails can fit
