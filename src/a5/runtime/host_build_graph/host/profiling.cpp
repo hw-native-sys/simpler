@@ -298,9 +298,10 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
                 const auto key = t.row.timing.entry;
                 emit_task_event(worker, {t.bind_begin, key, t.bind_end, PercounterTaskEventKind::HandoffLoadBinding});
                 if (t.wait_begin) {
-                    if (t.signal_begin)
+                    if (t.signal_end)
                         emit_task_event(
-                            worker, {t.signal_begin, key, t.wait_begin, PercounterTaskEventKind::HandoffSignalBarrier}
+                            worker, {t.row.completion_event >> 2, key, t.signal_end,
+                                     PercounterTaskEventKind::HandoffSignalBarrier}
                         );
                     emit_task_event(
                         worker, {t.wait_begin, key, t.wait_end, PercounterTaskEventKind::HandoffWaitBarrier}

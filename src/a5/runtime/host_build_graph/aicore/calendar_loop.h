@@ -1210,6 +1210,7 @@ static inline __aicore__ bool percounter_issue_window(
                 percounter_ssbuf_store_field(&cfg.ssbuf->mix.release[cfg.cluster_lane], first_sequence + i);
             return true;
         };
+        uint64_t signal_end = 0;
         const auto publish = [&]() __aicore__ {
             if (!cube && exit == CalendarBarrierKind::Mix) percounter_signal_calendar_barrier(exit);
             percounter_calendar_add(local.done);
@@ -1217,48 +1218,35 @@ static inline __aicore__ bool percounter_issue_window(
                 percounter_ssbuf_store_field(&cfg.ssbuf->cube_progress, first_sequence + i);
             if constexpr (Trace)
                 cfg.profile_completion_event = (get_sys_cnt_aicore() << 2) | 2U | uint64_t{local.done != 0};
-            // A Vector has already issued its MIX signal. Fill the L2
-            // task record while the Cube relay is in flight.
-            if constexpr (Trace && !cube) {
-                if (exit == CalendarBarrierKind::Mix) return;
+            if (exit == CalendarBarrierKind::None) return;
+            if (cube || exit != CalendarBarrierKind::Mix) {
+                percounter_signal_calendar_barrier(exit);
+                if constexpr (Trace) signal_end = get_sys_cnt_aicore();
             }
-            if (exit != CalendarBarrierKind::None) {
-                const bool signal = cube || exit != CalendarBarrierKind::Mix;
-                const auto start_signal = Trace && signal ? get_sys_cnt_aicore() : 0;
-                if (signal) percounter_signal_calendar_barrier(exit);
-                // No GM trace writes between the signal and wait. Both
-                // intervals share this exact instruction boundary.
-                const auto wait = Trace ? get_sys_cnt_aicore() : 0;
+            if constexpr (!Trace) {
                 percounter_wait_calendar_barrier(exit);
                 percounter_publish_barrier_progress(cfg, exit, CALENDAR_RELAY_EXIT_SLOT, first_sequence + i);
-                if constexpr (Trace) {
-                    const auto end = get_sys_cnt_aicore();
-                    auto &out =
-                        reinterpret_cast<__gm__ PercounterWindowTiming *>(cfg.task_records)[*cfg.profile_task_count];
-                    out.signal_begin = start_signal;
-                    out.wait_begin = wait;
-                    out.wait_end = end;
-                }
-            } else if constexpr (Trace) {
-                auto &out =
-                    reinterpret_cast<__gm__ PercounterWindowTiming *>(cfg.task_records)[*cfg.profile_task_count];
-                out.wait_begin = 0;
             }
         };
         if (!percounter_run_task<Trace, Trace>(
                 cfg, call, nullptr, task_entry, nullptr, nullptr, Trace, true, last && i + 1 == count, acquire, publish
             ))
             return false;
-        if constexpr (Trace && !cube) {
-            if (exit == CalendarBarrierKind::Mix) {
+        if constexpr (Trace) {
+            // Complete the timing record with the exit signal in flight.
+            // Distinguish those stores from the actual blocking instruction.
+            auto &out =
+                reinterpret_cast<__gm__ PercounterWindowTiming *>(cfg.task_records)[*cfg.profile_task_count - 1];
+            if (exit != CalendarBarrierKind::None) {
                 const auto begin = get_sys_cnt_aicore();
-                percounter_wait_calendar_barrier(CalendarBarrierKind::Mix);
+                percounter_wait_calendar_barrier(exit);
+                percounter_publish_barrier_progress(cfg, exit, CALENDAR_RELAY_EXIT_SLOT, first_sequence + i);
                 const auto end = get_sys_cnt_aicore();
-                auto &out =
-                    reinterpret_cast<__gm__ PercounterWindowTiming *>(cfg.task_records)[*cfg.profile_task_count - 1];
-                out.signal_begin = 0;
+                out.signal_end = signal_end;
                 out.wait_begin = begin;
                 out.wait_end = end;
+            } else {
+                out.wait_begin = 0;
             }
         }
     }

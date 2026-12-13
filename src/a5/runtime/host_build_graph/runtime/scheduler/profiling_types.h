@@ -223,7 +223,8 @@ static_assert(
 struct alignas(64) PercounterWindowTiming {
     PercounterL2TaskTiming row;
     uint64_t bind_begin, bind_end;
-    uint64_t signal_begin, wait_begin, wait_end;
+    // The completion event precedes a separate exit signal, if any.
+    uint64_t signal_end, wait_begin, wait_end;
 };
 static_assert(sizeof(PercounterWindowTiming) == 128);
 static_assert(
