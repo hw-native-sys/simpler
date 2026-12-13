@@ -606,6 +606,7 @@ struct LaneBoundary {
     uint32_t before{0};  // Last slot before the next existing event at or after this row.
     bool entry{false};
     bool can_append{false};
+    bool can_prepend{false};
     bool exit{false};
 };
 
@@ -623,6 +624,7 @@ std::vector<LaneBoundary> index_calendar_boundaries(
             auto &row = bounds[i];
             row.entry =
                 table.has_entry(id) || (!table.handoffs.empty() && calendar_handoff_receives(table.handoffs[id], lane));
+            row.can_prepend = table.has_entry(id);
             row.exit = !table.exit_barriers.empty() && table.exit_barriers[id];
             row.before = static_cast<uint32_t>(schedule.size());
             for (bool present : {row.entry, row.exit}) {
@@ -700,34 +702,50 @@ void add_partial_barriers(
         const bool cube = source.active_mask == 1 && std::all_of(sinks[t].begin(), sinks[t].end(), [&](auto id) {
                               return phase.tasks[id].active_mask == 1;
                           });
-        const auto kind = vector ? CalendarBarrierKind::Vector :
-                          cube   ? CalendarBarrierKind::Cube :
-                                   CalendarBarrierKind::Mix;
-        const uint32_t begin = vector ? clusters : 0;
+        uint32_t first = 0;
         const uint32_t end = cube ? clusters : workers;
-        // All participants must see the same generation between the
-        // same existing cuts. Prefer an exit so the next binding overlaps it.
-        uint32_t first = 0, last = static_cast<uint32_t>(schedule.size());
-        bool fits = true;
-        for (uint32_t w = begin; w < end; ++w) {
-            const uint32_t i = next[w];
-            if (i <= table.indexes[w] || i >= table.indexes[w + 1] || i < last_row[w] ||
-                !ordered(percounter_order_task_id(table.rows[i].entry), t) ||
-                (bounds[i - 1].exit && bounds[i].entry && !bounds[i].can_append)) {
-                fits = false;
-                break;
-            }
-            first = std::max({first, bounds[i - 1].after, last_slot[w]});
-            last = std::min(last, bounds[i].before);
-        }
-        if (!fits || first > last) continue;
+        const auto fits_domain = [&](CalendarBarrierKind kind) {
+            const uint32_t begin = kind == CalendarBarrierKind::Vector ? clusters : 0;
 
+            // All participants must see the same generation between the
+            // same existing cuts. Prefer an exit so the next binding overlaps it.
+            first = 0;
+            uint32_t last = static_cast<uint32_t>(schedule.size());
+            for (uint32_t w = begin; w < end; ++w) {
+                const uint32_t i = next[w];
+                if (i <= table.indexes[w] || i >= table.indexes[w + 1] || i < last_row[w] ||
+                    !ordered(percounter_order_task_id(table.rows[i].entry), t) ||
+                    (bounds[i - 1].exit && bounds[i].entry && !bounds[i].can_append &&
+                     !(kind == CalendarBarrierKind::Mix && bounds[i].can_prepend))) {
+                    return false;
+                }
+                first = std::max({first, bounds[i - 1].after, last_slot[w]});
+                last = std::min(last, bounds[i].before);
+            }
+            return first <= last;
+        };
+        // A Vector-only barrier leaves every Cube consumer polling DONE.
+        // Include the Cube workers if their calendars prove the same cut.
+        const bool cross = vector && std::any_of(sinks[t].begin(), sinks[t].end(), [&](auto id) {
+                               return phase.tasks[id].active_mask == 1;
+                           });
+        const bool common_cut = cross && fits_domain(CalendarBarrierKind::Mix);
+        const auto kind = vector && !common_cut ? CalendarBarrierKind::Vector :
+                          cube                  ? CalendarBarrierKind::Cube :
+                                                  CalendarBarrierKind::Mix;
+        if (!common_cut && !fits_domain(kind)) continue;
+        const uint32_t begin = kind == CalendarBarrierKind::Vector ? clusters : 0;
         if (table.partial.empty()) table.partial.resize(table.rows.size());
         for (uint32_t w = begin; w < end; ++w) {
             const uint32_t i = next[w];
             if (!bounds[i - 1].exit) {
                 bounds[i - 1].exit = true;
                 table.partial[i - 1].exit = t;
+            } else if (bounds[i].can_prepend) {
+                // The original entry stays last. No subsequent cut can
+                // take either of these two positions.
+                table.partial[i].prefix = t;
+                bounds[i].can_prepend = false;
             } else {
                 // A passive worker can cross two consecutive generations
                 // before its next call. Only an inserted MIX can be first,
@@ -743,7 +761,8 @@ void add_partial_barriers(
         }
         if (table.barrier_inputs.empty()) table.barrier_inputs.resize(tasks);
         for (auto sink : sinks[t])
-            if (!vector || phase.tasks[sink].active_mask == 2) table.barrier_inputs[sink].push_back(t);
+            if (kind != CalendarBarrierKind::Vector || phase.tasks[sink].active_mask == 2)
+                table.barrier_inputs[sink].push_back(t);
         insertions[first].push_back(kind);
     }
     if (table.partial.empty()) return;
