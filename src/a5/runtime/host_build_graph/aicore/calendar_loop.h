@@ -683,6 +683,15 @@ percounter_wait_paced_inputs(const LaneConfig &cfg, const __gm__ CalendarWait *w
     return ready && !failed;
 }
 
+inline __aicore__ bool percounter_wait_cube_progress(const LaneConfig &cfg, uint32_t until, uint64_t entry) {
+    const uint64_t begin = percounter_l2_begin(cfg);
+    const bool reached = percounter_calendar_wait(cfg, [&]() __aicore__ {
+        return percounter_ssbuf_load_field(&cfg.ssbuf->cube_progress) >= until;
+    });
+    percounter_l2_interval(cfg, PercounterTaskEventKind::HandoffCubeProgress, entry, begin);
+    return reached;
+}
+
 template <bool PlainL0>
 inline __aicore__ bool percounter_calendar_enter(
     const LaneConfig &cfg, const __gm__ CalendarLocalJoin *join, const __gm__ CalendarWait *waits, uint32_t wait_count,
@@ -1526,6 +1535,13 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 cfg, PercounterTaskEventKind::InputsReady, entry, percounter_detail_event_clock(cfg)
             );
         } else if (join != nullptr || wait_count != 0) {
+            if constexpr (!CheckDefer) {
+                // Local progress only delays the first read. The original
+                // counter still proves completion of all producer blocks.
+                if (!cube && (flags & CALENDAR_EXEC_INPUT_OWNER) != 0 && mix_delta != 0 &&
+                    !percounter_wait_cube_progress(cfg, sequence_base + mix_delta, entry))
+                    return false;
+            }
             const auto *waits = wait_count == 0 ? nullptr : wait_table();
             if (!percounter_calendar_enter<plain_l0>(
                     cfg, join, waits, wait_count, sequence_base, row_ordinal, leader_flags, blocks, sync, entry, flags,
@@ -1563,6 +1579,11 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
         const auto publish_completion = [&](bool at_kernel_return) __aicore__ {
             ProfileScope profile_scope(cfg.scalar, ProfilePhase::Complete, entry);
             percounter_calendar_add(done_add_cmd);
+            if constexpr (!CheckDefer) {
+                // Only this Cube writes its monotonically increasing arrival token.
+                if (cube && (dispatch_and_barriers & CALENDAR_CUBE_PROGRESS) != 0)
+                    percounter_ssbuf_store_field(&cfg.ssbuf->cube_progress, sequence_base + row_ordinal);
+            }
             const uint64_t issued = percounter_task_event_clock(cfg);
             if constexpr (TaskProfileCompilation<>::enabled) {
                 if (cfg.profile_level == 2) {

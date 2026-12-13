@@ -87,6 +87,43 @@ bool plan_paced_waits(const CalendarPhase &phase, const RangeCalendarTemplate &l
     return true;
 }
 
+// A Vector that waits for a pure Cube task must also wait for the
+// blocks assigned to the Cube in its own cluster. Use the last local
+// return as a lower bound before polling the shared completion word.
+std::vector<uint32_t> plan_cube_progress(const CalendarPhase &phase, const RangeCalendarTemplate &layout) {
+    const auto &waits = layout.barrier_waits;
+    const uint32_t clusters = layout.worker_count / PLATFORM_CORES_PER_BLOCKDIM;
+    const auto &index = layout.indexes;
+    std::vector<uint32_t> progress(layout.rows.size());
+    std::vector<uint32_t> local(phase.tasks.size(), UINT32_MAX);
+    for (uint32_t cube = 0; cube < clusters; ++cube) {
+        for (uint32_t i = index[cube]; i < index[cube + 1]; ++i) {
+            const auto task = percounter_order_task_id(layout.rows[i].entry);
+            const auto &source = phase.tasks[task];
+            // Only rows with an input check take the ordinary completion
+            // path. A wait-free launch window does not publish an ordinal.
+            if (source.active_mask != 1 || source.has_predicate || source.may_defer || !waits.row_waits[i] ||
+                waits.summarized_fanins[task] || waits.task_fanins[task].empty())
+                continue;
+            local[task] = i;
+        }
+        const uint32_t begin = clusters + PLATFORM_AIV_CORES_PER_BLOCKDIM * cube;
+        for (uint32_t i = index[begin]; i < index[begin + PLATFORM_AIV_CORES_PER_BLOCKDIM]; ++i) {
+            const auto task = percounter_order_task_id(layout.rows[i].entry);
+            const auto &sink = phase.tasks[task];
+            const uint32_t owner = waits.row_input_owners[i];
+            if (sink.active_mask != 2 || sink.is_mix || sink.has_predicate || sink.may_defer || !waits.row_waits[i] ||
+                !waits.has_inline_wait(task) || layout.rows[i].local_join != CALENDAR_NO_JOIN || owner != i)
+                continue;
+            const uint32_t producer = local[waits.task_fanins[task].front()];
+            if (producer < index[cube] || producer >= index[cube + 1]) continue;
+            progress[producer] = 1;
+            progress[i] = producer - index[cube] + 1;
+        }
+    }
+    return progress;
+}
+
 }  // namespace
 
 bool emit_template(
@@ -108,6 +145,7 @@ bool emit_template(
     const auto &indices = plan.indices;
     const auto &waits = result.barrier_waits;
     if (!waits.has_dimensions(rows.size(), phase.tasks.size())) return false;
+    const auto progress = plan_cube_progress(phase, result);
     result.rows_offset = image.allocate<CalendarExecutionRow>(rows.size());
     const uint32_t joins_offset = image.append_table(joins);
     if (result.rows_offset == 0 || (!joins.empty() && joins_offset == 0)) return false;
@@ -190,7 +228,9 @@ bool emit_template(
                 const uint32_t owner_begin = indices[owner_worker];
                 if (owner < owner_begin || owner >= indices[owner_worker + 1]) return false;
                 if (owner == i) {
-                    // A summary helper keeps its assignment's begin in mix_delta.
+                    // An ordinary owner can wait on its local Cube first. A
+                    // summary helper retains the start of its assigned range.
+                    if (!summary) mix_delta = progress[i];
                     flags |= CALENDAR_EXEC_INPUT_OWNER;
                 } else {
                     flags |= CALENDAR_EXEC_INPUT_FOLLOWER;
@@ -213,6 +253,7 @@ bool emit_template(
                 image.store(previous_offset, previous);
             }
             uint32_t dispatch = binding * sizeof(CalendarDispatch);
+            if (cube && progress[i] != 0) dispatch |= CALENDAR_CUBE_PROGRESS;
             if ((flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0 && !encode_barrier(true, dispatch)) return false;
             if ((flags & CALENDAR_EXEC_COMPLETION_BARRIER) != 0 && !encode_barrier(false, dispatch)) return false;
             if (cube && i != begin && mix_delta == 0 && wait_count == 0 &&

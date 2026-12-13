@@ -1913,6 +1913,45 @@ TEST(CalendarPhases, SummarizesFaninAcrossDistinctWaitingLanes) {
     EXPECT_EQ(plan.row_input_owners, std::vector<uint32_t>(rows.size(), CALENDAR_NO_INPUT_OWNER));
 }
 
+TEST(CalendarPhases, OnlyTheLocalInputOwnerObservesCubeProgressBeforeDone) {
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}};
+    auto tasks = cube_tasks(fanins);
+    for (const auto id : {0, 2}) {
+        tasks[id].active_mask = 2;
+        tasks[id].core_type_index = 1;
+    }
+    tasks[2].block_num = 4;
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(phases.front().tasks, 2, {}, &plan));
+    range_calendar_detail::PreparedOrdinaryCalendar prepared;
+    ASSERT_TRUE(prepare_ordinary_calendar(phases.front(), plan, 2, prepared));
+    unsigned publishers = 0;
+    unsigned observers = 0;
+    for (uint32_t worker = 0; worker < 6; ++worker) {
+        for (uint32_t i = plan.indices[worker]; i < plan.indices[worker + 1]; ++i) {
+            const auto row = prepared.row(i);
+            if (row.dispatch_and_barriers & CALENDAR_CUBE_PROGRESS) {
+                ASSERT_LT(worker, 2U);
+                EXPECT_NE(row.wait_count, 0);
+                ++publishers;
+            }
+            if ((row.flags & CALENDAR_EXEC_INPUT_OWNER) == 0 || row.mix_delta == 0) continue;
+            ASSERT_GE(worker, 2U);
+            const auto cube = (worker - 2) / 2;
+            ASSERT_LE(row.mix_delta, plan.indices[cube + 1] - plan.indices[cube]);
+            const auto source = prepared.row(plan.indices[cube] + row.mix_delta - 1);
+            EXPECT_NE(source.dispatch_and_barriers & CALENDAR_CUBE_PROGRESS, 0U);
+            EXPECT_EQ(row.wait_count, 1);
+            EXPECT_EQ(calendar_resolve_row(row, 256, 512).mix_delta, row.mix_delta);
+            ++observers;
+        }
+    }
+    EXPECT_EQ(publishers, 1U);
+    EXPECT_EQ(observers, 1U);
+}
+
 TEST(CalendarPhases, SharesAivInputsWithAClusterSibling) {
     const std::vector<std::vector<int32_t>> fanins{{}, {0}};
     auto tasks = cube_tasks(fanins);

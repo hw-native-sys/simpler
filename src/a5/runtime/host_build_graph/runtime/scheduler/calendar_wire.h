@@ -192,7 +192,7 @@ struct alignas(16) CalendarExecutionRow {
     // A SyncAll row encodes a wait-table offset and boundary ordinal in the
     // first two words, then the next phase's sequence base and the wait count.
     uint32_t dispatch_and_barriers;  // The aligned binding offset also carries the barrier kinds and release flag.
-    uint32_t mix_delta;              // Join delta, helper begin, or a follower's input owner ordinal.
+    uint32_t mix_delta;              // Join delta, helper begin or a local progress ordinal.
     uint16_t block_index;
     uint16_t block_count;
     uint16_t wait_count;
@@ -263,8 +263,10 @@ inline constexpr uint32_t CALENDAR_BARRIER_TAG_MASK = 3;
 inline constexpr uint32_t CALENDAR_BARRIER_EXIT_SHIFT = 2;
 // A MIX producer has an adjacent business row whose only pending input is this release.
 inline constexpr uint32_t CALENDAR_CUBE_LATE_RELEASE = 1U << 4;
+// A pure Cube publishes its local row ordinal after returning from the call.
+inline constexpr uint32_t CALENDAR_CUBE_PROGRESS = 1U << 5;
 inline constexpr uint32_t CALENDAR_DISPATCH_OFFSET_MASK = ~(static_cast<uint32_t>(alignof(CalendarDispatch)) - 1);
-static_assert((CALENDAR_DISPATCH_OFFSET_MASK & CALENDAR_CUBE_LATE_RELEASE) == 0);
+static_assert((CALENDAR_DISPATCH_OFFSET_MASK & (CALENDAR_CUBE_LATE_RELEASE | CALENDAR_CUBE_PROGRESS)) == 0);
 
 #if defined(__CCE_AICORE__)
 __aicore__

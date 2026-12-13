@@ -85,6 +85,8 @@ const char *task_event_name(PercounterTaskEventKind kind) {
         return "handoff_signal_barrier";
     case PercounterTaskEventKind::HandoffRelayBarrier:
         return "handoff_relay_barrier";
+    case PercounterTaskEventKind::HandoffCubeProgress:
+        return "handoff_cube_progress";
     case PercounterTaskEventKind::HandoffMixArrival:
         return "handoff_mix_arrival";
     case PercounterTaskEventKind::HandoffSpillRow:
@@ -218,8 +220,9 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
                 append_wait_observation(task_events, l2->wait, barrier ? timing->start : timing->dispatch);
         }
         if (skipped_wait != nullptr) append_wait_observation(task_events, *skipped_wait, event.cycles);
-        if (event.kind >= PercounterTaskEventKind::HandoffLoadBinding &&
-            event.kind <= PercounterTaskEventKind::HandoffMixArrival) {
+        if ((event.kind >= PercounterTaskEventKind::HandoffLoadBinding &&
+             event.kind <= PercounterTaskEventKind::HandoffMixArrival) ||
+            event.kind == PercounterTaskEventKind::HandoffCubeProgress) {
             if (event.detail < event.cycles) throw std::runtime_error("invalid calendar handoff function interval");
             task_events << ",\"end_cycles\":" << event.detail;
         }

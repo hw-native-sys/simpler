@@ -14,6 +14,7 @@ from collections import defaultdict
 INPUT_WAIT = "input_wait"
 
 _HANDOFF_FUNCTIONS = {
+    "handoff_cube_progress": "percounter_wait_cube_progress",
     "handoff_mix_arrival": "percounter_calendar_enter::wait_local",
     "handoff_prefetch_binding": "percounter_calendar_execute_lane",
     "handoff_signal_barrier": "percounter_signal_calendar_barrier",
@@ -24,6 +25,7 @@ _HANDOFF_FUNCTIONS = {
 }
 
 _HANDOFF_CLASSES = {
+    "handoff_cube_progress": "Notification wait",
     "handoff_mix_arrival": "Notification wait",
     "handoff_load_binding": "GM access",
     "handoff_prefetch_binding": "GM access",
@@ -34,6 +36,7 @@ _HANDOFF_CLASSES = {
 }
 
 _HANDOFF_REGIONS = {
+    "handoff_cube_progress": "SSBUF local Cube completion",
     "handoff_prefetch_binding": "Read and prefetch successor binding",
     "handoff_spill_row": "Spill L2 record to GM",
     "handoff_signal_barrier": "Signal barrier",
@@ -523,7 +526,7 @@ def _l2_function_label(row, kernel, region, task):
     kind = row["kind"]
     if kind == "handoff_load_binding":
         return f"Prepare {task}", f"GM · {region}"
-    if kind == "handoff_mix_arrival":
+    if kind in ("handoff_mix_arrival", "handoff_cube_progress"):
         return f"Wait {task}", region
     if kind == "handoff_wait_barrier":
         if kernel and row["end_cycles"] <= kernel["kernel_start_cycles"]:

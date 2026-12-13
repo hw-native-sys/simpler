@@ -239,6 +239,7 @@ enum class PercounterTaskEventKind : uint32_t {
     SyncAllIssued,
     SyncAllReceived,
     CalendarExitWait,
+    HandoffCubeProgress,
 };
 
 struct PercounterTaskEvent {
