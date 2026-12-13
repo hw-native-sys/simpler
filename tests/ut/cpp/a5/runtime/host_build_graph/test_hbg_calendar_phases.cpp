@@ -632,6 +632,44 @@ TEST(CalendarPhases, PartialVectorExitNeedsAProvenBoundaryOnEveryWorker) {
     }
 }
 
+TEST(CalendarPhases, SynchronizedCubeConsumersNeedProofForEveryPreviousCall) {
+    // t5 uses two Cubes. One previously ran t0. Release both from
+    // the Vector cut at t2 only when t0 is an ancestor of t2.
+    for (bool independent : {false, true}) {
+        SCOPED_TRACE(independent);
+        std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {2}, {2}, {2}};
+        if (independent) fanins[1].clear();
+        auto tasks = cube_tasks(fanins);
+        const uint32_t counts[] = {2, 3, 3, 5, 1, 2};
+        for (unsigned t = 0; t < tasks.size(); ++t) {
+            tasks[t].block_num = counts[t];
+            tasks[t].barrier_resources_available = true;
+            if (t == 0 || t == 5) continue;
+            tasks[t].active_mask = 2;
+            tasks[t].core_type_index = 1;
+        }
+        tasks[5].sync_start = true;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(phases.front().tasks, 3, {}, &plan));
+        range_calendar_detail::PreparedOrdinaryCalendar prepared;
+        ASSERT_TRUE(prepare_ordinary_calendar(phases.front(), plan, 3, prepared));
+        unsigned observers = 0;
+        for (uint32_t i = 0; i < plan.indices[3]; ++i) {
+            if (percounter_order_task_id(plan.rows[i].entry) != 5) continue;
+            const auto row = prepared.row(i);
+            EXPECT_NE(row.flags & CALENDAR_EXEC_SYNC_START, 0U);
+            EXPECT_EQ((row.flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0, !independent);
+            EXPECT_EQ(row.wait_count, independent ? 1U : 0U);
+            ++observers;
+        }
+        EXPECT_EQ(observers, 2U);
+        uint64_t cycles = 0;
+        EXPECT_TRUE(evaluate_calendar_protocol(phases.front(), 3, plan, {}, {}, &cycles, true, &prepared));
+    }
+}
+
 TEST(CalendarPhases, PartialVectorReleaseBypassesOnlyOrderedLocalJoins) {
     for (bool independent : {false, true}) {
         SCOPED_TRACE(independent);

@@ -678,18 +678,22 @@ void add_partial_barriers(
         for (uint32_t i = table.indexes[w]; i < table.indexes[w + 1]; ++i)
             blocks[percounter_order_task_id(table.rows[i].entry)].emplace_back(w, i);
 
-    // The Vector generation covers all local work only when every
-    // participant came from this producer or one of its ancestors.
-    const auto covers_local_join = [&](uint32_t producer, uint32_t sink) {
+    // A Vector release can replace a MIX join or admit a synchronized
+    // Cube cohort only when every participating lane has retired its
+    // previous call by this producer's completion.
+    const auto covers_local_work = [&](uint32_t producer, uint32_t sink) {
         const auto &task = phase.tasks[sink];
-        if (!task.is_mix || (task.active_mask & 1U) == 0) return false;
+        if ((task.active_mask & 1U) == 0) return false;
+        if (!task.is_mix && !task.sync_start) return true;
         for (const auto &[w, i] : blocks[sink]) {
-            const auto group = table.rows[i].local_join;
-            if (group == CALENDAR_NO_JOIN || group >= table.joins.size()) return false;
-            const auto &join = table.joins[group];
-            if (!join.arrive[0] || (!join.arrive[1] && !join.arrive[2]) ||
-                (join.leader_lane & CALENDAR_JOIN_RELEASE_ONLY))
-                return false;
+            if (task.is_mix) {
+                const auto group = table.rows[i].local_join;
+                if (group == CALENDAR_NO_JOIN || group >= table.joins.size()) return false;
+                const auto &join = table.joins[group];
+                if (!join.arrive[0] || (!join.arrive[1] && !join.arrive[2]) ||
+                    (join.leader_lane & CALENDAR_JOIN_RELEASE_ONLY))
+                    return false;
+            }
             if (i == table.indexes[w]) continue;
             const auto prior = percounter_order_task_id(table.rows[i - 1].entry);
             if (prior != producer && !ordered(producer, prior)) return false;
@@ -784,9 +788,8 @@ void add_partial_barriers(
         // sender must publish before it starts the following call.
         const auto follow_vector = [&](uint32_t sink) {
             const auto &task = phase.tasks[sink];
-            if (kind != CalendarBarrierKind::Vector || task.sync_start || phase.fanins[sink].size() != 1 ||
-                phase.fanins[sink][0] != static_cast<int32_t>(t) || blocks[sink].empty() ||
-                (task.active_mask != 1 && !covers_local_join(t, sink)))
+            if (kind != CalendarBarrierKind::Vector || phase.fanins[sink].size() != 1 ||
+                phase.fanins[sink][0] != static_cast<int32_t>(t) || blocks[sink].empty() || !covers_local_work(t, sink))
                 return false;
             // A phase's one-based row ordinals fit below the two tag
             // bits because the whole row array uses a 32-bit byte offset.
