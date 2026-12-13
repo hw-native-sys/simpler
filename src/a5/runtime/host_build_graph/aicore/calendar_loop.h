@@ -2110,13 +2110,14 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             // Keep the handoff to any other core type on the critical path.
             const bool can_prepare = kind == CalendarBarrierKind::Cube || kind == CalendarBarrierKind::Vector ||
                                      kind == CalendarBarrierKind::Mix;
-            // A Cube-only exit followed by a MIX entry can signal the latter
-            // before binding its window. Binding just the first call here
-            // would keep subsequent hardware-only rows in the interpreter.
+            // An ordinary exit followed by a new hardware entry can
+            // signal it before binding a window. Preparing a single call
+            // instead would carry the interpreter into the subsequent run.
             bool resume_window = false;
-#if defined(__DAV_CUBE__)
+#if defined(__CCE_AICORE__)
             if constexpr (PlainCalls) {
-                resume_window = kind == CalendarBarrierKind::Cube && has_successor &&
+                const bool eligible = cube ? kind == CalendarBarrierKind::Cube : kind == CalendarBarrierKind::Vector;
+                resume_window = eligible && has_successor && !staged &&
                                 (row[1].flags & CALENDAR_EXEC_BARRIER_RECEIVE) && percounter_window_row(row[1]);
             }
 #endif
