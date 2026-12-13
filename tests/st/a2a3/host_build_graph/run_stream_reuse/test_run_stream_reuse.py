@@ -374,8 +374,7 @@ class TestRunStreamReuseHbg(SceneTestCase):
                     state.slot_id, chip_args, slot_id=slot_id, generation=self._next_generation(), config=config
                 )
                 record["run"] = native_run
-                # Slot aliases name this new owner only until physical retirement.
-                storage = chip_worker.runtime_buffer_addrs[slot_id]
+                storage = chip_worker.runtime_buffer_addr(native_run)
                 staging = chip_worker.retained_temp_addr(slot_id)
                 assert storage != 0 and staging != 0
                 assert all(storage != old["storage"] and staging != old["staging"] for old in records[:-1])
@@ -387,19 +386,21 @@ class TestRunStreamReuseHbg(SceneTestCase):
                     time.sleep(0)
                 # Physical progress releases capacity, not these calls' HOST outputs.
                 for owner in records:
+                    assert chip_worker.runtime_buffer_addr(owner["run"]) == owner["storage"]
                     assert torch.all(owner["args"].f == owner["sentinel"]), (
                         "physical poll delivered an unresolved output"
                     )
                 expected_increment = 1 if st_platform == "a2a3" else 0
                 assert st_worker.run_stream_set_create_count == stream_sets + expected_increment
             # host_build_graph serves every bank's graph heap from the Worker's
-            # shared ScratchPool, so the per-slot runtime and staging addresses
+            # shared ScratchPool, so the per-run runtime and staging addresses
             # above are the ownership evidence; a per-bank heap base is not.
             # Both same-slot successors are admitted before any strong observation.
             while records:
                 record = records[-1]
                 chip_worker._wait_native_run(record["run"])
                 chip_worker._finalize_native_run(record["run"])
+                assert chip_worker.runtime_buffer_addr(record["run"]) == 0
                 _compare_outputs(record["args"], record["golden"], record["outputs"], self.RTOL, self.ATOL)
                 records.pop()
             st_worker.unregister(handle)

@@ -1935,9 +1935,9 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
         assert faults.publication_call_count() == 1
         assert faults.actual_publication_rc() == 0
         faults.set_publication_result(publication_function, 0)
-        receipt = (ctypes.c_uint64 * 2).from_address(run)
+        receipt = (ctypes.c_uint64 * 3).from_address(run)
         release_magic = receipt[0]
-        assert release_magic != 0 and receipt[1] == descriptor.run_epoch
+        assert release_magic != 0 and receipt[1:] == [ctx, run]
         for epoch in (1, 2):
             descriptor.run_epoch = epoch
             assert prepare(device_args) == 0
@@ -1966,7 +1966,7 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
             faults.force_current_device(-2)
             assert lib.simpler_finalize_run(ctx, run) == 0
             prepared = False
-            assert receipt[0] == release_magic and receipt[1] == descriptor.run_epoch
+            assert receipt[0] == release_magic and receipt[1:] == [ctx, run]
 
         host_value = ctypes.c_int32(11)
         host_args = arguments(ctypes.addressof(host_value), AddressSpace.HOST, TensorTransfer.NONE)

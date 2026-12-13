@@ -621,7 +621,7 @@ void ChipWorker::init(
         // RUNTIME_IMAGE classifies device storage, not this host allocation.
         const size_t runtime_size = get_runtime_size_fn_();
         const size_t runtime_alignment = get_runtime_alignment_fn_();
-        if (runtime_size < sizeof(uint64_t) || runtime_alignment < sizeof(void *) ||
+        if (runtime_size < kNativeRunPrepareReleaseBytes || runtime_alignment < sizeof(void *) ||
             (runtime_alignment & (runtime_alignment - 1)) != 0) {
             throw std::runtime_error("host runtime returned unsupported native-run storage size/alignment");
         }
@@ -1241,21 +1241,12 @@ RegionBanks ChipWorker::region_banks_for_slot(uint32_t slot_id) const {
     return pipeline_resource_banks_for_slot(pipeline_contract_, slot_id);
 }
 
-std::vector<uint64_t> ChipWorker::runtime_buffer_addrs() const {
+uint64_t ChipWorker::runtime_buffer_addr(const ChipWorkerNativeRun &run) const {
+    validate_execution_process();
     std::lock_guard<std::mutex> lk(native_run_mu_);
-    std::vector<uint64_t> addrs;
-    addrs.reserve(runtime_bufs_.size());
-    for (const auto &buf : runtime_bufs_)
-        addrs.push_back(reinterpret_cast<uint64_t>(buf.data()));
-    std::vector<uint64_t> epochs(runtime_bufs_.size(), 0);
-    for (const auto &run : native_runs_) {
-        const NativeRunEntry &entry = *run;
-        if (entry.run_epoch > epochs[entry.slot_id]) {
-            addrs[entry.slot_id] = reinterpret_cast<uint64_t>(entry.storage.data());
-            epochs[entry.slot_id] = entry.run_epoch;
-        }
-    }
-    return addrs;
+    const auto *entry = run.entry_.get();
+    if (inspect_native_run_locked(entry, NativeRunOp::InspectStorage) != LeaseStatus::Acquired) return 0;
+    return reinterpret_cast<uint64_t>(entry->storage.data());
 }
 
 uint64_t ChipWorker::arena_bank_gm_heap_base(uint32_t bank_id) const {
@@ -1506,9 +1497,12 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
                                          launch_depth_ > 1 ? 1u : 0u,
                                          provenance,
                                          ccu_workspace};
+    if (!reset_native_run_storage(run_storage, prepared->storage.size())) {
+        throw std::runtime_error("native prepare requires reusable storage " + format_native_run_identity(run));
+    }
     const int rc = prepare(device_ctx_, run_storage, callable_id, args, &config, &descriptor);
     if (rc != 0) {
-        const bool released = consume_released_preparation(run_storage, prepared->storage.size(), run_epoch);
+        const bool released = consume_released_preparation(run_storage, prepared->storage.size(), device_ctx_);
         if (rc == PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE) {
             throw PreparedRunIncompatible(
                 "native prepare requires depth-one fallback " + format_native_run_identity(run)
@@ -1746,6 +1740,7 @@ bool ChipWorker::native_run_op_admits_phase(NativeRunOp op, NativeRunPhase phase
         return phase == NativeRunPhase::LAUNCHED || phase == NativeRunPhase::REAPED;
     case NativeRunOp::Finalize:
     case NativeRunOp::QueryCompletion:
+    case NativeRunOp::InspectStorage:
         return phase == NativeRunPhase::PREPARED || phase == NativeRunPhase::LAUNCHED ||
                phase == NativeRunPhase::REAPED || phase == NativeRunPhase::CALLER_SUBMITTED;
     case NativeRunOp::Probe:
@@ -2163,12 +2158,18 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_entry(
 
     if (outcome.captured == nullptr) {
         entered_finalize = true;
+        const auto before = read_run_storage_tag(storage);
         try {
             finalize_rc = transfer ?
                               transfer_completed_run_fn_(device_ctx_, storage) :
                               finalize_run_fn_(
                                   device_ctx_, storage, deliver_outputs && (!persisted || persisted_rc == 0) ? 1 : 0
                               );
+            // A release marker already present at entry is noncanonical for a live run.
+            if (before != RunStorageTag::Noncanonical) {
+                outcome.no_submission_released =
+                    consume_released_preparation(storage, entry.storage.size(), device_ctx_);
+            }
         } catch (...) {
             outcome.captured = std::current_exception();
         }
@@ -2177,9 +2178,6 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_entry(
     // The tag is only meaningful for a call that returned. A throw out of the teardown says
     // nothing about how far it got — it may already have released resources while the tag still
     // reads as a live context — so that case is isolated rather than offered for a retry.
-    if (entered_finalize && outcome.captured == nullptr) {
-        outcome.no_submission_released = consume_released_preparation(storage, entry.storage.size(), entry.run_epoch);
-    }
     const RunStorageTag tag = entered_finalize ? read_run_storage_tag(storage) : RunStorageTag::Canonical;
     const bool threw = outcome.captured != nullptr;
     try {

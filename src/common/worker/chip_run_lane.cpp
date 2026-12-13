@@ -1588,6 +1588,14 @@ bool ChipRun::execution_ended() const {
     return run_->phase == ChipRunState::Phase::ENDED;
 }
 
+uint64_t ChipRun::runtime_buffer_addr() const {
+    if (lane_ == nullptr || run_ == nullptr) return 0;
+    lane_->validate_process();
+    std::unique_lock<std::mutex> lk(lane_->mu, std::try_to_lock);
+    if (!lk.owns_lock() || lane_->closed || lane_->worker == nullptr) return 0;
+    return lane_->worker->runtime_buffer_addr(run_->native_run);
+}
+
 bool ChipRun::lane_poisoned() const {
     if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();

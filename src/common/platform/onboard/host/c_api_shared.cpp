@@ -1957,7 +1957,7 @@ cleanup_failed_prepare(OnboardNativeRunContext *state, int execution_rc, bool th
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns, trace_attrs);
     if (validation_rc != 0) return validation_rc;
     if (resources_rc != 0) return resources_rc;
-    if (no_device_submission) publish_released_preparation(state, run_epoch);
+    if (no_device_submission) publish_released_preparation(state, runner);
     return execution_rc != 0 ? execution_rc : reclaim_rc;
 }
 
@@ -2013,8 +2013,15 @@ static int prepare_native_run(
             LOG_ERROR("simpler_prepare_run: could not release this thread's prepare ownership");
         }
     });
-    if (ctx == nullptr || runtime == nullptr || config == nullptr || descriptor == nullptr)
+    if (reinterpret_cast<uintptr_t>(runtime) % alignof(OnboardNativeRunContext) != 0) {
+        LOG_ERROR("simpler_prepare_run: runtime storage does not satisfy get_runtime_alignment()");
         return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    if (!reset_native_run_storage(runtime, sizeof(OnboardNativeRunContext))) {
+        LOG_ERROR("simpler_prepare_run: expected empty storage or a released preparation");
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    if (ctx == nullptr || config == nullptr || descriptor == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     // Against the grant this context was given, not a compile-time width: a set
     // exists because this context was granted it, so a slot past the grant names
     // no resource here rather than one that happens to be laid out.
@@ -2024,10 +2031,6 @@ static int prepare_native_run(
             "simpler_prepare_run: descriptor selects slot=%u bank=%u outside [0, %zu)", descriptor->pipeline_slot,
             descriptor->arena_bank, granted_sets
         );
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    if (reinterpret_cast<uintptr_t>(runtime) % alignof(OnboardNativeRunContext) != 0) {
-        LOG_ERROR("simpler_prepare_run: runtime storage does not satisfy get_runtime_alignment()");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     DeviceRunnerBase *runner = static_cast<DeviceRunnerBase *>(ctx);
@@ -2059,21 +2062,6 @@ static int prepare_native_run(
         LOG_ERROR("simpler_prepare_run: runner is unusable after a prior device failure");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    uint64_t magic = 0;
-    std::memcpy(&magic, runtime, sizeof(magic));
-    if (is_live_native_run_magic(magic)) {
-        LOG_ERROR("simpler_prepare_run: runtime already contains a prepared run; finalize it before reuse");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    if (magic != 0 && magic != kNativeRunPrepareReleasedMagic) {
-        LOG_ERROR("simpler_prepare_run: runtime storage was not zero-initialized before its first use");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-
-    // Placement construction starts with an empty tag even after a failed
-    // preparation whose release result has not been consumed by a raw caller.
-    if (magic == kNativeRunPrepareReleasedMagic) std::memset(runtime, 0, kNativeRunPrepareReleaseBytes);
-
     std::optional<DeviceRunnerBase::PrepareWorkspaceScope> workspace_scope;
     std::optional<HostDependencyCaptureScope> capture_scope;
     OnboardNativeRunContext *state = nullptr;
@@ -2164,7 +2152,7 @@ static int prepare_native_run(
 
         // Refuse before bind or diagnostic allocation, but only after this
         // attempt owns a validated carrier. Successful cleanup supplies the
-        // exact-epoch release proof the worker needs to keep its lane usable.
+        // release marker the worker needs to keep its lane usable.
         if (config->enable_dump_args != 0 && args_dump_capture_supported_impl() == 0) {
             LOG_ERROR(
                 "simpler_prepare_run: this runtime has no per-task argument capture, so the requested argument dump "
@@ -2376,7 +2364,7 @@ static int prepare_native_run(
         return 0;
     } catch (...) {
         if (state != nullptr) return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_INTERNAL, thread_attached);
-        publish_released_preparation(runtime, descriptor->run_epoch);
+        publish_released_preparation(runtime, ctx);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 }
@@ -3240,7 +3228,6 @@ static int finalize_native_run(
     const uint64_t trace_hid = state->trace_hid;
     const long long trace_start_ns = state->trace_start_ns;
     const uint64_t clock_log_offset = state->clock_log_offset;
-    const uint64_t run_epoch = state->descriptor.run_epoch;
     const bool no_submission = state->launch_not_started_proven;
     const bool never_submitted = !state->active_execution && (phase == NativeRunPhase::Prepared || no_submission);
     const std::string output_prefix = state->config.output_prefix;
@@ -3530,7 +3517,7 @@ static int finalize_native_run(
     if (reclaim_rc != 0) return reclaim_rc;
     if (result_release_rc != 0) return result_release_rc;
     if (l0_capture_rc != 0) return l0_capture_rc;
-    if (no_submission && !launched) publish_released_preparation(state, run_epoch);
+    if (no_submission && !launched) publish_released_preparation(state, ctx);
     return caller_diagnostics_rc;
 } catch (...) {
     return PTO_RUNTIME_ERR_INTERNAL;

@@ -3880,6 +3880,7 @@ NB_MODULE(_task_interface, m) {
         .def("abandon", &ChipRun::abandon, nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("launched", &ChipRun::launched)
         .def_prop_ro("_execution_ended", &ChipRun::execution_ended)
+        .def_prop_ro("_runtime_buffer_addr", &ChipRun::runtime_buffer_addr)
         .def_prop_ro("lane_poisoned", &ChipRun::lane_poisoned)
         .def_prop_ro("_owner_recovery_required", &ChipRun::owner_recovery_required)
         .def_prop_ro("preparation_disposition", &ChipRun::preparation_disposition)
@@ -4361,10 +4362,9 @@ NB_MODULE(_task_interface, m) {
             "does, no run is ordered behind another: those regions are released before the child's "
             "device reset."
         )
-        .def_prop_ro(
-            "runtime_buffer_addrs", &ChipWorker::runtime_buffer_addrs,
-            "Host Runtime staging buffer address of every copy the runtime's "
-            "PipelineContract asked for, in slot order."
+        .def(
+            "runtime_buffer_addr", &ChipWorker::runtime_buffer_addr, nb::arg("run"),
+            "Snapshot of the native run's host storage address, or zero when unavailable."
         )
         .def(
             "retained_temp_addr", &ChipWorker::retained_temp_addr, nb::arg("slot_id"),

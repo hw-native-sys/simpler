@@ -60,7 +60,6 @@ int g_wait_rc{0};
 int g_completion_rc{0};
 std::array<int, 2> g_launch_rc{};
 std::array<int, 2> g_prepare_rc{};
-std::array<uint64_t, 2> g_prepare_epochs{};
 std::array<bool, 2> g_joinable_boundary_requested{};
 int g_joined_rc{0};
 bool g_joined_throws{false};
@@ -79,7 +78,6 @@ int prepare_run(
 ) {
     g_slots[runtime] = descriptor->pipeline_slot;
     g_complete[descriptor->pipeline_slot] = false;
-    g_prepare_epochs[descriptor->pipeline_slot] = descriptor->run_epoch;
     g_joinable_boundary_requested[descriptor->pipeline_slot] = descriptor->joinable_boundary != 0;
     g_events.push_back("prepare" + std::to_string(descriptor->pipeline_slot));
     return g_prepare_rc[descriptor->pipeline_slot];
@@ -139,7 +137,6 @@ void prime_worker(ChipWorker &worker, unsigned launch_depth = 2) {
     g_completion_rc = 0;
     g_launch_rc = {};
     g_prepare_rc = {};
-    g_prepare_epochs = {};
     g_joinable_boundary_requested = {};
     g_joined_rc = 0;
     g_joined_throws = false;
@@ -288,9 +285,9 @@ TEST(ChipRunLaneJoinedLaunchTest, PeerBindingReportsTheSuccessorsPrepareRefusal)
     prime_worker(worker);
     ChipRunLane lane(worker);
     auto first = submit(lane, 30, 0, true, host_args());
-    worker.prepare_run_fn_ = [](void *, void *runtime, int32_t, const void *, const CallConfig *,
-                                const NativeRunDescriptor *descriptor) {
-        publish_released_preparation(runtime, descriptor->run_epoch);
+    worker.prepare_run_fn_ = [](void *ctx, void *runtime, int32_t, const void *, const CallConfig *,
+                                const NativeRunDescriptor *) {
+        publish_released_preparation(runtime, ctx);
         return -5;
     };
     auto second = submit(lane, 31, 1, false, host_args());
@@ -393,9 +390,9 @@ TEST(ChipRunLaneJoinedLaunchTest, CleanPrepareRefusalDoesNotReleaseAPredecessors
     ChipRunLane lane(worker);
     int caller;
     ChipRun first = lane.submit(1, device_args(), CallConfig{}, nullptr, 0, &caller);
-    worker.prepare_run_fn_ = [](void *, void *runtime, int32_t, const void *, const CallConfig *,
-                                const NativeRunDescriptor *descriptor) {
-        publish_released_preparation(runtime, descriptor->run_epoch);
+    worker.prepare_run_fn_ = [](void *ctx, void *runtime, int32_t, const void *, const CallConfig *,
+                                const NativeRunDescriptor *) {
+        publish_released_preparation(runtime, ctx);
         return -77;
     };
     EXPECT_THROW(lane.submit(1, device_args(), CallConfig{}, nullptr, 0, &caller), RunPreparationRefused);
@@ -417,7 +414,7 @@ TEST(ChipRunLaneJoinedLaunchTest, UnstartedSuccessorReleasesOnlyItsBorrowAndRetr
     g_joined_rc = -777;
     worker.finalize_run_fn_ = [](void *ctx, void *runtime, int deliver_outputs) {
         const int rc = finalize_run(ctx, runtime, deliver_outputs);
-        if (rc == 0 && slot_of(runtime) == 1) publish_released_preparation(runtime, g_prepare_epochs[1]);
+        if (rc == 0 && slot_of(runtime) == 1) publish_released_preparation(runtime, ctx);
         return rc;
     };
     EXPECT_THROW(lane.submit(1, device_args(), CallConfig{}, nullptr, 0, &caller), RunPreparationRefused);
@@ -1639,16 +1636,11 @@ TEST(ChipRunLaneJoinedLaunchTest, MissingOrStalePrepareReleaseKeepsItsBorrow) {
         ChipRunLane lane(worker);
         int caller;
         ChipRun first = lane.submit(1, device_args(), CallConfig{}, nullptr, 0, &caller);
-        worker.prepare_run_fn_ =
-            stale ?
-                +[](void *, void *runtime, int32_t, const void *, const CallConfig *,
-                    const NativeRunDescriptor *descriptor) {
-                    publish_released_preparation(runtime, descriptor->run_epoch - 1);
-                    return -77;
-                } :
-                +[](void *, void *, int32_t, const void *, const CallConfig *, const NativeRunDescriptor *) {
-                    return -77;
-                };
+        if (stale) publish_released_preparation(worker.runtime_bufs_[1].data(), worker.device_ctx_);
+        worker.prepare_run_fn_ = [](void *, void *, int32_t, const void *, const CallConfig *,
+                                    const NativeRunDescriptor *) {
+            return -77;
+        };
         try {
             lane.submit(1, device_args(), CallConfig{}, nullptr, 0, &caller);
             FAIL() << "unproven preparation must fail";

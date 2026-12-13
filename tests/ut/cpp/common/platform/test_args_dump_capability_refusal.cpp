@@ -16,9 +16,9 @@
  * The decision has two inputs — the request's `enable_dump_args`, and the
  * runtime's own `args_dump_capture_supported_impl` — and one place it is taken:
  * `simpler_prepare_run`, after carrier validation and ownership. These cases
- * pin: the request is refused as `PTO_RUNTIME_ERR_UNSUPPORTED` with no live carrier
- * left in the caller's storage and an exact-epoch release receipt, the four other owners are not terms in it, and
- * the same request on a runtime that answers yes prepares. A refusal that
+ * check that `PTO_RUNTIME_ERR_UNSUPPORTED` leaves a release receipt for the
+ * same storage and runner, that the other four owners are independent, and
+ * that the same request prepares on a supported runtime. A refusal that
  * instead arrived from the device would arrive after the run had executed and
  * held a diagnostic bank, and would leave a manifest that cannot be told from a
  * capture which found nothing.
@@ -260,13 +260,14 @@ TEST_F(ArgsDumpCapabilityRefusalTest, LeavesTheNoDiagnosticsPathAlone) {
     EXPECT_EQ(finalize(), 0);
 }
 
-TEST_F(ArgsDumpCapabilityRefusalTest, UnsupportedReceiptNamesOnlyThisEpochAndAllowsPrepareFlushClose) {
+TEST_F(ArgsDumpCapabilityRefusalTest, UnsupportedReceiptNamesOnlyItsRunnerAndAllowsPrepareFlushClose) {
     ASSERT_EQ(prepare(config_with(1, false)), PTO_RUNTIME_ERR_UNSUPPORTED);
     EXPECT_FALSE(carrier_present());
     EXPECT_EQ(runner.prepare_calls, 0);
-    EXPECT_FALSE(consume_released_preparation(storage.handle(), get_runtime_size(), 7702));
-    ASSERT_TRUE(consume_released_preparation(storage.handle(), get_runtime_size(), 7701));
-    EXPECT_FALSE(consume_released_preparation(storage.handle(), get_runtime_size(), 7701));
+    PreparableRunner other;
+    EXPECT_FALSE(consume_released_preparation(storage.handle(), get_runtime_size(), &other));
+    ASSERT_TRUE(consume_released_preparation(storage.handle(), get_runtime_size(), &runner));
+    EXPECT_FALSE(consume_released_preparation(storage.handle(), get_runtime_size(), &runner));
     ASSERT_EQ(prepare(CallConfig{}, 7702), 0);
     EXPECT_EQ(runner.prepare_calls, 1);
     ASSERT_EQ(finalize(), 0);
@@ -275,12 +276,25 @@ TEST_F(ArgsDumpCapabilityRefusalTest, UnsupportedReceiptNamesOnlyThisEpochAndAll
     EXPECT_EQ(finalize_device(&runner), 0);
 }
 
+TEST_F(ArgsDumpCapabilityRefusalTest, EarlyRefusalCannotReuseAPreviousRelease) {
+    ASSERT_EQ(prepare(config_with(1, false)), PTO_RUNTIME_ERR_UNSUPPORTED);
+    NativeRunDescriptor invalid{};
+    invalid.pipeline_slot = 1;
+    invalid.run_epoch = 7701;
+    const CallConfig config{};
+    EXPECT_EQ(
+        simpler_prepare_run(&runner, storage.handle(), kCallableId, nullptr, &config, &invalid),
+        PTO_RUNTIME_ERR_INTERNAL
+    );
+    EXPECT_FALSE(consume_released_preparation(storage.handle(), get_runtime_size(), &runner));
+}
+
 TEST_F(ArgsDumpCapabilityRefusalTest, UnsupportedRequestPreservesLiveCarrierWithoutReleaseProof) {
     ASSERT_EQ(prepare(CallConfig{}), 0);
     const auto before = storage.bytes;
     EXPECT_EQ(prepare(config_with(1, false), 7702), PTO_RUNTIME_ERR_INTERNAL);
     EXPECT_EQ(storage.bytes, before);
-    EXPECT_FALSE(consume_released_preparation(storage.handle(), get_runtime_size(), 7702));
+    EXPECT_FALSE(consume_released_preparation(storage.handle(), get_runtime_size(), &runner));
     EXPECT_TRUE(carrier_present());
     RuntimeStorage other;
     NativeRunDescriptor descriptor{};
@@ -290,7 +304,7 @@ TEST_F(ArgsDumpCapabilityRefusalTest, UnsupportedRequestPreservesLiveCarrierWith
         simpler_prepare_run(&runner, other.handle(), kCallableId, nullptr, &unsupported, &descriptor),
         PTO_RUNTIME_ERR_INTERNAL
     );
-    EXPECT_FALSE(consume_released_preparation(other.handle(), get_runtime_size(), 7702));
+    EXPECT_FALSE(consume_released_preparation(other.handle(), get_runtime_size(), &runner));
     EXPECT_EQ(storage.bytes, before);
     EXPECT_EQ(finalize(), 0);
 }
@@ -316,13 +330,13 @@ TEST_F(ArgsDumpCapabilityRefusalTest, UnsupportedRequestDoesNotCertifyInvalidSto
         PTO_RUNTIME_ERR_INTERNAL
     );
     EXPECT_EQ(storage.bytes, untouched);
-    EXPECT_FALSE(consume_released_preparation(storage.handle(), get_runtime_size(), 7701));
+    EXPECT_FALSE(consume_released_preparation(storage.handle(), get_runtime_size(), &runner));
     const uint64_t foreign = 0x12345678;
     std::memcpy(storage.handle(), &foreign, sizeof(foreign));
     const auto foreign_storage = storage.bytes;
     EXPECT_EQ(prepare(config), PTO_RUNTIME_ERR_INTERNAL);
     EXPECT_EQ(storage.bytes, foreign_storage);
-    EXPECT_FALSE(consume_released_preparation(storage.handle(), get_runtime_size(), 7701));
+    EXPECT_FALSE(consume_released_preparation(storage.handle(), get_runtime_size(), &runner));
     EXPECT_EQ(runner.prepare_calls, 0);
 }
 
@@ -330,7 +344,7 @@ TEST_F(ArgsDumpCapabilityRefusalTest, UnsupportedCleanupFailureDoesNotPublishRel
     g_release_rc = -77;
     EXPECT_EQ(prepare(config_with(1, false)), -77);
     EXPECT_FALSE(carrier_present());
-    EXPECT_FALSE(consume_released_preparation(storage.handle(), get_runtime_size(), 7701));
+    EXPECT_FALSE(consume_released_preparation(storage.handle(), get_runtime_size(), &runner));
     EXPECT_EQ(runner.prepare_calls, 0);
 }
 

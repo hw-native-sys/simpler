@@ -32,6 +32,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "call_config.h"
@@ -118,12 +119,11 @@ std::vector<int> g_poll_rc;
 std::vector<int> g_wait_rc;
 std::vector<int> g_finalize_rc;
 std::vector<bool> g_finalize_no_submission;
-std::vector<uint64_t> g_epochs;
 std::vector<size_t> g_prepare_count;
 std::vector<std::array<int32_t, 2>> g_host_controls;
 std::vector<uint64_t> g_control_scalars;
 std::multiset<uint64_t> g_span_borrows;
-std::unordered_map<void *, uint64_t> g_caller_owned_loans;
+std::unordered_set<void *> g_caller_owned_loans;
 std::vector<bool> g_reject_first_prepare;
 size_t g_poll_count{0};
 size_t g_completion_wait_count{0};
@@ -148,11 +148,10 @@ std::vector<std::string> g_events;
 uint32_t slot_of(void *runtime) { return g_slots.at(runtime); }
 
 int prepare_run(
-    void *, void *runtime, int32_t, const void *arguments, const CallConfig *, const NativeRunDescriptor *descriptor
+    void *ctx, void *runtime, int32_t, const void *arguments, const CallConfig *, const NativeRunDescriptor *descriptor
 ) {
     g_slots[runtime] = descriptor->pipeline_slot;
     g_complete[descriptor->pipeline_slot] = false;
-    g_epochs[descriptor->pipeline_slot] = descriptor->run_epoch;
     g_events.push_back("prepare" + std::to_string(descriptor->pipeline_slot));
     ++g_prepare_count[descriptor->pipeline_slot];
     const auto &args = *static_cast<const ChipStorageTaskArgs *>(arguments);
@@ -168,7 +167,7 @@ int prepare_run(
         return PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE;
     }
     if (g_prepare_rc[descriptor->pipeline_slot] != 0 && g_prepare_release_proven) {
-        publish_released_preparation(runtime, descriptor->run_epoch);
+        publish_released_preparation(runtime, ctx);
     }
     return g_prepare_rc[descriptor->pipeline_slot];
 }
@@ -217,11 +216,11 @@ int wait_run_completion(void *, void *runtime) {
     return 0;
 }
 
-int finalize_run(void *, void *runtime, int) {
+int finalize_run(void *ctx, void *runtime, int) {
     const uint32_t slot = slot_of(runtime);
     g_events.push_back("finalize" + std::to_string(slot));
     if (g_finalize_no_submission[slot] && g_finalize_rc[slot] == 0) {
-        publish_released_preparation(runtime, g_epochs[slot]);
+        publish_released_preparation(runtime, ctx);
     }
     if (g_finalize_rc[slot] == 0) g_caller_owned_loans.erase(runtime);
     return g_finalize_rc[slot];
@@ -244,7 +243,6 @@ void prime_worker(ChipWorker &worker, size_t depth = 2) {
     g_wait_rc.assign(depth, {});
     g_finalize_rc.assign(depth, {});
     g_finalize_no_submission.assign(depth, {});
-    g_epochs.assign(depth, {});
     g_prepare_count.assign(depth, {});
     g_host_controls.assign(depth, {});
     g_control_scalars.assign(depth, {});
@@ -307,7 +305,7 @@ void prime_capture_worker(ChipWorker &worker, size_t depth = 2) {
         g_events.push_back("stream_launch" + std::to_string(slot));
         const auto loan = g_span_borrows.find(static_cast<uint64_t>(slot) + 1);
         if (g_launch_rc[slot] == 0 && loan != g_span_borrows.end()) {
-            g_caller_owned_loans.emplace(runtime, g_epochs[slot]);
+            g_caller_owned_loans.emplace(runtime);
             g_span_borrows.erase(loan);
         }
         return g_launch_rc[slot];
@@ -1113,6 +1111,7 @@ TEST(ChipRunLaneTest, DoneReturnsPendingWhileAnotherObserverHoldsTheLane) {
         });
     }
     auto poller = std::async(std::launch::async, [&] {
+        EXPECT_EQ(run.runtime_buffer_addr(), 0u);
         return run.done();
     });
     const auto polled = poller.wait_for(std::chrono::seconds(5));
@@ -1399,6 +1398,31 @@ TEST(ChipRunLaneTest, MissingUnstartedReleaseProofKeepsTheFailurePoisoned) {
     worker.finalize();
 }
 
+TEST(ChipRunLaneTest, FinalizeMustPublishItsOwnNoSubmissionProof) {
+    ChipWorker worker;
+    prime_worker(worker);
+    ChipRunLane lane(worker);
+    worker.launch_run_fn_ = [](void *context, void *storage) {
+        publish_released_preparation(storage, context);
+        return -6;
+    };
+    g_poll_rc[0] = SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+    g_finalize_rc[0] = -7;
+    ChipRun failed = submit(lane, 101, 0);
+    try {
+        failed.wait_until(ChipRunLane::Deadline::max());
+        FAIL() << "the launch failed";
+    } catch (const RunPreparationRefused &) {
+        FAIL() << "a marker preceding finalize certified failed cleanup";
+    } catch (const std::runtime_error &) {}
+    EXPECT_TRUE(lane.poisoned());
+    EXPECT_THROW(lane.close(), std::runtime_error);
+    EXPECT_TRUE(worker.has_isolated_native_run());
+    // This fake runtime has no live resources or owner-reset entry.
+    worker.native_runs_.clear();
+    worker.finalize();
+}
+
 TEST(ChipRunLaneTest, ExpiredWaitLeavesTheRunLive) {
     ChipWorker worker;
     prime_worker(worker);
@@ -1674,16 +1698,28 @@ TEST(ChipRunLaneTest, TerminalHostRecoveryRetainsUnstoppedCcuResources) {
     worker.finalize();
 }
 
-TEST(ChipRunLaneTest, ReleasedPrepareReceiptIsBoundToOneEpochAndConsumedOnce) {
-    alignas(8) uint64_t storage[2]{};
-    publish_released_preparation(storage, 7);
-    EXPECT_FALSE(consume_released_preparation(storage, sizeof(storage), 8));
-    EXPECT_FALSE(consume_released_preparation(storage, sizeof(uint64_t), 7));
-    EXPECT_TRUE(consume_released_preparation(storage, sizeof(storage), 7));
-    EXPECT_FALSE(consume_released_preparation(storage, sizeof(storage), 7));
-    EXPECT_EQ(storage[0], 0u);
-    EXPECT_EQ(storage[1], 0u);
-    EXPECT_FALSE(consume_released_preparation(nullptr, sizeof(storage), 7));
+TEST(ChipRunLaneTest, ReleaseProofBelongsToOneContextAndStorageAndIsConsumedOnce) {
+    std::array<unsigned char, kNativeRunPrepareReleaseBytes> storage{};
+    int owner, other;
+    EXPECT_FALSE(reset_native_run_storage(storage.data(), storage.size() - 1));
+    EXPECT_FALSE(consume_released_preparation(storage.data(), storage.size(), &owner));
+    publish_released_preparation(storage.data(), &owner);
+    auto copy = storage;
+    EXPECT_FALSE(consume_released_preparation(copy.data(), copy.size(), &owner));
+    EXPECT_FALSE(consume_released_preparation(storage.data(), storage.size(), &other));
+    EXPECT_FALSE(consume_released_preparation(storage.data(), storage.size() - 1, &owner));
+    EXPECT_TRUE(consume_released_preparation(storage.data(), storage.size(), &owner));
+    EXPECT_FALSE(consume_released_preparation(storage.data(), storage.size(), &owner));
+    EXPECT_EQ(storage, decltype(storage){});
+    EXPECT_FALSE(consume_released_preparation(nullptr, storage.size(), &owner));
+}
+
+TEST(ChipRunLaneTest, PreparingStoragePreservesLiveAndUnknownTags) {
+    for (const uint64_t tag : {kNativeRunContextMagic, kNativeRunContextRetainedMagic, UINT64_C(23)}) {
+        NativePreparationRelease storage{tag, nullptr, nullptr};
+        EXPECT_FALSE(reset_native_run_storage(&storage, sizeof(storage)));
+        EXPECT_EQ(storage.magic, tag);
+    }
 }
 
 namespace {
@@ -1917,6 +1953,8 @@ TEST(ChipRunLaneTest, CallerOwnedRunLeavesItsSlotAvailableForEagerExecution) {
     worker->submit_caller_owned_run(1, device_args(), CallConfig{}, reinterpret_cast<void *>(1), model);
     EXPECT_THROW(model.activate(), std::logic_error);
     EXPECT_THROW(model.abandon(), std::logic_error);
+    const auto recorded = model.runtime_buffer_addr();
+    EXPECT_NE(recorded, 0u);
     const auto before = g_events;
     std::optional<ChipRun> eager;
     try {
@@ -1925,8 +1963,13 @@ TEST(ChipRunLaneTest, CallerOwnedRunLeavesItsSlotAvailableForEagerExecution) {
         ADD_FAILURE() << error.what();
     }
     if (eager) {
+        EXPECT_NE(eager->runtime_buffer_addr(), 0u);
+        EXPECT_NE(eager->runtime_buffer_addr(), recorded);
+        EXPECT_EQ(model.runtime_buffer_addr(), recorded);
         g_complete[0] = true;
         EXPECT_TRUE(eager->wait_until(ChipRun::Clock::now()));
+        EXPECT_EQ(eager->runtime_buffer_addr(), 0u);
+        EXPECT_EQ(model.runtime_buffer_addr(), recorded);
         EXPECT_EQ(g_polled_slots, (std::vector<uint32_t>{0, 0}));
         EXPECT_EQ(
             std::vector<std::string>(g_events.begin() + before.size(), g_events.end()),
@@ -1939,7 +1982,9 @@ TEST(ChipRunLaneTest, CallerOwnedRunLeavesItsSlotAvailableForEagerExecution) {
         model.finalize_after_last_use();
     });
     EXPECT_TRUE(model.done());
+    EXPECT_EQ(model.runtime_buffer_addr(), 0u);
     worker->finalize();
+    EXPECT_EQ(model.runtime_buffer_addr(), 0u);
 }
 
 TEST(ChipRunLaneTest, FullLiveGrantBesideRetainedModelsRefusesWithoutProgress) {

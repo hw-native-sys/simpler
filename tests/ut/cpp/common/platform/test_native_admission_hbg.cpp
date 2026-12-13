@@ -946,7 +946,8 @@ TEST_F(NativeAdmissionTest, UnsupportedArgsDumpReleasesExactAttemptBeforeValidRu
     EXPECT_EQ(runner.reservations(), 0u);
     EXPECT_FALSE(runner.holds_epoch(10));
     EXPECT_EQ(runner.plan(0).phase, AutoAdmissionState::Phase::None);
-    EXPECT_FALSE(consume_released_preparation(rejected.storage, get_runtime_size(), 11));
+    Runner other;
+    EXPECT_FALSE(consume_released_preparation(rejected.storage, get_runtime_size(), &other));
     ASSERT_TRUE(rejected.consume_release());
     EXPECT_FALSE(rejected.consume_release());
     EXPECT_TRUE(rejected.empty());

@@ -351,12 +351,16 @@ eager calls. Captured-graph ownership remains a separate requirement.
 
 A failed preparation is a distinct terminal outcome. Only a rollback that
 released its bindings, execution preparation and saved resource plan publishes
-its host-slot release marker with the attempt's run_epoch. ChipWorker consumes
-that exact epoch and reports `RunPreparationRefused`. The lane releases that
-run's caller borrow, and Python releases that invocation's source reservation.
-Unknown or stale release state retains borrows and poisons lane admission;
-carrier destruction alone is not release evidence. Resource-wait flow control
-keeps its existing live plan and is not a terminal release verdict.
+a release marker in the destroyed host carrier. The call owns its storage
+exclusively. ChipWorker checks the original context and storage addresses and
+consumes the marker once before it can return the storage to the slot. A new
+prepare discards an unconsumed marker before descriptor checks. A copied
+marker, an uncertain cleanup or zeroed storage cannot prove input release.
+
+On a proven refusal, ChipWorker reports `RunPreparationRefused`, the lane
+releases that run's caller borrow and Python releases that invocation's source
+reservation. Unknown release state retains borrows and poisons lane admission.
+A resource wait keeps the live plan and its borrows for retry.
 
 A launch setup failure uses the same release verdict only after an explicit
 `NotStarted` result and successful finalize. The platform clears this proof
@@ -521,6 +525,13 @@ the slot's staging alias frees no memory. The next call obtains backing through
 the same workspace allocator and budget. Live-call facts remain until their IO
 and bindings end; they are not an automatic result cache or a new depth quota.
 Ordinary finalized carriers and idle result allocations remain reusable.
+
+For diagnostics, `ChipWorker.runtime_buffer_addr(run)` reads the carrier of that
+native run under the worker lock. A submitted `ChipRun` queries its own native
+handle under the lane lock. The address follows the call through slot reuse
+and physical completion. An empty, foreign, busy, isolated or finalized handle
+returns zero. A snapshot holds no lease, so a reader must keep the run from
+being finalized while dereferencing its address.
 
 For direct L2 calls, `RunHandle.done` reports own execution completion or an
 already cached terminal failure. A known true value stays true while a later
