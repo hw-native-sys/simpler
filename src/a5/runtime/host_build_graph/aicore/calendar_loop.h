@@ -1401,6 +1401,20 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             percounter_prefetch_l2_records(cfg, i + 1 < row_count);
             reinterpret_cast<__gm__ PercounterWindowTiming *>(cfg.task_records)[*cfg.profile_task_count].bind_begin = 0;
         }
+#if defined(__CCE_AICORE__)
+        if constexpr (PlainCalls) {
+            // A forward scan can span several Scalar cache lines. Start the
+            // metadata loads while binding this call, within its phase.
+            if ((flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR) && !boundaries.count &&
+                row_count - i > CALENDAR_WINDOW_SIZE) {
+                constexpr uint32_t rows_per_line = CALENDAR_PREFETCH_LINE_BYTES / sizeof(CalendarExecutionRow);
+                static_assert(2 * rows_per_line < CALENDAR_WINDOW_SIZE);
+                auto *next = const_cast<__gm__ CalendarExecutionRow *>(row + 1);
+                dc_preload(reinterpret_cast<__gm__ uint64_t *>(next + rows_per_line), 0);
+                dc_preload(reinterpret_cast<__gm__ uint64_t *>(next + 2 * rows_per_line), 0);
+            }
+        }
+#endif
         const uint64_t row_begin = percounter_task_event_clock<compact_l2>(cfg);
         const uint32_t row_ordinal = i - phase_begin + 1;
         const uint32_t mix_delta = call_prepared ? next_metadata.mix_delta : load_mix_delta(row, flags);
