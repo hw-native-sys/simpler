@@ -825,9 +825,16 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     return total_tasks;
 }
 
+// Even empty packed buffers need a base to rebase onto. The last buffer's
+// accesses may extend into the padding up to the arena's next alignment boundary.
+uint64_t required_heap_span(uint64_t bytes) {
+    return CHIP_ALIGN_UP(std::max<uint64_t>(bytes, CHIP_ALIGN_SIZE), DeviceArena::kDefaultBaseAlign);
+}
+
 int32_t run_host_orchestration(
     Runtime *runtime, const HostApi *api, HostTensorAccessor &tensor_access, RuntimeContext *rt, uint64_t sm_size,
-    uint64_t task_capacity, void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan
+    uint64_t task_capacity, uint64_t heap_capacity, void *host_orch_func_ptr, const ChipTaskArgs &orch_l2,
+    HostPreparePlan &plan
 ) {
     // The dep_gen graph belongs to the orchestration that is about to run.
     dep_gen_host_graph_begin_capture();
@@ -1024,9 +1031,13 @@ int32_t run_host_orchestration(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
+    // A Graph execution tail can end between arena alignment boundaries.
+    // Test the raw fallback against the same span bind will commit.
+    const uint64_t raw_required_bytes = required_heap_span(orchestrator.task_allocator.heap_used_bytes());
     simpler::hbg::HeapPlanStats heap_stats;
     if (!simpler::hbg::plan_and_rewrite_host_heap(
-            orchestrator, total_tasks, {/*respect_early_dispatch=*/true}, &heap_stats
+            orchestrator, total_tasks, simpler::hbg::HeapPlanOptions::for_bind(raw_required_bytes, heap_capacity),
+            &heap_stats
         )) {
         LOG_ERROR("host-orch: failed to plan the tensor heap");
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -1082,31 +1093,19 @@ int32_t run_host_orchestration(
     // configured fixed capacity before committing any device heap or image.
     // The compact shared-memory image is the only per-run tail in the device
     // arena. GraphExecution is initialized later in each outer Graph heap.
-    // A graph whose every output is caller-owned allocates nothing, but its tasks
-    // still carry the window's base as their zero-length packed buffer, so the
-    // region has to exist for that address to be rebasable. Asking for 0 would
-    // release it and leave acquire_pooled_gm_heap with nothing to return.
-    //
-    // Rounded up to the region's base alignment: the committed span then ends on the
-    // same boundary it starts on, so an access at the tail of the last packed buffer
-    // stays inside the region even when its width exceeds the bytes that buffer
-    // asked for.
-    const uint64_t heap_bytes = CHIP_ALIGN_UP(
-        std::max<uint64_t>(heap_stats.planned_heap_bytes, CHIP_ALIGN_SIZE), DeviceArena::kDefaultBaseAlign
-    );
     plan.host_sm = host_sm;
     plan.sm_size = sm_size;
     plan.task_capacity = task_capacity;
-    plan.heap_bytes = heap_bytes;
+    plan.heap_bytes = required_heap_span(heap_stats.planned_heap_bytes);
     plan.image_bytes = image_bytes;
     plan.total_tasks = total_tasks;
     plan.bind_usage = bind_usage;
     LOG_TIMING(
         "host-orch: heap_plan tasks=%d buffers=%u reused=%u raw=%" PRIu64 " planned=%" PRIu64 " plan_us=%" PRIu64
-        " estimated_host_bytes=%" PRIu64 " fallback=%u",
+        " estimated_host_bytes=%" PRIu64 " fallback=%u placement_cache_hit=%u",
         total_tasks, heap_stats.buffer_count, heap_stats.reused_buffer_count, heap_stats.raw_heap_bytes,
         heap_stats.planned_heap_bytes, heap_stats.plan_ns / 1000u, heap_stats.estimated_host_bytes,
-        heap_stats.fell_back_to_raw ? 1u : 0u
+        heap_stats.fell_back_to_raw ? 1u : 0u, heap_stats.placement_cache_hit ? 1u : 0u
     );
     LOG_INFO(
         "host-orch: submitted %d tasks on host heap_raw=%" PRIu64 " heap_planned=%" PRIu64 " plan_us=%" PRIu64
@@ -1571,7 +1570,8 @@ extern "C" int bind_callable_to_runtime_impl(
         ChipTaskArgs orch_l2;
         orch_l2.create_from_entry_storage(runtime->get_orch_args());
         int32_t total_tasks = run_host_orchestration(
-            runtime, api, tensor_access, &orch_rt, sm_size, task_capacity, host_orch_func_ptr, orch_l2, *plan
+            runtime, api, tensor_access, &orch_rt, sm_size, task_capacity, heap_capacity, host_orch_func_ptr, orch_l2,
+            *plan
         );
         const BindPhaseMark view_close_phase = bind_phase_begin();
         tensor_access.close();
