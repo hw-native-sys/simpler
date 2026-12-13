@@ -1010,11 +1010,12 @@ struct CalendarLocalCall {
     uint16_t block;
     uint16_t blocks;
     uint16_t barriers;
+    uint16_t peer_release;
 };
 static_assert(sizeof(CalendarLocalCall) == 32);
 
-// One small stack window is reused across the lane. Control rows and software
-// waits remain in the ordinary interpreter and delimit each run.
+// Carry a small release-only MIX join in the spare space of a bound call.
+// Control rows, software fan-ins and joins with arrivals still end a run.
 inline constexpr uint32_t CALENDAR_WINDOW_SIZE = 12;
 struct CalendarLaunchWindow {
     static constexpr uint32_t local_replicas = CALENDAR_DISPATCH_REPLICAS / PLATFORM_NUM_DIES;
@@ -1032,9 +1033,12 @@ static inline __aicore__ bool percounter_window_row(const __gm__ CalendarExecuti
                                  CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER;
     if ((flags & helpers) || row.wait_count) return false;
     if (flags & CALENDAR_EXEC_ZERO_MIX_DELTA) return true;
-    // A packed release-only leader has no incoming local ordinal.
     const auto word = row.mix_delta;
-    return word > CALENDAR_JOIN_RELEASE && word < (1U << CALENDAR_JOIN_PAYLOAD_SHIFT);
+    if (!(word & CALENDAR_JOIN_TAG) || !(word & CALENDAR_JOIN_RELEASE)) return false;
+    if (word < (1U << CALENDAR_JOIN_PAYLOAD_SHIFT)) return true;
+    // A receiver must observe its peer before publishing entry to a
+    // hardware group. Leave combined waits in the normal interpreter.
+    return word <= UINT16_MAX && !(flags & CALENDAR_EXEC_BARRIER_RECEIVE);
 }
 
 // Start filling the dispatch cache once the rows belong to this phase.
@@ -1097,7 +1101,12 @@ static inline __aicore__ uint32_t percounter_bind_window(
         call.block = row.block_index;
         call.blocks = row.block_count;
         call.barriers = static_cast<uint16_t>(tag & ~CALENDAR_DISPATCH_OFFSET_MASK);
-        if (!(row.flags & CALENDAR_EXEC_ZERO_MIX_DELTA)) call.barriers |= CALENDAR_LOCAL_RELEASE;
+        call.peer_release = 0;
+        if (!(row.flags & CALENDAR_EXEC_ZERO_MIX_DELTA)) {
+            const uint32_t word = row.mix_delta;
+            if (word < (1U << CALENDAR_JOIN_PAYLOAD_SHIFT)) call.barriers |= CALENDAR_LOCAL_RELEASE;
+            else call.peer_release = static_cast<uint16_t>(word);
+        }
         if constexpr (Trace) {
             entries[i] = percounter_order_entry(binding->profile_task_id, call.block, call.blocks);
             auto &out = reinterpret_cast<__gm__ PercounterWindowTiming *>(
@@ -1113,7 +1122,7 @@ static inline __aicore__ uint32_t percounter_bind_window(
 template <bool Trace = false>
 static inline __aicore__ bool percounter_issue_window(
     const LaneConfig &cfg, const CalendarLocalCall *calls, uint32_t count, bool last, CalendarBarrierKind signaled,
-    const uint64_t *entries = nullptr, uint32_t row_index = 0, uint32_t first_sequence = 1
+    const uint64_t *entries = nullptr, uint32_t row_index = 0, uint32_t first_sequence = 1, uint32_t sequence_base = 0
 ) {
 #if defined(__DAV_CUBE__)
     constexpr bool cube = true;
@@ -1128,6 +1137,16 @@ static inline __aicore__ bool percounter_issue_window(
             cfg.profile_wait = {};
         }
         const auto &local = calls[i];
+        if (const uint32_t packed = local.peer_release) {
+            const uint32_t leader = (packed & CALENDAR_JOIN_TAG) - 1;
+            const uint32_t release = sequence_base + (packed >> CALENDAR_JOIN_PAYLOAD_SHIFT);
+            const uint64_t begin = Trace ? get_sys_cnt_aicore() : 0;
+            if (!percounter_calendar_wait(cfg, [&]() __aicore__ {
+                    return percounter_ssbuf_load_field(&cfg.ssbuf->mix.release[leader]) >= release;
+                }))
+                return false;
+            if constexpr (Trace) percounter_confirm_l2_wait(cfg, begin, PercounterWaitSource::MixRelease);
+        }
         const auto entry = calendar_decode_barrier(local.barriers & CALENDAR_BARRIER_TAG_MASK, cube, true);
         const auto prefix_kind = percounter_calendar_prefix(local.barriers, cube);
         const bool prefix = (local.barriers & CALENDAR_MIX_PREFIX) && (!cube || entry != CalendarBarrierKind::None);
@@ -1234,7 +1253,7 @@ template <bool Trace>
 static inline __aicore__ bool percounter_execute_call_window(
     const LaneConfig &cfg, const __gm__ uint8_t *base, const __gm__ CalendarExecutionRow *rows, uint32_t count,
     bool last, CalendarBarrierKind signaled, uint64_t prefetched_entry, bool arguments_prefetched,
-    CalendarSyncState &boundaries, uint32_t row_index, uint32_t first_sequence
+    CalendarSyncState &boundaries, uint32_t row_index, uint32_t first_sequence, uint32_t sequence_base
 ) {
     CalendarLocalCall calls[CALENDAR_WINDOW_SIZE];
     // The binding phase records the identity while its dispatch line is
@@ -1254,7 +1273,9 @@ static inline __aicore__ bool percounter_execute_call_window(
         );
         return false;
     }
-    return percounter_issue_window<Trace>(cfg, calls, count, last, signaled, entries, row_index, first_sequence);
+    return percounter_issue_window<Trace>(
+        cfg, calls, count, last, signaled, entries, row_index, first_sequence, sequence_base
+    );
 }
 #endif
 
@@ -1363,7 +1384,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                     if (!percounter_execute_call_window<compact_l2>(
                             cfg, dispatch_base, row, count, !PlainCalls || i + count == lane.business_end,
                             signaled_entry, successor_prefetched_entry, successor_arguments_prefetched, boundaries, i,
-                            sequence_base + i - phase_begin + 1
+                            sequence_base + i - phase_begin + 1, sequence_base
                         ))
                         return false;
                     // The window has acquired the prior release and fenced its last output.
