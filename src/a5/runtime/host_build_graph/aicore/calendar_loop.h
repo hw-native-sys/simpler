@@ -1021,7 +1021,6 @@ static_assert(sizeof(CalendarLocalCall) == 32);
 
 // Carry a compact MIX follower or a release-only leader in a bound call.
 // Control rows, software fan-ins and leaders awaiting peers end a run.
-inline constexpr uint32_t CALENDAR_WINDOW_SIZE = 12;
 struct CalendarLaunchWindow {
     static constexpr uint32_t local_replicas = CALENDAR_DISPATCH_REPLICAS / PLATFORM_NUM_DIES;
     CalendarLocalCall calls[CALENDAR_WINDOW_SIZE];
@@ -1032,24 +1031,6 @@ struct CalendarLaunchWindow {
 };
 
 inline constexpr uint16_t CALENDAR_LOCAL_RELEASE = 1U << 6;
-static inline __aicore__ bool percounter_window_row(const __gm__ CalendarExecutionRow &row) {
-    const uint16_t flags = row.flags;
-    constexpr uint16_t helpers = CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_PREDICATE | CALENDAR_EXEC_FANIN |
-                                 CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER;
-    if ((flags & helpers) || row.wait_count) return false;
-    if (flags & CALENDAR_EXEC_ZERO_MIX_DELTA) return true;
-    const auto word = row.mix_delta;
-    const uint32_t tag = word & CALENDAR_JOIN_TAG;
-    if (!tag) return false;
-    if (word < (1U << CALENDAR_JOIN_PAYLOAD_SHIFT)) return (word & CALENDAR_JOIN_RELEASE) != 0;
-    // A compact follower needs only the leader's ordinal. An ordinary
-    // leader still interprets the arrival list for its two peers.
-    if (!(word & CALENDAR_JOIN_RELEASE) && tag - 1 == (flags & CALENDAR_EXEC_ROLE_MASK)) return false;
-    // A receiver must observe its peer before publishing entry to a
-    // hardware group. Leave combined waits in the normal interpreter.
-    return word <= UINT16_MAX && !(flags & CALENDAR_EXEC_BARRIER_RECEIVE);
-}
-
 // Start filling the dispatch cache once the rows belong to this phase.
 // A scan only reads immutable metadata and issues preloads, never a call.
 template <bool Trace>

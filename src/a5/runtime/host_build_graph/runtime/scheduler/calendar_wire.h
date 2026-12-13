@@ -211,6 +211,30 @@ struct alignas(16) CalendarExecutionRow {
     uint16_t flags;
 };
 
+inline constexpr uint32_t CALENDAR_WINDOW_SIZE = 12;
+
+#if defined(__CCE_AICORE__)
+static inline __aicore__ bool percounter_window_row(const __gm__ CalendarExecutionRow &row) {
+#else
+inline bool percounter_window_row(const CalendarExecutionRow &row) {
+#endif
+    const uint16_t flags = row.flags;
+    constexpr uint16_t helpers = CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_PREDICATE | CALENDAR_EXEC_FANIN |
+                                 CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER;
+    if ((flags & helpers) || row.wait_count) return false;
+    if (flags & CALENDAR_EXEC_ZERO_MIX_DELTA) return true;
+    const auto word = row.mix_delta;
+    const uint32_t tag = word & CALENDAR_JOIN_TAG;
+    if (!tag) return false;
+    if (word < (1U << CALENDAR_JOIN_PAYLOAD_SHIFT)) return (word & CALENDAR_JOIN_RELEASE) != 0;
+    // A compact follower needs only the leader's ordinal. An ordinary
+    // leader still interprets the arrival list for its two peers.
+    if (!(word & CALENDAR_JOIN_RELEASE) && tag - 1 == (flags & CALENDAR_EXEC_ROLE_MASK)) return false;
+    // A receiver must observe its peer before publishing entry to a
+    // hardware group. Leave combined waits in the normal interpreter.
+    return word <= UINT16_MAX && !(flags & CALENDAR_EXEC_BARRIER_RECEIVE);
+}
+
 #if !defined(__CCE_AICORE__)
 // A follower needs one 29-bit leader ordinal. A leader needs the two
 // peer ordinals (14 and 15 bits) in ascending lane order. A zero result
