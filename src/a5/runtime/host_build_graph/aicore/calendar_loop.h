@@ -695,8 +695,8 @@ inline __aicore__ bool percounter_wait_cube_progress(const LaneConfig &cfg, uint
 template <bool PlainL0>
 inline __aicore__ bool percounter_calendar_enter(
     const LaneConfig &cfg, const __gm__ CalendarLocalJoin *join, const __gm__ CalendarWait *waits, uint32_t wait_count,
-    uint32_t sequence_base, uint32_t row_ordinal, uint32_t leader_flags, uint32_t blocks, bool sync, uint64_t entry,
-    uint16_t flags, bool pending_wave_defer, bool &inputs_ordered
+    uint32_t sequence_base, uint32_t row_ordinal, uint32_t leader_flags, uint32_t compact_join, uint32_t blocks,
+    bool sync, uint64_t entry, uint16_t flags, bool pending_wave_defer, bool &inputs_ordered
 ) {
     // Keep the first probes immediate. Longer groups use a staggered
     // retry interval so idle lanes do not flood one completion word.
@@ -725,7 +725,7 @@ inline __aicore__ bool percounter_calendar_enter(
         record_inputs_ready();
         return true;
     };
-    if (join == nullptr) {
+    if (join == nullptr && !compact_join) {
         return enter();
     }
 
@@ -741,7 +741,8 @@ inline __aicore__ bool percounter_calendar_enter(
     // satisfies an observer still polling an older arrival or release.
     const uint32_t lead = leader_flags & CALENDAR_JOIN_LANE_MASK;
     if (lead != lane) {
-        const uint32_t release = sequence_base + join->arrive[lead];
+        const uint32_t release =
+            sequence_base + (compact_join ? compact_join >> CALENDAR_JOIN_PAYLOAD_SHIFT : join->arrive[lead]);
         const uint64_t begin = percounter_l2_clock();
         if (!percounter_calendar_wait(cfg, [&]() __aicore__ {
                 return percounter_ssbuf_load_field(&signal->release[lead]) >= release;
@@ -753,13 +754,15 @@ inline __aicore__ bool percounter_calendar_enter(
         );
         return true;
     }
-    const uint32_t release = sequence_base + (PlainL0 ? row_ordinal : join->arrive[lane]);
+    const uint32_t release = sequence_base + (PlainL0 || compact_join ? row_ordinal : join->arrive[lane]);
     const auto wait_local = [&]() __aicore__ {
         if ((leader_flags & CALENDAR_JOIN_RELEASE_ONLY) != 0) return true;
         const uint32_t low_lane = lane == 0 ? 1 : 0;
         const uint32_t high_lane = lane == 2 ? 1 : 2;
-        const uint32_t low_ordinal = join->arrive[low_lane];
-        const uint32_t high_ordinal = join->arrive[high_lane];
+        const uint32_t low_ordinal =
+            compact_join ? ((compact_join >> CALENDAR_JOIN_PAYLOAD_SHIFT) & (CALENDAR_JOIN_LOW_LIMIT - 1)) :
+                           join->arrive[low_lane];
+        const uint32_t high_ordinal = compact_join ? compact_join >> CALENDAR_JOIN_HIGH_SHIFT : join->arrive[high_lane];
         if (low_ordinal == 0 && high_ordinal == 0) return true;
         const auto *first = &signal->arrive[low_ordinal != 0 ? low_lane : high_lane];
         const uint32_t first_token = sequence_base + (low_ordinal != 0 ? low_ordinal : high_ordinal);
@@ -1296,12 +1299,16 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
         const uint32_t mix_delta = call_prepared ? next_metadata.mix_delta : load_mix_delta(row, flags);
         constexpr uint16_t non_join_flags =
             CALENDAR_EXEC_FANIN | CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER;
-        const auto *join = mix_delta != 0 && (flags & non_join_flags) == 0 ?
-                               reinterpret_cast<const __gm__ CalendarLocalJoin *>(image + mix_delta) :
-                               nullptr;
+        const bool joined = mix_delta != 0 && (flags & non_join_flags) == 0;
+        const uint32_t compact_join = joined && (mix_delta & CALENDAR_JOIN_TAG) != 0 ? mix_delta : 0;
+        const auto *join =
+            joined && !compact_join ? reinterpret_cast<const __gm__ CalendarLocalJoin *>(image + mix_delta) : nullptr;
         uint32_t leader_flags = 0;
-        if (join != nullptr) {
-            leader_flags = join->leader_lane;
+        if (joined) {
+            leader_flags = compact_join ?
+                               ((compact_join & CALENDAR_JOIN_TAG) - 1) |
+                                   ((compact_join & CALENDAR_JOIN_RELEASE) ? CALENDAR_JOIN_RELEASE_ONLY : 0U) :
+                               join->leader_lane;
             const uint32_t lane = static_cast<uint32_t>(cfg.cluster_lane);
             if ((leader_flags & CALENDAR_JOIN_RELEASE_ONLY) == 0 && (leader_flags & CALENDAR_JOIN_LANE_MASK) != lane) {
                 // Under Scalar tracing this publication is a child of ResolveRow.
@@ -1309,7 +1316,8 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                     if (cfg.scalar != nullptr) ++cfg.scalar->depth;
                 }
                 percounter_ssbuf_store_release(
-                    &cfg.ssbuf->mix.arrive[lane], sequence_base + (plain_l0 ? row_ordinal : join->arrive[lane])
+                    &cfg.ssbuf->mix.arrive[lane],
+                    sequence_base + (plain_l0 || compact_join ? row_ordinal : join->arrive[lane])
                 );
                 if constexpr (profile_compiled) {
                     if (cfg.scalar != nullptr) --cfg.scalar->depth;
@@ -1485,8 +1493,8 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
         }
         bool pending_wave_defer = false;
         if constexpr (CheckDefer) {
-            if (cfg.barrier_count != 0 && (join == nullptr || (leader_flags & CALENDAR_JOIN_LANE_MASK) ==
-                                                                  static_cast<uint32_t>(cfg.cluster_lane))) {
+            if (cfg.barrier_count != 0 &&
+                (!joined || (leader_flags & CALENDAR_JOIN_LANE_MASK) == static_cast<uint32_t>(cfg.cluster_lane))) {
                 const uint32_t count = extra->barrier_defer_wait_count;
                 if (count != 0) {
 #if !defined(__DAV_CUBE__)
@@ -1536,7 +1544,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             percounter_record_task_event(
                 cfg, PercounterTaskEventKind::InputsReady, entry, percounter_detail_event_clock(cfg)
             );
-        } else if (join != nullptr || wait_count != 0) {
+        } else if (joined || wait_count != 0) {
             if constexpr (!CheckDefer) {
                 // Local progress only delays the first read. The original
                 // counter still proves completion of all producer blocks.
@@ -1546,8 +1554,8 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             }
             const auto *waits = wait_count == 0 ? nullptr : wait_table();
             if (!percounter_calendar_enter<plain_l0>(
-                    cfg, join, waits, wait_count, sequence_base, row_ordinal, leader_flags, blocks, sync, entry, flags,
-                    pending_wave_defer, inputs_ordered
+                    cfg, join, waits, wait_count, sequence_base, row_ordinal, leader_flags, compact_join, blocks, sync,
+                    entry, flags, pending_wave_defer, inputs_ordered
                 ))
                 return false;
         } else if (pending_wave_defer) {

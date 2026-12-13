@@ -501,6 +501,24 @@ TEST(CalendarPhases, ARejectedVectorToMixHandoffLeavesNoTaskIdOrderBetweenExits)
 
 TEST(CalendarPhases, MixedHandoffsRebuildCyclicExistingCutsWithOrdinaryWaits) { check_handoff_exit_order(true); }
 
+TEST(CalendarPhases, LocalJoinOrdinalsRelocateOnlyWhenStoredInTheTable) {
+    CalendarLocalJoin join{{17, 3, 27}, 1};
+    CalendarExecutionRow row{};
+    row.mix_delta = calendar_inline_join(join, 1);
+    ASSERT_EQ(row.mix_delta, (27U << CALENDAR_JOIN_HIGH_SHIFT) | (17U << CALENDAR_JOIN_PAYLOAD_SHIFT) | 2U);
+    EXPECT_EQ(calendar_resolve_row(row, 256, 512).mix_delta, row.mix_delta);
+    EXPECT_EQ(calendar_inline_join(join, 2), (3U << CALENDAR_JOIN_PAYLOAD_SHIFT) | 2U);
+
+    join.arrive[0] = CALENDAR_JOIN_LOW_LIMIT;
+    EXPECT_EQ(calendar_inline_join(join, 1), 0U);
+    row.mix_delta = sizeof(CalendarLocalJoin);
+    EXPECT_EQ(calendar_resolve_row(row, 256, 512).mix_delta, row.mix_delta + 256);
+    join.leader_lane |= CALENDAR_JOIN_RELEASE_ONLY;
+    EXPECT_EQ(calendar_inline_join(join, 1), CALENDAR_JOIN_RELEASE | 2U);
+    join.arrive[1] = 1U << 29;
+    EXPECT_EQ(calendar_inline_join(join, 2), 0U);
+}
+
 TEST(CalendarPhases, PartialVectorExitNeedsAProvenBoundaryOnEveryWorker) {
     // V0,V1 run the producer. V2,V3 can arrive after its predecessor
     // only when both following tasks depend on that producer.

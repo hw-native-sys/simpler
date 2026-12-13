@@ -147,8 +147,8 @@ bool emit_template(
     if (!waits.has_dimensions(rows.size(), phase.tasks.size())) return false;
     const auto progress = plan_cube_progress(phase, result);
     result.rows_offset = image.allocate<CalendarExecutionRow>(rows.size());
-    const uint32_t joins_offset = image.append_table(joins);
-    if (result.rows_offset == 0 || (!joins.empty() && joins_offset == 0)) return false;
+    if (result.rows_offset == 0) return false;
+    uint32_t joins_offset = 0;
 
     result.binding_indexes.resize(phase.tasks.size());
     result.plain_workers.assign(workers, true);
@@ -199,7 +199,12 @@ bool emit_template(
             uint16_t wait_count = waits.row_waits[i] ? static_cast<uint16_t>(waits.task_fanins[task].size()) : 0;
             if (row.local_join != CALENDAR_NO_JOIN) {
                 if (row.local_join >= joins.size()) return false;
-                mix_delta = joins_offset + row.local_join * sizeof(CalendarLocalJoin) - offset;
+                mix_delta = calendar_inline_join(joins[row.local_join], lane);
+                if (mix_delta == 0) {
+                    if (joins_offset == 0) joins_offset = image.append_table(joins);
+                    if (joins_offset == 0) return false;
+                    mix_delta = joins_offset + row.local_join * sizeof(CalendarLocalJoin) - offset;
+                }
                 if ((joins[row.local_join].leader_lane & CALENDAR_JOIN_LANE_MASK) != lane) wait_count = 0;
             }
             uint16_t flags = static_cast<uint16_t>(role);

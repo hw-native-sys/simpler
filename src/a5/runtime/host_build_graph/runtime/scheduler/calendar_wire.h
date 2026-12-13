@@ -41,10 +41,20 @@ inline constexpr uint32_t CALENDAR_COUNT_MASK = 0x00ff'ffff;
 inline constexpr uint32_t CALENDAR_JOIN_LANE_MASK = 3;
 inline constexpr uint32_t CALENDAR_JOIN_RELEASE_ONLY = 1U << 31;
 
+// Table offsets use the 00 tag. In a packed word bits 0..1 are
+// leader + 1 and bit 2 records whether the leader only releases peers.
+inline constexpr uint32_t CALENDAR_JOIN_TAG = 3;
+inline constexpr uint32_t CALENDAR_JOIN_RELEASE = 4;
+inline constexpr uint32_t CALENDAR_JOIN_PAYLOAD_SHIFT = 3;
+inline constexpr uint32_t CALENDAR_JOIN_HIGH_SHIFT = 17;
+inline constexpr uint32_t CALENDAR_JOIN_LOW_LIMIT = 1U << (CALENDAR_JOIN_HIGH_SHIFT - CALENDAR_JOIN_PAYLOAD_SHIFT);
+
 struct CalendarLocalJoin {
     uint32_t arrive[3];    // One-based ordinal on the corresponding cluster lane, zero if absent.
     uint32_t leader_lane;  // Lane ordinal and optional release-only flag.
 };
+
+static_assert(alignof(CalendarLocalJoin) > CALENDAR_JOIN_TAG);
 
 // The producer writes the first line and the defer resolver writes the second.
 struct alignas(64) CalendarTiming {
@@ -192,7 +202,7 @@ struct alignas(16) CalendarExecutionRow {
     // A SyncAll row encodes a wait-table offset and boundary ordinal in the
     // first two words, then the next phase's sequence base and the wait count.
     uint32_t dispatch_and_barriers;  // The aligned binding offset also carries the barrier kinds and release flag.
-    uint32_t mix_delta;              // Join delta, helper begin or a local progress ordinal.
+    uint32_t mix_delta;              // Join tag or delta, helper begin, or local progress ordinal.
     uint16_t block_index;
     uint16_t block_count;
     uint16_t wait_count;
@@ -200,10 +210,30 @@ struct alignas(16) CalendarExecutionRow {
 };
 
 #if !defined(__CCE_AICORE__)
+// A follower needs one 29-bit leader ordinal. A leader needs the two
+// peer ordinals (14 and 15 bits) in ascending lane order. A zero result
+// requests the original word-aligned table for this row.
+inline uint32_t calendar_inline_join(const CalendarLocalJoin &join, uint32_t lane) {
+    const auto leader = join.leader_lane & CALENDAR_JOIN_LANE_MASK;
+    const bool release_only = (join.leader_lane & CALENDAR_JOIN_RELEASE_ONLY) != 0;
+    const uint32_t tag = (leader + 1) | (release_only ? CALENDAR_JOIN_RELEASE : 0U);
+    if (leader >= PLATFORM_CORES_PER_BLOCKDIM || !join.arrive[leader] || !join.arrive[lane]) return 0;
+    if (lane != leader) {
+        const uint32_t sequence = join.arrive[leader];
+        return sequence < (1U << 29) ? (sequence << CALENDAR_JOIN_PAYLOAD_SHIFT) | tag : 0;
+    }
+    if (release_only) return tag;
+    const uint32_t low = join.arrive[lane == 0 ? 1 : 0];
+    const uint32_t high = join.arrive[lane == 2 ? 1 : 2];
+    if (low >= CALENDAR_JOIN_LOW_LIMIT || high >= (1U << 15)) return 0;
+    return (high << CALENDAR_JOIN_HIGH_SHIFT) | (low << CALENDAR_JOIN_PAYLOAD_SHIFT) | tag;
+}
+
 inline CalendarExecutionRow calendar_resolve_row(CalendarExecutionRow row, uint32_t source, uint32_t binding) {
     row.dispatch_and_barriers += binding;
     constexpr uint16_t helper = CALENDAR_EXEC_FANIN | CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER;
-    if (row.mix_delta != 0 && (row.flags & helper) == 0) row.mix_delta += source;
+    if (row.mix_delta != 0 && (row.mix_delta & CALENDAR_JOIN_TAG) == 0 && (row.flags & helper) == 0)
+        row.mix_delta += source;
     return row;
 }
 
