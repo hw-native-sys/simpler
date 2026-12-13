@@ -903,6 +903,43 @@ TEST(CalendarPhases, LateVectorBranchSharesAForkWithoutAddingAnInput) {
     }
 }
 
+TEST(CalendarPhases, ConsecutiveFullVectorsReleaseOnlyAnIndependentCubeReader) {
+    // t1 runs after the exit of t0. t3 may use Vector lanes before the final MIX.
+    for (bool sync : {false, true}) {
+        SCOPED_TRACE(sync);
+        const std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {}, {2, 3}};
+        auto tasks = cube_tasks(fanins);
+        const int32_t blocks[] = {6, 6, 2, 1, 3};
+        for (unsigned i = 0; i < tasks.size(); ++i) {
+            auto &t = tasks[i];
+            t.block_num = blocks[i];
+            t.is_mix = i == 4;
+            t.active_mask = t.is_mix ? 7 : (i == 2 ? 1 : 2);
+            t.core_type_index = t.active_mask == 2 ? 1 : 0;
+            t.subtask_count = t.is_mix ? 3 : 1;
+            t.sync_start = t.is_mix || (i == 1 && sync);
+            t.barrier_resources_available = true;
+        }
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(phases.front().tasks, 3, {}, &plan, {.stable_mix_blocks = true}));
+        range_calendar_detail::PreparedOrdinaryCalendar prepared;
+        ASSERT_TRUE(prepare_ordinary_calendar(phases.front(), plan, 3, prepared));
+        unsigned waits = 0, relays = 0;
+        const auto &layout = prepared.layout;
+        for (uint32_t i = 0; i < layout.rows.size(); ++i) {
+            if (percounter_order_task_id(layout.rows[i].entry) != 2) continue;
+            if (!layout.partial.empty() && layout.partial[i].relay_source == 1) ++relays;
+            waits += prepared.row(i).wait_count;
+        }
+        EXPECT_EQ(relays, sync ? 0U : 2U);
+        EXPECT_EQ(waits, sync ? 2U : 0U);
+        uint64_t cycles = 0;
+        EXPECT_TRUE(evaluate_calendar_protocol(phases.front(), 3, plan, {}, {}, &cycles, true, &prepared));
+    }
+}
+
 TEST(CalendarPhases, VectorWaveAfterMixCanReleaseANarrowMixBesideAnIndependentBranch) {
     // After MIX2 all six Vectors execute t2. Only two then run MIX1.
     // The other four have a side branch which does not consume t2.

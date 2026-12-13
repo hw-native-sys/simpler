@@ -833,6 +833,7 @@ void add_partial_barriers(
         // Every Vector can arrive at the end of a full single wave,
         // including Vectors with an independent next call. They must
         // have launched directly after the same hardware cut.
+        bool fixed_vector_exit = false;
         const auto adjacent_vector_wave = [&]() {
             // A common entry cannot order a remote wait before an independent
             // publisher. Keep those lanes free until the DAG requires a join.
@@ -847,9 +848,25 @@ void add_partial_barriers(
                     return phase.tasks[id].active_mask == 2 && !phase.tasks[id].sync_start;
                 }))
                 return true;
-            if (sinks[t].size() != 1 || table.partial.empty() || ordinary[t].size() != 1) return false;
+            if (sinks[t].size() != 1 || ordinary[t].size() != 1) return false;
             const auto reader = sinks[t].front();
             const auto &target = phase.tasks[reader];
+            // A second full Vector wave following a common Vector exit
+            // can also rendezvous at its own exit. Its Cube users can
+            // consume that generation locally while Vectors move on.
+            if (target.active_mask == 1 && can_pair(t) && can_pair(reader) && phase.fanins[t].size() == 1 &&
+                phase.fanins[reader].size() == 1) {
+                const auto prior = ordinary[t].front();
+                if (phase.tasks[prior].active_mask != 2 || !table.exit_barriers[prior]) return false;
+                for (const auto &[w, i] : blocks[t]) {
+                    if (i == table.indexes[w] || task_at(i - 1) != static_cast<uint32_t>(prior) ||
+                        !bounds[i - 1].exit || bounds[i].entry)
+                        return false;
+                }
+                fixed_vector_exit = true;
+                return true;
+            }
+            if (table.partial.empty()) return false;
             if (!target.is_mix || target.active_mask != 7 || target.sync_start ||
                 target.block_num >= static_cast<int32_t>(clusters))
                 return false;
@@ -902,6 +919,19 @@ void add_partial_barriers(
         };
         const auto fits_domain = [&](CalendarBarrierKind kind) {
             const uint32_t begin = kind == CalendarBarrierKind::Vector ? clusters : 0;
+            if (fixed_vector_exit) {
+                // Placement can move the wave before cuts already seen
+                // in task order. Only insert in a vacant slot fixed on
+                // both sides by the original schedule on every lane.
+                if (kind != CalendarBarrierKind::Vector) return false;
+                first = bounds[blocks[t].front().second].after;
+                if (!insertions[first].empty()) return false;
+                for (const auto &[w, i] : blocks[t]) {
+                    if (i + 1 >= table.indexes[w + 1] || bounds[i].after != first || bounds[i + 1].before != first)
+                        return false;
+                }
+                return true;
+            }
 
             // All participants must see the same generation between the
             // same existing cuts. Prefer an exit so the next binding overlaps it.
@@ -969,8 +999,8 @@ void add_partial_barriers(
                 bounds[i].entry = true;
                 wave.entry = t;
             }
-            last_row[w] = i;
-            last_slot[w] = first;
+            last_row[w] = std::max(last_row[w], i);
+            last_slot[w] = std::max(last_slot[w], first);
         }
         // All Vector workers acquire the same hardware cut. A Cube
         // consumer can take this proof from AIV0 in its own cluster. The
