@@ -314,11 +314,10 @@ inline bool prefer_ready_branch(const TaskInput &producer, const TaskInput &sink
     if (calendar_barrier_kind(producer, clusters) == CalendarBarrierKind::Vector)
         return sink.active_mask == 1 && sink.fanin_count == 1 && !sink.sync_start;
 
-    // A single-block join cannot hide a late input by running another
-    // block. Start its wide Cube producer when the pool is still free.
+    // A narrower Vector join cannot start until the wide Cube wave
+    // has finished. Give the larger producer first choice of clusters.
     if (producer.active_mask == 1)
-        return producer.block_num >= static_cast<int32_t>((clusters + 1) / 2) && sink.active_mask == 2 &&
-               sink.block_num == 1 && sink.fanin_count > 1;
+        return sink.active_mask == 2 && !sink.sync_start && sink.fanin_count > 1 && sink.block_num < producer.block_num;
 
     // Fill available clusters with a partial MIX before the full wave.
     return producer.active_mask == 7 && producer.barrier_resources_available &&
