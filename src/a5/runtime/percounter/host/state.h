@@ -927,8 +927,14 @@ inline int publish_calendar_state(
             );
             runtime->on_pending_execution_complete([claims = std::move(calendar.claims), clusters = cluster_count,
                                                     address = device_base + calendar_offset](const HostApi &run_api) {
-                const auto first = claims.front().offset;
-                const auto bytes = claims.back().offset - first + sizeof(CalendarBlockClaim);
+                size_t first = SIZE_MAX, end = 0;
+                for (const auto &claim : claims) {
+                    first = std::min(first, size_t{claim.offset});
+                    end = std::max(
+                        end, claim.offset + (claim.mix ? sizeof(CalendarMixTicket) : sizeof(CalendarBlockClaim))
+                    );
+                }
+                const auto bytes = end - first;
                 std::vector<std::byte> data(bytes);
                 if (run_api.copy_from_device(data.data(), reinterpret_cast<const void *>(address + first), bytes)) {
                     LOG_ERROR("A5 dynamic calendar: could not read claim states");
@@ -938,8 +944,24 @@ inline int publish_calendar_state(
                     std::set<uint32_t> pooled, changed;
                     size_t blocks{}, moved{}, invalid{};
                 };
-                std::array<RoleStats, 2> stats;
+                std::array<RoleStats, 3> stats;
                 for (const auto &claim : claims) {
+                    if (claim.mix) {
+                        CalendarMixTicket ticket;
+                        std::memcpy(&ticket, data.data() + (claim.offset - first), sizeof(ticket));
+                        auto &mix = stats[2];
+                        ++mix.blocks;
+                        mix.pooled.insert(claim.task);
+                        uint32_t finished = 0;
+                        for (uint32_t i = 0; i < 3; ++i)
+                            if (ticket.finished[i]) finished |= 1U << i;
+                        if (!ticket.owner || ticket.owner > clusters || finished != ticket.mask) ++mix.invalid;
+                        else if (ticket.owner - 1 != claim.worker) {
+                            ++mix.moved;
+                            mix.changed.insert(claim.task);
+                        }
+                        continue;
+                    }
                     CalendarBlockClaim cell;
                     std::memcpy(&cell, data.data() + (claim.offset - first), sizeof(cell));
                     auto &role = stats[claim.worker >= clusters];
@@ -958,8 +980,10 @@ inline int publish_calendar_state(
                     LOG_TIMING(
                         "A5 dynamic calendar audit: role=%s tasks=%zu moved_tasks=%zu blocks=%zu "
                         "moved_blocks=%zu invalid=%zu",
-                        i == 0 ? "AIC" : "AIV", role.pooled.size(), role.changed.size(), role.blocks, role.moved,
-                        role.invalid
+                        i == 2 ? "MIX" :
+                        i == 0 ? "AIC" :
+                                 "AIV",
+                        role.pooled.size(), role.changed.size(), role.blocks, role.moved, role.invalid
                     );
                 }
             });

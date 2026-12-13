@@ -94,8 +94,10 @@ struct RangeRecord {
 };
 
 bool claimable_shape(const TaskInput &shape) {
-    return (shape.active_mask == 1 || shape.active_mask == 2) && !shape.sync_start && !shape.has_predicate &&
-           !shape.may_defer && !shape.is_mix;
+    if (shape.sync_start || shape.has_predicate || shape.may_defer) return false;
+    if (shape.is_mix)
+        return shape.active_mask == 3 || shape.active_mask == 5 || shape.active_mask == 6 || shape.active_mask == 7;
+    return shape.active_mask == 1 || shape.active_mask == 2;
 }
 
 // Ancestors of direct inputs need no separate test at the dynamic consumer.
@@ -119,7 +121,7 @@ std::vector<bool> indirect_claim_inputs(const CalendarPhase &phase, const std::v
 bool add_claim_tables(
     const CalendarPhase &phase, const CalendarPlan &plan, const std::vector<bool> &certified, uint32_t rows_offset,
     uint32_t bindings, uint32_t replica_stride, RangeCalendarImage &image, uint32_t &home_offsets,
-    std::array<uint32_t, 2> &pools
+    std::array<uint32_t, 2> &pools, uint32_t clusters, uint32_t &mix_pool
 ) {
     if (certified.size() != phase.tasks.size()) return false;
     std::vector<uint32_t> task_waits(phase.tasks.size());
@@ -175,6 +177,15 @@ bool add_claim_tables(
     std::vector<uint32_t> homes(plan.rows.size());
     std::array<std::vector<uint32_t>, 2> cells;
     std::array<std::vector<CalendarExecutionRow>, 2> rows;
+    std::vector<CalendarMixTicket> mixed;
+    std::vector<uint32_t> mix_base(phase.tasks.size());
+    for (size_t t = 0; t < admitted.size(); ++t) {
+        if (!admitted[t] || !phase.tasks[t].is_mix) continue;
+        mix_base[t] = static_cast<uint32_t>(mixed.size());
+        mixed.resize(mixed.size() + phase.tasks[t].block_num);
+    }
+    const uint32_t mix_offset = image.allocate<CalendarMixTicket>(mixed.size());
+    if (!mixed.empty() && !mix_offset) return false;
     uint32_t worker = 0;
     for (size_t i = 0; i < plan.rows.size(); ++i) {
         while (i >= plan.indices[worker + 1])
@@ -183,6 +194,27 @@ bool add_claim_tables(
         if (!admitted[t]) continue;
         const uint32_t role = phase.tasks[t].core_type_index;
         auto row = image.load<CalendarExecutionRow>(rows_offset + i * sizeof(CalendarExecutionRow));
+        if (phase.tasks[t].is_mix) {
+            const auto lane = calendar_detail::worker_lane(clusters, worker);
+            const auto cluster = calendar_detail::worker_cluster(clusters, worker);
+            if (row.block_count != phase.tasks[t].block_num || row.block_index >= row.block_count) return false;
+            const auto index = mix_base[t] + row.block_index;
+            auto &ticket = mixed[index];
+            if ((ticket.mask && ticket.home != cluster) || (ticket.mask & (1U << lane))) return false;
+            ticket.mask |= 1U << lane;
+            ticket.home = cluster;
+            ticket.block = row.block_index;
+            ticket.blocks = row.block_count;
+            ticket.dispatch[lane] = bindings + calendar_dispatch_offset(row.dispatch_and_barriers);
+            if (!(row.flags & CALENDAR_EXEC_BARRIER_ONLY_COMPLETION)) ticket.credit_mask |= 1U << lane;
+            ticket.waits_offset = task_waits[t];
+            ticket.wait_count = proof_count[t];
+            const uint32_t offset = mix_offset + index * sizeof(ticket);
+            homes[i] = offset | CALENDAR_MIX_CLAIM;
+            if (lane == ((phase.tasks[t].active_mask & 1U) ? 0U : 1U))
+                image.claims.push_back({offset, phase.task_ids[t], cluster, true});
+            continue;
+        }
         row.flags = static_cast<uint16_t>(role);
         row.dispatch_and_barriers = bindings + calendar_dispatch_offset(row.dispatch_and_barriers);
         row.mix_delta = row.wait_count = 0;
@@ -194,7 +226,21 @@ bool add_claim_tables(
         homes[i] = cell;
         image.claims.push_back({cell, phase.task_ids[t], worker});
     }
-    if (rows[0].empty() && rows[1].empty()) return true;
+    if (!mixed.empty()) {
+        for (size_t t = 0; t < admitted.size(); ++t) {
+            if (!admitted[t] || !phase.tasks[t].is_mix) continue;
+            for (int b = 0; b < phase.tasks[t].block_num; ++b) {
+                const auto index = mix_base[t] + b;
+                if (mixed[index].mask != phase.tasks[t].active_mask) return false;
+                image.store(mix_offset + index * sizeof(CalendarMixTicket), mixed[index]);
+            }
+        }
+        const uint32_t initialized = image.allocate<uint64_t>(3 * clusters);
+        mix_pool = image.allocate<CalendarMixPool>(1);
+        if (!initialized || !mix_pool) return false;
+        image.store(mix_pool, CalendarMixPool{mix_offset, static_cast<uint32_t>(mixed.size()), initialized});
+    }
+    if (rows[0].empty() && rows[1].empty() && mixed.empty()) return true;
     home_offsets = image.append_table(homes);
     if (!home_offsets) return false;
     for (size_t role = 0; role < pools.size(); ++role) {
@@ -338,6 +384,7 @@ bool build_range_calendar(
         has_graph ? boundary_base + static_cast<uint32_t>(inputs.size() - 1) + (inputs.back().phase->invocation >= 0) :
                     0;
     if (boundary_count > CALENDAR_COUNT_MASK - workers) return false;
+    uint32_t mix_pool = 0;
     std::vector<uint32_t> helper_pools(workers), claim_offsets(workers);
     std::vector<bool> plain_lanes(workers, true);
     std::vector<std::vector<RangeRecord>> ranges(workers);
@@ -575,7 +622,7 @@ bool build_range_calendar(
         std::array<uint32_t, 2> pools{};
         if (dynamic && !add_claim_tables(
                            phase, plan, *input.movable_tasks, tmpl.rows_offset, bindings, replica_stride, image,
-                           home_offsets, pools
+                           home_offsets, pools, clusters, mix_pool
                        ))
             return false;
         uint32_t longest = 0;
@@ -583,7 +630,7 @@ bool build_range_calendar(
             const uint32_t first = plan.indices[worker];
             const uint32_t last = plan.indices[worker + 1];
             const auto pool = pools[worker < clusters ? 0 : 1];
-            if (pool) {
+            if (pool || mix_pool) {
                 helper_pools[worker] = pool;
                 if (first != last) claim_offsets[worker] = home_offsets + first * sizeof(uint32_t);
             }
@@ -658,6 +705,7 @@ bool build_range_calendar(
         image.store(worker_offset + worker * sizeof(uint32_t), index);
         CalendarLane lane{};
         lane.helper_range_offset = helper_pools[worker];
+        lane.mix_pool_offset = mix_pool;
         lane.claim_offsets_offset = claim_offsets[worker];
         lane.flags = plain_lanes[worker] ? CALENDAR_LANE_PLAIN_CALLS : 0;
         uint64_t rows = boundary_count;

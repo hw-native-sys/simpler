@@ -714,6 +714,476 @@ TEST(CalendarCompletionGuards, IdleWorkersRunDifferentTasksAndPublishDoneBeforeH
         EXPECT_EQ(*reinterpret_cast<uint32_t *>(c.completion_notify_address), c.completion_notify_target);
 }
 
+TEST_F(CalendarDeferTest, WaitingCalendarRolesCanJointlyClaimAReadyMixFromAnotherCluster) {
+    struct Program {
+        CalendarRangeHeader header{};
+        CalendarExecutionRow rows[3]{};
+        CalendarDispatch home{}, mixed{};
+        CalendarMixTicket ticket{};
+        CalendarMixPool pool{};
+        uint64_t initialized[6]{};
+        uint32_t fixed{};
+    } p;
+    p.pool = {offsetof(Program, ticket), 1, offsetof(Program, initialized)};
+    p.ticket = {};
+    p.ticket.mask = p.ticket.credit_mask = 7;
+    p.ticket.blocks = 1;
+    DispatchPayload inputs[2]{};
+    std::atomic<uint32_t> counts[2]{};
+    for (size_t i = 0; i < 2; ++i)
+        inputs[i].args[0] = reinterpret_cast<uint64_t>(&counts[i]);
+    p.mixed.args_address = reinterpret_cast<uint64_t>(&inputs[0]);
+    p.home.args_address = reinterpret_cast<uint64_t>(&inputs[1]);
+    p.home.kernel_entry = p.mixed.kernel_entry = reinterpret_cast<uint64_t>(+[](int64_t *args) {
+        ++*reinterpret_cast<std::atomic<uint32_t> *>(args[0]);
+    });
+    p.mixed.done_add_cmd = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+    p.home.inline_wait = {reinterpret_cast<uint64_t>(&done) | CALENDAR_WAIT_NOTIFY, 3};
+    PercounterSsbufRegion ssbuf{};
+    std::array<std::thread, 3> workers;
+    for (uint32_t i = 0; i < 3; ++i) {
+        p.ticket.dispatch[i] = offsetof(Program, mixed);
+        p.rows[i] = {offsetof(Program, home), 0, 0, 1, 1, uint16_t(CALENDAR_EXEC_INLINE_WAIT | (i == 0 ? 0 : 1))};
+    }
+    for (uint32_t i = 0; i < 3; ++i)
+        workers[i] = std::thread([&, i] {
+            auto cfg = producer;
+            cfg.cluster_count = cfg.aiv_per_cluster = 2;
+            cfg.cluster_index = 1;
+            cfg.cluster_lane = i;
+            cfg.bind_ssbuf(&ssbuf);
+            CalendarLane lane{};
+            lane.row_count = lane.business_end = 1;
+            lane.rows_offset = offsetof(Program, rows) + i * sizeof(CalendarExecutionRow);
+            lane.mix_pool_offset = offsetof(Program, pool);
+            lane.claim_offsets_offset = offsetof(Program, fixed);
+            CalendarSyncState boundaries{};
+            EXPECT_TRUE((percounter_calendar_execute_lane<false, false, true, true>(
+                cfg, reinterpret_cast<const uint8_t *>(&p), sizeof(p), lane, boundaries
+            )));
+        });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (counts[1] < 3 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    if (counts[1] < 3) percounter_gm_store(lifecycle, AICORE_LIFECYCLE_EXIT_BIT);
+    for (auto &worker : workers)
+        worker.join();
+    EXPECT_EQ(p.ticket.owner, 2U);
+    EXPECT_EQ(done, 3U);
+    EXPECT_EQ(counts[0].load(), 3U);
+    EXPECT_EQ(counts[1].load(), 3U);
+}
+
+TEST_F(CalendarDeferTest, AbortedVolunteerRoundReleasesAnAcknowledgedVector) {
+    struct Program {
+        CalendarRangeHeader header{};
+        CalendarMixPool pool{};
+        CalendarMixTicket ticket{};
+        uint64_t init[6]{};
+    } p;
+    p.pool = {offsetof(Program, ticket), 1, offsetof(Program, init)};
+    p.ticket.mask = 7;
+    auto *image = reinterpret_cast<const uint8_t *>(&p);
+    PercounterSsbufRegion region{};
+    producer.cluster_count = 2;
+    producer.cluster_index = 1;
+    producer.cluster_lane = 1;
+    producer.bind_ssbuf(&region);
+    CalendarMixVolunteer volunteer{};
+    ASSERT_TRUE(volunteer.open(producer, image, sizeof(p), offsetof(Program, pool)));
+    auto *signal = &volunteer.channels[0];
+    percounter_ssbuf_store_field(&signal->index, 0U);
+    percounter_ssbuf_store_release(&signal->proposal, 4U);
+    percounter_gm_store(p.init[3], uint64_t{1});
+    auto vector = std::async(std::launch::async, [&] {
+        return volunteer.probe(producer, image, sizeof(p), 0);
+    });
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (percounter_ssbuf_load_acquire(&signal->ack[1]) != 4 && std::chrono::steady_clock::now() < until)
+        std::this_thread::yield();
+    EXPECT_EQ(percounter_ssbuf_load_acquire(&signal->ack[1]), 4U);
+    percounter_ssbuf_store_release(&signal->proposal, 6U);  // V1 never joined; representative aborts.
+    if (vector.wait_for(std::chrono::seconds(2)) != std::future_status::ready)
+        percounter_gm_store(lifecycle, AICORE_LIFECYCLE_EXIT_BIT);
+    EXPECT_TRUE(vector.get());
+    EXPECT_EQ(p.ticket.owner, 0U);
+    producer.cluster_lane = 0;
+    producer.bind_ssbuf(&region);
+    CalendarMixVolunteer leader{};
+    ASSERT_TRUE(leader.open(producer, image, sizeof(p), offsetof(Program, pool)));
+    percounter_gm_store(p.init[5], uint64_t{1});
+    leader.generation = 1;
+    ASSERT_TRUE(leader.probe(producer, image, sizeof(p), 0));
+    EXPECT_EQ(percounter_ssbuf_load_acquire(&signal->proposal), 10U);
+    EXPECT_EQ(p.ticket.owner, 0U);  // Old ACK cannot satisfy the new round.
+}
+
+// Model two independent ordering hazards. A release-store drains earlier stores but
+// its own clear may still be pending. A reader can retain a pre-init sample
+// until it orders its SSBUF reads after observing the new GM flag.
+struct DelayedMixStartup {
+    uint32_t *pending_clear{};
+    uint32_t *stale_sample{};
+    uint64_t *publication{};
+    bool published_before_clear{};
+    bool observed_init{};
+    unsigned acquire_count{};
+
+    void clear(uint32_t *word) {
+        if (pending_clear) percounter_ssbuf_store_field(pending_clear, 0U);
+        pending_clear = word;
+    }
+
+    bool is_initialized(uint64_t &word) {
+        observed_init = percounter_gm_read(word) != 0;
+        if (observed_init && stale_sample) percounter_ssbuf_store_field(stale_sample, 4U);
+        return observed_init;
+    }
+
+    void fence() {
+        if (pending_clear && publication) published_before_clear = percounter_gm_read(*publication) != 0;
+        if (pending_clear) percounter_ssbuf_store_field(pending_clear, 0U);
+        pending_clear = nullptr;
+        if (observed_init) {
+            ++acquire_count;
+            if (stale_sample) percounter_ssbuf_store_field(stale_sample, 0U);
+            observed_init = false;
+        }
+    }
+};
+
+TEST_F(CalendarDeferTest, FirstOfferCannotUseLastLaunchAckFromABusyPeer) {
+    struct Program {
+        CalendarRangeHeader header{};
+        CalendarMixPool pool{};
+        CalendarMixTicket ticket{};
+        CalendarDispatch dispatch{};
+        uint64_t init[6]{};
+    } p;
+    p.pool = {offsetof(Program, ticket), 1, offsetof(Program, init)};
+    p.ticket.mask = 6;  // V0 represents the ticket and V1 is its only follower.
+    p.ticket.blocks = 1;
+    p.ticket.dispatch[1] = offsetof(Program, dispatch);
+    DispatchPayload payload{};
+    std::atomic<unsigned> executions{0};
+    payload.args[0] = reinterpret_cast<int64_t>(&executions);
+    p.dispatch.args_address = reinterpret_cast<uint64_t>(&payload);
+    p.dispatch.kernel_entry = reinterpret_cast<uint64_t>(+[](int64_t *args) {
+        ++*reinterpret_cast<std::atomic<unsigned> *>(args[0]);
+    });
+    producer.cluster_count = 2;
+    producer.cluster_index = 1;
+    producer.cluster_lane = 1;
+    const auto *image = reinterpret_cast<const uint8_t *>(&p);
+    for (bool model_stale_read : {false, true}) {
+        SCOPED_TRACE(model_stale_read);
+        PercounterSsbufRegion region{};
+        producer.bind_ssbuf(&region);
+        CalendarMixVolunteerImpl<DelayedMixStartup> leader{}, follower{};
+        ASSERT_TRUE(leader.open(producer, image, sizeof(p), offsetof(Program, pool)));
+        auto &ack = leader.channels[1].ack[2];
+        percounter_ssbuf_store_field(&ack, 4U);  // Previous launch, same first token.
+        auto busy = producer;
+        busy.cluster_lane = 2;
+        follower.publication = &p.init[5];
+        ASSERT_TRUE(follower.open(busy, image, sizeof(p), offsetof(Program, pool)));
+        EXPECT_FALSE(follower.published_before_clear);
+        ASSERT_EQ(percounter_gm_read(p.init[5]), 1U);
+        EXPECT_EQ(percounter_ssbuf_load_acquire(&ack), 0U);
+        leader.stale_sample = model_stale_read ? &ack : nullptr;
+        // V1 never calls probe. The leader must abort without relying on EXIT.
+        const auto probe_before_deadline = [&] {
+            auto result = std::async(std::launch::async, [&] { return leader.probe(producer, image, sizeof(p), 0); });
+            const bool returned = result.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+            if (!returned) percounter_gm_store(lifecycle, AICORE_LIFECYCLE_EXIT_BIT);
+            return result.get() && returned;
+        };
+        const bool returned = probe_before_deadline();
+        EXPECT_TRUE(returned);
+        EXPECT_EQ(p.ticket.owner, 0U);
+        EXPECT_EQ(executions.load(), 0U);
+        EXPECT_EQ(p.ticket.finished[1], 0U);
+        EXPECT_EQ(p.ticket.finished[2], 0U);
+        EXPECT_EQ(percounter_ssbuf_load_acquire(&leader.channels[1].proposal), 6U);
+        EXPECT_EQ(leader.acquire_count, 1U);
+        ASSERT_TRUE(returned);
+        // The follower sampled offer 4 before cancellation, but its ACK arrives
+        // after the leader published ABORT. It cannot satisfy the next offer (8).
+        percounter_ssbuf_store_release(&ack, 4U);
+        ASSERT_TRUE(probe_before_deadline());
+        EXPECT_EQ(p.ticket.owner, 0U);
+        EXPECT_EQ(executions.load(), 0U);
+        EXPECT_EQ(leader.acquire_count, 1U);  // Once per peer and launch.
+        EXPECT_EQ(percounter_ssbuf_load_acquire(&leader.channels[1].proposal), 10U);
+        percounter_gm_store(p.init[5], uint64_t{0});
+    }
+}
+
+TEST_F(CalendarDeferTest, FollowerOrdersItsFirstInvitationReadAfterTheRepresentativeInitializes) {
+    struct Program {
+        CalendarRangeHeader header{};
+        CalendarMixPool pool{};
+        CalendarMixTicket ticket{};
+        uint64_t init[6]{};
+    } p;
+    p.pool = {offsetof(Program, ticket), 1, offsetof(Program, init)};
+    p.ticket.mask = 6;
+    PercounterSsbufRegion region{};
+    producer.bind_ssbuf(&region);
+    producer.cluster_count = 2;
+    producer.cluster_index = 1;
+    producer.cluster_lane = 2;
+    const auto *image = reinterpret_cast<const uint8_t *>(&p);
+    CalendarMixVolunteerImpl<DelayedMixStartup> follower{};
+    for (unsigned launch = 0; launch < 2; ++launch) {
+        percounter_gm_store(p.init[4], uint64_t{0});
+        ASSERT_TRUE(follower.open(producer, image, sizeof(p), offsetof(Program, pool)));
+        auto &old = follower.channels[1];
+        percounter_ssbuf_store_field(&old.index, UINT32_MAX);  // Invalid in this launch.
+        percounter_ssbuf_store_release(&old.proposal, 4U);
+        follower.stale_sample = &old.proposal;
+        ASSERT_TRUE(follower.probe(producer, image, sizeof(p), 0));
+        EXPECT_EQ(follower.acquire_count, launch);
+        // The representative's clear is now published, but the simulated reader
+        // can still sample the old invitation until it orders its next read.
+        percounter_gm_store(p.init[4], uint64_t{1});
+        ASSERT_TRUE(follower.probe(producer, image, sizeof(p), 0));
+        EXPECT_EQ(follower.acquire_count, launch + 1);
+        EXPECT_EQ(percounter_ssbuf_load_acquire(&old.ack[2]), 0U);
+    }
+}
+
+TEST_F(CalendarDeferTest, VolunteerDoesNotInviteBeforeInputsOrRecycleAnExhaustedOfferNumber) {
+    struct Program {
+        CalendarRangeHeader header{};
+        CalendarMixPool pool{};
+        CalendarMixTicket ticket{};
+        CalendarWait input{};
+        uint64_t init[6]{};
+    } p;
+    p.pool = {offsetof(Program, ticket), 1, offsetof(Program, init)};
+    p.ticket.mask = 6;
+    p.ticket.waits_offset = offsetof(Program, input);
+    p.ticket.wait_count = 1;
+    p.input = {reinterpret_cast<uint64_t>(&done) | CALENDAR_WAIT_NOTIFY, 1};
+    PercounterSsbufRegion region{};
+    producer.bind_ssbuf(&region);
+    producer.cluster_count = 2;
+    producer.cluster_index = 1;
+    producer.cluster_lane = 1;
+    const auto *image = reinterpret_cast<const uint8_t *>(&p);
+    CalendarMixVolunteer leader{};
+    ASSERT_TRUE(leader.open(producer, image, sizeof(p), offsetof(Program, pool)));
+    percounter_gm_store(p.init[5], uint64_t{1});
+    leader.generation = UINT32_MAX / 4 - 1;
+    auto &channel = leader.channels[1];
+    ASSERT_TRUE(leader.probe(producer, image, sizeof(p), 0));
+    EXPECT_EQ(percounter_ssbuf_load_acquire(&channel.proposal), 0U);
+    percounter_gm_store(done, 1U);
+    ASSERT_TRUE(leader.probe(producer, image, sizeof(p), 0));
+    const uint32_t last_abort = UINT32_MAX - 1;
+    ASSERT_EQ(percounter_ssbuf_load_acquire(&channel.proposal), last_abort);
+    percounter_ssbuf_store_release(&channel.ack[2], 4U);
+    ASSERT_TRUE(leader.probe(producer, image, sizeof(p), 0));
+    EXPECT_EQ(percounter_ssbuf_load_acquire(&channel.proposal), last_abort);
+    EXPECT_EQ(leader.generation, UINT32_MAX / 4);
+    EXPECT_EQ(p.ticket.owner, 0U);  // The original calendar can still claim it.
+}
+
+TEST_F(CalendarDeferTest, SharedVectorCannotMistakeOneLeadersAbortForTheOtherLeadersCommit) {
+    struct Program {
+        CalendarRangeHeader header{};
+        CalendarMixPool pool{};
+        CalendarMixTicket tickets[2]{};
+        CalendarDispatch dispatch[2]{};
+        uint64_t init[6]{};
+    } p;
+    p.pool = {offsetof(Program, tickets), 2, offsetof(Program, init)};
+    p.tickets[0].mask = 5;  // T needs AIC + V1.
+    p.tickets[1].mask = 6;  // U needs V0 + the same V1.
+    unsigned calls[2]{};
+    DispatchPayload payload[2]{};
+    for (unsigned t = 0; t < 2; ++t) {
+        p.tickets[t].blocks = 1;
+        p.tickets[t].dispatch[2] = offsetof(Program, dispatch) + t * sizeof(CalendarDispatch);
+        p.dispatch[t].kernel_entry = reinterpret_cast<uint64_t>(+[](int64_t *args) {
+            ++*reinterpret_cast<unsigned *>(args[0]);
+        });
+        payload[t].args[0] = reinterpret_cast<int64_t>(&calls[t]);
+        p.dispatch[t].args_address = reinterpret_cast<uint64_t>(&payload[t]);
+    }
+    const auto *image = reinterpret_cast<const uint8_t *>(&p);
+    PercounterSsbufRegion region{};
+    producer.cluster_count = 2;
+    producer.cluster_index = 1;
+    producer.cluster_lane = 2;
+    producer.bind_ssbuf(&region);
+    CalendarMixVolunteer follower{};
+    ASSERT_TRUE(follower.open(producer, image, sizeof(p), offsetof(Program, pool)));
+    for (uint32_t lead = 0; lead < 2; ++lead) {
+        percounter_gm_store(p.init[3 + lead], uint64_t{1});
+        percounter_ssbuf_store_field(&follower.channels[lead].index, lead);
+        percounter_ssbuf_store_release(&follower.channels[lead].proposal, 4U);
+    }
+    // Both representatives used generation 1. Drive their decisions after
+    // observing V1's real ACK, first aborting T, then committing U.
+    for (uint32_t lead = 0; lead < 2; ++lead) {
+        auto outcome = std::async(std::launch::async, [&] {
+            return follower.probe(producer, image, sizeof(p), 0);
+        });
+        auto &signal = follower.channels[lead];
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (percounter_ssbuf_load_acquire(&signal.ack[2]) != 4 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        EXPECT_EQ(percounter_ssbuf_load_acquire(&signal.ack[2]), 4U);
+        if (!lead) EXPECT_EQ(percounter_ssbuf_load_acquire(&follower.channels[1].ack[2]), 0U);
+        if (lead) EXPECT_EQ(percounter_gm_compare_exchange(p.tickets[1].owner, uint64_t{0}, uint64_t{2}), 0U);
+        percounter_ssbuf_store_release(&signal.proposal, lead ? 5U : 6U);
+        if (outcome.wait_for(std::chrono::seconds(2)) != std::future_status::ready)
+            percounter_gm_store(lifecycle, AICORE_LIFECYCLE_EXIT_BIT);
+        EXPECT_TRUE(outcome.get());
+    }
+    EXPECT_EQ(calls[0], 0U);
+    EXPECT_EQ(calls[1], 1U);
+    EXPECT_EQ(p.tickets[0].finished[2], 0U);
+    EXPECT_EQ(p.tickets[1].finished[2], 1U);
+}
+
+// Capture the actual worker that invoked each test kernel, independently of the owner record.
+thread_local uint32_t executing_mix_cluster;
+thread_local uint32_t executing_mix_lane;
+
+TEST(CalendarCompletionGuards, WholeMixBlockHasOneOwnerAndPublishesEveryRoleOnce) {
+    constexpr uint32_t clusters = 2;
+    for (unsigned mask : {3U, 5U, 6U, 7U}) {
+        for (bool delay_home : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "mask=" << mask << " delay_home=" << delay_home);
+            CalendarPhase phase;
+            phase.tasks = {task(mask), task(1)};
+            phase.task_ids = {0, 1};
+            phase.fanins = {{}, {0}};
+            calendar_phase_detail::bind_fanins(phase);
+            auto plan = std::make_shared<CalendarPlan>();
+            ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, plan.get()));
+            const std::vector<bool> movable{true, false};
+            RangeCalendarImage image;
+            ASSERT_TRUE(build_range_calendar({{&phase, plan, false, &movable}}, {}, 2, clusters, &image));
+            ASSERT_EQ(image.claims.size(), 1U);
+            const auto claim = image.claims.front();
+            ASSERT_TRUE(claim.mix);
+            const auto header = image.load<CalendarRangeHeader>(0);
+            for (uint32_t w = 0; w < clusters * 3; ++w) {
+                auto lane = image.load<CalendarLane>(header.lanes_offset + w * sizeof(CalendarLane));
+                ASSERT_NE(lane.mix_pool_offset, 0U);
+                for (auto r = plan->indices[w]; r < plan->indices[w + 1]; ++r) {
+                    if (percounter_order_task_id(plan->rows[r].entry) == 0)
+                        ASSERT_EQ(
+                            image.load<uint32_t>(lane.claim_offsets_offset + (r - plan->indices[w]) * 4),
+                            claim.offset | CALENDAR_MIX_CLAIM
+                        );
+                }
+            }
+            struct alignas(128) Tables {
+                PercounterControl control{};
+                PercounterCounter counters[2]{};
+            } tables;
+            struct Observed {
+                std::atomic<uint32_t> calls[3]{}, placement[3]{}, finished{0}, successor{0};
+                std::atomic<bool> release{false};
+            } seen;
+            DispatchPayload payload{};
+            payload.args[0] = reinterpret_cast<uint64_t>(&seen);
+            for (auto &c : tables.counters)
+                c.arguments_address = reinterpret_cast<uint64_t>(&payload);
+            for (auto &f : tables.counters[0].function_addresses)
+                f = reinterpret_cast<uint64_t>(+[](int64_t *args) {
+                    auto &s = *reinterpret_cast<Observed *>(args[0]);
+                    ++s.calls[executing_mix_lane];
+                    s.placement[executing_mix_lane] = executing_mix_cluster;
+                    while (!s.release.load())
+                        std::this_thread::yield();
+                    ++s.finished;
+                });
+            tables.counters[1].function_addresses[0] = reinterpret_cast<uint64_t>(+[](int64_t *args) {
+                auto &s = *reinterpret_cast<Observed *>(args[0]);
+                s.successor = s.finished.load();
+            });
+            struct alignas(32) Word {
+                uint32_t value{};
+            };
+            std::vector<Word> words(header.notify_slots_count);
+            std::vector<uint64_t> addresses;
+            for (auto &word : words)
+                addresses.push_back(reinterpret_cast<uint64_t>(&word.value));
+            PercounterLayout layout{};
+            layout.counters_offset = offsetof(Tables, counters);
+            layout.task_count = 2;
+            ASSERT_TRUE(bind_range_calendar(image, layout, &tables, addresses));
+            struct alignas(128) Line {
+                uint8_t data[128];
+            };
+            const size_t bytes = sizeof(Tables) + image.bytes.size();
+            std::vector<Line> backing((bytes + 127) / 128);
+            auto *base = reinterpret_cast<uint8_t *>(backing.data());
+            auto *bound = new (base) Tables(tables);
+            std::memcpy(base + sizeof(Tables), image.bytes.data(), image.bytes.size());
+            auto *ticket = reinterpret_cast<CalendarMixTicket *>(base + sizeof(Tables) + claim.offset);
+            alignas(32) uint32_t lifecycle{};
+            std::array<PercounterSsbufRegion, clusters> regions{};
+            for (auto &region : regions)
+                std::memset(region.reserved, 4, sizeof(region.reserved));
+            std::array<std::thread, 6> threads;
+            const auto start = [&](uint32_t c, uint32_t lane) {
+                threads[3 * c + lane] = std::thread([&, c, lane] {
+                    LaneConfig cfg{};
+                    cfg.cluster_count = clusters;
+                    cfg.aiv_per_cluster = 2;
+                    cfg.cluster_lane = executing_mix_lane = lane;
+                    cfg.cluster_index = executing_mix_cluster = c;
+                    cfg.bind_ssbuf(&regions[c]);
+                    cfg.control = &bound->control;
+                    cfg.counters = bound->counters;
+                    cfg.lifecycle_notify = &lifecycle;
+                    cfg.task_count = 2;
+                    percounter_calendar_loop(cfg, sizeof(Tables), bytes);
+                });
+            };
+            const unsigned peer = 1 - claim.worker;
+            const unsigned missing = (mask & 4) ? 2 : 1;
+            for (unsigned lane = 0; lane < 3; ++lane)
+                if (lane != missing) start(peer, lane);
+            EXPECT_EQ(percounter_gm_read(ticket->owner), 0U);
+            if (delay_home) start(peer, missing);
+            else
+                for (unsigned lane = 0; lane < 3; ++lane)
+                    start(claim.worker, lane);
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!percounter_gm_read(ticket->owner) && std::chrono::steady_clock::now() < until)
+                std::this_thread::yield();
+            const unsigned expected = delay_home ? peer : claim.worker;
+            EXPECT_EQ(percounter_gm_read(ticket->owner), expected + 1);
+            if (delay_home)
+                for (unsigned lane = 0; lane < 3; ++lane)
+                    start(claim.worker, lane);
+            else start(peer, missing);
+            seen.release = true;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!seen.successor && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            if (!seen.successor) percounter_gm_store(lifecycle, AICORE_LIFECYCLE_EXIT_BIT);
+            for (auto &thread : threads)
+                thread.join();
+            EXPECT_EQ(bound->control.lane_error, 0U);
+            EXPECT_EQ(seen.successor.load(), __builtin_popcount(mask));
+            for (unsigned role = 0; role < 3; ++role) {
+                EXPECT_EQ(seen.calls[role].load(), (mask >> role) & 1U);
+                EXPECT_EQ(ticket->finished[role], (mask >> role) & 1U);
+                if (mask & (1U << role)) EXPECT_EQ(seen.placement[role].load(), expected);
+            }
+        }
+    }
+}
+
 TEST_F(CalendarDeferTest, ClaimedBlockRetiresAtItsOriginalCalendarRow) {
     struct Program {
         CalendarRangeHeader header;

@@ -104,6 +104,7 @@ struct RangeCalendarImage {
         uint32_t offset;
         uint32_t task;
         uint32_t worker;
+        bool mix{false};  // For MIX, worker is the original physical cluster.
     };
     std::vector<Claim> claims;
     std::vector<std::byte> bytes;

@@ -120,6 +120,7 @@ struct CalendarLane {
     uint32_t flags;
     uint32_t dispatch_replica_stride{0};  // Ordinary lanes select at entry. Graph rows are bound during assembly.
     uint32_t claim_offsets_offset{0};     // One image-relative cell offset per row; zero keeps a fixed row.
+    uint32_t mix_pool_offset{0};          // One shared list per rank.
     uint32_t helper_range_offset{0};      // Shared by all workers of the same role.
 };
 
@@ -136,6 +137,22 @@ struct CalendarBlockClaim {
     uint64_t state{0};         // 0 available, 1 executing, 2 + executing worker after publication.
     uint32_t waits_offset{0};  // Complete, nonblocking input checks for an early helper.
     uint32_t wait_count{0};
+};
+
+// Home offsets use their spare low bit to distinguish a whole-cluster ticket.
+inline constexpr uint32_t CALENDAR_MIX_CLAIM = 1;
+struct CalendarMixTicket {
+    uint64_t owner{0};       // 1 + winning cluster, immutable after CAS.
+    uint64_t finished[3]{};  // Written independently after each role publishes its output.
+    uint32_t dispatch[3]{};
+    uint32_t waits_offset{}, wait_count{}, mask{}, home{}, credit_mask{};
+    uint16_t block{}, blocks{};
+};
+struct CalendarMixPool {
+    uint32_t tickets, count, initialized;  // Three launch-local bootstrap words per cluster.
+};
+struct CalendarMixHandshake {
+    uint32_t proposal, index, ack[3];  // Lowest role owns proposal/index. Each follower owns its ACK.
 };
 
 enum : uint16_t {
@@ -304,7 +321,7 @@ struct CalendarDispatchPatch {
 static_assert(sizeof(CalendarRangeHeader) == 72);
 static_assert(std::is_trivially_copyable_v<CalendarRangeHeader> && std::is_standard_layout_v<CalendarRangeHeader>);
 static_assert(sizeof(CalendarRange) == 36);
-static_assert(sizeof(CalendarLane) == 40);
+static_assert(sizeof(CalendarLane) == 44);
 static_assert(std::is_trivially_copyable_v<CalendarLane> && std::is_standard_layout_v<CalendarLane>);
 static_assert(sizeof(CalendarRowDiagnostics) == 8);
 static_assert(sizeof(CalendarExecutionRow) == 16);

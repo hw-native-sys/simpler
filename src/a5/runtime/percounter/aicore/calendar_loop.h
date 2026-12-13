@@ -914,7 +914,7 @@ inline __aicore__ uint64_t calendar_claim_finished(const LaneConfig &cfg) {
 
 inline __aicore__ bool percounter_calendar_help_range(
     const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, const __gm__ CalendarLane &range,
-    uint32_t first = 0, uint32_t budget = UINT32_MAX
+    uint32_t first = 0, uint32_t budget = UINT32_MAX, bool *executed = nullptr
 ) {
     const uint32_t count = range.row_count;
     const auto *rows = percounter_calendar_table<CalendarExecutionRow>(image, bytes, range.rows_offset, count);
@@ -974,9 +974,156 @@ inline __aicore__ bool percounter_calendar_help_range(
             ))
             return false;
         percounter_gm_store(state, calendar_claim_finished(cfg));
+        if (executed) *executed = true;
     }
     return true;
 }
+
+struct CalendarMixStartupMemory {
+    inline __aicore__ void clear(PERCOUNTER_SSBUF uint32_t *word) const { percounter_ssbuf_store_release(word, 0); }
+    inline __aicore__ bool is_initialized(__gm__ uint64_t &word) const { return percounter_gm_read(word) != 0; }
+    inline __aicore__ void fence() const { percounter_memory_barrier(); }
+};
+
+// The proposal and ACKs are local to a cluster. Only the successfully assembled
+// cluster touches the shared owner word. An ACK pins that role until a decision.
+template <class StartupMemory>
+struct CalendarMixVolunteerImpl : StartupMemory {
+    const __gm__ CalendarMixPool *pool{};
+    __gm__ CalendarMixTicket *tickets{};
+    __gm__ uint64_t *initialized{};
+    PERCOUNTER_SSBUF CalendarMixHandshake *channels{};
+    uint32_t cursor{}, generation{}, ready_peers{};
+
+    inline __aicore__ bool peer_initialized(uint32_t peer) {
+        const uint32_t bit = 1U << peer;
+        if (ready_peers & bit) return true;
+        if (!this->is_initialized(initialized[peer])) return false;
+        // Order subsequent SSBUF reads after observing this launch's GM publication.
+        this->fence();
+        ready_peers |= bit;
+        return true;
+    }
+
+    inline __aicore__ bool open(const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, uint32_t offset) {
+        pool = percounter_calendar_table<CalendarMixPool>(image, bytes, offset, 1);
+        if (!pool || !pool->count || uint32_t(cfg.cluster_index) >= cfg.cluster_count ||
+            uint32_t(cfg.cluster_lane) >= 3)
+            return false;
+        tickets = const_cast<__gm__ CalendarMixTicket *>(
+            percounter_calendar_table<CalendarMixTicket>(image, bytes, pool->tickets, pool->count)
+        );
+        auto *init = percounter_calendar_table<uint64_t>(image, bytes, pool->initialized, 3 * cfg.cluster_count);
+        if (!tickets || !init) return false;
+        initialized = const_cast<__gm__ uint64_t *>(init) + 3 * cfg.cluster_index;
+        static_assert(2 * sizeof(CalendarMixHandshake) <= sizeof(cfg.ssbuf->reserved));
+        static_assert(offsetof(PercounterSsbufRegion, reserved) % alignof(CalendarMixHandshake) == 0);
+        channels = reinterpret_cast<PERCOUNTER_SSBUF CalendarMixHandshake *>(cfg.ssbuf->reserved);
+        for (int lead = 0; lead < 2; ++lead) {
+            if (cfg.cluster_lane == lead) this->clear(&channels[lead].proposal);
+            else this->clear(&channels[lead].ack[cfg.cluster_lane]);
+        }
+        // The final SSBUF release-store orders its predecessors, not the following GM store.
+        this->fence();
+        percounter_gm_store(initialized[cfg.cluster_lane], uint64_t{1});
+        ready_peers = 0;
+        cursor = cfg.cluster_index % pool->count;
+        return true;
+    }
+
+    inline __aicore__ bool
+    probe(const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, uint64_t displacement) {
+        const uint32_t lane = cfg.cluster_lane;
+        uint32_t index = 0, offer = 0, lead = lane;
+        for (uint32_t peer = 0; peer < lane; ++peer) {
+            if (!peer_initialized(peer)) continue;
+            const uint32_t token = percounter_ssbuf_load_acquire(&channels[peer].proposal);
+            if (!token || token % 4) continue;
+            index = percounter_ssbuf_load_field(&channels[peer].index);
+            if (index >= pool->count) return false;
+            if ((tickets[index].mask & (1U << lane)) &&
+                percounter_ssbuf_load_acquire(&channels[peer].proposal) == token) {
+                lead = peer;
+                offer = token;
+                break;
+            }
+        }
+        if (lead == 2) return true;
+        auto *signal = channels + lead;
+        if (lead == lane) {
+            index = cursor++;
+            if (cursor == pool->count) cursor = 0;
+            auto &ticket = tickets[index];
+            if (((ticket.mask & 1U) ? 0U : 1U) != lead) return true;
+            if (ticket.home == uint32_t(cfg.cluster_index) || percounter_gm_read(ticket.owner)) return true;
+            auto *waits = percounter_calendar_table<CalendarWait>(image, bytes, ticket.waits_offset, ticket.wait_count);
+            if (ticket.wait_count && !waits) return false;
+            for (uint32_t i = 0; i < ticket.wait_count; ++i) {
+                if ((waits[i].read_cmd & CALENDAR_WAIT_TAG_MASK) != CALENDAR_WAIT_NOTIFY) return false;
+                if (percounter_calendar_poll_completion(cfg, waits[i].read_cmd, waits[i].target, nullptr) !=
+                    CompletionPollState::READY)
+                    return true;
+            }
+            if (generation == UINT32_MAX / 4) return true;
+            for (uint32_t peer = lead + 1; peer < 3; ++peer)
+                if ((ticket.mask & (1U << peer)) && !peer_initialized(peer)) return true;
+            offer = 4 * ++generation;
+            percounter_ssbuf_store_field(&signal->index, index);
+            percounter_ssbuf_store_release(&signal->proposal, offer);
+            bool assembled = false;
+            for (unsigned poll = 0; poll < 64 && !assembled; ++poll) {
+                assembled = true;
+                for (uint32_t peer = lead + 1; peer < 3; ++peer)
+                    if ((ticket.mask & (1U << peer)) && percounter_ssbuf_load_acquire(&signal->ack[peer]) != offer)
+                        assembled = false;
+            }
+            const bool won =
+                assembled &&
+                !percounter_gm_compare_exchange(tickets[index].owner, uint64_t{0}, uint64_t(cfg.cluster_index + 1));
+            percounter_ssbuf_store_release(&signal->proposal, offer + (won ? 1 : 2));
+            if (!won) return true;
+        } else {
+            percounter_ssbuf_store_release(&signal->ack[lane], offer);
+            uint32_t decision = offer;
+            if (!percounter_calendar_wait(cfg, [&]() __aicore__ {
+                    decision = percounter_ssbuf_load_acquire(&signal->proposal);
+                    return decision != offer;
+                }))
+                return false;
+            if (decision != offer + 1) return true;
+        }
+        auto &ticket = tickets[index];
+        const auto where = displacement + ticket.dispatch[lane];
+        if (where + sizeof(CalendarDispatch) > bytes || where % alignof(CalendarDispatch)) return false;
+        const auto *dispatch = reinterpret_cast<const __gm__ CalendarDispatch *>(image + where);
+        CalendarKernelCall call{};
+        if (!percounter_prepare_kernel_call<false, true>(
+                cfg, *dispatch, nullptr, ticket.block, ticket.blocks, lane, 0, call, 0, false
+            ))
+            return false;
+        if (!percounter_run_task<false>(
+                cfg, call, nullptr, 0, nullptr, nullptr, false, false, true,
+                []() __aicore__ {
+                    return true;
+                },
+                [&]() __aicore__ {
+                    if (ticket.credit_mask & (1U << lane)) percounter_calendar_add(dispatch->done_add_cmd);
+                }
+            ))
+            return false;
+        percounter_gm_store(ticket.finished[lane], uint64_t{1});
+        // Keep COMMIT observable until every follower has consumed it.
+        if (lead == lane && !percounter_calendar_wait(cfg, [&]() __aicore__ {
+                for (uint32_t peer = lead + 1; peer < 3; ++peer)
+                    if ((ticket.mask & (1U << peer)) && !percounter_gm_read(ticket.finished[peer])) return false;
+                return true;
+            }))
+            return false;
+        return true;
+    }
+};
+
+using CalendarMixVolunteer = CalendarMixVolunteerImpl<CalendarMixStartupMemory>;
 
 #ifndef PERCOUNTER_DYNAMIC_PROBES_PER_CALENDAR_CHECK
 #define PERCOUNTER_DYNAMIC_PROBES_PER_CALENDAR_CHECK 1
@@ -1014,19 +1161,24 @@ inline __aicore__ bool percounter_calendar_execute_lane(
     const __gm__ uint32_t *claim_offsets = nullptr;
     const __gm__ CalendarLane *pool = nullptr;
     uint32_t cursor = 0;
+    CalendarMixVolunteer mix{};
     if constexpr (ClaimedRows) {
         static_assert(PlainCalls);
+        if (lane.mix_pool_offset && !mix.open(cfg, image, bytes, lane.mix_pool_offset)) {
+            percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+            return false;
+        }
         if (lane.helper_range_offset) {
             pool = percounter_calendar_table<CalendarLane>(image, bytes, lane.helper_range_offset, 1);
             if (!pool || !pool->row_count) {
                 percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
                 return false;
             }
-            if (!row_count) return percounter_calendar_help_range(cfg, image, bytes, *pool);
+            if (!row_count && !percounter_calendar_help_range(cfg, image, bytes, *pool)) return false;
             cursor = (calendar_claim_finished(cfg) - 2) % pool->row_count;
         }
         claim_offsets = percounter_calendar_table<uint32_t>(image, bytes, lane.claim_offsets_offset, row_count);
-        if (!claim_offsets || !lane.claim_offsets_offset) {
+        if (row_count && (!claim_offsets || !lane.claim_offsets_offset)) {
             percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
             return false;
         }
@@ -1091,20 +1243,21 @@ inline __aicore__ bool percounter_calendar_execute_lane(
         percounter_l2_interval(cfg, PercounterTaskEventKind::HandoffLoadBinding, entry, bind_begin);
         return call_prepared;
     };
-    const auto probe_batch = [&]() __aicore__ {
+    const auto probe_batch = [&](bool *executed) __aicore__ {
+        if (!pool) return true;
         const uint32_t first = cursor;
         for (int attempt = 0; attempt < ProbesPerCheck; ++attempt) {
-            if (!percounter_calendar_help_range(cfg, image, bytes, *pool, cursor, 1)) return false;
+            if (!percounter_calendar_help_range(cfg, image, bytes, *pool, cursor, 1, executed)) return false;
             if (++cursor == pool->row_count) cursor = 0;
             if (cursor == first) break;
         }
         return true;
     };
     for (uint32_t i = 0; i < row_count; ++i) {
-        const bool may_help = ClaimedRows && pool && !call_prepared && !boundaries.issued && !pending_mix_release &&
-                              signaled_entry == CalendarBarrierKind::None;
+        const bool may_help = ClaimedRows && (pool || mix.pool) && !call_prepared && !boundaries.issued &&
+                              !pending_mix_release && signaled_entry == CalendarBarrierKind::None;
         if constexpr (ClaimedRows) {
-            if (may_help && !probe_batch()) return false;
+            if (may_help && !probe_batch(nullptr)) return false;
         }
         const auto *row = rows + i;
         const uint16_t flags = call_prepared ? next_metadata.flags : row->flags;
@@ -1271,7 +1424,11 @@ inline __aicore__ bool percounter_calendar_execute_lane(
                             cfg,
                             [&]() __aicore__ {
                                 if ((percounter_soc_sram_read(*word) & CALENDAR_COUNT_MASK) >= target) return true;
-                                failed = !probe_batch();
+                                bool executed = false;
+                                failed = !probe_batch(&executed);
+                                if (!failed && !executed && mix.pool &&
+                                    (percounter_soc_sram_read(*word) & CALENDAR_COUNT_MASK) < target)
+                                    failed = !mix.probe(cfg, image, bytes, displacement);
                                 return failed;
                             }
                         ) ||
@@ -1538,9 +1695,32 @@ inline __aicore__ bool percounter_calendar_execute_lane(
             // Every plain row calls a kernel. The lane only needs the last output-fence timestamp.
             const bool record_window_end = !PlainCalls || i + 1 == lane.business_end;
             __gm__ CalendarBlockClaim *claim = nullptr;
+            __gm__ CalendarMixTicket *mix_claim = nullptr;
             bool execute_here = true;
             if constexpr (ClaimedRows) {
-                if (claim_offsets[i]) {
+                if (claim_offsets[i] & CALENDAR_MIX_CLAIM) {
+                    mix_claim = const_cast<__gm__ CalendarMixTicket *>(percounter_calendar_table<CalendarMixTicket>(
+                        image, bytes, claim_offsets[i] & ~CALENDAR_MIX_CLAIM, 1
+                    ));
+                    if (!mix_claim || sync || mix_claim->home != uint32_t(cfg.cluster_index) ||
+                        !(mix_claim->mask & (1U << cfg.cluster_lane))) {
+                        percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+                        return false;
+                    }
+                    const uint64_t home = 1 + cfg.cluster_index;
+                    const uint64_t owner = percounter_gm_compare_exchange(mix_claim->owner, uint64_t{0}, home);
+                    execute_here = !owner || owner == home;
+                    if (!execute_here) {
+                        if (!acquire_inputs() || !percounter_calendar_wait(cfg, [&]() __aicore__ {
+                                return percounter_gm_read(mix_claim->finished[cfg.cluster_lane]) != 0;
+                            }))
+                            return false;
+                        percounter_memory_barrier();
+                        credited = true;
+                        on_return();
+                        if (record_window_end) cfg.work_window.end_cycle = get_sys_cnt_aicore();
+                    }
+                } else if (claim_offsets[i]) {
                     claim = const_cast<__gm__ CalendarBlockClaim *>(
                         percounter_calendar_table<CalendarBlockClaim>(image, bytes, claim_offsets[i], 1)
                     );
@@ -1567,6 +1747,7 @@ inline __aicore__ bool percounter_calendar_execute_lane(
                                 ))
                 return false;
             if constexpr (ClaimedRows) {
+                if (mix_claim && execute_here) percounter_gm_store(mix_claim->finished[cfg.cluster_lane], uint64_t{1});
                 if (claim && execute_here) percounter_gm_store(claim->state, calendar_claim_finished(cfg));
             }
             if constexpr (CheckDefer) {
@@ -1659,6 +1840,25 @@ inline __aicore__ bool percounter_calendar_execute_lane(
         if constexpr (RecordDiagnostics) percounter_commit_task_timing(cfg);
     }
 
+    if constexpr (ClaimedRows) {
+        // Retired lanes can still lend their cluster. Stop once each ticket has an owner.
+        if (mix.pool) {
+            uint32_t checked = 0;
+            bool failed = false;
+            if (!percounter_calendar_wait(
+                    cfg,
+                    [&]() __aicore__ {
+                        while (checked < mix.pool->count && percounter_gm_read(mix.tickets[checked].owner))
+                            ++checked;
+                        if (checked == mix.pool->count) return true;
+                        failed = !mix.probe(cfg, image, bytes, displacement);
+                        return failed;
+                    }
+                ) ||
+                failed)
+                return false;
+        }
+    }
     if (!percounter_calendar_wait_exit(cfg, image, bytes, lane.exit_wait_offset, lane.exit_wait_count)) return false;
     if (boundaries.received != boundaries.count) {
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
@@ -1719,7 +1919,7 @@ inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t 
                              cfg.profile_buffer != nullptr || cfg.args_dump_enabled;
     const auto execute = [&](auto defer) __aicore__ {
         constexpr bool check_defer = decltype(defer)::value;
-        if (lane.helper_range_offset || lane.claim_offsets_offset) {
+        if (lane.helper_range_offset || lane.claim_offsets_offset || lane.mix_pool_offset) {
             if (check_defer || diagnostics || profile_compiled || task_profile_compiled ||
                 !(lane.flags & CALENDAR_LANE_PLAIN_CALLS)) {
                 percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);

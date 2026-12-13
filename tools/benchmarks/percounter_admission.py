@@ -90,13 +90,17 @@ def ordinary_submissions(source):
         if len(active) == 1 and active[0][0] < 2:
             slot, key = active[0]
             submits.append((("aic", "aiv")[slot], key, var))
+        elif len(active) > 1:
+            # Keep the complete shape as the submission key: a MIX use with
+            # control flags must not change admission of a separate pure call.
+            submits.append(("mix", tuple(mixed[group][0]), var))
     for role, key, var in submits:
         refs = list(re.finditer(r"\b" + re.escape(var) + r"\b", source))
         known = sum(bool(PLAIN_ARG.match(source, m.end())) for m in refs)
         fresh = len(re.findall(r"\bCoreTaskArgs\s+" + re.escape(var) + r"\s*;", source))
         # A second submit, alias, control setter or unfamiliar use fails closed.
         reason = None if fresh == 1 and len(refs) == known + 2 else "nonplain-or-unknown-submit"
-        sites[int(key)].append((role, reason))
+        sites[key].append((role, reason))
     return sites
 
 
@@ -107,11 +111,13 @@ def read_ir(path):
         }
 
 
-def ir_reason(name, files, wrapper):
-    primary = files.get(f"ptoas/{name}.pto")
+def ir_reason(name, files, wrapper, *, unit=None):
+    mix_role = unit is not None
+    unit = unit or name
+    primary = files.get(f"ptoas/{unit}.pto")
     if primary is None:
         return "missing-implementation-ir"
-    units = [primary, *(body for path, body in files.items() if path.startswith(f"vpto/{name}/"))]
+    units = [primary, *(body for path, body in files.items() if path.startswith(f"vpto/{unit}/"))]
     functions = {}
     # Follow the generated ABI call, rather than relying on the spelling of an SSA name.
     if not wrapper:
@@ -136,6 +142,9 @@ def ir_reason(name, files, wrapper):
         r"\w+ \w+ = static_cast<\w+>\(\w+->(?:shapes|strides)\[\d+\]\);",
         re.escape(name) + r"\([\w, ]*\);",
     ]
+    if mix_role:
+        # Migration preserves AIV0 versus AIV1 within the destination cluster.
+        plain_lines.append(r"int32_t \w+ = get_sub_block_id\(args\);")
     adapter = re.compile("|".join(f"(?:{rule})" for rule in plain_lines))
     for line in wrapper.splitlines():
         stmt = line.split("//")[0].strip()
@@ -251,6 +260,31 @@ def analyze(graphs, catalog, sites, ir, wrappers):
             reason = ir_reason(name, ir, wrappers.get((role, name), ""))
         evidence[k] = reason
 
+    # A compiler can emit all physical roles into one .pto translation unit.
+    # Index definitions (not declarations or arbitrary references) by symbol.
+    units = defaultdict(list)
+    for path, body in ir.items():
+        if path.startswith("ptoas/"):
+            for symbol in re.findall(r"^\s*func\.func (?:private )?@(\w+)\([^\n]*\{\s*$", body, re.M):
+                units[symbol].append(Path(path).stem)
+    for shape, calls in sites.items():
+        if not isinstance(shape, tuple):
+            continue
+        reason = "nonplain-or-unknown-submit" if any(why for _, why in calls) else None
+        for lane, k in enumerate(shape):
+            if k < 0 or reason:
+                continue
+            if k not in catalog or catalog[k][1] != ("aic" if lane == 0 else "aiv"):
+                reason = "incompatible-role"
+            else:
+                name, role = catalog[k]
+                if len(units[name]) > 1:
+                    reason = "ambiguous-ir-definition"
+                else:
+                    unit = units[name][0] if units[name] else name
+                    reason = ir_reason(name, ir, wrappers.get((role, name), ""), unit=unit)
+        evidence[shape] = reason
+
     reports = []
     for graph in graphs:
         reasons, ids = analyze_rank(graph, catalog, evidence)
@@ -355,7 +389,9 @@ def analyze_rank(graph, catalog, evidence):
         ids[t] = [k for _, k in slots]
         if t in reasons or any(k not in catalog for _, k in slots):
             raise ValueError("duplicate task or unregistered kernel")
-        if len(slots) != 1 or slots[0][0] not in (0, 1):
+        if len(slots) > 1:
+            reason = evidence.get(tuple(task["kernel_ids"]), "nonplain-or-unknown-submit")
+        elif len(slots) != 1 or slots[0][0] not in (0, 1):
             reason = "cooperative-or-control-task"
         else:
             i, k = slots[0]
