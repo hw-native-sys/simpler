@@ -605,6 +605,7 @@ struct LaneBoundary {
     uint32_t after{0};   // First slot after both existing events on this row.
     uint32_t before{0};  // Last slot before the next existing event at or after this row.
     bool entry{false};
+    bool can_append{false};
     bool exit{false};
 };
 
@@ -711,7 +712,8 @@ void add_partial_barriers(
         for (uint32_t w = begin; w < end; ++w) {
             const uint32_t i = next[w];
             if (i <= table.indexes[w] || i >= table.indexes[w + 1] || i < last_row[w] ||
-                !ordered(percounter_order_task_id(table.rows[i].entry), t) || (bounds[i - 1].exit && bounds[i].entry)) {
+                !ordered(percounter_order_task_id(table.rows[i].entry), t) ||
+                (bounds[i - 1].exit && bounds[i].entry && !bounds[i].can_append)) {
                 fits = false;
                 break;
             }
@@ -727,8 +729,14 @@ void add_partial_barriers(
                 bounds[i - 1].exit = true;
                 table.partial[i - 1].exit = t;
             } else {
+                // A passive worker can cross two consecutive generations
+                // before its next call. Only an inserted MIX can be first,
+                // so an existing entry or relay is never displaced.
+                auto &wave = table.partial[i];
+                if (bounds[i].entry) wave.prefix = wave.entry;
+                bounds[i].can_append = !bounds[i].entry && kind == CalendarBarrierKind::Mix;
                 bounds[i].entry = true;
-                table.partial[i].entry = t;
+                wave.entry = t;
             }
             last_row[w] = i;
             last_slot[w] = first;

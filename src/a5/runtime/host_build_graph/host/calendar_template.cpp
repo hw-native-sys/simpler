@@ -263,6 +263,10 @@ bool emit_template(
             }
             uint32_t dispatch = binding * sizeof(CalendarDispatch);
             if (cube && progress[i] != 0) dispatch |= CALENDAR_CUBE_PROGRESS;
+            if (!result.partial.empty() && result.partial[i].prefix >= 0) {
+                if (next_barrier() != CalendarBarrierKind::Mix) return false;
+                dispatch |= CALENDAR_MIX_PREFIX;
+            }
             if ((flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0 && !encode_barrier(true, dispatch)) return false;
             if ((flags & CALENDAR_EXEC_COMPLETION_BARRIER) != 0 && !encode_barrier(false, dispatch)) return false;
             if (cube && i != begin && mix_delta == 0 && wait_count == 0 &&
@@ -271,7 +275,8 @@ bool emit_template(
                 auto previous = image.load<CalendarExecutionRow>(previous_offset);
                 const auto tag =
                     (previous.dispatch_and_barriers >> CALENDAR_BARRIER_EXIT_SHIFT) & CALENDAR_BARRIER_TAG_MASK;
-                if (calendar_decode_barrier(tag, true, false) == CalendarBarrierKind::Mix) {
+                if ((previous.dispatch_and_barriers & CALENDAR_BARRIER_TAG_MASK) == 0 &&
+                    calendar_decode_barrier(tag, true, false) == CalendarBarrierKind::Mix) {
                     previous.dispatch_and_barriers |= CALENDAR_CUBE_LATE_RELEASE;
                     image.store(previous_offset, previous);
                 }

@@ -41,6 +41,7 @@ struct CalendarRowProtocol {
     bool exit_barrier{false};
     bool late_exit_acquire{false};
     int32_t handoff_source{-1};
+    int32_t partial_prefix{-1};
     int32_t partial_entry{-1};
     int32_t partial_exit{-1};
 };
@@ -345,7 +346,13 @@ inline bool replay_calendar_events(
                 if (signals.entry_barrier) {
                     protocol_gate = signals.partial_entry < 0 ? events.entry_barrier :
                                                                 task_events[signals.partial_entry].exit_barrier;
-                    graph.link(previous_retire, protocol_gate);
+                    if (signals.partial_prefix >= 0) {
+                        const auto prefix = task_events[signals.partial_prefix].exit_barrier;
+                        graph.link(previous_retire, prefix);
+                        graph.link(prefix, protocol_gate, costs.barrier_entry_cycles);
+                    } else {
+                        graph.link(previous_retire, protocol_gate);
+                    }
                 } else if (signals.handoff_source >= 0) {
                     const auto source = static_cast<uint32_t>(signals.handoff_source);
                     if (source >= id) return false;

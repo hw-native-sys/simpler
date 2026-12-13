@@ -49,6 +49,7 @@ bool evaluate_calendar_protocol(
             auto &protocol = rows[i];
             const auto task = percounter_order_task_id(plan.rows[i].entry);
             if (!layout.partial.empty()) {
+                protocol.partial_prefix = layout.partial[i].prefix;
                 protocol.partial_entry = layout.partial[i].entry;
                 protocol.partial_exit = layout.partial[i].exit;
             }
@@ -70,8 +71,7 @@ bool evaluate_calendar_protocol(
             if (kind != CalendarBarrierKind::Mix) continue;
             const auto next = prepared->row(i + 1);
             protocol.late_exit_acquire =
-                cube ? (packed & CALENDAR_CUBE_LATE_RELEASE) != 0 :
-                       next.mix_delta == 0 && next.wait_count == 0 && (next.flags & CALENDAR_EXEC_SEPARATE_INPUT) == 0;
+                next.mix_delta == 0 && next.wait_count == 0 && (next.flags & CALENDAR_EXEC_SEPARATE_INPUT) == 0;
         }
     }
     const CalendarEventLayout executable{layout.rows, layout.joins, layout.barrier_waits, rows};

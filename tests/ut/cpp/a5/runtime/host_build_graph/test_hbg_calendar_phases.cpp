@@ -519,6 +519,60 @@ TEST(CalendarPhases, LocalJoinOrdinalsRelocateOnlyWhenStoredInTheTable) {
     EXPECT_EQ(calendar_inline_join(join, 2), 0U);
 }
 
+TEST(CalendarPhases, IdleClusterCrossesTwoPartialMixBarriersBeforeItsNextCall) {
+    // Two clusters execute t1 and t2 while the third goes from t0
+    // directly to t4. Its t0 exit and both t4 receives must stay ordered.
+    constexpr uint32_t clusters = 3;
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {2}, {2}};
+    auto tasks = cube_tasks(fanins);
+    const uint32_t counts[] = {3, 2, 2, 2, 1};
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        tasks[i].active_mask = 7;
+        tasks[i].is_mix = true;
+        tasks[i].subtask_count = 3;
+        tasks[i].block_num = counts[i];
+        tasks[i].barrier_resources_available = true;
+    }
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    CalendarPlan plan;
+    plan.joins.resize(10);
+    for (uint32_t w = 0; w < 3 * clusters; ++w) {
+        const uint32_t cluster = w < clusters ? w : (w - clusters) / 2;
+        const uint32_t lane = calendar_detail::worker_lane(clusters, w);
+        plan.indices.push_back(plan.rows.size());
+        const auto add = [&](uint32_t task, uint32_t block) {
+            const auto join = std::accumulate(counts, counts + task, block);
+            plan.rows.push_back({percounter_order_entry(task, block, counts[task]), join});
+            plan.joins[join].arrive[lane] = plan.rows.size() - plan.indices.back();
+            plan.logical_row_by_packed.push_back(3 * join + lane);
+        };
+        add(0, cluster);
+        if (cluster == 2) {
+            add(4, 0);
+        } else {
+            for (uint32_t t = 1; t <= 3; ++t)
+                add(t, cluster);
+        }
+    }
+    plan.indices.push_back(plan.rows.size());
+    ASSERT_TRUE(
+        range_calendar_detail::plan_calendar_waits(tasks, plan.rows, plan.indices, plan.joins.size(), plan.waits)
+    );
+    range_calendar_detail::PreparedOrdinaryCalendar prepared;
+    ASSERT_TRUE(prepare_ordinary_calendar(phases.front(), plan, clusters, prepared));
+    ASSERT_EQ(prepared.layout.partial.size(), plan.rows.size());
+    for (uint32_t w : {2U, 7U, 8U}) {
+        const uint32_t next = plan.indices[w] + 1;
+        EXPECT_EQ(prepared.layout.partial[next].prefix, 1);
+        EXPECT_EQ(prepared.layout.partial[next].entry, 2);
+        EXPECT_NE(prepared.row(next).dispatch_and_barriers & CALENDAR_MIX_PREFIX, 0U);
+    }
+    uint64_t cycles = 0;
+    EXPECT_TRUE(evaluate_calendar_protocol(phases.front(), clusters, plan, {}, {}, &cycles, true, &prepared));
+    EXPECT_GT(cycles, 0U);
+}
+
 TEST(CalendarPhases, PartialVectorExitNeedsAProvenBoundaryOnEveryWorker) {
     // V0,V1 run the producer. V2,V3 can arrive after its predecessor
     // only when both following tasks depend on that producer.

@@ -291,8 +291,11 @@ static_assert(sizeof(CalendarDispatchLine) == 128);
 
 inline constexpr uint32_t CALENDAR_BARRIER_TAG_MASK = 3;
 inline constexpr uint32_t CALENDAR_BARRIER_EXIT_SHIFT = 2;
-// A MIX producer has an adjacent business row whose only pending input is this release.
+// With no entry, Cube can prefetch the next binding across its MIX exit.
 inline constexpr uint32_t CALENDAR_CUBE_LATE_RELEASE = 1U << 4;
+// With an entry tag, the same bit encodes a preceding MIX wait. Both
+// cases allow speculative prefetch. The next row determines permission.
+inline constexpr uint32_t CALENDAR_MIX_PREFIX = 1U << 4;
 // A pure Cube publishes its local row ordinal after returning from the call.
 inline constexpr uint32_t CALENDAR_CUBE_PROGRESS = 1U << 5;
 inline constexpr uint32_t CALENDAR_DISPATCH_OFFSET_MASK = ~(static_cast<uint32_t>(alignof(CalendarDispatch)) - 1);
