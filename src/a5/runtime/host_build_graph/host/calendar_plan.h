@@ -645,6 +645,19 @@ inline bool build_static_calendar(
     }
 
     if (costs.empty()) {
+        // When a full Vector wave can release an independent Cube
+        // branch, break ties in its favour. This lets Cube work overlap
+        // subsequent Vector calls without delaying an earlier placement.
+        for (uint32_t id = 0; id < tasks.size(); ++id) {
+            const auto &producer = tasks[id];
+            if (producer.sync_start || !producer.can_move_between_phases() || successors[id].size() != 1 ||
+                calendar_barrier_kind(producer, cluster_count) != CalendarBarrierKind::Vector)
+                continue;
+            const auto &sink = tasks[successors[id].front()];
+            if (sink.active_mask == 1 && sink.fanin_count == 1 && !sink.sync_start && !sink.has_predicate &&
+                sink.can_move_between_phases())
+                priority[id] = 1;
+        }
         // A group of parallel Vector branches with narrow tails can fit
         // together. Keep a full wave together before inserting unrelated
         // work between these producers and their short consumers.
