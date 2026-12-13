@@ -1135,8 +1135,9 @@ static inline __aicore__ bool percounter_issue_window(
 #else
     constexpr bool cube = false;
 #endif
-    // Resolve the window boundary once, outside the issue loop.
-    const uint32_t terminal_call = last ? count : 0;
+    // Read the one-based end ordinal after the call. The A5 compiler
+    // otherwise spills the comparison across each indirect invocation.
+    const volatile uint32_t terminal_call = last ? count : 0;
     bool pending_mix = false;
     for (uint32_t i = 0; i < count; ++i) {
         const uint64_t task_entry = Trace ? entries[i] : 0;
@@ -1239,6 +1240,9 @@ static inline __aicore__ bool percounter_issue_window(
         };
         uint64_t signal_end = 0;
         const auto publish = [&]() __aicore__ {
+            // A bound call reaches this callback immediately after its
+            // output fence and before publishing any completion.
+            if (i + 1 == terminal_call) cfg.work_window.end_cycle = get_sys_cnt_aicore();
             if (!cube && exit == CalendarBarrierKind::Mix) percounter_signal_calendar_barrier(exit);
             percounter_calendar_add(local.done);
             if (cube && (barrier_flags & CALENDAR_CUBE_PROGRESS))
@@ -1263,7 +1267,7 @@ static inline __aicore__ bool percounter_issue_window(
             }
         };
         if (!percounter_run_task<Trace, Trace>(
-                cfg, call, nullptr, task_entry, nullptr, nullptr, Trace, true, i + 1 == terminal_call, acquire, publish
+                cfg, call, nullptr, task_entry, nullptr, nullptr, Trace, true, false, acquire, publish
             ))
             return false;
         if constexpr (Trace) {
