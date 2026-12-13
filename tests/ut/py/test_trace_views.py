@@ -37,7 +37,7 @@ def document() -> dict[str, Any]:
                 name="Graph Init",
                 args=dict(first_start_us=205, preparation_to_execution_us=3),
             ),
-            dict(ph="i", s="t", pid=2, tid=21, ts=205, name="First Start", args=dict(run_epoch=7)),
+            dict(ph="i", s="t", pid=2, tid=21, ts=205, name="First Start", args=dict(execution_sequence=2)),
             dict(ph="s", pid=1, tid=10, ts=110, id=1, name="cross"),
             dict(ph="f", pid=2, tid=20, ts=201, id=1, name="cross"),
             dict(ph="s", pid=3, tid=30, ts=202, id=2, name="device"),

@@ -160,17 +160,17 @@ static uint64_t chip_swimlane_buffer_routing_key() { return simpler::dfx::device
 // Called at that producer's last write of the run, after every path that can
 // still change `total` or `dropped`. The entry is one cache line and this
 // producer is its only writer, so the flush — which rounds to whole lines —
-// writes back nothing another producer owns. `run_epoch` is stored last among
+// writes back nothing another producer owns. `recording_key` is stored last among
 // the three fields, but that ordering carries no publication guarantee on its
 // own: the host reads this only after the run's completion fence, never
 // concurrently.
 static void close_run_terminal(int producer_index, const ChipSwimlaneActiveHead *head) {
     if (g_platform_chip_swimlane_run_terminal_bank == 0 || head == nullptr) return;
     if (producer_index < 0 || producer_index >= PLATFORM_RUN_TERMINAL_PRODUCERS) return;
-    const uint64_t epoch = chip_swimlane_buffer_routing_key();
+    const uint64_t recording_key = chip_swimlane_buffer_routing_key();
     // Zero is the "no snapshot" state; a run without an identity leaves the
     // entry as it is rather than claiming this bank.
-    if (epoch == 0) return;
+    if (recording_key == 0) return;
 
     ChipSwimlaneRunTerminal *entry = get_run_terminal(
         reinterpret_cast<ChipSwimlaneRunTerminal *>(g_platform_chip_swimlane_run_terminal_bank), producer_index
@@ -180,7 +180,7 @@ static void close_run_terminal(int producer_index, const ChipSwimlaneActiveHead 
     entry->published_records = head->published_record_count;
     entry->published_buffers = head->published_buffer_count;
     entry->live_at_close = head->live_record_count;
-    entry->run_epoch = epoch;
+    entry->recording_key = recording_key;
     wmb();
     cache_flush_range(entry, sizeof(ChipSwimlaneRunTerminal));
 }
@@ -264,7 +264,7 @@ struct ChipSwimlaneDeviceModule {
         ctx.header->queues[ctx.thread_idx][tail].buffer_ptr = buffer_ptr;
         ctx.header->queues[ctx.thread_idx][tail].buffer_seq = buffer_seq;
         ctx.header->queues[ctx.thread_idx][tail].record_count = record_count;
-        ctx.header->queues[ctx.thread_idx][tail].run_epoch = chip_swimlane_buffer_routing_key();
+        ctx.header->queues[ctx.thread_idx][tail].recording_key = chip_swimlane_buffer_routing_key();
         ctx.header->queues[ctx.thread_idx][tail].execution_sequence = simpler::dfx::device_execution::sequence();
         simpler::dfx::device_execution::count_ready(DfxExecutionFeature::ChipSwimlane);
     }
@@ -292,7 +292,7 @@ struct ChipSwimlaneDeviceModule {
         // the `enqueue_ready` that hands the buffer to the host. One hook covers
         // the AICPU task pool and both phase pools; the AICore pool is primed
         // and rotated by AICPU directly and stamped at those sites instead.
-        buffer->run_epoch = chip_swimlane_buffer_routing_key();
+        buffer->recording_key = chip_swimlane_buffer_routing_key();
         buffer->execution_sequence = simpler::dfx::device_execution::sequence();
         buffer->local_seq = state->head.current_buf_seq;
         if (ctx.current_buf != nullptr) {
@@ -528,10 +528,10 @@ void chip_swimlane_aicpu_init(int worker_count, ChipSwimlaneLevel level) {
             // identity itself — `on_pop_success` only covers buffers the engine
             // hands out. Without it a run that never rotates publishes records
             // under whatever the storage last held: zero on a fresh allocation,
-            // and the *previous* run's epoch on a reused one.
+            // and the *previous* run's recording on a reused one.
             ChipSwimlaneAicpuTaskBuffer *buf = reinterpret_cast<ChipSwimlaneAicpuTaskBuffer *>(buf_ptr);
             buf->count = 0;
-            buf->run_epoch = chip_swimlane_buffer_routing_key();
+            buf->recording_key = chip_swimlane_buffer_routing_key();
             buf->execution_sequence = simpler::dfx::device_execution::sequence();
             buf->local_seq = 0;
             wmb();
@@ -577,7 +577,7 @@ void chip_swimlane_aicpu_init(int worker_count, ChipSwimlaneLevel level) {
             // storage last held.
             ChipSwimlaneAicoreTaskBuffer *ac_buf = reinterpret_cast<ChipSwimlaneAicoreTaskBuffer *>(ac_buf_ptr);
             ac_buf->count = 0;
-            ac_buf->run_epoch = chip_swimlane_buffer_routing_key();
+            ac_buf->recording_key = chip_swimlane_buffer_routing_key();
             ac_buf->execution_sequence = simpler::dfx::device_execution::sequence();
             ac_buf->local_seq = 0;
             // Covers a predecessor that never reached its flush — a kernel the
@@ -770,7 +770,7 @@ static void aicore_rotate(int core_id, int thread_idx, uint32_t new_buf_first_re
     ac_state->free_queue.head = head + 1;
     ChipSwimlaneAicoreTaskBuffer *new_buf = reinterpret_cast<ChipSwimlaneAicoreTaskBuffer *>(new_buf_ptr);
     new_buf->count = 0;
-    new_buf->run_epoch = chip_swimlane_buffer_routing_key();
+    new_buf->recording_key = chip_swimlane_buffer_routing_key();
     new_buf->execution_sequence = simpler::dfx::device_execution::sequence();
     new_buf->local_seq = seq + 1;
 
@@ -912,7 +912,7 @@ static Buffer *reserve_staged_record(
         if (address == 0) return nullptr;
         buffer = reinterpret_cast<Buffer *>(address);
         buffer->count = 0;
-        buffer->run_epoch = chip_swimlane_buffer_routing_key();
+        buffer->recording_key = chip_swimlane_buffer_routing_key();
         buffer->execution_sequence = simpler::dfx::device_execution::sequence();
         buffer->local_seq = pool->head.current_buf_seq;
         wmb();

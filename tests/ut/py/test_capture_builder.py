@@ -165,37 +165,36 @@ def test_legal_phase_names_are_the_wire_vocabulary_not_a_render_table():
         assert set(runtime.PHASE_COLORS) <= rendered_phases
 
 
-def test_row_widths_and_epochs_are_generated():
+def test_row_widths_and_execution_sequence_are_generated():
     """A caller describes a task; the wire format is not theirs to get wrong."""
     document = Capture(runtime=TMR_RUNTIME, level=3).task(task_id=7, start=100, end=110).build()
 
     (aicore_row,) = document["aicore_tasks"]
     (scheduler_row,) = document["scheduler_tasks"]["records"]
     assert "scheduler_records" not in document  # no phases added, so no streams section
-    assert len(aicore_row) == 7
-    assert len(scheduler_row) == 5
+    assert len(aicore_row) == 6
+    assert len(scheduler_row) == 4
     assert aicore_row[-1] == 0
-    assert scheduler_row[-1] == 0
+    assert document["metadata"]["collection"]["execution_end"]["sequence"] == 1
 
 
-def test_phase_records_carry_an_epoch():
+def test_phase_records_inherit_the_execution_sequence():
     document = Capture(runtime=TMR_RUNTIME, level=3).sched_phase(phase="complete", start=1, end=2).build()
 
     (record,) = document["scheduler_records"]["streams"][0]["records"]
-    assert record["run_epoch"] == 0
+    assert "execution_sequence" not in record
+    assert sc._decode_perf_data(document)["scheduler_records"][0][0]["execution_sequence"] == 1
 
 
 def test_a_tasks_two_rows_share_a_join_key():
-    """The decoder joins on (run_epoch, core_id, reg_task_id); task() fixes it."""
-    document = (
-        Capture(runtime=TMR_RUNTIME, level=3).task(task_id=0x101, core_id=1, start=100, end=110, run_epoch=4).build()
-    )
+    """The decoder joins on (core_id, reg_task_id); task() fixes it."""
+    document = Capture(runtime=TMR_RUNTIME, level=3).task(task_id=0x101, core_id=1, start=100, end=110).build()
 
     (aicore_row,) = document["aicore_tasks"]
     (scheduler_row,) = document["scheduler_tasks"]["records"]
-    aicore_key = (aicore_row[6], aicore_row[0], aicore_row[2])
-    scheduler_key = (scheduler_row[4], scheduler_row[0], scheduler_row[1])
-    assert aicore_key == scheduler_key == (4, 1, 1)
+    aicore_key = (aicore_row[0], aicore_row[2])
+    scheduler_key = (scheduler_row[0], scheduler_row[1])
+    assert aicore_key == scheduler_key == (1, 1)
 
 
 def test_repeated_tasks_get_distinct_join_keys():

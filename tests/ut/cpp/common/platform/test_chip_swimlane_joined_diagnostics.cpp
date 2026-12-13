@@ -81,7 +81,7 @@ fs::path private_artifact_root(const char *name) {
 profiling_common::RetiredHandoff<ChipSwimlaneModule> retired_handoff(uint64_t epoch, uint32_t records) {
     profiling_common::RetiredHandoff<ChipSwimlaneModule> r;
     r.identified = true;
-    r.info.run_epoch = epoch;
+    r.info.recording_key = epoch;
     r.info.record_count = records;
     return r;
 }
@@ -648,14 +648,14 @@ TEST(SwimlaneLossPolicyTest, AMismatchedDescriptorIsChargedAndSticky) {
     // the buffer, so a disagreement is a corrupt hand-off and the records are
     // declined rather than placed from either side.
     ChipSwimlaneAicpuTaskBuffer payload{};
-    payload.run_epoch = 11;
+    payload.recording_key = 11;
     payload.local_seq = 1;
     payload.count = 3;
 
     ReadyBufferInfo info{};
     info.type = ProfBufferType::AICPU_TASK;
     info.index = 0;
-    info.run_epoch = 11;
+    info.recording_key = 11;
     info.buffer_seq = 1;
     info.record_count = 99;  // disagrees with the payload
     info.host_buffer_ptr = &payload;
@@ -983,7 +983,7 @@ TEST(SwimlaneGrantedCapacityTest, ThreeRunsAreHeldAndEachPublishesItsOwnFile) {
     for (const uint64_t epoch : {71u, 72u, 73u}) {
         const std::string artifact = published_artifact(fx.collector, fx.root, epoch);
         EXPECT_FALSE(artifact.empty()) << "run " << epoch << " published no file of its own";
-        EXPECT_NE(artifact.find("\"run_epoch\": " + std::to_string(epoch)), std::string::npos)
+        EXPECT_NE(artifact.find("\"recording_key\": " + std::to_string(epoch)), std::string::npos)
             << "run " << epoch << " published somebody else's identity: " << artifact;
     }
 }
@@ -1052,7 +1052,7 @@ TEST(SwimlaneGrantedCapacityTest, OneRunsPublicationFailureDoesNotDisturbTheOthe
         ASSERT_FALSE(file.empty()) << "run " << epoch << " lost its artifact to its neighbour's failure";
         EXPECT_NE(file.parent_path(), middle) << "run " << epoch << " published into the failing run's directory";
         neighbour_dirs.insert(file.parent_path());
-        EXPECT_NE(file_text(file).find("\"run_epoch\": " + std::to_string(epoch)), std::string::npos)
+        EXPECT_NE(file_text(file).find("\"recording_key\": " + std::to_string(epoch)), std::string::npos)
             << file_text(file);
     }
     EXPECT_EQ(neighbour_dirs.size(), 2u) << "the two surviving runs published into one directory";

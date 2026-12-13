@@ -153,6 +153,14 @@ One line per span, emitted on scope exit
 | `ts` `dur` | start + duration in ns. Maps 1:1 onto a Chrome-trace `"X"` event. For host spans `ts` is `CLOCK_MONOTONIC` (`steady_clock`), same-host cross-process comparable. For `clk=dev` device spans (see below) `ts` is instead a **device-clock** start offset on a per-invocation origin — comparable to the other device spans (so the orch∪sched window is recoverable), not the host clock, and **not comparable between invocations**; for that, see [Comparing device spans across runs](#comparing-device-spans-across-runs). |
 | `k=v ...` | optional per-span attributes (e.g. `ntensor=4`); a parser that doesn't recognize one ignores it. |
 
+Program Chip Swimlane saves the root `chip.run` span's `(pid, inv)` in
+`metadata.collection.host_invocation` when Host timing is enabled. This pair
+identifies the call even if a successor launches before the prior call's
+diagnostics reach disk. A Kernel replay has no new Host call. Each execution
+has its own `metadata.collection.execution_end.sequence` within the device
+execution service. The native `run_epoch` attribute remains available for
+runtime lifecycle analysis.
+
 `chip.run.runner_run.device_boundaries` is a Host-clock point carrying device
 counter readings in its attributes. New logs tag it `clk=host`; the parser also
 recognizes old logs that tagged this point `clk=dev` so its absolute Host `ts`
@@ -370,7 +378,7 @@ What the namespace guarantees, in both directions:
 | Guarantee | What holds |
 | --------- | ---------- |
 | **Visible in** | `--swimlane`, on the emitting pid/tid. This is the only view that renders external spans. |
-| **Excluded from** | the TPOT, rounds and `--tree` tables and `--trace-out`, all of which key on `(pid, inv)`. `inv` is our native run epoch and no public surface exposes it, so admitting external spans would collapse every one of them into a single forged invocation. |
+| **Excluded from** | the TPOT, rounds and `--tree` tables and `--trace-out`, all of which key on `(pid, inv)`. The Host logger assigns `inv` to a Simpler call. External spans have no such invocation ID. |
 | **Cannot affect** | lane naming, lane splitting, or dispatch-flow pairing. Our views infer those only from our own spans, so `role`, `slot_id`, `run_id` and `depth` on an external span carry whatever meaning its producer wants. |
 | **Process label** | a process that emitted only external spans is labelled `external producer <name> (pid=N)`, with no `simpler` prefix. A producer emitting into one of our processes — the common case for a caller of the public API — leaves that process labelled as ours. |
 

@@ -153,7 +153,9 @@ public:
             num_aicore(other.num_aicore),
             launch_aicpu_num(other.launch_aicpu_num),
             dfx_recording_key(other.dfx_recording_key),
-            artifact_identity(other.artifact_identity) {}
+            host_invocation(other.host_invocation),
+            artifact_identity(other.artifact_identity),
+            producers_stopped_(std::exchange(other.producers_stopped_, false)) {}
         PreparedExecution &operator=(PreparedExecution &&) = delete;
 
         NativeRunIdentity identity{};
@@ -175,6 +177,7 @@ public:
         int num_aicore{0};
         int launch_aicpu_num{0};
         uint64_t dfx_recording_key{0};
+        simpler::dfx::HostInvocation host_invocation{};
         /**
          * This run's whole published identity, copied from its descriptor.
          *
@@ -184,6 +187,20 @@ public:
          * all-zero `owner_instance_id` means the caller stated none.
          */
         NativeRunArtifactIdentity artifact_identity{};
+
+        // Keep the join result on the execution that owns the threads. A
+        // successor cannot inherit it, even when the pipeline slot is reused.
+        template <typename StopProducers>
+        void stop_run_producers(StopProducers &&stop) {
+            producers_stopped_ = false;
+            stop();
+            producers_stopped_ = true;
+        }
+
+        bool producers_stopped() const { return producers_stopped_; }
+
+    private:
+        bool producers_stopped_{false};
     };
 
     struct ActiveExecution {
@@ -249,7 +266,8 @@ public:
      * reaches a boundary.
      */
     virtual int admit_dep_gen_run(
-        const DfxRunConfig & /*dfx*/, uint64_t /*run_epoch*/, simpler::dfx::runs::AdmissionRefusal * /*why*/ = nullptr
+        const DfxRunConfig & /*dfx*/, uint64_t /*recording_key*/,
+        simpler::dfx::runs::AdmissionRefusal * /*why*/ = nullptr
     ) {
         return 0;
     }
@@ -261,11 +279,11 @@ public:
      * has no device producer at all, which is also the default for a runner
      * that owns no dep_gen collector.
      */
-    virtual bool dep_gen_can_admit_joined_run(uint64_t /*run_epoch*/) const { return false; }
+    virtual bool dep_gen_can_admit_joined_run(uint64_t /*recording_key*/) const { return false; }
     /** Resolve this run's dep_gen terminal bank, 0 when it holds none. */
-    virtual uint64_t dep_gen_run_terminal_bank(uint64_t /*run_epoch*/) const { return 0; }
+    virtual uint64_t dep_gen_run_terminal_bank(uint64_t /*recording_key*/) const { return 0; }
     /** Release an admitted run whose launch submitted nothing. */
-    virtual void withdraw_dep_gen_run(uint64_t /*run_epoch*/) noexcept {}
+    virtual void withdraw_dep_gen_run(uint64_t /*recording_key*/) noexcept {}
     virtual bool dep_gen_flush_retained(int /*timeout_ms*/, std::string * /*error*/) { return true; }
     virtual void dep_gen_finish_retained() {}
 
@@ -688,8 +706,7 @@ public:
     };
 
     int start_shared_collectors_for_run(
-        const DfxRunConfig &dfx, uint64_t run_epoch, const RunLocalDfxMetadata &run_metadata,
-        DiagnosticAdmission *admission = nullptr
+        const DfxRunConfig &dfx, const RunLocalDfxMetadata &run_metadata, DiagnosticAdmission *admission = nullptr
     );
 
     /**
@@ -718,7 +735,7 @@ public:
 
     /**
      * Close one run's PMU window: either today's drain and reconcile, or, when
-     * PMU retains runs, the claim-time snapshot that hands the epoch to its
+     * PMU retains runs, the claim-time snapshot that hands the recording to its
      * background writer.
      *
      * `device_producers_stopped` settles this run's terminal bank on the
@@ -727,10 +744,10 @@ public:
      * joined its producers may pass it.
      */
     void close_pmu_run_boundary(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+        const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
     );
     void close_scope_stats_run_boundary(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+        const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
     );
 
     /**
@@ -746,7 +763,7 @@ public:
      * publishes an incomplete file.
      */
     int close_args_dump_run_boundary(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+        const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
     );
 
     /**
@@ -812,7 +829,7 @@ public:
      * pair, because a run admitted to some owners and not others would publish
      * a partial diagnostic nothing names as partial. Mirrors the onboard base.
      */
-    bool every_enabled_owner_can_admit(const DfxRunConfig &dfx, uint64_t run_epoch) const;
+    bool every_enabled_owner_can_admit(const DfxRunConfig &dfx, uint64_t recording_key) const;
 
     /**
      * Fill this run's four queue-pair terminal bank addresses into its kernel
@@ -823,7 +840,7 @@ public:
      * resolved nothing, so a successor cannot inherit a predecessor's address
      * from reused argument storage. Mirrors the onboard base.
      */
-    void resolve_run_terminal_banks(const DfxRunConfig &dfx, uint64_t run_epoch, KernelArgs &kernel_args) const;
+    void resolve_run_terminal_banks(const DfxRunConfig &dfx, uint64_t recording_key, KernelArgs &kernel_args) const;
 
     /**
      * Initialize each enabled retained owner's terminal array, once per collector.
@@ -890,63 +907,24 @@ public:
         uint64_t dfx_recording_key
     );
 
-    /**
-     * Stop one run's device producers, and hold which run that was.
-     *
-     * A simulated device's producers are this process's own threads, so
-     * stopping them is joining them and `stop` is that join. The run's identity
-     * is recorded only after `stop` returns, so a stop that threw part-way
-     * leaves none.
-     *
-     * The proof is held *by identity* rather than as a flag, because runs
-     * overlap: a successor is prepared and admitted while its predecessor is
-     * still executing, so a flag would let the predecessor's stop answer for
-     * the successor — and clearing a flag at admission would let the successor
-     * erase a predecessor's proof before its boundary had read it. An epoch
-     * does neither: it answers for exactly one run and no other.
-     */
-    template <typename StopProducers>
-    void stop_run_producers(uint64_t run_epoch, StopProducers &&stop) {
-        producers_stopped_epoch_ = 0;
-        stop();
-        producers_stopped_epoch_ = run_epoch;
-    }
-
-    /** Whether *this* run's producers were stopped by the call above. */
-    bool run_producers_stopped(uint64_t run_epoch) const {
-        return run_epoch != 0 && producers_stopped_epoch_ == run_epoch;
-    }
-
-    /**
-     * Settle this run's diagnostics on the stop this runner performed.
-     *
-     * The stop is read from `stop_run_producers` rather than supplied here, so
-     * a run that was never stopped settles as one: its bank is withdrawn.
-     * `device_execution_complete` stays the caller's — stopping the producers
-     * says nothing about whether the run reached its terminal publication, and
-     * only that decides whether a snapshot is read.
-     */
-    int settle_run_after_producer_stop(
-        const DfxRunConfig &dfx, uint32_t pipeline_slot, uint64_t run_epoch, bool device_execution_complete,
-        uint64_t dfx_recording_key = 0
-    ) {
-        const bool producers_stopped = run_producers_stopped(run_epoch);
-        int dfx_rc = 0;
+    // Joining the producer threads permits releasing the bank. Only a
+    // completed execution permits consuming the terminal snapshot.
+    int settle_run_after_producer_stop(const PreparedExecution &prepared, bool device_execution_complete) {
+        const auto &dfx = prepared.dfx;
+        const uint64_t dfx_recording_key = prepared.dfx_recording_key;
+        const bool producers_stopped = prepared.producers_stopped();
+        int dfx_rc = device_execution_complete && !producers_stopped ? PTO_RUNTIME_ERR_INTERNAL : 0;
         if (dfx_recording_key != 0) {
             if (producers_stopped) dfx_rc = settle_dfx_execution(dfx_recording_key, device_execution_complete);
             else dfx_execution_.abandon(dfx_recording_key);
         }
         const bool dfx_complete = device_execution_complete && dfx_rc == 0;
         const int close_rc = teardown_shared_collectors_after_run(
-            dfx, pipeline_slot, dfx_complete, producers_stopped, dfx_recording_key
+            dfx, prepared.pipeline_slot, dfx_complete, producers_stopped, dfx_recording_key
         );
         emit_device_dep_gen_graph(dfx, dfx_recording_key, dfx_complete, producers_stopped);
         return close_rc != 0 ? close_rc : dfx_rc;
     }
-    // The run whose producers `stop_run_producers` stopped, or zero. Zero is
-    // the identity no run carries, so every run that has not reached its stop
-    // reads as unstopped.
-    uint64_t producers_stopped_epoch_ = 0;
 
     // Diagnostic artifact root directory (CallConfig::validate() enforces non-empty
     // upstream when any diagnostic is enabled).

@@ -13,7 +13,6 @@
 
 #include <gtest/gtest.h>
 
-#include "aicpu/device_run_result_base_aicpu.h"
 #include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/scope_stats_collector_aicpu.h"
 #include "host/profiling_copy.h"
@@ -76,7 +75,6 @@ TEST(ScopeStatsReadFailureTest, HeldBufferReadFailureCannotRecoverOrExportThePre
     void *shm = collector.get_scope_stats_shm_device_ptr();
     set_platform_scope_stats_base(reinterpret_cast<uint64_t>(shm));
     set_platform_scope_stats_run_terminal(0);
-    set_platform_run_result(0, 11);
     simpler::dfx::device_execution::current.recording_key = 11;
     set_scope_stats_enabled(true);
     scope_stats_aicpu_set_orch_thread_idx(0);
@@ -91,10 +89,9 @@ TEST(ScopeStatsReadFailureTest, HeldBufferReadFailureCannotRecoverOrExportThePre
     ASSERT_NE(held, 0u);
 
     collector.begin_run(22);
-    set_platform_run_result(0, 22);
     simpler::dfx::device_execution::current.recording_key = 22;
     scope_stats_aicpu_begin_run();
-    ASSERT_EQ(state->run_epoch, 22u);
+    ASSERT_EQ(state->recording_key, 22u);
     ASSERT_EQ(reinterpret_cast<ScopeStatsBuffer *>(held)->count, 0u);
     refused_source = reinterpret_cast<const void *>(held);
     refused_copies = 0;
@@ -111,7 +108,6 @@ TEST(ScopeStatsReadFailureTest, HeldBufferReadFailureCannotRecoverOrExportThePre
     EXPECT_TRUE(collector.reconcile_counters());
     EXPECT_EQ(collector.write_jsonl(root.string()), 0);
     set_platform_scope_stats_base(0);
-    set_platform_run_result(0, 0);
     simpler::dfx::device_execution::current.recording_key = 0;
     collector.finalize(nullptr, release);
     std::filesystem::remove_all(root);
@@ -123,7 +119,6 @@ TEST(ScopeStatsReadFailureTest, ExportUsesTheCheckedSnapshotInsteadOfTheLiveHead
     void *shm = collector.get_scope_stats_shm_device_ptr();
     set_platform_scope_stats_base(reinterpret_cast<uint64_t>(shm));
     set_platform_scope_stats_run_terminal(0);
-    set_platform_run_result(0, 33);
     simpler::dfx::device_execution::current.recording_key = 33;
     set_scope_stats_enabled(true);
     scope_stats_aicpu_set_orch_thread_idx(0);
@@ -147,7 +142,6 @@ TEST(ScopeStatsReadFailureTest, ExportUsesTheCheckedSnapshotInsteadOfTheLiveHead
     EXPECT_NE(data.find("\"total\": 1"), std::string::npos);
     EXPECT_NE(data.find("\"dropped\": 0"), std::string::npos);
     set_platform_scope_stats_base(0);
-    set_platform_run_result(0, 0);
     simpler::dfx::device_execution::current.recording_key = 0;
     collector.finalize(nullptr, release);
     std::filesystem::remove_all(root);

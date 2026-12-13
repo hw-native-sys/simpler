@@ -13,12 +13,12 @@
 
 // This header is included inside the lane implementation's namespace.
 inline __aicore__ bool calendar_args_dump_request(
-    __gm__ SchedulerArgsDumpRequest *request, uint64_t epoch, uint64_t task, ArgsDumpStage stage, uint64_t publisher,
-    uint64_t argument, uint64_t byte_cursor
+    __gm__ SchedulerArgsDumpRequest *request, uint64_t recording_key, uint64_t task, ArgsDumpStage stage,
+    uint64_t publisher, uint64_t argument, uint64_t byte_cursor
 ) {
     const uint64_t tick = request->tick;
     if (tick == UINT64_MAX) return false;
-    request->run_epoch = epoch;
+    request->recording_key = recording_key;
     request->task_id = task;
     request->stage = static_cast<uint64_t>(stage);
     request->publisher = publisher;
@@ -89,13 +89,13 @@ calendar_args_dump_boundary(const LaneConfig &cfg, uint32_t task_ref, ArgsDumpSt
     auto &publisher_word = before ? task->publisher_before : task->publisher_after;
     auto *request = scheduler_state_at<SchedulerArgsDumpRequest>(image, image->requests_offset) + worker;
     auto *acks = scheduler_state_at<SchedulerArgsDumpAck>(image, image->acknowledgements_offset);
-    const uint64_t epoch = image->run_epoch;
+    const uint64_t recording_key = image->recording_key;
     if (publisher) {
         const uint64_t id = scheduler_args_dump_publisher(worker);
         percounter_gm_store(publisher_word, id);
         percounter_memory_barrier();
         percounter_observe_cache_line(request);
-        if (!calendar_args_dump_request(request, epoch, task_ref, stage, id, 0, 0)) return false;
+        if (!calendar_args_dump_request(request, recording_key, task_ref, stage, id, 0, 0)) return false;
     }
 
     const uint64_t timeout = cfg.control->scheduler_timeout_cycles;
@@ -111,11 +111,11 @@ calendar_args_dump_boundary(const LaneConfig &cfg, uint32_t task_ref, ArgsDumpSt
             percounter_observe_cache_line(ack);
             SchedulerArgsDumpAck observed{};
             if (scheduler_args_dump_observe_ack(ack, &observed) &&
-                scheduler_args_dump_ack_matches_phase(observed, epoch, task_ref, stage, id)) {
+                scheduler_args_dump_ack_matches_phase(observed, recording_key, task_ref, stage, id)) {
                 const auto status = scheduler_args_dump_ack_status(observed);
                 if (status == SchedulerArgsDumpStatus::Aborted) return false;
                 if (publisher && status == SchedulerArgsDumpStatus::Sealed &&
-                    scheduler_args_dump_seal(task, stage, observed, epoch, request->tick))
+                    scheduler_args_dump_seal(task, stage, observed, recording_key, request->tick))
                     return true;
                 if (status == SchedulerArgsDumpStatus::InProgress &&
                     (observed.arg_index > last_arg ||
@@ -127,7 +127,7 @@ calendar_args_dump_boundary(const LaneConfig &cfg, uint32_t task_ref, ArgsDumpSt
                 if (publisher && observed.tick == request->tick &&
                     (status == SchedulerArgsDumpStatus::InProgress || status == SchedulerArgsDumpStatus::WouldBlock) &&
                     !calendar_args_dump_request(
-                        request, epoch, task_ref, stage, id, observed.arg_index, observed.byte_cursor
+                        request, recording_key, task_ref, stage, id, observed.arg_index, observed.byte_cursor
                     ))
                     return false;
             }

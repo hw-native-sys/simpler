@@ -63,17 +63,18 @@ def _check_exports(root: Path, runtime: str):
         sequence = end["sequence"]
         assert type(sequence) is int and sequence > 0, end
         assert end["status"] == end["dropped_records"] == 0, end
-        assert {task["run_epoch"] for task in data["tasks"]} == {0}, (index, data)
+        assert {task["execution_sequence"] for task in data["tasks"]} == {sequence}, (index, data)
         if level >= 3:
             assert any(data.get("scheduler_records", [])), (index, data)
-            assert {record["run_epoch"] for stream in data["scheduler_records"] for record in stream} == {0}
+            phases = (record for stream in data["scheduler_records"] for record in stream)
+            assert {record["execution_sequence"] for record in phases} == {sequence}
         else:
             assert not data.get("scheduler_records"), (index, data)
         with pmu.open(newline="") as source:
             rows = list(csv.DictReader(source))
         assert rows and {int(row["event_type"]) for row in rows} == {event}, (index, rows)
         assert all(int(row["pmu_total_cycles"]) > 0 for row in rows), (index, rows)
-        keys = {int(row["run_epoch"]) for row in rows}
+        keys = {int(row["recording_key"]) for row in rows}
         assert len(keys) == 1 and min(keys) > 0, (index, keys)
         assert {int(row["execution_sequence"]) for row in rows} == {sequence}, (index, rows, end)
         assert not sequences or sequence > sequences[-1], (index, sequence, sequences)

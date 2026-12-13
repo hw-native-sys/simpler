@@ -11,15 +11,8 @@
 /**
  * The sealed run export owns a completed run's diagnostic data.
  *
- * The artifact is pinned against a golden captured from the **pre-change**
- * writer (`fe8b33899`), not against this writer's own output: comparing a
- * writer to itself would accept a dropped column, a renamed key or a reordered
- * section. `kGoldenArtifact` below is that capture, produced by driving
- * `chip_swimlane_run_export_fixture.h` through the old collector.
- *
- * The fixture is a fixed input — every timestamp, count and id is a literal —
- * so it is not a comparison between two real runs, whose timestamps differ by
- * construction. Two things cannot be fixed by a fixture:
+ * The golden pins the task tuple widths and phase properties for a fixed
+ * input. Two fields depend on the build and host:
  *
  *   - `metadata.runtime` is the runtime this binary was built for, so its
  *     *value* is normalized;
@@ -49,9 +42,6 @@ namespace {
 
 namespace fixture = chip_swimlane_fixture;
 
-// Captured from the writer at fe8b33899 by `.docs/arms/golden/gen_golden.sh`,
-// driving the same fixture. Regenerate it there if the schema ever changes on
-// purpose.
 constexpr const char *kGoldenArtifact = R"GOLDEN({
   "chip_swimlane_level": 3,
   "metadata": {
@@ -71,23 +61,23 @@ constexpr const char *kGoldenArtifact = R"GOLDEN({
     "core_to_thread": [0, 1]
   },
   "aicore_tasks": [
-    [0, 0, 1, 1000, 1500, 7, 7700],
-    [0, 1, 2, 1001, 1501, 8, 7700],
-    [1, 100, 1, 1010, 1510, 7, 7700],
-    [1, 101, 2, 1011, 1511, 8, 7700]
+    [0, 0, 1, 1000, 1500, 7],
+    [0, 1, 2, 1001, 1501, 8],
+    [1, 100, 1, 1010, 1510, 7],
+    [1, 101, 2, 1011, 1511, 8]
   ],
   "scheduler_tasks": {
     "producer": "aicpu",
     "records": [
-    [0, 1, 900, 1600, 7700],
-    [0, 2, 901, 1601, 7700]
+    [0, 1, 900, 1600],
+    [0, 2, 901, 1601]
     ]
   },
   "scheduler_records": {
     "streams": [
       {"platform": "a2a3", "producer": "aicpu", "scheduler_id": 0, "worker_id": 0, "core_type": "aicpu", "physical_core_id": null, "capture": {"committed": 2, "dropped": 5, "truncated": true}, "records": [
-        {"start_cycles": 2000, "end_cycles": 2100, "run_epoch": 7700, "loop_iter": 0, "kind": "dispatch", "tasks_processed": 1, "task_id": null},
-        {"start_cycles": 2001, "end_cycles": 2101, "run_epoch": 7700, "loop_iter": 1, "kind": "<TASK_ID_PHASE>", "tasks_processed": 2, "task_id": 20816}
+        {"start_cycles": 2000, "end_cycles": 2100, "loop_iter": 0, "kind": "dispatch", "tasks_processed": 1, "task_id": null},
+        {"start_cycles": 2001, "end_cycles": 2101, "loop_iter": 1, "kind": "<TASK_ID_PHASE>", "tasks_processed": 2, "task_id": 20816}
       ], "metrics": [
         {"record_index": 0, "pop_hit": 3, "pop_miss": 4, "shared_at_start": [1,2,3], "shared_at_end": [2,3,4]},
         {"record_index": 1, "shared_at_start": [1,2,3], "shared_at_end": [2,3,4]}
@@ -96,8 +86,8 @@ constexpr const char *kGoldenArtifact = R"GOLDEN({
   },
   "aicpu_orchestrator_phases": [
     [
-      {"submit_idx": 0, "task_id": 24832, "start_cycles": 3000, "end_cycles": 3100, "run_epoch": 7700},
-      {"submit_idx": 1, "task_id": 24833, "start_cycles": 3001, "end_cycles": 3101, "run_epoch": 7700}
+      {"submit_idx": 0, "task_id": 24832, "start_cycles": 3000, "end_cycles": 3100},
+      {"submit_idx": 1, "task_id": 24833, "start_cycles": 3001, "end_cycles": 3101}
     ]
   ],
   "host_orchestrator_phases": [[
@@ -176,9 +166,7 @@ void expect_matches_golden(const std::string &prefix) {
 
 }  // namespace
 
-// The artifact is unchanged, field for field, against the writer this change
-// replaced. A dropped column, a renamed key or a reordered section fails here.
-TEST(ChipSwimlaneRunExportTest, SealedArtifactMatchesThePreChangeWriter) {
+TEST(ChipSwimlaneRunExportTest, SealedArtifactMatchesTheTaskAndPhaseSchema) {
     ScratchDir scratch("golden");
 
     ChipSwimlaneCollector collector;
@@ -192,9 +180,6 @@ TEST(ChipSwimlaneRunExportTest, SealedArtifactMatchesThePreChangeWriter) {
     collector.finalize(nullptr, fixture::fixture_free);
 }
 
-// The point of the change: a sealed scope is this run's, and the collector
-// moving on to another run — or being torn down entirely — cannot reach into
-// it. The artifact is still the pre-change writer's, produced after both.
 TEST(ChipSwimlaneRunExportTest, SealedScopeSurvivesBeginRunAndFinalize) {
     ScratchDir sealed("survives_sealed");
     ScratchDir successor("survives_successor");
@@ -229,7 +214,7 @@ TEST(ChipSwimlaneRunExportTest, SealedScopeSurvivesBeginRunAndFinalize) {
     EXPECT_EQ(data.sched_phase_dropped_records[0], fixture::kSchedDropped);
     EXPECT_EQ(data.num_orch_phase_threads, 1u);
     EXPECT_TRUE(data.host_phase_records_present);
-    EXPECT_EQ(data.armed_run_epoch, fixture::kEpoch);
+    EXPECT_EQ(data.armed_recording_key, fixture::kEpoch);
     EXPECT_TRUE(data.terminal_reported);
 
     ASSERT_EQ(ChipSwimlaneCollector::write_swimlane_json(data), 0);
@@ -273,7 +258,7 @@ TEST(ChipSwimlaneRunExportTest, SealCapturesEveryPopulatedFieldGroup) {
     EXPECT_EQ(data.aicore_accounting.host_collected, 4u);
     EXPECT_TRUE(data.has_phase_data);
     EXPECT_TRUE(data.terminal_reported) << "the terminal read this run performed must travel with it";
-    EXPECT_EQ(data.terminal_snapshot.run_epoch, fixture::kEpoch);
+    EXPECT_EQ(data.terminal_snapshot.recording_key, fixture::kEpoch);
 
     // The two reads that moved out of the writer.
     ASSERT_GT(data.sched_phase_dropped_records.size(), 0u);

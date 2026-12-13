@@ -96,13 +96,13 @@ def validate_perf_artifact(
     assert 0 < end["start_cycle"] < end["end_cycle"] and end["published_buffers"] > 0, end
     assert (end["status"], end["dropped_records"]) == (0, 0), end
     aicore_rows = raw["aicore_tasks"]
-    assert aicore_rows and all(len(row) == 7 and row[6] == 0 for row in aicore_rows)
+    assert aicore_rows and all(len(row) == 6 for row in aicore_rows)
     assert all(end["start_cycle"] <= row[3] <= row[4] <= end["end_cycle"] for row in aicore_rows), end
     if level >= 2:
         assert data.get("scheduler_task_producer") == "aicpu"
         assert raw["scheduler_tasks"]["producer"] == "aicpu"
         scheduler_rows = raw["scheduler_tasks"]["records"]
-        assert scheduler_rows and all(len(row) == 5 and row[4] == 0 for row in scheduler_rows)
+        assert scheduler_rows and all(len(row) == 4 for row in scheduler_rows)
         assert all(end["start_cycle"] <= row[2] <= row[3] <= end["end_cycle"] for row in scheduler_rows), end
     tasks = data.get("tasks")
     assert isinstance(tasks, list), "tasks field missing or not a list"

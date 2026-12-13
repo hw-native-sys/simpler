@@ -107,7 +107,7 @@ std::atomic<SwimlaneRecordGate *> swimlane_record_gate{nullptr};
 }  // namespace
 extern "C" void *__real__ZnwmSt11align_val_t(size_t bytes, std::align_val_t alignment);
 extern "C" void *__wrap__ZnwmSt11align_val_t(size_t bytes, std::align_val_t alignment) {
-    if (bytes == sizeof(CollectedRecord<ChipSwimlaneAicoreTaskRecord>)) {
+    if (bytes == sizeof(ChipSwimlaneAicoreTaskRecord)) {
         if (auto *gate = swimlane_record_gate.exchange(nullptr)) gate->arrive();
     }
     return __real__ZnwmSt11align_val_t(bytes, alignment);
@@ -4895,8 +4895,7 @@ public:
                 nullptr, 0, false, &prepared.artifact_identity, &prepared.scope_stats_capacity, args.dfx_recording_key
             };
             DiagnosticAdmission admission;
-            const int rc =
-                start_shared_collectors_for_run(prepared.dfx, prepared.identity.run_epoch, metadata, &admission);
+            const int rc = start_shared_collectors_for_run(prepared.dfx, metadata, &admission);
             if (rc != 0) return {rc, LaunchProgress::NotStarted, {}};
             resolve_run_terminal_banks(prepared.dfx, args.dfx_recording_key, prepared.kernel_args);
             const int open_rc = open_dfx_execution(args);
@@ -4935,8 +4934,8 @@ public:
             auto &prepared = *active.prepared;
             EXPECT_EQ(settle_dfx_execution(prepared, prepared.physical_complete), 0);
             prepared.retirement_diagnostics_rc = teardown_shared_collectors_after_run(
-                prepared.dfx, prepared.pipeline_slot, prepared.identity.run_epoch,
-                prepared.kernel_args.args.dfx_recording_key, prepared.physical_complete
+                prepared.dfx, prepared.pipeline_slot, prepared.kernel_args.args.dfx_recording_key,
+                prepared.physical_complete
             );
         }
         return rc;

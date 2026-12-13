@@ -24,7 +24,7 @@ _COLUMNS = [
     "pmu_total_cycles",
     "cycles",
     "event_type",
-    "run_epoch",
+    "recording_key",
     "execution_sequence",
 ]
 
@@ -49,7 +49,7 @@ def _artifact(tmp_path, *, rows=3):
         "transport_retired_buffers": 0,
         "transport_retired_records": 0,
         "collector_transport_retired_buffers": 0,
-        "collector_unknown_epoch_buffers": 0,
+        "collector_unknown_recording_buffers": 0,
         "clamped_buffers": 0,
         "pmu_protection": "held",
         "csv_file": "pmu.csv",
@@ -97,7 +97,7 @@ def test_recorded_quality_preserves_zero_and_duplicate_task_samples(tmp_path, ro
         {"collection_verdict": "write_failed"},
         {"columns": _COLUMNS[:-1]},
         {"collector_transport_retired_buffers": 1},
-        {"collector_unknown_epoch_buffers": 1},
+        {"collector_unknown_recording_buffers": 1},
         {"clamped_buffers": 1},
         {"written_records": True},
         {"pmu_protection": "unknown"},

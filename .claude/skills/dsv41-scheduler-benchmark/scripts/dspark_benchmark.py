@@ -527,7 +527,7 @@ def worker_span_us(records, deps):
         if slots:
             task_id = int(task["task_id"])
             expected.update({(task_id, block): slots for block in range(task["block_num"])})
-    actual = Counter((block[1], block[7]) for block in blocks)
+    actual = Counter((block[1], block[6]) for block in blocks)
     if actual != expected:
         missing = sum((expected - actual).values())
         extra = sum((actual - expected).values())

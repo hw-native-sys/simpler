@@ -11,13 +11,13 @@
 The load-bearing case here drives the **real C++ exporter** and feeds its bytes
 to the **real Python parser**. Asserting the parser against hand-written JSON
 would pass even if the exporter emitted a different shape, which is the exact
-drift this pair of layers is prone to: the identity is a trailing positional
-column on one side and an index on the other.
+drift this pair of layers is prone to. A file identifies its Device execution
+once, and task rows carry only timing and worker-local identity.
 
 The cpput binary is built by the "Build and run C++ unit tests (sim)" CI step. The
 "Verify swimlane exporter roundtrip (sim)" step runs this file after that build. In the
 earlier whole-suite pyut run the binary does not exist yet and the roundtrip
-skips; the compatibility and error cases below do not need it and always run.
+skips; the synthetic and error cases below do not need it and always run.
 """
 
 from __future__ import annotations
@@ -100,11 +100,11 @@ def _run_exporter(tmp_path: Path, arch: str, runtime: str, handle: str, case: st
     assert completed.returncode == 0, f"exporter case failed:\n{completed.stdout}\n{completed.stderr}"
 
 
-def _export_two_runs(tmp_path: Path, arch: str, runtime: str) -> Path:
+def _export_two_runs(tmp_path: Path, arch: str, runtime: str) -> list[Path]:
     _run_exporter(tmp_path, arch, runtime, _COLLECTOR_HANDLE, "ExportsTwoRunsDistinctly")
-    path = tmp_path / _EXPORT_SUBDIR / "chip_swimlane_records.json"
-    assert path.exists(), f"the exporter wrote no artifact under {tmp_path}"
-    return path
+    paths = [tmp_path / _EXPORT_SUBDIR / f"records_e{sequence}.json" for sequence in (7, 8)]
+    assert all(path.exists() for path in paths)
+    return paths
 
 
 @pytest.mark.parametrize(("arch", "runtime"), _COLLECTOR_BUILDS)
@@ -136,116 +136,72 @@ def test_singleton_strides_in_args_dump_and_tmr_replay(tmp_path, arch, runtime):
 @pytest.mark.parametrize(("arch", "runtime"), _COLLECTOR_BUILDS)
 def test_two_runs_reusing_task_ids_stay_attributed(tmp_path, arch, runtime):
     """Two runs, same core, same reg_task_ids, different times — each keeps its own."""
-    records = read_perf_data(_export_two_runs(tmp_path, arch, runtime))
-    assert records["runtime"] == runtime, "the exporter named a runtime the parser did not read back"
-    tasks = records["tasks"]
-    assert tasks, "the parser produced no tasks from a real two-run capture"
-
-    by_epoch = defaultdict(list)
-    for task in tasks:
-        by_epoch[task["run_epoch"]].append(task)
-
-    assert sorted(by_epoch) == [7, 8], f"expected exactly runs 7 and 8, got {sorted(by_epoch)}"
-    assert len(by_epoch[7]) == 3
-    assert len(by_epoch[8]) == 3
-
-    # The runs genuinely collide on identity: same task ids on the same core.
-    # That is what makes the epoch load-bearing rather than decorative.
-    ids_7 = sorted(t["task_id"] for t in by_epoch[7])
-    ids_8 = sorted(t["task_id"] for t in by_epoch[8])
-    assert ids_7 == ids_8, "the two runs did not reuse task ids, so this proves nothing"
-    assert {t["core_id"] for t in tasks} == {0}
-
-    # And they are separated in time, so a merged parse would be visible as one
-    # run's span swallowing the other's.
-    assert max(t["end_time_us"] for t in by_epoch[7]) < min(t["start_time_us"] for t in by_epoch[8])
-
-    # No task may carry a duration built from one run's start and the other's end.
-    for task in tasks:
-        assert task["end_time_us"] >= task["start_time_us"]
-        assert task["duration_us"] == pytest.approx(task["end_time_us"] - task["start_time_us"])
+    first, second = _export_two_runs(tmp_path, arch, runtime)
+    identities = []
+    for sequence, path in enumerate((first, second), start=7):
+        records = read_perf_data(path)
+        assert records["runtime"] == runtime
+        tasks = records["tasks"]
+        assert len(tasks) == 3
+        assert {task["execution_sequence"] for task in tasks} == {sequence}
+        assert {task["core_id"] for task in tasks} == {0}
+        identities.append(sorted((task["task_id"], task["reg_task_id"]) for task in tasks))
+        for task in tasks:
+            assert task["duration_us"] == pytest.approx(task["end_time_us"] - task["start_time_us"])
+    assert identities[0] == identities[1]
+    first_raw, second_raw = (json.loads(path.read_text()) for path in (first, second))
+    assert max(row[4] for row in first_raw["aicore_tasks"]) < min(row[3] for row in second_raw["aicore_tasks"])
 
 
 @pytest.mark.parametrize(("arch", "runtime"), _COLLECTOR_BUILDS)
-def test_every_exported_row_carries_an_epoch(tmp_path, arch, runtime):
-    """The identity is per row, so the parser must never fall back to None here."""
-    path = _export_two_runs(tmp_path, arch, runtime)
-    data = json.loads(path.read_text())
-    assert data["metadata"]["runtime"] == runtime, "the exporter must name the runtime it was built for"
+def test_export_names_the_execution_once(tmp_path, arch, runtime):
     calendar = arch == "a5" and runtime == HBG_RUNTIME
-    columns = 9 if calendar else 7
-    assert data["metadata"].get("scheduler_model") == (CALENDAR_MODEL if calendar else None)
-    assert len(data["aicore_tasks"]) == 6
-    for row in data["aicore_tasks"]:
-        assert len(row) == columns, f"aicore_tasks row must have {columns} columns: {row}"
-        assert row[6] in (7, 8), f"row carries an unexpected epoch: {row}"
-        if calendar:
-            assert row[7:] == [0, 1]
-    for row in data["scheduler_tasks"]["records"]:
-        assert len(row) == 5, f"scheduler_tasks row is not five columns: {row}"
-        assert row[4] in (7, 8)
+    columns = 8 if calendar else 6
+    for sequence, path in enumerate(_export_two_runs(tmp_path, arch, runtime), start=7):
+        data = json.loads(path.read_text())
+        assert data["metadata"]["runtime"] == runtime
+        assert data["metadata"]["collection"]["execution_end"]["sequence"] == sequence
+        assert data["metadata"].get("scheduler_model") == (CALENDAR_MODEL if calendar else None)
+        assert len(data["aicore_tasks"]) == 3
+        for row in data["aicore_tasks"]:
+            assert len(row) == columns
+            if calendar:
+                assert row[6:] == [0, 1]
+        assert all(len(row) == 4 for row in data["scheduler_tasks"]["records"])
 
 
-def test_duplicate_identity_within_one_run_is_still_an_error(tmp_path):
-    """The negative control: the epoch widens the key, it does not soften it.
-
-    Two rows with the same (run_epoch, core_id, reg_task_id) are a real defect —
-    one dispatch recorded twice — and must not be silently deduplicated just
-    because the key now has three components. Pinning reg_task_id is what makes
-    the collision expressible; the builder otherwise hands out distinct ones.
-    """
+def test_duplicate_identity_within_one_execution_is_an_error(tmp_path):
     payload = (
-        Capture(runtime=TMR_RUNTIME)
-        .aicore_task(task_id=0x101, start=1010, end=1015, receive_to_start=2, run_epoch=7, reg_task_id=1)
-        .aicore_task(task_id=0x999, start=1030, end=1035, receive_to_start=2, run_epoch=7, reg_task_id=1)
-        .scheduler_task(reg_task_id=1, dispatch=1006, finish=1017, run_epoch=7)
+        Capture(runtime=TMR_RUNTIME, execution_sequence=7)
+        .aicore_task(task_id=0x101, start=1010, end=1015, receive_to_start=2, reg_task_id=1)
+        .aicore_task(task_id=0x999, start=1030, end=1035, receive_to_start=2, reg_task_id=1)
+        .scheduler_task(reg_task_id=1, dispatch=1006, finish=1017)
         .build()
     )
     path = tmp_path / "dup.json"
     path.write_text(json.dumps(payload))
-
     with pytest.raises(ValueError, match="duplicate aicore_tasks join key"):
         read_perf_data(path)
 
 
-def test_same_ids_in_different_runs_are_not_a_duplicate(tmp_path):
-    """The other half of that control: the identical key in two runs is legal."""
-    payload = (
-        Capture(runtime=TMR_RUNTIME)
-        .task(
-            task_id=0x101,
-            start=1010,
-            end=1015,
-            dispatch=1006,
-            finish=1017,
-            receive_to_start=2,
-            run_epoch=7,
-            reg_task_id=1,
+def test_same_ids_in_different_executions_are_not_a_duplicate(tmp_path):
+    tasks = []
+    for sequence, start in ((7, 1010), (8, 9010)):
+        payload = (
+            Capture(runtime=TMR_RUNTIME, execution_sequence=sequence)
+            .task(task_id=0x101, start=start, end=start + 5, reg_task_id=1)
+            .build()
         )
-        .task(
-            task_id=0x101,
-            start=9010,
-            end=9015,
-            dispatch=9006,
-            finish=9017,
-            receive_to_start=2,
-            run_epoch=8,
-            reg_task_id=1,
-        )
-        .build()
-    )
-    path = tmp_path / "two_runs.json"
-    path.write_text(json.dumps(payload))
-
-    tasks = read_perf_data(path)["tasks"]
-    assert len(tasks) == 2, "the same core+reg_task_id in two runs collapsed into one task"
-    assert sorted(t["run_epoch"] for t in tasks) == [7, 8]
+        path = tmp_path / f"records_{sequence}.json"
+        path.write_text(json.dumps(payload))
+        tasks.extend(read_perf_data(path)["tasks"])
+    assert [task["execution_sequence"] for task in tasks] == [7, 8]
 
 
 def _trace_tasks_for_two_runs():
     """Two runs of the same two-task chain: same ids, same core, run 8 far later."""
     tasks = []
-    for epoch, base in ((7, 10.0), (8, 100.0)):
+    for sequence, base in ((7, 10.0), (8, 100.0)):
         for index, task_id in enumerate((0x101, 0x102)):
             start = base + index * 2.0
             tasks.append(
@@ -261,7 +217,7 @@ def _trace_tasks_for_two_runs():
                     "finish_time_us": start + 1.2,
                     "receive_time_us": start - 0.2,
                     "local_setup_us": 0.2,
-                    "run_epoch": epoch,
+                    "execution_sequence": sequence,
                 }
             )
     return tasks
@@ -294,8 +250,8 @@ def test_two_runs_do_not_produce_cross_run_dependency_arrows(tmp_path):
     pairs = _dependency_flow_pairs(out)
     assert pairs, "no dependency arrows were emitted, so this proves nothing"
 
-    run7_end = max(t["end_time_us"] for t in tasks if t["run_epoch"] == 7)
-    run8_start = min(t["start_time_us"] for t in tasks if t["run_epoch"] == 8)
+    run7_end = max(t["end_time_us"] for t in tasks if t["execution_sequence"] == 7)
+    run8_start = min(t["start_time_us"] for t in tasks if t["execution_sequence"] == 8)
 
     # No arrow may span the two runs.
     for start_event, finish_event in pairs:

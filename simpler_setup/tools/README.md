@@ -108,7 +108,7 @@ NPU devices.
 Post-processing analysis over an chip-swimlane run. Given a run directory, it
 recursively discovers every directory containing all three required artifacts:
 
-- `chip_swimlane_records.json` (or legacy `l2_perf_records.json`)
+- `chip_swimlane_records.json`
 - `deps.json`
 - `name_map*.json` (the newest matching sibling is used when several exist)
 
@@ -135,19 +135,12 @@ and its `critical_path_report.md` is written beside
 creates one local report per rank/device rather than one combined report at the
 scan root.
 
-Within each rank/device, seven-column task records are grouped by `run_epoch`.
-The same task ID in two runs is two executions: each run gets its own report
-section, block counts, makespan and paths. The time between runs is not counted
-as task compute. Both Perfetto files retain the full source trace and highlight
-each run's path using `(run_epoch, task_id)`, so a missing bar cannot be supplied
-by another run's execution of the same task.
-
-Historical five-/six-column task records have no run identity and are analyzed
-as one run, with unstamped traces. Mixing identified and historical rows is
-rejected because the historical rows cannot be assigned to a run. Seven-column
-records require a nonnegative integer epoch; zero is an identity, not an absent
-field. An identified capture also requires matching epochs on Worker View bars
-in its merged trace.
+Each Chip Swimlane file covers one Device execution. Its
+`metadata.collection.execution_end.sequence` identifies that execution within
+the DFX service. AICore task rows have six columns. A5 HBG Calendar appends the
+block index and block count. Worker View uses `(execution_sequence, task_id)`
+to select each bar, so another execution of the same task cannot fill a gap
+in the highlighted path.
 
 For each run, the tool builds a happens-before DAG from the dependency graph
 oriented by observed timestamps, then computes two critical paths:
@@ -234,13 +227,21 @@ This runs inside `swimlane_converter.py`; no additional command is needed. It sa
 `metadata.clock_alignment` in the source JSON, so subsequent conversion and IDE
 readers that consume this field can use that one file without logs. Device-only
 single-file conversion does not compute containment or rewrite its source.
-Missing or unusable logs skip
-alignment; a valid saved mapping is reused. Raw timestamps are preserved.
-The saved object contains only `status`, `device_anchor_cycles`, `host_anchor_ns`,
-`host_anchor_min_ns`, and `host_anchor_max_ns`. Frequency comes from the capture
-metadata and uncertainty is the upper bound minus the lower bound. Unavailable
-alignment contains `status` and `reason`. Saved mappings assume unchanged raw
-capture data; full placement diagnostics stay in traces calculated from logs.
+For a Program execution, `metadata.collection.host_invocation` names the
+matching STRACE `chip.run` by `pid` and `inv`. Both must match a unique root,
+even when its Host span overlaps the following call. The Device execution
+sequence and Host invocation ID are independent. If the invocation is missing
+or inconsistent, single-file conversion keeps the relative Device timeline.
+A Kernel recording has no replay-local Host invocation. Its Device intervals
+and any Host preparation have separate timelines.
+
+The saved mapping contains `status`, `device_anchor_cycles`, `host_anchor_ns`,
+`host_anchor_min_ns`, `host_anchor_max_ns` and the selected `host_identity`.
+The latter includes the process and invocation, plus dispatch fields when
+present. Frequency comes from the capture metadata and uncertainty is the
+upper bound minus the lower bound. Unavailable alignment contains `status`
+and `reason`. A saved mapping is reusable without logs if the source data
+and invocation are unchanged. Raw timestamps are preserved.
 The first output run binds cumulative process logs to a stable transient
 process-session spool under `${TMPDIR:-/tmp}/simpler-host-logs-<root-pid>-<uuid>/`, not to a
 capture directory. After successful execution and validation of a mixed HBG capture with Host
@@ -569,8 +570,8 @@ python -m simpler_setup.tools.hbg.bind_phases outputs/<case>_<ts>/    # a direct
 
 **A bind is one `(pid, inv)`.** A span carries both, so grouping needs no rank
 count, no round count and no inference from emission order — concurrent ranks
-writing one stream separate by pid, and each bind by the run epoch its
-`chip.run.bind` allocated. `--keep-first` keeps the cold binds; by default the
+writing one stream separate by pid, and each bind uses its enclosing
+`chip.run` invocation ID. `--keep-first` keeps the cold binds. By default the
 earliest bind of each pid is dropped as warm-up, which is exactly one per rank.
 A run whose every bind is a rank's warm-up is refused rather than reported, since
 the one number it could print is the cold one.

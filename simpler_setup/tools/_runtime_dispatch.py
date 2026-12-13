@@ -43,10 +43,24 @@ class WorkerLaneContext:
     """
 
     display: Callable[[object], str]
-    with_run_epoch: Callable[[dict, dict], dict]
+    with_execution_sequence: Callable[[dict, dict], dict]
     event_name: Callable[[object, str], str]
     tid: Callable[[int], int]
     next_event_id: Callable[[], int]
+
+
+def execution_sequence(metadata):
+    """Device execution owning this file, absent for a standalone collection."""
+    collection = metadata.get("collection", {})
+    if not isinstance(collection, dict):
+        raise ValueError("metadata.collection must be an object")
+    if "execution_end" not in collection:
+        return None
+    end = collection["execution_end"]
+    sequence = end.get("sequence") if isinstance(end, dict) else None
+    if type(sequence) is not int or sequence <= 0:
+        raise ValueError("invalid metadata.collection.execution_end.sequence")
+    return sequence
 
 
 def resolve_runtime(runtime_name, *, source="metadata.runtime"):

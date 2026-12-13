@@ -748,7 +748,7 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
 
         # Pipeline slots are not collector banks. Early enqueue is proved by the runner's
         # existing receipt, not by a repeated slot, the number of submissions or wall time.
-        spans = self._wait_for_both_runs(trace, runs[0]["host_pid"], what, minimum_runs=len(runs))
+        spans = self._wait_for_both_runs(trace, runs, what)
         records = _join_records(spans, runs[0]["host_pid"])
         established = _established_pairs(records)
         adjacent = {
@@ -991,8 +991,10 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
             assert header[:6] == ["thread_id", "core_id", "task_id", "func_id", "core_type", "pmu_total_cycles"], (
                 f"{what}: run {index}'s PMU csv does not carry the columns this check reads: {header!r}"
             )
+            assert header[-2:] == ["recording_key", "execution_sequence"], header
+            assert {(int(row[-2]), int(row[-1])) for row in rows} == {(end["recording_key"], sequence)}
             for row in rows:
-                assert len(row) >= 6 and row[2].strip(), (
+                assert len(row) == len(header) and row[2].strip(), (
                     f"{what}: run {index} published a PMU row naming no task: {row!r}"
                 )
             executed = _aicore_executions(raw["aicore_tasks"])
@@ -1038,6 +1040,7 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
 
         return {
             "execution_end": end,
+            "host_invocation": collection["host_invocation"],
             **{
                 key: sidecar.get(key)
                 for key in (
@@ -1051,7 +1054,7 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
             },
         }
 
-    def _wait_for_both_runs(self, trace, pid: int, what: str, *, minimum_runs: int = 2) -> list:
+    def _wait_for_both_runs(self, trace, runs: list, what: str) -> list:
         """Block until this child's own span for each of the pair's runs is readable.
 
         This is the observation boundary, and it is a proof rather than a timeout. A process's
@@ -1061,17 +1064,23 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
         joined record this pair produced is already in it too, which is what lets an absence be
         read as an absence rather than as a read taken too early.
         """
+        pid = runs[0]["host_pid"]
+        expected = {run["host_invocation"]["inv"]: run for run in runs}
+        assert len(expected) == len(runs) and min(expected) > 0, (what, runs)
+        assert all(run["host_invocation"]["pid"] == pid for run in runs), (what, runs)
         deadline = time.monotonic() + _EVIDENCE_BUDGET_S
         while True:
             spans = trace.spans()
-            published = sum(1 for span in spans if span.pid == pid and span.name == _RUN_SPAN)
-            if published >= minimum_runs:
+            roots = [s for s in spans if s.pid == pid and s.name == _RUN_SPAN and s.inv in expected]
+            if len(roots) >= len(runs):
+                assert len(roots) == len(runs) and {s.inv for s in roots} == expected.keys(), (what, roots)
+                for root in roots:
+                    attrs = _attributes(root)
+                    # Simulated chip.run roots carry only the STRACE envelope.
+                    if "dispatch_id" in attrs:
+                        assert int(attrs["dispatch_id"]) == expected[root.inv]["endpoint_dispatch_id"], (what, root)
                 return spans
-            assert time.monotonic() < deadline, (
-                f"{what}: only {published} of {minimum_runs} runs had published their own {_RUN_SPAN} span on "
-                f"child {pid} within {_EVIDENCE_BUDGET_S:.0f}s, so nothing can be concluded from the joined "
-                f"records in that window"
-            )
+            assert time.monotonic() < deadline, f"{what}: missing {_RUN_SPAN} roots on child {pid}: {expected}"
             time.sleep(0.05)
 
     def _assert_join_evidence(self, trace, runs, *, expect_joined: bool, what: str):
@@ -1088,7 +1097,7 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
             f"so no join between them was ever possible"
         )
         pid = successor["host_pid"]
-        spans = self._wait_for_both_runs(trace, pid, what)
+        spans = self._wait_for_both_runs(trace, runs, what)
         records = _join_records(spans, pid)
         established = _established_pairs(records)
         wanted = (predecessor["endpoint_dispatch_id"], successor["endpoint_dispatch_id"])

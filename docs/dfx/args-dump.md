@@ -137,9 +137,9 @@ failure stops kernel submission. Host admission only resets its local collection
 window. Device entry records the payload-credit baseline used by ordinary collectors
 and clears per-invocation drop accounting; transport counters and queue/arena cursors remain
 monotonic for both ordinary and retained collection. Device entry publishes the
-initialized epoch after the baseline is ready. Ordinary arena acknowledgements
-and leftover recovery require that epoch to match the host invocation; recovery
-reads must succeed before cached bytes can be consumed. Already collected records
+DFX recording key after the baseline is ready. Ordinary arena acknowledgements
+and leftover recovery require that key to match the collector's recording.
+Recovery reads must succeed before cached bytes can be consumed. Already collected records
 remain best-effort output; retained error reporting is unchanged. The runtime resolves the mask before each
 record reaches the platform writer, so the writer does not depend on a second
 task-id lookup. Because the
@@ -175,15 +175,17 @@ native children's public parent/local `TaskId`, rather than their private
 scheduler index. Mix tasks include all active AIC/AIV participants and emit one
 argument set per task, rather than one per block or core.
 
-Each task boundary has one publisher identified by run epoch, task reference,
-stage and worker. Request/Ack records carry that publisher and the existing
+The Host builds the selection image with an empty recording key. Before
+releasing the AICore START gate, the AICPU leader binds the image to the
+current DFX recording. Each task boundary has one publisher identified by
+recording key, task reference, stage and worker. Request/Ack records carry that publisher and the existing
 monotonic request tick; they carry no execution-slot generation. The ACK commit
 encodes `(task_ref + 1) << 32 | stage << 8 | status`. The service clears commit,
 publishes the body and echoed tick, then publishes commit. Readers double-check
 commit and tick. Waiting participants track monotonic copy progress for the full
 boundary identity even after the publisher advances to the next request tick.
 Publisher request advancement and sealing require the current request tick.
-Stale epochs, tasks, stages, publishers, chunks and torn ACKs cannot seal a boundary.
+Stale recording keys, tasks, stages, publishers, chunks and torn ACKs cannot seal a boundary.
 The last returning participant remains EXECUTING until its AFTER seal and return
 gate permit direct slot retirement.
 
@@ -550,11 +552,9 @@ What changes for a caller:
   normally only when, for every run closed before the call, both its payload
   bytes reached its payload file and its manifest was published.
 - **Each run owns an exclusive file pair.** The payload is
-  `args.e<run_epoch>.bin` (with a `.1`, `.2`, … suffix if a name is already
-  taken, which happens only when another process reaches the same destination
-  with the same epoch number), and the manifest still names it through
-  `bin_file`. A reader takes the payload's name from the manifest, as it
-  already does.
+  `args.e<recording_ordinal>.bin`. Recording ordinals are local to a DFX service.
+  If the destination already contains that name, the writer adds a `.1`, `.2`, …
+  suffix. Readers use the manifest's `bin_file` field to locate the payload.
 - **The manifest is the signal, not the payload file.** A payload file may
   exist and still be growing; the manifest appears only at publication, by
   atomic rename, so whichever `args_dump.json` a reader sees is always
@@ -655,7 +655,7 @@ DumpBufferState[num_dump_threads]               (per-thread)
 ├── dropped_record_count       (lifetime, retained fallback accounting)
 ├── run_published_payload_base  (device-entry lifetime cursor)
 ├── run_dropped_record_count    (this invocation only)
-└── run_epoch                   (initialized baseline identity)
+└── recording_key               (initialized baseline identity)
 
 DumpMetaBuffer pool (rotated)                   (BUFFERS_PER_THREAD per thread)
 └── ArgsDumpRecord records[RECORDS_PER_BUFFER] + count   ← 128 B each
@@ -943,8 +943,8 @@ inside `on_buffer_collected`.
 
 a5 normally relies on per-thread AICPU flush (`dump_args_flush`) to move
 the current buffer into the ready queue. Recovery of a non-empty
-`current_buf_ptr` requires proof that producers stopped, plus current-epoch
-and successful-read checks. A failed onboard fence supplies no independent
+`current_buf_ptr` requires proof that producers stopped, matching
+recording keys and successful reads. A failed onboard fence supplies no independent
 stop proof: close exports host-owned records, skips held recovery and marks
 the dropped-record count incomplete.
 
@@ -1246,9 +1246,8 @@ the operator value; its reported setting is not a measured firing deadline.
   Only after observed execution completion or independent producer termination
   may `reconcile_counters` recover its records from the device buffer and arena.
   An onboard failed fence provides neither proof, so it does not enable this backstop. Recovery
-  requires the current invocation's initialized lane and buffer epochs and
-  successful shared-state and buffer reads; failed reads do not authorize
-  cached-shadow recovery. Records already owned by the host retain best-effort
+  requires matching lane and buffer recording keys and successful shared-state
+  and buffer reads. Failed reads do not authorize cached-shadow recovery. Records already owned by the host retain best-effort
   export. Unread producer accounting or an unreadable held buffer leaves
   `dropped_records_complete: false`; `dropped_records: 0` alone does not prove no loss.
   Recovery requires either observed execution completion or independently joined
@@ -1257,7 +1256,7 @@ the operator value; its reported setting is not a measured firing deadline.
   skips the final device-queue drain and recovery of producer-held buffers.
   Entries already handed to host collectors finish; later device publications
   remain on the device. This host shutdown does not establish
-  device completion or authorize freeing device storage. Epoch and read checks
+  device completion or authorize freeing device storage. Key and read checks
   alone do not establish quiescence.
 
 If STARS reaps the operator before the AICPU publishes its dump, recovery may

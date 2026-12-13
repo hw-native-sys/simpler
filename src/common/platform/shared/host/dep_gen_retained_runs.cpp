@@ -104,9 +104,9 @@ void DepGenCollector::credit_record_block(size_t bytes) {
     host_budget_.credit(bytes);
 }
 
-bool DepGenCollector::epoch_admitted_locked(uint64_t run_epoch) const {
+bool DepGenCollector::recording_admitted_locked(uint64_t recording_key) const {
     for (const Slot &slot : slots_) {
-        if (slot.state != SlotState::Free && slot.run_epoch == run_epoch) return true;
+        if (slot.state != SlotState::Free && slot.recording_key == recording_key) return true;
     }
     return false;
 }
@@ -116,7 +116,7 @@ bool DepGenCollector::epoch_admitted_locked(uint64_t run_epoch) const {
 // ---------------------------------------------------------------------------
 
 bool DepGenCollector::run_begin(
-    uint64_t run_epoch, const std::string &output_prefix, simpler::dfx::runs::AdmissionRefusal *why
+    uint64_t recording_key, const std::string &output_prefix, simpler::dfx::runs::AdmissionRefusal *why
 ) {
     if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Fatal;
     if (!retain_across_runs_) return false;
@@ -145,7 +145,7 @@ bool DepGenCollector::run_begin(
         if (quarantine_held_) {
             LOG_ERROR(
                 "dep_gen: run %llu is refused, a run whose completion could not be proved still holds its records",
-                static_cast<unsigned long long>(run_epoch)
+                static_cast<unsigned long long>(recording_key)
             );
             return false;
         }
@@ -165,7 +165,7 @@ bool DepGenCollector::run_begin(
             if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Capacity;
             LOG_ERROR(
                 "dep_gen: run %llu is refused, both unpublished export slots are in use",
-                static_cast<unsigned long long>(run_epoch)
+                static_cast<unsigned long long>(recording_key)
             );
             return false;
         }
@@ -181,19 +181,19 @@ bool DepGenCollector::run_begin(
             return false;
         }
         slots_[free_slot].state = SlotState::Open;
-        slots_[free_slot].run_epoch = run_epoch;
+        slots_[free_slot].recording_key = recording_key;
         // The bank this run's producer publishes into. Refused like the output
         // slot above: a run that cannot be accounted for runs without
         // diagnostics rather than unaccounted.
         if (terminal_banks_.opened()) {
-            slots_[free_slot].terminal_bank = terminal_banks_.reserve(run_epoch);
+            slots_[free_slot].terminal_bank = terminal_banks_.reserve(recording_key);
             if (!slots_[free_slot].terminal_bank.held()) {
                 slots_[free_slot] = Slot{};
                 lk.unlock();
                 if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Capacity;
                 LOG_ERROR(
                     "dep_gen: run %llu is refused, every per-run terminal bank is in use",
-                    static_cast<unsigned long long>(run_epoch)
+                    static_cast<unsigned long long>(recording_key)
                 );
                 return false;
             }
@@ -203,8 +203,8 @@ bool DepGenCollector::run_begin(
         // owns them. Taken inside `retained_mu_` here, which is the one order
         // any path needing both uses.
         std::scoped_lock records(records_mutex_);
-        retained_epoch_ = run_epoch;
-        retained_epoch_open_ = true;
+        retained_recording_key_ = recording_key;
+        retained_recording_open_ = true;
     }
     try {
         ensure_writer_started();
@@ -218,7 +218,7 @@ bool DepGenCollector::run_begin(
             // The flag is the receive path's, so it is written under its lock,
             // taken inside `retained_mu_` as everywhere else.
             std::scoped_lock records(records_mutex_);
-            retained_epoch_open_ = false;
+            retained_recording_open_ = false;
         }
         retained_cv_.notify_all();
         if (credit_notifier_) credit_notifier_();
@@ -235,19 +235,19 @@ bool DepGenCollector::run_begin(
     // the edges it has not sealed. Each admitted run gets its own entry and
     // retires it at its own close.
     if (terminal_banks_.opened()) {
-        if (!open_run_receipts(run_epoch)) {
+        if (!open_run_receipts(recording_key)) {
             {
                 std::lock_guard<std::mutex> lk(retained_mu_);
                 slots_[admitted] = Slot{};
                 std::scoped_lock records(records_mutex_);
-                retained_epoch_open_ = false;
+                retained_recording_open_ = false;
             }
             retained_cv_.notify_all();
             if (credit_notifier_) credit_notifier_();
             if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Capacity;
             LOG_ERROR(
                 "dep_gen: run %llu is refused, every per-run receipt store is in use",
-                static_cast<unsigned long long>(run_epoch)
+                static_cast<unsigned long long>(recording_key)
             );
             return false;
         }
@@ -259,7 +259,9 @@ bool DepGenCollector::run_begin(
         // — rather than publishing a graph whose completeness nothing
         // established.
         // Before the slot is released, for the reason in `writer_loop`.
-        run_errors_.record(run_epoch, runs::Verdict::WriteFailed, "this run's device counter reset was not published");
+        run_errors_.record(
+            recording_key, runs::Verdict::WriteFailed, "this run's device counter reset was not published"
+        );
         {
             std::lock_guard<std::mutex> lk(retained_mu_);
             slots_[admitted] = Slot{};
@@ -267,7 +269,7 @@ bool DepGenCollector::run_begin(
             // Same ownership as above: the receive path's flag under the
             // receive path's lock.
             std::scoped_lock records(records_mutex_);
-            retained_epoch_open_ = false;
+            retained_recording_open_ = false;
         }
         retained_cv_.notify_all();
         if (credit_notifier_) credit_notifier_();
@@ -276,30 +278,30 @@ bool DepGenCollector::run_begin(
     return true;
 }
 
-void DepGenCollector::abandon_run(uint64_t run_epoch) {
+void DepGenCollector::abandon_run(uint64_t recording_key) {
     // Outside the lock below: the receipts are the receive path's and are
     // released under its own lock.
-    drop_run_receipts(run_epoch);
+    drop_run_receipts(recording_key);
     size_t charged = 0;
     {
         std::lock_guard<std::mutex> lk(retained_mu_);
         bool held_by_this_run = false;
         for (Slot &slot : slots_) {
-            if (slot.state != SlotState::Open || slot.run_epoch != run_epoch) continue;
+            if (slot.state != SlotState::Open || slot.recording_key != recording_key) continue;
             slot = Slot{};
             held_by_this_run = true;
             break;
         }
         if (!held_by_this_run) {
-            // Nothing of this epoch's to give back. Releasing the record store
+            // Nothing of this recording's to give back. Releasing the record store
             // unconditionally would discard whatever run *is* collecting —
-            // this is reached from a rollback path, so the epoch it names is
+            // this is reached from a rollback path, so the recording it names is
             // the only thing it may touch.
             return;
         }
         std::scoped_lock records(records_mutex_);
-        if (retained_epoch_open_ && retained_epoch_ == run_epoch) {
-            retained_epoch_open_ = false;
+        if (retained_recording_open_ && retained_recording_key_ == recording_key) {
+            retained_recording_open_ = false;
             charged = retained_records_.release();
         }
     }
@@ -308,29 +310,29 @@ void DepGenCollector::abandon_run(uint64_t run_epoch) {
     if (credit_notifier_) credit_notifier_();
 }
 
-void DepGenCollector::quarantine_locked(uint64_t run_epoch, const char *detail) {
+void DepGenCollector::quarantine_locked(uint64_t recording_key, const char *detail) {
     for (Slot &slot : slots_) {
-        if (slot.state != SlotState::Open || slot.run_epoch != run_epoch) continue;
+        if (slot.state != SlotState::Open || slot.recording_key != recording_key) continue;
         slot.state = SlotState::Quarantined;
         break;
     }
     quarantine_held_ = true;
     stats_.quarantined++;
-    run_errors_.record(run_epoch, runs::Verdict::Quarantined, detail);
+    run_errors_.record(recording_key, runs::Verdict::Quarantined, detail);
 }
 
-void DepGenCollector::run_close(uint64_t run_epoch, bool device_execution_complete) {
+void DepGenCollector::run_close(uint64_t recording_key, bool device_execution_complete) {
     // The boundary is `void` and is reached from the runner's teardown, so the
     // run's own result stays primary: a host failure here becomes a persistent
     // diagnostic error, never an exception the teardown has to absorb.
     try {
-        run_close_locked_path(run_epoch, device_execution_complete);
+        run_close_locked_path(recording_key, device_execution_complete);
     } catch (...) {
         note_host_failure("closing a run's diagnostics boundary failed");
     }
 }
 
-void DepGenCollector::run_close_locked_path(uint64_t run_epoch, bool device_execution_complete) {
+void DepGenCollector::run_close_locked_path(uint64_t recording_key, bool device_execution_complete) {
     if (!retain_across_runs_ || !retained_ready_) return;
 
     // No completion proof: read nothing shared, recover nothing, publish
@@ -339,13 +341,13 @@ void DepGenCollector::run_close_locked_path(uint64_t run_epoch, bool device_exec
     // have been joined by the `stop()` teardown already performs.
     if (!device_execution_complete) {
         std::lock_guard<std::mutex> lk(retained_mu_);
-        quarantine_locked(run_epoch, "device completion was not proved; no graph is written");
+        quarantine_locked(recording_key, "device completion was not proved; no graph is written");
         // Closing the window is all this does: the collector threads may still
         // be appending, and the records they are appending to stay exactly
         // where they are until the `stop()` teardown joins those threads. The
         // flag is the receive path's, so it is written under its lock.
         std::scoped_lock records(records_mutex_);
-        retained_epoch_open_ = false;
+        retained_recording_open_ = false;
         return;
     }
 
@@ -357,34 +359,34 @@ void DepGenCollector::run_close_locked_path(uint64_t run_epoch, bool device_exec
     if (terminal_banks_.opened()) {
         std::lock_guard<std::mutex> lk(retained_mu_);
         for (Slot &slot : slots_) {
-            if (slot.state != SlotState::Open || slot.run_epoch != run_epoch) continue;
+            if (slot.state != SlotState::Open || slot.recording_key != recording_key) continue;
             bank = std::move(slot.terminal_bank);
             break;
         }
     }
     const dg_runs::ReconcileReport report =
-        terminal_banks_.opened() ? reconcile_report_from_terminal(run_epoch, bank) : reconcile_report();
+        terminal_banks_.opened() ? reconcile_report_from_terminal(recording_key, bank) : reconcile_report();
 
     dg_runs::RunExport data;
-    data.run_epoch = run_epoch;
+    data.recording_key = recording_key;
     data.report = report;
     {
         std::lock_guard<std::mutex> lk(retained_mu_);
         for (const Slot &slot : slots_) {
-            if (slot.state == SlotState::Open && slot.run_epoch == run_epoch) {
+            if (slot.state == SlotState::Open && slot.recording_key == recording_key) {
                 data.output_dir = slot.output_dir;
                 break;
             }
         }
         std::scoped_lock records(records_mutex_);
-        retained_epoch_open_ = false;
+        retained_recording_open_ = false;
     }
     if (data.output_dir.empty()) {
-        // No admission record names this epoch, so there is no destination and
+        // No admission record names this recording, so there is no destination and
         // no slot that belongs to it. Settling anything here would settle
         // another run's state.
         run_errors_.record(
-            run_epoch, runs::Verdict::WriteFailed, "a run closed without an admission record; no graph is written"
+            recording_key, runs::Verdict::WriteFailed, "a run closed without an admission record; no graph is written"
         );
         std::lock_guard<std::mutex> lk(retained_mu_);
         stats_.refused++;
@@ -395,8 +397,8 @@ void DepGenCollector::run_close_locked_path(uint64_t run_epoch, bool device_exec
         // Every reason is a reason this graph is not this run's graph, and
         // `deps.json` has nowhere to say so — one whole graph or no file.
         const char *detail = dg_runs::first_refusal(report);
-        LOG_ERROR("dep_gen: run %llu produces no graph: %s", static_cast<unsigned long long>(run_epoch), detail);
-        run_errors_.record(run_epoch, runs::Verdict::WriteFailed, detail);
+        LOG_ERROR("dep_gen: run %llu produces no graph: %s", static_cast<unsigned long long>(recording_key), detail);
+        run_errors_.record(recording_key, runs::Verdict::WriteFailed, detail);
         {
             std::lock_guard<std::mutex> lk(retained_mu_);
             size_t charged = 0;
@@ -408,7 +410,7 @@ void DepGenCollector::run_close_locked_path(uint64_t run_epoch, bool device_exec
                 // then run out of receipt entries while output slots sat free.
                 if (terminal_banks_.opened()) {
                     for (RunReceipts &entry : run_receipts_) {
-                        if (!entry.open || entry.run_epoch != run_epoch) continue;
+                        if (!entry.open || entry.recording_key != recording_key) continue;
                         charged = entry.records.release();
                         entry = RunReceipts{};
                         break;
@@ -419,7 +421,7 @@ void DepGenCollector::run_close_locked_path(uint64_t run_epoch, bool device_exec
             }
             if (charged > 0) host_budget_.credit(charged);
             for (Slot &slot : slots_) {
-                if (slot.state == SlotState::Open && slot.run_epoch == run_epoch) slot = Slot{};
+                if (slot.state == SlotState::Open && slot.recording_key == recording_key) slot = Slot{};
             }
             stats_.refused++;
         }
@@ -440,7 +442,7 @@ void DepGenCollector::run_close_locked_path(uint64_t run_epoch, bool device_exec
         std::scoped_lock records(records_mutex_);
         if (terminal_banks_.opened()) {
             for (RunReceipts &entry : run_receipts_) {
-                if (!entry.open || entry.run_epoch != run_epoch) continue;
+                if (!entry.open || entry.recording_key != recording_key) continue;
                 data.records = std::move(entry.records);
                 entry = RunReceipts{};
                 break;
@@ -466,7 +468,7 @@ void DepGenCollector::run_close_locked_path(uint64_t run_epoch, bool device_exec
             // `writer_loop`: the release is what a blocked flush observes, so
             // it must not become visible ahead of the verdict that explains it.
             self->run_errors_.record(
-                data->run_epoch, runs::Verdict::WriteFailed, "handing this run's graph to the writer failed"
+                data->recording_key, runs::Verdict::WriteFailed, "handing this run's graph to the writer failed"
             );
             {
                 std::lock_guard<std::mutex> lk(self->retained_mu_);
@@ -478,7 +480,7 @@ void DepGenCollector::run_close_locked_path(uint64_t run_epoch, bool device_exec
                 for (DepGenCollector::Slot &slot : self->slots_) {
                     const bool held_by_this_run = (slot.state == DepGenCollector::SlotState::Open ||
                                                    slot.state == DepGenCollector::SlotState::Publishing) &&
-                                                  slot.run_epoch == data->run_epoch;
+                                                  slot.recording_key == data->recording_key;
                     if (held_by_this_run) slot = DepGenCollector::Slot{};
                 }
                 self->stats_.refused++;
@@ -491,7 +493,8 @@ void DepGenCollector::run_close_locked_path(uint64_t run_epoch, bool device_exec
     {
         std::lock_guard<std::mutex> lk(retained_mu_);
         for (Slot &slot : slots_) {
-            if (slot.state == SlotState::Open && slot.run_epoch == run_epoch) slot.state = SlotState::Publishing;
+            if (slot.state == SlotState::Open && slot.recording_key == recording_key)
+                slot.state = SlotState::Publishing;
         }
         queue_.push_back(std::move(data));
         handed_over = true;
@@ -536,7 +539,7 @@ int DepGenCollector::publish_export(dg_runs::RunExport &data) {
     if (!dg_runs::checked_mul(count, sizeof(DepGenRecord), &flat_bytes)) {
         LOG_ERROR(
             "dep_gen: run %llu holds more records than can be addressed",
-            static_cast<unsigned long long>(data.run_epoch)
+            static_cast<unsigned long long>(data.recording_key)
         );
         ::unlink(temp_path.c_str());
         return -1;
@@ -544,7 +547,7 @@ int DepGenCollector::publish_export(dg_runs::RunExport &data) {
     if (!host_budget_.charge(flat_bytes)) {
         LOG_ERROR(
             "dep_gen: run %llu needs %zu B to lay its records out contiguously and the budget cannot pay",
-            static_cast<unsigned long long>(data.run_epoch), flat_bytes
+            static_cast<unsigned long long>(data.recording_key), flat_bytes
         );
         ::unlink(temp_path.c_str());
         return -1;
@@ -573,7 +576,7 @@ int DepGenCollector::publish_export(dg_runs::RunExport &data) {
     if (rc != 0) {
         LOG_ERROR(
             "dep_gen: replaying run %llu failed (%d) — deps.json not produced",
-            static_cast<unsigned long long>(data.run_epoch), rc
+            static_cast<unsigned long long>(data.recording_key), rc
         );
         ::unlink(temp_path.c_str());
         return rc;
@@ -581,14 +584,14 @@ int DepGenCollector::publish_export(dg_runs::RunExport &data) {
     if (::link(temp_path.c_str(), final_path.c_str()) != 0) {
         LOG_ERROR(
             "dep_gen: %s is already occupied; run %llu's graph was not published and the file there is untouched",
-            final_path.c_str(), static_cast<unsigned long long>(data.run_epoch)
+            final_path.c_str(), static_cast<unsigned long long>(data.recording_key)
         );
         ::unlink(temp_path.c_str());
         return -1;
     }
     ::unlink(temp_path.c_str());
     LOG_INFO(
-        "dep_gen: published run %llu's graph (%zu records) to %s", static_cast<unsigned long long>(data.run_epoch),
+        "dep_gen: published run %llu's graph (%zu records) to %s", static_cast<unsigned long long>(data.recording_key),
         count, final_path.c_str()
     );
     return 0;
@@ -637,15 +640,17 @@ void DepGenCollector::writer_loop() {
         // existing `retained_mu_` -> error-record order (see
         // `quarantine_locked`) is unchanged.
         if (rc == 0) {
-            run_errors_.record(data.run_epoch, runs::Verdict::Published, "published");
+            run_errors_.record(data.recording_key, runs::Verdict::Published, "published");
         } else {
-            run_errors_.record(data.run_epoch, runs::Verdict::WriteFailed, "this run's graph could not be published");
+            run_errors_.record(
+                data.recording_key, runs::Verdict::WriteFailed, "this run's graph could not be published"
+            );
         }
         {
             std::lock_guard<std::mutex> lk(retained_mu_);
             if (charged > 0) host_budget_.credit(charged);
             for (Slot &slot : slots_) {
-                if (slot.state == SlotState::Publishing && slot.run_epoch == data.run_epoch) slot = Slot{};
+                if (slot.state == SlotState::Publishing && slot.recording_key == data.recording_key) slot = Slot{};
             }
             if (rc == 0) {
                 stats_.published++;
@@ -784,7 +789,7 @@ DepGenCollector::RetainedRunStats DepGenCollector::retained_run_stats_for_test()
     out.quarantined = stats_.quarantined;
     out.host_failures = stats_.host_failures;
     out.refused_records = refused_records_;
-    out.foreign_epoch_records = foreign_epoch_records_;
+    out.foreign_recording_records = foreign_recording_records_;
     out.charged_bytes = host_budget_.charged();
     out.has_error = run_errors_.has_error();
     for (const Slot &slot : slots_) {
@@ -793,28 +798,28 @@ DepGenCollector::RetainedRunStats DepGenCollector::retained_run_stats_for_test()
     return out;
 }
 
-uint64_t DepGenCollector::run_terminal_bank_address(uint64_t run_epoch) const {
-    if (run_epoch == 0) return 0;
+uint64_t DepGenCollector::run_terminal_bank_address(uint64_t recording_key) const {
+    if (recording_key == 0) return 0;
     std::lock_guard<std::mutex> lk(retained_mu_);
     for (const Slot &slot : slots_) {
-        if (slot.run_epoch != run_epoch || !slot.terminal_bank.held()) continue;
+        if (slot.recording_key != recording_key || !slot.terminal_bank.held()) continue;
         return terminal_banks_.bank_address(slot.terminal_bank.index());
     }
     return 0;
 }
 
-void DepGenCollector::discard_run_terminal_bank(uint64_t run_epoch) {
-    if (run_epoch == 0) return;
+void DepGenCollector::discard_run_terminal_bank(uint64_t recording_key) {
+    if (recording_key == 0) return;
     std::lock_guard<std::mutex> lk(retained_mu_);
     for (Slot &slot : slots_) {
-        if (slot.run_epoch != run_epoch || !slot.terminal_bank.held()) continue;
+        if (slot.recording_key != recording_key || !slot.terminal_bank.held()) continue;
         // Only the device storage; this run's quarantined host records are the
         // reader threads' to release at the join.
         slot.terminal_bank.release();
         LOG_INFO(
             "dep_gen terminal: run %llu returns its bank unread — it failed with every producer proved stopped, so "
             "its entries are discarded rather than withdrawn",
-            static_cast<unsigned long long>(run_epoch)
+            static_cast<unsigned long long>(recording_key)
         );
         return;
     }

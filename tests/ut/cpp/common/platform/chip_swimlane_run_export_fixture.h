@@ -156,7 +156,7 @@ inline void populate(ChipSwimlaneCollector &collector, PhaseBuffers &buffers, co
     }
 
     // AICPU task records.
-    buffers.perf->run_epoch = kEpoch;
+    buffers.perf->recording_key = kEpoch;
     buffers.perf->local_seq = 0;
     buffers.perf->count = 2;
     for (uint32_t i = 0; i < 2; i++) {
@@ -168,7 +168,7 @@ inline void populate(ChipSwimlaneCollector &collector, PhaseBuffers &buffers, co
 
     // Sched-phase records, plus the device drop count the writer reads from the
     // header for this thread.
-    buffers.sched->run_epoch = kEpoch;
+    buffers.sched->recording_key = kEpoch;
     buffers.sched->local_seq = 0;
     buffers.sched->count = 2;
     for (uint32_t i = 0; i < 2; i++) {
@@ -194,7 +194,7 @@ inline void populate(ChipSwimlaneCollector &collector, PhaseBuffers &buffers, co
 
     // Orchestrator-phase records, plus the lane count the writer reads from the
     // header. One lane, so the value is distinguishable from the vector size.
-    buffers.orch->run_epoch = kEpoch;
+    buffers.orch->recording_key = kEpoch;
     buffers.orch->local_seq = 0;
     buffers.orch->count = 2;
     for (uint32_t i = 0; i < 2; i++) {

@@ -111,7 +111,7 @@ class TestHbgSingleCoreDag(SceneTestCase):
         if level == 0:
             return
 
-        record_fields = {"start_cycles", "end_cycles", "run_epoch", "loop_iter", "kind", "tasks_processed", "task_id"}
+        record_fields = {"start_cycles", "end_cycles", "loop_iter", "kind", "tasks_processed", "task_id"}
         for case in self._matching_cases(st_platform, request):
             case_label = _sanitize_for_filename(f"TestHbgSingleCoreDag_{case['name']}")
             matches = [
@@ -134,8 +134,8 @@ class TestHbgSingleCoreDag(SceneTestCase):
                 scheduler_rows = scheduler_tasks["records"]
                 aicore_by_key = {(int(row[0]), int(row[2])): row for row in aicore_rows}
                 assert {(int(row[0]), int(row[1])) for row in scheduler_rows} == set(aicore_by_key)
-                assert {int(row[6]) for row in aicore_rows} == {int(row[4]) for row in scheduler_rows} == {0}
-                for core_id, reg_task_id, dispatch_cycles, finish_cycles, _run_epoch in scheduler_rows:
+                assert all(len(row) == 8 for row in aicore_rows)
+                for core_id, reg_task_id, dispatch_cycles, finish_cycles in scheduler_rows:
                     aicore_row = aicore_by_key[(int(core_id), int(reg_task_id))]
                     assert 0 < dispatch_cycles <= aicore_row[3] <= aicore_row[4] <= finish_cycles
                 assert raw["aicpu_lifecycle_records"], "AICPU lifecycle records are missing"
@@ -160,12 +160,12 @@ def _assert_calendar_events(events, aicore_rows, level):
     milestones = {"kernel_end", "completion_issue"}
     if level >= 3:
         milestones.update(("row_begin", "inputs_ready", "ready", "local_retired"))
-    expected = {(row[0], row[1], row[6]) for row in aicore_rows}
+    expected = {(row[0], row[1]) for row in aicore_rows}
     handoffs = set()
     by_execution = defaultdict(dict)
     for event in events["records"]:
         assert event["block_index"] == 0 and event["block_count"] == 1
-        key = (event["worker_id"], event["task_id"], event["run_epoch"])
+        key = (event["worker_id"], event["task_id"])
         if event["kind"].startswith("handoff_"):
             assert level == 2 and key in expected
             assert 0 < event["cycles"] <= event["end_cycles"]
@@ -176,8 +176,8 @@ def _assert_calendar_events(events, aicore_rows, level):
     if level == 2:
         assert "handoff_load_binding" in handoffs
     assert by_execution.keys() == expected
-    for worker, task, _, start, end, _, epoch, _, _ in aicore_rows:
-        timing = by_execution[(worker, task, epoch)]
+    for worker, task, _, start, end, _, _, _ in aicore_rows:
+        timing = by_execution[(worker, task)]
         assert timing.keys() == milestones
         assert 0 < start <= end == timing["kernel_end"] <= timing["completion_issue"]
         if level >= 3:

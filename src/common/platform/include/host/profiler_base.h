@@ -2085,7 +2085,7 @@ protected:
 
     /** Bounded failure-only output; a logger failure cannot replace the original error. */
     void log_transport_failure(
-        const char *reason, uint64_t run_epoch, int slot, uint64_t cut_request, uint64_t reference_request
+        const char *reason, uint64_t recording_key, int slot, uint64_t cut_request, uint64_t reference_request
     ) const noexcept {
         try {
             const auto snapshot = transport_failure_snapshot(slot);
@@ -2093,7 +2093,7 @@ protected:
                 "%s transport failure: reason=%s run=%llu cut=%d request=%llu capture_now=%llu "
                 "reference_request=%llu control_now=%llu state=%d exhausted=%d shards=%d queues=%d "
                 "mixed_time=1 (diagnostic only)",
-                Module::kSubsystemName, reason, static_cast<unsigned long long>(run_epoch), slot,
+                Module::kSubsystemName, reason, static_cast<unsigned long long>(recording_key), slot,
                 static_cast<unsigned long long>(cut_request), static_cast<unsigned long long>(snapshot.capture_request),
                 static_cast<unsigned long long>(reference_request),
                 static_cast<unsigned long long>(snapshot.control_epoch), snapshot.cut_state, snapshot.exhausted ? 1 : 0,
@@ -2104,7 +2104,7 @@ protected:
                 LOG_ERROR(
                     "%s transport shard: run=%llu cut=%d shard=%d capture_ack=%llu control_ack=%llu "
                     "stage1=%u pushed=%llu watermark=%llu processed=%llu",
-                    Module::kSubsystemName, static_cast<unsigned long long>(run_epoch), slot, i,
+                    Module::kSubsystemName, static_cast<unsigned long long>(recording_key), slot, i,
                     static_cast<unsigned long long>(shard.capture_ack),
                     static_cast<unsigned long long>(shard.control_ack), static_cast<unsigned>(shard.stage1),
                     static_cast<unsigned long long>(shard.pushed), static_cast<unsigned long long>(shard.watermark),
@@ -2114,7 +2114,7 @@ protected:
             for (int q = 0; q < snapshot.queue_count; q++) {
                 LOG_ERROR(
                     "%s transport queue: run=%llu cut=%d queue=%d state=%u consumed=%llu", Module::kSubsystemName,
-                    static_cast<unsigned long long>(run_epoch), slot, q,
+                    static_cast<unsigned long long>(recording_key), slot, q,
                     static_cast<unsigned>(snapshot.queues[q].state),
                     static_cast<unsigned long long>(snapshot.queues[q].consumed)
                 );

@@ -32,7 +32,7 @@ namespace simpler::dfx::runs {
 
 // Policy constants. Each is a minimum viable default, not a tuned value; every
 // one of them is a bound the contract promises rather than a performance knob.
-inline constexpr size_t kMaxOpenEpochs = 2;   // unpublished epochs, sealing and in-hand write included
+inline constexpr size_t kMaxOpenEpochs = 2;   // unpublished recordings, sealing and in-hand write included
 inline constexpr size_t kMaxTombstones = 16;  // late-buffer classification ring only, never the error record
 inline constexpr size_t kDefaultBudgetBytes = 256ull * 1024 * 1024;
 inline constexpr size_t kMinWorkingSetBytes = 16ull * 1024 * 1024;
@@ -121,7 +121,6 @@ inline bool verdict_publishes(Verdict v) {
 /** The `metadata.collection` object a published run carries. */
 struct CollectionVerdict {
     bool present{false};
-    uint64_t run_epoch{0};
     // Which collector wrote this file, for a reader that finds two artifact
     // directories under one output root. The field keeps the name it is
     // published under; the collector member behind it is
@@ -177,7 +176,7 @@ struct CollectionVerdict {
  * The collector's permanent progress and error record.
  *
  * Deliberately not the tombstone ring: that ring exists to classify late
- * buffers and is 16 entries deep, so a flush spanning more epochs than that
+ * buffers and is 16 entries deep, so a flush spanning more recordings than that
  * must not depend on it to remember a failure. Every counter here is
  * cumulative for the collector's whole life and the first error is retained
  * verbatim, so neither a later flush nor `close()` can forget an earlier
@@ -185,14 +184,14 @@ struct CollectionVerdict {
  *
  * A collector-level fatal is recorded here too, and is an error in its own
  * right: a background writer that died before sealing anything leaves no
- * epoch-scoped verdict behind, so an emptiness test over the per-epoch rows
+ * recording-scoped verdict behind, so an emptiness test over the per-recording rows
  * would report a clean flush over a collector that published nothing.
  */
 class ErrorSummary {
 public:
     // Recorded windows report known loss as an error even when their partial
     // artifact was published. Ordinary callers retain verdict-only partials.
-    void record(uint64_t epoch, Verdict v, const char *detail, bool partial_is_error = false) {
+    void record(uint64_t owner, Verdict v, const char *detail, bool partial_is_error = false) {
         std::scoped_lock lk(mu_);
         switch (v) {
         case Verdict::Published:
@@ -215,12 +214,12 @@ public:
             break;
         }
         if (verdict_publishes(v)) {
-            if (epoch > highest_published_) highest_published_ = epoch;
+            if (owner > highest_published_) highest_published_ = owner;
             if (v != Verdict::PartialSafe || !partial_is_error) return;
         }
         if (!error_recorded_) {
             error_recorded_ = true;
-            first_error_epoch_ = epoch;
+            first_error_owner_ = owner;
             first_error_verdict_ = v;
             if (detail != nullptr) {
                 std::snprintf(first_error_msg_, sizeof(first_error_msg_), "%s", detail);
@@ -231,9 +230,9 @@ public:
     /**
      * A failure that belongs to the collector rather than to one run.
      *
-     * Epoch zero is the "no snapshot" value everywhere else in this subsystem,
+     * Zero denotes an absent owner,
      * so a fatal cannot be represented as `record(0, …)`: the flag below is
-     * what makes it visible, not the epoch.
+     * what makes it visible, not the recording.
      */
     void record_fatal(const char *detail) {
         std::scoped_lock lk(mu_);
@@ -269,10 +268,10 @@ public:
             ));
             if (used >= sizeof(buf)) return {buf};
         }
-        if (first_error_epoch_ != 0 || first_error_verdict_ != Verdict::Published) {
+        if (first_error_owner_ != 0 || first_error_verdict_ != Verdict::Published) {
             std::snprintf(
-                buf + used, sizeof(buf) - used, "; first failed epoch %llu (%s): %s",
-                static_cast<unsigned long long>(first_error_epoch_), verdict_name(first_error_verdict_),
+                buf + used, sizeof(buf) - used, "; first failed owner %llu (%s): %s",
+                static_cast<unsigned long long>(first_error_owner_), verdict_name(first_error_verdict_),
                 first_error_msg_
             );
         }
@@ -314,7 +313,7 @@ private:
     uint64_t fatal_{0};
     uint64_t highest_published_{0};
     bool error_recorded_{false};
-    uint64_t first_error_epoch_{0};
+    uint64_t first_error_owner_{0};
     Verdict first_error_verdict_{Verdict::Published};
     char first_error_msg_[kErrorMsgBytes]{};
     char fatal_msg_[kErrorMsgBytes]{};

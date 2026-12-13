@@ -14,11 +14,12 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ._runtime_dispatch import execution_sequence
+from .containment import _HOST_IDENTITY_FIELDS
 from .hbg.resource_view import host_orch_events
-from .strace_timing import _PIPELINE_IDENTITY_FIELDS
 from .trace_clock import shift_timestamp_details
 
-IDENTITY = ("os_pid", "host_invocation", *_PIPELINE_IDENTITY_FIELDS)
+IDENTITY = ("os_pid", "host_invocation", *_HOST_IDENTITY_FIELDS)
 
 
 def _selected_run(host, chip):
@@ -35,9 +36,12 @@ def _selected_run(host, chip):
         raise ValueError("Host and device source clock alignment does not match")
     if hs.get("source_timeline_origin_ns") != ds.get("source_timeline_origin_ns"):
         raise ValueError("source Host clock origin does not match")
-    epochs = {e.get("args", {}).get("run_epoch") for e in chip["traceEvents"] if "run_epoch" in e.get("args", {})}
-    if len(epochs) != 1:
-        raise ValueError("current Host context requires one selected device epoch")
+    sequence = execution_sequence(dm)
+    sequences = {
+        args["execution_sequence"] for e in chip["traceEvents"] if "execution_sequence" in (args := e.get("args", {}))
+    }
+    if sequence is None or sequences != {sequence}:
+        raise ValueError("current Host context requires one selected Device execution")
     placement_identity = alignment.get("host_identity")
     if not placement_identity or not all(k in placement_identity for k in IDENTITY):
         raise ValueError("selected device clock placement lacks full Host identity")
@@ -47,7 +51,8 @@ def _selected_run(host, chip):
     if len(runs) != 1:
         raise ValueError("selected device clock placement has no unique full native Host identity")
     run = runs[0]
-    if run["run_epoch"] not in epochs:
+    invocation = dm["collection"].get("host_invocation")
+    if invocation != {"pid": run["os_pid"], "inv": run["host_invocation"]}:
         raise ValueError("Host identity does not match the selected device clock placement")
     launches = [
         p

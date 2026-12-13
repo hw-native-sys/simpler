@@ -480,7 +480,7 @@ struct DumpDeviceModule {
         ctx.header->queues[ctx.thread_idx][tail].buffer_ptr = buffer_ptr;
         ctx.header->queues[ctx.thread_idx][tail].buffer_seq = buffer_seq;
         ctx.header->queues[ctx.thread_idx][tail].record_count = record_count;
-        ctx.header->queues[ctx.thread_idx][tail].recording_key = buffer->run_epoch;
+        ctx.header->queues[ctx.thread_idx][tail].recording_key = buffer->recording_key;
         ctx.header->queues[ctx.thread_idx][tail].execution_sequence = buffer->execution_sequence;
         simpler::dfx::device_execution::count_ready(DfxExecutionFeature::ArgsDump);
     }
@@ -489,7 +489,7 @@ struct DumpDeviceModule {
         account_dropped_records(ctx.thread_idx, state, count);
     }
     static void on_pop_success(Context ctx, State *state, Buffer *buffer) {
-        buffer->run_epoch = simpler::dfx::device_execution::recording_key();
+        buffer->recording_key = simpler::dfx::device_execution::recording_key();
         buffer->execution_sequence = simpler::dfx::device_execution::sequence();
         buffer->local_seq = state->current_buf_seq;
         s_current_dump_buf[ctx.thread_idx] = buffer;
@@ -693,7 +693,7 @@ void dump_args_init(int num_dump_threads, DumpArgsLevel level) {
         if (retained != 0) {
             DumpMetaBuffer *buf = reinterpret_cast<DumpMetaBuffer *>(retained);
             buf->count = 0;
-            buf->run_epoch = simpler::dfx::device_execution::recording_key();
+            buf->recording_key = simpler::dfx::device_execution::recording_key();
             buf->execution_sequence = simpler::dfx::device_execution::sequence();
             buf->local_seq = 0;
             wmb();
@@ -711,7 +711,7 @@ void dump_args_init(int num_dump_threads, DumpArgsLevel level) {
             state->current_buf_ptr = 0;
         }
         wmb();
-        state->run_epoch = simpler::dfx::device_execution::recording_key();
+        state->recording_key = simpler::dfx::device_execution::recording_key();
         wmb();
     }
 

@@ -44,7 +44,6 @@
 #include <vector>
 
 #include "aicpu/args_dump_aicpu.h"
-#include "aicpu/device_run_result_base_aicpu.h"
 #include "aicpu/dfx_execution_aicpu.h"
 #include "common/args_dump.h"
 #include "common/memory_barrier.h"
@@ -171,7 +170,6 @@ struct AttributionFixture {
         collector.fail_arena_copy_for_test(false);
         set_dump_args_enabled(false);
         set_platform_dump_base(0);
-        set_platform_run_result(0, 0);
         simpler::dfx::device_execution::current.recording_key = 0;
         collector.finish_retained_runs();
         collector.stop();
@@ -210,7 +208,6 @@ struct AttributionFixture {
 
     /** One run that records `args` tensors and never flushes them to a queue. */
     void produce_unpublished(uint64_t epoch, int args) {
-        set_platform_run_result(/*region_base=*/0, epoch);
         simpler::dfx::device_execution::current.recording_key = epoch;
         dump_args_init(lane_count, DumpArgsLevel::FULL);
         for (int i = 0; i < args; i++)
@@ -340,7 +337,6 @@ TEST(ArgsDumpAckAttribution, RecordedReplaysKeepEveryPayloadAcrossOrdinaryTraffi
     const size_t fixed_charge = fx.stats().charged_bytes;
     ASSERT_GT(fixed_charge, 0u);
     auto replay = [&](uint64_t epoch, int before, int after) {
-        set_platform_run_result(0, epoch);
         simpler::dfx::device_execution::current.recording_key = epoch;
         set_dump_args_enabled(true);
         dump_args_init(1, DumpArgsLevel::FULL);
@@ -400,7 +396,7 @@ TEST(ArgsDumpAckAttribution, RecordedReplaysKeepEveryPayloadAcrossOrdinaryTraffi
         std::istringstream lines(manifest);
         std::string entry;
         while (std::getline(lines, entry)) {
-            if (entry.find("\"run_epoch\":") == std::string::npos) continue;
+            if (entry.find("\"task_id\":") == std::string::npos) continue;
             const long offset = manifest_number(entry, "bin_offset");
             ASSERT_GE(offset, 0);
             ASSERT_EQ(static_cast<size_t>(offset) % kTensorBytes, 0u);
@@ -428,8 +424,6 @@ TEST(ArgsDumpAckAttribution, OrdinaryExportPreservesEachRecordedTransportShard) 
     ASSERT_EQ(fx.collector.close_ordinary_run(true), 0);
     ASSERT_EQ(ArgsDumpCollectorTestPeer::ordinary_shards(fx.collector), 0u);
     ASSERT_EQ(ArgsDumpCollectorTestPeer::transport_shards(fx.collector), 2);
-
-    set_platform_run_result(0, 3311);
     simpler::dfx::device_execution::current.recording_key = 3311;
     dump_args_init(2, DumpArgsLevel::FULL);
     for (int lane : {1, 0}) {
@@ -486,7 +480,6 @@ TEST(ArgsDumpAckAttribution, RecordedPayloadBudgetLossAcknowledgesDiscardButFail
     fx.collector.configure_retained_runs(false, 17 * 1024 * 1024);
     ASSERT_TRUE(fx.collector.begin_recorded_window(3501, fx.root.prefix("model").string(), DumpArgsLevel::FULL));
     fx.tensor.assign(8 * 1024 * 1024, 42);
-    set_platform_run_result(0, 3501);
     simpler::dfx::device_execution::current.recording_key = 3501;
     dump_args_init(1, DumpArgsLevel::FULL);
     ArgsDumpInfo info{};
@@ -544,7 +537,6 @@ TEST(ArgsDumpAckAttribution, RecordedTransportLossSurvivesOrdinaryReconciliation
     ASSERT_EQ(fx.collector.drain_dropped_buffers(), 1u);
     EXPECT_EQ(fx.credit(), 0u) << "an unresolvable payload has no host-owned bytes to acknowledge";
     fx.collector.begin_run(fx.root.prefix("ordinary").string(), DumpArgsLevel::FULL, 3702);
-    set_platform_run_result(0, 3702);
     simpler::dfx::device_execution::current.recording_key = 3702;
     dump_args_init(1, DumpArgsLevel::FULL);
     EXPECT_EQ(fx.collector.close_ordinary_run(true), 0);
@@ -723,7 +715,6 @@ TEST(ArgsDumpAckAttribution, OrdinaryPayloadPressureDiscardsBeforeAcknowledgingW
         ~ResumeWriter() { resume(); }
     } guard{resume};
     fx.tensor.assign(2 * 1024 * 1024, 42);
-    set_platform_run_result(0, 9901);
     simpler::dfx::device_execution::current.recording_key = 9901;
     dump_args_init(1, DumpArgsLevel::FULL);
     ArgsDumpInfo info{};

@@ -167,7 +167,7 @@ std::vector<std::string> csv_column(const std::string &content, const std::strin
 
 /**
  * One core's device-side production for a run: acquire a buffer, fill it,
- * publish it. The `run_epoch` stamp is production — `pmu_aicpu_init` writes it
+ * publish it. The `recording_key` stamp is production — `pmu_aicpu_init` writes it
  * and nothing here touches it.
  */
 void produce_one_run(void *shm, uint64_t epoch, int records, PmuEventType event_type) {
@@ -266,8 +266,8 @@ TEST(PmuFrozenConfig, APendingRunKeepsItsColumnsAcrossASuccessorsAdmission) {
     }
 
     // And each run's rows are its own.
-    const std::vector<std::string> epochs_a = csv_column(content_a, "run_epoch");
-    const std::vector<std::string> epochs_b = csv_column(content_b, "run_epoch");
+    const std::vector<std::string> epochs_a = csv_column(content_a, "recording_key");
+    const std::vector<std::string> epochs_b = csv_column(content_b, "recording_key");
     for (const std::string &v : epochs_a)
         EXPECT_EQ(v, "2101");
     for (const std::string &v : epochs_b)
@@ -316,7 +316,7 @@ TEST(PmuFrozenConfig, TheDefaultPathBeginsItsRunBeforeItsThreadsStart) {
 
     const std::string content = read_file(a);
     ASSERT_FALSE(content.empty()) << "the default path published nothing";
-    const std::vector<std::string> epochs = csv_column(content, "run_epoch");
+    const std::vector<std::string> epochs = csv_column(content, "recording_key");
     EXPECT_EQ(epochs.size(), 2u) << content;
     for (const std::string &v : epochs)
         EXPECT_EQ(v, "2201");
@@ -396,11 +396,11 @@ TEST(PmuFrozenConfig, ALateRowKeepsItsOwnRunsColumnsAfterASuccessorsAdmission) {
     late->records[0].func_id = 7;
     late->records[0].pmu_total_cycles = 9100;
     late->count = 1;
-    late->run_epoch = 3101;
+    late->recording_key = 3101;
     collector.deliver_buffer_for_test(late.get(), /*core_id=*/0, /*thread_idx=*/0, /*collector_shard=*/0);
     // Routed into A, not dropped as unplaceable: that is what makes the
     // assertion below about A's columns rather than about nothing.
-    EXPECT_EQ(collector.retained_run_stats_for_test().errors.unknown_epoch_buffers, 0u)
+    EXPECT_EQ(collector.retained_run_stats_for_test().errors.unknown_recording_buffers, 0u)
         << "the late row was not attributed to run A";
 
     // B's own record, through the real producer and the real drain.
@@ -423,7 +423,7 @@ TEST(PmuFrozenConfig, ALateRowKeepsItsOwnRunsColumnsAfterASuccessorsAdmission) {
     ASSERT_EQ(type_a.size(), 1u) << content_a;
     EXPECT_EQ(type_a[0], std::to_string(static_cast<uint32_t>(PmuEventType::PIPE_UTILIZATION)))
         << "the row written after the reset took the live event type";
-    const std::vector<std::string> epochs_a = csv_column(content_a, "run_epoch");
+    const std::vector<std::string> epochs_a = csv_column(content_a, "recording_key");
     ASSERT_EQ(epochs_a.size(), 1u);
     EXPECT_EQ(epochs_a[0], "3101");
 

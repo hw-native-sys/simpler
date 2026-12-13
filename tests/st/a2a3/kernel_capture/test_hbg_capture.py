@@ -483,6 +483,7 @@ def _check_swimlane_executions(output, replay, level, ordinary_end):
             collection = metadata["collection"]
             end = collection["execution_end"]
             assert raw["chip_swimlane_level"] == level
+            assert "host_invocation" not in collection
             assert collection["recorded_window"] is True and collection["counts_unknown"] is True
             assert collection["processing_complete"] and collection["metadata_complete"], collection
             assert (collection["transport_retired"], collection["transport_retired_records"]) == (0, 0)
@@ -596,7 +597,7 @@ def check_args_dump_output(output: Path, replays: int):
             assert manifest["dump_args_level"] == (3 if recorded else 1), manifest
             assert manifest["total_args"] == len(entries), manifest
             assert entries, manifest
-            assert {entry["run_epoch"] for entry in entries} == {0}, entries
+            assert all("run_epoch" not in entry for entry in entries), entries
             binary = directory / manifest["bin_file"]
             scalar_by_task = {}
             scalar_occurrences = Counter()
@@ -691,7 +692,9 @@ def check_mixed_capture_artifacts(output: Path, replay: bool) -> None:
     assert eager_dump["execution_sequence"] == eager_sequence
     eager_pmu = read_pmu_samples(eager_prefix / "pmu.csv")["records"]
     assert len(eager_pmu) == 2
-    assert {int(row["execution_sequence"]) for row in eager_pmu} == {eager_sequence}
+    assert {(int(row["recording_key"]), int(row["execution_sequence"])) for row in eager_pmu} == {
+        (eager_end["recording_key"], eager_sequence)
+    }
 
     models = (("a", list(range(1, 11))), ("b", [11, 13]))
     for leaf, sequences in models:
@@ -703,6 +706,7 @@ def check_mixed_capture_artifacts(output: Path, replay: bool) -> None:
             end = raw["metadata"]["collection"]["execution_end"]
             assert end["status"] == 0
             assert len(raw["aicore_tasks"]) == 2
+            assert "host_invocation" not in raw["metadata"]["collection"]
             chip[end["sequence"]] = end
         assert set(chip) == expected
         dump = {}
@@ -718,6 +722,7 @@ def check_mixed_capture_artifacts(output: Path, replay: bool) -> None:
             counted = read_pmu_samples(path, recorded=True)
             assert len(counted["records"]) == len(eager_pmu)
             end = counted["collection"]["execution_end"]
+            assert counted["collection"]["recording_key"] == chip[end["sequence"]]["recording_key"]
             pmu[end["sequence"]] = end
         assert set(pmu) == expected
         for sequence in expected:

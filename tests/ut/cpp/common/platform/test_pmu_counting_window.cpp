@@ -356,7 +356,7 @@ TEST_F(PmuCountingWindowTest, RepeatedFixedIdentityReinitializesCountersAndReuse
             if (replay == 0) backing[core] = state->current_buf_ptr;
             EXPECT_EQ(state->current_buf_ptr, backing[core]);
             auto *buffer = reinterpret_cast<const PmuBuffer *>(state->current_buf_ptr);
-            EXPECT_EQ(buffer->run_epoch, window);
+            EXPECT_EQ(buffer->recording_key, window);
             EXPECT_EQ(buffer->count, 0u);
             for (int event = 0; event < kPmuCounterCount; ++event)
                 EXPECT_EQ(

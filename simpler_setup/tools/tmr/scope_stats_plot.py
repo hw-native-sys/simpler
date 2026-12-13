@@ -130,16 +130,15 @@ def _resource_has_data(pairs_by_ring: dict[int, list[tuple[dict, dict]]], resour
 
 
 def _pair_by_ring(records: list[dict]) -> dict[int, list[tuple[dict, dict]]]:
-    pending: dict[int, dict[tuple[int | None, str], list[dict]]] = defaultdict(lambda: defaultdict(list))
+    pending: dict[int, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
     pairs: dict[int, list[tuple[dict, dict]]] = defaultdict(list)
     for idx, rec in enumerate(records):
         rec["_record_index"] = idx
         ring, site, phase = rec["ring"], rec["site"], rec["phase"]
-        scope_key = (rec.get("run_epoch"), site)
         if phase == "begin":
-            pending[ring][scope_key].append(rec)
+            pending[ring][site].append(rec)
         elif phase == "end":
-            stack = pending[ring].get(scope_key)
+            stack = pending[ring].get(site)
             if stack:
                 pairs[ring].append((stack.pop(), rec))
             else:
@@ -474,7 +473,6 @@ def _recorded_window_html(meta: dict, records: list[dict], jsonl_name: str, samp
         ("phase", "Phase"),
         ("depth", "Depth"),
         ("ring", "Ring"),
-        ("run_epoch", "Window identity"),
         ("buf_seq", "Buffer sequence"),
         ("task_window_start", "Task tail"),
         ("task_window_end", "Task head"),

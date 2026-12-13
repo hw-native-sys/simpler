@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections import defaultdict
 from pathlib import Path
 
+from simpler_setup.tools.containment import _HOST_IDENTITY_FIELDS
 from simpler_setup.tools.strace_timing import (
     _PIPELINE_IDENTITY_FIELDS,
     _parsed_attrs,
@@ -54,7 +55,7 @@ def capture_context(directory):
             roots[span.pid, span.inv].append(span)
         if span.name == "chip.run.runner_run.aicpu_launch":
             launches[span.pid, span.inv].append(span)
-    fields = _PIPELINE_IDENTITY_FIELDS
+    fields = _HOST_IDENTITY_FIELDS
     for key, candidates in roots.items():
         if len(candidates) != 1 or len(launches[key]) != 1:
             continue

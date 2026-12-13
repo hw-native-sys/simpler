@@ -401,7 +401,7 @@ void DeviceRunner::configure_dep_gen_retention(bool enabled, std::size_t budget_
 bool DeviceRunner::dep_gen_retains_runs() const { return dep_gen_collector_.retains_runs(); }
 
 int DeviceRunner::admit_dep_gen_run(
-    const DfxRunConfig &dfx, uint64_t run_epoch, simpler::dfx::runs::AdmissionRefusal *why
+    const DfxRunConfig &dfx, uint64_t recording_key, simpler::dfx::runs::AdmissionRefusal *why
 ) {
     if (!dfx.dep_gen_enabled || dep_gen_host_graph_active()) return 0;
     if (!dep_gen_collector_.retains_runs()) {
@@ -420,22 +420,22 @@ int DeviceRunner::admit_dep_gen_run(
         return create_thread(std::move(fn));
     };
     dep_gen_collector_.start(thread_factory);
-    if (!dep_gen_collector_.run_begin(run_epoch, dfx.output_prefix, why)) {
+    if (!dep_gen_collector_.run_begin(recording_key, dfx.output_prefix, why)) {
         LOG_ERROR(
-            "dep_gen: run %llu was not admitted for retained collection", static_cast<unsigned long long>(run_epoch)
+            "dep_gen: run %llu was not admitted for retained collection", static_cast<unsigned long long>(recording_key)
         );
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     return 0;
 }
 
-bool DeviceRunner::dep_gen_can_admit_joined_run(uint64_t run_epoch) const {
+bool DeviceRunner::dep_gen_can_admit_joined_run(uint64_t recording_key) const {
     // A host-orch runtime builds the graph on the host and has no device
     // producer, so there is nothing for a successor to publish into.
     if (dep_gen_host_graph_active()) return false;
     if (!dep_gen_collector_.device_publishes_run_terminal()) return false;
     if (!dep_gen_collector_.can_admit_retained_run()) return false;
-    return dep_gen_collector_.can_take_run_terminal_bank(run_epoch);
+    return dep_gen_collector_.can_take_run_terminal_bank(recording_key);
 }
 
 bool DeviceRunner::dep_gen_retained_runs_outstanding() const { return !dep_gen_collector_.retained_runs_idle(); }
@@ -452,14 +452,14 @@ int DeviceRunner::open_dep_gen_run_terminal_banks(const DfxRunConfig &dfx) {
     return PTO_RUNTIME_ERR_INTERNAL;
 }
 
-uint64_t DeviceRunner::dep_gen_run_terminal_bank(uint64_t run_epoch) const {
+uint64_t DeviceRunner::dep_gen_run_terminal_bank(uint64_t recording_key) const {
     if (dep_gen_host_graph_active()) return 0;
-    return dep_gen_collector_.run_terminal_bank_address(run_epoch);
+    return dep_gen_collector_.run_terminal_bank_address(recording_key);
 }
 
-void DeviceRunner::withdraw_dep_gen_run(uint64_t run_epoch) noexcept {
+void DeviceRunner::withdraw_dep_gen_run(uint64_t recording_key) noexcept {
     if (!dep_gen_collector_.retains_runs()) return;
-    dep_gen_collector_.abandon_run(run_epoch);
+    dep_gen_collector_.abandon_run(recording_key);
 }
 
 bool DeviceRunner::dep_gen_flush_retained(int timeout_ms, std::string *error) {
@@ -679,7 +679,8 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                     host_orchestrated_for_slot(prepared.pipeline_slot),
                     &prepared.artifact_identity,
                     &prepared.scope_stats_capacity,
-                    prepared.dfx_recording_key
+                    prepared.dfx_recording_key,
+                    prepared.host_invocation
                 };
                 // One all-or-nothing admission across every enabled owner.
                 // A capacity shortage is reported as its own code and nothing
@@ -687,9 +688,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                 // re-attempts rather than failing a run whose slots are merely
                 // in use; any other refusal is this run's failure.
                 DiagnosticAdmission admission;
-                if (int collect_rc = start_shared_collectors_for_run(
-                        prepared.dfx, prepared.identity.run_epoch, run_metadata, &admission
-                    );
+                if (int collect_rc = start_shared_collectors_for_run(prepared.dfx, run_metadata, &admission);
                     collect_rc != 0) {
                     return admission.refusal == simpler::dfx::runs::AdmissionRefusal::Capacity ?
                                SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL :
@@ -847,7 +846,6 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         LOG_ERROR("drain_execution called without a launched simulated run");
         return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL);
     }
-    const DfxRunConfig &dfx = active.prepared->dfx;
     auto run_cleanup = RAIIScopeGuard([this]() {
         cleanup_active_run();
     });
@@ -856,7 +854,7 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     // producer can still be recording after it — which is the whole of what the
     // settlements below act on, and why the join is taken through the seam that
     // holds it rather than beside one.
-    stop_run_producers(active.prepared->identity.run_epoch, [this]() {
+    active.prepared->stop_run_producers([this]() {
         active_run_->join();
     });
     LOG_INFO("All threads completed");
@@ -932,10 +930,8 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         // is what a withdrawal is for.
         // The runtime error that brought this path here stays authoritative, so
         // a diagnostics ownership failure only logs on it.
-        const int error_teardown_rc = settle_run_after_producer_stop(
-            dfx, active.prepared->pipeline_slot, active.prepared->identity.run_epoch,
-            /*device_execution_complete=*/false, active.prepared->dfx_recording_key
-        );
+        const int error_teardown_rc =
+            settle_run_after_producer_stop(*active.prepared, /*device_execution_complete=*/false);
         if (error_teardown_rc != 0) {
             LOG_ERROR("Diagnostics teardown reported %d on the error path; the run error is kept", error_teardown_rc);
         }
@@ -946,10 +942,7 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     // collected content fails the run: the claim is released here, and a caller
     // told the run succeeded would read files whose completeness nothing
     // established.
-    const int teardown_rc = settle_run_after_producer_stop(
-        dfx, active.prepared->pipeline_slot, active.prepared->identity.run_epoch, /*device_execution_complete=*/true,
-        active.prepared->dfx_recording_key
-    );
+    const int teardown_rc = settle_run_after_producer_stop(*active.prepared, /*device_execution_complete=*/true);
 
     print_handshake_results();
 
@@ -970,7 +963,7 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
 }
 
 void DeviceRunner::emit_device_dep_gen_graph(
-    const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+    const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
 ) {
     // The host-orch shape emits at the end of bind instead, where its capture
     // window closes — see `emit_host_dep_gen_graph` in c_api_shared.cpp.
@@ -980,9 +973,9 @@ void DeviceRunner::emit_device_dep_gen_graph(
         // boundary and hands the replay, the serialization and the write to
         // the writer. It is the whole of this run's emission — the default
         // body below must not also run.
-        dep_gen_collector_.run_close(run_epoch, device_execution_complete);
+        dep_gen_collector_.run_close(recording_key, device_execution_complete);
         simpler::dfx::runs::settle_failed_run_terminal_bank(
-            dep_gen_collector_, run_epoch, device_execution_complete, device_producers_stopped
+            dep_gen_collector_, recording_key, device_execution_complete, device_producers_stopped
         );
         return;
     }
@@ -1006,8 +999,8 @@ void DeviceRunner::emit_device_dep_gen_graph(
     // "nothing submitted" indistinguishable from "collection failed". Several
     // runs in one window is the only case that cannot be emitted, because the
     // path would have to name which run; that belongs with session output.
-    uint64_t dep_gen_run_epoch = 0;
-    const std::vector<DepGenRecord> *records = dep_gen_collector_.window_records(&dep_gen_run_epoch);
+    uint64_t dep_gen_recording_key = 0;
+    const std::vector<DepGenRecord> *records = dep_gen_collector_.window_records(&dep_gen_recording_key);
     if (records == nullptr) {
         LOG_ERROR(
             "dep_gen collected %zu runs in one window — deps.json not produced", dep_gen_collector_.runs().size()

@@ -29,6 +29,7 @@ def _capture(frequency=1_000_000_000):
 
     return (
         Capture(runtime=HBG_RUNTIME, level=4, clock_freq_hz=frequency)
+        .metadata(collection={"execution_end": {"sequence": 7}, "host_invocation": {"pid": 42, "inv": 1}})
         .host_orchestrated(origin_ns=1_000_000, clock_domain_id="test-host")
         .task(task_id=7, reg_task_id=1, start=cycle(500), end=cycle(600), dispatch=cycle(400), finish=cycle(650))
         .sched_phase(phase="dispatch", start=cycle(300), end=cycle(700))
@@ -116,7 +117,7 @@ def test_recorded_window_preserves_duplicate_rows_and_real_scheduler_id(tmp_path
     assert all(event["ph"] in ("M", "X") for event in trace["traceEvents"])
 
 
-@pytest.mark.parametrize("missing", ["run_epoch", "loop_iter", "kind", "tasks_processed", "task_id"])
+@pytest.mark.parametrize("missing", ["start_cycles", "loop_iter", "kind", "tasks_processed", "task_id"])
 def test_recorded_scheduler_phase_requires_fixed_fields(missing):
     raw = _recorded_capture()
     del raw["scheduler_records"]["streams"][0]["records"][0][missing]
@@ -324,6 +325,7 @@ def test_single_capture_persists_alignment_and_reuses_it_without_logs(tmp_path, 
         "host_anchor_ns",
         "host_anchor_min_ns",
         "host_anchor_max_ns",
+        "host_identity",
     }
     assert alignment["host_anchor_ns"] == 2_000_750
     assert alignment["host_anchor_min_ns"] == 2_000_700
@@ -359,7 +361,7 @@ def test_single_capture_skips_alignment_without_matching_windows(tmp_path, monke
     if condition == "wrong_host_time":
         log.write_text(log.read_text().replace("ts=999000", "ts=2999000"))
     if condition == "ambiguous":
-        log.write_text(log.read_text() + log.read_text().replace("inv=1", "inv=2"))
+        log.write_text(log.read_text() * 2)
     original = copy.deepcopy(json.loads(path.read_text()))
     _convert(monkeypatch, path)
     data = sc.read_perf_data(path)
@@ -481,92 +483,53 @@ def _invocation_lines(*, pid, inv, epoch, root_ts, runner_ts):
     ]
 
 
-def _background_capture(tmp_path, epoch):
-    """A capture the collector kept past its own run, named by its run.
-
-    Written where a background-collected artifact lives — a directory of its
-    own, with no `dispatch_identity.json`, because that sidecar stays with the
-    run that produced it.
-    """
+def _background_capture(tmp_path, pid, inv):
     raw = _capture()
     raw["metadata"]["collection"] = {
-        "run_epoch": epoch,
+        "host_invocation": {"pid": pid, "inv": inv},
+        "execution_end": {"sequence": inv + 70},
         "session_id": 1,
         "processing_complete": True,
         "metadata_complete": True,
         "verdict": "published",
     }
-    path = tmp_path / f"records_e{epoch}.json"
+    path = tmp_path / f"records_{pid}_{inv}.json"
     path.write_text(json.dumps(raw))
     return path
 
 
-# Two runs of one process overlap on the Host clock — a predecessor's root span
-# is still open while its successor binds — so both contain a successor's host
-# records and containment alone cannot say which invocation produced a capture.
-# The run each capture names is what resolves it, and it resolves to that run's
-# own window rather than to whichever one sorted first.
-@pytest.mark.parametrize("uses_device_end", [False, True])
-def test_background_capture_epoch_picks_its_own_overlapping_invocation(tmp_path, monkeypatch, uses_device_end):
+@pytest.mark.parametrize(("other_pid", "other_inv"), [(42, 2), (43, 1)])
+def test_background_capture_selects_exact_overlapping_invocation(tmp_path, monkeypatch, other_pid, other_inv):
     log = tmp_path / "host_clock_alignment.42.log"
     log.write_text(
         "\n".join(
             _invocation_lines(pid=42, inv=1, epoch=11, root_ts=999_000, runner_ts=2_000_000)
-            + _invocation_lines(pid=42, inv=2, epoch=12, root_ts=999_500, runner_ts=2_500_000)
+            + _invocation_lines(pid=other_pid, inv=other_inv, epoch=11, root_ts=999_500, runner_ts=2_500_000)
         )
         + "\n"
     )
-    anchors = {}
-    for epoch in (11, 12):
-        path = _background_capture(tmp_path, epoch)
-        if uses_device_end:
-            raw = json.loads(path.read_text())
-            collection = raw["metadata"]["collection"]
-            collection["host_span_run_epoch"] = collection.pop("run_epoch")
-            collection["execution_end"] = {"sequence": epoch - 10}
-            for row in raw["aicore_tasks"]:
-                row[6] = 0
-            path.write_text(json.dumps(raw))
+    anchors = []
+    for pid, inv in ((42, 1), (other_pid, other_inv)):
+        path = _background_capture(tmp_path, pid, inv)
         _convert(monkeypatch, path)
         alignment = json.loads(path.read_text())["metadata"]["clock_alignment"]
-        assert alignment["status"] == "bounded", f"epoch {epoch} did not resolve to one invocation"
-        anchors[epoch] = alignment["host_anchor_ns"]
-    # The two windows are one runner span apart, so each capture landing on its
-    # own run is exactly that difference; landing on the same one would be zero.
-    assert anchors[12] - anchors[11] == 500_000
+        assert alignment["status"] == "bounded"
+        assert alignment["host_identity"]["os_pid"] == pid
+        assert alignment["host_identity"]["host_invocation"] == inv
+        anchors.append(alignment["host_anchor_ns"])
+    assert anchors[1] - anchors[0] == 500_000
 
 
-# The counter is per process, so two processes' runs can carry the same number.
-# That is the domain the pid and identity filters own: a bare epoch match must
-# not merge across processes, and the capture stays unaligned instead.
-def test_background_capture_epoch_does_not_match_across_processes(tmp_path, monkeypatch, capsys):
-    log = tmp_path / "host_clock_alignment.42.log"
-    log.write_text(
-        "\n".join(
-            _invocation_lines(pid=42, inv=1, epoch=12, root_ts=999_000, runner_ts=2_000_000)
-            + _invocation_lines(pid=43, inv=1, epoch=12, root_ts=999_500, runner_ts=2_500_000)
-        )
-        + "\n"
-    )
-    path = _background_capture(tmp_path, 12)
-    _convert(monkeypatch, path)
-    assert json.loads(path.read_text())["metadata"]["clock_alignment"]["status"] == "unavailable"
-    assert "clock alignment skipped" in capsys.readouterr().err
-
-
-# The window that fits in time is a different run. Where the logs identify runs
-# at all, the capture's own run has to be among them: a sole surviving candidate
-# is still a candidate, and mapping onto it would publish one run's device
-# timeline against another run's Host clock.
-def test_background_capture_refuses_a_sole_window_from_another_run(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize(("pid", "inv"), [(42, 2), (43, 1), (42, False), (42, 0)])
+def test_background_capture_refuses_wrong_or_malformed_invocation(tmp_path, monkeypatch, capsys, pid, inv):
     log = tmp_path / "host_clock_alignment.42.log"
     log.write_text("\n".join(_invocation_lines(pid=42, inv=1, epoch=11, root_ts=999_000, runner_ts=2_000_000)) + "\n")
-    path = _background_capture(tmp_path, 12)
+    path = _background_capture(tmp_path, pid, inv)
     original = copy.deepcopy(json.loads(path.read_text()))
     _convert(monkeypatch, path)
     alignment = json.loads(path.read_text())["metadata"]["clock_alignment"]
-    assert alignment["status"] == "unavailable", "a capture was mapped onto another run's invocation"
-    assert "run_epoch" in alignment["reason"]
+    assert alignment["status"] == "unavailable"
+    assert "host_invocation" in alignment["reason"]
     assert "clock alignment skipped" in capsys.readouterr().err
     result = json.loads(path.read_text())
     result["metadata"].pop("clock_alignment")
@@ -574,56 +537,73 @@ def test_background_capture_refuses_a_sole_window_from_another_run(tmp_path, mon
     assert not sc.read_perf_data(path)["timeline_metadata"]["cross_domain_latency_available"]
 
 
-# A capture whose own process contributed no log must not be attributed to
-# another process's run just because that run's number happens to be the only
-# one supplied. Nothing in a capture names its process, so a candidate set the
-# pid and identity filters did not collapse is refused.
-def test_background_capture_refuses_a_candidate_domain_spanning_processes(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("duplicate", [0, 1, 2])
+def test_background_capture_refuses_ambiguous_window(tmp_path, monkeypatch, duplicate):
     log = tmp_path / "host_clock_alignment.42.log"
-    log.write_text(
-        "\n".join(
-            _invocation_lines(pid=42, inv=1, epoch=11, root_ts=999_000, runner_ts=2_000_000)
-            + _invocation_lines(pid=43, inv=1, epoch=12, root_ts=999_500, runner_ts=2_500_000)
-        )
-        + "\n"
-    )
-    path = _background_capture(tmp_path, 12)
+    lines = _invocation_lines(pid=42, inv=1, epoch=11, root_ts=999_000, runner_ts=2_000_000)
+    log.write_text("\n".join([*lines, lines[duplicate]]) + "\n")
+    path = _background_capture(tmp_path, 42, 1)
     _convert(monkeypatch, path)
-    alignment = json.loads(path.read_text())["metadata"]["clock_alignment"]
-    assert alignment["status"] == "unavailable", "a capture was attributed to another process's run"
-    assert "process" in alignment["reason"]
-    assert "clock alignment skipped" in capsys.readouterr().err
+    assert json.loads(path.read_text())["metadata"]["clock_alignment"]["status"] == "unavailable"
 
 
-# Logs written before the root span carried a run: absence of identity is not
-# contradiction, so such a capture keeps the containment behaviour it had.
-def test_background_capture_accepts_logs_without_run_identity(tmp_path, monkeypatch):
-    path, log = _artifacts(tmp_path)
+def test_background_capture_matches_log_without_native_identity(tmp_path, monkeypatch):
+    _, log = _artifacts(tmp_path)
     (tmp_path / "dispatch_identity.json").unlink()
-    raw = json.loads(path.read_text())
-    raw["metadata"]["collection"] = {
-        "run_epoch": 12,
-        "session_id": 1,
-        "processing_complete": True,
-        "metadata_complete": True,
-        "verdict": "published",
-    }
-    path.write_text(json.dumps(raw))
+    path = _background_capture(tmp_path, 42, 1)
     assert "run_epoch" not in log.read_text()
     _convert(monkeypatch, path)
-    assert json.loads(path.read_text())["metadata"]["clock_alignment"]["status"] == "bounded"
+    alignment = json.loads(path.read_text())["metadata"]["clock_alignment"]
+    assert alignment["status"] == "bounded"
+    assert alignment["host_identity"]["os_pid"] == 42 and alignment["host_identity"]["host_invocation"] == 1
 
 
-def test_native_alignment_matches_parent_dispatch_separately_from_device_epoch(tmp_path):
+def test_execution_without_host_invocation_never_uses_a_neighboring_log(tmp_path, monkeypatch):
+    path, _ = _artifacts(tmp_path)
+    raw = json.loads(path.read_text())
+    del raw["metadata"]["collection"]["host_invocation"]
+    path.write_text(json.dumps(raw))
+    _convert(monkeypatch, path)
+    alignment = json.loads(path.read_text())["metadata"]["clock_alignment"]
+    assert alignment["status"] == "unavailable"
+    assert "host_invocation" in alignment["reason"]
+    assert sc.read_perf_data(path)["tasks"][0]["execution_sequence"] == 7
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_supplied_placement_must_match_the_execution_host_invocation(tmp_path, missing):
+    path, _ = _artifacts(tmp_path)
+    raw, placement = sc._prepare_capture_clock_alignment(path)
+    assert placement is not None
+    if missing:
+        del raw["metadata"]["collection"]["host_invocation"]
+    else:
+        raw["metadata"]["collection"]["host_invocation"]["inv"] = 2
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="host_invocation"):
+        sc.read_perf_data(path, placement=placement)
+
+
+def test_saved_alignment_cannot_override_capture_identity(tmp_path, monkeypatch):
+    _artifacts(tmp_path)
+    path = _background_capture(tmp_path, 42, 1)
+    _convert(monkeypatch, path)
+    raw = json.loads(path.read_text())
+    raw["metadata"]["collection"]["host_invocation"]["pid"] = 43
+    path.write_text(json.dumps(raw))
+    assert not sc.read_perf_data(path)["timeline_metadata"]["cross_domain_latency_available"]
+
+
+def test_native_alignment_matches_parent_dispatch_separately_from_device_sequence(tmp_path):
     path, log = _artifacts(tmp_path)
     raw = json.loads(path.read_text())
-    raw["aicore_tasks"][0][6] = 19
+    raw["metadata"]["collection"] = {"execution_end": {"sequence": 2}, "host_invocation": {"pid": 42, "inv": 1}}
     path.write_text(json.dumps(raw))
     log.write_text(log.read_text().replace("generation=1", "generation=1 run_epoch=19"))
     enriched, placement = sc._prepare_capture_clock_alignment(path)
     assert placement is not None
     identity = enriched["metadata"]["clock_alignment"]["host_identity"]
-    assert identity["run_id"] == 1 and identity["run_epoch"] == 19
+    assert identity["run_id"] == 1 and "run_epoch" not in identity
     assert identity["os_pid"] == 42 and identity["host_invocation"] == 1
 
 

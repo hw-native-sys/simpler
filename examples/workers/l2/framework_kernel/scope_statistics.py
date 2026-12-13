@@ -89,7 +89,7 @@ def _check_scope_artifact(path: Path, runtime: str):
         ("(unknown):0", "end", 0, 0),
     ]
     assert [(r["site"], r["phase"], r["depth"], r["ring"]) for r in records] == expected, records
-    assert {r["run_epoch"] for r in records} == {0}, records
+    assert all("run_epoch" not in r for r in records), records
     for key in ("task_window_max", "heap_max", "dep_pool_max"):
         assert len(metadata[key]) == 4 and all(type(n) is int and n > 0 for n in metadata[key]), metadata
     assert metadata["tensormap_max"] > 0, metadata

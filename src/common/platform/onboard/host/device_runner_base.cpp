@@ -372,8 +372,7 @@ DeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepared, 
     if (transaction.progress == LaunchProgress::NotStarted) {
         if (!outcome.prepared->diagnostic_window_open)
             withdraw_unlaunched_collectors_for_run(
-                outcome.prepared->dfx, outcome.prepared->identity.run_epoch,
-                outcome.prepared->kernel_args.args.dfx_recording_key
+                outcome.prepared->dfx, outcome.prepared->kernel_args.args.dfx_recording_key
             );
         bool caller_retired = false;
         try {
@@ -3636,10 +3635,10 @@ void DeviceRunnerBase::publish_host_phase_run_to_collector(uint32_t pipeline_slo
     chip_swimlane_collector_.set_host_orchestrated(run.host_orchestrated);
 }
 
-void DeviceRunnerBase::publish_host_phase_records_to_swimlane(uint32_t pipeline_slot, uint64_t chip_recording_key) {
+void DeviceRunnerBase::publish_host_phase_records_to_swimlane(uint32_t pipeline_slot, uint64_t recording_key) {
     if (pipeline_slot >= host_phase_runs_.size()) return;
     const simpler::dfx::HostPhaseRecordStore &records = host_phase_runs_[pipeline_slot].records;
-    if (records.finished()) chip_swimlane_collector_.set_host_phase_records_for_run(chip_recording_key, records);
+    if (records.finished()) chip_swimlane_collector_.set_host_phase_records_for_run(recording_key, records);
 }
 
 // =============================================================================
@@ -4287,12 +4286,6 @@ int DeviceRunnerBase::ensure_device_run_result_region(
     return 0;
 }
 
-// The terminal bank a run publishes into is the one its epoch acquired, not the
-// one its run-resource set is numbered. The banks are a fixed device resource
-// and the sets are as many as the grant allows, so the two counts need not agree
-// for either to be correct: a run that finds no free bank keeps its diagnostic
-// and asks again next round, and the banks come back as runs retire.
-
 int DeviceRunnerBase::bind_dfx_execution(KernelArgs &args, uint32_t features) {
     args.dfx_enabled_features = features;
     if (features == 0) {
@@ -4375,19 +4368,19 @@ int DeviceRunnerBase::settle_dfx_execution(PreparedExecution &prepared, bool dev
     return accepted ? 0 : PTO_RUNTIME_ERR_INTERNAL;
 }
 
-uint64_t DeviceRunnerBase::arm_chip_swimlane_run_terminal_bank(uint64_t run_epoch) {
+uint64_t DeviceRunnerBase::arm_chip_swimlane_run_terminal_bank(uint64_t recording_key) {
     // Zero means "publish no snapshot". Every path that cannot resolve a bank —
     // swimlane off, collector not initialized, no free bank, no run identity —
     // returns it rather than letting the device derive an address.
-    const int bank = chip_swimlane_collector_.acquire_run_terminal_bank(run_epoch);
+    const int bank = chip_swimlane_collector_.acquire_run_terminal_bank(recording_key);
     if (bank < 0) return 0;
-    void *armed = chip_swimlane_collector_.arm_run_terminal_bank(static_cast<uint32_t>(bank), run_epoch);
+    void *armed = chip_swimlane_collector_.arm_run_terminal_bank(static_cast<uint32_t>(bank), recording_key);
     if (armed == nullptr) {
         // The acquire above took the bank and nothing was armed into it, so no
         // producer can reach that address and the credit is proved free. Keeping
         // it would retire one of the three banks per failed arm, and the run
         // publishing no snapshot is already the reported outcome.
-        chip_swimlane_collector_.release_run_terminal_bank(run_epoch);
+        chip_swimlane_collector_.release_run_terminal_bank(recording_key);
         return 0;
     }
     return reinterpret_cast<uint64_t>(armed);
@@ -6027,7 +6020,7 @@ bool DeviceRunnerBase::classify_joined_diagnostic_run(
 }
 
 bool DeviceRunnerBase::every_enabled_owner_can_admit(
-    const DfxRunConfig &dfx, uint64_t run_epoch, const char **declined_by
+    const DfxRunConfig &dfx, uint64_t recording_key, const char **declined_by
 ) const {
     // Read as one answer per owner, and the conjunction of all of them. Three
     // terms make up each: that the owner can tell two runs apart at all, that
@@ -6065,7 +6058,7 @@ bool DeviceRunnerBase::every_enabled_owner_can_admit(
             *declined_by = "ArgsDump has no retained admission free";
             return false;
         }
-        if (!dump_collector_.can_take_run_terminal_bank(run_epoch)) {
+        if (!dump_collector_.can_take_run_terminal_bank(recording_key)) {
             *declined_by = "ArgsDump has no terminal bank for this run";
             return false;
         }
@@ -6079,7 +6072,7 @@ bool DeviceRunnerBase::every_enabled_owner_can_admit(
             *declined_by = "PMU has no retained admission free";
             return false;
         }
-        if (!pmu_collector_.can_take_run_terminal_bank(run_epoch)) {
+        if (!pmu_collector_.can_take_run_terminal_bank(recording_key)) {
             *declined_by = "PMU has no terminal bank for this run";
             return false;
         }
@@ -6087,7 +6080,7 @@ bool DeviceRunnerBase::every_enabled_owner_can_admit(
     // dep_gen's device side exists only where the graph is built on the device,
     // and the collector itself lives on the arch runner — so both the
     // host-orch question and the capacity one are answered through the hook.
-    if (dfx.dep_gen_enabled && !dep_gen_can_admit_joined_run(run_epoch)) {
+    if (dfx.dep_gen_enabled && !dep_gen_can_admit_joined_run(recording_key)) {
         *declined_by = "DepGen cannot admit this run beside the one ahead of it";
         return false;
     }
@@ -6100,7 +6093,7 @@ bool DeviceRunnerBase::every_enabled_owner_can_admit(
             *declined_by = "ScopeStats has no retained admission free";
             return false;
         }
-        if (!scope_stats_collector_.can_take_run_terminal_bank(run_epoch)) {
+        if (!scope_stats_collector_.can_take_run_terminal_bank(recording_key)) {
             *declined_by = "ScopeStats has no terminal bank for this run";
             return false;
         }
@@ -6109,21 +6102,22 @@ bool DeviceRunnerBase::every_enabled_owner_can_admit(
 }
 
 void DeviceRunnerBase::resolve_run_terminal_banks(
-    const DfxRunConfig &dfx, uint64_t run_epoch, KernelArgsHelper &kernel_args
+    const DfxRunConfig &dfx, uint64_t recording_key, KernelArgsHelper &kernel_args
 ) const {
     // Written unconditionally, including the zeroes: the fields mean "this
     // run's bank", and argument storage is reused across runs, so a field left
     // alone would hand a successor its predecessor's address.
     kernel_args.args.args_dump_run_terminal_bank =
-        dfx.dump_args_enabled() ? dump_collector_.run_terminal_bank_address(run_epoch) : 0;
-    kernel_args.args.pmu_run_terminal_bank = dfx.pmu_enabled ? pmu_collector_.run_terminal_bank_address(run_epoch) : 0;
-    kernel_args.args.dep_gen_run_terminal_bank = dfx.dep_gen_enabled ? dep_gen_run_terminal_bank(run_epoch) : 0;
+        dfx.dump_args_enabled() ? dump_collector_.run_terminal_bank_address(recording_key) : 0;
+    kernel_args.args.pmu_run_terminal_bank =
+        dfx.pmu_enabled ? pmu_collector_.run_terminal_bank_address(recording_key) : 0;
+    kernel_args.args.dep_gen_run_terminal_bank = dfx.dep_gen_enabled ? dep_gen_run_terminal_bank(recording_key) : 0;
     kernel_args.args.scope_stats_run_terminal_bank =
-        dfx.scope_stats_enabled ? scope_stats_collector_.run_terminal_bank_address(run_epoch) : 0;
+        dfx.scope_stats_enabled ? scope_stats_collector_.run_terminal_bank_address(recording_key) : 0;
 }
 
 int DeviceRunnerBase::start_shared_collectors_for_run(
-    const DfxRunConfig &dfx, uint64_t run_epoch, const RunLocalDfxMetadata &run_metadata, DiagnosticAdmission *admission
+    const DfxRunConfig &dfx, const RunLocalDfxMetadata &run_metadata, DiagnosticAdmission *admission
 ) {
     // Read before the first owner is asked. A release that lands between this
     // read and a caller's wait has already advanced past it, so the caller
@@ -6150,13 +6144,12 @@ int DeviceRunnerBase::start_shared_collectors_for_run(
     struct RollbackGuard {
         DeviceRunnerBase *self;
         const DfxRunConfig &dfx;
-        uint64_t run_epoch;
-        uint64_t chip_recording_key;
+        uint64_t recording_key;
         const bool *done;
         ~RollbackGuard() {
-            if (!*done) self->undo_admission_attempt(dfx, run_epoch, chip_recording_key);
+            if (!*done) self->undo_admission_attempt(dfx, recording_key);
         }
-    } rollback{this, dfx, run_epoch, run_metadata.dfx_recording_key, &admitted_all};
+    } rollback{this, dfx, run_metadata.dfx_recording_key, &admitted_all};
 
     // Open each enabled collector's window and start its mgmt + poll threads
     // now, just before kernels launch. Both halves belong here: begin_run()
@@ -6172,7 +6165,7 @@ int DeviceRunnerBase::start_shared_collectors_for_run(
         if (!chip_swimlane_collector_.run_begin_execution(
                 run_metadata.dfx_recording_key, dfx.output_prefix, dfx.chip_swimlane_level, run_metadata.core_types,
                 run_metadata.core_type_count, run_metadata.host_orchestrated, run_metadata.artifact_identity, &why,
-                run_epoch
+                run_metadata.host_invocation
             )) {
             decline("chip_swimlane");
             return PTO_RUNTIME_ERR_INTERNAL;
@@ -6213,7 +6206,7 @@ int DeviceRunnerBase::start_shared_collectors_for_run(
         // drop a predecessor's rows.
         if (pmu_collector_.retains_runs()) {
             // Reader shards before admission, and only here: admitting a run
-            // waits for every shard to acknowledge the new epoch table, and a
+            // waits for every shard to acknowledge the new recording table, and a
             // shard that has not been spawned cannot acknowledge anything.
             pmu_collector_.start(thread_factory);
             if (!pmu_collector_.run_begin(
@@ -6269,9 +6262,7 @@ int DeviceRunnerBase::start_shared_collectors_for_run(
     return 0;
 }
 
-void DeviceRunnerBase::undo_admission_attempt(
-    const DfxRunConfig &dfx, uint64_t run_epoch, uint64_t chip_recording_key
-) noexcept {
+void DeviceRunnerBase::undo_admission_attempt(const DfxRunConfig &dfx, uint64_t recording_key) noexcept {
     bool restored = false;
     {
         // Giving an owner's slot back restores the state every waiter already
@@ -6282,7 +6273,7 @@ void DeviceRunnerBase::undo_admission_attempt(
         // undoing an attempt is the thread that made it; a release on any other
         // thread still advances past this attempt's snapshot.
         simpler::dfx::credit::DiagnosticCreditSignal::SuppressSelfNotify quiet;
-        restored = withdraw_unlaunched_collectors_for_run(dfx, run_epoch, chip_recording_key);
+        restored = withdraw_unlaunched_collectors_for_run(dfx, recording_key);
     }
     // An owner that could not give its slot back restored nothing: it
     // quarantined this run or is fatal, and the capacity every waiter last
@@ -6294,7 +6285,7 @@ void DeviceRunnerBase::undo_admission_attempt(
 }
 
 bool DeviceRunnerBase::withdraw_unlaunched_collectors_for_run(
-    const DfxRunConfig &dfx, uint64_t /*run_epoch*/, uint64_t recording_key
+    const DfxRunConfig &dfx, uint64_t recording_key
 ) noexcept {
     // Only for a launch that submitted nothing. `start_shared_collectors_for_run`
     // admits a run into a retained slot before any submission, so a transaction
@@ -6319,7 +6310,7 @@ bool DeviceRunnerBase::withdraw_unlaunched_collectors_for_run(
     }
     if (dfx.pmu_enabled && !pmu_collector_.recorded_window_open(recording_key)) {
         // Unconditional on purpose: the lease drops a reference only for an
-        // epoch that holds one, so a run refused before the acquire ran and a
+        // recording that holds one, so a run refused before the acquire ran and a
         // run whose acquire failed both give back nothing here.
         try {
             pmu_lease_.release(recording_key);
@@ -6474,9 +6465,9 @@ void DeviceRunnerBase::write_host_phase_records_artifact(const std::string &outp
 }
 
 int DeviceRunnerBase::close_args_dump_run_boundary(
-    const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+    const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
 ) {
-    if (dump_collector_.recorded_window_open(run_epoch)) return 0;
+    if (dump_collector_.recorded_window_open(recording_key)) return 0;
     if (!dump_collector_.retains_runs()) {
         return dump_collector_.close_ordinary_run(device_execution_complete || device_producers_stopped);
     }
@@ -6495,26 +6486,26 @@ int DeviceRunnerBase::close_args_dump_run_boundary(
     // Non-zero when the close could not prove this run's published buffers were
     // processed into host-owned storage inside its execution claim. That is an
     // ownership failure, not a file annotation, so it travels out of here.
-    const int rc = dump_collector_.run_close(run_epoch, device_execution_complete);
+    const int rc = dump_collector_.run_close(recording_key, device_execution_complete);
     simpler::dfx::runs::settle_failed_run_terminal_bank(
-        dump_collector_, run_epoch, device_execution_complete, device_producers_stopped
+        dump_collector_, recording_key, device_execution_complete, device_producers_stopped
     );
     return rc;
 }
 
 void DeviceRunnerBase::close_pmu_run_boundary(
-    const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+    const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
 ) {
-    if (pmu_collector_.recorded_window_open(run_epoch)) return;
+    if (pmu_collector_.recorded_window_open(recording_key)) return;
     // The lease covers the device-side counting window, which this boundary
     // ends; the host-side writing that follows touches no PMU register. A
     // successor already past its own open holds its own reference, so the
     // channel survives this release for as long as any run still counts.
     struct LeaseRelease {
         AicorePmuLease *lease;
-        uint64_t epoch;
-        ~LeaseRelease() { lease->release(epoch); }
-    } lease_release{&pmu_lease_, run_epoch};
+        uint64_t key;
+        ~LeaseRelease() { lease->release(key); }
+    } lease_release{&pmu_lease_, recording_key};
 
     if (!pmu_collector_.retains_runs()) {
         pmu_collector_.quiesce();
@@ -6531,14 +6522,14 @@ void DeviceRunnerBase::close_pmu_run_boundary(
     // recovery path clears it, and a producer may then never have reached its
     // own close.
     (void)dfx;
-    pmu_collector_.run_close(run_epoch, device_execution_complete);
+    pmu_collector_.run_close(recording_key, device_execution_complete);
     simpler::dfx::runs::settle_failed_run_terminal_bank(
-        pmu_collector_, run_epoch, device_execution_complete, device_producers_stopped
+        pmu_collector_, recording_key, device_execution_complete, device_producers_stopped
     );
 }
 
 void DeviceRunnerBase::close_scope_stats_run_boundary(
-    const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+    const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
 ) {
     if (!scope_stats_collector_.retains_runs()) {
         scope_stats_collector_.close_ordinary_run(
@@ -6552,15 +6543,14 @@ void DeviceRunnerBase::close_scope_stats_run_boundary(
     // this run's fence and is the whole of this collector's completion proof:
     // without it nothing shared is read and the run produces no artifact.
     (void)dfx;
-    scope_stats_collector_.run_close(run_epoch, device_execution_complete);
+    scope_stats_collector_.run_close(recording_key, device_execution_complete);
     simpler::dfx::runs::settle_failed_run_terminal_bank(
-        scope_stats_collector_, run_epoch, device_execution_complete, device_producers_stopped
+        scope_stats_collector_, recording_key, device_execution_complete, device_producers_stopped
     );
 }
 
 int DeviceRunnerBase::teardown_shared_collectors_after_run(
-    const DfxRunConfig &dfx, uint32_t pipeline_slot, uint64_t /*run_epoch*/, uint64_t recording_key,
-    bool device_execution_complete
+    const DfxRunConfig &dfx, uint32_t pipeline_slot, uint64_t recording_key, bool device_execution_complete
 ) {
     // Tear down collectors. stop() joins mgmt then collector in the only safe
     // order (mgmt's final-drain pass into L2 has poll as its consumer).

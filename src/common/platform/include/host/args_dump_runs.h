@@ -42,10 +42,8 @@ namespace simpler::dfx::args_dump {
 
 using simpler::dfx::runs::kErrorMsgBytes;
 
-// How many `args.<token>.bin` / `args_dump.json.<token>.tmp` name pairs one
-// epoch will try before refusing the run. A run epoch is process-unique, so an
-// ordinary repeated run takes the first candidate; the sweep exists only for a
-// destination two processes reach with the same epoch number.
+// Recording ordinals are local to each DFX service. Independent services
+// sharing a destination can try the same payload and manifest names.
 inline constexpr int kMaxOutputTokenCandidates = 16;
 
 /** Why a retained ArgsDump run's output says what it says. */
@@ -253,12 +251,12 @@ classify(const CutProofs &cut, const RecordProofs &rec, const HostLoss &loss, ui
  */
 class ErrorSummary {
 public:
-    void record(uint64_t epoch, Verdict v, const char *detail) {
+    void record(uint64_t recording_key, Verdict v, const char *detail) {
         std::scoped_lock lk(mu_);
         counts_[static_cast<size_t>(v)]++;
-        if (verdict_publishes(v) && epoch > highest_published_) highest_published_ = epoch;
+        if (verdict_publishes(v) && recording_key > highest_published_) highest_published_ = recording_key;
         if (verdict_succeeds(v)) return;
-        note_error_locked(epoch, v, detail);
+        note_error_locked(recording_key, v, detail);
     }
 
     void record_fatal(const char *detail) {
@@ -271,12 +269,12 @@ public:
     }
 
     /** A buffer arrived for an epoch that is sealed or was never admitted. */
-    void record_unknown_epoch(uint64_t buffer_epoch, uint64_t records) {
+    void record_unknown_recording(uint64_t buffer_key, uint64_t records) {
         std::scoped_lock lk(mu_);
-        unknown_epoch_buffers_++;
-        unknown_epoch_records_ += records;
+        unknown_recording_buffers_++;
+        unknown_recording_records_ += records;
         error_recorded_ = true;
-        if (first_unknown_epoch_ == 0) first_unknown_epoch_ = buffer_epoch;
+        if (first_unknown_key_ == 0) first_unknown_key_ = buffer_key;
     }
 
     bool has_error() const {
@@ -309,12 +307,12 @@ public:
         );
         if (n < 0) return {};
         size_t used = static_cast<size_t>(n) < sizeof(buf) ? static_cast<size_t>(n) : sizeof(buf) - 1;
-        if (unknown_epoch_buffers_ != 0 && used < sizeof(buf)) {
+        if (unknown_recording_buffers_ != 0 && used < sizeof(buf)) {
             const int k = std::snprintf(
                 buf + used, sizeof(buf) - used, "; %llu buffer(s) for no open epoch (first %llu, %llu records)",
-                static_cast<unsigned long long>(unknown_epoch_buffers_),
-                static_cast<unsigned long long>(first_unknown_epoch_),
-                static_cast<unsigned long long>(unknown_epoch_records_)
+                static_cast<unsigned long long>(unknown_recording_buffers_),
+                static_cast<unsigned long long>(first_unknown_key_),
+                static_cast<unsigned long long>(unknown_recording_records_)
             );
             if (k > 0) used += static_cast<size_t>(k);
         }
@@ -325,11 +323,10 @@ public:
             );
             if (k > 0) used += static_cast<size_t>(k);
         }
-        if (error_recorded_ && first_error_epoch_ != 0 && used < sizeof(buf)) {
+        if (error_recorded_ && first_error_key_ != 0 && used < sizeof(buf)) {
             std::snprintf(
                 buf + used, sizeof(buf) - used, "; first failed run %llu (%s): %s",
-                static_cast<unsigned long long>(first_error_epoch_), verdict_name(first_error_verdict_),
-                first_error_msg_
+                static_cast<unsigned long long>(first_error_key_), verdict_name(first_error_verdict_), first_error_msg_
             );
         }
         return {buf};
@@ -348,7 +345,7 @@ public:
         uint64_t counter_exhausted{0};
         uint64_t name_unavailable{0};
         uint64_t fatal{0};
-        uint64_t unknown_epoch_buffers{0};
+        uint64_t unknown_recording_buffers{0};
     };
     Counts counts() const {
         std::scoped_lock lk(mu_);
@@ -364,7 +361,7 @@ public:
         c.counter_exhausted = count_of(Verdict::CounterExhausted);
         c.name_unavailable = count_of(Verdict::NameUnavailable);
         c.fatal = fatal_;
-        c.unknown_epoch_buffers = unknown_epoch_buffers_;
+        c.unknown_recording_buffers = unknown_recording_buffers_;
         return c;
     }
 
@@ -375,10 +372,10 @@ private:
         return static_cast<unsigned long long>(counts_[static_cast<size_t>(v)]);
     }
 
-    void note_error_locked(uint64_t epoch, Verdict v, const char *detail) {
+    void note_error_locked(uint64_t recording_key, Verdict v, const char *detail) {
         error_recorded_ = true;
-        if (first_error_epoch_ != 0) return;
-        first_error_epoch_ = epoch;
+        if (first_error_key_ != 0) return;
+        first_error_key_ = recording_key;
         first_error_verdict_ = v;
         if (detail != nullptr) std::snprintf(first_error_msg_, sizeof(first_error_msg_), "%s", detail);
     }
@@ -387,11 +384,11 @@ private:
     std::array<uint64_t, kVerdictCount> counts_{};
     uint64_t fatal_{0};
     uint64_t highest_published_{0};
-    uint64_t unknown_epoch_buffers_{0};
-    uint64_t unknown_epoch_records_{0};
-    uint64_t first_unknown_epoch_{0};
+    uint64_t unknown_recording_buffers_{0};
+    uint64_t unknown_recording_records_{0};
+    uint64_t first_unknown_key_{0};
     bool error_recorded_{false};
-    uint64_t first_error_epoch_{0};
+    uint64_t first_error_key_{0};
     Verdict first_error_verdict_{Verdict::Published};
     char first_error_msg_[kErrorMsgBytes]{};
     char fatal_msg_[kErrorMsgBytes]{};
@@ -402,14 +399,8 @@ private:
 // ---------------------------------------------------------------------------
 
 /**
- * One epoch's exclusively owned output names.
- *
- * A run epoch is minted by a process-local counter, so it is unique within a
- * process and not across processes: reserving only the payload name would
- * still leave two writers able to truncate or rename each other's temporary
- * manifest. So the reservation owns the *pair*, and the payload is afterwards
- * opened for append only — it is never truncated, which is what keeps an
- * in-progress run from touching a published pair.
+ * The payload and temporary manifest share one exclusive reservation.
+ * The writer opens the payload for append and publishes by manifest rename.
  */
 struct OutputToken {
     std::string payload_name;   // what the manifest's `bin_file` names
@@ -428,21 +419,21 @@ inline bool create_exclusive(const std::string &path) {
 }
 
 /**
- * Reserve an exclusive payload + temporary-manifest pair for one epoch.
+ * Reserve an exclusive payload + temporary-manifest pair for one recording.
  *
  * Both names must be free for a candidate to be taken; a candidate that
  * created one of the two removes **the file it just created** before moving
  * on, which is the only removal this collector ever performs — a file it made
  * microseconds earlier, that was never published and that nothing names.
  */
-inline bool reserve_output_token(const std::filesystem::path &run_dir, uint64_t run_epoch, OutputToken *out) {
+inline bool reserve_output_token(const std::filesystem::path &run_dir, uint64_t recording_ordinal, OutputToken *out) {
     if (out == nullptr) return false;
     char suffix[64];
     for (int n = 0; n < kMaxOutputTokenCandidates; n++) {
         if (n == 0) {
-            std::snprintf(suffix, sizeof(suffix), "e%llu", static_cast<unsigned long long>(run_epoch));
+            std::snprintf(suffix, sizeof(suffix), "e%llu", static_cast<unsigned long long>(recording_ordinal));
         } else {
-            std::snprintf(suffix, sizeof(suffix), "e%llu.%d", static_cast<unsigned long long>(run_epoch), n);
+            std::snprintf(suffix, sizeof(suffix), "e%llu.%d", static_cast<unsigned long long>(recording_ordinal), n);
         }
         OutputToken token;
         token.payload_name = std::string("args.") + suffix + ".bin";

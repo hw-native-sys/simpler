@@ -50,7 +50,7 @@
  *            "ring":int,"task_window_start":int,"task_window_end":int,
  *            "heap_start":uint,"heap_end":uint,
  *            "dep_pool_start":int,"dep_pool_end":int,
- *            "tensormap":int,"run_epoch":uint,"buf_seq":uint}
+ *            "tensormap":int,"buf_seq":uint}
  */
 
 #pragma once
@@ -200,7 +200,8 @@ public:
     // Clear the host collection window after the preceding run is settled.
     // Producer counters and a carried buffer's identity belong to device init;
     // admission does not read or write their device storage.
-    void begin_run(uint64_t run_epoch, const simpler::dfx::scope_stats_runs::CapacityMetadata *capacities = nullptr);
+    void
+    begin_run(uint64_t recording_key, const simpler::dfx::scope_stats_runs::CapacityMetadata *capacities = nullptr);
 
     // Device pointer to the ScopeStatsDataHeader. Set
     // kernel_args.scope_stats_data_base to this after init().
@@ -247,17 +248,13 @@ public:
     }
 
     /**
-     * Collected records, each carrying the run that produced it.
-     *
-     * Returned by value because the collector thread appends concurrently. A
-     * record's `run_epoch` is the one stamped on the device buffer it was
-     * copied from, so grouping by it attributes records to runs without relying
-     * on the collector having been cleared between them.
+     * Snapshot of the host-owned records. Each keeps its buffer's
+     * recording key after the device reuses that buffer.
      */
     std::vector<CollectedScopeStatsRecord> collected_records() const;
 
-    /** How many collected records belong to `run_epoch`. */
-    size_t collected_for_run(uint64_t run_epoch) const;
+    /** How many collected records belong to `recording_key`. */
+    size_t collected_for_run(uint64_t recording_key) const;
 
     // --- Cross-run retention -------------------------------------------------
     //
@@ -272,15 +269,15 @@ public:
 
     /** Open one lifetime window outside capture; its fixed tag may recur on replay. */
     bool begin_recorded_window(
-        uint64_t run_epoch, const std::string &output_prefix,
+        uint64_t recording_key, const std::string &output_prefix,
         const simpler::dfx::scope_stats_runs::CapacityMetadata &capacities
     );
     /** After producer stop, settle pool readers; writer failure remains diagnostic loss. */
-    int close_recorded_window(uint64_t run_epoch);
+    int close_recorded_window(uint64_t recording_key);
     int close_execution_window(uint64_t key);
     simpler::dfx::PublishResult publish_execution(const DfxExecutionEndRecord &end);
     bool settle_execution_end(uint64_t key, const DfxExecutionEndRecord &end);
-    bool recorded_window_open(uint64_t run_epoch) const;
+    bool recorded_window_open(uint64_t recording_key) const;
     bool recorded_windows_open() const;
 
     /**
@@ -323,7 +320,7 @@ public:
      * never admitted, its admission was refused, or retention is off — which is
      * what the device reads as "publish no accounting".
      */
-    uint64_t run_terminal_bank_address(uint64_t run_epoch) const;
+    uint64_t run_terminal_bank_address(uint64_t recording_key) const;
 
     /**
      * Whether this run could take a terminal bank right now.
@@ -334,21 +331,21 @@ public:
      * accounting its diagnostic exists to produce; the banks come back as the
      * runs ahead of it report.
      */
-    bool can_take_run_terminal_bank(uint64_t run_epoch) const {
-        if (run_epoch == 0) return false;
-        if (run_terminal_bank_address(run_epoch) != 0) return true;
+    bool can_take_run_terminal_bank(uint64_t recording_key) const {
+        if (recording_key == 0) return false;
+        if (run_terminal_bank_address(recording_key) != 0) return true;
         return terminal_banks_.can_reserve();
     }
 
     /**
-     * Give back the bank `run_epoch` holds without reading it, on proof that
+     * Give back the bank `recording_key` holds without reading it, on proof that
      * every producer that could write into it has terminated.
      *
      * For a run whose completion was never observed: its accounting is settled
      * by `run_close` on the completion path alone, so here the bank holds
      * whatever its producers managed before the failure. None of it is read —
      * no consumer waits on it, the host never copies it, and an entry that
-     * outlives this epoch is counted as foreign by the next occupant, whose
+     * outlives this recording is counted as foreign by the next occupant, whose
      * reconciliation compares each entry against its own run identity. So the
      * storage is free and the host copies this run quarantined are untouched:
      * they are the reader threads' to release at the join, which this proof
@@ -360,7 +357,7 @@ public:
      * observable that way. Without it the quarantine keeps the bank, because a
      * producer may still be writing into it.
      */
-    void discard_run_terminal_bank(uint64_t run_epoch);
+    void discard_run_terminal_bank(uint64_t recording_key);
 
     /**
      * Whether a further run could be admitted to the retained path.
@@ -414,7 +411,7 @@ public:
      * where an over-lenient one would retry until its deadline.
      */
     bool run_begin(
-        uint64_t run_epoch, const std::string &output_prefix, simpler::dfx::runs::AdmissionRefusal *why = nullptr,
+        uint64_t recording_key, const std::string &output_prefix, simpler::dfx::runs::AdmissionRefusal *why = nullptr,
         const simpler::dfx::scope_stats_runs::CapacityMetadata *capacities = nullptr
     );
 
@@ -427,10 +424,10 @@ public:
      * artifact at all: nothing shared is read, the host copies are quarantined
      * until the existing collector-thread join, and a sticky error is recorded.
      */
-    void run_close(uint64_t run_epoch, bool device_execution_complete);
+    void run_close(uint64_t recording_key, bool device_execution_complete);
 
     /** Give an admitted run's slot back when its launch submitted nothing. */
-    void abandon_run(uint64_t run_epoch);
+    void abandon_run(uint64_t recording_key);
 
     /** Wait for every closed run to be published. False when any run failed. */
     bool flush_retained_runs(int timeout_ms, std::string *error);
@@ -481,14 +478,14 @@ private:
     mutable std::mutex records_mutex_;
     // A required producer must initialize this run before ordinary/unmapped
     // export. Zero also permits a producerless runtime's metadata-only artifact.
-    uint64_t expected_producer_epoch_ = 0;
+    uint64_t expected_recording_key_ = 0;
     simpler::dfx::scope_stats_runs::DeviceSnapshot device_snapshot_{};
     // Owned at admission; an unproven close must not refresh the live header.
     simpler::dfx::scope_stats_runs::CapacityMetadata ordinary_capacities_{};
     bool ordinary_stop_unproved_ = false;
     // Bound by begin_run, including producerless runs; direct legacy collectors
     // without an admission retain their existing identity-observation behavior.
-    std::optional<uint64_t> ordinary_run_epoch_;
+    std::optional<uint64_t> ordinary_recording_key_;
     std::optional<DfxExecutionEndRecord> ordinary_execution_end_;
     uint64_t ordinary_execution_buffers_{0};
     uint64_t total_collected_ = 0;
@@ -510,7 +507,7 @@ private:
      * artifact's bytes must not change.
      */
     struct RunReceipts {
-        uint64_t run_epoch{0};
+        uint64_t recording_key{0};
         bool open{false};
         bool live{false};
         uint64_t published_through{0};
@@ -533,15 +530,15 @@ private:
     // Records that arrived stamped with a run this collector holds no open
     // receipts for — a run already sealed, or one it never admitted. Reported,
     // never folded into another run's totals.
-    uint64_t foreign_epoch_records_ = 0;
+    uint64_t foreign_recording_records_ = 0;
     // One-shot, so the receive path logs once rather than per record.
-    bool foreign_epoch_reported_ = false;
+    bool foreign_recording_reported_ = false;
     // Set by the receive path under `records_mutex_` and drained by the
     // boundary, which is where the sticky error channel can be reached:
     // `note_host_failure` takes `retained_mu_`, and the receive path must not
     // hold both. Counting alone is not a reported loss, so this is what turns
     // it into one.
-    bool foreign_epoch_pending_report_ = false;
+    bool foreign_recording_pending_report_ = false;
 
     /**
      * Turn a pending foreign-record observation into this collector's sticky
@@ -549,15 +546,15 @@ private:
      *
      * Safe to call with no observation pending; it is a no-op then.
      */
-    void report_foreign_epoch_records() noexcept;
+    void report_foreign_recording_records() noexcept;
 
-    /** Claim `run_epoch` its own receipts. False when every entry is in use. */
-    bool open_run_receipts(uint64_t run_epoch, bool live);
+    /** Claim `recording_key` its own receipts. False when every entry is in use. */
+    bool open_run_receipts(uint64_t recording_key, bool live);
     simpler::dfx::scope_stats_runs::ExecutionReceipt *execution_receipt(RunReceipts &owner, uint64_t sequence);
     /** Hand one run its receipts and close its entry. */
-    bool take_run_receipts(uint64_t run_epoch, simpler::dfx::scope_stats_runs::RunExport *into);
+    bool take_run_receipts(uint64_t recording_key, simpler::dfx::scope_stats_runs::RunExport *into);
     /** Release one run's receipts without publishing them. */
-    void drop_run_receipts(uint64_t run_epoch);
+    void drop_run_receipts(uint64_t recording_key);
     uint64_t recovered_current_buf_ = 0;
     uint64_t recovered_current_total_ = 0;
 
@@ -610,7 +607,7 @@ private:
         SlotState state{SlotState::Free};
         bool recorded_window{false};
         std::optional<DfxExecutionEndRecord> program_execution_end;
-        uint64_t run_epoch{0};
+        uint64_t recording_key{0};
         std::string output_dir;
         std::filesystem::path recording_dir;
         simpler::dfx::scope_stats_runs::CapacityMetadata capacities;
@@ -651,14 +648,14 @@ private:
     bool recover_unpublished_buffer_checked();
 
     bool open_run_slot(
-        uint64_t run_epoch, const std::string &output_prefix, simpler::dfx::runs::AdmissionRefusal *why,
+        uint64_t recording_key, const std::string &output_prefix, simpler::dfx::runs::AdmissionRefusal *why,
         const simpler::dfx::scope_stats_runs::CapacityMetadata *capacities, bool recorded_window
     );
 
     /** `run_close`'s body, wrapped by the boundary's exception guard. */
-    void run_close_locked_path(uint64_t run_epoch, bool device_execution_complete);
+    void run_close_locked_path(uint64_t recording_key, bool device_execution_complete);
 
-    void quarantine_locked(uint64_t run_epoch, const char *detail);
+    void quarantine_locked(uint64_t recording_key, const char *detail);
     void writer_loop();
     void ensure_writer_started();
     void stop_writer();

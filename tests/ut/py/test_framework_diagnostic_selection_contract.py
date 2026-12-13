@@ -54,17 +54,17 @@ def _write(folder, runtime, level, event, sequence):
     task = hbg_sub_task(1, 0) if runtime == "host_build_graph" else tmr_task(1, 0)
     capture = Capture(runtime=runtime, level=level)
     if level == 1:
-        capture.aicore_task(task_id=task, start=120, end=180, run_epoch=0)
+        capture.aicore_task(task_id=task, start=120, end=180)
     else:
-        capture.task(task_id=task, start=120, end=180, run_epoch=0)
+        capture.task(task_id=task, start=120, end=180)
     if level >= 3:
-        capture.sched_phase(phase=sorted(legal_phase_names(runtime, "aicpu"))[0], start=100, end=200, run_epoch=0)
+        capture.sched_phase(phase=sorted(legal_phase_names(runtime, "aicpu"))[0], start=100, end=200)
     raw = capture.build()
     raw["metadata"]["collection"] = {"execution_end": {"sequence": sequence, "status": 0, "dropped_records": 0}}
     (folder / "chip_swimlane_records.json").write_text(json.dumps(raw))
     with (folder / "pmu.csv").open("w", newline="") as out:
         writer = csv.writer(out)
-        writer.writerow(["event_type", "run_epoch", "pmu_total_cycles", "execution_sequence"])
+        writer.writerow(["event_type", "recording_key", "pmu_total_cycles", "execution_sequence"])
         writer.writerow([event, 100 + sequence, 123, sequence])
 
 
@@ -85,12 +85,12 @@ def test_canonical_reader_accepts_per_call_selections(consumer, exports):
 def test_off_call_rejects_retained_swimlane_form_without_fixed_files(consumer, exports):
     retained = exports / "3/swimlane-0"
     retained.mkdir()
-    capture = Capture(runtime="host_build_graph", level=1).aicore_task(
-        task_id=hbg_sub_task(1, 0), start=120, end=180, run_epoch=13
-    )
+    capture = Capture(runtime="host_build_graph", level=1).aicore_task(task_id=hbg_sub_task(1, 0), start=120, end=180)
     artifact = retained / "records_e13.json"
-    artifact.write_text(json.dumps(capture.build()))
-    assert {task["run_epoch"] for task in read_perf_data(artifact)["tasks"]} == {13}
+    raw = capture.build()
+    raw["metadata"]["collection"] = {"execution_end": {"sequence": 13, "status": 0, "dropped_records": 0}}
+    artifact.write_text(json.dumps(raw))
+    assert {task["execution_sequence"] for task in read_perf_data(artifact)["tasks"]} == {13}
     assert not (exports / "3/chip_swimlane_records.json").exists()
     assert not (exports / "3/pmu.csv").exists()
     with pytest.raises(AssertionError):
@@ -110,7 +110,7 @@ def test_off_calls_allow_host_logs_without_diagnostic_records(consumer, exports)
         "stale_event",
         "duplicate_sequence",
         "mixed_sequence",
-        "stale_phase",
+        "missing_phase",
         "off_record",
         "poison",
         "missing",
@@ -127,10 +127,10 @@ def test_actual_checker_rejects_misattribution(consumer, exports, defect):
     elif defect == "mixed_sequence":
         with (folder / "pmu.csv").open("a") as out:
             out.write("4,112,123,11\n")
-    elif defect == "stale_phase":
+    elif defect == "missing_phase":
         path = folder / "chip_swimlane_records.json"
         data = json.loads(path.read_text())
-        data["scheduler_records"]["streams"][0]["records"][0]["run_epoch"] = 11
+        del data["scheduler_records"]
         path.write_text(json.dumps(data))
     elif defect == "off_record":
         _write(exports / "3", "host_build_graph", 1, 2, 13)

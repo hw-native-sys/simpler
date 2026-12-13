@@ -628,13 +628,14 @@ TEST(ChipSwimlaneRunTerminalTest, AnEpochlessRunHoldsNoBank) {
 // and no entry claims the bank.
 TEST(ChipSwimlaneRunTerminalTest, NoBankIsArmedWithoutARegionASlotOrAnEpoch) {
     ChipSwimlaneCollector uninitialized;
-    EXPECT_EQ(uninitialized.arm_run_terminal_bank(/*bank_index=*/0, /*run_epoch=*/1), nullptr)
+    EXPECT_EQ(uninitialized.arm_run_terminal_bank(/*bank_index=*/0, /*recording_key=*/1), nullptr)
         << "a bank was handed out before the region existed";
 
     ChipSwimlaneCollector collector;
     ASSERT_EQ(init_collector(collector, /*num_aicore=*/1, ChipSwimlaneLevel::SCHEDULE_TIMING), 0);
-    EXPECT_EQ(collector.arm_run_terminal_bank(/*bank_index=*/0, /*run_epoch=*/0), nullptr) << "epoch 0 armed a bank";
-    EXPECT_EQ(collector.arm_run_terminal_bank(PLATFORM_RUN_TERMINAL_BANKS, /*run_epoch=*/1), nullptr)
+    EXPECT_EQ(collector.arm_run_terminal_bank(/*bank_index=*/0, /*recording_key=*/0), nullptr)
+        << "epoch 0 armed a bank";
+    EXPECT_EQ(collector.arm_run_terminal_bank(PLATFORM_RUN_TERMINAL_BANKS, /*recording_key=*/1), nullptr)
         << "a slot outside the bank array armed one anyway";
 
     // A run that armed nothing: the device-side bank pointer stays 0, so the

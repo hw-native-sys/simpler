@@ -64,7 +64,7 @@ def _check_export(path, *, recorded):
         assert metadata["total"] == len(records), metadata
     assert len(records) == 4, (metadata, records)
     assert [(record["site"], record["phase"], record["depth"]) for record in records] == _expected_boundaries()
-    assert {record["run_epoch"] for record in records} == {0}, records
+    assert all("run_epoch" not in record for record in records), records
     fields = (
         "task_window_start",
         "task_window_end",
@@ -102,7 +102,6 @@ def _fixture_export(path, *, recorded):
                 "phase": phase,
                 "depth": depth,
                 "ring": depth,
-                "run_epoch": 0,
                 "buf_seq": 0,
                 "task_window_start": 0,
                 "task_window_end": advanced,

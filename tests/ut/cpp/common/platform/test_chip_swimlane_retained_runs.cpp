@@ -395,35 +395,22 @@ struct RetainedRunsFixture {
     }
 };
 
-/** How many task rows in this artifact carry the epoch. */
-size_t rows_for_epoch(std::string_view body, uint64_t epoch) {
-    const std::string value = std::to_string(epoch);
-    const std::string trailing = ", " + value + "]";
-    const auto count_trailing = [&](std::string_view records) {
-        size_t count = 0;
-        for (size_t at = records.find(trailing); at != std::string_view::npos; at = records.find(trailing, at + 1))
-            ++count;
-        return count;
-    };
-    constexpr std::string_view aicore_array = "\"aicore_tasks\": [";
-    const auto begin = body.find(aicore_array);
-    if (begin == std::string_view::npos || body.find("\"scheduler_model\": \"calendar\"") == std::string_view::npos)
-        return count_trailing(body);
-
-    const auto end = body.find("\n  \"", begin + aicore_array.size());
-    const auto tasks = body.substr(begin + aicore_array.size(), end - begin - aicore_array.size());
-    size_t count = count_trailing(body.substr(0, begin));
-    if (end != std::string_view::npos) count += count_trailing(body.substr(end));
-    // Calendar AICore tasks place the epoch in column 6, before block and block count.
-    for (size_t at = tasks.find('['); at != std::string_view::npos; at = tasks.find('[', at + 1)) {
-        auto row = tasks.substr(at + 1, tasks.find(']', at) - at - 1);
-        for (unsigned col = 0; col < 6; ++col) {
-            const auto delimiter = row.find(", ");
-            row.remove_prefix(delimiter == std::string_view::npos ? row.size() : delimiter + 2);
+/** Count only the compact row arrays in the two task streams. */
+size_t task_rows(std::string_view body) {
+    auto count = [&](std::string_view section) {
+        const auto begin = body.find(section);
+        if (begin == std::string_view::npos) return size_t{0};
+        const auto open = body.find('[', begin);
+        if (open == std::string_view::npos) return size_t{0};
+        size_t rows = 0;
+        size_t depth = 1;
+        for (auto i = open + 1; i < body.size() && depth != 0; ++i) {
+            if (body[i] == '[' && ++depth == 2) ++rows;
+            if (body[i] == ']') --depth;
         }
-        if (row.substr(0, row.find(',')) == value) ++count;
-    }
-    return count;
+        return rows;
+    };
+    return count("\"aicore_tasks\": [") + count("\"scheduler_tasks\": {\n    \"producer\":");
 }
 
 /**
@@ -553,9 +540,7 @@ TEST(ChipSwimlaneRetainedRunsTest, PredecessorRecordsSurviveSuccessorAdmission) 
         if (f.filename().string() == "records_e" + std::to_string(kFirst) + ".json") {
             saw_first = true;
             const std::string body = read_file(f);
-            // Six AICore records, each a row in the aicore_tasks stream, and
-            // the predecessor's own epoch on every one of them.
-            EXPECT_EQ(rows_for_epoch(body, kFirst), 6u) << "the predecessor's records did not reach its artifact";
+            EXPECT_EQ(task_rows(body), 6u) << "the predecessor's records did not reach its artifact";
         }
     }
     EXPECT_TRUE(saw_first);
@@ -577,7 +562,7 @@ TEST(ChipSwimlaneRetainedRunsTest, ARefusedAdmissionKeepsThePredecessorsRecords)
     // so this thread is its only writer, and the count is then exact rather
     // than a wait.
     ChipSwimlaneAicoreTaskBuffer held{};
-    held.run_epoch = kFirst;
+    held.recording_key = kFirst;
     held.count = 3;
     for (uint32_t i = 0; i < held.count; i++) {
         held.records[i].start_time = 4000 + i;
@@ -623,7 +608,7 @@ TEST(ChipSwimlaneRetainedRunsTest, UnlaunchedRunsGiveTheirSlotsBackAndKeepAPrede
     // this thread is its only writer and the count is exact.
     fx.begin(kKept);
     ChipSwimlaneAicoreTaskBuffer held{};
-    held.run_epoch = kKept;
+    held.recording_key = kKept;
     held.count = 4;
     for (uint32_t i = 0; i < held.count; i++) {
         held.records[i].start_time = 7000 + i;
@@ -721,7 +706,7 @@ TEST(ChipSwimlaneRetainedRunsTest, LatePredecessorAicoreBufferCountsAsItsOwnEpoc
     // rather than by timing; no producer is running on this shard, so this
     // thread is its only writer.
     ChipSwimlaneAicoreTaskBuffer late{};
-    late.run_epoch = kFirst;
+    late.recording_key = kFirst;
     late.count = 2;
     late.records[0].start_time = 4000;
     late.records[0].end_time = 5000;
@@ -741,7 +726,7 @@ TEST(ChipSwimlaneRetainedRunsTest, LatePredecessorAicoreBufferCountsAsItsOwnEpoc
     const auto stats = fx.collector.retained_run_stats_for_test();
     EXPECT_EQ(stats.aicore_collected, 2u) << "the late buffer's records were not counted as their epoch's";
     EXPECT_EQ(stats.aicore_foreign, 0u) << "a record was charged to an identity its own epoch did not have";
-    EXPECT_EQ(stats.unknown_epoch, 0u);
+    EXPECT_EQ(stats.unknown_recording, 0u);
     EXPECT_EQ(stats.late_after_seal, 0u);
 
     // And the rows are in the predecessor's file, so the count above describes
@@ -750,7 +735,7 @@ TEST(ChipSwimlaneRetainedRunsTest, LatePredecessorAicoreBufferCountsAsItsOwnEpoc
     for (const auto &f : published_files(fx.dir.path())) {
         if (f.filename().string() != "records_e" + std::to_string(kFirst) + ".json") continue;
         saw_first = true;
-        EXPECT_EQ(rows_for_epoch(read_file(f), kFirst), 2u);
+        EXPECT_EQ(task_rows(read_file(f)), 2u);
     }
     EXPECT_TRUE(saw_first);
 }
@@ -1003,7 +988,7 @@ TEST(ChipSwimlaneRetainedRunsTest, LateBufferForASealedEpochIsCountedNotAppended
     ASSERT_TRUE(fx.wait_for_files(1));
 
     ChipSwimlaneAicoreTaskBuffer late{};
-    late.run_epoch = kEpoch;
+    late.recording_key = kEpoch;
     late.count = 3;
     ReadyBufferInfo info{};
     info.type = ProfBufferType::AICORE_TASK;
@@ -1014,7 +999,7 @@ TEST(ChipSwimlaneRetainedRunsTest, LateBufferForASealedEpochIsCountedNotAppended
 
     const auto stats = fx.collector.retained_run_stats_for_test();
     EXPECT_EQ(stats.late_after_seal, 1u);
-    EXPECT_EQ(stats.unknown_epoch, 0u);
+    EXPECT_EQ(stats.unknown_recording, 0u);
     EXPECT_EQ(published_files(fx.dir.path()).size(), 1u) << "a late buffer produced a second artifact";
 }
 
@@ -1025,7 +1010,7 @@ TEST(ChipSwimlaneRetainedRunsTest, BufferForAnUnknownEpochIsCountedSeparately) {
     fx.begin(9701);
 
     ChipSwimlaneAicoreTaskBuffer stray{};
-    stray.run_epoch = 424242;
+    stray.recording_key = 424242;
     stray.count = 1;
     ReadyBufferInfo info{};
     info.type = ProfBufferType::AICORE_TASK;
@@ -1035,7 +1020,7 @@ TEST(ChipSwimlaneRetainedRunsTest, BufferForAnUnknownEpochIsCountedSeparately) {
     fx.collector.on_buffer_collected(info, /*collector_shard=*/0);
 
     const auto stats = fx.collector.retained_run_stats_for_test();
-    EXPECT_EQ(stats.unknown_epoch, 1u);
+    EXPECT_EQ(stats.unknown_recording, 1u);
     EXPECT_EQ(stats.late_after_seal, 0u);
 }
 
@@ -1334,7 +1319,7 @@ TEST(ChipSwimlaneRetainedRunsTest, SlotReuseAcrossRunsKeepsEachRunsRecordsInItsO
         const uint64_t epoch = kBase + static_cast<uint64_t>(i);
         const fs::path expected = published_file_for_epoch(fx.dir.path(), epoch);
         ASSERT_FALSE(expected.empty()) << "epoch " << epoch << " published no artifact of its own";
-        EXPECT_EQ(rows_for_epoch(read_file(expected), epoch), static_cast<size_t>(i + 1))
+        EXPECT_EQ(task_rows(read_file(expected)), static_cast<size_t>(i + 1))
             << "epoch " << epoch << " did not carry exactly its own records";
     }
     EXPECT_EQ(fx.collector.retained_run_stats_for_test().open_slots, 0u);
@@ -1356,11 +1341,10 @@ TEST(ChipSwimlaneRetainedRunsTest, BudgetExhaustionStopsRetentionAndPublishesAPa
     // charge follows the records either way, and this keeps the volume
     // independent of how fast the pools recycle. Nothing else produces on
     // shard 0 here, so this thread is its only writer.
-    const size_t per_buffer =
-        static_cast<size_t>(PLATFORM_AICORE_BUFFER_SIZE) * sizeof(CollectedRecord<ChipSwimlaneAicoreTaskRecord>);
+    const size_t per_buffer = static_cast<size_t>(PLATFORM_AICORE_BUFFER_SIZE) * sizeof(ChipSwimlaneAicoreTaskRecord);
     const size_t cap = (kBudget / per_buffer) * 2 + 16;
     ChipSwimlaneAicoreTaskBuffer buf{};
-    buf.run_epoch = kEpoch;
+    buf.recording_key = kEpoch;
     buf.count = static_cast<uint32_t>(PLATFORM_AICORE_BUFFER_SIZE);
     for (int i = 0; i < PLATFORM_AICORE_BUFFER_SIZE; i++) {
         buf.records[i].start_time = 1000 + static_cast<uint64_t>(i);
@@ -1544,7 +1528,7 @@ TEST(ChipSwimlaneRetainedRunsTest, OversizedRunMetadataIsRefusedBeforeItIsCopied
     EXPECT_GT(stats.budget_refusals, 0u);
     // The epoch's own records survived the refusal: only the metadata was
     // declined, and nothing was freed ahead of its reference proof.
-    EXPECT_EQ(rows_for_epoch(body, kEpoch), 3u) << "the refusal took this epoch's records with it";
+    EXPECT_EQ(task_rows(body), 3u) << "the refusal took this epoch's records with it";
 }
 
 // Two retained runs, each publishing host phase records of its own. The epoch's
@@ -1875,21 +1859,18 @@ void *counting_alloc(size_t size) {
 }
 
 /** Emit `count` orchestrator-phase records through the production entries. */
-void record_orch_phases(int count) {
+void record_orch_phases(int count, int base = 0) {
     chip_swimlane_aicpu_set_orch_thread_idx(/*thread_idx=*/0);
     for (int i = 0; i < count; i++) {
         chip_swimlane_aicpu_record_orch_phase(
             /*start_time=*/300 + i, /*end_time=*/400 + i,
-            /*task_id=*/simpler::ut::test_task_id(i), /*submit_idx=*/i
+            /*task_id=*/simpler::ut::test_task_id(base + i), /*submit_idx=*/i
         );
     }
 }
 
-/** Orchestrator-phase rows an artifact carries for `epoch`. */
-size_t orch_rows_for_epoch(const std::string &body, uint64_t epoch) {
-    // Every row of that section ends with its own identity, and no other
-    // section renders `run_epoch` as an object's last member.
-    const std::string needle = "\"run_epoch\": " + std::to_string(epoch) + "}";
+size_t orch_rows(const std::string &body) {
+    const std::string needle = "\"submit_idx\": ";
     size_t rows = 0;
     for (size_t at = body.find(needle); at != std::string::npos; at = body.find(needle, at + 1)) {
         rows++;
@@ -1930,7 +1911,7 @@ TEST(ChipSwimlaneRetainedRunsTest, OrchPhaseRecordsGoToTheRunThatProducedThem) {
 
     fx.begin(kSecond);
     chip_swimlane_aicpu_init_phase(/*worker_count=*/1, /*num_sched_phase_threads=*/1, /*num_orch_phase_threads=*/1);
-    record_orch_phases(5);
+    record_orch_phases(5, 100);
     chip_swimlane_aicpu_flush_orch_phase_buffer(/*thread_idx=*/0);
     fx.close(kSecond, cores, 1);
 
@@ -1941,12 +1922,14 @@ TEST(ChipSwimlaneRetainedRunsTest, OrchPhaseRecordsGoToTheRunThatProducedThem) {
         const std::string body = read_file(f);
         if (name == "records_e41100.json") {
             seen++;
-            EXPECT_EQ(orch_rows_for_epoch(body, kFirst), 3u) << "epoch 41100 lost the phases it produced";
-            EXPECT_EQ(orch_rows_for_epoch(body, kSecond), 0u) << "epoch 41100 carried its successor's phases";
+            EXPECT_EQ(orch_rows(body), 3u) << "epoch 41100 lost the phases it produced";
+            EXPECT_EQ(body.find("\"task_id\": 100,"), std::string::npos)
+                << "epoch 41100 carried its successor's phases";
         } else if (name == "records_e41200.json") {
             seen++;
-            EXPECT_EQ(orch_rows_for_epoch(body, kSecond), 5u) << "epoch 41200 lost the phases it produced";
-            EXPECT_EQ(orch_rows_for_epoch(body, kFirst), 0u) << "epoch 41200 carried its predecessor's phases";
+            EXPECT_EQ(orch_rows(body), 5u) << "epoch 41200 lost the phases it produced";
+            EXPECT_EQ(body.find("\"task_id\": 0,"), std::string::npos)
+                << "epoch 41200 carried its predecessor's phases";
         }
     }
     EXPECT_EQ(seen, 2u) << "one of the two epochs published no artifact";
@@ -2409,7 +2392,7 @@ TEST(ChipSwimlaneRetainedRunsTest, RecordedWindowKeepsRepeatedProducerRowsAndOne
     const auto path = published_file_for_epoch(fx.dir.path(), kEpoch);
     ASSERT_FALSE(path.empty());
     const std::string body = read_file(path);
-    EXPECT_EQ(rows_for_epoch(body, kEpoch), 10u);
+    EXPECT_EQ(task_rows(body), 10u);
     EXPECT_NE(body.find("\"recorded_window\": true"), std::string::npos);
     EXPECT_NE(body.find("\"counts_unknown\": true"), std::string::npos);
     EXPECT_NE(body.find("\"device_total\": null"), std::string::npos);
@@ -2516,10 +2499,11 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveDeviceEndsReleaseBuffersAndKeepEmptyExecu
         EXPECT_NE(host_body.find("\"recording_key\": 1,"), std::string::npos);
         EXPECT_EQ(host_body.find("\"run_epoch\""), std::string::npos);
         const auto body = read_file(path);
-        EXPECT_EQ(rows_for_epoch(body, 0), 2u * counts[i]) << path;
+        EXPECT_EQ(task_rows(body), 2u * counts[i]) << path;
         EXPECT_NE(body.find("\"execution_end\": {\"sequence\": " + std::to_string(sequence)), std::string::npos);
         EXPECT_NE(body.find("\"recording_key\": 1,"), std::string::npos);
-        EXPECT_EQ(body.find("\"run_epoch\""), std::string::npos);
+        EXPECT_EQ(body.find("run_epoch"), std::string::npos);
+        EXPECT_EQ(body.find("\"host_invocation\""), std::string::npos);
         EXPECT_NE(body.find("\"host_preparation_file\": \"host_preparation.json\""), std::string::npos);
         EXPECT_EQ(body.find(recorded_records_field(1)), std::string::npos);
     }
@@ -2552,7 +2536,7 @@ struct LiveRecording : RetainedRunsFixture {
 
     void deliver(uint64_t sequence, uint32_t count, uint64_t payload_sequence = 0) {
         ChipSwimlaneAicoreTaskBuffer buffer{};
-        buffer.run_epoch = key;
+        buffer.recording_key = key;
         buffer.execution_sequence = payload_sequence == 0 ? sequence : payload_sequence;
         buffer.count = count;
         for (uint32_t i = 0; i < count; ++i) {
@@ -2563,7 +2547,7 @@ struct LiveRecording : RetainedRunsFixture {
         info.type = ProfBufferType::AICORE_TASK;
         info.dev_buffer_ptr = &buffer;
         info.host_buffer_ptr = &buffer;
-        info.run_epoch = key;
+        info.recording_key = key;
         info.execution_sequence = sequence;
         info.record_count = count;
         collector.on_buffer_collected(info, 0);
@@ -2582,8 +2566,8 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveEndWaitsForItsOwnBuffersAndRejectsLateDel
     EXPECT_EQ(fx.publish(1, 1), PublishResult::Failed);
     fx.deliver(1, 4);
     ASSERT_EQ(fx.publish(2, 1), PublishResult::Published);
-    EXPECT_EQ(rows_for_epoch(read_file(published_file_for_epoch(fx.dir.path(), 1)), 0), 2u);
-    EXPECT_EQ(rows_for_epoch(read_file(published_file_for_epoch(fx.dir.path(), 2)), 0), 3u);
+    EXPECT_EQ(task_rows(read_file(published_file_for_epoch(fx.dir.path(), 1))), 2u);
+    EXPECT_EQ(task_rows(read_file(published_file_for_epoch(fx.dir.path(), 2))), 3u);
     EXPECT_EQ(fx.collector.retained_run_stats_for_test().host_charged, fx.prepared_bytes);
     ASSERT_TRUE(fx.collector.close_recorded_window(fx.key, 8000));
     std::string error;
@@ -2598,11 +2582,11 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveMismatchRetiresTheDescriptorWithoutChargi
     fx.deliver(1, 3, /*payload_sequence=*/2);
     EXPECT_EQ(fx.publish(1, 1), PublishResult::Failed);
     const auto first = read_file(published_file_for_epoch(fx.dir.path(), 1));
-    EXPECT_EQ(rows_for_epoch(first, 0), 0u);
+    EXPECT_EQ(task_rows(first), 0u);
     EXPECT_NE(first.find("\"transport_retired_records\": 3"), std::string::npos);
     fx.deliver(2, 1);
     ASSERT_EQ(fx.publish(2, 1), PublishResult::Published);
-    EXPECT_EQ(rows_for_epoch(read_file(published_file_for_epoch(fx.dir.path(), 2)), 0), 1u);
+    EXPECT_EQ(task_rows(read_file(published_file_for_epoch(fx.dir.path(), 2))), 1u);
     ASSERT_TRUE(fx.collector.close_recorded_window(fx.key, 8000));
     std::string error;
     EXPECT_FALSE(fx.collector.flush_retained_runs(8000, &error));
@@ -2617,13 +2601,13 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveTransportLossSettlesOnlyItsExecution) {
     profiling_common::RetiredHandoff<ChipSwimlaneModule> retired;
     retired.identified = true;
     retired.info.type = ProfBufferType::AICORE_TASK;
-    retired.info.run_epoch = fx.key;
+    retired.info.recording_key = fx.key;
     retired.info.execution_sequence = 1;
     retired.info.record_count = 7;
     fx.collector.on_handoff_retired(retired);
     EXPECT_EQ(fx.publish(1, 2), PublishResult::Failed);
     const auto first = read_file(published_file_for_epoch(fx.dir.path(), 1));
-    EXPECT_EQ(rows_for_epoch(first, 0), 2u);
+    EXPECT_EQ(task_rows(first), 2u);
     EXPECT_NE(first.find("\"transport_retired_records\": 7"), std::string::npos);
     ASSERT_EQ(fx.publish(2, 0), PublishResult::Published);
     const auto second = read_file(published_file_for_epoch(fx.dir.path(), 2));
@@ -2654,7 +2638,7 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveWriteFailureReleasesRowsAndKeepsTheRecord
 
     fx.deliver(3, 2);
     ASSERT_EQ(fx.publish(3, 1), PublishResult::Published);
-    EXPECT_EQ(rows_for_epoch(read_file(published_file_for_epoch(fx.dir.path(), 3)), 0), 2u);
+    EXPECT_EQ(task_rows(read_file(published_file_for_epoch(fx.dir.path(), 3))), 2u);
     ASSERT_TRUE(fx.collector.close_recorded_window(fx.key, 8000));
     std::string error;
     EXPECT_FALSE(fx.collector.flush_retained_runs(8000, &error));
@@ -2673,7 +2657,7 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveCloseRejectsOrphanBuffers) {
 
 TEST(ChipSwimlaneRetainedRunsTest, OneShotEndAndRowsFollowTheirOwnProgramOwner) {
     RetainedRunsFixture fx("program-device-ends", 1, 1, 0, ChipSwimlaneLevel::SCHED_PHASES);
-    constexpr uint64_t kHostSpans[] = {67102, 67101};
+    constexpr simpler::dfx::HostInvocation kHostSpans[] = {{43, 67102}, {43, 67101}};
     simpler::dfx::ExecutionCoordinator execution_service;
     ASSERT_TRUE(execution_service.start(nullptr, {}, {}, retained_thread_factory));
     const uint32_t features = dfx_feature_bit(DfxExecutionFeature::ChipSwimlane);
@@ -2695,7 +2679,7 @@ TEST(ChipSwimlaneRetainedRunsTest, OneShotEndAndRowsFollowTheirOwnProgramOwner) 
     set_platform_chip_swimlane_aicore_rotation_table(0);
     set_chip_swimlane_recorded_window(false);
     for (size_t i = 0; i < std::size(keys); ++i) {
-        set_platform_run_result(0, kHostSpans[i]);
+        set_platform_run_result(0, 1000 + i);
         const int bank = fx.collector.acquire_run_terminal_bank(keys[i]);
         ASSERT_GE(bank, 0);
         set_platform_chip_swimlane_run_terminal_bank(
@@ -2735,9 +2719,13 @@ TEST(ChipSwimlaneRetainedRunsTest, OneShotEndAndRowsFollowTheirOwnProgramOwner) 
     for (size_t i = 0; i < std::size(keys); ++i) {
         const uint64_t sequence = i + 1;
         const auto body = read_file(published_file_for_epoch(fx.dir.path(), sequence));
-        EXPECT_EQ(rows_for_epoch(body, 0), 2 * (i + 1));
+        EXPECT_EQ(task_rows(body), 2 * (i + 1));
         EXPECT_NE(body.find("\"execution_end\": {\"sequence\": " + std::to_string(sequence)), std::string::npos);
-        EXPECT_NE(body.find("\"host_span_run_epoch\": " + std::to_string(kHostSpans[i])), std::string::npos);
+        EXPECT_NE(
+            body.find("\"host_invocation\": {\"pid\": 43, \"inv\": " + std::to_string(kHostSpans[i].inv) + "}"),
+            std::string::npos
+        );
+        EXPECT_EQ(body.find("run_epoch"), std::string::npos);
         EXPECT_NE(body.find("\"endpoint_dispatch_id\": " + std::to_string(i + 100)), std::string::npos);
         EXPECT_NE(body.find("\"scheduler_records\": {"), std::string::npos);
         EXPECT_EQ(body.find("\"recorded_window\""), std::string::npos);
@@ -2867,7 +2855,7 @@ TEST(ChipSwimlaneRetainedRunsTest, RecordedWindowsKeepPolicyOffAndUseOnlyExistin
     ASSERT_TRUE(fx.collector.flush_retained_runs(8000, &error)) << error;
     const auto ordinary = fx.dir.path() / "chip_swimlane_records.json";
     ASSERT_TRUE(fs::exists(ordinary));
-    EXPECT_EQ(rows_for_epoch(read_file(ordinary), 53003), 1u);
+    EXPECT_EQ(task_rows(read_file(ordinary)), 1u);
     EXPECT_EQ(read_file(ordinary).find("\"recorded_window\""), std::string::npos);
     EXPECT_EQ(read_file(first_path), first);
     EXPECT_EQ(fx.collector.retained_run_stats_for_test().open_slots, 1u);
@@ -2997,7 +2985,7 @@ TEST(ChipSwimlaneRetainedRunsTest, RecordedWindowKeepsEveryOrchestratorPhaseAcro
     const auto path = published_file_for_epoch(fx.dir.path(), 56001);
     ASSERT_FALSE(path.empty());
     const auto body = read_file(path);
-    EXPECT_EQ(orch_rows_for_epoch(body, 56001), 5u);
+    EXPECT_EQ(orch_rows(body), 5u);
     EXPECT_NE(
         body.find("\"aicpu_orchestrator_phases\": {\"received_records\": 5, \"retained_records\": 5,"),
         std::string::npos
@@ -3047,7 +3035,7 @@ TEST(ChipSwimlaneRetainedRunsTest, ABlockedPublicationDoesNotHoldAnotherRecorded
     ASSERT_TRUE(fx.collector.flush_retained_runs(8000, &error)) << error;
     const auto second = published_file_for_epoch(fx.dir.path(), 57002);
     ASSERT_FALSE(second.empty());
-    EXPECT_EQ(rows_for_epoch(read_file(second), 57002), 2u);
+    EXPECT_EQ(task_rows(read_file(second)), 2u);
 }
 #endif
 
@@ -3077,7 +3065,7 @@ TEST(ChipSwimlaneRetainedRunsTest, ARecordedSealAllocationFailureRemainsAnExplic
     fx.dispatch(0, 2);
     const int cores[] = {0};
     chip_swimlane_aicpu_flush(0, cores, 1);
-    constexpr size_t kMergeBytes = 2 * sizeof(CollectedRecord<ChipSwimlaneAicoreTaskRecord>);
+    constexpr size_t kMergeBytes = 2 * sizeof(ChipSwimlaneAicoreTaskRecord);
     failed_merge_allocation_bytes = 0;
     fail_merge_allocation_bytes = kMergeBytes;
     bool closed = false;
@@ -3203,7 +3191,7 @@ TEST(ChipSwimlaneRetainedRunsTest, RecordedTransportLossSurvivesAnOrdinarySucces
     profiling_common::RetiredHandoff<ChipSwimlaneModule> retired;
     retired.identified = true;
     retired.info.type = ProfBufferType::AICORE_TASK;
-    retired.info.run_epoch = 58004;
+    retired.info.recording_key = 58004;
     retired.info.record_count = 7;
     fx.collector.on_handoff_retired(retired);
     fx.begin(58005);
@@ -3266,7 +3254,7 @@ TEST(ChipSwimlaneRetainedRunsTest, OrdinaryPublicationReleasesItsUnusedDirectory
         fx.close(epoch, cores, 1);
         ASSERT_TRUE(fx.collector.flush_retained_runs(8000, &error)) << error;
         EXPECT_FALSE(fs::exists(fx.dir.path() / "swimlane-1"));
-        EXPECT_EQ(rows_for_epoch(read_file(fx.dir.path() / "chip_swimlane_records.json"), epoch), 1u);
+        EXPECT_EQ(task_rows(read_file(fx.dir.path() / "chip_swimlane_records.json")), 1u);
     }
 }
 
@@ -3308,7 +3296,7 @@ TEST(ChipSwimlaneRetainedRunsTest, WriterInspectsReusedSlotUnderTheAdmissionMute
     ASSERT_TRUE(fx.collector.flush_retained_runs(8000, &error)) << error;
     const auto artifact = published_file_for_epoch(fx.dir.path(), 59012);
     ASSERT_FALSE(artifact.empty());
-    EXPECT_EQ(rows_for_epoch(read_file(artifact), 59012), 1u);
+    EXPECT_EQ(task_rows(read_file(artifact)), 1u);
 }
 #endif
 
@@ -3336,7 +3324,7 @@ TEST(ChipSwimlaneRetainedRunsTest, OrdinaryPublicationWaitsOnlyForItsOwnClosedEp
     EXPECT_FALSE(fs::exists(fx.dir.path() / "chip_swimlane_records.json"));
     ChipSwimlaneCollectorTestPeer::start_writer(fx.collector);
     ASSERT_TRUE(fx.collector.flush_retained_runs(8000, &error, 59021)) << error;
-    EXPECT_EQ(rows_for_epoch(read_file(fx.dir.path() / "chip_swimlane_records.json"), 59021), 1u);
+    EXPECT_EQ(task_rows(read_file(fx.dir.path() / "chip_swimlane_records.json")), 1u);
     publication_gate.store(&gate);
     ASSERT_TRUE(fx.collector.close_recorded_window(57001, 8000));
     ASSERT_TRUE(gate.wait_entered());
@@ -3375,7 +3363,7 @@ TEST(ChipSwimlaneRetainedRunsTest, SealedWindowKeepsItsReleaseProofAfterAnotherW
     fx.dispatch(0, 2);
     const int cores[] = {0};
     chip_swimlane_aicpu_flush(0, cores, 1);
-    constexpr size_t bytes = 2 * sizeof(CollectedRecord<ChipSwimlaneAicoreTaskRecord>);
+    constexpr size_t bytes = 2 * sizeof(ChipSwimlaneAicoreTaskRecord);
     failed_merge_allocation_bytes = 0;
     fail_merge_allocation_bytes = bytes;
     ASSERT_FALSE(fx.collector.close_recorded_window(59032, 8000));

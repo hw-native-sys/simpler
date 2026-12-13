@@ -34,7 +34,7 @@ TEST(ResidentArgsDumpBoundary, TaskLatchesRemainValidAcrossBlockWavesAndReusedWo
     task.publisher_before = scheduler_args_dump_publisher(0);
     auto ack = sealed(task, ArgsDumpStage::BEFORE_DISPATCH);
     auto wrong = ack;
-    wrong.run_epoch = 12;
+    wrong.recording_key = 12;
     EXPECT_FALSE(scheduler_args_dump_seal(&task, ArgsDumpStage::BEFORE_DISPATCH, wrong, 11, 1));
     ASSERT_TRUE(scheduler_args_dump_seal(&task, ArgsDumpStage::BEFORE_DISPATCH, ack, 11, 1));
     // The publisher can finish and reuse its worker before later blocks enter.
@@ -162,7 +162,7 @@ TEST(ResidentArgsDumpBoundary, AbortedOrEmptyTaskCannotAcquireOrPublishSuccess) 
     EXPECT_FALSE(scheduler_args_dump_can_complete(&task));
 }
 
-TEST(ResidentArgsDumpBoundary, SealRequiresCurrentTaskStagePublisherEpochAndRequestTick) {
+TEST(ResidentArgsDumpBoundary, SealRequiresCurrentTaskStagePublisherRecordingKeyAndRequestTick) {
     for (int mutation = 0; mutation < 6; ++mutation) {
         SCOPED_TRACE(mutation);
         SchedulerArgsDumpTask task{};
@@ -174,7 +174,7 @@ TEST(ResidentArgsDumpBoundary, SealRequiresCurrentTaskStagePublisherEpochAndRequ
         if (mutation == 0) ++ack.task_id;
         if (mutation == 1) ack.stage = static_cast<uint64_t>(ArgsDumpStage::AFTER_COMPLETION);
         if (mutation == 2) ++ack.publisher;
-        if (mutation == 3) ack.run_epoch ^= UINT64_C(1) << 40;
+        if (mutation == 3) ack.recording_key ^= UINT64_C(1) << 40;
         if (mutation == 4) ++ack.tick;
         if (mutation == 5) ack.tick = 0;
         ack.status = scheduler_args_dump_ack_commit(ack.task_id, ack.stage, SchedulerArgsDumpStatus::Sealed);
@@ -257,7 +257,7 @@ TEST(ResidentArgsDumpBoundary, WaitingParticipantRejectsProgressFromAnotherPhase
     for (int mutation = 0; mutation < 4; ++mutation) {
         SCOPED_TRACE(mutation);
         SchedulerArgsDumpAck ack{11, 3, 0, 7, 1, 2, 65536, 0};
-        if (mutation == 0) ++ack.run_epoch;
+        if (mutation == 0) ++ack.recording_key;
         if (mutation == 1) ++ack.task_id;
         if (mutation == 2) ++ack.stage;
         if (mutation == 3) ++ack.publisher;

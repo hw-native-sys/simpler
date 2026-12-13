@@ -16,6 +16,13 @@
 
 namespace simpler::dfx {
 
+// Identifies the Program chip.run span in Host STRACE. Kernel replay has
+// no corresponding Host call, so it leaves this annotation empty.
+struct HostInvocation {
+    uint64_t pid{};
+    uint64_t inv{};
+};
+
 // A pending END can precede the last buffer on a separate ready queue.
 // Both terminal results consume the END exactly once.
 enum class PublishResult { Pending, Published, Failed };

@@ -164,7 +164,7 @@ private:
         uint32_t features{0};
     };
 
-    bool register_recording(uint64_t key, uint32_t features, Publisher publish) {
+    bool register_recording(uint64_t key, uint32_t features, Publisher &&publish) {
         const std::lock_guard<std::mutex> lock(mu_);
         if (!running_ || stopping_ || error_ || !ExecutionService::is_recording_key(key) || features == 0 ||
             (features & ~DFX_EXECUTION_FEATURE_MASK) != 0)

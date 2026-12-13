@@ -43,7 +43,7 @@ namespace simpler::dfx::terminal {
  * after that run's completion fence, never concurrently, so the barrier here
  * carries the handoff rather than a concurrent publication protocol.
  *
- * A run without an identity claims no bank: epoch zero is the entry's "no
+ * A run without an identity claims no bank: key zero is the entry's "no
  * snapshot" state and leaves whatever the bank held, which is either zero or a
  * prior run's snapshot the host has already copied.
  *
@@ -54,13 +54,13 @@ namespace simpler::dfx::terminal {
  * @param producer  index of the publishing producer
  */
 inline void
-publish(uint64_t bank, int producers, int producer, uint64_t run_epoch, const DiagnosticRunTerminalCounts &counts) {
-    if (bank == 0 || run_epoch == 0) return;
+publish(uint64_t bank, int producers, int producer, uint64_t recording_key, const DiagnosticRunTerminalCounts &counts) {
+    if (bank == 0 || recording_key == 0) return;
     if (producers <= 0 || producer < 0 || producer >= producers) return;
 
     volatile DiagnosticRunTerminal *entry = reinterpret_cast<volatile DiagnosticRunTerminal *>(bank) + producer;
     diagnostic_terminal_store_counts(entry, &counts);
-    diagnostic_terminal_commit(entry, run_epoch);
+    diagnostic_terminal_commit(entry, recording_key);
     wmb();
     cache_flush_range(const_cast<const DiagnosticRunTerminal *>(entry), sizeof(DiagnosticRunTerminal));
 }
@@ -85,16 +85,16 @@ publish(uint64_t bank, int producers, int producer, uint64_t run_epoch, const Di
  * incomplete. The claim carries `counts_unknown` until the close replaces it,
  * so a claimed-and-never-closed producer is reported as the unknown it is.
  *
- * A run with no identity claims nothing: epoch zero is the entry's "no
+ * A run with no identity claims nothing: key zero is the entry's "no
  * snapshot" state, and the host reads such an entry as a producer this run
  * never brought up.
  */
-inline void begin_run(uint64_t bank, int producers, int producer, uint64_t run_epoch) {
-    if (bank == 0 || run_epoch == 0) return;
+inline void begin_run(uint64_t bank, int producers, int producer, uint64_t recording_key) {
+    if (bank == 0 || recording_key == 0) return;
     if (producers <= 0 || producer < 0 || producer >= producers) return;
 
     volatile DiagnosticRunTerminal *entry = reinterpret_cast<volatile DiagnosticRunTerminal *>(bank) + producer;
-    diagnostic_terminal_claim(entry, run_epoch);
+    diagnostic_terminal_claim(entry, recording_key);
     wmb();
     cache_flush_range(const_cast<const DiagnosticRunTerminal *>(entry), sizeof(DiagnosticRunTerminal));
 }
@@ -103,19 +103,19 @@ inline void begin_run(uint64_t bank, int producers, int producer, uint64_t run_e
  * Record this producer's one observation about this run, after its claim.
  *
  * Attribution is checked here rather than assumed: the note lands only in an
- * entry already carrying this run's epoch, so a producer whose claim did not
+ * entry already carrying this recording's key, so a producer whose claim did not
  * happen — or whose bank has moved on to a successor — writes nothing instead
  * of annotating another run's accounting. One producer writes one note once,
  * from the thread that ran its init, and the close leaves it alone; nothing
  * sums notes, and a reader that cannot attribute an entry to a run ignores its
  * note with the rest of it.
  */
-inline void note_run(uint64_t bank, int producers, int producer, uint64_t run_epoch, uint32_t note) {
-    if (bank == 0 || run_epoch == 0 || note == 0) return;
+inline void note_run(uint64_t bank, int producers, int producer, uint64_t recording_key, uint32_t note) {
+    if (bank == 0 || recording_key == 0 || note == 0) return;
     if (producers <= 0 || producer < 0 || producer >= producers) return;
 
     volatile DiagnosticRunTerminal *entry = reinterpret_cast<volatile DiagnosticRunTerminal *>(bank) + producer;
-    if (entry->run_epoch != run_epoch) return;
+    if (entry->recording_key != recording_key) return;
     entry->producer_note = note;
     wmb();
     cache_flush_range(const_cast<const DiagnosticRunTerminal *>(entry), sizeof(DiagnosticRunTerminal));
@@ -130,12 +130,12 @@ inline void note_run(uint64_t bank, int producers, int producer, uint64_t run_ep
  * replacing the earlier observation with the later one leaves a reader unable
  * to tell "it was never so" from "it stopped being so".
  */
-inline void note_run_close(uint64_t bank, int producers, int producer, uint64_t run_epoch, uint32_t note) {
-    if (bank == 0 || run_epoch == 0 || note == 0) return;
+inline void note_run_close(uint64_t bank, int producers, int producer, uint64_t recording_key, uint32_t note) {
+    if (bank == 0 || recording_key == 0 || note == 0) return;
     if (producers <= 0 || producer < 0 || producer >= producers) return;
 
     volatile DiagnosticRunTerminal *entry = reinterpret_cast<volatile DiagnosticRunTerminal *>(bank) + producer;
-    if (entry->run_epoch != run_epoch) return;
+    if (entry->recording_key != recording_key) return;
     entry->producer_note_close = note;
     wmb();
     cache_flush_range(const_cast<const DiagnosticRunTerminal *>(entry), sizeof(DiagnosticRunTerminal));

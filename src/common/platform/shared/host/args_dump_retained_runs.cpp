@@ -37,6 +37,7 @@
 #include <utility>
 
 #include "common/memory_barrier.h"
+#include "host/dfx_execution_service.h"
 #include "common/unified_log.h"
 #include "host/args_dump_manifest.h"
 #include "../../../worker/runtime_c_api.h"
@@ -143,7 +144,8 @@ void ArgsDumpCollector::refresh_retained_run_view(int collector_shard) {
                 static_cast<int>(EpochState::Admitting)) {
                 continue;
             }
-            view.entries[view.count].epoch = retained_epochs_[slot].epoch.load(std::memory_order_acquire);
+            view.entries[view.count].recording_key =
+                retained_epochs_[slot].recording_key.load(std::memory_order_acquire);
             view.entries[view.count].slot = static_cast<int>(slot);
             view.count++;
         }
@@ -171,12 +173,13 @@ void ArgsDumpCollector::retained_set_fatal(const char *reason) {
     if (first) retained_errors_.record_fatal(reason);
 }
 
-int ArgsDumpCollector::retained_find_slot(uint64_t run_epoch) const {
+int ArgsDumpCollector::retained_find_slot(uint64_t recording_key) const {
     for (size_t slot = 0; slot < retained_epochs_.size(); slot++) {
         if (retained_epochs_[slot].state.load(std::memory_order_acquire) == static_cast<int>(EpochState::Free)) {
             continue;
         }
-        if (retained_epochs_[slot].epoch.load(std::memory_order_acquire) == run_epoch) return static_cast<int>(slot);
+        if (retained_epochs_[slot].recording_key.load(std::memory_order_acquire) == recording_key)
+            return static_cast<int>(slot);
     }
     return -1;
 }
@@ -206,7 +209,7 @@ bool ArgsDumpCollector::retained_ensure_ready(bool recorded_window) {
     try {
         for (auto &epoch : retained_epochs_) {
             epoch.state.store(static_cast<int>(EpochState::Free), std::memory_order_relaxed);
-            epoch.epoch.store(0, std::memory_order_relaxed);
+            epoch.recording_key.store(0, std::memory_order_relaxed);
             epoch.reset_run_state(bucket_count, num_dump_threads_);
         }
         for (auto &view : shard_views_)
@@ -265,14 +268,14 @@ void ArgsDumpCollector::stop_payload_writer() {
     writer_thread_.join();
 }
 
-bool ArgsDumpCollector::begin_recorded_window(uint64_t epoch, const std::string &path, DumpArgsLevel level) {
-    if (recorded_window_open(epoch)) return false;
-    return run_begin(epoch, path, level, nullptr, true);
+bool ArgsDumpCollector::begin_recorded_window(uint64_t recording_key, const std::string &path, DumpArgsLevel level) {
+    if (recorded_window_open(recording_key)) return false;
+    return run_begin(recording_key, path, level, nullptr, true);
 }
 
-bool ArgsDumpCollector::recorded_window_open(uint64_t epoch) const {
+bool ArgsDumpCollector::recorded_window_open(uint64_t recording_key) const {
     std::lock_guard<std::mutex> lock(retained_mu_);
-    const int slot = retained_find_slot(epoch);
+    const int slot = retained_find_slot(recording_key);
     return slot >= 0 && retained_epochs_[static_cast<size_t>(slot)].recorded_window;
 }
 
@@ -319,7 +322,7 @@ bool ArgsDumpCollector::record_execution_handoff(
     std::lock_guard<std::mutex> lock(retained_mu_);
     const int found = retained_find_slot(info.recording_key);
     if (found < 0) {
-        if (!retain_across_runs_ && retired && info.recording_key == run_epoch_) {
+        if (!retain_across_runs_ && retired && info.recording_key == recording_key_) {
             ordinary_execution_buffers_.fetch_add(1, std::memory_order_relaxed);
             ordinary_drain_loss_.store(true, std::memory_order_release);
             return true;
@@ -329,7 +332,7 @@ bool ArgsDumpCollector::record_execution_handoff(
     RetainedEpoch &epoch = retained_epochs_[static_cast<size_t>(found)];
     if (epoch.state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Admitting)) return false;
     if (info.execution_sequence <= epoch.last_published_sequence) {
-        retained_errors_.record_unknown_epoch(info.recording_key, info.record_count);
+        retained_errors_.record_unknown_recording(info.recording_key, info.record_count);
         return true;
     }
     auto *receipt = execution_receipt(epoch, info.execution_sequence);
@@ -434,21 +437,21 @@ bool ArgsDumpCollector::settle_execution_end(uint64_t key, const DfxExecutionEnd
         if (!epoch.program_execution_end) epoch.program_execution_end = end;
         return epoch.program_execution_end->execution_sequence == end.execution_sequence;
     }
-    if (retain_across_runs_ || key != run_epoch_) return false;
+    if (retain_across_runs_ || key != recording_key_) return false;
     if (!ordinary_execution_end_) ordinary_execution_end_ = end;
     return ordinary_execution_end_->execution_sequence == end.execution_sequence;
 }
 
-int ArgsDumpCollector::close_recorded_window(uint64_t epoch) {
+int ArgsDumpCollector::close_recorded_window(uint64_t recording_key) {
     {
         std::lock_guard<std::mutex> lock(retained_mu_);
-        const int slot = retained_find_slot(epoch);
+        const int slot = retained_find_slot(recording_key);
         if (slot < 0 || !retained_epochs_[static_cast<size_t>(slot)].recorded_window ||
             retained_epochs_[static_cast<size_t>(slot)].target_installed)
             return 0;
     }
     quiesce();
-    return run_close(epoch, true);
+    return run_close(recording_key, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -456,7 +459,7 @@ int ArgsDumpCollector::close_recorded_window(uint64_t epoch) {
 // ---------------------------------------------------------------------------
 
 bool ArgsDumpCollector::run_begin(
-    uint64_t run_epoch, const std::string &output_prefix, DumpArgsLevel dump_args_level,
+    uint64_t recording_key, const std::string &output_prefix, DumpArgsLevel dump_args_level,
     simpler::dfx::runs::AdmissionRefusal *why, bool recorded_window
 ) {
     if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Fatal;
@@ -470,13 +473,15 @@ bool ArgsDumpCollector::run_begin(
         if (!retained_ensure_ready(recorded_window)) {
             LOG_ERROR(
                 "Args dump: run %llu refused, retention could not be prepared",
-                static_cast<unsigned long long>(run_epoch)
+                static_cast<unsigned long long>(recording_key)
             );
             return false;
         }
     }
     if (retained_fatal_.load(std::memory_order_acquire)) {
-        LOG_ERROR("Args dump: run %llu refused, the collector is fatal", static_cast<unsigned long long>(run_epoch));
+        LOG_ERROR(
+            "Args dump: run %llu refused, the collector is fatal", static_cast<unsigned long long>(recording_key)
+        );
         return false;
     }
     std::filesystem::path run_dir;
@@ -484,7 +489,7 @@ bool ArgsDumpCollector::run_begin(
         run_dir = resolve_run_directory(output_prefix);
         std::filesystem::create_directories(run_dir);
     } catch (const std::exception &e) {
-        LOG_ERROR("Args dump: run %llu refused, %s", static_cast<unsigned long long>(run_epoch), e.what());
+        LOG_ERROR("Args dump: run %llu refused, %s", static_cast<unsigned long long>(recording_key), e.what());
         return false;
     }
     // A failed run's temporary manifest is its evidence and this contract never
@@ -494,7 +499,7 @@ bool ArgsDumpCollector::run_begin(
         LOG_ERROR(
             "Args dump: run %llu refused, %s still holds a failed run's temporary manifest; "
             "read it and remove it to reuse this destination",
-            static_cast<unsigned long long>(run_epoch), run_dir.c_str()
+            static_cast<unsigned long long>(recording_key), run_dir.c_str()
         );
         return false;
     }
@@ -510,8 +515,10 @@ bool ArgsDumpCollector::run_begin(
                 if (retained_epochs_[i].run_dir == run_dir) {
                     LOG_ERROR(
                         "Args dump: run %llu refused, %s is still owned by run %llu",
-                        static_cast<unsigned long long>(run_epoch), run_dir.c_str(),
-                        static_cast<unsigned long long>(retained_epochs_[i].epoch.load(std::memory_order_acquire))
+                        static_cast<unsigned long long>(recording_key), run_dir.c_str(),
+                        static_cast<unsigned long long>(
+                            retained_epochs_[i].recording_key.load(std::memory_order_acquire)
+                        )
                     );
                     return false;
                 }
@@ -528,7 +535,7 @@ bool ArgsDumpCollector::run_begin(
             if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Capacity;
             LOG_ERROR(
                 "Args dump: run %llu refused, both retained runs are still unpublished",
-                static_cast<unsigned long long>(run_epoch)
+                static_cast<unsigned long long>(recording_key)
             );
             return false;
         }
@@ -537,7 +544,7 @@ bool ArgsDumpCollector::run_begin(
     RetainedEpoch &epoch = retained_epochs_[slot];
     const size_t bucket_count = static_cast<size_t>(manager_.shard_count()) + 1;
     epoch.reset_run_state(bucket_count, num_dump_threads_);
-    epoch.epoch.store(run_epoch, std::memory_order_relaxed);
+    epoch.recording_key.store(recording_key, std::memory_order_relaxed);
     epoch.run_dir = run_dir;
     epoch.level = dump_args_level;
     epoch.recorded_window = recorded_window;
@@ -547,12 +554,16 @@ bool ArgsDumpCollector::run_begin(
     if (!epoch.live_executions()) {
         // One exclusive token owns both this run's payload file and its temporary
         // manifest, reserved before either is opened.
-        if (!simpler::dfx::args_dump::reserve_output_token(run_dir, run_epoch, &epoch.token)) {
+        if (!simpler::dfx::args_dump::reserve_output_token(
+                run_dir, simpler::dfx::ExecutionService::recording_ordinal(recording_key), &epoch.token
+            )) {
             LOG_ERROR(
                 "Args dump: run %llu refused, no exclusive output name pair was available in %s",
-                static_cast<unsigned long long>(run_epoch), run_dir.c_str()
+                static_cast<unsigned long long>(recording_key), run_dir.c_str()
             );
-            retained_errors_.record(run_epoch, Verdict::NameUnavailable, "no exclusive output name pair was available");
+            retained_errors_.record(
+                recording_key, Verdict::NameUnavailable, "no exclusive output name pair was available"
+            );
             return false;
         }
         // Append only. The exclusive reservation is what makes that safe, and it is
@@ -560,7 +571,7 @@ bool ArgsDumpCollector::run_begin(
         epoch.payload_file.open(epoch.token.payload_path, std::ios::binary | std::ios::app);
         if (!epoch.payload_file.is_open()) {
             LOG_ERROR(
-                "Args dump: run %llu refused, could not open %s", static_cast<unsigned long long>(run_epoch),
+                "Args dump: run %llu refused, could not open %s", static_cast<unsigned long long>(recording_key),
                 epoch.token.payload_path.c_str()
             );
             epoch.payload_file.clear();
@@ -587,7 +598,7 @@ bool ArgsDumpCollector::run_begin(
             ) != 0) {
             LOG_ERROR(
                 "Args dump: run %llu refused, lane %d counters were not readable",
-                static_cast<unsigned long long>(run_epoch), t
+                static_cast<unsigned long long>(recording_key), t
             );
             if (epoch.payload_opened) epoch.payload_file.close();
             epoch.payload_file.clear();
@@ -601,11 +612,11 @@ bool ArgsDumpCollector::run_begin(
             // risk of reaching the bound and does not prove that an
             // arbitrarily long single run stays inside it.
             retained_errors_.record(
-                run_epoch, Verdict::CounterExhausted, "a lane's payload counter is out of headroom"
+                recording_key, Verdict::CounterExhausted, "a lane's payload counter is out of headroom"
             );
             LOG_ERROR(
                 "Args dump: run %llu refused, lane %d payload counter is out of headroom",
-                static_cast<unsigned long long>(run_epoch), t
+                static_cast<unsigned long long>(recording_key), t
             );
             if (epoch.payload_opened) epoch.payload_file.close();
             epoch.payload_file.clear();
@@ -620,12 +631,12 @@ bool ArgsDumpCollector::run_begin(
     // resource an admission needs: a run that cannot be accounted for runs
     // without diagnostics rather than unaccounted.
     if (!recorded_window && terminal_banks_.opened()) {
-        epoch.terminal_bank = terminal_banks_.reserve(run_epoch);
+        epoch.terminal_bank = terminal_banks_.reserve(recording_key);
         if (!epoch.terminal_bank.held()) {
             if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Capacity;
             LOG_ERROR(
                 "Args dump: run %llu refused, every per-run terminal bank is in use",
-                static_cast<unsigned long long>(run_epoch)
+                static_cast<unsigned long long>(recording_key)
             );
             if (epoch.payload_opened) epoch.payload_file.close();
             epoch.payload_file.clear();
@@ -647,7 +658,9 @@ bool ArgsDumpCollector::run_begin(
     // its first buffers would belong to no run.
     uint64_t reference_request = 0;
     if (!request_run_reference_release(kControlAckBudgetMs, &reference_request)) {
-        log_transport_failure("admission-reference", run_epoch, epoch.cut_slot, epoch.cut_request, reference_request);
+        log_transport_failure(
+            "admission-reference", recording_key, epoch.cut_slot, epoch.cut_request, reference_request
+        );
         retained_set_fatal("a collector shard did not acknowledge the run table in time");
     }
     return !retained_fatal_.load(std::memory_order_acquire);
@@ -676,12 +689,12 @@ void ArgsDumpCollector::retained_withdraw_unpublished_slot(size_t slot) {
     retained_release_slot(slot);
 }
 
-bool ArgsDumpCollector::abandon_run(uint64_t run_epoch) {
+bool ArgsDumpCollector::abandon_run(uint64_t recording_key) {
     if (!retained_ready_.load(std::memory_order_acquire)) return true;
     size_t slot = 0;
     {
         std::scoped_lock<std::mutex> lock(retained_mu_);
-        const int found = retained_find_slot(run_epoch);
+        const int found = retained_find_slot(recording_key);
         // No slot under this identity: nothing of this run's to withdraw, and
         // nothing of anyone else's that this may touch.
         if (found < 0) return true;
@@ -711,7 +724,7 @@ bool ArgsDumpCollector::abandon_run(uint64_t run_epoch) {
         released = false;
     }
     if (!released) {
-        log_transport_failure("abandon-reference", run_epoch, epoch.cut_slot, epoch.cut_request, reference_request);
+        log_transport_failure("abandon-reference", recording_key, epoch.cut_slot, epoch.cut_request, reference_request);
         epoch.state.store(static_cast<int>(EpochState::Quarantined), std::memory_order_release);
         retained_finish_epoch(
             slot, Verdict::Quarantined, "a collector shard still holds an unlaunched run's reference"
@@ -736,7 +749,7 @@ bool ArgsDumpCollector::abandon_run(uint64_t run_epoch) {
     try {
         LOG_WARN(
             "Args dump: run %llu was admitted and never launched; its slot is released without a manifest",
-            static_cast<unsigned long long>(run_epoch)
+            static_cast<unsigned long long>(recording_key)
         );
     } catch (...) {}
     return true;
@@ -794,7 +807,7 @@ bool ArgsDumpCollector::retained_append_record(
     const uint64_t payload_size = record.payload_size;
     const int slot = static_cast<int>(&epoch - retained_epochs_.data());
     PayloadWriteRequest item{
-        lane, slot, epoch.epoch.load(std::memory_order_acquire), std::move(record.bytes), execution
+        lane, slot, epoch.recording_key.load(std::memory_order_acquire), std::move(record.bytes), execution
     };
     bool queued = false;
     {
@@ -864,9 +877,10 @@ void ArgsDumpCollector::deliver_buffer_for_test(const DumpReadyBufferInfo &info,
 // ---------------------------------------------------------------------------
 
 bool ArgsDumpCollector::retained_read_terminal_from_bank(RetainedEpoch &epoch) {
-    const uint64_t run_epoch = epoch.epoch.load(std::memory_order_acquire);
-    const simpler::dfx::credit::RunReconciliation settled =
-        terminal_banks_.settle(epoch.terminal_bank, run_epoch, epoch.collected_records.load(std::memory_order_acquire));
+    const uint64_t recording_key = epoch.recording_key.load(std::memory_order_acquire);
+    const simpler::dfx::credit::RunReconciliation settled = terminal_banks_.settle(
+        epoch.terminal_bank, recording_key, epoch.collected_records.load(std::memory_order_acquire)
+    );
     // Payload counts and record counts are different obligations and both are
     // kept: the arena is reusable once a payload is acknowledged, while the
     // manifest is complete only if every committed metadata record arrived.
@@ -889,7 +903,7 @@ bool ArgsDumpCollector::retained_read_terminal_from_bank(RetainedEpoch &epoch) {
         LOG_ERROR(
             "Args dump: run %llu read no usable accounting from its bank: %d of %d dimensioned producers claimed it, "
             "total=%llu published=%llu dropped=%llu live=%llu received=%llu fatal=%d",
-            static_cast<unsigned long long>(run_epoch), settled.reported_producers, settled.expected_producers,
+            static_cast<unsigned long long>(recording_key), settled.reported_producers, settled.expected_producers,
             static_cast<unsigned long long>(settled.produced), static_cast<unsigned long long>(settled.published),
             static_cast<unsigned long long>(settled.dropped), static_cast<unsigned long long>(settled.unsettled),
             static_cast<unsigned long long>(settled.received), settled.fatal_latched ? 1 : 0
@@ -964,7 +978,7 @@ int ArgsDumpCollector::retained_recover_leftover_records(
     // sequence the terminal state named. A disagreement means the address has
     // been recycled into another incarnation, or the mapping is not what it
     // was, and either way the contents are not this run's to read.
-    if (buf->run_epoch != epoch.epoch.load(std::memory_order_acquire) || buf->local_seq != expected_seq) {
+    if (buf->recording_key != epoch.recording_key.load(std::memory_order_acquire) || buf->local_seq != expected_seq) {
         return -1;
     }
     const uint32_t count = buf->count;
@@ -1032,7 +1046,7 @@ void ArgsDumpCollector::retained_decide_leftovers(RetainedEpoch &epoch) {
             epoch.records.unknown_lanes++;
             LOG_WARN(
                 "Args dump: run %llu lane %d leftover buffer identity is unknown; its contents were not read",
-                static_cast<unsigned long long>(epoch.epoch.load(std::memory_order_acquire)), t
+                static_cast<unsigned long long>(epoch.recording_key.load(std::memory_order_acquire)), t
             );
             break;
         case LeftoverOutcome::AlreadyDelivered:
@@ -1042,7 +1056,7 @@ void ArgsDumpCollector::retained_decide_leftovers(RetainedEpoch &epoch) {
             LOG_WARN(
                 "Args dump: run %llu lane %d had an unpublished buffer; its records and payload were recovered "
                 "under this run's execution claim",
-                static_cast<unsigned long long>(epoch.epoch.load(std::memory_order_acquire)), t
+                static_cast<unsigned long long>(epoch.recording_key.load(std::memory_order_acquire)), t
             );
             break;
         case LeftoverOutcome::None:
@@ -1051,7 +1065,7 @@ void ArgsDumpCollector::retained_decide_leftovers(RetainedEpoch &epoch) {
     }
 }
 
-bool ArgsDumpCollector::retained_wait_for_processing(RetainedEpoch &epoch, uint64_t run_epoch) {
+bool ArgsDumpCollector::retained_wait_for_processing(RetainedEpoch &epoch, uint64_t recording_key) {
     // A capture acknowledgement says only that every drain owner passed a
     // boundary after the request. It does **not** say the buffers it captured
     // have been processed: `ring_processed_` is advanced after
@@ -1081,10 +1095,10 @@ bool ArgsDumpCollector::retained_wait_for_processing(RetainedEpoch &epoch, uint6
             if (failed != 0) break;
         }
         if (std::chrono::steady_clock::now() >= deadline) {
-            log_transport_failure("processing-deadline", run_epoch, epoch.cut_slot, epoch.cut_request, 0);
+            log_transport_failure("processing-deadline", recording_key, epoch.cut_slot, epoch.cut_request, 0);
             LOG_ERROR(
                 "Args dump: run %llu could not prove its published buffers were processed within %d ms",
-                static_cast<unsigned long long>(run_epoch), kStage2WaitMs
+                static_cast<unsigned long long>(recording_key), kStage2WaitMs
             );
             break;
         }
@@ -1096,9 +1110,9 @@ bool ArgsDumpCollector::retained_wait_for_processing(RetainedEpoch &epoch, uint6
     return false;
 }
 
-int ArgsDumpCollector::run_close(uint64_t run_epoch, bool device_execution_complete) {
+int ArgsDumpCollector::run_close(uint64_t recording_key, bool device_execution_complete) {
     if (!retained_ready_.load(std::memory_order_acquire)) return 0;
-    const int found = retained_find_slot(run_epoch);
+    const int found = retained_find_slot(recording_key);
     if (found < 0) return 0;
     const size_t slot = static_cast<size_t>(found);
     RetainedEpoch &epoch = retained_epochs_[slot];
@@ -1149,18 +1163,18 @@ int ArgsDumpCollector::run_close(uint64_t run_epoch, bool device_execution_compl
         if (epoch.cut_slot < 0) {
             LOG_ERROR(
                 "Args dump: run %llu got no cut slot, so its transport cannot be proved",
-                static_cast<unsigned long long>(run_epoch)
+                static_cast<unsigned long long>(recording_key)
             );
         } else if (!cut_wait_for_ack(request, kCutAckBudgetMs)) {
             LOG_WARN(
-                "Args dump: run %llu cut capture did not complete in %d ms", static_cast<unsigned long long>(run_epoch),
-                kCutAckBudgetMs
+                "Args dump: run %llu cut capture did not complete in %d ms",
+                static_cast<unsigned long long>(recording_key), kCutAckBudgetMs
             );
             // Not a verdict yet: the wait below re-reads the acknowledgement,
             // so a capture that lands a moment later still counts.
-            processed = retained_wait_for_processing(epoch, run_epoch);
+            processed = retained_wait_for_processing(epoch, recording_key);
         } else {
-            processed = retained_wait_for_processing(epoch, run_epoch);
+            processed = retained_wait_for_processing(epoch, recording_key);
         }
 
         int failed = 0;
@@ -1203,7 +1217,8 @@ int ArgsDumpCollector::run_close(uint64_t run_epoch, bool device_execution_compl
             LOG_ERROR(
                 "Args dump: run %llu closed unproved (transport processed=%d, producer accounting readable=%d); "
                 "no leftover buffer is read and no unprocessed payload is acknowledged",
-                static_cast<unsigned long long>(run_epoch), processed ? 1 : 0, epoch.records.terminal_readable ? 1 : 0
+                static_cast<unsigned long long>(recording_key), processed ? 1 : 0,
+                epoch.records.terminal_readable ? 1 : 0
             );
             rc = PTO_RUNTIME_ERR_INTERNAL;
         }
@@ -1216,7 +1231,7 @@ int ArgsDumpCollector::run_close(uint64_t run_epoch, bool device_execution_compl
         LOG_WARN(
             "Args dump: run %llu closed without an observed device fence; its dump is incomplete and no "
             "leftover buffer is read",
-            static_cast<unsigned long long>(run_epoch)
+            static_cast<unsigned long long>(recording_key)
         );
         // The caller already owns the failure that cleared the fence, and this
         // path must not displace it, so the incompleteness travels in the
@@ -1234,8 +1249,8 @@ int ArgsDumpCollector::run_close(uint64_t run_epoch, bool device_execution_compl
         epoch.target_installed = true;
         epoch.closed_at = std::chrono::steady_clock::now();
         const uint64_t watermark = retained_close_watermark_.load(std::memory_order_acquire);
-        if (watermark != UINT64_MAX && run_epoch > watermark) {
-            retained_close_watermark_.store(run_epoch, std::memory_order_release);
+        if (watermark != UINT64_MAX && recording_key > watermark) {
+            retained_close_watermark_.store(recording_key, std::memory_order_release);
         }
     }
     retained_bump_progress();
@@ -1323,17 +1338,17 @@ bool ArgsDumpCollector::retained_drain_payload_batch(int max_requests) {
         ExecutionReceipt *execution = nullptr;
         if (request.epoch_slot >= 0 && static_cast<size_t>(request.epoch_slot) < retained_epochs_.size()) {
             RetainedEpoch &epoch = retained_epochs_[static_cast<size_t>(request.epoch_slot)];
-            if (epoch.epoch.load(std::memory_order_acquire) != request.epoch) {
+            if (epoch.recording_key.load(std::memory_order_acquire) != request.recording_key) {
                 // The slot has moved on, so this request's own run was sealed
                 // without draining it. Recorded rather than appended: these
                 // bytes must never land in a successor's file, and the count
                 // it was holding went back with that run's slot.
-                retained_errors_.record_unknown_epoch(request.epoch, 1);
+                retained_errors_.record_unknown_recording(request.recording_key, 1);
             } else if (epoch.queued_payloads.fetch_sub(1, std::memory_order_acq_rel) == 0) {
                 // Unreachable by construction; the guard keeps a miscount from
                 // wrapping into an unbounded seal wait.
                 epoch.queued_payloads.store(0, std::memory_order_relaxed);
-                retained_errors_.record_unknown_epoch(request.epoch, 1);
+                retained_errors_.record_unknown_recording(request.recording_key, 1);
             } else if (request.execution != nullptr) {
                 execution = request.execution;
                 if (!write_execution_payload(epoch, *execution, request.bytes, payload, more_for_execution))
@@ -1452,7 +1467,7 @@ void ArgsDumpCollector::retained_seal(size_t slot) {
     }
     if (!released) {
         log_transport_failure(
-            "seal-reference", epoch.epoch.load(std::memory_order_acquire), epoch.cut_slot, epoch.cut_request,
+            "seal-reference", epoch.recording_key.load(std::memory_order_acquire), epoch.cut_slot, epoch.cut_request,
             reference_request
         );
         epoch.state.store(static_cast<int>(EpochState::Quarantined), std::memory_order_release);
@@ -1481,7 +1496,7 @@ void ArgsDumpCollector::retained_seal(size_t slot) {
             // silently complete.
             LOG_ERROR(
                 "Args dump: run %llu still counted %llu queued payload(s) with an empty queue",
-                static_cast<unsigned long long>(epoch.epoch.load(std::memory_order_acquire)),
+                static_cast<unsigned long long>(epoch.recording_key.load(std::memory_order_acquire)),
                 static_cast<unsigned long long>(epoch.queued_payloads.load(std::memory_order_acquire))
             );
             epoch.discarded_args.fetch_add(
@@ -1712,8 +1727,9 @@ bool ArgsDumpCollector::retained_publish_manifest(RetainedEpoch &epoch, Verdict 
     }
     LOG_INFO(
         "Args dump: run %llu published %s (%llu args, %s)",
-        static_cast<unsigned long long>(epoch.epoch.load(std::memory_order_acquire)), epoch.token.manifest_path.c_str(),
-        static_cast<unsigned long long>(meta.total_args), meta.bin_file.empty() ? "no payload" : meta.bin_file.c_str()
+        static_cast<unsigned long long>(epoch.recording_key.load(std::memory_order_acquire)),
+        epoch.token.manifest_path.c_str(), static_cast<unsigned long long>(meta.total_args),
+        meta.bin_file.empty() ? "no payload" : meta.bin_file.c_str()
     );
     return true;
 }
@@ -1739,8 +1755,8 @@ void ArgsDumpCollector::retained_credit_epoch(size_t slot) {
 
 void ArgsDumpCollector::retained_finish_epoch(size_t slot, Verdict verdict, const char *detail) {
     RetainedEpoch &epoch = retained_epochs_[slot];
-    const uint64_t run_epoch = epoch.epoch.load(std::memory_order_acquire);
-    retained_errors_.record(run_epoch, verdict, detail);
+    const uint64_t recording_key = epoch.recording_key.load(std::memory_order_acquire);
+    retained_errors_.record(recording_key, verdict, detail);
 
     if (verdict == Verdict::Quarantined) {
         // Nothing is freed and the slot is not returned. The collector-thread
@@ -1750,7 +1766,7 @@ void ArgsDumpCollector::retained_finish_epoch(size_t slot, Verdict verdict, cons
         retained_set_fatal(detail);
         try {
             LOG_ERROR(
-                "Args dump: run %llu ended %s (%s)", static_cast<unsigned long long>(run_epoch),
+                "Args dump: run %llu ended %s (%s)", static_cast<unsigned long long>(recording_key),
                 simpler::dfx::args_dump::verdict_name(verdict), detail != nullptr ? detail : ""
             );
         } catch (...) {}
@@ -1759,12 +1775,12 @@ void ArgsDumpCollector::retained_finish_epoch(size_t slot, Verdict verdict, cons
     try {
         if (simpler::dfx::args_dump::verdict_succeeds(verdict)) {
             LOG_INFO(
-                "Args dump: run %llu %s", static_cast<unsigned long long>(run_epoch),
+                "Args dump: run %llu %s", static_cast<unsigned long long>(recording_key),
                 simpler::dfx::args_dump::verdict_name(verdict)
             );
         } else {
             LOG_ERROR(
-                "Args dump: run %llu ended %s (%s)", static_cast<unsigned long long>(run_epoch),
+                "Args dump: run %llu ended %s (%s)", static_cast<unsigned long long>(recording_key),
                 simpler::dfx::args_dump::verdict_name(verdict), detail != nullptr ? detail : ""
             );
         }
@@ -1820,7 +1836,7 @@ bool ArgsDumpCollector::flush_retained_runs(int timeout_ms, std::string *error) 
                 if (state == static_cast<int>(EpochState::Free)) continue;
                 // Terminal, and reported below rather than waited for.
                 if (state == static_cast<int>(EpochState::Quarantined)) continue;
-                if (epoch.epoch.load(std::memory_order_acquire) <= watermark && epoch.target_installed) {
+                if (epoch.recording_key.load(std::memory_order_acquire) <= watermark && epoch.target_installed) {
                     pending = true;
                 }
             }
@@ -1879,7 +1895,7 @@ void ArgsDumpCollector::retained_note_unpublished_runs_abandoned() {
             continue;
         epoch.abandonment_recorded = true;
         retained_errors_.record(
-            epoch.epoch.load(std::memory_order_acquire), Verdict::Abandoned,
+            epoch.recording_key.load(std::memory_order_acquire), Verdict::Abandoned,
             "the collector was torn down before this run was published"
         );
     }
@@ -1895,7 +1911,7 @@ void ArgsDumpCollector::retained_release_resources() {
         const int state = retained_epochs_[slot].state.load(std::memory_order_acquire);
         if (state == static_cast<int>(EpochState::Free)) continue;
         retained_release_deferred_.store(true, std::memory_order_release);
-        const uint64_t run_epoch = retained_epochs_[slot].epoch.load(std::memory_order_acquire);
+        const uint64_t recording_key = retained_epochs_[slot].recording_key.load(std::memory_order_acquire);
         // A slot still held here owes a manifest that will now never appear,
         // and the sticky record is the only thing that can say so. A
         // `Quarantined` epoch already has its verdict from the seal that could
@@ -1904,7 +1920,7 @@ void ArgsDumpCollector::retained_release_resources() {
         // would make a rolled-back launch read as lost output.
         LOG_WARN(
             "Args dump: run %llu storage is held until the collector threads are joined",
-            static_cast<unsigned long long>(run_epoch)
+            static_cast<unsigned long long>(recording_key)
         );
     }
     LOG_INFO("Args dump: retained runs released: %s", retained_errors_.report().c_str());
@@ -1962,26 +1978,26 @@ ArgsDumpCollector::RetainedRunStats ArgsDumpCollector::retained_run_stats_for_te
     return s;
 }
 
-uint64_t ArgsDumpCollector::run_terminal_bank_address(uint64_t run_epoch) const {
-    if (run_epoch == 0) return 0;
+uint64_t ArgsDumpCollector::run_terminal_bank_address(uint64_t recording_key) const {
+    if (recording_key == 0) return 0;
     std::lock_guard<std::mutex> lk(retained_mu_);
     for (const RetainedEpoch &epoch : retained_epochs_) {
         if (epoch.state.load(std::memory_order_acquire) == static_cast<int>(EpochState::Free)) continue;
-        if (epoch.epoch.load(std::memory_order_acquire) != run_epoch) continue;
+        if (epoch.recording_key.load(std::memory_order_acquire) != recording_key) continue;
         if (!epoch.terminal_bank.held()) return 0;
         return terminal_banks_.bank_address(epoch.terminal_bank.index());
     }
     return 0;
 }
 
-void ArgsDumpCollector::discard_run_terminal_bank(uint64_t run_epoch) {
-    if (run_epoch == 0) return;
+void ArgsDumpCollector::discard_run_terminal_bank(uint64_t recording_key) {
+    if (recording_key == 0) return;
     bool discarded = false;
     {
         std::lock_guard<std::mutex> lk(retained_mu_);
         for (RetainedEpoch &epoch : retained_epochs_) {
             if (epoch.state.load(std::memory_order_acquire) == static_cast<int>(EpochState::Free)) continue;
-            if (epoch.epoch.load(std::memory_order_acquire) != run_epoch) continue;
+            if (epoch.recording_key.load(std::memory_order_acquire) != recording_key) continue;
             if (!epoch.terminal_bank.held()) break;
             // Only the device storage. A failed run's payload and manifest are
             // its evidence and are never removed here.
@@ -1993,12 +2009,12 @@ void ArgsDumpCollector::discard_run_terminal_bank(uint64_t run_epoch) {
     // The writer may already have retired this run's slot and parked its bank;
     // the proof is still this run's to act on. Taken second, so a bank the slot
     // still held is never looked for twice.
-    if (!discarded) discarded = terminal_banks_.reclaim(run_epoch);
+    if (!discarded) discarded = terminal_banks_.reclaim(recording_key);
     if (!discarded) return;
     LOG_INFO(
         "Args dump terminal: run %llu returns its bank unread — it failed with every producer proved stopped, so "
         "its entries are discarded rather than withdrawn",
-        static_cast<unsigned long long>(run_epoch)
+        static_cast<unsigned long long>(recording_key)
     );
 }
 

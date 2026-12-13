@@ -355,7 +355,7 @@ def external_producer(name):
 def invocation_spans(spans):
     """Return the spans the invocation-keyed views may consume.
 
-    Those views key on ``(pid, inv)``, and ``inv`` is a native run epoch. Two
+    Those views key on ``(pid, inv)``, where ``inv`` is a process-local STRACE invocation ID. Two
     families carry none, so admitting either would group all of its spans into
     one forged invocation: the per-task ``node``/``network*`` scheduler family,
     and anything an external producer emitted under ``ext.``.

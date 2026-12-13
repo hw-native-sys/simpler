@@ -36,7 +36,7 @@ def _read_rows(path):
             or columns[-3:]
             != [
                 "event_type",
-                "run_epoch",
+                "recording_key",
                 "execution_sequence",
             ]
         ):
@@ -105,7 +105,9 @@ def read_pmu_samples(path: str | Path, *, recorded: bool = False) -> dict:
         raise ValueError("PMU device record count does not match the CSV")
     sequence = collection["execution_end"]["sequence"]
     if any(
-        int(row["run_epoch"]) != key or int(row["event_type"]) != event or int(row["execution_sequence"]) != sequence
+        int(row["recording_key"]) != key
+        or int(row["event_type"]) != event
+        or int(row["execution_sequence"]) != sequence
         for row in rows
     ):
         raise ValueError("PMU rows do not match the frozen window selection")
@@ -114,7 +116,7 @@ def read_pmu_samples(path: str | Path, *, recorded: bool = False) -> dict:
         "transport_retired_buffers",
         "transport_retired_records",
         "collector_transport_retired_buffers",
-        "collector_unknown_epoch_buffers",
+        "collector_unknown_recording_buffers",
         "clamped_buffers",
     ):
         if _count(collection.get(name), name) != 0:

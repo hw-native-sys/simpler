@@ -174,8 +174,8 @@ bytes, not wrapping ring offsets:
 
 ```json
 {"fatal": false, "dropped": 0, "total": 4, "task_window_max": [8, 4], "heap_max": [268435456, 268435456], "dep_pool_max": [1024, 1024], "tensormap_max": 65536, "execution_sequence": 23, "execution_status": 0, "execution_dropped_records": 0}
-{"site": "example_orchestration.cpp:77", "phase": "begin", "depth": 1, "ring": 1, "task_window_start": 0, "task_window_end": 0, "heap_start": 0, "heap_end": 0, "dep_pool_start": 1, "dep_pool_end": 1, "tensormap": 0, "run_epoch": 0, "buf_seq": 0}
-{"site": "example_orchestration.cpp:77", "phase": "end", "depth": 1, "ring": 1, "task_window_start": 0, "task_window_end": 4, "heap_start": 0, "heap_end": 8192, "dep_pool_start": 1, "dep_pool_end": 6, "tensormap": 5, "run_epoch": 0, "buf_seq": 0}
+{"site": "example_orchestration.cpp:77", "phase": "begin", "depth": 1, "ring": 1, "task_window_start": 0, "task_window_end": 0, "heap_start": 0, "heap_end": 0, "dep_pool_start": 1, "dep_pool_end": 1, "tensormap": 0, "buf_seq": 0}
+{"site": "example_orchestration.cpp:77", "phase": "end", "depth": 1, "ring": 1, "task_window_start": 0, "task_window_end": 4, "heap_start": 0, "heap_end": 8192, "dep_pool_start": 1, "dep_pool_end": 6, "tensormap": 5, "buf_seq": 0}
 ```
 
 Metadata line (line 1):
@@ -325,14 +325,14 @@ clearing the pointer would orphan a pool buffer. A mapped terminal bank supplies
 per-run accounting publication; it does not select who initializes the producer.
 Disabled invocations leave the resident producer state and terminal untouched,
 even when sim retains the pool address.
-The shared accounting epoch is published after initialization, using existing
-padding without growing the shared region. Ordinary collection checks it against
-the admitted run before recovery or export. A run that never reaches device
+The producer publishes its DFX recording key after initializing shared
+accounting. Ordinary collection checks it against the admitted recording
+before recovery or export. A run that never reaches device
 initialization, or whose shared-region read fails, cannot export the predecessor's
 accounting. This marker identifies initialization; it does not prove completion.
 A producerless runtime (`CapacityMetadata.required=false`, as in HBG) still
-exports its metadata-only artifact; it has no producer epoch to validate.
-Unknown/required producers retain the epoch check.
+exports its metadata-only artifact without a producer key. A required or
+unknown producer must supply a matching key.
 
 Ordinary collection is best effort: a rejected snapshot is logged and no artifact
 is written; the diagnostic rejection does not replace the computation result.
@@ -362,7 +362,6 @@ Per-sample lines, oldest-first:
 | `dep_pool_start` | int | Scheduler-published dependency-list pool tail at this boundary |
 | `dep_pool_end` | int | Scheduler-published dependency-list pool top at this boundary |
 | `tensormap` | int | Tensormap entries in use |
-| `run_epoch` | uint | Reserved row field. Ascend execution archives write `0` and identify the execution in the first metadata line |
 | `buf_seq` | uint | Generation from the producer's persistent buffer rotation counter |
 
 `start`/`end` are the ring's tail/head pointers at that boundary — see

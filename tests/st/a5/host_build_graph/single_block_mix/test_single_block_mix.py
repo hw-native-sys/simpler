@@ -153,7 +153,7 @@ def _check_mix_payloads(manifest, payload, level, args, params):
         assert records == [] and manifest["total_args"] == 0 and payload == b""
         return
     assert len(records) == manifest["total_args"] == TASK_COUNT * 9
-    assert {record["run_epoch"] for record in records} == {0}
+    assert all("run_epoch" not in record for record in records)
     inputs = (args.a, args.b, None, args.d, args.e, None, args.g, args.h, None)
     outputs = {2: args.c, 5: args.f, 8: args.i}
     seen, intervals = set(), []

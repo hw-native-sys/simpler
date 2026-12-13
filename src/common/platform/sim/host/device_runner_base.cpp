@@ -1155,7 +1155,7 @@ void SimDeviceRunnerBase::publish_host_phase_records_to_swimlane(uint32_t pipeli
 }
 
 int SimDeviceRunnerBase::start_shared_collectors_for_run(
-    const DfxRunConfig &dfx, uint64_t run_epoch, const RunLocalDfxMetadata &run_metadata, DiagnosticAdmission *admission
+    const DfxRunConfig &dfx, const RunLocalDfxMetadata &run_metadata, DiagnosticAdmission *admission
 ) {
     // Read before the first owner is asked. A release that lands between this
     // read and a caller's wait has already advanced past it, so the caller
@@ -1200,7 +1200,7 @@ int SimDeviceRunnerBase::start_shared_collectors_for_run(
         if (!chip_swimlane_collector_.run_begin_execution(
                 run_metadata.dfx_recording_key, dfx.output_prefix, dfx.chip_swimlane_level, run_metadata.core_types,
                 run_metadata.core_type_count, run_metadata.host_orchestrated, run_metadata.artifact_identity, &why,
-                run_epoch
+                run_metadata.host_invocation
             )) {
             LOG_ERROR(
                 "Chip Swimlane could not admit recording %llu",
@@ -1237,7 +1237,7 @@ int SimDeviceRunnerBase::start_shared_collectors_for_run(
         // drop a predecessor's rows.
         if (pmu_collector_.retains_runs()) {
             // Reader shards before admission, and only here: admitting a run
-            // waits for every shard to acknowledge the new epoch table, and a
+            // waits for every shard to acknowledge the new recording table, and a
             // shard that has not been spawned cannot acknowledge anything.
             pmu_collector_.start(thread_factory);
             if (!pmu_collector_.run_begin(key, make_pmu_csv_path(dfx.output_prefix), dfx.pmu_event_type, &why)) {
@@ -1537,7 +1537,7 @@ void SimDeviceRunnerBase::write_host_phase_records_artifact(const std::string &o
 }
 
 void SimDeviceRunnerBase::close_pmu_run_boundary(
-    const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+    const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
 ) {
     if (!pmu_collector_.retains_runs()) {
         pmu_collector_.quiesce();
@@ -1554,14 +1554,14 @@ void SimDeviceRunnerBase::close_pmu_run_boundary(
     // recovery path clears it, and a producer may then never have reached its
     // own close.
     (void)dfx;
-    pmu_collector_.run_close(run_epoch, device_execution_complete);
+    pmu_collector_.run_close(recording_key, device_execution_complete);
     simpler::dfx::runs::settle_failed_run_terminal_bank(
-        pmu_collector_, run_epoch, device_execution_complete, device_producers_stopped
+        pmu_collector_, recording_key, device_execution_complete, device_producers_stopped
     );
 }
 
 int SimDeviceRunnerBase::close_args_dump_run_boundary(
-    const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+    const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
 ) {
     if (!dump_collector_.retains_runs()) {
         return dump_collector_.close_ordinary_run(device_execution_complete || device_producers_stopped);
@@ -1575,15 +1575,15 @@ int SimDeviceRunnerBase::close_args_dump_run_boundary(
     // Non-zero when the close could not prove this run's published buffers were
     // processed into host-owned storage inside its execution claim. That is an
     // ownership failure, not a file annotation, so it travels out of here.
-    const int rc = dump_collector_.run_close(run_epoch, device_execution_complete);
+    const int rc = dump_collector_.run_close(recording_key, device_execution_complete);
     simpler::dfx::runs::settle_failed_run_terminal_bank(
-        dump_collector_, run_epoch, device_execution_complete, device_producers_stopped
+        dump_collector_, recording_key, device_execution_complete, device_producers_stopped
     );
     return rc;
 }
 
 void SimDeviceRunnerBase::close_scope_stats_run_boundary(
-    const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+    const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
 ) {
     if (!scope_stats_collector_.retains_runs()) {
         scope_stats_collector_.close_ordinary_run(
@@ -1597,9 +1597,9 @@ void SimDeviceRunnerBase::close_scope_stats_run_boundary(
     // this run's fence and is the whole of this collector's completion proof:
     // without it nothing shared is read and the run produces no artifact.
     (void)dfx;
-    scope_stats_collector_.run_close(run_epoch, device_execution_complete);
+    scope_stats_collector_.run_close(recording_key, device_execution_complete);
     simpler::dfx::runs::settle_failed_run_terminal_bank(
-        scope_stats_collector_, run_epoch, device_execution_complete, device_producers_stopped
+        scope_stats_collector_, recording_key, device_execution_complete, device_producers_stopped
     );
 }
 
@@ -1891,7 +1891,7 @@ void SimDeviceRunnerBase::release_callable_state() {
     aicpu_dlopen_total_ = 0;
 }
 
-bool SimDeviceRunnerBase::every_enabled_owner_can_admit(const DfxRunConfig &dfx, uint64_t run_epoch) const {
+bool SimDeviceRunnerBase::every_enabled_owner_can_admit(const DfxRunConfig &dfx, uint64_t recording_key) const {
     // The onboard base's reasoning, on the sim runner's own members: an owner
     // with no mapped bank cannot tell two open runs apart whatever its
     // capacity, and an owner with none free declines this round only.
@@ -1902,37 +1902,37 @@ bool SimDeviceRunnerBase::every_enabled_owner_can_admit(const DfxRunConfig &dfx,
     if (dfx.dump_args_enabled()) {
         if (!dump_collector_.device_publishes_run_terminal()) return false;
         if (!dump_collector_.can_admit_retained_run()) return false;
-        if (!dump_collector_.can_take_run_terminal_bank(run_epoch)) return false;
+        if (!dump_collector_.can_take_run_terminal_bank(recording_key)) return false;
     }
     if (dfx.pmu_enabled) {
         if (!pmu_collector_.device_publishes_run_terminal()) return false;
         if (!pmu_collector_.can_admit_retained_run()) return false;
-        if (!pmu_collector_.can_take_run_terminal_bank(run_epoch)) return false;
+        if (!pmu_collector_.can_take_run_terminal_bank(recording_key)) return false;
     }
     // dep_gen's device side exists only where the graph is built on the device,
     // and the collector itself lives on the arch runner — so both the
     // host-orch question and the capacity one are answered through the hook.
-    if (dfx.dep_gen_enabled && !dep_gen_can_admit_joined_run(run_epoch)) return false;
+    if (dfx.dep_gen_enabled && !dep_gen_can_admit_joined_run(recording_key)) return false;
     if (dfx.scope_stats_enabled) {
         if (!scope_stats_collector_.device_publishes_run_terminal()) return false;
         if (!scope_stats_collector_.can_admit_retained_run()) return false;
-        if (!scope_stats_collector_.can_take_run_terminal_bank(run_epoch)) return false;
+        if (!scope_stats_collector_.can_take_run_terminal_bank(recording_key)) return false;
     }
     return true;
 }
 
 void SimDeviceRunnerBase::resolve_run_terminal_banks(
-    const DfxRunConfig &dfx, uint64_t run_epoch, KernelArgs &kernel_args
+    const DfxRunConfig &dfx, uint64_t recording_key, KernelArgs &kernel_args
 ) const {
     // Written unconditionally, including the zeroes: the fields mean "this
     // run's bank", and argument storage is reused across runs, so a field left
     // alone would hand a successor its predecessor's address.
     kernel_args.args_dump_run_terminal_bank =
-        dfx.dump_args_enabled() ? dump_collector_.run_terminal_bank_address(run_epoch) : 0;
-    kernel_args.pmu_run_terminal_bank = dfx.pmu_enabled ? pmu_collector_.run_terminal_bank_address(run_epoch) : 0;
-    kernel_args.dep_gen_run_terminal_bank = dfx.dep_gen_enabled ? dep_gen_run_terminal_bank(run_epoch) : 0;
+        dfx.dump_args_enabled() ? dump_collector_.run_terminal_bank_address(recording_key) : 0;
+    kernel_args.pmu_run_terminal_bank = dfx.pmu_enabled ? pmu_collector_.run_terminal_bank_address(recording_key) : 0;
+    kernel_args.dep_gen_run_terminal_bank = dfx.dep_gen_enabled ? dep_gen_run_terminal_bank(recording_key) : 0;
     kernel_args.scope_stats_run_terminal_bank =
-        dfx.scope_stats_enabled ? scope_stats_collector_.run_terminal_bank_address(run_epoch) : 0;
+        dfx.scope_stats_enabled ? scope_stats_collector_.run_terminal_bank_address(recording_key) : 0;
 }
 
 void SimDeviceRunnerBase::install_credit_release_notifiers() {

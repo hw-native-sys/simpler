@@ -37,6 +37,7 @@
 
 #include "common/memory_barrier.h"
 #include "common/unified_log.h"
+#include "host/dfx_execution_service.h"
 #include "host/profiling_copy.h"
 #include "../../../../common/worker/runtime_c_api.h"
 
@@ -324,7 +325,7 @@ std::string PmuCollector::build_csv_header(const PmuEventConfig *events) const {
         header += ',';
         header += name;
     }
-    header += ",event_type,run_epoch,execution_sequence\n";
+    header += ",event_type,recording_key,execution_sequence\n";
     return header;
 }
 
@@ -346,7 +347,7 @@ void PmuCollector::rebuild_csv_header() {
     csv_header_ = build_csv_header(pmu_resolve_event_config_a5(event_type_));
 }
 
-bool PmuCollector::begin_run(const std::string &csv_path, PmuEventType event_type, uint64_t run_epoch) {
+bool PmuCollector::begin_run(const std::string &csv_path, PmuEventType event_type, uint64_t recording_key) {
     const auto destination = retained_runs_.available_destination(csv_path);
     if (!destination) return false;
     if (!simpler::dfx::pmu::invalidate_collection_metadata(*destination)) {
@@ -356,7 +357,7 @@ bool PmuCollector::begin_run(const std::string &csv_path, PmuEventType event_typ
     // Before reset_collector_shards(): it rebuilds the shard paths from csv_path_.
     csv_path_ = *destination;
     event_type_ = event_type;
-    ordinary_run_epoch_ = run_epoch;
+    ordinary_recording_key_ = recording_key;
     ordinary_execution_sequence_.store(0, std::memory_order_relaxed);
     ordinary_received_buffers_.store(0, std::memory_order_relaxed);
     ordinary_execution_mismatch_.store(false, std::memory_order_relaxed);
@@ -424,7 +425,7 @@ bool PmuCollector::open_run_terminal_banks(int expected_producers) {
 }
 
 simpler::dfx::pmu::RecordProofs PmuCollector::snapshot_run_records_from_terminal(
-    bool device_execution_complete, simpler::dfx::credit::Reservation &bank, uint64_t run_epoch
+    bool device_execution_complete, simpler::dfx::credit::Reservation &bank, uint64_t recording_key
 ) {
     simpler::dfx::pmu::RecordProofs proofs;
     proofs.device_execution_complete = device_execution_complete;
@@ -449,10 +450,10 @@ simpler::dfx::pmu::RecordProofs PmuCollector::snapshot_run_records_from_terminal
     simpler::dfx::credit::ProducerNote notes[PLATFORM_MAX_CORES];
     int note_count = 0;
     const simpler::dfx::credit::RunReconciliation settled =
-        terminal_banks_.settle(bank, run_epoch, /*received=*/0, notes, PLATFORM_MAX_CORES, &note_count);
+        terminal_banks_.settle(bank, recording_key, /*received=*/0, notes, PLATFORM_MAX_CORES, &note_count);
     // One line per run, from the host, where CI keeps it: what each of this
     // run's own cores observed of its counting window at its own init, taken
-    // from the entries that carry this run's epoch.
+    // from the entries that carry this recording's key.
     //
     // At LOG_TIMING because that is the default threshold (`InitArgs::log_level`
     // and `simpler::log::kDefaultThreshold` are both 25): an INFO line is below
@@ -478,7 +479,7 @@ simpler::dfx::pmu::RecordProofs PmuCollector::snapshot_run_records_from_terminal
             "PMU_CTRL_0 0x%x / PMU_CTRL_1 0x%x at init, 0x%x / 0x%x at close. Every figure is read back from the "
             "address this run programmed, so none distinguishes a wrong-but-writable window, and none observes "
             "whether the AICore opened its own per-task gate; the physical id is what selected that window",
-            static_cast<unsigned long long>(run_epoch), settled.reported_producers,
+            static_cast<unsigned long long>(recording_key), settled.reported_producers,
             settled.notes_by_code[PMU_NOTE_ENABLED], settled.notes_by_code[PMU_NOTE_DISABLED],
             settled.notes_by_code[PMU_NOTE_NO_WINDOW], settled.close_notes_by_code[PMU_NOTE_HELD],
             settled.close_notes_by_code[PMU_NOTE_LOST],
@@ -495,7 +496,7 @@ simpler::dfx::pmu::RecordProofs PmuCollector::snapshot_run_records_from_terminal
         LOG_TIMING(
             "PmuCollector terminal: run %llu core %d recorded %llu task(s); physical core %u, PMU_CTRL_0 0x%x / "
             "PMU_CTRL_1 0x%x at init (code %u) and 0x%x / 0x%x at close (code %u)",
-            static_cast<unsigned long long>(run_epoch), notes[i].producer,
+            static_cast<unsigned long long>(recording_key), notes[i].producer,
             static_cast<unsigned long long>(notes[i].records), payload & PMU_NOTE_PHYSICAL_MASK,
             (payload >> PMU_NOTE_PHYSICAL_BITS) & 0x3Fu, (payload >> (PMU_NOTE_PHYSICAL_BITS + 6)) & 0x3Fu,
             diagnostic_terminal_note_code(notes[i].note), (close_payload >> PMU_NOTE_PHYSICAL_BITS) & 0x3Fu,
@@ -586,7 +587,7 @@ void PmuCollector::append_buffer_to_csv_shard(
         evt = &PMU_EVENTS_A5_PIPE_UTIL;
     }
 
-    const uint64_t run_epoch = buf->run_epoch;
+    const uint64_t ordinal = simpler::dfx::ExecutionService::recording_ordinal(buf->recording_key);
 
     auto &rows = csv_shard_files_[shard];
     for (uint32_t i = 0; i < n; i++) {
@@ -602,7 +603,7 @@ void PmuCollector::append_buffer_to_csv_shard(
             }
             rows << ',' << r.pmu_counters[k];
         }
-        rows << ',' << static_cast<uint32_t>(event_type_) << ',' << run_epoch << ',' << buf->execution_sequence << '\n';
+        rows << ',' << static_cast<uint32_t>(event_type_) << ',' << ordinal << ',' << buf->execution_sequence << '\n';
     }
     if (!rows.good()) {
         LOG_ERROR("PmuCollector: failed to write CSV shard file: %s", csv_shard_paths_[shard].c_str());
@@ -684,7 +685,7 @@ void PmuCollector::on_buffer_collected(const PmuReadyBufferInfo &info, int colle
     const auto *buffer = static_cast<const PmuBuffer *>(info.host_buffer_ptr);
     if (buffer == nullptr) return;
     if ((info.execution_sequence != 0 || buffer->execution_sequence != 0) &&
-        (info.recording_key != buffer->run_epoch || info.execution_sequence != buffer->execution_sequence ||
+        (info.recording_key != buffer->recording_key || info.execution_sequence != buffer->execution_sequence ||
          info.record_count != buffer->count)) {
         retained_runs_.note_execution_buffer_loss(info.recording_key, info.execution_sequence, info.record_count);
         LOG_ERROR("PMU ready descriptor and copied payload disagree");
@@ -698,8 +699,8 @@ void PmuCollector::on_buffer_collected(const PmuReadyBufferInfo &info, int colle
             collector_shard
         ))
         return;
-    if (retains_runs() || (retained_runs_.ready() && buffer_run_epoch(info.host_buffer_ptr) !=
-                                                         ordinary_run_epoch_.load(std::memory_order_acquire))) {
+    if (retains_runs() || (retained_runs_.ready() && buffer_recording_key(info.host_buffer_ptr) !=
+                                                         ordinary_recording_key_.load(std::memory_order_acquire))) {
         retained_runs_.route_buffer(
             info.host_buffer_ptr, static_cast<int>(info.core_index), static_cast<int>(info.thread_index),
             collector_shard
@@ -710,7 +711,7 @@ void PmuCollector::on_buffer_collected(const PmuReadyBufferInfo &info, int colle
         uint64_t expected = 0;
         if ((!ordinary_execution_sequence_.compare_exchange_strong(expected, info.execution_sequence) &&
              expected != info.execution_sequence) ||
-            info.recording_key != ordinary_run_epoch_.load(std::memory_order_relaxed)) {
+            info.recording_key != ordinary_recording_key_.load(std::memory_order_relaxed)) {
             ordinary_execution_mismatch_.store(true, std::memory_order_relaxed);
         }
         ordinary_received_buffers_.fetch_add(1, std::memory_order_relaxed);
@@ -734,7 +735,7 @@ void PmuCollector::on_buffer_collected(const PmuReadyBufferInfo &info, int colle
 
 bool PmuCollector::settle_execution_end(uint64_t key, const DfxExecutionEndRecord &end) {
     if (retains_runs()) return retained_runs_.settle_execution_end(key, end);
-    if (key != ordinary_run_epoch_.load(std::memory_order_relaxed) || key != end.recording_key ||
+    if (key != ordinary_recording_key_.load(std::memory_order_relaxed) || key != end.recording_key ||
         end.execution_sequence == 0 || (end.enabled_features & dfx_feature_bit(DfxExecutionFeature::Pmu)) == 0)
         return false;
     ordinary_execution_end_ = end;
@@ -1079,8 +1080,8 @@ simpler::dfx::pmu::RecordProofs PmuCollector::snapshot_run_records(bool device_e
     return proofs;
 }
 
-uint64_t PmuCollector::buffer_run_epoch(const void *buf_host_ptr) const {
-    return reinterpret_cast<const PmuBuffer *>(buf_host_ptr)->run_epoch;
+uint64_t PmuCollector::buffer_recording_key(const void *buf_host_ptr) const {
+    return reinterpret_cast<const PmuBuffer *>(buf_host_ptr)->recording_key;
 }
 
 uint64_t PmuCollector::buffer_record_count(const void *buf_host_ptr) const {
@@ -1093,7 +1094,7 @@ uint64_t PmuCollector::buffer_record_count(const void *buf_host_ptr) const {
 
 uint64_t PmuCollector::write_buffer_rows(
     std::ofstream &out, const FrozenRunConfig &frozen, int core_id, int thread_idx, const void *buf_host_ptr,
-    uint64_t buffer_epoch, bool *clamped
+    uint64_t buffer_key, bool *clamped
 ) {
     const PmuBuffer *buf = reinterpret_cast<const PmuBuffer *>(buf_host_ptr);
     uint32_t n = buf->count;
@@ -1105,6 +1106,7 @@ uint64_t PmuCollector::write_buffer_rows(
     // Frozen at admission, so a successor's event type cannot reach these rows.
     const PmuEventConfig *evt = frozen.events;
     const uint32_t event_type = static_cast<uint32_t>(frozen.event_type);
+    const uint64_t ordinal = simpler::dfx::ExecutionService::recording_ordinal(buffer_key);
     for (uint32_t i = 0; i < n; i++) {
         const PmuRecord &r = buf->records[i];
         out << thread_idx << ',' << core_id << ',';
@@ -1118,7 +1120,7 @@ uint64_t PmuCollector::write_buffer_rows(
             }
             out << ',' << r.pmu_counters[k];
         }
-        out << ',' << event_type << ',' << buffer_epoch << ',' << buf->execution_sequence << '\n';
+        out << ',' << event_type << ',' << ordinal << ',' << buf->execution_sequence << '\n';
     }
     return n;
 }

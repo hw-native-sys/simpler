@@ -254,13 +254,13 @@ struct HostApiOps {
     void (*host_phase_pool_finish)(
         void *runner_ctx, uint32_t pipeline_slot, uint64_t submitted_tasks, uint64_t invocation_id
     );
-    // One host-side JSON section this run produced. `run_epoch` is the
+    // One host-side JSON section this run produced. `recording_key` is the
     // publication's identity: a retaining collector keeps one bucket per open
     // run and the section goes into this run's, because a predecessor publishes
     // after its successor has been admitted and no shared slot belongs to
     // either of them then.
     bool (*publish_chip_swimlane_extension)(
-        void *runner_ctx, uint64_t run_epoch, ChipSwimlaneExtensionSection section, const char *json_value,
+        void *runner_ctx, uint64_t recording_key, ChipSwimlaneExtensionSection section, const char *json_value,
         size_t json_size
     );
     // This live call's device-published result payload, or nullptr when absent
@@ -603,18 +603,16 @@ public:
      * Publish one host-side JSON section as this run's.
      *
      * The recording key identifies the owner even when a successor has been
-     * admitted before this section is copied. A host-only producer can use
-     * the run identity in this HostApi instance.
+     * admitted before this section is copied.
      */
     bool publish_chip_swimlane_extension(
-        ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size, uint64_t recording_key = 0
+        ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size, uint64_t recording_key
     ) const noexcept {
-        if (ops_->publish_chip_swimlane_extension == nullptr || !chip_swimlane_extension_section_is_valid(section) ||
-            json_value == nullptr)
+        if (recording_key == 0 || ops_->publish_chip_swimlane_extension == nullptr ||
+            !chip_swimlane_extension_section_is_valid(section) || json_value == nullptr)
             return false;
         try {
-            const uint64_t owner = recording_key != 0 ? recording_key : run_epoch_;
-            return ops_->publish_chip_swimlane_extension(runner_ctx_, owner, section, json_value, json_size);
+            return ops_->publish_chip_swimlane_extension(runner_ctx_, recording_key, section, json_value, json_size);
         } catch (...) {
             return false;
         }

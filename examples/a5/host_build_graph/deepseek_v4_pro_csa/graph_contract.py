@@ -137,9 +137,9 @@ def audit_execution(deps, rows):
     actual = Counter((row["task_id"], row["core_type"]) for row in rows)
     if actual != expected:
         raise ValueError("CSA per-task AIC/AIV execution counts differ")
-    epochs = {row["run_epoch"] for row in rows}
-    if len(epochs) != 1 or any(type(e) is not int or e <= 0 for e in epochs):
-        raise ValueError("CSA capture must contain one positive run epoch")
+    sequences = {row["execution_sequence"] for row in rows}
+    if len(sequences) != 1 or any(type(e) is not int or e <= 0 for e in sequences):
+        raise ValueError("CSA capture must contain one positive execution sequence")
     _audit_block_identity(tasks, rows)
     starts, ends = {}, {}
     for row in rows:
@@ -157,7 +157,7 @@ def audit_execution(deps, rows):
 
     _audit_dependency_timestamps(tasks, parents, starts, ends)
     return {
-        "execution_epoch": next(iter(epochs)),
+        "execution_sequence": next(iter(sequences)),
         "per_kind_executions": dict(Counter(row["core_type"] for row in rows)),
         "dependency_edges_checked": sum(len(v) for v in parents.values()),
         "block_identity_verified": True,

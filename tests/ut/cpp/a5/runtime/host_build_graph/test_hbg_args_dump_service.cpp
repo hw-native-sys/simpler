@@ -19,7 +19,7 @@
 #include <vector>
 
 #include "args_dump_service.h"
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "task_image_types.h"
 #include "host_build_graph/tensor.h"
 
@@ -83,7 +83,7 @@ protected:
             }
         }
         ASSERT_TRUE(scheduler_args_dump_plan_layout(2, 2, 2, true, &layout));
-        ASSERT_TRUE(scheduler_args_dump_init_image(image.data(), image.size(), layout, epoch, DumpArgsLevel::FULL));
+        ASSERT_TRUE(scheduler_args_dump_init_image(image.data(), image.size(), layout, DumpArgsLevel::FULL));
         for (uint64_t id = 0; id < 2; ++id) {
             SchedulerArgsDumpTask task{};
             task.task_ref = id;
@@ -98,9 +98,10 @@ protected:
             task.argument_region_bytes = sizeof(graph_image);
             ASSERT_TRUE(scheduler_args_dump_select_task(image.data(), task));
         }
+        ASSERT_EQ(reinterpret_cast<SchedulerArgsDumpHeader *>(image.data())->recording_key, 0u);
         set_dump_args_enabled(true);
         set_platform_dump_base(reinterpret_cast<uint64_t>(shared.get()));
-        set_platform_run_result(0, epoch);
+        simpler::dfx::device_execution::current.recording_key = recording_key;
         dump_args_init(2, DumpArgsLevel::FULL);
         ASSERT_TRUE(initialize_resident_args_dump_outputs(image.data(), table_address(), callables.size()));
         requests = reinterpret_cast<SchedulerArgsDumpRequest *>(image.data() + layout.requests_offset);
@@ -110,7 +111,7 @@ protected:
         observe_invalidation = {};
         set_platform_dump_args_run_terminal(0);
         set_platform_dump_base(0);
-        set_platform_run_result(0, 0);
+        simpler::dfx::device_execution::current.recording_key = 0;
         set_dump_args_enabled(false);
     }
     uint64_t table_address() const { return reinterpret_cast<uint64_t>(callables.data()); }
@@ -119,7 +120,7 @@ protected:
         if (task->before_state == 0) ASSERT_EQ(scheduler_args_dump_enter(task), SchedulerArgsDumpArrival::Publisher);
         task->publisher_before = scheduler_args_dump_publisher(worker);
         auto &request = requests[worker];
-        request.run_epoch = epoch;
+        request.recording_key = recording_key;
         request.task_id = task_id;
         request.stage = static_cast<uint64_t>(ArgsDumpStage::BEFORE_DISPATCH);
         request.publisher = scheduler_args_dump_publisher(worker);
@@ -130,7 +131,7 @@ protected:
     struct Free {
         void operator()(uint8_t *p) const { std::free(p); }
     };
-    static constexpr uint64_t epoch = UINT64_C(0x1234567800000011);
+    static constexpr uint64_t recording_key = UINT64_C(0x1234567800000011);
     std::unique_ptr<uint8_t, Free> shared;
     DumpDataHeader *header{};
     std::array<DumpBufferState *, 2> states{};
@@ -151,6 +152,16 @@ protected:
     SchedulerArgsDumpRequest *requests{};
     SchedulerArgsDumpAck *acknowledgements{};
 };
+
+TEST_F(ResidentDumpServiceTest, OutputInitializationBindsTheDeviceRecording) {
+    const auto *header = reinterpret_cast<const SchedulerArgsDumpHeader *>(image.data());
+    EXPECT_EQ(header->recording_key, recording_key);
+    simpler::dfx::device_execution::current.recording_key = 0;
+    EXPECT_FALSE(initialize_resident_args_dump_outputs(image.data(), table_address(), callables.size()));
+    simpler::dfx::device_execution::current.recording_key = recording_key + 1;
+    ASSERT_TRUE(initialize_resident_args_dump_outputs(image.data(), table_address(), callables.size()));
+    EXPECT_EQ(header->recording_key, recording_key + 1);
+}
 
 TEST_F(ResidentDumpServiceTest, InitializationDoesNotReadUnboundNativeArguments) {
     auto *task = scheduler_args_dump_task(image.data(), 1);
@@ -260,11 +271,11 @@ TEST_F(ResidentDumpServiceTest, AnOpenCopyCannotBeReboundOrDetachedFromItsOwner)
     EXPECT_EQ(states[0]->run_dropped_record_count, 1);
 }
 
-TEST_F(ResidentDumpServiceTest, RefusesStaleFullEpochAndWrongPublisherWithoutOpeningARecord) {
+TEST_F(ResidentDumpServiceTest, RefusesStaleRecordingKeyAndWrongPublisherWithoutOpeningARecord) {
     ResidentArgsDumpService service;
     ASSERT_TRUE(service.initialize(image.data(), table_address(), callables.size(), 0, 1));
     request(0, 0);
-    requests[0].run_epoch ^= UINT64_C(1) << 40;
+    requests[0].recording_key ^= UINT64_C(1) << 40;
     EXPECT_FALSE(service.step());
     EXPECT_EQ(scheduler_args_dump_ack_status(acknowledgements[0]), SchedulerArgsDumpStatus::Aborted);
     EXPECT_FALSE(service.has_open_record());

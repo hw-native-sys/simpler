@@ -79,7 +79,6 @@ def _seed(folder, invocation, level, *, unknown_func=False, materialized=None):
             selected = level == 3 or (task, slot) in ((0, 2), (1, 0), (1, 2))
             record = dict(
                 task_id=("0x70", "0x02")[task],
-                run_epoch=0,
                 func_id=[-1] if unknown_func else [0],
                 arg_index=slot,
                 role="input" if slot < 2 else "output",

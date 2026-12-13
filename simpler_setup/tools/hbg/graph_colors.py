@@ -62,22 +62,22 @@ def _block_label(ref, token, block):
 
 
 def instance_palette(instances_by_rank):
-    """Allocate hues once across all ranks and epochs in the output timeline."""
+    """Allocate hues once across all ranks and sequences in the output timeline."""
     identities = sorted(
-        (rank, row["run_epoch"], row["shell"], row["definition"])
+        (rank, row["execution_sequence"], row["shell"], row["definition"])
         for rank, instances in instances_by_rank.items()
         for row in instances
     )
     colors = {}
     used_hues = set()
-    for ordinal, (rank, epoch, shell, name) in enumerate(identities):
+    for ordinal, (rank, sequence, shell, name) in enumerate(identities):
         # A near-golden-angle step separates consecutive invocations on the timeline.
         # Once all hues have been used, start a new pass at a different lightness.
         if len(used_hues) == 360:
             used_hues.clear()
         target = (ordinal * 137 % 360, (56, 68, 48)[ordinal // 360 % 3])
-        key = rank, epoch, shell
-        colors[key] = _color_key(f"graph-instance/{name}/{rank}/{epoch}/{shell}", target, used_hues)
+        key = rank, sequence, shell
+        colors[key] = _color_key(f"graph-instance/{name}/{rank}/{sequence}/{shell}", target, used_hues)
         used_hues.add(colors[key][1])
     return colors
 
@@ -96,9 +96,9 @@ def _definition_families(names):
 def _index_shells(instances, aliases):
     shells = {}
     counts = Counter()
-    for item in sorted(instances, key=lambda item: (item["run_epoch"], item["shell"])):
+    for item in sorted(instances, key=lambda item: (item["execution_sequence"], item["shell"])):
         shell, name = item["shell"], item["definition"]
-        key = item["run_epoch"], shell
+        key = item["execution_sequence"], shell
         if key in shells or type(shell) is not int or shell < 0:
             raise ValueError("invalid or duplicate Graph shell in capture")
         shells[key] = (name, f"G{aliases[name]}#{counts[name]}")
@@ -118,11 +118,11 @@ def apply_graph_colors(events, instances, definitions=(), *, color_by="graph", r
         raise ValueError(f"unknown Graph colour mode: {color_by}")
 
     @cache
-    def member(token, epoch):
+    def member(token, sequence):
         task = TaskId.parse(token)
         if task is None or task.space() != Space.SUB_TASK:
             return None
-        shell = shells.get((epoch, task.parent_id()))
+        shell = shells.get((sequence, task.parent_id()))
         return (*shell, task.parent_id(), task.local_id()) if shell is not None else None
 
     color_key = cache(_color_key)
@@ -132,9 +132,9 @@ def apply_graph_colors(events, instances, definitions=(), *, color_by="graph", r
         if not (worker or handoff):
             continue
         args = event["args"]
-        epoch = args["run_epoch"]
-        source = member(args.get("from_task"), epoch) if handoff else None
-        dest = member(args.get("taskId") if worker else args.get("to_task"), epoch)
+        sequence = args["execution_sequence"]
+        source = member(args.get("from_task"), sequence) if handoff else None
+        dest = member(args.get("taskId") if worker else args.get("to_task"), sequence)
         if dest is None and source is None:
             continue
 
@@ -156,11 +156,11 @@ def apply_graph_colors(events, instances, definitions=(), *, color_by="graph", r
 
         name, instance, shell, local = dest
         if color_by == "instance":
-            key, hue, light = instance_colors[rank, epoch, shell]
+            key, hue, light = instance_colors[rank, sequence, shell]
         else:
             shade = 2 if handoff else local % 2
             role = "handoff" if handoff else "task"
-            identity = f"graph/{name}/{rank}/{epoch}/{shell}/{local}/{role}"
+            identity = f"graph/{name}/{rank}/{sequence}/{shell}/{local}/{role}"
             key, hue, light = color_key(identity, _PALETTE[families[name]][shade])
         args.update(
             graph_definition=name,

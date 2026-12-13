@@ -213,8 +213,8 @@ def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path, 
                     name=scene["_JOIN_SPAN"],
                     pid=4242,
                     attrs=(
-                        f"p_epoch={live[-1].epoch} p_disp={live[-1].epoch} p_slot={live[-1].slot} "
-                        f"s_epoch={job.epoch} s_disp={job.epoch} s_slot={job.slot} observed=1 unfired=1 rc=0"
+                        f"p_epoch={500 + live[-1].epoch} p_disp={live[-1].epoch} p_slot={live[-1].slot} "
+                        f"s_epoch={500 + job.epoch} s_disp={job.epoch} s_slot={job.slot} observed=1 unfired=1 rc=0"
                     ),
                 )
             )

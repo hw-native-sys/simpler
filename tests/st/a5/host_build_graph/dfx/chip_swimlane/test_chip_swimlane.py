@@ -96,14 +96,14 @@ def test_l1_rotates_and_reuses_buffers(st_platform, st_device_ids, tmp_path):
                 assert capture["chip_swimlane_level"] == 1
                 rows = capture["aicore_tasks"]
                 assert len(rows) == EXECUTIONS
-                assert len({(r[0], r[2], r[6]) for r in rows}) == EXECUTIONS
+                assert len({(r[0], r[2]) for r in rows}) == EXECUTIONS
                 assert Counter(r[1] for r in rows) == {0: BLOCKS, 1: BLOCKS, 2: BLOCKS}
-                assert all(r[4] >= r[3] > 0 and r[8] == BLOCKS for r in rows)
-                assert {r[7] for r in rows if r[1] == 0} == set(range(BLOCKS))
+                assert all(r[4] >= r[3] > 0 and r[7] == BLOCKS for r in rows)
+                assert {r[6] for r in rows if r[1] == 0} == set(range(BLOCKS))
                 assert max(Counter(r[0] for r in rows).values()) > 1024
                 end = capture["metadata"]["collection"]["execution_end"]
                 assert end["sequence"] > previous_sequence and end["status"] == end["dropped_records"] == 0, end
-                assert {row[6] for row in rows} == {0}
+                assert all(len(row) == 8 for row in rows)
                 assert all(end["start_cycle"] <= row[3] <= row[4] <= end["end_cycle"] for row in rows), end
                 previous_sequence = end["sequence"]
         finally:
@@ -149,7 +149,7 @@ def _check_task_milestones(milestones, blocks, level):
             assert completion["cycles"] <= by_kind["local_retired"]["cycles"]
         assert completion["contribution"] == 1
         assert all(e["block_count"] == blocks for e in events)
-        assert len({(e["worker_id"], e["run_epoch"]) for e in events}) == 1
+        assert len({e["worker_id"] for e in events}) == 1
 
 
 @pytest.mark.parametrize(
@@ -203,7 +203,7 @@ def test_profile_levels(st_platform, st_device_ids, tmp_path, levels):
                     timing = raw["scheduler_tasks"]
                     assert timing["producer"] == "aicore"
                     assert timing["finish_boundary"] == ("kernel_return" if level == 2 else "output_fence")
-                    assert {(r[0], r[1], r[4]) for r in timing["records"]} == {(r[0], r[2], r[6]) for r in rows}
+                    assert {(r[0], r[1]) for r in timing["records"]} == {(r[0], r[2]) for r in rows}
                     _check_task_milestones(raw["calendar_task_events"], blocks, level)
                     assert all(
                         event["kind"] == "calendar_exit_wait" and event["boundary"] == 0

@@ -13,7 +13,7 @@ same ``core_id``, and ``reg_task_id`` restarting at 0. Timestamps differ, so a
 test that only counts arrows or checks that none spans the two runs passes
 while every arrow still points at the wrong slice. These cases therefore follow
 ``bind_id`` to the event it names and compare *that* event's run, and read the
-epoch back off the final trace.
+sequence back off the final trace.
 
 CPU-only: they call the converter directly on in-memory rows. Export → parse is
 covered separately in ``test_swimlane_export_run_identity.py``, which drives the
@@ -38,7 +38,7 @@ BASE_A = 10.0
 BASE_B = 100.0
 
 
-def _task(epoch, task_id, core_id, start):
+def _task(sequence, task_id, core_id, start):
     return {
         "task_id": task_id,
         "func_id": 0,
@@ -51,16 +51,16 @@ def _task(epoch, task_id, core_id, start):
         "finish_time_us": start + 1.2,
         "receive_time_us": start - 0.2,
         "local_setup_us": 0.2,
-        "run_epoch": epoch,
+        "execution_sequence": sequence,
     }
 
 
-def _phase(kind, epoch, start, end, *, task_id=None, processed=0):
+def _phase(kind, sequence, start, end, *, task_id=None, processed=0):
     record = {
         "phase": kind,
         "start_time_us": start,
         "end_time_us": end,
-        "run_epoch": epoch,
+        "execution_sequence": sequence,
         "loop_iter": 0,
         "tasks_processed": processed,
     }
@@ -72,7 +72,7 @@ def _phase(kind, epoch, start, end, *, task_id=None, processed=0):
 def _render(tmp_path, tasks, **kwargs):
     out = Path(tmp_path) / "trace.json"
     # The trace states the TaskId layout its labels follow. These tests are about run
-    # attribution -- which epoch a record belongs to -- which no runtime decides, so
+    # attribution -- which sequence a record belongs to -- which no runtime decides, so
     # they take tmr and assert nothing that depends on it: flipping this to
     # HBG_RUNTIME leaves the file green.
     kwargs.setdefault("runtime_name", TMR_RUNTIME)
@@ -80,12 +80,12 @@ def _render(tmp_path, tasks, **kwargs):
     return json.loads(out.read_text())["traceEvents"]
 
 
-def _epoch_by_event_id(events):
+def _sequence_by_event_id(events):
     """Map every X event id to the run domain it belongs to."""
     by_id = {}
     for event in events:
         if event.get("ph") == "X" and event.get("id") is not None:
-            by_id[event["id"]] = (event.get("args") or {}).get("run_epoch")
+            by_id[event["id"]] = (event.get("args") or {}).get("execution_sequence")
     return by_id
 
 
@@ -106,7 +106,7 @@ def _assert_flow_binds_within_one_run(events, *, expected_runs, label, per_view_
     view that has data, so counts are asserted per (view, run) rather than in
     total.
     """
-    epoch_of = _epoch_by_event_id(events)
+    sequence_of = _sequence_by_event_id(events)
     pairs = _flow_pairs(events)
     assert pairs, f"{label}: no dependency arrows were emitted, so this proves nothing"
 
@@ -117,15 +117,15 @@ def _assert_flow_binds_within_one_run(events, *, expected_runs, label, per_view_
         assert src_bind is not None and dst_bind is not None, (
             f"{label}: arrow {start_event.get('id')} has an unbound endpoint ({src_bind}, {dst_bind})"
         )
-        assert src_bind in epoch_of and dst_bind in epoch_of, (
+        assert src_bind in sequence_of and dst_bind in sequence_of, (
             f"{label}: bind_id ({src_bind}, {dst_bind}) does not resolve to an emitted X event"
         )
-        src_epoch = epoch_of[src_bind]
-        dst_epoch = epoch_of[dst_bind]
-        assert src_epoch == dst_epoch, (
-            f"{label}: arrow binds run {src_epoch} to run {dst_epoch} — the endpoints name slices in different runs"
+        src_sequence = sequence_of[src_bind]
+        dst_sequence = sequence_of[dst_bind]
+        assert src_sequence == dst_sequence, (
+            f"{label}: arrow binds two different executions {src_sequence} and {dst_sequence}"
         )
-        per_view_run[(start_event.get("pid"), src_epoch)] += 1
+        per_view_run[(start_event.get("pid"), src_sequence)] += 1
 
     seen_runs = {run for _, run in per_view_run}
     assert seen_runs == set(expected_runs), (
@@ -172,18 +172,18 @@ def test_two_runs_with_complete_phases_and_fanin_keep_their_own_anchors(tmp_path
 
     # The completion arrow for each run must start inside that run's own kernel
     # slice: a merged anchor puts run B's completion flow on run A's bar.
-    epoch_of = _epoch_by_event_id(events)
+    sequence_of = _sequence_by_event_id(events)
     completes = [e for e in events if e.get("cat") == "flow" and e.get("name") == "complete" and e.get("ph") == "s"]
     assert completes, "no completion arrows were emitted"
     for event in completes:
         bind = event.get("bind_id")
         if bind is None:
             continue
-        anchor_epoch = epoch_of.get(bind)
-        assert anchor_epoch is not None, f"completion arrow binds to {bind}, which carries no identity"
-        run_window = (BASE_A, BASE_A + 10.0) if anchor_epoch == RUN_A else (BASE_B, BASE_B + 10.0)
+        anchor_sequence = sequence_of.get(bind)
+        assert anchor_sequence is not None, f"completion arrow binds to {bind}, which carries no identity"
+        run_window = (BASE_A, BASE_A + 10.0) if anchor_sequence == RUN_A else (BASE_B, BASE_B + 10.0)
         assert run_window[0] <= event["ts"] <= run_window[1], (
-            f"completion arrow for run {anchor_epoch} starts at {event['ts']}, outside that run's window {run_window}"
+            f"completion arrow for run {anchor_sequence} starts at {event['ts']}, outside {run_window}"
         )
 
 
@@ -203,7 +203,7 @@ def test_completion_fallback_does_not_step_into_a_later_run(tmp_path):
     sched = [[_phase("complete", RUN_B, BASE_B + 1.3, BASE_B + 1.6, processed=1)]]
     events = _render(tmp_path, tasks, scheduler_phases=sched, core_to_thread=[0])
 
-    epoch_of = _epoch_by_event_id(events)
+    sequence_of = _sequence_by_event_id(events)
     grouped = defaultdict(dict)
     for event in events:
         if event.get("cat") == "flow" and event.get("name") == "complete":
@@ -214,13 +214,13 @@ def test_completion_fallback_does_not_step_into_a_later_run(tmp_path):
     for pair in grouped.values():
         if "s" not in pair or "f" not in pair:
             continue
-        source_epoch = epoch_of.get(pair["s"].get("bind_id"))
-        if source_epoch is None:
+        source_sequence = sequence_of.get(pair["s"].get("bind_id"))
+        if source_sequence is None:
             continue
-        seen_source_runs.add(source_epoch)
-        low, high = run_windows[source_epoch]
+        seen_source_runs.add(source_sequence)
+        low, high = run_windows[source_sequence]
         assert low <= pair["f"]["ts"] <= high, (
-            f"run {source_epoch}'s completion arrow lands at {pair['f']['ts']}, outside that run's window "
+            f"run {source_sequence}'s completion arrow lands at {pair['f']['ts']}, outside that run's window "
             f"({low}, {high}) — the fallback selected a complete phase from another run"
         )
 
@@ -271,7 +271,7 @@ def test_repeated_alloc_to_kernel_does_not_cross_runs(tmp_path):
                 "task_id": 0x100,
                 "start_time_us": BASE_A - 2.0,
                 "end_time_us": BASE_A - 1.8,
-                "run_epoch": RUN_A,
+                "execution_sequence": RUN_A,
             },
             {
                 "phase": "orch_submit",
@@ -279,7 +279,7 @@ def test_repeated_alloc_to_kernel_does_not_cross_runs(tmp_path):
                 "task_id": 0x100,
                 "start_time_us": BASE_B - 2.0,
                 "end_time_us": BASE_B - 1.8,
-                "run_epoch": RUN_B,
+                "execution_sequence": RUN_B,
             },
         ]
     ]
@@ -347,13 +347,13 @@ def test_worker_event_ids_are_distinct_per_run(tmp_path):
 
     by_run = defaultdict(set)
     for event in worker_bars:
-        by_run[event["args"]["run_epoch"]].add(event["args"]["taskId"])
+        by_run[event["args"]["execution_sequence"]].add(event["args"]["taskId"])
     assert by_run == {RUN_A: {0x101, 0x102}, RUN_B: {0x101, 0x102}}
 
     _assert_flow_binds_within_one_run(events, expected_runs={RUN_A, RUN_B}, label="event-id identity")
 
 
-def test_final_events_carry_their_run_epoch(tmp_path):
+def test_final_events_carry_their_execution_sequence(tmp_path):
     """F3: identity the parser preserved must survive into the emitted trace."""
     tasks = [_task(RUN_A, 0x101, 0, BASE_A), _task(RUN_B, 0x101, 0, BASE_B)]
     sched = [
@@ -364,28 +364,28 @@ def test_final_events_carry_their_run_epoch(tmp_path):
     ]
     events = _render(tmp_path, tasks, scheduler_phases=sched, core_to_thread=[0])
 
-    worker_epochs = {
-        e["args"].get("run_epoch")
+    worker_sequences = {
+        e["args"].get("execution_sequence")
         for e in events
         if e.get("ph") == "X" and e.get("pid") == 4 and e.get("cat") == "event"
     }
-    assert worker_epochs == {RUN_A, RUN_B}, f"Worker View bars lost their run identity: {worker_epochs}"
+    assert worker_sequences == {RUN_A, RUN_B}, f"Worker View bars lost their run identity: {worker_sequences}"
 
-    sched_epochs = {
-        e["args"].get("run_epoch")
+    sched_sequences = {
+        e["args"].get("execution_sequence")
         for e in events
         if e.get("ph") == "X" and e.get("pid") == 2 and (e.get("args") or {}).get("phase") == "complete"
     }
-    assert sched_epochs == {RUN_A, RUN_B}, f"scheduler phase bars lost their run identity: {sched_epochs}"
+    assert sched_sequences == {RUN_A, RUN_B}, f"scheduler phase bars lost their run identity: {sched_sequences}"
 
 
-@pytest.mark.parametrize("epoch", [RUN_A, RUN_B])
-def test_single_run_renders_one_arrow_per_edge(epoch, tmp_path):
+@pytest.mark.parametrize("sequence", [RUN_A, RUN_B])
+def test_single_run_renders_one_arrow_per_edge(sequence, tmp_path):
     """Guard against the run-scoping splitting or duplicating a normal capture."""
-    base = BASE_A if epoch == RUN_A else BASE_B
-    tasks = [_task(epoch, 0x101, 0, base), _task(epoch, 0x102, 0, base + 2.0)]
+    base = BASE_A if sequence == RUN_A else BASE_B
+    tasks = [_task(sequence, 0x101, 0, base), _task(sequence, 0x102, 0, base + 2.0)]
     events = _render(tmp_path, tasks, core_to_thread=[0], deps_edges={0x101: [0x102]})
-    _assert_flow_binds_within_one_run(events, expected_runs={epoch}, label=f"single run {epoch}")
+    _assert_flow_binds_within_one_run(events, expected_runs={sequence}, label=f"single run {sequence}")
 
 
 RUN_C = 9
@@ -397,7 +397,7 @@ def _complete_bars(events):
     for event in events:
         args = event.get("args") or {}
         if event.get("ph") == "X" and event.get("pid") == 2 and args.get("phase") == "complete":
-            by_run.setdefault(args.get("run_epoch"), []).append(event)
+            by_run.setdefault(args.get("execution_sequence"), []).append(event)
     return by_run
 
 
@@ -438,7 +438,7 @@ def test_synthetic_complete_without_raw_count_falls_back_within_its_run(tmp_path
         "phase": "complete",
         "start_time_us": BASE_B + 1.3,
         "end_time_us": BASE_B + 1.6,
-        "run_epoch": RUN_B,
+        "execution_sequence": RUN_B,
         "loop_iter": 0,
     }
     events = _render(tmp_path, tasks, scheduler_phases=[[synthetic]], core_to_thread=[0])
@@ -577,10 +577,10 @@ def test_genuine_spmd_task_skipped_in_a_later_run_does_not_crash(tmp_path):
 
     # Run A's endpoint keeps its observed multiplicity; run B's fallback-only
     # endpoint counts as a single logical task rather than crashing.
-    epoch_of = _epoch_by_event_id(events)
+    sequence_of = _sequence_by_event_id(events)
     fan_by_run = {}
     for start_event, _finish in _flow_pairs(events):
-        fan_by_run.setdefault(epoch_of[start_event["bind_id"]], set()).add(start_event.get("output_task_count"))
+        fan_by_run.setdefault(sequence_of[start_event["bind_id"]], set()).add(start_event.get("output_task_count"))
     assert fan_by_run[RUN_A] == {2}, f"run A's SPMD fan count is {fan_by_run[RUN_A]}, expected 2"
     assert fan_by_run[RUN_B] == {1}, f"run B's fallback-only fan count is {fan_by_run[RUN_B]}, expected 1"
 
@@ -625,7 +625,7 @@ def _count_start_reads(tmp_path, n, label):
                     "phase": "complete",
                     "start_time_us": start + 1.1,
                     "end_time_us": start + 1.5,
-                    "run_epoch": RUN_A,
+                    "execution_sequence": RUN_A,
                     "loop_iter": 0,
                     "tasks_processed": 1,
                 },

@@ -53,7 +53,6 @@ def _outputs(root, replays):
                 base = dict(
                     task_id=f"0x{task:016x}",
                     func_id=[task],
-                    run_epoch=0,
                     role="inout",
                     dtype="INT32",
                     is_contiguous=True,

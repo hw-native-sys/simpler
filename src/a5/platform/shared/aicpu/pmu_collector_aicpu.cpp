@@ -193,7 +193,7 @@ struct PmuDeviceModule {
         pmu_saturating_add(state->published_buffer_count, 1);
     }
     static void on_pop_success(Context, State *state, Buffer *buffer) {
-        buffer->run_epoch = simpler::dfx::device_execution::recording_key();
+        buffer->recording_key = simpler::dfx::device_execution::recording_key();
         buffer->execution_sequence = simpler::dfx::device_execution::sequence();
         buffer->local_seq = state->current_buf_seq;
     }
@@ -330,7 +330,7 @@ void pmu_aicpu_init(const uint32_t *physical_core_ids, int num_cores, PmuEventTy
                 s_run_terminal_bank, PLATFORM_MAX_CORES, i, simpler::dfx::device_execution::recording_key()
             );
             // After the claim, into the entry that claim just stamped: the note
-            // belongs to this core's producer and to this run's epoch, and
+            // belongs to this core's producer and to this recording's key, and
             // `note_run` refuses an entry carrying any other.
             simpler::dfx::terminal::note_run(
                 s_run_terminal_bank, PLATFORM_MAX_CORES, i, simpler::dfx::device_execution::recording_key(),
@@ -356,7 +356,7 @@ void pmu_aicpu_init(const uint32_t *physical_core_ids, int num_cores, PmuEventTy
         if (retained != 0) {
             PmuBuffer *buf = reinterpret_cast<PmuBuffer *>(retained);
             buf->count = 0;
-            buf->run_epoch = simpler::dfx::device_execution::recording_key();
+            buf->recording_key = simpler::dfx::device_execution::recording_key();
             buf->execution_sequence = simpler::dfx::device_execution::sequence();
             buf->local_seq = 0;
             wmb();
@@ -628,7 +628,7 @@ void pmu_aicpu_finalize(const int *cur_thread_cores, int core_num) {
                 // Into the entry this core's own init claimed and stamped, in
                 // the field reserved for a second observation so the init one
                 // survives; `note_run_close` refuses an entry carrying any
-                // other epoch, so a close arriving for a run whose entry a
+                // other recording, so a close arriving for a run whose entry a
                 // successor already took writes nothing.
                 simpler::dfx::terminal::note_run_close(
                     s_run_terminal_bank, PLATFORM_MAX_CORES, core_id, simpler::dfx::device_execution::recording_key(),
