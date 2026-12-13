@@ -41,6 +41,22 @@ def _root_conftest():
     return module
 
 
+@pytest.mark.parametrize("required", [True, False])
+def test_a5_session_never_fetches_isa_during_allocation(monkeypatch, tmp_path, required):
+    conftest = _root_conftest()
+    options = {"--platform": "a5", "--require-pto-isa": required}
+    config = SimpleNamespace(getoption=options.__getitem__)
+    monkeypatch.setenv("TASK_DEVICE", "2,3")
+    monkeypatch.setattr("simpler_setup.pto_isa.get_pto_isa_clone_path", lambda: tmp_path / "missing")
+    monkeypatch.setattr("simpler_setup.pto_isa._clone", lambda *args, **kwargs: pytest.fail("unexpected clone"))
+    if required:
+        with pytest.raises(pytest.exit.Exception, match="PTO-ISA required"):
+            conftest._prepare_session_pto_isa(config)
+    else:
+        conftest._prepare_session_pto_isa(config)
+    assert not (tmp_path / ".pto-isa.lock").exists()
+
+
 def _recording_converter(calls, merged=True):
     """Stand in for the converter subprocess, reporting the success it models.
 

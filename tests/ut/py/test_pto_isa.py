@@ -206,7 +206,7 @@ def test_is_pristine_at_commit_true_when_clean_and_at_pin(tmp_path, monkeypatch)
     monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root: PIN_A)
 
     def fake_run_git(args, cwd=None, timeout=30, check=False):
-        assert args == ["status", "--porcelain"]
+        assert args == ["--no-optional-locks", "status", "--porcelain"]
         return subprocess.CompletedProcess(["git", *args], returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(pto_isa, "_run_git", fake_run_git)
