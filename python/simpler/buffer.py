@@ -46,6 +46,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     DataType,
     Tensor,
     TensorTransfer,
+    _StorageReceipt,
     read_args_from_blob,
 )
 
@@ -212,9 +213,22 @@ class BufferLocation:
 
 
 @dataclass
+class _NativeRegistration:
+    worker: Any
+    capsule: object
+    identity: CanonicalIdentity | None = None
+
+
+@dataclass
 class _SourceBufferRecord:
     snapshot: Buffer
     uses: int = 0
+    native_worker: weakref.ReferenceType | None = None
+    receipt: _StorageReceipt | None = None
+    rollback: bool = False
+
+    def live(self) -> bool:
+        return self.receipt is None or (not self.rollback and self.receipt.live)
 
 
 class _DeviceBufferSource:
@@ -238,7 +252,9 @@ class _DeviceBufferSource:
         if not self._alive():
             raise ValueError("Buffer location is not a live device context in this process")
 
-    def wrap(self, address: int, nbytes: int, access: AccessMode) -> Buffer:
+    def wrap(
+        self, address: int, nbytes: int, access: AccessMode, *, native_owner: _NativeRegistration | None = None
+    ) -> Buffer:
         self._check_process()
         if any(isinstance(value, bool) for value in (address, nbytes)):
             raise TypeError("Buffer.wrap requires integer address and nbytes")
@@ -249,9 +265,15 @@ class _DeviceBufferSource:
             raise ValueError("Buffer.wrap requires a valid access grant")
         with self._lock:
             self._check_context()
-            for record in self._records.values():
+            for record in tuple(self._records.values()):
                 other = record.snapshot
                 if address < other.base + other.nbytes and other.base < address + nbytes:
+                    if record.receipt is not None:
+                        if record.rollback and not record.uses and native_owner is not None and record.receipt.live:
+                            record.receipt.release(native_owner.worker._chip_worker)
+                        if record.receipt.inactive:
+                            del self._records[other.identity]
+                            continue
                     raise ValueError("Buffer.wrap range overlaps a live Buffer; derive another Tensor view")
             identity = self._allocator.burn_identity()
             handle = wrap_device_malloc(
@@ -264,16 +286,41 @@ class _DeviceBufferSource:
             )
             snapshot = replace(handle)
             snapshot.freeze_descriptor()
-            self._records[identity] = _SourceBufferRecord(snapshot)
+            record = _SourceBufferRecord(snapshot)
             handle._source_registration = (self, identity)
-            return handle
+            if native_owner is None:
+                self._records[identity] = record
+                return handle
+            worker = native_owner.worker
+            record.native_worker = weakref.ref(worker)
+            receipt = record.receipt = _StorageReceipt()
+            record.rollback = True
+            try:
+                self._records[identity] = record
+                worker._chip_worker._adopt_device_storage(native_owner.capsule, address, nbytes, receipt)
+                # Publish the rollback key before unlocking can interrupt handle delivery.
+                native_owner.identity = identity
+                record.rollback = False
+                return handle
+            except BaseException as primary:
+                if native_owner.identity is not None:
+                    raise
+                record.rollback = True
+                try:
+                    if receipt.live:
+                        receipt.release(worker._chip_worker)
+                except BaseException as cleanup:
+                    raise primary from cleanup
+                if receipt.inactive:
+                    self._records.pop(identity, None)
+                raise
 
     def validate(self, identity: CanonicalIdentity, descriptor: BufferDescriptor) -> None:
         self._check_process()
         with self._lock:
             self._check_context()
             record = self._records.get(identity)
-            if record is None:
+            if record is None or not record.live():
                 raise ValueError("Buffer source registration is released")
             if descriptor != record.snapshot.to_descriptor():
                 raise ValueError("Buffer descriptor does not match its source registration")
@@ -287,8 +334,8 @@ class _DeviceBufferSource:
             for index in range(args.tensor_count()):
                 desc = args.tensor(index).buffer
                 record = self._records.get(desc.identity)
-                if record is None:
-                    if desc.identity in attached:
+                if record is None or not record.live():
+                    if record is not None or desc.identity in attached:
                         raise ValueError("Buffer source registration is released")
                     continue
                 if desc != record.snapshot.to_descriptor():
@@ -307,7 +354,19 @@ class _DeviceBufferSource:
     def live(self, identity: CanonicalIdentity) -> bool:
         self._check_process()
         with self._lock:
-            return identity in self._records
+            record = self._records.get(identity)
+            return record is not None and record.live()
+
+    def rollback_registration(self, identity: CanonicalIdentity) -> None:
+        self._check_process()
+        with self._lock:
+            record = self._records.get(identity)
+            if record is None:
+                return
+            record.rollback = True
+        # Reacquire a valid Worker lease outside the source lock. A refused
+        # close leaves the registration unavailable until an overlapping retry.
+        self.close(identity)
 
     def close(self, identity: CanonicalIdentity) -> None:
         self._check_process()
@@ -317,6 +376,22 @@ class _DeviceBufferSource:
                 return
             if record.uses:
                 raise RuntimeError("Buffer has in-flight or unproven device uses; close is not a device fence")
+            if record.native_worker is None:
+                del self._records[identity]
+                return
+            worker = record.native_worker()
+        # Take the lifecycle lease before the source lock, as submission does.
+        # A new use or a concurrent close may have won in between.
+        if worker is None:
+            raise RuntimeError("Native storage Worker is no longer available")
+        with worker._operation_lease("release_device_storage"), self._lock:
+            if identity not in self._records:
+                return
+            self._check_context()
+            if record.uses:
+                raise RuntimeError("Buffer has in-flight or unproven device uses; close is not a device fence")
+            assert record.receipt is not None
+            record.receipt.release(worker._chip_worker)
             del self._records[identity]
 
 

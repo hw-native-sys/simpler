@@ -143,6 +143,7 @@ from .buffer import (
     ImportRegistry,
     LocalEndpointBufferIdentityAllocator,
     _DeviceBufferSource,
+    _NativeRegistration,
     _wrap_heap_allocation,
     buffer_reference,
     capabilities_for_adapter,
@@ -14915,6 +14916,27 @@ class Worker:
                 )
             self._device_buffer_source._check_context()
             return BufferLocation(self._device_buffer_source)
+
+    def register_device_storage(
+        self, owner: object, *, address: int, nbytes: int, access: AccessMode = AccessMode.READWRITE
+    ) -> Buffer:
+        """Retain a native allocation owner on a borrowed direct L2 A2/A3 Worker.
+
+        Pass a simpler.NativeStorage capsule for the entire allocation, not a
+        Tensor view. Close the returned source after the last proven use.
+        """
+        source = self.device_location._source
+        registration = _NativeRegistration(self, owner)
+        try:
+            with self._operation_lease("register_device_storage"):
+                return source.wrap(address, nbytes, access, native_owner=registration)
+        except BaseException as primary:
+            if registration.identity is not None:
+                try:
+                    source.rollback_registration(registration.identity)
+                except BaseException as cleanup:
+                    raise primary from cleanup
+            raise
 
     def _attach_source_buffers_locked(self, args: Any) -> tuple[CanonicalIdentity, ...]:
         """Reserve source uses and install consumer snapshots under the chip/provenance locks."""

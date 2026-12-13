@@ -32,6 +32,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cerrno>
 #include <cstddef>
@@ -67,6 +68,7 @@
 #include "comm_context.h"
 #include "host/caller_device_buffers.h"
 #include "host/raii_scope_guard.h"
+#include "native_storage.h"
 #include "native_submission_bind.h"
 #include "common/host_span_names.h"
 #include "common/host_span_scope.h"
@@ -1667,6 +1669,84 @@ RegionVmmExport allocate_shared_buffer(ChipWorker &worker, uint64_t nbytes) {
         }
         throw;
     }
+}
+
+// One receipt per registration. Native transitions precede delivery of pending
+// Python signals, even when the caller never receives the return value.
+struct StorageReceipt {
+    enum class State { EMPTY, LIVE, RELEASING, RELEASED };
+    std::shared_ptr<std::atomic<State>> state = std::make_shared<std::atomic<State>>(State::EMPTY);
+    ChipWorker *registrar = nullptr;
+    uint64_t base = 0;
+
+    bool live() const { return state->load() == State::LIVE; }
+    bool inactive() const {
+        const auto current = state->load();
+        return current == State::EMPTY || current == State::RELEASED;
+    }
+
+    void release(ChipWorker &worker) {
+        if (registrar != &worker) throw std::invalid_argument("native storage belongs to another worker");
+        if (inactive()) return;
+        State expected = State::LIVE;
+        if (!state->compare_exchange_strong(expected, State::RELEASING))
+            throw std::runtime_error("native storage release is unconfirmed");
+        try {
+            worker.free(base);
+        } catch (const DeviceBufferInUse &) {
+            state->store(State::LIVE);
+            throw;
+        } catch (const ExecutionContextRefused &) {
+            state->store(State::LIVE);
+            throw;
+        }
+        if (!inactive()) throw std::runtime_error("native storage release is unconfirmed");
+    }
+};
+
+void adopt_device_storage(
+    ChipWorker &worker, nb::handle capsule, uint64_t address, uint64_t nbytes, StorageReceipt &receipt
+) {
+    if (receipt.base) throw std::invalid_argument("native storage receipt already used");
+    if (!PyCapsule_IsValid(capsule.ptr(), SIMPLER_NATIVE_STORAGE_CAPSULE))
+        throw std::invalid_argument("expected a simpler.NativeStorage capsule");
+    const auto &storage =
+        *static_cast<const SimplerNativeStorage *>(PyCapsule_GetPointer(capsule.ptr(), SIMPLER_NATIVE_STORAGE_CAPSULE));
+    const auto environment = worker.execution_environment();
+    if (!environment || !environment->borrowed || environment->process_id != storage.process_id ||
+        environment->device_id != storage.device_id || environment->context_generation != storage.context_generation ||
+        !address || !nbytes || address != storage.address || nbytes != storage.nbytes || !storage.context ||
+        !storage.retain || !storage.release)
+        throw std::invalid_argument("native storage does not match the borrowed context or allocation");
+
+    // The capsule can disappear immediately after registration. Transfer a
+    // separate native reference only when the allocation table accepts it.
+    struct Owner {
+        SimplerNativeStorage api;
+        std::shared_ptr<std::atomic<StorageReceipt::State>> state;
+        Owner(const SimplerNativeStorage &value, const StorageReceipt &receipt) :
+            api(value),
+            state(receipt.state) {
+            api.retain(api.context);
+        }
+        ~Owner() {
+            api.release(api.context);
+            state->store(StorageReceipt::State::RELEASED);
+        }
+        Owner(const Owner &) = delete;
+        Owner &operator=(const Owner &) = delete;
+    };
+    receipt.registrar = &worker;
+    receipt.base = address;
+    auto owner = std::make_unique<Owner>(storage, receipt);
+    auto release = [](void *value, void *) noexcept {
+        delete static_cast<Owner *>(value);
+        return 0;
+    };
+    worker.adopt_shared_buffer(address, nbytes, nbytes, release, owner.get());
+    owner.release();
+    auto expected = StorageReceipt::State::EMPTY;
+    receipt.state->compare_exchange_strong(expected, StorageReceipt::State::LIVE);
 }
 
 void region_vmm_zero_range(uint64_t handle, uint64_t offset, uint64_t nbytes) {
@@ -3920,6 +4000,12 @@ NB_MODULE(_task_interface, m) {
 
     // --- ChipWorker ---
     bind_native_submission(m);
+    nb::class_<StorageReceipt>(m, "_StorageReceipt")
+        .def(nb::init<>())
+        .def_prop_ro("live", &StorageReceipt::live)
+        .def_prop_ro("inactive", &StorageReceipt::inactive)
+        .def("release", &StorageReceipt::release);
+
     nb::class_<ChipWorker>(m, "_ChipWorker")
         .def(nb::new_([] {
             return std::make_shared<ChipWorker>();
@@ -4467,6 +4553,7 @@ NB_MODULE(_task_interface, m) {
             },
             nb::arg("core_id")
         )
+        .def("_adopt_device_storage", &adopt_device_storage)
         .def("_malloc_shareable", &allocate_shared_buffer, nb::arg("nbytes"))
         .def(
             "_vmm_borrow",
