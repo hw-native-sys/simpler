@@ -884,6 +884,22 @@ void add_partial_barriers(
         uint32_t first = 0;
         uint32_t end = cube ? clusters : workers;
         bool relay_cube_exit = false;
+        // A later placement of an independent full Vector wave may
+        // follow this cut if all its inputs precede the producer and
+        // none of its calls have already occupied a participating lane.
+        const auto idle_wave = [&](uint32_t child) {
+            if (child >= t || source.active_mask != 2 || !can_pair(t) || !can_pair(child) ||
+                phase.tasks[child].active_mask != 2 || blocks[child].size() != workers - clusters)
+                return false;
+            for (auto input : phase.fanins[child])
+                if (!ordered(t, input)) return false;
+            uint32_t expected = clusters;
+            for (const auto &[worker, row] : blocks[child]) {
+                if (worker != expected || row < next[worker]) return false;
+                ++expected;
+            }
+            return true;
+        };
         const auto fits_domain = [&](CalendarBarrierKind kind) {
             const uint32_t begin = kind == CalendarBarrierKind::Vector ? clusters : 0;
 
@@ -895,7 +911,8 @@ void add_partial_barriers(
                 const uint32_t i = next[w];
                 if (i <= table.indexes[w] || i >= table.indexes[w + 1] || i < last_row[w] ||
                     (relay_cube_exit && bounds[i - 1].exit) ||
-                    (!adjacent_vector_wave && task_at(i) != passive[t] && !ordered(task_at(i), t)) ||
+                    (!adjacent_vector_wave && task_at(i) != passive[t] && !ordered(task_at(i), t) &&
+                     !idle_wave(task_at(i))) ||
                     (bounds[i - 1].exit && bounds[i].entry && !bounds[i].can_append &&
                      !((kind == CalendarBarrierKind::Mix || kind == CalendarBarrierKind::Vector) &&
                        bounds[i].can_prepend))) {

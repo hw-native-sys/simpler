@@ -863,6 +863,46 @@ TEST(CalendarPhases, IndependentCubeTailFitsOnIdleVectorsOfANarrowerMix) {
     }
 }
 
+TEST(CalendarPhases, LateVectorBranchSharesAForkWithoutAddingAnInput) {
+    // t1 and t2 are full sibling waves. t1 feeds MIX t3 immediately.
+    // The two branches using t2 start beyond the t5 -> {t6, t7} fork.
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {0}, {1}, {3}, {4}, {5}, {5}, {2}, {2}, {6, 7, 8, 9}};
+    const uint32_t masks[] = {7, 2, 2, 7, 2, 2, 1, 1, 2, 2, 7};
+    const int32_t widths[] = {3, 6, 6, 2, 2, 2, 1, 1, 3, 3, 3};
+    for (bool sync : {false, true}) {
+        SCOPED_TRACE(sync);
+        auto tasks = cube_tasks(fanins);
+        for (size_t t = 0; t < tasks.size(); ++t) {
+            auto &task = tasks[t];
+            task.active_mask = masks[t];
+            task.is_mix = masks[t] == 7;
+            task.core_type_index = masks[t] == 2 ? 1 : 0;
+            task.subtask_count = task.is_mix ? 3 : 1;
+            task.block_num = widths[t];
+            task.sync_start = t == 10 || (sync && t == 2);
+            task.barrier_resources_available = true;
+        }
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(phases.front().tasks, 3, {}, &plan, {.stable_mix_blocks = true}));
+        ASSERT_EQ(phases.front().fanins[2], fanins[2]);
+        range_calendar_detail::PreparedOrdinaryCalendar prepared;
+        ASSERT_TRUE(prepare_ordinary_calendar(phases.front(), plan, 3, prepared));
+        unsigned vectors = 0;
+        for (uint32_t worker = 3; worker < 9; ++worker) {
+            for (uint32_t i = plan.indices[worker] + 1; i < plan.indices[worker + 1]; ++i) {
+                if (percounter_order_task_id(plan.rows[i].entry) != 3) continue;
+                EXPECT_EQ(percounter_order_task_id(plan.rows[i - 1].entry), sync ? 2 : 1);
+                ++vectors;
+            }
+        }
+        EXPECT_EQ(vectors, 4U);
+        uint64_t cycles = 0;
+        EXPECT_TRUE(evaluate_calendar_protocol(phases.front(), 3, plan, {}, {}, &cycles, true, &prepared));
+    }
+}
+
 TEST(CalendarPhases, VectorWaveAfterMixCanReleaseANarrowMixBesideAnIndependentBranch) {
     // After MIX2 all six Vectors execute t2. Only two then run MIX1.
     // The other four have a side branch which does not consume t2.

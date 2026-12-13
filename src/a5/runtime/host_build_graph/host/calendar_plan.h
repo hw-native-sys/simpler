@@ -303,6 +303,62 @@ inline uint64_t append_block(
     return last;
 }
 
+// When two full Vector waves follow the same MIX, keep the one feeding
+// a nearby MIX adjacent to it. A branch with multiple later users can
+// use the Vector capacity beside the next fork of pure Cube work. This
+// ordering affects placement only and leaves the data graph intact.
+inline void schedule_vector_branches(
+    const std::vector<TaskInput> &tasks, uint32_t clusters, std::vector<std::vector<uint32_t>> &successors,
+    std::vector<uint32_t> &prerequisites
+) {
+    const auto movable = [](const TaskInput &task) {
+        return !task.inline_completed && !task.sync_start && !task.has_predicate && task.can_move_between_phases() &&
+               task.barrier_resources_available;
+    };
+    const uint32_t limit = static_cast<uint32_t>(tasks.size());
+    std::vector<uint32_t> fork_after(limit, limit);
+    uint32_t fork = limit;
+    for (uint32_t i = limit; i-- > 0;) {
+        fork_after[i] = fork;
+        const auto &source = tasks[i];
+        if (!movable(source) || source.active_mask != 2 || source.block_num > static_cast<int32_t>(clusters) ||
+            source.fanin_count != 1 || tasks[source.fanin_ids[0]].active_mask != 2)
+            continue;
+        uint32_t arms = 0;
+        uint64_t width = 0;
+        for (auto v : successors[i]) {
+            const auto &child = tasks[v];
+            if (!movable(child) || child.active_mask != 1 || child.fanin_count != 1) continue;
+            ++arms;
+            width += child.block_num;
+        }
+        if (arms >= 2 && width <= clusters) fork = i;
+    }
+    std::vector<uint32_t> first_mix(limit, limit);
+    std::vector<bool> reserved(limit);
+    for (uint32_t i = 0; i < limit; ++i) {
+        const auto &v = tasks[i];
+        if (!movable(v) || calendar_barrier_kind(v, clusters) != CalendarBarrierKind::Vector || successors[i].empty())
+            continue;
+        for (int32_t e = 0; e < v.fanin_count; ++e) {
+            const int32_t p = v.fanin_ids[e];
+            if (calendar_barrier_kind(tasks[p], clusters) != CalendarBarrierKind::Mix) continue;
+            const auto first = successors[i].front();
+            const auto active = first_mix[p];
+            if (tasks[first].is_mix && first_mix[p] == limit) first_mix[p] = first;
+            if (active == limit || active <= i || successors[i].size() < 2) continue;
+            const auto slot = fork_after[active];
+            // No user of this branch can reach the proposed fork. Use
+            // each fork once and leave the original fan-in arrays intact.
+            if (slot >= first || reserved[slot]) continue;
+            reserved[slot] = true;
+            successors[slot].push_back(i);
+            ++prerequisites[i];
+            break;
+        }
+    }
+}
+
 // The tail of a Cube branch can run on an idle Vector in a
 // partial MIX after its full-width predecessor. These
 // ordering edges affect placement only. They never become data waits.
@@ -664,7 +720,10 @@ inline bool build_static_calendar(
         }
     }
 
-    if (costs.empty()) place_vector_tails(tasks, cluster_count, successors, prerequisites);
+    if (costs.empty()) {
+        schedule_vector_branches(tasks, cluster_count, successors, prerequisites);
+        place_vector_tails(tasks, cluster_count, successors, prerequisites);
+    }
 
     // Tasks in each class have the same earliest available placement time.
     std::map<std::pair<uint32_t, uint32_t>, ReadyTasks> ready;
