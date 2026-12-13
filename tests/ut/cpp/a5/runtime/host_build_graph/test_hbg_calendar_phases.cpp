@@ -2580,6 +2580,37 @@ TEST(CalendarPhases, BackfillPreservesTheSelectedCubeGroupAgainstMix) {
     EXPECT_EQ(percounter_order_task_id(plan.rows[1].entry), 2);
 }
 
+TEST(CalendarPhases, UnmeasuredVectorWaveUsesDistinctLanesWithoutAddingSyncStart) {
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {0}};
+    auto tasks = cube_tasks(fanins);
+    for (auto &task : tasks) {
+        task.active_mask = 2;
+        task.core_type_index = 1;
+    }
+    tasks[1].block_num = 2;
+    for (int blocks : {3, 5}) {
+        tasks[2].block_num = blocks;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(tasks, 2, {}, &plan));
+        range_calendar_detail::PreparedOrdinaryCalendar prepared;
+        ASSERT_TRUE(prepare_ordinary_calendar(phases.front(), plan, 2, prepared));
+        unsigned lanes = 0;
+        for (uint32_t worker = 2; worker < 6; ++worker) {
+            unsigned count = 0;
+            for (uint32_t i = plan.indices[worker]; i < plan.indices[worker + 1]; ++i) {
+                if (percounter_order_task_id(plan.rows[i].entry) != 2) continue;
+                EXPECT_EQ(prepared.row(i).flags & CALENDAR_EXEC_SYNC_START, 0U);
+                ++count;
+            }
+            lanes += count != 0;
+        }
+        EXPECT_EQ(plan.rows.size(), static_cast<size_t>(blocks + 3));
+        if (blocks == 3) EXPECT_EQ(lanes, 3U);
+    }
+}
+
 TEST(CalendarPhases, SchedulesIndependentCubeWorkBeforeASideBranchWithSlack) {
     const std::vector<std::vector<int32_t>> fanins{{}, {}, {}, {0, 2}};
     auto tasks = cube_tasks(fanins);

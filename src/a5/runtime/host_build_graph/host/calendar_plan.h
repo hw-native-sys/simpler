@@ -554,7 +554,11 @@ inline bool build_static_calendar(
         const auto &task = tasks[id];
         const auto kind = calendar_barrier_kind(task, cluster_count);
         const auto blocks = static_cast<uint32_t>(task.block_num);
-        uint32_t width = task.sync_start || kind != CalendarBarrierKind::None ? blocks : 1U;
+        // An unprofiled placement can keep a single wave on distinct lanes
+        // without promising a synchronized start to the runtime.
+        const auto capacity = !task.is_mix && task.core_type_index == 1 ? 2U * cluster_count : cluster_count;
+        const bool one_wave = costs.empty() && !task.has_predicate && !task.may_defer && blocks <= capacity;
+        uint32_t width = task.sync_start || one_wave || kind != CalendarBarrierKind::None ? blocks : 1U;
         // Independent vector blocks retain their logical block numbers. The
         // image builder derives whole-wave barriers from the resulting layout.
         if (options.independent_vector_batches > 1 && kind == CalendarBarrierKind::Vector && !task.sync_start &&
