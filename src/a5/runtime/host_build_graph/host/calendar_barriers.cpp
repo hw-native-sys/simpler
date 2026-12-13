@@ -719,8 +719,12 @@ void add_partial_barriers(
         if (sinks[t].empty() || !source.barrier_resources_available || source.active_mask == 0 ||
             source.inline_completed || table.exit_barriers[t] || source.block_num <= 1)
             continue;
+        // A Vector generation also works with only Cube consumers if
+        // a local relay carries the complete input proof to the Cube.
         const bool vector = source.active_mask == 2 && std::any_of(sinks[t].begin(), sinks[t].end(), [&](auto id) {
-                                return phase.tasks[id].active_mask == 2;
+                                return phase.tasks[id].active_mask == 2 ||
+                                       (phase.tasks[id].active_mask == 1 && phase.fanins[id].size() == 1 &&
+                                        !blocks[id].empty() && covers_local_work(t, id));
                             });
         const bool cube = source.active_mask == 1 && std::all_of(sinks[t].begin(), sinks[t].end(), [&](auto id) {
                               return phase.tasks[id].active_mask == 1;

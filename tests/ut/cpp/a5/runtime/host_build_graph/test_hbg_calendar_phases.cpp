@@ -632,6 +632,32 @@ TEST(CalendarPhases, PartialVectorExitNeedsAProvenBoundaryOnEveryWorker) {
     }
 }
 
+TEST(CalendarPhases, VectorExitCanServeOnlyCubeReaders) {
+    // V4 -> C1 -> V4. No Cube row precedes the sole consumer, so
+    // only the Vector workers can participate in the producer exit.
+    std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}};
+    auto tasks = cube_tasks(fanins);
+    for (auto t : {0, 2}) {
+        tasks[t].core_type_index = 1;
+        tasks[t].active_mask = 2;
+        tasks[t].block_num = 4;
+        tasks[t].barrier_resources_available = true;
+    }
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    auto &phase = phases.front();
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(phase.tasks, 2, {}, &plan));
+    range_calendar_detail::PreparedOrdinaryCalendar prepared;
+    ASSERT_TRUE(prepare_ordinary_calendar(phase, plan, 2, prepared));
+    ASSERT_EQ(plan.indices[2], 1U);
+    EXPECT_NE(prepared.row(0).flags & CALENDAR_EXEC_INPUT_FOLLOWER, 0U);
+    EXPECT_EQ(prepared.row(0).wait_count, 0U);
+    EXPECT_EQ(prepared.row(0).mix_delta, (CALENDAR_VECTOR_EXIT_SLOT << CALENDAR_VECTOR_SLOT_SHIFT) | 1U);
+    uint64_t cycles = 0;
+    EXPECT_TRUE(evaluate_calendar_protocol(phase, 2, plan, {}, {}, &cycles, true, &prepared));
+}
+
 TEST(CalendarPhases, SynchronizedCubeConsumersNeedProofForEveryPreviousCall) {
     // t5 uses two Cubes. One previously ran t0. Release both from
     // the Vector cut at t2 only when t0 is an ancestor of t2.
