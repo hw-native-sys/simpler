@@ -32,9 +32,13 @@ def test_mix_checks_every_active_role(shape):
 
     ir["ptoas/group.pto"] = ir.pop("ptoas/vector.pto")
     assert reason() is None
-    assert reason(source.replace("rt_submit_task", "args.launch_spec.set_require_sync_start(true); rt_submit_task"))
+    assert (
+        reason(source.replace("rt_submit_task", "args.launch_spec.set_require_sync_start(true); rt_submit_task"))
+        is None
+    )
+    assert reason(source.replace("rt_submit_task", "args.launch_spec.set_require_sync_start(unknown); rt_submit_task"))
     graph["tasks"][0]["sync_start"] = True
-    assert reason() == "special-launch"
+    assert reason() is None
     graph["tasks"][0]["sync_start"] = False
     del ir["ptoas/group.pto"]
     assert reason() == "missing-implementation-ir"

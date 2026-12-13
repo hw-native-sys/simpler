@@ -1083,6 +1083,20 @@ struct CalendarCohortVolunteer {
     }
 };
 
+// The local MIX offer already pins every required role in this cluster.
+inline __aicore__ bool
+calendar_mix_cohort_reserve(__gm__ CalendarCohort &group, uint64_t seen, uint32_t &block, uint64_t &next) {
+    const uint64_t epoch = seen & 0xffffffff00000000ULL;
+    while ((seen & 0xffffffff00000000ULL) == epoch && uint32_t(seen) < group.width) {
+        block = uint32_t(seen);
+        next = block + 1 == group.width ? epoch | CALENDAR_COHORT_DYNAMIC : seen + 1;
+        const uint64_t old = percounter_gm_compare_exchange(group.enrollment, seen, next);
+        if (old == seen) return true;
+        seen = old;
+    }
+    return false;
+}
+
 struct CalendarMixStartupMemory {
     inline __aicore__ void clear(PERCOUNTER_SSBUF uint32_t *word) const { percounter_ssbuf_store_release(word, 0); }
     inline __aicore__ bool is_initialized(__gm__ uint64_t &word) const { return percounter_gm_read(word) != 0; }
@@ -1135,6 +1149,7 @@ struct CalendarMixVolunteerImpl : StartupMemory {
         return true;
     }
 
+    template <bool MixedCohorts = false>
     inline __aicore__ bool
     probe(const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, uint64_t displacement) {
         const uint32_t lane = cfg.cluster_lane;
@@ -1154,12 +1169,27 @@ struct CalendarMixVolunteerImpl : StartupMemory {
         }
         if (lead == 2) return true;
         auto *signal = channels + lead;
+        __gm__ CalendarCohort *group = nullptr;
+        uint64_t enrollment = 0;
         if (lead == lane) {
             index = cursor++;
             if (cursor == pool->count) cursor = 0;
             auto &ticket = tickets[index];
             if (((ticket.mask & 1U) ? 0U : 1U) != lead) return true;
-            if (ticket.home == uint32_t(cfg.cluster_index) || percounter_gm_read(ticket.owner)) return true;
+            if constexpr (MixedCohorts) {
+                if (ticket.cohort) {
+                    group = const_cast<__gm__ CalendarCohort *>(
+                        percounter_calendar_table<CalendarCohort>(image, bytes, ticket.cohort, 1)
+                    );
+                    if (!group || group->width != ticket.blocks || group->width < 2 ||
+                        group->width >= uint32_t(cfg.cluster_count) || ticket.block > index ||
+                        pool->count - (index - ticket.block) < group->width)
+                        return false;
+                    enrollment = percounter_gm_read(group->enrollment);
+                    if (uint32_t(enrollment) >= group->width) return true;
+                }
+            }
+            if (!group && (ticket.home == uint32_t(cfg.cluster_index) || percounter_gm_read(ticket.owner))) return true;
             auto *waits = percounter_calendar_table<CalendarWait>(image, bytes, ticket.waits_offset, ticket.wait_count);
             if (ticket.wait_count && !waits) return false;
             for (uint32_t i = 0; i < ticket.wait_count; ++i) {
@@ -1181,9 +1211,24 @@ struct CalendarMixVolunteerImpl : StartupMemory {
                     if ((ticket.mask & (1U << peer)) && percounter_ssbuf_load_acquire(&signal->ack[peer]) != offer)
                         assembled = false;
             }
-            const bool won =
-                assembled &&
-                !percounter_gm_compare_exchange(tickets[index].owner, uint64_t{0}, uint64_t(cfg.cluster_index + 1));
+            bool won = false;
+            if (assembled) {
+                if (group) {
+                    uint32_t block = 0;
+                    uint64_t next = 0;
+                    won = calendar_mix_cohort_reserve(*group, enrollment, block, next) &&
+                          calendar_cohort_wait_decision(group->enrollment, next, enrollment & 0xffffffff00000000ULL);
+                    if (won) {
+                        index = index - ticket.block + block;
+                        percounter_gm_store(tickets[index].owner, uint64_t(cfg.cluster_index + 1));
+                        percounter_ssbuf_store_field(&signal->index, index);
+                    }
+                } else {
+                    won = !percounter_gm_compare_exchange(
+                        tickets[index].owner, uint64_t{0}, uint64_t(cfg.cluster_index + 1)
+                    );
+                }
+            }
             percounter_ssbuf_store_release(&signal->proposal, offer + (won ? 1 : 2));
             if (!won) return true;
         } else {
@@ -1195,6 +1240,11 @@ struct CalendarMixVolunteerImpl : StartupMemory {
                 }))
                 return false;
             if (decision != offer + 1) return true;
+            if constexpr (MixedCohorts) {
+                // The block index is final only after this offer commits.
+                index = percounter_ssbuf_load_field(&signal->index);
+                if (index >= pool->count) return false;
+            }
         }
         auto &ticket = tickets[index];
         const auto where = displacement + ticket.dispatch[lane];
@@ -1223,6 +1273,12 @@ struct CalendarMixVolunteerImpl : StartupMemory {
                 return true;
             }))
             return false;
+        if constexpr (MixedCohorts) {
+            if (group) {
+                percounter_memory_barrier();
+                percounter_gm_fetch_add(group->completed, uint64_t{1});
+            }
+        }
         return true;
     }
 };
@@ -1235,7 +1291,7 @@ using CalendarMixVolunteer = CalendarMixVolunteerImpl<CalendarMixStartupMemory>;
 
 template <
     bool CheckDefer, bool RecordDiagnostics, bool PlainCalls = false, bool ClaimedRows = false,
-    int ProbesPerCheck = PERCOUNTER_DYNAMIC_PROBES_PER_CALENDAR_CHECK>
+    int ProbesPerCheck = PERCOUNTER_DYNAMIC_PROBES_PER_CALENDAR_CHECK, bool MixedCohorts = false>
 inline __aicore__ bool percounter_calendar_execute_lane(
     const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, const __gm__ CalendarLane &lane,
     CalendarSyncState &boundaries
@@ -1370,13 +1426,26 @@ inline __aicore__ bool percounter_calendar_execute_lane(
         bool dynamic_cohort = false;
         if constexpr (ClaimedRows) {
             if (claim_offsets[i] & CALENDAR_COHORT_CLAIM) {
-                cohort_block = const_cast<__gm__ CalendarCohortBlock *>(percounter_calendar_table<CalendarCohortBlock>(
-                    image, bytes, claim_offsets[i] & ~CALENDAR_COHORT_CLAIM, 1
-                ));
-                if (!cohort_block) return false;
-                cohort_group = const_cast<__gm__ CalendarCohort *>(
-                    percounter_calendar_table<CalendarCohort>(image, bytes, cohort_block->group, 1)
-                );
+                if (MixedCohorts && (claim_offsets[i] & CALENDAR_MIX_CLAIM)) {
+                    const auto *ticket = percounter_calendar_table<CalendarMixTicket>(
+                        image, bytes, claim_offsets[i] & ~(CALENDAR_COHORT_CLAIM | CALENDAR_MIX_CLAIM), 1
+                    );
+                    if (!ticket || ticket->home != uint32_t(cfg.cluster_index) ||
+                        !(ticket->mask & (1U << cfg.cluster_lane)))
+                        return false;
+                    cohort_group = const_cast<__gm__ CalendarCohort *>(
+                        percounter_calendar_table<CalendarCohort>(image, bytes, ticket->cohort, 1)
+                    );
+                } else {
+                    cohort_block =
+                        const_cast<__gm__ CalendarCohortBlock *>(percounter_calendar_table<CalendarCohortBlock>(
+                            image, bytes, claim_offsets[i] & ~CALENDAR_COHORT_CLAIM, 1
+                        ));
+                    if (!cohort_block) return false;
+                    cohort_group = const_cast<__gm__ CalendarCohort *>(
+                        percounter_calendar_table<CalendarCohort>(image, bytes, cohort_block->group, 1)
+                    );
+                }
                 if (!cohort_group) return false;
                 dynamic_cohort = uint32_t(calendar_cohort_home(cohort_group->enrollment)) == CALENDAR_COHORT_DYNAMIC;
             }
@@ -1553,7 +1622,7 @@ inline __aicore__ bool percounter_calendar_execute_lane(
                                 if (!failed) failed = !probe_batch(&executed);
                                 if (!failed && !executed && mix.pool &&
                                     (percounter_soc_sram_read(*word) & CALENDAR_COUNT_MASK) < target)
-                                    failed = !mix.probe(cfg, image, bytes, displacement);
+                                    failed = !mix.template probe<MixedCohorts>(cfg, image, bytes, displacement);
                                 return failed;
                             }
                         ) ||
@@ -1823,8 +1892,18 @@ inline __aicore__ bool percounter_calendar_execute_lane(
             __gm__ CalendarMixTicket *mix_claim = nullptr;
             bool execute_here = true;
             if constexpr (ClaimedRows) {
-                if (cohort_block) {
+                if (cohort_group) {
                     execute_here = !dynamic_cohort;
+                    if constexpr (MixedCohorts) {
+                        if (!cohort_block && execute_here) {
+                            mix_claim =
+                                const_cast<__gm__ CalendarMixTicket *>(percounter_calendar_table<CalendarMixTicket>(
+                                    image, bytes, claim_offsets[i] & ~(CALENDAR_COHORT_CLAIM | CALENDAR_MIX_CLAIM), 1
+                                ));
+                            if (cfg.cluster_lane == ((mix_claim->mask & 1U) ? 0 : 1))
+                                percounter_gm_store(mix_claim->owner, uint64_t(cfg.cluster_index + 1));
+                        }
+                    }
                     if (dynamic_cohort) {
                         if (!acquire_inputs() || !percounter_calendar_wait(cfg, [&]() __aicore__ {
                                 return percounter_gm_read(cohort_group->completed) == blocks;
@@ -2002,7 +2081,7 @@ inline __aicore__ bool percounter_calendar_execute_lane(
                         while (checked < mix.pool->count && percounter_gm_read(mix.tickets[checked].owner))
                             ++checked;
                         if (checked == mix.pool->count) return true;
-                        failed = !mix.probe(cfg, image, bytes, displacement);
+                        failed = !mix.template probe<MixedCohorts>(cfg, image, bytes, displacement);
                         return failed;
                     }
                 ) ||
@@ -2076,6 +2155,11 @@ inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t 
                 percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
                 return false;
             }
+            if (lane.flags & CALENDAR_LANE_MIX_COHORT)
+                return percounter_calendar_execute_lane<
+                    false, false, true, true, PERCOUNTER_DYNAMIC_PROBES_PER_CALENDAR_CHECK, true>(
+                    cfg, image, bytes, lane, boundaries
+                );
             return percounter_calendar_execute_lane<false, false, true, true>(cfg, image, bytes, lane, boundaries);
         }
         if constexpr (!task_profile_compiled) {

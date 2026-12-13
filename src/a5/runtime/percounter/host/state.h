@@ -950,12 +950,21 @@ inline int publish_calendar_state(
                     std::set<uint32_t> pooled, changed, dynamic;
                     size_t blocks{}, moved{}, invalid{};
                 };
-                std::array<RoleStats, 5> stats;
+                std::array<RoleStats, 6> stats;
                 for (const auto &claim : claims) {
                     if (claim.mix) {
                         CalendarMixTicket ticket;
                         std::memcpy(&ticket, data.data() + (claim.offset - first), sizeof(ticket));
-                        auto &mix = stats[2];
+                        auto &mix = stats[claim.cohort ? 5 : 2];
+                        if (claim.cohort) {
+                            CalendarCohort group;
+                            std::memcpy(&group, data.data() + (claim.cohort - first), sizeof(group));
+                            if (uint32_t(group.enrollment) == CALENDAR_COHORT_DYNAMIC && group.completed == group.width)
+                                mix.dynamic.insert(claim.task);
+                            else if (uint32_t(group.enrollment) != CALENDAR_COHORT_HOME || group.completed ||
+                                     ticket.owner != claim.worker + uint64_t{1})
+                                ++mix.invalid;
+                        }
                         ++mix.blocks;
                         mix.pooled.insert(claim.task);
                         uint32_t finished = 0;
@@ -997,8 +1006,10 @@ inline int publish_calendar_state(
                             LOG_TIMING(
                                 "A5 cohort audit: role=%s tasks=%zu dynamic_tasks=%zu blocks=%zu moved_blocks=%zu "
                                 "invalid=%zu",
-                                i == 3 ? "AIC" : "AIV", role.pooled.size(), role.dynamic.size(), role.blocks,
-                                role.moved, role.invalid
+                                i == 3 ? "AIC" :
+                                i == 4 ? "AIV" :
+                                         "MIX",
+                                role.pooled.size(), role.dynamic.size(), role.blocks, role.moved, role.invalid
                             );
                         continue;
                     }

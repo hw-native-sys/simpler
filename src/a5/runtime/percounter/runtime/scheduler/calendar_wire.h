@@ -132,6 +132,8 @@ struct CalendarRowDiagnostics {
 
 inline constexpr uint32_t CALENDAR_LANE_PLAIN_CALLS = 1U << 0;
 
+inline constexpr uint32_t CALENDAR_LANE_MIX_COHORT = 1U << 1;
+
 // One launch-local cell per movable logical block. The executing worker publishes the
 // completion credit. The original row retains any physical handoff.
 struct CalendarBlockClaim {
@@ -163,6 +165,7 @@ struct CalendarMixTicket {
     uint32_t dispatch[3]{};
     uint32_t waits_offset{}, wait_count{}, mask{}, home{}, credit_mask{};
     uint16_t block{}, blocks{};
+    uint32_t cohort{};  // Shared group decision for all blocks, zero for independent MIX.
 };
 struct CalendarMixPool {
     uint32_t tickets, count, initialized;  // Three launch-local bootstrap words per cluster.

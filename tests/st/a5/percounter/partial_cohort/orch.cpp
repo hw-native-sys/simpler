@@ -16,20 +16,30 @@ extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orch
 }
 
 extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    const bool vector = args.scalar<int64_t>(0) != 0;
+    const auto kind = args.scalar<int64_t>(0);
+    const bool vector = kind == 1;
+    const bool mixed = kind > 1;
     const int64_t skew = args.scalar<int64_t>(1);
     // Disjoint output views. The fixed prefix delays block 0 in the skew case.
     for (unsigned t = 0; t <= 8; ++t) {
-        const uint32_t dims[] = {64 * 16};
+        const uint32_t dims[] = {(mixed ? 3U : 1U) * 64 * 16};
         const uint32_t offset[] = {t * dims[0]};
         auto out = args.tensor(0).ref().view(dims, offset);
         CoreTaskArgs work;
         work.add_inout(out);
         work.add_scalar(int64_t(t));
         work.add_scalar(skew);
+        const int64_t mask = mixed ? (t ? kind : 7) : 0;
+        work.add_scalar(mask);
         work.launch_spec.set_block_num(t ? 4 : (vector ? rt_available_aiv_count() : rt_available_cluster_count()));
-        work.launch_spec.set_require_sync_start(t != 0);
-        if (vector) rt_submit_aiv_task(1, work);
+        work.launch_spec.set_require_sync_start(mixed || t != 0);
+        if (mixed) {
+            MixedKernels kernels;
+            kernels.aic_kernel_id = (mask & 1) ? 0 : INVALID_KERNEL_ID;
+            kernels.aiv0_kernel_id = (mask & 2) ? 1 : INVALID_KERNEL_ID;
+            kernels.aiv1_kernel_id = (mask & 4) ? 1 : INVALID_KERNEL_ID;
+            rt_submit_task(kernels, work);
+        } else if (vector) rt_submit_aiv_task(1, work);
         else rt_submit_aic_task(0, work);
     }
 }

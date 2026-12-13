@@ -35,8 +35,9 @@ class TestPartialCohort(SceneTestCase):
     }
     CASES = [
         {"name": f"{role}_{kind}", "platforms": ["a5"], "params": {"vector": v, "skew": skew}}
-        for v, role in enumerate(("aic", "aiv"))
+        for v, role in [(0, "aic"), (1, "aiv"), (7, "mix"), (3, "mix3"), (5, "mix5"), (6, "mix6")]
         for skew, kind in enumerate(("balanced", "skew", "rotating"))
+        if v not in (3, 5, 6) or skew == 2
     ]
 
     def _run_and_validate_l2(self, worker, callable_obj, case, rounds=1, **kwargs):
@@ -47,10 +48,11 @@ class TestPartialCohort(SceneTestCase):
             super()._run_and_validate_l2(worker, callable_obj, case, rounds=1, **kwargs)
 
     def generate_args(self, params):
-        out = torch.zeros(9 * 64 * 16, dtype=torch.int32)
+        roles = 3 if params["vector"] > 1 else 1
+        out = torch.zeros(9 * roles * 64 * 16, dtype=torch.int32)
         if params["skew"] == 2:
-            width = 64 if params["vector"] else 32
-            out.view(9, 64, 16)[0, :width, 15] = (torch.arange(width) + self.slow_parity) % 2 == 0
+            width = 64 if params["vector"] == 1 else 32
+            out.view(9, roles, 64, 16)[0, :, :width, 15] = (torch.arange(width) + self.slow_parity) % 2 == 0
         return TaskArgsBuilder(
             TensorArg("out", out),
             Scalar("vector", ctypes.c_int64(params["vector"])),
@@ -61,8 +63,27 @@ class TestPartialCohort(SceneTestCase):
         pass  # Physical IDs come from the kernel; validate invariants below.
 
     def compare_outputs(self, test_args, golden_args, output_names, params):
+        if params["vector"] > 1:
+            output = test_args.out.reshape(9, 3, 64, 16)
+            physical = output[..., 3]
+            # The fixed full-width prefix records the three physical IDs of every cluster.
+            clusters = {tuple(ids) for ids in physical[0, :, :32].T.tolist()}
+            assert len(clusters) == 32 and all(len(set(physical[0, role, :32].tolist())) == 32 for role in range(3))
+            for task in range(9):
+                n = 4 if task else 32
+                mask = params["vector"] if task else 7
+                active = [r for r in range(3) if mask & (1 << r)]
+                for role in set(range(3)) - set(active):
+                    assert not torch.any(output[task, role])
+                slots = output[task, active, :n]
+                assert torch.all(slots[..., 0] == 1) and torch.all(slots[..., 1] == 0)
+                assert torch.all(slots[..., 2] == 100 * task + torch.arange(n))
+                teams = {tuple(ids) for ids in physical[task, active, :n].T.tolist()}
+                assert len(teams) == n and teams <= {tuple(ids[r] for r in active) for ids in clusters}
+                assert not torch.any(output[task, :, n:])
+            return
         output = test_args.out.reshape(9, 64, 16)
-        width = 64 if params["vector"] else 32
+        width = 64 if params["vector"] == 1 else 32
         for task in range(9):
             n = 4 if task else width
             slots = output[task, :n]

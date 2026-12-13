@@ -22,7 +22,13 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     auto *tensor = reinterpret_cast<__gm__ Tensor *>(args[0]);
     auto *out = reinterpret_cast<__gm__ int32_t *>(tensor->buffer.addr) + tensor->start_offset;
     const auto b = get_block_idx(args);
-    auto *slot = out + 16 * b;
+    const auto mask = args[3];
+    const bool mixed = mask != 0;
+    unsigned role = 0;
+#if !defined(__DAV_CUBE__)
+    if (mixed) role = 1 + get_sub_block_id(args);
+#endif
+    auto *slot = out + 16 * (role * 64 + b);
     const uint64_t entered = get_sys_cnt();
     const bool slow = args[1] == 0 && (args[2] == 1 ? b == 0 : args[2] >= 2 && __builtin_cce_ld_dev(slot + 15, 0) != 0);
     if (slow) {
@@ -36,7 +42,13 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
         ready = true;
         for (int i = 0; i < get_block_num(args); ++i) {
             auto *counter = reinterpret_cast<__gm__ uint64_t *>(out + 16 * i);
-            if (__builtin_cce_ld_dev(counter, 0) != 1) ready = false;
+            if ((!mixed || (mask & 1)) && __builtin_cce_ld_dev(counter, 0) != 1) ready = false;
+            if (mixed) {
+                for (uint32_t peer = 1; peer < 3; ++peer) {
+                    auto *v = reinterpret_cast<__gm__ uint64_t *>(out + 16 * (peer * 64 + i));
+                    if ((mask & (1U << peer)) && __builtin_cce_ld_dev(v, 0) != 1) ready = false;
+                }
+            }
         }
     }
     // The execution count on this line uses GM atomics. Bypass the scalar cache

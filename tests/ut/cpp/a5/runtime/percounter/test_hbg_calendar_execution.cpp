@@ -992,6 +992,61 @@ TEST_F(CalendarDeferTest, VolunteerDoesNotInviteBeforeInputsOrRecycleAnExhausted
     EXPECT_EQ(p.ticket.owner, 0U);  // The original calendar can still claim it.
 }
 
+TEST_F(CalendarDeferTest, MixCohortFollowerUsesBlockPublishedWithThisCommit) {
+    struct Program {
+        CalendarRangeHeader header{};
+        CalendarMixPool pool{};
+        CalendarMixTicket tickets[2]{};
+        CalendarDispatch dispatch{};
+        CalendarCohort group{};
+        uint64_t init[9]{};
+    } p;
+    p.pool = {offsetof(Program, tickets), 2, offsetof(Program, init)};
+    std::atomic<uint32_t> calls{0};
+    DispatchPayload payload{};
+    payload.args[0] = reinterpret_cast<uint64_t>(&calls);
+    p.dispatch.args_address = reinterpret_cast<uint64_t>(&payload);
+    p.dispatch.kernel_entry = reinterpret_cast<uint64_t>(+[](int64_t *args) {
+        ++*reinterpret_cast<std::atomic<uint32_t> *>(args[0]);
+    });
+    for (unsigned b = 0; b < 2; ++b) {
+        auto &ticket = p.tickets[b];
+        ticket.mask = 7;
+        ticket.block = b;
+        ticket.blocks = 2;
+        ticket.cohort = offsetof(Program, group);
+        ticket.dispatch[2] = offsetof(Program, dispatch);
+    }
+    PercounterSsbufRegion region{};
+    producer.cluster_count = 3;
+    producer.cluster_index = 0;
+    producer.cluster_lane = 2;
+    producer.bind_ssbuf(&region);
+    const auto *image = reinterpret_cast<const uint8_t *>(&p);
+    CalendarMixVolunteer follower{};
+    ASSERT_TRUE(follower.open(producer, image, sizeof(p), offsetof(Program, pool)));
+    percounter_gm_store(p.init[0], uint64_t{1});
+    auto &signal = follower.channels[0];
+    for (const uint32_t offer : {4U, 8U}) {
+        percounter_ssbuf_store_field(&signal.index, 0U);
+        percounter_ssbuf_store_release(&signal.proposal, offer);
+        auto result = std::async(std::launch::async, [&] {
+            return follower.probe<true>(producer, image, sizeof(p), 0);
+        });
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (percounter_ssbuf_load_acquire(&signal.ack[2]) != offer && std::chrono::steady_clock::now() < end)
+            std::this_thread::yield();
+        EXPECT_EQ(percounter_ssbuf_load_acquire(&signal.ack[2]), offer);
+        const bool commit = offer == 8;
+        if (commit) percounter_ssbuf_store_field(&signal.index, 1U);
+        percounter_ssbuf_store_release(&signal.proposal, offer + (commit ? 1 : 2));
+        EXPECT_TRUE(result.get());
+        EXPECT_EQ(p.tickets[0].finished[2], 0U);
+        EXPECT_EQ(p.tickets[1].finished[2], uint64_t(commit));
+        EXPECT_EQ(calls.load(), unsigned(commit));
+    }
+}
+
 TEST_F(CalendarDeferTest, SharedVectorCannotMistakeOneLeadersAbortForTheOtherLeadersCommit) {
     struct Program {
         CalendarRangeHeader header{};
@@ -1220,10 +1275,120 @@ TEST(CalendarCompletionGuards, PureCohortAdmissionRequiresPartialWidthAndCertifi
     const std::vector<bool> certified{true, true, true, true, true, false};
     RangeCalendarImage image;
     ASSERT_TRUE(build_range_calendar({{&phase, plan, false, &certified}}, {}, 6, clusters, &image));
-    ASSERT_EQ(image.claims.size(), 4U);
+    ASSERT_EQ(image.claims.size(), 6U);
     for (const auto &claim : image.claims) {
         EXPECT_NE(claim.cohort, 0U);
-        EXPECT_LT(claim.task, 2U);
+        EXPECT_TRUE(claim.task < 2U || (claim.task == 4 && claim.mix));
+    }
+}
+
+TEST(CalendarCompletionGuards, CompetingMixCohortsWithdrawAndRejectLateClusters) {
+    CalendarCohort groups[2]{};
+    for (auto &group : groups) {
+        group.width = 4;
+        // Two different groups have each pinned two of the four available clusters.
+        uint64_t next = 0;
+        for (uint32_t cluster = 0; cluster < 2; ++cluster) {
+            uint32_t block = UINT32_MAX;
+            ASSERT_TRUE(calendar_mix_cohort_reserve(group, 0, block, next));
+            ASSERT_EQ(block, cluster);
+        }
+        ASSERT_EQ(next, 2U);
+    }
+    for (auto &group : groups) {
+        EXPECT_FALSE(calendar_cohort_wait_decision(group.enrollment, 2, 0));
+        const uint64_t retry = uint64_t{1} << 32;
+        ASSERT_EQ(group.enrollment, retry);
+        uint32_t block = UINT32_MAX;
+        uint64_t next = 0;
+        EXPECT_FALSE(calendar_mix_cohort_reserve(group, 2, block, next));
+        ASSERT_EQ(group.enrollment, retry);
+        group.enrollment = retry + 3;
+        ASSERT_TRUE(calendar_mix_cohort_reserve(group, retry + 3, block, next));
+        EXPECT_TRUE(calendar_cohort_wait_decision(group.enrollment, next, retry));
+        EXPECT_EQ(block, 3U);
+        EXPECT_FALSE(calendar_cohort_wait_decision(group.enrollment, 2, 0));
+        EXPECT_EQ(calendar_cohort_home(group.enrollment), retry | CALENDAR_COHORT_DYNAMIC);
+    }
+}
+
+TEST(CalendarCompletionGuards, FinalMixClusterRacesCalendarTakeover) {
+    for (unsigned iteration = 0; iteration < 64; ++iteration) {
+        CalendarCohort group{};
+        group.width = 4;
+        group.enrollment = 3;
+        uint32_t block = UINT32_MAX;
+        std::atomic<bool> start{false};
+        bool committed = false;
+        std::thread last([&] {
+            while (!start.load())
+                std::this_thread::yield();
+            uint64_t next = 0;
+            committed = calendar_mix_cohort_reserve(group, 3, block, next) &&
+                        calendar_cohort_wait_decision(group.enrollment, next, 0);
+        });
+        start.store(true);
+        const auto result = calendar_cohort_home(group.enrollment);
+        last.join();
+        EXPECT_EQ(result, committed ? CALENDAR_COHORT_DYNAMIC : CALENDAR_COHORT_HOME);
+        EXPECT_EQ(group.enrollment, result);
+        if (committed) EXPECT_EQ(block, 3U);
+    }
+}
+
+TEST(CalendarCompletionGuards, FinalMixClusterAndWithdrawHaveOneDecision) {
+    for (int i = 0; i < 64; ++i) {
+        CalendarCohort group{};
+        group.width = 4;
+        group.enrollment = 3;
+        uint32_t block = UINT32_MAX;
+        std::atomic<bool> start{false};
+        bool won = false;
+        std::thread last([&] {
+            while (!start.load())
+                std::this_thread::yield();
+            uint64_t next = 0;
+            won = calendar_mix_cohort_reserve(group, 3, block, next) &&
+                  calendar_cohort_wait_decision(group.enrollment, next, 0);
+        });
+        start.store(true);
+        const bool run = calendar_cohort_wait_decision(group.enrollment, 3, 0);
+        last.join();
+        EXPECT_EQ(run, won);
+        EXPECT_EQ(group.enrollment, won ? uint64_t{CALENDAR_COHORT_DYNAMIC} : uint64_t{1} << 32);
+    }
+}
+
+TEST(CalendarCompletionGuards, MixedCohortPoolOnlyContainsCertifiedPartialGroups) {
+    constexpr uint32_t clusters = 8;
+    for (uint32_t mask : {3U, 5U, 6U, 7U}) {
+        for (bool certify : {false, true}) {
+            CalendarPhase phase;
+            phase.tasks = {task(mask, 4, true), task(mask, clusters, true), task(mask, 2, true)};
+            phase.task_ids = {0, 1, 2};
+            phase.fanins.resize(3);
+            calendar_phase_detail::bind_fanins(phase);
+            auto plan = std::make_shared<CalendarPlan>();
+            ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, plan.get()));
+            const std::vector<bool> movable{certify, true, false};
+            RangeCalendarImage image;
+            ASSERT_TRUE(build_range_calendar({{&phase, plan, false, &movable}}, {}, 3, clusters, &image));
+            ASSERT_EQ(image.claims.size(), certify ? 4U : 0U);
+            const auto header = image.load<CalendarRangeHeader>(0);
+            for (uint32_t worker = 0; worker < clusters * 3; ++worker) {
+                const auto lane = image.load<CalendarLane>(header.lanes_offset + worker * sizeof(CalendarLane));
+                EXPECT_EQ(bool(lane.flags & CALENDAR_LANE_MIX_COHORT), certify);
+            }
+            for (const auto &claim : image.claims) {
+                ASSERT_EQ(claim.task, 0U);
+                ASSERT_TRUE(claim.mix && claim.cohort);
+                const auto ticket = image.load<CalendarMixTicket>(claim.offset);
+                EXPECT_EQ(ticket.cohort, claim.cohort);
+                EXPECT_EQ(ticket.mask, mask);
+                for (uint32_t role = 0; role < 3; ++role)
+                    EXPECT_EQ(ticket.dispatch[role] != 0, bool(mask & (1U << role)));
+            }
+        }
     }
 }
 
