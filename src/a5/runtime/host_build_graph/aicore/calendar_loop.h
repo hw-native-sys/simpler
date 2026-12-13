@@ -1010,10 +1010,12 @@ struct CalendarLocalCall {
     PercounterKernelFunc kernel;
     __gm__ int64_t *arguments;
     uint64_t done;
-    uint16_t block;
-    uint16_t blocks;
-    uint16_t barriers;
-    uint16_t peer_release;
+    // The low half of each 32-bit field matches the SSBUF block
+    // context. Its high halves are private to this interpreter.
+    uint64_t control;
+
+    __aicore__ uint16_t barriers() const { return static_cast<uint16_t>(control >> 16); }
+    __aicore__ uint16_t peer_release() const { return static_cast<uint16_t>(control >> 48); }
 };
 static_assert(sizeof(CalendarLocalCall) == 32);
 
@@ -1105,17 +1107,18 @@ static inline __aicore__ uint32_t percounter_bind_window(
         call.kernel = reinterpret_cast<PercounterKernelFunc>(function);
         call.arguments = reinterpret_cast<__gm__ int64_t *>(payload->args);
         call.done = (row.flags & CALENDAR_EXEC_BARRIER_ONLY_COMPLETION) != 0 ? 0 : binding->done_add_cmd;
-        call.block = row.block_index;
-        call.blocks = row.block_count;
-        call.barriers = static_cast<uint16_t>(tag & ~CALENDAR_DISPATCH_OFFSET_MASK);
-        call.peer_release = 0;
+        const uint64_t block = row.block_index;
+        const uint64_t blocks = row.block_count;
+        uint64_t barriers = tag & ~CALENDAR_DISPATCH_OFFSET_MASK;
+        uint64_t peer = 0;
         if (!(row.flags & CALENDAR_EXEC_ZERO_MIX_DELTA)) {
             const uint32_t word = row.mix_delta;
-            if (word < (1U << CALENDAR_JOIN_PAYLOAD_SHIFT)) call.barriers |= CALENDAR_LOCAL_RELEASE;
-            else call.peer_release = static_cast<uint16_t>(word);
+            if (word < (1U << CALENDAR_JOIN_PAYLOAD_SHIFT)) barriers |= CALENDAR_LOCAL_RELEASE;
+            else peer = word;
         }
+        call.control = block | (barriers << 16) | (blocks << 32) | (peer << 48);
         if constexpr (Trace) {
-            entries[i] = percounter_order_entry(binding->profile_task_id, call.block, call.blocks);
+            entries[i] = percounter_order_entry(binding->profile_task_id, block, blocks);
             auto &out = reinterpret_cast<__gm__ PercounterWindowTiming *>(
                 profile->task_records
             )[*profile->profile_task_count + i + skip];
@@ -1148,7 +1151,8 @@ static inline __aicore__ bool percounter_issue_window(
             cfg.profile_wait = {};
         }
         const auto &local = calls[i];
-        if (const uint32_t packed = local.peer_release) {
+        const auto barrier_flags = local.barriers();
+        if (const uint32_t packed = local.peer_release()) {
             const uint32_t leader = (packed & CALENDAR_JOIN_TAG) - 1;
             // Binding must not advertise arrival. Publish only when this
             // lane reaches the row, after its preceding call returned.
@@ -1162,9 +1166,9 @@ static inline __aicore__ bool percounter_issue_window(
                 return false;
             if constexpr (Trace) percounter_confirm_l2_wait(cfg, begin, PercounterWaitSource::MixRelease);
         }
-        const auto entry = calendar_decode_barrier(local.barriers & CALENDAR_BARRIER_TAG_MASK, cube, true);
-        const auto prefix_kind = percounter_calendar_prefix(local.barriers, cube);
-        const bool prefix = calendar_has_prefix(local.barriers, cube);
+        const auto entry = calendar_decode_barrier(barrier_flags & CALENDAR_BARRIER_TAG_MASK, cube, true);
+        const auto prefix_kind = percounter_calendar_prefix(barrier_flags, cube);
+        const bool prefix = calendar_has_prefix(barrier_flags, cube);
         if constexpr (Trace) {
             // The double wait emits two intervals. Prefetch both records
             // before the waits to avoid fetching them on the release path.
@@ -1175,15 +1179,17 @@ static inline __aicore__ bool percounter_issue_window(
             }
         }
         const auto exit = calendar_decode_barrier(
-            (local.barriers >> CALENDAR_BARRIER_EXIT_SHIFT) & CALENDAR_BARRIER_TAG_MASK, cube, false
+            (barrier_flags >> CALENDAR_BARRIER_EXIT_SHIFT) & CALENDAR_BARRIER_TAG_MASK, cube, false
         );
         if (entry != CalendarBarrierKind::None && (i != 0 || signaled == CalendarBarrierKind::None))
             percounter_signal_calendar_barrier(prefix ? prefix_kind : entry);
         if constexpr (!cube && !std::is_same_v<Stage, std::nullptr_t>) {
             // Leave space in the trace for all unissued calls in the current run.
-            if (!prefix && (local.barriers & CALENDAR_VECTOR_LOOKAHEAD)) stage(count - i);
+            if (!prefix && (barrier_flags & CALENDAR_VECTOR_LOOKAHEAD)) stage(count - i);
         }
-        percounter_set_local_block(cfg, local.block, local.blocks);
+        percounter_set_local_block(
+            cfg, static_cast<uint16_t>(local.control), static_cast<uint16_t>(local.control >> 32)
+        );
         CalendarKernelCall call{};
         call.kernel = local.kernel;
         call.arguments = local.arguments;
@@ -1232,7 +1238,7 @@ static inline __aicore__ bool percounter_issue_window(
                 }
             }
             percounter_memory_barrier();
-            if ((local.barriers & CALENDAR_LOCAL_RELEASE) != 0)
+            if ((barrier_flags & CALENDAR_LOCAL_RELEASE) != 0)
                 percounter_ssbuf_store_field(&cfg.ssbuf->mix.release[cfg.cluster_lane], first_sequence + i);
             return true;
         };
@@ -1240,7 +1246,7 @@ static inline __aicore__ bool percounter_issue_window(
         const auto publish = [&]() __aicore__ {
             if (!cube && exit == CalendarBarrierKind::Mix) percounter_signal_calendar_barrier(exit);
             percounter_calendar_add(local.done);
-            if (cube && (local.barriers & CALENDAR_CUBE_PROGRESS))
+            if (cube && (barrier_flags & CALENDAR_CUBE_PROGRESS))
                 percounter_ssbuf_store_field(&cfg.ssbuf->cube_progress, first_sequence + i);
             if constexpr (Trace)
                 cfg.profile_completion_event = (get_sys_cnt_aicore() << 2) | 2U | uint64_t{local.done != 0};
@@ -1251,7 +1257,7 @@ static inline __aicore__ bool percounter_issue_window(
             }
             if (exit == CalendarBarrierKind::Mix && i + 1 < count) {
                 const auto &next = calls[i + 1];
-                if (calendar_can_defer_mix_exit(next.barriers, cube, next.peer_release != 0)) {
+                if (calendar_can_defer_mix_exit(next.barriers(), cube, next.peer_release() != 0)) {
                     pending_mix = true;
                     return;
                 }
@@ -1774,7 +1780,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
         bool next_mix = false;
         if constexpr (PlainCalls) {
             if (early_count && barrier_only && !has_barrier && has_successor && cfg.barrier_count) {
-                const auto tag = staged ? batches[selected].calls[0].barriers : row[1].dispatch_and_barriers;
+                const auto tag = staged ? batches[selected].calls[0].barriers() : row[1].dispatch_and_barriers;
                 next_mix =
                     !(tag & CALENDAR_MIX_PREFIX) &&
                     calendar_decode_barrier(tag & CALENDAR_BARRIER_TAG_MASK, false, true) == CalendarBarrierKind::Mix;
