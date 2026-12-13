@@ -84,7 +84,7 @@ TEST(CalendarProfileLayout, PlainWriterRequiresCapacityAndPreservesWaitObservati
     header.task_capacity = 1;
     PercounterWindowTiming record{};
     auto &row = record.row;
-    PercounterTaskEvent events[20]{};
+    PercounterTaskEvent events[32]{};
     uint32_t count = 0;
     LaneConfig cfg{};
     cfg.profile_level = 2;
@@ -93,12 +93,15 @@ TEST(CalendarProfileLayout, PlainWriterRequiresCapacityAndPreservesWaitObservati
     cfg.task_records = &row.timing;
     cfg.task_events = events;
     cfg.task_event_capacity = 20;
-    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 1));
+    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 1, 0));
     header.task_capacity = 2;
-    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 2));
-    ASSERT_TRUE(percounter_can_write_plain_l2(cfg, 1));
-    cfg.task_event_capacity = 0;
-    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 1));
+    cfg.task_event_capacity = 32;
+    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 2, 0));
+    cfg.task_event_capacity = 20;
+    ASSERT_TRUE(percounter_can_write_plain_l2(cfg, 1, 0));
+    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 1, SIMPLER_DFX_FLAG_SWIMLANE_RECORDED_WINDOW));
+    cfg.task_event_capacity = 19;
+    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 1, 0));
     cfg.task_event_capacity = 20;
     const auto entry = percounter_order_entry(17, 2, 3);
     cfg.profile_row_begin = 10;
@@ -114,7 +117,7 @@ TEST(CalendarProfileLayout, PlainWriterRequiresCapacityAndPreservesWaitObservati
     EXPECT_EQ(row.wait.detail, cfg.profile_wait.detail);
     EXPECT_EQ(row.completion_event, cfg.profile_completion_event);
     EXPECT_EQ(count, 1U);
-    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 1));
+    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 1, 0));
 }
 
 TEST(GraphCalendarCache, BucketKeysDistinguishGraphAndSchedulingShape) {

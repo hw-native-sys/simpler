@@ -442,7 +442,10 @@ inline __aicore__ bool percounter_prepare_kernel_call(
 // larger window records. Keep the ordinary checked writer for smaller
 // buffers, deferred calls and control rows. Reserve space for the exit
 // wait and lookahead in addition to the per-row event budget.
-inline __aicore__ bool percounter_can_write_plain_l2(const LaneConfig &cfg, uint32_t rows) {
+inline __aicore__ bool percounter_can_write_plain_l2(const LaneConfig &cfg, uint32_t rows, uint32_t flags) {
+    // The recorded-window publisher walks the fixed 88-byte task array.
+    // Only the host exporter knows about the extra launch-window timestamps.
+    if (SIMPLER_GET_DFX_FLAG(flags, SIMPLER_DFX_FLAG_SWIMLANE_RECORDED_WINDOW)) return false;
     return cfg.profile_level == 2 && cfg.profile == nullptr && cfg.profile_buffer != nullptr &&
            cfg.profile_task_count != nullptr && cfg.task_records != nullptr && cfg.task_events != nullptr &&
            *cfg.profile_task_count == 0 &&

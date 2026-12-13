@@ -2060,7 +2060,8 @@ inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t 
             // Keep synchronous L2 lanes on the same argument-prefetch and
             // inline-wait path as L0 while collecting all row milestones.
             if (lane.diagnostics_offset == 0 && cfg.pmu_reg_base == 0 && cfg.task_timing_slots == nullptr &&
-                !cfg.args_dump_enabled && percounter_can_write_plain_l2(cfg, lane.row_count) &&
+                !cfg.args_dump_enabled &&
+                percounter_can_write_plain_l2(cfg, lane.row_count, get_aicore_profiling_flag()) &&
                 (lane.flags & CALENDAR_LANE_PLAIN_CALLS) != 0) {
                 cfg.profile_buffer->window_l2 = 1;
                 return percounter_calendar_execute_lane<false, true, true>(cfg, image, bytes, lane, boundaries);
