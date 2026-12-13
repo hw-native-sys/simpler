@@ -622,6 +622,57 @@ TEST(CalendarPhases, PartialVectorExitNeedsAProvenBoundaryOnEveryWorker) {
     }
 }
 
+TEST(CalendarPhases, PartialVectorReleaseReachesCubeOnlyThroughAnOrderedLocalJoin) {
+    for (bool independent : {false, true}) {
+        SCOPED_TRACE(independent);
+        // On C0, t0 must precede the Vector producer t2. Otherwise the
+        // independent Cube call must keep its ordinary admission path.
+        std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {2}, {2}};
+        if (independent) fanins[1].clear();
+        auto tasks = cube_tasks(fanins);
+        for (unsigned id : {1U, 2U, 4U}) {
+            tasks[id].active_mask = 2;
+            tasks[id].core_type_index = 1;
+            tasks[id].block_num = 2;
+            tasks[id].barrier_resources_available = true;
+        }
+        tasks[3].active_mask = 7;
+        tasks[3].is_mix = true;
+        tasks[3].subtask_count = 3;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        CalendarPlan plan;
+        plan.indices = {0, 2, 2, 4, 6, 8, 10};
+        plan.joins.push_back({{2, 2, 2}, 0});
+        const auto add = [&](uint32_t task, uint32_t block, uint32_t logical) {
+            plan.rows.push_back(
+                {percounter_order_entry(task, block, tasks[task].block_num), task == 3 ? 0U : CALENDAR_NO_JOIN}
+            );
+            plan.logical_row_by_packed.push_back(logical);
+        };
+        add(0, 0, 0);
+        add(3, 0, 5);
+        for (uint32_t lane = 0; lane < 2; ++lane) {
+            add(2, lane, 3 + lane);
+            add(3, 0, 6 + lane);
+        }
+        for (uint32_t lane = 0; lane < 2; ++lane) {
+            add(1, lane, 1 + lane);
+            add(4, lane, 8 + lane);
+        }
+        ASSERT_TRUE(range_calendar_detail::plan_calendar_waits(tasks, plan.rows, plan.indices, 1, plan.waits));
+        range_calendar_detail::PreparedOrdinaryCalendar prepared;
+        ASSERT_TRUE(prepare_ordinary_calendar(phases.front(), plan, 2, prepared));
+        const auto &layout = prepared.layout;
+        ASSERT_FALSE(layout.partial.empty());
+        ASSERT_EQ(layout.partial[2].exit, 2);
+        EXPECT_EQ(layout.joins[0].leader_lane, independent ? 0U : 1U);
+        EXPECT_EQ(layout.barrier_waits.task_fanins[3].empty(), !independent);
+        uint64_t cycles = 0;
+        EXPECT_TRUE(evaluate_calendar_protocol(phases.front(), 2, plan, {}, {}, &cycles, true, &prepared));
+    }
+}
+
 TEST(CalendarPhases, ARejectedCutDistinguishesAnEmptyScheduleFromACyclicLayout) {
     for (const bool cyclic_without_cut : {false, true}) {
         SCOPED_TRACE(cyclic_without_cut);

@@ -678,6 +678,34 @@ void add_partial_barriers(
         for (uint32_t i = table.indexes[w]; i < table.indexes[w + 1]; ++i)
             blocks[percounter_order_task_id(table.rows[i].entry)].emplace_back(w, i);
 
+    // A partial Vector barrier reaches every Vector. A MIX consumer can
+    // relay that proof from a participating Vector after its HWTS wait.
+    // An arrival alone is insufficient: it precedes the hardware wait.
+    // Keep both local arrival checks and change only the releasing lane.
+    const auto relay_to_cube = [&](uint32_t producer, uint32_t sink) {
+        const auto &task = phase.tasks[sink];
+        if (!task.is_mix || (task.active_mask & 1U) == 0 || task.sync_start || phase.fanins[sink].size() != 1 ||
+            phase.fanins[sink].front() != static_cast<int32_t>(producer) || blocks[sink].empty())
+            return false;
+        for (const auto &[w, i] : blocks[sink]) {
+            const auto group = table.rows[i].local_join;
+            if (group == CALENDAR_NO_JOIN || group >= table.joins.size()) return false;
+            const auto &join = table.joins[group];
+            if (!join.arrive[0] || (!join.arrive[1] && !join.arrive[2]) ||
+                (join.leader_lane & CALENDAR_JOIN_RELEASE_ONLY))
+                return false;
+            if (i == table.indexes[w]) continue;
+            const auto prior = percounter_order_task_id(table.rows[i - 1].entry);
+            if (prior != producer && !ordered(producer, prior)) return false;
+        }
+        for (const auto &[w, i] : blocks[sink]) {
+            if (w >= clusters) continue;  // One update per group, from its Cube row.
+            auto &join = table.joins[table.rows[i].local_join];
+            join.leader_lane = join.arrive[1] != 0 ? 1 : 2;
+        }
+        return true;
+    };
+
     std::vector<std::vector<CalendarBarrierKind>> insertions(schedule.size() + 1);
     std::vector<uint32_t> last_row(workers), last_slot(workers);
     for (uint32_t t = 0; t < tasks; ++t) {
@@ -761,7 +789,7 @@ void add_partial_barriers(
         }
         if (table.barrier_inputs.empty()) table.barrier_inputs.resize(tasks);
         for (auto sink : sinks[t])
-            if (kind != CalendarBarrierKind::Vector || phase.tasks[sink].active_mask == 2)
+            if (kind != CalendarBarrierKind::Vector || phase.tasks[sink].active_mask == 2 || relay_to_cube(t, sink))
                 table.barrier_inputs[sink].push_back(t);
         insertions[first].push_back(kind);
     }
