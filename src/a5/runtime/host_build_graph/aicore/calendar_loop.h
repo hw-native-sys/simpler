@@ -1137,6 +1137,8 @@ static inline __aicore__ bool percounter_issue_window(
 #else
     constexpr bool cube = false;
 #endif
+    // Resolve the window boundary once, outside the issue loop.
+    const uint32_t terminal_call = last ? count : 0;
     bool pending_mix = false;
     for (uint32_t i = 0; i < count; ++i) {
         const uint64_t task_entry = Trace ? entries[i] : 0;
@@ -1261,7 +1263,7 @@ static inline __aicore__ bool percounter_issue_window(
             }
         };
         if (!percounter_run_task<Trace, Trace>(
-                cfg, call, nullptr, task_entry, nullptr, nullptr, Trace, true, last && i + 1 == count, acquire, publish
+                cfg, call, nullptr, task_entry, nullptr, nullptr, Trace, true, i + 1 == terminal_call, acquire, publish
             ))
             return false;
         if constexpr (Trace) {
