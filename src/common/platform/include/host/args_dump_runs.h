@@ -13,11 +13,8 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
-#include <fcntl.h>
-#include <filesystem>
 #include <mutex>
 #include <string>
-#include <unistd.h>
 #include <vector>
 
 #include "common/unified_log.h"
@@ -25,8 +22,7 @@
 
 /**
  * ArgsDump's cross-run support types: its verdicts, its sticky failure record,
- * the per-lane receipt ledger that decides a leftover buffer's identity, and
- * the exclusive output token a retained run publishes under.
+ * and the per-lane receipt ledger that decides a leftover buffer's identity.
  *
  * Only the collector-independent halves live here. Unlike PMU — whose epoch
  * table is a template because each architecture has its own collector — there
@@ -41,10 +37,6 @@
 namespace simpler::dfx::args_dump {
 
 using simpler::dfx::runs::kErrorMsgBytes;
-
-// Recording ordinals are local to each DFX service. Independent services
-// sharing a destination can try the same payload and manifest names.
-inline constexpr int kMaxOutputTokenCandidates = 16;
 
 /** Why a retained ArgsDump run's output says what it says. */
 enum class Verdict {
@@ -393,89 +385,5 @@ private:
     char first_error_msg_[kErrorMsgBytes]{};
     char fatal_msg_[kErrorMsgBytes]{};
 };
-
-// ---------------------------------------------------------------------------
-// Output identity
-// ---------------------------------------------------------------------------
-
-/**
- * The payload and temporary manifest share one exclusive reservation.
- * The writer opens the payload for append and publishes by manifest rename.
- */
-struct OutputToken {
-    std::string payload_name;   // what the manifest's `bin_file` names
-    std::string payload_path;   // <run_dir>/args.<token>.bin
-    std::string manifest_tmp;   // <run_dir>/args_dump.json.<token>.tmp
-    std::string manifest_path;  // <run_dir>/args_dump.json
-    bool valid{false};
-};
-
-/** Create `path` and fail if it already exists. Closes its descriptor. */
-inline bool create_exclusive(const std::string &path) {
-    const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
-    if (fd < 0) return false;
-    ::close(fd);
-    return true;
-}
-
-/**
- * Reserve an exclusive payload + temporary-manifest pair for one recording.
- *
- * Both names must be free for a candidate to be taken; a candidate that
- * created one of the two removes **the file it just created** before moving
- * on, which is the only removal this collector ever performs — a file it made
- * microseconds earlier, that was never published and that nothing names.
- */
-inline bool reserve_output_token(const std::filesystem::path &run_dir, uint64_t recording_ordinal, OutputToken *out) {
-    if (out == nullptr) return false;
-    char suffix[64];
-    for (int n = 0; n < kMaxOutputTokenCandidates; n++) {
-        if (n == 0) {
-            std::snprintf(suffix, sizeof(suffix), "e%llu", static_cast<unsigned long long>(recording_ordinal));
-        } else {
-            std::snprintf(suffix, sizeof(suffix), "e%llu.%d", static_cast<unsigned long long>(recording_ordinal), n);
-        }
-        OutputToken token;
-        token.payload_name = std::string("args.") + suffix + ".bin";
-        token.payload_path = (run_dir / token.payload_name).string();
-        token.manifest_tmp = (run_dir / (std::string("args_dump.json.") + suffix + ".tmp")).string();
-        token.manifest_path = (run_dir / "args_dump.json").string();
-
-        if (!create_exclusive(token.payload_path)) continue;
-        if (!create_exclusive(token.manifest_tmp)) {
-            // Half a reservation is never kept: this candidate's own payload
-            // file goes, and nothing that predates this call is touched.
-            std::error_code ec;
-            std::filesystem::remove(token.payload_path, ec);
-            continue;
-        }
-        token.valid = true;
-        *out = std::move(token);
-        return true;
-    }
-    return false;
-}
-
-/**
- * Whether a destination still holds a failed run's preserved evidence.
- *
- * A failed epoch keeps its payload file and its temporary manifest, and this
- * collector never deletes either, so the next run under the same destination is
- * refused rather than allowed to publish beside evidence nobody has read.
- * A *published* run's payload file is not evidence and does not refuse
- * anything — it is named by a manifest and is kept for readers holding it.
- */
-inline bool failure_evidence_present(const std::filesystem::path &run_dir) {
-    std::error_code ec;
-    std::filesystem::directory_iterator it(run_dir, ec);
-    if (ec) return false;
-    for (const auto &entry : it) {
-        const std::string name = entry.path().filename().string();
-        if (name.rfind("args_dump.json.", 0) == 0 && name.size() > 4 && name.compare(name.size() - 4, 4, ".tmp") == 0) {
-            return true;
-        }
-    }
-    return false;
-}
 
 }  // namespace simpler::dfx::args_dump

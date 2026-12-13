@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from simpler_setup.tools.dfx_output import execution_directories, single_execution_directory
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
 from tests.ut.py.hardware.test_kernel_mode_c_api import (
     _CallerContexts,
@@ -102,6 +103,16 @@ def _check_scope_stats(folder, enabled, *, producer_expected=True):
     return metadata["execution_sequence"]
 
 
+def _diagnostic_directory(folder, diagnostic, level):
+    if not level:
+        assert not execution_directories(folder)
+        return folder
+    if diagnostic == "args_dump" and level == 1:
+        assert not any(folder.rglob("args_dump.json"))
+        return folder
+    return single_execution_directory(folder)
+
+
 def _run(arch, runtime, device, borrowed, root, diagnostic):
     from simpler.task_interface import (  # noqa: PLC0415
         CallConfig,
@@ -171,6 +182,7 @@ def _run(arch, runtime, device, borrowed, root, diagnostic):
             worker.copy_from(result, buffers[2])
             expected = 47.0 if runtime == "tensormap_and_ringbuffer" else 42.0
             assert all(value == expected for value in result), (level, result[:8])
+            folder = _diagnostic_directory(folder, diagnostic, level)
             checker = {
                 "pmu": _check_pmu,
                 "swimlane": _check_swimlane,

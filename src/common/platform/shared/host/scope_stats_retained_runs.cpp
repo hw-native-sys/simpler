@@ -157,14 +157,16 @@ bool ScopeStatsCollector::run_begin(
 ) {
     if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Fatal;
     if (!retain_across_runs_) return false;
-    return open_run_slot(recording_key, output_prefix, why, capacities, false);
+    return open_run_slot(recording_key, output_prefix, why, capacities, {});
 }
 
 bool ScopeStatsCollector::begin_recorded_window(
-    uint64_t recording_key, const std::string &output_prefix, const scope_runs::CapacityMetadata &capacities
+    uint64_t recording_key, const std::string &output_prefix, const scope_runs::CapacityMetadata &capacities,
+    simpler::dfx::RecordingOutput output
 ) {
     if (recorded_window_open(recording_key)) return false;
-    return open_run_slot(recording_key, output_prefix, nullptr, &capacities, true);
+    if (!output) output = simpler::dfx::RecordingOutput(output_prefix);
+    return open_run_slot(recording_key, output_prefix, nullptr, &capacities, std::move(output));
 }
 
 bool ScopeStatsCollector::recorded_window_open(uint64_t recording_key) const {
@@ -244,8 +246,9 @@ int ScopeStatsCollector::close_recorded_window(uint64_t recording_key) {
 
 bool ScopeStatsCollector::open_run_slot(
     uint64_t recording_key, const std::string &output_prefix, simpler::dfx::runs::AdmissionRefusal *why,
-    const scope_runs::CapacityMetadata *capacities, bool recorded_window
+    const scope_runs::CapacityMetadata *capacities, simpler::dfx::RecordingOutput output
 ) {
+    const bool recorded_window = static_cast<bool>(output);
     if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Fatal;
     if ((recorded_window || terminal_banks_.opened()) && (capacities == nullptr || !capacities->complete())) {
         LOG_ERROR(
@@ -302,6 +305,7 @@ bool ScopeStatsCollector::open_run_slot(
         }
         try {
             slots_[free_slot].output_dir = output_prefix;
+            slots_[free_slot].output = std::move(output);
         } catch (...) {
             // The path copy is the only allocation here. A failed admission
             // must leave the slot free, or it is occupied and targetless for
@@ -732,11 +736,8 @@ simpler::dfx::PublishResult ScopeStatsCollector::publish_execution(const DfxExec
     int rc = PTO_RUNTIME_ERR_INTERNAL;
     try {
         if (!invalid) {
-            auto &dir = slot->recording_dir;
-            if (dir.empty())
-                dir =
-                    simpler::dfx::reserve_recording_directory(std::filesystem::path(slot->output_dir) / "scope_stats");
-            if (!dir.empty()) rc = publish_export(data, dir / ("execution_" + std::to_string(sequence)), collection);
+            const auto execution = slot->output.execution(sequence);
+            if (!execution.empty()) rc = publish_export(data, execution / "scope_stats", collection);
         }
     } catch (...) {}
     host_budget_.credit(data.release());
@@ -788,7 +789,10 @@ void ScopeStatsCollector::writer_loop() {
         int rc = PTO_RUNTIME_ERR_INTERNAL;
         bool threw = false;
         try {
-            rc = publish_export(data, std::filesystem::path(data.output_dir) / "scope_stats", data.collection);
+            const auto directory = simpler::dfx::publication_directory(
+                data.output_dir, data.recording_key, data.collection.execution_sequence
+            );
+            if (!directory.empty()) rc = publish_export(data, directory / "scope_stats", data.collection);
         } catch (...) {
             threw = true;
         }

@@ -14,11 +14,12 @@ Converts performance data JSON (.json) to Chrome Trace Event Format JSON
 for visualization in Perfetto (https://ui.perfetto.dev/).
 
 Usage:
-    python -m simpler_setup.tools.swimlane_converter  # latest chip_swimlane_records_*.json under ./outputs/
-    python -m simpler_setup.tools.swimlane_converter outputs/<case>_<ts>/chip_swimlane_records.json
-    python -m simpler_setup.tools.swimlane_converter outputs/<case>_<ts>/chip_swimlane_records.json -o out.json
-    python -m simpler_setup.tools.swimlane_converter outputs/<case>_<ts>/chip_swimlane_records.json -k kernel_config.py
-    python -m simpler_setup.tools.swimlane_converter outputs/<case>_<ts>/chip_swimlane_records.json -v
+    python -m simpler_setup.tools.swimlane_converter  # latest chip_swimlane_records.json under ./outputs/
+    records=outputs/example/recording_1/execution_1/chip_swimlane_records.json
+    python -m simpler_setup.tools.swimlane_converter "$records"
+    python -m simpler_setup.tools.swimlane_converter "$records" -o out.json
+    python -m simpler_setup.tools.swimlane_converter "$records" -k kernel_config.py
+    python -m simpler_setup.tools.swimlane_converter "$records" -v
 
 SPMD (block_num>1): Worker View fans dependency flows out to every consumer
 slice. Scheduler View uses the earliest slice per (func_id, task_id). See
@@ -55,6 +56,7 @@ from simpler_setup.tools._runtime_dispatch import (
     normalize_task_id_int,
     resolve_runtime,
 )
+from simpler_setup.tools.dfx_output import execution_directories, execution_prefix, recording_directories
 from simpler_setup.tools.hbg.calendar import scheduler_view as calendar_scheduler_view
 from simpler_setup.tools.hbg.graph_scheduler import integrate_graph_scheduler
 from simpler_setup.tools.hbg.phases import scheduler_role_label
@@ -761,7 +763,8 @@ def _prepare_capture_clock_alignment(path, host_logs=None):
 
     placement = None
     try:
-        companions = _companion_directory(path)
+        # A (pid, inv) pair can select an exact span even from a shared Host log.
+        companions = _companion_directory(path, clock_log=True)
         logs = (
             [Path(log) for log in host_logs]
             if host_logs is not None
@@ -4153,11 +4156,11 @@ def _build_parser():
         epilog="""
 Examples:
   %(prog)s                                            # Use latest .json in outputs/, output to outputs/
-  %(prog)s outputs/<case>_<ts>/chip_swimlane_records.json   # Output: outputs/merged_swimlane_20260210_143526.json
-  %(prog)s outputs/<case>_<ts>/chip_swimlane_records.json -o custom_output.json
-  %(prog)s outputs/<case>_<ts>/chip_swimlane_records.json \
+  %(prog)s outputs/<case>_<ts>/recording_1/execution_1/chip_swimlane_records.json
+  %(prog)s outputs/<case>_<ts>/recording_1/execution_1/chip_swimlane_records.json -o custom_output.json
+  %(prog)s outputs/<case>_<ts>/recording_1/execution_1/chip_swimlane_records.json \
       -k examples/host_build_graph/paged_attention/kernels/kernel_config.py
-  %(prog)s outputs/<case>_<ts>/chip_swimlane_records.json -v
+  %(prog)s outputs/<case>_<ts>/recording_1/execution_1/chip_swimlane_records.json -v
   %(prog)s build_output/<case>/dfx_outputs --dispatch d0
         """,
     )
@@ -4166,7 +4169,7 @@ Examples:
         nargs="?",
         help=(
             "Input JSON file, or a dfx_outputs directory containing rank*/dN/. "
-            "If omitted, uses the latest chip_swimlane_records_*.json in outputs/."
+            "If omitted, uses the latest chip_swimlane_records.json in outputs/."
         ),
     )
     parser.add_argument(
@@ -4183,13 +4186,13 @@ Examples:
         "--func-names",
         help=(
             "Path to name_map*.json for callable names or WSE task names. "
-            "Defaults to a unique sibling name_map*.json next to the input."
+            "Defaults to a unique name_map*.json in the output prefix."
         ),
     )
     parser.add_argument(
         "--deps-json",
         help=(
-            "Path to a dep_gen replay deps.json (defaults to sibling of the perf JSON). "
+            "Path to deps.json (defaults to the execution directory or the Host output prefix). "
             "Without one the trace has no dependency arrows — re-run with --enable-dep-gen first."
         ),
     )
@@ -4202,20 +4205,17 @@ Examples:
     )
     parser.add_argument(
         "--dispatch",
-        help="Local capture directory to merge for directory input, for example d0. A directory holding both a "
-        "chip_swimlane_records.json and a retained swimlane-*/ artifact offers two separate units; name one of "
-        "them with d0:fixed or d0:retained",
+        help="Local capture directory to merge for directory input, for example d0",
     )
     parser.add_argument(
         "--dispatch-id",
-        help="Parent dispatch identity to merge for directory input, formatted as RUN_ID:TASK_SLOT, optionally "
-        "suffixed with :fixed or :retained",
+        help="Parent dispatch identity to merge for directory input, formatted as RUN_ID:TASK_SLOT",
     )
     parser.add_argument(
         "--host-log",
         action="append",
         help="Host [STRACE] log holding the chip.run.runner_run windows the captures are placed in "
-        "(repeatable). Single-file input prefers sibling host_clock_alignment.*.log over host.*.log. "
+        "(repeatable). Single-file input prefers host_clock_alignment.*.log over host.*.log in the output prefix. "
         "Directory input follows derived Host log paths in dispatch_identity.json, then legacy logs. "
         "A single capture with no matching logs remains unaligned; valid saved alignment needs no logs.",
     )
@@ -4246,7 +4246,7 @@ Examples:
 
 
 def _resolve_input_path(args):
-    """Resolve input path, auto-selecting newest outputs/<case>/chip_swimlane_records.json if unspecified."""
+    """Select the newest Chip Swimlane recording under outputs/ when no file is given."""
     if args.input is not None:
         input_path = Path(args.input)
         if not input_path.exists():
@@ -4255,9 +4255,9 @@ def _resolve_input_path(args):
         return input_path
 
     outputs_dir = Path.cwd() / "outputs"
-    json_files = list(outputs_dir.glob("*/chip_swimlane_records.json"))
+    json_files = [path for path in outputs_dir.rglob(_RECORDS_NAME) if path.is_file()]
     if not json_files:
-        print(f"Error: No outputs/*/chip_swimlane_records.json found under {outputs_dir}", file=sys.stderr)
+        print(f"Error: No chip_swimlane_records.json found under {outputs_dir}", file=sys.stderr)
         print("Run a test with --enable-chip-swimlane first, or specify an explicit input.", file=sys.stderr)
         return None
 
@@ -4275,8 +4275,6 @@ def _resolve_output_path(args, input_path):
     if input_path.is_dir():
         return input_path / "l3_swimlane.json"
 
-    # Default: write merged_swimlane.json next to the input. The parent
-    # directory name (e.g. outputs/<case>_<ts>/) already disambiguates runs.
     return input_path.parent / "merged_swimlane.json"
 
 
@@ -4313,14 +4311,7 @@ def _print_verbose_data_info(data, verbose):
 
 
 def _find_sibling_name_map(input_path, companion_dir=None):
-    """Return the unique ``name_map*.json`` beside one capture, if one exists.
-
-    ``companion_dir`` is the directory this capture's companions were already
-    verified to live in. Without one it is resolved here, because a retained
-    artifact's own directory holds records files and nothing else — its name
-    map, deps and sidecar sit in the capture directory above it, and reaching
-    them unverified would hand this run another run's map.
-    """
+    """Return the unique name map in the verified output prefix."""
     directory = Path(companion_dir) if companion_dir is not None else _companion_directory(input_path)
     candidates = sorted(path for path in Path(directory).glob("name_map*.json") if path.is_file())
     if len(candidates) == 1:
@@ -4335,19 +4326,19 @@ def _find_sibling_name_map(input_path, companion_dir=None):
     return None
 
 
-def _resolve_name_map_path(args, input_path):
+def _resolve_name_map_path(args, input_path, companion_dir=None):
     if args.func_names:
         return Path(args.func_names)
-    return None if args.kernel_config else _find_sibling_name_map(input_path)
+    return None if args.kernel_config else _find_sibling_name_map(input_path, companion_dir)
 
 
-def _load_func_names(args, input_path):
+def _load_func_names(args, input_path, companion_dir=None):
     """Load func_id→name mapping from an explicit or sibling source.
 
     Returns:
         tuple: (func_id_to_name dict, orchestrator_name str or None)
     """
-    func_names_path = _resolve_name_map_path(args, input_path)
+    func_names_path = _resolve_name_map_path(args, input_path, companion_dir)
     if func_names_path is not None:
         if args.verbose:
             source = "Auto-discovered" if not args.func_names else "Loading"
@@ -4379,17 +4370,7 @@ def _load_func_names(args, input_path):
 _RANK_DIR_PATTERN = re.compile(r"rank([0-9]+)")
 _DISPATCH_DIR_PATTERN = re.compile(r"d[0-9]+")
 _DISPATCH_ID_PATTERN = re.compile(r"([0-9]+):([0-9]+)")
-_CAPTURE_FORM_SUFFIX = re.compile(r"(.+):(fixed|retained)")
-# A retained run's artifact: one file per run inside a directory the collector
-# reserved under that run's own output prefix. `chip_swimlane_records.json` is
-# the one-file-per-boundary name the non-retained path still writes, and the two
-# are read by different rules — see `_capture_units`.
-_RETAINED_DIR_PATTERN = re.compile(r"swimlane-[0-9]+")
-_RETAINED_FILE_PATTERN = re.compile(r"records_e[0-9]+\.json")
-_FIXED_RECORDS_NAME = "chip_swimlane_records.json"
-# The two forms a capture directory can offer, in the order a listing shows
-# them. They are separate conversion units and are never merged.
-_CAPTURE_FORMS = ("fixed", "retained")
+_RECORDS_NAME = "chip_swimlane_records.json"
 _NONCE_PATTERN = re.compile(r"[0-9a-f]{16}")
 # The widest value a `uint32_t` Rank can hold. The in-tree producer states
 # absence through the all-zero nonce rather than this, so Rank 0 is a real
@@ -4420,28 +4401,24 @@ def _capture_graph_rank(raw, records_path):
     dispatch = raw.get("metadata", {}).get("collection", {}).get("dispatch", {})
     if dispatch.get("chip_rank") is not None:
         return dispatch["chip_rank"]
-    rank_dir = _RANK_DIR_PATTERN.fullmatch(records_path.parent.parent.name)
+    rank_dir = _RANK_DIR_PATTERN.fullmatch(_capture_directory_of(records_path).parent.name)
     return int(rank_dir.group(1)) if rank_dir else 0
 
 
 def _artifact_dispatch_key(records_path):
-    """The submission a retained artifact names, or None when it names none.
-
-    None covers four cases a caller must not confuse with a mismatch: an
-    artifact written before the field existed, one whose producer stated no
-    identity, one whose `dispatch` object is not a usable object, and one whose
-    key carries an absent component. Invalid final JSON is reported and treated
-    as naming nothing, because a crash can leave a partial file under a final
-    name.
-    """
+    """Read a Device execution's dispatch key, checking its directory against its END."""
     try:
         raw = json.loads(Path(records_path).read_text())
+        metadata = raw.get("metadata") if isinstance(raw, dict) else None
+        if not isinstance(metadata, dict):
+            return None
+        sequence = execution_sequence(metadata)
+        if sequence is None or records_path.parent.name != f"execution_{sequence}":
+            return None
     except (OSError, ValueError) as error:
         print(f"Warning: ignoring unreadable capture {records_path}: {error}", file=sys.stderr)
         return None
-    if not isinstance(raw, dict):
-        return None
-    dispatch = raw.get("metadata", {}).get("collection", {}).get("dispatch")
+    dispatch = metadata["collection"].get("dispatch")
     if not isinstance(dispatch, dict) or dispatch.get("status") != "identified":
         return None
     return _dispatch_key(
@@ -4464,124 +4441,98 @@ def _sidecar_dispatch_key(identity):
     )
 
 
-def _retained_artifacts(capture_dir):
-    """Every retained artifact under one capture directory, by final name only.
-
-    A temporary a crash left behind is skipped rather than read: publication is
-    a `link` onto the final name, so only that name is a complete artifact.
-    """
-    found = []
-    for directory in sorted(Path(capture_dir).glob("swimlane-*")):
-        if not directory.is_dir() or not _RETAINED_DIR_PATTERN.fullmatch(directory.name):
-            continue
-        for path in sorted(directory.glob("records_e*.json")):
-            if path.is_file() and _RETAINED_FILE_PATTERN.fullmatch(path.name):
-                found.append(path)
-    return found
-
-
-def _retained_capture_for_sidecar(capture_dir, identity):
-    """The one retained artifact in `capture_dir` that this sidecar names.
-
-    Returns None when nothing matches, and reports rather than guesses when more
-    than one does. Matching is on the whole key — nonce, Rank, parent run and
-    endpoint dispatch — never on a filename, a directory index or a sequence
-    order, because every one of those repeats across incarnations.
-    """
+def _dispatch_records(capture_dir, identity):
+    """Select one execution by its complete dispatch identity across recordings."""
+    capture_dir = Path(capture_dir)
+    executions = execution_directories(capture_dir)
+    if not executions:
+        # WSE and standalone collectors publish directly into their capture directory.
+        standalone = capture_dir / _RECORDS_NAME
+        return standalone if standalone.is_file() else None
     wanted = _sidecar_dispatch_key(identity)
     if wanted is None:
         return None
-    matches = [path for path in _retained_artifacts(capture_dir) if _artifact_dispatch_key(path) == wanted]
+    candidates = (execution / _RECORDS_NAME for execution in executions)
+    matches = [path for path in candidates if path.is_file() and _artifact_dispatch_key(path) == wanted]
     if len(matches) > 1:
         print(
-            f"Warning: {capture_dir} holds {len(matches)} retained captures claiming one dispatch identity; "
-            "none is paired",
+            f"Warning: {capture_dir} holds {len(matches)} executions claiming one dispatch identity; none is paired",
             file=sys.stderr,
         )
         return None
     return matches[0] if matches else None
 
 
-def _capture_units(capture_dir, identity):
-    """Every conversion unit one capture directory offers, keyed by form.
-
-    The two forms are separate units and are never merged. `fixed` is
-    `chip_swimlane_records.json`, the one-per-boundary file the non-retained
-    path and every historical capture write, paired by directory adjacency with
-    or without a sidecar. `retained` is the one artifact below `swimlane-<k>/`
-    that this directory's sidecar names, by the whole key. A directory holding
-    both offers both.
-    """
-    units = {}
-    fixed = Path(capture_dir) / _FIXED_RECORDS_NAME
-    if fixed.is_file():
-        units["fixed"] = fixed
-    retained = _retained_capture_for_sidecar(capture_dir, identity)
-    if retained is not None:
-        units["retained"] = retained
-    return units
+def _is_rank_dispatch(prefix):
+    return _RANK_DIR_PATTERN.fullmatch(prefix.parent.name) and _DISPATCH_DIR_PATTERN.fullmatch(prefix.name)
 
 
-def _capture_records_paths(capture_dir):
-    """Every records file one capture directory offers, in form order.
+def _capture_records_path(capture_dir):
+    """Resolve one local execution or a Rank's verified dispatch."""
+    capture_dir = Path(capture_dir)
+    if not _is_rank_dispatch(capture_dir):
+        local = capture_dir / _RECORDS_NAME
+        if local.is_file():
+            return local
+        if execution_prefix(capture_dir) is not None or len(recording_directories(capture_dir)) != 1:
+            return None
+        executions = execution_directories(capture_dir)
+        if len(executions) != 1:
+            return None
+        records = executions[0] / _RECORDS_NAME
+        return records if records.is_file() else None
 
-    A sidecar this reader cannot parse withholds the retained form and is
-    reported; the fixed name does not depend on it and still answers.
-    """
     try:
         identity = _load_dispatch_identity(capture_dir)
     except ValueError as error:
         print(f"Warning: {error}", file=sys.stderr)
-        identity = None
-    units = _capture_units(capture_dir, identity)
-    return [units[form] for form in _CAPTURE_FORMS if form in units]
-
-
-def _capture_form_of(records_path):
-    """Which of the two rules a records file is read under."""
-    return "retained" if _RETAINED_DIR_PATTERN.fullmatch(Path(records_path).parent.name) else "fixed"
+        return None
+    return _dispatch_records(capture_dir, identity)
 
 
 def _capture_directory_of(records_path):
-    """The `dN` directory a records file belongs to, under either rule."""
+    """Return the output prefix for a Device execution or standalone capture."""
+    directory = Path(records_path).parent
+    return execution_prefix(directory) or directory
+
+
+def _companion_directory(records_path, *, clock_log=False):
+    """Use shared Host files only when their recording can be identified."""
     path = Path(records_path)
-    return path.parent.parent if _capture_form_of(path) == "retained" else path.parent
-
-
-def _companion_directory(records_path):
-    """The directory holding one capture's sidecar, Host log, deps and name map.
-
-    For a fixed-name capture that is its own directory. For a retained artifact
-    it is the capture directory one level up — but only once that directory's
-    sidecar is confirmed to name this very artifact. An unverified step would
-    hand a run the companions of whichever run reserved the directory first,
-    which is a wrong answer rather than a missing one.
-    """
-    path = Path(records_path)
-    if _capture_form_of(path) == "fixed":
+    prefix = execution_prefix(path.parent)
+    if prefix is None:
         return path.parent
-    capture_dir = path.parent.parent
-    identity = None
-    try:
-        identity = _load_dispatch_identity(capture_dir)
-    except ValueError as error:
-        print(f"Warning: ignoring dispatch identity beside {path}: {error}", file=sys.stderr)
-    if identity is not None and _retained_capture_for_sidecar(capture_dir, identity) == path:
-        return capture_dir
-    print(
-        f"Warning: {path} is not paired with a dispatch identity; its companions are not used",
-        file=sys.stderr,
-    )
+    if _is_rank_dispatch(prefix):
+        if path == _capture_records_path(prefix):
+            return prefix
+        print(f"Warning: {path} is not paired with a dispatch identity; its companions are not used", file=sys.stderr)
+    elif clock_log or len(recording_directories(prefix)) == 1:
+        return prefix
+    else:
+        print(
+            f"Warning: multiple recordings under {prefix}. "
+            "Use --deps-json and --func-names to select Host files for this execution.",
+            file=sys.stderr,
+        )
     return path.parent
 
 
-def _optional_host_context(input_path, runtime_name):
+def capture_dependencies(records_path, companion_dir=None):
+    """Prefer Device dependencies for this execution, then the Host dependency graph."""
+    local = Path(records_path).parent / "deps.json"
+    if local.is_file():
+        return local
+    prefix = companion_dir if companion_dir is not None else _companion_directory(records_path)
+    return Path(prefix) / "deps.json"
+
+
+def _optional_host_context(companion_dir, runtime_name):
     if runtime_name != HBG_RUNTIME:
         return None
     try:
-        return capture_context(_companion_directory(input_path))
+        return capture_context(companion_dir)
     except (OSError, UnicodeError, ValueError) as error:
-        print(f"Warning: optional Host context unavailable for {input_path}: {error}", file=sys.stderr)
+        print(f"Warning: optional Host context unavailable for {companion_dir}: {error}", file=sys.stderr)
         return None
 
 
@@ -4702,19 +4653,11 @@ def _validate_parent_dispatch_group(discovered, expected_key):
             f"incomplete parent dispatch {expected_key[0]}:{expected_key[1]}: "
             f"expected group indexes 0..{group_size - 1}, found {sorted(group_indexes)}"
         )
-    # Every Rank of one submission is served by one parent Worker, so one
-    # incarnation nonce. Legacy grouping is unchanged — a fixed-name capture is
-    # paired by directory adjacency and never carried a nonce — but two
-    # retained incarnations that happen to agree on (run_id, task_slot) are
-    # different submissions and must not be merged into one trace.
-    nonces = {
-        identity.get("owner_instance_id")
-        for _, records_path, identity in discovered
-        if _capture_form_of(records_path) == "retained"
-    }
+    # The same (run_id, task_slot) can occur in different Worker incarnations.
+    nonces = {identity.get("owner_instance_id") for identity in identities}
     if len(nonces) > 1:
         raise ValueError(
-            f"parent dispatch {expected_key[0]}:{expected_key[1]} draws retained captures from "
+            f"parent dispatch {expected_key[0]}:{expected_key[1]} draws captures from "
             f"{len(nonces)} owner incarnations {sorted(str(nonce) for nonce in nonces)}; "
             "one submission has one owner"
         )
@@ -4727,50 +4670,6 @@ def _validate_parent_dispatch_group(discovered, expected_key):
             "callable_digest": next(iter(callable_digests)),
         },
     }
-
-
-def _split_capture_form(selector):
-    """Split an optional ``:fixed`` / ``:retained`` suffix off a selector.
-
-    One directory can hold both forms, and they are separate conversion units
-    that are never merged, so a selector that would otherwise name two says
-    which it means. A selector without the suffix keeps its original meaning.
-    """
-    match = _CAPTURE_FORM_SUFFIX.fullmatch(selector or "")
-    if match is None:
-        return selector, None
-    return match.group(1), match.group(2)
-
-
-def _select_capture_unit(units, capture_dir, form):
-    """The one unit a selector names, or None when the directory offers none."""
-    if form is not None:
-        return units.get(form)
-    if len(units) > 1:
-        offered = ", ".join(f"{capture_dir.name}:{name}" for name in sorted(units))
-        raise ValueError(
-            f"{capture_dir} holds both capture forms, which are separate conversion units and are never "
-            f"merged; name one of {offered}"
-        )
-    return next(iter(units.values()), None)
-
-
-def _require_common_capture_form(captures, selector):
-    """Refuse a selection that spans both capture forms.
-
-    Each Rank resolves its own unit, so a selector with no form suffix can land
-    on a fixed capture for one Rank and a retained one for another even though
-    no single directory offers two. The forms are read by different rules and
-    are never merged into one trace, so a selection that spans them is refused
-    rather than spliced, and the refusal names the suffix that resolves it.
-    """
-    forms = sorted({_capture_form_of(records_path) for _, records_path, _ in captures})
-    if len(forms) > 1:
-        named = ", ".join(f"{selector}:{form}" for form in forms)
-        raise ValueError(
-            f"{selector} selects both capture forms across Ranks, which are separate conversion units and are "
-            f"never merged; name one of {named}"
-        )
 
 
 def _rank_dispatch_dirs(rank_dir, *, strict):
@@ -4795,15 +4694,7 @@ def _rank_dispatch_dirs(rank_dir, *, strict):
 
 
 def _ambiguous_sidecar_keys(rank_dirs):
-    """Dispatch keys more than one capture directory below this root claims.
-
-    A retained artifact is found by its whole key, so a key two directories
-    claim identifies neither of them. Reported here and withheld from retained
-    pairing everywhere below this root — which only a traversal can see, since
-    a single directory cannot know what another one claims. The fixed-name
-    captures in those directories are unaffected: their pairing has always been
-    directory adjacency.
-    """
+    """Exclude identities claimed by multiple dispatch directories from automatic pairing."""
     claimants = defaultdict(list)
     for _, rank_dir in rank_dirs:
         for capture_dir in _rank_dispatch_dirs(rank_dir, strict=False):
@@ -4819,30 +4710,17 @@ def _ambiguous_sidecar_keys(rank_dirs):
             named = ", ".join(str(path) for path in sorted(directories))
             print(
                 f"Warning: dispatch identity {':'.join(str(part) for part in key)} is claimed by {named}; "
-                "no retained capture below them is paired",
+                "no Device execution below them is paired",
                 file=sys.stderr,
             )
             ambiguous.add(key)
     return ambiguous
 
 
-def _pairable_identity(identity, ambiguous):
-    """The sidecar a retained artifact may be matched against, or None.
-
-    A key two directories claim pairs nothing, so the identity is withheld from
-    retained matching while every other use of it — grouping, `host_pid`,
-    the parent key — stays exactly as it was.
-    """
-    return None if _sidecar_dispatch_key(identity) in ambiguous else identity
-
-
 def _discover_l3_parent_dispatch_inputs(rank_dirs, dispatch_identity):
-    selector, form = _split_capture_form(dispatch_identity)
-    match = _DISPATCH_ID_PATTERN.fullmatch(selector or "")
+    match = _DISPATCH_ID_PATTERN.fullmatch(dispatch_identity or "")
     if match is None:
-        raise ValueError(
-            "--dispatch-id must use RUN_ID:TASK_SLOT (for example, 17:5), optionally suffixed with :fixed or :retained"
-        )
+        raise ValueError("--dispatch-id must use RUN_ID:TASK_SLOT (for example, 17:5)")
     expected_key = (int(match.group(1)), int(match.group(2)))
     ambiguous = _ambiguous_sidecar_keys(rank_dirs)
     discovered = []
@@ -4851,47 +4729,31 @@ def _discover_l3_parent_dispatch_inputs(rank_dirs, dispatch_identity):
             identity = _load_dispatch_identity(capture_dir)
             if identity is None or (identity["run_id"], identity["task_slot"]) != expected_key:
                 continue
-            units = _capture_units(capture_dir, _pairable_identity(identity, ambiguous))
-            records_path = _select_capture_unit(units, capture_dir, form)
+            if _sidecar_dispatch_key(identity) in ambiguous:
+                continue
+            records_path = _dispatch_records(capture_dir, identity)
             if records_path is None:
                 continue
             discovered.append((rank, records_path, identity))
-    _require_common_capture_form(discovered, f"{expected_key[0]}:{expected_key[1]}")
     pairing = _validate_parent_dispatch_group(discovered, expected_key)
     return [(rank, records_path) for rank, records_path, _ in sorted(discovered)], pairing
 
 
-def _discover_l3_local_capture_inputs(rank_dirs, dispatch):
-    dispatch_name, form = _split_capture_form(dispatch)
+def _discover_l3_local_capture_inputs(rank_dirs, dispatch_name):
     if not _DISPATCH_DIR_PATTERN.fullmatch(dispatch_name or ""):
-        raise ValueError(
-            "--dispatch must name dN, optionally suffixed with :fixed or :retained (for example, --dispatch d0)"
-        )
+        raise ValueError("--dispatch must name dN (for example, --dispatch d0)")
 
-    # One list of (rank, records_path, identity) triples rather than two parallel
-    # lists: the identity belongs to the capture it was read from, and a pairing
-    # that depends on two lists staying index-aligned is the failure this
-    # function exists to prevent.
     ambiguous = _ambiguous_sidecar_keys(rank_dirs)
     captures = []
     for rank, rank_dir in rank_dirs:
         capture_dir = rank_dir / dispatch_name
         identity = _load_dispatch_identity(capture_dir)
-        units = _capture_units(capture_dir, _pairable_identity(identity, ambiguous))
-        records_path = _select_capture_unit(units, capture_dir, form)
+        if _sidecar_dispatch_key(identity) in ambiguous:
+            raise ValueError(f"rank{rank} has an ambiguous dispatch identity for {dispatch_name}")
+        records_path = _dispatch_records(capture_dir, identity)
         if records_path is None:
-            raise ValueError(
-                f"rank{rank} has no capture for {dispatch_name}: neither {dispatch_name}/{_FIXED_RECORDS_NAME} nor a "
-                f"retained capture under {dispatch_name}/swimlane-*/ that its dispatch identity names"
-            )
-        # The identity belongs to the capture directory, never to the records
-        # file's own parent: a retained artifact lives one level below it and
-        # the sidecar stays up here.
+            raise ValueError(f"rank{rank} has no capture for {dispatch_name} matching its dispatch identity")
         captures.append((rank, records_path, identity))
-
-    # Before any identity question: the individual-submission path below asks
-    # none, so a mixed-form selection would otherwise reach the merge there.
-    _require_common_capture_form(captures, dispatch_name)
 
     present_count = sum(identity is not None for _, _, identity in captures)
     if present_count not in (0, len(captures)):
@@ -4924,108 +4786,61 @@ def _discover_l3_rank_inputs(root, dispatch, dispatch_identity=None):
 
 
 def discover_l3_conversion_targets(root):
-    """Discover safe automatic conversion units below one L3 output root.
-
-    Public because the SceneTest postprocessor needs the same units this
-    module's directory mode would pick, one CLI invocation per unit.
-
-    A capture directory holding both forms yields two units, never one merged
-    target, and each carries the selector that names it again plus the exact
-    files it selected.
-
-    Raises ValueError only when nothing below ``root`` can be paired safely. A
-    remainder that cannot be paired by dN downgrades to a stderr warning while
-    the parent-identity targets are still returned.
-    """
+    """Group rank captures by parent dispatch or symmetric local capture indexes."""
     rank_dirs = _l3_rank_dirs(root)
     ambiguous = _ambiguous_sidecar_keys(rank_dirs)
-    captures_by_rank = {}
+    local = {}
     parent_groups = defaultdict(list)
-    forms_by_dispatch = defaultdict(set)
     for rank, rank_dir in rank_dirs:
-        captures = []
+        local[rank] = {}
         for capture_dir in _rank_dispatch_dirs(rank_dir, strict=True):
             identity = _load_dispatch_identity(capture_dir)
-            units = _capture_units(capture_dir, _pairable_identity(identity, ambiguous))
-            for form, records_path in sorted(units.items()):
-                capture = (rank, records_path, identity)
-                captures.append((capture_dir, form, capture))
-                forms_by_dispatch[capture_dir.name].add(form)
-                if identity is not None and identity["group_size"] > 1:
-                    parent_groups[(identity["run_id"], identity["task_slot"], form)].append(capture)
-        captures_by_rank[rank] = captures
-
-    group_forms = defaultdict(set)
-    for run_id, task_slot, form in parent_groups:
-        group_forms[(run_id, task_slot)].add(form)
+            if _sidecar_dispatch_key(identity) in ambiguous:
+                continue
+            records = _dispatch_records(capture_dir, identity)
+            if records is None:
+                continue
+            if identity is not None and identity["group_size"] > 1:
+                parent_groups[(identity["run_id"], identity["task_slot"])].append((rank, records, identity))
+            else:
+                local[rank][capture_dir.name] = records
 
     targets = []
-    semantically_paired_paths = set()
-    for (run_id, task_slot, form), captures in sorted(parent_groups.items()):
+    for (run_id, task_slot), captures in sorted(parent_groups.items()):
         pairing = _validate_parent_dispatch_group(captures, (run_id, task_slot))
-        paths = [records_path for _, records_path, _ in sorted(captures)]
-        semantically_paired_paths.update(paths)
-        qualified = len(group_forms[(run_id, task_slot)]) > 1
+        paths = [path for _, path, _ in sorted(captures)]
         targets.append(
             {
                 "dispatch": None,
-                "dispatch_id": f"{run_id}:{task_slot}:{form}" if qualified else f"{run_id}:{task_slot}",
-                "output_stem": f"l3_swimlane_run{run_id}_task{task_slot}" + (f"_{form}" if qualified else ""),
+                "dispatch_id": f"{run_id}:{task_slot}",
+                "output_stem": f"l3_swimlane_run{run_id}_task{task_slot}",
                 "capture_dirs": [_capture_directory_of(path) for path in paths],
-                # The exact files this target selected, in the same order as
-                # `capture_dirs`. A consumer whose merge failed converts these
-                # one by one; re-deriving them from the directories would offer
-                # the other form too and could resurrect a unit this traversal
-                # rejected.
                 "records_paths": paths,
                 "pairing": pairing,
             }
         )
 
-    fallback_sets = []
-    for rank, captures in sorted(captures_by_rank.items()):
-        fallback_sets.append(
-            (
-                rank,
-                {
-                    # Keyed by the capture directory and the form, never by the
-                    # records file's own parent: a retained artifact's parent is
-                    # `swimlane-<k>`, which carries no dN and repeats across
-                    # dispatch directories.
-                    (capture_dir.name, form): (capture_dir, records_path)
-                    for capture_dir, form, (_, records_path, _) in captures
-                    if records_path not in semantically_paired_paths
-                },
-            )
+    indexes = next(iter(local.values()), {}).keys()
+    if any(captures.keys() != indexes for captures in local.values()):
+        # An asymmetric remainder does not invalidate complete parent groups.
+        detail = ", ".join(f"rank{rank}={sorted(captures)}" for rank, captures in local.items())
+        message = f"refusing to pair asymmetric local capture indexes under {root}: {detail}"
+        if not targets:
+            raise ValueError(message)
+        print(f"Warning: {message}", file=sys.stderr)
+        return targets
+    for name in sorted(indexes, key=lambda key: int(key.removeprefix("d"))):
+        paths = [captures[name] for captures in local.values()]
+        targets.append(
+            {
+                "dispatch": name,
+                "dispatch_id": None,
+                "output_stem": f"l3_swimlane_{name}",
+                "capture_dirs": [_capture_directory_of(path) for path in paths],
+                "records_paths": paths,
+                "pairing": {"dispatch_pairing": "local_capture_index"},
+            }
         )
-    if fallback_sets:
-        expected = set(fallback_sets[0][1])
-        if any(set(captures) != expected for _, captures in fallback_sets[1:]):
-            # Only the dN-paired remainder is unsafe here. A parent-identity
-            # target is paired by (run_id, task_slot) and is unaffected by what
-            # the leftover dN sets look like, so dropping those too would
-            # discard exactly the pairings this identity exists to make.
-            detail = ", ".join(
-                f"rank{rank}={sorted(f'{name}:{form}' for name, form in captures)}" for rank, captures in fallback_sets
-            )
-            message = f"refusing to pair asymmetric local capture indexes under {root}: {detail}"
-            if not targets:
-                raise ValueError(message)
-            print(f"Warning: {message}", file=sys.stderr)
-            return targets
-        for dispatch_name, form in sorted(expected, key=lambda unit: (int(unit[0].removeprefix("d")), unit[1])):
-            qualified = len(forms_by_dispatch[dispatch_name]) > 1
-            selected = [captures[(dispatch_name, form)] for _, captures in fallback_sets]
-            targets.append(
-                {
-                    "dispatch": f"{dispatch_name}:{form}" if qualified else dispatch_name,
-                    "dispatch_id": None,
-                    "output_stem": f"l3_swimlane_{dispatch_name}" + (f"_{form}" if qualified else ""),
-                    "capture_dirs": [capture_dir for capture_dir, _ in selected],
-                    "records_paths": [records_path for _, records_path in selected],
-                    "pairing": {"dispatch_pairing": "local_capture_index"},
-                }
-            )
     return targets
 
 
@@ -5719,20 +5534,14 @@ def _placement_bound_events(rank, placement, global_origin_ns):
 
 
 def _load_rank_local_artifacts(records_path, companion_dir):
-    """One Rank's sidecar, name map and dependency files.
-
-    ``companion_dir`` is where this capture's companions were verified to live.
-    A retained artifact's own directory holds records files only, so resolving
-    these from the file's parent would silently drop the sidecar, the
-    dependency edges and the name map.
-    """
+    """Load one execution's dependencies and its verified Host companions."""
     name_map_path = _find_sibling_name_map(records_path, companion_dir)
     if name_map_path is None:
         func_names, orchestrator_name = {}, None
     else:
         func_names, orchestrator_name = load_func_names_json(name_map_path)
 
-    deps_path = Path(companion_dir) / "deps.json"
+    deps_path = capture_dependencies(records_path, companion_dir)
     sources_by_consumer = {}
     return {
         "dispatch_identity": _load_dispatch_identity(companion_dir),
@@ -5800,11 +5609,8 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
             raise ValueError("WSE captures have per-host clocks; convert each Rank records file independently")
         if _is_recorded_window(raw_inputs[rank]):
             raise ValueError("recorded windows cannot be merged into a single-invocation Host timeline")
-        # Resolved once per Rank and reused for every companion read below. For
-        # a fixed-name capture this is the file's own directory; for a retained
-        # artifact it is the capture directory one level up, and only after
-        # that directory's sidecar is confirmed to name this very artifact.
-        companion_dirs[rank] = _companion_directory(records_path)
+        # Dispatch discovery already verified the execution's identity.
+        companion_dirs[rank] = _capture_directory_of(records_path)
         # The sidecar names both halves of the pairing: `host_pid` is the
         # ChipWorker child that served this capture, and the dispatch key is
         # which of that child's invocations it was. The Host log's root
@@ -6038,10 +5844,16 @@ def _convert_recorded_window(data, input_path, output_path):
     if data.get("scheduler_model") is not None:
         timeline["scheduler_model"] = data["scheduler_model"]
     source_name = data.get("host_preparation_source")
-    if isinstance(source_name, str) and source_name and Path(source_name).name == source_name:
-        source = input_path.with_name(source_name)
+    if source_name is not None:
+        if source_name != "../host_preparation.json" or execution_prefix(input_path.parent) is None:
+            raise ValueError("invalid host_preparation_file for this execution")
+        source = input_path.parent.parent / "host_preparation.json"
+        if source.is_symlink() or source.parent.resolve() != input_path.resolve().parent.parent:
+            raise ValueError("host_preparation_file must stay in the recording directory")
         if source.exists():
             _require_separate_output(source, output_path)
+        elif source.resolve() == output_path.resolve():
+            raise ValueError("recorded trace output must not replace its raw input")
         timeline["host_preparation_source"] = os.path.relpath(source, output_path.parent)
     companion = output_path.with_name(f"{output_path.stem}.host-preparation.{uuid.uuid4().hex}.json")
     destinations = [output_path, companion] if data["host_preparation"] else [output_path]
@@ -6131,11 +5943,12 @@ def main():
             return _convert_recorded_window(data, input_path, _resolve_output_path(args, input_path))
         _print_verbose_data_info(data, args.verbose)
 
-        func_names, orchestrator_name = _load_func_names(args, input_path)
+        companion_dir = _companion_directory(input_path)
+        func_names, orchestrator_name = _load_func_names(args, input_path, companion_dir)
 
         output_path = _resolve_output_path(args, input_path)
 
-        deps_path = Path(args.deps_json) if args.deps_json else Path(input_path).parent / "deps.json"
+        deps_path = Path(args.deps_json) if args.deps_json else capture_dependencies(input_path, companion_dir)
         sources_by_consumer = {}
         deps_edges = load_deps_json(deps_path, sources_by_consumer=sources_by_consumer)
         # Load the per-task kernel_ids map separately so the trace generator
@@ -6174,7 +5987,7 @@ def main():
             timeline_metadata=data.get("timeline_metadata"),
             core_to_thread=data.get("core_to_thread"),
             host_device_uploads=data.get("host_device_uploads"),
-            host_context=_optional_host_context(input_path, data["runtime"]),
+            host_context=_optional_host_context(companion_dir, data["runtime"]),
             aicpu_lifecycle_records=data.get("aicpu_lifecycle_records"),
             calendar_task_events=data.get("calendar_task_events"),
             graph_instances=data.get("graph_instances"),

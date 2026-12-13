@@ -209,11 +209,14 @@ protected:
 
     void close(bool complete, bool stopped, uint64_t epoch = kRecordingKey) {
         DfxRunConfig dfx;
-        dfx.output_prefix = root_.string();
+        dfx.output = simpler::dfx::RecordingOutput(root_);
+        recording_ = dfx.output.directory();
+        ASSERT_FALSE(recording_.empty());
         runner_.close_scope_stats_run_boundary(dfx, epoch, complete, stopped);
     }
 
-    fs::path artifact() const { return root_ / "scope_stats" / "scope_stats.jsonl"; }
+    fs::path recording_;
+    fs::path artifact() const { return recording_ / "scope_stats" / "scope_stats.jsonl"; }
 
     void expect_unknown(const std::string &jsonl, uint64_t received = 1) {
         EXPECT_NE(jsonl.find("\"counts_unknown\": true"), std::string::npos) << jsonl;
@@ -456,12 +459,13 @@ TEST_F(ScopeStatsOrdinaryClose, UnknownCloseWithoutHostRecordsEmitsNoArtifact) {
     EXPECT_FALSE(fs::exists(artifact()));
 }
 
-TEST_F(ScopeStatsOrdinaryClose, EmptyUnknownCloseRemovesOnlyThePreviousArtifactAtTheSamePrefix) {
+TEST_F(ScopeStatsOrdinaryClose, EmptyUnknownCloseLeavesThePreviousRecordingIntact) {
     record("previous.cpp");
     close(/*complete=*/true, /*stopped=*/false);
     ASSERT_TRUE(fs::exists(artifact()));
     ASSERT_NE(read_file(artifact()).find("previous.cpp"), std::string::npos);
-    const auto sibling = artifact().parent_path() / "unrelated.txt";
+    const auto previous = artifact();
+    const auto sibling = previous.parent_path() / "unrelated.txt";
     {
         std::ofstream out(sibling);
         out << "preserve this sibling";
@@ -477,7 +481,8 @@ TEST_F(ScopeStatsOrdinaryClose, EmptyUnknownCloseRemovesOnlyThePreviousArtifactA
     close(/*complete=*/false, /*stopped=*/false, kRecordingKey + 1);
 
     EXPECT_FALSE(collector.collector_threads_started());
-    EXPECT_FALSE(fs::exists(artifact())) << "the preceding run's artifact still appears to describe this run";
+    EXPECT_FALSE(fs::exists(artifact()));
+    EXPECT_NE(read_file(previous).find("previous.cpp"), std::string::npos);
     EXPECT_EQ(read_file(sibling), "preserve this sibling");
 }
 

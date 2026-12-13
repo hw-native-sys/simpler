@@ -127,21 +127,23 @@ functions. L2 classes run in the L2 phase with a shared Worker per device.
 
 ### Profiling under parallelism
 
-Each test case sets its own `CallConfig.output_prefix` (chosen by `scene_test.py::build_output_prefix` as `outputs/<ClassName>_<case>_<YYYYMMDD_HHMMSS>/`). The C++ runtime writes all diagnostic artifacts under that prefix with fixed filenames:
-
-- `outputs/<case>_<ts>/chip_swimlane_records.json` — swimlane (`--enable-chip-swimlane`)
-- `outputs/<case>_<ts>/args_dump/` — args dump (`--dump-args`)
-- `outputs/<case>_<ts>/pmu.csv` — PMU counters (`--enable-pmu`)
+Each test case sets its own `CallConfig.output_prefix` (chosen by `scene_test.py::build_output_prefix` as `outputs/<ClassName>_<case>_<YYYYMMDD_HHMMSS>/`). The runtime writes Device diagnostics such as
+`chip_swimlane_records.json`, `args_dump/` and `pmu.csv` under
+`recording_N/execution_M/` within that prefix. See the
+[Ascend output layout](../dfx/README.md#ascend-output-layout).
 
 The directory name combines the class-and-case label with a timestamp at
 one-second resolution. Independent runs of the same label within the same
-second can share a directory; use separate checkouts to isolate such runs.
+second can share a call prefix. Separate recordings keep their Device files
+apart. Choose distinct prefixes to isolate Host files as well.
 There is no per-file timestamp, env-var scoping, or post-run flatten step.
 `CallConfig::validate()` throws if any diagnostic flag is enabled but
 `output_prefix` is empty; `scene_test.py::run_class_cases` fills it from the
 case label.
 
-Standalone invocations of CLIs (`python -m simpler_setup.tools.swimlane_converter`, etc.) auto-detect the latest `outputs/*/chip_swimlane_records.json` (sorted by mtime); pass `--input <path>` to override.
+When multiple runs are active, pass the exact execution file to
+`python -m simpler_setup.tools.swimlane_converter` as a positional argument
+to avoid picking another run by modification time.
 
 ### Dispatcher skip conditions (normal pytest runs)
 

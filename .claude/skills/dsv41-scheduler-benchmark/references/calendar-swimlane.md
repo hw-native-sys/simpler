@@ -21,19 +21,19 @@ If the timing pass fails while reopening the device, keep the dependency export
 and run the L1 timing pass in a fresh process using the same inputs and runtime.
 Pair the files only after confirming the task IDs and execution counts match.
 
-Keep the matching `chip_swimlane_records.json`, `deps.json`, and
-`name_map*.json` together in the capture directory for the selected dispatch.
-For a distributed PyPTO entry point, look under `dfx_outputs/rank*/d*/`.
-Use the tools from the same Simpler checkout. With `CAPTURE` set to that
-directory, export a Perfetto trace and run the critical-path tool:
+For a distributed PyPTO entry point, set `CAPTURE` to the dispatch prefix
+`dfx_outputs/rankN/dN` and `EXECUTION` to the selected
+`$CAPTURE/recording_N/execution_M` directory. Keep the HBG `deps.json`,
+`name_map*.json` and `dispatch_identity.json` at the dispatch prefix.
+Use the tools from the same Simpler checkout.
 
 ```bash
 python -m simpler_setup.tools.swimlane_converter \
-  "$CAPTURE/chip_swimlane_records.json" \
+  "$EXECUTION/chip_swimlane_records.json" \
   --deps-json "$CAPTURE/deps.json" \
   --func-names "$CAPTURE/name_map.json" \
-  -o "$CAPTURE/merged_swimlane.json"
-python -m simpler_setup.tools.critical_path "$CAPTURE" --stdout
+  -o "$EXECUTION/merged_swimlane.json"
+python -m simpler_setup.tools.critical_path "$EXECUTION" --stdout
 ```
 
 Set the name-map path to the file generated for the selected capture. Open

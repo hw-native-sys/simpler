@@ -213,17 +213,10 @@ int main(int argc, char **argv) {
         check(rc, "mixed-flush-live");
         for (int sequence = 1; execute_models && sequence <= 11; ++sequence) {
             const auto prefix = std::filesystem::path(argv[6]) / (sequence <= 10 ? "a" : "b");
-            const auto id = std::to_string(sequence);
-            const auto execution = "execution_" + id;
-            require(
-                std::filesystem::is_regular_file(prefix / "args_dump/recording_0" / execution / "args_dump.json"),
-                "live-args"
-            );
-            require(std::filesystem::is_regular_file(prefix / execution / "pmu.collection.json"), "live-pmu");
-            bool has_chip = false;
-            for (const auto &file : std::filesystem::recursive_directory_iterator(prefix))
-                if (file.path().filename() == "records_e" + id + ".json") has_chip = true;
-            require(has_chip, "live-chip");
+            const auto execution = prefix / "recording_0" / ("execution_" + std::to_string(sequence));
+            require(std::filesystem::is_regular_file(execution / "args_dump/args_dump.json"), "live-args");
+            require(std::filesystem::is_regular_file(execution / "pmu.collection.json"), "live-pmu");
+            require(std::filesystem::is_regular_file(execution / "chip_swimlane_records.json"), "live-chip");
         }
     }
     check(aclmdlRIDestroy(model_a), "destroy-a");

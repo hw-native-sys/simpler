@@ -307,7 +307,7 @@ int DeviceRunner::admit_dep_gen_run(
         return create_thread(std::move(fn));
     };
     dep_gen_collector_.start(thread_factory);
-    if (!dep_gen_collector_.run_begin(recording_key, dfx.output_prefix, why)) {
+    if (!dep_gen_collector_.run_begin(recording_key, dfx.output.directory().string(), why)) {
         LOG_ERROR(
             "dep_gen: run %llu was not admitted for retained collection", static_cast<unsigned long long>(recording_key)
         );
@@ -1149,7 +1149,12 @@ void DeviceRunner::emit_device_dep_gen_graph(
         LOG_ERROR("dep_gen: no graph is written for this run: %s", simpler::dfx::dep_gen_runs::first_refusal(report));
         return;
     }
-    const std::string deps = make_deps_json_path(dfx.output_prefix);
+    const auto execution = dfx.output.execution(report.execution_sequence);
+    if (execution.empty()) {
+        LOG_ERROR("dep_gen: no execution directory for deps.json");
+        return;
+    }
+    const std::string deps = make_deps_json_path(execution.string());
     // One deps.json describes one graph. A window with no records still gets a
     // file — an empty graph is this run's answer, and suppressing it would make
     // "nothing submitted" indistinguishable from "collection failed". Several

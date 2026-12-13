@@ -38,6 +38,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -2861,7 +2862,7 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
         outfile << "    \"clock_alignment\": {\"status\": \"unavailable\", \"reason\": \"recorded window has no "
                    "replay-local Host anchors\"},\n";
     }
-    if (data.has_host_preparation_file) outfile << "    \"host_preparation_file\": \"host_preparation.json\",\n";
+    if (data.has_host_preparation_file) outfile << "    \"host_preparation_file\": \"../host_preparation.json\",\n";
     outfile << "    \"clock_freq_hz\": " << PLATFORM_PROF_SYS_CNT_FREQ << ",\n";
     outfile << "    \"num_cores\": " << data.num_aicore << ",\n";
     outfile << "    \"core_types\": [";
@@ -3391,7 +3392,7 @@ bool ChipSwimlaneCollector::set_retained_epoch_limit(size_t limit) {
     return true;
 }
 
-bool ChipSwimlaneCollector::ensure_retained_runs_ready(const std::string &output_root) {
+bool ChipSwimlaneCollector::ensure_retained_runs_ready() {
     if (retained_ready_.load(std::memory_order_acquire)) return true;
     if (shm_host_ == nullptr) {
         LOG_ERROR("ChipSwimlane: collector is not initialized, so it can retain no runs");
@@ -3406,17 +3407,6 @@ bool ChipSwimlaneCollector::ensure_retained_runs_ready(const std::string &output
         LOG_ERROR(
             "ChipSwimlane: refused to retain runs, an earlier buffer release did not report success and its paired "
             "occupancy cannot be established"
-        );
-        return false;
-    }
-    // The per-recording reservation covers a path of at most this length, and an
-    // artifact name is that run's reserved directory plus a bounded suffix.
-    // Checked again per run in `run_begin`, because each run reserves under its
-    // own prefix and this one only sees the first.
-    if (output_root.size() + 64 > simpler::dfx::runs::kPathAllowanceBytes) {
-        LOG_ERROR(
-            "ChipSwimlane: output root of %zu bytes exceeds the %zu byte path allowance", output_root.size(),
-            simpler::dfx::runs::kPathAllowanceBytes
         );
         return false;
     }
@@ -3497,10 +3487,7 @@ bool ChipSwimlaneCollector::ensure_retained_runs_ready(const std::string &output
             ever_retained_.store(true, std::memory_order_release);
         }
     }
-    LOG_INFO(
-        "ChipSwimlane: retaining runs under %s, budget %zu B (fixed %zu B)", output_root.c_str(),
-        retained_budget_bytes_, fixed
-    );
+    LOG_INFO("ChipSwimlane: retaining runs, budget %zu B (fixed %zu B)", retained_budget_bytes_, fixed);
     return true;
 }
 
@@ -3827,7 +3814,8 @@ bool ChipSwimlaneCollector::run_begin_execution(
 
 bool ChipSwimlaneCollector::begin_recorded_window(
     uint64_t recording_key, const RunExport &metadata, const CoreType *core_types, int core_type_count,
-    const simpler::dfx::HostPhaseRecordStore *host_records, simpler::dfx::runs::AdmissionRefusal *why
+    const simpler::dfx::HostPhaseRecordStore *host_records, simpler::dfx::runs::AdmissionRefusal *why,
+    simpler::dfx::RecordingOutput output
 ) {
     if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Fatal;
     if (metadata.num_aicore < 0 || metadata.num_aicore > num_aicore_ ||
@@ -3848,7 +3836,7 @@ bool ChipSwimlaneCollector::begin_recorded_window(
     if (core_type_count < 0 || core_type_count > num_aicore_) return false;
     return begin_run_window(
         recording_key, metadata.output_prefix, metadata.level, core_types, core_type_count, metadata.host_orchestrated,
-        &metadata.artifact_identity, why, &metadata, host_records
+        &metadata.artifact_identity, why, &metadata, host_records, {}, std::move(output)
     );
 }
 
@@ -3856,7 +3844,8 @@ bool ChipSwimlaneCollector::begin_run_window(
     uint64_t recording_key, const std::string &output_prefix, ChipSwimlaneLevel level, const CoreType *core_types,
     int core_type_count, bool host_orchestrated, const NativeRunArtifactIdentity *artifact_identity,
     simpler::dfx::runs::AdmissionRefusal *why, const RunExport *recorded_metadata,
-    const simpler::dfx::HostPhaseRecordStore *host_records, simpler::dfx::HostInvocation host_invocation
+    const simpler::dfx::HostPhaseRecordStore *host_records, simpler::dfx::HostInvocation host_invocation,
+    simpler::dfx::RecordingOutput output
 ) {
     if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Fatal;
     const bool device_execution_ends = simpler::dfx::ExecutionService::is_recording_key(recording_key);
@@ -3869,30 +3858,29 @@ bool ChipSwimlaneCollector::begin_run_window(
     const auto resolved_root = std::filesystem::weakly_canonical(absolute_root, path_error);
     if (path_error) return false;
     const std::string frozen_prefix = resolved_root.string();
-    if (!ensure_retained_runs_ready(frozen_prefix)) return false;
-    // Refused before a slot is claimed or a byte copied: the path an admitted
-    // run retains is reserved, not charged, so a prefix the reservation
-    // cannot hold has to be turned away here rather than discovered later by a
-    // charge that would have to keep what it could not pay for.
-    //
-    // The allowance has to cover the appended suffix too, not just the prefix:
-    // this run's artifact is `<prefix>/swimlane-<k>/records_e<sequence>.json`, so
-    // 64 bytes of headroom is what makes every later path reservable.
-    if (frozen_prefix.size() + 64 > simpler::dfx::runs::kPathAllowanceBytes) {
+    // The fixed per-run budget includes the longest temporary file path.
+    constexpr size_t digits = std::numeric_limits<uint64_t>::digits10 + 1;
+    constexpr size_t execution_suffix = sizeof("/execution_/chip_swimlane_records.json.tmp") + digits;
+    constexpr size_t recording_suffix = sizeof("/recording_") - 1 + digits;
+    const size_t suffix = device_execution_ends ? execution_suffix + (recorded_metadata ? recording_suffix : 0) :
+                                                  sizeof("/swimlane-4095/records_e.json.tmp") + digits;
+    if (frozen_prefix.size() + suffix > simpler::dfx::runs::kPathAllowanceBytes) {
         LOG_ERROR(
             "ChipSwimlane: run %lu refused, its output prefix of %zu bytes exceeds the %zu byte allowance",
             static_cast<unsigned long>(recording_key), frozen_prefix.size(), simpler::dfx::runs::kPathAllowanceBytes
         );
         return false;
     }
-    // This run's own artifact directory, reserved under its own prefix before a
-    // slot is claimed or a byte charged, and owned by this run alone: no other
-    // run publishes into it, so withdrawing this one can give it back without
-    // asking what anybody else is doing. Held locally until it is installed on
-    // the bucket, so every refusal below gives it back and nothing else owns
-    // it; from installation on it is the bucket's.
+    if (!ensure_retained_runs_ready()) return false;
+    // A shared recording directory belongs to the DFX service. Only the
+    // collector's own reservation may be removed on admission failure.
     std::string reserved_dir;
-    if (!reserve_artifact_directory(frozen_prefix, &reserved_dir)) return false;
+    if (!device_execution_ends) {
+        if (!reserve_artifact_directory(frozen_prefix, &reserved_dir)) return false;
+    } else if (recorded_metadata && !output) {
+        output = simpler::dfx::RecordingOutput(resolved_root);
+    }
+    const bool direct_destination = !device_execution_ends && !retain_across_runs_ && !recorded_metadata;
     // Given back by `rmdir` alone, never recursively and never by unlinking a
     // file: nothing has published into it yet, and anything that has is not
     // this reservation's to remove.
@@ -3924,10 +3912,10 @@ bool ChipSwimlaneCollector::begin_run_window(
             return false;
         }
         if (device_execution_ends && find_run_slot(recording_key) >= 0) return false;
-        if (!retain_across_runs_ && recorded_metadata == nullptr) {
+        if (direct_destination) {
             for (const auto &existing : retained_runs_) {
                 if (existing.state.load(std::memory_order_acquire) == static_cast<int>(RecordingState::Free)) continue;
-                if (existing.pending.legacy_destination && existing.pending.output_prefix == frozen_prefix) {
+                if (existing.pending.direct_destination && existing.pending.output_prefix == frozen_prefix) {
                     if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Capacity;
                     discard_reservation();
                     return false;
@@ -3955,6 +3943,7 @@ bool ChipSwimlaneCollector::begin_run_window(
         RecordingBucket &bucket = retained_runs_[slot];
         auto admission_guard = RAIIScopeGuard([&] {
             bucket.pending = RunExport{};
+            bucket.output = {};
             if (!bucket.artifact_dir.empty()) (void)::rmdir(bucket.artifact_dir.c_str());
             bucket.artifact_dir.clear();
             host_budget_.credit(bucket.charged_bytes.exchange(0, std::memory_order_acq_rel));
@@ -3993,7 +3982,7 @@ bool ChipSwimlaneCollector::begin_run_window(
         bucket.pending.device_execution_ends = bucket.device_execution_ends;
         bucket.pending.host_invocation = host_invocation;
         bucket.host_inputs_closed = false;
-        bucket.pending.legacy_destination = !retain_across_runs_ && recorded_metadata == nullptr;
+        bucket.pending.direct_destination = direct_destination;
         // The submission this run's records belong to, owned by the export the
         // writer publishes from. A caller with none to state leaves the
         // all-zero nonce, which is the only value a reader may not match on.
@@ -4003,6 +3992,7 @@ bool ChipSwimlaneCollector::begin_run_window(
         // The directory becomes the bucket's here, under the same lock that
         // installs the identity, so no exit after this point can leave it owned
         // by nobody.
+        bucket.output = std::move(output);
         bucket.artifact_dir = std::move(reserved_dir);
         reserved_dir.clear();
         bucket.terminal_ok = false;
@@ -4485,9 +4475,9 @@ void ChipSwimlaneCollector::refresh_retained_run_view(int collector_shard) {
 
 void ChipSwimlaneCollector::release_run_slot(size_t slot) {
     RecordingBucket &bucket = retained_runs_[slot];
-    // Legacy output lives outside this reservation. The owning close/publisher
+    // Direct output lives outside this reservation. The owning close/publisher
     // keeps the slot non-Free during this empty-directory removal.
-    if (bucket.pending.legacy_destination && !bucket.artifact_dir.empty()) (void)::rmdir(bucket.artifact_dir.c_str());
+    if (bucket.pending.direct_destination && !bucket.artifact_dir.empty()) (void)::rmdir(bucket.artifact_dir.c_str());
     {
         // Accounting authority is retired before anything else, and under the
         // same lock a charge takes: every path back to `Free` passes here, so
@@ -4512,6 +4502,7 @@ void ChipSwimlaneCollector::release_run_slot(size_t slot) {
         std::scoped_lock lk(retained_mu_);
         // Published retained artifacts remain in their reserved directory.
         bucket.artifact_dir.clear();
+        bucket.output = {};
         if (bucket.pending.device_execution_ends) execution_end_windows_.fetch_sub(1, std::memory_order_release);
         bucket.pending = RunExport{};
         // Credit follows actual deallocation, so a new admission never spends
@@ -4526,7 +4517,7 @@ void ChipSwimlaneCollector::release_run_slot(size_t slot) {
 }
 
 int ChipSwimlaneCollector::publish_run_file(RunExport &data, const std::string &path) {
-    if (data.legacy_destination) {
+    if (data.direct_destination) {
         data.artifact_path = path;
         return write_swimlane_json(data);
     }
@@ -4747,7 +4738,7 @@ bool ChipSwimlaneCollector::publish_sealed_run(size_t slot) {
         );
         return complete;
     }
-    uint64_t sequence = recording_key;
+    std::string path;
     if (data.device_execution_ends) {
         const auto execution = bucket.executions.begin();
         const auto end = bucket.executions.size() == 1 ? execution->second.end : std::nullopt;
@@ -4756,7 +4747,12 @@ bool ChipSwimlaneCollector::publish_sealed_run(size_t slot) {
             return false;
         }
         data.execution_end = end;
-        sequence = end->execution_sequence;
+        const auto directory = simpler::dfx::execution_directory(data.output_prefix, end->execution_sequence);
+        if (directory.empty()) {
+            finish_retained_run(slot, simpler::dfx::runs::Verdict::WriteFailed, "cannot create execution directory");
+            return false;
+        }
+        path = (directory / "chip_swimlane_records.json").string();
         const std::array<uint64_t, kProducerClasses> rows{
             data.total_perf_collected, data.total_sched_phase_collected, data.total_orch_phase_collected,
             data.total_aicore_collected
@@ -4768,13 +4764,11 @@ bool ChipSwimlaneCollector::publish_sealed_run(size_t slot) {
             verdict = simpler::dfx::runs::Verdict::PartialSafe;
             data.collection.verdict = verdict;
         }
+    } else if (data.direct_destination) {
+        path = data.output_prefix + "/chip_swimlane_records.json";
+    } else {
+        path = bucket.artifact_dir + "/records_e" + std::to_string(recording_key) + ".json";
     }
-    // This run's own reserved directory, taken at its admission from its own
-    // output prefix, so the artifact lands beside the dispatch companions that
-    // submission produced.
-    const std::string path = data.legacy_destination ?
-                                 data.output_prefix + "/chip_swimlane_records.json" :
-                                 bucket.artifact_dir + "/records_e" + std::to_string(sequence) + ".json";
     const int rc = publish_run_file(data, path);
     if (rc != 0) {
         finish_retained_run(slot, simpler::dfx::runs::Verdict::WriteFailed, path.c_str());
@@ -4806,7 +4800,12 @@ bool ChipSwimlaneCollector::execution_receipt_settled(uint64_t sequence, const E
 int ChipSwimlaneCollector::publish_host_preparation(RecordingBucket &bucket) {
     RunExport &data = bucket.pending;
     if (!data.host_phase_records_present) return 0;
-    const int rc = publish_run_file(data, bucket.artifact_dir + "/host_preparation.json");
+    if (data.host_submit_records.empty() && data.host_upload_records.empty() && data.host_phase_total_records == 0 &&
+        data.host_phase_submitted_tasks == 0 && data.host_phase_dropped_records == 0)
+        return 0;
+    const auto directory = bucket.output.directory();
+    if (directory.empty()) return PTO_RUNTIME_ERR_INTERNAL;
+    const int rc = publish_run_file(data, (directory / "host_preparation.json").string());
     data.host_phase_records_present = false;
     data.has_host_preparation_file = rc == 0;
     data.host_submit_records.clear();
@@ -4905,7 +4904,12 @@ simpler::dfx::PublishResult ChipSwimlaneCollector::publish_execution(const DfxEx
         data.collection.verdict = Verdict::PartialSafe;
     }
     retained_aicore_collected_.fetch_add(data.total_aicore_collected, std::memory_order_relaxed);
-    const auto path = bucket.artifact_dir + "/records_e" + std::to_string(end.execution_sequence) + ".json";
+    const auto directory = bucket.output.execution(end.execution_sequence);
+    if (directory.empty()) {
+        run_errors_.record(end.recording_key, Verdict::WriteFailed, "cannot create execution directory");
+        return PublishResult::Failed;
+    }
+    const auto path = (directory / "chip_swimlane_records.json").string();
     if (publish_run_file(data, path) != 0) {
         run_errors_.record(end.recording_key, Verdict::WriteFailed, path.c_str());
         return PublishResult::Failed;

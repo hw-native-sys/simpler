@@ -352,7 +352,9 @@ TEST_F(DepGenRunIdentityTest, ExecutionEndProvesItsReadyBufferCountBeforeGraphPu
     ASSERT_EQ(dfx_feature_end(end, DfxExecutionFeature::DepGen).published_buffers, 1u);
     EXPECT_FALSE(collector_.settle_execution_end(74, end));
     ASSERT_TRUE(collector_.settle_execution_end(73, end));
-    EXPECT_TRUE(collector_.reconcile_report().clean);
+    const auto report = collector_.reconcile_report();
+    EXPECT_TRUE(report.clean);
+    EXPECT_EQ(report.execution_sequence, end.execution_sequence);
     EXPECT_FALSE(collector_.settle_execution_end(73, end));
 
     collector_.begin_run();
@@ -362,6 +364,21 @@ TEST_F(DepGenRunIdentityTest, ExecutionEndProvesItsReadyBufferCountBeforeGraphPu
     ++dfx_feature_end(end, DfxExecutionFeature::DepGen).published_buffers;
     ASSERT_TRUE(collector_.settle_execution_end(75, end));
     EXPECT_FALSE(collector_.reconcile_report().clean);
+}
+
+TEST_F(DepGenRunIdentityTest, FailedRunRequiresCompleteGraphReceipts) {
+    for (int status : {0, -1}) {
+        collector_.begin_run();
+        run_once(/*epoch=*/77, /*submits=*/2);
+        ASSERT_EQ(collect_published(), 1);
+        auto end = simpler::ut::finish_test_dfx_execution();
+        end.status = -1;
+        dfx_feature_end(end, DfxExecutionFeature::DepGen).status = status;
+        ASSERT_TRUE(collector_.settle_execution_end(77, end));
+        const auto report = collector_.reconcile_report();
+        EXPECT_EQ(report.execution_sequence, end.execution_sequence);
+        EXPECT_EQ(report.clean, status == 0);
+    }
 }
 
 // The accessor refuses only what it cannot answer. One deps.json describes one

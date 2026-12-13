@@ -313,9 +313,13 @@ def test_recorded_cli_reports_output_failure_and_keeps_raw(tmp_path, monkeypatch
 def test_single_capture_persists_alignment_and_reuses_it_without_logs(tmp_path, monkeypatch, frequency):
     path, log = _artifacts(tmp_path, frequency=frequency)
     (tmp_path / "dispatch_identity.json").unlink()
+    execution = tmp_path / "recording_0" / "execution_7"
+    execution.mkdir(parents=True)
+    path = path.rename(execution / path.name)
     before = path.read_bytes()
     original = json.loads(before)
     _convert(monkeypatch, path)
+    assert (execution / "merged_swimlane.json").is_file()
     enriched = json.loads(path.read_text())
     alignment = enriched["metadata"].pop("clock_alignment")
     assert alignment["status"] == "bounded"

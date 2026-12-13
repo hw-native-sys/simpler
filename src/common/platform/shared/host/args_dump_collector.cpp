@@ -91,10 +91,15 @@ void ArgsDumpCollector::begin_run(
         LOG_ERROR("Args dump: begin_run reached on a collector that retains runs; run_begin owns admission");
         return;
     }
-    auto run_dir = resolve_run_directory(output_prefix);
+    auto run_dir = resolve_run_directory(output_prefix, recording_key);
     if (!destination_available(run_dir))
         throw std::runtime_error("Args dump destination is owned by an open collection window");
-    std::filesystem::remove(run_dir / "args_dump.json");
+    if ((recording_key & DFX_RECORDING_KEY_TAG) != 0) {
+        if (!std::filesystem::create_directory(run_dir))
+            throw std::runtime_error("Args dump staging directory occupied");
+    } else {
+        std::filesystem::remove(run_dir / "args_dump.json");
+    }
     run_dir_ = std::move(run_dir);
     recording_key_ = recording_key;
     ordinary_execution_end_.reset();
@@ -971,6 +976,10 @@ int ArgsDumpCollector::export_dump_files() {
     merge_collector_shards();
     if (collected_.empty() && ordinary_discarded_metadata_.load(std::memory_order_relaxed) == 0) {
         LOG_WARN("No args dump data to export");
+        if ((recording_key_ & DFX_RECORDING_KEY_TAG) != 0) {
+            std::error_code ec;
+            std::filesystem::remove(run_dir_, ec);
+        }
         reset_collector_shards();
         total_dropped_record_count_.store(0, std::memory_order_relaxed);
         dropped_records_complete_ = false;
@@ -1016,9 +1025,8 @@ int ArgsDumpCollector::export_dump_files() {
         }
     }
 
-    std::string run_dir_name = run_dir_.filename().string();
     simpler::dfx::args_dump::ManifestMeta meta;
-    meta.run_dir_name = run_dir_name;
+    meta.run_dir_name = "args_dump";
     meta.dump_args_level = static_cast<uint32_t>(dump_args_level_);
     meta.total_args = collected_.size();
     meta.before_dispatch = num_before_dispatch;
@@ -1039,7 +1047,7 @@ int ArgsDumpCollector::export_dump_files() {
         meta.bin_file = "args.bin";
     }
 
-    std::ofstream json(run_dir_ / "args_dump.json");
+    std::ofstream json(run_dir_ / "args_dump.json.tmp");
     simpler::dfx::args_dump::write_manifest_prologue(json, meta);
 
     bool first_entry = true;
@@ -1054,13 +1062,14 @@ int ArgsDumpCollector::export_dump_files() {
     json.flush();
     const bool manifest_failed = !json.good();
     json.close();
-    const bool publication_failed = manifest_failed || json.fail();
+    const bool publication_failed =
+        manifest_failed || json.fail() || !publish_dump(run_dir_, recording_key_, ordinary_execution_end_);
     if (artifact_failed || publication_failed)
         retained_errors_.record_fatal("ordinary ArgsDump artifact publication failed");
 
     auto export_end = std::chrono::steady_clock::now();
     auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(export_end - export_start).count();
-    LOG_INFO("Wrote JSON manifest (%zu args) to %s (%ldms)", collected_.size(), run_dir_.c_str(), total_ms);
+    if (!publication_failed) LOG_INFO("Published Args dump manifest (%zu args, %ldms)", collected_.size(), total_ms);
 
     uint32_t truncated = total_truncated_count_.load(std::memory_order_relaxed);
     uint32_t dropped = total_dropped_record_count_.load(std::memory_order_relaxed);

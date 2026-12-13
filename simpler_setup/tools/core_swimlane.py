@@ -68,6 +68,7 @@ from pathlib import Path
 from simpler_setup.environment import PROJECT_ROOT
 from simpler_setup.platform_info import parse_platform
 from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.tools.dfx_output import execution_prefix, read_args_dump_manifest
 
 # Dump emits dtype as an UPPERCASE string (src/common/task_interface/data_type.h
 # get_dtype_name). Map string -> (DataType raw enum value, element bytes).
@@ -246,8 +247,8 @@ def load_kernel_meta(test_path: Path, func_id: int, platform: str):
 
 def _case_from_manifest(manifest: Path, class_name: str) -> str:
     """Recover the case name from the dump dir `<ClassName>_<Case>_<YYYYMMDD>_<HHMMSS>`."""
-    args_dir = next((path for path in manifest.parents if path.name == "args_dump"), manifest.parent)
-    run_dir = args_dir.parent.name
+    prefix = execution_prefix(manifest.parent.parent)
+    run_dir = prefix.name if prefix else manifest.parent.parent.name
     m = re.match(rf"{re.escape(class_name)}_(.+)_\d{{8}}_\d{{6}}$", run_dir)
     return m.group(1) if m else "case"
 
@@ -270,7 +271,7 @@ def get_or_run_dump(
         return p
 
     outputs = PROJECT_ROOT / "outputs"
-    before = set(outputs.glob("*/args_dump")) if outputs.is_dir() else set()
+    before = set(outputs.glob("*/recording_*/execution_*/args_dump")) if outputs.is_dir() else set()
     # The hybrid mode captures the complete metadata this Core swimlane replay
     # needs and reuses the existing Arg::dump() mask for requested tensor payload.
     cmd = [sys.executable, str(test_path), "-p", platform, "--dump-args", "hybrid"]
@@ -304,8 +305,8 @@ def get_or_run_dump(
     # captured dump is trustworthy. A golden FAIL means the capture is suspect
     # — never reconstruct a trace from it.
     subprocess.run(cmd, cwd=str(PROJECT_ROOT), check=True)
-    after = set(outputs.glob("*/args_dump"))
-    new = sorted(after - before, key=lambda p: p.stat().st_mtime)
+    after = set(outputs.glob("*/recording_*/execution_*/args_dump"))
+    new = after - before
     # MUST come from THIS run. Never fall back to a pre-existing args_dump —
     # that would silently reconstruct args from an unrelated test's dump and
     # produce a wrong-but-passing trace. An empty `new` means the dump was
@@ -313,12 +314,14 @@ def get_or_run_dump(
     # "No args dump data to export" warnings above).
     if not new:
         raise RuntimeError(
-            f"dump for {test_path.name} produced no NEW outputs/*/args_dump — the "
+            f"dump for {test_path.name} produced no NEW outputs/*/recording_*/execution_*/args_dump — the "
             f"args dump was skipped (see the 'args dump skipped' / 'No args "
             f"dump data to export' warnings above). The incore signature likely does "
             f"not match the dispatched payload. Refusing to reuse a stale dump."
         )
-    cand = new[-1]
+    if len(new) != 1:
+        raise RuntimeError(f"Found {len(new)} new Args Dump directories, select one with --dump-json")
+    (cand,) = new
     manifest = cand / "args_dump.json"
     if not manifest.is_file():
         raise RuntimeError(f"manifest missing (dump produced no data): {manifest}")
@@ -343,7 +346,7 @@ def reconstruct_task_args(manifest: Path, func_id_list, task_id=None):
 
     `task_id` pins a specific instance; default = lowest.
     """
-    data = json.loads(manifest.read_text())
+    data = read_args_dump_manifest(manifest)
     sequence = data.get("execution_sequence")
     if data.get("recorded_window") and (not isinstance(sequence, int) or sequence <= 0):
         raise ValueError("recorded Args Dump requires a manifest with a positive execution_sequence")
@@ -479,7 +482,7 @@ def restore_arg_payloads(manifest: Path, kargs: list[dict], restore_slots):
     if not restore_slots:
         return
 
-    data = json.loads(manifest.read_text())
+    data = read_args_dump_manifest(manifest)
     bin_format = data.get("bin_format") or {}
     if bin_format.get("type") != "logical_contiguous" or bin_format.get("byte_order") != "little_endian":
         raise ValueError("--restore-arg requires bin_format type=logical_contiguous and byte_order=little_endian")

@@ -42,26 +42,24 @@ def _submit_frame(frame, runs):
 
 
 def _check_exports(root: Path, runtime: str):
+    from simpler_setup.tools.dfx_output import execution_directories, single_execution_directory  # noqa: PLC0415
     from simpler_setup.tools.swimlane_converter import read_perf_data  # noqa: PLC0415
 
     sequences = []
     for index, (level, event) in enumerate(_SELECTIONS):
         folder = root / str(index)
-        swimlane, pmu = folder / "chip_swimlane_records.json", folder / "pmu.csv"
         if level == 0:
-            artifacts = [
-                path
-                for pattern in ("chip_swimlane_records.json", "pmu.csv", "swimlane-*/records_e*.json")
-                for path in folder.glob(pattern)
-            ]
-            assert not artifacts, (index, artifacts)
+            assert not execution_directories(folder), index
             continue
+        execution = single_execution_directory(folder)
+        swimlane, pmu = execution / "chip_swimlane_records.json", execution / "pmu.csv"
         data = read_perf_data(swimlane)
         assert data["runtime"] == runtime and data["chip_swimlane_level"] == level, (index, data)
         assert data["tasks"], (index, data)
         end = json.loads(swimlane.read_text())["metadata"]["collection"]["execution_end"]
         sequence = end["sequence"]
         assert type(sequence) is int and sequence > 0, end
+        assert execution.name == f"execution_{sequence}", end
         assert end["status"] == end["dropped_records"] == 0, end
         assert {task["execution_sequence"] for task in data["tasks"]} == {sequence}, (index, data)
         if level >= 3:

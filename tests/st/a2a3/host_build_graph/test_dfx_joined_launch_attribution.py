@@ -36,9 +36,9 @@ together — and it asserts the two things that capability has to be:
                 frame identity, is what makes a file *that run's*.
 
 Every owner this backend has a device producer for is enabled at once, and each one's artifact is
-located in the retained writer's own namespace — not at a default-mode path:
+published in the same ``recording_N/execution_<sequence>/`` directory:
 
-  chip_swimlane  ``swimlane-<n>/records_e<sequence>.json``, one JSON object whose
+  chip_swimlane  ``chip_swimlane_records.json``, one JSON object whose
                  ``metadata.collection`` carries the device execution end, verdict and the
                  dispatch identity. This is the owner the identity assertions read.
   args_dump      ``args_dump/args_dump.json``, the manifest naming that run's payload file.
@@ -88,6 +88,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, Tensor, TensorArgType, TensorTransfer
 
 from simpler_setup import SceneTestCase, scene_test
+from simpler_setup.tools.dfx_output import execution_prefix
 from simpler_setup.tools.strace_timing import parse_spans
 
 #: The payload that keeps a run on the device long enough for its successor to be offered beside
@@ -115,11 +116,9 @@ _SWIMLANE_TASK_TIMING = 1
 #: one, because it selects the counter group the device programs.
 _PMU_PIPE_UTILIZATION = 2
 
-#: Each owner's published artifact, as a pattern below the run's own namespace. These are the
-#: *retained* writers' names: the swimlane reserves a directory per run and writes one file per
-#: device execution into it, and the default-mode `chip_swimlane_records.json` is not written on this path.
+#: Files relative to the directory for one Device execution.
 _OWNER_ARTIFACTS = {
-    "chip_swimlane": "swimlane-*/records_e*.json",
+    "chip_swimlane": "chip_swimlane_records.json",
     "dump_args": "args_dump/args_dump.json",
     "pmu": "pmu.csv",
     "dep_gen": "deps.json",
@@ -159,14 +158,7 @@ def _golden(a, b):
 
 
 def _find_artifacts(prefix: Path, owner: str) -> list:
-    """This run's published files for `owner`, wherever its child put them.
-
-    A chip child rewrites its output into a ``rank<N>/d<N>`` namespace it owns, so the path below a
-    run's prefix is the child's to choose. Searching for the writer's own pattern is what makes the
-    assertion about the run that named this prefix rather than about a layout.
-    """
-    if not prefix.exists():
-        return []
+    """Find every published owner file, including misplaced or duplicate copies."""
     return sorted(prefix.rglob(_OWNER_ARTIFACTS[owner]))
 
 
@@ -829,7 +821,9 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
         end = collection["execution_end"]
         rows = raw["aicore_tasks"]
         assert "run_epoch" not in collection, f"{path}: Chip Swimlane published a Host execution epoch"
-        assert end["sequence"] > 0 and path.name == f"records_e{end['sequence']}.json", (path, end)
+        assert end["sequence"] > 0 and path.parent.name == f"execution_{end['sequence']}", (path, end)
+        for owner in self._checked_owners():
+            assert _find_artifacts(prefix, owner) == [path.parent / _OWNER_ARTIFACTS[owner]]
         assert 0 < end["start_cycle"] < end["end_cycle"], end
         assert (end["status"], end["dropped_records"]) == (0, 0), end
         if raw["metadata"].get("scheduler_model") != "calendar":
@@ -850,11 +844,10 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
 
         sequence = end["sequence"]
 
-        # The sidecar the submitting child wrote beside it, from the same frame identity through a
-        # different writer. Agreement is what makes this file *this* run's rather than a file that
-        # happens to sit under this prefix.
+        # The submitting child writes its dispatch identity at the original call prefix.
         sidecars = sorted(prefix.rglob("dispatch_identity.json"))
         assert len(sidecars) == 1, f"{what}: run {index} has {len(sidecars)} dispatch identities below {prefix}"
+        assert execution_prefix(path.parent) == sidecars[0].parent
         sidecar = _read_sidecar(sidecars[0])
         dispatch = collection.get("dispatch", {})
         assert dispatch.get("status") == "identified", (
@@ -891,7 +884,7 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
             # The payload the manifest points at, which is what makes the records content rather
             # than a list of shapes.
             bin_file = manifest.get("bin_file")
-            assert bin_file, f"{what}: run {index}'s args dump names no payload file"
+            assert bin_file == "args.bin", manifest_path
             payload = manifest_path.parent / bin_file
             assert payload.is_file() and payload.stat().st_size > 0, (
                 f"{what}: run {index}'s args dump names {bin_file}, which holds no bytes"

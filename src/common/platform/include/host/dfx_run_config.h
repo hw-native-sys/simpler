@@ -77,6 +77,7 @@ struct DfxRunConfig {
     bool dep_gen_enabled{false};
     bool scope_stats_enabled{false};
     std::string output_prefix;
+    simpler::dfx::RecordingOutput output;
 
     bool chip_swimlane_enabled() const { return chip_swimlane_level != ChipSwimlaneLevel::DISABLED; }
     bool core_swimlane_enabled() const { return enable_core_swimlane; }
@@ -109,6 +110,7 @@ struct DfxRunConfig {
         resolved.dep_gen_enabled = config.enable_dep_gen != 0;
         resolved.scope_stats_enabled = config.enable_scope_stats != 0;
         resolved.output_prefix = config.output_prefix;
+        if (resolved.diagnostics_any()) resolved.output = simpler::dfx::RecordingOutput(resolved.output_prefix);
         return resolved;
     }
 };

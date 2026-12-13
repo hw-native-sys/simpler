@@ -111,7 +111,7 @@ that loads directly in Perfetto. For the scheduler-overhead deep-dive, capture
   sub-step dominates overall"; the per-submit record covers
   "which submit was slow".
 - **Standard outputs** — raw `chip_swimlane_records.json`, plus a
-  Perfetto-loadable `merged_swimlane_*.json` produced by
+  Perfetto-loadable `merged_swimlane.json` produced by
   `swimlane_converter`.
 
 Enable in one line:
@@ -362,74 +362,56 @@ runs are not instrumented.
 
 ### 3.2 Output
 
-The raw artifact lands under the per-task output prefix
-(`CallConfig::output_prefix`, set by
-`scene_test.py::_build_output_prefix` to
-`outputs/<ClassName>_<case>_<YYYYMMDD_HHMMSS>/` for SceneTest
-runs):
+On A2/A3 and A5, including simulation, each Program submission or Kernel
+recording owns one directory under `CallConfig::output_prefix`. Each actual
+Device execution has a subdirectory shared by its enabled Device diagnostics.
+For example, a Kernel model replayed twice could produce the following files.
 
 ```text
 <output_prefix>/
-├── chip_swimlane_records.json     # raw runtime output
-├── name_map_<case>.json     # optional func_id → name mapping
-└── merged_swimlane.json     # Perfetto trace (added by converter)
+├── name_map_<case>.json            # optional Host function names
+└── recording_0/
+    ├── host_preparation.json        # optional, once per recorded Kernel model
+    ├── execution_7/
+    │   ├── chip_swimlane_records.json
+    │   └── merged_swimlane.json     # added by the offline converter
+    └── execution_8/
+        └── chip_swimlane_records.json
 ```
 
-Filenames are fixed (no per-file timestamp) — the directory is the
-per-task uniqueness boundary.
+The service reserves `recording_N` by exclusive directory creation. This
+lets independent processes share a prefix. The directory number carries no
+dispatch identity. The suffix of `execution_M` is the actual Device END
+sequence. It can start above one or have gaps within a recording. The
+layout is the same with or without `collect_across_runs`. Retention controls
+how long the collector can keep an execution open.
 
-For L3 runs, each forked ChipWorker writes below its own `rankN/dN` directory.
-The filenames above are fixed, so N children sharing one `output_prefix` would
-overwrite each other — the separation therefore covers **every** diagnostic that
-writes below `output_prefix`, not just the swimlane:
+For L3 each forked ChipWorker writes below its own `rankN/dN` directory.
 
 ```text
 <output_prefix>/
 ├── rank0/d0/
-│   ├── chip_swimlane_records.json    # --enable-chip-swimlane
-│   ├── dispatch_identity.json        # always, whenever any diagnostic is on
-│   ├── deps.json                     # --enable-dep-gen
-│   └── scope_stats/                  # --enable-scope-stats
+│   ├── dispatch_identity.json       # Host dispatch
+│   ├── deps.json                    # Host dep_gen, if enabled
+│   └── recording_0/execution_1/
+│       ├── chip_swimlane_records.json
+│       └── deps.json                # Device dep_gen, if enabled
 ├── rank1/d0/
 │   └── ...
-└── l3_swimlane.json                  # cross-Rank trace (added by converter)
+└── l3_swimlane.json                 # cross-Rank trace added by converter
 ```
 
-Here `rankN` is the logical ChipWorker index and `dN` is that worker's local
-capture index. It is a storage-order suffix, not a globally comparable dispatch
-ID. `dispatch_identity.json` records the parent scheduler identity: `run_id`,
-`task_slot`, `group_index`, and `group_size`, plus the endpoint-local dispatch
-and pipeline diagnostics. All members submitted through one
-`submit_next_level_group` share `(run_id, task_slot)` and have distinct
-`group_index` values. Individually submitted tasks do not share that identity;
-the current postprocessor therefore retains local-capture-index pairing for
-them and requires symmetric `dN` sets.
+`rankN` identifies the logical ChipWorker and `dN` is that worker's local
+capture index. The converter matches `metadata.collection.dispatch` to
+`dispatch_identity.json` using `owner_instance_id`, `chip_rank`, `run_id`
+and `endpoint_dispatch_id`. A caller that supplies no identity produces
+`"status": "unidentified"` and null identity fields. Convert such a recording
+by naming the execution file explicitly.
 
-#### Retained runs (`collect_across_runs=True`)
-
-A retained collector keeps several runs open at once, so one fixed file name
-cannot hold them. Each admitted run reserves its own directory under the prefix
-*that run* named and publishes one file in it:
-
-```text
-<output_prefix>/rank0/d0/
-├── dispatch_identity.json          # the submission that produced the run
-└── swimlane-0/
-    └── records_e<sequence>.json    # one device execution
-```
-
-`swimlane-<k>` is a reservation index taken by exclusive `mkdir`, not an
-identity: two processes sharing a prefix take different indexes, and nothing is
-derived from a pid. The run's own identity is published inside the artifact, as
-`metadata.collection.dispatch`, and that is what pairs it with the sidecar
-beside it — `owner_instance_id`, `chip_rank`, `run_id` and
-`endpoint_dispatch_id`, all four, never a filename or a directory order. A run
-whose caller stated no identity publishes `"status": "unidentified"` with null
-fields and is converted by naming its file explicitly.
-
-The two file forms are read by different rules and are never merged. A
-directory holding both offers two conversion units; name one of them with
-`--dispatch d0:fixed` or `--dispatch d0:retained`.
+All members of one `submit_next_level_group` share `(run_id, task_slot)` and
+have distinct `group_index` values. Select the group with
+`--dispatch-id RUN_ID:TASK_SLOT`. For independently submitted tasks, use
+`--dispatch dN` with symmetric local capture indices.
 
 When an L3 Worker is attached below L4, all of its outputs first enter the
 parent-assigned node namespace:
@@ -440,7 +422,7 @@ parent-assigned node namespace:
 ├── node0/
 │   ├── host.<l3-or-chip-pid>.log
 │   └── rank0/d0/
-│       ├── chip_swimlane_records.json
+│       ├── recording_0/execution_1/chip_swimlane_records.json
 │       ├── host_clock_alignment.<chip-pid>.log  # matched timing spans only
 │       └── dispatch_identity.json
 └── node1/
@@ -841,17 +823,17 @@ reader hoists it to the top of the output dict.
 and produces a per-function task-execution summary:
 
 ```bash
-# Auto-detects the latest outputs/*/chip_swimlane_records.json
+# Auto-detects the latest chip_swimlane_records.json under outputs/
 python -m simpler_setup.tools.swimlane_converter
 
 # Pin to a specific case + add func_id → name mapping
 python -m simpler_setup.tools.swimlane_converter \
-    outputs/<case>_<ts>/chip_swimlane_records.json \
+    outputs/<case>_<ts>/recording_0/execution_1/chip_swimlane_records.json \
     --func-names outputs/<case>_<ts>/name_map_<case>.json
 
 # Custom output path
 python -m simpler_setup.tools.swimlane_converter \
-    outputs/<case>_<ts>/chip_swimlane_records.json -o my_trace.json
+    outputs/<case>_<ts>/recording_0/execution_1/chip_swimlane_records.json -o my_trace.json
 
 # Same-host L3: merge rankN/d0 captures onto one CLOCK_MONOTONIC timeline
 python -m simpler_setup.tools.swimlane_converter \
@@ -923,8 +905,8 @@ process IDs by data population rather than this Host/device contract.
 
 To include the current native invocation's Host orchestration above the device
 tracks, collect Host buffer records alongside its Host clock-alignment log and
-add `--chip-host-orch` to the split command. The converter reads the sibling
-`host_phase_records.jsonl` and `host_clock_alignment.*.log` files. The device
+add `--chip-host-orch` to the split command. The converter reads
+`host_phase_records.jsonl` and `host_clock_alignment.*.log` from the call prefix. The device
 view must contain the selected execution sequence. The Host view must identify
 exactly one invocation and launch matching the saved alignment and the full
 Host identity (PID, invocation, run, dispatch, slot and generation).
@@ -947,9 +929,9 @@ in `metadata.host_orch_context`.
 
 ### Optional alignment embedded in a single capture
 
-For `host_build_graph` captures, single-file conversion prefers sibling
-`host_clock_alignment.*.log` files, falling back to sibling `host.*.log` files
-when present.
+For `host_build_graph` captures, single-file conversion looks at the call prefix
+two levels above the execution directory. It prefers `host_clock_alignment.*.log`
+and falls back to `host.*.log` when present.
 Explicit `--host-log` arguments override this lookup. The converter identifies
 HBG by the document-level `metadata.runtime`. Automatic alignment also requires Host capture
 information (`host_orchestrator_phases`, `host_device_uploads`, or Host capture
@@ -969,7 +951,7 @@ still produces a diagnostic view.
 
 ```bash
 python -m simpler_setup.tools.swimlane_converter \
-    outputs/<case>/chip_swimlane_records.json --host-log outputs/<case>/test.log
+    outputs/<case>/recording_0/execution_1/chip_swimlane_records.json --host-log outputs/<case>/test.log
 ```
 
 The first output run binds the process tree's cumulative Host logs to a stable
@@ -977,8 +959,8 @@ transient session spool under `${TMPDIR:-/tmp}/simpler-host-logs-<root-pid>-<uui
 of every capture directory. It keeps accumulating across calls and is removed at
 normal root-process exit. After successful Device execution and validation, if Host recording is armed and
 finished for a level-3/4 capture with an output prefix, native finalize emits the last `chip.run` span, flushes the executing process's logger,
-and atomically exports `host_clock_alignment.<pid>.log` beside
-`chip_swimlane_records.json` before publishing completion. Direct L2 runs and
+and atomically exports `host_clock_alignment.<pid>.log` to the call prefix
+before publishing completion. Direct L2 runs and
 forked ChipWorker runs use this same path; SceneTest is not required.
 The exporter reads from the written-file position sampled before this invocation's
 first spans. Older records still queued at that point may also appear in the tail;
@@ -992,7 +974,7 @@ new timing file. The required markers are `chip.run`, `runner_run`, and
 `device_wall`; the AICPU-launch marker is retained when present. Export is complete
 before runtime returns; the exported `chip.run` span ends before the export itself.
 
-SceneTest and PyPTO can then invoke the converter, which reads the sibling timing
+SceneTest and PyPTO can then invoke the converter, which reads the Host timing
 logs, performs containment, saves `metadata.clock_alignment` in mixed HBG source
 captures, and generates the merged trace. For automatic multi-Rank conversion,
 SceneTest also reads the live session spool and saves selected `[STRACE]` records
@@ -1143,12 +1125,11 @@ gap must still account for phase-join freedom before establishing event order.
 The bounds rely on correctly matched logs, enclosing Host windows, and the
 capture's counter frequency; they do not measure the true clock offset.
 
-For new group captures, `--dispatch-id RUN_ID:TASK_SLOT` selects the common
+For group captures, `--dispatch-id RUN_ID:TASK_SLOT` selects the common
 parent DAG node and resolves each Rank's actual `dN` path through
 `dispatch_identity.json`. SceneTest does this automatically. `--dispatch dN`
-remains the compatibility selector for old captures and for independently
-submitted per-Rank tasks; it fails if available sidecars show that the selected
-paths belong to different parent groups.
+selects independently submitted per-Rank tasks. The converter rejects a
+selection if the sidecars show that it spans different parent groups.
 
 Placement comes from span containment. The runtime therefore performs no
 Host/Device clock calibration and writes no calibration records into the
@@ -1159,7 +1140,7 @@ either:
 
 | Input | Default output |
 | ----- | -------------- |
-| a records file | `outputs/<case>_<ts>/merged_swimlane.json` |
+| a records file | `<recording>/execution_<sequence>/merged_swimlane.json` |
 | a `dfx_outputs` directory | `<dfx_outputs>/l3_swimlane.json` |
 
 Open <https://ui.perfetto.dev/> and drag the file in. Both forms produce the
@@ -1249,29 +1230,31 @@ execution starts and reports a diagnostics failure if its wait expires.
 
 The Host uses the recording key and device sequence to join payloads and ENDs.
 A Program successor can submit while the Host still holds the preceding
-recording's data for collection or publication. The fixed-output path writes
-`chip_swimlane_records.json`. Retained Program output uses
-`swimlane-*/records_e<sequence>.json`. Optional Host STRACE provenance lets the
+recording's data for collection or publication. All Program submissions publish
+`recording_N/execution_M/chip_swimlane_records.json` under the call prefix,
+where M is the sequence in the END. Optional Host STRACE provenance lets the
 converter place these traces on the Host timeline.
 
 A Kernel model keeps one recording key across replays. For caller-stream eager
 and each replay, the Host service waits until the number of received and
 retired buffers matches the count in the END. Since the END and data travel on
 separate queues, either can arrive first. The service writes
-`swimlane-*/records_e<sequence>.json` as soon as that execution settles, even
+`execution_M/chip_swimlane_records.json` as soon as that execution settles, even
 when it has no task records. It then releases the execution's rows and
 receipts while the recording remains open for later replays. Transport loss
 or dropped records result in a partial trace and a diagnostics flush error.
 
 When Host preparation records are available, the service writes
-`host_preparation.json` once alongside the first trace. If the model closes
-before its first replay, it writes the preparation alone. Data received
+`recording_N/host_preparation.json` once. Each replay references it through
+`metadata.host_preparation_file` with the value `../host_preparation.json`.
+A model closed before its first replay writes the preparation alone. A recording
+with neither Host records nor Device END creates no directory. Data received
 without a matching END causes a diagnostics flush error at close.
 
 Convert an execution file with the same command:
 
 ```bash
-python -m simpler_setup.tools.swimlane_converter path/to/records_e1.json -o observations.json
+python -m simpler_setup.tools.swimlane_converter recording_0/execution_1/chip_swimlane_records.json -o observations.json
 ```
 
 `metadata.collection.recorded_window` selects the recorded-window reader. Every
@@ -1360,8 +1343,8 @@ python test_my_case.py --platform a2a3 \
   --enable-dep-gen --enable-chip-swimlane
 ```
 
-Both artifacts land under the same `<output_prefix>/`; the
-converter auto-detects `deps.json` and emits flow arrows. This is the
+The converter looks for `deps.json` in the execution directory for Device
+dep_gen and at the call prefix for Host dep_gen. It uses the graph to draw flow arrows. This is the
 convenient path for CI smoke and one-off functional debugging. Do not use
 co-captured timing for strict scheduler-overhead measurement because dep_gen
 adds per-submit work to the measured run.
@@ -1378,8 +1361,8 @@ python test_my_case.py --platform a2a3 --enable-dep-gen
 # captured graph.
 python test_my_case.py --platform a2a3 --enable-chip-swimlane 4
 python -m simpler_setup.tools.swimlane_converter \
-    outputs/<case_ts>/chip_swimlane_records.json \
-    --deps-json outputs/<case_dep_ts>/deps.json
+    outputs/<case_ts>/recording_0/execution_1/chip_swimlane_records.json \
+    --deps-json outputs/<case_dep_ts>/recording_0/execution_1/deps.json
 ```
 
 Use this when:
@@ -1409,9 +1392,9 @@ python test_my_case.py --platform a2a3 --enable-chip-swimlane 1
 python test_my_case.py --platform a2a3 --enable-dep-gen
 
 # Join offline: copy the deps.json in, then re-run the converter.
-cp outputs/<case_dep_ts>/deps.json outputs/<case_perf_ts>/deps.json
+cp outputs/<case_dep_ts>/recording_0/execution_1/deps.json outputs/<case_perf_ts>/recording_0/execution_1/deps.json
 python -m simpler_setup.tools.swimlane_converter \
-    outputs/<case_perf_ts>/chip_swimlane_records.json \
+    outputs/<case_perf_ts>/recording_0/execution_1/chip_swimlane_records.json \
     --func-names outputs/<case_perf_ts>/name_map_<case>.json
 ```
 
@@ -1420,8 +1403,8 @@ same raw records with a `deps.json` now present upgrades the labels
 from `task(<task-id>)` to real names and adds the dependency arrows,
 without re-running the workload.
 
-When `--deps-json` is omitted **and** the converter cannot find a
-sibling `deps.json` next to `chip_swimlane_records.json`, the trace is
+When `--deps-json` is omitted **and** the converter cannot find
+`deps.json` in the execution directory or at the call prefix, the trace is
 emitted without flow events (correct, just no arrows) and the
 converter prints:
 
@@ -1725,7 +1708,7 @@ reconcile_counters()               ← two-bucket accounting per pool
                                      collected + dropped == device_total;
                                      any non-zero current_buf_ptr over a
                                      non-empty buffer is a flush bug
-export_swimlane_json()             ← writes <output_prefix>/chip_swimlane_records.json
+publish_sealed_run()               ← writes recording_N/execution_M/chip_swimlane_records.json
 finalize(unregister, free)
 ```
 
@@ -1989,15 +1972,15 @@ benchmark is not perturbed.
 ## 8. FAQ / Debug Guide
 
 **No `chip_swimlane_records.json` produced.** Check that
-`--enable-chip-swimlane` was passed. Verify `<output_prefix>` exists
-in the run log; `--rounds > 1` disables chip-swimlane collection.
+`--enable-chip-swimlane` was passed. Look under `<output_prefix>/recording_*/execution_*/`.
+`--rounds > 1` disables chip-swimlane collection.
 
 **`merged_swimlane.json` is missing.** `swimlane_converter` runs
 automatically after a SceneTest with `--enable-chip-swimlane`; if it
 did not, run it manually:
 
 ```bash
-python -m simpler_setup.tools.swimlane_converter outputs/<case>_<ts>/chip_swimlane_records.json
+python -m simpler_setup.tools.swimlane_converter outputs/<case>_<ts>/recording_0/execution_1/chip_swimlane_records.json
 ```
 
 **All tasks show as `task(<task-id>)` (undistinguished).** No `deps.json`

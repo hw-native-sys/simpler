@@ -1204,6 +1204,7 @@ protected:
 TEST_F(ChipSwimlaneExportIdentityTest, ExportsTwoRunsDistinctly) {
     ends_.head = 6;
     ends_.tail = 6;
+    const simpler::dfx::RecordingOutput output(dir_);
     for (uint64_t sequence : {7u, 8u}) {
         collector_.begin_run(dir_, ChipSwimlaneLevel::SCHEDULE_TIMING);
         device_run(DFX_RECORDING_KEY_TAG | 1, 3, sequence == 7 ? 1000 : 9000);
@@ -1214,7 +1215,9 @@ TEST_F(ChipSwimlaneExportIdentityTest, ExportsTwoRunsDistinctly) {
         data.device_execution_ends = true;
         data.execution_end = ends_.records[(sequence - 1) % DFX_EXECUTION_END_CAPACITY];
         data.recording_ordinal = simpler::dfx::ExecutionService::recording_ordinal(data.execution_end->recording_key);
-        data.artifact_path = dir_ + "/records_e" + std::to_string(sequence) + ".json";
+        const auto directory = output.execution(sequence);
+        ASSERT_FALSE(directory.empty());
+        data.artifact_path = (directory / "chip_swimlane_records.json").string();
         ASSERT_EQ(ChipSwimlaneCollector::write_swimlane_json(data), 0);
         const auto json = read_whole_file(data.artifact_path);
         EXPECT_NE(json.find("\"producer\": \"aicpu\""), std::string::npos);

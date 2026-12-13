@@ -51,10 +51,16 @@ def test_disabled_capture_never_walks_the_worktree(clock_guard, monkeypatch):
     assert after_calls == [("case", Path("."))]
 
 
+def _write_device_capture(prefix, raw):
+    directory = prefix / "recording_0/execution_3"
+    directory.mkdir(parents=True)
+    (directory / "chip_swimlane_records.json").write_text(json.dumps(raw))
+
+
 def test_enabled_capture_still_rejects_premature_alignment(clock_guard, tmp_path):
     finalize, calls, _after_calls = clock_guard
     raw = {"chip_swimlane_level": 3, "metadata": {"orchestrator_source": "host", "clock_alignment": {}}}
-    (tmp_path / "chip_swimlane_records.json").write_text(json.dumps(raw))
+    _write_device_capture(tmp_path, raw)
     (tmp_path / "host_clock_alignment.1.log").write_text("")
     with pytest.raises(AssertionError):
         finalize("case", tmp_path, chip_swimlane=3)
@@ -64,7 +70,7 @@ def test_enabled_capture_still_rejects_premature_alignment(clock_guard, tmp_path
 def test_enabled_capture_still_requires_runtime_clock_log(clock_guard, tmp_path):
     finalize, calls, _after_calls = clock_guard
     raw = {"chip_swimlane_level": 3, "metadata": {"orchestrator_source": "host"}}
-    (tmp_path / "chip_swimlane_records.json").write_text(json.dumps(raw))
+    _write_device_capture(tmp_path, raw)
     with pytest.raises(AssertionError, match="runtime must export timing logs"):
         finalize("case", tmp_path, chip_swimlane=3)
     assert not calls
@@ -74,7 +80,7 @@ def test_enabled_capture_still_requires_runtime_clock_log(clock_guard, tmp_path)
 def test_lower_capture_levels_still_forbid_alignment_logs(clock_guard, tmp_path, level):
     finalize, calls, _after_calls = clock_guard
     raw = {"chip_swimlane_level": level, "metadata": {"orchestrator_source": "host"}}
-    (tmp_path / "chip_swimlane_records.json").write_text(json.dumps(raw))
+    _write_device_capture(tmp_path, raw)
     (tmp_path / "host_clock_alignment.1.log").write_text("")
     with pytest.raises(AssertionError, match="must not export Host alignment logs"):
         finalize("case", tmp_path, chip_swimlane=level)

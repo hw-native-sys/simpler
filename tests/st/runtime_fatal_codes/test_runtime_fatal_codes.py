@@ -44,6 +44,7 @@ from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.log_config import configure_logging
 from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.tools.dfx_output import single_execution_directory
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = "tensormap_and_ringbuffer"
@@ -393,10 +394,11 @@ def test_failed_run_exports_its_diagnostics(st_platform, st_device_ids, monkeypa
     # scope_stats writes whenever its collector initialized, so it carries no
     # record-count precondition, and it is written last in the teardown: its
     # absence means the teardown did not run, or did not run to the end.
-    assert (out / "scope_stats" / "scope_stats.jsonl").is_file(), (
+    execution = single_execution_directory(out)
+    assert (execution / "scope_stats" / "scope_stats.jsonl").is_file(), (
         f"the failed run exported no scope_stats; {out} holds {produced}"
     )
     # The dep_gen emit follows the teardown and has its own completeness gate,
     # so it needs its own assertion. The device flushes its dep_gen buffers
     # during emergency shutdown, which is what lets the gate pass here.
-    assert (out / "deps.json").is_file(), f"the failed run emitted no deps.json; {out} holds {produced}"
+    assert (execution / "deps.json").is_file(), f"the failed run emitted no deps.json; {out} holds {produced}"

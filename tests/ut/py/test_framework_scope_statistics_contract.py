@@ -83,7 +83,7 @@ def _fixture_records():
 
 
 def _write(folder, runtime, sequence):
-    path = folder / "scope_stats/scope_stats.jsonl"
+    path = folder / "recording_0" / f"execution_{sequence}" / "scope_stats/scope_stats.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     records = _fixture_records() if runtime == "tensormap_and_ringbuffer" else []
     meta = dict(
@@ -134,7 +134,7 @@ def test_checker_accepts_nested_scope_identity_and_cumulative_resources(consumer
     ],
 )
 def test_real_checker_rejects_foreign_or_incomplete_scope_records(consumer, exports, defect):
-    path = exports / "2/scope_stats/scope_stats.jsonl"
+    path = exports / "2/recording_0/execution_42/scope_stats/scope_stats.jsonl"
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     if defect == "stale_sequence":
         rows[0]["execution_sequence"] = 41
@@ -162,7 +162,7 @@ def test_real_checker_rejects_foreign_or_incomplete_scope_records(consumer, expo
     "defect", ["dropped", "fatal", "unknown", "partial", "missing", "off_record", "poison_record", "duplicate_path"]
 )
 def test_real_checker_rejects_unhealthy_or_misrouted_exports(consumer, exports, defect):
-    path = exports / "2/scope_stats/scope_stats.jsonl"
+    path = exports / "2/recording_0/execution_42/scope_stats/scope_stats.jsonl"
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     if defect == "dropped":
         rows[0]["dropped"] = 1
@@ -179,7 +179,7 @@ def test_real_checker_rejects_unhealthy_or_misrouted_exports(consumer, exports, 
     elif defect == "poison_record":
         _write(exports / "poison", "tensormap_and_ringbuffer", 43)
     elif defect == "duplicate_path":
-        _write(exports / "2/retained-0", "tensormap_and_ringbuffer", 42)
+        _write(exports / "2/extra", "tensormap_and_ringbuffer", 42)
     if defect != "missing":
         path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
     with pytest.raises(AssertionError):
@@ -188,9 +188,10 @@ def test_real_checker_rejects_unhealthy_or_misrouted_exports(consumer, exports, 
 
 def test_hbg_is_metadata_only_and_rejects_fabricated_samples(consumer, exports):
     for index in (1, 2):
-        _write(exports / str(index), "host_build_graph", index)
-    assert consumer._check_exports(exports, "host_build_graph") == [1, 2]
-    _write(exports / "2", "host_build_graph", 1)
+        _write(exports / str(index), "host_build_graph", index + 40)
+    assert consumer._check_exports(exports, "host_build_graph") == [41, 42]
+    path = exports / "2/recording_0/execution_42/scope_stats/scope_stats.jsonl"
+    path.write_text(path.read_text().replace('"execution_sequence": 42', '"execution_sequence": 41'))
     with pytest.raises(AssertionError):
         consumer._check_exports(exports, "host_build_graph")
     _write(exports / "2", "tensormap_and_ringbuffer", 42)

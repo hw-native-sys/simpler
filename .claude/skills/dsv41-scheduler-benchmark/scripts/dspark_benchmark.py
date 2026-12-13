@@ -487,6 +487,17 @@ def replay(args, daily, meta):
         daily.write_json(args.output / ("trace-result.json" if trace_level else "raw-result.json"), record)
 
 
+def dispatch_captures(root):
+    """Pair each rank's Host graph with the matching Device execution."""
+    from simpler_setup.tools.swimlane_converter import _capture_records_path
+
+    for dispatch in sorted(root.rglob("rank*/d[0-9]*")):
+        if dispatch.is_dir():
+            records = _capture_records_path(dispatch)
+            if records is not None:
+                yield dispatch, records
+
+
 def capture_trace(args, daily, meta):
     import fcntl
 
@@ -505,8 +516,7 @@ def capture_trace(args, daily, meta):
         # Keep PyPTO's two-pass pairing and name maps. Render only after release.
         with patch.object(runner, "_generate_swimlane", return_value=None):
             replay(args, daily, meta)
-        records = list(raw.rglob("chip_swimlane_records.json"))
-        ranks = {record.parent.parent.name for record in records}
+        ranks = {dispatch.parent.name for dispatch, _ in dispatch_captures(raw)}
         if len(ranks) != meta["case"]["device_count"]:
             raise ValueError(f"Missing rank captures under {raw}: {sorted(ranks)}")
         capture = Path(tempfile.mkdtemp(prefix=f"l{args.trace_level}-", dir=captures))
@@ -565,19 +575,19 @@ def export_trace(args):
     candidates = []
     skipped = []
     capture_errors = (OSError, ValueError, KeyError, IndexError, TypeError)
-    for raw in sorted(source.rglob("rank*/d[0-9]*/chip_swimlane_records.json")):
+    for dispatch, raw in dispatch_captures(source):
         try:
             records = json.loads(raw.read_text(encoding="utf-8"))
             if records["chip_swimlane_level"] != level:
                 continue
-            deps = json.loads(raw.with_name("deps.json").read_text(encoding="utf-8"))
-            candidates.append((worker_span_us(records, deps), raw))
+            deps = json.loads((dispatch / "deps.json").read_text(encoding="utf-8"))
+            candidates.append((worker_span_us(records, deps), raw, dispatch))
         except capture_errors as error:
             skipped.append({"raw": str(raw), "reason": str(error)})
     out = args.output / "swimlanes"
     out.mkdir(parents=True, exist_ok=True)
     perfetto = out / f"fastest-l{level}.perfetto.json"
-    for span, raw in sorted(candidates):
+    for span, raw, dispatch in sorted(candidates):
         try:
             convert_trace(raw, perfetto, level, span)
         except subprocess.CalledProcessError as error:
@@ -593,8 +603,8 @@ def export_trace(args):
         raise ValueError(f"No complete, convertible L{level} worker captures under {source}")
     report = {
         "level": level,
-        "rank": raw.parent.parent.name,
-        "dispatch": raw.parent.name,
+        "rank": dispatch.parent.name,
+        "dispatch": dispatch.name,
         "worker_span_us": span,
         "candidate_count": len(candidates),
         "raw": str(raw),

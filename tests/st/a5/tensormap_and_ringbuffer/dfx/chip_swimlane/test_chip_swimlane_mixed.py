@@ -33,6 +33,7 @@ from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _outputs_dir, _sanitize_for_filename
+from simpler_setup.tools.dfx_output import single_execution_directory
 
 from ._swimlane_validate import validate_perf_artifact
 
@@ -167,7 +168,7 @@ class TestChipSwimlaneMixed(SceneTestCase):
         safe_label = _sanitize_for_filename(f"TestChipSwimlaneMixed_{case['name']}")
         matches = [p for p in _outputs_dir().glob(f"{safe_label}_*") if p.stat().st_mtime >= since]
         assert matches, "no args dump output directory created this run"
-        out_dir = max(matches, key=lambda p: p.stat().st_mtime)
+        out_dir = single_execution_directory(max(matches, key=lambda p: p.stat().st_mtime))
         manifest = out_dir / "args_dump" / "args_dump.json"
         assert manifest.exists(), f"args_dump.json missing under {out_dir}"
         with manifest.open() as f:

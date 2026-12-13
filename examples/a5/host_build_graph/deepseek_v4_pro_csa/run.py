@@ -175,7 +175,9 @@ def main(argv=None):
             (timing_dir,) = timing_dirs
             raw_path, deps_path = result_dir / "chip_swimlane_records.json", result_dir / "deps.json"
             shutil.copyfile(graph_dir / "deps.json", deps_path)
-            shutil.copyfile(timing_dir / "chip_swimlane_records.json", raw_path)
+            from simpler_setup.tools.dfx_output import single_execution_directory  # noqa: PLC0415
+
+            shutil.copyfile(single_execution_directory(timing_dir) / "chip_swimlane_records.json", raw_path)
             graph_contract.validate_graph(json.loads(deps_path.read_text()))
             for pattern in ("name_map_*.json", "host_clock_alignment.*.log", "dispatch_identity.json"):
                 for companion in timing_dir.glob(pattern):

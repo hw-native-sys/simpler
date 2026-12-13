@@ -22,6 +22,7 @@ from simpler.task_interface import TensorTransfer
 
 from simpler_setup import Scalar, SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _build_l2_ref_args
+from simpler_setup.tools.dfx_output import single_execution_directory
 from simpler_setup.tools.hbg.task_id import TaskId
 from tests.st.a2a3.host_build_graph.worker_async_fifo.device_gate import DeviceGate, device_gate_environment
 
@@ -146,7 +147,7 @@ class TestPmuCountingWindow(SceneTestCase):
                     gate.release()
                 finally:
                     run.wait(15.0)
-            _assert_every_task_counted(run_dir / "pmu.csv")
+            _assert_every_task_counted(single_execution_directory(run_dir) / "pmu.csv")
             torch.testing.assert_close(host_args.out, host_args.a + host_args.b + _CHAIN_LENGTH * host_args.control[0])
         finally:
             if run is None or run.done:

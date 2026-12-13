@@ -682,7 +682,7 @@ private:
         std::optional<DfxExecutionEndRecord> end;
 
         void receive(uint64_t key, uint64_t seq);
-        bool matches() const;
+        bool matches(bool require_run_success = true) const;
     };
     ExecutionReceipt ordinary_execution_;
 

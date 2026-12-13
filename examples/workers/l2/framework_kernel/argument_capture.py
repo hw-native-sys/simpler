@@ -25,6 +25,8 @@ import threading
 import weakref
 from pathlib import Path
 
+from simpler_setup.tools.dfx_output import single_execution_directory
+
 HERE = Path(__file__).resolve().parent
 SHAPE = (128, 128)
 COUNT = 128 * 128
@@ -84,10 +86,7 @@ def _dump_files(folder):
         for path in folder.rglob("*")
         if path.is_file()
         and path.suffix in (".json", ".bin")
-        and (
-            any(part.startswith("args_dump") for part in path.relative_to(folder).parts)
-            or path.name.startswith("args.e")
-        )
+        and ("args_dump" in path.relative_to(folder).parts or path.name in ("args_dump.json", "args.bin"))
     )
 
 
@@ -96,7 +95,8 @@ def _check_dump(folder, invocation, level):
     if level == 0:
         assert not artifacts, artifacts
         return None
-    dump = folder / "args_dump"
+    execution = single_execution_directory(folder)
+    dump = execution / "args_dump"
     manifest = dump / "args_dump.json"
     data = json.loads(manifest.read_text())
     assert data["run_dir"] == "args_dump"
@@ -125,6 +125,7 @@ def _check_dump(folder, invocation, level):
     assert len(records) == 6
     sequence = data["execution_sequence"]
     assert type(sequence) is int and sequence > 0 and data["execution_status"] == 0
+    assert execution.name == f"execution_{sequence}"
     assert all("run_epoch" not in record for record in records)
     tasks = {}
     for record in records:

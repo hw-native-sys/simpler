@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from simpler_setup.tools.dfx_output import execution_directories, single_execution_directory
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
 from tests.ut.py.hardware.test_kernel_mode_c_api import (
     CallConfig,
@@ -75,6 +76,13 @@ def _check_trace(path, raw):
         assert host["metadata"]["preparation_only"] is True
 
 
+def _live_artifacts(root):
+    return {
+        directory: (directory / "chip_swimlane_records.json").stat().st_mtime_ns
+        for directory in execution_directories(root)
+    }
+
+
 def _run(device, root, replays):
     chip = _callable("a2a3", _RUNTIME)
     image = ctypes.string_at(int(chip.buffer_ptr()), int(chip.buffer_size()))
@@ -99,7 +107,7 @@ def _run(device, root, replays):
     prepare_rc = lib.simpler_kernel_mode_prepare_callable(ctx, 0, image, len(image))
     assert prepare_rc == 0, f"prepare_callable failed with rc={prepare_rc}"
     model = _Model(lib, ctx, caller, config, (_EPOCH,))
-    assert not list(root.glob("swimlane-*/records_e*.json")), "capture published execution samples"
+    assert not execution_directories(root), "capture published execution samples"
     assert lib.simpler_unregister_callable(ctx, 0) != 0
     # Mutating this source config cannot replace the model's frozen selection/destination.
     config.enable_chip_swimlane = 1
@@ -109,11 +117,11 @@ def _run(device, root, replays):
     # Synchronization proves the replay has run. Its artifacts must become
     # visible without destroying the model or releasing its registration.
     _flush(lib, ctx)
-    live = {p.name: p.stat().st_mtime_ns for p in root.glob("swimlane-*/records_e*.json")}
-    assert set(live) == {f"records_e{i}.json" for i in range(1, replays + 1)}
+    live = _live_artifacts(root)
+    assert [path.name for path in live] == [f"execution_{i}" for i in range(1, replays + 1)]
     model.close()
     _flush(lib, ctx)
-    assert {p.name: p.stat().st_mtime_ns for p in root.glob("swimlane-*/records_e*.json")} == live
+    assert _live_artifacts(root) == live
     eager_root = root / "eager"
     config.output_prefix = str(eager_root).encode()
     config.enable_chip_swimlane = 4
@@ -136,7 +144,7 @@ def _run(device, root, replays):
 
 
 def _check_outputs(root, replays):
-    eager = json.loads((root / "eager/chip_swimlane_records.json").read_text())
+    eager = json.loads((single_execution_directory(root / "eager") / "chip_swimlane_records.json").read_text())
     eager_collection = eager["metadata"]["collection"]
     eager_end = eager_collection["execution_end"]
     assert not eager_collection.get("recorded_window")
@@ -146,7 +154,7 @@ def _check_outputs(root, replays):
     assert not (root / "chip_swimlane_records.json").exists()
     expected_tasks = Counter(row[1] for row in eager["aicore_tasks"])
     assert len(expected_tasks) == 5 and sum(expected_tasks.values()) == 5, expected_tasks
-    paths = sorted(root.glob("swimlane-*/records_e*.json"), key=lambda path: int(path.stem.removeprefix("records_e")))
+    paths = [directory / "chip_swimlane_records.json" for directory in execution_directories(root)]
     assert len(paths) == replays, paths
     previous_end = 0
     keys = set()
@@ -158,7 +166,7 @@ def _check_outputs(root, replays):
         assert collection["recorded_window"] is True and collection["counts_unknown"] is True
         assert collection["processing_complete"] and collection["metadata_complete"], collection
         assert all(collection[key] is None for key in ("device_total", "device_dropped", "fatal", "reconciliation"))
-        assert path.name == f"records_e{sequence}.json" and end["sequence"] == sequence, (path, end)
+        assert path.parent.name == f"execution_{sequence}" and end["sequence"] == sequence, (path, end)
         assert (end["status"], end["dropped_records"]) == (0, 0), end
         assert previous_end <= end["start_cycle"] < end["end_cycle"] <= eager_end["start_cycle"], end
         previous_end = end["end_cycle"]

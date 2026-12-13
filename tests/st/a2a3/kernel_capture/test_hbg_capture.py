@@ -29,6 +29,7 @@ from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
 from simpler_setup.runtime_builder import RuntimeBuilder
+from simpler_setup.tools.dfx_output import execution_directories, single_execution_directory
 
 if __name__ != "__main__":
     # Pytest uses prepared inputs. The standalone CLI calls build_probe directly.
@@ -378,7 +379,7 @@ def test_hbg_retained_models_publish_pmu_samples(tmp_path, request, replay):
     (tmp_path / "pmu-native.log").write_text(result.stdout + result.stderr)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "stage=pmu-flush rc=0" in result.stdout
-    ordinary = read_pmu_samples(output / "eager/pmu.csv")
+    ordinary = read_pmu_samples(single_execution_directory(output / "eager") / "pmu.csv")
     assert ordinary["records"] and all(int(row["pmu_total_cycles"]) > 0 for row in ordinary["records"])
     assert all(int(row["event_type"]) == 7 for row in ordinary["records"])
     [ordinary_sequence] = {int(row["execution_sequence"]) for row in ordinary["records"]}
@@ -386,7 +387,7 @@ def test_hbg_retained_models_publish_pmu_samples(tmp_path, request, replay):
     executions = []
     recording_keys = set()
     for leaf, event, rounds in (("a", 2, 2), ("b", 4, 4)):
-        paths = list((output / leaf).glob("execution_*/pmu.csv"))
+        paths = [execution / "pmu.csv" for execution in execution_directories(output / leaf)]
         assert len(paths) == replay * rounds
         keys = set()
         for path in paths:
@@ -443,7 +444,7 @@ def _check_retained_swimlane(tmp_path, request, replay, level):
         assert eager < result.stdout.index(replay_after_eager)
     else:
         assert replay_after_eager not in result.stdout
-    ordinary = json.loads((output / "eager/chip_swimlane_records.json").read_text())
+    ordinary = json.loads((single_execution_directory(output / "eager") / "chip_swimlane_records.json").read_text())
     ordinary_collection = ordinary["metadata"]["collection"]
     ordinary_end = ordinary_collection["execution_end"]
     assert ordinary["aicore_tasks"] and not ordinary_collection.get("recorded_window")
@@ -459,11 +460,11 @@ def _check_swimlane_executions(output, replay, level, ordinary_end):
     recording_keys = {ordinary_end["recording_key"]}
     for leaf, rounds in (("a", 2), ("b", 4)):
         directory = output / leaf
-        paths = sorted(directory.glob("swimlane-*/records_e*.json"))
+        paths = [execution / "chip_swimlane_records.json" for execution in execution_directories(directory)]
         assert len(paths) == replay * rounds, (leaf, paths)
         if paths:
-            assert len({path.parent for path in paths}) == 1
-        companions = list(directory.glob("swimlane-*/host_preparation.json"))
+            assert len({path.parent.parent for path in paths}) == 1
+        companions = list(directory.glob("recording_*/host_preparation.json"))
         assert len(companions) <= 1
         preparation = companions[0] if companions else None
         tasks_per_replay = 129 if level == 2 and leaf == "b" else 1
@@ -489,7 +490,7 @@ def _check_swimlane_executions(output, replay, level, ordinary_end):
             assert (collection["transport_retired"], collection["transport_retired_records"]) == (0, 0)
             assert 0 < end["start_cycle"] < end["end_cycle"]
             assert (end["status"], end["dropped_records"]) == (0, 0)
-            assert path.name == f"records_e{end['sequence']}.json"
+            assert path.parent.name == f"execution_{end['sequence']}"
             assert end["recording_key"] > 0
             keys.add(end["recording_key"])
             receipts = collection["host_receipts"]
@@ -507,7 +508,8 @@ def _check_swimlane_executions(output, replay, level, ordinary_end):
             if preparation is None:
                 assert "host_preparation_file" not in metadata
             else:
-                assert path.parent / metadata["host_preparation_file"] == preparation
+                assert metadata["host_preparation_file"] == "../host_preparation.json"
+                assert (path.parent / metadata["host_preparation_file"]).resolve() == preparation.resolve()
             executions.append((end["sequence"], end["start_cycle"], end["end_cycle"], leaf))
         if replay:
             [key] = keys
@@ -568,15 +570,7 @@ def check_args_dump_output(output: Path, replays: int):
         ("b", 1000, 5, replays, True),
         ("eager", -24680, 17, 1, False),
     ):
-        directory = output / leaf / "args_dump"
-        if recorded:
-            assert not (directory / "args_dump.json").exists()
-            manifests = sorted(
-                directory.glob("recording_*/execution_*/args_dump.json"),
-                key=lambda path: int(path.parent.name.rsplit("_", 1)[1]),
-            )
-        else:
-            manifests = [directory / "args_dump.json"]
+        manifests = [execution / "args_dump/args_dump.json" for execution in execution_directories(output / leaf)]
         assert len(manifests) == rounds, (leaf, manifests)
         sequences = []
         for round_index, path in enumerate(manifests):
@@ -587,8 +581,8 @@ def check_args_dump_output(output: Path, replays: int):
             sequence = manifest["execution_sequence"]
             assert sequence > 0 and manifest["execution_status"] == 0, manifest
             sequences.append(sequence)
+            assert directory.parent.name == f"execution_{sequence}", path
             if recorded:
-                assert path.parent.name == f"execution_{sequence}", path
                 assert not manifest["counts_unknown"], manifest
                 assert manifest["collection_verdict"] == "published", manifest
             assert manifest["dropped_records"] == 0, manifest
@@ -598,6 +592,7 @@ def check_args_dump_output(output: Path, replays: int):
             assert manifest["total_args"] == len(entries), manifest
             assert entries, manifest
             assert all("run_epoch" not in entry for entry in entries), entries
+            assert manifest["bin_file"] == "args.bin"
             binary = directory / manifest["bin_file"]
             scalar_by_task = {}
             scalar_occurrences = Counter()
@@ -682,7 +677,7 @@ def test_hbg_args_dump_capture_exports_task_time_values(hbg_args_dump_probe, tmp
 def check_mixed_capture_artifacts(output: Path, replay: bool) -> None:
     from simpler_setup.tools.pmu_samples import read_pmu_samples  # noqa: PLC0415
 
-    eager_prefix = output / "eager"
+    eager_prefix = single_execution_directory(output / "eager")
     eager_chip = json.loads((eager_prefix / "chip_swimlane_records.json").read_text())
     eager_end = eager_chip["metadata"]["collection"]["execution_end"]
     eager_sequence = 12 if replay else 1
@@ -698,36 +693,31 @@ def check_mixed_capture_artifacts(output: Path, replay: bool) -> None:
 
     models = (("a", list(range(1, 11))), ("b", [11, 13]))
     for leaf, sequences in models:
-        prefix = output / leaf
-        expected = set(sequences if replay else [])
-        chip = {}
-        for path in prefix.glob("swimlane-*/records_e*.json"):
-            raw = json.loads(path.read_text())
+        executions = execution_directories(output / leaf)
+        expected = sequences if replay else []
+        assert len(executions) == len(expected), (leaf, executions)
+        assert len({execution.parent for execution in executions}) == int(replay)
+        for directory, sequence in zip(executions, expected, strict=True):
+            assert directory.name == f"execution_{sequence}"
+            raw = json.loads((directory / "chip_swimlane_records.json").read_text())
             end = raw["metadata"]["collection"]["execution_end"]
-            assert end["status"] == 0
+            assert end["sequence"] == sequence and end["status"] == 0
             assert len(raw["aicore_tasks"]) == 2
             assert "host_invocation" not in raw["metadata"]["collection"]
-            chip[end["sequence"]] = end
-        assert set(chip) == expected
-        dump = {}
-        for path in prefix.glob("args_dump/recording_*/execution_*/args_dump.json"):
-            manifest = json.loads(path.read_text())
-            assert manifest["execution_status"] == 0
+
+            dump = directory / "args_dump"
+            manifest = json.loads((dump / "args_dump.json").read_text())
+            assert manifest["execution_sequence"] == sequence and manifest["execution_status"] == 0
             assert manifest["total_args"] == eager_dump["total_args"]
-            assert path.with_name(manifest["bin_file"]).is_file()
-            dump[manifest["execution_sequence"]] = manifest
-        assert set(dump) == expected
-        pmu = {}
-        for path in prefix.glob("execution_*/pmu.csv"):
-            counted = read_pmu_samples(path, recorded=True)
+            assert manifest["bin_file"] == "args.bin" and (dump / "args.bin").is_file()
+
+            counted = read_pmu_samples(directory / "pmu.csv", recorded=True)
             assert len(counted["records"]) == len(eager_pmu)
-            end = counted["collection"]["execution_end"]
-            assert counted["collection"]["recording_key"] == chip[end["sequence"]]["recording_key"]
-            pmu[end["sequence"]] = end
-        assert set(pmu) == expected
-        for sequence in expected:
-            assert pmu[sequence]["start_cycle"] == chip[sequence]["start_cycle"]
-            assert pmu[sequence]["end_cycle"] == chip[sequence]["end_cycle"]
+            pmu_end = counted["collection"]["execution_end"]
+            assert pmu_end["sequence"] == sequence
+            assert counted["collection"]["recording_key"] == end["recording_key"]
+            assert pmu_end["start_cycle"] == end["start_cycle"]
+            assert pmu_end["end_cycle"] == end["end_cycle"]
 
     # Both model graphs are generated once by Host preparation, including in
     # the zero-replay case. There is no Device DepGen artifact per replay.

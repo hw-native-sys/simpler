@@ -10,7 +10,7 @@
 """PMU profiling smoke — capture pipeline produces a usable ``pmu.csv``.
 
 Re-uses ``vector_example`` (5 submit_task calls). With ``--enable-pmu N``
-the AICore counters land in ``<output_prefix>/pmu.csv``, one data row per
+the AICore counters land in ``<output_prefix>/recording_N/execution_M/pmu.csv``, one data row per
 task. The schema is fixed (see docs/dfx/pmu-profiling.md and
 src/a2a3/platform/shared/host/pmu_collector.cpp's "Build CSV header"
 block). Smoke asserts: file exists, header starts with the documented
@@ -26,6 +26,7 @@ from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _outputs_dir, _sanitize_for_filename
+from simpler_setup.tools.dfx_output import single_execution_directory
 
 KERNELS_BASE = "../../../../../../examples/a2a3/tensormap_and_ringbuffer/vector_example/kernels"
 # Required leading columns — keep in sync with build_csv_header() in
@@ -103,7 +104,7 @@ class TestPmu(SceneTestCase):
         # current-run output and mask a capture regression.
         matches = [p for p in _outputs_dir().glob(f"{safe_label}_*") if p.stat().st_mtime >= run_marker]
         assert matches, f"no PMU output directory for '{safe_label}' created this run — PMU capture failed?"
-        run_dir = max(matches, key=lambda p: p.stat().st_mtime)
+        run_dir = single_execution_directory(max(matches, key=lambda p: p.stat().st_mtime))
         csv = run_dir / "pmu.csv"
         assert csv.exists(), f"pmu.csv missing under {run_dir} — PMU capture failed?"
         lines = csv.read_text().splitlines()

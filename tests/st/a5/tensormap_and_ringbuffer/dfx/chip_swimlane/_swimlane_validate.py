@@ -30,6 +30,7 @@ from pathlib import Path
 
 from simpler_setup.scene_test import _outputs_dir, _sanitize_for_filename
 from simpler_setup.tools._runtime_dispatch import normalize_task_id_int
+from simpler_setup.tools.dfx_output import single_execution_directory
 from simpler_setup.tools.swimlane_converter import read_perf_data
 
 _REQUIRED_TASK_FIELDS = (
@@ -78,7 +79,7 @@ def validate_perf_artifact(
     safe_label = _sanitize_for_filename(case_label)
     matches = [p for p in _outputs_dir().glob(f"{safe_label}_*") if p.stat().st_mtime >= since]
     assert matches, f"no output dir for {safe_label!r} created this run — swimlane capture failed?"
-    out_dir = max(matches, key=lambda p: p.stat().st_mtime)
+    out_dir = single_execution_directory(max(matches, key=lambda p: p.stat().st_mtime))
     perf = out_dir / "chip_swimlane_records.json"
     assert perf.exists(), f"chip_swimlane_records.json missing under {out_dir} — swimlane capture failed?"
     raw = json.loads(perf.read_text())
@@ -204,7 +205,7 @@ def verify_sched_overhead_differential(stdout: str, perf: dict, artifact_dir: Pa
         stdout: captured ``sched_overhead_analysis`` stdout.
         perf: parsed ``chip_swimlane_records.json`` dict — passed in by the caller
             so we don't re-read multi-MB profiling artifacts here.
-        artifact_dir: per-case output directory. ``deps.json`` is looked up
+        artifact_dir: Device execution directory. ``deps.json`` is looked up
             beside the perf JSON; absent → fanout / fanin half is skipped.
 
     The per-task dedup branch is exercised on mixed AIC+AIV workloads where

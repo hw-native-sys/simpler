@@ -102,16 +102,21 @@ def _run_exporter(tmp_path: Path, arch: str, runtime: str, handle: str, case: st
 
 def _export_two_runs(tmp_path: Path, arch: str, runtime: str) -> list[Path]:
     _run_exporter(tmp_path, arch, runtime, _COLLECTOR_HANDLE, "ExportsTwoRunsDistinctly")
-    paths = [tmp_path / _EXPORT_SUBDIR / f"records_e{sequence}.json" for sequence in (7, 8)]
-    assert all(path.exists() for path in paths)
+    paths = sorted(
+        (tmp_path / _EXPORT_SUBDIR).glob("recording_*/execution_*/chip_swimlane_records.json"),
+        key=lambda path: int(path.parent.name.removeprefix("execution_")),
+    )
+    assert [path.parent.name for path in paths] == ["execution_7", "execution_8"]
     return paths
 
 
 @pytest.mark.parametrize(("arch", "runtime"), _COLLECTOR_BUILDS)
 def test_singleton_strides_in_args_dump_and_tmr_replay(tmp_path, arch, runtime):
     _run_exporter(tmp_path, arch, runtime, "args_dump_retained_runs", "ExportsSingletonStridesForReplay")
-    manifest = tmp_path / "singleton-replay" / "args_dump" / "args_dump.json"
+    manifest = tmp_path / "singleton-replay" / "recording_0" / "execution_1" / "args_dump" / "args_dump.json"
     data = json.loads(manifest.read_text())
+    assert data["execution_sequence"] == 1
+    assert data["bin_file"] == "args.bin"
     _, count, args, _ = core_swimlane.reconstruct_task_args(manifest, [5])
     assert count == 2
     payload = (manifest.parent / data["bin_file"]).read_bytes()

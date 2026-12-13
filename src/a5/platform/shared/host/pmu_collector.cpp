@@ -137,9 +137,6 @@ int PmuCollector::init(
     num_threads_ = num_threads;
 
     reset_collector_shards();
-    if (csv_file_.is_open()) {
-        csv_file_.close();
-    }
     constexpr int kPmuSurplusPerCore = (PLATFORM_PMU_BUFFERS_PER_CORE > PLATFORM_PMU_SLOT_COUNT) ?
                                            (PLATFORM_PMU_BUFFERS_PER_CORE - PLATFORM_PMU_SLOT_COUNT) :
                                            0;
@@ -364,9 +361,6 @@ bool PmuCollector::begin_run(const std::string &csv_path, PmuEventType event_typ
     ordinary_execution_end_.reset();
 
     reset_collector_shards();
-    if (csv_file_.is_open()) {
-        csv_file_.close();
-    }
     execution_complete_.store(false, std::memory_order_release);
     rebuild_csv_header();
     set_run_config(event_type);
@@ -536,22 +530,6 @@ void PmuCollector::reset_collector_shards() {
     csv_shards_finalized_ = false;
 }
 
-bool PmuCollector::ensure_csv_open() {
-    if (csv_file_.is_open()) return csv_file_.good();
-    csv_file_.clear();
-    csv_file_.open(csv_path_, std::ios::out | std::ios::trunc);
-    if (!csv_file_.is_open()) {
-        LOG_ERROR("PmuCollector: failed to open CSV file: %s", csv_path_.c_str());
-        return false;
-    }
-    csv_file_ << csv_header_;
-    if (!csv_file_.good()) {
-        LOG_ERROR("PmuCollector: failed to write CSV header: %s", csv_path_.c_str());
-        return false;
-    }
-    return true;
-}
-
 bool PmuCollector::ensure_csv_shard_open(size_t shard) {
     if (shard >= csv_shard_files_.size() || shard >= csv_shard_paths_.size()) {
         LOG_ERROR("PmuCollector: invalid CSV shard index %zu", shard);
@@ -625,51 +603,17 @@ bool PmuCollector::flush_collector_shards_to_csv() {
     }
 
     uint64_t collected_candidate = 0;
-    bool has_rows = false;
-    for (size_t shard = 0; shard < collector_counters_.size(); shard++) {
-        collected_candidate += collector_counters_[shard].total_collected;
-        has_rows = has_rows || collector_counters_[shard].total_collected != 0;
-    }
-
-    if (has_rows) {
-        if (csv_file_.is_open()) {
-            csv_file_.close();
-        }
-        if (!ensure_csv_open()) {
-            if (csv_file_.is_open()) {
-                csv_file_.close();
-                std::error_code ec;
-                std::filesystem::remove(csv_path_, ec);
-            }
+    for (const auto &shard : collector_counters_)
+        collected_candidate += shard.total_collected;
+    if (collected_candidate > 0) {
+        const auto key = ordinary_recording_key_.load(std::memory_order_relaxed);
+        const auto csv = simpler::dfx::pmu::program_csv(csv_path_, key, ordinary_execution_end_);
+        std::vector<uint64_t> rows;
+        rows.reserve(collector_counters_.size());
+        for (const auto &shard : collector_counters_)
+            rows.push_back(shard.total_collected);
+        if (csv.empty() || !simpler::dfx::pmu::merge_shards_and_publish(csv, key, csv_header_, csv_shard_paths_, rows))
             return false;
-        }
-        for (size_t shard = 0; shard < csv_shard_paths_.size(); shard++) {
-            if (collector_counters_[shard].total_collected == 0) continue;
-            std::ifstream shard_file(csv_shard_paths_[shard], std::ios::binary);
-            if (!shard_file.is_open()) {
-                LOG_ERROR("PmuCollector: failed to read CSV shard file: %s", csv_shard_paths_[shard].c_str());
-                csv_file_.close();
-                std::error_code ec;
-                std::filesystem::remove(csv_path_, ec);
-                return false;
-            }
-            csv_file_ << shard_file.rdbuf();
-            if (shard_file.bad() || !csv_file_.good()) {
-                LOG_ERROR("PmuCollector: failed to merge CSV shard file: %s", csv_shard_paths_[shard].c_str());
-                csv_file_.close();
-                std::error_code ec;
-                std::filesystem::remove(csv_path_, ec);
-                return false;
-            }
-        }
-        csv_file_.flush();
-        if (!csv_file_.good()) {
-            LOG_ERROR("PmuCollector: failed to flush merged CSV file: %s", csv_path_.c_str());
-            csv_file_.close();
-            std::error_code ec;
-            std::filesystem::remove(csv_path_, ec);
-            return false;
-        }
     }
     total_collected_ = collected_candidate;
     cleanup_csv_shards();
@@ -770,7 +714,8 @@ void PmuCollector::reconcile_counters() {
         profiling_copy_from_device(shm_host_, manager_.shared_mem_dev(), shm_size_);
     }
     rmb();
-    flush_collector_shards_to_csv();
+    if (!flush_collector_shards_to_csv())
+        retained_runs_.note_publication_failure(ordinary_recording_key_.load(std::memory_order_relaxed));
 
     // After stop(), a buffer the core still holds must hold no records. Two
     // outcomes leave the pointer set and both are legitimate: a core with
@@ -903,10 +848,6 @@ void PmuCollector::finalize(PmuUnregisterCallback unregister_cb, const PmuFreeCa
     // non-retained path's merge is what this is.
     if (!retains_runs()) {
         flush_collector_shards_to_csv();
-    }
-
-    if (csv_file_.is_open()) {
-        csv_file_.close();
     }
 
     if (!validate_release_callbacks(unregister_cb, free_cb)) return;

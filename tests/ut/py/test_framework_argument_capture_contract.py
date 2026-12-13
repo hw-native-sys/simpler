@@ -70,7 +70,7 @@ def consumer():
 
 
 def _seed(folder, invocation, level, *, unknown_func=False, materialized=None):
-    dump = folder / "args_dump"
+    dump = folder / "recording_0" / f"execution_{invocation + 100}" / "args_dump"
     dump.mkdir(parents=True)
     payload, records = bytearray(), []
     # IDs run backwards relative to submission order and repeat across runs.
@@ -157,6 +157,7 @@ def test_actual_checker_rejects_lowercase_dtype_schema(consumer, tmp_path, level
         (-1, "run_dir", "foreign"),
         (0, "func_id", [1]),
         (-1, "execution_sequence", 0),
+        (-1, "execution_sequence", 102),
         (-1, "execution_status", 1),
         (0, "run_epoch", 99),
         (0, "host_discarded", True),
@@ -202,7 +203,7 @@ def test_actual_checker_rejects_incomplete_or_wrong_payloads(consumer, tmp_path,
     elif corrupt == "trailing_bytes":
         payload.extend(b"trailing")
     else:
-        (manifest.parent / "args.e200.json").write_text("{}")
+        (manifest.parent / "unexpected.json").write_text("{}")
     binary.write_bytes(payload)
     manifest.write_text(json.dumps(data))
     with pytest.raises((AssertionError, KeyError)):
@@ -228,12 +229,12 @@ def test_actual_checker_requires_readable_complete_artifacts(consumer, tmp_path,
         consumer._check_dump(tmp_path, 1, 3)
 
 
-@pytest.mark.parametrize("filename", ["args_dump/args_dump.json", "args_dump/args.e900.bin", "args.e17.json"])
-def test_off_checks_retained_dump_forms_but_allows_host_logs(consumer, tmp_path, filename):
+@pytest.mark.parametrize("filename", ["args_dump/args_dump.json", "args_dump/args.bin", "args_dump.json"])
+def test_off_checks_execution_dump_files_but_allows_host_logs(consumer, tmp_path, filename):
     (tmp_path / "host.log").write_text("permitted host log")
     assert consumer._check_dump(tmp_path, 0, 0) is None
-    path = tmp_path / filename
-    path.parent.mkdir(exist_ok=True)
+    path = tmp_path / "recording_0/execution_3" / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("unexpected dump")
     with pytest.raises(AssertionError):
         consumer._check_dump(tmp_path, 0, 0)

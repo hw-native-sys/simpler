@@ -235,19 +235,12 @@ public:
      * buffers are pushed into each thread's free_queue; the rest go into
      * the BufferPoolManager's recycled pool.
      *
-     * `output_prefix` is the per-task directory under which `args_dump/`
-     * lands. Required (non-empty); CallConfig::validate() enforces this
-     * upstream. Stored on the collector so the lazily-started writer thread
-     * (kicked off inside on_buffer_collected) can derive its run_dir
-     * without threading the prefix through the buffer-pool callback path.
-     *
      * @param num_dump_threads  Number of AICPU scheduling threads
      * @param device_id         Device ID
      * @param alloc_cb          Memory allocation callback
      * @param register_cb       Host-visibility callback (nullptr on a5)
      * @param free_cb           Memory free callback
      * @param user_data         Opaque pointer forwarded to callbacks
-     * @param output_prefix     Per-task directory; args_dump/ subdir lands here
      * @param dump_args_level Host export selection: OFF / PARTIAL (marked args) /
      *                        HYBRID (all metadata, marked payload) / FULL (all args)
      * @return 0 on success, error code on failure
@@ -266,7 +259,7 @@ public:
 
     // Bind the single-run artifact configuration and reset only its host
     // shard/counter window. Device transport cursors remain monotonic.
-    // The prefix is read when the writer starts on the first buffer. Ordinary
+    // Program admission receives the reserved recording directory. Ordinary
     // recovery and arena credits require this exact device recording key.
     // Device selection is published separately in the invocation descriptor;
     // retained runs use run_begin() and preserve their monotonic counters.
@@ -284,7 +277,7 @@ public:
     void on_buffer_collected(const DumpReadyBufferInfo &info, int collector_shard);
 
     /**
-     * Write collected dumps to <output_prefix>/args_dump/{*.bin, *.json}.
+     * Publish the ordinary Args Dump in the execution supplied by the device END.
      * Sorts args by (task_id, stage, arg_index, role).
      */
     int export_dump_files();
@@ -340,8 +333,8 @@ public:
      *
      * Returns false — before any kernel is submitted — when both epoch slots
      * are occupied, when the destination is owned by an open epoch or still
-     * holds a failed run's preserved temporary manifest, when no exclusive
-     * output token is available, when the path exceeds the allowance, when the
+     * holds a failed run's preserved temporary manifest, when the output
+     * cannot be reserved, when the path exceeds the allowance, when the
      * fixed charge is refused, or when the collector is fatal. A refusal must
      * fail the run:
      * falling back to `begin_run` would reset counters a predecessor's writer
@@ -355,10 +348,13 @@ public:
      */
     bool run_begin(
         uint64_t recording_key, const std::string &output_prefix, DumpArgsLevel dump_args_level,
-        simpler::dfx::runs::AdmissionRefusal *why = nullptr, bool recorded_window = false
+        simpler::dfx::runs::AdmissionRefusal *why = nullptr, bool recorded_window = false,
+        simpler::dfx::RecordingOutput output = {}
     );
 
-    bool begin_recorded_window(uint64_t recording_key, const std::string &path, DumpArgsLevel level);
+    bool begin_recorded_window(
+        uint64_t recording_key, const std::string &path, DumpArgsLevel level, simpler::dfx::RecordingOutput output = {}
+    );
     bool recorded_window_open(uint64_t recording_key) const;
     int close_recorded_window(uint64_t recording_key);
     // Called in device sequence order. Pending keeps the END with the service
@@ -583,15 +579,17 @@ public:
     void *get_dump_shm_device_ptr() const { return dump_shared_mem_dev_; }
 
     /**
-     * Publish, per AICPU thread, how many of that thread's payloads have reached
-     * args.bin. The device blocks on this watermark before overwriting arena
-     * bytes. Called once per replenish tick; a no-op before initialize().
+     * Each lane can reuse arena bytes after all published payloads have
+     * reached host memory or been discarded. Disk completion is independent.
      */
     void publish_arena_acks();
 
 private:
     friend struct ArgsDumpCollectorTestPeer;
-    static std::filesystem::path resolve_run_directory(const std::string &output_prefix);
+    static std::filesystem::path resolve_run_directory(const std::string &output_prefix, uint64_t recording_key);
+    static bool publish_dump(
+        const std::filesystem::path &dir, uint64_t recording_key, const std::optional<DfxExecutionEndRecord> &end
+    );
     bool destination_available(const std::filesystem::path &run_dir) const;
     // Declared here so the receive path can take one by pointer; defined with
     // the rest of the retention state below.
@@ -769,18 +767,15 @@ private:
 
         // Frozen at admission, before any callback can receive this run's data.
         std::filesystem::path run_dir;
-        simpler::dfx::args_dump::OutputToken token;
+        std::filesystem::path payload_path;
         DumpArgsLevel level{DumpArgsLevel::OFF};
         bool recorded_window{false};
         std::atomic<bool> recorded_transport_loss{false};
         std::map<uint64_t, ExecutionReceipt> execution_receipts;
         uint64_t last_published_sequence{0};
-        std::mutex recording_mutex;
-        std::filesystem::path recording_dir;
-        bool live_executions() const {
-            return recorded_window && (recording_key.load(std::memory_order_relaxed) & DFX_RECORDING_KEY_TAG) != 0;
-        }
-        std::filesystem::path execution_directory(uint64_t sequence);
+        simpler::dfx::RecordingOutput output;
+        bool live_executions() const { return static_cast<bool>(output); }
+        std::filesystem::path execution_directory(uint64_t sequence) const;
         std::optional<DfxExecutionEndRecord> program_execution_end;
 
         // One metadata bucket per collector shard plus one the close boundary
@@ -942,7 +937,6 @@ private:
         RetainedEpoch &epoch, size_t bucket, ExecutionReceipt *execution, DumpedArg &&arg, uint32_t lane,
         bool has_payload, bool transport_published
     );
-    void retained_withdraw_unpublished_slot(size_t slot);
     void payload_writer_loop();
     static bool write_execution_payload(
         RetainedEpoch &epoch, ExecutionReceipt &receipt, const std::vector<uint8_t> &bytes,

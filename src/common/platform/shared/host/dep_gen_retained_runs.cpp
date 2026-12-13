@@ -25,6 +25,7 @@
  * time and the budget never has to hold two.
  */
 
+#include "host/dfx_execution_publish.h"
 #include "host/dep_gen_collector.h"
 
 #include <chrono>
@@ -509,7 +510,9 @@ void DepGenCollector::run_close_locked_path(uint64_t recording_key, bool device_
 
 int DepGenCollector::publish_export(dg_runs::RunExport &data) {
     std::error_code ec;
-    std::filesystem::path dir = std::filesystem::path(data.output_dir);
+    const auto dir =
+        simpler::dfx::publication_directory(data.output_dir, data.recording_key, data.report.execution_sequence);
+    if (dir.empty()) return PTO_RUNTIME_ERR_INTERNAL;
     std::filesystem::create_directories(dir, ec);
     if (ec) {
         LOG_ERROR("dep_gen: could not create %s: %s", dir.c_str(), ec.message().c_str());

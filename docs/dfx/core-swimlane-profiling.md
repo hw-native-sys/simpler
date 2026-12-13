@@ -4,7 +4,8 @@ Core Swimlane shows activity within AICore pipelines. The tool supports both
 single-task simulator replay and offline conversion of [A5 hardware captures](README.md#core-swimlane-on-a5-hardware).
 Simulator replay gives per-instruction timing for the selected task. Hardware
 capture records sampled pipeline activity from the workload running on the device.
-Use the `core_swimlane convert` subcommand on a published hardware capture directory.
+Run `core_swimlane convert` on the published `core_swimlane/core_swimlane.bin`
+inside the selected [execution directory](README.md#ascend-output-layout).
 The rest of this guide describes the single-task simulator workflow.
 
 ## 1. Background & Motivation
@@ -351,7 +352,7 @@ python -m simpler_setup.tools.core_swimlane --test <file> --func-id 0,1,2 --plat
 
 # Subsequent: another task from the same case, reusing the manifest.
 python -m simpler_setup.tools.core_swimlane --test <file> --func-id 3,4 --platform a2a3sim \
-    --dump-json outputs/<ClassName>_<Case>_<ts>/args_dump/args_dump.json
+    --dump-json outputs/<ClassName>_<Case>_<ts>/recording_0/execution_1/args_dump/args_dump.json
 ```
 
 The manifest holds every task's args for the whole case. The default level-3

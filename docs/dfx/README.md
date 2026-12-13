@@ -17,6 +17,43 @@ Analysis CLIs that consume these outputs are documented in
 | [DFX Backpressure](backpressure-design.md) | Per-lane block-on-contention across collectors |
 | [DFX Buffer Capacity Audit (a2a3)](dfx-buffer-capacity-audit.md) | Per-buffer capacity accounting and overflow behavior |
 
+## Ascend output layout
+
+For Device diagnostics, the Host service reserves `recording_N` under the
+call prefix for each Program submission or Kernel recording. For L3, that
+prefix includes `rankN/dN`. All enabled Device collectors share one
+`execution_M` directory for each actual execution.
+
+```text
+<output_prefix>/
+├── deps.json                         # Host graph (HBG)
+├── name_map_<case>.json              # Host function names
+└── recording_N/
+    ├── host_preparation.json         # Kernel Chip Swimlane, once if present
+    └── execution_M/
+        ├── chip_swimlane_records.json
+        ├── core_swimlane/core_swimlane.bin  # A5 hardware
+        ├── pmu.csv
+        ├── args_dump/
+        ├── scope_stats/scope_stats.jsonl
+        └── deps.json                 # Device graph (TMR)
+```
+
+The tree shows possible outputs across features and runtimes. The service
+uses exclusive directory creation to reserve an available number `N`.
+The Device END record supplies `M`, which can have gaps. Replays share one
+recording and have distinct execution directories. A capture without replay
+creates no execution directory. It creates a recording directory only if
+there is Host preparation data to save.
+Host logs and dispatch metadata stay at the call prefix. Retained collection
+uses the same layout.
+
+For Program traces the converter first looks for the execution's own
+`deps.json` (TMR). If several recordings share an L2 prefix, select the
+matching Host files with `--deps-json` and `--func-names`. For L3 the
+converter checks the dispatch metadata before loading the Host files.
+Kernel replays reference the recording's Host preparation separately.
+
 ## Native Kernel diagnostics
 
 Each Device execution publishes one shared END. The Host service checks each
@@ -56,7 +93,7 @@ supported collectors, see the [native capture contract](../design/native-capture
 Onboard A5 `tensormap_and_ringbuffer` and `host_build_graph` support Core Swimlane hardware
 capture in Program Mode. Pass `--enable-core-swimlane` to a scene test, or set
 `CallConfig.enable_core_swimlane = True` and provide an output prefix. The runtime
-publishes one `core_swimlane/raw/run_<execution_sequence>/core_swimlane.bin` per enabled run. The
+publishes `core_swimlane/core_swimlane.bin` in the execution directory. The
 file contains the raw samples, per-core lengths and types, clock frequencies,
 completeness information, the recording key and the device execution sequence.
 
@@ -153,11 +190,11 @@ even if transport completed. The capture file still contains diagnostic metadata
 A healthy worker can collect again on its next run.
 
 After the runtime has finished publishing the capture, use the Core Swimlane tool
-and the A5 decoder built with that tool to decode it offline. Set `OUTPUT_PREFIX`
-to the capture's output prefix. This command decodes device execution sequence 1.
+and the A5 decoder built with that tool to decode it offline. This example
+selects execution 1 in recording 0 under the chosen `OUTPUT_PREFIX`.
 
 ```bash
-python -m simpler_setup.tools.core_swimlane convert "$OUTPUT_PREFIX/core_swimlane/raw/run_1/core_swimlane.bin" \
+python -m simpler_setup.tools.core_swimlane convert "$OUTPUT_PREFIX/recording_0/execution_1/core_swimlane/core_swimlane.bin" \
     --decoder-library build/lib/a5/onboard/tensormap_and_ringbuffer/libhost_runtime.so
 ```
 

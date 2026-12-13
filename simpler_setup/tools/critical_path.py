@@ -46,6 +46,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ._runtime_dispatch import CALENDAR_MODEL, execution_sequence, get
+from .swimlane_converter import _companion_directory, capture_dependencies
 
 INF = float("inf")
 
@@ -102,21 +103,23 @@ def discover_rank_dirs(root: Path) -> list[Path]:
     """Return every directory under *root* that holds a full swimlane triple."""
     if root.is_file():
         root = root.parent
-    return sorted(
-        rec.parent
-        for rec in root.rglob(SWIMLANE_RECORDS)
-        if (rec.parent / "deps.json").is_file() and _find_name_map(rec.parent) is not None
-    )
+    captures = []
+    for rec in root.rglob(SWIMLANE_RECORDS):
+        prefix = _companion_directory(rec)
+        if capture_dependencies(rec, prefix).is_file() and _find_name_map(prefix) is not None:
+            captures.append(rec.parent)
+    return sorted(captures)
 
 
 def build_graph(rank_dir: Path, root: Path, tol: int) -> RankGraph:
     """Build a graph within one Device execution."""
     rec_file = rank_dir / SWIMLANE_RECORDS
-    name_map_file = _find_name_map(rank_dir)
+    prefix = _companion_directory(rec_file)
+    name_map_file = _find_name_map(prefix)
     if name_map_file is None:
-        raise FileNotFoundError(f"no name_map*.json in {rank_dir}")
+        raise FileNotFoundError(f"no name_map*.json in {prefix}")
     sw = _read_json(rec_file)
-    deps = _read_json(rank_dir / "deps.json")
+    deps = _read_json(capture_dependencies(rec_file, prefix))
     name_map = _read_json(name_map_file).get("callable_id_to_name", {})
 
     metadata = sw["metadata"]

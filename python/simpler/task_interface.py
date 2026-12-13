@@ -1958,16 +1958,14 @@ class ChipWorker:
                 be published for a run that never launched or that later failed
                 on the device.
 
-                With args dump enabled this also moves that run's argument
-                *content*: its payload file and its manifest are finished in
-                the background, so the payload file may still be growing when a
-                reader opens it, and the manifest is what publication produces.
-                Each run owns an exclusive `args.e<epoch>.bin`, the manifest
-                names it through the `bin_file` field readers already use, and
-                nothing is deleted — a reused output prefix accumulates files. A
-                run that dies without an observed device fence is **not**
-                recovered on this path, which the default path does do; see
-                docs/dfx/args-dump.md.
+                Device collectors share `recording_N/execution_M/` under the
+                output prefix. Args Dump finishes writing the payload in the
+                background before publishing `args_dump/args_dump.json`.
+                Read the published manifest's `bin_file` field to locate the
+                optional `args.bin` in the same directory.
+                Reusing a prefix preserves earlier executions. A run that dies
+                without an observed device fence cannot be recovered on this
+                path. See docs/dfx/args-dump.md for the default path.
             dfx_session: The name this option shipped under, accepted as an
                 alias. Giving both spellings different values is an error.
             disable_pgo: Defaults to False. Set True to bypass online Calendar

@@ -595,8 +595,11 @@ def test_native_exports_retain_clock_and_completeness_metadata(tmp_path, monkeyp
 
 
 def test_device_execution_trace_preserves_shared_host_preparation(tmp_path):
-    raw_path = tmp_path / "records_e19.json"
-    preparation_path = tmp_path / "host_preparation.json"
+    recording = tmp_path / "recording_3"
+    execution = recording / "execution_19"
+    execution.mkdir(parents=True)
+    raw_path = execution / "chip_swimlane_records.json"
+    preparation_path = recording / "host_preparation.json"
     preparation_path.write_text("{}")
     trace_dir = tmp_path / "traces"
     trace_dir.mkdir()
@@ -606,7 +609,7 @@ def test_device_execution_trace_preserves_shared_host_preparation(tmp_path):
     capture.aicore_task(task_id=4, core_id=0, start=10, end=20)
     capture.metadata(
         collection={"recorded_window": True, "execution_end": end},
-        host_preparation_file=preparation_path.name,
+        host_preparation_file="../host_preparation.json",
     )
     raw = capture.build()
     raw_path.write_text(json.dumps(raw))
@@ -622,6 +625,11 @@ def test_device_execution_trace_preserves_shared_host_preparation(tmp_path):
     with pytest.raises(ValueError, match="must not replace its raw input"):
         sc._convert_recorded_window(data, raw_path, preparation_path)
     assert preparation_path.read_text() == "{}"
+
+    for invalid in ("../../host_preparation.json", "../another.json", "/host_preparation.json"):
+        data["host_preparation_source"] = invalid
+        with pytest.raises(ValueError, match="host_preparation_file"):
+            sc._convert_recorded_window(data, raw_path, trace_path)
 
 
 def test_l3_directory_merge_uses_common_host_origin_and_rank_namespaces(tmp_path):
@@ -1610,6 +1618,58 @@ def test_load_func_names_auto_discovery_and_explicit_precedence(tmp_path):
     func_names, _ = sc._load_func_names(explicit_args, input_path)
 
     assert func_names == {"0": "explicit"}
+
+
+def test_shared_l2_prefix_requires_explicit_host_graph_and_names(tmp_path, monkeypatch):
+    recording = tmp_path / "recording_1"
+    execution = recording / "execution_4"
+    execution.mkdir(parents=True)
+    records = execution / "chip_swimlane_records.json"
+    raw = (
+        Capture(runtime=HBG_RUNTIME, execution_sequence=4)
+        .task(task_id=7, start=100, end=110)
+        .task(task_id=8, start=120, end=130)
+        .build()
+    )
+    records.write_text(json.dumps(raw))
+    names = tmp_path / "name_map.json"
+    names.write_text(json.dumps({"callable_id_to_name": {"0": "selected_kernel"}}))
+    graph = tmp_path / "deps.json"
+    graph.write_text(
+        json.dumps(
+            {
+                "tasks": [{"task_id": task, "kernel_ids": [-1, 0, -1], "block_num": 1} for task in (7, 8)],
+                "edges": [{"pred": 7, "succ": 8}],
+            }
+        )
+    )
+    # Replays of the same recording can share its Host companions.
+    (recording / "execution_5").mkdir()
+    assert sc.capture_dependencies(records) == graph
+    assert sc._find_sibling_name_map(records) == names
+
+    # A second Host preparation can replace the prefix files before its first replay.
+    other = tmp_path / "recording_2"
+    other.mkdir()
+    (other / "host_preparation.json").write_text("{}")
+    assert sc._find_sibling_name_map(records) is None
+
+    def convert(*options):
+        output = tmp_path / "trace.json"
+        monkeypatch.setattr(sys, "argv", ["converter", str(records), "-o", str(output), *options])
+        assert sc.main() == 0
+        return json.loads(output.read_text())["traceEvents"]
+
+    events = convert()
+    assert not any(event.get("name") == "dependency" for event in events)
+    assert "selected_kernel" not in _worker_slice_names(events, 4)[7]
+    events = convert("--deps-json", str(graph), "--func-names", str(names))
+    assert any(event.get("name") == "dependency" for event in events)
+    assert _worker_slice_names(events, 4)[7] == "t7-selected_kernel"
+
+    local = execution / "deps.json"
+    local.write_text(graph.read_text())
+    assert sc.capture_dependencies(records) == local
 
 
 def test_host_orchestrator_phases_without_a_containing_window_stay_composite(tmp_path):
@@ -3480,15 +3540,6 @@ def test_a_trace_must_name_the_runtime_its_labels_follow(tmp_path):
 # Retained captures: one artifact per run, paired by its own dispatch identity
 # ---------------------------------------------------------------------------
 #
-# A retained collector publishes `records_e<sequence>.json` into a directory it
-# reserved under the run's own output prefix, so a capture directory holds its
-# dispatch identity and, one level down, the artifacts of the runs that named
-# that prefix. Those are paired by the identity each artifact publishes, never by
-# a filename or a sequence order — both repeat across incarnations. A capture that
-# still holds `chip_swimlane_records.json` keeps the older rule, which is
-# directory adjacency, with or without an identity object.
-
-
 _NONCE = "0f1e2d3c4b5a6978"
 # Rank 0's Worker View in a merged trace: the single-Rank view's pid 4, moved
 # one stride up by `_namespace_rank_trace`.
@@ -3512,15 +3563,10 @@ def _worker_slice_names(events, pid):
     }
 
 
-def _retain_capture(
+def _publish_execution(
     capture_dir, *, sequence, nonce=_NONCE, rank=None, run_id=17, dispatch_id=None, status="identified"
 ):
-    """Move a capture's fixed-name records into a retained artifact.
-
-    Returns the artifact path. The record content is whatever the fixed-name
-    writer produced, so these cases differ from the Branch-A ones only in where
-    the file sits and what identity it publishes.
-    """
+    """Publish one Device execution under the dispatch's original output prefix."""
     fixed = capture_dir / "chip_swimlane_records.json"
     raw = json.loads(fixed.read_text())
     if rank is None:
@@ -3544,9 +3590,9 @@ def _retain_capture(
         "pipeline_slot": 0,
         "pipeline_generation": 1,
     }
-    retained = capture_dir / "swimlane-0"
-    retained.mkdir(parents=True, exist_ok=True)
-    artifact = retained / f"records_e{sequence}.json"
+    execution = capture_dir / "recording_1" / f"execution_{sequence}"
+    execution.mkdir(parents=True)
+    artifact = execution / "chip_swimlane_records.json"
     artifact.write_text(json.dumps(raw))
     fixed.unlink()
     return artifact
@@ -3561,39 +3607,38 @@ def _identity_with_nonce(capture_dir, *, nonce=_NONCE, **kwargs):
     path.write_text(json.dumps(identity))
 
 
-def test_a_retained_capture_is_found_by_the_identity_it_publishes(tmp_path):
+def test_an_execution_capture_is_found_by_the_identity_it_publishes(tmp_path):
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    artifact = _retain_capture(capture, sequence=4)
+    artifact = _publish_execution(capture, sequence=4)
 
-    assert sc._capture_records_paths(capture) == [artifact]
-    # The companions stay in the capture directory, one level above the
-    # artifact, and are reachable because the identity was verified first.
+    assert sc._capture_records_path(capture) == artifact
+    # A matching dispatch owns the Host companions two levels above the file.
     assert sc._companion_directory(artifact) == capture
     assert sc._capture_directory_of(artifact) == capture
 
 
-def test_a_retained_capture_whose_identity_disagrees_is_not_paired(tmp_path):
+def test_an_execution_capture_whose_identity_disagrees_is_not_paired(tmp_path):
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
     # Another incarnation's nonce: the pid, the sequence and the directory are all
     # identical, so only the nonce separates the two.
-    artifact = _retain_capture(capture, sequence=4, nonce="aaaaaaaaaaaaaaaa")
+    artifact = _publish_execution(capture, sequence=4, nonce="aaaaaaaaaaaaaaaa")
 
-    assert sc._capture_records_paths(capture) == []
+    assert sc._capture_records_path(capture) is None
     # Unpaired, and its companions are refused rather than guessed at.
     assert sc._companion_directory(artifact) == artifact.parent
 
 
-def test_a_retained_capture_stating_no_identity_is_never_matched(tmp_path):
+def test_an_execution_capture_stating_no_identity_is_never_matched(tmp_path):
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    _retain_capture(capture, sequence=4, status="unidentified")
+    _publish_execution(capture, sequence=4, status="unidentified")
 
-    assert sc._capture_records_paths(capture) == []
+    assert sc._capture_records_path(capture) is None
 
 
 @pytest.mark.parametrize(
@@ -3614,149 +3659,93 @@ def test_an_artifact_with_an_absent_key_component_is_not_paired(tmp_path, field,
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    artifact = _retain_capture(capture, sequence=4)
+    artifact = _publish_execution(capture, sequence=4)
     raw = json.loads(artifact.read_text())
     raw["metadata"]["collection"]["dispatch"][field] = value
     artifact.write_text(json.dumps(raw))
 
     assert sc._artifact_dispatch_key(artifact) is None
-    assert sc._capture_records_paths(capture) == []
+    assert sc._capture_records_path(capture) is None
 
 
-def test_a_retained_capture_with_no_sidecar_is_not_paired(tmp_path):
+def test_an_execution_capture_with_no_sidecar_is_not_paired(tmp_path):
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
-    _retain_capture(capture, sequence=4)
+    _publish_execution(capture, sequence=4)
 
-    assert sc._capture_records_paths(capture) == []
+    assert sc._capture_records_path(capture) is None
 
 
-def test_two_retained_captures_claiming_one_identity_pair_neither(tmp_path):
+def test_two_execution_captures_claiming_one_identity_pair_neither(tmp_path):
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    first = _retain_capture(capture, sequence=4)
+    first = _publish_execution(capture, sequence=4)
     # A second file under the same key, which no correct producer writes: the
     # reader reports it rather than taking whichever it globbed first.
-    (capture / "swimlane-0" / "records_e9.json").write_text(first.read_text())
+    duplicate = capture / "recording_2" / "execution_4"
+    duplicate.mkdir(parents=True)
+    (duplicate / first.name).write_text(first.read_text())
 
-    assert sc._capture_records_paths(capture) == []
+    assert sc._capture_records_path(capture) is None
 
 
-def test_a_crash_temporary_is_not_read_as_a_retained_capture(tmp_path):
+def test_a_crash_temporary_is_not_read_as_an_execution_capture(tmp_path):
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    artifact = _retain_capture(capture, sequence=4)
+    artifact = _publish_execution(capture, sequence=4)
     # Publication is a `link` onto the final name, so a `.tmp` is never an
     # artifact — including one holding bytes that would otherwise parse.
-    (capture / "swimlane-0" / "records_e9.json.tmp").write_text(artifact.read_text())
+    (artifact.parent / "chip_swimlane_records.json.tmp").write_text(artifact.read_text())
 
-    assert sc._capture_records_paths(capture) == [artifact]
+    assert sc._capture_records_path(capture) == artifact
 
 
-def test_a_retained_capture_with_invalid_final_json_is_reported_not_paired(tmp_path, capsys):
+def test_an_execution_capture_with_invalid_final_json_is_reported_not_paired(tmp_path, capsys):
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    _retain_capture(capture, sequence=4)
-    (capture / "swimlane-0" / "records_e4.json").write_text("{ this is not json")
+    artifact = _publish_execution(capture, sequence=4)
+    artifact.write_text("{ this is not json")
 
-    assert sc._capture_records_paths(capture) == []
-    assert "records_e4.json" in capsys.readouterr().err
-
-
-def test_a_fixed_name_capture_keeps_its_rule_with_no_identity_object(tmp_path):
-    """The non-retained path and every historical capture pair by adjacency."""
-    root = tmp_path / "dfx_outputs"
-    capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
-
-    assert sc._capture_records_paths(capture) == [capture / "chip_swimlane_records.json"]
-    assert sc._companion_directory(capture / "chip_swimlane_records.json") == capture
-    targets = sc.discover_l3_conversion_targets(root)
-    assert [target["dispatch"] for target in targets] == ["d0"]
+    assert sc._capture_records_path(capture) is None
+    assert str(artifact) in capsys.readouterr().err
 
 
-def test_a_mixed_capture_offers_both_forms_as_separate_units(tmp_path):
-    """Two shapes in one directory are two units, and are never merged."""
-    root = tmp_path / "dfx_outputs"
-    capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
+def test_device_execution_directory_must_match_the_recorded_sequence(tmp_path):
+    capture = _write_l3_rank(tmp_path, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    retained = _retain_capture(capture, sequence=4)
-    fixed = capture / "chip_swimlane_records.json"
-    fixed.write_text(retained.read_text())
+    artifact = _publish_execution(capture, sequence=4)
+    artifact.parent.rename(artifact.parent.with_name("execution_5"))
 
-    assert sc._capture_records_paths(capture) == [fixed, retained]
-    targets = sc.discover_l3_conversion_targets(root)
-    assert [target["dispatch"] for target in targets] == ["d0:fixed", "d0:retained"]
-    assert [target["output_stem"] for target in targets] == ["l3_swimlane_d0_fixed", "l3_swimlane_d0_retained"]
-    # Each target names the exact file it selected, so a consumer whose merge
-    # failed converts that one rather than re-scanning the directory and
-    # finding the other form again.
-    assert [target["records_paths"] for target in targets] == [[fixed], [retained]]
-    assert [target["capture_dirs"] for target in targets] == [[capture], [capture]]
-    # Both selectors reach their own unit through the public directory mode.
-    for selector, expected in (("d0:fixed", fixed), ("d0:retained", retained)):
-        inputs, _ = sc._discover_l3_rank_inputs(root, selector)
-        assert inputs == [(0, expected)]
+    assert sc._capture_records_path(capture) is None
 
 
-def test_a_mixed_capture_refuses_an_unqualified_selector(tmp_path):
-    root = tmp_path / "dfx_outputs"
-    capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
+def test_dispatch_selects_its_execution_among_other_recordings_with_the_same_sequence(tmp_path):
+    capture = _write_l3_rank(tmp_path, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    retained = _retain_capture(capture, sequence=4)
-    (capture / "chip_swimlane_records.json").write_text(retained.read_text())
+    artifact = _publish_execution(capture, sequence=4)
+    other = capture / "recording_2" / "execution_4"
+    other.mkdir(parents=True)
+    raw = json.loads(artifact.read_text())
+    raw["metadata"]["collection"]["dispatch"]["owner_instance_id"] = "abcdef1234567890"
+    (other / artifact.name).write_text(json.dumps(raw))
 
-    with pytest.raises(ValueError, match="d0:fixed, d0:retained"):
-        sc._discover_l3_rank_inputs(root, "d0")
-
-
-def test_a_selection_spanning_both_forms_across_ranks_is_refused(tmp_path):
-    """No single directory offers two forms here, so the per-directory check
-    cannot see this: rank0 kept its fixed file and rank1 retained its run, and
-    an unsuffixed selector would otherwise splice the two into one trace."""
-    root = tmp_path / "dfx_outputs"
-    rank0 = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7, dispatch="d0")
-    rank1 = _write_l3_rank(root, 1, host_shift_ns=10_000, task_id=8, dispatch="d0")
-    _identity_with_nonce(rank1, run_id=17, task_slot=5, group_index=0, group_size=1)
-    retained = _retain_capture(rank1, sequence=4, run_id=17)
-
-    with pytest.raises(ValueError, match="d0:fixed, d0:retained"):
-        sc._discover_l3_rank_inputs(root, "d0")
-    # Either suffix is a legal selection of one form, and each names the Rank
-    # that does not offer it rather than silently merging the other's.
-    with pytest.raises(ValueError, match="rank1 has no capture for d0"):
-        sc._discover_l3_rank_inputs(root, "d0:fixed")
-    with pytest.raises(ValueError, match="rank0 has no capture for d0"):
-        sc._discover_l3_rank_inputs(root, "d0:retained")
-    assert sc._capture_records_paths(rank0) == [rank0 / "chip_swimlane_records.json"]
-    assert sc._capture_records_paths(rank1) == [retained]
+    assert sc._capture_records_path(capture) == artifact
+    assert sc._companion_directory(artifact) == capture
+    assert sc._companion_directory(other / artifact.name) == other
 
 
-def test_a_group_selection_spanning_both_forms_is_refused(tmp_path):
-    """The same split under one parent dispatch: group validation checks the
-    metadata and the owner, neither of which separates the two file forms."""
-    root = tmp_path / "dfx_outputs"
-    rank0 = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7, dispatch="d0")
-    rank1 = _write_l3_rank(root, 1, host_shift_ns=10_000, task_id=8, dispatch="d0")
-    _identity_with_nonce(rank0, run_id=17, task_slot=5, group_index=0, group_size=2)
-    _identity_with_nonce(rank1, run_id=17, task_slot=5, group_index=1, group_size=2)
-    _retain_capture(rank1, sequence=4, run_id=17)
-
-    with pytest.raises(ValueError, match="17:5:fixed, 17:5:retained"):
-        sc._discover_l3_rank_inputs(root, None, dispatch_identity="17:5")
-
-
-def test_retained_captures_are_discovered_across_dispatch_directories(tmp_path):
+def test_execution_captures_are_discovered_across_dispatch_directories(tmp_path):
     """One prefix per submission, so each run's artifact sits in its own dN."""
     root = tmp_path / "dfx_outputs"
     first = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7, dispatch="d0")
     second = _write_l3_rank(root, 0, host_shift_ns=5_000, task_id=8, dispatch="d1")
     _identity_with_nonce(first, run_id=17, task_slot=5, group_index=0, group_size=1)
     _identity_with_nonce(second, run_id=18, task_slot=5, group_index=0, group_size=1)
-    _retain_capture(first, sequence=4, run_id=17)
-    _retain_capture(second, sequence=9, run_id=18)
+    _publish_execution(first, sequence=4, run_id=17)
+    _publish_execution(second, sequence=9, run_id=18)
 
     targets = sc.discover_l3_conversion_targets(root)
 
@@ -3766,10 +3755,10 @@ def test_retained_captures_are_discovered_across_dispatch_directories(tmp_path):
     # what the SceneTest postprocessor re-invokes the CLI with.
     for target, capture in ((targets[0], first), (targets[1], second)):
         inputs, _ = sc._discover_l3_rank_inputs(root, target["dispatch"])
-        assert [path.parent.parent for _, path in inputs] == [capture]
+        assert [path.parents[2] for _, path in inputs] == [capture]
 
 
-def test_a_retained_group_pairs_from_its_sidecars(tmp_path):
+def test_an_execution_group_pairs_from_its_sidecars(tmp_path):
     """Grouping stays sidecar-sourced: `task_slot` and `group_size` are
     cross-checked by the artifact rather than read out of it."""
     root = tmp_path / "dfx_outputs"
@@ -3777,13 +3766,13 @@ def test_a_retained_group_pairs_from_its_sidecars(tmp_path):
     rank1 = _write_l3_rank(root, 1, host_shift_ns=10_000, task_id=8, dispatch="d0")
     _identity_with_nonce(rank0, run_id=17, task_slot=5, group_index=0, group_size=2)
     _identity_with_nonce(rank1, run_id=17, task_slot=5, group_index=1, group_size=2)
-    _retain_capture(rank0, sequence=4, run_id=17)
-    _retain_capture(rank1, sequence=4, run_id=17)
+    _publish_execution(rank0, sequence=4, run_id=17)
+    _publish_execution(rank1, sequence=4, run_id=17)
 
     inputs, pairing = sc._discover_l3_rank_inputs(root, None, dispatch_identity="17:5")
 
     assert [rank for rank, _ in inputs] == [0, 1]
-    assert [path.parent.name for _, path in inputs] == ["swimlane-0", "swimlane-0"]
+    assert [path.parent.name for _, path in inputs] == ["execution_4", "execution_4"]
     assert pairing["dispatch_pairing"] == "parent_dispatch_identity"
     # The same group is found by traversal, with the capture directories the
     # companions live in rather than the artifacts' own parents.
@@ -3792,15 +3781,15 @@ def test_a_retained_group_pairs_from_its_sidecars(tmp_path):
     assert [Path(path).name for path in targets[0]["capture_dirs"]] == ["d0", "d0"]
 
 
-def test_a_retained_group_across_owner_incarnations_is_refused(tmp_path):
+def test_an_execution_group_across_owner_incarnations_is_refused(tmp_path):
     """Two Workers can agree on (run_id, task_slot); they are not one group."""
     root = tmp_path / "dfx_outputs"
     rank0 = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7, dispatch="d0")
     rank1 = _write_l3_rank(root, 1, host_shift_ns=10_000, task_id=8, dispatch="d0")
     _identity_with_nonce(rank0, run_id=17, task_slot=5, group_index=0, group_size=2)
     _identity_with_nonce(rank1, nonce="aaaaaaaaaaaaaaaa", run_id=17, task_slot=5, group_index=1, group_size=2)
-    _retain_capture(rank0, sequence=4, run_id=17)
-    _retain_capture(rank1, sequence=4, run_id=17, nonce="aaaaaaaaaaaaaaaa")
+    _publish_execution(rank0, sequence=4, run_id=17)
+    _publish_execution(rank1, sequence=4, run_id=17, nonce="aaaaaaaaaaaaaaaa")
 
     with pytest.raises(ValueError, match="owner incarnations"):
         sc._discover_l3_rank_inputs(root, None, dispatch_identity="17:5")
@@ -3816,8 +3805,8 @@ def test_a_dispatch_key_two_directories_claim_pairs_neither(tmp_path, capsys):
     # producer writes: `d1` is handed `d0`'s endpoint dispatch.
     _identity_with_nonce(first, run_id=17, task_slot=5, group_index=0, group_size=1)
     _identity_with_nonce(second, run_id=17, task_slot=5, group_index=0, group_size=1, endpoint_dispatch_id=1)
-    _retain_capture(first, sequence=4, run_id=17, dispatch_id=1)
-    _retain_capture(second, sequence=9, run_id=17, dispatch_id=1)
+    _publish_execution(first, sequence=4, run_id=17, dispatch_id=1)
+    _publish_execution(second, sequence=9, run_id=17, dispatch_id=1)
 
     targets = sc.discover_l3_conversion_targets(root)
 
@@ -3825,19 +3814,19 @@ def test_a_dispatch_key_two_directories_claim_pairs_neither(tmp_path, capsys):
     assert "is claimed by" in capsys.readouterr().err
 
 
-def test_a_missing_capture_names_both_rules_it_failed(tmp_path):
+def test_a_missing_capture_names_the_dispatch(tmp_path):
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
     (capture / "chip_swimlane_records.json").unlink()
 
-    with pytest.raises(ValueError, match="neither d0/chip_swimlane_records.json nor a retained capture"):
+    with pytest.raises(ValueError, match="rank0 has no capture for d0"):
         sc._discover_l3_rank_inputs(root, "d0")
 
 
-def test_a_retained_capture_converts_with_the_companions_of_its_own_dispatch(tmp_path):
-    """The whole public conversion, not a lookup helper: a retained artifact's
-    sidecar, dependency file and name map all live one level above it, and are
+def test_an_execution_capture_converts_with_the_companions_of_its_own_dispatch(tmp_path):
+    """The whole public conversion, not a lookup helper: a Device execution's
+    sidecar, dependency file and name map all live two levels above it, and are
     read only after that directory's identity is confirmed to name it."""
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7, successor_task_id=8)
@@ -3860,7 +3849,7 @@ def test_a_retained_capture_converts_with_the_companions_of_its_own_dispatch(tmp
         )
     )
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    artifact = _retain_capture(capture, sequence=4)
+    artifact = _publish_execution(capture, sequence=4)
     output = tmp_path / "l3.json"
     args = sc._build_parser().parse_args([str(root), "--dispatch", "d0", "-o", str(output)])
 
@@ -3898,7 +3887,7 @@ def test_a_retained_capture_converts_with_the_companions_of_its_own_dispatch(tmp
     assert starts[0]["ts"] < finishes[0]["ts"]
 
 
-def test_a_retained_capture_without_a_dependency_file_cannot_name_its_task(tmp_path):
+def test_an_execution_capture_without_a_dependency_file_cannot_name_its_task(tmp_path):
     """The negative control for the case above: the same capture with no
     dependency file beside it leaves the decoder at func_id -1, so the name map
     alone cannot label the task — which is what makes the assertions above
@@ -3906,7 +3895,7 @@ def test_a_retained_capture_without_a_dependency_file_cannot_name_its_task(tmp_p
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    _retain_capture(capture, sequence=4)
+    _publish_execution(capture, sequence=4)
     output = tmp_path / "l3.json"
     args = sc._build_parser().parse_args([str(root), "--dispatch", "d0", "-o", str(output)])
 
@@ -3917,12 +3906,12 @@ def test_a_retained_capture_without_a_dependency_file_cannot_name_its_task(tmp_p
     assert drawn[7].startswith("task(")
 
 
-def test_an_unpaired_retained_capture_converts_from_what_it_was_given(tmp_path, capsys):
+def test_an_unpaired_execution_capture_converts_from_what_it_was_given(tmp_path, capsys):
     """Explicit single-file conversion never reaches an unverified ancestor."""
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    artifact = _retain_capture(capture, sequence=4, nonce="aaaaaaaaaaaaaaaa")
+    artifact = _publish_execution(capture, sequence=4, nonce="aaaaaaaaaaaaaaaa")
 
     args = sc._build_parser().parse_args([str(artifact)])
     func_names, _ = sc._load_func_names(args, artifact)

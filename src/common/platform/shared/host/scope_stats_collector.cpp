@@ -774,19 +774,15 @@ int ScopeStatsCollector::write_jsonl(const std::string &output_dir) {
     if (!ordinary_stop_unproved_ && !device_snapshot_.valid) return PTO_RUNTIME_ERR_INVALID_STATE;
 
     std::scoped_lock lock(records_mutex_);
-    const std::filesystem::path dir = std::filesystem::path(output_dir) / "scope_stats";
+    const auto directory = simpler::dfx::publication_directory(
+        output_dir, ordinary_recording_key_.value_or(0),
+        ordinary_execution_end_ ? ordinary_execution_end_->execution_sequence : 0
+    );
+    if (directory.empty()) return PTO_RUNTIME_ERR_INTERNAL;
+    const auto dir = directory / "scope_stats";
     const std::string path = (dir / "scope_stats.jsonl").string();
     std::error_code ec;
-    // No host sample means no evidence for this run. A reused output prefix
-    // must not leave the predecessor's healthy file at the current result path.
-    if (ordinary_stop_unproved_ && records_.size() == 0) {
-        std::filesystem::remove(path, ec);
-        if (ec) {
-            LOG_ERROR("scope_stats: failed to remove stale artifact %s: %s", path.c_str(), ec.message().c_str());
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
-        return 0;
-    }
+    if (ordinary_stop_unproved_ && records_.size() == 0) return 0;
 
     std::filesystem::create_directories(dir, ec);
     if (ec) {

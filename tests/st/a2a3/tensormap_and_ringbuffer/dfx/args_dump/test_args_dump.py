@@ -12,7 +12,7 @@
 
 Re-uses ``vector_example`` (5 submit_task calls). With ``--dump-args`` the
 AICPU writer captures task dump records into a unified manifest + raw-byte
-payload pair under ``<output_prefix>/args_dump/``. Smoke asserts:
+payload pair under ``<output_prefix>/recording_N/execution_M/args_dump/``. Smoke asserts:
 manifest exists + parses, the ``bin_file`` field it names exists, entries
 use the unified schema, and no legacy args-only manifest is emitted.
 """
@@ -28,6 +28,7 @@ from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _outputs_dir, _sanitize_for_filename, dump_args_level
+from simpler_setup.tools.dfx_output import single_execution_directory
 
 KERNELS_BASE = "../../../../../../examples/a2a3/tensormap_and_ringbuffer/vector_example/kernels"
 
@@ -124,7 +125,7 @@ class TestArgsDump(SceneTestCase):
         safe_label = _sanitize_for_filename(f"TestArgsDump_{matched[0]['name']}")
         matches = [p for p in _outputs_dir().glob(f"{safe_label}_*") if p.stat().st_mtime >= run_marker]
         assert matches, "no args dump output directory created this run"
-        out_dir = max(matches, key=lambda p: p.stat().st_mtime)
+        out_dir = single_execution_directory(max(matches, key=lambda p: p.stat().st_mtime))
         dump_dir = out_dir / "args_dump"
         assert dump_dir.is_dir(), f"args_dump/ missing under {out_dir} — dump capture failed?"
         manifest = dump_dir / "args_dump.json"

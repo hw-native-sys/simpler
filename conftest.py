@@ -338,14 +338,13 @@ def pytest_addoption(parser):
         "--core-swimlane-ring-size-mib",
         type=int,
         default=0,
-        help="A5 Core Swimlane ring payload in MiB per physical sub-core. "
-        "Zero inherits the worker size (initially 32).",
+        help="A5 Core Swimlane ring payload in MiB per physical sub-core. Zero inherits the worker size (initially 4).",
     )
     parser.addoption(
         "--enable-core-swimlane",
         action="store_true",
         default=False,
-        help="Capture Core Swimlane on A5 hardware (writes <output_prefix>/core_swimlane/raw/). "
+        help="Capture Core Swimlane on A5 hardware (writes <output_prefix>/recording_N/execution_M/core_swimlane/). "
         "Independent of --enable-chip-swimlane; not implied by any chip-swimlane level.",
     )
     parser.addoption(
@@ -382,8 +381,8 @@ def pytest_addoption(parser):
         "--enable-scope-stats",
         action="store_true",
         default=False,
-        help="Enable per-scope peak collection and emit <output_prefix>/scope_stats/scope_stats.jsonl "
-        "(per-scope ring-fill peaks).",
+        help="Write per-scope ring-fill peaks to "
+        "<output_prefix>/recording_N/execution_M/scope_stats/scope_stats.jsonl.",
     )
     parser.addoption(
         "--enable-swimlane-overhead",

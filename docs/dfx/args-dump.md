@@ -280,35 +280,34 @@ I marked" contract. Use `--dump-args full` when you want everything.
 
 ### 3.3 Output
 
-The dump artifacts land under the per-task output prefix
-(`CallConfig::output_prefix`, set by
-`scene_test.py::_build_output_prefix` to
-`outputs/<ClassName>_<case>_<YYYYMMDD_HHMMSS>/` for SceneTest runs):
+Ascend Program and Kernel executions use the same directory layout. The
+scene test runner sets `CallConfig.output_prefix` to
+`outputs/<ClassName>_<case>_<YYYYMMDD_HHMMSS>/`.
 
 ```text
 <output_prefix>/
-└── args_dump/
-    ├── args_dump.json  # unified argument manifest (`--dump-args`)
-    └── [args.bin]      # eager for partial/full; present for hybrid only with selected tensor payload
+└── recording_<N>/
+    └── execution_<sequence>/
+        └── args_dump/
+            ├── args_dump.json
+            └── args.bin          # optional tensor payload
 ```
 
-Ordinary non-retained filenames are fixed. Recorded executions use separate
-directories described in [§3.5](#35-native-kernel-capturereplay-collection).
-Program calls with `collect_across_runs=True` use separately named payload files.
-Follow `bin_file` in the published manifest. With ordinary
-retention disabled, once at least one record reaches the collector,
-`partial` and `full` create `args.bin`, which may be empty when no tensor
-payload was selected or recorded. `hybrid` with records but no selected tensor
-payload emits only `args_dump.json`; otherwise it also emits `args.bin`.
+The host reserves a fresh `recording_<N>` under the prefix shared by all
+enabled device diagnostics. Each Program call owns one recording. A captured
+Kernel graph can produce many execution directories in one recording.
+A graph that never executes creates none. The device supplies the sequence
+in its execution end record. The same number appears as `execution_sequence`
+in the manifest.
 
 #### `args_dump.json` — Unified manifest
 
-`args_dump.json` is the manifest; its `bin_file` field points at
-the sibling binary payload. A `hybrid` capture with no marked tensors has
-`bin_file: null`, no `.bin`, and `bin_size: 0` for every entry. A `hybrid`
-capture with marked tensors names its payload in `bin_file` (`"args.bin"` for
-ordinary calls with retention disabled); only the
-`CoreTaskArgs::dump(...)`-marked tensor records have a non-zero `bin_size`.
+Read `args_dump.json` once it appears and follow its `bin_file` field.
+A null value means there are no payload bytes to read. When a tensor has
+captured bytes, `bin_file` names the sibling `args.bin`. Byte offsets are
+local to this execution. In `hybrid` mode, only tensors marked with
+`CoreTaskArgs::dump(...)` have nonzero `bin_size`. Ordinary `partial` and
+`full` runs with records create `args.bin` even when the file is empty.
 
 Example manifest, from a `full` capture (one input tensor captured before
 dispatch):
@@ -391,9 +390,10 @@ Key fields:
 
 ### 3.3 Inspect with `dump_viewer`
 
-The viewer auto-picks the latest `outputs/*/args_dump` directory
-when invoked without arguments. It loads `args_dump.json` and
-uses its `bin_file` field to find the payload:
+Without an argument, the viewer selects the most recently published
+Args Dump manifest under `outputs/`. You can pass a prefix containing
+one execution, an execution directory or its `args_dump/` directory.
+When the prefix contains multiple executions, specify the desired one.
 
 ```bash
 # List every dumped arg in the latest run
@@ -406,7 +406,7 @@ python -m simpler_setup.tools.dump_viewer --stage before --role input --export
 python -m simpler_setup.tools.dump_viewer --index 42
 
 # Pin to a specific dump directory
-python -m simpler_setup.tools.dump_viewer outputs/<case>_<ts>/args_dump \
+python -m simpler_setup.tools.dump_viewer outputs/<case>_<ts>/recording_0/execution_1/args_dump \
     --task 0x0000000200000a00 --export
 ```
 
@@ -482,7 +482,7 @@ execution's `args.bin`.
 
 The DFX service waits for the announced buffers and their payload writes, then
 publishes
-`<output_prefix>/args_dump/recording_<ordinal>/execution_<sequence>/args_dump.json`
+`<output_prefix>/recording_<N>/execution_<sequence>/args_dump/args_dump.json`
 by atomic rename. The manifest marks the execution ready for readers. Its
 `bin_file`, when present, names the payload beside it. Offsets address only
 bytes from that execution. Task IDs can repeat across files.
@@ -551,20 +551,16 @@ What changes for a caller:
   existing `flush_diagnostics(timeout)` before reading them. It returns
   normally only when, for every run closed before the call, both its payload
   bytes reached its payload file and its manifest was published.
-- **Each run owns an exclusive file pair.** The payload is
-  `args.e<recording_ordinal>.bin`. Recording ordinals are local to a DFX service.
-  If the destination already contains that name, the writer adds a `.1`, `.2`, …
-  suffix. Readers use the manifest's `bin_file` field to locate the payload.
-- **The manifest is the signal, not the payload file.** A payload file may
-  exist and still be growing; the manifest appears only at publication, by
-  atomic rename, so whichever `args_dump.json` a reader sees is always
-  consistent with the payload file it names.
-- **Nothing is deleted.** A published payload file is kept so a reader holding
-  an older manifest does not lose its bytes, and a failed run keeps its payload
-  and its `args_dump.json.<token>.tmp` as evidence. A reused output prefix
-  therefore accumulates files until you remove them, and a destination that
-  still holds a failed run's `.tmp` refuses the next run rather than publishing
-  beside evidence nobody has read.
+- **Program output is staged per recording.** During execution the writer
+  streams bytes to `recording_<N>/.args_dump/args.bin`. Once the execution
+  end record has arrived and writes have completed, the writer moves the
+  staging directory into `execution_<sequence>/args_dump/` and atomically
+  renames `args_dump.json.tmp` to `args_dump.json`. Readers can use the
+  published manifest as the completion signal.
+- **Published outputs remain readable.** A new recording can reuse the
+  same prefix while readers still hold an earlier manifest. Failed writes
+  can leave a private staging directory or temporary manifest for inspection.
+  A subsequent recording has its own directory.
 - **A run's boundary still does finite work.** Before it returns, the close
   reads this run's terminal lane state and waits — bounded — for proof that
   every buffer the run published has been received into host-owned storage.
@@ -574,9 +570,8 @@ What changes for a caller:
   completeness nothing established.
 - **Two runs may be unpublished at once.** A third is refused *before the
   device is handed anything*, so a slow disk fails a launch instead of silently
-  queueing behind it. The same refusal happens when a destination is owned by
-  an open run, when no exclusive name pair is available, or when the retained
-  host budget cannot admit the run's fixed state.
+  queueing behind it. Admission also checks that the staging directory
+  is available and the retained host budget covers the run's fixed state.
 - **Retained host memory is bounded.** One ArgsDump collector charges its
   retained metadata, payload copies and queue nodes against its own
   **256 MiB** budget, charged before each allocation and including the
@@ -767,11 +762,11 @@ remaining watermark deficit is batch-allocated without writing device free
 queues.
 
 Each collector appends metadata to its own vector, so collectors do not
-serialize on the manifest accumulator. Captured payloads share one `args.bin`:
-the narrow writer lock assigns the next binary offset and enqueues the payload
-in the same order, while metadata insertion stays outside that lock. Export
-joins the writer, folds the shard-local vectors together, and sorts the merged
-metadata by `(task_id, stage, arg_index, role)` before writing JSON.
+serialize on the manifest accumulator. Captured payloads share one `args.bin` per
+execution. The writer lock assigns the next binary offset and enqueues the
+payload in the same order. Metadata insertion stays outside that lock.
+Ordinary export waits for its queued writes, folds the shard-local vectors
+together and sorts the merged metadata by `(task_id, stage, arg_index, role)` before writing JSON.
 
 ```text
         HOST                                         DEVICE
@@ -802,7 +797,7 @@ metadata by `(task_id, stage, arg_index, role)` before writing JSON.
 │     no held recovery     │
 │                          │
 │ export_dump_files()      │
-│   → <output_prefix>/     │
+│   → execution_<seq>/     │
 │     args_dump/           │
 │       args_dump.json     │
 │       args.bin           │
@@ -813,12 +808,14 @@ metadata by `(task_id, stage, arg_index, role)` before writing JSON.
 
 ```text
 init_args_dump()
-  dump_collector_.initialize(..., output_prefix_)
+  dump_collector_.initialize(...)
   kernel_args_.args.dump_data_base = dump_collector_.get_dump_shm_device_ptr()
+dump_collector_.begin_run(recording_dir, level, recording_key)
 start()                          ← spawn split mgmt threads (drain/refill
                                    + replenish), then collector shards
 launch AICPU / AICore
 observe run completion
+dump_collector_.settle_execution_end(recording_key, end)
 close_ordinary_run(completed || producers_joined)
   proof: quiesce() → reconcile_counters() → export_dump_files()
          collector threads remain resident
@@ -912,7 +909,7 @@ per-thread, so one lane's outstanding payload never holds up another's arena.
 │   unknown: stop(false)   │               │                          │
 │     no held recovery     │               │                          │
 │ export_dump_files()      │               │                          │
-│   → <output_prefix>/     │               │                          │
+│   → execution_<seq>/     │               │                          │
 │     args_dump/...        │               │                          │
 └──────────────────────────┘               └──────────────────────────┘
 ```
@@ -921,11 +918,13 @@ per-thread, so one lane's outstanding payload never holds up another's arena.
 
 ```text
 init_args_dump()
-  dump_collector_.initialize(num_dump_threads, ..., output_prefix_)
+  dump_collector_.initialize(num_dump_threads, ...)
   kernel_args_.args.dump_data_base = dump_collector_.get_dump_shm_device_ptr()
+dump_collector_.begin_run(recording_dir, level, recording_key)
 dump_collector_.start(thread_factory)   ← split mgmt + collector shards
 launch AICPU / AICore
 observe run completion
+dump_collector_.settle_execution_end(recording_key, end)
 dump_collector_.close_ordinary_run(completed || producers_joined)
   proof: quiesce → reconcile counters → export; keep host threads resident
   unknown: stop(false) → export host-owned records; no held recovery
@@ -1039,19 +1038,12 @@ buffer, then waits for the host to acknowledge the payloads it has published.
 
 At each RQ publish point, AICPU counts the non-empty tensor payload records in
 that metadata buffer and adds them to that thread's `published_payload_count`.
-The host's single writer increments the originating thread's completion count
-only after `args.bin` accepts a payload, and `publish_arena_acks()` — run once
-per replenish tick — writes that watermark back as the thread's
-`completed_payload_count`. The waiting thread proceeds once its own
-`completed_payload_count` reaches the value it published, then aligns its
-monotonic logical offset to the next physical arena boundary and writes the
-pending payload from the arena start.
-
-The ordinary host window counts writes from zero. Device initialization snapshots
-the lifetime published cursor into `run_published_payload_base`; adding that
-baseline converts current-window disk completions to lifetime transport credits.
-The retained path continues using lifetime receipt/discard credits. Neither host
-admission nor device entry resets published/completed cursors.
+The collector counts payloads copied into host-owned storage and payloads
+explicitly discarded. On each replenish tick, `publish_arena_acks()` advances
+the lane's `completed_payload_count` once those counts cover its published
+watermark. The producer can then reuse its arena space while disk writes
+continue in the background. Each lane's published and completed cursors
+remain monotonic across calls.
 
 Every quantity here is per-thread: each AICPU thread owns its own arena, so
 thread *t* may wrap as soon as thread *t*'s own payloads are on disk. The cursor
@@ -1143,8 +1135,8 @@ Per-thread arena =
 
 ## 8. FAQ and Debug Guide
 
-**No `args_dump/` directory or `args_dump.json` in the output.** Check that
-`--dump-args` was passed; without it the host does not allocate dump storage.
+**No `args_dump/` directory or `args_dump.json` in the output.** Look under
+`recording_<N>/execution_<sequence>/` and check that `--dump-args` was passed.
 An ordinary collector exports files only after receiving at least one record, so the
 same result is expected when the kernel dispatches no arguments or when
 `partial` has no `CoreTaskArgs::dump(...)` markers. Add markers (§3.2), or pass
@@ -1183,15 +1175,16 @@ On a5 raise `PLATFORM_DUMP_RECORDS_PER_BUFFER`; on a2a3 raise
 `PLATFORM_DUMP_BUFFERS_PER_THREAD` and/or
 `PLATFORM_DUMP_READYQUEUE_SIZE`.
 
-**Viewer reports "no `outputs/*/args_dump` directory found".**
-Either the run did not produce one (see first question), or the
-viewer's working directory differs from the run's. Pass the
-explicit dump-dir path to the viewer:
-`python -m simpler_setup.tools.dump_viewer outputs/<case>_<ts>/args_dump`.
+**Viewer reports "no published Args Dump found under outputs/".**
+Check that `args_dump.json` has been published and that you are running
+the viewer from the correct working directory. You can also pass the path
+directly with `python -m simpler_setup.tools.dump_viewer outputs/<case>_<ts>/recording_0/execution_1/args_dump`.
 
 **The run hung (AICore op-timeout / scheduler timeout) — is there
-still a dump?** Yes. The host exports the manifest even though `run()` returns
-the timeout error. Within the selected level's record scope, it contains task
+still a dump?** If the host receives a valid execution end record, it can
+publish a partial dump even when `run()` reports a timeout. Without that
+record, Program data can remain in `recording_<N>/.args_dump/` because the
+host cannot assign an execution sequence. A partial dump can include task
 inputs captured at `BEFORE_DISPATCH`, outputs from tasks that completed before
 the hang, and any recoverable partial output from an in-flight task. This rests
 on the opportunity for the AICPU to detect and dump the hang before a hardware

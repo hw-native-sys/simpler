@@ -270,7 +270,7 @@ public:
     /** Open one lifetime window outside capture; its fixed tag may recur on replay. */
     bool begin_recorded_window(
         uint64_t recording_key, const std::string &output_prefix,
-        const simpler::dfx::scope_stats_runs::CapacityMetadata &capacities
+        const simpler::dfx::scope_stats_runs::CapacityMetadata &capacities, simpler::dfx::RecordingOutput output = {}
     );
     /** After producer stop, settle pool readers; writer failure remains diagnostic loss. */
     int close_recorded_window(uint64_t recording_key);
@@ -609,7 +609,7 @@ private:
         std::optional<DfxExecutionEndRecord> program_execution_end;
         uint64_t recording_key{0};
         std::string output_dir;
-        std::filesystem::path recording_dir;
+        simpler::dfx::RecordingOutput output;
         simpler::dfx::scope_stats_runs::CapacityMetadata capacities;
         // The device bank this run's producer publishes into, held from
         // admission until the host has copied the accounting out of it. Every
@@ -649,7 +649,7 @@ private:
 
     bool open_run_slot(
         uint64_t recording_key, const std::string &output_prefix, simpler::dfx::runs::AdmissionRefusal *why,
-        const simpler::dfx::scope_stats_runs::CapacityMetadata *capacities, bool recorded_window
+        const simpler::dfx::scope_stats_runs::CapacityMetadata *capacities, simpler::dfx::RecordingOutput output
     );
 
     /** `run_close`'s body, wrapped by the boundary's exception guard. */
