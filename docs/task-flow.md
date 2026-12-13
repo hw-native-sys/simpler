@@ -368,8 +368,19 @@ and resident scheduler plan without a common arena header. A retry references th
 retained inputs and commits that plan without copying HOST inputs or invoking
 the callback again. Pending publication and leases move to exactly one Runtime;
 a successful bind cannot be rebound before publication. A backend without plan
-retention rejects a post-callback wait. Terminal failure retires the native
-context before aborting the plan, and an unproven abort retains caller borrows.
+retention rejects a post-callback wait.
+
+On a resource wait the lane keeps the preparation entry alive even after the
+runtime returns the carrier storage. Its address authorizes cancellation of
+that waiting attempt. A raw caller that needs cancellation supplies its own
+distinct `NativeRunDescriptor.wait_owner` object for each attempt and keeps
+it alive through retry or cancellation and any outstanding callbacks.
+A retry disarms the old cancellation when it takes over the saved plan.
+A stale cancellation leaves the current plan and heap lease untouched.
+A matching cancellation refuses to release resources while that slot still
+has a native reservation or execution claim, so the lane retains its borrows.
+Terminal prepare failure rolls back under its own reservation, including
+a heap lease acquired before a plan was saved.
 
 Phase traces drain at each wait so no trace retains a destroyed HostApi. The
 slot's bounded record pool appends retry records and preserves its dropped

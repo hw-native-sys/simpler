@@ -457,11 +457,9 @@ DeviceRunnerBase::RunResourceStaging DeviceRunnerBase::build_run_resources(size_
     }
 
     // Owners that hold their own per-set storage and size it by their own rule:
-    // the wait table takes two entries per set, and the workspace ledger derives
-    // each block's reference capacity from the same count.
+    // the wait table takes two entries per set.
     staged.queued_waits = QueuedStreamWaits::build(granted);
     staged.boundary_marks = RunBoundaryMarks::build(granted);
-    staged.workspace_runs = WorkspaceManager::build(granted);
     staged.arch = build_arch_run_resources(granted);
     return staged;
 }
@@ -492,7 +490,6 @@ void DeviceRunnerBase::commit_run_resources(size_t granted, RunResourceStaging &
     run_boundaries_observed_.commit(std::move(staged.run_boundaries_observed));
     if (queued_waits_ != nullptr) queued_waits_->commit(std::move(staged.queued_waits));
     if (boundary_marks_ != nullptr) boundary_marks_->commit(std::move(staged.boundary_marks));
-    workspace_.commit(std::move(staged.workspace_runs));
     commit_arch_run_resources(std::move(staged.arch));
     // Last: until this is published, no run may name a set in the new tables,
     // and every bound check still answers for the previous grant.
@@ -736,7 +733,7 @@ const char *workspace_refusal_text(WorkspaceManager::AcquireRefusal why) {
     return "this context is not serving workspace requests";
 }
 
-// The run identity this thread's workspace requests belong to. Thread-scoped so
+// The consumer this thread's workspace requests belong to. Thread-scoped so
 // a prepared successor built on another thread cannot be charged to this one.
 using WorkspacePrepareState = DeviceRunnerBase::WorkspacePrepareState;
 simpler::ModuleThreadValue<WorkspacePrepareState *> workspace_selector;
@@ -747,17 +744,19 @@ const WorkspacePrepareState &workspace_prepare_state() {
 }
 }  // namespace
 
-DeviceRunnerBase::PrepareWorkspaceScope::PrepareWorkspaceScope(uint32_t pipeline_slot, std::uint64_t run_epoch) :
+DeviceRunnerBase::PrepareWorkspaceScope::PrepareWorkspaceScope(
+    uint32_t pipeline_slot, const WorkspaceManager::Run &run
+) :
     previous_(active_workspace_plan()) {
     workspace_selector.set(&state_);
-    set_run_identity(pipeline_slot, run_epoch);
+    set_run(pipeline_slot, run);
 }
 DeviceRunnerBase::PrepareWorkspaceScope::~PrepareWorkspaceScope() { workspace_selector.restore(previous_); }
 
-void DeviceRunnerBase::PrepareWorkspaceScope::set_run_identity(
-    uint32_t pipeline_slot, std::uint64_t run_epoch
+void DeviceRunnerBase::PrepareWorkspaceScope::set_run(
+    uint32_t pipeline_slot, const WorkspaceManager::Run &run
 ) noexcept {
-    state_.epoch = run_epoch;
+    state_.run = run;
     state_.pipeline_slot = pipeline_slot;
     state_.region = WorkspaceManager::staging_region(pipeline_slot);
 }
@@ -789,13 +788,7 @@ WorkspaceManager::RegionKey DeviceRunnerBase::workspace_plan_region() noexcept {
 
 void DeviceRunnerBase::record_workspace_claim(void *base, bool was_region_backing) {
     if (base == nullptr || !auto_admission_.enabled() || active_workspace_plan() == nullptr) return;
-    AutoAdmissionState::Claim claim;
-    claim.base = base;
-    claim.region_domain = static_cast<uint32_t>(workspace_prepare_state().region.domain);
-    claim.region_index = workspace_prepare_state().region.index;
-    claim.epoch = workspace_prepare_state().epoch;
-    claim.was_region_backing = was_region_backing;
-    AutoAdmissionState::record_claim(claim);
+    AutoAdmissionState::record_claim({base, workspace_prepare_state().run, was_region_backing});
 }
 
 void DeviceRunnerBase::rollback_workspace_claims() {
@@ -919,12 +912,11 @@ bool DeviceRunnerBase::growth_still_blocked(uint32_t pipeline_slot, AutoAdmissio
     return RunResourceGrowth(workspace_, auto_admission_, view).still_blocked(pipeline_slot, phase);
 }
 
-int DeviceRunnerBase::claim_growth_permission(
-    uint32_t pipeline_slot, std::uint64_t run_epoch, AutoAdmissionState::Phase phase
-) {
+int DeviceRunnerBase::claim_growth_permission(uint32_t pipeline_slot, AutoAdmissionState::Phase phase) {
     if (!auto_admission_.enabled()) return 0;
     RunResourceEndpointView view(this);
-    return RunResourceGrowth(workspace_, auto_admission_, view).claim_permission(pipeline_slot, run_epoch, phase);
+    return RunResourceGrowth(workspace_, auto_admission_, view)
+        .claim_permission(pipeline_slot, workspace_prepare_state().run, phase);
 }
 
 int DeviceRunnerBase::report_growth_refusal(
@@ -949,29 +941,30 @@ GrowthAttempt DeviceRunnerBase::grow_with_one_retry(
         .attempt_with_one_retry(requesting_slot, rollback_before_retry, attempt, ctx);
 }
 
-void DeviceRunnerBase::adopt_run_plan_attempt(uint32_t pipeline_slot, std::uint64_t run_epoch, bool retain_fixed_plan) {
+void DeviceRunnerBase::set_prepare_plan(uint32_t slot, std::shared_ptr<void> plan) {
+    if (slot >= auto_admission_.slots() || slot >= prepare_plans_.size()) return;
+    auto_admission_.begin_plan(slot, workspace_prepare_state().run, AutoAdmissionState::Phase::Planned);
+    auto_admission_.note_plan_stamped(slot);
+    prepare_plans_[slot] = std::move(plan);
+}
+
+WorkspaceManager::Run DeviceRunnerBase::adopt_run_plan_attempt(uint32_t pipeline_slot, bool retain_fixed_plan) {
     if (retain_fixed_plan) auto_admission_.ensure_plan_slots(granted_run_resource_sets_);
-    const uint64_t saved_graph_epoch = auto_admission_.adopt_plan_attempt(pipeline_slot, run_epoch);
-    if (saved_graph_epoch != 0 && saved_graph_epoch != run_epoch) {
-        workspace_.transfer_graph_staging_reference(saved_graph_epoch, run_epoch);
-    }
+    auto run = auto_admission_.adopt_plan_attempt(pipeline_slot);
+    if (!run && workspace_.enabled()) run = std::make_shared<WorkspaceRun>();
+    return run;
 }
 
-void DeviceRunnerBase::release_plan_epoch_refs(uint32_t pipeline_slot, std::uint64_t run_epoch) {
-    if (pipeline_slot >= temporary_storage_.size()) return;
-    const bool automatic = auto_admission_.enabled();
-    const bool has_saved_graph = get_prepare_plan(pipeline_slot) != nullptr;
-    if (!automatic && !has_saved_graph) return;
-    if (automatic) rollback_workspace_claims();
-    // Retry reacquires arena claims. The graph still names both tensor addresses.
-    workspace_.release_unsubmitted_attempt_refs(run_epoch, has_saved_graph);
-    auto_admission_.note_epoch_refs_released(pipeline_slot);
+void DeviceRunnerBase::release_attempt_refs(
+    uint32_t pipeline_slot, const WorkspaceManager::Run &run, const void *wait_owner
+) {
+    if (auto_admission_.enabled()) rollback_workspace_claims();
+    workspace_.release_unsubmitted_attempt_refs(run, get_prepare_plan(pipeline_slot) != nullptr);
+    auto_admission_.note_attempt_refs_released(pipeline_slot, wait_owner);
 }
 
-void DeviceRunnerBase::note_run_resources_proven(uint32_t pipeline_slot, std::uint64_t run_epoch) {
+void DeviceRunnerBase::note_run_resources_proven(uint32_t pipeline_slot) {
     if (auto_admission_.enabled()) {
-        const AutoAdmissionState::SlotPlan plan = auto_admission_.plan(pipeline_slot);
-        if (plan.epoch == run_epoch) auto_admission_.release_growth_token(pipeline_slot);
         RunResourceCost cost;
         if (const RunResourceCost *recorded = run_resource_costs_.find(pipeline_slot); recorded != nullptr)
             cost = *recorded;
@@ -983,43 +976,39 @@ void DeviceRunnerBase::note_run_resources_proven(uint32_t pipeline_slot, std::ui
     auto_admission_.end_plan(pipeline_slot);
 }
 
-int DeviceRunnerBase::abort_run_plan(uint32_t pipeline_slot, std::uint64_t run_epoch) {
-    if (pipeline_slot >= temporary_storage_.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    const AutoAdmissionState::SlotPlan plan = auto_admission_.plan(pipeline_slot);
-    // Already gone, or taken over by a later run: nothing of this epoch's is
-    // held, so the caller's unwind has nothing to do and may say so. Epoch zero
-    // names whatever plan the slot holds, which is what a caller abandoning a
-    // run whose prepare never returned an identity can say.
-    if (plan.phase == AutoAdmissionState::Phase::None) {
-        release_heap_lease(pipeline_slot);
-        return 0;
+int DeviceRunnerBase::abort_run_plan(uint32_t pipeline_slot, const void *wait_owner) {
+    if (wait_owner == nullptr || pipeline_slot >= temporary_storage_.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    // Serialize the handoff with try_reserve_native_run. Detach only the resources
+    // this wait owned so a subsequent prepare can reuse the slot immediately.
+    std::unique_lock<std::mutex> lock(native_run_mu_);
+    if (!auto_admission_.waiting_for(pipeline_slot, wait_owner)) return 0;
+    for (const auto &reservation : native_run_reservations_) {
+        if (reservation.owner != nullptr && reservation.pipeline_slot == pipeline_slot)
+            return PTO_RUNTIME_ERR_INVALID_STATE;
     }
-    if (run_epoch != 0 && plan.epoch != run_epoch) return 0;
-    const std::uint64_t epoch = plan.epoch;
-    // A plan whose run could still have reached the device is not a plan to
-    // unwind: its input staging may be read by device work, so handing the
-    // reference back would let a later growth overwrite bytes in use. The
-    // caller treats this as a failure rather than a clean abandonment.
-    if (native_run_is_live(epoch)) {
-        LOG_ERROR(
-            "abort_run_plan: slot %u still holds a live native run for epoch %llu; its resources are not "
-            "releasable here",
-            pipeline_slot, static_cast<unsigned long long>(epoch)
-        );
-        return PTO_RUNTIME_ERR_INVALID_STATE;
+    for (size_t i = 0; i < active_native_run_count_; ++i) {
+        if (active_native_runs_[i].identity.pipeline_slot == pipeline_slot) return PTO_RUNTIME_ERR_INVALID_STATE;
     }
-    release_heap_lease(pipeline_slot);
-    release_plan_epoch_refs(pipeline_slot, epoch);
-    prepare_plans_[pipeline_slot].reset();
-    if (plan.plan_stamped) {
-        workspace_.abort_graph_staging(epoch);
-        // The slot's saved host plan is grow-only storage the next occupant
-        // reuses, so it is not freed here; what must not survive is the claim
-        // that it describes a usable run.
-        invalidate_graph_staging(pipeline_slot);
-    }
-    auto_admission_.end_plan(pipeline_slot);
+    auto graph = std::move(prepare_plans_[pipeline_slot]);
+    const auto heap = take_heap_lease(pipeline_slot);
+    const auto plan = auto_admission_.end_plan(pipeline_slot);
+    if (plan.plan_stamped) invalidate_graph_staging(pipeline_slot);
+    lock.unlock();
+
+    if (heap.valid()) heap_pool_->release(heap);
+    workspace_.release_unsubmitted_attempt_refs(plan.run, false);
     return 0;
+}
+
+void DeviceRunnerBase::rollback_run_plan(uint32_t pipeline_slot) {
+    // The failed prepare still holds its native reservation. It can own heap
+    // storage before a plan exists, and is the only owner of its thread's claims.
+    release_heap_lease(pipeline_slot);
+    const auto plan = auto_admission_.end_plan(pipeline_slot);
+    if (auto_admission_.enabled() && plan.run && plan.run == workspace_prepare_state().run) rollback_workspace_claims();
+    workspace_.release_unsubmitted_attempt_refs(plan.run, false);
+    prepare_plans_[pipeline_slot].reset();
+    if (plan.plan_stamped) invalidate_graph_staging(pipeline_slot);
 }
 
 int DeviceRunnerBase::reference_bank_arenas(RegionBanks banks, const ArenaRegionRequest *requests, std::size_t count) {
@@ -1037,7 +1026,7 @@ int DeviceRunnerBase::reference_bank_arenas(RegionBanks banks, const ArenaRegion
         // inside it and is not the same value when the platform returns an
         // under-aligned pointer.
         void *const owned = arena->raw_backing();
-        if (workspace_.reference(owned, workspace_prepare_state().epoch)) {
+        if (workspace_.reference(owned, workspace_prepare_state().run)) {
             // The transaction published every region before this ran, so this
             // address is what the region is using now: any earlier generation
             // of it becomes obsolete and its bytes become reclaimable once its
@@ -1049,7 +1038,7 @@ int DeviceRunnerBase::reference_bank_arenas(RegionBanks banks, const ArenaRegion
         // names which one from state this class can already read. Without it a
         // refusal here says only that the region has a block the ledger will
         // not hand back, and not why.
-        const char *why = "its reference slots are full";
+        const char *why = "the workspace consumer could not be registered";
         if (!workspace_.owns(owned)) {
             why = "the ledger no longer holds it";
         } else if (workspace_.block_state(owned) == WorkspaceManager::BlockState::Quarantined) {
@@ -1073,7 +1062,7 @@ void *DeviceRunnerBase::acquire_arena_backing(std::size_t size) {
     // region of every bank would share one pool, and a growing GM heap could be
     // handed the block a still-attached shared-memory region is published at.
     WorkspaceManager::AcquireRefusal why = WorkspaceManager::AcquireRefusal::None;
-    void *base = workspace_.acquire(workspace_prepare_state().region, workspace_prepare_state().epoch, size, &why);
+    void *base = workspace_.acquire(workspace_prepare_state().region, workspace_prepare_state().run, size, &why);
     if (base == nullptr) {
         LOG_ERROR(
             "setup_static_arena: workspace refused %zu bytes for region %u/%u: %s", size,
@@ -1239,7 +1228,7 @@ void *DeviceRunnerBase::reuse_staging(
     std::scoped_lock lock(native_run_mu_, prepared_storage_mutex_);
     WorkspaceManager::RegionKey source;
     void *base = workspace_.reuse_staging(
-        target, workspace_prepare_state().epoch, capacity, source,
+        target, workspace_prepare_state().run, capacity, source,
         [&](uint32_t donor, void *candidate) {
             if (donor != slot &&
                 std::any_of(native_run_reservations_.begin(), native_run_reservations_.end(), [donor](const auto &r) {
@@ -1275,7 +1264,7 @@ int DeviceRunnerBase::acquire_retained_temp(
         // anyway — otherwise a later growth would find no reference and treat
         // those bytes as free to overwrite.
         if (bytes != 0 && workspace_.enabled() && *addr_out != nullptr) {
-            if (!workspace_.reference(*addr_out, workspace_prepare_state().epoch)) {
+            if (!workspace_.reference(*addr_out, workspace_prepare_state().run)) {
                 LOG_ERROR(
                     "acquire_retained_temp: slot %u could not register this run as a consumer of %p", pipeline_slot,
                     *addr_out
@@ -1316,8 +1305,7 @@ int DeviceRunnerBase::acquire_split_staging(
 ) {
     if (input == nullptr || retained == nullptr || input_bytes == 0 || slot >= temporary_storage_.size())
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    const uint64_t epoch = workspace_prepare_state().epoch;
-    if (!workspace_.enabled() || epoch == WorkspaceManager::kContextEpoch) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (!workspace_.enabled() || !workspace_prepare_state().run) return PTO_RUNTIME_ERR_INVALID_STATE;
 
     *retained = nullptr;
     if (retained_bytes != 0) {
@@ -1361,8 +1349,7 @@ int DeviceRunnerBase::grow_staging(
     // growth permission is claimed here rather than at the regions below: a
     // plan that grows its inputs and then its regions is one grower, and
     // without this gate the earliest allocation of all would bypass it.
-    const int permission =
-        claim_growth_permission(pipeline_slot, workspace_prepare_state().epoch, AutoAdmissionState::Phase::Staging);
+    const int permission = claim_growth_permission(pipeline_slot, AutoAdmissionState::Phase::Staging);
     if (permission != 0) return permission;
     // The retry sequence is the growth coordinator's; what belongs here is the
     // attempt itself and how to read its refusal. A degraded ledger publishes
@@ -1378,7 +1365,7 @@ int DeviceRunnerBase::grow_staging(
         WorkspaceManager::AcquireRefusal why{WorkspaceManager::AcquireRefusal::None};
 
         GrowthAttempt allocate() {
-            grown = runner->workspace_.acquire(region, workspace_prepare_state().epoch, bytes, &why, /*exact=*/true);
+            grown = runner->workspace_.acquire(region, workspace_prepare_state().run, bytes, &why, /*exact=*/true);
             return grown != nullptr ? GrowthAttempt::Served : classify_growth_refusal(why);
         }
     } attempt{this, region, bytes, pipeline_slot};
@@ -1812,14 +1799,14 @@ void *DeviceRunnerBase::prepared_heap_base(uint32_t pipeline_slot, uint64_t run_
     return nullptr;
 }
 
+ScratchPool::Lease DeviceRunnerBase::take_heap_lease(uint32_t pipeline_slot) {
+    std::lock_guard<std::mutex> lock(heap_lease_mutex_);
+    if (pipeline_slot >= heap_leases_.size()) return {};
+    return std::exchange(heap_leases_[pipeline_slot], ScratchPool::Lease{});
+}
+
 void DeviceRunnerBase::release_heap_lease(uint32_t pipeline_slot) {
-    ScratchPool::Lease lease;
-    {
-        std::lock_guard<std::mutex> lock(heap_lease_mutex_);
-        if (pipeline_slot >= heap_leases_.size()) return;
-        lease = heap_leases_[pipeline_slot];
-        heap_leases_[pipeline_slot] = {};
-    }
+    const auto lease = take_heap_lease(pipeline_slot);
     if (lease.valid() && heap_pool_) heap_pool_->release(lease);
 }
 
@@ -1888,7 +1875,7 @@ int DeviceRunnerBase::setup_static_arena(
     std::optional<PrepareWorkspaceScope> context_workspace;
     if (active_workspace_plan() == nullptr) {
         try {
-            context_workspace.emplace(0, WorkspaceManager::kContextEpoch);
+            context_workspace.emplace();
         } catch (...) {
             LOG_ERROR("setup_static_arena: context workspace plan initialization failed");
             return PTO_RUNTIME_ERR_INTERNAL;
@@ -1912,9 +1899,7 @@ int DeviceRunnerBase::setup_static_arena(
         set_workspace_plan_region(WorkspaceManager::arena_region(heap_bank, WorkspaceManager::ArenaRegion::GmHeap));
         set_workspace_plan_region_backing(arena_region_backing(heap_bank, 0));
         if (!heap_pool_->covers(gm_heap_size) && auto_admission_.enabled()) {
-            const int permission = claim_growth_permission(
-                pipeline_slot, workspace_prepare_state().epoch, AutoAdmissionState::Phase::Committing
-            );
+            const int permission = claim_growth_permission(pipeline_slot, AutoAdmissionState::Phase::Committing);
             if (permission != 0) return permission;
         }
         struct PoolAttempt {
@@ -1950,7 +1935,7 @@ int DeviceRunnerBase::setup_static_arena(
         if (workspace_.enabled()) {
             const WorkspaceManager::RegionKey region =
                 WorkspaceManager::arena_region(heap_bank, WorkspaceManager::ArenaRegion::GmHeap);
-            if (!workspace_.reference(pool_lease.raw, workspace_prepare_state().epoch)) {
+            if (!workspace_.reference(pool_lease.raw, workspace_prepare_state().run)) {
                 LOG_ERROR(
                     "setup_static_arena: pooled heap %p could not register this run as a consumer", pool_lease.raw
                 );
@@ -2066,10 +2051,8 @@ int DeviceRunnerBase::setup_static_arena(
         if (arena_region_action(requests[i]) == ArenaRegionAction::Replace) needs_growth = true;
     }
     if (needs_growth && auto_admission_.enabled()) {
-        const int permission = claim_growth_permission(
-            workspace_prepare_state().pipeline_slot, workspace_prepare_state().epoch,
-            AutoAdmissionState::Phase::Committing
-        );
+        const int permission =
+            claim_growth_permission(workspace_prepare_state().pipeline_slot, AutoAdmissionState::Phase::Committing);
         if (permission != 0) return permission;
     }
     if (active_workspace_plan()) active_workspace_plan()->last_refusal = WorkspaceManager::AcquireRefusal::None;
@@ -4708,15 +4691,6 @@ int DeviceRunnerBase::prepare_caller_submission(void *owner, PreparedExecution &
     if (!prepared.prepared_resources || !prepared.streams.ready()) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (!caller_device_buffers_.retain_reference(owner, static_cast<uint64_t>(prepared.pipeline_slot) + 1))
         return PTO_RUNTIME_ERR_INVALID_STATE;
-    try {
-        if (!workspace_.preserve_run_record(prepared.pipeline_slot, prepared.identity.run_epoch)) {
-            caller_device_buffers_.release_reference(owner, false);
-            return PTO_RUNTIME_ERR_INVALID_STATE;
-        }
-    } catch (...) {
-        caller_device_buffers_.release_reference(owner, false);
-        throw;
-    }
     prepared.caller_owns_submission = true;
     if (prepared.kernel_args.args.run_result_data_base != 0)
         set_result_retain_evidence(prepared.identity.run_epoch, prepared.pipeline_slot);
@@ -4807,14 +4781,7 @@ int DeviceRunnerBase::retain_prepared_run_resources(
         }
         selected.push_back(region);
     }
-    ScratchPool::Lease heap_lease;
-    {
-        std::lock_guard<std::mutex> lease_lock(heap_lease_mutex_);
-        if (slot < heap_leases_.size()) {
-            heap_lease = heap_leases_[slot];
-            heap_leases_[slot] = {};
-        }
-    }
+    auto heap_lease = take_heap_lease(slot);
     // The set's committed footprint, taken while every source is still named
     // here: the heap lease moves into the published resources below.
     RunResourceCost cost;
@@ -5079,8 +5046,11 @@ int DeviceRunnerBase::close_caller_diagnostics(PreparedExecution &prepared) {
     return rc != 0 ? rc : prepared.caller_dfx_error;
 }
 
-void DeviceRunnerBase::note_workspace_run_fact(const NativeRunIdentity &identity, WorkspaceManager::RunFact fact) {
-    workspace_.note_run_fact(identity.pipeline_slot, identity.run_epoch, fact);
+void DeviceRunnerBase::note_workspace_run_fact(const WorkspaceManager::Run &run, WorkspaceManager::RunFact fact) {
+    workspace_.note_run_fact(run, fact);
+}
+
+void DeviceRunnerBase::note_prepared_run_fact(const NativeRunIdentity &identity, WorkspaceManager::RunFact fact) {
     std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
     for (auto it = prepared_uses_.begin(); it != prepared_uses_.end(); ++it) {
         if (!(it->identity == identity)) continue;
@@ -6670,14 +6640,6 @@ bool DeviceRunnerBase::native_run_active() const {
     return active_native_run_count_ != 0;
 }
 
-bool DeviceRunnerBase::native_run_is_live(std::uint64_t run_epoch) const {
-    std::lock_guard<std::mutex> lk(native_run_mu_);
-    for (size_t i = 0; i < active_native_run_count_; ++i) {
-        if (active_native_runs_[i].identity.run_epoch == run_epoch) return true;
-    }
-    return false;
-}
-
 void DeviceRunnerBase::invalidate_graph_staging(uint32_t pipeline_slot) {
     if (pipeline_slot >= graph_staging_.size()) return;
     // The bytes stay: the block is grow-only storage the slot's next occupant
@@ -6790,9 +6752,9 @@ void DeviceRunnerBase::release_native_run_reservation(const void *owner) {
 }
 
 bool DeviceRunnerBase::retire_run_workspace(
-    uint32_t slot, uint64_t run_epoch, bool retain_host_outputs, void **retired_unmanaged_staging
+    uint32_t slot, const WorkspaceManager::Run &run, bool retain_host_outputs, void **retired_unmanaged_staging
 ) {
-    if (!workspace_.retire_execution(slot, run_epoch)) return false;
+    if (!workspace_.retire_execution(run)) return false;
     if (retired_unmanaged_staging != nullptr) *retired_unmanaged_staging = nullptr;
     if (retain_host_outputs && temporary_storage_[slot]->base != nullptr) {
         // Detach the slot alias while the original preparation keeps its IO

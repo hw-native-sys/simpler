@@ -155,7 +155,7 @@ TEST_F(NativeAdmissionTest, ManualSharedHeapQuotaRefusalReportsResourceUnavailab
     HeapLeaseRunner runner(AdmissionMode::FixedGrant);
     ASSERT_TRUE(runner.set_workspace_limit(64 * kUnit));
     {
-        DeviceRunnerBase::PrepareWorkspaceScope scope(0, 10);
+        DeviceRunnerBase::PrepareWorkspaceScope scope(0, runner.begin_workspace(0));
         EXPECT_EQ(
             runner.setup_static_arena(0, {0, 0, 0}, true, 128 * kUnit, 0, kUnit),
             SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE
@@ -164,23 +164,23 @@ TEST_F(NativeAdmissionTest, ManualSharedHeapQuotaRefusalReportsResourceUnavailab
     EXPECT_EQ(runner.heap_leases(), 0u);
     EXPECT_EQ(runner.heap_allocations(), 0u);
     EXPECT_EQ(runner.charged(), 0u);
-    EXPECT_EQ(runner.abort_run_plan(0, 10), 0);
+    runner.rollback_run_plan(0);
 }
 
 TEST_F(NativeAdmissionTest, FixedHeapCapacityChangePreservesLivePeer) {
     HeapLeaseRunner runner(AdmissionMode::FixedGrant);
     ASSERT_TRUE(runner.set_workspace_limit(160 * kUnit));
     {
-        DeviceRunnerBase::PrepareWorkspaceScope scope(0, 10);
+        DeviceRunnerBase::PrepareWorkspaceScope scope(0, runner.begin_workspace(0));
         ASSERT_EQ(runner.setup_static_arena(0, {0, 0, 0}, true, 64 * kUnit, 0, kUnit), 0);
-        runner.note_run_resources_proven(0, 10);
+        runner.note_run_resources_proven(0);
     }
     void *old = runner.pooled_heap_base();
     std::memset(old, 0x5a, 64 * kUnit);
-    runner.note_workspace_run_fact(NativeRunIdentity{10, 10, 10, 0}, Fact::Launched);
+    runner.note_workspace_run_fact(runner.direct_runs[0], Fact::Launched);
     const auto charged = runner.charged();
     {
-        DeviceRunnerBase::PrepareWorkspaceScope scope(1, 20);
+        DeviceRunnerBase::PrepareWorkspaceScope scope(1, runner.begin_workspace(1));
         EXPECT_EQ(
             runner.setup_static_arena(1, {0, 0, 1}, true, 128 * kUnit, 0, kUnit), PTO_RUNTIME_ERR_INVALID_ARGUMENT
         );
@@ -191,26 +191,26 @@ TEST_F(NativeAdmissionTest, FixedHeapCapacityChangePreservesLivePeer) {
     EXPECT_EQ(runner.charged(), charged);
     const std::vector<unsigned char> expected(64 * kUnit, 0x5a);
     EXPECT_EQ(std::memcmp(old, expected.data(), expected.size()), 0);
-    EXPECT_EQ(runner.abort_run_plan(1, 20), 0);
+    runner.rollback_run_plan(1);
     runner.release_heap_lease(0);
-    runner.retire(0, 10);
+    runner.retire(0);
 }
 
 TEST_F(NativeAdmissionTest, IdleSharedHeapCannotBeResizedOnAnotherSlot) {
     HeapLeaseRunner runner(AdmissionMode::Automatic);
     ASSERT_TRUE(runner.set_workspace_limit(160 * kUnit));
     {
-        DeviceRunnerBase::PrepareWorkspaceScope scope(0, 10);
+        DeviceRunnerBase::PrepareWorkspaceScope scope(0, runner.begin_workspace(0));
         ASSERT_EQ(runner.setup_static_arena(0, {0, 0, 0}, true, 64 * kUnit, 0, kUnit), 0);
-        runner.note_run_resources_proven(0, 10);
+        runner.note_run_resources_proven(0);
     }
     runner.release_heap_lease(0);
-    runner.note_workspace_run_fact(NativeRunIdentity{10, 10, 10, 0}, Fact::NoDeviceSubmission);
-    runner.retire(0, 10);
+    runner.note_workspace_run_fact(runner.direct_runs[0], Fact::NoDeviceSubmission);
+    runner.retire(0);
     ASSERT_EQ(runner.heap_leases(), 0u);
     ASSERT_GT(runner.charged(), 64 * kUnit);
     {
-        DeviceRunnerBase::PrepareWorkspaceScope scope(1, 20);
+        DeviceRunnerBase::PrepareWorkspaceScope scope(1, runner.begin_workspace(1));
         EXPECT_EQ(
             runner.setup_static_arena(1, {0, 0, 1}, true, 128 * kUnit, 0, kUnit), PTO_RUNTIME_ERR_INVALID_ARGUMENT
         );
@@ -218,48 +218,48 @@ TEST_F(NativeAdmissionTest, IdleSharedHeapCannotBeResizedOnAnotherSlot) {
     EXPECT_EQ(runner.heap_leases(), 0u);
     EXPECT_EQ(runner.heap_allocations(), 1u);
     EXPECT_LE(runner.charged(), 160 * kUnit);
-    EXPECT_EQ(runner.abort_run_plan(1, 20), 0);
-    runner.note_workspace_run_fact(NativeRunIdentity{20, 20, 20, 1}, Fact::NoDeviceSubmission);
-    runner.retire(1, 20);
+    runner.rollback_run_plan(1);
+    runner.note_workspace_run_fact(runner.direct_runs[1], Fact::NoDeviceSubmission);
+    runner.retire(1);
 }
 
 TEST_F(NativeAdmissionTest, IdleFixedHeapSurvivesTemporaryAllocationPressure) {
     HeapLeaseRunner runner(AdmissionMode::Automatic);
     ASSERT_TRUE(runner.set_workspace_limit(160 * kUnit));
     {
-        DeviceRunnerBase::PrepareWorkspaceScope scope(0, 10);
+        DeviceRunnerBase::PrepareWorkspaceScope scope(0, runner.begin_workspace(0));
         ASSERT_EQ(runner.setup_static_arena(0, {0, 0, 0}, true, 64 * kUnit, 0, kUnit), 0);
-        runner.note_run_resources_proven(0, 10);
+        runner.note_run_resources_proven(0);
     }
     void *base = runner.pooled_heap_base();
     runner.release_heap_lease(0);
-    runner.note_workspace_run_fact(NativeRunIdentity{10, 10, 10, 0}, Fact::NoDeviceSubmission);
-    runner.retire(0, 10);
+    runner.note_workspace_run_fact(runner.direct_runs[0], Fact::NoDeviceSubmission);
+    runner.retire(0);
     ASSERT_EQ(runner.heap_leases(), 0u);
     {
-        DeviceRunnerBase::PrepareWorkspaceScope scope(1, 20);
+        DeviceRunnerBase::PrepareWorkspaceScope scope(1, runner.begin_workspace(1));
         void *temporary = nullptr;
         size_t capacity = 0;
         EXPECT_NE(runner.acquire_retained_temp(1, 128 * kUnit, &temporary, &capacity), 0);
     }
     EXPECT_EQ(runner.pooled_heap_base(), base);
     EXPECT_EQ(runner.heap_allocations(), 1u);
-    EXPECT_EQ(runner.abort_run_plan(1, 20), 0);
+    runner.rollback_run_plan(1);
 }
 
 TEST_F(NativeAdmissionTest, FixedCapacityPersistsAfterLastPeerRetires) {
     HeapLeaseRunner runner(AdmissionMode::Automatic);
     ASSERT_TRUE(runner.set_workspace_limit(160 * kUnit));
     {
-        DeviceRunnerBase::PrepareWorkspaceScope scope(0, 10);
+        DeviceRunnerBase::PrepareWorkspaceScope scope(0, runner.begin_workspace(0));
         ASSERT_EQ(runner.setup_static_arena(0, {0, 0, 0}, true, 64 * kUnit, 0, kUnit), 0);
-        runner.note_run_resources_proven(0, 10);
+        runner.note_run_resources_proven(0);
     }
     void *old = runner.pooled_heap_base();
     std::memset(old, 0x5a, 64 * kUnit);
-    runner.note_workspace_run_fact(NativeRunIdentity{10, 10, 10, 0}, Fact::Launched);
+    runner.note_workspace_run_fact(runner.direct_runs[0], Fact::Launched);
     {
-        DeviceRunnerBase::PrepareWorkspaceScope scope(1, 20);
+        DeviceRunnerBase::PrepareWorkspaceScope scope(1, runner.begin_workspace(1));
         EXPECT_NE(runner.setup_static_arena(1, {0, 0, 1}, true, 128 * kUnit, 0, kUnit), 0);
     }
     EXPECT_EQ(runner.pooled_heap_base(), old);
@@ -267,19 +267,19 @@ TEST_F(NativeAdmissionTest, FixedCapacityPersistsAfterLastPeerRetires) {
     EXPECT_EQ(runner.heap_allocations(), 1u);
     const std::vector<unsigned char> expected(64 * kUnit, 0x5a);
     EXPECT_EQ(std::memcmp(old, expected.data(), expected.size()), 0);
-    EXPECT_EQ(runner.abort_run_plan(1, 20), 0);
+    runner.rollback_run_plan(1);
     runner.release_heap_lease(0);
-    runner.retire(0, 10);
+    runner.retire(0);
     {
-        DeviceRunnerBase::PrepareWorkspaceScope scope(1, 21);
+        DeviceRunnerBase::PrepareWorkspaceScope scope(1, runner.begin_workspace(1));
         EXPECT_EQ(
             runner.setup_static_arena(1, {0, 0, 1}, true, 128 * kUnit, 0, kUnit), PTO_RUNTIME_ERR_INVALID_ARGUMENT
         );
     }
     EXPECT_EQ(runner.heap_allocations(), 1u);
-    EXPECT_EQ(runner.abort_run_plan(1, 21), 0);
-    runner.note_workspace_run_fact(NativeRunIdentity{21, 21, 21, 1}, Fact::NoDeviceSubmission);
-    runner.retire(1, 21);
+    runner.rollback_run_plan(1);
+    runner.note_workspace_run_fact(runner.direct_runs[1], Fact::NoDeviceSubmission);
+    runner.retire(1);
 }
 
 TEST_F(NativeAdmissionTest, FailedPrepareReturnsHeapLeaseBesideLivePeer) {
@@ -299,11 +299,11 @@ TEST_F(NativeAdmissionTest, FailedPrepareReturnsHeapLeaseBesideLivePeer) {
     EXPECT_EQ(runner.heap_leases(), 0u);
     ASSERT_EQ(runner.setup_static_arena(1, {0, 0, 1}, true, test_heap_capacity(), 0, 4096), 0);
     EXPECT_EQ(runner.heap_allocations(), 1u);
-    EXPECT_EQ(runner.abort_run_plan(1, 0), 0);
+    runner.rollback_run_plan(1);
     EXPECT_EQ(runner.heap_leases(), 0u);
 }
 
-TEST_F(NativeAdmissionTest, PlanlessAbortReturnsOnlyTheUnpublishedHeapLease) {
+TEST_F(NativeAdmissionTest, LateAbortCannotReleaseANewUnpublishedHeapLease) {
     HeapLeaseRunner runner(AdmissionMode::FixedGrant);
     Attempt peer(runner, 0, 10);
     ASSERT_EQ(peer.prepare(), 0);
@@ -316,7 +316,10 @@ TEST_F(NativeAdmissionTest, PlanlessAbortReturnsOnlyTheUnpublishedHeapLease) {
     EXPECT_EQ(runner.prepared_heap_base(0, 11), nullptr);
     runner.enable_automatic_admission();
     ASSERT_EQ(runner.plan(1).phase, AutoAdmissionState::Phase::None);
-    ASSERT_EQ(runner.abort_run_plan(1, 20), 0);
+    const NativeRunDescriptor previous{};
+    ASSERT_EQ(simpler_abort_run_plan_ctx(&runner, 1, &previous), 0);
+    EXPECT_EQ(runner.heap_leases(), 2u);
+    runner.release_heap_lease(1);
     EXPECT_EQ(runner.heap_leases(), 1u);
     EXPECT_EQ(runner.prepared_heap_base(0, 10), peer_heap);
     ASSERT_EQ(simpler_finalize_run(&runner, peer.storage), 0);
@@ -332,7 +335,7 @@ TEST_F(NativeAdmissionTest, ReplacingSlotHeapLeaseKeepsFixedAllocation) {
     ASSERT_EQ(runner.setup_static_arena(0, {0, 0, 0}, true, 4096, 0, 4096), 0);
     EXPECT_EQ(runner.heap_leases(), 1u);
     EXPECT_EQ(runner.heap_allocations(), 1u);
-    EXPECT_EQ(runner.abort_run_plan(0, 0), 0);
+    runner.rollback_run_plan(0);
     EXPECT_EQ(runner.heap_leases(), 0u);
 }
 
@@ -357,28 +360,28 @@ TEST_F(NativeAdmissionTest, CallbackRejectsAnotherContextBeforeChangingItsRunSta
         EXPECT_EQ(control().allocations, allocations);
         EXPECT_EQ(inner_runner.reservations(), 0u);
         EXPECT_EQ(inner_runner.charged(), 0u);
-        EXPECT_EQ(inner_runner.plan(2).epoch, 0u);
+        EXPECT_EQ(inner_runner.plan(2).wait_owner, nullptr);
         EXPECT_EQ(inner_runner.plan(2).phase, AutoAdmissionState::Phase::None);
         EXPECT_EQ(inner_runner.get_prepare_plan(2), nullptr);
         EXPECT_EQ(outer_runner.reservations(), 1u);
-        EXPECT_EQ(outer_runner.plan(1).epoch, 20u);
-        EXPECT_TRUE(outer_runner.holds_epoch(20));
+        EXPECT_NE(outer_runner.plan(1).run, nullptr);
+        EXPECT_TRUE(outer_runner.holds(outer_runner.plan(1).run));
     };
     ASSERT_EQ(outer.prepare(), 0);
     EXPECT_TRUE(entered);
     EXPECT_EQ(callbacks, 1);
     EXPECT_NE(outer_runner.pooled_heap(1), nullptr);
     EXPECT_TRUE(outer_runner.arena_referenced(outer.descriptor.arena_bank, 2));
-    EXPECT_TRUE(outer_runner.holds_epoch(20));
-    EXPECT_FALSE(outer_runner.holds_epoch(30));
+    EXPECT_TRUE(outer_runner.holds(outer.workspace));
+    EXPECT_EQ(outer_runner.workspace_live_consumers(), 1u);
     ASSERT_EQ(simpler_finalize_run(&outer_runner, outer.storage), 0);
-    EXPECT_FALSE(outer_runner.holds_epoch(20));
+    EXPECT_FALSE(outer_runner.holds(outer.workspace));
     // The same request remains usable after the outer prepare has returned.
     ASSERT_EQ(inner.prepare(), 0);
     EXPECT_EQ(callbacks, 2);
-    EXPECT_TRUE(inner_runner.holds_epoch(30));
+    EXPECT_TRUE(inner_runner.holds(inner.workspace));
     ASSERT_EQ(simpler_finalize_run(&inner_runner, inner.storage), 0);
-    EXPECT_FALSE(inner_runner.holds_epoch(30));
+    EXPECT_FALSE(inner_runner.holds(inner.workspace));
     EXPECT_EQ(accepted, 73);  // neither request launched
 }
 
@@ -397,7 +400,7 @@ TEST_F(NativeAdmissionTest, CallbackRejectsSameContextBeforeConstructingAnotherR
         EXPECT_EQ(std::memcmp(inner.storage, untouched.data(), untouched.size()), 0);
         EXPECT_EQ(runner.reservations(), 1u);
         EXPECT_EQ(runner.plan(2).phase, AutoAdmissionState::Phase::None);
-        EXPECT_EQ(runner.plan(1).epoch, 20u);
+        EXPECT_NE(runner.plan(1).run, nullptr);
     };
     ASSERT_EQ(outer.prepare(), 0);
     EXPECT_TRUE(entered);
@@ -421,15 +424,15 @@ TEST_F(NativeAdmissionTest, CallbackExceptionUnwindsOuterOwnershipAndAllowsTheNe
     EXPECT_TRUE(inner.empty());
     EXPECT_EQ(outer_runner.reservations(), 0u);
     EXPECT_EQ(inner_runner.reservations(), 0u);
-    EXPECT_FALSE(outer_runner.holds_epoch(20));
+    EXPECT_EQ(outer_runner.workspace_live_consumers(), 0u);
     EXPECT_FALSE(outer_runner.plan(1).holds_token);
     EXPECT_EQ(outer_runner.get_prepare_plan(1), nullptr);
     ASSERT_EQ(inner.prepare(), 0);
     ASSERT_EQ(simpler_finalize_run(&inner_runner, inner.storage), 0);
     outer.descriptor.run_epoch = 21;
     ASSERT_EQ(outer.prepare(), 0);
-    EXPECT_TRUE(outer_runner.holds_epoch(21));
-    EXPECT_FALSE(outer_runner.holds_epoch(20));
+    EXPECT_TRUE(outer_runner.holds(outer.workspace));
+    EXPECT_EQ(outer_runner.workspace_live_consumers(), 1u);
 }
 
 TEST_F(NativeAdmissionTest, ReservedPrepareExcludesAWarmConsumerBeforeTrimmingItsIdleBank) {
@@ -478,7 +481,7 @@ TEST_F(NativeAdmissionTest, ReservedPrepareExcludesAWarmConsumerBeforeTrimmingIt
     ASSERT_EQ(warm_consumer.prepare(), 0);
     EXPECT_NE(runner.retained_temp_addr(2), 0u);
     EXPECT_TRUE(runner.arena_referenced(warm_consumer.descriptor.arena_bank, 2));
-    EXPECT_TRUE(runner.holds_epoch(30));
+    EXPECT_TRUE(runner.holds(warm_consumer.workspace));
 }
 
 TEST_F(NativeAdmissionTest, AnotherThreadCanPrepareADifferentContextWhileTheCallbackWaits) {
@@ -493,25 +496,25 @@ TEST_F(NativeAdmissionTest, AnotherThreadCanPrepareADifferentContextWhileTheCall
             Attempt attempt(other_runner, 2, 30);
             const int rc = attempt.prepare();
             if (rc == 0) {
-                EXPECT_TRUE(other_runner.holds_epoch(30));
+                EXPECT_TRUE(other_runner.holds(attempt.workspace));
                 EXPECT_EQ(simpler_finalize_run(&other_runner, attempt.storage), 0);
             }
             return rc;
         });
         EXPECT_EQ(other.get(), 0);
-        EXPECT_EQ(outer_runner.plan(1).epoch, 20u);
+        EXPECT_NE(outer_runner.plan(1).run, nullptr);
     };
     ASSERT_EQ(outer.prepare(), 0);
     EXPECT_TRUE(entered);
     EXPECT_EQ(callbacks, 2);
     EXPECT_TRUE(outer_runner.arena_referenced(outer.descriptor.arena_bank, 2));
-    EXPECT_FALSE(other_runner.holds_epoch(30));
+    EXPECT_EQ(other_runner.workspace_live_consumers(), 0u);
 }
 
 TEST_F(NativeAdmissionTest, RealHbgCallbackAndOwnedInputsSurviveNativeParkExactlyOnce) {
     Runner runner;
-    ASSERT_EQ(staging(runner, 0, 10, 20 * kUnit), 0);
-    launched(runner, 0, 10);
+    ASSERT_EQ(staging(runner, 0, 20 * kUnit), 0);
+    launched(runner, 0);
     refuse_after_callback = true;
     Attempt candidate(runner, 1, 20);
     diagnostics(candidate);
@@ -531,7 +534,7 @@ TEST_F(NativeAdmissionTest, RealHbgCallbackAndOwnedInputsSurviveNativeParkExactl
     const std::vector<uint8_t> original(owned, owned + candidate.bytes.size());
     EXPECT_EQ(original, candidate.bytes);
     std::fill(candidate.bytes.begin(), candidate.bytes.end(), 0x42);
-    runner.retire(0, 10);
+    runner.retire(0);
     control().ceiling = std::numeric_limits<size_t>::max();
     candidate.descriptor.run_epoch = 21;
     auto resumed = std::async(std::launch::async, [&] {
@@ -887,8 +890,8 @@ TEST_F(NativeAdmissionTest, FinalizeWaitBindRefusalKeepsUrmaRunRetryable) {
 TEST_F(NativeAdmissionTest, RealHbgCallbackSurvivesNativeParkAndAicpuSubmissionFailureExactlyOnce) {
     auto owned_runner = make_fenced_completion_runner(-88);
     Runner &runner = *owned_runner;
-    ASSERT_EQ(staging(runner, 0, 10, 20 * kUnit), 0);
-    launched(runner, 0, 10);
+    ASSERT_EQ(staging(runner, 0, 20 * kUnit), 0);
+    launched(runner, 0);
     refuse_after_callback = true;
     Attempt candidate(runner, 1, 20);
     diagnostics(candidate);
@@ -900,7 +903,7 @@ TEST_F(NativeAdmissionTest, RealHbgCallbackSurvivesNativeParkAndAicpuSubmissionF
     const auto staging_address = runner.retained_temp_addr(1);
     EXPECT_TRUE(runner.plan(1).plan_stamped);
     EXPECT_EQ(runner.reservations(), 0u);
-    runner.retire(0, 10);
+    runner.retire(0);
     control().ceiling = std::numeric_limits<size_t>::max();
     candidate.descriptor.run_epoch = 21;
     ASSERT_EQ(candidate.prepare(), 0);
@@ -920,15 +923,15 @@ TEST_F(NativeAdmissionTest, RealHbgCallbackSurvivesNativeParkAndAicpuSubmissionF
 
 TEST_F(NativeAdmissionTest, CloseOwnsTheSavedGraphAfterItsCallback) {
     Runner runner;
-    ASSERT_EQ(staging(runner, 0, 10, 20 * kUnit), 0);
-    launched(runner, 0, 10);
+    ASSERT_EQ(staging(runner, 0, 20 * kUnit), 0);
+    launched(runner, 0);
     refuse_after_callback = true;
     Attempt candidate(runner, 1, 20);
     ASSERT_EQ(candidate.prepare(), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
     std::weak_ptr<void> owner = runner.get_prepare_plan(1);
     ASSERT_FALSE(owner.expired());
     EXPECT_EQ(callbacks, 1);
-    runner.retire(0, 10);
+    runner.retire(0);
     ASSERT_EQ(finalize_device(&runner), 0);
     EXPECT_TRUE(owner.expired());
     EXPECT_EQ(runner.charged(), 0u);
@@ -944,7 +947,7 @@ TEST_F(NativeAdmissionTest, UnsupportedArgsDumpReleasesExactAttemptBeforeValidRu
     EXPECT_EQ(callbacks, 0);
     EXPECT_EQ(control().allocations, allocations);
     EXPECT_EQ(runner.reservations(), 0u);
-    EXPECT_FALSE(runner.holds_epoch(10));
+    EXPECT_EQ(runner.workspace_live_consumers(), 0u);
     EXPECT_EQ(runner.plan(0).phase, AutoAdmissionState::Phase::None);
     Runner other;
     EXPECT_FALSE(consume_released_preparation(rejected.storage, get_runtime_size(), &other));
@@ -955,7 +958,7 @@ TEST_F(NativeAdmissionTest, UnsupportedArgsDumpReleasesExactAttemptBeforeValidRu
     ASSERT_EQ(simpler_run(&runner, next.storage, 1, &next.args, &next.config, &next.descriptor), 0);
     EXPECT_EQ(callbacks, 1);
     EXPECT_TRUE(next.empty());
-    EXPECT_FALSE(runner.holds_epoch(20));
+    EXPECT_EQ(runner.workspace_live_consumers(), 0u);
     char error[256]{};
     EXPECT_EQ(simpler_flush_diagnostics_ctx(&runner, 1000, error, sizeof(error)), 0) << error;
     EXPECT_EQ(finalize_device(&runner), 0);
@@ -973,8 +976,8 @@ TEST_F(NativeAdmissionTest, UnsupportedArgsDumpCannotReplaceLiveCarrierOrItsEpoc
     EXPECT_EQ(live.prepare(), PTO_RUNTIME_ERR_INTERNAL);
     EXPECT_EQ(std::memcmp(before.data(), live.storage, before.size()), 0);
     EXPECT_FALSE(live.consume_release());
-    EXPECT_TRUE(runner.holds_epoch(10));
-    EXPECT_FALSE(runner.holds_epoch(20));
+    EXPECT_TRUE(runner.holds(live.workspace));
+    EXPECT_EQ(runner.workspace_live_consumers(), 1u);
     EXPECT_EQ(runner.reservations(), 1u);
     EXPECT_EQ(simpler_finalize_run(&runner, live.storage), 0);
 }
@@ -992,7 +995,7 @@ TEST_F(NativeAdmissionTest, RecursiveUnsupportedArgsDumpDoesNotAcquireOrCertifyA
         EXPECT_TRUE(inner.empty());
         EXPECT_FALSE(inner.consume_release());
         EXPECT_EQ(runner.reservations(), 1u);
-        EXPECT_FALSE(runner.holds_epoch(20));
+        EXPECT_EQ(runner.workspace_live_consumers(), 1u);
     };
     ASSERT_EQ(outer.prepare(), 0);
     EXPECT_TRUE(entered);

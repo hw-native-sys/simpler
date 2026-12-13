@@ -222,7 +222,13 @@ public:
             return b.runtime_pool->arena.total_size();
         }
     }
-    bool holds_epoch(uint64_t epoch) const { return workspace_.holds_references(epoch); }
+    bool holds(const WorkspaceManager::Run &run) const { return workspace_.holds_references(run); }
+
+    // Low-level staging and arena tests prepare directly without a native context.
+    WorkspaceManager::Run begin_workspace(uint32_t slot) {
+        return direct_runs[slot] = adopt_run_plan_attempt(slot, false);
+    }
+    std::array<WorkspaceManager::Run, 16> direct_runs{};
     bool arena_referenced(uint32_t bank, size_t region) const {
         void *backing = arena_region_backing(bank, region);
         return backing != nullptr && workspace_.block_state(backing) == WorkspaceManager::BlockState::Referenced;
@@ -235,11 +241,11 @@ public:
             n += r.owner != nullptr;
         return n;
     }
-    void retire(uint32_t slot, uint64_t epoch) {
+    void retire(uint32_t slot) {
         for (auto fact :
              {Fact::DrainAttempted, Fact::DrainProvedComplete, Fact::CopybackReturned, Fact::BindingsReleased,
               Fact::ContextDestroyed})
-            note_workspace_run_fact(NativeRunIdentity{epoch, epoch, epoch, slot}, fact);
+            note_workspace_run_fact(direct_runs[slot], fact);
     }
     void stop_serving() { workspace_.enter_closed(); }
 
@@ -276,10 +282,16 @@ struct Attempt {
         else if (magic != 0) EXPECT_EQ(simpler_finalize_run(&runner, storage), 0);
         ::operator delete(storage, std::align_val_t(get_runtime_alignment()));
     }
-    int prepare() {
+    int prepare(NativeRunDescriptor *attempt = nullptr) {
         runner.note_result_epoch(descriptor.pipeline_slot, descriptor.run_epoch);
         auto prepare_run = caller_owned ? simpler_prepare_caller_run : simpler_prepare_run;
-        return prepare_run(&runner, storage, 1, &args, &config, &descriptor);
+        if (attempt) {
+            *attempt = descriptor;
+            attempt->wait_owner = attempt;
+        }
+        const int rc = prepare_run(&runner, storage, 1, &args, &config, attempt ? attempt : &descriptor);
+        if (rc == 0) workspace = static_cast<const NativeRunContext<DeviceRunnerBase> *>(storage)->workspace;
+        return rc;
     }
     bool consume_release() { return consume_released_preparation(storage, get_runtime_size(), &runner); }
     bool empty() const {
@@ -288,6 +300,7 @@ struct Attempt {
         return magic == 0;
     }
     Runner &runner;
+    WorkspaceManager::Run workspace;
     bool caller_owned{false};
     void *storage;
     std::vector<uint8_t> bytes;
@@ -322,15 +335,15 @@ protected:
         std::strncpy(attempt.config.output_prefix, diagnostic_path.c_str(), sizeof(attempt.config.output_prefix) - 1);
     }
     std::string diagnostic_path;
-    static int staging(Runner &r, uint32_t slot, uint64_t epoch, size_t bytes) {
-        DeviceRunnerBase::PrepareWorkspaceScope plan(slot, epoch);
+    static int staging(Runner &r, uint32_t slot, size_t bytes) {
+        DeviceRunnerBase::PrepareWorkspaceScope plan(slot, r.begin_workspace(slot));
         void *ptr = nullptr;
         size_t capacity = 0;
         return r.acquire_retained_temp(slot, bytes, &ptr, &capacity);
     }
-    static void launched(Runner &r, uint32_t slot, uint64_t epoch) {
-        r.note_run_resources_proven(slot, epoch);
-        r.note_workspace_run_fact(NativeRunIdentity{epoch, epoch, epoch, slot}, Fact::Launched);
+    static void launched(Runner &r, uint32_t slot) {
+        r.note_run_resources_proven(slot);
+        r.note_workspace_run_fact(r.direct_runs[slot], Fact::Launched);
     }
 };
 

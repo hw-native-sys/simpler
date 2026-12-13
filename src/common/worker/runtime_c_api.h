@@ -265,6 +265,14 @@ typedef struct NativeRunDescriptor {
     NativeRunProvenance provenance;
     /** This execution's immutable CCU controls for AICPU READY admission. Zero without CCU. */
     uint64_t ccu_workspace_addr;
+    /**
+     * Optional owner of this attempt's RESOURCE_WAIT cancellation. Supply a
+     * distinct object per attempt and keep it alive through cancellation or
+     * retry and until all callbacks using it return. Neither the descriptor
+     * nor runtime storage is distinct across retries. Only the address is
+     * compared. Leave null if the caller only retries or closes the context.
+     */
+    const void *wait_owner;
 } NativeRunDescriptor;
 
 /**
@@ -785,19 +793,13 @@ int simpler_enable_automatic_admission_ctx(DeviceContextHandle ctx);
 uint32_t simpler_admissible_run_resource_sets_ctx(DeviceContextHandle ctx);
 
 /**
- * Give up every resource a saved plan on `pipeline_slot` still holds, and
- * forget the plan.
- *
- * The one entry an abandonment uses for a run whose prepare asked to wait: such
- * a run holds its input staging reference, the context's growth permission and
- * whatever its in-flight transaction staged, none of which an unprepared run
- * holds. Idempotent — a slot with no plan for this epoch reports success.
- *
- * @return 0 when the slot holds no plan for `run_epoch` afterwards,
- *         PTO_RUNTIME_ERR_INVALID_STATE when the run could still have reached
- *         the device, so its borrows must not be handed back here
+ * Cancel only a parked prepare for the supplied non-null wait_owner.
+ * A retry takes over its saved plan and disarms the previous cancellation.
+ * A late or repeated cancellation returns success without disturbing another
+ * attempt. A live reservation or execution on the matching slot prevents
+ * cancellation and returns PTO_RUNTIME_ERR_INVALID_STATE.
  */
-int simpler_abort_run_plan_ctx(DeviceContextHandle ctx, uint32_t pipeline_slot, uint64_t run_epoch);
+int simpler_abort_run_plan_ctx(DeviceContextHandle ctx, uint32_t pipeline_slot, const void *wait_owner);
 
 /**
  * Publish every diagnostic run this context has closed, then report.

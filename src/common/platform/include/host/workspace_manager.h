@@ -18,19 +18,30 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <unordered_set>
 #include <vector>
-#include <unordered_map>
 
-#include "run_resource_arena.h"
 #include "runtime_c_api.h"
+
+// The native context and any parked graph share this record. Blocks and
+// admission wait sets keep only the facts alive after a context relinquishes
+// its slot. The manager serializes all access to the facts.
+class WorkspaceRun {
+    friend class WorkspaceManager;
+    bool launched{false};
+    bool drain_proved{false};
+    bool no_submission{false};
+    bool copyback_returned{false};
+    bool bindings_released{false};
+    bool context_destroyed{false};
+};
 
 /**
  * One budget and one ownership ledger for the workspace regions of a device
  * runtime context: HOST argument staging and the pooled arena regions (GM heap,
  * GM shared memory, prebuilt runtime arena).
  *
- * Off unless a caller configures a finite budget. While off, every consumer
- * allocates exactly as it did before and this class holds nothing.
+ * A context may enable ownership tracking with or without a finite budget.
  *
  * What it owns once on: the backing blocks. A consumer holds the right to use a
  * region of a block, not the right to release it. Two questions are kept apart,
@@ -54,13 +65,9 @@
  *     so it survives run retirement. A region that publishes an address
  *     outside the ledger must detach before its idle backing can fund another
  *     region's growth.
- *   - a **run reference** is one executing run's claim on a block, identified by
- *     its run epoch. Only these decide whether a close must wait.
- *
- * Epoch 0 is not a run: it is the context itself, which is what the eager
- * device initialization allocates under. Recording it as a run reference would
- * leave a consumer that no run can ever finish, so it names a current backing
- * and nothing else.
+ *   - a **run reference** keeps one consumer's facts alive through slot reuse.
+ *     Only these references decide whether a close must wait. Prewarm passes
+ *     an empty handle because its backing belongs to the context.
  *
  * An **obsolete generation** — a block its region has since republished
  * elsewhere, or given up without republishing at all, with no run reference
@@ -200,54 +207,15 @@ public:
         ContextDestroyed = 6,
     };
 
-    // Reserve the ordinary pipeline's reference slots up front. Shared blocks
-    // grow their host ledger when more original runs outlive slot reuse.
-    size_t max_block_refs() const { return runs_.size() + 2; }
-
-    /** The identity workspace requests made outside any run belong to. */
-    static constexpr uint64_t kContextEpoch = 0;
+    using Run = std::shared_ptr<WorkspaceRun>;
 
     WorkspaceManager() = default;
     WorkspaceManager(const WorkspaceManager &) = delete;
     WorkspaceManager &operator=(const WorkspaceManager &) = delete;
 
-    /** What one run has reported about its own retirement, per granted set. */
-    struct RunRecord {
-        uint64_t epoch{0};
-        bool launched{false};
-        bool drain_attempted{false};
-        bool drain_proved{false};
-        bool no_submission{false};
-        bool copyback_returned{false};
-        bool bindings_released{false};
-        bool context_destroyed{false};
-    };
-
-    using Storage = std::vector<RunRecord>;
-
-    /** Build per-set fact records for the grant, detached. May throw; mutates nothing. */
-    static Storage build(size_t granted) { return Storage(granted); }
-
-    /**
-     * Whether the fact records may be replaced at all.
-     *
-     * Refused once any run has reported a fact or any block exists: a record is
-     * found by the set index its run holds, and a block's reference capacity is
-     * derived from the same count.
-     */
     bool grant_is_replaceable() const {
         std::scoped_lock lk(mu_);
-        if (!blocks_.empty()) return false;
-        for (const RunRecord &r : runs_) {
-            if (r.epoch != 0) return false;
-        }
-        return true;
-    }
-
-    /** Adopt built records. Never throws, so a multi-owner grant cannot half-apply. */
-    void commit(Storage &&built) noexcept {
-        std::scoped_lock lk(mu_);
-        runs_.swap(built);
+        return blocks_.empty() && !started_;
     }
 
     /**
@@ -331,15 +299,13 @@ public:
      * budget, or whose device allocation fails, leaves every published address,
      * capacity and reference exactly as it found them and returns nullptr.
      *
-     * @param slot       pipeline slot this plan belongs to
-     * @param run_epoch  process-unique identity of the run making the plan
+     * A null run reserves the context's own backing during prewarm.
      */
-    void *acquire(
-        const RegionKey &region, uint64_t run_epoch, size_t bytes, AcquireRefusal *why = nullptr, bool exact = false
-    ) {
+    void *
+    acquire(const RegionKey &region, const Run &run, size_t bytes, AcquireRefusal *why = nullptr, bool exact = false) {
         std::scoped_lock lk(mu_);
         if (why != nullptr) *why = AcquireRefusal::None;
-        if (!enabled_ || bytes == 0) return refuse(why, AcquireRefusal::NotServing);
+        if (!enabled_ || bytes == 0 || finished(run)) return refuse(why, AcquireRefusal::NotServing);
         if (admission_ != Admission::Open && admission_ != Admission::DrainOnly) {
             return refuse(why, AcquireRefusal::NotServing);
         }
@@ -352,8 +318,8 @@ public:
             if (region == execution_input_region() && !b.current) continue;
             if (b.quarantined || b.release_unconfirmed) continue;
             if (b.bytes < bytes || (exact && b.bytes != bytes)) continue;
-            if (b.ref_count != 0 || b.prepared_references()) continue;  // capacity is not permission
-            if (!add_ref(b, run_epoch, max_block_refs())) return refuse(why, AcquireRefusal::NotServing);
+            if (!b.refs.empty() || b.prepared_references()) continue;  // capacity is not permission
+            if (!add_ref(b, run)) return refuse(why, AcquireRefusal::NotServing);
             // Handed out as this region's backing, so it stops being an
             // obsolete generation now rather than at publication: between the
             // two, growth elsewhere must not reclaim the block this plan is
@@ -361,7 +327,7 @@ public:
             b.current = true;
             return b.base;
         }
-        return publish_new_block(region, run_epoch, bytes, why);
+        return publish_new_block(region, run, bytes, why);
     }
 
     /**
@@ -373,14 +339,9 @@ public:
      * contents as free to overwrite. Reuse has to register ownership for the
      * same reason a fresh allocation does.
      *
-     * `kContextEpoch` records no reference: it says the context, not a run, is
-     * using its own current backing. The ownership and quarantine checks still
-     * apply, so a caller's failure path stays truthful.
-     *
-     * @return false when `base` is not a live block of this manager, or when
-     *         its reference table is full — a refusal, never a silent drop
+     * Prewarm validates the backing but attaches no consumer.
      */
-    bool reference(void *base, uint64_t run_epoch) {
+    bool reference(void *base, const Run &run) {
         std::scoped_lock lk(mu_);
         Block *b = find_locked(base);
         // Quarantined and release-unconfirmed are both refused, and for the
@@ -389,9 +350,7 @@ public:
         // storage whose free was attempted and failed would let a run write
         // where the platform may already have reclaimed.
         if (b == nullptr || b->quarantined || b->release_unconfirmed) return false;
-        // Caller-owned runs keep a ledger row after their submission slot is reused.
-        // A shared allocation may have one such reader per outstanding run.
-        return add_ref(*b, run_epoch, max_block_refs() + observation_runs_.size());
+        return !finished(run) && add_ref(*b, run);
     }
 
     /**
@@ -451,13 +410,20 @@ public:
      * the pool, keeps its bytes charged, and becomes reusable only once no
      * reference is left.
      *
-     * @return true when `base` is a block this manager owns
+     * Rollback can also relinquish a provisional publication. Test ownership
+     * and detach under one lock so a late rollback cannot unpublish an address
+     * the allocator has already handed to another consumer.
      */
-    bool release_ref(void *base, uint64_t run_epoch) {
+    bool release_ref(void *base, const Run &run, bool unpublish = false) {
         std::scoped_lock lk(mu_);
         Block *b = find_locked(base);
-        if (b == nullptr) return false;
-        drop_ref(*b, run_epoch);
+        if (!b) return false;
+        if (run) {
+            if (!drop_ref(*b, run)) return false;
+        } else if (!b->refs.empty()) {
+            return false;
+        }
+        if (unpublish) b->current = false;
         return true;
     }
 
@@ -465,11 +431,11 @@ public:
     // assigns the smallest suitable block. Equal capacities are interchangeable.
     template <typename CanDonate>
     void *reuse_staging(
-        RegionKey target, uint64_t epoch, size_t &bytes, RegionKey &source, CanDonate can_donate,
+        RegionKey target, const Run &run, size_t &bytes, RegionKey &source, CanDonate can_donate,
         void *exclude = nullptr, void **deferred = nullptr
     ) {
         std::scoped_lock lk(mu_);
-        if (!enabled_ || degraded_ || admission_ == Admission::Closed || epoch == kContextEpoch) return nullptr;
+        if (!enabled_ || degraded_ || admission_ == Admission::Closed || !run || finished(run)) return nullptr;
         Block *best = nullptr;
         for (Block &block : blocks_) {
             if (block.bytes < bytes || block.base == exclude || (best && block.bytes >= best->bytes) ||
@@ -489,29 +455,11 @@ public:
             best->prepared_reference.reset();
             return nullptr;
         }
-        if (!add_ref(*best, epoch, max_block_refs())) return nullptr;
+        if (!add_ref(*best, run)) return nullptr;
         if (!(source == target)) best->prepared_reference.reset();
         best->region = target;
         bytes = best->bytes;
         return best->base;
-    }
-
-    // A saved graph carries its tensor addresses across prepare attempts.
-    void transfer_graph_staging_reference(uint64_t from_epoch, uint64_t to_epoch) {
-        std::scoped_lock lk(mu_);
-        for (Block &block : blocks_) {
-            if (block.region.domain == Domain::ExecScratch) continue;
-            auto end = block.refs.begin() + block.ref_count;
-            auto ref = std::find(block.refs.begin(), end, from_epoch);
-            if (ref != end) *ref = to_epoch;
-        }
-    }
-
-    // Called only for an unsubmitted attempt whose graph has been discarded.
-    void abort_graph_staging(uint64_t epoch) {
-        std::scoped_lock lk(mu_);
-        for (Block &block : blocks_)
-            if (block.region.domain != Domain::ExecScratch) drop_ref(block, epoch);
     }
 
     void detach_idle_execution_inputs() {
@@ -573,57 +521,26 @@ public:
      * fact records on purpose — a run that acquired workspace and has reported
      * nothing yet still holds it, and a retired run has already dropped them.
      */
-    bool holds_references(uint64_t run_epoch) const {
+    bool holds_references(const Run &run) const {
         std::scoped_lock lk(mu_);
-        return references_run(run_epoch);
+        return std::any_of(blocks_.begin(), blocks_.end(), [&](const Block &b) {
+            return !b.released && b.holds(run);
+        });
     }
 
-    /**
-     * Run epochs whose retirement can return managed storage to this allocator.
-     *
-     * Every block here is charged against one device allocator, so a holder of
-     * any region holds bytes this request can receive — which is why the
-     * regions a plan is short of do not narrow this. A predecessor occupying
-     * another run-resource set holds that set's region keys, never the
-     * candidate's, and it is exactly the consumer a newly offered set has to
-     * wait for: a set that has never held anything has no prior holder of its
-     * own keys at all, so matching keys would leave it nothing to wait for and
-     * no reason to park.
-     *
-     * Only a *progressable* holder is reported — one this ledger has been told
-     * launched, whose context still exists and whose facts are not yet
-     * complete. A run that has merely prepared is queued behind the same
-     * grower as the caller and cannot retire while the caller waits, so it is
-     * not something to wait for; a retired run has already dropped its
-     * references; and a destroyed context's blocks are quarantined. A block is
-     * offered only when its storage can actually come back: a quarantined one
-     * never returns, an unconfirmed release already failed, and one whose host
-     * mapping could not be dropped can never be handed to another allocation.
-     *
-     * A launched run whose device stop is unproven is not distinguishable here
-     * from one still executing. That case is kept out by its lane failing the
-     * plan rather than parking it.
-     *
-     * @param requesting_epoch the asking run, which is never its own holder
-     */
-    void eligible_holders(uint64_t requesting_epoch, std::vector<uint64_t> *out) const {
-        if (out == nullptr) return;
+    // Every block charges the same allocator. Only launched consumers can
+    // progress while a plan waits, and only releasable storage can fund it.
+    std::vector<Run> eligible_holders() const {
         std::scoped_lock lk(mu_);
+        std::vector<Run> holders;
         for (const Block &b : blocks_) {
             if (b.released || b.quarantined || b.release_unconfirmed || b.mapping_retained) continue;
-            for (uint32_t i = 0; i < b.ref_count; ++i) {
-                const uint64_t epoch = b.refs[i];
-                if (epoch == kContextEpoch || epoch == requesting_epoch) continue;
-                bool seen = false;
-                for (const uint64_t already : *out) {
-                    if (already == epoch) seen = true;
-                }
-                if (seen) continue;
-                const RunRecord *r = record_for_locked(epoch);
-                if (r == nullptr || !r->launched || r->context_destroyed || retired(*r)) continue;
-                out->push_back(epoch);
+            for (const Run &run : b.refs) {
+                if (run->launched && std::find(holders.begin(), holders.end(), run) == holders.end())
+                    holders.push_back(run);
             }
         }
+        return holders;
     }
 
     /**
@@ -666,48 +583,23 @@ public:
         return b->bytes;
     }
 
-    // Slot reuse can precede execution. Keep this run's facts addressable by epoch.
-    bool preserve_run_record(uint32_t slot, uint64_t epoch) {
+    /** A saved graph still reads the tensor addresses across prepare attempts. */
+    void release_unsubmitted_attempt_refs(const Run &run, bool keep_graph_staging) {
         std::scoped_lock lk(mu_);
-        if (!enabled_) return true;
-        if (slot >= runs_.size()) return false;
-        RunRecord record{};
-        if (runs_[slot].epoch == epoch) record = runs_[slot];
-        record.epoch = epoch;
-        return observation_runs_.emplace(epoch, record).second;
-    }
-
-    /** Drop an unsubmitted attempt's references, keeping tensor addresses named by a saved graph. */
-    void release_unsubmitted_attempt_refs(uint64_t run_epoch, bool keep_graph_staging) {
-        std::scoped_lock lk(mu_);
-        if (!enabled_) return;
+        if (!run || run->launched) return;
         for (Block &block : blocks_) {
             if (keep_graph_staging && block.region.domain != Domain::ExecScratch) continue;
-            drop_ref(block, run_epoch);
+            drop_ref(block, run);
         }
     }
 
-    /** End execution references while preserving the call's host IO reader. */
-    bool retire_execution(uint32_t slot, uint64_t run_epoch) {
+    /** A completed execution returns scratch and inputs. Host output readers remain. */
+    bool retire_execution(const Run &run) {
         std::scoped_lock lk(mu_);
         if (!enabled_) return true;
-        if (slot >= runs_.size()) return false;
-        auto retained = observation_runs_.find(run_epoch);
-        if (retained == observation_runs_.end()) {
-            const RunRecord &run = runs_[slot];
-            if (run.epoch != run_epoch || !run.drain_proved) return false;
-            // Allocate the retained fact owner before releasing any reference.
-            try {
-                retained = observation_runs_.emplace(run_epoch, run).first;
-            } catch (const std::bad_alloc &) {
-                return false;
-            }
-        }
+        if (!run || !run->drain_proved) return false;
         for (Block &block : blocks_) {
-            if (block.region.domain == Domain::ExecScratch ||
-                (block.region.domain == Domain::ExecutionInput && retained->second.drain_proved)) {
-                drop_ref(block, run_epoch);
-            }
+            if (block.region.domain != Domain::HostStaging) drop_ref(block, run);
         }
         return true;
     }
@@ -722,34 +614,22 @@ public:
      * A context destroyed before that quarantines whatever the run still
      * references, because no further fact can arrive.
      */
-    void note_run_fact(uint32_t slot, uint64_t run_epoch, RunFact fact) {
+    void note_run_fact(const Run &run, RunFact fact) {
         std::scoped_lock lk(mu_);
-        if (!enabled_ || slot >= runs_.size()) return;
-        auto retained = observation_runs_.find(run_epoch);
-        RunRecord &r = retained != observation_runs_.end() ? retained->second : runs_[slot];
-        if (r.epoch != run_epoch) {
-            if (run_epoch < r.epoch) {
-                if (fact == RunFact::ContextDestroyed) quarantine_run_refs(run_epoch);
-                return;
-            }
-            r = RunRecord{};
-            r.epoch = run_epoch;
-        }
+        if (!enabled_ || !run || finished(run)) return;
+        started_ = true;
+        WorkspaceRun &r = *run;
         switch (fact) {
         case RunFact::Launched:
             r.launched = true;
             break;
         case RunFact::DrainAttempted:
-            r.drain_attempted = true;
             break;
         case RunFact::DrainProvedComplete:
             r.drain_proved = true;
             break;
         case RunFact::NoDeviceSubmission:
-            // Ignored once a launch has claimed this run: a partial unwind can
-            // leave the caller's pointer null, and that is not the same fact as
-            // never having reached the device.
-            if (!r.launched) r.no_submission = true;
+            r.no_submission = true;
             break;
         case RunFact::CopybackReturned:
             r.copyback_returned = true;
@@ -762,13 +642,10 @@ public:
             break;
         }
         if (retired(r)) {
-            drop_run_refs(run_epoch);
-            if (retained != observation_runs_.end()) observation_runs_.erase(retained);
-            return;
-        }
-        if (r.context_destroyed) {
-            quarantine_run_refs(run_epoch);
-            if (retained != observation_runs_.end()) observation_runs_.erase(retained);
+            for (Block &block : blocks_)
+                drop_ref(block, run);
+        } else if (r.context_destroyed) {
+            quarantine_run_refs(run);
         }
     }
 
@@ -813,7 +690,7 @@ public:
         std::scoped_lock lk(mu_);
         int last_error = 0;
         for (Block &b : blocks_) {
-            if (b.quarantined || b.ref_count != 0 || b.prepared_references() || b.released || b.swept) continue;
+            if (b.quarantined || !b.refs.empty() || b.prepared_references() || b.released || b.swept) continue;
             // A release that already failed is not attempted again here. Its
             // bytes keep their charge and its record keeps the failure, and
             // the terminal sweep below still gets the one further attempt that
@@ -915,7 +792,7 @@ public:
             const bool failed = b.release_unconfirmed || b.quarantined;
             int rc = failed ? (b.release_rc != 0 ? b.release_rc : PTO_RUNTIME_ERR_INVALID_STATE) : 0;
             if (reclaimable_locked(b) || (b.release_unconfirmed && !b.current && !b.swept && !b.quarantined &&
-                                          !b.mapping_retained && b.ref_count == 0 && !b.prepared_references())) {
+                                          !b.mapping_retained && b.refs.empty() && !b.prepared_references())) {
                 rc = apply_release_locked(b);
                 recovered = recovered || (failed && rc == 0);
             }
@@ -1070,10 +947,8 @@ private:
         uint64_t bytes{0};
         RegionKey region{};
         BlockState state{BlockState::ProvenUnused};
-        // Run epochs currently using this block. The region already pins which
-        // consumer the block belongs to, so an epoch identifies a reference.
-        std::vector<uint64_t> refs;
-        uint32_t ref_count{0};
+        std::vector<Run> refs;
+        bool holds(const Run &run) const { return std::find(refs.begin(), refs.end(), run) != refs.end(); }
         std::shared_ptr<const BackingReference> prepared_reference;
         bool prepared_references() const { return prepared_reference.use_count() > 1; }
         int release_rc{0};
@@ -1145,52 +1020,23 @@ private:
         b->state = BlockState::ReleaseUnconfirmed;
     }
 
-    /**
-     * Distinct runs still holding a reference whose completion a caller can
-     * establish.
-     *
-     * Counted from the references, not from the fact records: a run that has
-     * acquired workspace but reported nothing yet — a prepare that has not
-     * launched — has no record at all, and it is exactly the consumer a close
-     * must not step over. A retired run has already dropped its references, and
-     * a destroyed context's are quarantined, so both drop out naturally.
-     */
+    // Count a consumer once even when it owns several regions. Both a full
+    // proof and quarantine remove its references while holding this lock.
     uint32_t count_live_locked() const {
-        std::vector<uint64_t> counted;
-        counted.reserve(runs_.size() * max_block_refs());
-        uint32_t live = 0;
+        std::unordered_set<const WorkspaceRun *> live;
         for (const Block &b : blocks_) {
             if (b.released) continue;
-            for (uint32_t i = 0; i < b.ref_count; ++i) {
-                const uint64_t epoch = b.refs[i];
-                bool seen = false;
-                for (const uint64_t already : counted) {
-                    if (already == epoch) seen = true;
-                }
-                if (seen) continue;
-                counted.push_back(epoch);
-                const RunRecord *r = record_for_locked(epoch);
-                if (r != nullptr && (r->context_destroyed || retired(*r))) continue;
-                ++live;
-            }
+            for (const Run &run : b.refs)
+                live.insert(run.get());
         }
-        return live;
+        return static_cast<uint32_t>(live.size());
     }
 
-    /** This epoch's fact record, or null when it has reported nothing yet. */
-    const RunRecord *record_for_locked(uint64_t epoch) const {
-        const auto retained = observation_runs_.find(epoch);
-        if (retained != observation_runs_.end()) return &retained->second;
-        for (const RunRecord &r : runs_) {
-            if (r.epoch == epoch) return &r;
-        }
-        return nullptr;
+    static bool retired(const WorkspaceRun &r) {
+        return (r.drain_proved || (r.no_submission && !r.launched)) && r.copyback_returned && r.bindings_released;
     }
 
-    static bool retired(const RunRecord &r) {
-        const bool device_settled = r.drain_proved || r.no_submission;
-        return device_settled && r.copyback_returned && r.bindings_released;
-    }
+    static bool finished(const Run &run) { return run && (run->context_destroyed || retired(*run)); }
 
     Block *find_locked(void *base) {
         for (Block &b : blocks_) {
@@ -1206,75 +1052,34 @@ private:
         return nullptr;
     }
 
-    static bool add_ref(Block &b, uint64_t epoch, size_t ref_capacity) {
-        // The context's own backing carries no run reference: nothing can ever
-        // report this identity finished, so counting it would leave a consumer
-        // no close could resolve.
-        if (epoch == kContextEpoch) return true;
+    static bool add_ref(Block &b, const Run &run) {
+        if (!run || b.holds(run)) return true;
+        try {
+            b.refs.push_back(run);
+        } catch (const std::bad_alloc &) {
+            return false;
+        }
         b.run_referenced = true;
-        for (uint32_t i = 0; i < b.ref_count; ++i) {
-            if (b.refs[i] == epoch) return true;
-        }
-        if (b.ref_count >= ref_capacity) return false;  // refuse, never truncate
-        if (b.refs.size() <= b.ref_count) {
-            try {
-                b.refs.resize(static_cast<size_t>(b.ref_count) + 1);
-            } catch (const std::bad_alloc &) {
-                return false;
-            }
-        }
-        b.refs[b.ref_count++] = epoch;
-        if (!b.quarantined && !b.release_unconfirmed) b.state = BlockState::Referenced;
+        b.state = BlockState::Referenced;
         return true;
     }
 
-    static void drop_ref(Block &b, uint64_t epoch) {
-        for (uint32_t i = 0; i < b.ref_count; ++i) {
-            if (b.refs[i] != epoch) continue;
-            b.refs[i] = b.refs[b.ref_count - 1];
-            b.refs[--b.ref_count] = 0;
-            break;
-        }
-        if (b.ref_count == 0 && !b.quarantined && !b.release_unconfirmed) b.state = BlockState::ProvenUnused;
+    static bool drop_ref(Block &b, const Run &run) {
+        auto it = std::find(b.refs.begin(), b.refs.end(), run);
+        if (it == b.refs.end()) return false;
+        b.refs.erase(it);
+        if (b.refs.empty() && !b.quarantined && !b.release_unconfirmed) b.state = BlockState::ProvenUnused;
+        return true;
     }
 
-    bool references_run(uint64_t epoch) const {
-        for (const Block &b : blocks_) {
-            if (b.released) continue;
-            for (uint32_t i = 0; i < b.ref_count; ++i) {
-                if (b.refs[i] == epoch) return true;
-            }
-        }
-        return false;
-    }
-
-    void drop_run_refs(uint64_t epoch) {
-        for (Block &b : blocks_)
-            drop_ref(b, epoch);
-    }
-
-    void quarantine_run_refs(uint64_t epoch) {
-        // Any block this leaves quarantined is one whose last consumer can
-        // never be proved, so publishing more of them would grow the ledger
-        // with records nothing can resolve. Latched even when the run held
-        // none: the degrade is about this manager's ability to prove, and the
-        // check below records whether it actually took anything.
-        bool held_any = false;
+    void quarantine_run_refs(const Run &run) {
         for (Block &b : blocks_) {
-            bool held = false;
-            for (uint32_t i = 0; i < b.ref_count; ++i) {
-                if (b.refs[i] == epoch) held = true;
-            }
-            if (!held) continue;
-            // Whole-block: the allocator and the host-mapping registry are both
-            // keyed by allocation base, so a region whose last consumer cannot
-            // be proven finished takes the rest of its block with it.
+            if (!drop_ref(b, run)) continue;
+            // The allocator and mapping registry own entire allocations.
             b.quarantined = true;
-            drop_ref(b, epoch);
             b.state = BlockState::Quarantined;
-            held_any = true;
+            degrade_locked();
         }
-        if (held_any) degrade_locked();
     }
 
     /**
@@ -1365,7 +1170,7 @@ private:
      */
     static bool compactable_locked(const Block &b) {
         return b.released && b.swept && !b.mapping_retained && !b.quarantined && !b.release_unconfirmed &&
-               b.release_rc == 0 && b.ref_count == 0 && !b.prepared_references();
+               b.release_rc == 0 && b.refs.empty() && !b.prepared_references();
     }
 
     /**
@@ -1400,7 +1205,7 @@ private:
     static bool reclaimable_locked(const Block &b) {
         if (b.current || b.released || b.swept) return false;
         if (b.quarantined || b.release_unconfirmed || b.mapping_retained) return false;
-        return b.ref_count == 0 && !b.prepared_references();
+        return b.refs.empty() && !b.prepared_references();
     }
 
     /**
@@ -1420,7 +1225,7 @@ private:
     static bool idle_backing_locked(const Block &b) {
         if (!b.current || b.released || b.swept || !b.run_referenced) return false;
         if (b.quarantined || b.release_unconfirmed || b.mapping_retained) return false;
-        return b.ref_count == 0 && !b.prepared_references();
+        return b.refs.empty() && !b.prepared_references();
     }
 
     bool make_room_locked(size_t bytes) {
@@ -1435,7 +1240,7 @@ private:
         return reserved_bytes_ + bytes <= limit_bytes_;
     }
 
-    void *publish_new_block(const RegionKey &region, uint64_t run_epoch, size_t bytes, AcquireRefusal *why) {
+    void *publish_new_block(const RegionKey &region, const Run &run, size_t bytes, AcquireRefusal *why) {
         if (reserved_bytes_ + bytes < reserved_bytes_) return refuse(why, AcquireRefusal::Overflow);
         // Ownership of some block is unprovable, so nothing new is published:
         // a new block could only add another record nothing can resolve.
@@ -1455,10 +1260,9 @@ private:
         // reclaimable, not released, and invisible to every consumer check.
         blocks_.reserve(blocks_.size() + 1);
         Block b;
-        b.refs.resize(max_block_refs(), 0);
+        if (!add_ref(b, run)) return refuse(why, AcquireRefusal::NotServing);
         b.bytes = bytes;
         b.region = region;
-        b.state = BlockState::ProvenUnused;
         void *base = backend_.acquire(backend_.ctx, bytes);
         if (base == nullptr) return refuse(why, AcquireRefusal::BackendFailed);  // published state untouched
         b.base = base;
@@ -1466,10 +1270,7 @@ private:
         // between here and `note_published` leaves the address the region is
         // still using protected from the reclamation above.
         //
-        // Every step below is non-throwing: the reference table is already at
-        // capacity so `add_ref` only writes, and the row is moved into reserved
-        // capacity, which for this trivially-movable record allocates nothing.
-        add_ref(b, run_epoch, max_block_refs());
+        // Moving the prepared row into reserved storage cannot allocate.
         blocks_.push_back(std::move(b));
         reserved_bytes_ += bytes;
         if (blocks_published_ != UINT32_MAX) ++blocks_published_;
@@ -1493,8 +1294,5 @@ private:
     Admission admission_{Admission::Open};
     Backend backend_{};
     std::vector<Block> blocks_;
-    // One fact record per granted run-resource set.
-    std::vector<RunRecord> runs_ = std::vector<RunRecord>(kDefaultRunResourceSets);
-    // Only calls whose physical execution retired while their host IO remains.
-    std::unordered_map<uint64_t, RunRecord> observation_runs_;
+    bool started_{false};
 };

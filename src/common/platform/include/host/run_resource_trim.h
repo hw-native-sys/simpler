@@ -31,7 +31,7 @@
  * — which a plan that is going to resume never does.
  *
  * Only this plan's own reference goes back. Dropping every reference of the
- * epoch instead would also return the input staging a waiting plan legitimately
+ * run instead would also return the input staging a waiting plan legitimately
  * holds and still needs.
  *
  * `on_missing(base)` reports a claimed address the ledger no longer holds,
@@ -44,12 +44,8 @@ inline void rollback_workspace_claims(WorkspaceManager &ledger, OnMissing on_mis
     // Newest first: a later claim can only be a block an earlier one does not
     // own, so undoing in reverse keeps each step independent of the rest.
     for (auto it = claims.rbegin(); it != claims.rend(); ++it) {
-        if (!ledger.release_ref(it->base, it->epoch)) on_missing(it->base);
-        // A block the allocator handed back because it is already this region's
-        // backing is not a generation to relinquish: the region's ownership of
-        // it survives this transaction, and clearing it would leave the region
-        // publishing an address the next growth may reclaim underneath it.
-        if (!it->was_region_backing) (void)ledger.note_unpublished(it->base);
+        // A region's existing backing stays published across a failed attempt.
+        if (!ledger.release_ref(it->base, it->run, !it->was_region_backing)) on_missing(it->base);
     }
     claims.clear();
 }

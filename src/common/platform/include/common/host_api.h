@@ -298,7 +298,7 @@ struct HostApiOps {
     // An unpublished host plan survives native prepare attempts on the same slot.
     // Optional: only automatic onboard admission can park a managed commit.
     std::shared_ptr<void> (*get_prepare_plan)(void *runner_ctx, uint32_t pipeline_slot);
-    void (*set_prepare_plan)(void *runner_ctx, uint32_t pipeline_slot, uint64_t run_epoch, std::shared_ptr<void> plan);
+    void (*set_prepare_plan)(void *runner_ctx, uint32_t pipeline_slot, std::shared_ptr<void> plan);
     // Replaces this slot's pending launch metadata with owned immutable values.
     // Ordinary caller buffers are copied. A platform-owned final-packet image
     // acquired above may instead transfer shared ownership and is then sealed.
@@ -499,8 +499,7 @@ public:
                                                    ops_->get_prepare_plan(runner_ctx_, pipeline_slot_);
     }
     void set_prepare_plan(std::shared_ptr<void> plan) const {
-        if (ops_->set_prepare_plan != nullptr)
-            ops_->set_prepare_plan(runner_ctx_, pipeline_slot_, run_epoch_, std::move(plan));
+        if (ops_->set_prepare_plan != nullptr) ops_->set_prepare_plan(runner_ctx_, pipeline_slot_, std::move(plan));
     }
     std::shared_ptr<void> acquire_callable_host_state(
         int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory

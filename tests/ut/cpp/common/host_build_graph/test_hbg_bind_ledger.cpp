@@ -790,7 +790,7 @@ const HostApiOps &fake_ops() {
         r.get_prepare_plan = [](void *, uint32_t) {
             return g_fake->prepare_plan;
         };
-        r.set_prepare_plan = [](void *, uint32_t, uint64_t, std::shared_ptr<void> plan) {
+        r.set_prepare_plan = [](void *, uint32_t, std::shared_ptr<void> plan) {
             if (g_fake->retain_plan) g_fake->prepare_plan = std::move(plan);
         };
         return r;
