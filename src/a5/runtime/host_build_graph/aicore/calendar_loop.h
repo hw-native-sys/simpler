@@ -1137,6 +1137,7 @@ static inline __aicore__ bool percounter_issue_window(
 #else
     constexpr bool cube = false;
 #endif
+    bool pending_mix = false;
     for (uint32_t i = 0; i < count; ++i) {
         const uint64_t task_entry = Trace ? entries[i] : 0;
         if constexpr (Trace) {
@@ -1161,7 +1162,16 @@ static inline __aicore__ bool percounter_issue_window(
         }
         const auto entry = calendar_decode_barrier(local.barriers & CALENDAR_BARRIER_TAG_MASK, cube, true);
         const auto prefix_kind = percounter_calendar_prefix(local.barriers, cube);
-        const bool prefix = (local.barriers & CALENDAR_MIX_PREFIX) && (!cube || entry != CalendarBarrierKind::None);
+        const bool prefix = calendar_has_prefix(local.barriers, cube);
+        if constexpr (Trace) {
+            // The double wait emits two intervals. Prefetch both records
+            // before the waits to avoid fetching them on the release path.
+            if (prefix) {
+                auto *line = reinterpret_cast<__gm__ uint64_t *>(cfg.task_events + cfg.task_event_count);
+                dc_preload(line, 0);
+                dc_preload(line, sizeof(PercounterTaskEvent));
+            }
+        }
         const auto exit = calendar_decode_barrier(
             (local.barriers >> CALENDAR_BARRIER_EXIT_SHIFT) & CALENDAR_BARRIER_TAG_MASK, cube, false
         );
@@ -1177,6 +1187,21 @@ static inline __aicore__ bool percounter_issue_window(
         call.kernel = local.kernel;
         call.arguments = local.arguments;
         const auto acquire = [&]() __aicore__ {
+            // The previous MIX has signaled. Only private preparation
+            // can precede this acquire. Release the next call after it.
+            if (pending_mix) {
+                const auto begin = Trace ? get_sys_cnt_aicore() : 0;
+                percounter_wait_calendar_barrier(CalendarBarrierKind::Mix);
+                pending_mix = false;
+                if constexpr (Trace) {
+                    const auto end = get_sys_cnt_aicore();
+                    auto &out = reinterpret_cast<__gm__ PercounterWindowTiming *>(
+                        cfg.task_records
+                    )[*cfg.profile_task_count - 1];
+                    out.wait_begin = begin;
+                    out.wait_end = end;
+                }
+            }
             if (prefix) {
                 const auto begin = Trace ? get_sys_cnt_aicore() : 0;
                 percounter_wait_calendar_barrier(prefix_kind);
@@ -1223,6 +1248,13 @@ static inline __aicore__ bool percounter_issue_window(
                 percounter_signal_calendar_barrier(exit);
                 if constexpr (Trace) signal_end = get_sys_cnt_aicore();
             }
+            if (exit == CalendarBarrierKind::Mix && i + 1 < count) {
+                const auto &next = calls[i + 1];
+                if (calendar_can_defer_mix_exit(next.barriers, cube, next.peer_release != 0)) {
+                    pending_mix = true;
+                    return;
+                }
+            }
             if constexpr (!Trace) {
                 percounter_wait_calendar_barrier(exit);
                 percounter_publish_barrier_progress(cfg, exit, CALENDAR_RELAY_EXIT_SLOT, first_sequence + i);
@@ -1237,7 +1269,9 @@ static inline __aicore__ bool percounter_issue_window(
             // Distinguish those stores from the actual blocking instruction.
             auto &out =
                 reinterpret_cast<__gm__ PercounterWindowTiming *>(cfg.task_records)[*cfg.profile_task_count - 1];
-            if (exit != CalendarBarrierKind::None) {
+            if (pending_mix) {
+                out.signal_end = signal_end;
+            } else if (exit != CalendarBarrierKind::None) {
                 const auto begin = get_sys_cnt_aicore();
                 percounter_wait_calendar_barrier(exit);
                 percounter_publish_barrier_progress(cfg, exit, CALENDAR_RELAY_EXIT_SLOT, first_sequence + i);

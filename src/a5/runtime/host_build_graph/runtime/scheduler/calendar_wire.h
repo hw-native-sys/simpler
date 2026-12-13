@@ -332,6 +332,20 @@ __aicore__
     return CalendarBarrierKind::None;
 }
 
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    inline constexpr bool calendar_has_prefix(uint32_t barriers, bool cube) {
+    return (barriers & CALENDAR_MIX_PREFIX) && (!cube || (barriers & CALENDAR_BARRIER_TAG_MASK));
+}
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    inline constexpr bool calendar_can_defer_mix_exit(uint32_t barriers, bool cube, bool peer_release) {
+    return !(barriers & CALENDAR_BARRIER_TAG_MASK) && !calendar_has_prefix(barriers, cube) && !peer_release;
+}
+
 struct CalendarExecutionExtra {
     uint32_t task_id;
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
