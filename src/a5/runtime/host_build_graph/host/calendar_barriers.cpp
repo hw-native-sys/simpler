@@ -830,6 +830,32 @@ void add_partial_barriers(
                        ((reader.active_mask == 1 || (reader.active_mask == 7 && !reader.sync_start)) &&
                         phase.fanins[id].size() == 1 && !blocks[id].empty() && covers_local_work(t, id));
             });
+        // If a full Vector wave starts immediately after a common MIX
+        // release, each AIV can signal completion before its next call,
+        // even when some of those calls belong to an independent branch.
+        // No inactive lane needs to find an arrival point in this case.
+        const auto adjacent_vector_wave = [&]() {
+            if (!vector || source.sync_start || blocks[t].size() != workers - clusters || sinks[t].size() != 1 ||
+                table.partial.empty() || ordinary[t].size() != 1)
+                return false;
+            const auto reader = sinks[t].front();
+            const auto &target = phase.tasks[reader];
+            if (!target.is_mix || target.active_mask != 7 || target.sync_start ||
+                target.block_num >= static_cast<int32_t>(clusters))
+                return false;
+            const auto parent = ordinary[t].front();
+            if (phase.tasks[parent].active_mask != 7 ||
+                std::any_of(phase.fanins[t].begin(), phase.fanins[t].end(), [&](int32_t id) {
+                    return !phase.tasks[id].active_mask && !phase.tasks[id].inline_completed;
+                }))
+                return false;
+            for (const auto &[w, i] : blocks[t]) {
+                if (w < clusters || next[w] != i + 1 || bounds[i].exit || table.partial[i].relay_token) return false;
+                if (table.partial[i].entry == parent) continue;
+                if (i == table.indexes[w] || table.partial[i - 1].exit != parent) return false;
+            }
+            return true;
+        }();
         const auto can_use_cube_exit = [&](uint32_t id) {
             const auto &reader = phase.tasks[id];
             if (reader.active_mask != 2 || reader.sync_start || reader.is_mix || blocks[id].empty()) return false;
@@ -859,7 +885,8 @@ void add_partial_barriers(
             for (uint32_t w = begin; w < end; ++w) {
                 const uint32_t i = next[w];
                 if (i <= table.indexes[w] || i >= table.indexes[w + 1] || i < last_row[w] ||
-                    (relay_cube_exit && bounds[i - 1].exit) || (task_at(i) != passive[t] && !ordered(task_at(i), t)) ||
+                    (relay_cube_exit && bounds[i - 1].exit) ||
+                    (!adjacent_vector_wave && task_at(i) != passive[t] && !ordered(task_at(i), t)) ||
                     (bounds[i - 1].exit && bounds[i].entry && !bounds[i].can_append &&
                      !((kind == CalendarBarrierKind::Mix || kind == CalendarBarrierKind::Vector) &&
                        bounds[i].can_prepend))) {

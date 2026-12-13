@@ -859,6 +859,46 @@ TEST(CalendarPhases, IndependentCubeTailFitsOnIdleVectorsOfANarrowerMix) {
     }
 }
 
+TEST(CalendarPhases, VectorWaveAfterMixCanReleaseANarrowMixBesideAnIndependentBranch) {
+    // After MIX2 all six Vectors execute t2. Only two then run MIX1.
+    // The other four have a side branch which does not consume t2.
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {2}, {1}, {3, 4}};
+    const int32_t blocks[] = {3, 2, 6, 1, 4, 3};
+    for (bool sync : {false, true}) {
+        SCOPED_TRACE(sync);
+        auto tasks = cube_tasks(fanins);
+        for (size_t t = 0; t < tasks.size(); ++t) {
+            auto &task = tasks[t];
+            task.is_mix = t != 2 && t != 4;
+            task.active_mask = task.is_mix ? 7 : 2;
+            task.core_type_index = task.is_mix ? 0 : 1;
+            task.subtask_count = task.is_mix ? 3 : 1;
+            task.block_num = blocks[t];
+            task.sync_start = t == 0 || t == 5 || (t == 2 && sync);
+            task.barrier_resources_available = true;
+        }
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(phases.front().tasks, 3, {}, &plan, {.stable_mix_blocks = true}));
+        range_calendar_detail::PreparedOrdinaryCalendar prepared;
+        ASSERT_TRUE(prepare_ordinary_calendar(phases.front(), plan, 3, prepared));
+        const auto &layout = prepared.layout;
+        unsigned exits = 0, relays = 0, waits = 0;
+        for (uint32_t i = 0; i < layout.rows.size(); ++i) {
+            if (layout.partial.at(i).exit == 2) ++exits;
+            if (percounter_order_task_id(layout.rows[i].entry) != 3) continue;
+            if (layout.partial.at(i).relay_source == 2) ++relays;
+            waits += prepared.row(i).wait_count;
+        }
+        EXPECT_EQ(exits, sync ? 0U : 6U);
+        EXPECT_EQ(relays, sync ? 0U : 1U);
+        EXPECT_EQ(waits, sync ? 1U : 0U);
+        uint64_t cycles = 0;
+        EXPECT_TRUE(evaluate_calendar_protocol(phases.front(), 3, plan, {}, {}, &cycles, true, &prepared));
+    }
+}
+
 TEST(CalendarPhases, PartialVectorReleaseBypassesOnlyOrderedLocalJoins) {
     for (bool independent : {false, true}) {
         SCOPED_TRACE(independent);
