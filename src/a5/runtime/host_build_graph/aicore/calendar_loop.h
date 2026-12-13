@@ -2064,7 +2064,18 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             // Keep the handoff to any other core type on the critical path.
             const bool can_prepare = kind == CalendarBarrierKind::Cube || kind == CalendarBarrierKind::Vector ||
                                      kind == CalendarBarrierKind::Mix;
-            const bool bound = !can_prepare || !has_successor || args_dump || prepare_successor(row + 1);
+            // A Cube-only exit followed by a MIX entry can signal the latter
+            // before binding its window. Binding just the first call here
+            // would keep subsequent hardware-only rows in the interpreter.
+            bool resume_window = false;
+#if defined(__DAV_CUBE__)
+            if constexpr (PlainCalls) {
+                resume_window = kind == CalendarBarrierKind::Cube && has_successor &&
+                                (row[1].flags & CALENDAR_EXEC_BARRIER_RECEIVE) && percounter_window_row(row[1]);
+            }
+#endif
+            const bool bound =
+                !can_prepare || !has_successor || args_dump || resume_window || prepare_successor(row + 1);
 #if !defined(__DAV_CUBE__)
             const bool ordinary_lane =
                 PlainCalls || (RecordDiagnostics && !CheckDefer && !args_dump && !task_timing && sample == nullptr &&
