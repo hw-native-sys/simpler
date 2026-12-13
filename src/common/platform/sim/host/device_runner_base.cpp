@@ -161,7 +161,6 @@ SimDeviceRunnerBase::RunResourceStaging SimDeviceRunnerBase::build_run_resources
     staged.sm_mirrors = RunResourceSlots<RetainedSmMirror>::build(granted);
     staged.run_image_stagings = RunResourceSlots<RetainedSmMirror>::build(granted);
     staged.host_phase_runs = RunResourceSlots<HostPhaseRunState>::build(granted);
-    staged.device_run_results = RunResourceSlots<NativeInvocationResultStorage>::build(granted);
     // The bank carries constructor arguments. Built here rather than filled in
     // after a resize, so the table is never visible holding a null entry.
     staged.arena_banks = RunResourceSlots<std::unique_ptr<ArenaBank>>::build(granted);
@@ -182,7 +181,6 @@ void SimDeviceRunnerBase::commit_run_resources(size_t granted, RunResourceStagin
     run_image_stagings_.commit(std::move(staged.run_image_stagings));
     arena_banks_.commit(std::move(staged.arena_banks));
     host_phase_runs_.commit(std::move(staged.host_phase_runs));
-    device_run_results_.commit(std::move(staged.device_run_results));
     // Last: until this is published, no run may name a set in the new tables.
     granted_run_resource_sets_ = granted;
 }
@@ -615,14 +613,10 @@ int SimDeviceRunnerBase::device_memset(void *dev_ptr, int value, size_t bytes) {
     return 0;
 }
 
-uint64_t SimDeviceRunnerBase::run_result_region_base(uint32_t pipeline_slot) {
-    if (pipeline_slot >= device_run_results_.size()) return 0;
-    return reinterpret_cast<uint64_t>(&device_run_results_[pipeline_slot]);
-}
-
-int SimDeviceRunnerBase::request_peer_cancel(uint32_t pipeline_slot, uint64_t run_epoch) {
-    if (run_epoch == 0 || pipeline_slot >= device_run_results_.size()) return PTO_RUNTIME_ERR_INVALID_STATE;
-    __atomic_store_n(&device_run_results_[pipeline_slot].peer_cancel_epoch, run_epoch, __ATOMIC_RELEASE);
+int SimDeviceRunnerBase::request_peer_cancel(const ActiveExecution &active) {
+    if (!active.prepared) return PTO_RUNTIME_ERR_INVALID_STATE;
+    auto &storage = active.prepared->result_storage;
+    __atomic_store_n(&storage.peer_cancel_requested, 1u, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -634,7 +628,7 @@ SimDeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepare
 
     std::unique_ptr<ActiveExecution> active;
     try {
-        active = std::make_unique<ActiveExecution>(nullptr, LaunchProgress::NotStarted);
+        active = std::make_unique<ActiveExecution>(context_lease_);
     } catch (...) {
         outcome.rc = PTO_RUNTIME_ERR_INTERNAL;
         return outcome;
@@ -662,43 +656,8 @@ SimDeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepare
     return outcome;
 }
 
-void SimDeviceRunnerBase::retain_run_result(uint32_t pipeline_slot, uint64_t run_epoch) {
-    std::lock_guard<std::mutex> lock(retained_result_mu_);
-    retained_run_results_.emplace(run_epoch, device_run_results_[pipeline_slot].result);
-}
-
-void SimDeviceRunnerBase::release_run_result(uint64_t run_epoch) {
-    std::lock_guard<std::mutex> lock(retained_result_mu_);
-    retained_run_results_.erase(run_epoch);
-}
-
 bool SimDeviceRunnerBase::native_runs_outstanding() const {
-    if (native_run_active()) return true;
-    std::lock_guard<std::mutex> lock(retained_result_mu_);
-    return !retained_run_results_.empty();
-}
-
-const uint8_t *
-SimDeviceRunnerBase::device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, size_t *bytes_out) const {
-    if (bytes_out != nullptr) *bytes_out = 0;
-    std::lock_guard<std::mutex> lock(retained_result_mu_);
-    if (pipeline_slot >= device_run_results_.size()) return nullptr;
-    const auto retained = retained_run_results_.find(run_epoch);
-    const DeviceRunResultRegion &region =
-        retained != retained_run_results_.end() ? retained->second : device_run_results_[pipeline_slot].result;
-    if (!device_run_result_published(region, run_epoch)) return nullptr;
-    if (bytes_out != nullptr) *bytes_out = region.payload_bytes;
-    return region.payload;
-}
-
-DeviceRunTerminal SimDeviceRunnerBase::device_run_terminal(uint32_t pipeline_slot, uint64_t run_epoch) const {
-    std::lock_guard<std::mutex> lock(retained_result_mu_);
-    if (pipeline_slot >= device_run_results_.size()) return {};
-    const auto retained = retained_run_results_.find(run_epoch);
-    return device_run_result_terminal(
-        retained != retained_run_results_.end() ? retained->second : device_run_results_[pipeline_slot].result,
-        run_epoch
-    );
+    return native_run_active() || context_lease_.use_count() > 1;
 }
 
 void SimDeviceRunnerBase::get_retained_temp_buffer(uint32_t pipeline_slot, void **addr, size_t *size) {

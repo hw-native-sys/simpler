@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Prebuilt CPU kernels are admitted only by a matching simulator family."""
 
+import ctypes
 import json
 import subprocess
 import sys
@@ -18,7 +19,7 @@ import pytest
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
 from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.host_build_graph.scene_helpers import convert_swimlane
+from tests.st.wse.host_build_graph.scene_helpers import build_callable, convert_swimlane
 
 _ROOT = Path(__file__).resolve().parents[4]
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph")]
@@ -131,12 +132,12 @@ def test_prebuilt_target_admission(arch, admission_artifacts):
     ]
 
 
-def build_pe_probe(tmp_path, st_platform, source, extra_includes, *, with_swimlane=False):
+def build_pe_probe(tmp_path, st_platform, source, extra_includes, *, with_host=False):
     compiler = KernelCompiler(st_platform)
     binaries = RuntimeBuilder(st_platform).get_binaries("host_build_graph")
     assert binaries.sim_context_path is not None
     libraries = [binaries.aicore_path, binaries.sim_context_path]
-    if with_swimlane:
+    if with_host:
         libraries.append(binaries.host_path)
     probe = tmp_path / source.removesuffix(".cpp")
     subprocess.run(
@@ -156,6 +157,16 @@ def build_pe_probe(tmp_path, st_platform, source, extra_includes, *, with_swimla
         timeout=60,
     )
     return probe
+
+
+@pytest.mark.device_count(1)
+def test_retired_executions_keep_context_open_until_finalization(tmp_path, st_platform):
+    chip = build_callable(st_platform, Path(__file__).parent, "direct_launch/kernels/empty_orch.cpp", [], [])
+    image = tmp_path / "empty.bin"
+    image.write_bytes(ctypes.string_at(chip.buffer_ptr(), chip.buffer_size()))
+    binaries = RuntimeBuilder(st_platform).get_binaries("host_build_graph")
+    probe = build_pe_probe(tmp_path, st_platform, "retired_execution.cpp", ["src/common/worker"], with_host=True)
+    subprocess.run([str(probe), str(image), str(binaries.aicore_path)], check=True, timeout=60)
 
 
 def test_pe_requires_explicit_core_matching_calendar_row(tmp_path, st_platform):
@@ -185,7 +196,7 @@ def test_started_peer_waits_for_busy_core_completion_or_failure(tmp_path, st_pla
         st_platform,
         "pe_sync_wait.cpp",
         ["src/wse/runtime/host_build_graph/pe", "src/common/platform/sim/sim_context", "src/wse/platform/sim/host"],
-        with_swimlane=True,
+        with_host=True,
     )
     for mode in ("independent", "sync_start", "fail", "cancel"):
         output = tmp_path / mode

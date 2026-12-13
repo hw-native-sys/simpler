@@ -710,9 +710,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                 reset_device_phase_buffer(&run->phase_buf, over_launch);
                 set_platform_phase_base_func_(reinterpret_cast<uint64_t>(&run->phase_buf));
                 // The native result binding identifies the invocation's status.
-                set_platform_run_result_func_(
-                    run_result_region_base(prepared.pipeline_slot), prepared.identity.run_epoch
-                );
+                set_platform_run_result_func_(prepared.result_region_base(), prepared.identity.run_epoch);
                 if (!open_dfx_execution(kernel_args_)) return PTO_RUNTIME_ERR_INTERNAL;
                 sim_t0 = std::chrono::steady_clock::now();
                 run_completion_.reset(static_cast<size_t>(over_launch) + static_cast<size_t>(num_aicore));
@@ -754,8 +752,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
             LOG_INFO("Launching %d AICPU threads (logical=%d)", over_launch, launch_aicpu_num);
             for (int i = 0; i < over_launch; i++) {
                 run->aicpu_threads.push_back(create_thread(
-                    [this, run, launch_aicpu_num, over_launch, sim_t0,
-                     result_base = run_result_region_base(prepared.pipeline_slot)]() {
+                    [this, run, launch_aicpu_num, over_launch, sim_t0, result_base = prepared.result_region_base()]() {
                         // Cancelled startup is joined and abandoned by the launch owner;
                         // only released workers contribute task_finished().
                         int32_t affinity_index = -1;
@@ -838,17 +835,13 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     });
 
     LOG_INFO("All threads completed");
-    auto *result_storage =
-        reinterpret_cast<NativeInvocationResultStorage *>(run_result_region_base(active.prepared->pipeline_slot));
-    if (result_storage != nullptr) {
-        const auto evidence = result_storage->evidence.read_after_exit();
-        if (evidence.kind != NativeInvocationEvidence::Kind::None) {
-            LOG_ERROR(
-                "native invocation evidence: kind=%u code=%d source=%u faults=%llu",
-                static_cast<unsigned>(evidence.kind), evidence.terminal.code,
-                static_cast<unsigned>(evidence.terminal.source), static_cast<unsigned long long>(evidence.fault_count)
-            );
-        }
+    const auto evidence = active.prepared->result_storage.evidence.read_after_exit();
+    if (evidence.kind != NativeInvocationEvidence::Kind::None) {
+        LOG_ERROR(
+            "native invocation evidence: kind=%u code=%d source=%u faults=%llu", static_cast<unsigned>(evidence.kind),
+            evidence.terminal.code, static_cast<unsigned>(evidence.terminal.source),
+            static_cast<unsigned long long>(evidence.fault_count)
+        );
     }
 
     device_wall_ns_ = 0;

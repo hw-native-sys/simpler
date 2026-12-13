@@ -143,20 +143,12 @@ public:
         virtual ~PreparedExecution() = default;
         PreparedExecution(const PreparedExecution &) = delete;
         PreparedExecution &operator=(const PreparedExecution &) = delete;
-        PreparedExecution(PreparedExecution &&other) noexcept :
-            identity(other.identity),
-            runtime(std::exchange(other.runtime, nullptr)),
-            config(other.config),
-            dfx(std::move(other.dfx)),
-            scope_stats_capacity(other.scope_stats_capacity),
-            pipeline_slot(other.pipeline_slot),
-            num_aicore(other.num_aicore),
-            launch_aicpu_num(other.launch_aicpu_num),
-            dfx_recording_key(other.dfx_recording_key),
-            host_invocation(other.host_invocation),
-            artifact_identity(other.artifact_identity),
-            producers_stopped_(std::exchange(other.producers_stopped_, false)) {}
-        PreparedExecution &operator=(PreparedExecution &&) = delete;
+        // The simulator publishes this member's address to AICPU callbacks and HostApi.
+        NativeInvocationResultStorage result_storage{};
+        uint64_t result_region_base() noexcept { return reinterpret_cast<uint64_t>(&result_storage); }
+        DeviceRunTerminal terminal_result() const noexcept {
+            return device_run_result_terminal(result_storage.result, identity.run_epoch);
+        }
 
         NativeRunIdentity identity{};
         Runtime *runtime{nullptr};
@@ -204,13 +196,15 @@ public:
     };
 
     struct ActiveExecution {
-        explicit ActiveExecution(std::unique_ptr<PreparedExecution> prepared_in, LaunchProgress progress_in) noexcept :
-            prepared(std::move(prepared_in)),
-            progress(progress_in) {}
+        // An execution keeps the context open after returning its pipeline slot.
+        struct ContextLease {};
+        explicit ActiveExecution(const std::shared_ptr<ContextLease> &lease) noexcept :
+            context_lease(lease) {}
         ActiveExecution(const ActiveExecution &) = delete;
         ActiveExecution &operator=(const ActiveExecution &) = delete;
         ActiveExecution(ActiveExecution &&) noexcept = default;
         ActiveExecution &operator=(ActiveExecution &&) noexcept = default;
+        std::shared_ptr<ContextLease> context_lease;
         std::unique_ptr<PreparedExecution> prepared;
         LaunchProgress progress{LaunchProgress::NotStarted};
     };
@@ -320,9 +314,6 @@ public:
     void release_native_run(const void *owner);
     bool native_run_active() const;
     bool native_runs_outstanding() const;
-    void retain_run_result(uint32_t pipeline_slot, uint64_t run_epoch);
-    void release_run_result(uint64_t run_epoch);
-    DeviceRunTerminal device_run_terminal(uint32_t pipeline_slot, uint64_t run_epoch) const;
     /** Cleanup-only terminal storage keeps this context alive for close retry. */
     virtual bool terminal_backing_retained() const {
         return dump_collector_.terminal_backing_retained() || pmu_collector_.terminal_backing_retained() ||
@@ -457,28 +448,8 @@ public:
 
     int device_memset(void *dev_ptr, int value, size_t bytes);
 
-    /**
-     * This slot's run-result region, as the address a run's device side
-     * publishes into.
-     *
-     * Handed to the AICPU SO with the run's epoch: the two are only meaningful
-     * together, since the host decides what belongs to a run by comparing
-     * epochs. Zero for a slot outside the array, which the caller publishes as
-     * "no region" exactly as it did before one existed.
-     */
-    uint64_t run_result_region_base(uint32_t pipeline_slot);
-    int request_peer_cancel(uint32_t pipeline_slot, uint64_t run_epoch);
+    int request_peer_cancel(const ActiveExecution &active);
     int peer_cancel_wait_timeout_ms() const { return -1; }
-
-    /**
-     * That run's published diagnostic payload, or null when it published none.
-     *
-     * Null covers every undecided case the channel defines — never published,
-     * published under another run's epoch, or self-inconsistent — and they are
-     * deliberately not distinguished here: a caller that receives no payload
-     * has no diagnostic scene to read either way.
-     */
-    const uint8_t *device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, size_t *bytes_out) const;
 
     void get_retained_temp_buffer(uint32_t pipeline_slot, void **addr, size_t *size);
     void set_retained_temp_buffer(uint32_t pipeline_slot, void *addr, size_t size);
@@ -1123,7 +1094,6 @@ protected:
         RunResourceSlots<RetainedSmMirror>::Storage run_image_stagings;
         RunResourceSlots<std::unique_ptr<ArenaBank>>::Storage arena_banks;
         RunResourceSlots<HostPhaseRunState>::Storage host_phase_runs;
-        RunResourceSlots<NativeInvocationResultStorage>::Storage device_run_results;
     };
 
     /** Allocate every per-set resource for `granted`; publishes nothing. */
@@ -1225,6 +1195,7 @@ protected:
     Runtime *last_runtime_{nullptr};
 
     std::atomic<const void *> active_native_run_{nullptr};
+    std::shared_ptr<ActiveExecution::ContextLease> context_lease_{std::make_shared<ActiveExecution::ContextLease>()};
     std::atomic<bool> launch_poisoned_{false};
 
     // Dynamically loaded executor libraries (shared infra; the dlsym'd function-
@@ -1268,24 +1239,6 @@ protected:
     // onboard base's, which is what lets the shared host-phase code index by
     // slot without a per-platform branch.
     RunResourceSlots<HostPhaseRunState> host_phase_runs_;
-    /**
-     * One run's device-side terminal result, per pipeline slot.
-     *
-     * The same obligation the onboard base carries (see
-     * common/device_run_result.h): a runtime folds what the host needs into
-     * this region and publishes it before its kernel returns, so a run's own
-     * status is readable without naming shared state a later run resets. Here
-     * the simulated device writes host memory directly, so the region is the
-     * storage itself rather than a cached copy of a device allocation, and no
-     * transfer stands between the publisher and the reader.
-     *
-     * Value-initialized once and never cleared per run: `published` carries the
-     * publishing run's epoch, so a slot still holding an earlier run's record
-     * fails the epoch comparison rather than being mistaken for this run's.
-     */
-    RunResourceSlots<NativeInvocationResultStorage> device_run_results_;
-    mutable std::mutex retained_result_mu_;
-    std::unordered_map<uint64_t, DeviceRunResultRegion> retained_run_results_;
     ArgsDumpCollector dump_collector_;
     PmuCollector pmu_collector_;
     ScopeStatsCollector scope_stats_collector_;

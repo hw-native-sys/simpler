@@ -159,7 +159,6 @@ WseHostRunner::RunResourceStaging WseHostRunner::build_run_resources(size_t gran
     staged.sm_mirrors = RunResourceSlots<RetainedSmMirror>::build(granted);
     staged.run_image_stagings = RunResourceSlots<RetainedSmMirror>::build(granted);
     staged.host_phase_runs = RunResourceSlots<HostPhaseRunState>::build(granted);
-    staged.device_run_results = RunResourceSlots<NativeInvocationResultStorage>::build(granted);
     // The bank carries constructor arguments. Built here rather than filled in
     // after a resize, so the table is never visible holding a null entry.
     staged.arena_banks = RunResourceSlots<std::unique_ptr<ArenaBank>>::build(granted);
@@ -180,7 +179,6 @@ void WseHostRunner::commit_run_resources(size_t granted, RunResourceStaging &&st
     run_image_stagings_.commit(std::move(staged.run_image_stagings));
     arena_banks_.commit(std::move(staged.arena_banks));
     host_phase_runs_.commit(std::move(staged.host_phase_runs));
-    device_run_results_.commit(std::move(staged.device_run_results));
     // Last: until this is published, no run may name a set in the new tables.
     granted_run_resource_sets_ = granted;
 }
@@ -458,11 +456,6 @@ int WseHostRunner::device_memset(void *dev_ptr, int value, size_t bytes) {
     return 0;
 }
 
-uint64_t WseHostRunner::run_result_region_base(uint32_t pipeline_slot) {
-    if (pipeline_slot >= device_run_results_.size()) return 0;
-    return reinterpret_cast<uint64_t>(&device_run_results_[pipeline_slot]);
-}
-
 WseHostRunner::LaunchOutcome
 WseHostRunner::launch_execution(std::unique_ptr<PreparedExecution> prepared, WseLaunchPermit permit) noexcept {
     LaunchOutcome outcome;
@@ -471,7 +464,7 @@ WseHostRunner::launch_execution(std::unique_ptr<PreparedExecution> prepared, Wse
 
     std::unique_ptr<ActiveExecution> active;
     try {
-        active = std::make_unique<ActiveExecution>(nullptr, LaunchProgress::NotStarted);
+        active = std::make_unique<ActiveExecution>(context_lease_);
     } catch (...) {
         outcome.rc = PTO_RUNTIME_ERR_INTERNAL;
         return outcome;
@@ -499,43 +492,7 @@ WseHostRunner::launch_execution(std::unique_ptr<PreparedExecution> prepared, Wse
     return outcome;
 }
 
-void WseHostRunner::retain_run_result(uint32_t pipeline_slot, uint64_t run_epoch) {
-    std::lock_guard<std::mutex> lock(retained_result_mu_);
-    retained_run_results_.emplace(run_epoch, device_run_results_[pipeline_slot].result);
-}
-
-void WseHostRunner::release_run_result(uint64_t run_epoch) {
-    std::lock_guard<std::mutex> lock(retained_result_mu_);
-    retained_run_results_.erase(run_epoch);
-}
-
-bool WseHostRunner::native_runs_outstanding() const {
-    if (native_run_active()) return true;
-    std::lock_guard<std::mutex> lock(retained_result_mu_);
-    return !retained_run_results_.empty();
-}
-
-const uint8_t *WseHostRunner::device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, size_t *bytes_out) const {
-    if (bytes_out != nullptr) *bytes_out = 0;
-    std::lock_guard<std::mutex> lock(retained_result_mu_);
-    if (pipeline_slot >= device_run_results_.size()) return nullptr;
-    const auto retained = retained_run_results_.find(run_epoch);
-    const DeviceRunResultRegion &region =
-        retained != retained_run_results_.end() ? retained->second : device_run_results_[pipeline_slot].result;
-    if (!device_run_result_published(region, run_epoch)) return nullptr;
-    if (bytes_out != nullptr) *bytes_out = region.payload_bytes;
-    return region.payload;
-}
-
-DeviceRunTerminal WseHostRunner::device_run_terminal(uint32_t pipeline_slot, uint64_t run_epoch) const {
-    std::lock_guard<std::mutex> lock(retained_result_mu_);
-    if (pipeline_slot >= device_run_results_.size()) return {};
-    const auto retained = retained_run_results_.find(run_epoch);
-    return device_run_result_terminal(
-        retained != retained_run_results_.end() ? retained->second : device_run_results_[pipeline_slot].result,
-        run_epoch
-    );
-}
+bool WseHostRunner::native_runs_outstanding() const { return native_run_active() || context_lease_.use_count() > 1; }
 
 void WseHostRunner::get_retained_temp_buffer(uint32_t pipeline_slot, void **addr, size_t *size) {
     if (pipeline_slot >= retained_temp_addrs_.size()) {

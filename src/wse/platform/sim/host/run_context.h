@@ -80,7 +80,6 @@ struct NativeRunContext {
     long long trace_start_ns{0};
     long long runner_trace_start_ns{0};
     int completion_rc{-1};
-    bool result_observed{false};
     bool physical_complete{false};
     bool execution_retired{false};
     // Captured while the actual arguments exist, before physical retirement
@@ -110,10 +109,10 @@ struct NativeRunContext {
 
     bool peer_cancel_sent{false};
     int poll_peer_cancel() {
-        if (!active_execution || !active_execution->prepared || peer_cancel_sent) return 0;
+        if (physical_complete || peer_cancel_sent || !active_execution || !active_execution->prepared) return 0;
         const int32_t *request = active_execution->prepared->peer_cancel_request;
         if (!request || !__atomic_load_n(request, __ATOMIC_ACQUIRE)) return 0;
-        const int rc = runner->request_peer_cancel(descriptor.pipeline_slot, descriptor.run_epoch);
+        const int rc = runner->request_peer_cancel(*active_execution);
         if (rc == 0) peer_cancel_sent = true;
         return rc;
     }

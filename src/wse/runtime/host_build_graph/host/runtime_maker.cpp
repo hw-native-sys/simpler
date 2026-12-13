@@ -384,23 +384,6 @@ static bool resolve_graph_task_capacity(const uint64_t *ring_task_window, uint64
     return true;
 }
 
-static int32_t read_runtime_status(const Runtime *runtime, const HostApi *api, SharedMemoryHeader *host_header) {
-    if (api == nullptr || host_header == nullptr) return 0;
-    // The shared scheduler header can already belong to a successor.
-    if (const auto observed = api->observed_run_status(); observed.has_value()) return *observed;
-    if (runtime == nullptr) return 0;
-
-    void *device_sm = runtime->get_gm_sm_ptr();
-    if (device_sm == nullptr) {
-        return 0;
-    }
-
-    std::memcpy(host_header, device_sm, sizeof(SharedMemoryHeader));
-
-    int32_t sched_error_code = host_header->sched_error_code.load(std::memory_order_relaxed);
-    return runtime_status_from_error_code(sched_error_code);
-}
-
 static void release_run_tensor_leases(Runtime *runtime, const HostApi *api) {
     const TensorLeaseReleaseCounts counts = release_tensor_leases(runtime->tensor_leases(), api);
     LOG_DEBUG(
@@ -1771,7 +1754,7 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     return 0;
 }
 
-// Read device status only after launch and copy back written tensors.
+// The PE drain supplies the execution status. The scheduler header may belong to a successor.
 // This function releases nothing; release_run_bindings_impl retires its storage.
 extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched) {
     if (runtime == nullptr && execution_rc == 0) {
@@ -1793,26 +1776,7 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
 
     LOG_INFO("ChipTensor leases to process: %d", tensor_lease_count);
 
-    bool skip_tensor_copy_back = execution_rc != 0;
-    int32_t runtime_status = 0;
-    SharedMemoryHeader host_header;
-    memset(&host_header, 0, sizeof(host_header));
-
-    // A common observer's status has no shared-header scheduler provenance.
-    // Only the legacy fallback reads the shared header of a launched run.
-    if (execution_rc != 0 && launched != 0) {
-        runtime_status = read_runtime_status(runtime, api, &host_header);
-    }
-    if (runtime_status != 0) {
-        if (api->observed_run_status().has_value()) {
-            LOG_ERROR("Observed runtime status: %d (shared scheduler header not read)", runtime_status);
-        } else {
-            int32_t sched_error_code = host_header.sched_error_code.load(std::memory_order_relaxed);
-            LOG_RUNTIME_FAILURE(SIMPLER_ERROR_NONE, sched_error_code, runtime_status);
-        }
-    }
-
-    if (skip_tensor_copy_back) {
+    if (launched == 0 || execution_rc != 0) {
         LOG_WARN("Skipping tensor copy-back because execution failed");
     } else {
         for (int i = 0; i < tensor_lease_count; i++) {

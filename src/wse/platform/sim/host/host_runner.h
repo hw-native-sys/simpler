@@ -46,8 +46,6 @@
 #include "common/hardware_spec.h"
 #include "common/kernel_args.h"
 #include "common/device_phase.h"
-#include "common/device_run_result.h"
-#include "common/native_invocation_evidence.h"
 #include "common/chip_swimlane_profiling.h"
 #include "common/dma_workspace.h"
 #include "common/platform_config.h"
@@ -106,34 +104,18 @@ public:
     }
 
     struct PreparedExecution {
-        PreparedExecution(
-            const NativeRunIdentity &identity_in, Runtime &runtime_in, const CallConfig &config_in,
-            uint32_t pipeline_slot_in
-        ) :
+        PreparedExecution(const NativeRunIdentity &identity_in, Runtime &runtime_in, const CallConfig &config_in) :
             identity(identity_in),
             runtime(&runtime_in),
             config(config_in),
             dfx(shared_collector_config(config_in)),
-            scope_stats_capacity(runtime_in.scope_stats_capacity()),
-            pipeline_slot(pipeline_slot_in) {
+            scope_stats_capacity(runtime_in.scope_stats_capacity()) {
             // Device publication and host export share one resolved selection.
             runtime_in.dev.pmu_event_type = dfx.pmu_enabled ? static_cast<uint32_t>(dfx.pmu_event_type) : 0;
         }
         virtual ~PreparedExecution() = default;
         PreparedExecution(const PreparedExecution &) = delete;
         PreparedExecution &operator=(const PreparedExecution &) = delete;
-        PreparedExecution(PreparedExecution &&other) noexcept :
-            identity(other.identity),
-            runtime(std::exchange(other.runtime, nullptr)),
-            config(other.config),
-            dfx(std::move(other.dfx)),
-            scope_stats_capacity(other.scope_stats_capacity),
-            pipeline_slot(other.pipeline_slot),
-            num_aicore(other.num_aicore),
-            launch_aicpu_num(other.launch_aicpu_num),
-            peer_cancel_request(other.peer_cancel_request),
-            artifact_identity(other.artifact_identity) {}
-        PreparedExecution &operator=(PreparedExecution &&) = delete;
 
         NativeRunIdentity identity{};
         Runtime *runtime{nullptr};
@@ -141,7 +123,6 @@ public:
         // Per-run diagnostic selection, fixed through prepare, execution and retirement.
         DfxRunConfig dfx{};
         simpler::dfx::scope_stats_runs::CapacityMetadata scope_stats_capacity;
-        uint32_t pipeline_slot{UINT32_MAX};
         int num_aicore{0};
         int launch_aicpu_num{0};
         const int32_t *peer_cancel_request{};
@@ -151,13 +132,15 @@ public:
     };
 
     struct ActiveExecution {
-        explicit ActiveExecution(std::unique_ptr<PreparedExecution> prepared_in, LaunchProgress progress_in) noexcept :
-            prepared(std::move(prepared_in)),
-            progress(progress_in) {}
+        // A retired execution holds the context open until its observation is finalized.
+        struct ContextLease {};
+        explicit ActiveExecution(const std::shared_ptr<ContextLease> &lease) noexcept :
+            context_lease(lease) {}
         ActiveExecution(const ActiveExecution &) = delete;
         ActiveExecution &operator=(const ActiveExecution &) = delete;
         ActiveExecution(ActiveExecution &&) noexcept = default;
         ActiveExecution &operator=(ActiveExecution &&) noexcept = default;
+        std::shared_ptr<ContextLease> context_lease;
         std::unique_ptr<PreparedExecution> prepared;
         LaunchProgress progress{LaunchProgress::NotStarted};
     };
@@ -174,7 +157,7 @@ public:
     virtual std::unique_ptr<wse::GroupRun> begin_submission(const NativeRunDescriptor &) = 0;
     /** Submit a Runtime and retain all state needed to query and drain it. */
     virtual int prepare_execution(
-        Runtime &runtime, const CallConfig &config, uint32_t pipeline_slot, const NativeRunIdentity &identity,
+        Runtime &runtime, const CallConfig &config, const NativeRunIdentity &identity,
         const NativeRunDescriptor &native, std::unique_ptr<wse::GroupRun> admission,
         std::unique_ptr<PreparedExecution> *prepared
     ) = 0;
@@ -187,7 +170,7 @@ public:
     virtual void abandon_prepared_execution(PreparedExecution &prepared) noexcept = 0;
     /** Return one of the SIMPLER_NATIVE_RUN_POLL_* values without waiting. */
     virtual int poll_execution(const ActiveExecution &active) = 0;
-    virtual int request_peer_cancel(uint32_t pipeline_slot, uint64_t run_epoch) = 0;
+    virtual int request_peer_cancel(const ActiveExecution &active) = 0;
     /**
      * Wait for completion, publish DFX, and release per-run resources.
      *
@@ -222,7 +205,7 @@ public:
     bool seal_host_dep_gen_graph(const DfxRunConfig &dfx) noexcept;
     bool host_graph_retains_runs() const { return host_graph_exporter_.retains_runs(); }
 
-    /** Reserve the runner's single active native execution through finalize. */
+    /** Reserve the runner's single active native execution through physical retirement. */
     bool try_acquire_native_run(const void *owner, const NativeRunIdentity &identity, WseLaunchPermit *permit);
 
     // Reissue only for the same owner/identity after a proven NotStarted launch.
@@ -231,9 +214,6 @@ public:
     void release_native_run(const void *owner);
     bool native_run_active() const;
     bool native_runs_outstanding() const;
-    void retain_run_result(uint32_t pipeline_slot, uint64_t run_epoch);
-    void release_run_result(uint64_t run_epoch);
-    DeviceRunTerminal device_run_terminal(uint32_t pipeline_slot, uint64_t run_epoch) const;
     /** Cleanup-only terminal storage keeps this context alive for close retry. */
     virtual bool terminal_backing_retained() const {
         return dump_collector_.terminal_backing_retained() || pmu_collector_.terminal_backing_retained() ||
@@ -293,14 +273,6 @@ public:
     size_t caller_buffer_retained_count() const { return caller_device_buffers_.retained_count(); }
 
     virtual int device_memset(void *dev_ptr, int value, size_t bytes);
-
-    // Per-slot result storage. Zero denotes an invalid slot; epoch checks prevent
-    // a later run from consuming an earlier publication.
-    uint64_t run_result_region_base(uint32_t pipeline_slot);
-
-    // Returns null unless the result matches the requested slot and epoch and is published.
-    // On success bytes_out receives the complete result-region size.
-    const uint8_t *device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, size_t *bytes_out) const;
 
     void get_retained_temp_buffer(uint32_t pipeline_slot, void **addr, size_t *size);
     void set_retained_temp_buffer(uint32_t pipeline_slot, void *addr, size_t size);
@@ -753,7 +725,6 @@ protected:
         RunResourceSlots<RetainedSmMirror>::Storage run_image_stagings;
         RunResourceSlots<std::unique_ptr<ArenaBank>>::Storage arena_banks;
         RunResourceSlots<HostPhaseRunState>::Storage host_phase_runs;
-        RunResourceSlots<NativeInvocationResultStorage>::Storage device_run_results;
     };
 
     /** Allocate every per-set resource for `granted`; publishes nothing. */
@@ -830,6 +801,7 @@ protected:
     bool aicpu_so_loaded_{false};
 
     std::atomic<const void *> active_native_run_{nullptr};
+    std::shared_ptr<ActiveExecution::ContextLease> context_lease_{std::make_shared<ActiveExecution::ContextLease>()};
     std::atomic<bool> launch_poisoned_{false};
 
     // Dynamically loaded executor libraries (shared infra; the dlsym'd function-
@@ -853,11 +825,6 @@ protected:
     // Per-slot Host phase records are populated during prepare and shared by independent
     // diagnostic readers. A WSE runner holds the exclusive claim throughout a run.
     RunResourceSlots<HostPhaseRunState> host_phase_runs_;
-    // Epoch-tagged per-slot result storage, initialized once and published by the device.
-    // Simulation reads the Host backing directly. Never clear a live earlier run's result.
-    RunResourceSlots<NativeInvocationResultStorage> device_run_results_;
-    mutable std::mutex retained_result_mu_;
-    std::unordered_map<uint64_t, DeviceRunResultRegion> retained_run_results_;
     ArgsDumpCollector dump_collector_;
     PmuCollector pmu_collector_;
     ScopeStatsCollector scope_stats_collector_;

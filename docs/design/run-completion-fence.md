@@ -16,6 +16,16 @@ Sequential finalized calls can reuse the idle region, while overlapping
 observations or model references keep their own pool allocation until the last
 lease ends.
 
+Peer cancellation uses a host-written flag on a separate cache line in
+the live call's result storage. The A2/A3 TMR scheduler invalidates that line
+before polling. The host may post a request before the first callback, so
+device initialization leaves the flag alone. Once a transfer is attempted,
+even if the copy reports an error, the host keeps that allocation through
+last use and excludes it from the idle cache. Runs without cancellation
+still reuse idle storage without an extra host-to-device copy. The terminal
+record covers both the TMR error tail and the optional retirement details,
+so the host validates their publication together.
+
 Program execution retains its structured result record. Kernel execution
 requests that record when any diagnostic in its own `CallConfig` is enabled;
 DFX-off eager and captured Kernel calls have no private record. Their existing
@@ -380,6 +390,14 @@ failure-isolation rules decide retirement. Partial results and backend
 exceptions close runner admission through the same policy, after the owner
 is installed. A failing recovery policy cannot discard the owner or replace
 the launch rc. An exception or missing receipt is never a no-submission proof.
+
+In A2/A3 and A5 simulation, `PreparedExecution` owns the result region,
+invocation evidence and peer cancellation word at a stable address. A launch
+retry keeps that object. Once launched, `ActiveExecution` keeps it and a
+reference to the context lease through finalization. Physical retirement
+can return the pipeline slot while the original `HostApi` still reads the
+same region. The publication epoch validates the record. The context can
+close once all execution owners have released their references.
 
 ## Callable registration and execution mode identity
 

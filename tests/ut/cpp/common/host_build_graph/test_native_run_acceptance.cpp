@@ -33,14 +33,12 @@ struct CancelRunner : FakeRunner {
     int request_rc{0};
     int requests{0};
     int drains{0};
-    uint32_t requested_slot{0};
-    uint64_t requested_epoch{0};
+    const ActiveExecution *requested_execution{nullptr};
     int poll_execution(const ActiveExecution &) { return poll(); }
     int peer_cancel_wait_timeout_ms() const { return timeout_ms; }
-    int request_peer_cancel(uint32_t slot, uint64_t epoch) {
+    int request_peer_cancel(const ActiveExecution &active) {
         ++requests;
-        requested_slot = slot;
-        requested_epoch = epoch;
+        requested_execution = &active;
         return request_rc;
     }
     DrainOutcome drain_execution(ActiveExecution &) {
@@ -129,13 +127,24 @@ TEST(NativeRunAcceptanceTest, BlockingObserverDeliversPeerCancellationBeforeDrai
     };
     const auto result = context.drain_with_peer_cancel();
     EXPECT_EQ(runner.requests, 1);
-    EXPECT_EQ(runner.requested_slot, kPipelineSlot);
-    EXPECT_EQ(runner.requested_epoch, 11u);
+    EXPECT_EQ(runner.requested_execution, context.active_execution.get());
     EXPECT_EQ(runner.drains, 1);
     EXPECT_EQ(result.device_rc, -108);
     EXPECT_TRUE(result.physical_complete);
     EXPECT_EQ(context.poll_peer_cancel(), 0);
     EXPECT_EQ(runner.requests, 1);
+}
+
+TEST(NativeRunAcceptanceTest, LateCancellationDoesNotWriteAfterPhysicalCompletion) {
+    CancelRunner runner;
+    int32_t request = 1;
+    NativeRunContext<CancelRunner> context(&runner, CallConfig{}, 0, make_descriptor(nullptr), nullptr);
+    context.active_execution = std::make_unique<CancelRunner::ActiveExecution>();
+    context.peer_cancel_request = &request;
+    context.physical_complete = true;
+    EXPECT_EQ(context.poll_peer_cancel(), 0);
+    EXPECT_FALSE(context.peer_cancel_sent);
+    EXPECT_EQ(runner.requests, 0);
 }
 
 TEST(NativeRunAcceptanceTest, CooperativePeerCancellationDoesNotBlockOrProveRetirementOnTimeout) {

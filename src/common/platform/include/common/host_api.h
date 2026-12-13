@@ -19,6 +19,7 @@
 
 #include "common/chip_swimlane_extension.h"
 #include "common/calendar_phase_exchange.h"
+#include "common/device_run_result.h"
 #include "common/launch_entry_args.h"
 #include "platform_comm/urma_run_lease.h"
 #include "host/scheduler_notifications.h"
@@ -628,7 +629,15 @@ public:
     void set_observed_run_status(int32_t code) noexcept { observed_run_status_ = code; }
     std::optional<int32_t> observed_run_status() const noexcept { return observed_run_status_; }
 
+    // Directly mapped results remain owned by the execution through its last host observation.
+    void bind_run_result(const DeviceRunResultRegion &region) noexcept { result_region_ = &region; }
+
     const void *run_result(size_t *bytes_out) const noexcept {
+        if (result_region_ != nullptr) {
+            const bool published = device_run_result_published(*result_region_, run_epoch_);
+            if (bytes_out != nullptr) *bytes_out = published ? result_region_->payload_bytes : 0;
+            return published ? result_region_->payload : nullptr;
+        }
         if (ops_->get_run_result == nullptr) {
             if (bytes_out != nullptr) *bytes_out = 0;
             return nullptr;
@@ -671,6 +680,7 @@ public:
 
 private:
     std::optional<int32_t> observed_run_status_;
+    const DeviceRunResultRegion *result_region_{nullptr};
     /**
      * This run's identity for the caller-buffer table: its pipeline slot, offset so it is never
      * zero. The lane ends its declarations and device borrows after physical

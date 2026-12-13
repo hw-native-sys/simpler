@@ -143,8 +143,7 @@ struct DeviceRunner::ActiveRun {
     wse::DmaTrace dma_trace;
     SimThreadStartGate startup;
     WseRun *state{nullptr};
-    uint64_t epoch{0};
-    uint32_t pipeline_slot{0};
+    const PreparedExecution *owner{nullptr};
     uint64_t expected{0};
     std::chrono::steady_clock::time_point started;
     std::vector<std::thread> threads;
@@ -304,15 +303,15 @@ int DeviceRunner::ensure_binaries_loaded() {
 }
 
 int DeviceRunner::prepare_execution(
-    Runtime &runtime, const CallConfig &config, uint32_t slot, const NativeRunIdentity &identity,
-    const NativeRunDescriptor &native, std::unique_ptr<wse::GroupRun> admission, std::unique_ptr<PreparedExecution> *out
+    Runtime &runtime, const CallConfig &config, const NativeRunIdentity &identity, const NativeRunDescriptor &native,
+    std::unique_ptr<wse::GroupRun> admission, std::unique_ptr<PreparedExecution> *out
 ) {
     if (!out || *out || active_run_) return PTO_RUNTIME_ERR_INTERNAL;
     if (int rc = ensure_device_initialized(); rc != 0) return rc;
     if (int rc = ensure_binaries_loaded(); rc != 0) return rc;
     if (int rc = validate_active_callable(runtime); rc != 0) return rc;
     apply_call_config(config);
-    auto prepared = std::make_unique<PreparedExecution>(identity, runtime, config, slot);
+    auto prepared = std::make_unique<PreparedExecution>(identity, runtime, config);
     prepared->num_aicore = runtime.get_worker_count();
     prepared->launch_aicpu_num = 0;
     auto *descriptor =
@@ -396,8 +395,7 @@ int DeviceRunner::prepare_execution(
     for (uint32_t core = 0; core < regions.size(); ++core)
         used.push_back(runtime_used_(run->state, core));
     sram_.set_runtime_used(used);
-    run->epoch = identity.run_epoch;
-    run->pipeline_slot = slot;
+    run->owner = prepared.get();
     run->expected = descriptor->expected_tasks;
     completion_.reset(prepared->num_aicore);
     if (run->groups) run->groups->prepared();
@@ -456,15 +454,15 @@ WseLaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution
 
 int DeviceRunner::poll_execution(const ActiveExecution &) { return completion_.poll(); }
 
-int DeviceRunner::request_peer_cancel(uint32_t pipeline_slot, uint64_t run_epoch) {
-    if (!active_run_ || !run_epoch || active_run_->epoch != run_epoch || active_run_->pipeline_slot != pipeline_slot)
-        return PTO_RUNTIME_ERR_INVALID_STATE;
+int DeviceRunner::request_peer_cancel(const ActiveExecution &active) {
+    if (!active_run_ || active_run_->owner != active.prepared.get()) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (completion_.poll() == SIMPLER_NATIVE_RUN_POLL_NOT_READY) cancel_run_(active_run_->state);
     return 0;
 }
 
 DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
-    if (!active_run_ || !active.prepared) return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL);
+    if (!active_run_ || active_run_->owner != active.prepared.get())
+        return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL);
     auto cleanup = RAIIScopeGuard([&] {
         cleanup_run();
     });
@@ -479,6 +477,7 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL, true);
     const auto &config = active.prepared->config;
     if (config.output_prefix[0]) {
+        const auto epoch = active.prepared->identity.run_epoch;
         std::error_code error;
         std::filesystem::create_directories(config.output_prefix, error);
         if (error) {
@@ -490,10 +489,10 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         );
         const auto sync_word_count = active_run_->words.size();
         const auto *sync_words = active_run_->words.data();
-        if (!write_calendar(config.output_prefix, *descriptor, active_run_->epoch, sync_words, sync_word_count))
+        if (!write_calendar(config.output_prefix, *descriptor, epoch, sync_words, sync_word_count))
             return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
         std::ofstream trace(std::filesystem::path(config.output_prefix) / "wse_events.jsonl");
-        trace << "{\"epoch\":" << active_run_->epoch << ",\"expected_tasks\":" << active_run_->expected
+        trace << "{\"epoch\":" << epoch << ",\"expected_tasks\":" << active_run_->expected
               << ",\"core_count\":" << active.prepared->num_aicore / WSE_PE_PER_CORE;
         if (config.enable_chip_swimlane) trace << ",\"clock\":\"CLOCK_MONOTONIC\",\"timestamp_unit\":\"ns\"";
         trace << "}\n";
@@ -559,11 +558,10 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         memory << "]}";
         memory.close();
         if (!memory) return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
-        if (config.enable_chip_swimlane &&
-            !wse::write_swimlane_records(
-                config.output_prefix, *descriptor, active_run_->epoch, config.enable_chip_swimlane, active_run_->state,
-                run_events_, sync_records_, &active_run_->dma_trace
-            )) {
+        if (config.enable_chip_swimlane && !wse::write_swimlane_records(
+                                               config.output_prefix, *descriptor, epoch, config.enable_chip_swimlane,
+                                               active_run_->state, run_events_, sync_records_, &active_run_->dma_trace
+                                           )) {
             LOG_ERROR("Failed to write WSE swimlane records in %s", config.output_prefix);
             return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
         }
