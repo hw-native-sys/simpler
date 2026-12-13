@@ -571,7 +571,7 @@ public:
      * the run could still have reached the device, which the caller must treat
      * as a reason not to hand its borrows back.
      */
-    int abort_run_plan(uint32_t pipeline_slot, uint64_t run_epoch);
+    int abort_run_plan(const ChipWorkerNativeRun &attempt);
     /**
      * Whether this worker may order one run's native submission behind
      * another's right now, which is both a runtime capability and a
@@ -1114,12 +1114,13 @@ private:
         int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, uint32_t slot_id,
         uint64_t generation, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
         int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance,
-        SimplerPrepareRunFn prepare
+        SimplerPrepareRunFn prepare, ChipWorkerNativeRun *waiting_attempt = nullptr
     );
     ChipWorkerNativeRun prepare_native_run_for_lane(
         int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, const PipelineSlotLease &lease,
         uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value,
-        bool pipeline_leased, NativeRunProvenance provenance, SimplerPrepareRunFn prepare
+        bool pipeline_leased, NativeRunProvenance provenance, SimplerPrepareRunFn prepare,
+        ChipWorkerNativeRun &waiting_attempt
     );
     void submit_native_run_to_caller(const ChipWorkerNativeRun &run, void *caller_stream);
     bool progress_native_run_observation(const ChipWorkerNativeRun &run);

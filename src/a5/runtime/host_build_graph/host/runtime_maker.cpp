@@ -1245,8 +1245,7 @@ int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr
         void *staging = nullptr;
         size_t capacity = 0;
         api->get_retained_temp_buffer(&staging, &capacity);
-        // Device addresses are baked into the callback's graph. Its stamped
-        // slot excludes trim, so this is a current-epoch reference, never a grow.
+        // The saved graph embeds device addresses, so its staging must stay in place across retries.
         if (staging != plan->staging_backing || capacity < plan->staging_bytes) return PTO_RUNTIME_ERR_INTERNAL;
         const int rc = api->acquire_retained_temp(plan->staging_bytes, &staging, &capacity);
         if (rc != 0) {

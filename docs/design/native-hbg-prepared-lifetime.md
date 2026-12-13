@@ -35,12 +35,17 @@ without a declared direction keep their device storage until readback. The next
 call can overwrite the input once device execution has been proved complete and
 the block has no remaining references.
 
-The read-only input cache is owned by the workspace ledger. A parked prepare
-returns input staging if it has yet to save a graph. A saved graph keeps its
-input backing through the retry, which takes over the input reference under its
-own epoch. Abandoning the saved graph returns the reference. A proved
-execution retirement lets another prepare reuse the input while the original
-output is still pending. All slots can borrow the smallest fitting idle input
+Each managed native run owns a workspace record. Its blocks and any admission
+waiters share that record, so a late observation updates only the original
+run even after another call takes its slot. Execution retirement requires
+proof of completion. It returns scratch and read-only inputs while the run
+keeps writable HOST staging through copyback and binding release. Destruction
+with incomplete proof quarantines every block the run still holds.
+
+A parked prepare gives back scratch. A saved graph keeps the same workspace
+record and tensor backing across retries. An attempt without a saved graph
+returns its staging immediately. Abandoning a saved graph releases its
+unsubmitted references. All slots can borrow the smallest fitting idle input
 block. Growing an input keeps smaller blocks available for other calls until
 allocation pressure requires space. A mixed call normally reserves its output
 first so idle inputs can be reclaimed for that allocation. If the slot

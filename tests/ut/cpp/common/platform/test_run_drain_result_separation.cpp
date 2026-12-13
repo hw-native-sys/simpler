@@ -43,7 +43,6 @@ namespace {
 
 constexpr uint64_t kBudget = 1u << 20;
 constexpr uint32_t kSlot = 0;
-constexpr uint64_t kEpoch = 11;
 // A diagnostics result with no device meaning: the retained-ArgsDump close
 // returns this when it cannot prove it owns everything the run collected.
 constexpr int kDiagnosticsError = PTO_RUNTIME_ERR_INTERNAL;
@@ -90,13 +89,13 @@ private:
  * Both read `device_rc` for the fact and `combined()` for the caller; this
  * reports the caller's code so a case can assert both halves at once.
  */
-int settle_run(WorkspaceManager &m, const DrainOutcome &drain) {
-    m.note_run_fact(kSlot, kEpoch, WorkspaceManager::RunFact::Launched);
-    m.note_run_fact(kSlot, kEpoch, WorkspaceManager::RunFact::DrainAttempted);
+int settle_run(WorkspaceManager &m, const WorkspaceManager::Run &run, const DrainOutcome &drain) {
+    m.note_run_fact(run, WorkspaceManager::RunFact::Launched);
+    m.note_run_fact(run, WorkspaceManager::RunFact::DrainAttempted);
     const int caller_rc = drain.combined();
-    if (drain.device_rc == 0) m.note_run_fact(kSlot, kEpoch, WorkspaceManager::RunFact::DrainProvedComplete);
-    m.note_run_fact(kSlot, kEpoch, WorkspaceManager::RunFact::CopybackReturned);
-    m.note_run_fact(kSlot, kEpoch, WorkspaceManager::RunFact::BindingsReleased);
+    if (drain.device_rc == 0) m.note_run_fact(run, WorkspaceManager::RunFact::DrainProvedComplete);
+    m.note_run_fact(run, WorkspaceManager::RunFact::CopybackReturned);
+    m.note_run_fact(run, WorkspaceManager::RunFact::BindingsReleased);
     return caller_rc;
 }
 
@@ -109,22 +108,23 @@ int settle_run(WorkspaceManager &m, const DrainOutcome &drain) {
 TEST(RunDrainResultSeparation, ADiagnosticsFailureFailsTheCallerAndStillRetiresTheRun) {
     FakeBackend backend;
     WorkspaceManager m;
+    auto run = std::make_shared<WorkspaceRun>();
     ASSERT_TRUE(m.configure(backend.ops()));
     ASSERT_TRUE(m.set_limit(kBudget));
-    void *block = m.acquire(WorkspaceManager::staging_region(kSlot), kEpoch, 4096);
+    void *block = m.acquire(WorkspaceManager::staging_region(kSlot), run, 4096);
     ASSERT_NE(block, nullptr);
 
     const DrainOutcome drain = DrainOutcome::device_complete(kDiagnosticsError);
     // Visible: the caller is told the run failed, so no one reads an output
     // whose completeness nothing established.
-    EXPECT_EQ(settle_run(m, drain), kDiagnosticsError);
+    EXPECT_EQ(settle_run(m, run, drain), kDiagnosticsError);
 
     // And correctly attributed: the device finished, so the block carries no
     // consumer and is reusable before the context is destroyed at all.
     EXPECT_EQ(m.block_state(block), WorkspaceManager::BlockState::ProvenUnused);
     EXPECT_EQ(m.live_drainable_consumers(), 0u);
 
-    m.note_run_fact(kSlot, kEpoch, WorkspaceManager::RunFact::ContextDestroyed);
+    m.note_run_fact(run, WorkspaceManager::RunFact::ContextDestroyed);
     EXPECT_EQ(m.block_state(block), WorkspaceManager::BlockState::ProvenUnused);
 
     SimplerWorkspaceReport report{};
@@ -146,14 +146,15 @@ TEST(RunDrainResultSeparation, ADiagnosticsFailureFailsTheCallerAndStillRetiresT
 TEST(RunDrainResultSeparation, ADeviceErrorKeepsPriorityAndQuarantinesTheRunsBlocks) {
     FakeBackend backend;
     WorkspaceManager m;
+    auto run = std::make_shared<WorkspaceRun>();
     ASSERT_TRUE(m.configure(backend.ops()));
     ASSERT_TRUE(m.set_limit(kBudget));
-    void *block = m.acquire(WorkspaceManager::staging_region(kSlot), kEpoch, 4096);
+    void *block = m.acquire(WorkspaceManager::staging_region(kSlot), run, 4096);
     ASSERT_NE(block, nullptr);
 
     DrainOutcome drain = DrainOutcome::device_error(kDeviceError);
     drain.diagnostics_rc = kDiagnosticsError;
-    EXPECT_EQ(settle_run(m, drain), kDeviceError);
+    EXPECT_EQ(settle_run(m, run, drain), kDeviceError);
 
     // The device never proved it finished, so the run keeps its hold: these
     // bytes may still be read by work the host cannot see.
@@ -161,7 +162,7 @@ TEST(RunDrainResultSeparation, ADeviceErrorKeepsPriorityAndQuarantinesTheRunsBlo
     EXPECT_EQ(m.live_drainable_consumers(), 1u);
 
     // No further fact can arrive after this, so the hold becomes permanent.
-    m.note_run_fact(kSlot, kEpoch, WorkspaceManager::RunFact::ContextDestroyed);
+    m.note_run_fact(run, WorkspaceManager::RunFact::ContextDestroyed);
     EXPECT_EQ(m.block_state(block), WorkspaceManager::BlockState::Quarantined);
 
     SimplerWorkspaceReport report{};

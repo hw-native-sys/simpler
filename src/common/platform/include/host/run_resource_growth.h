@@ -129,7 +129,7 @@ public:
      *
      * @return 0 when this plan may grow now, else a typed resource-wait code
      */
-    int claim_permission(uint32_t slot, std::uint64_t run_epoch, AutoAdmissionState::Phase phase);
+    int claim_permission(uint32_t slot, const WorkspaceManager::Run &run, AutoAdmissionState::Phase phase);
 
     /** Whether a waiting plan may not yet try again. */
     bool still_blocked(uint32_t slot, AutoAdmissionState::Phase phase);

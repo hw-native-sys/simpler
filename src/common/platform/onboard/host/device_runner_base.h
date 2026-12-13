@@ -283,8 +283,9 @@ public:
     void release_native_run_reservation(const void *owner);
     void release_native_run_observation(const void *owner);
     bool owns_native_run_observation(const void *owner) const;
-    bool
-    retire_run_workspace(uint32_t slot, uint64_t run_epoch, bool retain_host_outputs, void **retired_unmanaged_staging);
+    bool retire_run_workspace(
+        uint32_t slot, const WorkspaceManager::Run &run, bool retain_host_outputs, void **retired_unmanaged_staging
+    );
     bool native_runs_outstanding(bool include_caller_owners = true) const;
     bool has_retirable_predecessor(uint32_t preparing_slot) const;
     struct RunStreams;
@@ -654,12 +655,7 @@ public:
     std::shared_ptr<void> get_prepare_plan(uint32_t slot) const {
         return slot < prepare_plans_.size() ? prepare_plans_[slot] : std::shared_ptr<void>{};
     }
-    void set_prepare_plan(uint32_t slot, uint64_t epoch, std::shared_ptr<void> plan) {
-        if (slot >= auto_admission_.slots() || slot >= prepare_plans_.size()) return;
-        auto_admission_.begin_plan(slot, epoch, AutoAdmissionState::Phase::Planned);
-        auto_admission_.note_plan_stamped(slot);
-        prepare_plans_[slot] = std::move(plan);
-    }
+    void set_prepare_plan(uint32_t slot, std::shared_ptr<void> plan);
     int acquire_sm_mirror(uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **addr_out);
     /**
      * Retain the host buffer a run assembles its device execution image in.
@@ -792,36 +788,13 @@ public:
         return cost != nullptr ? *cost : RunResourceCost{};
     }
 
-    /**
-     * Give up every resource a saved plan still holds, at whatever stage it
-     * reached, and forget it.
-     *
-     * The one path every abandonment uses — a caller's, a close, a poison —
-     * because a plan that waited owns things an unprepared run does not: its
-     * input staging reference, its growth permission, and whatever its
-     * in-flight transaction had staged. Refuses rather than guessing when the
-     * run could still have reached the device, since releasing a borrow then
-     * would hand back pages device work may still name.
-     *
-     * Idempotent: a second call for a slot whose plan is gone, or for an epoch
-     * that no longer owns it, reports success and does nothing.
-     *
-     * @return 0 when the slot holds no plan for this epoch afterwards
-     */
-    // Called only after native reservation proves exclusive ownership of slot.
-    void adopt_run_plan_attempt(uint32_t pipeline_slot, std::uint64_t run_epoch, bool retain_fixed_plan);
-    int abort_run_plan(uint32_t pipeline_slot, std::uint64_t run_epoch);
+    // Only a parked attempt can be cancelled externally. Failed preparation
+    // already owns the slot reservation, including any unpublished heap lease.
+    int abort_run_plan(uint32_t pipeline_slot, const void *wait_owner);
+    void rollback_run_plan(uint32_t pipeline_slot);
 
-    /**
-     * Give back what one prepare attempt took under its own identity, keeping
-     * the slot's saved plan for the attempt that continues it.
-     *
-     * The wait path's counterpart to `abort_run_plan`: a retry takes its own
-     * claims and its own input-staging reference under its own identity, so the
-     * attempt that stood down must hand its back. The plan, the wait set it
-     * captured and the growth permission it holds all stay.
-     */
-    void release_plan_epoch_refs(uint32_t pipeline_slot, std::uint64_t run_epoch);
+    WorkspaceManager::Run adopt_run_plan_attempt(uint32_t pipeline_slot, bool retain_fixed_plan);
+    void release_attempt_refs(uint32_t pipeline_slot, const WorkspaceManager::Run &run, const void *wait_owner);
 
     /** Withdraw a slot's resource proof. */
     void clear_run_resource_proof(uint32_t pipeline_slot) {
@@ -869,7 +842,7 @@ public:
      * state ends with it: from here the run owns its resources as a prepared
      * run, not as a plan that might still resume.
      */
-    void note_run_resources_proven(uint32_t pipeline_slot, std::uint64_t run_epoch);
+    void note_run_resources_proven(uint32_t pipeline_slot);
 
     /**
      * Report one run fact at the boundary that produced it.
@@ -877,7 +850,8 @@ public:
      * Called from the run phase entries, never derived from a phase word or
      * from the code a caller received.
      */
-    void note_workspace_run_fact(const NativeRunIdentity &identity, WorkspaceManager::RunFact fact);
+    void note_workspace_run_fact(const WorkspaceManager::Run &run, WorkspaceManager::RunFact fact);
+    void note_prepared_run_fact(const NativeRunIdentity &identity, WorkspaceManager::RunFact fact);
 
     /**
      * Name the consumer region this thread's next workspace request serves.
@@ -898,7 +872,7 @@ public:
     static WorkspaceManager::RegionKey workspace_plan_region() noexcept;
 
     struct WorkspacePrepareState {
-        std::uint64_t epoch{0};
+        WorkspaceManager::Run run;
         uint32_t pipeline_slot{0};
         WorkspaceManager::RegionKey region{};
         void *region_backing{nullptr};
@@ -911,10 +885,10 @@ public:
     // claims explicitly before this scope ends.
     class PrepareWorkspaceScope {
     public:
-        explicit PrepareWorkspaceScope(uint32_t pipeline_slot = 0, std::uint64_t run_epoch = 0);
+        explicit PrepareWorkspaceScope(uint32_t pipeline_slot = 0, const WorkspaceManager::Run &run = {});
         ~PrepareWorkspaceScope();
         // Assign after native-run admission, before callbacks acquire workspace.
-        void set_run_identity(uint32_t pipeline_slot, std::uint64_t run_epoch) noexcept;
+        void set_run(uint32_t pipeline_slot, const WorkspaceManager::Run &run) noexcept;
         PrepareWorkspaceScope(const PrepareWorkspaceScope &) = delete;
         PrepareWorkspaceScope &operator=(const PrepareWorkspaceScope &) = delete;
 
@@ -2446,13 +2420,12 @@ protected:
     /** Whether a waiting plan may not yet try again. */
     bool growth_still_blocked(uint32_t pipeline_slot, AutoAdmissionState::Phase phase);
     /** Take the context's growth permission, or report that a plan must wait. */
-    int claim_growth_permission(uint32_t pipeline_slot, std::uint64_t run_epoch, AutoAdmissionState::Phase phase);
+    int claim_growth_permission(uint32_t pipeline_slot, AutoAdmissionState::Phase phase);
     /** Turn a refused growth into a bounded wait on named consumers, or a failure. */
     int report_growth_refusal(
         uint32_t pipeline_slot, AutoAdmissionState::Phase phase, std::size_t shortfall, GrowthAttempt outcome
     );
-    /** Whether any run holding the native execution claim is this epoch. */
-    bool native_run_is_live(std::uint64_t run_epoch) const;
+    ScratchPool::Lease take_heap_lease(uint32_t pipeline_slot);
     /** Withdraw a slot's saved graph plan without freeing its storage. */
     void invalidate_graph_staging(uint32_t pipeline_slot);
 
@@ -3461,7 +3434,6 @@ protected:
         RunBoundaryLedger::Storage run_boundaries_observed;
         QueuedStreamWaits::Storage queued_waits;
         RunBoundaryMarks::Storage boundary_marks;
-        WorkspaceManager::Storage workspace_runs;
         ArchRunResourceStaging arch;
     };
 

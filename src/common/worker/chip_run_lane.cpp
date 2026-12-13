@@ -62,7 +62,7 @@ struct ChipRunState {
     // round, because what clears it is another run's retirement rather than
     // this run reaching the front. A run carrying it owns resources an
     // unprepared run does not, so every abandonment path gives them back.
-    bool resource_wait{false};
+    ChipWorkerNativeRun waiting_attempt;
     // The backend declined to order this run behind the run ahead of it. Kept
     // per run because the pair cannot change while both are live: the run ahead
     // stays ahead until it retires, and this one then reaches the front and
@@ -373,8 +373,10 @@ struct ChipRunLaneState {
         run->native_run = worker->prepare_native_run_for_lane(
             run->callable_id, &run->args, run->config, run->lease, run->run_id, run->dispatch_id, run->accepted_state,
             run->accepted_value, run->pipeline_leased, run->provenance,
-            run->owner == ChipRunOwner::Caller ? worker->prepare_caller_run_fn_ : worker->prepare_run_fn_
+            run->owner == ChipRunOwner::Caller ? worker->prepare_caller_run_fn_ : worker->prepare_run_fn_,
+            run->waiting_attempt
         );
+        run->waiting_attempt = {};
         run->phase = ChipRunState::Phase::PREPARED;
         run->disposition = ChipRunPreparationDisposition::NATIVE_PREPARED;
         if (run->peer_cancel_request != nullptr) worker->bind_peer_cancel(run->native_run, run->peer_cancel_request);
@@ -436,15 +438,12 @@ struct ChipRunLaneState {
      * than handing its borrows back.
      */
     bool release_run_plan(const std::shared_ptr<ChipRunState> &run) noexcept {
-        if (!run->resource_wait) return true;
-        run->resource_wait = false;
+        if (!run->waiting_attempt) return true;
         if (worker == nullptr) return true;
         int rc = 0;
         try {
-            // Zero epoch: a run whose prepare asked to wait never received a
-            // native-run identity, and the slot holds exactly one plan, so the
-            // slot alone names what has to be given back.
-            rc = worker->abort_run_plan(run->lease.slot_id, 0);
+            rc = worker->abort_run_plan(run->waiting_attempt);
+            if (rc == 0) run->waiting_attempt = {};
         } catch (...) {
             rc = -1;
         }
@@ -681,13 +680,11 @@ struct ChipRunLaneState {
                 // without launching: the run ahead of it is what frees those
                 // resources, and the progress that retires it is the same
                 // progress that brings this run back here.
-                run->resource_wait = true;
                 return;
             } catch (...) {
                 fail_prepare(run);
                 return;
             }
-            run->resource_wait = false;
         }
         if (!run->activated) return;
         // Read before the attempt, so a release landing between the two cannot
@@ -986,7 +983,6 @@ struct ChipRunLaneState {
             // Same treatment as at the front: it keeps everything it holds and
             // is offered again, because what it waits for is another run's
             // retirement rather than its own position in the queue.
-            run->resource_wait = true;
             return;
         } catch (...) {
             fail_prepare(run);
@@ -1150,7 +1146,7 @@ struct ChipRunLaneState {
             }
             return DrainOutcome::Progressed;
         }
-        if (run->resource_wait && !completed.empty()) {
+        if (run->waiting_attempt && !completed.empty()) {
             // Actual workspace pressure may require delivery of an old call's
             // retained host outputs. Poll/progress never takes this path.
             const auto previous = completed.front();
@@ -1261,7 +1257,7 @@ struct ChipRunLaneState {
     bool block_on_front(const std::shared_ptr<ChipRunState> &observer = nullptr) {
         const auto front = execution_at(0);
         if (!front) return false;
-        if (front->resource_wait && !completed.empty()) {
+        if (front->waiting_attempt && !completed.empty()) {
             const auto previous = completed.front();
             if (previous->owner == ChipRunOwner::FrameworkObserver) {
                 if (!transfer_framework(previous)) throw std::runtime_error("framework transfer is busy");

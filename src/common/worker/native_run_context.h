@@ -27,6 +27,8 @@
 #include "runtime_c_api.h"
 #include "runtime.h"
 
+class WorkspaceRun;
+
 /**
  * The single placement-owned carrier for one progressable native lifecycle.
  * It captures immutable selection, identity, acceptance, configuration, and
@@ -172,6 +174,8 @@ struct NativeRunContext {
     bool framework_transfer_eligible{false};
     // This call's finished host-phase export requirement, retained across slot reuse.
     bool clock_alignment_log_required{false};
+    // Managed staging can outlive both preparation and execution slot ownership.
+    std::shared_ptr<WorkspaceRun> workspace;
     // Detached unmanaged HOST staging, owned until output delivery/release.
     void *retired_host_staging{nullptr};
     std::atomic<NativeRunPhase> phase{NativeRunPhase::Prepared};

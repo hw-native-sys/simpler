@@ -1419,34 +1419,55 @@ TEST(ChipRunLaneCallerBuffersTest, AnUnprovenLastConsumerKeepsTheReference) {
 }
 
 TEST(ChipRunLaneCallerBuffersTest, ARefusedFixedDepthPlanAbortKeepsTheWaitingRunsBorrow) {
-    ChipWorker worker;
-    prime_worker(worker);
-    prime_caller_buffers(worker);
-    ASSERT_FALSE(worker.automatic_admission_);
-    unsigned aborts = 0;
-    // The callback ABI has no capture, so the context owns the observed count.
-    worker.device_ctx_ = &aborts;
-    worker.abort_run_plan_fn_ = [](void *ctx, uint32_t slot, uint64_t epoch) -> int {
-        ++*static_cast<unsigned *>(ctx);
-        EXPECT_EQ(slot, 1u);
-        EXPECT_EQ(epoch, 0u);
-        return PTO_RUNTIME_ERR_INVALID_STATE;
-    };
-    ChipRunLane lane(worker);
-    ChipRun first = submit(lane, 101, 0, true, device_args());
-    ASSERT_TRUE(first.launched());
-    g_prepare_rc[1] = SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
-    ChipRun waiting = submit(lane, 102, 1, true, device_args());
-    ASSERT_FALSE(waiting.launched());
-    EXPECT_THROW(waiting.abandon(), std::runtime_error);
-    EXPECT_EQ(aborts, 1u);
-    EXPECT_EQ(g_released, (std::vector<std::pair<uint64_t, int>>{{2, 1}}));
-    g_complete[0] = true;
-    EXPECT_TRUE(first.done());
-    EXPECT_EQ(g_released, (std::vector<std::pair<uint64_t, int>>{{2, 1}, {1, 0}}));
-    EXPECT_THROW(lane.close(), std::runtime_error);
-    worker.device_ctx_ = nullptr;
-    worker.finalize();
+    for (bool has_abort : {true, false}) {
+        SCOPED_TRACE(has_abort);
+        ChipWorker worker;
+        prime_worker(worker);
+        prime_caller_buffers(worker);
+        ASSERT_FALSE(worker.automatic_admission_);
+        struct Abort {
+            unsigned calls{0};
+            unsigned waits{0};
+            const void *owner{nullptr};
+        } abort;
+        worker.device_ctx_ = &abort;
+        worker.prepare_run_fn_ = [](void *ctx, void *storage, int32_t id, const void *args, const CallConfig *config,
+                                    const NativeRunDescriptor *descriptor) {
+            if (descriptor->pipeline_slot == 1) {
+                auto &observed = *static_cast<Abort *>(ctx);
+                ++observed.waits;
+                EXPECT_NE(descriptor->wait_owner, observed.owner);
+                observed.owner = descriptor->wait_owner;
+            }
+            return prepare_run(ctx, storage, id, args, config, descriptor);
+        };
+        worker.abort_run_plan_fn_ = [](void *ctx, uint32_t slot, const void *owner) -> int {
+            auto &observed = *static_cast<Abort *>(ctx);
+            ++observed.calls;
+            EXPECT_EQ(slot, 1u);
+            EXPECT_NE(owner, nullptr);
+            EXPECT_EQ(owner, observed.owner);
+            return PTO_RUNTIME_ERR_INVALID_STATE;
+        };
+        if (!has_abort) worker.abort_run_plan_fn_ = nullptr;
+        ChipRunLane lane(worker);
+        ChipRun first = submit(lane, 101, 0, true, device_args());
+        ASSERT_TRUE(first.launched());
+        g_prepare_rc[1] = SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
+        ChipRun waiting = submit(lane, 102, 1, true, device_args());
+        ASSERT_FALSE(waiting.launched());
+        ASSERT_FALSE(waiting.done());
+        EXPECT_THROW(waiting.abandon(), std::runtime_error);
+        EXPECT_GE(abort.waits, 2u);
+        EXPECT_EQ(abort.calls, has_abort ? 1u : 0u);
+        EXPECT_EQ(g_released, (std::vector<std::pair<uint64_t, int>>{{2, 1}}));
+        g_complete[0] = true;
+        EXPECT_TRUE(first.done());
+        EXPECT_EQ(g_released, (std::vector<std::pair<uint64_t, int>>{{2, 1}, {1, 0}}));
+        EXPECT_THROW(lane.close(), std::runtime_error);
+        worker.device_ctx_ = nullptr;
+        worker.finalize();
+    }
 }
 
 // The lane, borrow table and guarded free are real; only device execution is stubbed.

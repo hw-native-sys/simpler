@@ -2475,7 +2475,7 @@ static void check_retained_submission_storage(bool grow) {
     for (auto fact :
          {WorkspaceManager::RunFact::NoDeviceSubmission, WorkspaceManager::RunFact::CopybackReturned,
           WorkspaceManager::RunFact::BindingsReleased, WorkspaceManager::RunFact::ContextDestroyed})
-        runner.note_workspace_run_fact(id, fact);
+        runner.note_prepared_run_fact(id, fact);
     void *old_source = old->args.runtime_upload_source;
     void *old_device = old->args.shared_state;
     void *old_result = runner.result_region_ptr(1);
@@ -2553,12 +2553,12 @@ static void check_retained_temporary_storage(bool grow) {
     for (auto fact :
          {WorkspaceManager::RunFact::NoDeviceSubmission, WorkspaceManager::RunFact::CopybackReturned,
           WorkspaceManager::RunFact::BindingsReleased, WorkspaceManager::RunFact::ContextDestroyed})
-        runner.note_workspace_run_fact(stale, fact);
+        runner.note_prepared_run_fact(stale, fact);
     assert(runner.pending_prepared_uses() == 1);
     for (auto fact :
          {WorkspaceManager::RunFact::NoDeviceSubmission, WorkspaceManager::RunFact::CopybackReturned,
           WorkspaceManager::RunFact::BindingsReleased, WorkspaceManager::RunFact::ContextDestroyed})
-        runner.note_workspace_run_fact(id, fact);
+        runner.note_prepared_run_fact(id, fact);
     assert(runner.pending_prepared_uses() == 0);
     void *next = nullptr;
     assert(runner.acquire_retained_temp(0, grow ? 4096 : 128, &next, &capacity) == 0);

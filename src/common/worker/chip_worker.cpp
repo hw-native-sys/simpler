@@ -1292,11 +1292,12 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run(
 ChipWorkerNativeRun ChipWorker::prepare_native_run_for_lane(
     int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, const PipelineSlotLease &lease,
     uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value,
-    bool pipeline_leased, NativeRunProvenance provenance, SimplerPrepareRunFn prepare
+    bool pipeline_leased, NativeRunProvenance provenance, SimplerPrepareRunFn prepare,
+    ChipWorkerNativeRun &waiting_attempt
 ) {
     return prepare_native_run_on_slot(
         callable_id, args, config, lease.slot_id, lease.generation, run_id, dispatch_id, accepted_state, accepted_value,
-        pipeline_leased, provenance, prepare
+        pipeline_leased, provenance, prepare, &waiting_attempt
     );
 }
 
@@ -1320,9 +1321,10 @@ uint32_t ChipWorker::admissible_run_resource_sets() const {
     return reported > pipeline_contract_.pipeline_depth ? pipeline_contract_.pipeline_depth : reported;
 }
 
-int ChipWorker::abort_run_plan(uint32_t pipeline_slot, uint64_t run_epoch) {
-    if (abort_run_plan_fn_ == nullptr || device_ctx_ == nullptr) return 0;
-    return abort_run_plan_fn_(device_ctx_, pipeline_slot, run_epoch);
+int ChipWorker::abort_run_plan(const ChipWorkerNativeRun &attempt) {
+    if (abort_run_plan_fn_ == nullptr || device_ctx_ == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (!attempt || attempt.entry_->owner != this) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    return abort_run_plan_fn_(device_ctx_, attempt.slot_id(), attempt.entry_.get());
 }
 
 int ChipWorker::native_prepare_mode() const {
@@ -1393,7 +1395,8 @@ void ChipWorker::configure_launch_depth(unsigned depth) {
 ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
     int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, uint32_t slot_id,
     uint64_t generation, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
-    int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance, SimplerPrepareRunFn prepare
+    int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance, SimplerPrepareRunFn prepare,
+    ChipWorkerNativeRun *waiting_attempt
 ) {
     validate_execution_process();
     require_ccu_run_admission();
@@ -1486,17 +1489,20 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
         const auto prepared = prepared_ccu_workspaces_.find(dispatch_id);
         if (prepared != prepared_ccu_workspaces_.end()) ccu_workspace = prepared->second;
     }
-    const NativeRunDescriptor descriptor{slot_id,
-                                         region_banks_for_slot(slot_id).image,
-                                         run_id,
-                                         generation,
-                                         dispatch_id,
-                                         run_epoch,
-                                         accepted_state,
-                                         accepted_value,
-                                         launch_depth_ > 1 ? 1u : 0u,
-                                         provenance,
-                                         ccu_workspace};
+    const NativeRunDescriptor descriptor{
+        slot_id,
+        region_banks_for_slot(slot_id).image,
+        run_id,
+        generation,
+        dispatch_id,
+        run_epoch,
+        accepted_state,
+        accepted_value,
+        launch_depth_ > 1 ? 1u : 0u,
+        provenance,
+        ccu_workspace,
+        waiting_attempt ? prepared.get() : nullptr
+    };
     if (!reset_native_run_storage(run_storage, prepared->storage.size())) {
         throw std::runtime_error("native prepare requires reusable storage " + format_native_run_identity(run));
     }
@@ -1509,6 +1515,9 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
             );
         }
         if (rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) {
+            // The carrier returns to the cache. Keep the attempt itself alive
+            // until the next prepare adopts the plan or the lane cancels it.
+            if (waiting_attempt) *waiting_attempt = run;
             throw PreparedRunResourceWait(
                 "native prepare is waiting for run resources a live consumer still holds " +
                 format_native_run_identity(run)

@@ -47,8 +47,7 @@ int main(int argc, char **argv) {
         "typed-workspace-refusal"
     );
     require(fixture.accepted == 0 && launch_counts() == before, "refusal-before-kernel-submission");
-    check(simpler_abort_run_plan_ctx(fixture.context, 0, fixture.epoch), "abort-only-refused-plan");
-    const auto after_budget = fixture.report("after-refusal-abort");
+    const auto after_budget = fixture.report("after-refusal");
     require(
         after_budget.reserved_bytes <= before_budget.reserved_bytes &&
             after_budget.live_blocked == before_budget.live_blocked,
