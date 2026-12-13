@@ -315,9 +315,9 @@ local distortion is visible even when the two wall times are close.
 
 Raw A5 HBG captures declare `metadata.scheduler_model = "calendar"` and
 `metadata.runtime = "host_build_graph"`. L1 rows include block index and block
-count after the zero-valued `run_epoch` column. L2 adds `calendar_task_events` and the AICPU
-lifecycle timestamps. L3 and L4 use the same run identity for scheduler phase
-streams. For integer-cycle accounting, run:
+count after the receive-to-start duration. L2 adds `calendar_task_events` and the
+AICPU lifecycle timestamps. L3 and L4 add scheduler phase streams for the
+same execution. To inspect integer-cycle accounting, run
 
 ```bash
 python -m simpler_setup.tools.hbg.scalar_profile chip_swimlane_records.json \
@@ -512,7 +512,7 @@ layers to be aware of:**
         "published_buffers": <int>,
         "dropped_records": <int>
       },
-      "host_span_run_epoch": <int>,    // optional Program link to Host STRACE
+      "host_invocation": {"pid": <int>, "inv": <int>}, // optional Program link to Host STRACE
       "verdict": <str>
     },
 
@@ -554,12 +554,11 @@ layers to be aware of:**
 
   // Bulk task streams. Tuple column order is fixed.
   //   aicore_tasks: [core_id, task_token, reg_task_id,
-  //                  start_cycles, end_cycles, receive_to_start_cycles,
-  //                  run_epoch]
+  //                  start_cycles, end_cycles, receive_to_start_cycles]
   //   scheduler_tasks.records: [core_id, reg_task_id,
-  //                             dispatch_cycles, finish_cycles, run_epoch]
+  //                             dispatch_cycles, finish_cycles]
   //
-  // Program files contain one execution. The run_epoch column is zero.
+  // Each Program file contains one execution.
   // A5 HBG appends block_index and block_count to aicore_tasks rows.
   "aicore_tasks": [[...], ...],
   "scheduler_tasks": {
@@ -583,25 +582,31 @@ layers to be aware of:**
       "physical_core_id": "<int|null>",
       "capture": {"committed": <int>, "dropped": <int>, "truncated": <bool>},
       "records": [{"start_cycles": <int>, "end_cycles": <int>,
-                   "run_epoch": <int>, "loop_iter": <int>, "kind": <str>,
+                   "loop_iter": <int>, "kind": <str>,
                    "tasks_processed": <int>, "task_id": "<int|null>"}],
       "metrics": [{"record_index": <int>, ...}]
     }]
   },
 
   // Orchestrator records (level >= 4 only).
-  //   orch record:  {submit_idx, task_id, start_cycles, end_cycles, run_epoch}
+  //   orch record:  {submit_idx, task_id, start_cycles, end_cycles}
   "aicpu_orchestrator_phases": [ [ {...}, ... ], ... ]   // level >= 4 only
 }
 ```
 
 Within a Program file, the converter joins `aicore_tasks` and
-`scheduler_tasks.records` by `(run_epoch, core_id, reg_task_id)`. The row
-`run_epoch` is zero throughout a device execution file. The execution sequence
-in `metadata.collection.execution_end` distinguishes executions on the same
-service, including repeated launches of a graph that reuse the same task IDs.
-The optional `host_span_run_epoch` links the Program capture to its native
-`chip.run` span in Host STRACE.
+`scheduler_tasks.records` by `(core_id, reg_task_id)`. The file's
+`metadata.collection.execution_end.sequence` identifies one execution
+within a DFX service. Two replays can share the same `recording_key` and
+reuse every task ID. Each has its own sequence and file.
+
+When Host STRACE is active, a Program capture records the process ID
+and invocation number in `metadata.collection.host_invocation`. The converter
+requires exactly one Host `chip.run` span matching this pair when it reads the
+logs. It also verifies this pair when reusing saved alignment. A device
+execution without this pair has no Host alignment, even if a nearby Host
+window fits. The pair stays on the Host. A Kernel replay has no per-execution
+Host invocation.
 
 Device timestamps are raw `get_sys_cnt` cycles (uint64). AICore supplies the
 `task_token`, which can repeat on one core when SPMD blocks outnumber the
@@ -615,9 +620,9 @@ a successor. The collector charges the publication against that entry's
 budget before copying the payload. It refuses unknown keys and closed
 entries. Once the entry closes, the writer owns its data.
 
-Use the converter from the same checkout as the runtime. It requires seven
-columns in each AICore task row (nine for A5 HBG), five in each scheduler
-task row and a `run_epoch` field in each device phase record.
+Use the converter from the same checkout as the runtime. It expects six
+columns in each AICore task row (eight for A5 HBG) and four in each scheduler
+task row. Phase records inherit the execution identity from the file.
 
 #### Reader output (µs domain)
 
@@ -626,6 +631,7 @@ microseconds, downstream code sees:
 
 | Field | Meaning |
 | ----- | ------- |
+| `execution_sequence` | Device sequence from the capture's execution END. Standalone collections without that record carry `None`. |
 | `task_id` | Runtime task id, as the handle's encoded word (`TaskId::to_uint64`). The fields above its low 32 bits are also exposed split off, under names that differ by runtime because the layouts do — see the table below |
 | `func_id` | Kernel function id. Always `-1` on disk; resolved post-process from `deps.json::tasks[].kernel_ids[3]` (see `swimlane_converter.resolve_func_id_from_kernel_map`) |
 | `core_id` / `core_type` | Runtime worker index into `metadata.core_types` and `"aic"` / `"aiv"` string. A5 HBG uses `worker_id`; the physical core ID is a separate Scheduler stream field. |
@@ -860,7 +866,7 @@ python -m simpler_setup.tools.swimlane_converter \
 
 A3 HBG Graph detail appears within **AICPU Scheduler**. Each `Graph Init`
 block shows one measured `graph_localize` interval, from shell initialization
-through topology validation. Its details identify the Graph by `(run_epoch,
+through topology validation. Its details identify the Graph by `(execution_sequence,
 outer_task_id)`, the observed Graph index and the scheduler thread that
 recorded the interval.
 `Prepare & Publish` spans consecutive materialization slices for one Graph on
@@ -881,7 +887,7 @@ Two logical tracks follow the observed preparation thread:
 
 The markers retain the actual scheduler thread or executing core in their
 attributes. They summarize observations rather than add hardware actors.
-Instances join by `(run_epoch, outer_task_id)`; missing evidence stays missing.
+Instances join by `(execution_sequence, outer_task_id)`. Missing evidence stays missing.
 First runnable time is not inferred from readiness or publication.
 
 Split one single-chip A3 HBG AICPU trace into separately viewable documents:
@@ -918,11 +924,15 @@ process IDs by data population rather than this Host/device contract.
 To include the current native invocation's Host orchestration above the device
 tracks, collect Host buffer records alongside its Host clock-alignment log and
 add `--chip-host-orch` to the split command. The converter reads the sibling
-`host_phase_records.jsonl` and `host_clock_alignment.*.log` files. Full native
-identity (PID, invocation, run, dispatch, epoch, slot, generation), matching pair
-identity, common source origin, and saved alignment are required. Missing or
-ambiguous evidence rejects the attachment. Only active threads of that invocation
-are included. Existing paired documents can also be composed directly:
+`host_phase_records.jsonl` and `host_clock_alignment.*.log` files. The device
+view must contain the selected execution sequence. The Host view must identify
+exactly one invocation and launch matching the saved alignment and the full
+Host identity (PID, invocation, run, dispatch, slot and generation).
+Native STRACE can also carry a runtime epoch for Host-side tracking. The device
+capture links to the Host by PID and invocation. Both views must share a pair ID
+and source origin.
+Missing or ambiguous evidence rejects the attachment. Only active threads of
+that invocation are included. To compose two saved views directly, run
 
 ```bash
 python -m simpler_setup.tools.chip_host_context \
@@ -1009,10 +1019,10 @@ Only the alignment member is inserted or replaced. The metadata is one
 fixed-size object per capture, independent of task count. A valid saved mapping
 is reused without reading logs or sidecars, including by `read_perf_data()`.
 An explicit `--host-log` requests recalculation.
-HBG captures containing Host records at level 3 or 4 carry Host timestamps
-within their own `chip.run` span.
-Together with the sidecar's Host PID, these timestamps distinguish consecutive
-synchronous invocations whose logs carry zero run/dispatch IDs. Saved mappings assume the raw
+For HBG captures containing Host records at level 3 or 4, the timestamps must
+fall within the selected `chip.run` span. For standalone collections without
+an execution END, the sidecar's Host PID and these bounds can distinguish
+consecutive synchronous invocations whose logs carry zero run/dispatch IDs. Saved mappings assume the raw
 capture is unchanged; they carry no digest or algorithm/version fields. Device
 frequency and Host clock domain come from the existing capture metadata.
 Detailed containment diagnostics stay in the merged trace when calculated from
@@ -1059,11 +1069,12 @@ files must be readable directly under the input directory; archived timing logs
 are also discovered under `rank*/d*/host_clock_alignment.*.log`
 (`--host-log` overrides that lookup).
 Persistent logs can contain multiple invocations; archived timing logs contain
-only the matched invocation. The converter matches Host PID and dispatch identity,
-or uses mixed HBG captures' Host-record bounds when synchronous dispatch IDs are
-zero. Legacy captures retain device-window matching, or can be pinned with
-`--rank-pid RANK=PID[:INV]`. The
-converter preserves the Host windows' relative positions, adds Rank-specific
+only the matched invocation. For device executions the converter requires
+`host_invocation`, matches its PID and invocation, and rejects conflicting
+dispatch evidence or `--rank-pid RANK=PID[:INV]` pins. For standalone
+collections without an execution END, it can use the available Host PID,
+dispatch identity, Host-record bounds, device window and explicit pins.
+The converter preserves the Host windows' relative positions, adds Rank-specific
 PID/name/flow namespaces, and reports each Rank's placement `slack_ns` plus the
 summed `cross_rank_uncertainty_ns` in trace metadata. The displayed Device start
 skew is a bounded placement, not a measurement of the exact Device start skew.

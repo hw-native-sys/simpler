@@ -51,7 +51,7 @@ class _ArgumentDumpScene(SceneTestCase):
         folder = manifest_path.parent
         manifest = json.loads(manifest_path.read_text())
         assert manifest["execution_sequence"] > 0 and manifest["execution_status"] == 0
-        assert {row["run_epoch"] for row in manifest["args"]} == {0}
+        assert all("run_epoch" not in row for row in manifest["args"])
         payload = b"" if manifest["bin_file"] is None else (folder / manifest["bin_file"]).read_bytes()
         self._check_dump(manifest, payload, level)
 

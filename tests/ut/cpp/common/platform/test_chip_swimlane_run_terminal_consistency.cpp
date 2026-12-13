@@ -127,7 +127,7 @@ TEST(ChipSwimlaneRunTerminalConsistencyTest, UnexpectedIndexIsNotAgreementAtEqua
     ChipSwimlaneRunTerminal *stray = get_run_terminal(bank, PLATFORM_RUN_TERMINAL_AICPU_TASK_BASE + 5);
     stray->total = 1;
     stray->dropped = 0;
-    stray->run_epoch = kEpoch;
+    stray->recording_key = kEpoch;
 
     auto c = consume(collector, /*slot=*/0, kEpoch);
     EXPECT_EQ(c.aicpu_task.verdict, Verdict::Unexpected) << "a substituted index was accepted as coverage";
@@ -200,7 +200,7 @@ TEST(ChipSwimlaneRunTerminalConsistencyTest, AllZeroReadableDiffersFromFailedTra
 
     // A snapshot whose transport never succeeded carries no verdict at all.
     ChipSwimlaneCollector::RunTerminalSnapshot unreadable;
-    unreadable.run_epoch = kEpoch;
+    unreadable.recording_key = kEpoch;
     EXPECT_FALSE(unreadable.transport_ok);
     EXPECT_EQ(collector.run_terminal_consistency(unreadable).aicpu_task.verdict, Verdict::Unknown)
         << "a failed transport must not be reported as missing coverage";
@@ -232,7 +232,7 @@ TEST(ChipSwimlaneRunTerminalConsistencyTest, ExcessEntryIsReportedEvenWithFullCo
     ChipSwimlaneRunTerminal *stray = get_run_terminal(bank, PLATFORM_RUN_TERMINAL_AICPU_TASK_BASE + 3);
     stray->total = 0;
     stray->dropped = 0;
-    stray->run_epoch = kEpoch;
+    stray->recording_key = kEpoch;
 
     auto c = consume(collector, /*slot=*/0, kEpoch);
     EXPECT_EQ(c.aicpu_task.verdict, Verdict::Unexpected) << "an excess entry was hidden by full coverage";

@@ -95,7 +95,7 @@ def execution_rows():
         dict(
             task_id=node["task_id"],
             core_type="aic" if slot == 0 else "aiv",
-            run_epoch=1,
+            execution_sequence=1,
             start_time_us=node["task_id"] * 1000000 + block * 4 + slot,
             end_time_us=node["task_id"] * 1000000 + block * 4 + slot + 1,
             block_idx=block,

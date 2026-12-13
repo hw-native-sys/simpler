@@ -83,7 +83,9 @@ size_t ArgsDumpCollector::normalize_collector_shard(int collector_shard) const {
     return static_cast<size_t>(collector_shard);
 }
 
-void ArgsDumpCollector::begin_run(const std::string &output_prefix, DumpArgsLevel dump_args_level, uint64_t run_epoch) {
+void ArgsDumpCollector::begin_run(
+    const std::string &output_prefix, DumpArgsLevel dump_args_level, uint64_t recording_key
+) {
     std::scoped_lock<std::mutex> configuration(writer_start_mutex_);
     if (retain_across_runs_) {
         LOG_ERROR("Args dump: begin_run reached on a collector that retains runs; run_begin owns admission");
@@ -94,7 +96,7 @@ void ArgsDumpCollector::begin_run(const std::string &output_prefix, DumpArgsLeve
         throw std::runtime_error("Args dump destination is owned by an open collection window");
     std::filesystem::remove(run_dir / "args_dump.json");
     run_dir_ = std::move(run_dir);
-    run_epoch_ = run_epoch;
+    recording_key_ = recording_key;
     ordinary_execution_end_.reset();
     ordinary_execution_buffers_.store(0, std::memory_order_relaxed);
     dump_args_level_ = dump_args_level;
@@ -389,14 +391,14 @@ void ArgsDumpCollector::process_dump_buffer(
 
     // Read the identity before the loop: the device buffer goes back to the pool
     // after this and a later run re-stamps it, so it may not be consulted again.
-    const uint64_t run_epoch = buf->run_epoch;
+    const uint64_t recording_key = buf->recording_key;
     const uint32_t local_seq = buf->local_seq;
     const uint64_t execution_sequence = buf->execution_sequence;
-    if (transport_published && ((run_epoch | info.recording_key) & DFX_RECORDING_KEY_TAG) != 0 &&
-        (info.recording_key != run_epoch || info.execution_sequence == 0 ||
+    if (transport_published && ((recording_key | info.recording_key) & DFX_RECORDING_KEY_TAG) != 0 &&
+        (info.recording_key != recording_key || info.execution_sequence == 0 ||
          info.execution_sequence != execution_sequence || info.record_count != count || info.buffer_seq != local_seq)) {
         record_execution_handoff(info, true);
-        retained_errors_.record_unknown_epoch(info.recording_key, info.record_count);
+        retained_errors_.record_unknown_recording(info.recording_key, info.record_count);
         return;
     }
 
@@ -414,7 +416,7 @@ void ArgsDumpCollector::process_dump_buffer(
     if (forced_epoch == nullptr) {
         shard = normalize_collector_shard(collector_shard);
         if (shard >= shard_views_.size()) return;
-        const int slot = shard_views_[shard].slot_for(run_epoch);
+        const int slot = shard_views_[shard].slot_for(recording_key);
         if (slot >= 0) {
             epoch = &retained_epochs_[static_cast<size_t>(slot)];
             if (execution_sequence != 0 && !record_execution_handoff(info, false, &execution))
@@ -429,8 +431,8 @@ void ArgsDumpCollector::process_dump_buffer(
                 }
             }
         } else if (retain_across_runs_ ||
-                   (retained_ready_.load(std::memory_order_acquire) && run_epoch != run_epoch_)) {
-            retained_errors_.record_unknown_epoch(run_epoch, count);
+                   (retained_ready_.load(std::memory_order_acquire) && recording_key != recording_key_)) {
+            retained_errors_.record_unknown_recording(recording_key, count);
             return;
         } else if (shard >= collected_by_collector_.size()) {
             return;
@@ -530,9 +532,6 @@ void ArgsDumpCollector::process_dump_buffer(
     for (uint32_t i = 0; i < count; i++) {
         const ArgsDumpRecord &rec = buf->records[i];
         DumpedArg dt{};
-        dt.run_epoch = execution_sequence != 0 ? 0 : run_epoch;
-        dt.execution_sequence = execution_sequence;
-        dt.local_seq = local_seq;
         dt.task_id = rec.task_id;
         // rec is read from device shared memory (untrusted): clamp func_count so a
         // corrupt oversized value can't drive an out-of-bounds read of the
@@ -729,8 +728,9 @@ void ArgsDumpCollector::on_buffer_collected(const DumpReadyBufferInfo &info, int
     // The retained path opens each run's own payload file at admission, so the
     // one lazily-opened `args.bin` and its shared cursor belong to the default
     // path alone.
-    if (!retain_across_runs_ && static_cast<const DumpMetaBuffer *>(info.host_buffer_ptr)->run_epoch == run_epoch_ &&
-        !recorded_window_open(run_epoch_))
+    if (!retain_across_runs_ &&
+        static_cast<const DumpMetaBuffer *>(info.host_buffer_ptr)->recording_key == recording_key_ &&
+        !recorded_window_open(recording_key_))
         start_writer_thread_once();
     process_dump_buffer(info, collector_shard);
 
@@ -786,7 +786,9 @@ void ArgsDumpCollector::reconcile_counters() {
     if (shared_readers) lane_snapshots.resize(static_cast<size_t>(num_dump_threads_));
     if (!shared_readers && manager_.shared_mem_dev() != nullptr && shm_size_ > 0) {
         if (profiling_copy_from_device(shm_host_, manager_.shared_mem_dev(), shm_size_) != 0) {
-            LOG_ERROR("Args dump: cannot read device state for run %llu", static_cast<unsigned long long>(run_epoch_));
+            LOG_ERROR(
+                "Args dump: cannot read device state for run %llu", static_cast<unsigned long long>(recording_key_)
+            );
             return;
         }
     }
@@ -796,7 +798,7 @@ void ArgsDumpCollector::reconcile_counters() {
     bool counts_complete = !ordinary_drain_loss_;
     int recovered_threads = 0;
     // A stopped producer may leave records in its unpublished current buffer.
-    // Recovery reads require the current lane/buffer epoch and successful
+    // Recovery reads require the matching lane and buffer keys and successful
     // copies; a failed fence alone supplies none of the stop proof.
     for (int t = 0; t < num_dump_threads_; t++) {
         DumpBufferState *state = get_dump_buffer_state(shm_host_, t);
@@ -811,13 +813,14 @@ void ArgsDumpCollector::reconcile_counters() {
                 continue;
             }
         }
-        if (state->run_epoch != run_epoch_) {
+        if (state->recording_key != recording_key_) {
             // The pool includes non-scheduler AICPU lanes that never initialize.
             // A prior held buffer or loss count still needs an attributable run.
             if (state->current_buf_ptr != 0 || state->run_dropped_record_count != 0) {
                 counts_complete = false;
                 LOG_ERROR(
-                    "Args dump: lane %d did not initialize for run %llu", t, static_cast<unsigned long long>(run_epoch_)
+                    "Args dump: lane %d did not initialize for run %llu", t,
+                    static_cast<unsigned long long>(recording_key_)
                 );
             }
             continue;
@@ -842,11 +845,13 @@ void ArgsDumpCollector::reconcile_counters() {
 
         if (profiling_copy_from_device(host_ptr, reinterpret_cast<void *>(cur_ptr), sizeof(DumpMetaBuffer)) != 0) {
             counts_complete = false;
-            LOG_ERROR("Args dump: cannot recover lane %d for run %llu", t, static_cast<unsigned long long>(run_epoch_));
+            LOG_ERROR(
+                "Args dump: cannot recover lane %d for run %llu", t, static_cast<unsigned long long>(recording_key_)
+            );
             continue;
         }
         const auto *buffer = static_cast<const DumpMetaBuffer *>(host_ptr);
-        if (buffer->run_epoch != run_epoch_) {
+        if (buffer->recording_key != recording_key_) {
             counts_complete = false;
             continue;
         }

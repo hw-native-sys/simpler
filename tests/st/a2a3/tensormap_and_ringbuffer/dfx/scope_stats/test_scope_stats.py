@@ -146,7 +146,7 @@ class TestScopeStats(SceneTestCase):
         assert meta["total"] == len(records), meta
         for rec in records:
             assert _REQUIRED_RECORD_FIELDS <= rec.keys(), f"record missing fields: {rec!r}"
-            assert rec["run_epoch"] == 0, rec
+            assert "run_epoch" not in rec, rec
 
 
 if __name__ == "__main__":

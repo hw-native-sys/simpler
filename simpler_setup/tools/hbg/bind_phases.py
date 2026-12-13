@@ -80,7 +80,7 @@ def parse_binds(paths: Sequence[Path]) -> list[dict]:
     """Group bind-segment spans into binds, in milliseconds.
 
     A span carries `pid` and `inv`, so a bind is exactly the segments sharing one
-    `(pid, inv)` — the run epoch the enclosing `chip.run.bind` allocated. Nothing
+    `(pid, inv)` of the enclosing `chip.run` STRACE invocation. Nothing
     is inferred from emission order or from which segment came last, and
     concurrent ranks writing one stream cannot be confused for each other.
 

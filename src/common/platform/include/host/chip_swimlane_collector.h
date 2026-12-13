@@ -46,7 +46,6 @@
 #include "common/chip_swimlane_profiling.h"
 #include "host/chip_swimlane_runs.h"
 #include "host/host_phase_records.h"
-#include "host/collected_record.h"
 #include "host/dfx_execution_publish.h"
 #include "host/dfx_execution_service.h"
 #include "common/memory_barrier.h"
@@ -105,8 +104,8 @@ struct ReadyBufferInfo {
      * none, or it did not declare the hand-off schema and its bytes were
      * refused. Both are statements about the hand-off, never a run id.
      */
-    uint32_t record_count;  // Records the producer says this buffer carries
-    uint64_t run_epoch;     // Run that produced them; 0 = no identity published
+    uint32_t record_count;   // Records the producer says this buffer carries
+    uint64_t recording_key;  // Run that produced them; 0 = no identity published
     uint64_t execution_sequence{0};
 };
 
@@ -157,9 +156,9 @@ struct ChipSwimlaneModule {
      * defaults to `dfx::runs::kMaxOpenEpochs` — so a collector nobody grants
      * anything to behaves exactly as it does today.
      *
-     * Cuts match epochs because a cut is armed at `run_close` and released only
+     * Cuts match recordings because a cut is armed at `run_close` and released only
      * once the writer reaches a terminal verdict: with N runs admitted, N may
-     * be closed and unpublished at once. Fewer cuts than epochs would not
+     * be closed and unpublished at once. Fewer cuts than recordings would not
      * refuse — `cut_arm` returning -1 downgrades that run to `CutUnknown` —
      * so the two counts are kept equal rather than tuned.
      */
@@ -324,7 +323,7 @@ struct ChipSwimlaneModule {
         // as whatever the storage last held, so an undeclared producer yields
         // "no identity published" rather than a wrong one.
         site.info.record_count = identity_trusted ? entry.record_count : 0;
-        site.info.run_epoch = identity_trusted ? entry.run_epoch : 0;
+        site.info.recording_key = identity_trusted ? entry.recording_key : 0;
         site.info.execution_sequence = identity_trusted ? entry.execution_sequence : 0;
 
         // A count larger than the buffer this entry selects cannot have come
@@ -550,11 +549,11 @@ public:
     /**
      * One host-side JSON section, published by the run that produced it.
      *
-     * The epoch is the publication's identity, not a hint. Under retention a
+     * The recording is the publication's identity, not a hint. Under retention a
      * successor is admitted while its predecessor still executes, so the
      * predecessor publishes *after* the `begin_run`-equivalent that would have
      * cleared a resident slot — one shared slot therefore belongs to no run,
-     * and the section goes into the bucket this epoch holds. A publication
+     * and the section goes into the bucket this recording holds. A publication
      * naming a run this collector does not hold open is refused; so is a second
      * publication of the same section by the same run.
      *
@@ -568,7 +567,7 @@ public:
      * `run_close`. After the close the bucket's storage belongs to the writer.
      */
     bool set_json_extension(
-        uint64_t run_epoch, ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
+        uint64_t recording_key, ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
     );
 
     /**
@@ -585,8 +584,8 @@ public:
      * Called on a drain shard, before that queue's consumed count advances, so
      * a cut cannot complete over a loss that is not yet recorded. Charges the
      * run whose identity the producer published with the descriptor; a
-     * hand-off whose descriptor did not validate, whose epoch is absent, or
-     * whose epoch names no open run is counted as unattributable and charged to
+     * hand-off whose descriptor did not validate, whose recording is absent, or
+     * whose recording names no open run is counted as unattributable and charged to
      * nobody — attributing it to whichever run is executing is the error this
      * whole mechanism exists to remove.
      */
@@ -597,15 +596,13 @@ public:
      * Exposed for the identity/ownership tests, which need the pre-merge view:
      * the merge into `collected_aicore_records_` only runs at reconcile.
      */
-    const std::vector<std::vector<CollectedRecord<ChipSwimlaneAicoreTaskRecord>>> &
-    collected_aicore_records_for_test() const {
-        return epoch_stores_[0].aicore[0];
+    const std::vector<std::vector<ChipSwimlaneAicoreTaskRecord>> &collected_aicore_records_for_test() const {
+        return recording_stores_[0].aicore[0];
     }
 
     /** Per-shard AICPU task records as collected, each with its run. */
-    const std::vector<std::vector<CollectedRecord<ChipSwimlaneAicpuTaskRecord>>> &
-    collected_perf_records_for_test() const {
-        return epoch_stores_[0].perf[0];
+    const std::vector<std::vector<ChipSwimlaneAicpuTaskRecord>> &collected_perf_records_for_test() const {
+        return recording_stores_[0].perf[0];
     }
 
     /**
@@ -770,7 +767,7 @@ public:
     /**
      * One producer class's retained terminal accounting for one run.
      *
-     * `producers` counts the entries that carried the expected epoch, so a class
+     * `producers` counts the entries that carried the expected recording key, so a class
      * whose pools were disabled reports zero producers rather than zero records
      * — the two are different facts.
      *
@@ -784,7 +781,7 @@ public:
         uint64_t dropped{0};
         // What the producers actually committed to the ready queue, and what
         // was still unsettled when they closed. Summed over the entries that
-        // carried this run's epoch, like `total` / `dropped`.
+        // carried this run's recording key, like `total` / `dropped`.
         uint64_t published_records{0};
         uint64_t published_buffers{0};
         uint64_t live_at_close{0};
@@ -802,7 +799,7 @@ public:
      * property of the read, not of the contents — an all-zero bank and a bank
      * holding only another run's entries are both successfully read.
      *
-     * `valid` says at least one entry carried this run's epoch. It is entry
+     * `valid` says at least one entry carried this run's recording key. It is entry
      * presence, never coverage and never read success; a class's `producers`
      * count is what carries how much of that class reported.
      *
@@ -813,7 +810,7 @@ public:
      * every expected producer is absent, which the consistency verdict reports
      * as `Partial`, not as unknown.
      *
-     * A matching non-zero epoch is the per-entry test. It also covers the
+     * A matching non-zero key is the per-entry test. It also covers the
      * allocation's lifetime without a second mechanism: `initialize()` refuses
      * while a region is held, so a new one only follows `finalize()`, which nulls
      * the region pointer, and the new region's entries start at the zeroed
@@ -822,8 +819,8 @@ public:
     struct RunTerminalSnapshot {
         bool transport_ok{false};
         bool valid{false};
-        uint64_t run_epoch{0};
-        int foreign_entries{0};  // entries holding some other run's epoch
+        uint64_t recording_key{0};
+        int foreign_entries{0};  // entries holding some other run's recording
         RunTerminalClassSnapshot aicpu_task;
         RunTerminalClassSnapshot aicore_task;
         RunTerminalClassSnapshot sched_phase;
@@ -843,7 +840,7 @@ public:
     enum class RunTerminalVerdict {
         Unknown,        // a required input was missing or unreadable
         NotApplicable,  // no producer of this class was expected on this run
-        Unexpected,     // an entry carries this run's epoch at an index outside the expected set
+        Unexpected,     // an entry carries this run's recording at an index outside the expected set
         Partial,        // an expected index published no entry for this run
         Disagree,       // the expected indices all reported, but the sums differ
         Agree,          // the expected indices all reported and the sums match
@@ -851,8 +848,8 @@ public:
 
     /**
      * Return the device address of `bank_index`'s first terminal entry for the
-     * run identified by `run_epoch`, or nullptr when there is nothing to arm (no
-     * region, no device allocation, bank out of range, or a zero epoch). The
+     * run identified by `recording_key`, or nullptr when there is nothing to arm (no
+     * region, no device allocation, bank out of range, or a zero recording key). The
      * caller publishes the result into KernelArgs; a nullptr becomes a zero
      * field, which the device reads as "publish no snapshot".
      *
@@ -861,51 +858,51 @@ public:
      * zeroing here would destroy it at the one moment a reader might still want
      * it. Entries start zeroed by the region's initialization memset.
      */
-    void *arm_run_terminal_bank(uint32_t bank_index, uint64_t run_epoch);
+    void *arm_run_terminal_bank(uint32_t bank_index, uint64_t recording_key);
 
     /**
-     * Take a terminal bank for `run_epoch`, or report that none is free.
+     * Take a terminal bank for `recording_key`, or report that none is free.
      *
      * The banks are a fixed device resource and a run is not: a bank is held by
-     * whichever epoch acquired it until that run's report releases it, so the
-     * mapping is by epoch and not by the set a run happens to borrow. Asking
-     * again for an epoch that already holds one answers with the same bank,
+     * whichever recording acquired it until that run's report releases it, so the
+     * mapping is by recording and not by the set a run happens to borrow. Asking
+     * again for a recording that already holds one answers with the same bank,
      * which is what makes arming idempotent across a re-prepare.
      *
      * Returns the bank index, or -1 when every bank is held. A caller that gets
      * -1 has not lost its diagnostic: the banks come back as runs retire, so
      * the question is asked again next round rather than answered once.
      */
-    int acquire_run_terminal_bank(uint64_t run_epoch);
+    int acquire_run_terminal_bank(uint64_t recording_key);
 
-    /** Which bank `run_epoch` holds, or -1 when it holds none. */
-    int run_terminal_bank_of(uint64_t run_epoch) const;
+    /** Which bank `recording_key` holds, or -1 when it holds none. */
+    int run_terminal_bank_of(uint64_t recording_key) const;
 
     /**
-     * Whether `run_epoch` could take a terminal bank right now.
+     * Whether `recording_key` could take a terminal bank right now.
      *
      * The question a scheduling round asks before ordering a further diagnostic
      * run behind the ones already open: a run with no bank would publish no
      * snapshot, so it waits for one instead of launching without it. Asked
      * again every round, and the banks come back as runs retire.
      */
-    bool can_take_run_terminal_bank(uint64_t run_epoch) const;
+    bool can_take_run_terminal_bank(uint64_t recording_key) const;
     bool has_free_run_terminal_bank() const;
 
     /**
-     * Give back the bank `run_epoch` held, so another run may take it.
+     * Give back the bank `recording_key` held, so another run may take it.
      *
      * Only for a run whose bank is proved finished with: its snapshot has been
-     * consumed — reported, or copied into the epoch's own bucket — or it never
+     * consumed — reported, or copied into the recording's own bucket — or it never
      * submitted anything, so no producer can be holding the address. Those are
      * the proofs that the *data* is done with; `discard_run_terminal_bank` adds
      * the one for a run whose data is worthless but whose producers are proved
      * gone. A run whose completion is merely unobserved is quarantined instead.
      */
-    void release_run_terminal_bank(uint64_t run_epoch);
+    void release_run_terminal_bank(uint64_t recording_key);
 
     /**
-     * Give back the bank `run_epoch` held without reading it, on proof that
+     * Give back the bank `recording_key` held without reading it, on proof that
      * every producer that could write into it has terminated.
      *
      * The failed-run counterpart of `release_run_terminal_bank`. What the bank
@@ -913,7 +910,7 @@ public:
      * publication, so the entries are whatever its producers managed before the
      * failure, mixed with whatever the previous occupant left. None of it is
      * read: no consumer is waiting on it, the host never copies it, and an entry
-     * that outlives this epoch is counted as foreign by the next occupant's
+     * that outlives this recording is counted as foreign by the next occupant's
      * snapshot, which compares each entry's own stamp. So the storage is free
      * and saying so costs nothing but the bytes.
      *
@@ -922,10 +919,10 @@ public:
      * establishes that none remains. A real device's do not become observable
      * this way — there the answer is `quarantine_run_terminal_bank`.
      */
-    void discard_run_terminal_bank(uint64_t run_epoch);
+    void discard_run_terminal_bank(uint64_t recording_key);
 
     /**
-     * Withdraw the bank `run_epoch` held, without returning it.
+     * Withdraw the bank `recording_key` held, without returning it.
      *
      * For a run that reached the device and whose producers could not be proved
      * stopped. The AICPU may still be writing into that bank, so handing it to
@@ -933,19 +930,19 @@ public:
      * accounting as another's. A quarantined bank is never reissued; it comes
      * back only when the region itself goes, at `finalize`.
      */
-    void quarantine_run_terminal_bank(uint64_t run_epoch);
+    void quarantine_run_terminal_bank(uint64_t recording_key);
 
     /** How many banks are withdrawn, for a caller reporting degraded capacity. */
     int quarantined_run_terminal_banks() const;
 
     /**
-     * Read back the snapshot armed for `run_epoch` at `bank_index`.
+     * Read back the snapshot armed for `recording_key` at `bank_index`.
      *
      * Only sound after that run's completion has been established positively —
      * this performs no synchronization of its own and assumes no producer is
      * still writing. Callers gate on the device completion fence.
      */
-    RunTerminalSnapshot read_run_terminal_snapshot(uint32_t bank_index, uint64_t run_epoch);
+    RunTerminalSnapshot read_run_terminal_snapshot(uint32_t bank_index, uint64_t recording_key);
 
     /**
      * One producer class's snapshot-vs-live consistency result.
@@ -1004,7 +1001,7 @@ public:
      * outcome and reconcile stays authoritative. The snapshot and verdict are
      * retained for `seal_run_export()`; no second bank read is performed.
      */
-    void report_run_terminal_snapshot(uint32_t bank_index, uint64_t run_epoch);
+    void report_run_terminal_snapshot(uint32_t bank_index, uint64_t recording_key);
 
     /**
      * How one producer class's handoff compares with what the host received.
@@ -1067,7 +1064,7 @@ public:
         uint64_t received_records{0};
         uint64_t observed_buffers{0};
         uint64_t invalid_index_buffers{0};
-        uint64_t foreign_epoch_buffers{0};
+        uint64_t foreign_recording_buffers{0};
         uint64_t malformed_count_buffers{0};
         uint64_t live_at_close{0};
         // device_total - device_dropped - published_records, and only in the
@@ -1103,11 +1100,11 @@ public:
     /** This run's handoff report, as `report_run_terminal_snapshot` produced it. */
     HandoffReport handoff_report_for_test() const { return handoff_report_; }
 
-    /** This epoch's charged transport loss: {buffers, records}. */
-    std::pair<uint64_t, uint64_t> transport_loss_for_test(uint64_t run_epoch) const {
+    /** This recording's charged transport loss: {buffers, records}. */
+    std::pair<uint64_t, uint64_t> transport_loss_for_test(uint64_t recording_key) const {
         for (const auto &bucket : retained_runs_) {
             std::scoped_lock lk(bucket.loss_mu);
-            if (bucket.loss_state == LossState::Free || bucket.loss_epoch != run_epoch) continue;
+            if (bucket.loss_state == LossState::Free || bucket.loss_key != recording_key) continue;
             return {bucket.transport_retired, bucket.transport_retired_records};
         }
         return {0, 0};
@@ -1152,29 +1149,29 @@ public:
         writer_thread_factory_ = std::move(factory);
     }
 
-    /** One open epoch's run-local metadata, as its admission captured it. */
+    /** One open recording's run-local metadata, as its admission captured it. */
     struct PendingRunMetadata {
         bool found{false};
         std::vector<CoreType> core_types;
         bool host_orchestrated{false};
     };
     /**
-     * Inspection only, and only for an epoch this caller has admitted and not
+     * Inspection only, and only for a recording this caller has admitted and not
      * yet closed.
      *
      * `run_close` hands the bucket to the writer, which may publish it and
      * return the slot to `Free` at any moment after that; `retained_mu_` makes
      * one bucket's read internally consistent but does not extend its life. So
-     * an epoch is readable here strictly between its `run_begin` and its
+     * a recording is readable here strictly between its `run_begin` and its
      * `run_close` -- after the close, a run's own artifact is what says what it
      * recorded.
      */
-    PendingRunMetadata pending_metadata_for_test(uint64_t run_epoch) const {
+    PendingRunMetadata pending_metadata_for_test(uint64_t recording_key) const {
         PendingRunMetadata out;
         std::scoped_lock lk(retained_mu_);
         for (const auto &bucket : retained_runs_) {
-            if (bucket.state.load(std::memory_order_acquire) == static_cast<int>(EpochState::Free)) continue;
-            if (bucket.epoch.load(std::memory_order_acquire) != run_epoch) continue;
+            if (bucket.state.load(std::memory_order_acquire) == static_cast<int>(RecordingState::Free)) continue;
+            if (bucket.recording_key.load(std::memory_order_acquire) != recording_key) continue;
             out.found = true;
             out.core_types = bucket.pending.core_types;
             out.host_orchestrated = bucket.pending.host_orchestrated;
@@ -1214,10 +1211,10 @@ public:
         ChipSwimlaneLevel level{ChipSwimlaneLevel::DISABLED};
         std::array<std::string, static_cast<size_t>(ChipSwimlaneExtensionSection::Count)> json_extensions{};
 
-        std::vector<std::vector<CollectedRecord<ChipSwimlaneAicpuTaskRecord>>> perf_records;
-        std::vector<std::vector<CollectedRecord<ChipSwimlaneAicoreTaskRecord>>> aicore_records;
-        std::vector<std::vector<CollectedRecord<ChipSwimlaneAicpuSchedPhaseRecord>>> sched_phase_records;
-        std::vector<std::vector<CollectedRecord<ChipSwimlaneAicpuOrchPhaseRecord>>> orch_phase_records;
+        std::vector<std::vector<ChipSwimlaneAicpuTaskRecord>> perf_records;
+        std::vector<std::vector<ChipSwimlaneAicoreTaskRecord>> aicore_records;
+        std::vector<std::vector<ChipSwimlaneAicpuSchedPhaseRecord>> sched_phase_records;
+        std::vector<std::vector<ChipSwimlaneAicpuOrchPhaseRecord>> orch_phase_records;
 
         int num_aicore{0};
         std::vector<CoreType> core_types;
@@ -1240,14 +1237,12 @@ public:
         uint64_t total_aicore_collected{0};
         AicoreAccountingView aicore_accounting{};
         bool has_phase_data{false};
-        uint64_t armed_run_epoch{0};
+        uint64_t armed_recording_key{0};
         bool terminal_reported{false};
         RunTerminalSnapshot terminal_snapshot;
         RunTerminalConsistency terminal_consistency;
 
-        // Retained runs only. Empty `artifact_path` keeps the legacy location and
-        // name; an absent `collection` keeps the legacy metadata object
-        // byte-for-byte, which is what makes the default path unchanged.
+        // An empty path selects the fixed output name.
         std::string artifact_path;
         simpler::dfx::runs::CollectionVerdict collection{};
         /**
@@ -1262,7 +1257,7 @@ public:
         bool recorded_window{false};
         bool device_execution_ends{false};
         // Correlation with the existing Host chip.run span, outside collection routing.
-        uint64_t host_span_run_epoch{0};
+        simpler::dfx::HostInvocation host_invocation{};
         uint64_t recording_ordinal{0};
         std::optional<DfxExecutionEndRecord> execution_end;
         bool has_host_preparation_file{false};
@@ -1302,9 +1297,7 @@ public:
     /**
      * @return Per-core ChipSwimlaneAicpuTaskRecord vectors (indexed by core_index). For tests.
      */
-    const std::vector<std::vector<CollectedRecord<ChipSwimlaneAicpuTaskRecord>>> &get_records() const {
-        return collected_perf_records_;
-    }
+    const std::vector<std::vector<ChipSwimlaneAicpuTaskRecord>> &get_records() const { return collected_perf_records_; }
 
 private:
     friend struct ChipSwimlaneCollectorTestPeer;
@@ -1317,7 +1310,7 @@ private:
      * Deliberately three layers rather than one number. `observed_buffers` is a
      * transport fact and is incremented before anything is checked.
      * `received_*` are run-owned: a buffer only reaches them once its kind,
-     * index and epoch are valid, so a foreign-epoch buffer can never discharge
+     * index and recording are valid, so a foreign-recording buffer can never discharge
      * the current run's handoff. Retention — how many records the host actually
      * kept — stays in the `total_*_collected` figures above and is a third
      * quantity again.
@@ -1331,7 +1324,7 @@ private:
     struct HandoffReceipt {
         uint64_t observed_buffers{0};
         uint64_t invalid_index_buffers{0};
-        uint64_t foreign_epoch_buffers{0};
+        uint64_t foreign_recording_buffers{0};
         uint64_t malformed_count_buffers{0};
         uint64_t received_buffers{0};
         uint64_t received_records{0};
@@ -1409,42 +1402,37 @@ private:
     std::array<std::string, static_cast<size_t>(ChipSwimlaneExtensionSection::Count)> json_extensions_{};
 
     // Merged data, populated from per-collector shards after collector threads join.
-    std::vector<std::vector<CollectedRecord<ChipSwimlaneAicpuTaskRecord>>> collected_perf_records_;
+    std::vector<std::vector<ChipSwimlaneAicpuTaskRecord>> collected_perf_records_;
 
     // Collected AICore records (per-core vectors). Each entry is a full
     // ChipSwimlaneAicoreTaskRecord captured from a rotated ChipSwimlaneAicoreTaskBuffer.
-    std::vector<std::vector<CollectedRecord<ChipSwimlaneAicoreTaskRecord>>> collected_aicore_records_;
+    std::vector<std::vector<ChipSwimlaneAicoreTaskRecord>> collected_aicore_records_;
 
     // AICPU phase profiling data — separate per-thread vectors for sched and
     // orch records (kind-tagged at routing time; no parse-time discrimination).
-    std::vector<std::vector<CollectedRecord<ChipSwimlaneAicpuSchedPhaseRecord>>> collected_sched_phase_records_;
-    std::vector<std::vector<CollectedRecord<ChipSwimlaneAicpuOrchPhaseRecord>>> collected_orch_phase_records_;
+    std::vector<std::vector<ChipSwimlaneAicpuSchedPhaseRecord>> collected_sched_phase_records_;
+    std::vector<std::vector<ChipSwimlaneAicpuOrchPhaseRecord>> collected_orch_phase_records_;
     std::vector<HostPhaseRecord> host_submit_records_;
     std::vector<HostPhaseRecord> host_upload_records_;
 
     // Core-to-thread mapping (core_id → scheduler thread index, -1 = unassigned)
     std::vector<int8_t> core_to_thread_;
 
-    /**
-     * One epoch's host-side record storage.
-     *
-     * The legacy per-run path uses slot 0 and nothing else, so its layout and
-     * lifetime are exactly what they were. Retaining runs gives each open
-     * epoch its own store, which is what lets a predecessor's buffers keep
-     * arriving after a successor's `run_begin` — the reset that used to wipe
-     * "the" store now only ever clears one epoch's.
-     */
-    struct EpochStore {
-        RecordsByCollector<CollectedRecord<ChipSwimlaneAicpuTaskRecord>> perf;
-        RecordsByCollector<CollectedRecord<ChipSwimlaneAicoreTaskRecord>> aicore;
-        RecordsByCollector<CollectedRecord<ChipSwimlaneAicpuSchedPhaseRecord>> sched_phase;
-        RecordsByCollector<CollectedRecord<ChipSwimlaneAicpuOrchPhaseRecord>> orch_phase;
+    // Each open recording owns its store. A successor can start while a
+    // shard still copies buffers from its predecessor.
+    struct RecordingStore {
+        RecordsByCollector<ChipSwimlaneAicpuTaskRecord> perf;
+        RecordsByCollector<ChipSwimlaneAicoreTaskRecord> aicore;
+        RecordsByCollector<ChipSwimlaneAicpuSchedPhaseRecord> sched_phase;
+        RecordsByCollector<ChipSwimlaneAicpuOrchPhaseRecord> orch_phase;
         std::vector<CollectorShardCounters> counters;
     };
-    std::array<EpochStore, ChipSwimlaneModule::kMaxOpenEpochs> epoch_stores_{};
+    std::array<RecordingStore, ChipSwimlaneModule::kMaxOpenEpochs> recording_stores_{};
 
-    EpochStore &store(size_t slot) { return epoch_stores_[slot < epoch_stores_.size() ? slot : 0]; }
-    const EpochStore &store(size_t slot) const { return epoch_stores_[slot < epoch_stores_.size() ? slot : 0]; }
+    RecordingStore &store(size_t slot) { return recording_stores_[slot < recording_stores_.size() ? slot : 0]; }
+    const RecordingStore &store(size_t slot) const {
+        return recording_stores_[slot < recording_stores_.size() ? slot : 0];
+    }
 
     // Running totals used at reconcile time to cross-check device-side counters.
     uint64_t total_perf_collected_{0};
@@ -1459,8 +1447,8 @@ private:
     uint64_t aicore_skipped_bad_core_{0};
     uint64_t aicore_foreign_identity_{0};
     bool has_phase_data_{false};
-    // Which epoch store the merged view currently holds, or -1 for none. A
-    // bare flag could not tell one epoch's merge from another's, which is how
+    // Which recording store the merged view currently holds, or -1 for none. A
+    // bare flag could not tell one recording's merge from another's, which is how
     // a second seal ends up exporting an empty artifact.
     int merged_slot_{-1};
     // Set once the runner has handed over a pass's host phase records, which is
@@ -1470,7 +1458,7 @@ private:
     uint64_t host_phase_total_records_{0};
     uint64_t host_phase_dropped_records_{0};
     uint64_t host_phase_submitted_tasks_{0};
-    // Set when a run's host-side publication did not complete, so the epoch's
+    // Set when a run's host-side publication did not complete, so the recording's
     // metadata snapshot knows the state above describes less than the run
     // produced. Per run: `run_begin` clears it with the state itself.
     bool host_state_incomplete_{false};
@@ -1518,16 +1506,16 @@ private:
     // failed for any reason, and after `finalize`. With 0 the host can
     // attribute no record to a run, so the AICore accounting carries no
     // verdict rather than inheriting the previous run's identity.
-    uint64_t armed_run_epoch_{0};
+    uint64_t armed_recording_key_{0};
 
     // Which run holds each terminal bank, or 0 for a free one. The banks are a
-    // fixed device resource and a run is not, so a bank is keyed by the epoch
+    // fixed device resource and a run is not, so a bank is keyed by the recording
     // that acquired it and comes back when that run's snapshot has been
     // reported, or when its producers are proved stopped and the snapshot is
-    // discarded. Keyed by epoch rather than by the run-resource set a run
+    // discarded. Keyed by recording rather than by the run-resource set a run
     // borrows: the sets are as many as the grant allows and the banks are
     // three, so the two counts do not have to agree for either to be correct.
-    uint64_t bank_epoch_[PLATFORM_RUN_TERMINAL_BANKS]{};
+    uint64_t bank_key_[PLATFORM_RUN_TERMINAL_BANKS]{};
     // A bank whose holder could not prove its device work finished *and* could
     // not prove its producers stopped. Never reissued: a producer may still be
     // writing into it, and the host cannot tell from here. Cleared only by
@@ -1596,7 +1584,7 @@ private:
     // Cross-run collection
     // -------------------------------------------------------------------------
 
-    enum class EpochState : int {
+    enum class RecordingState : int {
         Free = 0,
         Admitting,    // run_begin through run_close; buffers may still arrive after the target lands
         Closing,      // admission withdrawn, waiting for every shard to drop its reference
@@ -1630,13 +1618,13 @@ private:
     };
 
     /**
-     * One open epoch. Slots are the capacity bound: a bucket occupies one in
+     * One open recording. Slots are the capacity bound: a bucket occupies one in
      * every state except `Free`, and only publication (or a terminal release
      * that proved its references gone) hands it back.
      */
-    struct EpochBucket {
-        std::atomic<uint64_t> epoch{0};
-        std::atomic<int> state{static_cast<int>(EpochState::Free)};
+    struct RecordingBucket {
+        std::atomic<uint64_t> recording_key{0};
+        std::atomic<int> state{static_cast<int>(RecordingState::Free)};
         // False after a budget refusal: the class receipts keep counting, the
         // records are not kept, and the artifact says so.
         std::atomic<bool> retain{true};
@@ -1699,10 +1687,10 @@ private:
          */
         mutable std::mutex loss_mu;
         /** Identity these counters belong to. Guarded by `loss_mu`. */
-        uint64_t loss_epoch{0};
+        uint64_t loss_key{0};
         /**
          * What that identity may still accept. Guarded by `loss_mu` and moved
-         * in the same critical section as `loss_epoch`, so a charge decides
+         * in the same critical section as `loss_key`, so a charge decides
          * generation and authority from one consistent pair rather than from a
          * state word it read outside the lock.
          */
@@ -1715,7 +1703,7 @@ private:
         // prevents a late buffer from recreating an already released receipt.
         uint64_t last_published_sequence{0};
         std::map<uint64_t, ExecutionReceipt> executions;
-        // Host bytes this epoch holds, charged before each retained allocation
+        // Host bytes this recording holds, charged before each retained allocation
         // by whichever collector shard made it and credited when the storage is
         // actually released.
         std::atomic<size_t> charged_bytes{0};
@@ -1723,24 +1711,24 @@ private:
     };
 
     /**
-     * A collector shard's private view of the epoch table.
+     * A collector shard's private view of the recording table.
      *
      * Refreshed only at the top of a poll iteration, while the shard holds no
      * bucket reference, and only after it has read the control epoch — which is
      * what makes the ack it then publishes unable to describe a stale view.
      */
-    struct ShardEpochView {
+    struct ShardRecordingView {
         struct Entry {
-            uint64_t epoch{0};
+            uint64_t recording_key{0};
             int slot{-1};
             bool retain{true};
         };
         std::array<Entry, ChipSwimlaneModule::kMaxOpenEpochs> entries{};
         size_t count{0};
 
-        int slot_for(uint64_t epoch, bool *retain_out) const {
+        int slot_for(uint64_t recording_key, bool *retain_out) const {
             for (size_t i = 0; i < count; i++) {
-                if (entries[i].epoch == epoch && entries[i].slot >= 0) {
+                if (entries[i].recording_key == recording_key && entries[i].slot >= 0) {
                     if (retain_out != nullptr) *retain_out = entries[i].retain;
                     return entries[i].slot;
                 }
@@ -1754,7 +1742,7 @@ public:
     struct RetainedRunStats {
         // Whether the preparation a retained run needs is in place.
         bool ready{false};
-        // Every epoch that left a readable artifact: settled, content-partial
+        // Every recording that left a readable artifact: settled, content-partial
         // and cut-unknown together. The rows below say which kind each was.
         uint64_t published{0};
         uint64_t partial{0};
@@ -1763,11 +1751,11 @@ public:
         uint64_t quarantined{0};
         uint64_t counter_exhausted{0};
         uint64_t late_after_seal{0};
-        uint64_t unknown_epoch{0};
+        uint64_t unknown_recording{0};
         uint64_t no_bucket{0};
         // AICore records sealed as belonging to the run that owns
-        // them, and records whose stamp matched no open epoch's identity. Summed
-        // over every sealed epoch, which is what makes a late predecessor
+        // them, and records whose stamp matched no open recording's identity. Summed
+        // over every sealed recording, which is what makes a late predecessor
         // buffer's classification visible at all: the artifact carries the rows
         // but not the count behind them.
         uint64_t aicore_collected{0};
@@ -1819,7 +1807,7 @@ public:
 
     /** Explicit model windows share this table without changing ordinary policy. */
     bool has_retained_run_table() const { return retained_ready_.load(std::memory_order_acquire); }
-    bool recorded_window_open(uint64_t run_epoch) const;
+    bool recorded_window_open(uint64_t recording_key) const;
 
     /**
      * Whether this collector has ever completed retention setup.
@@ -1882,7 +1870,7 @@ public:
      * the caller has none, in which case the bucket keeps none.
      */
     bool run_begin(
-        uint64_t run_epoch, const std::string &output_prefix, ChipSwimlaneLevel level, const CoreType *core_types,
+        uint64_t recording_key, const std::string &output_prefix, ChipSwimlaneLevel level, const CoreType *core_types,
         int core_type_count, bool host_orchestrated, const NativeRunArtifactIdentity *artifact_identity = nullptr,
         simpler::dfx::runs::AdmissionRefusal *why = nullptr
     );
@@ -1891,7 +1879,7 @@ public:
     bool run_begin_execution(
         uint64_t key, const std::string &output_prefix, ChipSwimlaneLevel level, const CoreType *core_types,
         int core_type_count, bool host_orchestrated, const NativeRunArtifactIdentity *artifact_identity,
-        simpler::dfx::runs::AdmissionRefusal *why, uint64_t host_span_run_epoch = 0
+        simpler::dfx::runs::AdmissionRefusal *why, simpler::dfx::HostInvocation host_invocation = {}
     );
 
     /**
@@ -1901,8 +1889,8 @@ public:
      * claim, which is what makes the per-queue capture consistent: the device
      * has stopped and the successor has not launched.
      *
-     * The terminal bank is resolved from `run_epoch` here rather than taken as
-     * an argument: a bank is held by the epoch that acquired it, so no caller
+     * The terminal bank is resolved from `recording_key` here rather than taken as
+     * an argument: a bank is held by the recording that acquired it, so no caller
      * can be in a position to name the right index, and one passing a run's
      * resource-set index would read another run's accounting. This also settles
      * the bank, and the two facts it settles it on are separate:
@@ -1913,7 +1901,7 @@ public:
      * threads that are its producers, and a real one cannot — reads nothing and
      * still returns the bank. Only a run that is neither is quarantined.
      */
-    void run_close(uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped = false);
+    void run_close(uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped = false);
 
     // A Program submission has one END, consumed at its ordinary run close.
     bool accept_execution_end(const DfxExecutionEndRecord &record);
@@ -1928,8 +1916,8 @@ public:
      * A window with Device ENDs takes a collector recording key.
      */
     bool begin_recorded_window(
-        uint64_t run_epoch, const RunExport &metadata, const CoreType *core_types = nullptr, int core_type_count = 0,
-        const simpler::dfx::HostPhaseRecordStore *host_records = nullptr,
+        uint64_t recording_key, const RunExport &metadata, const CoreType *core_types = nullptr,
+        int core_type_count = 0, const simpler::dfx::HostPhaseRecordStore *host_records = nullptr,
         simpler::dfx::runs::AdmissionRefusal *why = nullptr
     );
 
@@ -1940,7 +1928,7 @@ public:
      * one if no slot was available or capture failed. Failed retirement
      * retains storage until reader join.
      */
-    bool close_recorded_window(uint64_t run_epoch, int timeout_ms);
+    bool close_recorded_window(uint64_t recording_key, int timeout_ms);
 
     /**
      * Withdraw a run that was admitted and never launched.
@@ -1954,7 +1942,7 @@ public:
      * seal does, then releases the slot without promising a file, because the
      * run produced none.
      *
-     * Acts only on a run matching `run_epoch` that is still admitting and has
+     * Acts only on a run matching `recording_key` that is still admitting and has
      * no target installed, so a predecessor's records — closed, or open under
      * another identity — are unreachable from here. An admission that never
      * happened is a no-op.
@@ -1972,7 +1960,7 @@ public:
      * diagnostic that cannot allocate can neither strand the slot outside the
      * writer's service nor replace the failure that brought the caller here.
      */
-    bool abandon_run(uint64_t run_epoch);
+    bool abandon_run(uint64_t recording_key);
 
     /**
      * Stop admitting runs and publish every retained run up to that point.
@@ -1991,10 +1979,10 @@ public:
      * Returns false and fills `error` when any of them ended without a file, or
      * when the wait ran out. Ordinary published partials keep their existing
      * verdict-only policy; a recorded window with known loss fails quality.
-     * A nonzero epoch follows that admitted run's run_close and waits only for
+     * A nonzero key follows that admitted run's run_close and waits only for
      * its publication. The owning execution claim prevents identity reuse.
      */
-    bool flush_retained_runs(int timeout_ms, std::string *error, uint64_t run_epoch = 0);
+    bool flush_retained_runs(int timeout_ms, std::string *error, uint64_t recording_key = 0);
 
     /** Collector-shard hook called by ProfilerBase's poll loop. */
     void refresh_retained_run_view(int collector_shard);
@@ -2008,10 +1996,10 @@ public:
     /**
      * Report that this run's host-side publication did not complete.
      *
-     * The epoch's metadata snapshot copies whatever the collector holds when
+     * The recording's metadata snapshot copies whatever the collector holds when
      * the run closes, so a publication that failed — before it wrote anything,
      * or part-way through — leaves that snapshot describing less than the run
-     * produced. The epoch settles in the same state a refused metadata charge
+     * produced. The recording settles in the same state a refused metadata charge
      * leaves it in: the artifact still carries whatever did reach the
      * collector, reports `metadata_complete: false`, and its verdict is a
      * partial rather than a publication.
@@ -2025,9 +2013,9 @@ public:
     void note_host_state_incomplete(uint64_t key);
 
     /**
-     * Report that a run's epoch could not be closed.
+     * Report that a run's recording could not be closed.
      *
-     * The close is an epoch's only exit and the only thing that hands its slot
+     * The close is a recording's only exit and the only thing that hands its slot
      * back, so a close that failed leaves the collector one slot short for the
      * rest of its life. That is a collector-level failure rather than one run's,
      * and it belongs where a flush and `close()` both read it.
@@ -2065,10 +2053,11 @@ private:
      */
     bool ensure_retained_runs_ready(const std::string &output_root);
     bool begin_run_window(
-        uint64_t run_epoch, const std::string &output_prefix, ChipSwimlaneLevel level, const CoreType *core_types,
+        uint64_t recording_key, const std::string &output_prefix, ChipSwimlaneLevel level, const CoreType *core_types,
         int core_type_count, bool host_orchestrated, const NativeRunArtifactIdentity *artifact_identity,
         simpler::dfx::runs::AdmissionRefusal *why, const RunExport *recorded_metadata,
-        const simpler::dfx::HostPhaseRecordStore *host_records = nullptr, uint64_t host_span_run_epoch = 0
+        const simpler::dfx::HostPhaseRecordStore *host_records = nullptr,
+        simpler::dfx::HostInvocation host_invocation = {}
     );
     void install_run_cut(size_t slot);
     static bool execution_receipt_settled(uint64_t sequence, const ExecutionReceipt &receipt);
@@ -2095,7 +2084,7 @@ private:
      */
     void release_retained_run_resources();
 
-    int find_run_slot(uint64_t run_epoch) const;
+    int find_run_slot(uint64_t recording_key) const;
     void writer_main();
     void service_retained_runs();
     void finish_retained_run(size_t slot, simpler::dfx::runs::Verdict verdict, const char *detail);
@@ -2103,7 +2092,7 @@ private:
     bool publish_sealed_run(size_t slot);
     std::mutex seal_mutex_;
     int publish_run_file(RunExport &data, const std::string &path);
-    int publish_host_preparation(EpochBucket &bucket);
+    int publish_host_preparation(RecordingBucket &bucket);
     void collect_execution_rows(size_t slot, ExecutionReceipt &receipt, const ReadyBufferInfo &info, uint32_t count);
     ExecutionReceipt *get_execution_receipt(size_t slot, uint64_t sequence, bool *late = nullptr);
     /**
@@ -2132,10 +2121,10 @@ private:
     void bump_control_view();
     size_t retained_fixed_overhead() const;
     /**
-     * Charge host bytes to one epoch before the allocation they pay for.
+     * Charge host bytes to one recording before the allocation they pay for.
      *
      * Called from collector-shard threads, so every figure it touches is
-     * atomic. A refusal withdraws retention for the rest of that epoch —
+     * atomic. A refusal withdraws retention for the rest of that recording —
      * receipts keep counting and the artifact reports the loss — rather than
      * blocking the shard, which would hold up the very acknowledgement the
      * publisher is waiting for.
@@ -2145,7 +2134,7 @@ private:
 
     /**
      * Make room for `count` more records in one instance's vector, charged to
-     * the epoch before the allocation happens.
+     * the recording before the allocation happens.
      *
      * The charge covers two copies. Ordinary sealing builds a merged copy
      * while the per-shard vectors still exist. A live stream goes directly
@@ -2198,9 +2187,9 @@ private:
     bool read_shm_field(const volatile void *host_field, void *dst, size_t size);
     /** Release storage a close deferred, after the reader threads are joined. */
     void release_deferred_run_storage();
-    /** Earliest instant an unpublished epoch needs servicing again, if any. */
+    /** Earliest instant an unpublished recording needs servicing again, if any. */
     std::optional<std::chrono::steady_clock::time_point> next_writer_wakeup() const;
-    /** Bytes every admitted epoch reserves for metadata a platform maximum bounds. */
+    /** Bytes every admitted recording reserves for metadata a platform maximum bounds. */
     size_t retained_run_fixed_bytes() const;
     /**
      * Charge this run's caller-sized metadata, measured at its sources.
@@ -2224,7 +2213,7 @@ private:
     // Labels this collector incarnation in every artifact it writes. Each run's
     // directory is its own and lives on its bucket; this is not a path.
     uint64_t artifact_dir_index_{0};
-    std::array<EpochBucket, ChipSwimlaneModule::kMaxOpenEpochs> retained_runs_{};
+    std::array<RecordingBucket, ChipSwimlaneModule::kMaxOpenEpochs> retained_runs_{};
     std::atomic<size_t> execution_end_windows_{0};
     /**
      * How many of `retained_runs_` this collector may use.
@@ -2240,7 +2229,7 @@ private:
      * or writer thread exists; read without a lock everywhere after that.
      */
     size_t active_epoch_limit_{simpler::dfx::runs::kMaxOpenEpochs};
-    std::array<ShardEpochView, profiling_common::BufferPoolManager<ChipSwimlaneModule>::kMaxCollectorShards>
+    std::array<ShardRecordingView, profiling_common::BufferPoolManager<ChipSwimlaneModule>::kMaxCollectorShards>
         shard_views_{};
     std::function<void()> credit_notifier_;
     mutable std::mutex retained_mu_;
@@ -2266,7 +2255,7 @@ private:
     simpler::dfx::runs::ErrorSummary run_errors_;
     std::atomic<uint64_t> close_watermark_{0};
     std::atomic<uint64_t> late_after_seal_{0};
-    std::atomic<uint64_t> unknown_epoch_{0};
+    std::atomic<uint64_t> unknown_recording_{0};
     std::atomic<uint64_t> no_run_slot_{0};
     std::atomic<uint64_t> retained_aicore_collected_{0};
     std::atomic<uint64_t> retained_aicore_foreign_{0};
@@ -2288,7 +2277,7 @@ private:
     size_t normalize_collector_shard(int collector_shard) const;
     bool producer_index_in_range(ProfBufferType type, uint32_t index) const;
     bool read_buffer_identity(
-        const ReadyBufferInfo &info, uint64_t *epoch_out, uint32_t *count_out, uint32_t *capacity_out,
+        const ReadyBufferInfo &info, uint64_t *key_out, uint32_t *count_out, uint32_t *capacity_out,
         uint32_t *local_seq_out = nullptr, uint64_t *execution_sequence_out = nullptr
     ) const;
 
@@ -2296,7 +2285,7 @@ private:
      * Whether the hand-off's two statements of identity agree.
      *
      * The descriptor and the payload are written by the same producer while it
-     * still owns the buffer, so epoch, sequence and record count must match. A
+     * still owns the buffer, so recording, sequence and record count must match. A
      * disagreement is evidence that the hand-off or the buffer's reuse went
      * wrong between them; preferring either side would publish one run's
      * records under another's name. `reason_out` names the field that differed.
@@ -2307,10 +2296,12 @@ private:
     }
 
     static bool handoff_identity_agrees(
-        const ReadyBufferInfo &info, uint64_t buffer_epoch, uint32_t buffer_count, uint32_t buffer_seq,
+        const ReadyBufferInfo &info, uint64_t buffer_key, uint32_t buffer_count, uint32_t buffer_seq,
         const char **reason_out
     );
-    void note_buffer_observed(const ReadyBufferInfo &info, int collector_shard, size_t slot, uint64_t expected_epoch);
+    // Only a validated producer index can be copied. The slot's key may
+    // belong to a predecessor even when a successor has armed a new bank.
+    bool note_buffer_observed(const ReadyBufferInfo &info, int collector_shard, size_t slot, uint64_t expected_key);
 
     /**
      * Which of `expected`'s indices a class's terminal entries cover.
@@ -2360,41 +2351,35 @@ private:
     int ensure_device_orch_pool(ChipSwimlaneLevel chip_swimlane_level);
 
     // Per-buffer-kind handlers used by on_buffer_collected. `slot` names the
-    // epoch store the records belong to; the legacy path always passes 0.
+    // recording store the records belong to. Single-run collection uses slot 0.
     void copy_perf_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot);
     void copy_sched_phase_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot);
     void copy_orch_phase_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot);
-    /**
-     * `expected_epoch` is the identity that owns the slot this buffer resolved
-     * to, not the most recently armed run. With a retained run the two differ
-     * for every late predecessor buffer, which is the case the per-epoch stores
-     * exist to serve.
-     */
-    void copy_aicore_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot, uint64_t expected_epoch);
+    void copy_aicore_buffer(const ReadyBufferInfo &info, int collector_shard, size_t slot, bool attributed);
 
-    void reset_epoch_store(size_t slot, bool reset_merged_view);
-    void merge_epoch_store(size_t slot);
-    RunExport seal_epoch_store(size_t slot);
-    bool run_is_tombstoned(uint64_t run_epoch) const;
+    void reset_recording_store(size_t slot, bool reset_merged_view);
+    void merge_recording_store(size_t slot);
+    RunExport seal_recording_store(size_t slot);
+    bool run_is_tombstoned(uint64_t recording_key) const;
 
     /**
-     * Enter `run_epoch` in the late-buffer classification ring.
+     * Enter `recording_key` in the late-buffer classification ring.
      *
      * Entered before admission is withdrawn, which is what makes
-     * `late_after_seal` and `unknown_epoch` exhaustive for a closed epoch: a
-     * shard reaches the ring only when `slot_for` resolved the epoch to
+     * `late_after_seal` and `unknown_recording` exhaustive for a closed recording: a
+     * shard reaches the ring only when `slot_for` resolved the recording to
      * nothing, and that cannot happen until it has adopted a view taken after
      * the `Closing` store this precedes. The relaxed store is published by that
      * release store, so a shard whose acquire sees `Closing` sees the tombstone
      * too. Ordering it the other way — after the reference-release ack — leaves
-     * a window in which a shard has already dropped the epoch from its view
+     * a window in which a shard has already dropped the recording from its view
      * while the ring is still empty, and an ack does not stop that shard from
      * popping a buffer that was queued before it.
      *
-     * A tombstone for a still-admitting epoch is unreachable rather than wrong,
+     * A tombstone for a still-admitting recording is unreachable rather than wrong,
      * since `slot_for` is consulted first and answers for it.
      */
-    void record_run_tombstone(uint64_t run_epoch);
+    void record_run_tombstone(uint64_t recording_key);
 
     /**
      * Count one hand-off this collector cannot charge to a run, and say whether

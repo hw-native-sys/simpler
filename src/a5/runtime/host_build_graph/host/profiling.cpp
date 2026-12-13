@@ -24,8 +24,6 @@
 
 namespace simpler::percounter {
 namespace {
-// Calendar timing and graph labels share the row namespace of one Device execution.
-constexpr uint64_t kExecutionRowEpoch = 0;
 
 struct ProfileOwner {
     const HostApi *api;
@@ -198,8 +196,8 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
         if (!first_event) task_events << ',';
         first_event = false;
         task_events << "\n{\"kind\":\"" << task_event_name(event.kind) << "\",\"cycles\":" << event.cycles
-                    << ",\"run_epoch\":" << kExecutionRowEpoch << ",\"task_id\":" << TaskId::to_uint64(token)
-                    << ",\"block_index\":" << block << ",\"block_count\":" << blocks << ",\"worker_id\":" << worker
+                    << ",\"task_id\":" << TaskId::to_uint64(token) << ",\"block_index\":" << block
+                    << ",\"block_count\":" << blocks << ",\"worker_id\":" << worker
                     << ",\"cluster_index\":" << header.cluster_index << ",\"cluster_lane\":" << header.cluster_lane;
         if (timing != nullptr) {
             task_events << ",\"dispatch_cycles\":" << timing->dispatch << ",\"kernel_start_cycles\":" << timing->start
@@ -255,11 +253,9 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
             }
             first_task = false;
             kernels << '[' << worker << ',' << TaskId::to_uint64(task_token(percounter_order_task_id(task.entry)))
-                    << ',' << registration << ',' << task.start << ',' << task.kernel_end << ",0," << kExecutionRowEpoch
-                    << ',' << percounter_order_block_idx(task.entry) << ',' << percounter_order_block_num(task.entry)
-                    << ']';
-            tasks << '[' << worker << ',' << registration << ',' << task.dispatch << ',' << finish << ','
-                  << kExecutionRowEpoch << ']';
+                    << ',' << registration << ',' << task.start << ',' << task.kernel_end << ",0" << ','
+                    << percounter_order_block_idx(task.entry) << ',' << percounter_order_block_num(task.entry) << ']';
+            tasks << '[' << worker << ',' << registration << ',' << task.dispatch << ',' << finish << ']';
             if (task.kernel_end < task.start || task.kernel_end > finish)
                 throw std::runtime_error("invalid percounter kernel return timestamp");
             emit_task_event(
@@ -306,8 +302,7 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
                 if (!first_range) range_events << ',';
                 first_range = false;
                 range_events << "{\"kind\":\"" << task_event_name(event.kind) << "\",\"cycles\":" << event.cycles
-                             << ",\"run_epoch\":" << kExecutionRowEpoch << ",\"worker_id\":" << worker
-                             << ",\"cluster_index\":" << header.cluster_index
+                             << ",\"worker_id\":" << worker << ",\"cluster_index\":" << header.cluster_index
                              << ",\"cluster_lane\":" << header.cluster_lane;
                 if (event.kind == PercounterTaskEventKind::CalendarExitWait) {
                     if (event.detail <= event.cycles || event.entry > UINT32_MAX)
@@ -401,7 +396,7 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
             const auto &record = records[index];
             if (index) streams << ',';
             streams << "\n{\"start_cycles\":" << record.start_time << ",\"end_cycles\":" << record.end_time
-                    << ",\"run_epoch\":" << kExecutionRowEpoch << ",\"loop_iter\":0,\"kind\":\""
+                    << ",\"loop_iter\":0,\"kind\":\""
                     << profile_phase_name(static_cast<ProfilePhase>(record.kind & 0xffffU))
                     << "\",\"tasks_processed\":0,\"task_id\":";
             const auto phase = static_cast<ProfilePhase>(record.kind & 0xffffU);
@@ -533,8 +528,8 @@ void retain_profile_state(
         for (size_t i = 0; i < invocations.size(); ++i) {
             const auto &inv = invocations[i];
             if (i != 0) graphs << ',';
-            graphs << "{\"shell\":" << inv.shell_task_id << ",\"run_epoch\":" << kExecutionRowEpoch
-                   << ",\"definition\":\"callable/" << runtime->callable_content_hash() << '/';
+            graphs << "{\"shell\":" << inv.shell_task_id << ",\"definition\":\"callable/"
+                   << runtime->callable_content_hash() << '/';
             const auto hint = hints.find(static_cast<int32_t>(inv.shell_task_id));
             if (hint == hints.end()) {
                 graphs << "template/" << inv.template_index;
@@ -559,7 +554,7 @@ void retain_profile_state(
             const auto &invocation = invocations[i];
             const uint64_t end = body + graph_plan.templates[invocation.template_index].tasks.size();
             if (i != 0) mapping << ',';
-            mapping << '[' << kExecutionRowEpoch << ',' << body << ',' << end << ','
+            mapping << '[' << body << ',' << end << ','
                     << TaskId::to_uint64(TaskId::make_sub_task(invocation.shell_task_id, 0)) << ']';
             body = end;
         }

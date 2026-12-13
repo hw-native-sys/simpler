@@ -348,7 +348,7 @@ TEST_F(DepGenRetainedTest, RecordsFromANonAdmittedEpochRefuseTheRun) {
     std::string error;
     EXPECT_FALSE(flush(&error));
     EXPECT_FALSE(fs::exists(root.artifact("run-a")));
-    EXPECT_GT(collector_.retained_run_stats_for_test().foreign_epoch_records, 0u);
+    EXPECT_GT(collector_.retained_run_stats_for_test().foreign_recording_records, 0u);
 }
 
 /**

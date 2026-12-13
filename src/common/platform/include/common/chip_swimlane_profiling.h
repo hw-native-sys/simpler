@@ -216,19 +216,10 @@ template <typename Record, size_t N>
 struct TypedBuffer {
     Record records[N];
     volatile uint32_t count;
-    // Which run's records these are, stamped once when the buffer is acquired
-    // and not rewritten while it is owned. The host copies identity out with
-    // the records, so a host-side copy keeps its run after the device buffer
-    // has been returned to the pool and re-stamped by a later run. Zero when
-    // the producer had no run identity to stamp.
-    //
-    // These land in the alignment tail the `records[] + count` layout already
-    // had, so the buffer does not grow — the size assertions below hold that.
-    uint64_t run_epoch;
-    // Buffer generation within that run. Restarts per run, so it identifies a
-    // buffer only together with `run_epoch`. Distinct from
-    // `ChipSwimlaneActiveHead::current_buf_seq`, which AICore reads as a
-    // rotation generation and which must keep that meaning.
+    // Stamped once at acquisition. A replay shares the recording key but
+    // uses its own execution sequence. The pair selects the host destination.
+    uint64_t recording_key;
+    // Buffer rotation within one execution and producer stream.
     uint32_t local_seq;
     uint64_t execution_sequence;  // Device execution boundary, or zero for run-scoped collection.
 } __attribute__((aligned(64)));
@@ -369,12 +360,9 @@ inline void chip_swimlane_add_saturating(volatile uint32_t &counter, uint32_t n)
  * each invocation. A producer copies its settled counters here at its last
  * flush; the entry stays readable until its bank is reused.
  *
- * `run_epoch` is the run identity the producer was executing under. Zero means
- * "no snapshot": it is the initialized state, and it is not a value a live run
- * can carry (`device_run_result.h` treats `run_epoch != 0` as the validity
- * test). There is no separate state flag — a matching non-zero epoch is the
- * whole test, and a second field would imply a concurrent publication protocol
- * this design does not provide.
+ * A matching non-zero recording key identifies the one-shot producer's
+ * snapshot. The host reads it only after device completion. Replay uses
+ * execution END receipts for per-execution accounting.
  *
  * `total` and `dropped` are the two counters every pool class maintains.
  * `published_records` / `published_buffers` are what the producer actually
@@ -392,7 +380,7 @@ inline void chip_swimlane_add_saturating(volatile uint32_t &counter, uint32_t n)
  * copy of the other's.
  */
 struct ChipSwimlaneRunTerminal {
-    volatile uint64_t run_epoch;          // 8 — 0 = no snapshot in this entry
+    volatile uint64_t recording_key;      // 8 — 0 = no snapshot in this entry
     volatile uint32_t total;              // 4 — total_record_count when the producer closed
     volatile uint32_t dropped;            // 4 — dropped_record_count when the producer closed
     volatile uint32_t published_records;  // 4 — records in buffers committed to the ready queue
@@ -437,12 +425,12 @@ constexpr int PLATFORM_RUN_TERMINAL_ORCH_PHASE_BASE = 2 * PLATFORM_MAX_CORES + P
 constexpr int PLATFORM_RUN_TERMINAL_PRODUCERS = 2 * PLATFORM_MAX_CORES + 2 * PLATFORM_MAX_AICPU_THREADS;
 
 // How many runs may hold a terminal snapshot at once. A bank is held by the
-// epoch that acquired it and comes back when that run's snapshot is reported,
+// recording that acquired it and comes back when that run's snapshot is reported,
 // so this bounds concurrent *diagnostics*, not concurrent runs: a run that
 // finds no free bank keeps its diagnostic and is ordered behind the ones ahead
 // of it for that round. Device-side storage compiled by ccec for AICore, which
 // must not pull in the host worker API, so the count lives here and the host
-// collector maps epochs onto it.
+// collector maps recordings onto it.
 constexpr int PLATFORM_RUN_TERMINAL_BANKS = 3;
 
 inline size_t calc_run_terminal_bank_size() {
@@ -569,7 +557,7 @@ enum class ChipSwimlaneBufferKind : uint32_t {
  * pushes this entry. Host memory manager retrieves entries from the queue.
  *
  * The entry carries the hand-off's own identity, not only where the bytes are:
- * `run_epoch` identifies the collection owner, `execution_sequence` identifies
+ * `recording_key` identifies the collection owner, `execution_sequence` identifies
  * the device execution when it has an END record, and `record_count` identifies
  * how many records the producer committed. These are captured while it owns the
  * buffer and are written before the tail advance publishes the entry, so a
@@ -577,7 +565,7 @@ enum class ChipSwimlaneBufferKind : uint32_t {
  * out of the buffer is not an alternative — that is exactly the read which
  * fails in the cases this exists for.
  *
- * `run_epoch == 0` means "this producer published no identity", the same
+ * `recording_key == 0` means "this producer published no identity", the same
  * no-identity sentinel the terminal bank uses.
  *
  * It is NOT a compatibility mechanism. A producer whose build predates these
@@ -594,7 +582,7 @@ struct ReadyQueueEntry {
     uint64_t buffer_ptr;          // Device pointer to the full buffer
     uint32_t buffer_seq;          // Sequence number for ordering
     uint32_t record_count;        // Records the producer committed in this buffer
-    uint64_t run_epoch;           // Run that produced them; 0 = no identity published
+    uint64_t recording_key;       // Run that produced them; 0 = no identity published
     uint64_t execution_sequence;  // Device execution boundary, or zero for run-scoped collection.
 } __attribute__((aligned(64)));
 
@@ -604,7 +592,7 @@ static_assert(alignof(ReadyQueueEntry) == 64, "ReadyQueueEntry must be cache-lin
 static_assert(offsetof(ReadyQueueEntry, buffer_ptr) == 8, "ReadyQueueEntry::buffer_ptr offset drift");
 static_assert(offsetof(ReadyQueueEntry, buffer_seq) == 16, "ReadyQueueEntry::buffer_seq offset drift");
 static_assert(offsetof(ReadyQueueEntry, record_count) == 20, "ReadyQueueEntry::record_count offset drift");
-static_assert(offsetof(ReadyQueueEntry, run_epoch) == 24, "ReadyQueueEntry::run_epoch offset drift");
+static_assert(offsetof(ReadyQueueEntry, recording_key) == 24, "ReadyQueueEntry::recording_key offset drift");
 static_assert(offsetof(ReadyQueueEntry, execution_sequence) == 32, "ReadyQueueEntry execution sequence offset drift");
 static_assert(__is_trivially_copyable(ReadyQueueEntry), "ReadyQueueEntry must be memcpy-able");
 static_assert(__is_standard_layout(ReadyQueueEntry), "ReadyQueueEntry must be standard-layout");
@@ -662,7 +650,7 @@ struct ChipSwimlaneDataHeader {
      * as whatever the storage last held. Without it the host would have to read
      * an unknown value as a run id.
      *
-     * The host refuses to trust `run_epoch` / `record_count` unless this equals
+     * The host refuses to trust `recording_key` / `record_count` unless this equals
      * `kChipSwimlaneHandoffSchema`, so a mixed pair degrades to "no identity
      * published" and says so, instead of attributing records by accident.
      *

@@ -13,8 +13,8 @@ from simpler_setup.tools.hbg import scalar_profile as scalar
 from .scheduler_view import worker_lane
 
 
-def analyze_streams(streams, metadata, task_rows):
-    return scalar.analyze_streams(streams, metadata, task_rows, nested_kernels=True)
+def analyze_streams(streams, metadata, task_rows, *, sequence):
+    return scalar.analyze_streams(streams, metadata, task_rows, sequence=sequence, nested_kernels=True)
 
 
 def trace_events(profiles, **kwargs):

@@ -143,11 +143,11 @@ bool throwing_extension_callback(void *, uint64_t, ChipSwimlaneExtensionSection,
     throw std::runtime_error("publication failed");
 }
 
-/** Records the run epoch a publication was addressed with. */
-uint64_t g_published_epoch = 0;
+/** Records the DFX key a publication was addressed with. */
+uint64_t g_published_key = 0;
 
-bool recording_extension_callback(void *, uint64_t run_epoch, ChipSwimlaneExtensionSection, const char *, size_t) {
-    g_published_epoch = run_epoch;
+bool recording_extension_callback(void *, uint64_t recording_key, ChipSwimlaneExtensionSection, const char *, size_t) {
+    g_published_key = recording_key;
     return true;
 }
 
@@ -233,21 +233,24 @@ TEST(HostApiTest, PublicationExceptionsBecomeFailureResults) {
     ops.publish_chip_swimlane_extension = throwing_extension_callback;
     const HostApi api(nullptr, 0, 0, 0, &ops);
 
-    EXPECT_FALSE(api.publish_chip_swimlane_extension(ChipSwimlaneExtensionSection::SchedulerRecords, "{}", 2));
+    EXPECT_FALSE(api.publish_chip_swimlane_extension(ChipSwimlaneExtensionSection::SchedulerRecords, "{}", 2, 1));
 }
 
 // A publication is addressed by the caller's own run, not by the runner's
 // state: a retaining collector keeps one bucket per open run, and a predecessor
 // publishes after its successor has been admitted.
-TEST(HostApiTest, PublicationCarriesTheCallersOwnRunEpoch) {
+TEST(HostApiTest, PublicationRequiresAnExplicitRecordingKey) {
     constexpr uint64_t kEpoch = 4242;
     HostApiOps ops{};
     ops.publish_chip_swimlane_extension = recording_extension_callback;
     const HostApi api(nullptr, /*pipeline_slot=*/0, /*arena_bank=*/0, kEpoch, &ops);
 
-    g_published_epoch = 0;
-    EXPECT_TRUE(api.publish_chip_swimlane_extension(ChipSwimlaneExtensionSection::AicoreTasks, "[]", 2));
-    EXPECT_EQ(g_published_epoch, kEpoch);
+    g_published_key = 0;
+    EXPECT_FALSE(api.publish_chip_swimlane_extension(ChipSwimlaneExtensionSection::AicoreTasks, "[]", 2, 0));
+    EXPECT_EQ(g_published_key, 0u);
+    constexpr uint64_t kRecordingKey = 98;
+    EXPECT_TRUE(api.publish_chip_swimlane_extension(ChipSwimlaneExtensionSection::AicoreTasks, "[]", 2, kRecordingKey));
+    EXPECT_EQ(g_published_key, kRecordingKey);
 }
 
 TEST(ChipSwimlaneExtensionTest, ExposesOnlyFixedSectionNamesAndShapes) {

@@ -103,11 +103,11 @@ int ScopeStatsCollector::init(
     bank_free_cb_ = free_cb;
     total_collected_ = 0;
     refused_records_ = 0;
-    expected_producer_epoch_ = 0;
+    expected_recording_key_ = 0;
     device_snapshot_ = {};
     ordinary_capacities_ = {};
     ordinary_stop_unproved_ = false;
-    ordinary_run_epoch_.reset();
+    ordinary_recording_key_.reset();
     (void)records_.release();
     recovered_current_buf_ = 0;
     recovered_current_total_ = 0;
@@ -190,13 +190,13 @@ int ScopeStatsCollector::init(
 // ---------------------------------------------------------------------------
 
 void ScopeStatsCollector::begin_run(
-    uint64_t run_epoch, const simpler::dfx::scope_stats_runs::CapacityMetadata *capacities
+    uint64_t recording_key, const simpler::dfx::scope_stats_runs::CapacityMetadata *capacities
 ) {
     std::scoped_lock lock(records_mutex_);
-    expected_producer_epoch_ = capacities == nullptr || capacities->required ? run_epoch : 0;
+    expected_recording_key_ = capacities == nullptr || capacities->required ? recording_key : 0;
     device_snapshot_ = {};
     ordinary_capacities_ = capacities == nullptr ? simpler::dfx::scope_stats_runs::CapacityMetadata{} : *capacities;
-    ordinary_run_epoch_ = run_epoch;
+    ordinary_recording_key_ = recording_key;
     ordinary_execution_end_.reset();
     ordinary_execution_buffers_ = 0;
     ordinary_stop_unproved_ = false;
@@ -226,7 +226,7 @@ void ScopeStatsCollector::on_handoff_retired(const profiling_common::RetiredHand
     if (retired.identified && retired.info.recording_key != 0 && retired.info.execution_sequence != 0) {
         std::lock_guard<std::mutex> lock(records_mutex_);
         for (auto &owner : run_receipts_) {
-            if (!owner.open || owner.run_epoch != retired.info.recording_key) continue;
+            if (!owner.open || owner.recording_key != retired.info.recording_key) continue;
             if (auto *receipt = execution_receipt(owner, retired.info.execution_sequence)) {
                 ++receipt->retired_buffers;
                 receipt->retired_records += retired.info.record_count;
@@ -266,8 +266,8 @@ void ScopeStatsCollector::append_buffer_records(const void *buf_host_ptr, const 
     if (throw_in_collector_) throw std::bad_alloc();
     const ScopeStatsBuffer *buf = reinterpret_cast<const ScopeStatsBuffer *>(buf_host_ptr);
     uint32_t n = buf->count;
-    if (info != nullptr && ((buf->run_epoch | info->recording_key) & DFX_RECORDING_KEY_TAG) != 0 &&
-        (info->recording_key != buf->run_epoch || info->execution_sequence == 0 ||
+    if (info != nullptr && ((buf->recording_key | info->recording_key) & DFX_RECORDING_KEY_TAG) != 0 &&
+        (info->recording_key != buf->recording_key || info->execution_sequence == 0 ||
          info->execution_sequence != buf->execution_sequence || info->record_count != n ||
          info->buffer_seq != buf->local_seq)) {
         on_handoff_retired({true, *info});
@@ -283,28 +283,28 @@ void ScopeStatsCollector::append_buffer_records(const void *buf_host_ptr, const 
     // Identity comes from the same 64-byte header copy that carried `count`,
     // and is stored per record so it survives the device buffer going back to
     // the pool and being re-stamped by a later run.
-    const uint64_t run_epoch = buf->run_epoch;
+    const uint64_t recording_key = buf->recording_key;
     const uint32_t local_seq = buf->local_seq;
 
     RunReceipts *owner = nullptr;
     bool receipts_open = false;
     for (RunReceipts &entry : run_receipts_) {
         receipts_open = receipts_open || entry.open;
-        if (entry.open && entry.run_epoch == run_epoch) owner = &entry;
+        if (entry.open && entry.recording_key == recording_key) owner = &entry;
     }
-    const bool ordinary_match = ordinary_run_epoch_ && run_epoch == *ordinary_run_epoch_;
+    const bool ordinary_match = ordinary_recording_key_ && recording_key == *ordinary_recording_key_;
     const bool foreign = owner == nullptr && ((terminal_banks_.opened() && retain_across_runs_) ||
-                                              ((receipts_open || ordinary_run_epoch_) && !ordinary_match));
+                                              ((receipts_open || ordinary_recording_key_) && !ordinary_match));
     if (foreign) {
-        foreign_epoch_records_ += n;
+        foreign_recording_records_ += n;
         total_collected_ += n;
-        if (!foreign_epoch_reported_) {
+        if (!foreign_recording_reported_) {
             LOG_ERROR(
                 "scope_stats: %u records arrived stamped 0x%llx, which names no admitted collection window", n,
-                static_cast<unsigned long long>(run_epoch)
+                static_cast<unsigned long long>(recording_key)
             );
-            foreign_epoch_reported_ = true;
-            foreign_epoch_pending_report_ = true;
+            foreign_recording_reported_ = true;
+            foreign_recording_pending_report_ = true;
         }
         return;
     }
@@ -313,10 +313,10 @@ void ScopeStatsCollector::append_buffer_records(const void *buf_host_ptr, const 
     uint64_t *refused = owner == nullptr ? &refused_records_ : &owner->refused;
     const bool charged_store = owner != nullptr || retain_across_runs_;
     simpler::dfx::scope_stats_runs::ExecutionReceipt *execution = nullptr;
-    if (owner != nullptr && (run_epoch & DFX_RECORDING_KEY_TAG) != 0) {
+    if (owner != nullptr && (recording_key & DFX_RECORDING_KEY_TAG) != 0) {
         execution = execution_receipt(*owner, buf->execution_sequence);
         if (execution == nullptr) {
-            foreign_epoch_pending_report_ = true;
+            foreign_recording_pending_report_ = true;
             return;
         }
         if (owner->live) store = &execution->records;
@@ -327,7 +327,7 @@ void ScopeStatsCollector::append_buffer_records(const void *buf_host_ptr, const 
     }
 
     for (uint32_t i = 0; i < n; i++) {
-        const CollectedScopeStatsRecord record{buf->records[i], run_epoch, local_seq};
+        const CollectedScopeStatsRecord record{buf->records[i], recording_key, local_seq};
         const bool stored = store->append(
             record,
             [this, owner](size_t bytes) {
@@ -357,18 +357,18 @@ void ScopeStatsCollector::append_buffer_records(const void *buf_host_ptr, const 
     if (received != &total_collected_) total_collected_ += n;
 }
 
-bool ScopeStatsCollector::open_run_receipts(uint64_t run_epoch, bool live) {
+bool ScopeStatsCollector::open_run_receipts(uint64_t recording_key, bool live) {
     std::scoped_lock lock(records_mutex_);
     for (const RunReceipts &entry : run_receipts_) {
         // One identity, one entry: a repeated admission of the same run would
         // otherwise split its records across two of them.
-        if (entry.open && entry.run_epoch == run_epoch) return false;
+        if (entry.open && entry.recording_key == recording_key) return false;
     }
     for (RunReceipts &entry : run_receipts_) {
         if (entry.open) continue;
         const size_t charged = entry.release();
         if (charged > 0) host_budget_.credit(charged);
-        entry.run_epoch = run_epoch;
+        entry.recording_key = recording_key;
         entry.received = 0;
         entry.refused = 0;
         entry.live = live;
@@ -380,10 +380,10 @@ bool ScopeStatsCollector::open_run_receipts(uint64_t run_epoch, bool live) {
     return false;
 }
 
-bool ScopeStatsCollector::take_run_receipts(uint64_t run_epoch, simpler::dfx::scope_stats_runs::RunExport *into) {
+bool ScopeStatsCollector::take_run_receipts(uint64_t recording_key, simpler::dfx::scope_stats_runs::RunExport *into) {
     std::scoped_lock lock(records_mutex_);
     for (RunReceipts &entry : run_receipts_) {
-        if (!entry.open || entry.run_epoch != run_epoch) continue;
+        if (!entry.open || entry.recording_key != recording_key) continue;
         into->records = std::move(entry.records);
         into->collection.received = entry.received;
         into->collection.retained = entry.received - entry.refused;
@@ -391,21 +391,21 @@ bool ScopeStatsCollector::take_run_receipts(uint64_t run_epoch, simpler::dfx::sc
         into->execution_metadata_bytes = std::exchange(entry.execution_metadata_bytes, 0);
         entry.records = simpler::dfx::scope_stats_runs::RecordBlocks{};
         entry.open = false;
-        entry.run_epoch = 0;
+        entry.recording_key = 0;
         return true;
     }
     return false;
 }
 
-void ScopeStatsCollector::drop_run_receipts(uint64_t run_epoch) {
+void ScopeStatsCollector::drop_run_receipts(uint64_t recording_key) {
     size_t charged = 0;
     {
         std::scoped_lock lock(records_mutex_);
         for (RunReceipts &entry : run_receipts_) {
-            if (!entry.open || entry.run_epoch != run_epoch) continue;
+            if (!entry.open || entry.recording_key != recording_key) continue;
             charged = entry.release();
             entry.open = false;
-            entry.run_epoch = 0;
+            entry.recording_key = 0;
             entry.received = 0;
             entry.refused = 0;
             break;
@@ -426,11 +426,11 @@ std::vector<CollectedScopeStatsRecord> ScopeStatsCollector::collected_records() 
     return out;
 }
 
-size_t ScopeStatsCollector::collected_for_run(uint64_t run_epoch) const {
+size_t ScopeStatsCollector::collected_for_run(uint64_t recording_key) const {
     std::scoped_lock lock(records_mutex_);
     size_t n = 0;
     for (size_t i = 0; i < records_.size(); i++) {
-        if (records_[i].run_epoch == run_epoch) n++;
+        if (records_[i].recording_key == recording_key) n++;
     }
     return n;
 }
@@ -510,7 +510,7 @@ int ScopeStatsCollector::close_ordinary_run(const std::string &output_dir, bool 
         device_snapshot_ = {};
         ordinary_stop_unproved_ = true;
     }
-    report_foreign_epoch_records();
+    report_foreign_recording_records();
     return write_jsonl(output_dir);
 }
 
@@ -651,10 +651,11 @@ simpler::dfx::scope_stats_runs::DeviceSnapshot ScopeStatsCollector::snapshot_unc
     if (shm_host_ == nullptr) return out;
     const ScopeStatsDataHeader *hdr = scope_stats_header();
     const ScopeStatsBufferState *state = scope_stats_state(0);
-    if (expected_producer_epoch_ != 0 && state->run_epoch != expected_producer_epoch_) {
+    if (expected_recording_key_ != 0 && state->recording_key != expected_recording_key_) {
         LOG_ERROR(
-            "scope_stats: producer epoch %llu does not match run %llu; no accounting is exported",
-            static_cast<unsigned long long>(state->run_epoch), static_cast<unsigned long long>(expected_producer_epoch_)
+            "scope_stats: producer key %llu does not match recording %llu; no accounting is exported",
+            static_cast<unsigned long long>(state->recording_key),
+            static_cast<unsigned long long>(expected_recording_key_)
         );
         return out;
     }
@@ -757,10 +758,10 @@ int ScopeStatsCollector::render_jsonl_to(
             "\"task_window_start\": %d, \"task_window_end\": %d, "
             "\"heap_start\": %" PRIu64 ", \"heap_end\": %" PRIu64 ", "
             "\"dep_pool_start\": %d, \"dep_pool_end\": %d, "
-            "\"tensormap\": %d, \"run_epoch\": %" PRIu64 ", \"buf_seq\": %u}\n",
+            "\"tensormap\": %d, \"buf_seq\": %u}\n",
             site_len, rec.site_file_basename, rec.site_line, phase, rec.depth, rec.ring_id, rec.task_start,
             rec.task_end, rec.heap_start, rec.heap_end, rec.dep_pool_start, rec.dep_pool_end, rec.tensormap_used,
-            (collected.run_epoch & DFX_RECORDING_KEY_TAG) != 0 ? uint64_t{0} : collected.run_epoch, collected.local_seq
+            collected.local_seq
         );
         if (n > 0) sink.append(line, static_cast<size_t>(n < static_cast<int>(sizeof(line)) ? n : sizeof(line) - 1));
     }
@@ -852,7 +853,7 @@ void ScopeStatsCollector::finalize(ScopeStatsUnregisterCallback unregister_cb, c
             (void)entry.release();
             entry = RunReceipts{};
         }
-        foreign_epoch_records_ = 0;
+        foreign_recording_records_ = 0;
     }
     recovered_current_buf_ = 0;
     recovered_current_total_ = 0;

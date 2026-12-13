@@ -45,28 +45,17 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ._runtime_dispatch import get
+from ._runtime_dispatch import CALENDAR_MODEL, execution_sequence, get
 
 INF = float("inf")
 
-# Structured per-task L2 records file. Current runs emit ``chip_swimlane_records.json``;
-# ``l2_perf_records.json`` is the name used in some docs / older runtimes. The first
-# name that exists in a rank dir is used.
-SWIMLANE_RECORD_NAMES = ("chip_swimlane_records.json", "l2_perf_records.json")
+SWIMLANE_RECORDS = "chip_swimlane_records.json"
 STATIC_TRACE_NAME = "CPM_static.json"
 OBSERVED_TRACE_NAME = "CPM_observed.json"
 
 
 def _read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _find_records(d: Path) -> Path | None:
-    """Return the structured swimlane-records file in *d*, or None."""
-    for name in SWIMLANE_RECORD_NAMES:
-        if (d / name).exists():
-            return d / name
-    return None
 
 
 def _find_name_map(d: Path) -> Path | None:
@@ -106,35 +95,23 @@ class RankGraph:
     t1: int
     kept_edges: int
     label: str
-    run_epoch: int | None = None
+    execution_sequence: int | None = None
 
 
 def discover_rank_dirs(root: Path) -> list[Path]:
     """Return every directory under *root* that holds a full swimlane triple."""
     if root.is_file():
         root = root.parent
-    dirs: set[Path] = set()
-    for name in SWIMLANE_RECORD_NAMES:
-        for rec in root.rglob(name):
-            d = rec.parent
-            if (d / "deps.json").exists() and _find_name_map(d) is not None:
-                dirs.add(d)
-    return sorted(dirs)
+    return sorted(
+        rec.parent
+        for rec in root.rglob(SWIMLANE_RECORDS)
+        if (rec.parent / "deps.json").is_file() and _find_name_map(rec.parent) is not None
+    )
 
 
 def build_graph(rank_dir: Path, root: Path, tol: int) -> RankGraph:
-    """Build a single-run graph, refusing ambiguous multi-run input."""
-    graphs = build_graphs(rank_dir, root, tol)
-    if len(graphs) != 1:
-        raise ValueError("capture contains multiple runs; use build_graphs to analyze each run separately")
-    return graphs[0]
-
-
-def build_graphs(rank_dir: Path, root: Path, tol: int) -> list[RankGraph]:
-    """Build one graph per run; task ids are only unique within a run."""
-    rec_file = _find_records(rank_dir)
-    if rec_file is None:
-        raise FileNotFoundError(f"no swimlane records ({' / '.join(SWIMLANE_RECORD_NAMES)}) in {rank_dir}")
+    """Build a graph within one Device execution."""
+    rec_file = rank_dir / SWIMLANE_RECORDS
     name_map_file = _find_name_map(rank_dir)
     if name_map_file is None:
         raise FileNotFoundError(f"no name_map*.json in {rank_dir}")
@@ -142,31 +119,16 @@ def build_graphs(rank_dir: Path, root: Path, tol: int) -> list[RankGraph]:
     deps = _read_json(rank_dir / "deps.json")
     name_map = _read_json(name_map_file).get("callable_id_to_name", {})
 
-    freq = int(sw["metadata"]["clock_freq_hz"])
-    # aicore_tasks rows start with [core_id, task_token, reg_task_id, start_tick,
-    # end_tick]; receive_to_start_cycles and run_epoch are optional trailing fields.
-    # Kernel names come from deps.json's kernel_ids, not from these rows.
+    metadata = sw["metadata"]
+    freq = int(metadata["clock_freq_hz"])
+    sequence = execution_sequence(metadata)
+    columns = 8 if metadata.get("scheduler_model") == CALENDAR_MODEL else 6
     recs = sw["aicore_tasks"]
     if not recs:
-        raise RuntimeError(f"no aicore_tasks records in {rec_file} (empty/failed profiling run?)")
-
-    by_run: dict[int | None, list[list[int]]] = collections.defaultdict(list)
-    for row in recs:
-        if len(row) not in (5, 6, 7):
-            raise ValueError(f"expected 5, 6 or 7 aicore_tasks columns in {rec_file}, got {len(row)}")
-        epoch = row[6] if len(row) == 7 else None
-        if len(row) == 7 and (type(epoch) is not int or epoch < 0):
-            raise ValueError(f"invalid run_epoch in {rec_file}: {epoch!r}")
-        by_run[epoch].append(row)
-    if None in by_run and len(by_run) > 1:
-        raise ValueError(f"cannot attribute aicore_tasks mixing identified and legacy rows in {rec_file}")
+        raise ValueError(f"no aicore_tasks records in {rec_file} (empty/failed profiling run?)")
+    if any(not isinstance(row, list) or len(row) != columns for row in recs):
+        raise ValueError(f"expected {columns} aicore_tasks columns in {rec_file}")
     label = str(rank_dir.relative_to(root)) if rank_dir != root else rank_dir.name
-    return [_build_run_graph(rows, deps, name_map, freq, label, epoch, tol) for epoch, rows in by_run.items()]
-
-
-def _build_run_graph(
-    recs: list[list[int]], deps, name_map, freq: int, label: str, epoch: int | None, tol: int
-) -> RankGraph:
     start: dict[str, int] = {}
     end: dict[str, int] = {}
     nblock: collections.Counter = collections.Counter()
@@ -238,8 +200,8 @@ def _build_run_graph(
         t0=min(start.values()),
         t1=max(end.values()),
         kept_edges=kept,
-        label=label if epoch is None else f"{label} / run {epoch}",
-        run_epoch=epoch,
+        label=label if sequence is None else f"{label} / execution {sequence}",
+        execution_sequence=sequence,
     )
 
 
@@ -313,7 +275,7 @@ class RankResult:
     stall_by_kind: dict[str, int] = field(default_factory=dict)
     ntasks: int = 0
     kept_edges: int = 0
-    run_epoch: int | None = None
+    execution_sequence: int | None = None
 
 
 def observed_path(g: RankGraph, tol: int) -> list[tuple[str, str]]:
@@ -376,7 +338,7 @@ def analyze_rank(g: RankGraph, tol: int) -> RankResult:
         stall_by_kind=dict(stall_by_kind),
         ntasks=len(g.start),
         kept_edges=g.kept_edges,
-        run_epoch=g.run_epoch,
+        execution_sequence=g.execution_sequence,
     )
 
 
@@ -509,18 +471,18 @@ def _critical_trace(trace_data, critical_task_ids: set[tuple[int | None, str]]):
     task_display = get(runtime_name).display
     events = [event.copy() for event in _trace_events(trace_data)]
     visible_task_ids = {
-        (event.get("args", {}).get("run_epoch"), str(event.get("args", {}).get("taskId")))
+        (event.get("args", {}).get("execution_sequence"), str(event.get("args", {}).get("taskId")))
         for event in events
         if event.get("ph") == "X" and event.get("pid") == 4 and event.get("args", {}).get("taskId") is not None
     }
     missing = critical_task_ids - visible_task_ids
     if missing:
-        sample = ", ".join(sorted(f"run {epoch}: task {task}" for epoch, task in missing)[:5])
+        sample = ", ".join(sorted(f"execution {sequence}: task {task}" for sequence, task in missing)[:5])
         raise ValueError(f"merged Worker View is missing {len(missing)} critical task(s): {sample}")
 
     for event in events:
         task_id = event.get("args", {}).get("taskId")
-        identity = (event.get("args", {}).get("run_epoch"), str(task_id))
+        identity = (event.get("args", {}).get("execution_sequence"), str(task_id))
         if event.get("ph") != "X" or event.get("pid") != 4 or task_id is None or identity in critical_task_ids:
             continue
         event["name"] = f"·({task_display(task_id)})"
@@ -538,10 +500,10 @@ def _write_critical_path_traces(rank_dir: Path, results: list[RankResult]) -> li
         return []
     merged_trace = _read_json(merged_path)
     paths = (
-        (STATIC_TRACE_NAME, {(result.run_epoch, task) for result in results for task in result.cpm_path}),
+        (STATIC_TRACE_NAME, {(result.execution_sequence, task) for result in results for task in result.cpm_path}),
         (
             OBSERVED_TRACE_NAME,
-            {(result.run_epoch, segment.task) for result in results for segment in result.segments},
+            {(result.execution_sequence, segment.task) for result in results for segment in result.segments},
         ),
     )
     traces: list[tuple[Path, object]] = []
@@ -611,7 +573,7 @@ def main(argv: list[str]) -> int:
     had_errors = False
     for d in rank_dirs:
         try:
-            rank_results = [analyze_rank(g, args.tol) for g in build_graphs(d, root, args.tol)]
+            rank_results = [analyze_rank(build_graph(d, root, args.tol), args.tol)]
         except ValueError as exc:
             print(f"error: invalid swimlane records in {d}: {exc}", file=sys.stderr)
             had_errors = True

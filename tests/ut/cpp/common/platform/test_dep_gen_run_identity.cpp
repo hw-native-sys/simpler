@@ -164,7 +164,7 @@ protected:
 
 // A run's records reach the host carrying that run's epoch, and the grouping
 // keeps them separate from a later run's. The stamp is production: the engine's
-// pop hook writes it, and nothing in the test touches `run_epoch`.
+// pop hook writes it, and nothing in the test touches `recording_key`.
 TEST_F(DepGenRunIdentityTest, EachRunsRecordsCarryItsOwnEpoch) {
     run_once(/*epoch=*/11, /*submits=*/2);
     ASSERT_EQ(collect_published(), 1) << "the first run published no buffer";
@@ -202,7 +202,7 @@ TEST_F(DepGenRunIdentityTest, TheHostCopyKeepsItsEpochAfterTheBufferIsRestamped)
     ASSERT_EQ(collect_published(), 1);
     const uint64_t first = published_buffer_at(0);
     ASSERT_NE(first, 0u);
-    ASSERT_EQ(reinterpret_cast<const DepGenBuffer *>(first)->run_epoch, kFirstEpoch);
+    ASSERT_EQ(reinterpret_cast<const DepGenBuffer *>(first)->recording_key, kFirstEpoch);
     host_push_free_queue(state_->free_queue, first);
 
     // Cycle the pool. The last of these reacquires `first`.
@@ -215,7 +215,7 @@ TEST_F(DepGenRunIdentityTest, TheHostCopyKeepsItsEpochAfterTheBufferIsRestamped)
 
     ASSERT_EQ(published_buffer_at(consumed_tail_ - 1), first)
         << "the returned buffer never came back around; the FIFO assumption above is wrong";
-    EXPECT_EQ(reinterpret_cast<const DepGenBuffer *>(first)->run_epoch, last_epoch)
+    EXPECT_EQ(reinterpret_cast<const DepGenBuffer *>(first)->recording_key, last_epoch)
         << "the reused buffer was not re-stamped, so this test cannot show the host copy is independent";
 
     // The device storage now says `last_epoch`. The host copy taken back when it
@@ -246,7 +246,7 @@ TEST_F(DepGenRunIdentityTest, IdleRunsDoNotConsumeABufferEach) {
         EXPECT_EQ(free_queue_depth(shm_), depth_after_first)
             << "run " << epoch << " drew a buffer instead of reusing the retained one";
         EXPECT_EQ(state_->current_buf_ptr, held) << "run " << epoch << " swapped the buffer it already held";
-        EXPECT_EQ(reinterpret_cast<const DepGenBuffer *>(held)->run_epoch, epoch)
+        EXPECT_EQ(reinterpret_cast<const DepGenBuffer *>(held)->recording_key, epoch)
             << "run " << epoch << " reused the buffer without re-stamping it";
     }
 
@@ -295,7 +295,7 @@ TEST_F(DepGenRunIdentityTest, AFailedFlushChargesDroppedOnceAndKeepsTheBuffer) {
     EXPECT_EQ(state_->current_buf_ptr, held) << "init drew a replacement instead of reusing the retained buffer";
     const auto *reused = reinterpret_cast<const DepGenBuffer *>(held);
     EXPECT_EQ(reused->count, 0u);
-    EXPECT_EQ(reused->run_epoch, 42u) << "a reused buffer kept the previous run's identity";
+    EXPECT_EQ(reused->recording_key, 42u) << "a reused buffer kept the previous run's identity";
     EXPECT_EQ(state_->current_buf_seq, 0u);
 }
 
@@ -319,7 +319,7 @@ TEST_F(DepGenRunIdentityTest, APublishedBufferIsNotAlsoRetainedByTheDevice) {
     const uint64_t acquired = state_->current_buf_ptr;
     EXPECT_NE(acquired, 0u) << "init drew nothing after the previous run released its buffer";
     EXPECT_NE(acquired, published) << "the pool handed out a buffer the host had not returned";
-    EXPECT_EQ(reinterpret_cast<const DepGenBuffer *>(acquired)->run_epoch, 52u);
+    EXPECT_EQ(reinterpret_cast<const DepGenBuffer *>(acquired)->recording_key, 52u);
 }
 
 // A run that submitted nothing has an empty graph, not a missing one. Its

@@ -41,6 +41,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 #include <mutex>
 #include <new>
 #include <utility>
@@ -398,10 +399,12 @@ static int get_pmu_enabled(void *runner_ctx) {
 }
 
 static bool publish_chip_swimlane_extension(
-    void *runner_ctx, uint64_t run_epoch, ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
+    void *runner_ctx, uint64_t recording_key, ChipSwimlaneExtensionSection section, const char *json_value,
+    size_t json_size
 ) {
-    return runner_ctx != nullptr && static_cast<SimDeviceRunnerBase *>(runner_ctx)
-                                        ->publish_chip_swimlane_extension(run_epoch, section, json_value, json_size);
+    return runner_ctx != nullptr &&
+           static_cast<SimDeviceRunnerBase *>(runner_ctx)
+               ->publish_chip_swimlane_extension(recording_key, section, json_value, json_size);
 }
 
 static void *host_phase_pool_arm(void *runner_ctx, uint32_t pipeline_slot, int producer_wants_records) {
@@ -1328,6 +1331,10 @@ static int prepare_native_run(
         // carries no `run_id`, so an artifact could not otherwise name the
         // submission that produced it.
         state->prepared_execution->artifact_identity = state->artifact_identity();
+        if (state->trace_inv != 0 && state->prepared_execution->dfx.chip_swimlane_enabled() &&
+            !runner->execution_mode_latch().is_kernel()) {
+            state->prepared_execution->host_invocation = {static_cast<uint64_t>(getpid()), state->trace_inv};
+        }
         return 0;
     } catch (...) {
         if (state != nullptr) return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_INTERNAL);

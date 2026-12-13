@@ -103,7 +103,7 @@ def test_make_formatter_falls_back_to_str_for_a_value_that_is_not_an_integer():
 
 
 def _row(identity):
-    return dict(task_id=identity, run_epoch=1, start_time_us=2, end_time_us=3)
+    return dict(task_id=identity, execution_sequence=1, start_time_us=2, end_time_us=3)
 
 
 def test_graph_collector_filters_foreign_and_non_numeric_task_ids():

@@ -27,7 +27,6 @@
 #include <unistd.h>
 
 #include "aicpu/args_dump_aicpu.h"
-#include "aicpu/device_run_result_base_aicpu.h"
 #include "aicpu/dfx_execution_aicpu.h"
 #include "device_runner_base.h"
 #include "support/test_task_id.h"
@@ -61,7 +60,7 @@ struct ProfilerBaseTestPeer {
 
 namespace {
 
-constexpr uint64_t kRunEpoch = 8100;
+constexpr uint64_t kRecordingKey = 8100;
 constexpr uint32_t kPublishedValue = 0x12345678;
 constexpr uint32_t kHeldValue = 0xABCDEF01;
 
@@ -160,7 +159,7 @@ protected:
         auto &collector = runner_.collector();
         ASSERT_FALSE(collector.retains_runs());
         ASSERT_EQ(collector.initialize(1, 0, DumpArgsLevel::FULL, close_alloc, nullptr, close_free), 0);
-        collector.begin_run(root_.string(), DumpArgsLevel::FULL, kRunEpoch);
+        collector.begin_run(root_.string(), DumpArgsLevel::FULL, kRecordingKey);
         start_collector();
         ASSERT_TRUE(collector.collector_threads_started());
 
@@ -169,15 +168,13 @@ protected:
         state_ = get_dump_buffer_state(shm_, 0);
         set_dump_args_enabled(true);
         set_platform_dump_base(reinterpret_cast<uint64_t>(shm_));
-        set_platform_run_result(0, kRunEpoch);
-        simpler::dfx::device_execution::current.recording_key = kRunEpoch;
+        simpler::dfx::device_execution::current.recording_key = kRecordingKey;
         dump_args_init(1, DumpArgsLevel::FULL);
     }
 
     void TearDown() override {
         set_dump_args_enabled(false);
         set_platform_dump_base(0);
-        set_platform_run_result(0, 0);
         simpler::dfx::device_execution::current.recording_key = 0;
         runner_.collector().stop();
         (void)runner_.collector().finalize(nullptr, close_free);
@@ -208,7 +205,7 @@ protected:
     }
 
     int close(bool complete, bool stopped) {
-        return runner_.close_args_dump_run_boundary(DfxRunConfig{}, kRunEpoch, complete, stopped);
+        return runner_.close_args_dump_run_boundary(DfxRunConfig{}, kRecordingKey, complete, stopped);
     }
 
     void expect_payload(uint32_t value) {
@@ -220,7 +217,7 @@ protected:
     void expect_held_record() {
         ASSERT_NE(state_->current_buf_ptr, 0u);
         const auto *buffer = reinterpret_cast<const DumpMetaBuffer *>(state_->current_buf_ptr);
-        ASSERT_EQ(buffer->run_epoch, kRunEpoch);
+        ASSERT_EQ(buffer->recording_key, kRecordingKey);
         ASSERT_EQ(buffer->count, 1u);
         ASSERT_EQ(state_->published_payload_count, 0u);
     }
@@ -377,14 +374,13 @@ TEST_F(ArgsDumpOrdinaryClose, UnknownCloseSettlesHostDrainLossBeforeTheNextRun) 
     EXPECT_EQ(collector.drain_dropped_buffers(), 0u);
 
     const auto next = root_ / "next";
-    collector.begin_run(next.string(), DumpArgsLevel::FULL, kRunEpoch + 1);
+    collector.begin_run(next.string(), DumpArgsLevel::FULL, kRecordingKey + 1);
     start_collector();
-    set_platform_run_result(0, kRunEpoch + 1);
-    simpler::dfx::device_execution::current.recording_key = kRunEpoch + 1;
+    simpler::dfx::device_execution::current.recording_key = kRecordingKey + 1;
     dump_args_init(1, DumpArgsLevel::FULL);
     record_tensor(kHeldValue, 1);
     dump_args_flush(0);
-    ASSERT_EQ(runner_.close_args_dump_run_boundary(DfxRunConfig{}, kRunEpoch + 1, true, false), 0);
+    ASSERT_EQ(runner_.close_args_dump_run_boundary(DfxRunConfig{}, kRecordingKey + 1, true, false), 0);
 
     const auto manifest = read_file(next / "args_dump" / "args_dump.json");
     EXPECT_NE(manifest.find("\"dropped_records_complete\": true"), std::string::npos) << manifest;

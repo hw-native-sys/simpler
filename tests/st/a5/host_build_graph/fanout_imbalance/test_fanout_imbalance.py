@@ -213,11 +213,11 @@ def _assert_fanout_spread(raw: dict, count: int) -> None:
     )
     milestones = raw["calendar_task_events"]
     assert milestones["dropped"] == 0
-    expected = {(row[0], row[1], row[6]) for row in rows}
+    expected = {(row[0], row[1]) for row in rows}
     assert len(expected) == count
     for kind in ("kernel_end", "completion_issue"):
         records = [record for record in milestones["records"] if record["kind"] == kind]
-        identities = {(r["worker_id"], r["task_id"], r["run_epoch"]) for r in records}
+        identities = {(r["worker_id"], r["task_id"]) for r in records}
         assert len(records) == count and identities == expected, f"incomplete fanout {kind} coverage"
         if kind == "kernel_end":
             assert all(0 < r["dispatch_cycles"] <= r["kernel_start_cycles"] <= r["cycles"] for r in records)

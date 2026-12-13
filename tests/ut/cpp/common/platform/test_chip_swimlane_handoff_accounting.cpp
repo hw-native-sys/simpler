@@ -181,7 +181,7 @@ TEST(ChipSwimlaneHandoffAccountingTest, RotationAndTailFlushAreTwoCommits) {
     flush_core(/*core_id=*/0);
 
     const ChipSwimlaneRunTerminal *t = aicore_terminal(collector, 0);
-    EXPECT_EQ(t->run_epoch, kEpoch);
+    EXPECT_EQ(t->recording_key, kEpoch);
     EXPECT_EQ(t->published_buffers, 2u) << "one rotation plus the tail flush";
     EXPECT_EQ(t->published_records, static_cast<uint32_t>(PLATFORM_AICORE_BUFFER_SIZE) + 3u);
     EXPECT_EQ(t->live_at_close, 0u) << "the flush settles live before the terminal is written";
@@ -242,7 +242,7 @@ TEST(ChipSwimlaneHandoffAccountingTest, SchedPhaseRotationAndFlushAreTwoCommits)
     chip_swimlane_aicpu_flush_sched_phase_buffer(/*thread_idx=*/0);
 
     const ChipSwimlaneRunTerminal *t = terminal_at(collector, PLATFORM_RUN_TERMINAL_SCHED_PHASE_BASE + 0);
-    EXPECT_EQ(t->run_epoch, kEpoch);
+    EXPECT_EQ(t->recording_key, kEpoch);
     EXPECT_EQ(t->published_buffers, 2u);
     EXPECT_EQ(t->published_records, static_cast<uint32_t>(PLATFORM_PHASE_RECORDS_PER_THREAD) + 5u);
 
@@ -369,7 +369,7 @@ TEST(ChipSwimlaneHandoffAccountingTest, PublishedCountSurvivesRecycleInsideTheCo
         }
         auto *buf = reinterpret_cast<ChipSwimlaneAicpuTaskBuffer *>(published);
         buf->count = 7;
-        buf->run_epoch = 0;
+        buf->recording_key = 0;
         took_ownership.store(true, std::memory_order_release);
         recycle_buffer(free_queue, published);
     });
@@ -492,7 +492,7 @@ TEST(ChipSwimlaneHandoffAccountingTest, UnattributableBuffersAreCountedButNeverR
 
     // Another run's stamp: must not count toward this run's receipt.
     ChipSwimlaneAicoreTaskBuffer foreign{};
-    foreign.run_epoch = kEpoch + 99;
+    foreign.recording_key = kEpoch + 99;
     foreign.count = 3;
     ReadyBufferInfo foreign_info{};
     foreign_info.type = ProfBufferType::AICORE_TASK;
@@ -515,7 +515,7 @@ TEST(ChipSwimlaneHandoffAccountingTest, UnattributableBuffersAreCountedButNeverR
     EXPECT_EQ(report.transport_retired_buffers, 0u) << "the drain path retired nothing in this test";
     EXPECT_EQ(r.observed_buffers, 3u) << "only the three with a class of their own";
     EXPECT_EQ(r.invalid_index_buffers, 1u);
-    EXPECT_EQ(r.foreign_epoch_buffers, 1u);
+    EXPECT_EQ(r.foreign_recording_buffers, 1u);
     EXPECT_EQ(r.received_buffers, 1u) << "only the run's own buffer discharges its handoff";
     EXPECT_EQ(r.verdict, Handoff::Match);
 
@@ -595,7 +595,7 @@ TEST(ChipSwimlaneHandoffAccountingTest, ZeroRecordReceiptStillCountsAsABuffer) {
     arm_run(collector, /*num_aicore=*/1, kEpoch, "empty");
 
     ChipSwimlaneAicoreTaskBuffer empty{};
-    empty.run_epoch = kEpoch;
+    empty.recording_key = kEpoch;
     empty.count = 0;
     ReadyBufferInfo info{};
     info.type = ProfBufferType::AICORE_TASK;
@@ -736,7 +736,7 @@ TEST(ChipSwimlaneHandoffAccountingTest, AnEmptySchedPhaseFlushGivesItsBufferToTh
     EXPECT_EQ(state->head.current_buf_ptr, primed) << "an empty final flush released a buffer the host never took";
     EXPECT_EQ(state->head.published_buffer_count, 0u);
     const ChipSwimlaneRunTerminal *first = terminal_at(collector, PLATFORM_RUN_TERMINAL_SCHED_PHASE_BASE + 0);
-    EXPECT_EQ(first->run_epoch, kFirst) << "an enabled-but-idle pool still closes its terminal";
+    EXPECT_EQ(first->recording_key, kFirst) << "an enabled-but-idle pool still closes its terminal";
     EXPECT_EQ(first->total, 0u);
     EXPECT_EQ(first->published_buffers, 0u);
 
@@ -747,7 +747,7 @@ TEST(ChipSwimlaneHandoffAccountingTest, AnEmptySchedPhaseFlushGivesItsBufferToTh
     EXPECT_EQ(sched_phase_free_depth(shm, 0), depth_after_prime) << "the adopted buffer cost a free-queue entry";
     const auto *reused = reinterpret_cast<const ChipSwimlaneAicpuSchedPhaseBuffer *>(primed);
     EXPECT_EQ(reused->count, 0u);
-    EXPECT_EQ(reused->run_epoch, kSecond) << "a reused buffer kept the previous run's identity";
+    EXPECT_EQ(reused->recording_key, kSecond) << "a reused buffer kept the previous run's identity";
     EXPECT_EQ(reused->local_seq, 0u);
     EXPECT_EQ(state->head.current_buf_seq, 0u);
 
@@ -757,7 +757,7 @@ TEST(ChipSwimlaneHandoffAccountingTest, AnEmptySchedPhaseFlushGivesItsBufferToTh
     chip_swimlane_aicpu_flush_sched_phase_buffer(/*thread_idx=*/0);
 
     const ChipSwimlaneRunTerminal *second = terminal_at(collector, PLATFORM_RUN_TERMINAL_SCHED_PHASE_BASE + 0);
-    EXPECT_EQ(second->run_epoch, kSecond);
+    EXPECT_EQ(second->recording_key, kSecond);
     EXPECT_EQ(second->published_buffers, 1u);
     EXPECT_EQ(second->published_records, 3u);
     EXPECT_EQ(second->dropped, 0u);
@@ -808,7 +808,7 @@ TEST(ChipSwimlaneHandoffAccountingTest, AFailedOrchPhaseHandoffKeepsItsBufferFor
     EXPECT_EQ(state->head.published_buffer_count, 0u);
     EXPECT_EQ(orch_phase_free_depth(shm), depth_after_prime) << "the failed flush drew from the free queue";
     const ChipSwimlaneRunTerminal *first = terminal_at(collector, PLATFORM_RUN_TERMINAL_ORCH_PHASE_BASE + 0);
-    EXPECT_EQ(first->run_epoch, kFirst);
+    EXPECT_EQ(first->recording_key, kFirst);
     EXPECT_EQ(first->total, 4u);
     EXPECT_EQ(first->dropped, 4u) << "the refusal is charged, not silent";
 
@@ -819,14 +819,14 @@ TEST(ChipSwimlaneHandoffAccountingTest, AFailedOrchPhaseHandoffKeepsItsBufferFor
     EXPECT_EQ(state->head.current_buf_ptr, held) << "init drew a replacement instead of reusing the retained buffer";
     EXPECT_EQ(orch_phase_free_depth(shm), depth_after_prime);
     const auto *reused = reinterpret_cast<const ChipSwimlaneAicpuOrchPhaseBuffer *>(held);
-    EXPECT_EQ(reused->run_epoch, kSecond) << "the second run would publish under the first run's identity";
+    EXPECT_EQ(reused->recording_key, kSecond) << "the second run would publish under the first run's identity";
     EXPECT_EQ(reused->local_seq, 0u);
 
     record_orch_phases(2);
     chip_swimlane_aicpu_flush_orch_phase_buffer(/*thread_idx=*/0);
 
     const ChipSwimlaneRunTerminal *second = terminal_at(collector, PLATFORM_RUN_TERMINAL_ORCH_PHASE_BASE + 0);
-    EXPECT_EQ(second->run_epoch, kSecond);
+    EXPECT_EQ(second->recording_key, kSecond);
     EXPECT_EQ(second->published_buffers, 1u);
     EXPECT_EQ(second->published_records, 2u);
     EXPECT_EQ(second->dropped, 0u) << "the predecessor's charge is not this run's";
@@ -885,7 +885,7 @@ TEST(ChipSwimlaneHandoffAccountingTest, AnUnflushedOrchPhasePoolStaysOwnedAcross
     EXPECT_EQ(orch_phase_free_depth(shm), orch_depth) << "the adopted buffer cost a free-queue entry";
     const auto *reused = reinterpret_cast<const ChipSwimlaneAicpuOrchPhaseBuffer *>(orch_primed);
     EXPECT_EQ(reused->count, 0u);
-    EXPECT_EQ(reused->run_epoch, kSecond);
+    EXPECT_EQ(reused->recording_key, kSecond);
     EXPECT_EQ(reused->local_seq, 0u);
 
     EXPECT_NE(sched->head.current_buf_ptr, 0u);

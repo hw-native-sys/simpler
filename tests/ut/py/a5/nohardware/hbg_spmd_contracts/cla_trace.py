@@ -128,11 +128,11 @@ def _extract_workload(document):
     bars = [e for e in events if e.get("ph") == "X" and e.get("cat") == "event" and "id" in e]
     slices = {e["id"]: e for e in bars}
     require(len(slices) == len(bars), "CAPTURE_DUPLICATE_SLICE")
-    epochs = {_integer(e["args"]["run_epoch"]) for e in bars}
-    require(len(epochs) == 1, "CAPTURE_EPOCH")
-    epoch = next(iter(epochs))
+    sequences = {_integer(e["args"]["execution_sequence"]) for e in bars}
+    require(len(sequences) == 1, "CAPTURE_SEQUENCE")
+    sequence = next(iter(sequences))
     submits = [e for e in events if e.get("cat") == "orchestrator" and e.get("ph") == "X"]
-    require(all(e["args"]["run_epoch"] == epoch for e in submits), "CAPTURE_EPOCH")
+    require(all(e["args"]["execution_sequence"] == sequence for e in submits), "CAPTURE_SEQUENCE")
     submits.sort(key=lambda e: _integer(e["args"]["submit_idx"]))
     require([e["args"]["submit_idx"] for e in submits] == list(range(len(submits))), "CAPTURE_SUBMIT")
     task_refs = {_task(e): i for i, e in enumerate(submits)}
@@ -220,7 +220,7 @@ def _extract_workload(document):
     result = {
         "schema": "cla-workload-v1",
         "source_runtime": document["metadata"]["runtime"],
-        "run_epoch": epoch,
+        "execution_sequence": sequence,
         "nodes": nodes,
         "observations": sorted(observations),
         "scheduler_hb_annotations": annotations,

@@ -55,7 +55,7 @@ def _recording_converter(calls, merged=True):
     return run
 
 
-def _write_retained_capture(capture, *, nonce="0f1e2d3c4b5a6978", run_id=17, epoch=4):
+def _write_retained_capture(capture, *, nonce="0f1e2d3c4b5a6978", run_id=17, sequence=4):
     """One retained run's artifact and the sidecar that names it.
 
     The artifact is not called `chip_swimlane_records.json` and does not sit in
@@ -65,13 +65,13 @@ def _write_retained_capture(capture, *, nonce="0f1e2d3c4b5a6978", run_id=17, epo
     rank = int(capture.parent.name.removeprefix("rank"))
     capture_index = int(capture.name.removeprefix("d"))
     (capture / "swimlane-0").mkdir(parents=True)
-    artifact = capture / "swimlane-0" / f"records_e{epoch}.json"
+    artifact = capture / "swimlane-0" / f"records_e{sequence}.json"
     artifact.write_text(
         json.dumps(
             {
                 "metadata": {
                     "collection": {
-                        "run_epoch": epoch,
+                        "execution_end": {"sequence": sequence},
                         "dispatch": {
                             "status": "identified",
                             "owner_instance_id": nonce,
@@ -111,7 +111,7 @@ def test_l3_swimlane_postprocess_converts_the_retained_runs_of_each_dispatch(tmp
     for dispatch, run_id in (("d0", 17), ("d1", 18)):
         capture = tmp_path / "rank0" / dispatch
         capture.mkdir(parents=True)
-        artifacts.append(_write_retained_capture(capture, run_id=run_id, epoch=4 + len(artifacts)))
+        artifacts.append(_write_retained_capture(capture, run_id=run_id, sequence=4 + len(artifacts)))
 
     calls = []
     monkeypatch.setattr(scene_test_module, "_run_swimlane_converter", _recording_converter(calls))

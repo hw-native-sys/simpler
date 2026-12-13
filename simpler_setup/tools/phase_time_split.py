@@ -80,9 +80,7 @@ def parse(paths):
 def cold_keys(rows):
     """The `(pid, inv)` of each rank's first bind, which is warm-up.
 
-    A span carries the run epoch its bind was allocated, so the cold bind is the
-    earliest one that pid ran rather than a count of leading rows the caller has
-    to supply.
+    The cold bind is the earliest STRACE invocation for each process.
     """
     earliest = {}
     for row in rows:

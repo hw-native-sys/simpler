@@ -153,7 +153,7 @@ struct ScopeStatsDeviceModule {
         ctx.header->queues[ctx.thread_idx][tail].buffer_seq = buffer_seq;
         const auto *buffer = reinterpret_cast<const ScopeStatsBuffer *>(buffer_ptr);
         ctx.header->queues[ctx.thread_idx][tail].record_count = buffer->count;
-        ctx.header->queues[ctx.thread_idx][tail].recording_key = buffer->run_epoch;
+        ctx.header->queues[ctx.thread_idx][tail].recording_key = buffer->recording_key;
         ctx.header->queues[ctx.thread_idx][tail].execution_sequence = buffer->execution_sequence;
         simpler::dfx::device_execution::count_ready(DfxExecutionFeature::ScopeStats);
     }
@@ -176,13 +176,8 @@ struct ScopeStatsDeviceModule {
     // `current_buf_seq` and before its own `wmb()`, so the stamp is published
     // by that fence — ahead of the first record the producer writes, and ahead
     // of the `enqueue_ready` that makes the buffer reachable by the host.
-    //
-    // The epoch comes from the platform getter rather than a module field
-    // because the generic engine owns neither: it is published by the AICPU
-    // kernel entry before `aicpu_execute`, and every acquisition here happens
-    // inside it. Zero means the host provided no run identity.
     static void on_pop_success(Context, State *state, Buffer *buffer) {
-        buffer->run_epoch = simpler::dfx::device_execution::recording_key();
+        buffer->recording_key = simpler::dfx::device_execution::recording_key();
         buffer->execution_sequence = simpler::dfx::device_execution::sequence();
         buffer->local_seq = state->current_buf_seq;
     }
@@ -325,12 +320,12 @@ extern "C" void scope_stats_aicpu_begin_run() {
     if (s_scope_stats_state->current_buf_ptr != 0) {
         auto *held = reinterpret_cast<ScopeStatsBuffer *>(s_scope_stats_state->current_buf_ptr);
         held->count = 0;
-        held->run_epoch = simpler::dfx::device_execution::recording_key();
+        held->recording_key = simpler::dfx::device_execution::recording_key();
         held->execution_sequence = simpler::dfx::device_execution::sequence();
         held->local_seq = s_scope_stats_state->current_buf_seq;
     }
     wmb();
-    s_scope_stats_state->run_epoch = simpler::dfx::device_execution::recording_key();
+    s_scope_stats_state->recording_key = simpler::dfx::device_execution::recording_key();
     wmb();
 
     simpler::dfx::terminal::begin_run(

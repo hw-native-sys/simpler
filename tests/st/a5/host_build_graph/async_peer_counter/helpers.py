@@ -256,10 +256,9 @@ class PeerCounterRunner:
         assert raw["metadata"]["runtime"] == "host_build_graph", paths[0]
         assert raw["metadata"]["scheduler_model"] == "calendar", paths[0]
         tasks = raw["aicore_tasks"]
-        assert len(tasks) == expected_executions and all(len(row) == 9 for row in tasks)
+        assert len(tasks) == expected_executions and all(len(row) == 8 for row in tasks)
         events = parse_capture(raw["calendar_task_events"])
         assert not events["dropped"] and not events["unmatched_deferred_updates"]
-        assert {row[6] for row in tasks} == {0}
         end = raw["metadata"]["collection"]["execution_end"]
         assert end["status"] == 0, end
         sequence = end["sequence"]

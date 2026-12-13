@@ -260,7 +260,7 @@ TEST_F(DepGenTerminalTest, ASubmitThatSpillsIntoAChainConservesInSlots) {
 
     // The terminal is in slots, not submits: counting submits would report one
     // produced against two published and condemn a healthy run.
-    EXPECT_EQ(bank_[0].run_epoch, kEpoch);
+    EXPECT_EQ(bank_[0].recording_key, kEpoch);
     EXPECT_EQ(bank_[0].total, 2u);
     EXPECT_EQ(bank_[0].published_records, 2u);
     EXPECT_EQ(bank_[0].dropped, 0u);
@@ -295,7 +295,7 @@ TEST_F(DepGenTerminalTest, ARunWithoutAnIdentityPublishesNothing) {
     dep_gen_aicpu_flush();
     dep_gen_aicpu_close_run();
 
-    EXPECT_EQ(bank_[0].run_epoch, 0u) << "a run with no identity claimed a bank";
+    EXPECT_EQ(bank_[0].recording_key, 0u) << "a run with no identity claimed a bank";
 }
 
 TEST_F(DepGenTerminalTest, TheRunsCountersStartAtItsOwnDeviceInit) {
@@ -322,7 +322,7 @@ TEST_F(DepGenTerminalTest, TheRunsCountersStartAtItsOwnDeviceInit) {
     // still naming the predecessor would let its counts be read as this run's,
     // and one naming the successor with usable arithmetic would publish a run
     // that has not closed.
-    EXPECT_EQ(bank_[0].run_epoch, kEpoch + 1) << "the successor's init did not claim the entry it publishes into";
+    EXPECT_EQ(bank_[0].recording_key, kEpoch + 1) << "the successor's init did not claim the entry it publishes into";
     EXPECT_NE(bank_[0].counts_unknown, 0u) << "a claimed entry offered arithmetic before its run closed";
     EXPECT_EQ(bank_[0].total, 0u) << "the successor's init left its predecessor's count in the entry";
     EXPECT_EQ(bank_[0].published_records, 0u);
@@ -341,7 +341,7 @@ TEST_F(DepGenTerminalTest, TheRunsCountersStartAtItsOwnDeviceInit) {
     dep_gen_aicpu_flush();
     dep_gen_aicpu_close_run();
 
-    EXPECT_EQ(bank_[0].run_epoch, kEpoch + 1);
+    EXPECT_EQ(bank_[0].recording_key, kEpoch + 1);
     EXPECT_EQ(bank_[0].total, 2u) << "the successor inherited its predecessor's count";
     EXPECT_EQ(bank_[0].published_records, 2u);
 }

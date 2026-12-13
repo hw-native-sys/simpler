@@ -78,8 +78,8 @@ public:
      * different device is a caller defect and is refused rather than silently
      * retargeting the channel.
      *
-     * A reference is recorded against `run_epoch`, and only a release naming an
-     * epoch that holds one has any effect. That is what keeps the reference
+     * A reference is recorded against `recording_key`, and only a release naming an
+     * recording that holds one has any effect. That is what keeps the reference
      * count honest while runs overlap: a run whose acquire was refused owns
      * nothing, so its own boundary cannot drop a successor's reference, and a
      * path that releases twice drops one.
@@ -87,12 +87,12 @@ public:
      * @return true when the channel is held once this returns. A false return
      *         is a diagnosis to log, not a reason to abandon collection.
      */
-    bool acquire(int device_id, std::uint64_t run_epoch);
+    bool acquire(int device_id, std::uint64_t recording_key);
 
     /**
      * @brief Drops a reference, stopping the channel when the last one goes.
      *
-     * A no-op unless `run_epoch` holds a reference, so every drop path can
+     * A no-op unless `recording_key` holds a reference, so every drop path can
      * call it unconditionally: the rollback that fires when an earlier
      * collector refused the run, the refusal path inside the PMU block, and
      * the run's close boundary.
@@ -102,7 +102,7 @@ public:
      * that invariant no longer holds.
      * Drain failures still attempt stop; cleanup does not propagate exceptions.
      */
-    void release(std::uint64_t run_epoch) noexcept;
+    void release(std::uint64_t recording_key) noexcept;
 
     State state() const;
 

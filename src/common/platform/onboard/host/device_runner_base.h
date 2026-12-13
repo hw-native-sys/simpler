@@ -1716,6 +1716,7 @@ public:
             streams(std::exchange(other.streams, RunStreams{})),
             stream_owner(std::exchange(other.stream_owner, nullptr)),
             stream_lifetime(std::move(other.stream_lifetime)),
+            host_invocation(other.host_invocation),
             artifact_identity(other.artifact_identity),
             caller_stream(std::exchange(other.caller_stream, nullptr)),
             caller_owns_submission(other.caller_owns_submission),
@@ -1771,6 +1772,7 @@ public:
         // while the call still holds that lease.
         RunStreamPair *stream_owner{nullptr};
         std::shared_ptr<void> stream_lifetime;
+        simpler::dfx::HostInvocation host_invocation{};
         /**
          * This run's whole published identity, copied from its descriptor.
          *
@@ -1898,7 +1900,7 @@ public:
      * pair, because a run admitted to some owners and not others would publish
      * a partial diagnostic nothing names as partial.
      */
-    bool every_enabled_owner_can_admit(const DfxRunConfig &dfx, uint64_t run_epoch, const char **declined_by) const;
+    bool every_enabled_owner_can_admit(const DfxRunConfig &dfx, uint64_t recording_key, const char **declined_by) const;
 
     /**
      * The pair decision, with the term that declined.
@@ -1931,7 +1933,8 @@ public:
      * off, or it holds no bank — and the device publishes no accounting for it
      * rather than deriving an address.
      */
-    void resolve_run_terminal_banks(const DfxRunConfig &dfx, uint64_t run_epoch, KernelArgsHelper &kernel_args) const;
+    void
+    resolve_run_terminal_banks(const DfxRunConfig &dfx, uint64_t recording_key, KernelArgsHelper &kernel_args) const;
 
     /**
      * Initialize each enabled retained owner's terminal array, once per collector.
@@ -2064,7 +2067,7 @@ public:
     // L0 has a device-wide sampler and per-run GM backing on A5 TMR.
     virtual int validate_l0_ring_size(uint32_t /*requested_mib*/) const { return 0; }
     virtual bool l0_can_admit_joined_run() const { return false; }
-    virtual bool withdraw_l0_run(uint64_t /*run_epoch*/) noexcept { return true; }
+    virtual bool withdraw_l0_run(uint64_t /*recording_key*/) noexcept { return true; }
     virtual bool flush_l0_runs(int /*timeout_ms*/, std::string * /*error*/) { return true; }
 
     /**
@@ -2086,7 +2089,8 @@ public:
      * reaches a boundary.
      */
     virtual int admit_dep_gen_run(
-        const DfxRunConfig & /*dfx*/, uint64_t /*run_epoch*/, simpler::dfx::runs::AdmissionRefusal * /*why*/ = nullptr
+        const DfxRunConfig & /*dfx*/, uint64_t /*recording_key*/,
+        simpler::dfx::runs::AdmissionRefusal * /*why*/ = nullptr
     ) {
         return 0;
     }
@@ -2098,11 +2102,11 @@ public:
      * has no device producer at all, which is also the default for a runner
      * that owns no dep_gen collector.
      */
-    virtual bool dep_gen_can_admit_joined_run(uint64_t /*run_epoch*/) const { return false; }
+    virtual bool dep_gen_can_admit_joined_run(uint64_t /*recording_key*/) const { return false; }
     /** Resolve this run's dep_gen terminal bank, 0 when it holds none. */
-    virtual uint64_t dep_gen_run_terminal_bank(uint64_t /*run_epoch*/) const { return 0; }
+    virtual uint64_t dep_gen_run_terminal_bank(uint64_t /*recording_key*/) const { return 0; }
     /** Release an admitted run whose launch submitted nothing. */
-    virtual void withdraw_dep_gen_run(uint64_t /*run_epoch*/) noexcept {}
+    virtual void withdraw_dep_gen_run(uint64_t /*recording_key*/) noexcept {}
     virtual bool dep_gen_flush_retained(int /*timeout_ms*/, std::string * /*error*/) { return true; }
     virtual void dep_gen_finish_retained() {}
 
@@ -2207,20 +2211,14 @@ public:
      * while the runner can still hold the active predecessor's selection.
      */
     bool pmu_enabled() const { return pmu_enabled_; }
-    /**
-     * One run's host-side JSON section, addressed by that run's epoch.
-     *
-     * The epoch is the caller's, not this runner's: a runner serves every run
-     * it is given, and a retained predecessor publishes after its successor has
-     * been admitted, so nothing here knows whose section this is.
-     */
+    /** Publish to the caller's recording even if a successor has been admitted. */
     bool publish_chip_swimlane_extension(
-        uint64_t run_epoch, ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
+        uint64_t recording_key, ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
     ) {
         // Handed on as the caller's bytes: the collector copies them once,
         // inside the charge its per-run budget admitted, so no payload-sized
         // temporary is materialized on a path that may refuse it.
-        return chip_swimlane_collector_.set_json_extension(run_epoch, section, json_value, json_size);
+        return chip_swimlane_collector_.set_json_extension(recording_key, section, json_value, json_size);
     }
     /**
      * Hand one pipeline slot's host-phase state to the run about to bind into
@@ -2237,7 +2235,7 @@ public:
     bool host_clock_alignment_log_required(uint32_t pipeline_slot) const {
         return pipeline_slot < host_phase_runs_.size() && host_phase_runs_[pipeline_slot].needs_clock_alignment();
     }
-    void publish_host_phase_records_to_swimlane(uint32_t pipeline_slot, uint64_t chip_recording_key);
+    void publish_host_phase_records_to_swimlane(uint32_t pipeline_slot, uint64_t recording_key);
     /**
      * Hand this run's host-phase state to the resident collector, under the
      * execution claim — the first point at which writing the collector cannot
@@ -2847,8 +2845,7 @@ protected:
     };
 
     int start_shared_collectors_for_run(
-        const DfxRunConfig &dfx, uint64_t run_epoch, const RunLocalDfxMetadata &run_metadata,
-        DiagnosticAdmission *admission = nullptr
+        const DfxRunConfig &dfx, const RunLocalDfxMetadata &run_metadata, DiagnosticAdmission *admission = nullptr
     );
 
     /**
@@ -2862,7 +2859,7 @@ protected:
      * does not, because that run held its admission while others observed it
      * taken.
      */
-    void undo_admission_attempt(const DfxRunConfig &dfx, uint64_t run_epoch, uint64_t chip_recording_key) noexcept;
+    void undo_admission_attempt(const DfxRunConfig &dfx, uint64_t recording_key) noexcept;
 
     /**
      * Give back what `start_shared_collectors_for_run` admitted for a run that
@@ -2879,13 +2876,11 @@ protected:
      * restoration — the state every waiter already saw — from a quarantine,
      * where the capacity they saw is gone for good and they must be told.
      */
-    bool withdraw_unlaunched_collectors_for_run(
-        const DfxRunConfig &dfx, uint64_t run_epoch, uint64_t chip_recording_key
-    ) noexcept;
+    bool withdraw_unlaunched_collectors_for_run(const DfxRunConfig &dfx, uint64_t recording_key) noexcept;
 
     /**
      * Close one run's PMU window: either today's drain and reconcile, or, when
-     * PMU retains runs, the claim-time snapshot that hands the epoch to its
+     * PMU retains runs, the claim-time snapshot that hands the recording to its
      * background writer.
      *
      * `device_producers_stopped` settles this run's terminal bank on the
@@ -2895,10 +2890,10 @@ protected:
      * teardown, which is the same reason its swimlane close states `false`.
      */
     void close_pmu_run_boundary(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+        const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
     );
     void close_scope_stats_run_boundary(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+        const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
     );
 
     /**
@@ -2914,7 +2909,7 @@ protected:
      * publishes an incomplete file.
      */
     int close_args_dump_run_boundary(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+        const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
     );
 
     /**
@@ -2928,7 +2923,7 @@ protected:
      * `dep_gen_replay_emit_deps_json` export) inline their own teardown after
      * calling this helper. The sim base carries the same split.
      *
-     * `run_epoch` identifies the run whose retained terminal snapshot is read
+     * `recording_key` identifies the run whose retained terminal snapshot is read
      * back, which happens only when `device_execution_complete` says the caller
      * observed this run's completion fence.
      */
@@ -2939,8 +2934,7 @@ protected:
      * diagnosis.
      */
     int teardown_shared_collectors_after_run(
-        const DfxRunConfig &dfx, uint32_t pipeline_slot, uint64_t run_epoch, uint64_t chip_recording_key,
-        bool device_execution_complete
+        const DfxRunConfig &dfx, uint32_t pipeline_slot, uint64_t recording_key, bool device_execution_complete
     );
 
     /**

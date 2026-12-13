@@ -30,7 +30,6 @@
 
 #include <gtest/gtest.h>
 
-#include "aicpu/device_run_result_base_aicpu.h"
 #include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/scope_stats_collector_aicpu.h"
 #include "host/raii_scope_guard.h"
@@ -66,7 +65,7 @@ struct ScopeStatsCollectorTestPeer {
     }
     // The caller owns the same lock as append_buffer_records.
     static bool ordinary_epoch_bound(const ScopeStatsCollector &collector) {
-        return collector.ordinary_run_epoch_.has_value();
+        return collector.ordinary_recording_key_.has_value();
     }
 };
 
@@ -155,7 +154,6 @@ struct RetainedFixture {
         collector.pause_writer_for_test(false);
         set_scope_stats_enabled(false);
         set_platform_scope_stats_base(0);
-        set_platform_run_result(0, 0);
         simpler::dfx::device_execution::current.recording_key = 0;
         collector.finalize(nullptr, retained_free);
     }
@@ -166,7 +164,6 @@ struct RetainedFixture {
     bool begin(uint64_t epoch, const fs::path &prefix) {
         collector.start(retained_thread_factory);
         if (!collector.run_begin(epoch, prefix.string())) return false;
-        set_platform_run_result(0, epoch);
         simpler::dfx::device_execution::current.recording_key = epoch;
         scope_stats_aicpu_begin_run();
         return true;
@@ -176,7 +173,6 @@ struct RetainedFixture {
 
     /** `pairs` begin/end pairs through the real producer, optionally published. */
     void produce(uint64_t epoch, int pairs, bool flush_at_end, const char *site) {
-        set_platform_run_result(/*region_base=*/0, epoch);
         simpler::dfx::device_execution::current.recording_key = epoch;
         for (int i = 0; i < pairs; i++) {
             scope_stats_set_pending_site(site, 100 + i);
@@ -431,7 +427,6 @@ TEST(ScopeStatsRetainedRuns, UnprovenCompletionPublishesNothingAndDiscardsAfterT
 
     collector.start(retained_thread_factory);
     ASSERT_TRUE(collector.run_begin(4401, root.prefix("run-a").string()));
-    set_platform_run_result(0, 4401);
     simpler::dfx::device_execution::current.recording_key = 4401;
     for (int i = 0; i < 2; i++) {
         scope_stats_set_pending_site("unproven.cpp", 200 + i);
@@ -465,7 +460,6 @@ TEST(ScopeStatsRetainedRuns, UnprovenCompletionPublishesNothingAndDiscardsAfterT
     EXPECT_FALSE(fs::exists(root.artifact("run-a")));
     set_scope_stats_enabled(false);
     set_platform_scope_stats_base(0);
-    set_platform_run_result(0, 0);
     simpler::dfx::device_execution::current.recording_key = 0;
 }
 
@@ -544,7 +538,7 @@ TEST(ScopeStatsRetainedRuns, ARecoveredBufferIsNotTheNextRunsToAppendTo) {
     EXPECT_EQ(fx.state()->current_buf_ptr, carried) << "the pointer must be left in place";
     const auto *buf = reinterpret_cast<const ScopeStatsBuffer *>(carried);
     EXPECT_EQ(buf->count, 0u) << "run b would append behind run a's records";
-    EXPECT_EQ(buf->run_epoch, 5102u) << "run b's records would carry run a's identity";
+    EXPECT_EQ(buf->recording_key, 5102u) << "run b's records would carry run a's identity";
     fx.close(5102);
 
     std::string error;
@@ -601,7 +595,6 @@ TEST(ScopeStatsRetainedRuns, RetentionOffKeepsTheSingleRunOutput) {
 
     collector.begin_run(4601);
     collector.start(retained_thread_factory);
-    set_platform_run_result(0, 4601);
     simpler::dfx::device_execution::current.recording_key = 4601;
     scope_stats_aicpu_begin_run();
     scope_stats_set_pending_site("default.cpp", 300);
@@ -624,7 +617,6 @@ TEST(ScopeStatsRetainedRuns, RetentionOffKeepsTheSingleRunOutput) {
     collector.finalize(nullptr, retained_free);
     set_scope_stats_enabled(false);
     set_platform_scope_stats_base(0);
-    set_platform_run_result(0, 0);
     simpler::dfx::device_execution::current.recording_key = 0;
 }
 
@@ -872,7 +864,6 @@ struct MappedFixture : RetainedFixture {
 
     /** One run's device side, through the producer's own entries. */
     void produce_run(uint64_t epoch, int pairs, bool flush_at_end, const char *site) {
-        set_platform_run_result(/*region_base=*/0, epoch);
         simpler::dfx::device_execution::current.recording_key = epoch;
         scope_stats_aicpu_begin_run();
         produce(epoch, pairs, flush_at_end, site);
@@ -903,7 +894,6 @@ TEST(ScopeStatsRunTerminal, AProducerThatNeverPublishedLeavesTheRunUnknown) {
     // Records are produced and received, but the producer's close never runs —
     // the shape of a run killed before its operator finished. The receipts
     // alone must not be read as a complete run.
-    set_platform_run_result(0, 7201);
     simpler::dfx::device_execution::current.recording_key = 7201;
     fx.produce(7201, /*pairs=*/2, /*flush_at_end=*/true, "mapped.cpp");
     ASSERT_TRUE(fx.wait_for_collected(4));
@@ -946,12 +936,11 @@ TEST(ScopeStatsRunTerminal, TheSuccessorsProducerOwnsTheCarriedBuffer) {
     // The successor's own device init re-stamps and empties it, with no host
     // admission step in between.
     ASSERT_TRUE(fx.begin(7402, fx.root.prefix("run-b")));
-    set_platform_run_result(0, 7402);
     simpler::dfx::device_execution::current.recording_key = 7402;
     scope_stats_aicpu_begin_run();
     const auto *buf = reinterpret_cast<const ScopeStatsBuffer *>(carried);
     EXPECT_EQ(buf->count, 0u) << "run b would append behind run a's records";
-    EXPECT_EQ(buf->run_epoch, 7402u) << "run b's records would carry run a's identity";
+    EXPECT_EQ(buf->recording_key, 7402u) << "run b's records would carry run a's identity";
     scope_stats_aicpu_close_run();
     fx.close(7402);
 
@@ -1018,7 +1007,6 @@ TEST(ScopeStatsRunTerminal, RecordsNamingNoAdmittedRunAreReportedNotAbsorbed) {
     // no artifact, so they are neither added to an open run nor dropped in
     // silence. Produced after the only admitted run has closed, which is the
     // shape a late buffer takes.
-    set_platform_run_result(0, 7799);
     simpler::dfx::device_execution::current.recording_key = 7799;
     scope_stats_aicpu_begin_run();
     fx.produce(7799, /*pairs=*/2, /*flush_at_end=*/true, "stray.cpp");
@@ -1138,7 +1126,6 @@ TEST(ScopeStatsRetainedRuns, RepeatedFixedIdentityExportsDeliveredRecordsWithout
     };
     f.collector.start(retained_thread_factory);
     ASSERT_TRUE(f.collector.begin_recorded_window(epoch, f.root.prefix("model").string(), capacities));
-    set_platform_run_result(0, epoch);
     simpler::dfx::device_execution::current.recording_key = epoch;
     for (int round = 0; round < 3; ++round) {
         set_platform_scope_stats_base(reinterpret_cast<uint64_t>(f.shm));
@@ -1183,7 +1170,6 @@ TEST(ScopeStatsRetainedRuns, ARecordedHandoffFailureSettlesResourcesAndReportsDi
     capacities.required = false;
     f.collector.start(retained_thread_factory);
     ASSERT_TRUE(f.collector.begin_recorded_window(epoch, f.root.prefix("model").string(), capacities));
-    set_platform_run_result(0, epoch);
     simpler::dfx::device_execution::current.recording_key = epoch;
     scope_stats_aicpu_begin_run();
     f.produce(epoch, 1, true, "lost.cpp");
@@ -1214,7 +1200,6 @@ TEST(ScopeStatsRetainedRuns, TwoRecordedWindowsSurviveRepeatedProducerInitAndOrd
         for (int round = 0; round < 3; ++round) {
             for (uint64_t epoch : {7201, 7202}) {
                 set_platform_scope_stats_base(reinterpret_cast<uint64_t>(f.shm));
-                set_platform_run_result(0, epoch);
                 simpler::dfx::device_execution::current.recording_key = epoch;
                 scope_stats_aicpu_begin_run();
                 scope_stats_set_pending_site(epoch == 7201 ? "a.cpp" : "b.cpp", 400 + round);
@@ -1226,7 +1211,6 @@ TEST(ScopeStatsRetainedRuns, TwoRecordedWindowsSurviveRepeatedProducerInitAndOrd
         }
         if (!retain) {
             f.collector.begin_run(7300, &capacities);
-            set_platform_run_result(0, 7300);
             simpler::dfx::device_execution::current.recording_key = 7300;
             scope_stats_aicpu_begin_run();
             f.produce(7300, 1, true, "ordinary.cpp");
@@ -1234,7 +1218,6 @@ TEST(ScopeStatsRetainedRuns, TwoRecordedWindowsSurviveRepeatedProducerInitAndOrd
         }
         EXPECT_EQ(f.collector.close_recorded_window(7201), 0);
         EXPECT_TRUE(f.collector.recorded_window_open(7202));
-        set_platform_run_result(0, 7202);
         simpler::dfx::device_execution::current.recording_key = 7202;
         scope_stats_aicpu_begin_run();
         f.produce(7202, 1, true, "b-more.cpp");
@@ -1261,7 +1244,6 @@ TEST(ScopeStatsRetainedRuns, LateRecordedReceiptsDoNotChangeOrdinaryRunAccountin
         scope_runs::CapacityMetadata capacities;
         capacities.required = false;
         ASSERT_TRUE(f.collector.begin_recorded_window(7401, f.root.prefix("recorded").string(), capacities));
-        set_platform_run_result(0, 7401);
         simpler::dfx::device_execution::current.recording_key = 7401;
         scope_stats_aicpu_begin_run();
         f.produce(7401, 1, true, "recorded-late.cpp");
@@ -1271,7 +1253,6 @@ TEST(ScopeStatsRetainedRuns, LateRecordedReceiptsDoNotChangeOrdinaryRunAccountin
         } else {
             f.collector.begin_run(7402, &capacities);
         }
-        set_platform_run_result(0, 7402);
         simpler::dfx::device_execution::current.recording_key = 7402;
         scope_stats_aicpu_begin_run();
         f.produce(7402, 1, true, "ordinary-only.cpp");
@@ -1306,7 +1287,6 @@ TEST(ScopeStatsRetainedRuns, RecordedWriterFailureReportsLossWithoutReopeningDev
     const scope_runs::CapacityMetadata capacities{false, std::nullopt};
     ASSERT_TRUE(f.collector.begin_recorded_window(7501, f.root.prefix("model").string(), capacities));
     f.collector.start(retained_thread_factory);
-    set_platform_run_result(0, 7501);
     simpler::dfx::device_execution::current.recording_key = 7501;
     scope_stats_aicpu_begin_run();
     f.produce(7501, 1, true, "writer-failure.cpp");
@@ -1330,7 +1310,7 @@ TEST(ScopeStatsRetainedRuns, RecordedHostBudgetLossRemainsVisibleAfterSafeClose)
     const scope_runs::CapacityMetadata capacities{false, std::nullopt};
     ASSERT_TRUE(f.collector.begin_recorded_window(7502, f.root.prefix("model").string(), capacities));
     ScopeStatsBuffer buffer{};
-    buffer.run_epoch = 7502;
+    buffer.recording_key = 7502;
     buffer.count = PLATFORM_SCOPE_STATS_RECORDS_PER_BUFFER;
     for (uint32_t i = 0; i < buffer.count; ++i) {
         std::strcpy(buffer.records[i].site_file_basename, "host-budget.cpp");
@@ -1361,7 +1341,7 @@ TEST(ScopeStatsRetainedRuns, RecordedLossSummaryExcludesAnOpenOrdinaryAccumulato
     ASSERT_TRUE(f.collector.begin_recorded_window(7601, f.root.prefix("model").string(), capacities));
     ASSERT_TRUE(f.collector.run_begin(7602, f.root.prefix("ordinary").string(), nullptr, &capacities));
     ScopeStatsBuffer buffer{};
-    buffer.run_epoch = 7602;
+    buffer.recording_key = 7602;
     buffer.count = PLATFORM_SCOPE_STATS_RECORDS_PER_BUFFER;
     ScopeStatsReadyBufferInfo info{};
     info.host_buffer_ptr = &buffer;
@@ -1369,7 +1349,7 @@ TEST(ScopeStatsRetainedRuns, RecordedLossSummaryExcludesAnOpenOrdinaryAccumulato
         f.collector.on_buffer_collected(info);
     // The shared host budget is exhausted by the still-open ordinary run.
     // Only this two-record refusal belongs to the recorded window being closed.
-    buffer.run_epoch = 7601;
+    buffer.recording_key = 7601;
     buffer.count = 2;
     f.collector.on_buffer_collected(info);
     EXPECT_EQ(f.collector.close_recorded_window(7601), 0);
@@ -1388,7 +1368,6 @@ TEST(ScopeStatsRetainedRuns, RecordedTransportLossSurvivesAnOrdinaryReconcileAnd
     ASSERT_TRUE(f.collector.begin_recorded_window(7701, f.root.prefix("model").string(), capacities));
     // The malformed instance has no readable payload or recoverable record count.
     // The production drain must retire its entry instead of inventing samples.
-    set_platform_run_result(0, 7701);
     simpler::dfx::device_execution::current.recording_key = 7701;
     scope_stats_aicpu_begin_run();
     f.produce(7701, 1, true, "malformed.cpp");
@@ -1400,7 +1379,6 @@ TEST(ScopeStatsRetainedRuns, RecordedTransportLossSurvivesAnOrdinaryReconcileAnd
     f.collector.quiesce();
     EXPECT_EQ(f.collector.drain_dropped_buffers(), 1u);
     f.collector.begin_run(7702, &capacities);
-    set_platform_run_result(0, 7702);
     simpler::dfx::device_execution::current.recording_key = 7702;
     scope_stats_aicpu_begin_run();
     EXPECT_TRUE(f.collector.reconcile_counters());
@@ -1464,7 +1442,6 @@ TEST(ScopeStatsRetainedRuns, PersistentReadersSerializeOrdinaryAdmissionAndKeepB
 #endif
 
         for (const auto epoch : {7801u, 7802u}) {
-            set_platform_run_result(0, epoch);
             simpler::dfx::device_execution::current.recording_key = epoch;
             scope_stats_aicpu_begin_run();
             f.produce(epoch, 1, true, epoch == 7801 ? "persistent-recorded.cpp" : "successful-ordinary.cpp");
@@ -1503,7 +1480,6 @@ TEST(ScopeStatsRetainedRuns, DeviceEndPartitionsReusedScopeSitesAndZeroSampleExe
     const auto baseline = fx.collector.retained_run_stats_for_test().charged_bytes;
     constexpr int rounds = 3 * DFX_EXECUTION_END_CAPACITY;
     for (int execution = 1; execution <= rounds; ++execution) {
-        set_platform_run_result(0, 92300 + execution);
         ASSERT_EQ(
             simpler::dfx::device_execution::begin(
                 reinterpret_cast<uint64_t>(&queue), key, dfx_feature_bit(DfxExecutionFeature::ScopeStats)
@@ -1558,7 +1534,7 @@ TEST(ScopeStatsRetainedRuns, MismatchedLivePayloadIsRetiredAndSuccessorStillPubl
     const auto baseline = fx.collector.retained_run_stats_for_test().charged_bytes;
     ScopeStatsBuffer buffer{};
     buffer.count = 1;
-    buffer.run_epoch = key;
+    buffer.recording_key = key;
     buffer.execution_sequence = 2;
     ScopeStatsReadyBufferInfo info{};
     info.host_buffer_ptr = &buffer;

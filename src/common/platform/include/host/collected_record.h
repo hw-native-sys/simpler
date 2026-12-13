@@ -10,11 +10,7 @@
  */
 /**
  * @file collected_record.h
- * @brief A host-collected diagnostic record together with the run that produced it.
- *
- * Streams belonging to a device execution are kept together under their
- * execution sequence. Other streams carry the buffer's run epoch on each
- * row, since the buffer may already have been reused by the time of export.
+ * @brief A diagnostic record together with the owner and generation of its source buffer.
  */
 
 #pragma once
@@ -24,6 +20,6 @@
 template <typename Record>
 struct CollectedRecord {
     Record record;
-    uint64_t run_epoch;  // Zero for streams owned by an execution.
+    uint64_t recording_key;
     uint32_t local_seq;  // Buffer generation within the producing run.
 };

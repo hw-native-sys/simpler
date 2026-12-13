@@ -101,7 +101,7 @@ Common columns (in order, identical across architectures):
 | `pmu_total_cycles` | 64-bit `PMU_CNT_TOTAL` snapshot |
 | event-specific counters | Counter columns selected by the event type |
 | `event_type` | Numeric event type used for the run |
-| `run_epoch` | Recording key assigned by the DFX service |
+| `recording_key` | Recording ordinal local to the DFX service, shared by all replays of one recording |
 | `execution_sequence` | Device execution sequence assigned when the invocation starts |
 
 The number of counter columns varies by event type — each event group
@@ -361,10 +361,10 @@ Three limits, all load-bearing:
   re-enable inside the run satisfies exactly the same pair, and nothing here
   distinguishes that from an uninterrupted window.
 - **An absent close note does not prove the close never ran.**
-  `note_run_close` writes only into an entry already carrying that run's epoch,
+  `note_run_close` writes only into an entry already carrying the matching recording key,
   so a close whose entry has been re-claimed by a successor writes nothing; a
   note can also be lost in publication. "No close code" therefore covers at
-  least a close that did not execute, a close whose epoch check refused, and a
+  least a close that did not execute, a close whose recording key check failed, and a
   close whose note did not survive — and the field alone cannot separate them.
 - **An `enabled` init read-back does not prove the write reached the intended
   register.** It proves the address the run programmed reads back the value it
@@ -896,7 +896,7 @@ still unpublished".** Two unpublished runs is the capacity. Call
 how fast runs may be submitted.
 
 **A run is refused with "still holds a failed run's temporary files".**
-A previous run's `pmu.csv.e<epoch>.*.tmp` files are its failure
+A previous run's `pmu.csv.e<recording_ordinal>.*.tmp` files are its failure
 evidence and are never deleted for you. Read them, remove them, and the
 destination is usable again.
 
@@ -955,7 +955,7 @@ Before RTS CaptureBegin, call `simpler_prepare_caller_run` with
 environment changes cannot alter the captured descriptor or its CSV columns.
 Capture records work without executing the computation; each replay performs
 the ordinary device PMU init, task collection and buffer flush. Replay requires
-no Host PMU callback, new epoch or diagnostic-success query.
+no Host PMU callback, new recording key or diagnostic-success query.
 
 The original run owns its collection window and PMU driver protection through
 its finalization after the last use. A held driver channel
@@ -992,11 +992,11 @@ and publishes `pmu.collection.json` in the same directory last. It releases
 the per-execution receipt and removes successful shard files while the model
 is still open. Readers can collect the next execution during the merge.
 
-The recording key stays fixed for replays of the same
-node. The Device sequence identifies each actual execution. The CSV keeps the
-`run_epoch` column name and stores the recording key in that column. The
-`execution_sequence` column identifies the particular execution in all CSV modes. Task IDs
-can repeat across executions and are preserved in their respective files.
+The CSV and `pmu.collection.json` use the same `recording_key`, the
+service-local recording ordinal. It stays fixed for replays of the same node.
+The CSV's `execution_sequence` matches `execution_end.sequence` in the
+metadata. Task IDs can repeat across executions and are preserved in their
+respective files.
 
 The collection metadata records the sequence, Device cycle interval, native and
 PMU status, and the number of ready buffers that Device committed. The collector

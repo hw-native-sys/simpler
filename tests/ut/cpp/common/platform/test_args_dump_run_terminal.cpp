@@ -41,7 +41,6 @@
 #include <memory>
 #include <vector>
 
-#include "aicpu/device_run_result_base_aicpu.h"
 #include "aicpu/dfx_execution_aicpu.h"
 #include "common/args_dump.h"
 #include "common/diagnostic_run_terminal.h"
@@ -96,13 +95,11 @@ protected:
         set_dump_args_enabled(true);
         set_platform_dump_base(reinterpret_cast<uint64_t>(shm_.get()));
         set_platform_dump_args_run_terminal(reinterpret_cast<uint64_t>(bank_.data()));
-        set_platform_run_result(/*region_base=*/0, kEpoch);
         simpler::dfx::device_execution::current.recording_key = kEpoch;
         dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
     }
 
     void TearDown() override {
-        set_platform_run_result(0, 0);
         simpler::dfx::device_execution::current.recording_key = 0;
         set_platform_dump_args_run_terminal(0);
         set_platform_dump_base(0);
@@ -159,7 +156,7 @@ TEST_F(ArgsDumpRunTerminalTest, ADeliveredRunConservesAndCarriesItsPayloadBytes)
     dump_args_flush(kLane);
     dump_args_close_run(kLane);
 
-    EXPECT_EQ(terminal().run_epoch, kEpoch);
+    EXPECT_EQ(terminal().recording_key, kEpoch);
     EXPECT_EQ(terminal().total, 2u);
     EXPECT_EQ(terminal().published_records, 2u);
     EXPECT_EQ(terminal().dropped, 0u);
@@ -221,12 +218,11 @@ TEST_F(ArgsDumpRunTerminalTest, TheSuccessorsInitStartsItsOwnAccounting) {
     // it: the entry carries the successor's identity and no usable arithmetic
     // until that run's own close, so the predecessor's snapshot is neither
     // readable nor attributable to anyone.
-    set_platform_run_result(0, kEpoch + 1);
     simpler::dfx::device_execution::current.recording_key = kEpoch + 1;
     state_->free_queue.buffer_ptrs[1] = reinterpret_cast<uint64_t>(meta_.get());
     state_->free_queue.tail = 2;
     dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
-    EXPECT_EQ(terminal().run_epoch, kEpoch + 1) << "the successor's init did not claim the entry it publishes into";
+    EXPECT_EQ(terminal().recording_key, kEpoch + 1) << "the successor's init did not claim the entry it publishes into";
     EXPECT_NE(terminal().counts_unknown, 0u) << "a claimed entry offered arithmetic before its run closed";
     EXPECT_EQ(terminal().total, 0u) << "the successor's init left its predecessor's count in the entry";
     EXPECT_EQ(reconcile(/*received=*/0, kEpoch + 1).verdict, runs::Verdict::CutUnknown)
@@ -236,7 +232,7 @@ TEST_F(ArgsDumpRunTerminalTest, TheSuccessorsInitStartsItsOwnAccounting) {
     dump_args_flush(kLane);
     dump_args_close_run(kLane);
 
-    EXPECT_EQ(terminal().run_epoch, kEpoch + 1);
+    EXPECT_EQ(terminal().recording_key, kEpoch + 1);
     EXPECT_EQ(terminal().total, 1u) << "the successor inherited its predecessor's count";
     EXPECT_EQ(reconcile(/*received=*/1, kEpoch + 1).verdict, runs::Verdict::Published);
 }
@@ -248,19 +244,17 @@ TEST_F(ArgsDumpRunTerminalTest, ARunWithoutAnIdentityWritesNoEntryAtEitherEnd) {
     // claimed this lane for `kEpoch`, so what this watches is that an
     // identity-less run leaves that claim exactly as it found it — neither
     // overwritten with its own records nor retired.
-    ASSERT_EQ(terminal().run_epoch, kEpoch) << "the fixture's init claimed no entry to leave alone";
+    ASSERT_EQ(terminal().recording_key, kEpoch) << "the fixture's init claimed no entry to leave alone";
     const uint32_t claimed_unknown = terminal().counts_unknown;
-
-    set_platform_run_result(0, 0);
     simpler::dfx::device_execution::current.recording_key = 0;
     dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
-    EXPECT_EQ(terminal().run_epoch, kEpoch) << "an init with no identity claimed a bank";
+    EXPECT_EQ(terminal().recording_key, kEpoch) << "an init with no identity claimed a bank";
 
     ASSERT_EQ(record_tensor(0x909, 0), 0);
     dump_args_flush(kLane);
     dump_args_close_run(kLane);
 
-    EXPECT_EQ(terminal().run_epoch, kEpoch) << "a close with no identity published into a bank";
+    EXPECT_EQ(terminal().recording_key, kEpoch) << "a close with no identity published into a bank";
     EXPECT_EQ(terminal().counts_unknown, claimed_unknown) << "a close with no identity settled someone else's entry";
     EXPECT_EQ(terminal().total, 0u) << "a run with no identity wrote its counters into another run's entry";
 }
@@ -316,13 +310,11 @@ protected:
         set_dump_args_enabled(true);
         set_platform_dump_base(reinterpret_cast<uint64_t>(shm_.get()));
         set_platform_dump_args_run_terminal(reinterpret_cast<uint64_t>(bank_.data()));
-        set_platform_run_result(/*region_base=*/0, kEpoch);
         simpler::dfx::device_execution::current.recording_key = kEpoch;
         dump_args_init(kLanes, DumpArgsLevel::FULL);
     }
 
     void TearDown() override {
-        set_platform_run_result(0, 0);
         simpler::dfx::device_execution::current.recording_key = 0;
         set_platform_dump_args_run_terminal(0);
         set_platform_dump_base(0);
@@ -384,10 +376,11 @@ TEST_F(ArgsDumpFewerLanesTest, OnlyTheLanesThisRunStartedAreItsParticipants) {
     // platform whose maximum exceeds its scheduler's lane count, which is all
     // of them.
     for (int lane = kLanes; lane < PLATFORM_MAX_AICPU_THREADS; lane++) {
-        EXPECT_EQ(terminal(lane).run_epoch, 0u) << "lane " << lane << " was claimed for a run that never brought it up";
+        EXPECT_EQ(terminal(lane).recording_key, 0u)
+            << "lane " << lane << " was claimed for a run that never brought it up";
     }
     for (int lane = 0; lane < kLanes; lane++) {
-        EXPECT_EQ(terminal(lane).run_epoch, kEpoch) << "lane " << lane << " was started and never claimed";
+        EXPECT_EQ(terminal(lane).recording_key, kEpoch) << "lane " << lane << " was started and never claimed";
     }
 
     for (int lane = 0; lane < kLanes; lane++) {
@@ -414,7 +407,7 @@ TEST_F(ArgsDumpFewerLanesTest, AStartedLaneThatNeverClosedStillRejectsTheRun) {
     }
     dump_args_close_run(0);
 
-    EXPECT_EQ(terminal(1).run_epoch, kEpoch) << "a started lane did not claim this run";
+    EXPECT_EQ(terminal(1).recording_key, kEpoch) << "a started lane did not claim this run";
     EXPECT_NE(terminal(1).counts_unknown, 0u) << "a lane that never closed offered usable arithmetic";
 
     const credit::RunReconciliation out = reconcile(/*received=*/kLanes);

@@ -58,7 +58,7 @@ def _check_pmu(folder, level):
         expected = int(os.environ.get("SIMPLER_PMU_EVENT_TYPE", str(level)))
         assert {int(row["event_type"]) for row in rows} == {expected}
         assert all(int(row["pmu_total_cycles"]) > 0 for row in rows), (level, rows)
-        [recording_key] = {int(row["run_epoch"]) for row in rows}
+        [recording_key] = {int(row["recording_key"]) for row in rows}
         assert recording_key > 0
         [sequence] = {int(row["execution_sequence"]) for row in rows}
         return sequence
@@ -76,7 +76,7 @@ def _check_args_dump(folder, level):
     assert data["dropped_records"] == 0
     assert data["total_args"] == len(data["args"])
     assert data["execution_status"] == 0
-    assert {record["run_epoch"] for record in data["args"]} == {0}
+    assert all("run_epoch" not in record for record in data["args"])
     if level == 2:
         assert data["bin_file"] is None
     else:
@@ -96,7 +96,7 @@ def _check_scope_stats(folder, enabled, *, producer_expected=True):
     assert metadata["execution_status"] == metadata["execution_dropped_records"] == 0, metadata
     if producer_expected:
         assert len(records) >= 4, records
-        assert {record["run_epoch"] for record in records} == {0}, records
+        assert all("run_epoch" not in record for record in records), records
     else:
         assert not records, records
     return metadata["execution_sequence"]

@@ -274,7 +274,7 @@ struct RetainedPmuFixture {
     }
 
     /**
-     * The fixture half. `run_epoch` is deliberately untouched — the stamp is
+     * The fixture half. `recording_key` is deliberately untouched — the stamp is
      * production, written by `pmu_aicpu_init`.
      */
     void fill_records(uint64_t buf_ptr, int n, int core) {
@@ -345,9 +345,9 @@ TEST(PmuRetainedRuns, ThreeRunsPublishTheirOwnRowsAndColumns) {
     EXPECT_TRUE(fx.flush(&error)) << error;
 
     // Each destination holds exactly its own run's rows, under its own header.
-    const std::vector<std::string> ea = csv_column(read_file(a), "run_epoch");
-    const std::vector<std::string> eb = csv_column(read_file(b), "run_epoch");
-    const std::vector<std::string> ec = csv_column(read_file(c), "run_epoch");
+    const std::vector<std::string> ea = csv_column(read_file(a), "recording_key");
+    const std::vector<std::string> eb = csv_column(read_file(b), "recording_key");
+    const std::vector<std::string> ec = csv_column(read_file(c), "recording_key");
     ASSERT_EQ(ea.size(), 2u) << read_file(a);
     ASSERT_EQ(eb.size(), 3u) << read_file(b);
     ASSERT_EQ(ec.size(), 1u) << read_file(c);
@@ -464,7 +464,7 @@ TEST(PmuRetainedRuns, AnUnlaunchedRunIsWithdrawnWithoutAVerdict) {
     fx.close(602);
     std::string error;
     EXPECT_TRUE(fx.flush(&error)) << error;
-    EXPECT_EQ(csv_column(read_file(a), "run_epoch").size(), 1u);
+    EXPECT_EQ(csv_column(read_file(a), "recording_key").size(), 1u);
 }
 
 /**
@@ -508,7 +508,7 @@ TEST(PmuRetainedRuns, ADroppedRecordPublishesAndStillFailsTheFlush) {
     EXPECT_FALSE(fx.flush(&error)) << "a short CSV must not report success";
     EXPECT_NE(error.find("published_short"), std::string::npos) << error;
     // The rows that did arrive are published all the same.
-    EXPECT_EQ(csv_column(read_file(a), "run_epoch").size(), 2u) << read_file(a);
+    EXPECT_EQ(csv_column(read_file(a), "recording_key").size(), 2u) << read_file(a);
     EXPECT_EQ(fx.stats().errors.published_short, 1u);
 }
 
@@ -528,7 +528,7 @@ TEST(PmuRetainedRuns, ALateBufferForASealedRunIsABoundedCollectorError) {
     std::string error;
     ASSERT_TRUE(fx.flush(&error)) << error;
     const std::string published = read_file(a);
-    ASSERT_EQ(csv_column(published, "run_epoch").size(), 1u);
+    ASSERT_EQ(csv_column(published, "recording_key").size(), 1u);
 
     // A second run, and a buffer still carrying the sealed run's identity.
     ASSERT_TRUE(fx.begin(902, b));
@@ -539,7 +539,7 @@ TEST(PmuRetainedRuns, ALateBufferForASealedRunIsABoundedCollectorError) {
     ASSERT_NE(buf, nullptr);
     buf->records[0].task_id = simpler::ut::test_task_id(0x1);
     buf->count = 1;
-    ASSERT_EQ(buf->run_epoch, 901u);  // the sealed run's identity, on a live buffer
+    ASSERT_EQ(buf->recording_key, 901u);  // the sealed run's identity, on a live buffer
     wmb();
     const int cores[] = {0};
     pmu_aicpu_flush_buffers(/*thread_idx=*/0, cores, /*core_num=*/1);
@@ -547,8 +547,8 @@ TEST(PmuRetainedRuns, ALateBufferForASealedRunIsABoundedCollectorError) {
 
     error.clear();
     EXPECT_FALSE(fx.flush(&error)) << "an unplaceable record must reach the caller";
-    EXPECT_NE(error.find("unknown_epoch_records"), std::string::npos) << error;
-    EXPECT_GE(fx.stats().errors.unknown_epoch_buffers, 1u);
+    EXPECT_NE(error.find("unknown_recording_records"), std::string::npos) << error;
+    EXPECT_GE(fx.stats().errors.unknown_recording_buffers, 1u);
     // The already-published conclusion is not rewritten, and its file stands.
     EXPECT_EQ(read_file(a), published);
     // And it is not a fatal: admission continues.
@@ -715,7 +715,7 @@ TEST(PmuRetainedRuns, RetentionOffKeepsTheSingleRunPath) {
     collector.reconcile_counters();
 
     // Merged in place under the final name, with no epoch in any temp name.
-    EXPECT_EQ(csv_column(read_file(a), "run_epoch").size(), 1u) << read_file(a);
+    EXPECT_EQ(csv_column(read_file(a), "recording_key").size(), 1u) << read_file(a);
     EXPECT_TRUE(evidence_files(a.parent_path()).empty());
     // And a flush has nothing to report, because nothing was retained.
     std::string error;
@@ -946,7 +946,7 @@ TEST(PmuRecordedWindow, EndBeforeDataWaitsForTheBufferAndRejectsLateTraffic) {
     EXPECT_FALSE(fs::exists(output.parent_path()));
 
     auto buffer = std::make_unique<PmuBuffer>();
-    buffer->run_epoch = 1803;
+    buffer->recording_key = 1803;
     buffer->execution_sequence = end.execution_sequence;
     buffer->count = 1;
     fx.collector.deliver_buffer_for_test(buffer.get(), 0, 0, 0);
@@ -996,7 +996,7 @@ TEST(PmuRecordedWindow, ExistingExecutionDirectoryIsNeverReusedEvenForAnEmptyRep
         if (records != 0) {
             simpler::dfx::device_execution::count_ready(DfxExecutionFeature::Pmu);
             auto buffer = std::make_unique<PmuBuffer>();
-            buffer->run_epoch = 1805;
+            buffer->recording_key = 1805;
             buffer->execution_sequence = sequence;
             buffer->count = records;
             fx.collector.deliver_buffer_for_test(buffer.get(), 0, 0, 0);
@@ -1030,7 +1030,7 @@ TEST(PmuRecordedWindow, ConcurrentCollectorsCannotAppendToEachOthersShards) {
     first.remember_execution();
     const auto &end = first.execution_ends.back();
     auto buffer = std::make_unique<PmuBuffer>();
-    buffer->run_epoch = 1806;
+    buffer->recording_key = 1806;
     buffer->execution_sequence = end.execution_sequence;
     buffer->count = 1;
     buffer->records[0].pmu_total_cycles = 101;
@@ -1057,11 +1057,12 @@ TEST(PmuRecordedWindow, ConcurrentCollectorsCannotAppendToEachOthersShards) {
 TEST(PmuRecordedWindow, ReplaysKeepEachExecutionAndItsFrozenColumns) {
     RetainedPmuFixture fx("recorded-replays", 1, 1, false);
     const auto csv = fx.root.csv("capture");
-    ASSERT_TRUE(fx.collector.begin_recorded_window(1801, csv.string(), PmuEventType::MEMORY, "held"));
+    constexpr uint64_t key = DFX_RECORDING_KEY_TAG | 1801;
+    ASSERT_TRUE(fx.collector.begin_recorded_window(key, csv.string(), PmuEventType::MEMORY, "held"));
     EXPECT_FALSE(fx.collector.retains_runs());
     EXPECT_FALSE(fx.collector.retained_runs_idle());
     for (int replay = 0; replay < 2; ++replay) {
-        fx.produce(1801, 2);
+        fx.produce(key, 2);
         fx.collector.quiesce();
         EXPECT_EQ(fx.device_total(), 2u) << "device accounting resets at each replay entry";
     }
@@ -1072,15 +1073,15 @@ TEST(PmuRecordedWindow, ReplaysKeepEachExecutionAndItsFrozenColumns) {
     fx.produce(1802, 1);
     fx.collector.quiesce();
     fx.collector.reconcile_counters();
-    fx.produce(1801, 2);
+    fx.produce(key, 2);
     fx.collector.quiesce();
-    ASSERT_EQ(fx.close_recording(1801), 0);
+    ASSERT_EQ(fx.close_recording(key), 0);
     std::string error;
     ASSERT_TRUE(fx.flush(&error)) << error;
     EXPECT_FALSE(fs::exists(csv));
     std::string first_task;
     for (size_t replay = 0; replay < 3; ++replay) {
-        const auto output = fx.execution_csv(csv, 1801, replay);
+        const auto output = fx.execution_csv(csv, key, replay);
         const auto tasks = csv_column(read_file(output), "task_id");
         ASSERT_EQ(tasks.size(), 2u);
         if (replay == 0) first_task = tasks[0];
@@ -1088,13 +1089,14 @@ TEST(PmuRecordedWindow, ReplaysKeepEachExecutionAndItsFrozenColumns) {
         EXPECT_EQ(csv_column(read_file(output), "event_type"), std::vector<std::string>(2, "4"));
         const auto sequence = output.parent_path().filename().string().substr(std::strlen("execution_"));
         EXPECT_EQ(csv_column(read_file(output), "execution_sequence"), std::vector<std::string>(2, sequence));
+        EXPECT_EQ(csv_column(read_file(output), "recording_key"), std::vector<std::string>(2, "1801"));
         const auto metadata = read_file(output.parent_path() / "pmu.collection.json");
         EXPECT_NE(metadata.find("\"written_records\": 2"), std::string::npos);
         EXPECT_NE(metadata.find("\"device_total_records\": 2"), std::string::npos);
         EXPECT_NE(metadata.find("\"recording_key\": 1801"), std::string::npos);
         EXPECT_NE(metadata.find("\"published_buffers\": 1},\n  \"pmu_protection\""), std::string::npos);
     }
-    EXPECT_EQ(csv_column(read_file(eager), "run_epoch"), std::vector<std::string>({"1802"}));
+    EXPECT_EQ(csv_column(read_file(eager), "recording_key"), std::vector<std::string>({"1802"}));
     const auto eager_end = std::find_if(fx.execution_ends.begin(), fx.execution_ends.end(), [](const auto &end) {
         return end.recording_key == 1802;
     });
@@ -1250,7 +1252,7 @@ TEST(PmuRecordedWindow, UnattributedLateTrafficCannotBecomeHealthyEmptyExecution
     std::string error;
     EXPECT_FALSE(fx.flush(&error));
     EXPECT_FALSE(fs::exists(csv));
-    EXPECT_EQ(fx.stats().errors.unknown_epoch_buffers, 1u);
+    EXPECT_EQ(fx.stats().errors.unknown_recording_buffers, 1u);
 }
 
 TEST(PmuRecordedWindow, IdentifiedTransportRetirementFailsThisExecution) {
@@ -1360,7 +1362,7 @@ TEST(PmuRecordedWindow, DirectoryAliasesCannotTakeAnOpenWindowsDestination) {
         ASSERT_TRUE(fx.flush(&error)) << error;
         const auto output = fx.execution_csv(csv, 1920);
         EXPECT_EQ(csv_column(read_file(output), "event_type"), std::vector<std::string>({"4"}));
-        EXPECT_EQ(csv_column(read_file(output), "run_epoch"), std::vector<std::string>({"1920"}));
+        EXPECT_EQ(csv_column(read_file(output), "recording_key"), std::vector<std::string>({"1920"}));
         EXPECT_EQ(csv_column(read_file(output), "pmu_total_cycles"), std::vector<std::string>({"4000"}));
     }
 }
@@ -1434,7 +1436,7 @@ TEST(PmuRecordedWindow, AdmittedRelativeDestinationsSurviveWorkingDirectoryChang
         }
         const auto output = recorded ? fx.execution_csv(csv, 1950) : csv;
         EXPECT_EQ(csv_column(read_file(output), "event_type"), std::vector<std::string>({"4"}));
-        EXPECT_EQ(csv_column(read_file(output), "run_epoch"), std::vector<std::string>({"1950"}));
+        EXPECT_EQ(csv_column(read_file(output), "recording_key"), std::vector<std::string>({"1950"}));
         EXPECT_EQ(csv_column(read_file(output), "pmu_total_cycles"), std::vector<std::string>({"4000"}));
         EXPECT_FALSE(fs::exists(other / "published" / "pmu.csv"));
     }

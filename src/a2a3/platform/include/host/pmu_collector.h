@@ -243,7 +243,7 @@ public:
     //
     // The collector initializes once and serves every run, so this is the only
     // point at which a run's shard files and CSV columns are established.
-    bool begin_run(const std::string &csv_path, PmuEventType event_type, uint64_t run_epoch = 0);
+    bool begin_run(const std::string &csv_path, PmuEventType event_type, uint64_t recording_key = 0);
 
     void start(const profiling_common::ThreadFactory &thread_factory);
 
@@ -333,8 +333,8 @@ public:
      * it is a recorded aggregate — which is
      * what the device reads as "publish no accounting".
      */
-    uint64_t run_terminal_bank_address(uint64_t run_epoch) const {
-        const int bank = retained_runs_.run_terminal_bank_index(run_epoch);
+    uint64_t run_terminal_bank_address(uint64_t recording_key) const {
+        const int bank = retained_runs_.run_terminal_bank_index(recording_key);
         if (bank < 0) return 0;
         return terminal_banks_.bank_address(static_cast<size_t>(bank));
     }
@@ -348,21 +348,21 @@ public:
      * accounting its diagnostic exists to produce; the banks come back as the
      * runs ahead of it report.
      */
-    bool can_take_run_terminal_bank(uint64_t run_epoch) const {
-        if (run_epoch == 0) return false;
-        if (run_terminal_bank_address(run_epoch) != 0) return true;
+    bool can_take_run_terminal_bank(uint64_t recording_key) const {
+        if (recording_key == 0) return false;
+        if (run_terminal_bank_address(recording_key) != 0) return true;
         return terminal_banks_.can_reserve();
     }
 
     /**
-     * Give back the bank `run_epoch` holds without reading it, on proof that
+     * Give back the bank `recording_key` holds without reading it, on proof that
      * every producer that could write into it has terminated.
      *
      * Forwarded to the retained bookkeeping, which holds the reservation; see
      * `simpler::dfx::runs::settle_failed_run_terminal_bank` for when a caller
      * may state the proof.
      */
-    void discard_run_terminal_bank(uint64_t run_epoch) { retained_runs_.discard_run_terminal_bank(run_epoch); }
+    void discard_run_terminal_bank(uint64_t recording_key) { retained_runs_.discard_run_terminal_bank(recording_key); }
 
     /** Whether this collector's producers publish a per-run terminal at all. */
     bool device_publishes_run_terminal() const { return terminal_banks_.opened(); }
@@ -402,18 +402,21 @@ public:
      * publishing into.
      */
     bool run_begin(
-        uint64_t run_epoch, const std::string &csv_path, PmuEventType event_type,
+        uint64_t recording_key, const std::string &csv_path, PmuEventType event_type,
         simpler::dfx::runs::AdmissionRefusal *why = nullptr
     ) {
-        return retained_runs_.run_begin(run_epoch, csv_path, event_type, why);
+        return retained_runs_.run_begin(recording_key, csv_path, event_type, why);
     }
 
-    bool begin_recorded_window(uint64_t epoch, const std::string &path, PmuEventType event, const char *protection) {
-        if (!retained_runs_.begin_recorded_window(epoch, path, event)) return false;
-        retained_runs_.note_recorded_protection(epoch, protection);
+    bool
+    begin_recorded_window(uint64_t recording_key, const std::string &path, PmuEventType event, const char *protection) {
+        if (!retained_runs_.begin_recorded_window(recording_key, path, event)) return false;
+        retained_runs_.note_recorded_protection(recording_key, protection);
         return true;
     }
-    bool recorded_window_open(uint64_t epoch) const { return retained_runs_.recorded_window_open(epoch); }
+    bool recorded_window_open(uint64_t recording_key) const {
+        return retained_runs_.recorded_window_open(recording_key);
+    }
     bool recorded_windows_open() const { return retained_runs_.recorded_windows_open(); }
     bool settle_execution_end(uint64_t key, const DfxExecutionEndRecord &end);
     simpler::dfx::PublishResult publish_execution(const DfxExecutionEndRecord &end) {
@@ -427,8 +430,8 @@ public:
      * device entry will zero, then arm the transport cut and hand the epoch to the
      * writer. Does not drain and does not merge.
      */
-    void run_close(uint64_t run_epoch, bool device_execution_complete) {
-        retained_runs_.run_close(run_epoch, device_execution_complete);
+    void run_close(uint64_t recording_key, bool device_execution_complete) {
+        retained_runs_.run_close(recording_key, device_execution_complete);
     }
 
     /**
@@ -437,7 +440,7 @@ public:
      * Returns false when the reference release could not be proved; the epoch
      * is then quarantined rather than released, exactly as a failed close is.
      */
-    bool abandon_run(uint64_t run_epoch) { return retained_runs_.abandon_run(run_epoch); }
+    bool abandon_run(uint64_t recording_key) { return retained_runs_.abandon_run(recording_key); }
 
     /**
      * Wait for every run closed up to now to be published, then report.
@@ -470,7 +473,7 @@ public:
      * caller's thread.
      *
      * The same call `on_buffer_collected` makes, so what it exercises is
-     * production: the epoch is resolved from the buffer's own `run_epoch` and
+     * production: the epoch is resolved from the buffer's own `recording_key` and
      * the rows are written with that epoch's frozen columns. It exists so a
      * case can choose the *instant* of that write, which the drain and
      * collector threads otherwise choose for it.
@@ -537,8 +540,8 @@ private:
     /** True while this run's own cores report their accounting. */
 
     /** Reserve the bank this run's cores publish into. */
-    simpler::dfx::credit::Reservation reserve_run_terminal_bank(uint64_t run_epoch) {
-        return terminal_banks_.reserve(run_epoch);
+    simpler::dfx::credit::Reservation reserve_run_terminal_bank(uint64_t recording_key) {
+        return terminal_banks_.reserve(recording_key);
     }
 
     /**
@@ -550,8 +553,8 @@ private:
         terminal_banks_.quarantine(std::move(bank));
     }
 
-    /** Return a bank this collector parked for `run_epoch`, if it has one. */
-    bool reclaim_run_terminal_bank(uint64_t run_epoch) { return terminal_banks_.reclaim(run_epoch); }
+    /** Return a bank this collector parked for `recording_key`, if it has one. */
+    bool reclaim_run_terminal_bank(uint64_t recording_key) { return terminal_banks_.reclaim(recording_key); }
 
     /**
      * This run's figures, out of the bank its cores published into.
@@ -566,16 +569,16 @@ private:
      * them against the device total.
      */
     simpler::dfx::pmu::RecordProofs snapshot_run_records_from_terminal(
-        bool device_execution_complete, simpler::dfx::credit::Reservation &bank, uint64_t run_epoch
+        bool device_execution_complete, simpler::dfx::credit::Reservation &bank, uint64_t recording_key
     );
-    uint64_t buffer_run_epoch(const void *buf_host_ptr) const;
+    uint64_t buffer_recording_key(const void *buf_host_ptr) const;
     uint64_t buffer_record_count(const void *buf_host_ptr) const;
     static uint64_t buffer_execution_sequence(const void *buffer) {
         return static_cast<const PmuBuffer *>(buffer)->execution_sequence;
     }
     uint64_t write_buffer_rows(
         std::ofstream &out, const FrozenRunConfig &frozen, int core_id, int thread_idx, const void *buf_host_ptr,
-        uint64_t buffer_epoch, bool *clamped
+        uint64_t buffer_key, bool *clamped
     );
     void install_paired_caps();
     void release_paired_caps();
@@ -648,7 +651,7 @@ private:
 
     // Constructed with a reference to this collector, so it stays a member and
     // is never copied.
-    std::atomic<uint64_t> ordinary_run_epoch_{0};
+    std::atomic<uint64_t> ordinary_recording_key_{0};
     std::atomic<uint64_t> ordinary_execution_sequence_{0};
     std::atomic<uint64_t> ordinary_received_buffers_{0};
     std::atomic<bool> ordinary_execution_mismatch_{false};

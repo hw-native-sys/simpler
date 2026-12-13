@@ -232,9 +232,8 @@ plus the segment's own attributes — the six kernel counters on all of them, th
 `tasks=`, `heap_raw=`, `heap_planned=` and `heap_plan_us=` on A5/A2A3 `host_orch`,
 `graphs=`, `bytes=`, `submissions=` and
 `spilled=` on `graph_pack`, and `image_stage`'s itemized image snapshot. **A bind is one
-`(pid, inv)`**, so grouping needs no inference from order: `inv` is the run epoch
-the enclosing `chip.run.bind` allocated, and two ranks writing one stream cannot
-be confused for each other. Sum the control-plane segments **within each bind**
+`(pid, inv)`**. The Host logger assigns `inv` to the enclosing `chip.run`
+invocation. The process ID keeps ranks that write to one stream distinct. Sum the control-plane segments **within each bind**
 and take the minimum of those sums. Never sum minima taken across binds; that
 total belongs to no bind and can point the wrong way (see below).
 

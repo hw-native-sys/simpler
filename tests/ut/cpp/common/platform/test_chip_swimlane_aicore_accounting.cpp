@@ -143,9 +143,9 @@ TEST(ChipSwimlaneAicoreAccountingTest, ReplaysPublishDistinctEndsWithTheirReadyB
         const auto &ready = header->queues[0][offset];
         const auto *buffer = reinterpret_cast<const ChipSwimlaneAicoreTaskBuffer *>(ready.buffer_ptr);
         ASSERT_NE(buffer, nullptr);
-        EXPECT_EQ(ready.run_epoch, recording_key);
+        EXPECT_EQ(ready.recording_key, recording_key);
         EXPECT_EQ(ready.execution_sequence, sequence);
-        EXPECT_EQ(buffer->run_epoch, recording_key);
+        EXPECT_EQ(buffer->recording_key, recording_key);
         EXPECT_EQ(buffer->execution_sequence, sequence);
 
         const int32_t status = offset == 0 ? 0 : -1;
@@ -339,7 +339,7 @@ TEST(ChipSwimlaneAicoreAccountingTest, EqualCountForeignReplacementCannotReportA
     void *shm = collector.get_chip_swimlane_setup_device_ptr();
     auto *ac_state = get_aicore_buffer_state(shm, 0);
     auto *buf = reinterpret_cast<ChipSwimlaneAicoreTaskBuffer *>(ac_state->head.current_buf_ptr);
-    buf->run_epoch = kEpoch + 1;
+    buf->recording_key = kEpoch + 1;
 
     const int cores[] = {0};
     chip_swimlane_aicpu_flush(/*thread_idx=*/0, cores, /*core_num=*/1);
@@ -363,13 +363,10 @@ TEST(ChipSwimlaneAicoreAccountingTest, EqualCountForeignReplacementCannotReportA
     auto c = collector.run_terminal_consistency(collector.read_run_terminal_snapshot(/*slot=*/0, kEpoch));
     EXPECT_EQ(c.aicore_task.verdict, Verdict::Unknown);
 
-    // The artifact still holds every record, with its own identity intact.
+    // A task file covers one execution. Foreign rows cannot be attributed to it.
     const auto &collected = collector.collected_aicore_records_for_test();
     ASSERT_FALSE(collected.empty());
-    ASSERT_EQ(collected[0].size(), 2u) << "records were dropped from the artifact";
-    for (const auto &rec : collected[0]) {
-        EXPECT_EQ(rec.run_epoch, kEpoch + 1) << "a record was restamped";
-    }
+    EXPECT_TRUE(collected[0].empty());
 
     collector.finalize(nullptr, aicore_test_free);
 }
@@ -463,7 +460,7 @@ TEST(ChipSwimlaneAicoreAccountingTest, SubstitutedAicoreIndexStaysUnexpected) {
     ChipSwimlaneRunTerminal *stray = get_run_terminal(bank, PLATFORM_RUN_TERMINAL_AICORE_TASK_BASE + 4);
     stray->total = 0;
     stray->dropped = 0;
-    stray->run_epoch = kEpoch;
+    stray->recording_key = kEpoch;
 
     collector.reconcile_counters();
     auto c = collector.run_terminal_consistency(collector.read_run_terminal_snapshot(/*slot=*/0, kEpoch));
@@ -494,7 +491,8 @@ TEST(ChipSwimlaneAicoreAccountingTest, UnarmedCollectorWithNoRecordsIsUnknownNot
 
     // Even a snapshot that looks valid cannot produce a verdict without an
     // expected identity behind the live side.
-    auto c = collector.run_terminal_consistency(collector.read_run_terminal_snapshot(/*slot=*/0, /*run_epoch=*/9001));
+    auto c =
+        collector.run_terminal_consistency(collector.read_run_terminal_snapshot(/*slot=*/0, /*recording_key=*/9001));
     EXPECT_EQ(c.aicore_task.verdict, Verdict::Unknown);
 
     collector.finalize(nullptr, aicore_test_free);

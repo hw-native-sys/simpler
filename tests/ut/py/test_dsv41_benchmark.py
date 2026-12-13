@@ -28,6 +28,17 @@ SPEC.loader.exec_module(bench)
 
 
 class DSparkBenchmarkTests(unittest.TestCase):
+    def test_calendar_coverage_uses_block_index(self):
+        deps = {"tasks": [{"task_id": 7, "kernel_ids": [1], "block_num": 2}]}
+        records = {
+            "metadata": {"clock_freq_hz": 1_000_000},
+            "aicore_tasks": [[0, 7, 1, 10, 20, 0, 0, 2], [1, 7, 1, 12, 24, 0, 1, 2]],
+        }
+        self.assertEqual(bench.worker_span_us(records, deps), 14)
+        records["aicore_tasks"][1][6] = 0
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            bench.worker_span_us(records, deps)
+
     def test_eight_card_reproduction_arguments(self):
         case = bench.make_case(8)
         flags = case["arguments"]

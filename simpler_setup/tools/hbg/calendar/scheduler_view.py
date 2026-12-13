@@ -121,7 +121,7 @@ def parse_capture(section):
     for row in boundaries:
         if not isinstance(row, dict) or row.get("kind") not in _BOUNDARY_LABELS:
             raise ValueError("invalid calendar boundary event kind")
-        for field in ("cycles", "run_epoch", "worker_id", "cluster_index", "cluster_lane"):
+        for field in ("cycles", "worker_id", "cluster_index", "cluster_lane"):
             if type(row.get(field)) is not int or row[field] < 0:
                 raise ValueError(f"invalid calendar boundary event {field}")
         if row["cluster_lane"] >= len(_ROLES) or row["cycles"] == 0:
@@ -154,17 +154,17 @@ def parse_capture(section):
 
 
 def parse_calendar_task_ranges(section):
-    """Index physical task intervals by epoch and their first runtime-minted ID."""
+    """Index physical task intervals by their first runtime-minted ID."""
     if not isinstance(section, list):
         raise ValueError("calendar_task_id_ranges must be an array")
-    ranges = defaultdict(list)
+    ranges = []
     for row in section:
-        if not isinstance(row, list) or len(row) != 4 or any(type(value) is not int or value < 0 for value in row):
+        if not isinstance(row, list) or len(row) != 3 or any(type(value) is not int or value < 0 for value in row):
             raise ValueError("invalid calendar task ID range")
-        epoch, first, end, token = row
-        if not first < end or (ranges[epoch] and first < ranges[epoch][-1][1]):
+        first, end, token = row
+        if not first < end or (ranges and first < ranges[-1][1]):
             raise ValueError("invalid calendar task ID interval")
-        ranges[epoch].append((first, end, token))
+        ranges.append((first, end, token))
     return ranges
 
 
@@ -249,7 +249,6 @@ def _validate_task_event(row):
         raise ValueError("invalid calendar task event kind")
     for field in (
         "cycles",
-        "run_epoch",
         "task_id",
         "worker_id",
         "cluster_index",
@@ -278,12 +277,13 @@ def _validate_task_event(row):
             raise ValueError("invalid calendar completion contribution")
 
 
-def decode_capture(section, to_us):
+def decode_capture(section, to_us, *, sequence):
     return {
         **section,
         "boundary_records": [
             {
                 **row,
+                "execution_sequence": sequence,
                 "time_us": to_us(row["cycles"]),
                 **({"end_us": to_us(row["end_cycles"])} if "end_cycles" in row else {}),
             }
@@ -292,6 +292,7 @@ def decode_capture(section, to_us):
         "records": [
             {
                 **row,
+                "execution_sequence": sequence,
                 "time_us": to_us(row["cycles"]),
                 **(
                     {"dispatch_us": to_us(row["dispatch_cycles"]), "finish_us": to_us(row["finish_cycles"])}
@@ -369,9 +370,9 @@ def _task_completion_issues(capture, blocks, producers, deps_kernel_map, deps_bl
         return {}
 
     by_task = defaultdict(dict)
-    for (epoch, task_id, block), rows in blocks.items():
+    for (sequence, task_id, block), rows in blocks.items():
         if task_id in producers:
-            by_task[epoch, task_id][block] = rows
+            by_task[sequence, task_id][block] = rows
 
     issues = {}
     for key, task_blocks in by_task.items():
@@ -400,16 +401,16 @@ def control_completions(capture, kernel_ids, block_counts):
     blocks = defaultdict(list)
     for row in capture["records"]:
         if row["task_id"] in controls:
-            blocks[row["run_epoch"], row["task_id"], row["block_index"]].append(row)
+            blocks[row["execution_sequence"], row["task_id"], row["block_index"]].append(row)
     issues = _task_completion_issues(capture, blocks, controls, kernel_ids, block_counts)
-    for (epoch, task, _), rows in blocks.items():
+    for (sequence, task, _), rows in blocks.items():
         for row in rows:
             if (
                 row["kind"] in ("completion_issue", "deferred_completion_issue")
                 and row["contribution"] > 0
-                and issues.get((epoch, task)) == row["time_us"]
+                and issues.get((sequence, task)) == row["time_us"]
             ):
-                del issues[epoch, task]
+                del issues[sequence, task]
                 yield row
 
 
@@ -470,7 +471,10 @@ _L2_WAIT_LABELS = {
 
 def _observed_wait_events(row, lane, task, *, l2, barrier=None):
     start, ready = row["wait_start_us"], row["inputs_ready_us"]
-    args = {key: row[key] for key in ("run_epoch", "task_id", "block_index", "block_count", "worker_id", "wait_source")}
+    args = {
+        key: row[key]
+        for key in ("execution_sequence", "task_id", "block_index", "block_count", "worker_id", "wait_source")
+    }
     args.update({key: row[key] for key in ("wait_check_rounds", "wait_function") if key in row})
     args["role"] = _ROLES[row["cluster_lane"]]
     group = {"gm_watermark": "GM polling", "deferred_completion": "Deferred completion wait"}.get(
@@ -560,7 +564,7 @@ def _function_events(row, lane, task, kernel, *, first_binding, l2):
                     else f"{task} · GM access · Read row flags and set up binding · percounter_calendar_execute_lane"
                 ),
                 "args": {
-                    "run_epoch": row["run_epoch"],
+                    "execution_sequence": row["execution_sequence"],
                     "worker_id": row["worker_id"],
                     "task_id": row["task_id"],
                     "block_index": row["block_index"],
@@ -598,7 +602,7 @@ def _function_events(row, lane, task, kernel, *, first_binding, l2):
 
 
 def _execution_key(row):
-    return row["run_epoch"], row["worker_id"], row["task_id"], row["block_index"]
+    return row["execution_sequence"], row["worker_id"], row["task_id"], row["block_index"]
 
 
 def _index_task_records(records, l2):
@@ -645,7 +649,7 @@ def _compact_checkpoints(row, task, lane, seen):
         if cycles is None or (key, marker, cycles) in seen:
             continue
         seen.add((key, marker, cycles))
-        args = {k: row[k] for k in ("run_epoch", "worker_id", "task_id", "block_index")}
+        args = {k: row[k] for k in ("execution_sequence", "worker_id", "task_id", "block_index")}
         yield {
             **lane,
             "cat": "calendar_task_timing",
@@ -705,9 +709,9 @@ def trace_events(capture, pid, task_name, *, level=2):
         if l2:
             yield from _compact_checkpoints(row, task, lanes[worker], explicit_markers)
         if kind in _DEFER_EVENTS:
-            deferred_by_group[row["run_epoch"], row["deferred_group"]][kind] = row
+            deferred_by_group[row["execution_sequence"], row["deferred_group"]][kind] = row
         if kind not in _DEFER_EVENTS or kind == "defer_registered":
-            rows_by_execution[row["run_epoch"], row["task_id"], row["block_index"], worker].append(row)
+            rows_by_execution[row["execution_sequence"], row["task_id"], row["block_index"], worker].append(row)
         yield {
             **lanes[worker],
             "cat": "calendar_task_timing",
@@ -720,7 +724,7 @@ def trace_events(capture, pid, task_name, *, level=2):
         }
     for rows in rows_by_execution.values():
         row = rows[0]
-        args = {key: row[key] for key in ("run_epoch", "task_id", "block_index", "block_count", "worker_id")}
+        args = {key: row[key] for key in ("execution_sequence", "task_id", "block_index", "block_count", "worker_id")}
         args["role"] = _ROLES[row["cluster_lane"]]
         for kind, label, start, end in _row_spans(rows, level in (3, 4)):
             yield {
@@ -738,7 +742,7 @@ def trace_events(capture, pid, task_name, *, level=2):
 
 
 def _deferred_flows(deferred_by_group, lanes):
-    for (epoch, group), stages in deferred_by_group.items():
+    for (sequence, group), stages in deferred_by_group.items():
         registered = stages.get("defer_registered")
         first_poll = stages.get("defer_poll_begin")
         if registered is None or first_poll is None or first_poll["time_us"] < registered["time_us"]:
@@ -750,38 +754,38 @@ def _deferred_flows(deferred_by_group, lanes):
                 "ph": phase,
                 "ts": row["time_us"],
                 "name": "Deferred completion ownership",
-                "id": f"calendar-defer/{epoch}/{group}",
+                "id": f"calendar-defer/{sequence}/{group}",
                 "bind_id": _defer_marker_id(row),
                 **({"bp": "e"} if phase == "f" else {}),
-                "args": {"run_epoch": epoch, "deferred_group": group},
+                "args": {"execution_sequence": sequence, "deferred_group": group},
             }
 
 
-def _handoff_checkpoints(capture, edges_by_epoch, kernel_ids, block_counts):
+def _handoff_checkpoints(capture, edges_by_sequence, kernel_ids, block_counts):
     by_worker = defaultdict(list)
     by_block = defaultdict(list)
     kernel_ends = {}
     for row in capture["records"]:
-        epoch, task = row["run_epoch"], row["task_id"]
-        by_block[epoch, task, row["block_index"]].append(row)
+        sequence, task = row["execution_sequence"], row["task_id"]
+        by_block[sequence, task, row["block_index"]].append(row)
         if row["kind"] in ("kernel_end", "completion_issue"):
-            by_worker[epoch, row["worker_id"]].append(row)
+            by_worker[sequence, row["worker_id"]].append(row)
         if row["kind"] == "kernel_end":
-            kernel_ends[epoch, task] = max(kernel_ends.get((epoch, task), float("-inf")), row["time_us"])
+            kernel_ends[sequence, task] = max(kernel_ends.get((sequence, task), float("-inf")), row["time_us"])
 
     # Only a fully accounted set of credits includes a deferred producer's actual release.
-    producers = {source for edges in edges_by_epoch.values() for source in edges}
+    producers = {source for edges in edges_by_sequence.values() for source in edges}
     issued = _task_completion_issues(capture, by_block, producers, kernel_ids, block_counts)
     latest_return = {}
     latest_issue = {}
-    for epoch, edges in edges_by_epoch.items():
+    for sequence, edges in edges_by_sequence.items():
         for pred, consumers in edges.items():
             for times, latest in ((kernel_ends, latest_return), (issued, latest_issue)):
-                timestamp = times.get((epoch, pred))
+                timestamp = times.get((sequence, pred))
                 if timestamp is None:
                     continue
                 for consumer in consumers:
-                    key = epoch, consumer
+                    key = sequence, consumer
                     if key not in latest or timestamp > latest[key][0]:
                         latest[key] = timestamp, pred
 
@@ -795,7 +799,7 @@ def _measured_spans_by_lane(measured, pid):
             args = event["args"]
             function = args.get("function")
             phase = args.get("handoff_phase", "Other measured")
-            lane = spans[args["run_epoch"], event["tid"]]
+            lane = spans[args["execution_sequence"], event["tid"]]
             lane.append(
                 (
                     round(event["ts"] * 1000),
@@ -895,15 +899,15 @@ def _unbracketed_regions(previous, current, start, end, remaining):
         start, start_label = stop, stop_label
 
 
-def handoff_events(capture, edges_by_epoch, kernel_ids, block_counts, measured, pid, task_name):
+def handoff_events(capture, edges_by_sequence, kernel_ids, block_counts, measured, pid, task_name):
     """Summarize each return-to-launch interval above its measured worker calls."""
     if capture["dropped"] or capture["unmatched_deferred_updates"]:
         return
 
-    by_worker, latest_return, latest_issue = _handoff_checkpoints(capture, edges_by_epoch, kernel_ids, block_counts)
+    by_worker, latest_return, latest_issue = _handoff_checkpoints(capture, edges_by_sequence, kernel_ids, block_counts)
     covered = _measured_spans_by_lane(measured, pid)
 
-    for (epoch, worker), records in by_worker.items():
+    for (sequence, worker), records in by_worker.items():
         rows = sorted((r for r in records if r["kind"] == "kernel_end"), key=lambda r: r["kernel_start_us"])
         if not rows:
             continue
@@ -917,7 +921,7 @@ def handoff_events(capture, edges_by_epoch, kernel_ids, block_counts, measured, 
         first = rows[0]
         _, order = worker_lane(first["cluster_index"], first["cluster_lane"])
         tid = order + 1
-        occupied = sorted(covered[epoch, tid])
+        occupied = sorted(covered[sequence, tid])
         index = 0
         for position, current in enumerate(rows):
             previous = rows[position - 1] if position else None
@@ -930,9 +934,9 @@ def handoff_events(capture, edges_by_epoch, kernel_ids, block_counts, measured, 
             while index < len(occupied) and occupied[index][1] <= start:
                 index += 1
             breakdown, remaining, crosses, phase_ns = _handoff_breakdown(occupied, index, start, end)
-            key = epoch, current["task_id"]
+            key = sequence, current["task_id"]
             identity = {
-                "run_epoch": epoch,
+                "execution_sequence": sequence,
                 "worker_id": worker,
                 "to_task": current["task_id"],
                 "to_block": current["block_index"],
@@ -1006,7 +1010,7 @@ def _caller_intervals(pid, tid, regions, identity):
     for owner, label, left, right, begin_at, end_at in regions:
         args = {
             k: identity[k]
-            for k in ("run_epoch", "worker_id", "from_task", "from_block", "to_task", "to_block")
+            for k in ("execution_sequence", "worker_id", "from_task", "from_block", "to_task", "to_block")
             if k in identity
         }
         function = "percounter_run_task" if label == "dispatch to kernel start" else "percounter_calendar_execute_lane"
@@ -1030,7 +1034,7 @@ def _caller_intervals(pid, tid, regions, identity):
 
 
 def _defer_marker_id(row):
-    return f"calendar-defer/{row['run_epoch']}/{row['deferred_group']}/{row['kind']}"
+    return f"calendar-defer/{row['execution_sequence']}/{row['deferred_group']}/{row['kind']}"
 
 
 def _boundary_events(rows, lanes):
@@ -1049,7 +1053,7 @@ def _boundary_events(rows, lanes):
             }
             continue
         index = row["boundary"]
-        ranges[row["run_epoch"], worker, index][kind] = row
+        ranges[row["execution_sequence"], worker, index][kind] = row
         yield {
             **lanes[worker],
             "cat": "calendar_boundary",
@@ -1059,7 +1063,7 @@ def _boundary_events(rows, lanes):
             "name": f"Boundary {index} · {_BOUNDARY_LABELS[kind]}",
             "args": row,
         }
-    for (_epoch, worker, _index), stages in ranges.items():
+    for (_sequence, worker, _index), stages in ranges.items():
         begin, end = stages.get("sync_all_issued"), stages.get("sync_all_received")
         if begin is not None and end is not None and begin["time_us"] < end["time_us"]:
             yield {

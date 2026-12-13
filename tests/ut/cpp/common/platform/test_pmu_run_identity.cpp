@@ -193,7 +193,7 @@ protected:
     }
 
     // The fixture half — see the file comment for why the real writers are out
-    // of scope. `run_epoch` is deliberately untouched.
+    // of scope. `recording_key` is deliberately untouched.
     void fill_records(uint64_t buf_ptr, int n) {
         ASSERT_NE(buf_ptr, 0u);
         auto *buf = reinterpret_cast<PmuBuffer *>(buf_ptr);
@@ -236,8 +236,8 @@ protected:
         return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
     }
 
-    // Every data row's run_epoch column, in file order.
-    std::vector<std::string> csv_run_epochs(const std::string &content) {
+    // Every data row's recording_key column, in file order.
+    std::vector<std::string> csv_recording_keys(const std::string &content) {
         std::vector<std::string> out;
         std::istringstream lines(content);
         std::string header;
@@ -248,7 +248,7 @@ protected:
             cols.push_back(col);
         size_t idx = cols.size();
         for (size_t i = 0; i < cols.size(); i++) {
-            if (cols[i] == "run_epoch") idx = i;
+            if (cols[i] == "recording_key") idx = i;
         }
         if (idx == cols.size()) return out;
         for (std::string row; std::getline(lines, row);) {
@@ -281,7 +281,7 @@ TEST_F(PmuRunIdentityTest, EachRunsRowsCarryItsOwnEpoch) {
     ASSERT_EQ(collect_published(), 1) << "the run published no buffer";
     collector_.reconcile_counters();
 
-    const std::vector<std::string> epochs = csv_run_epochs(read_csv());
+    const std::vector<std::string> epochs = csv_recording_keys(read_csv());
     ASSERT_EQ(epochs.size(), 2u) << "expected one row per record in:\n" << read_csv();
     for (const std::string &e : epochs) {
         EXPECT_EQ(e, "11") << "a row carried an identity other than its run's";
@@ -297,7 +297,7 @@ TEST_F(PmuRunIdentityTest, RowsKeepTheirEpochAfterTheBufferIsRestamped) {
     run_once(/*epoch=*/21, /*records=*/1);
     ASSERT_EQ(collect_published(), 1);
     const uint64_t first = published_buffer_at(0);
-    ASSERT_EQ(reinterpret_cast<const PmuBuffer *>(first)->run_epoch, 21u);
+    ASSERT_EQ(reinterpret_cast<const PmuBuffer *>(first)->recording_key, 21u);
     host_push_free_queue(state_->free_queue, first);
 
     // The pool is FIFO, so returning each buffer as it is collected brings the
@@ -313,11 +313,11 @@ TEST_F(PmuRunIdentityTest, RowsKeepTheirEpochAfterTheBufferIsRestamped) {
 
     ASSERT_EQ(published_buffer_at(consumed_tail_ - 1), first)
         << "the returned buffer never came back around; the FIFO assumption above is wrong";
-    ASSERT_EQ(reinterpret_cast<const PmuBuffer *>(first)->run_epoch, last_epoch)
+    ASSERT_EQ(reinterpret_cast<const PmuBuffer *>(first)->recording_key, last_epoch)
         << "the reused buffer was not re-stamped, so this test cannot show the rows are independent";
 
     collector_.reconcile_counters();
-    const std::vector<std::string> epochs = csv_run_epochs(read_csv());
+    const std::vector<std::string> epochs = csv_recording_keys(read_csv());
     ASSERT_FALSE(epochs.empty());
     EXPECT_EQ(epochs.front(), "21") << "the first run's row followed the device buffer's re-stamp";
     EXPECT_EQ(epochs.back(), std::to_string(last_epoch));
@@ -339,7 +339,7 @@ TEST_F(PmuRunIdentityTest, IdleRunsDoNotConsumeABufferEach) {
         EXPECT_EQ(free_queue_depth(shm_, kCore), depth_after_first)
             << "run " << epoch << " drew a buffer instead of reusing the retained one";
         EXPECT_EQ(state_->current_buf_ptr, held) << "run " << epoch << " swapped the buffer it already held";
-        EXPECT_EQ(reinterpret_cast<const PmuBuffer *>(held)->run_epoch, epoch)
+        EXPECT_EQ(reinterpret_cast<const PmuBuffer *>(held)->recording_key, epoch)
             << "run " << epoch << " reused the buffer without re-stamping it";
     }
 
@@ -384,7 +384,7 @@ TEST_F(PmuRunIdentityTest, AFailedFlushChargesDroppedOnceAndKeepsTheBuffer) {
     EXPECT_EQ(state_->current_buf_ptr, held) << "init drew a replacement instead of reusing the retained buffer";
     const auto *reused = reinterpret_cast<const PmuBuffer *>(held);
     EXPECT_EQ(reused->count, 0u);
-    EXPECT_EQ(reused->run_epoch, 42u) << "a reused buffer kept the previous run's identity";
+    EXPECT_EQ(reused->recording_key, 42u) << "a reused buffer kept the previous run's identity";
     EXPECT_EQ(state_->current_buf_seq, 0u);
 }
 
@@ -406,7 +406,7 @@ TEST_F(PmuRunIdentityTest, APublishedBufferIsNotAlsoRetainedByTheDevice) {
     const uint64_t acquired = state_->current_buf_ptr;
     EXPECT_NE(acquired, 0u) << "init drew nothing after the previous run released its buffer";
     EXPECT_NE(acquired, published) << "the pool handed out a buffer the host had not returned";
-    EXPECT_EQ(reinterpret_cast<const PmuBuffer *>(acquired)->run_epoch, 52u);
+    EXPECT_EQ(reinterpret_cast<const PmuBuffer *>(acquired)->recording_key, 52u);
 }
 
 }  // namespace

@@ -103,7 +103,7 @@ TEST_F(RunTerminalTransportFault, HostAndDeviceStorageAreDistinct) {
     const ChipSwimlaneRunTerminal *dev_entry = get_run_terminal(
         get_run_terminal_bank(collector.get_chip_swimlane_setup_device_ptr(), 0), PLATFORM_RUN_TERMINAL_AICPU_TASK_BASE
     );
-    ASSERT_EQ(dev_entry->run_epoch, kEpoch) << "the device side did not close its entry";
+    ASSERT_EQ(dev_entry->recording_key, kEpoch) << "the device side did not close its entry";
 
     // A read now performs an actual transfer.
     const int before = copy_fault::counts().from_device_calls;
@@ -244,7 +244,7 @@ TEST_F(RunTerminalTransportFault, FailedBankReadKeepsWhatTheHostItselfCounted) {
     // Two buffers reach the collector before it merges: one this run owns, and
     // one of a kind no producer class owns.
     ChipSwimlaneAicpuTaskBuffer owned{};
-    owned.run_epoch = kEpoch;
+    owned.recording_key = kEpoch;
     owned.count = 0;
     ReadyBufferInfo info{};
     info.type = ProfBufferType::AICPU_TASK;

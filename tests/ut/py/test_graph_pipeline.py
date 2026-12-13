@@ -12,8 +12,15 @@ from simpler_setup.tools.hbg.graph_scheduler import integrate_graph_scheduler
 from simpler_setup.tools.hbg.task_id import TaskId
 
 
-def phase(name, outer, start, end, count=0, epoch=1):
-    return dict(phase=name, task_id=outer, run_epoch=epoch, start_time_us=start, end_time_us=end, tasks_processed=count)
+def phase(name, outer, start, end, count=0, sequence=1):
+    return dict(
+        phase=name,
+        task_id=outer,
+        execution_sequence=sequence,
+        start_time_us=start,
+        end_time_us=end,
+        tasks_processed=count,
+    )
 
 
 def integrate(phases, tasks=(), events=()):
@@ -42,7 +49,7 @@ def test_preparation_context_keeps_batch_statistics_without_detailed_rows():
             ts=2,
             dur=3,
             name="graph_prepare(4)",
-            args=dict(phase="graph_prepare", run_epoch=1),
+            args=dict(phase="graph_prepare", execution_sequence=1),
         )
     ]
     trace = integrate(phases, events=old)
@@ -85,14 +92,19 @@ def test_initialization_precedes_preparation_and_has_no_queue_wait():
     assert "queue_wait_start_us" not in instance and "queue_wait_us" not in instance
 
 
-def test_cross_epoch_identity_and_execution_order_are_preserved_in_details():
+def test_cross_sequence_identity_and_execution_order_are_preserved_in_details():
     tasks = [
-        dict(task_id=TaskId.make_sub_task(3, 0).raw, run_epoch=epoch, start_time_us=start, end_time_us=start + 1)
-        for epoch, start in [(1, 3), (2, 13)]
+        dict(
+            task_id=TaskId.make_sub_task(3, 0).raw,
+            execution_sequence=sequence,
+            start_time_us=start,
+            end_time_us=start + 1,
+        )
+        for sequence, start in [(1, 3), (2, 13)]
     ]
-    trace = integrate([[phase("graph_prepare", 3, 1, 2, 1), phase("graph_prepare", 3, 11, 12, 1, epoch=2)]], tasks)
+    trace = integrate([[phase("graph_prepare", 3, 1, 2, 1), phase("graph_prepare", 3, 11, 12, 1, sequence=2)]], tasks)
     instances = trace["metadata"]["graph_scheduler"]["instances"]
-    assert [e["run_epoch"] for e in instances] == [1, 2]
+    assert [e["execution_sequence"] for e in instances] == [1, 2]
     assert [e["preparation_to_execution_us"] for e in instances] == [1, 1]
     assert all(e["pid"] == 2 for e in trace["traceEvents"])
 
@@ -128,7 +140,7 @@ def test_summary_follows_materializer_and_preserves_existing_scheduler_sublanes(
     assert any(e.get("tid") == 30021 and e.get("args", {}).get("name") == "Resolve_2" for e in trace["traceEvents"])
 
 
-def test_publication_statistics_respect_burst_boundaries_threads_and_epochs():
+def test_publication_statistics_respect_burst_boundaries_threads_and_sequences():
     trace = integrate(
         [
             [
@@ -141,7 +153,7 @@ def test_publication_statistics_respect_burst_boundaries_threads_and_epochs():
                 phase("graph_publish", 3, 3, 3.5),
                 phase("graph_publish", 3, 5, 5.25),
                 phase("graph_publish", 3, 7, 7.5),
-                phase("graph_publish", 3, 1, 2, epoch=2),
+                phase("graph_publish", 3, 1, 2, sequence=2),
             ],
             [phase("graph_publish", 3, 1, 2)],
         ]

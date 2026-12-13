@@ -19,6 +19,7 @@
 #include "common/args_dump.h"
 #include "common/chip_swimlane_profiling.h"
 #include "common/core_type.h"
+#include "host/dfx_execution_publish.h"
 #include "host/pmu_collector.h"
 #include "host/scope_stats_capacity.h"
 #include "worker/runtime_c_api.h"
@@ -50,6 +51,7 @@ struct RunLocalDfxMetadata {
     const NativeRunArtifactIdentity *artifact_identity{nullptr};
     const simpler::dfx::scope_stats_runs::CapacityMetadata *scope_stats_capacity{nullptr};
     uint64_t dfx_recording_key{0};
+    simpler::dfx::HostInvocation host_invocation{};
 };
 
 /**

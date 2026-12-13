@@ -13,7 +13,6 @@
 
 #include <gtest/gtest.h>
 
-#include "aicpu/device_run_result_base_aicpu.h"
 #include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/scope_stats_collector_aicpu.h"
 
@@ -152,9 +151,8 @@ namespace {
 
 // One run's worth of device-side production: publish identity, append `n`
 // begin/end pairs through the real producer, then run-end flush.
-void produce_run(uint64_t run_epoch, void *shm_dev, int n, const char *site) {
-    set_platform_run_result(/*region_base=*/0, run_epoch);
-    simpler::dfx::device_execution::current.recording_key = run_epoch;
+void produce_run(uint64_t recording_key, void *shm_dev, int n, const char *site) {
+    simpler::dfx::device_execution::current.recording_key = recording_key;
     set_scope_stats_enabled(true);
     set_platform_scope_stats_base(reinterpret_cast<uint64_t>(shm_dev));
     scope_stats_aicpu_set_orch_thread_idx(0);
@@ -169,7 +167,7 @@ void produce_run(uint64_t run_epoch, void *shm_dev, int n, const char *site) {
 uint64_t epoch_of_current_buffer(void *shm) {
     auto *state = get_scope_stats_buffer_state(shm, 0);
     auto *buf = reinterpret_cast<const ScopeStatsBuffer *>(state->current_buf_ptr);
-    return buf != nullptr ? buf->run_epoch : 0;
+    return buf != nullptr ? buf->recording_key : 0;
 }
 
 uint64_t published_buffer_at(void *shm, uint32_t index) {
@@ -211,7 +209,6 @@ TEST(ScopeStatsCollectorTest, DeviceFailureJoinsReadersWithoutDrainingPendingDev
         // The real producer leaves a valid ready entry. None of the real host
         // readers can consume it until the fatal stop has closed device draining.
         if (host_handed) {
-            set_platform_run_result(0, 81);
             simpler::dfx::device_execution::current.recording_key = 81;
             set_scope_stats_enabled(true);
             set_platform_scope_stats_base(reinterpret_cast<uint64_t>(shm));
@@ -268,28 +265,28 @@ TEST(ScopeStatsRunIdentityTest, LaggingConsumerKeepsEachRunsTailBufferIntact) {
 
     // Run 1 produces one begin/end pair — far short of a full buffer — and
     // flushes it to the ready queue. Nothing consumes it.
-    produce_run(/*run_epoch=*/11, shm, /*n=*/1, "run_one.cpp");
+    produce_run(/*recording_key=*/11, shm, /*n=*/1, "run_one.cpp");
     const uint32_t tail_after_first = get_scope_stats_header(shm)->queue_tails[0];
     ASSERT_EQ(tail_after_first, 1u) << "run 1's tail buffer never reached the ready queue";
     const uint64_t first_buf = published_buffer_at(shm, 0);
     ASSERT_NE(first_buf, 0u);
     const auto *published = reinterpret_cast<const ScopeStatsBuffer *>(first_buf);
 
-    EXPECT_EQ(published->run_epoch, 11u);
+    EXPECT_EQ(published->recording_key, 11u);
     EXPECT_EQ(published->count, 2u);
     EXPECT_EQ(state->current_buf_ptr, 0u) << "flush must release the buffer it handed to the consumer";
 
     // Run 2 acquires while run 1's buffer is still unconsumed, repeating the
     // same site keys on purpose.
-    produce_run(/*run_epoch=*/22, shm, /*n=*/1, "run_one.cpp");
+    produce_run(/*recording_key=*/22, shm, /*n=*/1, "run_one.cpp");
 
     const uint32_t tail_after_second = get_scope_stats_header(shm)->queue_tails[0];
     ASSERT_EQ(tail_after_second, 2u);
     const uint64_t second_buf = published_buffer_at(shm, 1);
     EXPECT_NE(second_buf, first_buf) << "a successor took a buffer the consumer still holds";
-    EXPECT_EQ(reinterpret_cast<const ScopeStatsBuffer *>(second_buf)->run_epoch, 22u);
+    EXPECT_EQ(reinterpret_cast<const ScopeStatsBuffer *>(second_buf)->recording_key, 22u);
     // Run 1's payload is untouched by run 2.
-    EXPECT_EQ(published->run_epoch, 11u);
+    EXPECT_EQ(published->recording_key, 11u);
     EXPECT_EQ(published->count, 2u);
 
     collector.finalize(nullptr, test_free);
@@ -302,7 +299,6 @@ TEST(ScopeStatsRunIdentityTest, HostCopyKeepsItsRunAfterTheBufferIsReused) {
 
     // Leave a partial buffer as the *current* one (no flush) — the shape
     // reconcile_counters() recovers host-side.
-    set_platform_run_result(0, 33);
     simpler::dfx::device_execution::current.recording_key = 33;
     set_scope_stats_enabled(true);
     set_platform_scope_stats_base(reinterpret_cast<uint64_t>(shm));
@@ -320,13 +316,13 @@ TEST(ScopeStatsRunIdentityTest, HostCopyKeepsItsRunAfterTheBufferIsReused) {
     state->current_buf_ptr = 0;
     auto *buf = reinterpret_cast<ScopeStatsBuffer *>(reused_buf);
     buf->count = 0;
-    buf->run_epoch = 44;
+    buf->recording_key = 44;
 
     EXPECT_EQ(collector.collected_for_run(33), 1u);
     EXPECT_EQ(collector.collected_for_run(44), 0u);
     const auto records = collector.collected_records();
     ASSERT_EQ(records.size(), 1u);
-    EXPECT_EQ(records[0].run_epoch, 33u);
+    EXPECT_EQ(records[0].recording_key, 33u);
 
     collector.finalize(nullptr, test_free);
 }
@@ -339,9 +335,9 @@ TEST(ScopeStatsRunIdentityTest, TwoPartialRunsAccountWithoutACapacityTerm) {
 
     // One pair per run, so every buffer is far short of capacity — the case a
     // `total - seq * capacity` derivation cannot account for.
-    produce_run(/*run_epoch=*/1, shm, /*n=*/1, "count_one.cpp");
+    produce_run(/*recording_key=*/1, shm, /*n=*/1, "count_one.cpp");
     const uint32_t total_after_first = state->total_record_count;
-    produce_run(/*run_epoch=*/2, shm, /*n=*/1, "count_two.cpp");
+    produce_run(/*recording_key=*/2, shm, /*n=*/1, "count_two.cpp");
 
     EXPECT_EQ(total_after_first, 2u);
     EXPECT_EQ(state->total_record_count, 4u);
@@ -376,7 +372,7 @@ TEST(ScopeStatsRunIdentityTest, HostAdmissionLeavesProducerStateAndHeldBufferUnt
     state->published_buffer_count = 3;
     auto *buffer = reinterpret_cast<ScopeStatsBuffer *>(held);
     buffer->count = 3;
-    buffer->run_epoch = 11;
+    buffer->recording_key = 11;
     buffer->local_seq = 7;
     std::vector<unsigned char> before(calc_scope_stats_shm_size(1));
     std::memcpy(before.data(), shm, before.size());
@@ -405,14 +401,13 @@ TEST(ScopeStatsRunIdentityTest, DeviceEntryOwnsAccountingAndHeldBufferWithoutATe
     state->published_buffer_count = 3;
     auto *buffer = reinterpret_cast<ScopeStatsBuffer *>(held);
     buffer->count = 3;
-    buffer->run_epoch = 11;
+    buffer->recording_key = 11;
     buffer->local_seq = 5;
     const uint32_t head = state->free_queue.head;
     const uint32_t tail = state->free_queue.tail;
     set_platform_scope_stats_run_terminal(0);
     set_scope_stats_enabled(true);
     set_platform_scope_stats_base(reinterpret_cast<uint64_t>(shm));
-    set_platform_run_result(0, 22);
     simpler::dfx::device_execution::current.recording_key = 22;
 
     scope_stats_aicpu_begin_run();
@@ -426,11 +421,10 @@ TEST(ScopeStatsRunIdentityTest, DeviceEntryOwnsAccountingAndHeldBufferWithoutATe
     EXPECT_EQ(state->free_queue.head, head);
     EXPECT_EQ(state->free_queue.tail, tail);
     EXPECT_EQ(buffer->count, 0u);
-    EXPECT_EQ(buffer->run_epoch, 22u);
+    EXPECT_EQ(buffer->recording_key, 22u);
     EXPECT_EQ(buffer->local_seq, 7u);
-    EXPECT_EQ(state->run_epoch, 22u);
+    EXPECT_EQ(state->recording_key, 22u);
     set_platform_scope_stats_base(0);
-    set_platform_run_result(0, 0);
     simpler::dfx::device_execution::current.recording_key = 0;
     collector.finalize(nullptr, test_free);
 }
@@ -441,7 +435,6 @@ TEST(ScopeStatsRunIdentityTest, AnUnstartedRunCannotRecoverOrExportItsPredecesso
     void *shm = collector.get_scope_stats_shm_device_ptr();
     set_platform_scope_stats_base(reinterpret_cast<uint64_t>(shm));
     set_platform_scope_stats_run_terminal(0);
-    set_platform_run_result(0, 11);
     simpler::dfx::device_execution::current.recording_key = 11;
     set_scope_stats_enabled(true);
     scope_stats_aicpu_set_orch_thread_idx(0);
@@ -461,7 +454,6 @@ TEST(ScopeStatsRunIdentityTest, AnUnstartedRunCannotRecoverOrExportItsPredecesso
     EXPECT_FALSE(std::filesystem::exists(root / "scope_stats" / "scope_stats.jsonl"));
 
     set_platform_scope_stats_base(0);
-    set_platform_run_result(0, 0);
     simpler::dfx::device_execution::current.recording_key = 0;
     collector.finalize(nullptr, test_free);
     std::filesystem::remove_all(root);
@@ -475,7 +467,6 @@ TEST(ScopeStatsRunIdentityTest, FailedTerminalReadInvalidatesAnEarlierSuccessful
     set_scope_stats_enabled(true);
     set_platform_scope_stats_base(reinterpret_cast<uint64_t>(shm));
     set_platform_scope_stats_run_terminal(0);
-    set_platform_run_result(0, 11);
     simpler::dfx::device_execution::current.recording_key = 11;
     scope_stats_aicpu_begin_run();
     ASSERT_TRUE(collector.reconcile_counters());
@@ -490,7 +481,6 @@ TEST(ScopeStatsRunIdentityTest, FailedTerminalReadInvalidatesAnEarlierSuccessful
     EXPECT_FALSE(std::filesystem::exists(root / "after"));
 
     set_platform_scope_stats_base(0);
-    set_platform_run_result(0, 0);
     simpler::dfx::device_execution::current.recording_key = 0;
     collector.finalize(nullptr, test_free);
     std::filesystem::remove_all(root);
@@ -502,7 +492,6 @@ TEST(ScopeStatsRunIdentityTest, DisabledProducerLifecycleLeavesAResidentPoolUnto
     void *shm = collector.get_scope_stats_shm_device_ptr();
     set_platform_scope_stats_base(reinterpret_cast<uint64_t>(shm));
     set_platform_scope_stats_run_terminal(0);
-    set_platform_run_result(0, 11);
     simpler::dfx::device_execution::current.recording_key = 11;
     set_scope_stats_enabled(true);
     scope_stats_aicpu_set_orch_thread_idx(0);
@@ -519,7 +508,7 @@ TEST(ScopeStatsRunIdentityTest, DisabledProducerLifecycleLeavesAResidentPoolUnto
     std::memcpy(header_before, held, sizeof(header_before));
 
     DiagnosticRunTerminal bank{};
-    bank.run_epoch = 11;
+    bank.recording_key = 11;
     bank.total = 1;
     bank.live_at_close = 1;
     unsigned char bank_before[sizeof(bank)];
@@ -528,7 +517,6 @@ TEST(ScopeStatsRunIdentityTest, DisabledProducerLifecycleLeavesAResidentPoolUnto
 
     // Sim retains its resident base across OFF invocations.
     set_scope_stats_enabled(false);
-    set_platform_run_result(0, 22);
     simpler::dfx::device_execution::current.recording_key = 22;
     scope_stats_aicpu_begin_run();
     scope_stats_aicpu_flush_buffers();
@@ -539,7 +527,6 @@ TEST(ScopeStatsRunIdentityTest, DisabledProducerLifecycleLeavesAResidentPoolUnto
     EXPECT_EQ(std::memcmp(&bank, bank_before, sizeof(bank)), 0);
     set_platform_scope_stats_run_terminal(0);
     set_platform_scope_stats_base(0);
-    set_platform_run_result(0, 0);
     simpler::dfx::device_execution::current.recording_key = 0;
     collector.finalize(nullptr, test_free);
 }
@@ -550,7 +537,7 @@ TEST(ScopeStatsRunIdentityTest, ProducerlessRuntimeExportsMetadataWithoutADevice
     const simpler::dfx::scope_stats_runs::CapacityMetadata capacities{false, std::nullopt};
     collector.begin_run(11, &capacities);
     auto *state = get_scope_stats_buffer_state(collector.get_scope_stats_shm_device_ptr(), 0);
-    ASSERT_EQ(state->run_epoch, 0u);
+    ASSERT_EQ(state->recording_key, 0u);
     EXPECT_TRUE(collector.reconcile_counters());
     const auto root =
         std::filesystem::temp_directory_path() / ("scope_stats_producerless_" + std::to_string(::getpid()));

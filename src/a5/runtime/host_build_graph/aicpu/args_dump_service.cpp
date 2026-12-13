@@ -12,7 +12,7 @@
 #include "args_dump_service.h"
 
 #include "aicpu/cache_maintenance.h"
-#include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "common/memory_barrier.h"
 #include "host_build_graph/runtime_types.h"
 #include "host_build_graph/tensor.h"
@@ -24,8 +24,8 @@ T *image_array(SchedulerArgsDumpHeader *image, uint64_t offset) {
 }
 
 bool same_phase(const SchedulerArgsDumpRequest &a, const SchedulerArgsDumpRequest &b) {
-    return a.run_epoch == b.run_epoch && a.task_id == b.task_id && a.stage == b.stage && a.publisher == b.publisher &&
-           a.arg_index == b.arg_index;
+    return a.recording_key == b.recording_key && a.task_id == b.task_id && a.stage == b.stage &&
+           a.publisher == b.publisher && a.arg_index == b.arg_index;
 }
 
 struct DumpDescriptorView {
@@ -88,8 +88,8 @@ bool initialize_resident_args_dump_outputs(void *base, uint64_t objects, uint64_
     rmb();
     cache_invalidate_range(image, image->total_size);
     rmb();
-    if (image->initialized_count != image->selected_count || image->run_epoch != get_platform_run_result_epoch())
-        return false;
+    const uint64_t recording_key = simpler::dfx::device_execution::recording_key();
+    if (image->initialized_count != image->selected_count || recording_key == 0) return false;
     auto *tasks = image_array<SchedulerArgsDumpTask>(image, image->tasks_offset);
     for (uint64_t index = 0; index < image->selected_count; ++index) {
         auto &task = tasks[index];
@@ -123,6 +123,9 @@ bool initialize_resident_args_dump_outputs(void *base, uint64_t objects, uint64_
         // The mask lies outside the mutable GM-atomic state cache line.
         cache_flush_range(&task.task_id, sizeof(task) - offsetof(SchedulerArgsDumpTask, task_id));
     }
+    // The leader publishes the device binding before releasing the AICore START gate.
+    image->recording_key = recording_key;
+    cache_flush_range(&image->recording_key, sizeof(image->recording_key));
     wmb();
     return true;
 }
@@ -192,7 +195,7 @@ void ResidentArgsDumpService::acknowledge(
     __atomic_store_n(&ack->status, UINT64_C(0), __ATOMIC_RELEASE);
     cache_flush_range(ack, sizeof(*ack));
     wmb();
-    __atomic_store_n(&ack->run_epoch, request.run_epoch, __ATOMIC_RELAXED);
+    __atomic_store_n(&ack->recording_key, request.recording_key, __ATOMIC_RELAXED);
     __atomic_store_n(&ack->task_id, request.task_id, __ATOMIC_RELAXED);
     __atomic_store_n(&ack->stage, request.stage, __ATOMIC_RELAXED);
     __atomic_store_n(&ack->publisher, request.publisher, __ATOMIC_RELAXED);
@@ -211,7 +214,7 @@ void ResidentArgsDumpService::acknowledge(
 bool ResidentArgsDumpService::service(uint32_t worker, const SchedulerArgsDumpRequest &request) {
     auto *task = scheduler_args_dump_task(image_, request.task_id);
     const auto stage = static_cast<ArgsDumpStage>(request.stage);
-    bool valid = task != nullptr && request.run_epoch == image_->run_epoch &&
+    bool valid = task != nullptr && request.recording_key == image_->recording_key &&
                  request.stage <= static_cast<uint64_t>(ArgsDumpStage::AFTER_COMPLETION) &&
                  request.publisher == scheduler_args_dump_publisher(worker) &&
                  request.arg_index <= CORE_MAX_TENSOR_ARGS + CORE_MAX_SCALAR_ARGS;

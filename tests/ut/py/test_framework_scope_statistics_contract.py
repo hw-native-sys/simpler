@@ -76,7 +76,6 @@ def _fixture_records():
                 dep_pool_start=0,
                 dep_pool_end=0,
                 tensormap=0,
-                run_epoch=0,
                 buf_seq=0,
             )
         )

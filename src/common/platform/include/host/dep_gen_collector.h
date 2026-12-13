@@ -281,7 +281,7 @@ public:
      * never admitted, its admission was refused, or retention is off — which is
      * what the device reads as "publish no accounting".
      */
-    uint64_t run_terminal_bank_address(uint64_t run_epoch) const;
+    uint64_t run_terminal_bank_address(uint64_t recording_key) const;
 
     /**
      * Whether this run could take a terminal bank right now.
@@ -292,19 +292,19 @@ public:
      * accounting its diagnostic exists to produce; the banks come back as the
      * runs ahead of it report.
      */
-    bool can_take_run_terminal_bank(uint64_t run_epoch) const {
-        if (run_epoch == 0) return false;
-        if (run_terminal_bank_address(run_epoch) != 0) return true;
+    bool can_take_run_terminal_bank(uint64_t recording_key) const {
+        if (recording_key == 0) return false;
+        if (run_terminal_bank_address(recording_key) != 0) return true;
         return terminal_banks_.can_reserve();
     }
 
     /**
-     * Give back the bank `run_epoch` holds without reading it, on proof that
+     * Give back the bank `recording_key` holds without reading it, on proof that
      * every producer that could write into it has terminated.
      *
      * The same settlement ScopeStats and the swimlane make: a run whose
      * completion was never observed has its accounting read by nobody, and an
-     * entry that outlives this epoch is counted as foreign by the next
+     * entry that outlives this recording is counted as foreign by the next
      * occupant, whose reconciliation compares each entry against its own run
      * identity. Only the device storage comes back; this run's quarantined host
      * records stay held for the reader join, which this proof does not address.
@@ -313,7 +313,7 @@ public:
      * it the quarantine keeps the bank, because a producer may still be writing
      * into it.
      */
-    void discard_run_terminal_bank(uint64_t run_epoch);
+    void discard_run_terminal_bank(uint64_t recording_key);
 
     /**
      * Whether a further run could be admitted to the retained path.
@@ -377,7 +377,7 @@ public:
      * record — are read here because the device cannot see either.
      */
     simpler::dfx::dep_gen_runs::ReconcileReport
-    reconcile_report_from_terminal(uint64_t run_epoch, simpler::dfx::credit::Reservation &bank);
+    reconcile_report_from_terminal(uint64_t recording_key, simpler::dfx::credit::Reservation &bank);
 
     /**
      * Device pointer to the DepGenDataHeader. Set kernel_args.dep_gen_data_base
@@ -420,7 +420,7 @@ public:
     uint64_t total_collected() const { return total_collected_; }
 
     /**
-     * Every run whose records this collector holds, keyed by run epoch, each
+     * Every run whose records this collector holds, keyed by recording key, each
      * run's records contiguous and in arrival order.
      *
      * Records are grouped rather than flattened because a buffer's identity is
@@ -438,8 +438,8 @@ public:
      * Three cases, and the distinction matters because a window with no records
      * is not the same as a window whose contents are ambiguous:
      *
-     *   - one run  — that run's records, and its epoch through @p run_epoch_out.
-     *   - no run   — an **empty** span, epoch 0. A run that submitted nothing
+     *   - one run  — that run's records, and its recording key through @p recording_key_out.
+     *   - no run   — an **empty** span, key 0. A run that submitted nothing
      *                has an empty graph, not a missing one, and the replay
      *                writer accepts `num_records == 0` to emit exactly that.
      *   - several  — nullptr. One path names one graph, so the caller cannot
@@ -482,7 +482,7 @@ public:
      * where an over-lenient one would retry until its deadline.
      */
     bool run_begin(
-        uint64_t run_epoch, const std::string &output_prefix, simpler::dfx::runs::AdmissionRefusal *why = nullptr
+        uint64_t recording_key, const std::string &output_prefix, simpler::dfx::runs::AdmissionRefusal *why = nullptr
     );
 
     /**
@@ -494,10 +494,10 @@ public:
      * quarantined until the existing collector-thread join, and a sticky error
      * is recorded.
      */
-    void run_close(uint64_t run_epoch, bool device_execution_complete);
+    void run_close(uint64_t recording_key, bool device_execution_complete);
 
     /** Give an admitted run's slot back when its launch submitted nothing. */
-    void abandon_run(uint64_t run_epoch);
+    void abandon_run(uint64_t recording_key);
 
     /** Wait for every closed run to be published. False when any run failed. */
     bool flush_retained_runs(int timeout_ms, std::string *error);
@@ -515,7 +515,7 @@ public:
         uint64_t quarantined{0};
         uint64_t host_failures{0};
         uint64_t refused_records{0};
-        uint64_t foreign_epoch_records{0};
+        uint64_t foreign_recording_records{0};
         size_t open_slots{0};
         size_t charged_bytes{0};
         bool has_error{false};
@@ -530,16 +530,16 @@ public:
     /** Shrink the budget to the figure a test needs a charge to be refused at. */
     void shrink_budget_for_test(size_t budget_bytes) { retained_budget_bytes_ = budget_bytes; }
 
-    const std::vector<DepGenRecord> *window_records(uint64_t *run_epoch_out = nullptr) const {
+    const std::vector<DepGenRecord> *window_records(uint64_t *recording_key_out = nullptr) const {
         if (records_by_run_.size() > 1) return nullptr;
         if (records_by_run_.empty()) {
-            if (run_epoch_out != nullptr) {
-                *run_epoch_out = ordinary_execution_.end.has_value() ? ordinary_execution_.end->recording_key : 0;
+            if (recording_key_out != nullptr) {
+                *recording_key_out = ordinary_execution_.end.has_value() ? ordinary_execution_.end->recording_key : 0;
             }
             return &kNoRecords;
         }
         const auto &entry = *records_by_run_.begin();
-        if (run_epoch_out != nullptr) *run_epoch_out = entry.first;
+        if (recording_key_out != nullptr) *recording_key_out = entry.first;
         return &entry.second;
     }
 
@@ -585,7 +585,7 @@ private:
 
     struct Slot {
         SlotState state{SlotState::Free};
-        uint64_t run_epoch{0};
+        uint64_t recording_key{0};
         std::string output_dir;
         // The device bank this run's producer publishes into, held from
         // admission until the host has copied the accounting out of it. Every
@@ -608,15 +608,15 @@ private:
      */
     void note_host_failure(const char *detail) noexcept;
 
-    void run_close_locked_path(uint64_t run_epoch, bool device_execution_complete);
-    void quarantine_locked(uint64_t run_epoch, const char *detail);
+    void run_close_locked_path(uint64_t recording_key, bool device_execution_complete);
+    void quarantine_locked(uint64_t recording_key, const char *detail);
     /** Publish one export: materialize, replay, then link the result into place. */
     int publish_export(simpler::dfx::dep_gen_runs::RunExport &data);
     void writer_loop();
     void ensure_writer_started();
     void stop_writer();
-    /** True while this epoch may still stamp records the collector accepts. */
-    bool epoch_admitted_locked(uint64_t run_epoch) const;
+    /** True while this recording may still stamp records the collector accepts. */
+    bool recording_admitted_locked(uint64_t recording_key) const;
 
     std::function<void()> credit_notifier_;
     simpler::dfx::credit::RunTerminalBanks terminal_banks_{};
@@ -653,7 +653,7 @@ private:
     bool fail_counter_reset_ = false;
 
     // Two locks, one order. `records_mutex_` owns everything the collector
-    // threads write — the retained record store, the open epoch and the
+    // threads write — the retained record store, the open recording and the
     // receive-side counters — because the receive path is the hot one and must
     // never wait on the writer. `retained_mu_` owns the slots, the export
     // queue, the writer state and the stats. A path needing both takes
@@ -663,7 +663,7 @@ private:
     /**
      * One admitted run's own receipts, so two runs can be open at once.
      *
-     * The retained path above recognises a single admitted epoch and files
+     * The retained path above recognises a single admitted recording and files
      * everything else as foreign, which cannot serve a joined pair: the
      * successor's records would be refused as foreign while the predecessor is
      * sealing, and both runs would share one record store. Each entry is
@@ -687,7 +687,7 @@ private:
     ExecutionReceipt ordinary_execution_;
 
     struct RunReceipts {
-        uint64_t run_epoch{0};
+        uint64_t recording_key{0};
         bool open{false};
         simpler::dfx::dep_gen_runs::RecordBlocks records;
         uint64_t received{0};
@@ -697,14 +697,14 @@ private:
     };
     std::array<RunReceipts, simpler::dfx::runs::kMaxOpenEpochs> run_receipts_{};
 
-    /** Claim `run_epoch` its own receipts. False when every entry is in use. */
-    bool open_run_receipts(uint64_t run_epoch);
+    /** Claim `recording_key` its own receipts. False when every entry is in use. */
+    bool open_run_receipts(uint64_t recording_key);
     /** Release one run's receipts without publishing them. */
-    void drop_run_receipts(uint64_t run_epoch);
-    uint64_t retained_epoch_ = 0;
-    bool retained_epoch_open_ = false;
+    void drop_run_receipts(uint64_t recording_key);
+    uint64_t retained_recording_key_ = 0;
+    bool retained_recording_open_ = false;
     uint64_t refused_records_ = 0;
-    uint64_t foreign_epoch_records_ = 0;
+    uint64_t foreign_recording_records_ = 0;
     bool host_clamped_ = false;
     bool reset_unpublished_ = false;
 

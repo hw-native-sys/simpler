@@ -802,7 +802,7 @@ inline int publish_calendar_state(
         if (dump_offset != 0) {
             control->args_dump_offset = dump_offset - layout.control_offset;
             auto *host_dump = region_at<std::byte>(host_base, dump_offset);
-            if (!initialize_calendar_args_dump_image(host_dump, dump, api->run_epoch(), dump_level)) {
+            if (!initialize_calendar_args_dump_image(host_dump, dump, dump_level)) {
                 LOG_ERROR("A5 HBG calendar: could not initialize argument capture");
                 return PTO_RUNTIME_ERR_INTERNAL;
             }

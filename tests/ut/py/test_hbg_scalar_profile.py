@@ -31,7 +31,7 @@ def record(kind, begin, end, depth, **extra):
         "scalar_depth": depth,
         "scalar_calls": 1,
         "task_id": None,
-        "run_epoch": 1,
+        "execution_sequence": 1,
         **extra,
     }
 
@@ -144,7 +144,7 @@ def test_hbg_l3_requires_a_source_tag_even_inside_a_claim():
 
 def test_nested_intervals_conserve_time_without_counting_parents_twice():
     records = [window(), record("scalar_fill_own_slots", 15, 35, 1), record("scalar_atomic_cas", 20, 25, 2)]
-    kernels = [{"start_cycles": 40, "end_cycles": 80, "run_epoch": 1, "task_id": 7}]
+    kernels = [{"start_cycles": 40, "end_cycles": 80, "execution_sequence": 1, "task_id": 7}]
     result = partition(records, kernels)
     assert result["window_cycles"] == 90
     assert result["kernel_cycles"] == 40
@@ -190,12 +190,12 @@ def test_kernel_join_is_scoped_to_worker_and_run():
         "scheduler_id": 3,
         "capture": {"committed": 1, "dropped": 0, "truncated": False},
     }
-    rows = [[2, 7, 0, 30, 40, 0, 1], [1, 7, 0, 20, 60, 0, 1], [2, 7, 0, 50, 80, 0, 2]]
-    profiles = analyze_streams([[window()]], [stream], rows)
+    rows = [[2, 7, 0, 30, 40, 0], [1, 7, 0, 20, 60, 0]]
+    profiles = analyze_streams([[window()]], [stream], rows, sequence=1)
     assert profiles[0]["kernel_cycles"] == 10
     stream["capture"]["dropped"] = 1
     stream["capture"]["truncated"] = True
-    partial = analyze_streams([[window()]], [stream], rows)[0]
+    partial = analyze_streams([[window()]], [stream], rows, sequence=1)[0]
     assert not partial["complete"]
     assert not partial["exclusive"]
     assert "exclusive_cycles" not in partial
@@ -281,14 +281,13 @@ def test_common_converter_draws_one_typed_scalar_hierarchy(tmp_path, level):
     assert data["scalar_profiles"][0]["window_cycles"] == 90
 
 
-def test_kernel_labels_follow_worker_registration_and_epoch():
-    windows = [window(), {**window(), "run_epoch": 2}]
+def test_kernel_labels_follow_worker_registration_and_sequence():
     metadata = [
         {
             "producer": "aicore",
             "worker_id": 2,
             "scheduler_id": 2,
-            "capture": {"committed": 2, "dropped": 0, "truncated": False},
+            "capture": {"committed": 1, "dropped": 0, "truncated": False},
         },
         {
             "producer": "aicore",
@@ -297,14 +296,16 @@ def test_kernel_labels_follow_worker_registration_and_epoch():
             "capture": {"committed": 1, "dropped": 0, "truncated": False},
         },
     ]
-    tasks = [[2, 7, 4, 40, 50, 0, 1], [2, 7, 4, 40, 50, 0, 2], [3, 7, 4, 40, 50, 0, 1]]
-    profiles = analyze_streams([windows, [window()]], metadata, tasks)
+    tasks = [[2, 7, 4, 40, 50, 0], [3, 7, 4, 40, 50, 0]]
+    profiles = analyze_streams([[window()]], metadata[:1], tasks[:1], sequence=1)
+    profiles.extend(analyze_streams([[window()]], metadata[:1], tasks[:1], sequence=2))
+    profiles.extend(analyze_streams([[window()]], metadata[1:], tasks[1:], sequence=1))
     for profile in profiles:
         for row in profile["rows"]:
             row.update(start_time_us=row["start_cycles"], end_time_us=row["end_cycles"])
     labels = {(1, 2, 4): "q_aic(t7) [b0]", (2, 2, 4): "q_aic(t7) [b1]", (1, 3, 4): "q_aiv(t7) [b0]"}
     events = trace_events(profiles, pid=2, tid_base=30000, display=str, kernel_labels=labels)
-    assert [(e["tid"], e["args"]["run_epoch"], e["name"]) for e in events if e["ph"] == "X"] == [
+    assert [(e["tid"], e["args"]["execution_sequence"], e["name"]) for e in events if e["ph"] == "X"] == [
         (30020, 1, "EXECUTE · q_aic(t7) [b0]"),
         (30020, 2, "EXECUTE · q_aic(t7) [b1]"),
         (30030, 1, "EXECUTE · q_aiv(t7) [b0]"),
@@ -421,7 +422,7 @@ def test_compact_trace_keeps_every_interval_and_raw_source_unchanged(tmp_path):
         assert (row["ts"], row["dur"], row["pid"], row["tid"]) == (event["ts"], event["dur"], 2, 30000)
         assert row["args"] == {"rank": 0}
     lane = shown["metadata"]["scalar_detail_display"]["lanes"][0]
-    assert lane == {"pid": 2, "tid": 30000, "run_epochs": [1], "capture_complete_values": [True]}
+    assert lane == {"pid": 2, "tid": 30000, "execution_sequences": [1], "capture_complete_values": [True]}
     assert plain.stat().st_size < len(json.dumps(source, indent=2)) / 2
     assert zipped.stat().st_size < plain.stat().st_size / 4
 
@@ -434,11 +435,11 @@ def test_compact_trace_retains_per_event_identity_when_runs_share_a_lane(tmp_pat
             "name": "atomicCAS: return ready",
             "pid": 2,
             "tid": 30000,
-            "ts": epoch * 10,
+            "ts": sequence * 10,
             "dur": 1,
-            "args": {"run_epoch": epoch, "capture_complete": True, "scalar_calls": 1},
+            "args": {"execution_sequence": sequence, "capture_complete": True, "scalar_calls": 1},
         }
-        for epoch in (1, 2)
+        for sequence in (1, 2)
     ]
     task = {
         "ph": "X",
@@ -447,12 +448,12 @@ def test_compact_trace_retains_per_event_identity_when_runs_share_a_lane(tmp_pat
         "tid": 0,
         "ts": 0,
         "dur": 1,
-        "args": {"task_id": 7, "run_epoch": 1},
+        "args": {"task_id": 7, "execution_sequence": 1},
     }
     path = tmp_path / "trace.json"
     _atomic_json(path, {"traceEvents": [*events, task]})
     shown = json.loads(path.read_text())
-    assert [row["args"]["run_epoch"] for row in shown["traceEvents"][:2]] == [1, 2]
+    assert [row["args"]["execution_sequence"] for row in shown["traceEvents"][:2]] == [1, 2]
     assert shown["traceEvents"][2] == task
 
 

@@ -32,7 +32,7 @@ def capture(tmp_path, monkeypatch):
         dict(
             task_id=0,
             core_type=kind,
-            run_epoch=1,
+            execution_sequence=1,
             start_time_us=1,
             end_time_us=3,
             block_idx=block,
@@ -46,7 +46,7 @@ def capture(tmp_path, monkeypatch):
         dict(
             task_id=2,
             core_type="aiv",
-            run_epoch=1,
+            execution_sequence=1,
             start_time_us=4,
             end_time_us=5,
             block_idx=0,
@@ -73,16 +73,16 @@ def test_valid_mixed_capture_with_dummy_join(tmp_path, monkeypatch):
     assert runner.validate_task_capture(raw, deps, 1)[2]["physical_tasks"] == 5
 
 
-@pytest.mark.parametrize("mutation", ["wrong_lane", "old_epoch", "all_zero_epoch", "dummy_early_consumer"])
+@pytest.mark.parametrize("mutation", ["wrong_lane", "old_sequence", "all_zero_sequence", "dummy_early_consumer"])
 def test_same_count_corruption_cannot_pass_capture_validation(tmp_path, monkeypatch, mutation):
     raw, deps, rows = capture(tmp_path, monkeypatch)
     if mutation == "wrong_lane":
         rows[1]["core_type"] = "aic"
-    elif mutation == "old_epoch":
-        rows[0]["run_epoch"] = 2
-    elif mutation == "all_zero_epoch":
+    elif mutation == "old_sequence":
+        rows[0]["execution_sequence"] = 2
+    elif mutation == "all_zero_sequence":
         for row in rows:
-            row["run_epoch"] = 0
+            row["execution_sequence"] = 0
     else:
         rows[-1]["start_time_us"] = 2
     with pytest.raises(ValueError):

@@ -21,13 +21,9 @@
  * that transition. The only accounting a reader can attribute is one the
  * producer itself stamps with the run identity it was executing under.
  *
- * `run_epoch` is that identity and the whole validity test. Zero means "no
- * snapshot": it is the initialized state and no live run carries it
- * (`device_run_result.h` uses `run_epoch != 0` the same way). There is no
- * separate ready flag, because a second field would imply a publication
- * protocol this record does not provide — the producer writes the counters
- * first and the epoch last, and a reader that sees its own epoch therefore sees
- * settled counters.
+ * A nonzero recording key identifies the snapshot owner. Producers write
+ * counters before the key. The host reads the bank after producers stop.
+ * Each execution within a recording has separate DFX execution-end evidence.
  *
  * Scope: ArgsDump, PMU, ScopeStats and DepGen. The swimlane has its own
  * `ChipSwimlaneRunTerminal`, whose producer set is the AICore/AICPU task and
@@ -117,7 +113,7 @@ static inline uint32_t diagnostic_terminal_note_payload(uint32_t note) { return 
  * producer's flush write back a stale copy of the other's.
  */
 struct DiagnosticRunTerminal {
-    volatile uint64_t run_epoch;                // 8  — 0 = no snapshot in this entry
+    volatile uint64_t recording_key;            // 8  — 0 = no snapshot in this entry
     volatile uint32_t total;                    // 4  — every record the producer appended
     volatile uint32_t dropped;                  // 4  — appended but not deliverable
     volatile uint32_t published_records;        // 4  — records inside committed buffers
@@ -259,11 +255,11 @@ diagnostic_terminal_entry(volatile DiagnosticRunTerminal *banks, int producers, 
 /**
  * Clear one entry so a reader attributes nothing to it.
  *
- * The identity goes first: an entry whose epoch is already zero cannot be
+ * The identity goes first: an entry whose key is already zero cannot be
  * mistaken for a snapshot however the rest of the line is observed.
  */
 inline void diagnostic_terminal_reset(volatile DiagnosticRunTerminal *entry) {
-    entry->run_epoch = 0;
+    entry->recording_key = 0;
     entry->total = 0;
     entry->dropped = 0;
     entry->published_records = 0;
@@ -284,11 +280,11 @@ inline void diagnostic_terminal_reset(volatile DiagnosticRunTerminal *entry) {
  * stores, barrier and flush have finished before that read, and the run's
  * reservation prevents bank reuse until the host has copied it. Sharing a cache
  * line does not make these stores atomic. Failed runs are discarded unread even
- * when their producers are proved stopped; epoch is not a live publication flag.
+ * when their producers are proved stopped; the key is not a live publication flag.
  */
 inline void
 diagnostic_terminal_store_counts(volatile DiagnosticRunTerminal *entry, const DiagnosticRunTerminalCounts *counts) {
-    entry->run_epoch = 0;
+    entry->recording_key = 0;
     entry->total = counts->total;
     entry->dropped = counts->dropped;
     entry->published_records = counts->published_records;
@@ -301,8 +297,8 @@ diagnostic_terminal_store_counts(volatile DiagnosticRunTerminal *entry, const Di
 }
 
 /** Stamp the identity checked in the completed run's snapshot. */
-inline void diagnostic_terminal_commit(volatile DiagnosticRunTerminal *entry, uint64_t run_epoch) {
-    entry->run_epoch = run_epoch;
+inline void diagnostic_terminal_commit(volatile DiagnosticRunTerminal *entry, uint64_t recording_key) {
+    entry->recording_key = recording_key;
 }
 
 /**
@@ -319,9 +315,9 @@ inline void diagnostic_terminal_commit(volatile DiagnosticRunTerminal *entry, ui
  * at its close. The claim is deliberately `counts_unknown`: until the close
  * overwrites it, this participant has published no arithmetic anyone may use,
  * which is exactly the state of a producer killed mid-run. A producer that
- * never ran leaves epoch zero and is not a participant at all.
+ * never ran leaves key zero and is not a participant at all.
  */
-inline void diagnostic_terminal_claim(volatile DiagnosticRunTerminal *entry, uint64_t run_epoch) {
+inline void diagnostic_terminal_claim(volatile DiagnosticRunTerminal *entry, uint64_t recording_key) {
     DiagnosticRunTerminalCounts counts;
     counts.total = 0;
     counts.dropped = 0;
@@ -339,7 +335,7 @@ inline void diagnostic_terminal_claim(volatile DiagnosticRunTerminal *entry, uin
     // claim, and the close leaves whatever was written untouched.
     entry->producer_note = 0;
     entry->producer_note_close = 0;
-    diagnostic_terminal_commit(entry, run_epoch);
+    diagnostic_terminal_commit(entry, recording_key);
 }
 
 #ifdef __cplusplus

@@ -261,7 +261,7 @@ TEST(DiagnosticRollbackNotificationTest, ARestoringUndoWakesNobody) {
 
     const DfxRunConfig dfx = scope_stats_only(root.base / "attempt");
     const auto metadata = runner.recording_metadata();
-    ASSERT_EQ(runner.start_shared_collectors_for_run(dfx, 5200, metadata), 0) << "the attempt was not admitted at all";
+    ASSERT_EQ(runner.start_shared_collectors_for_run(dfx, metadata), 0) << "the attempt was not admitted at all";
     ASSERT_FALSE(runner.owner_holds_nothing()) << "an admitted run left the owner reading as idle";
 
     const uint64_t before = runner.credit_generation();
@@ -291,7 +291,7 @@ TEST(DiagnosticRollbackNotificationTest, AnUndoThatQuarantinedThisRunPublishesIt
 
     const DfxRunConfig dfx = args_dump_only(root.base / "attempt");
     const auto metadata = runner.recording_metadata();
-    ASSERT_EQ(runner.start_shared_collectors_for_run(dfx, 5320, metadata), 0) << "the attempt was not admitted at all";
+    ASSERT_EQ(runner.start_shared_collectors_for_run(dfx, metadata), 0) << "the attempt was not admitted at all";
     // Joining the reader shards is what makes the withdrawal unprovable: no
     // shard is left to acknowledge that it dropped its reference, exactly as
     // `AnUnprovableWithdrawalQuarantinesAndPublishesItsFailure` arranges it for
@@ -324,7 +324,7 @@ TEST(DiagnosticRollbackNotificationTest, AnUndoTheWriterAlreadyOwnsThisRunPublis
 
     const DfxRunConfig dfx = args_dump_only(root.base / "attempt");
     const auto metadata = runner.recording_metadata();
-    ASSERT_EQ(runner.start_shared_collectors_for_run(dfx, 5300, metadata), 0) << "the attempt was not admitted at all";
+    ASSERT_EQ(runner.start_shared_collectors_for_run(dfx, metadata), 0) << "the attempt was not admitted at all";
     // `device_execution_complete=false` is the cheap close: it reads nothing
     // device-side, and it installs the writer's target exactly as the proved
     // one does, which is the state under test here. The stop proof is withheld
@@ -360,7 +360,7 @@ TEST(DiagnosticRollbackNotificationTest, TheSameUndoBeforeTheWriterTakesTheRunWa
 
     const DfxRunConfig dfx = args_dump_only(root.base / "attempt");
     const auto metadata = runner.recording_metadata();
-    ASSERT_EQ(runner.start_shared_collectors_for_run(dfx, 5310, metadata), 0);
+    ASSERT_EQ(runner.start_shared_collectors_for_run(dfx, metadata), 0);
 
     const uint64_t before = runner.credit_generation();
     runner.undo_admission_attempt(dfx, metadata.dfx_recording_key);
@@ -374,7 +374,7 @@ TEST(DiagnosticRollbackNotificationTest, TheSameUndoBeforeTheWriterTakesTheRunWa
     // different refusal from the one being measured here.
     const DfxRunConfig next = args_dump_only(root.base / "next-attempt");
     const auto next_metadata = runner.recording_metadata();
-    ASSERT_EQ(runner.start_shared_collectors_for_run(next, 5311, next_metadata), 0)
+    ASSERT_EQ(runner.start_shared_collectors_for_run(next, next_metadata), 0)
         << "the withdrawn slot was not available to the next attempt";
     runner.undo_admission_attempt(next, next_metadata.dfx_recording_key);
 
@@ -474,8 +474,7 @@ TEST(DiagnosticRollbackNotificationTest, OrdinaryPmuDestinationRefusalStopsBefor
     CallConfig config;
     config.enable_pmu = static_cast<int>(PmuEventType::MEMORY);
     std::snprintf(config.output_prefix, sizeof(config.output_prefix), "%s", refused.c_str());
-    const int rc =
-        runner.start_shared_collectors_for_run(DfxRunConfig::from(config), 5401, runner.recording_metadata());
+    const int rc = runner.start_shared_collectors_for_run(DfxRunConfig::from(config), runner.recording_metadata());
     EXPECT_NE(rc, 0);
     EXPECT_FALSE(runner.pmu_readers_started());
     EXPECT_TRUE(fs::is_directory(refused / "pmu.collection.json"));
@@ -493,7 +492,7 @@ TEST(DiagnosticRollbackNotificationTest, OrdinaryPmuAcceptedDestinationStartsRea
     CallConfig config;
     config.enable_pmu = static_cast<int>(PmuEventType::MEMORY);
     std::snprintf(config.output_prefix, sizeof(config.output_prefix), "%s", root.base.c_str());
-    EXPECT_EQ(runner.start_shared_collectors_for_run(DfxRunConfig::from(config), 5402, runner.recording_metadata()), 0);
+    EXPECT_EQ(runner.start_shared_collectors_for_run(DfxRunConfig::from(config), runner.recording_metadata()), 0);
     EXPECT_TRUE(runner.pmu_readers_started());
     runner.shut_down_pmu();
 }

@@ -186,7 +186,7 @@ struct DepGenDeviceModule {
         saturating_add(state->published_buffer_count, 1);
     }
     static void on_pop_success(Context, State *state, Buffer *buffer) {
-        buffer->run_epoch = simpler::dfx::device_execution::recording_key();
+        buffer->recording_key = simpler::dfx::device_execution::recording_key();
         buffer->execution_sequence = simpler::dfx::device_execution::sequence();
         buffer->local_seq = state->current_buf_seq;
     }
@@ -270,7 +270,7 @@ void dep_gen_aicpu_init() {
     if (retained != 0) {
         DepGenBuffer *buf = reinterpret_cast<DepGenBuffer *>(retained);
         buf->count = 0;
-        buf->run_epoch = simpler::dfx::device_execution::recording_key();
+        buf->recording_key = simpler::dfx::device_execution::recording_key();
         buf->execution_sequence = simpler::dfx::device_execution::sequence();
         buf->local_seq = 0;
         wmb();

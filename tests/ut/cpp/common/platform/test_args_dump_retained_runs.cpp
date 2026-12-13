@@ -38,7 +38,6 @@
 #include <vector>
 
 #include "aicpu/args_dump_aicpu.h"
-#include "aicpu/device_run_result_base_aicpu.h"
 #include "aicpu/dfx_execution_aicpu.h"
 #include "common/args_dump.h"
 #include "common/memory_barrier.h"
@@ -165,7 +164,6 @@ struct RetainedArgsDumpFixture {
     ~RetainedArgsDumpFixture() {
         set_dump_args_enabled(false);
         set_platform_dump_base(0);
-        set_platform_run_result(0, 0);
         simpler::dfx::device_execution::current.recording_key = 0;
         // Ordered teardown, each step idempotent: publish what is left, join the
         // writer and the readers, then free.
@@ -192,7 +190,6 @@ struct RetainedArgsDumpFixture {
 
     /** The device side of one run: init, record `args` tensors, flush. */
     void produce(uint64_t epoch, int args, bool flush_device = true) {
-        set_platform_run_result(/*region_base=*/0, epoch);
         simpler::dfx::device_execution::current.recording_key = epoch;
         dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
         for (int i = 0; i < args; i++)
@@ -240,7 +237,7 @@ struct RetainedArgsDumpFixture {
         auto reset_device = RAIIScopeGuard([] {
             simpler::dfx::device_execution::current = {};
         });
-        set_platform_run_result(0, 91200 + queue.tail);
+
         ASSERT_EQ(
             simpler::dfx::device_execution::begin(
                 reinterpret_cast<uint64_t>(&queue), key, dfx_feature_bit(DfxExecutionFeature::ArgsDump)
@@ -361,7 +358,6 @@ TEST(ArgsDumpRetainedRuns, SuccessorAdmissionDoesNotChangeAPredecessorsSelection
     ASSERT_TRUE(fx.collector.run_begin(298, fx.root.prefix("run-b").string(), DumpArgsLevel::HYBRID));
     for (auto epoch : {297u, 298u}) {
         const auto level = epoch == 297 ? DumpArgsLevel::PARTIAL : DumpArgsLevel::HYBRID;
-        set_platform_run_result(0, epoch);
         simpler::dfx::device_execution::current.recording_key = epoch;
         dump_args_init(/*num_dump_threads=*/1, level);
         EXPECT_EQ(is_dump_args_selective_mode(), level == DumpArgsLevel::PARTIAL);
@@ -580,7 +576,6 @@ TEST(ArgsDumpRetainedRuns, ABudgetRefusedPayloadKeepsItsMetadataAndFailsTheFlush
     RetainedArgsDumpFixture fx("budget-refused", simpler::dfx::runs::kMinWorkingSetBytes + (1u << 20));
 
     ASSERT_TRUE(fx.begin(801, fx.root.prefix("run-a")));
-    set_platform_run_result(/*region_base=*/0, 801);
     simpler::dfx::device_execution::current.recording_key = 801;
     dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
     // One tensor whose payload is twice the whole working set, so no ordering
@@ -698,7 +693,6 @@ TEST(ArgsDumpRetainedRuns, FinalizeCarriesAFailureTheEarlierFlushAlreadyReported
     set_platform_dump_base(reinterpret_cast<uint64_t>(shm));
 
     ASSERT_TRUE(collector.run_begin(1101, root.prefix("run-a").string(), DumpArgsLevel::FULL));
-    set_platform_run_result(/*region_base=*/0, 1101);
     simpler::dfx::device_execution::current.recording_key = 1101;
     dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
     dump_args_flush(kLane);
@@ -709,7 +703,6 @@ TEST(ArgsDumpRetainedRuns, FinalizeCarriesAFailureTheEarlierFlushAlreadyReported
 
     set_dump_args_enabled(false);
     set_platform_dump_base(0);
-    set_platform_run_result(0, 0);
     simpler::dfx::device_execution::current.recording_key = 0;
     collector.finish_retained_runs();
     collector.stop();
@@ -742,7 +735,6 @@ TEST(ArgsDumpRetainedRuns, RetentionOffKeepsTheSingleRunOutput) {
 
     collector.begin_run(root.prefix("run-a").string(), DumpArgsLevel::FULL, 1201);
     std::vector<int32_t> tensor(kTensorElements, 3);
-    set_platform_run_result(/*region_base=*/0, 1201);
     simpler::dfx::device_execution::current.recording_key = 1201;
     dump_args_init(/*num_dump_threads=*/1, DumpArgsLevel::FULL);
     ArgsDumpInfo info{};
@@ -784,7 +776,6 @@ TEST(ArgsDumpRetainedRuns, RetentionOffKeepsTheSingleRunOutput) {
 
     set_dump_args_enabled(false);
     set_platform_dump_base(0);
-    set_platform_run_result(0, 0);
     simpler::dfx::device_execution::current.recording_key = 0;
     collector.stop();
     EXPECT_EQ(collector.finalize(nullptr, retained_free), 0);

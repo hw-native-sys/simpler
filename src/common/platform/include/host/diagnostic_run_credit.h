@@ -192,7 +192,7 @@ public:
     CreditKind kind() const noexcept { return kind_; }
     size_t index() const noexcept { return index_; }
     uint64_t generation() const noexcept { return generation_; }
-    uint64_t run_epoch() const noexcept { return run_epoch_; }
+    uint64_t recording_key() const noexcept { return recording_key_; }
 
     /** True when this token was issued by `pool` for `kind`, and is current. */
     bool issued_by(const RunCredits *pool, CreditKind kind) const noexcept;
@@ -215,13 +215,13 @@ private:
     friend class RunCredits;
 
     Reservation(
-        RunCredits *pool, CreditKind kind, size_t index, uint64_t generation, uint64_t run_epoch, uint64_t ticket
+        RunCredits *pool, CreditKind kind, size_t index, uint64_t generation, uint64_t recording_key, uint64_t ticket
     ) :
         pool_(pool),
         kind_(kind),
         index_(index),
         generation_(generation),
-        run_epoch_(run_epoch),
+        recording_key_(recording_key),
         ticket_(ticket) {}
 
     void steal(Reservation &other) noexcept {
@@ -229,7 +229,7 @@ private:
         kind_ = other.kind_;
         index_ = other.index_;
         generation_ = other.generation_;
-        run_epoch_ = other.run_epoch_;
+        recording_key_ = other.recording_key_;
         ticket_ = other.ticket_;
         other.pool_ = nullptr;
     }
@@ -238,7 +238,7 @@ private:
     CreditKind kind_{CreditKind::TerminalBank};
     size_t index_{0};
     uint64_t generation_{0};
-    uint64_t run_epoch_{0};
+    uint64_t recording_key_{0};
     uint64_t ticket_{0};
 };
 
@@ -263,12 +263,14 @@ public:
      * The returned index is a bank, not an execution resource index: a run's
      * bank is found by the identity that owns it.
      */
-    Reservation reserve_terminal_bank(uint64_t run_epoch) noexcept {
-        return grant(CreditKind::TerminalBank, run_epoch);
+    Reservation reserve_terminal_bank(uint64_t recording_key) noexcept {
+        return grant(CreditKind::TerminalBank, recording_key);
     }
 
     /** Reserve the host storage this run's artifact is written from. */
-    Reservation reserve_output_slot(uint64_t run_epoch) noexcept { return grant(CreditKind::OutputSlot, run_epoch); }
+    Reservation reserve_output_slot(uint64_t recording_key) noexcept {
+        return grant(CreditKind::OutputSlot, recording_key);
+    }
 
     size_t banks_in_use() const noexcept { return banks_.in_use(); }
     size_t slots_in_use() const noexcept { return slots_.in_use(); }
@@ -349,7 +351,7 @@ private:
      * after the claim left open, where a reset could advance and sweep between
      * them and still hand back a token stamped with the current generation.
      */
-    Reservation grant(CreditKind kind, uint64_t run_epoch) noexcept {
+    Reservation grant(CreditKind kind, uint64_t recording_key) noexcept {
         auto refuse = [&](CreditKind refused) {
             if (refused == CreditKind::TerminalBank) {
                 bank_refusals_.fetch_add(1, std::memory_order_relaxed);
@@ -382,7 +384,7 @@ private:
             }
             return refuse(kind);
         }
-        return {this, kind, index, entry >> 1, run_epoch, ticket};
+        return {this, kind, index, entry >> 1, recording_key, ticket};
     }
 
     bool give_back(CreditKind kind, size_t index, uint64_t generation, uint64_t ticket) noexcept {
@@ -477,7 +479,7 @@ struct ProducerNote {
  * something, from a bank the caller has already copied.
  *
  * Identity is the same filter the reconciliation uses, and it is applied here
- * again rather than inherited: an entry carrying another epoch is another run's
+ * again rather than inherited: an entry carrying another recording key is another run's
  * and is not read. Nothing is summed and nothing is allocated — the caller
  * supplies the bound, which exists because a reader quoting every producer of a
  * fully occupied device is not a bounded line.
@@ -485,13 +487,13 @@ struct ProducerNote {
  * @return how many entries were written, never more than `capacity`.
  */
 inline int collect_producer_notes(
-    const DiagnosticRunTerminal *entries, int stride, uint64_t run_epoch, ProducerNote *out, int capacity
+    const DiagnosticRunTerminal *entries, int stride, uint64_t recording_key, ProducerNote *out, int capacity
 ) {
-    if (entries == nullptr || out == nullptr || stride <= 0 || capacity <= 0 || run_epoch == 0) return 0;
+    if (entries == nullptr || out == nullptr || stride <= 0 || capacity <= 0 || recording_key == 0) return 0;
     int filled = 0;
     for (int i = 0; i < stride && filled < capacity; ++i) {
         const DiagnosticRunTerminal &entry = entries[i];
-        if (entry.run_epoch != run_epoch) continue;
+        if (entry.recording_key != recording_key) continue;
         if (entry.total == 0) continue;
         out[filled].producer = i;
         out[filled].note = entry.producer_note;
@@ -540,15 +542,16 @@ inline int collect_producer_notes(
  * @param entries   this run's bank, indexed by producer
  * @param stride    entries in that bank, the platform maximum it was sized by
  * @param expected  participants this run brought up, occupying `[0, expected)`
- * @param run_epoch the identity every expected entry must carry
+ * @param recording_key the identity every expected entry must carry
  * @param received  records the host took delivery of for this run
  */
-inline RunReconciliation
-reconcile_run(const DiagnosticRunTerminal *entries, int stride, int expected, uint64_t run_epoch, uint64_t received) {
+inline RunReconciliation reconcile_run(
+    const DiagnosticRunTerminal *entries, int stride, int expected, uint64_t recording_key, uint64_t received
+) {
     RunReconciliation out;
     out.received = received;
     out.expected_producers = expected;
-    if (entries == nullptr || stride <= 0 || expected <= 0 || expected > stride || run_epoch == 0) {
+    if (entries == nullptr || stride <= 0 || expected <= 0 || expected > stride || recording_key == 0) {
         out.verdict = simpler::dfx::runs::Verdict::CutUnknown;
         out.counts_unknown = true;
         out.missing_producers = expected > 0 ? expected : 0;
@@ -557,12 +560,12 @@ reconcile_run(const DiagnosticRunTerminal *entries, int stride, int expected, ui
 
     bool unusable = false;
     // The whole array, because identity is the filter: a participant is an
-    // entry carrying this run's epoch, wherever the device placed it, and an
+    // entry carrying this recording's key, wherever the device placed it, and an
     // entry carrying another is a different run's or an unused slot. Scanning a
     // prefix instead would make the host's dimension decide who counted.
     for (int i = 0; i < stride; ++i) {
         const DiagnosticRunTerminal &entry = entries[i];
-        if (entry.run_epoch != run_epoch) continue;
+        if (entry.recording_key != recording_key) continue;
         out.terminal_seen = true;
         out.reported_producers++;
 

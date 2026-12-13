@@ -67,13 +67,13 @@ void ScopeStatsCollector::note_host_failure(const char *detail) noexcept {
     stats_.host_failures++;
 }
 
-void ScopeStatsCollector::report_foreign_epoch_records() noexcept {
+void ScopeStatsCollector::report_foreign_recording_records() noexcept {
     uint64_t lost = 0;
     {
         std::scoped_lock records(records_mutex_);
-        if (!foreign_epoch_pending_report_) return;
-        foreign_epoch_pending_report_ = false;
-        lost = foreign_epoch_records_;
+        if (!foreign_recording_pending_report_) return;
+        foreign_recording_pending_report_ = false;
+        lost = foreign_recording_records_;
     }
     // Outside the receive path's lock, because the error channel takes
     // `retained_mu_`. Sticky for the runner's life: records that name no
@@ -152,25 +152,25 @@ bool ScopeStatsCollector::recover_unpublished_buffer_checked() {
 // ---------------------------------------------------------------------------
 
 bool ScopeStatsCollector::run_begin(
-    uint64_t run_epoch, const std::string &output_prefix, simpler::dfx::runs::AdmissionRefusal *why,
+    uint64_t recording_key, const std::string &output_prefix, simpler::dfx::runs::AdmissionRefusal *why,
     const scope_runs::CapacityMetadata *capacities
 ) {
     if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Fatal;
     if (!retain_across_runs_) return false;
-    return open_run_slot(run_epoch, output_prefix, why, capacities, false);
+    return open_run_slot(recording_key, output_prefix, why, capacities, false);
 }
 
 bool ScopeStatsCollector::begin_recorded_window(
-    uint64_t run_epoch, const std::string &output_prefix, const scope_runs::CapacityMetadata &capacities
+    uint64_t recording_key, const std::string &output_prefix, const scope_runs::CapacityMetadata &capacities
 ) {
-    if (recorded_window_open(run_epoch)) return false;
-    return open_run_slot(run_epoch, output_prefix, nullptr, &capacities, true);
+    if (recorded_window_open(recording_key)) return false;
+    return open_run_slot(recording_key, output_prefix, nullptr, &capacities, true);
 }
 
-bool ScopeStatsCollector::recorded_window_open(uint64_t run_epoch) const {
+bool ScopeStatsCollector::recorded_window_open(uint64_t recording_key) const {
     std::lock_guard<std::mutex> lock(retained_mu_);
     for (const auto &slot : slots_)
-        if (slot.recorded_window && slot.run_epoch == run_epoch && slot.state == SlotState::Open) return true;
+        if (slot.recorded_window && slot.recording_key == recording_key && slot.state == SlotState::Open) return true;
     return false;
 }
 
@@ -187,12 +187,12 @@ int ScopeStatsCollector::close_execution_window(uint64_t key) {
     // The last-use fence and service drain precede this check. Any remaining
     // handoff has no matching END and must never leak into another recording.
     quiesce();
-    report_foreign_epoch_records();
+    report_foreign_recording_records();
     bool orphan = false;
     {
         std::lock_guard<std::mutex> lock(records_mutex_);
         for (const auto &entry : run_receipts_)
-            if (entry.open && entry.run_epoch == key) orphan = !entry.executions.empty();
+            if (entry.open && entry.recording_key == key) orphan = !entry.executions.empty();
     }
     if (orphan) note_host_failure("Scope Stats buffers have no matching execution end");
     abandon_run(key);
@@ -206,28 +206,28 @@ bool ScopeStatsCollector::settle_execution_end(uint64_t key, const DfxExecutionE
     {
         std::lock_guard<std::mutex> lock(retained_mu_);
         for (auto &slot : slots_) {
-            if (slot.state != SlotState::Open || slot.run_epoch != key) continue;
+            if (slot.state != SlotState::Open || slot.recording_key != key) continue;
             if (slot.recorded_window) return false;
             if (!slot.program_execution_end) slot.program_execution_end = end;
             return slot.program_execution_end->execution_sequence == end.execution_sequence;
         }
     }
     std::lock_guard<std::mutex> lock(records_mutex_);
-    if (!ordinary_run_epoch_ || *ordinary_run_epoch_ != key) return false;
+    if (!ordinary_recording_key_ || *ordinary_recording_key_ != key) return false;
     if (!ordinary_execution_end_) ordinary_execution_end_ = end;
     return ordinary_execution_end_->execution_sequence == end.execution_sequence;
 }
 
-int ScopeStatsCollector::close_recorded_window(uint64_t run_epoch) {
+int ScopeStatsCollector::close_recorded_window(uint64_t recording_key) {
     {
         std::lock_guard<std::mutex> lock(retained_mu_);
         for (const auto &slot : slots_)
-            if (slot.recorded_window && slot.run_epoch == run_epoch && slot.state == SlotState::Quarantined)
+            if (slot.recorded_window && slot.recording_key == recording_key && slot.state == SlotState::Quarantined)
                 return PTO_RUNTIME_ERR_INTERNAL;
     }
-    if (!recorded_window_open(run_epoch)) return 0;
+    if (!recorded_window_open(recording_key)) return 0;
     try {
-        run_close_locked_path(run_epoch, true);
+        run_close_locked_path(recording_key, true);
     } catch (...) {
         note_host_failure("closing a recorded collection window failed");
     }
@@ -236,19 +236,21 @@ int ScopeStatsCollector::close_recorded_window(uint64_t run_epoch) {
     // a drained device pool live again. Zero is resource settlement, not export.
     std::lock_guard<std::mutex> lock(retained_mu_);
     for (const auto &slot : slots_)
-        if (slot.recorded_window && slot.run_epoch == run_epoch &&
+        if (slot.recorded_window && slot.recording_key == recording_key &&
             (slot.state == SlotState::Open || slot.state == SlotState::Quarantined))
             return PTO_RUNTIME_ERR_INTERNAL;
     return 0;
 }
 
 bool ScopeStatsCollector::open_run_slot(
-    uint64_t run_epoch, const std::string &output_prefix, simpler::dfx::runs::AdmissionRefusal *why,
+    uint64_t recording_key, const std::string &output_prefix, simpler::dfx::runs::AdmissionRefusal *why,
     const scope_runs::CapacityMetadata *capacities, bool recorded_window
 ) {
     if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Fatal;
     if ((recorded_window || terminal_banks_.opened()) && (capacities == nullptr || !capacities->complete())) {
-        LOG_ERROR("scope_stats: run %llu has no bound capacity metadata", static_cast<unsigned long long>(run_epoch));
+        LOG_ERROR(
+            "scope_stats: run %llu has no bound capacity metadata", static_cast<unsigned long long>(recording_key)
+        );
         return false;
     }
     if (shm_host_ == nullptr) {
@@ -279,7 +281,7 @@ bool ScopeStatsCollector::open_run_slot(
         if (quarantine_held_) {
             LOG_ERROR(
                 "scope_stats: run %llu is refused, a run whose completion could not be proved still holds its records",
-                static_cast<unsigned long long>(run_epoch)
+                static_cast<unsigned long long>(recording_key)
             );
             return false;
         }
@@ -294,7 +296,7 @@ bool ScopeStatsCollector::open_run_slot(
             if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Capacity;
             LOG_ERROR(
                 "scope_stats: run %llu is refused, both unpublished export slots are in use",
-                static_cast<unsigned long long>(run_epoch)
+                static_cast<unsigned long long>(recording_key)
             );
             return false;
         }
@@ -311,28 +313,28 @@ bool ScopeStatsCollector::open_run_slot(
         }
         slots_[free_slot].state = SlotState::Open;
         slots_[free_slot].recorded_window = recorded_window;
-        slots_[free_slot].run_epoch = run_epoch;
+        slots_[free_slot].recording_key = recording_key;
         if (capacities != nullptr) slots_[free_slot].capacities = *capacities;
         // The bank this run's producer publishes into. Refusing here fails the
         // run before anything reaches the device, which is the same rule the
         // output slot above follows: a run that cannot be accounted for must
         // not run with diagnostics rather than run unaccounted.
         if (!recorded_window && terminal_banks_.opened()) {
-            slots_[free_slot].terminal_bank = terminal_banks_.reserve(run_epoch);
+            slots_[free_slot].terminal_bank = terminal_banks_.reserve(recording_key);
             if (!slots_[free_slot].terminal_bank.held()) {
                 slots_[free_slot] = Slot{};
                 lk.unlock();
                 if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Capacity;
                 LOG_ERROR(
                     "scope_stats: run %llu is refused, every per-run terminal bank is in use",
-                    static_cast<unsigned long long>(run_epoch)
+                    static_cast<unsigned long long>(recording_key)
                 );
                 return false;
             }
         }
         admitted = free_slot;
     }
-    const bool live = recorded_window && (run_epoch & DFX_RECORDING_KEY_TAG) != 0;
+    const bool live = recorded_window && (recording_key & DFX_RECORDING_KEY_TAG) != 0;
     try {
         // Kernel executions already have a publisher on the DFX service.
         if (!live) ensure_writer_started();
@@ -353,7 +355,7 @@ bool ScopeStatsCollector::open_run_slot(
     // be open. The producer initializes counters and held buffers on-device in
     // both collection modes; host admission only owns the collection window.
     if (recorded_window || terminal_banks_.opened()) {
-        if (!open_run_receipts(run_epoch, live)) {
+        if (!open_run_receipts(recording_key, live)) {
             {
                 std::lock_guard<std::mutex> lk(retained_mu_);
                 slots_[admitted] = Slot{};
@@ -363,24 +365,24 @@ bool ScopeStatsCollector::open_run_slot(
             if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Capacity;
             LOG_ERROR(
                 "scope_stats: run %llu is refused, every per-run receipt store is in use",
-                static_cast<unsigned long long>(run_epoch)
+                static_cast<unsigned long long>(recording_key)
             );
             return false;
         }
         execution_complete_.store(false, std::memory_order_release);
         return true;
     }
-    begin_run(run_epoch, capacities);
+    begin_run(recording_key, capacities);
     return true;
 }
 
-void ScopeStatsCollector::abandon_run(uint64_t run_epoch) {
+void ScopeStatsCollector::abandon_run(uint64_t recording_key) {
     // Outside the lock: the receipts are the receive path's and are released
     // under its own lock, which no path holds together with this one.
-    drop_run_receipts(run_epoch);
+    drop_run_receipts(recording_key);
     std::lock_guard<std::mutex> lk(retained_mu_);
     for (Slot &slot : slots_) {
-        if (slot.state != SlotState::Open || slot.run_epoch != run_epoch) continue;
+        if (slot.state != SlotState::Open || slot.recording_key != recording_key) continue;
         slot = Slot{};
         retained_cv_.notify_all();
         if (credit_notifier_) credit_notifier_();
@@ -388,36 +390,36 @@ void ScopeStatsCollector::abandon_run(uint64_t run_epoch) {
     }
 }
 
-void ScopeStatsCollector::quarantine_locked(uint64_t run_epoch, const char *detail) {
+void ScopeStatsCollector::quarantine_locked(uint64_t recording_key, const char *detail) {
     for (Slot &slot : slots_) {
-        if (slot.state != SlotState::Open || slot.run_epoch != run_epoch) continue;
+        if (slot.state != SlotState::Open || slot.recording_key != recording_key) continue;
         slot.state = SlotState::Quarantined;
         break;
     }
     quarantine_held_ = true;
     stats_.quarantined++;
-    run_errors_.record(run_epoch, runs::Verdict::Quarantined, detail);
+    run_errors_.record(recording_key, runs::Verdict::Quarantined, detail);
 }
 
-void ScopeStatsCollector::run_close(uint64_t run_epoch, bool device_execution_complete) {
+void ScopeStatsCollector::run_close(uint64_t recording_key, bool device_execution_complete) {
     // The boundary is `void` and is reached from the runner's teardown, so the
     // run's own result stays primary: a host failure here becomes a persistent
     // diagnostic error, never an exception the teardown has to absorb.
     try {
-        run_close_locked_path(run_epoch, device_execution_complete);
+        run_close_locked_path(recording_key, device_execution_complete);
     } catch (...) {
         note_host_failure("closing a run's diagnostics boundary failed");
     }
 }
 
-void ScopeStatsCollector::run_close_locked_path(uint64_t run_epoch, bool device_execution_complete) {
-    const bool recorded_window = recorded_window_open(run_epoch);
+void ScopeStatsCollector::run_close_locked_path(uint64_t recording_key, bool device_execution_complete) {
+    const bool recorded_window = recorded_window_open(recording_key);
     if ((!retain_across_runs_ && !recorded_window) || !retained_ready_) return;
 
     // Before anything this run decides: a record naming no admitted run is the
     // collector's loss, not this run's, so it is reported on its own channel
     // rather than folded into whichever run happens to close next.
-    report_foreign_epoch_records();
+    report_foreign_recording_records();
 
     // No completion proof: read nothing shared, recover nothing, free nothing,
     // and publish nothing. The host copies stay exactly where the collector
@@ -425,7 +427,7 @@ void ScopeStatsCollector::run_close_locked_path(uint64_t run_epoch, bool device_
     // those threads have been joined by the `stop()` teardown already performs.
     if (!device_execution_complete) {
         std::lock_guard<std::mutex> lk(retained_mu_);
-        quarantine_locked(run_epoch, "device completion was not proved; no artifact is written");
+        quarantine_locked(recording_key, "device completion was not proved; no artifact is written");
         return;
     }
 
@@ -441,7 +443,7 @@ void ScopeStatsCollector::run_close_locked_path(uint64_t run_epoch, bool device_
     if (!recorded_window && !terminal_banks_.opened()) {
         if (!read_terminal_checked(&device) || !recover_unpublished_buffer_checked()) {
             std::lock_guard<std::mutex> lk(retained_mu_);
-            quarantine_locked(run_epoch, "the terminal read failed; no artifact is written");
+            quarantine_locked(recording_key, "the terminal read failed; no artifact is written");
             return;
         }
     }
@@ -452,9 +454,9 @@ void ScopeStatsCollector::run_close_locked_path(uint64_t run_epoch, bool device_
     if (recorded_window || terminal_banks_.opened()) {
         std::lock_guard<std::mutex> lk(retained_mu_);
         for (Slot &slot : slots_) {
-            if (slot.run_epoch != run_epoch || slot.state != SlotState::Open) continue;
+            if (slot.recording_key != recording_key || slot.state != SlotState::Open) continue;
             if (!slot.capacities.complete()) {
-                quarantine_locked(run_epoch, "this run has no bound capacity metadata; no artifact is written");
+                quarantine_locked(recording_key, "this run has no bound capacity metadata; no artifact is written");
                 return;
             }
             if (slot.capacities.values) {
@@ -470,16 +472,16 @@ void ScopeStatsCollector::run_close_locked_path(uint64_t run_epoch, bool device_
     }
 
     scope_runs::RunExport data;
-    data.run_epoch = run_epoch;
+    data.recording_key = recording_key;
     data.device = device;
     if (recorded_window || terminal_banks_.opened()) {
         // This run's own records and receipts, taken from the entry it has
         // owned since admission. A predecessor's or a successor's are in their
         // own entries and are not touched here, which is what lets both be open
         // at once.
-        if (!take_run_receipts(run_epoch, &data)) {
+        if (!take_run_receipts(recording_key, &data)) {
             std::lock_guard<std::mutex> lk(retained_mu_);
-            quarantine_locked(run_epoch, "this run holds no receipts to publish; no artifact is written");
+            quarantine_locked(recording_key, "this run holds no receipts to publish; no artifact is written");
             return;
         }
         // Its producer accounting, settled out of the bank it has held since
@@ -489,7 +491,7 @@ void ScopeStatsCollector::run_close_locked_path(uint64_t run_epoch, bool device_
         if (recorded_window) {
             std::lock_guard<std::mutex> lock(retained_mu_);
             for (const auto &slot : slots_)
-                if (slot.state == SlotState::Open && slot.run_epoch == run_epoch)
+                if (slot.state == SlotState::Open && slot.recording_key == recording_key)
                     data.aggregate_capacities = slot.capacities;
             data.collection.counts_unknown = true;
             data.collection.recorded_window = true;
@@ -498,10 +500,10 @@ void ScopeStatsCollector::run_close_locked_path(uint64_t run_epoch, bool device_
         } else {
             const uint64_t received = data.collection.received;
             const uint64_t retained = data.collection.retained;
-            const credit::RunReconciliation settled = terminal_banks_.settle(bank, run_epoch, received);
+            const credit::RunReconciliation settled = terminal_banks_.settle(bank, recording_key, received);
             data.collection = scope_runs::classify_reconciled(settled, retained);
             // Counters name this bank's completed run; capacities name the immutable
-            // binding admitted into the same epoch's slot.
+            // binding admitted into the same recording's slot.
             data.device.valid = settled.terminal_seen;
             data.device.total_records = static_cast<uint32_t>(settled.produced);
             data.device.dropped_records = static_cast<uint32_t>(settled.dropped);
@@ -539,12 +541,12 @@ void ScopeStatsCollector::run_close_locked_path(uint64_t run_epoch, bool device_
                 for (ScopeStatsCollector::Slot &slot : self->slots_) {
                     const bool held_by_this_run = (slot.state == ScopeStatsCollector::SlotState::Open ||
                                                    slot.state == ScopeStatsCollector::SlotState::Publishing) &&
-                                                  slot.run_epoch == data->run_epoch;
+                                                  slot.recording_key == data->recording_key;
                     if (held_by_this_run) slot = ScopeStatsCollector::Slot{};
                 }
                 self->stats_.write_failed++;
                 self->run_errors_.record(
-                    data->run_epoch, runs::Verdict::WriteFailed, "handing this run's records to the writer failed"
+                    data->recording_key, runs::Verdict::WriteFailed, "handing this run's records to the writer failed"
                 );
             }
             // Outside the lock: a flush or an admission waiting on this
@@ -560,7 +562,7 @@ void ScopeStatsCollector::run_close_locked_path(uint64_t run_epoch, bool device_
         // published, which is what makes "two unpublished exports" a bound on
         // what this collector owns rather than on what is merely still filling.
         for (size_t i = 0; i < runs::kMaxOpenEpochs; i++) {
-            if (slots_[i].state != SlotState::Open || slots_[i].run_epoch != run_epoch) continue;
+            if (slots_[i].state != SlotState::Open || slots_[i].recording_key != recording_key) continue;
             // Index and state first, path copy second: the copy is the only
             // allocation here, so recording what this run holds before it runs
             // leaves the guard above nothing to guess at.
@@ -681,14 +683,14 @@ simpler::dfx::PublishResult ScopeStatsCollector::publish_execution(const DfxExec
         return PublishResult::Failed;
     const auto &summary = dfx_feature_end(end, DfxExecutionFeature::ScopeStats);
     scope_runs::RunExport data;
-    data.run_epoch = key;
+    data.recording_key = key;
     // The coordinator pins this registration until the one Scope Stats
     // publisher has returned. The reader can continue to append later runs.
     Slot *slot = nullptr;
     {
         std::lock_guard<std::mutex> lock(retained_mu_);
         for (auto &candidate : slots_)
-            if (candidate.state == SlotState::Open && candidate.recorded_window && candidate.run_epoch == key)
+            if (candidate.state == SlotState::Open && candidate.recorded_window && candidate.recording_key == key)
                 slot = &candidate;
         if (!slot) return PublishResult::Failed;
         if (writer_paused_) return PublishResult::Pending;
@@ -700,7 +702,7 @@ simpler::dfx::PublishResult ScopeStatsCollector::publish_execution(const DfxExec
         std::lock_guard<std::mutex> lock(records_mutex_);
         RunReceipts *owner = nullptr;
         for (auto &entry : run_receipts_)
-            if (entry.open && entry.live && entry.run_epoch == key) owner = &entry;
+            if (entry.open && entry.live && entry.recording_key == key) owner = &entry;
         if (!owner || sequence <= owner->published_through) return PublishResult::Failed;
         const auto it = owner->executions.find(sequence);
         const uint64_t buffers =
@@ -800,7 +802,7 @@ void ScopeStatsCollector::writer_loop() {
         if (rc != 0) {
             stats_.write_failed++;
             run_errors_.record(
-                data.run_epoch, runs::Verdict::WriteFailed,
+                data.recording_key, runs::Verdict::WriteFailed,
                 threw ? "publishing the artifact failed to allocate" : "the artifact could not be published"
             );
             if (threw) stats_.host_failures++;
@@ -809,7 +811,7 @@ void ScopeStatsCollector::writer_loop() {
             // declared in the artifact and is not a failed publication.
             stats_.published++;
         } else {
-            run_errors_.record(data.run_epoch, data.collection.verdict, "collection did not settle clean");
+            run_errors_.record(data.recording_key, data.collection.verdict, "collection did not settle clean");
             if (data.collection.verdict == runs::Verdict::Published) stats_.published++;
         }
         if (charged > 0) host_budget_.credit(charged);
@@ -869,7 +871,7 @@ bool ScopeStatsCollector::flush_retained_runs(int timeout_ms, std::string *error
     // Before the lock: a foreign-record observation belongs to no run, so a
     // caller that flushes without closing another run is the only one who would
     // otherwise never hear about it.
-    report_foreign_epoch_records();
+    report_foreign_recording_records();
     // Deliberately not gated on `retains_runs()`: an error recorded before a
     // collector rebuild turned retention off must still be reported here.
     std::unique_lock<std::mutex> lk(retained_mu_);
@@ -941,21 +943,21 @@ ScopeStatsCollector::RetainedRunStats ScopeStatsCollector::retained_run_stats_fo
     return out;
 }
 
-uint64_t ScopeStatsCollector::run_terminal_bank_address(uint64_t run_epoch) const {
-    if (run_epoch == 0) return 0;
+uint64_t ScopeStatsCollector::run_terminal_bank_address(uint64_t recording_key) const {
+    if (recording_key == 0) return 0;
     std::lock_guard<std::mutex> lk(retained_mu_);
     for (const Slot &slot : slots_) {
-        if (slot.run_epoch != run_epoch || !slot.terminal_bank.held()) continue;
+        if (slot.recording_key != recording_key || !slot.terminal_bank.held()) continue;
         return terminal_banks_.bank_address(slot.terminal_bank.index());
     }
     return 0;
 }
 
-void ScopeStatsCollector::discard_run_terminal_bank(uint64_t run_epoch) {
-    if (run_epoch == 0) return;
+void ScopeStatsCollector::discard_run_terminal_bank(uint64_t recording_key) {
+    if (recording_key == 0) return;
     std::lock_guard<std::mutex> lk(retained_mu_);
     for (Slot &slot : slots_) {
-        if (slot.run_epoch != run_epoch || !slot.terminal_bank.held()) continue;
+        if (slot.recording_key != recording_key || !slot.terminal_bank.held()) continue;
         // Only the device storage. Whatever this run quarantined on the host
         // stays quarantined: its readers are this collector's own shards, and
         // the producer-stop proof says nothing about them.
@@ -963,7 +965,7 @@ void ScopeStatsCollector::discard_run_terminal_bank(uint64_t run_epoch) {
         LOG_INFO(
             "scope_stats terminal: run %llu returns its bank unread — it failed with every producer proved stopped, "
             "so its entries are discarded rather than withdrawn",
-            static_cast<unsigned long long>(run_epoch)
+            static_cast<unsigned long long>(recording_key)
         );
         return;
     }

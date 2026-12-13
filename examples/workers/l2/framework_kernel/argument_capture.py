@@ -125,7 +125,7 @@ def _check_dump(folder, invocation, level):
     assert len(records) == 6
     sequence = data["execution_sequence"]
     assert type(sequence) is int and sequence > 0 and data["execution_status"] == 0
-    assert {record["run_epoch"] for record in records} == {0}
+    assert all("run_epoch" not in record for record in records)
     tasks = {}
     for record in records:
         assert record["kind"] == "tensor" and record["dtype"] == "FLOAT32"

@@ -56,8 +56,10 @@ def _trace(*args, **kwargs):
     return sc.generate_chrome_trace_json(*args, **kwargs)
 
 
-def _containment_placement(document, *, runner_start_ns=1_000, runner_dur_ns=5_000, wall_ns=2_000, sched=(700, 100)):
-    """Place a capture inside a synthetic Host window, the way the tools do.
+def _write_capture_with_placement(
+    raw, document, *, runner_start_ns=1_000, runner_dur_ns=5_000, wall_ns=2_000, sched=(700, 100)
+):
+    """Write a Program capture and place it inside its synthetic Host window.
 
     The `sched` span is what joins the two artifacts: the capture records the
     same window in absolute cycles, so the pair fixes the offset between the two
@@ -71,6 +73,8 @@ def _containment_placement(document, *, runner_start_ns=1_000, runner_dur_ns=5_0
         f"{prefix}{head} depth=3 name=chip.run.runner_run.device_wall.sched ts={sched[0]} dur={sched[1]} clk=dev",
     ]
     (window,) = containment.host_windows(parse_spans(lines))
+    document["metadata"]["collection"]["host_invocation"] = {"pid": window.pid, "inv": window.inv}
+    raw.write_text(json.dumps(document))
     return containment.place(window, containment.capture_windows(document))
 
 
@@ -84,7 +88,7 @@ def _task_row(
     start=11.0,
     end=20.0,
     receive=10.5,
-    run_epoch=0,
+    execution_sequence=1,
 ):
     return {
         "task_id": task_id,
@@ -98,7 +102,7 @@ def _task_row(
         "finish_time_us": end + 1.0,
         "receive_time_us": receive,
         "local_setup_us": start - receive,
-        "run_epoch": run_epoch,
+        "execution_sequence": execution_sequence,
     }
 
 
@@ -147,9 +151,9 @@ def test_l1_worker_order_counts_idle_cores(tmp_path, runtime, scheduler_model, r
 @pytest.mark.parametrize("scheduler_model", [None, CALENDAR_MODEL])
 def test_l2_worker_flows_through_unmeasured_dependency_only_tasks(tmp_path, scheduler_model):
     # The second run has no timing for producer 16. Task 28 is a creator with no kernel row.
-    rows = [_task_row(16, 0), _task_row(26, 1), _task_row(26, 1, run_epoch=1)]
-    for epoch in (0, 1):
-        rows.append(_task_row(29, 2, dispatch=30, receive=31, start=32, end=40, run_epoch=epoch))
+    rows = [_task_row(16, 0), _task_row(26, 1), _task_row(26, 1, execution_sequence=2)]
+    for sequence in (1, 2):
+        rows.append(_task_row(29, 2, dispatch=30, receive=31, start=32, end=40, execution_sequence=sequence))
     trace = _trace(
         rows,
         tmp_path / "controls.json",
@@ -165,9 +169,9 @@ def test_l2_worker_flows_through_unmeasured_dependency_only_tasks(tmp_path, sche
     for event in trace["traceEvents"]:
         if event["ph"] == "f" and event["pid"] == 4:
             source, target = starts[event["id"]], workers[event["bind_id"]]
-            assert source["run_epoch"] == target["run_epoch"]
-            pairs.append((target["run_epoch"], source["taskId"], target["taskId"]))
-    assert sorted(pairs) == [(0, 16, 29), (0, 26, 29), (1, 26, 29)]
+            assert source["execution_sequence"] == target["execution_sequence"]
+            pairs.append((target["execution_sequence"], source["taskId"], target["taskId"]))
+    assert sorted(pairs) == [(1, 16, 29), (1, 26, 29), (2, 26, 29)]
     hints = [args for args in workers.values() if args["taskId"] == 29]
     assert [args["kernel-fanin-via-control"] for args in hints] == ["t27 ← t16, t26", "t27 ← t26"]
     assert all(args["fanin-hint"] == "3: [t16, t27, t28]" for args in hints)
@@ -175,7 +179,7 @@ def test_l2_worker_flows_through_unmeasured_dependency_only_tasks(tmp_path, sche
 
 @pytest.mark.parametrize("dropped,expected", [(0, [(16, 27), (27, 29)]), (1, [(16, 29)])])
 def test_calendar_control_completion_flow(tmp_path, dropped, expected):
-    coordinates = dict(run_epoch=0, block_index=0, block_count=1, worker_id=1, cluster_index=0, cluster_lane=1)
+    coordinates = dict(execution_sequence=1, block_index=0, block_count=1, worker_id=1, cluster_index=0, cluster_lane=1)
     issue = dict(**coordinates, kind="completion_issue", time_us=23, cycles=23, contribution=1, task_id=27)
     timing = [
         dict(**coordinates, task_id=29, kind=kind, time_us=ts, cycles=ts)
@@ -307,6 +311,8 @@ def _write_l3_host_log(root, rank, *, host_shift_ns, sched_window_ns):
     pid = 1000 + rank
     prefix = f"[mono_ns={host_shift_ns + 1_000}][T0x1][TIMING] emit_host_span: "
     lines = [
+        f"{prefix}[STRACE] v=1 pid={pid} tid={pid} inv=1 hid=abc depth=0 "
+        f"name=chip.run ts={host_shift_ns + 1_000} dur=8000 ",
         f"{prefix}[STRACE] v=1 pid={pid} tid={pid} inv=1 hid=abc depth=1 "
         f"name=chip.run.runner_run ts={host_shift_ns + 1_000} dur=8000 ",
         f"{prefix}[STRACE] v=1 pid={pid} tid={pid} inv=1 hid=abc depth=2 "
@@ -348,7 +354,7 @@ def _write_l3_rank(
         # Host orchestration records below are produced by host_build_graph alone,
         # so this capture names that runtime: a tmr document carrying them could
         # not come off a real run.
-        .metadata(core_to_thread=[0], orchestrator_clock_domain="host_monotonic_ns")
+        .metadata(core_to_thread=[0], orchestrator_clock_domain="host_monotonic_ns", collection={})
         .host_orchestrated(origin_ns=host_shift_ns + 1_500, clock_domain_id=clock_domain)
         .task(
             task_id=task_id,
@@ -418,6 +424,7 @@ def _write_hbg_l3_rank(root, rank, *, host_shift_ns, task_id, clock_domain="same
         )
         .build()
     )
+    records["metadata"]["collection"]["host_invocation"] = {"pid": 1000 + rank, "inv": 1}
     records_path = rank_dir / "chip_swimlane_records.json"
     records_path.write_text(json.dumps(records))
     (rank_dir / "name_map.json").write_text(json.dumps({"callable_id_to_name": {"0": f"kernel_r{rank}"}}))
@@ -426,11 +433,6 @@ def _write_hbg_l3_rank(root, rank, *, host_shift_ns, task_id, clock_domain="same
     pid = 1000 + rank
     compact_log = capture_dir / f"host_clock_alignment.{pid}.log"
     (root / f"host.{pid}.log").rename(compact_log)
-    with compact_log.open("a") as stream:
-        stream.write(
-            f"[STRACE] v=1 pid={pid} tid={pid} inv=1 hid=abc depth=0 "
-            f"name=chip.run ts={host_shift_ns + 1_000} dur=8000\n"
-        )
     return capture_dir
 
 
@@ -475,7 +477,7 @@ def test_two_rank_graph_colors_scope_definition_and_invocation(tmp_path, same_ca
             .build()
         )
         content = 10 if same_callable else 10 + rank
-        raw["graph_instances"] = [{"run_epoch": 0, "shell": 0, "definition": f"callable/{content}/id/7"}]
+        raw["graph_instances"] = [{"shell": 0, "definition": f"callable/{content}/id/7"}]
         records.write_text(json.dumps(raw))
     output = tmp_path / "graphs.json"
     args = sc._build_parser().parse_args(
@@ -613,6 +615,8 @@ def test_device_execution_trace_preserves_shared_host_preparation(tmp_path):
     assert sc._convert_recorded_window(data, raw_path, trace_path) == 0
     trace = json.loads(trace_path.read_text())
     assert trace["metadata"]["collection"]["execution_end"] == end
+    assert "host_invocation" not in trace["metadata"]["collection"]
+    assert [e["args"]["execution_sequence"] for e in trace["traceEvents"] if e["ph"] == "X"] == [19]
     assert (trace_dir / trace["metadata"]["host_preparation_source"]).resolve() == preparation_path
     assert sum(event["ph"] == "X" for event in trace["traceEvents"]) == 1
     with pytest.raises(ValueError, match="must not replace its raw input"):
@@ -979,7 +983,7 @@ def test_derived_logs_split_adjacent_records_by_invocation(tmp_path):
     derived = (captures[0] / identity["host_trace"]).read_text()
     assert "inv=2" not in derived
     assert derived.count("name=chip.run.bind") == 2
-    assert derived.count("[STRACE]") == 5
+    assert derived.count("[STRACE]") == 6
 
 
 def test_derived_log_publication_rolls_back_all_rank_identities(tmp_path, monkeypatch):
@@ -1246,7 +1250,6 @@ def test_l3_directory_merge_keeps_scheduler_streams_and_lifecycle_records(tmp_pa
                         {
                             "start_cycles": device_base + 700,
                             "end_cycles": device_base + 750,
-                            "run_epoch": 0,
                             "loop_iter": 0,
                             "kind": "state_probe",
                             "tasks_processed": 1,
@@ -1502,7 +1505,7 @@ def test_task_statistics_without_scheduler_timestamps_hides_scheduler_metrics(ca
             "finish_time_us": 0.0,
             "receive_time_us": 0.5,
             "local_setup_us": 0.5,
-            "run_epoch": 0,
+            "execution_sequence": 1,
         }
     ]
 
@@ -1636,6 +1639,7 @@ def test_host_orchestrator_phases_without_a_containing_window_stay_composite(tmp
     assert data["scheduler_records"][0][0]["start_time_us"] == 2.0
     assert data["tasks"][0]["dispatch_time_us"] == 12.0
     assert data["timeline_metadata"] == {
+        "collection": {"execution_end": {"sequence": 1}},
         "layout": "causal_composite",
         "trace_status": "complete",
         "relation": "host_orchestration_precedes_device",
@@ -1692,8 +1696,7 @@ def test_single_capture_uses_host_timeline_when_a_containing_window_is_given(tmp
         .build()
     )
     raw = tmp_path / "chip_swimlane_records.json"
-    raw.write_text(json.dumps(document))
-    placement = _containment_placement(document)
+    placement = _write_capture_with_placement(raw, document)
 
     data = sc.read_perf_data(raw, placement=placement)
 
@@ -1987,7 +1990,7 @@ def test_level_one_skips_overhead_counters_without_scheduler_timing(tmp_path):
                 "duration_us": 1.0,
                 "receive_time_us": 0.5,
                 "local_setup_us": 0.5,
-                "run_epoch": 0,
+                "execution_sequence": 1,
             }
         ],
         str(trace_path),
@@ -2003,7 +2006,7 @@ def test_level_one_skips_overhead_counters_without_scheduler_timing(tmp_path):
     ("scheduler_tasks", "error"),
     [
         ({"producer": "host", "records": []}, "producer"),
-        ({"producer": "aicore", "records": [[0, 1, 2]]}, "five-column"),
+        ({"producer": "aicore", "records": [[0, 1, 2]]}, "four-column"),
     ],
 )
 def test_scheduler_tasks_reject_schema_drift(tmp_path, scheduler_tasks, error):
@@ -2017,7 +2020,7 @@ def test_scheduler_tasks_reject_schema_drift(tmp_path, scheduler_tasks, error):
         sc.read_perf_data(raw)
 
 
-def _sched_stream(scheduler_id, *, start_cycles, kind="complete", tasks_processed=1, producer="aicpu", run_epoch=0):
+def _sched_stream(scheduler_id, *, start_cycles, kind="complete", tasks_processed=1, producer="aicpu"):
     return {
         "platform": "a5",
         "producer": producer,
@@ -2030,7 +2033,6 @@ def _sched_stream(scheduler_id, *, start_cycles, kind="complete", tasks_processe
             {
                 "start_cycles": start_cycles,
                 "end_cycles": start_cycles + 10,
-                "run_epoch": run_epoch,
                 "loop_iter": 1,
                 "kind": kind,
                 "tasks_processed": tasks_processed,
@@ -2237,8 +2239,7 @@ def test_host_and_device_timestamps_share_one_axis_through_containment(tmp_path)
         .build()
     )
     raw = tmp_path / "chip_swimlane_records.json"
-    raw.write_text(json.dumps(document))
-    placement = _containment_placement(document)
+    placement = _write_capture_with_placement(raw, document)
 
     data = sc.read_perf_data(raw, placement=placement)
 
@@ -2290,9 +2291,9 @@ def test_dropped_host_capture_is_visible_and_disables_cross_domain_flows(tmp_pat
         # The phases are this case's parameter, including the empty list that
         # says records were expected and none survived.
         document["host_orchestrator_phases"] = host_phases
-        raw.write_text(json.dumps(document))
+        placement = _write_capture_with_placement(raw, document)
 
-        data = sc.read_perf_data(raw, placement=_containment_placement(json.loads(raw.read_text())))
+        data = sc.read_perf_data(raw, placement=placement)
 
         assert data["timeline_metadata"]["layout"] == "containment_spliced"
         assert data["timeline_metadata"]["trace_status"] == "partial"
@@ -2391,7 +2392,7 @@ def test_spmd_pred_routes_dependency_to_earliest_slice(tmp_path):
 @pytest.mark.parametrize("runtime", [HBG_RUNTIME, TMR_RUNTIME])
 @pytest.mark.parametrize("level", [1, 2, 4])
 def test_perf_data_preserves_each_block_dispatch_identity(tmp_path, runtime, level):
-    capture = Capture(runtime=runtime, level=level)
+    capture = Capture(runtime=runtime, level=level, execution_sequence=9)
     for index, dispatch_id in enumerate((0, (1 << 32) - 1)):
         arguments = {
             "task_id": 7,
@@ -2399,7 +2400,6 @@ def test_perf_data_preserves_each_block_dispatch_identity(tmp_path, runtime, lev
             "reg_task_id": dispatch_id,
             "start": 100 + index * 100,
             "end": 150 + index * 100,
-            "run_epoch": 9,
         }
         if level == 1:
             capture.aicore_task(**arguments)
@@ -2412,7 +2412,7 @@ def test_perf_data_preserves_each_block_dispatch_identity(tmp_path, runtime, lev
 
     assert [task["reg_task_id"] for task in tasks] == [0, (1 << 32) - 1]
     assert [task["task_id"] for task in tasks] == [7, 7]
-    assert [task["run_epoch"] for task in tasks] == [9, 9]
+    assert [task["execution_sequence"] for task in tasks] == [9, 9]
     assert len({sc._execution_key(task) for task in tasks}) == 2
 
 
@@ -2420,7 +2420,7 @@ def test_perf_data_preserves_each_block_dispatch_identity(tmp_path, runtime, lev
 @pytest.mark.parametrize("level", [1, 4])
 @pytest.mark.parametrize("reverse_blocks", [False, True])
 def test_multiblock_same_core_flows_bind_to_each_worker_execution(tmp_path, runtime, level, reverse_blocks):
-    capture = Capture(runtime=runtime, level=level, clock_freq_hz=1_000_000)
+    capture = Capture(runtime=runtime, level=level, clock_freq_hz=1_000_000, execution_sequence=11)
     for task_id, shift in ((7, 0), (8, 200)):
         blocks = [(0, 90, 100, 140, 160), (1, 130, 170, 180, 190)]
         for block, dispatch, start, end, finish in reversed(blocks) if reverse_blocks else blocks:
@@ -2430,7 +2430,6 @@ def test_multiblock_same_core_flows_bind_to_each_worker_execution(tmp_path, runt
                 "start": start + shift,
                 "end": end + shift,
                 "receive_to_start": 5,
-                "run_epoch": 11,
             }
             if level == 1:
                 capture.aicore_task(**arguments)
@@ -3034,7 +3033,7 @@ def test_predicated_skip_uses_aicpu_worker_lane_and_dependency_anchor(tmp_path):
         "task_id": skipped_task_id,
         "event-hint": "exp_gate_mm_spmd(r1t2)",
         "predicated_pass": False,
-        "run_epoch": 0,
+        "execution_sequence": 1,
     }
     assert "cname" not in marker
     assert not any(event.get("name") == "alloc(r1t2)" for event in events)
@@ -3066,7 +3065,7 @@ def test_predicated_skip_without_deps_is_not_rendered_as_alloc(tmp_path):
         "task_id": skipped_task_id,
         "event-hint": "task(r1t2)",
         "predicated_pass": False,
-        "run_epoch": 0,
+        "execution_sequence": 1,
     }
     assert not any(event.get("name") == "alloc(r1t2)" for event in events)
 
@@ -3104,6 +3103,23 @@ def _strip_dispatch_attributes(root):
     """Make the logs look like a capture that predates the identity attributes."""
     for log in root.glob("host.*.log"):
         log.write_text(log.read_text().replace(" run_id=17 dispatch_id=", " no_id=17 no_dispatch="))
+
+
+@pytest.mark.parametrize("wrong", [None, {"pid": 1001, "inv": 1}, {"pid": 1000, "inv": 2}])
+def test_l3_device_execution_cannot_fall_back_to_window_fit(tmp_path, wrong):
+    root = tmp_path / "dfx_outputs"
+    directory = _write_hbg_l3_rank(root, 0, host_shift_ns=0, task_id=7)
+    path = directory / "chip_swimlane_records.json"
+    raw = json.loads(path.read_text())
+    collection = raw["metadata"]["collection"]
+    if wrong is None:
+        del collection["host_invocation"]
+    else:
+        collection["host_invocation"] = wrong
+    path.write_text(json.dumps(raw))
+    args = sc._build_parser().parse_args([str(root), "--dispatch", "d0"])
+    with pytest.raises(ValueError, match="host_invocation"):
+        sc._generate_l3_trace(args, root)
 
 
 def test_l3_directory_merge_picks_the_captured_invocation_out_of_a_repeated_run(tmp_path):
@@ -3464,11 +3480,11 @@ def test_a_trace_must_name_the_runtime_its_labels_follow(tmp_path):
 # Retained captures: one artifact per run, paired by its own dispatch identity
 # ---------------------------------------------------------------------------
 #
-# A retained collector publishes `records_e<epoch>.json` into a directory it
+# A retained collector publishes `records_e<sequence>.json` into a directory it
 # reserved under the run's own output prefix, so a capture directory holds its
 # dispatch identity and, one level down, the artifacts of the runs that named
 # that prefix. Those are paired by the identity each artifact publishes, never by
-# a filename or an epoch order — both repeat across incarnations. A capture that
+# a filename or a sequence order — both repeat across incarnations. A capture that
 # still holds `chip_swimlane_records.json` keeps the older rule, which is
 # directory adjacency, with or without an identity object.
 
@@ -3496,7 +3512,9 @@ def _worker_slice_names(events, pid):
     }
 
 
-def _retain_capture(capture_dir, *, epoch, nonce=_NONCE, rank=None, run_id=17, dispatch_id=None, status="identified"):
+def _retain_capture(
+    capture_dir, *, sequence, nonce=_NONCE, rank=None, run_id=17, dispatch_id=None, status="identified"
+):
     """Move a capture's fixed-name records into a retained artifact.
 
     Returns the artifact path. The record content is whatever the fixed-name
@@ -3511,7 +3529,8 @@ def _retain_capture(capture_dir, *, epoch, nonce=_NONCE, rank=None, run_id=17, d
         dispatch_id = int(capture_dir.name.removeprefix("d")) + 1
     stated = status == "identified"
     collection = raw["metadata"].setdefault("collection", {})
-    collection["run_epoch"] = epoch
+    collection["execution_end"] = {"sequence": sequence}
+    collection["host_invocation"] = {"pid": 1000 + rank, "inv": 1}
     collection["dispatch"] = {
         "status": status,
         "owner_instance_id": nonce if stated else None,
@@ -3527,7 +3546,7 @@ def _retain_capture(capture_dir, *, epoch, nonce=_NONCE, rank=None, run_id=17, d
     }
     retained = capture_dir / "swimlane-0"
     retained.mkdir(parents=True, exist_ok=True)
-    artifact = retained / f"records_e{epoch}.json"
+    artifact = retained / f"records_e{sequence}.json"
     artifact.write_text(json.dumps(raw))
     fixed.unlink()
     return artifact
@@ -3546,7 +3565,7 @@ def test_a_retained_capture_is_found_by_the_identity_it_publishes(tmp_path):
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    artifact = _retain_capture(capture, epoch=4)
+    artifact = _retain_capture(capture, sequence=4)
 
     assert sc._capture_records_paths(capture) == [artifact]
     # The companions stay in the capture directory, one level above the
@@ -3559,9 +3578,9 @@ def test_a_retained_capture_whose_identity_disagrees_is_not_paired(tmp_path):
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    # Another incarnation's nonce: the pid, the epoch and the directory are all
+    # Another incarnation's nonce: the pid, the sequence and the directory are all
     # identical, so only the nonce separates the two.
-    artifact = _retain_capture(capture, epoch=4, nonce="aaaaaaaaaaaaaaaa")
+    artifact = _retain_capture(capture, sequence=4, nonce="aaaaaaaaaaaaaaaa")
 
     assert sc._capture_records_paths(capture) == []
     # Unpaired, and its companions are refused rather than guessed at.
@@ -3572,7 +3591,7 @@ def test_a_retained_capture_stating_no_identity_is_never_matched(tmp_path):
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    _retain_capture(capture, epoch=4, status="unidentified")
+    _retain_capture(capture, sequence=4, status="unidentified")
 
     assert sc._capture_records_paths(capture) == []
 
@@ -3595,7 +3614,7 @@ def test_an_artifact_with_an_absent_key_component_is_not_paired(tmp_path, field,
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    artifact = _retain_capture(capture, epoch=4)
+    artifact = _retain_capture(capture, sequence=4)
     raw = json.loads(artifact.read_text())
     raw["metadata"]["collection"]["dispatch"][field] = value
     artifact.write_text(json.dumps(raw))
@@ -3607,7 +3626,7 @@ def test_an_artifact_with_an_absent_key_component_is_not_paired(tmp_path, field,
 def test_a_retained_capture_with_no_sidecar_is_not_paired(tmp_path):
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
-    _retain_capture(capture, epoch=4)
+    _retain_capture(capture, sequence=4)
 
     assert sc._capture_records_paths(capture) == []
 
@@ -3616,7 +3635,7 @@ def test_two_retained_captures_claiming_one_identity_pair_neither(tmp_path):
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    first = _retain_capture(capture, epoch=4)
+    first = _retain_capture(capture, sequence=4)
     # A second file under the same key, which no correct producer writes: the
     # reader reports it rather than taking whichever it globbed first.
     (capture / "swimlane-0" / "records_e9.json").write_text(first.read_text())
@@ -3628,7 +3647,7 @@ def test_a_crash_temporary_is_not_read_as_a_retained_capture(tmp_path):
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    artifact = _retain_capture(capture, epoch=4)
+    artifact = _retain_capture(capture, sequence=4)
     # Publication is a `link` onto the final name, so a `.tmp` is never an
     # artifact — including one holding bytes that would otherwise parse.
     (capture / "swimlane-0" / "records_e9.json.tmp").write_text(artifact.read_text())
@@ -3640,7 +3659,7 @@ def test_a_retained_capture_with_invalid_final_json_is_reported_not_paired(tmp_p
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    _retain_capture(capture, epoch=4)
+    _retain_capture(capture, sequence=4)
     (capture / "swimlane-0" / "records_e4.json").write_text("{ this is not json")
 
     assert sc._capture_records_paths(capture) == []
@@ -3663,7 +3682,7 @@ def test_a_mixed_capture_offers_both_forms_as_separate_units(tmp_path):
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    retained = _retain_capture(capture, epoch=4)
+    retained = _retain_capture(capture, sequence=4)
     fixed = capture / "chip_swimlane_records.json"
     fixed.write_text(retained.read_text())
 
@@ -3686,7 +3705,7 @@ def test_a_mixed_capture_refuses_an_unqualified_selector(tmp_path):
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    retained = _retain_capture(capture, epoch=4)
+    retained = _retain_capture(capture, sequence=4)
     (capture / "chip_swimlane_records.json").write_text(retained.read_text())
 
     with pytest.raises(ValueError, match="d0:fixed, d0:retained"):
@@ -3701,7 +3720,7 @@ def test_a_selection_spanning_both_forms_across_ranks_is_refused(tmp_path):
     rank0 = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7, dispatch="d0")
     rank1 = _write_l3_rank(root, 1, host_shift_ns=10_000, task_id=8, dispatch="d0")
     _identity_with_nonce(rank1, run_id=17, task_slot=5, group_index=0, group_size=1)
-    retained = _retain_capture(rank1, epoch=4, run_id=17)
+    retained = _retain_capture(rank1, sequence=4, run_id=17)
 
     with pytest.raises(ValueError, match="d0:fixed, d0:retained"):
         sc._discover_l3_rank_inputs(root, "d0")
@@ -3723,7 +3742,7 @@ def test_a_group_selection_spanning_both_forms_is_refused(tmp_path):
     rank1 = _write_l3_rank(root, 1, host_shift_ns=10_000, task_id=8, dispatch="d0")
     _identity_with_nonce(rank0, run_id=17, task_slot=5, group_index=0, group_size=2)
     _identity_with_nonce(rank1, run_id=17, task_slot=5, group_index=1, group_size=2)
-    _retain_capture(rank1, epoch=4, run_id=17)
+    _retain_capture(rank1, sequence=4, run_id=17)
 
     with pytest.raises(ValueError, match="17:5:fixed, 17:5:retained"):
         sc._discover_l3_rank_inputs(root, None, dispatch_identity="17:5")
@@ -3736,8 +3755,8 @@ def test_retained_captures_are_discovered_across_dispatch_directories(tmp_path):
     second = _write_l3_rank(root, 0, host_shift_ns=5_000, task_id=8, dispatch="d1")
     _identity_with_nonce(first, run_id=17, task_slot=5, group_index=0, group_size=1)
     _identity_with_nonce(second, run_id=18, task_slot=5, group_index=0, group_size=1)
-    _retain_capture(first, epoch=4, run_id=17)
-    _retain_capture(second, epoch=9, run_id=18)
+    _retain_capture(first, sequence=4, run_id=17)
+    _retain_capture(second, sequence=9, run_id=18)
 
     targets = sc.discover_l3_conversion_targets(root)
 
@@ -3758,8 +3777,8 @@ def test_a_retained_group_pairs_from_its_sidecars(tmp_path):
     rank1 = _write_l3_rank(root, 1, host_shift_ns=10_000, task_id=8, dispatch="d0")
     _identity_with_nonce(rank0, run_id=17, task_slot=5, group_index=0, group_size=2)
     _identity_with_nonce(rank1, run_id=17, task_slot=5, group_index=1, group_size=2)
-    _retain_capture(rank0, epoch=4, run_id=17)
-    _retain_capture(rank1, epoch=4, run_id=17)
+    _retain_capture(rank0, sequence=4, run_id=17)
+    _retain_capture(rank1, sequence=4, run_id=17)
 
     inputs, pairing = sc._discover_l3_rank_inputs(root, None, dispatch_identity="17:5")
 
@@ -3780,8 +3799,8 @@ def test_a_retained_group_across_owner_incarnations_is_refused(tmp_path):
     rank1 = _write_l3_rank(root, 1, host_shift_ns=10_000, task_id=8, dispatch="d0")
     _identity_with_nonce(rank0, run_id=17, task_slot=5, group_index=0, group_size=2)
     _identity_with_nonce(rank1, nonce="aaaaaaaaaaaaaaaa", run_id=17, task_slot=5, group_index=1, group_size=2)
-    _retain_capture(rank0, epoch=4, run_id=17)
-    _retain_capture(rank1, epoch=4, run_id=17, nonce="aaaaaaaaaaaaaaaa")
+    _retain_capture(rank0, sequence=4, run_id=17)
+    _retain_capture(rank1, sequence=4, run_id=17, nonce="aaaaaaaaaaaaaaaa")
 
     with pytest.raises(ValueError, match="owner incarnations"):
         sc._discover_l3_rank_inputs(root, None, dispatch_identity="17:5")
@@ -3797,8 +3816,8 @@ def test_a_dispatch_key_two_directories_claim_pairs_neither(tmp_path, capsys):
     # producer writes: `d1` is handed `d0`'s endpoint dispatch.
     _identity_with_nonce(first, run_id=17, task_slot=5, group_index=0, group_size=1)
     _identity_with_nonce(second, run_id=17, task_slot=5, group_index=0, group_size=1, endpoint_dispatch_id=1)
-    _retain_capture(first, epoch=4, run_id=17, dispatch_id=1)
-    _retain_capture(second, epoch=9, run_id=17, dispatch_id=1)
+    _retain_capture(first, sequence=4, run_id=17, dispatch_id=1)
+    _retain_capture(second, sequence=9, run_id=17, dispatch_id=1)
 
     targets = sc.discover_l3_conversion_targets(root)
 
@@ -3841,7 +3860,7 @@ def test_a_retained_capture_converts_with_the_companions_of_its_own_dispatch(tmp
         )
     )
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    artifact = _retain_capture(capture, epoch=4)
+    artifact = _retain_capture(capture, sequence=4)
     output = tmp_path / "l3.json"
     args = sc._build_parser().parse_args([str(root), "--dispatch", "d0", "-o", str(output)])
 
@@ -3853,6 +3872,7 @@ def test_a_retained_capture_converts_with_the_companions_of_its_own_dispatch(tmp
     # The sidecar in dN, which the artifact's own directory does not hold.
     assert rank_metadata[0]["dispatch_identity"]["run_id"] == 17
     assert rank_metadata[0]["dispatch_identity"]["endpoint_dispatch_id"] == 1
+    assert rank_metadata[0]["collection"]["execution_end"]["sequence"] == 4
     trace = json.loads(output.read_text())
     assert trace["metadata"]["dispatch_pairing"] == "local_capture_index"
 
@@ -3886,7 +3906,7 @@ def test_a_retained_capture_without_a_dependency_file_cannot_name_its_task(tmp_p
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    _retain_capture(capture, epoch=4)
+    _retain_capture(capture, sequence=4)
     output = tmp_path / "l3.json"
     args = sc._build_parser().parse_args([str(root), "--dispatch", "d0", "-o", str(output)])
 
@@ -3902,7 +3922,7 @@ def test_an_unpaired_retained_capture_converts_from_what_it_was_given(tmp_path, 
     root = tmp_path / "dfx_outputs"
     capture = _write_l3_rank(root, 0, host_shift_ns=0, task_id=7)
     _identity_with_nonce(capture, run_id=17, task_slot=5, group_index=0, group_size=1)
-    artifact = _retain_capture(capture, epoch=4, nonce="aaaaaaaaaaaaaaaa")
+    artifact = _retain_capture(capture, sequence=4, nonce="aaaaaaaaaaaaaaaa")
 
     args = sc._build_parser().parse_args([str(artifact)])
     func_names, _ = sc._load_func_names(args, artifact)
@@ -3912,7 +3932,7 @@ def test_an_unpaired_retained_capture_converts_from_what_it_was_given(tmp_path, 
 
 
 def test_calendar_l1_keeps_graph_task_identity_and_setup_interval(tmp_path):
-    task = _task_row(_hbg_sub_task(7, 2), 0, start=11.0, end=20.0, receive=10.5, run_epoch=4)
+    task = _task_row(_hbg_sub_task(7, 2), 0, start=11.0, end=20.0, receive=10.5, execution_sequence=4)
     output = tmp_path / "calendar.json"
     sc.generate_chrome_trace_json([task], str(output), runtime_name=HBG_RUNTIME, scheduler_model=CALENDAR_MODEL)
     events = json.loads(output.read_text())["traceEvents"]
@@ -3922,7 +3942,7 @@ def test_calendar_l1_keeps_graph_task_identity_and_setup_interval(tmp_path):
     assert worker[0]["dur"] == pytest.approx(9.5)
     assert worker[0]["args"]["kernel-duration-us"] == pytest.approx(9.0)
     assert worker[0]["args"]["local_setup_us"] == pytest.approx(0.5)
-    assert worker[0]["args"]["run_epoch"] == 4
+    assert worker[0]["args"]["execution_sequence"] == 4
 
 
 def test_single_directory_single_conversion_preserves_host_attachment(tmp_path, monkeypatch):

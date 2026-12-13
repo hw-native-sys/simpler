@@ -136,13 +136,18 @@ def tiny_capture():
         events.append({"name": "thread_name", "pid": 4, "tid": core, "ph": "M", "args": {"name": f"AIV_{core}"}})
     for task in range(2):
         events.append(
-            {"cat": "orchestrator", "ph": "X", "pid": 1, "args": {"task_id": task, "submit_idx": task, "run_epoch": 1}}
+            {
+                "cat": "orchestrator",
+                "ph": "X",
+                "pid": 1,
+                "args": {"task_id": task, "submit_idx": task, "execution_sequence": 1},
+            }
         )
         for core in range(2):
             hint = f"Task:r0t{task}, FuncId:2, CoreId:{core}"
             args = {
                 "taskId": task,
-                "run_epoch": 1,
+                "execution_sequence": 1,
                 "event-hint": hint,
                 "fanin-hint": "0: []" if task == 0 else "1: [r0t0]",
                 "fanout-hint": "1: [r0t1]" if task == 0 else "0: []",
@@ -198,11 +203,11 @@ def test_projection_reader_accepts_a_minimal_complete_capture():
     "mutation,code",
     [
         ("runtime", "CAPTURE_RUNTIME"),
-        ("missing_epoch", "CAPTURE_SCHEMA"),
+        ("missing_sequence", "CAPTURE_SCHEMA"),
         ("duplicate_slice", "CAPTURE_DUPLICATE_SLICE"),
         ("drop_mirror", "CAPTURE_MIRROR"),
         ("drop_execution", "CAPTURE_COVERAGE"),
-        ("split_epoch", "CAPTURE_EPOCH"),
+        ("split_sequence", "CAPTURE_SEQUENCE"),
         ("nan_duration", "CAPTURE_TIME"),
         ("negative_setup", "CAPTURE_TIME"),
         ("half_flow", "CAPTURE_FLOW_PAIR"),
@@ -220,16 +225,16 @@ def test_bad_source_evidence_fails_before_it_can_define_a_test(mutation, code):
     flow = next(e for e in events if e.get("ph") == "s")
     if mutation == "runtime":
         doc["metadata"]["runtime"] = "host_build_graph"
-    elif mutation == "missing_epoch":
-        del bar["args"]["run_epoch"]
+    elif mutation == "missing_sequence":
+        del bar["args"]["execution_sequence"]
     elif mutation == "duplicate_slice":
         events.append(copy.deepcopy(bar))
     elif mutation == "drop_mirror":
         events.remove(next(e for e in events if e.get("id") == 4 and e.get("ph") == "X"))
     elif mutation == "drop_execution":
         events[:] = [e for e in events if not (e.get("ph") == "X" and e.get("id") in (1, 5))]
-    elif mutation == "split_epoch":
-        bar["args"]["run_epoch"] = 2
+    elif mutation == "split_sequence":
+        bar["args"]["execution_sequence"] = 2
     elif mutation == "nan_duration":
         bar["dur"] = float("nan")
     elif mutation == "negative_setup":

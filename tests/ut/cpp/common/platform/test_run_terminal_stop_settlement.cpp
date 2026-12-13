@@ -102,8 +102,8 @@ struct OutputRoot {
     ~OutputRoot() { fs::remove_all(base); }
 
     /** One run's destination, created: a collector names a file inside it. */
-    std::string prefix(uint64_t run_epoch) const {
-        const fs::path dir = base / ("run-" + std::to_string(run_epoch));
+    std::string prefix(uint64_t recording_key) const {
+        const fs::path dir = base / ("run-" + std::to_string(recording_key));
         std::error_code ec;
         fs::create_directories(dir, ec);
         return dir.string();
@@ -132,14 +132,16 @@ struct Owner<ScopeStatsCollector> {
         collector.start(settle_thread_factory);
         return true;
     }
-    bool admit(uint64_t run_epoch, const std::string &prefix) {
+    bool admit(uint64_t recording_key, const std::string &prefix) {
         const simpler::dfx::scope_stats_runs::CapacityMetadata caps{
             true, simpler::dfx::scope_stats_runs::Capacities{{8, 8, 8, 8}, {4, 4, 4, 4}, {1024, 1024, 1024, 1024}, 16}
         };
-        return collector.run_begin(run_epoch, prefix, nullptr, &caps);
+        return collector.run_begin(recording_key, prefix, nullptr, &caps);
     }
-    void close_failed(uint64_t run_epoch) { collector.run_close(run_epoch, /*device_execution_complete=*/false); }
-    uint64_t bank_of(uint64_t run_epoch) const { return collector.run_terminal_bank_address(run_epoch); }
+    void close_failed(uint64_t recording_key) {
+        collector.run_close(recording_key, /*device_execution_complete=*/false);
+    }
+    uint64_t bank_of(uint64_t recording_key) const { return collector.run_terminal_bank_address(recording_key); }
     size_t banks_in_use() const { return collector.run_terminal_banks_in_use(); }
     bool host_state_released() const { return collector.retained_runs_idle(); }
     void shut_down() { collector.finalize(nullptr, settle_free); }
@@ -157,9 +159,11 @@ struct Owner<DepGenCollector> {
         collector.start(settle_thread_factory);
         return true;
     }
-    bool admit(uint64_t run_epoch, const std::string &prefix) { return collector.run_begin(run_epoch, prefix); }
-    void close_failed(uint64_t run_epoch) { collector.run_close(run_epoch, /*device_execution_complete=*/false); }
-    uint64_t bank_of(uint64_t run_epoch) const { return collector.run_terminal_bank_address(run_epoch); }
+    bool admit(uint64_t recording_key, const std::string &prefix) { return collector.run_begin(recording_key, prefix); }
+    void close_failed(uint64_t recording_key) {
+        collector.run_close(recording_key, /*device_execution_complete=*/false);
+    }
+    uint64_t bank_of(uint64_t recording_key) const { return collector.run_terminal_bank_address(recording_key); }
     size_t banks_in_use() const { return collector.run_terminal_banks_in_use(); }
     bool host_state_released() const { return collector.retained_runs_idle(); }
     void shut_down() { collector.finalize(nullptr, settle_free); }
@@ -186,11 +190,13 @@ struct Owner<ArgsDumpCollector> {
         collector.hold_retained_writer_for_test(true);
         return true;
     }
-    bool admit(uint64_t run_epoch, const std::string &prefix) {
-        return collector.run_begin(run_epoch, prefix, DumpArgsLevel::FULL);
+    bool admit(uint64_t recording_key, const std::string &prefix) {
+        return collector.run_begin(recording_key, prefix, DumpArgsLevel::FULL);
     }
-    void close_failed(uint64_t run_epoch) { (void)collector.run_close(run_epoch, /*device_execution_complete=*/false); }
-    uint64_t bank_of(uint64_t run_epoch) const { return collector.run_terminal_bank_address(run_epoch); }
+    void close_failed(uint64_t recording_key) {
+        (void)collector.run_close(recording_key, /*device_execution_complete=*/false);
+    }
+    uint64_t bank_of(uint64_t recording_key) const { return collector.run_terminal_bank_address(recording_key); }
     size_t banks_in_use() const { return collector.run_terminal_banks_in_use(); }
 
     /**
@@ -239,11 +245,13 @@ struct Owner<PmuCollector> {
         collector.hold_retained_writer_for_test(true);
         return true;
     }
-    bool admit(uint64_t run_epoch, const std::string &prefix) {
-        return collector.run_begin(run_epoch, prefix + "/pmu.csv", PmuEventType::PIPE_UTILIZATION);
+    bool admit(uint64_t recording_key, const std::string &prefix) {
+        return collector.run_begin(recording_key, prefix + "/pmu.csv", PmuEventType::PIPE_UTILIZATION);
     }
-    void close_failed(uint64_t run_epoch) { collector.run_close(run_epoch, /*device_execution_complete=*/false); }
-    uint64_t bank_of(uint64_t run_epoch) const { return collector.run_terminal_bank_address(run_epoch); }
+    void close_failed(uint64_t recording_key) {
+        collector.run_close(recording_key, /*device_execution_complete=*/false);
+    }
+    uint64_t bank_of(uint64_t recording_key) const { return collector.run_terminal_bank_address(recording_key); }
     size_t banks_in_use() const { return collector.run_terminal_banks_in_use(); }
 
     /**
@@ -555,7 +563,7 @@ public:
         if (arm_rc != 0) return arm_rc;
         RunLocalDfxMetadata metadata{};
         metadata.dfx_recording_key = prepared.dfx_recording_key;
-        const int rc = start_shared_collectors_for_run(prepared.dfx, prepared.identity.run_epoch, metadata, admission);
+        const int rc = start_shared_collectors_for_run(prepared.dfx, metadata, admission);
         if (rc != 0) return rc;
         if (!open_dfx_execution(args)) return PTO_RUNTIME_ERR_INTERNAL;
         const int begin_rc = simpler::dfx::device_execution::begin(
@@ -567,10 +575,7 @@ public:
     }
 
     int settle_failed_run(const PreparedExecution &prepared) {
-        return settle_run_after_producer_stop(
-            prepared.dfx, prepared.pipeline_slot, prepared.identity.run_epoch, /*device_execution_complete=*/false,
-            prepared.dfx_recording_key
-        );
+        return settle_run_after_producer_stop(prepared, /*device_execution_complete=*/false);
     }
 
     uint64_t dump_bank_of(const PreparedExecution &prepared) const {
@@ -623,7 +628,7 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AFailedTeardownThatProvedTheStop
 
     // The stop, performed through the production seam, and then the production
     // settlement reading what that stop left. No boolean is handed in.
-    runner.stop_run_producers(kFirstRun, [] {});
+    first.stop_run_producers([] {});
     const int rc = runner.settle_failed_run(first);
     EXPECT_EQ(rc, 0) << "the failed teardown reported an ownership failure of its own";
 
@@ -631,6 +636,19 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AFailedTeardownThatProvedTheStop
         << "a teardown that proved every producer stopped still withdrew this run's bank";
     EXPECT_FALSE(runner.dump_host_state_released()) << "the failed run's host state went with the device storage";
 
+    runner.shut_down();
+}
+
+TEST(RunTerminalStopSettlementThroughTheRunner, CompletionCannotReplaceAJoin) {
+    OutputRoot root("runner-missing-join");
+    SettlementRunner runner;
+    ASSERT_TRUE(runner.stand_up());
+    auto run = runner.prepare_dump_run(kFirstRun, root.prefix(kFirstRun));
+    ASSERT_EQ(runner.start_failed_run(run), 0);
+    const auto held = runner.dump_bank_of(run);
+    ASSERT_NE(held, 0u);
+    EXPECT_EQ(runner.settle_run_after_producer_stop(run, true), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(runner.dump_bank_of(run), held);
     runner.shut_down();
 }
 
@@ -654,17 +672,18 @@ TEST(RunTerminalStopSettlementThroughTheRunner, TheStopRunsBeforeTheSettlementAn
     bool stop_ran = false;
     bool bank_still_held_during_stop = false;
     bool proof_raised_during_stop = true;
-    runner.stop_run_producers(kFirstRun, [&] {
+    first.stop_run_producers([&] {
         stop_ran = true;
         bank_still_held_during_stop = runner.dump_bank_of(first) == held;
-        proof_raised_during_stop = runner.run_producers_stopped(kFirstRun);
+        proof_raised_during_stop = first.producers_stopped();
     });
 
     EXPECT_TRUE(stop_ran) << "the seam did not perform the stop it owns";
     EXPECT_TRUE(bank_still_held_during_stop) << "the bank was settled before its producers were stopped";
     EXPECT_FALSE(proof_raised_during_stop) << "the proof was raised before the stop had returned";
-    EXPECT_TRUE(runner.run_producers_stopped(kFirstRun)) << "a completed stop left no proof";
-    EXPECT_FALSE(runner.run_producers_stopped(kSecondRun)) << "one run's stop answered for another";
+    EXPECT_TRUE(first.producers_stopped()) << "a completed stop left no proof";
+    auto second = runner.prepare_dump_run(kFirstRun, root.prefix(kSecondRun));
+    EXPECT_FALSE(second.producers_stopped()) << "one run's stop answered for another";
 
     EXPECT_EQ(runner.settle_failed_run(first), 0);
     EXPECT_EQ(runner.dump_bank_of(first), 0u) << "the settlement did not act on the stop it was given";
@@ -686,16 +705,12 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AStopThatThrewLeavesNoProofAndWi
     ASSERT_NE(held, 0u);
 
     EXPECT_THROW(
-        runner.stop_run_producers(
-            kSecondRun,
-            [] {
-                throw std::runtime_error("a producer thread could not be joined");
-            }
-        ),
+        second.stop_run_producers([] {
+            throw std::runtime_error("a producer thread could not be joined");
+        }),
         std::runtime_error
     );
-    EXPECT_FALSE(runner.run_producers_stopped(kSecondRun))
-        << "a stop that threw still claimed its producers had stopped";
+    EXPECT_FALSE(second.producers_stopped()) << "a stop that threw still claimed its producers had stopped";
 
     EXPECT_EQ(runner.settle_failed_run(second), 0);
     EXPECT_EQ(runner.dump_bank_of(second), held) << "a run whose stop failed handed its bank to the next one";
@@ -720,7 +735,7 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AReturnedBankIsTheNextRunsAndAWi
     ASSERT_EQ(runner.start_failed_run(first), 0);
     const uint64_t returned = runner.dump_bank_of(first);
     ASSERT_NE(returned, 0u) << "the admitted run was given no terminal bank";
-    runner.stop_run_producers(kFirstRun, [] {});
+    first.stop_run_producers([] {});
     ASSERT_EQ(runner.settle_failed_run(first), 0);
     EXPECT_EQ(runner.dump_banks_in_use(), 0u) << "a stopped failed run kept its bank";
 
@@ -729,9 +744,8 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AReturnedBankIsTheNextRunsAndAWi
     // The storage really came back: this run holds the very bank the first one
     // returned, which a pool that merely stopped counting it would not give.
     EXPECT_EQ(runner.dump_bank_of(second), returned) << "the bank a proved stop returned was not re-issued";
-    ASSERT_FALSE(runner.run_producers_stopped(kSecondRun)) << "the previous run's proof carried into this one";
-    ASSERT_TRUE(runner.run_producers_stopped(kFirstRun))
-        << "admitting a successor erased a predecessor's own stop proof";
+    ASSERT_FALSE(second.producers_stopped()) << "the previous run's proof carried into this one";
+    ASSERT_TRUE(first.producers_stopped()) << "admitting a successor erased a predecessor's own stop proof";
     ASSERT_EQ(runner.settle_failed_run(second), 0);
     EXPECT_EQ(runner.dump_banks_in_use(), 1u) << "a run whose producers were never stopped gave its bank back";
     EXPECT_EQ(runner.dump_bank_of(second), returned) << "a withheld run's bank moved while it was withheld";
@@ -752,7 +766,7 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AdmissionAfterTheseTwoRunsIsRefu
 
     auto first = runner.prepare_dump_run(kFirstRun, root.prefix(kFirstRun));
     ASSERT_EQ(runner.start_failed_run(first), 0);
-    runner.stop_run_producers(kFirstRun, [] {});
+    first.stop_run_producers([] {});
     ASSERT_EQ(runner.settle_failed_run(first), 0);
 
     auto second = runner.prepare_dump_run(kSecondRun, root.prefix(kSecondRun));
@@ -787,7 +801,7 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AFailedTeardownWithoutTheProofWi
 
     // No stop performed, which is the onboard platform's permanent state: that
     // base does not even offer the proof as an argument.
-    ASSERT_FALSE(runner.run_producers_stopped(kSecondRun));
+    ASSERT_FALSE(second.producers_stopped());
     const int rc = runner.settle_failed_run(second);
     EXPECT_EQ(rc, 0);
 

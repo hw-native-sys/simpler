@@ -109,22 +109,10 @@ struct ScopeStatsBuffer {
     // Header (first 64 bytes) — host copies this alone first to learn count.
     volatile uint32_t count;  // Number of valid records committed
     uint32_t _pad0;
-    // Which run's records these are, stamped by the producer when it acquires
-    // the buffer and immutable for as long as the device is executing: nothing
-    // rewrites it while records are being appended. The host copies identity
-    // out with the records, so a host-side copy keeps its run even after the
-    // device buffer has been returned to the pool and reused by a later run.
-    // Zero when the producer had no run identity to stamp.
-    //
-    // After the preceding producer stops, the next enabled run's AICPU init
-    // leader re-stamps a held buffer before handshake and orchestration. The
-    // predecessor's device terminal accounts for unsettled records in mapped
-    // mode; ordinary/unmapped collection settles its host boundary first.
-    // The pointer remains producer-owned.
-    uint64_t run_epoch;
-    // Buffer generation from the producer's persistent rotation counter.
-    // Together with `run_epoch` it identifies a buffer within that run;
-    // it is not a cross-run ordering key.
+    // The AICPU leader re-stamps a held buffer after the previous
+    // producer stops. A recording can have multiple execution sequences.
+    uint64_t recording_key;
+    // Buffer generation from the producer's rotation counter.
     uint32_t local_seq;
     uint32_t _pad1;
     uint64_t execution_sequence;
@@ -134,7 +122,9 @@ struct ScopeStatsBuffer {
 } __attribute__((aligned(64)));
 
 static_assert(offsetof(ScopeStatsBuffer, records) == 64, "ScopeStatsBuffer header must be exactly 64 bytes");
-static_assert(offsetof(ScopeStatsBuffer, run_epoch) % sizeof(uint64_t) == 0, "run_epoch must stay 8-byte aligned");
+static_assert(
+    offsetof(ScopeStatsBuffer, recording_key) % sizeof(uint64_t) == 0, "recording_key must stay 8-byte aligned"
+);
 
 // SPSC free queue: Host (producer) pushes recycled/new buffers, Device (AICPU
 // consumer) pops them when switching the current buffer.
@@ -162,7 +152,7 @@ struct ScopeStatsBufferState {
     volatile uint32_t published_buffer_count;  // Device: successful ready-queue commits
     uint32_t _reserved;
     // Published after device run initialization; stale accounting is not this run's.
-    volatile uint64_t run_epoch;
+    volatile uint64_t recording_key;
     uint32_t _pad[6];
 } __attribute__((aligned(64)));
 // The host maps this state by size, so a counter added inside the existing
@@ -171,7 +161,7 @@ static_assert(
     sizeof(ScopeStatsBufferState) == sizeof(ScopeStatsFreeQueue) + 64, "ScopeStatsBufferState must stay two lines"
 );
 
-static_assert(offsetof(ScopeStatsBufferState, run_epoch) == sizeof(ScopeStatsFreeQueue) + 32);
+static_assert(offsetof(ScopeStatsBufferState, recording_key) == sizeof(ScopeStatsFreeQueue) + 32);
 
 // Ready queue entry — when a ScopeStatsBuffer fills, AICPU pushes one of these
 // onto the per-thread ready queue for host pickup.

@@ -111,10 +111,8 @@ inline bool plan_calendar_args_dump(
     );
 }
 
-inline bool initialize_calendar_args_dump_image(
-    void *base, const CalendarArgsDumpPlan &plan, uint64_t run_epoch, DumpArgsLevel level
-) {
-    if (!scheduler_args_dump_init_image(base, plan.layout.total_size, plan.layout, run_epoch, level)) return false;
+inline bool initialize_calendar_args_dump_image(void *base, const CalendarArgsDumpPlan &plan, DumpArgsLevel level) {
+    if (!scheduler_args_dump_init_image(base, plan.layout.total_size, plan.layout, level)) return false;
     for (const auto &task : plan.tasks)
         if (!scheduler_args_dump_select_task(base, task)) return false;
     return true;

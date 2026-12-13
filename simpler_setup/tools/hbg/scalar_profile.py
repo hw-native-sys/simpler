@@ -220,7 +220,7 @@ def partition(records, kernels, *, nested_kernels=False):
                         "start_cycles": cursor,
                         "end_cycles": child["start_cycles"],
                         "task_id": node.get("task_id"),
-                        "run_epoch": root["run_epoch"],
+                        "execution_sequence": root["execution_sequence"],
                         **({"hbg_stage": node["hbg_stage"]} if "hbg_stage" in node else {}),
                     }
                 )
@@ -247,18 +247,18 @@ def partition(records, kernels, *, nested_kernels=False):
     }
 
 
-def analyze_streams(streams, metadata, task_rows, *, nested_kernels=False):
+def analyze_streams(streams, metadata, task_rows, *, sequence, nested_kernels=False):
     """Join same-worker, same-run L1 kernel intervals to the detailed L3 records."""
     kernels = defaultdict(list)
     for row in task_rows:
-        worker, task, registration, begin, end, _, epoch = row[:7]
-        kernels[(worker, epoch)].append(
+        worker, task, registration, begin, end, _ = row[:6]
+        kernels[worker].append(
             {
                 "task_id": task,
                 **({} if nested_kernels else {"reg_task_id": registration}),
                 "start_cycles": begin,
                 "end_cycles": end,
-                "run_epoch": epoch,
+                "execution_sequence": sequence,
                 "kind": "scalar_kernel",
             }
         )
@@ -266,7 +266,7 @@ def analyze_streams(streams, metadata, task_rows, *, nested_kernels=False):
     if len(streams) != len(metadata):
         raise ValueError("Scalar stream metadata count differs from record streams")
     for records, stream in zip(streams, metadata):
-        detailed = [r for r in records if r["kind"].startswith("scalar_")]
+        detailed = [dict(r, execution_sequence=sequence) for r in records if r["kind"].startswith("scalar_")]
         if not detailed:
             continue
         if stream.get("producer") != "aicore":
@@ -288,14 +288,9 @@ def analyze_streams(streams, metadata, task_rows, *, nested_kernels=False):
                 }
             )
             continue
-        for epoch in sorted({r["run_epoch"] for r in detailed}):
-            result = partition(
-                [r for r in detailed if r["run_epoch"] == epoch],
-                kernels[(stream["worker_id"], epoch)],
-                nested_kernels=nested_kernels,
-            )
-            result.update(worker_id=stream["worker_id"], scheduler_id=stream["scheduler_id"], run_epoch=epoch)
-            profiles.append(result)
+        result = partition(detailed, kernels[stream["worker_id"]], nested_kernels=nested_kernels)
+        result.update(worker_id=stream["worker_id"], scheduler_id=stream["scheduler_id"], execution_sequence=sequence)
+        profiles.append(result)
     return profiles
 
 
@@ -408,7 +403,7 @@ def trace_events(
                 args["hbg_stage"] = stage
                 name = operation.removeprefix("scheduler_") + suffix
                 if kernel_labels and kind in ("scalar_kernel", "scalar_task_skip"):
-                    key = (row["run_epoch"], worker, row.get("reg_task_id"))
+                    key = (row["execution_sequence"], worker, row.get("reg_task_id"))
                     name = kernel_labels.get(key, name)
                 name = f"{stage} · {name}"
             args["capture_complete"] = profile["complete"]
@@ -454,12 +449,18 @@ def main():
             rows[metric["record_index"]].update({k: v for k, v in metric.items() if k != "record_index"})
         streams.append(rows)
         metadata.append(stream)
-    from simpler_setup.tools._runtime_dispatch import CALENDAR_MODEL, get  # noqa: PLC0415
+    from simpler_setup.tools._runtime_dispatch import CALENDAR_MODEL, execution_sequence, get  # noqa: PLC0415
 
     capture_meta = raw["metadata"]
     model = capture_meta.get("scheduler_model")
     get(capture_meta.get("runtime"), model)
-    profiles = analyze_streams(streams, metadata, raw["aicore_tasks"], nested_kernels=model == CALENDAR_MODEL)
+    profiles = analyze_streams(
+        streams,
+        metadata,
+        raw["aicore_tasks"],
+        sequence=execution_sequence(capture_meta),
+        nested_kernels=model == CALENDAR_MODEL,
+    )
     report = {
         "complete": bool(profiles) and all(p["complete"] for p in profiles),
         "clock_freq_hz": raw["metadata"]["clock_freq_hz"],

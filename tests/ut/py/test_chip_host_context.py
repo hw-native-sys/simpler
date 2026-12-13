@@ -81,9 +81,7 @@ def pair() -> tuple[dict[str, Any], dict[str, Any]]:
         ),
     )
     run = host["metadata"]["host_orch"]["runs"][0]
-    identity = {
-        k: run[k] for k in ["os_pid", "host_invocation", "run_id", "dispatch_id", "run_epoch", "slot_id", "generation"]
-    }
+    identity = {k: run[k] for k in ["os_pid", "host_invocation", "run_id", "dispatch_id", "slot_id", "generation"]}
     split["source_clock_alignment"]["host_identity"] = identity
     host["metadata"]["host_orch"]["passes"] = [
         dict(
@@ -105,13 +103,24 @@ def pair() -> tuple[dict[str, Any], dict[str, Any]]:
     ]
     chip: dict[str, Any] = dict(
         traceEvents=[
-            dict(ph="X", pid=2, tid=30040, ts=0, dur=15, name="Graph Init", args=dict(run_epoch=7, first_start_us=20)),
-            dict(ph="X", pid=4, tid=10001, ts=20, dur=60, name="kernel", args=dict(run_epoch=7)),
+            dict(
+                ph="X",
+                pid=2,
+                tid=30040,
+                ts=0,
+                dur=15,
+                name="Graph Init",
+                args=dict(execution_sequence=31, first_start_us=20),
+            ),
+            dict(ph="X", pid=4, tid=10001, ts=20, dur=60, name="kernel", args=dict(execution_sequence=31)),
         ],
         metadata=dict(
             timeline_origin_ns=1160000,
             split_view=dict(split, source_time_offset_us=160),
-            graph_scheduler=dict(instances=[dict(run_epoch=7, first_start_us=20, preparation_to_execution_us=2)]),
+            collection=dict(execution_end=dict(sequence=31), host_invocation=dict(pid=9, inv=70)),
+            graph_scheduler=dict(
+                instances=[dict(execution_sequence=31, first_start_us=20, preparation_to_execution_us=2)]
+            ),
         ),
     )
     return host, chip
@@ -137,6 +146,14 @@ def test_current_orch_selected_and_device_relative_timing_rebased_consistently()
 
 def test_pair_alignment_identity_and_missing_detail_fail_closed():
     host, chip = pair()
+    wrong = copy.deepcopy(chip)
+    wrong["metadata"]["collection"]["host_invocation"]["inv"] = 71
+    with pytest.raises(ValueError, match="clock placement"):
+        attach_host_orch(host, wrong)
+    wrong = copy.deepcopy(chip)
+    wrong["traceEvents"][0]["args"]["execution_sequence"] = 7
+    with pytest.raises(ValueError, match="one selected"):
+        attach_host_orch(host, wrong)
     wrong = copy.deepcopy(host)
     wrong["metadata"]["split_view"]["pair_id"] = "other"
     with pytest.raises(ValueError, match="pair"):
@@ -150,7 +167,7 @@ def test_pair_alignment_identity_and_missing_detail_fail_closed():
     with pytest.raises(ValueError, match="launch"):
         attach_host_orch(wrong, chip)
     wrong = copy.deepcopy(host)
-    wrong["metadata"]["host_orch"]["passes"][0]["identity"]["run_epoch"] = 8
+    wrong["metadata"]["host_orch"]["passes"][0]["identity"]["generation"] = 8
     with pytest.raises(ValueError, match="identity"):
         attach_host_orch(wrong, chip)
     wrong = copy.deepcopy(host)
@@ -172,8 +189,12 @@ def test_native_capture_records_split_and_attach_without_host_layout(tmp_path):
     context = capture_context(tmp_path)
     assert context is not None
     trace: dict[str, Any] = dict(
-        traceEvents=[dict(ph="X", pid=4, tid=10001, ts=200, dur=10, name="kernel", args=dict(run_epoch=7))],
-        metadata=dict(timeline_origin_ns=1000000, clock_alignment=dict(status="bounded", slack_ns=10000)),
+        traceEvents=[dict(ph="X", pid=4, tid=10001, ts=200, dur=10, name="kernel", args=dict(execution_sequence=31))],
+        metadata=dict(
+            timeline_origin_ns=1000000,
+            clock_alignment=dict(status="bounded", slack_ns=10000),
+            collection=dict(execution_end=dict(sequence=31), host_invocation=dict(pid=9, inv=70)),
+        ),
     )
     identity = {k: v for k, v in context["native_invocations"]["runs"][0].items() if k != "start_ns"}
     trace["metadata"]["clock_alignment"]["host_identity"] = identity
@@ -188,7 +209,7 @@ def test_native_capture_records_split_and_attach_without_host_layout(tmp_path):
     assert len(intervals) == 1
     assert intervals[0]["name"] == "graph_submit"
     assert intervals[0]["ts"] == 0 and intervals[0]["dur"] == 10
-    assert result["metadata"]["host_orch_context"]["native_identity"]["run_epoch"] == 7
+    assert result["metadata"]["host_orch_context"]["native_identity"]["host_invocation"] == 70
 
 
 def test_graph_marker_vocabulary_matches_cpp_wire_names():
@@ -213,7 +234,7 @@ def test_same_epoch_from_another_host_cannot_replace_alignment_invocation():
 def test_context_inputs_preserve_ordinary_host_tracks_and_flows():
     task = dict(
         task_id=3,
-        run_epoch=0,
+        execution_sequence=1,
         func_id=1,
         core_id=0,
         core_type="aic",
@@ -223,7 +244,7 @@ def test_context_inputs_preserve_ordinary_host_tracks_and_flows():
         dispatch_time_us=25,
         finish_time_us=45,
     )
-    phase = dict(phase="orch_submit", task_id=3, run_epoch=0, start_time_us=10, end_time_us=20)
+    phase = dict(phase="orch_submit", task_id=3, start_time_us=10, end_time_us=20)
     kwargs: dict[str, Any] = dict(
         tasks=[task],
         output_path=None,

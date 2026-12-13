@@ -31,7 +31,7 @@ KERNELS_BASE = "../../../../../../examples/a2a3/tensormap_and_ringbuffer/vector_
 # Required leading columns — keep in sync with build_csv_header() in
 # pmu_collector.cpp. Counter columns follow these and vary per event_type.
 _REQUIRED_HEADER_PREFIX = ("thread_id", "core_id", "task_id", "func_id", "core_type", "pmu_total_cycles")
-_REQUIRED_TRAILING_COLUMNS = ("event_type", "run_epoch", "execution_sequence")
+_REQUIRED_TRAILING_COLUMNS = ("event_type", "recording_key", "execution_sequence")
 
 
 @scene_test(level=2, runtime="tensormap_and_ringbuffer")
@@ -119,7 +119,7 @@ class TestPmu(SceneTestCase):
         # / batches per-task PMU sampling.
         assert len(lines) >= 2, f"pmu.csv has no data rows (only header): {lines}"
 
-        key_index = header_cols.index("run_epoch")
+        key_index = header_cols.index("recording_key")
         sequence_index = header_cols.index("execution_sequence")
         identities = set()
         for row in lines[1:]:

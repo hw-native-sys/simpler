@@ -60,7 +60,7 @@ def _assert_every_task_counted(path):
     rows_by_id = {TaskId(int(row["task_id"], 16)): row for row in rows}
     assert len(rows) == len(rows_by_id) == len(expected), "PMU CSV has missing or duplicate task rows"
     assert rows_by_id.keys() == expected.keys(), "PMU CSV task IDs do not match the submitted chain"
-    identities = {(int(row["run_epoch"]), int(row["execution_sequence"])) for row in rows}
+    identities = {(int(row["recording_key"]), int(row["execution_sequence"])) for row in rows}
     assert len(identities) == 1, f"PMU CSV mixes execution identities: {identities}"
     recording_key, sequence = identities.pop()
     assert recording_key > 0 and sequence > 0, (recording_key, sequence)

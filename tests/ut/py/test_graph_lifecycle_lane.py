@@ -17,11 +17,9 @@ from simpler_setup.tools import swimlane_converter as sc
 
 
 def test_graph_init_keeps_recorded_duration_identity_and_scheduler(tmp_path):
-    capture = Capture(runtime="host_build_graph", level=4, clock_freq_hz=1_000_000)
-    capture.sched_phase(
-        phase="graph_localize", thread=4, task_id=24, start=10, end=14, tasks_processed=229, run_epoch=7
-    )
-    capture.sched_phase(phase="graph_prepare", thread=4, task_id=24, start=15, end=20, run_epoch=7)
+    capture = Capture(runtime="host_build_graph", level=4, clock_freq_hz=1_000_000, execution_sequence=7)
+    capture.sched_phase(phase="graph_localize", thread=4, task_id=24, start=10, end=14, tasks_processed=229)
+    capture.sched_phase(phase="graph_prepare", thread=4, task_id=24, start=15, end=20)
     path = tmp_path / "capture.json"
     path.write_text(json.dumps(capture.build()))
     data = sc.read_perf_data(path)
@@ -31,7 +29,12 @@ def test_graph_init_keeps_recorded_duration_identity_and_scheduler(tmp_path):
     (init,) = [e for e in trace["traceEvents"] if e.get("args", {}).get("stage") == "localize"]
     assert (init["name"], init["tid"], init["ts"], init["dur"]) == ("G0 / t24 Graph Init", 30040, 0, 4)
     args = init["args"]
-    assert (args["run_epoch"], args["outer_task_id"], args["scheduler_thread"], args["logical_task_count"]) == (
+    assert (
+        args["execution_sequence"],
+        args["outer_task_id"],
+        args["scheduler_thread"],
+        args["logical_task_count"],
+    ) == (
         7,
         24,
         4,
@@ -54,7 +57,7 @@ def test_converter_places_lifecycle_on_existing_scheduler_with_or_without_host()
     ]
     task = dict(
         task_id=hbg_sub_task(3, 0),
-        run_epoch=0,
+        execution_sequence=1,
         func_id=1,
         core_id=0,
         core_type="aic",
@@ -86,7 +89,7 @@ def test_graph_execution_boundaries_use_physical_kernel_times_and_actual_core_tr
     tasks = [
         dict(
             task_id=hbg_sub_task(3, i),
-            run_epoch=0,
+            execution_sequence=1,
             func_id=1,
             core_id=i,
             core_type="aic",
