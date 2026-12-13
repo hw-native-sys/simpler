@@ -1017,8 +1017,8 @@ struct CalendarLocalCall {
 };
 static_assert(sizeof(CalendarLocalCall) == 32);
 
-// Carry a small release-only MIX join in the spare space of a bound call.
-// Control rows, software fan-ins and joins with arrivals still end a run.
+// Carry a compact MIX follower or a release-only leader in a bound call.
+// Control rows, software fan-ins and leaders awaiting peers end a run.
 inline constexpr uint32_t CALENDAR_WINDOW_SIZE = 12;
 struct CalendarLaunchWindow {
     static constexpr uint32_t local_replicas = CALENDAR_DISPATCH_REPLICAS / PLATFORM_NUM_DIES;
@@ -1037,8 +1037,12 @@ static inline __aicore__ bool percounter_window_row(const __gm__ CalendarExecuti
     if ((flags & helpers) || row.wait_count) return false;
     if (flags & CALENDAR_EXEC_ZERO_MIX_DELTA) return true;
     const auto word = row.mix_delta;
-    if (!(word & CALENDAR_JOIN_TAG) || !(word & CALENDAR_JOIN_RELEASE)) return false;
-    if (word < (1U << CALENDAR_JOIN_PAYLOAD_SHIFT)) return true;
+    const uint32_t tag = word & CALENDAR_JOIN_TAG;
+    if (!tag) return false;
+    if (word < (1U << CALENDAR_JOIN_PAYLOAD_SHIFT)) return (word & CALENDAR_JOIN_RELEASE) != 0;
+    // A compact follower needs only the leader's ordinal. An ordinary
+    // leader still interprets the arrival list for its two peers.
+    if (!(word & CALENDAR_JOIN_RELEASE) && tag - 1 == (flags & CALENDAR_EXEC_ROLE_MASK)) return false;
     // A receiver must observe its peer before publishing entry to a
     // hardware group. Leave combined waits in the normal interpreter.
     return word <= UINT16_MAX && !(flags & CALENDAR_EXEC_BARRIER_RECEIVE);
@@ -1143,6 +1147,10 @@ static inline __aicore__ bool percounter_issue_window(
         const auto &local = calls[i];
         if (const uint32_t packed = local.peer_release) {
             const uint32_t leader = (packed & CALENDAR_JOIN_TAG) - 1;
+            // Binding must not advertise arrival. Publish only when this
+            // lane reaches the row, after its preceding call returned.
+            if (!(packed & CALENDAR_JOIN_RELEASE))
+                percounter_ssbuf_store_release(&cfg.ssbuf->mix.arrive[cfg.cluster_lane], first_sequence + i);
             const uint32_t release = sequence_base + (packed >> CALENDAR_JOIN_PAYLOAD_SHIFT);
             const uint64_t begin = Trace ? get_sys_cnt_aicore() : 0;
             if (!percounter_calendar_wait(cfg, [&]() __aicore__ {
