@@ -201,7 +201,12 @@ int aclrtDestroyEvent(aclrtEvent p) {
     std::free(p);
     return 0;
 }
-int aclrtRecordEvent(aclrtEvent, aclrtStream) { return 0; }
+int aclrtRecordEvent(aclrtEvent event, aclrtStream stream) {
+    auto &c = native_admission_transport::control();
+    if (c.trace_stream_events)
+        c.stream_events.push_back({native_admission_transport::StreamEvent::Op::Record, stream, event});
+    return 0;
+}
 int aclrtResetEvent(aclrtEvent, aclrtStream) { return 0; }
 int aclrtQueryEventStatus(aclrtEvent, aclrtEventRecordedStatus *out) {
     *out = native_admission_transport::control().events_complete ? ACL_EVENT_RECORDED_STATUS_COMPLETE :
@@ -215,7 +220,12 @@ int aclrtEventGetTimestamp(aclrtEvent, uint64_t *out) {
     *out = 1;
     return 0;
 }
-int aclrtStreamWaitEvent(aclrtStream, aclrtEvent) { return 0; }
+int aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent event) {
+    auto &c = native_admission_transport::control();
+    if (c.trace_stream_events)
+        c.stream_events.push_back({native_admission_transport::StreamEvent::Op::Wait, stream, event});
+    return 0;
+}
 int aclrtSynchronizeStream(aclrtStream stream) { return rtStreamSynchronize(stream); }
 int aclrtSynchronizeStreamWithTimeout(aclrtStream stream, int32_t) { return rtStreamSynchronize(stream); }
 int aclrtGetStreamResLimit(aclrtStream, int, uint32_t *out) {

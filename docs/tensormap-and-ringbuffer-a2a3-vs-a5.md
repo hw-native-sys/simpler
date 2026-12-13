@@ -361,18 +361,17 @@ An enqueued image is not evidence that a captured graph has executed. The defaul
 image is approximately 24.7 MB per run; the run retains a host snapshot and pinned
 upload storage through its existing resource lifetime.
 
-The two construct that ordering differently, because their stream shapes differ.
-A5 aggregates, so a successor's AICPU payload enters one stream's FIFO behind
-the predecessor's whole-operator boundary record. A2/A3 keeps the AICPU and
-AICore streams distinct — the AICPU Run kernel spins in the handshake until the
-AICore workers publish, so the two must be dispatched concurrently — and splits
-the ordering across them: the successor's AICore stream takes an event wait on
-the predecessor's whole-operator boundary, while the successor's AICPU op is
-ordered by the AICPU stream's own FIFO behind the predecessor's payload, its
-own-AICore-boundary wait, its whole-operator marker and its boundary record. The
-own-AICore wait is queued *after* the AICPU payload for the handshake reason
-above, and a predecessor that published no whole-operator boundary is refused as
-a join target.
+On both A2/A3 and A5, a joined successor waits on the predecessor's
+whole-operator boundary on the successor's AICPU stream (the caller stream
+when supplied). The two runs need not share a FIFO. The successor records
+proof of wait consumption on that same stream before the entry fork orders
+its AICore work. A predecessor without a whole-operator boundary is not a
+valid join target.
+
+The wait for a run's **own** AICore completion is separate. It follows the
+AICPU payload and precedes the whole-operator boundary record on the AICPU
+stream. On A2/A3 the AICPU Run kernel needs the AICore workers to publish
+during the handshake, so the two kernels must be able to run concurrently.
 
 Both therefore read failure details only from the run's own retained published
 result. A missing or short result leaves the execution error intact rather than

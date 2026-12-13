@@ -24,6 +24,12 @@ struct AsyncCopy {
     const void *source;
     size_t bytes;
 };
+struct StreamEvent {
+    enum class Op { Record, Wait };
+    Op op;
+    void *stream;
+    void *event;
+};
 struct Control {
     size_t ceiling{std::numeric_limits<size_t>::max()};
     size_t bytes{0};
@@ -78,6 +84,8 @@ struct Control {
     std::vector<std::vector<unsigned char>> aicpu_argument_copies;
     size_t binary_register_calls{0};
     size_t event_create_calls{0};
+    bool trace_stream_events{false};
+    std::vector<StreamEvent> stream_events;
     size_t event_destroy_calls{0};
     size_t live_events{0};
     size_t fail_event_create{0};
