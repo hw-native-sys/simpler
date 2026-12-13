@@ -2768,6 +2768,24 @@ TEST(CalendarPhases, UnmeasuredSiblingVectorsShareAFullWaveBeforeTheirNarrowTail
     }
 }
 
+TEST(CalendarPhases, UnmeasuredCubeSiblingsGiveTheSerialTailFirstChoice) {
+    // Both C2 branches fit at once. The second feeds one Vector and
+    // keeps its first choice only if the other branch also fits.
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {0}, {1}, {2}};
+    auto tasks = cube_tasks(fanins);
+    for (auto t : {0, 3, 4}) {
+        tasks[t].active_mask = 2;
+        tasks[t].core_type_index = 1;
+    }
+    tasks[1].block_num = tasks[2].block_num = tasks[3].block_num = 2;
+    for (uint32_t clusters : {4U, 3U}) {
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(tasks, clusters, {}, &plan));
+        ASSERT_LT(plan.indices[0], plan.indices[1]);
+        EXPECT_EQ(percounter_order_task_id(plan.rows[plan.indices[0]].entry), clusters == 4U ? 2U : 1U);
+    }
+}
+
 TEST(CalendarPhases, TiedVectorsAfterMixPreferTheShorterClusterHistory) {
     // V2 occupies both Vectors of cluster 0. After MIX2, all four
     // Vectors are equally available but cluster 1 has shorter lanes.

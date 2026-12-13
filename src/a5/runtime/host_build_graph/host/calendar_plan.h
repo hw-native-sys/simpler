@@ -532,6 +532,31 @@ inline bool build_static_calendar(
         // work between these producers and their short consumers.
         for (const auto &group : successors) {
             if (group.size() < 2) continue;
+            // When sibling Cube waves fit together, give the first
+            // available clusters to the one feeding a serial Vector
+            // tail. The tail has no spare block to hide late starts.
+            const auto cube_tail = [&](uint32_t t) {
+                const auto &cube = tasks[t];
+                if (cube.active_mask != 1 || cube.block_num < 2 || cube.sync_start || cube.has_predicate ||
+                    cube.may_defer || cube.fanin_count != 1 || successors[t].size() != 1)
+                    return 0;
+                const auto &tail = tasks[successors[t].front()];
+                if (tail.active_mask != 2 || tail.fanin_count != 1 || tail.sync_start || tail.has_predicate ||
+                    tail.may_defer)
+                    return 0;
+                return tail.block_num;
+            };
+            uint64_t cubes = 0;
+            bool parallel_tail = false;
+            for (auto t : group) {
+                const auto width = cube_tail(t);
+                if (width > 0) cubes += tasks[t].block_num;
+                if (width > 1) parallel_tail = true;
+            }
+            if (parallel_tail && cubes <= cluster_count) {
+                for (auto t : group)
+                    if (cube_tail(t) == 1) priority[t] = 1;
+            }
             const auto shrink = [&](uint32_t t) {
                 const auto &wide = tasks[t];
                 if (wide.active_mask != 2 || wide.sync_start || wide.has_predicate || wide.may_defer ||
