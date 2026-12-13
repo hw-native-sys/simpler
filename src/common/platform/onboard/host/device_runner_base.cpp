@@ -4201,16 +4201,21 @@ DeviceRunnerBase::device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, 
     return region.payload;
 }
 
-int DeviceRunnerBase::request_peer_cancel(uint32_t pipeline_slot, uint64_t run_epoch) {
-    if (run_epoch == 0) return PTO_RUNTIME_ERR_INVALID_STATE;
+int DeviceRunnerBase::request_peer_cancel(const ActiveExecution &active) {
+    if (!active.prepared) return PTO_RUNTIME_ERR_INVALID_STATE;
+    const auto &identity = active.prepared->identity;
     std::lock_guard<std::mutex> lock(run_result_mu_);
-    const auto it = run_result_storage_.find(run_epoch);
-    if (it == run_result_storage_.end() || it->second.pipeline_slot != pipeline_slot ||
-        it->second.lease.device_ptr == nullptr)
+    const auto it = run_result_storage_.find(identity.run_epoch);
+    if (it == run_result_storage_.end() || it->second.pipeline_slot != identity.pipeline_slot ||
+        !it->second.initialized)
         return PTO_RUNTIME_ERR_INVALID_STATE;
-    auto *storage = reinterpret_cast<NativeInvocationResultStorage *>(it->second.lease.device_ptr);
+    // Even a failed copy may have changed GM. Keep the allocation for retries
+    // until last use, then discard it instead of handing the flag to a new run.
+    it->second.cancel_attempted = true;
+    auto *storage = static_cast<NativeInvocationResultStorage *>(it->second.lease.device_ptr);
+    const uint32_t requested = 1;
     return rtMemcpy(
-        &storage->peer_cancel_epoch, sizeof(run_epoch), &run_epoch, sizeof(run_epoch), RT_MEMCPY_HOST_TO_DEVICE
+        &storage->peer_cancel_requested, sizeof(requested), &requested, sizeof(requested), RT_MEMCPY_HOST_TO_DEVICE
     );
 }
 
@@ -4470,8 +4475,8 @@ int DeviceRunnerBase::finish_result_release(RunResultStorage &storage) {
     // A poisoned driver admits no per-resource free. The context retains the
     // region until its verified reset or terminal quarantine path.
     if (!can_accept_run()) return 0;
-    // Cache ordinary sequential results. A diagnostic window finishes its own allocation.
-    const int rc = reported_pool_.release(storage.lease, true, !storage.retain_evidence);
+    const bool reuse = !storage.retain_evidence && !storage.cancel_attempted;
+    const int rc = reported_pool_.release(storage.lease, true, reuse);
     if (rc != 0) return rc;
     run_result_storage_.erase(storage.lease.run_epoch);
     return 0;

@@ -437,6 +437,7 @@ static size_t timing_bytes;
 static void *result_target;
 static const void *result_source;
 static bool fail_result_initialization;
+static void *fail_cancel_after_write;
 bool device_phase_capture_enabled() { return true; }
 extern "C" const char *get_platform();
 extern "C" bool publish_runtime_chip_swimlane_extensions(Runtime *) noexcept {
@@ -525,6 +526,10 @@ extern "C" rtError_t rtMemcpy(void *dst, uint64_t, const void *src, uint64_t byt
     if (fail_result_initialization && kind == RT_MEMCPY_HOST_TO_DEVICE &&
         bytes == sizeof(NativeInvocationResultStorage))
         return -785;
+    if (kind == RT_MEMCPY_HOST_TO_DEVICE && dst == fail_cancel_after_write) {
+        std::memcpy(dst, src, bytes);
+        return -786;
+    }
     if (observation_probe && kind == RT_MEMCPY_DEVICE_TO_HOST) {
         if (src == observation_record) {
             ++private_reads;
@@ -1908,6 +1913,34 @@ static void check_result_prepare_refusal() {
     runner.release_result();
     runner.finish();
 }
+// A failed DMA may already have written the flag. Neither outcome may
+// leave a pending request in the next execution's result allocation.
+static void check_cancel_reuse(bool transfer_error) {
+    ProbeRunner runner;
+    runner.initialize();
+    Runtime runtime;
+    const NativeRunIdentity id{41, 1, 1, 0};
+    auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(id, runtime, CallConfig{}, 0);
+    assert(runner.ensure_device_run_result_region(id, prepared->kernel_args, requested_native_result()) == 0);
+    auto *original = static_cast<NativeInvocationResultStorage *>(runner.result_region_ptr(41));
+    DeviceRunnerBase::ActiveExecution active(std::move(prepared), LaunchProgress::Complete);
+    if (transfer_error) fail_cancel_after_write = &original->peer_cancel_requested;
+    assert(runner.request_peer_cancel(active) == (transfer_error ? -786 : 0));
+    fail_cancel_after_write = nullptr;
+    assert(original->peer_cancel_requested != 0);
+    runner.release_result(41);
+    KernelArgsHelper next;
+    assert(
+        runner.ensure_device_run_result_region(NativeRunIdentity{42, 1, 2, 0}, next, requested_native_result()) == 0
+    );
+    auto *successor = static_cast<NativeInvocationResultStorage *>(runner.result_region_ptr(42));
+    assert(successor->peer_cancel_requested == 0);
+    assert(runner.request_peer_cancel(active) == PTO_RUNTIME_ERR_INVALID_STATE);
+    assert(successor->peer_cancel_requested == 0);
+    runner.release_result(42);
+    runner.finish();
+}
+
 // Result backing is cold-initialized, never restored by a recorded Host DMA.
 // Failed initialization must not make allocator bytes observable as a result.
 static void check_result_publication(bool has_caller, int failure_step) {
@@ -2768,6 +2801,8 @@ int main(int argc, char **argv) {
     check_level_publication(true);
     check_capture_host_effect_refusal();
     check_result_prepare_refusal();
+    check_cancel_reuse(false);
+    check_cancel_reuse(true);
     for (bool has_caller : {false, true})
         for (int failure_step : {0, 1, 2, 3})
             check_result_publication(has_caller, failure_step);

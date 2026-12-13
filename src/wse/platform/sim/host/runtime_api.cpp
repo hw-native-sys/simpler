@@ -329,20 +329,6 @@ static uint64_t upload_chip_callable_buffer_wrapper(void *runner_ctx, const void
     );
 }
 
-static const void *
-get_run_result_wrapper(void *runner_ctx, uint32_t pipeline_slot, uint64_t run_epoch, size_t *bytes_out) {
-    if (runner_ctx == nullptr) {
-        if (bytes_out != nullptr) *bytes_out = 0;
-        return nullptr;
-    }
-    try {
-        return static_cast<WseHostRunner *>(runner_ctx)->device_run_result(pipeline_slot, run_epoch, bytes_out);
-    } catch (...) {
-        if (bytes_out != nullptr) *bytes_out = 0;
-        return nullptr;
-    }
-}
-
 static int get_pmu_enabled(void *runner_ctx) {
     if (runner_ctx == nullptr) return 0;
     return static_cast<WseHostRunner *>(runner_ctx)->pmu_enabled() ? 1 : 0;
@@ -485,12 +471,7 @@ static const HostApiOps g_host_api_ops = {
     .host_phase_pool_arm = host_phase_pool_arm,
     .host_phase_pool_finish = host_phase_pool_finish,
     .publish_chip_swimlane_extension = publish_chip_swimlane_extension,
-    // The simulated AICPU runs in this process and shares the runtime's
-    // address space, so the region is host memory its device side writes
-    // directly rather than an allocation a transfer has to cross. The channel
-    // is still the run-owned one: a run publishes its own record before its
-    // kernel returns, and the epoch decides whose record a reader gets.
-    .get_run_result = get_run_result_wrapper,
+    .get_run_result = nullptr,
     .declare_caller_device_writes = declare_caller_device_writes,
     .caller_device_span_written_by_other_run = caller_device_span_written_by_other_run,
     .get_orchestration_scratch = get_orchestration_scratch,
@@ -1062,8 +1043,8 @@ int simpler_prepare_run(
         {
             STRACE("chip.run.prepare_execution");
             rc = runner->prepare_execution(
-                *state->runtime, state->config, state->descriptor.pipeline_slot, state->identity(), state->descriptor,
-                std::move(admission), &state->prepared_execution
+                *state->runtime, state->config, state->identity(), state->descriptor, std::move(admission),
+                &state->prepared_execution
             );
         }
         if (rc != 0) return cleanup_failed_prepare(state, rc);
@@ -1208,18 +1189,9 @@ int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) 
             const DrainOutcome drain = state->drain_with_peer_cancel();
             if (state->completion_rc == 0) state->completion_rc = drain.combined();
             if (!drain.physical_complete) return drain.device_rc != 0 ? drain.device_rc : PTO_RUNTIME_ERR_INTERNAL;
-            // The backend consumes its active run during drain. Preserve that proof
-            // before allocating the host result owner, so retirement can retry.
+            // A retry after a diagnostic or binding failure must not drain the PE threads twice.
             state->physical_complete = true;
         }
-        try {
-            state->runner->retain_run_result(state->descriptor.pipeline_slot, state->descriptor.run_epoch);
-        } catch (const std::bad_alloc &) {
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
-        // Fallible diagnostics precede staging ownership transfer.
-        // A retry keeps the returned physical proof and retained result, but
-        // must still own the original slot staging and execution claim.
         STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
         emit_native_run_runner_wall(state);
         emit_device_phase_markers(state->runner);
@@ -1261,10 +1233,7 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     NativeRunPhase phase = state->phase.load(std::memory_order_acquire);
     if (phase == NativeRunPhase::Prepared) return PTO_RUNTIME_ERR_INTERNAL;
     if (phase == NativeRunPhase::Complete) return state->completion_rc;
-    if (state->physical_complete) {
-        state->result_observed = true;
-        return state->completion_rc;
-    }
+    if (state->physical_complete) return state->completion_rc;
     // Bind the calling thread to this runner's simulated device before the
     // drain, so sim's lifecycle entry points carry the same contract as
     // onboard's. attach_current_thread() is idempotent for a thread already
@@ -1293,7 +1262,6 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     // result: a device error first, and a diagnostics ownership failure still
     // reaching the caller behind it.
     if (state->completion_rc == 0) state->completion_rc = drain.combined();
-    state->result_observed = true;
     state->physical_complete = drain.physical_complete;
     if (state->physical_complete) state->phase.store(NativeRunPhase::Complete, std::memory_order_release);
     emit_native_run_runner_wall(state);
@@ -1360,12 +1328,6 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
         if (attach_rc == 0) {
             {
                 STRACE("chip.run.validate");
-                const DeviceRunTerminal terminal =
-                    state->runner->device_run_terminal(state->descriptor.pipeline_slot, state->descriptor.run_epoch);
-                if (execution_rc != 0)
-                    state->host_api.set_observed_run_status(
-                        terminal.state == DeviceRunTerminalState::Failed ? terminal.code : 0
-                    );
                 validation_rc =
                     (deliver_outputs || execution_rc != 0) && (state->runtime != nullptr || execution_rc != 0) ?
                         copy_back_run_outputs_impl(
@@ -1396,7 +1358,6 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
         state->runner_claimed = false;
     }
     if (state->retired_host_staging != nullptr) state->runner->free_tensor(state->retired_host_staging);
-    state->runner->release_run_result(state->descriptor.run_epoch);
     destroy_native_run_context(state);
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns);
     if (validation_rc != 0) return validation_rc;

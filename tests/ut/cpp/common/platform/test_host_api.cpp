@@ -228,6 +228,25 @@ TEST(HostApiTest, RunResultIsAbsentWhenTheBackendProvidesNoRegion) {
     EXPECT_EQ(bytes, 0u);
 }
 
+TEST(HostApiTest, MappedRunResultRequiresMatchingPublicationAndBoundedPayload) {
+    const HostApiOps ops{};
+    HostApi api(nullptr, 0, 0, 42, &ops);
+    DeviceRunResultRegion region{};
+    api.bind_run_result(region);
+    region.payload_bytes = 1;
+    size_t bytes = 123;
+    EXPECT_EQ(api.run_result(&bytes), nullptr);
+    EXPECT_EQ(bytes, 0u);
+    region.published = 41;
+    EXPECT_EQ(api.run_result(nullptr), nullptr);
+    region.published = 42;
+    EXPECT_EQ(api.run_result(&bytes), region.payload);
+    EXPECT_EQ(bytes, 1u);
+    region.payload_bytes = sizeof(region.payload) + 1;
+    EXPECT_EQ(api.run_result(&bytes), nullptr);
+    EXPECT_EQ(bytes, 0u);
+}
+
 TEST(HostApiTest, PublicationExceptionsBecomeFailureResults) {
     HostApiOps ops{};
     ops.publish_chip_swimlane_extension = throwing_extension_callback;

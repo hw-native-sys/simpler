@@ -8,6 +8,16 @@ For orchestration-defined groups and reusable in-kernel `group.sync()`, see
 There is no AICPU component or WSE-specific Python binding. Applications use the
 ordinary `Worker`, `Buffer`, `TaskArgs`, `CallConfig` and `RunHandle` interfaces.
 
+The Host joins the PE threads, checks their return codes and verifies the
+completed task count against the graph. The native call keeps its completion
+status through finalization. After the PE threads finish and the host joins
+them, a late peer cancellation has no effect on the result or on a subsequent
+poll. A successor may reuse the execution slot after
+physical retirement, while each outstanding call keeps the context open for
+late observation and output delivery. WSE does not publish a separate AICPU
+result record. The scheduler and Group services keep their own execution
+identity for graph validation and coordination.
+
 ## Build and test
 
 From the repository root, use a project-local virtual environment and the same

@@ -43,12 +43,12 @@ public:
         return group_service_->begin_submission(native);
     }
     int prepare_execution(
-        Runtime &, const CallConfig &, uint32_t, const NativeRunIdentity &, const NativeRunDescriptor &,
+        Runtime &, const CallConfig &, const NativeRunIdentity &, const NativeRunDescriptor &,
         std::unique_ptr<wse::GroupRun>, std::unique_ptr<PreparedExecution> *
     ) override;
     void abandon_prepared_execution(PreparedExecution &) noexcept override;
     int poll_execution(const ActiveExecution &) override;
-    int request_peer_cancel(uint32_t pipeline_slot, uint64_t run_epoch) override;
+    int request_peer_cancel(const ActiveExecution &active) override;
     DrainOutcome drain_execution(ActiveExecution &) override;
     int finalize() override;
 

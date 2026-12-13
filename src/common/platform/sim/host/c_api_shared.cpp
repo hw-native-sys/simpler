@@ -374,20 +374,6 @@ static uint64_t upload_chip_callable_buffer_wrapper(void *runner_ctx, const void
     }
 }
 
-static const void *
-get_run_result_wrapper(void *runner_ctx, uint32_t pipeline_slot, uint64_t run_epoch, size_t *bytes_out) {
-    if (runner_ctx == nullptr) {
-        if (bytes_out != nullptr) *bytes_out = 0;
-        return nullptr;
-    }
-    try {
-        return static_cast<SimDeviceRunnerBase *>(runner_ctx)->device_run_result(pipeline_slot, run_epoch, bytes_out);
-    } catch (...) {
-        if (bytes_out != nullptr) *bytes_out = 0;
-        return nullptr;
-    }
-}
-
 static uint32_t get_chip_swimlane_level(void *runner_ctx) {
     if (runner_ctx == nullptr) return 0;
     return static_cast<SimDeviceRunnerBase *>(runner_ctx)->chip_swimlane_level();
@@ -604,12 +590,8 @@ static const HostApiOps g_host_api_ops = {
     .host_phase_pool_arm = host_phase_pool_arm,
     .host_phase_pool_finish = host_phase_pool_finish,
     .publish_chip_swimlane_extension = publish_chip_swimlane_extension,
-    // The simulated AICPU runs in this process and shares the runtime's
-    // address space, so the region is host memory its device side writes
-    // directly rather than an allocation a transfer has to cross. The channel
-    // is still the run-owned one: a run publishes its own record before its
-    // kernel returns, and the epoch decides whose record a reader gets.
-    .get_run_result = get_run_result_wrapper,
+    // Each HostApi directly views the result in its prepared execution.
+    .get_run_result = nullptr,
     .declare_caller_device_writes = declare_caller_device_writes,
     .caller_device_span_written_by_other_run = caller_device_span_written_by_other_run,
     .get_orchestration_scratch = get_orchestration_scratch,
@@ -1319,6 +1301,7 @@ static int prepare_native_run(
         // carries no `run_id`, so an artifact could not otherwise name the
         // submission that produced it.
         state->prepared_execution->artifact_identity = state->artifact_identity();
+        state->host_api.bind_run_result(state->prepared_execution->result_storage.result);
         if (state->trace_inv != 0 && state->prepared_execution->dfx.chip_swimlane_enabled() &&
             !runner->execution_mode_latch().is_kernel()) {
             state->prepared_execution->host_invocation = {static_cast<uint64_t>(getpid()), state->trace_inv};
@@ -1427,10 +1410,8 @@ static void collect_completion_feedback(SimNativeRunContext *state) {
     const auto *feedback = runtime_completion_feedback_impl(state->runtime.get());
     if (feedback == nullptr) return;
     state->completion_feedback_attempted = true;
-    const auto slot = state->descriptor.pipeline_slot;
-    const auto epoch = state->descriptor.run_epoch;
     try {
-        if (state->runner->device_run_terminal(slot, epoch).state == DeviceRunTerminalState::Succeeded)
+        if (state->active_execution->prepared->terminal_result().state == DeviceRunTerminalState::Succeeded)
             (*feedback)(state->host_api);
     } catch (...) {
         LOG_WARN("Completion feedback could not be collected (%s)", state->trace_attrs);
@@ -1514,18 +1495,10 @@ int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) 
             const DrainOutcome drain = state->drain_with_peer_cancel();
             if (state->completion_rc == 0) state->completion_rc = drain.combined();
             if (!drain.physical_complete) return drain.device_rc != 0 ? drain.device_rc : PTO_RUNTIME_ERR_INTERNAL;
-            // The backend consumes its active run during drain. Preserve that proof
-            // before allocating the host result owner, so retirement can retry.
+            // The backend consumes its active run during drain. Retirement can retry
+            // diagnostics and binding release without draining a second time.
             state->physical_complete = true;
         }
-        try {
-            state->runner->retain_run_result(state->descriptor.pipeline_slot, state->descriptor.run_epoch);
-        } catch (const std::bad_alloc &) {
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
-        // Fallible diagnostics precede staging ownership transfer.
-        // A retry keeps the returned physical proof and retained result, but
-        // must still own the original slot staging and execution claim.
         STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
         emit_native_run_runner_wall(state);
         collect_completion_feedback(state);
@@ -1673,12 +1646,13 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
             if (launched) collect_completion_feedback(state);
             {
                 STRACE("chip.run.validate");
-                const DeviceRunTerminal terminal =
-                    state->runner->device_run_terminal(state->descriptor.pipeline_slot, state->descriptor.run_epoch);
-                if (execution_rc != 0)
+                if (execution_rc != 0) {
+                    const auto terminal =
+                        launched ? state->active_execution->prepared->terminal_result() : DeviceRunTerminal{};
                     state->host_api.set_observed_run_status(
                         terminal.state == DeviceRunTerminalState::Failed ? terminal.code : 0
                     );
+                }
                 validation_rc =
                     (deliver_outputs || execution_rc != 0) && (state->runtime != nullptr || execution_rc != 0) ?
                         copy_back_run_outputs_impl(
@@ -1713,7 +1687,6 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
         state->runner_claimed = false;
     }
     if (state->retired_host_staging != nullptr) state->runner->free_tensor(state->retired_host_staging);
-    state->runner->release_run_result(state->descriptor.run_epoch);
     destroy_native_run_context(state);
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns);
     if (export_clock_log && !export_host_clock_alignment_log(output_prefix, trace_inv, clock_log_offset)) {

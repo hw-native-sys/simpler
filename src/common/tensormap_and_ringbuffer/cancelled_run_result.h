@@ -16,7 +16,6 @@
 // Written after every participating scheduler has stopped, before the run's
 // terminal record is published. It describes device work, not RTS health.
 struct KernelErrorCleanup {
-    uint64_t run_epoch;
     uint64_t task_token;
     int32_t core_error;
     int32_t async_error;

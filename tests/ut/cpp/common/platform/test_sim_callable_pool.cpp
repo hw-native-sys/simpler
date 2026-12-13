@@ -44,6 +44,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <set>
 #include <string>
@@ -564,7 +565,7 @@ TEST_F(SimCallablePoolTest, TheSimRunnerReservesDiagnosticBanksByRecordingKeyAnd
         0
     );
 
-    std::vector<PoolRunner::PreparedExecution> recordings;
+    std::deque<PoolRunner::PreparedExecution> recordings;
     std::vector<uint64_t> armed;
     for (int index = 0; index < PLATFORM_RUN_TERMINAL_BANKS; index++) {
         auto &prepared = recordings.emplace_back(NativeRunIdentity{}, runtime, config, 0);

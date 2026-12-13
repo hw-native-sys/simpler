@@ -113,22 +113,26 @@ void flush_range_impl(const void *, size_t) {}
 void flush_ranges_impl(const void *const *, size_t, size_t) {}
 }  // namespace aicpu_cache_maintenance
 
-TEST(EntryCacheDeinit, PeerCancellationIgnoresOldEpochAndPreservesPriorError) {
+TEST(EntryCacheDeinit, CancellationPayloadCarriesOnlyRetirementDetails) {
+    EXPECT_EQ(offsetof(KernelErrorCleanup, task_token), 0u);
+    EXPECT_EQ(sizeof(KernelErrorCleanup), 40u);
+}
+
+TEST(EntryCacheDeinit, PeerCancellationPreservesPriorError) {
     NativeInvocationResultStorage storage;
     cancel_storage = &storage;
     auto unbind = RAIIScopeGuard([] {
         cancel_storage = nullptr;
     });
-    for (const uint64_t epoch : {0u, 40u, 41u}) {
+    for (bool requested : {false, true}) {
         for (const int prior_orch : {0, 9}) {
             for (const int prior_sched : {0, 106}) {
                 auto executor = std::make_unique<AicpuExecutor>();
                 SharedMemoryHeader header;
                 header.orch_error_code.store(prior_orch);
                 header.sched_error_code.store(prior_sched);
-                storage.peer_cancel_epoch = epoch;
+                storage.peer_cancel_requested = requested;
                 const auto action = SchedulerContextTestPeer::check_cancel(executor->sched_ctx_, header);
-                const bool requested = epoch == 41;
                 EXPECT_EQ(
                     header.orch_error_code.load(),
                     prior_orch != 0 ? prior_orch : (requested ? (prior_sched != 0 ? prior_sched : 108) : 0)
@@ -140,27 +144,27 @@ TEST(EntryCacheDeinit, PeerCancellationIgnoresOldEpochAndPreservesPriorError) {
     }
 }
 
-TEST(EntryCacheDeinit, IdleDeadlineHonorsOnlyTheCurrentPeerCancellation) {
+TEST(EntryCacheDeinit, IdleDeadlineHonorsPeerCancellation) {
     NativeInvocationResultStorage storage{};
     cancel_storage = &storage;
     auto unbind = RAIIScopeGuard([] {
         cancel_storage = nullptr;
     });
-    for (const uint64_t epoch : {40u, 41u}) {
+    for (bool requested : {false, true}) {
         auto executor = std::make_unique<AicpuExecutor>();
         auto scheduler = std::make_unique<SchedulerState>();
         SharedMemoryHeader header{};
-        storage.peer_cancel_epoch = epoch;
-        const int32_t expected = epoch == 41 ? SIMPLER_ERROR_PEER_RUN_FAILED : SIMPLER_ERROR_SCHEDULER_TIMEOUT;
+        storage.peer_cancel_requested = requested;
+        const int32_t expected = requested ? SIMPLER_ERROR_PEER_RUN_FAILED : SIMPLER_ERROR_SCHEDULER_TIMEOUT;
         EXPECT_EQ(SchedulerContextTestPeer::idle_deadline(executor->sched_ctx_, header, *scheduler), -expected);
         EXPECT_EQ(header.sched_error_code.load(), expected);
-        EXPECT_EQ(header.orch_error_code.load(), epoch == 41 ? SIMPLER_ERROR_PEER_RUN_FAILED : SIMPLER_ERROR_NONE);
+        EXPECT_EQ(header.orch_error_code.load(), requested ? SIMPLER_ERROR_PEER_RUN_FAILED : SIMPLER_ERROR_NONE);
     }
 }
 
 TEST(EntryCacheDeinit, RacingPeerAndLocalFailureKeepTheWinningSchedulerCode) {
     NativeInvocationResultStorage storage;
-    storage.peer_cancel_epoch = 41;
+    storage.peer_cancel_requested = 1;
     cancel_storage = &storage;
     auto unbind = RAIIScopeGuard([] {
         cancel_storage = nullptr;

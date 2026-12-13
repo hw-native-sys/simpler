@@ -81,11 +81,10 @@ LoopAction SchedulerContext::handle_orchestrator_exit(
 
 void SchedulerContext::poll_peer_cancellation(int32_t thread_idx, SharedMemoryHeader *header) {
     const uint64_t result_base = get_platform_run_result_base();
-    const uint64_t epoch = get_platform_run_result_epoch();
-    if (result_base != 0 && epoch != 0) {
+    if (result_base != 0) {
         auto *storage = reinterpret_cast<NativeInvocationResultStorage *>(result_base);
-        cache_invalidate_range(&storage->peer_cancel_epoch, sizeof(storage->peer_cancel_epoch));
-        if (__atomic_load_n(&storage->peer_cancel_epoch, __ATOMIC_ACQUIRE) == epoch) {
+        cache_invalidate_range(&storage->peer_cancel_requested, sizeof(storage->peer_cancel_requested));
+        if (__atomic_load_n(&storage->peer_cancel_requested, __ATOMIC_ACQUIRE) != 0) {
             latch_scheduler_error(header, thread_idx, SIMPLER_ERROR_PEER_RUN_FAILED);
             const int32_t prior = header->sched_error_code.load(std::memory_order_acquire);
             int32_t expected = SIMPLER_ERROR_NONE;
@@ -860,7 +859,6 @@ int32_t SchedulerContext::retire_all_cores(Runtime *runtime) {
 
 void SchedulerContext::drain_cancelled_run(uint64_t deadline, KernelErrorCleanup &result) {
     result = {};
-    result.run_epoch = get_platform_run_result_epoch();
     result.core = -1;
     result.expected_cores = cores_total_num_;
     result.core_error = retirement_error();

@@ -1309,7 +1309,6 @@ public:
      * those, not the second — nothing was copied, so nothing was lost.
      */
     RunRecordRead device_run_result_read_status(uint32_t pipeline_slot, uint64_t run_epoch) const;
-    int request_peer_cancel(uint32_t pipeline_slot, uint64_t run_epoch);
     int stream_sync_timeout_ms() const { return timeout_config_.stream_sync_timeout_ms; }
     int peer_cancel_wait_timeout_ms() const { return stream_sync_timeout_ms(); }
 
@@ -1971,6 +1970,7 @@ public:
     int prepare_caller_submission(void *owner, PreparedExecution &prepared);
     void yield_caller_submission(void *owner, const NativeRunIdentity &identity);
     int finish_caller_submission(ActiveExecution &active);
+    int request_peer_cancel(const ActiveExecution &active);
     void release_caller_submission(void *owner) { caller_device_buffers_.release_reference(owner, false); }
     bool caller_diagnostics_supported(const PreparedExecution &prepared) const;
     virtual bool supports_caller_scope_stats() const { return false; }
@@ -3582,6 +3582,7 @@ protected:
         int transfer_rc{0};
         bool initialized{false};
         bool retain_evidence{false};
+        bool cancel_attempted{false};
         bool evidence_observed{false};
         // The run's own lease ends at finalize; each external retain adds one.
         // The pool region stays owned until both are gone.

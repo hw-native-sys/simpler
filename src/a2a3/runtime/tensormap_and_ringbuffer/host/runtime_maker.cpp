@@ -308,15 +308,14 @@ static int32_t read_published_run_status(const HostApi *api, SharedMemoryHeader 
         memcpy(
             &cleanup, reinterpret_cast<const uint8_t *>(snapshot) + offsetof(Cancelled, retirement), sizeof(cleanup)
         );
-        if (cleanup.run_epoch == api->run_epoch()) {
-            LOG_ERROR(
-                "Run retirement: epoch=%llu core_error=%d async_error=%d cores=%u/%u drained=%u complete=%u "
-                "source=%u core=%d task=0x%llx",
-                static_cast<unsigned long long>(cleanup.run_epoch), cleanup.core_error, cleanup.async_error,
-                cleanup.released_cores, cleanup.expected_cores, cleanup.drained_conditions, cleanup.complete,
-                cleanup.source, cleanup.core, static_cast<unsigned long long>(cleanup.task_token)
-            );
-        }
+        // The platform validated the whole snapshot before returning its payload.
+        LOG_ERROR(
+            "Run retirement: core_error=%d async_error=%d cores=%u/%u drained=%u complete=%u "
+            "source=%u core=%d task=0x%llx",
+            cleanup.core_error, cleanup.async_error, cleanup.released_cores, cleanup.expected_cores,
+            cleanup.drained_conditions, cleanup.complete, cleanup.source, cleanup.core,
+            static_cast<unsigned long long>(cleanup.task_token)
+        );
     }
     int32_t orch_error_code = host_header->orch_error_code.load(std::memory_order_relaxed);
     int32_t sched_error_code = host_header->sched_error_code.load(std::memory_order_relaxed);
