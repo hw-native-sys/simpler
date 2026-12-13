@@ -60,8 +60,9 @@ endmacro()
 
 hbg_case(test_hbg_scope_mode.cpp)
 
-# Fault injection uses the ELF linker's pthread wrappers.
+# Fault injection uses ELF linker wrappers.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    hbg_case(test_hbg_heap_cache_allocation.cpp ORCH LINK_OPTIONS -Wl,--wrap=_Znwm)
     hbg_case(test_hbg_host_phase_failure.cpp
         SOURCES
             ${HBG_HOST_DIR}/host_phase_trace.cpp
@@ -70,6 +71,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         LINK_OPTIONS -Wl,--wrap=pthread_key_create -Wl,--wrap=pthread_setspecific
         TIMEOUT 30)
 else()
+    simpler_ut_exclude_case(test_hbg_heap_cache_allocation.cpp)
     simpler_ut_exclude_case(test_hbg_host_phase_failure.cpp)
 endif()
 

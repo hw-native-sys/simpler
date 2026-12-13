@@ -45,6 +45,7 @@
 #include "callable.h"
 #include "common/host_api.h"
 #include "common/launch_entry_args.h"
+#include "host_build_graph/graph_execution.h"
 #include "host_build_graph/host/graph_host_state.h"
 #include "host_build_graph/host/dep_gen_host_graph.h"
 #include "host_build_graph/host/host_tensor_access.h"
@@ -882,11 +883,17 @@ protected:
         EXPECT_EQ(fake_.live, retained);
     }
 
-    int bind(Runtime &rt, const ChipStorageTaskArgs &args, const ArgDirection *sig, int n) {
+    int bind(
+        Runtime &rt, const ChipStorageTaskArgs &args, const ArgDirection *sig, int n, uint64_t task_window = 8,
+        uint64_t heap_capacity = 0
+    ) {
         // hbg reads only entry 0, through resolve_graph_task_capacity; the four
         // entries match RuntimeEnv's per-ring array width.
-        uint64_t win[4] = {8, 0, 0, 0};
-        return bind_callable_to_runtime_impl(&rt, &api_, &args, &eps_, sig, n, win, nullptr, nullptr);
+        const uint64_t win[4] = {task_window};
+        const uint64_t heap[4] = {heap_capacity};
+        return bind_callable_to_runtime_impl(
+            &rt, &api_, &args, &eps_, sig, n, win, heap_capacity == 0 ? nullptr : heap, nullptr
+        );
     }
 
     // The two halves the c_api calls back to back for a run it is finalizing.
@@ -1145,6 +1152,94 @@ TEST_F(HbgBindLedgerTest, AnUnpublishedBindLeavesTheImageTargetUnwritten) {
     // loss.
     EXPECT_EQ(publish_run_image_impl(&runtime, &api_), 0);
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+}
+
+TEST_F(HbgBindLedgerTest, HeapBudgetAccountsForTheAlignedGraphExecutionTail) {
+    if (std::strcmp(get_platform(), "a5sim") == 0) GTEST_SKIP() << "A2/A3 bind selects the planning budget";
+
+    // The independent outputs exhaust the default search. Only the last can reuse the first.
+    // A single Graph adds a pinned, cache-line-aligned execution area to the raw layout.
+    constexpr int outputs = 6000;
+    eps_ = {
+        +[](const ChipTaskArgs &) {
+            auto &orch = *g_orch_runtime->orchestrator;
+            MixedKernels kernels{};
+            kernels.aiv0_kernel_id = 0;
+            uint32_t shape[] = {16};
+            TensorCreateInfo output(shape, 1, DataType::INT32);
+            CoreTaskArgs task;
+            task.add_output(output);
+            const TaskId first = orch.submit_task(kernels, task).task_id();
+            ASSERT_TRUE(first.is_valid());
+            for (int i = 1; i < outputs - 1; ++i)
+                ASSERT_TRUE(orch.submit_task(kernels, task).task_id().is_valid());
+            task.set_dependencies(&first, 1);
+            ASSERT_TRUE(orch.submit_task(kernels, task).task_id().is_valid());
+
+            GraphTaskArgs boundary;
+            const auto graph = orch.graph_begin(0x527, boundary);
+            ASSERT_TRUE(graph.recording);
+            ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
+            RAIIScopeGuard abort_recording([&] {
+                orch.graph_abort(graph.recording_handle);
+            });
+            ASSERT_TRUE(orch.submit_dummy_task(CoreTaskArgs{}).task_id().is_valid());
+            const bool recorded = orch.graph_end();
+            abort_recording.dismiss();
+            ASSERT_TRUE(recorded);
+        },
+        capture_orch_bind
+    };
+
+    size_t execution = 0;
+    ASSERT_TRUE(graph_execution_storage_bytes(1, 0, 0, 0, &execution));
+    const uint64_t tail = CHIP_ALIGN_UP(execution, CHIP_ALIGN_SIZE);
+    ASSERT_GT(tail, 0u);
+    ASSERT_LT(tail, PACKED_OUTPUT_ALIGN);
+    // Packing puts the Graph first, then 5999 output slots, each starting on a 1 KiB boundary.
+    constexpr uint64_t packed = outputs * PACKED_OUTPUT_ALIGN;
+    const uint64_t raw = packed + tail;
+    constexpr uint64_t aligned = packed + PACKED_OUTPUT_ALIGN;
+    for (uint64_t capacity : {packed - 1, packed, raw - 1, raw, aligned - 1, aligned}) {
+        SCOPED_TRACE(capacity);
+        // Keep the previous allocation live so a reused layout must bind to a new base.
+        std::vector<uint8_t> previous_heap;
+        previous_heap.swap(fake_.gm_heap);
+        Runtime runtime;
+        init_runtime(runtime);
+        auto cleanup = cleanup_runtime(runtime);
+        ChipStorageTaskArgs args;
+        const int rc = bind(runtime, args, nullptr, 0, /*task_window=*/8192, capacity);
+        if (capacity < packed) {
+            EXPECT_EQ(rc, PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+            EXPECT_TRUE(fake_.gm_heap.empty());
+            EXPECT_EQ(runtime.pending_publication().bytes, 0u);
+            continue;
+        }
+        EXPECT_EQ(rc, 0);
+        if (rc != 0) continue;
+        EXPECT_EQ(fake_.requested_heap_bytes, capacity);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        const auto *sm = static_cast<const char *>(runtime.get_gm_sm_ptr());
+        ASSERT_NE(sm, nullptr);
+        ASSERT_EQ(reinterpret_cast<const SharedMemoryHeader *>(sm)->tasks.total_tasks, outputs + 1);
+        const auto *tasks =
+            reinterpret_cast<const ChipTaskStorage *>(sm + sm_layout::segment_offsets(outputs + 1).storage);
+        ASSERT_NE(tasks[0].payload.tensor_data(), nullptr);
+        ASSERT_NE(tasks[outputs - 1].payload.tensor_data(), nullptr);
+        const uint64_t base = reinterpret_cast<uint64_t>(aligned_in(fake_.gm_heap));
+        const uint64_t first = tasks[0].payload.tensor_data()[0].buffer.addr;
+        const uint64_t last = tasks[outputs - 1].payload.tensor_data()[0].buffer.addr;
+        EXPECT_EQ(first, capacity < aligned ? base + PACKED_OUTPUT_ALIGN : base);
+        EXPECT_EQ(last, capacity < aligned ? first : base + packed - PACKED_OUTPUT_ALIGN);
+        EXPECT_EQ(reinterpret_cast<uint64_t>(tasks[0].task.packed_buffer_base), first);
+        EXPECT_EQ(reinterpret_cast<uint64_t>(tasks[outputs - 1].task.packed_buffer_base), last);
+        EXPECT_EQ(
+            reinterpret_cast<uint64_t>(tasks[outputs].task.packed_buffer_base),
+            capacity < aligned ? base : base + packed
+        );
+    }
+    expect_only_slot_scheduler_storage_live();
 }
 
 TEST_F(HbgBindLedgerTest, TaskImagePublicationMatchesTheDeviceArenaContract) {

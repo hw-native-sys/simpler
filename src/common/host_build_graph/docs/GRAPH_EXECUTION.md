@@ -472,11 +472,18 @@ Graph's compacted output region `[0, required_heap)`. After recording,
 `compact_graph_heap` packs internal buffers by completion-lifetime order without
 adding dependencies: offsets may be reordered by size and non-overlapping
 lifetimes may share the same relative offset, while replay still adds only the
-committed heap base to every internal tensor offset. Graph placement uses the
-same conflict-check budget as top-level planning. If placement exhausts the
-budget or grows the live heap span, it keeps the original relative offsets.
+committed heap base to every internal tensor offset. Recorded Graph placement
+allows 16 million conflict checks. If it exhausts that budget or grows the live
+heap span, it keeps the original relative offsets.
 Everything else in the tensor is carried absolutely, because the boundary
 contract pins the fields a replay would otherwise have to supply.
+
+Top-level planning on A5 and A2/A3 normally allows 16 million checks and
+64 MiB of estimated host memory. If the aligned raw layout would exceed the
+configured device heap on A2/A3, the top-level planner can spend up to
+512 million checks and 512 MiB of estimated host memory to find a smaller
+layout. The device capacity stays fixed. Bind checks the aligned span again
+after planning, including when the planner falls back to the raw layout.
 
 ### First-miss host threading
 

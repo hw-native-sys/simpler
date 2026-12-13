@@ -18,12 +18,15 @@
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "graph_execution.h"
 #include "graph_host_state.h"
+#include "graph_submit.h"
+#include "host/raii_scope_guard.h"
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/shared_memory.h"
 #include "task_interface/assert_compat.h"
@@ -57,6 +60,33 @@ protected:
         const std::byte *image =
             entry.spill != nullptr ? entry.spill : arena.base + entry.object_offset + arena.object_prefix_bytes;
         return reinterpret_cast<const Graph *>(image);
+    }
+
+    // A fatal test assertion or an exception can leave this thread bound past fixture teardown.
+    auto guard_recording(const GraphScopeResult &graph) {
+        return RAIIScopeGuard([this, handle = graph.recording_handle] {
+            if (active_graph_recording(&orch) != nullptr) orch.graph_abort(handle);
+        });
+    }
+
+    void expect_graph_end_rejected(const GraphScopeResult &graph) {
+        EXPECT_TRUE(graph.task_id.is_valid());
+#ifndef NDEBUG
+        // The assertion throws before graph_end can abort the recording.
+        ASSERT_THROW(orch.graph_end(), AssertionError);
+        orch.graph_abort(graph.recording_handle);
+#else
+        // A normal return retires the recording, even on failure.
+        ASSERT_FALSE(orch.graph_end());
+#endif
+        ASSERT_FALSE(graph_state->any_recording());
+        ASSERT_EQ(active_graph_recording(&orch), nullptr);
+        EXPECT_FALSE(orch.is_fatal());
+
+        orch.graph_commit();
+        EXPECT_EQ(orch.fatal_code.load(std::memory_order_acquire), SIMPLER_ERROR_INVALID_ARGS);
+        EXPECT_TRUE(graph_state->inflight.empty());
+        EXPECT_TRUE(graph_host_images(*graph_state).empty());
     }
 
     void SetUp() override {
@@ -396,6 +426,7 @@ TEST_F(HbgGraphSubmitFailureTest, AutoScopeNestedInManualScopeRefusesTheRecordin
     const GraphScopeResult graph = orch.graph_begin(0x171d, boundary_args);
     ASSERT_TRUE(graph.recording);
     ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary_args));
+    auto cleanup = guard_recording(graph);
 
     orch.begin_scope(ScopeMode::MANUAL);
     orch.begin_scope(ScopeMode::AUTO);
@@ -409,10 +440,7 @@ TEST_F(HbgGraphSubmitFailureTest, AutoScopeNestedInManualScopeRefusesTheRecordin
     orch.end_scope();
     orch.end_scope();
 
-    EXPECT_THROW(orch.graph_end(), AssertionError) << "an auto scope inside a manual one must not publish";
-    orch.graph_abort(graph.recording_handle);
-    orch.graph_commit();
-    EXPECT_TRUE(orch.is_fatal()) << "a shell whose Graph never arrived cannot be completed";
+    expect_graph_end_rejected(graph);
 }
 
 // A Graph body may allocate. The allocation records as a kernel-less sub-task,
@@ -499,6 +527,7 @@ TEST_F(HbgGraphSubmitFailureTest, ATensorThatSkippedTheBoundaryIsRefused) {
     const GraphScopeResult graph = orch.graph_begin(0x1722, boundary_args);
     ASSERT_TRUE(graph.recording);
     ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary_args));
+    auto cleanup = guard_recording(graph);
 
     CoreTaskArgs task_args;
     task_args.add_input(foreign);
@@ -506,13 +535,7 @@ TEST_F(HbgGraphSubmitFailureTest, ATensorThatSkippedTheBoundaryIsRefused) {
     task_args.add_output(recorded_output);
     ASSERT_TRUE(orch.submit_dummy_task(task_args).task_id().is_valid());
 
-    // Assertions are enabled in this build, so the unsupported construct surfaces as
-    // the debug_assert graph_end() fires on its way out -- which precedes its own
-    // abort, so the abort is issued here instead.
-    EXPECT_THROW(orch.graph_end(), AssertionError) << "a tensor that skipped the boundary must not publish";
-    orch.graph_abort(graph.recording_handle);
-    orch.graph_commit();
-    EXPECT_TRUE(orch.is_fatal()) << "a shell whose Graph never arrived cannot be completed";
+    expect_graph_end_rejected(graph);
 }
 
 // A parameter's view origin is the one field of the boundary contract that may move. Every
@@ -708,12 +731,6 @@ TEST_F(HbgGraphSubmitFailureTest, CachedGraphUsesFinalTaskWindowSlot) {
 // sequence, so the contract is the one AbortedRecordingLatchesFatalAtCommit
 // states: the recording cannot be published and the commit latches a fatal.
 // There is no re-run on the ordinary path to fall back to.
-//
-// This build keeps assertions enabled, so the unsupported construct surfaces as
-// the throwing debug_assert graph_end() fires on its way out. That assert
-// precedes graph_end()'s own abort, so the abort has to be issued here instead —
-// otherwise this thread's recording stays bound and the next test records into
-// it.
 class HbgGraphPredicateRejectionTest : public HbgGraphSubmitFailureTest {
 protected:
     // Records one predicated sub-task into a fresh Graph and asserts the recording
@@ -728,8 +745,9 @@ protected:
 
         orch.begin_scope();
         const GraphScopeResult graph = orch.graph_begin(graph_key, boundary_args);
-        EXPECT_TRUE(graph.recording);
-        EXPECT_TRUE(orch.graph_prepare(graph.recording_handle, boundary_args));
+        ASSERT_TRUE(graph.recording);
+        ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary_args));
+        auto cleanup = guard_recording(graph);
         const simpler::hbg::Tensor &param = graph.params->tensor(0).ref();
 
         CoreTaskArgs task_args;
@@ -739,12 +757,9 @@ protected:
         MixedKernels mixed{};
         mixed.aiv0_kernel_id = 0;
         task_args.set_predicate(build_predicate(param));
-        EXPECT_TRUE(orch.submit_task(mixed, task_args).task_id().is_valid());
+        ASSERT_TRUE(orch.submit_task(mixed, task_args).task_id().is_valid());
 
-        EXPECT_THROW(orch.graph_end(), AssertionError) << "an unrecordable predicate must not publish";
-        orch.graph_abort(graph.recording_handle);
-        orch.graph_commit();
-        EXPECT_TRUE(orch.is_fatal()) << "a shell whose Graph never arrived cannot be completed";
+        expect_graph_end_rejected(graph);
     }
 
     static CoreTaskPredicate predicate_on(const simpler::hbg::Tensor &operand, uint32_t index) {
@@ -757,6 +772,15 @@ protected:
         return pred;
     }
 };
+
+TEST_F(HbgGraphPredicateRejectionTest, PredicateConstructionFailureReleasesTheRecorder) {
+    auto fail = [](const simpler::hbg::Tensor &) -> CoreTaskPredicate {
+        throw std::runtime_error("predicate");
+    };
+    EXPECT_THROW(expect_recording_refused(0x2004, fail), std::runtime_error);
+    EXPECT_FALSE(graph_state->any_recording());
+    EXPECT_EQ(active_graph_recording(&orch), nullptr);
+}
 
 TEST_F(HbgGraphPredicateRejectionTest, OperandIndexOutsideTheExtentAbortsTheRecording) {
     // Index 16 on a 16-element operand: the flat offset is one element past the

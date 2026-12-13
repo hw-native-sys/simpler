@@ -32,6 +32,9 @@ struct HeapBuffer {
 };
 
 struct HeapPlanOptions {
+    // The raw fallback's required span includes the caller's device alignment.
+    static HeapPlanOptions for_bind(uint64_t raw_required_bytes, uint64_t device_capacity);
+
     bool respect_early_dispatch{false};
     // Bounds on the estimate for the ancestry matrix, owned ancestry rows, buffer records and lifetimes,
     // and on placement conflict checks. The memory estimate excludes auxiliary containers. Zero disables the bound.
@@ -48,6 +51,7 @@ struct HeapPlanStats {
     uint64_t plan_ns{0};
     uint64_t estimated_host_bytes{0};  // Includes estimated space for work refused before allocation.
     bool fell_back_to_raw{false};
+    bool placement_cache_hit{false};
 };
 
 // Split a contiguous allocation range [base, end) into per-tensor buffers at the

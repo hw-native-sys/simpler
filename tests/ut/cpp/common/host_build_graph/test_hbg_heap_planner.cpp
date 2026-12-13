@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <initializer_list>
+#include <iterator>
 
 #include "host_build_graph/host/heap_planner.h"
 #include "host_build_graph/host/orchestrator.h"
@@ -37,9 +38,11 @@ protected:
     void SetUp() override {
         auto *sm = SharedMemoryHandle::create_and_init_default(arena);
         ASSERT_NE(sm, nullptr);
-        ASSERT_TRUE(orch.init(
-            sm->sm_base, reinterpret_cast<void *>(HEAP_VIRTUAL_BASE), MAX_HEAP_CAPACITY, CHIP_DEFAULT_GRAPH_TASKS
-        ));
+        begin_graph(sm->sm_base);
+    }
+
+    void begin_graph(void *sm_base, uint64_t task_window = CHIP_DEFAULT_GRAPH_TASKS) {
+        ASSERT_TRUE(orch.init(sm_base, reinterpret_cast<void *>(HEAP_VIRTUAL_BASE), MAX_HEAP_CAPACITY, task_window));
         orch.begin_scope();
     }
 
@@ -271,6 +274,87 @@ TEST_F(HbgHeapPlannerTest, ParallelTasksNeverAddDependenciesOrAlias) {
     EXPECT_EQ(addr(fourth), HEAP_VIRTUAL_BASE + 3 * kBufferBytes);
 }
 
+TEST_F(HbgHeapPlannerTest, RepeatedBindUsesCurrentCompletionEdgesAndSearchBudget) {
+    // The two producers can run concurrently. The sink can reuse only the one it waits for.
+    struct Bind {
+        bool wait_for_first;
+        bool early_dispatch;
+        uint64_t max_checks;
+        bool expect_hit;
+    };
+    const Bind binds[] = {
+        {true, false, 0, false}, {true, false, 0, true},   {false, false, 0, false}, {false, false, 0, true},
+        {false, true, 0, false}, {false, false, 0, false}, {false, false, 1, false}, {false, false, 0, true},
+    };
+    for (size_t i = 0; i < std::size(binds); ++i) {
+        SCOPED_TRACE(i);
+        if (i != 0) ASSERT_NO_FATAL_FAILURE(begin_graph(orch.sm_header));
+        const auto &bind = binds[i];
+        auto first = produce();
+        auto second = produce();
+        auto sink = produce({bind.wait_for_first ? first.task_id() : second.task_id()});
+        if (bind.early_dispatch) entry(sink.task_id()).slot.ed_flags |= ED_FLAG_CANDIDATE;
+        for (int j = 0; j < 256; ++j)
+            produce();
+
+        HeapPlanOptions options{/*respect_early_dispatch=*/true};
+        options.max_conflict_checks = bind.max_checks;
+        HeapPlanStats stats{};
+        ASSERT_TRUE(plan(stats, options));
+        EXPECT_EQ(stats.placement_cache_hit, bind.expect_hit);
+        EXPECT_EQ(stats.fell_back_to_raw, bind.max_checks == 1);
+        const bool can_reuse = !bind.early_dispatch && bind.max_checks != 1;
+        EXPECT_EQ(stats.reused_buffer_count, can_reuse ? 1u : 0u);
+        EXPECT_EQ(addr(first), HEAP_VIRTUAL_BASE);
+        EXPECT_EQ(addr(second), HEAP_VIRTUAL_BASE + kBufferBytes);
+        EXPECT_EQ(addr(sink) == addr(first), can_reuse && bind.wait_for_first);
+        EXPECT_EQ(addr(sink) == addr(second), can_reuse && !bind.wait_for_first);
+        EXPECT_EQ(reinterpret_cast<uint64_t>(entry(sink.task_id()).task.packed_buffer_base), addr(sink));
+    }
+}
+
+TEST_F(HbgHeapPlannerTest, RepeatedBindTracksTheBufferReadByAPredicate) {
+    // Swap the readers without changing any completion edge or either buffer's user count.
+    // The sink may overwrite the gate's input, but it still needs its own predicate.
+    const bool read_first[] = {true, true, false, false};
+    for (size_t i = 0; i < std::size(read_first); ++i) {
+        SCOPED_TRACE(i);
+        if (i != 0) ASSERT_NO_FATAL_FAILURE(begin_graph(orch.sm_header));
+        auto first = produce();
+        auto second = produce();
+        auto gate_input = read_first[i] ? second.get_ref(0) : first.get_ref(0);
+        auto sink_input = read_first[i] ? first.get_ref(0) : second.get_ref(0);
+        CoreTaskPredicate predicate{};
+        predicate.operand.tensor = &gate_input;
+        predicate.operand.ndims = 1;
+        predicate.op = PredicateOp::GT;
+        CoreTaskArgs gate_args;
+        gate_args.set_predicate(predicate);
+        TaskId deps[]{first.task_id(), second.task_id()};
+        gate_args.set_dependencies(deps, 2);
+        auto gate = submit(gate_args);
+        CoreTaskArgs sink_args;
+        sink_args.add_output(output);
+        predicate.operand.tensor = &sink_input;
+        sink_args.set_predicate(predicate);
+        TaskId gate_id = gate.task_id();
+        sink_args.set_dependencies(&gate_id, 1);
+        auto sink = submit(sink_args);
+        for (int j = 0; j < 256; ++j)
+            produce();
+
+        HeapPlanStats stats{};
+        ASSERT_TRUE(plan(stats));
+        EXPECT_FALSE(stats.fell_back_to_raw);
+        EXPECT_EQ(stats.placement_cache_hit, i % 2 == 1);
+        EXPECT_NE(addr(first), addr(second));
+        EXPECT_EQ(addr(sink), read_first[i] ? addr(second) : addr(first));
+        EXPECT_EQ(reinterpret_cast<uint64_t>(entry(sink.task_id()).task.packed_buffer_base), addr(sink));
+        EXPECT_EQ(entry(sink.task_id()).payload.predicate.addr, read_first[i] ? addr(first) : addr(second));
+        EXPECT_EQ(entry(gate.task_id()).payload.predicate.addr, addr(sink));
+    }
+}
+
 TEST_F(HbgHeapPlannerTest, HostMemoryCapFallsBackToRawLayout) {
     auto first = produce();
     auto second = produce({first.task_id()});
@@ -310,6 +394,67 @@ TEST_F(HbgHeapPlannerTest, ConflictCheckCapFallsBackToRawLayout) {
     EXPECT_EQ(addr(second), raw1);
     EXPECT_EQ(addr(third), raw2);
 }
+
+class HbgHeapCapacityTest : public HbgHeapPlannerTest,
+                            public ::testing::WithParamInterface<bool> {
+protected:
+    static constexpr int kTaskWindow = 24000;
+
+    void SetUp() override {
+        const auto bytes = SharedMemoryHandle::calculate_size(kTaskWindow);
+        const auto offset = arena.reserve(bytes, CHIP_ALIGN_SIZE);
+        ASSERT_NE(arena.commit(), nullptr);
+        SharedMemoryHandle sm{};
+        ASSERT_TRUE(sm.init(arena.region_ptr(offset), bytes, kTaskWindow));
+        begin_graph(sm.sm_base, kTaskWindow);
+    }
+};
+
+TEST_P(HbgHeapCapacityTest, FitsPublishedDeviceCapacityWithBoundedPlanning) {
+    // Independent outputs must coexist. Only the last output, after the first
+    // producer has completed, can reuse its slot. A full search exceeds 16M checks.
+    constexpr uint64_t buffers = 6000;
+    auto first = produce();
+    for (uint64_t i = 1; i < buffers - 1; ++i)
+        produce();
+    auto last = produce({first.task_id()});
+    const uint64_t raw = buffers * kBufferBytes;
+    const bool raw_fits = GetParam();
+    const uint64_t capacity = raw_fits ? raw : raw - kBufferBytes;
+    const auto options = HeapPlanOptions::for_bind(raw, capacity);
+    EXPECT_TRUE(options.respect_early_dispatch);
+    EXPECT_EQ(options.max_conflict_checks, raw_fits ? 16'000'000u : 512'000'000u);
+    HeapPlanStats stats{};
+    ASSERT_TRUE(plan(stats, options));
+    EXPECT_EQ(stats.raw_heap_bytes, raw);
+    EXPECT_EQ(stats.planned_heap_bytes, capacity);
+    EXPECT_EQ(stats.reused_buffer_count, raw_fits ? 0u : 1u);
+    EXPECT_EQ(stats.fell_back_to_raw, raw_fits);
+    EXPECT_EQ(addr(first) == addr(last), !raw_fits);
+}
+
+TEST_P(HbgHeapCapacityTest, LargeTaskGraphNeedsMoreHostMemoryButOnlyOneConflictCheck) {
+    // Two outputs isolate the host budget from the search budget. The completion
+    // matrix alone takes 24,000 * 375 * 8 bytes, above the default 64 MiB.
+    auto first = produce();
+    for (int i = 1; i < kTaskWindow - 1; ++i)
+        submit(CoreTaskArgs{});
+    auto last = produce({first.task_id()});
+    constexpr uint64_t raw = 2 * kBufferBytes;
+    const bool raw_fits = GetParam();
+    const uint64_t capacity = raw_fits ? raw : kBufferBytes;
+    const auto options = HeapPlanOptions::for_bind(raw, capacity);
+    EXPECT_EQ(options.max_host_bytes, (raw_fits ? 64ULL : 512ULL) * 1024 * 1024);
+    HeapPlanStats stats{};
+    ASSERT_TRUE(plan(stats, options));
+    EXPECT_GT(stats.estimated_host_bytes, simpler::hbg::kDefaultHeapPlannerMaxHostBytes);
+    EXPECT_EQ(stats.raw_heap_bytes, raw);
+    EXPECT_EQ(stats.planned_heap_bytes, capacity);
+    EXPECT_EQ(stats.fell_back_to_raw, raw_fits);
+    EXPECT_EQ(addr(first) == addr(last), !raw_fits);
+}
+
+INSTANTIATE_TEST_SUITE_P(RawLayoutFits, HbgHeapCapacityTest, ::testing::Bool());
 
 TEST_F(HbgHeapPlannerTest, DeferredHeapGraphTaskSortsAndPinsCorrectly) {
     // Task 0 is a GRAPH task whose heap is reserved after task 1 (out of task-id order).
