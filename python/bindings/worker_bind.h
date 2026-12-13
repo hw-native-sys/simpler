@@ -1165,7 +1165,6 @@ inline void bind_worker(nb::module_ &m) {
     entry_offsets["entry_generation"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, entry_generation));
     entry_offsets["frame_consumed_generation"] =
         static_cast<uint64_t>(offsetof(MailboxRunEntry, frame_consumed_generation));
-    entry_offsets["run_epoch"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, run_epoch));
     entry_offsets["protocol"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, protocol));
     entry_offsets["run_id"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, run_id));
     entry_offsets["slot_id"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, slot_id));

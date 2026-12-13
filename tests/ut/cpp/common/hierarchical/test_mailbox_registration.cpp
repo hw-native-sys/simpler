@@ -61,6 +61,15 @@ bool all_canary(const char *begin, const char *end) {
 
 }  // namespace
 
+TEST(MailboxRegistration, RunEntryPacksIdentityAfterTheTwoGenerationWords) {
+    EXPECT_EQ(offsetof(MailboxRunEntry, entry_generation), 16u);
+    EXPECT_EQ(offsetof(MailboxRunEntry, frame_consumed_generation), 24u);
+    EXPECT_EQ(offsetof(MailboxRunEntry, protocol), 32u);
+    EXPECT_EQ(offsetof(MailboxRunEntry, error_text), 96u);
+    EXPECT_EQ(offsetof(MailboxRunEntry, peer_cancel_requested), 360u);
+    EXPECT_EQ(MAILBOX_RUN_ENTRY_STRIDE, 384u);
+}
+
 TEST(MailboxRegistration, AGrantPastTheMappedRegionIsRefusedBeforeAnyWrite) {
     // One set mapped, two claimed: the second set's entry starts inside the last
     // 384 bytes of nothing.

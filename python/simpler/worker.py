@@ -440,7 +440,7 @@ _DISPOSITION_NONE = 0
 _VALIDATED_ONLY = 1
 _NATIVE_PREPARED = 2
 _TASK_ACCEPTED = 1
-_TASK_PROTOCOL_VERSION = 8
+_TASK_PROTOCOL_VERSION = 9
 
 # A request frame's own header: which run-state entry this payload belongs to,
 # that entry's generation, and this frame's generation — which the child echoes
@@ -459,19 +459,17 @@ _OFF_ENTRY_ACCEPTED = 8
 _OFF_ENTRY_PREPARATION_DISPOSITION = 12
 _OFF_ENTRY_GENERATION = 16
 _OFF_ENTRY_FRAME_CONSUMED_GENERATION = 24
-_OFF_ENTRY_RUN_EPOCH = 32
-_OFF_ENTRY_PROTOCOL = 40
-_OFF_ENTRY_RUN_ID = 48
-_OFF_ENTRY_SLOT_ID = 56
-_OFF_ENTRY_LEASE_GENERATION = 64
-_OFF_ENTRY_DISPATCH_ID = 72
-_OFF_ENTRY_TASK_SLOT = 80
-_OFF_ENTRY_GROUP_INDEX = 88
-_OFF_ENTRY_GROUP_SIZE = 96
-_OFF_ENTRY_ERROR_TEXT = 104
-# Appended after the text so no field above it moves: the run-resource sets the
-# child reports it can hold, published atomically before physical END and with
-# semantic terminal. A count of identities; zero means no capacity report.
+_OFF_ENTRY_PROTOCOL = 32
+_OFF_ENTRY_RUN_ID = 40
+_OFF_ENTRY_SLOT_ID = 48
+_OFF_ENTRY_LEASE_GENERATION = 56
+_OFF_ENTRY_DISPATCH_ID = 64
+_OFF_ENTRY_TASK_SLOT = 72
+_OFF_ENTRY_GROUP_INDEX = 80
+_OFF_ENTRY_GROUP_SIZE = 88
+_OFF_ENTRY_ERROR_TEXT = 96
+# The child publishes the number of run-resource sets it can hold atomically
+# before physical END and with semantic terminal. Zero means no capacity report.
 _OFF_ENTRY_ADMISSIBLE_SETS = _OFF_ENTRY_ERROR_TEXT + MAILBOX_ERROR_MSG_SIZE
 _OFF_ENTRY_OBSERVATION_REQUESTED = _OFF_ENTRY_ADMISSIBLE_SETS + 4
 _OFF_ENTRY_PEER_CANCEL_REQUESTED = _OFF_ENTRY_OBSERVATION_REQUESTED + 4
@@ -609,7 +607,6 @@ def _assert_mailbox_wire_constants() -> None:
             _OFF_ENTRY_FRAME_CONSUMED_GENERATION,
             MAILBOX_RUN_ENTRY_OFFSETS["frame_consumed_generation"],
         ),
-        "entry.run_epoch": (_OFF_ENTRY_RUN_EPOCH, MAILBOX_RUN_ENTRY_OFFSETS["run_epoch"]),
         "entry.protocol": (_OFF_ENTRY_PROTOCOL, MAILBOX_RUN_ENTRY_OFFSETS["protocol"]),
         "entry.run_id": (_OFF_ENTRY_RUN_ID, MAILBOX_RUN_ENTRY_OFFSETS["run_id"]),
         "entry.slot_id": (_OFF_ENTRY_SLOT_ID, MAILBOX_RUN_ENTRY_OFFSETS["slot_id"]),

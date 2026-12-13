@@ -1316,7 +1316,6 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     entry->peer_cancel_requested = 0;
     entry->preparation_disposition = static_cast<int32_t>(MailboxPreparationDisposition::NONE);
     std::memset(entry->error_text, 0, MAILBOX_ERROR_MSG_SIZE);
-    entry->run_epoch = 0;
     entry->protocol = MAILBOX_TASK_PROTOCOL_VERSION;
     entry->run_id = state.run_id;
     entry->slot_id = slot_id;
