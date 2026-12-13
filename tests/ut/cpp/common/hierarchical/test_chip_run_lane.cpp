@@ -473,7 +473,8 @@ int framework_transfer_rc = 0;
 bool framework_destroy = true;
 int transfer_completed_run(void *, void *runtime) {
     g_events.push_back("transfer" + std::to_string(slot_of(runtime)));
-    if (framework_destroy) std::memset(runtime, 0, sizeof(uint64_t));
+    const uint64_t tag = framework_destroy ? 0 : kNativeRunContextMagic;
+    std::memcpy(runtime, &tag, sizeof(tag));
     return framework_transfer_rc;
 }
 ChipRun submit_framework(ChipRunLane &lane) {
@@ -589,10 +590,6 @@ TEST(ChipRunLaneTest, FrameworkKnownIntactCleanupRetryNeverRelaunchesOrStrongWai
     ChipRunLane lane(worker);
     auto run = submit_framework(lane);
     g_complete[0] = true;
-    // Native runtime's canonical live tag means no destruction occurred.
-    auto *storage = worker.native_runs_.at(g_epochs[0])->storage.data();
-    const uint64_t canonical = kNativeRunContextMagic;
-    std::memcpy(storage, &canonical, sizeof(canonical));
     framework_transfer_rc = -909;
     framework_destroy = false;
     EXPECT_THROW(run.retire_framework(false), std::runtime_error);
@@ -697,6 +694,8 @@ TEST(ChipRunLaneTest, BlockingSuccessorCannotObserveFrameworkPredecessorAfterCom
     enable_framework_transfer(worker);
     ChipRunLane lane(worker);
     auto framework = submit_framework(lane);
+    ASSERT_EQ(worker.native_runs_.size(), 1u);
+    const auto predecessor = *worker.native_runs_.begin();
     auto ordinary = submit(lane, 102, 1, false);
     g_completion_wait_rc = -912;
     try {
@@ -708,7 +707,7 @@ TEST(ChipRunLaneTest, BlockingSuccessorCannotObserveFrameworkPredecessorAfterCom
     EXPECT_EQ(g_completion_wait_count, 1u);
     EXPECT_FALSE(framework.framework_transferred());
     EXPECT_TRUE(framework.owner_recovery_required());
-    EXPECT_NE(worker.native_runs_.count(g_epochs[0]), 0u);
+    EXPECT_EQ(worker.native_runs_.count(predecessor), 1u);
     EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 0);
 
     g_completion_wait_rc = 0;
@@ -924,8 +923,8 @@ TEST(ChipRunLaneTest, CompletedRunContextRefusalPreservesLateObservationForRetry
     ChipRun run = submit(lane, 101, 0);
     g_complete[0] = true;
     ASSERT_TRUE(run.done());
-    const uint64_t epoch = g_epochs[0];
-    auto *const entry = worker.native_runs_.at(epoch).get();
+    ASSERT_EQ(worker.native_runs_.size(), 1u);
+    const auto entry = *worker.native_runs_.begin();
     void *const storage = entry->storage.data();
     int context = 0;
     worker.device_ctx_ = &context;
@@ -942,11 +941,11 @@ TEST(ChipRunLaneTest, CompletedRunContextRefusalPreservesLateObservationForRetry
     EXPECT_THROW(run.wait_until(ChipRun::Deadline::max()), ExecutionContextRefused);
     EXPECT_FALSE(run.lane_poisoned());
     EXPECT_EQ(g_events, events_before);
-    ASSERT_EQ(worker.native_runs_.at(epoch).get(), entry);
+    ASSERT_EQ(worker.native_runs_.count(entry), 1u);
     EXPECT_EQ(entry->storage.data(), storage);
     EXPECT_FALSE(entry->finalize_reserved);
     EXPECT_FALSE(entry->result_observed);
-    EXPECT_FALSE(entry->destruction_unknown);
+    EXPECT_NE(entry->phase, ChipWorker::NativeRunPhase::ISOLATED);
 
     g_context_rc = 0;
     EXPECT_TRUE(run.wait_until(ChipRun::Deadline::max()));
@@ -1608,15 +1607,17 @@ TEST(ChipRunLaneTest, TerminalHostRecoveryDrainsBeforeUnregisterAndRetriesUnknow
     ChipRun failed = submit(*worker.run_lane_, 101, 0);
     ASSERT_TRUE(failed.owner_recovery_required());
     ASSERT_EQ(worker.unproven_native_run_count(), 1u);
+    const auto entry = *worker.native_runs_.begin();
     worker.host_ddr_mappings_.emplace(0x1000, ChipWorker::HostDdrMapping{64, 0x2000, 1});
     EXPECT_THROW(worker.quiesce_host_uses(), std::runtime_error);
     EXPECT_FALSE(worker.host_uses_quiesced_);
-    EXPECT_NE(worker.native_runs_.begin()->second->storage.data(), nullptr);
+    EXPECT_NE(entry->storage.data(), nullptr);
     EXPECT_EQ(worker.host_ddr_mappings_.size(), 1u);
     drain_rc = 0;
     EXPECT_TRUE(worker.quiesce_host_uses());
     EXPECT_TRUE(worker.host_uses_quiesced_);
-    EXPECT_EQ(worker.native_runs_.begin()->second->storage.data(), nullptr);
+    EXPECT_EQ(worker.native_runs_.count(entry), 1u);
+    EXPECT_EQ(entry->storage.data(), nullptr);
     EXPECT_EQ(worker.host_ddr_mappings_.size(), 1u);
     const auto events = g_events;
     EXPECT_TRUE(worker.quiesce_host_uses());

@@ -40,7 +40,7 @@ def _load_root_conftest():
         f"finalize_native_run failed with code -100 {_LANE_POISON_TAIL}",
         f"chip run lane is poisoned: finalize_native_run failed with code -100 {_LANE_POISON_TAIL}",
         f"chip run lane is poisoned: poll_native_run failed with code 42 {_LANE_POISON_TAIL}",
-        "chip run lane is poisoned: native-run token is stale or used in the wrong phase",
+        "chip run lane is poisoned: native-run handle is stale or used in the wrong phase",
         "chip run lane is poisoned by an unknown native failure",
         f"prepare_native_run failed with code 507018 {_LANE_POISON_TAIL}",
         f"launch_native_run failed with code 507018 {_LANE_POISON_TAIL}",

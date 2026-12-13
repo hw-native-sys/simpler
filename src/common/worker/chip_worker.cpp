@@ -200,9 +200,9 @@ uint64_t next_native_run_epoch() {
 }
 
 std::string format_native_run_identity(const ChipWorkerNativeRun &run) {
-    return "(run_id=" + std::to_string(run.run_id) + " slot=" + std::to_string(run.slot_id) +
-           " generation=" + std::to_string(run.generation) + " dispatch_id=" + std::to_string(run.dispatch_id) +
-           " run_epoch=" + std::to_string(run.run_epoch) + ")";
+    return "(run_id=" + std::to_string(run.run_id()) + " slot=" + std::to_string(run.slot_id()) +
+           " generation=" + std::to_string(run.generation()) + " dispatch_id=" + std::to_string(run.dispatch_id()) +
+           " run_epoch=" + std::to_string(run.run_epoch()) + ")";
 }
 
 std::string format_device_address(uint64_t addr) {
@@ -879,12 +879,11 @@ std::exception_ptr ChipWorker::stop_and_cleanup_native_runs() {
         native_run_ops_done_.notify_all();
         native_run_ops_done_.wait(lock, [this] {
             return std::all_of(native_runs_.begin(), native_runs_.end(), [](const auto &item) {
-                const NativeRunEntry &entry = *item.second;
-                return entry.phase != NativeRunPhase::PREPARING && entry.ops_in_flight == 0 && !entry.finalize_reserved;
+                return item->idle_for_teardown();
             });
         });
     }
-    cleanup_native_runs_noexcept();
+    if (auto error = cleanup_native_runs_noexcept()) std::rethrow_exception(error);
     return lane_error;
 }
 
@@ -1250,7 +1249,7 @@ std::vector<uint64_t> ChipWorker::runtime_buffer_addrs() const {
         addrs.push_back(reinterpret_cast<uint64_t>(buf.data()));
     std::vector<uint64_t> epochs(runtime_bufs_.size(), 0);
     for (const auto &run : native_runs_) {
-        const NativeRunEntry &entry = *run.second;
+        const NativeRunEntry &entry = *run;
         if (entry.run_epoch > epochs[entry.slot_id]) {
             addrs[entry.slot_id] = reinterpret_cast<uint64_t>(entry.storage.data());
             epochs[entry.slot_id] = entry.run_epoch;
@@ -1366,27 +1365,13 @@ bool ChipWorker::supports_joined_diagnostic_launch(
     // refusal this call is asking to lift, so the caller keeps today's
     // behaviour.
     if (supports_joined_diagnostic_launch_fn_ == nullptr) return false;
-    if (run.slot_id >= runtime_bufs_.size() || predecessor.slot_id >= runtime_bufs_.size()) return false;
-    if (run.slot_id == predecessor.slot_id) return false;
-    // Both carriers are dereferenced by the backend call, so both are leased — the same protection
-    // the joined launch itself takes. A phase check under the bookkeeping mutex is not enough: a
-    // finalizer reserves a run and then releases that mutex for the whole runtime destruction,
-    // leaving the phase it reserved intact, so a query admitted on the phase alone can enter while
-    // a carrier is being destroyed.
-    //
-    // Immediate, because this answers one scheduling round. A run another operation is inside is a
-    // refusal for this round and the question is asked again next round; nothing is remembered and
-    // no thread waits here.
-    void *storage = nullptr;
-    void *predecessor_storage = nullptr;
-    NativeRunOpLease held;
-    NativeRunOpLease predecessor_held;
-    const NativeRunLease lease = acquire_native_run_pair(
-        run, predecessor, NativeRunOp::ProbeSuccessor, &storage, &predecessor_storage, &held, &predecessor_held,
-        LeaseWait::Immediate
-    );
-    if (lease != NativeRunLease::Acquired) return false;
-    return supports_joined_diagnostic_launch_fn_(device_ctx_, storage, predecessor_storage) > 0;
+    if (run.slot_id() >= runtime_bufs_.size() || predecessor.slot_id() >= runtime_bufs_.size()) return false;
+    if (run.slot_id() == predecessor.slot_id()) return false;
+    const auto lease = acquire_native_run_op(run, NativeRunOp::ProbeSuccessor, &predecessor, LeaseWait::Immediate);
+    if (lease.status != LeaseStatus::Acquired) return false;
+    return supports_joined_diagnostic_launch_fn_(
+               device_ctx_, lease.entry->storage.data(), lease.predecessor->storage.data()
+           ) > 0;
 }
 
 bool ChipWorker::holds_live_comm_resources() const {
@@ -1430,8 +1415,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
         throw RunPreparationRefused("prepare_native_run requires task args");
     }
     const uint64_t run_epoch = next_native_run_epoch();
-    const ChipWorkerNativeRun run_identity{slot_id, generation, run_epoch, run_id, dispatch_id};
-    bool allow_prepared_successor = false;
+    ChipWorkerNativeRun run;
     {
         std::lock_guard<std::mutex> lk(native_run_mu_);
         if (native_runs_closing_ || ccu_admission_closed_) throw RunPreparationRefused("native context is closing");
@@ -1439,155 +1423,124 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
         if (slot_id >= runtime_bufs_.size())
             throw RunPreparationRefused("native-run slot is outside the runtime PipelineContract");
         for (const auto &candidate : native_runs_) {
-            const NativeRunEntry &entry = *candidate.second;
-            if (entry.slot_id == slot_id && entry.phase != NativeRunPhase::EMPTY &&
-                !((entry.phase == NativeRunPhase::REAPED || entry.phase == NativeRunPhase::CALLER_SUBMITTED) &&
-                  !entry.destruction_unknown && !entry.finalize_reserved)) {
+            const NativeRunEntry &entry = *candidate;
+            if (entry.slot_id == slot_id && entry.blocks_slot_reuse()) {
                 throw RunPreparationRefused("prepare_native_run slot already owns an unfinished native run");
             }
         }
-        if (admit_pipeline_generation &&
-            !pipeline_generations_.is_admissible(PipelineSlotLease{slot_id, 0, generation})) {
-            throw RunPreparationRefused(
-                "native-run pipeline lease generation is stale " + format_native_run_identity(run_identity)
-            );
-        }
         (void)count_unobserved_completed_locked();
         try {
-            auto entry = std::make_unique<NativeRunEntry>();
+            run.entry_ = std::make_shared<NativeRunEntry>(*this, slot_id, generation, run_epoch, run_id, dispatch_id);
+            if (admit_pipeline_generation &&
+                !pipeline_generations_.is_admissible(PipelineSlotLease{slot_id, 0, generation})) {
+                throw RunPreparationRefused(
+                    "native-run pipeline lease generation is stale " + format_native_run_identity(run)
+                );
+            }
+            const auto &entry = run.entry_;
             entry->storage =
                 runtime_bufs_[slot_id].data() != nullptr ?
                     std::move(runtime_bufs_[slot_id]) :
                     RuntimeStorage(runtime_bufs_[slot_id].size(), runtime_bufs_[slot_id].alignment(), runtime_module_);
-            entry->slot_id = slot_id;
-            entry->lease_generation = generation;
-            entry->run_epoch = run_epoch;
-            entry->phase = NativeRunPhase::PREPARING;
-            entry->permits_prepared_successor = allow_prepared_successor;
-            native_runs_.emplace(run_epoch, std::move(entry));
+            native_runs_.insert(entry);
         } catch (const std::bad_alloc &) {
             throw RunPreparationRefused("native-run host storage allocation failed before preparation");
         }
     }
 
+    const auto &prepared = run.entry_;
     auto finish_preparing = RAIIScopeGuard([&] {
-        drop_preparing_native_run(run_epoch);
+        drop_preparing_native_run(prepared);
     });
-    void *run_storage = nullptr;
-    size_t run_storage_bytes = 0;
+    void *const run_storage = prepared->storage.data();
+    validate_execution_context();
+    const bool allow_prepared_successor = supports_concurrent_native_prepare();
     {
-        std::lock_guard<std::mutex> lk(native_run_mu_);
-        auto &entry = *native_runs_.at(run_epoch);
-        run_storage = entry.storage.data();
-        run_storage_bytes = entry.storage.size();
-    }
-    int rc = -1;
-    try {
-        validate_execution_context();
-        allow_prepared_successor = supports_concurrent_native_prepare();
-        {
-            std::lock_guard<std::mutex> lock(native_run_mu_);
-            size_t occupied = 0;
-            for (const auto &candidate : native_runs_) {
-                if (candidate.first == run_epoch) continue;
-                const NativeRunEntry &entry = *candidate.second;
-                if (entry.phase == NativeRunPhase::EMPTY ||
-                    ((entry.phase == NativeRunPhase::REAPED || entry.phase == NativeRunPhase::CALLER_SUBMITTED) &&
-                     !entry.destruction_unknown && !entry.finalize_reserved))
-                    continue;
-                if (entry.slot_id == slot_id) {
-                    throw RunPreparationRefused(
-                        "prepare_native_run slot already owns an unfinished native run " +
-                        format_native_run_identity(run_identity)
-                    );
-                }
-                ++occupied;
-                const bool eager_peer =
-                    allow_prepared_successor && entry.permits_prepared_successor &&
-                    (entry.phase == NativeRunPhase::LAUNCHED || entry.phase == NativeRunPhase::REAPED);
-                if (!eager_peer) {
-                    throw RunPreparationRefused(
-                        "prepare_native_run requires an active predecessor before staging a successor " +
-                        format_native_run_identity(run_identity)
-                    );
-                }
-            }
-            // Every run already here holds a live claim, checked above, so the only remaining
-            // question is whether this context granted a resource set for one more. The granted
-            // depth is that number — not a constant — and the run past it is refused rather than
-            // handed a set another run owns.
-            if (occupied + 1 > pipeline_contract_.pipeline_depth) {
+        std::lock_guard<std::mutex> lock(native_run_mu_);
+        size_t occupied = 0;
+        for (const auto &candidate : native_runs_) {
+            if (candidate == prepared) continue;
+            const NativeRunEntry &entry = *candidate;
+            if (!entry.blocks_slot_reuse()) continue;
+            if (entry.slot_id == slot_id) {
                 throw RunPreparationRefused(
-                    "prepare_native_run has no free run resource set at its granted depth " +
-                    format_native_run_identity(run_identity)
+                    "prepare_native_run slot already owns an unfinished native run " + format_native_run_identity(run)
                 );
             }
-            native_runs_.at(run_epoch)->permits_prepared_successor = allow_prepared_successor;
+            ++occupied;
+            const bool eager_peer = allow_prepared_successor && entry.permits_prepared_successor &&
+                                    (entry.phase == NativeRunPhase::LAUNCHED || entry.phase == NativeRunPhase::REAPED);
+            if (!eager_peer) {
+                throw RunPreparationRefused(
+                    "prepare_native_run requires an active predecessor before staging a successor " +
+                    format_native_run_identity(run)
+                );
+            }
         }
-        uint64_t ccu_workspace = 0;
-        {
-            std::lock_guard<std::mutex> guard(ccu_preparation_mu_);
-            const auto prepared = prepared_ccu_workspaces_.find(dispatch_id);
-            if (prepared != prepared_ccu_workspaces_.end()) ccu_workspace = prepared->second;
+        // Every run already here holds a live claim, checked above, so the only remaining
+        // question is whether this context granted a resource set for one more. The granted
+        // depth is that number — not a constant — and the run past it is refused rather than
+        // handed a set another run owns.
+        if (occupied + 1 > pipeline_contract_.pipeline_depth) {
+            throw RunPreparationRefused(
+                "prepare_native_run has no free run resource set at its granted depth " +
+                format_native_run_identity(run)
+            );
         }
-        const NativeRunDescriptor descriptor{slot_id,
-                                             region_banks_for_slot(slot_id).image,
-                                             run_id,
-                                             generation,
-                                             dispatch_id,
-                                             run_epoch,
-                                             accepted_state,
-                                             accepted_value,
-                                             launch_depth_ > 1 ? 1u : 0u,
-                                             provenance,
-                                             ccu_workspace};
-        rc = prepare(device_ctx_, run_storage, callable_id, args, &config, &descriptor);
-    } catch (...) {
-        drop_preparing_native_run(run_epoch);
-        throw;
+        prepared->permits_prepared_successor = allow_prepared_successor;
     }
+    uint64_t ccu_workspace = 0;
+    {
+        std::lock_guard<std::mutex> guard(ccu_preparation_mu_);
+        const auto prepared = prepared_ccu_workspaces_.find(dispatch_id);
+        if (prepared != prepared_ccu_workspaces_.end()) ccu_workspace = prepared->second;
+    }
+    const NativeRunDescriptor descriptor{slot_id,
+                                         region_banks_for_slot(slot_id).image,
+                                         run_id,
+                                         generation,
+                                         dispatch_id,
+                                         run_epoch,
+                                         accepted_state,
+                                         accepted_value,
+                                         launch_depth_ > 1 ? 1u : 0u,
+                                         provenance,
+                                         ccu_workspace};
+    const int rc = prepare(device_ctx_, run_storage, callable_id, args, &config, &descriptor);
     if (rc != 0) {
-        const bool released = consume_released_preparation(run_storage, run_storage_bytes, run_epoch);
-        drop_preparing_native_run(run_epoch);
+        const bool released = consume_released_preparation(run_storage, prepared->storage.size(), run_epoch);
         if (rc == PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE) {
             throw PreparedRunIncompatible(
-                "native prepare requires depth-one fallback " + format_native_run_identity(run_identity)
+                "native prepare requires depth-one fallback " + format_native_run_identity(run)
             );
         }
         if (rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) {
             throw PreparedRunResourceWait(
                 "native prepare is waiting for run resources a live consumer still holds " +
-                format_native_run_identity(run_identity)
+                format_native_run_identity(run)
             );
         }
-        const std::string message = "prepare_native_run failed with code " + std::to_string(rc) + " " +
-                                    format_native_run_identity(run_identity);
+        const std::string message =
+            "prepare_native_run failed with code " + std::to_string(rc) + " " + format_native_run_identity(run);
         if (released) throw RunPreparationRefused(message);
         throw std::runtime_error(message);
     }
 
     {
         std::unique_lock<std::mutex> lk(native_run_mu_);
-        auto it = native_runs_.find(run_epoch);
-        if (it == native_runs_.end() || it->second->phase != NativeRunPhase::PREPARING) {
-            lk.unlock();
-            (void)finalize_run_fn_(device_ctx_, run_storage, 0);
-            drop_preparing_native_run(run_epoch);
-            throw std::runtime_error("native-run identity changed while prepare was in progress");
-        }
         if (admit_pipeline_generation && !pipeline_generations_.admit(PipelineSlotLease{slot_id, 0, generation})) {
             lk.unlock();
             (void)finalize_run_fn_(device_ctx_, run_storage, 0);
-            drop_preparing_native_run(run_epoch);
             throw std::runtime_error(
                 "native-run pipeline lease generation became stale while prepare was in progress " +
-                format_native_run_identity(run_identity)
+                format_native_run_identity(run)
             );
         }
-        it->second->phase = NativeRunPhase::PREPARED;
+        prepared->phase = NativeRunPhase::PREPARED;
+        finish_preparing.dismiss();
         native_run_ops_done_.notify_all();
     }
-    return run_identity;
+    return run;
 }
 
 ChipRun ChipWorker::submit_chip_run(
@@ -1624,15 +1577,14 @@ void ChipWorker::submit_caller_owned_run(
 }
 
 void ChipWorker::submit_native_run_to_caller(const ChipWorkerNativeRun &run, void *caller_stream) {
-    void *storage = nullptr;
-    NativeRunOpLease held;
-    const auto lease = acquire_native_run_op(run, NativeRunOp::Launch, &storage, nullptr, &held);
-    if (lease != NativeRunLease::Acquired) throw_native_run_lease_error(run, lease, "submit_native_run_to_caller");
+    const auto lease = acquire_native_run_op(run, NativeRunOp::Launch);
+    if (lease.status != LeaseStatus::Acquired)
+        throw_native_run_lease_error(run, lease.status, "submit_native_run_to_caller");
     validate_execution_context();
-    const int rc = submit_run_on_stream_fn_(device_ctx_, storage, caller_stream);
+    const int rc = submit_run_on_stream_fn_(device_ctx_, lease.entry->storage.data(), caller_stream);
     if (rc != 0) throw std::runtime_error("caller-stream submission failed with code " + std::to_string(rc));
     std::lock_guard<std::mutex> lock(native_run_mu_);
-    native_runs_.at(run.run_epoch)->phase = NativeRunPhase::CALLER_SUBMITTED;
+    lease.entry->phase = NativeRunPhase::CALLER_SUBMITTED;
 }
 
 std::shared_ptr<NativeSubmissionState> ChipWorker::prepare_chip_submission(
@@ -1686,7 +1638,7 @@ bool ChipWorker::transfer_native_run(const ChipWorkerNativeRun &run, bool *conte
     validate_execution_process();
     if (transfer_completed_run_fn_ == nullptr)
         throw UnsupportedRuntimeOperation("runtime has no framework transfer operation");
-    const auto outcome = finalize_native_run_epoch(run.run_epoch, &run, FinalizeMode::FrameworkTransfer, false);
+    const auto outcome = finalize_native_run_entry(run.entry_, FinalizeMode::FrameworkTransfer, false);
     if (context_destroyed != nullptr) *context_destroyed = outcome.context_destroyed;
     if (outcome.fault == FinalizeFault::Reserved) return false;
     if (outcome.captured) std::rethrow_exception(outcome.captured);
@@ -1749,18 +1701,22 @@ void ChipWorker::validate_caller_stream(void *caller_stream) {
     if (rc != 0) throw std::runtime_error("caller-stream validation failed with code " + std::to_string(rc));
 }
 
-void ChipWorker::drop_preparing_native_run(uint64_t run_epoch) noexcept {
+void ChipWorker::retire_native_run_locked(const std::shared_ptr<NativeRunEntry> &entry) noexcept {
+    // Copies of the handle may outlive this worker. Return or free the
+    // carrier on the cleanup thread, leaving only immutable diagnostics.
+    entry->phase = NativeRunPhase::RETIRED;
+    auto &cache = runtime_bufs_[entry->slot_id];
+    if (cache.data() == nullptr) cache = std::move(entry->storage);
+    else entry->storage = RuntimeStorage{};
+    native_runs_.erase(entry);
+}
+
+void ChipWorker::drop_preparing_native_run(const std::shared_ptr<NativeRunEntry> &entry) noexcept {
     std::lock_guard<std::mutex> lk(native_run_mu_);
-    const auto it = native_runs_.find(run_epoch);
-    if (it != native_runs_.end() && it->second->phase == NativeRunPhase::PREPARING) {
-        if (read_run_storage_tag(it->second->storage.data()) == RunStorageTag::Destroyed) {
-            auto &cache = runtime_bufs_[it->second->slot_id];
-            if (cache.data() == nullptr) cache = std::move(it->second->storage);
-            native_runs_.erase(it);
-        } else {
-            it->second->destruction_unknown = true;
-            it->second->phase = NativeRunPhase::FINALIZING;
-        }
+    if (read_run_storage_tag(entry->storage.data()) == RunStorageTag::Destroyed) {
+        retire_native_run_locked(entry);
+    } else {
+        entry->phase = NativeRunPhase::ISOLATED;
     }
     native_run_ops_done_.notify_all();
 }
@@ -1805,118 +1761,87 @@ bool ChipWorker::native_run_op_admits_phase(NativeRunOp op, NativeRunPhase phase
     return false;
 }
 
-ChipWorker::NativeRunLease
-ChipWorker::inspect_native_run_locked(const ChipWorkerNativeRun &run, NativeRunOp op, NativeRunEntry **entry_out) {
+ChipWorker::LeaseStatus ChipWorker::inspect_native_run_locked(const NativeRunEntry *entry, NativeRunOp op) const {
     if (((native_runs_closing_ || terminal_reclamation_fenced_) && op != NativeRunOp::QueryCompletion) ||
         (ccu_admission_closed_ && (op == NativeRunOp::Launch || op == NativeRunOp::ProbeSuccessor)))
-        return NativeRunLease::Reserved;
-    const auto it = native_runs_.find(run.run_epoch);
-    if (it == native_runs_.end()) return NativeRunLease::Absent;
-    NativeRunEntry &entry = *it->second;
-    if (entry.destruction_unknown) return NativeRunLease::Stale;
-    if (entry.lease_generation != run.generation || entry.slot_id != run.slot_id) return NativeRunLease::Stale;
-    if (entry.finalize_reserved) return NativeRunLease::Reserved;
-    if (entry.ops_in_flight != 0) return NativeRunLease::Busy;
-    if (entry_out != nullptr) *entry_out = &entry;
-    // Physical completion satisfies poll; wait also requires its stream verdict.
-    if (entry.phase == NativeRunPhase::REAPED && (op == NativeRunOp::Poll || op == NativeRunOp::WaitCompletion)) {
-        return NativeRunLease::AlreadyComplete;
-    }
-    if (op == NativeRunOp::Wait && entry.result_observed) return NativeRunLease::AlreadyComplete;
-    if (!native_run_op_admits_phase(op, entry.phase)) return NativeRunLease::Stale;
-    return NativeRunLease::Acquired;
+        return LeaseStatus::Reserved;
+    if (!entry || entry->owner != this || entry->phase == NativeRunPhase::RETIRED ||
+        entry->phase == NativeRunPhase::ISOLATED)
+        return LeaseStatus::Stale;
+    if (entry->finalize_reserved) return LeaseStatus::Reserved;
+    if (entry->op_in_flight) return LeaseStatus::Busy;
+    // Poll observes physical completion. Wait also needs the stream verdict.
+    if (entry->phase == NativeRunPhase::REAPED && (op == NativeRunOp::Poll || op == NativeRunOp::WaitCompletion))
+        return LeaseStatus::AlreadyComplete;
+    if (op == NativeRunOp::Wait && entry->result_observed) return LeaseStatus::AlreadyComplete;
+    return native_run_op_admits_phase(op, entry->phase) ? LeaseStatus::Acquired : LeaseStatus::Stale;
 }
 
-ChipWorker::NativeRunLease ChipWorker::acquire_native_run_op(
-    const ChipWorkerNativeRun &run, NativeRunOp op, void **storage_out, NativeRunPhase *phase_out,
-    NativeRunOpLease *lease_out
+ChipWorker::NativeRunOpLease::NativeRunOpLease(LeaseStatus result, NativeRunEntry *run, NativeRunEntry *ahead) noexcept
+    :
+    status(result),
+    entry(run),
+    predecessor(ahead) {
+    if (entry) entry->op_in_flight = true;
+    if (predecessor) predecessor->op_in_flight = true;
+}
+
+ChipWorker::NativeRunOpLease::~NativeRunOpLease() {
+    if (!entry) return;
+    ChipWorker &owner = *entry->owner;
+    std::lock_guard<std::mutex> lock(owner.native_run_mu_);
+    entry->op_in_flight = false;
+    if (predecessor) predecessor->op_in_flight = false;
+    owner.native_run_ops_done_.notify_all();
+}
+
+ChipWorker::NativeRunOpLease ChipWorker::acquire_native_run_op(
+    const ChipWorkerNativeRun &run, NativeRunOp op, const ChipWorkerNativeRun *predecessor, LeaseWait wait
 ) {
-    std::unique_lock<std::mutex> lk(native_run_mu_);
+    auto *entry = run.entry_.get();
+    auto *ahead = predecessor ? predecessor->entry_.get() : nullptr;
+    if (predecessor && (!ahead || ahead == entry)) return NativeRunOpLease(LeaseStatus::Stale);
+    std::unique_lock<std::mutex> lock(native_run_mu_);
     for (;;) {
-        // Revalidated from scratch here and after every wake: the wait releases this mutex, so a
-        // finalizer may reserve the run and the operation ahead may remove it. Nothing but the
-        // epoch is carried across the release.
-        NativeRunEntry *entry = nullptr;
-        const NativeRunLease result = inspect_native_run_locked(run, op, &entry);
-        if (result == NativeRunLease::Busy && op != NativeRunOp::Poll) {
-            native_run_ops_done_.wait(lk);
+        // A waiter retains its handles, but either carrier can be finalized
+        // while the lock is released. Revalidate both before reserving either.
+        const auto own = inspect_native_run_locked(entry, op);
+        const auto other =
+            ahead ? inspect_native_run_locked(
+                        ahead, op == NativeRunOp::ProbeSuccessor ? NativeRunOp::Probe : NativeRunOp::Predecessor
+                    ) :
+                    LeaseStatus::Acquired;
+        if (own == LeaseStatus::Busy || other == LeaseStatus::Busy) {
+            if (wait == LeaseWait::Immediate || op == NativeRunOp::Poll) return NativeRunOpLease(LeaseStatus::Busy);
+            native_run_ops_done_.wait(lock);
             continue;
         }
-        if (result != NativeRunLease::Acquired && result != NativeRunLease::AlreadyComplete) return result;
-        entry->ops_in_flight = 1;
-        if (phase_out != nullptr) *phase_out = entry->phase;
-        if (storage_out != nullptr) *storage_out = entry->storage.data();
-        if (lease_out != nullptr) *lease_out = NativeRunOpLease(this, run.run_epoch);
-        return result;
+        if (own != LeaseStatus::Acquired && own != LeaseStatus::AlreadyComplete) return NativeRunOpLease(own);
+        if (other != LeaseStatus::Acquired) return NativeRunOpLease(other);
+        return NativeRunOpLease(own, entry, ahead);
     }
-}
-
-ChipWorker::NativeRunLease ChipWorker::acquire_native_run_pair(
-    const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &predecessor, NativeRunOp op, void **storage_out,
-    void **predecessor_storage_out, NativeRunOpLease *lease_out, NativeRunOpLease *predecessor_lease_out, LeaseWait wait
-) {
-    if (run.run_epoch == predecessor.run_epoch) return NativeRunLease::Stale;
-    std::unique_lock<std::mutex> lk(native_run_mu_);
-    for (;;) {
-        NativeRunEntry *entry = nullptr;
-        NativeRunEntry *ahead = nullptr;
-        // Both are decided under one hold of the mutex, so neither can change between them, and
-        // both leases are taken together or not at all.
-        const NativeRunLease own = inspect_native_run_locked(run, op, &entry);
-        const NativeRunLease other = inspect_native_run_locked(
-            predecessor, op == NativeRunOp::ProbeSuccessor ? NativeRunOp::Probe : NativeRunOp::Predecessor, &ahead
-        );
-        if (own == NativeRunLease::Busy || other == NativeRunLease::Busy) {
-            if (wait == LeaseWait::Immediate) return NativeRunLease::Busy;
-            native_run_ops_done_.wait(lk);
-            continue;
-        }
-        if (own != NativeRunLease::Acquired) return own;
-        if (other != NativeRunLease::Acquired) return other;
-        entry->ops_in_flight = 1;
-        ahead->ops_in_flight = 1;
-        *lease_out = NativeRunOpLease(this, run.run_epoch);
-        *predecessor_lease_out = NativeRunOpLease(this, predecessor.run_epoch);
-        if (storage_out != nullptr) *storage_out = entry->storage.data();
-        if (predecessor_storage_out != nullptr) *predecessor_storage_out = ahead->storage.data();
-        return NativeRunLease::Acquired;
-    }
-}
-
-void ChipWorker::release_native_run_op(uint64_t run_epoch) noexcept {
-    std::lock_guard<std::mutex> lk(native_run_mu_);
-    const auto it = native_runs_.find(run_epoch);
-    if (it != native_runs_.end()) it->second->ops_in_flight = 0;
-    native_run_ops_done_.notify_all();
 }
 
 [[noreturn]] void
-ChipWorker::throw_native_run_lease_error(const ChipWorkerNativeRun &run, NativeRunLease lease, const char *operation) {
-    if (lease == NativeRunLease::Reserved) {
+ChipWorker::throw_native_run_lease_error(const ChipWorkerNativeRun &run, LeaseStatus lease, const char *operation) {
+    if (lease == LeaseStatus::Reserved) {
         throw std::runtime_error(
             std::string(operation) + ": another finalization is in progress " + format_native_run_identity(run)
         );
     }
     throw std::runtime_error(
-        std::string(operation) + ": native-run token is stale or used in the wrong phase " +
+        std::string(operation) + ": native-run handle is stale or used in the wrong phase " +
         format_native_run_identity(run)
     );
 }
 
-void ChipWorker::note_native_run_launched(uint64_t run_epoch) noexcept {
+void ChipWorker::note_native_run_launched(NativeRunEntry &entry) noexcept {
     std::lock_guard<std::mutex> lk(native_run_mu_);
-    const auto it = native_runs_.find(run_epoch);
-    if (it != native_runs_.end()) it->second->phase = NativeRunPhase::LAUNCHED;
+    entry.phase = NativeRunPhase::LAUNCHED;
 }
 
-void ChipWorker::note_native_run_completion(uint64_t run_epoch, int rc, bool result_observed) noexcept {
-    // The execution fact, written whether or not a finalizer has reserved this run: completion
-    // and the error it carries are what the run established, not a phase a reservation may hold.
-    // A reservation that froze them would make a later finalize repeat a wait that already ran.
+void ChipWorker::note_native_run_completion(NativeRunEntry &entry, int rc, bool result_observed) noexcept {
     std::lock_guard<std::mutex> lk(native_run_mu_);
-    const auto it = native_runs_.find(run_epoch);
-    if (it == native_runs_.end()) return;
-    NativeRunEntry &entry = *it->second;
     entry.phase = NativeRunPhase::REAPED;
     entry.result_observed = entry.result_observed || result_observed;
     if (rc != 0 && !entry.pending_rc_set) {
@@ -1925,11 +1850,8 @@ void ChipWorker::note_native_run_completion(uint64_t run_epoch, int rc, bool res
     }
 }
 
-void ChipWorker::note_native_run_result(uint64_t run_epoch, int rc) noexcept {
+void ChipWorker::note_native_run_result(NativeRunEntry &entry, int rc) noexcept {
     std::lock_guard<std::mutex> lk(native_run_mu_);
-    const auto it = native_runs_.find(run_epoch);
-    if (it == native_runs_.end()) return;
-    NativeRunEntry &entry = *it->second;
     entry.result_observed = true;
     if (rc != 0 && !entry.pending_rc_set) {
         entry.pending_rc = rc;
@@ -1937,83 +1859,28 @@ void ChipWorker::note_native_run_result(uint64_t run_epoch, int rc) noexcept {
     }
 }
 
-void ChipWorker::note_native_run_wait(uint64_t run_epoch, void *storage, int rc) noexcept {
-    note_native_run_result(run_epoch, rc);
+void ChipWorker::note_native_run_wait(NativeRunEntry &entry, int rc) noexcept {
+    note_native_run_result(entry, rc);
     // An error verdict does not establish last use. A nonblocking backend poll
     // supplies the separate physical fact, including after a failed observer.
     int physical = SIMPLER_NATIVE_RUN_POLL_NOT_READY;
     try {
-        physical = poll_run_fn_(device_ctx_, storage);
+        physical = poll_run_fn_(device_ctx_, entry.storage.data());
     } catch (...) {
         return;
     }
-    if (physical == SIMPLER_NATIVE_RUN_POLL_COMPLETE) note_native_run_completion(run_epoch, 0, false);
+    if (physical == SIMPLER_NATIVE_RUN_POLL_COMPLETE) note_native_run_completion(entry, 0, false);
 }
 
 ChipWorker::NativeLaunch
 ChipWorker::launch_native_run(const ChipWorkerNativeRun &run, void *caller_stream, bool *observes_shared_streams) {
     validate_execution_process();
     require_ccu_run_admission();
-    void *storage = nullptr;
-    NativeRunOpLease held;
-    const NativeRunLease lease = acquire_native_run_op(run, NativeRunOp::Launch, &storage, nullptr, &held);
-    if (lease != NativeRunLease::Acquired) throw_native_run_lease_error(run, lease, "launch_native_run");
+    const auto lease = acquire_native_run_op(run, NativeRunOp::Launch);
+    if (lease.status != LeaseStatus::Acquired) throw_native_run_lease_error(run, lease.status, "launch_native_run");
     validate_execution_context();
-
-    bool prior_launch_attempted;
-    {
-        std::lock_guard<std::mutex> lock(native_run_mu_);
-        auto &entry = *native_runs_.at(run.run_epoch);
-        prior_launch_attempted = entry.launch_attempted;
-        entry.launch_attempted = true;
-    }
-    int rc = 0;
-    std::exception_ptr failure;
-    try {
-        // Both entries take the storage the lease handed out, which is what keeps
-        // the carrier alive for the duration of the call — a caller-stream launch
-        // dereferences it exactly as the ordinary one does.
-        rc = caller_stream != nullptr ? launch_run_on_stream_fn_(device_ctx_, storage, caller_stream, nullptr) :
-                                        launch_run_fn_(device_ctx_, storage);
-    } catch (...) {
-        failure = std::current_exception();
-    }
-    if (rc == SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL && failure == nullptr) {
-        // Not a failure and not a device event: the backend admitted nothing
-        // and submitted nothing, so there is no probe to take and no launch to
-        // note. The run keeps its phase and is offered again when credit moves.
-        {
-            std::lock_guard<std::mutex> lock(native_run_mu_);
-            native_runs_.at(run.run_epoch)->launch_attempted = prior_launch_attempted;
-        }
-        return NativeLaunch::DiagnosticCreditFull;
-    }
-    if (failure == nullptr && rc != 0) {
-        // A launch that failed may still have reached the device. The probe decides which, and
-        // the answer is an execution fact: a completed one carries this launch's own error into
-        // the record a later finalize reports, and an uncompleted one leaves the run preparable.
-        int poll_rc = 0;
-        try {
-            poll_rc = poll_run_fn_(device_ctx_, storage);
-        } catch (...) {
-            poll_rc = SIMPLER_NATIVE_RUN_POLL_ERROR;
-        }
-        if (poll_rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE) {
-            note_native_run_completion(run.run_epoch, rc, false);
-        }
-        failure = std::make_exception_ptr(
-            std::runtime_error(
-                "launch_native_run failed with code " + std::to_string(rc) + " " + format_native_run_identity(run)
-            )
-        );
-    } else if (failure == nullptr) {
-        note_native_run_launched(run.run_epoch);
-    }
-    if (failure != nullptr) std::rethrow_exception(failure);
-    if (observes_shared_streams)
-        *observes_shared_streams =
-            observes_shared_streams_fn_ && observes_shared_streams_fn_(device_ctx_, storage) == 1;
-    return NativeLaunch::Launched;
+    return launch_leased_run(run, lease, caller_stream, observes_shared_streams) ? NativeLaunch::Launched :
+                                                                                   NativeLaunch::DiagnosticCreditFull;
 }
 
 bool ChipWorker::launch_native_run_joined(
@@ -2022,96 +1889,68 @@ bool ChipWorker::launch_native_run_joined(
 ) {
     validate_execution_process();
     require_ccu_run_admission();
-    if (run.slot_id == predecessor.slot_id) {
+    if (run.slot_id() == predecessor.slot_id()) {
         throw std::runtime_error("a native run cannot be ordered behind its own pipeline slot");
     }
-    // Both carriers are dereferenced by the call below, so both are leased. Holding only the
-    // successor's would leave the predecessor free to be finalized and its object destroyed while
-    // the joined entry is still reading it.
-    void *storage = nullptr;
-    void *predecessor_storage = nullptr;
-    NativeRunOpLease held;
-    NativeRunOpLease predecessor_held;
-    const NativeRunLease lease = acquire_native_run_pair(
-        run, predecessor, NativeRunOp::Launch, &storage, &predecessor_storage, &held, &predecessor_held,
-        LeaseWait::Block
-    );
-    // A predecessor that is no longer there, or no longer executing, is not an error: this run
-    // launches ordinarily once it reaches the front, which is what the backend's own refusal does.
-    if (lease == NativeRunLease::Absent || lease == NativeRunLease::Stale) return false;
-    if (lease != NativeRunLease::Acquired) throw_native_run_lease_error(run, lease, "launch_native_run_joined");
+    const auto lease = acquire_native_run_op(run, NativeRunOp::Launch, &predecessor);
+    // A retired predecessor no longer needs a dependency. The caller can launch at the front.
+    if (lease.status == LeaseStatus::Stale) return false;
+    if (lease.status != LeaseStatus::Acquired)
+        throw_native_run_lease_error(run, lease.status, "launch_native_run_joined");
     validate_execution_context();
     if (!supports_joined_native_launch()) return false;
+    return launch_leased_run(run, lease, caller_stream, observes_shared_streams);
+}
 
+bool ChipWorker::launch_leased_run(
+    const ChipWorkerNativeRun &run, const NativeRunOpLease &lease, void *caller_stream, bool *observes_shared_streams
+) {
+    auto &entry = *lease.entry;
     bool prior_launch_attempted;
     {
         std::lock_guard<std::mutex> lock(native_run_mu_);
-        auto &entry = *native_runs_.at(run.run_epoch);
-        prior_launch_attempted = entry.launch_attempted;
-        entry.launch_attempted = true;
+        prior_launch_attempted = std::exchange(entry.launch_attempted, true);
     }
-    int rc = 0;
-    bool declined = false;
-    std::exception_ptr failure;
-    try {
-        // Both carriers come from the pair lease, so a concurrent finalization of
-        // either cannot destroy one under this call — which the caller-stream
-        // entry needs as much as the joined one, since it reads both.
-        rc = caller_stream != nullptr ?
-                 launch_run_on_stream_fn_(device_ctx_, storage, caller_stream, predecessor_storage) :
-                 launch_run_joined_fn_(device_ctx_, storage, predecessor_storage);
-    } catch (...) {
-        failure = std::current_exception();
+    void *storage = entry.storage.data();
+    void *predecessor = lease.predecessor ? lease.predecessor->storage.data() : nullptr;
+    int rc;
+    if (caller_stream) rc = launch_run_on_stream_fn_(device_ctx_, storage, caller_stream, predecessor);
+    else if (predecessor) rc = launch_run_joined_fn_(device_ctx_, storage, predecessor);
+    else rc = launch_run_fn_(device_ctx_, storage);
+
+    // Only these refusals prove that the backend submitted nothing.
+    if (rc == SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL || (predecessor && rc == PTO_RUNTIME_ERR_UNSUPPORTED)) {
+        std::lock_guard<std::mutex> lock(native_run_mu_);
+        entry.launch_attempted = prior_launch_attempted;
+        return false;
     }
-    // The backend refuses this way when it cannot order the two right now, and it changes nothing
-    // when it does: the run is still prepared, and the caller launches it ordinarily once it
-    // reaches the front.
-    if (failure == nullptr &&
-        (rc == PTO_RUNTIME_ERR_UNSUPPORTED || rc == SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL)) {
-        // Two refusals of the same shape: the backend admitted nothing and
-        // submitted nothing, either because it cannot order the two at all or
-        // because an owner's capacity is held by a run ahead. Both leave the
-        // run prepared, and the caller re-offers it rather than failing it.
-        {
-            std::lock_guard<std::mutex> lock(native_run_mu_);
-            native_runs_.at(run.run_epoch)->launch_attempted = prior_launch_attempted;
-        }
-        declined = true;
-    } else if (failure == nullptr && rc != 0) {
-        int poll_rc = 0;
+    if (rc != 0) {
+        // A failed launch can still have reached the device. A failed poll
+        // supplies no completion proof and must preserve the launch error.
+        int poll_rc = SIMPLER_NATIVE_RUN_POLL_ERROR;
         try {
             poll_rc = poll_run_fn_(device_ctx_, storage);
-        } catch (...) {
-            poll_rc = SIMPLER_NATIVE_RUN_POLL_ERROR;
-        }
-        if (poll_rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE) {
-            note_native_run_completion(run.run_epoch, rc, false);
-        }
-        failure = std::make_exception_ptr(
-            std::runtime_error(
-                "launch_native_run_joined failed with code " + std::to_string(rc) + " " +
-                format_native_run_identity(run)
-            )
+        } catch (...) {}
+        if (poll_rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE) note_native_run_completion(entry, rc, false);
+        const char *operation = predecessor ? "launch_native_run_joined" : "launch_native_run";
+        throw std::runtime_error(
+            std::string(operation) + " failed with code " + std::to_string(rc) + " " + format_native_run_identity(run)
         );
-    } else if (failure == nullptr) {
-        note_native_run_launched(run.run_epoch);
     }
-    if (failure != nullptr) std::rethrow_exception(failure);
-    if (!declined && observes_shared_streams)
+    note_native_run_launched(entry);
+    if (observes_shared_streams)
         *observes_shared_streams =
             observes_shared_streams_fn_ && observes_shared_streams_fn_(device_ctx_, storage) == 1;
-    return !declined;
+    return true;
 }
 
 void ChipWorker::bind_peer_cancel(const ChipWorkerNativeRun &run, const int32_t *request) {
     validate_execution_process();
-    void *storage = nullptr;
-    NativeRunOpLease held;
-    const NativeRunLease lease = acquire_native_run_op(run, NativeRunOp::BindPeerCancel, &storage, nullptr, &held);
-    if (lease != NativeRunLease::Acquired) throw_native_run_lease_error(run, lease, "bind_peer_cancel");
+    const auto lease = acquire_native_run_op(run, NativeRunOp::BindPeerCancel);
+    if (lease.status != LeaseStatus::Acquired) throw_native_run_lease_error(run, lease.status, "bind_peer_cancel");
     validate_execution_context();
-    const int rc =
-        peer_cancel_fn_ == nullptr ? PTO_RUNTIME_ERR_UNSUPPORTED : peer_cancel_fn_(device_ctx_, storage, request);
+    const int rc = peer_cancel_fn_ == nullptr ? PTO_RUNTIME_ERR_UNSUPPORTED :
+                                                peer_cancel_fn_(device_ctx_, lease.entry->storage.data(), request);
     if (rc != 0 && rc != PTO_RUNTIME_ERR_UNSUPPORTED)
         throw std::runtime_error("bind_peer_cancel failed with code " + std::to_string(rc));
 }
@@ -2124,89 +1963,69 @@ bool ChipWorker::progress_native_run_observation(const ChipWorkerNativeRun &run)
 
 bool ChipWorker::poll_native_run_impl(const ChipWorkerNativeRun &run, bool observation_requested) {
     validate_execution_process();
-    void *storage = nullptr;
-    NativeRunOpLease held;
-    const NativeRunLease lease = acquire_native_run_op(run, NativeRunOp::Poll, &storage, nullptr, &held);
+    const auto lease = acquire_native_run_op(run, NativeRunOp::Poll);
     // Completion already established answers the question without a device call. A run another
     // operation is inside reads as "not yet": a poll reports progress and never holds a thread.
-    if (lease == NativeRunLease::Acquired || lease == NativeRunLease::AlreadyComplete) validate_execution_context();
-    if (lease == NativeRunLease::AlreadyComplete) return true;
-    if (lease == NativeRunLease::Busy) return false;
-    if (lease != NativeRunLease::Acquired) throw_native_run_lease_error(run, lease, "poll_native_run");
+    if (lease.status == LeaseStatus::Acquired || lease.status == LeaseStatus::AlreadyComplete)
+        validate_execution_context();
+    if (lease.status == LeaseStatus::AlreadyComplete) return true;
+    if (lease.status == LeaseStatus::Busy) return false;
+    if (lease.status != LeaseStatus::Acquired) throw_native_run_lease_error(run, lease.status, "poll_native_run");
 
-    int rc = SIMPLER_NATIVE_RUN_POLL_ERROR;
-    std::exception_ptr failure;
-    try {
-        if (observation_requested) {
-            int complete = 0;
-            const int observation_rc = progress_run_observation_fn_(device_ctx_, storage, &complete);
-            if (observation_rc != 0) {
-                throw std::runtime_error(
-                    "progress_run_observation failed with code " + std::to_string(observation_rc) + " " +
-                    format_native_run_identity(run)
-                );
-            }
-            if (complete != 0 && complete != 1)
-                throw std::runtime_error("invalid native completion observation result");
-            rc = complete ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_NOT_READY;
-        } else {
-            rc = poll_run_fn_(device_ctx_, storage);
+    int rc;
+    void *storage = lease.entry->storage.data();
+    if (observation_requested) {
+        int complete = 0;
+        const int observation_rc = progress_run_observation_fn_(device_ctx_, storage, &complete);
+        if (observation_rc != 0) {
+            throw std::runtime_error(
+                "progress_run_observation failed with code " + std::to_string(observation_rc) + " " +
+                format_native_run_identity(run)
+            );
         }
-    } catch (...) {
-        failure = std::current_exception();
+        if (complete != 0 && complete != 1) throw std::runtime_error("invalid native completion observation result");
+        rc = complete ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+    } else {
+        rc = poll_run_fn_(device_ctx_, storage);
     }
     // A completed poll proves last use, without observing the stream's execution status.
-    if (failure == nullptr && rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE) {
-        note_native_run_completion(run.run_epoch, 0, false);
-    } else if (failure == nullptr && rc != SIMPLER_NATIVE_RUN_POLL_NOT_READY) {
-        failure = std::make_exception_ptr(
-            std::runtime_error(
-                "poll_native_run failed with code " + std::to_string(rc) + " " + format_native_run_identity(run)
-            )
+    if (rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE) {
+        note_native_run_completion(*lease.entry, 0, false);
+    } else if (rc != SIMPLER_NATIVE_RUN_POLL_NOT_READY) {
+        throw std::runtime_error(
+            "poll_native_run failed with code " + std::to_string(rc) + " " + format_native_run_identity(run)
         );
     }
-    if (failure != nullptr) std::rethrow_exception(failure);
     return rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE;
 }
 
 void ChipWorker::wait_native_run_completion(const ChipWorkerNativeRun &run) {
     validate_execution_process();
-    void *storage = nullptr;
-    NativeRunOpLease held;
-    const NativeRunLease lease = acquire_native_run_op(run, NativeRunOp::WaitCompletion, &storage, nullptr, &held);
-    if (lease == NativeRunLease::Acquired || lease == NativeRunLease::AlreadyComplete) validate_execution_context();
-    if (lease == NativeRunLease::AlreadyComplete) return;
-    if (lease != NativeRunLease::Acquired) throw_native_run_lease_error(run, lease, "wait_native_run_completion");
-    const int rc = wait_run_completion_fn_(device_ctx_, storage);
+    const auto lease = acquire_native_run_op(run, NativeRunOp::WaitCompletion);
+    if (lease.status == LeaseStatus::Acquired || lease.status == LeaseStatus::AlreadyComplete)
+        validate_execution_context();
+    if (lease.status == LeaseStatus::AlreadyComplete) return;
+    if (lease.status != LeaseStatus::Acquired)
+        throw_native_run_lease_error(run, lease.status, "wait_native_run_completion");
+    const int rc = wait_run_completion_fn_(device_ctx_, lease.entry->storage.data());
     if (rc != 0) {
         throw std::runtime_error("wait_native_run_completion failed with code " + std::to_string(rc));
     }
-    note_native_run_completion(run.run_epoch, 0, false);
+    note_native_run_completion(*lease.entry, 0, false);
 }
 
 void ChipWorker::wait_native_run(const ChipWorkerNativeRun &run) {
     validate_execution_process();
-    void *storage = nullptr;
-    NativeRunOpLease held;
-    const NativeRunLease lease = acquire_native_run_op(run, NativeRunOp::Wait, &storage, nullptr, &held);
-    if (lease == NativeRunLease::Acquired || lease == NativeRunLease::AlreadyComplete) validate_execution_context();
-    if (lease == NativeRunLease::AlreadyComplete) return;
-    if (lease != NativeRunLease::Acquired) throw_native_run_lease_error(run, lease, "wait_native_run");
+    const auto lease = acquire_native_run_op(run, NativeRunOp::Wait);
+    if (lease.status == LeaseStatus::Acquired || lease.status == LeaseStatus::AlreadyComplete)
+        validate_execution_context();
+    if (lease.status == LeaseStatus::AlreadyComplete) return;
+    if (lease.status != LeaseStatus::Acquired) throw_native_run_lease_error(run, lease.status, "wait_native_run");
 
-    int wait_rc = 0;
-    std::exception_ptr failure;
-    try {
-        wait_rc = wait_run_fn_(device_ctx_, storage);
-        if (wait_rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE) {
-            throw std::runtime_error("native run wait incomplete; retry wait or finalize");
-        }
-    } catch (...) {
-        failure = std::current_exception();
-    }
-    // Cache the observer once, independently of whether device last use is proved.
-    // An exception or incomplete wait leaves the observation retryable.
-    if (failure == nullptr) note_native_run_wait(run.run_epoch, storage, wait_rc);
-    if (failure != nullptr) std::rethrow_exception(failure);
+    const int rc = wait_run_fn_(device_ctx_, lease.entry->storage.data());
+    if (rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE)
+        throw std::runtime_error("native run wait incomplete; retry wait or finalize");
+    note_native_run_wait(*lease.entry, rc);
 }
 
 void ChipWorker::finalize_native_run(const ChipWorkerNativeRun &run) { finalize_native_run_impl(run, nullptr); }
@@ -2218,7 +2037,7 @@ void ChipWorker::finalize_native_run_impl(
     if (context_destroyed != nullptr) *context_destroyed = false;
     validate_execution_process();
     const NativeRunFinalizeOutcome outcome =
-        finalize_native_run_epoch(run.run_epoch, &run, FinalizeMode::Caller, deliver_outputs);
+        finalize_native_run_entry(run.entry_, FinalizeMode::Caller, deliver_outputs);
     if (context_destroyed != nullptr) *context_destroyed = outcome.context_destroyed;
     if (no_submission_released != nullptr && outcome.captured == nullptr &&
         (outcome.fault == FinalizeFault::None || outcome.fault == FinalizeFault::Failed)) {
@@ -2232,7 +2051,7 @@ void ChipWorker::finalize_native_run_impl(
         return;
     case FinalizeFault::Stale:
         throw std::runtime_error(
-            "finalize_native_run: native-run token is stale or already finalized " + format_native_run_identity(run)
+            "finalize_native_run: native-run handle is stale or already finalized " + format_native_run_identity(run)
         );
     case FinalizeFault::Reserved:
         throw std::runtime_error(
@@ -2259,114 +2078,60 @@ void ChipWorker::finalize_native_run_impl(
     }
 }
 
-void ChipWorker::clear_finalize_reservation_noexcept(uint64_t run_epoch) noexcept {
+void ChipWorker::clear_finalize_reservation_noexcept(NativeRunEntry &entry) noexcept {
     try {
         std::lock_guard<std::mutex> lk(native_run_mu_);
-        const auto it = native_runs_.find(run_epoch);
-        if (it != native_runs_.end()) it->second->finalize_reserved = false;
+        entry.finalize_reserved = false;
         native_run_ops_done_.notify_all();
     } catch (...) {
-        // The reservation stands and the run stays unreachable to every other operation, which is
-        // the isolated state this would otherwise have to reach by a path that can also fail.
+        // Keep the reservation if the bookkeeping lock itself failed.
     }
 }
 
-/**
- * The one finalization protocol, shared by the caller's finalize and by teardown.
- *
- * Nothing in here allocates: every reason it can report is an enumerator and a code, every
- * exception it can meet is either the runtime's own — captured, which `std::current_exception` does
- * without allocating — or the bookkeeping mutex's, which is caught and leaves the reservation
- * disposed of either way. Teardown differs in exactly two ways, both stated below: it identifies
- * the run by epoch alone, and it never leaves a run eligible for another attempt.
- */
-ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_epoch(
-    uint64_t run_epoch, const ChipWorkerNativeRun *token, FinalizeMode mode, bool deliver_outputs
+ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_entry(
+    const std::shared_ptr<NativeRunEntry> &run, FinalizeMode mode, bool deliver_outputs
 ) noexcept {
     const bool teardown = mode == FinalizeMode::Teardown;
     const bool transfer = mode == FinalizeMode::FrameworkTransfer;
     NativeRunFinalizeOutcome outcome;
-    void *storage = nullptr;
-    size_t storage_bytes = 0;
     bool reserved = false;
     try {
         std::unique_lock<std::mutex> lk(native_run_mu_);
-        const auto found = native_runs_.find(run_epoch);
         if (terminal_reclamation_fenced_) {
             outcome.fault = FinalizeFault::Reserved;
             return outcome;
         }
-        if ((!teardown && native_runs_closing_) || found == native_runs_.end() || found->second->destruction_unknown ||
-            (token != nullptr &&
-             (found->second->lease_generation != token->generation || found->second->slot_id != token->slot_id)) ||
-            !native_run_op_admits_phase(NativeRunOp::Finalize, found->second->phase)) {
+        if ((!teardown && native_runs_closing_) || !run || run->owner != this ||
+            !native_run_op_admits_phase(NativeRunOp::Finalize, run->phase)) {
             if (!teardown) outcome.fault = FinalizeFault::Stale;
             return outcome;
         }
-        // Exactly one finalizer, decided here and independently of the run's execution phase. The
-        // phase itself is left alone: an operation finishing during the drain below still has to
-        // be able to advance it, and overwriting it is what would make this call repeat a wait
-        // that already ran and discard its error.
-        if (found->second->finalize_reserved) {
+        if (run->finalize_reserved || (transfer && run->op_in_flight)) {
             if (!teardown) outcome.fault = FinalizeFault::Reserved;
             return outcome;
         }
-        if (transfer && found->second->ops_in_flight != 0) {
-            outcome.fault = FinalizeFault::Reserved;
-            return outcome;
-        }
-        found->second->finalize_reserved = true;
+        // Reservation excludes new operations but leaves the active operation
+        // free to publish its result and phase before the drain completes.
+        run->finalize_reserved = true;
         reserved = true;
-
-        // Drain whatever operation is already inside the runtime for this run. The wait releases
-        // this mutex so that operation can reach its own tail, and the reservation above stops a
-        // new one starting. Re-looked-up after every wake, never carried.
-        for (;;) {
-            const auto current = native_runs_.find(run_epoch);
-            if (current == native_runs_.end()) return outcome;
-            if (current->second->ops_in_flight == 0) {
-                storage = current->second->storage.data();
-                storage_bytes = current->second->storage.size();
-                break;
-            }
-            native_run_ops_done_.wait(lk);
-        }
-    } catch (...) {
-        // The bookkeeping mutex or the drain wait failed. The run never reached the runtime, so it
-        // is certainly intact; the reservation this call took is given back so another finalization
-        // can still close it.
-        outcome.captured = std::current_exception();
-        if (reserved) clear_finalize_reservation_noexcept(run_epoch);
-        return outcome;
-    }
-
-    try {
+        native_run_ops_done_.wait(lk, [&] {
+            return !run->op_in_flight;
+        });
+        lk.unlock();
         validate_execution_context();
     } catch (...) {
         outcome.captured = std::current_exception();
-        clear_finalize_reservation_noexcept(run_epoch);
+        if (reserved) clear_finalize_reservation_noexcept(*run);
         return outcome;
     }
 
-    // Read after the drain, not before it: an operation that completed while this call was
-    // waiting established completion and may have recorded the error this call has to report.
-    NativeRunPhase phase = NativeRunPhase::PREPARED;
-    int persisted_rc = 0;
-    bool persisted = false;
-    bool result_observed = false;
-    try {
-        std::lock_guard<std::mutex> lk(native_run_mu_);
-        const auto it = native_runs_.find(run_epoch);
-        if (it == native_runs_.end()) return outcome;
-        phase = it->second->phase;
-        persisted_rc = it->second->pending_rc;
-        persisted = it->second->pending_rc_set;
-        result_observed = it->second->result_observed;
-    } catch (...) {
-        outcome.captured = std::current_exception();
-        clear_finalize_reservation_noexcept(run_epoch);
-        return outcome;
-    }
+    // The reserved finalizer is the only remaining writer to this entry.
+    auto &entry = *run;
+    void *storage = entry.storage.data();
+    const NativeRunPhase phase = entry.phase;
+    int persisted_rc = entry.pending_rc;
+    bool persisted = entry.pending_rc_set;
+    const bool result_observed = entry.result_observed;
     const bool needs_wait = !transfer && !result_observed &&
                             (phase == NativeRunPhase::LAUNCHED || phase == NativeRunPhase::REAPED) &&
                             wait_run_fn_ != nullptr;
@@ -2388,7 +2153,7 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_epoch(
             outcome.captured = std::current_exception();
         }
         if (outcome.captured == nullptr) {
-            note_native_run_wait(run_epoch, storage, wait_rc);
+            note_native_run_wait(entry, wait_rc);
             if (wait_rc != 0 && !persisted) {
                 persisted_rc = wait_rc;
                 persisted = true;
@@ -2413,37 +2178,23 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_epoch(
     // nothing about how far it got — it may already have released resources while the tag still
     // reads as a live context — so that case is isolated rather than offered for a retry.
     if (entered_finalize && outcome.captured == nullptr) {
-        outcome.no_submission_released = consume_released_preparation(storage, storage_bytes, run_epoch);
+        outcome.no_submission_released = consume_released_preparation(storage, entry.storage.size(), entry.run_epoch);
     }
     const RunStorageTag tag = entered_finalize ? read_run_storage_tag(storage) : RunStorageTag::Canonical;
     const bool threw = outcome.captured != nullptr;
     try {
         std::lock_guard<std::mutex> lk(native_run_mu_);
-        const auto it = native_runs_.find(run_epoch);
-        if (it != native_runs_.end()) {
-            NativeRunEntry &entry = *it->second;
-            if (tag == RunStorageTag::Destroyed && !threw) {
-                auto &cache = runtime_bufs_[entry.slot_id];
-                if (cache.data() == nullptr) cache = std::move(entry.storage);
-                native_runs_.erase(it);
-                outcome.context_destroyed = true;
-            } else if (!entered_finalize && !teardown) {
-                // The wait threw: the teardown was never reached, so the run is certainly intact
-                // and may be finalized again. Its phase is left as it stands rather than restored
-                // from the pre-wait capture — anything recorded since is an established fact.
-                entry.finalize_reserved = false;
-            } else if (tag == RunStorageTag::Canonical && !threw && finalize_rc != 0 && !teardown &&
-                       finalize_rc != SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED) {
-                // The context refusal: the run is intact and this caller may try again on a valid
-                // context. The phase keeps what the wait recorded, so that retry reads completion
-                // and the persisted error instead of waiting a second time.
-                entry.finalize_reserved = false;
-            } else {
-                // Everything else leaves teardown progress unknown, and teardown mode treats every
-                // non-destroyed outcome this way so a refused run cannot be attempted forever.
-                // Nothing further reaches this run and nothing it holds is recycled.
-                entry.destruction_unknown = true;
-                entry.finalize_reserved = false;
+        if (tag == RunStorageTag::Destroyed && !threw) {
+            retire_native_run_locked(run);
+            outcome.context_destroyed = true;
+        } else {
+            entry.finalize_reserved = false;
+            // A failed observer never touched teardown. A context refusal
+            // also leaves the carrier intact and its recorded verdict reusable.
+            const bool intact = !entered_finalize || (tag == RunStorageTag::Canonical && !threw && finalize_rc != 0 &&
+                                                      finalize_rc != SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED);
+            if (teardown || !intact) {
+                entry.phase = NativeRunPhase::ISOLATED;
                 if (!threw && finalize_rc == 0 && !persisted) {
                     outcome.fault = tag == RunStorageTag::Canonical ? FinalizeFault::NonDestroying :
                                                                       FinalizeFault::UnknownDestruction;
@@ -2478,27 +2229,16 @@ RunRetentionProbeReport ChipWorker::probe_run_retention(
         );
     }
     const bool want_successor = config.launch_successor != 0;
-    if (run.slot_id >= runtime_bufs_.size()) {
-        throw std::runtime_error("native-run token slot is outside the runtime PipelineContract");
+    if (run.slot_id() >= runtime_bufs_.size()) {
+        throw std::runtime_error("native-run handle slot is outside the runtime PipelineContract");
     }
-    if (want_successor && (successor.slot_id >= runtime_bufs_.size() || successor.slot_id == run.slot_id)) {
+    if (want_successor && (successor.slot_id() >= runtime_bufs_.size() || successor.slot_id() == run.slot_id())) {
         throw std::runtime_error("probe_run_retention needs the successor on a different pipeline slot");
     }
 
-    // Leased like any other operation, and both runs when the fixture drives both: the call
-    // dereferences each carrier it is handed, so neither may be finalized underneath it. The lease
-    // also checks each token's generation, which this path did not.
-    void *storage = nullptr;
-    void *successor_storage = nullptr;
-    NativeRunOpLease held;
-    NativeRunOpLease successor_held;
-    const NativeRunLease lease = want_successor ?
-                                     acquire_native_run_pair(
-                                         successor, run, NativeRunOp::ProbeSuccessor, &successor_storage, &storage,
-                                         &successor_held, &held, LeaseWait::Block
-                                     ) :
-                                     acquire_native_run_op(run, NativeRunOp::Probe, &storage, nullptr, &held);
-    if (lease != NativeRunLease::Acquired) {
+    const auto lease = want_successor ? acquire_native_run_op(successor, NativeRunOp::ProbeSuccessor, &run) :
+                                        acquire_native_run_op(run, NativeRunOp::Probe);
+    if (lease.status != LeaseStatus::Acquired) {
         throw std::runtime_error(
             "probe_run_retention needs a launched, undrained predecessor and a prepared successor " +
             format_native_run_identity(run)
@@ -2508,10 +2248,11 @@ RunRetentionProbeReport ChipWorker::probe_run_retention(
     RunRetentionProbeReport report{};
     if (want_successor) {
         std::lock_guard<std::mutex> lock(native_run_mu_);
-        native_runs_.at(successor.run_epoch)->launch_attempted = true;
+        lease.entry->launch_attempted = true;
     }
-    const int rc =
-        probe_run_retention_fn_(device_ctx_, storage, want_successor ? successor_storage : nullptr, &config, &report);
+    void *storage = (want_successor ? lease.predecessor : lease.entry)->storage.data();
+    void *successor_storage = want_successor ? lease.entry->storage.data() : nullptr;
+    const int rc = probe_run_retention_fn_(device_ctx_, storage, successor_storage, &config, &report);
     if (rc != 0) {
         throw std::runtime_error(
             "probe_run_retention refused its arguments with code " + std::to_string(rc) + " " +
@@ -2522,55 +2263,52 @@ RunRetentionProbeReport ChipWorker::probe_run_retention(
         const int successor_rc =
             report.successor_launch_rc != 0 ? report.successor_launch_rc : report.successor_drain_rc;
         if (successor_rc == 0) {
-            note_native_run_completion(successor.run_epoch, 0);
+            note_native_run_completion(*lease.entry, 0);
         } else {
             // The probe delivered a verdict, but a partial launch or failed drain
             // still requires separate evidence of physical completion.
-            note_native_run_launched(successor.run_epoch);
-            note_native_run_result(successor.run_epoch, successor_rc);
+            note_native_run_launched(*lease.entry);
+            note_native_run_result(*lease.entry, successor_rc);
         }
     }
     return report;
 }
 
-void ChipWorker::cleanup_native_runs_noexcept() noexcept {
-    if (terminal_reclamation_fenced_) return;
-    if (device_ctx_ == nullptr || finalize_run_fn_ == nullptr) {
-        return;
-    }
-    // One eligible run at a time, re-found under the lock each round: no container is built, so
-    // this path allocates nothing, and the finalization below is the same protocol a caller's
-    // finalize runs. Progress is guaranteed because teardown mode leaves every run it touches
-    // either gone or isolated, so no run can be selected twice.
+std::exception_ptr ChipWorker::cleanup_native_runs_noexcept() noexcept {
+    if (terminal_reclamation_fenced_ || device_ctx_ == nullptr || finalize_run_fn_ == nullptr) return {};
+    // Drain one entry at a time without allocating a snapshot during teardown.
     for (;;) {
-        uint64_t run_epoch = 0;
-        bool found = false;
+        std::shared_ptr<NativeRunEntry> next;
         {
             std::lock_guard<std::mutex> lk(native_run_mu_);
-            for (const auto &candidate : native_runs_) {
-                const NativeRunEntry &entry = *candidate.second;
-                if (entry.destruction_unknown || entry.finalize_reserved) continue;
-                if (!native_run_op_admits_phase(NativeRunOp::Finalize, entry.phase)) continue;
-                run_epoch = candidate.first;
-                found = true;
+            for (const auto &entry : native_runs_) {
+                if (entry->finalize_reserved) continue;
+                if (!native_run_op_admits_phase(NativeRunOp::Finalize, entry->phase)) continue;
+                next = entry;
                 break;
             }
         }
-        if (!found) break;
-        // The outcome is dropped: there is no caller left to report it to, and it is already
-        // recorded against the run it belongs to.
-        (void)finalize_native_run_epoch(run_epoch, nullptr, FinalizeMode::Teardown);
+        if (!next) break;
+        const auto outcome = finalize_native_run_entry(next, FinalizeMode::Teardown);
+        if (outcome.fault == FinalizeFault::Reserved) break;
+        if (outcome.captured) {
+            // A refused preflight leaves an intact run for the caller to retry.
+            // Continuing would select it forever. Isolated runs cannot be retried.
+            std::lock_guard<std::mutex> lock(native_run_mu_);
+            if (next->phase != NativeRunPhase::ISOLATED) return outcome.captured;
+        }
     }
+    return {};
 }
 
 size_t ChipWorker::abandon_unproven_native_run_storage() noexcept {
     std::lock_guard<std::mutex> lk(native_run_mu_);
     size_t abandoned = 0;
     for (const auto &entry : native_runs_) {
-        const uint32_t slot = entry.second->slot_id;
-        if (slot >= runtime_bufs_.size()) continue;
-        if (entry.second->storage.data() == nullptr) continue;
-        entry.second->storage.abandon();
+        entry->phase = NativeRunPhase::ISOLATED;
+        const uint32_t slot = entry->slot_id;
+        if (entry->storage.data() == nullptr) continue;
+        entry->storage.abandon();
         ++abandoned;
         std::fprintf(
             stderr,
@@ -2593,7 +2331,7 @@ size_t ChipWorker::unproven_native_run_count() const noexcept {
 bool ChipWorker::has_isolated_native_run() const noexcept {
     std::lock_guard<std::mutex> lk(native_run_mu_);
     return std::any_of(native_runs_.begin(), native_runs_.end(), [](const auto &item) {
-        return item.second->destruction_unknown;
+        return item->phase == NativeRunPhase::ISOLATED;
     });
 }
 
@@ -2603,8 +2341,8 @@ size_t ChipWorker::count_unobserved_completed_locked() const noexcept {
     // not returned the carrier yet, so the footprint is still this run's.
     size_t backlog = 0;
     for (const auto &item : native_runs_) {
-        const NativeRunEntry &entry = *item.second;
-        if (entry.phase == NativeRunPhase::REAPED && !entry.destruction_unknown) ++backlog;
+        const NativeRunEntry &entry = *item;
+        if (entry.phase == NativeRunPhase::REAPED) ++backlog;
     }
     if (backlog > unobserved_completed_high_water_) unobserved_completed_high_water_ = backlog;
     return backlog;
@@ -2988,9 +2726,9 @@ void ChipWorker::require_ccu_run_admission() const {
 void ChipWorker::require_native_ccu_producers_stopped() const {
     std::lock_guard<std::mutex> lock(native_run_mu_);
     for (const auto &item : native_runs_) {
-        const auto &entry = *item.second;
+        const auto &entry = *item;
         const bool never_launched = entry.phase == NativeRunPhase::PREPARED && !entry.launch_attempted;
-        if (entry.ops_in_flight != 0 || entry.finalize_reserved || entry.destruction_unknown ||
+        if (entry.op_in_flight || entry.finalize_reserved || entry.phase == NativeRunPhase::ISOLATED ||
             (!entry.producer_stop_confirmed && entry.phase != NativeRunPhase::REAPED && !never_launched)) {
             throw std::runtime_error("CCU terminal stop requires confirmed native producer completion");
         }
@@ -3002,32 +2740,30 @@ void ChipWorker::observe_native_ccu_producers() {
     {
         std::lock_guard<std::mutex> lock(native_run_mu_);
         for (const auto &item : native_runs_) {
-            const auto &entry = *item.second;
+            const auto &entry = *item;
             if (entry.producer_stop_confirmed || entry.phase == NativeRunPhase::REAPED ||
                 (entry.phase == NativeRunPhase::PREPARED && !entry.launch_attempted))
                 continue;
             // An unknown destructor outcome can never be made safe by reading
             // through the old carrier again, even after device completion.
-            if (entry.destruction_unknown) continue;
-            pending.push_back({entry.slot_id, entry.lease_generation, item.first, 0, 0});
+            if (entry.phase == NativeRunPhase::ISOLATED) continue;
+            pending.push_back(ChipWorkerNativeRun(item));
         }
     }
     if (query_run_completion_fn_ == nullptr) return;
     for (const auto &run : pending) {
-        void *storage = nullptr;
-        NativeRunOpLease held;
-        const auto lease = acquire_native_run_op(run, NativeRunOp::QueryCompletion, &storage, nullptr, &held);
-        if (lease != NativeRunLease::Acquired) continue;
+        const auto lease = acquire_native_run_op(run, NativeRunOp::QueryCompletion);
+        if (lease.status != LeaseStatus::Acquired) continue;
         int rc = SIMPLER_NATIVE_RUN_POLL_ERROR;
         try {
-            rc = query_run_completion_fn_(device_ctx_, storage);
+            rc = query_run_completion_fn_(device_ctx_, lease.entry->storage.data());
         } catch (...) {
             // A query failure supplies no evidence and must not displace the
             // original run error. Every other producer is still observed.
         }
         if (rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) continue;
         std::lock_guard<std::mutex> lock(native_run_mu_);
-        native_runs_.at(run.run_epoch)->producer_stop_confirmed = true;
+        lease.entry->producer_stop_confirmed = true;
     }
 }
 
@@ -3047,7 +2783,7 @@ bool ChipWorker::has_retryable_comm_deferral() const noexcept {
     // An intact carrier can still acquire last-use proof. A backend that
     // lost a carrier's destruction state cannot participate in a retry vote.
     return !native_runs_.empty() && std::none_of(native_runs_.begin(), native_runs_.end(), [](const auto &item) {
-        return item.second->destruction_unknown;
+        return item->phase == NativeRunPhase::ISOLATED;
     });
 }
 
@@ -3604,9 +3340,7 @@ void ChipWorker::control_ccu_terminal(uint32_t operation) {
             std::unique_lock<std::mutex> lock(native_run_mu_);
             native_run_ops_done_.wait(lock, [this] {
                 return std::all_of(native_runs_.begin(), native_runs_.end(), [](const auto &item) {
-                    const auto &entry = *item.second;
-                    return entry.phase != NativeRunPhase::PREPARING && entry.ops_in_flight == 0 &&
-                           !entry.finalize_reserved;
+                    return item->idle_for_teardown();
                 });
             });
         }

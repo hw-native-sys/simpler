@@ -484,7 +484,7 @@ struct ChipRunLaneState {
                     attrs, sizeof(attrs),
                     "ctx=%p borrow=%llu ep=%llu gen=%llu disp=%llu slot=%u run=%llu proof=%d keep=%d",
                     worker->device_ctx_, static_cast<unsigned long long>(borrow_identity(*run)),
-                    static_cast<unsigned long long>(run->native_run.run_epoch),
+                    static_cast<unsigned long long>(run->native_run.run_epoch()),
                     static_cast<unsigned long long>(run->lease.generation),
                     static_cast<unsigned long long>(run->dispatch_id), run->lease.slot_id,
                     static_cast<unsigned long long>(run->run_id), proven_done ? 1 : 0, proven_done ? 0 : 1
@@ -755,14 +755,8 @@ struct ChipRunLaneState {
     }
 
     void retire_unlaunched(const std::shared_ptr<ChipRunState> &run) noexcept {
-        // The carrier is retired before anything is called released. A run
-        // that reached PREPARED owns a native run on the worker — the
-        // runtime's own prepared state, its bindings and its entry in
-        // `native_runs_` — and only `finalize_native_run` destroys it.
-        // Marking the run terminal without that leaves the carrier live for
-        // the worker's whole life and makes the slot's reuse a claim rather
-        // than a fact. A QUEUED run never crossed that boundary and owns no
-        // carrier, but may still own a waiting plan.
+        // PREPARED owns a carrier and bindings until finalize succeeds.
+        // QUEUED may own a waiting plan but has no carrier.
         bool finalized = true;
         if (run->phase == ChipRunState::Phase::PREPARED) {
             try {
@@ -1614,7 +1608,7 @@ void ChipRun::finalize_after_last_use() {
     std::lock_guard<std::mutex> lock(lane_->mu);
     if (run_->owner != ChipRunOwner::Caller) throw std::logic_error("run has no caller-owned lifetime");
     if (run_->native_context_destroyed) return;
-    if (run_->native_run.run_epoch == 0) lane_->rethrow_run_error(run_);
+    if (!run_->native_run) lane_->rethrow_run_error(run_);
     std::exception_ptr error;
     try {
         lane_->worker->finalize_native_run_impl(run_->native_run, nullptr, false, &run_->native_context_destroyed);

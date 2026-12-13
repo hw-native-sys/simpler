@@ -839,11 +839,9 @@ TEST(A5DomainReleaseHelper, WorkerPreBackendRejectionNotifiesProductionA5AndAbor
         };
     }
 
-    auto bad_run = std::make_unique<ChipWorker::NativeRunEntry>();
-    bad_run->run_epoch = 1;
-    bad_run->phase = ChipWorker::NativeRunPhase::LAUNCHED;
-    bad_run->destruction_unknown = true;
-    workers[1].native_runs_.emplace(1, std::move(bad_run));
+    auto bad_run = std::make_shared<ChipWorker::NativeRunEntry>(workers[1], 0, 1, 1);
+    bad_run->phase = ChipWorker::NativeRunPhase::ISOLATED;
+    workers[1].native_runs_.insert(std::move(bad_run));
     ASSERT_TRUE(workers[1].has_isolated_native_run());
     ASSERT_GT(workers[1].unproven_native_run_count(), 0U);
 
