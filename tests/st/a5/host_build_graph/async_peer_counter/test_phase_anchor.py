@@ -7,7 +7,9 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""An ordinary synchronous remote waiter remains behind the Graph that publishes its peer signal."""
+"""Cross-rank publications must stay reachable from synchronous waiters."""
+
+import json
 
 import pytest
 import torch
@@ -26,11 +28,11 @@ pytestmark = [
 ]
 
 
-def compile_phase_anchor(platform):
+def compile_phase_anchor(platform, entry="aicpu_orchestration_entry"):
     spec = {
         "orchestration": {
             "source": str(HERE / "kernels/orchestration/phase_anchor.cpp"),
-            "function_name": "aicpu_orchestration_entry",
+            "function_name": entry,
             "signature": [D.INOUT, D.INOUT, D.SCALAR, D.SCALAR],
         },
         "incores": [
@@ -42,14 +44,49 @@ def compile_phase_anchor(platform):
             }
         ],
     }
+    if entry in ("vector_wave_entry", "graph_wave_entry"):
+        for func_id, kind in enumerate(("aic", "aiv"), 1):
+            spec["incores"].append(
+                {
+                    "func_id": func_id,
+                    "source": str(HERE / "kernels/wave_join.cpp"),
+                    "core_type": kind,
+                    "signature": [],
+                }
+            )
     return compile_chip_callable_spec(
-        spec, platform, "host_build_graph", (str(HERE), platform, "phase_anchor", _pto_isa_compile_cache_token())
+        spec, platform, "host_build_graph", (str(HERE), platform, "phase_anchor", entry, _pto_isa_compile_cache_token())
     )
 
 
 @l3_case
 def test_graph_phase_anchor_peer_wait_cold_and_hot(st_platform, st_device_ids):
-    callable_ = compile_phase_anchor(st_platform)
+    # Reuse one domain across the cold and trained Graph calendars.
+    _run_peer_wait(st_platform, st_device_ids, compile_phase_anchor(st_platform), rounds=6)
+
+
+@l3_case
+@pytest.mark.platforms(["a5"])
+@pytest.mark.parametrize("entry", ["vector_wave_entry", "graph_wave_entry"])
+def test_full_vector_wave_allows_independent_peer_publication(st_platform, st_device_ids, tmp_path, entry):
+    callable_ = compile_phase_anchor(st_platform, entry)
+    _run_peer_wait(st_platform, st_device_ids, callable_, rounds=1, capture=tmp_path)
+
+    # At least one rank must enter its independent sender before its own
+    # waiter returns. Compare only timestamps from the same device.
+    overlaps = []
+    for rank in range(2):
+        (path,) = (tmp_path / f"rank_{rank}").rglob("chip_swimlane_records.json")
+        rows = json.loads(path.read_text())["aicore_tasks"]
+        # TaskId::local_id() is the low word for ordinary tasks and Graph sub-tasks.
+        (wait_end,) = [end for _, task, _, _, end, _, block, _ in rows if task & 0xFFFFFFFF == 2 and block == 0]
+        sends = [start for _, task, _, start, _, _, block, _ in rows if task & 0xFFFFFFFF == 4 and block < 2]
+        assert len(sends) == 2
+        overlaps.append(min(sends) < wait_end)
+    assert any(overlaps)
+
+
+def _run_peer_wait(st_platform, st_device_ids, callable_, *, rounds, capture=None):
     worker = Worker(
         level=3,
         platform=st_platform,
@@ -86,11 +123,16 @@ def test_graph_phase_anchor_peer_wait_cold_and_hot(st_platform, st_device_ids):
                 )
                 args.add_scalar(domain.device_context(rank))
                 args.add_scalar(rank)
-                orch.submit_next_level(handle, args, CallConfig(), worker=rank)
+                config = CallConfig()
+                if capture is not None:
+                    folder = capture / f"rank_{rank}"
+                    folder.mkdir()
+                    config.output_prefix = str(folder)
+                    config.enable_chip_swimlane = 2
+                    config.calendar_pgo_mode = "disabled"
+                orch.submit_next_level(handle, args, config, worker=rank)
 
-        # Keep the callable, domain and inputs stable across the cold and PGO
-        # rounds so the hot path can use the trained phase membership.
-        for _ in range(6):
+        for _ in range(rounds):
             for result in results:
                 result.zero_()
             worker.submit(orchestrate, config=CallConfig()).wait(timeout=30)

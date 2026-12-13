@@ -118,6 +118,7 @@ inline bool build_graph_phase(const HostGraphTemplate &body, int32_t invocation,
         task.sync_start = sync;
         task.has_predicate = src.has_predicate;
         task.may_defer = src.may_defer;
+        task.phase_anchor = src.phase_anchor;
         task.barrier_resources_available = true;
         task.active_mask = mask;
         task.timing_slot = src.timing_slot;

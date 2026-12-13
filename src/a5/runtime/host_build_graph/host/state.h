@@ -171,6 +171,7 @@ graph_structure_difference(const HostGraphTemplate &expected, const HostGraphTem
             {id, "has_predicate", before.has_predicate, after.has_predicate},
             {id, "sink", before.sink, after.sink},
             {id, "may_defer", before.may_defer, after.may_defer},
+            {id, "phase_anchor", before.phase_anchor, after.phase_anchor},
             {id, "fanin_count", static_cast<uint64_t>(expected_count), static_cast<uint64_t>(actual_count)},
         };
         for (const auto &field : fields)

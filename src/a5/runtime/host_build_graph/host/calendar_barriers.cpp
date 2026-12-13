@@ -830,14 +830,24 @@ void add_partial_barriers(
                        ((reader.active_mask == 1 || (reader.active_mask == 7 && !reader.sync_start)) &&
                         phase.fanins[id].size() == 1 && !blocks[id].empty() && covers_local_work(t, id));
             });
-        // If a full Vector wave starts immediately after a common MIX
-        // release, each AIV can signal completion before its next call,
-        // even when some of those calls belong to an independent branch.
-        // No inactive lane needs to find an arrival point in this case.
+        // Every Vector can arrive at the end of a full single wave,
+        // including Vectors with an independent next call. They must
+        // have launched directly after the same hardware cut.
         const auto adjacent_vector_wave = [&]() {
-            if (!vector || source.sync_start || blocks[t].size() != workers - clusters || sinks[t].size() != 1 ||
-                table.partial.empty() || ordinary[t].size() != 1)
-                return false;
+            // A common entry cannot order a remote wait before an independent
+            // publisher. Keep those lanes free until the DAG requires a join.
+            if (!vector || !can_pair(t) || blocks[t].size() != workers - clusters) return false;
+            for (const auto &[w, i] : blocks[t]) {
+                if (w < clusters || next[w] != i + 1 || bounds[i].exit ||
+                    (!table.partial.empty() && table.partial[i].relay_token))
+                    return false;
+            }
+            if (table.has_entry(t) && table.entry_kinds[t] == CalendarBarrierKind::Vector &&
+                std::all_of(sinks[t].begin(), sinks[t].end(), [&](uint32_t id) {
+                    return phase.tasks[id].active_mask == 2 && !phase.tasks[id].sync_start;
+                }))
+                return true;
+            if (sinks[t].size() != 1 || table.partial.empty() || ordinary[t].size() != 1) return false;
             const auto reader = sinks[t].front();
             const auto &target = phase.tasks[reader];
             if (!target.is_mix || target.active_mask != 7 || target.sync_start ||
@@ -850,7 +860,6 @@ void add_partial_barriers(
                 }))
                 return false;
             for (const auto &[w, i] : blocks[t]) {
-                if (w < clusters || next[w] != i + 1 || bounds[i].exit || table.partial[i].relay_token) return false;
                 if (table.partial[i].entry == parent) continue;
                 if (i == table.indexes[w] || table.partial[i - 1].exit != parent) return false;
             }

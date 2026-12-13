@@ -72,14 +72,17 @@ origin and destination, and bounds paired-candidate checks independently.
 The Host caches independent placements by outer DAG
 signature and collective placements by signature and participant group ID.
 Collective choices never replace the independent placement.
-An ordinary task that publishes or waits for a remote signal, or has any
-other ordering constraint not represented by the local DAG, must declare
-`args.launch_spec.set_phase_anchor(true)` at submission. This preserves its
-submitted position relative to Graph invocations on both initial and sampled
-calendars, including collective placement. A synchronous kernel can wait for
-a remote signal even when `may_defer` is false. Express local ordering
-constraints as DAG edges; the anchor does not create dependencies between
-tasks inside a phase. Graph body tasks already stay within their invocation.
+Set `args.launch_spec.set_phase_anchor(true)` on tasks that publish or wait
+for a remote signal, including tasks recorded inside a Graph. Mark both ends
+when the local DAG cannot express their ordering. In a phase with an anchor,
+the planner keeps partial barriers justified by DAG dependencies and skips
+optional waits between independent branches. This includes collecting Cube
+returns across Vector lanes and aligning a Cube exit with an unrelated MIX.
+For ordinary tasks the anchor also preserves submission order relative to
+Graph invocations in cold and trained calendars. Use DAG edges for local
+dependencies. A synchronous task can need an anchor even when `may_defer`
+is false.
+
 Each phase uses the same placement, completion barrier, and input wait
 planning as a single-phase calendar. The Host folds dependency-only Graph
 rows when the phase can carry their dependencies directly.
@@ -391,8 +394,8 @@ representative members.
 
 Within a registered Callable, a Graph ID and equal Config must record the same
 body structure in each bind. Put construction choices such as a shape-derived
-block count in Config equality. Bind reports the first structural difference
-against the previously recorded body before any Calendar lookup or training.
+block count or a phase anchor in Config equality. Bind reports the first
+structural difference from the earlier body before Calendar lookup or training.
 The check applies to both explicit buckets and the exact argument path.
 
 Calendar cache diagnostics label each `MISS`, `REUSE`, `HIT` and `STORE`

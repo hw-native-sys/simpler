@@ -585,6 +585,7 @@ TaskOutputTensors graph_record_submit_sub_task(
     // the device carrying it.
     task.task_attrs = task_attrs;
     task.may_defer = args.launch_spec.may_defer();
+    task.phase_anchor = args.launch_spec.phase_anchor();
     task.logical_block_num = args.launch_spec.block_num();
     // Mirror prepare_task's contract: block_num must be positive and the subtask
     // count must fit int16_t. An out-of-contract value marks asynchronous

@@ -38,6 +38,7 @@ struct BodyTaskShape {
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
     CalendarArgumentPrefetch prefetch{};
     bool may_defer{false};
+    bool phase_anchor{false};
 };
 
 enum class TemplateStatus : uint8_t {
@@ -124,6 +125,7 @@ inline TemplateResult build_graph_template(
         task.sync_start = shape.sync_start;
         task.has_predicate = shape.has_predicate;
         task.may_defer = shape.may_defer;
+        task.phase_anchor = shape.phase_anchor;
         task.kernel_ids = shape.kernel_ids;
         task.prefetch = shape.prefetch;
         if (!dummy) task.timing_slot = shape.timing_slot;
@@ -174,6 +176,7 @@ inline TemplateResult read_graph_template(
                               source.logical_block_num, source.total_required_subtasks, {},
                               attrs.timing_slot()};
         shape.may_defer = source.may_defer != 0;
+        shape.phase_anchor = source.phase_anchor != 0;
         if (source.tensor_count < 0 || source.tensor_count > MAX_TENSOR_ARGS || source.scalar_count < 0 ||
             source.scalar_count > MAX_SCALAR_ARGS || source.tensor_offset < 0 ||
             source.tensor_offset > recorded_graph.tensor_arg_count ||

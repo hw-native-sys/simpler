@@ -134,6 +134,9 @@ TEST(GraphCalendarCache, BucketKeysDistinguishGraphAndSchedulingShape) {
     EXPECT_NE(reference, make_bucket_graph_calendar_key(5, 0, make_graph_calendar_signature(body, 3)));
 
     auto changed = body;
+    changed.tasks[1].phase_anchor = true;
+    EXPECT_NE(signature, make_graph_calendar_signature(changed, 4));
+    changed = body;
     changed.tasks[1].kernel_ids[1] = 13;
     EXPECT_NE(signature, make_graph_calendar_signature(changed, 4));
     changed = body;

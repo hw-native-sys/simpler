@@ -34,6 +34,10 @@
 #include "host/calendar_protocol_score.h"
 #include "host/graph_template.h"
 #include "scheduler/argument_replicas.h"
+#include "host_build_graph/host/graph_host_state.h"
+#include "host_build_graph/host/orchestrator.h"
+#include "host_build_graph/shared_memory.h"
+#include "utils/device_arena.h"
 
 namespace simpler::percounter {
 namespace {
@@ -896,6 +900,123 @@ TEST(CalendarPhases, VectorWaveAfterMixCanReleaseANarrowMixBesideAnIndependentBr
         EXPECT_EQ(waits, sync ? 1U : 0U);
         uint64_t cycles = 0;
         EXPECT_TRUE(evaluate_calendar_protocol(phases.front(), 3, plan, {}, {}, &cycles, true, &prepared));
+    }
+}
+
+void check_peer_publication(const CalendarPhase &phase) {
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(phase.tasks, 3, {}, &plan, {.stable_mix_blocks = true}));
+    range_calendar_detail::PreparedOrdinaryCalendar prepared;
+    ASSERT_TRUE(prepare_ordinary_calendar(phase, plan, 3, prepared));
+    const auto &layout = prepared.layout;
+    unsigned senders = 0, readers = 0;
+    for (uint32_t i = 0; i < layout.rows.size(); ++i) {
+        const auto task = percounter_order_task_id(layout.rows[i].entry);
+        if (task == 2) EXPECT_EQ(prepared.row(i).flags & CALENDAR_EXEC_COMPLETION_BARRIER, 0);
+        if (task == 3) {
+            EXPECT_EQ(prepared.row(i).wait_count, 1);
+            ++readers;
+        }
+        if (task == 4) {
+            EXPECT_EQ(prepared.row(i).flags & CALENDAR_EXEC_BARRIER_RECEIVE, 0);
+            ++senders;
+        }
+    }
+    EXPECT_EQ(readers, 1U);
+    EXPECT_EQ(senders, 5U);
+}
+
+TEST(CalendarPhases, RecordedGraphKeepsPeerPublicationIndependentOfFullVectorExit) {
+    DeviceArena arena;
+    auto *sm = SharedMemoryHandle::create_and_init_default(arena);
+    ASSERT_NE(sm, nullptr);
+    std::vector<char> heap(4096);
+    std::vector<std::byte> staging(65536);
+    auto state =
+        make_graph_host_state({staging.data(), staging.size(), sizeof(GraphImageHeader), GRAPH_IMAGE_OBJECT_ALIGN});
+    ASSERT_NE(state, nullptr);
+    OrchestratorState orch{};
+    ASSERT_TRUE(orch.init(sm->sm_base, heap.data(), heap.size(), CHIP_DEFAULT_GRAPH_TASKS));
+    orch.graph_host_state = state.get();
+    orch.begin_scope();
+    GraphTaskArgs args;
+    const auto graph = orch.graph_begin(1, args);
+    ASSERT_TRUE(graph.recording);
+    ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, args));
+    const auto submit = [&](int blocks, const TaskId *inputs, int count, bool anchor = false) {
+        CoreTaskArgs task;
+        task.launch_spec.set_phase_anchor(anchor);
+        task.launch_spec.set_block_num(blocks);
+        if (count) task.set_dependencies(inputs, count);
+        return orch.submit_task(MixedKernels{INVALID_KERNEL_ID, 0, INVALID_KERNEL_ID}, task).task_id();
+    };
+    const TaskId roots[] = {submit(1, nullptr, 0), submit(1, nullptr, 0)};
+    const auto wave = submit(6, roots, 2, true);
+    const TaskId branches[] = {submit(1, &wave, 1), submit(5, roots, 1, true)};
+    CoreTaskArgs join;
+    join.launch_spec.set_block_num(3);
+    join.launch_spec.set_require_sync_start(true);
+    join.set_dependencies(branches, 2);
+    ASSERT_TRUE(orch.submit_task(MixedKernels{1, 2, 2}, join).task_id().is_valid());
+    ASSERT_TRUE(orch.graph_end());
+    const auto images = graph_host_images(*state);
+    ASSERT_EQ(images.size(), 1U);
+    ASSERT_NE(images[0].object_offset, GRAPH_NO_OBJECT_OFFSET);
+    const GraphImageView view{staging.data(), static_cast<uint32_t>(staging.size())};
+    GraphImageValue object{};
+    object.image_offset = images[0].object_offset + sizeof(GraphImageHeader);
+    ASSERT_TRUE(view.load(object.image_offset, &object.graph));
+    HostGraphTemplate body;
+    ASSERT_EQ(read_graph_template(view, object, 9, &body).status, TemplateStatus::OK);
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(calendar_phase_detail::build_graph_phase(body, 0, phases));
+    const auto &phase = phases.front();
+    ASSERT_EQ(phase.tasks.size(), 6U);
+    for (size_t i = 0; i < phase.tasks.size(); ++i)
+        EXPECT_EQ(phase.tasks[i].phase_anchor, i == 2 || i == 4) << i;
+    check_peer_publication(phase);
+    arena.release();
+}
+
+TEST(CalendarPhases, CompleteVectorEntryCanReleaseASecondVectorWithoutADoneCredit) {
+    // t2 consumes two separate inputs. All Vectors cross the same
+    // entry, then only the Vector running t3 consumes t2 directly.
+    const std::vector<std::vector<int32_t>> fanins{{}, {}, {0, 1}, {2}, {0}, {3, 4}};
+    auto tasks = cube_tasks(fanins);
+    const int32_t widths[] = {1, 1, 6, 1, 5, 3};
+    for (size_t t = 0; t < tasks.size(); ++t) {
+        auto &task = tasks[t];
+        task.is_mix = t == 5;
+        task.active_mask = task.is_mix ? 7 : 2;
+        task.core_type_index = task.is_mix ? 0 : 1;
+        task.subtask_count = task.is_mix ? 3 : 1;
+        task.block_num = widths[t];
+        task.sync_start = task.is_mix;
+        task.barrier_resources_available = true;
+    }
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(phases.front().tasks, 3, {}, &plan, {.stable_mix_blocks = true}));
+    range_calendar_detail::PreparedOrdinaryCalendar prepared;
+    ASSERT_TRUE(prepare_ordinary_calendar(phases.front(), plan, 3, prepared));
+    unsigned exits = 0;
+    for (uint32_t i = 0; i < prepared.layout.rows.size(); ++i) {
+        if (prepared.layout.partial.at(i).exit == 2) ++exits;
+        if (percounter_order_task_id(prepared.layout.rows[i].entry) == 3) EXPECT_EQ(prepared.row(i).wait_count, 0U);
+    }
+    EXPECT_EQ(exits, 6U);
+
+    tasks[2].phase_anchor = tasks[4].phase_anchor = true;
+    phases.clear();
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    ASSERT_TRUE(build_static_calendar(phases.front().tasks, 3, {}, &plan, {.stable_mix_blocks = true}));
+    range_calendar_detail::PreparedOrdinaryCalendar anchored;
+    ASSERT_TRUE(prepare_ordinary_calendar(phases.front(), plan, 3, anchored));
+    for (uint32_t i = 0; i < anchored.layout.rows.size(); ++i) {
+        const auto task = percounter_order_task_id(anchored.layout.rows[i].entry);
+        if (task == 2) EXPECT_EQ(anchored.row(i).flags & CALENDAR_EXEC_COMPLETION_BARRIER, 0);
+        if (task == 3) EXPECT_EQ(anchored.row(i).wait_count, 1U);
     }
 }
 
