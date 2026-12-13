@@ -476,13 +476,16 @@ percounter_commit_plain_l2(const LaneConfig &cfg, uint64_t entry, uint64_t dispa
     row.timing.dispatch = dispatch;
     row.timing.start = start;
     row.timing.l2_row_index = cfg.profile_row_index;
-    TaskId::assign(row.timing.task_token, TaskId::make_global(static_cast<int32_t>(percounter_order_task_id(entry))));
+    // The host derives the logical task token from entry and the
+    // invocation table. Recorded-window collection uses its own writer.
     row.timing.entry = entry;
     row.timing.kernel_end = end;
     row.completion_event = cfg.profile_completion_event;
     row.l2_row_begin = cfg.profile_row_begin;
-    row.wait.begin = cfg.profile_wait.begin;
-    row.wait.ready = cfg.profile_wait.ready;
+    if (cfg.profile_wait.detail) {
+        row.wait.begin = cfg.profile_wait.begin;
+        row.wait.ready = cfg.profile_wait.ready;
+    }
     row.wait.detail = cfg.profile_wait.detail;
 }
 

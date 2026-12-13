@@ -1180,6 +1180,11 @@ static inline __aicore__ bool percounter_issue_window(
             percounter_calendar_add(local.done);
             if constexpr (Trace)
                 cfg.profile_completion_event = (get_sys_cnt_aicore() << 2) | 2U | uint64_t{local.done != 0};
+            // A Vector has already issued its MIX signal. Fill the L2
+            // task record while the Cube relay is in flight.
+            if constexpr (Trace && !cube) {
+                if (exit == CalendarBarrierKind::Mix) return;
+            }
             if (exit != CalendarBarrierKind::None) {
                 const bool signal = cube || exit != CalendarBarrierKind::Mix;
                 const auto start_signal = Trace && signal ? get_sys_cnt_aicore() : 0;
@@ -1207,6 +1212,18 @@ static inline __aicore__ bool percounter_issue_window(
                 cfg, call, nullptr, task_entry, nullptr, nullptr, Trace, true, last && i + 1 == count, acquire, publish
             ))
             return false;
+        if constexpr (Trace && !cube) {
+            if (exit == CalendarBarrierKind::Mix) {
+                const auto begin = get_sys_cnt_aicore();
+                percounter_wait_calendar_barrier(CalendarBarrierKind::Mix);
+                const auto end = get_sys_cnt_aicore();
+                auto &out =
+                    reinterpret_cast<__gm__ PercounterWindowTiming *>(cfg.task_records)[*cfg.profile_task_count - 1];
+                out.signal_begin = 0;
+                out.wait_begin = begin;
+                out.wait_end = end;
+            }
+        }
     }
     return true;
 }
