@@ -893,7 +893,9 @@ TEST_F(CalendarDeferTest, FirstOfferCannotUseLastLaunchAckFromABusyPeer) {
         leader.stale_sample = model_stale_read ? &ack : nullptr;
         // V1 never calls probe. The leader must abort without relying on EXIT.
         const auto probe_before_deadline = [&] {
-            auto result = std::async(std::launch::async, [&] { return leader.probe(producer, image, sizeof(p), 0); });
+            auto result = std::async(std::launch::async, [&] {
+                return leader.probe(producer, image, sizeof(p), 0);
+            });
             const bool returned = result.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
             if (!returned) percounter_gm_store(lifecycle, AICORE_LIFECYCLE_EXIT_BIT);
             return result.get() && returned;
@@ -1182,6 +1184,296 @@ TEST(CalendarCompletionGuards, WholeMixBlockHasOneOwnerAndPublishesEveryRoleOnce
             }
         }
     }
+}
+
+TEST(CalendarCompletionGuards, WithdrawnCohortCannotConsumeLaterCommit) {
+    alignas(64) uint64_t word = 1;  // The first lane holds block zero in attempt zero.
+    EXPECT_FALSE(calendar_cohort_wait_decision(word, 1, 0));
+    constexpr uint64_t next = uint64_t{1} << 32;
+    ASSERT_EQ(word, next);
+    // An old CAS cannot join the new group, even with the same participant count.
+    ASSERT_EQ(percounter_gm_compare_exchange(word, next, next + 1), next);
+    EXPECT_EQ(percounter_gm_compare_exchange(word, uint64_t{1}, uint64_t{2}), next + 1);
+    const uint64_t release = next | CALENDAR_COHORT_DYNAMIC;
+    ASSERT_EQ(percounter_gm_compare_exchange(word, next + 1, release), next + 1);
+    EXPECT_FALSE(calendar_cohort_wait_decision(word, 1, 0));
+    EXPECT_TRUE(calendar_cohort_wait_decision(word, next + 1, next));
+    EXPECT_EQ(calendar_cohort_home(word), release);
+    word = next + 1;
+    EXPECT_EQ(calendar_cohort_home(word), next | CALENDAR_COHORT_HOME);
+    EXPECT_FALSE(calendar_cohort_wait_decision(word, next + 1, next));
+    word = 0xffffffff00000001ULL;
+    EXPECT_FALSE(calendar_cohort_wait_decision(word, word, word - 1));
+    EXPECT_EQ(word, UINT64_MAX);
+}
+
+TEST(CalendarCompletionGuards, PureCohortAdmissionRequiresPartialWidthAndCertificate) {
+    constexpr uint32_t clusters = 4;
+    CalendarPhase phase;
+    phase.tasks = {task(1, 2, true), task(2, 2, true), task(1, 4, true),
+                   task(2, 8, true), task(3, 2, true), task(2, 2, true)};
+    phase.fanins.resize(phase.tasks.size());
+    phase.task_ids = {0, 1, 2, 3, 4, 5};
+    calendar_phase_detail::bind_fanins(phase);
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, plan.get()));
+    const std::vector<bool> certified{true, true, true, true, true, false};
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar({{&phase, plan, false, &certified}}, {}, 6, clusters, &image));
+    ASSERT_EQ(image.claims.size(), 4U);
+    for (const auto &claim : image.claims) {
+        EXPECT_NE(claim.cohort, 0U);
+        EXPECT_LT(claim.task, 2U);
+    }
+}
+
+TEST_F(CalendarDeferTest, CohortDoesNotEnrollWhileAnyCertifiedInputIsMissing) {
+    struct Image {
+        CalendarRangeHeader header;
+        CalendarCohortPool pool;
+        uint32_t offset;
+        CalendarCohort group;
+        CalendarCohortBlock blocks[2];
+        CalendarDispatch dispatch;
+        CalendarWait waits[2];
+    } p{};
+    p.pool = {offsetof(Image, offset), 1};
+    p.offset = offsetof(Image, group);
+    p.group = {0, 2, offsetof(Image, blocks), offsetof(Image, waits), 2};
+    p.blocks[0] = {0, p.offset, offsetof(Image, dispatch), 0};
+    alignas(32) uint32_t first = 1;
+    alignas(32) uint32_t last = 0;
+    p.waits[0] = {reinterpret_cast<uint64_t>(&first) | CALENDAR_WAIT_NOTIFY, 1};
+    p.waits[1] = {reinterpret_cast<uint64_t>(&last) | CALENDAR_WAIT_NOTIFY, 2};
+    const auto *image = reinterpret_cast<const uint8_t *>(&p);
+    CalendarCohortVolunteer volunteer{};
+    ASSERT_TRUE(volunteer.open(image, sizeof(p), offsetof(Image, pool)));
+    producer.cluster_count = 4;
+    ASSERT_TRUE(volunteer.probe(producer, image, sizeof(p), 0));
+    EXPECT_EQ(p.group.enrollment, 0U);
+    last = 1;
+    ASSERT_TRUE(volunteer.probe(producer, image, sizeof(p), 0));
+    EXPECT_EQ(p.group.enrollment, 0U);
+    last = 2;
+    ASSERT_TRUE(volunteer.probe(producer, image, sizeof(p), 0));
+    EXPECT_EQ(p.group.enrollment, uint64_t{1} << 32);
+    EXPECT_EQ(p.group.completed, 0U);
+}
+
+// Start workers in controlled order. The kernels themselves record the executing
+// worker and block, independently of the runtime's ownership/audit tables.
+thread_local const LaneConfig *cohort_executor;
+
+TEST(CalendarCompletionGuards, PartialPureCohortWithdrawsOrExecutesWholeGroup) {
+    constexpr uint32_t clusters = 8, workers = clusters * 3, width = 2;
+    for (const auto mask : {1U, 2U})
+        for (const bool delay_home : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "mask=" << mask << " delay_home=" << delay_home);
+            CalendarPhase phase;
+            phase.tasks = {task(mask, width, true), task(mask, width, true), task(mask)};
+            phase.task_ids = {0, 1, 2};
+            phase.fanins = {{}, {}, {0, 1}};
+            calendar_phase_detail::bind_fanins(phase);
+            auto plan = std::make_shared<CalendarPlan>();
+            ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, plan.get()));
+            const std::vector<bool> movable{true, true, false};
+            RangeCalendarImage image;
+            ASSERT_TRUE(build_range_calendar({{&phase, plan, false, &movable}}, {}, 3, clusters, &image));
+            ASSERT_EQ(image.claims.size(), 4U);
+            const auto header = image.load<CalendarRangeHeader>(0);
+            struct alignas(128) Tables {
+                PercounterControl control{};
+                PercounterCounter counters[3]{};
+            } tables;
+            struct Seen {
+                std::atomic<unsigned> calls[2][width]{}, arrived[2]{}, finished[2]{}, successor{}, errors{};
+                std::atomic<unsigned> physical[2][width]{};
+            } seen;
+            DispatchPayload payloads[3]{};
+            for (unsigned t = 0; t < 3; ++t) {
+                payloads[t].args[0] = reinterpret_cast<uint64_t>(&seen);
+                payloads[t].args[1] = t;
+                tables.counters[t].arguments_address = reinterpret_cast<uint64_t>(&payloads[t]);
+                tables.counters[t].function_addresses[mask == 1 ? 0 : 1] =
+                    reinterpret_cast<uint64_t>(+[](int64_t *args) {
+                        auto &s = *reinterpret_cast<Seen *>(args[0]);
+                        unsigned t = args[1];
+                        if (t == 2) {
+                            s.successor = s.finished[0] + s.finished[1];
+                            return;
+                        }
+                        const auto &cfg = *cohort_executor;
+                        unsigned b = cfg.lane_context->local.block_idx;
+                        if (b >= 2 || cfg.lane_context->local.block_num != 2) {
+                            ++s.errors;
+                            return;
+                        }
+                        ++s.calls[t][b];
+                        s.physical[t][b] = calendar_claim_finished(cfg) - 2;
+                        ++s.arrived[t];
+                        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                        while (s.arrived[t] < 2 && std::chrono::steady_clock::now() < until)
+                            std::this_thread::yield();
+                        if (s.arrived[t] != 2) ++s.errors;
+                        ++s.finished[t];
+                    });
+            }
+            struct alignas(32) Word {
+                uint32_t value{};
+            };
+            std::vector<Word> words(header.notify_slots_count);
+            std::vector<uint64_t> addresses;
+            for (auto &w : words)
+                addresses.push_back(reinterpret_cast<uint64_t>(&w.value));
+            PercounterLayout layout{};
+            layout.counters_offset = offsetof(Tables, counters);
+            layout.task_count = 3;
+            ASSERT_TRUE(bind_range_calendar(image, layout, &tables, addresses));
+            struct alignas(128) Line {
+                uint8_t data[128];
+            };
+            const size_t bytes = sizeof(Tables) + image.bytes.size();
+            std::vector<Line> backing((bytes + 127) / 128);
+            auto *base = reinterpret_cast<uint8_t *>(backing.data());
+            auto *bound = new (base) Tables(tables);
+            auto *wire = base + sizeof(Tables);
+            std::memcpy(wire, image.bytes.data(), image.bytes.size());
+            unsigned home = 0;
+            CalendarCohort *group = nullptr;
+            for (auto claim : image.claims)
+                if (!claim.task) {
+                    ASSERT_NE(claim.cohort, 0U);
+                    group = reinterpret_cast<CalendarCohort *>(wire + claim.cohort);
+                    home |= 1U << claim.worker;
+                }
+            ASSERT_EQ(__builtin_popcount(home), 2);
+            unsigned peers = 0;
+            for (unsigned w = 0; w < workers; ++w) {
+                if ((w < clusters) == (mask == 1) && plan->indices[w] == plan->indices[w + 1]) peers |= 1U << w;
+            }
+            ASSERT_GE(__builtin_popcount(peers), 2);
+            const unsigned first = __builtin_ctz(peers);
+            alignas(32) uint32_t lifecycle{};
+            std::array<PercounterSsbufRegion, clusters> regions{};
+            std::array<std::thread, workers> threads;
+            auto start = [&](unsigned w) {
+                threads[w] = std::thread([&, w] {
+                    LaneConfig cfg{};
+                    cfg.cluster_count = clusters;
+                    cfg.aiv_per_cluster = 2;
+                    cfg.cluster_lane = w < clusters ? 0 : 1 + (w - clusters) % 2;
+                    cfg.cluster_index = w < clusters ? w : (w - clusters) / 2;
+                    cfg.bind_ssbuf(&regions[cfg.cluster_index]);
+                    cfg.control = &bound->control;
+                    cfg.counters = bound->counters;
+                    cfg.lifecycle_notify = &lifecycle;
+                    cfg.task_count = 3;
+                    cohort_executor = &cfg;
+                    percounter_calendar_loop(cfg, sizeof(Tables), bytes);
+                });
+            };
+            auto until = [](auto predicate) {
+                auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                while (!predicate() && std::chrono::steady_clock::now() < limit)
+                    std::this_thread::yield();
+                return predicate();
+            };
+            if (delay_home) {
+                // One helper alone can never commit. Drive an actual expired enrollment before racing a second helper.
+                start(first);
+                EXPECT_TRUE(until([&] {
+                    return percounter_gm_read(group->enrollment) >> 32;
+                }));
+                EXPECT_EQ(seen.arrived[0], 0U);
+                for (unsigned w = 0; w < workers; ++w)
+                    if ((peers & (1U << w)) && w != first) start(w);
+                EXPECT_TRUE(until([&] {
+                    return uint32_t(percounter_gm_read(group->enrollment)) == CALENDAR_COHORT_DYNAMIC;
+                }));
+            } else {
+                start(__builtin_ctz(home));
+            }
+            if (!delay_home) {
+                EXPECT_TRUE(until([&] {
+                    return uint32_t(percounter_gm_read(group->enrollment)) == CALENDAR_COHORT_HOME;
+                }));
+                // A ready original lane takes ownership without first attempting a speculative enrollment.
+                EXPECT_EQ(percounter_gm_read(group->enrollment) >> 32, 0U);
+            }
+            for (unsigned w = 0; w < workers; ++w)
+                if (!threads[w].joinable()) start(w);
+            bool complete = until([&] {
+                return seen.successor.load() == 4;
+            });
+            if (!complete) percounter_gm_store(lifecycle, AICORE_LIFECYCLE_EXIT_BIT);
+            for (auto &thread : threads)
+                thread.join();
+            EXPECT_TRUE(complete);
+            EXPECT_EQ(bound->control.lane_error, 0U);
+            EXPECT_EQ(seen.errors, 0U);
+            for (const auto claim : image.claims) {
+                const auto &record = *reinterpret_cast<CalendarCohortBlock *>(wire + claim.offset);
+                const auto &g = *reinterpret_cast<CalendarCohort *>(wire + claim.cohort);
+                const auto b = (claim.offset - g.blocks_offset) / sizeof(record);
+                EXPECT_EQ(seen.calls[claim.task][b], 1U);
+                EXPECT_EQ(record.finished, 2 + seen.physical[claim.task][b]);
+                EXPECT_NE(seen.physical[claim.task][0], seen.physical[claim.task][1]);
+            }
+        }
+}
+
+TEST_F(CalendarDeferTest, WaitingCalendarLaneOffersToCohortUntilItsInputIsReady) {
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow row;
+        CalendarDispatch dispatch;
+        CalendarWait wait;
+        CalendarCohortPool pool;
+        CalendarCohort group;
+        CalendarCohortBlock blocks[2];
+        uint32_t group_offset, home_claim;
+    } p{};
+    DispatchPayload args{};
+    alignas(32) uint32_t ready = 0;
+    p.dispatch.kernel_entry = reinterpret_cast<uint64_t>(+[](int64_t *argv) {
+        ++argv[0];
+    });
+    p.dispatch.args_address = reinterpret_cast<uint64_t>(&args);
+    p.dispatch.waits_offset = offsetof(Program, wait);
+    p.wait = {reinterpret_cast<uint64_t>(&ready) | CALENDAR_WAIT_NOTIFY, 1};
+    p.row.block_count = 1;
+    p.row.flags = 1;
+    p.row.dispatch_and_barriers = offsetof(Program, dispatch);
+    p.row.wait_count = 1;
+    p.group_offset = offsetof(Program, group);
+    p.pool = {offsetof(Program, group_offset), 1};
+    p.group = {0, 2, offsetof(Program, blocks), 0, 0};
+    p.blocks[0] = {0, p.group_offset, offsetof(Program, dispatch), 0};
+    CalendarLane lane{};
+    lane.rows_offset = offsetof(Program, row);
+    lane.row_count = lane.business_end = 1;
+    lane.claim_offsets_offset = offsetof(Program, home_claim);
+    lane.cohort_pool_offset = offsetof(Program, pool);
+    CalendarSyncState boundaries{};
+    PercounterSsbufRegion local{};
+    producer.cluster_count = 4;
+    producer.cluster_lane = 1;
+    producer.bind_ssbuf(&local);
+    std::thread worker([&] {
+        EXPECT_TRUE((percounter_calendar_execute_lane<false, false, true, true>(
+            producer, reinterpret_cast<const uint8_t *>(&p), sizeof(p), lane, boundaries
+        )));
+    });
+    // Two withdrawn attempts prove this lane can offer repeatedly while its own input is missing.
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((percounter_gm_read(p.group.enrollment) >> 32) < 2 && std::chrono::steady_clock::now() < limit)
+        std::this_thread::yield();
+    EXPECT_GE(percounter_gm_read(p.group.enrollment) >> 32, 2U);
+    calendar_cohort_home(p.group.enrollment);
+    __atomic_store_n(&ready, 1U, __ATOMIC_RELEASE);
+    worker.join();
+    EXPECT_EQ(args.args[0], 1);
+    EXPECT_EQ(p.group.completed, 0U);
 }
 
 TEST_F(CalendarDeferTest, ClaimedBlockRetiresAtItsOriginalCalendarRow) {

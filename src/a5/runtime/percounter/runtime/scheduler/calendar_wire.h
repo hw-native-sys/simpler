@@ -120,6 +120,7 @@ struct CalendarLane {
     uint32_t flags;
     uint32_t dispatch_replica_stride{0};  // Ordinary lanes select at entry. Graph rows are bound during assembly.
     uint32_t claim_offsets_offset{0};     // One image-relative cell offset per row; zero keeps a fixed row.
+    uint32_t cohort_pool_offset{0};       // One ordered list per role and rank.
     uint32_t mix_pool_offset{0};          // One shared list per rank.
     uint32_t helper_range_offset{0};      // Shared by all workers of the same role.
 };
@@ -141,6 +142,21 @@ struct CalendarBlockClaim {
 
 // Home offsets use their spare low bit to distinguish a whole-cluster ticket.
 inline constexpr uint32_t CALENDAR_MIX_CLAIM = 1;
+inline constexpr uint32_t CALENDAR_COHORT_CLAIM = 2;
+inline constexpr uint32_t CALENDAR_COHORT_HOME = UINT32_MAX;
+inline constexpr uint32_t CALENDAR_COHORT_DYNAMIC = UINT32_MAX - 1;
+struct CalendarCohort {
+    uint64_t enrollment{};  // High half is the attempt number. Low half is count or an immutable decision.
+    uint32_t width{}, blocks_offset{}, waits_offset{}, wait_count{};
+    uint64_t completed{};
+};
+struct CalendarCohortBlock {
+    uint64_t finished{};  // 2 + physical worker, after output publication.
+    uint32_t group{}, dispatch{}, credit{};
+};
+struct CalendarCohortPool {
+    uint32_t groups_offset, count;
+};
 struct CalendarMixTicket {
     uint64_t owner{0};       // 1 + winning cluster, immutable after CAS.
     uint64_t finished[3]{};  // Written independently after each role publishes its output.
@@ -321,7 +337,7 @@ struct CalendarDispatchPatch {
 static_assert(sizeof(CalendarRangeHeader) == 72);
 static_assert(std::is_trivially_copyable_v<CalendarRangeHeader> && std::is_standard_layout_v<CalendarRangeHeader>);
 static_assert(sizeof(CalendarRange) == 36);
-static_assert(sizeof(CalendarLane) == 44);
+static_assert(sizeof(CalendarLane) == 48);
 static_assert(std::is_trivially_copyable_v<CalendarLane> && std::is_standard_layout_v<CalendarLane>);
 static_assert(sizeof(CalendarRowDiagnostics) == 8);
 static_assert(sizeof(CalendarExecutionRow) == 16);

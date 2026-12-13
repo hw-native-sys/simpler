@@ -96,7 +96,11 @@ def ordinary_submissions(source):
             submits.append(("mix", tuple(mixed[group][0]), var))
     for role, key, var in submits:
         refs = list(re.finditer(r"\b" + re.escape(var) + r"\b", source))
-        known = sum(bool(PLAIN_ARG.match(source, m.end())) for m in refs)
+        pure_start = re.compile(r"\s*\.launch_spec\.set_require_sync_start\(\s*true\s*\)\s*;")
+        known = sum(
+            bool(PLAIN_ARG.match(source, m.end()) or (role != "mix" and pure_start.match(source, m.end())))
+            for m in refs
+        )
         fresh = len(re.findall(r"\bCoreTaskArgs\s+" + re.escape(var) + r"\s*;", source))
         # A second submit, alias, control setter or unfamiliar use fails closed.
         reason = None if fresh == 1 and len(refs) == known + 2 else "nonplain-or-unknown-submit"
@@ -396,8 +400,11 @@ def analyze_rank(graph, catalog, evidence):
         else:
             i, k = slots[0]
             reason = evidence[k] if catalog[k][1] == ("aic", "aiv")[i] else "incompatible-role"
-        if task.get("early_dispatch") or any(
-            task.get(f) for f in ("has_predicate", "may_defer", "sync_start", "requires_sync_start")
+        if (
+            task.get("early_dispatch")
+            or task.get("has_predicate")
+            or task.get("may_defer")
+            or (len(slots) > 1 and (task.get("sync_start") or task.get("requires_sync_start")))
         ):
             reason = "special-launch"
         reasons[t] = reason

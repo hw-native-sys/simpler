@@ -930,8 +930,14 @@ inline int publish_calendar_state(
                 size_t first = SIZE_MAX, end = 0;
                 for (const auto &claim : claims) {
                     first = std::min(first, size_t{claim.offset});
+                    if (claim.cohort) {
+                        first = std::min(first, size_t{claim.cohort});
+                        end = std::max(end, claim.cohort + sizeof(CalendarCohort));
+                    }
                     end = std::max(
-                        end, claim.offset + (claim.mix ? sizeof(CalendarMixTicket) : sizeof(CalendarBlockClaim))
+                        end, claim.offset + (claim.mix    ? sizeof(CalendarMixTicket) :
+                                             claim.cohort ? sizeof(CalendarCohortBlock) :
+                                                            sizeof(CalendarBlockClaim))
                     );
                 }
                 const auto bytes = end - first;
@@ -941,10 +947,10 @@ inline int publish_calendar_state(
                     return;
                 }
                 struct RoleStats {
-                    std::set<uint32_t> pooled, changed;
+                    std::set<uint32_t> pooled, changed, dynamic;
                     size_t blocks{}, moved{}, invalid{};
                 };
-                std::array<RoleStats, 3> stats;
+                std::array<RoleStats, 5> stats;
                 for (const auto &claim : claims) {
                     if (claim.mix) {
                         CalendarMixTicket ticket;
@@ -962,21 +968,40 @@ inline int publish_calendar_state(
                         }
                         continue;
                     }
-                    CalendarBlockClaim cell;
-                    std::memcpy(&cell, data.data() + (claim.offset - first), sizeof(cell));
-                    auto &role = stats[claim.worker >= clusters];
+                    uint64_t executor;
+                    std::memcpy(&executor, data.data() + (claim.offset - first), sizeof(executor));
+                    auto &role = stats[(claim.cohort ? 3 : 0) + (claim.worker >= clusters)];
+                    if (claim.cohort) {
+                        CalendarCohort group;
+                        std::memcpy(&group, data.data() + (claim.cohort - first), sizeof(group));
+                        if (uint32_t(group.enrollment) == CALENDAR_COHORT_DYNAMIC && group.completed == group.width)
+                            role.dynamic.insert(claim.task);
+                        else if (uint32_t(group.enrollment) != CALENDAR_COHORT_HOME || group.completed ||
+                                 executor != claim.worker + uint64_t{2})
+                            ++role.invalid;
+                    }
                     ++role.blocks;
                     role.pooled.insert(claim.task);
-                    if (cell.state < 2 || cell.state - 2 >= 3 * clusters ||
-                        ((cell.state - 2 < clusters) != (claim.worker < clusters))) {
+                    if (executor < 2 || executor - 2 >= 3 * clusters ||
+                        ((executor - 2 < clusters) != (claim.worker < clusters))) {
                         ++role.invalid;
-                    } else if (cell.state - 2 != claim.worker) {
+                    } else if (executor - 2 != claim.worker) {
                         ++role.moved;
                         role.changed.insert(claim.task);
                     }
                 }
                 for (size_t i = 0; i < stats.size(); ++i) {
                     const auto &role = stats[i];
+                    if (i >= 3) {
+                        if (!role.pooled.empty())
+                            LOG_TIMING(
+                                "A5 cohort audit: role=%s tasks=%zu dynamic_tasks=%zu blocks=%zu moved_blocks=%zu "
+                                "invalid=%zu",
+                                i == 3 ? "AIC" : "AIV", role.pooled.size(), role.dynamic.size(), role.blocks,
+                                role.moved, role.invalid
+                            );
+                        continue;
+                    }
                     LOG_TIMING(
                         "A5 dynamic calendar audit: role=%s tasks=%zu moved_tasks=%zu blocks=%zu "
                         "moved_blocks=%zu invalid=%zu",
