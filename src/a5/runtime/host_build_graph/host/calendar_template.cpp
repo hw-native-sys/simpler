@@ -121,6 +121,38 @@ std::vector<uint32_t> plan_cube_progress(const CalendarPhase &phase, const Range
     return progress;
 }
 
+// An input owner can be blocked on unrelated work on another rank.
+// Retain the counter escape unless its immediately preceding call
+// must complete before this consumer could start on either Vector.
+uint32_t adjacent_input_release(
+    const CalendarPhase &phase, const RangeCalendarTemplate &layout, uint32_t task, uint32_t worker, uint32_t row,
+    uint32_t owner
+) {
+    const auto &waits = layout.barrier_waits;
+    const auto &input = phase.tasks[task];
+    const auto &indices = layout.indexes;
+    const auto &rows = layout.rows;
+    const auto adjacent = [&](uint32_t index, uint32_t start) {
+        return index > start &&
+               (layout.partial.empty() || (layout.partial[index - 1].exit < 0 && layout.partial[index].entry < 0 &&
+                                           layout.partial[index].prefix < 0 && !layout.partial[index].relay_token));
+    };
+    if (!phase.allow_cross_group_handoffs || input.may_defer || !waits.has_inline_wait(task) ||
+        layout.has_entry(task) || (!layout.handoffs.empty() && layout.handoffs[task] != CalendarBarrierKind::None) ||
+        !adjacent(row, indices[worker]) || !adjacent(owner, indices[worker - 1]))
+        return 0;
+    const auto u = percounter_order_task_id(rows[owner - 1].entry);
+    const auto &source = phase.tasks[u];
+    if (source.may_defer || source.has_predicate || waits.task_fanins[task].front() != static_cast<int32_t>(u) ||
+        (!layout.exit_barriers.empty() && layout.exit_barriers[u]))
+        return 0;
+    CalendarLocalJoin join{};
+    join.leader_lane = 1 | CALENDAR_JOIN_RELEASE_ONLY;
+    join.arrive[1] = owner - indices[worker - 1] + 1;
+    join.arrive[2] = row - indices[worker] + 1;
+    return calendar_inline_join(join, 2);
+}
+
 }  // namespace
 
 bool emit_template(
@@ -239,8 +271,13 @@ bool emit_template(
                     if (!summary) mix_delta = progress[i];
                     flags |= CALENDAR_EXEC_INPUT_OWNER;
                 } else {
-                    flags |= CALENDAR_EXEC_INPUT_FOLLOWER;
-                    mix_delta = owner - owner_begin + 1;
+                    const auto release =
+                        !summary && lane == 2 ? adjacent_input_release(phase, result, task, worker, i, owner) : 0U;
+                    if (release) mix_delta = release;
+                    else {
+                        flags |= CALENDAR_EXEC_INPUT_FOLLOWER;
+                        mix_delta = owner - owner_begin + 1;
+                    }
                     wait_count = 0;
                 }
                 image.uses_cluster_input_share = true;

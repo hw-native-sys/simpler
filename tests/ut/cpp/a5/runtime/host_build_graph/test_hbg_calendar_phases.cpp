@@ -2342,6 +2342,96 @@ TEST(CalendarPhases, OnlyTheLocalInputOwnerObservesCubeProgressBeforeDone) {
     EXPECT_EQ(observers, 1U);
 }
 
+TEST(CalendarPhases, AivOwnerCanReleaseASiblingAfterTheWatchedProducer) {
+    // MIX3 -> V4 on four clusters. One pair of Vectors follows its
+    // own producer directly. The other pair starts on an idle cluster.
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}};
+    auto tasks = cube_tasks(fanins);
+    tasks[0].active_mask = 7;
+    tasks[0].is_mix = true;
+    tasks[0].subtask_count = 3;
+    tasks[0].block_num = 3;
+    tasks[1].active_mask = 2;
+    tasks[1].core_type_index = 1;
+    tasks[1].block_num = 4;
+    for (bool deferred : {false, true}) {
+        tasks[0].may_defer = deferred;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(phases.front().tasks, 4, {}, &plan));
+        range_calendar_detail::PreparedOrdinaryCalendar prepared;
+        ASSERT_TRUE(prepare_ordinary_calendar(phases.front(), plan, 4, prepared));
+        uint32_t compact = 0, escape = 0, owners = 0;
+        for (uint32_t i = plan.indices[4]; i < plan.indices.back(); ++i) {
+            if (percounter_order_task_id(plan.rows[i].entry) != 1) continue;
+            const auto row = prepared.row(i);
+            if (row.flags & CALENDAR_EXEC_INPUT_OWNER) {
+                ++owners;
+                EXPECT_EQ(row.wait_count, 1U);
+            } else if (row.flags & CALENDAR_EXEC_INPUT_FOLLOWER) {
+                ++escape;
+            } else {
+                ++compact;
+                EXPECT_EQ(row.mix_delta, (2U << CALENDAR_JOIN_PAYLOAD_SHIFT) | CALENDAR_JOIN_RELEASE | 2U);
+                EXPECT_EQ(row.wait_count, 0U);
+            }
+        }
+        EXPECT_EQ(owners, 2U);
+        EXPECT_EQ(compact, deferred ? 0U : 1U);
+        EXPECT_EQ(escape, deferred ? 2U : 1U);
+    }
+}
+
+TEST(CalendarPhases, ScoresAdjacentAivReleaseWithoutADoneProbe) {
+    // The last Vector block is on the critical path. In the cold layout
+    // it can start only after its sibling publishes the input release.
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}};
+    auto tasks = cube_tasks(fanins);
+    tasks[0].active_mask = 7;
+    tasks[0].is_mix = true;
+    tasks[0].subtask_count = 3;
+    tasks[0].block_num = 6;
+    tasks[1].active_mask = 2;
+    tasks[1].core_type_index = 1;
+    tasks[1].block_num = 2;
+    for (auto &task : tasks)
+        task.barrier_resources_available = true;
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    const auto &phase = phases.front();
+    constexpr uint32_t clusters = 2;
+    // Occupancy cycles in logical block order, three roles per MIX block.
+    const std::vector<CalendarRowCost> samples{
+        {940, 0}, {250, 0}, {1010, 0}, {910, 0},  {950, 0}, {490, 0}, {1010, 0}, {790, 0}, {610, 0}, {300, 0},
+        {890, 0}, {130, 0}, {840, 0},  {1090, 0}, {990, 0}, {740, 0}, {1270, 0}, {280, 0}, {350, 0}, {2000, 0},
+    };
+    CalendarPlan cold, ranked;
+    ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, &cold));
+    std::vector<CalendarRowCost> weights;
+    ASSERT_TRUE(calendar_placement_costs(phase.tasks, clusters, samples, calendar_priority_costs, &weights));
+    ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, weights, &ranked, ranked_calendar_options()));
+    uint64_t cold_cycles = 0, ranked_cycles = 0, delayed_cycles = 0;
+    ASSERT_TRUE(evaluate_calendar_protocol(phase, clusters, cold, samples, calendar_event_costs, &cold_cycles, true));
+    ASSERT_TRUE(
+        evaluate_calendar_protocol(phase, clusters, ranked, samples, calendar_event_costs, &ranked_cycles, true)
+    );
+    auto delayed = calendar_event_costs;
+    delayed.input_follower_poll_cycles = 100;
+    ASSERT_TRUE(evaluate_calendar_protocol(phase, clusters, cold, samples, delayed, &delayed_cycles, true));
+    EXPECT_EQ(cold_cycles, delayed_cycles);
+    EXPECT_LT(ranked_cycles, cold_cycles);
+
+    // With the same placement and a regular follower, an earlier DONE
+    // probe can still release the last Vector before its owner arrives.
+    phases.front().allow_cross_group_handoffs = false;
+    uint64_t fallback_cycles = 0;
+    ASSERT_TRUE(
+        evaluate_calendar_protocol(phase, clusters, cold, samples, calendar_event_costs, &fallback_cycles, true)
+    );
+    EXPECT_LT(fallback_cycles, cold_cycles);
+}
+
 TEST(CalendarPhases, SharesAivInputsWithAClusterSibling) {
     const std::vector<std::vector<int32_t>> fanins{{}, {0}};
     auto tasks = cube_tasks(fanins);

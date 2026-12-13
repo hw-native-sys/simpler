@@ -47,6 +47,8 @@ bool evaluate_calendar_protocol(
         for (uint32_t i = plan.indices[worker]; i < end; ++i) {
             const auto row = prepared->row(i);
             auto &protocol = rows[i];
+            // A sibling encoded as a compact join no longer polls DONE.
+            protocol.follower_can_probe = (row.flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0;
             const auto task = percounter_order_task_id(plan.rows[i].entry);
             if (!layout.partial.empty()) {
                 protocol.partial_prefix = layout.partial[i].prefix;

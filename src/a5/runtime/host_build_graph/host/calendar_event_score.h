@@ -40,6 +40,7 @@ struct CalendarRowProtocol {
     bool entry_barrier{false};
     bool exit_barrier{false};
     bool late_exit_acquire{false};
+    bool follower_can_probe{false};
     int32_t handoff_source{-1};
     int32_t partial_prefix{-1};
     int32_t partial_entry{-1};
@@ -393,6 +394,12 @@ inline bool replay_calendar_events(
                     return false;
                 if (input_owner != i) {
                     if (assignment.count != 0) return false;
+                    if (execution != nullptr && !execution->protocol[i].follower_can_probe) {
+                        // Observe the release after both local arrival and owner publication.
+                        graph.link(arrival, ready, costs.mix_follower_observe_cycles);
+                        graph.link(input_releases[input_owner], ready, costs.mix_follower_observe_cycles);
+                        continue;
+                    }
                     const bool summarized = waits.summarized_fanins[id];
                     const size_t done = summarized ? events.wait_gate : task_events[waits.task_fanins[id][0]].done;
                     graph.add_follower({arrival, input_releases[input_owner], done, summarized}, ready);
