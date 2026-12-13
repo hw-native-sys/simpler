@@ -1116,6 +1116,20 @@ static inline __aicore__ uint32_t percounter_bind_window(
             if (word < (1U << CALENDAR_JOIN_PAYLOAD_SHIFT)) barriers |= CALENDAR_LOCAL_RELEASE;
             else peer = word;
         }
+#if defined(__DAV_VEC__)
+        // A shared MIX arrival can follow the previous call's output
+        // fence when there is no intervening local or hardware wait.
+        // Leave the separate startup path and its DONE credits intact.
+        if (!first_prefetch && i && !peer && !(barriers & CALENDAR_MIX_PREFIX) &&
+            calendar_decode_barrier(barriers & CALENDAR_BARRIER_TAG_MASK, false, true) == CalendarBarrierKind::Mix) {
+            auto &previous = calls[i - 1];
+            constexpr auto exits = CALENDAR_BARRIER_TAG_MASK << CALENDAR_BARRIER_EXIT_SHIFT;
+            if (!(previous.barriers() & exits) && !previous.done) {
+                previous.control |= (barriers & CALENDAR_BARRIER_TAG_MASK) << (16 + CALENDAR_BARRIER_EXIT_SHIFT);
+                barriers &= ~uint64_t{CALENDAR_BARRIER_TAG_MASK};
+            }
+        }
+#endif
         call.control = block | (barriers << 16) | (blocks << 32) | (peer << 48);
         if constexpr (Trace) {
             entries[i] = percounter_order_entry(binding->profile_task_id, block, blocks);
