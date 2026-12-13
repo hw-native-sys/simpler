@@ -438,20 +438,23 @@ inline __aicore__ bool percounter_prepare_kernel_call(
     return true;
 }
 
-// A synchronous lane has at most one timing per row. Reserve the full event
-// budget once, including space for the exit wait and prefetch lookahead.
-// Keep the checked writer for short buffers, deferred calls and control rows.
+// Reuse the original task allocation only when the entire lane fits the
+// larger window records. Keep the ordinary checked writer for smaller
+// buffers, deferred calls and control rows. Reserve space for the exit
+// wait and lookahead in addition to the per-row event budget.
 inline __aicore__ bool percounter_can_write_plain_l2(const LaneConfig &cfg, uint32_t rows) {
     return cfg.profile_level == 2 && cfg.profile == nullptr && cfg.profile_buffer != nullptr &&
            cfg.profile_task_count != nullptr && cfg.task_records != nullptr && cfg.task_events != nullptr &&
-           uint64_t{*cfg.profile_task_count} + rows <= cfg.profile_buffer->task_capacity &&
+           *cfg.profile_task_count == 0 &&
+           uint64_t{rows} * sizeof(PercounterWindowTiming) <=
+               uint64_t{cfg.profile_buffer->task_capacity} * sizeof(PercounterL2TaskTiming) &&
            cfg.task_event_count + 12ULL * rows + 8 <= cfg.task_event_capacity;
 }
 
 inline __aicore__ void percounter_prefetch_l2_records(const LaneConfig &cfg, bool has_next) {
 #if defined(__CCE_AICORE__)
     if (has_next) {
-        auto *rows = reinterpret_cast<__gm__ PercounterL2TaskTiming *>(cfg.task_records);
+        auto *rows = reinterpret_cast<__gm__ PercounterWindowTiming *>(cfg.task_records);
         auto *line = reinterpret_cast<__gm__ uint64_t *>(rows + *cfg.profile_task_count + 1);
         dc_preload(line, 0);
         dc_preload(line, 64);
@@ -465,8 +468,8 @@ inline __aicore__ void percounter_prefetch_l2_records(const LaneConfig &cfg, boo
 inline __aicore__ void
 percounter_commit_plain_l2(const LaneConfig &cfg, uint64_t entry, uint64_t dispatch, uint64_t start, uint64_t end) {
     auto &index = *cfg.profile_task_count;
-    auto *rows = reinterpret_cast<__gm__ PercounterL2TaskTiming *>(cfg.task_records);
-    auto &row = rows[index++];
+    auto *rows = reinterpret_cast<__gm__ PercounterWindowTiming *>(cfg.task_records);
+    auto &row = rows[index++].row;
     row.timing.dispatch = dispatch;
     row.timing.start = start;
     row.timing.l2_row_index = cfg.profile_row_index;
@@ -719,6 +722,7 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
         cfg.task_records = scheduler_state_at<PercounterTaskTiming>(profiling, cfg.profile_buffer->task_records_offset);
         cfg.profile_task_count = &task_count;
         cfg.task_dropped = &task_dropped;
+        if constexpr (TaskProfileCompilation<>::enabled) cfg.profile_buffer->window_l2 = 0;
         cfg.profile_buffer->worker_id = block_idx;
         cfg.profile_buffer->physical_core_id = get_physical_core_id();
         cfg.profile_buffer->core_type = static_cast<int32_t>(core_type);
@@ -784,7 +788,10 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
         cfg.profile_buffer->task_committed = task_count;
         cfg.profile_buffer->task_dropped = task_dropped;
         auto *records = reinterpret_cast<__gm__ uint8_t *>(cfg.task_records);
-        for (uint64_t offset = 0; offset < uint64_t{task_count} * percounter_task_record_bytes(level); offset += 64)
+        const uint64_t stride = TaskProfileCompilation<>::enabled && cfg.profile_buffer->window_l2 ?
+                                    sizeof(PercounterWindowTiming) :
+                                    percounter_task_record_bytes(level);
+        for (uint64_t offset = 0; offset < uint64_t{task_count} * stride; offset += 64)
             dcci(records + offset, SINGLE_CACHE_LINE, CACHELINE_OUT);
         if constexpr (task_profile_compiled) {
             cfg.profile_buffer->event_committed = cfg.task_event_count;

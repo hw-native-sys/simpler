@@ -82,7 +82,8 @@ TEST(CalendarProfileLayout, EachWorkerReservesOnlyTheSelectedTimingRecordAtTheCa
 TEST(CalendarProfileLayout, PlainWriterRequiresCapacityAndPreservesWaitObservation) {
     PercounterProfileBuffer header{};
     header.task_capacity = 1;
-    PercounterL2TaskTiming row{};
+    PercounterWindowTiming record{};
+    auto &row = record.row;
     PercounterTaskEvent events[20]{};
     uint32_t count = 0;
     LaneConfig cfg{};
@@ -92,6 +93,8 @@ TEST(CalendarProfileLayout, PlainWriterRequiresCapacityAndPreservesWaitObservati
     cfg.task_records = &row.timing;
     cfg.task_events = events;
     cfg.task_event_capacity = 20;
+    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 1));
+    header.task_capacity = 2;
     EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 2));
     ASSERT_TRUE(percounter_can_write_plain_l2(cfg, 1));
     cfg.task_event_capacity = 0;
