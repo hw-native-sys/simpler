@@ -156,6 +156,9 @@ class TestNativeRunLifecycle(SceneTestCase):
                 _SLOT, chip_args, slot_id=_SLOT, generation=_GENERATION, config=config
             )
             first_run = native_run
+            first_epoch = first_run.run_epoch
+            assert first_epoch > 0
+            assert (first_run.run_id, first_run.dispatch_id) == (0, 0)
             # Preparation stops short of the device launch fence, and that
             # includes the run streams: the pair is readied by launch, under the
             # execution claim, because a prepared successor overlaps its
@@ -203,8 +206,12 @@ class TestNativeRunLifecycle(SceneTestCase):
             native_run = chip_worker._prepare_native_run_with_pipeline_lease(
                 _SLOT, chip_args, slot_id=_SLOT, generation=_GENERATION, config=config
             )
-            assert first_run.generation == native_run.generation
-            assert first_run.run_epoch != native_run.run_epoch
+            assert first_run.slot_id == native_run.slot_id == _SLOT
+            assert first_run.generation == native_run.generation == _GENERATION
+            assert first_run.run_epoch == first_epoch
+            assert native_run.run_epoch != first_epoch
+            with pytest.raises(RuntimeError, match="stale|already finalized"):
+                chip_worker._finalize_native_run(first_run)
             with pytest.raises(RuntimeError, match="stale|wrong phase"):
                 chip_worker._launch_native_run(first_run)
             chip_worker._launch_native_run(native_run)

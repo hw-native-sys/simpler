@@ -69,10 +69,9 @@ TEST(NativeRunOperationLeaseTest, RunStorageRetainsItsModuleAcrossMoves) {
     EXPECT_TRUE(weak.expired());
 }
 
-// What each stub should do on its next call. Plain globals because one case drives one worker.
+// Stub state is shared by all workers in a case.
 std::mutex g_mu;
 std::condition_variable g_cv;
-uint64_t g_prepare_epoch = 0;
 bool g_prepare_entered = false;
 bool g_prepare_released = true;
 bool g_prepare_in_progress = false;
@@ -154,7 +153,6 @@ int prepare_run(
 ) {
     {
         std::unique_lock<std::mutex> lk(g_mu);
-        g_prepare_epoch = descriptor->run_epoch;
         g_prepare_entered = true;
         g_prepare_in_progress = true;
         g_cv.notify_all();
@@ -343,10 +341,19 @@ void prime_joined(ChipWorker &worker) {
 
 ChipWorkerNativeRun prepare(ChipWorker &worker, uint32_t slot, uint64_t generation) {
     ChipStorageTaskArgs args{};
-    return worker.prepare_native_run_on_slot(
-        1, &args, CallConfig{}, slot, generation, generation, generation, nullptr, 0, false, NativeRunProvenance{},
-        worker.prepare_run_fn_
+    return worker.prepare_native_run(
+        1, &args, CallConfig{}, PipelineSlotLease{slot, 0, generation}, generation, generation
     );
+}
+
+void expect_finalize_error(ChipWorker &worker, const ChipWorkerNativeRun &run, int code) {
+    try {
+        worker.finalize_native_run(run);
+        FAIL() << "finalization lost error " << code;
+    } catch (const std::runtime_error &error) {
+        EXPECT_NE(std::string(error.what()).find("code " + std::to_string(code) + " "), std::string::npos)
+            << error.what();
+    }
 }
 
 void await_wait_entered() {
@@ -366,6 +373,20 @@ void hold_wait() {
     std::lock_guard<std::mutex> lk(g_mu);
     g_wait_released = false;
     g_wait_entered = false;
+}
+
+// A busy run reports no progress. Once a finalizer reserves the run, it rejects polls.
+bool await_poll_refusal(ChipWorker &worker, const ChipWorkerNativeRun &run) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        try {
+            if (worker.poll_native_run(run)) return false;
+        } catch (const std::runtime_error &) {
+            return true;
+        }
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
 }
 
 void hold_join() {
@@ -529,7 +550,7 @@ TEST(NativeRunOperationLeaseTest, SlotReuseKeepsEachUnobservedCallAndDoesNotForc
         EXPECT_NO_THROW(current = prepare(worker, (generation - 1) % 2, generation));
         if (!current) break;
         runs.push_back(*current);
-        g_per_run_wait_rc[current->run_epoch] = -740 - static_cast<int>(generation);
+        g_per_run_wait_rc[current->run_epoch()] = -740 - static_cast<int>(generation);
         worker.launch_native_run(*current);
         ASSERT_TRUE(worker.poll_native_run(*current));
         EXPECT_EQ(g_wait_calls, 0);
@@ -537,7 +558,7 @@ TEST(NativeRunOperationLeaseTest, SlotReuseKeepsEachUnobservedCallAndDoesNotForc
     }
     ASSERT_EQ(runs.size(), 6u) << "unobserved calls are not executing occupants of the pipeline slots";
     for (auto it = runs.rbegin(); it != runs.rend(); ++it) {
-        const int expected = g_per_run_wait_rc.at(it->run_epoch);
+        const int expected = g_per_run_wait_rc.at(it->run_epoch());
         EXPECT_TRUE(worker.poll_native_run(*it));
         worker.wait_native_run(*it);
         worker.wait_native_run(*it);
@@ -552,7 +573,7 @@ TEST(NativeRunOperationLeaseTest, SlotReuseKeepsEachUnobservedCallAndDoesNotForc
     EXPECT_EQ(g_finalize_calls, 6);
     std::vector<uint64_t> expected_epochs;
     for (auto it = runs.rbegin(); it != runs.rend(); ++it)
-        expected_epochs.push_back(it->run_epoch);
+        expected_epochs.push_back(it->run_epoch());
     EXPECT_EQ(g_waited_epochs, expected_epochs);
 }
 
@@ -587,23 +608,13 @@ TEST(NativeRunOperationLeaseTest, RefusedFinalizeKeepsItsWaitOutcomeAndDoesNotWa
     g_wait_rc = -7;
     g_finalize_rc = -5;
     g_finalize_destroys = false;
-    EXPECT_THROW(worker.finalize_native_run(run), std::runtime_error);
+    expect_finalize_error(worker, run, -5);
     EXPECT_EQ(g_wait_calls, 1);
-    {
-        std::lock_guard<std::mutex> lk(worker.native_run_mu_);
-        const auto it = worker.native_runs_.find(run.run_epoch);
-        ASSERT_NE(it, worker.native_runs_.end());
-        EXPECT_EQ(it->second->phase, ChipWorker::NativeRunPhase::LAUNCHED);
-        EXPECT_TRUE(it->second->result_observed);
-        EXPECT_TRUE(it->second->pending_rc_set);
-        EXPECT_EQ(it->second->pending_rc, -7);
-        EXPECT_FALSE(it->second->finalize_reserved);
-    }
+    EXPECT_FALSE(worker.poll_native_run(run));
 
-    // The retry succeeds at the teardown and reports the error the first wait established.
     g_finalize_rc = 0;
     g_finalize_destroys = true;
-    EXPECT_THROW(worker.finalize_native_run(run), std::runtime_error);
+    expect_finalize_error(worker, run, -7);
     EXPECT_EQ(g_wait_calls, 1) << "the completed wait was repeated";
     EXPECT_EQ(g_finalize_calls, 2);
 }
@@ -660,99 +671,37 @@ TEST(NativeRunOperationLeaseTest, PollReportsNoProgressWhileAnotherOperationHold
     EXPECT_TRUE(worker.poll_native_run(run));
 }
 
-// §2.3.6(f) / contract row 24: later admissions grow the run table while a waiter sleeps inside
-// the runtime, and the waiter is unaffected.
-//
-// This is a property of *where* the entry lives, so the case makes the rehash actually happen
-// rather than arguing that it would be harmless. `native_runs_` maps epoch to a `unique_ptr`, and
-// a waiter holds the pointee for the whole of its wait; admitting enough later runs forces the
-// container to grow and relocate every node. The assertion is that the address the waiter is
-// holding is still the entry its epoch resolves to afterwards, and that the wait it was in the
-// middle of still returns its own outcome.
-//
-// The waiter is parked inside the backend's `wait` for the whole window, which is the state the
-// row is about — a waiter between the lease and the completion, not one that happens to be
-// scheduled elsewhere. The admissions are made from this thread, which does not weaken that: the
-// waiter is genuinely inside the runtime for every one of them.
-//
-// `ParkedWaiter` owns the release and the join, so a fatal assertion or a throwing preparation
-// below still unparks the thread instead of reaching the end of the case with it joinable.
-TEST(NativeRunOperationLeaseTest, AdmittingLaterRunsRehashesTheTableUnderASleepingWaiter) {
-    // One slot per run this case admits, since a preparation is refused on a slot whose
-    // generation filter has no entry for it.
+TEST(NativeRunOperationLeaseTest, ParkedWaiterKeepsItsOwnResultAcrossLaterAdmissions) {
     constexpr uint32_t kDepth = 24;
     ChipWorker worker;
     prime(worker, kDepth);
-    const ChipWorkerNativeRun run = prepare(worker, 0, 1);
+    const auto run = prepare(worker, 0, 1);
     worker.launch_native_run(run);
 
     hold_wait();
-    // Set before the waiter is released, which is anywhere from here on: the stub reads it on the
-    // way out of its park.
-    g_wait_rc = -7;
+    g_per_run_wait_rc[run.run_epoch()] = -7;
     ParkedWaiter waiter([&] {
         worker.wait_native_run(run);
     });
     await_wait_entered();
 
-    const ChipWorker::NativeRunEntry *entry_before = nullptr;
-    size_t buckets_before = 0;
-    {
-        std::lock_guard<std::mutex> lk(worker.native_run_mu_);
-        const auto it = worker.native_runs_.find(run.run_epoch);
-        ASSERT_NE(it, worker.native_runs_.end());
-        entry_before = it->second.get();
-        buckets_before = worker.native_runs_.bucket_count();
-    }
-
-    // Enough later admissions that the table must grow: libstdc++ keeps its load factor at one,
-    // so a bucket count that never moved would mean no rehash happened and this case proved
-    // nothing.
-    //
-    // Each one is launched as well as prepared, because that is the lifecycle the product
-    // requires: `prepare_native_run_on_slot` admits a successor only while every run already in
-    // the table is `LAUNCHED` or `REAPED`, so a queue of merely-prepared runs is refused at the
-    // second one. Launching each is what makes these admissions real rather than a fixture that
-    // the admission check would have to be relaxed to accept.
     std::vector<ChipWorkerNativeRun> later;
     for (uint32_t slot = 1; slot < kDepth; ++slot) {
         later.push_back(prepare(worker, slot, slot + 1));
         worker.launch_native_run(later.back());
     }
-    {
-        std::lock_guard<std::mutex> lk(worker.native_run_mu_);
-        ASSERT_GT(worker.native_runs_.bucket_count(), buckets_before)
-            << "the run table never rehashed, so this case did not reach the state row 24 is about";
-        ASSERT_EQ(worker.native_runs_.size(), later.size() + 1);
-        const auto it = worker.native_runs_.find(run.run_epoch);
-        ASSERT_NE(it, worker.native_runs_.end()) << "the sleeping waiter's run left the table";
-        EXPECT_EQ(it->second.get(), entry_before)
-            << "a rehash moved the entry itself, so every waiter holding one is holding freed storage";
-        EXPECT_EQ(it->second->ops_in_flight, 1u) << "the waiter's lease was lost across the rehash";
-    }
+    g_poll_rc = SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+    EXPECT_FALSE(worker.poll_native_run(run)) << "a second operation reached the parked waiter's carrier";
 
     waiter.settle();
-    ASSERT_NO_THROW(waiter.rethrow()) << "the parked waiter failed rather than returning its own outcome";
-    EXPECT_EQ(g_wait_calls, 1) << "the waiter was made to wait a second time";
-    {
-        std::lock_guard<std::mutex> lk(worker.native_run_mu_);
-        const auto it = worker.native_runs_.find(run.run_epoch);
-        ASSERT_NE(it, worker.native_runs_.end());
-        EXPECT_EQ(it->second.get(), entry_before);
-        EXPECT_EQ(it->second->phase, ChipWorker::NativeRunPhase::LAUNCHED);
-        EXPECT_TRUE(it->second->result_observed) << "the waiter's own observation did not land on its own entry";
-        EXPECT_TRUE(it->second->pending_rc_set);
-        EXPECT_EQ(it->second->pending_rc, -7) << "the waiter's own outcome was not the one it recorded";
-        EXPECT_EQ(it->second->ops_in_flight, 0u);
+    ASSERT_NO_THROW(waiter.rethrow());
+    ASSERT_EQ(g_waited_epochs, std::vector<uint64_t>{run.run_epoch()});
+    expect_finalize_error(worker, run, -7);
+    EXPECT_EQ(g_wait_calls, 1);
+    for (const auto &launched : later) {
+        EXPECT_NO_THROW(worker.finalize_native_run(launched));
     }
-
-    // The launched runs behind it are finalized here rather than left to teardown, so the
-    // destructor has nothing to report and this case's own finding is the only thing in the log.
-    // Their waits are the stub's, and the outcome under test has already been read above.
-    g_wait_rc = 0;
-    for (const ChipWorkerNativeRun &launched : later) {
-        EXPECT_NO_THROW(worker.finalize_native_run(launched)) << "a later admission could not be retired";
-    }
+    EXPECT_EQ(g_finalize_calls, kDepth);
 }
 
 // A joined launch dereferences the predecessor's carrier too, so a finalization of that
@@ -782,9 +731,7 @@ TEST(NativeRunOperationLeaseTest, JoinedLaunchHoldsThePredecessorAgainstConcurre
         } catch (...) {}
         finalize_returned = true;
     });
-    // Nothing proves a negative by waiting forever, so this waits long enough that a finalization
-    // free to proceed would have destroyed the carrier, then checks it did not.
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(await_poll_refusal(worker, ahead));
     EXPECT_EQ(g_finalize_calls, 0) << "a finalization entered the runtime under a live joined launch";
     EXPECT_FALSE(finalize_returned.load());
 
@@ -806,16 +753,13 @@ TEST(NativeRunOperationLeaseTest, JoinedLaunchDeclinesARetiredPredecessor) {
     worker.launch_native_run(ahead);
     const ChipWorkerNativeRun behind = prepare(worker, 1, 2);
 
-    worker.note_native_run_completion(ahead.run_epoch, 0);
+    g_poll_rc = SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+    ASSERT_TRUE(worker.poll_native_run(ahead));
     EXPECT_FALSE(worker.launch_native_run_joined(behind, ahead));
     EXPECT_EQ(g_join_calls, 0) << "a declined join still entered the backend";
-    {
-        std::lock_guard<std::mutex> lk(worker.native_run_mu_);
-        const auto it = worker.native_runs_.find(behind.run_epoch);
-        ASSERT_NE(it, worker.native_runs_.end());
-        EXPECT_EQ(it->second->phase, ChipWorker::NativeRunPhase::PREPARED) << "a decline changed the run's state";
-        EXPECT_EQ(it->second->ops_in_flight, 0u);
-    }
+    EXPECT_NO_THROW(worker.finalize_native_run(ahead));
+    EXPECT_EQ(worker.launch_native_run(behind), ChipWorker::NativeLaunch::Launched);
+    EXPECT_NO_THROW(worker.finalize_native_run(behind));
 }
 
 // The diagnostic capability query dereferences both carriers, so it holds both leases for the
@@ -842,7 +786,7 @@ TEST(NativeRunOperationLeaseTest, CapabilityQueryHoldsBothCarriersAgainstConcurr
         } catch (...) {}
         finalize_returned = true;
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(await_poll_refusal(worker, ahead));
     EXPECT_EQ(g_finalize_calls, 0) << "a finalization entered the runtime under a live capability query";
     EXPECT_FALSE(finalize_returned.load());
 
@@ -870,46 +814,110 @@ TEST(NativeRunOperationLeaseTest, CapabilityQueryRefusesRatherThanWaiting) {
     });
     await_wait_entered();
 
-    const auto asked_at = std::chrono::steady_clock::now();
     EXPECT_FALSE(worker.supports_joined_diagnostic_launch(behind, ahead));
-    EXPECT_LT(std::chrono::steady_clock::now() - asked_at, std::chrono::seconds(1)) << "the query waited for a lease";
     EXPECT_EQ(g_query_calls, 0) << "a refused query still entered the backend";
 
     release_wait();
     waiter.join();
 }
 
-// Stale identity is refused by the same validation every operation uses, so a recycled slot or a
-// reused epoch cannot be handed to the backend as if it named this run.
-TEST(NativeRunOperationLeaseTest, CapabilityQueryRefusesStaleIdentity) {
+TEST(NativeRunOperationLeaseTest, EmptyHandleCannotActOnALiveRun) {
+    ChipWorker worker;
+    prime(worker);
+    const ChipWorkerNativeRun empty;
+    EXPECT_FALSE(empty);
+    const auto run = prepare(worker, 0, 1);
+    ASSERT_TRUE(run);
+    EXPECT_THROW(worker.launch_native_run(empty), std::runtime_error);
+    EXPECT_THROW(worker.finalize_native_run(empty), std::runtime_error);
+    EXPECT_EQ(g_finalize_calls, 0);
+    EXPECT_NO_THROW(worker.launch_native_run(run));
+    EXPECT_NO_THROW(worker.finalize_native_run(run));
+}
+
+TEST(NativeRunOperationLeaseTest, LiveHandlesOnlyWorkOnTheirOwningWorker) {
+    ChipWorker worker;
+    ChipWorker other;
+    prime(worker);
+    prime(other);
+    prime_joined(worker);
+    prime_joined(other);
+    const auto ahead = prepare(worker, 0, 1);
+    const auto foreign_ahead = prepare(other, 0, 1);
+    worker.launch_native_run(ahead);
+    other.launch_native_run(foreign_ahead);
+    const auto behind = prepare(worker, 1, 2);
+    const auto foreign_behind = prepare(other, 1, 2);
+
+    EXPECT_FALSE(worker.supports_joined_diagnostic_launch(foreign_behind, ahead));
+    EXPECT_FALSE(worker.supports_joined_diagnostic_launch(behind, foreign_ahead));
+    EXPECT_FALSE(worker.supports_joined_diagnostic_launch(foreign_behind, foreign_ahead));
+    EXPECT_EQ(g_query_calls, 0);
+    EXPECT_THROW(worker.launch_native_run(foreign_behind), std::runtime_error);
+    EXPECT_THROW(worker.poll_native_run(foreign_ahead), std::runtime_error);
+    EXPECT_THROW(worker.wait_native_run(foreign_ahead), std::runtime_error);
+    EXPECT_THROW(worker.finalize_native_run(foreign_ahead), std::runtime_error);
+    EXPECT_EQ(g_wait_calls, 0);
+    EXPECT_EQ(g_finalize_calls, 0);
+    EXPECT_TRUE(worker.supports_joined_diagnostic_launch(behind, ahead));
+    EXPECT_TRUE(other.supports_joined_diagnostic_launch(foreign_behind, foreign_ahead));
+    EXPECT_EQ(g_query_calls, 2);
+}
+
+TEST(NativeRunOperationLeaseTest, FinalizedHandleCannotReachAReplacementOnTheSameLease) {
     ChipWorker worker;
     prime(worker);
     prime_joined(worker);
-    const ChipWorkerNativeRun ahead = prepare(worker, 0, 1);
-    worker.launch_native_run(ahead);
-    const ChipWorkerNativeRun behind = prepare(worker, 1, 2);
-
-    ChipWorkerNativeRun stale_generation = behind;
-    stale_generation.generation = behind.generation + 1;
-    EXPECT_FALSE(worker.supports_joined_diagnostic_launch(stale_generation, ahead));
-
-    ChipWorkerNativeRun stale_slot = behind;
-    stale_slot.slot_id = ahead.slot_id;
-    EXPECT_FALSE(worker.supports_joined_diagnostic_launch(stale_slot, ahead));
-
-    ChipWorkerNativeRun unknown_epoch = behind;
-    unknown_epoch.run_epoch = behind.run_epoch + 1000;
-    EXPECT_FALSE(worker.supports_joined_diagnostic_launch(unknown_epoch, ahead));
-
-    ChipWorkerNativeRun predecessor_stale = ahead;
-    predecessor_stale.generation = ahead.generation + 1;
-    EXPECT_FALSE(worker.supports_joined_diagnostic_launch(behind, predecessor_stale));
-
-    EXPECT_EQ(g_query_calls, 0) << "a stale pair reached the backend";
-    // The same pair, correctly named, is admitted — so the refusals above are about identity and
-    // not about the fixture simply never being able to answer true.
-    EXPECT_TRUE(worker.supports_joined_diagnostic_launch(behind, ahead));
+    ChipStorageTaskArgs args{};
+    const PipelineSlotLease lease{0, 0, 7};
+    const auto first = worker.prepare_native_run(1, &args, CallConfig{}, lease, 19, 23);
+    const auto old = first;
+    worker.finalize_native_run(first);
+    const auto current = worker.prepare_native_run(1, &args, CallConfig{}, lease, 19, 23);
+    EXPECT_EQ(old.slot_id(), lease.slot_id);
+    EXPECT_EQ(old.generation(), lease.generation);
+    EXPECT_EQ(old.run_id(), 19u);
+    EXPECT_EQ(old.dispatch_id(), 23u);
+    EXPECT_NE(old.run_epoch(), current.run_epoch());
+    EXPECT_THROW(worker.launch_native_run(old), std::runtime_error);
+    worker.launch_native_run(current);
+    const auto behind = prepare(worker, 1, 2);
+    EXPECT_FALSE(worker.supports_joined_diagnostic_launch(behind, old));
+    EXPECT_THROW(worker.poll_native_run(old), std::runtime_error);
+    EXPECT_THROW(worker.wait_native_run(old), std::runtime_error);
+    EXPECT_THROW(worker.finalize_native_run(old), std::runtime_error);
+    EXPECT_EQ(g_wait_calls, 0);
+    EXPECT_EQ(g_finalize_calls, 1);
+    EXPECT_TRUE(worker.supports_joined_diagnostic_launch(behind, current));
     EXPECT_EQ(g_query_calls, 1);
+}
+
+TEST(NativeRunOperationLeaseTest, ClosedWorkerHandlesCannotReachANewWorkerAtTheSameAddress) {
+    std::optional<ChipWorker> owner(std::in_place);
+    prime(*owner);
+    owner->finalize_device_fn_ = stub_finalize_device;
+    std::weak_ptr<RuntimeModule> module = owner->runtime_module_;
+    const auto first = prepare(*owner, 0, 1);
+    owner->launch_native_run(first);
+    g_poll_rc = SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+    ASSERT_TRUE(owner->poll_native_run(first));
+    const auto second = prepare(*owner, 0, 1);
+    owner->finalize();
+    EXPECT_EQ(g_finalize_calls, 2);
+    EXPECT_TRUE(module.expired()) << "closed handles still retain runtime storage";
+    EXPECT_THROW(owner->finalize_native_run(second), std::runtime_error);
+
+    owner.emplace();
+    prime(*owner);
+    const auto replacement = prepare(*owner, 0, 1);
+    EXPECT_THROW(owner->launch_native_run(second), std::runtime_error);
+    owner->launch_native_run(replacement);
+    EXPECT_THROW(owner->wait_native_run(first), std::runtime_error);
+    EXPECT_THROW(owner->finalize_native_run(second), std::runtime_error);
+    EXPECT_EQ(g_wait_calls, 0);
+    EXPECT_EQ(g_finalize_calls, 0);
+    EXPECT_NO_THROW(owner->finalize_native_run(replacement));
+    EXPECT_EQ(g_finalize_calls, 1);
 }
 
 // A teardown that leaves neither a destroyed nor a canonical tag is isolated, and a success is
@@ -923,12 +931,7 @@ TEST(NativeRunOperationLeaseTest, UnknownTeardownIsIsolatedAndNeverReportsSucces
     g_finalize_destroys = false;
     g_finalize_corrupts = true;
     EXPECT_THROW(worker.finalize_native_run(run), std::runtime_error);
-    {
-        std::lock_guard<std::mutex> lk(worker.native_run_mu_);
-        const auto it = worker.native_runs_.find(run.run_epoch);
-        ASSERT_NE(it, worker.native_runs_.end());
-        EXPECT_TRUE(it->second->destruction_unknown);
-    }
+    EXPECT_TRUE(worker.has_isolated_native_run());
     EXPECT_THROW(worker.control_ccu_terminal(ChipWorker::kCcuConfirmProducersStopped), std::runtime_error);
     // Nothing further reaches an isolated run, including another finalization.
     EXPECT_THROW(worker.finalize_native_run(run), std::runtime_error);
@@ -945,10 +948,9 @@ TEST(NativeRunOperationLeaseTest, NonDestroyingSuccessIsACleanupFailure) {
     g_finalize_destroys = false;
     g_finalize_rc = 0;
     EXPECT_THROW(worker.finalize_native_run(run), std::runtime_error);
-    std::lock_guard<std::mutex> lk(worker.native_run_mu_);
-    const auto it = worker.native_runs_.find(run.run_epoch);
-    ASSERT_NE(it, worker.native_runs_.end());
-    EXPECT_TRUE(it->second->destruction_unknown);
+    EXPECT_TRUE(worker.has_isolated_native_run());
+    EXPECT_THROW(worker.finalize_native_run(run), std::runtime_error);
+    EXPECT_EQ(g_finalize_calls, 1);
 }
 
 // A wait that throws never reaches the teardown, so the carrier is intact and the run may be
@@ -962,13 +964,6 @@ TEST(NativeRunOperationLeaseTest, WaitThrowLeavesTheRunFinalizableAgain) {
     g_wait_throws = true;
     EXPECT_THROW(worker.finalize_native_run(run), std::runtime_error);
     EXPECT_EQ(g_finalize_calls, 0) << "the teardown ran after its wait threw";
-    {
-        std::lock_guard<std::mutex> lk(worker.native_run_mu_);
-        const auto it = worker.native_runs_.find(run.run_epoch);
-        ASSERT_NE(it, worker.native_runs_.end());
-        EXPECT_FALSE(it->second->destruction_unknown);
-        EXPECT_FALSE(it->second->finalize_reserved);
-    }
 
     g_wait_throws = false;
     EXPECT_NO_THROW(worker.finalize_native_run(run));
@@ -988,14 +983,35 @@ TEST(NativeRunOperationLeaseTest, TeardownClosesEveryRunAndSwallowsForeignExcept
     g_finalize_destroys = false;
     EXPECT_NO_THROW(worker.cleanup_native_runs_noexcept());
     EXPECT_EQ(g_finalize_calls, 2) << "teardown skipped a run it owned";
-    std::lock_guard<std::mutex> lk(worker.native_run_mu_);
-    for (const uint64_t run_epoch : {first.run_epoch, second.run_epoch}) {
-        const auto it = worker.native_runs_.find(run_epoch);
-        ASSERT_NE(it, worker.native_runs_.end());
-        EXPECT_TRUE(it->second->destruction_unknown);
-        EXPECT_FALSE(it->second->finalize_reserved);
-        EXPECT_EQ(it->second->ops_in_flight, 0u);
-    }
+    EXPECT_EQ(worker.unproven_native_run_count(), 2u);
+    EXPECT_THROW(worker.finalize_native_run(first), std::runtime_error);
+    EXPECT_THROW(worker.finalize_native_run(second), std::runtime_error);
+    EXPECT_EQ(g_finalize_calls, 2);
+}
+
+TEST(NativeRunOperationLeaseTest, WholeCloseDefersAnIntactRunUntilTheCallerRestoresItsContext) {
+    ChipWorker worker;
+    prime(worker);
+    worker.finalize_device_fn_ = stub_finalize_device;
+    (void)prepare(worker, 0, 1);
+
+    // The owner preflight succeeds, then the per-run check refuses entry.
+    // Fail once so a sweep that retries in a loop fails the test without hanging.
+    static int checks;
+    checks = 0;
+    worker.validate_execution_context_fn_ = [](void *) -> int {
+        return ++checks == 2 ? PTO_RUNTIME_ERR_INVALID_STATE : 0;
+    };
+    EXPECT_THROW(worker.finalize(), ExecutionContextRefused);
+    EXPECT_EQ(checks, 2);
+    EXPECT_EQ(g_finalize_calls, 0);
+    EXPECT_EQ(g_device_finalize_calls, 0);
+    EXPECT_EQ(worker.unproven_native_run_count(), 1u);
+
+    EXPECT_NO_THROW(worker.finalize());
+    EXPECT_EQ(g_finalize_calls, 1);
+    EXPECT_EQ(g_device_finalize_calls, 1);
+    EXPECT_EQ(worker.unproven_native_run_count(), 0u);
 }
 
 TEST(NativeRunOperationLeaseTest, WholeCloseCannotDetachAHostPreparationInProgress) {
@@ -1014,47 +1030,26 @@ TEST(NativeRunOperationLeaseTest, WholeCloseCannotDetachAHostPreparationInProgre
                     (void)prepare(worker, 0, 1);
                 } catch (...) {}
             });
-            uint64_t preparing_epoch = 0;
             {
                 std::unique_lock<std::mutex> lk(g_mu);
                 if (!g_cv.wait_for(lk, std::chrono::seconds(5), [] {
                         return g_prepare_entered;
                     }))
                     _exit(2);
-                preparing_epoch = g_prepare_epoch;
             }
-            bool close_started = false;
-            bool close_finished = false;
             std::thread closer([&] {
-                {
-                    std::lock_guard<std::mutex> lk(g_mu);
-                    close_started = true;
-                    g_cv.notify_all();
-                }
                 try {
                     worker.finalize();
                 } catch (...) {}
-                {
-                    std::lock_guard<std::mutex> lk(g_mu);
-                    close_finished = true;
-                    g_cv.notify_all();
-                }
             });
             {
-                std::unique_lock<std::mutex> lk(g_mu);
-                g_cv.wait(lk, [&] {
-                    return close_started;
-                });
-                (void)g_cv.wait_for(lk, std::chrono::milliseconds(200), [&] {
-                    return close_finished;
-                });
+                std::unique_lock<std::mutex> lk(worker.native_run_mu_);
+                if (!worker.native_run_ops_done_.wait_for(lk, std::chrono::seconds(5), [&] {
+                        return worker.native_runs_closing_;
+                    }))
+                    _exit(5);
             }
-            bool retained = false;
-            {
-                std::lock_guard<std::mutex> lk(worker.native_run_mu_);
-                const auto found = worker.native_runs_.find(preparing_epoch);
-                retained = found != worker.native_runs_.end() && found->second->storage.data() != nullptr;
-            }
+            if (worker.unproven_native_run_count() != 1 || worker.runtime_buffer_addrs().at(0) == 0) _exit(3);
             {
                 std::lock_guard<std::mutex> lk(g_mu);
                 g_prepare_released = true;
@@ -1062,8 +1057,7 @@ TEST(NativeRunOperationLeaseTest, WholeCloseCannotDetachAHostPreparationInProgre
             }
             preparer.join();
             closer.join();
-            if (!retained) _exit(3);
-            if (g_finalize_during_prepare) _exit(4);
+            if (g_finalize_during_prepare || g_device_finalize_calls != 1 || g_finalize_calls != 1) _exit(4);
             _exit(0);
         },
         ::testing::ExitedWithCode(0), ""
@@ -1079,16 +1073,14 @@ TEST(NativeRunOperationLeaseTest, WholeCloseReleasesEverythingWhenEveryRunIsProv
     worker.destroy_device_context_fn_ = stub_destroy_device_context;
     const ChipWorkerNativeRun first = prepare(worker, 0, 1);
     worker.launch_native_run(first);
-    const ChipWorkerNativeRun second = prepare(worker, 1, 2);
-    (void)second;
+    (void)prepare(worker, 1, 2);
 
     EXPECT_NO_THROW(worker.finalize());
     EXPECT_EQ(g_finalize_calls, 2);
     EXPECT_EQ(g_device_finalize_calls, 1);
     EXPECT_EQ(g_destroy_context_calls, 1);
     EXPECT_TRUE(worker.runtime_bufs_.empty());
-    std::lock_guard<std::mutex> lk(worker.native_run_mu_);
-    EXPECT_TRUE(worker.native_runs_.empty());
+    EXPECT_EQ(worker.unproven_native_run_count(), 0u);
 }
 
 // Carrier destruction leaves communication owners live when the lane has failed.
@@ -1318,8 +1310,11 @@ TEST(NativeRunOperationLeaseTest, ProducerConfirmationRequiresEvidenceAfterProbe
     RunRetentionProbeConfig config{};
     config.launch_successor = 1;
     EXPECT_EQ(worker.probe_run_retention(ahead, behind, config).successor_drain_rc, -1);
+    static uint64_t predecessor_epoch;
+    predecessor_epoch = ahead.run_epoch();
     worker.query_run_completion_fn_ = [](void *, void *storage) -> int {
-        return static_cast<StubCarrier *>(storage)->epoch == 1 ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : g_poll_rc;
+        return static_cast<StubCarrier *>(storage)->epoch == predecessor_epoch ? SIMPLER_NATIVE_RUN_POLL_COMPLETE :
+                                                                                 g_poll_rc;
     };
     EXPECT_THROW(worker.control_ccu_terminal(ChipWorker::kCcuConfirmProducersStopped), std::runtime_error);
     EXPECT_THROW(worker.control_ccu_terminal(ChipWorker::kCcuStopMissions), std::runtime_error);
@@ -1374,12 +1369,14 @@ TEST(NativeRunOperationLeaseTest, FailedPeerCanStillHaveALiveTriggerProducer) {
     ASSERT_EQ(mission_rank.control_ccu_run(1, 2, 1, 3), 0);
     const auto run = prepare(producer_rank, 0, 1);
     producer_rank.launch_native_run(run);
-    producer_rank.note_native_run_wait(run.run_epoch, nullptr, -1);
+    g_wait_rc = -751;
+    producer_rank.wait_native_run(run);
+    EXPECT_EQ(g_wait_calls, 1);
+    EXPECT_FALSE(producer_rank.poll_native_run(run));
     producer_rank.query_run_completion_fn_ = poll_run;
 
     mission_rank.control_ccu_terminal(ChipWorker::kCcuConfirmProducersStopped);
     EXPECT_THROW(producer_rank.control_ccu_terminal(ChipWorker::kCcuConfirmProducersStopped), std::runtime_error);
-    EXPECT_TRUE(producer_rank.native_runs_.at(run.run_epoch)->result_observed);
     // A local mission stop has no knowledge of the other rank's still-live producer.
     // The parent joins producer confirmations before sending either mission stop.
     EXPECT_NO_THROW(mission_rank.control_ccu_terminal(ChipWorker::kCcuStopMissions));
@@ -1603,7 +1600,7 @@ TEST(NativeRunOperationLeaseTest, OrdinaryCommCleanupFailureStillDrainsLaunchedN
     EXPECT_THROW(worker.finalize(), std::runtime_error);
     EXPECT_EQ(g_wait_calls, 1);
     EXPECT_EQ(g_finalize_calls, 1);
-    EXPECT_TRUE(worker.native_runs_.empty());
+    EXPECT_EQ(worker.unproven_native_run_count(), 0u);
     EXPECT_EQ(g_device_finalize_calls, 0);
 }
 
@@ -1916,12 +1913,7 @@ TEST(NativeRunOperationLeaseTest, WholeCloseRetainsAnUnprovenRunWhenDeviceTeardo
     EXPECT_EQ(g_destroy_context_calls, 0) << "the context was destroyed behind an undestroyed run";
     EXPECT_NE(worker.device_ctx_, nullptr);
     EXPECT_FALSE(worker.runtime_bufs_.empty()) << "the carrier's storage was released under it";
-    {
-        std::lock_guard<std::mutex> lk(worker.native_run_mu_);
-        const auto it = worker.native_runs_.find(run.run_epoch);
-        ASSERT_NE(it, worker.native_runs_.end());
-        EXPECT_TRUE(it->second->destruction_unknown);
-    }
+    EXPECT_TRUE(worker.has_isolated_native_run());
     // The refusal is not a one-shot: a second close sees the same unproven run and refuses again
     // without re-entering the partially executed destructor. The common close may retry its proof.
     EXPECT_THROW(worker.finalize(), std::runtime_error);
@@ -1940,7 +1932,7 @@ TEST(NativeRunOperationLeaseTest, ConfirmedTerminalCloseNeverReentersAPartialDes
     worker.destroy_device_context_fn_ = stub_destroy_device_context;
     const auto run = prepare(worker, 0, 1);
     worker.launch_native_run(run);
-    void *carrier = worker.native_runs_.at(run.run_epoch)->storage.data();
+    void *carrier = reinterpret_cast<void *>(worker.runtime_buffer_addrs().at(run.slot_id()));
     g_finalize_destroys = false;
     g_finalize_corrupts = true;
     EXPECT_NO_THROW(worker.finalize());
@@ -1948,22 +1940,15 @@ TEST(NativeRunOperationLeaseTest, ConfirmedTerminalCloseNeverReentersAPartialDes
     EXPECT_EQ(g_device_finalize_calls, 1);
     EXPECT_EQ(g_destroy_context_calls, 1);
     EXPECT_EQ(worker.device_ctx_, nullptr);
-    EXPECT_TRUE(worker.native_runs_.empty());
+    EXPECT_EQ(worker.unproven_native_run_count(), 0u);
     EXPECT_NO_THROW(worker.finalize());
     EXPECT_EQ(g_finalize_calls, 1);
     EXPECT_EQ(g_device_finalize_calls, 1);
     std::free(carrier);  // This stub carrier owns no real resources.
 }
 
-// Retaining a map entry preserves nothing once the owner is gone: the entry and
-// the carrier's storage both belong to the worker, so its destructor would free
-// those bytes whatever the run table said. What has to survive is the block, and
-// the proof is that the allocator never gets it back.
-//
-// The carrier is given a known word before the close and read back after the
-// worker is destroyed. That read is only meaningful because the block was never
-// freed — which is exactly the claim — so the case also asserts the worker
-// reported abandoning it, and nothing else in this fixture writes there.
+// Unproven teardown detaches the backing allocation. Its contents survive
+// destruction of both the worker and the last handle.
 TEST(NativeRunOperationLeaseTest, AnUnprovenRunsStorageOutlivesTheWorkerThatHeldIt) {
     static constexpr uint64_t kCarrierWitness = UINT64_C(0xA5A5C0FFEE5151A5);
     void *carrier = nullptr;
@@ -1975,7 +1960,7 @@ TEST(NativeRunOperationLeaseTest, AnUnprovenRunsStorageOutlivesTheWorkerThatHeld
         worker.destroy_device_context_fn_ = stub_destroy_device_context;
         const ChipWorkerNativeRun run = prepare(worker, 0, 1);
         worker.launch_native_run(run);
-        carrier = worker.native_runs_.at(run.run_epoch)->storage.data();
+        carrier = reinterpret_cast<void *>(worker.runtime_buffer_addrs().at(run.slot_id()));
         ASSERT_NE(carrier, nullptr);
 
         // A teardown that leaves the tag unreadable: the run is isolated, and
@@ -1985,15 +1970,11 @@ TEST(NativeRunOperationLeaseTest, AnUnprovenRunsStorageOutlivesTheWorkerThatHeld
         g_finalize_corrupts = true;
         EXPECT_THROW(worker.finalize(), std::runtime_error);
 
-        // Detached from the owner, so the block is no longer this object's to
-        // free — the run table still names the set, but that is bookkeeping and
-        // this is the ownership.
-        EXPECT_EQ(worker.native_runs_.at(run.run_epoch)->storage.data(), nullptr)
+        EXPECT_EQ(worker.runtime_buffer_addrs().at(run.slot_id()), 0u)
             << "the carrier's storage is still owned by a worker that is about to be destroyed";
         std::memcpy(carrier, &kCarrierWitness, sizeof(kCarrierWitness));
     }
 
-    // The worker and its run table are gone. The block is not.
     uint64_t witness = 0;
     std::memcpy(&witness, carrier, sizeof(witness));
     EXPECT_EQ(witness, kCarrierWitness) << "the abandoned run storage did not survive its owner";
@@ -2011,20 +1992,10 @@ TEST(NativeRunOperationLeaseTest, FailedLaunchThatCompletedKeepsItsOwnError) {
     g_launch_rc = -11;
     g_poll_rc = SIMPLER_NATIVE_RUN_POLL_COMPLETE;
     EXPECT_THROW(worker.launch_native_run(run), std::runtime_error);
-    {
-        std::lock_guard<std::mutex> lk(worker.native_run_mu_);
-        const auto it = worker.native_runs_.find(run.run_epoch);
-        ASSERT_NE(it, worker.native_runs_.end());
-        EXPECT_EQ(it->second->phase, ChipWorker::NativeRunPhase::REAPED);
-        EXPECT_EQ(it->second->pending_rc, -11);
-    }
+    g_poll_rc = SIMPLER_NATIVE_RUN_POLL_ERROR;
+    EXPECT_TRUE(worker.poll_native_run(run));
     g_wait_rc = -12;
-    try {
-        worker.finalize_native_run(run);
-        FAIL() << "the launch error was discarded";
-    } catch (const std::runtime_error &error) {
-        EXPECT_NE(std::string(error.what()).find("-11"), std::string::npos);
-    }
+    expect_finalize_error(worker, run, -11);
     EXPECT_EQ(g_wait_calls, 1);
 }
 
@@ -2039,9 +2010,6 @@ TEST(NativeRunOperationLeaseTest, IncompleteWaitRemainsRetryable) {
     g_poll_rc = SIMPLER_NATIVE_RUN_POLL_NOT_READY;
     EXPECT_THROW(worker.wait_native_run(run), std::runtime_error);
     EXPECT_EQ(g_wait_calls, 1);
-    EXPECT_FALSE(worker.native_runs_.at(run.run_epoch)->pending_rc_set);
-    EXPECT_FALSE(worker.native_runs_.at(run.run_epoch)->result_observed);
-    EXPECT_EQ(worker.native_runs_.at(run.run_epoch)->phase, ChipWorker::NativeRunPhase::LAUNCHED);
     EXPECT_FALSE(worker.poll_native_run(run));
     // A second caller must reach the backend while it still owes a drain.
     EXPECT_THROW(worker.wait_native_run(run), std::runtime_error);
@@ -2066,12 +2034,8 @@ TEST(NativeRunOperationLeaseTest, FinalizeIncompleteWaitRemainsRetryable) {
     g_finalize_destroys = false;
     EXPECT_THROW(worker.finalize_native_run(run), std::runtime_error);
     EXPECT_EQ(g_wait_calls, 1);
-    EXPECT_FALSE(worker.native_runs_.at(run.run_epoch)->pending_rc_set);
-    EXPECT_FALSE(worker.native_runs_.at(run.run_epoch)->result_observed);
-    EXPECT_EQ(worker.native_runs_.at(run.run_epoch)->phase, ChipWorker::NativeRunPhase::LAUNCHED);
     EXPECT_FALSE(worker.poll_native_run(run));
     EXPECT_EQ(g_finalize_calls, 0);
-    EXPECT_FALSE(worker.native_runs_.at(run.run_epoch)->finalize_reserved);
     EXPECT_THROW(worker.finalize_native_run(run), std::runtime_error);
     EXPECT_EQ(g_wait_calls, 2);
     g_wait_rc = 0;
@@ -2092,7 +2056,7 @@ TEST(NativeRunOperationLeaseTest, CompletedExecutionErrorStaysComplete) {
         g_wait_rc = error;
         g_poll_rc = SIMPLER_NATIVE_RUN_POLL_COMPLETE;
         EXPECT_NO_THROW(worker.wait_native_run(run));
-        EXPECT_EQ(worker.native_runs_.at(run.run_epoch)->phase, ChipWorker::NativeRunPhase::REAPED);
+        g_poll_rc = SIMPLER_NATIVE_RUN_POLL_ERROR;
         EXPECT_TRUE(worker.poll_native_run(run));
         EXPECT_NO_THROW(worker.wait_native_run(run));
         EXPECT_EQ(g_wait_calls, 1);

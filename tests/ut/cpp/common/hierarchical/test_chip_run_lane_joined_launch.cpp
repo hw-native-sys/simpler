@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <memory>
 #include <new>
 #include <string>
 #include <unordered_map>
@@ -1767,6 +1768,14 @@ protected:
         worker.device_ctx_ = nullptr;
         worker.initialized_ = false;
     }
+    std::shared_ptr<ChipWorker::NativeRunEntry> launched_run(uint64_t epoch) {
+        auto entry = std::make_shared<ChipWorker::NativeRunEntry>(worker, 0, 1, epoch);
+        entry->storage = ChipWorker::RuntimeStorage(64, 64, nullptr);
+        std::memcpy(entry->storage.data(), &kNativeRunContextMagic, sizeof(kNativeRunContextMagic));
+        entry->phase = ChipWorker::NativeRunPhase::LAUNCHED;
+        worker.native_runs_.insert(entry);
+        return entry;
+    }
     void allocate() { worker.comm_alloc_domain_windows(session, 11, {0}, 0, 4096, 0); }
     void grant() {
         const CallerDeviceBuffers::Span spans[] = {{0x8000, 128}, {0xA000, 4096}};
@@ -1860,7 +1869,7 @@ TEST_F(ChipWorkerDomainOwnersTest, UnenrolledLegacyDomainKeepsItsOriginalRelease
 
 TEST_F(ChipWorkerDomainOwnersTest, ActiveNativeRunWithoutTensorBorrowKeepsDomainDeferred) {
     grant();
-    worker.native_runs_.emplace(23, std::make_unique<ChipWorker::NativeRunEntry>());
+    worker.native_runs_.insert(std::make_shared<ChipWorker::NativeRunEntry>(worker, 0, 1, 23));
     worker.comm_defer_domain_release_vote_fn_ = [](void *, uint64_t, size_t, uint32_t) -> int {
         return COMM_DOMAIN_ADMISSION_STOPPED;
     };
@@ -2115,16 +2124,9 @@ TEST_F(ChipWorkerDomainOwnersTest, DirectRunRetainedAfterUrmaDrainFailureIsIrrec
     worker.finalize_run_fn_ = [](void *, void *, int) -> int {
         return SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED;
     };
-    const uint64_t epoch = 404;
-    auto entry = std::make_unique<ChipWorker::NativeRunEntry>();
-    entry->storage = ChipWorker::RuntimeStorage(64, 64, nullptr);
-    std::memcpy(entry->storage.data(), &kNativeRunContextMagic, sizeof(kNativeRunContextMagic));
-    entry->slot_id = 0;
-    entry->run_epoch = epoch;
-    entry->phase = ChipWorker::NativeRunPhase::LAUNCHED;
-    worker.native_runs_.emplace(epoch, std::move(entry));
+    const auto entry = launched_run(404);
 
-    const auto outcome = worker.finalize_native_run_epoch(epoch, nullptr, ChipWorker::FinalizeMode::Caller);
+    const auto outcome = worker.finalize_native_run_entry(entry, ChipWorker::FinalizeMode::Caller);
     EXPECT_EQ(outcome.fault, ChipWorker::FinalizeFault::Failed);
     EXPECT_EQ(outcome.rc, SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED);
     EXPECT_TRUE(worker.has_irrecoverable_comm_failure());
@@ -2152,19 +2154,12 @@ TEST_F(ChipWorkerDomainOwnersTest, DirectRunRetainedWithSdkFirstErrorBlocksDomai
     };
     const CallerDeviceBuffers::Span span{0xA000, 1};
     ASSERT_TRUE(owners.borrow(23, &span, 1));
-    const uint64_t epoch = 405;
-    auto entry = std::make_unique<ChipWorker::NativeRunEntry>();
-    entry->storage = ChipWorker::RuntimeStorage(64, 64, nullptr);
-    std::memcpy(entry->storage.data(), &kNativeRunContextMagic, sizeof(kNativeRunContextMagic));
-    entry->slot_id = 0;
-    entry->run_epoch = epoch;
-    entry->phase = ChipWorker::NativeRunPhase::LAUNCHED;
-    worker.native_runs_.emplace(epoch, std::move(entry));
+    const auto entry = launched_run(405);
 
-    const auto outcome = worker.finalize_native_run_epoch(epoch, nullptr, ChipWorker::FinalizeMode::Caller);
+    const auto outcome = worker.finalize_native_run_entry(entry, ChipWorker::FinalizeMode::Caller);
     EXPECT_EQ(outcome.fault, ChipWorker::FinalizeFault::Failed);
     EXPECT_EQ(outcome.rc, -4371);
-    EXPECT_EQ(worker.native_runs_.count(epoch), 1u);
+    EXPECT_EQ(worker.native_runs_.count(entry), 1u);
     EXPECT_TRUE(worker.has_irrecoverable_comm_failure());
     EXPECT_FALSE(worker.has_retryable_comm_deferral());
 
@@ -2191,26 +2186,19 @@ TEST_F(ChipWorkerDomainOwnersTest, DirectRunContextRefusalRemainsRetryable) {
         std::memset(storage, 0, sizeof(kNativeRunContextMagic));
         return 0;
     };
-    const uint64_t epoch = 406;
-    auto entry = std::make_unique<ChipWorker::NativeRunEntry>();
-    entry->storage = ChipWorker::RuntimeStorage(64, 64, nullptr);
-    std::memcpy(entry->storage.data(), &kNativeRunContextMagic, sizeof(kNativeRunContextMagic));
-    entry->slot_id = 0;
-    entry->run_epoch = epoch;
-    entry->phase = ChipWorker::NativeRunPhase::LAUNCHED;
-    worker.native_runs_.emplace(epoch, std::move(entry));
+    const auto entry = launched_run(406);
 
-    const auto first = worker.finalize_native_run_epoch(epoch, nullptr, ChipWorker::FinalizeMode::Caller);
+    const auto first = worker.finalize_native_run_entry(entry, ChipWorker::FinalizeMode::Caller);
     EXPECT_EQ(first.fault, ChipWorker::FinalizeFault::Failed);
     EXPECT_EQ(first.rc, PTO_RUNTIME_ERR_INVALID_STATE);
     EXPECT_FALSE(worker.has_irrecoverable_comm_failure());
     EXPECT_TRUE(worker.has_retryable_comm_deferral());
 
-    const auto second = worker.finalize_native_run_epoch(epoch, nullptr, ChipWorker::FinalizeMode::Caller);
+    const auto second = worker.finalize_native_run_entry(entry, ChipWorker::FinalizeMode::Caller);
     EXPECT_EQ(second.fault, ChipWorker::FinalizeFault::None);
     EXPECT_EQ(second.rc, 0);
     EXPECT_TRUE(second.context_destroyed);
-    EXPECT_EQ(worker.native_runs_.count(epoch), 0u);
+    EXPECT_EQ(worker.native_runs_.count(entry), 0u);
     EXPECT_FALSE(worker.has_irrecoverable_comm_failure());
 }
 

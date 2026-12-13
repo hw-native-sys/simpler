@@ -1290,7 +1290,7 @@ TEST_F(NativeAdmissionTest, ReusedSlotReleasesCallerBorrowOnlyAfterItsOwnBoundar
                 auto actual_state = [&]() {
                     require(worker.native_runs_.size() == 1, 2);
                     return static_cast<NativeRunContext<DeviceRunnerBase> *>(
-                        worker.native_runs_.begin()->second->storage.data()
+                        (*worker.native_runs_.begin())->storage.data()
                     );
                 };
                 auto free_refused = [&]() {

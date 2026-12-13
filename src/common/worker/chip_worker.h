@@ -45,19 +45,7 @@ struct RegionBanks;
 template <class Run>
 class QueuedSubmission;
 
-/** Opaque identity for one prepared native run owned by a ChipWorker. */
-struct ChipWorkerNativeRun {
-    uint32_t slot_id{0};
-    // Generation of the externally minted pipeline lease. One lease may
-    // dispatch several runs, so this is not sufficient run identity alone.
-    uint64_t generation{0};
-    // Process-unique identity for exactly one prepare attempt.
-    uint64_t run_epoch{0};
-    // Optional L3 mailbox identity. Direct L2 callers leave these as zero.
-    uint64_t run_id{0};
-    uint64_t dispatch_id{0};
-};
-
+class ChipWorkerNativeRun;
 class ChipWorker;
 class NativeSubmissionState;
 class CallArgumentSnapshot;
@@ -217,16 +205,13 @@ public:
      * poll/wait observe completion and finalize owns validation, copy-back,
      * diagnostics, and Runtime destruction. The blocking run() overloads are
      * the compatibility composition of these phases. A successful prepare
-     * transfers cleanup ownership to the caller: launch failure does not consume
-     * the token, and the caller must still finalize it. The blocking composition
-     * performs that cleanup internally on every exit.
+     * requires the caller to finalize the handle even if launch fails. Worker
+     * close drains any remaining runs, including ones with no external handle.
      *
-     * Onboard HBG may prepare one distinct-slot successor while another run
-     * owns the execution claim. Diagnostics and backends without the explicit
-     * capability remain depth-one. Lease generation gates admission; after a
-     * successful prepare, the slot plus process-unique run epoch prevents a
-     * delayed phase call from touching reused storage, including another run
-     * under the same pipeline lease or on another ChipWorker.
+     * Lease generation gates admission. Every successful prepare returns a
+     * distinct handle, including repeated calls under the same pipeline lease.
+     * Finalization invalidates all copies for operations. Diagnostic fields
+     * remain readable after the slot and storage have been reused.
      */
     ChipWorkerNativeRun prepare_native_run(
         int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, const PipelineSlotLease &lease,
@@ -258,7 +243,7 @@ public:
      *
      * Returns false, having launched nothing and consumed nothing, when the
      * backend cannot order the two — an unsupported runtime, or a moment at
-     * which it cannot. The token is still prepared and the caller is expected
+     * which it cannot. The run is still prepared and the caller is expected
      * to `launch_native_run` it later. Every other failure throws, exactly as
      * `launch_native_run` does.
      */
@@ -1003,7 +988,15 @@ private:
     uint32_t resource_bank_for_slot(uint32_t kind, uint32_t slot_id) const;
     RegionBanks region_banks_for_slot(uint32_t slot_id) const;
 
-    enum class NativeRunPhase : uint8_t { EMPTY, PREPARING, PREPARED, LAUNCHED, REAPED, CALLER_SUBMITTED, FINALIZING };
+    enum class NativeRunPhase : uint8_t {
+        PREPARING,
+        PREPARED,
+        LAUNCHED,
+        REAPED,
+        CALLER_SUBMITTED,
+        ISOLATED,  // Destruction is unproven. No operation can enter this carrier again.
+        RETIRED,   // The carrier has been detached. Only handle diagnostics remain.
+    };
     class PreparedRunIncompatible : public std::runtime_error {
     public:
         using std::runtime_error::runtime_error;
@@ -1057,25 +1050,31 @@ private:
         std::shared_ptr<RuntimeModule> module_;
     };
 
-    /**
-     * One live native run, owned by this worker and keyed by its own epoch.
-     *
-     * `phase` is what the run's execution established, `finalize_reserved` is which caller owns its
-     * finalization, and `pending_rc` is the error a later finalize must report; they are separate
-     * fields because one of them overwriting another is exactly what this must not permit.
-     * `ops_in_flight` is zero or one, so at most one operation is inside the runtime for one run.
-     * The entry outlives the carrier object the runtime places in that run's storage.
-     */
+    friend class ChipWorkerNativeRun;
+    // Only the immutable identity may be read without native_run_mu_. Storage
+    // can be accessed outside the lock during prepare, a lease or finalization.
     struct NativeRunEntry {
+        NativeRunEntry(
+            ChipWorker &worker, uint32_t slot, uint64_t lease_generation, uint64_t epoch, uint64_t run = 0,
+            uint64_t dispatch = 0
+        ) noexcept :
+            owner(&worker),
+            slot_id(slot),
+            generation(lease_generation),
+            run_epoch(epoch),
+            run_id(run),
+            dispatch_id(dispatch) {}
+
+        ChipWorker *const owner;
+        const uint32_t slot_id;
+        const uint64_t generation;
+        const uint64_t run_epoch;
+        const uint64_t run_id;
+        const uint64_t dispatch_id;
         RuntimeStorage storage;
-        uint32_t slot_id{0};
-        uint64_t lease_generation{0};
-        uint64_t run_epoch{0};
-        NativeRunPhase phase{NativeRunPhase::EMPTY};
-        unsigned ops_in_flight{0};
+        NativeRunPhase phase{NativeRunPhase::PREPARING};
+        bool op_in_flight{false};
         bool finalize_reserved{false};
-        /** Teardown progress is unknown, so no further call may reach this run. */
-        bool destruction_unknown{false};
         // PREPARED can survive a partially submitted launch failure.
         bool launch_attempted{false};
         // Physical stop observed without retiring the runtime's execution owners.
@@ -1085,6 +1084,14 @@ private:
         bool pending_rc_set{false};
         bool result_observed{false};
         bool permits_prepared_successor{false};
+
+        bool idle_for_teardown() const noexcept {
+            return phase != NativeRunPhase::PREPARING && !op_in_flight && !finalize_reserved;
+        }
+
+        bool blocks_slot_reuse() const noexcept {
+            return finalize_reserved || (phase != NativeRunPhase::REAPED && phase != NativeRunPhase::CALLER_SUBMITTED);
+        }
     };
     /** What the storage tag says after a finalize that reached the C entry. */
     enum class RunStorageTag : uint8_t { Destroyed, Canonical, Retained, Noncanonical };
@@ -1102,7 +1109,7 @@ private:
         ProbeSuccessor
     };
     /** Why a lease was refused, or that the run had already completed. */
-    enum class NativeRunLease : uint8_t { Acquired, AlreadyComplete, Absent, Stale, Reserved, Busy };
+    enum class LeaseStatus : uint8_t { Acquired, AlreadyComplete, Stale, Reserved, Busy };
     ChipWorkerNativeRun prepare_native_run_on_slot(
         int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, uint32_t slot_id,
         uint64_t generation, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
@@ -1118,7 +1125,7 @@ private:
     bool progress_native_run_observation(const ChipWorkerNativeRun &run);
     bool poll_native_run_impl(const ChipWorkerNativeRun &run, bool observation_requested);
     void wait_native_run_completion(const ChipWorkerNativeRun &run);
-    void cleanup_native_runs_noexcept() noexcept;
+    std::exception_ptr cleanup_native_runs_noexcept() noexcept;
     std::exception_ptr stop_and_cleanup_native_runs();
     void clear_runtime_binding(bool release_device_reservation = true);
     void abandon_after_failed_teardown(std::exception_ptr error) noexcept;
@@ -1128,10 +1135,7 @@ private:
     /**
      * Detach the run storage of every run not proved destroyed.
      *
-     * Returns how many blocks were abandoned. Retaining the map entry cannot
-     * preserve anything: the entry and the storage both belong to this object,
-     * and once its destructor returns the storage is freed whatever the map
-     * said. Abandoning the block is what actually outlives the owner.
+     * Return the number of blocks retained for the rest of the process.
      */
     size_t abandon_unproven_native_run_storage() noexcept;
 
@@ -1146,19 +1150,14 @@ private:
     // A live call moves its carrier into NativeRunEntry until finalize; slot
     // reuse can allocate another while an old observation remains live.
     std::vector<RuntimeStorage> runtime_bufs_;
-    /**
-     * Every live native run, keyed by the epoch that names it.
-     *
-     * A run's identity is its epoch, which no later run repeats; a slot is only which resource set
-     * it borrows. Values are held by pointer so an entry keeps its address across a rehash, though
-     * correctness rests on every re-entry re-looking-up by epoch rather than on that.
-     */
-    std::unordered_map<uint64_t, std::unique_ptr<NativeRunEntry>> native_runs_;
+    // The worker owns cleanup even when every caller has dropped its handle.
+    // Retirement detaches storage before the last external handle can outlive it.
+    std::unordered_set<std::shared_ptr<NativeRunEntry>> native_runs_;
     mutable std::mutex native_run_mu_;
     bool native_runs_closing_{false};
     /**
      * Retired-but-unobserved entries, and the largest count sampled so far.
-     * Counting walks the run table, so it requires `native_run_mu_` held.
+     * Counting walks the active runs, so it requires `native_run_mu_` held.
      */
     size_t count_unobserved_completed_locked() const noexcept;
     mutable size_t unobserved_completed_high_water_{0};
@@ -1166,95 +1165,51 @@ private:
     /** Signalled whenever an operation lease is released or a run entry is removed. */
     std::condition_variable native_run_ops_done_;
 
-    /**
-     * Take the exclusive operation lease for `run`, or report why not.
-     *
-     * Re-looks-up and fully revalidates after every wake: while the wait releases the mutex, a
-     * finalizer may reserve the run and another operation may remove it, so a predicate proved
-     * before the wait proves nothing after it. Never returns a pointer the caller holds across
-     * the lock — `storage_out` is the runtime storage address, whose lifetime is the slot's.
-     */
-    /**
-     * Holds one run's operation lease and releases it on every exit path.
-     *
-     * Scope-bound because the release has to survive a throw between the runtime call and the
-     * caller's own tail: an exception constructed there would otherwise leave `ops_in_flight` set
-     * and nothing could finalize that run again.
-     */
+    // Both entries are reserved together under native_run_mu_. While the
+    // lease is held, finalization must wait before touching either carrier.
     class NativeRunOpLease {
     public:
-        NativeRunOpLease() = default;
-        NativeRunOpLease(ChipWorker *owner, uint64_t run_epoch) noexcept :
-            owner_(owner),
-            run_epoch_(run_epoch) {}
+        explicit NativeRunOpLease(
+            LeaseStatus status, NativeRunEntry *entry = nullptr, NativeRunEntry *predecessor = nullptr
+        ) noexcept;
         NativeRunOpLease(const NativeRunOpLease &) = delete;
         NativeRunOpLease &operator=(const NativeRunOpLease &) = delete;
-        NativeRunOpLease(NativeRunOpLease &&other) noexcept :
-            owner_(std::exchange(other.owner_, nullptr)),
-            run_epoch_(other.run_epoch_) {}
-        NativeRunOpLease &operator=(NativeRunOpLease &&other) noexcept {
-            if (this != &other) {
-                if (owner_ != nullptr) owner_->release_native_run_op(run_epoch_);
-                owner_ = std::exchange(other.owner_, nullptr);
-                run_epoch_ = other.run_epoch_;
-            }
-            return *this;
-        }
-        ~NativeRunOpLease() {
-            if (owner_ != nullptr) owner_->release_native_run_op(run_epoch_);
-        }
+        ~NativeRunOpLease();
 
-    private:
-        ChipWorker *owner_{nullptr};
-        uint64_t run_epoch_{0};
+        const LeaseStatus status;
+        NativeRunEntry *const entry;
+        NativeRunEntry *const predecessor;
     };
-    NativeRunLease acquire_native_run_op(
-        const ChipWorkerNativeRun &run, NativeRunOp op, void **storage_out, NativeRunPhase *phase_out,
-        NativeRunOpLease *lease_out
+    bool launch_leased_run(
+        const ChipWorkerNativeRun &run, const NativeRunOpLease &lease, void *caller_stream,
+        bool *observes_shared_streams
     );
-    /** Whether a lease refused only because another operation holds it waits, or reports it now. */
     enum class LeaseWait : uint8_t { Block, Immediate };
-    /**
-     * Take both runs' leases at once, or neither.
-     *
-     * A joined launch dereferences the predecessor's carrier as well as its own, so holding only
-     * the successor's lease leaves the other free to be finalized and its object destroyed under
-     * the call. Both are taken under one hold of the mutex, lowest epoch first so two joins that
-     * name the same pair in opposite orders cannot wedge, and the whole pair is retried from
-     * scratch after any wake. `LeaseWait::Immediate` reports `Busy` instead of waiting, which is
-     * what a scheduling probe needs: it asks again next round rather than holding a thread.
-     */
-    NativeRunLease acquire_native_run_pair(
-        const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &predecessor, NativeRunOp op, void **storage_out,
-        void **predecessor_storage_out, NativeRunOpLease *lease_out, NativeRunOpLease *predecessor_lease_out,
-        LeaseWait wait
+    [[nodiscard]] NativeRunOpLease acquire_native_run_op(
+        const ChipWorkerNativeRun &run, NativeRunOp op, const ChipWorkerNativeRun *predecessor = nullptr,
+        LeaseWait wait = LeaseWait::Block
     );
-    /** Release the lease taken above and wake anything waiting for it. */
-    void release_native_run_op(uint64_t run_epoch) noexcept;
     /** Classify the storage tag the runtime leaves behind, without dereferencing the object. */
     RunStorageTag read_run_storage_tag(const void *storage) const noexcept;
     /** Which run phases one operation may be taken for. */
     static bool native_run_op_admits_phase(NativeRunOp op, NativeRunPhase phase);
     /** Decide one run's lease eligibility; `native_run_mu_` is held by the caller. */
-    NativeRunLease
-    inspect_native_run_locked(const ChipWorkerNativeRun &run, NativeRunOp op, NativeRunEntry **entry_out);
+    LeaseStatus inspect_native_run_locked(const NativeRunEntry *entry, NativeRunOp op) const;
     /** Report a refused lease with the reason the caller is owed. */
     [[noreturn]] static void
-    throw_native_run_lease_error(const ChipWorkerNativeRun &run, NativeRunLease lease, const char *operation);
-    /** Record that a run's work reached the device. */
-    void note_native_run_launched(uint64_t run_epoch) noexcept;
-    /** Record that a run's device work is over, and the error it carries, if any. */
-    void note_native_run_completion(uint64_t run_epoch, int rc, bool result_observed = true) noexcept;
-    void note_native_run_result(uint64_t run_epoch, int rc) noexcept;
-    void note_native_run_wait(uint64_t run_epoch, void *storage, int rc) noexcept;
-    /** Remove an entry that never got past preparation. */
-    void drop_preparing_native_run(uint64_t run_epoch) noexcept;
+    throw_native_run_lease_error(const ChipWorkerNativeRun &run, LeaseStatus lease, const char *operation);
+    void note_native_run_launched(NativeRunEntry &entry) noexcept;
+    void note_native_run_completion(NativeRunEntry &entry, int rc, bool result_observed = true) noexcept;
+    void note_native_run_result(NativeRunEntry &entry, int rc) noexcept;
+    void note_native_run_wait(NativeRunEntry &entry, int rc) noexcept;
+    void drop_preparing_native_run(const std::shared_ptr<NativeRunEntry> &entry) noexcept;
+    void retire_native_run_locked(const std::shared_ptr<NativeRunEntry> &entry) noexcept;
     /** Whether a finalization reports to a caller or is closing this worker down. */
     enum class FinalizeMode : uint8_t { Caller, Teardown, FrameworkTransfer };
     /** Why a finalization has something to report; the message belongs to whoever raises it. */
     enum class FinalizeFault : uint8_t {
         None,
-        /** The token names no live run, or one already finalized. */
+        /** The handle is empty, foreign or already finalized. */
         Stale,
         /** Another caller owns this run's finalization. */
         Reserved,
@@ -1285,18 +1240,10 @@ private:
         const ChipWorkerNativeRun &run, bool *no_submission_released, bool deliver_outputs = true,
         bool *context_destroyed = nullptr
     );
-    /**
-     * Finalize one run and report what it established.
-     *
-     * `noexcept` and returning the outcome rather than throwing it, so teardown can share this
-     * exact ordering instead of carrying a second implementation of it. A null `token` identifies
-     * the run by epoch alone, which is what teardown has.
-     */
-    NativeRunFinalizeOutcome finalize_native_run_epoch(
-        uint64_t run_epoch, const ChipWorkerNativeRun *token, FinalizeMode mode, bool deliver_outputs = true
+    NativeRunFinalizeOutcome finalize_native_run_entry(
+        const std::shared_ptr<NativeRunEntry> &entry, FinalizeMode mode, bool deliver_outputs = true
     ) noexcept;
-    /** Give back a finalization reservation that could not be used; never throws. */
-    void clear_finalize_reservation_noexcept(uint64_t run_epoch) noexcept;
+    void clear_finalize_reservation_noexcept(NativeRunEntry &entry) noexcept;
     PipelineSlotGenerationFilter pipeline_generations_;
     PipelineContract pipeline_contract_{PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 1, {}};
     // How many runs may be launched at once. One is the serial path; a greater
@@ -1340,4 +1287,23 @@ private:
     std::mutex pending_storage_mu_;
     std::unordered_map<void *, CallerStorageReleaseFn> pending_storage_;
     bool finalized_ = false;
+};
+
+// Copies name a single prepare attempt. A handle cannot be reconstructed
+// from trace fields, and dropping it never performs device cleanup.
+class ChipWorkerNativeRun {
+public:
+    ChipWorkerNativeRun() = default;
+    explicit operator bool() const noexcept { return entry_ != nullptr; }
+    uint32_t slot_id() const noexcept { return entry_ ? entry_->slot_id : 0; }
+    uint64_t generation() const noexcept { return entry_ ? entry_->generation : 0; }
+    uint64_t run_epoch() const noexcept { return entry_ ? entry_->run_epoch : 0; }
+    uint64_t run_id() const noexcept { return entry_ ? entry_->run_id : 0; }
+    uint64_t dispatch_id() const noexcept { return entry_ ? entry_->dispatch_id : 0; }
+
+private:
+    friend class ChipWorker;
+    explicit ChipWorkerNativeRun(std::shared_ptr<ChipWorker::NativeRunEntry> entry) noexcept :
+        entry_(std::move(entry)) {}
+    std::shared_ptr<ChipWorker::NativeRunEntry> entry_;
 };

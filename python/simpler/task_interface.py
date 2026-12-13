@@ -2282,9 +2282,9 @@ class ChipWorker:
     def _prepare_native_run_with_pipeline_lease(self, callable_id, args, slot_id, generation, config=None, **kwargs):
         """Prepare one native run without crossing its device launch fence.
 
-        The lease generation is validated during admission. The returned
-        token's unique prepare epoch is authoritative for subsequent
-        launch/poll/wait/finalize calls on this ChipWorker.
+        Admission validates the lease generation. Pass the returned handle
+        to launch, poll, wait and finalize on this ChipWorker. Its read-only
+        identity remains available for diagnostics after finalization.
         Keep every tensor backing buffer referenced by ``args`` alive until
         finalize returns.
         """

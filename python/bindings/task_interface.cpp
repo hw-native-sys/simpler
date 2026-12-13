@@ -3852,11 +3852,11 @@ NB_MODULE(_task_interface, m) {
         });
 
     nb::class_<ChipWorkerNativeRun>(m, "_ChipWorkerNativeRun")
-        .def_ro("slot_id", &ChipWorkerNativeRun::slot_id)
-        .def_ro("generation", &ChipWorkerNativeRun::generation)
-        .def_ro("run_epoch", &ChipWorkerNativeRun::run_epoch)
-        .def_ro("run_id", &ChipWorkerNativeRun::run_id)
-        .def_ro("dispatch_id", &ChipWorkerNativeRun::dispatch_id);
+        .def_prop_ro("slot_id", &ChipWorkerNativeRun::slot_id)
+        .def_prop_ro("generation", &ChipWorkerNativeRun::generation)
+        .def_prop_ro("run_epoch", &ChipWorkerNativeRun::run_epoch)
+        .def_prop_ro("run_id", &ChipWorkerNativeRun::run_id)
+        .def_prop_ro("dispatch_id", &ChipWorkerNativeRun::dispatch_id);
 
     nb::enum_<ChipRunPreparationDisposition>(m, "_ChipRunPreparationDisposition")
         .value("VALIDATED_ONLY", ChipRunPreparationDisposition::VALIDATED_ONLY)
