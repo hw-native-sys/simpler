@@ -33,6 +33,7 @@
 #include "aicpu_loader/host/load_aicpu_op.h"
 
 #include <cstddef>
+#include <cstdlib>
 #include <future>
 #include <iostream>
 #include <string>
@@ -585,6 +586,51 @@ int DeviceRunner::prepare_execution(
     execution->launch_aicpu_num = active_aicpu_num;
     rc = prepare_submission_resources(*execution);
     if (rc != 0) return rc;
+    if (execution->scheduler_runtime_mode == SCHEDULER_RUNTIME_MODE_CALENDAR && !execution_mode_latch_.is_kernel() &&
+        execution->caller_stream == nullptr && !execution->caller_owns_submission && stream_aicpu_ != nullptr &&
+        !device_unusable_.load(std::memory_order_acquire) && std::getenv("SIMPLER_SKIP_DEVICE_RUN") == nullptr) {
+        bool idle_sole_owner = false;
+        {
+            std::lock_guard<std::mutex> lk(native_run_mu_);
+            if (active_native_run_count_ == 0 && native_run_observations_.size() == 1) {
+                const void *sole_owner = nullptr;
+                bool reservations_ok = true;
+                for (const NativeRunReservation &res : native_run_reservations_) {
+                    if (res.owner == nullptr) continue;
+                    if (sole_owner != nullptr || res.independent_preparation ||
+                        res.pipeline_slot != execution->pipeline_slot ||
+                        res.identity.run_epoch != execution->identity.run_epoch) {
+                        reservations_ok = false;
+                        break;
+                    }
+                    sole_owner = res.owner;
+                }
+                const auto &obs = *native_run_observations_.begin();
+                idle_sole_owner = reservations_ok && sole_owner != nullptr && !obs.caller_owned &&
+                                  obs.kind == NativeRunObservation::Kind::RunOwner && obs.owner == sole_owner;
+            }
+        }
+        if (idle_sole_owner) {
+            LaunchProgressSink prepublish_sink;
+            try {
+                rc = publish_for_launch(execution->kernel_args, stream_aicpu_, prepublish_sink);
+            } catch (...) {
+                rc = PTO_RUNTIME_ERR_INTERNAL;
+            }
+            if (rc == 0 && prepublish_sink.submitted()) {
+                rc = aclrtSynchronizeStreamWithTimeout(stream_aicpu_, timeout_config_.stream_sync_timeout_ms);
+            }
+            if (rc != 0) {
+                if (prepublish_sink.submitted()) {
+                    // An H2D copy was submitted without a stream-drain proof; enter
+                    // partial-launch device recovery so admission stops and rollback
+                    // quarantines the slot's pinned source and device targets.
+                    recover_device_or_mark_unusable(rc);
+                }
+                return rc;
+            }
+        }
+    }
     prepare_rollback.dismiss();
     *prepared = std::move(execution);
     return 0;

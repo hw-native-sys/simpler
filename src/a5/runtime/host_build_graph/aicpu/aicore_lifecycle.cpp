@@ -157,8 +157,9 @@ int32_t AicoreLifecycle::pre_handshake_init(Runtime *runtime, int32_t aicpu_thre
         lifecycle_start_ = (prior + 2U) & AICORE_LIFECYCLE_GENERATION_MASK;
     }
     // The descriptor's gate tail is device-owned and is not copied from the host.
-    // Clear prior-run releases before any partition can open a register window.
-    std::memset(runtime->get_teardown_gates(), 0, sizeof(AicoreTeardownControl) * core_count_);
+    // Clear the leader partition here and peer partitions at handshake entry before opening any register window.
+    const int32_t leader_hi = aicpu_thread_num > 1 ? static_cast<int32_t>(core_count_ / aicpu_thread_num) : core_count_;
+    std::memset(runtime->get_teardown_gates(), 0, sizeof(AicoreTeardownControl) * leader_hi);
     wmb();
 
     const bool chip_swimlane_enabled = is_chip_swimlane_enabled();
@@ -172,14 +173,20 @@ int32_t AicoreLifecycle::pre_handshake_init(Runtime *runtime, int32_t aicpu_thre
     return 0;
 }
 
-void AicoreLifecycle::handshake_partition(Runtime *runtime, int32_t tidx, int32_t nthreads) {
+void AicoreLifecycle::handshake_partition(
+    Runtime *runtime, int32_t tidx, int32_t nthreads, HandshakeIdleCallback idle_step, void *idle_context
+) {
+    const int32_t lo = static_cast<int32_t>((static_cast<int64_t>(tidx) * core_count_) / nthreads);
+    const int32_t hi = static_cast<int32_t>((static_cast<int64_t>(tidx + 1) * core_count_) / nthreads);
+    if (tidx > 0 && hi > lo) {
+        std::memset(runtime->get_teardown_gates() + lo, 0, sizeof(AicoreTeardownControl) * (hi - lo));
+        wmb();
+    }
     if (regs_base_ == 0) {
         handshake_failed_.store(true, std::memory_order_release);
         return;
     }
     Handshake *handshakes = runtime->get_workers();
-    const int32_t lo = static_cast<int32_t>((static_cast<int64_t>(tidx) * core_count_) / nthreads);
-    const int32_t hi = static_cast<int32_t>((static_cast<int64_t>(tidx + 1) * core_count_) / nthreads);
     const uint32_t physical_core_count = platform_get_physical_cores_count();
     uint64_t *regs = reinterpret_cast<uint64_t *>(regs_base_);
     // This run's identity, latched from KernelArgs at AICPU entry. Non-zero on a
@@ -192,15 +199,14 @@ void AicoreLifecycle::handshake_partition(Runtime *runtime, int32_t tidx, int32_
     const uint64_t timeout_cycles = scheduler_timeout_cycles();
 
     for (int32_t remaining = hi - lo; remaining > 0;) {
+        int32_t progressed = 0;
         for (int32_t i = lo; i < hi; ++i) {
             if (observed[i]) continue;
             Handshake *handshake = &handshakes[i];
-            if (!aicore_report_accepted(handshake, report_epoch)) {
-                SPIN_WAIT_HINT();
-                continue;
-            }
+            if (!aicore_report_accepted(handshake, report_epoch)) continue;
             observed[i] = true;
             --remaining;
+            ++progressed;
             // The accepted epoch/marker load is not an acquire, and the payload
             // loads have no address or data dependency on it, so they need this
             // load-load barrier before reading the report.
@@ -218,6 +224,10 @@ void AicoreLifecycle::handshake_partition(Runtime *runtime, int32_t tidx, int32_
             cores_[i] = {regs[physical_core_id], physical_core_id, handshake->core_type};
             physical_core_ids_[i] = physical_core_id;
         }
+        if (remaining == 0) break;
+        if (progressed == 0 && (idle_step == nullptr || !idle_step(idle_context, runtime, tidx, nthreads))) {
+            SPIN_WAIT_HINT();
+        }
         if (scheduler_watchdog_expired(wait_start, get_sys_cnt_aicpu(), timeout_cycles)) {
             LOG_ERROR("A5 HBG AICore Scheduler handshake timeout thread=%d remaining=%d", tidx, remaining);
             record_lifecycle_timeout(runtime);
@@ -228,21 +238,35 @@ void AicoreLifecycle::handshake_partition(Runtime *runtime, int32_t tidx, int32_
 }
 
 int32_t AicoreLifecycle::validate_discovery() {
+    static_assert(kMaxWorkers <= INT16_MAX);
     bool valid = core_count_ > 0 && !handshake_failed_.load(std::memory_order_acquire);
+    int16_t buckets[128];
+    std::memset(buckets, -1, sizeof(buckets));
+    int16_t chain[kMaxWorkers];
     for (int32_t i = 0; i < core_count_; ++i) {
-        if (cores_[i].reg_addr == 0) {
+        const uint64_t addr = cores_[i].reg_addr;
+        if (addr == 0) {
             valid = false;
             continue;
         }
-        for (int32_t previous = 0; previous < i; ++previous) {
-            if (cores_[previous].reg_addr != cores_[i].reg_addr) continue;
+        const uint32_t slot = static_cast<uint32_t>((addr >> 12) ^ (addr >> 19)) & 127U;
+        int32_t duplicate_of = -1;
+        for (int16_t previous = buckets[slot]; previous >= 0; previous = chain[previous]) {
+            if (cores_[previous].reg_addr == addr) {
+                duplicate_of = previous;
+                break;
+            }
+        }
+        if (duplicate_of >= 0) {
             // A register window has one retirement owner. The duplicate report
             // remains unacknowledged and cannot contribute retirement proof.
-            LOG_ERROR("Duplicate AICore register window reported by workers %d and %d", previous, i);
+            LOG_ERROR("Duplicate AICore register window reported by workers %d and %d", duplicate_of, i);
             cores_[i].reg_addr = 0;
             valid = false;
-            break;
+            continue;
         }
+        chain[i] = buckets[slot];
+        buckets[slot] = static_cast<int16_t>(i);
     }
     if (!valid) {
         // Discovery has joined. These workers have no register window and will
@@ -338,11 +362,11 @@ int32_t AicoreLifecycle::finish_shutdown_partition(int32_t thread_idx, Runtime *
         record_lifecycle_timeout(runtime);
         rc = -SIMPLER_ERROR_SCHEDULER_TIMEOUT;
     }
+    if (count != 0) rmb();
     for (size_t i = 0; i < count; ++i) {
         if (released[i]) {
             Handshake *report = &runtime->get_workers()[core_ids[i]];
             cache_invalidate_range(report, sizeof(*report));
-            rmb();
             // This line is already needed for retirement. Save its endpoints
             // here so the finalizer does not fetch every report a second time.
             work_window.add(report->work_start_cycle, report->work_end_cycle);

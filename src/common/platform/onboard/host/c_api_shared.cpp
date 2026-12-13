@@ -1882,11 +1882,13 @@ cleanup_failed_prepare(OnboardNativeRunContext *state, int execution_rc, bool th
     } catch (...) {
         validation_rc = PTO_RUNTIME_ERR_INTERNAL;
     }
-    // A prepare that failed reached no launch transaction, so it owns no device
-    // work. Its host borrowers are only proven gone when the release above both
-    // returned and succeeded — a throw or a non-zero code leaves them unproven,
-    // which is what keeps this run's blocks out of reuse.
-    note_workspace_fact(state, WorkspaceManager::RunFact::NoDeviceSubmission);
+    // A prepare that failed without poisoning the runner reached no unproven
+    // device submission. If pre-launch H2D publication submitted a copy whose
+    // stream drain could not be proved, `recover_device_or_mark_unusable` has
+    // stopped admission (`!runner->can_accept_run()`), so workspace reclamation
+    // and clean-refusal publication must both be withheld.
+    const bool no_device_submission = runner == nullptr || runner->can_accept_run();
+    if (no_device_submission) note_workspace_fact(state, WorkspaceManager::RunFact::NoDeviceSubmission);
     note_workspace_fact(state, WorkspaceManager::RunFact::CopybackReturned);
     if (validation_rc == 0) note_workspace_fact(state, WorkspaceManager::RunFact::BindingsReleased);
     int resources_rc = 0;
@@ -1942,7 +1944,7 @@ cleanup_failed_prepare(OnboardNativeRunContext *state, int execution_rc, bool th
     state->host_api.urma.retire_queues();
     destroy_native_run_context(state);
     int reclaim_rc = 0;
-    if (thread_attached && validation_rc == 0 && resources_rc == 0) {
+    if (no_device_submission && thread_attached && validation_rc == 0 && resources_rc == 0) {
         try {
             reclaim_rc = runner->reclaim_workspace_obsolete();
         } catch (...) {
@@ -1952,7 +1954,7 @@ cleanup_failed_prepare(OnboardNativeRunContext *state, int execution_rc, bool th
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns, trace_attrs);
     if (validation_rc != 0) return validation_rc;
     if (resources_rc != 0) return resources_rc;
-    publish_released_preparation(state, run_epoch);
+    if (no_device_submission) publish_released_preparation(state, run_epoch);
     return execution_rc != 0 ? execution_rc : reclaim_rc;
 }
 

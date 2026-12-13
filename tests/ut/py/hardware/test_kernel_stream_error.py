@@ -42,7 +42,22 @@ _RESIDENT_OBSERVERS = ["prepare", "launch", "peek", "caller_sync"]
 _RESIDENT_SHAPES = ((4, 2), (1, 0), (7, 0), (7, 2))
 
 
-def _resident_timeout_evidence(logs, *, graph=False):
+def _launched_a5_worker_count(lib, stream):
+    lib.aclrtGetStreamResLimit.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_uint32)]
+    lib.aclrtGetStreamResLimit.restype = ctypes.c_int
+    cube, vector = ctypes.c_uint32(), ctypes.c_uint32()
+    ok = (
+        lib.aclrtGetStreamResLimit(stream, 0, ctypes.byref(cube))
+        == 0
+        == lib.aclrtGetStreamResLimit(stream, 1, ctypes.byref(vector))
+        and min(cube.value, vector.value) > 0
+    )
+    return (min(cube.value, vector.value // 2, 36) if ok else 36) * 3
+
+
+def _resident_timeout_evidence(logs, *, graph=False, worker_count=None):
+    if graph and (type(worker_count) is not int or worker_count < 3 or worker_count % 3 != 0):
+        raise ValueError(f"Graph timeout evidence requires launched A5 worker_count, got {worker_count!r}")
     runtime_errors, progress_timeouts = [], []
     root = logs.resolve()
     for path in sorted(logs.rglob("*.log")):
@@ -60,11 +75,12 @@ def _resident_timeout_evidence(logs, *, graph=False):
                 )
                 if match:
                     observed, target = map(int, match.groups())
-                    # This fixture has one Graph with an entry and an exit
-                    # boundary, and one stalled AIV task. Only the boundary
-                    # reporter can publish credit before the exit releases
-                    # the lanes. The target includes all three lanes per cluster.
-                    if observed in (1, 2) and target > 2 and (target - 2) % 3 == 0:
+                    # This fixture has one Phase-0 Graph materialized before
+                    # START with neither an entry nor a trailing SyncAll
+                    # boundary, and one stalled AIV task. All launched lanes
+                    # contribute to progress_notify, and every idle lane
+                    # publishes its exit credit while the stalled lane does not.
+                    if target == worker_count and observed == target - 1:
                         progress_timeouts.append(item)
             elif _RESIDENT_PROGRESS_TIMEOUT_LOG in line:
                 progress_timeouts.append(item)
@@ -73,12 +89,12 @@ def _resident_timeout_evidence(logs, *, graph=False):
     return runtime_errors + progress_timeouts
 
 
-def _wait_for_resident_timeout_evidence(logs, shape, *, graph=False):
+def _wait_for_resident_timeout_evidence(logs, shape, *, graph=False, worker_count=None):
     started = time.monotonic()
     deadline = started + 5.0
     while True:
         try:
-            evidence = _resident_timeout_evidence(logs, graph=graph)
+            evidence = _resident_timeout_evidence(logs, graph=graph, worker_count=worker_count)
         except (AssertionError, FileNotFoundError):
             evidence = []
         remaining = deadline - time.monotonic()
@@ -286,21 +302,24 @@ def test_resident_timeout_accepts_its_owned_device_status(tmp_path, signature):
 
 
 @pytest.mark.parametrize(
-    "observed,target,outstanding,qualified",
+    "worker_count,observed,target,outstanding,qualified",
     [
-        (1, 110, 0, True),
-        (2, 110, 0, True),
-        (1, 5, 0, True),
-        (0, 1, 0, False),
-        (0, 110, 0, False),
-        (3, 110, 0, False),
-        (110, 110, 0, False),
-        (2, 109, 0, False),
-        (1, 110, 1, False),
+        (108, 107, 108, 0, True),
+        (96, 95, 96, 0, True),
+        (72, 71, 72, 0, True),
+        (3, 2, 3, 0, True),
+        (108, 71, 72, 0, False),
+        (108, 0, 1, 0, False),
+        (108, 0, 108, 0, False),
+        (108, 106, 108, 0, False),
+        (108, 108, 108, 0, False),
+        (108, 1, 110, 0, False),
+        (108, 2, 110, 0, False),
+        (108, 107, 108, 1, False),
     ],
 )
 def test_graph_timeout_requires_its_boundary_and_lane_credit_evidence(
-    tmp_path, observed, target, outstanding, qualified
+    tmp_path, worker_count, observed, target, outstanding, qualified
 ):
     (tmp_path / "device.log").write_text(
         "aicpu_execute: runtime failed with rc=-100\n"
@@ -308,12 +327,27 @@ def test_graph_timeout_requires_its_boundary_and_lane_credit_evidence(
         f"{outstanding} deferred completions outstanding\n"
     )
     if qualified:
-        assert len(_resident_timeout_evidence(tmp_path, graph=True)) == 2
+        assert len(_resident_timeout_evidence(tmp_path, graph=True, worker_count=worker_count)) == 2
         with pytest.raises(AssertionError, match="No calendar progress timeout"):
             _resident_timeout_evidence(tmp_path)
     else:
         with pytest.raises(AssertionError, match="No calendar progress timeout"):
-            _resident_timeout_evidence(tmp_path, graph=True)
+            _resident_timeout_evidence(tmp_path, graph=True, worker_count=worker_count)
+
+
+def test_launched_a5_worker_count_follows_stream_limits_and_platform_cap(tmp_path):
+    def fake_lib(rc0, cube, rc1, vector):
+        def get_limit(_s, kind, out):
+            out._obj.value = cube if kind == 0 else vector
+            return rc0 if kind == 0 else rc1
+
+        return SimpleNamespace(aclrtGetStreamResLimit=get_limit)
+
+    for args, expected in (((0, 36, 0, 72), 108), ((0, 32, 0, 64), 96), ((0, 20, 0, 72), 60), ((1, 0, 0, 72), 108)):
+        assert _launched_a5_worker_count(fake_lib(*args), None) == expected
+    for bad in (None, 110):
+        with pytest.raises(ValueError, match="launched A5 worker_count"):
+            _resident_timeout_evidence(tmp_path, graph=True, worker_count=bad)
 
 
 @pytest.mark.parametrize(
@@ -1046,11 +1080,12 @@ def test_kernel_error_reaches_caller_stream(runtime, error_origin, failure, requ
     if arch == "a5" and runtime == "host_build_graph":
         assert observed["scheduler_runtime_mode"] == 5, observed
         assert observed["scheduler_mode_publish_count"] > 0, observed
+        assert observed["launched_worker_count"] >= 3 and observed["launched_worker_count"] % 3 == 0, observed
         if failure:
             assert observed["resident_timeout_evidence"], _resident_failure_context(
                 logs, result.stdout, result.stderr, records
             )
-            _resident_timeout_evidence(logs, graph=True)
+            _resident_timeout_evidence(logs, graph=True, worker_count=observed["launched_worker_count"])
 
 
 @pytest.mark.requires_hardware
@@ -1224,8 +1259,11 @@ def _probe(arch, runtime, error_origin, device, failure, output):
     started = time.monotonic()
     rc = lib.aclrtSynchronizeStreamWithTimeout(caller, 60000)
     elapsed = time.monotonic() - started
+    worker_count = _launched_a5_worker_count(lib, caller) if calendar_graph else 0
     evidence = (
-        _wait_for_resident_timeout_evidence(Path(os.environ["ASCEND_PROCESS_LOG_PATH"]), (4, 2), graph=True)
+        _wait_for_resident_timeout_evidence(
+            Path(os.environ["ASCEND_PROCESS_LOG_PATH"]), (4, 2), graph=True, worker_count=worker_count
+        )
         if calendar_graph and failure
         else []
     )
@@ -1248,6 +1286,7 @@ def _probe(arch, runtime, error_origin, device, failure, output):
                 "error_origin": error_origin,
                 "scheduler_runtime_mode": mode,
                 "scheduler_mode_publish_count": count,
+                "launched_worker_count": worker_count,
                 "output_marker": marker.value,
                 "observer_seconds": elapsed,
                 "failure": failure,

@@ -219,7 +219,9 @@ private:
 
     void try_consume(TaskSlot slot);
     void dispatch_ready(bool scan_preparable);
-    void dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, bool prepared);
+    void dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, bool prepared, bool active_prepare = false);
+    bool use_active_cohort_prepare(const std::optional<RunId> &run_snapshot, const WorkerThread *worker) const;
+    void release_active_cohort_if_ready(RunId active_run, const NextLevelGroupDispatchResult &group_result);
     void dispatch_preparable_next_level_singles();
     void stage_preparable_run(RunId run_id);
     NextLevelGroupDispatchResult dispatch_next_level_group(const std::optional<RunId> &run_snapshot);

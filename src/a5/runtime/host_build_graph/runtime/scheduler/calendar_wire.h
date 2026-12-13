@@ -93,8 +93,12 @@ struct CalendarRangeHeader {
     uint32_t lanes_offset{0};
     uint32_t boundary_count{0};
     uint32_t boundary_arrivals_offset{0};
+    uint32_t boundary_graphs_offset{0};  // One entry per boundary: 1-based Graph invocation, or 0.
+    uint32_t graph_order_offset{0};      // Graph invocation ranks in phase execution order.
     uint32_t source_bytes{0};
     uint32_t execution_bytes{0};
+    uint32_t initial_graph_invocation{0};  // 1-based Graph invocation at Phase 0, or 0 when Phase 0 is ordinary.
+    uint32_t bootstrap_lane_cut{0};        // Initial lane cut embedded within [0, source_bytes), or 0.
     uint64_t progress_notify{0};
 };
 
@@ -118,7 +122,16 @@ struct CalendarLane {
     uint32_t exit_wait_offset;
     uint32_t exit_wait_count;
     uint32_t flags;
-    uint32_t dispatch_replica_stride{0};  // Ordinary lanes select at entry. Graph rows are bound during assembly.
+    uint32_t dispatch_replica_stride{0};  // Byte stride between per-die/half-die dispatch replicas.
+};
+
+// Host-embedded initial lane prefix descriptor, stored immediately after the
+// CalendarLane table when CalendarRangeHeader::bootstrap_lane_cut != 0.
+struct CalendarLaneBootstrap {
+    uint32_t rows_offset{0};
+    uint32_t diagnostics_offset{0};
+    uint32_t row_count{0};
+    uint32_t range_advance{0};
 };
 
 struct CalendarRowDiagnostics {
@@ -136,6 +149,8 @@ enum : uint16_t {
     // Role 3 is reserved for a lane rendezvous, not a business kernel.
     CALENDAR_EXEC_SYNC_ALL = CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_ROLE_MASK,
     CALENDAR_EXEC_NEXT_SYNC_ALL = 1 << 5,  // The next physical row is a SyncAll control row.
+    // On a SyncAll control row, requires the next phase's Graph invocation to be materialized.
+    CALENDAR_EXEC_SYNC_GRAPH_ENTRY = 1 << 6,
     CALENDAR_EXEC_PREDICATE = 1 << 6,
     CALENDAR_EXEC_FANIN = 1 << 7,
     CALENDAR_EXEC_INPUT_OWNER = 1 << 8,
@@ -154,6 +169,14 @@ __aicore__
 #endif
     inline constexpr bool calendar_row_is_sync_all(uint16_t flags) {
     return (flags & CALENDAR_EXEC_SYNC_ALL) == CALENDAR_EXEC_SYNC_ALL;
+}
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    inline constexpr bool calendar_row_is_graph_entry_sync(uint16_t flags) {
+    return (flags & (CALENDAR_EXEC_SYNC_ALL | CALENDAR_EXEC_SYNC_GRAPH_ENTRY)) ==
+           (CALENDAR_EXEC_SYNC_ALL | CALENDAR_EXEC_SYNC_GRAPH_ENTRY);
 }
 
 inline constexpr bool calendar_row_prefetchable(uint16_t flags) {
@@ -291,11 +314,13 @@ struct CalendarDispatchPatch {
     uint32_t dispatch_replica_stride;
 };
 
-static_assert(sizeof(CalendarRangeHeader) == 72);
+static_assert(sizeof(CalendarRangeHeader) == 88);
 static_assert(std::is_trivially_copyable_v<CalendarRangeHeader> && std::is_standard_layout_v<CalendarRangeHeader>);
 static_assert(sizeof(CalendarRange) == 36);
 static_assert(sizeof(CalendarLane) == 32);
 static_assert(std::is_trivially_copyable_v<CalendarLane> && std::is_standard_layout_v<CalendarLane>);
+static_assert(sizeof(CalendarLaneBootstrap) == 16);
+static_assert(std::is_trivially_copyable_v<CalendarLaneBootstrap> && std::is_standard_layout_v<CalendarLaneBootstrap>);
 static_assert(sizeof(CalendarRowDiagnostics) == 8);
 static_assert(sizeof(CalendarExecutionRow) == 16);
 static_assert(std::is_trivially_copyable_v<CalendarExecutionRow> && std::is_standard_layout_v<CalendarExecutionRow>);

@@ -44,7 +44,7 @@ bool bind_range_calendar(
         if (a5_soc_sram_add_address(notifications[i]) == 0) return false;
         image.store(header.notify_slots_offset + static_cast<uint32_t>(i * sizeof(uint64_t)), notifications[i]);
     }
-    if (header.boundary_count != 0) {
+    if (header.boundary_count != 0 || header.graph_order_offset != 0) {
         if (notifications.empty() || uint64_t{header.boundary_count} + header.worker_count > CALENDAR_COUNT_MASK)
             return false;
         header.progress_notify = notifications.back();

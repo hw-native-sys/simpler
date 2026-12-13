@@ -56,21 +56,19 @@ inline PercounterControl *percounter_control(Runtime *runtime) {
     return reinterpret_cast<PercounterControl *>(address);
 }
 
-inline const uint64_t *percounter_calendar_slots(const CalendarRangeHeader &calendar) {
-    return reinterpret_cast<const uint64_t *>(
-        reinterpret_cast<const uint8_t *>(&calendar) + calendar.notify_slots_offset
-    );
-}
-
 inline uint32_t percounter_read_slot(uint64_t address) {
     return __atomic_load_n(reinterpret_cast<const uint32_t *>(address), __ATOMIC_RELAXED);
 }
 
-inline void percounter_reset_calendar_notifications(const CalendarRangeHeader &calendar) {
-    const auto *slots = percounter_calendar_slots(calendar);
-    cache_invalidate_range(slots, static_cast<size_t>(calendar.notify_slots_count) * sizeof(*slots));
-    for (uint32_t i = 0; i < calendar.notify_slots_count; ++i)
-        *reinterpret_cast<volatile uint32_t *>(slots[i]) = 0;
+inline uint64_t percounter_report_graph_prepare_error(PercounterGraphPrepare &progress, SharedMemoryHeader *header) {
+    const uint64_t error = __atomic_load_n(&progress.error, __ATOMIC_ACQUIRE);
+    if (error == 0) return 0;
+    const uint64_t failed = __atomic_load_n(&progress.error_invocation, __ATOMIC_ACQUIRE);
+    if (failed == UINT64_MAX) LOG_ERROR("A5 HBG: calendar row assembly failed, code=%" PRIu64, error);
+    else if (failed != 0)
+        LOG_ERROR("A5 HBG: Graph invocation %" PRIu64 " failed to prepare, code=%" PRIu64, failed - 1, error);
+    if (header != nullptr) (void)latch_aicore_scheduler_runtime_error(&header->sched_error_code, error);
+    return error;
 }
 
 /**
@@ -81,8 +79,11 @@ inline void percounter_reset_calendar_notifications(const CalendarRangeHeader &c
  * partial bring-up must fail here rather than place lanes on clusters that do
  * not exist.
  */
-inline int32_t
-percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uint64_t scheduler_timeout_cycles) {
+inline int32_t percounter_post_handshake_init(
+    Runtime *runtime, AicoreLifecycle &lifecycle, uint64_t scheduler_timeout_cycles,
+    bool skip_assembly_validation = false, bool skip_barrier_validation = false,
+    uint64_t *bootstrap_bytes_written = nullptr
+) {
     PercounterControl *control = percounter_control(runtime);
     if (control == nullptr || runtime->dev.host_total_tasks < 0) return -1;
 
@@ -92,10 +93,14 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
     uint32_t active[PLATFORM_NUM_DIES]{};
     int32_t aic_count = 0;
     int32_t aiv_count = 0;
+    bool barrier_topology_ordered = true;
     for (int32_t i = 0; i < lifecycle.core_count(); ++i) {
         // A silent core's slot is zero-initialized, so its type reads as AIC.
         // Counting it would make an incomplete cluster look like a whole one.
-        if (!lifecycle.core_reported(i)) continue;
+        if (!lifecycle.core_reported(i)) {
+            barrier_topology_ordered = false;
+            continue;
+        }
         const uint32_t physical = lifecycle.physical_core_id(i);
         const uint32_t cluster = platform_cluster_from_core_id(physical, clusters);
         if (cluster >= PLATFORM_NUM_DIES * PLATFORM_AICORE_PER_DIE) {
@@ -104,9 +109,12 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
         }
         worker_clusters[i] = static_cast<uint8_t>(cluster);
         active[cluster / PLATFORM_AICORE_PER_DIE] |= 1U << (cluster % PLATFORM_AICORE_PER_DIE);
-        if (lifecycle.core_type(i) == CoreType::AIC) {
+        const CoreType reported_type = lifecycle.core_type(i);
+        const CoreType expected_type = static_cast<uint32_t>(i) < clusters ? CoreType::AIC : CoreType::AIV;
+        if (reported_type != expected_type) barrier_topology_ordered = false;
+        if (reported_type == CoreType::AIC) {
             ++aic_count;
-        } else if (lifecycle.core_type(i) == CoreType::AIV) {
+        } else if (reported_type == CoreType::AIV) {
             ++aiv_count;
         } else {
             LOG_ERROR("A5 HBG calendar: core %d reported invalid core type", i);
@@ -153,7 +161,7 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
     auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, offset);
     cache_invalidate_range(calendar, sizeof(*calendar));
     if (calendar->worker_count != static_cast<uint32_t>(aic_count) * PLATFORM_CORES_PER_BLOCKDIM ||
-        !validate_calendar_assembly(control, *calendar) ||
+        (!skip_assembly_validation && !validate_calendar_assembly(control, *calendar, bootstrap_bytes_written)) ||
         !calendar_span<uint64_t>(calendar->notify_slots_offset, calendar->notify_slots_count, calendar->source_bytes)) {
         LOG_ERROR("A5 HBG calendar: invalid execution image or worker topology");
         return -1;
@@ -164,40 +172,22 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
         LOG_ERROR("A5 HBG calendar: invalid run completion notification");
         return -1;
     }
-    if (calendar->barrier_count != 0 || calendar->boundary_count != 0) {
+    if (calendar->barrier_count != 0 || calendar->boundary_count != 0 || control->graph_invocation_count != 0) {
         if (calendar->worker_count != static_cast<uint32_t>(lifecycle.core_count())) {
             LOG_ERROR("A5 HBG calendar: completion barrier group differs from the launch topology");
             return -1;
         }
-        const uint64_t calendar_bytes = control->image_bytes - offset;
-        const uint64_t barrier_offset = calendar->barrier_kinds_offset;
-        const uint64_t barrier_bytes = uint64_t{calendar->barrier_count} * sizeof(CalendarBarrierKind);
-        if (calendar->barrier_count != 0 &&
-            (barrier_offset < sizeof(*calendar) || barrier_offset % alignof(CalendarBarrierKind) != 0 ||
-             barrier_offset > calendar_bytes || barrier_bytes > calendar_bytes - barrier_offset)) {
+        if (!skip_barrier_validation && !validate_calendar_barrier_table_partition(control, *calendar, 0, 1)) {
             LOG_ERROR("A5 HBG calendar: invalid completion barrier table");
             return -1;
         }
-        const auto *kinds =
-            reinterpret_cast<const CalendarBarrierKind *>(reinterpret_cast<const uint8_t *>(calendar) + barrier_offset);
-        cache_invalidate_range(kinds, barrier_bytes);
-        for (uint32_t i = 0; i < calendar->barrier_count; ++i) {
-            if (kinds[i] != CalendarBarrierKind::Cube && kinds[i] != CalendarBarrierKind::Vector &&
-                kinds[i] != CalendarBarrierKind::Mix && kinds[i] != CalendarBarrierKind::CubeToMix &&
-                kinds[i] != CalendarBarrierKind::VectorToMix) {
-                LOG_ERROR("A5 HBG calendar: invalid barrier kind at %u", i);
-                return -1;
-            }
-        }
-        for (int32_t worker = 0; worker < lifecycle.core_count(); ++worker) {
-            const auto type = worker < aic_count ? CoreType::AIC : CoreType::AIV;
-            if (!lifecycle.core_reported(worker) || lifecycle.core_type(worker) != type) {
-                LOG_ERROR("A5 HBG calendar: invalid core %d in the completion barrier topology", worker);
-                return -1;
-            }
+        if (!barrier_topology_ordered) {
+            LOG_ERROR("A5 HBG calendar: invalid core ordering in the completion barrier topology");
+            return -1;
         }
     }
-    percounter_reset_calendar_notifications(*calendar);
+    if (control->graph_invocation_count == 0 && !skip_assembly_validation)
+        percounter_reset_calendar_notifications(*calendar);
     wmb();
     LOG_INFO("A5 HBG calendar: topology %d clusters x %d AIV", aic_count, PLATFORM_AIV_CORES_PER_BLOCKDIM);
     return 0;
@@ -241,7 +231,7 @@ inline uint64_t percounter_progress_fingerprint(const CalendarRangeHeader &calen
  * The prepare record is read without reporting: whatever first found it named
  * the invocation already.
  */
-inline int32_t percounter_settle_run_error(Runtime *runtime) {
+inline int32_t percounter_settle_run_error(Runtime *runtime, bool check_graph_prepare = true) {
     if (runtime == nullptr || runtime->get_gm_sm_ptr() == nullptr) return 0;
     auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
     const int32_t latched = runtime_status_from_error_code(header->sched_error_code.load(std::memory_order_acquire));
@@ -250,8 +240,7 @@ inline int32_t percounter_settle_run_error(Runtime *runtime) {
     if (control == nullptr) return 0;
     cache_invalidate_range(&control->lane_error, sizeof(control->lane_error));
     uint64_t error = control->lane_error;
-    if (error == 0 && control->graph_invocation_count != 0 &&
-        calendar_span<PercounterGraphPrepare>(control->graph_prepare_offset, 1, control->image_bytes)) {
+    if (error == 0 && check_graph_prepare && valid_calendar_graph_prepare_region(control)) {
         const auto *progress = percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
         error = __atomic_load_n(&progress->error, __ATOMIC_ACQUIRE);
     }
@@ -294,6 +283,12 @@ inline int32_t percounter_supervise(
         cache_invalidate_range(counters, control->table_task_count * sizeof(*counters));
     }
     cache_invalidate_range(percounter_calendar_slots(*calendar), calendar->notify_slots_count * sizeof(uint64_t));
+    auto *graph_prepare = control->graph_invocation_count == 0 ?
+                              nullptr :
+                              percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
+    bool prepare_active = graph_prepare != nullptr;
+    uint64_t prepared_tasks = 0;
+    uint64_t written_bytes = 0;
     // Published sink counters stay satisfied for the rest of the run.
     uint64_t resolved = 0;
     uint64_t last_progress = ~uint64_t{0};
@@ -311,6 +306,22 @@ inline int32_t percounter_supervise(
     uint64_t registered = 0;
     uint64_t settled = 0;
     while (true) {
+        uint64_t prepared_delta = 0;
+        uint64_t written_delta = 0;
+        if (prepare_active) {
+            if (timing != nullptr && timing->graph_prepare_start_cycles == 0)
+                timing->graph_prepare_start_cycles = get_sys_cnt_aicpu();
+            prepare_active = calendar_graph_prepare_step(runtime, control, thread_idx, &prepared_delta, &written_delta);
+            prepared_tasks += prepared_delta;
+            written_bytes += written_delta;
+            if (timing != nullptr && (prepared_delta != 0 || written_delta != 0))
+                timing->graph_prepare_end_cycles = get_sys_cnt_aicpu();
+            if (calendar_prepare_failed(*graph_prepare)) {
+                error = percounter_report_graph_prepare_error(*graph_prepare, header);
+                if (error == 0) error = static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS);
+                break;
+            }
+        }
         if (progress_notify != 0) {
             resolved = percounter_read_slot(progress_notify) & CALENDAR_COUNT_MASK;
         } else {
@@ -329,18 +340,23 @@ inline int32_t percounter_supervise(
         // A deferred kernel that returned without its condition met shows up in
         // the registration count before any counter moves, so both are progress.
         const uint64_t progress = resolved + registered + settled;
-        if (service_args_dump() || progress != last_progress) {
+        if (service_args_dump() || prepared_delta != 0 || written_delta != 0 || progress != last_progress) {
             last_progress = progress;
             last_progress_cycles = now;
             scanned = false;
         }
-        if (sinks_done && outstanding == 0) {
+        if (!prepare_active && sinks_done && outstanding == 0) {
             if (timing != nullptr) timing->sinks_observed_cycles = now;
             break;
         }
         if (++error_poll_count == 64) {
             error_poll_count = 0;
             chip_swimlane_aicpu_poll_self_scheduled_cores(thread_idx, aicpu_thread_count, runtime->get_worker_count());
+            if (graph_prepare != nullptr && calendar_prepare_failed(*graph_prepare)) {
+                error = percounter_report_graph_prepare_error(*graph_prepare, header);
+                if (error == 0) error = static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS);
+                break;
+            }
             cache_invalidate_range(&control->lane_error, sizeof(control->lane_error));
             if (control->lane_error != 0) {
                 error = control->lane_error;
@@ -374,13 +390,16 @@ inline int32_t percounter_supervise(
                 break;
             }
         }
-        SPIN_WAIT_HINT();
+        if (!prepare_active) SPIN_WAIT_HINT();
     }
     if (timing != nullptr) {
+        timing->graph_tasks_prepared += prepared_tasks;
+        timing->calendar_bytes_written += written_bytes;
         timing->observe_end_cycles = get_sys_cnt_aicpu();
         cache_flush_range(timing, sizeof(*timing));
     }
     if (error == 0) return 0;
+    if (graph_prepare != nullptr) calendar_abort_pending_graph_prepare(control, *graph_prepare);
     (void)latch_aicore_scheduler_runtime_error(&header->sched_error_code, error);
     const int32_t rc = runtime_status_from_error_code(header->sched_error_code.load(std::memory_order_acquire));
     return rc != 0 ? rc : -1;

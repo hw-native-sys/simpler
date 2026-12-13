@@ -167,7 +167,6 @@ inline bool plan_layout(
         !PERCOUNTER_RESERVE(cluster_count, pto2::resident::AsyncSdmaSubmissionGuard, sdma_guards_offset) ||
         (graph.invocation_count != 0 &&
          (!PERCOUNTER_RESERVE(graph.invocation_count, PercounterGraphInvocation, graph_invocations_offset) ||
-          !PERCOUNTER_RESERVE(1, PercounterGraphPrepare, graph_prepare_offset) ||
           !scheduler_layout_reserve(
               &cursor, graph.templates_bytes, alignof(PercounterGraphTemplate), &next.graph_templates_offset
           ))))
@@ -182,7 +181,8 @@ inline bool plan_layout(
         return false;
     next.upload_size = cursor;
 
-    if (!PERCOUNTER_RESERVE(SCHEDULER_WORKER_CAPACITY, pto2::resident::AsyncGroupData, async_groups_offset) ||
+    if ((graph.invocation_count != 0 && !PERCOUNTER_RESERVE(1, PercounterGraphPrepare, graph_prepare_offset)) ||
+        !PERCOUNTER_RESERVE(SCHEDULER_WORKER_CAPACITY, pto2::resident::AsyncGroupData, async_groups_offset) ||
         !PERCOUNTER_RESERVE(
             SCHEDULER_WORKER_CAPACITY * PERCOUNTER_ASYNC_CAPACITY, DeferredCompletionEntry, async_entries_offset
         ) ||
@@ -392,6 +392,7 @@ inline bool build_tables(
             layout.graph_templates_offset + invocation.template_index * sizeof(PercounterGraphTemplate);
         invocations[rank].shell_task_id = static_cast<uint64_t>(invocation.shell_task_id);
         invocations[rank].body_base = body_id;
+        invocations[rank].task_count = static_cast<uint32_t>(body.tasks.size());
         if (graph_profiles != nullptr) {
             graph_profiles[rank].body_base = body_id;
             graph_profiles[rank].shell_task_id = static_cast<uint64_t>(invocation.shell_task_id);

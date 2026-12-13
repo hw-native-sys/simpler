@@ -100,6 +100,12 @@ struct alignas(64) PercounterGraphTemplate {
     uint64_t task_count;
 };
 
+enum : uint32_t {
+    PERCOUNTER_GRAPH_PREP_UNLOCALIZED = 0,
+    PERCOUNTER_GRAPH_PREP_LOCALIZED = 1,
+    PERCOUNTER_GRAPH_PREP_MATERIALIZED = 2,
+};
+
 // Each invocation owns its preparation record.
 struct alignas(64) PercounterGraphInvocation {
     uint64_t template_offset;
@@ -107,6 +113,11 @@ struct alignas(64) PercounterGraphInvocation {
     uint64_t shell_task_id;
     // Percounter id of body task 0; body task i is `body_base + i`.
     uint64_t body_base;
+    uint32_t task_count;
+    uint32_t next_local_task;
+    uint32_t completed_tasks;
+    uint32_t prep_state;
+    uint32_t entry_boundary;
 };
 static_assert(sizeof(PercounterGraphInvocation) == 64, "a graph invocation owns exactly one cache line");
 static_assert(
@@ -122,14 +133,48 @@ struct alignas(64) PercounterGraphProfile {
 };
 static_assert(sizeof(PercounterGraphProfile) == 64);
 
-// The cursors distribute invocation setup and disjoint body-task chunks.
-struct alignas(64) PercounterGraphPrepare {
-    uint64_t next_invocation;
-    uint64_t next_task;
-    alignas(64) uint64_t error;
-    uint64_t error_invocation;
+inline constexpr uint64_t PERCOUNTER_GRAPH_READY_FAILED = 1;
+inline constexpr uint32_t PERCOUNTER_GRAPH_READY_STEP_SHIFT = 1;
+
+// Each physical cluster polls its own 128-byte L2 sector so at most three local
+// lanes read the same line when checking Graph entry readiness.
+// Encodes `(published_steps << PERCOUNTER_GRAPH_READY_STEP_SHIFT) | failed`.
+struct alignas(128) PercounterGraphReadySector {
+    uint64_t state;
 };
-static_assert(sizeof(PercounterGraphPrepare) == 128);
+static_assert(sizeof(PercounterGraphReadySector) == 128);
+static_assert(
+    std::is_trivially_copyable_v<PercounterGraphReadySector> && std::is_standard_layout_v<PercounterGraphReadySector>
+);
+
+struct PercounterLaneAssemblyCursor {
+    uint32_t range_index;
+    uint32_t row_cursor;
+    uint32_t boundary;
+    uint32_t waits;
+    uint32_t wait_count;
+};
+
+// The cursors distribute segmented lane assembly, invocation localization, body-task chunks and ordered publication.
+struct alignas(128) PercounterGraphPrepare {
+    uint64_t next_localize_step;
+    uint64_t next_bind_step;
+    uint64_t published_step;
+    uint64_t publish_lock;
+    uint64_t scheduled_graph_steps;
+    uint64_t lane_cut_claim;
+    uint32_t assembled_lane_cut;
+    uint32_t completed_lane_workers;
+    uint32_t lane_cut_lock;
+    uint32_t lazy_cursor_base_cut;
+    alignas(64) uint64_t error;
+    uint64_t error_claim;
+    uint64_t error_invocation;
+    uint64_t aborted;
+    uint64_t test_hold_waiter_observed;
+    alignas(64) PercounterLaneAssemblyCursor lane_cursors[SCHEDULER_WORKER_CAPACITY];
+    alignas(128) PercounterGraphReadySector cluster_ready[SCHEDULER_CLUSTER_CAPACITY];
+};
 static_assert(
     std::is_trivially_copyable_v<PercounterGraphPrepare> && std::is_standard_layout_v<PercounterGraphPrepare>
 );
@@ -186,8 +231,6 @@ struct alignas(128) PercounterControl {
     uint64_t graph_prepare_offset;
     uint64_t requires_mix_init;
     uint64_t counters_offset;
-    uint64_t cluster_count;
-    uint64_t aiv_per_cluster;
     uint64_t lane_error;
     uint64_t graph_storage_address;
     uint64_t graph_storage_count;
@@ -206,7 +249,6 @@ struct alignas(128) PercounterControl {
     uint64_t async_run_epoch;
     uint64_t async_completions_offset;
     uint64_t async_completion_capacity;
-    uint64_t scheduler_timeout_cycles;
     uint64_t profiling_level;
     uint64_t profiling_address;
     uint64_t profiling_bytes;
@@ -221,6 +263,7 @@ struct alignas(128) PercounterControl {
     // This cache line occupies padding before the shared AICore counters.
     alignas(64) uint64_t calendar_sample_epoch;
     uint64_t calendar_sample_completed_epoch;
+    uint64_t test_hold_ready_step;  // Set only in the fault test's staged image. Zero disables the hold.
 
     // Allocation precedes the corresponding block's completed publication.
     // Both counters are monotone; equality after all blocks ran permits exit.
@@ -231,7 +274,12 @@ struct alignas(128) PercounterControl {
     // The host upload clears these before either processor starts, including on replay.
     alignas(64) uint32_t rejected_exit[PLATFORM_MAX_CORES];
     alignas(128) UrmaDrainReport urma_drain;
-    alignas(128) uint8_t dispatch_replica_by_worker[PLATFORM_MAX_CORES];
+    // Published by AICPU before START; untouched by AICore Scalar DCache before START
+    // so cached post-START reads observe topology and timeout without extra DCCI or bypass loads.
+    alignas(128) uint64_t cluster_count;
+    uint64_t aiv_per_cluster;
+    uint64_t scheduler_timeout_cycles;
+    uint8_t dispatch_replica_by_worker[PLATFORM_MAX_CORES];
 };
 static_assert(
     offsetof(PercounterControl, async_registered) % 128 == 0,
@@ -245,6 +293,7 @@ static_assert(
 static_assert(offsetof(PercounterControl, urma_drain) % 128 == 0);
 static_assert(offsetof(PercounterControl, urma_drain) / 128 != offsetof(PercounterControl, lane_error) / 128);
 static_assert(offsetof(PercounterControl, urma_drain) / 128 != offsetof(PercounterControl, async_registered) / 128);
+static_assert(offsetof(PercounterControl, cluster_count) % 128 == 0);
 static_assert(std::is_trivially_copyable_v<PercounterControl> && std::is_standard_layout_v<PercounterControl>);
 
 }  // namespace simpler::percounter

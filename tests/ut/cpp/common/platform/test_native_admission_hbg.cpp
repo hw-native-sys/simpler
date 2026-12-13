@@ -1721,6 +1721,50 @@ TEST_F(NativeAdmissionTest, FailedCapturedHbgRtsSubmissionPreservesBackingThroug
     cleanup.dismiss();
 }
 
+TEST_F(NativeAdmissionTest, PoisonedPrepareWithholdsCleanReleaseReceiptAndStopsAdmission) {
+    ASSERT_EXIT(
+        {
+            struct PoisoningPrepareRunner : public Runner {
+                bool fail_with_unproven_dma{false};
+                int prepare_execution(
+                    Runtime &runtime, const CallConfig &config, uint32_t slot, const NativeRunIdentity &identity,
+                    std::unique_ptr<PreparedExecution> *out
+                ) override {
+                    if (fail_with_unproven_dma) {
+                        recover_device_or_mark_unusable(-4333);
+                        return -4333;
+                    }
+                    return Runner::prepare_execution(runtime, config, slot, identity, out);
+                }
+            };
+
+            auto check_poisoned_prepare = [] {
+                PoisoningPrepareRunner runner;
+                Attempt attempt(runner, 0, 9995);
+                attempt.args.tensor(0).address_space = AddressSpace::DEVICE;
+                attempt.args.tensor(0).transfer = TensorTransfer::NONE;
+                ASSERT_EQ(attempt.prepare(), 0);
+                ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+
+                ++attempt.descriptor.run_epoch;
+                runner.fail_with_unproven_dma = true;
+                EXPECT_EQ(attempt.prepare(), -4333);
+                EXPECT_EQ(runner.recovery_calls, 1);
+                EXPECT_FALSE(runner.can_accept_run());
+                // Unproven pre-launch H2D failure must not publish a clean NoDeviceSubmission release receipt.
+                EXPECT_FALSE(attempt.consume_release());
+            };
+            check_poisoned_prepare();
+            // Quarantined workspace backing remains retained rather than recycled without a drain proof.
+            EXPECT_GT(control().bytes, 0u);
+            std::fflush(stdout);
+            std::fflush(stderr);
+            std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0), ""
+    );
+}
+
 #if defined(SIMPLER_TEST_LINKER_WRAP)
 TEST_F(NativeAdmissionTest, FailedHbgPublicationPreservesTheUnprovenBindingReleaseVerdict) {
     ASSERT_EXIT(

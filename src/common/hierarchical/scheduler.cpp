@@ -345,6 +345,8 @@ void Scheduler::run() {
         // existing endpoint-owned work drains but no new slot enters a worker.
         if (dispatch_mode_.load(std::memory_order_acquire) == DispatchMode::RUNNING) {
             dispatch_ready(wake_advanced || drained != 0);
+        } else {
+            cfg_.manager->release_all_active_cohorts();
         }
 
 #if SIMPLER_HOST_STRACE
@@ -513,16 +515,18 @@ void Scheduler::dispatch_ready(bool scan_preparable) {
 
     // Group reservations and every queue pop in one pass belong to the same
     // whole-run FIFO head, even if a completion advances the head mid-pass.
+    NextLevelGroupDispatchResult last_group_result;
     bool group_arrived_between_phases = false;
     do {
-        const NextLevelGroupDispatchResult group_result = dispatch_next_level_group(run_snapshot);
-        update_reservation_stall(group_result);
+        last_group_result = dispatch_next_level_group(run_snapshot);
+        update_reservation_stall(last_group_result);
         if (cfg_.after_group_phase_cb) cfg_.after_group_phase_cb();
         group_arrived_between_phases = dispatch_next_level_singles(
-            group_result.reserved_worker_ids, run_snapshot, group_result.blocked_group_slot == INVALID_SLOT
+            last_group_result.reserved_worker_ids, run_snapshot, last_group_result.blocked_group_slot == INVALID_SLOT
         );
     } while (group_arrived_between_phases);
     dispatch_sub_ready(run_snapshot);
+    if (run_snapshot) release_active_cohort_if_ready(*run_snapshot, last_group_result);
 
     // Publish the active run before staging successors: native endpoint FIFOs
     // order dispatch ids, and an inactive successor cannot lead its predecessor.
@@ -556,7 +560,7 @@ bool claim_for_dispatch(TaskSlotState &s) {
     );
 }
 
-void Scheduler::dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, bool prepared) {
+void Scheduler::dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, bool prepared, bool active_prepare) {
     dispatched_total_.fetch_add(1, std::memory_order_relaxed);
     // The endpoint lane owns publication failure through one terminal callback.
     // Retrying here after that callback starts can duplicate a partially
@@ -564,8 +568,55 @@ void Scheduler::dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, 
     // contract used by ordinary endpoint completions.
     if (prepared) {
         worker->dispatch_prepared(dispatch);
+    } else if (active_prepare) {
+        worker->dispatch_active_prepared(dispatch);
     } else {
         worker->dispatch(dispatch);
+    }
+}
+
+bool Scheduler::use_active_cohort_prepare(const std::optional<RunId> &run_snapshot, const WorkerThread *worker) const {
+    if (!run_snapshot || *run_snapshot == INVALID_RUN_ID || worker == nullptr) return false;
+    if (!worker->caps().supports_cohort_prepare || cfg_.manager->cohort_prepare_worker_count() < 2) return false;
+    return !cfg_.manager->any_sub_busy() && cfg_.ready_sub_queue->empty(*run_snapshot);
+}
+
+void Scheduler::release_active_cohort_if_ready(RunId active_run, const NextLevelGroupDispatchResult &group_result) {
+    if (active_run == INVALID_RUN_ID || cfg_.manager->cohort_prepare_worker_count() < 2) return;
+
+    bool any_awaiting = false;
+    bool all_awaiting_staged = true;
+    bool force_release = cfg_.manager->any_sub_busy() || !cfg_.ready_sub_queue->empty(active_run);
+    bool any_idle_has_queued_ready = false;
+
+    for (int32_t worker_id : cfg_.ready_next_level_queues->worker_ids()) {
+        WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
+        if (worker == nullptr) continue;
+        if (!worker->caps().supports_cohort_prepare) {
+            if (worker->busy()) force_release = true;
+            continue;
+        }
+        const WorkerThread::ActiveCohortStatus status = worker->active_cohort_status();
+        if (status.awaiting_activation && status.run_id == active_run) {
+            any_awaiting = true;
+            if (!status.staged) {
+                all_awaiting_staged = false;
+            } else if (status.disposition == MailboxPreparationDisposition::VALIDATED_ONLY) {
+                force_release = true;
+            }
+        }
+        if (!status.occupied) {
+            const bool reserved =
+                group_result.reserved_worker_ids.find(worker_id) != group_result.reserved_worker_ids.end();
+            if (!reserved && !cfg_.ready_next_level_queues->single_empty(worker_id, active_run)) {
+                any_idle_has_queued_ready = true;
+            }
+        }
+    }
+    if (!any_awaiting) return;
+    if (force_release ||
+        (all_awaiting_staged && (group_result.blocked_group_slot != INVALID_SLOT || !any_idle_has_queued_ready))) {
+        (void)cfg_.manager->activate_active_cohort(active_run);
     }
 }
 
@@ -770,8 +821,15 @@ Scheduler::NextLevelGroupDispatchResult Scheduler::dispatch_next_level_group(con
             commit_group_vectors_locked(s, prepared);
             reset_group_state_locked(s, GroupMemberState::RUNNING);
         }
+        bool cohort_group = group_size >= 2;
+        for (int32_t i = 0; i < group_size && cohort_group; ++i) {
+            cohort_group = use_active_cohort_prepare(run_snapshot, workers[static_cast<size_t>(i)]);
+        }
         for (int32_t i = 0; i < group_size; ++i) {
-            dispatch_claimed(workers[static_cast<size_t>(i)], WorkerDispatch{slot, i}, /*prepared=*/false);
+            dispatch_claimed(
+                workers[static_cast<size_t>(i)], WorkerDispatch{slot, i}, /*prepared=*/false,
+                /*active_prepare=*/cohort_group
+            );
         }
     }
     return {};
@@ -850,7 +908,10 @@ bool Scheduler::dispatch_next_level_singles(
             }
             if (cfg_.before_claim_cb) cfg_.before_claim_cb(slot);
             if (!claim_for_dispatch(s)) continue;
-            dispatch_claimed(worker, WorkerDispatch{slot, 0}, /*prepared=*/false);
+            dispatch_claimed(
+                worker, WorkerDispatch{slot, 0}, /*prepared=*/false,
+                /*active_prepare=*/use_active_cohort_prepare(run_snapshot, worker)
+            );
             break;
         }
     }
