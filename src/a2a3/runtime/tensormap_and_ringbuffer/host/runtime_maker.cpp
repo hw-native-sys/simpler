@@ -129,25 +129,15 @@ extern "C" int peer_cancel_supported_impl(void) { return 1; }
  * arena, orchestrates and dispatches until every task completes, retires the
  * cores, and destroys the runtime context, all across its own span.
  *
- * a2a3 submits every run on one persistent AICPU + AICore stream pair, and the
- * two streams carry different halves of the ordering:
+ * Only a predecessor with a whole-operator boundary can be joined. Its AICPU
+ * stream waits for its own AICore completion after the AICPU payload and
+ * before recording that boundary. The payload must launch before this wait
+ * so it can complete the handshake with the AICore workers.
  *
- *   - The successor's AICore work waits on an *event*: its stream takes
- *     `aclrtStreamWaitEvent` on the predecessor's whole-operator boundary, and
- *     records a proof event immediately behind that wait so the predecessor can
- *     retire its own boundary without awaiting this run's kernels.
- *   - The successor's AICPU op is ordered by the *queue*: a stream is a FIFO,
- *     and the predecessor's AICPU payload, its own-AICore-boundary wait, its
- *     whole-operator marker and its boundary record all sit ahead of it. So the
- *     arena reset cannot be dispatched until the predecessor's own AICore kernel
- *     has ended, which is what the single shared instance needs.
- *
- * That second half is sound only behind a boundary covering both of the
- * predecessor's kernels, and only such a boundary is offered: the own-AICore
- * wait is queued *after* the AICPU payload — the AICPU kernel spins in the
- * handshake until the AICore workers publish, so holding its launch behind its
- * own AICore kernel's end would deadlock the pair — and a predecessor that
- * published no whole-operator boundary is refused as a join target.
+ * The successor's AICPU stream (the caller stream when supplied) waits on
+ * that boundary and records proof of wait consumption. It then records the
+ * entry fork event that the successor's AICore stream waits on. Both kernels
+ * are ordered after the predecessor even when the caller streams differ.
  *
  * The bind cannot rewrite those regions beside a live run either:
  * `prepared_run_config_compatible_impl` below answers yes only on a
