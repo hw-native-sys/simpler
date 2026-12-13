@@ -14,7 +14,7 @@
 #include "../layout.h"
 
 extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return OrchestrationConfig{.expected_arg_count = 3};
+    return OrchestrationConfig{.expected_arg_count = 4};
 }
 
 extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
@@ -22,7 +22,8 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     const int32_t clusters = rt_available_cluster_count();
     const int32_t capacity = args.scalar<int32_t>(0);
     const auto scenario = static_cast<Scenario>(args.scalar<int32_t>(1));
-    const bool mix = scenario == Scenario::Mix;
+    const int32_t waves = args.scalar<int32_t>(2);
+    const bool handoff = scenario == Scenario::WindowHandoff;
     const bool vector = scenario == Scenario::Aiv;
     if (clusters < 2 || clusters > capacity) {
         rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "unexpected cluster count %d", clusters);
@@ -31,7 +32,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
 
     const auto &out = args.tensor(0).ref();
     TaskId side{};
-    if (scenario == Scenario::AicFanin) {
+    if (scenario == Scenario::AicFanin || handoff) {
         CoreTaskArgs task;
         task.add_no_dep(out);
         task.add_scalar(kSideWave);
@@ -42,13 +43,14 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
         side = rt_submit_aiv_task(1, task).task_id();
     }
 
-    MixedKernels kernels;
-    kernels.aic_kernel_id = vector ? INVALID_KERNEL_ID : 0;
-    if (mix || vector) kernels.aiv0_kernel_id = 1;
-    if (mix) kernels.aiv1_kernel_id = 1;
-    const int32_t roles = mix ? kMixRoles : (vector ? kVectorRoles : 1);
     TaskId previous{};
-    for (int32_t wave = 0; wave < kWaveCount; ++wave) {
+    for (int32_t wave = 0; wave < waves; ++wave) {
+        const bool mix = scenario == Scenario::Mix || (handoff && wave > kHandoffWaitWave);
+        MixedKernels kernels;
+        kernels.aic_kernel_id = vector ? INVALID_KERNEL_ID : 0;
+        if (mix || vector) kernels.aiv0_kernel_id = 1;
+        if (mix) kernels.aiv1_kernel_id = 1;
+        const int32_t roles = mix ? kMixRoles : (vector ? kVectorRoles : 1);
         CoreTaskArgs task;
         task.add_no_dep(out);
         task.add_scalar(wave);
@@ -61,7 +63,9 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
         task.launch_spec.set_may_defer(scenario == Scenario::AicDefer && wave == 0);
         const TaskId fanin[] = {previous, side};
         if (wave > 0) {
-            task.set_dependencies(fanin, scenario == Scenario::AicFanin && wave == 1 ? 2 : 1);
+            const bool needs_side =
+                (scenario == Scenario::AicFanin && wave == 1) || (handoff && wave == kHandoffWaitWave);
+            task.set_dependencies(fanin, needs_side ? 2 : 1);
         }
         previous = rt_submit_task(kernels, task).task_id();
         if (wave == 0 && scenario == Scenario::AicDefer) {

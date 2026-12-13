@@ -64,7 +64,9 @@ inline __aicore__ void stamp_wave(__gm__ int64_t *args, int32_t role) {
     const int32_t clusters = args[2];
     const int32_t capacity = args[3];
     const int32_t roles = args[4];
-    const bool vector = static_cast<Scenario>(args[5]) == Scenario::Aiv;
+    const auto scenario = static_cast<Scenario>(args[5]);
+    const bool vector = scenario == Scenario::Aiv;
+    const bool handoff = scenario == Scenario::WindowHandoff;
     const int32_t logical_block = get_block_idx(args);
     const int32_t block = vector ? logical_block / kVectorRoles : logical_block;
     if (vector) role = logical_block % kVectorRoles;
@@ -72,11 +74,13 @@ inline __aicore__ void stamp_wave(__gm__ int64_t *args, int32_t role) {
     auto *wave_data = output + kWaveBase + wave * wave_words;
 
     bool ready = get_block_num(args) == clusters * (vector ? kVectorRoles : 1);
-    if (wave == 1 && roles == 1) ready &= read_slot(output + kSlotWords) == kSideValue;
+    if (handoff ? wave == kHandoffWaitWave : wave == 1 && roles == 1)
+        ready &= read_slot(output + kSlotWords) == kSideValue;
     if (wave > 0) {
         auto *previous = wave_data - wave_words;
+        const int32_t previous_roles = handoff && wave == kHandoffWaitWave + 1 ? 1 : roles;
         for (int32_t peer = 0; peer < clusters; ++peer) {
-            for (int32_t member = 0; member < roles; ++member) {
+            for (int32_t member = 0; member < previous_roles; ++member) {
                 const int32_t observed = read_slot(previous + (peer * kMixRoles + member) * kSlotWords);
                 ready &= observed == stamp_value(wave - 1, peer, member);
             }
@@ -84,7 +88,10 @@ inline __aicore__ void stamp_wave(__gm__ int64_t *args, int32_t role) {
     }
 
     if (wave == 0 && block == 0 && role == 0) write_slot(output, clusters);
-    write_slot(wave_data + (block * kMixRoles + role) * kSlotWords, ready ? stamp_value(wave, block, role) : kBadInput);
+    auto *own = wave_data + (block * kMixRoles + role) * kSlotWords;
+    // Replaying the same row must not silently overwrite a successful stamp.
+    ready &= read_slot(own) == -1;
+    write_slot(own, ready ? stamp_value(wave, block, role) : kBadInput);
 }
 
 }  // namespace full_wave_test

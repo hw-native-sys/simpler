@@ -20,7 +20,7 @@ from simpler_setup import Scalar, SceneTestCase, TaskArgsBuilder, TensorArg, sce
 
 MAX_CLUSTERS = 36
 ROLES = 3
-WAVES = 3
+DEFAULT_WAVES = 3
 SLOT_WORDS = 32
 UNWRITTEN = -1
 
@@ -30,6 +30,7 @@ class Scenario(IntEnum):
     AIC_FANIN = 1
     AIC_DEFER = 2
     AIV = 3
+    WINDOW_HANDOFF = 4
 
 
 @pytest.mark.scheduler_mode("calendar")
@@ -39,7 +40,7 @@ class TestSpmdFullWaveBarrier(SceneTestCase):
         "orchestration": {
             "source": "kernels/orchestration/orchestration.cpp",
             "function_name": "aicpu_orchestration_entry",
-            "signature": [D.INOUT, D.SCALAR, D.SCALAR],
+            "signature": [D.INOUT, D.SCALAR, D.SCALAR, D.SCALAR],
         },
         "incores": [
             {
@@ -62,6 +63,13 @@ class TestSpmdFullWaveBarrier(SceneTestCase):
 
     CASES = [
         {"name": "mix_chain", "platforms": ["a5sim", "a5"], "params": {"scenario": Scenario.MIX}},
+        {"name": "mix_window_8", "platforms": ["a5"], "params": {"scenario": Scenario.MIX, "waves": 8}},
+        {"name": "mix_window_9", "platforms": ["a5"], "params": {"scenario": Scenario.MIX, "waves": 9}},
+        {
+            "name": "window_handoff",
+            "platforms": ["a5"],
+            "params": {"scenario": Scenario.WINDOW_HANDOFF, "waves": 10},
+        },
         {"name": "aiv_chain", "platforms": ["a5sim", "a5"], "params": {"scenario": Scenario.AIV}},
         {
             "name": "aic_chain_with_aiv_fanin",
@@ -75,9 +83,17 @@ class TestSpmdFullWaveBarrier(SceneTestCase):
         },
     ]
 
+    def _run_and_validate_l2(self, worker, callable_obj, case, **kwargs):
+        # The training run records row timings and cannot use call windows.
+        # Exercise the cached calendar even in the default single-round sweep.
+        if "waves" in case["params"] and kwargs.get("rounds", 1) == 1:
+            super()._run_and_validate_l2(worker, callable_obj, case, skip_golden=kwargs.get("skip_golden", False))
+        super()._run_and_validate_l2(worker, callable_obj, case, **kwargs)
+
     def generate_args(self, params):
         scenario = params["scenario"]
-        words = (3 + WAVES * MAX_CLUSTERS * ROLES) * SLOT_WORDS
+        waves = params.get("waves", DEFAULT_WAVES)
+        words = (3 + waves * MAX_CLUSTERS * ROLES) * SLOT_WORDS
         output = torch.full((words,), UNWRITTEN, dtype=torch.int32)
         if scenario == Scenario.AIC_DEFER:
             output[SLOT_WORDS] = 0
@@ -85,10 +101,11 @@ class TestSpmdFullWaveBarrier(SceneTestCase):
             TensorArg("output", output),
             Scalar("capacity", ctypes.c_int32(MAX_CLUSTERS)),
             Scalar("scenario", ctypes.c_int32(scenario)),
+            Scalar("waves", ctypes.c_int32(waves)),
         )
 
     def compute_golden(self, args, params):
-        if params["scenario"] in (Scenario.AIC_FANIN, Scenario.AIC_DEFER):
+        if params["scenario"] in (Scenario.AIC_FANIN, Scenario.AIC_DEFER, Scenario.WINDOW_HANDOFF):
             args.output[SLOT_WORDS] = 41
         if params["scenario"] == Scenario.AIC_DEFER:
             args.output[2 * SLOT_WORDS] = 1
@@ -98,10 +115,13 @@ class TestSpmdFullWaveBarrier(SceneTestCase):
         assert 2 <= clusters <= MAX_CLUSTERS
         expected = golden_args.output
         expected[0] = clusters
-        tiles = expected[3 * SLOT_WORDS :].reshape(WAVES, MAX_CLUSTERS, ROLES, SLOT_WORDS)
+        waves = params.get("waves", DEFAULT_WAVES)
+        tiles = expected[3 * SLOT_WORDS :].reshape(waves, MAX_CLUSTERS, ROLES, SLOT_WORDS)
         stamps = torch.arange(clusters * ROLES, dtype=torch.int32).reshape(clusters, ROLES)
         roles = {Scenario.MIX: ROLES, Scenario.AIV: 2}.get(params["scenario"], 1)
-        for wave in range(WAVES):
+        for wave in range(waves):
+            if params["scenario"] == Scenario.WINDOW_HANDOFF and wave == waves - 1:
+                roles = ROLES
             tiles[wave, :clusters, :roles, 0] = 1000 * (wave + 1) + stamps[:, :roles]
         torch.testing.assert_close(test_args.output, expected, rtol=0, atol=0)
 

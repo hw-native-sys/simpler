@@ -15,9 +15,10 @@
 
 namespace full_wave_test {
 
-enum class Scenario : int32_t { Mix, AicFanin, AicDefer, Aiv };
+enum class Scenario : int32_t { Mix, AicFanin, AicDefer, Aiv, WindowHandoff };
 
-inline constexpr int32_t kWaveCount = 3;
+// Eight plain Cube calls, a Cube call with a separate Vector input, then a MIX entry.
+inline constexpr int32_t kHandoffWaitWave = 8;
 inline constexpr int32_t kMixRoles = 3;
 inline constexpr int32_t kVectorRoles = 2;
 inline constexpr int32_t kSlotWords = 32;
