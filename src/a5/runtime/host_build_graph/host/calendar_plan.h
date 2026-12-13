@@ -742,6 +742,15 @@ inline bool build_static_calendar(
 
     if (costs.empty()) {
         for (uint32_t id = 0; id < tasks.size(); ++id) {
+            // Place a shared Vector input before competing full MIX
+            // waves take every cluster. No dependency is added.
+            if (successors[id].size() > 1 && tasks[id].active_mask == 2 && !tasks[id].sync_start &&
+                tasks[id].can_move_between_phases() && !tasks[id].has_predicate &&
+                std::all_of(successors[id].begin(), successors[id].end(), [&](uint32_t child) {
+                    return tasks[child].can_move_between_phases() &&
+                           calendar_barrier_kind(tasks[child], cluster_count) == CalendarBarrierKind::Mix;
+                }))
+                priority[id] = 1;
             if (successors[id].size() != 1) continue;
             const auto &sink = tasks[successors[id].front()];
             if (prefer_ready_branch(tasks[id], sink, cluster_count)) priority[id] = 1;
