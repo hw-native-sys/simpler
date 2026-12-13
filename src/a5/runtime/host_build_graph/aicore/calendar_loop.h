@@ -1731,6 +1731,20 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             }
         }
 #endif
+#if defined(__DAV_VEC__)
+        // In a plain run with no separate exit or DONE, the next MIX
+        // arrival is the first publication after the output fence. Use
+        // the successor tag already touched by the lookahead.
+        bool next_mix = false;
+        if constexpr (PlainCalls) {
+            if (early_count && barrier_only && !has_barrier && has_successor && cfg.barrier_count) {
+                const auto tag = staged ? batches[selected].calls[0].barriers : row[1].dispatch_and_barriers;
+                next_mix =
+                    !(tag & CALENDAR_MIX_PREFIX) &&
+                    calendar_decode_barrier(tag & CALENDAR_BARRIER_TAG_MASK, false, true) == CalendarBarrierKind::Mix;
+            }
+        }
+#endif
         bool acquire_at_launch = pending_mix_release;
         pending_mix_release = false;
         // Timing slots are enabled across the run. An untimed phase can
@@ -1956,6 +1970,11 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 } else if (has_barrier && completion_barrier() == CalendarBarrierKind::Mix) {
                     percounter_signal_calendar_barrier(CalendarBarrierKind::Mix);
                     completion_signaled = true;
+#if defined(__DAV_VEC__)
+                } else if (next_mix) {
+                    signaled_entry = CalendarBarrierKind::Mix;
+                    percounter_signal_calendar_barrier(signaled_entry);
+#endif
                 }
 #endif
                 publish_completion(true);
@@ -2070,7 +2089,8 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             if (!bound) return false;
         }
 #if !defined(__CPU_SIM)
-        if (cfg.barrier_count != 0 && !task_timing && !args_dump && has_successor) {
+        if (signaled_entry == CalendarBarrierKind::None && cfg.barrier_count != 0 && !task_timing && !args_dump &&
+            has_successor) {
             const auto *next = row + 1;
             const bool inspect_entry = call_prepared ? (next_metadata.flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0 :
                                        PlainCalls    ? (flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR) != 0 :
