@@ -877,6 +877,18 @@ __attribute__((noinline, cold)) __aicore__ CalendarDispatchDecision percounter_d
     return skip_kernel ? CalendarDispatchDecision::Skip : CalendarDispatchDecision::Run;
 }
 
+inline __aicore__ CalendarBarrierKind percounter_calendar_prefix(uint32_t tag, bool cube) {
+    return !cube && (tag & CALENDAR_VECTOR_PREFIX) ? CalendarBarrierKind::Vector : CalendarBarrierKind::Mix;
+}
+
+inline __aicore__ void
+percounter_release_vector(const LaneConfig &cfg, CalendarBarrierKind kind, uint32_t slot, uint32_t sequence) {
+#if !defined(__DAV_CUBE__)
+    if (kind == CalendarBarrierKind::Vector && cfg.cluster_lane == 1)
+        percounter_ssbuf_store_release(&cfg.ssbuf->vector_progress[slot], sequence);
+#endif
+}
+
 struct CalendarSyncState {
     uint32_t count;
     uint32_t received{0};
@@ -1114,12 +1126,13 @@ static inline __aicore__ bool percounter_issue_window(
         }
         const auto &local = calls[i];
         const auto entry = calendar_decode_barrier(local.barriers & CALENDAR_BARRIER_TAG_MASK, cube, true);
+        const auto prefix_kind = percounter_calendar_prefix(local.barriers, cube);
         const bool prefix = (local.barriers & CALENDAR_MIX_PREFIX) && (!cube || entry != CalendarBarrierKind::None);
         const auto exit = calendar_decode_barrier(
             (local.barriers >> CALENDAR_BARRIER_EXIT_SHIFT) & CALENDAR_BARRIER_TAG_MASK, cube, false
         );
         if (entry != CalendarBarrierKind::None && (i != 0 || signaled == CalendarBarrierKind::None))
-            percounter_signal_calendar_barrier(prefix ? CalendarBarrierKind::Mix : entry);
+            percounter_signal_calendar_barrier(prefix ? prefix_kind : entry);
         percounter_ssbuf_store_field(&cfg.lane_context->local.block_idx, static_cast<int32_t>(local.block));
         percounter_ssbuf_store_field(&cfg.lane_context->local.block_num, static_cast<int32_t>(local.blocks));
         CalendarKernelCall call{};
@@ -1128,7 +1141,8 @@ static inline __aicore__ bool percounter_issue_window(
         const auto acquire = [&]() __aicore__ {
             if (prefix) {
                 const auto begin = Trace ? get_sys_cnt_aicore() : 0;
-                percounter_wait_calendar_barrier(CalendarBarrierKind::Mix);
+                percounter_wait_calendar_barrier(prefix_kind);
+                percounter_release_vector(cfg, prefix_kind, CALENDAR_VECTOR_PREFIX_SLOT, first_sequence + i);
                 if constexpr (Trace) {
                     percounter_confirm_l2_wait(cfg, begin, PercounterWaitSource::HardwareBarrier);
                     percounter_l2_interval<true>(cfg, PercounterTaskEventKind::HandoffWaitBarrier, task_entry, begin);
@@ -1138,6 +1152,7 @@ static inline __aicore__ bool percounter_issue_window(
             if (entry != CalendarBarrierKind::None) {
                 const auto begin = Trace ? get_sys_cnt_aicore() : 0;
                 percounter_wait_calendar_barrier(entry);
+                percounter_release_vector(cfg, entry, CALENDAR_VECTOR_ENTRY_SLOT, first_sequence + i);
                 if constexpr (Trace) {
                     if (prefix) {
                         percounter_confirm_l2_wait(cfg, begin, PercounterWaitSource::HardwareBarrier);
@@ -1170,6 +1185,7 @@ static inline __aicore__ bool percounter_issue_window(
                 // intervals share this exact instruction boundary.
                 const auto wait = Trace ? get_sys_cnt_aicore() : 0;
                 percounter_wait_calendar_barrier(exit);
+                percounter_release_vector(cfg, exit, CALENDAR_VECTOR_EXIT_SLOT, first_sequence + i);
                 if constexpr (Trace) {
                     const auto end = get_sys_cnt_aicore();
                     auto &out =
@@ -1610,6 +1626,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
         // still contain a required receive even if another phase is timed.
         if ((flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0 && cfg.barrier_count != 0) {
             uint64_t barrier_begin = percounter_l2_begin<compact_l2>(cfg);
+            const auto prefix_kind = percounter_calendar_prefix(dispatch_and_barriers, cube);
             const bool prefix = (dispatch_and_barriers & CALENDAR_MIX_PREFIX) != 0;
             const auto entry_kind =
                 calendar_decode_barrier(dispatch_and_barriers & CALENDAR_BARRIER_TAG_MASK, cube, true);
@@ -1618,11 +1635,12 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 percounter_wait_calendar_barrier(signaled_entry);
                 signaled_entry = CalendarBarrierKind::None;
             } else if (!percounter_advance_calendar_barrier(
-                           cfg, prefix ? CalendarBarrierKind::Mix : entry_kind, row_task_id(), blocks
+                           cfg, prefix ? prefix_kind : entry_kind, row_task_id(), blocks
                        )) {
                 return false;
             }
             if (prefix) {
+                percounter_release_vector(cfg, prefix_kind, CALENDAR_VECTOR_PREFIX_SLOT, sequence_base + row_ordinal);
                 percounter_confirm_l2_wait(cfg, barrier_begin, PercounterWaitSource::HardwareBarrier);
                 percounter_l2_interval<compact_l2>(
                     cfg, PercounterTaskEventKind::HandoffWaitBarrier, entry, barrier_begin
@@ -1630,6 +1648,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 barrier_begin = percounter_l2_begin<compact_l2>(cfg);
                 if (!percounter_advance_calendar_barrier(cfg, entry_kind, row_task_id(), blocks)) return false;
             }
+            percounter_release_vector(cfg, entry_kind, CALENDAR_VECTOR_ENTRY_SLOT, sequence_base + row_ordinal);
             // The row already carries the exact interval for a single HWTS wait.
             // With another input check, retain the separate HWTS event as well.
             if (compact_l2 && !prefix && wait_count == 0 && !joined &&
@@ -1680,7 +1699,20 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             }
             return reinterpret_cast<const __gm__ CalendarWait *>(image + dispatch->waits_offset);
         };
-        if ((flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0) {
+        if (cube && (flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0) {
+            const uint32_t slot = mix_delta >> CALENDAR_VECTOR_SLOT_SHIFT;
+            const uint32_t position = mix_delta & ((1U << CALENDAR_VECTOR_SLOT_SHIFT) - 1);
+            if (slot > CALENDAR_VECTOR_EXIT_SLOT || wait_count || !position) {
+                percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, percounter_order_task_id(entry));
+                return false;
+            }
+            const uint64_t begin = percounter_l2_clock();
+            if (!percounter_calendar_wait(cfg, [&]() __aicore__ {
+                    return percounter_ssbuf_load_field(&cfg.ssbuf->vector_progress[slot]) >= sequence_base + position;
+                }))
+                return false;
+            percounter_confirm_l2_wait(cfg, begin, PercounterWaitSource::VectorProgress);
+        } else if ((flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0) {
             if (wait_count != 0) {
                 percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, percounter_order_task_id(entry));
                 return false;
@@ -1914,6 +1946,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             if (!pending_mix_release) {
                 const auto begin = percounter_l2_begin<compact_l2>(cfg);
                 percounter_wait_calendar_barrier(kind);
+                percounter_release_vector(cfg, kind, CALENDAR_VECTOR_EXIT_SLOT, sequence_base + row_ordinal);
                 percounter_l2_interval<compact_l2>(cfg, PercounterTaskEventKind::HandoffWaitBarrier, entry, begin);
             }
             if (!bound) return false;
@@ -1929,7 +1962,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                     call_prepared ? next_metadata.dispatch_and_barriers : next->dispatch_and_barriers;
                 const auto kind = calendar_decode_barrier(tagged & CALENDAR_BARRIER_TAG_MASK, cube, true);
                 if (kind != CalendarBarrierKind::None) {
-                    signaled_entry = (tagged & CALENDAR_MIX_PREFIX) ? CalendarBarrierKind::Mix : kind;
+                    signaled_entry = (tagged & CALENDAR_MIX_PREFIX) ? percounter_calendar_prefix(tagged, cube) : kind;
                     percounter_signal_calendar_barrier(signaled_entry);
                 } else if (!PlainCalls || call_prepared) {
                     // The prefetch hint can also denote sync-start without an entry barrier.

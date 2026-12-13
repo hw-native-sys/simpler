@@ -119,6 +119,9 @@ void append_wait_observation(std::ostringstream &output, const PercounterWaitObs
     case PercounterWaitSource::DirectCounter:
         name = "direct_cnt_notify";
         break;
+    case PercounterWaitSource::VectorProgress:
+        name = "ssbuf_vector_progress";
+        break;
     case PercounterWaitSource::MixRelease:
         name = "ssbuf_mix_release";
         break;

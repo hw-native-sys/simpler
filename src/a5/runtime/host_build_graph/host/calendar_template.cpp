@@ -248,10 +248,16 @@ bool emit_template(
                 }
                 image.uses_cluster_input_share = true;
             }
+            if (cube && !result.partial.empty() && result.partial[i].vector_token) {
+                if (mix_delta || wait_count || row.local_join != CALENDAR_NO_JOIN) return false;
+                flags |= CALENDAR_EXEC_INPUT_FOLLOWER;
+                mix_delta = result.partial[i].vector_token;
+                image.uses_cluster_input_share = true;
+            }
             if (mix_delta == 0) flags |= CALENDAR_EXEC_ZERO_MIX_DELTA;
             if (wait_count != 0 && paced_rows[i]) flags |= CALENDAR_EXEC_PACED_WAIT;
             // A cluster follower can fall back to its producer's original DONE wait.
-            if (wait_count != 0 || (flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0) {
+            if (wait_count != 0 || (!cube && (flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0)) {
                 result.polls_task_fanins[task] = true;
                 if (waits.has_inline_wait(task)) flags |= CALENDAR_EXEC_INLINE_WAIT;
             }
@@ -264,7 +270,9 @@ bool emit_template(
             uint32_t dispatch = binding * sizeof(CalendarDispatch);
             if (cube && progress[i] != 0) dispatch |= CALENDAR_CUBE_PROGRESS;
             if (!result.partial.empty() && result.partial[i].prefix >= 0) {
-                if (next_barrier() != CalendarBarrierKind::Mix) return false;
+                const auto prefix = next_barrier();
+                if (!cube && prefix == CalendarBarrierKind::Vector) dispatch |= CALENDAR_VECTOR_PREFIX;
+                else if (prefix != CalendarBarrierKind::Mix) return false;
                 dispatch |= CALENDAR_MIX_PREFIX;
             }
             if ((flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0 && !encode_barrier(true, dispatch)) return false;

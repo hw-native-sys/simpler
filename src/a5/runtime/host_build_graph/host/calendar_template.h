@@ -42,9 +42,11 @@ struct RangeCalendarTemplate {
     std::vector<bool> exit_barriers;
     // Producer whose HWTS generation this physical row participates in.
     struct PartialWave {
-        int32_t prefix{-1};  // Additional MIX generation before this entry.
+        int32_t prefix{-1};  // Additional generation before this entry.
         int32_t entry{-1};
         int32_t exit{-1};
+        int32_t vector_source{-1};
+        uint32_t vector_token{0};
     };
     std::vector<PartialWave> partial;
     std::vector<int32_t> barrier_predecessors;

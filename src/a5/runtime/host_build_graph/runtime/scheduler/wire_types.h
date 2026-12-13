@@ -45,9 +45,12 @@ struct alignas(64) PercounterSsbufRegion {
     PercounterMixSignal mix;
     volatile uint32_t start[PLATFORM_AIV_CORES_PER_BLOCKDIM];
     volatile uint32_t cube_progress;
+    // AIV0 publishes its one-based local row after the corresponding
+    // hardware wait. One row may cross several distinct generations.
+    volatile uint32_t vector_progress[3];
     uint8_t reserved
         [PERCOUNTER_CONTEXT_SSBUF_OFFSET - PERCOUNTER_SSBUF_REGION_OFFSET - sizeof(PercounterMixSignal) -
-         sizeof(start) - sizeof(cube_progress)];
+         sizeof(start) - sizeof(cube_progress) - sizeof(vector_progress)];
     PercounterInvocationContextSlot contexts[PLATFORM_CORES_PER_BLOCKDIM];
 };
 static_assert(sizeof(PercounterSsbufRegion) <= PERCOUNTER_SSBUF_REGION_SIZE);

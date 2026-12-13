@@ -744,7 +744,8 @@ void add_partial_barriers(
                 if (i <= table.indexes[w] || i >= table.indexes[w + 1] || i < last_row[w] ||
                     !ordered(percounter_order_task_id(table.rows[i].entry), t) ||
                     (bounds[i - 1].exit && bounds[i].entry && !bounds[i].can_append &&
-                     !(kind == CalendarBarrierKind::Mix && bounds[i].can_prepend))) {
+                     !((kind == CalendarBarrierKind::Mix || kind == CalendarBarrierKind::Vector) &&
+                       bounds[i].can_prepend))) {
                     return false;
                 }
                 first = std::max({first, bounds[i - 1].after, last_slot[w]});
@@ -752,8 +753,8 @@ void add_partial_barriers(
             }
             return first <= last;
         };
-        // A Vector-only barrier leaves every Cube consumer polling DONE.
-        // Include the Cube workers if their calendars prove the same cut.
+        // Prefer a shared hardware generation when Cube workers can
+        // participate without delaying an independent call.
         const bool cross = vector && std::any_of(sinks[t].begin(), sinks[t].end(), [&](auto id) {
                                return phase.tasks[id].active_mask == 1;
                            });
@@ -787,9 +788,37 @@ void add_partial_barriers(
             last_row[w] = i;
             last_slot[w] = first;
         }
+        // All Vector workers acquire the same hardware cut. A pure Cube
+        // consumer can take this proof from AIV0 in its own cluster. The
+        // sender must publish before it starts the following call.
+        const auto follow_vector = [&](uint32_t sink) {
+            const auto &task = phase.tasks[sink];
+            if (kind != CalendarBarrierKind::Vector || task.active_mask != 1 || task.sync_start ||
+                phase.fanins[sink].size() != 1 || phase.fanins[sink][0] != static_cast<int32_t>(t) ||
+                blocks[sink].empty())
+                return false;
+            // A phase's one-based row ordinals fit below the two tag
+            // bits because the whole row array uses a 32-bit byte offset.
+            static_assert(UINT32_MAX / sizeof(CalendarExecutionRow) < (1U << CALENDAR_VECTOR_SLOT_SHIFT));
+            for (const auto &[worker, row] : blocks[sink]) {
+                const auto owner = clusters + PLATFORM_AIV_CORES_PER_BLOCKDIM * worker;
+                const auto cut = next[owner];
+                const auto &entry = table.partial[cut];
+                const bool at_exit = table.partial[cut - 1].exit == static_cast<int32_t>(t);
+                const auto slot = at_exit                                 ? CALENDAR_VECTOR_EXIT_SLOT :
+                                  entry.prefix == static_cast<int32_t>(t) ? CALENDAR_VECTOR_PREFIX_SLOT :
+                                                                            CALENDAR_VECTOR_ENTRY_SLOT;
+                const auto position = cut - table.indexes[owner] + (at_exit ? 0U : 1U);
+                auto &consumer = table.partial[row];
+                consumer.vector_source = static_cast<int32_t>(t);
+                consumer.vector_token = (slot << CALENDAR_VECTOR_SLOT_SHIFT) | position;
+            }
+            return true;
+        };
         if (table.barrier_inputs.empty()) table.barrier_inputs.resize(tasks);
         for (auto sink : sinks[t])
-            if (kind != CalendarBarrierKind::Vector || phase.tasks[sink].active_mask == 2 || relay_to_cube(t, sink))
+            if (kind != CalendarBarrierKind::Vector || phase.tasks[sink].active_mask == 2 || relay_to_cube(t, sink) ||
+                follow_vector(sink))
                 table.barrier_inputs[sink].push_back(t);
         insertions[first].push_back(kind);
     }

@@ -575,13 +575,14 @@ TEST(CalendarPhases, IdleClusterCrossesTwoPartialMixBarriersBeforeItsNextCall) {
 
 TEST(CalendarPhases, PartialVectorExitNeedsAProvenBoundaryOnEveryWorker) {
     // V0,V1 run the producer. V2,V3 can arrive after its predecessor
-    // only when both following tasks depend on that producer.
+    // only when both following tasks depend on that producer. C0 can
+    // then use V0's local exit instead of reading the global counter.
     for (bool independent : {false, true}) {
-        std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {1}};
+        std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {1}, {1}};
         if (independent) fanins[3] = {0};
         auto tasks = cube_tasks(fanins);
         const uint32_t counts[] = {2, 2, 3, 1};
-        for (size_t t = 0; t < tasks.size(); ++t) {
+        for (size_t t = 0; t < 4; ++t) {
             tasks[t].active_mask = 2;
             tasks[t].core_type_index = 1;
             tasks[t].block_num = counts[t];
@@ -591,7 +592,9 @@ TEST(CalendarPhases, PartialVectorExitNeedsAProvenBoundaryOnEveryWorker) {
         ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
         const auto &phase = phases.front();
         CalendarPlan plan;
-        plan.indices = {0, 0, 0, 2, 4, 6, 8};
+        plan.indices = {0, 1, 1, 3, 5, 7, 9};
+        plan.rows.push_back({percounter_order_entry(4, 0, 1), CALENDAR_NO_JOIN});
+        plan.logical_row_by_packed.push_back(8);
         for (uint32_t lane = 0; lane < 4; ++lane) {
             const auto add = [&](uint32_t task, uint32_t block) {
                 plan.rows.push_back({percounter_order_entry(task, block, counts[task]), CALENDAR_NO_JOIN});
@@ -606,10 +609,17 @@ TEST(CalendarPhases, PartialVectorExitNeedsAProvenBoundaryOnEveryWorker) {
         const auto &layout = prepared.layout;
         if (independent) {
             EXPECT_TRUE(layout.partial.empty());
+            EXPECT_NE(prepared.row(0).wait_count, 0U);
             EXPECT_FALSE(layout.barrier_waits.task_fanins[2].empty());
         } else {
             ASSERT_EQ(layout.partial.size(), plan.rows.size());
-            for (uint32_t row : {0, 2, 4, 6}) {
+            const auto follower = prepared.row(0);
+            EXPECT_TRUE(prepared.uses_cluster_input_share);
+            EXPECT_NE(follower.flags & CALENDAR_EXEC_INPUT_FOLLOWER, 0U);
+            EXPECT_EQ(follower.wait_count, 0U);
+            EXPECT_EQ(follower.mix_delta, (CALENDAR_VECTOR_EXIT_SLOT << CALENDAR_VECTOR_SLOT_SHIFT) | 1U);
+            EXPECT_EQ(calendar_resolve_row(follower, 256, 512).mix_delta, follower.mix_delta);
+            for (uint32_t row : {1, 3, 5, 7}) {
                 EXPECT_EQ(layout.partial[row].exit, 1);
                 EXPECT_NE(prepared.row(row).flags & CALENDAR_EXEC_COMPLETION_BARRIER, 0U);
             }

@@ -164,6 +164,8 @@ enum : uint16_t {
     CALENDAR_EXEC_PREDICATE = 1 << 6,
     CALENDAR_EXEC_FANIN = 1 << 7,
     CALENDAR_EXEC_INPUT_OWNER = 1 << 8,
+    // A Vector follows its sibling. A Cube follows the published
+    // Vector barrier position in its own cluster.
     CALENDAR_EXEC_INPUT_FOLLOWER = 1 << 9,
     CALENDAR_EXEC_INLINE_WAIT = 1 << 10,  // The sole wait is stored in this row's dispatch.
     // The next business row is an unconditional synchronized call.
@@ -298,6 +300,12 @@ inline constexpr uint32_t CALENDAR_CUBE_LATE_RELEASE = 1U << 4;
 inline constexpr uint32_t CALENDAR_MIX_PREFIX = 1U << 4;
 // A pure Cube publishes its local row ordinal after returning from the call.
 inline constexpr uint32_t CALENDAR_CUBE_PROGRESS = 1U << 5;
+// On Vector lanes bit 5 qualifies the prefix as a Vector generation.
+inline constexpr uint32_t CALENDAR_VECTOR_PREFIX = 1U << 5;
+inline constexpr uint32_t CALENDAR_VECTOR_SLOT_SHIFT = 30;
+inline constexpr uint32_t CALENDAR_VECTOR_PREFIX_SLOT = 0;
+inline constexpr uint32_t CALENDAR_VECTOR_ENTRY_SLOT = 1;
+inline constexpr uint32_t CALENDAR_VECTOR_EXIT_SLOT = 2;
 inline constexpr uint32_t CALENDAR_DISPATCH_OFFSET_MASK = ~(static_cast<uint32_t>(alignof(CalendarDispatch)) - 1);
 static_assert((CALENDAR_DISPATCH_OFFSET_MASK & (CALENDAR_CUBE_LATE_RELEASE | CALENDAR_CUBE_PROGRESS)) == 0);
 
