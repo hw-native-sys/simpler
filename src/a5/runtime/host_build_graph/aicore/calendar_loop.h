@@ -1301,6 +1301,10 @@ static inline __aicore__ bool percounter_execute_call_window(
                     (flags & CALENDAR_EXEC_COMPLETION_BARRIER) ||
                     (!start->wait_count && !(flags & CALENDAR_EXEC_INPUT_FOLLOWER)))
                     return;
+                // The intervening input row is still interpreted separately.
+                // Fetch its dispatch line along with the following run.
+                const auto offset = calendar_dispatch_offset(start->dispatch_and_barriers);
+                dc_preload(reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ uint8_t *>(base) + offset), 0);
                 ++start;
                 --length;
                 ++skip;
