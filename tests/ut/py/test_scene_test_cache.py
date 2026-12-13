@@ -176,7 +176,8 @@ def _configure_fake_compilation(monkeypatch, tmp_path):
     pto_isa_root = tmp_path / "pto-isa"
     (pto_isa_root / "include" / "pto").mkdir(parents=True)
     monkeypatch.setattr("simpler_setup.kernel_compiler.KernelCompiler", _FakeKernelCompiler)
-    monkeypatch.setattr("simpler_setup.pto_isa.ensure_pto_isa_root", lambda: str(pto_isa_root))
+    monkeypatch.setattr("simpler_setup.pto_isa.get_pto_isa_clone_path", lambda: pto_isa_root)
+    monkeypatch.setattr("simpler_setup.pto_isa._is_pristine_at_commit", lambda *args, **kwargs: True)
     monkeypatch.setattr(scene_test_cache, "KERNEL_CACHE_DIR", tmp_path / "cache")
     _FakeKernelCompiler.cache_schema = 1
     _FakeKernelCompiler.orchestration_compiles = 0
@@ -249,6 +250,65 @@ def test_callable_key_reuses_precomputed_incore_keys(monkeypatch, tmp_path):
     assert [Path(source).name for source, _include_dirs in captured["units"]] == ["orchestration.cpp"]
     assert len(captured["metadata"]["incores"]) == 1
     assert len(captured["metadata"]["incores"][0]["artifact_key"]) == 64
+
+
+def test_cache_only_never_compiles_on_a_miss(monkeypatch, tmp_path):
+    _configure_fake_compilation(monkeypatch, tmp_path)
+    spec, header = _cacheable_spec(tmp_path)
+    args = (spec, "a5sim", "host_build_graph", ("TestScene", "a5sim", "host_build_graph", "pin"))
+    with pytest.raises(RuntimeError, match="scene_test_compile"):
+        compile_chip_callable_spec(*args, cache_only=True)
+    assert _FakeKernelCompiler.orchestration_compiles == _FakeKernelCompiler.incore_compiles == 0
+    assert not (tmp_path / "cache").exists()
+
+    prepared = compile_chip_callable_spec(*args)
+    clear_compile_cache()
+    loaded = compile_chip_callable_spec(*args, cache_only=True)
+    assert loaded.binary_size == prepared.binary_size
+    assert loaded.child(0).binary_size == prepared.child(0).binary_size
+
+    header.write_text("constexpr int VALUE = 2;\n")
+    with pytest.raises(RuntimeError, match="scene_test_compile"):
+        compile_chip_callable_spec(*args, cache_only=True)
+    assert _FakeKernelCompiler.orchestration_compiles == _FakeKernelCompiler.incore_compiles == 1
+
+
+def test_cache_only_fails_while_precompiler_holds_entry_lock(monkeypatch, tmp_path):
+    _configure_fake_compilation(monkeypatch, tmp_path)
+    spec, _ = _cacheable_spec(tmp_path)
+    args = (spec, "a5sim", "host_build_graph", ("TestScene", "a5sim", "host_build_graph", "pin"))
+    compiling, release = Event(), Event()
+    compile_orchestration = _FakeKernelCompiler.compile_orchestration
+
+    def hold_compilation(self, runtime, source):
+        compiling.set()
+        assert release.wait(timeout=15)
+        return compile_orchestration(self, runtime, source)
+
+    monkeypatch.setattr(_FakeKernelCompiler, "compile_orchestration", hold_compilation)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        producer = pool.submit(compile_chip_callable_spec, *args)
+        try:
+            assert compiling.wait(timeout=5)
+            reader = pool.submit(compile_chip_callable_spec, *args, cache_only=True)
+            with pytest.raises(RuntimeError, match="scene_test_compile"):
+                reader.result(timeout=5)
+        finally:
+            release.set()
+        assert producer.result().child_count == 1
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_cache_only_rejects_unprepared_isa_without_cloning(monkeypatch, tmp_path, missing):
+    _configure_fake_compilation(monkeypatch, tmp_path)
+    spec, _ = _cacheable_spec(tmp_path)
+    if missing:
+        (tmp_path / "pto-isa").rename(tmp_path / "unavailable")
+    monkeypatch.setattr("simpler_setup.pto_isa._is_pristine_at_commit", lambda *args, **kwargs: False)
+    monkeypatch.setattr("simpler_setup.pto_isa._clone", lambda *args, **kwargs: pytest.fail("unexpected clone"))
+    with pytest.raises(OSError, match="PTO-ISA"):
+        compile_chip_callable_spec(spec, "a5sim", "host_build_graph", ("missing",), cache_only=True)
+    assert not (tmp_path / ".pto-isa.lock").exists()
 
 
 def test_compile_cache_survives_session_cache_clear(monkeypatch, tmp_path):

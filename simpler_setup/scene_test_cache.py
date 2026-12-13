@@ -299,7 +299,8 @@ def _load_bytes(
     return raw if manifest == _binary_manifest(key, raw, version) else None
 
 
-def _load(key: str):
+def load_cached_callable(key: str):
+    """Read a published callable without waiting for a writer or modifying the cache."""
     _entry, binary_path, manifest_path = _entry_paths(key)
     raw = _load_bytes(key, binary_path, manifest_path, _CACHE_VERSION)
     if raw is None:
@@ -430,7 +431,7 @@ def _entry_lock(key: str):
 
 def get_or_compile(key: str, compile_fn: Callable[[], Any]):
     """Load one ``ChipCallable`` or compile and atomically publish it."""
-    cached = _load(key)
+    cached = load_cached_callable(key)
     if cached is not None:
         _touch(key)
         logger.info("[SceneTestCache] hit: %s", key[:12])
@@ -439,7 +440,7 @@ def get_or_compile(key: str, compile_fn: Callable[[], Any]):
     with _entry_lock(key) as lock_file:
         if lock_file is None:
             return compile_fn()
-        cached = _load(key)
+        cached = load_cached_callable(key)
         if cached is not None:
             _touch(key)
             logger.info("[SceneTestCache] hit after wait: %s", key[:12])

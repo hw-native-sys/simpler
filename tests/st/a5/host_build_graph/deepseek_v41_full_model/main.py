@@ -101,7 +101,7 @@ def timing_report(path, devices, rounds):
     report = {}
     for index, metric in enumerate(("host_wall_us", "device_wall_us", "aicore_wall_us")):
         per_rank = [[values[index] for _, values in sorted(samples[device_id])] for device_id in devices]
-        slowest = [max(values) for values in zip(*per_rank, strict=True)]
+        slowest = [max(values) for values in zip(*per_rank)]
         report[metric] = {
             "per_rank": per_rank,
             "slowest_rank_each_round": slowest,

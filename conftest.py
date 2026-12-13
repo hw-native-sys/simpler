@@ -59,7 +59,7 @@ from simpler_setup import test_coverage as _test_coverage  # noqa: E402
 from simpler_setup import test_environments as _test_environments  # noqa: E402
 from simpler_setup.log_config import DEFAULT_LOG_LEVEL, configure_logging  # noqa: E402
 from simpler_setup.platform_info import ARCHS  # noqa: E402
-from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: E402
+from simpler_setup.pto_isa import ensure_pto_isa_root, prepared_pto_isa_root  # noqa: E402
 from simpler_setup.scene_test import (  # noqa: E402
     SceneTestLevel,
     clear_compile_cache,
@@ -663,6 +663,23 @@ def _configure_ascend_logs(config) -> None:
     config.add_cleanup(patch.undo)
 
 
+def _prepare_session_pto_isa(config) -> None:
+    """A5 queue jobs consume the checkout prepared before device allocation."""
+    required = config.getoption("--require-pto-isa")
+    allocated = config.getoption("--platform") == "a5" and os.environ.get("TASK_DEVICE")
+    if allocated and not required:
+        return
+    try:
+        if allocated:
+            prepared_pto_isa_root()
+        else:
+            ensure_pto_isa_root(verbose=True)
+    except OSError as e:
+        if required:
+            pytest.exit(f"PTO-ISA required but unavailable: {e}", returncode=pytest.ExitCode.USAGE_ERROR)
+        print(f"[pytest] PTO-ISA pre-clone skipped: {e}", file=sys.stderr)
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
     """Register custom markers and apply global config."""
@@ -744,24 +761,7 @@ def pytest_configure(config):
     log_level = config.getoption("--log-level", default=None)
     configure_logging(log_level or DEFAULT_LOG_LEVEL)
 
-    # Pre-clone / refresh PTO-ISA up front so scene-test children inherit the
-    # pinned managed checkout resolved from pto_isa.pin.
-    # Pre-clone is an optimization, not a requirement: jobs that don't actually
-    # need PTO-ISA (e.g. pytest tests/ut on a runner without SSH keys) must not
-    # be aborted when the eager clone fails. If an actual scene test later needs
-    # PTO-ISA, scene_test.py's lazy path will re-raise the original error.
-    #
-    # --require-pto-isa flips that: callers that know PTO-ISA is mandatory
-    # (CI scene-test jobs) want the session to die here rather than fan out
-    # into device subprocesses that each re-attempt the clone.
-    try:
-        # Eager clone only — do not export PTO_ISA_ROOT into the ambient env
-        # (#1403). Downstream host builds receive the path via -DPTO_ISA_ROOT=.
-        ensure_pto_isa_root(verbose=True)
-    except OSError as e:
-        if config.getoption("--require-pto-isa"):
-            pytest.exit(f"PTO-ISA required but unavailable: {e}", returncode=pytest.ExitCode.USAGE_ERROR)
-        print(f"[pytest] PTO-ISA pre-clone skipped: {e}", file=sys.stderr)
+    _prepare_session_pto_isa(config)
 
     timeout = config.getoption("--pto-session-timeout")
     if timeout and timeout > 0:

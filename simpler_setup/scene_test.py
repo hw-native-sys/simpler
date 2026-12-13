@@ -39,12 +39,13 @@ from typing import Any, NamedTuple, TypedDict
 
 from .compile_pool import compile_slot, current_compile_workers
 from .log_config import DEFAULT_LOG_LEVEL, LOG_LEVEL_CHOICES, TIMING, configure_logging
-from .pto_isa import ensure_pto_isa_root
+from .pto_isa import ensure_pto_isa_root, prepared_pto_isa_root
 from .scene_test_cache import (
     compile_artifact_key,
     compile_incore_artifact_key,
     get_or_compile,
     get_or_compile_incore,
+    load_cached_callable,
 )
 from .tools.dfx_output import execution_directories, execution_prefix, recording_directories
 
@@ -1824,14 +1825,15 @@ def _compare_outputs(test_args, golden_args, output_names, rtol, atol):
             raise AssertionError(f"Golden mismatch on '{name}': {_describe_mismatch(actual, expected, rtol, atol)}")
 
 
-def compile_chip_callable_spec(spec, platform, runtime, cache_key):
+def compile_chip_callable_spec(spec, platform, runtime, cache_key, *, cache_only=False):
     """Compile a chip entry spec into a memory- and disk-cached ``ChipCallable``.
 
     The one compile path for a `CALLABLE`-shaped spec dict, whoever owns the
     Worker: the `SceneTestCase` classes below, the `st_worker` pytest fixture,
     and standalone cases that drive an L3 Worker themselves. Key it through
     ``l3_compile_cache_key`` so every path shares one cache entry per
-    orchestration.
+    orchestration. With ``cache_only=True``, validate the checkout and the
+    current disk artifact without fetching dependencies or waiting on builds.
     """
     from simpler.task_interface import ChipCallable, CoreCallable  # noqa: PLC0415
 
@@ -1841,10 +1843,10 @@ def compile_chip_callable_spec(spec, platform, runtime, cache_key):
 
     orch = spec["orchestration"]
     incores = spec["incores"]
-    if cache_key in _compile_cache:
+    if not cache_only and cache_key in _compile_cache:
         return _compile_cache[cache_key]
 
-    pto_isa_root = ensure_pto_isa_root()
+    pto_isa_root = prepared_pto_isa_root() if cache_only else ensure_pto_isa_root()
     kc = KernelCompiler(platform=platform)
     is_sim = platform.endswith("sim")
     inc_dirs = kc.get_orchestration_include_dirs(runtime)
@@ -1904,6 +1906,15 @@ def compile_chip_callable_spec(spec, platform, runtime, cache_key):
         },
         orchestration_units,
     )
+
+    if cache_only:
+        cached = load_cached_callable(artifact_key)
+        if cached is None:
+            raise RuntimeError(
+                f"Missing prepared callable for {orch['source']}. "
+                "Run python -m simpler_setup.tools.scene_test_compile before allocating devices."
+            )
+        return cached
 
     def compile_callable():
         def compile_orchestration():
