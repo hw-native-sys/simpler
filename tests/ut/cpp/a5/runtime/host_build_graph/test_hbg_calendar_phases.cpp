@@ -808,6 +808,57 @@ TEST(CalendarPhases, SynchronizedCubeConsumersNeedProofForEveryPreviousCall) {
     }
 }
 
+TEST(CalendarPhases, IndependentCubeTailFitsOnIdleVectorsOfANarrowerMix) {
+    // A full MIX feeds three of four clusters. The independent Cube
+    // branch can use the two free Vectors until the branches meet.
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {0}, {2}, {1}, {4}, {5}, {3, 6}};
+    for (int width : {2, 3}) {
+        SCOPED_TRACE(width);
+        auto tasks = cube_tasks(fanins);
+        const int blocks[] = {8, 4, 2, width, 4, 3, 8, 4};
+        for (size_t t = 0; t < tasks.size(); ++t) {
+            tasks[t].block_num = blocks[t];
+            tasks[t].barrier_resources_available = true;
+        }
+        for (int t : {0, 1, 3, 6}) {
+            tasks[t].active_mask = 2;
+            tasks[t].core_type_index = 1;
+        }
+        for (int t : {4, 5, 7}) {
+            tasks[t].active_mask = 7;
+            tasks[t].is_mix = true;
+            tasks[t].subtask_count = 3;
+        }
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        ASSERT_EQ(phases.size(), 1U);
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(phases.front().tasks, 4, {}, &plan));
+        range_calendar_detail::PreparedOrdinaryCalendar prepared;
+        ASSERT_TRUE(prepare_ordinary_calendar(phases.front(), plan, 4, prepared));
+        const auto &layout = prepared.layout;
+        int tails = 0, members = 0;
+        for (uint32_t w = 0; w < layout.worker_count; ++w) {
+            for (uint32_t i = layout.indexes[w]; i < layout.indexes[w + 1]; ++i) {
+                const int id = percounter_order_task_id(layout.rows[i].entry);
+                if (id == 3) {
+                    ++tails;
+                    ASSERT_GT(i, layout.indexes[w]);
+                    EXPECT_EQ(percounter_order_task_id(layout.rows[i - 1].entry), width == 2 ? 4 : 0);
+                    if (width == 2) EXPECT_EQ(layout.partial.at(i).exit, 5);
+                } else if (id == 5) {
+                    ++members;
+                    if (width == 2) EXPECT_EQ(layout.rows[i].local_join, CALENDAR_NO_JOIN);
+                }
+            }
+        }
+        EXPECT_EQ(tails, width);
+        EXPECT_EQ(members, 9);
+        uint64_t cycles = 0;
+        EXPECT_TRUE(evaluate_calendar_protocol(phases.front(), 4, plan, {}, {}, &cycles, true, &prepared));
+    }
+}
+
 TEST(CalendarPhases, PartialVectorReleaseBypassesOnlyOrderedLocalJoins) {
     for (bool independent : {false, true}) {
         SCOPED_TRACE(independent);

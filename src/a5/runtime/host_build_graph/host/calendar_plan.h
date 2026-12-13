@@ -303,6 +303,68 @@ inline uint64_t append_block(
     return last;
 }
 
+// The tail of a Cube branch can run on an idle Vector in a
+// partial MIX after its full-width predecessor. These
+// ordering edges affect placement only. They never become data waits.
+inline void place_vector_tails(
+    const std::vector<TaskInput> &tasks, uint32_t clusters, std::vector<std::vector<uint32_t>> &successors,
+    std::vector<uint32_t> &prerequisites
+) {
+    struct Wave {
+        uint32_t partial{0};
+        uint32_t full{0};
+        uint32_t free_vectors{0};
+    };
+    // A partial wave always has a predecessor. Index zero is unambiguous.
+    std::vector<Wave> waves(tasks.size());
+    const auto eligible = [](const TaskInput &t) {
+        return !t.inline_completed && !t.sync_start && !t.has_predicate && t.can_move_between_phases() &&
+               t.barrier_resources_available;
+    };
+    for (uint32_t t = 0; t < tasks.size(); ++t) {
+        const auto &task = tasks[t];
+        if (task.inline_completed) continue;
+        uint32_t previous = 0;
+        int32_t full = -1;
+        for (int32_t i = 0; i < task.fanin_count; ++i) {
+            const auto p = task.fanin_ids[i];
+            previous = std::max(previous, waves[p].partial);
+            // A competing full wave can consume the proposed free lanes.
+            if (calendar_barrier_kind(tasks[p], clusters) != CalendarBarrierKind::None) full = std::max(full, p);
+        }
+        waves[t].partial = previous;
+        if (full < 0 || !eligible(task) || !eligible(tasks[full]) || task.active_mask != 7 ||
+            tasks[full].active_mask != 7 || task.block_num >= static_cast<int32_t>(clusters))
+            continue;
+        waves[t] = {
+            t, static_cast<uint32_t>(full),
+            PLATFORM_AIV_CORES_PER_BLOCKDIM * (clusters - static_cast<uint32_t>(task.block_num))
+        };
+    }
+    for (uint32_t id = 0; id < tasks.size(); ++id) {
+        const auto &tail = tasks[id];
+        if (tail.active_mask != 2 || !eligible(tail) || successors[id].empty()) continue;
+        const auto first_use = successors[id].front();
+        const auto partial = waves[first_use].partial;
+        if (partial >= first_use || waves[id].partial >= partial) continue;
+        auto &wave = waves[partial];
+        const auto width = static_cast<uint32_t>(tail.block_num);
+        if (width > wave.free_vectors) continue;
+        bool cube = false;
+        for (int32_t i = 0; i < tail.fanin_count; ++i) {
+            const auto &input = tasks[tail.fanin_ids[i]];
+            if (input.active_mask == 1 && eligible(input)) cube = true;
+        }
+        if (!cube) continue;
+        // Real users are ordered by task ID. Each is strictly later than
+        // the partial wave, so the tail cannot feed either MIX. Added
+        // edges can only lead back to a later full wave.
+        wave.free_vectors -= width;
+        successors[wave.full].push_back(id);
+        ++prerequisites[id];
+    }
+}
+
 inline bool
 pack(const PlacementState &state, const std::vector<TaskInput> &tasks, uint32_t row_count, CalendarPlan *out) {
     if (uint64_t{row_count} * sizeof(CalendarExecutionRow) + state.joins.size() * sizeof(CalendarLocalJoin) >
@@ -601,6 +663,8 @@ inline bool build_static_calendar(
             });
         }
     }
+
+    if (costs.empty()) place_vector_tails(tasks, cluster_count, successors, prerequisites);
 
     // Tasks in each class have the same earliest available placement time.
     std::map<std::pair<uint32_t, uint32_t>, ReadyTasks> ready;
