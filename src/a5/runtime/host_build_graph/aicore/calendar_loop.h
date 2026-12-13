@@ -1025,6 +1025,33 @@ static inline __aicore__ bool percounter_window_row(const __gm__ CalendarExecuti
     return word > CALENDAR_JOIN_RELEASE && word < (1U << CALENDAR_JOIN_PAYLOAD_SHIFT);
 }
 
+// Start filling the dispatch cache once the rows belong to this phase.
+// A scan only reads immutable metadata and issues preloads, never a call.
+template <bool Trace>
+static inline __aicore__ uint32_t percounter_scan_window(
+    const LaneConfig &cfg, const __gm__ CalendarExecutionRow *row, uint32_t rows, const __gm__ uint8_t *dispatch_base,
+    const CalendarSyncState &boundaries, bool &issue_sync, uint32_t skip
+) {
+    uint32_t count = 0;
+    while (count < CALENDAR_WINDOW_SIZE && count < rows) {
+        const auto &candidate = row[count];
+        if (!percounter_window_row(candidate)) {
+            issue_sync = boundaries.can_preissue(candidate);
+            break;
+        }
+        const auto offset = calendar_dispatch_offset(candidate.dispatch_and_barriers);
+        dc_preload(reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ uint8_t *>(dispatch_base) + offset), 0);
+        if constexpr (Trace) {
+            auto *records = reinterpret_cast<__gm__ PercounterWindowTiming *>(cfg.task_records);
+            auto *out = reinterpret_cast<__gm__ uint64_t *>(records + *cfg.profile_task_count + skip + count);
+            dc_preload(out, 0);
+            dc_preload(out, 64);
+        }
+        ++count;
+    }
+    return count;
+}
+
 // Return the number bound. Only the active path reports a malformed
 // binding. A speculative load can fall back to normal dispatch after START.
 template <bool Trace = false>
@@ -1244,6 +1271,9 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
 #else
     const bool cube = cfg.cluster_lane == 0;
 #endif
+#if defined(__CCE_AICORE__)
+    uint32_t early_count = 0;
+#endif
     uint64_t successor_prefetched_entry = 0;
     bool successor_arguments_prefetched = false;
     const auto load_mix_delta = [](const __gm__ CalendarExecutionRow *row, uint16_t flags) __aicore__ {
@@ -1286,25 +1316,11 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
         if constexpr ((!RecordDiagnostics || compact_l2) && !CheckDefer) {
             if (!calendar_row_is_sync_all(flags) && !call_prepared && !pending_mix_release) {
                 bool issue_sync = false;
-                uint32_t count = 0;
-                while (count < CALENDAR_WINDOW_SIZE && count < row_count - i) {
-                    const auto &candidate = row[count];
-                    if (!percounter_window_row(candidate)) {
-                        issue_sync = boundaries.can_preissue(candidate);
-                        break;
-                    }
-                    const auto offset = calendar_dispatch_offset(candidate.dispatch_and_barriers);
-                    dc_preload(
-                        reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ uint8_t *>(dispatch_base) + offset), 0
-                    );
-                    if constexpr (compact_l2) {
-                        auto *records = reinterpret_cast<__gm__ PercounterWindowTiming *>(cfg.task_records);
-                        auto *out = reinterpret_cast<__gm__ uint64_t *>(records + *cfg.profile_task_count + count);
-                        dc_preload(out, 0);
-                        dc_preload(out, 64);
-                    }
-                    ++count;
-                }
+                const auto count = early_count ? early_count :
+                                                 percounter_scan_window<compact_l2>(
+                                                     cfg, row, row_count - i, dispatch_base, boundaries, issue_sync, 0
+                                                 );
+                early_count = 0;
                 if (count != 0) {
                     if (!percounter_execute_call_window<compact_l2>(
                             cfg, dispatch_base, row, count, !PlainCalls || i + count == lane.business_end,
@@ -1514,6 +1530,16 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
         // Otherwise overlap its instruction fetch with this row's wait and call.
         if (!has_barrier && !special_dispatch && !task_timing && has_prefetch_successor &&
             (flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR) != 0) {
+            // Non-boundary plain lanes execute every row once. Discover
+            // the window only when it will be the next thing consumed.
+            if constexpr (PlainCalls) {
+                if (!boundaries.count && (wait_count || (flags & CALENDAR_EXEC_INPUT_FOLLOWER))) {
+                    bool ignored = false;
+                    early_count = percounter_scan_window<compact_l2>(
+                        cfg, row + 1, row_count - i - 1, dispatch_base, boundaries, ignored, 1
+                    );
+                }
+            }
             const auto *next = prefetch_next;
             const auto *next_dispatch = reinterpret_cast<const __gm__ CalendarDispatch *>(
                 dispatch_base + calendar_dispatch_offset(next->dispatch_and_barriers)
