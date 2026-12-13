@@ -645,17 +645,19 @@ inline bool build_static_calendar(
     }
 
     if (costs.empty()) {
-        // When a full Vector wave can release an independent Cube
-        // branch, break ties in its favour. This lets Cube work overlap
-        // subsequent Vector calls without delaying an earlier placement.
+        // Break ties in favour of opening Cube work or filling the
+        // unused clusters of an ongoing branch before another full MIX.
         for (uint32_t id = 0; id < tasks.size(); ++id) {
             const auto &producer = tasks[id];
-            if (producer.sync_start || !producer.can_move_between_phases() || successors[id].size() != 1 ||
-                calendar_barrier_kind(producer, cluster_count) != CalendarBarrierKind::Vector)
-                continue;
+            if (producer.sync_start || !producer.can_move_between_phases() || successors[id].size() != 1) continue;
             const auto &sink = tasks[successors[id].front()];
-            if (sink.active_mask == 1 && sink.fanin_count == 1 && !sink.sync_start && !sink.has_predicate &&
-                sink.can_move_between_phases())
+            if (!sink.can_move_between_phases()) continue;
+            if (calendar_barrier_kind(producer, cluster_count) == CalendarBarrierKind::Vector &&
+                sink.active_mask == 1 && sink.fanin_count == 1 && !sink.sync_start && !sink.has_predicate)
+                priority[id] = 1;
+            else if (producer.active_mask == 7 && !producer.has_predicate && producer.barrier_resources_available &&
+                     producer.block_num < static_cast<int32_t>(cluster_count) &&
+                     calendar_barrier_kind(sink, cluster_count) == CalendarBarrierKind::Mix)
                 priority[id] = 1;
         }
         // A group of parallel Vector branches with narrow tails can fit

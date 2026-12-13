@@ -3130,6 +3130,27 @@ TEST(CalendarPhases, UnmeasuredVectorTiePrefersTheWaveThatUnlocksCubeWork) {
     }
 }
 
+TEST(CalendarPhases, PreferPartialMixFeedingAFullMixOnlyWhenFreeToMove) {
+    const std::vector<std::vector<int32_t>> fanins{{}, {}, {1}};
+    auto tasks = cube_tasks(fanins);
+    for (auto &task : tasks) {
+        task.active_mask = 7;
+        task.is_mix = true;
+        task.subtask_count = 3;
+        task.block_num = 3;
+        task.barrier_resources_available = true;
+    }
+    tasks[1].block_num = 2;
+    for (bool sync : {false, true}) {
+        SCOPED_TRACE(sync);
+        tasks[1].sync_start = sync;
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(tasks, 3, {}, &plan));
+        ASSERT_LT(plan.indices[0], plan.indices[1]);
+        EXPECT_EQ(percounter_order_task_id(plan.rows[plan.indices[0]].entry), sync ? 0U : 1U);
+    }
+}
+
 TEST(CalendarPhases, UnmeasuredCubeSiblingsGiveTheSerialTailFirstChoice) {
     // Both C2 branches fit at once. The second feeds one Vector and
     // keeps its first choice only if the other branch also fits.
