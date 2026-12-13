@@ -1466,13 +1466,11 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
     };
     for (uint32_t i = 0; i < row_count; ++i) {
         const auto *row = rows + i;
-        const uint16_t flags = call_prepared ? next_metadata.flags : row->flags;
 #if defined(__CCE_AICORE__)
         if constexpr ((!RecordDiagnostics || compact_l2) && !CheckDefer) {
             // The sole intervening row is known to require an input check.
             // The already bound run is eligible immediately after that row.
-            if ((!stage_next || !staged || early_count) && !calendar_row_is_sync_all(flags) && !call_prepared &&
-                !pending_mix_release) {
+            if ((!stage_next || !staged || early_count) && !call_prepared && !pending_mix_release) {
                 bool issue_sync = false;
                 const auto count = early_count ? early_count :
                                                  percounter_scan_window<compact_l2>(
@@ -1501,6 +1499,9 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             }
         }
 #endif
+        // A nonempty window already excluded control rows. Only
+        // ordinary dispatch needs the first row's flags after the scan.
+        const uint16_t flags = call_prepared ? next_metadata.flags : row->flags;
         const bool next_boundary = (flags & CALENDAR_EXEC_NEXT_SYNC_ALL) != 0;
         const bool has_successor = i + 1 < row_count && !next_boundary;
         if (__builtin_expect(calendar_row_is_sync_all(flags), false)) {
