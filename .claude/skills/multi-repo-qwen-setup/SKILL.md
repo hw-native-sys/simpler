@@ -319,10 +319,12 @@ python models/qwen3/14b/decode_fwd.py -p a2a3 -d $DEV --validate-fwd --fwd-layer
 python models/qwen3/14b/decode_fwd.py -p a2a3 -d $DEV --validate-fwd --fwd-layers 2 --max-seq --enable-chip-swimlane 4  # 1=AICore 2=+dispatch 3=+sched 4=+orch
 ```
 
-Both write `build_output/_jit_*/dfx_outputs/`: `deps.json`,
-`chip_swimlane_records.json`, and a ready-to-load **`merged_swimlane_*.json`**
-(Perfetto — drag into ui.perfetto.dev). Analyze from the simpler worktree
-(its `simpler_setup/tools` wins by cwd precedence):
+Under `build_output/_jit_*/dfx_outputs/`, select the matching call prefixes
+from both passes. `chip_swimlane_records.json` belongs to the timing pass's
+`recording_N/execution_M/` directory. For `deps.json`, use the graph pass's
+execution directory for TMR or its call prefix for HBG. The converter writes
+`merged_swimlane.json` beside the timing file by default. Run the analysis
+from the Simpler worktree so its `simpler_setup/tools` is used.
 
 ```bash
 $PY -m simpler_setup.tools.swimlane_converter RECORDS.json --deps-json DEPS.json [--overhead] -o swim.json

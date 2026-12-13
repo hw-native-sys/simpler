@@ -10,6 +10,7 @@
 
 import json
 import os
+from pathlib import Path
 
 from _capture_builder import Capture
 
@@ -585,12 +586,10 @@ def test_scheduler_phase_report_keeps_hbg_aicore_loop_order():
 
 
 def test_auto_select_reaches_both_the_l2_and_the_l3_capture_depths(tmp_path, monkeypatch):
-    # An L2 case writes its records at outputs/<case>/, an L3 case writes one
-    # per chip below outputs/<case>/rankN/dN/ — two levels deeper. A depth-fixed
-    # glob resolves only one of them and calls the other run "no records".
     outputs = tmp_path / "outputs"
-    l2_records = outputs / "case_l2" / "chip_swimlane_records.json"
-    l3_records = outputs / "case_l3" / "rank1" / "d0" / "chip_swimlane_records.json"
+    capture = Path("recording_3") / "execution_8" / "chip_swimlane_records.json"
+    l2_records = outputs / "case_l2" / capture
+    l3_records = outputs / "case_l3" / "rank1" / "d0" / capture
     for path in (l2_records, l3_records):
         path.parent.mkdir(parents=True)
         path.write_text("{}")

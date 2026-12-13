@@ -20,6 +20,7 @@ from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _build_l3_task_args, _sanitize_for_filename
+from simpler_setup.tools.dfx_output import execution_prefix
 from simpler_setup.tools.strace_timing import parse_spans
 
 
@@ -32,7 +33,9 @@ def _verify_runtime_clock_logs(monkeypatch, st_platform, after_finalize=None):
         captures = output_prefix.rglob("chip_swimlane_records.json") if kwargs.get("chip_swimlane", 0) else ()
         for capture in captures:
             raw = json.loads(capture.read_text())
-            logs = list(capture.parent.glob("host_clock_alignment.*.log"))
+            prefix = execution_prefix(capture.parent)
+            assert prefix is not None
+            logs = list(prefix.glob("host_clock_alignment.*.log"))
             has_host = raw["metadata"].get("orchestrator_source") == "host"
             if raw["chip_swimlane_level"] >= 3 and has_host:
                 assert len(logs) == 1, "runtime must export timing logs before upper-level postprocessing"
@@ -151,7 +154,9 @@ class TestConsecutiveClockAlignment(SceneTestCase):
             placement = rank_metadata[0]["placement"]
             pid, inv = placement["outer_pid"], placement["outer_inv"]
             assert pid != os.getpid(), "the producer must be a forked ChipWorker"
-            log = capture.with_name(f"host_clock_alignment.{pid}.log")
+            prefix = execution_prefix(capture.parent)
+            assert prefix is not None
+            log = prefix / f"host_clock_alignment.{pid}.log"
             with log.open() as stream:
                 spans = list(parse_spans(stream))
             assert {(span.pid, span.inv) for span in spans} == {(pid, inv)}

@@ -49,6 +49,7 @@ from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _build_chip_task_args, _compare_outputs
+from simpler_setup.tools.dfx_output import single_execution_directory
 from simpler_setup.tools.strace_timing import NativeOverlapError, assert_native_overlap, parse_spans
 
 _VECTOR_KERNELS = "../vector_example/kernels"
@@ -354,7 +355,7 @@ class TestConcurrentPrepareStressHbg(SceneTestCase):
                 captured = drain_host_log(capfd)
 
             for iteration, run_dir in enumerate(run_dirs):
-                artifact = run_dir / "chip_swimlane_records.json"
+                artifact = single_execution_directory(run_dir) / "chip_swimlane_records.json"
                 assert artifact.exists(), f"run {iteration}: {artifact} missing"
                 assert '"orchestrator_source": "host"' in artifact.read_text(), (
                     f"run {iteration}: its host-orchestration phase records never reached the collector. "

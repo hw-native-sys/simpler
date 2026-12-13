@@ -59,6 +59,7 @@ from simpler.task_interface import CallConfig
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _build_l2_ref_args, build_output_prefix
+from simpler_setup.tools.dfx_output import single_execution_directory
 
 KERNELS_BASE = "../../../../../../examples/a2a3/tensormap_and_ringbuffer/vector_example/kernels"
 
@@ -171,7 +172,7 @@ class TestCollectorResidency(SceneTestCase):
             config.aicpu_thread_num = thread_count
             config.output_prefix = str(prefix)
             st_worker.run(handle, chip_args, config)
-            artifacts.append(prefix)
+            artifacts.append(single_execution_directory(prefix))
 
         assert len(set(artifacts)) == len(artifacts), "the runs shared an output prefix; the test proves nothing"
 

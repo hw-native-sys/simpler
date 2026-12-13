@@ -44,7 +44,8 @@ worker.run(chip_handle, args, cfg)
 The runs (`scalar_small`, `scalar_large`, `per_ring`, `env_or_default`) compute
 the same vector add and all pass golden — only the ring footprint differs.
 Confirm the effective per-ring sizes with `--enable-scope-stats` (the first line
-of `scope_stats/scope_stats.jsonl` reports `task_window_max` / `heap_max` /
+of `recording_N/execution_M/scope_stats/scope_stats.jsonl` under the output
+prefix reports `task_window_max` / `heap_max` /
 `dep_pool_max`, indexed by `ring`).
 
 ## Layout

@@ -422,9 +422,11 @@ public:
         return retained_runs_.run_begin(recording_key, csv_path, event_type, why);
     }
 
-    bool
-    begin_recorded_window(uint64_t recording_key, const std::string &path, PmuEventType event, const char *protection) {
-        if (!retained_runs_.begin_recorded_window(recording_key, path, event)) return false;
+    bool begin_recorded_window(
+        uint64_t recording_key, const std::string &path, PmuEventType event, const char *protection,
+        simpler::dfx::RecordingOutput output = {}
+    ) {
+        if (!retained_runs_.begin_recorded_window(recording_key, path, event, std::move(output))) return false;
         retained_runs_.note_recorded_protection(recording_key, protection);
         return true;
     }
@@ -644,7 +646,6 @@ private:
     // in heap memory.
     std::string csv_path_;
     std::string csv_header_;
-    std::ofstream csv_file_;
     std::vector<std::string> csv_shard_paths_;
     std::vector<std::ofstream> csv_shard_files_;
     std::vector<CollectorShardCounters> collector_counters_;
@@ -663,7 +664,6 @@ private:
     void append_buffer_to_csv_shard(int core_id, int thread_idx, const void *buf_host_ptr, int collector_shard);
     bool flush_collector_shards_to_csv();
     bool ensure_csv_shard_open(size_t shard);
-    bool ensure_csv_open();
     bool close_csv_shards();
     void rebuild_csv_header();
     std::string build_csv_header(const PmuEventConfig *events) const;

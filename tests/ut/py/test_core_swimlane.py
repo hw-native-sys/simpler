@@ -101,22 +101,49 @@ def test_recorded_manifest_requires_an_execution_sequence(tmp_path):
         core_swimlane.reconstruct_task_args(manifest, [0, 1])
 
 
-def test_recorded_execution_manifest_reconstructs_and_restores_payload(tmp_path):
-    run_dir = tmp_path / "VectorExample_vector_20261209_020000"
-    run_dir.mkdir()
-    manifest = _write_dump(run_dir, [_tensor_record()], b"1234")
+@pytest.fixture
+def execution_manifest(tmp_path):
+    execution = tmp_path / "VectorExample_vector_20261209_020000" / "recording_0" / "execution_23"
+    execution.mkdir(parents=True)
+    manifest = _write_dump(execution, [_tensor_record()], b"1234")
     data = json.loads(manifest.read_text())
     data.update(recorded_window=True, execution_sequence=23)
-    execution_dir = manifest.parent / "recording_0" / "execution_23"
-    execution_dir.mkdir(parents=True)
-    (manifest.parent / "args.bin").rename(execution_dir / "args.bin")
-    archived = execution_dir / manifest.name
-    archived.write_text(json.dumps(data))
+    manifest.write_text(json.dumps(data))
+    return manifest
 
-    tensor_count, args = _reconstruct(archived)
-    core_swimlane.restore_arg_payloads(archived, args, [6])
+
+def test_recorded_execution_manifest_reconstructs_and_restores_payload(execution_manifest):
+    tensor_count, args = _reconstruct(execution_manifest)
+    core_swimlane.restore_arg_payloads(execution_manifest, args, [6])
     assert tensor_count == 1 and args[0]["restore_data"] == b"1234"
-    assert core_swimlane._case_from_manifest(archived, "VectorExample") == "vector"
+    assert core_swimlane._case_from_manifest(execution_manifest, "VectorExample") == "vector"
+
+
+@pytest.mark.parametrize(
+    ("changes", "error"),
+    [
+        ({"execution_sequence": 24}, "sequence does not match"),
+        ({"execution_sequence": "23"}, "sequence does not match"),
+        ({"bin_file": "../../execution_24/args_dump/args.bin"}, "Unexpected Args Dump payload name"),
+    ],
+)
+def test_replay_rejects_cross_execution_metadata(execution_manifest, changes, error):
+    _, args = _reconstruct(execution_manifest)
+    data = json.loads(execution_manifest.read_text())
+    data.update(changes)
+    execution_manifest.write_text(json.dumps(data))
+
+    with pytest.raises(ValueError, match=error):
+        _reconstruct(execution_manifest)
+    with pytest.raises(ValueError, match=error):
+        core_swimlane.restore_arg_payloads(execution_manifest, args, [6])
+
+
+def test_replay_restores_direct_dump_without_execution_sequence(tmp_path):
+    manifest = _write_dump(tmp_path, [_tensor_record()], b"1234", bin_file="args.payload.bin")
+    _, args = _reconstruct(manifest)
+    core_swimlane.restore_arg_payloads(manifest, args, [6])
+    assert args[0]["restore_data"] == b"1234"
 
 
 def test_restore_arg_loads_before_dispatch_payload_and_emits_memcpy(tmp_path):
@@ -262,7 +289,7 @@ def test_get_or_run_dump_uses_hybrid_without_payload_selector(tmp_path, monkeypa
 
     def fake_run(cmd, **_kwargs):
         commands.append(cmd)
-        dump_dir = tmp_path / "outputs" / "run_3" / "args_dump"
+        dump_dir = tmp_path / "outputs" / "run_3/recording_0/execution_3/args_dump"
         dump_dir.mkdir(parents=True)
         (dump_dir / "args_dump.json").write_text("{}")
 

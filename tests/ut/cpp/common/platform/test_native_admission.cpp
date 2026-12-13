@@ -5031,7 +5031,7 @@ TEST_F(NativeAdmissionTest, EagerScopeCollectionPreservesItsOrdinaryRetentionPol
         ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
         std::string error;
         ASSERT_TRUE(runner.flush(&error)) << error;
-        std::ifstream artifact(output / "scope_stats/scope_stats.jsonl");
+        std::ifstream artifact(output / "recording_0/execution_1/scope_stats/scope_stats.jsonl");
         ASSERT_TRUE(artifact.is_open());
         const std::string text{std::istreambuf_iterator<char>(artifact), std::istreambuf_iterator<char>()};
         EXPECT_NE(text.find("native-eager.cpp"), std::string::npos) << text;
@@ -5075,7 +5075,7 @@ TEST_F(NativeAdmissionTest, CallerScopeWindowSurvivesFailedFinalizeWithoutEnabli
     ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
     replay_without_payload(recording);
     ASSERT_TRUE(
-        await_archive(std::filesystem::path(diagnostic_path) / "scope_stats/recording_0/execution_1/scope_stats.jsonl")
+        await_archive(std::filesystem::path(diagnostic_path) / "recording_0/execution_1/scope_stats/scope_stats.jsonl")
     );
 
     EXPECT_TRUE(runner.window(recording.dfx_recording_key));
@@ -5090,7 +5090,7 @@ TEST_F(NativeAdmissionTest, CallerScopeWindowSurvivesFailedFinalizeWithoutEnabli
     EXPECT_TRUE(runner.flush(&error)) << error;
     EXPECT_TRUE(
         std::filesystem::exists(
-            std::filesystem::path(diagnostic_path) / "scope_stats/recording_0/execution_1/scope_stats.jsonl"
+            std::filesystem::path(diagnostic_path) / "recording_0/execution_1/scope_stats/scope_stats.jsonl"
         )
     );
 }
@@ -5306,7 +5306,7 @@ TEST_F(NativeAdmissionTest, CallerPmuWindowSurvivesFailedFinalize) {
     EXPECT_EQ(state->prepared_execution->kernel_args.args.pmu_run_terminal_bank, 0u);
     ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
     replay_without_payload(recording);
-    ASSERT_TRUE(await_archive(std::filesystem::path(diagnostic_path) / "execution_1/pmu.collection.json"));
+    ASSERT_TRUE(await_archive(std::filesystem::path(diagnostic_path) / "recording_0/execution_1/pmu.collection.json"));
 
     EXPECT_EQ(control().pmu_stop_calls, 0u);
     control().stream_sync_rc = -996;
@@ -5318,7 +5318,9 @@ TEST_F(NativeAdmissionTest, CallerPmuWindowSurvivesFailedFinalize) {
     EXPECT_EQ(control().pmu_stop_calls, 1u);
     std::string error;
     EXPECT_TRUE(runner.flush(&error)) << error;
-    EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(diagnostic_path) / "execution_1/pmu.collection.json"));
+    EXPECT_TRUE(
+        std::filesystem::exists(std::filesystem::path(diagnostic_path) / "recording_0/execution_1/pmu.collection.json")
+    );
 }
 
 namespace {
@@ -5392,7 +5394,7 @@ TEST_F(NativeAdmissionTest, CallerArgsDumpWindowLivesUntilOriginalRunFinalizatio
     control().recording_active = false;
     replay_without_payload(recording);
     ASSERT_TRUE(
-        await_archive(std::filesystem::path(diagnostic_path) / "args_dump/recording_0/execution_1/args_dump.json")
+        await_archive(std::filesystem::path(diagnostic_path) / "recording_0/execution_1/args_dump/args_dump.json")
     );
     EXPECT_TRUE(state->caller_owns_submission);
     EXPECT_TRUE(runner.window(recording.dfx_recording_key));
@@ -5407,7 +5409,7 @@ TEST_F(NativeAdmissionTest, CallerArgsDumpWindowLivesUntilOriginalRunFinalizatio
     EXPECT_TRUE(runner.flush(&error)) << error;
     EXPECT_TRUE(
         std::filesystem::exists(
-            std::filesystem::path(diagnostic_path) / "args_dump/recording_0/execution_1/args_dump.json"
+            std::filesystem::path(diagnostic_path) / "recording_0/execution_1/args_dump/args_dump.json"
         )
     );
 }
@@ -5444,7 +5446,7 @@ TEST_F(NativeAdmissionTest, UnsubmittedRecordingPreservesItsArgsDumpWindowUntilE
         std::string error;
         EXPECT_TRUE(runner.flush(&error)) << error;
         EXPECT_FALSE(runner.window(key));
-        const auto root = std::filesystem::path(diagnostic_path) / "args_dump";
+        const auto root = std::filesystem::path(diagnostic_path);
         EXPECT_FALSE(std::filesystem::exists(root / "args_dump.json"));
         EXPECT_FALSE(std::filesystem::exists(root / "recording_0"));
     }
@@ -5503,7 +5505,7 @@ TEST_F(NativeAdmissionTest, UnavailablePmuProtectionDoesNotRejectBusinessCapture
     EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
     std::string error;
     EXPECT_TRUE(runner.flush(&error)) << error;
-    std::ifstream file(std::filesystem::path(diagnostic_path) / "execution_1/pmu.collection.json");
+    std::ifstream file(std::filesystem::path(diagnostic_path) / "recording_0/execution_1/pmu.collection.json");
     std::string metadata{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
     EXPECT_NE(metadata.find("occupied"), std::string::npos);
 }
@@ -6959,8 +6961,8 @@ TEST_F(NativeAdmissionTest, CallerSwimlaneWindowPublishesAtOriginalRunFinalizati
     release.dismiss();
     std::string error;
     EXPECT_TRUE(runner.flush(&error)) << error;
-    const auto directory = std::filesystem::path(diagnostic_path) / "swimlane-0";
-    EXPECT_FALSE(std::filesystem::exists(directory / "records_e1.json"));
+    const auto directory = std::filesystem::path(diagnostic_path) / "recording_0";
+    EXPECT_FALSE(std::filesystem::exists(directory / "execution_1"));
     const auto path = directory / "host_preparation.json";
     std::ifstream artifact(path);
     ASSERT_TRUE(artifact.is_open());
@@ -7159,8 +7161,10 @@ TEST_F(NativeAdmissionTest, SeparateCallerRunsKeepIndependentDiagnosticWindows) 
     ASSERT_NE(chip_recording.dfx_recording_key, dump_recording.dfx_recording_key);
     replay_without_payload(dump_recording);
     replay_without_payload(chip_recording);
-    ASSERT_TRUE(await_archive(std::filesystem::path(swimlane_prefix) / "swimlane-0/records_e2.json"));
-    ASSERT_TRUE(await_archive(std::filesystem::path(args_prefix) / "args_dump/recording_0/execution_1/args_dump.json"));
+    ASSERT_TRUE(
+        await_archive(std::filesystem::path(swimlane_prefix) / "recording_0/execution_2/chip_swimlane_records.json")
+    );
+    ASSERT_TRUE(await_archive(std::filesystem::path(args_prefix) / "recording_0/execution_1/args_dump/args_dump.json"));
     ASSERT_TRUE(runner.window(chip_recording.dfx_recording_key));
     ASSERT_TRUE(runner.args_window(dump_recording.dfx_recording_key));
     control().stream_sync_rc = -996;
@@ -7176,9 +7180,13 @@ TEST_F(NativeAdmissionTest, SeparateCallerRunsKeepIndependentDiagnosticWindows) 
     ASSERT_EQ(simpler_finalize_run(&runner, args.storage), 0);
     EXPECT_TRUE(runner.flush_args(&error)) << error;
     EXPECT_FALSE(runner.args_window(dump_recording.dfx_recording_key));
-    EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(swimlane_prefix) / "swimlane-0/records_e2.json"));
     EXPECT_TRUE(
-        std::filesystem::exists(std::filesystem::path(args_prefix) / "args_dump/recording_0/execution_1/args_dump.json")
+        std::filesystem::exists(
+            std::filesystem::path(swimlane_prefix) / "recording_0/execution_2/chip_swimlane_records.json"
+        )
+    );
+    EXPECT_TRUE(
+        std::filesystem::exists(std::filesystem::path(args_prefix) / "recording_0/execution_1/args_dump/args_dump.json")
     );
     cleanup.dismiss();
 }

@@ -155,6 +155,9 @@ protected:
             info.dev_buffer_ptr = reinterpret_cast<void *>(entry.buffer_ptr);
             info.host_buffer_ptr = reinterpret_cast<void *>(entry.buffer_ptr);
             info.buffer_seq = entry.buffer_seq;
+            info.recording_key = entry.recording_key;
+            info.execution_sequence = entry.execution_sequence;
+            info.record_count = entry.record_count;
             collector_.on_buffer_collected(info, /*collector_shard=*/0);
             collected++;
         }
@@ -200,6 +203,39 @@ TEST_F(ArgsDumpRunIdentityTest, HostAdmissionLeavesProducerAndTransportStateUnto
     collector_.begin_run(dir_.string(), DumpArgsLevel::FULL, 0);
 
     EXPECT_EQ(std::memcmp(state_, before.data(), before.size()), 0);
+}
+
+TEST_F(ArgsDumpRunIdentityTest, ProgramPublishesOnlyInTheEndExecutionDirectory) {
+    const simpler::dfx::RecordingOutput output(dir_);
+    const auto recording = output.directory();
+    ASSERT_FALSE(recording.empty());
+    constexpr uint64_t key = DFX_RECORDING_KEY_TAG | 17;
+    DfxExecutionEndQueue queue{};
+    queue.head = 7;
+    queue.tail = 7;
+    collector_.begin_run(recording.string(), DumpArgsLevel::FULL, key);
+    ASSERT_EQ(
+        simpler::dfx::device_execution::begin(
+            reinterpret_cast<uint64_t>(&queue), key, dfx_feature_bit(DfxExecutionFeature::ArgsDump)
+        ),
+        0
+    );
+    dump_args_init(1, DumpArgsLevel::FULL);
+    record_scalar(0x500, 0);
+    dump_args_flush(kThreadIdx);
+    finish_dfx_execution_aicpu(0);
+    const auto &end = queue.records[7 % DFX_EXECUTION_END_CAPACITY];
+    ASSERT_EQ(end.execution_sequence, 8u);
+    ASSERT_EQ(collect_published(), 1);
+    const auto execution = output.execution(end.execution_sequence);
+    ASSERT_FALSE(execution.empty());
+    ASSERT_FALSE(std::filesystem::exists(execution / "args_dump"));
+    ASSERT_TRUE(collector_.settle_execution_end(key, end));
+    ASSERT_EQ(collector_.export_dump_files(), 0);
+    EXPECT_TRUE(std::filesystem::exists(recording / "execution_8/args_dump/args_dump.json"));
+    EXPECT_TRUE(std::filesystem::exists(recording / "execution_8/args_dump/args.bin"));
+    EXPECT_FALSE(std::filesystem::exists(recording / ".args_dump"));
+    EXPECT_FALSE(std::filesystem::exists(recording / "args_dump"));
 }
 
 TEST_F(ArgsDumpRunIdentityTest, OrdinaryPayloadAcknowledgementsRemainMonotonicAcrossInvocations) {

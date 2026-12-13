@@ -46,6 +46,7 @@ from .scene_test_cache import (
     get_or_compile,
     get_or_compile_incore,
 )
+from .tools.dfx_output import execution_directories, execution_prefix, recording_directories
 
 logger = logging.getLogger(__name__)
 
@@ -1303,15 +1304,8 @@ def _outputs_dir() -> Path:
 def build_output_prefix(case_label: str) -> Path:
     """Per-case directory for diagnostic artifacts.
 
-    Each case gets its own ``outputs/<case_label>_<timestamp>/`` directory; the
-    runtime writes ``chip_swimlane_records.json``, ``args_dump/``, and ``pmu.csv``
-    under that root with fixed filenames. Two cases of the same name run in
-    the same second is not a contemplated scenario (parallel xdist runs differ
-    by class+method).
-
-    The directory is created here: the dep_gen host replay (and any other
-    writer) ``fopen``s ``<prefix>/<file>`` directly without an mkdir of its
-    own, so the prefix must exist before the runtime call.
+    Host writers use the prefix directly. Ascend Device collectors share
+    one recording_N/execution_M directory per execution below this prefix.
     """
     from datetime import datetime  # noqa: PLC0415
 
@@ -1338,9 +1332,8 @@ def _run_swimlane_converter(
     Returns whether it produced its output, so a caller with a narrower fallback
     than "give up" can take it.
 
-    When ``input_path`` is given, the converter derives its output filename from
-    the input's timestamp (see ``swimlane_converter._resolve_output_path``).
-    Without it, the converter auto-selects the latest ``chip_swimlane_records_*.json``.
+    For a single execution, the converter writes next to the input file.
+    Without an input it selects the latest ``chip_swimlane_records.json``.
 
     ``enable_overhead`` forwards the converter's ``--overhead`` flag — adds the
     8 Overhead Analysis counter tracks (per-engine idle/ready/overhead + system
@@ -1447,23 +1440,13 @@ def _convert_rank_swimlanes(
     relative timeline. Losing the common axis should cost the common axis, not
     the whole case's swimlane.
     """
-    from simpler_setup.tools.swimlane_converter import (  # noqa: PLC0415, PLC2701
-        _capture_records_paths,
-        discover_l3_conversion_targets,
-    )
+    from simpler_setup.tools.swimlane_converter import discover_l3_conversion_targets  # noqa: PLC0415
 
     def dump_name_map(capture_dir: Path) -> Path | None:
         if not callable_spec:
             return None
         safe_label = _sanitize_for_filename(case_label)
         return _dump_name_map(_extract_name_map(callable_spec), capture_dir / f"name_map_{safe_label}.json")
-
-    # Both shapes count: the fixed name the non-retained path writes, and a
-    # retained artifact the capture's own dispatch identity names.
-    captures = [path for path in _rank_capture_dirs(output_prefix) if _capture_records_paths(path)]
-    if not captures:
-        logger.warning(f"[{case_label}] no Rank capture is present under {output_prefix}")
-        return
 
     try:
         targets = discover_l3_conversion_targets(output_prefix)
@@ -1489,9 +1472,7 @@ def _convert_rank_swimlanes(
             publish_derived_host_logs=bool(host_logs),
         )
         if not merged:
-            # The files this target selected, never a fresh scan of its
-            # directories: a scan would offer the other form too, and could
-            # resurrect a capture discovery rejected for a duplicate identity.
+            # Keep the exact files verified during dispatch discovery.
             if len(target["capture_dirs"]) != len(target["records_paths"]):
                 raise ValueError("swimlane capture directories and record paths must have equal lengths")
             for capture_dir, records_path in zip(target["capture_dirs"], target["records_paths"]):
@@ -1509,13 +1490,7 @@ def _convert_case_swimlane(
     callable_spec: dict | None = None,
     enable_overhead: bool = False,
 ) -> None:
-    """Post-case: invoke the swimlane converter on the perf file the runtime
-    just wrote into ``<output_prefix>/chip_swimlane_records.json``. No diff/rename
-    dance — the path is known a priori from CallConfig.output_prefix.
-
-    A run whose chips are forked ChipWorker children writes below ``rankN/dN``
-    instead, and its presence is what selects the multi-Rank postprocessor.
-    """
+    """Convert each local execution or merge the Rank captures of an L3 case."""
     import logging  # noqa: PLC0415
 
     logger = logging.getLogger(__name__)
@@ -1531,19 +1506,24 @@ def _convert_case_swimlane(
         )
         return
 
-    perf_file = output_prefix / "chip_swimlane_records.json"
-    if not perf_file.exists():
-        logger.warning(f"[{case_label}] {perf_file} not produced; skipping conversion")
+    # WSE writes directly to the case prefix.
+    directories = execution_directories(output_prefix) or [output_prefix]
+    candidates = (directory / "chip_swimlane_records.json" for directory in directories)
+    records = [path for path in candidates if path.is_file()]
+    if not records:
+        logger.warning(f"[{case_label}] no Chip Swimlane records under {output_prefix}")
         return
 
-    # Dump callable name mapping if the CALLABLE spec provides names
+    # Another recording under the same prefix may use different function IDs.
+    prefix = execution_prefix(output_prefix) or output_prefix
     func_names_path = None
-    if callable_spec:
+    if callable_spec and len(recording_directories(prefix)) <= 1:
         mapping = _extract_name_map(callable_spec)
         safe_label = _sanitize_for_filename(case_label)
-        func_names_path = _dump_name_map(mapping, output_prefix / f"name_map_{safe_label}.json")
+        func_names_path = _dump_name_map(mapping, prefix / f"name_map_{safe_label}.json")
 
-    _run_swimlane_converter(input_path=perf_file, func_names_path=func_names_path, enable_overhead=enable_overhead)
+    for path in records:
+        _run_swimlane_converter(input_path=path, func_names_path=func_names_path, enable_overhead=enable_overhead)
 
 
 def _run_deps_viewer(
@@ -1579,9 +1559,7 @@ def _graph_case_dep_gen(
     output_prefix: Path,
     callable_spec: dict | None = None,
 ) -> None:
-    """Post-case: invoke deps_viewer on the deps.json the dep-gen host
-    replay just wrote into ``<output_prefix>/deps.json``.
-    """
+    """Render a Host or Device dependency graph using its call's name map."""
     import logging  # noqa: PLC0415
 
     logger = logging.getLogger(__name__)
@@ -1593,7 +1571,8 @@ def _graph_case_dep_gen(
     func_names_path = None
     if callable_spec:
         safe_label = _sanitize_for_filename(case_label)
-        name_map_path = output_prefix / f"name_map_{safe_label}.json"
+        prefix = execution_prefix(output_prefix) or output_prefix
+        name_map_path = prefix / f"name_map_{safe_label}.json"
         if name_map_path.exists():
             func_names_path = name_map_path
         else:
@@ -1604,10 +1583,7 @@ def _graph_case_dep_gen(
 
 
 def _plot_case_scope_stats(case_label: str, output_prefix: Path) -> None:
-    """Post-case: turn ``<output_prefix>/scope_stats/scope_stats.jsonl`` into
-    the self-contained scope_stats HTML report. Path is known a priori from
-    CallConfig.output_prefix.
-    """
+    """Render the scope stats of one Device execution."""
     import logging  # noqa: PLC0415
 
     logger = logging.getLogger(__name__)
@@ -1636,23 +1612,27 @@ def finalize_diagnostic_outputs(
 ) -> None:
     """Run the postprocessors shared by SceneTest and standalone drivers."""
     prefix = Path(output_prefix)
-    rank_capture_dirs = _rank_capture_dirs(prefix)
     if chip_swimlane:
         _convert_case_swimlane(case_label, prefix, callable_spec=callable_spec, enable_overhead=swimlane_overhead)
+    if not dep_gen and not scope_stats:
+        return
+
+    captures = _rank_capture_dirs(prefix) or [prefix]
+    executions = [execution for capture in captures for execution in execution_directories(capture)]
     if dep_gen:
-        dep_targets = [path for path in rank_capture_dirs if (path / "deps.json").is_file()]
-        if dep_targets:
-            for target in dep_targets:
-                _graph_case_dep_gen(case_label, target, callable_spec=callable_spec)
-        else:
-            _graph_case_dep_gen(case_label, prefix, callable_spec=callable_spec)
+        # HBG emits a Host graph even when no Device execution was launched.
+        prefixes = [execution_prefix(capture) or capture for capture in captures]
+        targets = [path for path in (*prefixes, *executions) if (path / "deps.json").is_file()]
+        shared = {path for path in prefixes if callable_spec and len(recording_directories(path)) > 1}
+        for target in targets or [prefix]:
+            spec = None if execution_prefix(target) in shared else callable_spec
+            _graph_case_dep_gen(case_label, target, callable_spec=spec)
     if scope_stats:
-        scope_targets = [path for path in rank_capture_dirs if (path / "scope_stats" / "scope_stats.jsonl").is_file()]
-        if scope_targets:
-            for target in scope_targets:
-                _plot_case_scope_stats(case_label, target)
-        else:
-            _plot_case_scope_stats(case_label, prefix)
+        targets = [path for path in executions if (path / "scope_stats" / "scope_stats.jsonl").is_file()]
+        if not targets:
+            logger.warning(f"[{case_label}] no scope stats under {prefix}")
+        for target in targets:
+            _plot_case_scope_stats(case_label, target)
 
 
 def _name_failing_case(exc: BaseException, cls_name: str, case_name: str) -> None:
@@ -2675,14 +2655,14 @@ class SceneTestCase:
             type=int,
             default=0,
             help="A5 Core Swimlane ring payload in MiB per physical sub-core. "
-            "Zero inherits the worker size (initially 32).",
+            "Zero inherits the worker size (initially 4).",
         )
         parser.add_argument(
             "--enable-core-swimlane",
             action="store_true",
             default=False,
             help="Capture Core Swimlane on A5 hardware (writes "
-            "<output_prefix>/core_swimlane/raw/). Independent of "
+            "<output_prefix>/recording_N/execution_M/core_swimlane/core_swimlane.bin). Independent of "
             "--enable-chip-swimlane; not implied by any chip-swimlane level.",
         )
         parser.add_argument(
@@ -2716,7 +2696,8 @@ class SceneTestCase:
             "--enable-scope-stats",
             action="store_true",
             default=False,
-            help="Enable per-scope peak collection and emit <output_prefix>/scope_stats/scope_stats.jsonl "
+            help="Enable per-scope peak collection and emit "
+            "<output_prefix>/recording_N/execution_M/scope_stats/scope_stats.jsonl "
             "(per-scope ring-fill peaks).",
         )
         parser.add_argument(

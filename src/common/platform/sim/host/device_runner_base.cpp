@@ -1189,6 +1189,16 @@ int SimDeviceRunnerBase::start_shared_collectors_for_run(
         }
     } rollback{this, dfx, run_metadata.dfx_recording_key, &admitted_all};
 
+    std::string recording;
+    if (run_metadata.dfx_recording_key != 0) {
+        recording = dfx.output.directory().string();
+        if (recording.empty()) {
+            LOG_ERROR("DFX: cannot reserve a recording under %s", dfx.output_prefix.c_str());
+            decline("dfx_output");
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+    }
+
     // Opening a non-retained window drops the previous run's host records,
     // so it belongs with the collector start at launch.
     auto thread_factory = [this](std::function<void()> fn) {
@@ -1198,7 +1208,7 @@ int SimDeviceRunnerBase::start_shared_collectors_for_run(
         // Admission waits for the reader shards to acknowledge the new owner.
         chip_swimlane_collector_.start(thread_factory);
         if (!chip_swimlane_collector_.run_begin_execution(
-                run_metadata.dfx_recording_key, dfx.output_prefix, dfx.chip_swimlane_level, run_metadata.core_types,
+                run_metadata.dfx_recording_key, recording, dfx.chip_swimlane_level, run_metadata.core_types,
                 run_metadata.core_type_count, run_metadata.host_orchestrated, run_metadata.artifact_identity, &why,
                 run_metadata.host_invocation
             )) {
@@ -1218,7 +1228,7 @@ int SimDeviceRunnerBase::start_shared_collectors_for_run(
         // zero counters a predecessor's writer is still acknowledging against.
         if (dump_collector_.retains_runs()) {
             dump_collector_.start(thread_factory);
-            if (!dump_collector_.run_begin(key, dfx.output_prefix, dfx.dump_args_level, &why)) {
+            if (!dump_collector_.run_begin(key, recording, dfx.dump_args_level, &why)) {
                 LOG_ERROR(
                     "ArgsDump: run %llu was not admitted for retained collection", static_cast<unsigned long long>(key)
                 );
@@ -1226,7 +1236,7 @@ int SimDeviceRunnerBase::start_shared_collectors_for_run(
                 return PTO_RUNTIME_ERR_INTERNAL;
             }
         } else {
-            dump_collector_.begin_run(dfx.output_prefix, dfx.dump_args_level, key);
+            dump_collector_.begin_run(recording, dfx.dump_args_level, key);
             dump_collector_.start(thread_factory);
         }
     }
@@ -1240,7 +1250,7 @@ int SimDeviceRunnerBase::start_shared_collectors_for_run(
             // waits for every shard to acknowledge the new recording table, and a
             // shard that has not been spawned cannot acknowledge anything.
             pmu_collector_.start(thread_factory);
-            if (!pmu_collector_.run_begin(key, make_pmu_csv_path(dfx.output_prefix), dfx.pmu_event_type, &why)) {
+            if (!pmu_collector_.run_begin(key, make_pmu_csv_path(recording), dfx.pmu_event_type, &why)) {
                 LOG_ERROR(
                     "PmuCollector: run %llu was not admitted for retained collection",
                     static_cast<unsigned long long>(key)
@@ -1251,7 +1261,7 @@ int SimDeviceRunnerBase::start_shared_collectors_for_run(
         } else {
             // The default path keeps its order: the window is opened, then the
             // threads that serve it start.
-            if (!pmu_collector_.begin_run(make_pmu_csv_path(dfx.output_prefix), dfx.pmu_event_type, key)) {
+            if (!pmu_collector_.begin_run(make_pmu_csv_path(recording), dfx.pmu_event_type, key)) {
                 decline("pmu");
                 return PTO_RUNTIME_ERR_INTERNAL;
             }
@@ -1266,7 +1276,7 @@ int SimDeviceRunnerBase::start_shared_collectors_for_run(
         // whose completion could not be proved is still holding.
         if (scope_stats_collector_.retains_runs()) {
             scope_stats_collector_.start(thread_factory);
-            if (!scope_stats_collector_.run_begin(key, dfx.output_prefix, &why, run_metadata.scope_stats_capacity)) {
+            if (!scope_stats_collector_.run_begin(key, recording, &why, run_metadata.scope_stats_capacity)) {
                 LOG_ERROR(
                     "ScopeStats: run %llu was not admitted for retained collection",
                     static_cast<unsigned long long>(key)
@@ -1326,7 +1336,7 @@ bool SimDeviceRunnerBase::open_dfx_execution(const KernelArgs &kernel_args) {
            dfx_execution_.open(kernel_args.dfx_recording_key, kernel_args.dfx_enabled_features);
 }
 
-int SimDeviceRunnerBase::settle_dfx_execution(uint64_t key, bool device_execution_complete) {
+int SimDeviceRunnerBase::settle_dfx_execution(uint64_t key) {
     std::vector<DfxExecutionEndRecord> ends;
     if (!dfx_execution_.seal(key, simpler::dfx::runs::kCutAckBudgetMs * 8, ends)) {
         dfx_execution_.abandon(key);
@@ -1342,9 +1352,8 @@ int SimDeviceRunnerBase::settle_dfx_execution(uint64_t key, bool device_executio
     };
     bool ok = true;
     if (enabled(DfxExecutionFeature::ChipSwimlane)) ok = chip_swimlane_collector_.accept_execution_end(end) && ok;
-    // Joined producers can publish the failed execution's swimlane with its END.
-    // The other collectors require a completed run for terminal accounting.
-    if (!device_execution_complete) return ok ? 0 : PTO_RUNTIME_ERR_INTERNAL;
+    // Joining the producers makes END available even on a failed run. Each
+    // collector still checks its own completion proof before publishing.
     if (enabled(DfxExecutionFeature::ArgsDump)) ok = dump_collector_.settle_execution_end(key, end) && ok;
     if (enabled(DfxExecutionFeature::Pmu)) ok = pmu_collector_.settle_execution_end(key, end) && ok;
     if (enabled(DfxExecutionFeature::ScopeStats)) ok = scope_stats_collector_.settle_execution_end(key, end) && ok;
@@ -1587,7 +1596,7 @@ void SimDeviceRunnerBase::close_scope_stats_run_boundary(
 ) {
     if (!scope_stats_collector_.retains_runs()) {
         scope_stats_collector_.close_ordinary_run(
-            dfx.output_prefix, device_execution_complete || device_producers_stopped
+            dfx.output.directory().string(), device_execution_complete || device_producers_stopped
         );
         return;
     }

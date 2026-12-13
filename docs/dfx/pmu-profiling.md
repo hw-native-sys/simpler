@@ -21,8 +21,8 @@ or low `cube_busy`) to a specific `func_id` instead of "the run".
 - **Selectable event group.** A single `--enable-pmu N` flag picks
   which counter group is active for the run (`PIPE_UTILIZATION`,
   `MEMORY`, `L2_CACHE`, …).
-- **CSV output, fixed schema.** A `pmu.csv` lands under the per-task
-  output prefix; the column order is the same on both architectures
+- **CSV output, fixed schema.** `pmu.csv` lands in the execution
+  directory. The column order is the same on both architectures
   for tooling parity.
 - **Cross-architecture.** Same Python entry point, same CSV format on
   `a2a3` and `a5`. Wired through both `host_build_graph` and
@@ -83,11 +83,11 @@ The PMU artifact is a CSV file under the per-task output prefix
 to `outputs/<ClassName>_<case>_<YYYYMMDD_HHMMSS>/` for SceneTest runs):
 
 ```text
-<output_prefix>/pmu.csv
+<output_prefix>/recording_N/execution_M/pmu.csv
 ```
 
-The filename is fixed (no per-file timestamp) — the directory is the
-per-task uniqueness boundary.
+The [shared execution directory](README.md#ascend-output-layout) identifies
+one Device execution. The filename stays fixed across replays.
 
 Common columns (in order, identical across architectures):
 
@@ -181,7 +181,7 @@ What changes for you:
 | how to be sure it exists | nothing to do | call `Worker.flush_diagnostics()` |
 | runs awaiting publication | none | at most two; a third **fails before it is submitted** |
 | a run that produced no records | no file | no file, and that is a success only when the zero is proved |
-| a failed write | the partial file is removed | the temp files are kept as evidence, and the next run under that directory is refused until they are removed |
+| a failed write | the partial file is removed | the temp files are kept as evidence in that recording |
 
 `flush_diagnostics()` is the barrier, and its **return** is the success signal —
 not the presence of `pmu.csv`:
@@ -514,8 +514,7 @@ shard-local temporary CSV, and `reconcile_counters()` / `finalize()` that
 merge those files into `pmu.csv`. A failed merge preserves the temporary
 files and does not count their rows as successfully exported. Successful
 reconciliation removes the temporary files. An abrupt process exit can leave
-them in the CSV directory; the next `start()` for the same output path removes
-those stale run-scoped files before collector threads launch. The
+them in the recording directory. Later submissions use a new recording. The
 mgmt/collector threading, buffer pooling, and `Module` trait pattern are shared
 with ArgsDump and ChipSwimlane — see
 [profiling-framework.md](profiling-framework.md) for the framework reference.
@@ -895,10 +894,9 @@ still unpublished".** Two unpublished runs is the capacity. Call
 `flush_diagnostics()` between runs, or accept that a slow disk bounds
 how fast runs may be submitted.
 
-**A run is refused with "still holds a failed run's temporary files".**
-A previous run's `pmu.csv.e<recording_ordinal>.*.tmp` files are its failure
-evidence and are never deleted for you. Read them, remove them, and the
-destination is usable again.
+**A failed merge left temporary files.** Look in the failed recording for
+the temporary shards. Later recordings under the same prefix leave this
+evidence intact.
 
 **All counter columns are zero.** Either the platform is `a2a3sim` /
 `a5sim` (counter registers are not modelled), or the active event
@@ -975,13 +973,11 @@ surface through flush after resource release.
 
 ### Per-execution samples and quality
 
-Execution numbers can restart when a new runner starts. Use a fresh
-`output_prefix` for each runner. The first PMU reader to receive a buffer
-atomically creates `execution_<sequence>/` before opening any shard files.
-For an execution without buffers, the Host DFX service creates the directory
-when it processes the end record. An existing directory, even an empty one,
-causes this execution's PMU publication and diagnostic flush to fail. Its
-contents stay intact and later sequences can still publish.
+Execution numbers can restart with a new runner. The DFX service reserves
+a distinct `recording_N` under the output prefix and shares each
+`execution_M` directory across enabled collectors. The first PMU reader
+opens the execution directory when a buffer arrives. For an execution
+without buffers the service opens it when processing the end record.
 
 PMU readers stream rows into temporary files inside the claimed directory,
 one file per reader shard. The Host DFX service waits for all
@@ -1017,9 +1013,8 @@ python -m simpler_setup.tools.pmu_samples path/to/execution_4/pmu.csv --recorded
 ```
 
 `read_pmu_samples(path, recorded=True)` validates the metadata against the CSV
-identity, columns, row count and execution end. Program and single-run
-collection outside the native Kernel recording path keep the fixed `pmu.csv`
-path and can be read without `--recorded`.
+identity, columns, row count and execution end. For Program runs, read
+`pmu.csv` in the execution directory without `--recorded`.
 
 Collection uses the existing bounded paired PMU pool and two finite export slots.
 The initial A3 buffer pool is two 32,832-byte buffers per core, plus header/core

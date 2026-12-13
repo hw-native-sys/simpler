@@ -211,6 +211,21 @@ def test_main_accepts_name_map_variants_and_writes_report_beside_each_records(tm
     assert not (tmp_path / "critical_path_report.md").exists()
 
 
+def test_execution_report_uses_the_prefix_name_map_and_its_own_dependencies(tmp_path):
+    execution = tmp_path / "recording_0" / "execution_42"
+    _write_rank_artifacts(execution, "name_map.json")
+    (execution / "name_map.json").rename(tmp_path / "name_map.json")
+    (tmp_path / "deps.json").write_text("not this execution's graph")
+
+    assert critical_path.main([str(tmp_path)]) == 0
+    report = execution / "critical_path_report.md"
+    assert "kernel_add" in report.read_text()
+
+    (execution / "deps.json").replace(tmp_path / "deps.json")
+    assert critical_path.main([str(execution)]) == 0
+    assert "kernel_add" in report.read_text()
+
+
 def test_main_writes_static_and_observed_full_traces(tmp_path):
     output_dir = tmp_path / "outputs" / "case"
     _write_visualization_artifacts(output_dir)

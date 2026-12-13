@@ -46,7 +46,7 @@ rounds stay uninstrumented. The harness warns for each one it switches off.
 | `--enable-pmu` | AICore hardware counters. Bare flag = `PIPE_UTILIZATION` (2); pass an event type to override, e.g. `--enable-pmu 4` |
 | `--dump-args` | Capture per-task arguments. `0` off; `1` partial; `2` full; `3` hybrid (all metadata plus payload selected via `Arg::dump(...)`) |
 | `--enable-dep-gen` | Capture the dependency graph |
-| `--enable-scope-stats` | Per-scope peaks to `<output_prefix>/scope_stats/scope_stats.jsonl` |
+| `--enable-scope-stats` | Per-scope peaks to `<output_prefix>/recording_N/execution_M/scope_stats/scope_stats.jsonl` |
 
 Which flag answers which question is tabulated in
 [How-to: profile a kernel](../how-to/profile-a-kernel.md).
@@ -59,7 +59,7 @@ flags in [`simpler_setup/tools/README.md`](../../../simpler_setup/tools/README.m
 | Tool | Input | Output |
 | ---- | ----- | ------ |
 | `strace_timing` | run log | host/device wall-clock breakdown; `--rounds-table` for per-round |
-| `swimlane_converter` | `chip_swimlane_records_*.json` | Perfetto trace + per-function task summary; `--overhead` adds the scheduler-overhead counters (needs `deps.json`) |
+| `swimlane_converter` | `chip_swimlane_records.json` | Perfetto trace + per-function task summary; `--overhead` adds the scheduler-overhead counters (needs `deps.json`) |
 | `sched_overhead_analysis` | swimlane + deps | scheduler bottleneck vs starvation verdict |
 | `core_swimlane` | args dump | intra-core pipeline trace for one task |
 | `deps_viewer` | `deps.json` | the dependency graph |
@@ -67,9 +67,12 @@ flags in [`simpler_setup/tools/README.md`](../../../simpler_setup/tools/README.m
 | `dump_viewer` | args dump | captured per-task arguments |
 | `scope_stats_plot` | `scope_stats.jsonl` | per-scope resource peaks |
 
+Choose an [execution directory](../../dfx/README.md#ascend-output-layout)
+under your call prefix. The example uses recording 0 and execution 1.
+
 ```bash
 python -m simpler_setup.tools.strace_timing <run.log> --rounds-table
-python -m simpler_setup.tools.swimlane_converter <chip_swimlane_records_*.json>
+python -m simpler_setup.tools.swimlane_converter "$OUTPUT_PREFIX/recording_0/execution_1/chip_swimlane_records.json"
 ```
 
 ## Environment variables

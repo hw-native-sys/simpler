@@ -425,6 +425,14 @@ inline std::string publication_temp_path(const std::string &csv_path, uint64_t r
            ".part.tmp";
 }
 
+inline std::string
+program_csv(const std::string &staging_path, uint64_t key, const std::optional<DfxExecutionEndRecord> &end) {
+    if (!end) return (key & DFX_RECORDING_KEY_TAG) == 0 ? staging_path : std::string{};
+    const auto directory =
+        execution_directory(std::filesystem::path(staging_path).parent_path(), end->execution_sequence);
+    return directory.empty() ? std::string{} : (directory / "pmu.csv").string();
+}
+
 // Publication replaces the final directory entry, so resolve its directory
 // aliases without following an existing final-file symlink.
 inline std::optional<std::string> publication_destination(const std::string &csv_path) {
@@ -590,7 +598,7 @@ struct ExecutionReceipt {
     uint64_t clamped_buffers{0};
     size_t appending{0};
     std::once_flag directory_once;
-    bool directory_claimed{false};
+    std::string csv;
     bool io_failed{false};
 };
 
@@ -610,6 +618,7 @@ struct Epoch {
     // Frozen at admission, before any callback can receive this run's data.
     Frozen frozen{};
     bool recorded_window{false};
+    RecordingOutput output;
     const char *protection_state{"not_acquired"};
     std::atomic<uint64_t> clamped_buffers{0};
     std::string csv_path;
@@ -742,8 +751,9 @@ public:
 
     bool run_begin(
         uint64_t recording_key, const std::string &csv_path, EventType event_type,
-        simpler::dfx::runs::AdmissionRefusal *why = nullptr, bool recorded_window = false
+        simpler::dfx::runs::AdmissionRefusal *why = nullptr, RecordingOutput output = {}
     ) {
+        const bool recorded_window = static_cast<bool>(output);
         if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Fatal;
         // A guard, not the configuration question's answer: a caller that
         // reaches here on a collector that retains nothing has already taken
@@ -778,7 +788,7 @@ public:
         // A failed epoch's temps are its evidence and this contract never
         // deletes them, so a later run under the same destination is refused
         // rather than allowed to write beside them.
-        if (failure_evidence_present(*destination)) {
+        if (!recorded_window && failure_evidence_present(*destination)) {
             LOG_ERROR(
                 "PmuCollector: run %llu refused, %s still holds a failed run's temporary files; "
                 "read them and remove them to reuse this destination",
@@ -795,7 +805,7 @@ public:
                 if (epochs_[i].state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Free)) {
                     // A destination an open epoch owns would have two writers
                     // and one publication point.
-                    if (epochs_[i].csv_path == *destination) {
+                    if (!recorded_window && !epochs_[i].recorded_window && epochs_[i].csv_path == *destination) {
                         LOG_ERROR(
                             "PmuCollector: run %llu refused, %s is still owned by run %llu",
                             static_cast<unsigned long long>(recording_key), csv_path.c_str(),
@@ -835,10 +845,11 @@ public:
             }
             // Every admission reservation precedes invalidating a published descriptor.
             // The local bank returns automatically if invalidation or initialization fails.
-            if (!invalidate_collection_metadata(*destination)) return false;
+            if (!recorded_window && !invalidate_collection_metadata(*destination)) return false;
             Epoch<Frozen> &epoch = epochs_[slot];
             epoch.recording_key.store(recording_key, std::memory_order_relaxed);
             epoch.recorded_window = recorded_window;
+            epoch.output = std::move(output);
             epoch.protection_state = "not_acquired";
             epoch.frozen = owner_.freeze_run_config(event_type);
             epoch.csv_path = *destination;
@@ -865,9 +876,16 @@ public:
         return !fatal_.load(std::memory_order_acquire);
     }
 
-    bool begin_recorded_window(uint64_t recording_key, const std::string &path, EventType event) {
+    bool begin_recorded_window(
+        uint64_t recording_key, const std::string &path, EventType event, RecordingOutput output = {}
+    ) {
         if (recorded_window_open(recording_key)) return false;
-        return run_begin(recording_key, path, event, nullptr, true);
+        if (!output) {
+            const auto destination = publication_destination(path);
+            if (!destination) return false;
+            output = RecordingOutput(std::filesystem::path(*destination).parent_path());
+        }
+        return run_begin(recording_key, path, event, nullptr, std::move(output));
     }
 
     bool recorded_window_open(uint64_t recording_key) const {
@@ -946,7 +964,7 @@ public:
                 // Preserve the temporary shards as evidence, just like a failed rename.
             }
         }
-        if (!receipt.directory_claimed) epoch.directory_failed = true;
+        if (receipt.csv.empty()) epoch.directory_failed = true;
         if (verdict_succeeds(epoch.recorded_verdict) && verdict != Verdict::PublishedEmpty)
             epoch.recorded_verdict = verdict;
         return verdict_succeeds(verdict) ? PublishResult::Published : PublishResult::Failed;
@@ -986,7 +1004,7 @@ public:
         std::scoped_lock lock(mu_);
         for (const auto &epoch : epochs_)
             if (epoch.state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Free) &&
-                epoch.csv_path == *destination)
+                !epoch.recorded_window && epoch.csv_path == *destination)
                 return std::nullopt;
         return failure_evidence_present(*destination) ? std::nullopt : destination;
     }
@@ -1000,6 +1018,10 @@ public:
      * lands here rather than in a log line nobody reads back.
      */
     void note_collector_failure(const char *reason) { set_fatal(reason); }
+
+    void note_publication_failure(uint64_t key) {
+        errors_.record(key, Verdict::WriteFailed, "could not publish the PMU CSV");
+    }
 
     /**
      * Tell the owning context that this collector's capacity may have moved.
@@ -1560,24 +1582,14 @@ public:
     }
 
 private:
-    // Different runners can issue the same recording key and sequence. Claim
-    // this directory before the first shard opens, or at END for an empty run.
-    // Concurrent shards share one result without holding the receipt-map lock.
-    static std::string claim_execution_csv(const Epoch<Frozen> &epoch, uint64_t sequence, ExecutionReceipt &receipt) {
-        const std::filesystem::path base(epoch.csv_path);
-        const auto directory = base.parent_path() / ("execution_" + std::to_string(sequence));
+    // Resolve the shared directory once, before the first shard opens or at END for an empty replay.
+    static const std::string &
+    claim_execution_csv(const Epoch<Frozen> &epoch, uint64_t sequence, ExecutionReceipt &receipt) {
         std::call_once(receipt.directory_once, [&] {
-            std::error_code error;
-            std::filesystem::create_directories(base.parent_path(), error);
-            receipt.directory_claimed = !error && std::filesystem::create_directory(directory, error);
-            if (!receipt.directory_claimed) {
-                LOG_ERROR(
-                    "PmuCollector: cannot claim PMU execution directory %s: %s", directory.c_str(),
-                    error ? error.message().c_str() : "directory already exists"
-                );
-            }
+            const auto directory = epoch.output.execution(sequence);
+            if (!directory.empty()) receipt.csv = (directory / "pmu.csv").string();
         });
-        return receipt.directory_claimed ? (directory / base.filename()).string() : std::string{};
+        return receipt.csv;
     }
 
     ExecutionReceipt *execution_receipt(Epoch<Frozen> &epoch, uint64_t sequence) {
@@ -1838,7 +1850,7 @@ private:
                 detail = "PMU execution receipt storage failed";
             } else if (epoch.directory_failed) {
                 verdict = Verdict::WriteFailed;
-                detail = "PMU execution directory already exists or could not be created";
+                detail = "PMU execution directory could not be created";
             } else if (!shards_closed) {
                 verdict = Verdict::WriteFailed;
             } else if (epoch.cut.counters_exhausted) {
@@ -1890,9 +1902,9 @@ private:
         );
 
         if (verdict != Verdict::WriteFailed && collected > 0) {
-            if (merge_shards_and_publish(
-                    epoch.csv_path, recording_key, epoch.csv_header, epoch.shard_paths, epoch.shard_rows
-                )) {
+            const auto csv = program_csv(epoch.csv_path, recording_key, epoch.program_execution_end);
+            if (!csv.empty() &&
+                merge_shards_and_publish(csv, recording_key, epoch.csv_header, epoch.shard_paths, epoch.shard_rows)) {
                 remove_shard_temps(epoch.shard_paths);
             } else {
                 // A write failure keeps every temp it has: they are the
@@ -2035,6 +2047,7 @@ private:
         {
             std::scoped_lock lk(mu_);
             epoch.recorded_window = false;
+            epoch.output = {};
             epoch.csv_path.clear();
             epoch.csv_header.clear();
             epoch.shard_paths.clear();

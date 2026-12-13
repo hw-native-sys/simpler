@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from simpler_setup.tools.dfx_output import execution_directories, single_execution_directory
 from simpler_setup.tools.pmu_samples import read_pmu_samples
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
 from tests.ut.py.hardware.test_kernel_mode_c_api import (
@@ -65,15 +66,13 @@ def _run(device, root, replays):
     prepare_rc = lib.simpler_kernel_mode_prepare_callable(ctx, 0, image, len(image))
     assert prepare_rc == 0, f"prepare_callable failed with rc={prepare_rc}"
     model = _Model(lib, ctx, caller, config, (_EPOCH,))
-    assert not list(root.glob("execution_*")), "capture published execution samples"
+    assert not execution_directories(root), "capture published execution samples"
     assert lib.simpler_unregister_callable(ctx, 0) != 0
     for value in (2, 7, 19)[:replays]:
         model.replay(value)
     model.close()
     _flush(lib, ctx)
-    archives = sorted(
-        root.glob("execution_*/pmu.csv"), key=lambda path: int(path.parent.name.removeprefix("execution_"))
-    )
+    archives = [directory / "pmu.csv" for directory in execution_directories(root)]
     assert len(archives) == replays, archives
     assert not (root / "pmu.csv").exists()
     recorded = [read_pmu_samples(path, recorded=True) for path in archives]
@@ -99,7 +98,7 @@ def _run(device, root, replays):
     assert lib.simpler_wait_run(ctx, eager.run) == 0
     eager.close()
     _flush(lib, ctx)
-    ordinary = read_pmu_samples(eager_root / "pmu.csv")
+    ordinary = read_pmu_samples(single_execution_directory(eager_root) / "pmu.csv")
     assert ordinary["records"] and {int(row["event_type"]) for row in ordinary["records"]} == {4}, ordinary
     [eager_sequence] = {int(row["execution_sequence"]) for row in ordinary["records"]}
     assert eager_sequence > 0

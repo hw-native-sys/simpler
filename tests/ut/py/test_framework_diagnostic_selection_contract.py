@@ -72,8 +72,8 @@ def _write(folder, runtime, level, event, sequence):
 def exports(tmp_path, consumer):
     (tmp_path / "poison").mkdir()
     for index, (level, event) in enumerate(consumer._SELECTIONS):
-        folder = tmp_path / str(index)
-        folder.mkdir()
+        folder = tmp_path / str(index) / "recording_0" / f"execution_{index + 10}" if level else tmp_path / str(index)
+        folder.mkdir(parents=True)
         _write(folder, "host_build_graph", level, event, index + 10)
     return tmp_path
 
@@ -82,11 +82,11 @@ def test_canonical_reader_accepts_per_call_selections(consumer, exports):
     assert consumer._check_exports(exports, "host_build_graph") == [11, 12]
 
 
-def test_off_call_rejects_retained_swimlane_form_without_fixed_files(consumer, exports):
-    retained = exports / "3/swimlane-0"
-    retained.mkdir()
+def test_off_call_rejects_unexpected_execution(consumer, exports):
+    execution = exports / "3/recording_0/execution_13"
+    execution.mkdir(parents=True)
     capture = Capture(runtime="host_build_graph", level=1).aicore_task(task_id=hbg_sub_task(1, 0), start=120, end=180)
-    artifact = retained / "records_e13.json"
+    artifact = execution / "chip_swimlane_records.json"
     raw = capture.build()
     raw["metadata"]["collection"] = {"execution_end": {"sequence": 13, "status": 0, "dropped_records": 0}}
     artifact.write_text(json.dumps(raw))
@@ -117,7 +117,7 @@ def test_off_calls_allow_host_logs_without_diagnostic_records(consumer, exports)
     ],
 )
 def test_actual_checker_rejects_misattribution(consumer, exports, defect):
-    folder = exports / "2"
+    folder = exports / "2/recording_0/execution_12"
     if defect == "stale_level":
         _write(folder, "host_build_graph", 1, 4, 12)
     elif defect == "stale_event":
@@ -133,7 +133,9 @@ def test_actual_checker_rejects_misattribution(consumer, exports, defect):
         del data["scheduler_records"]
         path.write_text(json.dumps(data))
     elif defect == "off_record":
-        _write(exports / "3", "host_build_graph", 1, 2, 13)
+        unexpected = exports / "3/recording_0/execution_13"
+        unexpected.mkdir(parents=True)
+        _write(unexpected, "host_build_graph", 1, 2, 13)
     elif defect == "poison":
         (exports / "poison/pmu.csv").write_text("late export")
     elif defect == "missing":
@@ -163,7 +165,10 @@ def transport(consumer, monkeypatch):
                 raise error
             events.append("retire")
             folder, runtime, level, event = self.selection
-            _write(folder, runtime, level, event, self.sequence)
+            if level:
+                folder = folder / "recording_0" / f"execution_{self.sequence}"
+                folder.mkdir(parents=True)
+                _write(folder, runtime, level, event, self.sequence)
 
     class Worker:
         closed = False

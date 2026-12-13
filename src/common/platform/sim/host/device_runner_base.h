@@ -795,7 +795,7 @@ public:
      */
     int arm_dfx_execution(PreparedExecution &prepared, KernelArgs &kernel_args, bool device_dep_gen);
     bool open_dfx_execution(const KernelArgs &kernel_args);
-    int settle_dfx_execution(uint64_t key, bool device_execution_complete);
+    int settle_dfx_execution(uint64_t key);
     virtual bool settle_dep_gen_execution(uint64_t, const DfxExecutionEndRecord &) { return false; }
     virtual void emit_device_dep_gen_graph(const DfxRunConfig &, uint64_t, bool, bool) {}
     void finish_dfx_execution_service() { dfx_execution_.forget_transport(); }
@@ -915,7 +915,7 @@ public:
         const bool producers_stopped = prepared.producers_stopped();
         int dfx_rc = device_execution_complete && !producers_stopped ? PTO_RUNTIME_ERR_INTERNAL : 0;
         if (dfx_recording_key != 0) {
-            if (producers_stopped) dfx_rc = settle_dfx_execution(dfx_recording_key, device_execution_complete);
+            if (producers_stopped) dfx_rc = settle_dfx_execution(dfx_recording_key);
             else dfx_execution_.abandon(dfx_recording_key);
         }
         const bool dfx_complete = device_execution_complete && dfx_rc == 0;

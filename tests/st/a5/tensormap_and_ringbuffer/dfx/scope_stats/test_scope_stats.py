@@ -30,6 +30,7 @@ from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _outputs_dir, _sanitize_for_filename
+from simpler_setup.tools.dfx_output import single_execution_directory
 
 KERNELS_BASE = "../../../../../../examples/a5/tensormap_and_ringbuffer/vector_example/kernels"
 _REQUIRED_RECORD_FIELDS = {
@@ -128,7 +129,7 @@ class TestScopeStats(SceneTestCase):
             f"no output directory matching {safe_label}_* created this run — "
             f"--enable-scope-stats was on but the run produced no per-case output dir"
         )
-        out_dir = max(matches, key=lambda p: p.stat().st_mtime)
+        out_dir = single_execution_directory(max(matches, key=lambda p: p.stat().st_mtime))
         path = out_dir / "scope_stats" / "scope_stats.jsonl"
         assert path.exists(), f"scope_stats.jsonl missing under {out_dir} — collector finalize failed?"
         lines = [ln for ln in path.read_text().splitlines() if ln.strip()]

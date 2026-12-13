@@ -15,6 +15,7 @@ import torch
 from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, scene_test
+from simpler_setup.tools.dfx_output import single_execution_directory
 from tests.st.a5.host_build_graph.urma_device.test_urma_device import _HbgUrmaDevice
 from tests.st.a5.tensormap_and_ringbuffer.urma_deferred_completion.test_urma_deferred_completion import _case
 
@@ -122,10 +123,10 @@ class _RowCase(_HbgUrmaDevice):
     def _run_and_validate(self, *args, **kwargs):
         super()._run_and_validate(*args, **kwargs)
         if kwargs.get("enable_chip_swimlane", 0) >= 2:
-            paths = sorted(Path(kwargs["output_prefix"]).glob("rank*/d*/chip_swimlane_records.json"))
-            assert [p.parent.parent.name for p in paths] == ["rank0", "rank1"]
-            for path in paths:
-                _check_events(path, self.TERMINAL)
+            prefixes = sorted(Path(kwargs["output_prefix"]).glob("rank*/d*"))
+            assert [prefix.parent.name for prefix in prefixes] == ["rank0", "rank1"]
+            for prefix in prefixes:
+                _check_events(single_execution_directory(prefix) / "chip_swimlane_records.json", self.TERMINAL)
 
 
 @scene_test(level=3, runtime="host_build_graph")

@@ -374,6 +374,17 @@ TEST(ScopeStatsRetainedRuns, TwoUnpublishedExportsAreAllowedAndAThirdIsRefused) 
     fx.close(4204);
 }
 
+TEST(ScopeStatsRetainedRuns, ProgramCannotPublishWithoutEnd) {
+    RetainedFixture fx("missing-end");
+    constexpr uint64_t key = DFX_RECORDING_KEY_TAG | 4299;
+    ASSERT_TRUE(fx.begin(key, fx.root.prefix("run-a")));
+    fx.produce(key, 1, true, "test.cpp");
+    fx.close(key);
+    std::string error;
+    EXPECT_FALSE(fx.flush(&error));
+    EXPECT_FALSE(fs::exists(fx.root.artifact("run-a")));
+}
+
 /**
  * A destination that already exists is neither removed nor overwritten, the
  * run fails, and no temporary evidence is left behind.
@@ -1507,7 +1518,7 @@ TEST(ScopeStatsRetainedRuns, DeviceEndPartitionsReusedScopeSitesAndZeroSampleExe
         EXPECT_EQ(stats.charged_bytes, baseline);
         EXPECT_EQ(stats.published, static_cast<uint64_t>(execution));
         const auto dir =
-            fx.root.prefix("capture") / "scope_stats" / "recording_0" / ("execution_" + std::to_string(execution));
+            fx.root.prefix("capture") / "recording_0" / ("execution_" + std::to_string(execution)) / "scope_stats";
         const auto body = read_file(dir / "scope_stats.jsonl");
         EXPECT_NE(body.find("\"execution_sequence\": " + std::to_string(execution)), std::string::npos);
         EXPECT_EQ(record_lines(body), execution == 2 ? 0u : 2u);
@@ -1553,7 +1564,7 @@ TEST(ScopeStatsRetainedRuns, MismatchedLivePayloadIsRetiredAndSuccessorStillPubl
         EXPECT_EQ(result, sequence == 1 ? PublishResult::Failed : PublishResult::Published);
         EXPECT_EQ(fx.collector.retained_run_stats_for_test().charged_bytes, baseline);
         const auto dir =
-            fx.root.prefix("capture") / "scope_stats" / "recording_0" / ("execution_" + std::to_string(sequence));
+            fx.root.prefix("capture") / "recording_0" / ("execution_" + std::to_string(sequence)) / "scope_stats";
         const auto body = read_file(dir / "scope_stats.jsonl");
         EXPECT_EQ(record_lines(body), sequence - 1);
     }

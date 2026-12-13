@@ -474,11 +474,11 @@ void DepGenCollector::ExecutionReceipt::receive(uint64_t key, uint64_t seq) {
     ++buffers;
 }
 
-bool DepGenCollector::ExecutionReceipt::matches() const {
+bool DepGenCollector::ExecutionReceipt::matches(bool require_run_success) const {
     if (!end.has_value()) return true;
     const auto &counts = dfx_feature_end(*end, DfxExecutionFeature::DepGen);
-    return !mismatched && end->status == 0 && counts.status == 0 && counts.dropped_records == 0 &&
-           counts.published_buffers == buffers &&
+    return !mismatched && (!require_run_success || end->status == 0) && counts.status == 0 &&
+           counts.dropped_records == 0 && counts.published_buffers == buffers &&
            (buffers == 0 || (recording_key == end->recording_key && sequence == end->execution_sequence));
 }
 
@@ -513,6 +513,7 @@ DepGenCollector::reconcile_report_from_terminal(uint64_t recording_key, simpler:
     report_drain_drops();
     bool clamped = false;
     bool foreign = false;
+    uint64_t sequence = 0;
     uint64_t received = 0;
     {
         std::scoped_lock lock(records_mutex_);
@@ -530,13 +531,16 @@ DepGenCollector::reconcile_report_from_terminal(uint64_t recording_key, simpler:
         }
         clamped = owner != nullptr ? owner->clamped : host_clamped_;
         const uint64_t refused = owner != nullptr ? owner->refused : refused_records_;
-        foreign = foreign_recording_records_ > 0 || refused > 0 ||
-                  !(owner != nullptr ? owner->execution : ordinary_execution_).matches();
+        const auto &receipt = owner != nullptr ? owner->execution : ordinary_execution_;
+        if (receipt.end) sequence = receipt.end->execution_sequence;
+        foreign = foreign_recording_records_ > 0 || refused > 0 || !receipt.matches();
         received = owner != nullptr ? owner->received : total_collected_;
     }
-    return simpler::dfx::dep_gen_runs::reconcile_from_terminal(
+    auto report = simpler::dfx::dep_gen_runs::reconcile_from_terminal(
         terminal_banks_.settle(bank, recording_key, received), clamped, foreign
     );
+    report.execution_sequence = sequence;
+    return report;
 }
 
 simpler::dfx::dep_gen_runs::ReconcileReport DepGenCollector::reconcile_report() {
@@ -617,7 +621,11 @@ simpler::dfx::dep_gen_runs::ReconcileReport DepGenCollector::reconcile_report() 
         // this is a consistent read rather than a racing one.
         std::scoped_lock lock(records_mutex_);
         out.host_clamped = host_clamped_;
-        out.identity_foreign = foreign_recording_records_ > 0 || refused_records_ > 0 || !ordinary_execution_.matches();
+        if (ordinary_execution_.end) out.execution_sequence = ordinary_execution_.end->execution_sequence;
+        // Emergency shutdown can flush a complete graph. Require the DepGen
+        // status, receipts and producer counters even when the run itself failed.
+        out.identity_foreign = foreign_recording_records_ > 0 || refused_records_ > 0 ||
+                               !ordinary_execution_.matches(/*require_run_success=*/false);
     }
     out.reset_unpublished = reset_unpublished_;
     if (out.host_clamped || out.identity_foreign || out.reset_unpublished) clean = false;

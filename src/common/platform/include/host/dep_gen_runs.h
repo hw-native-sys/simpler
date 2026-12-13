@@ -89,6 +89,7 @@ inline constexpr int32_t kMaxTaskLocalId = (1 << 30) - 1;
  * same set through its own channel.
  */
 struct ReconcileReport {
+    uint64_t execution_sequence{0};
     bool clean{false};               // every check below passed
     bool region_read_failed{false};  // the shared region D2H reported failure
     bool buffer_read_failed{false};  // the in-flight buffer's D2H reported failure

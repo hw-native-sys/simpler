@@ -204,7 +204,19 @@ private:
     fs::path path_;
 };
 
-/** Files a collector published, across every reserved artifact directory. */
+fs::path execution_file(const fs::path &recording, uint64_t sequence) {
+    return recording / ("execution_" + std::to_string(sequence)) / "chip_swimlane_records.json";
+}
+
+size_t execution_files(const fs::path &root) {
+    size_t count = 0;
+    for (const auto &entry : fs::recursive_directory_iterator(root)) {
+        if (entry.path().filename() == "chip_swimlane_records.json") ++count;
+    }
+    return count;
+}
+
+/** Non-END exports use the collector's own reserved artifact directories. */
 std::vector<fs::path> published_files(const fs::path &root) {
     std::vector<fs::path> found;
     std::error_code ec;
@@ -2435,8 +2447,10 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveDeviceEndsReleaseBuffersAndKeepEmptyExecu
     metadata.host_submit_records = host_submit_rows(1);
     metadata.host_phase_submitted_tasks = 1;
     metadata.host_phase_total_records = 1;
+    const simpler::dfx::RecordingOutput output(fx.dir.path());
     EXPECT_FALSE(fx.collector.begin_recorded_window(kRuntimeEpoch, metadata));
-    ASSERT_TRUE(fx.collector.begin_recorded_window(recording_key, metadata));
+    ASSERT_TRUE(fx.collector.begin_recorded_window(recording_key, metadata, nullptr, 0, nullptr, nullptr, output));
+    EXPECT_TRUE(fs::is_empty(fx.dir.path()));
     EXPECT_FALSE(fx.collector.recorded_window_open(kRuntimeEpoch));
     set_chip_swimlane_enabled(true);
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(fx.shm()));
@@ -2476,7 +2490,7 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveDeviceEndsReleaseBuffersAndKeepEmptyExecu
         if (execution == 0 || execution + 1 == std::size(counts)) {
             ASSERT_TRUE(execution_service.flush(8000));
             EXPECT_TRUE(fx.collector.recorded_window_open(recording_key));
-            EXPECT_EQ(published_files(fx.dir.path()).size(), execution + 1);
+            EXPECT_EQ(execution_files(fx.dir.path()), execution + 1);
             EXPECT_EQ(fx.collector.retained_run_stats_for_test().host_charged, prepared_bytes);
         }
     }
@@ -2487,12 +2501,14 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveDeviceEndsReleaseBuffersAndKeepEmptyExecu
     ASSERT_TRUE(fx.collector.close_recorded_window(recording_key, 8000));
     std::string error;
     ASSERT_TRUE(fx.collector.flush_retained_runs(8000, &error)) << error;
-    ASSERT_EQ(published_files(fx.dir.path()).size(), std::size(counts));
+    ASSERT_EQ(execution_files(fx.dir.path()), std::size(counts));
+    const auto recording = output.directory();
+    ASSERT_EQ(std::distance(fs::directory_iterator(fx.dir.path()), fs::directory_iterator{}), 1);
     for (size_t i = 0; i < std::size(counts); ++i) {
         const uint64_t sequence = i + 1;
-        const auto path = published_file_for_epoch(fx.dir.path(), sequence);
-        ASSERT_FALSE(path.empty()) << sequence;
-        const auto preparation = path.parent_path() / "host_preparation.json";
+        const auto path = execution_file(recording, sequence);
+        ASSERT_TRUE(fs::exists(path)) << path;
+        const auto preparation = recording / "host_preparation.json";
         const auto host_body = read_file(preparation);
         EXPECT_NE(host_body.find(recorded_records_field(1)), std::string::npos);
         EXPECT_NE(host_body.find("\"host_orchestrator_phases\": [["), std::string::npos);
@@ -2504,7 +2520,7 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveDeviceEndsReleaseBuffersAndKeepEmptyExecu
         EXPECT_NE(body.find("\"recording_key\": 1,"), std::string::npos);
         EXPECT_EQ(body.find("run_epoch"), std::string::npos);
         EXPECT_EQ(body.find("\"host_invocation\""), std::string::npos);
-        EXPECT_NE(body.find("\"host_preparation_file\": \"host_preparation.json\""), std::string::npos);
+        EXPECT_NE(body.find("\"host_preparation_file\": \"../host_preparation.json\""), std::string::npos);
         EXPECT_EQ(body.find(recorded_records_field(1)), std::string::npos);
     }
 }
@@ -2514,6 +2530,7 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveDeviceEndsReleaseBuffersAndKeepEmptyExecu
 struct LiveRecording : RetainedRunsFixture {
     simpler::dfx::ExecutionService keys;
     const uint64_t key = keys.allocate_recording_key();
+    const simpler::dfx::RecordingOutput output{dir.path()};
     size_t prepared_bytes = 0;
 
     explicit LiveRecording(const char *name) :
@@ -2523,9 +2540,11 @@ struct LiveRecording : RetainedRunsFixture {
         metadata.level = ChipSwimlaneLevel::TASK_TIMING;
         metadata.num_aicore = 1;
         metadata.device_execution_ends = true;
-        EXPECT_TRUE(collector.begin_recorded_window(key, metadata));
+        EXPECT_TRUE(collector.begin_recorded_window(key, metadata, nullptr, 0, nullptr, nullptr, output));
         prepared_bytes = collector.retained_run_stats_for_test().host_charged;
     }
+
+    fs::path artifact(uint64_t sequence) const { return execution_file(output.directory(), sequence); }
 
     simpler::dfx::PublishResult publish(uint64_t sequence, uint64_t buffers) {
         constexpr auto feature = DfxExecutionFeature::ChipSwimlane;
@@ -2560,14 +2579,14 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveEndWaitsForItsOwnBuffersAndRejectsLateDel
     EXPECT_EQ(fx.publish(1, 1), PublishResult::Pending);
     fx.deliver(2, 3);
     EXPECT_EQ(fx.publish(1, 1), PublishResult::Pending);
-    EXPECT_TRUE(published_files(fx.dir.path()).empty());
+    EXPECT_TRUE(fs::is_empty(fx.dir.path()));
     fx.deliver(1, 2);
     ASSERT_EQ(fx.publish(1, 1), PublishResult::Published);
     EXPECT_EQ(fx.publish(1, 1), PublishResult::Failed);
     fx.deliver(1, 4);
     ASSERT_EQ(fx.publish(2, 1), PublishResult::Published);
-    EXPECT_EQ(task_rows(read_file(published_file_for_epoch(fx.dir.path(), 1))), 2u);
-    EXPECT_EQ(task_rows(read_file(published_file_for_epoch(fx.dir.path(), 2))), 3u);
+    EXPECT_EQ(task_rows(read_file(fx.artifact(1))), 2u);
+    EXPECT_EQ(task_rows(read_file(fx.artifact(2))), 3u);
     EXPECT_EQ(fx.collector.retained_run_stats_for_test().host_charged, fx.prepared_bytes);
     ASSERT_TRUE(fx.collector.close_recorded_window(fx.key, 8000));
     std::string error;
@@ -2581,12 +2600,12 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveMismatchRetiresTheDescriptorWithoutChargi
     EXPECT_EQ(fx.publish(1, 1), PublishResult::Pending);
     fx.deliver(1, 3, /*payload_sequence=*/2);
     EXPECT_EQ(fx.publish(1, 1), PublishResult::Failed);
-    const auto first = read_file(published_file_for_epoch(fx.dir.path(), 1));
+    const auto first = read_file(fx.artifact(1));
     EXPECT_EQ(task_rows(first), 0u);
     EXPECT_NE(first.find("\"transport_retired_records\": 3"), std::string::npos);
     fx.deliver(2, 1);
     ASSERT_EQ(fx.publish(2, 1), PublishResult::Published);
-    EXPECT_EQ(task_rows(read_file(published_file_for_epoch(fx.dir.path(), 2))), 1u);
+    EXPECT_EQ(task_rows(read_file(fx.artifact(2))), 1u);
     ASSERT_TRUE(fx.collector.close_recorded_window(fx.key, 8000));
     std::string error;
     EXPECT_FALSE(fx.collector.flush_retained_runs(8000, &error));
@@ -2606,11 +2625,11 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveTransportLossSettlesOnlyItsExecution) {
     retired.info.record_count = 7;
     fx.collector.on_handoff_retired(retired);
     EXPECT_EQ(fx.publish(1, 2), PublishResult::Failed);
-    const auto first = read_file(published_file_for_epoch(fx.dir.path(), 1));
+    const auto first = read_file(fx.artifact(1));
     EXPECT_EQ(task_rows(first), 2u);
     EXPECT_NE(first.find("\"transport_retired_records\": 7"), std::string::npos);
     ASSERT_EQ(fx.publish(2, 0), PublishResult::Published);
-    const auto second = read_file(published_file_for_epoch(fx.dir.path(), 2));
+    const auto second = read_file(fx.artifact(2));
     EXPECT_NE(second.find("\"transport_retired\": 0"), std::string::npos);
     EXPECT_EQ(fx.collector.retained_run_stats_for_test().host_charged, fx.prepared_bytes);
     ASSERT_TRUE(fx.collector.close_recorded_window(fx.key, 8000));
@@ -2622,9 +2641,8 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveTransportLossSettlesOnlyItsExecution) {
 TEST(ChipSwimlaneRetainedRunsTest, LiveWriteFailureReleasesRowsAndKeepsTheRecordingOpen) {
     using simpler::dfx::PublishResult;
     LiveRecording fx("live-write-failure");
-    const auto directory = fs::directory_iterator(fx.dir.path());
-    ASSERT_NE(directory, fs::directory_iterator{});
-    const auto occupied = directory->path() / "records_e1.json";
+    ASSERT_FALSE(fx.output.execution(1).empty());
+    const auto occupied = fx.artifact(1);
     std::ofstream(occupied) << "keep";
     fx.deliver(1, 2);
     EXPECT_EQ(fx.publish(1, 1), PublishResult::Failed);
@@ -2633,12 +2651,12 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveWriteFailureReleasesRowsAndKeepsTheRecord
 
     fx.deliver(2, 1);
     EXPECT_EQ(fx.publish(2, 0), PublishResult::Failed);
-    EXPECT_TRUE(published_file_for_epoch(fx.dir.path(), 2).empty());
+    EXPECT_FALSE(fs::exists(fx.artifact(2)));
     EXPECT_EQ(fx.collector.retained_run_stats_for_test().host_charged, fx.prepared_bytes);
 
     fx.deliver(3, 2);
     ASSERT_EQ(fx.publish(3, 1), PublishResult::Published);
-    EXPECT_EQ(task_rows(read_file(published_file_for_epoch(fx.dir.path(), 3))), 2u);
+    EXPECT_EQ(task_rows(read_file(fx.artifact(3))), 2u);
     ASSERT_TRUE(fx.collector.close_recorded_window(fx.key, 8000));
     std::string error;
     EXPECT_FALSE(fx.collector.flush_retained_runs(8000, &error));
@@ -2651,12 +2669,22 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveCloseRejectsOrphanBuffers) {
     ASSERT_TRUE(fx.collector.close_recorded_window(fx.key, 8000));
     std::string error;
     EXPECT_FALSE(fx.collector.flush_retained_runs(8000, &error));
-    EXPECT_TRUE(published_files(fx.dir.path()).empty());
+    EXPECT_TRUE(fs::is_empty(fx.dir.path()));
     EXPECT_TRUE(fx.collector.retained_runs_idle());
 }
 
-TEST(ChipSwimlaneRetainedRunsTest, OneShotEndAndRowsFollowTheirOwnProgramOwner) {
+TEST(ChipSwimlaneRetainedRunsTest, IdleKernelRecordingReservesNoOutput) {
+    LiveRecording fx("idle-recording");
+    ASSERT_TRUE(fx.collector.close_recorded_window(fx.key, 8000));
+    std::string error;
+    ASSERT_TRUE(fx.collector.flush_retained_runs(8000, &error)) << error;
+    EXPECT_TRUE(fs::is_empty(fx.dir.path()));
+}
+
+static void check_program_execution_output(bool retain) {
     RetainedRunsFixture fx("program-device-ends", 1, 1, 0, ChipSwimlaneLevel::SCHED_PHASES);
+    fx.collector.configure_retained_runs(retain, simpler::dfx::runs::kDefaultBudgetBytes);
+    std::vector<fs::path> recordings;
     constexpr simpler::dfx::HostInvocation kHostSpans[] = {{43, 67102}, {43, 67101}};
     simpler::dfx::ExecutionCoordinator execution_service;
     ASSERT_TRUE(execution_service.start(nullptr, {}, {}, retained_thread_factory));
@@ -2669,9 +2697,13 @@ TEST(ChipSwimlaneRetainedRunsTest, OneShotEndAndRowsFollowTheirOwnProgramOwner) 
         NativeRunArtifactIdentity identity{};
         identity.owner_instance_id[0] = 42;
         identity.dispatch_id = i + 100;
+        recordings.push_back(simpler::dfx::RecordingOutput(fx.dir.path()).directory());
+        ASSERT_FALSE(recordings.back().empty());
         ASSERT_TRUE(fx.collector.run_begin_execution(
-            keys[i], fx.dir.str(), ChipSwimlaneLevel::SCHED_PHASES, types, 1, false, &identity, nullptr, kHostSpans[i]
+            keys[i], recordings.back().string(), ChipSwimlaneLevel::SCHED_PHASES, types, 1, false, &identity, nullptr,
+            kHostSpans[i]
         ));
+        EXPECT_TRUE(fs::is_empty(recordings.back()));
     }
 
     set_chip_swimlane_enabled(true);
@@ -2715,10 +2747,10 @@ TEST(ChipSwimlaneRetainedRunsTest, OneShotEndAndRowsFollowTheirOwnProgramOwner) 
     fx.collector.run_close(keys[1], true);
     std::string error;
     ASSERT_TRUE(fx.collector.flush_retained_runs(8000, &error)) << error;
-    ASSERT_EQ(published_files(fx.dir.path()).size(), std::size(keys));
+    ASSERT_EQ(execution_files(fx.dir.path()), std::size(keys));
     for (size_t i = 0; i < std::size(keys); ++i) {
         const uint64_t sequence = i + 1;
-        const auto body = read_file(published_file_for_epoch(fx.dir.path(), sequence));
+        const auto body = read_file(execution_file(recordings[i], sequence));
         EXPECT_EQ(task_rows(body), 2 * (i + 1));
         EXPECT_NE(body.find("\"execution_end\": {\"sequence\": " + std::to_string(sequence)), std::string::npos);
         EXPECT_NE(
@@ -2730,6 +2762,14 @@ TEST(ChipSwimlaneRetainedRunsTest, OneShotEndAndRowsFollowTheirOwnProgramOwner) 
         EXPECT_NE(body.find("\"scheduler_records\": {"), std::string::npos);
         EXPECT_EQ(body.find("\"recorded_window\""), std::string::npos);
     }
+}
+
+TEST(ChipSwimlaneRetainedRunsTest, OneShotEndAndRowsFollowTheirOwnProgramOwner) {
+    check_program_execution_output(true);
+}
+
+TEST(ChipSwimlaneRetainedRunsTest, ProgramWithoutRetentionUsesTheSameExecutionLayout) {
+    check_program_execution_output(false);
 }
 
 TEST(ChipSwimlaneRetainedRunsTest, RecordedWindowWithNoDeviceEndHasNoExecutionArtifact) {
@@ -2760,9 +2800,10 @@ TEST(ChipSwimlaneRetainedRunsTest, RecordedWindowWithNoDeviceEndHasNoExecutionAr
     ASSERT_TRUE(fx.collector.close_recorded_window(recording_key, 8000));
     std::string error;
     ASSERT_TRUE(fx.collector.flush_retained_runs(8000, &error)) << error;
-    EXPECT_TRUE(published_files(fx.dir.path()).empty());
     const auto directory = fs::directory_iterator(fx.dir.path());
     ASSERT_NE(directory, fs::directory_iterator{});
+    EXPECT_EQ(directory->path().filename().string().find("recording_"), 0u);
+    EXPECT_EQ(std::distance(fs::directory_iterator(directory->path()), fs::directory_iterator{}), 1);
     const auto preparation = directory->path() / "host_preparation.json";
     EXPECT_NE(read_file(preparation).find(recorded_records_field(1)), std::string::npos);
 }
@@ -2917,7 +2958,7 @@ TEST(ChipSwimlaneRetainedRunsTest, RecordedCloseRetriesMissingAndFailedCutsWitho
     std::string error;
     ASSERT_TRUE(collector.flush_retained_runs(8000, &error)) << error;
     EXPECT_TRUE(collector.retained_runs_idle());
-    EXPECT_EQ(published_files(root.path()).size(), 1u);
+    EXPECT_EQ(execution_files(root.path()), 1u);
 }
 
 TEST(ChipSwimlaneRetainedRunsTest, RecordedWriteFailureDoesNotHoldDetachedPoolReferences) {

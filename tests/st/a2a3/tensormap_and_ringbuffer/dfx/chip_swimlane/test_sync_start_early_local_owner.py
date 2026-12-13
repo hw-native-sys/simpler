@@ -32,6 +32,7 @@ import torch
 from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import Scalar, SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
+from simpler_setup.tools.dfx_output import single_execution_directory
 from simpler_setup.tools.swimlane_converter import read_perf_data
 
 FLOATS_PER_CACHE_LINE = 16
@@ -127,7 +128,7 @@ class TestSyncStartEarlyLocalOwner(SceneTestCase):
         config = super()._build_config(config_dict, *args, **kwargs)
         self._trace_perf_level = int(kwargs.get("enable_chip_swimlane", args[0] if args else 0))
         output_prefix = kwargs.get("output_prefix", "")
-        self._trace_perf_path = Path(output_prefix) / "chip_swimlane_records.json" if output_prefix else None
+        self._trace_prefix = Path(output_prefix) if output_prefix else None
         return config
 
     def compare_outputs(self, test_args, golden_args, output_names, params):
@@ -135,8 +136,8 @@ class TestSyncStartEarlyLocalOwner(SceneTestCase):
         if getattr(self, "_trace_perf_level", 0) < 3:
             return
 
-        perf_path = self._trace_perf_path
-        assert perf_path is not None, "chip swimlane enabled without an output prefix"
+        assert self._trace_prefix is not None, "chip swimlane enabled without an output prefix"
+        perf_path = single_execution_directory(self._trace_prefix) / "chip_swimlane_records.json"
         assert perf_path.exists(), f"chip_swimlane_records.json missing under {perf_path.parent}"
 
         perf = read_perf_data(perf_path)

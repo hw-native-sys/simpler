@@ -36,8 +36,8 @@ produces no records.
 
 ### Step 2 — Locate the output
 
-The run writes `scope_stats/scope_stats.jsonl` under the per-task
-output prefix. It is NDJSON: line 1 is run metadata, every subsequent
+The run writes `scope_stats/scope_stats.jsonl` in its
+[execution directory](README.md#ascend-output-layout). It is NDJSON: line 1 is run metadata, every subsequent
 line is one scope sample. See [§3](#3-output-scope_statsjsonl) for the
 schema.
 
@@ -63,7 +63,7 @@ python "tests/st/${CASE}/test_${NAME}.py" -p a2a3 -d 0 --enable-scope-stats
 inspect the first line:
 
 ```bash
-python - <<'PY' path/to/output_prefix/scope_stats/scope_stats.jsonl
+python - <<'PY' path/to/output_prefix/recording_0/execution_1/scope_stats/scope_stats.jsonl
 import json, sys
 with open(sys.argv[1]) as f:
     meta = json.loads(f.readline())
@@ -80,8 +80,8 @@ were actually touched by the run; they are scope records, not task counts.
 ### Step 3 — Visualize with `scope_stats_plot`
 
 ```bash
-python -m simpler_setup.tools.tmr.scope_stats_plot "path/to/output_prefix"/scope_stats/scope_stats.jsonl
-# writes "path/to/output_prefix"/scope_stats/scope_stats.html
+python -m simpler_setup.tools.tmr.scope_stats_plot path/to/output_prefix/recording_0/execution_1/scope_stats/scope_stats.jsonl
+# writes path/to/output_prefix/recording_0/execution_1/scope_stats/scope_stats.html
 
 # or send the report elsewhere:
 python -m simpler_setup.tools.tmr.scope_stats_plot path/to/scope_stats.jsonl --out-dir /tmp/report
@@ -225,7 +225,7 @@ starts none until finalization returns. The caller supplies ordering for any raw
 replay issued on a different stream.
 
 The Host verifies the received buffer count for each DFX end record and writes
-`<output_prefix>/scope_stats/recording_<ordinal>/execution_<sequence>/scope_stats.jsonl`.
+`<output_prefix>/recording_N/execution_M/scope_stats/scope_stats.jsonl`.
 The first line contains `execution_sequence`, `execution_status`,
 `execution_dropped_records`, the known bound capacities, observed Host counts
 and `recorded_window: true`. The older `total`, `dropped` and `fatal` snapshot
@@ -274,11 +274,9 @@ A begin sample without its end remains in JSONL. The plot labels incomplete
 statistics and unpaired samples; it does not fabricate pairs, report unknown
 counts as healthy, or compute percentages from missing capacities. With no
 host sample, an unproven close emits no artifact; artifact absence proves
-neither zero samples nor zero loss. When reusing an output prefix, an empty
-unproven close removes only the old `scope_stats/scope_stats.jsonl`, so it
-cannot leave a predecessor's healthy artifact at the current result path;
-unrelated files remain. A removal failure is logged and returned. It does
-not export prior-run metadata.
+neither zero samples nor zero loss. Each submission reserves a separate recording,
+so an empty close leaves earlier recordings intact and cannot export their
+metadata under the current result path.
 
 With a stop proof, ordinary collection keeps its resident threads, recovers
 held records and preserves its seven-key metadata line. A direct export

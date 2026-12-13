@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from simpler_setup.scene_test import _graph_case_dep_gen, _run_deps_viewer
+from simpler_setup.scene_test import _graph_case_dep_gen, _run_deps_viewer, finalize_diagnostic_outputs
 
 _SCENE_TEST_MOD = sys.modules["simpler_setup.scene_test"]
 
@@ -86,6 +86,23 @@ def test_graph_case_dep_gen_reuses_existing_name_map(tmp_path):
 
     func_names_path = mock_run.call_args[1].get("func_names_path")
     assert func_names_path == name_map_path
+
+
+def test_device_deps_reuse_the_host_name_map(tmp_path):
+    capture = tmp_path / "rank0" / "d1"
+    deps = _write_minimal_deps_json(capture / "recording_7" / "execution_2" / "deps.json")
+    name_map = capture / "name_map_case.json"
+    name_map.write_text("{}")
+    with _patch_run_deps_viewer() as mock_run:
+        finalize_diagnostic_outputs("case", tmp_path, callable_spec={"incores": []}, dep_gen=True)
+    mock_run.assert_called_once_with(input_path=deps, func_names_path=name_map)
+
+
+def test_host_deps_are_available_without_device_execution(tmp_path):
+    deps = _write_minimal_deps_json(tmp_path / "rank0" / "d1" / "deps.json")
+    with _patch_run_deps_viewer() as mock_run:
+        finalize_diagnostic_outputs("case", tmp_path, dep_gen=True)
+    mock_run.assert_called_once_with(input_path=deps, func_names_path=None)
 
 
 def test_graph_case_dep_gen_no_func_names_without_callable_spec(tmp_path):

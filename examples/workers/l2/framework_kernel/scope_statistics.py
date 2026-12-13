@@ -106,6 +106,8 @@ def _check_scope_artifact(path: Path, runtime: str):
 
 
 def _check_exports(root: Path, runtime: str):
+    from simpler_setup.tools.dfx_output import single_execution_directory  # noqa: PLC0415
+
     sequences = []
     for index, enabled in enumerate(_SELECTIONS):
         folder = root / str(index)
@@ -113,9 +115,10 @@ def _check_exports(root: Path, runtime: str):
         if not enabled:
             assert not artifacts, (index, artifacts)
             continue
-        expected = folder / "scope_stats/scope_stats.jsonl"
+        expected = single_execution_directory(folder) / "scope_stats/scope_stats.jsonl"
         assert artifacts == [expected], (index, artifacts)
         sequence = _check_scope_artifact(expected, runtime)
+        assert expected.parent.parent.name == f"execution_{sequence}", expected
         assert not sequences or sequence > sequences[-1], (index, sequence, sequences)
         sequences.append(sequence)
     assert not list((root / "poison").rglob("scope_stats.jsonl")), "post-submit prefix mutation affected export"

@@ -262,6 +262,15 @@ struct OutputRoot {
     fs::path prefix(const char *run) const { return base / run; }
     fs::path run_dir(const char *run) const { return prefix(run) / "args_dump"; }
     fs::path manifest(const char *run) const { return run_dir(run) / "args_dump.json"; }
+    fs::path single_payload(const char *run) const {
+        fs::path found;
+        for (const auto &entry : fs::directory_iterator(run_dir(run))) {
+            if (entry.path().extension() != ".bin") continue;
+            EXPECT_TRUE(found.empty());
+            found = entry.path();
+        }
+        return found;
+    }
 };
 
 /** The collector, its threads and the AICPU producer, wired as a runner wires them. */
@@ -558,7 +567,7 @@ TEST(ArgsDumpOwnership, ArenaIsAcknowledgedOnHostOwnershipNotOnDiskProgress) {
 
     // Nothing reached the file while the writer was held, which is what makes
     // the acknowledgement above about ownership rather than about disk.
-    const fs::path payload = fx.root.run_dir("run-a") / "args.e2101.bin";
+    const fs::path payload = fx.root.single_payload("run-a");
     ASSERT_TRUE(fs::exists(payload)) << "the exclusive payload name is reserved at admission";
     EXPECT_EQ(fs::file_size(payload), 0u);
 
@@ -570,7 +579,7 @@ TEST(ArgsDumpOwnership, ArenaIsAcknowledgedOnHostOwnershipNotOnDiskProgress) {
     EXPECT_EQ(fs::file_size(payload), kTensorBytes);
     const std::string manifest = read_file(fx.root.manifest("run-a"));
     ASSERT_FALSE(manifest.empty());
-    EXPECT_EQ(manifest_string(manifest, "bin_file"), "args.e2101.bin");
+    EXPECT_EQ(manifest_string(manifest, "bin_file"), payload.filename().string());
     EXPECT_EQ(manifest_string(manifest, "collection_verdict"), "published");
 }
 
@@ -606,7 +615,7 @@ TEST(ArgsDumpOwnership, AFailedArenaReadIsRecordedAsLossNotExportedStale) {
     // No payload byte was invented from the shadow.
     EXPECT_NE(manifest.find("\"bin_file\": null"), std::string::npos);
     EXPECT_EQ(manifest.find("\"bin_size\": " + std::to_string(kTensorBytes)), std::string::npos);
-    EXPECT_EQ(fs::file_size(fx.root.run_dir("run-a") / "args.e2201.bin"), 0u);
+    EXPECT_EQ(fs::file_size(fx.root.single_payload("run-a")), 0u);
 
     // The lane settles anyway: nothing will read those arena bytes again, so
     // holding the producer on them would only spend its backstop.

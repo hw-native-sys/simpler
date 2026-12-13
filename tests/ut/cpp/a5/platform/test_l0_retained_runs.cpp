@@ -166,7 +166,7 @@ protected:
 
     CoreSwimlaneCaptureFile capture(uint64_t identity, bool read_payload = false) const {
         return read_core_swimlane_capture(
-            path / "core_swimlane" / "raw" / ("run_" + std::to_string(identity)) / "core_swimlane.bin", read_payload
+            path / ("execution_" + std::to_string(identity)) / "core_swimlane" / "core_swimlane.bin", read_payload
         );
     }
 
@@ -305,7 +305,7 @@ TEST_F(L0RetainedOwner, DefaultRingAllocationFailureLeavesOrdinaryWorkerReadyToR
     EXPECT_FALSE(owner.poisoned());
     EXPECT_TRUE(allocations.empty());
     EXPECT_EQ(l0_test_hal_open_channels(), 0);
-    EXPECT_FALSE(std::filesystem::exists(path / "core_swimlane"));
+    EXPECT_FALSE(std::filesystem::exists(path / ("execution_" + std::to_string(a)) / "core_swimlane"));
 
     ASSERT_EQ(run_begin(b, path.string()), 0);
     uint64_t ring;

@@ -17,6 +17,7 @@ from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _outputs_dir, _sanitize_for_filename
+from simpler_setup.tools.dfx_output import single_execution_directory
 from simpler_setup.tools.swimlane_converter import read_perf_data
 
 
@@ -67,7 +68,9 @@ class TestSchedulerPhases(SceneTestCase):
             case_label = _sanitize_for_filename(f"TestSchedulerPhases_{case['name']}")
             matches = [p for p in _outputs_dir().glob(f"{case_label}_*") if p.stat().st_mtime >= run_marker]
             assert matches, f"no output directory created for {case_label}"
-            perf_path = max(matches, key=lambda p: p.stat().st_mtime) / "chip_swimlane_records.json"
+            perf_path = (
+                single_execution_directory(max(matches, key=lambda p: p.stat().st_mtime)) / "chip_swimlane_records.json"
+            )
             assert perf_path.exists(), f"missing chip swimlane artifact: {perf_path}"
 
             data = read_perf_data(perf_path)

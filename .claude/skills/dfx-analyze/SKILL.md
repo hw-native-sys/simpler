@@ -42,11 +42,12 @@ rebuild with `SIMPLER_SCHED_PROFILING=1` and read the device log directly.
 
 ## Where the inputs are written
 
-DFX artifacts land in the run's output dir with fixed filenames:
-
-- simpler scene tests (`tests/st`): `outputs/<case>_<ts>/` (the tools auto-pick
-  the latest by mtime when run from the dir holding `outputs/`).
-- JIT examples / pypto-lib: `build_output/_jit_*/dfx_outputs/`.
+Start under `outputs/<case>_<ts>/` for Simpler scene tests or
+`build_output/_jit_*/dfx_outputs/` for JIT examples and pypto-lib. For L3,
+select the appropriate `rankN/dN` dispatch. Choose the
+[execution directory](../../../docs/dfx/README.md#ascend-output-layout)
+`recording_N/execution_M/` for Device files. Host files such as the HBG
+dependency graph and name maps stay at the call prefix.
 
 ## Don't
 

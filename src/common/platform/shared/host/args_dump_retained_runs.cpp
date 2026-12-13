@@ -27,17 +27,19 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <optional>
 #include <stdexcept>
-#include <thread>
 #include <system_error>
+#include <thread>
+#include <unistd.h>
 #include <utility>
 
 #include "common/memory_barrier.h"
-#include "host/dfx_execution_service.h"
 #include "common/unified_log.h"
 #include "host/args_dump_manifest.h"
 #include "../../../worker/runtime_c_api.h"
@@ -103,17 +105,14 @@ void ArgsDumpCollector::RetainedEpoch::reset_run_state(size_t bucket_count, int 
     recorded_window = false;
     recorded_transport_loss.store(false, std::memory_order_relaxed);
     last_published_sequence = 0;
-    recording_dir.clear();
+    output = {};
     program_execution_end.reset();
 }
 
-std::filesystem::path ArgsDumpCollector::RetainedEpoch::execution_directory(uint64_t sequence) {
-    // Only the payload writer and the END publisher reserve paths. Neither
-    // holds a lock needed by a collector shard while touching the filesystem.
-    std::lock_guard<std::mutex> lock(recording_mutex);
-    if (recording_dir.empty()) recording_dir = simpler::dfx::reserve_recording_directory(run_dir);
-    if (recording_dir.empty()) return {};
-    return recording_dir / ("execution_" + std::to_string(sequence));
+std::filesystem::path ArgsDumpCollector::RetainedEpoch::execution_directory(uint64_t sequence) const {
+    auto dir = output.execution(sequence);
+    if (dir.empty()) return {};
+    return dir / "args_dump";
 }
 
 void ArgsDumpCollector::configure_retained_runs(bool enabled, size_t budget_bytes) {
@@ -268,9 +267,11 @@ void ArgsDumpCollector::stop_payload_writer() {
     writer_thread_.join();
 }
 
-bool ArgsDumpCollector::begin_recorded_window(uint64_t recording_key, const std::string &path, DumpArgsLevel level) {
+bool ArgsDumpCollector::begin_recorded_window(
+    uint64_t recording_key, const std::string &path, DumpArgsLevel level, simpler::dfx::RecordingOutput output
+) {
     if (recorded_window_open(recording_key)) return false;
-    return run_begin(recording_key, path, level, nullptr, true);
+    return run_begin(recording_key, path, level, nullptr, true, std::move(output));
 }
 
 bool ArgsDumpCollector::recorded_window_open(uint64_t recording_key) const {
@@ -279,17 +280,36 @@ bool ArgsDumpCollector::recorded_window_open(uint64_t recording_key) const {
     return slot >= 0 && retained_epochs_[static_cast<size_t>(slot)].recorded_window;
 }
 
-std::filesystem::path ArgsDumpCollector::resolve_run_directory(const std::string &output_prefix) {
+std::filesystem::path
+ArgsDumpCollector::resolve_run_directory(const std::string &output_prefix, uint64_t recording_key) {
     if (output_prefix.size() + 128 > kPathAllowanceBytes)
         throw std::runtime_error("Args dump output prefix exceeds the path allowance");
-    // The directory owns the manifest and payloads, including when args_dump
-    // itself is a symlink. It can be resolved before the first file exists.
-    auto destination = std::filesystem::weakly_canonical(
-        std::filesystem::absolute(std::filesystem::path(output_prefix) / "args_dump")
-    );
-    if (destination.string().size() + 128 > kPathAllowanceBytes)
+    const auto prefix = std::filesystem::weakly_canonical(std::filesystem::absolute(output_prefix));
+    const bool program = (recording_key & DFX_RECORDING_KEY_TAG) != 0;
+    // The execution number arrives after streaming has started. A Program run
+    // owns its staging directory exclusively until the writer publishes it.
+    const auto dir = program ? prefix / ".args_dump" : std::filesystem::weakly_canonical(prefix / "args_dump");
+    if (dir.string().size() + 128 > kPathAllowanceBytes)
         throw std::runtime_error("Args dump resolved destination exceeds the path allowance");
-    return destination;
+    return dir;
+}
+
+bool ArgsDumpCollector::publish_dump(
+    const std::filesystem::path &dir, uint64_t recording_key, const std::optional<DfxExecutionEndRecord> &end
+) {
+    std::error_code ec;
+    auto destination = dir;
+    if ((recording_key & DFX_RECORDING_KEY_TAG) != 0) {
+        if (!end) return false;
+        const auto root = simpler::dfx::execution_directory(dir.parent_path(), end->execution_sequence);
+        if (root.empty()) return false;
+        destination = root / "args_dump";
+        std::filesystem::rename(dir, destination, ec);
+        if (ec) return false;
+    }
+    // A reader can only discover a completed manifest in the final directory.
+    std::filesystem::rename(destination / "args_dump.json.tmp", destination / "args_dump.json", ec);
+    return !ec;
 }
 
 bool ArgsDumpCollector::destination_available(const std::filesystem::path &destination) const {
@@ -460,7 +480,7 @@ int ArgsDumpCollector::close_recorded_window(uint64_t recording_key) {
 
 bool ArgsDumpCollector::run_begin(
     uint64_t recording_key, const std::string &output_prefix, DumpArgsLevel dump_args_level,
-    simpler::dfx::runs::AdmissionRefusal *why, bool recorded_window
+    simpler::dfx::runs::AdmissionRefusal *why, bool recorded_window, simpler::dfx::RecordingOutput output
 ) {
     if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Fatal;
     // A guard, not the configuration question's answer: a caller that reaches
@@ -484,23 +504,17 @@ bool ArgsDumpCollector::run_begin(
         );
         return false;
     }
+    const bool live_executions = recorded_window && (recording_key & DFX_RECORDING_KEY_TAG) != 0;
     std::filesystem::path run_dir;
     try {
-        run_dir = resolve_run_directory(output_prefix);
-        std::filesystem::create_directories(run_dir);
+        if (live_executions) {
+            if (output_prefix.size() + 128 > kPathAllowanceBytes) return false;
+            if (!output) output = simpler::dfx::RecordingOutput(output_prefix);
+        } else {
+            run_dir = resolve_run_directory(output_prefix, recording_key);
+        }
     } catch (const std::exception &e) {
         LOG_ERROR("Args dump: run %llu refused, %s", static_cast<unsigned long long>(recording_key), e.what());
-        return false;
-    }
-    // A failed run's temporary manifest is its evidence and this contract never
-    // deletes it, so a later run under the same destination is refused rather
-    // than allowed to publish beside evidence nobody has read.
-    if (simpler::dfx::args_dump::failure_evidence_present(run_dir)) {
-        LOG_ERROR(
-            "Args dump: run %llu refused, %s still holds a failed run's temporary manifest; "
-            "read it and remove it to reuse this destination",
-            static_cast<unsigned long long>(recording_key), run_dir.c_str()
-        );
         return false;
     }
 
@@ -512,7 +526,7 @@ bool ArgsDumpCollector::run_begin(
             if (retained_epochs_[i].state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Free)) {
                 // A destination an open run owns would have two writers and one
                 // publication point.
-                if (retained_epochs_[i].run_dir == run_dir) {
+                if (!run_dir.empty() && retained_epochs_[i].run_dir == run_dir) {
                     LOG_ERROR(
                         "Args dump: run %llu refused, %s is still owned by run %llu",
                         static_cast<unsigned long long>(recording_key), run_dir.c_str(),
@@ -549,37 +563,6 @@ bool ArgsDumpCollector::run_begin(
     epoch.level = dump_args_level;
     epoch.recorded_window = recorded_window;
 
-    // Recorded payload files are created per actual execution. An unused
-    // recording owns no output token and leaves no staging files behind.
-    if (!epoch.live_executions()) {
-        // One exclusive token owns both this run's payload file and its temporary
-        // manifest, reserved before either is opened.
-        if (!simpler::dfx::args_dump::reserve_output_token(
-                run_dir, simpler::dfx::ExecutionService::recording_ordinal(recording_key), &epoch.token
-            )) {
-            LOG_ERROR(
-                "Args dump: run %llu refused, no exclusive output name pair was available in %s",
-                static_cast<unsigned long long>(recording_key), run_dir.c_str()
-            );
-            retained_errors_.record(
-                recording_key, Verdict::NameUnavailable, "no exclusive output name pair was available"
-            );
-            return false;
-        }
-        // Append only. The exclusive reservation is what makes that safe, and it is
-        // also what keeps an in-progress run from ever truncating a published pair.
-        epoch.payload_file.open(epoch.token.payload_path, std::ios::binary | std::ios::app);
-        if (!epoch.payload_file.is_open()) {
-            LOG_ERROR(
-                "Args dump: run %llu refused, could not open %s", static_cast<unsigned long long>(recording_key),
-                epoch.token.payload_path.c_str()
-            );
-            epoch.payload_file.clear();
-            return false;
-        }
-        epoch.payload_opened = true;
-    }
-
     // Per-lane admission snapshots. The device's published and dropped counters
     // are never reset on this path — a predecessor's writer is still
     // acknowledging against them — so a run's own figures are its close reading
@@ -600,9 +583,6 @@ bool ArgsDumpCollector::run_begin(
                 "Args dump: run %llu refused, lane %d counters were not readable",
                 static_cast<unsigned long long>(recording_key), t
             );
-            if (epoch.payload_opened) epoch.payload_file.close();
-            epoch.payload_file.clear();
-            epoch.payload_opened = false;
             return false;
         }
         if (!simpler::dfx::runs::counter_headroom(host_state->published_payload_count)) {
@@ -618,35 +598,74 @@ bool ArgsDumpCollector::run_begin(
                 "Args dump: run %llu refused, lane %d payload counter is out of headroom",
                 static_cast<unsigned long long>(recording_key), t
             );
-            if (epoch.payload_opened) epoch.payload_file.close();
-            epoch.payload_file.clear();
-            epoch.payload_opened = false;
             return false;
         }
         epoch.admit_published[static_cast<size_t>(t)] = host_state->published_payload_count;
         epoch.admit_dropped[static_cast<size_t>(t)] = host_state->dropped_record_count;
     }
 
-    // The bank this run's producers publish into. Refused like every other
-    // resource an admission needs: a run that cannot be accounted for runs
-    // without diagnostics rather than unaccounted.
+    // A capacity refusal must leave the recording directory reusable.
+    simpler::dfx::credit::Reservation bank;
     if (!recorded_window && terminal_banks_.opened()) {
-        epoch.terminal_bank = terminal_banks_.reserve(recording_key);
-        if (!epoch.terminal_bank.held()) {
+        bank = terminal_banks_.reserve(recording_key);
+        if (!bank.held()) {
             if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Capacity;
             LOG_ERROR(
                 "Args dump: run %llu refused, every per-run terminal bank is in use",
                 static_cast<unsigned long long>(recording_key)
             );
-            if (epoch.payload_opened) epoch.payload_file.close();
-            epoch.payload_file.clear();
-            epoch.payload_opened = false;
             return false;
         }
     }
 
-    // The previous manifest remains readable until this window atomically
-    // publishes its replacement. Refused admission never removes evidence.
+    if (live_executions) {
+        epoch.output = std::move(output);
+    } else {
+        std::error_code ec;
+        if ((recording_key & DFX_RECORDING_KEY_TAG) != 0) {
+            if (!std::filesystem::create_directory(run_dir, ec)) {
+                LOG_ERROR("Args dump: could not reserve %s", run_dir.c_str());
+                retained_errors_.record(recording_key, Verdict::NameUnavailable, "staging directory unavailable");
+                return false;
+            }
+            epoch.payload_path = run_dir / "args.bin";
+        } else {
+            std::filesystem::create_directories(run_dir, ec);
+            if (ec) return false;
+            // An unpublished temporary manifest fences a direct destination,
+            // including across processes and after an interrupted write.
+            const auto tmp = run_dir / "args_dump.json.tmp";
+            const int marker = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
+            if (marker < 0) {
+                LOG_ERROR("Args dump: could not reserve %s", tmp.c_str());
+                return false;
+            }
+            ::close(marker);
+            // Direct destinations can be reused while an earlier reader still
+            // holds the published manifest and its payload name.
+            auto payload = (run_dir / "args.XXXXXX.bin").string();
+            const int fd = ::mkstemps(payload.data(), 4);
+            if (fd < 0) {
+                std::filesystem::remove(tmp, ec);
+                retained_errors_.record(recording_key, Verdict::NameUnavailable, "payload unavailable");
+                return false;
+            }
+            ::close(fd);
+            epoch.payload_path = payload;
+        }
+        epoch.payload_file.open(epoch.payload_path, std::ios::binary | std::ios::app);
+        if (!epoch.payload_file.is_open()) {
+            LOG_ERROR(
+                "Args dump: run %llu refused, could not open %s", static_cast<unsigned long long>(recording_key),
+                epoch.payload_path.c_str()
+            );
+            epoch.payload_file.clear();
+            return false;
+        }
+        epoch.payload_opened = true;
+    }
+
+    epoch.terminal_bank = std::move(bank);
 
     {
         std::scoped_lock<std::mutex> lock(retained_mu_);
@@ -664,29 +683,6 @@ bool ArgsDumpCollector::run_begin(
         retained_set_fatal("a collector shard did not acknowledge the run table in time");
     }
     return !retained_fatal_.load(std::memory_order_acquire);
-}
-
-void ArgsDumpCollector::retained_withdraw_unpublished_slot(size_t slot) {
-    // Safe because **no buffer can ever carry this run's identity**: the level
-    // publication is what a producer reads, this run is refused before the
-    // runner submits anything, and so nothing ever runs under this epoch. No
-    // verdict is recorded — a run that never launched promised no file, and
-    // recording one would make a refused admission read as a lost artifact and
-    // fail every later flush. The reserved names stay on disk as the names this
-    // run owned: they are empty and no manifest points at them.
-    RetainedEpoch &epoch = retained_epochs_[slot];
-    if (epoch.payload_opened) {
-        epoch.payload_file.close();
-        epoch.payload_file.clear();
-        epoch.payload_opened = false;
-    }
-    {
-        // The one bank return that needs no proof about the device: nothing
-        // ever ran under this epoch, so no producer was handed this bank.
-        std::scoped_lock<std::mutex> lock(retained_mu_);
-        epoch.terminal_bank.release();
-    }
-    retained_release_slot(slot);
 }
 
 bool ArgsDumpCollector::abandon_run(uint64_t recording_key) {
@@ -736,6 +732,18 @@ bool ArgsDumpCollector::abandon_run(uint64_t recording_key) {
         epoch.payload_file.close();
         epoch.payload_file.clear();
         epoch.payload_opened = false;
+        // Admission can be retried against this same recording after another
+        // feature declined. No producer had access to the withdrawn slot.
+        std::error_code ec;
+        std::filesystem::remove(epoch.payload_path, ec);
+        if (!ec) {
+            if ((recording_key & DFX_RECORDING_KEY_TAG) != 0) std::filesystem::remove(epoch.run_dir, ec);
+            else std::filesystem::remove(epoch.run_dir / "args_dump.json.tmp", ec);
+        }
+        if (ec) {
+            LOG_ERROR("Args dump: could not release %s: %s", epoch.run_dir.c_str(), ec.message().c_str());
+            released = false;
+        }
     }
     retained_credit_epoch(slot);
     {
@@ -752,7 +760,7 @@ bool ArgsDumpCollector::abandon_run(uint64_t recording_key) {
             static_cast<unsigned long long>(recording_key)
         );
     } catch (...) {}
-    return true;
+    return released;
 }
 
 // ---------------------------------------------------------------------------
@@ -1359,7 +1367,7 @@ bool ArgsDumpCollector::retained_drain_payload_batch(int max_requests) {
                     reinterpret_cast<const char *>(request.bytes.data()), static_cast<std::streamsize>(payload_bytes)
                 );
                 if (!epoch.payload_file.good()) {
-                    LOG_ERROR("Args dump: failed to append to %s", epoch.token.payload_path.c_str());
+                    LOG_ERROR("Args dump: failed to append to %s", epoch.payload_path.c_str());
                     epoch.io_failed.store(true, std::memory_order_relaxed);
                 } else {
                     epoch.payload_bytes_written.fetch_add(payload_bytes, std::memory_order_relaxed);
@@ -1631,7 +1639,7 @@ bool ArgsDumpCollector::retained_publish_manifest(RetainedEpoch &epoch, Verdict 
     }
 
     simpler::dfx::args_dump::ManifestMeta meta;
-    meta.run_dir_name = epoch.run_dir.filename().string();
+    meta.run_dir_name = "args_dump";
     meta.dump_args_level = static_cast<uint32_t>(epoch.level);
     meta.truncated_args = epoch.truncated_records.load(std::memory_order_relaxed);
     meta.dropped_records =
@@ -1673,13 +1681,14 @@ bool ArgsDumpCollector::retained_publish_manifest(RetainedEpoch &epoch, Verdict 
     // run that wrote no payload byte names none, exactly as the single-run path
     // leaves none.
     if (epoch.payload_bytes_written.load(std::memory_order_relaxed) > 0) {
-        meta.bin_file = epoch.token.payload_name;
+        meta.bin_file = epoch.payload_path.filename().string();
     }
 
     {
-        std::ofstream json(epoch.token.manifest_tmp, std::ios::out | std::ios::trunc);
+        const auto tmp = epoch.run_dir / "args_dump.json.tmp";
+        std::ofstream json(tmp, std::ios::out | std::ios::trunc);
         if (!json.is_open()) {
-            LOG_ERROR("Args dump: could not open %s", epoch.token.manifest_tmp.c_str());
+            LOG_ERROR("Args dump: could not open %s", tmp.c_str());
             return false;
         }
         simpler::dfx::args_dump::write_manifest_prologue(json, meta);
@@ -1706,31 +1715,23 @@ bool ArgsDumpCollector::retained_publish_manifest(RetainedEpoch &epoch, Verdict 
         simpler::dfx::args_dump::write_manifest_epilogue(json);
         json.flush();
         if (!json.good()) {
-            LOG_ERROR("Args dump: failed to write %s", epoch.token.manifest_tmp.c_str());
+            LOG_ERROR("Args dump: failed to write %s", tmp.c_str());
             return false;
         }
         json.close();
         if (json.fail()) {
-            LOG_ERROR("Args dump: failed to close %s", epoch.token.manifest_tmp.c_str());
+            LOG_ERROR("Args dump: failed to close %s", tmp.c_str());
             return false;
         }
     }
 
-    // One atomic directory operation switches the manifest and, because the
-    // manifest carries `bin_file`, the payload file it points at. Before it the
-    // published pair is untouched; after it the pair is this run's.
-    std::error_code ec;
-    std::filesystem::rename(epoch.token.manifest_tmp, epoch.token.manifest_path, ec);
-    if (ec) {
-        LOG_ERROR("Args dump: could not publish %s: %s", epoch.token.manifest_path.c_str(), ec.message().c_str());
+    const auto key = epoch.recording_key.load(std::memory_order_acquire);
+    if (!publish_dump(epoch.run_dir, key, epoch.program_execution_end)) {
+        LOG_ERROR(
+            "Args dump: could not publish run %llu from %s", static_cast<unsigned long long>(key), epoch.run_dir.c_str()
+        );
         return false;
     }
-    LOG_INFO(
-        "Args dump: run %llu published %s (%llu args, %s)",
-        static_cast<unsigned long long>(epoch.recording_key.load(std::memory_order_acquire)),
-        epoch.token.manifest_path.c_str(), static_cast<unsigned long long>(meta.total_args),
-        meta.bin_file.empty() ? "no payload" : meta.bin_file.c_str()
-    );
     return true;
 }
 
@@ -1799,8 +1800,8 @@ void ArgsDumpCollector::retained_release_slot(size_t slot) {
         // with them.
         std::scoped_lock<std::mutex> lock(retained_mu_);
         epoch.run_dir.clear();
-        epoch.recording_dir.clear();
-        epoch.token = simpler::dfx::args_dump::OutputToken{};
+        epoch.output = {};
+        epoch.payload_path.clear();
         epoch.target_installed = false;
         epoch.next_bin_offset = 0;
         epoch.io_failed.store(false, std::memory_order_relaxed);

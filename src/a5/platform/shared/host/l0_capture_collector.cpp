@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include "host/dfx_execution_publish.h"
 #include "host/l0_capture_collector.h"
 
 #include "common/dfx_execution.h"
@@ -361,8 +362,8 @@ int L0CaptureCollector::collect_device_slot(
     aiv_frequency_hz_ = channels.aiv_frequency_hz();
     int rc = PTO_RUNTIME_ERR_INTERNAL;
     try {
-        output_dir_ = std::filesystem::path(output_prefix) / "core_swimlane" / "raw" /
-                      ("run_" + std::to_string(execution_sequence));
+        output_dir_ = simpler::dfx::execution_directory(output_prefix, execution_sequence);
+        if (!output_dir_.empty()) output_dir_ /= "core_swimlane";
         if (!abandon || !abandon->load()) rc = collect_retired_buffers(abandon);
     } catch (const std::exception &error) {
         LOG_WARN("Core Swimlane collection failed: %s", error.what());
@@ -396,6 +397,7 @@ int L0CaptureCollector::collect_retired_buffers(const std::atomic<bool> *abandon
     }
     if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
     std::error_code ec;
+    if (output_dir_.empty()) return PTO_RUNTIME_ERR_INTERNAL;
     std::filesystem::create_directories(output_dir_, ec);
     if (ec) return PTO_RUNTIME_ERR_INTERNAL;
     auto staged_path = (output_dir_ / ".core_swimlane.bin.XXXXXX").string();

@@ -4889,6 +4889,14 @@ int DeviceRunnerBase::prepare_caller_diagnostics(PreparedExecution &prepared) {
     prebuilt_runtime_arena_cache_.invalidate();
     const uint32_t features = prepared.dfx.device_features(!dep_gen_host_graph_active());
     if (features == 0) return 0;
+    // Validate the caller's prefix before opening any collector window. The
+    // recording and its execution directories remain lazy through capture.
+    std::error_code ec;
+    std::filesystem::create_directories(prepared.dfx.output_prefix, ec);
+    if (ec) {
+        LOG_ERROR("DFX: cannot open %s: %s", prepared.dfx.output_prefix.c_str(), ec.message().c_str());
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
     std::lock_guard<std::mutex> lock(native_run_mu_);
     if (active_native_run_count_ != 0 || prepared.diagnostic_window_open) return PTO_RUNTIME_ERR_INVALID_STATE;
     auto &args = prepared.kernel_args.args;
@@ -4943,7 +4951,7 @@ int DeviceRunnerBase::prepare_caller_diagnostics(PreparedExecution &prepared) {
         auto refusal = simpler::dfx::runs::AdmissionRefusal::None;
         if (!chip_swimlane_collector_.begin_recorded_window(
                 key, metadata, core_types.data(), prepared.num_aicore,
-                host.records.finished() ? &host.records : nullptr, &refusal
+                host.records.finished() ? &host.records : nullptr, &refusal, prepared.dfx.output
             ))
             return refusal == simpler::dfx::runs::AdmissionRefusal::Capacity ?
                        SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL :
@@ -4956,7 +4964,9 @@ int DeviceRunnerBase::prepare_caller_diagnostics(PreparedExecution &prepared) {
         dump_collector_.start([this](std::function<void()> function) {
             return create_thread(std::move(function));
         });
-        if (!dump_collector_.begin_recorded_window(key, prepared.dfx.output_prefix, prepared.dfx.dump_args_level))
+        if (!dump_collector_.begin_recorded_window(
+                key, prepared.dfx.output_prefix, prepared.dfx.dump_args_level, prepared.dfx.output
+            ))
             return SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
         prepared.kernel_args.args.args_dump_run_terminal_bank = 0;
     }
@@ -4967,7 +4977,8 @@ int DeviceRunnerBase::prepare_caller_diagnostics(PreparedExecution &prepared) {
         (void)pmu_lease_.acquire(device_id(), key);
         opened |= pmu;
         if (!pmu_collector_.begin_recorded_window(
-                key, make_pmu_csv_path(prepared.dfx.output_prefix), prepared.dfx.pmu_event_type, pmu_lease_.state_name()
+                key, (std::filesystem::path(prepared.dfx.output_prefix) / "pmu.csv").string(),
+                prepared.dfx.pmu_event_type, pmu_lease_.state_name(), prepared.dfx.output
             ))
             return SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
         prepared.kernel_args.args.pmu_run_terminal_bank = 0;
@@ -4978,7 +4989,7 @@ int DeviceRunnerBase::prepare_caller_diagnostics(PreparedExecution &prepared) {
             return create_thread(std::move(function));
         });
         if (!scope_stats_collector_.begin_recorded_window(
-                key, prepared.dfx.output_prefix, prepared.scope_stats_capacity
+                key, prepared.dfx.output_prefix, prepared.scope_stats_capacity, prepared.dfx.output
             ))
             return SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
         // Replay overwrites terminal counters; none can certify a window total.
@@ -6151,6 +6162,16 @@ int DeviceRunnerBase::start_shared_collectors_for_run(
         }
     } rollback{this, dfx, run_metadata.dfx_recording_key, &admitted_all};
 
+    std::string recording;
+    if (run_metadata.dfx_recording_key != 0) {
+        recording = dfx.output.directory().string();
+        if (recording.empty()) {
+            LOG_ERROR("DFX: cannot reserve a recording under %s", dfx.output_prefix.c_str());
+            decline("dfx_output");
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+    }
+
     // Open each enabled collector's window and start its mgmt + poll threads
     // now, just before kernels launch. Both halves belong here: begin_run()
     // drops the previous run's host records on the non-retained path, which
@@ -6163,7 +6184,7 @@ int DeviceRunnerBase::start_shared_collectors_for_run(
     if (dfx.chip_swimlane_enabled()) {
         chip_swimlane_collector_.start(thread_factory);
         if (!chip_swimlane_collector_.run_begin_execution(
-                run_metadata.dfx_recording_key, dfx.output_prefix, dfx.chip_swimlane_level, run_metadata.core_types,
+                run_metadata.dfx_recording_key, recording, dfx.chip_swimlane_level, run_metadata.core_types,
                 run_metadata.core_type_count, run_metadata.host_orchestrated, run_metadata.artifact_identity, &why,
                 run_metadata.host_invocation
             )) {
@@ -6182,7 +6203,7 @@ int DeviceRunnerBase::start_shared_collectors_for_run(
             // shard to acknowledge the new run table, and a shard that has not
             // been spawned cannot acknowledge anything.
             dump_collector_.start(thread_factory);
-            if (!dump_collector_.run_begin(recording_key, dfx.output_prefix, dfx.dump_args_level, &why)) {
+            if (!dump_collector_.run_begin(recording_key, recording, dfx.dump_args_level, &why)) {
                 LOG_ERROR(
                     "ArgsDump: run %llu was not admitted for retained collection",
                     static_cast<unsigned long long>(recording_key)
@@ -6191,7 +6212,7 @@ int DeviceRunnerBase::start_shared_collectors_for_run(
                 return PTO_RUNTIME_ERR_INTERNAL;
             }
         } else {
-            dump_collector_.begin_run(dfx.output_prefix, dfx.dump_args_level, recording_key);
+            dump_collector_.begin_run(recording, dfx.dump_args_level, recording_key);
             dump_collector_.start(thread_factory);
         }
     }
@@ -6209,9 +6230,7 @@ int DeviceRunnerBase::start_shared_collectors_for_run(
             // waits for every shard to acknowledge the new recording table, and a
             // shard that has not been spawned cannot acknowledge anything.
             pmu_collector_.start(thread_factory);
-            if (!pmu_collector_.run_begin(
-                    recording_key, make_pmu_csv_path(dfx.output_prefix), dfx.pmu_event_type, &why
-                )) {
+            if (!pmu_collector_.run_begin(recording_key, make_pmu_csv_path(recording), dfx.pmu_event_type, &why)) {
                 LOG_ERROR(
                     "PmuCollector: run %llu was not admitted for retained collection",
                     static_cast<unsigned long long>(recording_key)
@@ -6222,7 +6241,7 @@ int DeviceRunnerBase::start_shared_collectors_for_run(
         } else {
             // The default path keeps its order: the window is opened, then the
             // threads that serve it start.
-            if (!pmu_collector_.begin_run(make_pmu_csv_path(dfx.output_prefix), dfx.pmu_event_type, recording_key)) {
+            if (!pmu_collector_.begin_run(make_pmu_csv_path(recording), dfx.pmu_event_type, recording_key)) {
                 decline("pmu");
                 return PTO_RUNTIME_ERR_INTERNAL;
             }
@@ -6237,9 +6256,7 @@ int DeviceRunnerBase::start_shared_collectors_for_run(
         // whose completion could not be proved is still holding.
         if (scope_stats_collector_.retains_runs()) {
             scope_stats_collector_.start(thread_factory);
-            if (!scope_stats_collector_.run_begin(
-                    recording_key, dfx.output_prefix, &why, run_metadata.scope_stats_capacity
-                )) {
+            if (!scope_stats_collector_.run_begin(recording_key, recording, &why, run_metadata.scope_stats_capacity)) {
                 LOG_ERROR(
                     "ScopeStats: run %llu was not admitted for retained collection",
                     static_cast<unsigned long long>(recording_key)
@@ -6533,7 +6550,7 @@ void DeviceRunnerBase::close_scope_stats_run_boundary(
 ) {
     if (!scope_stats_collector_.retains_runs()) {
         scope_stats_collector_.close_ordinary_run(
-            dfx.output_prefix, device_execution_complete || device_producers_stopped
+            dfx.output.directory().string(), device_execution_complete || device_producers_stopped
         );
         return;
     }

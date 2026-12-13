@@ -33,7 +33,7 @@ else:
 REPO = CASE_DIR.parents[4]
 DEVICE_WALL = "chip.run.runner_run.device_wall"
 AICORE_WALL = "chip.run.runner_run.aicore_wall"
-CORE_SWIMLANE_ARTIFACT = "core_swimlane/raw/run_*/core_swimlane.bin"
+CORE_SWIMLANE_ARTIFACT = "recording_*/execution_*/core_swimlane/core_swimlane.bin"
 
 
 def write_json(path, value):

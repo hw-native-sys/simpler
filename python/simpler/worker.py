@@ -15888,13 +15888,15 @@ class Worker:
         to here exist now*. Raises ``RuntimeError`` when a promised file is
         missing, when a child reports a failure, or when the wait ran out.
 
+        Ascend Device files for one execution share a directory under the call
+        prefix, ``recording_N/execution_M/``. Host files stay at the call prefix.
+
         Each retaining collector reports completion according to its output format:
 
         - the **chip swimlane** artifact carries its own verdict, so a
           published partial counts as success — the file says it is partial.
-          A fatal collector fails this call even when no epoch carries a
-          verdict yet: a writer that dies before sealing anything leaves no
-          row and no file.
+          A fatal collector fails this call even if the writer dies before
+          sealing its first execution and leaves no row or file.
         - **A5 Core Swimlane** waits for the raw capture file from each retired
           execution. A rejected cursor range or a publication failure
           fails the flush. A continuous capture uses best-effort ring data.
@@ -15907,14 +15909,11 @@ class Worker:
           to have produced no records writes no file and is still a success,
           which is why the file's absence does not distinguish an empty run
           from a failed one either.
-        - **args dump** publishes a payload file and a manifest per run, and
-          the manifest carries the run's verdict. A published manifest is still
-          a failure for this call when the run lost a record on the host, when
-          the device dropped one, or when its completeness could not be
-          proved — the manifest says so with ``counts_unknown``. Its failures
-          are sticky for the device runner's life too, and deleting the
-          evidence files does not clear them. A run's payload file may exist
-          and still be growing; the manifest is what publication produces.
+        - **args dump** publishes ``args_dump/args_dump.json`` after finishing
+          the optional payload. Check the manifest for the run's verdict.
+          This call fails if the host or device lost a record or the manifest
+          reports ``counts_unknown``. Failures persist for the lifetime of the
+          device runner, even if the files are deleted.
         - **scope stats** publishes ``scope_stats/scope_stats.jsonl`` per run,
           and is stricter than the swimlane: a lost record, a device fatal or a
           count it cannot know each fail this call even though the file exists.

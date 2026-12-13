@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from simpler_setup.tools.dfx_output import execution_directories, single_execution_directory
 from simpler_setup.tools.tmr.scope_stats_plot import process
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
 from tests.ut.py.hardware.test_kernel_mode_c_api import (
@@ -202,18 +203,17 @@ def _run(device, root, replays, image=None):
     )
     assert lib.simpler_kernel_mode_prepare_callable(ctx, 0, image, len(image)) == 0
     model = _Model(lib, ctx, caller, config, (_EPOCH,))
-    archive = root / "scope_stats"
-    pattern = "recording_*/execution_*/scope_stats.jsonl"
-    assert not list(archive.glob(pattern)), "recording/source retirement published an execution artifact"
+    pattern = "recording_*/execution_*/scope_stats/scope_stats.jsonl"
+    assert not list(root.glob(pattern)), "recording/source retirement published an execution artifact"
     assert lib.simpler_unregister_callable(ctx, 0) != 0
     for value in (2, 7, 19)[:replays]:
         model.replay(value)
     _flush(lib, ctx)
-    live = {p: p.stat().st_mtime_ns for p in archive.glob(pattern)}
+    live = {p: p.stat().st_mtime_ns for p in root.glob(pattern)}
     assert len(live) == replays
     model.close()
     _flush(lib, ctx)
-    assert {p: p.stat().st_mtime_ns for p in archive.glob(pattern)} == live
+    assert {p: p.stat().st_mtime_ns for p in root.glob(pattern)} == live
 
     eager_root = root / "eager"
     eager_root.mkdir()
@@ -237,15 +237,14 @@ def _run(device, root, replays, image=None):
 
 
 def _check_outputs(root, replays):
-    paths = sorted(
-        (root / "scope_stats").glob("recording_*/execution_*/scope_stats.jsonl"),
-        key=lambda path: int(path.parent.name.rsplit("_", 1)[1]),
-    )
+    paths = [directory / "scope_stats/scope_stats.jsonl" for directory in execution_directories(root)]
     assert len(paths) == replays, paths
     sequences = [_check_export(path, recorded=True) for path in paths]
     assert sequences == sorted(set(sequences))
-    assert [path.parent.name for path in paths] == [f"execution_{sequence}" for sequence in sequences]
-    eager_sequence = _check_export(root / "eager/scope_stats/scope_stats.jsonl", recorded=False)
+    assert [path.parent.parent.name for path in paths] == [f"execution_{sequence}" for sequence in sequences]
+    eager_sequence = _check_export(
+        single_execution_directory(root / "eager") / "scope_stats/scope_stats.jsonl", recorded=False
+    )
     assert all(sequence < eager_sequence for sequence in sequences)
 
 

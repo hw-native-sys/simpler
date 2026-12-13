@@ -50,6 +50,7 @@
 #include "host/diagnostic_credit_signal.h"
 
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -87,6 +88,62 @@ struct OutputRoot {
     }
     ~OutputRoot() { fs::remove_all(base); }
 };
+
+TEST(DfxRecordingOutput, IndependentRecordingsAndConcurrentWritersShareOnlyTheirOwnExecutions) {
+    OutputRoot root("writers");
+    const auto prefix = root.base / "shared";
+    simpler::dfx::RecordingOutput output(prefix);
+    EXPECT_TRUE(output.execution(0).empty());
+    EXPECT_FALSE(fs::exists(prefix));
+
+    std::array<fs::path, 4> destinations;
+    std::array<std::thread, 4> writers;
+    for (size_t i = 0; i < writers.size(); ++i) {
+        writers[i] = std::thread([output, i, &destinations] {
+            destinations[i] = output.execution(17);
+        });
+    }
+    for (auto &writer : writers)
+        writer.join();
+    for (const auto &path : destinations)
+        EXPECT_EQ(path, prefix / "recording_0/execution_17");
+    EXPECT_TRUE(fs::is_directory(destinations.front()));
+    EXPECT_EQ(output.execution(19), prefix / "recording_0/execution_19");
+
+    std::ofstream(prefix / "recording_1") << "occupied";
+    for (int i = 2; i <= 32; ++i) {
+        simpler::dfx::RecordingOutput another(prefix);
+        EXPECT_EQ(another.execution(17), prefix / ("recording_" + std::to_string(i)) / "execution_17");
+    }
+    EXPECT_TRUE(fs::is_regular_file(prefix / "recording_1"));
+}
+
+TEST(DfxRecordingOutput, RetargetedPrefixCannotRedirectAnAdmittedRecording) {
+    OutputRoot root("aliases");
+    const auto first = root.base / "first";
+    const auto second = root.base / "second";
+    const auto alias = root.base / "alias";
+    ASSERT_TRUE(fs::create_directory(first));
+    ASSERT_TRUE(fs::create_directories(second / "recording_0"));
+    fs::create_directory_symlink(first, alias);
+    simpler::dfx::RecordingOutput output(alias);
+    EXPECT_EQ(output.directory(), first / "recording_0");
+    ASSERT_TRUE(fs::remove(alias));
+    fs::create_directory_symlink(second, alias);
+    EXPECT_EQ(output.execution(1), first / "recording_0/execution_1");
+    EXPECT_FALSE(fs::exists(second / "recording_0/execution_1"));
+}
+
+TEST(DfxRecordingOutput, ReservationFailureDoesNotRedirectToTheWorkingDirectoryOrPoisonLaterReplays) {
+    OutputRoot root("retry");
+    const auto prefix = root.base / "blocked";
+    std::ofstream(prefix) << "occupied";
+    simpler::dfx::RecordingOutput output(prefix);
+    EXPECT_TRUE(output.execution(1).empty());
+    ASSERT_TRUE(fs::remove(prefix));
+    EXPECT_EQ(output.execution(2), prefix / "recording_0/execution_2");
+    EXPECT_TRUE(simpler::dfx::RecordingOutput{}.execution(1).empty());
+}
 
 /**
  * A sim runner that never launches anything.
@@ -464,7 +521,7 @@ TEST(DiagnosticRollbackNotificationTest, OrdinaryPmuDestinationRefusalStopsBefor
     OutputRoot root("ordinary-pmu-destination-refusal");
     const auto previous = root.base / "pmu.csv";
     const auto refused = root.base / "refused";
-    ASSERT_TRUE(fs::create_directories(refused / "pmu.collection.json"));
+    std::ofstream(refused) << "occupied";
     {
         std::ofstream csv(previous);
         csv << "previous artifact";
@@ -477,7 +534,7 @@ TEST(DiagnosticRollbackNotificationTest, OrdinaryPmuDestinationRefusalStopsBefor
     const int rc = runner.start_shared_collectors_for_run(DfxRunConfig::from(config), runner.recording_metadata());
     EXPECT_NE(rc, 0);
     EXPECT_FALSE(runner.pmu_readers_started());
-    EXPECT_TRUE(fs::is_directory(refused / "pmu.collection.json"));
+    EXPECT_TRUE(fs::is_regular_file(refused));
     runner.shut_down_pmu();
     std::ifstream csv(previous);
     std::string contents;

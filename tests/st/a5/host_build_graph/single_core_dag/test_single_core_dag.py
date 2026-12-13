@@ -19,6 +19,7 @@ from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import Scalar, SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _outputs_dir, _sanitize_for_filename
+from simpler_setup.tools.dfx_output import single_execution_directory
 
 GRAPH_CASES = {
     "chain_64": (0, 64),
@@ -121,7 +122,7 @@ class TestHbgSingleCoreDag(SceneTestCase):
             ]
             assert matches, f"no output directory created for {case_label}"
             output_prefix = max(matches, key=lambda path: path.stat().st_mtime_ns)
-            perf_path = output_prefix / "chip_swimlane_records.json"
+            perf_path = single_execution_directory(output_prefix) / "chip_swimlane_records.json"
             raw = json.loads(perf_path.read_text())
             assert raw["metadata"]["scheduler_model"] == "calendar"
             end = raw["metadata"]["collection"]["execution_end"]

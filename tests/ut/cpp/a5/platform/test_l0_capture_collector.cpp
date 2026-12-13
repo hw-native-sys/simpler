@@ -222,7 +222,7 @@ TEST_F(L0CollectorLifecycle, TerminalRejectsAWriteBeyondTheConfiguredPayloadLeng
     ASSERT_EQ(prepare_terminal(true, small.length() + 1, 1, small), 0);
     EXPECT_NE(collect_slot(identity), 0);
     EXPECT_FALSE(collector.device_io_failed());
-    EXPECT_EQ(read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin").payload_size, 0u);
+    EXPECT_EQ(read_core_swimlane_capture(path / "execution_42/core_swimlane/core_swimlane.bin").payload_size, 0u);
 }
 
 TEST_F(L0CollectorLifecycle, RemappedDeviceOwnsClockAndChannelsAcrossRuns) {
@@ -266,7 +266,7 @@ TEST_F(L0CollectorLifecycle, MismatchedDeviceExecutionCannotReleaseRing) {
     EXPECT_NE(collect_slot(identity + 1), 0);
     EXPECT_TRUE(collector.device_io_failed());
     EXPECT_EQ(frees, 0u);
-    EXPECT_FALSE(std::filesystem::exists(path / "core_swimlane"));
+    EXPECT_FALSE(std::filesystem::exists(path / "execution_42/core_swimlane"));
 }
 
 TEST_F(L0CollectorLifecycle, SlotReuseRejectsAStaleTerminal) {
@@ -298,7 +298,7 @@ TEST_F(L0CollectorLifecycle, SlotReuseRejectsAStaleTerminal) {
 
 TEST_F(L0CollectorLifecycle, OutputFailureIsReportedAndLeavesStoppedSlotReusable) {
     ASSERT_EQ(prepare_terminal(true, 32), 0);
-    const auto occupied = path / "core_swimlane";
+    const auto occupied = path / "execution_42";
     std::ofstream(occupied) << "occupied";
     EXPECT_NE(collect_slot(identity), 0);
     EXPECT_FALSE(collector.device_io_failed());
@@ -312,13 +312,13 @@ TEST_F(L0CollectorLifecycle, EmptyCaptureReportsFailureAfterSuccessfulReadback) 
     ASSERT_EQ(prepare_terminal(true, 0), 0);
     EXPECT_NE(collect_slot(identity), 0);
     EXPECT_FALSE(collector.device_io_failed());
-    const auto capture = read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin");
+    const auto capture = read_core_swimlane_capture(path / "execution_42/core_swimlane/core_swimlane.bin");
     EXPECT_NE(capture.metadata.find("\n  \"capture_complete\": false"), std::string::npos);
     EXPECT_NE(capture.metadata.find("\n  \"raw_transport_complete\": true"), std::string::npos);
 }
 
 TEST_F(L0CollectorLifecycle, TerminalCopyPreservesIndependentOfflineArtifacts) {
-    const auto dir = path / "core_swimlane/raw/run_42";
+    const auto dir = path / "execution_42/core_swimlane";
     std::filesystem::create_directories(dir);
     std::ofstream(dir / "core_swimlane.json") << "offline trace";
     ASSERT_EQ(prepare_terminal(true, 32), 0);
@@ -334,7 +334,7 @@ TEST_F(L0CollectorLifecycle, TerminalCopyPreservesIndependentOfflineArtifacts) {
 
 TEST_F(L0CollectorLifecycle, OccupiedCaptureDestinationIsPreserved) {
     ASSERT_EQ(prepare_terminal(true, 32), 0);
-    const auto dir = path / "core_swimlane/raw/run_42";
+    const auto dir = path / "execution_42/core_swimlane";
     std::filesystem::create_directories(dir);
     const auto existing = dir / "core_swimlane.bin";
     std::ofstream(existing) << "existing capture";
@@ -366,7 +366,7 @@ TEST_F(L0CollectorLifecycle, OrdinaryCopyStartsAtTheMeasuredHandshakeCursor) {
         0
     );
     ASSERT_EQ(collect_slot(identity), 0);
-    const auto capture = read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin", true);
+    const auto capture = read_core_swimlane_capture(path / "execution_42/core_swimlane/core_swimlane.bin", true);
     EXPECT_EQ(capture.payload, payload);
 }
 
@@ -413,7 +413,7 @@ TEST_F(L0CollectorLifecycle, TerminalCopyPreservesOrderAcrossRingWrap) {
         0
     );
     ASSERT_EQ(collect_slot(identity), 0);
-    const auto capture = read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin", true);
+    const auto capture = read_core_swimlane_capture(path / "execution_42/core_swimlane/core_swimlane.bin", true);
     EXPECT_EQ(capture.payload, expected);
     EXPECT_EQ(frees, 0u);
 }
@@ -438,7 +438,7 @@ TEST_F(L0CollectorLifecycle, RingCopyFailurePublishesPreviouslyCopiedCoresAndSto
     EXPECT_TRUE(collector.device_io_failed());
     EXPECT_EQ(frees, 0u);
 
-    const auto capture = read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin");
+    const auto capture = read_core_swimlane_capture(path / "execution_42/core_swimlane/core_swimlane.bin");
     EXPECT_EQ(capture.payload_size, 32u);
     EXPECT_NE(capture.metadata.find("\"physical_core_id\": 0, \"raw_bytes\": 32"), std::string::npos);
     EXPECT_NE(capture.metadata.find("\"physical_core_id\": 1, \"raw_bytes\": 0"), std::string::npos);
@@ -469,7 +469,7 @@ TEST_F(L0CollectorLifecycle, FailedHalStopQuarantinesSharedChannels) {
 TEST_F(L0CollectorLifecycle, TrustworthyExactlyFullRingIsCopied) {
     ASSERT_EQ(prepare_terminal(true, L0RingSize{}.length()), 0);
     ASSERT_EQ(collect_slot(identity), 0);
-    const auto capture = read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin");
+    const auto capture = read_core_swimlane_capture(path / "execution_42/core_swimlane/core_swimlane.bin");
     EXPECT_EQ(capture.payload_size, L0RingSize{}.length());
     EXPECT_NE(capture.metadata.find("\n  \"capture_complete\": true"), std::string::npos);
 }
@@ -489,7 +489,7 @@ TEST_F(L0CollectorLifecycle, UnknownCoreWithDataLeavesOtherCoresUsable) {
         0
     );
     ASSERT_NE(collect_slot(identity), 0);
-    const auto capture = read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin");
+    const auto capture = read_core_swimlane_capture(path / "execution_42/core_swimlane/core_swimlane.bin");
     EXPECT_EQ(capture.payload_size, 32u);
     EXPECT_NE(capture.metadata.find("\"physical_core_id\": 0, \"raw_bytes\": 0"), std::string::npos);
     EXPECT_NE(capture.metadata.find("\"physical_core_id\": 1, \"raw_bytes\": 32"), std::string::npos);
@@ -504,7 +504,7 @@ TEST_F(L0CollectorLifecycle, MissingProducerStopMarksTerminalCopyIncomplete) {
     EXPECT_TRUE(collector.device_io_failed());
     EXPECT_EQ(frees, 0u);
     EXPECT_NE(initialize(identity), 0);
-    const auto capture = read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin");
+    const auto capture = read_core_swimlane_capture(path / "execution_42/core_swimlane/core_swimlane.bin");
     EXPECT_EQ(capture.payload_size, 0u);
     EXPECT_NE(capture.metadata.find("\"capture_complete\": false"), std::string::npos);
 }
@@ -512,7 +512,7 @@ TEST_F(L0CollectorLifecycle, MissingProducerStopMarksTerminalCopyIncomplete) {
 TEST_F(L0CollectorLifecycle, OverwrittenTerminalRangeCannotClaimCompleteCapture) {
     ASSERT_EQ(prepare_terminal(true, L0RingSize{}.length() + 1), 0);
     ASSERT_NE(collect_slot(identity), 0);
-    const auto capture = read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin");
+    const auto capture = read_core_swimlane_capture(path / "execution_42/core_swimlane/core_swimlane.bin");
     EXPECT_EQ(capture.payload_size, 0u);
     EXPECT_NE(capture.metadata.find("\"capture_complete\": false"), std::string::npos);
 }
@@ -545,7 +545,7 @@ TEST_F(L0CollectorLifecycle, OneInvalidCoreKeepsOtherCoresRawData) {
         0
     );
     ASSERT_NE(collect_slot(identity), 0);
-    const auto capture = read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin", true);
+    const auto capture = read_core_swimlane_capture(path / "execution_42/core_swimlane/core_swimlane.bin", true);
     EXPECT_EQ(capture.payload, expected);
     EXPECT_NE(capture.metadata.find("\"physical_core_id\": 0, \"raw_bytes\": 0"), std::string::npos);
     EXPECT_NE(capture.metadata.find("\n  \"capture_complete\": false"), std::string::npos);
