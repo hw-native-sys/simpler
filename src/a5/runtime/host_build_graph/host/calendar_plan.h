@@ -325,6 +325,25 @@ inline bool prefer_ready_branch(const TaskInput &producer, const TaskInput &sink
            calendar_barrier_kind(sink, clusters) == CalendarBarrierKind::Mix;
 }
 
+// When a small Vector branch and a larger Cube branch share their
+// input and rejoin, the narrow Vector need not reserve the very first
+// lanes ahead of the other Vector users of that input.
+inline bool can_shift_vector_arm(const std::vector<TaskInput> &tasks, const TaskInput &arm, const TaskInput &join) {
+    const auto ordinary = [](const TaskInput &t) {
+        return !t.inline_completed && !t.sync_start && !t.has_predicate && t.can_move_between_phases();
+    };
+    if (arm.active_mask != 2 || arm.fanin_count != 1 || join.active_mask != 2 || join.fanin_count < 2 ||
+        arm.block_num >= join.block_num || !ordinary(arm) || !ordinary(join))
+        return false;
+    for (int32_t i = 0; i < join.fanin_count; ++i) {
+        const auto &peer = tasks[join.fanin_ids[i]];
+        if (peer.active_mask == 1 && peer.fanin_count == 1 && peer.fanin_ids[0] == arm.fanin_ids[0] &&
+            peer.block_num > arm.block_num && ordinary(peer))
+            return true;
+    }
+    return false;
+}
+
 // Two full Cube waves cannot run together. On an unmeasured calendar
 // an independent Vector producer can otherwise send the later wave
 // ahead of unrelated MIX work. Stage its input alongside the earlier
@@ -723,9 +742,11 @@ inline bool build_static_calendar(
 
     if (costs.empty()) {
         for (uint32_t id = 0; id < tasks.size(); ++id) {
-            if (successors[id].size() == 1 &&
-                prefer_ready_branch(tasks[id], tasks[successors[id].front()], cluster_count))
-                priority[id] = 1;
+            if (successors[id].size() != 1) continue;
+            const auto &sink = tasks[successors[id].front()];
+            if (prefer_ready_branch(tasks[id], sink, cluster_count)) priority[id] = 1;
+            // One nominal slot changes placement only. It adds no device wait.
+            if (can_shift_vector_arm(tasks, tasks[id], sink)) slack[id] = 1;
         }
         // A group of parallel Vector branches with narrow tails can fit
         // together. Keep a full wave together before inserting unrelated

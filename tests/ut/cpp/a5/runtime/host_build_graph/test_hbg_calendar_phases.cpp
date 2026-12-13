@@ -3195,6 +3195,26 @@ TEST(CalendarPhases, UnmeasuredSiblingVectorsShareAFullWaveBeforeTheirNarrowTail
     }
 }
 
+TEST(CalendarPhases, NarrowVectorCanYieldToAnotherConsumerOfItsInput) {
+    // Vector t1 and Cube t2 both read t0 and feed the same Vector join.
+    // Only the cold placement can reserve the first Vector wave for t3.
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {0}, {0}, {1, 2}};
+    auto tasks = cube_tasks(fanins);
+    for (auto i : {1, 3, 4}) {
+        tasks[i].active_mask = 2;
+        tasks[i].core_type_index = 1;
+    }
+    tasks[2].block_num = tasks[4].block_num = 2;
+    tasks[3].block_num = 4;
+    for (bool anchored : {false, true}) {
+        tasks[1].phase_anchor = anchored;
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(tasks, 2, {}, &plan));
+        ASSERT_LT(plan.indices[2], plan.indices[3]);
+        EXPECT_EQ(percounter_order_task_id(plan.rows[plan.indices[2]].entry), anchored ? 1 : 3);
+    }
+}
+
 TEST(CalendarPhases, PrepareTheLaterCubeInputBesideAnEarlierFullCube) {
     // t0 -> t1 -> t2 (C3) -> t3 and independent t4 -> t5 (C3) -> t6 -> t7.
     // Without the tie, t4 can take all six Vector lanes before t1.
