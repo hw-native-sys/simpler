@@ -1003,7 +1003,7 @@ static_assert(sizeof(CalendarLocalCall) == 32);
 
 // One small stack window is reused across the lane. Control rows and software
 // waits remain in the ordinary interpreter and delimit each run.
-inline constexpr uint32_t CALENDAR_WINDOW_SIZE = 8;
+inline constexpr uint32_t CALENDAR_WINDOW_SIZE = 12;
 struct CalendarLaunchWindow {
     static constexpr uint32_t local_replicas = CALENDAR_DISPATCH_REPLICAS / PLATFORM_NUM_DIES;
     CalendarLocalCall calls[CALENDAR_WINDOW_SIZE];
