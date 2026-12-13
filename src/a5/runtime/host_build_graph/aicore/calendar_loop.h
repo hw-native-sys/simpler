@@ -1467,7 +1467,9 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
 #endif
         bool acquire_at_launch = pending_mix_release;
         pending_mix_release = false;
-        if ((flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0 && cfg.barrier_count != 0 && !task_timing) {
+        // Timing slots are enabled across the run. An untimed phase can
+        // still contain a required receive even if another phase is timed.
+        if ((flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0 && cfg.barrier_count != 0) {
             const uint64_t barrier_begin = percounter_l2_begin(cfg);
             if (signaled_entry != CalendarBarrierKind::None) {
                 percounter_wait_calendar_barrier(signaled_entry);

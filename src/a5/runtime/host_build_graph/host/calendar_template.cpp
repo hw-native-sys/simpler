@@ -208,6 +208,10 @@ bool emit_template(
             if ((!result.handoffs.empty() && calendar_handoff_receives(result.handoffs[task], lane)) ||
                 result.has_entry(task))
                 flags |= CALENDAR_EXEC_BARRIER_RECEIVE;
+            if (!result.partial.empty()) {
+                if (result.partial[i].entry >= 0) flags |= CALENDAR_EXEC_BARRIER_RECEIVE;
+                if (result.partial[i].exit >= 0) flags |= CALENDAR_EXEC_COMPLETION_BARRIER;
+            }
             if (input.has_predicate) flags |= CALENDAR_EXEC_PREDICATE;
             if (input.active_mask == 0) flags |= CALENDAR_EXEC_CONTROL;
             if (wait_count != 0 && waits.summarized_fanins[task]) {

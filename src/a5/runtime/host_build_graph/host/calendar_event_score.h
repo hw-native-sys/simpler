@@ -41,6 +41,8 @@ struct CalendarRowProtocol {
     bool exit_barrier{false};
     bool late_exit_acquire{false};
     int32_t handoff_source{-1};
+    int32_t partial_entry{-1};
+    int32_t partial_exit{-1};
 };
 
 struct CalendarEventLayout {
@@ -341,8 +343,9 @@ inline bool replay_calendar_events(
             if (execution != nullptr) {
                 const auto &signals = execution->protocol[i];
                 if (signals.entry_barrier) {
-                    graph.link(previous_retire, events.entry_barrier);
-                    protocol_gate = events.entry_barrier;
+                    protocol_gate = signals.partial_entry < 0 ? events.entry_barrier :
+                                                                task_events[signals.partial_entry].exit_barrier;
+                    graph.link(previous_retire, protocol_gate);
                 } else if (signals.handoff_source >= 0) {
                     const auto source = static_cast<uint32_t>(signals.handoff_source);
                     if (source >= id) return false;
@@ -352,9 +355,11 @@ inline bool replay_calendar_events(
                 graph.link(pending_exit, ready);
                 pending_exit = initial;
                 if (signals.exit_barrier) {
-                    graph.link(occupancy_end, events.exit_barrier, costs.barrier_exit_cycles);
-                    if (signals.late_exit_acquire) pending_exit = events.exit_barrier;
-                    else graph.link(events.exit_barrier, retire);
+                    const auto release =
+                        signals.partial_exit < 0 ? events.exit_barrier : task_events[signals.partial_exit].exit_barrier;
+                    graph.link(occupancy_end, release, costs.barrier_exit_cycles);
+                    if (signals.late_exit_acquire) pending_exit = release;
+                    else graph.link(release, retire);
                 }
                 graph.link(occupancy_end, events.output, row_duration.defer_tail_cycles);
                 graph.link(events.output, events.done, costs.done_publish_cycles);

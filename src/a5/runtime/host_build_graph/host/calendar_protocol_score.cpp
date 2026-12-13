@@ -48,6 +48,10 @@ bool evaluate_calendar_protocol(
             const auto row = prepared->row(i);
             auto &protocol = rows[i];
             const auto task = percounter_order_task_id(plan.rows[i].entry);
+            if (!layout.partial.empty()) {
+                protocol.partial_entry = layout.partial[i].entry;
+                protocol.partial_exit = layout.partial[i].exit;
+            }
             const auto packed = row.dispatch_and_barriers;
             if ((row.flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0) {
                 const auto kind = calendar_decode_barrier(packed & CALENDAR_BARRIER_TAG_MASK, cube, true);

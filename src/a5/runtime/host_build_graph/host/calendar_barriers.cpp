@@ -598,6 +598,155 @@ void plan_calendar_entry_barriers(
     }
 }
 
+// A partial wave uses the existing physical barrier. A lane with no producer
+// block can participate only between an ancestor and a descendant of the
+// producer. It therefore never waits for a task it was free to run ahead of.
+struct LaneBoundary {
+    uint32_t after{0};   // First slot after both existing events on this row.
+    uint32_t before{0};  // Last slot before the next existing event at or after this row.
+    bool entry{false};
+    bool exit{false};
+};
+
+std::vector<LaneBoundary> index_calendar_boundaries(
+    const RangeCalendarTemplate &table, const std::vector<CalendarBarrierKind> &schedule, uint32_t clusters
+) {
+    std::vector<LaneBoundary> bounds(table.rows.size());
+    for (uint32_t worker = 0; worker < table.worker_count; ++worker) {
+        const auto lane = calendar_detail::worker_lane(clusters, worker);
+        const uint32_t begin = table.indexes[worker];
+        const uint32_t end = table.indexes[worker + 1];
+        uint32_t cursor = 0;
+        for (uint32_t i = begin; i < end; ++i) {
+            const auto id = percounter_order_task_id(table.rows[i].entry);
+            auto &row = bounds[i];
+            row.entry =
+                table.has_entry(id) || (!table.handoffs.empty() && calendar_handoff_receives(table.handoffs[id], lane));
+            row.exit = !table.exit_barriers.empty() && table.exit_barriers[id];
+            row.before = static_cast<uint32_t>(schedule.size());
+            for (bool present : {row.entry, row.exit}) {
+                if (!present) continue;
+                while (cursor < schedule.size() && !calendar_barrier_participant(schedule[cursor], worker < clusters))
+                    ++cursor;
+                if (cursor == schedule.size()) return {};
+                row.before = std::min(row.before, cursor++);
+            }
+            row.after = cursor;
+        }
+        for (uint32_t i = end; i > begin + 1; --i)
+            bounds[i - 2].before = std::min(bounds[i - 2].before, bounds[i - 1].before);
+    }
+    return bounds;
+}
+
+template <typename Ordered>
+void add_partial_barriers(
+    const CalendarPhase &phase, RangeCalendarTemplate &table, const std::vector<std::vector<int32_t>> &ordinary,
+    std::vector<CalendarBarrierKind> &schedule, const Ordered &ordered
+) {
+    if (std::any_of(phase.tasks.begin(), phase.tasks.end(), [](const TaskInput &task) {
+            return task.may_defer || task.has_predicate ||
+                   (task.timing_slot >= 0 && task.timing_slot < NUM_TASK_TIMING_SLOTS);
+        }))
+        return;
+    const size_t tasks = phase.tasks.size();
+    const uint32_t workers = table.worker_count;
+    const uint32_t clusters = workers / PLATFORM_CORES_PER_BLOCKDIM;
+    auto bounds = index_calendar_boundaries(table, schedule, clusters);
+    if (bounds.empty()) return;
+
+    std::vector<std::vector<uint32_t>> sinks(tasks);
+    for (uint32_t t = 0; t < tasks; ++t) {
+        for (int32_t producer : ordinary[t]) {
+            if (!table.barrier_inputs.empty()) {
+                const auto &proofs = table.barrier_inputs[t];
+                if (std::find(proofs.begin(), proofs.end(), producer) != proofs.end()) continue;
+            }
+            sinks[producer].push_back(t);
+        }
+    }
+    // Keep only a bounded history of ancestor positions. Missing an old
+    // ancestor can reject a boundary but cannot place a producer after it:
+    // all of the producer's own blocks are added unconditionally.
+    constexpr size_t history = calendar_wait_reach_width + 1;
+    std::vector<uint32_t> positions(std::min(history, tasks) * workers);
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> blocks(tasks);
+    for (uint32_t w = 0; w < workers; ++w)
+        for (uint32_t i = table.indexes[w]; i < table.indexes[w + 1]; ++i)
+            blocks[percounter_order_task_id(table.rows[i].entry)].emplace_back(w, i);
+
+    std::vector<std::vector<CalendarBarrierKind>> insertions(schedule.size() + 1);
+    std::vector<uint32_t> last_row(workers), last_slot(workers);
+    for (uint32_t t = 0; t < tasks; ++t) {
+        auto *next = positions.data() + (t % history) * workers;
+        std::fill_n(next, workers, 0U);
+        for (const auto input : phase.fanins[t]) {
+            if (t - input >= history || phase.tasks[input].inline_completed) continue;
+            const auto *prior = positions.data() + (input % history) * workers;
+            for (uint32_t w = 0; w < workers; ++w)
+                next[w] = std::max(next[w], prior[w]);
+        }
+        for (const auto &[worker, row] : blocks[t])
+            next[worker] = std::max(next[worker], row + 1);
+
+        const auto &source = phase.tasks[t];
+        if (sinks[t].empty() || !source.barrier_resources_available || source.active_mask == 0 ||
+            source.inline_completed || table.exit_barriers[t] || source.block_num <= 1)
+            continue;
+        const bool vector = source.active_mask == 2 && std::any_of(sinks[t].begin(), sinks[t].end(), [&](auto id) {
+                                return phase.tasks[id].active_mask == 2;
+                            });
+        const bool cube = source.active_mask == 1 && std::all_of(sinks[t].begin(), sinks[t].end(), [&](auto id) {
+                              return phase.tasks[id].active_mask == 1;
+                          });
+        const auto kind = vector ? CalendarBarrierKind::Vector :
+                          cube   ? CalendarBarrierKind::Cube :
+                                   CalendarBarrierKind::Mix;
+        const uint32_t begin = vector ? clusters : 0;
+        const uint32_t end = cube ? clusters : workers;
+        // All participants must see the same generation between the
+        // same existing cuts. Prefer an exit so the next binding overlaps it.
+        uint32_t first = 0, last = static_cast<uint32_t>(schedule.size());
+        bool fits = true;
+        for (uint32_t w = begin; w < end; ++w) {
+            const uint32_t i = next[w];
+            if (i <= table.indexes[w] || i >= table.indexes[w + 1] || i < last_row[w] ||
+                !ordered(percounter_order_task_id(table.rows[i].entry), t) || (bounds[i - 1].exit && bounds[i].entry)) {
+                fits = false;
+                break;
+            }
+            first = std::max({first, bounds[i - 1].after, last_slot[w]});
+            last = std::min(last, bounds[i].before);
+        }
+        if (!fits || first > last) continue;
+
+        if (table.partial.empty()) table.partial.resize(table.rows.size());
+        for (uint32_t w = begin; w < end; ++w) {
+            const uint32_t i = next[w];
+            if (!bounds[i - 1].exit) {
+                bounds[i - 1].exit = true;
+                table.partial[i - 1].exit = t;
+            } else {
+                bounds[i].entry = true;
+                table.partial[i].entry = t;
+            }
+            last_row[w] = i;
+            last_slot[w] = first;
+        }
+        if (table.barrier_inputs.empty()) table.barrier_inputs.resize(tasks);
+        for (auto sink : sinks[t])
+            if (!vector || phase.tasks[sink].active_mask == 2) table.barrier_inputs[sink].push_back(t);
+        insertions[first].push_back(kind);
+    }
+    if (table.partial.empty()) return;
+    std::vector<CalendarBarrierKind> merged;
+    for (size_t i = 0; i <= schedule.size(); ++i) {
+        merged.insert(merged.end(), insertions[i].begin(), insertions[i].end());
+        if (i < schedule.size()) merged.push_back(schedule[i]);
+    }
+    schedule.swap(merged);
+}
+
 }  // namespace
 
 bool plan_calendar_barriers(
@@ -608,7 +757,9 @@ bool plan_calendar_barriers(
     const size_t task_count = phase.tasks.size();
     const uint32_t clusters = table.worker_count / PLATFORM_CORES_PER_BLOCKDIM;
     const auto barrier_candidate = [&](const TaskInput &task) {
-        return calendar_barrier_kind(task, clusters) != CalendarBarrierKind::None;
+        return calendar_barrier_kind(task, clusters) != CalendarBarrierKind::None ||
+               (phase.allow_cross_group_handoffs && task.barrier_resources_available && task.block_num > 1 &&
+                !task.inline_completed && !task.has_predicate && !task.may_defer);
     };
     const bool has_candidate = std::any_of(phase.tasks.begin(), phase.tasks.end(), barrier_candidate);
 
@@ -894,6 +1045,10 @@ bool plan_calendar_barriers(
             row.local_join = CALENDAR_NO_JOIN;
         }
     }
+    // The simulator counts arrivals by task. Only HWTS can match a
+    // generation across participants belonging to different tasks.
+    if (has_candidate && phase.allow_cross_group_handoffs)
+        add_partial_barriers(phase, table, ordinary_fanins, schedule, ordered);
     auto wait_proofs = table.barrier_inputs;
     wait_proofs.resize(task_count);
     extend_same_lane_input_proofs(phase, table, ordinary_fanins, wait_proofs);

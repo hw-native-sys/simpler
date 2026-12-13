@@ -20,6 +20,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <string>
 #include <thread>
 #include <vector>
@@ -499,6 +500,55 @@ void check_handoff_exit_order(bool add_live_handoff) {
 TEST(CalendarPhases, ARejectedVectorToMixHandoffLeavesNoTaskIdOrderBetweenExits) { check_handoff_exit_order(false); }
 
 TEST(CalendarPhases, MixedHandoffsRebuildCyclicExistingCutsWithOrdinaryWaits) { check_handoff_exit_order(true); }
+
+TEST(CalendarPhases, PartialVectorExitNeedsAProvenBoundaryOnEveryWorker) {
+    // V0,V1 run the producer. V2,V3 can arrive after its predecessor
+    // only when both following tasks depend on that producer.
+    for (bool independent : {false, true}) {
+        std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {1}};
+        if (independent) fanins[3] = {0};
+        auto tasks = cube_tasks(fanins);
+        const uint32_t counts[] = {2, 2, 3, 1};
+        for (size_t t = 0; t < tasks.size(); ++t) {
+            tasks[t].active_mask = 2;
+            tasks[t].core_type_index = 1;
+            tasks[t].block_num = counts[t];
+            tasks[t].barrier_resources_available = true;
+        }
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        const auto &phase = phases.front();
+        CalendarPlan plan;
+        plan.indices = {0, 0, 0, 2, 4, 6, 8};
+        for (uint32_t lane = 0; lane < 4; ++lane) {
+            const auto add = [&](uint32_t task, uint32_t block) {
+                plan.rows.push_back({percounter_order_entry(task, block, counts[task]), CALENDAR_NO_JOIN});
+                plan.logical_row_by_packed.push_back(std::accumulate(counts, counts + task, block));
+            };
+            add(lane < 2 ? 1 : 0, lane % 2);
+            add(lane < 3 ? 2 : 3, lane % 3);
+        }
+        ASSERT_TRUE(range_calendar_detail::plan_calendar_waits(tasks, plan.rows, plan.indices, 0, plan.waits));
+        range_calendar_detail::PreparedOrdinaryCalendar prepared;
+        ASSERT_TRUE(prepare_ordinary_calendar(phase, plan, 2, prepared));
+        const auto &layout = prepared.layout;
+        if (independent) {
+            EXPECT_TRUE(layout.partial.empty());
+            EXPECT_FALSE(layout.barrier_waits.task_fanins[2].empty());
+        } else {
+            ASSERT_EQ(layout.partial.size(), plan.rows.size());
+            for (uint32_t row : {0, 2, 4, 6}) {
+                EXPECT_EQ(layout.partial[row].exit, 1);
+                EXPECT_NE(prepared.row(row).flags & CALENDAR_EXEC_COMPLETION_BARRIER, 0U);
+            }
+            EXPECT_TRUE(layout.barrier_waits.task_fanins[2].empty());
+            EXPECT_TRUE(layout.barrier_waits.task_fanins[3].empty());
+        }
+        uint64_t cycles = 0;
+        EXPECT_TRUE(evaluate_calendar_protocol(phase, 2, plan, {}, {}, &cycles, true, &prepared));
+        EXPECT_GT(cycles, 0U);
+    }
+}
 
 TEST(CalendarPhases, ARejectedCutDistinguishesAnEmptyScheduleFromACyclicLayout) {
     for (const bool cyclic_without_cut : {false, true}) {

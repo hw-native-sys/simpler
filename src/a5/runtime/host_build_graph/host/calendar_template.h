@@ -40,6 +40,12 @@ struct RangeCalendarTemplate {
     std::vector<bool> polls_task_fanins;
     std::vector<CompletionObserver> completion_observers;
     std::vector<bool> exit_barriers;
+    // Producer whose HWTS generation this physical row participates in.
+    struct PartialWave {
+        int32_t entry{-1};
+        int32_t exit{-1};
+    };
+    std::vector<PartialWave> partial;
     std::vector<int32_t> barrier_predecessors;
     std::vector<CalendarBarrierKind> handoffs;
     std::vector<CalendarBarrierKind> entry_kinds;
