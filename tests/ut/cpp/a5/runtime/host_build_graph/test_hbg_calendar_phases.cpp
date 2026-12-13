@@ -2692,6 +2692,28 @@ TEST(CalendarPhases, UnmeasuredSiblingVectorsShareAFullWaveBeforeTheirNarrowTail
     }
 }
 
+TEST(CalendarPhases, TiedVectorsAfterMixPreferTheShorterClusterHistory) {
+    // V2 occupies both Vectors of cluster 0. After MIX2, all four
+    // Vectors are equally available but cluster 1 has shorter lanes.
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}};
+    auto tasks = cube_tasks(fanins);
+    for (auto &task : tasks)
+        task.block_num = 2;
+    for (auto t : {0, 2}) {
+        tasks[t].active_mask = 2;
+        tasks[t].core_type_index = 1;
+    }
+    tasks[1].is_mix = true;
+    tasks[1].active_mask = 7;
+    tasks[1].subtask_count = 3;
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(tasks, 2, {}, &plan));
+    for (auto worker : {4U, 5U}) {
+        ASSERT_EQ(plan.indices[worker + 1] - plan.indices[worker], 2U);
+        EXPECT_EQ(percounter_order_task_id(plan.rows[plan.indices[worker] + 1].entry), 2);
+    }
+}
+
 TEST(CalendarPhases, SchedulesIndependentCubeWorkBeforeASideBranchWithSlack) {
     const std::vector<std::vector<int32_t>> fanins{{}, {}, {}, {0, 2}};
     auto tasks = cube_tasks(fanins);

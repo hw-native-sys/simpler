@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <queue>
@@ -612,6 +613,49 @@ inline bool build_static_calendar(
         ReadyTask task;
         uint64_t earliest;
     };
+    // With no duration samples, equally available Vectors may have
+    // retired very different numbers of calls. Prefer the shorter
+    // cluster history for tails of a wide MIX, keeping siblings together.
+    std::vector<Placement> preferred;
+    const auto prefer_shorter_clusters = [&](uint32_t id, uint32_t width) {
+        const auto &task = tasks[id];
+        if (!costs.empty() || task.active_mask != 2 || width <= 1 || width > cluster_count || task.sync_start ||
+            task.has_predicate || task.may_defer)
+            return false;
+        uint32_t parents = 0;
+        for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
+            const auto p = task.fanin_ids[edge];
+            if (tasks[p].active_mask == 7 && task_complete[p] == data_ready[id] && tasks[p].block_num >= task.block_num)
+                ++parents;
+        }
+        if (parents != 1) return false;
+
+        // Preserve every earlier lane and only reorder the tie that
+        // straddles the last selected position. Keep the original order
+        // on equal loads, including the two Vectors within a cluster.
+        const auto first = choices.begin(task.active_mask);
+        const auto cutoff = choices.ready_at(task.active_mask, width);
+        auto last = first;
+        uint32_t earlier = 0;
+        const auto count = PLATFORM_AIV_CORES_PER_BLOCKDIM * cluster_count;
+        uint32_t available = 0;
+        for (; available < count && last->free_at <= cutoff; ++available, ++last)
+            earlier += last->free_at < cutoff;
+        if (available == width) return false;
+        preferred.assign(first, last);
+        const auto load = [&](const Placement &p) {
+            const auto v0 = worker_index(cluster_count, p.cluster, 1);
+            const auto &lane = state.workers[v0 + (p.mask == 4)];
+            if (lane.empty() || tasks[percounter_order_task_id(lane.back().row.entry)].active_mask != 7)
+                return std::numeric_limits<size_t>::max();
+            return state.workers[v0].size() + state.workers[v0 + 1].size();
+        };
+        std::stable_sort(preferred.begin() + earlier, preferred.end(), [&](const Placement &a, const Placement &b) {
+            return load(a) < load(b);
+        });
+        return true;
+    };
+
     std::vector<GroupCandidate> candidates;
     while (!ready.empty()) {
         candidates.clear();
@@ -693,13 +737,15 @@ inline bool build_static_calendar(
             const bool fixed = options.stable_mix_blocks && task.is_mix && task.sync_start && !task.has_predicate &&
                                !task.may_defer && task.active_mask == 7 &&
                                task.block_num == static_cast<int32_t>(cluster_count);
+            const bool ranked = !backfilled && prefer_shorter_clusters(id, width);
             for (uint32_t i = 0; i < width; ++i, ++choice) {
+                const auto &placement = ranked ? preferred[i] : *choice;
                 const uint32_t index = next_block[id]++;
-                const uint32_t block = fixed ? choice->cluster : (reorder ? block_order[id][index].second : index);
+                const uint32_t block = fixed ? placement.cluster : (reorder ? block_order[id][index].second : index);
                 const uint64_t complete =
-                    append_block(&state, cluster_count, tasks[id], shape.tasks[id], id, block, *choice, tick, costs);
+                    append_block(&state, cluster_count, tasks[id], shape.tasks[id], id, block, placement, tick, costs);
                 task_complete[id] = std::max(task_complete[id], complete);
-                changed[i] = {choice->cluster, choice->mask};
+                changed[i] = {placement.cluster, placement.mask};
             }
             return next_block[id] == static_cast<uint32_t>(tasks[id].block_num);
         };
