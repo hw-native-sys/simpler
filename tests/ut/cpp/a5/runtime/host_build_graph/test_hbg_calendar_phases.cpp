@@ -617,7 +617,7 @@ TEST(CalendarPhases, PartialVectorExitNeedsAProvenBoundaryOnEveryWorker) {
             EXPECT_TRUE(prepared.uses_cluster_input_share);
             EXPECT_NE(follower.flags & CALENDAR_EXEC_INPUT_FOLLOWER, 0U);
             EXPECT_EQ(follower.wait_count, 0U);
-            EXPECT_EQ(follower.mix_delta, (CALENDAR_VECTOR_EXIT_SLOT << CALENDAR_VECTOR_SLOT_SHIFT) | 1U);
+            EXPECT_EQ(follower.mix_delta, (CALENDAR_RELAY_EXIT_SLOT << CALENDAR_RELAY_SLOT_SHIFT) | 1U);
             EXPECT_EQ(calendar_resolve_row(follower, 256, 512).mix_delta, follower.mix_delta);
             for (uint32_t row : {1, 3, 5, 7}) {
                 EXPECT_EQ(layout.partial[row].exit, 1);
@@ -653,9 +653,45 @@ TEST(CalendarPhases, VectorExitCanServeOnlyCubeReaders) {
     ASSERT_EQ(plan.indices[2], 1U);
     EXPECT_NE(prepared.row(0).flags & CALENDAR_EXEC_INPUT_FOLLOWER, 0U);
     EXPECT_EQ(prepared.row(0).wait_count, 0U);
-    EXPECT_EQ(prepared.row(0).mix_delta, (CALENDAR_VECTOR_EXIT_SLOT << CALENDAR_VECTOR_SLOT_SHIFT) | 1U);
+    EXPECT_EQ(prepared.row(0).mix_delta, (CALENDAR_RELAY_EXIT_SLOT << CALENDAR_RELAY_SLOT_SHIFT) | 1U);
     uint64_t cycles = 0;
     EXPECT_TRUE(evaluate_calendar_protocol(phase, 2, plan, {}, {}, &cycles, true, &prepared));
+}
+
+TEST(CalendarPhases, BothVectorLanesCanConsumeALocalCubeExit) {
+    // C2 -> V2 -> C2. No Vector call precedes the consumer, so it
+    // cannot take part in a common MIX exit. Keep sync_start unchanged.
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}};
+    auto tasks = cube_tasks(fanins);
+    for (auto &task : tasks) {
+        task.block_num = 2;
+        task.barrier_resources_available = true;
+    }
+    tasks[1].core_type_index = 1;
+    tasks[1].active_mask = 2;
+    for (bool sync : {false, true}) {
+        tasks[1].sync_start = sync;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(phases.front().tasks, 2, {}, &plan));
+        range_calendar_detail::PreparedOrdinaryCalendar prepared;
+        ASSERT_TRUE(prepare_ordinary_calendar(phases.front(), plan, 2, prepared));
+        ASSERT_EQ(plan.indices.back() - plan.indices[2], 2U);
+        for (auto i = plan.indices[2]; i < plan.indices.back(); ++i) {
+            const auto row = prepared.row(i);
+            if (sync) {
+                EXPECT_EQ(row.flags & CALENDAR_EXEC_INPUT_FOLLOWER, 0U);
+                EXPECT_EQ(row.wait_count, 1U);
+            } else {
+                EXPECT_NE(row.flags & CALENDAR_EXEC_INPUT_FOLLOWER, 0U);
+                EXPECT_EQ(row.mix_delta, CALENDAR_CUBE_EXIT_TOKEN | 1U);
+                EXPECT_EQ(row.wait_count, 0U);
+            }
+        }
+        uint64_t cycles = 0;
+        EXPECT_TRUE(evaluate_calendar_protocol(phases.front(), 2, plan, {}, {}, &cycles, true, &prepared));
+    }
 }
 
 TEST(CalendarPhases, SynchronizedCubeConsumersNeedProofForEveryPreviousCall) {

@@ -45,8 +45,10 @@ struct RangeCalendarTemplate {
         int32_t prefix{-1};  // Additional generation before this entry.
         int32_t entry{-1};
         int32_t exit{-1};
-        int32_t vector_source{-1};
-        uint32_t vector_token{0};
+        // The other core type reached this cut. Consume the local
+        // SSBUF ordinal instead of observing the global counter.
+        int32_t relay_source{-1};
+        uint32_t relay_token{0};
     };
     std::vector<PartialWave> partial;
     std::vector<int32_t> barrier_predecessors;

@@ -245,16 +245,17 @@ bool emit_template(
                 }
                 image.uses_cluster_input_share = true;
             }
-            if (cube && !result.partial.empty() && result.partial[i].vector_token) {
+            const bool barrier_relay = !result.partial.empty() && result.partial[i].relay_token;
+            if (barrier_relay) {
                 if (mix_delta || wait_count || row.local_join != CALENDAR_NO_JOIN) return false;
                 flags |= CALENDAR_EXEC_INPUT_FOLLOWER;
-                mix_delta = result.partial[i].vector_token;
+                mix_delta = result.partial[i].relay_token;
                 image.uses_cluster_input_share = true;
             }
             if (mix_delta == 0) flags |= CALENDAR_EXEC_ZERO_MIX_DELTA;
             if (wait_count != 0 && paced_rows[i]) flags |= CALENDAR_EXEC_PACED_WAIT;
             // A cluster follower can fall back to its producer's original DONE wait.
-            if (wait_count != 0 || (!cube && (flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0)) {
+            if (wait_count != 0 || (!cube && !barrier_relay && (flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0)) {
                 result.polls_task_fanins[task] = true;
                 if (waits.has_inline_wait(task)) flags |= CALENDAR_EXEC_INLINE_WAIT;
             }

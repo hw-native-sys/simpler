@@ -571,6 +571,7 @@ inline __aicore__ bool percounter_run_task(
 inline __aicore__ void percounter_clear_mix_signal() {
     auto *region = percounter_ssbuf_region(platform_ssbuf_hardware_base_address());
     percounter_ssbuf_store_field(&region->cube_progress, uint32_t{0});
+    percounter_ssbuf_store_field(&region->cube_exit, uint32_t{0});
     for (auto &ordinal : region->vector_progress)
         percounter_ssbuf_store_field(&ordinal, uint32_t{0});
     auto &signal = region->mix;

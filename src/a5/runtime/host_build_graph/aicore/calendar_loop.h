@@ -882,8 +882,11 @@ inline __aicore__ CalendarBarrierKind percounter_calendar_prefix(uint32_t tag, b
 }
 
 inline __aicore__ void
-percounter_release_vector(const LaneConfig &cfg, CalendarBarrierKind kind, uint32_t slot, uint32_t sequence) {
-#if !defined(__DAV_CUBE__)
+percounter_publish_barrier_progress(const LaneConfig &cfg, CalendarBarrierKind kind, uint32_t slot, uint32_t sequence) {
+#if defined(__DAV_CUBE__)
+    if (kind == CalendarBarrierKind::Cube && slot == CALENDAR_RELAY_EXIT_SLOT)
+        percounter_ssbuf_store_release(&cfg.ssbuf->cube_exit, sequence);
+#else
     if (kind == CalendarBarrierKind::Vector && cfg.cluster_lane == 1)
         percounter_ssbuf_store_release(&cfg.ssbuf->vector_progress[slot], sequence);
 #endif
@@ -1164,7 +1167,7 @@ static inline __aicore__ bool percounter_issue_window(
             if (prefix) {
                 const auto begin = Trace ? get_sys_cnt_aicore() : 0;
                 percounter_wait_calendar_barrier(prefix_kind);
-                percounter_release_vector(cfg, prefix_kind, CALENDAR_VECTOR_PREFIX_SLOT, first_sequence + i);
+                percounter_publish_barrier_progress(cfg, prefix_kind, CALENDAR_RELAY_PREFIX_SLOT, first_sequence + i);
                 if constexpr (Trace) {
                     percounter_confirm_l2_wait(cfg, begin, PercounterWaitSource::HardwareBarrier);
                     percounter_l2_interval<true>(cfg, PercounterTaskEventKind::HandoffWaitBarrier, task_entry, begin);
@@ -1174,7 +1177,7 @@ static inline __aicore__ bool percounter_issue_window(
             if (entry != CalendarBarrierKind::None) {
                 const auto begin = Trace ? get_sys_cnt_aicore() : 0;
                 percounter_wait_calendar_barrier(entry);
-                percounter_release_vector(cfg, entry, CALENDAR_VECTOR_ENTRY_SLOT, first_sequence + i);
+                percounter_publish_barrier_progress(cfg, entry, CALENDAR_RELAY_ENTRY_SLOT, first_sequence + i);
                 if constexpr (Trace) {
                     if (prefix) {
                         percounter_confirm_l2_wait(cfg, begin, PercounterWaitSource::HardwareBarrier);
@@ -1214,7 +1217,7 @@ static inline __aicore__ bool percounter_issue_window(
                 // intervals share this exact instruction boundary.
                 const auto wait = Trace ? get_sys_cnt_aicore() : 0;
                 percounter_wait_calendar_barrier(exit);
-                percounter_release_vector(cfg, exit, CALENDAR_VECTOR_EXIT_SLOT, first_sequence + i);
+                percounter_publish_barrier_progress(cfg, exit, CALENDAR_RELAY_EXIT_SLOT, first_sequence + i);
                 if constexpr (Trace) {
                     const auto end = get_sys_cnt_aicore();
                     auto &out =
@@ -1685,7 +1688,9 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 return false;
             }
             if (prefix) {
-                percounter_release_vector(cfg, prefix_kind, CALENDAR_VECTOR_PREFIX_SLOT, sequence_base + row_ordinal);
+                percounter_publish_barrier_progress(
+                    cfg, prefix_kind, CALENDAR_RELAY_PREFIX_SLOT, sequence_base + row_ordinal
+                );
                 percounter_confirm_l2_wait(cfg, barrier_begin, PercounterWaitSource::HardwareBarrier);
                 percounter_l2_interval<compact_l2>(
                     cfg, PercounterTaskEventKind::HandoffWaitBarrier, entry, barrier_begin
@@ -1693,7 +1698,9 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 barrier_begin = percounter_l2_begin<compact_l2>(cfg);
                 if (!percounter_advance_calendar_barrier(cfg, entry_kind, row_task_id(), blocks)) return false;
             }
-            percounter_release_vector(cfg, entry_kind, CALENDAR_VECTOR_ENTRY_SLOT, sequence_base + row_ordinal);
+            percounter_publish_barrier_progress(
+                cfg, entry_kind, CALENDAR_RELAY_ENTRY_SLOT, sequence_base + row_ordinal
+            );
             // The row already carries the exact interval for a single HWTS wait.
             // With another input check, retain the separate HWTS event as well.
             if (compact_l2 && !prefix && wait_count == 0 && !joined &&
@@ -1744,19 +1751,22 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             }
             return reinterpret_cast<const __gm__ CalendarWait *>(image + dispatch->waits_offset);
         };
-        if (cube && (flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0) {
-            const uint32_t slot = mix_delta >> CALENDAR_VECTOR_SLOT_SHIFT;
-            const uint32_t position = mix_delta & ((1U << CALENDAR_VECTOR_SLOT_SHIFT) - 1);
-            if (slot > CALENDAR_VECTOR_EXIT_SLOT || wait_count || !position) {
+        const uint32_t slot = mix_delta >> CALENDAR_RELAY_SLOT_SHIFT;
+        if ((flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0 && (cube || slot == CALENDAR_RELAY_EXIT_SLOT)) {
+            const uint32_t position = mix_delta & ((1U << CALENDAR_RELAY_SLOT_SHIFT) - 1);
+            if (slot > CALENDAR_RELAY_EXIT_SLOT || wait_count || !position) {
                 percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, percounter_order_task_id(entry));
                 return false;
             }
+            const auto *progress = cube ? &cfg.ssbuf->vector_progress[slot] : &cfg.ssbuf->cube_exit;
             const uint64_t begin = percounter_l2_clock();
             if (!percounter_calendar_wait(cfg, [&]() __aicore__ {
-                    return percounter_ssbuf_load_field(&cfg.ssbuf->vector_progress[slot]) >= sequence_base + position;
+                    return percounter_ssbuf_load_field(progress) >= sequence_base + position;
                 }))
                 return false;
-            percounter_confirm_l2_wait(cfg, begin, PercounterWaitSource::VectorProgress);
+            percounter_confirm_l2_wait(
+                cfg, begin, cube ? PercounterWaitSource::VectorProgress : PercounterWaitSource::CubeProgress
+            );
         } else if ((flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0) {
             if (wait_count != 0) {
                 percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, percounter_order_task_id(entry));
@@ -1991,7 +2001,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             if (!pending_mix_release) {
                 const auto begin = percounter_l2_begin<compact_l2>(cfg);
                 percounter_wait_calendar_barrier(kind);
-                percounter_release_vector(cfg, kind, CALENDAR_VECTOR_EXIT_SLOT, sequence_base + row_ordinal);
+                percounter_publish_barrier_progress(cfg, kind, CALENDAR_RELAY_EXIT_SLOT, sequence_base + row_ordinal);
                 percounter_l2_interval<compact_l2>(cfg, PercounterTaskEventKind::HandoffWaitBarrier, entry, begin);
             }
             if (!bound) return false;

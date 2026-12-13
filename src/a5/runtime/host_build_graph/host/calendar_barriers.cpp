@@ -726,11 +726,25 @@ void add_partial_barriers(
                                        (phase.tasks[id].active_mask == 1 && phase.fanins[id].size() == 1 &&
                                         !blocks[id].empty() && covers_local_work(t, id));
                             });
+        const auto can_use_cube_exit = [&](uint32_t id) {
+            const auto &reader = phase.tasks[id];
+            if (reader.active_mask != 2 || reader.sync_start || reader.is_mix || blocks[id].empty()) return false;
+            // A row can carry one local proof. Preserve every independent
+            // input unless it already has a separate hardware boundary.
+            for (auto prior : ordinary[id]) {
+                if (prior == static_cast<int32_t>(t)) continue;
+                if (table.barrier_inputs.empty()) return false;
+                const auto &known = table.barrier_inputs[id];
+                if (std::find(known.begin(), known.end(), prior) == known.end()) return false;
+            }
+            return true;
+        };
         const bool cube = source.active_mask == 1 && std::all_of(sinks[t].begin(), sinks[t].end(), [&](auto id) {
                               return phase.tasks[id].active_mask == 1;
                           });
         uint32_t first = 0;
-        const uint32_t end = cube ? clusters : workers;
+        uint32_t end = cube ? clusters : workers;
+        bool relay_cube_exit = false;
         const auto fits_domain = [&](CalendarBarrierKind kind) {
             const uint32_t begin = kind == CalendarBarrierKind::Vector ? clusters : 0;
 
@@ -741,6 +755,7 @@ void add_partial_barriers(
             for (uint32_t w = begin; w < end; ++w) {
                 const uint32_t i = next[w];
                 if (i <= table.indexes[w] || i >= table.indexes[w + 1] || i < last_row[w] ||
+                    (relay_cube_exit && bounds[i - 1].exit) ||
                     !ordered(percounter_order_task_id(table.rows[i].entry), t) ||
                     (bounds[i - 1].exit && bounds[i].entry && !bounds[i].can_append &&
                      !((kind == CalendarBarrierKind::Mix || kind == CalendarBarrierKind::Vector) &&
@@ -758,10 +773,21 @@ void add_partial_barriers(
                                return phase.tasks[id].active_mask == 1;
                            });
         const bool common_cut = cross && fits_domain(CalendarBarrierKind::Mix);
-        const auto kind = vector && !common_cut ? CalendarBarrierKind::Vector :
-                          cube                  ? CalendarBarrierKind::Cube :
-                                                  CalendarBarrierKind::Mix;
-        if (!common_cut && !fits_domain(kind)) continue;
+        auto kind = vector && !common_cut ? CalendarBarrierKind::Vector :
+                    cube                  ? CalendarBarrierKind::Cube :
+                                            CalendarBarrierKind::Mix;
+        if (!common_cut && !fits_domain(kind)) {
+            // Keep a shared cut whenever possible. Otherwise only Cube
+            // workers rendezvous, after their final required output. The
+            // same ordering checks still apply on every participating lane.
+            if (source.active_mask != 1 || source.is_mix ||
+                !std::all_of(sinks[t].begin(), sinks[t].end(), can_use_cube_exit))
+                continue;
+            end = clusters;
+            kind = CalendarBarrierKind::Cube;
+            relay_cube_exit = true;
+            if (!fits_domain(kind)) continue;
+        }
         const uint32_t begin = kind == CalendarBarrierKind::Vector ? clusters : 0;
         if (table.partial.empty()) table.partial.resize(table.rows.size());
         for (uint32_t w = begin; w < end; ++w) {
@@ -795,9 +821,6 @@ void add_partial_barriers(
             if (kind != CalendarBarrierKind::Vector || phase.fanins[sink].size() != 1 ||
                 phase.fanins[sink][0] != static_cast<int32_t>(t) || blocks[sink].empty() || !covers_local_work(t, sink))
                 return false;
-            // A phase's one-based row ordinals fit below the two tag
-            // bits because the whole row array uses a 32-bit byte offset.
-            static_assert(UINT32_MAX / sizeof(CalendarExecutionRow) < (1U << CALENDAR_VECTOR_SLOT_SHIFT));
             for (const auto &[worker, row] : blocks[sink]) {
                 if (task.is_mix) table.rows[row].local_join = CALENDAR_NO_JOIN;
                 if (worker >= clusters) continue;
@@ -805,16 +828,26 @@ void add_partial_barriers(
                 const auto cut = next[owner];
                 const auto &entry = table.partial[cut];
                 const bool at_exit = table.partial[cut - 1].exit == static_cast<int32_t>(t);
-                const auto slot = at_exit                                 ? CALENDAR_VECTOR_EXIT_SLOT :
-                                  entry.prefix == static_cast<int32_t>(t) ? CALENDAR_VECTOR_PREFIX_SLOT :
-                                                                            CALENDAR_VECTOR_ENTRY_SLOT;
+                const auto slot = at_exit                                 ? CALENDAR_RELAY_EXIT_SLOT :
+                                  entry.prefix == static_cast<int32_t>(t) ? CALENDAR_RELAY_PREFIX_SLOT :
+                                                                            CALENDAR_RELAY_ENTRY_SLOT;
                 const auto position = cut - table.indexes[owner] + (at_exit ? 0U : 1U);
                 auto &consumer = table.partial[row];
-                consumer.vector_source = static_cast<int32_t>(t);
-                consumer.vector_token = (slot << CALENDAR_VECTOR_SLOT_SHIFT) | position;
+                consumer.relay_source = static_cast<int32_t>(t);
+                consumer.relay_token = (slot << CALENDAR_RELAY_SLOT_SHIFT) | position;
             }
             return true;
         };
+        if (relay_cube_exit) {
+            for (auto sink : sinks[t]) {
+                for (const auto &[worker, row] : blocks[sink]) {
+                    const auto owner = (worker - clusters) / PLATFORM_AIV_CORES_PER_BLOCKDIM;
+                    auto &consumer = table.partial[row];
+                    consumer.relay_source = static_cast<int32_t>(t);
+                    consumer.relay_token = CALENDAR_CUBE_EXIT_TOKEN | (next[owner] - table.indexes[owner]);
+                }
+            }
+        }
         if (table.barrier_inputs.empty()) table.barrier_inputs.resize(tasks);
         for (auto sink : sinks[t])
             if (kind != CalendarBarrierKind::Vector || phase.tasks[sink].active_mask == 2 || follow_vector(sink))

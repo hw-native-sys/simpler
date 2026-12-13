@@ -171,7 +171,8 @@ enum class PercounterWaitSource : uint32_t {
     DeferredCompletion,
     WaitCalendarBarrier,
     AdvanceCalendarBarrier,
-    VectorProgress
+    VectorProgress,
+    CubeProgress
 };
 struct PercounterWaitObservation {
     uint64_t begin, ready;

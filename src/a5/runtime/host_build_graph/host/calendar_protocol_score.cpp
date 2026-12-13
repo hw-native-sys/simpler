@@ -52,7 +52,7 @@ bool evaluate_calendar_protocol(
                 protocol.partial_prefix = layout.partial[i].prefix;
                 protocol.partial_entry = layout.partial[i].entry;
                 protocol.partial_exit = layout.partial[i].exit;
-                protocol.vector_source = layout.partial[i].vector_source;
+                protocol.relay_source = layout.partial[i].relay_source;
             }
             const auto packed = row.dispatch_and_barriers;
             if ((row.flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0) {

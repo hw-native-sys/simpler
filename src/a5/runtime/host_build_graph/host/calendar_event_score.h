@@ -44,7 +44,7 @@ struct CalendarRowProtocol {
     int32_t partial_prefix{-1};
     int32_t partial_entry{-1};
     int32_t partial_exit{-1};
-    int32_t vector_source{-1};
+    int32_t relay_source{-1};
 };
 
 struct CalendarEventLayout {
@@ -360,8 +360,8 @@ inline bool replay_calendar_events(
                     protocol_gate = task_events[source].exit_barrier;
                 }
                 graph.link(protocol_gate, ready, protocol_gate == initial ? 0 : costs.barrier_entry_cycles);
-                if (signals.vector_source >= 0)
-                    graph.link(task_events[signals.vector_source].exit_barrier, ready, costs.barrier_entry_cycles);
+                if (signals.relay_source >= 0)
+                    graph.link(task_events[signals.relay_source].exit_barrier, ready, costs.barrier_entry_cycles);
                 graph.link(pending_exit, ready);
                 pending_exit = initial;
                 if (signals.exit_barrier) {
