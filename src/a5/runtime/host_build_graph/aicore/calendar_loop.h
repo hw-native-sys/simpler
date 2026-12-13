@@ -1178,6 +1178,8 @@ static inline __aicore__ bool percounter_issue_window(
         const auto publish = [&]() __aicore__ {
             if (!cube && exit == CalendarBarrierKind::Mix) percounter_signal_calendar_barrier(exit);
             percounter_calendar_add(local.done);
+            if (cube && (local.barriers & CALENDAR_CUBE_PROGRESS))
+                percounter_ssbuf_store_field(&cfg.ssbuf->cube_progress, first_sequence + i);
             if constexpr (Trace)
                 cfg.profile_completion_event = (get_sys_cnt_aicore() << 2) | 2U | uint64_t{local.done != 0};
             // A Vector has already issued its MIX signal. Fill the L2

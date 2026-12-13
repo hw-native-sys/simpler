@@ -100,11 +100,8 @@ std::vector<uint32_t> plan_cube_progress(const CalendarPhase &phase, const Range
         for (uint32_t i = index[cube]; i < index[cube + 1]; ++i) {
             const auto task = percounter_order_task_id(layout.rows[i].entry);
             const auto &source = phase.tasks[task];
-            // Only rows with an input check take the ordinary completion
-            // path. A wait-free launch window does not publish an ordinal.
-            if (source.active_mask != 1 || source.has_predicate || source.may_defer || !waits.row_waits[i] ||
-                waits.summarized_fanins[task] || waits.task_fanins[task].empty())
-                continue;
+            // Windowed and ordinary Cube calls both publish after return.
+            if (source.active_mask != 1 || source.has_predicate || source.may_defer) continue;
             local[task] = i;
         }
         const uint32_t begin = clusters + PLATFORM_AIV_CORES_PER_BLOCKDIM * cube;

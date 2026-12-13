@@ -2099,6 +2099,34 @@ TEST(CalendarPhases, SummarizesFaninAcrossDistinctWaitingLanes) {
     EXPECT_EQ(plan.row_input_owners, std::vector<uint32_t>(rows.size(), CALENDAR_NO_INPUT_OWNER));
 }
 
+TEST(CalendarPhases, WindowedCubePublishesProgressOnlyForItsLocalVectorOwner) {
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}};
+    auto tasks = cube_tasks(fanins);
+    tasks[1].active_mask = 2;
+    tasks[1].core_type_index = 1;
+    tasks[1].block_num = 4;
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(phases.front().tasks, 2, {}, &plan));
+    range_calendar_detail::PreparedOrdinaryCalendar prepared;
+    ASSERT_TRUE(prepare_ordinary_calendar(phases.front(), plan, 2, prepared));
+    const auto producer = prepared.row(plan.indices[0]);
+    EXPECT_EQ(producer.wait_count, 0);
+    EXPECT_NE(producer.dispatch_and_barriers & CALENDAR_CUBE_PROGRESS, 0U);
+    for (uint32_t cluster = 0; cluster < 2; ++cluster) {
+        unsigned owners = 0;
+        for (uint32_t worker = 2 + 2 * cluster; worker < 4 + 2 * cluster; ++worker) {
+            const auto consumer = prepared.row(plan.indices[worker]);
+            if (!(consumer.flags & CALENDAR_EXEC_INPUT_OWNER)) continue;
+            ++owners;
+            EXPECT_EQ(consumer.mix_delta, cluster == 0 ? 1U : 0U);
+            EXPECT_EQ(consumer.wait_count, 1);
+        }
+        EXPECT_EQ(owners, 1U);
+    }
+}
+
 TEST(CalendarPhases, OnlyTheLocalInputOwnerObservesCubeProgressBeforeDone) {
     const std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}};
     auto tasks = cube_tasks(fanins);
