@@ -104,6 +104,7 @@ class ControlName(enum.IntEnum):
     ALLOC_SHARED_L2_DEVICE_BUFFER = 36
     LEASE_L2_DEVICE_BUFFER = 37
     MPI_SUB_CONTROL = 38
+    RETIRE_L3_DEVICE_EXPORT = 39
 
 
 class RemoteRegistryTarget(enum.IntEnum):

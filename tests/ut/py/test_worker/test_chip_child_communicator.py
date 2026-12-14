@@ -61,6 +61,7 @@ def _run_controls(  # noqa: PLR0913 -- explicit fields exercise the native contr
         spec_set=(
             "comm_init",
             "comm_alloc_domain_windows",
+            "comm_query_domain_fabric_handle",
             "comm_release_domain_windows",
             "comm_abort_domain_windows",
             "set_exported_device_regions_live",
@@ -71,6 +72,7 @@ def _run_controls(  # noqa: PLR0913 -- explicit fields exercise the native contr
     cw.comm_init.side_effect = init_results
     cw.comm_release_domain_windows.side_effect = release_results
     cw.comm_alloc_domain_windows.return_value = (0xC7, 0xB000, 4096)
+    cw.comm_query_domain_fabric_handle.return_value = b""
     responses = []
     owner = worker_mod.mint_owner_instance_id()
     store = ProviderRegionStore(
@@ -114,7 +116,7 @@ def _run_controls(  # noqa: PLR0913 -- explicit fields exercise the native contr
         release_buf = release_request.buf
         assert release_buf is not None
         worker_mod._DOMAIN_REQ_HEADER.pack_into(release_buf, 0, 7, 1, 0, int(abort_initialization), 0)
-        reply = allocate(worker_mod._DOMAIN_REPLY_HEADER.size)
+        reply = allocate(worker_mod._DOMAIN_REPLY_HEADER.size + worker_mod._DOMAIN_REPLY_FABRIC.size)
         with memoryview(bytearray(worker_mod.mailbox_size(1))) as mailbox:
             address = ctypes.addressof(ctypes.c_char.from_buffer(mailbox))
 

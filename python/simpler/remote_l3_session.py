@@ -36,6 +36,8 @@ from functools import partial
 from multiprocessing import shared_memory
 from typing import Any, Callable
 
+from _task_interface import _REMOTE_DEVICE_LEASE_RETRY, _DeviceLeaseReplyPending
+
 from ._parent_cancel import ParentTaskCancelled, SessionCancellation
 from .buffer import (
     AccessMode,
@@ -53,8 +55,8 @@ from .buffer_export import (
     _EXTERNAL_BORROW_TOKEN_BASE,
     _MPI_ALLOC_REPLY,
     _MPI_LEASE_REQUEST,
+    _REMOTE_EXPORT_RETIRE,
     BufferExport,
-    BufferExportError,
 )
 from .callable_identity import (
     CallableHandle,
@@ -184,13 +186,11 @@ class _RemoteBufferEntry:
             if token <= self.last_export_token:
                 raise ValueError("Direct MPI retain requires a new export token")
             self.last_export_token = token
-            try:
-                self.export_leases[token] = owner.export_buffer(self.data)
-            except BufferExportError as error:
-                self.export_leases[token] = error.exported
-                raise
+            owner._export_buffer(self.data, partial(self.export_leases.__setitem__, token))  # noqa: SLF001
         elif exported is not None:
-            owner.release_export(exported)
+            # The owner ledger is authoritative if interrupted between either pair of updates.
+            if exported.token in owner._buffer_exports:  # noqa: SLF001
+                owner.release_export(exported)
             del self.export_leases[token]
 
     def wire_buffer(self) -> Buffer:
@@ -950,6 +950,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         ControlName.UNMAP_DOMAIN,
                         ControlName.RELEASE_DOMAIN,
                         ControlName.LEASE_L2_DEVICE_BUFFER,
+                        ControlName.RETIRE_L3_DEVICE_EXPORT,
                     ):
                         raise RuntimeError("remote L2 accepts only resource cleanup after a task failure")
                     if control.control_name == ControlName.PREPARE_REGISTER_CALLABLE:
@@ -1120,6 +1121,18 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         if task_admission_closed and retain:
                             raise RuntimeError("remote L2 cannot retain new device buffer exports after a task failure")
                         entry.change_export_lease(token, retain=bool(retain))
+                        _control_reply(
+                            conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
+                        )
+                    elif control.control_name == ControlName.RETIRE_L3_DEVICE_EXPORT:
+                        if inner_worker.level != 3 or not isinstance(manifest.get("mpi_worker_path"), str):
+                            raise ValueError("forwarded retirement requires a Direct MPI L3 endpoint")
+                        token, operation = _REMOTE_EXPORT_RETIRE.unpack_from(control.command_bytes)
+                        if operation not in (0, 1):
+                            raise ValueError("forwarded retirement operation must be RETIRE (0) or ACK (1)")
+                        inner_worker._retire_forwarded_device_export(  # noqa: SLF001
+                            token, control.command_bytes[_REMOTE_EXPORT_RETIRE.size :], acknowledge=bool(operation)
+                        )
                         _control_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
@@ -1564,7 +1577,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         header.sequence,
                         control_name,
                         control_version,
-                        1,
+                        _REMOTE_DEVICE_LEASE_RETRY if isinstance(exc, _DeviceLeaseReplyPending) else 1,
                         _format_remote_error(f"remote worker_id={worker_id} control sequence={header.sequence}", exc),
                     )
                 continue
@@ -1631,6 +1644,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     if terminate_endpoint:
                         if (
                             inner_worker._global_node_domains  # noqa: SLF001
+                            or inner_worker._buffer_exports  # noqa: SLF001
                             or any(entry.export_leases for entry in buffers.values())
                         ):
                             # Keep the release path open until the caller drops its mappings.

@@ -3149,7 +3149,10 @@ class TestLifecycle:
 
             observed = {}
 
-            def fake_broadcast_py_control(worker_types, sub_cmd, *, digest=None, payload=None, strict=False):
+            def fake_broadcast_py_control(
+                worker_types, sub_cmd, *, digest=None, payload=None, selected=(), strict=False
+            ):
+                assert not selected
                 observed["worker_types"] = worker_types
                 observed["sub_cmd"] = sub_cmd
                 observed["digest"] = digest

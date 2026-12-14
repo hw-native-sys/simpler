@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "mpi_direct_transport.h"
+#include "orchestrator.h"
 #include "remote_wire.h"
 #include "ring.h"
 #include "worker_manager.h"
@@ -41,15 +42,17 @@ std::vector<uint8_t> make_frame(remote_l3::FrameType type, uint64_t sequence, st
     return remote_l3::encode_frame(header, payload);
 }
 
-std::vector<uint8_t> make_hello(uint64_t features = remote_l3::FEATURE_TASK_CANCEL) {
+std::vector<uint8_t> make_hello(uint64_t features = remote_l3::FEATURE_TASK_CANCEL, int32_t worker_id = WORKER_ID) {
     remote_l3::HelloPayload hello;
     hello.session_id = SESSION_ID;
-    hello.worker_id = WORKER_ID;
+    hello.worker_id = worker_id;
     hello.protocol_version = remote_l3::PROTOCOL_VERSION;
     hello.feature_flags = features;
     hello.comm_profile = "sim";
     hello.ready_state = remote_l3::ReadyState::READY;
-    return make_frame(remote_l3::FrameType::HELLO, 0, remote_l3::encode_hello(hello));
+    return remote_l3::encode_frame(
+        {remote_l3::FrameType::HELLO, SESSION_ID, worker_id, 0}, remote_l3::encode_hello(hello)
+    );
 }
 
 std::shared_ptr<MpiDirectTransportHub> ready_hub() {
@@ -98,6 +101,95 @@ TEST(MpiDirectTransportHub, StagedL3HostArgsRequirePeerSupport) {
     hub->deliver(MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(remote_l3::HELLO_FEATURE_L3_HOST_ARGS));
     MpiDirectTransport peer(hub, WORKER_ID, 1.0, 1.0);
     EXPECT_NO_THROW(peer.expect_hello_ready(false, true));
+}
+
+class ShortLeaseWaitTransport : public MpiDirectTransport {
+public:
+    using MpiDirectTransport::MpiDirectTransport;
+    std::optional<std::vector<uint8_t>> wait_for_lease_reply(uint64_t sequence, double) override {
+        return MpiDirectTransport::wait_for_lease_reply(sequence, 0.001);
+    }
+};
+
+auto take_lease_request(const std::shared_ptr<MpiDirectTransportHub> &hub) {
+    auto outgoing = hub->poll_outbound(1.0);
+    if (!outgoing) throw std::runtime_error("missing lease command");
+    auto frame = remote_l3::decode_frame(outgoing->frame);
+    hub->complete_outbound(outgoing->ticket);
+    EXPECT_EQ(frame.header.frame_type, remote_l3::FrameType::CONTROL);
+    return frame;
+}
+
+void reply_to_lease(
+    const std::shared_ptr<MpiDirectTransportHub> &hub, const remote_l3::FrameHeader &request,
+    remote_l3::ControlName command, int32_t code, int rank = MPI_RANK
+) {
+    remote_l3::ControlReplyPayload reply;
+    reply.sequence = request.sequence;
+    reply.control_name = command;
+    reply.error_code = code;
+    hub->deliver(
+        rank, MpiDirectTag::COMMAND_REPLY,
+        remote_l3::encode_frame(
+            {remote_l3::FrameType::CONTROL_REPLY, SESSION_ID, request.worker_id, request.sequence},
+            remote_l3::encode_control_reply(reply)
+        )
+    );
+}
+
+TEST(MpiDirectTransport, ForwardedRetirementProgressesOnAnotherRouteAndRetriesTheOriginalIdentity) {
+    auto hub = ready_hub();
+    const int32_t other_id = WORKER_ID + 1;
+    hub->register_route(other_id, MPI_RANK + 1, SESSION_ID, "sim");
+    hub->deliver(MPI_RANK + 1, MpiDirectTag::LIFECYCLE, make_hello(remote_l3::FEATURE_TASK_CANCEL, other_id));
+    WorkerManager manager;
+    for (int32_t id : {WORKER_ID, other_id}) {
+        auto transport = std::make_unique<ShortLeaseWaitTransport>(hub, id, 1.0, 5.0);
+        transport->expect_hello_ready();
+        manager.add_next_level_endpoint(
+            std::make_unique<RemoteL3Endpoint>(id, SESSION_ID, "direct", std::move(transport))
+        );
+    }
+    Ring ring;
+    ring.init(0);
+    manager.start(&ring, [](WorkerCompletion) {}, [](WorkerDispatch) {});
+    const auto command = remote_l3::ControlName::RETIRE_L3_DEVICE_EXPORT;
+    const std::vector<uint8_t> lease{1, 2, 3};
+    EXPECT_THROW(manager.control_remote_domain(WORKER_ID, command, lease, true), std::runtime_error);
+    EXPECT_THROW(manager.control_remote_domain(WORKER_ID, command, lease, false), DeviceLeaseReplyPending);
+    auto pending = take_lease_request(hub);
+    TensorMap tensors;
+    Scope scope;
+    NextLevelReadyQueues next;
+    next.reset({WORKER_ID, other_id});
+    ReadyQueue sub;
+    Orchestrator orch;
+    orch.init(&tensors, &ring, &scope, &sub, &next, &manager);
+    const auto run = orch.begin_run();
+    CallableIdentity callable;
+    callable.digest.fill(0x5a);
+    for (const auto &ids : {std::vector<int32_t>{WORKER_ID, other_id}, std::vector<int32_t>{other_id, WORKER_ID}}) {
+        EXPECT_THROW(orch.submit_next_level_group(callable, {{}, {}}, {}, ids), TaskPublicationRefused);
+    }
+    TaskSlot queued = INVALID_SLOT;
+    EXPECT_FALSE(next.try_pop_group(run, queued));
+    orch.close_run_submission(run);
+    orch.release_run(run);
+    EXPECT_THROW(manager.control_remote_domain(other_id, command, lease, false), DeviceLeaseReplyPending);
+    auto other = take_lease_request(hub);
+    reply_to_lease(hub, other.header, command, 0, MPI_RANK + 1);
+    EXPECT_TRUE(manager.control_remote_domain(other_id, command, lease, false).empty());
+    reply_to_lease(hub, pending.header, command, remote_l3::DEVICE_LEASE_RETRY);
+    EXPECT_THROW(manager.control_remote_domain(WORKER_ID, command, lease, false), DeviceLeaseReplyPending);
+    EXPECT_FALSE(hub->poll_outbound(0.0).has_value());
+    EXPECT_THROW(manager.control_remote_domain(WORKER_ID, command, lease, false), DeviceLeaseReplyPending);
+    auto retry = take_lease_request(hub);
+    EXPECT_GT(retry.header.sequence, pending.header.sequence);
+    EXPECT_EQ(retry.payload, pending.payload);
+    reply_to_lease(hub, retry.header, command, 0);
+    EXPECT_TRUE(manager.control_remote_domain(WORKER_ID, command, lease, false).empty());
+    manager.stop();
+    ring.shutdown();
 }
 
 TEST(MpiDirectTransportHub, RejectsUndersizedBudgetAndDuplicateRoutes) {

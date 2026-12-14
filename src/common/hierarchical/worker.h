@@ -267,9 +267,9 @@ public:
     }
     std::vector<ControlResult> broadcast_control_all(
         WorkerType type, uint64_t sub_cmd, const void *payload, size_t payload_size, const uint8_t *digest,
-        double timeout_s
+        double timeout_s, const std::vector<int32_t> &selected = {}
     ) {
-        return manager_.broadcast_control_all(type, sub_cmd, payload, payload_size, digest, timeout_s);
+        return manager_.broadcast_control_all(type, sub_cmd, payload, payload_size, digest, timeout_s, selected);
     }
 
 private:
@@ -291,6 +291,7 @@ private:
     // FIFO whose head launches only when every requested worker is idle.
     NextLevelReadyQueues ready_next_level_queues_;
     ReadyQueue ready_sub_queue_;
+    DirectedSubReadyQueues targeted_sub_queues_;
     Orchestrator orchestrator_;
     std::shared_ptr<SchedulerTransportProgress> transport_progress_;
     Scheduler scheduler_;

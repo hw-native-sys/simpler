@@ -99,7 +99,10 @@ enum class ControlName : uint32_t {
     ALLOC_SHARED_L2_DEVICE_BUFFER = 36,
     LEASE_L2_DEVICE_BUFFER = 37,
     MPI_SUB_CONTROL = 38,
+    RETIRE_L3_DEVICE_EXPORT = 39,
 };
+
+constexpr int32_t DEVICE_LEASE_RETRY = 3;
 
 enum class ReadyState : uint32_t {
     NOT_READY = 0,

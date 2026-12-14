@@ -534,9 +534,11 @@ def run_supervisor(
                         startup_port=gate_port,
                         first_rank=first_rank,
                     )
-                    proc = subprocess.Popen(
-                        command, start_new_session=True, env={**os.environ, MPI_DIRECT_STARTUP_TOKEN_ENV: gate_token}
-                    )
+                    # Hydra -genvlist can omit the last environment entry on remote proxies.
+                    launcher_env = {MPI_DIRECT_STARTUP_TOKEN_ENV: gate_token}
+                    for name, value in os.environ.items():
+                        launcher_env.setdefault(name, value)
+                    proc = subprocess.Popen(command, start_new_session=True, env=launcher_env)
                     external = (
                         (control, {"job_id": job_id, "token": gate_token, "cleanup_port": receiver.port})
                         if control is not None

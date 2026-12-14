@@ -36,6 +36,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -543,11 +544,18 @@ struct WorkerEndpointCaps {
     std::string transport{"local-mailbox"};
 };
 
+// The endpoint refused this task before publication and remains usable.
+class TaskPublicationRefused : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class WorkerEndpoint {
 public:
     virtual ~WorkerEndpoint() = default;
 
     virtual const WorkerEndpointCaps &caps() const = 0;
+    virtual const char *task_publication_blocker() { return nullptr; }
 
     // Every endpoint is progress-driven by the Scheduler without a blocking
     // call per frame. submit_progress publishes one complete frame;
@@ -957,6 +965,7 @@ public:
     }
     void request_observation(RunId run_id) { endpoint_->request_observation(run_id); }
     void request_peer_cancel(RunId run_id);
+    const char *task_publication_blocker() { return endpoint_->task_publication_blocker(); }
     const WorkerEndpointCaps &caps() const;
     int32_t worker_id() const;
 
@@ -1205,8 +1214,7 @@ public:
     WorkerThread *get_worker_by_id(WorkerType type, int32_t worker_id) const;
     std::vector<int32_t> next_level_worker_ids() const;
 
-    // SUB has no worker-selection API. Pick any idle SUB worker not already
-    // selected for the same group dispatch.
+    // Pick an idle SUB worker for an untargeted task or group member.
     WorkerThread *pick_idle_sub_excluding(const std::vector<WorkerThread *> &exclude) const;
 
     bool any_busy() const;
@@ -1289,7 +1297,7 @@ public:
     std::vector<std::string> broadcast_unregister_all(const uint8_t *digest);
     std::vector<ControlResult> broadcast_control_all(
         WorkerType type, uint64_t sub_cmd, const void *payload, size_t payload_size, const uint8_t *digest,
-        double timeout_s
+        double timeout_s, const std::vector<int32_t> &selected = {}
     );
 
 private:

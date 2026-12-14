@@ -735,6 +735,13 @@ WorkerThread::submit_dispatch(WorkerDispatch d, size_t lane_index, RunId expecte
     std::optional<WorkerEndpointProgress> deferred_failure;
     try {
         endpoint_->submit_progress(ring_, d);
+    } catch (const TaskPublicationRefused &e) {
+        published = false;
+        deferred_failure.emplace();
+        deferred_failure->kind = WorkerProgressKind::COMPLETED;
+        deferred_failure->dispatch = d;
+        deferred_failure->completion =
+            WorkerCompletion{d.task_slot, d.group_index, EndpointOutcome::TASK_FAILURE, e.what()};
     } catch (const std::exception &e) {
         published = false;
         deferred_failure = fail_submission_locked(d, std::string("submit_progress failed: ") + e.what());
@@ -769,10 +776,8 @@ WorkerThread::submit_dispatch(WorkerDispatch d, size_t lane_index, RunId expecte
         );
     }
 #endif
-    // fail_submission has already delivered this dispatch's terminal and stopped
-    // the worker, so the caller must not report it again — but it is not a
-    // submission either, and saying so is what lets the caller distinguish a run
-    // that is live from one that is already failed.
+    // Publication failures are handled here or by the endpoint. The caller must
+    // neither report them again nor count them as submitted.
     return published ? SubmitDispatchResult::SUBMITTED : SubmitDispatchResult::PUBLICATION_REPORTED;
 }
 
@@ -1046,7 +1051,6 @@ WorkerThread::fail_submission_locked(const WorkerDispatch &dispatch, const std::
         endpoint_->request_progress_stop();
     }
     if (endpoint_owned) return std::nullopt;
-
     WorkerEndpointProgress progress;
     progress.kind = WorkerProgressKind::COMPLETED;
     progress.dispatch = dispatch;
@@ -1868,7 +1872,8 @@ void WorkerManager::start(
         for (size_t i = 0; i < entries.size(); ++i) {
             auto wt = std::make_unique<WorkerThread>();
             auto endpoint = std::make_unique<LocalMailboxEndpoint>(
-                static_cast<int32_t>(i), entries[i].mailbox, entries[i].mailbox_bytes, entries[i].child_pid
+                static_cast<int32_t>(next_level_threads_.size() + i), entries[i].mailbox, entries[i].mailbox_bytes,
+                entries[i].child_pid
             );
             wt->start(ring, on_complete, on_accept, on_staged, std::move(endpoint));
             wt->set_on_ended(on_ended);
@@ -1969,8 +1974,13 @@ void WorkerManager::request_observation(RunId run_id) {
 }
 
 WorkerThread *WorkerManager::get_worker_by_id(WorkerType type, int32_t worker_id) const {
-    auto &threads = (type == WorkerType::NEXT_LEVEL) ? next_level_threads_ : sub_threads_;
-    for (auto &wt : threads) {
+    if (type == WorkerType::SUB) {
+        const size_t index = static_cast<size_t>(worker_id) - next_level_threads_.size();
+        return index < sub_threads_.size() && sub_threads_[index]->worker_id() == worker_id ?
+                   sub_threads_[index].get() :
+                   nullptr;
+    }
+    for (auto &wt : next_level_threads_) {
         if (wt->worker_id() == worker_id) return wt.get();
     }
     return nullptr;
@@ -2905,6 +2915,11 @@ std::vector<uint8_t> WorkerManager::control_remote_domain(
     case remote_l3::ControlName::COPY_TO_DOMAIN:
     case remote_l3::ControlName::COPY_FROM_DOMAIN:
         return wt->control_remote_domain(control_name, command_bytes, group_target);
+    case remote_l3::ControlName::RETIRE_L3_DEVICE_EXPORT:
+        if (group_target || wt->caps().kind != WorkerEndpointKind::REMOTE_L3) {
+            throw std::runtime_error("device export retirement requires a single L3 endpoint");
+        }
+        return wt->control_remote_domain(control_name, command_bytes, false);
     default:
         throw std::runtime_error("control_remote_domain: control name is not a domain operation");
     }
@@ -3007,9 +3022,21 @@ std::vector<std::string> WorkerManager::broadcast_unregister_all(const uint8_t *
 }
 
 std::vector<ControlResult> WorkerManager::broadcast_control_all(
-    WorkerType type, uint64_t sub_cmd, const void *payload, size_t payload_size, const uint8_t *digest, double timeout_s
+    WorkerType type, uint64_t sub_cmd, const void *payload, size_t payload_size, const uint8_t *digest,
+    double timeout_s, const std::vector<int32_t> &selected
 ) {
-    auto &threads = (type == WorkerType::NEXT_LEVEL) ? next_level_threads_ : sub_threads_;
+    auto &pool = (type == WorkerType::NEXT_LEVEL) ? next_level_threads_ : sub_threads_;
+    std::vector<WorkerThread *> threads;
+    if (selected.empty()) {
+        for (const auto &worker : pool)
+            threads.push_back(worker.get());
+    } else {
+        for (auto id : selected) {
+            auto *worker = get_worker_by_id(type, id);
+            if (!worker) throw std::invalid_argument("unknown control target");
+            threads.push_back(worker);
+        }
+    }
     const char *type_name = (type == WorkerType::NEXT_LEVEL) ? "NEXT_LEVEL" : "SUB";
 
     std::vector<ControlResult> results;
