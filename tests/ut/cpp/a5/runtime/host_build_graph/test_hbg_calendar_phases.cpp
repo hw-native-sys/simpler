@@ -1034,10 +1034,10 @@ TEST(CalendarPhases, ImageAndEventScoringRejectMismatchedWaitTableDimensions) {
     ASSERT_TRUE(evaluate_calendar_events(phase.tasks, 1, *plan, {}, {}, &cycles));
 
     using range_calendar_detail::CalendarWaitPlan;
-    const auto expect_rejected = [&](const char *name, auto member) {
+    const auto expect_rejected = [&](const char *name, auto member, size_t size = 0) {
         SCOPED_TRACE(name);
         auto malformed = std::make_shared<CalendarPlan>(*plan);
-        (malformed->waits.*member).clear();
+        (malformed->waits.*member).resize(size);
         RangeCalendarImage rejected;
         EXPECT_FALSE(build_range_calendar({{&phase, malformed, false}}, {}, tasks.size(), 1, &rejected));
         EXPECT_FALSE(evaluate_calendar_events(phase.tasks, 1, *malformed, {}, {}, &cycles));
@@ -1047,6 +1047,14 @@ TEST(CalendarPhases, ImageAndEventScoringRejectMismatchedWaitTableDimensions) {
     expect_rejected("row_input_owners", &CalendarWaitPlan::row_input_owners);
     expect_rejected("task_fanins", &CalendarWaitPlan::task_fanins);
     expect_rejected("summarized_fanins", &CalendarWaitPlan::summarized_fanins);
+    expect_rejected("fused_fanin_credits", &CalendarWaitPlan::fused_fanin_credits, tasks.size() - 1);
+
+    for (const size_t size : {size_t{0}, tasks.size()}) {
+        SCOPED_TRACE(size);
+        plan->waits.fused_fanin_credits.assign(size, 0);
+        EXPECT_TRUE(build_range_calendar({{&phase, plan, false}}, {}, tasks.size(), 1, &image));
+        EXPECT_TRUE(evaluate_calendar_events(phase.tasks, 1, *plan, {}, {}, &cycles, true));
+    }
 }
 
 TEST(CalendarPhases, RejectsMismatchedWaitTablesBeforeExtendingImage) {
@@ -1431,6 +1439,7 @@ TEST(CalendarPhases, FusesWiderGroupsOnlyWithOneHelperPerProducer) {
             fanins[consumer].push_back(static_cast<int32_t>(producer));
         fanins.back().push_back(static_cast<int32_t>(consumer));
 
+        auto plan = std::make_shared<CalendarPlan>();
         for (const uint32_t helpers : {producers, 2U}) {
             SCOPED_TRACE(testing::Message() << "producers=" << producers << ", helpers=" << helpers);
             auto tasks = cube_tasks(fanins);
@@ -1438,7 +1447,6 @@ TEST(CalendarPhases, FusesWiderGroupsOnlyWithOneHelperPerProducer) {
             tasks[consumer].block_num = helpers;
             std::vector<CalendarPhase> phases;
             ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
-            auto plan = std::make_shared<CalendarPlan>();
             ASSERT_TRUE(build_static_calendar(phases[0].tasks, clusters, {}, plan.get()));
             ASSERT_TRUE(plan->waits.summarized_fanins[consumer]);
 
@@ -1453,11 +1461,14 @@ TEST(CalendarPhases, FusesWiderGroupsOnlyWithOneHelperPerProducer) {
                         }
                     )
                 );
+                EXPECT_TRUE(plan->waits.fused_fanin_credits.empty());
                 EXPECT_TRUE(image.fused_fanins.empty());
                 EXPECT_EQ(image.fanin_slot_count, 1U);
                 continue;
             }
 
+            ASSERT_EQ(plan->waits.fused_fanin_credits.size(), task_count);
+            EXPECT_EQ(plan->waits.fused_fanin_credits[consumer], producers);
             ASSERT_EQ(image.fused_fanins.size(), 1U);
             EXPECT_EQ(image.fused_fanins[0].producer_count, producers);
             EXPECT_EQ(image.fused_fanins[0].credits, producers);
@@ -1505,6 +1516,7 @@ TEST(CalendarPhases, ABypassCompletionObserverPreventsFusion) {
     ASSERT_TRUE(build_static_calendar(phases[0].tasks, 2, {}, plan.get()));
     ASSERT_TRUE(plan->waits.summarized_fanins[2]);
     ASSERT_EQ(plan->waits.task_fanins[3], (std::vector<int32_t>{0}));
+    EXPECT_TRUE(plan->waits.fused_fanin_credits.empty());
     RangeCalendarImage image;
     ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, graphs, tasks.size(), 2, &image));
     EXPECT_TRUE(image.fused_fanins.empty());
