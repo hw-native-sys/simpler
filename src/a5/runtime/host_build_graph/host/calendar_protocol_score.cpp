@@ -44,8 +44,14 @@ bool evaluate_calendar_protocol(
         const bool cube = worker < clusters;
         const bool plain = plain_run && layout.plain_workers[worker];
         const uint32_t end = plan.indices[worker + 1];
+        uint32_t window_end = plan.indices[worker];
+        bool call_prepared = false;
         for (uint32_t i = plan.indices[worker]; i < end; ++i) {
             const auto row = prepared->row(i);
+            // prepare_successor binds a single call. Its encoded suffix is
+            // ignored, and its own exit may prepare another single call.
+            if (i >= window_end && !call_prepared) window_end = i + calendar_window_length(row);
+            call_prepared = false;
             auto &protocol = rows[i];
             // A sibling encoded as a compact join no longer polls DONE.
             protocol.follower_can_probe = (row.flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0;
@@ -72,8 +78,18 @@ bool evaluate_calendar_protocol(
             const auto kind = calendar_decode_barrier(
                 (packed >> CALENDAR_BARRIER_EXIT_SHIFT) & CALENDAR_BARRIER_TAG_MASK, cube, false
             );
-            if (kind != CalendarBarrierKind::Mix) continue;
+            if (i + 1 == window_end) continue;
             const auto next = prepared->row(i + 1);
+            if (i >= window_end && calendar_can_prepare_successor(kind))
+                call_prepared = !calendar_resume_window(kind, cube, next);
+            if (kind != CalendarBarrierKind::Mix) continue;
+            if (i < window_end) {
+                const bool peer_release = !(next.flags & CALENDAR_EXEC_ZERO_MIX_DELTA) &&
+                                          (next.mix_delta & UINT16_MAX) >= (1U << CALENDAR_JOIN_PAYLOAD_SHIFT);
+                protocol.late_exit_acquire =
+                    calendar_can_defer_mix_exit(next.dispatch_and_barriers, cube, peer_release);
+                continue;
+            }
             protocol.late_exit_acquire = (next.flags & CALENDAR_EXEC_ZERO_MIX_DELTA) && next.wait_count == 0 &&
                                          (next.flags & CALENDAR_EXEC_SEPARATE_INPUT) == 0;
         }

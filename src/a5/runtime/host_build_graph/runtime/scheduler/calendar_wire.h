@@ -171,7 +171,9 @@ enum : uint16_t {
     // The next business row is an unconditional synchronized call.
     CALENDAR_EXEC_PREFETCH_SUCCESSOR = 1 << 11,
     CALENDAR_EXEC_ZERO_MIX_DELTA = 1 << 12,
-    CALENDAR_EXEC_PACED_WAIT = 1 << 13,
+    // A row either waits on counters or starts a window, never both.
+    CALENDAR_EXEC_PACED_WAIT = 1 << 13,       // wait_count != 0
+    CALENDAR_EXEC_WINDOW = 1 << 13,           // wait_count == 0
     CALENDAR_EXEC_BARRIER_RECEIVE = 1 << 14,  // MIX entry on receiving lanes. Handoffs omit task timing.
     CALENDAR_EXEC_COMPLETION_BARRIER = 1 << 15,
 };
@@ -222,11 +224,51 @@ static_assert(UINT32_MAX / sizeof(CalendarExecutionRow) < CALENDAR_ROW_COLLECT);
 
 inline constexpr uint32_t CALENDAR_WINDOW_SIZE = 12;
 
+// Window rows carry at most a 16-bit inline join. Bits 16..19 encode
+// the number of additional calls, below the independent collect actions.
+inline constexpr uint32_t CALENDAR_WINDOW_SHIFT = 16;
+inline constexpr uint32_t CALENDAR_WINDOW_MASK = 15;
+static_assert(CALENDAR_WINDOW_SIZE <= CALENDAR_WINDOW_MASK + 1);
+static_assert((CALENDAR_WINDOW_MASK << CALENDAR_WINDOW_SHIFT) < CALENDAR_ROW_COLLECT);
+
 #if defined(__CCE_AICORE__)
 static inline __aicore__ bool percounter_window_row(const __gm__ CalendarExecutionRow &row) {
 #else
 inline bool percounter_window_row(const CalendarExecutionRow &row) {
 #endif
+    return (row.flags & CALENDAR_EXEC_WINDOW) && !row.wait_count;
+}
+
+// An ordinary same-engine exit can resume window binding at a new
+// hardware entry. A MIX exit prepares the next call individually.
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    inline constexpr bool calendar_can_prepare_successor(CalendarBarrierKind kind) {
+    return kind == CalendarBarrierKind::Cube || kind == CalendarBarrierKind::Vector || kind == CalendarBarrierKind::Mix;
+}
+
+#if defined(__CCE_AICORE__)
+static inline __aicore__ bool
+calendar_resume_window(CalendarBarrierKind kind, bool cube, const __gm__ CalendarExecutionRow &next) {
+#else
+inline bool calendar_resume_window(CalendarBarrierKind kind, bool cube, const CalendarExecutionRow &next) {
+#endif
+    return kind == (cube ? CalendarBarrierKind::Cube : CalendarBarrierKind::Vector) &&
+           (next.flags & CALENDAR_EXEC_BARRIER_RECEIVE) && percounter_window_row(next);
+}
+
+#if defined(__CCE_AICORE__)
+static inline __aicore__ uint32_t calendar_window_length(const __gm__ CalendarExecutionRow &row) {
+#else
+inline uint32_t calendar_window_length(const CalendarExecutionRow &row) {
+#endif
+    if (!percounter_window_row(row)) return 0;
+    return 1 + ((row.mix_delta >> CALENDAR_WINDOW_SHIFT) & CALENDAR_WINDOW_MASK);
+}
+
+#if !defined(__CCE_AICORE__)
+inline bool calendar_can_bind(const CalendarExecutionRow &row) {
     const uint16_t flags = row.flags;
     constexpr uint16_t helpers = CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_PREDICATE | CALENDAR_EXEC_FANIN |
                                  CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER;
@@ -244,7 +286,6 @@ inline bool percounter_window_row(const CalendarExecutionRow &row) {
     return word <= UINT16_MAX && !(flags & CALENDAR_EXEC_BARRIER_RECEIVE);
 }
 
-#if !defined(__CCE_AICORE__)
 // A follower needs one 29-bit leader ordinal. A leader needs the two
 // peer ordinals (14 and 15 bits) in ascending lane order. A zero result
 // requests the original word-aligned table for this row.

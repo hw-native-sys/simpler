@@ -38,17 +38,32 @@ Each block can enter after its own lane and dependencies are ready. The kernel
 handles any synchronization between blocks of the cohort.
 The kernel's output barrier precedes completion publication.
 
-On A5, a lane can bind one to eight consecutive unconditional calls in a
-local window. Each window holds at most 256 bytes of call metadata.
+On A5, a lane can bind up to twelve consecutive calls in a local window.
+Each call uses 32 bytes of local metadata. After finalizing the DONE
+observers, the Host walks each lane backwards within its phase. It records
+the length available at every eligible starting row, including starts
+after an input wait or in the middle of a long run. A row that publishes
+DONE without an exit barrier ends its window.
+
+The 16-byte execution row keeps the wait count intact. Flag 13 denotes
+a paced wait when the count is nonzero. With zero waits it marks a window
+start. Only those rows store the number of additional calls in bits 16
+through 19 of `mix_delta`. Compact joins retain the low 16 bits and the
+collect actions keep their existing high bits. Full-width joins keep the
+original word.
+
+The same lane loop consumes the lengths in single and multi-phase runs.
 The lane prefetches argument slots and Tensor descriptors, then installs the
 block context in SSBUF when it reaches each call. Hardware barriers, output
 fences and DONE credits retain their per-row order. An entry signal already
 issued by the preceding row is consumed once. Both AIC and AIV reset their
 kernel registers using the initializer compiled for their own instruction set.
 
-A control row, predicate, local join or software dependency wait ends the
-window. A window never crosses a Graph boundary. Calendars with deferred
-tasks, profiling, argument capture or task timing use the ordinary row loop.
+Control rows, predicates, joins requiring peer arrivals, and software
+dependency waits stay outside a window. A bound follower still waits for
+its local release when it reaches the call. The compact L2 recorder shares
+the window path with L0. Deferred tasks, full diagnostics, argument capture
+and task timing keep the ordinary row path.
 
 ### Graph boundaries
 
@@ -63,7 +78,10 @@ at each Graph entry. Before issuing that entry's `SyncAll`, it waits for
 the AICPU to publish the Graph and invalidates the affected row cache lines.
 At other boundaries a lane can issue a wait-free `SyncAll` when its
 preceding window completes. The control row advances the boundary ordinal
-and consumes the release exactly once.
+and consumes the release exactly once. When this ordinary boundary has
+a following business row, the lane may preload its first dispatch line
+while the current window binds. This hint cannot cross a Graph entry,
+an exit wait or another boundary.
 
 After sampling, the Host can move ordinary tasks within their legal
 dependency windows when the calendar predicts a shorter combined duration.
@@ -87,10 +105,11 @@ Each phase uses the same placement, completion barrier, and input wait
 planning as a single-phase calendar. The Host folds dependency-only Graph
 rows when the phase can carry their dependencies directly.
 
-While the release is pending, the lane can bind a window of successor
-calls if the first call has no separate input wait. It consumes the release
-before signaling the next barrier and orders input reads before the kernel
-call. A call with a separate wait retains the ordinary input checks.
+While the release is pending, the lane can bind the next window in
+the same iteration that handles the boundary. A row with a hardware
+entry barrier can participate because binding only prepares the call.
+The lane acquires the SyncAll release before signaling the row's barrier.
+Calls with software input waits retain their ordinary dependency checks.
 
 The Host assigns serial invocations the same packed output address range,
 sized to the maximum `Graph::required_heap` in the run. Each invocation has
@@ -151,8 +170,8 @@ the data cache before this preparation. Until START, cached reads must stay
 off every cache line the AICPU can update.
 
 An ordinary calendar with hardware barriers can stage an entire lane that
-fits in one local window of at most eight calls. The calls must have no
-predicates, software input waits or software MIX rendezvous. The Host binds
+fits in one local window of at most twelve calls. The calls must have no
+predicates, software input waits or wide MIX joins. The Host binds
 all four ordinary dispatch replicas to equivalent read-only argument slots
 and descriptors. Every replica uses the same kernel entry, completion
 credits and tensor buffers. A lane divides the logical cluster range into
