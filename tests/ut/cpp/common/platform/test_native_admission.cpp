@@ -3168,7 +3168,7 @@ TEST_F(NativeAdmissionTest, InvalidCalendarPgoModeRejectedAndContextRemainsReusa
     EXPECT_EQ(simpler_run(&runner, valid.storage, 1, &valid.args, &valid.config, &valid.descriptor), 0);
     EXPECT_TRUE(valid.empty());
     EXPECT_EQ(runner.reservations(), 0u);
-    EXPECT_FALSE(runner.holds_epoch(20));
+    EXPECT_EQ(runner.workspace_live_consumers(), 0u);
 }
 
 TEST_F(NativeAdmissionTest, EarlyPrepareFailureDoesNotBlockTheNormalRunComposition) {
