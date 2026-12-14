@@ -431,6 +431,7 @@ inline int publish_calendar_state(
         const bool use_ordinary_cache = cache != nullptr && pgo_mode == CalendarPgoMode::Default;
         const bool use_graph_cache = cache != nullptr && pgo_mode != CalendarPgoMode::Disabled;
         const auto *phase_group = api->calendar_phase_group();
+        const bool feedback_enabled = api->calendar_feedback_mode() != CalendarFeedbackMode::Disabled;
         std::optional<uint64_t> outer_signature_id;
         if (use_ordinary_cache &&
             (phase_group != nullptr || std::any_of(phases.begin(), phases.end(), [](const auto &phase) {
@@ -439,13 +440,16 @@ inline int publish_calendar_state(
             auto signature = make_calendar_key(*runtime, inputs, task_metadata);
             {
                 const std::scoped_lock lock(cache->mutex);
-                auto &signatures = cache->outer_signatures;
-                outer_signature_id = signatures.try_emplace(std::move(signature), signatures.size()).first->second;
+                outer_signature_id = feedback_enabled ? cache->intern_outer_signature(std::move(signature)) :
+                                                        cache->find_outer_signature(signature);
             }
-            if (phase_group != nullptr || !graph.invocations.empty())
+            if (outer_signature_id.has_value() && (phase_group != nullptr || !graph.invocations.empty())) {
                 calendar_phase_detail::use_sampled_ordinary_placement(
                     *cache, *outer_signature_id, inputs, graph_plan, cluster_count, phases, phase_group
                 );
+            } else if (phase_group != nullptr) {
+                (void)calendar_phase_detail::exchange_phase_status(*phase_group, 0, 0, 0, false, false, 0);
+            }
         } else if (phase_group != nullptr) {
             (void)calendar_phase_detail::exchange_phase_status(*phase_group, 0, 0, 0, false, false, 0);
         }
@@ -459,7 +463,8 @@ inline int publish_calendar_state(
             const auto &phase = phases[n];
             auto &entry = range_inputs[n];
             entry.phase = &phase;
-            const bool cache_phase = phase.invocation < 0 ? use_ordinary_cache : use_graph_cache;
+            const bool cache_phase =
+                phase.invocation < 0 ? (use_ordinary_cache && outer_signature_id.has_value()) : use_graph_cache;
             if (!cache_phase) {
                 auto initial = std::make_shared<CalendarPlan>();
                 if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}))
@@ -510,8 +515,8 @@ inline int publish_calendar_state(
             event.kind = static_cast<CalendarKeyKind>(key.front());
             if (log_cache_events) event.key_id = calendar_key_id(key);
             std::unique_lock<std::mutex> lock(cache->mutex);
-            if (const auto found = cache->plans.find(key); found != cache->plans.end()) {
-                entry.plan = found->second.plan;
+            if (const auto *found = cache->plans.find_and_touch(key); found != nullptr) {
+                entry.plan = found->plan;
                 event.status = "HIT";
                 continue;
             }
