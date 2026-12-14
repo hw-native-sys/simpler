@@ -45,7 +45,7 @@ struct CalendarWaitPlan {
     std::vector<bool> summarized_fanins;
     std::vector<CalendarFaninAssignment> row_assignments;
     std::vector<uint32_t> row_input_owners;
-    // Total credits for each eligible fused fan-in, or zero for ordinary waits.
+    // Empty without fused groups. Otherwise indexed by task, with zero for ordinary waits.
     std::vector<uint32_t> fused_fanin_credits;
 
     bool has_inline_wait(size_t task) const {
@@ -232,7 +232,6 @@ inline void plan_fused_fanin_credits(
         return true;
     };
 
-    plan.fused_fanin_credits.assign(count, 0);
     for (size_t consumer = 0; consumer < count; ++consumer) {
         const auto &producers = plan.task_fanins[consumer];
         if (!consumed[consumer] || !plan.summarized_fanins[consumer] ||
@@ -249,7 +248,9 @@ inline void plan_fused_fanin_credits(
             }
             credits += static_cast<uint32_t>(contribution);
         }
-        if (credits != 0 && independent(producers)) plan.fused_fanin_credits[consumer] = credits;
+        if (credits == 0 || !independent(producers)) continue;
+        if (plan.fused_fanin_credits.empty()) plan.fused_fanin_credits.resize(count);
+        plan.fused_fanin_credits[consumer] = credits;
     }
 }
 
