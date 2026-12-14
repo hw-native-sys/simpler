@@ -136,9 +136,11 @@ def build_pe_probe(tmp_path, st_platform, source, extra_includes, *, with_host=F
     compiler = KernelCompiler(st_platform)
     binaries = RuntimeBuilder(st_platform).get_binaries("host_build_graph")
     assert binaries.sim_context_path is not None
-    libraries = [binaries.aicore_path, binaries.sim_context_path]
+    libraries = [binaries.aicore_path]
     if with_host:
         libraries.append(binaries.host_path)
+    # With --as-needed, the context library must follow the libraries that reference it.
+    libraries.append(binaries.sim_context_path)
     probe = tmp_path / source.removesuffix(".cpp")
     subprocess.run(
         [
