@@ -1,6 +1,6 @@
 # URMA multi-jetty acceptance
 
-These two-rank A5 TMR cases create a PER_PEER domain with
+These two-rank A5 TMR and HBG cases create a PER_PEER domain with
 `workspace_engines={"urma": UrmaConfig(jetties_per_aiv=J)}`. They compare
 `J=1` and `J=2` while retaining the provider's default queue depths.
 
@@ -12,10 +12,12 @@ in that group across submissions.
 The transfer task builds a native PTO session and records its `qpIdxBase`,
 actual queue rows, SQ heads, submitted WQE counts and per-queue completion
 targets. The `reused_small` case submits five one-chunk PUTs through that
-session. Three must use jetty zero and two must use jetty one. The other
-cases submit each request through the workspace. A dependent observer reads
-the same queues' SQ/CQ tails after the transfer retires. The test checks the
-posted and completed counter deltas for every queue.
+session. Three must use jetty zero and two must use jetty one. In
+`two_senders_small`, each sender reuses its own session for four PUTs per
+wave, two per jetty. The other cases submit each request through the
+workspace. A dependent observer reads the same queues' SQ/CQ tails after
+the transfer retires. The test checks the posted and completed counter
+deltas for every queue.
 PUT cases read the peer's receive region back with a dependent GET. Every
 case compares the complete result and a downstream vector consumer's output.
 Input values differ between 256 MiB chunks and between logical data slots.
@@ -24,12 +26,19 @@ Input values differ between 256 MiB chunks and between logical data slots.
 
 | Class | Coverage |
 | ----- | -------- |
-| `TestUrmaMultiJettyBoundaries` | GET/PUT, one/two jetties, 256 MiB minus 32 KiB, exactly 256 MiB, plus 32 KiB, and 512 MiB plus 32 KiB |
+| `TestUrmaMultiJettyBoundaries` | GET and PUT at 256 MiB minus 32 KiB and exactly 256 MiB, plus GET at 256 MiB and 512 MiB each with a 32 KiB tail, on one and two jetties |
 | `TestUrmaMultiJettySmallRequests` | `small_get` and `small_put` restart at jetty zero for every request. `reused_small` checks round-robin progression across requests and a dependent GET readback. |
 | `TestUrmaMultiJettySenders` | Two simultaneous SPMD AIV owners with disjoint two-jetty groups |
 | `TestUrmaMultiJettyDepth` | Explicit SQ depth request of 1024; actual SQ/CQ capacities are recorded for both jetties |
 | `TestUrmaMultiJettyQueueWrap` | Repeated tasks cross the actual SQ/CQ capacity of jetty zero while jetty one stays unused |
-| `TestUrmaMultiJettyTiming` | Manual single-sender GET/PUT comparison, 21 waves per jetty count |
+| `TestUrmaMultiJettyTiming` | Manual single-sender GET comparison, 21 waves per jetty count |
+| `TestHbgUrmaQueues` | PR coverage includes the five 32 KiB PUTs in `reused_small`, one 32 MiB workspace PUT, GET boundaries and 64 completion conditions |
+
+PUT requests over 256 MiB are temporarily skipped pending
+[#3085](https://github.com/hw-native-sys/simpler/issues/3085).
+`TestUrmaMultiJettyLargePuts` covers the multi-WQE boundaries, timing and
+two senders. `TestHbgUrmaLargePuts` covers two senders and `uneven_put`.
+The standalone runner also omits these cases. Multi-WQE GETs remain enabled.
 
 The queue-wrap case retains a single scheduler owner to keep physical queue
 reuse bounded. It checks the actual depths returned by the provider and fails
@@ -41,24 +50,27 @@ completion and partial failures without deliberately poisoning a shared device.
 
 ## Running
 
-Run the architecture precheck and functional cases in the same two-device allocation:
+Compile outside the device allocation and select one case per submission.
+This example exercises the HBG round-robin check.
 
 ```bash
+node=tests/st/a5/host_build_graph/urma_queues/test_urma_queues.py::TestHbgUrmaQueues
+.venv/bin/python -m simpler_setup.tools.scene_test_compile "$node" --platform a5 --require-pto-isa &&
+.claude/skills/onboard-arch-precheck/check.sh a5 &&
 task-submit --device auto --device-num 2 --timeout 1800 --max-time 1800 \
-  --run 'bash .claude/skills/onboard-arch-precheck/check.sh a5 && \
-    PYTEST_ADDOPTS=-s .venv/bin/python -m pytest tests/st/a5/tensormap_and_ringbuffer/urma_multi_jetty \
-    --platform a5 --device "$TASK_DEVICE" --manual include -k "not TestUrmaMultiJettyTiming" --pto-session-timeout 1200 -v -s'
+  --run "PYTEST_ADDOPTS=-s .venv/bin/python -m pytest $node --case reused_small \
+    --platform a5 --device \$TASK_DEVICE --require-pto-isa --pto-session-timeout 1200 -v -s"
 ```
 
 `PYTEST_ADDOPTS=-s` also exposes queue records from the scheduled pytest children.
 Select `TestUrmaMultiJettyTiming` with `--manual include` for timing. Run both
-jetty counts in the same allocation, with the same workload, device order,
+jetty counts in separate submissions with the same workload, device order,
 ISA pin and CANN installation. Record those identities alongside the logs.
 The `equal_sq_capacity` cases request SQ depth 2048 for one jetty and 1024
 for two jetties, holding the sender group's aggregate SQ capacity constant.
 The provider's requested depth and actual hardware entry count can differ.
-The paired cases check that the returned aggregate SQ capacities are equal;
-CQ capacity is reported separately.
+Compare the reported aggregate SQ capacities across submissions. CQ capacity
+is reported separately.
 
 ## Evidence and timing interpretation
 

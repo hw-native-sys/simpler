@@ -203,9 +203,15 @@ class TestUrmaChunkedFetch(_UrmaRegression):
     CASES = _case("chunked_fetch", elems=CHUNKED_ELEMS)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
-class TestUrmaChunkedPut(_UrmaRegression):
-    CASES = _case("chunked_put", mode=1, elems=CHUNKED_ELEMS)
+# The standalone runner ignores pytest skip marks.
+if __name__ != "__main__":
+    _CHUNKED_PUT_SKIP = "A5 URMA PUTs over 256 MiB can stall a device pair (#3085)"
+
+    @pytest.mark.skip(reason=_CHUNKED_PUT_SKIP)
+    @pytest.mark.coverage_skip(reason=_CHUNKED_PUT_SKIP, platforms=["a2a3", "a5"])
+    @scene_test(level=3, runtime="tensormap_and_ringbuffer")
+    class TestUrmaChunkedPut(_UrmaRegression):
+        CASES = _case("chunked_put", mode=1, elems=CHUNKED_ELEMS)
 
 
 if __name__ == "__main__":

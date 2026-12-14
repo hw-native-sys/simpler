@@ -15,7 +15,7 @@ checked against a host golden.
 | `TestUrmaRepeatedFetch` | TGET from peer input | 16 |
 | `TestUrmaRepeatedPut` | TPUT plus dependent readback | 16 |
 | `TestUrmaChunkedFetch` (temporarily skipped) | Static-shape TGET of 256 MiB + 32 KiB | 1 logical request, split by the adapter |
-| `TestUrmaChunkedPut` | Dynamic-shape TPUT of 256 MiB + 32 KiB plus dependent readback | 1 logical request, split by the adapter |
+| `TestUrmaChunkedPut` (temporarily skipped) | Dynamic-shape TPUT of 256 MiB + 32 KiB plus dependent readback | 1 logical request, split by the adapter |
 
 The lifecycle test requires three devices for two overlapping two-rank domains:
 AB uses members `[0, 1]`, and BC uses `[1, 2]` or `[2, 1]`. Both domains stay live
@@ -71,6 +71,7 @@ task-submit --device auto --device-num 3 --timeout 1800 --max-time 1800 \
 
 `TestUrmaChunkedFetch` is temporarily skipped after a device scheduler timeout in
 [CI run 41609948645](https://github.com/hw-native-sys/simpler/actions/runs/41609948645).
+`TestUrmaChunkedPut` is skipped pending [#3085](https://github.com/hw-native-sys/simpler/issues/3085).
 Check the build's ISA revision against `pto_isa.pin` and retain the build log
 and pytest output, including each resource child result. Device logs remain
 under `outputs/urma/`.

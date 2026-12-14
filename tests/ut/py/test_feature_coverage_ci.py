@@ -134,7 +134,7 @@ def test_native_consumers_have_collectable_feature_declarations(tmp_path, path, 
     assert {case["feature"]["product"] for case in content["cases"]} == {expected_product}
 
 
-def test_a5_hbg_urma_collection_only_allows_pcie_host_gather_skips(tmp_path):
+def test_a5_hbg_urma_collection_only_allows_pcie_host_gather_and_large_put_skips(tmp_path):
     scene_dir = ROOT / "tests/st/a5/host_build_graph"
     inventory = tmp_path / "inventory.json"
     result = subprocess.run(
@@ -173,16 +173,21 @@ def test_a5_hbg_urma_collection_only_allows_pcie_host_gather_skips(tmp_path):
     cases = {case["nodeid"]: case["feature"]["allowed_skip"] for case in content["cases"]}
     host_gather = "tests/st/a5/host_build_graph/urma_host/test_urma_host.py::TestHbgHostGather::test_run"
     pcie_reason = "Cross-rank URMA reads of Host memory hit an ACK timeout with a PCIe Host-Device link"
-    pcie_exceptions = {
+    expected_skips = {
         f"{host_gather}[{blocks}-{mode}]": pcie_reason
         for blocks in ("single_aiv", "multi_aiv")
         for mode in ("serial", "staged")
     }
-    assert {nodeid: reason for nodeid, reason in cases.items() if reason is not None} == pcie_exceptions
+    queues = "tests/st/a5/host_build_graph/urma_queues/test_urma_queues.py"
+    expected_skips[f"{queues}::TestHbgUrmaLargePuts::test_run"] = (
+        "A5 URMA PUTs over 256 MiB can stall a device pair (#3085)"
+    )
+    assert {nodeid: reason for nodeid, reason in cases.items() if reason is not None} == expected_skips
     retained = "tests/st/a5/host_build_graph/urma_queues/test_urma_subdomains.py::test_retained_domains"
     assert {f"{retained}[subset]", f"{retained}[reordered]"} <= cases.keys()
     assert content["policy"]["required_groups"] == ["program/host_build_graph"]
-    assert set(content["policy"]["required_nodeids"]) == cases.keys() - pcie_exceptions.keys()
+    assert f"{queues}::TestHbgUrmaQueues::test_run" in content["policy"]["required_nodeids"]
+    assert set(content["policy"]["required_nodeids"]) == cases.keys() - expected_skips.keys()
 
 
 @pytest.mark.parametrize("phase", ["setup", "call", "teardown", "call_and_teardown"])
