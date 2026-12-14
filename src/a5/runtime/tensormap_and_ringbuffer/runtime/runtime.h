@@ -77,7 +77,7 @@
  * 4. Task Dispatch: AICPU writes DATA_MAIN_BASE after updating the per-core payload
  * 5. Task Execution: AICore reads the cached DispatchPayload and executes
  * 6. Task Completion: AICore writes FIN to COND; AICPU observes completion
- * 7. Shutdown: AICPU writes the exit signal to DATA_MAIN_BASE; AICore exits
+ * 7. Shutdown: AICPU sends EXIT and retires each report after its Core acknowledges and is released
  *
  * Each AICore instance has its own handshake buffer to enable concurrent
  * task execution across multiple cores.
@@ -99,19 +99,17 @@
  *
  * Field Access Patterns:
  * - aicpu_ready: Reserved legacy field; the current handshake does not use it
- * - aicore_done: Written by AICore, read by AICPU (final report; physical_core_id
- *   and core_type are published alongside it in the same write)
+ * - aicore_done: Published by AICore after the physical ID and type, cleared by AICPU after release
  * - task: Written by AICPU before window-open, read by AICore after window-open
- * - core_type: Written by AICore (with aicore_done), read by AICPU
- * - physical_core_id: Written by AICore (with aicore_done), read by AICPU
+ * - core_type and physical_core_id: Written by AICore before aicore_done, read by AICPU
  */
 struct Handshake {
     volatile uint32_t aicpu_ready;  // Legacy layout field; unused by the current handshake
     volatile uint32_t aicore_done;  // AICore ready signal: 0=not ready, core_id+1=ready
     volatile uint64_t task;         // DispatchPayload* published before register window-open
-    volatile CoreType core_type;    // Core type: CoreType::AIC or CoreType::AIV (reported by AICore with aicore_done)
-    volatile uint32_t physical_core_id;  // Physical core ID (reported by AICore with aicore_done)
-    volatile uint64_t report_epoch;      // Commit marker for a native program run's report; 0 = unstamped
+    volatile CoreType core_type;
+    volatile uint32_t physical_core_id;
+    volatile uint64_t report_epoch;  // Checked only when the launch supplies a nonzero stamp
 } __attribute__((aligned(64)));
 
 // One whole cache line per worker, which is what lets the AICore publish its
@@ -131,16 +129,10 @@ static_assert(offsetof(Handshake, report_epoch) == 24);
 /**
  * Whether `handshake` carries a report this run may act on.
  *
- * `expected_epoch` is the run's own identity, which the host supplies in
- * `KernelArgs::run_result_epoch` and the AICPU reads back through
- * `get_platform_run_result_epoch()`. A native program run passes a non-zero
- * value and is answered only by a report stamped with exactly that number, so a
- * marker left by an earlier run is rejected rather than mistaken for this one's.
- *
- * A kernel/persistent launch passes 0 and keeps the original predicate: its
- * producer writes no stamp, and its per-run reset is what makes `aicore_done`
- * meaningful. Accepting the epoch here does not order the payload reads that
- * follow — the caller's existing `rmb()` does that.
+ * A captured launch reuses its epoch. Retirement clears `aicore_done` before
+ * serial reuse, so every execution needs a fresh report, including unstamped
+ * launches. A nonzero epoch also has to match the current launch packet.
+ * The caller orders subsequent payload reads with `rmb()`.
  */
 inline bool aicore_report_accepted(const volatile Handshake *handshake, uint64_t expected_epoch) {
     if (handshake->aicore_done == 0) return false;

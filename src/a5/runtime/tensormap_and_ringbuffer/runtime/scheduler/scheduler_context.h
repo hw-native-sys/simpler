@@ -213,6 +213,7 @@ private:
     static constexpr uint8_t RETIREMENT_READY = 1;
     static constexpr uint8_t RETIREMENT_REQUESTED = 2;
     uint8_t retirement_state_[PLATFORM_MAX_CORES]{};
+    Handshake *worker_reports_{nullptr};
     AicoreTeardownControl *teardown_gates_{nullptr};
     bool retirement_blocked_layout_{false};
     bool retirement_unassigned_{false};

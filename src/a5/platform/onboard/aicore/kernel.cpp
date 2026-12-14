@@ -113,8 +113,7 @@ extern __aicore__ void aicore_execute(__gm__ Runtime *runtime, int block_idx, Co
  *        of per-core PmuAicoreRing addresses, or 0
  * @param pmu_reg_addrs Device address of the per-core PMU MMIO register table,
  *        indexed by physical core id, or 0
- * @param report_epoch This run's handshake report identity; 0 selects the
- *        pre-existing kernel/persistent report protocol
+ * @param report_epoch Launch stamp shared with the AICPU. Zero selects an unstamped report.
  */
 extern "C" __global__ __aicore__ void KERNEL_ENTRY(aicore_kernel)(
     uint64_t runtime_args, uint32_t enable_profiling_flag, uint32_t force_simt_anchor,

@@ -333,6 +333,15 @@ gate when the shared deadline expires; the original host recovery owns it.
 Descriptor reuse still requires the previous generation to have completed or
 been recovered. The nonce match does not make concurrent reuse valid.
 
+On A5 TMR, a captured launch reuses both the worker array and the report
+epoch. After the Core's final writeback, nonce match and window close, AICPU
+clears `aicore_done` for each released worker and completes the stores with
+`wmb()` before returning. A silent worker's report remains with recovery.
+The next Core orders its physical ID and type before publishing
+`aicore_done`, since the stored epoch can already match. This also covers
+unstamped execution. The physical ID and type remain available to the
+Core Swimlane snapshot after retirement.
+
 The gate protocol alone does not decide descriptor cache policy. On a2a3,
 the descriptor-wide `cache_invalidate_range` in `deinit` stays for the
 non-coherent Host DMA path. On A5, the broader GM coherence premise covers
