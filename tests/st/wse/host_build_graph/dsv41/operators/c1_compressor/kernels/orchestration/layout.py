@@ -7,8 +7,19 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Private native SRAM ABI derived from compressor deploy allocations."""
+"""Native private arena offsets derived from the source deployment allocations."""
 
-X, WEIGHT, PARTIAL, GAMMA = 0, 1024, 66560, 82944
-QUERY_SOURCE, QUERY_SOURCE_BYTES, LATENT_OUT = 84992, 272, 85376
-QUERY_GATHER, MAIN_DESCRIPTOR, EXTENT = 93568, 111104, 131072
+X = 0
+W = 1024
+PARTIAL = 66560
+GAMMA = 82944
+Q_SOURCE = 84992
+Q_GATHER = 85312
+LATENT = 102720
+NORMALIZED = 110912
+ROTATED = 111936
+ROTATION = 112064
+PAGES = 114112
+MAIN = 118208
+OBS = 118272
+ARENA = 190080

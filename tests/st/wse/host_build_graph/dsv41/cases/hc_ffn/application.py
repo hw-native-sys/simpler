@@ -6,12 +6,12 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Original HC-FFN whole-operator application contract on native WSE."""
 
-from tests.st.wse.host_build_graph.dsv41.cases.hc_ffn import golden
+from . import golden
 
-INTERFACE_VERSION = 2
 cases = ("fixed_batch",)
+
+
 final_checks = {"operator_precision": golden.check_precision}
 
 

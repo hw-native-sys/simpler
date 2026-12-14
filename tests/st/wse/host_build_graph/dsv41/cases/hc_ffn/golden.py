@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+
 """Independent CPU reference and logical comparisons for hc_ffn."""
 
 import json
@@ -14,9 +15,9 @@ from typing import NamedTuple
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.attention import read_bf16
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import hc_post, hc_pre_rms
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.generated_inputs import generated
+from ..common.golden.attention import read_bf16
+from ..common.golden.cann_hc import hc_post, hc_pre_rms
+from ..common.golden.generated_inputs import generated
 
 
 class Tolerance(NamedTuple):

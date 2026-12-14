@@ -11,7 +11,7 @@
 
 import numpy as np
 
-from .numerics import bf16
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
 
 
 def operands(seed):
@@ -33,3 +33,19 @@ def qweights(seed, rank):
     w = rng.integers(20, 105, (128, 1280), dtype="u1")
     w |= rng.integers(0, 2, w.shape, dtype="u1") << 7
     return w, rng.integers(116, 121, (128, 40), dtype="u1")
+
+
+def stage_inputs(seed, ratio, start):
+    """One logical projection and paged history shared by the deployment and oracle."""
+    from .index_history import fixture  # noqa: PLC0415 -- preserve source-deferred reference imports
+    from .quant import quantize  # noqa: PLC0415 -- preserve source-deferred reference imports
+
+    data = operands(seed)
+    qr, qs = quantize(data[1], "ocp_e4m3")
+    return dict(
+        operands=data,
+        qr=qr,
+        qs=qs,
+        qweights=[qweights(seed, h) for h in range(32)],
+        history=fixture(seed, ratio, start),
+    )

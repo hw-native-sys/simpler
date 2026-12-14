@@ -10,11 +10,12 @@
  */
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
-#include "../../../common/mx_tile.h"
-#include "../../../common/linx_core_context.h"
-#include "../../../common/allreduce/wo_projection.h"
+#include "intrinsic.h"
+#include <wse/group.h>
 #include "../orchestration/layout.h"
-
+#include "../../../../common/mx_tile.h"
+#include "../../../../common/peer.h"
+#include "../../../../common/linx_core_context.h"
 namespace {
 using namespace pto;
 // Eight live rows in a 32-row M32 tile. Padded rows stay zero.
@@ -37,10 +38,10 @@ __attribute__((always_inline)) static void quantize_tile(Rounded &rounded, Clipp
     Col32<float> peak;
     Col32<uint32_t> exponent, scale, reciprocal, special;
     PredicateTile<Col32<uint32_t>> mask;
+    auto magnitude = reinterpret_tile<uint32_t>(peak);
     TABS(absolute, rounded);
     TROWMAX(peak_wide, absolute);
     TCVT(peak, peak_wide);
-    auto magnitude = reinterpret_tile<uint32_t>(peak);
     // scale = max(exponent - 8, 0), carried in place as an FP32 exponent field.
     TANDS(exponent, magnitude, 0x7f800000u);
     TMAXS(scale, exponent, 0x04000000u);
@@ -60,12 +61,13 @@ __attribute__((always_inline)) static void quantize_tile(Rounded &rounded, Clipp
     TEXPANDS(special, 0x7fc00000u);
     TSEL(reciprocal, mask, special, reciprocal);
     TSEL(scale, mask, special, scale);
-    auto factor = reinterpret_tile<float>(reciprocal);
-    TMOV(code, reinterpret_tile<float>(scale));
     TCVT(activation, rounded);
+    auto factor = reinterpret_tile<float>(reciprocal);
     TROWEXPANDMUL(scaled, activation, factor);
     TMAXS(low, scaled, -448.f);
     TMINS(clipped, low, 448.f);
+    auto field = reinterpret_tile<float>(scale);
+    TCVT(code, field);
 }
 
 using WoBLeft = CubeTileM32<dsv41::F8, 8, 128>;
@@ -82,12 +84,16 @@ __attribute__((always_inline)) static WoBLeft gather_codes(Clipped &clipped) {
     GMOV(g2, 2, clipped);
     GMOV(g3, 3, clipped);
     using Part = CubeTileM32<dsv41::F8, 8, 32>;
-    constexpr unsigned Cells = Part::LogicalTileBytes / 128;
     TileWriter<WoBLeft> codes;
-    TCVT(codes.first<Part>(0), g0);
-    TCVT(codes.middle<Part>(Cells), g1);
-    TCVT(codes.middle<Part>(2 * Cells), g2);
-    TCVT(codes.last<Part>(3 * Cells), g3);
+    constexpr unsigned cells = Part::LogicalTileBytes / 128;
+    auto c0 = codes.first<Part>(0);
+    TCVT(c0, g0);
+    auto c1 = codes.middle<Part>(cells);
+    TCVT(c1, g1);
+    auto c2 = codes.middle<Part>(2 * cells);
+    TCVT(c2, g2);
+    auto c3 = codes.last<Part>(3 * cells);
+    TCVT(c3, g3);
     return codes.finish();
 }
 
@@ -97,8 +103,8 @@ __attribute__((always_inline)) static WoBLeft gather_codes(Clipped &clipped) {
 __attribute__((always_inline)) static ScaleFields gather_scales(Col32<float> &code, unsigned pe) {
     CubeTileM32<uint32_t, 32, 4, 8, 4> columns;
     TCI(columns, 0u);
-    PredicateTile<ScaleFields> mask;
     ScaleFields expanded, local;
+    PredicateTile<ScaleFields> mask;
     TCMPS<CmpMode::EQ>(mask, columns, pe);
     auto scale = reinterpret_tile<uint32_t>(code);
     Col32<uint32_t> bits;
@@ -163,8 +169,8 @@ __attribute__((always_inline)) static void wo_a_panel(
 }
 
 static void project(
-    dsv41::F8 *codes, dsv41::E8 *scales, dsv41::F8 *wa, dsv41::E8 *sa, dsv41::F8 *wb, dsv41::E8 *sb, float *partial,
-    unsigned pe
+    unsigned pe, dsv41::F8 *codes, dsv41::E8 *scales, dsv41::F8 *wa, dsv41::E8 *sa, dsv41::F8 *wb, dsv41::E8 *sb,
+    float *partial
 ) {
     WideAcc unused;
     Rounded rounded;
@@ -193,43 +199,69 @@ static void project(
     }
 }
 
-}  // namespace
+using Sum = pto::VecTileM32<float, 32, 32, 8, 32>;
 
-extern "C" void project_wo(int64_t *args) {
+template <unsigned Rank>
+__attribute__((always_inline)) inline void
+accumulate(const peer::Group &lane, uint64_t block, Sum &previous, __bf16 *out) {
+    Sum input, sum;
+    pto::global_tensor<float, pto::RowMajor<8, 5120>> source(
+        reinterpret_cast<float *>(lane.peer_address(Rank, block, (7 * 5120 + 32) * sizeof(float)))
+    );
+    pto::TLOAD(input, source);
+    pto::TADD(sum, previous, input);
+    if constexpr (Rank + 1 < 64) accumulate<Rank + 1>(lane, block, sum, out);
+    else {
+        pto::VecTileM32<__bf16, 32, 32, 8, 32> rounded;
+        pto::TCVT(rounded, sum);
+        pto::global_tensor<__bf16, pto::RowMajor<8, 64>> target(out);
+        pto::TSTORE(target, rounded);
+    }
+}
+
+inline void reduce(const peer::Group &lane, float *partial, __bf16 *out, unsigned rank, unsigned pe) {
+    if (lane.size() != 64 || rank >= 80 || pe >= 4) __builtin_trap();
+    if ((pe >> 1) != (rank & 1)) return;
+    const unsigned half = pe & 1;
+    const auto block = reinterpret_cast<uint64_t>(partial + 32 * (2 * rank + half));
+    Sum first;
+    pto::global_tensor<float, pto::RowMajor<8, 5120>> source(
+        reinterpret_cast<float *>(lane.peer_address(0, block, (7 * 5120 + 32) * sizeof(float)))
+    );
+    pto::TLOAD(first, source);
+    accumulate<1>(lane, block, first, out + 32 * half);
+}
+
+static void project_wo(
+    unsigned phase, unsigned rank, unsigned pe, unsigned device, uint8_t *arena, const peer::Endpoint *endpoints,
+    const wse::Group &barrier
+) {
+    auto lane = peer::mixed_group(arena + layout::PARTIAL, 8 * 5120 * 4, rank % 64, 64, endpoints, device, &barrier);
+    lane.observations = reinterpret_cast<peer::RouteObservation *>(arena + layout::OBS) + pe * 64;
+    auto *partial = reinterpret_cast<float *>(arena + layout::PARTIAL);
+    if (phase == 101) {
+        if (rank < 64)
+            project(
+                pe, reinterpret_cast<dsv41::F8 *>(arena + layout::CODES),
+                reinterpret_cast<dsv41::E8 *>(arena + layout::SCALES),
+                reinterpret_cast<dsv41::F8 *>(arena + layout::WA), reinterpret_cast<dsv41::E8 *>(arena + layout::SA),
+                reinterpret_cast<dsv41::F8 *>(arena + layout::WB), reinterpret_cast<dsv41::E8 *>(arena + layout::SB),
+                partial
+            );
+        lane.sync();
+        if (rank < 64) peer::publish_rows(lane, partial, 8, 5120 * 4, 5120 * 4, pe, 32 * 4);
+    } else reduce(lane, partial, reinterpret_cast<__bf16 *>(arena + layout::OUT), rank, pe);
+}
+}  // namespace
+extern "C" void kernel_entry(int64_t *args) {
+    auto *a = reinterpret_cast<Tensor *>(args[0]);
+    auto *e = reinterpret_cast<Tensor *>(args[1]);
+    auto *arena = reinterpret_cast<uint8_t *>(a->buffer.addr) + a->start_offset;
+    auto *endpoints =
+        reinterpret_cast<const peer::Endpoint *>(reinterpret_cast<const uint8_t *>(e->buffer.addr) + e->start_offset);
+    const unsigned phase = args[3], rank = args[4], device = args[5], pe = get_pe_id();
+    auto lane = wse::init_group(args, pe);
     operator_linx::invoke(args, [&] {
-        const auto &arena = *reinterpret_cast<const Tensor *>(args[0]);
-        const auto &published = *reinterpret_cast<const Tensor *>(args[1]);
-        auto *base = reinterpret_cast<uint8_t *>(arena.buffer.addr) + arena.start_offset;
-        auto *mirror = reinterpret_cast<uint8_t *>(published.buffer.addr) + published.start_offset;
-        const unsigned rank = args[2], phase = args[3], pe = get_pe_id();
-        auto *partial = reinterpret_cast<float *>(base + wo_layout::Partial);
-        const auto lane = phase == 0 ? peer::published_group(
-                                           reinterpret_cast<uint8_t *>(partial), mirror, wo_layout::PartialBytes,
-                                           wo_layout::PartialBytes, rank, 64
-                                       ) :
-                                       peer::Group{reinterpret_cast<uint8_t *>(partial),
-                                                   mirror,
-                                                   wo_layout::PartialBytes,
-                                                   wo_layout::PartialBytes,
-                                                   rank,
-                                                   64};
-        if (phase == 0) {
-            if (rank < 64) {
-                project(
-                    reinterpret_cast<dsv41::F8 *>(base + wo_layout::Codes),
-                    reinterpret_cast<dsv41::E8 *>(base + wo_layout::Scales),
-                    reinterpret_cast<dsv41::F8 *>(base + wo_layout::Wa),
-                    reinterpret_cast<dsv41::E8 *>(base + wo_layout::Sa),
-                    reinterpret_cast<dsv41::F8 *>(base + wo_layout::Wb),
-                    reinterpret_cast<dsv41::E8 *>(base + wo_layout::Sb), partial, pe
-                );
-                peer::publish_rows(
-                    lane, partial, 8, 5120 * sizeof(float), 5120 * sizeof(float), pe, 32 * sizeof(float)
-                );
-            }
-        } else {
-            dsv41::wo_projection::reduce(lane, partial, reinterpret_cast<__bf16 *>(base + wo_layout::Out), rank, pe);
-        }
+        project_wo(phase, rank, pe, device, arena, endpoints, lane);
     });
 }
-extern "C" void kernel_entry(int64_t *args) { project_wo(args); }

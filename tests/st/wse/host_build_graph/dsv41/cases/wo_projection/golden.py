@@ -6,16 +6,17 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+
 """CPU reference for grouped MXFP8 WO-A and WO-B."""
 
 import json
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.generated_inputs import generated
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16, mx_decode
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.projection import grouped_wo_logical
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.quant import quantize
+from ..common.golden.generated_inputs import generated
+from ..common.golden.numerics import bf16, mx_decode
+from ..common.golden.projection import grouped_wo_logical
+from ..common.golden.quant import quantize
 
 # Same rule as the nearest PyPTO-Lib DSv4.1 observation, fused WO + HC Post BF16 output.
 # pypto-lib@4be45dcd43f9e0547db7be2e9b19bdeaf48fb093:models/deepseek_v4_1_flash/o_proj.py

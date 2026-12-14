@@ -9,25 +9,15 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include <cstdint>
-namespace wo_layout {
-constexpr uint64_t Codes = 0;
-constexpr uint64_t CodesBytes = 32768;
-constexpr uint64_t Scales = 32768;
-constexpr uint64_t ScalesBytes = 1024;
-constexpr uint64_t Wa = 33792;
-constexpr uint64_t WaBytes = 524288;
-constexpr uint64_t Sa = 558080;
-constexpr uint64_t SaBytes = 16384;
-constexpr uint64_t Wb = 574464;
-constexpr uint64_t WbBytes = 655360;
-constexpr uint64_t Sb = 1229824;
-constexpr uint64_t SbBytes = 20480;
-constexpr uint64_t Partial = 1250304;
-constexpr uint64_t PartialBytes = 163840;
-constexpr uint64_t Out = 1414144;
-constexpr uint64_t OutBytes = 1024;
-constexpr uint64_t ArenaBytes = 1415168;
-constexpr uint64_t PublishedBytes = 10485760;
-constexpr uint64_t GmOffset = 4096;
-}  // namespace wo_layout
+namespace layout {
+constexpr unsigned CODES = 0;
+constexpr unsigned SCALES = 32768;
+constexpr unsigned WA = 33792;
+constexpr unsigned SA = 558080;
+constexpr unsigned WB = 574464;
+constexpr unsigned SB = 1229824;
+constexpr unsigned PARTIAL = 1250304;
+constexpr unsigned OUT = 1414144;
+constexpr unsigned OBS = 1415168;
+constexpr unsigned ARENA = 1429504;
+}  // namespace layout

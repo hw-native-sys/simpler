@@ -1,0 +1,147 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Original full retrieval cases on the original eight SRAM cache owners."""
+
+import json
+
+import numpy as np
+import pytest
+from simpler import Worker
+from simpler.task_interface import CallConfig
+
+from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache, bind_main_cache
+from tests.st.wse.host_build_graph.dsv41.operators.c1_retrieval.kernels.orchestration.deploy import deploy
+from tests.st.wse.host_build_graph.dsv41.operators.c1_retrieval.program import build_program
+
+from . import application
+
+pytestmark = [
+    pytest.mark.platforms(["wsesim"]),
+    pytest.mark.runtime("host_build_graph"),
+    pytest.mark.device_count(4, aligned=True),
+]
+
+
+@pytest.fixture
+def native_profile(dsv41_profile):
+    return dsv41_profile
+
+
+def read(worker, endpoint, *, bf16=False, shape=None):
+    host = worker.create_buffer(endpoint.nbytes)
+    try:
+        worker.copy_from(host, endpoint.address)
+        value = np.frombuffer(host.shm.buf, dtype="<u2" if bf16 else "<i4").copy()
+    finally:
+        worker.release_buffer(host)
+    if bf16:
+        value = (value.astype("<u4") << 16).view("<f4")
+    return value.reshape(shape) if shape else value
+
+
+def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profile, *, bound_cache=False):
+    assert native_profile["hardware"]["core_count"] == 30
+    assert native_profile["hardware"]["pe_per_core"] == 4
+    devices = tuple(st_device_ids)
+    assert st_platform == "wsesim" and len(devices) == 4
+    program = build_program(tmp_path / "build", pto_isa_root=None)
+    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    views = {}
+    try:
+        worker.init()
+        for child in range(4):
+            memory = worker.device_memory(worker_id=child)
+            assert memory.get_base_addr(coreid=29).nbytes > 0
+            with pytest.raises((ValueError, RuntimeError, IndexError)):
+                memory.get_base_addr(coreid=30)
+
+        def run(inputs):
+            bound_inputs = inputs
+            global_offset = 0
+            if bound_cache:
+                initial = inputs["read_only_cache"]
+                # Prepare externally owned input state using the public cache contract.
+                main = bind_main_cache(
+                    worker,
+                    initial["pool"],
+                    inputs["table"],
+                    owners=range(8),
+                    offset=0,
+                    page_offset=0x3000000,
+                    device_ids=devices,
+                )
+                pages = bind_index_cache(
+                    worker,
+                    *inputs["history"][:2],
+                    owners=range(8),
+                    offsets=dict(
+                        split_k=0x1000000,
+                        split_s=0x2000000,
+                        combined_k=0x2100000,
+                        split_pages=0x3001000,
+                        combined_pages=0x3002000,
+                    ),
+                    initial=initial,
+                    device_ids=devices,
+                )
+                bound_inputs = dict(inputs, main_cache=main, index_cache=pages)
+                global_offset = 0x100000000
+            deployment = deploy(worker, bound_inputs, device_ids=devices, global_offset=global_offset)
+            handles = program.register(worker, deployment)
+            previous = {}
+            evidence = []
+            for generation in range(2):
+                config = CallConfig()
+                config.output_prefix = str(tmp_path / f"run_{generation}")
+
+                def launch(orch, _args, _config):
+                    deployment.launch(orch, handles, config)
+
+                worker.submit(launch).wait(timeout=2400)
+                evidence.append(deployment.verify(worker))
+                for name, endpoints in deployment.output_addresses.items():
+                    if not endpoints or (name == "scan_scores" and not inputs.get("observe_scores")):
+                        continue
+                    is_bf16 = name in ("scan_weights", "scan_scores")
+                    views[name] = {
+                        owner: read(worker, endpoint, bf16=is_bf16, shape=(1, 32) if name == "scan_weights" else None)
+                        for owner, endpoint in endpoints.items()
+                    }
+                if previous:
+                    for name, fields in views.items():
+                        for owner, value in fields.items():
+                            np.testing.assert_array_equal(value, previous[name][owner])
+                previous = {
+                    name: {owner: value.copy() for owner, value in fields.items()} for name, fields in views.items()
+                }
+            (tmp_path / "evidence.json").write_text(
+                json.dumps(dict(case=case, generations=2, evidence=evidence), indent=2) + "\n"
+            )
+            return {name: np.stack([fields[owner] for owner in sorted(fields)]) for name, fields in views.items()}
+
+        def compare(actual, expected=None, *, final_check=None):
+            if final_check is not None:
+                errors, _ = application.final_checks[final_check](case, views)
+                assert not errors, "\n".join(errors)
+            else:
+                np.testing.assert_array_equal(actual, expected)
+
+        application.example(case, run, compare)
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("case", application.cases)
+def test_c1_retrieval(case, tmp_path, st_platform, st_device_ids, native_profile):
+    _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profile)
+
+
+def test_c1_retrieval_bound_cache(tmp_path, st_platform, st_device_ids, native_profile):
+    _run_whole_operator("fixed_batch", tmp_path, st_platform, st_device_ids, native_profile, bound_cache=True)

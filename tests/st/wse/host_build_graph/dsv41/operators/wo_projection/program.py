@@ -6,8 +6,10 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Compile and register the native WO entries; deployment lives in orchestration."""
 
+"""Native public compilation, registration and resident deployment interface."""
+
+from dataclasses import dataclass
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
@@ -15,32 +17,46 @@ from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-HERE = Path(__file__).parent
+from .kernels.orchestration.deploy import prepare
+
+__all__ = ["Program", "build", "prepare"]
+
+
+@dataclass
+class Program:
+    core: object
+    orchestration: bytes
+
+    def register(self, worker):
+        return worker.register(
+            ChipCallable.build(
+                signature=[v for _ in range(20) for v in (D.INOUT, D.IN)] + [D.INOUT, D.SCALAR, D.SCALAR],
+                func_name="aicpu_orchestration_entry",
+                config_name="aicpu_orchestration_config",
+                binary=self.orchestration,
+                children=[(i, self.core) for i in [101, 1101]],
+            )
+        )
 
 
 def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+    if build_dir is not None:
+        Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
-    includes = compiler.get_orchestration_include_dirs("host_build_graph")
-    source = HERE / "kernels/incore/kernel.cpp"
-    binary = compiler.compile_incore(
-        str(source), core_type="", pto_isa_root=pto_isa_root, extra_include_dirs=includes, build_dir=build_dir
+    root = Path(__file__).parent
+    core = CoreCallable.build(
+        signature=[D.INOUT, D.IN, D.INOUT] + [D.SCALAR] * 3,
+        binary=compiler.compile_incore(
+            str(root / "kernels/incore/kernel.cpp"),
+            core_type="",
+            build_dir=build_dir,
+            pto_isa_root=pto_isa_root,
+            extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
+        ),
     )
-    producer = CoreCallable.build(signature=[D.INOUT, D.OUT, D.SCALAR, D.SCALAR], binary=binary)
-    consumer = CoreCallable.build(signature=[D.INOUT, D.IN, D.SCALAR, D.SCALAR], binary=binary)
-    host = compiler.compile_orchestration(
-        "host_build_graph", str(HERE / "kernels/orchestration/orchestration.cpp"), build_dir=build_dir
+    return Program(
+        core,
+        compiler.compile_orchestration(
+            "host_build_graph", str(root / "kernels/orchestration/orchestration.cpp"), build_dir=build_dir
+        ),
     )
-    return tuple(
-        ChipCallable.build(
-            signature=[D.INOUT] * 20 + [direction, D.SCALAR, D.SCALAR],
-            binary=host,
-            func_name="aicpu_orchestration_entry",
-            config_name="aicpu_orchestration_config",
-            children=[(101, producer), (201, consumer)],
-        )
-        for direction in (D.OUT, D.IN)
-    )
-
-
-def register(worker, programs):
-    return tuple(worker.register(program) for program in programs)

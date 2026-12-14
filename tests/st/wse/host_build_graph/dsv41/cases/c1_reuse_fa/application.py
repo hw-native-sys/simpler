@@ -6,12 +6,12 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Original whole-operator cases and final-check contract on native Simpler."""
 
 from . import golden
 
-INTERFACE_VERSION = 2
 cases = ("fixed_batch", "full_640")
+
+
 final_checks = {"operator_precision": golden.check_precision}
 
 

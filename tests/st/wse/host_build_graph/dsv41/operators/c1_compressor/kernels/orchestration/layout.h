@@ -8,11 +8,21 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-
 #pragma once
-#include <stdint.h>
-namespace dsv41::compressor_wkv::layout {
-inline constexpr uint64_t X = 0, Weight = 1024, Partial = 66560, Gamma = 82944;
-inline constexpr uint64_t QuerySource = 84992, QuerySourceBytes = 272, LatentOut = 85376;
-inline constexpr uint64_t QueryGather = 93568, MainDescriptor = 111104, Extent = 131072;
-}  // namespace dsv41::compressor_wkv::layout
+#include <cstdint>
+namespace layout {
+inline constexpr uint64_t X = 0;
+inline constexpr uint64_t W = 1024;
+inline constexpr uint64_t PARTIAL = 66560;
+inline constexpr uint64_t GAMMA = 82944;
+inline constexpr uint64_t Q_SOURCE = 84992;
+inline constexpr uint64_t Q_GATHER = 85312;
+inline constexpr uint64_t LATENT = 102720;
+inline constexpr uint64_t NORMALIZED = 110912;
+inline constexpr uint64_t ROTATED = 111936;
+inline constexpr uint64_t ROTATION = 112064;
+inline constexpr uint64_t PAGES = 114112;
+inline constexpr uint64_t MAIN = 118208;
+inline constexpr uint64_t OBS = 118272;
+inline constexpr uint64_t ARENA = 190080;
+}  // namespace layout

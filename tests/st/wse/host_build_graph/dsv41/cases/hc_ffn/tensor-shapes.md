@@ -1,27 +1,24 @@
-# HC-FFN tensor contract
+# Source tensor contract: hc_ffn
 
-The source full-size `fixed_batch` case has 8 tokens, 4 residual streams and
-5120 hidden columns. The native standalone placement uses 80 logical owners,
-with hidden columns `[64*r, 64*(r+1))` on owner `r`.
+## Source 120-Core deployment
 
-| Tensor | Logical shape | Per-owner storage | Type |
-| --- | --- | --- | --- |
-| Residual input | `[8, 4, 5120]` | `[8, 4, 64]` | BF16 |
-| Attention input | `[8, 5120]` | `[8, 64]` | BF16 |
-| Input coefficients | `[8, 24]` | Complete replica | FP32 |
-| Mix weights | `[24, 4, 5120]` | `[4, 64, 32]`, coefficients 24–31 zero | HF32 in FP32 storage |
-| Gamma | `[5120]` | Complete replica | BF16 |
-| `post_z` | `[8, 4, 5120]` | `[32, 64]` | BF16 |
-| Statistics | `[8, 32]` | Complete reduced replica on all 80 owners | FP32 |
-| `xffn` | `[8, 5120]` | `[8, 64]` | BF16 |
-| `ffn_coeff` | `[8, 24]` | Complete replica on all 80 owners | FP32 |
+80 Cores each hold H64. Residual updates and mHC mixing use the same hidden-dimension shard; 32 FP32 statistics are reduced by row, and the FFN normalized output [8,64] remains on its original Core for Gate.
 
-`device_id=device_ids[r%4]`, `core_id=r//4`: each selected Device uses Core0–19
-and all four PEs. PE `p` handles tokens `2*p` and `2*p+1`. Physical Device IDs
-are distinct from child Worker indices. The independent test model has 30 Cores
-per Device; Core20–29 are idle.
+## Inputs, shards and delivery
 
-[Deployment and SRAM allocation](../../operators/hc_ffn/kernels/orchestration/deploy.py)
-and [private offsets](../../operators/hc_ffn/kernels/orchestration/layout.py)
-define binding and lifetime. Numerical execution is pending main-thread validation;
-compilation and collection do not establish a numerical pass.
+| Stage | Logical inputs and types | Effective shards and compute members | Output, layout and delivery |
+| ----- | ------------------------ | ------------------------------------ | --------------------------- |
+| Residual update and mHC | attention_out BF16[8,5120], residual BF16[8,4,5120], FP32 coefficients[8,24], Fn[24,20480] | 80 Cores each hold H64; each Core has post_z [8,4,64], with output flattened in token,branch order to [32,64] | Each PE handles two rows for post and norm; the statistics stage partitions work by query and branch tile. FP32 statistics are SUM-reduced by row, and each of the 80 owners retains coefficients [8,24] |
+| FFN norm | Mixed BF16[8,5120] and gamma BF16[5120] | Each row uses the RMS over the complete hidden dimension; after normalization, each Core retains only its own H64 | Xffn BF16[8,64] directly serves as the local Gate K shard |
+
+Cases in this source run: `fixed_batch` PASS.
+
+The following device final-state views are for `fixed_batch`. Shapes include the capacity and padding actually observed by this case.
+
+| Final-state tensor | Observed shape per owner | dtype | Physical owner |
+| ------------------ | ------------------------ | ----- | -------------- |
+| `post_z` | `[32, 64]` | bf16 | 0–79 |
+| `xffn` | `[8, 64]` | bf16 | 0–79 |
+| `ffn_coeff` | `[8, 24]` | fp32 | 0–79 |
+
+[Physical coordinates, data types and address lookup](../common/tensor-shapes.md#coordinates-encoding-and-runtime-addresses) · [Deployment](../../operators/hc_ffn/kernels/orchestration/deploy.py)

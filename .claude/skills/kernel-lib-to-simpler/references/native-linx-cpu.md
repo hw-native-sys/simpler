@@ -30,6 +30,8 @@ larger peer-address map through ordinary local metadata storage instead of
 expanding the runtime limit or recreating a kernel context facade. Preserve the
 original computational helper and document this binding adaptation.
 
+When using `WseLaunchSpec.block_args`, the top-level `CoreTaskArgs` passed to `rt_submit_wse_task` must have no Tensor or scalar operands. Keep a separate empty invocation carrying only the block count; per-Core operands belong exclusively to `block_args`. Reusing `blocks[0]` for both roles is rejected during native preparation even when compilation succeeds.
+
 Shared GM payload does not share a native Tensor's allocation identity across
 Workers. For Devices in one home-GM domain, obtain each child's GM view from
 `worker.device_memory(worker_id=child)` at the same transport offset and bind
@@ -67,7 +69,7 @@ replace a peer operand with the invoking PE's value or treat a self-copy as a
 successful Core4 exchange. Recheck assembly/type APIs at the selected pin too.
 
 Before lowering a supported GMOV, check for operator-side CPU context support.
-The reusable `operators/common/linx_core_context.h` attachment binds the existing
+The reusable `common/linx_core_context.h` attachment binds the existing
 calendar threads to one context keyed by the native BlockGroup lifetime; it
 does not create replacement PE threads or change their identity. Keep full-Core
 admission bounded through the native Block barrier, restore thread-local state,
@@ -80,6 +82,8 @@ the operator; do not copy payloads in the adapter. This support is specific to
 the selected CPU backend and is not a hardware timing model.
 
 ## Arithmetic and capture seams
+
+Migration prepares the selected revision's original whole-operator cases with unchanged comparison rules. Numerical execution, synchronization checks and capture belong to the separately requested validation workflow; preparing a migration does not automatically authorize or perform those runs. Keep compilation, source inspection and executed acceptance distinct in the handoff.
 
 Recheck matrix/mixed-format support, operand layouts, scale carriers,
 accumulation order, conversions and special values on the current pin. Keep
@@ -96,12 +100,32 @@ The recorded source-platform example selects `SuperScalarModel`
 implements MX accumulation as `MatrixMul` from zero, followed by `MatrixAdd`
 of the explicit previous Tile. Its original `golden/projection.py::panel_dot`
 likewise sums K128 panels separately. This explains a historical numerical
-difference, not permission to expand source `TMATMUL_MX_ACC`. The current
-migration rule retains `TMATMUL_MX_ACC`; do not replace it with `TMATMUL_MX`
-plus `TADD` to match another accumulation model. Use distinct destination/previous
-objects as required by the native API while keeping the instruction. Precision
-differences are the programmer's responsibility; report measured differences
-and original-case verdicts without changing the instruction or tolerances.
+difference, not general permission to expand source `TMATMUL_MX_ACC`. Retain
+the instruction unless the invocation explicitly authorizes a localized
+numerical repair. Use distinct destination/previous objects as required by the
+native API. In an authorized panel-order repair, `TMATMUL_MX` computes one
+panel from zero and `TADD` adds its preceding accumulator; this changes FP32
+rounding and must be reported and tested on the original complete failing
+case and all affected consumers. Keep panel order, output conversions and
+synchronization unchanged. Never change golden, tolerances or the shared
+runtime. This does not establish universal bitwise equivalence between models.
+
+For an explicitly authorized Query panel-order repair, first compare actual QR
+values and each Query owner's encoded inputs/scales against the unchanged
+reference. A standalone projection passing does not establish its layer-input
+behavior: two BF16 differences can propagate through attention, WO and FFN.
+Keep the adjustment within `project_column`'s accumulating branch; the first
+panel, KV's single-panel path and compensated Query's independent-panel path
+retain their original instructions. Verify the candidate on the original full
+failing layer, then rerun the ordinary public entry and every composed layer
+consumer, including supported compensated modes and predecessor generation.
+Record which real boundaries match exactly; do not extrapolate those observed
+arrays to universal bitwise equivalence or replace acceptance with diagnostics.
+Preserve completed per-case evidence outside disposable pytest scratch before
+cleanup. A parent's `-o tmp_path_retention_count=...` does not prove its child
+processes inherited that setting; verify their actual configuration. State
+which capture directories remain available, retaining child JUnit and logs
+without presenting a surviving subset as traces for every accepted case.
 
 Additional cancellation or rounding inputs are diagnostics, separately labelled
 from original acceptance. They may demonstrate that carried FMA and panel-reset
@@ -119,6 +143,15 @@ provenance and unchanged original acceptance results. They do not authorize
 expanding source TMATMUL_MX_ACC or adding migration acceptance requirements.
 Distinguish source inspection from an actual emulator run; a lock in another
 checkout does not prove the selected CI platform or a new emulator execution.
+
+For an explicitly authorized FFN panel-order repair, inspect Gate, Up and Down
+separately. A Gate/Up repair can pass a failing L2 quantization boundary while
+leaving a recurrent layer chain unchanged; a Down BF16 boundary can amplify a
+few acceptable standalone differences in the next layer. Validate the original
+complete chain as well as each standalone recipe. Keep the reference's own
+recursive inputs: substituting actual predecessor arrays into the reference is
+diagnostic evidence, never acceptance. Record residual differences under the
+original rules instead of claiming that a passing chain is bitwise identical.
 
 The WSE `pipe_sync()` helper orders native CPU transfers, which complete inline
 on the invoking PE. It does not rendezvous PEs or devices. Retain explicit

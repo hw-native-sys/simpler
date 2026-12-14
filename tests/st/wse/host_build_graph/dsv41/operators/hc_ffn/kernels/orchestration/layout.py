@@ -6,24 +6,18 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Private SRAM allocation corresponding to hc_ffn deploy.py."""
 
-REGIONS = {
-    "residual": (0, 4096),
-    "attention": (4096, 1024),
-    "coeff": (5120, 768),
-    "fn": (5888, 32768),
-    "scale": (38656, 12),
-    "bias": (38784, 96),
-    "gamma": (38912, 10240),
-    "z": (49152, 4096),
-    "work": (53248, 4096),
-    "statistics": (57344, 1024),
-    "ffn_coeff": (58368, 768),
-    "norm": (59136, 1024),
-}
-ARENA_BYTES = 60160
-OWNERS = 80
-LOCAL_OWNERS = 20
-STATS_BYTES = 1024
-TRANSPORT_BYTES = 81 * STATS_BYTES
+RESIDUAL = 0
+ATTENTION = 4096
+COEFF = 5120
+FN = 5888
+SCALE = 38656
+BIAS = 38720
+GAMMA = 38848
+Z = 49088
+WORK = 53184
+STATISTICS = 59328
+FFN_COEFF = 60352
+NORM = 61120
+OBS = 62144
+ARENA = 80064

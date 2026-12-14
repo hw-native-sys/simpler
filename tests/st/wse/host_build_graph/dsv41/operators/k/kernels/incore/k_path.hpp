@@ -1,0 +1,315 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+#include "../../../../common/indices.h"
+#pragma once
+#include <pto/pto-inst.hpp>
+#include "rsqrt.hpp"
+#include <cstdint>
+#include "k_path_quant.hpp"
+namespace dsv41_li_frontend {
+using namespace pto;
+// B-major WK is [128,KSlice]. Physical M128 pads logical rows; host owns zeros.
+template <int KSlice>
+inline void wk_partial(float *out, __bf16 *x, __bf16 *wk, int row_begin, int row_end, int x_stride, int out_stride) {
+    static_assert(KSlice % 32 == 0);
+    using A = SharedMatrixLeft<__bf16, 128, KSlice>;
+    using B = SharedMatrixRight<__bf16, 128, KSlice>;
+    using C = CubeAccumulatorM32<float, 32, 128>;
+    for (int m = row_begin; m < row_end; m += 128) {
+        SharedTile<A> input_tile;
+        SharedTile<B> b;
+        C c;
+        global_tensor<__bf16, RowMajor<128, DYNAMIC>> ga(x + m * x_stride, 128, KSlice, x_stride);
+        global_tensor<__bf16, RowMajor<128, KSlice>> gb(wk);
+        TLOAD<1>(input_tile, ga);
+        TLOAD<1>(b, gb);
+        TMATMUL(c, input_tile, b, fixp::keep_acc());
+        global_tensor<float, RowMajor<32, DYNAMIC>> gc(
+            out + (m + get_thread_idx() * 32) * out_stride, 32, 128, out_stride
+        );
+        TSTORE(gc, c);
+    }
+}
+// Caller supplies complete reduced FP32 rows: this is NOT an 8-core SUM.
+struct KPostArgs {
+    const float *reduced;
+    const __bf16 *gamma;
+    const float *sin, *cos;
+    __bf16 *hadamard_transpose;  // explicit BF16 [128,128], H.T, not inferred symmetric
+    __bf16 *norm, *rope, *transformed;
+    float *cube;
+    int row_begin, row_end, reduced_stride = 128, row_stride = 128, trig_stride = 64;
+    float epsilon = 1e-6f, hadamard_scale = 0.08838834764831845f;
+    float *norm_sum = nullptr;  // Optional component-only diagnostic; no WSE ABI field.
+};
+template <bool Standalone = true>
+__attribute__((always_inline)) inline void k_hadamard_row(
+    const KPostArgs &args, int row, int pe, SharedTile<SharedMatrixLeft<__bf16, 128, 128>> &left,
+    uint8_t *records = nullptr, int record_stride = 68
+) {
+    // Each PE produces 32 of the 128 Hadamard channels for this token.
+    using A = SharedMatrixLeft<__bf16, 128, 128>;
+    using B = SharedMatrixRight<__bf16, 1, 128>;
+    using C = CubeAccumulatorM32<float, 32, 1>;
+    using H = VecTileM32<__bf16, 32, 2, 32, 1>;
+    using F = VecTileM32<float, 32, 1>;
+    SharedTile<B> right;
+    C c;
+    global_tensor<__bf16, RowMajor<1, 128>> gx(args.rope + row * args.row_stride);
+    TLOAD<1>(right, gx);
+    TMATMUL(c, left, right, fixp::keep_acc());
+#ifdef DSV41_FRONTEND_DIAGNOSTICS
+    global_tensor<float, RowMajor<32, 1>> debug(args.cube + row * 128 + pe * 32);
+    TSTORE(debug, c);
+#endif
+    F converted, scaled;
+    H out;
+    TCVT(converted, c);
+    TMULS(scaled, converted, args.hadamard_scale);
+    TCVT(out, scaled);
+    global_tensor<__bf16, RowMajor<32, 1>> go(args.transformed + row * args.row_stride + pe * 32);
+    TSTORE(go, out);
+    // Compiler 1ff emits unsupported raw S32 spills with direct column quant.
+    // Explicit 64B/PE BF16 GM materialization bridges M32 column to row quant.
+    if (records)
+        k_quant_group32<Standalone>(
+            args.transformed + row * args.row_stride + pe * 32, records + row * record_stride + pe * 16,
+            records + row * record_stride + 64 + pe
+        );
+}
+#ifndef DSV41_K_SINGLE_PE_SRAM
+// One token per iteration; PE p owns dimensions [32*p,32*p+32).
+// Explicit TSHUF/TADD trees implement the requested hardware algorithm.
+// This is NOT the current TROWSUM left-fold contract: pto-spec issue #438
+// requests deterministic tree semantics. No model/ISA behavior is overridden.
+inline __attribute__((always_inline)) void k_norm_rope_row(const KPostArgs &args, int row, int pe) {
+    using H = VecTileM32<__bf16, 32, 2, 32, 1>;
+    using F = VecTileM32<float, 32, 1>;
+    using U = VecTileM32<uint32_t, 32, 1>;
+    H rounded, gamma;
+    F raw, source, sum, peer, pairs, total, mean, denom, rms, gf, unit, weighted;
+    global_tensor<float, RowMajor<32, 1>> input(
+        const_cast<float *>(args.reduced) + row * args.reduced_stride + pe * 32
+    );
+    global_tensor<__bf16, RowMajor<32, 1>> weights(const_cast<__bf16 *>(args.gamma) + pe * 32);
+    TLOAD(raw, input);
+    TCVT(rounded, raw);
+    TCVT(source, rounded);
+    TMUL(sum, source, source);
+    // Every step combines adjacent complete subtrees. All 32 lanes finish
+    // with the same local sum; no scalar extraction or reduction-prefix copy.
+#pragma clang loop unroll(full)
+    for (unsigned distance = 1; distance <= 16; distance <<= 1) {
+        U controls;
+        F shifted;
+        TEXPANDS(controls, distance);
+        TSHUF(shifted, sum, controls, 2ull | (4ull << 8));
+        TADD(sum, sum, shifted);
+    }
+    // All four PEs reach the same two instances with symmetric allocation
+    // histories. ISA requires Core4 readiness and read-old snapshot semantics;
+    // fixed-model enforcement is incomplete (I17), not a proven hardware fence.
+    // First (s0+s1)/(s2+s3), then their root: the full 128-leaf tree.
+    GMOV(peer, uint64_t(pe ^ 1), sum);
+    TADD(pairs, sum, peer);
+    GMOV(peer, uint64_t(pe ^ 2), pairs);
+    TADD(total, pairs, peer);
+#ifdef DSV41_FRONTEND_DIAGNOSTICS
+    if (args.norm_sum) {
+        global_tensor<float, RowMajor<32, 1>> sum_debug(args.norm_sum + row * 128 + pe * 32);
+        TSTORE(sum_debug, total);  // Prove tree order before BF16 could hide a difference.
+    }
+#endif
+    TMULS(mean, total, 1.0f / 128);
+    TADDS(denom, mean, args.epsilon);
+    rms_detail::rsqrt_regbase(rms, denom);
+    TLOAD(gamma, weights);
+    TCVT(gf, gamma);
+    TMUL(unit, source, rms);
+    TMUL(weighted, unit, gf);
+    TCVT(rounded, weighted);  // Required BF16 Norm boundary stays in Local tile.
+#ifdef DSV41_FRONTEND_DIAGNOSTICS
+    global_tensor<__bf16, RowMajor<32, 1>> norm_debug(args.norm + row * args.row_stride + pe * 32);
+    TSTORE(norm_debug, rounded);  // Diagnostic export is never reloaded by RoPE.
+#endif
+    global_tensor<__bf16, RowMajor<32, 1>> output(args.rope + row * args.row_stride + pe * 32);
+    if (pe < 2) {
+        TSTORE(output, rounded);
+    } else {
+        // Each tail PE rotates 16 adjacent pairs from its own 32 Norm lanes.
+        F value, swapped, s, c, base, cross, minus, plus;
+        PredicateTile<F> predicate;
+        U controls;
+        CubeTileM32<uint32_t, 32, 1> lane, odd;
+        TEXPANDS(controls, uint32_t(1));
+        TCVT(value, rounded);
+        TSHUF(swapped, value, controls, 2ull | (4ull << 8));
+        global_tensor<float, RowMajor<32, 1>> sine(
+            const_cast<float *>(args.sin) + row * args.trig_stride + (pe - 2) * 32
+        );
+        global_tensor<float, RowMajor<32, 1>> cosine(
+            const_cast<float *>(args.cos) + row * args.trig_stride + (pe - 2) * 32
+        );
+        TLOAD(s, sine);
+        TLOAD(c, cosine);
+        TMUL(base, value, c);
+        TMUL(cross, swapped, s);
+        TSUB(minus, base, cross);
+        TADD(plus, cross, base);
+        dsv41::indices::row_indices(lane);
+        TANDS(odd, lane, 1u);
+        F parity;
+        TCVT(parity, odd);
+        TCMPS<CmpMode::NE>(predicate, parity, 0.f);
+        TSEL(minus, predicate, plus, minus);
+        TCVT(rounded, minus);
+        TSTORE(output, rounded);
+    }
+}
+template <bool Standalone = true, class Block>
+__attribute__((always_inline)) inline void
+k_postprocess(const KPostArgs &args, int pe, const Block &block, uint8_t *records = nullptr, int record_stride = 68) {
+    if (args.row_begin == args.row_end) return;
+    using A = SharedMatrixLeft<__bf16, 128, 128>;
+    SharedTile<A> left;
+    global_tensor<__bf16, RowMajor<128, 128>> gh(args.hadamard_transpose);
+    TLOAD<1>(left, gh);
+    for (int row = args.row_begin; row < args.row_end; ++row) {
+        k_norm_rope_row(args, row, pe);
+        block.sync();
+        // Each PE consumes its own Hadamard output and writes its own record
+        // piece. Later rows use disjoint GM rows. This boundary does not publish
+        // data to another PE; record publication is handled by the entry. GMOV
+        // readiness on the fixed model remains a separate I17 limitation.
+        k_hadamard_row<Standalone>(args, row, pe, left, records, record_stride);
+    }
+}
+#else
+// PE0 owns all 128 Norm/RoPE channels. Keep the original adjacent FP32
+// tree and BF16 boundaries. Use the existing SRAM row and Shared TLOAD
+// handoff until canonical CUBE-to-Shared TMOV is supported by the locked
+// platform. No private model fix or cross-PE GMOV is required.
+using KLaneH = VecTileM32<__bf16, 32, 2, 32, 1>;
+using KLaneF = VecTileM32<float, 32, 1>;
+using KLaneU = VecTileM32<uint32_t, 32, 1>;
+
+inline __attribute__((always_inline)) void
+k_square_sum(const KPostArgs &args, int row, int quarter, KLaneH &rounded, KLaneF &sum) {
+    KLaneF raw, source;
+    global_tensor<float, RowMajor<32, 1>> input(
+        const_cast<float *>(args.reduced) + row * args.reduced_stride + quarter * 32
+    );
+    TLOAD(raw, input);
+    TCVT(rounded, raw);
+    TCVT(source, rounded);
+    TMUL(sum, source, source);
+#pragma clang loop unroll(full)
+    for (unsigned distance = 1; distance <= 16; distance <<= 1) {
+        KLaneU controls;
+        KLaneF shifted;
+        TEXPANDS(controls, distance);
+        TSHUF(shifted, sum, controls, 2ull | (4ull << 8));
+        TADD(sum, sum, shifted);
+    }
+}
+
+inline __attribute__((always_inline)) void
+k_norm_rope_quarter(const KPostArgs &args, int row, int quarter, KLaneH &rounded, KLaneF &rms) {
+    KLaneH gamma;
+    KLaneF source, gf, unit, weighted;
+    global_tensor<__bf16, RowMajor<32, 1>> weights(const_cast<__bf16 *>(args.gamma) + quarter * 32);
+    TCVT(source, rounded);
+    TLOAD(gamma, weights);
+    TCVT(gf, gamma);
+    TMUL(unit, source, rms);
+    TMUL(weighted, unit, gf);
+    TCVT(rounded, weighted);
+#ifdef DSV41_FRONTEND_DIAGNOSTICS
+    global_tensor<__bf16, RowMajor<32, 1>> norm_debug(args.norm + row * args.row_stride + quarter * 32);
+    TSTORE(norm_debug, rounded);
+#endif
+    if (quarter >= 2) {
+        KLaneF value, swapped, s, c, base, cross, minus, plus;
+        PredicateTile<KLaneF> predicate;
+        KLaneU controls;
+        CubeTileM32<uint32_t, 32, 1> lane, odd;
+        TEXPANDS(controls, uint32_t(1));
+        TCVT(value, rounded);
+        TSHUF(swapped, value, controls, 2ull | (4ull << 8));
+        global_tensor<float, RowMajor<32, 1>> sine(
+            const_cast<float *>(args.sin) + row * args.trig_stride + (quarter - 2) * 32
+        );
+        global_tensor<float, RowMajor<32, 1>> cosine(
+            const_cast<float *>(args.cos) + row * args.trig_stride + (quarter - 2) * 32
+        );
+        TLOAD(s, sine);
+        TLOAD(c, cosine);
+        TMUL(base, value, c);
+        TMUL(cross, swapped, s);
+        TSUB(minus, base, cross);
+        TADD(plus, cross, base);
+        dsv41::indices::row_indices(lane);
+        TANDS(odd, lane, 1u);
+        KLaneF parity;
+        TCVT(parity, odd);
+        TCMPS<CmpMode::NE>(predicate, parity, 0.f);
+        TSEL(minus, predicate, plus, minus);
+        TCVT(rounded, minus);
+    }
+    global_tensor<__bf16, RowMajor<32, 1>> rope_output(args.rope + row * args.row_stride + quarter * 32);
+    TSTORE(rope_output, rounded);  // Four disjoint 64B stores form one 256B SRAM row.
+}
+
+inline __attribute__((always_inline)) void k_norm_rope_row(const KPostArgs &args, int row) {
+    // PE0 retains four BF16 quarters; combine quarter sums in the fixed tree.
+    KLaneH x0, x1, x2, x3;
+    KLaneF s0, s1, s2, s3, p01, p23, total, mean, denom, rms;
+    k_square_sum(args, row, 0, x0, s0);
+    k_square_sum(args, row, 1, x1, s1);
+    k_square_sum(args, row, 2, x2, s2);
+    k_square_sum(args, row, 3, x3, s3);
+    TADD(p01, s0, s1);
+    TADD(p23, s2, s3);
+    TADD(total, p01, p23);
+#ifdef DSV41_FRONTEND_DIAGNOSTICS
+    if (args.norm_sum)
+        for (int q = 0; q < 4; ++q) {
+            global_tensor<float, RowMajor<32, 1>> debug(args.norm_sum + row * 128 + q * 32);
+            TSTORE(debug, total);
+        }
+#endif
+    TMULS(mean, total, 1.0f / 128);
+    TADDS(denom, mean, args.epsilon);
+    rms_detail::rsqrt_regbase(rms, denom);
+    k_norm_rope_quarter(args, row, 0, x0, rms);
+    k_norm_rope_quarter(args, row, 1, x1, rms);
+    k_norm_rope_quarter(args, row, 2, x2, rms);
+    k_norm_rope_quarter(args, row, 3, x3, rms);
+}
+
+template <bool Standalone = true, class Block>
+__attribute__((always_inline)) inline void
+k_postprocess(const KPostArgs &args, int pe, const Block &block, uint8_t *records = nullptr, int record_stride = 68) {
+    if (args.row_begin == args.row_end) return;
+    using A = SharedMatrixLeft<__bf16, 128, 128>;
+    SharedTile<A> left;
+    global_tensor<__bf16, RowMajor<128, 128>> gh(args.hadamard_transpose);
+    TLOAD<1>(left, gh);
+    for (int row = args.row_begin; row < args.row_end; ++row) {
+        if (pe == 0) k_norm_rope_row(args, row);
+        // Publish PE0's four SRAM stores before the Shared TLOAD. On later rows
+        // this also joins the previous row's readers before reusing Shared IDs.
+        block.sync();
+        k_hadamard_row<Standalone>(args, row, pe, left, records, record_stride);
+    }
+}
+#endif
+}  // namespace dsv41_li_frontend

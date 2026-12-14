@@ -1,0 +1,108 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Native public compilation and registration interface."""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from simpler.task_interface import ArgDirection as D
+from simpler.task_interface import ChipCallable, CoreCallable
+
+from simpler_setup.kernel_compiler import KernelCompiler
+from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration.deploy import prepare  # noqa: E402
+
+
+class Compiler(KernelCompiler):
+    def __init__(self, platform, *, k_postprocess="single_pe_sram", diagnostics=False):
+        super().__init__(platform)
+        if k_postprocess not in ("single_pe_sram", "four_pe"):
+            raise ValueError("K postprocess must be single_pe_sram or four_pe")
+        self.k_postprocess = k_postprocess
+        self.diagnostics = diagnostics
+
+    def _sim_incore_compile_flags(self, core_type):
+        return [
+            *super()._sim_incore_compile_flags(core_type),
+            "-ffp-contract=off",
+            *(["-DDSV41_K_SINGLE_PE_SRAM"] if self.k_postprocess == "single_pe_sram" else []),
+            *(["-DDSV41_FRONTEND_DIAGNOSTICS"] if self.diagnostics else []),
+        ]
+
+
+@dataclass
+class Program:
+    cores: tuple
+    orchestration: bytes
+
+    def register(self, worker, counts):
+        return {
+            count: worker.register(
+                ChipCallable.build(
+                    signature=SIGNATURE(count),
+                    func_name="aicpu_orchestration_entry",
+                    config_name="aicpu_orchestration_config",
+                    binary=self.orchestration,
+                    children=CHILDREN(self.cores),
+                )
+            )
+            for count in sorted(set(counts))
+        }
+
+
+def build(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="single_pe_sram", diagnostics=False):
+    Path(build_dir).mkdir(parents=True, exist_ok=True)
+    root = Path(__file__).parent / "kernels"
+    compiler = Compiler(platform, k_postprocess=k_postprocess, diagnostics=diagnostics)
+    binaries = []
+    binaries.append(
+        CoreCallable.build(
+            signature=[D.IN] * 5 + [D.INOUT] * 7 + [D.SCALAR],
+            binary=compiler.compile_incore(
+                str(root / "incore/kernel.cpp"),
+                core_type="",
+                build_dir=str(build_dir),
+                pto_isa_root=pto_isa_root,
+                extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
+            ),
+        )
+    )
+    binaries.append(
+        CoreCallable.build(
+            signature=[D.IN if i in (0, 1, 3, 4, 5, 6, 12) else D.INOUT for i in range(14)] + [D.SCALAR] * 5,
+            binary=compiler.compile_incore(
+                str(root / "incore/pipeline.cpp"),
+                core_type="",
+                build_dir=str(build_dir),
+                pto_isa_root=pto_isa_root,
+                extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
+            ),
+        )
+    )
+    return Program(
+        tuple(binaries),
+        compiler.compile_orchestration(
+            "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=str(build_dir)
+        ),
+    )
+
+
+def SIGNATURE(count):
+    return [
+        D.IN if i in ((0, 1, 2, 3, 4, 12) if count == 1 else (0, 1, 3, 4, 5, 6, 12)) else D.INOUT
+        for _ in range(count)
+        for i in range(14)
+    ] + [D.SCALAR] * 6
+
+
+def CHILDREN(cores):
+    return [(0, cores[0]), (4, cores[1]), (1, cores[1])]
+
+
+__all__ = ["prepare", "build"]
