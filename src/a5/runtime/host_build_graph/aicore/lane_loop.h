@@ -757,7 +757,8 @@ enum class PercounterAdmission { Start, Retire, Rejected };
 
 inline __aicore__ PercounterAdmission percounter_wait_for_admission(
     __gm__ PercounterControl *control, int block_idx, __gm__ uint32_t *request, __gm__ volatile uint32_t &lifecycle,
-    uint32_t previous, uint32_t *start_word = nullptr, const PERCOUNTER_SSBUF volatile uint32_t *inbox = nullptr
+    uint32_t previous, uint32_t *start_word = nullptr, const PERCOUNTER_SSBUF volatile uint32_t *inbox = nullptr,
+    uint32_t *exit_signal_out = nullptr
 ) {
     // A worker that first samples the already-published EXIT has no later
     // transition to wait for. The launch-cleared slot disambiguates a retained EXIT.
@@ -776,10 +777,12 @@ inline __aicore__ PercounterAdmission percounter_wait_for_admission(
             inbox != nullptr && (++polls & 63U) != 0 && percounter_ssbuf_load_field(inbox) == previous;
         const uint32_t signal = unchanged ? previous : percounter_soc_sram_read(lifecycle);
         if (signal != previous) {
-            if (signal & AICORE_LIFECYCLE_EXIT_BIT)
-                return request != nullptr && percounter_ack_rejected_exit(*request, signal) ?
-                           PercounterAdmission::Rejected :
-                           PercounterAdmission::Retire;
+            if (signal & AICORE_LIFECYCLE_EXIT_BIT) {
+                if (request != nullptr && percounter_ack_rejected_exit(*request, signal))
+                    return PercounterAdmission::Rejected;
+                if (exit_signal_out != nullptr) *exit_signal_out = signal;
+                return PercounterAdmission::Retire;
+            }
             if (control != nullptr && !timed_out) {
                 percounter_memory_barrier();
                 if (start_word) *start_word = signal;
@@ -794,22 +797,33 @@ inline __aicore__ PercounterAdmission percounter_wait_for_admission(
             timed_out = true;
         }
         const uint64_t poll_start = get_sys_cnt_aicore();
-        while (get_sys_cnt_aicore() - poll_start < poll_cycles)
+        do {
             SPIN_WAIT_HINT();
+        } while (get_sys_cnt_aicore() - poll_start < poll_cycles);
     }
 }
 
+inline __aicore__ void percounter_store_retired_lifecycle(__gm__ volatile uint32_t *slot, uint32_t value) {
+#if defined(__CCE_AICORE__)
+    *slot = value;
+#else
+    __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+#endif
+}
+
 /**
- * A percounter AICore, from its report to the COND nonce acknowledgement.
+ * A percounter AICore, from its startup report to its GM exit acknowledgement.
  *
  * The lane samples the lifecycle generation before reporting, waits for START,
- * executes its ranges and acknowledges the AICPU's EXIT.
+ * executes its ranges, echoes the observed EXIT generation in Handshake, and
+ * waits on `post_close_release`.
  */
 template <bool Empty = false>
 inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int block_idx, CoreType core_type) {
-    __gm__ Handshake *handshake =
-        (__gm__ Handshake *)(&reinterpret_cast<__gm__ RuntimeSharedState *>(runtime->dev.shared_state_addr)
-                                  ->workers[block_idx]);
+    __gm__ RuntimeSharedState *shared_state =
+        reinterpret_cast<__gm__ RuntimeSharedState *>(runtime->dev.shared_state_addr);
+    __gm__ Handshake *handshake = (__gm__ Handshake *)(&shared_state->workers[block_idx]);
+    __gm__ AicoreTeardownControl *teardown_gate = &shared_state->teardown_gates[block_idx];
     __gm__ PercounterControl *control =
         reinterpret_cast<__gm__ PercounterControl *>(runtime->dev.scheduler_bootstrap.worker_context_base);
     percounter_observe_cache_line(handshake);
@@ -847,20 +861,31 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
     constexpr auto inbox = nullptr;
 #endif
     const uint64_t report_epoch = get_aicore_report_epoch();
+    const uint32_t ready = static_cast<uint32_t>(block_idx) + 1;
     handshake->work_start_cycle = 0;
     handshake->work_end_cycle = 0;
     if (report_epoch != 0) {
-        aicore_stage_native_report(
-            handshake, get_physical_core_id(), core_type, static_cast<uint32_t>(block_idx) + 1, 0
-        );
-        OUT_OF_ORDER_STORE_BARRIER();
-        handshake->report_epoch = report_epoch;
+        aicore_stage_native_report(handshake, get_physical_core_id(), core_type, 0, 0);
     } else {
         handshake->physical_core_id = get_physical_core_id();
         handshake->core_type = core_type;
-        OUT_OF_ORDER_STORE_BARRIER();
-        handshake->aicore_done = block_idx + 1;
     }
+#if defined(__CCE_AICORE__)
+    handshake->retired_lifecycle = 0;
+    // Order the cleared ACK and staged payload before committing aicore_done
+    // (same-epoch replays) or report_epoch; AICPU also clears retired_lifecycle
+    // in aicore_invalidate_retired_report() after each released run.
+    OUT_OF_ORDER_STORE_BARRIER();
+    handshake->aicore_done = ready;
+    if (report_epoch != 0) {
+        OUT_OF_ORDER_STORE_BARRIER();
+        handshake->report_epoch = report_epoch;
+    }
+#else
+    __atomic_store_n(&handshake->retired_lifecycle, 0U, __ATOMIC_RELAXED);
+    __atomic_store_n(&handshake->aicore_done, ready, __ATOMIC_RELEASE);
+    if (report_epoch != 0) __atomic_store_n(&handshake->report_epoch, report_epoch, __ATOMIC_RELEASE);
+#endif
     dcci(handshake, SINGLE_CACHE_LINE, CACHELINE_OUT);
     dsb((mem_dsb_t)0);
 
@@ -896,11 +921,13 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
 
     // The rejection slots are available even when the calendar control is malformed.
     auto *requests = reinterpret_cast<__gm__ uint32_t *>(runtime->dev.scheduler_bootstrap.rejected_exit_address);
+    uint32_t exit_signal = 0;
     const auto admission = percounter_wait_for_admission(
         valid_control ? control : nullptr, block_idx, requests == nullptr ? nullptr : requests + block_idx, *lifecycle,
-        previous, &launch_signal, inbox
+        previous, &launch_signal, inbox, &exit_signal
     );
     if (admission == PercounterAdmission::Rejected) return;
+    AicoreWorkWindow work_window{};
     if (admission == PercounterAdmission::Start) {
 #if defined(__DAV_CUBE__)
         auto *cluster = percounter_ssbuf_region(platform_ssbuf_hardware_base_address());
@@ -908,7 +935,6 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
         percounter_ssbuf_store_field(&cluster->start[1], launch_signal);
 #endif
         write_reg(RegId::COND, AICORE_IDLE_VALUE);
-        AicoreWorkWindow work_window;
 #if defined(__CCE_AICORE__)
         // START certifies the full worker count checked against the header.
         // The staged calls need no topology-dependent Graph patching.
@@ -931,24 +957,35 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
         {
             work_window = run_percounter_lane<Empty, early>(control, block_idx, core_type, lifecycle, binding, cfg);
         }
-        handshake->work_start_cycle = work_window.start_cycle;
-        handshake->work_end_cycle = work_window.end_cycle;
-        dcci(handshake, SINGLE_CACHE_LINE, CACHELINE_OUT);
-        dsb((mem_dsb_t)0);
+        // Publish non-zero work_window endpoints and drain to GM before waiting for
+        // EXIT so active cores flush off the EXIT->ACK critical path, idle cores
+        // reuse the {0, 0} endpoints already flushed at startup, and retired_lifecycle
+        // is never written until both endpoints have drained.
+        if (work_window.start_cycle != 0 || work_window.end_cycle != 0) {
+            OUT_OF_ORDER_STORE_BARRIER();
+            handshake->work_start_cycle = work_window.start_cycle;
+            handshake->work_end_cycle = work_window.end_cycle;
+            dcci(handshake, SINGLE_CACHE_LINE, CACHELINE_OUT);
+            dsb((mem_dsb_t)0);
+        }
         // A finished lane can be idle for most of the run. Space its SRAM reads
         // so retired lanes do not consume the active workers' notification bandwidth.
         const uint64_t poll_cycles =
             PERCOUNTER_EXIT_POLL_CYCLES + PERCOUNTER_EXIT_POLL_STRIDE_CYCLES * static_cast<uint32_t>(block_idx);
-        while ((percounter_soc_sram_read(*lifecycle) & AICORE_LIFECYCLE_EXIT_BIT) == 0) {
+        for (;;) {
+            exit_signal = percounter_soc_sram_read(*lifecycle);
+            if ((exit_signal & AICORE_LIFECYCLE_EXIT_BIT) != 0) break;
             const uint64_t poll_start = get_sys_cnt_aicore();
             while (get_sys_cnt_aicore() - poll_start < poll_cycles)
                 SPIN_WAIT_HINT();
         }
     }
     OUT_OF_ORDER_STORE_BARRIER();
-    acknowledge_aicore_cond_nonce_and_wait(
-        &reinterpret_cast<__gm__ RuntimeSharedState *>(runtime->dev.shared_state_addr)->teardown_gates[block_idx]
-    );
+    percounter_store_retired_lifecycle(&handshake->retired_lifecycle, exit_signal);
+    dcci(handshake, SINGLE_CACHE_LINE, CACHELINE_OUT);
+    dsb((mem_dsb_t)0);
+    OUT_OF_ORDER_STORE_BARRIER();
+    wait_for_post_close_release(&teardown_gate->post_close_release);
 }
 
 }  // namespace

@@ -122,10 +122,11 @@ struct Handshake {
     volatile uint32_t aicore_done;  // AICore ready signal: 0=not ready, core_id+1=ready
     volatile uint64_t task;         // DispatchPayload* for dispatch-driven runtimes
     volatile CoreType core_type;    // Core type: CoreType::AIC or CoreType::AIV (reported by AICore with aicore_done)
-    volatile uint32_t physical_core_id;  // Physical core ID (reported by AICore with aicore_done)
-    volatile uint64_t report_epoch;      // Commit marker for a native program run's report; 0 = unstamped
-    volatile uint64_t work_start_cycle;  // First business kernel on this core; zero when no kernel executed
-    volatile uint64_t work_end_cycle;    // Last business kernel on this core, after its output store barrier
+    volatile uint32_t physical_core_id;   // Physical core ID (reported by AICore with aicore_done)
+    volatile uint64_t report_epoch;       // Commit marker for a native program run's report; 0 = unstamped
+    volatile uint64_t work_start_cycle;   // First business kernel on this core; zero when no kernel executed
+    volatile uint64_t work_end_cycle;     // Last business kernel on this core, after its output store barrier
+    volatile uint32_t retired_lifecycle;  // Calendar EXIT generation echoed after quiescence
 } __attribute__((aligned(64)));
 
 // The AICore owns this line's writeback: it flushes the whole line with
@@ -147,6 +148,7 @@ static_assert(offsetof(Handshake, physical_core_id) == 20);
 static_assert(offsetof(Handshake, report_epoch) == 24);
 static_assert(offsetof(Handshake, work_start_cycle) == 32);
 static_assert(offsetof(Handshake, work_end_cycle) == 40);
+static_assert(offsetof(Handshake, retired_lifecycle) == 48);
 
 // Read only after every core has retired. Missing endpoints invalidate the
 // whole window. A business-kernel window may explicitly exclude idle cores
@@ -174,12 +176,22 @@ aicore_reduce_work_window(const Handshake *reports, int count, AicoreWorkWindow 
  * A kernel/persistent launch passes 0 and keeps the original predicate: its
  * producer writes no stamp, and its per-run reset is what makes `aicore_done`
  * meaningful. HBG invalidates retired reports before serial reuse, including
- * replays with an unchanged epoch. Accepting the epoch does not order the payload reads that
- * follow — the caller's existing `rmb()` does that.
+ * replays with an unchanged epoch. In A5 HBG simulation, the acquire fence
+ * after a match pairs with the core's release stores. AICPU callers also
+ * issue rmb() before reading the device report payload.
  */
 inline bool aicore_report_accepted(const volatile Handshake *handshake, uint64_t expected_epoch) {
+#if defined(__CCE_AICORE__)
     if (handshake->aicore_done == 0) return false;
     return expected_epoch == 0 || handshake->report_epoch == expected_epoch;
+#else
+    if (__atomic_load_n(&handshake->aicore_done, __ATOMIC_RELAXED) == 0) return false;
+    if (expected_epoch != 0 && __atomic_load_n(&handshake->report_epoch, __ATOMIC_RELAXED) != expected_epoch) {
+        return false;
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return true;
+#endif
 }
 
 /** Retire a report only after its core's final writeback and exit ACK.
@@ -189,6 +201,7 @@ inline bool aicore_report_accepted(const volatile Handshake *handshake, uint64_t
 inline void aicore_invalidate_retired_report(Handshake *handshake) {
     handshake->aicore_done = 0;
     handshake->aicpu_ready = 0;
+    handshake->retired_lifecycle = 0;
 }
 
 /**
@@ -212,7 +225,13 @@ inline __aicore__ void aicore_stage_native_report(
     handshake->task = 0;
     handshake->physical_core_id = physical_core_id;
     handshake->core_type = core_type;
+#if defined(__CCE_AICORE__)
+    handshake->retired_lifecycle = 0;
     handshake->aicore_done = done;
+#else
+    __atomic_store_n(&handshake->retired_lifecycle, 0U, __ATOMIC_RELAXED);
+    __atomic_store_n(&handshake->aicore_done, done, __ATOMIC_RELEASE);
+#endif
 }
 
 /**

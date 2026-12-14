@@ -26,8 +26,7 @@
  *   onboard/aicpu/inner_platform_regs.cpp  -- read_reg/write_reg via direct MMIO offset (hardware)
  */
 
-#ifndef PLATFORM_AICPU_PLATFORM_REGS_H_
-#define PLATFORM_AICPU_PLATFORM_REGS_H_
+#pragma once
 
 #include <cstddef>
 #include <cstdint>
@@ -154,17 +153,21 @@ void platform_close_aicore_window(uint64_t reg_addr);
 struct AicoreExitTarget {
     uint64_t reg_addr;
     AicoreTeardownControl *teardown;
-    bool uses_dispatch_register{true};  // False when EXIT was broadcast through SoC SRAM.
+};
+
+struct AicoreHandshakeExitTarget {
+    const volatile uint32_t *retired_lifecycle;
+    AicoreTeardownControl *teardown;
 };
 
 // Enable exit signalling without releasing a core into normal initialization.
 void platform_open_aicore_exit_window(uint64_t reg_addr);
 
-// Retires one exclusively claimed set of cores. Callers using the SoC SRAM
-// lifecycle gate have already signalled EXIT and leave dispatch untouched. Each target's request and
-// release gate must be reset before READY or any EXIT; Native and unstamped
-// launches use the same reserved COND nonce protocol. Each core echoes its
-// current request once after quiescence and makes no subsequent SPR writes.
+// Retires one exclusively claimed set of cores over the register path. Each
+// target's request and release gate must be reset before READY or any EXIT;
+// Native and unstamped launches use the same reserved COND nonce protocol. Each
+// core echoes its current request once after quiescence and makes no subsequent
+// SPR writes.
 //
 // Publish requests, broadcast EXIT to the group, and collect matching COND
 // values against one shared deadline. Close/read back every acknowledged
@@ -180,6 +183,24 @@ void platform_open_aicore_exit_window(uint64_t reg_addr);
 // otherwise -1. Concurrent callers must never claim the same core.
 int32_t platform_retire_aicore_group(
     const AicoreExitTarget *targets, size_t count, uint64_t deadline, bool *released = nullptr
+);
+
+// Retires one Calendar-mode partition using each worker's coherent GM
+// `Handshake::retired_lifecycle` word instead of polling per-core COND MMIO.
+// Each core clears `retired_lifecycle` before committing its startup report and
+// flushes `work_window` endpoints before writing the observed `EXIT` generation.
+//
+// Polls each target until `retired_lifecycle == expected_exit_signal` or
+// `deadline` expires, then releases only matching cores via `post_close_release`.
+// Silent cores remain unreleased for host recovery.
+//
+// `released`, when non-null, receives one flag per target on every return,
+// including rejection. A count above PLATFORM_MAX_CORES is rejected and only
+// PLATFORM_MAX_CORES entries are filled. Return 0 if all targets were released,
+// otherwise -1.
+int32_t platform_retire_calendar_handshake_group(
+    const AicoreHandshakeExitTarget *targets, size_t count, uint32_t expected_exit_signal, uint64_t deadline,
+    bool *released = nullptr
 );
 
 /**
@@ -208,5 +229,3 @@ uint64_t inner_get_deinit_timeout_ticks();
  * @return Physical core count (exclusive upper bound)
  */
 uint32_t platform_get_physical_cores_count();
-
-#endif  // PLATFORM_AICPU_PLATFORM_REGS_H_

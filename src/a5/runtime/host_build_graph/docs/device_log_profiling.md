@@ -44,7 +44,7 @@ publication evidence.
 ## Startup Failures
 
 Unknown mode or invalid bootstrap metadata is a failed launch. AICore reports
-its current identity, avoids scheduler backing, and waits for EXIT/nonce ACK
+its current identity, avoids scheduler backing, and waits for EXIT/handshake ACK
 and teardown release. AICPU discovers the reported cores and completes failure
 retirement. This path can produce a failed terminal result without a task trace.
 Missing task records must not be interpreted as a successful empty run.

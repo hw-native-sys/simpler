@@ -207,9 +207,8 @@ void AicoreLifecycle::handshake_partition(
             observed[i] = true;
             --remaining;
             ++progressed;
-            // The accepted epoch/marker load is not an acquire, and the payload
-            // loads have no address or data dependency on it, so they need this
-            // load-load barrier before reading the report.
+            // The device report's identity fields have no address or data
+            // dependency on the startup markers. Order their loads here.
             rmb();
             uint32_t physical_core_id = handshake->physical_core_id;
             if (physical_core_id >= physical_core_count) {
@@ -270,7 +269,7 @@ int32_t AicoreLifecycle::validate_discovery() {
     }
     if (!valid) {
         // Discovery has joined. These workers have no register window and will
-        // never receive a COND nonce. Publish their request before broadcast EXIT.
+        // never participate in handshake retirement. Publish their request before broadcast EXIT.
         if (rejected_exit_ != nullptr) {
             for (int32_t i = 0; i < core_count_; ++i) {
                 if (!core_reported(i))
@@ -342,18 +341,36 @@ int32_t AicoreLifecycle::finish_shutdown_partition(int32_t thread_idx, Runtime *
         return -SIMPLER_ERROR_INVALID_ARGS;
     const int32_t lo = static_cast<int32_t>((static_cast<int64_t>(thread_idx) * core_count_) / aicpu_thread_num_);
     const int32_t hi = static_cast<int32_t>((static_cast<int64_t>(thread_idx + 1) * core_count_) / aicpu_thread_num_);
-    AicoreExitTarget targets[kMaxWorkers];
     int32_t core_ids[kMaxWorkers];
     size_t count = 0;
     for (int32_t i = lo; i < hi; ++i) {
         if (cores_[i].reg_addr == 0) continue;
-        targets[count] = {cores_[i].reg_addr, &runtime->get_teardown_gates()[i], lifecycle_notify_ == nullptr};
-        core_ids[count] = i;
-        ++count;
+        core_ids[count++] = i;
     }
     bool released[kMaxWorkers]{};
-    int32_t rc =
-        count == 0 ? 0 : platform_retire_aicore_group(targets, count, platform_aicore_exit_deadline(), released);
+    int32_t rc = 0;
+    if (count != 0) {
+        const uint64_t deadline = platform_aicore_exit_deadline();
+        if (lifecycle_notify_ != nullptr) {
+            AicoreHandshakeExitTarget hs_targets[kMaxWorkers];
+            for (size_t i = 0; i < count; ++i) {
+                const int32_t core_id = core_ids[i];
+                hs_targets[i] = {
+                    &runtime->get_workers()[core_id].retired_lifecycle, &runtime->get_teardown_gates()[core_id]
+                };
+            }
+            rc = platform_retire_calendar_handshake_group(
+                hs_targets, count, lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT, deadline, released
+            );
+        } else {
+            AicoreExitTarget targets[kMaxWorkers];
+            for (size_t i = 0; i < count; ++i) {
+                const int32_t core_id = core_ids[i];
+                targets[i] = {cores_[core_id].reg_addr, &runtime->get_teardown_gates()[core_id]};
+            }
+            rc = platform_retire_aicore_group(targets, count, deadline, released);
+        }
+    }
     // A missing report cannot prove that its launched core stopped polling GM.
     // Each core contributes retirement only after its own acknowledged release.
     int32_t proved = 0;
@@ -409,7 +426,7 @@ bool AicoreLifecycle::retired_work_window(AicoreWorkWindow &out, bool allow_idle
 bool AicoreLifecycle::settle_run_diagnostics(Runtime *runtime, bool graph_completed) {
     // Arrival at the completion gate says every participant returned from its
     // shutdown partition, not that every partition succeeded: a partition whose
-    // `platform_retire_aicore_group` reported an unreleased core returns that
+    // retirement helper reported an unreleased core returns that
     // failure and still arrives. A core that has not acknowledged exit may
     // still be executing, so nothing below may read what it writes or restore
     // the registers it is counting with. The run's accounting then stays

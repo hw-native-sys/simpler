@@ -6,7 +6,7 @@
 
 Host 在启动前绑定日历镜像、Call 参数、完成计数和本轮生命周期 CntNotify。普通任务与 native Graph 共用这条启动路径。
 
-每个 AIC/AIV 在上报前先读生命周期字，记住上一代。核根据日历控制区准备本核的绑定。有 MIX 时，本簇的 AIV0 在上报前清理 SSBUF 的 MIX 信号。随后各核发布物理核号、类型和本轮报告，写回握手行。这个顺序保证 AICPU 接受报告时，该核已经采样了旧值，连续重放也能识别本轮 START。
+每个 AIC/AIV 在上报前先读生命周期字，记住上一代，并清空 `Handshake::retired_lifecycle` 与工作时间窗口端点（`{0, 0}`）。核根据日历控制区准备本核的绑定。有 MIX 时，本簇的 AIV0 在上报前清理 SSBUF 的 MIX 信号。随后各核以 `OUT_OF_ORDER_STORE_BARRIER()` 隔开清零/身份载荷与 `aicore_done`/`report_epoch` 标记并单次刷行（`dcci + dsb(0)`）；AICPU 也会在每次释放已退休核后顺带清零 `retired_lifecycle`。这个顺序保证 AICPU 接受报告时，该核已经采样了旧值且清零了旧退出应答，连续同代重放也能正确识别本轮 START 与 EXIT。
 
 ## 放行与首个 kernel
 
@@ -14,8 +14,8 @@ AICPU 接收各分区的报告，检查拓扑和寄存器归属。所有报告�
 
 ## EXIT 与清退
 
-运行结束或失败时，AICPU 在同一生命周期字上置本代的 EXIT 位。每个已接纳的核有独立的退出应答。AICPU 根据该核 COND 的旧值选择一个不同的 nonce，写入该核的 teardown 请求。核退出日历执行后将 nonce 回写 COND，等待自己的 post-close release。
+已进入 `Start` 的活跃核在业务结束后、等待 `EXIT` 前，就会将非零 `work_start_cycle`/`work_end_cycle` 端点写入并刷回 GM（空闲核沿用启动时已刷回的 `{0, 0}` 端点）。运行结束或失败时，AICPU 在同一生命周期字上置本代的 EXIT 位；已接纳的核观察到 `EXIT` 后，直接将带代际的 `EXIT` 字写入共享内存 `Handshake::retired_lifecycle` 并单次刷回，随后自旋等待自己的 `post_close_release`。非日历及 TMR 路径继续走逐核 `COND` nonce 握手。
 
-各 AICPU 分区轮询本分区的应答，直到全部收齐或到达截止时间。只有应答匹配的核能收到释放。若拓扑发现失败，缺少寄存器窗口的核通过本核拒绝槽应答相应的 EXIT 代。缺失窗口或应答时，运行报告清退失败，保留仍可能被访问的 backing。
+各 AICPU 分区通过 `platform_retire_calendar_handshake_group` 轮询本分区核的 `Handshake::retired_lifecycle`，直到全部匹配本轮 `EXIT` 代或到达截止时间。只有应答匹配的核能收到 `post_close_release` 释放；若拓扑发现失败，缺少寄存器窗口的核通过本核拒绝槽应答相应的 `EXIT` 代。缺失窗口或应答时，运行报告清退失败，保留仍可能被访问的 backing。
 
-[日历启动入口](../../../src/a5/runtime/host_build_graph/aicore/lane_loop.h) · [AICPU 生命周期](../../../src/a5/runtime/host_build_graph/aicpu/aicore_lifecycle.cpp) · [逐核 COND 应答与释放](../../../src/a5/platform/shared/aicpu/platform_regs.cpp)
+[日历启动入口](../../../src/a5/runtime/host_build_graph/aicore/lane_loop.h) · [AICPU 生命周期](../../../src/a5/runtime/host_build_graph/aicpu/aicore_lifecycle.cpp) · [逐核握手应答与释放](../../../src/a5/platform/shared/aicpu/platform_regs.cpp)

@@ -56,6 +56,9 @@ a5_hbg_case(test_hbg_nonce_exit.cpp NO_OBJS TIMEOUT 20
         ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/device_time.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/cache_ops.cpp
     INCLUDES ${SIMPLER_SRC}/a5/platform/sim/aicore ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_a5_hbg_nonce_exit PRIVATE -Wl,--wrap=sched_yield)
+endif()
 
 if(APPLE)
     set(_gc_link_option -Wl,-dead_strip)

@@ -9,10 +9,10 @@ outer DAG into phases and inserts `SyncAll` control rows at Graph boundaries.
 
 | Storage | Contents and operations |
 | ------- | ----------------------- |
-| GM | Host-uploaded compact source ranges with uniform-stride dispatch replicas and startup row prefixes up to the first post-START Graph entry boundary, device-streamed remaining lane row segments, per-cluster Graph-ready sectors and dependency descriptors. Non-leader AICPU threads overlap counter reset, startup-prefix staging and any Phase-0 Graph materialization with leader startup and topology configuration before START, and all AICPU threads stream remaining lane row segments and Graph materializations in phase order while lanes run. |
+| GM | Host-uploaded compact source ranges with uniform-stride dispatch replicas and startup row prefixes up to the first post-START Graph entry boundary, device-streamed remaining lane row segments, per-cluster Graph-ready sectors, dependency descriptors, and per-core coherent `Handshake::retired_lifecycle` exit acknowledgements. Non-leader AICPU threads overlap counter reset, startup-prefix staging and any Phase-0 Graph materialization with leader startup and topology configuration before START, and all AICPU threads stream remaining lane row segments and Graph materializations in phase order while lanes run. |
 | SSBUF | Per-cluster rendezvous tokens for MIX roles and eligible blocks of the same consumer, and the block context read by each kernel. |
 | SoC SRAM | Run-wide START and EXIT, logical DONE counts, defer indicators, and Graph-run progress credits. |
-| SPR | Each core acknowledges quiescence through its own COND nonce. |
+| SPR | Fallback per-core quiescence acknowledgement through each core's `COND` nonce on non-calendar runs or TMR. |
 
 Several invocations can share a Graph's read-only source rows. All phases in an
 image share one dispatch replica stride so the Host uploads only the compact
@@ -132,7 +132,16 @@ boundary. Each lane contributes another after its final work and boundary.
 The supervisor also waits for all asynchronous registrations to settle.
 
 One additional SoC SRAM SET slot carries START and EXIT for all workers in the
-run. Each lane samples its previous value before publishing its startup report.
+run. Each lane samples the lifecycle word's previous value, clears
+`Handshake::retired_lifecycle` alongside `{0, 0}` work-window endpoints before
+ordering `aicore_done`/`report_epoch` into a single `dcci` startup flush (AICPU
+also clears `retired_lifecycle` after releasing each retired core). Active
+`Start` lanes flush non-zero `work_start_cycle`/`work_end_cycle` endpoints once
+work finishes before polling `EXIT`; upon observing `EXIT` (via `Start` or
+pre-start `Retire`), each reported calendar lane writes `retired_lifecycle =
+exit_signal`, flushes once, and waits on `post_close_release`. Rejected lanes
+exit via `rejected_exit_`, and non-calendar runs/TMR keep the `COND` nonce
+handshake.
 After reporting, an active A5 lane can use the discovery interval to prepare
 its local SSBUF context from the launch shape and Host metadata. It invalidates
 the data cache before this preparation. Until START, cached reads must stay
@@ -158,9 +167,9 @@ Each AIV initializes its own SSBUF mailbox with the prior lifecycle word
 before reporting. After acquiring START the AIC forwards it to both AIVs.
 A changed mailbox prompts one read of the global lifecycle word. Only
 that word admits the AIV. A late AIV that sees EXIT skips execution and
-acknowledges the COND nonce unless discovery rejected it. AIVs also read
-the global word every 64 polls in case discovery fails before the relay.
-The two mailboxes occupy reserved space
+acknowledges exit in `Handshake::retired_lifecycle` unless discovery rejected it.
+AIVs also read the global word every 64 polls in case discovery fails before
+the relay. The two mailboxes occupy reserved space
 before the private invocation contexts. Context offsets and the SoC SRAM
 lease count stay unchanged.
 

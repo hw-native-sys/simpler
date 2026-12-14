@@ -5,7 +5,7 @@
 ## 阅读顺序
 
 1. [结构与生命周期](00-data-structure-scopes.md)：输入、GM backing、核内状态及各自所有者。
-2. [初始化](01-initialization.md)：设备入口、物理报告、CntNotify START/EXIT 和 COND 清退。
+2. [初始化](01-initialization.md)：设备入口、物理报告、CntNotify START/EXIT 和握手行清退。
 3. [发现与执行](02-ready-execution.md)：fanin、自取位置、MIX 成员位置与函数调用。
 4. [协作、完成与退出](03-cooperative-completion.md)：MIX/sync_start、canonical debt、trace 和退休。
 5. [Graph 与 async](04-native-async.md)：实例展开、边界参数和延迟逻辑完成。
@@ -23,6 +23,6 @@
 | 4 | AICPU leader | 向生命周期 CntNotify 的 SET 地址发布下一偶数代 START |
 | 5 | 各 AIC/AIV | 观察 START，按本核日历行等待依赖、完成会合并调用 kernel |
 | 6 | 各 AIC/AIV | 直接完成时发布 credit，延迟完成时在条件结算后发布 credit |
-| 7 | AICPU 与各核 | AICPU 发布本代 EXIT，核回写本核 COND nonce，各分区释放已应答的核 |
+| 7 | AICPU 与各核 | AICPU 发布本代 EXIT，核经 `Handshake::retired_lifecycle` 回显本代并等释放，各分区仅释放已应答的核 |
 
 代码入口见 [AICore 日历循环](../../../src/a5/runtime/host_build_graph/aicore/lane_loop.h) 和 [AICPU 生命周期](../../../src/a5/runtime/host_build_graph/aicpu/aicore_lifecycle.cpp)。

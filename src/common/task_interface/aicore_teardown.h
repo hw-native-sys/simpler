@@ -17,9 +17,10 @@
 
 constexpr uint32_t AICORE_POST_CLOSE_RELEASE = 1;
 
-// Only AICPU writes this line. It clears the full line before READY or EXIT
-// and releases only after the current exit ACK and window-close/readback/drain.
-// AICore bypass-loads the control and never caches or writes this line.
+// Only AICPU writes this line. It clears the line before READY or EXIT
+// and releases a core only after its current exit ACK. Register paths also
+// require window close, readback and drain. A5 HBG Calendar uses a GM ACK
+// and skips window closure. AICore bypass-loads this line.
 struct alignas(64) AicoreTeardownControl {
     uint32_t post_close_release;
     uint32_t exit_request;

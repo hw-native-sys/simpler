@@ -290,14 +290,21 @@ Stamped A2/A3 TMR confirms retirement with a Core-owned 64-bit GM epoch ACK.
 The Core clears that ACK before its startup report, including replay of the same
 prepared epoch, and publishes it after observing EXIT and completing preceding
 writes. It then only polls the separate CPU-owned post-close release epoch.
-A2/A3 HBG, unstamped A2/A3 TMR and A5 HBG/TMR use a reserved COND nonce chosen
-to differ from the target physical core's retained value. Those cores complete
-preceding writes, echo the request once, then only poll the GM post-close gate.
-A5 HBG accepts EXIT before the request arrives by waiting for the request;
-its early-failure paths wait for current AICPU EXIT before reading the reused
-control. AICPU clears the entire 64-byte control before READY or EXIT.
-The retirement paths keep exclusive ownership, the shared deadline and
-close/readback/drain/release ordering; a silent core is not released.
+
+A5 HBG Calendar cores clear `Handshake::retired_lifecycle` before publishing
+their startup reports. Active cores write back the work-window endpoints
+before polling for EXIT. Each accepted core echoes the observed EXIT word in
+`retired_lifecycle` and waits for its own `post_close_release`. AICPU releases
+only matching cores and skips register window closure and readback.
+
+A2/A3 HBG, unstamped A2/A3 TMR, A5 TMR and non-calendar A5 HBG fallback runs use
+a reserved COND nonce chosen to differ from the target physical core's retained
+value. Those cores complete preceding writes, echo the request once, then poll
+the GM post-close gate. AICPU closes each acknowledged register window, reads
+it back and waits for the writes to complete before releasing those cores.
+
+All paths keep exclusive retirement ownership, a shared deadline and a
+separate release gate for each core. A silent core remains unreleased.
 See [the freshness contract](hardware/cache-coherency.md#exit-acknowledgement-freshness).
 
 The AICPU initializes the gate tail before handshake. Host descriptor copies

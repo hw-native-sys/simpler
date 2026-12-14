@@ -52,6 +52,7 @@ Handshake left_by_previous_run() {
     handshake.report_epoch = kRunN;
     handshake.aicpu_ready = kPublishedReply;
     handshake.task = kStaleContext;
+    handshake.retired_lifecycle = 0xdead0001u;
     return handshake;
 }
 
@@ -137,6 +138,7 @@ TEST(HandshakeReportEpoch, NativeStagingClearsAPredecessorsReply) {
 
     EXPECT_EQ(handshake.aicpu_ready, kPendingReply) << "a predecessor's READY survived this run's staging";
     EXPECT_EQ(handshake.task, 0u) << "a predecessor's context address survived this run's staging";
+    EXPECT_EQ(handshake.retired_lifecycle, 0u) << "a predecessor's retirement ACK survived this run's staging";
     EXPECT_EQ(handshake.physical_core_id, kPhysicalCoreId);
     EXPECT_EQ(handshake.aicore_done, kBlockIdx + 1);
 }
@@ -230,6 +232,7 @@ TEST(HandshakeReportEpoch, SerialReplayNeedsANewReportEvenWithTheSameEpoch) {
         for (int replay = 0; replay < 3; ++replay) {
             aicore_invalidate_retired_report(&handshake);
             EXPECT_EQ(handshake.aicpu_ready, 0u);
+            EXPECT_EQ(handshake.retired_lifecycle, 0u);
             EXPECT_EQ(handshake.report_epoch, kRunN);
             EXPECT_EQ(handshake.physical_core_id, kPhysicalCoreId);
             EXPECT_EQ(handshake.task, kStaleContext);
@@ -239,6 +242,7 @@ TEST(HandshakeReportEpoch, SerialReplayNeedsANewReportEvenWithTheSameEpoch) {
             EXPECT_EQ(handshake.aicpu_ready, kPendingReply);
             handshake.aicpu_ready = kPublishedReply;
             handshake.task = kStaleContext;
+            handshake.retired_lifecycle = 0xdead0001u;
         }
     }
 }
@@ -248,6 +252,7 @@ TEST(HandshakeReportEpoch, RetirementInvalidatesUnstampedReportsWithoutErasingHi
     aicore_invalidate_retired_report(&handshake);
     EXPECT_FALSE(aicore_report_accepted(&handshake, 0));
     EXPECT_FALSE(aicore_report_accepted(&handshake, kRunN));
+    EXPECT_EQ(handshake.retired_lifecycle, 0u);
     EXPECT_EQ(handshake.report_epoch, kRunN);
     handshake.aicore_done = kBlockIdx + 1;
     EXPECT_TRUE(aicore_report_accepted(&handshake, 0));
