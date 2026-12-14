@@ -129,7 +129,7 @@ void SramStorage::bind_group_memory(int32_t device_id) {
     home_slot_ = std::lower_bound(domains.begin(), domains.end(), domain_id) - domains.begin();
     global_windows_ = std::move(windows);
     global_ = std::move(mapping);
-    global_backing_ = GlobalMemoryBacking{domain_id, info.st_dev, info.st_ino, charge_capacity};
+    global_backing_ = GlobalMemoryBacking{domain_id, static_cast<uint64_t>(info.st_dev), info.st_ino, charge_capacity};
 }
 
 void SramStorage::initialize(uint32_t device_id) {
