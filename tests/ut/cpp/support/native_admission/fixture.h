@@ -71,14 +71,16 @@ public:
     }
     void use_inout_argument() { callables_.at(1).signature = {ArgDirection::INOUT}; }
     size_t scheduler_capacity(uint32_t slot) const { return run_resource_cost(slot).scheduler_bytes; }
+    using DeviceRunnerBase::ensure_device_run_result_region;
     int prepare_result(uint32_t slot = 0, uint64_t epoch = 1) {
         KernelArgsHelper args;
         // This low-level evidence fixture explicitly requests the native record.
         DfxRunConfig dfx;
         dfx.scope_stats_enabled = true;
-        last_result_epoch_[slot] = epoch;
+        args.run_result = results_[slot];
         const int rc = ensure_device_run_result_region(NativeRunIdentity{epoch, epoch, epoch, slot}, args, dfx);
-        if (rc == 0) set_result_retain_evidence(epoch, slot);
+        results_[slot] = args.run_result;
+        if (rc == 0) set_result_retain_evidence(args.run_result);
         return rc;
     }
     int warm_capture_result_caches() {
@@ -93,17 +95,17 @@ public:
             KernelArgsHelper args;
             const int rc = ensure_device_run_result_region(NativeRunIdentity{epoch, epoch, epoch, slot}, args, dfx);
             if (rc != 0) return rc;
-            release_device_run_result(slot, epoch, true);
+            release_device_run_result(args.run_result, true);
         }
         return 0;
     }
     PreparedSubmissionStorage &result_storage(uint32_t slot = 0) { return *submission_storage_[slot]; }
     using ResultRegionSnapshot = DeviceRunnerBase::ResultRegionSnapshot;
-    ResultRegionSnapshot result_region(uint32_t slot = 0) const {
-        return result_region_snapshot(last_result_epoch_[slot], slot);
-    }
-    ResultRegionSnapshot result_region(uint32_t slot, uint64_t epoch) const {
-        return result_region_snapshot(epoch, slot);
+    ResultRegionSnapshot result_region(uint32_t slot = 0) const { return result_region_snapshot(results_[slot]); }
+    OnboardRunResultHandle take_result(uint32_t slot) { return std::move(results_[slot]); }
+    size_t outstanding_result_count() const {
+        std::lock_guard<std::mutex> lock(run_result_mu_);
+        return outstanding_results_.size();
     }
     void *idle_result_ptr() const { return DeviceRunnerBase::idle_result_device_ptr(); }
     bool idle_result_initialized() const { return DeviceRunnerBase::idle_result_initialized(); }
@@ -111,8 +113,8 @@ public:
     const ResultRegionSnapshot &last_observed_result_region() const {
         return DeviceRunnerBase::last_observed_result_region();
     }
-    void note_result_epoch(uint32_t slot, uint64_t epoch) { last_result_epoch_[slot] = epoch; }
-    int close_result(uint32_t slot = 0) { return release_device_run_result(slot, last_result_epoch_[slot], true); }
+    void note_result(uint32_t slot, const OnboardRunResultHandle &result) { results_[slot] = result; }
+    int close_result(uint32_t slot = 0) { return release_device_run_result(results_[slot], true); }
     void use_other_entry() { callables_[1].host_orch_func_ptr = alternate_entry_points(); }
     void allocate_callable() {
         void *allocation = mem_alloc_.alloc(64);
@@ -250,7 +252,7 @@ public:
     void stop_serving() { workspace_.enter_closed(); }
 
 private:
-    std::array<uint64_t, 16> last_result_epoch_{};
+    std::array<OnboardRunResultHandle, 16> results_{};
 };
 
 struct Attempt {
@@ -283,14 +285,17 @@ struct Attempt {
         ::operator delete(storage, std::align_val_t(get_runtime_alignment()));
     }
     int prepare(NativeRunDescriptor *attempt = nullptr) {
-        runner.note_result_epoch(descriptor.pipeline_slot, descriptor.run_epoch);
         auto prepare_run = caller_owned ? simpler_prepare_caller_run : simpler_prepare_run;
         if (attempt) {
             *attempt = descriptor;
             attempt->wait_owner = attempt;
         }
         const int rc = prepare_run(&runner, storage, 1, &args, &config, attempt ? attempt : &descriptor);
-        if (rc == 0) workspace = static_cast<const NativeRunContext<DeviceRunnerBase> *>(storage)->workspace;
+        if (rc == 0) {
+            const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(storage);
+            workspace = state->workspace;
+            runner.note_result(descriptor.pipeline_slot, state->prepared_execution->kernel_args.run_result);
+        }
         return rc;
     }
     bool consume_release() { return consume_released_preparation(storage, get_runtime_size(), &runner); }

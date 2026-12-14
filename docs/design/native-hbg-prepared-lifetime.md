@@ -7,10 +7,13 @@ For A5 Scalar scheduling, apply the [shared hardware and scheduling premises](..
 
 ## Owners and backing
 
-A prepared execution refers to immutable `PreparedRunResources`; the runner
-separately tracks `PreparedRunUse` obligations. Destroying a Host run does not
-remove an unresolved device, queued-wait, binding or external-use obligation.
-A completed execution is not authorization to destroy a model's backing.
+Each prepared execution owns a `PreparedRunUse` that retains its immutable
+`PreparedRunResources`. The execution moves from preparation to launch with
+the same use. Wait consumption and Host observation update that use directly,
+even when another execution has identical metadata. The runner retains each
+unresolved use through device completion, queued waits, copyback, binding
+release and Host cleanup. External owners can still retain the backing after
+these obligations end.
 
 | Resource | Ownership and last use |
 | -------- | ---------------------- |

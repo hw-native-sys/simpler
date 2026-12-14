@@ -119,12 +119,6 @@ struct FakeHostApi {
     int cache_store_count = 0;
     int cache_hit_count = 0;
     int cache_miss_count = 0;
-    // The run-owned terminal snapshot this run published, or empty for a run
-    // that published none. Host storage: the platform's real region is device
-    // memory the device wrote before its kernel returned, and the host reads it
-    // through a cached copy, so no D2H happens on this path.
-    std::vector<uint8_t> run_result;
-    int run_result_reads = 0;
 
     ~FakeHostApi() { release_all(); }
 
@@ -305,20 +299,6 @@ void fake_mark_prebuilt_runtime_arena_cached(
 }
 uint64_t fake_upload_chip_callable_buffer(void * /*runner_ctx*/, const void * /* callable */) { return 0; }
 
-// The run-owned snapshot, as the platform serves it: a host-readable copy of
-// what the device published into this slot before its kernel returned. A run
-// that published none reads as absent, which is what an empty buffer models.
-const void *
-fake_get_run_result(void * /*runner_ctx*/, uint32_t /*pipeline_slot*/, uint64_t /*run_epoch*/, size_t *bytes_out) {
-    ++g_fake->run_result_reads;
-    if (g_fake->run_result.empty()) {
-        if (bytes_out != nullptr) *bytes_out = 0;
-        return nullptr;
-    }
-    if (bytes_out != nullptr) *bytes_out = g_fake->run_result.size();
-    return g_fake->run_result.data();
-}
-
 // The grow the platform now owns, as the sequence the bump used to run itself.
 int fake_acquire_retained_temp(
     void *runner_ctx, uint32_t pipeline_slot, size_t bytes, void **addr_out, size_t *size_out
@@ -358,19 +338,9 @@ HostApi make_host_api(uint32_t arena_bank = 0) {
         .lookup_prebuilt_runtime_arena_cache = fake_lookup_prebuilt_runtime_arena_cache,
         .mark_prebuilt_runtime_arena_cached = fake_mark_prebuilt_runtime_arena_cached,
         .upload_chip_callable_buffer = fake_upload_chip_callable_buffer,
-        .get_run_result = fake_get_run_result,
         .stage_launch_metadata = fake_stage_launch_metadata,
     };
-    return HostApi(nullptr, 0, arena_bank, 0, &ops);
-}
-
-// One run's terminal error tail, in the layout `get_run_result` serves: the
-// bytes of a `SharedMemoryHeader` from its first error field to its end.
-std::vector<uint8_t> published_error_tail(int32_t orch_error_code) {
-    SharedMemoryHeader header{};
-    header.orch_error_code.store(orch_error_code, std::memory_order_relaxed);
-    const auto *bytes = reinterpret_cast<const uint8_t *>(&header) + SHARED_MEMORY_ERROR_TAIL_OFFSET;
-    return std::vector<uint8_t>(bytes, bytes + SHARED_MEMORY_ERROR_TAIL_BYTES);
+    return HostApi(nullptr, 0, arena_bank, 1, &ops);
 }
 
 ChipTensor make_tensor(std::vector<uint8_t> &storage, bool child_memory = false) {
@@ -430,6 +400,18 @@ protected:
         return rc != 0 ? rc : release_rc;
     }
 
+    void publish_error(int32_t code) {
+        SharedMemoryHeader header{};
+        header.orch_error_code.store(code, std::memory_order_relaxed);
+        const auto *bytes = reinterpret_cast<const uint8_t *>(&header) + SHARED_MEMORY_ERROR_TAIL_OFFSET;
+        static_assert(SHARED_MEMORY_ERROR_TAIL_BYTES <= sizeof(result_.payload));
+        std::memcpy(result_.payload, bytes, SHARED_MEMORY_ERROR_TAIL_BYTES);
+        result_.payload_bytes = SHARED_MEMORY_ERROR_TAIL_BYTES;
+        result_.published = 1;
+        api_.bind_run_result(result_);
+    }
+
+    DeviceRunResultRegion result_{};
     FakeHostApi fake_;
     HostApi api_ = make_host_api();
 };
@@ -627,9 +609,12 @@ TEST_F(TrbRuntimeTempBufferTest, SuccessfulValidateCopiesOnlyOutputTensor) {
     std::memset(runtime.tensor_leases_[0].dev_ptr, 0x2a, output.size());
 
     // A private diagnostic record cannot turn SDK success into a failure.
-    fake_.run_result = published_error_tail(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL);
-    ASSERT_EQ(finish_run(runtime, 0), 0);
-    EXPECT_EQ(fake_.run_result_reads, 0);
+    publish_error(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL);
+    testing::internal::CaptureStderr();
+    const int rc = finish_run(runtime, 0);
+    const std::string diagnostic = testing::internal::GetCapturedStderr();
+    ASSERT_EQ(rc, 0);
+    EXPECT_EQ(diagnostic.find("orch_error_code="), std::string::npos);
     EXPECT_EQ(fake_.copy_from_count, 1);
     EXPECT_TRUE(std::all_of(output.begin(), output.end(), [](uint8_t value) {
         return value == 0x2a;
@@ -645,11 +630,9 @@ TEST_F(TrbRuntimeTempBufferTest, FailedExecutionReadsThisRunsPublishedSnapshot) 
     ArgDirection signature[1] = {ArgDirection::OUT};
 
     ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
-    // The run-owned channel, the only one a status may come from: the device
-    // folds this run's error tail into the region its own slot holds and
-    // publishes before its kernel returns, so the host reads it without a
-    // device transfer and without naming anything a later run could have reset.
-    fake_.run_result = published_error_tail(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL);
+    // A previous pipeline slot can already belong to a successor. Only
+    // this execution's bound region supplies the terminal snapshot.
+    publish_error(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL);
     // A different code in the shared header, so reading the wrong channel is a
     // wrong *value* here rather than an indistinguishable pass.
     auto *header = static_cast<SharedMemoryHeader *>(runtime.get_gm_sm_ptr());
@@ -667,7 +650,6 @@ TEST_F(TrbRuntimeTempBufferTest, FailedExecutionReadsThisRunsPublishedSnapshot) 
     EXPECT_EQ(
         diagnostic.find("orch_error_code=" + std::to_string(SIMPLER_ERROR_SCOPE_DEADLOCK) + " "), std::string::npos
     );
-    EXPECT_EQ(fake_.run_result_reads, 1);
     EXPECT_EQ(fake_.copy_from_count, 0);
     EXPECT_TRUE(runtime.tensor_leases_.empty());
     EXPECT_TRUE(std::all_of(output.begin(), output.end(), [](uint8_t value) {
@@ -702,7 +684,6 @@ TEST_F(TrbRuntimeTempBufferTest, FailedExecutionWithoutASnapshotKeepsItsExecutio
     const int rc = finish_run(runtime, -1);
     const std::string diagnostic = testing::internal::GetCapturedStderr();
     EXPECT_EQ(rc, 0);
-    EXPECT_EQ(fake_.run_result_reads, 1);
     EXPECT_NE(diagnostic.find("this run published no terminal record"), std::string::npos);
     EXPECT_EQ(diagnostic.find("simpler runtime failed:"), std::string::npos);
     EXPECT_EQ(fake_.copy_from_count, 0);
@@ -726,8 +707,8 @@ TEST_F(TrbRuntimeTempBufferTest, FailedExecutionTreatsAShortTerminalRecordAsNone
     // this runtime can read, so it reads as absent rather than being decoded at
     // whatever offsets happen to fit. Absent and unreadable are deliberately the
     // same outcome: neither yields a status of its own.
-    fake_.run_result = published_error_tail(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL);
-    fake_.run_result.pop_back();
+    publish_error(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL);
+    --result_.payload_bytes;
     auto *header = static_cast<SharedMemoryHeader *>(runtime.get_gm_sm_ptr());
     ASSERT_NE(header, nullptr);
     header->orch_error_code.store(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL, std::memory_order_relaxed);

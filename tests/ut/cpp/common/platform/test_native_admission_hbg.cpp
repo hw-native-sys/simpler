@@ -120,6 +120,12 @@ TEST_F(NativeAdmissionTest, RetainedImageIsCopiedAfterSlotAcquiresAnotherPacket)
 }
 
 namespace {
+void *prepared_heap_base(const Attempt &attempt) {
+    const auto &state = *static_cast<const NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+    const auto &prepared = state.active_execution ? state.active_execution->prepared : state.prepared_execution;
+    return prepared->prepared_use->resources()->heap_base();
+}
+
 class HeapLeaseRunner : public Runner {
 public:
     explicit HeapLeaseRunner(AdmissionMode mode) :
@@ -147,7 +153,7 @@ TEST_F(NativeAdmissionTest, OversizeGraphFailsBeforeHeapAllocationAndNextPrepare
     EXPECT_TRUE(oversized.consume_release());
     Attempt valid(runner, 0, 11);
     ASSERT_EQ(valid.prepare(), 0);
-    EXPECT_NE(runner.prepared_heap_base(0, 11), nullptr);
+    EXPECT_NE(prepared_heap_base(valid), nullptr);
     EXPECT_EQ(simpler_finalize_run(&runner, valid.storage), 0);
 }
 
@@ -308,12 +314,15 @@ TEST_F(NativeAdmissionTest, LateAbortCannotReleaseANewUnpublishedHeapLease) {
     Attempt peer(runner, 0, 10);
     ASSERT_EQ(peer.prepare(), 0);
     ASSERT_EQ(simpler_launch_run(&runner, peer.storage), 0);
-    const void *peer_heap = runner.prepared_heap_base(0, 10);
+    const void *peer_heap = prepared_heap_base(peer);
     ASSERT_NE(peer_heap, nullptr);
     ASSERT_EQ(runner.setup_static_arena(1, {0, 0, 1}, true, test_heap_capacity(), 0, 4096), 0);
     ASSERT_EQ(runner.pooled_heap_base(), peer_heap);
-    EXPECT_EQ(runner.prepared_heap_base(0, 10), peer_heap);
-    EXPECT_EQ(runner.prepared_heap_base(0, 11), nullptr);
+    EXPECT_EQ(prepared_heap_base(peer), peer_heap);
+    DeviceRunnerBase::NativeRunReservationRow reservation;
+    ASSERT_EQ(runner.snapshot_native_run_reservations(&reservation, 1), 1u);
+    EXPECT_EQ(reservation.owner, peer.storage);
+    EXPECT_EQ(reservation.prepared_heap_base, peer_heap);
     runner.enable_automatic_admission();
     ASSERT_EQ(runner.plan(1).phase, AutoAdmissionState::Phase::None);
     const NativeRunDescriptor previous{};
@@ -321,11 +330,11 @@ TEST_F(NativeAdmissionTest, LateAbortCannotReleaseANewUnpublishedHeapLease) {
     EXPECT_EQ(runner.heap_leases(), 2u);
     runner.release_heap_lease(1);
     EXPECT_EQ(runner.heap_leases(), 1u);
-    EXPECT_EQ(runner.prepared_heap_base(0, 10), peer_heap);
+    EXPECT_EQ(prepared_heap_base(peer), peer_heap);
     ASSERT_EQ(simpler_finalize_run(&runner, peer.storage), 0);
     EXPECT_EQ(runner.heap_leases(), 0u);
     EXPECT_EQ(runner.heap_allocations(), 1u);
-    EXPECT_EQ(runner.prepared_heap_base(0, 10), nullptr);
+    EXPECT_EQ(runner.snapshot_native_run_reservations(&reservation, 1), 0u);
 }
 
 TEST_F(NativeAdmissionTest, ReplacingSlotHeapLeaseKeepsFixedAllocation) {
@@ -1187,7 +1196,7 @@ TEST_F(NativeAdmissionTest, RetainedRunSharesDeviceWorkspaceAcrossSlots) {
     Attempt captured(runner, 1, 10031);
     capture_args(captured);
     ASSERT_EQ(captured.prepare(), 0);
-    EXPECT_EQ(runner.prepared_heap_base(1, 10031), heap0);
+    EXPECT_EQ(prepared_heap_base(captured), heap0);
     const auto publication = [](const Attempt &run) {
         return static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage)->runtime->prepared_publication();
     };
@@ -1206,9 +1215,9 @@ TEST_F(NativeAdmissionTest, RetainedRunSharesDeviceWorkspaceAcrossSlots) {
     Attempt reuse(runner, 0, 10032);
     capture_args(reuse);
     ASSERT_EQ(reuse.prepare(), 0);
-    EXPECT_EQ(runner.prepared_heap_base(0, 10032), heap0);
+    EXPECT_EQ(prepared_heap_base(reuse), heap0);
     EXPECT_EQ(runner.arena_region_backing(0, 2), image0);
-    EXPECT_EQ(runner.prepared_heap_base(1, 10031), heap0);
+    EXPECT_EQ(prepared_heap_base(captured), heap0);
     auto second = publication(reuse);
     ASSERT_NE(second, nullptr);
     EXPECT_EQ(first->device_target, second->device_target);
@@ -1238,9 +1247,9 @@ TEST_F(NativeAdmissionTest, CallerOwnedOrdinaryRunsReuseOneSlotBeforeEitherFinal
     auto *first_state = static_cast<NativeRunContext<DeviceRunnerBase> *>(first.storage);
     auto *second_state = static_cast<NativeRunContext<DeviceRunnerBase> *>(second.storage);
     std::weak_ptr<const PreparedRunResources> first_backing =
-        first_state->active_execution->prepared->prepared_resources;
+        first_state->active_execution->prepared->prepared_use->resources();
     std::weak_ptr<const PreparedRunResources> second_backing =
-        second_state->active_execution->prepared->prepared_resources;
+        second_state->active_execution->prepared->prepared_use->resources();
     control().stream_sync_rc = -4870;
     EXPECT_EQ(simpler_finalize_run(&runner, first.storage), -4870);
     EXPECT_FALSE(first_backing.expired());
@@ -1332,7 +1341,7 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageUsesRtsSnapshotThroughRepeatedReplay
         control().recording_active = false;
         (void)simpler_finalize_run(&runner, attempt.storage);
     });
-    const std::weak_ptr<const PreparedRunResources> backing = state->prepared_execution->prepared_resources;
+    const std::weak_ptr<const PreparedRunResources> backing = state->prepared_execution->prepared_use->resources();
     control().defer_async_copies = true;
     ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
     EXPECT_FALSE(std::any_of(control().deferred_copies.begin(), control().deferred_copies.end(), [&](auto &copy) {
@@ -1463,7 +1472,7 @@ TEST_F(NativeAdmissionTest, CapturePreparationAcquiresHeapAndSchedulerStorage) {
     attempt.args.tensor(0).address_space = AddressSpace::DEVICE;
     attempt.args.tensor(0).transfer = TensorTransfer::NONE;
     ASSERT_EQ(attempt.prepare(), 0);
-    EXPECT_NE(runner.prepared_heap_base(0, 7003), nullptr);
+    EXPECT_NE(prepared_heap_base(attempt), nullptr);
     EXPECT_EQ(runner.heap_leases(), 1u);
     if (std::strcmp(get_platform(), "a5sim") == 0) EXPECT_GT(runner.scheduler_capacity(0), 0u);
     ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
@@ -1503,7 +1512,7 @@ TEST_F(NativeAdmissionTest, RetainedCaptureHeapSurvivesEagerPrepareTrimAndFailed
     capture.args.tensor(0).address_space = AddressSpace::DEVICE;
     capture.args.tensor(0).transfer = TensorTransfer::NONE;
     ASSERT_EQ(capture.prepare(), 0);
-    void *heap = runner.prepared_heap_base(0, 7010);
+    void *heap = prepared_heap_base(capture);
     ASSERT_NE(heap, nullptr);
     std::memset(heap, 0x5a, 16);
     const std::array<unsigned char, 16> expected{0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a,
@@ -1527,7 +1536,7 @@ TEST_F(NativeAdmissionTest, RetainedCaptureHeapSurvivesEagerPrepareTrimAndFailed
     successor.args.tensor(0).address_space = AddressSpace::DEVICE;
     successor.args.tensor(0).transfer = TensorTransfer::NONE;
     ASSERT_EQ(successor.prepare(), 0);
-    EXPECT_EQ(runner.prepared_heap_base(0, 7012), heap);
+    EXPECT_EQ(prepared_heap_base(successor), heap);
     control().recording_active = true;
     ASSERT_EQ(simpler_submit_run_on_stream(&runner, successor.storage, &caller), 0);
     control().recording_active = false;
@@ -1537,7 +1546,7 @@ TEST_F(NativeAdmissionTest, RetainedCaptureHeapSurvivesEagerPrepareTrimAndFailed
     eager.args.tensor(0).address_space = AddressSpace::DEVICE;
     eager.args.tensor(0).transfer = TensorTransfer::NONE;
     ASSERT_EQ(eager.prepare(), 0);
-    EXPECT_EQ(runner.prepared_heap_base(0, 7013), heap);
+    EXPECT_EQ(prepared_heap_base(eager), heap);
     EXPECT_EQ(runner.heap_leases(), 3u);
     EXPECT_EQ(runner.heap_allocations(), 1u);
     EXPECT_EQ(std::memcmp(heap, expected.data(), expected.size()), 0)
@@ -1695,7 +1704,7 @@ TEST_F(NativeAdmissionTest, FailedCapturedHbgRtsSubmissionPreservesBackingThroug
     auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
     const auto publication = state->runtime->prepared_publication();
     ASSERT_NE(publication, nullptr);
-    const std::weak_ptr<const PreparedRunResources> backing = state->prepared_execution->prepared_resources;
+    const std::weak_ptr<const PreparedRunResources> backing = state->prepared_execution->prepared_use->resources();
     int caller;
 
     auto cleanup = RAIIScopeGuard([&] {

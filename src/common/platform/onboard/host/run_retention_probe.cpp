@@ -82,7 +82,7 @@ int run_retention_probe(
     *report = RunRetentionProbeReport{};
     DeviceRunnerBase::PreparedExecution &prepared = *active.prepared;
     const uint32_t slot = prepared.pipeline_slot;
-    const uint64_t epoch = prepared.identity.run_epoch;
+    const auto &result = prepared.kernel_args.run_result;
     if (want_successor && prepared_successor->pipeline_slot == slot) {
         LOG_ERROR("run_retention_probe: both runs name pipeline slot %u; the fixture needs two", slot);
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -222,12 +222,12 @@ int run_retention_probe(
     }
 
     // A cached result would bypass the device copy this test exercises.
-    if (RunRetentionProbePeer::result_read_status(runner, slot, epoch) != RunRecordRead::NotAttempted) {
+    if (runner.device_run_result_read_status(result) != RunRecordRead::NotAttempted) {
         LOG_ERROR("run_retention_probe: predecessor record was already read");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     const Clock::time_point read_start = Clock::now();
-    runner.read_device_run_result(slot, epoch);
+    runner.read_device_run_result(result);
     report->record_read_ns = elapsed_ns(read_start);
 
     if (want_successor) {
@@ -240,8 +240,8 @@ int run_retention_probe(
     const Clock::time_point decide_start = Clock::now();
     RunOutcomeEvidence evidence;
     evidence.boundaries = RunCompletionFence::Completion::Complete;
-    evidence.record_read = RunRetentionProbePeer::result_read_status(runner, slot, epoch);
-    evidence.terminal = runner.device_run_terminal(slot, epoch);
+    evidence.record_read = runner.device_run_result_read_status(result);
+    evidence.terminal = runner.device_run_terminal(result);
     const RunExecutionOutcome outcome = decide_run_execution(evidence);
     report->decision_ns = elapsed_ns(decide_start);
     report->execution_state = static_cast<int32_t>(outcome.state);

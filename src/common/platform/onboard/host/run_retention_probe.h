@@ -71,11 +71,6 @@ public:
         return runner.timeout_config_.stream_sync_timeout_ms;
     }
 
-    static RunRecordRead
-    result_read_status(const DeviceRunnerBase &runner, uint32_t pipeline_slot, uint64_t run_epoch) {
-        return runner.device_run_result_read_status(pipeline_slot, run_epoch);
-    }
-
     /**
      * Release whatever this arch makes a successor's launch wait for, using
      * `prepared`'s already-proven boundary completion.
@@ -94,13 +89,9 @@ public:
     /**
      * Make `prepared` the run this arch's ordinary drain will accept.
      *
-     * Both arches key poll and drain on the submitting run's own identity — a5
-     * on the run epoch its resource set records, a2a3 on the run's pointer — so
-     * a successor's launch takes nothing a predecessor needs and neither arch
-     * has anything to restore. The hook is kept because it is an arch question,
-     * not a settled property: an arch whose drain accepted only one run at a
-     * time would need it, and a fixture that stopped asking would silently
-     * depend on today's answer.
+     * A5 keeps progress on the prepared execution. A2/A3 tracks the run's
+     * pointer in the stream pair. Both retain the predecessor's drain state
+     * across a successor launch, so neither arch needs to restore ownership.
      */
     static void adopt_drain_ownership(DeviceRunnerBase &runner, const PreparedExecution &prepared);
 };

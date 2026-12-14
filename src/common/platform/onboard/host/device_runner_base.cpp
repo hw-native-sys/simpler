@@ -1790,15 +1790,6 @@ void *DeviceRunnerBase::acquire_pooled_gm_heap(uint32_t pipeline_slot, uint32_t 
     return arena.base();
 }
 
-void *DeviceRunnerBase::prepared_heap_base(uint32_t pipeline_slot, uint64_t run_epoch) const {
-    std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
-    for (const auto &entry : prepared_uses_) {
-        if (entry.identity.pipeline_slot == pipeline_slot && entry.identity.run_epoch == run_epoch)
-            return entry.use.resources()->heap_lease_.base;
-    }
-    return nullptr;
-}
-
 ScratchPool::Lease DeviceRunnerBase::take_heap_lease(uint32_t pipeline_slot) {
     std::lock_guard<std::mutex> lock(heap_lease_mutex_);
     if (pipeline_slot >= heap_leases_.size()) return {};
@@ -3933,22 +3924,12 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     device_timing_armed_.fill(false);
     if (abandon_device_resources) {
         std::lock_guard<std::mutex> lock(run_result_mu_);
-        run_result_storage_.clear();
+        for (const auto &result : outstanding_results_)
+            result->lease.abandon_after_reset();
+        outstanding_results_.clear();
         reported_pool_.abandon();
     } else {
-        int result_rc = 0;
-        {
-            std::lock_guard<std::mutex> lock(run_result_mu_);
-            for (auto &entry : run_result_storage_) {
-                result_rc = read_result_evidence(entry.second);
-                if (result_rc != 0) break;
-            }
-            // Keep every epoch until all evidence reads succeed, so retrying
-            // finalize can still reach an unobserved region.
-            if (result_rc == 0) run_result_storage_.clear();
-        }
-        capture(result_rc);
-        if (result_rc == 0) capture(reported_pool_.finalize());
+        capture(finalize_device_run_results());
     }
 
     // The AICore register-address tables are device constants committed once per
@@ -4189,30 +4170,15 @@ void DeviceRunnerBase::release_device_run_timing(uint32_t pipeline_slot) {
     device_timing_armed_[pipeline_slot] = false;
 }
 
-const uint8_t *
-DeviceRunnerBase::device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, size_t *bytes_out) const {
-    std::lock_guard<std::mutex> lock(run_result_mu_);
-    if (bytes_out != nullptr) *bytes_out = 0;
-    const auto it = run_result_storage_.find(run_epoch);
-    if (it == run_result_storage_.end() || it->second.pipeline_slot != pipeline_slot) return nullptr;
-    const DeviceRunResultRegion &region = it->second.region;
-    if (!device_run_result_published(region, run_epoch)) return nullptr;
-    if (bytes_out != nullptr) *bytes_out = region.payload_bytes;
-    return region.payload;
-}
-
 int DeviceRunnerBase::request_peer_cancel(const ActiveExecution &active) {
     if (!active.prepared) return PTO_RUNTIME_ERR_INVALID_STATE;
-    const auto &identity = active.prepared->identity;
+    const auto &result = active.prepared->kernel_args.run_result;
     std::lock_guard<std::mutex> lock(run_result_mu_);
-    const auto it = run_result_storage_.find(identity.run_epoch);
-    if (it == run_result_storage_.end() || it->second.pipeline_slot != identity.pipeline_slot ||
-        !it->second.initialized)
-        return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (!result || !result->lease.initialized()) return PTO_RUNTIME_ERR_INVALID_STATE;
     // Even a failed copy may have changed GM. Keep the allocation for retries
     // until last use, then discard it instead of handing the flag to a new run.
-    it->second.cancel_attempted = true;
-    auto *storage = static_cast<NativeInvocationResultStorage *>(it->second.lease.device_ptr);
+    result->cancel_attempted = true;
+    auto *storage = static_cast<NativeInvocationResultStorage *>(result->lease.device_ptr());
     const uint32_t requested = 1;
     return rtMemcpy(
         &storage->peer_cancel_requested, sizeof(requested), &requested, sizeof(requested), RT_MEMCPY_HOST_TO_DEVICE
@@ -4238,39 +4204,35 @@ int DeviceRunnerBase::ensure_device_run_result_region(
     }
     if (execution_mode_latch().is_kernel() && !dfx.diagnostics_any()) return 0;
     std::lock_guard<std::mutex> lock(run_result_mu_);
-    auto [it, inserted] = run_result_storage_.try_emplace(run_epoch);
-    RunResultStorage &storage = it->second;
-    if (inserted) {
-        storage.pipeline_slot = pipeline_slot;
-        bool free_failure = false;
-        const int acquire_rc = reported_pool_.acquire(
-            run_epoch, pipeline_slot, sizeof(NativeInvocationResultStorage), &storage.lease, &free_failure
-        );
-        if (acquire_rc != 0) {
-            // A nonnull output of a failed allocation stays owned by the pool
-            // and by this epoch, so the next prepare retries the checked free.
-            if (storage.lease.device_ptr == nullptr) run_result_storage_.erase(it);
-            // A failed free keeps its raw platform code in every mode; an
-            // allocation failure is the runtime's internal error in Program.
-            if (free_failure) return acquire_rc;
-            return execution_mode_latch().is_kernel() ? acquire_rc : PTO_RUNTIME_ERR_INTERNAL;
-        }
-        storage.initialized = storage.lease.initialized;
-    } else if (storage.pipeline_slot != pipeline_slot) {
-        return PTO_RUNTIME_ERR_INTERNAL;
+    auto &result = kernel_args.run_result;
+    if (!result || !result->lease.device_ptr()) {
+        auto fresh = std::make_shared<OnboardRunResult>(identity);
+        outstanding_results_.insert(fresh);
+        result = std::move(fresh);
+    } else if (result->pipeline_slot != pipeline_slot || result->publication_epoch != run_epoch) {
+        return PTO_RUNTIME_ERR_INVALID_STATE;
     }
-    if (!storage.initialized) {
+    bool free_failure = false;
+    const int acquire_rc =
+        reported_pool_.acquire(pipeline_slot, sizeof(NativeInvocationResultStorage), result->lease, &free_failure);
+    if (acquire_rc != 0) {
+        if (result->lease.device_ptr() == nullptr) {
+            outstanding_results_.erase(result);
+            result.reset();
+        }
+        // Checked frees preserve the platform status in both execution modes.
+        return free_failure || execution_mode_latch().is_kernel() ? acquire_rc : PTO_RUNTIME_ERR_INTERNAL;
+    }
+    if (!result->lease.initialized()) {
         // Cold initialization includes the independent replay-evidence tail.
         // A reused idle region preserves that tail instead of clearing it.
         const NativeInvocationResultStorage cold{};
-        const int rc = rtMemcpy(storage.lease.device_ptr, sizeof(cold), &cold, sizeof(cold), RT_MEMCPY_HOST_TO_DEVICE);
+        const int rc =
+            rtMemcpy(result->lease.device_ptr(), sizeof(cold), &cold, sizeof(cold), RT_MEMCPY_HOST_TO_DEVICE);
         if (rc != 0) return rc;
-        reported_pool_.mark_initialized(storage.lease);
-        storage.lease.initialized = true;
-        storage.initialized = true;
+        result->lease.mark_initialized();
     }
-    kernel_args.args.run_result_data_base = reinterpret_cast<uint64_t>(storage.lease.device_ptr);
-    kernel_args.args.run_result_epoch = run_epoch;
+    kernel_args.args.run_result_data_base = reinterpret_cast<uint64_t>(result->lease.device_ptr());
     return 0;
 }
 
@@ -4374,73 +4336,64 @@ uint64_t DeviceRunnerBase::arm_chip_swimlane_run_terminal_bank(uint64_t recordin
     return reinterpret_cast<uint64_t>(armed);
 }
 
-int DeviceRunnerBase::read_device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, bool failure_only) {
+int DeviceRunnerBase::read_device_run_result(const OnboardRunResultHandle &result, bool failure_only) {
+    if (!result) return 0;
     std::unique_lock<std::mutex> lock(run_result_mu_);
-    const auto it = run_result_storage_.find(run_epoch);
-    if (it == run_result_storage_.end() || it->second.pipeline_slot != pipeline_slot) return 0;
-    if (!it->second.initialized) return 0;
-    const auto decided = [&](const RunResultStorage &storage) {
-        if (storage.read == RunRecordRead::NotAttempted) return false;
-        // An ordinary observation can cache an early or failed copy after an
-        // SDK error. It does not consume the matched live notice's retry.
+    if (!result->lease.initialized()) return 0;
+    const auto decided = [&] {
+        if (result->read == RunRecordRead::NotAttempted) return false;
+        // An early SDK observation cannot consume a live notice's retry.
         if (!failure_only) return true;
-        return storage.read == RunRecordRead::Ok &&
-               device_run_result_terminal(storage.region, run_epoch).state != DeviceRunTerminalState::Undecided;
+        return result->read == RunRecordRead::Ok &&
+               device_run_result_terminal(result->region, result->publication_epoch).state !=
+                   DeviceRunTerminalState::Undecided;
     };
-    if (decided(it->second)) return it->second.transfer_rc;
-    const void *source = it->second.lease.device_ptr;
-    // Explicit observation owns the run. A live failure read holds a recovery
-    // pin until it publishes its verdict. Neither needs the result-table lock
-    // across a driver call that can block progress on unrelated epochs.
+    if (decided()) return result->transfer_rc;
+    const void *source = result->lease.device_ptr();
+    // The observer or recovery pin retains this allocation across the SDK
+    // call, so other executions can still make progress.
     lock.unlock();
     DeviceRunResultRegion region{};
     const int rc = rtMemcpy(&region, sizeof(region), source, sizeof(region), RT_MEMCPY_DEVICE_TO_HOST);
-    if (failure_only &&
-        (rc != 0 || device_run_result_terminal(region, run_epoch).state != DeviceRunTerminalState::Failed))
+    if (failure_only && (rc != 0 || device_run_result_terminal(region, result->publication_epoch).state !=
+                                        DeviceRunTerminalState::Failed))
         return rc;
     lock.lock();
-    const auto current = run_result_storage_.find(run_epoch);
-    if (current == run_result_storage_.end() || current->second.pipeline_slot != pipeline_slot) return rc;
-    RunResultStorage &storage = current->second;
-    if (decided(storage)) return storage.transfer_rc;
-    storage.region = region;
-    storage.transfer_rc = rc;
-    storage.read = storage.transfer_rc == 0 ? RunRecordRead::Ok : RunRecordRead::Failed;
-    if (storage.transfer_rc != 0) {
-        storage.region = DeviceRunResultRegion{};
-        LOG_WARN("rtMemcpy(run_result) D2H failed: %d", storage.transfer_rc);
-        ACL_LOG_ERROR_DETAIL(storage.transfer_rc);
+    if (decided()) return result->transfer_rc;
+    result->region = rc == 0 ? region : DeviceRunResultRegion{};
+    result->transfer_rc = rc;
+    result->read = rc == 0 ? RunRecordRead::Ok : RunRecordRead::Failed;
+    if (rc != 0) {
+        LOG_WARN("rtMemcpy(run_result) D2H failed: %d", rc);
+        ACL_LOG_ERROR_DETAIL(rc);
     }
-    return storage.transfer_rc;
+    return rc;
 }
 
 DeviceRunnerBase::ResultRegionSnapshot
-DeviceRunnerBase::result_region_snapshot(uint64_t run_epoch, uint32_t pipeline_slot) const {
+DeviceRunnerBase::result_region_snapshot(const OnboardRunResultHandle &result) const {
     std::lock_guard<std::mutex> lock(run_result_mu_);
-    ResultRegionSnapshot snapshot;
-    const auto it = run_result_storage_.find(run_epoch);
-    if (it == run_result_storage_.end() || it->second.pipeline_slot != pipeline_slot) return snapshot;
-    snapshot.found = true;
-    snapshot.device_ptr = it->second.lease.device_ptr;
-    snapshot.initialized = it->second.initialized;
-    snapshot.retain_evidence = it->second.retain_evidence;
-    snapshot.evidence_observed = it->second.evidence_observed;
-    snapshot.observed_evidence = it->second.observed_evidence;
-    return snapshot;
+    if (!result || !result->lease.device_ptr()) return {};
+    return {
+        true,
+        result->lease.device_ptr(),
+        result->lease.initialized(),
+        result->retain_evidence,
+        result->evidence_observed,
+        result->observed_evidence
+    };
 }
 
-void DeviceRunnerBase::set_result_retain_evidence(uint64_t run_epoch, uint32_t pipeline_slot) {
+void DeviceRunnerBase::set_result_retain_evidence(const OnboardRunResultHandle &result) {
     std::lock_guard<std::mutex> lock(run_result_mu_);
-    auto result = run_result_storage_.find(run_epoch);
-    if (result != run_result_storage_.end() && result->second.pipeline_slot == pipeline_slot)
-        result->second.retain_evidence = true;
+    if (result) result->retain_evidence = true;
 }
 
-int DeviceRunnerBase::read_result_evidence(RunResultStorage &storage) {
-    if (!storage.initialized || !storage.retain_evidence || storage.evidence_observed) return 0;
+int DeviceRunnerBase::read_result_evidence(OnboardRunResult &storage) {
+    if (!storage.lease.initialized() || !storage.retain_evidence || storage.evidence_observed) return 0;
     NativeInvocationEvidence evidence;
     const auto *address =
-        static_cast<const uint8_t *>(storage.lease.device_ptr) + offsetof(NativeInvocationResultStorage, evidence);
+        static_cast<const uint8_t *>(storage.lease.device_ptr()) + offsetof(NativeInvocationResultStorage, evidence);
     const int read_rc = rtMemcpy(&evidence, sizeof(evidence), address, sizeof(evidence), RT_MEMCPY_DEVICE_TO_HOST);
     if (read_rc != 0) {
         LOG_WARN("rtMemcpy(run_result evidence) D2H failed: %d", read_rc);
@@ -4450,8 +4403,8 @@ int DeviceRunnerBase::read_result_evidence(RunResultStorage &storage) {
     storage.observed_evidence = evidence.read_after_exit();
     storage.evidence_observed = true;
     last_observed_result_region_.found = true;
-    last_observed_result_region_.device_ptr = storage.lease.device_ptr;
-    last_observed_result_region_.initialized = storage.initialized;
+    last_observed_result_region_.device_ptr = storage.lease.device_ptr();
+    last_observed_result_region_.initialized = storage.lease.initialized();
     last_observed_result_region_.retain_evidence = storage.retain_evidence;
     last_observed_result_region_.evidence_observed = true;
     last_observed_result_region_.observed_evidence = storage.observed_evidence;
@@ -4466,67 +4419,63 @@ int DeviceRunnerBase::read_result_evidence(RunResultStorage &storage) {
     return 0;
 }
 
-int DeviceRunnerBase::finish_result_release(RunResultStorage &storage) {
-    // The replay-evidence tail lives in this epoch's region, so it must be read
-    // before the pool reuses or frees the allocation. A failed read keeps the
-    // epoch and its region for the caller's retry.
-    const int evidence_rc = read_result_evidence(storage);
+int DeviceRunnerBase::finalize_device_run_results() {
+    std::lock_guard<std::mutex> lock(run_result_mu_);
+    // An unread replay tail keeps the entire set available for a close retry.
+    for (const auto &result : outstanding_results_) {
+        const int rc = read_result_evidence(*result);
+        if (rc != 0) return rc;
+    }
+    int first_error = 0;
+    for (auto it = outstanding_results_.begin(); it != outstanding_results_.end();) {
+        const int rc = reported_pool_.release((*it)->lease);
+        if (rc == 0) {
+            it = outstanding_results_.erase(it);
+        } else {
+            if (first_error == 0) first_error = rc;
+            ++it;
+        }
+    }
+    const int pool_rc = reported_pool_.finalize();
+    return first_error != 0 ? first_error : pool_rc;
+}
+
+int DeviceRunnerBase::release_device_run_result(const OnboardRunResultHandle &result, bool last_use_proved) {
+    if (!last_use_proved || !result) return 0;
+    std::lock_guard<std::mutex> lock(run_result_mu_);
+    if (!result->lease.device_ptr()) return 0;
+    const int evidence_rc = read_result_evidence(*result);
     if (evidence_rc != 0) return evidence_rc;
-    // A poisoned driver admits no per-resource free. The context retains the
-    // region until its verified reset or terminal quarantine path.
+    // A poisoned context retains the region until verified reset or quarantine.
     if (!can_accept_run()) return 0;
-    const bool reuse = !storage.retain_evidence && !storage.cancel_attempted;
-    const int rc = reported_pool_.release(storage.lease, true, reuse);
-    if (rc != 0) return rc;
-    run_result_storage_.erase(storage.lease.run_epoch);
-    return 0;
+    const bool reuse = !result->retain_evidence && !result->cancel_attempted;
+    const int rc =
+        reuse ? reported_pool_.recycle(result->pipeline_slot, result->lease) : reported_pool_.release(result->lease);
+    if (rc == 0) outstanding_results_.erase(result);
+    return rc;
 }
 
-int DeviceRunnerBase::release_device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, bool last_use_proved) {
+RunRecordRead DeviceRunnerBase::device_run_result_read_status(const OnboardRunResultHandle &result) const {
     std::lock_guard<std::mutex> lock(run_result_mu_);
-    const auto it = run_result_storage_.find(run_epoch);
-    if (it == run_result_storage_.end() || it->second.pipeline_slot != pipeline_slot) return 0;
-    if (!last_use_proved) return 0;
-    RunResultStorage &storage = it->second;
-    return finish_result_release(storage);
-}
-
-RunRecordRead DeviceRunnerBase::device_run_result_read_status(uint32_t pipeline_slot, uint64_t run_epoch) const {
-    std::lock_guard<std::mutex> lock(run_result_mu_);
-    const auto it = run_result_storage_.find(run_epoch);
-    if (it == run_result_storage_.end() || it->second.pipeline_slot != pipeline_slot)
-        return RunRecordRead::NotAttempted;
-    return it->second.read;
+    return result ? result->read : RunRecordRead::NotAttempted;
 }
 
 RunCompletionFence::Completion DeviceRunnerBase::observed_run_boundaries(const NativeRunIdentity &identity) const {
     return run_boundaries_observed_.observed(identity);
 }
 
-DeviceRunTerminal DeviceRunnerBase::device_run_terminal(uint32_t pipeline_slot, uint64_t run_epoch) const {
+DeviceRunTerminal DeviceRunnerBase::device_run_terminal(const OnboardRunResultHandle &result) const {
+    std::lock_guard<std::mutex> lock(run_result_mu_);
     DeviceRunTerminal undecided;
-    if (run_epoch == 0) {
-        undecided.reason = "run has no epoch";
-        return undecided;
-    }
-    if (pipeline_slot >= granted_run_resource_sets_) {
-        undecided.reason = "pipeline slot out of range";
-        return undecided;
-    }
-    switch (device_run_result_read_status(pipeline_slot, run_epoch)) {
-    case RunRecordRead::NotAttempted:
+    if (!result || result->read == RunRecordRead::NotAttempted) {
         undecided.reason = "no read taken for this run";
         return undecided;
-    case RunRecordRead::Failed:
+    }
+    if (result->read == RunRecordRead::Failed) {
         undecided.reason = "result read-back failed";
         return undecided;
-    case RunRecordRead::Ok:
-        break;
     }
-    std::lock_guard<std::mutex> lock(run_result_mu_);
-    const auto it = run_result_storage_.find(run_epoch);
-    if (it == run_result_storage_.end() || it->second.pipeline_slot != pipeline_slot) return undecided;
-    return device_run_result_terminal(it->second.region, run_epoch);
+    return device_run_result_terminal(result->region, result->publication_epoch);
 }
 
 int DeviceRunnerBase::ensure_device_wall_buffer(uint32_t pipeline_slot, KernelArgsHelper &kernel_args) {
@@ -4693,12 +4642,12 @@ int DeviceRunnerBase::prepare_caller_submission(void *owner, PreparedExecution &
     const uint32_t features = prepared.dfx.device_features(!dep_gen_host_graph_active());
     if (!execution_mode_latch().is_kernel() || (features != 0 && !prepared.diagnostic_window_open))
         return PTO_RUNTIME_ERR_UNSUPPORTED;
-    if (!prepared.prepared_resources || !prepared.streams.ready()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (!prepared.prepared_use || !prepared.streams.ready()) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (!caller_device_buffers_.retain_reference(owner, static_cast<uint64_t>(prepared.pipeline_slot) + 1))
         return PTO_RUNTIME_ERR_INVALID_STATE;
     prepared.caller_owns_submission = true;
     if (prepared.kernel_args.args.run_result_data_base != 0)
-        set_result_retain_evidence(prepared.identity.run_epoch, prepared.pipeline_slot);
+        set_result_retain_evidence(prepared.kernel_args.run_result);
     return 0;
 }
 
@@ -4717,11 +4666,11 @@ int DeviceRunnerBase::finish_caller_submission(ActiveExecution &active) {
             sync_stream_pair(prepared.streams.aicpu, prepared.streams.aicore) :
             aclrtSynchronizeStreamWithTimeout(prepared.caller_stream, timeout_config_.stream_sync_timeout_ms);
     if (rc != 0) return rc;
-    auto &storage = *prepared.prepared_resources->submission_;
+    auto &storage = *prepared.prepared_use->resources()->submission_;
     int retire_rc = storage.caller_order->end_external_use(prepared.identity);
     if (retire_rc == 0) retire_rc = storage.caller_order->retire(prepared.identity);
     if (retire_rc == 0) retire_rc = storage.fence->retire(prepared.identity);
-    if (retire_rc == 0) note_prepared_waits_consumed(prepared.identity);
+    if (retire_rc == 0) note_prepared_waits_consumed(prepared.prepared_use);
     return retire_rc;
 }
 
@@ -4730,10 +4679,6 @@ int DeviceRunnerBase::queue_run_entry(
 ) {
     return submission_storage_[prepared.pipeline_slot]->caller_order->fork(prepared.identity, sink, [&] {
         int rc = publish_for_launch(prepared.kernel_args, prepared.streams.aicpu, sink);
-        if (rc == 0 && prepared.kernel_args.args.run_result_data_base != 0) {
-            std::lock_guard<std::mutex> lock(run_result_mu_);
-            run_result_storage_.at(prepared.identity.run_epoch).initialized = true;
-        }
         if (rc == 0 && prepared.kernel_args.args.device_wall_data_base != 0) {
             device_timing_armed_[prepared.pipeline_slot] = true;
         }
@@ -4768,7 +4713,7 @@ int DeviceRunnerBase::retain_prepared_run_resources(
     if (streams_rc != 0) return streams_rc;
     std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
     const uint32_t slot = prepared.pipeline_slot;
-    if (slot >= run_image_stagings_.size() || prepared.prepared_resources) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (slot >= run_image_stagings_.size() || prepared.prepared_use) return PTO_RUNTIME_ERR_INVALID_STATE;
     std::vector<std::shared_ptr<ArenaRegion>> selected;
     std::vector<WorkspaceManager::BackingLease> leases;
     for (size_t i = 0; i < 3; ++i) {
@@ -4804,9 +4749,7 @@ int DeviceRunnerBase::retain_prepared_run_resources(
     if (scheduler_profile) cost.reported_bytes = scheduler_profile->device_capacity();
     {
         std::lock_guard<std::mutex> result_lock(run_result_mu_);
-        const auto result = run_result_storage_.find(prepared.identity.run_epoch);
-        if (result != run_result_storage_.end() && result->second.pipeline_slot == slot)
-            cost.reported_bytes += result->second.lease.bytes;
+        if (prepared.kernel_args.run_result) cost.reported_bytes += prepared.kernel_args.run_result->lease.bytes();
     }
     auto release_heap_on_fail = RAIIScopeGuard([&]() {
         if (heap_lease.valid() && heap_pool_) heap_pool_->release(heap_lease);
@@ -4835,7 +4778,7 @@ int DeviceRunnerBase::retain_prepared_run_resources(
     auto shared = prepared_shared_resources(*prepared.runtime, 0);
     if (scheduler_profile) shared.push_back(std::move(scheduler_profile));
     resources->retain_shared_resources(std::move(shared));
-    auto published = PreparedRunResources::publish_owner(resources);
+    auto use = std::make_shared<PreparedRunUse>(std::move(resources));
     prepared_uses_.reserve(prepared_uses_.size() + 1);
     prepared_resource_owners_.erase(
         std::remove_if(
@@ -4846,9 +4789,9 @@ int DeviceRunnerBase::retain_prepared_run_resources(
         ),
         prepared_resource_owners_.end()
     );
-    prepared_resource_owners_.push_back(published);
-    prepared_uses_.push_back({prepared.identity, PreparedRunUse(std::move(resources))});
-    prepared.prepared_resources = std::move(published);
+    prepared_resource_owners_.push_back(use->resources());
+    prepared_uses_.push_back(use);
+    prepared.prepared_use = std::move(use);
     run_resource_costs_[slot] = cost;
     return 0;
 }
@@ -4989,7 +4932,8 @@ int DeviceRunnerBase::prepare_caller_diagnostics(PreparedExecution &prepared) {
 }
 
 int DeviceRunnerBase::reclaim_caller_backing(PreparedExecution &prepared) {
-    if (const auto &resources = prepared.prepared_resources) {
+    if (prepared.prepared_use) {
+        const auto &resources = prepared.prepared_use->resources();
         // Preserve allocation identities across a failed free, after dropping the live leases.
         auto &backing = prepared.closing_backing;
         backing.reserve(resources->backing_.size() + 1);
@@ -4997,7 +4941,7 @@ int DeviceRunnerBase::reclaim_caller_backing(PreparedExecution &prepared) {
         if (resources->temporary_ && resources->temporary_->backing)
             backing.emplace_back(resources->temporary_->backing);
         prepared.closing_callable = resources->callable_;
-        prepared.prepared_resources.reset();
+        prepared.prepared_use.reset();
     }
     const int rc = reclaim_prepared_storage();
     return rc != 0 ? rc : workspace_.release_prepared_backing(prepared.closing_backing);
@@ -5055,24 +4999,26 @@ void DeviceRunnerBase::note_workspace_run_fact(const WorkspaceManager::Run &run,
     workspace_.note_run_fact(run, fact);
 }
 
-void DeviceRunnerBase::note_prepared_run_fact(const NativeRunIdentity &identity, WorkspaceManager::RunFact fact) {
+void DeviceRunnerBase::note_prepared_run_fact(
+    const std::shared_ptr<PreparedRunUse> &use, WorkspaceManager::RunFact fact
+) {
+    if (!use) return;
     std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
-    for (auto it = prepared_uses_.begin(); it != prepared_uses_.end(); ++it) {
-        if (!(it->identity == identity)) continue;
-        it->use.note(fact);
-        if (it->use.obligations_ended()) prepared_uses_.erase(it);
-        break;
-    }
+    use->note(fact);
+    release_settled_use_locked(use);
 }
 
-void DeviceRunnerBase::note_prepared_waits_consumed(const NativeRunIdentity &identity) {
+void DeviceRunnerBase::note_prepared_waits_consumed(const std::shared_ptr<PreparedRunUse> &use) {
+    if (!use) return;
     std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
-    for (auto it = prepared_uses_.begin(); it != prepared_uses_.end(); ++it) {
-        if (!(it->identity == identity)) continue;
-        it->use.note_waits_consumed();
-        if (it->use.obligations_ended()) prepared_uses_.erase(it);
-        break;
-    }
+    use->note_waits_consumed();
+    release_settled_use_locked(use);
+}
+
+void DeviceRunnerBase::release_settled_use_locked(const std::shared_ptr<PreparedRunUse> &use) {
+    if (!use->obligations_ended()) return;
+    const auto it = std::find(prepared_uses_.begin(), prepared_uses_.end(), use);
+    if (it != prepared_uses_.end()) prepared_uses_.erase(it);
 }
 
 bool DeviceRunnerBase::prepared_storage_in_use() const {
@@ -5416,7 +5362,7 @@ int DeviceRunnerBase::wait_run_fence(PreparedExecution &prepared) {
             run_boundaries_observed_.observed(prepared.identity)
         );
     }
-    if (rc != 0) (void)read_device_run_result(prepared.pipeline_slot, prepared.identity.run_epoch);
+    if (rc != 0) (void)read_device_run_result(prepared.kernel_args.run_result);
     return rc;
 }
 
@@ -5586,7 +5532,7 @@ int DeviceRunnerBase::poll_boundary_waits(const PreparedExecution &prepared) {
     const int rc = queued_waits_->discharge(prepared.identity, true, 0, false);
     if (rc != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
     if (queued_waits_->holds_reference_to(prepared.identity)) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
-    note_prepared_waits_consumed(prepared.identity);
+    note_prepared_waits_consumed(prepared.prepared_use);
     return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
 }
 
@@ -5633,7 +5579,7 @@ int DeviceRunnerBase::discharge_boundary_waits(const PreparedExecution &prepared
     const int rc = discharge_queued_waits(
         *queued_waits_, prepared.identity, boundaries_complete, timeout_config_.stream_sync_timeout_ms, ops
     );
-    if (rc == 0) note_prepared_waits_consumed(prepared.identity);
+    if (rc == 0) note_prepared_waits_consumed(prepared.prepared_use);
     return rc;
 }
 
@@ -6706,11 +6652,12 @@ bool DeviceRunnerBase::try_reserve_native_run(
     return false;
 }
 
-void DeviceRunnerBase::mark_native_run_prepared(const void *owner) {
+void DeviceRunnerBase::mark_native_run_prepared(const void *owner, const PreparedRunUse &use) {
     if (owner == nullptr) return;
     std::lock_guard<std::mutex> lk(native_run_mu_);
     for (NativeRunReservation &reservation : native_run_reservations_) {
         if (reservation.owner == owner) {
+            reservation.prepared_heap_base = use.resources()->heap_base();
             reservation.preparation_state = NativeRunPreparationState::Prepared;
             return;
         }
@@ -6737,8 +6684,12 @@ size_t DeviceRunnerBase::snapshot_native_run_reservations(NativeRunReservationRo
         const size_t claim = native_run_claim_index(reservation.owner);
         const bool holds_claim = claim < active_native_run_count_;
         rows[written] = NativeRunReservationRow{
-            reservation.owner, reservation.pipeline_slot, reservation.arena_bank,
-            holds_claim ? active_native_runs_[claim].identity.run_epoch : 0, holds_claim
+            reservation.owner,
+            reservation.pipeline_slot,
+            reservation.arena_bank,
+            holds_claim ? active_native_runs_[claim].identity.run_epoch : 0,
+            holds_claim,
+            reservation.prepared_heap_base
         };
         ++written;
     }

@@ -7,14 +7,26 @@ establish it, and what runs queued on the same streams may rely on.
 
 ## Initial publication of the run-result region
 
-Each live call retains its epoch's result region through observation,
-independently of its reusable execution slot. `RunResultStorage` keeps the call's
-read state and a `ReportedPool` lease: the run's finalize ends its internal
-lease, an external retain adds one, and the pool releases the region only when
-both are gone. Late observers never read the successor's result address.
-Sequential finalized calls can reuse the idle region, while overlapping
-observations or model references keep their own pool allocation until the last
-lease ends.
+Each onboard `KernelArgsHelper` holds its own optional `OnboardRunResult`.
+The result owns the host read state and a noncopyable device lease. Moving
+the helper transfers the result. Releasing the launch view leaves the result
+available for late observation, even after the execution slot is reused.
+`HostApi` reads only its bound host region. Without one it returns no
+payload. A slot lookup could return a successor's result. The A5 Calendar
+recovery callback holds the same result during device readback. The device
+epoch validates publication.
+
+The runner retains outstanding results for checked close, including those
+left by failed preparation cleanup. A bind that parks for resources precedes
+result allocation. After proof of last use the runner returns reusable
+storage to `ReportedPool`, which keeps at most one idle region. The pool also
+holds failed allocation outputs awaiting checked free on their originating slot.
+
+Context close first reads all required replay evidence. A read failure keeps
+every lease for retry. Once those reads succeed, each successful free retires
+its own lease. A failed free leaves the lease and its observed evidence with
+the call so a close retry can finish without repeating the read. Device reset
+invalidates the addresses and skips individual frees.
 
 Peer cancellation uses a host-written flag on a separate cache line in
 the live call's result storage. The A2/A3 TMR scheduler invalidates that line
@@ -123,6 +135,16 @@ launching the next call onto the idle lane. A successor may still prepare.
 Independent streams, caller-owned submissions and already launched successors
 keep their normal progress order.
 
+A5 Program Calendar submissions on the owned stream pair attach a fault watch
+to each prepared execution. Each registration has independent notice and
+readback deadlines, even when observations overlap on a reused slot. A recovery
+callback reads device state outside the recovery lock. Until it returns, polling
+defers retirement and blocking cleanup waits for that watch. A stream-wide SDK
+error also waits for pending watches on the pair. The observer retains its SDK
+result and a retired predecessor keeps its own physical completion proof.
+Shutdown joins the recovery worker and settles outstanding watches before
+releasing the device monitor.
+
 A still-unobserved call that the lane already rejects does not publish Program
 HOST outputs during finalization. The internal finalization operation receives
 that delivery decision before copyback, while retaining the call's actual native
@@ -149,6 +171,18 @@ The A3 stream-pair pool retains these same owners per selected pair.
 A5 retains its bootstrap streams for owned execution and its kernel-context
 streams for borrowed execution until runner teardown. Preparing a successor does not select
 or replace a stream.
+
+A5 keeps progress in `PreparedExecution::device_progress`. The lane publishes
+transitions with release stores and observers use acquire loads. Moving the
+execution transfers its progress and physical completion proof. Reusing a
+resource slot leaves the retired execution's proof available to its observer.
+
+A partial launch can require a drain while still `Enqueuing`. Only a
+`Submitted` execution with live resources queries its fences. A successful
+query publishes `DeviceComplete`, so a successor's stream abort cannot erase
+the predecessor's proof. Cleanup publishes `Drained` even on failure, and
+polling a drained execution checks `physical_complete`. Caller-owned
+submissions stay `Idle` because the caller observes completion.
 
 On an execution failure, an owned Program context keeps its bounded device drain
 and reset policy. A borrowed kernel context is poisoned without a device-wide

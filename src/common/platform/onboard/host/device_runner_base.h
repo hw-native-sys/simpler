@@ -99,7 +99,7 @@
 #include "host/queued_wait_discharge.h"
 #include "host/run_boundary_marks.h"
 #include "host/run_evidence_retention.h"
-#include "host/run_progress_slots.h"
+#include "host/run_progress.h"
 #include "host/run_resource_slots.h"
 #include "host/run_stream_pair.h"
 #include "host/run_completion_fence.h"
@@ -123,6 +123,27 @@ struct PreparedSubmissionStorage {
     std::unique_ptr<RunCompletionFence> fence;
     std::unique_ptr<RunCallerOrder> caller_order;
     void *device_wall{nullptr};
+};
+
+class CalendarFaultWatch;
+
+// Publication validation uses the device epoch. The slot only identifies
+// where the pool must retry a failed allocation's checked free.
+struct OnboardRunResult {
+    explicit OnboardRunResult(const NativeRunIdentity &identity) :
+        pipeline_slot(identity.pipeline_slot),
+        publication_epoch(identity.run_epoch) {}
+
+    const uint32_t pipeline_slot;
+    const uint64_t publication_epoch;
+    ReportedPool::Lease lease;
+    DeviceRunResultRegion region{};
+    RunRecordRead read{RunRecordRead::NotAttempted};
+    int transfer_rc{0};
+    bool retain_evidence{false};
+    bool cancel_attempted{false};
+    bool evidence_observed{false};
+    NativeInvocationEvidence::Snapshot observed_evidence{};
 };
 
 enum class SchedulerStorageKind;
@@ -279,7 +300,7 @@ public:
         bool independent_preparation = false, const NativeRunIdentity &identity = {}
     );
     /** Publish preparation only after its backing owner and resource plan are complete. */
-    void mark_native_run_prepared(const void *owner);
+    void mark_native_run_prepared(const void *owner, const PreparedRunUse &use);
     void release_native_run_reservation(const void *owner);
     void release_native_run_observation(const void *owner);
     bool owns_native_run_observation(const void *owner) const;
@@ -317,6 +338,8 @@ public:
         uint32_t arena_bank{0};
         uint64_t run_epoch{0};
         bool holds_claim{false};
+        // Trace-only address snapshot. This row holds no heap lease.
+        const void *prepared_heap_base{nullptr};
     };
 
     /**
@@ -851,7 +874,7 @@ public:
      * from the code a caller received.
      */
     void note_workspace_run_fact(const WorkspaceManager::Run &run, WorkspaceManager::RunFact fact);
-    void note_prepared_run_fact(const NativeRunIdentity &identity, WorkspaceManager::RunFact fact);
+    void note_prepared_run_fact(const std::shared_ptr<PreparedRunUse> &use, WorkspaceManager::RunFact fact);
 
     /**
      * Name the consumer region this thread's next workspace request serves.
@@ -1034,8 +1057,6 @@ public:
     void *acquire_pooled_runtime_arena(uint32_t arena_bank);
     /** The fixed pooled heap base, or nullptr when unpooled. */
     void *pooled_heap_base() const { return heap_pool_ ? heap_pool_->current_base() : nullptr; }
-    /** The pooled heap pinned by this prepared run, or nullptr before publication. */
-    void *prepared_heap_base(uint32_t pipeline_slot, uint64_t run_epoch) const;
     /** Release a pooled heap lease that no prepared resource took ownership of. */
     void release_heap_lease(uint32_t pipeline_slot);
     /** Hand the context heap block back to the workspace ledger. */
@@ -1243,72 +1264,18 @@ public:
     static uint64_t device_sys_cnt_frequency_hz() { return PLATFORM_PROF_SYS_CNT_FREQ; }
 
     /**
-     * This slot's last run's device-published result payload, or `nullptr` when
-     * that run published none.
+     * Explicit observation caches its transfer status and the diagnostic
+     * record through last use. A live fault probe can retry an inconclusive
+     * read and caches only a failure published by this execution.
      *
-     * `run_epoch` is the epoch of the run whose result is wanted: a region still
-     * holding an earlier run's epoch is reported as absent rather than returned,
-     * so a caller cannot read a predecessor's payload as this run's. `*bytes_out`
-     * receives the published length.
-     *
-     * Absent carries no verdict. A producer attaches a payload only to a
-     * failure, so a successful run, a run that reported no detail and a run
-     * that never reached its publish point — one the op-execute watchdog
-     * reaped, say — all read as absent here. This payload and the cached terminal
-     * describe diagnostic claims; the explicit stream observer supplies the
-     * execution verdict. Shared device state may already belong to a successor.
+     * The observer or recovery pin protects the allocation during the copy.
+     * Missing backing records no attempt and returns zero. A transfer failure
+     * remains distinct from missing or unpublished detail.
      */
-    const uint8_t *device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, size_t *bytes_out) const;
-
-    /**
-     * Copy this slot's result region into the host-side copy `device_run_result`
-     * and `device_run_terminal` read. Public wait/finalize requests this only
-     * for error detail after the stream observer fails. The live call retains
-     * its original result allocation independently of execution-slot reuse.
-     * The observer must retain that allocation until the transfer returns.
-     *
-     * Once a read is cached for an epoch, later calls reuse its bytes and
-     * transfer status. A failure-only probe can run before the streams drain.
-     * It caches only a failure published for this epoch and leaves an
-     * unsuccessful transfer or any other live snapshot uncached.
-     *
-     * Leaves the host copy empty when there is no region or the copy fails; a
-     * failed copy on an ordinary read is recorded as undecided. A slot with
-     * no region records no attempt.
-     *
-     * Returns the status the transfer itself reported for this run: zero when
-     * the bytes landed, when there was no region, and when no read is owned
-     * here. A non-zero answer is an error this host thread has already
-     * observed from the SDK. When the status is cached, later calls return
-     * that same value. Pair it with
-     * `device_run_result_read_status` rather than reading zero as proof a
-     * transfer happened.
-     */
-    int read_device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, bool failure_only = false);
-    int release_device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, bool last_use_proved);
-
-    /**
-     * What this slot's cached region says about the run whose epoch is
-     * `run_epoch`: succeeded, failed with the runtime's own signed code, or
-     * undecided with the reason.
-     *
-     * This interprets the cached record, not the explicit stream verdict. It
-     * does not say the device is healthy or the resources are retirable — a device
-     * can publish a failure and keep tearing down. Quiescence comes from the
-     * run's completion boundaries and its outstanding wait references.
-     */
-    DeviceRunTerminal device_run_terminal(uint32_t pipeline_slot, uint64_t run_epoch) const;
-
-    /**
-     * Which of the three read states this slot holds for `run_epoch`.
-     *
-     * The three answers are distinct evidence, which is why the caller gets
-     * them rather than a bool: a read that never happened, a copy that failed,
-     * and a copy that succeeded onto a region no run published into all leave
-     * the same empty bytes behind. A slot holding no region is the first of
-     * those, not the second — nothing was copied, so nothing was lost.
-     */
-    RunRecordRead device_run_result_read_status(uint32_t pipeline_slot, uint64_t run_epoch) const;
+    int read_device_run_result(const OnboardRunResultHandle &result, bool failure_only = false);
+    int release_device_run_result(const OnboardRunResultHandle &result, bool last_use_proved);
+    DeviceRunTerminal device_run_terminal(const OnboardRunResultHandle &result) const;
+    RunRecordRead device_run_result_read_status(const OnboardRunResultHandle &result) const;
     int stream_sync_timeout_ms() const { return timeout_config_.stream_sync_timeout_ms; }
     int peer_cancel_wait_timeout_ms() const { return stream_sync_timeout_ms(); }
 
@@ -1683,7 +1650,7 @@ public:
             num_aicore(other.num_aicore),
             launch_aicpu_num(other.launch_aicpu_num),
             kernel_args(std::move(other.kernel_args)),
-            prepared_resources(std::move(other.prepared_resources)),
+            prepared_use(std::move(other.prepared_use)),
             urma_report_source(std::exchange(other.urma_report_source, 0)),
             urma_report_target(std::exchange(other.urma_report_target, nullptr)),
             streams(std::exchange(other.streams, RunStreams{})),
@@ -1704,11 +1671,12 @@ public:
             aicore_retirement_attempted(std::exchange(other.aicore_retirement_attempted, false)),
             joinable_boundary(other.joinable_boundary),
             join(other.join),
-            physical_complete(other.physical_complete),
+            device_progress(std::move(other.device_progress)),
+            physical_complete(std::exchange(other.physical_complete, false)),
             retirement_diagnostics_rc(other.retirement_diagnostics_rc),
             retirement_device_rc(other.retirement_device_rc),
             scheduler_runtime_mode(other.scheduler_runtime_mode),
-            aicpu_fault_watch(std::exchange(other.aicpu_fault_watch, false)),
+            aicpu_fault_watch(std::move(other.aicpu_fault_watch)),
             aicpu_fault_sdk_rc(other.aicpu_fault_sdk_rc) {}
         PreparedExecution &operator=(PreparedExecution &&) = delete;
 
@@ -1732,7 +1700,7 @@ public:
         int num_aicore{0};
         int launch_aicpu_num{0};
         KernelArgsHelper kernel_args{};
-        std::shared_ptr<const PreparedRunResources> prepared_resources;
+        std::shared_ptr<PreparedRunUse> prepared_use;
         uint64_t urma_report_source{0};
         void *urma_report_target{nullptr};
         // Bound before publication under the execution claim, unchanged through
@@ -1785,13 +1753,14 @@ public:
          * decided at prepare would by then name a run that is gone.
          */
         NativeRunJoin join{};
+        RunProgress device_progress{};
         bool physical_complete{false};
         int retirement_diagnostics_rc{0};
         // Sticky device failure discovered during retirement, after the run
         // boundary completed. Later poll/wait calls must preserve this result.
         int retirement_device_rc{0};
         uint32_t scheduler_runtime_mode{0};
-        bool aicpu_fault_watch{false};
+        std::shared_ptr<CalendarFaultWatch> aicpu_fault_watch;
         int aicpu_fault_sdk_rc{0};
     };
 
@@ -1982,7 +1951,8 @@ public:
 
     /**
      * Prepare host-owned execution state without crossing the device launch
-     * boundary. The returned object owns everything needed by launch.
+     * boundary. On failure the caller can still own a partial preparation
+     * and must release its result through the checked rollback path.
      */
     virtual int prepare_execution(
         Runtime &runtime, const CallConfig &config, uint32_t pipeline_slot, const NativeRunIdentity &identity,
@@ -2284,7 +2254,7 @@ protected:
                 }
                 prepared.aicore_retirement_attempted = true;
             }
-            note_prepared_waits_consumed(prepared.identity);
+            note_prepared_waits_consumed(prepared.prepared_use);
         } else {
             const int poll_rc = poll_stream_pair_execution(active);
             if (poll_rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return poll_rc;
@@ -3129,6 +3099,7 @@ protected:
         bool permits_prepared_successor{false};
         bool independent_preparation{false};
         NativeRunPreparationState preparation_state{NativeRunPreparationState::Preparing};
+        const void *prepared_heap_base{nullptr};
         NativeRunIdentity identity{};
     };
     const std::shared_ptr<UrmaCommContext> urma_comm_ = std::make_shared<UrmaCommContext>();
@@ -3258,8 +3229,7 @@ protected:
     host::LoadAicpuOp load_aicpu_op_;
 
     MemoryAllocator mem_alloc_;
-    // Run-result regions keyed by run epoch, so a successor reusing the slot
-    // cannot inherit or overwrite an unobserved predecessor result.
+    // Only idle storage and deferred frees are shared between calls.
     ReportedPool reported_pool_{mem_alloc_};
 
     // The device allocations a caller minted through this context, and which
@@ -3379,15 +3349,13 @@ protected:
     mutable std::mutex prepared_storage_mutex_;
     std::vector<PreparedRunResources::RetiredRegion> retired_prepared_regions_;
     std::vector<std::shared_ptr<RetainedSchedulerStorage>> retired_prepared_schedulers_;
-    struct PreparedUseRecord {
-        NativeRunIdentity identity;
-        PreparedRunUse use;
-    };
-    std::vector<PreparedUseRecord> prepared_uses_;
-    // Registered published owners; internal use records never own this lifetime.
+    // Unsettled uses retain their backing even if the execution owner disappears.
+    std::vector<std::shared_ptr<PreparedRunUse>> prepared_uses_;
+    // External owners can still hold the backing after the last proof arrives.
     std::vector<std::weak_ptr<const PreparedRunResources>> prepared_resource_owners_;
     bool has_live_prepared_owners_locked() const;
-    void note_prepared_waits_consumed(const NativeRunIdentity &identity);
+    void note_prepared_waits_consumed(const std::shared_ptr<PreparedRunUse> &use);
+    void release_settled_use_locked(const std::shared_ptr<PreparedRunUse> &use);
     int reclaim_prepared_storage();
     ArenaBank &arena_bank(uint32_t bank_id) { return *arena_banks_[bank_id]; }
 
@@ -3409,7 +3377,6 @@ protected:
      * commit phase. A runner with no per-set storage of its own leaves it empty.
      */
     struct ArchRunResourceStaging {
-        RunProgressSlots::Storage run_progress;
         RunStreamPair::Storage run_streams;
     };
 
@@ -3572,24 +3539,9 @@ protected:
     // Preparation cannot overwrite an armed slot. Failed publication leaves it
     // unarmed, so readback cannot misattribute a predecessor's timing.
     RunResourceSlots<bool> device_timing_armed_;
-    // Each live call owns its epoch's result lease and optional host read. The
-    // pool keeps one idle region for a sequential successor.
-    struct RunResultStorage {
-        uint32_t pipeline_slot{UINT32_MAX};
-        ReportedPool::Lease lease;
-        DeviceRunResultRegion region{};
-        RunRecordRead read{RunRecordRead::NotAttempted};
-        int transfer_rc{0};
-        bool initialized{false};
-        bool retain_evidence{false};
-        bool cancel_attempted{false};
-        bool evidence_observed{false};
-        // The run's own lease ends at finalize; each external retain adds one.
-        // The pool region stays owned until both are gone.
-        NativeInvocationEvidence::Snapshot observed_evidence{};
-    };
-    // Owned by the live call, independently of its reusable execution slot.
-    std::unordered_map<uint64_t, RunResultStorage> run_result_storage_;
+    // Keep every unreturned lease available for checked context close, including
+    // failed preparations whose native carrier has already been destroyed.
+    std::unordered_set<OnboardRunResultHandle> outstanding_results_;
     mutable std::mutex run_result_mu_;
     // The boundary completion each run's own drain or poll observed, retained
     // because the drain's cleanup retires the fence that could otherwise be
@@ -3655,7 +3607,7 @@ protected:
     bool pmu_enabled_{false};                                             // resolved from set_pmu_enabled()
     std::string output_prefix_{};                                         // diagnostic artifact root directory
 protected:
-    // Test-visible snapshot of one epoch's result region. Production callers
+    // Test-visible snapshot of one execution's result region. Production callers
     // reach the same state through the run-result API.
     struct ResultRegionSnapshot {
         bool found{false};
@@ -3665,23 +3617,28 @@ protected:
         bool evidence_observed{false};
         NativeInvocationEvidence::Snapshot observed_evidence{};
     };
-    ResultRegionSnapshot result_region_snapshot(uint64_t run_epoch, uint32_t pipeline_slot) const;
-    // The most recent evidence read, kept after its epoch is released so the
+    ResultRegionSnapshot result_region_snapshot(const OnboardRunResultHandle &result) const;
+    // The most recent evidence read, kept after its lease is released so the
     // observation remains inspectable. Test-visible; production reads the log.
     const ResultRegionSnapshot &last_observed_result_region() const { return last_observed_result_region_; }
-    void *idle_result_device_ptr() const { return reported_pool_.idle_device_ptr(); }
-    bool idle_result_initialized() const { return reported_pool_.idle_region_initialized(); }
-    void *pending_failed_result_device_ptr() const { return reported_pool_.pending_failed_device_ptr(); }
-    // Called under run_result_mu_; records that this epoch's evidence tail is
-    // worth reading even when the run is not a diagnostic recording.
-    void set_result_retain_evidence(uint64_t run_epoch, uint32_t pipeline_slot);
+    void *idle_result_device_ptr() const {
+        std::lock_guard<std::mutex> lock(run_result_mu_);
+        return reported_pool_.idle_device_ptr();
+    }
+    bool idle_result_initialized() const {
+        std::lock_guard<std::mutex> lock(run_result_mu_);
+        return reported_pool_.idle_region_initialized();
+    }
+    void *pending_failed_result_device_ptr() const {
+        std::lock_guard<std::mutex> lock(run_result_mu_);
+        return reported_pool_.pending_failed_device_ptr();
+    }
+    void set_result_retain_evidence(const OnboardRunResultHandle &result);
 
 private:
     int prepare_submission_slot_resources(uint32_t pipeline_slot);
-    // Called under run_result_mu_; no-op when the epoch has no unread evidence.
-    int read_result_evidence(RunResultStorage &storage);
-    // Called under run_result_mu_; releases the pool region once every lease
-    // has ended and the evidence has been read.
-    int finish_result_release(RunResultStorage &storage);
+    // Called under run_result_mu_; no-op when the call has no unread evidence.
+    int read_result_evidence(OnboardRunResult &storage);
+    int finalize_device_run_results();
     ResultRegionSnapshot last_observed_result_region_;
 };

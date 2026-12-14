@@ -48,6 +48,9 @@
 #include "runtime.h"
 #include "tensormap_and_ringbuffer/entry_args_codec.h"
 
+struct OnboardRunResult;
+using OnboardRunResultHandle = std::shared_ptr<OnboardRunResult>;
+
 /**
  * Query both streams that form one onboard run without waiting.
  *
@@ -150,6 +153,7 @@ struct KernelArgsHelper {
     KernelArgsHelper &operator=(const KernelArgsHelper &) = delete;
     KernelArgsHelper(KernelArgsHelper &&other) noexcept :
         args(other.args),
+        run_result(std::move(other.run_result)),
         allocator_(std::exchange(other.allocator_, nullptr)),
         runtime_image_(std::move(other.runtime_image_)),
         launch_metadata_(std::move(other.launch_metadata_)),
@@ -171,6 +175,8 @@ struct KernelArgsHelper {
     KernelArgsHelper &operator=(KernelArgsHelper &&) = delete;
 
     KernelArgs args;
+    // Observation can outlive the launch packet and its slot-owned views.
+    OnboardRunResultHandle run_result;
     MemoryAllocator *allocator_{nullptr};
 
     // RTS packets carry the descriptor for both modes. Shared-state backing is retained.
