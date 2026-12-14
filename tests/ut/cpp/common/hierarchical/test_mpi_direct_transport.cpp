@@ -183,6 +183,84 @@ TEST(MpiDirectTransport, RejectsHelloProfileAndSessionMismatch) {
     }
 }
 
+TEST(MpiDirectTransport, ExportLeaseCanRetireAfterRetainAndReleaseReplyTimeouts) {
+    auto hub = ready_hub();
+    auto transport = std::make_unique<MpiDirectTransport>(hub, WORKER_ID, 1.0, 0.01, true);
+    transport->expect_hello_ready();
+    RemoteL3Endpoint endpoint(WORKER_ID, SESSION_ID, "sim", std::move(transport));
+    constexpr auto control_name = remote_l3::ControlName::LEASE_L2_DEVICE_BUFFER;
+    // Buffer ID, generation, exact lease token, and retain flag.
+    std::vector<uint8_t> request(3 * sizeof(uint64_t) + 1);
+    request[0] = request[sizeof(uint64_t)] = 1;
+    request[3 * sizeof(uint64_t) - 1] = 0x80;
+    request.back() = 1;
+
+    auto complete_outbound = [&](uint64_t sequence) {
+        auto outgoing = hub->poll_outbound(0.0);
+        ASSERT_TRUE(outgoing.has_value());
+        auto frame = remote_l3::decode_frame(outgoing->frame);
+        auto control = remote_l3::decode_control(frame.payload.data(), frame.payload.size());
+        EXPECT_EQ(frame.header.sequence, sequence);
+        EXPECT_EQ(control.control_name, control_name);
+        EXPECT_EQ(control.command_bytes, request);
+        hub->complete_outbound(outgoing->ticket);
+    };
+    auto deliver_reply = [&](uint64_t sequence, int32_t error_code) {
+        remote_l3::ControlReplyPayload reply;
+        reply.sequence = sequence;
+        reply.control_name = control_name;
+        reply.error_code = error_code;
+        if (error_code != 0) reply.error_message = "late release failure";
+        hub->deliver(
+            MPI_RANK, MpiDirectTag::COMMAND_REPLY,
+            make_frame(remote_l3::FrameType::CONTROL_REPLY, sequence, remote_l3::encode_control_reply(reply))
+        );
+    };
+
+    EXPECT_THROW(endpoint.control_remote_domain(control_name, request), std::runtime_error);
+    ASSERT_FALSE(hub->terminal());
+    complete_outbound(1);
+    deliver_reply(1, 0);
+
+    request.back() = 0;
+    EXPECT_THROW(endpoint.control_remote_domain(control_name, request), std::runtime_error);
+    ASSERT_FALSE(hub->terminal());
+    complete_outbound(2);
+    deliver_reply(2, 1);
+    deliver_reply(3, 0);
+
+    EXPECT_TRUE(endpoint.control_remote_domain(control_name, request).empty());
+    complete_outbound(3);
+    EXPECT_FALSE(hub->terminal());
+}
+
+TEST(MpiDirectTransport, FreeRemoteBufferReplyTimeoutFailsTheTransport) {
+    auto hub = ready_hub();
+    auto transport = std::make_unique<MpiDirectTransport>(hub, WORKER_ID, 1.0, 0.01, true);
+    transport->expect_hello_ready();
+    RemoteL3Endpoint endpoint(WORKER_ID, SESSION_ID, "sim", std::move(transport));
+    constexpr auto control_name = remote_l3::ControlName::FREE_REMOTE_BUFFER;
+    // Worker ID, buffer ID, and generation in the control payload.
+    std::vector<uint8_t> request(sizeof(int32_t) + 2 * sizeof(uint64_t));
+    request[0] = WORKER_ID;
+    request[sizeof(int32_t)] = request[sizeof(int32_t) + sizeof(uint64_t)] = 1;
+
+    EXPECT_THROW(endpoint.control_remote_domain(control_name, request), std::runtime_error);
+    ASSERT_TRUE(hub->terminal());
+    EXPECT_NE(hub->terminal_error().find("timed out waiting for inbound frame"), std::string::npos);
+
+    auto outgoing = hub->poll_outbound(0.0);
+    ASSERT_TRUE(outgoing.has_value());
+    auto frame = remote_l3::decode_frame(outgoing->frame);
+    auto control = remote_l3::decode_control(frame.payload.data(), frame.payload.size());
+    EXPECT_EQ(control.control_name, control_name);
+    EXPECT_EQ(control.command_bytes, request);
+    hub->complete_outbound(outgoing->ticket);
+
+    EXPECT_THROW(endpoint.control_remote_domain(control_name, request), std::runtime_error);
+    EXPECT_THROW(hub->poll_outbound(0.0), std::runtime_error);
+}
+
 TEST(MpiDirectTransport, ProgressReplyExpiresAtItsDeadline) {
     auto hub = ready_hub();
     MpiDirectTransport transport(hub, WORKER_ID, 1.0, 1e-9);

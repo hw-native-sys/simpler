@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from .buffer import Buffer, BufferDescriptor, Tensor
 
 _CONTROL_FRAME = struct.Struct("<5Q")
+_MPI_ALLOC_REPLY = struct.Struct("<QQQQI")
+_MPI_LEASE_REQUEST = struct.Struct("<QQQB")
 # Native compute borrows use pipeline-slot IDs; external leases occupy the high-bit namespace.
 _EXTERNAL_BORROW_TOKEN_BASE = 1 << 63
 

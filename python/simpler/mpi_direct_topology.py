@@ -360,6 +360,12 @@ class MpiDirectTopology:
             sorted((spec for spec in self.executors if spec.parent_rank == rank), key=lambda spec: spec.worker_id)
         )
 
+    def worker_path(self, rank: int) -> str:
+        if rank == 0:
+            return f"L{self.controller_level}"
+        spec = self.executor_for_rank(rank)
+        return f"{self.worker_path(spec.parent_rank)}/L{spec.level}[{spec.worker_id}]"
+
     def device_members(self, executor: MpiDirectExecutorSpec) -> tuple[tuple[int, str, int], ...]:
         """Return (device id, host, global device rank) in logical worker order."""
         children = tuple(child for child in self.children_of(executor.rank) if child.level == 2)

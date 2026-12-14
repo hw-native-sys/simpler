@@ -980,6 +980,7 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
         "nested_mpi_chip": spec.level == 2 and spec.parent_rank != topology.controller_rank,
         "mpi_nested_python_subworkers": spec.level == 3
         and any(child.level == 0 for child in topology.children_of(spec.rank)),
+        "mpi_worker_path": topology.worker_path(spec.rank),
     }
     dispatch_registry, inner_handles, hook_state = startup_state or ({}, {}, None)
     cleanup_errors: list[BaseException] = []
