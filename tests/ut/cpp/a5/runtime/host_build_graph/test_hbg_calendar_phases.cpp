@@ -832,8 +832,19 @@ TEST(CalendarPhases, VectorGateCanCollectItsOwnPartialCubeReaders) {
         EXPECT_EQ(layout.collect_mask[3], available ? mask : 0U);
         EXPECT_EQ(layout.collect_mask[4], available ? mask : 0U);
         unsigned participants = 0;
-        for (const auto &cut : layout.partial)
-            if (cut.collect_cube == 3) ++participants;
+        for (uint32_t w = 0; w < layout.worker_count; ++w) {
+            for (uint32_t i = layout.indexes[w]; i < layout.indexes[w + 1]; ++i) {
+                const auto row = prepared.row(i);
+                const auto task = percounter_order_task_id(layout.rows[i].entry);
+                const bool receiver = layout.partial[i].collect_cube == 3;
+                if (receiver) ++participants;
+                if (!(row.flags & CALENDAR_ROW_AUX)) continue;
+                uint32_t action = receiver || (available && task == 3) ? CALENDAR_ROW_COLLECT : 0;
+                if (receiver && (w - 3) % 2 == 0 && (mask & (1U << ((w - 3) / 2)))) action |= CALENDAR_ROW_LOCAL_CUBE;
+                EXPECT_EQ(row.mix_delta & CALENDAR_ROW_ACTIONS, action);
+                EXPECT_EQ(calendar_resolve_row(row, 256, 512).mix_delta, row.mix_delta);
+            }
+        }
         EXPECT_EQ(participants, available ? 6U : 0U);
         EXPECT_EQ(layout.polls_task_fanins[4], !available);
         uint64_t cycles = 0;

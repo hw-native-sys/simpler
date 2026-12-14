@@ -74,8 +74,8 @@ bool evaluate_calendar_protocol(
             );
             if (kind != CalendarBarrierKind::Mix) continue;
             const auto next = prepared->row(i + 1);
-            protocol.late_exit_acquire =
-                next.mix_delta == 0 && next.wait_count == 0 && (next.flags & CALENDAR_EXEC_SEPARATE_INPUT) == 0;
+            protocol.late_exit_acquire = (next.flags & CALENDAR_EXEC_ZERO_MIX_DELTA) && next.wait_count == 0 &&
+                                         (next.flags & CALENDAR_EXEC_SEPARATE_INPUT) == 0;
         }
     }
     const CalendarEventLayout executable{layout.rows, layout.joins, layout.barrier_waits, rows};

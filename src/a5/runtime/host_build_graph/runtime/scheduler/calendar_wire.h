@@ -211,6 +211,15 @@ struct alignas(16) CalendarExecutionRow {
     uint16_t flags;
 };
 
+// Only auxiliary row ordinals have spare bits above their 28-bit payload.
+// Without CALENDAR_ROW_AUX, a compact join can use the same bits for peer ordinals.
+inline constexpr uint16_t CALENDAR_ROW_AUX =
+    CALENDAR_EXEC_ZERO_MIX_DELTA | CALENDAR_EXEC_FANIN | CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER;
+inline constexpr uint32_t CALENDAR_ROW_COLLECT = 1U << 28;
+inline constexpr uint32_t CALENDAR_ROW_LOCAL_CUBE = 1U << 29;
+inline constexpr uint32_t CALENDAR_ROW_ACTIONS = CALENDAR_ROW_COLLECT | CALENDAR_ROW_LOCAL_CUBE;
+static_assert(UINT32_MAX / sizeof(CalendarExecutionRow) < CALENDAR_ROW_COLLECT);
+
 inline constexpr uint32_t CALENDAR_WINDOW_SIZE = 12;
 
 #if defined(__CCE_AICORE__)
@@ -257,8 +266,7 @@ inline uint32_t calendar_inline_join(const CalendarLocalJoin &join, uint32_t lan
 
 inline CalendarExecutionRow calendar_resolve_row(CalendarExecutionRow row, uint32_t source, uint32_t binding) {
     row.dispatch_and_barriers += binding;
-    constexpr uint16_t helper = CALENDAR_EXEC_FANIN | CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER;
-    if (row.mix_delta != 0 && (row.mix_delta & CALENDAR_JOIN_TAG) == 0 && (row.flags & helper) == 0)
+    if (row.mix_delta != 0 && (row.mix_delta & CALENDAR_JOIN_TAG) == 0 && (row.flags & CALENDAR_ROW_AUX) == 0)
         row.mix_delta += source;
     return row;
 }
@@ -304,12 +312,9 @@ struct alignas(CALENDAR_PREFETCH_LINE_BYTES) CalendarDispatch {
     uint32_t extra_offset;
     uint64_t prefetch_word{0};
     uint32_t profile_task_id{0};  // Keep the L2 task identity on the binding cache line.
-    // Logical Cube contributors for a local return followed by Vector HWTS.
-    uint32_t collect_mask{0};
     CalendarWait inline_wait{};
 };
 
-static_assert(offsetof(CalendarDispatch, collect_mask) == 44);
 static_assert(offsetof(CalendarDispatch, inline_wait) == 48);
 
 inline constexpr uint32_t CALENDAR_DISPATCH_REPLICAS = 4;

@@ -137,8 +137,9 @@ uint32_t adjacent_input_release(
                (layout.partial.empty() || (layout.partial[index - 1].exit < 0 && layout.partial[index].entry < 0 &&
                                            layout.partial[index].prefix < 0 && !layout.partial[index].relay_token));
     };
-    if (!phase.allow_cross_group_handoffs || input.may_defer || !waits.has_inline_wait(task) ||
-        layout.has_entry(task) || (!layout.handoffs.empty() && layout.handoffs[task] != CalendarBarrierKind::None) ||
+    if ((!layout.partial.empty() && layout.partial[row].collect_cube >= 0) || !phase.allow_cross_group_handoffs ||
+        input.may_defer || !waits.has_inline_wait(task) || layout.has_entry(task) ||
+        (!layout.handoffs.empty() && layout.handoffs[task] != CalendarBarrierKind::None) ||
         !adjacent(row, indices[worker]) || !adjacent(owner, indices[worker - 1]))
         return 0;
     const auto u = percounter_order_task_id(rows[owner - 1].entry);
@@ -324,6 +325,18 @@ bool emit_template(
                     calendar_decode_barrier(tag, true, false) == CalendarBarrierKind::Mix) {
                     previous.dispatch_and_barriers |= CALENDAR_CUBE_LATE_RELEASE;
                     image.store(previous_offset, previous);
+                }
+            }
+            if (!result.collect_mask.empty()) {
+                if (cube && input.active_mask == 1 && result.collect_mask[task]) {
+                    if (!(flags & CALENDAR_EXEC_INPUT_FOLLOWER)) return false;
+                    mix_delta |= CALENDAR_ROW_COLLECT;
+                } else if (!cube && result.partial[i].collect_cube >= 0) {
+                    if (!(flags & CALENDAR_ROW_AUX)) return false;
+                    mix_delta |= CALENDAR_ROW_COLLECT;
+                    const auto cluster = calendar_detail::worker_cluster(clusters, worker);
+                    if (lane == 1 && (result.collect_mask[task] & (1u << cluster)))
+                        mix_delta |= CALENDAR_ROW_LOCAL_CUBE;
                 }
             }
             image.store(

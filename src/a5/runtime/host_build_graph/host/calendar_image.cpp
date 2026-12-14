@@ -317,8 +317,7 @@ bool build_range_calendar(
                 image.store(
                     offset,
                     CalendarDispatch{
-                        0, 0, 0, role_wait_offset, extra_offset, calendar_argument_prefetch_word(prefetch), global,
-                        tmpl.collect_mask.empty() || (role == 0 && task_input.is_mix) ? 0U : tmpl.collect_mask[task]
+                        0, 0, 0, role_wait_offset, extra_offset, calendar_argument_prefetch_word(prefetch), global
                     }
                 );
                 image.dispatches.push_back({offset, global, graph != nullptr, role, replica_stride});

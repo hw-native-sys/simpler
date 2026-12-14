@@ -648,7 +648,7 @@ static inline __attribute__((noinline)) __aicore__ bool percounter_stage_launch_
         if (offset + displacement + sizeof(CalendarDispatch) > bytes) return false;
         dc_preload(reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ uint8_t *>(base) + offset), 0);
     }
-    if (percounter_bind_window(base, rows, total, 0, false, window.calls, &window.first_prefetch, &cfg) != total)
+    if (percounter_bind_window(base, rows, total, 0, false, window.calls, &window.first_prefetch) != total)
         return false;
     window.calendar = header;
     window.lane = &lane;

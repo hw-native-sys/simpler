@@ -731,7 +731,8 @@ void plan_vector_collect(
         uint32_t next_worker = clusters;
         for (auto [w, i] : recipients[src]) {
             const auto t = id(i);
-            if (w != next_worker++ || source[t] != src || masks[t] || !tasks[t].barrier_resources_available) {
+            if (w != next_worker++ || source[t] != src || masks[t] || !tasks[t].barrier_resources_available ||
+                table.rows[i].local_join != CALENDAR_NO_JOIN) {
                 valid = false;
                 break;
             }

@@ -884,15 +884,8 @@ inline __aicore__ CalendarBarrierKind percounter_calendar_prefix(uint32_t tag, b
 inline constexpr uint16_t CALENDAR_COLLECT = 1U << 7;
 inline constexpr uint16_t CALENDAR_LOCAL_CUBE = 1U << 8;
 
-inline __aicore__ uint16_t percounter_collect_role(const LaneConfig &cfg, const __gm__ CalendarDispatch *dispatch) {
-#if defined(__CCE_AICORE__) && defined(__DAV_VEC__)
-    const auto mask = dispatch->collect_mask;
-    if (!mask) return 0;
-    const bool local = cfg.cluster_lane == 1 && ((mask >> cfg.cluster_index) & 1U);
-    return CALENDAR_COLLECT | (local ? CALENDAR_LOCAL_CUBE : 0);
-#else
-    return 0;
-#endif
+inline __aicore__ uint16_t percounter_collect_role(const __gm__ CalendarExecutionRow *row) {
+    return static_cast<uint16_t>((row->mix_delta & CALENDAR_ROW_ACTIONS) >> 21);
 }
 
 inline __aicore__ void percounter_publish_barrier_progress(
@@ -1115,7 +1108,6 @@ static inline __aicore__ uint32_t percounter_bind_window(
         const uint64_t block = row.block_index;
         const uint64_t blocks = row.block_count;
         uint64_t barriers = tag & ~CALENDAR_DISPATCH_OFFSET_MASK;
-        if (profile) barriers |= percounter_collect_role(*profile, binding);
         uint64_t peer = 0;
         if (!(row.flags & CALENDAR_EXEC_ZERO_MIX_DELTA)) {
             const uint32_t word = row.mix_delta;
@@ -1123,6 +1115,10 @@ static inline __aicore__ uint32_t percounter_bind_window(
             else peer = word;
         }
 #if defined(__DAV_VEC__)
+        else {
+            barriers |= percounter_collect_role(&row);
+        }
+
         // A shared MIX arrival can follow the previous call's output
         // fence when there is no intervening local or hardware wait.
         // Leave the separate startup path and its DONE credits intact.
@@ -1466,7 +1462,9 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
     uint64_t successor_prefetched_entry = 0;
     bool successor_arguments_prefetched = false;
     const auto load_mix_delta = [](const __gm__ CalendarExecutionRow *row, uint16_t flags) __aicore__ {
-        return (flags & CALENDAR_EXEC_ZERO_MIX_DELTA) != 0 ? 0U : row->mix_delta;
+        if (flags & CALENDAR_EXEC_ZERO_MIX_DELTA) return 0U;
+        const uint32_t raw = row->mix_delta;
+        return flags & CALENDAR_ROW_AUX ? raw & ~CALENDAR_ROW_ACTIONS : raw;
     };
     const auto successor_has_no_input_wait = [&]() __aicore__ {
         return call_prepared && next_metadata.mix_delta == 0 && next_metadata.wait_count == 0 &&
@@ -1844,7 +1842,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             if (prefix) {
                 percounter_publish_barrier_progress(
                     cfg, prefix_kind, CALENDAR_RELAY_PREFIX_SLOT, sequence_base + row_ordinal,
-                    percounter_collect_role(cfg, dispatch)
+                    (flags & CALENDAR_ROW_AUX) ? percounter_collect_role(row) : 0
                 );
                 percounter_confirm_l2_wait(cfg, barrier_begin, PercounterWaitSource::HardwareBarrier);
                 percounter_l2_interval<compact_l2>(
@@ -1855,7 +1853,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             }
             percounter_publish_barrier_progress(
                 cfg, entry_kind, CALENDAR_RELAY_ENTRY_SLOT, sequence_base + row_ordinal,
-                percounter_collect_role(cfg, dispatch)
+                (flags & CALENDAR_ROW_AUX) ? percounter_collect_role(row) : 0
             );
             // The row already carries the exact interval for a single HWTS wait.
             // With another input check, retain the separate HWTS event as well.
@@ -1990,7 +1988,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             ProfileScope profile_scope(cfg.scalar, ProfilePhase::Complete, entry);
             percounter_calendar_add(done_add_cmd);
 #if defined(__CCE_AICORE__) && defined(__DAV_CUBE__)
-            if ((flags & CALENDAR_EXEC_INPUT_FOLLOWER) && dispatch->collect_mask)
+            if ((flags & CALENDAR_EXEC_INPUT_FOLLOWER) && (row->mix_delta & CALENDAR_ROW_COLLECT))
                 set_intra_block(PIPE_FIX, CALENDAR_CUBE_TO_VECTOR);
 #endif
             if constexpr (!CheckDefer) {
@@ -2180,7 +2178,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 percounter_wait_calendar_barrier(kind);
                 percounter_publish_barrier_progress(
                     cfg, kind, CALENDAR_RELAY_EXIT_SLOT, sequence_base + row_ordinal,
-                    percounter_collect_role(cfg, dispatch)
+                    (flags & CALENDAR_ROW_AUX) ? percounter_collect_role(row) : 0
                 );
                 percounter_l2_interval<compact_l2>(cfg, PercounterTaskEventKind::HandoffWaitBarrier, entry, begin);
             }
