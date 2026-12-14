@@ -6,12 +6,9 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Network1 ST for the complete L4-to-L3 direct MPI path."""
+"""Simulated and Network1 scene tests for Direct MPI L4 worker trees."""
 
-import importlib.util
 import json
-import os
-import shutil
 import struct
 import sys
 from contextlib import contextmanager
@@ -25,7 +22,7 @@ from simpler.mpi_direct_topology import MpiDirectTopology, expand_l4_mpi_topolog
 from simpler.remote_l3_protocol import ControlName
 from simpler.startup_preparation import NodeStartupHook
 from simpler.task_interface import CallConfig, CommBufferSpec, CommDomainHandle, DataType, TaskArgs, TensorArgType
-from simpler.worker import RemoteCallable
+from simpler.worker import RemoteCallable, Worker
 
 from examples.workers.l4.global_tload_mixed_l3.main import (
     COUNT,
@@ -36,7 +33,7 @@ from examples.workers.l4.global_tload_mixed_l3.main import (
 )
 from simpler_setup import SceneTestLevel, scene_level
 
-from .main import _check_cleanup_reports, run
+from .main import ELEMENTS, NBYTES, REMOTE_ORCH_TARGET, _array, _build_chip_callable, _check_cleanup_reports, run
 
 
 class _CoexistingDomains:
@@ -250,16 +247,9 @@ def _cross_l3_domain_controller(context):
 @pytest.mark.platforms(["a2a3sim"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(2)
-def test_direct_mpi_cross_l3_global_domain(st_device_ids, tmp_path):
-    import _task_interface  # noqa: PLC0415
-
-    launcher = shutil.which("mpirun") or shutil.which("mpiexec")
-    if (
-        launcher is None
-        or importlib.util.find_spec("mpi4py") is None
-        or not hasattr(_task_interface, "_MpiDirectProgress")
-    ):
-        pytest.skip("Direct MPI requires an MPI-enabled build, launcher and mpi4py")
+@pytest.mark.direct_mpi
+def test_direct_mpi_cross_l3_global_domain(st_device_ids, tmp_path, require_mpi):
+    launcher = require_mpi(native=True)
     topology = {
         "controller_host": "127.0.0.1",
         "startup_timeout_s": 50,
@@ -278,8 +268,38 @@ def test_direct_mpi_cross_l3_global_domain(st_device_ids, tmp_path):
     }
     topology_path = tmp_path / "topology.json"
     topology_path.write_text(json.dumps(topology), encoding="utf-8")
-    assert launcher is not None
     _run_cross_l3_topology(topology_path, sys.executable, mpirun_path=launcher)
+
+
+@pytest.mark.platforms(["a2a3sim"])
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(1)
+@pytest.mark.direct_mpi
+def test_declarative_l4_starts_mpi_tree_and_writes_host_output(st_platform, st_device_ids, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    deployment = {"children": [{"device_ids": st_device_ids, "platform": st_platform}]}
+    with Worker(level=4, deployment=deployment) as worker:
+        chip = worker.register(_build_chip_callable(st_platform, "tensormap_and_ringbuffer"))
+        target = worker.register(RemoteCallable(REMOTE_ORCH_TARGET), workers=[0])
+        worker.init()
+
+        inputs = [worker.create_buffer(NBYTES) for _ in range(3)]
+        task = TaskArgs()
+        for index, (buffer, value) in enumerate(zip(inputs, (2.0, 3.0, 0.0))):
+            with buffer.host_view() as view:
+                view[:] = bytes(_array(value))
+            direction = TensorArgType.OUTPUT if index == 2 else TensorArgType.INPUT
+            task.add_tensor(buffer.tensor((ELEMENTS,), DataType.FLOAT32), direction)
+        _add_digest_scalars(task, bytes(chip.digest))
+
+        def graph(orch, _args, config):
+            orch.submit_next_level(target, task, config, worker=0)
+
+        config = CallConfig()
+        config.aicpu_thread_num = 2
+        worker.run(graph, config=config)
+        with inputs[2].host_view() as view:
+            assert bytes(view) == bytes(_array(5.0))
 
 
 def _run_cross_l3_topology(topology_path, python_executable, *, mpirun_path="mpirun"):
@@ -304,33 +324,23 @@ def _device_spec(device_ids) -> str:
     return ",".join(str(device_id) for device_id in device_ids)
 
 
-def _require_mpi_direct_network1_env() -> tuple[str, str, str]:
-    mpi_launcher = shutil.which("mpirun")
-    if mpi_launcher is None:
-        mpi_launcher = shutil.which("mpiexec")
-    if mpi_launcher is None:
-        pytest.skip("mpirun or mpiexec is not on PATH")
-    assert mpi_launcher is not None
-    if importlib.util.find_spec("mpi4py") is None:
-        pytest.skip("mpi4py is not installed")
-    local_ip = os.environ.get("NETWORK1_LOCAL_IP", "")
-    if not local_ip:
-        pytest.skip("NETWORK1_LOCAL_IP is required for the L4/rank-0 startup gate")
-    mpi_python = os.environ.get("NETWORK1_MPI_PYTHON", "")
-    if not mpi_python:
-        pytest.skip("NETWORK1_MPI_PYTHON is required on both MPI hosts")
-    return mpi_launcher, local_ip, mpi_python
-
-
 @scene_level(SceneTestLevel.NETWORK1)
 @pytest.mark.platforms(["a2a3"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(2)
 @pytest.mark.network1_remote_device_count(2)
+@pytest.mark.direct_mpi
 def test_vector_add_mpi_direct_l3(
-    st_platform, st_device_ids, st_network1_peer, st_network1_remote_device_ids, st_network1_logs
+    st_platform,
+    st_device_ids,
+    st_network1_peer,
+    st_network1_remote_device_ids,
+    st_network1_logs,
+    require_mpi,
+    network1_mpi,
 ):
-    mpirun, local_ip, mpi_python = _require_mpi_direct_network1_env()
+    mpirun = require_mpi(native=True)
+    local_ip, mpi_python = network1_mpi
     remote_host, _daemon_port = st_network1_peer.endpoint.rsplit(":", 1)
     rc = run(
         local_host=local_ip,

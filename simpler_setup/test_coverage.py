@@ -65,28 +65,32 @@ def features(item, platform, environment):
     if environment == "torch_npu" and product != "kernel":
         raise ValueError(f"{item.nodeid}: framework consumers must declare Kernel")
     result = {"product": product, "runtime": runtimes.pop(), "mode": mode, "allowed_skip": None}
+    result["allowed_skip"] = declared_skip_reason(item, platform, environment)
+    return result
+
+
+def declared_skip_reason(item, platform, environment="default"):
     declarations = list(item.iter_markers("coverage_skip"))
+    if not declarations:
+        return None
     if len(declarations) > 1:
         raise ValueError(f"{item.nodeid}: conflicting skip exceptions")
-    if declarations:
-        marker = declarations[0]
-        reason = marker.kwargs.get("reason")
-        platforms = marker.kwargs.get("platforms")
-        if (
-            marker.args
-            or set(marker.kwargs) != {"reason", "platforms"}
-            or not isinstance(reason, str)
-            or not reason.strip()
-            or not isinstance(platforms, (list, tuple))
-            or not platforms
-            or any(p not in ("a2a3", "a5") for p in platforms)
-        ):
-            raise ValueError(f"{item.nodeid}: skip exception requires exact reason and explicit platforms")
-        if environment == "torch_npu":
-            raise ValueError(f"{item.nodeid}: framework skip exceptions are forbidden")
-        if platform in platforms:
-            result["allowed_skip"] = reason
-    return result
+    marker = declarations[0]
+    reason = marker.kwargs.get("reason")
+    platforms = marker.kwargs.get("platforms")
+    if (
+        marker.args
+        or set(marker.kwargs) != {"reason", "platforms"}
+        or not isinstance(reason, str)
+        or not reason.strip()
+        or not isinstance(platforms, (list, tuple))
+        or not platforms
+        or any(p not in ("a2a3", "a5") for p in platforms)
+    ):
+        raise ValueError(f"{item.nodeid}: skip exception requires exact reason and explicit platforms")
+    if environment == "torch_npu":
+        raise ValueError(f"{item.nodeid}: framework skip exceptions are forbidden")
+    return reason if platform in platforms else None
 
 
 def group(feature):
