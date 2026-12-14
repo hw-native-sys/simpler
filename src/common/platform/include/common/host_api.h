@@ -626,7 +626,7 @@ public:
     void bind_run_result(const DeviceRunResultRegion &region) noexcept { result_region_ = &region; }
 
     const void *run_result(size_t *bytes_out) const noexcept {
-        const bool published = result_region_ != nullptr && device_run_result_published(*result_region_, run_epoch_);
+        const bool published = result_region_ != nullptr && device_run_result_published(*result_region_);
         if (bytes_out != nullptr) *bytes_out = published ? result_region_->payload_bytes : 0;
         return published ? result_region_->payload : nullptr;
     }

@@ -153,7 +153,9 @@ TEST(HostApiTest, BoundRunnerSlotBankAndResultSurviveConcurrentCrossThreadCalls)
     HostApi api_a(&runner_a, kRunnerASlot, kRunnerABank, kPublication, &fake_ops());
     HostApi api_b(&runner_b, kRunnerBSlot, kRunnerBBank, kPublication, &fake_ops());
     DeviceRunResultRegion a{}, b{};
-    a.published = b.published = kPublication;
+    a.verdict = b.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
+    a.completion_code = b.completion_code = -1;
+    a.code_source = b.code_source = static_cast<uint32_t>(DeviceRunCodeSource::ThreadRc);
     a.payload_bytes = 1;
     b.payload_bytes = 2;
     api_a.bind_run_result(a);
@@ -218,7 +220,7 @@ TEST(HostApiTest, RunResultIsAbsentWhenTheBackendProvidesNoRegion) {
     EXPECT_EQ(bytes, 0u);
 }
 
-TEST(HostApiTest, MappedRunResultRequiresMatchingPublicationAndBoundedPayload) {
+TEST(HostApiTest, MappedRunResultRequiresCommittedFailureAndBoundedPayload) {
     const HostApiOps ops{};
     HostApi api(nullptr, 0, 0, 42, &ops);
     DeviceRunResultRegion region{};
@@ -227,9 +229,10 @@ TEST(HostApiTest, MappedRunResultRequiresMatchingPublicationAndBoundedPayload) {
     size_t bytes = 123;
     EXPECT_EQ(api.run_result(&bytes), nullptr);
     EXPECT_EQ(bytes, 0u);
-    region.published = 41;
+    region.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
     EXPECT_EQ(api.run_result(nullptr), nullptr);
-    region.published = 42;
+    region.completion_code = -1;
+    region.code_source = static_cast<uint32_t>(DeviceRunCodeSource::Header);
     EXPECT_EQ(api.run_result(&bytes), region.payload);
     EXPECT_EQ(bytes, 1u);
     region.payload_bytes = sizeof(region.payload) + 1;

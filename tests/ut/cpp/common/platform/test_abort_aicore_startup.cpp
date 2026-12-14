@@ -132,7 +132,7 @@ void rejected_launch(uint32_t mode, bool valid_base = true, bool reject_payload 
         for (auto &callback : callbacks)
             callback.join();
         core.join();
-        const auto terminal = device_run_result_terminal(result.result, report_epoch);
+        const auto terminal = device_run_result_terminal(result.result);
         if (terminal.state != DeviceRunTerminalState::Failed || terminal.code != -1) std::_Exit(27);
         if (!core_returned || finishes != 3 || runtime->get_workers()[0].aicore_done != 0) std::_Exit(24);
     }

@@ -78,10 +78,10 @@ def test_onboard_cache_maintenance_codegen(tmp_path, arch, needs_maintenance):
         ),
         (
             "publish_result",
-            "return aicpu_publish_run_terminal(address, 1, DeviceRunVerdict::Ok, 0, "
+            "return aicpu_publish_run_terminal(address, DeviceRunVerdict::Ok, 0, "
             "DeviceRunCodeSource::None, nullptr, 0);",
-            r"\b(?:ldar|stlr)\b",
-            0,
+            r"\bstlr\b",
+            1,
         ),
     ],
 )

@@ -146,9 +146,7 @@ public:
         // The simulator publishes this member's address to AICPU callbacks and HostApi.
         NativeInvocationResultStorage result_storage{};
         uint64_t result_region_base() noexcept { return reinterpret_cast<uint64_t>(&result_storage); }
-        DeviceRunTerminal terminal_result() const noexcept {
-            return device_run_result_terminal(result_storage.result, identity.run_epoch);
-        }
+        DeviceRunTerminal terminal_result() const noexcept { return device_run_result_terminal(result_storage.result); }
 
         NativeRunIdentity identity{};
         Runtime *runtime{nullptr};

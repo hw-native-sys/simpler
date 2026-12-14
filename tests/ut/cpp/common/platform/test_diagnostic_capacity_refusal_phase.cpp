@@ -297,7 +297,6 @@ public:
                 region.payload_bytes = sizeof(epoch);
                 std::memcpy(region.payload, &epoch, sizeof(epoch));
             }
-            region.published = epoch;
             if (clock_timing) device_phase_ns_[static_cast<int>(AicpuPhase::RunWall)] = 1000;
         }
         return drain_rc == 0 ? DrainOutcome::device_complete(0) : DrainOutcome::device_error(drain_rc, true);
@@ -832,14 +831,14 @@ TEST(DiagnosticCapacityRefusalPhaseTest, PeerCancellationFollowsThePreparedOwner
     ASSERT_EQ(simpler_poll_run(&run.runner, run.storage.handle()), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
     ASSERT_TRUE(run.state()->peer_cancel_sent);
     EXPECT_EQ(first.peer_cancel_requested, 1u);
-    EXPECT_EQ(first.result.published, run.state()->descriptor.run_epoch);
+    EXPECT_EQ(device_run_result_terminal(first.result).state, DeviceRunTerminalState::Succeeded);
 
     RuntimeStorage successor;
     ASSERT_EQ(run.prepare_successor(successor), 0);
     const auto *next = static_cast<NativeRunContext<SimDeviceRunnerBase> *>(successor.handle());
     const auto &second = next->prepared_execution->result_storage;
     EXPECT_NE(&first, &second);
-    EXPECT_EQ(second.result.published, 0u);
+    EXPECT_EQ(device_run_result_terminal(second.result).state, DeviceRunTerminalState::Undecided);
     EXPECT_EQ(second.peer_cancel_requested, 0u);
     ASSERT_EQ(simpler_launch_run(&run.runner, successor.handle()), 0);
     EXPECT_EQ(first.peer_cancel_requested, 1u);
@@ -847,7 +846,7 @@ TEST(DiagnosticCapacityRefusalPhaseTest, PeerCancellationFollowsThePreparedOwner
     ASSERT_EQ(simpler_wait_run_completion(&run.runner, successor.handle()), 0);
     EXPECT_EQ(run.finalize(), 0);
     EXPECT_TRUE(run.runner.native_runs_outstanding());
-    EXPECT_EQ(second.result.published, next->descriptor.run_epoch);
+    EXPECT_EQ(device_run_result_terminal(second.result).state, DeviceRunTerminalState::Succeeded);
     EXPECT_EQ(simpler_finalize_run(&run.runner, successor.handle()), 0);
     EXPECT_FALSE(run.runner.native_runs_outstanding());
 }

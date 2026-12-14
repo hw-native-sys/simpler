@@ -27,7 +27,7 @@
  * serializes access to leases and the pool with its result lock.
  */
 class ReportedPool {
-    enum class State { Cold, Initialized, AllocationFailed };
+    enum class State { Cold, Reused, Initialized, AllocationFailed };
     struct Region {
         void *device_ptr{nullptr};
         size_t bytes{0};
@@ -43,6 +43,7 @@ public:
 
         void *device_ptr() const { return region_.device_ptr; }
         size_t bytes() const { return region_.bytes; }
+        bool reused() const { return region_.state == State::Reused; }
         bool initialized() const { return region_.state == State::Initialized; }
         void mark_initialized() { region_.state = State::Initialized; }
         void abandon_after_reset() noexcept { region_ = {}; }
@@ -74,6 +75,7 @@ public:
         }
         if (idle_.device_ptr != nullptr) {
             region = std::exchange(idle_, {});
+            if (region.state == State::Initialized) region.state = State::Reused;
             return 0;
         }
         void *ptr = nullptr;

@@ -1335,7 +1335,6 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
     const uint64_t trace_inv = prepared_state->trace_inv;
     const uint64_t trace_hid = prepared_state->trace_hid;
     assert(trace_inv != 0);
-    observation_region.published = descriptor.run_epoch;
     observation_region.verdict = static_cast<uint32_t>(DeviceRunVerdict::Ok);
     if (scenario == "failed-record-success" || scenario == "error-record-error" || retired_error) {
         observation_region.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
@@ -1345,7 +1344,10 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
     } else if (scenario == "missing-record-success" || scenario == "program-output" || scenario == "unknown-stop") {
         observation_region = DeviceRunResultRegion{};
     } else if (scenario == "stale-record-success") {
-        observation_region.published = descriptor.run_epoch + 1;
+        observation_region.verdict = static_cast<uint32_t>(DeviceRunVerdict::None);
+        observation_region.completion_code = -100;
+        observation_region.code_source = static_cast<uint32_t>(DeviceRunCodeSource::Header);
+        write_diagnostic_error_tail<SharedMemoryHeader>(observation_region, 0);
     } else if (scenario == "malformed-record-success") {
         observation_region.completion_code = -100;
     }
@@ -1662,7 +1664,6 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     assert(first.rc == 0 && first.active != nullptr);
     if (stream_fails) {
         DeviceRunResultRegion region{};
-        region.published = first_id.run_epoch;
         region.verdict = static_cast<uint32_t>(DeviceRunVerdict::Ok);
         std::memcpy(first_record, &region, sizeof(region));
     }
@@ -1978,7 +1979,6 @@ static void check_result_publication(bool has_caller, int failure_step) {
     assert(owner && !owner->lease.initialized());
     // The allocator's uninitialized bytes can even forge success for this call.
     DeviceRunResultRegion forged{};
-    forged.published = id.run_epoch;
     forged.verdict = static_cast<uint32_t>(DeviceRunVerdict::Ok);
     std::memcpy(owner->lease.device_ptr(), &forged, sizeof(forged));
     const int failed_copies = copies;

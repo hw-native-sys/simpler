@@ -92,7 +92,7 @@ private:
     Snapshot saved_{};
 };
 
-// The prefix keeps existing result readers and KernelArgs bindings unchanged.
+// KernelArgs binds the result prefix. Only its verdict is reset on lease reuse.
 // The tail must never be included in a replayed initialization upload.
 struct NativeInvocationResultStorage {
     DeviceRunResultRegion result{};
