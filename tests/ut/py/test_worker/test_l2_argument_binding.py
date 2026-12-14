@@ -285,6 +285,31 @@ def test_source_environment_change_refuses_before_identity_or_attachment(l2, mon
     assert calls[0].tensor(0).data == backing.base
 
 
+def test_native_storage_close_rechecks_use_after_lease_admission(l2, monkeypatch):
+    worker, _, frees = l2
+    chip = worker._chip_worker
+    chip._execution_environment = (os.getpid(), 1, 77, 0, True)
+    chip._adopt_device_storage = lambda *_: None
+    receipt = SimpleNamespace(live=True, inactive=False, release=lambda impl: impl.free(0x8000))
+    monkeypatch.setattr("simpler.buffer._StorageReceipt", lambda: receipt)
+    chip._validate_caller_stream = lambda stream: None
+    chip._submit_chip_run_direct = lambda *_, caller_stream: SimpleNamespace(wait=lambda timeout: True)
+    source = worker.register_device_storage(object(), address=0x8000, nbytes=64)
+    runs = []
+
+    def admit_run():
+        monkeypatch.setattr(chip, "_validate_execution_context", lambda: None)
+        runs.append(worker._submit_l2_locked(3, arguments(source), CallConfig(), caller_stream=7))
+
+    monkeypatch.setattr(chip, "_validate_execution_context", admit_run)
+    with pytest.raises(RuntimeError, match="in-flight"):
+        source.close()
+    assert len(runs) == 1 and not frees and not source.closed
+    runs[0].wait()
+    source.close()
+    assert frees == [0x8000]
+
+
 def test_source_wrap_reservation_precedes_mapping_and_unwinds_on_bind_failure(l2, monkeypatch):
     worker, calls, _ = l2
     backing = Buffer.wrap(address=0x8000, nbytes=64, location=worker.device_location)

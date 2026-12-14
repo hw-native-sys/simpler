@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Tests for CallConfig and ChipWorker state machine."""
 
+import contextlib
 import ctypes
 import json
 import logging
@@ -666,7 +667,57 @@ def kernel_symbol_runtime(tmp_path_factory):
                     """)
                 )
 
-        if shared_storage:
+        if shared_storage and borrowed:
+            with source.open("a", encoding="utf-8") as output:
+                output.write(
+                    textwrap.dedent("""
+                    #include "native_storage.h"
+                    #include <csignal>
+                    #include <unistd.h>
+                    static int references, refusal, interrupt_at;
+                    extern "C" void test_interrupt(int point) { interrupt_at = point; }
+                    static void interrupt_once(int point) {
+                        if (interrupt_at == point) {
+                            interrupt_at = 0;
+                            std::raise(SIGINT);
+                        }
+                    }
+                    static void *owner;
+                    static CallerStorageReleaseFn drop;
+                    static void *address;
+                    extern "C" int test_references() { return references; }
+                    extern "C" void test_refuse(int value) { refusal = value; }
+                    extern "C" void *test_storage(int generation, int device) {
+                        static SimplerNativeStorage storage;
+                        storage = {0x8000, 64, static_cast<uint64_t>(getpid()),
+                                   static_cast<uint64_t>(generation), device, &references,
+                                   [](void *p) noexcept { ++*static_cast<int *>(p); },
+                                   [](void *p) noexcept { --*static_cast<int *>(p); }};
+                        return &storage;
+                    }
+                    int device_adopt_caller_buffer_ctx(DeviceContextHandle, void *base, size_t logical,
+                            size_t physical, CallerStorageReleaseFn release, void *value) {
+                        if (refusal || owner || logical != 64 || physical != 64 ||
+                            base != reinterpret_cast<void *>(0x8000)) return -79;
+                        address = base; drop = release; owner = value;
+                        interrupt_once(1);
+                        if (interrupt_at == 3) {
+                            refusal = 1;
+                            interrupt_once(3);
+                        }
+                        return 0;
+                    }
+                    int device_free_caller_buffer_ctx(DeviceContextHandle, void *base) {
+                        if (refusal == 2) return -79;
+                        if (refusal || !owner || base != address) return PTO_RUNTIME_ERR_INVALID_STATE;
+                        int status = drop(owner, base);
+                        if (status == 0) owner = nullptr;
+                        interrupt_once(2);
+                        return status;
+                    }
+                """)
+                )
+        elif shared_storage:
             with source.open("a", encoding="utf-8") as output:
                 output.write(
                     "int device_adopt_caller_buffer_ctx(DeviceContextHandle, void *, size_t, size_t, "
@@ -714,6 +765,7 @@ def kernel_symbol_runtime(tmp_path_factory):
                 f'std::fprintf(stderr, "unexpected runtime leaf: {symbol}\\n"); std::abort(); }}\n'
                 for symbol in (*unused_symbols, *_KERNEL_LIFECYCLE_SYMBOLS)
                 if symbol not in missing
+                and not (shared_storage and borrowed and symbol == "device_free_caller_buffer_ctx")
                 and not (comm_admission and symbol in comm_symbols)
                 and not (memory and symbol in memory_symbols)
                 and not (progress and symbol in progress_symbols)
@@ -2124,7 +2176,10 @@ class TestPublicWorkerBorrowed:
             options = {"finalize_failures": options}
         budget = options.get("budget", 0)
         runtime = kernel_symbol_runtime(
-            borrowed=True, finalize_failures=options.get("finalize_failures", 0), workspace=bool(budget)
+            borrowed=True,
+            finalize_failures=options.get("finalize_failures", 0),
+            workspace=bool(budget),
+            shared_storage=options.get("storage", False),
         )
         observer = ctypes.CDLL(str(runtime))
         bins = SimpleNamespace(
@@ -2153,6 +2208,207 @@ class TestPublicWorkerBorrowed:
             observer.test_validation(0)
             observer.test_caller_validation(0)
             worker.close()
+
+    def test_invalid_native_storage_does_not_reserve_source(self, owner):
+        worker, _, _ = owner
+        with pytest.raises((TypeError, ValueError), match="capsule"):
+            worker.register_device_storage(object(), address=0x8000, nbytes=64)
+        Buffer.wrap(address=0x8000, nbytes=64, location=worker.device_location).close()
+
+    @pytest.fixture
+    def register_storage(self, owner):
+        worker, _, observer = owner
+        observer.test_storage.restype = ctypes.c_void_p
+        capsule = ctypes.pythonapi["PyCapsule_New"]
+        capsule.restype = ctypes.py_object
+        capsule.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+
+        def register(generation=77, device=0, size=64):
+            token = capsule(observer.test_storage(generation, device), b"simpler.NativeStorage", None)
+            return worker.register_device_storage(token, address=0x8000, nbytes=size)
+
+        return register
+
+    @pytest.mark.parametrize("owner", [{"storage": True}], indirect=True)
+    def test_native_storage_interrupted_adoption(self, owner, register_storage):
+        _, _, observer = owner
+        observer.test_interrupt(1)
+        with pytest.raises(KeyboardInterrupt):
+            register_storage()
+        assert observer.test_references() == 0
+        register_storage().close()
+        assert observer.test_references() == 0
+
+    @pytest.mark.parametrize("owner", [{"storage": True}], indirect=True)
+    @pytest.mark.parametrize("boundary", ["unlock", "return"])
+    @pytest.mark.parametrize("busy", [False, True])
+    def test_native_storage_interrupted_wrap_delivery(self, owner, register_storage, boundary, busy):
+        worker, _, observer = owner
+        source = worker.device_location._source
+        wrap_code = source.wrap.__func__.__code__
+        fired = False
+
+        def interrupt(frame, event, value):
+            nonlocal fired
+            if fired or frame.f_code is not wrap_code or source._lock.locked():
+                return
+            if boundary == "unlock":
+                if event != "c_return" or value != source._lock.__exit__:
+                    return
+            elif event != "return" or value is None:
+                return
+            fired = True
+            if busy:
+                observer.test_refuse(1)
+            signal.raise_signal(signal.SIGINT)
+
+        previous = sys.getprofile()
+        handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            try:
+                with pytest.raises(KeyboardInterrupt) as failure:
+                    sys.setprofile(interrupt)
+                    register_storage()
+            finally:
+                sys.setprofile(previous)
+                signal.signal(signal.SIGINT, handler)
+                observer.test_refuse(0)
+            assert fired
+            assert worker._active_ops == 0 and not worker._lease_depth
+            assert observer.test_references() == int(busy)
+            if busy:
+                assert isinstance(failure.value.__cause__, RuntimeError)
+                (identity,) = source._records
+                assert not source.live(identity)
+            replacement = register_storage()
+            assert observer.test_references() == 1
+            replacement.close()
+            assert observer.test_references() == 0
+        finally:
+            for identity in tuple(source._records):
+                source.close(identity)
+
+    @pytest.mark.parametrize("owner", [{"storage": True}], indirect=True)
+    @pytest.mark.parametrize("busy", [False, True])
+    def test_native_storage_interrupted_lease_exit(self, owner, register_storage, monkeypatch, busy):
+        worker, _, observer = owner
+        lease = worker._operation_lease
+
+        @contextlib.contextmanager
+        def interrupted(api, **kwargs):
+            with lease(api, **kwargs):
+                yield
+            if api == "register_device_storage":
+                if busy:
+                    observer.test_refuse(1)
+                raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_operation_lease", interrupted)
+            with pytest.raises(KeyboardInterrupt) as failure:
+                register_storage()
+        assert worker._active_ops == 0 and not worker._lease_depth
+        assert observer.test_references() == int(busy)
+        if busy:
+            assert isinstance(failure.value.__cause__, RuntimeError)
+            observer.test_refuse(0)
+        replacement = register_storage()
+        assert observer.test_references() == 1
+        replacement.close()
+        assert observer.test_references() == 0
+
+    @pytest.mark.parametrize("owner", [{"storage": True}], indirect=True)
+    def test_native_storage_interrupted_rollback_retries_on_registration(self, owner, register_storage):
+        worker, _, observer = owner
+        observer.test_interrupt(3)
+        with pytest.raises(KeyboardInterrupt) as failure:
+            register_storage()
+        assert isinstance(failure.value.__cause__, RuntimeError)
+        assert observer.test_references() == 1
+        with pytest.raises(ValueError, match="overlap"):
+            Buffer.wrap(address=0x8000, nbytes=64, location=worker.device_location)
+        observer.test_refuse(0)
+        replacement = register_storage()
+        assert observer.test_references() == 1
+        replacement.close()
+        assert observer.test_references() == 0
+
+    @pytest.mark.parametrize("owner", [{"storage": True}], indirect=True)
+    def test_native_storage_unconfirmed_release_blocks_reuse(self, owner, register_storage):
+        worker, _, observer = owner
+        source = register_storage()
+        observer.test_refuse(2)
+        with pytest.raises(RuntimeError, match="failed with code"):
+            source.close()
+        observer.test_refuse(0)
+        with pytest.raises(ValueError, match="released"):
+            source.to_descriptor()
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            source.close()
+        with pytest.raises(ValueError, match="overlap"):
+            register_storage()
+        assert observer.test_references() == 1
+        # Simulate the runtime's final sweep of the retained owner.
+        worker._chip_worker.free(0x8000)
+        source.close()
+        assert observer.test_references() == 0
+
+    @pytest.mark.parametrize("owner", [{"storage": True}], indirect=True)
+    def test_native_storage_interrupted_release(self, owner, register_storage):
+        worker, handle, observer = owner
+        source = register_storage()
+        args = TaskArgs()
+        args.add_tensor(Tensor(source, shapes=(4,), dtype=DataType.FLOAT32))
+        observer.test_interrupt(2)
+        with pytest.raises(KeyboardInterrupt):
+            source.close()
+        assert observer.test_references() == 0
+        with pytest.raises(ValueError, match="released"):
+            source.to_descriptor()
+        with pytest.raises(ValueError, match="released"):
+            worker.prepare_submission(handle, args, caller_stream=0x1234)
+        replacement = register_storage()
+        source.close()
+        assert observer.test_references() == 1
+        replacement.close()
+        assert observer.test_references() == 0
+
+    @pytest.mark.parametrize("owner", [{"storage": True}], indirect=True)
+    def test_native_storage_lifetime(self, owner, register_storage):
+        worker, _, observer = owner
+        register = register_storage
+        for invalid in ({"generation": 76}, {"device": 1}, {"size": 32}):
+            with pytest.raises(ValueError, match="storage"):
+                register(**invalid)
+        observer.test_refuse(1)
+        with pytest.raises(RuntimeError, match="adoption"):
+            register()
+        assert observer.test_references() == 0
+        observer.test_refuse(0)
+        source = register()
+        assert observer.test_references() == 1
+        observer.test_validation(-88)
+        with pytest.raises(ExecutionContextRefused):
+            source.close()
+        observer.test_validation(0)
+        assert not source.closed and observer.test_references() == 1
+        with pytest.raises(ValueError, match="overlap"):
+            register()
+        with pytest.raises(ValueError, match="overlap"):
+            Buffer.wrap(address=0x8010, nbytes=16, location=worker.device_location)
+        observer.test_refuse(1)
+        with pytest.raises(RuntimeError, match="in use"):
+            worker.release_buffer(source)
+        assert not source.closed and observer.test_references() == 1
+        observer.test_refuse(0)
+        worker.release_buffer(source)
+        assert observer.test_references() == 0
+        replacement = register()
+        assert source.identity != replacement.identity
+        source.close()
+        assert observer.test_references() == 1
+        replacement.close()
+        assert observer.test_references() == 0
 
     def test_init_and_source_identity_use_the_borrowed_environment(self, owner):
         worker, _, observer = owner

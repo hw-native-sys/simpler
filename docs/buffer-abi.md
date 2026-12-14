@@ -673,3 +673,38 @@ failed calls. The source context token is also invalidated after these errors.
 Such registrations remain unusable for close/reuse; discarding
 a handle or resetting the device is not reported as proof by this API. Worker
 close drains unawaited successful runs, but may also reset the device it owns.
+
+### Native storage owners
+
+`Worker.register_device_storage` adds a native lifetime to a direct L2 source
+on borrowed A2/A3 onboard contexts. Build the adapter against the same
+`src/common/worker/native_storage.h` as the extension. Supply a named
+`simpler.NativeStorage` capsule pointing to an immutable `SimplerNativeStorage`.
+The producer holds one live reference while the capsule exists. It guarantees
+the actual allocation, stable address, callback code lifetime and a unique
+context generation matching `Worker.init`. The Worker checks the process,
+device, generation, exact base and full byte count. Derive views from the
+returned Buffer; do not register an interior pointer or resize the backing.
+
+Registration retains an independent native reference. Rejected adoption drops
+that reference. Retain and release are infallible, thread-safe native operations;
+they must not call Python, take the GIL or reenter the allocator. The allocator
+counts the registered capacity in committed bytes. Full native borrow coverage
+of both runs is necessary but does not guarantee joined launch.
+
+Close the source in the current borrowed context after its last run retires,
+before closing the Worker. A busy release leaves the same registration available
+for retry. Successful release drops the Worker's reference. If it is the last
+reference, the producer's release callback may free the allocation. Retain a
+separate owner reference if the allocation must survive close.
+Each registration has a native receipt independent of its address. An interrupted
+registration rolls back by identity even if the source lock or operation lease
+exits before the caller receives the Buffer. If rollback is busy, the Worker holds
+the range without admitting uses and retries cleanup on overlapping registration.
+Release revokes submission before calling the allocator. Only a confirmed busy
+or context refusal restores use. After interruption, retry `close()` on the same
+handle: a completed release never frees the address again. An unconfirmed release
+blocks use and reuse until the native release callback confirms cleanup.
+Normal Worker teardown drains outstanding runs and sweeps remaining owners.
+Fatal device abandonment is not a release receipt; it can strand references
+rather than invoke callbacks on an unsafe device.
