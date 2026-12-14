@@ -799,6 +799,39 @@ inline bool build_static_calendar(
             // One nominal slot changes placement only. It adds no device wait.
             if (can_shift_vector_arm(tasks, tasks[id], sink)) slack[id] = 1;
         }
+        // When a Vector feeds several MIX branches and a parallel
+        // Cube wave that together fill the clusters, leave early Vector
+        // positions for their readers. A side join with an earlier Cube
+        // can instead overlap the next partial MIX.
+        for (uint32_t parent = 0; parent < tasks.size(); ++parent) {
+            if (tasks[parent].active_mask != 2 || tasks[parent].fanin_count != 1 ||
+                !tasks[parent].can_move_between_phases())
+                continue;
+            uint64_t occupied = 0;
+            uint32_t mixes = 0, cubes = 0;
+            for (auto child : successors[parent]) {
+                const auto &t = tasks[child];
+                if (!(t.active_mask & 1U) || t.fanin_count != 1 || t.sync_start || !t.can_move_between_phases() ||
+                    t.has_predicate)
+                    continue;
+                mixes += t.active_mask == 7;
+                cubes += t.active_mask == 1;
+                occupied += t.block_num;
+            }
+            if (mixes < 2 || !cubes || occupied != cluster_count) continue;
+            for (auto child : successors[parent]) {
+                const auto &tail = tasks[child];
+                if (tail.active_mask != 2 || tail.block_num >= tasks[parent].block_num || tail.sync_start ||
+                    !tail.can_move_between_phases() || tail.has_predicate)
+                    continue;
+                for (int32_t j = 0; j < tail.fanin_count; ++j) {
+                    const auto &sibling = tasks[tail.fanin_ids[j]];
+                    if (sibling.active_mask == 1 && sibling.fanin_count == 1 &&
+                        sibling.fanin_ids[0] == tasks[parent].fanin_ids[0])
+                        slack[child] = 1;
+                }
+            }
+        }
         // A group of parallel Vector branches with narrow tails can fit
         // together. Keep a full wave together before inserting unrelated
         // work between these producers and their short consumers.

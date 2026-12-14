@@ -958,6 +958,45 @@ TEST(CalendarPhases, TerminalVectorCanFollowACubeCutBeforeAFullMix) {
     }
 }
 
+TEST(CalendarPhases, VectorForkReleasesOnlyAnIndependentNarrowMix) {
+    // Two MIX producers (3 and 1 clusters) and one Cube producer
+    // fill a wave. V3 feeds both MIX2 and MIX5. A synchronized MIX2
+    // still needs the regular admission protocol.
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {2}, {3}, {4}, {5}, {3}, {7}, {5}, {3}, {9}, {2}};
+    const uint32_t masks[] = {7, 7, 2, 2, 7, 2, 7, 7, 2, 7, 1, 7, 1};
+    const int32_t counts[] = {5, 3, 9, 3, 3, 3, 5, 1, 1, 2, 1, 5, 1};
+    for (bool sync : {false, true}) {
+        auto tasks = cube_tasks(fanins);
+        for (size_t t = 0; t < tasks.size(); ++t) {
+            auto &v = tasks[t];
+            v.active_mask = masks[t];
+            v.is_mix = masks[t] == 7;
+            v.subtask_count = v.is_mix ? 3 : 1;
+            v.core_type_index = masks[t] == 2;
+            v.block_num = counts[t];
+            v.sync_start = t < 2 || t == 11 || (t == 9 && sync);
+            v.barrier_resources_available = true;
+        }
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        auto &phase = phases.front();
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(phase.tasks, 5, {}, &plan, {.stable_mix_blocks = true}));
+        range_calendar_detail::PreparedOrdinaryCalendar prepared;
+        ASSERT_TRUE(prepare_ordinary_calendar(phase, plan, 5, prepared));
+        const auto &layout = prepared.layout;
+        unsigned observers = 0;
+        for (size_t i = 0; i < layout.partial.size(); ++i) {
+            if (percounter_order_task_id(layout.rows[i].entry) != 9) continue;
+            if (layout.partial[i].relay_source == 5) ++observers;
+            if (!sync) EXPECT_EQ(layout.rows[i].local_join, CALENDAR_NO_JOIN);
+        }
+        EXPECT_EQ(observers, sync ? 0U : 2U);
+        uint64_t cycles = 0;
+        EXPECT_TRUE(evaluate_calendar_protocol(phase, 5, plan, {}, {}, &cycles, true, &prepared));
+    }
+}
+
 TEST(CalendarPhases, SynchronizedCubeConsumersNeedProofForEveryPreviousCall) {
     // t5 uses two Cubes. One previously ran t0. Release both from
     // the Vector cut at t2 only when t0 is an ancestor of t2.
