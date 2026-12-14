@@ -5,6 +5,9 @@ disabled. The manual ST defaults to one functional invocation with full
 integer checks. It skips warmups, timing reports, trace output and dependency
 export. It requires no PyPTO installation, model weights or external data.
 
+For one device, run the [single-card ST](../ds4_1_lowlat_1card/README.md)
+with packet and signal slots in local GM.
+
 ## What the test preserves
 
 The fixture comes from DSv4.1 Flash Lowlat on A5, batch 1, six tokens, 131072
@@ -56,11 +59,8 @@ preparation and execution.
 python -m simpler_setup.tools.scene_test_compile \
   tests/st/a5/host_build_graph/ds4_1_lowlat_2card \
   --platform a5 --runtime host_build_graph --manual only --require-pto-isa
-task-submit --device auto --device-num 2 --env TASKQUEUE_DEVICE_CONF --run '
-  bash .claude/skills/onboard-arch-precheck/check.sh a5 &&
-  python -m pytest tests/st/a5/host_build_graph/ds4_1_lowlat_2card \
-    --platform a5 --runtime host_build_graph --device "$TASK_DEVICE" --manual only -s
-'
+task-submit --device auto --device-num 2 --env TASKQUEUE_DEVICE_CONF \
+  --run 'echo "TASK_DEVICE=${TASK_DEVICE:?}" && bash .claude/skills/onboard-arch-precheck/check.sh a5 && python -m pytest tests/st/a5/host_build_graph/ds4_1_lowlat_2card --platform a5 --runtime host_build_graph --device "$TASK_DEVICE" --manual only -s'
 ```
 
 Default ST selection excludes this case. Add `--enable-chip-swimlane 2
@@ -82,12 +82,8 @@ python .claude/skills/dsv41-scheduler-benchmark/scripts/device_start_gate.py \
   --runtime-dir "$PWD/build/lib/a5/onboard" --output-dir "$LOWLAT_GATE"
 export LOWLAT_OUT="$PWD/outputs/lowlat-a1"
 task-submit --device auto --device-num 2 \
-  --env TASKQUEUE_DEVICE_CONF --env LOWLAT_GATE --env LOWLAT_OUT --run '
-    set -e
-    bash .claude/skills/onboard-arch-precheck/check.sh a5
-    python -m tests.st.a5.host_build_graph.ds4_1_lowlat_2card.measure run "$LOWLAT_OUT" \
-      --gate-runtime "$LOWLAT_GATE/runtime/a5/onboard" --rounds 5
-  ' &&
+  --env TASKQUEUE_DEVICE_CONF --env LOWLAT_GATE --env LOWLAT_OUT \
+  --run 'bash .claude/skills/onboard-arch-precheck/check.sh a5 && python -m tests.st.a5.host_build_graph.ds4_1_lowlat_2card.measure run "$LOWLAT_OUT" --gate-runtime "$LOWLAT_GATE/runtime/a5/onboard" --rounds 5' &&
 python -m tests.st.a5.host_build_graph.ds4_1_lowlat_2card.measure report "$LOWLAT_OUT"
 ```
 
