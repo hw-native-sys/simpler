@@ -1243,7 +1243,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         from simpler.remote_l3_protocol import decode_task_payload
 
         prefix = b"/tmp/remote-scope"
-        config = struct.pack("<8i", 5, 0, 1, 0, 0, 0, 1, 128) + struct.pack("<I", len(prefix)) + prefix
+        config = struct.pack("<9i", 5, 0, 1, 0, 0, 0, 1, 128, 1) + struct.pack("<I", len(prefix)) + prefix
         args = struct.pack("<IIII", 0, 0, 0, 0)
         wire = (b"\xab" * 32) + config + args
 
@@ -1252,6 +1252,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         assert payload.config.aicpu_thread_num == 5
         assert payload.config.enable_scope_stats is True
         assert payload.config.core_swimlane_ring_size_mib == 128
+        assert payload.config.calendar_pgo_mode == 1
         assert payload.config.output_prefix == prefix.decode()
 
     @pytest.mark.parametrize(
