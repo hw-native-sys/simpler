@@ -6830,6 +6830,7 @@ class Worker:
         self._last_rollback: dict[str, list[int]] | None = None
         self._hierarchical_start_mu = threading.Lock()
         self._hierarchical_start_cv = threading.Condition(self._hierarchical_start_mu)
+        self._sidecar_buffers: set[int] = set()
         # Device *execution* is one run at a time — the whole-run FIFO admits a
         # prepared successor but dispatches only the head — while how many runs
         # may be admitted at once is the depth the child backends negotiated.
@@ -16623,6 +16624,23 @@ class Worker:
         with self._operation_lease("create_buffer", allow_continuation=True):
             return self._create_buffer_locked(int(nbytes))
 
+    def _create_sidecar_buffer(self, nbytes: int) -> Buffer:
+        with self._operation_lease("sidecar_open"), self._hierarchical_start_cv:
+            if self._lifecycle is not _Lifecycle.READY:
+                raise RuntimeError("sidecar_open requires a live Worker")
+            buffer = self._create_buffer_locked(nbytes)
+            self._sidecar_buffers.add(int(buffer.identity.buffer_id))
+            return buffer
+
+    def _release_sidecar_buffer(self, buffer: Buffer) -> None:
+        try:
+            self.release_buffer(buffer)
+        finally:
+            # Once the service has stopped, native run retirement owns any
+            # remaining mapping debt and Worker.close() may recover it.
+            with self._hierarchical_start_cv:
+                self._sidecar_buffers.discard(int(buffer.identity.buffer_id))
+
     def _l2_import_registry(self) -> ImportRegistry:
         with self._registry_lock:
             if self._chip_import_registry is None:
@@ -18445,6 +18463,8 @@ class Worker:
         handles_to_drain: tuple[RunHandle, ...] = ()
         try:
             with self._hierarchical_start_cv:
+                if self._sidecar_buffers:
+                    raise BufferError("sidecars must close before Worker.close()")
                 if self._buffer_exports:
                     raise _buffer_export._ExternalExportsActive("external buffer exports must retire before close")
                 if self._forwarded_retirements or self._forwarded_retirement_active:

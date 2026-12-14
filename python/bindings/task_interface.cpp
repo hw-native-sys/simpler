@@ -2294,6 +2294,8 @@ BufferDescriptor decode_buffer_descriptor_wire(const uint8_t *raw, size_t size) 
 #define SIMPLER_BUILD_COMMIT ""
 #endif
 
+void bind_sidecar(nb::module_ &m);
+
 NB_MODULE(_task_interface, m) {
     m.doc() = "Nanobind bindings for task_interface (DataType, Buffer/Tensor wire ABI, ChipTensor, TaskArgs variants)";
 
@@ -5346,4 +5348,5 @@ NB_MODULE(_task_interface, m) {
         nb::arg("handle"), "Return fake-driver VA backing bytes for one native VMM record."
     );
     bind_worker(m);
+    bind_sidecar(m);
 }

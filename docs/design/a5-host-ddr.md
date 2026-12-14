@@ -153,6 +153,52 @@ Export carriers pin the actual Host mapping even when NumPy outlives a temporary
 Buffer's lifetime checks. Communication-domain mappings reuse export tracking but
 retain their own allocation and unlink ownership rules.
 
+## Asynchronous sidecar
+
+A local A5 L2 Worker can bind one sidecar epoch to one invocation. Use
+`simpler.sidecar.sidecar_open(worker, request_capacity, response_capacity)`
+as a context manager. Its `run(handle, service, prepare=..., config=...)`
+method supplies the ring as the first tensor, declared `INOUT` in the
+callable and passed to exactly one AICore producer. The optional
+`prepare(args)` callback appends the other arguments. The Host service
+receives the ring and uses `sidecar_take` and `sidecar_reply` on its service
+thread. Payloads are opaque bytes. An opcode and an application status are
+unsigned and signed 32-bit values, respectively.
+
+The AICore producer constructs `simpler::A5SidecarDevice` with the mapped
+address using `aicore/sidecar_device_a5.h` and calls its `sidecar_open` once.
+Tickets contain an epoch and a sequence starting at 1. The sequence selects
+one of two slots by its low bit. `sidecar_submit` returns `BUSY` if that slot
+still has an unconsumed request. The producer can wait for and consume its
+existing tickets before retrying. A timed submit on a full slot returns on
+cancellation or timeout because the producer owns the consume operation.
+Host take delivers requests in sequence order, and replies may complete in
+either order. After `sidecar_wait` returns
+`READY` or `FAILED`, the producer calls `sidecar_consume` to publish the
+acknowledgement and free the slot. A nonzero application status produces
+`FAILED` and still carries a response. A zero timeout polls once. Nonzero
+timeouts use nanoseconds on the Host and system-counter ticks on AICore.
+
+The layout uses little-endian 64-bit words. Each direction has dedicated
+payload storage and each slot has distinct 128-byte request, response and
+acknowledgement sectors. A separate Host-written sector carries cancellation.
+The A5 producer cleans each touched 64-byte request cache line with
+`dcci(CACHELINE_OUT)` and completes the writeback with a DDR barrier before
+publishing the request sequence with `st_dev`. It observes the response
+sequence and reads the response through `ld_dev`, with a DDR barrier
+between observation and payload. The Host uses acquire/release and platform
+memory barriers around the doorbells. The protocol supports concurrent Host access to these slots while
+the invocation holds the MAP use.
+
+Cancellation ends the epoch through a control word observed by bounded
+protocol polls. The service must return on cancellation and bound any work
+it performs between polls. `sidecar_close` cancels, waits for the invocation
+and service thread, then releases the registration and storage. A close
+timeout retains the storage for retry. If the runtime cannot prove device
+retirement, the Worker still owns the mapping and relies on its native
+recovery path. Close the sidecar before closing its Worker. A fresh open
+creates a new epoch, so tickets from earlier invocations cannot name its slots.
+
 ## L3 shared tables
 
 An L3 Worker owns complete ordinary Host Buffers. Each local A3 or A5 TMR child imports

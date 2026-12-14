@@ -11,6 +11,7 @@
 
 set(BINDING_SOURCES
     task_interface.cpp
+    sidecar_bind.cpp
 )
 
 list(TRANSFORM BINDING_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
@@ -52,6 +53,7 @@ target_compile_definitions(_task_interface PRIVATE
 )
 
 target_sources(_task_interface PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/common/platform/shared/host/sidecar_host.cpp
     ${CMAKE_SOURCE_DIR}/src/common/worker/chip_worker.cpp
     ${CMAKE_SOURCE_DIR}/src/common/worker/native_submission_state.cpp
     ${CMAKE_SOURCE_DIR}/src/common/worker/runtime_module.cpp

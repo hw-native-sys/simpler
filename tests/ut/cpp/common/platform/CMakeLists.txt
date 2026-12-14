@@ -99,6 +99,9 @@ endif()
 # Cases carrying production sources of their own
 # ---------------------------------------------------------------------------
 
+platform_single_case(test_sidecar_ring.cpp
+    SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/shared/host/sidecar_host.cpp)
+
 # Kernel-mode phase machine and restricted-vocabulary tables, table-driven with
 # fake ops: init/close balance, poison, sticky CLOSING with retry, and the
 # separate runtime-error vs teardown-error slots.
