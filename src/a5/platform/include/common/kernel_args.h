@@ -45,6 +45,7 @@
 #include "l0_profiling.h"
 
 inline constexpr bool PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE = false;
+inline constexpr bool PLATFORM_SUPPORTS_HBG_DEVICE_SNAPSHOT = true;
 
 // Forward declarations
 class Runtime;

@@ -14,7 +14,6 @@
 #include "runtime/rt.h"
 #include "acl/acl.h"
 #include "aicpu_loader/host/load_aicpu_op.h"
-#include "kernel_platform_ops.h"
 #include "platform_comm/comm.h"
 #include "run_retention_probe.h"
 #include <cstdio>
@@ -42,6 +41,7 @@ void release_provider_state() {
     for (void *stream : streams)
         std::free(stream);
     streams.clear();
+    control().registered_binaries.clear();
     control().bytes = 0;
 }
 }  // namespace native_admission_transport
@@ -57,7 +57,11 @@ int rtMalloc(void **out, uint64_t bytes, uint32_t, uint16_t) {
                         bytes > c.ceiling - c.bytes;
     if (failed && !c.allocation_failure_with_storage) return c.allocation_failure_rc;
     // Match the device allocator's alignment for real callable images.
-    if (posix_memalign(out, 64, bytes == 0 ? 1 : bytes) != 0) *out = nullptr;
+    if (c.reuse_once.first && c.reuse_once.second == bytes && !allocations.count(c.reuse_once.first)) {
+        *out = std::exchange(c.reuse_once.first, nullptr);
+    } else if (posix_memalign(out, 64, bytes == 0 ? 1 : bytes) != 0) {
+        *out = nullptr;
+    }
     if (*out != nullptr) std::memset(*out, 0, bytes);
     if (!*out) return -12;
     ++c.successful_allocations;
@@ -81,7 +85,7 @@ int rtFree(void *ptr) {
     if (it == allocations.end()) return ptr == nullptr ? 0 : -1;
     native_admission_transport::control().bytes -= it->second;
     allocations.erase(it);
-    std::free(ptr);
+    if (ptr != c.reuse_once.first) std::free(ptr);
     return 0;
 }
 int rtMallocHost(void **ptr, uint64_t bytes, uint16_t) {
@@ -104,11 +108,13 @@ int rtFreeHost(void *ptr) {
     std::free(ptr);
     return 0;
 }
-int rtMemcpyAsync(void *dst, uint64_t capacity, const void *src, uint64_t bytes, rtMemcpyKind_t kind, rtStream_t) {
+int rtMemcpyAsync(
+    void *dst, uint64_t capacity, const void *src, uint64_t bytes, rtMemcpyKind_t kind, rtStream_t stream
+) {
     auto &c = native_admission_transport::control();
-    if (c.defer_async_copies && kind == RT_MEMCPY_HOST_TO_DEVICE) {
+    if (c.defer_async_copies && (kind == RT_MEMCPY_HOST_TO_DEVICE || kind == RT_MEMCPY_DEVICE_TO_DEVICE)) {
         if (bytes > capacity || (bytes != 0 && (dst == nullptr || src == nullptr))) return -2;
-        c.deferred_copies.push_back({dst, src, static_cast<size_t>(bytes)});
+        c.deferred_copies.push_back({dst, src, static_cast<size_t>(bytes), kind, stream});
         return dst == c.failed_async_destination ? c.async_copy_rc : 0;
     }
     return rtMemcpy(dst, capacity, src, bytes, kind);
@@ -163,12 +169,9 @@ int rtStreamSynchronize(rtStream_t stream) {
     return control.stream_sync_rc;
 }
 int rtRegisterAllKernel(const rtDevBinary_t *, void **out) {
-    ++native_admission_transport::control().binary_register_calls;
-    *out = std::malloc(1);
-    return *out ? 0 : -12;
-}
-int rtUnregisterAllKernel(void *p) {
-    std::free(p);
+    auto &c = native_admission_transport::control();
+    ++c.binary_register_calls;
+    *out = &c.registered_binaries.emplace_back();
     return 0;
 }
 int rtKernelLaunchWithHandleV2(void *, uint64_t, uint32_t, rtArgsEx_t *, void *, rtStream_t, rtTaskCfgInfo_t *) {
@@ -178,6 +181,10 @@ const char *aclGetRecentErrMsg() { return "native admission CPU transport"; }
 int aclFinalize() { return 0; }
 static int default_context;
 static thread_local aclrtContext current_context = &default_context;
+int aclrtGetDevice(int32_t *out) {
+    *out = 0;
+    return ACL_SUCCESS;
+}
 int aclrtGetCurrentContext(aclrtContext *out) {
     *out = current_context;
     return 0;
@@ -248,6 +255,15 @@ int aclrtMemsetAsync(void *p, size_t capacity, int32_t value, size_t bytes, aclr
     if (++c.async_memset_calls == c.fail_async_memset) return -872;
     return aclrtMemset(p, capacity, value, bytes);
 }
+int aclrtMemcpyAsync(
+    void *dst, size_t capacity, const void *src, size_t bytes, aclrtMemcpyKind kind, aclrtStream stream
+) {
+    if (kind != ACL_MEMCPY_HOST_TO_DEVICE) return -2;
+    auto &c = native_admission_transport::control();
+    c.private_upload_streams.push_back(stream);
+    const int rc = rtMemcpyAsync(dst, capacity, src, bytes, RT_MEMCPY_HOST_TO_DEVICE, stream);
+    return rc != 0 ? rc : c.private_upload_rc;
+}
 int aclrtSetOpExecuteTimeOutV2(uint64_t wanted, uint64_t *actual) {
     auto &c = native_admission_transport::control();
     ++c.op_timeout_calls;
@@ -271,15 +287,17 @@ int aclmdlRICaptureThreadExchangeMode(aclmdlRICaptureMode *mode) {
     std::swap(current, *mode);
     return 0;
 }
-int aclmdlRICaptureGetInfo(aclrtStream, aclmdlRICaptureStatus *status, aclmdlRI *model) {
-    const auto &c = native_admission_transport::control();
+int aclmdlRICaptureGetInfo(aclrtStream stream, aclmdlRICaptureStatus *status, aclmdlRI *model) {
+    auto &c = native_admission_transport::control();
+    ++c.capture_queries;
     if (c.capture_info_rc != 0) return c.capture_info_rc;
     if (c.recording_invalidated) {
         *status = ACL_MODEL_RI_CAPTURE_STATUS_INVALIDATED;
         *model = nullptr;
         return 0;
     }
-    *status = c.recording_active ? ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE : ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+    const bool recording = c.recording_active || (c.recording_stream && stream == c.recording_stream);
+    *status = recording ? ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE : ACL_MODEL_RI_CAPTURE_STATUS_NONE;
     *model = nullptr;
     return 0;
 }
@@ -315,41 +333,6 @@ int LoadAicpuOp::LaunchBuiltInOp(rtStream_t stream, void *args, size_t bytes, in
     return c.registration_launch_rc;
 }
 }  // namespace host
-
-int initialize_private_workers(void *stream, void *workers, size_t bytes, int timeout_ms, bool &pending) {
-    if (!pending) {
-        std::memset(workers, 0, bytes);
-        pending = true;
-    }
-    const int rc = aclrtSynchronizeStreamWithTimeout(stream, timeout_ms);
-    if (rc == 0) pending = false;
-    return rc;
-}
-
-KernelContextOps make_onboard_kernel_context_ops() {
-    return {
-        nullptr,
-        [](void *, int *device) noexcept {
-            *device = 0;
-            return 0;
-        },
-        [](void *, void **context) noexcept {
-            return aclrtGetCurrentContext(context);
-        },
-        [](void *, void **stream) noexcept {
-            return rtStreamCreate(stream, 0);
-        },
-        [](void *, void *stream) noexcept {
-            return rtStreamDestroy(stream);
-        },
-        [](void *, void **event) noexcept {
-            return aclrtCreateEventExWithFlag(event, ACL_EVENT_SYNC);
-        },
-        [](void *, void *event) noexcept {
-            return aclrtDestroyEvent(event);
-        }
-    };
-}
 
 // The late-read hardware probe needs real stream-pair ownership. This transport
 // cannot retire that ownership; native admission/close uses the real base runner.

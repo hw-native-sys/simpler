@@ -22,7 +22,7 @@ using rtStream_t = void *;
 using rtError_t = int32_t;
 constexpr rtError_t RT_ERROR_NONE = 0;
 constexpr uint32_t RT_MEMORY_HBM = 0;
-enum rtMemcpyKind_t { RT_MEMCPY_HOST_TO_DEVICE = 1 };
+enum rtMemcpyKind_t { RT_MEMCPY_HOST_TO_DEVICE = 1, RT_MEMCPY_DEVICE_TO_DEVICE = 3 };
 
 extern "C" {
 rtError_t rtMalloc(void **ptr, uint64_t bytes, uint32_t type, uint16_t module_id);

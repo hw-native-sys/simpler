@@ -984,6 +984,7 @@ set(NATIVE_ADMISSION_SOURCES
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/aicore_pmu_lease.cpp
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/c_api_shared.cpp
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/device_runner_helpers.cpp
+    ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/kernel_platform_ops.cpp
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/device_phase_capture.cpp
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/run_retention_probe.cpp
     ${SIMPLER_SRC}/@arch@/platform/onboard/host/memory_allocator.cpp

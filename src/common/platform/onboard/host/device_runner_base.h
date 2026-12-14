@@ -1897,7 +1897,7 @@ public:
     int retain_prepared_run_resources(PreparedExecution &prepared, uint32_t arena_bank, int32_t callable_id = -1) {
         return retain_prepared_run_resources(prepared, RegionBanks{arena_bank, arena_bank, arena_bank}, callable_id);
     }
-    int prepare_caller_diagnostics(PreparedExecution &prepared);
+    int prepare_caller_resources(PreparedExecution &prepared);
     int reclaim_caller_backing(PreparedExecution &prepared);
     int close_caller_diagnostics(const void *owner, PreparedExecution &prepared);
     int prepare_caller_submission(void *owner, PreparedExecution &prepared);

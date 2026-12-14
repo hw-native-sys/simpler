@@ -426,6 +426,7 @@ static uint64_t acl_init_refs;
 static int acl_deinit_calls;
 static std::vector<void *> reset_allocations, reset_streams, reset_events;
 static std::vector<void *> destroyed_streams, observed_streams;
+static std::vector<void *> private_upload_streams;
 static void *timing_target;
 static const void *timing_source;
 static size_t timing_bytes;
@@ -705,6 +706,15 @@ extern "C" aclError aclrtMemsetAsync(void *dst, size_t capacity, int32_t value, 
     if (bytes > capacity) return -1;
     std::memset(dst, value, bytes);
     return 0;
+}
+extern "C" aclError
+aclrtMemcpyAsync(void *dst, size_t capacity, const void *src, size_t bytes, aclrtMemcpyKind kind, aclrtStream stream) {
+    // The registration stream is a test token. Keep its upload separate from
+    // the caller's recorded publication steps and their fault indices.
+    assert(stream != nullptr && !stale_stream(stream));
+    assert(kind == ACL_MEMCPY_HOST_TO_DEVICE && bytes > 0 && bytes <= capacity);
+    private_upload_streams.push_back(stream);
+    return rtMemcpy(dst, capacity, src, bytes, RT_MEMCPY_HOST_TO_DEVICE);
 }
 extern "C" aclError aclrtResetDevice(int32_t) {
     assert(owned_close_active);
@@ -2624,6 +2634,7 @@ static void check_retained_temporary_storage(bool grow) {
 static int check_capture_submission(bool borrowed, int fault) {
     owned_close_active = !borrowed;
     next_stream = next_event = submits = syncs = copies = 0;
+    private_upload_streams.clear();
     fail_at = sync_error = 0;
     capture = false;
     const auto allocations_before = live_allocations;
@@ -2659,6 +2670,11 @@ static int check_capture_submission(bool borrowed, int fault) {
     const auto prior_exchanges = capture_mode_exchanges;
     const auto prepare = borrowed ? simpler_prepare_caller_run : simpler_prepare_run;
     assert(prepare(&runner, storage, 1, &args, &config, &descriptor) == 0);
+    std::vector<void *> expected_uploads;
+    if (borrowed && std::strcmp(get_platform(), "a5") == 0 &&
+        std::strcmp(SIMPLER_RUNTIME_NAME, "host_build_graph") == 0)
+        expected_uploads.push_back(runner.kernel_execution_state().hidden_stream(KernelStreamKind::Aicpu));
+    assert(private_upload_streams == expected_uploads);
     assert(capture_mode_exchanges == prior_exchanges);
     assert(capture_mode == ACL_MODEL_RI_CAPTURE_MODE_GLOBAL);
     auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(storage);
@@ -2696,6 +2712,7 @@ static int check_capture_submission(bool borrowed, int fault) {
     fail_at = fault;
     const int rc = simpler_submit_run_on_stream(&runner, storage, caller);
     assert(rc == (fault == 0 ? 0 : -777));
+    assert(private_upload_streams == expected_uploads);
     assert(syncs == sync_count && force_resets + normal_reset_calls == resets);
     const int recorded_submits = submits;
     if (fault == 0) {

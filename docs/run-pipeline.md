@@ -52,23 +52,27 @@ their publication and complete device execution must not overlap. Retained
 preparations retain the heap through all future and in-flight model uses.
 
 During onboard HBG prepare, the Host packs the initial execution image for
-both Program and Kernel mode.
-RTS delivers the snapshot with the Kernel arguments. On each execution,
-including replay, AICPU restores the writable execution arena from this
-snapshot before scheduling. Runs that fit the current writable arena use the
-same device address across pipeline slots. Growth preserves any old allocation
-referenced by a run or a model. Prerequisite scheduler and graph-argument
-uploads execute in order on the launch stream. Eager execution and capture
-use the same delivery path. AICPU and AICore refer to the same Simpler-owned
-shared state. Scheduler notification and
-counter owners stay with the prepared execution after the Host image staging
-ends.
+both Program and Kernel modes. RTS always carries the runtime descriptor.
+Eager execution and capture use the same delivery rules.
 
-A5 appends the read-only Native Graph plan to the compact task image. On the
-ordinary resident path, the worker context points into the RTS copy of that plan.
-The scheduler also uses a writable device allocation for run control and ready
-queues. Ordered runs reuse that allocation while it fits. Runs whose scheduler
-state must be read back for profiling retain separate device storage.
+- With an A5 caller-owned [device snapshot](design/native-hbg-resource-reset.md),
+  prepare uploads the prerequisites and image body once on a private stream
+  and waits for completion. On eager execution and every replay, the caller
+  stream restores the prerequisites and then the body by D2D before the entry
+  fork. AICPU restores the 128-byte header from the RTS packet.
+- Otherwise the RTS packet carries the full image. Any prerequisites are
+  copied from pinned Host memory before the fork.
+
+Runs that fit the current writable arena use the same device address across
+pipeline slots. Growth preserves any allocation still referenced by a run or
+model. AICPU and AICore refer to the same Simpler-owned shared state.
+Scheduler notification and counter owners stay with the prepared execution
+after Host image staging ends.
+
+On A5, ordered prerequisite copies populate the Calendar tables and optional sample request
+in scheduler storage. AICPU assembles the executable lane calendars there
+before START. Ordered runs reuse that allocation while it fits. Runs whose
+scheduler state must be read back for profiling retain separate device storage.
 
 A2/A3 and A5 HBG use `CallConfig.runtime_env.ring_heap[0]` as the context heap capacity in
 bytes (a Python scalar broadcasts to all entries; HBG ignores entries 1–3).

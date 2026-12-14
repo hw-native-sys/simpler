@@ -62,6 +62,23 @@ The destroy callback itself only records the notification. When a live run still
 slot backing, prepare initializes the replacement worker reports once on a
 private stream. Replay preserves the worker reports written by the device.
 
+For eligible A5 HBG images, the preparing thread enqueues one immutable
+metadata snapshot from pinned memory on the private registration stream.
+It waits on that stream before returning the run. The stream never joins
+capture, so this upload needs no helper thread or capture mode change.
+This works before capture, during capture and in eager execution. Only
+Simpler-owned metadata is read. Preparation needs no caller stream or event
+that would cross the capture boundary. Submission queues the same ordered
+device copies on the caller stream before the fork in all three cases.
+It neither queries capture status to select a packet nor waits for the upload.
+
+Even a failed upload can enqueue DMA. Prepare returns the original error
+without publishing a run. Before either buffer can be reused or freed, the
+next preparation or checked cleanup must drain the same private stream.
+If the drain fails, both allocations stay protected for another attempt.
+Context abandonment skips both frees.
+See [HBG resource reset](native-hbg-resource-reset.md) for image eligibility.
+
 Native callers can prepare before entering capture. Each node has its own
 original run handle and storage address through finalization.
 

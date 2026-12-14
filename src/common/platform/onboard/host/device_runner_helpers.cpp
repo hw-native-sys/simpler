@@ -89,9 +89,38 @@ int publish_for_launch(KernelArgsHelper &kernel_args, rtStream_t aicpu_stream, L
     return rc;
 }
 
+static int release_upload_source(void *&source) {
+    if (!source) return 0;
+    const int rc = rtFreeHost(source);
+    if (rc == 0) source = nullptr;
+    return rc;
+}
+
+static int reserve_upload_source(SlotPersistentArgs &slot, size_t upload_bytes, bool optional = false) {
+    if (int rc = release_upload_source(slot.pending_upload_release); rc != 0) return rc;
+    if (slot.runtime_upload_bytes >= upload_bytes) return 0;
+    // Keep the prerequisites available if optional snapshot growth fails.
+    if (!optional) {
+        if (int rc = release_upload_source(slot.runtime_upload_source); rc != 0) return rc;
+        slot.runtime_upload_bytes = 0;
+    }
+    void *source = nullptr;
+    const int rc = rtMallocHost(&source, upload_bytes, 0);
+    if (rc != 0 || !source) {
+        slot.pending_upload_release = source;
+        if (int free_rc = release_upload_source(slot.pending_upload_release); free_rc != 0) return free_rc;
+        if (optional) return 0;
+        return rc != 0 ? rc : PTO_RUNTIME_ERR_INTERNAL;
+    }
+    slot.pending_upload_release = std::exchange(slot.runtime_upload_source, source);
+    slot.runtime_upload_bytes = upload_bytes;
+    return release_upload_source(slot.pending_upload_release);
+}
+
 int reserve_slot_runtime_args(
     const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot, uint64_t metadata_bytes
 ) {
+    if (slot.private_initialization_pending) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (slot.shared_state == nullptr) {
         slot.shared_state = static_cast<RuntimeSharedState *>(allocator.alloc(sizeof(RuntimeSharedState)));
         if (slot.shared_state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
@@ -106,22 +135,7 @@ int reserve_slot_runtime_args(
         if (copy_rc != 0) return copy_rc;
         slot.workers_initialized = true;
     }
-    const uint64_t upload_bytes = metadata_bytes;
-    if (slot.runtime_upload_source != nullptr && slot.runtime_upload_bytes < upload_bytes) {
-        const int free_rc = rtFreeHost(slot.runtime_upload_source);
-        if (free_rc != 0) return free_rc;
-        slot.runtime_upload_source = nullptr;
-        slot.runtime_upload_bytes = 0;
-    }
-    if (upload_bytes != 0 && slot.runtime_upload_source == nullptr) {
-        void *source = nullptr;
-        const int rc = rtMallocHost(&source, upload_bytes, 0);
-        if (rc != 0) return rc;
-        if (source == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-        slot.runtime_upload_source = source;
-        slot.runtime_upload_bytes = upload_bytes;
-    }
-    return 0;
+    return reserve_upload_source(slot, metadata_bytes);
 }
 
 int KernelArgsHelper::prepare_runtime_args(
@@ -232,14 +246,64 @@ static void set_runtime_launch_sections(std::byte *descriptor, uint32_t graph_of
     }
 }
 
+static int release_device_snapshot(SlotPersistentArgs &slot, MemoryAllocator &allocator) {
+    if (!slot.device_snapshot) return 0;
+    const int rc = allocator.free(slot.device_snapshot);
+    if (rc != 0) return rc;
+    slot.device_snapshot = nullptr;
+    slot.snapshot_capacity = 0;
+    return 0;
+}
+
+int KernelArgsHelper::prepare_device_snapshot(const SnapshotUpload &upload) {
+    if (!runtime_args_prepared() || snapshot_source_ || slot_->private_initialization_pending)
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    const size_t bytes = launch_metadata_.snapshot_bytes();
+    if (bytes == 0) return 0;
+
+    auto &slot = *slot_;
+    const int reserve_rc = reserve_upload_source(slot, bytes, /*optional=*/true);
+    if (reserve_rc != 0 || slot.runtime_upload_bytes < bytes) return reserve_rc;
+    if (slot.snapshot_capacity < bytes) {
+        const int release_rc = release_device_snapshot(slot, *allocator_);
+        if (release_rc != 0) return release_rc;
+        int alloc_rc = 0;
+        slot.device_snapshot = allocator_->alloc(bytes, &alloc_rc);
+        // An error output can still own storage but cannot back a device copy.
+        if (alloc_rc != 0) return release_device_snapshot(slot, *allocator_);
+        if (!slot.device_snapshot) return 0;
+        slot.snapshot_capacity = bytes;
+    }
+    auto *host = static_cast<std::byte *>(slot.runtime_upload_source);
+    size_t written = 0;
+    const int pack_rc =
+        launch_metadata_.visit_snapshot_regions([&](void *, const void *source, size_t size, size_t offset) {
+            std::memset(host + written, 0, offset - written);
+            std::memcpy(host + offset, source, size);
+            written = offset + size;
+            return 0;
+        });
+    if (pack_rc != 0) return pack_rc;
+    // Draining a failed upload permits storage reuse, never publication of this run.
+    runtime_args_state_ = RuntimeArgsState::Empty;
+    const int rc = upload(slot.device_snapshot, host, bytes, slot.private_initialization_pending);
+    if (rc != 0) return rc;
+    if (slot.private_initialization_pending) return PTO_RUNTIME_ERR_INVALID_STATE;
+    snapshot_source_ = static_cast<const std::byte *>(slot.device_snapshot);
+    runtime_args_state_ = RuntimeArgsState::Prepared;
+    return 0;
+}
+
 int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink &sink) {
     if (runtime_args_state_ != RuntimeArgsState::Prepared || stream == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (slot_ == nullptr || slot_->shared_state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     if (plan_.supported && !entry_args_prepared_) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (slot_->private_initialization_pending) return PTO_RUNTIME_ERR_INVALID_STATE;
     const uint32_t staged_graph_bytes = std::exchange(slot_->graph_section_bytes, 0);
     if (graph_section_bytes_ != 0 && graph_section_bytes_ != staged_graph_bytes) return PTO_RUNTIME_ERR_INTERNAL;
     const auto graph_bytes = graph_section_bytes_;
-    const auto image = launch_metadata_.execution_image();
+    auto image = launch_metadata_.execution_image();
+    if (snapshot_source_) image.bytes = image.mutable_prefix_bytes = HBG_SNAPSHOT_HEADER_BYTES;
     if (plan_.supported && (graph_bytes != 0 || image.bytes != 0)) return PTO_RUNTIME_ERR_INTERNAL;
 
     const size_t descriptor_offset = LAUNCH_ENVELOPE_HEADER_BYTES;
@@ -277,8 +341,8 @@ int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink
     );
 
     const auto image_owner = launch_metadata_.execution_image_owner();
-    const bool in_place =
-        image.bytes != 0 && image_owner && image_owner->holds_packet(layout, image.host_source, image.bytes);
+    const bool in_place = !snapshot_source_ && image.bytes != 0 && image_owner &&
+                          image_owner->holds_packet(layout, image.host_source, image.bytes);
     std::byte *package = nullptr;
     if (in_place) {
         execution_image_owner_ = image_owner;
@@ -315,13 +379,22 @@ int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink
         }
     }
     runtime_args_state_ = RuntimeArgsState::Empty;
-    const int rc = launch_metadata_.publish(
-        slot_->runtime_upload_source, slot_->runtime_upload_bytes,
-        [stream, &sink](void *target, const void *metadata, size_t length) {
+    int rc = 0;
+    if (const auto *source = std::exchange(snapshot_source_, nullptr)) {
+        rc = launch_metadata_.visit_snapshot_regions([&](void *target, const void *, size_t length, size_t offset) {
             sink.mark_submitted();
-            return rtMemcpyAsync(target, length, metadata, length, RT_MEMCPY_HOST_TO_DEVICE, stream);
-        }
-    );
+            return rtMemcpyAsync(target, length, source + offset, length, RT_MEMCPY_DEVICE_TO_DEVICE, stream);
+        });
+        launch_metadata_.clear();
+    } else {
+        rc = launch_metadata_.publish(
+            slot_->runtime_upload_source, slot_->runtime_upload_bytes,
+            [stream, &sink](void *target, const void *metadata, size_t length) {
+                sink.mark_submitted();
+                return rtMemcpyAsync(target, length, metadata, length, RT_MEMCPY_HOST_TO_DEVICE, stream);
+            }
+        );
+    }
     runtime_image_.clear();
     if (rc != 0) {
         launch_payload_ = nullptr;
@@ -333,7 +406,8 @@ int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink
 }
 
 int release_slot_persistent_args(SlotPersistentArgs &slot, MemoryAllocator &allocator) {
-    int first_error = 0;
+    if (slot.private_initialization_pending) return PTO_RUNTIME_ERR_INVALID_STATE;
+    int first_error = release_device_snapshot(slot, allocator);
     if (slot.shared_state != nullptr) {
         const int rc = allocator.free(slot.shared_state);
         if (rc != 0) {
@@ -343,14 +417,11 @@ int release_slot_persistent_args(SlotPersistentArgs &slot, MemoryAllocator &allo
             slot.workers_initialized = false;
         }
     }
-    if (slot.runtime_upload_source != nullptr) {
-        const int rc = rtFreeHost(slot.runtime_upload_source);
-        if (rc != 0) {
-            if (first_error == 0) first_error = rc;
-        } else {
-            slot.runtime_upload_source = nullptr;
-        }
-    }
+    const int pending_rc = release_upload_source(slot.pending_upload_release);
+    if (first_error == 0) first_error = pending_rc;
+    const int source_rc = release_upload_source(slot.runtime_upload_source);
+    if (source_rc == 0) slot.runtime_upload_bytes = 0;
+    if (first_error == 0) first_error = source_rc;
     if (first_error == 0) slot = SlotPersistentArgs{};
     return first_error;
 }

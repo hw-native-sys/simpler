@@ -60,8 +60,8 @@ thread_local size_t refused_host_allocation_bytes = 0;
 thread_local size_t refused_host_allocation_count = 0;
 }  // namespace native_admission_test
 
-// Only the throwing, unaligned allocation is replaced. Its ordinary delete
-// accepts malloc storage; aligned allocations retain their own allocator pair.
+// Use the same allocator for all scalar new/delete pairs, including the
+// test framework's nothrow allocations. Aligned allocations are independent.
 void *operator new(std::size_t bytes) {
     bool counted_failure = false;
     auto &remaining = native_admission_test::refuse_host_allocation_after;
@@ -77,6 +77,16 @@ void *operator new(std::size_t bytes) {
     if (void *storage = std::malloc(bytes == 0 ? 1 : bytes)) return storage;
     throw std::bad_alloc();
 }
+void *operator new(std::size_t bytes, const std::nothrow_t &) noexcept {
+    try {
+        return ::operator new(bytes);
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
+}
+void operator delete(void *storage) noexcept { std::free(storage); }
+void operator delete(void *storage, std::size_t) noexcept { std::free(storage); }
+void operator delete(void *storage, const std::nothrow_t &) noexcept { std::free(storage); }
 
 #if defined(__linux__)
 namespace {
@@ -6173,7 +6183,10 @@ TEST_F(NativeAdmissionTest, KernelInitialSharedStateReservationPrecedesTheFirstA
     RecordProperty("first_prepare_metadata_bytes", static_cast<int>(owner.runtime_upload_bytes));
     if (owner.runtime_upload_bytes != 0) {
         EXPECT_NE(owner.runtime_upload_source, nullptr);
-        EXPECT_EQ(control().host_allocations, pinned_allocations + 1);
+        // A device snapshot grows the prerequisite buffer to hold the image
+        // body as well. Only the final pinned source may survive preparation.
+        EXPECT_EQ(control().host_allocations, pinned_allocations + 1 + (owner.device_snapshot != nullptr));
+        EXPECT_EQ(control().live_host_allocations, 1u);
     } else {
         EXPECT_EQ(owner.runtime_upload_source, nullptr);
         EXPECT_EQ(control().host_allocations, pinned_allocations);
@@ -7142,9 +7155,18 @@ TEST_F(NativeAdmissionTest, KernelContextControlsPrecedeActivePrepareOnTheActual
     // Variable runtime uploads are separate from the fixed Ctrl image.
     EXPECT_EQ(uploads_to(reinterpret_cast<void *>(runner.ctrl_table())), 1u);
     EXPECT_GE(control().uploads.size(), copies);
-    EXPECT_EQ(control().observed_streams.size(), syncs);
+    if (runner.result_storage().args.device_snapshot) {
+        ASSERT_EQ(control().observed_streams.size(), syncs + 1);
+        EXPECT_EQ(control().observed_streams.back(), runner.hidden_control_stream());
+        ASSERT_EQ(control().private_upload_streams.size(), 1u);
+        EXPECT_EQ(control().private_upload_streams.front(), runner.hidden_control_stream());
+    } else {
+        EXPECT_EQ(control().observed_streams.size(), syncs);
+    }
+    const auto prepared_syncs = control().observed_streams.size();
     int caller;
     ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
+    EXPECT_EQ(control().observed_streams.size(), prepared_syncs);
     control().recording_active = false;
     ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
 }

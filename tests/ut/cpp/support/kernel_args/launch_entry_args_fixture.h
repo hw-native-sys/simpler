@@ -24,6 +24,12 @@ struct RtsState {
     int copies = 0;
     int shared_initializations = 0;
     bool recording = false;
+    struct ReplayCopy {
+        void *target;
+        const void *source;
+        size_t bytes;
+    };
+    std::vector<ReplayCopy> device_copies;
     bool allow_sync_initialization = true;
     LaunchProgressSink sink;
     uint64_t last_copy_bytes = 0;

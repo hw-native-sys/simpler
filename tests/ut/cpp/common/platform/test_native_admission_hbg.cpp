@@ -1458,7 +1458,56 @@ TEST_F(NativeAdmissionTest, CallerOwnedPartialSubmissionRetainsItsClaimUntilBoth
     EXPECT_EQ(runner.native_run_claim_count(), 0u);
 }
 
-TEST_F(NativeAdmissionTest, CapturedHbgImageUsesRtsSnapshotThroughRepeatedReplay) {
+TEST_F(NativeAdmissionTest, CallerPreparationReportsSnapshotFailureBeforeAnySubmissionAndDrainsOnReuse) {
+    HbgImageCaptureRunner runner;
+    ASSERT_EQ(runner.initialize_kernel(), 0);
+    auto &c = control();
+    auto reset = RAIIScopeGuard([&] {
+        c.private_upload_rc = c.stream_sync_rc = 0;
+    });
+    auto prepare = [](Attempt &attempt) {
+        attempt.caller_owned = true;
+        attempt.args.tensor(0).address_space = AddressSpace::DEVICE;
+        attempt.args.tensor(0).transfer = TensorTransfer::NONE;
+        return attempt.prepare();
+    };
+    Attempt first(runner, 0, 9987);
+    c.private_upload_rc = -73;
+    if constexpr (!PLATFORM_SUPPORTS_HBG_DEVICE_SNAPSHOT) {
+        ASSERT_EQ(prepare(first), 0);
+        EXPECT_TRUE(c.private_upload_streams.empty());
+        EXPECT_EQ(simpler_finalize_run(&runner, first.storage), 0);
+        return;
+    }
+    ASSERT_EQ(prepare(first), -73);
+    EXPECT_TRUE(first.consume_release());
+    EXPECT_EQ(runner.native_run_claim_count(), 0u);
+    const auto &slot = runner.result_storage().args;
+    ASSERT_TRUE(slot.private_initialization_pending);
+    c.selected_host_free = slot.runtime_upload_source;
+    c.selected_free = slot.device_snapshot;
+    ASSERT_NE(c.selected_host_free, nullptr);
+    ASSERT_NE(c.selected_free, nullptr);
+    c.private_upload_rc = 0;
+    c.stream_sync_rc = -74;
+    Attempt blocked(runner, 0, 9988);
+    ASSERT_EQ(prepare(blocked), -74);
+    EXPECT_TRUE(blocked.consume_release());
+    EXPECT_EQ(runner.native_run_claim_count(), 0u);
+    EXPECT_EQ(c.private_upload_streams.size(), 1u);
+    EXPECT_EQ(c.selected_host_free_attempts, 0u);
+    EXPECT_EQ(c.selected_free_attempts, 0u);
+    c.stream_sync_rc = 0;
+    Attempt recovered(runner, 0, 9989);
+    ASSERT_EQ(prepare(recovered), 0);
+    EXPECT_EQ(c.private_upload_streams.size(), 2u);
+    EXPECT_FALSE(runner.result_storage().args.private_initialization_pending);
+    EXPECT_EQ(simpler_finalize_run(&runner, recovered.storage), 0);
+    EXPECT_TRUE(c.aicpu_argument_copies.empty());
+    EXPECT_EQ(runner.native_run_claim_count(), 0u);
+}
+
+TEST_F(NativeAdmissionTest, CapturedHbgImageRestoresThePreparedBytesThroughRepeatedReplay) {
     HbgImageCaptureRunner runner;
     ASSERT_EQ(runner.initialize_kernel(), 0);
     runner.shared_resource = std::make_shared<int>(0);
@@ -1481,8 +1530,7 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageUsesRtsSnapshotThroughRepeatedReplay
     EXPECT_EQ(synchronous_images, 0) << "the image must be staged without a synchronous device copy";
     const auto *source = static_cast<const uint8_t *>(publication->source);
     const std::vector<uint8_t> expected(source, source + publication->bytes);
-    // The owned prepared image is sealed; subsequent writers must reacquire
-    // staging rather than modifying this const source before RTS consumes it.
+    // The packet and any device copies must outlive this preparation.
     void *const working_arena = publication->device_target;
     publication.reset();
     int caller;
@@ -1494,10 +1542,13 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageUsesRtsSnapshotThroughRepeatedReplay
     });
     const std::weak_ptr<const PreparedRunResources> backing = state->prepared_execution->prepared_use->resources();
     control().defer_async_copies = true;
+    const auto waits = control().observed_streams.size();
     ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
+    EXPECT_EQ(control().observed_streams.size(), waits);
+    control().defer_async_copies = false;
     EXPECT_FALSE(std::any_of(control().deferred_copies.begin(), control().deferred_copies.end(), [&](auto &copy) {
         return copy.destination == working_arena;
-    })) << "RTS owns the H2D of the launch packet";
+    })) << "RTS owns at least the image header";
     ASSERT_EQ(control().aicpu_argument_copies.size(), 1u);
     const auto packet = control().aicpu_argument_copies.front();
     ASSERT_GE(packet.size(), sizeof(KernelArgs));
@@ -1512,16 +1563,30 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageUsesRtsSnapshotThroughRepeatedReplay
     ASSERT_LE(offset, packet.size());
     ASSERT_LE(desc.image_section.bytes, packet.size() - offset);
     EXPECT_EQ((offset + sizeof(HbgExecutionImage)) % 64, 0u);
-    ASSERT_GE(desc.image_section.bytes, sizeof(HbgExecutionImage) + expected.size());
+    const auto payload = PLATFORM_SUPPORTS_HBG_DEVICE_SNAPSHOT ? HBG_SNAPSHOT_HEADER_BYTES : expected.size();
+    ASSERT_GE(desc.image_section.bytes, sizeof(HbgExecutionImage) + payload);
     HbgExecutionImage image{};
     std::memcpy(&image, packet.data() + offset, sizeof(image));
     ASSERT_EQ(image.working_address, reinterpret_cast<uint64_t>(working_arena));
-    ASSERT_EQ(image.bytes, expected.size());
+    ASSERT_EQ(image.bytes, payload);
+    if constexpr (PLATFORM_SUPPORTS_HBG_DEVICE_SNAPSHOT) {
+        ASSERT_EQ(image.reference_count, 0u);
+        ASSERT_EQ(image.mutable_prefix_bytes, payload);
+        ASSERT_GT(expected.size(), payload);
+        ASSERT_FALSE(control().deferred_copies.empty());
+        const auto &body = control().deferred_copies.back();
+        EXPECT_EQ(body.destination, static_cast<uint8_t *>(working_arena) + payload);
+        EXPECT_EQ(body.bytes, expected.size() - payload);
+        for (const auto &copy : control().deferred_copies) {
+            EXPECT_EQ(copy.stream, &caller);
+            EXPECT_EQ(copy.kind, RT_MEMCPY_DEVICE_TO_DEVICE);
+        }
+    }
     control().recording_active = false;
     EXPECT_FALSE(backing.expired());
     EXPECT_FALSE(shared_resource.expired());
     // A later preparation on the same slot must neither replace the recorded
-    // RTS snapshot nor overwrite the first preparation's sealed source.
+    // image nor overwrite a retained source.
     Attempt successor(runner, 0, 9991);
     successor.caller_owned = true;
     successor.args.tensor(0).address_space = AddressSpace::DEVICE;
@@ -1536,8 +1601,6 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageUsesRtsSnapshotThroughRepeatedReplay
     }
     ASSERT_EQ(simpler_finalize_run(&runner, successor.storage), 0);
     next_publication.reset();
-    for (const auto &copy : control().deferred_copies)
-        std::memcpy(copy.destination, copy.source, copy.bytes);
     // The transport stub records raw bytes in a vector. Replay from an aligned RTS allocation.
     struct alignas(64) CacheLine {
         unsigned char data[64];
@@ -1547,9 +1610,12 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageUsesRtsSnapshotThroughRepeatedReplay
     const auto *image_packet = reinterpret_cast<const unsigned char *>(replay_storage.data()) + offset;
     const auto *image_data = image_packet + sizeof(image);
     ASSERT_LE(image.mutable_prefix_bytes, expected.size());
-    ASSERT_EQ(std::memcmp(image_data, expected.data(), expected.size()), 0);
+    ASSERT_EQ(std::memcmp(image_data, expected.data(), payload), 0);
+    const auto restored = PLATFORM_SUPPORTS_HBG_DEVICE_SNAPSHOT ? expected.size() : image.mutable_prefix_bytes;
     for (int replay = 0; replay < 2; ++replay) {
-        std::memset(working_arena, 0xa5, image.mutable_prefix_bytes);
+        std::memset(working_arena, 0xa5, restored);
+        for (const auto &copy : control().deferred_copies)
+            std::memcpy(copy.destination, copy.source, copy.bytes);
         ASSERT_EQ(
             restore_hbg_execution_image(
                 image_packet, desc.image_section.bytes, [](const void *, size_t) {}, [](const void *, size_t) {}
@@ -1564,8 +1630,7 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageUsesRtsSnapshotThroughRepeatedReplay
                 reinterpret_cast<uint64_t>(image_data + ref.image_offset)
             );
         }
-        if (image.reference_count == 0)
-            EXPECT_EQ(std::memcmp(working_arena, expected.data(), image.mutable_prefix_bytes), 0);
+        if (image.reference_count == 0) EXPECT_EQ(std::memcmp(working_arena, expected.data(), restored), 0);
     }
     ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
 

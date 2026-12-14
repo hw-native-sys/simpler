@@ -1857,17 +1857,17 @@ static int cleanup_failed_prepare(OnboardNativeRunContext *state, int execution_
     const long long trace_start_ns = state->trace_start_ns;
     char trace_attrs[sizeof(state->trace_attrs)];
     std::memcpy(trace_attrs, state->trace_attrs, sizeof(trace_attrs));
-    // A prepare that failed produced no device work, so there is no status to
-    // read and nothing written to copy back. Whatever bindings its bind got as
-    // far as recording are this attempt's, and end with it.
+    // A failed prepare launched no user tasks. There is no execution status
+    // or output to read. Slot-private initialization can still own a pending
+    // DMA, whose buffers are independent of these bindings and the workspace.
     int validation_rc = PTO_RUNTIME_ERR_INTERNAL;
     try {
         validation_rc = release_run_bindings_impl(state->runtime.get(), &state->host_api);
     } catch (...) {
         validation_rc = PTO_RUNTIME_ERR_INTERNAL;
     }
-    // A prepare that failed without poisoning the runner reached no unproven
-    // device submission. If pre-launch H2D publication submitted a copy whose
+    // A prepare that failed without poisoning the runner left no unproven
+    // workspace submission. If pre-launch H2D publication submitted a copy whose
     // stream drain could not be proved, `recover_device_or_mark_unusable` has
     // stopped admission (`!runner->can_accept_run()`), so workspace reclamation
     // and clean-refusal publication must both be withheld.
@@ -2335,7 +2335,7 @@ static int prepare_native_run(
         // request this prepare can make.
         runner->note_run_resources_proven(state->descriptor.pipeline_slot);
         if (independent_preparation) {
-            rc = runner->prepare_caller_diagnostics(*state->prepared_execution);
+            rc = runner->prepare_caller_resources(*state->prepared_execution);
             if (rc != 0) return cleanup_failed_prepare(state, rc, thread_attached);
         }
         runner->mark_native_run_prepared(state, *state->prepared_execution->prepared_use);

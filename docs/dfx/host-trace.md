@@ -184,10 +184,12 @@ chip.run                                      (= host_wall)
 │  ├─ chip.run.bind.args        (ntensor=N: per-tensor retained-buffer slice + H2D)
 │  ├─ chip.run.bind.prebuilt    (TMR: prebuilt runtime-arena lookup/build + snapshot on a publication miss)
 │  └─ .{arena_build,static_arena,gm_heap,shared_mem,runtime_init,host_orch,
-│       graph_pack,arena_h2d,host_view_close}
+│       graph_pack,host_view_close}
 │           HBG host prepare-path segments, with SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1
+├─ chip.run.publish_image
+│  └─ chip.run.bind.image_stage (onboard HBG host snapshot, with the same flag)
 ├─ chip.run.stage_inputs        (this run's input bytes into the buffers its bind named)
-├─ chip.run.prepare_execution   (runner prepare: register tables, topology probe, Runtime H2D)
+├─ chip.run.prepare_execution   (runner prepare: register tables, topology probe, launch arguments)
 ├─ chip.run.runner_run          (device enqueue + completion drain)
 │  └─ chip.run.runner_run.device_wall      (whole on-NPU AICPU wall)
 │     └─ .{preamble,so_load,graph_build,config_validate,arena_wire,sm_reset,post_orch,orch,sched}
@@ -195,20 +197,24 @@ chip.run                                      (= host_wall)
 └─ chip.run.validate
 ```
 
-`chip.run.prepare_execution` brackets exactly one call — the platform runner's
-`prepare_execution`, entry to return, on every path including its early
-failures. Both runtimes emit it, and for TMR it is the only prepare-path span
-beyond `bind`'s two segments. **It is a sibling of `bind`, not a part of it**:
+`chip.run.prepare_execution` brackets the platform runner's
+`prepare_execution` call, including early failures. Both runtimes emit it
+at the same depth as `chip.run.bind` and `chip.run.publish_image`.
 
 | In the span | Not in the span |
 | ----------- | --------------- |
-| device init, the run-result region, the AICore register tables, the AICPU topology probe, the orchestration-SO resolve, and the synchronous H2D of the `Runtime` device image | *before it:* native-run admission, the prepared-successor compatibility probe, `attach_current_thread`, resource provisioning, `prepare_launch_shape`, `bind`, `stage_inputs` — *after it:* collector arming, the launch, the device run |
+| Device init, run-result storage, AICore register tables, the AICPU topology probe, orchestration-SO resolution, launch argument preparation and the initial H2D of worker handshake data when needed | Earlier steps include native-run admission, compatibility checks, thread attachment, resource provisioning, `prepare_launch_shape`, `bind`, `publish_image` and `stage_inputs`. Caller-owned snapshot upload, launch and device execution follow the span. |
 
-The span is host **wall clock**: it contains a blocking `rtMemcpy` and driver
-calls, so `dur` is elapsed time and not a measure of CPU work. The sim platform
-emits the same span, where it covers sim's own host-side prepare — simulated
-register blocks, the orchestration-SO resolve, sim AICPU setup — with no H2D and
-no driver call in it, so a sim duration is not comparable to an onboard one.
+`chip.run.prepare_execution` measures host **wall time**, including any blocking
+copies and driver calls. The sim platform emits the same span for simulated
+register blocks, orchestration-SO resolution and sim AICPU setup. Simulation
+omits H2D and driver calls, so compare durations within each platform.
+
+For onboard HBG, `chip.run.bind.image_stage` runs inside
+`chip.run.publish_image` and measures host staging. When an A5 caller-owned
+run uses a private snapshot, the upload and wait occur **after**
+`chip.run.prepare_execution` returns, still inside prepare. See
+[HBG bind phases](hbg-bind-phases.md) for the full-packet path and replay timing.
 
 The `device_wall` span exists for both runtimes. Its
 `.{preamble,so_load,graph_build,config_validate,arena_wire,sm_reset,post_orch,orch,sched}`
@@ -290,7 +296,7 @@ including time the caller spends polling or doing other host work; blocking
 | Depth | Span names |
 | ----- | ---------- |
 | 0 | `chip.run` |
-| 1 | `chip.run.bind`, `chip.run.stage_inputs`, `chip.run.prepare_execution`, `chip.run.runner_run`, `chip.run.claim_release`, `chip.run.validate` |
+| 1 | `chip.run.bind`, `chip.run.publish_image`, `chip.run.stage_inputs`, `chip.run.prepare_execution`, `chip.run.runner_run`, `chip.run.claim_release`, `chip.run.validate` |
 | 2 | `chip.run.bind.args`, `chip.run.bind.prebuilt`, the other HBG `chip.run.bind.*` segments, `chip.run.runner_run.aicpu_launch` (onboard point), `chip.run.runner_run.device_wall` |
 | 3 | TMR phase spans `chip.run.runner_run.device_wall.{preamble,so_load,graph_build,config_validate,arena_wire,sm_reset,post_orch,orch,sched}` and optional `task_slot_*` spans |
 

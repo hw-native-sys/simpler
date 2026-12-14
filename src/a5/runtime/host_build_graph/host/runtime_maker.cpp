@@ -1670,9 +1670,11 @@ extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     // The platform snapshots the sources before this record dies. Onboard
-    // launches carry the image in the RTS packet and queue prerequisites
-    // before AICPU entry. Synchronous backends copy all regions.
+    // launches queue prerequisites before the fork. A caller-owned run can
+    // also restore the image body by D2D and keep only its header in the
+    // RTS packet. Synchronous backends copy all regions.
     std::vector<HostMetadataRegion> metadata;
+    static_assert(sizeof(SharedMemoryHeader) == HBG_SNAPSHOT_HEADER_BYTES);
     metadata.reserve(publication.prerequisites.size() + 1);
     for (const auto &region : publication.prerequisites)
         metadata.push_back({region.device_target, region.source, region.bytes});

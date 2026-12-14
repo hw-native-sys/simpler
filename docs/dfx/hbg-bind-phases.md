@@ -1,14 +1,10 @@
 # The `host_build_graph` bind phases
 
-`host_build_graph` builds the whole task graph on the host before the device
-executes anything, so the host-side **`bind` stage** — argument copy-in,
-orchestration, Graph image packing, and execution-image staging — is a first-class cost.
-The onboard launch owns image H2D enqueue after bind; that work is outside these
-bind segments, and enqueue duration does not measure device-copy completion.
-`bind` is the `chip.run.bind` `[STRACE]` span both runtimes emit; only this one
-subdivides it into **segments**, one `chip.run.bind.<segment>` span each. This
-page is what those segments are, how to measure them on the two decode networks that exercise
-them, and the traps that make a measurement wrong rather than merely noisy.
+`host_build_graph` builds the task graph on the host before device execution.
+The `chip.run.bind` span covers argument copy-in, orchestration and Graph image
+packing. The next span, `chip.run.publish_image`, includes execution-image
+staging. This page explains how to measure these prepare costs on two decode
+networks and where to account for device transfers.
 
 For the marker grammar and the tool's other views, see
 [host-trace.md](host-trace.md). For what the runtime records inside `host_orch`,
@@ -22,9 +18,10 @@ only once the lesson is an invariant its code depends on.
 
 ## What the segments are
 
-`SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1` makes the runtime emit one
-`chip.run.bind.<segment>` `[STRACE]` span per segment per bind, at depth 2 inside
-the `chip.run.bind` span:
+`SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1` makes the runtime emit one depth-2
+`chip.run.bind.<segment>` `[STRACE]` span per measured segment. Most run inside
+`chip.run.bind`. The `image_stage` segment keeps the same prefix but runs inside
+`chip.run.publish_image` after bind returns.
 
 | Segment | What it covers |
 | ------- | -------------- |
@@ -32,7 +29,7 @@ the `chip.run.bind` span:
 | `arena_build`, `static_arena`, `gm_heap`, `shared_mem`, `runtime_init` | arena layout, GM heap and shared-memory bring-up |
 | `host_orch` | orchestration and recording: every task submitted and every sub-task recorded; excludes the later Graph image packing and Graph task binding in `bind_recorded_graphs` |
 | `graph_pack` | assembling this run's Graph image section in `bind_recorded_graphs` — staging growth, header writes, spill copies. A2A3 Graph hands its section to the AICPU launch package; A5 retains an independent Host source snapshot and publishes a resident scheduler image later. This segment has no H2D of its own. Excludes Graph task binding. Absent when there is no Graph |
-| `image_stage` | snapshotting prerequisites and the compact execution image into run-owned host metadata. Onboard H2D queues during launch, outside this segment. Synchronous CPU transports copy in the same call; their timing is not the onboard staging cost |
+| `image_stage` | Onboard runtimes snapshot prerequisites and the compact execution image into run-owned host metadata. Device transfers occur outside this segment. CPU transports without a staging callback copy synchronously here |
 | `arena_h2d` | historical synchronous H2D of the arena's copied zone and shared-memory image; retained for old traces, not emitted by the current image-staging path |
 | `host_view_close` | dropping the explicit HOST/NONE access registrations after host orchestration and recorder completion; no mapping or device-copy fallback is performed. Historical `count`, `bytes`, and `devcopy` attributes are no longer emitted |
 
@@ -49,9 +46,9 @@ control plane cannot be accepted from this subtotal alone.
 
 `args` scales with caller tensor bytes and is excluded from the subtotal.
 `host_view_close` stays excluded for historical mapped-view logs, although the
-current bind path has no device mappings to close. The enclosing `chip.run.bind`
-span is useful for checking work absent from the segments, but also includes
-`args` and other bind work; it is not a replacement control-plane metric.
+current bind path has no device mappings to close. The `chip.run.bind` span
+includes `args` and other bind work and ends before `image_stage`. Use it to
+check for work outside the measured segments.
 
 **Two kinds were retired from the set, not merely from the output.** `relocate`
 and `sm_h2d` dated from when the shared-memory image was relocated and copied on
@@ -73,24 +70,33 @@ publish_run_image_impl:
   image_stage
 ```
 
-A5 additionally prepares resident scheduler state during bind. Both onboard
-runtimes snapshot prerequisites followed by the main image inside `image_stage`.
-Their H2D copies queue in that order in the later launch transaction, before the
-Runtime descriptor and entry fork. CPU transports without a staging callback
-retain synchronous publication inside this call. Neither route has a dedicated
-scheduler segment, and the onboard enqueue cost is outside `chip.run.bind`.
+**Where to measure onboard transfers.** The phase artifact excludes
+`image_stage` from the device upload lane. RTS always carries the runtime
+descriptor. The [image delivery path](../design/native-hbg-resource-reset.md)
+determines which costs to measure separately.
 
-`image_stage` is host preparation, not a device-upload clock anchor. The phase
-artifact excludes it from the upload projection. A skipped-device timing run
-measures the host snapshot but does not execute the later image upload. Do not
-compare its segment or subtotal directly with a historical `arena_h2d` result.
+- **A5 caller-owned runs with a device snapshot.** After the
+  `chip.run.prepare_execution` span, `simpler_prepare_caller_run` uploads the
+  prerequisites and image body together on a private stream and waits for
+  that H2D to finish. `simpler_submit_run_on_stream` queues D2D copies on the
+  caller stream. Eager execution and each replay restore the prerequisites
+  and then the body before the entry fork. AICPU restores the 128-byte header
+  from the RTS packet. Replay reuses the private snapshot.
+- **Full image in the RTS packet.** This includes A2/A3, A5 Program runs and
+  A5 caller-owned runs without a device snapshot. Any prerequisites are copied
+  from pinned host memory before the fork. An idle A5 Calendar Program run
+  with exclusive ownership can complete this step inside `chip.run.prepare_execution`.
+
+The `SIMPLER_SKIP_DEVICE_RUN` recipe below stops the Program path after
+prepare and disables that early publication. It measures host staging and
+skips launch. Use a caller-owned run to measure the private upload and wait.
 
 A5 Calendar builds schedule ranges on the Host and stages its scheduler image
 separately. The AICPU materializer reads the run's Graph images to bind each
 invocation's child arguments. Native planning and scheduler-image
 publication therefore remain outside `graph_pack`; that segment alone cannot
-measure the native Graph setup cost. The enclosing bind span and launch-side
-publication must be considered together.
+measure the native Graph setup cost. Include scheduler preparation and
+publication when measuring that cost.
 
 **Execution order, emission order and parser display order differ.** Each
 span's `ts` records execution time. The trace emits in `HostPhaseKind` order
@@ -208,10 +214,9 @@ A 2-rank case emits one bind per rank per round, so six rounds is twelve binds.
 Pass `--rounds` to the parser so it infers the rank count and drops one cold bind
 *per rank* rather than one in total.
 
-A skipped run still writes `host_phase_records.jsonl`, so Recipe B works without
-touching the device. Every phase in that artifact is produced on the host during
-bind, so the skip path writes it exactly as the device-run teardown does; what
-gates it is Recipe B's three conditions, none of which is the device.
+A skipped run still writes `host_phase_records.jsonl` when Recipe B's three
+conditions are met. The host records these phases during prepare, so the skip
+path can write the artifact without launching the graph.
 
 ### Reading the segments out
 
@@ -249,7 +254,8 @@ zone, not a count.
 counter.** `graph_pack` counts the framed Graph images it packs. `image_stage`'s
 `bytes=` describes the main image, partitioned by `copied=` and `sm=`; prerequisite
 metadata can also be snapshotted in the interval but is not part of that image
-size. These are host-staged bytes, not completed H2D bytes. A Graph invocation's
+size. On A5 the private upload includes prerequisites and excludes the
+128-byte header, so use the actual transfer size for bandwidth. A Graph invocation's
 boundary values live inside `sm=` with the outer Graph task's ordinary argument
 pools. `shared_mem` also reports that image's size; neither figure is an additional
 device copy count. Historical `arena_h2d` logs measured the synchronous main-image
@@ -312,26 +318,25 @@ grep -oE 'device_wall ts=0 dur=[0-9]+' <log> | \
 A branch comparison is a different measurement from a single reading, and two of
 its failure modes have already produced wrong answers on this box.
 
-**Image staging and image transfer are different measurement scopes.** Current
-`image_stage` measures run-owned host snapshotting. Historical `arena_h2d`
-measured a synchronous main-image copy. Moving image H2D to the existing launch
-transaction removes that device-transfer cost from bind; a lower bind subtotal
-alone does not prove lower end-to-end latency. The parser recognizes both names
-and warns on `image_stage` reports. Their costs and subtotals are not comparable
-across this boundary; measure launch publication and completion separately.
+**Compare matching timing scopes.** Historical `arena_h2d` measured a
+synchronous main-image copy. Current onboard `image_stage` measures host
+snapshotting. The parser warns on `image_stage` reports and rejects mixed
+scopes. For end-to-end comparisons, include the full prepare call, submission
+and device completion. Report the one-time private upload and wait separately
+from per-replay costs. Enqueue time alone cannot establish copy completion.
 
 **Check source coverage before comparing identically named segments.** This
 segment's scope has moved twice, and a log carries only the name. At #2353 the
 segment was called `graph_upload` and changed from Graph image packing/binding
 plus H2D to just the publication copy, leaving packing outside `host_orch`,
 `graph_upload` and `arena_h2d` — it had not disappeared or moved into another
-one of those segments. This PR renames it `graph_pack` and brings that packing
-back inside it, while the H2D leaves entirely: the Graph image bytes now ride the
-AICPU launch arguments. So the segment has held three different scopes, and the
+one of those segments. Today's `graph_pack` measures packing only. A2/A3
+delivers Graph images in the AICPU launch arguments. A5 stages its scheduler
+image separately. The segment has held three different scopes, and the
 parser, which matches names, can detect none of them. Across either boundary,
 neither the segment nor the reported control-plane total is a comparable
 host-cost metric, even with identical commands and case counts. A log written
-before this PR carries `graph_upload`, which the current parser reports as an
+before the rename carries `graph_upload`, which the current parser reports as an
 unknown segment and leaves out of its total — so an old log's total is not
 merely differently scoped, it is also missing that segment's time. Use matching
 instrumentation in both arms, or report the separate scopes without claiming an
@@ -523,7 +528,7 @@ by the context. Use `heap_used=` to compare the memory demand of different layou
 **Historical measurement scope.** These numbers predate #2353, and the segment
 was named `graph_upload` when they were taken: its duration includes host
 preparation as well as H2D. #2353 then narrowed it to the publication copy
-alone, and this PR renamed it `graph_pack`, put preparation back inside it and
+alone, and a later change renamed it `graph_pack`, put preparation back inside it and
 removed its H2D. So the row below is neither the current segment's scope nor its
 name, and the current three-segment subtotal is not this table's. It is a record
 of the old measurement, not a current baseline; a smaller current value alone
@@ -565,10 +570,10 @@ meant to outlive it.
 † The total and three upload rows use the measurement scopes and segment names at
 that commit. Before the upload was restructured, `graph_upload`'s `bytes=` also
 counted the Graph submission block, `sm_h2d` was still a copy of its own, and
-`arena_h2d` was the copied zone alone. A run today has no `sm_h2d` kind at all,
-emits `graph_pack` rather than `graph_upload`, counts only the framed Graph images
-in it, carries no submission block, and ships both remaining regions in
-`arena_h2d`. The segment name, the byte accounting and the timing boundaries have
+`arena_h2d` was the copied zone alone. Today `graph_pack` counts only the
+framed Graph images. `image_stage` accounts for the compact execution image,
+including its shared-memory region. Neither `sm_h2d` nor `arena_h2d` is emitted.
+The segment names, the byte accounting and the timing boundaries have
 all changed, so no row here is comparable to a current reading of the
 similarly-placed segment.
 

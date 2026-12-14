@@ -14,6 +14,10 @@ macro(a5_hbg_case src)
     hbg_case(${src} ARCHS a5 ${ARGN})
 endmacro()
 
+# These cases share the native admission transport and its allocation hooks.
+target_sources(test_a5_hbg_native_admission PRIVATE test_hbg_capture_metadata.cpp)
+simpler_ut_exclude_case(test_hbg_capture_metadata.cpp)
+
 a5_hbg_case(test_hbg_args_dump_service.cpp
     INCLUDES ${A5_HBG_DIR}/aicpu
     SOURCES

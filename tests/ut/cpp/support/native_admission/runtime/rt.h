@@ -56,7 +56,6 @@ int rtStreamDestroy(rtStream_t stream);
 int rtStreamQuery(rtStream_t stream);
 int rtStreamSynchronize(rtStream_t stream);
 int rtRegisterAllKernel(const rtDevBinary_t *binary, void **handle);
-int rtUnregisterAllKernel(void *handle);
 int rtKernelLaunchWithHandleV2(void *, uint64_t, uint32_t, rtArgsEx_t *, void *, rtStream_t, rtTaskCfgInfo_t *);
 }
 
