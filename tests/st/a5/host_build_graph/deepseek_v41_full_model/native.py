@@ -143,22 +143,29 @@ def _compile_incore(compiler, kernel, includes):
             raise ValueError(f"{kernel['source']}: {error}") from error
 
 
-def _read_spec(cann, isa):
-    spec = json.loads(KERNEL_CONFIG.read_text())
+def program_inputs(compiler, isa, config):
+    """Resolve kernel sources and search paths for compilation and read-only cache lookup."""
+    cann = Path(compiler.ccec.ascend_home_path)
+    spec = json.loads(config.read_text())
     cann_arch = cann / f"{platform.machine()}-linux"
     for unit in (spec["orchestration"], *spec["incores"]):
-        unit["source"] = CASE_DIR / unit["source"]
+        unit["source"] = config.parent / unit["source"]
         unit["signature"] = [ArgDirection[name] for name in unit["signature"]]
         if "vpto_sources" in unit:
-            unit["vpto_sources"] = [CASE_DIR / path for path in unit["vpto_sources"]]
+            unit["vpto_sources"] = [config.parent / path for path in unit["vpto_sources"]]
         if "extra_include_dirs" in unit:
             unit["extra_include_dirs"] = [
                 str(Path(path.replace("$CANN_ARCH", str(cann_arch), 1).replace("$PTO_ISA", str(isa / "include"), 1)))
                 if path.startswith("$")
-                else str(CASE_DIR / path)
+                else str(config.parent / path)
                 for path in unit["extra_include_dirs"]
             ]
-    return spec
+    defaults = _defaults(compiler, isa)
+    for kernel in spec["incores"]:
+        kernel["include_dirs"] = (*defaults, *kernel.get("extra_include_dirs", ()))
+    dirs, units = compiler.get_orchestration_cache_inputs(RUNTIME)
+    inputs = [(path, dirs) for path in [spec["orchestration"]["source"], *units]]
+    return spec, inputs
 
 
 def _defaults(compiler, isa):
@@ -174,18 +181,15 @@ def _defaults(compiler, isa):
     ]
 
 
-def compile_program(*, cache_only=False):
+def compile_program(*, cache_only=False, config=KERNEL_CONFIG, program=PROGRAM):
     compiler = KernelCompiler(platform="a5")
     isa = Path(ensure_pto_isa_root())
-    cann = Path(compiler.ccec.ascend_home_path)
-    spec = _read_spec(cann, isa)
+    spec, inputs = program_inputs(compiler, isa, config)
     orchestration = spec["orchestration"]
     kernels = spec["incores"]
-    defaults = _defaults(compiler, isa)
     native_key = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     jobs = []
     for kernel in kernels:
-        includes = [*defaults, *kernel.get("extra_include_dirs", ())]
         metadata = {
             "platform": "a5",
             "compiler": compiler.incore_compile_cache_token(kernel["core_type"]),
@@ -193,33 +197,32 @@ def compile_program(*, cache_only=False):
             "external": bool(kernel.get("external")),
             "helpers": [hashlib.sha256(source.read_bytes()).hexdigest() for source in kernel.get("vpto_sources", ())],
         }
-        key = compile_incore_artifact_key(metadata, kernel["source"], includes)
-        jobs.append((kernel, includes, key))
-    orchestration_dirs, orchestration_units = compiler.get_orchestration_cache_inputs(RUNTIME)
+        key = compile_incore_artifact_key(metadata, kernel["source"], kernel["include_dirs"])
+        jobs.append((kernel, key))
     key = compile_artifact_key(
         {
-            "program": PROGRAM,
+            "program": program,
             "orchestration_entry": orchestration["function_name"],
             "orchestration_signature": orchestration["signature"],
             "compiler": compiler.compile_cache_token(RUNTIME, ["aic", "aiv"]),
-            "kernels": [(kernel["func_id"], kernel["signature"], key) for kernel, _, key in jobs],
+            "kernels": [(kernel["func_id"], kernel["signature"], key) for kernel, key in jobs],
         },
-        [(source, orchestration_dirs) for source in [orchestration["source"], *orchestration_units]],
+        inputs,
     )
 
     def compile_kernel(job):
-        kernel, includes, key = job
+        kernel, key = job
 
         def build():
             with compile_slot():
-                return _compile_incore(compiler, kernel, includes)
+                return _compile_incore(compiler, kernel, kernel["include_dirs"])
 
         binary = get_or_compile_incore(key, build, require_text_alignment=True)
         return kernel["func_id"], CoreCallable.build(signature=kernel["signature"], binary=binary)
 
     def build():
         if cache_only:
-            raise RuntimeError(f"Missing prepared A5 HBG callable for {PROGRAM}")
+            raise RuntimeError(f"Missing prepared A5 HBG callable for {program}")
         with ThreadPoolExecutor(max_workers=current_compile_workers()) as executor:
             children = executor.map(compile_kernel, jobs)
             binary = compiler.compile_orchestration(RUNTIME, orchestration["source"])

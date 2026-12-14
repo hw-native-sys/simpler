@@ -24,11 +24,10 @@ from simpler.worker import Worker
 from simpler_setup import SceneTestCase, scene_test
 from simpler_setup.scene_test import (
     build_output_prefix,
-    compile_chip_callable_spec,
     effective_diagnostic_options,
-    l3_compile_cache_key,
     standalone_pytest_options,
 )
+from tests.st.a5.host_build_graph.ds4_1_lowlat_2card import model
 
 HERE = Path(__file__).resolve().parent
 CASE = HERE.name
@@ -37,8 +36,10 @@ MESH, ENGRAM, HEAD = 88, 2, 2
 EXCHANGES = MESH + ENGRAM + HEAD
 SNAPSHOT = 9 * 32
 PACKETS = SNAPSHOT + 32
-WORDS = PACKETS + EXCHANGES * 8 * 2 * 32
-# Operation numbers in vector.cpp. Each publish and its gather share an epoch.
+CONTROL_WORDS = PACKETS + EXCHANGES * 8 * 2 * 32
+WORDS = model.WINDOW_BYTES // 4
+BF16_WINDOWS = ("engram_kv_window", "sampling_logits_window", "markov_logits_window")
+# Operation numbers in kernels/operation.h. Each publish and its gather share an epoch.
 OPERATIONS = {
     "mesh_reduce": 1,
     "engram_publish": 2,
@@ -74,19 +75,15 @@ def replay_options(request):
 
 @scene_test(level=3, runtime=RUNTIME, automatic_admission=True)
 class TestDS41Lowlat(SceneTestCase):
+    ORCHESTRATION = json.loads((HERE / "kernel_config.json").read_text())["orchestration"]
     CALLABLE = {
         "callables": [
             {
                 "name": CASE,
                 "orchestration": {
-                    "source": "kernels/schedule.cpp",
-                    "function_name": "aicpu_orchestration_entry",
-                    "signature": [D.IN, D.INOUT, D.INOUT, D.SCALAR, D.SCALAR, D.SCALAR],
+                    **ORCHESTRATION,
+                    "signature": [D[name] for name in ORCHESTRATION["signature"]],
                 },
-                "incores": [
-                    {"func_id": i, "source": f"kernels/{file}", "core_type": core, "signature": [D.INOUT, D.INOUT]}
-                    for i, (file, core) in enumerate((("cube.cpp", "aic"), ("vector.cpp", "aiv")))
-                ],
             }
         ]
     }
@@ -94,9 +91,8 @@ class TestDS41Lowlat(SceneTestCase):
 
     @classmethod
     def _compile_l3_chip_callable(cls, platform, entry, *, cache_only=False):
-        # pytest and python -m import the same file with different package prefixes.
-        key = l3_compile_cache_key(str(HERE), cls.__qualname__, entry["name"], platform, RUNTIME)
-        return compile_chip_callable_spec(entry, platform, RUNTIME, key, cache_only=cache_only)
+        assert platform == "a5" and entry["name"] == CASE
+        return model.callable_for_replay(cache_only=cache_only)
 
     @classmethod
     def load_callable(cls):
@@ -119,7 +115,7 @@ def schedule():
     edges = set()
     rows = []
     epochs = [0] * 9
-    base = 0
+    executions = 0
     for entry in records:
         deps = [indices[pred] for pred in entry["predecessors"].split()]
         assert len(deps) <= 8 and entry["task"] not in indices
@@ -134,30 +130,32 @@ def schedule():
             assert kind == 1 and blocks in COMM_BLOCKS[op]
             if op in (3, 5):
                 assert epochs[op] == epochs[op - 1]
-        times = [int(entry[field]) for field in ("aic_ns", "aiv0_ns", "aiv1_ns")]
+        count, arguments = model.arguments(entry)
         rows.append(
             [
                 kind,
                 blocks,
                 int(entry["sync_start"]),
                 int(entry["early_dispatch"]),
-                *times,
-                base,
+                int(entry["aic"]),
+                int(entry["aiv"]),
+                count,
                 epochs[op],
                 op,
                 len(deps),
                 *deps,
                 *([0] * (8 - len(deps))),
+                *arguments,
             ]
         )
-        base += blocks * (3 if kind == 2 else 1)
+        executions += blocks * (3 if kind == 2 else 1)
     assert len(rows) == 1159 and len(edges) == 2233
-    assert epochs[1:] == [MESH, ENGRAM, ENGRAM, HEAD, HEAD, 1, 1, 1] and base == EXECUTIONS
-    return np.asarray(rows, dtype=np.int32), records, edges
+    assert epochs[1:] == [MESH, ENGRAM, ENGRAM, HEAD, HEAD, 1, 1, 1] and executions == EXECUTIONS
+    return np.asarray(rows, dtype=np.int64).astype(np.int32), records, edges
 
 
 def packets(window):
-    return window[PACKETS:].reshape(EXCHANGES, 8, 2, 32)
+    return window[PACKETS:CONTROL_WORDS].reshape(EXCHANGES, 8, 2, 32)
 
 
 def window(rank, tag):
@@ -165,13 +163,21 @@ def window(rank, tag):
     packets(values)[:, :, 0] = (
         np.arange(EXCHANGES * 8 * 32, dtype=np.int32).reshape(EXCHANGES, 8, 32) + tag + rank * 100000
     )
+    # All three projections have zero weights. A missing TPUT must leave a
+    # distinguishable value even if its separate packet and signal arrive.
+    for name in BF16_WINDOWS:
+        payload = model.tensor(values.view(np.uint8), name)
+        payload.fill(0x3F80)  # BF16 1.0
+        if name == "engram_kv_window":
+            # Both epochs read this rank's own shard directly from the projection.
+            payload.reshape(ENGRAM, 8, 16, 3200)[:, rank] = 0
     return values
 
 
-def check_window(received, initial, rank):
+def expected_control(initial, rank):
     # The final three clear kernels snapshot the actual counters before
     # resetting them. The remaining words include guard padding.
-    expected = initial[rank].copy()
+    expected = initial[rank][:CONTROL_WORDS].copy()
     snapshot = expected[SNAPSHOT:PACKETS].reshape(4, 8)
     snapshot[0].fill(MESH)
     snapshot[1].fill(ENGRAM)
@@ -182,7 +188,16 @@ def check_window(received, initial, rank):
     dst[:] = packets(initial[peer])[:, :, 0]
     dst[:-HEAD, rank] = 0
     dst[-HEAD:, rank] = packets(initial[rank])[-HEAD:, rank, 0]
-    np.testing.assert_array_equal(received, expected)
+    return expected
+
+
+def check_window(received, initial, rank):
+    np.testing.assert_array_equal(received[:CONTROL_WORDS], expected_control(initial, rank))
+    for name in BF16_WINDOWS:
+        payload = model.tensor(received.view(np.uint8), name)
+        # Ignore the sign of BF16 zero.
+        unexpected = np.count_nonzero(payload & 0x7FFF)
+        assert unexpected == 0, f"{name} on rank {rank} has {unexpected} nonzero BF16 values"
 
 
 def rank_directories(output):
@@ -208,6 +223,18 @@ def audit_directories(directories, *, chip_swimlane, dep_gen):
             print(f"{directory} O-A to O-B first-start mean {summary['projection_first_start_mean_us']:.3f} us")
 
 
+def check_block_roles(row, events):
+    """A standalone Vector block can run on either Vector lane."""
+    blocks = range(int(row["blocks"]))
+    if row["kind"] == "MIX":
+        expected = {(block, lane): 1 for block in blocks for lane in (0, 1, 2)}
+        assert Counter((event["block_index"], event["cluster_lane"]) for event in events) == expected
+    else:
+        lanes = (0,) if row["kind"] == "C" else (1, 2)
+        assert all(event["cluster_lane"] in lanes for event in events)
+        assert Counter(event["block_index"] for event in events) == dict.fromkeys(blocks, 1)
+
+
 def check_l2(directory, records, edges):
     """Audit observed scheduling without prescribing a particular wait optimization."""
     from simpler_setup.tools.dfx_output import single_execution_directory  # noqa: PLC0415
@@ -223,11 +250,9 @@ def check_l2(directory, records, edges):
             groups[event["task_id"]].append(event)
     assert set(groups) == set(range(len(records)))
     for i, row in enumerate(records):
-        roles = 3 if row["kind"] == "MIX" else 1
-        blocks = int(row["blocks"])
-        assert Counter(e["block_index"] for e in groups[i]) == dict.fromkeys(range(blocks), roles)
+        check_block_roles(row, groups[i])
         if int(row["sync_start"]):
-            assert len({e["worker_id"] for e in groups[i]}) == roles * blocks
+            assert len({e["worker_id"] for e in groups[i]}) == len(groups[i])
     starts = {i: min(e["kernel_start_cycles"] for e in rows) for i, rows in groups.items()}
     ends = {i: max(e["cycles"] for e in rows) for i, rows in groups.items()}
     assert all(ends[a] <= starts[b] for a, b in edges), "consumer started before producer completion"
@@ -245,20 +270,19 @@ def check_l2(directory, records, edges):
     }
 
 
-def run(worker, handle, devices, options, output):
+def run(worker, handle, devices, options, output, models):
     table, _, _ = schedule()
     print(f"DS4.1 low-latency two-card ST devices={devices} PGO=off")
     if output is not None:
         print(f"Artifacts at {output}")
     ranks = range(2)
     spec = CommBufferSpec(name="packets", dtype="int32", count=WORDS, nbytes=WORDS * 4)
-    worker.init()
+    states = [worker.create_buffer(model.STATE_BYTES) for _ in ranks]
+    initial_state = model.initial_state()
     schedule_buffer = worker.create_buffer(table.nbytes)
     np.frombuffer(schedule_buffer.shm.buf, dtype=np.int32)[:] = table.ravel()
     schedule_arg = schedule_buffer.tensor((table.size,), DataType.INT32)
-    stamps = [worker.create_buffer(EXECUTIONS * 4) for _ in ranks]
     staging = [worker.create_buffer(WORDS * 4) for _ in ranks]
-    slots = np.arange(EXECUTIONS, dtype=np.int32)
 
     def initialize(orch, _args, _config):
         domain = orch.get_or_allocate_domain(
@@ -272,12 +296,13 @@ def run(worker, handle, devices, options, output):
         for rank in ranks:
             args = TaskArgs()
             args.add_tensor(schedule_arg, TensorArgType.INPUT, transfer=TensorTransfer.NONE)
-            args.add_tensor(stamps[rank].tensor((EXECUTIONS,), DataType.INT32), TensorArgType.INOUT)
             args.add_tensor(domain[rank].buffers["packets"].tensor((WORDS,), DataType.INT32), TensorArgType.INOUT)
+            args.add_tensor(models[rank], TensorArgType.INOUT, transfer=TensorTransfer.NONE)
+            args.add_tensor(states[rank].tensor((model.STATE_BYTES // 4,), DataType.INT32), TensorArgType.INOUT)
             context = domain.device_context(rank)
             if not context:
                 raise RuntimeError("Two-card replay requires a communication context")
-            for value in (len(table), context, tag + rank * 100000):
+            for value in (len(table), context, rank):
                 args.add_scalar(int(value))
             cfg = CallConfig()
             cfg.enable_chip_swimlane = options["enable_chip_swimlane"]
@@ -293,21 +318,34 @@ def run(worker, handle, devices, options, output):
         tag = (iteration % 1000 + 1) * 1000000
         initial = [window(rank, tag) for rank in ranks]
         for rank in ranks:
-            np.frombuffer(stamps[rank].shm.buf, dtype=np.int32).fill(0)
+            np.frombuffer(states[rank].shm.buf, dtype=np.uint8)[:] = initial_state
             np.frombuffer(staging[rank].shm.buf, dtype=np.int32)[:] = initial[rank]
         # Complete BOTH resets before either rank can publish a fresh signal.
         worker.submit(initialize, config=CallConfig()).wait(timeout=30)
-        worker.submit(launch, config=CallConfig()).wait(timeout=30)
+        submission = worker.submit(launch, config=CallConfig())
+        submission.wait(timeout=30)
         for rank in ranks:
-            np.testing.assert_array_equal(
-                np.frombuffer(stamps[rank].shm.buf, dtype=np.int32), slots + tag + rank * 100000
-            )
+            # A failed assertion keeps its arguments alive during Worker.close().
+            state = np.frombuffer(states[rank].shm.buf, dtype=np.uint8).copy()
+            model.check_state(state, rank=rank, ranks=2)
             worker.copy_from(staging[rank], worker.live_domains["lowlat"][rank].buffers["packets"])
-            check_window(np.frombuffer(staging[rank].shm.buf, dtype=np.int32), initial, rank)
-        print(f"Round {iteration} OK, {EXECUTIONS} executions and {EXCHANGES * 7 + HEAD} publications per rank")
+            received = np.frombuffer(staging[rank].shm.buf, dtype=np.int32).copy()
+            check_window(received, initial, rank)
+        print(f"Round {iteration} OK, {EXCHANGES * 7 + HEAD} publications per rank")
     if options["enable_chip_swimlane"] or options["enable_dep_gen"]:
         worker.flush_diagnostics(timeout=30)
     return output
+
+
+def _close_worker(worker):
+    """Retry a timed-out drain once on the thread that initialized the Worker."""
+    try:
+        worker.close()
+    except TimeoutError:
+        try:
+            worker.close()
+        except TimeoutError as error:
+            raise TimeoutError("Lowlat Worker cleanup unconfirmed after two close attempts") from error
 
 
 def replay(devices, options, output=None):
@@ -319,6 +357,14 @@ def replay(devices, options, output=None):
     worker = Worker(level=3, platform="a5", runtime=RUNTIME, device_ids=devices, num_sub_workers=0, disable_pgo=True)
     try:
         handle = worker.register(chip)
-        return run(worker, handle, devices, options, output)
-    finally:
-        worker.close()
+        worker.init()
+        with model.stage_model(worker, len(devices), release_on_close=True) as models:
+            result = run(worker, handle, devices, options, output, models)
+    except BaseException as error:
+        try:
+            _close_worker(worker)
+        except BaseException as cleanup_error:
+            raise error from cleanup_error
+        raise
+    _close_worker(worker)
+    return result

@@ -1,9 +1,9 @@
 # DS4.1 low-latency two-card ST on A5
 
-Run one decode step on two physical ranks with HBG Calendar and online PGO
-disabled. The manual ST defaults to one functional invocation with full
-integer checks. It skips warmups, timing reports, trace output and dependency
-export. It requires no PyPTO installation, model weights or external data.
+Run one decode step on two physical ranks using a static HBG Calendar
+with online PGO disabled. This manual ST uses synthetic inputs and skips
+warmups, timing reports, trace output and dependency export by default.
+It requires no PyPTO installation, checkpoint or external data.
 
 For one device, run the [single-card ST](../ds4_1_lowlat_1card/README.md)
 with packet and signal slots in local GM.
@@ -11,7 +11,7 @@ with packet and signal slots in local GM.
 ## What the test preserves
 
 The fixture comes from DSv4.1 Flash Lowlat on A5, batch 1, six tokens, 131072
-historical tokens, Host Engram and the model's zero-weight performance inputs.
+historical tokens and the Host Engram capture.
 Source revisions were PyPTO-lib `d666083e`, PyPTO `70a09ae24` and Simpler
 `df0c6edf1`. The eight ranks agreed on the executable graph.
 
@@ -24,23 +24,89 @@ Source revisions were PyPTO-lib `d666083e`, PyPTO `70a09ae24` and Simpler
   worker placement and the actual HWTS, SSBUF and CntNotify synchronization.
   In particular, 43 projection pairs each hand off 16 MIX blocks (48
   executions) to 20 Cube blocks.
-* A stub occupies each role for its median rank-7 L1 kernel duration in ns.
-  Actual communication counts toward that duration. The replay does not
-  insert captured handoff gaps. Each invocation checks 37410 execution stamps
-  per rank, 644 peer packets and two local packets, final counters and resets.
+* All 40 target layers and three draft layers run on the AIC and AIV
+  pipelines. One target weight bank and one draft bank serve the repeated
+  layers. The 202 kernel entries in use include the sparse attention, index
+  selection, quantized projection, expert, LM head and sampling kernels.
+  There is no delay loop for matching a captured duration.
 * Mesh uses seven active 128-byte-spaced counters across 88 epochs. In each
   kernel the first seven blocks publish and all 40 or 60 blocks wait for all
   seven peers. Engram publishes twice and each remote gather block waits for
   its own source. Each of the two LM heads includes a local publication and
   every gather block waits for eight signals. The three original cleanup
   tasks snapshot and clear their respective signals.
+* The local graph cannot express cross-rank dependencies. The two-card
+  replay sets `phase_anchor` on 88 Mesh tasks, four Engram tasks and four
+  LM head tasks that send or wait for peer signals. Calendar preserves
+  their phase order and avoids adding waits between independent branches
+  in those phases. Local cleanup tasks and single-card loopback use no
+  anchors.
 
-Seven logical peer channels share one physical peer. Each publication uses
-a tagged 128-byte packet, real `TPUT`, atomic-add `TNOTIFY` and a blocking
-`TWAIT` at the original consumer boundary. Payloads have distinct check slots
-so every exchange can be checked after the run. This exercises scheduling
-and synchronization. It cannot predict eight-device bandwidth, independent
-peer delays, model numerics or the original kernels' internal pipelines.
+Seven logical peer channels share one physical peer. The original BF16
+Mesh, Engram and LM head tiles move through real `TPUT` operations. The
+sender also sends a tagged 128-byte validation packet per publication,
+then uses atomic-add `TNOTIFY`. Consumers use `TWAIT` at the original wait
+sites. The Engram table itself is simulated in local device memory.
+
+## Data and checks
+
+The two manual STs share `kernels/vendor/` and `kernel_config.json`. The
+snapshot contains the generated C++ for the active entries, the external
+Lib kernels and their VPTO helpers exported as LLVM IR. It builds with the
+same native compiler as the full-model ST. The source entry was
+`models/deepseek_v4_1_flash_lowlat/decode_fwd_lowlat.py` with TP8, a
+weight bank size of one for both models and start position 131072.
+The generated files under `kernels/vendor/` retain the exporter's PTO
+namespace imports and formatting. Keep those conventions confined to the
+snapshot. Its communication adapters map TP8 addresses to the available
+hardware and check waits before reading peer data. When refreshing the
+snapshot, preserve these checks and the fault test's second Mesh handshake.
+Both cache lookup and compilation resolve their sources and include paths
+through `native.program_inputs`.
+
+`schedule.csv` binds the original ordered tensor views and scalar operands
+to each task. In `layout.json`, a view records the
+storage bank, byte offset, Simpler dtype and dimensions. Banks 0, 1 and 2
+hold resident data, checked state and the communication window respectively.
+
+Each rank needs about 2.64 GiB of model buffers plus runtime memory.
+The host initializes the model in 42 chunks, sharing one 64 MiB staging
+buffer across both ranks. Each chunk is copied to both ranks before the
+buffer is reused. A failed upload releases all model allocations immediately.
+After upload the dedicated two-card Worker owns both models. The host
+checks independent copies of the state and receive window so a validation
+traceback cannot keep shared buffers open.
+
+If a wait times out, the run can still reference the buffers. `Worker.close()`
+drains the submissions before teardown. If close times out, the replay
+retries it once on the thread that initialized the Worker. A second timeout
+reports that cleanup is unconfirmed. The replay keeps the original run
+error as the primary exception and chains the cleanup error. It never
+frees a model that an unfinished run may still use.
+
+Weights are generated locally. Most matrices use zeros, with nonzero
+embedding rows, HC projection, routing biases, cache contents and scales.
+The first embedding and HC partial are checked against the number of
+rank-zero contributions. The test also checks six active experts in the
+first MoE, the decode commit, draft IDs and confidence. The accepted
+prefix determines the sample count and the row containing the next token.
+Each accepted ID must match its sample and fall within the vocabulary.
+Unused positions in `accepted_ids` must be -1. The saved token must match
+the last accepted ID.
+
+Each round verifies 644 peer and two local validation packets per rank,
+counter snapshots and resets. Before launch the test fills the Engram
+and both LM head receive regions with BF16 1.0.
+Their zero projection weights produce zeros, so a missing tile is visible
+even if the validation packet and signal arrive. The test includes all
+eight LM head slots and skips the local Engram slot in both epochs because
+the gather reads that shard directly. It cannot distinguish two swapped
+tiles with identical contents.
+
+This exercises the actual compute instructions, tiling and data movement.
+Weight reuse affects cache locality. The synthetic route, local Engram
+storage and reduced peer count limit how closely this reproduces trained
+model outputs and TP8 memory and interconnect traffic.
 
 ## Run manually
 
@@ -64,9 +130,11 @@ task-submit --device auto --device-num 2 --env TASKQUEUE_DEVICE_CONF \
 ```
 
 Default ST selection excludes this case. Add `--enable-chip-swimlane 2
---enable-dep-gen` to check the trace against the graph in a single round.
+--enable-dep-gen` for a single-round audit. The L2 trace verifies 37,410
+executions per rank, including one Cube and both Vector lanes for each
+MIX block. This keeps per-block validation writes out of the measured kernels.
 For `--rounds` greater than one, pytest disables diagnostics before starting
-the Worker and checks the execution stamps and packets on every round.
+the Worker and checks model results, payloads and counters on every round.
 
 ## Measure scheduling
 
