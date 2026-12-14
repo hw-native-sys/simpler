@@ -886,6 +886,7 @@ class _RemoteTaskArgsStorage:
 
 _TASK_ARGS_ADD_TENSOR = TaskArgs.add_tensor
 _TASK_ARGS_CLEAR = TaskArgs.clear
+_TASK_ARGS_SNAPSHOT_FOR_REPLAY = TaskArgs.snapshot_for_replay
 _REMOTE_TASK_ARGS_STORAGE: weakref.WeakKeyDictionary[TaskArgs, _RemoteTaskArgsStorage] = weakref.WeakKeyDictionary()
 _REMOTE_TASK_ARGS_STORAGE_LOCK = threading.Lock()
 
@@ -976,6 +977,19 @@ def _task_args_clear(self: TaskArgs) -> None:
         _REMOTE_TASK_ARGS_STORAGE.pop(self, None)
 
 
+def _task_args_snapshot_for_replay(self: TaskArgs) -> TaskArgs | None:
+    """Copy local argument descriptors or return None for unsupported bindings.
+
+    Keep buffers and resources named by scalars alive until the last replay
+    completes. A snapshot does not retain them. Never reuse orch.alloc() or
+    worker.alloc_shared_tensor() intermediates across runs, even with FORK_SHM.
+    """
+    with _REMOTE_TASK_ARGS_STORAGE_LOCK:
+        if self in _REMOTE_TASK_ARGS_STORAGE:
+            return None
+        return _TASK_ARGS_SNAPSHOT_FOR_REPLAY(self)
+
+
 def _task_args_add_domain_context(self: TaskArgs, domain: CommDomainHandle, rank: int) -> None:
     """Append a domain context scalar, resolved on the target chip at submission."""
     if not isinstance(domain, CommDomainHandle):
@@ -995,6 +1009,7 @@ def _task_args_add_domain_context(self: TaskArgs, domain: CommDomainHandle, rank
 TaskArgs.add_domain_context = _task_args_add_domain_context
 TaskArgs.add_tensor = _task_args_add_tensor
 TaskArgs.clear = _task_args_clear
+TaskArgs.snapshot_for_replay = _task_args_snapshot_for_replay
 
 
 def _remote_tensor_nbytes(shape: tuple[int, ...], dtype: DataType) -> int:

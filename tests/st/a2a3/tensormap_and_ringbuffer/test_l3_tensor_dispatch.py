@@ -16,6 +16,7 @@ it back to Tensors (read_args_from_blob -> ImportRegistry -> materialize_task_ar
 kernel; the result lands in the shared output buffer with no per-run copy.
 """
 
+import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, TaskArgs, TensorArgType
@@ -114,3 +115,78 @@ class TestL3TensorDispatch(SceneTestCase):
             # Drop views before the framework-driven close unlinks the shm.
             a = b = out = None
         assert result, "Tensor-dispatched chip task did not produce the golden result"
+
+
+def _vector_snapshot(a, b, out):
+    args = TaskArgs()
+    args.add_tensor(a.tensor((SIZE,), _F32), TensorArgType.INPUT)
+    args.add_tensor(b.tensor((SIZE,), _F32), TensorArgType.INPUT)
+    args.add_tensor(out.tensor((SIZE,), _F32), TensorArgType.OUTPUT_EXISTING)
+    snapshot = args.snapshot_for_replay()
+    assert isinstance(snapshot, TaskArgs)
+    args.clear()
+    return snapshot
+
+
+@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+class TestL3ReplaySnapshot(SceneTestCase):
+    """Replay a two-chip producer group and a consumer over the same bindings."""
+
+    CALLABLE = TestL3TensorDispatch.CALLABLE
+    CASES = [
+        {
+            "name": "replay",
+            "manual": ["a2a3"],
+            "platforms": ["a2a3sim", "a2a3"],
+            "config": {"device_count": 2},
+        },
+    ]
+
+    def test_run(self, st_worker):
+        worker = st_worker
+        vector = type(self)._st_chip_handles["vector"]
+        nbytes = SIZE * DTYPE.itemsize
+        inputs = [worker.create_buffer(nbytes) for _ in range(2)]
+        partials = [worker.create_buffer(nbytes) for _ in range(2)]
+        output = worker.create_buffer(nbytes)
+        memories = [worker.device_memory(worker_id=rank) for rank in range(2)]
+        addends = [memory.malloc(nbytes) for memory in memories]
+
+        def view(buffer):
+            return torch.frombuffer(buffer.shm.buf, dtype=DTYPE, count=SIZE)
+
+        for rank in range(2):
+            view(inputs[rank]).fill_(rank + 1)
+            worker.copy_to(addends[rank], inputs[rank])
+        group = [_vector_snapshot(inputs[i], addends[i], partials[i]) for i in range(2)]
+        consumer = _vector_snapshot(partials[0], partials[1], output)
+
+        def replay(orch, _args, cfg):
+            orch.submit_next_level_group(vector, group, cfg, workers=[0, 1])
+            # Only the tensor tags order this consumer after both producers.
+            orch.submit_next_level(vector, consumer, cfg, worker=0)
+
+        for step in range(2):
+            expected = []
+            for rank in range(2):
+                view(inputs[rank]).fill_(2 * step + rank + 3)
+                expected.append(_golden(view(inputs[rank]), torch.full((SIZE,), rank + 1, dtype=DTYPE)))
+            worker.run(replay)
+            for rank in range(2):
+                torch.testing.assert_close(view(partials[rank]), expected[rank])
+            torch.testing.assert_close(view(output), _golden(*expected))
+
+        def check_rejected(member, targets):
+            def reject(orch, _args, cfg):
+                reason = f"not a live allocation on target worker {targets[member]}"
+                with pytest.raises(ValueError, match=reason):
+                    orch.submit_next_level(vector, group[member], cfg, worker=targets[member])
+                with pytest.raises(ValueError, match=reason):
+                    orch.submit_next_level_group(vector, group, cfg, workers=targets)
+
+            worker.run(reject)
+
+        check_rejected(0, [1, 0])  # Live allocation, wrong target.
+        memories[1].free(addends[1])
+        check_rejected(1, [0, 1])  # Correct targets, second allocation retired.
+        memories[0].free(addends[0])

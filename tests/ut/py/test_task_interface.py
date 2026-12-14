@@ -41,16 +41,22 @@ from simpler.buffer import (
     AccessMode,
     AddressSpace,
     BackendKind,
+    BufferDescriptor,
+    CanonicalIdentity,
     Tensor,
     create_host_shared_buffer,
     mint_owner_instance_id,
     remote_sidecar_tensor,
     wrap_device_malloc,
     wrap_fork_inherited,
+    wrap_vmm_window,
 )
+from simpler.comm_domain import CommDomainRef
+from simpler.global_comm_domain import GlobalDomainMember
 from simpler.task_interface import (
     PROV_DESCRIPTOR_MISMATCH,
     PROV_NOT_LIVE,
+    CommDomainHandle,
     ProvenanceTable,
     RemoteAddressSpace,
     RemoteBufferExport,
@@ -59,6 +65,7 @@ from simpler.task_interface import (
     TensorTransfer,
     _remote_sidecar_for,
 )
+from simpler.worker import Worker
 
 _REF_BID = itertools.count(1)
 
@@ -851,6 +858,116 @@ class TestTaskArgs:
         assert args.tensor_count() == 0
         assert len(args) == 1
 
+    def test_replay_snapshot_is_independent_of_builder(self):
+        backing = wrap_device_malloc(0x1000, 32, mint_owner_instance_id(), next(_REF_BID), "L2")
+        view = backing.tensor((3,), DataType.INT32, strides=(2,), byte_offset=4)
+        host = _fork_ref(0x2000, (4,), DataType.INT32)
+        args = TaskArgs()
+        args.add_tensor(view, TensorArgType.INOUT)
+        args.add_tensor(host, TensorArgType.INPUT)
+        args.add_scalar(42)
+        snapshot = args.snapshot_for_replay()
+        args.clear()
+
+        assert isinstance(snapshot, TaskArgs)
+        assert len(snapshot) == 3
+        assert [snapshot.tensor(i) for i in range(2)] == [view, host]
+        assert [snapshot.tag(i) for i in range(2)] == [TensorArgType.INOUT, TensorArgType.INPUT]
+        assert [snapshot.transfer(i) for i in range(2)] == [TensorTransfer.NONE, TensorTransfer.H2D]
+        assert snapshot.scalar(0) == 42
+
+    def test_replay_snapshot_rejects_run_bound_arguments(self):
+        args = TaskArgs()
+        assert args.with_ccu_bindings([(1, 2, 0)]).snapshot_for_replay() is None
+
+        args.add_tensor(_fork_ref(0x1000, (4,), DataType.INT32), transfer=TensorTransfer.MAP)
+        assert args.snapshot_for_replay() is None
+
+        args.clear()
+        args.add_tensor(_remote_arg_tensor((4,), 4))
+        assert args.snapshot_for_replay() is None
+
+        args.clear()
+        descriptor = BufferDescriptor(
+            identity=CanonicalIdentity(mint_owner_instance_id(), 1, 1),
+            address_space=AddressSpace.HOST,
+            access=AccessMode.READWRITE,
+            backend_kind=BackendKind.SHARED_FD_SLICE,
+            nbytes=4,
+            body=struct.pack("<IIQ", 1, 3, 0),
+        )
+        args.add_tensor(descriptor.tensor((4,), DataType.UINT8))
+        assert args.snapshot_for_replay() is None
+
+    def test_replay_snapshot_distinguishes_vmm_window_from_shareable_handle(self):
+        window = wrap_vmm_window(0x1000, 64, mint_owner_instance_id(), next(_REF_BID))
+        args = TaskArgs()
+        args.add_tensor(window.tensor((4,), DataType.INT32))
+        assert isinstance(args.snapshot_for_replay(), TaskArgs)
+
+        shareable = BufferDescriptor(
+            identity=CanonicalIdentity(mint_owner_instance_id(), next(_REF_BID), 1),
+            address_space=AddressSpace.DEVICE,
+            access=AccessMode.READWRITE,
+            backend_kind=BackendKind.VMM_SHAREABLE,
+            nbytes=64,
+            body=struct.pack("<iIQQ", 0, 0, 1, 64),
+        )
+        args.add_tensor(shareable.tensor((4,), DataType.INT32))
+        assert args.snapshot_for_replay() is None
+
+    def test_replay_snapshot_rejects_domain_context(self):
+        domain = CommDomainHandle(
+            name="replay-domain",
+            members=(GlobalDomainMember(0, 0, 0, 0),),
+            ref=CommDomainRef(mint_owner_instance_id(), 1, 1),
+            _release_fn=None,
+        )
+        args = TaskArgs()
+        args.add_domain_context(domain, 0)
+        assert args.snapshot_for_replay() is None
+        args.clear()
+        assert isinstance(args.snapshot_for_replay(), TaskArgs)
+
+    @pytest.mark.parametrize("worker_count", [1, 2], ids=["single", "group"])
+    def test_replay_snapshot_submits_across_runs(self, tmp_path, worker_count):
+        output = tmp_path / "observed"
+
+        def consume(_orch, args, _config):
+            assert args.tensor(0).byte_offset == 4
+            assert args.transfer(0) == TensorTransfer.NONE
+            with output.open("ab") as stream:
+                stream.write(bytes((args.scalar(0),)))
+
+        worker = Worker(level=4, num_sub_workers=0)
+        try:
+            handle = worker.register(consume)
+            targets = [worker.add_worker(Worker(level=3, num_sub_workers=0)) for _ in range(worker_count)]
+            worker.init()
+            backing = worker.create_buffer(8)
+            args = TaskArgs()
+            args.add_tensor(backing.tensor((1,), DataType.INT32, byte_offset=4), transfer=TensorTransfer.NONE)
+            args.add_scalar(42)
+            snapshot = args.snapshot_for_replay()
+            assert isinstance(snapshot, TaskArgs)
+            args.clear()
+
+            def replay(orch, _args, config):
+                if worker_count == 1:
+                    task = orch.submit_next_level(handle, snapshot, config, worker=targets[0])
+                else:
+                    task = orch.submit_next_level_group(handle, [snapshot] * worker_count, config, workers=targets)
+                for add_dependency in (args.add_dep, args.add_dep_wait):
+                    args.clear()
+                    add_dependency(task)
+                    assert args.snapshot_for_replay() is None
+
+            for run_count in (1, 2):
+                worker.run(replay)
+                assert output.read_bytes() == b"*" * (worker_count * run_count)
+        finally:
+            worker.close()
+
     def test_task_handle_is_opaque_and_dependency_methods_require_one(self):
         with pytest.raises(TypeError):
             TaskHandle()
@@ -1049,6 +1166,7 @@ class TestRemoteTaskArgsSidecar:
         assert args.tensor_count() == 1
         # An arg destined for a remote worker carries a REMOTE_SIDECAR placeholder ref (no local backing).
         assert args.tensor(0).buffer.backend_kind == BackendKind.REMOTE_SIDECAR
+        assert args.snapshot_for_replay() is None
         assert args.tensor(0).buffer.nbytes == 64
         assert args.tensor(0).byte_offset == 8
         assert args.tag(0) == TensorArgType.OUTPUT
