@@ -275,7 +275,7 @@ timing, dependency graphs and chip swimlanes for Calendar tuning.
 
 ### Multi-machine network1 jobs
 
-`st-network1-onboard-a2a3` runs in scheduled or manually dispatched Daily runs and on PRs through
+`st-network1-onboard-a2a3` runs in Daily and on PRs through
 `/run a3-network1`. The runner it
 lands on becomes the L4 parent and drives its peer entirely over ssh; the peer
 runs no workflow code at all. Everything that identifies either machine —
@@ -347,9 +347,14 @@ the `test_*.py` network1 wrapper, and the manual `run_parent.sh` — is covered 
 
 ### Daily full scene-test sweep
 
-[`daily.yml`](../.github/workflows/daily.yml) runs the regular + manual
-scene-test corpus within each job's scope with `--manual include` once per day
-and supports manual re-runs through `workflow_dispatch`. It also runs packaging and no-hardware
+An external scheduler dispatches [`daily.yml`](../.github/workflows/daily.yml)
+on `main` at 00:00 Beijing time (16:00 UTC). The workflow uses only
+`workflow_dispatch`. If the scheduler misses a run, check the Actions history
+before starting it manually with `gh workflow run daily.yml --ref main`.
+A new run cancels any active Daily run on the same ref.
+
+Daily runs the regular and manual scene-test corpus within each job's
+scope with `--manual include`. It also runs packaging and no-hardware
 unit tests on macOS. A2/A3, A5 and WSE simulation runs on Ubuntu and macOS;
 onboard runs on the A2/A3 and A5 self-hosted pools. Daily runs both simulation
 and onboard DFX smokes. The A2/A3 `network1` corpus uses the same two-machine
