@@ -344,6 +344,48 @@ inline bool can_shift_vector_arm(const std::vector<TaskInput> &tasks, const Task
     return false;
 }
 
+// A wide Vector and its narrow siblings can overflow one wave.
+// If the siblings feed only later joins with the wide branch, place
+// them alongside its next (smaller) wave instead. The nominal tick
+// only chooses lanes. It adds neither a dependency nor a device wait.
+inline void pack_vector_siblings(
+    const std::vector<TaskInput> &tasks, const std::vector<std::vector<uint32_t>> &successors,
+    const std::vector<uint32_t> &group, uint32_t capacity, std::vector<uint64_t> &slack
+) {
+    const auto vector_call = [&](uint32_t t) {
+        const auto &v = tasks[t];
+        return v.active_mask == 2 && !v.sync_start && !v.inline_completed && !v.has_predicate &&
+               v.can_move_between_phases() && static_cast<uint32_t>(v.block_num) <= capacity;
+    };
+    const auto head = std::find_if(group.begin(), group.end(), [&](uint32_t t) {
+        return vector_call(t) && static_cast<uint32_t>(tasks[t].block_num) > capacity / 2 && successors[t].size() > 1;
+    });
+    if (head == group.end()) return;
+    const auto &next = successors[*head];
+    uint64_t remaining = 0;
+    for (auto t : next)
+        if (vector_call(t) && tasks[t].fanin_count == 1) remaining += tasks[t].block_num;
+    if (!remaining || remaining >= static_cast<uint32_t>(tasks[*head].block_num)) return;
+    const auto dependent_tail = [&](uint32_t t) {
+        if (!vector_call(t) || successors[t].size() != 1) return false;
+        const auto &consumer = tasks[successors[t].front()];
+        return consumer.can_move_between_phases() && !consumer.has_predicate &&
+               std::find(consumer.fanin_ids, consumer.fanin_ids + consumer.fanin_count, static_cast<int32_t>(*head)) !=
+                   consumer.fanin_ids + consumer.fanin_count;
+    };
+    uint64_t width = 0;
+    std::vector<uint32_t> tails;
+    for (auto t : group) {
+        if (!dependent_tail(t)) continue;
+        width += tasks[t].block_num;
+        if (width + remaining > capacity) return;
+        tails.push_back(t);
+    }
+    if (width + tasks[*head].block_num <= capacity) return;
+    for (auto t : tails)
+        slack[t] = 1;
+}
+
 // Two full Cube waves cannot run together. On an unmeasured calendar
 // an independent Vector producer can otherwise send the later wave
 // ahead of unrelated MIX work. Stage its input alongside the earlier
@@ -762,6 +804,7 @@ inline bool build_static_calendar(
         // work between these producers and their short consumers.
         for (const auto &group : successors) {
             if (group.size() < 2) continue;
+            pack_vector_siblings(tasks, successors, group, PLATFORM_AIV_CORES_PER_BLOCKDIM * cluster_count, slack);
             // When sibling Cube waves fit together, give the first
             // available clusters to the one feeding a serial Vector
             // tail. The tail has no spare block to hide late starts.

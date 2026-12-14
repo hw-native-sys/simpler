@@ -3333,6 +3333,31 @@ TEST(CalendarPhases, UnmeasuredSiblingVectorsShareAFullWaveBeforeTheirNarrowTail
     }
 }
 
+TEST(CalendarPhases, PackNarrowInputsWithTheSecondVectorWaveOnlyWhenTheyFit) {
+    // V6 and two V2 siblings overflow eight Vectors. Both siblings
+    // feed later joins with V6. A second V3 leaves room for both.
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {0}, {0}, {3}, {1, 3}, {2, 3}};
+    auto tasks = cube_tasks(fanins);
+    for (auto &t : tasks) {
+        t.active_mask = 2;
+        t.core_type_index = 1;
+    }
+    tasks[0].block_num = 8;
+    tasks[1].block_num = tasks[2].block_num = 2;
+    tasks[3].block_num = 6;
+    for (int width : {3, 5}) {
+        tasks[4].block_num = width;
+        CalendarPlan plan;
+        ASSERT_TRUE(build_static_calendar(tasks, 4, {}, &plan));
+        unsigned direct = 0;
+        for (uint32_t w = 4; w < 12; ++w) {
+            const auto pos = plan.indices[w] + 1;
+            if (pos < plan.indices[w + 1] && percounter_order_task_id(plan.rows[pos].entry) == 3) ++direct;
+        }
+        EXPECT_EQ(direct, width == 3 ? 6U : 4U);
+    }
+}
+
 TEST(CalendarPhases, PreferTheSharedInputToSeveralFullMixWaves) {
     const std::vector<std::vector<int32_t>> fanins{{}, {}, {1}, {1}};
     auto tasks = cube_tasks(fanins);
