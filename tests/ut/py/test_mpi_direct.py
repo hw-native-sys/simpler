@@ -12,7 +12,6 @@ from __future__ import annotations
 import ctypes
 import json
 import os
-import shutil
 import signal
 import socket
 import struct
@@ -85,6 +84,82 @@ def _topology_dict(*, second_host: str = "host-a") -> dict:
             },
         ],
     }
+
+
+@pytest.mark.parametrize("launcher", ["mpirun", "mpiexec"])
+def test_mpi_prerequisites_require_mpirun_on_path(launcher, monkeypatch, require_mpi):
+    require_mpi.cache_clear()
+    try:
+        monkeypatch.setattr("shutil.which", lambda name: f"/mpi/{name}" if name == launcher else None)
+        mpi = SimpleNamespace(get_vendor=lambda: ("MPICH", (4, 3, 2)))
+        monkeypatch.setattr(runtime_mod, "_import_mpi", lambda: mpi)
+        monkeypatch.setattr(supervisor_mod, "_detect_launcher_family", lambda _: "mpich")
+
+        if launcher == "mpiexec":
+            for default_mpich in (False, True):
+                with pytest.raises(pytest.skip.Exception, match="requires mpirun on PATH"):
+                    require_mpi(default_mpich=default_mpich)
+        else:
+            assert require_mpi() == "/mpi/mpirun"
+            with monkeypatch.context() as linux:
+                linux.setattr(sys, "platform", "linux")
+                assert require_mpi(default_mpich=True) == "/mpi/mpirun"
+    finally:
+        require_mpi.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("model", "family", "probe_rc", "outcome"),
+    [
+        ("Ascend910B4-1", "Ascend910B", 0, "skip"),
+        ("Ascend910B2C", "Ascend910B", 0, "skip"),
+        ("Ascend910_9392", "Ascend910_93", 0, "pass"),
+        ("Ascend910B2Z", None, 0, "No CANN platform configuration"),
+        ("Ascend910B2C", "", 0, "Unrecognized Short_SoC_version"),
+        ("Ascend910B2C", "unknown", 0, "Unrecognized Short_SoC_version"),
+        ("Ascend910_9392", None, 1, "SoC probe failed"),
+    ],
+)
+def test_nested_deferred_notify_classifies_host_soc(tmp_path, monkeypatch, model, family, probe_rc, outcome):
+    from tests.st.worker.comm_domain.deferred_notify import test_deferred_notify_remote_l2 as scene  # noqa: PLC0415
+
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(tmp_path))
+    # Exercise both CANN layouts and prefer the process architecture.
+    arch_dir = "aarch64-linux" if model == "Ascend910B4-1" else "x86_64-linux"
+    monkeypatch.setattr(scene.host_platform, "machine", lambda: arch_dir.removesuffix("-linux"))
+    configs = tmp_path / arch_dir / "data" / "platform_config"
+    configs.mkdir(parents=True)
+    if family is not None:
+        (configs / f"{model}.ini").write_text(f"Short_SoC_version={family}\n", encoding="utf-8")
+    probe = Mock(return_value=SimpleNamespace(returncode=probe_rc, stdout=json.dumps(model), stderr="ACL failure"))
+    run_nested = Mock()
+    require_mpi = Mock()
+    calls = Mock()
+    calls.attach_mock(require_mpi, "require_mpi")
+    calls.attach_mock(probe, "probe")
+    monkeypatch.setattr(scene, "subprocess", SimpleNamespace(run=probe))
+    monkeypatch.setattr(scene, "_run_nested_deferred_notify", run_nested)
+    if outcome == "pass":
+        scene.test_nested_deferred_notify("a2a3", [4, 5], tmp_path, require_mpi)
+        run_nested.assert_called_once_with(tmp_path, "a2a3", "127.0.0.1", [4, 5])
+    elif outcome == "skip":
+        with pytest.raises(pytest.skip.Exception, match=scene._A2_NESTED_FABRIC_SKIP):
+            scene.test_nested_deferred_notify("a2a3", [4, 5], tmp_path, require_mpi)
+    else:
+        with pytest.raises(pytest.fail.Exception, match=outcome):
+            scene.test_nested_deferred_notify("a2a3", [4, 5], tmp_path, require_mpi)
+    if outcome != "pass":
+        run_nested.assert_not_called()
+    assert calls.mock_calls == [
+        call.require_mpi(native=True, default_mpich=True),
+        call.probe(
+            [sys.executable, "-c", scene._DEVICE_SOC_PROBE, "4"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        ),
+    ]
 
 
 def test_l4_deployment_declares_callable_targets_before_init():
@@ -1303,16 +1378,10 @@ def _subworker_host_copy_case(*, nested):
             worker.release_buffer(host)
 
 
+@pytest.mark.direct_mpi
 @pytest.mark.parametrize("nested", [False, True], ids=["l3", "l4"])
-def test_mpi_subworker_copies_host_arguments_and_writes_back_only_on_success(nested):
-    from simpler.mpi_direct_supervisor import _detect_launcher_family  # noqa: PLC0415
-
-    launcher = shutil.which("mpiexec") or shutil.which("mpirun")
-    if not sys.platform.startswith("linux") or launcher is None or _detect_launcher_family(launcher) != "mpich":
-        pytest.skip("automatic Direct MPI requires Linux and MPICH")
-    pytest.importorskip("mpi4py")
-    if not hasattr(pytest.importorskip("_task_interface"), "_MpiDirectProgress"):
-        pytest.skip("native Direct MPI is unavailable")
+def test_mpi_subworker_copies_host_arguments_and_writes_back_only_on_success(nested, require_mpi):
+    require_mpi(native=True, default_mpich=True)
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join((str(Path(__file__).parent), env.get("PYTHONPATH", "")))
     result = subprocess.run(
@@ -2048,12 +2117,9 @@ def _inject_rank_cleanup_fault(tmp_path, mode, supervisor_ready, env):
         "executor-command-error",
     ],
 )
-def test_real_mpi_cpu_world_and_launcher_cleanup(tmp_path, mode):
-    launcher = shutil.which("mpirun") or shutil.which("mpiexec")
-    if launcher is None:
-        pytest.skip("mpirun or mpiexec is not on PATH")
-    assert launcher is not None
-    pytest.importorskip("mpi4py")
+@pytest.mark.direct_mpi
+def test_real_mpi_cpu_world_and_launcher_cleanup(tmp_path, mode, require_mpi):
+    launcher = require_mpi()
     topology = _topology_dict()
     topology["controller_host"] = "127.0.0.1"
     for spec in topology["executor_ranks"]:

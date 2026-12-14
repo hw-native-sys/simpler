@@ -11,6 +11,10 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import shutil
+import subprocess
+import sys
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
@@ -332,7 +336,8 @@ def test_a_standalone_resource_function_needs_no_runtime_marker():
     ]
 
 
-def test_a_runtime_less_resource_child_is_narrowed_by_nodeid_alone():
+@pytest.mark.parametrize("require_direct_mpi", [False, True])
+def test_a_runtime_less_resource_child_is_narrowed_by_nodeid_alone(monkeypatch, require_direct_mpi):
     # The child marker is separate from runtime selection, so a runtime-agnostic
     # job needs only its nodeid and the marker.
     cf = _load_root_conftest()
@@ -341,11 +346,19 @@ def test_a_runtime_less_resource_child_is_narrowed_by_nodeid_alone():
     )
     config = _Config(xdist_active=False, xdist_blocked=False)
 
+    getoption = config.getoption
+    monkeypatch.setattr(
+        config,
+        "getoption",
+        lambda name, default=None: require_direct_mpi if name == "--require-direct-mpi" else getoption(name, default),
+    )
+
     command = cf._resource_child_command(spec, [4, 5], "a2a3", "exclude", config)
 
     assert "--runtime" not in command
     assert "--resource-child" in command
     assert "t.py::test_two_rank" in command
+    assert ("--require-direct-mpi" in command) == require_direct_mpi
 
 
 def test_an_item_no_phase_runs_is_reported_as_unclaimed():
@@ -363,6 +376,77 @@ def test_an_item_no_phase_runs_is_reported_as_unclaimed():
     unclaimed = cf._collect_unclaimed_items([resource, l2, plain], jobs, ["host_build_graph"])
 
     assert [item.nodeid for item in unclaimed] == ["u.py::test_plain"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "platform", "strict", "expected"),
+    [
+        ("setup", "a2a3", True, 1),
+        ("different_reason", "a2a3", True, 1),
+        ("declared", "a2a3sim", True, 1),
+        ("declared", "a2a3", True, 0),
+        ("xfail", "a2a3", True, 1),
+        ("xpass", "a2a3", True, 1),
+        ("setup", "a2a3", False, 0),
+    ],
+)
+def test_required_direct_mpi_resource_child_exit_status(tmp_path, mode, platform, strict, expected):
+    shutil.copyfile(_ROOT / "conftest.py", tmp_path / "conftest.py")
+    test_file = tmp_path / "test_probe.py"
+    test_file.write_text(
+        """
+import os
+
+import pytest
+
+MODE = os.environ["SIMPLER_MPI_SKIP_TEST_MODE"]
+
+
+@pytest.fixture
+def maybe_skip():
+    if MODE == "setup":
+        pytest.skip("missing MPI prerequisite")
+
+
+@pytest.mark.device_count(2)
+@pytest.mark.direct_mpi
+@pytest.mark.coverage_skip(reason="confirmed A2", platforms=["a2a3"])
+@pytest.mark.xfail(MODE == "xpass", reason="confirmed A2")
+def test_direct_mpi_probe(maybe_skip):
+    if MODE == "xfail":
+        pytest.xfail("confirmed A2")
+    if MODE == "declared":
+        pytest.skip("confirmed A2")
+    if MODE == "different_reason":
+        pytest.skip("confirmed A2 (different reason)")
+""",
+        encoding="utf-8",
+    )
+    env = dict(os.environ, SIMPLER_MPI_SKIP_TEST_MODE=mode, PYTEST_ADDOPTS="", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    paths = [str(_ROOT), str(_ROOT / "python")]
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    command = [
+        sys.executable,
+        "-m",
+        "pytest",
+        test_file.name,
+        "--platform",
+        platform,
+        "--device",
+        "0,1",
+        "--max-parallel",
+        "1",
+    ]
+    if strict:
+        command.append("--require-direct-mpi")
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=45, check=False)
+    output = result.stdout + result.stderr
+    assert "[scheduler] START standalone test_direct_mpi_probe" in output, output
+    assert result.returncode == expected, output
+    if expected:
+        assert "Required Direct MPI test did not run successfully" in output, output
 
 
 class _Hook:

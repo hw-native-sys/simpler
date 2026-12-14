@@ -72,6 +72,8 @@ def _detect(tmp_path, files=None, *, base_sha=None):
         (_WSE_TOOL, (False, False, True), (True, True)),
         (f"{_WSE_TOOL}\n{_SHARED_CONVERTER}", (True, True, True), (True, True)),
         ("tools/foo.py", (True, True, True), (False, True)),
+        ("tools/ci/direct-mpi-requirements.txt", (True, True, True), (True, True)),
+        ("tools/ci/verify_direct_mpi.py", (True, True, True), (True, True)),
         (".github/workflows/_st-sim-wse.yml", (True, True, True), (True, True)),
         ("unclassified/new_file.cpp", (True, True, True), (True, True)),
         ("", (True, True, True), (True, True)),

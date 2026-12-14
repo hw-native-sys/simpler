@@ -9,18 +9,14 @@
 """Hardware ST for examples/workers/l3/multi_chip_dispatch."""
 
 import ctypes
-import importlib.util
 import os
-import shutil
 import struct
 import subprocess
 import sys
 from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 
-import _task_interface
 import pytest
-from simpler.mpi_direct_supervisor import _detect_launcher_family
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType, _bind_host_log_session_directory
 from simpler.worker import Worker
 
@@ -135,27 +131,12 @@ def _check_exec_heap_slices(st_platform, st_device_ids):
             os.waitpid(pid, os.WNOHANG)
 
 
-_MPI_DISPATCH_SKIP = "standalone Direct MPI requires Linux, native MPICH and mpi4py"
-
-
-def _require_direct_mpi():
-    mpirun = shutil.which("mpirun")
-    if (
-        sys.platform != "linux"
-        or mpirun is None
-        or not hasattr(_task_interface, "_MpiDirectProgress")
-        or importlib.util.find_spec("mpi4py") is None
-        or _detect_launcher_family(mpirun) != "mpich"
-    ):
-        pytest.skip(_MPI_DISPATCH_SKIP)
-
-
 @pytest.mark.platforms(["a2a3sim", "a2a3"])
-@pytest.mark.coverage_skip(platforms=["a2a3"], reason=_MPI_DISPATCH_SKIP)
+@pytest.mark.direct_mpi
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
-def test_direct_mpi_host_buffer_reuse(st_platform, st_device_ids, capsys):
-    _require_direct_mpi()
+def test_direct_mpi_host_buffer_reuse(st_platform, st_device_ids, capsys, require_mpi):
+    require_mpi(native=True, default_mpich=True)
     _check_direct_mpi_host_buffers(st_platform, st_device_ids, capsys)
 
 
@@ -164,14 +145,19 @@ def test_direct_mpi_host_buffer_reuse(st_platform, st_device_ids, capsys):
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)
+@pytest.mark.direct_mpi
 def test_direct_mpi_remote_host_buffer_reuse(
-    st_platform, st_device_ids, st_network1_peer, st_network1_remote_device_ids, st_network1_logs, capsys
+    st_platform,
+    st_device_ids,
+    st_network1_peer,
+    st_network1_remote_device_ids,
+    st_network1_logs,
+    capsys,
+    require_mpi,
+    network1_mpi,
 ):
-    _require_direct_mpi()
-    controller_host = os.environ.get("NETWORK1_LOCAL_IP")
-    mpi_python = os.environ.get("NETWORK1_MPI_PYTHON")
-    if not controller_host or not mpi_python:
-        pytest.skip("NETWORK1_LOCAL_IP and NETWORK1_MPI_PYTHON are required")
+    require_mpi(native=True, default_mpich=True)
+    controller_host, mpi_python = network1_mpi
     remote_host = st_network1_peer.endpoint.rsplit(":", 1)[0]
     _check_direct_mpi_host_buffers(
         st_platform,
@@ -272,16 +258,9 @@ def _check_direct_mpi_host_buffers(platform, device_ids, capsys, **placement):
 @pytest.mark.platforms(["a2a3sim"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(2)
-def test_two_default_mpi_workers_run_independently(st_device_ids):
-    mpirun = shutil.which("mpirun")
-    if (
-        sys.platform != "linux"
-        or mpirun is None
-        or not hasattr(_task_interface, "_MpiDirectProgress")
-        or importlib.util.find_spec("mpi4py") is None
-        or _detect_launcher_family(mpirun) != "mpich"
-    ):
-        pytest.skip(_MPI_DISPATCH_SKIP)
+@pytest.mark.direct_mpi
+def test_two_default_mpi_workers_run_independently(st_device_ids, require_mpi):
+    require_mpi(native=True, default_mpich=True)
     script = (
         "import sys\n"
         "from examples.workers.l3.multi_chip_dispatch.test_multi_chip_dispatch import _check_two_mpi_workers\n"
@@ -348,11 +327,11 @@ def _check_two_mpi_workers(first_id, second_id):
 
 
 @pytest.mark.platforms(["a2a3sim", "a2a3"])
-@pytest.mark.coverage_skip(platforms=["a2a3"], reason=_MPI_DISPATCH_SKIP)
+@pytest.mark.direct_mpi
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
-def test_direct_mpi_chip_dispatch(st_platform, st_device_ids):
-    _require_direct_mpi()
+def test_direct_mpi_chip_dispatch(st_platform, st_device_ids, require_mpi):
+    require_mpi(native=True, default_mpich=True)
     script = (
         "import sys\n"
         "from examples.workers.l3.multi_chip_dispatch.test_multi_chip_dispatch import _check_direct_mpi_chip_dispatch\n"

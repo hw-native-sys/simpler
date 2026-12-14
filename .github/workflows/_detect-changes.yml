@@ -235,11 +235,12 @@ jobs:
             echo "All changes are confined to other architectures or non-code; skipping wse"
           fi
 
-          # Test-category axis. Repo-local tools are not used by scene tests.
+          # Test-category axis. Scene jobs also consume the shared MPI setup inputs.
           ST_ONLY='^(tests/st/|examples/)'
           UT_ONLY='^(tests/ut/|tools/)'
+          SHARED_MPI='^tools/ci/(direct-mpi-requirements[.]txt|verify_direct_mpi[.]py)$'
 
-          ST_REMAINING=$(echo "$FILES" | grep -vE "$UT_ONLY" | grep -vE "$NON_CODE" || true)
+          ST_REMAINING=$(echo "$CODE" | awk -v ut="$UT_ONLY" -v mpi="$SHARED_MPI" 'NF && ($0 !~ ut || $0 ~ mpi)')
           if [ -n "$ST_REMAINING" ]; then
             echo "st_affected=true" >> "$GITHUB_OUTPUT"
           else

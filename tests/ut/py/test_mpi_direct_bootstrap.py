@@ -341,21 +341,17 @@ def test_startup_codec_supports_local_launcher_file():
 
 
 @pytest.mark.parametrize("fail_startup", [False, True])
-def test_real_mpi_bootstraps_packaged_controller_and_prefork_hooks(tmp_path, fail_startup):
+@pytest.mark.direct_mpi
+def test_real_mpi_bootstraps_packaged_controller_and_prefork_hooks(tmp_path, fail_startup, require_mpi):
     import gzip
     import hashlib
     import io
     import json
     import random
-    import shutil
     import tarfile
     import textwrap
 
-    mpirun = shutil.which("mpiexec") or shutil.which("mpirun")
-    if not mpirun:
-        pytest.skip("MPI launcher unavailable")
-    assert mpirun is not None
-    pytest.importorskip("mpi4py")
+    mpirun = require_mpi()
     prefix = "direct_bootstrap_artifact"
     source = (
         textwrap.dedent("""

@@ -8,14 +8,10 @@
 # -----------------------------------------------------------------------------------------------------------
 """Fetch peer Device-domain data with SDMA across local and remote L2 workers."""
 
-import importlib.util
 import json
-import os
-import shutil
 
 import pytest
 import torch
-from simpler.mpi_direct_supervisor import _detect_launcher_family
 from simpler.task_interface import AddressSpace, CallConfig, CommBufferSpec, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
@@ -30,18 +26,22 @@ _BUFFERS = ("input", "out", "result")
 @pytest.mark.platforms(["a2a3"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.sdma
+@pytest.mark.direct_mpi
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)
 def test_sdma_local_and_remote_l2(
-    st_platform, st_device_ids, st_network1_peer, st_network1_remote_device_ids, st_network1_logs, capfd, monkeypatch
+    st_platform,
+    st_device_ids,
+    st_network1_peer,
+    st_network1_remote_device_ids,
+    st_network1_logs,
+    capfd,
+    monkeypatch,
+    require_mpi,
+    network1_mpi,
 ):
-    launcher = shutil.which("mpirun")
-    if launcher is None or importlib.util.find_spec("mpi4py") is None or _detect_launcher_family(launcher) != "mpich":
-        pytest.skip("standalone Direct MPI requires MPICH and mpi4py")
-    local_host = os.environ.get("NETWORK1_LOCAL_IP")
-    mpi_python = os.environ.get("NETWORK1_MPI_PYTHON")
-    if not local_host or not mpi_python:
-        pytest.skip("NETWORK1_LOCAL_IP and NETWORK1_MPI_PYTHON are required")
+    require_mpi(native=True, default_mpich=True)
+    local_host, mpi_python = network1_mpi
     remote_host = st_network1_peer.endpoint.rsplit(":", 1)[0]
     assert local_host != remote_host, "this test requires two distinct hosts"
     # MPICH SSH startup must forward the Direct MPI token without Level Zero discovery.
