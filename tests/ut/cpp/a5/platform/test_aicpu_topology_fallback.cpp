@@ -449,6 +449,32 @@ TEST(A5AicpuLaunchPlan, AutoShrinksAndWarnsBelowFiveStableCpus) {
     EXPECT_EQ(plan.allowed_cpus, (std::vector<int32_t>{1, 3, 5, 7}));
 }
 
+TEST(A5AicpuLaunchPlan, AutoHintChangesOnlyActiveRoles) {
+    AicpuTopology topology;
+    topology.source = AicpuTopologySource::kOccupyFallback;
+    topology.scenario_type = AicpuScenarioType::kUnknown;
+    ASSERT_TRUE(enumerate_cpus_from_occupy(0x1f8U, topology.os_schedulable_cpus));
+    set_device_occupy(topology, 0x1f8U);
+    AicpuLaunchPlan plan;
+    std::string error;
+
+    auto check = [&](int requested, int hint, int expected) {
+        ASSERT_TRUE(build_aicpu_launch_plan(topology, requested, plan, error, hint)) << error;
+        EXPECT_EQ(plan.requested_active_count, requested);
+        EXPECT_EQ(plan.effective_active_count, expected);
+        EXPECT_EQ(plan.allowed_cpus.size(), static_cast<size_t>(expected));
+        EXPECT_EQ(plan.launch_count, 6);
+    };
+    check(0, 2, 2);
+    check(0, 0, 5);
+    check(0, 2, 2);
+    check(3, 2, 3);
+    check(5, 2, 5);
+    check(0, 1, 5);
+    check(0, 6, 5);
+    EXPECT_FALSE(build_aicpu_launch_plan(topology, 1, plan, error, 2));
+}
+
 TEST(A5AicpuLaunchPlan, AssignsRolesFromFiveCpuOccupyMask) {
     AicpuTopology topology;
     topology.source = AicpuTopologySource::kOccupyFallback;

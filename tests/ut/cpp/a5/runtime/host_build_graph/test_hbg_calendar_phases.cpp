@@ -32,10 +32,12 @@
 #include "host/calendar_image.h"
 #include "host/calendar_phase_placement.h"
 #include "host/calendar_protocol_score.h"
+#include "host/calendar_thread_policy.h"
 #include "host/graph_template.h"
 #include "scheduler/argument_replicas.h"
 #include "host_build_graph/host/graph_host_state.h"
 #include "host_build_graph/host/orchestrator.h"
+#include "host_build_graph/runtime.h"
 #include "host_build_graph/shared_memory.h"
 #include "utils/device_arena.h"
 
@@ -5478,6 +5480,23 @@ TEST(CalendarPhases, BootstrapPrefixAndSegmentBytesWrittenMatchActualAcrossPrefi
             }
         }
     }
+}
+
+TEST(CalendarThreadPolicyTest, SelectsTwoThreadsOnlyForEligibleZeroGraphRuns) {
+    EXPECT_EQ(select_calendar_auto_aicpu_threads(CalendarAicpuThreadPolicyInput{0, 0, false}), 2);
+    EXPECT_EQ(select_calendar_auto_aicpu_threads(CalendarAicpuThreadPolicyInput{1, 0, false}), 0);
+    EXPECT_EQ(select_calendar_auto_aicpu_threads(CalendarAicpuThreadPolicyInput{0, 1, false}), 0);
+    EXPECT_EQ(select_calendar_auto_aicpu_threads(CalendarAicpuThreadPolicyInput{0, 0, true}), 0);
+    EXPECT_EQ(select_calendar_auto_aicpu_threads(CalendarAicpuThreadPolicyInput{2, 1, true}), 0);
+}
+
+TEST(RuntimeAutoAicpuHint, DefaultsZeroStoresHintAndResetsOnBootstrapClear) {
+    Runtime runtime;
+    EXPECT_EQ(runtime.preferred_auto_aicpu_thread_num(), 0);
+    runtime.set_preferred_auto_aicpu_thread_num(2);
+    EXPECT_EQ(runtime.preferred_auto_aicpu_thread_num(), 2);
+    runtime.publish_scheduler_bootstrap(0, 0);
+    EXPECT_EQ(runtime.preferred_auto_aicpu_thread_num(), 0);
 }
 
 }  // namespace

@@ -110,7 +110,7 @@ struct alignas(uint64_t) RuntimeEnv {
 };
 
 struct alignas(uint64_t) CallConfig {
-    // 0 = auto: use the architecture default (a2a3: 4; a5: 5).
+    // 0 = auto: the platform resolves the active count for this workload.
     // Explicit normal-run values must be at least 2.
     int32_t aicpu_thread_num = 0;
     int32_t enable_chip_swimlane = 0;

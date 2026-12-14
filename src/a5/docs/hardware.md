@@ -152,7 +152,7 @@ report what user code can address.
 
 | You are doing… | Use |
 | -------------- | --- |
-| Configuring runtime `aicpu_thread_num` | **0 = auto** → architecture default 5; explicit values pass configuration validation in `[2, 5]`. The device-visible OCCUPY population may be larger because launch coverage and active O/S roles are separate counts |
+| Configuring runtime `aicpu_thread_num` | **0 = auto** targets 2 active threads for onboard HBG Calendar runs with no Graph invocations, no URMA domains and no diagnostics. Other runs target 5. Explicit values must be in `[2, 5]`. The device-visible OCCUPY population may be larger because launch coverage and active O/S roles are separate counts |
 | Setting kernel `block_dim` for AICore | **user-visible** (per CANN ini for your specific SKU) |
 | Counting cores in a multi-die a5 device | **per-device** HAL CORE_NUM (= 2 × per-die) |
 | Reasoning about hyperthreading on AICPU | **DSMI CPU_TOPO** (only it shows the hyperthread pair on cpu_id 1+2) |

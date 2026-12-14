@@ -181,6 +181,42 @@ def calendar_worker(st_platform, st_device_ids, caplog):
         yield resources
 
 
+@pytest.mark.platforms(["a5"])
+def test_calendar_auto_threads_follow_each_bind(calendar_worker, st_platform, capfd, drain_host_log, tmp_path):
+    worker, (out, _, prefix_out) = calendar_worker
+    ordinary = worker.register(_build_callable(st_platform, "aicpu_orchestration_entry_outer"))
+    graph = worker.register(_build_callable(st_platform))
+    drain_host_log(capfd)
+
+    def run(handle, config=None):
+        _run(worker, handle, (out, prefix_out), _Invocation(mark=1), config=config)
+        log = drain_host_log(capfd)
+        plans = re.findall(r"AICPU ALLOWED_CPUS = .*active=(\d+) launch=(\d+) user_cpus=(\d+)", log)
+        assert len(plans) == 1, log
+        active, launch, usable = map(int, plans[0])
+        assert 2 <= active <= usable <= launch
+        return active, launch, usable
+
+    active, launch, usable = run(ordinary)
+    assert active == 2
+    normal = (min(5, usable), launch, usable)
+    assert run(graph) == normal
+    assert run(ordinary) == (2, launch, usable)
+
+    for requested in (3, 5):
+        if requested <= usable:
+            explicit = CallConfig()
+            explicit.aicpu_thread_num = requested
+            assert run(ordinary, explicit) == (requested, launch, usable)
+
+    # Matching collectors must keep the same shape across Graph boundaries.
+    diagnostic = CallConfig()
+    diagnostic.enable_chip_swimlane = 2
+    diagnostic.output_prefix = str(tmp_path)
+    for handle in (ordinary, graph, ordinary):
+        assert run(handle, diagnostic) == normal
+
+
 def test_graph_calendar_reuses_plan_across_runs(calendar_worker, st_platform, capfd, drain_host_log):
     worker, (out_a, out_b, prefix_out) = calendar_worker
     target = _build_callable(st_platform)

@@ -170,10 +170,11 @@ bool compute_unknown_allowed_cpus(
 );
 
 // Resolve automatic/manual active count, affinity and physical launch count.
-// Automatic mode shrinks when fewer than PLATFORM_DEFAULT_AICPU_THREAD_NUM CPUs are
-// stably reachable. Manual mode is exact. Launch coverage is never clamped.
+// A valid runtime hint can lower the automatic target before the reachable CPU cap.
+// Manual mode is exact. Launch coverage is never clamped.
 bool build_aicpu_launch_plan(
-    const AicpuTopology &topology, int32_t requested_active_count, AicpuLaunchPlan &out_plan, std::string &out_error
+    const AicpuTopology &topology, int32_t requested_active_count, AicpuLaunchPlan &out_plan, std::string &out_error,
+    int32_t auto_hint = 0
 );
 
 const char *aicpu_scenario_name(AicpuScenarioType scenario);

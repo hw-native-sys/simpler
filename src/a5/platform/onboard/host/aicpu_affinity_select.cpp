@@ -598,7 +598,8 @@ bool compute_scenario_allowed_cpus(
 }
 
 bool build_aicpu_launch_plan(
-    const AicpuTopology &topology, int32_t requested_active_count, AicpuLaunchPlan &out_plan, std::string &out_error
+    const AicpuTopology &topology, int32_t requested_active_count, AicpuLaunchPlan &out_plan, std::string &out_error,
+    int32_t auto_hint
 ) {
     out_plan = {};
     out_error.clear();
@@ -630,7 +631,10 @@ bool build_aicpu_launch_plan(
         return false;
     }
 
-    const int32_t desired = automatic ? PLATFORM_DEFAULT_AICPU_THREAD_NUM : requested_active_count;
+    const int32_t auto_target = auto_hint >= 2 && auto_hint <= PLATFORM_DEFAULT_AICPU_THREAD_NUM ?
+                                    auto_hint :
+                                    PLATFORM_DEFAULT_AICPU_THREAD_NUM;
+    const int32_t desired = automatic ? auto_target : requested_active_count;
     const int32_t effective = automatic ? std::min<int32_t>(desired, out_plan.stable_reachable_count) : desired;
     if (!automatic && stable_reachable < static_cast<size_t>(effective)) {
         out_error = "stable reachable AICPU count " + std::to_string(stable_reachable) +

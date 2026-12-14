@@ -43,6 +43,7 @@
 #include "calendar_cache.h"
 #include "calendar_image.h"
 #include "calendar_phase_placement.h"
+#include "calendar_thread_policy.h"
 #include "graph_template.h"
 #include "region_plan.h"
 #include "profiling.h"
@@ -892,6 +893,9 @@ inline int publish_calendar_state(
         SCHEDULER_RUNTIME_MODE_CALENDAR, device_base + layout.control_offset, lifecycle_notify,
         device_base + layout.control_offset + offsetof(PercounterControl, rejected_exit)
     );
+    runtime->set_preferred_auto_aicpu_thread_num(select_calendar_auto_aicpu_threads(
+        CalendarAicpuThreadPolicyInput{graph.invocations.size(), urma_domains.size(), dump_offset != 0}
+    ));
     const bool has_idle_tail = calendar.range_worker_end[0] < cluster_count ||
                                calendar.range_worker_end[1] < static_cast<uint32_t>(worker_count);
     if (has_idle_tail && graph.invocations.empty() && (layout.profiling_level == 0 || layout.profiling_level == 2) &&

@@ -213,11 +213,8 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
 
     // Execution parameters for AICPU scheduling.
     //
-    // aicpu_thread_num is the total AICPU thread count launched on this run.
-    // host_build_graph builds the task graph on the host, so there is no
-    // on-device orchestrator: every thread is a scheduler that dispatches tasks
-    // to AICore. The highest-index thread additionally performs the one-time
-    // host-orch boot (attach SM, latch task count) before it starts dispatching.
+    // Active AICPU participants after the affinity gate. Physical launch coverage
+    // can be larger. On A5 Calendar the last participant supervises the lanes.
     int aicpu_thread_num;
     uint64_t ccu_workspace_addr;
 
@@ -397,6 +394,8 @@ private:
         RunImagePublication pending_publication_;
         std::shared_ptr<const RunImagePublication> prepared_publication_;
         const CoreInputCacheProof *callable_input_cache_proofs_{nullptr};
+        // Only A5 onboard Calendar supplies an automatic thread preference for this binding.
+        int32_t preferred_auto_aicpu_thread_num_{0};
     };
     HostOnlyState host_;
 
@@ -489,6 +488,8 @@ public:
     bool has_recorded_graphs() const { return dev.graph_section_bytes != 0; }
     int get_aicpu_thread_num() const { return dev.aicpu_thread_num; }
     void set_aicpu_thread_num(int n) { dev.aicpu_thread_num = n; }
+    int32_t preferred_auto_aicpu_thread_num() const { return host_.preferred_auto_aicpu_thread_num_; }
+    void set_preferred_auto_aicpu_thread_num(int32_t n) { host_.preferred_auto_aicpu_thread_num_ = n; }
     Handshake *get_workers() { return reinterpret_cast<RuntimeSharedState *>(dev.shared_state_addr)->workers; }
     const Handshake *get_workers() const {
         return reinterpret_cast<const RuntimeSharedState *>(dev.shared_state_addr)->workers;
@@ -499,6 +500,7 @@ public:
         uint32_t mode, uint64_t worker_context_base, uint64_t lifecycle_notify_address = 0,
         uint64_t rejected_exit_address = 0
     ) {
+        host_.preferred_auto_aicpu_thread_num_ = 0;
         dev.scheduler_bootstrap.runtime_mode = mode;
         dev.scheduler_bootstrap.calendar_worker_limits = 0;
         dev.scheduler_bootstrap.worker_context_base = worker_context_base;

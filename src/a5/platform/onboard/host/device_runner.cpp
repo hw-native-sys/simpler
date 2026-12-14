@@ -514,7 +514,9 @@ int DeviceRunner::prepare_execution(
         }
         simpler::a5::AicpuLaunchPlan launch_plan;
         std::string plan_error;
-        if (!simpler::a5::build_aicpu_launch_plan(topology, requested_aicpu_num, launch_plan, plan_error)) {
+        // Keep collector shapes stable across ordinary and Graph runs with matching diagnostics.
+        const int32_t auto_hint = config.diagnostics_any() ? 0 : runtime.preferred_auto_aicpu_thread_num();
+        if (!simpler::a5::build_aicpu_launch_plan(topology, requested_aicpu_num, launch_plan, plan_error, auto_hint)) {
             LOG_ERROR(
                 "cannot build AICPU launch plan: soc=%s scenario=%s occupy=0x%llx reason=%s",
                 topology.soc_name.empty() ? "(unknown)" : topology.soc_name.c_str(),

@@ -365,8 +365,13 @@ Determinism and state consistency:
    and `hyperthread_id`.
 3. Select a scenario policy from `kFg`, `kPg1`, or `kPg2`, or take the
    `kUnknown` fallback in step 8.
-4. Resolve `aicpu_thread_num=0` to the automatic default of five. Reject manual
-   values outside 2-5. For every known scenario and active count, validate the
+4. For `aicpu_thread_num=0`, target two active threads on onboard HBG Calendar
+   runs with no Graph invocations, no URMA domains and no diagnostics. Two
+   participants share core discovery and retirement. Otherwise target five.
+   Even an empty argument dump keeps the normal target when capture is enabled.
+   This keeps collector sizes stable across ordinary and Graph runs with the
+   same diagnostics. Reject manual values outside 2-5. For every known
+   scenario and active count, validate the
    common requirements and the policy-specific capacity in Section 5.
 5. Place O and S using the selected scenario policy in Section 4. The scenario
    policy overrides the global placement preferences where Section 4 states an
@@ -379,8 +384,8 @@ Determinism and state consistency:
 8. For `kUnknown`, sort valid metadata by die, cluster, physical CPU,
    hyperthread, and logical CPU. OCCUPY-only inputs have no physical metadata,
    so their order reduces to logical CPU ID. A manual request selects exactly
-   that many CPUs and fails on insufficient capacity; automatic mode selects up
-   to five and may shrink to the available count. At least two CPUs are
+   that many CPUs and fails on insufficient capacity; automatic mode caps the
+   target from step 4 at the available count. At least two CPUs are
    required. The last selection is O and the preceding selections are S. Emit
    a Host warning when this fallback is reached because live CPU_TOPO was
    unavailable. Driver-provided but unclassified topology remains observable
