@@ -37,8 +37,8 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     const int32_t size = args.scalar<int32_t>(0);
     const auto context = args.scalar<int64_t>(1);
     const auto tag = args.scalar<int32_t>(2);
-    if (rt_available_cluster_count() != 32 || rt_available_aiv_count() != 64 || size != 1159 || !context)
-        throw std::runtime_error("Lowlat requires a full A5 and a two-rank communication domain");
+    if (rt_available_cluster_count() != 32 || rt_available_aiv_count() != 64 || size != 1159)
+        throw std::runtime_error("Lowlat requires a full A5 and 1159 schedule rows");
 
     // Tensor creators in the capture are not executable. Submit only compute
     // rows, in source order, and let Calendar choose the workers and barriers.

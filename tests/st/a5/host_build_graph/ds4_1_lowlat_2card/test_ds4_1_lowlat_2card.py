@@ -178,7 +178,8 @@ def check_window(received, initial, rank):
     snapshot[:2, rank] = 0
     snapshot[2:].fill(1)
     dst = packets(expected)[:, :, 1]
-    dst[:] = packets(initial[1 - rank])[:, :, 0]
+    peer = rank if len(initial) == 1 else 1 - rank
+    dst[:] = packets(initial[peer])[:, :, 0]
     dst[:-HEAD, rank] = 0
     dst[-HEAD:, rank] = packets(initial[rank])[-HEAD:, rank, 0]
     np.testing.assert_array_equal(received, expected)
@@ -190,8 +191,11 @@ def rank_directories(output):
 
 def audit(output, *, chip_swimlane, dep_gen):
     """Only single-round replays have diagnostic output."""
+    audit_directories(rank_directories(output), chip_swimlane=chip_swimlane, dep_gen=dep_gen)
+
+
+def audit_directories(directories, *, chip_swimlane, dep_gen):
     _, records, edges = schedule()
-    directories = rank_directories(output)
     if dep_gen:
         for directory in directories:
             path = directory / "deps.json"
@@ -270,7 +274,10 @@ def run(worker, handle, devices, options, output):
             args.add_tensor(schedule_arg, TensorArgType.INPUT, transfer=TensorTransfer.NONE)
             args.add_tensor(stamps[rank].tensor((EXECUTIONS,), DataType.INT32), TensorArgType.INOUT)
             args.add_tensor(domain[rank].buffers["packets"].tensor((WORDS,), DataType.INT32), TensorArgType.INOUT)
-            for value in (len(table), domain.device_context(rank), tag + rank * 100000):
+            context = domain.device_context(rank)
+            if not context:
+                raise RuntimeError("Two-card replay requires a communication context")
+            for value in (len(table), context, tag + rank * 100000):
                 args.add_scalar(int(value))
             cfg = CallConfig()
             cfg.enable_chip_swimlane = options["enable_chip_swimlane"]
