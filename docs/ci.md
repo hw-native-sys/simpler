@@ -7,7 +7,7 @@ The CI pipeline maps test categories (st, ut-py, ut-cpp) × hardware tiers to Gi
 Design principles:
 
 1. **Share setup by runner** — Python and C++ UT share the appropriate CPU or SDK-enabled host. SDK-only checks run outside the device allocation.
-2. **Runner matches hardware tier** — no-hardware PR jobs run on `[self-hosted, cpu]`, with Ubuntu/macOS coverage in Daily; platform-specific tests run on self-hosted runners with the matching label (`a2a3`, `a5`).
+2. **Runner matches hardware tier** — PR tests without hardware run on `[self-hosted, cpu]`. A native compile check runs on `macos-latest`. Daily retains Ubuntu and macOS test coverage. Platform-specific tests run on self-hosted runners with the matching label (`a2a3`, `a5`).
 3. **Select architecture and execution requirements independently** — CPU and SDK UT use `--ut-arches`. Device UT use `requires_hardware` with the matching `--platform`. CTest targets carry both architecture and execution labels.
 4. **sim = no hardware** — `a2a3sim`/`a5sim`/`wsesim` PR jobs run on the self-hosted CPU pool alongside unit tests.
 5. **Skip irrelevant platforms, and irrelevant suites** — `detect-changes` gates `st-sim-*` and `st-onboard-*` by platform, so a PR confined to one of A2/A3, A5 or WSE skips the other platforms' scene-test runs. The packaged offline tools under `simpler_setup/tools/wse/` belong to WSE. The shared swimlane converter still selects all platforms. The CPU `ut` job covers shared contracts on every platform. WSE-only changes skip both hardware UT jobs. Changes confined to `tests/st/` or `examples/` skip UT. Changes confined to `tests/ut/` or `tools/` skip scene tests. Changes to shared infrastructure such as the root `conftest.py`, `pyproject.toml`, `simpler_setup/` or `tests/lint/` select both suites.
@@ -44,7 +44,7 @@ The matrix covers automatic PR CI, on-demand PR commands and Daily.
 `ci.yml` and `daily.yml` define
 triggers, `needs:`, gate `if:` expressions, runner/setup inputs, and matrix
 shape. The executable job bodies live in reusable workflows:
-`_detect-changes.yml`, `_pre-commit.yml`, `_ut-no-hardware.yml`,
+`_detect-changes.yml`, `_pre-commit.yml`, `_macos-compile.yml`, `_ut-no-hardware.yml`,
 `_packaging.yml`, `_profiling-flags-smoke.yml`, `_st-sim-a2a3.yml`,
 `_st-sim-a5.yml`, `_st-sim-wse.yml`, `_ut-npu-a2a3.yml`, `_ut-npu-a5.yml`,
 `_st-npu-a2a3.yml`, `_st-npu-a5.yml`, `_st-network1.yml`,
@@ -115,10 +115,11 @@ packages provide the required public HCCP headers.
 ```text
 PullRequest
   ├── pre-commit             (self-hosted CPU)
+  ├── macos-compile          (macos-latest)            — macos_targets
   ├── packaging-matrix       (self-hosted CPU, Python ≥3.10)          — [needs !examples_only && !tests_only]
   ├── profiling-flags-smoke  (self-hosted CPU)         — (a2a3_changed || a5_changed) && !examples_only && !tests_only
   ├── ut                     (self-hosted CPU, Python ≥3.10)          — Python + C++ UT, no hardware [needs ut_affected]
-  ├── detect-changes         (reusable; self-hosted CPU in ci.yml) — outputs non_code_only, {a2a3,a5,wse}_changed, {st,ut}_affected, examples_only, tests_only
+  ├── detect-changes         (reusable; self-hosted CPU in ci.yml) — outputs non_code_only, macos_targets, macos_runtimes, {a2a3,a5,wse}_changed, {st,ut}_affected, examples_only, tests_only
   ├── st-sim-a2a3            (self-hosted CPU)          — a2a3_changed && st_affected
   ├── st-sim-a5              (self-hosted CPU)          — a5_changed && st_affected
   ├── st-sim-wse             (self-hosted CPU)          — wse_changed && st_affected
@@ -139,6 +140,7 @@ Maintainer/admin PR comment /run a3-network1
 
 | Job | Runner | What it runs |
 | --- | ------ | ------------ |
+| `macos-compile` | `macos-latest` | Apple Clang compile and link check for selected native targets. |
 | `ut` | self-hosted CPU, Python ≥3.10 | Common no-hardware cases plus Python and C++ cases for `ut_arches`. |
 | `st-sim-a2a3` | self-hosted CPU | `pytest examples tests/st --platform a2a3sim` |
 | `st-sim-a5` | self-hosted CPU | `pytest examples tests/st --platform a5sim` |
@@ -188,6 +190,10 @@ checks list. `✓` runs on every invocation, `hosted` / `pool` select by
 `setup_variant`, `build` runs only when the diff needs a build and `lint` only
 when it does not, and `—` is absent. Rows keep the template order above except
 where the exception table below says otherwise.
+
+The hosted `macos-compile` job checks out the target, sets up Python and
+restores ccache. Its `Set up environment` step installs ccache and any
+required binding dependencies. The compile step uses Apple Clang directly.
 
 CPU jobs:
 
@@ -580,8 +586,18 @@ not need `--max-parallel` manually.
 ### Scheduling constraints
 
 - PR simulation and no-hardware unit tests run on the self-hosted CPU pool; Daily retains GitHub-hosted coverage.
+- `macos-compile` runs alongside the Linux jobs after change detection and pre-commit.
+  Apple Clang compiles and links the selected native targets with `-O0 -g0` and `ccache`.
+  Binding and worker changes select the Python extension. Runtime changes select the
+  affected A2/A3 or A5 simulator. Shared API headers such as `platform_comm/comm.h`,
+  `comm_context.h` and `worker/runtime_c_api.h` select the extension and a simulator. The shared
+  `host_build_graph/full_arena` implementation requires A2/A3. Other shared inputs
+  use A5 unless an architecture is already selected. The check defaults to `host_build_graph`, selects
+  `tensormap_and_ringbuffer` for changes to that runtime and builds both when both change.
+  WSE-only, onboard-only, test, example and documentation changes skip this job.
+  It skips PyTorch installation, packaging and test execution. Daily retains full coverage.
 - Change detection and pre-commit start with 100 commits of checkout history. They use the admitted PR base SHA when available, fetching only a missing base commit. If the merge-base is outside the shallow history, they deepen the head and base histories in two bounded rounds of 100 and 400 commits, without fetching every branch or tag. Unresolved history makes the detector run the full matrix; pre-commit fails with an explicit error rather than emitting an empty base SHA.
-- `detect-changes` is implemented once in [`.github/workflows/_detect-changes.yml`](../.github/workflows/_detect-changes.yml) and computes four axes from the PR diff — non-code (`non_code_only`), architecture (`a2a3_changed` / `a5_changed` / `wse_changed`), test category (`st_affected` / `ut_affected`), and corpus (`examples_only` / `tests_only`) — **all of them derived from one `NON_CODE` set**: `docs/`, `.docs/`, `.claude/`, `mkdocs.yml`, `.github/workflows/docs.yml`, `.gitignore`, `.pre-commit-config.yaml`, and any `*.md` file anywhere. Membership follows a file's *effect*, not its path — `mkdocs.yml` and `docs.yml` are docs tooling that happens to live outside `docs/`. An arch flag is `false` only when every changed file is in the other platforms' trees (`src/{arch}/`, `examples/{arch}/`, `tests/{st,ut/cpp}/{arch}/`) or in `NON_CODE`. The native capture suite under `tests/st/a2a3/kernel_capture/` runs on both A2/A3 and A5, with platform-specific recovery sources. Each platform also owns its `tests/ut/py/{arch}/` directory. Anything else — shared C++ (`src/common/`), Python (`python/`, `simpler_setup/`), build files (`CMakeLists.txt`, `pyproject.toml`), shared test infra (top-level `tests/ut/py/` modules, `tests/lint/`), tooling (`tools/`), or any CI implementation workflow (`.github/workflows/ci.yml`, `.github/workflows/_*.yml`) — flips all three architecture flags to `true`. CI implementation workflows are deliberately excluded from `NON_CODE`: a change to the gates or reusable job bodies must run the complete automatic matrix.
+- `detect-changes` is implemented once in [`.github/workflows/_detect-changes.yml`](../.github/workflows/_detect-changes.yml) and computes four test-selection axes from the PR diff — non-code (`non_code_only`), architecture (`a2a3_changed` / `a5_changed` / `wse_changed`), test category (`st_affected` / `ut_affected`), and corpus (`examples_only` / `tests_only`) — **all of them derived from one `NON_CODE` set**: `docs/`, `.docs/`, `.claude/`, `mkdocs.yml`, `.github/workflows/docs.yml`, `.gitignore`, `.pre-commit-config.yaml`, and any `*.md` file anywhere. Membership follows a file's *effect*, not its path — `mkdocs.yml` and `docs.yml` are docs tooling that happens to live outside `docs/`. An arch flag is `false` only when every changed file is in the other platforms' trees (`src/{arch}/`, `examples/{arch}/`, `tests/{st,ut/cpp}/{arch}/`) or in `NON_CODE`. The native capture suite under `tests/st/a2a3/kernel_capture/` runs on both A2/A3 and A5, with platform-specific recovery sources. Each platform also owns its `tests/ut/py/{arch}/` directory. Anything else — shared C++ (`src/common/`), Python (`python/`, `simpler_setup/`), build files (`CMakeLists.txt`, `pyproject.toml`), shared test infra (top-level `tests/ut/py/` modules, `tests/lint/`), tooling (`tools/`), or any CI implementation workflow (`.github/workflows/ci.yml`, `.github/workflows/_*.yml`) — flips all three architecture flags to `true`. CI implementation workflows are deliberately excluded from `NON_CODE`: a change to the gates or reusable job bodies must run the complete automatic matrix.
 - **Suite and UT selection.** The detector sets `st_affected=false` when all code changes match `UT_ONLY='^(tests/ut/|tools/)'`. For each UT-affecting path the detector accumulates architectures in `ut_arches` and sets the device and SDK flags for the applicable architectures. Ordinary UT modules select CPU tests. A device or SDK module selects the matching environment. Shared infrastructure and an unavailable diff select all supported environments.
 - **Corpus axis:** `EXAMPLES_ONLY='^examples/'` and `TESTS_ONLY='^(tests/)'`, same shape again, one per side of the product jobs' payload. `packaging-matrix` and `profiling-flags-smoke` build and install the product and then exercise it with a fixed, tiny payload — one entry-point script (a `tests/st/` file) and one `vector_example` — so neither reads either suite as a corpus, and a diff confined to `examples/` or to `tests/` cannot reach them: `wheel.packages` is `["simpler_setup", "python/simpler"]`, so both partitions are provably absent from the product. A payload file changed under either is still exercised by the scene-test job that reads the same corpus.
 - **Gated jobs (scene tests):** automatic `st-sim-{a2a3,a5,wse}`, `st-onboard-{a2a3,a5}` and `st-framework-{a2a3,a5}` run iff their platform's flag **and** `st_affected` are `true`.
@@ -878,7 +894,7 @@ See [PR hardware test commands](ci/pr-commands.md) for permissions and recovery.
 
 ### Self-hosted CPU runner contract
 
-All eight no-hardware jobs in `ci.yml` (`detect-changes`, `pre-commit`, `ut`,
+The eight Linux CPU jobs in `ci.yml` (`detect-changes`, `pre-commit`, `ut`,
 `packaging-matrix`, `profiling-flags-smoke`, `st-sim-a2a3`, `st-sim-a5`, `st-sim-wse`) use
 `[self-hosted, cpu]`. The runner label accepts either ARM64 or X64 hosts.
 Default installation discovers and builds WSE alongside A2/A3 and A5 when the

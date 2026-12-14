@@ -1,0 +1,75 @@
+name: macOS compile
+
+permissions:
+  contents: read
+
+on:
+  workflow_call:
+    inputs:
+      runtimes:
+        required: true
+        type: string
+      targets:
+        required: true
+        type: string
+
+jobs:
+  run:
+    name: macos-compile
+    runs-on: macos-latest
+    timeout-minutes: 6
+    env:
+      TARGETS: ${{ inputs.targets }}
+      CC: /usr/bin/clang
+      CXX: /usr/bin/clang++
+    steps:
+      - name: Checkout target
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: ./.github/actions/setup-python
+        with:
+          python-version: "3.12"
+
+      - name: Cache ccache objects
+        uses: ./.github/actions/cache-ccache
+
+      - name: Set up environment
+        run: |
+          # The universal binary avoids installing Homebrew dependencies on each runner.
+          release=ccache-4.14.4-darwin
+          archive="$RUNNER_TEMP/$release.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/ccache/ccache/releases/download/v4.14.4/$release.tar.gz"
+          echo "de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72  $archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" "$release/ccache"
+          echo "$RUNNER_TEMP/$release" >> "$GITHUB_PATH"
+          if [[ "$TARGETS" == *"_task_interface"* ]]; then
+            python -m venv .venv
+            .venv/bin/python -m pip install 'nanobind>=2,<3' ninja
+          fi
+
+      - name: Compile and link selected native targets
+        env:
+          SIMPLER_BUILD_RUNTIMES: ${{ inputs.runtimes }}
+          CCACHE_COMPILERCHECK: content
+        run: |
+          # The compiler paths are shims for the selected Xcode toolchain.
+          CCACHE_NAMESPACE="$("$CXX" --version | head -1)-$(xcrun --show-sdk-version)"
+          export CCACHE_NAMESPACE
+          ccache --zero-stats
+
+          # Runtime targets add -O3 -g after CXXFLAGS. Append the smoke flags last.
+          export CMAKE_CXX_COMPILER_LAUNCHER='bash;-c;exec ccache "$@" -O0 -g0;compile'
+          read -ra targets <<< "$TARGETS"
+          if [[ "$TARGETS" == *"_task_interface"* ]]; then
+            source .venv/bin/activate
+            export CMAKE_GENERATOR=Ninja
+            cmake -S . -B build/macos -DPython_EXECUTABLE="$VIRTUAL_ENV/bin/python"
+            cmake --build build/macos --target "${targets[@]}"
+          else
+            # The runtime builder invokes CMake directly and needs no binding dependencies.
+            python simpler_setup/build_runtimes.py --platforms "${targets[@]#build_runtimes_}"
+          fi
+          ccache --show-stats

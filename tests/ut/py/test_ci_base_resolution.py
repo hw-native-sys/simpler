@@ -172,6 +172,8 @@ def test_missing_remote_does_not_silently_skip_checks(tmp_path, fork_history, wo
             "a2a3_changed": "true",
             "a5_changed": "true",
             "wse_changed": "true",
+            "macos_targets": "_task_interface build_runtimes_a2a3sim build_runtimes_a5sim",
+            "macos_runtimes": "host_build_graph,tensormap_and_ringbuffer",
             "st_affected": "true",
             "ut_affected": "true",
             "ut_arches": "a2a3,a5,wse",

@@ -96,6 +96,7 @@ def test_sram_native_contracts(tmp_path, global_bytes):
 #include <cassert>
 #include <cstring>
 #include <filesystem>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <stdexcept>
 #include <limits>
@@ -119,6 +120,9 @@ void check_group_memory(const char *directory) {
     separate.initialize(21);
 
     const auto shared = reader.global_memory_backing();
+    struct stat info{};
+    assert(stat((std::filesystem::path(directory) / "gm").c_str(), &info) == 0);
+    assert(shared.file_device == static_cast<uint64_t>(info.st_dev) && shared.file_inode == info.st_ino);
     assert(shared.domain_id == 1 && !shared.charge_capacity);
     const auto owner = writer.global_memory_backing();
     assert(owner.domain_id == 1 && owner.charge_capacity && owner.file_inode == shared.file_inode);

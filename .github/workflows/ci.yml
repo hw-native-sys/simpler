@@ -30,6 +30,14 @@ jobs:
       base_sha: ${{ github.event.pull_request.base.sha }}
       runs_on: '["self-hosted","cpu"]'
 
+  macos-compile:
+    needs: [detect-changes, pre-commit]
+    if: needs.detect-changes.outputs.macos_targets != ''
+    uses: ./.github/workflows/_macos-compile.yml
+    with:
+      targets: ${{ needs.detect-changes.outputs.macos_targets }}
+      runtimes: ${{ needs.detect-changes.outputs.macos_runtimes }}
+
   packaging-matrix:
     needs: [detect-changes, pre-commit]
     if: needs.detect-changes.outputs.non_code_only != 'true' && needs.detect-changes.outputs.examples_only != 'true' && needs.detect-changes.outputs.tests_only != 'true'

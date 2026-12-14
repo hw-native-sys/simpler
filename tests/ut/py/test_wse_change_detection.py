@@ -114,6 +114,79 @@ def test_architecture_flags_from_actual_detector(tmp_path, files, arches, catego
         assert flags["st_affected"] == flags["ut_affected"] == "true"
 
 
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ("src/wse/platform/sim/host/sram_storage.cpp", ""),
+        ("src/common/platform/sim/host/device_runner_base.cpp", "build_runtimes_a5sim"),
+        ("src/common/platform/include/common/api.h", "_task_interface build_runtimes_a5sim"),
+        ("src/common/platform_comm/comm_sim.cpp\nsrc/a2a3/runtime/file.h", "build_runtimes_a2a3sim"),
+        ("src/common/host_build_graph/full_arena/runtime_init.cpp", "build_runtimes_a2a3sim"),
+        (
+            "src/common/host_build_graph/full_arena/aicore_completion_mailbox.h\nsrc/a5/runtime/host_build_graph/aicore/entry.cpp",
+            "build_runtimes_a2a3sim build_runtimes_a5sim",
+        ),
+        ("src/common/platform_comm/comm.h", "_task_interface build_runtimes_a5sim"),
+        ("src/common/platform_comm/comm_context.h", "_task_interface build_runtimes_a5sim"),
+        ("src/common/platform_comm/comm_sim.cpp", "build_runtimes_a5sim"),
+        ("src/common/aicpu_loader/host/load_aicpu_op.cpp", ""),
+        ("src/common/aicpu_loader/device/aicpu_dispatcher.cpp", ""),
+        (
+            "src/common/aicpu_loader/host/load_aicpu_op.cpp\nsrc/a5/platform/sim/host/device_runner.cpp",
+            "build_runtimes_a5sim",
+        ),
+        ("src/common/worker/runtime_c_api.h", "_task_interface build_runtimes_a5sim"),
+        ("src/common/worker/chip_worker.cpp", "_task_interface"),
+        ("unclassified/new_file.cpp", "build_runtimes_a5sim"),
+        ("unclassified/new_header.hpp", "build_runtimes_a5sim"),
+        ("tools/check.cpp", ""),
+        ("src/common/worker/chip_worker.h\ndocs/ci.md", "_task_interface"),
+        ("src/wse/platform/config/default_simulation.json", ""),
+        ("src/a5/runtime/host_build_graph/build_config.py", "build_runtimes_a5sim"),
+        (
+            "src/a2a3/platform/sim/host/device_runner.cpp\nsrc/a5/runtime/file.h",
+            "build_runtimes_a2a3sim build_runtimes_a5sim",
+        ),
+        ("src/wse/runtime/file.h\nsrc/a5/runtime/file.h", "build_runtimes_a5sim"),
+        ("python/bindings/task_interface.cpp", "_task_interface"),
+        ("python/bindings/CMakeLists.txt", "_task_interface"),
+        ("CMakeLists.txt", "_task_interface build_runtimes_a5sim"),
+        ("cmake/profiling_build_config.h.in", "build_runtimes_a5sim"),
+        ("simpler_setup/sanitizers.py", "build_runtimes_a5sim"),
+        ("simpler_setup/new_build_helper.py", "build_runtimes_a5sim"),
+        ("simpler_setup/tools/wse/memory_report.py", ""),
+        ("simpler_setup/test_environments.py", ""),
+        ("simpler_setup/build_runtimes.py", "build_runtimes_a5sim"),
+        (".github/workflows/_macos-compile.yml", "build_runtimes_a5sim"),
+        (".github/workflows/ci.yml", "build_runtimes_a5sim"),
+        ("docs/guide.cpp\n.github/workflows/docs.yml", ""),
+        ("python/simpler/worker.py", ""),
+        ("tests/ut/cpp/wse/test_runtime.cpp\nexamples/wse/kernel.cpp", ""),
+        ("src/a5/platform/onboard/host/device_runner.cpp", ""),
+    ],
+)
+def test_macos_compile_gate(tmp_path, files, expected):
+    flags, _ = _detect(tmp_path, files)
+    assert flags["macos_targets"] == expected
+    assert ("macos-compile" in _selected_jobs(flags)) == bool(expected)
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ("src/common/platform/sim/host/c_api_shared.cpp", "host_build_graph"),
+        ("src/common/tensormap_and_ringbuffer/host/example.cpp", "tensormap_and_ringbuffer"),
+        (
+            "src/a2a3/runtime/tensormap_and_ringbuffer/runtime/tensor.h\nsrc/a5/runtime/host_build_graph/host/api.cpp",
+            "host_build_graph,tensormap_and_ringbuffer",
+        ),
+    ],
+)
+def test_macos_runtime_selection(tmp_path, files, expected):
+    flags, _ = _detect(tmp_path, files)
+    assert flags["macos_runtimes"] == expected
+
+
 def test_workflow_consumers_use_declared_outputs():
     text = (_ROOT / ".github/workflows/_detect-changes.yml").read_text()
     workflow = yaml.load(text, Loader=yaml.BaseLoader)
