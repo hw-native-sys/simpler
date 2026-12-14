@@ -197,8 +197,9 @@ def test_child_map_does_not_require_outer_map(l3, platform, outer_none):
     ]
 
 
+@pytest.mark.parametrize("separate_runs", [False, True], ids=["same-run", "cross-run"])
 @pytest.mark.parametrize("successor_needs_recovery", [False, True])
-def test_failed_run_releases_only_proven_successor_buffers(l3, monkeypatch, successor_needs_recovery):
+def test_failed_run_releases_only_proven_successor_buffers(l3, monkeypatch, successor_needs_recovery, separate_runs):
     from simpler import worker as worker_module  # noqa: PLC0415
 
     from tests.ut.py.test_worker.test_host_worker import _FakeChipRun, _TwoFrameLoopHarness  # noqa: PLC0415
@@ -232,35 +233,47 @@ def test_failed_run_releases_only_proven_successor_buffers(l3, monkeypatch, succ
         assert rank == 0
         index, state = next(frames)
         payloads.append(args)
-        harness.publish(index, index + 1, state=state)
+        frame = _callback_frame_for(l3.worker)
+        assert frame is not None
+        harness.publish(index, index + 1, run_id=frame.run_id, state=state)
         if index == 0:
             assert harness.cw.launched[0].wait(5)
         else:
             harness.wait_state(1, worker_module._FRAME_STAGED)
 
     def wait_for_failure(run_id):
-        assert run_id == 5  # Parent run ID encoded by the two-frame harness.
-        harness.wait_state(0, worker_module._TASK_FAILED)
-        harness.wait_state(1, worker_module._TASK_FAILED)
-        start = harness._entry_offset(0) + worker_module._OFF_ENTRY_ERROR_TEXT
+        entries = [i for i in (0, 1) if harness.run_id(i) == run_id]
+        assert len(entries) == (1 if separate_runs else 2)
+        for index in entries:
+            harness.wait_state(index, worker_module._TASK_FAILED)
+        start = harness._entry_offset(entries[0]) + worker_module._OFF_ENTRY_ERROR_TEXT
         message = bytes(harness.buf[start : start + worker_module.MAILBOX_ERROR_MSG_SIZE]).split(b"\0", 1)[0]
         raise RuntimeError(message.decode())
 
-    def submit_pair(orch, _outer, config):
-        orch.submit_next_level(l3.handle, _args(l3.native), config, worker=0)
+    def submit_successor(orch, _outer, config):
         orch.submit_next_level(l3.handle, successor_args, config, worker=0)
 
-    l3.native_orch._begin_run.side_effect = lambda: 5
+    def submit_first(orch, outer, config):
+        orch.submit_next_level(l3.handle, _args(l3.native), config, worker=0)
+        if not separate_runs:
+            submit_successor(orch, outer, config)
+
     l3.native_orch.submit_next_level.side_effect = publish
     l3.native_orch._wait_run.side_effect = wait_for_failure
     l3.native_orch._run_cancel_cleanup_failed.return_value = False
     l3.native_orch._release_run.side_effect = None  # Only the child loop retires child uses.
     try:
         harness.start()
-        pending = l3.worker.submit(submit_pair, TaskArgs())
+        first = l3.worker.submit(submit_first, TaskArgs())
+        second = l3.worker.submit(submit_successor, TaskArgs()) if separate_runs else None
         harness.cw.poll_errors[(0, 11)] = RuntimeError("predecessor failed")
         with pytest.raises(RuntimeError, match="predecessor failed"):
-            pending.wait()
+            first.wait()
+        if second is not None:
+            with pytest.raises(RuntimeError, match="in-flight run"):
+                l3.worker.release_buffer(exclusive)
+            with pytest.raises(RuntimeError, match="predecessor failed"):
+                second.wait()
         assert not harness.cw.launched[1].is_set()
         expected_uses = {frozenset({l3.table.identity})}
         if successor_needs_recovery:
