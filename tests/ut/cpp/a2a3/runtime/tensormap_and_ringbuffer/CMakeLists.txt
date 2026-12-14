@@ -37,6 +37,22 @@ a2a3_tmr_case(test_entry_cache_deinit.cpp NO_OBJS
     COMPILE_OPTIONS -ffunction-sections -fdata-sections
     LINK_OPTIONS ${_retirement_gc_link_option}
     LINK a2a3_ut_support ${CMAKE_DL_LIBS})
+get_target_property(_prebuilt_reuse_sources a2a3_tmr_objs SOURCES)
+list(FILTER _prebuilt_reuse_sources EXCLUDE REGEX "device_time_stub.cpp$")
+a2a3_tmr_case(test_prebuilt_arena_reuse.cpp NO_OBJS
+    SOURCES ${_entry_cache_sources}
+        ${_prebuilt_reuse_sources}
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_phase_aicpu.cpp
+        ${A2A3_RUNTIME_DIR}/shared/runtime.cpp
+        ${A2A3_RUNTIME_DIR}/scheduler/scheduler_cold_path.cpp
+        ${A2A3_RUNTIME_DIR}/scheduler/scheduler_completion.cpp
+        ${A2A3_RUNTIME_DIR}/scheduler/scheduler_dispatch.cpp
+        ${A2A3_RUNTIME_DIR}/runtime_core.cpp
+    INCLUDES ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer
+    DEFINES SIMPLER_DFX=0
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections
+    LINK_OPTIONS ${_retirement_gc_link_option}
+    LINK a2a3_ut_support ${CMAKE_DL_LIBS})
 # Observe the diagnostic buffer at the platform retirement boundary.
 a2a3_tmr_case(test_timeout_shutdown_dump.cpp NO_OBJS
     SOURCES ${A2A3_RUNTIME_DIR}/scheduler/scheduler_cold_path.cpp

@@ -836,7 +836,7 @@ static int bind_cached_runtime_image(
     runtime->scope_stats_capacity_.values = scope_stats_capacities(sizing, pool_size);
     runtime->set_orch_args(device_args);
     runtime->set_gm_sm_ptr(sm_ptr);
-    runtime->set_prebuilt_arena(runtime_arena_dev, runtime_off);
+    runtime->set_prebuilt_arena(runtime_arena_dev, runtime_off, api->staged_arena_upload_gen());
     return 0;
 }
 
@@ -999,7 +999,9 @@ extern "C" int bind_callable_to_runtime_impl(
             }
             runtime->set_orch_args(device_args);
             runtime->set_gm_sm_ptr(ptrs.gm_sm);
-            runtime->set_prebuilt_arena(ptrs.runtime_arena_dev, layout.offsets.off_runtime);
+            runtime->set_prebuilt_arena(
+                ptrs.runtime_arena_dev, layout.offsets.off_runtime, api->staged_arena_upload_gen()
+            );
             runtime->scope_stats_capacity_.values = scope_stats_capacities(layout);
         }
     }

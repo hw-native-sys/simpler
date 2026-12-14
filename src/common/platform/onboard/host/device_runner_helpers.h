@@ -94,6 +94,9 @@ struct SlotPersistentArgs {
         HostMetadataRegion region{};
         uint64_t generation{0};
     } reused_arena_image{};
+    // Upload generation associated with the current staged/reused prebuilt arena,
+    // or 0 when the run has no tracked resident arena image.
+    uint64_t arena_upload_gen{0};
 
     RuntimeSharedState *shared_state{nullptr};
     // Initialization precedes use and never overwrites a live core report.
@@ -183,6 +186,12 @@ struct KernelArgsHelper {
     int prepare_runtime_args(const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot);
 
     int prepare_entry_args(const simpler::tmr::EntryCallableIdentity &identity);
+
+    /**
+     * Overwrite `prebuilt_arena_upload_gen_` in the prepared descriptor snapshot
+     * before packet publication (no-op when the runtime carries no offset).
+     */
+    int patch_prebuilt_arena_upload_gen(uint64_t upload_gen);
 
     /**
      * Assemble the RTS packet and enqueue only external metadata H2D on `stream`.

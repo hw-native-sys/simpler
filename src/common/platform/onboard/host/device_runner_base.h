@@ -504,7 +504,8 @@ public:
     int free_tensor(void *dev_ptr);
     int copy_to_device(void *dev_ptr, const void *host_ptr, std::size_t bytes);
     void configure_arena_initialization(uint32_t slot, bool enabled);
-    int revalidate_reused_arena(uint32_t slot);
+    int revalidate_reused_arena(uint32_t slot, std::optional<uint64_t> *patched_upload_gen_out = nullptr);
+    uint64_t staged_arena_upload_gen(uint32_t pipeline_slot) const;
     void invalidate_arena_initialization() { prebuilt_runtime_arena_cache_.forget_initialization(); }
     int stage_launch_metadata(
         uint32_t pipeline_slot, const HostMetadataRegion *regions, size_t count,
@@ -3471,6 +3472,7 @@ protected:
     // changed nothing leaves it answerable.
     PrebuiltRuntimeArenaCache prebuilt_runtime_arena_cache_;
     HostMetadataRegion initialized_arena_image_{};
+    uint64_t initialized_arena_upload_gen_{0};
 
     // Persistent AICPU / AICore streams created in
     // `initialize_program_device()` and torn down in the subclass's

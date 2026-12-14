@@ -195,6 +195,14 @@ int KernelArgsHelper::prepare_entry_args(const simpler::tmr::EntryCallableIdenti
     return 0;
 }
 
+int KernelArgsHelper::patch_prebuilt_arena_upload_gen(uint64_t upload_gen) {
+    if (runtime_args_state_ != RuntimeArgsState::Prepared) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (plan_.arena_upload_gen_offset == 0) return 0;
+    return runtime_image_.patch(plan_.arena_upload_gen_offset, &upload_gen, sizeof(upload_gen)) ?
+               0 :
+               PTO_RUNTIME_ERR_INTERNAL;
+}
+
 int stage_graph_section(SlotPersistentArgs &slot, const void *bytes, size_t length) {
     if (bytes == nullptr || length == 0) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     // `argsSize` is a uint32 at the launch boundary, so the whole package —

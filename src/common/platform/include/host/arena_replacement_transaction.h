@@ -202,6 +202,17 @@ inline ArenaTransactionResult run_arena_replacement_transaction(
 }
 
 /**
+ * Return a process-wide strictly monotonic non-zero upload generation for
+ * synchronous host prebuilt runtime-arena H2D uploads.
+ */
+inline uint64_t next_prebuilt_arena_upload_gen() {
+    static std::atomic<uint64_t> counter{0};
+    uint64_t gen = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (gen == 0) gen = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+    return gen;
+}
+
+/**
  * The single prebuilt runtime-arena image entry an arena bank can hold.
  *
  * The entry advertises the bank's three region bases alongside the image built
@@ -214,6 +225,7 @@ class PrebuiltRuntimeArenaCache {
 public:
     void invalidate() {
         ++generation_;
+        upload_gen_.store(0, std::memory_order_relaxed);
         initialized_ = false;
         valid_ = false;
         hash_ = 0;
@@ -228,11 +240,15 @@ public:
     bool is_valid() const { return valid_; }
     // Cache entry replacement can keep both the backing address and size.
     uint64_t generation() const { return generation_; }
+    uint64_t upload_generation() const { return valid_ ? upload_gen_.load(std::memory_order_relaxed) : 0; }
     bool owns_image(const void *target, const void *source, size_t bytes) const {
         return valid_ && target == runtime_arena_base_ && source == image_.data() && bytes == image_.size();
     }
     bool initialized() const { return valid_ && initialized_.load(std::memory_order_acquire); }
-    void mark_initialized() { initialized_.store(valid_, std::memory_order_release); }
+    void mark_initialized(uint64_t upload_gen = 0) {
+        upload_gen_.store(valid_ ? upload_gen : 0, std::memory_order_relaxed);
+        initialized_.store(valid_, std::memory_order_release);
+    }
     // Failure observers may run after another preparation has been admitted.
     // They may revoke readiness, but never inspect or certify the mutable cache.
     void forget_initialization() { initialized_.store(false, std::memory_order_release); }
@@ -261,6 +277,7 @@ public:
         void *runtime_arena_base, size_t runtime_off, const void *image_data, size_t image_size
     ) {
         ++generation_;
+        upload_gen_.store(0, std::memory_order_relaxed);
         initialized_ = false;
         valid_ = false;
         hash_ = hash;
@@ -275,6 +292,7 @@ public:
 
 private:
     std::atomic<bool> initialized_{false};
+    std::atomic<uint64_t> upload_gen_{0};
     bool valid_{false};
     uint64_t generation_{0};
     uint64_t hash_{0};

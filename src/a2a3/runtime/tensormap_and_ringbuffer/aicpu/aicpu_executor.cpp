@@ -166,9 +166,20 @@ struct AicpuExecutor {
     RunTerminalPublisher terminal_publisher_;
 
     // Per-Worker arena backing the RuntimeContext + sm_handle + orch/sched/mailbox
-    // sub-regions (created in runtime_create_from_sm, released in runtime_destroy).
-    // Default-constructed: libc-backed backend, no ctx.
+    // sub-regions. Attached to the resident prebuilt arena and kept wired
+    // across clean runs that preserve the same upload generation.
     DeviceArena runtime_arena_;
+    void *last_wired_arena_base_{nullptr};
+    size_t last_wired_off_runtime_{0};
+    uint64_t last_wired_arena_upload_gen_{0};
+    bool last_arena_clean_{false};
+
+    void clear_wired_arena_state() {
+        last_wired_arena_base_ = nullptr;
+        last_wired_off_runtime_ = 0;
+        last_wired_arena_upload_gen_ = 0;
+        last_arena_clean_ = false;
+    }
 
     // Entry-arg ChipTaskArgs built (via create_from_entry_storage) from get_orch_args()
     // before scheduler init; consumed by the (*p_func)(orch_args_cached_) below.
@@ -227,6 +238,8 @@ struct AicpuExecutor {
         if (rt != nullptr || init_done_.load(std::memory_order_acquire) ||
             runtime_init_ready_.load(std::memory_order_acquire))
             return -1;
+        clear_wired_arena_state();
+        runtime_arena_.release();
         int32_t result = 0;
         for (auto &entry : orch_so_table_) {
             if (release_callable(entry, close_so) != 0) result = -1;
@@ -683,27 +696,42 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
                 }
             }
 
-            // sm_handle / rt are bound to *this* run's memory and must be
-            // (re)created every run, regardless of whether the SO itself was
-            // reused above.
+            // `sm_ptr` comes from this run's descriptor, and `rt` is attached
+            // from the prebuilt arena (cold-wired or reused when keep-wired).
             sm_ptr = runtime->get_gm_sm_ptr();
         }
 
         // Prebuilt-arena fast path. Host uploads the runtime arena image
         // on cache miss; cache hits reuse the resident device arena. AICPU
-        // re-wires arena-internal pointers to device addresses below.
+        // wires arena-internal pointers on cold entry and keeps them wired
+        // across clean runs that carry the same upload generation.
         {
             AicpuPhaseScope arena_wire(AicpuPhase::ArenaWire);
             void *prebuilt_arena = runtime->get_prebuilt_arena_base();
             size_t off_runtime = runtime->get_prebuilt_runtime_offset();
+            const uint64_t upload_gen = runtime->get_prebuilt_arena_upload_gen();
             if (prebuilt_arena == nullptr) {
                 LOG_ERROR("Thread %d: prebuilt_arena_base is null", thread_idx);
+                clear_wired_arena_state();
                 runtime_init_ready_.store(true, std::memory_order_release);
                 return -1;
             }
-            runtime_arena_.attach(prebuilt_arena, DeviceArena::kDefaultBaseAlign);
+            const bool same_wired_arena =
+                last_arena_clean_ && upload_gen != 0 && prebuilt_arena == last_wired_arena_base_ &&
+                off_runtime == last_wired_off_runtime_ && upload_gen == last_wired_arena_upload_gen_;
+            // Disarm keep-wired reuse before mutating the arena so any early
+            // fault or mid-run failure forces full cold wiring next run.
+            last_arena_clean_ = false;
+            if (!same_wired_arena || runtime_arena_.base() != prebuilt_arena) {
+                runtime_arena_.attach(prebuilt_arena, DeviceArena::kDefaultBaseAlign);
+            }
             auto *bootstrap = runtime_arena_bootstrap(prebuilt_arena, off_runtime);
-            cache_invalidate_range(bootstrap, sizeof(*bootstrap));
+            // Clean teardown leaves `bootstrap->ready` invalidated to PoC, and
+            // a matching non-zero upload generation guarantees no host DMA writes
+            // the arena image between runs.
+            if (!same_wired_arena) {
+                cache_invalidate_range(bootstrap, sizeof(*bootstrap));
+            }
             // The previous operator's fence excludes all arena users. Clear
             // readiness before mutating the scratch and restore it only after
             // successful teardown. An interrupted run retains the recipe.
@@ -713,13 +741,23 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
                          runtime_rebuild_prebuilt_arena(runtime_arena_, *bootstrap, sm_ptr);
             if (rt == nullptr) {
                 LOG_ERROR("Thread %d: prebuilt arena recovery failed", thread_idx);
+                clear_wired_arena_state();
                 runtime_init_ready_.store(true, std::memory_order_release);
                 return -1;
             }
 
-            // Wire every arena-internal pointer field (host wrote host-mirror
-            // addresses; we overwrite them with device addresses).
-            runtime_wire_arena_pointers(runtime_arena_, rt->prebuilt_layout, rt);
+            if (!same_wired_arena || !ready) {
+                // Wire every arena-internal pointer field to device addresses
+                // after a cold host upload or device-side reconstruction.
+                runtime_wire_arena_pointers(runtime_arena_, rt->prebuilt_layout, rt);
+            }
+            if (upload_gen != 0) {
+                last_wired_arena_base_ = prebuilt_arena;
+                last_wired_off_runtime_ = off_runtime;
+                last_wired_arena_upload_gen_ = upload_gen;
+            } else {
+                clear_wired_arena_state();
+            }
             sm_size = rt->prebuilt_layout.prepared.sm_bytes;
         }
 
@@ -1062,10 +1100,10 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
         // landing behind an already-published success.
         snapshot_run_terminal(runtime);
         aicpu_publish_task_timing_tail_usage(aicpu_thread_num_);
-        // Destroy the runtime context. sm_handle / rt are recreated every run so we
-        // always tear them down here, but we keep the per-cid orch SO entries
-        // alive — they are loaded once by register_callable and consumed by
-        // every subsequent run.
+        // Keep clean wired state across runs sharing the same non-zero host
+        // upload generation, while tearing down on failures, unversioned runs,
+        // or arena mismatches. Keep the per-cid orch SO entries alive.
+        const bool clean_ok = terminal_publisher_.snapshot_is_ok();
         if (rt != nullptr) {
             // Clear g_current_runtime in this DSO and in the orchestration SO before destroying rt.
             const int32_t callable_id = runtime->get_active_callable_id();
@@ -1076,14 +1114,28 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
                     bind(nullptr);
                 }
             }
-            runtime_destroy(rt, runtime_arena_);
-            if (terminal_publisher_.snapshot_is_ok()) {
-                auto *bootstrap =
-                    runtime_arena_bootstrap(runtime->get_prebuilt_arena_base(), runtime->get_prebuilt_runtime_offset());
-                bootstrap->complete(true);
+            void *prebuilt_arena = runtime->get_prebuilt_arena_base();
+            const size_t off_runtime = runtime->get_prebuilt_runtime_offset();
+            const uint64_t upload_gen = runtime->get_prebuilt_arena_upload_gen();
+            const bool keep_wired =
+                clean_ok && upload_gen != 0 && prebuilt_arena != nullptr && prebuilt_arena == last_wired_arena_base_ &&
+                off_runtime == last_wired_off_runtime_ && upload_gen == last_wired_arena_upload_gen_;
+            if (keep_wired) {
+                last_arena_clean_ = true;
+            } else {
+                runtime_destroy(rt, runtime_arena_);
+                clear_wired_arena_state();
+            }
+            if (prebuilt_arena != nullptr) {
+                auto *bootstrap = runtime_arena_bootstrap(prebuilt_arena, off_runtime);
+                if (clean_ok) {
+                    bootstrap->complete(true);
+                }
                 cache_invalidate_range(&bootstrap->ready, sizeof(bootstrap->ready));
             }
             rt = nullptr;
+        } else if (!clean_ok) {
+            clear_wired_arena_state();
         }
     });
 
@@ -1285,7 +1337,7 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
     // stays outside the scope.
     int32_t runtime_rc = read_runtime_status(runtime);
     // The finalizer publishes cleanup eligibility only after runtime
-    // destruction, so exactly one thread reaches teardown and it observes
+    // teardown completes, so exactly one thread reaches deinit and observes
     // everything the finalizer wrote — including the terminal record it then
     // commits. Committing after the phase scope closes keeps the record behind
     // the last work of this run that the host can still be told about.

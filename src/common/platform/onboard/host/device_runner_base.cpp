@@ -1465,6 +1465,7 @@ int DeviceRunnerBase::stage_launch_metadata(
 ) {
     if (pipeline_slot >= submission_storage_.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     auto &slot = submission_storage_[pipeline_slot]->args;
+    slot.arena_upload_gen = 0;
     if (slot.arena_initialization_enabled && count == 1 && regions != nullptr && !regions[0].execution_image &&
         regions[0].device_target != nullptr && regions[0].host_source != nullptr && regions[0].bytes != 0) {
         std::lock_guard<std::mutex> lock(native_run_mu_);
@@ -1486,16 +1487,25 @@ int DeviceRunnerBase::stage_launch_metadata(
             // claim and the cache's exact identity and generation.
             if (active_native_run_count_ == 0 || deferred_kernel_reuse)
                 slot.reused_arena_image = {image, prebuilt_runtime_arena_cache_.generation()};
+            slot.arena_upload_gen = prebuilt_runtime_arena_cache_.upload_generation();
             return slot.staged_launch_metadata.prepare(nullptr, 0);
         }
         if (active_native_run_count_ == 0) {
             invalidate_arena_initialization();
+            initialized_arena_image_ = {};
+            initialized_arena_upload_gen_ = 0;
             const int rc =
                 rtMemcpy(image.device_target, image.bytes, image.host_source, image.bytes, RT_MEMCPY_HOST_TO_DEVICE);
             if (rc == 0) {
+                const uint64_t upload_gen = next_prebuilt_arena_upload_gen();
                 // This proof records a completed initialization, independent of user-kernel execution.
-                if (cached) prebuilt_runtime_arena_cache_.mark_initialized();
-                else initialized_arena_image_ = image;
+                if (cached) {
+                    prebuilt_runtime_arena_cache_.mark_initialized(upload_gen);
+                } else {
+                    initialized_arena_image_ = image;
+                    initialized_arena_upload_gen_ = upload_gen;
+                }
+                slot.arena_upload_gen = upload_gen;
                 return slot.staged_launch_metadata.prepare(nullptr, 0);
             }
             if (rc != ACL_ERROR_RT_CAPTURE_MODE_NOT_SUPPORT) return rc;
@@ -1504,6 +1514,8 @@ int DeviceRunnerBase::stage_launch_metadata(
     // An ordered publication may be partial or may never execute. It does not
     // establish a new synchronous-initialization proof.
     invalidate_arena_initialization();
+    initialized_arena_image_ = {};
+    initialized_arena_upload_gen_ = 0;
     std::shared_ptr<const RuntimeImageStorage> image_owner;
     if (regions != nullptr && pipeline_slot < run_image_stagings_.size()) {
         const auto &staging = run_image_stagings_[pipeline_slot];
@@ -1523,15 +1535,36 @@ void DeviceRunnerBase::configure_arena_initialization(uint32_t slot, bool enable
     auto &args = submission_storage_[slot]->args;
     args.arena_initialization_enabled = enabled;
     args.reused_arena_image = {};
+    args.arena_upload_gen = 0;
     if (!enabled) invalidate_arena_initialization();
     // Only a successful synchronous copy in this bind may certify its store.
     initialized_arena_image_ = {};
+    initialized_arena_upload_gen_ = 0;
 }
 
-int DeviceRunnerBase::revalidate_reused_arena(uint32_t slot) {
-    const auto &reuse = submission_storage_[slot]->args.reused_arena_image;
+uint64_t DeviceRunnerBase::staged_arena_upload_gen(uint32_t pipeline_slot) const {
+    if (pipeline_slot >= submission_storage_.size()) return 0;
+    return submission_storage_[pipeline_slot]->args.arena_upload_gen;
+}
+
+int DeviceRunnerBase::revalidate_reused_arena(uint32_t slot, std::optional<uint64_t> *patched_upload_gen_out) {
+    if (patched_upload_gen_out != nullptr) patched_upload_gen_out->reset();
+    auto &args = submission_storage_[slot]->args;
+    const auto &reuse = args.reused_arena_image;
     const auto &image = reuse.region;
-    if (image.device_target == nullptr) return 0;
+    if (image.device_target == nullptr) {
+        if (args.arena_upload_gen == 0) return 0;
+        // Ordered Program reuse leaves the arena resident without an H2D refresh.
+        // Drop to generation 0 when readiness was revoked or replaced since prepare.
+        std::lock_guard<std::mutex> lock(native_run_mu_);
+        const uint64_t live_gen =
+            prebuilt_runtime_arena_cache_.initialized() ? prebuilt_runtime_arena_cache_.upload_generation() : 0;
+        if (live_gen != args.arena_upload_gen) {
+            args.arena_upload_gen = 0;
+            if (patched_upload_gen_out != nullptr) *patched_upload_gen_out = 0;
+        }
+        return 0;
+    }
 
     // Ordinary prepare owns its reservation through launch. The cache's
     // identity must still name that image, while a late result observer may
@@ -1548,7 +1581,14 @@ int DeviceRunnerBase::revalidate_reused_arena(uint32_t slot) {
     if ((!sole_current && !ordered_kernel_pair) || reuse.generation != prebuilt_runtime_arena_cache_.generation() ||
         !prebuilt_runtime_arena_cache_.owns_image(image.device_target, image.host_source, image.bytes))
         return PTO_RUNTIME_ERR_INVALID_STATE;
-    if (prebuilt_runtime_arena_cache_.initialized()) return 0;
+    if (prebuilt_runtime_arena_cache_.initialized()) {
+        const uint64_t live_gen = prebuilt_runtime_arena_cache_.upload_generation();
+        if (live_gen != args.arena_upload_gen) {
+            args.arena_upload_gen = live_gen;
+            if (patched_upload_gen_out != nullptr) *patched_upload_gen_out = live_gen;
+        }
+        return 0;
+    }
     // Refresh requires exclusive ownership after the predecessor retires.
     if (ordered_kernel_pair) return PTO_RUNTIME_ERR_UNSUPPORTED;
     if (!accepts_new_run()) return PTO_RUNTIME_ERR_INTERNAL;
@@ -1556,7 +1596,10 @@ int DeviceRunnerBase::revalidate_reused_arena(uint32_t slot) {
     const int rc = rtMemcpy(image.device_target, image.bytes, image.host_source, image.bytes, RT_MEMCPY_HOST_TO_DEVICE);
     if (rc != 0) return rc;
     if (!accepts_new_run()) return PTO_RUNTIME_ERR_INTERNAL;
-    prebuilt_runtime_arena_cache_.mark_initialized();
+    const uint64_t upload_gen = next_prebuilt_arena_upload_gen();
+    prebuilt_runtime_arena_cache_.mark_initialized(upload_gen);
+    args.arena_upload_gen = upload_gen;
+    if (patched_upload_gen_out != nullptr) *patched_upload_gen_out = upload_gen;
     return 0;
 }
 
@@ -1836,15 +1879,20 @@ void DeviceRunnerBase::mark_prebuilt_runtime_arena_cached(
     void *runtime_arena_base, size_t runtime_off, const void *image_data, size_t image_size
 ) {
     // Single-entry cache owned by bank 0; see lookup_prebuilt_runtime_arena_cache.
-    if (arena_bank != 0) return;
+    if (arena_bank != 0) {
+        initialized_arena_image_ = {};
+        initialized_arena_upload_gen_ = 0;
+        return;
+    }
     prebuilt_runtime_arena_cache_.store(
         hash, key_data, key_size, gm_heap_base, sm_base, runtime_arena_base, runtime_off, image_data, image_size
     );
     if (initialized_arena_image_.device_target == runtime_arena_base &&
         initialized_arena_image_.host_source == image_data && initialized_arena_image_.bytes == image_size) {
-        prebuilt_runtime_arena_cache_.mark_initialized();
+        prebuilt_runtime_arena_cache_.mark_initialized(initialized_arena_upload_gen_);
     }
     initialized_arena_image_ = {};
+    initialized_arena_upload_gen_ = 0;
 }
 
 int DeviceRunnerBase::setup_static_arena(
@@ -1997,6 +2045,8 @@ int DeviceRunnerBase::setup_static_arena(
             previous_regions.emplace_back(&region, region);
             region = std::move(next);
             prebuilt_runtime_arena_cache_.invalidate();
+            initialized_arena_image_ = {};
+            initialized_arena_upload_gen_ = 0;
         }
     }
     ArenaBank &heap_bank = arena_bank(banks.heap);
@@ -3884,6 +3934,8 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
         }
     }
     prebuilt_runtime_arena_cache_.invalidate();
+    initialized_arena_image_ = {};
+    initialized_arena_upload_gen_ = 0;
     if (heap_pool_) {
         if (abandon_device_resources) {
             heap_pool_->abandon();
@@ -4801,6 +4853,8 @@ int DeviceRunnerBase::prepare_caller_diagnostics(PreparedExecution &prepared) {
     if (rc != 0) return rc;
     // Another independent prepare may bind the same TMR arena before this run submits.
     prebuilt_runtime_arena_cache_.invalidate();
+    initialized_arena_image_ = {};
+    initialized_arena_upload_gen_ = 0;
     const uint32_t features = prepared.dfx.device_features(!dep_gen_host_graph_active());
     if (features == 0) return 0;
     // Validate the caller's prefix before opening any collector window. The

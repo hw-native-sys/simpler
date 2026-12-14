@@ -7986,6 +7986,7 @@ TEST_F(NativeAdmissionTest, CaptureRefusalKeepsAnOwnedArenaSnapshotForOrderedPub
     control().copy_rc = ACL_ERROR_RT_CAPTURE_MODE_NOT_SUPPORT;
     ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
     control().copy_rc = 0;
+    EXPECT_EQ(runner.staged_arena_upload_gen(0), 0U);
     source.fill(31);
     int calls = 0;
     EXPECT_EQ(
@@ -8659,6 +8660,320 @@ TEST_F(NativeAdmissionTest, WorkerFirstWaitBindRefusalRetriesBackendAndPreserves
         }
         EXPECT_TRUE(worker.native_runs_.empty());
         EXPECT_EQ(runner.reservations(), 0u);
+    }
+}
+
+TEST_F(NativeAdmissionTest, PrebuiltArenaUploadGenTracksSyncUploadsReusesRefreshesAndCallerRuns) {
+    if (primary_entry_points() != nullptr) GTEST_SKIP() << "requires TMR device orchestration";
+    Runner runner;
+    std::array<uint8_t, 64> source{}, target{};
+    source.fill(19);
+    cache_arena_region(runner, target.data(), source.data(), source.size());
+    const auto image = cached_arena_region(runner);
+
+    // Cache-backed synchronous init mints a non-zero generation and subsequent
+    // hits reuse that exact generation.
+    runner.configure_arena_initialization(0, true);
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    const uint64_t gen1 = runner.staged_arena_upload_gen(0);
+    EXPECT_GT(gen1, 0U);
+
+    runner.configure_arena_initialization(0, true);
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    EXPECT_EQ(runner.staged_arena_upload_gen(0), gen1);
+
+    // Disabled initialization (such as DFX runs) stages generation 0.
+    runner.configure_arena_initialization(0, false);
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    EXPECT_EQ(runner.staged_arena_upload_gen(0), 0U);
+
+    // Re-enabling initialization after revocation performs a fresh H2D copy and
+    // advances the upload generation monotonically.
+    runner.invalidate_arena_initialization();
+    runner.configure_arena_initialization(0, true);
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    const uint64_t gen2 = runner.staged_arena_upload_gen(0);
+    EXPECT_GT(gen2, gen1);
+
+    // Prepare slot 1 on a warm hit while gen2 is resident so `reused_arena_image`
+    // is populated, then simulate another slot advancing live HBM initialization
+    // to gen3 before slot 1 validates: slot 1 adopts gen3 without an extra copy.
+    runner.configure_arena_initialization(1, true);
+    ASSERT_EQ(runner.stage_launch_metadata(1, &image, 1, nullptr), 0);
+    EXPECT_EQ(runner.staged_arena_upload_gen(1), gen2);
+
+    runner.invalidate_arena_initialization();
+    runner.configure_arena_initialization(0, true);
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    const uint64_t gen3 = runner.staged_arena_upload_gen(0);
+    EXPECT_GT(gen3, gen2);
+
+    int slot1_owner = 0;
+    LaunchPermit slot1_permit;
+    ASSERT_TRUE(runner.try_reserve_native_run(&slot1_owner, 1, 0, false));
+    ASSERT_TRUE(runner.try_acquire_native_run(&slot1_owner, NativeRunIdentity{109, 109, 109, 1}, &slot1_permit));
+    const size_t uploads_before_live_sync = control().uploads.size();
+    std::optional<uint64_t> live_patched_gen;
+    ASSERT_EQ(runner.revalidate_reused_arena(1, &live_patched_gen), 0);
+    EXPECT_EQ(control().uploads.size(), uploads_before_live_sync);
+    ASSERT_TRUE(live_patched_gen.has_value());
+    EXPECT_EQ(*live_patched_gen, gen3);
+    EXPECT_EQ(runner.staged_arena_upload_gen(1), gen3);
+    runner.release_native_run(&slot1_owner);
+    runner.release_native_run_reservation(&slot1_owner);
+
+    // Prepare slot 0 on a warm hit (`reused_arena_image` populated), revoke
+    // initialization, and verify revalidation refreshes HBM and emits gen4 > gen3.
+    runner.configure_arena_initialization(0, true);
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    EXPECT_EQ(runner.staged_arena_upload_gen(0), gen3);
+
+    int owner = 0;
+    LaunchPermit permit;
+    const NativeRunIdentity id{110, 110, 110, 0};
+    ASSERT_TRUE(runner.try_reserve_native_run(&owner, 0, 0, false));
+    ASSERT_TRUE(runner.try_acquire_native_run(&owner, id, &permit));
+    runner.invalidate_arena_initialization();
+    std::optional<uint64_t> patched_gen;
+    ASSERT_EQ(runner.revalidate_reused_arena(0, &patched_gen), 0);
+    ASSERT_TRUE(patched_gen.has_value());
+    EXPECT_GT(*patched_gen, gen3);
+    EXPECT_EQ(runner.staged_arena_upload_gen(0), *patched_gen);
+    runner.release_native_run(&owner);
+    runner.release_native_run_reservation(&owner);
+
+    // Independent caller-prepared runs (such as ACL graph capture replays)
+    // invalidate an existing non-zero cache state and patch upload_gen == 0
+    // into their prepared descriptor.
+    ArenaRefreshRunner caller_runner;
+    ASSERT_EQ(initialize_capture_runner(caller_runner), 0);
+    auto read_desc_gen = [](const Attempt &attempt, uint64_t *out) -> bool {
+        const auto *state = reinterpret_cast<const NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+        if (state == nullptr || state->prepared_execution == nullptr || state->runtime == nullptr) return false;
+        const auto plan = runtime_launch_entry_args_plan(*state->runtime);
+        if (plan.arena_upload_gen_offset == 0) return false;
+        unsigned char raw_desc[RUNTIME_LAUNCH_DESCRIPTOR_BYTES]{};
+        if (!state->prepared_execution->kernel_args.read_aicore_descriptor(raw_desc)) return false;
+        std::memcpy(out, raw_desc + plan.arena_upload_gen_offset, sizeof(*out));
+        return true;
+    };
+    Attempt sync_attempt(caller_runner, 0, 499);
+    sync_attempt.args.tensor(0).address_space = AddressSpace::DEVICE;
+    sync_attempt.args.tensor(0).transfer = TensorTransfer::NONE;
+    ASSERT_EQ(sync_attempt.prepare(), 0);
+    uint64_t sync_gen = 0;
+    if (read_desc_gen(sync_attempt, &sync_gen)) EXPECT_GT(sync_gen, 0U);
+    ASSERT_EQ(simpler_finalize_run(&caller_runner, sync_attempt.storage), 0);
+
+    Attempt caller_attempt(caller_runner, 0, 500);
+    use_caller_preparation(caller_attempt);
+    ASSERT_EQ(caller_attempt.prepare(), 0);
+    uint64_t caller_gen = 999;
+    if (read_desc_gen(caller_attempt, &caller_gen)) EXPECT_EQ(caller_gen, 0U);
+    EXPECT_EQ(simpler_finalize_run(&caller_runner, caller_attempt.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, OrderedProgramReuseDropsUploadGenOnInvalidationWithoutMemcpy) {
+    if constexpr (!PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE ||
+                  std::string_view(SIMPLER_RUNTIME_NAME) != "tensormap_and_ringbuffer")
+        GTEST_SKIP() << "A3 TMR Program only";
+    Runner runner;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    std::array<uint8_t, 64> source{}, target{};
+    source.fill(23);
+    cache_arena_region(runner, target.data(), source.data(), source.size());
+    const auto image = cached_arena_region(runner);
+
+    runner.configure_arena_initialization(0, true);
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    const uint64_t pred_gen = runner.staged_arena_upload_gen(0);
+    ASSERT_GT(pred_gen, 0U);
+
+    int owner = 0, successor = 0;
+    LaunchPermit permit, succ_permit;
+    const NativeRunIdentity pred_id{95, 95, 95, 0};
+    const NativeRunIdentity succ_id{96, 96, 96, 1};
+    ASSERT_TRUE(runner.try_reserve_native_run(&owner, 0, 0, true));
+    ASSERT_TRUE(runner.try_acquire_native_run(&owner, pred_id, &permit));
+    ASSERT_TRUE(runner.try_reserve_native_run(&successor, 1, 0, true));
+    runner.configure_arena_initialization(1, true);
+    ASSERT_EQ(runner.stage_launch_metadata(1, &image, 1, nullptr), 0);
+    EXPECT_EQ(runner.staged_arena_upload_gen(1), pred_gen);
+
+    runner.invalidate_arena_initialization();
+    const NativeRunJoin join{&owner, pred_id};
+    ASSERT_TRUE(runner.try_acquire_native_run(&successor, succ_id, &succ_permit, &join));
+    const size_t uploads_before = arena_upload_count(image.device_target);
+    std::optional<uint64_t> patched_gen;
+    EXPECT_EQ(runner.revalidate_reused_arena(1, &patched_gen), 0);
+    EXPECT_EQ(arena_upload_count(image.device_target), uploads_before);
+    ASSERT_TRUE(patched_gen.has_value());
+    EXPECT_EQ(*patched_gen, 0U);
+    EXPECT_EQ(runner.staged_arena_upload_gen(1), 0U);
+
+    runner.release_native_run(&successor);
+    runner.release_native_run_reservation(&successor);
+    runner.release_native_run(&owner);
+    runner.release_native_run_reservation(&owner);
+}
+
+TEST_F(NativeAdmissionTest, PublishedDescriptorCarriesAndPatchesPrebuiltArenaUploadGen) {
+    if (primary_entry_points() != nullptr) GTEST_SKIP() << "requires TMR device orchestration";
+    using PreparedExecution = DeviceRunnerBase::PreparedExecution;
+    auto read_prepared_gen = [](const PreparedExecution &prepared, uint64_t *out) -> bool {
+        if (prepared.runtime == nullptr) return false;
+        const auto plan = runtime_launch_entry_args_plan(*prepared.runtime);
+        if (plan.arena_upload_gen_offset == 0) return false;
+        unsigned char raw_desc[RUNTIME_LAUNCH_DESCRIPTOR_BYTES]{};
+        if (!prepared.kernel_args.read_aicore_descriptor(raw_desc)) return false;
+        std::memcpy(out, raw_desc + plan.arena_upload_gen_offset, sizeof(*out));
+        return true;
+    };
+    auto read_desc_gen = [&](const Attempt &attempt, uint64_t *out) -> bool {
+        const auto *state = reinterpret_cast<const NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+        if (state == nullptr || state->prepared_execution == nullptr) return false;
+        return read_prepared_gen(*state->prepared_execution, out);
+    };
+
+    struct UploadGenProgramRunner : public ArenaRefreshRunner {
+        std::function<void(const PreparedExecution &)> inspect_prepared;
+        LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) override {
+            if (inspect_prepared) inspect_prepared(prepared);
+            return ArenaRefreshRunner::launch_execution_impl(prepared, std::move(permit));
+        }
+    };
+    struct UploadGenKernelRunner : public JoinedKernelArenaRunner {
+        std::function<void(const PreparedExecution &)> inspect_prepared;
+        LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) override {
+            if (inspect_prepared) inspect_prepared(prepared);
+            return JoinedKernelArenaRunner::launch_execution_impl(prepared, std::move(permit));
+        }
+    };
+
+    UploadGenProgramRunner runner;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    Attempt first(runner, 0, 601);
+    ASSERT_EQ(first.prepare(), 0);
+    void *arena = runner.acquire_pooled_runtime_arena(0);
+    ASSERT_NE(arena, nullptr);
+    const size_t uploads_after_first = arena_upload_count(arena);
+    ASSERT_EQ(uploads_after_first, 1U);
+    uint64_t gen1 = 0;
+    const bool has_upload_gen_slot = read_desc_gen(first, &gen1);
+    if (has_upload_gen_slot) EXPECT_GT(gen1, 0U);
+
+    uint64_t submitted_first_gen = 0;
+    bool first_inspected = false;
+    runner.inspect_prepared = [&](const PreparedExecution &prepared) {
+        if (has_upload_gen_slot) {
+            ASSERT_TRUE(read_prepared_gen(prepared, &submitted_first_gen));
+            first_inspected = true;
+        }
+    };
+    ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
+    if (has_upload_gen_slot) {
+        EXPECT_TRUE(first_inspected);
+        EXPECT_EQ(submitted_first_gen, gen1);
+    }
+    ASSERT_EQ(simpler_poll_run(&runner, first.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+
+    // Prepare second run on the warm arena, then simulate a late predecessor
+    // failure that revokes initialization before launching second:
+    // launch_prepared_run refreshes HBM and patches a strictly newer gen2.
+    Attempt second(runner, 0, 602);
+    ASSERT_EQ(second.prepare(), 0);
+    uint64_t second_prepared_gen = 0;
+    if (has_upload_gen_slot) {
+        ASSERT_TRUE(read_desc_gen(second, &second_prepared_gen));
+        EXPECT_EQ(second_prepared_gen, gen1);
+    }
+    EXPECT_EQ(arena_upload_count(arena), uploads_after_first);
+
+    control().stream_sync_rc = -735;
+    EXPECT_EQ(simpler_wait_run(&runner, first.storage), -735);
+    control().stream_sync_rc = 0;
+    uint64_t submitted_second_gen = 0;
+    bool second_inspected = false;
+    runner.inspect_prepared = [&](const PreparedExecution &prepared) {
+        if (has_upload_gen_slot) {
+            ASSERT_TRUE(read_prepared_gen(prepared, &submitted_second_gen));
+            second_inspected = true;
+        }
+    };
+    ASSERT_EQ(simpler_launch_run(&runner, second.storage), 0);
+    if (has_upload_gen_slot) {
+        EXPECT_TRUE(second_inspected);
+        EXPECT_GT(submitted_second_gen, gen1);
+    }
+    EXPECT_EQ(arena_upload_count(arena), uploads_after_first + 1U);
+    runner.inspect_prepared = nullptr;
+    EXPECT_EQ(simpler_finalize_run(&runner, first.storage), -735);
+    ASSERT_EQ(simpler_wait_run(&runner, second.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, second.storage), 0);
+
+    // DFX configuration forces generation 0 in the prepared descriptor.
+    Attempt dfx_attempt(runner, 0, 603);
+    dfx_attempt.config.enable_chip_swimlane = 1;
+    ASSERT_EQ(dfx_attempt.prepare(), 0);
+    uint64_t dfx_gen = 999;
+    if (read_desc_gen(dfx_attempt, &dfx_gen)) EXPECT_EQ(dfx_gen, 0U);
+    ASSERT_EQ(simpler_finalize_run(&runner, dfx_attempt.storage), 0);
+
+    // Deferred Kernel retry after predecessor retirement refreshes HBM and
+    // patches a newer upload generation into the submitted descriptor.
+    if constexpr (PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE) {
+        UploadGenKernelRunner k_runner;
+        ASSERT_EQ(initialize_cold_kernel_runner(k_runner, 2), 0);
+        ASSERT_EQ(k_runner.kernel_execution_state().mark_ready_enqueued(), 0);
+        Attempt k1(k_runner, 0, 606), k2(k_runner, 1, 607);
+        for (Attempt *attempt : {&k1, &k2}) {
+            attempt->args.tensor(0).address_space = AddressSpace::DEVICE;
+            attempt->args.tensor(0).transfer = TensorTransfer::NONE;
+            attempt->descriptor.joinable_boundary = 1;
+        }
+        int k1_caller = 0;
+        int k2_caller = 0;
+        ASSERT_EQ(k1.prepare(), 0);
+        void *k_arena = k_runner.acquire_pooled_runtime_arena(0);
+        ASSERT_NE(k_arena, nullptr);
+        uint64_t k1_gen = 0;
+        if (has_upload_gen_slot) {
+            ASSERT_TRUE(read_desc_gen(k1, &k1_gen));
+            EXPECT_GT(k1_gen, 0U);
+        }
+        ASSERT_EQ(simpler_launch_run_on_stream(&k_runner, k1.storage, &k1_caller, nullptr), 0);
+
+        ASSERT_EQ(k2.prepare(), 0);
+        uint64_t k2_prepared_gen = 0;
+        if (has_upload_gen_slot) {
+            ASSERT_TRUE(read_desc_gen(k2, &k2_prepared_gen));
+            EXPECT_EQ(k2_prepared_gen, k1_gen);
+        }
+        k_runner.invalidate_arena_initialization();
+        EXPECT_EQ(
+            simpler_launch_run_on_stream(&k_runner, k2.storage, &k2_caller, k1.storage), PTO_RUNTIME_ERR_UNSUPPORTED
+        );
+        ASSERT_EQ(simpler_wait_run(&k_runner, k1.storage), 0);
+        ASSERT_EQ(simpler_finalize_run(&k_runner, k1.storage), 0);
+
+        uint64_t k2_submitted_gen = 0;
+        bool k2_inspected = false;
+        k_runner.inspect_prepared = [&](const PreparedExecution &prepared) {
+            if (has_upload_gen_slot) {
+                ASSERT_TRUE(read_prepared_gen(prepared, &k2_submitted_gen));
+                k2_inspected = true;
+            }
+        };
+        const size_t k_uploads_before = arena_upload_count(k_arena);
+        ASSERT_EQ(simpler_launch_run_on_stream(&k_runner, k2.storage, &k2_caller, nullptr), 0);
+        if (has_upload_gen_slot) {
+            EXPECT_TRUE(k2_inspected);
+            EXPECT_GT(k2_submitted_gen, k1_gen);
+        }
+        EXPECT_EQ(arena_upload_count(k_arena), k_uploads_before + 1U);
+        k_runner.inspect_prepared = nullptr;
+        ASSERT_EQ(simpler_wait_run(&k_runner, k2.storage), 0);
+        ASSERT_EQ(simpler_finalize_run(&k_runner, k2.storage), 0);
     }
 }
 

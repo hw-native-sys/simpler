@@ -364,3 +364,40 @@ TEST_F(LaunchEntryArgs, ProgramPreservesSeparateTensorAndScalarCapacities) {
     EXPECT_EQ(output.scalar_count(), CHIP_MAX_SCALAR_ARGS);
     EXPECT_EQ(output.scalar(CHIP_MAX_SCALAR_ARGS - 1), uint64_t(CHIP_MAX_SCALAR_ARGS - 1));
 }
+
+TEST_F(LaunchEntryArgs, PatchPrebuiltArenaUploadGenUpdatesOnlySupportedDescriptors) {
+    EXPECT_EQ(helper.patch_prebuilt_arena_upload_gen(11), PTO_RUNTIME_ERR_INVALID_STATE);
+
+    runtime.set_active_callable_id(3);
+    runtime.set_orch_args(entry_args(0, 1, 73));
+    helper.args.run_result_epoch = 19;
+    const auto plan = runtime_launch_entry_args_plan(runtime);
+    const bool expect_supported = std::strcmp(CHIP_SWIMLANE_ARCHITECTURE_NAME, "a2a3") == 0;
+    EXPECT_EQ(plan.arena_upload_gen_offset, expect_supported ? 168U : 0U);
+
+    ASSERT_EQ(helper.prepare_runtime_args(runtime, allocator, slot), 0);
+    ASSERT_EQ(helper.prepare_entry_args({3, 7, 0, 1}), 0);
+    unsigned char before_patch[RUNTIME_LAUNCH_DESCRIPTOR_BYTES]{};
+    ASSERT_TRUE(helper.read_aicore_descriptor(before_patch));
+    ASSERT_EQ(helper.patch_prebuilt_arena_upload_gen(42), 0);
+    unsigned char after_patch[RUNTIME_LAUNCH_DESCRIPTOR_BYTES]{};
+    ASSERT_TRUE(helper.read_aicore_descriptor(after_patch));
+    if (plan.arena_upload_gen_offset == 0) {
+        EXPECT_EQ(std::memcmp(before_patch, after_patch, sizeof(before_patch)), 0);
+    }
+    ASSERT_EQ(publish(), 0);
+    EXPECT_EQ(helper.patch_prebuilt_arena_upload_gen(99), PTO_RUNTIME_ERR_INVALID_STATE);
+
+    if (plan.arena_upload_gen_offset != 0) {
+        auto copied = copy_launch();
+        const auto &header = *static_cast<const KernelArgs *>(copied.data());
+        RuntimeLaunchView owner;
+        const auto *resident = owner.bind(header);
+        ASSERT_NE(resident, nullptr);
+        uint64_t decoded_gen = 0;
+        std::memcpy(
+            &decoded_gen, reinterpret_cast<const char *>(resident) + plan.arena_upload_gen_offset, sizeof(decoded_gen)
+        );
+        EXPECT_EQ(decoded_gen, 42U);
+    }
+}

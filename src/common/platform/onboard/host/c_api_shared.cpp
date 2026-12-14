@@ -706,6 +706,15 @@ static int stage_owned_references(
     }
 }
 
+static uint64_t get_staged_arena_upload_gen_wrapper(void *runner_ctx, uint32_t pipeline_slot) {
+    if (runner_ctx == nullptr) return 0;
+    try {
+        return static_cast<DeviceRunnerBase *>(runner_ctx)->staged_arena_upload_gen(pipeline_slot);
+    } catch (...) {
+        return 0;
+    }
+}
+
 static const HostApiOps g_host_api_ops = {
     .device_malloc = device_malloc,
     .device_free = device_free,
@@ -749,6 +758,7 @@ static const HostApiOps g_host_api_ops = {
     .stage_owned_references = stage_owned_references,
     .acquire_callable_host_state = acquire_callable_host_state,
     .acquire_calendar_sample_storage = acquire_calendar_sample_storage,
+    .get_staged_arena_upload_gen = get_staged_arena_upload_gen_wrapper,
 };
 
 /* ===========================================================================
@@ -2330,6 +2340,10 @@ static int prepare_native_run(
         if (independent_preparation) {
             rc = runner->prepare_caller_diagnostics(*state->prepared_execution);
             if (rc != 0) return cleanup_failed_prepare(state, rc, thread_attached);
+            if (state->prepared_execution->kernel_args.runtime_args_prepared()) {
+                rc = state->prepared_execution->kernel_args.patch_prebuilt_arena_upload_gen(0);
+                if (rc != 0) return cleanup_failed_prepare(state, rc, thread_attached);
+            }
         }
         runner->mark_native_run_prepared(state, *state->prepared_execution->prepared_use);
         return 0;
@@ -2657,7 +2671,12 @@ static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJo
         // Independent caller submissions retain their own prepared backing;
         // their cache entry may already have been replaced by another node.
         if (rc == 0 && !state->caller_prepared) {
-            rc = state->runner->revalidate_reused_arena(state->descriptor.pipeline_slot);
+            std::optional<uint64_t> patched_upload_gen;
+            rc = state->runner->revalidate_reused_arena(state->descriptor.pipeline_slot, &patched_upload_gen);
+            if (rc == 0 && patched_upload_gen.has_value() &&
+                state->prepared_execution->kernel_args.runtime_args_prepared()) {
+                rc = state->prepared_execution->kernel_args.patch_prebuilt_arena_upload_gen(*patched_upload_gen);
+            }
             // A matching image lost readiness while its predecessor still owns it.
             // Decline only this join, before handing the prepared run to launch.
             if (join != nullptr && kernel_mode && rc == PTO_RUNTIME_ERR_UNSUPPORTED) {

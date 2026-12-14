@@ -722,3 +722,41 @@ TEST(ArenaBankSetupSeam, ReplacingTemplateRequiresInitializationAndExactSourceId
     cache.mark_initialized();
     EXPECT_FALSE(cache.initialized());
 }
+
+TEST(ArenaBankSetupSeam, UploadGenerationIsMonotonicAndClearedByStoreAndInvalidation) {
+    const uint64_t seq0 = next_prebuilt_arena_upload_gen();
+    const uint64_t seq1 = next_prebuilt_arena_upload_gen();
+    const uint64_t seq2 = next_prebuilt_arena_upload_gen();
+    EXPECT_GT(seq0, 0U);
+    EXPECT_GT(seq1, seq0);
+    EXPECT_GT(seq2, seq1);
+
+    BankFixture bank;
+    ASSERT_NO_FATAL_FAILURE(commit_initial_bank(bank));
+    PrebuiltRuntimeArenaCache cache;
+    EXPECT_EQ(cache.upload_generation(), 0U);
+
+    ASSERT_NO_FATAL_FAILURE(store_entry_for(bank, cache));
+    EXPECT_EQ(cache.upload_generation(), 0U);
+
+    cache.mark_initialized(seq0);
+    EXPECT_TRUE(cache.initialized());
+    EXPECT_EQ(cache.upload_generation(), seq0);
+
+    cache.forget_initialization();
+    EXPECT_FALSE(cache.initialized());
+
+    cache.mark_initialized(seq1);
+    EXPECT_TRUE(cache.initialized());
+    EXPECT_EQ(cache.upload_generation(), seq1);
+
+    ASSERT_NO_FATAL_FAILURE(store_entry_for(bank, cache));
+    EXPECT_FALSE(cache.initialized());
+    EXPECT_EQ(cache.upload_generation(), 0U);
+
+    cache.mark_initialized(seq2);
+    EXPECT_EQ(cache.upload_generation(), seq2);
+    EXPECT_EQ(setup_bank(bank, kHeap * 2, kSm, kRuntime, 0, &cache).rc, 0);
+    EXPECT_FALSE(cache.initialized());
+    EXPECT_EQ(cache.upload_generation(), 0U);
+}

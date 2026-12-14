@@ -229,6 +229,9 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
 
     uint64_t shared_state_addr;     // Borrowed address of RuntimeSharedState.
     uint64_t callable_generation_;  // Registration residency of the active callable.
+    // Host prebuilt-arena upload generation (> 0 when synchronously initialized
+    // and reused without per-launch H2D upload; 0 forces full cold wiring/teardown).
+    uint64_t prebuilt_arena_upload_gen_;
 
     // Host bind/snapshot and simulation storage. Onboard RTS carries the
     // control prefix above and the compact tensor/scalar tail, not this array.
@@ -236,6 +239,8 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
 };
 
 inline constexpr size_t RUNTIME_LAUNCH_DESCRIPTOR_BYTES = offsetof(DeviceRuntimeLaunchDesc, orch_args_storage_);
+static_assert(offsetof(DeviceRuntimeLaunchDesc, prebuilt_arena_upload_gen_) == 168);
+static_assert(RUNTIME_LAUNCH_DESCRIPTOR_BYTES == 192);
 
 // =============================================================================
 // Runtime Class
@@ -326,9 +331,10 @@ public:
     // `prebuilt_arena_base_ + prebuilt_runtime_offset_`. Both stay zero on
     // first construction (Runtime() ctor zeros them) so a non-prebuilt boot
     // path can still detect "no prebuilt image set" via nullptr.
-    void set_prebuilt_arena(void *arena_base, size_t runtime_off);
+    void set_prebuilt_arena(void *arena_base, size_t runtime_off, uint64_t upload_gen = 0);
     void *get_prebuilt_arena_base() const;
     size_t get_prebuilt_runtime_offset() const;
+    uint64_t get_prebuilt_arena_upload_gen() const;
 
     // Per-callable_id dispatch. callable_id must be in
     // [0, MAX_REGISTERED_CALLABLE_IDS); the AICPU dispatches the orch SO via

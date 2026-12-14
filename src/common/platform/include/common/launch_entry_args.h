@@ -111,6 +111,9 @@ struct LaunchEntryArgsPlan {
     // publication length, including the shortest.
     size_t control_offset{0};
     size_t generation_offset{0};
+    // Byte offset of `prebuilt_arena_upload_gen_` in the runtime descriptor
+    // when the runtime tracks host prebuilt-arena uploads, or 0 otherwise.
+    size_t arena_upload_gen_offset{0};
     // Where the values sit inside the descriptor snapshot. Two offsets because
     // the descriptor's storage keeps its arrays at fixed capacity, so the filled
     // parts are not adjacent there; the launch package packs them back to back.

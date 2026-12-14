@@ -44,6 +44,7 @@ Runtime::Runtime() {
     dev.orch_args_storage_.clear();
     dev.prebuilt_arena_base_ = nullptr;
     dev.prebuilt_runtime_offset_ = 0;
+    dev.prebuilt_arena_upload_gen_ = 0;
     dev.active_callable_id_ = -1;
     dev.callable_generation_ = 0;
     dev.entry_tensor_count_ = 0;
@@ -77,12 +78,14 @@ EntryArgsSource Runtime::get_entry_args_source() const { return static_cast<Entr
 uint32_t Runtime::get_entry_tensor_count() const { return dev.entry_tensor_count_; }
 uint32_t Runtime::get_entry_scalar_count() const { return dev.entry_scalar_count_; }
 
-void Runtime::set_prebuilt_arena(void *arena_base, size_t runtime_off) {
+void Runtime::set_prebuilt_arena(void *arena_base, size_t runtime_off, uint64_t upload_gen) {
     dev.prebuilt_arena_base_ = arena_base;
     dev.prebuilt_runtime_offset_ = runtime_off;
+    dev.prebuilt_arena_upload_gen_ = upload_gen;
 }
 void *Runtime::get_prebuilt_arena_base() const { return dev.prebuilt_arena_base_; }
 size_t Runtime::get_prebuilt_runtime_offset() const { return dev.prebuilt_runtime_offset_; }
+uint64_t Runtime::get_prebuilt_arena_upload_gen() const { return dev.prebuilt_arena_upload_gen_; }
 
 void Runtime::set_active_callable_id(int32_t callable_id, uint64_t) { dev.active_callable_id_ = callable_id; }
 
@@ -147,6 +150,7 @@ LaunchEntryArgsPlan runtime_launch_entry_args_plan(const Runtime &rt) {
     plan.scalar_count = static_cast<uint32_t>(scalars);
     plan.control_offset = offsetof(DeviceRuntimeLaunchDesc, entry_tensor_count_);
     plan.generation_offset = offsetof(DeviceRuntimeLaunchDesc, callable_generation_);
+    plan.arena_upload_gen_offset = offsetof(DeviceRuntimeLaunchDesc, prebuilt_arena_upload_gen_);
     plan.tensor_offset =
         offsetof(DeviceRuntimeLaunchDesc, orch_args_storage_) + offsetof(simpler::tmr::EntryArgsStorage, tensors_);
     plan.scalar_offset =

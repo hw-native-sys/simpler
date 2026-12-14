@@ -322,6 +322,9 @@ struct HostApiOps {
     int (*acquire_calendar_sample_storage)(
         void *, uint32_t, size_t, size_t, void **, void **, std::shared_ptr<void> *
     ) = nullptr;
+    // Monotonic non-zero generation of the synchronously resident prebuilt arena
+    // for this slot, or 0 when uploaded per launch or unmanaged.
+    uint64_t (*get_staged_arena_upload_gen)(void *runner_ctx, uint32_t pipeline_slot) = nullptr;
 };
 
 /**
@@ -370,6 +373,11 @@ public:
         if (!owner.empty() && ops_->stage_owned_references)
             return ops_->stage_owned_references(runner_ctx_, pipeline_slot_, regions, count, &owner);
         return stage_launch_metadata(regions, count);
+    }
+
+    uint64_t staged_arena_upload_gen() const {
+        if (ops_->get_staged_arena_upload_gen == nullptr) return 0;
+        return ops_->get_staged_arena_upload_gen(runner_ctx_, pipeline_slot_);
     }
 
     struct DiagnosticConfig {
