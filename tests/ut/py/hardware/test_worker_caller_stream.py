@@ -12,11 +12,15 @@ import ctypes
 import os
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
+from tests.ut.py.hardware.storage_owner import StorageOwner, build_storage_owner
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
 from tests.ut.py.hardware.test_kernel_mode_c_api import (
     _CallerContexts,
@@ -26,7 +30,41 @@ from tests.ut.py.hardware.test_kernel_mode_c_api import (
 )
 
 
-def _run(arch, runtime, device, borrowed):  # noqa: PLR0912, PLR0915 -- one subprocess owns caller resources through retirement
+@contextmanager
+def _hold_caller(lib, stream, context):
+    """Keep the predecessor incomplete through the successor's native callback."""
+    control, notify = ctypes.c_void_p(), ctypes.c_void_p()
+    submitted = threading.Event()
+
+    def release():
+        assert lib.aclrtSetCurrentContext(context) == 0
+        # A serial regression must be able to drain, even while submit blocks.
+        on_time = submitted.wait(5)
+        assert lib.aclrtRecordNotify(notify, control) == 0
+        assert lib.aclrtSynchronizeStreamWithTimeout(control, 30000) == 0
+        return on_time
+
+    assert lib.aclrtCreateStream(ctypes.byref(control)) == 0
+    try:
+        assert lib.aclrtCreateNotify(ctypes.byref(notify), 0) == 0
+        try:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                released = executor.submit(release)
+                try:
+                    assert lib.aclrtWaitAndResetNotify(notify, stream, 15000) == 0
+                    yield
+                finally:
+                    submitted.set()
+                    on_time = released.result()
+                    assert lib.aclrtSynchronizeStreamWithTimeout(stream, 30000) == 0
+                    assert on_time, "The watchdog released the predecessor before the successor was submitted"
+        finally:
+            assert lib.aclrtDestroyNotify(notify) == 0
+    finally:
+        assert lib.aclrtDestroyStream(control) == 0
+
+
+def _run(arch, runtime, device, borrowed, storage=None, image=None):  # noqa: PLR0912, PLR0915 -- one subprocess owns caller resources through retirement
     from simpler.buffer import Buffer  # noqa: PLC0415
     from simpler.task_interface import (  # noqa: PLC0415
         DataType,
@@ -58,6 +96,7 @@ def _run(arch, runtime, device, borrowed):  # noqa: PLR0912, PLR0915 -- one subp
     lib.aclrtDestroyEvent.argtypes = [ctypes.c_void_p]
     lib.aclrtRecordEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.aclrtStreamWaitEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    gate = ExitStack()
     device_acquired = False
     contexts = None
     owner = None
@@ -74,7 +113,7 @@ def _run(arch, runtime, device, borrowed):  # noqa: PLR0912, PLR0915 -- one subp
             contexts = _CallerContexts(lib, device)
             contexts.open_alternate()
         owner = Worker(level=2, device_id=device, platform=arch, runtime=runtime)
-        handle = owner.register(_callable(arch, runtime))
+        handle = owner.register(_callable(arch, runtime) if image is None else image)
         worker_init_attempted = True
         owner.init(borrowed_context_generation=77 if borrowed else None)
         for stream in streams:
@@ -99,7 +138,11 @@ def _run(arch, runtime, device, borrowed):  # noqa: PLR0912, PLR0915 -- one subp
                 assert host.value is not None
                 host_buffers.append(host)
                 host_views.append((ctypes.c_float * size).from_address(host.value))
-                backing = Buffer.wrap(address=allocation.value, nbytes=nbytes, location=owner.device_location)
+                backing = (
+                    storage.register(owner, allocation.value, nbytes)
+                    if storage
+                    else Buffer.wrap(address=allocation.value, nbytes=nbytes, location=owner.device_location)
+                )
                 sources.append(backing)
                 args.add_tensor(
                     Tensor(backing, shapes=(size,), dtype=DataType.FLOAT32),
@@ -113,8 +156,23 @@ def _run(arch, runtime, device, borrowed):  # noqa: PLR0912, PLR0915 -- one subp
                 )
             if invocation:
                 assert lib.aclrtMemcpyAsync(device_views[0], nbytes, previous_output, nbytes, 3, stream) == 0
-            run = owner.submit(handle, args, caller_stream=stream.value)
+            if storage and invocation == 1:
+                assert contexts is not None
+                runs[0].wait()
+                gate.enter_context(_hold_caller(lib, stream, contexts.owner))
+            if storage and invocation == 2:
+                assert stream.value is not None
+                run = owner.prepare_submission(handle, args, caller_stream=stream.value)
+                try:
+                    storage.submit(run)
+                except BaseException:
+                    run.cancel()
+                    raise
+            else:
+                run = owner.submit(handle, args, caller_stream=stream.value)
             runs.append(run)
+            if storage and invocation == 2:
+                gate.close()
             with pytest.raises(RuntimeError, match="in-flight or unproven"):
                 sources[-1].close()
             assert lib.aclrtMemcpyAsync(host_buffers[-1], nbytes, device_views[2], nbytes, 2, stream) == 0
@@ -145,6 +203,7 @@ def _run(arch, runtime, device, borrowed):  # noqa: PLR0912, PLR0915 -- one subp
     finally:
         body_error = sys.exc_info()[1]
         try:
+            gate.close()
             # A failed drain stops cleanup before caller allocations can be released.
             for run in runs:
                 run.wait()
@@ -155,8 +214,12 @@ def _run(arch, runtime, device, borrowed):  # noqa: PLR0912, PLR0915 -- one subp
             for event in handoffs:
                 if event.value:
                     assert lib.aclrtDestroyEvent(event) == 0
+            if storage:
+                assert storage.references == len(sources)
             for backing in sources:
                 backing.close()
+            if storage:
+                assert storage.references == 0
             for pointers, free in ((device_buffers, lib.aclrtFree), (host_buffers, lib.aclrtFreeHost)):
                 for ptr in pointers:
                     assert free(ptr) == 0
@@ -215,6 +278,63 @@ def test_public_worker_orders_caller_work(arch, runtime, borrowed, task_queue, r
         env=environment,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _check_joined_launch(output):
+    from simpler_setup.tools.strace_timing import parse_spans  # noqa: PLC0415
+
+    boundaries, joins = {}, []
+    for span in parse_spans(output.splitlines()):
+        if span.name not in {"chip.run.runner_run.device_boundaries", "chip.run.joined_launch"}:
+            continue
+        fields = dict(pair.split("=", 1) for pair in span.attrs.split() if "=" in pair)
+        if span.name == "chip.run.joined_launch":
+            joins.append((span.pid, span.inv, fields))
+        else:
+            boundaries[span.pid, span.inv] = fields
+
+    assert len(joins) == 1, output
+    pid, invocation, joined = joins[0]
+    assert (joined["observed"], joined["unfired"], joined["rc"]) == ("1", "1", "0"), joined
+    assert 0 < int(joined["p_inv"]) < invocation
+    first = boundaries[pid, int(joined["p_inv"])]
+    second = boundaries[pid, invocation]
+    assert first["dev_id"] == second["dev_id"] and int(first["ts_hz"]) == int(second["ts_hz"]) > 0
+    assert first["wo_rc"] == second["aic_rc"] == "0"
+    assert 0 < int(first["wo_end"]) <= int(second["aic_start"])
+
+
+@pytest.mark.requires_hardware
+@pytest.mark.platforms(["a2a3"])
+@pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
+def test_borrowed_worker_enqueues_registered_successor(runtime, request, tmp_path):
+    device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
+    helper, image = tmp_path / "storage.so", tmp_path / "callable.bin"
+    build_storage_owner(helper)
+    target = _callable("a2a3", runtime)
+    image.write_bytes(ctypes.string_at(target.buffer_ptr(), target.buffer_size()))
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tests.ut.py.hardware.test_worker_caller_stream",
+            "a2a3",
+            runtime,
+            device,
+            "1",
+            str(helper),
+            str(image),
+        ],
+        cwd=Path(__file__).resolve().parents[4],
+        capture_output=True,
+        text=True,
+        timeout=240,
+        check=False,
+        env={**os.environ, "SIMPLER_DEVICE_STRACE_ENABLE": "1"},
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    _check_joined_launch(output)
 
 
 def _mock_borrowed_env(monkeypatch, *, init_error=None, close_error=None, compile_error=None):
@@ -315,4 +435,17 @@ def test_borrowed_init_close_failure_skips_device_reset(monkeypatch, capsys):
 
 if __name__ == "__main__":
     _require_assertions_enabled()
-    _run(sys.argv[1], sys.argv[2], int(sys.argv[3]), bool(int(sys.argv[4])))
+    device_id = int(sys.argv[3])
+    if len(sys.argv) == 7:
+        from simpler.task_interface import ChipCallable
+
+        _run(
+            sys.argv[1],
+            sys.argv[2],
+            device_id,
+            True,
+            StorageOwner(Path(sys.argv[5]), device_id, 77),
+            ChipCallable.from_bytes(Path(sys.argv[6]).read_bytes()),
+        )
+    else:
+        _run(sys.argv[1], sys.argv[2], device_id, bool(int(sys.argv[4])))

@@ -328,6 +328,16 @@ internal binary-path/logging adapter and executes through the existing native
 run lane. `Worker`'s operation lease and owner-thread close checks remain the
 direct L2 lifecycle authority.
 
+On A2/A3 a direct L2 Worker initialized with a borrowed context requests
+the native pipeline depth at startup. The runtime grant caps the number of
+launched runs. The lane checks each pair for complete device-storage
+borrows, available resources and stream ordering. Register external
+allocations with `Worker.register_device_storage`. An address-only device
+buffer cannot authorize an early launch. An eligible successor may queue
+while its predecessor executes. Device execution stays ordered by the
+predecessor's whole-operator event. L2 accepts no public `launch_depth`
+setting.
+
 The direct `ChipWorker::submit_chip_run` / internal `_submit_chip_run_direct`
 entry accepts an optional caller stream. The lane validates it before admitting
 or preparing any new run. A successful return guarantees actual enqueue, not

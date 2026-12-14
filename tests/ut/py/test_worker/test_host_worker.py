@@ -695,12 +695,7 @@ def test_a_grant_below_one_set_is_refused_rather_than_published():
 
 @pytest.mark.parametrize("level", [1, 2])
 def test_launch_depth_is_refused_below_the_admission_fifo(level):
-    """The runs being ordered are a chip child's, and a Worker below the FIFO owns neither.
-
-    The public L2 Worker therefore cannot reach the capability through configuration at all: the
-    key is refused with an error rather than accepted and ignored, which is what keeps the native
-    ``ChipWorker.configure_launch_depth`` entry the only other way in.
-    """
+    """Direct workers take no explicit launch-depth setting."""
     with pytest.raises(ValueError, match="requires a level >= 3 Worker"):
         worker_mod._validated_launch_depth({"launch_depth": 2}, level)
 
