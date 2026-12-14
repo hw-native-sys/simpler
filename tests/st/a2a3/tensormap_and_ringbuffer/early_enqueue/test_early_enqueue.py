@@ -439,14 +439,14 @@ def _join_record(span):
 def _native_stream_failure(line):
     """The existing native SDK failure record; it deliberately carries no run_id."""
     match = re.search(
-        r"Run device failure: device=(?P<device>-?\d+) runner=0x[0-9a-fA-F]+ rc=(?P<rc>-?\d+) "
+        r"Run device failure: device=(?P<device>-?\d+) runner=(?P<ctx>0x[0-9a-fA-F]+) rc=(?P<rc>-?\d+) "
         r"run_epoch=(?P<run_epoch>\d+) generation=(?P<generation>\d+) "
         r"dispatch_id=(?P<dispatch_id>\d+) pipeline_slot=(?P<slot_id>\d+) "
         r"cid=-?\d+ chip_hash=0x[0-9a-fA-F]+ chip_dev=0x[0-9a-fA-F]+ "
         r"runtime_args=(?:0x[0-9a-fA-F]+|\(nil\))\s*$",
         line,
     )
-    return None if match is None else {name: int(value) for name, value in match.groupdict().items()}
+    return None if match is None else {name: int(value, 0) for name, value in match.groupdict().items()}
 
 
 def _handle_stream_failure(error):
@@ -560,7 +560,7 @@ class _RunTrace:
             self.run_of_invocation[pid, span.inv] = (int(attributes["dispatch_id"]), int(attributes["slot_id"]))
         try:
             identity = {
-                name: int(attributes[name]) for name in ("run_id", "dispatch_id", "slot_id", "generation", "run_epoch")
+                name: int(attributes[name], 0) for name in ("run_id", "dispatch_id", "slot_id", "generation", "ctx")
             }
             key = pid, span.inv
             previous = self.full_identity_of_invocation.get(key)
@@ -627,19 +627,19 @@ class _RunTrace:
         if fields is None:
             return None
         identity = self.identity_of_run(pid, (fields["dispatch_id"], fields["slot_id"]))
-        if identity is None or any(identity[name] != value for name, value in fields.items() if name != "rc"):
+        if identity is None or any(identity[name] != fields[name] for name in ("run_id", "generation")):
             return None
         records = [
             row
             for row in self.native_stream_failures
-            if row["pid"] == pid
+            if row["run_epoch"] == fields["run_epoch"]
             and all(
-                row[name] == identity[name] for name in ("device", "run_epoch", "generation", "dispatch_id", "slot_id")
+                row[name] == identity[name] for name in ("pid", "ctx", "device", "generation", "dispatch_id", "slot_id")
             )
         ]
         if not records or any(row["rc"] != fields["rc"] for row in records):
             return None
-        return {**identity, "rc": fields["rc"]}
+        return {**identity, **fields}
 
     def child_log_window(self, keep_lines=_DIAGNOSTIC_LOG_LINES):
         """The child's own account of this case, for a failure message to carry.

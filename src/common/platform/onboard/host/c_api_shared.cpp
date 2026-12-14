@@ -1634,8 +1634,11 @@ static OnboardRunResultHandle execution_result(const OnboardNativeRunContext &st
  */
 static RunOutcomeEvidence collect_run_evidence(const OnboardNativeRunContext *state) {
     RunOutcomeEvidence evidence;
-    evidence.boundaries = state->physical_complete ? RunCompletionFence::Completion::Complete :
-                                                     state->runner->observed_run_boundaries(state->identity());
+    if (state->physical_complete) {
+        evidence.boundaries = RunCompletionFence::Completion::Complete;
+    } else if (const auto *prepared = current_preparation(*state)) {
+        evidence.boundaries = prepared->boundary_completion;
+    }
     const auto result = execution_result(*state);
     evidence.record_read = state->runner->device_run_result_read_status(result);
     evidence.terminal = state->runner->device_run_terminal(result);
@@ -1755,9 +1758,8 @@ static PipelineContract active_pipeline_contract(DeviceRunnerBase &runner, const
  * recorded wrongly. A base reads 0 while its bank is uncommitted, which is not
  * an address — two zeros are two absences and establish no alias.
  *
- * The reservation table and the claim order are copied under the one mutex that
- * guards them and formatted afterwards; the arena lookups take no such lock and
- * allocate nothing. Nothing here changes what is admitted.
+ * The reservation table is copied under its mutex and formatted after release.
+ * The arena lookups take no such lock and allocate nothing.
  */
 static void emit_overlap_storage_marks(OnboardNativeRunContext *state, bool shares_arena_bank) {
     if (!simpler::host_trace::enabled() || state == nullptr || state->runner == nullptr) return;
@@ -1785,11 +1787,9 @@ static void emit_overlap_storage_marks(OnboardNativeRunContext *state, bool shar
             pooled_heap ? rows[i].prepared_heap_base : runner->acquire_pooled_gm_heap(rows[i].arena_bank);
         const void *image_base = runner->acquire_pooled_runtime_arena(rows[i].arena_bank);
         const int written = std::snprintf(
-            attrs + at, sizeof(attrs) - static_cast<size_t>(at),
-            " r%zu=%s/slot%u/bank%u/epoch%llu/heap0x%llx/img0x%llx", i,
+            attrs + at, sizeof(attrs) - static_cast<size_t>(at), " r%zu=%s/slot%u/bank%u/heap0x%llx/img0x%llx", i,
             rows[i].owner == static_cast<const void *>(state) ? "self" : "peer", rows[i].pipeline_slot,
-            rows[i].arena_bank, static_cast<unsigned long long>(rows[i].run_epoch),
-            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(heap_base)),
+            rows[i].arena_bank, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(heap_base)),
             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(image_base))
         );
         if (written <= 0) break;
@@ -2086,11 +2086,10 @@ static int prepare_native_run(
 
         std::snprintf(
             state->trace_attrs, sizeof(state->trace_attrs),
-            "run_id=%llu dispatch_id=%llu slot_id=%u generation=%llu run_epoch=%llu",
+            "run_id=%llu dispatch_id=%llu slot_id=%u generation=%llu ctx=%p",
             static_cast<unsigned long long>(state->descriptor.run_id),
             static_cast<unsigned long long>(state->descriptor.dispatch_id), state->descriptor.pipeline_slot,
-            static_cast<unsigned long long>(state->descriptor.generation),
-            static_cast<unsigned long long>(state->descriptor.run_epoch)
+            static_cast<unsigned long long>(state->descriptor.generation), ctx
         );
         const bool allow_prepared_successor =
             supports_concurrent_native_prepare_ctx(ctx) > PTO_NATIVE_PREPARE_UNAVAILABLE;
@@ -2374,7 +2373,7 @@ int simpler_prepare_caller_run(
     return prepare_native_run(ctx, runtime, callable_id, args, config, descriptor, true);
 }
 
-static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJoin *join);
+static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJoin *join, uint64_t predecessor_inv = 0);
 
 int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_launch_run");
@@ -2576,7 +2575,7 @@ int simpler_launch_run_joined(DeviceContextHandle ctx, RuntimeHandle runtime, Ru
     // would add a restriction the ordering model does not need — and it would
     // not establish anything either, because the boundary can fire in the
     // window between such a query and the submission completing.
-    return launch_prepared_run(state, &join);
+    return launch_prepared_run(state, &join, ahead->trace_inv);
 }
 
 /**
@@ -2592,14 +2591,12 @@ int simpler_launch_run_joined(DeviceContextHandle ctx, RuntimeHandle runtime, Ru
  * could not tell silence from a negative result, and `observed` is separate
  * from `unfired` so a query that could not answer counts for neither side.
  */
-static void emit_joined_launch_span(const DeviceRunnerBase::JoinedLaunchRecord &record) {
+static void emit_joined_launch_span(const DeviceRunnerBase::JoinedLaunchRecord &record, uint64_t predecessor_inv) {
     char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
     (void)std::snprintf(
-        attrs, sizeof(attrs),
-        "s_epoch=%llu s_slot=%u s_disp=%llu p_epoch=%llu p_slot=%u p_disp=%llu observed=%d unfired=%d rc=%d",
-        static_cast<unsigned long long>(record.successor.run_epoch), record.successor.pipeline_slot,
-        static_cast<unsigned long long>(record.successor.dispatch_id),
-        static_cast<unsigned long long>(record.predecessor.run_epoch), record.predecessor.pipeline_slot,
+        attrs, sizeof(attrs), "s_slot=%u s_disp=%llu p_inv=%llu p_slot=%u p_disp=%llu observed=%d unfired=%d rc=%d",
+        record.successor.pipeline_slot, static_cast<unsigned long long>(record.successor.dispatch_id),
+        static_cast<unsigned long long>(predecessor_inv), record.predecessor.pipeline_slot,
         static_cast<unsigned long long>(record.predecessor.dispatch_id), record.observed ? 1 : 0,
         record.predecessor_unfired ? 1 : 0, record.query_rc
     );
@@ -2615,7 +2612,7 @@ static void emit_joined_launch_span(const DeviceRunnerBase::JoinedLaunchRecord &
  * at launch rather than at prepare because a prepared successor whose
  * predecessor retires first launches ordinarily.
  */
-static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJoin *join) {
+static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJoin *join, uint64_t predecessor_inv) {
     state->launch_not_started_proven = true;
     const bool kernel_mode = state->runner->execution_mode_latch().is_kernel();
     if (kernel_mode && (state->prepared_execution == nullptr || state->prepared_execution->caller_stream == nullptr)) {
@@ -2693,7 +2690,7 @@ static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJo
             // completion; a read taken earlier leaves the window between it and
             // the submission returning, which is exactly the window in doubt.
             if (rc == 0 && join != nullptr && launch.progress == LaunchProgress::Complete) {
-                emit_joined_launch_span(state->runner->note_joined_launch(*join, state->identity()));
+                emit_joined_launch_span(state->runner->note_joined_launch(*join, state->identity()), predecessor_inv);
             }
         }
     } catch (...) {

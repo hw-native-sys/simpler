@@ -471,16 +471,11 @@ def test_invalid_launch_marker_does_not_produce_alignment(tmp_path, monkeypatch,
     assert json.loads(path.read_text())["metadata"]["clock_alignment"]["status"] == "unavailable"
 
 
-def _invocation_lines(*, pid, inv, epoch, root_ts, runner_ts):
-    """One Host invocation's alignment markers, as a run writes them.
-
-    `run_epoch` rides the root span, which is where the runner puts it and
-    where `strace_timing` already reads it from.
-    """
+def _invocation_lines(*, pid, inv, root_ts, runner_ts):
+    """One Host invocation's alignment markers, as a run writes them."""
     head = f"[mono_ns=3000000][T0x1][TIMING] emit_host_span: [STRACE] v=1 pid={pid} tid={pid} inv={inv} hid=abc"
     return [
-        f"{head} depth=0 name=chip.run ts={root_ts} dur=1010000 "
-        f"run_id=1 dispatch_id=3 slot_id=0 generation=1 run_epoch={epoch}",
+        f"{head} depth=0 name=chip.run ts={root_ts} dur=1010000 run_id=1 dispatch_id=3 slot_id=0 generation=1 ctx=0x42",
         f"{head} depth=1 name=chip.run.runner_run ts={runner_ts} dur=5000",
         f"{head} depth=2 name=chip.run.runner_run.device_wall ts=0 dur=2000 clk=dev",
         f"{head} depth=3 name=chip.run.runner_run.device_wall.sched ts=700 dur=500 clk=dev",
@@ -507,8 +502,8 @@ def test_background_capture_selects_exact_overlapping_invocation(tmp_path, monke
     log = tmp_path / "host_clock_alignment.42.log"
     log.write_text(
         "\n".join(
-            _invocation_lines(pid=42, inv=1, epoch=11, root_ts=999_000, runner_ts=2_000_000)
-            + _invocation_lines(pid=other_pid, inv=other_inv, epoch=11, root_ts=999_500, runner_ts=2_500_000)
+            _invocation_lines(pid=42, inv=1, root_ts=999_000, runner_ts=2_000_000)
+            + _invocation_lines(pid=other_pid, inv=other_inv, root_ts=999_500, runner_ts=2_500_000)
         )
         + "\n"
     )
@@ -527,7 +522,7 @@ def test_background_capture_selects_exact_overlapping_invocation(tmp_path, monke
 @pytest.mark.parametrize(("pid", "inv"), [(42, 2), (43, 1), (42, False), (42, 0)])
 def test_background_capture_refuses_wrong_or_malformed_invocation(tmp_path, monkeypatch, capsys, pid, inv):
     log = tmp_path / "host_clock_alignment.42.log"
-    log.write_text("\n".join(_invocation_lines(pid=42, inv=1, epoch=11, root_ts=999_000, runner_ts=2_000_000)) + "\n")
+    log.write_text("\n".join(_invocation_lines(pid=42, inv=1, root_ts=999_000, runner_ts=2_000_000)) + "\n")
     path = _background_capture(tmp_path, pid, inv)
     original = copy.deepcopy(json.loads(path.read_text()))
     _convert(monkeypatch, path)
@@ -544,7 +539,7 @@ def test_background_capture_refuses_wrong_or_malformed_invocation(tmp_path, monk
 @pytest.mark.parametrize("duplicate", [0, 1, 2])
 def test_background_capture_refuses_ambiguous_window(tmp_path, monkeypatch, duplicate):
     log = tmp_path / "host_clock_alignment.42.log"
-    lines = _invocation_lines(pid=42, inv=1, epoch=11, root_ts=999_000, runner_ts=2_000_000)
+    lines = _invocation_lines(pid=42, inv=1, root_ts=999_000, runner_ts=2_000_000)
     log.write_text("\n".join([*lines, lines[duplicate]]) + "\n")
     path = _background_capture(tmp_path, 42, 1)
     _convert(monkeypatch, path)
@@ -603,7 +598,7 @@ def test_native_alignment_matches_parent_dispatch_separately_from_device_sequenc
     raw = json.loads(path.read_text())
     raw["metadata"]["collection"] = {"execution_end": {"sequence": 2}, "host_invocation": {"pid": 42, "inv": 1}}
     path.write_text(json.dumps(raw))
-    log.write_text(log.read_text().replace("generation=1", "generation=1 run_epoch=19"))
+    log.write_text(log.read_text().replace("generation=1", "generation=1 ctx=0x42"))
     enriched, placement = sc._prepare_capture_clock_alignment(path)
     assert placement is not None
     identity = enriched["metadata"]["clock_alignment"]["host_identity"]

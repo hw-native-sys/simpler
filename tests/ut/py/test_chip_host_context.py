@@ -39,7 +39,7 @@ def pair() -> tuple[dict[str, Any], dict[str, Any]]:
                 ts=20,
                 dur=10,
                 name="run7 Host Orch",
-                args=dict(os_pid=9, os_tid=11, host_invocation=70, run_id=7, run_epoch=7),
+                args=dict(os_pid=9, os_tid=11, host_invocation=70, run_id=7),
             ),
             dict(
                 ph="X",
@@ -48,7 +48,7 @@ def pair() -> tuple[dict[str, Any], dict[str, Any]]:
                 ts=60,
                 dur=10,
                 name="run8 Host Orch",
-                args=dict(os_pid=9, os_tid=11, host_invocation=80, run_id=8, run_epoch=8),
+                args=dict(os_pid=9, os_tid=11, host_invocation=80, run_id=8),
             ),
         ],
         metadata=dict(
@@ -61,7 +61,6 @@ def pair() -> tuple[dict[str, Any], dict[str, Any]]:
                         host_invocation=70,
                         run_id=7,
                         dispatch_id=77,
-                        run_epoch=7,
                         slot_id=0,
                         generation=1,
                         start_ns=1150000,
@@ -72,9 +71,7 @@ def pair() -> tuple[dict[str, Any], dict[str, Any]]:
                     dict(
                         name="dispatch",
                         ts_ns=1150000,
-                        args=dict(
-                            os_pid=9, host_invocation=70, run_id=7, dispatch_id=77, run_epoch=7, slot_id=0, generation=1
-                        ),
+                        args=dict(os_pid=9, host_invocation=70, run_id=7, dispatch_id=77, slot_id=0, generation=1),
                     )
                 ],
             ),
@@ -182,7 +179,7 @@ def test_native_capture_records_split_and_attach_without_host_layout(tmp_path):
     prefix = "[STRACE] v=1 pid=9 tid=11 inv=70 hid=0 depth=0 name="
     (tmp_path / "host_clock_alignment.9.log").write_text(
         prefix
-        + "chip.run ts=1100000 dur=200000 run_id=7 dispatch_id=77 run_epoch=7 slot_id=0 generation=1\n"
+        + "chip.run ts=1100000 dur=200000 run_id=7 dispatch_id=77 ctx=0x42 slot_id=0 generation=1\n"
         + prefix
         + "chip.run.runner_run.aicpu_launch ts=1150000 dur=0\n"
     )

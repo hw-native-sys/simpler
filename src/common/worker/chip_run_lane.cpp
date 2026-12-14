@@ -480,10 +480,8 @@ struct ChipRunLaneState {
             if (SIMPLER_HOST_STRACE && unified_log_host_span_enabled()) {
                 char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
                 const int size = std::snprintf(
-                    attrs, sizeof(attrs),
-                    "ctx=%p borrow=%llu ep=%llu gen=%llu disp=%llu slot=%u run=%llu proof=%d keep=%d",
+                    attrs, sizeof(attrs), "ctx=%p borrow=%llu gen=%llu disp=%llu slot=%u run=%llu proof=%d keep=%d",
                     worker->device_ctx_, static_cast<unsigned long long>(borrow_identity(*run)),
-                    static_cast<unsigned long long>(run->native_run.run_epoch()),
                     static_cast<unsigned long long>(run->lease.generation),
                     static_cast<unsigned long long>(run->dispatch_id), run->lease.slot_id,
                     static_cast<unsigned long long>(run->run_id), proven_done ? 1 : 0, proven_done ? 0 : 1
@@ -1835,6 +1833,19 @@ ChipRun ChipRunLane::submit(
         state_->fifo.pop_back();
         throw;
     }
+    // Only this overload assigns a lane-wide generation under the submission lock.
+    // An explicit lease can have dispatch_id=0 and a slot-local generation.
+    try {
+        if (SIMPLER_HOST_STRACE && unified_log_host_span_enabled()) {
+            char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
+            std::snprintf(
+                attrs, sizeof(attrs), "ctx=%p slot_id=%u generation=%llu", state_->worker->device_ctx_, slot_id,
+                static_cast<unsigned long long>(run->lease.generation)
+            );
+            STRACE_CONTEXT(0, 0, 0);
+            STRACE_HOST_SPAN_AT_A("chip.direct_submit", STRACE_NOW_NS(), 0, 0, attrs);
+        }
+    } catch (...) {}
     if (caller_owned) {
         try {
             state_->prepare(run);

@@ -73,7 +73,7 @@ def test_logical_slots_are_separate_from_physical_threads_and_keep_duration():
             dur=122473.35,
             name="run7 / epoch19 in flight",
             cat="host_inflight",
-            args=dict(os_pid=30, run_id=7, run_epoch=19, slot_id=0),
+            args=dict(os_pid=30, run_id=7, host_invocation=19, slot_id=0),
         )
     )
     trace = organize_host_trace(original)

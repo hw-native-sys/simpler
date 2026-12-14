@@ -193,8 +193,7 @@ static bool complete_proof(
     std::ostringstream expected_hash;
     expected_hash << std::hex << hash;
     const auto same_identity = [&](const ProofFields &row) {
-        return row.at("ep") == std::to_string(identity.run_epoch) &&
-               row.at("gen") == std::to_string(identity.generation) &&
+        return row.at("gen") == std::to_string(identity.generation) &&
                row.at("disp") == std::to_string(identity.dispatch_id) &&
                row.at("slot") == std::to_string(identity.pipeline_slot);
     };
@@ -224,10 +223,9 @@ static bool complete_proof(
                 const auto &sdk = raw->second;
                 const auto &bound = binding->second;
                 if (sdk.at("e") != row.at("e") || sdk.at("rc") != row.at("rc") || sdk.at("fresh") != "1" ||
-                    row.at("ep") != bound.at("ep") || row.at("gen") != bound.at("gen") ||
-                    row.at("disp") != bound.at("disp") || row.at("slot") != bound.at("slot") ||
-                    row.at("role") != bound.at("role") || row.at("f") != bound.at("f") ||
-                    row.at("pid") != bound.at("pid"))
+                    row.at("gen") != bound.at("gen") || row.at("disp") != bound.at("disp") ||
+                    row.at("slot") != bound.at("slot") || row.at("role") != bound.at("role") ||
+                    row.at("f") != bound.at("f") || row.at("pid") != bound.at("pid"))
                     return false;
                 const bool query = row.at("op") == "query";
                 if (!query && row.at("op") != "wait") return false;
@@ -261,13 +259,12 @@ static void check_completion_proof_records(
         constexpr size_t limit = 64;
         std::fprintf(
             stderr,
-            "COMPLETION_PROOF_READER_FAILURE ep=%llu gen=%llu disp=%llu slot=%u inv=%llu hid=%llx "
+            "COMPLETION_PROOF_READER_FAILURE gen=%llu disp=%llu slot=%u inv=%llu hid=%llx "
             "aicore=%p aicpu=%p waited=%d host_strace=%d sdk_complete=%d sdk_pending=%d "
             "threshold=%d producer=%llu pending=%llu dropped=%llu records=%zu truncated=%d\n",
-            static_cast<unsigned long long>(identity.run_epoch), static_cast<unsigned long long>(identity.generation),
-            static_cast<unsigned long long>(identity.dispatch_id), identity.pipeline_slot,
-            static_cast<unsigned long long>(invocation), static_cast<unsigned long long>(hash), aicore, aicpu,
-            waited ? 1 : 0, SIMPLER_HOST_STRACE, static_cast<int>(ACL_EVENT_RECORDED_STATUS_COMPLETE),
+            static_cast<unsigned long long>(identity.generation), static_cast<unsigned long long>(identity.dispatch_id),
+            identity.pipeline_slot, static_cast<unsigned long long>(invocation), static_cast<unsigned long long>(hash),
+            aicore, aicpu, waited ? 1 : 0, SIMPLER_HOST_STRACE, static_cast<int>(ACL_EVENT_RECORDED_STATUS_COMPLETE),
             static_cast<int>(ACL_EVENT_RECORDED_STATUS_NOT_READY), runtime_log_state.threshold,
             static_cast<unsigned long long>(runtime_log_state.sink_producer_state),
             static_cast<unsigned long long>(runtime_log_state.pending_record_count),
@@ -302,7 +299,7 @@ static void check_completion_proof_records(
         missing.erase(found);
         assert(!complete_proof(missing, identity, invocation, hash, aicore, aicpu));
     }
-    for (const char *key : {"ep", "gen", "disp", "slot", "role", "f", "e", "s", "inv", "hid", "pid"}) {
+    for (const char *key : {"gen", "disp", "slot", "role", "f", "e", "s", "inv", "hid", "pid"}) {
         auto changed = runtime_diagnostics;
         const auto found = std::find_if(changed.begin(), changed.end(), [](const auto &line) {
             return line.find("name=chip.run.proof.record ") != std::string::npos;
@@ -359,7 +356,6 @@ static void check_stream_proof(const NativeRunIdentity &identity, void *aicore, 
         if (row.at("name") == "chip.run.proof.observe_return") result = row;
     }
     assert(!result.empty());
-    assert(result.at("ep") == std::to_string(identity.run_epoch));
     assert(result.at("gen") == std::to_string(identity.generation));
     assert(result.at("disp") == std::to_string(identity.dispatch_id));
     assert(result.at("slot") == std::to_string(identity.pipeline_slot));
@@ -414,7 +410,7 @@ static void check_proof_identity_widths() {
         const auto row = proof_fields(runtime_diagnostics[index]);
         assert(row.at("name") != "chip.run.proof.invalid");
         assert(std::stoul(row.at("depth")) > 0);
-        assert(row.at("ep") == "18446744073709551615");
+        assert(row.count("ep") == 0);
         assert(row.at("gen") == "18446744073709551615");
         assert(row.at("disp") == "18446744073709551615");
         assert(row.at("slot") == "4294967295");
@@ -1732,9 +1728,11 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
         const auto own_proof = current_proof_records();
         assert(std::any_of(own_proof.begin(), own_proof.end(), [](const auto &line) {
             const auto row = proof_fields(line);
-            return row.count("name") && row.at("name") == "chip.run.proof.observe_return" && row.at("ep") == "1" &&
-                   row.at("gen") == "1" && row.at("disp") == "1" && row.at("slot") == "0" && row.at("cached") == "1" &&
-                   row.at("physical") == "1" && row.at("retained") == "0" && row.at("rc") == "507018";
+            return row.count("name") && row.at("name") == "chip.run.proof.observe_return" && row.at("gen") == "1" &&
+                   row.at("disp") == "1" && row.at("slot") == "0" && row.at("cached") == "1" &&
+                   row.at("physical") == "1" &&
+                   row.at("retained") == std::to_string(static_cast<int>(RunCompletionFence::Completion::Complete)) &&
+                   row.at("rc") == "507018";
         }));
         auto missing_old = own_proof;
         missing_old.erase(
@@ -1742,14 +1740,14 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
                 missing_old.begin(), missing_old.end(),
                 [](const auto &line) {
                     const auto row = proof_fields(line);
-                    return row.count("name") && row.at("name") == "chip.run.proof.consume" && row.at("ep") == "1";
+                    return row.count("name") && row.at("name") == "chip.run.proof.consume" && row.at("disp") == "1";
                 }
             ),
             missing_old.end()
         );
         assert(!complete_proof(missing_old, first_id, 0, 0, original.aicore, original.aicpu));
         std::fprintf(
-            stderr, "proof same_slot_reuse=1 old_fresh_proof=1 stale_slot_ledger=UNKNOWN missing_old=UNKNOWN\n"
+            stderr, "proof same_slot_reuse=1 old_fresh_proof=1 retained_boundary=complete missing_old=UNKNOWN\n"
         );
     } else {
         assert((observed_streams == std::vector<void *>{original.aicpu, original.aicore}));

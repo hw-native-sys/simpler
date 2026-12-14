@@ -42,8 +42,8 @@ def test_failed_completion_proof_prints_owned_borrow_release(native, monkeypatch
     logs.mkdir()
     records = [
         "[TIMING] name=chip.run.proof.query_return e=0x10 rc=0 status_valid=1 status=1 fresh=1",
-        "[TIMING] name=chip.run.proof.consume ep=2 gen=2 disp=2 slot=0 role=0 cache=0 owner=1",
-        "[TIMING] name=chip.run.borrow_release ctx=0x20 borrow=0x30 ep=2 gen=2 disp=2 slot=0 run=2 proof=1 keep=0",
+        "[TIMING] name=chip.run.proof.consume gen=2 disp=2 slot=0 role=0 cache=0 owner=1",
+        "[TIMING] name=chip.run.borrow_release ctx=0x20 borrow=0x30 gen=2 disp=2 slot=0 run=2 proof=1 keep=0",
         "[TIMING] name=chip.run.borrow_release.invalid truncated=1",
     ]
     raw = ("\n".join(records) + "\n").encode()
@@ -660,7 +660,7 @@ def _check_fault_buffer_policy(
     )
 
 
-# Actual CI console proof rows; file/flush leaves and the expected error argument are controlled.
+# Proof rows modelled on CI output with controlled file and flush behavior.
 _OWNED_WAIT_CASES = [
     {
         "pid": 3352729,
@@ -671,30 +671,30 @@ _OWNED_WAIT_CASES = [
         "chip_hash=0xe872f4cfc3275442 aicore_image_hash=0xf2a664cc7ea838a0 host_dlopen_count=1\n"
         "[mono_ns=1730405606649755][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=1 hid=0 depth=0 name=chip.run.proof.record ts=1730405606646650 dur=0 "
-        "f=0xcbbbe40 e=0xcea1e28 s=0x1399a8e8 role=0 ep=1 gen=1 disp=0 slot=0\n"
+        "f=0xcbbbe40 e=0xcea1e28 s=0x1399a8e8 role=0 gen=1 disp=0 slot=0\n"
         "[mono_ns=1730405606669845][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=1 hid=0 depth=0 name=chip.run.proof.record ts=1730405606669144 dur=0 "
-        "f=0xcbbbe40 e=0xce8e1a8 s=0x13897908 role=1 ep=1 gen=1 disp=0 slot=0\n"
+        "f=0xcbbbe40 e=0xce8e1a8 s=0x13897908 role=1 gen=1 disp=0 slot=0\n"
         "[mono_ns=1730405607216846][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=0 hid=0 depth=0 name=chip.run.proof.event_wait ts=1730405607215794 dur=0 "
         "e=0xce8e1a8 rc=0 status_valid=0 status=0 timeout_ms=6000 fresh=1\n"
         "[mono_ns=1730405607219890][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=0 hid=0 depth=0 name=chip.run.proof.consume ts=1730405607219259 dur=0 "
-        "f=0xcbbbe40 e=0xce8e1a8 role=1 ep=1 gen=1 disp=0 slot=0 op=wait rc=0 c=1 cache=0 owner=1\n"
+        "f=0xcbbbe40 e=0xce8e1a8 role=1 gen=1 disp=0 slot=0 op=wait rc=0 c=1 cache=0 owner=1\n"
         "[mono_ns=1730405607222043][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=0 hid=0 depth=0 name=chip.run.proof.event_wait ts=1730405607221583 dur=0 "
         "e=0xcea1e28 rc=0 status_valid=0 status=0 timeout_ms=6000 fresh=1\n"
         "[mono_ns=1730405607224908][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=0 hid=0 depth=0 name=chip.run.proof.consume ts=1730405607224467 dur=0 "
-        "f=0xcbbbe40 e=0xcea1e28 role=0 ep=1 gen=1 disp=0 slot=0 op=wait rc=0 c=1 cache=0 owner=1\n"
+        "f=0xcbbbe40 e=0xcea1e28 role=0 gen=1 disp=0 slot=0 op=wait rc=0 c=1 cache=0 owner=1\n"
         "[mono_ns=1730405609679581][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=1 hid=0 depth=1 name=chip.run.claim_release ts=1730405609678519 dur=501 \n"
         "[mono_ns=1730405609688735][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=0 hid=0 depth=0 name=chip.run.borrow_release ts=1730405609685560 dur=0 "
-        "ctx=0xffd9f40 borrow=1 ep=1 gen=1 disp=0 slot=0 run=0 proof=1 keep=0\n"
+        "ctx=0xffd9f40 borrow=1 gen=1 disp=0 slot=0 run=0 proof=1 keep=0\n"
         "[mono_ns=1730405609704368][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=0 hid=0 depth=0 name=chip.run.proof.observe_begin ts=1730405609703587 dur=0 "
-        "ep=1 gen=1 disp=0 slot=0 aicpu=0x13897908 aicore=0x1399a8e8\n"
+        "gen=1 disp=0 slot=0 aicpu=0x13897908 aicore=0x1399a8e8\n"
         "[mono_ns=1730405609712070][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=0 hid=0 depth=0 name=chip.run.proof.stream_wait ts=1730405609711439 dur=0 "
         "role=AICPU s=0x13897908 rc=0 timeout_ms=6000 fresh=1\n"
@@ -703,45 +703,45 @@ _OWNED_WAIT_CASES = [
         "role=AICore s=0x1399a8e8 rc=0 timeout_ms=6000 fresh=1\n"
         "[mono_ns=1730405609718019][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=0 hid=0 depth=0 name=chip.run.proof.observe_return ts=1730405609717518 dur=0 "
-        "ep=1 gen=1 disp=0 slot=0 rc=0 cached=1 physical=1 polled=0 poll=0 retained=1\n"
+        "gen=1 disp=0 slot=0 rc=0 cached=1 physical=1 polled=0 poll=0 retained=1\n"
         "[mono_ns=1730405609731879][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=1 hid=0 depth=0 name=chip.run ts=1730405515303647 dur=94427551 run_id=0 "
-        "dispatch_id=0 slot_id=0 generation=1 run_epoch=1\n"
+        "dispatch_id=0 slot_id=0 generation=1 ctx=0xffd9f40\n"
         "[mono_ns=1730405626233771][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=2 hid=0 depth=0 name=chip.run.proof.record ts=1730405626232739 dur=0 "
-        "f=0xcbbbe40 e=0xcea1e28 s=0x1399a8e8 role=0 ep=2 gen=2 disp=0 slot=0\n"
+        "f=0xcbbbe40 e=0xcea1e28 s=0x1399a8e8 role=0 gen=2 disp=0 slot=0\n"
         "[mono_ns=1730405626249515][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=2 hid=0 depth=0 name=chip.run.proof.record ts=1730405626249024 dur=0 "
-        "f=0xcbbbe40 e=0xce8e1a8 s=0x13897908 role=1 ep=2 gen=2 disp=0 slot=0\n"
+        "f=0xcbbbe40 e=0xce8e1a8 s=0x13897908 role=1 gen=2 disp=0 slot=0\n"
         "[mono_ns=1730408134689467][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=0 hid=0 depth=0 name=chip.run.proof.event_wait ts=1730408134686643 dur=0 "
         "e=0xce8e1a8 rc=0 status_valid=0 status=0 timeout_ms=6000 fresh=1\n"
         "[mono_ns=1730408134696277][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=0 hid=0 depth=0 name=chip.run.proof.consume ts=1730408134695356 dur=0 "
-        "f=0xcbbbe40 e=0xce8e1a8 role=1 ep=2 gen=2 disp=0 slot=0 op=wait rc=0 c=1 cache=0 owner=1\n"
+        "f=0xcbbbe40 e=0xce8e1a8 role=1 gen=2 disp=0 slot=0 op=wait rc=0 c=1 cache=0 owner=1\n"
         "[mono_ns=1730408134732231][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=0 hid=0 depth=0 name=chip.run.proof.event_wait ts=1730408134731680 dur=0 "
         "e=0xcea1e28 rc=0 status_valid=0 status=0 timeout_ms=6000 fresh=1\n"
         "[mono_ns=1730408134734094][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=0 hid=0 depth=0 name=chip.run.proof.consume ts=1730408134733623 dur=0 "
-        "f=0xcbbbe40 e=0xcea1e28 role=0 ep=2 gen=2 disp=0 slot=0 op=wait rc=0 c=1 cache=0 owner=1\n"
+        "f=0xcbbbe40 e=0xcea1e28 role=0 gen=2 disp=0 slot=0 op=wait rc=0 c=1 cache=0 owner=1\n"
         "[mono_ns=1730408137302107][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=2 hid=0 depth=1 name=chip.run.claim_release ts=1730408137300925 dur=571 \n"
         "[mono_ns=1730408137309929][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=0 hid=0 depth=0 name=chip.run.borrow_release ts=1730408137307375 dur=0 "
-        "ctx=0xffd9f40 borrow=1 ep=2 gen=2 disp=0 slot=0 run=0 proof=1 keep=0\n"
+        "ctx=0xffd9f40 borrow=1 gen=2 disp=0 slot=0 run=0 proof=1 keep=0\n"
         "[mono_ns=1730408137324671][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=0 hid=0 depth=0 name=chip.run.proof.observe_begin ts=1730408137323910 dur=0 "
-        "ep=2 gen=2 disp=0 slot=0 aicpu=0x13897908 aicore=0x1399a8e8\n"
+        "gen=2 disp=0 slot=0 aicpu=0x13897908 aicore=0x1399a8e8\n"
         "[mono_ns=1730408137493594][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=0 hid=0 depth=0 name=chip.run.proof.stream_wait ts=1730408137492623 dur=0 "
         "role=AICPU s=0x13897908 rc=507018 timeout_ms=6000 fresh=1\n"
         "[mono_ns=1730408137620765][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=0 hid=0 depth=0 name=chip.run.proof.observe_return ts=1730408137620114 dur=0 "
-        "ep=2 gen=2 disp=0 slot=0 rc=507018 cached=1 physical=1 polled=0 poll=0 retained=1\n"
+        "gen=2 disp=0 slot=0 rc=507018 cached=1 physical=1 polled=0 poll=0 retained=1\n"
         "[mono_ns=1730408137667656][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=2 hid=0 depth=0 name=chip.run ts=1730405625725568 dur=2511941537 run_id=0 "
-        "dispatch_id=0 slot_id=0 generation=2 run_epoch=2\n",
+        "dispatch_id=0 slot_id=0 generation=2 ctx=0xffd9f40\n",
         "expected_error": "finalize_native_run failed with code 507018 (run_id=0 slot=0 generation=2 "
         "dispatch_id=0 run_epoch=2)",
     },
@@ -754,30 +754,30 @@ _OWNED_WAIT_CASES = [
         "chip_hash=0xe872f4cfc3275442 aicore_image_hash=0xf2a664cc7ea838a0 host_dlopen_count=1\n"
         "[mono_ns=1730444905612605][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=1 hid=0 depth=0 name=chip.run.proof.record ts=1730444905609200 dur=0 "
-        "f=0x1c67e0f0 e=0x1c92f138 s=0x235af758 role=0 ep=1 gen=1 disp=0 slot=0\n"
+        "f=0x1c67e0f0 e=0x1c92f138 s=0x235af758 role=0 gen=1 disp=0 slot=0\n"
         "[mono_ns=1730444905637212][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=1 hid=0 depth=0 name=chip.run.proof.record ts=1730444905636561 dur=0 "
-        "f=0x1c67e0f0 e=0x1c91a138 s=0x234ac778 role=1 ep=1 gen=1 disp=0 slot=0\n"
+        "f=0x1c67e0f0 e=0x1c91a138 s=0x234ac778 role=1 gen=1 disp=0 slot=0\n"
         "[mono_ns=1730444912023284][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=0 hid=0 depth=0 name=chip.run.proof.event_wait ts=1730444912017065 dur=0 "
         "e=0x1c91a138 rc=0 status_valid=0 status=0 timeout_ms=4000 fresh=1\n"
         "[mono_ns=1730444912038707][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=0 hid=0 depth=0 name=chip.run.proof.consume ts=1730444912037976 dur=0 "
-        "f=0x1c67e0f0 e=0x1c91a138 role=1 ep=1 gen=1 disp=0 slot=0 op=wait rc=0 c=1 cache=0 owner=1\n"
+        "f=0x1c67e0f0 e=0x1c91a138 role=1 gen=1 disp=0 slot=0 op=wait rc=0 c=1 cache=0 owner=1\n"
         "[mono_ns=1730444912045888][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=0 hid=0 depth=0 name=chip.run.proof.event_wait ts=1730444912045388 dur=0 "
         "e=0x1c92f138 rc=0 status_valid=0 status=0 timeout_ms=4000 fresh=1\n"
         "[mono_ns=1730444912049323][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=0 hid=0 depth=0 name=chip.run.proof.consume ts=1730444912048833 dur=0 "
-        "f=0x1c67e0f0 e=0x1c92f138 role=0 ep=1 gen=1 disp=0 slot=0 op=wait rc=0 c=1 cache=0 owner=1\n"
+        "f=0x1c67e0f0 e=0x1c92f138 role=0 gen=1 disp=0 slot=0 op=wait rc=0 c=1 cache=0 owner=1\n"
         "[mono_ns=1730444915522545][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=1 hid=0 depth=1 name=chip.run.claim_release ts=1730444915521333 dur=641 \n"
         "[mono_ns=1730444915537538][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=0 hid=0 depth=0 name=chip.run.borrow_release ts=1730444915534553 dur=0 "
-        "ctx=0x1fbee240 borrow=1 ep=1 gen=1 disp=0 slot=0 run=0 proof=1 keep=0\n"
+        "ctx=0x1fbee240 borrow=1 gen=1 disp=0 slot=0 run=0 proof=1 keep=0\n"
         "[mono_ns=1730444915572811][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=0 hid=0 depth=0 name=chip.run.proof.observe_begin ts=1730444915571909 dur=0 "
-        "ep=1 gen=1 disp=0 slot=0 aicpu=0x234ac778 aicore=0x235af758\n"
+        "gen=1 disp=0 slot=0 aicpu=0x234ac778 aicore=0x235af758\n"
         "[mono_ns=1730444915581824][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=0 hid=0 depth=0 name=chip.run.proof.stream_wait ts=1730444915581213 dur=0 "
         "role=AICPU s=0x234ac778 rc=0 timeout_ms=4000 fresh=1\n"
@@ -786,45 +786,45 @@ _OWNED_WAIT_CASES = [
         "role=AICore s=0x235af758 rc=0 timeout_ms=4000 fresh=1\n"
         "[mono_ns=1730444915588444][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=0 hid=0 depth=0 name=chip.run.proof.observe_return ts=1730444915587943 dur=0 "
-        "ep=1 gen=1 disp=0 slot=0 rc=0 cached=1 physical=1 polled=0 poll=0 retained=1\n"
+        "gen=1 disp=0 slot=0 rc=0 cached=1 physical=1 polled=0 poll=0 retained=1\n"
         "[mono_ns=1730444915607573][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=1 hid=0 depth=0 name=chip.run ts=1730444804476037 dur=111130775 run_id=0 "
-        "dispatch_id=0 slot_id=0 generation=1 run_epoch=1\n"
+        "dispatch_id=0 slot_id=0 generation=1 ctx=0x1fbee240\n"
         "[mono_ns=1730444926986287][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=2 hid=0 depth=0 name=chip.run.proof.record ts=1730444926985015 dur=0 "
-        "f=0x1c67e0f0 e=0x1c92f138 s=0x235af758 role=0 ep=2 gen=2 disp=0 slot=0\n"
+        "f=0x1c67e0f0 e=0x1c92f138 s=0x235af758 role=0 gen=2 disp=0 slot=0\n"
         "[mono_ns=1730444927014679][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=2 hid=0 depth=0 name=chip.run.proof.record ts=1730444927014118 dur=0 "
-        "f=0x1c67e0f0 e=0x1c91a138 s=0x234ac778 role=1 ep=2 gen=2 disp=0 slot=0\n"
+        "f=0x1c67e0f0 e=0x1c91a138 s=0x234ac778 role=1 gen=2 disp=0 slot=0\n"
         "[mono_ns=1730447935142016][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=0 hid=0 depth=0 name=chip.run.proof.event_wait ts=1730447935134244 dur=0 "
         "e=0x1c91a138 rc=0 status_valid=0 status=0 timeout_ms=4000 fresh=1\n"
         "[mono_ns=1730447935153984][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=0 hid=0 depth=0 name=chip.run.proof.consume ts=1730447935153033 dur=0 "
-        "f=0x1c67e0f0 e=0x1c91a138 role=1 ep=2 gen=2 disp=0 slot=0 op=wait rc=0 c=1 cache=0 owner=1\n"
+        "f=0x1c67e0f0 e=0x1c91a138 role=1 gen=2 disp=0 slot=0 op=wait rc=0 c=1 cache=0 owner=1\n"
         "[mono_ns=1730449225709528][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=0 hid=0 depth=0 name=chip.run.proof.event_wait ts=1730449225704801 dur=0 "
         "e=0x1c92f138 rc=0 status_valid=0 status=0 timeout_ms=4000 fresh=1\n"
         "[mono_ns=1730449225722577][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=0 hid=0 depth=0 name=chip.run.proof.consume ts=1730449225721776 dur=0 "
-        "f=0x1c67e0f0 e=0x1c92f138 role=0 ep=2 gen=2 disp=0 slot=0 op=wait rc=0 c=1 cache=0 owner=1\n"
+        "f=0x1c67e0f0 e=0x1c92f138 role=0 gen=2 disp=0 slot=0 op=wait rc=0 c=1 cache=0 owner=1\n"
         "[mono_ns=1730449229187036][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=2 hid=0 depth=1 name=chip.run.claim_release ts=1730449229185343 dur=982 \n"
         "[mono_ns=1730449229201057][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=0 hid=0 depth=0 name=chip.run.borrow_release ts=1730449229197672 dur=0 "
-        "ctx=0x1fbee240 borrow=1 ep=2 gen=2 disp=0 slot=0 run=0 proof=1 keep=0\n"
+        "ctx=0x1fbee240 borrow=1 gen=2 disp=0 slot=0 run=0 proof=1 keep=0\n"
         "[mono_ns=1730449229235609][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=0 hid=0 depth=0 name=chip.run.proof.observe_begin ts=1730449229234797 dur=0 "
-        "ep=2 gen=2 disp=0 slot=0 aicpu=0x234ac778 aicore=0x235af758\n"
+        "gen=2 disp=0 slot=0 aicpu=0x234ac778 aicore=0x235af758\n"
         "[mono_ns=1730449229406655][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=0 hid=0 depth=0 name=chip.run.proof.stream_wait ts=1730449229405534 dur=0 "
         "role=AICPU s=0x234ac778 rc=507018 timeout_ms=4000 fresh=1\n"
         "[mono_ns=1730449229561027][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=0 hid=0 depth=0 name=chip.run.proof.observe_return ts=1730449229560346 dur=0 "
-        "ep=2 gen=2 disp=0 slot=0 rc=507018 cached=1 physical=1 polled=0 poll=0 retained=1\n"
+        "gen=2 disp=0 slot=0 rc=507018 cached=1 physical=1 polled=0 poll=0 retained=1\n"
         "[mono_ns=1730449229697151][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=2 hid=0 depth=0 name=chip.run ts=1730444926051113 dur=4303645347 run_id=0 "
-        "dispatch_id=0 slot_id=0 generation=2 run_epoch=2\n",
+        "dispatch_id=0 slot_id=0 generation=2 ctx=0x1fbee240\n",
         "expected_error": "finalize_native_run failed with code 507018 (run_id=0 slot=0 generation=2 "
         "dispatch_id=0 run_epoch=2)",
     },
@@ -841,7 +841,7 @@ def _damaged_wait_case(damage):
     case["allow_free"] = False
     case["unavailable"] = True
     rows = case["rows"].splitlines()
-    index = next(i for i, row in enumerate(rows) if "name=chip.run.proof.consume " in row and "ep=2 " in row)
+    index = next(i for i, row in enumerate(rows) if "name=chip.run.proof.consume " in row and "gen=2 " in row)
     if damage == "missing":
         rows.pop(index)
     elif damage == "pending":
@@ -854,7 +854,7 @@ def _damaged_wait_case(damage):
         fields = dict(word.split("=", 1) for word in rows[index].split() if "=" in word)
         rows[index] = rows[index].replace("f=" + fields["f"], "f=0x1")
     elif damage == "foreign-context":
-        i = next(i for i, row in enumerate(rows) if "name=chip.run.borrow_release " in row and "ep=2 " in row)
+        i = next(i for i, row in enumerate(rows) if "name=chip.run.borrow_release " in row and "gen=2 " in row)
         fields = dict(word.split("=", 1) for word in rows[i].split() if "=" in word)
         rows[i] = rows[i].replace("ctx=" + fields["ctx"], "ctx=0x1")
     elif damage == "owner-query":
@@ -870,8 +870,8 @@ def _damaged_wait_case(damage):
     elif damage == "invalid":
         rows[index] = rows[index].replace("name=chip.run.proof.consume", "name=chip.run.proof.invalid")
     elif damage == "rebound":
-        record = next(row for row in rows if "name=chip.run.proof.record " in row and "ep=2 " in row)
-        i = next(i for i, row in enumerate(rows) if "name=chip.run.borrow_release " in row and "ep=2 " in row)
+        record = next(row for row in rows if "name=chip.run.proof.record " in row and "gen=2 " in row)
+        i = next(i for i, row in enumerate(rows) if "name=chip.run.borrow_release " in row and "gen=2 " in row)
         rows.insert(i, record.replace("gen=2 ", "gen=99 "))
     elif damage in ("dropped", "pending-records", "flush"):
         case[{"dropped": "dropped", "pending-records": "pending", "flush": "flush"}[damage]] = (

@@ -143,16 +143,19 @@ def _receipt(index, **overrides):
         "p_slot": predecessor["pipeline_slot"],
         "s_disp": successor["endpoint_dispatch_id"],
         "s_slot": successor["pipeline_slot"],
-        "p_epoch": 501 + index,
-        "s_epoch": 502 + index,
+        "p_inv": 501 + index,
         "observed": 1,
         "unfired": 1,
         "rc": 0,
     }
     pid = overrides.pop("pid", 4242)
+    inv = overrides.pop("inv", 502 + index)
     attrs.update(overrides)
     return SimpleNamespace(
-        name="chip.run.joined_launch", pid=pid, attrs=" ".join(f"{key}={value}" for key, value in attrs.items())
+        name="chip.run.joined_launch",
+        pid=pid,
+        inv=inv,
+        attrs=" ".join(f"{key}={value}" for key, value in attrs.items()),
     )
 
 
@@ -171,7 +174,13 @@ def test_receipt_from_another_pair_cannot_release_predecessor(wrong):
     assert control.matching_receipt([_receipt(0, **wrong)], _identity(0), _identity(1)) is None
     result = control.matching_receipt([_receipt(0, **wrong), _receipt(0)], _identity(0), _identity(1))
     assert result is not None
-    assert result["epochs"] == (501, 502)
+    assert result["invocations"] == (501, 502)
+
+
+@pytest.mark.parametrize("wrong", [{"p_inv": 0}, {"inv": 0}, {"inv": 501}])
+def test_receipt_requires_two_distinct_invocations(wrong):
+    with pytest.raises(AssertionError, match="invalid joined invocations"):
+        control.matching_receipt([_receipt(0, **wrong)], _identity(0), _identity(1))
 
 
 @pytest.mark.parametrize("wrong", [{"observed": 0}, {"unfired": 0}, {"rc": 123}])
@@ -261,7 +270,7 @@ def test_delayed_submission_keeps_predecessor_held_and_reuses_slots(tmp_path):
             receipts = future.result(timeout=5)
         finally:
             resume_second.set()
-    assert [receipt["epochs"] for receipt in receipts] == [(501, 502), (502, 503)]
+    assert [receipt["invocations"] for receipt in receipts] == [(501, 502), (502, 503)]
     assert receipts[1]["successor"]["pipeline_generation"] == 2
     assert len(handles) == 3 and all(gate.released.is_set() for gate in model.gates)
     for index in range(2):
@@ -492,5 +501,5 @@ def test_reused_slot_waits_for_launch_after_retained_capacity_release(tmp_path):
         finally:
             capacity_released.set()
             sender.shutdown(socket.SHUT_WR)
-    assert witness["epochs"] == (502, 503)
+    assert witness["invocations"] == (502, 503)
     assert witness["successor"]["pipeline_generation"] == 2

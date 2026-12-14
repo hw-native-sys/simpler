@@ -138,11 +138,11 @@ def completed_capacity(row, run_id):
 
 
 class NativeRunTrace(evidence._RunTrace):
-    """Join mailbox lease identities to actual native epochs, including retries."""
+    """Join mailbox lease identities to actual native invocations, including retries."""
 
     def __init__(self, worker):
         super().__init__(worker)
-        self.epochs = {}
+        self.invocations = {}
         self._origins = dict(self._offsets)
 
     def child_log_window(self):
@@ -153,9 +153,8 @@ class NativeRunTrace(evidence._RunTrace):
         super()._note_identity(pid, span)
         attributes = evidence._attributes(span)
         key = tuple(int(attributes[name]) for name in ("dispatch_id", "slot_id", "generation"))
-        epoch = int(attributes["run_epoch"])
-        assert epoch > 0 and key[2] > 0, attributes
-        self.epochs.setdefault(key, set()).add((pid, epoch))
+        assert span.inv > 0 and key[2] > 0, attributes
+        self.invocations.setdefault(key, set()).add((pid, span.inv))
 
 
 class Observe:
@@ -249,23 +248,23 @@ class Observe:
 
         def native_identities():
             records.extend(self.trace.take())
-            return self.accepted <= self.trace.epochs.keys()
+            return self.accepted <= self.trace.invocations.keys()
 
-        until(native_identities, "native epochs for every sampled accepted lease generation")
+        until(native_identities, "native invocations for every sampled accepted lease generation")
 
         def joined():
             records.extend(self.trace.take())
             # A failed prepare can emit its identity before the successful retry
             # span arrives. Include newly read attempts, never freeze that set.
-            accepted = {(pid, row[0], row[1], epoch) for row in self.accepted for pid, epoch in self.trace.epochs[row]}
-            assert len({(pid, epoch) for pid, _, _, epoch in accepted}) == len(accepted), self.trace.epochs
+            accepted = {(pid, row[0], row[1], inv) for row in self.accepted for pid, inv in self.trace.invocations[row]}
+            assert len({(pid, inv) for pid, _, _, inv in accepted}) == len(accepted), self.trace.invocations
             return [
                 r
                 for r in records
                 if r.get("observed")
                 and r.get("unfired")
-                and (r["pid"], *r["successor"], r["successor_epoch"]) in accepted
-                and (r["pid"], *r["predecessor"], r["predecessor_epoch"]) in accepted
+                and (r["pid"], *r["successor"], r["inv"]) in accepted
+                and (r["pid"], *r["predecessor"], r["predecessor_inv"]) in accepted
             ]
 
         accepted_records = until(joined, "an accepted successor enqueued before its named predecessor completed")

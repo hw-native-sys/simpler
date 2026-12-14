@@ -23,7 +23,7 @@ def captured_spans():
         spans.append(Span(pid=pid, tid=tid, inv=inv, name=name, ts=start, dur=duration, attrs=attrs, depth=0, hid="0"))
 
     for run, dispatch, start, graph, cycle in [(7, 70, 2000000, 1000000, 10000), (8, 80, 5000000, 3000000, 13000)]:
-        identity = f"run_id={run} dispatch_id={dispatch} slot_id={run - 7} generation=1 run_epoch={run}"
+        identity = f"run_id={run} dispatch_id={dispatch} slot_id={run - 7} generation=1 ctx=0x42"
         parent = (
             f"run_id={run} dispatch_id={dispatch} slot_id={run - 7} generation=1 "
             f"task_slot={run} worker_id=0 group_index=0"

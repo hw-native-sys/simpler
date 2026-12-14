@@ -29,7 +29,7 @@ def capture():
                 "chip.run",
                 launch - 100000,
                 3400000,
-                f"run_id={inv} dispatch_id={inv} run_epoch={inv} slot_id=0 generation={inv}",
+                f"run_id={inv} dispatch_id={inv} ctx=0x42 slot_id=0 generation={inv}",
             ),
             span(30, inv, "chip.run.runner_run", launch - 10000, 3210000),
             span(30, inv, "chip.run.runner_run.aicpu_launch", launch, 0),

@@ -211,10 +211,11 @@ def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path, 
             spans.append(
                 SimpleNamespace(
                     name=scene["_JOIN_SPAN"],
+                    inv=500 + job.epoch,
                     pid=4242,
                     attrs=(
-                        f"p_epoch={500 + live[-1].epoch} p_disp={live[-1].epoch} p_slot={live[-1].slot} "
-                        f"s_epoch={500 + job.epoch} s_disp={job.epoch} s_slot={job.slot} observed=1 unfired=1 rc=0"
+                        f"p_inv={500 + live[-1].epoch} p_disp={live[-1].epoch} p_slot={live[-1].slot} "
+                        f"s_disp={job.epoch} s_slot={job.slot} observed=1 unfired=1 rc=0"
                     ),
                 )
             )
@@ -499,17 +500,21 @@ def _controlled_stream_fault_case(
             snapshots.append((ident, module._TASK_LAUNCHED, module._TASK_ACCEPTED))
         for tracker in trackers:
             tracker.note(list(snapshots))
-        _, run, slot, generation, dispatch, epoch = ident
+        _, run, slot, generation, dispatch, _ = ident
         append(
             span(
                 index,
                 "chip.run",
-                f"run_id={run} dispatch_id={dispatch} slot_id={slot} generation={generation} run_epoch={epoch}",
+                f"run_id={run} dispatch_id={dispatch} slot_id={slot} generation={generation} ctx=0xabc",
             )
         )
         append(span(index, module._BOUNDARY_SPAN, f"dev_id={device} aic_start=1 aic_rc=0 wo_end=2 wo_rc=0 ts_hz=1000"))
         if index == 1:
-            append(span(index, module._JOIN_SPAN, "p_disp=1 p_slot=0 s_disp=2 s_slot=1 observed=1 unfired=1 rc=0"))
+            append(
+                span(
+                    index, module._JOIN_SPAN, "p_disp=1 p_slot=0 p_inv=100 s_disp=2 s_slot=1 observed=1 unfired=1 rc=0"
+                )
+            )
         return Handle(index, buffers)
 
     monkeypatch.setattr(module, "_child_log_directory", lambda: str(directory))
@@ -700,7 +705,7 @@ def _synthetic_stream_rows(*, run=1, dispatch=1, slot=0, generation=1, epoch=1, 
     head = f"[STRACE] v=1 pid={pid} tid={pid} inv=100 hid=abc depth=0 "
     root = head + (
         f"name=chip.run ts=100 dur=1 run_id={run} dispatch_id={dispatch} slot_id={slot} "
-        f"generation={generation} run_epoch={epoch}\n"
+        f"generation={generation} ctx=0xabc\n"
     )
     boundary = head + (
         f"name=chip.run.runner_run.device_boundaries ts=100 dur=1 dev_id={device} "
@@ -797,6 +802,7 @@ def test_owned_stream_failure_rejects_each_mismatched_handle_field(suite, monkey
         "stale",
         "foreign_file",
         "foreign_root_pid",
+        "foreign_runner",
         "truncated",
         "conflicting_root",
         "conflicting_device",
@@ -816,6 +822,8 @@ def test_owned_stream_failure_refuses_absent_or_ambiguous_provenance(suite, monk
     elif fault == "foreign_file":
         path.write_text(root + boundary)
         (tmp_path / "host.999.log").write_text(native)
+    elif fault == "foreign_runner":
+        path.write_text(root + boundary + native.replace("runner=0xabc", "runner=0xbc0"))
     elif fault == "foreign_root_pid":
         path.write_text(root.replace("pid=4242", "pid=999") + boundary + native)
     elif fault == "truncated":

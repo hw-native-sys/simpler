@@ -32,7 +32,7 @@ def test_same_dispatch_links_across_processes_and_keeps_input_immutable():
             bar(10, 11, "node.submit", 1, 1, dispatch_id=8),
             bar(10, 12, "node.dispatch", 3, 1, dispatch_id=8, slot_id=0, generation=2),
             bar(10, 12, "node.activate", 5, 1, dispatch_id=8, slot_id=0, generation=2),
-            bar(20, 21, "chip.run.bind", 7, 2, dispatch_id=8, slot_id=0, generation=2, run_epoch=9, host_invocation=9),
+            bar(20, 21, "chip.run.bind", 7, 2, dispatch_id=8, slot_id=0, generation=2, host_invocation=9),
         ],
         metadata={},
     )
@@ -53,7 +53,7 @@ def test_same_run_number_in_another_process_is_not_a_dispatch_match():
     source = dict(
         traceEvents=[
             bar(10, 11, "node.activate", 1, 1, dispatch_id=8, slot_id=0, generation=2),
-            bar(20, 21, "chip.run.bind", 3, 1, dispatch_id=9, slot_id=0, generation=2, run_epoch=9, host_invocation=9),
+            bar(20, 21, "chip.run.bind", 3, 1, dispatch_id=9, slot_id=0, generation=2, host_invocation=9),
         ],
         metadata={},
     )
@@ -87,7 +87,7 @@ def test_duplicate_parent_dispatch_is_not_guessed():
             bar(10, 11, "node.dispatch", 1, 1, dispatch_id=8, slot_id=0, generation=2),
             bar(11, 12, "node.dispatch", 1, 1, dispatch_id=8, slot_id=0, generation=2),
             bar(10, 11, "node.activate", 3, 1, dispatch_id=8, slot_id=0, generation=2),
-            bar(20, 21, "chip.run.bind", 5, 1, dispatch_id=8, slot_id=0, generation=2, run_epoch=9, host_invocation=9),
+            bar(20, 21, "chip.run.bind", 5, 1, dispatch_id=8, slot_id=0, generation=2, host_invocation=9),
         ],
         metadata={},
     )
@@ -155,7 +155,7 @@ def test_crossing_physical_intervals_keep_blocks_and_omit_ambiguous_flow_binding
 
 
 def test_reused_native_dispatch_identity_in_two_children_is_not_guessed():
-    identity = dict(dispatch_id=8, slot_id=0, generation=2, run_epoch=9, host_invocation=9)
+    identity = dict(dispatch_id=8, slot_id=0, generation=2, host_invocation=9)
     trace = add_host_flows(
         dict(
             traceEvents=[
@@ -171,8 +171,8 @@ def test_reused_native_dispatch_identity_in_two_children_is_not_guessed():
 
 
 def test_thread_order_and_context_are_scoped_to_complete_native_identity():
-    identity = dict(dispatch_id=8, slot_id=0, generation=2, run_epoch=9, host_invocation=9, track_kind="OS thread")
-    other = dict(identity, run_epoch=10, host_invocation=10)
+    identity = dict(dispatch_id=8, slot_id=0, generation=2, host_invocation=9, track_kind="OS thread")
+    other = dict(identity, host_invocation=10)
     trace = add_host_flows(
         dict(
             traceEvents=[
@@ -219,7 +219,7 @@ def test_multi_dispatch_run_matches_each_activation_before_requiring_uniqueness(
             bar(10, 11, "node.submit", start, 1, task_slot=dispatch, group_index=0),
             bar(10, 12, "node.dispatch", start + 2, 1, **shared),
             bar(10, 12, "node.activate", start + 4, 1, **shared),
-            bar(20, 21, "chip.run.bind", start + 6, 1, run_epoch=dispatch, host_invocation=dispatch, **shared),
+            bar(20, 21, "chip.run.bind", start + 6, 1, host_invocation=dispatch, **shared),
         ]
     trace = add_host_flows(dict(traceEvents=events, metadata={}))
     edges = trace["metadata"]["host_flows"]["edges"]

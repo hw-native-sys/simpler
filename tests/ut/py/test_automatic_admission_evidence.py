@@ -7,7 +7,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Reject stale mailbox capacity and join native epochs to exact sampled leases."""
+"""Reject stale mailbox capacity and join native invocations to exact sampled leases."""
 
 import contextlib
 import ctypes
@@ -47,20 +47,26 @@ def test_completion_capacity_rejects_unproven_or_reused_entries(state, accepted,
     assert not support.completed_capacity((identity, state, accepted, generation, capacity), 7)
 
 
-def test_native_trace_preserves_retry_epochs_and_distinct_slot_generations(monkeypatch, tmp_path):
+def test_native_trace_preserves_retry_invocations_and_distinct_slot_generations(monkeypatch, tmp_path):
     monkeypatch.setattr(support.evidence, "_child_log_directory", lambda: str(tmp_path))
     trace = support.NativeRunTrace(SimpleNamespace(_chip_pids=[]))
-    for dispatch, generation, epoch in [(11, 9, 101), (11, 9, 102), (12, 10, 103)]:
+    for dispatch, generation, inv in [(11, 9, 101), (11, 9, 102), (12, 10, 103)]:
         span = SimpleNamespace(
-            inv=epoch,
-            attrs=f"dispatch_id={dispatch} slot_id=0 generation={generation} run_epoch={epoch}",
+            inv=inv,
+            attrs=f"dispatch_id={dispatch} slot_id=0 generation={generation}",
         )
         trace._note_identity(23, span)
-    assert trace.epochs == {(11, 0, 9): {(23, 101), (23, 102)}, (12, 0, 10): {(23, 103)}}
+    assert trace.invocations == {(11, 0, 9): {(23, 101), (23, 102)}, (12, 0, 10): {(23, 103)}}
     assert trace.run_of_invocation == {(23, 101): (11, 0), (23, 102): (11, 0), (23, 103): (12, 0)}
-    assert (11, 0, 10) not in trace.epochs
+    join = support.evidence._join_record(
+        SimpleNamespace(
+            pid=23, inv=103, attrs="p_inv=102 p_disp=11 p_slot=0 s_disp=12 s_slot=0 observed=1 unfired=1 rc=0"
+        )
+    )
+    assert (join["pid"], join["predecessor_inv"], join["inv"]) == (23, 102, 103)
+    assert (11, 0, 10) not in trace.invocations
     with pytest.raises(AssertionError):
-        trace._note_identity(23, SimpleNamespace(inv=104, attrs="dispatch_id=13 slot_id=0 generation=11 run_epoch=0"))
+        trace._note_identity(23, SimpleNamespace(inv=0, attrs="dispatch_id=13 slot_id=0 generation=11"))
 
 
 def _controlled_admission_fault(monkeypatch, tmp_path, fault="propagated"):
@@ -150,17 +156,19 @@ def _controlled_admission_fault(monkeypatch, tmp_path, fault="propagated"):
         run = index + 31
         rows.append(((1, run, index, 5, run, run), support._TASK_LAUNCHED, support._TASK_ACCEPTED, 1, 2))
         if fault != "missing_root" or index == 0:
-            append(
-                span(index, "chip.run", f"run_id={run} slot_id={index} generation=5 dispatch_id={run} run_epoch={run}")
-            )
+            append(span(index, "chip.run", f"run_id={run} slot_id={index} generation=5 dispatch_id={run} ctx=0xabc"))
         if index == 0 and fault == "first_observer_good_root_conflict":
-            append(span(index, "chip.run", "run_id=31 slot_id=0 generation=6 dispatch_id=31 run_epoch=31"))
+            append(span(index, "chip.run", "run_id=31 slot_id=0 generation=6 dispatch_id=31 ctx=0xabc"))
         if index == 1 and fault != "missing_join":
             append(
-                span(index, "chip.run.joined_launch", "p_disp=31 p_slot=0 s_disp=32 s_slot=1 observed=1 unfired=1 rc=0")
+                span(
+                    index,
+                    "chip.run.joined_launch",
+                    "p_disp=31 p_slot=0 p_inv=100 s_disp=32 s_slot=1 observed=1 unfired=1 rc=0",
+                )
             )
         if index == 1 and fault == "third_observer":
-            append(span(2, "chip.run", "run_id=33 slot_id=2 generation=5 dispatch_id=33 run_epoch=33"))
+            append(span(2, "chip.run", "run_id=33 slot_id=2 generation=5 dispatch_id=33 ctx=0xabc"))
         return handle
 
     monkeypatch.setattr(support, "entries", lambda *_: contextlib.nullcontext([]))
