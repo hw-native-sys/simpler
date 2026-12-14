@@ -36,11 +36,11 @@ uint32_t physical_task(uint32_t local, const CalendarPhase &phase, const std::ve
 
 void materialize_fused_fanins(
     const CalendarPhase &phase, const CalendarWaitPlan &waits, const std::vector<uint32_t> &body_base,
-    RangeCalendarImage &image, std::vector<uint32_t> &fused_consumers, std::vector<bool> &fused_producers
+    RangeCalendarImage &image, std::vector<uint32_t> &fused_consumers, std::vector<bool> &no_counter
 ) {
     if (waits.fused_fanin_credits.empty()) return;
     fused_consumers.assign(phase.tasks.size(), UINT32_MAX);
-    fused_producers.resize(phase.tasks.size());
+    no_counter.resize(phase.tasks.size());
     for (size_t consumer = 0; consumer < phase.tasks.size(); ++consumer) {
         const uint32_t credits = waits.fused_fanin_credits[consumer];
         if (credits == 0) continue;
@@ -53,7 +53,7 @@ void materialize_fused_fanins(
             const auto producer = inputs[i];
             group.producers[i] = physical_task(producer, phase, body_base);
             group.defer_mask |= uint32_t{phase.tasks[producer].may_defer} << i;
-            fused_producers[producer] = true;
+            no_counter[producer] = true;
         }
         fused_consumers[consumer] = static_cast<uint32_t>(image.fused_fanins.size());
         image.fused_fanins.push_back(group);
@@ -181,9 +181,8 @@ bool build_range_calendar(
         const auto &waits = tmpl.barrier_waits;
 
         std::vector<uint32_t> fused_consumers;
-        std::vector<bool> fused_producers;
-        materialize_fused_fanins(phase, waits, body_base, image, fused_consumers, fused_producers);
-        auto no_counter = fused_producers;
+        std::vector<bool> no_counter;
+        materialize_fused_fanins(phase, waits, body_base, image, fused_consumers, no_counter);
         if (!tmpl.barrier_schedule.empty() || has_graph) {
             image.barrier_only_completion.resize(total_tasks);
             no_counter.resize(phase.tasks.size());
