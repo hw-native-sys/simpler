@@ -1082,6 +1082,8 @@ private:
         int pending_rc{0};
         bool pending_rc_set{false};
         bool result_observed{false};
+        // A terminal lane failure forbids delivery even if a later cleanup wait succeeds.
+        bool outputs_withheld{false};
         bool permits_prepared_successor{false};
 
         bool idle_for_teardown() const noexcept {
@@ -1202,6 +1204,7 @@ private:
     void note_native_run_launched(NativeRunEntry &entry) noexcept;
     void note_native_run_completion(NativeRunEntry &entry, int rc, bool result_observed = true) noexcept;
     void note_native_run_result(NativeRunEntry &entry, int rc) noexcept;
+    void withhold_native_run_outputs(const ChipWorkerNativeRun &run) noexcept;
     void note_native_run_wait(NativeRunEntry &entry, int rc) noexcept;
     void drop_preparing_native_run(const std::shared_ptr<NativeRunEntry> &entry) noexcept;
     void retire_native_run_locked(const std::shared_ptr<NativeRunEntry> &entry) noexcept;

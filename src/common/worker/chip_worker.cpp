@@ -1863,6 +1863,11 @@ void ChipWorker::note_native_run_result(NativeRunEntry &entry, int rc) noexcept 
     }
 }
 
+void ChipWorker::withhold_native_run_outputs(const ChipWorkerNativeRun &run) noexcept {
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    if (native_runs_.count(run.entry_)) run.entry_->outputs_withheld = true;
+}
+
 void ChipWorker::note_native_run_wait(NativeRunEntry &entry, int rc) noexcept {
     note_native_run_result(entry, rc);
     // An error verdict does not establish last use. A nonblocking backend poll
@@ -2121,6 +2126,7 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_entry(
         native_run_ops_done_.wait(lk, [&] {
             return !run->op_in_flight;
         });
+        deliver_outputs = deliver_outputs && !run->outputs_withheld;
         lk.unlock();
         validate_execution_context();
     } catch (...) {
@@ -2151,7 +2157,7 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_entry(
         try {
             wait_rc = wait_run_fn_(device_ctx_, storage);
             if (wait_rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE) {
-                throw std::runtime_error("native run wait incomplete; retry wait or finalize");
+                throw std::runtime_error("native run wait incomplete during finalization");
             }
         } catch (...) {
             outcome.captured = std::current_exception();
