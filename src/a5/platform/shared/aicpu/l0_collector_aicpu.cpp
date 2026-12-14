@@ -373,7 +373,7 @@ int configure_l0_capture(const L0ConfigArgs &config) {
         write_reg(reg, RegId::L0_BASE_LO, static_cast<uint32_t>(buffer));
         write_reg(reg, RegId::L0_BASE_HI, static_cast<uint32_t>(buffer >> 32));
         write_reg(reg, RegId::L0_BUF_LEN, config.buffer_len);
-        write_reg(reg, RegId::L0_GLITCH_FILTER, 0);
+        write_reg(reg, RegId::L0_GLITCH_FILTER, 10);
         write_reg(reg, RegId::L0_GLOBAL_EN, 1);
 
         L0CoreRegSnapshot &snapshot = snapshots[i];

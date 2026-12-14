@@ -6,19 +6,20 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Decode an A5 Core Swimlane capture offline and write Chrome traces."""
+"""Decode A5 Core Swimlane captures and write Chrome traces."""
 
 from __future__ import annotations
 
 import argparse
 import ctypes
+import filecmp
 import json
+import logging
 import os
 import shutil
 import struct
 import sys
 from collections.abc import Collection, Iterator
-from contextlib import ExitStack
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import IO, BinaryIO
@@ -139,7 +140,7 @@ def _decode_records(stream: BinaryIO, metadata: dict, decoder_library: Path, scr
         records = scratch / f"core_{core_id}.events.json"
         data = json.loads(records.read_text(encoding="utf-8"))
         records.unlink()
-        if data.get("format") != "simpler_a5_l0_events_v3":
+        if data.get("format") != "simpler_a5_l0_events_v5":
             raise ValueError("incompatible Core Swimlane decoder library; use the A5 decoder built with this tool")
         if (
             data["physical_core_id"] != core_id
@@ -149,10 +150,11 @@ def _decode_records(stream: BinaryIO, metadata: dict, decoder_library: Path, scr
             or data["core_frequency_hz"] != _uint64(metadata, CORE_FREQUENCY_FIELDS[core["core_type"]])
         ):
             raise ValueError(f"inconsistent Core Swimlane decoder output for physical core {core_id}")
+        data["core_type"] = "AIC" if core["core_type"] == 1 else "AIV"
         yield data
 
 
-def _timed_intervals(data: dict, sys_hz: int, core_hz: int) -> tuple[list[dict], list[dict]]:
+def _core_events(data: dict, sys_hz: int, core_hz: int) -> tuple[list[dict], list[dict]]:
     core_id = data["physical_core_id"]
     if data.get("busy_interval_columns") != [
         "anchor_syscnt",
@@ -183,6 +185,32 @@ def _timed_intervals(data: dict, sys_hz: int, core_hz: int) -> tuple[list[dict],
             "args": args,
         }
         (relative if anchor is None else anchored).append(event)
+    if data["mark_columns"] != ["anchor_syscnt", "elapsed_cycles", "pipe", "mark_id", "block_id"]:
+        raise ValueError("unsupported Core Swimlane mark columns")
+    for anchor, cycles, pipe, mark_id, block in data["marks"]:
+        if not 0 <= pipe < len(LANES) or not 0 <= mark_id < 4096 or (anchor is None) != (block is None):
+            raise ValueError(f"invalid mark for physical core {core_id}")
+        ts = (anchor or 0) * 1_000_000 / sys_hz + cycles * 1_000_000 / core_hz
+        args = {
+            "physical_core_id": core_id,
+            "pipe": LANES[pipe],
+            "mark_id": mark_id,
+            "elapsed_cycles": cycles,
+        }
+        if block is not None:
+            args["block_id"] = block
+        stamp = {
+            "pid": 100000 + core_id,
+            "tid": len(LANES),
+            "ph": "i",
+            "s": "t",
+            "cat": "a5.mark_stamp",
+            "name": str(mark_id),
+            "ts": ts,
+            "args": args,
+        }
+        events = relative if anchor is None else anchored
+        events.append(stamp)
     return anchored, relative
 
 
@@ -242,45 +270,85 @@ def _publish_trace(output: Path, events: list[dict], metadata: dict) -> None:
         temp_path.unlink(missing_ok=True)
 
 
-def _write_relative_trace(directory: Path, events: list[dict], metadata: dict, core_id: int, core_hz: int) -> None:
+def _write_core_trace(
+    path: Path, events: list[dict], metadata: dict, core_id: int, core_hz: int, *, relative: bool
+) -> None:
     events.sort(key=lambda event: (event["ts"], event["tid"]))
+    domain = "core_relative" if relative else "device_syscnt"
+    metadata = {**metadata, "physical_core_id": core_id, "core_frequency_hz": core_hz, "clock_domain": domain}
+    if relative:
+        metadata["relative_origin"] = "first_timed_record"
     process_name = {
         "ph": "M",
         "name": "process_name",
         "pid": 100000 + core_id,
         "tid": 0,
-        "args": {"name": f"A5 physical sub-core {core_id} (relative time)"},
+        "args": {"name": f"A5 {metadata['core_type']} {core_id} ({domain})"},
     }
-    with (directory / f"core_{core_id}.json").open("w", encoding="utf-8") as stream:
-        _write_trace(
-            stream,
-            [process_name, *events],
-            metadata
-            | {
-                "clock_domain": "core_relative",
-                "physical_core_id": core_id,
-                "core_frequency_hz": core_hz,
-                "relative_origin": "first_state_sample",
-            },
+    track_metadata = [process_name]
+    for tid in dict.fromkeys(event["tid"] for event in events):
+        name = "mark_stamp" if tid == len(LANES) else LANES[tid]
+        track_metadata.append(
+            {"ph": "M", "name": "thread_name", "pid": process_name["pid"], "tid": tid, "args": {"name": name}}
         )
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        _write_trace(stream, [*track_metadata, *events], metadata)
 
 
-def convert(capture_path: Path, output: Path, decoder_library: Path) -> tuple[int | None, int, Path | None]:
+def _publish_core_traces(files: list[Path], directory: Path) -> None:
+    # An execution owns an immutable capture. A retry may find traces published before an interruption.
+    conflicts = []
+    for path in files:
+        target = directory / path.name
+        try:
+            os.link(path, target)
+        except FileExistsError:
+            if target.is_symlink() or not target.is_file() or not filecmp.cmp(path, target, shallow=False):
+                conflicts.append(str(target))
+    if conflicts:
+        raise ValueError(f"Core Swimlane trace paths already in use: {', '.join(conflicts)}")
+
+
+def _publish_offline(output: Path, directory: Path, events: list[dict], metadata: dict, anchored: bool) -> Path | None:
+    relative_dir = None
+    if any(directory.iterdir()):
+        relative_dir = directory.with_name(directory.name[1:])
+        directory.rename(relative_dir)
+    try:
+        if anchored or relative_dir is None:
+            events.sort(key=lambda event: (event["ts"], event["pid"], event["tid"]))
+            _publish_trace(output, events, metadata | {"clock_domain": "device_syscnt"})
+    except BaseException:
+        if relative_dir is not None:
+            shutil.rmtree(relative_dir, ignore_errors=True)
+        raise
+    return relative_dir
+
+
+def convert(capture_path: Path, output: Path | None, decoder_library: Path) -> tuple[int | None, int, Path | None]:
+    """Automatic rendering writes one trace per core. Offline conversion merges anchored events."""
     anchored_events: list[dict] = []
     decode_statuses: list[bool | None] = []
-    untimed_cores: list[int] = []
     have_anchored_time = False
-    relative_count = 0
-    staged_relative = None
+    anchored_count = relative_count = 0
     relative_dir = None
+    destination = capture_path.parent if output is None else output.parent
+    destination.mkdir(parents=True, exist_ok=True)
     with (
         capture_path.open("rb") as stream,
         TemporaryDirectory(prefix="core-swimlane-") as scratch,
-        ExitStack() as stage,
+        TemporaryDirectory(dir=destination, prefix=f".{output.stem if output else 'core_swimlane'}.relative-") as stage,
     ):
         capture = _read_capture(stream)
         sys_hz = _uint64(capture, "system_counter_frequency_hz", minimum=1)
         capture_metadata = _capture_metadata(capture, sys_hz)
+        untimed_cores = [
+            core["physical_core_id"]
+            for core in capture["cores"]
+            if core["raw_bytes"] and not _uint64(capture, CORE_FREQUENCY_FIELDS[core["core_type"]])
+        ]
+        directory = Path(stage)
         for records in _decode_records(stream, capture, decoder_library, Path(scratch)):
             stats = records["stats"]
             decode_complete = stats["structurally_complete"]
@@ -288,38 +356,34 @@ def convert(capture_path: Path, output: Path, decoder_library: Path) -> tuple[in
             core_id = records["physical_core_id"]
             core_hz = records["core_frequency_hz"]
             if not core_hz:
-                untimed_cores.append(core_id)
                 continue
-            anchored, relative = _timed_intervals(records, sys_hz, core_hz)
-            anchored_events.extend(anchored)
-            have_anchored_time |= stats["start_stamps"] > 0
-            if stats["relative_states"]:
-                if staged_relative is None:
-                    output.parent.mkdir(parents=True, exist_ok=True)
-                    staged_relative = Path(
-                        stage.enter_context(TemporaryDirectory(dir=output.parent, prefix=f".{output.stem}.relative-"))
-                    )
-                metadata = _trace_metadata(capture_metadata, decode_complete, [])
-                _write_relative_trace(staged_relative, relative, metadata, core_id, core_hz)
-                relative_count += len(relative)
+            anchored, relative = _core_events(records, sys_hz, core_hz)
+            has_relative = stats["relative_states"] > 0 or bool(relative)
+            has_anchored = stats["start_stamps"] > 0 or not has_relative
+            metadata = _trace_metadata(capture_metadata, decode_complete, untimed_cores)
+            metadata["core_type"] = records["core_type"]
+            path = directory / f"core_{core_id}.json"
+            if output is not None:
+                anchored_events.extend(anchored)
+                have_anchored_time |= stats["start_stamps"] > 0
+            elif has_anchored:
+                _write_core_trace(path, anchored, metadata, core_id, core_hz, relative=False)
+                path = path.with_suffix(".relative.json")
+            if has_relative:
+                _write_core_trace(path, relative, metadata, core_id, core_hz, relative=True)
+            anchored_count += len(anchored)
+            relative_count += len(relative)
 
         if untimed_cores and len(untimed_cores) == len(decode_statuses):
             raise ValueError("core frequency unavailable for all exported cores; cannot convert core cycles to time")
 
         metadata = _trace_metadata(capture_metadata, _all_complete(decode_statuses), untimed_cores)
-        if staged_relative is not None:
-            relative_dir = staged_relative.with_name(staged_relative.name[1:])
-            staged_relative.rename(relative_dir)
-        anchored_count = None
-        try:
-            if have_anchored_time or relative_dir is None:
-                anchored_events.sort(key=lambda event: (event["ts"], event["pid"], event["tid"]))
-                _publish_trace(output, anchored_events, metadata | {"clock_domain": "device_syscnt"})
-                anchored_count = len(anchored_events)
-        except BaseException:
-            if relative_dir is not None:
-                shutil.rmtree(relative_dir, ignore_errors=True)
-            raise
+        if output is None:
+            _publish_core_traces(list(directory.iterdir()), destination)
+        else:
+            relative_dir = _publish_offline(output, directory, anchored_events, metadata, have_anchored_time)
+            if relative_dir and not have_anchored_time:
+                anchored_count = None
 
     if metadata["capture_complete"] is False:
         details = []
@@ -331,6 +395,23 @@ def convert(capture_path: Path, output: Path, decoder_library: Path) -> tuple[in
         suffix = f" ({'; '.join(details)})" if details else ""
         print(f"core_swimlane convert: warning: capture incomplete{suffix}", file=sys.stderr)
     return anchored_count, relative_count, relative_dir
+
+
+def render_captures(executions: list[Path], runtime: str) -> None:
+    """Render the Core Swimlane files published for a single scene case."""
+    from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
+
+    decoder = None
+    for execution in executions:
+        capture = execution / "core_swimlane" / _CAPTURE_FILENAME
+        try:
+            if not capture.is_file():
+                continue
+            if decoder is None:
+                decoder = RuntimeBuilder("a5").get_binaries(runtime).host_path
+            convert(capture, None, decoder)
+        except Exception as error:  # noqa: BLE001 -- preserve case failures and process the remaining captures
+            logging.getLogger(__name__).warning("Could not render Core Swimlane capture %s: %s", capture, error)
 
 
 def convert_main(argv: list[str]) -> None:
@@ -356,6 +437,6 @@ def convert_main(argv: list[str]) -> None:
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         parser.exit(1, f"core_swimlane convert: {error}\n")
     if anchored_count is not None:
-        print(f"wrote {anchored_count} Core Swimlane intervals to {output}")
+        print(f"wrote {anchored_count} Core Swimlane events to {output}")
     if relative_dir is not None:
-        print(f"wrote {relative_count} Core Swimlane intervals to per-core relative traces in {relative_dir}")
+        print(f"wrote {relative_count} Core Swimlane events to per-core relative traces in {relative_dir}")
