@@ -300,8 +300,7 @@ struct PublishCalendarScratch {
             phase.materialized = false;
             phase.skeleton_task_count = 0;
             if (!phase.tasks.empty() || phase.tasks.capacity() != 0) std::vector<TaskInput>().swap(phase.tasks);
-            if (!phase.fanins.empty() || phase.fanins.capacity() != 0)
-                std::vector<std::vector<int32_t>>().swap(phase.fanins);
+            std::vector<int32_t>().swap(phase.fanin_storage);
         }
     }
 };

@@ -710,7 +710,10 @@ TEST_F(RangeCalendarCacheTest, ChangedPhaseExitAndMembershipSelectMatchingImages
     ASSERT_TRUE(build_range_calendar(inputs, graphs(), outer_count, clusters, &swapped_ref, pmu));
     expect_same_image(swapped_ref, swapped);
 
-    phases[0].fanins[3].clear();
+    ASSERT_EQ(phases[0].tasks.size(), 4U);
+    ASSERT_EQ(phases[0].tasks.back().fanin_count, 1);
+    phases[0].fanin_storage.pop_back();
+    phases[0].tasks.back().fanin_count = 0;
     calendar_phase_detail::bind_fanins(phases[0]);
     ASSERT_NO_FATAL_FAILURE(replan_phase(0));
     outer_plan_uid = next_calendar_plan_uid();
@@ -2071,7 +2074,7 @@ void expect_same_phase(const CalendarPhase &expected, const CalendarPhase &actua
     EXPECT_EQ(actual.phase_exit_sync, expected.phase_exit_sync);
     EXPECT_EQ(actual.execution_rows, expected.execution_rows);
     EXPECT_EQ(actual.task_ids, expected.task_ids);
-    EXPECT_EQ(actual.fanins, expected.fanins);
+    EXPECT_EQ(actual.fanin_storage, expected.fanin_storage);
     ASSERT_EQ(actual.tasks.size(), expected.tasks.size());
     for (size_t i = 0; i < expected.tasks.size(); ++i) {
         const auto &e = expected.tasks[i];
@@ -2128,7 +2131,7 @@ TEST_F(RangeCalendarCacheTest, SkeletonPlanningAndLazyMaterializationMatchFullPl
     for (size_t i = 0; i < skeleton.size(); ++i) {
         EXPECT_FALSE(skeleton[i].materialized);
         EXPECT_TRUE(skeleton[i].tasks.empty());
-        EXPECT_TRUE(skeleton[i].fanins.empty());
+        EXPECT_TRUE(skeleton[i].fanin_storage.empty());
         EXPECT_EQ(skeleton[i].task_count(), phases[i].tasks.size());
         EXPECT_EQ(skeleton[i].execution_rows, phases[i].execution_rows);
         EXPECT_EQ(skeleton[i].invocation, phases[i].invocation);

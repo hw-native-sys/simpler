@@ -143,7 +143,7 @@ bool build_cached_range_calendar(
 enum class RangeCalendarLookupStatus : uint8_t { HIT, MISS, ERROR };
 
 // Validate phase dimensions and look up a reusable full RangeCalendarImage without
-// requiring `phase->tasks` or `phase->fanins` to be materialized on a cache hit.
+// requiring `phase->tasks` or `phase->fanin_storage` to be materialized on a cache hit.
 RangeCalendarLookupStatus lookup_cached_range_calendar(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
     uint32_t clusters, std::shared_ptr<const RangeCalendarImage> *out_cached,

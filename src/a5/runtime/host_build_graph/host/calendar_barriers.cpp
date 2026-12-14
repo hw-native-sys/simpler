@@ -186,7 +186,7 @@ std::optional<std::vector<size_t>> order_calendar_cuts(
     const size_t count = cuts + 2 * phase.tasks.size();
     CalendarCutGraph graph(count, table.rows.size() * 5);
     for (size_t task = 0; task < phase.tasks.size(); ++task)
-        for (int32_t pred : phase.fanins[task])
+        for (int32_t pred : phase.fanins(task))
             if (!phase.tasks[pred].inline_completed) graph.add(ends + pred, inputs + task);
     if (!table.handoffs.empty()) {
         // Bounds on outstanding cross-group releases use the existing order.
@@ -487,7 +487,7 @@ void extend_same_lane_input_proofs(
     uint32_t bit_count = 0;
     size_t proof_steps = task_count + table.rows.size();
     for (size_t task = 0; task < task_count; ++task) {
-        proof_steps += phase.fanins[task].size();
+        proof_steps += phase.fanins(task).size();
         auto &inputs = candidates[task];
         inputs.erase(
             std::remove_if(
@@ -511,7 +511,7 @@ void extend_same_lane_input_proofs(
     std::vector<uint64_t> inputs(task_count * words, 0);
     for (size_t task = 0; task < task_count; ++task) {
         auto *proof = inputs.data() + task * words;
-        for (int32_t producer : phase.fanins[task]) {
+        for (int32_t producer : phase.fanins(task)) {
             const auto &source = phase.tasks[producer];
             if (!source.has_predicate && source.active_mask != 0) {
                 const auto *earlier = inputs.data() + size_t{static_cast<uint32_t>(producer)} * words;
@@ -568,7 +568,7 @@ void plan_calendar_entry_barriers(
         if (source >= 0) ++source_consumers[source];
     }
     for (size_t task = 0; task < task_count; ++task) {
-        const auto &inputs = phase.fanins[task];
+        const auto inputs = phase.fanins(task);
         if (kinds[task] != CalendarBarrierKind::Mix || join_roles[task] != 7 || inputs.empty()) continue;
         const int32_t producer = inputs.size() == 1 ? inputs.front() : covered[task];
         if (producer < 0 || static_cast<size_t>(producer) >= task ||
@@ -865,7 +865,7 @@ void try_join_vector_fork(
                std::find(producers.begin(), producers.end(), t) != producers.end();
     };
     const auto all_inputs = [&](uint32_t t, const auto &covered_input) {
-        const auto &in = phase.fanins[t];
+        const auto in = phase.fanins(t);
         return std::all_of(in.begin(), in.end(), covered_input);
     };
     for (uint32_t w = 0; w < workers; ++w) {
@@ -902,7 +902,7 @@ void try_join_vector_fork(
             if (phase.tasks[t].active_mask != 2 || table.rows[i].local_join != CALENDAR_NO_JOIN) return;
             // A Vector that only consumes the independent Cube can
             // follow the Vector cut without delaying the narrow MIX.
-            const auto &inputs = phase.fanins[t];
+            const auto inputs = phase.fanins(t);
             before_release[w] =
                 all_inputs(t, from_wave) && (passive[w] || std::any_of(inputs.begin(), inputs.end(), [&](int32_t p) {
                                                  return phase.tasks[p].is_mix;
@@ -914,7 +914,7 @@ void try_join_vector_fork(
     // finished. All blocks of the shared input must precede the
     // second exit, and every narrow member must acquire it.
     uint32_t vector_input = UINT32_MAX;
-    for (int32_t p : phase.fanins[narrow_mix]) {
+    for (int32_t p : phase.fanins(narrow_mix)) {
         if (phase.tasks[p].active_mask != 2 || blocks[p].empty() || !all_inputs(narrow_mix, [&](int32_t u) {
                 return u == p || ordered(p, u);
             }))
@@ -967,7 +967,7 @@ void try_join_vector_fork(
                     return b.second >= reader_row[b.first];
                 }))
                 table.barrier_inputs[child].push_back(p);
-    for (auto p : phase.fanins[narrow_mix])
+    for (auto p : phase.fanins(narrow_mix))
         table.barrier_inputs[narrow_mix].push_back(p);
     insertions[pos].push_back(CalendarBarrierKind::Mix);
     insertions[pos].push_back(CalendarBarrierKind::Vector);
@@ -1060,7 +1060,7 @@ void add_partial_barriers(
         for (const auto id : {tail, g}) {
             for (const auto &[w, i] : blocks[id])
                 if (i != full_end[w] + 1) return;
-            for (int32_t p : phase.fanins[id]) {
+            for (int32_t p : phase.fanins(id)) {
                 if (id == g && static_cast<uint32_t>(p) == f) continue;
                 if (phase.tasks[p].may_defer) return;
                 for (const auto &[w, i] : blocks[p])
@@ -1129,7 +1129,7 @@ void add_partial_barriers(
     for (uint32_t t = 0; t < tasks; ++t) {
         auto *next = positions.data() + (t % history) * workers;
         std::fill_n(next, workers, 0U);
-        for (const auto input : phase.fanins[t]) {
+        for (const auto input : phase.fanins(t)) {
             if (t - input >= history || phase.tasks[input].inline_completed) continue;
             const auto *prior = positions.data() + (input % history) * workers;
             for (uint32_t w = 0; w < workers; ++w)
@@ -1155,7 +1155,7 @@ void add_partial_barriers(
                 const auto &reader = phase.tasks[id];
                 return reader.active_mask == 2 ||
                        ((reader.active_mask == 1 || (reader.active_mask == 7 && !reader.sync_start)) &&
-                        phase.fanins[id].size() == 1 && !blocks[id].empty() && covers_local_work(t, id));
+                        phase.fanins(id).size() == 1 && !blocks[id].empty() && covers_local_work(t, id));
             });
         // Every Vector can arrive at the end of a full single wave,
         // including Vectors with an independent next call. They must
@@ -1181,8 +1181,8 @@ void add_partial_barriers(
             // A second full Vector wave following a common Vector exit
             // can also rendezvous at its own exit. Its Cube users can
             // consume that generation locally while Vectors move on.
-            if (target.active_mask == 1 && can_pair(t) && can_pair(reader) && phase.fanins[t].size() == 1 &&
-                phase.fanins[reader].size() == 1) {
+            if (target.active_mask == 1 && can_pair(t) && can_pair(reader) && phase.fanins(t).size() == 1 &&
+                phase.fanins(reader).size() == 1) {
                 const auto prior = ordinary[t].front();
                 if (phase.tasks[prior].active_mask != 2 || !table.exit_barriers[prior]) return false;
                 for (const auto &[w, i] : blocks[t]) {
@@ -1199,7 +1199,7 @@ void add_partial_barriers(
                 return false;
             const auto parent = ordinary[t].front();
             if (phase.tasks[parent].active_mask != 7 ||
-                std::any_of(phase.fanins[t].begin(), phase.fanins[t].end(), [&](int32_t id) {
+                std::any_of(phase.fanins(t).begin(), phase.fanins(t).end(), [&](int32_t id) {
                     return !phase.tasks[id].active_mask && !phase.tasks[id].inline_completed;
                 }))
                 return false;
@@ -1249,12 +1249,12 @@ void add_partial_barriers(
             if (source.active_mask != 2 || !can_pair(t) || !can_pair(child) || phase.tasks[child].active_mask != 2)
                 return false;
             const bool sibling = child > t && blocks[child].size() > clusters && preceding_cut >= 0 &&
-                                 !phase.fanins[child].empty() &&
-                                 std::all_of(phase.fanins[child].begin(), phase.fanins[child].end(), [&](int32_t p) {
+                                 !phase.fanins(child).empty() &&
+                                 std::all_of(phase.fanins(child).begin(), phase.fanins(child).end(), [&](int32_t p) {
                                      return ordered(preceding_cut, p);
                                  });
             if (!sibling && (child >= t || blocks[child].size() != workers - clusters)) return false;
-            for (auto input : phase.fanins[child])
+            for (auto input : phase.fanins(child))
                 if (!ordered(t, input)) return false;
             uint32_t previous = clusters - 1;
             for (const auto &[worker, row] : blocks[child]) {
@@ -1353,8 +1353,9 @@ void add_partial_barriers(
         // sender must publish before it starts the following call.
         const auto follow_vector = [&](uint32_t sink) {
             const auto &task = phase.tasks[sink];
-            if (kind != CalendarBarrierKind::Vector || phase.fanins[sink].size() != 1 ||
-                phase.fanins[sink][0] != static_cast<int32_t>(t) || blocks[sink].empty() || !covers_local_work(t, sink))
+            if (kind != CalendarBarrierKind::Vector || phase.fanins(sink).size() != 1 ||
+                phase.fanins(sink).front() != static_cast<int32_t>(t) || blocks[sink].empty() ||
+                !covers_local_work(t, sink))
                 return false;
             for (const auto &[worker, row] : blocks[sink]) {
                 if (task.is_mix) table.rows[row].local_join = CALENDAR_NO_JOIN;
@@ -1500,7 +1501,7 @@ bool plan_calendar_barriers(
     }
 
     const auto is_input = [&](size_t task, int32_t producer) {
-        const auto &inputs = phase.fanins[task];
+        const auto inputs = phase.fanins(task);
         return std::find(inputs.begin(), inputs.end(), producer) != inputs.end();
     };
     const auto ordered = [&](int32_t task, int32_t producer) {
@@ -1594,7 +1595,7 @@ bool plan_calendar_barriers(
                 continue;
             const auto kind = kinds[producer];
             if (kind != CalendarBarrierKind::Cube && kind != CalendarBarrierKind::Vector) continue;
-            const auto &inputs = phase.fanins[task];
+            const auto inputs = phase.fanins(task);
             if (!std::all_of(inputs.begin(), inputs.end(), [&](int32_t pred) {
                     return pred == producer || ordered(producer, pred);
                 }))
@@ -1739,7 +1740,7 @@ bool plan_calendar_barriers(
             auto &row = table.rows[i];
             if (row.local_join == CALENDAR_NO_JOIN) continue;
             const auto task = percounter_order_task_id(row.entry);
-            const auto &inputs = phase.fanins[task];
+            const auto inputs = phase.fanins(task);
             const bool root = previous[task] == first && inputs.empty() && !phase.tasks[task].has_predicate;
             const bool after_barrier = !covered.empty() && covered[task] >= 0;
             const bool hardware_handoff =

@@ -121,6 +121,61 @@ TEST(CalendarPhases, OfflineCostsSeedOnlyTheMatchingBoundTasks) {
     }
 }
 
+TEST(CalendarPhases, OrdinaryAndTrainingPhasesOwnContiguousFaninsAcrossMoves) {
+    CalendarPhase ordinary, restored;
+    {
+        const std::vector<std::vector<int32_t>> fanins{{}, {0}, {}, {2, 1}};
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(cube_tasks(fanins), {}, &phases));
+        ASSERT_EQ(phases.size(), 1U);
+        ordinary = std::move(phases.front());
+        ordinary.allow_cross_group_handoffs = false;
+        copy_calendar_phase_deep(ordinary, restored);
+    }
+    for (const auto *phase : {&ordinary, &restored}) {
+        const auto &tasks = phase->tasks;
+        ASSERT_EQ(tasks.size(), 4U);
+        EXPECT_EQ(tasks[0].fanin_ids, nullptr);
+        EXPECT_EQ(tasks[2].fanin_ids, nullptr);
+        ASSERT_NE(tasks[1].fanin_ids, nullptr);
+        ASSERT_EQ(tasks[1].fanin_count, 1);
+        ASSERT_EQ(tasks[3].fanin_count, 2);
+        ASSERT_EQ(tasks[3].fanin_ids, tasks[1].fanin_ids + 1);
+        EXPECT_EQ(tasks[1].fanin_ids[0], 0);
+        EXPECT_EQ(tasks[3].fanin_ids[0], 2);
+        EXPECT_EQ(tasks[3].fanin_ids[1], 1);
+    }
+    EXPECT_NE(ordinary.tasks[1].fanin_ids, restored.tasks[1].fanin_ids);
+    EXPECT_FALSE(restored.allow_cross_group_handoffs);
+}
+
+TEST(CalendarPhases, GraphInvocationsOwnTheirRowsAfterTemplateRelease) {
+    HostGraphTemplate body;
+    const BodyTaskShape shapes[] = {{1, false, false, 1, 1}, {1, false, false, 1, 1}, {1, false, false, 1, 1}};
+    const int32_t offsets[] = {0, 0, 1, 3};
+    const int32_t producers[] = {0, 0, 1};
+    ASSERT_EQ(build_graph_template(shapes, 3, offsets, producers, 3, 3, &body).status, TemplateStatus::OK);
+    std::vector<TaskInput> outer(2);
+    outer[0].graph_invocation = 0;
+    outer[1].graph_invocation = 1;
+    const GraphInvocationInput invocations[] = {{0, 0}, {1, 0}};
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(outer, {&body, 1, invocations, 2}, &phases));
+    ASSERT_EQ(phases.size(), 2U);
+    body = HostGraphTemplate{};
+    for (const auto &phase : phases) {
+        ASSERT_EQ(phase.tasks.size(), 3U);
+        ASSERT_EQ(phase.tasks[1].fanin_count, 1);
+        ASSERT_EQ(phase.tasks[2].fanin_count, 2);
+        ASSERT_NE(phase.tasks[1].fanin_ids, nullptr);
+        ASSERT_EQ(phase.tasks[2].fanin_ids, phase.tasks[1].fanin_ids + 1);
+        EXPECT_EQ(phase.tasks[1].fanin_ids[0], 0);
+        EXPECT_EQ(phase.tasks[2].fanin_ids[0], 0);
+        EXPECT_EQ(phase.tasks[2].fanin_ids[1], 1);
+    }
+    EXPECT_NE(phases[0].tasks[1].fanin_ids, phases[1].tasks[1].fanin_ids);
+}
+
 TEST(CalendarPhases, TimingTagsDoNotSelectCounterWaits) {
     const std::vector<std::vector<int32_t>> fanins(4);
     auto tasks = cube_tasks(fanins);
@@ -206,7 +261,9 @@ TEST(CalendarPhases, FoldsGraphControlRowsWithTheirDependencies) {
     ASSERT_EQ(phase.task_ids, (std::vector<uint32_t>{0, 1, 2}));
     EXPECT_TRUE(phase.tasks[1].inline_completed);
     EXPECT_EQ(phase.execution_rows, 2U);
-    EXPECT_EQ(phase.fanins[2], (std::vector<int32_t>{0}));
+    EXPECT_EQ(phase.tasks[1].fanin_ids, nullptr);
+    ASSERT_EQ(phase.tasks[2].fanin_count, 1);
+    EXPECT_EQ(phase.tasks[2].fanin_ids[0], 0);
 
     CalendarPlan plan;
     ASSERT_TRUE(build_static_calendar(phase.tasks, 1, {}, &plan));
@@ -426,10 +483,12 @@ Wave mix_wave(int32_t blocks, std::vector<int32_t> inputs = {}, bool sync = fals
 
 CalendarPhase wave_phase(std::vector<Wave> waves, bool barriers = true) {
     CalendarPhase phase;
-    for (auto &wave : waves) {
+    auto &fanins = phase.fanin_storage;
+    for (const auto &wave : waves) {
         phase.task_ids.push_back(static_cast<uint32_t>(phase.tasks.size()));
-        phase.fanins.push_back(std::move(wave.inputs));
+        fanins.insert(fanins.end(), wave.inputs.begin(), wave.inputs.end());
         auto &task = phase.tasks.emplace_back();
+        task.fanin_count = static_cast<int32_t>(wave.inputs.size());
         task.active_mask = wave.mask;
         task.core_type_index = wave.mask == 2;
         task.subtask_count = __builtin_popcount(wave.mask);
@@ -1095,23 +1154,25 @@ TEST(CalendarPhases, FullMixCutRejectsATaskWithBlocksOnBothSides) {
 // Each group has three candidate entries. Putting task 7 before the Cube entry on C1
 // makes the Vector entry at task 3 conflict with it. The later Cube entry at 9 is independent.
 void check_entry_cut_groups(uint32_t groups, uint32_t conflicting_groups, size_t max_checks) {
-    CalendarPhase phase;
-    phase.fanins.resize(10 * groups);
+    std::vector<std::vector<int32_t>> fanins(10 * groups);
     std::array<std::vector<uint32_t>, 6> lanes;
     for (uint32_t group = 0; group < groups; ++group) {
         const int32_t base = 10 * group;
-        phase.fanins[base + 2] = {base};
-        phase.fanins[base + 3] = {base + 1};
-        phase.fanins[base + 6] = {base + 4};
-        phase.fanins[base + 7] = {base + 5};
-        phase.fanins[base + 9] = {base + 8};
+        fanins[base + 2] = {base};
+        fanins[base + 3] = {base + 1};
+        fanins[base + 6] = {base + 4};
+        fanins[base + 7] = {base + 5};
+        fanins[base + 9] = {base + 8};
         std::array<std::vector<uint32_t>, 6> rows{{{0, 2, 4, 8, 9}, {7, 2, 9}, {1, 6, 3}, {3, 5}, {3}, {3}}};
         if (group >= conflicting_groups) std::swap(rows[1][0], rows[1][1]);
         for (size_t worker = 0; worker < lanes.size(); ++worker)
             for (auto task : rows[worker])
                 lanes[worker].push_back(base + task);
     }
-    phase.tasks = cube_tasks(phase.fanins);
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(cube_tasks(fanins), {}, &phases));
+    ASSERT_EQ(phases.size(), 1U);
+    auto &phase = phases.front();
     for (uint32_t group = 0; group < groups; ++group) {
         const auto base = 10 * group;
         for (auto task : {1, 3, 5, 6}) {
@@ -1136,7 +1197,7 @@ void check_entry_cut_groups(uint32_t groups, uint32_t conflicting_groups, size_t
     table.indexes.push_back(table.rows.size());
     std::vector<CalendarBarrierKind> schedule;
     size_t checks = 0;
-    ASSERT_TRUE(range_calendar_detail::plan_calendar_barriers(phase, phase.fanins, table, schedule, &checks));
+    ASSERT_TRUE(range_calendar_detail::plan_calendar_barriers(phase, fanins, table, schedule, &checks));
     ASSERT_EQ(table.entry_kinds.size(), phase.tasks.size());
     for (uint32_t group = 0; group < groups; ++group) {
         SCOPED_TRACE(group);
@@ -1166,15 +1227,17 @@ TEST(CalendarPhases, PeriodicEntryConflictsStayWithinTheSequentialCheckCount) {
 
 void check_handoff_exit_order(bool add_live_handoff) {
     constexpr uint32_t clusters = 2;
-    CalendarPhase phase;
-    phase.fanins = {{}, {0}, {1}, {}, {3}, {}};
+    std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {}, {3}, {}};
     std::vector<uint32_t> masks{7, 2, 7, 1, 1, 2};
     if (add_live_handoff) {
         // t6 is a deferred side input. A full Cube t7 can hand off to MIX t8 after the prefix.
-        phase.fanins.insert(phase.fanins.end(), {{2}, {6}, {6, 7}});
+        fanins.insert(fanins.end(), {{2}, {6}, {6, 7}});
         masks.insert(masks.end(), {2, 1, 7});
     }
-    phase.tasks = cube_tasks(phase.fanins);
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(cube_tasks(fanins), {}, &phases));
+    ASSERT_EQ(phases.size(), 1U);
+    auto &phase = phases.front();
     const uint64_t vector_cycles = add_live_handoff ? 64 : 4;
     std::vector<CalendarRowCost> costs;
     for (size_t i = 0; i < masks.size(); ++i) {
@@ -1396,8 +1459,8 @@ TEST(CalendarPhases, TrainingPreservesGraphProtocolAndPhaseExit) {
         const auto &task = source.tasks[id];
         const auto blocks = static_cast<uint32_t>(task.block_num);
         body.tasks.push_back({blocks * task.subtask_count, task.active_mask, blocks, task.sync_start, false, false});
-        const auto &edges = source.fanins[id];
-        body.fanin_indices.insert(body.fanin_indices.end(), edges.begin(), edges.end());
+        const auto edges = source.fanins(id);
+        if (!edges.empty()) body.fanin_indices.insert(body.fanin_indices.end(), edges.begin(), edges.end());
         body.fanin_offsets.push_back(body.fanin_indices.size());
     }
     const GraphInvocationInput invocation{static_cast<int64_t>(source.tasks.size()), 0};
@@ -1644,7 +1707,8 @@ TEST(CalendarPhases, LateVectorBranchSharesAForkWithoutAddingAnInput) {
         );
         PreparedOrdinaryCalendar prepared;
         ASSERT_TRUE(prepare_waves(phase, 3, prepared, {.stable_mix_blocks = true}));
-        EXPECT_EQ(phase.fanins[2], std::vector<int32_t>{0});
+        ASSERT_EQ(phase.fanins(2).size(), 1U);
+        EXPECT_EQ(phase.fanins(2).front(), 0);
         unsigned vectors = 0;
         for (uint32_t worker = 3; worker < 9; ++worker) {
             for (uint32_t i = prepared.layout.indexes[worker] + 1; i < prepared.layout.indexes[worker + 1]; ++i) {
@@ -1834,10 +1898,12 @@ TEST(CalendarPhases, PartialVectorReleaseBypassesOnlyOrderedLocalJoins) {
 TEST(CalendarPhases, ARejectedCutDistinguishesAnEmptyScheduleFromACyclicLayout) {
     for (const bool cyclic_without_cut : {false, true}) {
         SCOPED_TRACE(cyclic_without_cut);
-        CalendarPhase phase;
-        phase.fanins = {{}, {0}, {}, {2}, {3}};
-        if (cyclic_without_cut) phase.fanins[2] = {1};
-        phase.tasks = cube_tasks(phase.fanins);
+        std::vector<std::vector<int32_t>> fanins{{}, {0}, {}, {2}, {3}};
+        if (cyclic_without_cut) fanins[2] = {1};
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(cube_tasks(fanins), {}, &phases));
+        ASSERT_EQ(phases.size(), 1U);
+        auto &phase = phases.front();
         phase.tasks[1].barrier_resources_available = true;
         phase.tasks[1].block_num = 2;
         phase.tasks[3].active_mask = 2;
@@ -1855,7 +1921,7 @@ TEST(CalendarPhases, ARejectedCutDistinguishesAnEmptyScheduleFromACyclicLayout) 
         }
         size_t checks = 0;
         EXPECT_EQ(
-            range_calendar_detail::plan_calendar_barriers(phase, phase.fanins, table, table.barrier_schedule, &checks),
+            range_calendar_detail::plan_calendar_barriers(phase, fanins, table, table.barrier_schedule, &checks),
             !cyclic_without_cut
         );
         EXPECT_TRUE(table.barrier_schedule.empty());
@@ -2954,6 +3020,15 @@ TEST(CalendarPhases, SchedulesGraphAncestorsAndKeepsUnrelatedWorkInTail) {
     ASSERT_EQ(phases[4].tasks[2].fanin_count, 2);
     EXPECT_EQ(phases[4].tasks[2].fanin_ids[0], 0);
     EXPECT_EQ(phases[4].tasks[2].fanin_ids[1], 1);
+
+    CalendarPhase training;
+    copy_calendar_phase_deep(phases[4], training);
+    phases.clear();
+    EXPECT_EQ(training.task_ids, (std::vector<uint32_t>{1, 7, 8}));
+    EXPECT_TRUE(training.phase_exit_sync);
+    ASSERT_EQ(training.tasks[2].fanin_count, 2);
+    EXPECT_EQ(training.tasks[2].fanin_ids[0], 0);
+    EXPECT_EQ(training.tasks[2].fanin_ids[1], 1);
 }
 
 TEST(CalendarPhases, PlacesSampledIndependentWorkBeforeGraphWhenEarlierLanesAreFree) {
@@ -5300,11 +5375,13 @@ TEST(CalendarPhases, ZeroGraphPhasePlanningRemapsInlineCompletedAndLargeFanins) 
         EXPECT_FALSE(phases[0].phase_exit_sync);
         EXPECT_EQ(phases[0].task_ids, (std::vector<uint32_t>{0, 1, 2, 3}));
         ASSERT_EQ(phases[0].tasks.size(), 4U);
-        ASSERT_EQ(phases[0].fanins.size(), 4U);
+        const auto &storage = phases[0].fanin_storage;
+        ASSERT_EQ(storage, (std::vector<int32_t>{0, 0, 1, 1, 2}));
+        size_t offset = 0;
         for (size_t i = 0; i < 4U; ++i) {
-            EXPECT_EQ(phases[0].fanins[i], fanins[i]);
-            EXPECT_EQ(phases[0].tasks[i].fanin_count, static_cast<int32_t>(phases[0].fanins[i].size()));
-            EXPECT_EQ(phases[0].tasks[i].fanin_ids, phases[0].fanins[i].empty() ? nullptr : phases[0].fanins[i].data());
+            EXPECT_EQ(phases[0].tasks[i].fanin_count, static_cast<int32_t>(fanins[i].size()));
+            EXPECT_EQ(phases[0].tasks[i].fanin_ids, fanins[i].empty() ? nullptr : storage.data() + offset);
+            offset += fanins[i].size();
         }
     }
 
@@ -5318,9 +5395,10 @@ TEST(CalendarPhases, ZeroGraphPhasePlanningRemapsInlineCompletedAndLargeFanins) 
         ASSERT_EQ(phases.size(), 1U);
         EXPECT_FALSE(phases[0].phase_exit_sync);
         EXPECT_EQ(phases[0].task_ids, (std::vector<uint32_t>{1, 2, 3}));
-        EXPECT_TRUE(phases[0].fanins[0].empty());
-        EXPECT_EQ(phases[0].fanins[1], (std::vector<int32_t>{0}));
-        EXPECT_EQ(phases[0].fanins[2], (std::vector<int32_t>{0, 1}));
+        EXPECT_TRUE(phases[0].fanins(0).empty());
+        EXPECT_EQ(phases[0].fanins(1).size(), 1U);
+        EXPECT_EQ(phases[0].fanins(2).size(), 2U);
+        EXPECT_EQ(phases[0].fanin_storage, (std::vector<int32_t>{0, 0, 1}));
         // All inline_completed produces zero phases.
         for (auto &t : tasks)
             t.inline_completed = true;
@@ -5328,9 +5406,7 @@ TEST(CalendarPhases, ZeroGraphPhasePlanningRemapsInlineCompletedAndLargeFanins) 
         EXPECT_TRUE(phases.empty());
     }
 
-    // Boundary large-fanin 0-Graph cases: fanin_count == 128 (== kStackCap) and
-    // fanin_count == 129 (> kStackCap, exercising filter_local_fanins heap fallback)
-    // with a subset of producers marked inline_completed.
+    // Large fanins retain local producer order when some producers complete inline.
     {
         constexpr int32_t kNumProducers = 129;
         constexpr int32_t kTask128 = kNumProducers;
@@ -5372,17 +5448,15 @@ TEST(CalendarPhases, ZeroGraphPhasePlanningRemapsInlineCompletedAndLargeFanins) 
         EXPECT_FALSE(phases[0].phase_exit_sync);
         EXPECT_EQ(phases[0].task_ids, expected_task_ids);
         ASSERT_EQ(phases[0].tasks.size(), expected_task_ids.size());
-        ASSERT_EQ(phases[0].fanins.size(), expected_task_ids.size());
+        ASSERT_EQ(phases[0].fanin_storage.size(), expected_fanins_128.size() + expected_fanins_129.size());
 
-        EXPECT_EQ(phases[0].fanins[idx_128], expected_fanins_128);
         EXPECT_EQ(phases[0].tasks[idx_128].fanin_count, static_cast<int32_t>(expected_fanins_128.size()));
-        EXPECT_EQ(phases[0].tasks[idx_128].fanin_ids, phases[0].fanins[idx_128].data());
+        EXPECT_EQ(phases[0].tasks[idx_128].fanin_ids, phases[0].fanin_storage.data());
         for (size_t j = 0; j < expected_fanins_128.size(); ++j)
             EXPECT_EQ(phases[0].tasks[idx_128].fanin_ids[j], expected_fanins_128[j]);
 
-        EXPECT_EQ(phases[0].fanins[idx_129], expected_fanins_129);
         EXPECT_EQ(phases[0].tasks[idx_129].fanin_count, static_cast<int32_t>(expected_fanins_129.size()));
-        EXPECT_EQ(phases[0].tasks[idx_129].fanin_ids, phases[0].fanins[idx_129].data());
+        EXPECT_EQ(phases[0].tasks[idx_129].fanin_ids, phases[0].fanin_storage.data() + expected_fanins_128.size());
         for (size_t j = 0; j < expected_fanins_129.size(); ++j)
             EXPECT_EQ(phases[0].tasks[idx_129].fanin_ids[j], expected_fanins_129[j]);
     }
