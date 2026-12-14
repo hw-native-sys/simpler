@@ -50,13 +50,14 @@ extern "C" int32_t aicpu_begin_native_invocation(int32_t callbacks, uint64_t reg
         g_native_completion.begin(callbacks);
         return NativeInvocationCompletion::kInternalError;
     }
+    aicpu_invalidate_run_terminal(region_base);
     auto *storage = reinterpret_cast<NativeInvocationResultStorage *>(region_base);
     if (storage != nullptr) cache_invalidate_range(&storage->evidence, sizeof(storage->evidence));
     if (!g_native_completion.begin(callbacks, storage != nullptr ? &storage->evidence : nullptr))
         return NativeInvocationCompletion::kInternalError;
     g_native_storage = storage;
     if (storage != nullptr) cache_flush_range(&storage->evidence, sizeof(storage->evidence));
-    return aicpu_invalidate_run_terminal(region_base, run_epoch) ? 0 : NativeInvocationCompletion::kInternalError;
+    return 0;
 }
 
 extern "C" bool aicpu_accept_runtime_terminal(RunTerminalSelection selection, const void *payload, size_t bytes) {
@@ -71,12 +72,12 @@ extern "C" int32_t aicpu_finish_native_invocation(int32_t callback_index, int32_
         callback_index, status,
         [](RunTerminalSelection result, const void *payload, size_t bytes) {
             const uint64_t base = get_platform_run_result_base();
-            const uint64_t epoch = get_platform_run_result_epoch();
+            if (base != reinterpret_cast<uint64_t>(g_native_storage)) return NativeTerminalPublication::InvalidState;
             if (base != 0 &&
-                !aicpu_publish_run_terminal(base, epoch, result.verdict, result.code, result.source, payload, bytes))
+                !aicpu_publish_run_terminal(base, result.verdict, result.code, result.source, payload, bytes))
                 return NativeTerminalPublication::InvalidState;
             if (g_success_epoch_target != nullptr && result.verdict == DeviceRunVerdict::Ok) {
-                __atomic_store_n(g_success_epoch_target, epoch, __ATOMIC_RELEASE);
+                __atomic_store_n(g_success_epoch_target, get_platform_run_result_epoch(), __ATOMIC_RELEASE);
                 cache_flush_range(g_success_epoch_target, sizeof(*g_success_epoch_target));
             }
             return base == 0 ? NativeTerminalPublication::NotRequested : NativeTerminalPublication::Published;

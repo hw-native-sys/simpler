@@ -345,15 +345,15 @@ TEST_P(AffinityInvocationRelease, RotatingCallbacksReturnRecordsBeforePublishing
                     rejection_finished = true;
                 },
                 [&] {
-                    EXPECT_EQ(storage.result.published, 0u);
+                    EXPECT_EQ(storage.result.verdict, static_cast<uint32_t>(DeviceRunVerdict::None));
                     EXPECT_TRUE(context.reject ? rejection_finished : work_finished);
                     return platform_aicpu_affinity_bind_thread(nullptr);
                 }
             );
             EXPECT_EQ(rc, expected_status) << round;
             EXPECT_EQ(platform_aicpu_affinity_thread_idx(), -1) << round;
-            EXPECT_EQ(storage.result.published, 7u) << round;
-            EXPECT_EQ(device_run_result_terminal(storage.result, 7).code, expected_status) << round;
+            EXPECT_NE(storage.result.verdict, static_cast<uint32_t>(DeviceRunVerdict::None)) << round;
+            EXPECT_EQ(device_run_result_terminal(storage.result).code, expected_status) << round;
         });
         worker.join();
     }
@@ -385,7 +385,7 @@ TEST(AicpuAffinityTls, ReleaseFailureCannotPublishSuccessOrReplaceWorkError) {
         );
         EXPECT_FALSE(fail_binding.load());
         EXPECT_EQ(rc, work_status == 0 ? -1 : work_status);
-        EXPECT_EQ(device_run_result_terminal(storage.result, 9).code, rc);
+        EXPECT_EQ(device_run_result_terminal(storage.result).code, rc);
         EXPECT_EQ(platform_aicpu_affinity_thread_idx(), -1);
         EXPECT_EQ(platform_aicpu_affinity_bind_thread(nullptr), 0);
     }

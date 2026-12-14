@@ -69,7 +69,8 @@ TEST(ReportedPoolTest, AcquireReleaseReusesInitializedIdleRegionWithoutHostAlloc
     EXPECT_FALSE(allocation_failed);
     EXPECT_EQ(second.device_ptr(), original);
     EXPECT_EQ(second.bytes(), 128u);
-    EXPECT_TRUE(second.initialized());
+    EXPECT_TRUE(second.reused());
+    EXPECT_FALSE(second.initialized());
     EXPECT_EQ(pool.idle_device_ptr(), nullptr);
     ASSERT_EQ(pool.release(second), 0);
     EXPECT_EQ(second.device_ptr(), nullptr);

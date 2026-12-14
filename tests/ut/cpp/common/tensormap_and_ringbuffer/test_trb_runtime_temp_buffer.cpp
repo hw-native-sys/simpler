@@ -407,7 +407,9 @@ protected:
         static_assert(SHARED_MEMORY_ERROR_TAIL_BYTES <= sizeof(result_.payload));
         std::memcpy(result_.payload, bytes, SHARED_MEMORY_ERROR_TAIL_BYTES);
         result_.payload_bytes = SHARED_MEMORY_ERROR_TAIL_BYTES;
-        result_.published = 1;
+        result_.completion_code = code;
+        result_.code_source = static_cast<uint32_t>(DeviceRunCodeSource::Header);
+        result_.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
         api_.bind_run_result(result_);
     }
 

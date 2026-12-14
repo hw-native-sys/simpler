@@ -441,7 +441,7 @@ protected:
         EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
         EXPECT_EQ(aicpu_finish_native_invocation(1, 0), 0);
         EXPECT_EQ(aicpu_finish_native_invocation(2, 0), -code);
-        auto terminal = device_run_result_terminal(storage.result, epoch);
+        auto terminal = device_run_result_terminal(storage.result);
         EXPECT_EQ(terminal.state, DeviceRunTerminalState::Failed);
         EXPECT_EQ(terminal.source, DeviceRunCodeSource::Header);
         EXPECT_EQ(terminal.code, -code);
@@ -862,7 +862,7 @@ TEST_F(HbgDispatchFailure, LastArrivalRetainsMissingAckAlongsideQueueFailure) {
     EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
     EXPECT_EQ(aicpu_finish_native_invocation(1, 0), 0);
     EXPECT_EQ(aicpu_finish_native_invocation(2, 0), -SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
-    const auto terminal = device_run_result_terminal(storage.result, epoch);
+    const auto terminal = device_run_result_terminal(storage.result);
     EXPECT_EQ(terminal.source, DeviceRunCodeSource::Header);
     EXPECT_EQ(terminal.code, -SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
     ASSERT_EQ(storage.result.payload_bytes, sizeof(int32_t));
@@ -973,11 +973,10 @@ TEST_F(SchedulerRetirement, GraphShellFailureStopsSchedulersAndPublishesHeaderEr
     EXPECT_EQ(aicpu_finish_native_invocation(0, counts[0]), 0);
     EXPECT_EQ(aicpu_finish_native_invocation(1, counts[1]), 0);
     EXPECT_EQ(aicpu_finish_native_invocation(2, counts[2]), -SIMPLER_ERROR_INVALID_ARGS);
-    auto terminal = device_run_result_terminal(storage.result, epoch);
+    auto terminal = device_run_result_terminal(storage.result);
     EXPECT_EQ(terminal.state, DeviceRunTerminalState::Failed);
     EXPECT_EQ(terminal.source, DeviceRunCodeSource::Header);
     EXPECT_EQ(terminal.code, -SIMPLER_ERROR_INVALID_ARGS);
-    EXPECT_EQ(device_run_result_terminal(storage.result, epoch + 1).state, DeviceRunTerminalState::Undecided);
 }
 #endif
 

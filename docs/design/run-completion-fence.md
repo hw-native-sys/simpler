@@ -18,8 +18,9 @@ the helper transfers the result. Releasing the launch view leaves the result
 available for late observation, even after the execution slot is reused.
 `HostApi` reads only its bound host region. Without one it returns no
 payload. A slot lookup could return a successor's result. The A5 Calendar
-recovery callback holds the same result during device readback. The device
-epoch validates publication.
+recovery callback pins the same result during device readback. While a
+publisher may still be active, the callback reads the four-byte verdict
+first. Only a committed failure permits the subsequent detail copy.
 
 The runner retains outstanding results for checked close, including those
 left by failed preparation cleanup. A bind that parks for resources precedes
@@ -38,33 +39,31 @@ the live call's result storage. The A2/A3 TMR scheduler invalidates that line
 before polling. The host may post a request before the first callback, so
 device initialization leaves the flag alone. Once a transfer is attempted,
 even if the copy reports an error, the host keeps that allocation through
-last use and excludes it from the idle cache. Runs without cancellation
-still reuse idle storage without an extra host-to-device copy. The terminal
+last use and excludes it from the idle cache. The terminal
 record covers both the TMR error tail and the optional retirement details,
 so the host validates their publication together.
 
 Program execution retains its structured result record. Kernel execution
 requests that record when any diagnostic in its own `CallConfig` is enabled;
-DFX-off eager and captured Kernel calls have no private record. Their existing
-nonzero run epoch still identifies the invocation and Core reports. A zero
-result address means no private publication, independently of that identity.
+DFX-off eager and captured Kernel calls have no private record. A zero
+result address disables private publication. The launch packet and Core
+reports still use a nonzero run epoch independently of the result.
 Required terminal handoff, signed callback errors and explicit RTS observation
 remain part of execution without a private record.
 
-Kernel context initialization reserves mandatory execution resources before
-warming the initial granted result caches. Only an allocation returning the
-explicit out-of-memory status with no address may leave an optional cache
-missing; other allocation and initialization-copy errors still fail init.
-A requested capture preparation requires initialized backing and refuses before
-publication when it is unavailable. Program and requested eager preparation
-retain strict lazy initialization. No request silently falls back to no record.
+Preparation initializes a cold `NativeInvocationResultStorage` once. When
+reacquiring idle storage it clears just the four-byte verdict before exposing
+the address, preserving replay evidence even if the next launch fails before
+AICPU entry. A failed copy leaves the lease unreadable and available for
+checked retry. Diagnostic capture prepares its allocation before recording.
 
-For a requested record, cold preparation initializes
-`NativeInvocationResultStorage` once, including its result prefix and private
-replay-evidence tail. Device entry invalidates the current publication before
-every execution. This does not add a host reset task to the captured sequence
-or erase evidence on replay. A failed cold copy retains the original allocation
-for checked cleanup.
+Each actual device entry clears the verdict, including on replay. The last
+callback writes the status, source and optional payload, completes any
+required cache writeback, then commits the verdict with a release store and
+flushes its cache line where required. Replay adds no host reset task. If a
+replay fails before entry its prefix can still describe an earlier execution.
+The host therefore reads only the retained evidence history for a recording
+at external-use cleanup. The SDK supplies the per-call outcome.
 
 Kernel result allocation failures retain the platform's original status.
 Program preserves its existing INTERNAL allocation-failure result and lazy
@@ -435,7 +434,7 @@ invocation evidence and peer cancellation word at a stable address. A launch
 retry keeps that object. Once launched, `ActiveExecution` keeps it and a
 reference to the context lease through finalization. Physical retirement
 can return the pipeline slot while the original `HostApi` still reads the
-same region. The publication epoch validates the record. The context can
+same region. The committed verdict validates the record. The context can
 close once all execution owners have released their references.
 
 ## Callable registration and execution mode identity

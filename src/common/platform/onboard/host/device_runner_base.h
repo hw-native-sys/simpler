@@ -126,15 +126,12 @@ struct PreparedSubmissionStorage {
 
 class CalendarFaultWatch;
 
-// Publication validation uses the device epoch. The slot only identifies
-// where the pool must retry a failed allocation's checked free.
+// The slot identifies where to retry a failed allocation's checked free.
 struct OnboardRunResult {
-    explicit OnboardRunResult(const NativeRunIdentity &identity) :
-        pipeline_slot(identity.pipeline_slot),
-        publication_epoch(identity.run_epoch) {}
+    explicit OnboardRunResult(uint32_t slot) :
+        pipeline_slot(slot) {}
 
     const uint32_t pipeline_slot;
-    const uint64_t publication_epoch;
     ReportedPool::Lease lease;
     DeviceRunResultRegion region{};
     RunRecordRead read{RunRecordRead::NotAttempted};

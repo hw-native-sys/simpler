@@ -141,7 +141,7 @@ protected:
         executor.snapshot_run_terminal(&runtime, cores_retired);
         executor.handoff_run_terminal();
         aicpu_finish_native_invocation(0, 0);
-        return device_run_result_terminal(region, kEpoch);
+        return device_run_result_terminal(region);
     }
 
     SharedMemoryHeader header_storage{};
@@ -211,8 +211,8 @@ TEST_F(CalendarFinalizer, AnUnclaimedAuditedPathPublishesNothing) {
     executor.handoff_run_terminal();
     aicpu_finish_native_invocation(0, 0);
 
-    EXPECT_EQ(region.published, 0u) << "no record to publish";
-    EXPECT_EQ(device_run_result_terminal(region, kEpoch).state, DeviceRunTerminalState::Undecided);
+    EXPECT_EQ(region.verdict, static_cast<uint32_t>(DeviceRunVerdict::None)) << "no record to publish";
+    EXPECT_EQ(device_run_result_terminal(region).state, DeviceRunTerminalState::Undecided);
 }
 
 // A run whose cores did not prove they stopped did not finish the audited path,
@@ -355,7 +355,7 @@ TEST_F(CalendarFinalizer, GraphPrepareErrorSettlesOnlyWhenInitialized) {
         EXPECT_EQ(executor.finish_failed_init(&runtime, /*shutdown_rc=*/0), -expected);
         aicpu_finish_native_invocation(0, 0);
         EXPECT_EQ(header().load(), expected);
-        EXPECT_EQ(device_run_result_terminal(region, epoch).code, -expected);
+        EXPECT_EQ(device_run_result_terminal(region).code, -expected);
     }
 }
 
@@ -563,8 +563,8 @@ protected:
         });
 
         entered_wait_future.wait();
-        EXPECT_EQ(region.published, 0u);
-        EXPECT_EQ(device_run_result_terminal(region, kEpoch).state, DeviceRunTerminalState::Undecided);
+        EXPECT_EQ(region.verdict, static_cast<uint32_t>(DeviceRunVerdict::None));
+        EXPECT_EQ(device_run_result_terminal(region).state, DeviceRunTerminalState::Undecided);
         EXPECT_TRUE(executor.init_failed_.load(std::memory_order_acquire));
         EXPECT_EQ(executor.aicpu_thread_num_, 2);
         EXPECT_EQ(executor.init_failure_arrived_.load(std::memory_order_acquire), 1);
@@ -581,8 +581,8 @@ protected:
         EXPECT_EQ(rc0, -SIMPLER_ERROR_INVALID_ARGS);
         EXPECT_EQ(aicpu_finish_native_invocation(0, rc0), 0);
 
-        EXPECT_EQ(region.published, 0u);
-        EXPECT_EQ(device_run_result_terminal(region, kEpoch).state, DeviceRunTerminalState::Undecided);
+        EXPECT_EQ(region.verdict, static_cast<uint32_t>(DeviceRunVerdict::None));
+        EXPECT_EQ(device_run_result_terminal(region).state, DeviceRunTerminalState::Undecided);
         EXPECT_TRUE(executor.init_failed_.load(std::memory_order_acquire));
         EXPECT_EQ(executor.aicpu_thread_num_, 2);
         EXPECT_EQ(executor.init_failure_arrived_.load(std::memory_order_acquire), 1);
@@ -601,7 +601,7 @@ protected:
         EXPECT_FALSE(executor.init_failed_.load(std::memory_order_acquire));
         EXPECT_EQ(executor.aicpu_thread_num_, 0);
         EXPECT_EQ(executor.init_failure_arrived_.load(std::memory_order_acquire), 0);
-        const DeviceRunTerminal terminal = device_run_result_terminal(region, kEpoch);
+        const DeviceRunTerminal terminal = device_run_result_terminal(region);
         EXPECT_EQ(terminal.state, DeviceRunTerminalState::Failed);
         EXPECT_EQ(terminal.code, -SIMPLER_ERROR_INVALID_ARGS);
         EXPECT_EQ(terminal.source, DeviceRunCodeSource::Header);

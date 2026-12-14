@@ -4194,20 +4194,18 @@ int DeviceRunnerBase::ensure_device_run_result_region(
         LOG_ERROR("run-result region: pipeline slot %u is out of range", pipeline_slot);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    // Epoch 0 would be indistinguishable from never-written device memory, so a
-    // run without one cannot be given a region it could later mis-read.
     if (run_epoch == 0) {
-        LOG_ERROR("run-result region: run epoch 0 cannot be published");
+        LOG_ERROR("run-result region: launch requires a nonzero stamp");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     if (execution_mode_latch().is_kernel() && !dfx.diagnostics_any()) return 0;
     std::lock_guard<std::mutex> lock(run_result_mu_);
     auto &result = kernel_args.run_result;
     if (!result || !result->lease.device_ptr()) {
-        auto fresh = std::make_shared<OnboardRunResult>(identity);
+        auto fresh = std::make_shared<OnboardRunResult>(pipeline_slot);
         outstanding_results_.insert(fresh);
         result = std::move(fresh);
-    } else if (result->pipeline_slot != pipeline_slot || result->publication_epoch != run_epoch) {
+    } else if (result->pipeline_slot != pipeline_slot) {
         return PTO_RUNTIME_ERR_INVALID_STATE;
     }
     bool free_failure = false;
@@ -4222,11 +4220,11 @@ int DeviceRunnerBase::ensure_device_run_result_region(
         return free_failure || execution_mode_latch().is_kernel() ? acquire_rc : PTO_RUNTIME_ERR_INTERNAL;
     }
     if (!result->lease.initialized()) {
-        // Cold initialization includes the independent replay-evidence tail.
-        // A reused idle region preserves that tail instead of clearing it.
+        // Clear before exposing the address, even if AICPU never enters.
+        // Only a cold allocation needs its evidence and cancellation lines initialized.
         const NativeInvocationResultStorage cold{};
-        const int rc =
-            rtMemcpy(result->lease.device_ptr(), sizeof(cold), &cold, sizeof(cold), RT_MEMCPY_HOST_TO_DEVICE);
+        const size_t bytes = result->lease.reused() ? sizeof(cold.result.verdict) : sizeof(cold);
+        const int rc = rtMemcpy(result->lease.device_ptr(), bytes, &cold, bytes, RT_MEMCPY_HOST_TO_DEVICE);
         if (rc != 0) return rc;
         result->lease.mark_initialized();
     }
@@ -4337,14 +4335,15 @@ uint64_t DeviceRunnerBase::arm_chip_swimlane_run_terminal_bank(uint64_t recordin
 int DeviceRunnerBase::read_device_run_result(const OnboardRunResultHandle &result, bool failure_only) {
     if (!result) return 0;
     std::unique_lock<std::mutex> lock(run_result_mu_);
-    if (!result->lease.initialized()) return 0;
+    // A recording can replay without host re-entry. Its prefix cannot
+    // identify a replay that failed before entry. Read its history at close.
+    if (!result->lease.initialized() || result->retain_evidence) return 0;
     const auto decided = [&] {
         if (result->read == RunRecordRead::NotAttempted) return false;
         // An early SDK observation cannot consume a live notice's retry.
         if (!failure_only) return true;
         return result->read == RunRecordRead::Ok &&
-               device_run_result_terminal(result->region, result->publication_epoch).state !=
-                   DeviceRunTerminalState::Undecided;
+               device_run_result_terminal(result->region).state != DeviceRunTerminalState::Undecided;
     };
     if (decided()) return result->transfer_rc;
     const void *source = result->lease.device_ptr();
@@ -4352,9 +4351,15 @@ int DeviceRunnerBase::read_device_run_result(const OnboardRunResultHandle &resul
     // call, so other executions can still make progress.
     lock.unlock();
     DeviceRunResultRegion region{};
+    if (failure_only) {
+        // Live observation can overlap publication. Wait for the commit before
+        // copying any payload, regardless of the DMA engine's read order.
+        const int rc =
+            rtMemcpy(&region.verdict, sizeof(region.verdict), source, sizeof(region.verdict), RT_MEMCPY_DEVICE_TO_HOST);
+        if (rc != 0 || region.verdict != static_cast<uint32_t>(DeviceRunVerdict::Error)) return rc;
+    }
     const int rc = rtMemcpy(&region, sizeof(region), source, sizeof(region), RT_MEMCPY_DEVICE_TO_HOST);
-    if (failure_only && (rc != 0 || device_run_result_terminal(region, result->publication_epoch).state !=
-                                        DeviceRunTerminalState::Failed))
+    if (failure_only && (rc != 0 || device_run_result_terminal(region).state != DeviceRunTerminalState::Failed))
         return rc;
     lock.lock();
     if (decided()) return result->transfer_rc;
@@ -4469,7 +4474,7 @@ DeviceRunTerminal DeviceRunnerBase::device_run_terminal(const OnboardRunResultHa
         undecided.reason = "result read-back failed";
         return undecided;
     }
-    return device_run_result_terminal(result->region, result->publication_epoch);
+    return device_run_result_terminal(result->region);
 }
 
 int DeviceRunnerBase::ensure_device_wall_buffer(uint32_t pipeline_slot, KernelArgsHelper &kernel_args) {
@@ -5363,7 +5368,8 @@ int DeviceRunnerBase::wait_run_fence(PreparedExecution &prepared) {
             prepared.boundary_completion
         );
     }
-    if (rc != 0) (void)read_device_run_result(prepared.kernel_args.run_result);
+    if (rc != 0)
+        (void)read_device_run_result(prepared.kernel_args.run_result, /*failure_only=*/!prepared.physical_complete);
     return rc;
 }
 
