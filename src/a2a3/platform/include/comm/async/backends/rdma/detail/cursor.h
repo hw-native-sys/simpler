@@ -49,20 +49,31 @@ struct InDieCompletionCursor {
 struct InDieCompletionCache {
     static constexpr size_t kCapacity = 64;
     InDieCompletionCursor cursors[kCapacity]{};
-    size_t next = 0;
+    uint32_t next = 0;
+    uint32_t count = 0;  // Occupied prefix, saturated at kCapacity after the first wrap.
 
     void reset() {
-        for (auto &cursor : cursors)
-            cursor = {};
+        for (uint32_t i = 0; i < count; ++i)
+            cursors[i] = {};
         next = 0;
+        count = 0;
     }
 
     InDieCompletionCursor &cursor_for(uint64_t workspace, uint32_t queue, uint64_t epoch) {
-        for (auto &cursor : cursors)
+        for (uint32_t i = 0; i < count; ++i) {
+            auto &cursor = cursors[i];
             if (cursor.workspace == workspace && cursor.queue_index == queue && cursor.owner_epoch == epoch)
                 return cursor;
+        }
+        return insert(workspace, queue, epoch);
+    }
+
+private:
+    __attribute__((noinline, visibility("hidden"))) InDieCompletionCursor &
+    insert(uint64_t workspace, uint32_t queue, uint64_t epoch) {
         auto &cursor = cursors[next];
         next = (next + 1) % kCapacity;
+        if (count < kCapacity) ++count;
         cursor = {};
         cursor.workspace = workspace;
         cursor.queue_index = queue;

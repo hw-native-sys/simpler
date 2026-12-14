@@ -254,6 +254,16 @@ struct SharedMemoryHandle {
         const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const PreparedRunLayout &prepared
     );
 
+    __attribute__((noinline, visibility("hidden"))) bool reset_prepared_fast(
+        void *sm_base, uint64_t sm_size, const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH],
+        const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const PreparedRunLayout &prepared
+    );
+
+    __attribute__((visibility("hidden"))) bool reset_or_init_prepared(
+        void *sm_base, uint64_t sm_size, const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH],
+        const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const PreparedRunLayout &prepared
+    );
+
     void destroy();
     void print_layout();
     bool validate();

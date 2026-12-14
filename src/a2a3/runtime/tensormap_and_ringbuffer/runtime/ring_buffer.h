@@ -31,8 +31,7 @@
  * Based on: docs/RUNTIME_LOGIC.md
  */
 
-#ifndef PTO_RING_BUFFER_H
-#define PTO_RING_BUFFER_H
+#pragma once
 
 #include <algorithm>
 #include <inttypes.h>
@@ -109,6 +108,20 @@ public:
         heap_tail_ = 0;
         last_alive_seen_ = 0;
         heap_rebase_anchor_task_id_ = -1;
+    }
+
+    bool is_clean_for_reuse(
+        const TaskDescriptor *descriptors, int32_t window_size, const std::atomic<int32_t> *current_index_ptr,
+        const std::atomic<int32_t> *last_alive_ptr, const void *heap_base, uint64_t heap_size,
+        const std::atomic<int32_t> *error_code_ptr, const ChipTaskSlotState *slot_states = nullptr,
+        int32_t initial_local_task_id = 0, uint8_t ring_id = 0
+    ) const {
+        return descriptors_ == descriptors && slot_states_ == slot_states && ring_id_ == ring_id &&
+               window_size_ == window_size && window_mask_ == (window_size - 1) &&
+               current_index_ptr_ == current_index_ptr && last_alive_ptr_ == last_alive_ptr &&
+               heap_base_ == heap_base && heap_size_ == heap_size && error_code_ptr_ == error_code_ptr &&
+               local_task_id_ == initial_local_task_id && heap_top_ == 0 && heap_tail_ == 0 && last_alive_seen_ == 0 &&
+               heap_rebase_anchor_task_id_ == -1;
     }
 
     /**
@@ -534,6 +547,11 @@ struct FaninPool {
         error_code_ptr = in_error_code_ptr;
     }
 
+    bool is_clean_for_reuse(const std::atomic<int32_t> *in_error_code_ptr) const {
+        return base != nullptr && error_code_ptr == in_error_code_ptr && top == 1 && tail == 1 && high_water == 0 &&
+               reclaim_task_cursor == 0;
+    }
+
     void reclaim(SharedMemoryRingHeader &ring, int32_t sm_last_task_alive);
 
     bool ensure_space(SharedMemoryRingHeader &ring, int32_t needed);
@@ -716,6 +734,11 @@ struct DepListPool {
         error_code_ptr = in_error_code_ptr;
     }
 
+    bool is_clean_for_reuse(const std::atomic<int32_t> *in_error_code_ptr) const {
+        return base != nullptr && error_code_ptr == in_error_code_ptr && top == 1 && tail == 1 && high_water == 0 &&
+               last_reclaimed == 0;
+    }
+
     /**
      * Reclaim dead entries based on the slot state dep_pool_mark.
      * Safe to call multiple times — only advances tail forward.
@@ -820,5 +843,3 @@ struct ChipRingSet {
     TaskAllocator task_allocator;
     FaninPool fanin_pool;
 };
-
-#endif  // PTO_RING_BUFFER_H

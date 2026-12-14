@@ -548,6 +548,18 @@ int32_t AicpuExecutor::load_orch_so(
     return 0;
 }
 
+#if SIMPLER_DFX
+static __attribute__((noinline, cold)) void register_scope_stats_capacities(RuntimeContext *rt) {
+    const auto &sizing = rt->prebuilt_layout.sizing;
+    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
+        scope_stats_set_ring_capacity(
+            r, static_cast<int32_t>(sizing.task_window_sizes[r]), sizing.heap_sizes[r], sizing.dep_pool_capacities[r]
+        );
+    }
+    scope_stats_set_tensormap_capacity(rt->orchestrator.tensor_map.pool_capacity());
+}
+#endif
+
 /**
  * Build this run's graph on the orchestrator thread: resolve the registered
  * orchestration SO for the active callable, (re)create the run's shared-memory
@@ -722,16 +734,15 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
             sm_size = rt->prebuilt_layout.prepared.sm_bytes;
         }
 
-        // Reset SM state. setup_pointers + init_header_per_ring restore
-        // ring flow-control counters, layout metadata, and error flags.
+        // Reset SM state. Fast reuse clears only orchestrator_done and dirty
+        // ring flow-control counters when geometry and error tail match.
         {
             AicpuPhaseScope sm_reset(AicpuPhase::SmReset);
-            memset(rt->sm_handle, 0, sizeof(*rt->sm_handle));
-            if (!rt->sm_handle->init_prepared(
+            if (!rt->sm_handle->reset_or_init_prepared(
                     sm_ptr, sm_size, rt->prebuilt_layout.sizing.task_window_sizes,
                     rt->prebuilt_layout.sizing.heap_sizes, rt->prebuilt_layout.prepared
                 )) {
-                LOG_ERROR("Thread %d: sm_handle->init_prepared failed", thread_idx);
+                LOG_ERROR("Thread %d: sm_handle->reset_or_init_prepared failed", thread_idx);
                 rt = nullptr;
                 runtime_init_ready_.store(true, std::memory_order_release);
                 return -1;
@@ -765,15 +776,8 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
             runtime_finalize_after_wire(rt, sched_ctx_.aic_count(), sched_ctx_.aiv_count());
 #if SIMPLER_DFX
             rt->orchestrator.chip_swimlane_level = get_chip_swimlane_level();
-            {
-                auto &orch = rt->orchestrator;
-                for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-                    auto &alloc = orch.rings[r].task_allocator;
-                    scope_stats_set_ring_capacity(
-                        r, alloc.window_size(), alloc.heap_capacity(), rt->prebuilt_layout.sizing.dep_pool_capacities[r]
-                    );
-                }
-                scope_stats_set_tensormap_capacity(orch.tensor_map.pool_capacity());
+            if (is_scope_stats_enabled()) {
+                register_scope_stats_capacities(rt);
             }
 #endif
 
