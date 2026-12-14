@@ -591,9 +591,9 @@ TEST(CalendarCompletionGuards, DynamicSuccessorAddsAReadableCounterAlongsideTheP
     }
 }
 
-TEST(CalendarCompletionGuards, PackedPoolsShareEachBlockAcrossAllSameRoleWorkers) {
+TEST(CalendarCompletionGuards, PackedPoolsShareRemainingBlocksAcrossAllSameRoleWorkers) {
     CalendarPhase phase;
-    phase.tasks = {task(1, 2), task(2, 3), task(7, 2, true), task(2)};
+    phase.tasks = {task(1, 4), task(2, 7), task(7, 2, true), task(2)};
     phase.task_ids = {0, 1, 2, 3};
     phase.fanins = {{}, {}, {0, 1}, {}};
     calendar_phase_detail::bind_fanins(phase);
@@ -613,7 +613,13 @@ TEST(CalendarCompletionGuards, PackedPoolsShareEachBlockAcrossAllSameRoleWorkers
         pool_offsets[role] = range.helper_range_offset;
         for (uint32_t i = 0; i < range.row_count; ++i) {
             const auto offset = image.load<uint32_t>(range.claim_offsets_offset + i * sizeof(uint32_t));
-            if (offset) home[role].push_back(offset);
+            const auto task_id = percounter_order_task_id(plan->rows[plan->indices[worker] + i].entry);
+            if (i == 0 || task_id >= 2) {
+                EXPECT_EQ(offset, 0U);
+            } else {
+                ASSERT_NE(offset, 0U);
+                home[role].push_back(offset);
+            }
         }
     }
     for (uint32_t role = 0; role < 2; ++role) {
@@ -638,7 +644,14 @@ TEST(CalendarCompletionGuards, IdleWorkersRunDifferentTasksAndPublishDoneBeforeH
     calendar_phase_detail::bind_fanins(phase);
     auto plan = std::make_shared<CalendarPlan>();
     constexpr uint32_t clusters = 3;
-    ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, plan.get()));
+    // Give one worker per role two rows and leave the others free to help.
+    calendar_detail::PlacementState placement;
+    placement.workers.resize(clusters * 3);
+    for (uint32_t id = 0; id < phase.tasks.size(); ++id) {
+        auto &rows = placement.workers[id < 2 ? 0 : clusters];
+        rows.push_back({{percounter_order_entry(id, 0, 1), CALENDAR_NO_JOIN}, id});
+    }
+    ASSERT_TRUE(calendar_detail::pack(placement, phase.tasks, 4, plan.get()));
     const std::vector<bool> certified(4, true);
     RangeCalendarImage image;
     ASSERT_TRUE(build_range_calendar({{&phase, plan, false, &certified}}, {}, 4, clusters, &image));
@@ -699,10 +712,14 @@ TEST(CalendarCompletionGuards, IdleWorkersRunDifferentTasksAndPublishDoneBeforeH
         }
     }
     ASSERT_TRUE(helped[0] && helped[1]);
-    for (const auto &payload : arguments)
-        ASSERT_EQ(payload.args[0], 1);
-    for (const auto &c : storage->counters)
-        ASSERT_EQ(*reinterpret_cast<uint32_t *>(c.completion_notify_address), c.completion_notify_target);
+    // The idle workers can only take the second row of each occupied worker.
+    for (size_t i = 0; i < 4; ++i) {
+        const bool shared = i == 1 || i == 3;
+        EXPECT_EQ(arguments[i].args[0], shared ? 1 : 0);
+        const auto &counter = storage->counters[i];
+        const auto observed = *reinterpret_cast<uint32_t *>(counter.completion_notify_address);
+        EXPECT_EQ(observed == counter.completion_notify_target, shared);
+    }
     for (uint32_t w = 0; w < threads.size(); ++w)
         threads[w] = std::thread(run, w);
     for (auto &thread : threads)

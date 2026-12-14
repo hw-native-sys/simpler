@@ -256,6 +256,12 @@ bool add_claim_tables(
                 image.claims.push_back({offset, phase.task_ids[t], cluster, true, cohort[t]});
             continue;
         }
+        // Leave an independent ordinary first block at home as a fallback after the initial pool probe.
+        constexpr uint16_t input_protocol = CALENDAR_EXEC_BARRIER_RECEIVE | CALENDAR_EXEC_FANIN |
+                                            CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER;
+        if (i == plan.indices[worker] && phase.fanins[t].empty() && row.wait_count == 0 &&
+            plan.rows[i].local_join == CALENDAR_NO_JOIN && !(row.flags & input_protocol))
+            continue;
         row.flags = static_cast<uint16_t>(role);
         row.dispatch_and_barriers = bindings + calendar_dispatch_offset(row.dispatch_and_barriers);
         row.mix_delta = row.wait_count = 0;
