@@ -76,17 +76,11 @@ __aicore__ __attribute__((weak)) void aicore_execute(__gm__ Runtime *runtime, in
     __gm__ Handshake *my_hank = &shared->workers[block_idx];
     auto *gate = &shared->teardown_gates[block_idx];
 
-    // Phase 1: report physical core ID + core type and signal done in one write,
-    // with no wait for the AICPU — both fields are self-known. The AICPU opens
-    // this core's register window only after it observes aicore_done, so a single
-    // report suffices. The host clears aicore_done before this kernel launches,
-    // so the value the AICPU reads is this run's report, never a stale prior one.
-    const uint64_t report_epoch = get_aicore_report_epoch();
     my_hank->physical_core_id = get_physical_core_id();
     my_hank->core_type = core_type;
-    publish_startup_markers(
-        &my_hank->retired_epoch, &my_hank->aicore_done, &my_hank->report_epoch, block_idx + 1, report_epoch
-    );
+    // This report must never expose the previous execution's ACK.
+    my_hank->exit_ack = 0;
+    publish_aicore_ready(&my_hank->aicore_done, block_idx + 1);
     dcci(my_hank, SINGLE_CACHE_LINE, CACHELINE_OUT);
 
     // Phase 2: Wait for the AICPU to open our register window. A kernel launch
@@ -104,11 +98,7 @@ __aicore__ __attribute__((weak)) void aicore_execute(__gm__ Runtime *runtime, in
     // Entry rejection can cancel before tasks or profiling state are published.
     // Acknowledge without accessing those buffers or writing an initial IDLE.
     if (read_reg(RegId::DATA_MAIN_BASE) == AICORE_EXIT_SIGNAL) {
-        if (report_epoch != 0) {
-            publish_aicore_epoch_and_wait(&my_hank->retired_epoch, gate, report_epoch);
-        } else {
-            acknowledge_aicore_cond_nonce_and_wait(gate);
-        }
+        acknowledge_aicore_exit_and_wait(&my_hank->exit_ack, gate);
         return;
     }
     // Report initial idle status via register (FAST_PATH is now open).
@@ -286,14 +276,5 @@ __aicore__ __attribute__((weak)) void aicore_execute(__gm__ Runtime *runtime, in
         }
     }
 
-    if (report_epoch != 0) {
-        publish_aicore_epoch_and_wait(&my_hank->retired_epoch, gate, report_epoch);
-        return;
-    }
-    // Flush all dirty cache lines to HBM before kernel exit.
-    dcci(my_hank, SINGLE_CACHE_LINE, CACHELINE_OUT);
-    // The exit acknowledgement follows quiescence; the AICPU opens the gate after it
-    // has closed this core's fast-path window. The gate is a line of its own,
-    // outside the Handshake the dcci above writes back.
-    acknowledge_aicore_cond_nonce_and_wait(gate);
+    acknowledge_aicore_exit_and_wait(&my_hank->exit_ack, gate);
 }

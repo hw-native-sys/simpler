@@ -835,7 +835,7 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
     return cfg.work_window;
 }
 
-// Only a worker rejected by this launch may leave without a register handshake.
+// Only a worker rejected by this launch may leave without echoing EXIT in its report.
 // The request is an odd EXIT generation. Clearing it acknowledges the request;
 // retirement still fails because this worker has no verified physical window.
 inline __aicore__ bool percounter_ack_rejected_exit(__gm__ uint32_t &request, uint32_t signal) {
@@ -954,32 +954,14 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
 #else
     constexpr auto inbox = nullptr;
 #endif
-    const uint64_t report_epoch = get_aicore_report_epoch();
-    const uint32_t ready = static_cast<uint32_t>(block_idx) + 1;
     handshake->work_start_cycle = 0;
     handshake->work_end_cycle = 0;
-    if (report_epoch != 0) {
-        aicore_stage_native_report(handshake, get_physical_core_id(), core_type, 0, 0);
-    } else {
-        handshake->physical_core_id = get_physical_core_id();
-        handshake->core_type = core_type;
-    }
-#if defined(__CCE_AICORE__)
-    handshake->retired_lifecycle = 0;
-    // Order the cleared ACK and staged payload before committing aicore_done
-    // (same-epoch replays) or report_epoch; AICPU also clears retired_lifecycle
-    // in aicore_invalidate_retired_report() after each released run.
-    OUT_OF_ORDER_STORE_BARRIER();
-    handshake->aicore_done = ready;
-    if (report_epoch != 0) {
-        OUT_OF_ORDER_STORE_BARRIER();
-        handshake->report_epoch = report_epoch;
-    }
-#else
-    __atomic_store_n(&handshake->retired_lifecycle, 0U, __ATOMIC_RELAXED);
-    __atomic_store_n(&handshake->aicore_done, ready, __ATOMIC_RELEASE);
-    if (report_epoch != 0) __atomic_store_n(&handshake->report_epoch, report_epoch, __ATOMIC_RELEASE);
-#endif
+    handshake->aicpu_ready = 0;
+    handshake->task = 0;
+    handshake->physical_core_id = get_physical_core_id();
+    handshake->core_type = core_type;
+    percounter_store_retired_lifecycle(&handshake->retired_lifecycle, 0);
+    publish_aicore_ready(&handshake->aicore_done, block_idx + 1);
     dcci(handshake, SINGLE_CACHE_LINE, CACHELINE_OUT);
     dsb((mem_dsb_t)0);
 
@@ -1020,7 +1002,14 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
         valid_control ? control : nullptr, block_idx, requests == nullptr ? nullptr : requests + block_idx, *lifecycle,
         previous, &launch_signal, inbox, &exit_signal
     );
-    if (admission == PercounterAdmission::Rejected) return;
+    if (admission == PercounterAdmission::Rejected) {
+        // Discovery has closed without assigning this lane a retirement owner.
+        // Withdraw its report before returning so a replay must wait for its own lane.
+        publish_aicore_ready(&handshake->aicore_done, 0);
+        dcci(handshake, SINGLE_CACHE_LINE, CACHELINE_OUT);
+        dsb((mem_dsb_t)0);
+        return;
+    }
     AicoreWorkWindow work_window{};
     if (admission == PercounterAdmission::Start) {
 #if defined(__DAV_CUBE__)

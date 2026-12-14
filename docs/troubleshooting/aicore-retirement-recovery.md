@@ -1,13 +1,12 @@
 # AICore retirement failure and device-owner recovery
 
-An AICore exit ACK is not a completion fence. The retirement owner must
-observe the matching `retired_epoch` for stamped A2/A3 TMR,
-`Handshake::retired_lifecycle` (`lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT`)
-for A5 HBG Calendar (`platform_retire_calendar_handshake_group`), or the current
-COND nonce on the remaining register paths (`platform_retire_aicore_group`). For
-register-managed paths, it closes the window, reads it back, and drains the
-close; all paths then publish `release_epoch` (stamped TMR) or
-`post_close_release` (Calendar / nonce). Only then may the Core return.
+The retirement owner checks `exit_ack` on A2/A3 TMR, the full EXIT word
+in `Handshake::retired_lifecycle` on A5 HBG Calendar, or the current COND
+nonce on the remaining register paths. On register paths, the owner closes
+each acknowledged window, reads it back and drains the close. All paths
+publish `post_close_release` for acknowledged cores before they can return.
+Reusing the worker array also requires stream completion or confirmed
+device recovery.
 
 ## ACK after the retirement deadline
 

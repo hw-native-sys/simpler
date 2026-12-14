@@ -255,15 +255,15 @@ neither the premise nor the two edges above settle it. See
 [the exceptional-exit limit in the descriptor visibility investigation](../investigations/2026-09-runtime-descriptor-input-visibility-chain.md#exceptional-and-partial-exits-audited-separately).
 
 The AICore reads the release word with `acknowledge_aicore_cond_nonce_and_wait`
-or `publish_aicore_epoch_and_wait` in
-`src/a2a3/platform/onboard/aicore/inner_kernel.h` (or directly via
-`wait_for_post_close_release` after publishing `Handshake::retired_lifecycle` in
-A5 HBG Calendar mode): bypass `ld_dev` loads followed by a final
-`dsb(DSB_DDR)`. The release word is permission-to-return. It shares an
+or `acknowledge_aicore_exit_and_wait` in
+`src/a2a3/platform/onboard/aicore/inner_kernel.h`. Both use bypass `ld_dev`
+loads followed by a final `dsb(DSB_DDR)`. A5 HBG Calendar calls
+`wait_for_post_close_release` directly after publishing its EXIT response.
+The release word grants permission to return. It shares an
 AICPU-owned 64-byte line with `exit_request`. AICore publishes its response in
-COND for the nonce protocol, in `retired_epoch` for stamped A2/A3 TMR, or in
-`Handshake::retired_lifecycle` for A5 HBG Calendar; no GM ACK field or AICore
-writeback shares the CPU-owned control line.
+COND for the nonce protocol, in `Handshake::exit_ack` for A2/A3 TMR or in
+`Handshake::retired_lifecycle` for A5 HBG Calendar. Both GM responses use the
+Core's separate report line.
 `AicoreTeardownControl` has 64-byte size and alignment and requires matching
 host, AICPU and AICore builds.
 
@@ -273,42 +273,54 @@ host, AICPU and AICore builds.
 current core has observed EXIT, and failure can precede its first IDLE. Waiting
 for IDLE or using one fixed exit marker does not establish current retirement.
 
-#### Stamped A2/A3 TMR exit
+#### Startup publication and reuse
 
-A2/A3 TMR launches with a nonzero report epoch acknowledge exit through
-`Handshake::retired_epoch`, a 64-bit field on the Core-owned report line.
-AICore clears that field before publishing its startup report. Captured Kernel
-replays retain their prepared epoch, so the per-execution reset is part of the
-freshness contract even when the epoch value repeats.
+Program and Kernel use the same report on every execution, including replay.
+On hardware the Host initializes each worker array once. The simulator
+initializes the live array on each run. AICore writes the physical ID, core
+type and any startup resets, orders those stores, then publishes
+`aicore_done` and writes back the line. AICPU waits for this marker and orders
+the payload reads before opening the register window. It resets the separate
+CPU-owned request and release gate before any READY or EXIT.
 
-The startup report and exclusive retirement claim precede the AICPU's EXIT.
-After observing EXIT and completing preceding accesses, Core publishes its
-epoch, writes back the report line and performs no further SPR/report writes.
-AICPU accepts only the full epoch match. It retains grouped deadlines and the
-IDLE, CLOSE, per-core readback and shared drain sequence, then stores that epoch
-to `AicoreTeardownControl::release_epoch`. Core bypass-polls this separate
-CPU-owned line before returning. Silent targets remain open and unreleased.
+For a worker with a retirement target, only the retirement owner clears
+`aicore_done` and `aicpu_ready`, after the Core's final writeback, current exit
+acknowledgement and any required window close. The owner publishes those
+clears before serialized reuse. The payload remains available for post-run
+diagnostics.
 
-The startup reset completes before the fresh `aicore_done` store, followed by
-the existing epoch publication barrier/writeback. The reset-before-done barrier
-also applies when the retained report epoch already matches a replay.
-AICPU does not reset `retired_epoch` during Core execution. Descriptor reuse
-still requires serialized execution or confirmed recovery. The retirement
-owner invalidates the startup report after acknowledgement, before a successor
-can reuse it. Host, AICPU and Core must be built with the same protocol.
+An A5 Calendar lane that receives its explicit rejection after discovery has
+no retirement target. It withdraws its own `aicore_done` and writes back the
+line before returning. This leaves retirement unproved and the release gate
+closed. Reuse requires completion of both execution streams or confirmed
+device recovery.
+
+#### A2/A3 TMR exit
+
+`Handshake::exit_ack` is a 32-bit field on the Core-owned report line.
+AICore clears it before publishing `aicore_done` on **every** execution.
+After observing EXIT and draining preceding accesses it publishes
+`AICORE_EXIT_ACKNOWLEDGED`, writes back the line and performs no further
+SPR or report writes. AICPU checks this value only for claimed workers
+with accepted startup reports. It never resets a running Core's ACK.
+
+AICPU closes only acknowledged targets, reads back each close and drains
+the reads before publishing `AICORE_POST_CLOSE_RELEASE` to the separate
+CPU-owned `post_close_release` word. AICore bypass-polls that word and
+completes a final drain before returning. Silent targets remain open and
+unreleased.
 
 #### A5 HBG Calendar exit
 
 In A5 HBG Calendar mode (`lifecycle_notify_ != nullptr`), each core echoes the
 full EXIT generation in `Handshake::retired_lifecycle`. This word occupies
-offset 48 of the core's 64-byte report line.
+offset 40 of the core's 64-byte report line. The 64-bit `work_start_cycle`
+and `work_end_cycle` fields occupy offsets 24 and 32.
 
-At startup the core clears the ACK and both work-window endpoints. It orders
-these stores and the identity fields before publishing a nonzero `aicore_done`
-with `OUT_OF_ORDER_STORE_BARRIER()`. A native launch orders `aicore_done`
-before `report_epoch` with a second barrier. The core writes back the line once
-with `dcci(SINGLE_CACHE_LINE, CACHELINE_OUT)` followed by `dsb(0)`. A replay
-can reuse the epoch, so it still needs a fresh `aicore_done`.
+At startup the core clears the ACK and both work-window endpoints.
+`OUT_OF_ORDER_STORE_BARRIER()` orders these stores and the identity fields
+before the nonzero `aicore_done` marker. The core writes back the line once
+with `dcci(SINGLE_CACHE_LINE, CACHELINE_OUT)` followed by `dsb(0)`.
 
 After executing work, a `Start` lane writes back any nonzero work-window
 endpoints and waits for the writeback to finish before polling for EXIT.
@@ -331,10 +343,8 @@ including on startup abort. Unacknowledged cores remain with host recovery.
 
 #### COND nonce fallback
 
-A2/A3 HBG, unstamped A2/A3 TMR, A5 TMR, and non-calendar A5 HBG fallback runs
-(`lifecycle_notify_ == nullptr`) retain the COND nonce path through
-`platform_retire_aicore_group`. On these paths native report epochs commit the
-physical-core report independently of the exit nonce.
+A2/A3 HBG, A5 TMR and non-calendar A5 HBG (`lifecycle_notify_ == nullptr`)
+use a challenge in `platform_retire_aicore_group`.
 
 | Order | AICPU | AICore |
 | ----- | ----- | ------ |
@@ -368,18 +378,13 @@ gate when the shared deadline expires; the original host recovery owns it.
 Descriptor reuse still requires the previous generation to have completed or
 been recovered. The nonce match does not make concurrent reuse valid.
 
-On A5 TMR, a captured launch reuses both the worker array and the report
-epoch. After the Core's final writeback, nonce match and window close, AICPU
-clears `aicore_done` for each released worker and completes the stores with
-`wmb()` before returning. A silent worker's report remains with recovery.
-The next Core orders its physical ID and type before publishing
-`aicore_done`, since the stored epoch can already match. This also covers
-unstamped execution. The physical ID and type remain available to the
-Core Swimlane snapshot after retirement.
+The A2/A3 Host DMA path still requires cache maintenance. Onboard TMR
+retirement threads clean and invalidate their released workers' reports and
+gates before publishing `RELEASED`. After a successful join, `deinit` covers
+only the unused suffix of those arrays. Simulation, incomplete or failed
+retirement and invalid counts require the full sweep.
 
-The gate protocol alone does not decide descriptor cache policy. On a2a3,
-the descriptor-wide `cache_invalidate_range` in `deinit` stays for the
-non-coherent Host DMA path. On A5, the broader GM coherence premise covers
+On A5, the broader GM coherence premise covers
 both incoming reads and outgoing completed AICPU writes, so neither side
 requires a descriptor clean/invalidate. Required completion and retirement
 ordering remains separate. The earlier, narrower audit is preserved in

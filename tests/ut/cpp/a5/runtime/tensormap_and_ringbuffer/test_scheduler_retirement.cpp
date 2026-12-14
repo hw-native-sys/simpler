@@ -181,8 +181,6 @@ class SchedulerHandshakeCursors : public SchedulerRetirement,
                                   public testing::WithParamInterface<bool> {};
 
 TEST_P(SchedulerHandshakeCursors, OnlyAcceptedPhysicalWorkersSampleBeforePayloadPublication) {
-    constexpr uint64_t epoch = 17;
-    set_platform_run_result(0, epoch);
     std::array<uint64_t, kCores> regs{};
     auto *workers = runtime->get_workers();
     for (int i = 0; i < kCores; ++i) {
@@ -190,7 +188,6 @@ TEST_P(SchedulerHandshakeCursors, OnlyAcceptedPhysicalWorkersSampleBeforePayload
         regs[physical_id] = physical_id + 1;
         workers[i].physical_core_id = physical_id;
         workers[i].aicore_done = i + 1;
-        workers[i].report_epoch = epoch;
         workers[i].task = 0;
         reports_by_physical_id[physical_id] = &workers[i];
     }
@@ -211,53 +208,47 @@ TEST_P(SchedulerHandshakeCursors, OnlyAcceptedPhysicalWorkersSampleBeforePayload
         EXPECT_EQ(start_cursors[physical_id], physical_id == kCores - 1 ? 0 : 1);
 }
 
-TEST_P(SchedulerHandshakeCursors, ReplayWaitsForNewReportsAtTheSameAddressAndEpoch) {
+TEST_P(SchedulerHandshakeCursors, ReplayWaitsForNewReportsAtTheSameAddress) {
     const bool owned = GetParam();
     runtime->dev.serial_orch_sched = !owned;
     std::array<uint64_t, kCores> regs{};
     auto *workers = runtime->get_workers();
-    for (uint64_t epoch : {17u, 0u}) {
-        SCOPED_TRACE(epoch);
-        set_platform_run_result(0, epoch);
-        for (int replay = 0; replay < 2; ++replay) {
-            SCOPED_TRACE(replay);
-            const auto physical_id = [replay](int i) {
-                return replay == 0 ? i : kCores - 1 - i;
-            };
-            ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, reinterpret_cast<uint64_t>(regs.data())), 0);
-            for (int i = 0; i < kCores; ++i) {
-                // The next Core has not started yet. A captured launch reuses the previous report storage.
-                ASSERT_FALSE(aicore_report_accepted(&workers[i], epoch)) << "worker " << i;
-                const int id = physical_id(i);
-                regs[id] = id + 1;
-                reports_by_physical_id[id] = &workers[i];
-                workers[i].physical_core_id = id;
-                workers[i].core_type = i < 2 ? CoreType::AIC : CoreType::AIV;
-                workers[i].aicore_done = i + 1;
-                if (epoch != 0) workers[i].report_epoch = epoch;
-            }
-            if (owned) {
-                for (int owner = 0; owner < 2; ++owner) {
-                    context->handshake_owned_clusters(runtime.get(), owner, 2);
-                    context->assign_own_clusters(owner);
-                }
-            } else {
-                for (int thread = 0; thread < 3; ++thread)
-                    context->handshake_partition(runtime.get(), thread, 3);
-                ASSERT_EQ(context->post_handshake_init(runtime.get()), 0);
-            }
-            ASSERT_FALSE(context->handshake_failed());
-            for (int i = 0; i < kCores; ++i) {
-                EXPECT_EQ(SchedulerRetirementTestPeer::reg_addr(*context, i), regs[physical_id(i)]);
-            }
-            ASSERT_EQ(context->shutdown(0), 0);
-            ASSERT_EQ(context->shutdown(1), 0);
-            for (int i = 0; i < kCores; ++i) {
-                EXPECT_EQ(workers[i].aicore_done, 0u);
-                if (epoch != 0) EXPECT_EQ(workers[i].report_epoch, epoch);
-            }
-            context->deinit();
+    for (int replay = 0; replay < 2; ++replay) {
+        SCOPED_TRACE(replay);
+        const auto physical_id = [replay](int i) {
+            return replay == 0 ? i : kCores - 1 - i;
+        };
+        ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, reinterpret_cast<uint64_t>(regs.data())), 0);
+        for (int i = 0; i < kCores; ++i) {
+            // The next Core has not started yet. A captured launch reuses the previous report storage.
+            ASSERT_FALSE(aicore_report_accepted(&workers[i])) << "worker " << i;
+            const int id = physical_id(i);
+            regs[id] = id + 1;
+            reports_by_physical_id[id] = &workers[i];
+            workers[i].physical_core_id = id;
+            workers[i].core_type = i < 2 ? CoreType::AIC : CoreType::AIV;
+            workers[i].aicore_done = i + 1;
         }
+        if (owned) {
+            for (int owner = 0; owner < 2; ++owner) {
+                context->handshake_owned_clusters(runtime.get(), owner, 2);
+                context->assign_own_clusters(owner);
+            }
+        } else {
+            for (int thread = 0; thread < 3; ++thread)
+                context->handshake_partition(runtime.get(), thread, 3);
+            ASSERT_EQ(context->post_handshake_init(runtime.get()), 0);
+        }
+        ASSERT_FALSE(context->handshake_failed());
+        for (int i = 0; i < kCores; ++i) {
+            EXPECT_EQ(SchedulerRetirementTestPeer::reg_addr(*context, i), regs[physical_id(i)]);
+        }
+        ASSERT_EQ(context->shutdown(0), 0);
+        ASSERT_EQ(context->shutdown(1), 0);
+        for (int i = 0; i < kCores; ++i) {
+            EXPECT_EQ(workers[i].aicore_done, 0u);
+        }
+        context->deinit();
     }
 }
 

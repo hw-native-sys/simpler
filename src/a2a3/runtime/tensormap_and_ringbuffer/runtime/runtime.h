@@ -77,7 +77,7 @@
  * 4. Task Dispatch: AICPU writes DATA_MAIN_BASE after updating the per-core payload
  * 5. Task Execution: AICore reads the cached DispatchPayload and executes
  * 6. Task Completion: AICore writes FIN to COND; AICPU observes completion
- * 7. Shutdown: AICPU writes the exit signal to DATA_MAIN_BASE; AICore exits
+ * 7. A2/A3 shutdown follows EXIT -> GM exit_ack -> close and readback -> GM release -> return
  *
  * Each AICore instance has its own handshake buffer to enable concurrent
  * task execution across multiple cores.
@@ -92,8 +92,8 @@
  *
  * Field Access Patterns:
  * - aicpu_ready: Reserved legacy field; the current handshake does not use it
- * - aicore_done: Written by AICore, read by AICPU (final report; physical_core_id
- *   and core_type are published alongside it in the same write)
+ * - aicore_done: AICore publishes this marker after physical_core_id and core_type.
+ *   AICPU clears it after acknowledged retirement.
  * - task: Written by AICPU before window-open, read by AICore after window-open
  * - core_type: Written by AICore (with aicore_done), read by AICPU (CoreType::AIC or CoreType::AIV)
  * - physical_core_id: Written by AICore (with aicore_done), read by AICPU
@@ -104,8 +104,7 @@ struct Handshake {
     volatile uint64_t task;         // DispatchPayload* published before register window-open
     volatile CoreType core_type;    // Core type: CoreType::AIC or CoreType::AIV (reported by AICore with aicore_done)
     volatile uint32_t physical_core_id;  // Physical core ID (reported by AICore with aicore_done)
-    volatile uint64_t report_epoch;      // Commit marker for a native program run's report; 0 = unstamped
-    volatile uint64_t retired_epoch;     // Core publishes this run after quiescence.
+    volatile uint32_t exit_ack;          // Cleared before READY and set once after quiescence.
 } __attribute__((aligned(64)));
 
 // The AICore owns this line's writeback: it flushes the whole line with
@@ -117,40 +116,13 @@ static_assert(sizeof(Handshake) == 64);
 static_assert(std::is_standard_layout_v<Handshake> && std::is_trivially_copyable_v<Handshake>);
 // The payload offsets are the device-side wire contract: AICore writes them and
 // the AICPU sweeps read them back, so a field that moved would mis-decode
-// silently. `report_epoch` occupies padding the struct already had.
+// silently.
 static_assert(offsetof(Handshake, aicpu_ready) == 0);
 static_assert(offsetof(Handshake, aicore_done) == 4);
 static_assert(offsetof(Handshake, task) == 8);
 static_assert(offsetof(Handshake, core_type) == 16);
 static_assert(offsetof(Handshake, physical_core_id) == 20);
-static_assert(offsetof(Handshake, report_epoch) == 24);
-static_assert(offsetof(Handshake, retired_epoch) == 32);
-
-/**
- * Whether `handshake` carries a report this run may act on.
- *
- * `expected_epoch` is the run's own identity, which the host supplies in
- * `KernelArgs::run_result_epoch` and the AICPU reads back through
- * `get_platform_run_result_epoch()`. A native program run passes a non-zero
- * value and is answered only by a report stamped with exactly that number, so a
- * marker left by an earlier run is rejected rather than mistaken for this one's.
- *
- * A kernel/persistent launch passes 0 and keeps the original predicate: its
- * producer writes no stamp, and its per-run reset is what makes `aicore_done`
- * meaningful. Accepting the epoch here does not order the payload reads that
- * follow — the caller's existing `rmb()` does that.
- */
-inline bool aicore_report_accepted(const volatile Handshake *handshake, uint64_t expected_epoch) {
-    if (__atomic_load_n(&handshake->aicore_done, __ATOMIC_ACQUIRE) == 0) return false;
-    return expected_epoch == 0 || __atomic_load_n(&handshake->report_epoch, __ATOMIC_ACQUIRE) == expected_epoch;
-}
-
-/** The retirement owner invalidates only after this core's final writeback
- * and exit ACK. It must publish the stores before a serialized successor. */
-inline void aicore_invalidate_retired_report(Handshake *handshake) {
-    handshake->aicore_done = 0;
-    handshake->aicpu_ready = 0;
-}
+static_assert(offsetof(Handshake, exit_ack) == 24);
 
 // =============================================================================
 // Device launch descriptor

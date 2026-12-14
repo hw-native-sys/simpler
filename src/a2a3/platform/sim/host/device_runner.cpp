@@ -520,10 +520,6 @@ int DeviceRunner::prepare_execution(
         return rc;
     }
 
-    // Sim runs the same handshake report protocol as onboard, so it supplies the
-    // same per-run identity. `next_native_run_epoch` never returns 0, and 0 is
-    // what selects the kernel/persistent protocol, so a native sim run is
-    // stamped exactly like a native onboard one.
     kernel_args_.run_result_epoch = identity.run_epoch;
 
     // Lazy-allocate the 8-byte device_wall buffer on first run. Sim's "device
@@ -756,7 +752,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                         rc = aicore_execute_func_(
                             run->runtime, i, core_type, physical_core_id, kernel_args_.regs,
                             kernel_args_.enable_profiling_flag, kernel_args_.chip_swimlane_aicore_rotation_table,
-                            kernel_args_.run_result_epoch, &SimThreadStartGate::report_ready_and_wait, &run->startup
+                            &SimThreadStartGate::report_ready_and_wait, &run->startup
                         );
                         run_completion_.task_finished(rc == 0 ? 0 : PTO_RUNTIME_ERR_INTERNAL);
                     },
@@ -801,9 +797,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                                 return status;
                             },
                             [this, run] {
-                                (void)native_invocation_functions_.abort_sim_startup(
-                                    run->runtime, kernel_args_.regs, kernel_args_.run_result_epoch
-                                );
+                                (void)native_invocation_functions_.abort_sim_startup(run->runtime, kernel_args_.regs);
                             },
                             [this] {
                                 return bind_aicpu_thread_func_(nullptr);

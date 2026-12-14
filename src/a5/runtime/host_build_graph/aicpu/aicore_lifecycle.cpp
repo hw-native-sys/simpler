@@ -27,7 +27,6 @@
 #include "aicpu/args_dump_aicpu.h"
 #include "aicpu/aicpu_device_config.h"
 #include "aicpu/cache_maintenance.h"
-#include "aicpu/device_run_result_base_aicpu.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_time.h"
 #include "aicpu/dfx_execution_aicpu.h"
@@ -189,10 +188,6 @@ void AicoreLifecycle::handshake_partition(
     Handshake *handshakes = runtime->get_workers();
     const uint32_t physical_core_count = platform_get_physical_cores_count();
     uint64_t *regs = reinterpret_cast<uint64_t *>(regs_base_);
-    // This run's identity, latched from KernelArgs at AICPU entry. Non-zero on a
-    // native program launch, so only a report stamped with it is this run's;
-    // zero on a kernel/persistent launch, which keeps the aicore_done predicate.
-    const uint64_t report_epoch = get_platform_run_result_epoch();
 
     bool observed[kMaxWorkers]{};
     const uint64_t wait_start = get_sys_cnt_aicpu();
@@ -203,12 +198,12 @@ void AicoreLifecycle::handshake_partition(
         for (int32_t i = lo; i < hi; ++i) {
             if (observed[i]) continue;
             Handshake *handshake = &handshakes[i];
-            if (!aicore_report_accepted(handshake, report_epoch)) continue;
+            if (!aicore_report_accepted(handshake)) continue;
             observed[i] = true;
             --remaining;
             ++progressed;
             // The device report's identity fields have no address or data
-            // dependency on the startup markers. Order their loads here.
+            // dependency on the startup marker. Order their loads here.
             rmb();
             uint32_t physical_core_id = handshake->physical_core_id;
             if (physical_core_id >= physical_core_count) {

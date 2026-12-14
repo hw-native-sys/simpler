@@ -78,12 +78,6 @@ TEST_F(LaunchEntryArgs, KernelPacketPreservesFirstInitializationAndUsesRunOwnedA
     EXPECT_FALSE(simpler::tmr::admit_launch_entry(*resident, view, registered, 20, &decoded));
     EXPECT_FALSE(simpler::tmr::admit_launch_entry(*resident, view, registered, 0, &decoded));
     EXPECT_EQ(decoded.scalar(0), 0x1111U);
-    Handshake report{};
-    report.aicore_done = 1;
-    report.report_epoch = header.run_result_epoch - 1;
-    EXPECT_FALSE(aicore_report_accepted(&report, header.run_result_epoch));
-    report.report_epoch = header.run_result_epoch;
-    EXPECT_TRUE(aicore_report_accepted(&report, header.run_result_epoch));
 }
 
 TEST_F(LaunchEntryArgs, EmptyInvocationCarriesOnlyTheDescriptor) {

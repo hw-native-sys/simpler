@@ -109,14 +109,12 @@ struct Handshake {
     volatile uint64_t task;         // DispatchPayload* published before register window-open
     volatile CoreType core_type;
     volatile uint32_t physical_core_id;
-    volatile uint64_t report_epoch;  // Checked only when the launch supplies a nonzero stamp
 } __attribute__((aligned(64)));
 
 // One whole cache line per worker, which is what lets the AICore publish its
 // report with a single write-back. The payload offsets are the device-side wire
 // contract: AICore writes them and the AICPU sweeps read them back, so a field
-// that moved would mis-decode silently. `report_epoch` occupies padding the
-// struct already had.
+// that moved would mis-decode silently.
 static_assert(sizeof(Handshake) == 64);
 static_assert(std::is_standard_layout_v<Handshake> && std::is_trivially_copyable_v<Handshake>);
 static_assert(offsetof(Handshake, aicpu_ready) == 0);
@@ -124,20 +122,6 @@ static_assert(offsetof(Handshake, aicore_done) == 4);
 static_assert(offsetof(Handshake, task) == 8);
 static_assert(offsetof(Handshake, core_type) == 16);
 static_assert(offsetof(Handshake, physical_core_id) == 20);
-static_assert(offsetof(Handshake, report_epoch) == 24);
-
-/**
- * Whether `handshake` carries a report this run may act on.
- *
- * A captured launch reuses its epoch. Retirement clears `aicore_done` before
- * serial reuse, so every execution needs a fresh report, including unstamped
- * launches. A nonzero epoch also has to match the current launch packet.
- * The caller orders subsequent payload reads with `rmb()`.
- */
-inline bool aicore_report_accepted(const volatile Handshake *handshake, uint64_t expected_epoch) {
-    if (handshake->aicore_done == 0) return false;
-    return expected_epoch == 0 || handshake->report_epoch == expected_epoch;
-}
 
 // =============================================================================
 // Device launch descriptor

@@ -282,29 +282,27 @@ See the completion and dispatch sources above and [A5 orchestration][a5-orch].
 ### Normal and fatal AICore retirement
 
 Both runtimes use a dedicated fatal latch, per-core retirement ownership,
-grouped EXIT signaling with a shared ACK deadline, register close/readback/drain,
-and an isolated GM return gate. AICore waits for that gate before returning;
-a timed-out, unacknowledged core is not released and requires host recovery.
+grouped EXIT signaling with a shared ACK deadline and an isolated GM return
+gate. AICore waits for that gate before returning. An unacknowledged core
+remains unreleased and requires host recovery.
 
-Stamped A2/A3 TMR confirms retirement with a Core-owned 64-bit GM epoch ACK.
-The Core clears that ACK before its startup report, including replay of the same
-prepared epoch, and publishes it after observing EXIT and completing preceding
-writes. It then only polls the separate CPU-owned post-close release epoch.
+A2/A3 TMR uses a Core-owned GM `exit_ack`. The Core clears that word before
+publishing its startup report, including on replay, and sets it after observing
+EXIT and completing preceding writes.
 
 A5 HBG Calendar cores clear `Handshake::retired_lifecycle` before publishing
 their startup reports. Active cores write back the work-window endpoints
 before polling for EXIT. Each accepted core echoes the observed EXIT word in
-`retired_lifecycle` and waits for its own `post_close_release`. AICPU releases
-only matching cores and skips register window closure and readback.
+`retired_lifecycle`. AICPU releases only matching cores and skips register
+window closure and readback.
 
-A2/A3 HBG, unstamped A2/A3 TMR, A5 TMR and non-calendar A5 HBG fallback runs use
-a reserved COND nonce chosen to differ from the target physical core's retained
-value. Those cores complete preceding writes, echo the request once, then poll
-the GM post-close gate. AICPU closes each acknowledged register window, reads
-it back and waits for the writes to complete before releasing those cores.
+A2/A3 HBG, A5 TMR and non-calendar A5 HBG use a reserved COND nonce chosen
+to differ from the target physical core's retained value. Those cores complete
+preceding writes and echo the request once.
 
-All paths keep exclusive retirement ownership, a shared deadline and a
-separate release gate for each core. A silent core remains unreleased.
+On register paths, AICPU closes each acknowledged window, reads it back
+and drains the close. All paths use a separate CPU-owned `post_close_release`
+gate for each core.
 See [the freshness contract](hardware/cache-coherency.md#exit-acknowledgement-freshness).
 
 The AICPU initializes the gate tail before handshake. Host descriptor copies

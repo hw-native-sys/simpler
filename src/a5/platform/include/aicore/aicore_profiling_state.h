@@ -103,11 +103,3 @@ __aicore__ __gm__ PmuAicoreRing *get_aicore_pmu_ring();
  */
 __aicore__ void set_aicore_pmu_reg_base(uint64_t reg_base);
 __aicore__ uint64_t get_aicore_pmu_reg_base();
-
-/**
- * Per-core copy of `AicoreLaunchArgs::report_epoch`. For a nonzero stamp,
- * the AICore writes it after readiness and the AICPU checks both fields.
- * Serial replays of a captured launch share the same stamp.
- */
-__aicore__ void set_aicore_report_epoch(uint64_t epoch);
-__aicore__ uint64_t get_aicore_report_epoch();

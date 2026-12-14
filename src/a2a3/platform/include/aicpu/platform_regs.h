@@ -160,18 +160,16 @@ struct AicoreExitReadiness {
 struct AicoreExitTarget {
     uint64_t reg_addr;
     AicoreTeardownControl *teardown;
-    volatile uint64_t *retired_epoch = nullptr;
-    uint64_t expected_epoch = 0;
+    volatile uint32_t *exit_ack = nullptr;  // TMR uses GM, HBG uses the COND nonce.
 };
 
 // Enable exit signalling without releasing a core into normal initialization.
 void platform_open_aicore_exit_window(uint64_t reg_addr);
 
 // Retires one exclusively claimed set of cores. Each target's request and
-// release gate must be reset before READY or any EXIT. A nonzero expected_epoch
-// selects a Core-owned ACK cleared before the accepted startup report; zero
-// selects the reserved COND nonce protocol. After quiescence each core publishes
-// its acknowledgment once and makes no subsequent SPR writes.
+// release gate must be reset before READY or any EXIT. The Core clears
+// its GM ACK before publishing its startup report. After quiescence each
+// Core acknowledges once and makes no subsequent SPR writes.
 //
 // Publish requests, signal each ready target, and collect matching
 // acknowledgments against one shared deadline. A pending writer on one target leaves

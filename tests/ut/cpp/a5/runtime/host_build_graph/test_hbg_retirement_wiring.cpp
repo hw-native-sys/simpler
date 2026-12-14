@@ -29,6 +29,7 @@
 #include "host_build_graph/runtime_status.h"
 #include "host_build_graph/shared_memory.h"
 #include "runtime.h"
+#include "scheduler/wire_types.h"
 
 // The register-layer tests exercise the real ACK, close, read-back, drain and
 // release sequence. This seam verifies that the HBG lifecycle passes the real
@@ -219,7 +220,6 @@ TEST_F(HbgRetirementWiring, OnlyAcknowledgedReportsAreInvalidatedOnEveryExitRout
                 auto &report = runtime->get_workers()[i];
                 report.aicore_done = i + 1;
                 report.aicpu_ready = 2;
-                report.report_epoch = 42;
                 report.task = 0x1234;
             }
             observed_retirement_runtime = runtime.get();
@@ -235,7 +235,6 @@ TEST_F(HbgRetirementWiring, OnlyAcknowledgedReportsAreInvalidatedOnEveryExitRout
                 const bool acknowledged = !fail || (failure == 1 && i == 1);
                 EXPECT_EQ(report.aicore_done, acknowledged ? 0u : static_cast<uint32_t>(i + 1));
                 EXPECT_EQ(report.aicpu_ready, acknowledged ? 0u : 2u);
-                EXPECT_EQ(report.report_epoch, 42u);
                 EXPECT_EQ(report.task, 0x1234u);
             }
             observed_retirement_runtime = nullptr;
@@ -677,4 +676,70 @@ TEST_F(HbgRetirementWiring, FallsBackToCondGroupWhenLifecycleNotifyIsAbsent) {
     EXPECT_EQ(retire_calls.size(), 1u);
     EXPECT_TRUE(handshake_retire_calls.empty());
     EXPECT_EQ(retire_calls[0].addrs.size(), 3u);
+}
+
+TEST(HandshakeReport, ReuseRequiresNewPublicationAndPreservesWorkWindow) {
+    Handshake report{};
+    EXPECT_FALSE(aicore_report_accepted(&report));
+    for (uint32_t id : {3u, 1u}) {
+        report.physical_core_id = id;
+        EXPECT_FALSE(aicore_report_accepted(&report));
+        report.aicore_done = 1;
+        ASSERT_TRUE(aicore_report_accepted(&report));
+        report.aicpu_ready = 2;
+        report.retired_lifecycle = 2U | AICORE_LIFECYCLE_EXIT_BIT;
+        report.work_start_cycle = 100;
+        report.work_end_cycle = 200;
+        aicore_invalidate_retired_report(&report);
+        EXPECT_FALSE(aicore_report_accepted(&report));
+        EXPECT_EQ(report.aicpu_ready, 0u);
+        EXPECT_EQ(report.retired_lifecycle, 0u);
+        EXPECT_EQ(report.physical_core_id, id);
+        EXPECT_EQ(report.work_start_cycle, 100u);
+        EXPECT_EQ(report.work_end_cycle, 200u);
+    }
+}
+
+TEST(HandshakeReport, WorkWindowUsesChipEndpointsRatherThanCoreDurationSum) {
+    Handshake reports[3]{};
+    reports[0].work_start_cycle = 100;
+    reports[0].work_end_cycle = 250;
+    reports[1].work_start_cycle = 140;
+    reports[1].work_end_cycle = 400;
+    reports[2].work_start_cycle = 120;
+    reports[2].work_end_cycle = 220;
+    AicoreWorkWindow window{};
+    ASSERT_TRUE(aicore_reduce_work_window(reports, 3, window));
+    EXPECT_EQ(window.start_cycle, 100u);
+    EXPECT_EQ(window.end_cycle, 400u);
+
+    reports[1].work_end_cycle = 0;
+    EXPECT_FALSE(aicore_reduce_work_window(reports, 3, window));
+    EXPECT_EQ(window.start_cycle, 0u);
+    EXPECT_EQ(window.end_cycle, 0u);
+}
+
+TEST(HandshakeReport, WorkWindowDoesNotSurvivePhaseBufferReuse) {
+    DevicePhaseBufferStorage<2> buffer{};
+    buffer.header.aicore_work = {100, 400};
+    reset_device_phase_buffer(&buffer, 2);
+    EXPECT_EQ(buffer.header.aicore_work.start_cycle, 0u);
+    EXPECT_EQ(buffer.header.aicore_work.end_cycle, 0u);
+}
+
+TEST(HandshakeReport, KernelWindowExcludesIdleCoresButRejectsIncompleteEndpoints) {
+    Handshake reports[3]{};
+    reports[0].work_start_cycle = 100;
+    reports[0].work_end_cycle = 200;
+    reports[2].work_start_cycle = 150;
+    reports[2].work_end_cycle = 300;
+    AicoreWorkWindow window{};
+    ASSERT_TRUE(aicore_reduce_work_window(reports, 3, window, true));
+    EXPECT_EQ(window.start_cycle, 100u);
+    EXPECT_EQ(window.end_cycle, 300u);
+    EXPECT_FALSE(aicore_reduce_work_window(reports, 3, window));
+    reports[1].work_end_cycle = 250;
+    EXPECT_FALSE(aicore_reduce_work_window(reports, 3, window, true));
+    Handshake idle[2]{};
+    EXPECT_FALSE(aicore_reduce_work_window(idle, 2, window, true));
 }

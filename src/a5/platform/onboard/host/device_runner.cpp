@@ -771,10 +771,6 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                 // removes the slow launch itself, so the wedge cannot return if the timeout
                 // is ever tightened or a slower device pushes the launch past it. See
                 // docs/investigations/2026-06-pa-unroll-207001-optimeout-window.md.
-                // Nothing clears the handshake region here. It is the device's, and
-                // this run is told apart from its predecessors by identity rather than
-                // by a reset: the AICore stamps its report with this run's epoch and
-                // the AICPU sweep accepts only a report carrying it.
             } catch (...) {
                 LOG_ERROR("launch_execution: arming failed before any stream submission");
                 return PTO_RUNTIME_ERR_INTERNAL;

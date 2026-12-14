@@ -24,7 +24,6 @@
 #include "aicpu/runtime_launch_view.h"
 #include "aicpu/device_run_result_base_aicpu.h"
 #include "common/native_invocation_evidence.h"
-#include "aicore/aicore_profiling_state.h"
 #ifdef TEST_CALENDAR_STARTUP
 #include "scheduler/wire_types.h"
 #endif
@@ -40,7 +39,7 @@ alignas(64) std::array<uint8_t, 0x10000> registers{};
 std::atomic<bool> reject_binding{false};
 std::atomic<int> finishes{0};
 std::atomic<bool> retired{false};
-uint64_t report_epoch = 42;
+constexpr uint64_t result_epoch = 42;
 bool expire_immediately = false;
 int32_t finish(int32_t index, int32_t rc, void (*finish_dfx)(int32_t)) {
     if (finishes.fetch_add(1) == 2 && !retired.load()) std::_Exit(20);
@@ -77,7 +76,7 @@ void rejected_launch(uint32_t mode, bool valid_base = true, bool reject_payload 
     header.runtime_descriptor_bytes = RUNTIME_LAUNCH_DESCRIPTOR_BYTES;
     header.runtime_section = {LAUNCH_ENVELOPE_HEADER_BYTES, static_cast<uint32_t>(packet.size())};
     header.run_result_data_base = reinterpret_cast<uint64_t>(&result);
-    header.run_result_epoch = report_epoch;
+    header.run_result_epoch = result_epoch;
     header.regs = reinterpret_cast<uint64_t>(regs.data());
     runtime->set_aicpu_launch_count(3);
     runtime->set_aicpu_allowed_cpu_count(1);
@@ -111,7 +110,7 @@ void rejected_launch(uint32_t mode, bool valid_base = true, bool reject_payload 
                         std::_Exit(28);
                 }
                 NativeInvocationEntry invocation{
-                    3, reinterpret_cast<uint64_t>(&result), report_epoch, aicpu_begin_native_invocation, [] {}, finish
+                    3, reinterpret_cast<uint64_t>(&result), result_epoch, aicpu_begin_native_invocation, [] {}, finish
                 };
                 invocation.preflight_status = reject_payload ? -1 : 0;
                 const auto gate = platform_aicpu_entry_gate_filter(allowed, 1, 3, invocation.initializer());
@@ -123,8 +122,7 @@ void rejected_launch(uint32_t mode, bool valid_base = true, bool reject_payload 
                         return 0;
                     },
                     [&] {
-                        if (abort_aicore_startup(control, reinterpret_cast<uint64_t>(regs.data()), report_epoch) != 0)
-                            std::_Exit(22);
+                        if (abort_aicore_startup(control, reinterpret_cast<uint64_t>(regs.data())) != 0) std::_Exit(22);
                         retired = true;
                     }
                 );
@@ -152,7 +150,6 @@ ChipSwimlaneActiveHead *get_chip_swimlane_aicore_head() { std::_Exit(25); }
 struct PmuAicoreRing;
 PmuAicoreRing *get_aicore_pmu_ring() { std::_Exit(26); }
 uint64_t get_aicore_pmu_reg_base() { return 0; }
-uint64_t get_aicore_report_epoch() { return report_epoch; }
 uint64_t platform_ssbuf_hardware_base_address() { return 0; }
 TEST(AbortAicoreStartupDeathTest, BindingFailureRetiresRealCoreBeforeLastCallback) {
     for (bool final_bind : {false, true}) {
@@ -174,6 +171,37 @@ TEST(AbortAicoreStartupDeathTest, RejectedPayloadRetiresRealCoreBeforeLastCallba
 #endif
 }
 
+#ifdef TEST_CALENDAR_STARTUP
+TEST(AbortAicoreStartup, LateCalendarCoreWithdrawsReportBeforeReplay) {
+    auto runtime = std::make_unique<Runtime>();
+    runtime->dev.worker_count = 1;
+    simpler::percounter::PercounterControl control{};
+    alignas(32) uint32_t lifecycle = 0;
+    runtime->publish_scheduler_bootstrap(
+        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&control), reinterpret_cast<uint64_t>(&lifecycle),
+        reinterpret_cast<uint64_t>(control.rejected_exit)
+    );
+    registers.fill(0);
+    std::array<uint64_t, PLATFORM_MAX_CORES> regs{};
+    regs[0] = reinterpret_cast<uint64_t>(registers.data());
+    // Repeat on the same worker storage. If the previous report survived,
+    // discovery targets a nonexistent Core instead of rejecting the late lane.
+    for (int round = 0; round < 2; ++round) {
+        expire_immediately = true;
+        EXPECT_EQ(abort_aicore_startup(runtime.get(), reinterpret_cast<uint64_t>(regs.data())), -1);
+        expire_immediately = false;
+        ASSERT_NE(lifecycle & AICORE_LIFECYCLE_EXIT_BIT, 0U);
+        ASSERT_EQ(control.rejected_exit[0], lifecycle);
+
+        aicore_execute(runtime.get(), 0, CoreType::AIC);
+        EXPECT_EQ(control.rejected_exit[0], 0u);
+        EXPECT_EQ(read_reg(regs[0], RegId::DATA_MAIN_BASE), 0u);
+        EXPECT_EQ(runtime->get_teardown_gates()[0].post_close_release, 0u);
+        EXPECT_FALSE(aicore_report_accepted(&runtime->get_workers()[0]));
+    }
+}
+#endif
+
 TEST(AbortAicoreStartup, RejectionControlNeedsValidFramingAndStartupBinding) {
     auto runtime = std::make_unique<Runtime>();
     runtime->set_worker_count(1);
@@ -185,7 +213,7 @@ TEST(AbortAicoreStartup, RejectionControlNeedsValidFramingAndStartupBinding) {
     auto &header = *reinterpret_cast<KernelArgs *>(packet.data());
     header.runtime_descriptor_bytes = RUNTIME_LAUNCH_DESCRIPTOR_BYTES;
     header.runtime_section = {LAUNCH_ENVELOPE_HEADER_BYTES, static_cast<uint32_t>(packet.size())};
-    header.run_result_epoch = report_epoch;
+    header.run_result_epoch = result_epoch;
     std::array<uint64_t, PLATFORM_MAX_CORES> regs{};
     header.regs = reinterpret_cast<uint64_t>(regs.data());
     auto refresh = [&] {
@@ -231,15 +259,18 @@ TEST(AbortAicoreStartup, MissingReportOrAckDoesNotReleaseOrInvalidateCore) {
     std::array<uint64_t, PLATFORM_MAX_CORES> regs{};
     regs[0] = reinterpret_cast<uint64_t>(registers.data());
     auto &report = runtime->get_workers()[0];
+    auto &gate = runtime->get_teardown_gates()[0];
+    gate = {AICORE_POST_CLOSE_RELEASE, AICORE_EXIT_NONCE_0};
     report.physical_core_id = 0;
-    report.aicore_done = 1;
-    report.report_epoch = report_epoch - 1;
+    report.aicore_done = 0;
     expire_immediately = true;
-    EXPECT_EQ(abort_aicore_startup(runtime.get(), reinterpret_cast<uint64_t>(regs.data()), report_epoch), -1);
+    EXPECT_EQ(abort_aicore_startup(runtime.get(), reinterpret_cast<uint64_t>(regs.data())), -1);
     EXPECT_EQ(read_reg(regs[0], RegId::DATA_MAIN_BASE), 0u);
-    EXPECT_EQ(report.aicore_done, 1);
-    report.report_epoch = report_epoch;
-    EXPECT_EQ(abort_aicore_startup(runtime.get(), reinterpret_cast<uint64_t>(regs.data()), report_epoch), -1);
+    EXPECT_EQ(report.aicore_done, 0);
+    EXPECT_EQ(gate.exit_request, 0u);
+    EXPECT_EQ(gate.post_close_release, 0u);
+    report.aicore_done = 1;
+    EXPECT_EQ(abort_aicore_startup(runtime.get(), reinterpret_cast<uint64_t>(regs.data())), -1);
     EXPECT_EQ(read_reg(regs[0], RegId::DATA_MAIN_BASE), AICORE_EXIT_SIGNAL);
     EXPECT_EQ(runtime->get_teardown_gates()[0].post_close_release, 0u);
     EXPECT_EQ(report.aicore_done, 1);
@@ -255,12 +286,10 @@ TEST(AbortAicoreStartup, DuplicatePhysicalReportNeverCreatesTwoRetirementOwners)
     for (int32_t i = 0; i < 2; ++i) {
         runtime->get_workers()[i].physical_core_id = 0;
         runtime->get_workers()[i].aicore_done = 1;
-        runtime->get_workers()[i].report_epoch = report_epoch;
     }
     expire_immediately = true;
-    EXPECT_EQ(abort_aicore_startup(runtime.get(), reinterpret_cast<uint64_t>(regs.data()), report_epoch), -1);
-    // Both reports were acknowledged, but only one register window was retired:
-    // the duplicate never became a second owner and no ACK released a report.
+    EXPECT_EQ(abort_aicore_startup(runtime.get(), reinterpret_cast<uint64_t>(regs.data())), -1);
+    // The duplicate cannot create a second owner. Neither report was released.
     EXPECT_EQ(read_reg(regs[0], RegId::DATA_MAIN_BASE), AICORE_EXIT_SIGNAL);
     EXPECT_EQ(runtime->get_teardown_gates()[0].post_close_release, 0u);
     EXPECT_EQ(runtime->get_workers()[0].aicore_done, 1);

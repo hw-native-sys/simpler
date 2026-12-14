@@ -41,6 +41,6 @@ TEST(AivLaunch, EstablishesNormalMaskModeBeforeDispatch) {
     AicoreRuntimePacket packet{};
     mask_mode = MaskMode::Count;
     executor_mask_mode.reset();
-    aicore_kernel_0_mix_aiv(reinterpret_cast<uint64_t>(packet.descriptor), 0, 0, 0, 0);
+    aicore_kernel_0_mix_aiv(reinterpret_cast<uint64_t>(packet.descriptor), 0, 0, 0);
     EXPECT_EQ(executor_mask_mode, MaskMode::Normal);
 }

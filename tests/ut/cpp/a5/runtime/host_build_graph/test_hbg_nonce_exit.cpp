@@ -42,7 +42,6 @@ namespace {
 alignas(64) std::array<uint8_t, SIM_REG_TOTAL_SIZE> registers{};
 alignas(64) std::array<uint8_t, PLATFORM_SSBUF_SIZE> ssbuf{};
 unsigned ssbuf_lookups = 0;
-uint64_t report_epoch = 0;
 
 template <typename Predicate>
 bool wait_until(Predicate predicate, std::chrono::milliseconds budget) {
@@ -89,20 +88,22 @@ extern "C" int __wrap_sched_yield() {
 // The subprocess bounds withheld EXIT/request/release without leaking a spinner.
 enum class ControlBase { VALID, ABSENT, MISALIGNED };
 
-void check_exit(uint64_t epoch, CoreType type, uint32_t old_cond, ControlBase base) {
+void check_exit(CoreType type, uint32_t old_cond, ControlBase base) {
     auto runtime = std::make_unique<Runtime>();
     simpler::percounter::PercounterControl control{};
     runtime->set_worker_count(1);
-    report_epoch = epoch;
+    auto &report = runtime->get_workers()[0];
+    report.aicpu_ready = 2;
+    report.task = 0x1234;
+    report.work_start_cycle = 5;
+    report.work_end_cycle = 7;
+    report.retired_lifecycle = 0x12345679U;
     registers.fill(0);
     const uint64_t address = reinterpret_cast<uint64_t>(registers.data());
     write_reg(address, RegId::COND, old_cond);
     auto &gate = runtime->get_teardown_gates()[0];
     gate.exit_request = AICORE_EXIT_NONCE_0;
     gate.post_close_release = AICORE_POST_CLOSE_RELEASE;
-    auto &worker_report = runtime->get_workers()[0];
-    // Pre-seed stale exit acknowledgement to prove startup clears it before reporting ready.
-    worker_report.retired_lifecycle = 0x12345679U;
     uint64_t control_address = reinterpret_cast<uint64_t>(&control);
     if (base == ControlBase::ABSENT) control_address = 0;
     if (base == ControlBase::MISALIGNED) ++control_address;
@@ -136,12 +137,12 @@ void check_exit(uint64_t epoch, CoreType type, uint32_t old_cond, ControlBase ba
 #endif
     if (!wait_until(
             [&] {
-                return aicore_report_accepted(&worker_report, epoch);
+                return aicore_report_accepted(&report);
             },
             std::chrono::seconds(2)
         ))
         std::_Exit(10);
-    if (__atomic_load_n(&worker_report.retired_lifecycle, __ATOMIC_ACQUIRE) != 0U) std::_Exit(11);
+    if (__atomic_load_n(&report.retired_lifecycle, __ATOMIC_ACQUIRE) != 0U) std::_Exit(11);
 #if defined(__linux__)
     {
         std::unique_lock<std::mutex> lock(probe.mutex);
@@ -154,12 +155,15 @@ void check_exit(uint64_t epoch, CoreType type, uint32_t old_cond, ControlBase ba
         probe.changed.notify_all();
     }
 #endif
+    if (report.aicpu_ready != 0 || report.task != 0 || report.work_start_cycle != 0 || report.work_end_cycle != 0 ||
+        report.core_type != type || returned.load(std::memory_order_acquire))
+        std::_Exit(12);
     if (read_reg(address, RegId::COND) != old_cond) std::_Exit(13);
 
     // The production owners reset both words before READY or their first EXIT.
     std::memset(&gate, 0, sizeof(gate));
     wmb();
-    const AicoreHandshakeExitTarget target{&worker_report.retired_lifecycle, &gate};
+    const AicoreHandshakeExitTarget target{&report.retired_lifecycle, &gate};
     std::atomic<int32_t> result{-2};
     std::thread caller([&] {
         result.store(
@@ -184,7 +188,7 @@ void check_exit(uint64_t epoch, CoreType type, uint32_t old_cond, ControlBase ba
     worker.join();
     if (result.load() != 0 || read_reg(address, RegId::DATA_MAIN_BASE) != 0U ||
         gate.post_close_release != AICORE_POST_CLOSE_RELEASE || read_reg(address, RegId::COND) != old_cond ||
-        worker_report.retired_lifecycle != AICORE_LIFECYCLE_EXIT_BIT)
+        report.retired_lifecycle != AICORE_LIFECYCLE_EXIT_BIT)
         std::_Exit(17);
     std::_Exit(0);
 }
@@ -243,13 +247,12 @@ void check_calendar_worker(int worker_id, CoreType type, bool assigned, bool exi
     runtime->dev.scheduler_bootstrap.calendar_worker_limits = (4U << 16) | 1U;
     const uint64_t address = reinterpret_cast<uint64_t>(registers.data());
     write_reg(address, RegId::COND, AICORE_EXIT_NONCE_0);
-    report_epoch = 42;
     std::thread worker([&] {
         aicore_execute(runtime.get(), worker_id, type);
     });
     if (!wait_until(
             [&] {
-                return aicore_report_accepted(&runtime->get_workers()[worker_id], report_epoch);
+                return aicore_report_accepted(&runtime->get_workers()[worker_id]);
             },
             std::chrono::seconds(2)
         ))
@@ -347,20 +350,22 @@ void check_calendar_handshake_exit(
     }
     const uint64_t address = reinterpret_cast<uint64_t>(registers.data());
     write_reg(address, RegId::COND, AICORE_EXIT_NONCE_0);
-    report_epoch = 42;
     auto &worker_report = runtime->get_workers()[worker_id];
+    worker_report.physical_core_id = UINT32_MAX;
     worker_report.retired_lifecycle = 0xBEEF0001U;
     std::thread worker([&] {
         aicore_execute(runtime.get(), worker_id, type);
     });
     if (!wait_until(
             [&] {
-                return aicore_report_accepted(&worker_report, report_epoch);
+                return aicore_report_accepted(&worker_report);
             },
             std::chrono::seconds(2)
         ))
         std::_Exit(30);
-    if (__atomic_load_n(&worker_report.retired_lifecycle, __ATOMIC_ACQUIRE) != 0U) std::_Exit(31);
+    if (worker_report.aicore_done != static_cast<uint32_t>(worker_id + 1) || worker_report.physical_core_id != 0U ||
+        worker_report.core_type != type || __atomic_load_n(&worker_report.retired_lifecycle, __ATOMIC_ACQUIRE) != 0U)
+        std::_Exit(31);
 
     auto &gate = runtime->get_teardown_gates()[worker_id];
     constexpr uint32_t kExitSignal = 2U | AICORE_LIFECYCLE_EXIT_BIT;
@@ -369,7 +374,7 @@ void check_calendar_handshake_exit(
         publish_aicore_lifecycle_word(&lifecycle, kExitSignal);
         worker.join();
         if (__atomic_load_n(&control.rejected_exit[worker_id], __ATOMIC_ACQUIRE) != 0U) std::_Exit(32);
-        if (worker_report.retired_lifecycle != 0U) std::_Exit(33);
+        if (worker_report.retired_lifecycle != 0U || aicore_report_accepted(&worker_report)) std::_Exit(33);
         std::_Exit(0);
     }
     if (pre_start_retire) {
@@ -412,7 +417,7 @@ void check_calendar_handshake_exit(
 }
 
 #if defined(__linux__)
-void check_same_epoch_replay_and_release_wait(int worker_id, CoreType type, bool pre_start_retire) {
+void check_replay_and_release_wait(int worker_id, CoreType type, bool pre_start_retire) {
     using namespace simpler::percounter;
     constexpr int clusters = 2;
     constexpr int workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
@@ -460,12 +465,9 @@ void check_same_epoch_replay_and_release_wait(int worker_id, CoreType type, bool
         reinterpret_cast<uint64_t>(control.rejected_exit)
     );
     const uint64_t address = reinterpret_cast<uint64_t>(registers.data());
-    constexpr uint64_t kEpoch = 42;
     constexpr uint32_t kExitSignal = 2U | AICORE_LIFECYCLE_EXIT_BIT;
-    report_epoch = kEpoch;
     auto &worker_report = runtime->get_workers()[worker_id];
     auto &gate = runtime->get_teardown_gates()[worker_id];
-    worker_report.report_epoch = kEpoch;
     worker_report.retired_lifecycle = kExitSignal;
 
     for (int round = 0; round < 2; ++round) {
@@ -475,6 +477,7 @@ void check_same_epoch_replay_and_release_wait(int worker_id, CoreType type, bool
         std::memset(&gate, 0, sizeof(gate));
         __atomic_store_n(&lifecycle, 1U, __ATOMIC_RELEASE);
         if (round > 0) aicore_invalidate_retired_report(&worker_report);
+        if (aicore_report_accepted(&worker_report)) std::_Exit(66 + round);
 
         PollProbe probe;
         probe.required_ack = &worker_report.retired_lifecycle;
@@ -490,7 +493,7 @@ void check_same_epoch_replay_and_release_wait(int worker_id, CoreType type, bool
         });
         if (!wait_until(
                 [&] {
-                    return aicore_report_accepted(&worker_report, kEpoch);
+                    return aicore_report_accepted(&worker_report);
                 },
                 std::chrono::seconds(2)
             ))
@@ -584,18 +587,16 @@ uint32_t get_aicore_profiling_flag() { return 0; }
 ChipSwimlaneActiveHead *get_chip_swimlane_aicore_head() { return nullptr; }
 PmuAicoreRing *get_aicore_pmu_ring() { return nullptr; }
 uint64_t get_aicore_pmu_reg_base() { return 0; }
-uint64_t get_aicore_report_epoch() { return report_epoch; }
 
 TEST(HbgNonceExitDeathTest, CalendarBeforeReadyWaitsForCurrentExit) {
-    for (auto epoch : {0ULL, 42ULL})
-        for (auto type : {CoreType::AIC, CoreType::AIV})
-            for (auto old : {AICORE_EXIT_NONCE_0, AICORE_EXIT_NONCE_1})
-                EXPECT_EXIT(check_exit(epoch, type, old, ControlBase::VALID), testing::ExitedWithCode(0), "");
+    for (auto type : {CoreType::AIC, CoreType::AIV})
+        for (auto old : {AICORE_EXIT_NONCE_0, AICORE_EXIT_NONCE_1})
+            EXPECT_EXIT(check_exit(type, old, ControlBase::VALID), testing::ExitedWithCode(0), "");
 }
 
 TEST(HbgNonceExitDeathTest, MissingOrMisalignedControlStillAcknowledgesCurrentExit) {
     for (auto base : {ControlBase::ABSENT, ControlBase::MISALIGNED})
-        EXPECT_EXIT(check_exit(42, CoreType::AIC, AICORE_EXIT_NONCE_0, base), testing::ExitedWithCode(0), "");
+        EXPECT_EXIT(check_exit(CoreType::AIC, AICORE_EXIT_NONCE_0, base), testing::ExitedWithCode(0), "");
 }
 
 TEST(HbgNonceExitDeathTest, AcceptedAivSeeingExitSkipsItsKernelAndAcknowledgesHandshake) {
@@ -619,10 +620,10 @@ TEST(HbgNonceExitDeathTest, CalendarHandshakeExitCoversStartPreStartRetireAndRej
 }
 
 #if defined(__linux__)
-TEST(HbgNonceExitDeathTest, SameEpochReplayClearsMatchingAckAndWaitsForRelease) {
-    EXPECT_EXIT(check_same_epoch_replay_and_release_wait(0, CoreType::AIC, false), testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(check_same_epoch_replay_and_release_wait(3, CoreType::AIV, false), testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(check_same_epoch_replay_and_release_wait(0, CoreType::AIC, true), testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(check_same_epoch_replay_and_release_wait(3, CoreType::AIV, true), testing::ExitedWithCode(0), "");
+TEST(HbgNonceExitDeathTest, ReplayClearsMatchingAckAndWaitsForRelease) {
+    EXPECT_EXIT(check_replay_and_release_wait(0, CoreType::AIC, false), testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check_replay_and_release_wait(3, CoreType::AIV, false), testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check_replay_and_release_wait(0, CoreType::AIC, true), testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check_replay_and_release_wait(3, CoreType::AIV, true), testing::ExitedWithCode(0), "");
 }
 #endif

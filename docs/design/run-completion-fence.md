@@ -46,8 +46,8 @@ so the host validates their publication together.
 Program execution retains its structured result record. Kernel execution
 requests that record when any diagnostic in its own `CallConfig` is enabled;
 DFX-off eager and captured Kernel calls have no private record. A zero
-result address disables private publication. The launch packet and Core
-reports still use a nonzero run epoch independently of the result.
+result address disables private publication. The launch packet
+still carries a nonzero stamp for entry checks and Calendar feedback.
 Required terminal handoff, signed callback errors and explicit RTS observation
 remain part of execution without a private record.
 

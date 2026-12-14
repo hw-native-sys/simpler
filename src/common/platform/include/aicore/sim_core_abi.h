@@ -21,9 +21,8 @@ using SimIdentitySetFn = int (*)(uint32_t);
 using SimIdentityHelpersInstallFn = void (*)(SimIdentitySetFn, SimIdentitySetFn);
 using SimAdmissionReportFn = bool (*)(void *, int);
 using SimA2a3CoreEntryFn =
-    int (*)(Runtime *, int, CoreType, uint32_t, uint64_t, uint32_t, uint64_t, uint64_t, SimAdmissionReportFn, void *);
+    int (*)(Runtime *, int, CoreType, uint32_t, uint64_t, uint32_t, uint64_t, SimAdmissionReportFn, void *);
 using SimA5CoreEntryFn = int (*)(
-    Runtime *, int, CoreType, uint32_t, uint64_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t,
-    SimAdmissionReportFn, void *
+    Runtime *, int, CoreType, uint32_t, uint64_t, uint32_t, uint64_t, uint64_t, uint64_t, SimAdmissionReportFn, void *
 );
 extern "C" void sim_install_core_identity_setters(SimIdentitySetFn, SimIdentitySetFn);

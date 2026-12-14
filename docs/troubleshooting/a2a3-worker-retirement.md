@@ -47,26 +47,17 @@ native operator caused it.
 
 ## Why the race is reachable
 
-The AICPU program and the AICore kernel are **two ops on two independent
-streams**. `DeviceRunnerBase` creates `stream_aicpu_` and `stream_aicore_`
-separately, and `DeviceRunner::launch_run` submits one kernel to each. Stream
-order constrains only the ops within a stream, and the launch path inserts no
-cross-stream event — it states outright that it "intentionally performs no
-stream synchronization". The launch and reap halves are also separable, and a
-prepared successor is allowed to overlap its predecessor's execution
-(`allow_prepared_successor`).
+AICPU and AICore run on separate streams. A joined Program launch can
+queue a wait on its predecessor's whole-operator boundary. That wait orders
+successive launches. Inside each launch, the AICPU still needs to finish
+closing a worker's register window before that worker returns.
 
-So a worker that returns early makes its AICore-stream op complete early, while
-the AICPU-stream op of the same round is still writing that core's window. The
-AICore stream is then free to start the next round's kernel. That is what the
-return gate closes: it makes "the AICore op finished" imply "the AICPU closed
-every window it owned".
-
-The neighbouring hazard already has a guard: `launch_run` clears each worker's
-`aicore_done` before the AICore kernel launches, because a prior run's report
-would otherwise "open a window on that run's physical_core_id". That guard
-covers a stale *report* being read by the new AICPU; the return gate covers the
-other direction, a stale *window write* landing on the new worker.
+The AICPU publishes `post_close_release` only after it has observed the
+worker's exit acknowledgement, closed the window and drained the readback.
+The retirement owner clears `aicore_done` and `aicpu_ready` for each released
+worker before the array can be reused. On every execution, including capture
+replay, the AICore writes its physical identity and core type before publishing
+`aicore_done`. No Host reset is required between launches.
 
 ## Retirement
 
@@ -83,27 +74,22 @@ cost every core on the chip.
 
 Retirement uses a current-response predicate, described in the
 [freshness contract](../hardware/cache-coherency.md#exit-acknowledgement-freshness).
-Native and unstamped runs use `platform_retire_aicore_group` after report
-acceptance and exclusive claim. Stamped TMR uses a Core-owned GM epoch ACK,
-reset before each startup report, including same-epoch captured replay. Other
-paths choose a reserved nonce different from this physical core's observed
-COND. Core acknowledges only after completing preceding accesses, then performs
-no subsequent SPR writes. Both request and return gate are reset before
-READY or EXIT; the control remains one AICPU-owned 64-byte line. Fixed EXITED
-alone is insufficient.
+Both runtimes call `platform_retire_aicore_group` after report acceptance and
+exclusive claim. TMR clears its Core-owned GM `exit_ack` before publishing
+`aicore_done` on each execution, including replay. HBG chooses a reserved nonce
+that differs from this physical core's observed COND. Core acknowledges only
+after completing preceding accesses and makes no subsequent SPR writes.
+AICPU clears the request and return gate before READY or EXIT.
 
-The helper retires one claimed set in passes:
+The helper retires one claimed set in passes.
 
-1. Publish each request before sending EXIT to every core in the set.
-2. Poll for each target's matching current response against one shared deadline.
+1. Publish HBG nonce requests before sending EXIT to every core in the set.
+2. Poll for each target's current response against one shared deadline.
    A core that never responds remains unclosed and unreleased for host recovery.
 3. Reset dispatch to IDLE and close every acknowledged window. Read back the
    MMIO windows, then drain those reads before publishing any GM return gate.
-4. For stamped TMR, store the target's `expected_epoch` into `release_epoch`.
-   For the nonce path, store `AICORE_POST_CLOSE_RELEASE` into `post_close_release`.
-   Only acknowledged cores receive a release.
-5. AICore waits for its matching epoch or nonce-path release value, completes
-   its final drain and only then returns. A different nonzero epoch is not a release.
+4. Store `AICORE_POST_CLOSE_RELEASE` into `post_close_release` for acknowledged cores.
+5. AICore waits for that value and completes a final drain before returning.
 
 The AICore wait is unbounded on purpose. A bounded wait cannot help: below the
 45 s op-execute timeout it would return while the AICPU may still be writing —
@@ -196,8 +182,8 @@ The return gate lives in `teardown_gates[]`, a separate array beside
 
 | Storage | Writer/access | Purpose |
 | ------- | ------------- | ------- |
-| `workers[i]` — one 64-byte line | Existing cached report/task publication protocol; the AICore flushes the whole line with `dcci(..., CACHELINE_OUT)` | Startup identity, ready report, dispatch-payload pointer |
-| `teardown_gates[i]` — one 64-byte line | AICPU atomic stores; AICore bypass reads | Post-close permission to return |
+| `workers[i]` — one 64-byte line | Existing cached report/task publication protocol; the AICore flushes the whole line with `dcci(..., CACHELINE_OUT)` | Startup identity, ready report, dispatch-payload pointer and TMR exit ACK |
+| `teardown_gates[i]` — one 64-byte line | AICPU atomic stores; AICore bypass reads | HBG exit request and post-close permission to return |
 
 The gate must not sit in a line the AICore writes back, or a stale cached
 report writeback would overwrite the AICPU's release. Keeping the two in
@@ -206,19 +192,11 @@ no cached write or cache maintenance targeting `workers[i]` can reach the
 gate line. `static_assert(sizeof(Handshake) == 64)` pins the report line, and
 `AicoreTeardownControl` is `alignas(64)` with its own size assertion.
 
-`Handshake` therefore keeps its 64-byte layout and stride. HBG shares that
-definition with A5. A5 TMR and HBG use the separate gate array as implemented in
-PR #2388; this A2/A3 change leaves their handshake layout, execution protocol,
-and public Python API unchanged.
-
-The boot leader zeroes the whole gate array before publishing handshake setup
-and before any register window opens; the write barrier that follows is what
-orders the reset ahead of both, so the preceding launch's value of 1 cannot
-release a new launch. Each cell is 4 bytes inside a 64-byte-aligned block, so a
-straggler still bypass-loading its gate cannot read a torn value. Reuse assumes
-the existing runtime lifecycle: the previous launch has completed before the
-same storage is re-armed. This is not a claim that one runtime image supports
-concurrent independent runs.
+The boot leader zeroes each 64-byte control line before opening any
+register window. A write barrier orders this reset before the worker can
+observe READY or EXIT. The worker bypass-loads the 32-bit
+`post_close_release` field. The previous execution must complete or device
+recovery must be confirmed before the same storage can be reused.
 
 ## Evidence and reproduction boundaries
 

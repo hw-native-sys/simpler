@@ -12,7 +12,6 @@
 #include "inner_kernel.h"
 #include "runtime_types.h"
 
-uint64_t get_aicore_report_epoch();
 #include "lane_loop.h"
 #include "backend/sdma/sdma_submission_guard.h"
 #include "calendar_cache.h"

@@ -306,9 +306,8 @@ binding-arrival barrier. Its reset runs only after all participants copied the
 result.
 
 The same-build loader/wrapper callback types live in `aicore/sim_core_abi.h`.
-The existing 6/10-key layout is retained: consolidating to a single typed context
-would also change all getter/setter accessors and key-position fault injection.
-That optimization is separate from proving startup failure and core retirement.
+See [Core identity and module-owned simulator keys](#core-identity-and-module-owned-simulator-keys)
+for key ownership and startup failure handling.
 
 ### Sim Context device binding and thread startup
 
@@ -352,7 +351,7 @@ proof that simulated worker threads have stopped.
 
 ### Core identity and module-owned simulator keys
 
-Each AICore module owns six keys on A2/A3 or ten on A5. The host calls
+Each AICore module owns five keys on A2/A3 or nine on A5. The host calls
 `initialize_aicore_sim_tls` before launching threads; partial creation releases
 only acquired keys and preserves the error until unload. A5's existing key owner
 and A2/A3's matching owner delete the keys when the module unloads, after every
@@ -398,9 +397,11 @@ each callback retains its index and receives a failed gate result so it can
 contribute to invocation completion without entering the executor. Onboard has
 already launched AICores at this point: callback 0 first discovers this launch's
 core reports and sends EXIT without affinity TLS or executor initialization.
-Stamped A2/A3 TMR observes `retired_epoch`, A5 HBG Calendar observes `Handshake::retired_lifecycle` (`post_close_release` with no register window close), and remaining register paths observe the COND nonce.
-Where register teardown runs, the owner closes the window, reads it back, drains the close, then publishes
-release_epoch for stamped TMR or post_close_release for the nonce path. Its completion contribution is held until this
+A2/A3 TMR checks the Core-owned `exit_ack`. A5 HBG Calendar checks the full
+EXIT word in `Handshake::retired_lifecycle`. Other paths check the COND nonce.
+Except on Calendar, the owner closes each acknowledged window, reads it back
+and drains the close. All paths publish `post_close_release` only for
+acknowledged cores. Callback 0 contributes to completion after this
 retirement attempt ends. Startup EXIT bypasses task and profiling initialization
 on the cores. Missing reports or ACKs are bounded failures and leave unreleased
 cores to host device recovery; a failed native result alone does not authorize

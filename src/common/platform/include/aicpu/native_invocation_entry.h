@@ -94,7 +94,7 @@ struct NativeInvocationFunctions {
     int32_t (*finish)(int32_t, int32_t, void (*)(int32_t)){nullptr};
     int32_t (*configure_dfx)(uint64_t, uint64_t, uint32_t){nullptr};
     void (*finish_dfx)(int32_t){nullptr};
-    int32_t (*abort_sim_startup)(void *, uint64_t, uint64_t){nullptr};
+    int32_t (*abort_sim_startup)(void *, uint64_t){nullptr};
 
     bool ready() const {
         return begin != nullptr && reset != nullptr && finish != nullptr && configure_dfx != nullptr &&

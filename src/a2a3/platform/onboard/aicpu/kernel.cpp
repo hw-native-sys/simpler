@@ -188,14 +188,14 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
                 if (image_rc != 0) {
                     // Admission succeeded, so an effective participant owns
                     // cancellation. Its finish contribution follows retirement.
-                    if (index == count - 1) (void)abort_aicore_startup(runtime, args->regs, args->run_result_epoch);
+                    if (index == count - 1) (void)abort_aicore_startup(runtime, args->regs);
                     return image_rc;
                 }
             }
             return execute_platform_task(arg, runtime, runtime_view.entry_args());
         },
         [runtime, args] {
-            (void)abort_aicore_startup(runtime, args->regs, args->run_result_epoch);
+            (void)abort_aicore_startup(runtime, args->regs);
         },
         [] {
             return platform_aicpu_affinity_bind_thread(nullptr);

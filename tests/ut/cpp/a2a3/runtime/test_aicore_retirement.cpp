@@ -22,6 +22,7 @@
 
 #include "aicore/aicore.h"
 #include "aicore/aicore_profiling_state.h"
+#include "aicpu/abort_aicore_startup.h"
 #include "aicpu/platform_regs.h"
 #include "aicpu/device_time.h"
 #include "../../support/aicore_exit_responder.h"
@@ -29,11 +30,11 @@
 
 void aicore_execute(Runtime *runtime, int block_idx, CoreType core_type);
 
-#if defined(__linux__) && defined(SIMPLER_TEST_EPOCH_RETIREMENT)
+#ifdef __linux__
 namespace {
 struct ReleasePollProbe {
-    volatile uint64_t *ack;
-    uint64_t epoch;
+    volatile uint32_t *ack;
+    uint32_t expected;
     std::mutex mutex;
     std::condition_variable changed;
     unsigned visits = 0;
@@ -45,8 +46,8 @@ thread_local ReleasePollProbe *release_poll_probe = nullptr;
 
 struct CloseReadbackProbe {
     const volatile uint32_t *window;
-    const volatile uint64_t *release;
-    uint64_t previous;
+    const volatile uint32_t *release;
+    uint32_t previous;
     bool observed = false;
 };
 static thread_local CloseReadbackProbe *close_readback_probe = nullptr;
@@ -65,7 +66,8 @@ extern "C" uint32_t __wrap__Z16reg_load_acquirePVKj(const volatile uint32_t *p) 
 extern "C" int __real_sched_yield();
 extern "C" int __wrap_sched_yield() {
     auto *probe = release_poll_probe;
-    if (probe == nullptr || __atomic_load_n(probe->ack, __ATOMIC_ACQUIRE) != probe->epoch) return __real_sched_yield();
+    if (probe == nullptr || __atomic_load_n(probe->ack, __ATOMIC_ACQUIRE) != probe->expected)
+        return __real_sched_yield();
     // Only the executor thread is intercepted, after ACK publication. Each
     // visit proves that the production loop rejected the release it read.
     std::unique_lock<std::mutex> lock(probe->mutex);
@@ -78,22 +80,8 @@ extern "C" int __wrap_sched_yield() {
 }
 #endif
 
-AicoreExitTarget executor_exit_target(uint64_t reg, AicoreTeardownControl *gate, Handshake *report, uint64_t epoch) {
-#ifdef SIMPLER_TEST_EPOCH_RETIREMENT
-    return {reg, gate, &report->retired_epoch, epoch};
-#else
-    (void)report;
-    (void)epoch;
-    return {reg, gate};
-#endif
-}
-
 namespace {
 
-// The launch argument that selects the report protocol. The onboard entry
-// publishes it into per-core state before calling the executor; this fixture
-// stands in for that entry, so a case sets it the way a launch would.
-uint64_t g_report_epoch = 0;
 std::atomic<bool> g_pause_first_register{false};
 std::atomic<bool> g_first_register_paused{false};
 std::atomic<bool> g_resume_first_register{false};
@@ -117,43 +105,6 @@ bool wait_until(Predicate predicate, std::chrono::milliseconds budget) {
     return true;
 }
 
-// The subprocess bounds a deliberately withheld CLOSE without leaking a
-// blocked worker into the test process. The executor is the production TU.
-void check_no_return_before_close(CoreType core_type) {
-    Runtime runtime;
-    runtime.get_teardown_gates()[0].exit_request = AICORE_EXIT_NONCE_0;
-    std::atomic<bool> returned{false};
-    store_register(RegId::FAST_PATH_ENABLE, REG_SPR_FAST_PATH_OPEN);
-    store_register(RegId::DATA_MAIN_BASE, AICORE_EXIT_SIGNAL);
-    std::thread worker([&] {
-        aicore_execute(&runtime, 0, core_type);
-        returned.store(true, std::memory_order_release);
-    });
-    if (!wait_until(
-            [] {
-                return load_register(RegId::COND) == AICORE_EXIT_NONCE_0;
-            },
-            std::chrono::seconds(5)
-        )) {
-        std::_Exit(2);
-    }
-    const bool returned_early = wait_until(
-        [&] {
-            return returned.load(std::memory_order_acquire);
-        },
-        std::chrono::milliseconds(100)
-    );
-    std::_Exit(returned_early ? 1 : 0);
-}
-
-TEST(AicoreRetirementDeathTest, AivCannotReturnBeforeFastPathClose) {
-    EXPECT_EXIT(check_no_return_before_close(CoreType::AIV), testing::ExitedWithCode(0), "");
-}
-
-TEST(AicoreRetirementDeathTest, AicCannotReturnBeforeFastPathClose) {
-    EXPECT_EXIT(check_no_return_before_close(CoreType::AIC), testing::ExitedWithCode(0), "");
-}
-
 void check_repeated_retirement(CoreType core_type) {
     Runtime runtime;
     auto &control = runtime.get_teardown_gates()[0];
@@ -163,6 +114,7 @@ void check_repeated_retirement(CoreType core_type) {
         __atomic_store_n(&control.exit_request, 0U, __ATOMIC_RELEASE);
         std::atomic<bool> returned{false};
         store_register(RegId::FAST_PATH_ENABLE, REG_SPR_FAST_PATH_OPEN);
+        store_register(RegId::COND, 0);
         store_register(RegId::DATA_MAIN_BASE, AICPU_IDLE_TASK_ID);
         std::thread worker([&] {
             aicore_execute(&runtime, 0, core_type);
@@ -175,7 +127,11 @@ void check_repeated_retirement(CoreType core_type) {
                 std::chrono::seconds(5)
             ))
             std::_Exit(2);
-        const AicoreExitTarget target{reinterpret_cast<uint64_t>(registers.data()), &control};
+        auto *report = &runtime.get_workers()[0];
+        if (!aicore_report_accepted(report) || report->physical_core_id != 0 || report->core_type != core_type)
+            std::_Exit(7);
+        const auto target =
+            startup_abort_target<AicoreExitTarget>(reinterpret_cast<uint64_t>(registers.data()), &control, report);
         if (platform_retire_aicore_group(&target, 1, platform_aicore_exit_deadline()) != 0) std::_Exit(3);
         if (!wait_until(
                 [&] {
@@ -185,6 +141,8 @@ void check_repeated_retirement(CoreType core_type) {
             ))
             std::_Exit(4);
         worker.join();
+        aicore_invalidate_retired_report(report);
+        if (aicore_report_accepted(report)) std::_Exit(8);
         if (load_register(RegId::FAST_PATH_ENABLE) != REG_SPR_FAST_PATH_CLOSE) std::_Exit(5);
         if (__atomic_load_n(&control.post_close_release, __ATOMIC_ACQUIRE) != AICORE_POST_CLOSE_RELEASE) {
             std::_Exit(6);
@@ -381,76 +339,9 @@ TEST(AicoreRetirement, FillsReleasedOnRejectedGroups) {
     EXPECT_FALSE(null_targets[0]);
 }
 
-// Run one real launch of this runtime's AICore executor and hand back the line
-// it published. `epoch` is what the launch block carries, so these cases drive
-// the production producer rather than a restatement of it.
-//
-// Host threads with ordinary stores: this observes *what* the producer wrote,
-// never when another processor could see it.
-Handshake publish_one_report(uint64_t epoch, CoreType core_type) {
-    Runtime runtime;
-    g_report_epoch = epoch;
-    auto &control = runtime.get_teardown_gates()[0];
-    registers.fill(0);
-    __atomic_store_n(&control.post_close_release, 0U, __ATOMIC_RELEASE);
-    store_register(RegId::FAST_PATH_ENABLE, REG_SPR_FAST_PATH_OPEN);
-    store_register(RegId::DATA_MAIN_BASE, AICPU_IDLE_TASK_ID);
-
-    std::atomic<bool> returned{false};
-    std::thread worker([&] {
-        aicore_execute(&runtime, 0, core_type);
-        returned.store(true, std::memory_order_release);
-    });
-    EXPECT_TRUE(wait_until(
-        [] {
-            return load_register(RegId::COND) == AICORE_IDLE_VALUE;
-        },
-        std::chrono::seconds(5)
-    ));
-    const AicoreExitTarget target =
-        executor_exit_target(reinterpret_cast<uint64_t>(registers.data()), &control, &runtime.get_workers()[0], epoch);
-    EXPECT_EQ(platform_retire_aicore_group(&target, 1, platform_aicore_exit_deadline()), 0);
-    EXPECT_TRUE(wait_until(
-        [&] {
-            return returned.load(std::memory_order_acquire);
-        },
-        std::chrono::seconds(5)
-    ));
-    worker.join();
-    g_report_epoch = 0;
-
-    Handshake published{};
-    std::memcpy(&published, &runtime.get_workers()[0], sizeof(published));
-    return published;
-}
-
-// A native launch stamps its own report, and only that run's epoch accepts it.
-TEST(AicoreReportEpoch, ANativeLaunchStampsTheReportItPublishes) {
-    constexpr uint64_t kEpoch = 0x0000'0000'0000'2a02ULL;
-    const Handshake published = publish_one_report(kEpoch, CoreType::AIC);
-
-    EXPECT_EQ(published.aicore_done, 1u) << "block_idx + 1, unchanged by the stamp";
-    EXPECT_EQ(published.report_epoch, kEpoch);
-    EXPECT_TRUE(aicore_report_accepted(&published, kEpoch));
-    EXPECT_FALSE(aicore_report_accepted(&published, kEpoch + 1)) << "another run must not accept this report";
-}
-
-// A kernel/persistent launch carries 0, writes no stamp, and is accepted on the
-// marker alone — the protocol that predates this change, unchanged.
-TEST(AicoreReportEpoch, AnUnstampedLaunchLeavesTheMarkerProtocolIntact) {
-    const Handshake published = publish_one_report(0, CoreType::AIC);
-
-    EXPECT_EQ(published.aicore_done, 1u);
-    EXPECT_EQ(published.report_epoch, 0u) << "an unstamped launch must write no stamp";
-    EXPECT_TRUE(aicore_report_accepted(&published, 0));
-}
-
-// Pause the production executor at its first register read, after its report
-// but before IDLE. The AICPU must retain EXIT until this same core answers it.
-void check_retirement_before_idle(uint64_t epoch, CoreType core_type, uint32_t retained_cond = AICORE_EXITED_VALUE) {
+void check_retirement_before_idle(CoreType core_type, uint32_t retained_cond = AICORE_EXITED_VALUE) {
     Runtime runtime;
     auto &control = runtime.get_teardown_gates()[0];
-    g_report_epoch = epoch;
     registers.fill(0);
     store_register(RegId::COND, retained_cond);
     g_first_register_paused.store(false, std::memory_order_release);
@@ -468,9 +359,10 @@ void check_retirement_before_idle(uint64_t epoch, CoreType core_type, uint32_t r
             std::chrono::seconds(5)
         ))
         std::_Exit(10);
-    if (!aicore_report_accepted(&runtime.get_workers()[0], epoch)) std::_Exit(11);
-    const AicoreExitTarget target =
-        executor_exit_target(reinterpret_cast<uint64_t>(registers.data()), &control, &runtime.get_workers()[0], epoch);
+    if (!aicore_report_accepted(&runtime.get_workers()[0])) std::_Exit(11);
+    const AicoreExitTarget target = startup_abort_target<AicoreExitTarget>(
+        reinterpret_cast<uint64_t>(registers.data()), &control, &runtime.get_workers()[0]
+    );
     std::atomic<int32_t> rc{-2};
     std::thread retiring([&] {
         rc.store(platform_retire_aicore_group(&target, 1, platform_aicore_exit_deadline()), std::memory_order_release);
@@ -482,13 +374,7 @@ void check_retirement_before_idle(uint64_t epoch, CoreType core_type, uint32_t r
             std::chrono::seconds(2)
         ))
         std::_Exit(13);
-    if (wait_until(
-            [&] {
-                return rc.load(std::memory_order_acquire) != -2;
-            },
-            std::chrono::milliseconds(20)
-        ))
-        std::_Exit(14);
+    if (rc.load(std::memory_order_acquire) != -2) std::_Exit(14);
     if (load_register(RegId::COND) != retained_cond || load_register(RegId::DATA_MAIN_BASE) != AICORE_EXIT_SIGNAL ||
         __atomic_load_n(&control.post_close_release, __ATOMIC_ACQUIRE) != 0)
         std::_Exit(15);
@@ -504,27 +390,19 @@ void check_retirement_before_idle(uint64_t epoch, CoreType core_type, uint32_t r
     retiring.join();
     worker.join();
     if (rc.load(std::memory_order_acquire) != 0 || load_register(RegId::FAST_PATH_ENABLE) != REG_SPR_FAST_PATH_CLOSE ||
-        (target.expected_epoch != 0 ?
-             *target.retired_epoch != epoch :
+        (target.exit_ack != nullptr ?
+             *target.exit_ack != AICORE_EXIT_ACKNOWLEDGED :
              load_register(RegId::COND) != __atomic_load_n(&control.exit_request, __ATOMIC_ACQUIRE)))
         std::_Exit(17);
     std::_Exit(0);
 }
 
-TEST(AicoreFreshnessDeathTest, StampedAicRetiresAfterFailureBeforeIdle) {
-    EXPECT_EXIT(check_retirement_before_idle(42, CoreType::AIC), testing::ExitedWithCode(0), "");
+TEST(AicoreFreshnessDeathTest, AicRetiresAfterFailureBeforeIdle) {
+    EXPECT_EXIT(check_retirement_before_idle(CoreType::AIC), testing::ExitedWithCode(0), "");
 }
 
-TEST(AicoreFreshnessDeathTest, StampedAivRetiresAfterFailureBeforeIdle) {
-    EXPECT_EXIT(check_retirement_before_idle(42, CoreType::AIV), testing::ExitedWithCode(0), "");
-}
-
-TEST(AicoreFreshnessDeathTest, UnstampedAicRetiresAfterFailureBeforeIdle) {
-    EXPECT_EXIT(check_retirement_before_idle(0, CoreType::AIC), testing::ExitedWithCode(0), "");
-}
-
-TEST(AicoreFreshnessDeathTest, UnstampedAivRetiresAfterFailureBeforeIdle) {
-    EXPECT_EXIT(check_retirement_before_idle(0, CoreType::AIV), testing::ExitedWithCode(0), "");
+TEST(AicoreFreshnessDeathTest, AivRetiresAfterFailureBeforeIdle) {
+    EXPECT_EXIT(check_retirement_before_idle(CoreType::AIV), testing::ExitedWithCode(0), "");
 }
 
 }  // namespace
@@ -549,8 +427,6 @@ volatile uint8_t *sim_get_reg_base() {
 uint32_t sim_get_physical_core_id() { return 0; }
 uint32_t get_aicore_profiling_flag() { return 0; }
 ChipSwimlaneActiveHead *get_chip_swimlane_aicore_head() { return nullptr; }
-
-uint64_t get_aicore_report_epoch() { return g_report_epoch; }
 
 // A report can precede this run's first COND write. The retained EXITED is
 // therefore not an acknowledgement when this run's core never answers EXIT.
@@ -632,10 +508,10 @@ TEST(ExitAckFreshnessRegression2520, AnAnswerToThisRequestCanRetireWithoutObserv
 }
 
 TEST(AicoreFreshnessDeathTest, NativeAicBeforeIdleRejectsRetainedNonce0) {
-    EXPECT_EXIT(check_retirement_before_idle(42, CoreType::AIC, AICORE_EXIT_NONCE_0), testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check_retirement_before_idle(CoreType::AIC, AICORE_EXIT_NONCE_0), testing::ExitedWithCode(0), "");
 }
 TEST(AicoreFreshnessDeathTest, NativeAivBeforeIdleRejectsRetainedNonce1) {
-    EXPECT_EXIT(check_retirement_before_idle(42, CoreType::AIV, AICORE_EXIT_NONCE_1), testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check_retirement_before_idle(CoreType::AIV, AICORE_EXIT_NONCE_1), testing::ExitedWithCode(0), "");
 }
 TEST(ExitAckFreshnessRegression2520, CondNonceRejectsEveryOldExitEncodingWithoutAResponder) {
     for (uint32_t old : {AICORE_EXIT_NONCE_0, AICORE_EXIT_NONCE_1, uint32_t(AICORE_EXITED_VALUE)}) {
@@ -653,36 +529,29 @@ TEST(ExitAckFreshnessRegression2520, CondNonceRejectsEveryOldExitEncodingWithout
     }
 }
 
-TEST(AicoreFreshnessDeathTest, UnstampedAicBeforeIdleRejectsRetainedNonce0) {
-    EXPECT_EXIT(check_retirement_before_idle(0, CoreType::AIC, AICORE_EXIT_NONCE_0), testing::ExitedWithCode(0), "");
-}
-TEST(AicoreFreshnessDeathTest, UnstampedAivBeforeIdleRejectsRetainedNonce1) {
-    EXPECT_EXIT(check_retirement_before_idle(0, CoreType::AIV, AICORE_EXIT_NONCE_1), testing::ExitedWithCode(0), "");
-}
-
-TEST(EpochRetirement, SilentOldAckAndLateAckDoNotClose) {
+TEST(GmAckRetirement, InvalidAckAndLateAckDoNotClose) {
     alignas(64) std::array<uint8_t, 65536> regs{};
     AicoreTeardownControl gate{};
-    alignas(64) uint64_t ack = 7;
-    const AicoreExitTarget target{reinterpret_cast<uint64_t>(regs.data()), &gate, &ack, 0x100000007ULL};
+    alignas(64) uint32_t ack = UINT32_MAX;
+    const AicoreExitTarget target{reinterpret_cast<uint64_t>(regs.data()), &gate, &ack};
     platform_init_aicore_regs(target.reg_addr);
     bool released = true;
     EXPECT_EQ(platform_retire_aicore_group(&target, 1, 0, &released), -1);
     EXPECT_FALSE(released);
     EXPECT_EQ(gate.exit_request, 0U);
     EXPECT_EQ(read_reg(target.reg_addr, RegId::FAST_PATH_ENABLE), REG_SPR_FAST_PATH_OPEN);
-    __atomic_store_n(&ack, target.expected_epoch, __ATOMIC_RELEASE);
-    EXPECT_EQ(gate.release_epoch, 0U);
+    __atomic_store_n(&ack, AICORE_EXIT_ACKNOWLEDGED, __ATOMIC_RELEASE);
+    EXPECT_EQ(gate.post_close_release, 0U);
     EXPECT_EQ(read_reg(target.reg_addr, RegId::FAST_PATH_ENABLE), REG_SPR_FAST_PATH_OPEN);
 }
 
-TEST(EpochRetirement, PartialAckOnlyReleasesMatchingCore) {
+TEST(GmAckRetirement, PartialAckOnlyReleasesMatchingCore) {
     alignas(64) std::array<uint8_t, 65536> regs[2]{};
     AicoreTeardownControl gates[2]{};
-    uint64_t ack[2] = {UINT64_MAX, UINT64_MAX - 1};
+    uint32_t ack[2] = {AICORE_EXIT_ACKNOWLEDGED, 0};
     AicoreExitTarget targets[2] = {
-        {reinterpret_cast<uint64_t>(regs[0].data()), &gates[0], &ack[0], UINT64_MAX},
-        {reinterpret_cast<uint64_t>(regs[1].data()), &gates[1], &ack[1], UINT64_MAX}
+        {reinterpret_cast<uint64_t>(regs[0].data()), &gates[0], &ack[0]},
+        {reinterpret_cast<uint64_t>(regs[1].data()), &gates[1], &ack[1]}
     };
     for (auto &t : targets)
         platform_init_aicore_regs(t.reg_addr);
@@ -690,82 +559,28 @@ TEST(EpochRetirement, PartialAckOnlyReleasesMatchingCore) {
     EXPECT_EQ(platform_retire_aicore_group(targets, 2, 0, released), -1);
     EXPECT_TRUE(released[0]);
     EXPECT_FALSE(released[1]);
-    EXPECT_EQ(gates[0].release_epoch, UINT64_MAX);
-    EXPECT_EQ(gates[1].release_epoch, 0U);
+    EXPECT_EQ(gates[0].post_close_release, AICORE_POST_CLOSE_RELEASE);
+    EXPECT_EQ(gates[1].post_close_release, 0U);
     EXPECT_EQ(read_reg(targets[0].reg_addr, RegId::FAST_PATH_ENABLE), REG_SPR_FAST_PATH_CLOSE);
     EXPECT_EQ(read_reg(targets[1].reg_addr, RegId::FAST_PATH_ENABLE), REG_SPR_FAST_PATH_OPEN);
 }
 
-#ifdef SIMPLER_TEST_EPOCH_RETIREMENT
-void check_epoch_runs(CoreType type) {
+#ifdef __linux__
+void check_release_wait(CoreType type) {
     Runtime runtime;
     auto &gate = runtime.get_teardown_gates()[0];
-    auto &ack = runtime.get_workers()[0].retired_epoch;
-    for (uint64_t epoch : {uint64_t(1), uint64_t(1), uint64_t(2), uint64_t(0x100000002ULL), UINT64_MAX, UINT64_MAX}) {
-        registers.fill(0);
-        g_report_epoch = epoch;
-        gate = {};
-        aicore_invalidate_retired_report(&runtime.get_workers()[0]);
-        g_first_register_paused.store(false, std::memory_order_release);
-        g_resume_first_register.store(false, std::memory_order_release);
-        g_pause_first_register.store(true, std::memory_order_release);
-        std::atomic<bool> returned{false};
-        store_register(RegId::FAST_PATH_ENABLE, REG_SPR_FAST_PATH_OPEN);
-        store_register(RegId::DATA_MAIN_BASE, AICORE_EXIT_SIGNAL);
-        std::thread worker([&] {
-            aicore_execute(&runtime, 0, type);
-            returned.store(true, std::memory_order_release);
-        });
-        if (!wait_until(
-                [&] {
-                    return g_first_register_paused.load(std::memory_order_acquire);
-                },
-                std::chrono::seconds(3)
-            ))
-            std::_Exit(36);
-        if (__atomic_load_n(&ack, __ATOMIC_ACQUIRE) != 0) std::_Exit(37);
-        g_resume_first_register.store(true, std::memory_order_release);
-        if (!wait_until(
-                [&] {
-                    return __atomic_load_n(&ack, __ATOMIC_ACQUIRE) == epoch;
-                },
-                std::chrono::seconds(3)
-            ))
-            std::_Exit(31);
-        const AicoreExitTarget target{reinterpret_cast<uint64_t>(registers.data()), &gate, &ack, epoch};
-        if (platform_retire_aicore_group(&target, 1, platform_aicore_exit_deadline()) != 0) std::_Exit(33);
-        if (!wait_until(
-                [&] {
-                    return returned.load(std::memory_order_acquire);
-                },
-                std::chrono::seconds(3)
-            ))
-            std::_Exit(34);
-        worker.join();
-        if (gate.release_epoch != epoch || gate.exit_request != 0) std::_Exit(35);
-    }
-    std::_Exit(0);
-}
-TEST(EpochRetirementDeathTest, AicRetiresAcrossRepeatedAndWideEpochs) {
-    EXPECT_EXIT(check_epoch_runs(CoreType::AIC), testing::ExitedWithCode(0), "");
-}
-TEST(EpochRetirementDeathTest, AivRetiresAcrossRepeatedAndWideEpochs) {
-    EXPECT_EXIT(check_epoch_runs(CoreType::AIV), testing::ExitedWithCode(0), "");
-}
-
-#if defined(__linux__) && defined(SIMPLER_TEST_EPOCH_RETIREMENT)
-void check_epoch_release_wait(CoreType type) {
-    Runtime runtime;
-    auto &gate = runtime.get_teardown_gates()[0];
-    auto &ack = runtime.get_workers()[0].retired_epoch;
-    for (uint64_t epoch : {uint64_t(1), uint64_t(0x100000002ULL), UINT64_MAX}) {
+    auto *report = &runtime.get_workers()[0];
+    const auto target =
+        startup_abort_target<AicoreExitTarget>(reinterpret_cast<uint64_t>(registers.data()), &gate, report);
+    for (int iteration = 0; iteration < 3; ++iteration) {
         registers.fill(0);
         gate = {};
-        g_report_epoch = epoch;
-        aicore_invalidate_retired_report(&runtime.get_workers()[0]);
+        aicore_invalidate_retired_report(report);
         store_register(RegId::FAST_PATH_ENABLE, REG_SPR_FAST_PATH_OPEN);
         store_register(RegId::DATA_MAIN_BASE, AICORE_EXIT_SIGNAL);
-        ReleasePollProbe probe{&ack, epoch};
+        if (!target.exit_ack) gate.exit_request = AICORE_EXIT_NONCE_0;
+        auto *ack = target.exit_ack ? target.exit_ack : get_reg_ptr(target.reg_addr, RegId::COND);
+        ReleasePollProbe probe{ack, target.exit_ack ? AICORE_EXIT_ACKNOWLEDGED : AICORE_EXIT_NONCE_0};
         std::thread worker([&] {
             release_poll_probe = &probe;
             aicore_execute(&runtime, 0, type);
@@ -781,32 +596,37 @@ void check_epoch_release_wait(CoreType type) {
                 }))
                 std::_Exit(51);
             if (probe.returned || probe.visits != visit) std::_Exit(52);
-            if (__atomic_load_n(&ack, __ATOMIC_ACQUIRE) != epoch ||
+            if (__atomic_load_n(ack, __ATOMIC_ACQUIRE) != probe.expected ||
                 load_register(RegId::FAST_PATH_ENABLE) != REG_SPR_FAST_PATH_OPEN)
                 std::_Exit(53);
         };
         // No retirement owner has closed the window or published release.
         await_poll(1);
-        if (__atomic_load_n(&gate.release_epoch, __ATOMIC_ACQUIRE) != 0) std::_Exit(54);
-        // For wide epochs, the wrong value has the same low 32 bits.
-        const uint64_t wrong_epoch = epoch > UINT32_MAX ? uint32_t(epoch) : epoch + 1;
-        __atomic_store_n(&gate.release_epoch, wrong_epoch, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&gate.post_close_release, __ATOMIC_ACQUIRE) != 0) std::_Exit(54);
+        constexpr uint32_t invalid_release = UINT32_MAX;
+        __atomic_store_n(&gate.post_close_release, invalid_release, __ATOMIC_RELEASE);
         probe.resumed = 1;
         probe.changed.notify_all();
         await_poll(2);
-        if (__atomic_load_n(&gate.release_epoch, __ATOMIC_ACQUIRE) != wrong_epoch) std::_Exit(55);
+        if (__atomic_load_n(&gate.post_close_release, __ATOMIC_ACQUIRE) != invalid_release) std::_Exit(55);
 
-        const AicoreExitTarget target{reinterpret_cast<uint64_t>(registers.data()), &gate, &ack, epoch};
         CloseReadbackProbe readback{
-            get_reg_ptr(target.reg_addr, RegId::FAST_PATH_ENABLE), &gate.release_epoch, wrong_epoch
+            get_reg_ptr(target.reg_addr, RegId::FAST_PATH_ENABLE), &gate.post_close_release, invalid_release
         };
         close_readback_probe = &readback;
-        if (platform_retire_aicore_group(&target, 1, platform_aicore_exit_deadline()) != 0) std::_Exit(56);
+        if (target.exit_ack) {
+            if (platform_retire_aicore_group(&target, 1, platform_aicore_exit_deadline()) != 0) std::_Exit(56);
+        } else {
+            write_reg(target.reg_addr, RegId::DATA_MAIN_BASE, AICPU_IDLE_TASK_ID);
+            write_reg(target.reg_addr, RegId::FAST_PATH_ENABLE, REG_SPR_FAST_PATH_CLOSE);
+            (void)read_reg(target.reg_addr, RegId::FAST_PATH_ENABLE);
+            __atomic_store_n(&gate.post_close_release, AICORE_POST_CLOSE_RELEASE, __ATOMIC_RELEASE);
+        }
         close_readback_probe = nullptr;
         if (!readback.observed) std::_Exit(60);
         if (load_register(RegId::FAST_PATH_ENABLE) != REG_SPR_FAST_PATH_CLOSE ||
             load_register(RegId::DATA_MAIN_BASE) != AICPU_IDLE_TASK_ID ||
-            __atomic_load_n(&gate.release_epoch, __ATOMIC_ACQUIRE) != epoch)
+            __atomic_load_n(&gate.post_close_release, __ATOMIC_ACQUIRE) != AICORE_POST_CLOSE_RELEASE)
             std::_Exit(57);
         probe.resumed = 2;
         probe.changed.notify_all();
@@ -821,31 +641,31 @@ void check_epoch_release_wait(CoreType type) {
 }
 #endif
 
-TEST(EpochRetirementDeathTest, AicWaitsForMatchingReleaseAfterAck) {
-#if defined(__linux__) && defined(SIMPLER_TEST_EPOCH_RETIREMENT)
-    EXPECT_EXIT(check_epoch_release_wait(CoreType::AIC), testing::ExitedWithCode(0), "");
+TEST(AicoreRetirementDeathTest, AicWaitsForMatchingReleaseAfterAck) {
+#ifdef __linux__
+    EXPECT_EXIT(check_release_wait(CoreType::AIC), testing::ExitedWithCode(0), "");
 #else
     GTEST_SKIP() << "Requires GNU ld sched_yield wrapping on Linux";
 #endif
 }
-TEST(EpochRetirementDeathTest, AivWaitsForMatchingReleaseAfterAck) {
-#if defined(__linux__) && defined(SIMPLER_TEST_EPOCH_RETIREMENT)
-    EXPECT_EXIT(check_epoch_release_wait(CoreType::AIV), testing::ExitedWithCode(0), "");
+TEST(AicoreRetirementDeathTest, AivWaitsForMatchingReleaseAfterAck) {
+#ifdef __linux__
+    EXPECT_EXIT(check_release_wait(CoreType::AIV), testing::ExitedWithCode(0), "");
 #else
     GTEST_SKIP() << "Requires GNU ld sched_yield wrapping on Linux";
 #endif
 }
 
-// Captured executions reuse the prepared epoch. Hold the real executor after
-// report publication and before it can observe this replay's EXIT.
-void check_replayed_epoch_before_idle(CoreType type) {
+// Hold the executor after report publication but before it can observe EXIT.
+void check_replay_before_idle(CoreType type) {
     Runtime runtime;
-    constexpr uint64_t epoch = 0x100000007ULL;
     auto &gate = runtime.get_teardown_gates()[0];
     auto &report = runtime.get_workers()[0];
-    report.retired_epoch = epoch;
-    g_report_epoch = epoch;
+    const auto target =
+        startup_abort_target<AicoreExitTarget>(reinterpret_cast<uint64_t>(registers.data()), &gate, &report);
     registers.fill(0);
+    if (target.exit_ack != nullptr) *target.exit_ack = AICORE_EXIT_ACKNOWLEDGED;
+    else store_register(RegId::COND, AICORE_EXIT_NONCE_0);
     store_register(RegId::FAST_PATH_ENABLE, REG_SPR_FAST_PATH_OPEN);
     g_first_register_paused.store(false, std::memory_order_release);
     g_resume_first_register.store(false, std::memory_order_release);
@@ -860,33 +680,18 @@ void check_replayed_epoch_before_idle(CoreType type) {
             std::chrono::seconds(5)
         ))
         std::_Exit(41);
-    if (!aicore_report_accepted(&report, epoch)) std::_Exit(42);
-    const AicoreExitTarget target{reinterpret_cast<uint64_t>(registers.data()), &gate, &report.retired_epoch, epoch};
+    if (!aicore_report_accepted(&report)) std::_Exit(42);
+    if (target.exit_ack != nullptr && *target.exit_ack != 0) std::_Exit(44);
     bool released = true;
     const int rc = platform_retire_aicore_group(&target, 1, 0, &released);
-    if (rc != -1 || released || gate.release_epoch != 0 ||
+    if (rc != -1 || released || gate.post_close_release != 0 ||
         load_register(RegId::FAST_PATH_ENABLE) != REG_SPR_FAST_PATH_OPEN)
         std::_Exit(43);
     std::_Exit(0);
 }
-TEST(EpochRetirementDeathTest, ReplayedAicRejectsSameEpochAckBeforeIdle) {
-    EXPECT_EXIT(check_replayed_epoch_before_idle(CoreType::AIC), testing::ExitedWithCode(0), "");
+TEST(AicoreFreshnessDeathTest, ReplayedAicRejectsRetainedAckBeforeIdle) {
+    EXPECT_EXIT(check_replay_before_idle(CoreType::AIC), testing::ExitedWithCode(0), "");
 }
-TEST(EpochRetirementDeathTest, ReplayedAivRejectsSameEpochAckBeforeIdle) {
-    EXPECT_EXIT(check_replayed_epoch_before_idle(CoreType::AIV), testing::ExitedWithCode(0), "");
-}
-
-#endif
-
-TEST(EpochRetirement, MissingEpochAckAddressRejectsBeforeExit) {
-    alignas(64) std::array<uint8_t, 65536> regs{};
-    AicoreTeardownControl gate{};
-    const AicoreExitTarget target{reinterpret_cast<uint64_t>(regs.data()), &gate, nullptr, 7};
-    platform_init_aicore_regs(target.reg_addr);
-    bool released = true;
-    EXPECT_EQ(platform_retire_aicore_group(&target, 1, 0, &released), -1);
-    EXPECT_FALSE(released);
-    EXPECT_EQ(read_reg(target.reg_addr, RegId::DATA_MAIN_BASE), AICPU_IDLE_TASK_ID);
-    EXPECT_EQ(read_reg(target.reg_addr, RegId::FAST_PATH_ENABLE), REG_SPR_FAST_PATH_OPEN);
-    EXPECT_EQ(gate.release_epoch, 0U);
+TEST(AicoreFreshnessDeathTest, ReplayedAivRejectsRetainedAckBeforeIdle) {
+    EXPECT_EXIT(check_replay_before_idle(CoreType::AIV), testing::ExitedWithCode(0), "");
 }

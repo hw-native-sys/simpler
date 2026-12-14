@@ -421,7 +421,6 @@ TEST_F(CalendarFinalizer, DelayedNonLeaderPastEarlyBootstrapTimeoutExitsWithoutP
         hs.physical_core_id = static_cast<uint32_t>(w);
         hs.core_type = w == 0 ? CoreType::AIC : CoreType::AIV;
         hs.aicore_done = 1;
-        hs.report_epoch = kEpoch + 9;
     }
 
     std::atomic<bool> stop_ack{false};

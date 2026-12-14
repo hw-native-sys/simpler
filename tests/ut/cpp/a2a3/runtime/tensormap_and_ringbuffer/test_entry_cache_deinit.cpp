@@ -61,7 +61,7 @@ int32_t platform_retire_aicore_group(
 ) {
     if (current_batch != nullptr) {
         for (size_t i = 0; i < count; ++i) {
-            targets[i].teardown->release_epoch = targets[i].expected_epoch;
+            targets[i].teardown->post_close_release = AICORE_POST_CLOSE_RELEASE;
             released[i] = true;
         }
         return 0;

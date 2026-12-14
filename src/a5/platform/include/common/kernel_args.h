@@ -118,11 +118,7 @@ struct KernelArgs {
     // AICPU args copy makes inline fields write-only).
     uint64_t device_wall_data_base{0};
 
-    // Optional private result address and the actual invocation/report epoch.
-    // Kernel diagnostics-off calls keep the nonzero epoch for packet and Core
-    // identity while publishing no private record (base 0). Program retains its
-    // structured error record. A nonzero base names fully initialized storage
-    // and requires a nonzero epoch; raw legacy no-record calls may use 0/0.
+    // Private result storage is optional. A nonzero base requires a nonzero epoch.
     uint64_t run_result_data_base{0};
     uint64_t run_result_epoch{0};
 
@@ -215,23 +211,17 @@ struct AicoreLaunchArgs {
     // this core's PMU MMIO base. The AICPU reads the same table for its own
     // dispatch windows.
     uint64_t pmu_reg_addrs;
-    // A captured launch reuses this stamp across replays. Zero selects an unstamped report.
-    uint64_t report_epoch;
 };
 
-static_assert(sizeof(AicoreLaunchArgs) == 48, "AicoreLaunchArgs size drift");
+static_assert(sizeof(AicoreLaunchArgs) == 40, "AicoreLaunchArgs size drift");
 
 /**
  * Fill the `AicoreLaunchArgs` fields every architecture shares, from the
  * `KernelArgs` the host already built for the AICPU.
- *
- * The AICPU reads `run_result_epoch` directly. The AICore receives the
- * same stamp through `report_epoch`, even when diagnostics are disabled.
  */
 inline void fill_shared_launch_args(AicoreLaunchArgs &args, const KernelArgs &k_args) {
     args.runtime_args = k_args.runtime_descriptor_bytes == 0 ? reinterpret_cast<uint64_t>(k_args.runtime_args) : 0;
     args.enable_profiling_flag = k_args.enable_profiling_flag;
-    args.report_epoch = k_args.run_result_epoch;
 }
 
 /**
