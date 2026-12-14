@@ -23,6 +23,6 @@
 | 4 | AICPU leader | 向生命周期 CntNotify 的 SET 地址发布下一偶数代 START |
 | 5 | 各 AIC/AIV | 观察 START，按本核日历行等待依赖、完成会合并调用 kernel |
 | 6 | 各 AIC/AIV | 直接完成时发布 credit，延迟完成时在条件结算后发布 credit |
-| 7 | AICPU 与各核 | AICPU 发布本代 EXIT，核经 `Handshake::retired_lifecycle` 回显本代并等释放，各分区仅释放已应答的核 |
+| 7 | AICPU 与各核 | 正常 `Start` 核自推 `EXIT`、自清握手标记并经 `Handshake::retired_lifecycle` 一次刷行自退役（`OneshotMonitor` 在故障/超时时按需补发 `EXIT`，`args_dump`/swimlane 保持监督后发 `EXIT`），各分区仅对已应答核开放 `post_close_release` |
 
 代码入口见 [AICore 日历循环](../../../src/a5/runtime/host_build_graph/aicore/lane_loop.h) 和 [AICPU 生命周期](../../../src/a5/runtime/host_build_graph/aicpu/aicore_lifecycle.cpp)。

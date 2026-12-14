@@ -291,10 +291,15 @@ publishing its startup report, including on replay, and sets it after observing
 EXIT and completing preceding writes.
 
 A5 HBG Calendar cores clear `Handshake::retired_lifecycle` before publishing
-their startup reports. Active cores write back the work-window endpoints
-before polling for EXIT. Each accepted core echoes the observed EXIT word in
-`retired_lifecycle`. AICPU releases only matching cores and skips register
-window closure and readback.
+their startup reports. On normal completion in `Start`, each accepted lane
+derives `EXIT` from `START`, self-clears `aicore_done` and `aicpu_ready`, flushes
+any nonzero work-window endpoints alongside `retired_lifecycle` in one
+writeback, and waits for `post_close_release` without polling for an `EXIT`
+broadcast (AICPU publishes `EXIT` on demand on fault/stall or when
+`args_dump`/chip swimlane uses supervisor supervision, releases only matching
+cores, skips register close/readback, and skips steady-state GM invalidation
+writes when markers are already zero). Rejected lanes withdraw their own
+`aicore_done` before returning.
 
 A2/A3 HBG, A5 TMR and non-calendar A5 HBG use a reserved COND nonce chosen
 to differ from the target physical core's retained value. Those cores complete

@@ -157,16 +157,21 @@ One additional SoC SRAM SET slot carries START and EXIT for all workers in the
 run. Each lane samples the previous lifecycle word, clears
 `Handshake::retired_lifecycle` and both work-window endpoints, then orders
 these stores and its identity before publishing `aicore_done`. A single
-`dcci` writes back the startup report.
+`dcci` writes back the startup report (and AICPU also clears
+`retired_lifecycle` when invalidating a report whose startup markers remained
+nonzero).
 
-Active `Start` lanes flush nonzero `work_start_cycle` and `work_end_cycle`
-before polling EXIT. Each accepted lane, including one that observes EXIT
-before START, echoes the full EXIT word in `retired_lifecycle`, flushes once
-and waits for `post_close_release`. AICPU invalidates the startup markers
-and clears `retired_lifecycle` after releasing each matching lane. Rejected
-lanes acknowledge via `rejected_exit_` and withdraw their own `aicore_done`
-before returning. Non-calendar A5 HBG and A5 TMR keep the COND nonce handshake.
-
+On normal completion in `Start`, each active lane derives its `EXIT` generation
+from `START` (`launch_signal | AICORE_LIFECYCLE_EXIT_BIT`), clears its startup
+handshake markers (`aicore_done`, `aicpu_ready`), writes any nonzero
+`work_start_cycle` and `work_end_cycle` endpoints, and flushes `retired_lifecycle`
+in a single `dcci(CACHELINE_OUT)` before polling `post_close_release`. Each
+pre-start `Retire` lane echoes the observed EXIT word with cleared startup
+markers in `retired_lifecycle`. AICPU releases only matching lanes and skips
+steady-state GM invalidation writes when startup markers are already zero.
+Rejected lanes acknowledge via `rejected_exit_` and withdraw their own
+`aicore_done` before returning. Non-calendar A5 HBG and A5 TMR keep the COND
+nonce handshake.
 After reporting, an active A5 lane can use the discovery interval to prepare
 its local SSBUF context from the launch shape and Host metadata. It invalidates
 the data cache before this preparation. Until START, cached reads must stay
@@ -199,16 +204,48 @@ before the private invocation contexts. Context offsets and the SoC SRAM
 lease count stay unchanged.
 
 After discovery and calendar initialization, the AICPU leader publishes the next
-even generation with a direct store to SET. The AICPU publishes EXIT to the
-same address with the low bit set. If discovery fails, the AICPU first records
+even generation with a direct store to SET. When diagnostic dumps and chip
+swimlane collection are disabled, AICPU partitions skip supervisor sink polling
+and unconditional `EXIT` broadcasts: after any Graph preparation finishes, each
+partition retires directly on its lanes' coherent `Handshake::retired_lifecycle`
+writes while monitoring `lane_error`, Graph preparation failures, and the
+progress watchdog. Each deferred registration or settlement renews the full
+no-progress budget. While other progress signals are quiet, the watchdog checks
+completion credits every sixteenth of that budget. A retiring partition compares
+the sum with the previous scan, initially zero at START. The supervisor polls
+sinks and Graph boundaries directly. When it confirms new credits, it normally
+uses the confirmed total as the next baseline. If a prior scan already saw
+more than the previously confirmed total, some of the new credits may overlap
+that scan. The supervisor then reads the table to distinguish work on the
+newly completed sink from partial work on other sinks. A completion already
+seen by the scan does not restart the timer when the direct poll catches up.
+
+Only progress renews the budget. An unchanged scan leaves the deadline in place.
+At the deadline the watchdog checks credits even if the next probe is not yet
+due. On calendars with deferred tasks, both the supervisor and retiring
+partitions recheck registrations and settlements before reporting a stall.
+Either count can advance after the last poll without adding a DONE credit.
+A change renews the budget at that check.
+With prompt polling, a credit can take up to one probe interval to detect.
+Actual detection time also depends on when the AICPU polls and scans the table.
+
+A partition waiting for its peers before parallel URMA cleanup keeps monitoring
+execution until all partitions arrive or the shared abort deadline expires.
+Only the participant that records the first error in the shared header emits
+the detailed failure diagnostic. A single participant claims responsibility for
+aborting Graph preparation and broadcasting `EXIT`. A peer that has received all
+its acknowledgements can return that error while the owner waits for the Graph
+publication lock. Silent cores stay unreleased past the shared teardown deadline.
+Runs with `args_dump` or chip swimlane enabled retain the supervisor and
+explicit `EXIT` broadcast. If discovery fails, the AICPU first records
 that EXIT generation for each worker without a validated register window. The Host
 upload clears these per-worker slots before launch. A late worker that first
 samples the current EXIT can acknowledge its matching slot and return. The
 run still reports incomplete retirement for those missing windows.
 The lease outlives every worker using it. START and EXIT use CntNotify.
-The supervisor observes the first lane error and requests shutdown for the
-whole run. On hardware, calendar dependency waits observe only their
-dependencies. Lanes sample EXIT in diagnostic waits and at retirement. On
+The supervisor or one-shot monitor observes the first lane error and requests
+shutdown for the whole run. On hardware, calendar dependency waits observe only
+their dependencies. Lanes sample EXIT in diagnostic waits and on abort. On
 runtime-owned Program streams, the host matches the AICPU exception to the
 submitted task and confirms the run's device result before aborting the
 AICore stream. A matched notice stays pending while live readback cannot
@@ -255,7 +292,7 @@ counters. For a calendar containing Graphs, the supervisor observes a
 separate progress counter with one credit per boundary and one per retired
 lane. A single Graph with no boundaries still owes one credit per lane.
 The supervisor also waits for all registered deferred completions to settle.
-Ordinary calendars use sink-completion observation.
+When supervision is enabled, ordinary calendars use sink-completion observation.
 
 The scheduler waits for dependency completion and orders kernel entry after
 observing DONE. A MIX leader can use the barrier before its SSBUF release to

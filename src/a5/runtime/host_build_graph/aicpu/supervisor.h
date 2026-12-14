@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cinttypes>
 #include <cstdint>
@@ -63,11 +64,11 @@ inline uint32_t percounter_read_slot(uint64_t address) {
 inline uint64_t percounter_report_graph_prepare_error(PercounterGraphPrepare &progress, SharedMemoryHeader *header) {
     const uint64_t error = __atomic_load_n(&progress.error, __ATOMIC_ACQUIRE);
     if (error == 0) return 0;
+    if (header != nullptr && !latch_aicore_scheduler_runtime_error(&header->sched_error_code, error)) return error;
     const uint64_t failed = __atomic_load_n(&progress.error_invocation, __ATOMIC_ACQUIRE);
     if (failed == UINT64_MAX) LOG_ERROR("A5 HBG: calendar row assembly failed, code=%" PRIu64, error);
     else if (failed != 0)
         LOG_ERROR("A5 HBG: Graph invocation %" PRIu64 " failed to prepare, code=%" PRIu64, failed - 1, error);
-    if (header != nullptr) (void)latch_aicore_scheduler_runtime_error(&header->sched_error_code, error);
     return error;
 }
 
@@ -209,12 +210,148 @@ inline bool percounter_task_published(const PercounterCounter &counter) {
            counter.completion_notify_target;
 }
 
-inline uint64_t percounter_progress_fingerprint(const CalendarRangeHeader &calendar) {
-    const auto *slots = percounter_calendar_slots(calendar);
-    uint64_t hash = 0xcbf29ce484222325ULL;
-    for (uint32_t i = 0; i < calendar.notify_slots_count; ++i)
-        hash = (hash ^ percounter_read_slot(slots[i])) * 0x100000001b3ULL;
-    return hash;
+// All notification slots start at zero before START. Their low 24 bits only
+// increase during a run, including ordinary DONE and Graph boundary credits.
+// The high defer bits are accounted for separately by registration counts.
+class CalendarProgressWatchdog {
+public:
+    CalendarProgressWatchdog(PercounterControl &control, uint64_t timeout_cycles) :
+        control_(control),
+        timeout_cycles_(timeout_cycles),
+        probe_cycles_(timeout_cycles == 0 ? 0 : std::max<uint64_t>(1, timeout_cycles / 16)) {}
+
+    void reset() { armed_ = false; }
+
+    void confirm_credits(const CalendarRangeHeader &calendar, uint64_t previous, uint64_t current, uint64_t now) {
+        // A prior scan can include partial work on either the newly completed
+        // sink or a different sink. Only the table distinguishes those cases.
+        if (credits_ > previous) {
+            current = read_credits(calendar);
+            last_probe_ = now;
+            if (current == credits_) return;
+        }
+        credits_ = current;
+        reset();
+    }
+
+    bool poll_deferred() {
+        cache_invalidate_range(&control_.async_registered, 2 * sizeof(uint64_t));
+        const uint64_t registered = __atomic_load_n(&control_.async_registered, __ATOMIC_RELAXED);
+        const uint64_t settled = __atomic_load_n(&control_.async_settled, __ATOMIC_RELAXED);
+        const bool changed = registered_ != registered || settled_ != settled;
+        registered_ = registered;
+        settled_ = settled;
+        return changed;
+    }
+
+    uint64_t outstanding() const { return registered_ - settled_; }
+
+    bool stalled(const CalendarRangeHeader &calendar, uint64_t now) {
+        if (!armed_) {
+            armed_ = true;
+            last_progress_ = last_probe_ = now;
+            return false;
+        }
+        // A late poll can put the next probe past the deadline. Check for a
+        // final credit before reporting a stall, even between regular probes.
+        const bool expired = scheduler_watchdog_expired(last_progress_, now, timeout_cycles_);
+        if (!expired && !scheduler_watchdog_expired(last_probe_, now, probe_cycles_)) return false;
+        last_probe_ = now;
+        const uint64_t current = read_credits(calendar);
+        const bool advanced = current != credits_;
+        credits_ = current;
+        // Registration and barrier-only settlement can advance after the last
+        // counter poll without changing any low-bit completion count.
+        if (advanced || (expired && calendar.has_deferred_tasks != 0 && poll_deferred())) {
+            last_progress_ = now;
+            return false;
+        }
+        return expired;
+    }
+
+private:
+    static uint64_t read_credits(const CalendarRangeHeader &calendar) {
+        const auto *slots = percounter_calendar_slots(calendar);
+        uint64_t total = 0;
+        for (uint32_t i = 0; i < calendar.notify_slots_count; ++i)
+            total += percounter_read_slot(slots[i]) & CALENDAR_COUNT_MASK;
+        return total;
+    }
+
+    PercounterControl &control_;
+    const uint64_t timeout_cycles_;
+    const uint64_t probe_cycles_;
+    uint64_t last_progress_{0};
+    uint64_t last_probe_{0};
+    uint64_t credits_{0};
+    uint64_t registered_{0};
+    uint64_t settled_{0};
+    bool armed_{false};
+};
+
+inline void percounter_observe_completion_counts(
+    PercounterControl *control, const CalendarRangeHeader *calendar, uint64_t &resolved, uint64_t &completion_target
+) {
+    resolved = 0;
+    completion_target = 0;
+    if (control == nullptr || calendar == nullptr) return;
+    const uint64_t progress_notify = calendar->progress_notify;
+    if (progress_notify != 0) {
+        completion_target = uint64_t{calendar->boundary_count} + calendar->worker_count;
+        resolved = percounter_read_slot(progress_notify) & CALENDAR_COUNT_MASK;
+        return;
+    }
+    const uint64_t sink_count = control->sink_count;
+    const uint64_t table_count = control->table_task_count;
+    if (sink_count == 0 || table_count == 0 || control->sinks_offset < sizeof(*control) ||
+        control->sinks_offset > control->image_bytes ||
+        sink_count > (control->image_bytes - control->sinks_offset) / sizeof(uint64_t) ||
+        control->counters_offset < sizeof(*control) || control->counters_offset > control->image_bytes ||
+        table_count > (control->image_bytes - control->counters_offset) / sizeof(PercounterCounter)) {
+        return;
+    }
+    completion_target = sink_count;
+    const uint64_t *sinks = scheduler_state_at<uint64_t>(control, control->sinks_offset);
+    const auto *counters = scheduler_state_at<PercounterCounter>(control, control->counters_offset);
+    cache_invalidate_range(sinks, sink_count * sizeof(*sinks));
+    cache_invalidate_range(counters, table_count * sizeof(*counters));
+    while (resolved < completion_target && sinks[resolved] < table_count &&
+           percounter_task_published(counters[sinks[resolved]])) {
+        ++resolved;
+    }
+}
+
+inline uint64_t percounter_check_lane_error(
+    PercounterControl *control, SharedMemoryHeader &header, uint64_t resolved, uint64_t completion_target,
+    const CalendarRangeHeader *calendar = nullptr
+) {
+    cache_invalidate_range(&control->lane_error, sizeof(control->lane_error));
+    const uint64_t error = __atomic_load_n(&control->lane_error, __ATOMIC_ACQUIRE);
+    if (error == 0 || !latch_aicore_scheduler_runtime_error(&header.sched_error_code, error)) return error;
+    if (calendar != nullptr && completion_target == 0) {
+        percounter_observe_completion_counts(control, calendar, resolved, completion_target);
+    }
+    cache_invalidate_range(&control->lane_error_claim, 3 * sizeof(uint64_t));
+    const uint64_t claim = __atomic_load_n(&control->lane_error_claim, __ATOMIC_RELAXED);
+    const uint64_t error_task = __atomic_load_n(&control->lane_error_task, __ATOMIC_RELAXED);
+    const uint64_t detail = __atomic_load_n(&control->lane_error_detail, __ATOMIC_RELAXED);
+    const int64_t task = claim == 2 ? static_cast<int64_t>(error_task) - 1 : -1;
+    LOG_ERROR(
+        "A5 HBG calendar: lane reported error %" PRIu64 "; task=%" PRId64 " detail=%" PRIu64 "; %" PRIu64 " of %" PRIu64
+        " completion credits observed",
+        error, task, detail, resolved, completion_target
+    );
+    return error;
+}
+
+inline int32_t percounter_abort_calendar_run(
+    PercounterControl *control, PercounterGraphPrepare *graph_prepare, SharedMemoryHeader *header, uint64_t error
+) {
+    if (error == 0) return 0;
+    if (graph_prepare != nullptr) calendar_abort_pending_graph_prepare(control, *graph_prepare);
+    (void)latch_aicore_scheduler_runtime_error(&header->sched_error_code, error);
+    const int32_t rc = runtime_status_from_error_code(header->sched_error_code.load(std::memory_order_acquire));
+    return rc != 0 ? rc : -1;
 }
 
 /**
@@ -239,7 +376,7 @@ inline int32_t percounter_settle_run_error(Runtime *runtime, bool check_graph_pr
     auto *control = percounter_control(runtime);
     if (control == nullptr) return 0;
     cache_invalidate_range(&control->lane_error, sizeof(control->lane_error));
-    uint64_t error = control->lane_error;
+    uint64_t error = __atomic_load_n(&control->lane_error, __ATOMIC_ACQUIRE);
     if (error == 0 && check_graph_prepare && valid_calendar_graph_prepare_region(control)) {
         const auto *progress = percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
         error = __atomic_load_n(&progress->error, __ATOMIC_ACQUIRE);
@@ -291,20 +428,10 @@ inline int32_t percounter_supervise(
     uint64_t written_bytes = 0;
     // Published sink counters stay satisfied for the rest of the run.
     uint64_t resolved = 0;
-    uint64_t last_progress = ~uint64_t{0};
-    uint64_t last_progress_cycles = get_sys_cnt_aicpu();
-    // A whole-graph scan costs too much to repeat, so the stall path takes one
-    // fingerprint half a budget after the cheap signals go still and declares
-    // the stall a half budget later if nothing moved. A healthy run pays
-    // nothing: any sink or deferred progress resets both.
-    const uint64_t scan_cycles = timeout_cycles / 2;
-    uint64_t fingerprint = 0;
-    bool scanned = false;
+    uint64_t resolved_credits = 0;
+    CalendarProgressWatchdog watchdog(*control, timeout_cycles);
     uint32_t error_poll_count = 0;
     uint64_t error = 0;
-    uint64_t outstanding = 0;
-    uint64_t registered = 0;
-    uint64_t settled = 0;
     while (true) {
         uint64_t prepared_delta = 0;
         uint64_t written_delta = 0;
@@ -322,33 +449,34 @@ inline int32_t percounter_supervise(
                 break;
             }
         }
+        const uint64_t previous_credits = resolved_credits;
         if (progress_notify != 0) {
             resolved = percounter_read_slot(progress_notify) & CALENDAR_COUNT_MASK;
+            resolved_credits = resolved;
         } else {
-            while (resolved < completion_target && percounter_task_published(counters[sinks[resolved]]))
+            // Independent sinks end distinct chains. Each target includes all
+            // credits previously published on its chain, including prior blocks.
+            while (resolved < completion_target) {
+                const auto &sink = counters[sinks[resolved]];
+                if (!percounter_task_published(sink)) break;
+                resolved_credits += sink.completion_notify_target;
                 ++resolved;
+            }
         }
         const bool sinks_done = resolved >= completion_target;
         // The final sink publication follows every registration allocation.
-        if (sinks_done || error_poll_count == 63) {
-            cache_invalidate_range(&control->async_registered, 2 * sizeof(uint64_t));
-            registered = control->async_registered;
-            settled = control->async_settled;
-            outstanding = registered - settled;
-        }
+        const bool deferred_progress = (sinks_done || error_poll_count == 63) && watchdog.poll_deferred();
         const uint64_t now = get_sys_cnt_aicpu();
-        // A deferred kernel that returned without its condition met shows up in
-        // the registration count before any counter moves, so both are progress.
-        const uint64_t progress = resolved + registered + settled;
-        if (service_args_dump() || prepared_delta != 0 || written_delta != 0 || progress != last_progress) {
-            last_progress = progress;
-            last_progress_cycles = now;
-            scanned = false;
-        }
-        if (!prepare_active && sinks_done && outstanding == 0) {
+        const bool other_progress =
+            service_args_dump() || prepared_delta != 0 || written_delta != 0 || deferred_progress;
+        if (!prepare_active && sinks_done && watchdog.outstanding() == 0) {
             if (timing != nullptr) timing->sinks_observed_cycles = now;
             break;
         }
+        if (resolved_credits != previous_credits) {
+            watchdog.confirm_credits(*calendar, previous_credits, resolved_credits, now);
+        }
+        if (other_progress) watchdog.reset();
         if (++error_poll_count == 64) {
             error_poll_count = 0;
             chip_swimlane_aicpu_poll_self_scheduled_cores(thread_idx, aicpu_thread_count, runtime->get_worker_count());
@@ -357,38 +485,20 @@ inline int32_t percounter_supervise(
                 if (error == 0) error = static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS);
                 break;
             }
-            cache_invalidate_range(&control->lane_error, sizeof(control->lane_error));
-            if (control->lane_error != 0) {
-                error = control->lane_error;
-                cache_invalidate_range(&control->lane_error_claim, 3 * sizeof(uint64_t));
-                const int64_t task =
-                    control->lane_error_claim == 2 ? static_cast<int64_t>(control->lane_error_task) - 1 : -1;
-                LOG_ERROR(
-                    "A5 HBG calendar: lane reported error %" PRIu64 "; task=%" PRId64 " detail=%" PRIu64 "; %" PRIu64
-                    " of %" PRIu64 " completion credits observed",
-                    error, task, control->lane_error_detail, resolved, completion_target
-                );
+            if (const uint64_t lane_err = percounter_check_lane_error(control, *header, resolved, completion_target);
+                lane_err != 0) {
+                error = lane_err;
                 break;
             }
         }
-        if (scheduler_watchdog_expired(last_progress_cycles, now, scan_cycles)) {
-            const uint64_t current = percounter_progress_fingerprint(*calendar);
-            if (!scanned || current != fingerprint) {
-                // Some component moved, so the graph is running and only the
-                // sinks and the deferred counts were still.
-                fingerprint = current;
-                scanned = true;
-                last_progress_cycles = now;
-            } else {
-                // Two scans a half-budget apart saw the same component state.
-                error = static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT);
-                LOG_ERROR(
-                    "A5 HBG calendar: no progress; %" PRIu64 " of %" PRIu64 " completion credits observed, %" PRIu64
-                    " deferred completions outstanding",
-                    resolved, completion_target, outstanding
-                );
-                break;
-            }
+        if (watchdog.stalled(*calendar, now)) {
+            error = static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT);
+            LOG_ERROR(
+                "A5 HBG calendar: no progress; %" PRIu64 " of %" PRIu64 " completion credits observed, %" PRIu64
+                " deferred completions outstanding",
+                resolved, completion_target, watchdog.outstanding()
+            );
+            break;
         }
         if (!prepare_active) SPIN_WAIT_HINT();
     }
@@ -399,10 +509,7 @@ inline int32_t percounter_supervise(
         cache_flush_range(timing, sizeof(*timing));
     }
     if (error == 0) return 0;
-    if (graph_prepare != nullptr) calendar_abort_pending_graph_prepare(control, *graph_prepare);
-    (void)latch_aicore_scheduler_runtime_error(&header->sched_error_code, error);
-    const int32_t rc = runtime_status_from_error_code(header->sched_error_code.load(std::memory_order_acquire));
-    return rc != 0 ? rc : -1;
+    return percounter_abort_calendar_run(control, graph_prepare, header, error);
 }
 
 }  // namespace simpler::percounter

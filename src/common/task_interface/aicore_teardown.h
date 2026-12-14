@@ -34,8 +34,9 @@ static_assert(alignof(AicoreTeardownControl) == 64);
 static_assert(std::is_standard_layout_v<AicoreTeardownControl>);
 static_assert(std::is_trivially_copyable_v<AicoreTeardownControl>);
 
-// The Core publishes the report last. A worker with a retirement target
-// keeps the marker until acknowledged retirement after its final writeback.
+// AICore publishes aicore_done after writing its startup report. Register paths
+// retain it until acknowledged retirement. An accepted A5 HBG Calendar lane
+// clears it before publishing its retirement ACK. A rejected lane withdraws it.
 template <typename Report>
 inline bool aicore_report_accepted(const volatile Report *report) {
     return __atomic_load_n(&report->aicore_done, __ATOMIC_ACQUIRE) != 0;

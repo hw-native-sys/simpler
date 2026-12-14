@@ -317,7 +317,18 @@ void AicoreLifecycle::signal_shutdown_partition(int32_t thread_idx) {
     wmb();
 }
 
-int32_t AicoreLifecycle::finish_shutdown_partition(int32_t thread_idx, Runtime *runtime) {
+void AicoreLifecycle::complete_oneshot_abort() {
+    if (lifecycle_notify_ != nullptr) {
+        publish_aicore_lifecycle_word(lifecycle_notify_, lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT);
+        wmb();
+    }
+    const uint64_t deadline = platform_aicore_exit_deadline();
+    oneshot_teardown_deadline_.store(deadline != 0 ? deadline : uint64_t{1}, std::memory_order_release);
+}
+
+int32_t AicoreLifecycle::finish_shutdown_partition(
+    int32_t thread_idx, Runtime *runtime, RetirePollCallback poll_fn, void *poll_context
+) {
     if (core_count_ <= 0 || aicpu_thread_num_ <= 0 || thread_idx < 0 || thread_idx >= aicpu_thread_num_ ||
         thread_idx >= PLATFORM_MAX_AICPU_THREADS)
         return -SIMPLER_ERROR_INVALID_ARGS;
@@ -332,7 +343,10 @@ int32_t AicoreLifecycle::finish_shutdown_partition(int32_t thread_idx, Runtime *
     bool released[kMaxWorkers]{};
     int32_t rc = 0;
     if (count != 0) {
-        const uint64_t deadline = platform_aicore_exit_deadline();
+        const uint64_t shared_deadline = oneshot_teardown_deadline_.load(std::memory_order_acquire);
+        const uint64_t deadline = shared_deadline != 0 ?
+                                      shared_deadline :
+                                      (poll_fn != nullptr ? UINT64_MAX : platform_aicore_exit_deadline());
         if (lifecycle_notify_ != nullptr) {
             AicoreHandshakeExitTarget hs_targets[kMaxWorkers];
             for (size_t i = 0; i < count; ++i) {
@@ -342,7 +356,8 @@ int32_t AicoreLifecycle::finish_shutdown_partition(int32_t thread_idx, Runtime *
                 };
             }
             rc = platform_retire_calendar_handshake_group(
-                hs_targets, count, lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT, deadline, released
+                hs_targets, count, lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT, deadline, released, poll_fn,
+                poll_context
             );
         } else {
             AicoreExitTarget targets[kMaxWorkers];
@@ -350,7 +365,7 @@ int32_t AicoreLifecycle::finish_shutdown_partition(int32_t thread_idx, Runtime *
                 const int32_t core_id = core_ids[i];
                 targets[i] = {cores_[core_id].reg_addr, &runtime->get_teardown_gates()[core_id]};
             }
-            rc = platform_retire_aicore_group(targets, count, deadline, released);
+            rc = platform_retire_aicore_group(targets, count, platform_aicore_exit_deadline(), released);
         }
     }
     // A missing report cannot prove that its launched core stopped polling GM.
@@ -369,8 +384,10 @@ int32_t AicoreLifecycle::finish_shutdown_partition(int32_t thread_idx, Runtime *
             // This line is already needed for retirement. Save its endpoints
             // here so the finalizer does not fetch every report a second time.
             work_window.add(report->work_start_cycle, report->work_end_cycle);
-            aicore_invalidate_retired_report(report);
-            cache_flush_range(report, sizeof(*report));
+            if (aicore_retired_report_needs_invalidation(report)) {
+                aicore_invalidate_retired_report(report);
+                cache_flush_range(report, sizeof(*report));
+            }
             ++proved;
         } else {
             LOG_ERROR("AICore retirement: core %d not released", core_ids[i]);
@@ -493,11 +510,13 @@ bool AicoreLifecycle::settle_run_diagnostics(Runtime *runtime, bool graph_comple
 void AicoreLifecycle::deinit() {
     pmu_initialized_ = false;
     std::memset(physical_core_ids_, 0, sizeof(physical_core_ids_));
-    handshake_failed_.store(false, std::memory_order_release);
-    retired_core_count_.store(0, std::memory_order_release);
+    handshake_failed_.store(false, std::memory_order_relaxed);
+    oneshot_abort_claimed_.store(false, std::memory_order_relaxed);
+    oneshot_teardown_deadline_.store(0, std::memory_order_relaxed);
     core_count_ = 0;
     aicpu_thread_num_ = 0;
     regs_base_ = 0;
     lifecycle_notify_ = nullptr;
     rejected_exit_ = nullptr;
+    retired_core_count_.store(0, std::memory_order_release);
 }

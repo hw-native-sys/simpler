@@ -283,11 +283,12 @@ type and any startup resets, orders those stores, then publishes
 the payload reads before opening the register window. It resets the separate
 CPU-owned request and release gate before any READY or EXIT.
 
-For a worker with a retirement target, only the retirement owner clears
-`aicore_done` and `aicpu_ready`, after the Core's final writeback, current exit
-acknowledgement and any required window close. The owner publishes those
-clears before serialized reuse. The payload remains available for post-run
-diagnostics.
+On the register paths, the AICPU retirement owner clears `aicore_done` and
+`aicpu_ready` after the core's final writeback, current exit acknowledgement
+and window close. On A5 HBG Calendar, each accepted AICore clears both
+markers before publishing its retirement ACK. AICPU clears any remaining
+markers only on released reports. In both cases the markers are clear before
+serialized reuse and the payload remains available for post-run diagnostics.
 
 An A5 Calendar lane that receives its explicit rejection after discovery has
 no retirement target. It withdraws its own `aicore_done` and writes back the
@@ -312,7 +313,7 @@ unreleased.
 
 #### A5 HBG Calendar exit
 
-In A5 HBG Calendar mode (`lifecycle_notify_ != nullptr`), each core echoes the
+In A5 HBG Calendar mode (`lifecycle_notify_ != nullptr`), each accepted core publishes the
 full EXIT generation in `Handshake::retired_lifecycle`. This word occupies
 offset 40 of the core's 64-byte report line. The 64-bit `work_start_cycle`
 and `work_end_cycle` fields occupy offsets 24 and 32.
@@ -322,24 +323,37 @@ At startup the core clears the ACK and both work-window endpoints.
 before the nonzero `aicore_done` marker. The core writes back the line once
 with `dcci(SINGLE_CACHE_LINE, CACHELINE_OUT)` followed by `dsb(0)`.
 
-After executing work, a `Start` lane writes back any nonzero work-window
-endpoints and waits for the writeback to finish before polling for EXIT.
-Idle lanes retain the zero endpoints from startup. A lane that observes
-EXIT before START skips execution. Each accepted lane stores the observed
-EXIT word in `retired_lifecycle`, writes back the report line, drains the
-writeback and bypass-polls its own `post_close_release`. A rejected lane
-acknowledges through its separate rejection slot.
+On normal completion, a `Start` lane derives `EXIT` directly from its
+observed `START` generation (`launch_signal | AICORE_LIFECYCLE_EXIT_BIT`) without
+polling SoC SRAM for `EXIT`. A pre-start `Retire` lane that observes `EXIT`
+before `START` skips execution and uses the observed `EXIT` word. Before writing
+`retired_lifecycle`, each accepted lane clears `aicpu_ready` and `aicore_done`,
+while any active `Start` lane writes its nonzero work-window endpoints into
+the same line. Each lane then orders these stores before `retired_lifecycle`
+with `OUT_OF_ORDER_STORE_BARRIER()`, writes back the report line once with
+`dcci(SINGLE_CACHE_LINE, CACHELINE_OUT)` and `dsb(0)`, and bypass-polls its own
+`post_close_release`. Idle `Start` lanes retain the `{0, 0}` endpoints from
+startup. A rejected lane acknowledges through its separate rejection slot and
+withdraws its `aicore_done` before returning.
 
-AICPU clears the release gates before START or early EXIT. It broadcasts
-EXIT before calling `platform_retire_calendar_handshake_group`. The helper
-checks each ACK with relaxed atomic loads against the exact broadcast word
-(`lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT` on normal shutdown). Once
+AICPU clears the release gates before `START` or early `EXIT`. When `args_dump`
+and chip swimlane are inactive, AICPU partitions skip supervisor sink polling
+and unconditional `EXIT` broadcasts: `OneshotMonitor` monitors `lane_error`,
+Graph preparation failures, `sched_error_code`, and a two-stage progress
+watchdog during `platform_retire_calendar_handshake_group`, publishing `EXIT` on
+demand (`lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT`) and arming the teardown
+deadline upon fault or stall so waiting peer cores can still retire. Runs with
+`args_dump` or chip swimlane retain supervisor completion polling and explicit
+`EXIT` broadcast. The helper checks each ACK with relaxed atomic loads against
+`lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT` (or the broadcast word). Once
 all cores match or the shared deadline expires, the helper issues
 `std::atomic_thread_fence(std::memory_order_acq_rel)` and `rmb()` once for
-the group. It sets `post_close_release` to 1 with a relaxed atomic store
-for each matching core. Calendar retirement skips register window closure
-and readback. AICPU clears the ACK when invalidating a released report,
-including on startup abort. Unacknowledged cores remain with host recovery.
+the group and sets `post_close_release` to 1 with a relaxed atomic store for
+each matching core. Calendar retirement skips register window closure and
+readback. When a released report has already self-cleared `aicore_done` and
+`aicpu_ready`, AICPU skips dirtying the line; otherwise (fallback or abnormal
+exit) it clears `aicore_done`, `aicpu_ready`, and `retired_lifecycle` before
+flushing. Unacknowledged cores remain with host recovery.
 
 #### COND nonce fallback
 

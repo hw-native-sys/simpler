@@ -126,6 +126,12 @@ struct AicpuExecutor {
     int32_t supervise(Runtime *runtime, int32_t thread_idx);
     // Wait for the supervisor to declare shutdown. Runs on every other thread.
     void await_shutdown(Runtime *runtime, int32_t thread_idx);
+    // Return whether this run can retire directly without supervisor sink polling or EXIT broadcast.
+    bool can_retire_without_supervisor(Runtime *runtime) const;
+    // Materialize any queued graphs and retire this partition directly on AICore self-retire.
+    void run_oneshot_partition(
+        Runtime *runtime, int32_t thread_idx, bool parallel_urma, int32_t *run_rc, int32_t *shutdown_rc
+    );
     // Settle this run's error into the shared header and return the status it
     // then carries. Runs inside snapshot_run_terminal, on the last participant
     // out, which is the first point at which every core has stopped writing:

@@ -188,7 +188,8 @@ int32_t platform_retire_aicore_group(
 // Retires one Calendar-mode partition using each worker's coherent GM
 // `Handshake::retired_lifecycle` word instead of polling per-core COND MMIO.
 // Each core clears `retired_lifecycle` before committing its startup report and
-// flushes `work_window` endpoints before writing the observed `EXIT` generation.
+// flushes work-window endpoints with the ACK derived from START. A worker
+// retired before START acknowledges the observed EXIT generation.
 //
 // Polls each target until `retired_lifecycle == expected_exit_signal` or
 // `deadline` expires, then releases only matching cores via `post_close_release`.
@@ -196,11 +197,19 @@ int32_t platform_retire_aicore_group(
 //
 // `released`, when non-null, receives one flag per target on every return,
 // including rejection. A count above PLATFORM_MAX_CORES is rejected and only
-// PLATFORM_MAX_CORES entries are filled. Return 0 if all targets were released,
-// otherwise -1.
+// PLATFORM_MAX_CORES entries are filled. When `poll_fn` is non-null, it is
+// invoked between poll passes to refresh the deadline (supporting `UINT64_MAX`
+// as an initially unbounded deadline until an abort or watchdog sets one).
+// Return 0 if all targets were released, otherwise -1.
+using AicoreHandshakeRetirePollFn = uint64_t (*)(void *context, size_t remaining, uint64_t current_deadline);
 int32_t platform_retire_calendar_handshake_group(
     const AicoreHandshakeExitTarget *targets, size_t count, uint32_t expected_exit_signal, uint64_t deadline,
     bool *released = nullptr
+);
+
+int32_t platform_retire_calendar_handshake_group(
+    const AicoreHandshakeExitTarget *targets, size_t count, uint32_t expected_exit_signal, uint64_t deadline,
+    bool *released, AicoreHandshakeRetirePollFn poll_fn, void *poll_context
 );
 
 /**

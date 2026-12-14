@@ -12,6 +12,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 #include "common/core_type.h"
@@ -24,6 +25,7 @@ class AicoreLifecycleTestPeer;
 class AicoreLifecycle {
 public:
     using HandshakeIdleCallback = bool (*)(void *context, Runtime *runtime, int32_t tidx, int32_t nthreads);
+    using RetirePollCallback = uint64_t (*)(void *context, size_t remaining, uint64_t current_deadline);
 
     int32_t pre_handshake_init(Runtime *runtime, int32_t aicpu_thread_num, uint64_t regs_base);
     void handshake_partition(
@@ -36,7 +38,18 @@ public:
     int32_t release_partition(Runtime *runtime, int32_t thread_idx, bool start_execution);
     bool uses_lifecycle_broadcast() const { return lifecycle_notify_ != nullptr; }
     void signal_shutdown_partition(int32_t thread_idx);
-    int32_t finish_shutdown_partition(int32_t thread_idx, Runtime *runtime);
+    int32_t finish_shutdown_partition(
+        int32_t thread_idx, Runtime *runtime, RetirePollCallback poll_fn = nullptr, void *poll_context = nullptr
+    );
+    int32_t retired_core_count() const { return retired_core_count_.load(std::memory_order_acquire); }
+    uint64_t oneshot_teardown_deadline() const { return oneshot_teardown_deadline_.load(std::memory_order_acquire); }
+    bool claim_oneshot_abort() {
+        // The owner may wait for Graph publication before arming the teardown deadline.
+        if (oneshot_abort_claimed_.load(std::memory_order_acquire)) return false;
+        bool expected = false;
+        return oneshot_abort_claimed_.compare_exchange_strong(expected, true, std::memory_order_acq_rel);
+    }
+    void complete_oneshot_abort();
     /**
      * Settle every enabled owner's run data, once, if this run proved its cores
      * stopped.
@@ -93,6 +106,8 @@ private:
     uint32_t physical_core_ids_[kMaxWorkers]{};
     ThreadWorkWindow thread_work_windows_[PLATFORM_MAX_AICPU_THREADS]{};
     std::atomic<bool> handshake_failed_{false};
+    std::atomic<bool> oneshot_abort_claimed_{false};
+    std::atomic<uint64_t> oneshot_teardown_deadline_{0};
     // Cores this run proved are no longer executing, counted only after their
     // acknowledged release. A missing startup report supplies no such proof.
     std::atomic<int32_t> retired_core_count_{0};
