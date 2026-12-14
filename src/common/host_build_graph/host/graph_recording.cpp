@@ -575,6 +575,7 @@ bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std
         task.ed_flags = ed_candidate ? ED_FLAG_CANDIDATE : 0;
         task.reserved = 0;
         task.may_defer = source.may_defer;
+        task.phase_anchor = source.phase_anchor;
         task.logical_block_num = source.logical_block_num;
         task.total_required_subtasks = source.total_required_subtasks;
         task.tensor_count = source.tensor_count;

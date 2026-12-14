@@ -92,6 +92,7 @@ struct HostBodyTask {
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
     CalendarArgumentPrefetch prefetch{};
     bool may_defer{false};
+    bool phase_anchor{false};
 };
 
 struct HostGraphTemplate {

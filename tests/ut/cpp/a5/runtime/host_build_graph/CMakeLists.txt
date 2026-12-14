@@ -37,7 +37,7 @@ a5_hbg_case(test_hbg_calendar_scalar_memory.cpp NO_OBJS TIMEOUT 20
     INCLUDES ${SIMPLER_SRC}/a5/platform/sim/aicore
     DEFINES __CPU_SIM)
 
-a5_hbg_case(test_hbg_calendar_phases.cpp NO_OBJS LINK a5_ut_support TIMEOUT 20
+a5_hbg_case(test_hbg_calendar_phases.cpp ORCH TIMEOUT 20
     SOURCES ${A5_HBG_CALENDAR_SOURCES} ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp
         ${HOST_LOG_TEST_SOURCES}
     INCLUDES ${A5_HBG_DIR})

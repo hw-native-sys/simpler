@@ -171,6 +171,7 @@ graph_structure_difference(const HostGraphTemplate &expected, const HostGraphTem
             {id, "has_predicate", before.has_predicate, after.has_predicate},
             {id, "sink", before.sink, after.sink},
             {id, "may_defer", before.may_defer, after.may_defer},
+            {id, "phase_anchor", before.phase_anchor, after.phase_anchor},
             {id, "fanin_count", static_cast<uint64_t>(expected_count), static_cast<uint64_t>(actual_count)},
         };
         for (const auto &field : fields)
@@ -540,12 +541,11 @@ inline int publish_calendar_state(
             sample->cluster_count = cluster_count;
             sample->cache_prepared_prefix = whole_calendar;
             sample->retain_costs = phase.invocation < 0 && !graph.invocations.empty();
-            sample->allow_cross_group_handoffs = phase.allow_cross_group_handoffs;
             if (phase_group != nullptr && phase_group->size > 1 &&
                 std::any_of(phase.tasks.begin(), phase.tasks.end(), calendar_sample_cohort))
                 sample->sample_group = phase_group->group_id;
             sample->key = std::move(key);
-            sample->copy_tasks(phase.tasks);
+            sample->copy_phase(phase);
             cache->training.insert_or_assign(sample->key, initial);
             sample->owns_training = true;
             entry.sample = true;

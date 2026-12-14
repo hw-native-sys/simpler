@@ -49,6 +49,7 @@ struct RecordedSubTask {
     LaneMask active_mask{};
     TaskAttrs task_attrs{};
     bool may_defer{false};
+    bool phase_anchor{false};
     int16_t logical_block_num{1};
     int16_t total_required_subtasks{0};
     size_t total_output_size{0};
@@ -82,6 +83,7 @@ struct RecordedSubTask {
         active_mask = {};
         task_attrs = {};
         may_defer = false;
+        phase_anchor = false;
         logical_block_num = 1;
         total_required_subtasks = 0;
         total_output_size = 0;

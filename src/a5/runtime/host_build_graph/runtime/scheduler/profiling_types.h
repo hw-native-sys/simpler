@@ -170,7 +170,9 @@ enum class PercounterWaitSource : uint32_t {
     HardwareBarrier,
     DeferredCompletion,
     WaitCalendarBarrier,
-    AdvanceCalendarBarrier
+    AdvanceCalendarBarrier,
+    VectorProgress,
+    CubeProgress
 };
 struct PercounterWaitObservation {
     uint64_t begin, ready;
@@ -216,6 +218,19 @@ static_assert(
     std::is_trivially_copyable_v<PercounterL2TaskTiming> && std::is_standard_layout_v<PercounterL2TaskTiming>
 );
 
+// Store adjacent timestamps in the same two Scalar cache lines.
+// A non-window row uses the original event stream and zero bind_begin.
+struct alignas(64) PercounterWindowTiming {
+    PercounterL2TaskTiming row;
+    uint64_t bind_begin, bind_end;
+    // The completion event precedes a separate exit signal, if any.
+    uint64_t signal_end, wait_begin, wait_end;
+};
+static_assert(sizeof(PercounterWindowTiming) == 128);
+static_assert(
+    std::is_trivially_copyable_v<PercounterWindowTiming> && std::is_standard_layout_v<PercounterWindowTiming>
+);
+
 enum class PercounterTaskEventKind : uint32_t {
     RowBegin,
     InputsReady,
@@ -239,6 +254,7 @@ enum class PercounterTaskEventKind : uint32_t {
     SyncAllIssued,
     SyncAllReceived,
     CalendarExitWait,
+    HandoffCubeProgress,
 };
 
 struct PercounterTaskEvent {
@@ -304,7 +320,9 @@ struct alignas(64) PercounterProfileBuffer {
     uint32_t event_committed;
     uint32_t event_dropped;
     uint64_t event_records_offset;
+    uint32_t window_l2;
 };
+static_assert(sizeof(PercounterProfileBuffer) == 128);
 static_assert(
     std::is_trivially_copyable_v<PercounterProfileBuffer> && std::is_standard_layout_v<PercounterProfileBuffer>
 );

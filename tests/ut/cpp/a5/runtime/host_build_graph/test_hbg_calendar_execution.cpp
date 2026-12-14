@@ -79,6 +79,47 @@ TEST(CalendarProfileLayout, EachWorkerReservesOnlyTheSelectedTimingRecordAtTheCa
     }
 }
 
+TEST(CalendarProfileLayout, PlainWriterRequiresCapacityAndPreservesWaitObservation) {
+    PercounterProfileBuffer header{};
+    header.task_capacity = 1;
+    PercounterWindowTiming record{};
+    auto &row = record.row;
+    PercounterTaskEvent events[32]{};
+    uint32_t count = 0;
+    LaneConfig cfg{};
+    cfg.profile_level = 2;
+    cfg.profile_buffer = &header;
+    cfg.profile_task_count = &count;
+    cfg.task_records = &row.timing;
+    cfg.task_events = events;
+    cfg.task_event_capacity = 20;
+    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 1, 0));
+    header.task_capacity = 2;
+    cfg.task_event_capacity = 32;
+    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 2, 0));
+    cfg.task_event_capacity = 20;
+    ASSERT_TRUE(percounter_can_write_plain_l2(cfg, 1, 0));
+    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 1, SIMPLER_DFX_FLAG_SWIMLANE_RECORDED_WINDOW));
+    cfg.task_event_capacity = 19;
+    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 1, 0));
+    cfg.task_event_capacity = 20;
+    const auto entry = percounter_order_entry(17, 2, 3);
+    cfg.profile_row_begin = 10;
+    cfg.profile_wait = {
+        12, 18, static_cast<uint32_t>(PercounterWaitSource::PeriodicCounter) | (3U << WAIT_ROUNDS_SHIFT)
+    };
+    cfg.profile_completion_event = (42ULL << 2) | 3;
+    percounter_commit_plain_l2(cfg, entry, 21, 25, 40);
+    EXPECT_EQ(row.timing.entry, entry);
+    EXPECT_EQ(row.l2_row_begin, 10U);
+    EXPECT_EQ(row.wait.begin, 12U);
+    EXPECT_EQ(row.wait.ready, 18U);
+    EXPECT_EQ(row.wait.detail, cfg.profile_wait.detail);
+    EXPECT_EQ(row.completion_event, cfg.profile_completion_event);
+    EXPECT_EQ(count, 1U);
+    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 1, 0));
+}
+
 TEST(GraphCalendarCache, BucketKeysDistinguishGraphAndSchedulingShape) {
     HostGraphTemplate body{};
     body.tasks = {{1, 1, 1, false, false, false, {11, 0, 0}}, {2, 2, 2, true, true, false, {0, 12, 0}}};
@@ -93,6 +134,9 @@ TEST(GraphCalendarCache, BucketKeysDistinguishGraphAndSchedulingShape) {
     EXPECT_NE(reference, make_bucket_graph_calendar_key(5, 0, make_graph_calendar_signature(body, 3)));
 
     auto changed = body;
+    changed.tasks[1].phase_anchor = true;
+    EXPECT_NE(signature, make_graph_calendar_signature(changed, 4));
+    changed = body;
     changed.tasks[1].kernel_ids[1] = 13;
     EXPECT_NE(signature, make_graph_calendar_signature(changed, 4));
     changed = body;

@@ -41,10 +41,20 @@ inline constexpr uint32_t CALENDAR_COUNT_MASK = 0x00ff'ffff;
 inline constexpr uint32_t CALENDAR_JOIN_LANE_MASK = 3;
 inline constexpr uint32_t CALENDAR_JOIN_RELEASE_ONLY = 1U << 31;
 
+// Table offsets use the 00 tag. In a packed word bits 0..1 are
+// leader + 1 and bit 2 records whether the leader only releases peers.
+inline constexpr uint32_t CALENDAR_JOIN_TAG = 3;
+inline constexpr uint32_t CALENDAR_JOIN_RELEASE = 4;
+inline constexpr uint32_t CALENDAR_JOIN_PAYLOAD_SHIFT = 3;
+inline constexpr uint32_t CALENDAR_JOIN_HIGH_SHIFT = 17;
+inline constexpr uint32_t CALENDAR_JOIN_LOW_LIMIT = 1U << (CALENDAR_JOIN_HIGH_SHIFT - CALENDAR_JOIN_PAYLOAD_SHIFT);
+
 struct CalendarLocalJoin {
     uint32_t arrive[3];    // One-based ordinal on the corresponding cluster lane, zero if absent.
     uint32_t leader_lane;  // Lane ordinal and optional release-only flag.
 };
+
+static_assert(alignof(CalendarLocalJoin) > CALENDAR_JOIN_TAG);
 
 // The producer writes the first line and the defer resolver writes the second.
 struct alignas(64) CalendarTiming {
@@ -154,12 +164,16 @@ enum : uint16_t {
     CALENDAR_EXEC_PREDICATE = 1 << 6,
     CALENDAR_EXEC_FANIN = 1 << 7,
     CALENDAR_EXEC_INPUT_OWNER = 1 << 8,
+    // A Vector follows its sibling or the cluster's Cube exit. A Cube
+    // follows the published Vector barrier position in its own cluster.
     CALENDAR_EXEC_INPUT_FOLLOWER = 1 << 9,
     CALENDAR_EXEC_INLINE_WAIT = 1 << 10,  // The sole wait is stored in this row's dispatch.
     // The next business row is an unconditional synchronized call.
     CALENDAR_EXEC_PREFETCH_SUCCESSOR = 1 << 11,
     CALENDAR_EXEC_ZERO_MIX_DELTA = 1 << 12,
-    CALENDAR_EXEC_PACED_WAIT = 1 << 13,
+    // A row either waits on counters or starts a window, never both.
+    CALENDAR_EXEC_PACED_WAIT = 1 << 13,       // wait_count != 0
+    CALENDAR_EXEC_WINDOW = 1 << 13,           // wait_count == 0
     CALENDAR_EXEC_BARRIER_RECEIVE = 1 << 14,  // MIX entry on receiving lanes. Handoffs omit task timing.
     CALENDAR_EXEC_COMPLETION_BARRIER = 1 << 15,
 };
@@ -192,18 +206,109 @@ struct alignas(16) CalendarExecutionRow {
     // A SyncAll row encodes a wait-table offset and boundary ordinal in the
     // first two words, then the next phase's sequence base and the wait count.
     uint32_t dispatch_and_barriers;  // The aligned binding offset also carries the barrier kinds and release flag.
-    uint32_t mix_delta;              // Join delta, helper begin, or a follower's input owner ordinal.
+    uint32_t mix_delta;              // Join tag or delta, helper begin, or local progress ordinal.
     uint16_t block_index;
     uint16_t block_count;
     uint16_t wait_count;
     uint16_t flags;
 };
 
+// Only auxiliary row ordinals have spare bits above their 28-bit payload.
+// Without CALENDAR_ROW_AUX, a compact join can use the same bits for peer ordinals.
+inline constexpr uint16_t CALENDAR_ROW_AUX =
+    CALENDAR_EXEC_ZERO_MIX_DELTA | CALENDAR_EXEC_FANIN | CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER;
+inline constexpr uint32_t CALENDAR_ROW_COLLECT = 1U << 28;
+inline constexpr uint32_t CALENDAR_ROW_LOCAL_CUBE = 1U << 29;
+inline constexpr uint32_t CALENDAR_ROW_ACTIONS = CALENDAR_ROW_COLLECT | CALENDAR_ROW_LOCAL_CUBE;
+static_assert(UINT32_MAX / sizeof(CalendarExecutionRow) < CALENDAR_ROW_COLLECT);
+
+inline constexpr uint32_t CALENDAR_WINDOW_SIZE = 12;
+
+// Window rows carry at most a 16-bit inline join. Bits 16..19 encode
+// the number of additional calls, below the independent collect actions.
+inline constexpr uint32_t CALENDAR_WINDOW_SHIFT = 16;
+inline constexpr uint32_t CALENDAR_WINDOW_MASK = 15;
+static_assert(CALENDAR_WINDOW_SIZE <= CALENDAR_WINDOW_MASK + 1);
+static_assert((CALENDAR_WINDOW_MASK << CALENDAR_WINDOW_SHIFT) < CALENDAR_ROW_COLLECT);
+
+#if defined(__CCE_AICORE__)
+static inline __aicore__ bool percounter_window_row(const __gm__ CalendarExecutionRow &row) {
+#else
+inline bool percounter_window_row(const CalendarExecutionRow &row) {
+#endif
+    return (row.flags & CALENDAR_EXEC_WINDOW) && !row.wait_count;
+}
+
+// An ordinary same-engine exit can resume window binding at a new
+// hardware entry. A MIX exit prepares the next call individually.
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    inline constexpr bool calendar_can_prepare_successor(CalendarBarrierKind kind) {
+    return kind == CalendarBarrierKind::Cube || kind == CalendarBarrierKind::Vector || kind == CalendarBarrierKind::Mix;
+}
+
+#if defined(__CCE_AICORE__)
+static inline __aicore__ bool
+calendar_resume_window(CalendarBarrierKind kind, bool cube, const __gm__ CalendarExecutionRow &next) {
+#else
+inline bool calendar_resume_window(CalendarBarrierKind kind, bool cube, const CalendarExecutionRow &next) {
+#endif
+    return kind == (cube ? CalendarBarrierKind::Cube : CalendarBarrierKind::Vector) &&
+           (next.flags & CALENDAR_EXEC_BARRIER_RECEIVE) && percounter_window_row(next);
+}
+
+#if defined(__CCE_AICORE__)
+static inline __aicore__ uint32_t calendar_window_length(const __gm__ CalendarExecutionRow &row) {
+#else
+inline uint32_t calendar_window_length(const CalendarExecutionRow &row) {
+#endif
+    if (!percounter_window_row(row)) return 0;
+    return 1 + ((row.mix_delta >> CALENDAR_WINDOW_SHIFT) & CALENDAR_WINDOW_MASK);
+}
+
 #if !defined(__CCE_AICORE__)
+inline bool calendar_can_bind(const CalendarExecutionRow &row) {
+    const uint16_t flags = row.flags;
+    constexpr uint16_t helpers = CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_PREDICATE | CALENDAR_EXEC_FANIN |
+                                 CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER;
+    if ((flags & helpers) || row.wait_count) return false;
+    if (flags & CALENDAR_EXEC_ZERO_MIX_DELTA) return true;
+    const auto word = row.mix_delta;
+    const uint32_t tag = word & CALENDAR_JOIN_TAG;
+    if (!tag) return false;
+    if (word < (1U << CALENDAR_JOIN_PAYLOAD_SHIFT)) return (word & CALENDAR_JOIN_RELEASE) != 0;
+    // A compact follower needs only the leader's ordinal. An ordinary
+    // leader still interprets the arrival list for its two peers.
+    if (!(word & CALENDAR_JOIN_RELEASE) && tag - 1 == (flags & CALENDAR_EXEC_ROLE_MASK)) return false;
+    // A receiver must observe its peer before publishing entry to a
+    // hardware group. Leave combined waits in the normal interpreter.
+    return word <= UINT16_MAX && !(flags & CALENDAR_EXEC_BARRIER_RECEIVE);
+}
+
+// A follower needs one 29-bit leader ordinal. A leader needs the two
+// peer ordinals (14 and 15 bits) in ascending lane order. A zero result
+// requests the original word-aligned table for this row.
+inline uint32_t calendar_inline_join(const CalendarLocalJoin &join, uint32_t lane) {
+    const auto leader = join.leader_lane & CALENDAR_JOIN_LANE_MASK;
+    const bool release_only = (join.leader_lane & CALENDAR_JOIN_RELEASE_ONLY) != 0;
+    const uint32_t tag = (leader + 1) | (release_only ? CALENDAR_JOIN_RELEASE : 0U);
+    if (leader >= PLATFORM_CORES_PER_BLOCKDIM || !join.arrive[leader] || !join.arrive[lane]) return 0;
+    if (lane != leader) {
+        const uint32_t sequence = join.arrive[leader];
+        return sequence < (1U << 29) ? (sequence << CALENDAR_JOIN_PAYLOAD_SHIFT) | tag : 0;
+    }
+    if (release_only) return tag;
+    const uint32_t low = join.arrive[lane == 0 ? 1 : 0];
+    const uint32_t high = join.arrive[lane == 2 ? 1 : 2];
+    if (low >= CALENDAR_JOIN_LOW_LIMIT || high >= (1U << 15)) return 0;
+    return (high << CALENDAR_JOIN_HIGH_SHIFT) | (low << CALENDAR_JOIN_PAYLOAD_SHIFT) | tag;
+}
+
 inline CalendarExecutionRow calendar_resolve_row(CalendarExecutionRow row, uint32_t source, uint32_t binding) {
     row.dispatch_and_barriers += binding;
-    constexpr uint16_t helper = CALENDAR_EXEC_FANIN | CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER;
-    if (row.mix_delta != 0 && (row.flags & helper) == 0) row.mix_delta += source;
+    if (row.mix_delta != 0 && (row.mix_delta & CALENDAR_JOIN_TAG) == 0 && (row.flags & CALENDAR_ROW_AUX) == 0)
+        row.mix_delta += source;
     return row;
 }
 
@@ -261,10 +366,27 @@ static_assert(sizeof(CalendarDispatchLine) == 128);
 
 inline constexpr uint32_t CALENDAR_BARRIER_TAG_MASK = 3;
 inline constexpr uint32_t CALENDAR_BARRIER_EXIT_SHIFT = 2;
-// A MIX producer has an adjacent business row whose only pending input is this release.
+// With no entry, Cube can prefetch the next binding across its MIX exit.
 inline constexpr uint32_t CALENDAR_CUBE_LATE_RELEASE = 1U << 4;
+// With an entry tag, the same bit encodes a preceding MIX wait. Both
+// cases allow speculative prefetch. The next row determines permission.
+inline constexpr uint32_t CALENDAR_MIX_PREFIX = 1U << 4;
+// A pure Cube publishes its local row ordinal after returning from the call.
+inline constexpr uint32_t CALENDAR_CUBE_PROGRESS = 1U << 5;
+// On Vector lanes bit 5 qualifies the prefix as a Vector generation.
+inline constexpr uint32_t CALENDAR_VECTOR_PREFIX = 1U << 5;
+// On a Vector with no prefix this bit marks a passive hardware arrival.
+inline constexpr uint32_t CALENDAR_VECTOR_LOOKAHEAD = 1U << 5;
+inline constexpr uint32_t CALENDAR_RELAY_SLOT_SHIFT = 30;
+inline constexpr uint32_t CALENDAR_RELAY_PREFIX_SLOT = 0;
+inline constexpr uint32_t CALENDAR_RELAY_ENTRY_SLOT = 1;
+inline constexpr uint32_t CALENDAR_RELAY_EXIT_SLOT = 2;
+// On a Vector follower the untagged ordinal still names its sibling.
+// The top two bits of an image row ordinal are always free.
+inline constexpr uint32_t CALENDAR_CUBE_EXIT_TOKEN = CALENDAR_RELAY_EXIT_SLOT << CALENDAR_RELAY_SLOT_SHIFT;
+static_assert(UINT32_MAX / sizeof(CalendarExecutionRow) < (1U << CALENDAR_RELAY_SLOT_SHIFT));
 inline constexpr uint32_t CALENDAR_DISPATCH_OFFSET_MASK = ~(static_cast<uint32_t>(alignof(CalendarDispatch)) - 1);
-static_assert((CALENDAR_DISPATCH_OFFSET_MASK & CALENDAR_CUBE_LATE_RELEASE) == 0);
+static_assert((CALENDAR_DISPATCH_OFFSET_MASK & (CALENDAR_CUBE_LATE_RELEASE | CALENDAR_CUBE_PROGRESS)) == 0);
 
 #if defined(__CCE_AICORE__)
 __aicore__
@@ -281,6 +403,20 @@ __aicore__
     if (tag == 2) return cube ? CalendarBarrierKind::Cube : CalendarBarrierKind::Vector;
     if (tag == 3) return cube == entry ? CalendarBarrierKind::VectorToMix : CalendarBarrierKind::CubeToMix;
     return CalendarBarrierKind::None;
+}
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    inline constexpr bool calendar_has_prefix(uint32_t barriers, bool cube) {
+    return (barriers & CALENDAR_MIX_PREFIX) && (!cube || (barriers & CALENDAR_BARRIER_TAG_MASK));
+}
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    inline constexpr bool calendar_can_defer_mix_exit(uint32_t barriers, bool cube, bool peer_release) {
+    return !(barriers & CALENDAR_BARRIER_TAG_MASK) && !calendar_has_prefix(barriers, cube) && !peer_release;
 }
 
 struct CalendarExecutionExtra {

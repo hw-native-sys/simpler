@@ -40,7 +40,13 @@ struct CalendarRowProtocol {
     bool entry_barrier{false};
     bool exit_barrier{false};
     bool late_exit_acquire{false};
+    bool follower_can_probe{false};
     int32_t handoff_source{-1};
+    int32_t partial_prefix{-1};
+    int32_t partial_entry{-1};
+    int32_t partial_exit{-1};
+    int32_t relay_source{-1};
+    int32_t collect_cube{-1};
 };
 
 struct CalendarEventLayout {
@@ -341,20 +347,44 @@ inline bool replay_calendar_events(
             if (execution != nullptr) {
                 const auto &signals = execution->protocol[i];
                 if (signals.entry_barrier) {
-                    graph.link(previous_retire, events.entry_barrier);
-                    protocol_gate = events.entry_barrier;
+                    protocol_gate = signals.partial_entry < 0 ? events.entry_barrier :
+                                                                task_events[signals.partial_entry].exit_barrier;
+                    if (signals.partial_prefix >= 0) {
+                        const auto prefix = task_events[signals.partial_prefix].exit_barrier;
+                        graph.link(previous_retire, prefix);
+                        graph.link(prefix, protocol_gate, costs.barrier_entry_cycles);
+                    } else {
+                        graph.link(previous_retire, protocol_gate);
+                    }
                 } else if (signals.handoff_source >= 0) {
                     const auto source = static_cast<uint32_t>(signals.handoff_source);
                     if (source >= id) return false;
                     protocol_gate = task_events[source].exit_barrier;
                 }
                 graph.link(protocol_gate, ready, protocol_gate == initial ? 0 : costs.barrier_entry_cycles);
+                if (signals.relay_source >= 0)
+                    graph.link(task_events[signals.relay_source].exit_barrier, ready, costs.barrier_entry_cycles);
+                if (signals.collect_cube >= 0) {
+                    // All sending Cubes already depend on the original Vector
+                    // gate. Only the portion after that gate waits for their
+                    // completion, never the gate itself.
+                    const auto producer = static_cast<uint32_t>(signals.collect_cube);
+                    if (producer >= tasks.size() || tasks[producer].fanin_count != 1) return false;
+                    const auto source = tasks[producer].fanin_ids[0];
+                    const auto output = task_events[producer].output;
+                    if (signals.partial_prefix == source) graph.link(output, protocol_gate, costs.barrier_entry_cycles);
+                    else if (signals.partial_entry == source) graph.link(output, ready, costs.barrier_entry_cycles);
+                    else if (signals.partial_exit == source) graph.link(output, retire, costs.barrier_entry_cycles);
+                    else return false;
+                }
                 graph.link(pending_exit, ready);
                 pending_exit = initial;
                 if (signals.exit_barrier) {
-                    graph.link(occupancy_end, events.exit_barrier, costs.barrier_exit_cycles);
-                    if (signals.late_exit_acquire) pending_exit = events.exit_barrier;
-                    else graph.link(events.exit_barrier, retire);
+                    const auto release =
+                        signals.partial_exit < 0 ? events.exit_barrier : task_events[signals.partial_exit].exit_barrier;
+                    graph.link(occupancy_end, release, costs.barrier_exit_cycles);
+                    if (signals.late_exit_acquire) pending_exit = release;
+                    else graph.link(release, retire);
                 }
                 graph.link(occupancy_end, events.output, row_duration.defer_tail_cycles);
                 graph.link(events.output, events.done, costs.done_publish_cycles);
@@ -378,6 +408,12 @@ inline bool replay_calendar_events(
                     return false;
                 if (input_owner != i) {
                     if (assignment.count != 0) return false;
+                    if (execution != nullptr && !execution->protocol[i].follower_can_probe) {
+                        // Observe the release after both local arrival and owner publication.
+                        graph.link(arrival, ready, costs.mix_follower_observe_cycles);
+                        graph.link(input_releases[input_owner], ready, costs.mix_follower_observe_cycles);
+                        continue;
+                    }
                     const bool summarized = waits.summarized_fanins[id];
                     const size_t done = summarized ? events.wait_gate : task_events[waits.task_fanins[id][0]].done;
                     graph.add_follower({arrival, input_releases[input_owner], done, summarized}, ready);

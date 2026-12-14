@@ -85,6 +85,8 @@ const char *task_event_name(PercounterTaskEventKind kind) {
         return "handoff_signal_barrier";
     case PercounterTaskEventKind::HandoffRelayBarrier:
         return "handoff_relay_barrier";
+    case PercounterTaskEventKind::HandoffCubeProgress:
+        return "handoff_cube_progress";
     case PercounterTaskEventKind::HandoffMixArrival:
         return "handoff_mix_arrival";
     case PercounterTaskEventKind::HandoffSpillRow:
@@ -116,6 +118,12 @@ void append_wait_observation(std::ostringstream &output, const PercounterWaitObs
         break;
     case PercounterWaitSource::DirectCounter:
         name = "direct_cnt_notify";
+        break;
+    case PercounterWaitSource::CubeProgress:
+        name = "ssbuf_cube_progress";
+        break;
+    case PercounterWaitSource::VectorProgress:
+        name = "ssbuf_vector_progress";
         break;
     case PercounterWaitSource::MixRelease:
         name = "ssbuf_mix_release";
@@ -218,8 +226,9 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
                 append_wait_observation(task_events, l2->wait, barrier ? timing->start : timing->dispatch);
         }
         if (skipped_wait != nullptr) append_wait_observation(task_events, *skipped_wait, event.cycles);
-        if (event.kind >= PercounterTaskEventKind::HandoffLoadBinding &&
-            event.kind <= PercounterTaskEventKind::HandoffMixArrival) {
+        if ((event.kind >= PercounterTaskEventKind::HandoffLoadBinding &&
+             event.kind <= PercounterTaskEventKind::HandoffMixArrival) ||
+            event.kind == PercounterTaskEventKind::HandoffCubeProgress) {
             if (event.detail < event.cycles) throw std::runtime_error("invalid calendar handoff function interval");
             task_events << ",\"end_cycles\":" << event.detail;
         }
@@ -261,6 +270,15 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
             emit_task_event(
                 worker, {task.kernel_end, task.entry, task.start, PercounterTaskEventKind::KernelEnd}, &task, l2
             );
+            // A named HWTS wait is the sole input check. Its exact interval
+            // is already present in the row, including a late MIX acquire.
+            if (l2 != nullptr &&
+                (l2->wait.detail == static_cast<uint32_t>(PercounterWaitSource::WaitCalendarBarrier) ||
+                 l2->wait.detail == static_cast<uint32_t>(PercounterWaitSource::AdvanceCalendarBarrier))) {
+                emit_task_event(
+                    worker, {l2->wait.begin, task.entry, l2->wait.ready, PercounterTaskEventKind::HandoffWaitBarrier}
+                );
+            }
             if (l2 != nullptr && l2->completion_event != 0) {
                 emit_task_event(
                     worker, {l2->completion_event >> 2, task.entry, l2->completion_event & 1U,
@@ -271,6 +289,25 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
         if (capture_scalar) {
             for (const auto &task : read_records<PercounterTaskTiming>(owner, task_offset, header.task_committed))
                 emit_task(task, nullptr);
+        } else if (header.window_l2) {
+            if (uint64_t{header.task_committed} * sizeof(PercounterWindowTiming) > layout.task_record_stride)
+                throw std::runtime_error("invalid window L2 timing count");
+            for (const auto &t : read_records<PercounterWindowTiming>(owner, task_offset, header.task_committed)) {
+                emit_task(t.row.timing, &t.row);
+                if (t.bind_begin == 0) continue;
+                const auto key = t.row.timing.entry;
+                emit_task_event(worker, {t.bind_begin, key, t.bind_end, PercounterTaskEventKind::HandoffLoadBinding});
+                if (t.wait_begin) {
+                    if (t.signal_end)
+                        emit_task_event(
+                            worker, {t.row.completion_event >> 2, key, t.signal_end,
+                                     PercounterTaskEventKind::HandoffSignalBarrier}
+                        );
+                    emit_task_event(
+                        worker, {t.wait_begin, key, t.wait_end, PercounterTaskEventKind::HandoffWaitBarrier}
+                    );
+                }
+            }
         } else {
             for (const auto &row : read_records<PercounterL2TaskTiming>(owner, task_offset, header.task_committed))
                 emit_task(row.timing, &row);

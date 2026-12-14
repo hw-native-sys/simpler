@@ -7,7 +7,9 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""An ordinary synchronous remote waiter remains behind the Graph that publishes its peer signal."""
+"""Cross-rank publications must stay reachable from synchronous waiters."""
+
+import json
 
 import pytest
 import torch
@@ -26,11 +28,11 @@ pytestmark = [
 ]
 
 
-def compile_phase_anchor(platform):
+def compile_phase_anchor(platform, entry="aicpu_orchestration_entry"):
     spec = {
         "orchestration": {
             "source": str(HERE / "kernels/orchestration/phase_anchor.cpp"),
-            "function_name": "aicpu_orchestration_entry",
+            "function_name": entry,
             "signature": [D.INOUT, D.INOUT, D.SCALAR, D.SCALAR],
         },
         "incores": [
@@ -42,14 +44,71 @@ def compile_phase_anchor(platform):
             }
         ],
     }
+    if entry != "aicpu_orchestration_entry":
+        for func_id, kind in enumerate(("aic", "aiv"), 1):
+            spec["incores"].append(
+                {
+                    "func_id": func_id,
+                    "source": str(HERE / "kernels/wave_join.cpp"),
+                    "core_type": kind,
+                    "signature": [],
+                }
+            )
+    if entry in ("cube_collect_entry", "cube_exit_entry"):
+        spec["incores"].append({**spec["incores"][0], "func_id": 3, "core_type": "aic"})
     return compile_chip_callable_spec(
-        spec, platform, "host_build_graph", (str(HERE), platform, "phase_anchor", _pto_isa_compile_cache_token())
+        spec, platform, "host_build_graph", (str(HERE), platform, "phase_anchor", entry, _pto_isa_compile_cache_token())
     )
 
 
 @l3_case
 def test_graph_phase_anchor_peer_wait_cold_and_hot(st_platform, st_device_ids):
-    callable_ = compile_phase_anchor(st_platform)
+    # Reuse one domain across the cold and trained Graph calendars.
+    _run_peer_wait(st_platform, st_device_ids, compile_phase_anchor(st_platform), rounds=6)
+
+
+@l3_case
+@pytest.mark.platforms(["a5"])
+@pytest.mark.parametrize(
+    "entry,waiter,sender,producer,reader",
+    [
+        ("vector_wave_entry", 2, 4, 2, 3),
+        ("graph_wave_entry", 2, 4, 2, 3),
+        ("cube_collect_entry", 3, 6, 3, 4),
+        ("cube_exit_entry", 4, 8, 7, 8),
+    ],
+)
+def test_full_vector_wave_allows_independent_peer_publication(
+    st_platform, st_device_ids, tmp_path, entry, waiter, sender, producer, reader
+):
+    callable_ = compile_phase_anchor(st_platform, entry)
+    _run_peer_wait(st_platform, st_device_ids, callable_, rounds=1, capture=tmp_path)
+
+    # Compare only timestamps from the same device. An early peer can
+    # release one waiter before that rank has entered its own sender.
+    overlaps = []
+    for rank in range(2):
+        (path,) = (tmp_path / f"rank_{rank}").rglob("chip_swimlane_records.json")
+        rows = json.loads(path.read_text())["aicore_tasks"]
+
+        # The low word holds the local index for both ordinary and Graph tasks.
+        by_task = {}
+        for row in rows:
+            by_task.setdefault(row[1] & 0xFFFFFFFF, []).append(row)
+
+        # In the MIX case only the Cube role of block zero polls the peer.
+        wait_rows = [row for row in by_task[waiter] if row[6] == 0]
+        if entry == "cube_exit_entry":
+            clusters = by_task[0][0][7]
+            wait_rows = [row for row in wait_rows if row[0] < clusters]
+        (wait_end,) = [row[4] for row in wait_rows]
+        send_start = min(row[3] for row in by_task[sender] if row[6] < 2)
+        overlaps.append(send_start < wait_end)
+        assert min(row[3] for row in by_task[reader]) >= max(row[4] for row in by_task[producer])
+    assert any(overlaps)
+
+
+def _run_peer_wait(st_platform, st_device_ids, callable_, *, rounds, capture=None):
     worker = Worker(
         level=3,
         platform=st_platform,
@@ -86,11 +145,16 @@ def test_graph_phase_anchor_peer_wait_cold_and_hot(st_platform, st_device_ids):
                 )
                 args.add_scalar(domain.device_context(rank))
                 args.add_scalar(rank)
-                orch.submit_next_level(handle, args, CallConfig(), worker=rank)
+                config = CallConfig()
+                if capture is not None:
+                    folder = capture / f"rank_{rank}"
+                    folder.mkdir()
+                    config.output_prefix = str(folder)
+                    config.enable_chip_swimlane = 2
+                    config.calendar_pgo_mode = "disabled"
+                orch.submit_next_level(handle, args, config, worker=rank)
 
-        # Keep the callable, domain and inputs stable across the cold and PGO
-        # rounds so the hot path can use the trained phase membership.
-        for _ in range(6):
+        for _ in range(rounds):
             for result in results:
                 result.zero_()
             worker.submit(orchestrate, config=CallConfig()).wait(timeout=30)

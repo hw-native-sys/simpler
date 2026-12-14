@@ -104,6 +104,7 @@ struct GraphSubTask {
     // predicates live in their own array rather than inline.
     uint16_t predicate_slot;
     uint8_t may_defer;
+    uint8_t phase_anchor;  // External ordering constraint for the Host calendar planner.
     int32_t tensor_count;
     int32_t scalar_count;
     int32_t total_output_size;

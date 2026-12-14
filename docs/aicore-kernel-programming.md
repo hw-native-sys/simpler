@@ -233,13 +233,16 @@ Calling `get_async_ctx` without enabling deferred completion reports
 
 ### External ordering constraints on A5 HBG
 
-Ordinary tasks that depend on ordering outside the local DAG (for example,
-publishing or synchronously polling a remote signal) must use
-`args.launch_spec.set_phase_anchor(true)`. The Host preserves their submitted
-position relative to Graph invocations in cold and trained calendars.
-This attribute is independent of deferred completion and does not order
-tasks within the same phase; express local dependencies using DAG edges.
-Tasks recorded inside a Graph already remain inside that invocation.
+Set `args.launch_spec.set_phase_anchor(true)` on tasks that publish or wait
+for a remote signal, including tasks recorded inside a Graph. Mark both ends
+when the local DAG cannot express their ordering. In a phase with an anchor,
+the planner keeps partial barriers justified by DAG dependencies and skips
+optional waits between independent branches. This includes collecting Cube
+returns across Vector lanes and aligning a Cube exit with an unrelated MIX.
+For ordinary tasks the anchor also preserves submission order relative to
+Graph invocations in cold and trained calendars. Use DAG edges for local
+dependencies. A synchronous task can need an anchor even when `may_defer`
+is false.
 
 ### Logical vs physical block_dim
 

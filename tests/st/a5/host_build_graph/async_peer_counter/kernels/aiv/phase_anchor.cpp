@@ -19,6 +19,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     auto *comm = reinterpret_cast<__gm__ const CommContext *>(args[2]);
     const uint32_t rank = static_cast<uint32_t>(args[3]);
     const int64_t role = args[4];
+    const int32_t block = get_block_idx(args);
     const uint64_t start = now();
     if (role == 0) {
         // Pre-computation gives the placer an earlier phase with free lanes.
@@ -26,14 +27,15 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
         return;
     }
     if (role == 1) {
+        if (block >= 2) return;
         uint64_t remote = 0;
         if (peer_region(comm, rank, reinterpret_cast<uint64_t>(signal), kSignalWords * sizeof(int32_t), &remote))
-            send_notification(reinterpret_cast<__gm__ int32_t *>(remote), 1, pto::comm::NotifyOp::Set);
+            send_notification(reinterpret_cast<__gm__ int32_t *>(remote), 1, pto::comm::NotifyOp::AtomicAdd);
         return;
     }
-    // A bounded synchronous wait, not a defer_wait registration. Without
-    // the Graph publication on the peer it must fail rather than hang CI.
-    while (signal_value(signal) != 1) {
+    if (block != 0) return;
+    // A missing publication must fail the synchronous wait without hanging CI.
+    while (signal_value(signal) < 1) {
         if (now() - start >= 1000 * ticks_per_ms()) {
             *result = -1;
             flush_line(result);
