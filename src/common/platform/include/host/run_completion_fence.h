@@ -618,9 +618,8 @@ private:
             if (!SIMPLER_HOST_STRACE || !unified_log_host_span_enabled()) return;
             char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
             const int size = std::snprintf(
-                attrs, sizeof(attrs), "f=%p e=%p s=%p role=%zu ep=%llu gen=%llu disp=%llu slot=%u",
+                attrs, sizeof(attrs), "f=%p e=%p s=%p role=%zu gen=%llu disp=%llu slot=%u",
                 static_cast<const void *>(this), event, stream, static_cast<size_t>(role),
-                static_cast<unsigned long long>(identity_.run_epoch),
                 static_cast<unsigned long long>(identity_.generation),
                 static_cast<unsigned long long>(identity_.dispatch_id), identity_.pipeline_slot
             );
@@ -640,9 +639,8 @@ private:
             char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
             const int size = std::snprintf(
                 attrs, sizeof(attrs),
-                "f=%p e=%p role=%zu ep=%llu gen=%llu disp=%llu slot=%u op=%s rc=%d c=%d cache=%u owner=%d",
+                "f=%p e=%p role=%zu gen=%llu disp=%llu slot=%u op=%s rc=%d c=%d cache=%u owner=%d",
                 static_cast<const void *>(this), boundary(role).event, static_cast<size_t>(role),
-                static_cast<unsigned long long>(identity_.run_epoch),
                 static_cast<unsigned long long>(identity_.generation),
                 static_cast<unsigned long long>(identity_.dispatch_id), identity_.pipeline_slot, operation, rc,
                 complete ? 1 : 0, cached, owner ? 1 : 0

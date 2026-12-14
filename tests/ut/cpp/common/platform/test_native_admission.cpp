@@ -1318,11 +1318,13 @@ TEST_F(NativeAdmissionTest, ReusedSlotReleasesCallerBorrowOnlyAfterItsOwnBoundar
                     45
                 );
                 require(runner.caller_buffer_borrow_count() == 0 && runner.caller_buffer_retained_count() == 0, 7);
+                require(
+                    actual_state()->active_execution->prepared->boundary_completion ==
+                        RunCompletionFence::Completion::Complete,
+                    10
+                );
                 require(healthy.wait_until(ChipRun::Deadline::max()), 8);
                 require(worker.native_runs_.empty() && runner.reservations() == 0, 9);
-                // A's completed proof remains in the ledger when its slot is
-                // reused, while the caller allocation remains alive for B.
-                require(runner.observed_run_boundaries(first_identity) == RunCompletionFence::Completion::Complete, 10);
                 require(runner.caller_buffer_count() == 1, 11);
 
                 control().events_complete = false;
@@ -1336,13 +1338,13 @@ TEST_F(NativeAdmissionTest, ReusedSlotReleasesCallerBorrowOnlyAfterItsOwnBoundar
                 require(second_identity.run_epoch != first_identity.run_epoch, 15);
                 require(second_identity.dispatch_id != first_identity.dispatch_id, 16);
                 require(runner.boundary_events(second_identity) == first_events, 17);
-                require(runner.observed_run_boundaries(first_identity) == RunCompletionFence::Completion::Complete, 42);
-                require(runner.observed_run_boundaries(second_identity) == RunCompletionFence::Completion::Pending, 43);
+                const auto &boundary = failed_state->active_execution->prepared->boundary_completion;
+                require(boundary == RunCompletionFence::Completion::Pending, 43);
                 require(runner.caller_buffer_borrow_count() == 1, 18);
                 const size_t observer_cursor = control().observed_streams.size();
                 require(!failed.done(), 19);
                 require(!failed_state->physical_complete && !failed_state->execution_retired, 20);
-                require(runner.observed_run_boundaries(second_identity) == RunCompletionFence::Completion::Pending, 21);
+                require(boundary == RunCompletionFence::Completion::Pending, 21);
                 require(free_refused(), 22);
 
                 control().events_complete = own_complete;
@@ -3165,6 +3167,75 @@ TEST_F(NativeAdmissionTest, EarlyPrepareFailureDoesNotBlockTheNormalRunCompositi
     EXPECT_EQ(runner.workspace_live_consumers(), 0u);
 }
 
+class BoundaryRunner : public FencedCompletionRunner {
+public:
+    using Runner::arm_run_fence;
+    using Runner::poll_run_fence;
+    using Runner::record_run_boundary;
+    using Runner::retire_run_fence;
+};
+
+TEST_F(NativeAdmissionTest, BoundaryObservationStaysWithTheExecutionAcrossFenceReuse) {
+    BoundaryRunner runner;
+    using Role = RunCompletionFence::StreamRole;
+    using Completion = RunCompletionFence::Completion;
+    Runtime runtime;
+    const NativeRunIdentity identity{1, 1, 1, 0};
+    Runner::PreparedExecution first(identity, runtime, CallConfig{}, 0);
+    Runner::PreparedExecution next(identity, runtime, CallConfig{}, 0);
+    int cpu, core;
+    const auto arm = [&](auto &execution) {
+        execution.streams = {&cpu, &core};
+        ASSERT_EQ(runner.arm_run_fence(execution), 0);
+        ASSERT_EQ(runner.record_run_boundary(execution, Role::Aicpu), 0);
+        ASSERT_EQ(runner.record_run_boundary(execution, Role::Aicore), 0);
+    };
+    arm(first);
+    control().events_complete = true;
+    ASSERT_EQ(runner.poll_run_fence(first), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    runner.retire_run_fence(first);
+    Runner::PreparedExecution observed(std::move(first));
+
+    arm(next);
+    EXPECT_EQ(next.boundary_completion, Completion::Pending);
+    control().events_complete = false;
+    EXPECT_EQ(runner.poll_run_fence(next), SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+    EXPECT_EQ(observed.boundary_completion, Completion::Complete);
+    control().events_complete = true;
+    EXPECT_EQ(runner.poll_run_fence(next), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    runner.retire_run_fence(next);
+}
+
+TEST_F(NativeAdmissionTest, ExecutionKeepsUnfencedPendingAndFailedBoundaryObservationsDistinct) {
+    using Role = RunCompletionFence::StreamRole;
+    using Completion = RunCompletionFence::Completion;
+    BoundaryRunner runner;
+    Runtime runtime;
+    const NativeRunIdentity identity{1, 1, 1, 0};
+    Runner::ActiveExecution active(
+        std::make_unique<Runner::PreparedExecution>(identity, runtime, CallConfig{}, 0), LaunchProgress::Complete
+    );
+    auto &prepared = *active.prepared;
+    int cpu, core;
+    prepared.streams = {&cpu, &core};
+    ASSERT_EQ(runner.arm_run_fence(prepared), 0);
+    EXPECT_EQ(runner.progress_execution_proofs(active), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(prepared.boundary_completion, Completion::Unfenced);
+    EXPECT_EQ(runner.wait_execution_proofs(active), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(prepared.boundary_completion, Completion::Unfenced);
+
+    ASSERT_EQ(runner.record_run_boundary(prepared, Role::Aicpu), 0);
+    ASSERT_EQ(runner.record_run_boundary(prepared, Role::Aicore), 0);
+    control().events_complete = false;
+    EXPECT_FALSE(runner.progress_execution_proofs(active).has_value());
+    EXPECT_EQ(prepared.boundary_completion, Completion::Pending);
+    control().event_wait_rc = -744;
+    EXPECT_EQ(runner.wait_execution_proofs(active), -744);
+    EXPECT_FALSE(prepared.physical_complete);
+    runner.retire_run_fence(prepared);
+    EXPECT_EQ(prepared.boundary_completion, Completion::Error);
+}
+
 TEST_F(NativeAdmissionTest, ExecutionMovePreservesProgressAcrossResourceSlotReuse) {
     Runtime runtime;
     Runner::PreparedExecution first({1, 1, 1, 0}, runtime, CallConfig{}, 0);
@@ -4677,6 +4748,31 @@ TEST_F(NativeAdmissionTest, ColdResultCopyFailureRetainsAllocationForInitializat
     EXPECT_EQ(storage->result.published, 0);
     EXPECT_EQ(storage->evidence.read_after_exit().kind, NativeInvocationEvidence::Kind::None);
     EXPECT_EQ(runner.close_result(), 0);
+}
+
+TEST_F(NativeAdmissionTest, ResultReadKeepsTheTransferErrorAndDoesNotRetryOnSlotReuse) {
+    Runner runner;
+    KernelArgsHelper first;
+    KernelArgsHelper next;
+    const NativeRunIdentity identity{10017, 1, 1, 0};
+    ASSERT_EQ(runner.ensure_device_run_result_region(identity, first, {}), 0);
+    ASSERT_EQ(runner.ensure_device_run_result_region(identity, next, {}), 0);
+    const auto reads = control().d2h_calls;
+    EXPECT_EQ(runner.read_device_run_result(nullptr), 0);
+    EXPECT_EQ(runner.device_run_result_read_status(nullptr), RunRecordRead::NotAttempted);
+    control().copy_rc = -743;
+    EXPECT_EQ(runner.read_device_run_result(first.run_result), -743);
+    control().copy_rc = 0;
+    EXPECT_EQ(runner.read_device_run_result(next.run_result), 0);
+    EXPECT_EQ(runner.device_run_result_read_status(next.run_result), RunRecordRead::Ok);
+    EXPECT_EQ(runner.device_run_terminal(next.run_result).state, DeviceRunTerminalState::Undecided);
+    EXPECT_EQ(runner.read_device_run_result(first.run_result), -743);
+    EXPECT_EQ(runner.device_run_result_read_status(first.run_result), RunRecordRead::Failed);
+    EXPECT_EQ(runner.device_run_terminal(first.run_result).state, DeviceRunTerminalState::Undecided);
+    EXPECT_EQ(control().d2h_calls, reads + 2);
+    EXPECT_EQ(runner.release_device_run_result(first.run_result, true), 0);
+    EXPECT_EQ(runner.release_device_run_result(next.run_result, true), 0);
+    EXPECT_EQ(runner.finalize(), 0);
 }
 
 TEST_F(NativeAdmissionTest, IndependentExecutionsWithIdenticalPublicationMetadataKeepSeparateResults) {

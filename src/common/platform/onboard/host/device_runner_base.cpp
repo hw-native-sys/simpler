@@ -126,9 +126,9 @@ void trace_observation_start(const NativeRunIdentity &identity, void *aicpu, voi
         if (!SIMPLER_HOST_STRACE || !unified_log_host_span_enabled()) return;
         char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
         const int size = std::snprintf(
-            attrs, sizeof(attrs), "ep=%llu gen=%llu disp=%llu slot=%u aicpu=%p aicore=%p",
-            static_cast<unsigned long long>(identity.run_epoch), static_cast<unsigned long long>(identity.generation),
-            static_cast<unsigned long long>(identity.dispatch_id), identity.pipeline_slot, aicpu, aicore
+            attrs, sizeof(attrs), "gen=%llu disp=%llu slot=%u aicpu=%p aicore=%p",
+            static_cast<unsigned long long>(identity.generation), static_cast<unsigned long long>(identity.dispatch_id),
+            identity.pipeline_slot, aicpu, aicore
         );
         if (size < 0 || static_cast<size_t>(size) >= sizeof(attrs)) {
             STRACE_HOST_SPAN_AT_A("chip.run.proof.invalid", STRACE_NOW_NS(), 0, 1, "truncated=1");
@@ -147,10 +147,10 @@ void trace_observation_return(
         char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
         const int size = std::snprintf(
             attrs, sizeof(attrs),
-            "ep=%llu gen=%llu disp=%llu slot=%u rc=%d cached=%d physical=%d polled=%d poll=%d retained=%d",
-            static_cast<unsigned long long>(identity.run_epoch), static_cast<unsigned long long>(identity.generation),
-            static_cast<unsigned long long>(identity.dispatch_id), identity.pipeline_slot, rc, cached ? 1 : 0,
-            physical ? 1 : 0, polled ? 1 : 0, poll_result, static_cast<int>(retained)
+            "gen=%llu disp=%llu slot=%u rc=%d cached=%d physical=%d polled=%d poll=%d retained=%d",
+            static_cast<unsigned long long>(identity.generation), static_cast<unsigned long long>(identity.dispatch_id),
+            identity.pipeline_slot, rc, cached ? 1 : 0, physical ? 1 : 0, polled ? 1 : 0, poll_result,
+            static_cast<int>(retained)
         );
         if (size < 0 || static_cast<size_t>(size) >= sizeof(attrs)) {
             STRACE_HOST_SPAN_AT_A("chip.run.proof.invalid", STRACE_NOW_NS(), 0, 1, "truncated=1");
@@ -447,7 +447,6 @@ DeviceRunnerBase::RunResourceStaging DeviceRunnerBase::build_run_resources(size_
     staged.device_timing_armed = RunResourceSlots<bool>::build(granted);
     staged.host_phase_runs = RunResourceSlots<HostPhaseRunState>::build(granted);
     staged.run_resource_costs = RunResourceSlots<RunResourceCost>::build(granted);
-    staged.run_boundaries_observed = RunBoundaryLedger::build(granted);
 
     // Arena banks carry constructor arguments. Built here rather than filled
     // in after a resize, so no table is ever visible holding a null entry.
@@ -487,7 +486,6 @@ void DeviceRunnerBase::commit_run_resources(size_t granted, RunResourceStaging &
     device_timing_armed_.commit(std::move(staged.device_timing_armed));
     host_phase_runs_.commit(std::move(staged.host_phase_runs));
     run_resource_costs_.commit(std::move(staged.run_resource_costs));
-    run_boundaries_observed_.commit(std::move(staged.run_boundaries_observed));
     if (queued_waits_ != nullptr) queued_waits_->commit(std::move(staged.queued_waits));
     if (boundary_marks_ != nullptr) boundary_marks_->commit(std::move(staged.boundary_marks));
     commit_arch_run_resources(std::move(staged.arch));
@@ -4460,10 +4458,6 @@ RunRecordRead DeviceRunnerBase::device_run_result_read_status(const OnboardRunRe
     return result ? result->read : RunRecordRead::NotAttempted;
 }
 
-RunCompletionFence::Completion DeviceRunnerBase::observed_run_boundaries(const NativeRunIdentity &identity) const {
-    return run_boundaries_observed_.observed(identity);
-}
-
 DeviceRunTerminal DeviceRunnerBase::device_run_terminal(const OnboardRunResultHandle &result) const {
     std::lock_guard<std::mutex> lock(run_result_mu_);
     DeviceRunTerminal undecided;
@@ -5260,7 +5254,7 @@ int DeviceRunnerBase::record_run_boundary(
 
 int DeviceRunnerBase::poll_stream_pair_execution(const ActiveExecution &active) {
     if (active.prepared == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
-    const PreparedExecution &prepared = *active.prepared;
+    PreparedExecution &prepared = *active.prepared;
     // The pair still gates the query: it owns the try-lock against a concurrent
     // retirement, the per-owner submitter check, and that run's sticky terminal
     // result. Completion uses the run's bound handles, including the no-boundary
@@ -5276,7 +5270,7 @@ int DeviceRunnerBase::poll_stream_pair_execution(const ActiveExecution &active) 
     );
 }
 
-int DeviceRunnerBase::poll_run_fence(const PreparedExecution &prepared) {
+int DeviceRunnerBase::poll_run_fence(PreparedExecution &prepared) {
     if (prepared.caller_stream != nullptr) {
         const auto completion = submission_storage_[prepared.pipeline_slot]->caller_order->poll(prepared.identity);
         if (completion == RunCompletionFence::Completion::Pending) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
@@ -5284,8 +5278,8 @@ int DeviceRunnerBase::poll_run_fence(const PreparedExecution &prepared) {
     }
     if (!prepared.streams.ready()) return SIMPLER_NATIVE_RUN_POLL_ERROR;
     const auto &streams = prepared.streams;
-    const RunCompletionFence::Completion completion =
-        poll_and_retain_run_boundaries(run_fence(prepared.pipeline_slot), run_boundaries_observed_, prepared.identity);
+    const auto completion = run_fence(prepared.pipeline_slot).poll(prepared.identity);
+    prepared.boundary_completion = completion;
     switch (completion) {
     case RunCompletionFence::Completion::Complete:
         // Own boundaries prove physical last use; explicit observation reads
@@ -5315,13 +5309,20 @@ std::optional<int> DeviceRunnerBase::advance_execution_proofs(ActiveExecution &a
     if (prepared.retirement_device_rc != 0) return prepared.retirement_device_rc;
     const int timeout_ms = timeout_config_.stream_sync_timeout_ms;
     if (!prepared.physical_complete) {
-        const RunBoundaryWait observed = wait_and_retain_run_boundaries(
-            run_fence(prepared.pipeline_slot), run_boundaries_observed_, prepared.identity, timeout_ms,
-            cooperative ? std::optional(EventObservationBudget::Clock::now()) : std::nullopt
-        );
-        if (observed.rc != 0) return observed.rc;
-        if (observed.completion == RunCompletionFence::Completion::Pending) return std::nullopt;
-        if (observed.completion != RunCompletionFence::Completion::Complete) return PTO_RUNTIME_ERR_INTERNAL;
+        using Completion = RunCompletionFence::Completion;
+        auto &fence = run_fence(prepared.pipeline_slot);
+        const auto rc = cooperative ?
+                            fence.progress_wait(prepared.identity, timeout_ms, EventObservationBudget::Clock::now()) :
+                            std::optional{fence.wait(prepared.identity, timeout_ms)};
+        if (!rc) {
+            prepared.boundary_completion = Completion::Pending;
+            return std::nullopt;
+        }
+        if (*rc != 0) {
+            prepared.boundary_completion = fence.fenced(prepared.identity) ? Completion::Error : Completion::Unfenced;
+            return *rc;
+        }
+        prepared.boundary_completion = Completion::Complete;
         prepared.physical_complete = true;
     }
     auto &caller_order = *submission_storage_[prepared.pipeline_slot]->caller_order;
@@ -5359,7 +5360,7 @@ int DeviceRunnerBase::wait_run_fence(PreparedExecution &prepared) {
     if (SIMPLER_HOST_STRACE && unified_log_host_span_enabled()) {
         trace_observation_return(
             prepared.identity, rc, cached_physical, prepared.physical_complete, polled, poll_result,
-            run_boundaries_observed_.observed(prepared.identity)
+            prepared.boundary_completion
         );
     }
     if (rc != 0) (void)read_device_run_result(prepared.kernel_args.run_result);
@@ -6681,15 +6682,8 @@ size_t DeviceRunnerBase::snapshot_native_run_reservations(NativeRunReservationRo
     for (const NativeRunReservation &reservation : native_run_reservations_) {
         if (reservation.owner == nullptr) continue;
         if (written == capacity) break;
-        const size_t claim = native_run_claim_index(reservation.owner);
-        const bool holds_claim = claim < active_native_run_count_;
         rows[written] = NativeRunReservationRow{
-            reservation.owner,
-            reservation.pipeline_slot,
-            reservation.arena_bank,
-            holds_claim ? active_native_runs_[claim].identity.run_epoch : 0,
-            holds_claim,
-            reservation.prepared_heap_base
+            reservation.owner, reservation.pipeline_slot, reservation.arena_bank, reservation.prepared_heap_base
         };
         ++written;
     }

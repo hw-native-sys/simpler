@@ -52,7 +52,7 @@ Attention/Engram 只用设备 4；四个含通信的 MoE/19–21 层用设备 6�
 单卡 case 对照冻结的原始 prefix+case writable bytes；跨卡 case 对照真实 fused prefix reference。
 
 主指标来自 `chip.run.runner_run.device_wall` 的 `dev_start_cycle`、`dev_end_cycle`、`dev_cnt_hz`：
-`(end - start) / frequency`，按 `pid/inv/run_epoch` 与 raw 关联，并核对导出时间。
+`(end - start) / frequency`，按 `pid/inv` 与 raw 关联，并核对导出时间。
 边界覆盖 AICPU 设备入口至退出；不是首末 kernel 窗口，也不使用 Host 时间或跨核区间相加。
 同一场景的 L1/L3 分别取十次中位数。十四项合计只是独立用例中位数之和，不是连续 forward。
 

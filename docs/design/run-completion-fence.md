@@ -5,6 +5,11 @@ A5 Scalar-side publication follows the [shared hardware and scheduling premises]
 How an onboard run's completion is established, who owns the resources that
 establish it, and what runs queued on the same streams may rely on.
 
+Each prepared execution retains its own last boundary observation. It starts
+pending, moves with the execution, and remains available after the slot's fence
+is retired and rearmed. A successful stream synchronization can prove physical
+completion independently. A late observer never queries a successor's events.
+
 ## Initial publication of the run-result region
 
 Each onboard `KernelArgsHelper` holds its own optional `OnboardRunResult`.

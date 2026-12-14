@@ -345,6 +345,7 @@ def test_two_wave_ticket_claim_timeout_keeps_failed_run_contained(st_platform, s
 
 
 _RECOVERY_MARKER = "RESIDENT_RECOVERY_EVIDENCE "
+_NATIVE_IDENTITY = re.compile(r"\(run_id=(\d+) slot=(\d+) generation=(\d+) dispatch_id=(\d+) run_epoch=(\d+)\)")
 
 
 def _owned_wait_release(raw, snapshot, native_error):
@@ -370,15 +371,12 @@ def _owned_wait_release(raw, snapshot, native_error):
         require(
             len(raw) == snapshot["bytes"] and hashlib.sha256(raw).hexdigest() == snapshot["sha256"], "snapshot bytes"
         )
-        matches = re.findall(
-            r"\(run_id=(\d+) slot=(\d+) generation=(\d+) dispatch_id=(\d+) run_epoch=(\d+)\)",
-            native_error,
-        )
+        matches = _NATIVE_IDENTITY.findall(native_error)
         require(len(matches) == 1, "missing or ambiguous caught native identity")
         run, slot, generation, dispatch, epoch = map(int, matches[0])
         invocation = snapshot["call"]["host_invocation"]
         require(epoch > 0 and invocation and invocation["pid"] == snapshot["pid"], "missing Host invocation")
-        identity = {"ep": str(epoch), "gen": str(generation), "disp": str(dispatch), "slot": str(slot)}
+        identity = {"gen": str(generation), "disp": str(dispatch), "slot": str(slot)}
         lines = raw.decode("utf-8").splitlines()
         anchors = {
             (int(device), runner)
@@ -452,7 +450,7 @@ def _owned_wait_release(raw, snapshot, native_error):
                 releases.append(row)
             elif name == "chip.run" and row.get("inv") == str(invocation["inv"]):
                 require(
-                    row.get("run_epoch") == str(epoch)
+                    row.get("ctx") == context
                     and row.get("run_id") == str(run)
                     and row.get("slot_id") == str(slot)
                     and row.get("generation") == str(generation)
@@ -562,8 +560,11 @@ def _confirm_abort_retained_buffers(artifacts, buffers, call, native_error):
     if not epochs:
         return None
     assert len(epochs) == 1 and int(epochs[0]) > 0, evidence
-    assert re.findall(r"\brun_epoch=(\d+)\b", native_error) == epochs, evidence
-    assert re.search(rf"name=chip.run.borrow_release .* ep={epochs[0]} .* proof=0 keep=1", log), evidence
+    matches = _NATIVE_IDENTITY.findall(native_error)
+    assert len(matches) == 1 and matches[0][-1] == epochs[0], evidence
+    run, slot, generation, dispatch, _ = matches[0]
+    release = f"gen={generation} disp={dispatch} slot={slot} run={run} proof=0 keep=1"
+    assert re.search(rf"name=chip.run.borrow_release .* {release}", log), evidence
     return int(epochs[0])
 
 

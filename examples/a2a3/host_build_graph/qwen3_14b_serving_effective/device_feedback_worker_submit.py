@@ -194,7 +194,7 @@ def _submission_evidence(log_directory, run_ids, *, completed_run_ids=(), requir
                 "dispatch_id": int(fields["dispatch_id"]),
                 "slot_id": int(fields["slot_id"]),
                 "generation": int(fields["generation"]),
-                "run_epoch": int(fields["run_epoch"]),
+                "host_invocation": {"pid": pid, "inv": inv},
                 "prepare_only": int(frames[run_id]["prepare_only"]),
                 "enqueued": enqueued,
             }

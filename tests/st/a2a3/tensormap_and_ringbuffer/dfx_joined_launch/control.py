@@ -48,7 +48,7 @@ def _dispatch_identity(prefix, run_id, pids):
 
 
 def matching_receipt(spans, predecessor, successor):
-    """Match both native dispatches on their owning child's log, retaining their epochs."""
+    """Match both native dispatches on their owning child's log, retaining their invocations."""
     assert predecessor["host_pid"] == successor["host_pid"], "joined runs changed chip child"
     assert predecessor["owner_instance_id"] == successor["owner_instance_id"], "joined runs changed owner"
     assert predecessor["run_id"] != successor["run_id"], "a run cannot join itself"
@@ -72,9 +72,9 @@ def matching_receipt(spans, predecessor, successor):
         assert attrs.get("observed") == "1" and attrs.get("unfired") == "1" and attrs.get("rc") == "0", (
             f"dispatch pair {wanted} did not establish early enqueue: {attrs}"
         )
-        epochs = (int(attrs["p_epoch"]), int(attrs["s_epoch"]))
-        assert min(epochs) > 0 and epochs[0] != epochs[1], f"invalid joined epochs: {attrs}"
-        matches.append({"predecessor": predecessor, "successor": successor, "epochs": epochs})
+        invocations = (int(attrs["p_inv"]), span.inv)
+        assert min(invocations) > 0 and invocations[0] != invocations[1], f"invalid joined invocations: {attrs}"
+        matches.append({"predecessor": predecessor, "successor": successor, "invocations": invocations})
     assert len(matches) <= 1, f"dispatch pair {wanted} has ambiguous receipts: {matches}"
     return matches[0] if matches else None
 

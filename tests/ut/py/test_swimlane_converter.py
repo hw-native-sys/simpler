@@ -3151,7 +3151,7 @@ def _append_l3_invocations(root, rank, *, host_shift_ns, count, captured_index, 
         head = f"[STRACE] v=1 pid={pid} tid={pid} inv={inv} hid=abc"
         lines += [
             f"{prefix}{head} depth=0 name=chip.run ts={start_ns - 500} dur=9000 "
-            f"run_id=17 dispatch_id={inv} slot_id=0 generation=1 run_epoch={inv}",
+            f"run_id=17 dispatch_id={inv} slot_id=0 generation=1 ctx=0x42",
             f"{prefix}{head} depth=1 name=chip.run.runner_run ts={start_ns} dur=8000 ",
             f"{prefix}{head} depth=2 name=chip.run.runner_run.device_wall ts=0 dur=2000 clk=dev",
             f"{prefix}{head} depth=3 name=chip.run.runner_run.device_wall.sched ts=700 dur={sched_window_ns} clk=dev",
@@ -3940,7 +3940,7 @@ def test_single_directory_single_conversion_preserves_host_attachment(tmp_path, 
     path = directory / "chip_swimlane_records.json"
     log = directory / "host_clock_alignment.1000.log"
     lines = [
-        line + " run_id=17 dispatch_id=1 slot_id=0 generation=1 run_epoch=0" if "name=chip.run ts=" in line else line
+        line + " run_id=17 dispatch_id=1 slot_id=0 generation=1 ctx=0x42" if "name=chip.run ts=" in line else line
         for line in log.read_text().splitlines()
     ]
     lines.append(

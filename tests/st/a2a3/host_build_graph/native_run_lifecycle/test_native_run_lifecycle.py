@@ -118,7 +118,7 @@ class TestNativeRunLifecycle(SceneTestCase):
             assert all(
                 key in attrs
                 for attrs in root_attrs
-                for key in ("run_id=", "slot_id=", "generation=", "dispatch_id=", "run_epoch=")
+                for key in ("run_id=", "slot_id=", "generation=", "dispatch_id=", "ctx=")
             )
             assert any("slot_id=1" in attrs and "generation=1" in attrs for attrs in root_attrs)
 

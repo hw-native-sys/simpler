@@ -155,13 +155,13 @@ def test_failed_join_is_not_reclassified_as_serial():
 
 def _spans():
     return [
-        SimpleNamespace(pid=1, inv=1, name="chip.run", attrs="run_id=10 dispatch_id=20 slot_id=0 run_epoch=1"),
-        SimpleNamespace(pid=1, inv=2, name="chip.run", attrs="run_id=11 dispatch_id=21 slot_id=1 run_epoch=2"),
+        SimpleNamespace(pid=1, inv=1, name="chip.run", attrs="run_id=10 dispatch_id=20 slot_id=0 ctx=0x42"),
+        SimpleNamespace(pid=1, inv=2, name="chip.run", attrs="run_id=11 dispatch_id=21 slot_id=1 ctx=0x42"),
         SimpleNamespace(
             pid=1,
             inv=2,
             name="chip.run.joined_launch",
-            attrs="p_disp=20 p_slot=0 p_epoch=1 s_disp=21 s_slot=1 s_epoch=2 observed=1 unfired=1 rc=0",
+            attrs="p_disp=20 p_slot=0 p_inv=1 s_disp=21 s_slot=1 observed=1 unfired=1 rc=0",
         ),
         SimpleNamespace(
             pid=1,
@@ -178,11 +178,17 @@ def _spans():
     ]
 
 
-@pytest.mark.parametrize("replacement", ["observed=0", "unfired=0", "rc=1", "p_disp=19", "p_epoch=999", "s_epoch=998"])
+@pytest.mark.parametrize("replacement", ["observed=0", "unfired=0", "rc=1", "p_disp=19", "p_inv=999"])
 def test_fallback_or_stale_edge_cannot_qualify(replacement):
     spans = _spans()
     key = replacement.split("=")[0]
     spans[2].attrs = " ".join(replacement if p.startswith(key + "=") else p for p in spans[2].attrs.split())
+    assert _first_join_evidence(spans, (10, 11)) is None
+
+
+def test_stale_successor_invocation_cannot_qualify():
+    spans = _spans()
+    spans[2].inv = 998
     assert _first_join_evidence(spans, (10, 11)) is None
 
 
@@ -458,9 +464,7 @@ def test_reused_frame_missing_write_cannot_pass_repeated_tokens(chain_runtime):
 def test_submission_evidence_requires_native_state_proof(tmp_path, monkeypatch, missing):
     spans = [
         SimpleNamespace(pid=1, inv=1, name="node.frame_submit", attrs="run_id=7 dispatch_id=9 prepare_only=1"),
-        SimpleNamespace(
-            pid=2, inv=3, name="chip.run", attrs="run_id=7 dispatch_id=9 slot_id=0 generation=2 run_epoch=4"
-        ),
+        SimpleNamespace(pid=2, inv=3, name="chip.run", attrs="run_id=7 dispatch_id=9 slot_id=0 generation=2 ctx=0x42"),
         SimpleNamespace(pid=2, inv=3, name="chip.run.runner_run.aicpu_launch", attrs=""),
     ]
     (tmp_path / "host.1.log").write_text("trace")
@@ -471,7 +475,7 @@ def test_submission_evidence_requires_native_state_proof(tmp_path, monkeypatch, 
             "dispatch_id": 9,
             "slot_id": 0,
             "generation": 2,
-            "run_epoch": 4,
+            "host_invocation": {"pid": 2, "inv": 3},
             "prepare_only": 1,
             "enqueued": True,
         }
@@ -589,7 +593,7 @@ def test_failure_distinguishes_missing_trace_from_zero_enqueues(chain_runtime, m
 def test_submission_evidence_consumes_lazy_parser_while_file_is_open(tmp_path):
     records = [
         ("node.frame_submit", "run_id=7 dispatch_id=9 prepare_only=1"),
-        ("chip.run", "run_id=7 dispatch_id=9 slot_id=0 generation=2 run_epoch=4"),
+        ("chip.run", "run_id=7 dispatch_id=9 slot_id=0 generation=2 ctx=0x42"),
         ("chip.run.runner_run.aicpu_launch", ""),
     ]
     (tmp_path / "host.1.log").write_text(
@@ -598,7 +602,10 @@ def test_submission_evidence_consumes_lazy_parser_while_file_is_open(tmp_path):
             for name, attrs in records
         )
     )
-    assert feedback._submission_evidence(tmp_path, [7], completed_run_ids=(7,))[0]["run_epoch"] == 4
+    assert feedback._submission_evidence(tmp_path, [7], completed_run_ids=(7,))[0]["host_invocation"] == {
+        "pid": 1,
+        "inv": 3,
+    }
     with pytest.raises(AssertionError, match="launch unproven"):
         feedback._submission_evidence(tmp_path, [7])
     rows = feedback._submission_evidence(tmp_path, [7], require_all=False)

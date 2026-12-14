@@ -98,7 +98,6 @@
 #include "host/queued_stream_waits.h"
 #include "host/queued_wait_discharge.h"
 #include "host/run_boundary_marks.h"
-#include "host/run_evidence_retention.h"
 #include "host/run_progress.h"
 #include "host/run_resource_slots.h"
 #include "host/run_stream_pair.h"
@@ -336,8 +335,6 @@ public:
         const void *owner{nullptr};
         uint32_t pipeline_slot{0};
         uint32_t arena_bank{0};
-        uint64_t run_epoch{0};
-        bool holds_claim{false};
         // Trace-only address snapshot. This row holds no heap lease.
         const void *prepared_heap_base{nullptr};
     };
@@ -345,12 +342,8 @@ public:
     /**
      * Copy every live reservation into `rows`, and return how many were written.
      *
-     * A snapshot rather than a view: the reservation table and the claim order
-     * are read under the one mutex that guards them and nothing is retained, so
-     * a caller may format the result — or ask for an arena base, which takes no
-     * such lock — without holding it. `run_epoch` is 0 and `holds_claim` false
-     * for a reservation whose run has not taken the execution claim, because the
-     * identity is recorded with the claim rather than with the reservation.
+     * Snapshot the table under its mutex so the caller can format the
+     * result and look up arena bases after releasing the lock.
      *
      * Writes at most `capacity` rows and allocates nothing, so the caller's
      * storage bounds the cost.
@@ -1280,16 +1273,6 @@ public:
     int peer_cancel_wait_timeout_ms() const { return stream_sync_timeout_ms(); }
 
     /**
-     * The boundary completion this run's own drain or poll observed, or
-     * `Pending` when none did.
-     *
-     * Retained from the observation rather than re-derived: by the time a
-     * caller asks, the drain's cleanup has retired the fence's arming, so the
-     * fence can no longer answer for this run. Reads no device state.
-     */
-    RunCompletionFence::Completion observed_run_boundaries(const NativeRunIdentity &identity) const;
-
-    /**
      * Consume every notification reported since this runner last looked, and
      * return how many named a stream **this runner's runs submit on**.
      *
@@ -1672,6 +1655,7 @@ public:
             joinable_boundary(other.joinable_boundary),
             join(other.join),
             device_progress(std::move(other.device_progress)),
+            boundary_completion(std::exchange(other.boundary_completion, RunCompletionFence::Completion::Pending)),
             physical_complete(std::exchange(other.physical_complete, false)),
             retirement_diagnostics_rc(other.retirement_diagnostics_rc),
             retirement_device_rc(other.retirement_device_rc),
@@ -1754,6 +1738,8 @@ public:
          */
         NativeRunJoin join{};
         RunProgress device_progress{};
+        // The last event observation survives fence retirement. Stream sync can prove last use independently.
+        RunCompletionFence::Completion boundary_completion{RunCompletionFence::Completion::Pending};
         bool physical_complete{false};
         int retirement_diagnostics_rc{0};
         // Sticky device failure discovered during retirement, after the run
@@ -2607,7 +2593,7 @@ protected:
      * Event completion is only a physical fact. It never caches a semantic
      * result or reads a private terminal record.
      */
-    int poll_run_fence(const PreparedExecution &prepared);
+    int poll_run_fence(PreparedExecution &prepared);
 
     /**
      * Observe this call's original stream pair under the resolved timeout.
@@ -3398,7 +3384,6 @@ protected:
         RunResourceSlots<bool>::Storage device_timing_armed;
         RunResourceSlots<HostPhaseRunState>::Storage host_phase_runs;
         RunResourceSlots<RunResourceCost>::Storage run_resource_costs;
-        RunBoundaryLedger::Storage run_boundaries_observed;
         QueuedStreamWaits::Storage queued_waits;
         RunBoundaryMarks::Storage boundary_marks;
         ArchRunResourceStaging arch;
@@ -3543,10 +3528,6 @@ protected:
     // failed preparations whose native carrier has already been destroyed.
     std::unordered_set<OnboardRunResultHandle> outstanding_results_;
     mutable std::mutex run_result_mu_;
-    // The boundary completion each run's own drain or poll observed, retained
-    // because the drain's cleanup retires the fence that could otherwise be
-    // asked. See host/run_evidence_retention.h.
-    RunBoundaryLedger run_boundaries_observed_;
     // AICPU runtime registration and entry handles are ready.
     bool aicpu_runtime_registered_{false};
     // The control stream has completed simpler_aicpu_init.

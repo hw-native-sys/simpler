@@ -910,9 +910,8 @@ add `--chip-host-orch` to the split command. The converter reads
 view must contain the selected execution sequence. The Host view must identify
 exactly one invocation and launch matching the saved alignment and the full
 Host identity (PID, invocation, run, dispatch, slot and generation).
-Native STRACE can also carry a runtime epoch for Host-side tracking. The device
-capture links to the Host by PID and invocation. Both views must share a pair ID
-and source origin.
+The device capture links to the Host by PID and invocation. Both views must
+share a pair ID and source origin.
 Missing or ambiguous evidence rejects the attachment. Only active threads of
 that invocation are included. To compose two saved views directly, run
 

@@ -32,7 +32,7 @@ def _host_log(*, pid=42, inv=1, runner=(1_000, 5_000), wall_ns=2_000, phases=(("
         run_id, dispatch_id, slot_id, generation = dispatch
         lines.append(
             f"{prefix}{head} depth=0 name=chip.run ts={runner[0] - 500} dur={runner[1] + 900} "
-            f"run_id={run_id} dispatch_id={dispatch_id} slot_id={slot_id} generation={generation} run_epoch=7"
+            f"run_id={run_id} dispatch_id={dispatch_id} slot_id={slot_id} generation={generation} ctx=0x42"
         )
     lines += [
         f"{prefix}{head} depth=1 name=chip.run.runner_run ts={runner[0]} dur={runner[1]} ",

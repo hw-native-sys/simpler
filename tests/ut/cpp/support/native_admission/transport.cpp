@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -113,13 +114,18 @@ int rtMemcpyAsync(void *dst, uint64_t capacity, const void *src, uint64_t bytes,
     return rtMemcpy(dst, capacity, src, bytes, kind);
 }
 int rtMemcpy(void *dst, uint64_t capacity, const void *src, uint64_t bytes, rtMemcpyKind_t kind) {
-    if (kind == RT_MEMCPY_DEVICE_TO_HOST) {
-        ++native_admission_transport::control().d2h_calls;
-        native_admission_transport::control().downloads.push_back(src);
-        native_admission_transport::control().d2h_bytes += bytes;
+    auto &control = native_admission_transport::control();
+    {
+        // The DFX reader and the caller can record transfers concurrently.
+        static std::mutex log_mutex;
+        std::lock_guard<std::mutex> lock(log_mutex);
+        if (kind == RT_MEMCPY_DEVICE_TO_HOST) {
+            ++control.d2h_calls;
+            control.downloads.push_back(src);
+            control.d2h_bytes += bytes;
+        }
+        if (kind == RT_MEMCPY_HOST_TO_DEVICE) control.uploads.emplace_back(dst, src);
     }
-    if (kind == RT_MEMCPY_HOST_TO_DEVICE) native_admission_transport::control().uploads.emplace_back(dst, src);
-    const auto &control = native_admission_transport::control();
     if (control.copy_rc != 0 && (control.copy_error_bytes == 0 || control.copy_error_bytes == bytes))
         return control.copy_rc;
     if (bytes > capacity || (bytes && (!dst || !src))) return -2;

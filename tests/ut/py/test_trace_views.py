@@ -21,7 +21,7 @@ def document() -> dict[str, Any]:
             runtime="host_build_graph",
             timeline_origin_ns=1000000,
             graph_scheduler=dict(instances=[dict(first_start_us=205, preparation_to_execution_us=3)]),
-            host_async=dict(runs=[dict(run_epoch=7, start_ns=1100000, end_ns=1400000)]),
+            host_async=dict(runs=[dict(os_pid=9, host_invocation=70, start_ns=1100000, end_ns=1400000)]),
         ),
         traceEvents=[
             dict(ph="M", pid=1, tid=10, name="thread_name", args=dict(name="host")),
@@ -81,7 +81,7 @@ def test_host_view_uses_recorded_operations_and_real_thread_identity():
                 pid=9,
                 inv=70,
                 threads=[dict(tid=11, name="main"), dict(tid=12, name="hbg-recorder")],
-                identity=dict(run_id=7, run_epoch=7),
+                identity=dict(run_id=7),
                 records=[
                     dict(phase="alloc_tensors", start_ns=1100000, end_ns=1102000, tid=11, detail=0),
                     dict(phase="graph_submit", start_ns=1110000, end_ns=1113000, tid=11, detail=24),
@@ -102,7 +102,7 @@ def test_host_view_uses_recorded_operations_and_real_thread_identity():
     work = work[2:]
     assert [(e["ts"], e["dur"]) for e in work] == [(0, 2), (10, 3), (11, 1)]
     assert [e["args"]["os_tid"] for e in work] == [11, 11, 12]
-    assert all(e["args"]["os_pid"] == 9 and e["args"]["run_epoch"] == 7 for e in work)
+    assert all(e["args"]["os_pid"] == 9 and e["args"]["host_invocation"] == 70 for e in work)
     assert not any(e.get("args", {}).get("os_pid") == 9 for e in chip["traceEvents"])
     assert any(e.get("name") == "device" and e.get("ph") == "f" for e in chip["traceEvents"])
 
