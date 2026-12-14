@@ -109,6 +109,23 @@ public:
     // Final consumers read this after every participant has joined. A zero
     // result alone does not prove that all cores or asynchronous work retired.
     int32_t retirement_error() const { return retirement_error_.load(std::memory_order_acquire); }
+    // After all participants join, each active worker covers one report and
+    // one gate. Unused slots beyond cores_total_num_ still need maintenance.
+    bool active_workers_clean_invalidated() const noexcept {
+        if (cores_total_num_ <= 0 || cores_total_num_ > RUNTIME_MAX_WORKER ||
+            fatal_shutdown_started_.load(std::memory_order_acquire) ||
+            handshake_failed_.load(std::memory_order_acquire) ||
+            retirement_error_.load(std::memory_order_acquire) != 0) {
+            return false;
+        }
+        for (int32_t i = 0; i < cores_total_num_; ++i) {
+            if ((__atomic_load_n(&retirement_state_[i], __ATOMIC_ACQUIRE) & RETIREMENT_STATE_MASK) !=
+                RETIREMENT_STATE_MASK) {
+                return false;
+            }
+        }
+        return true;
+    }
     // Only the last participant may call this, after all producers joined.
     void drain_cancelled_run(uint64_t deadline, KernelErrorCleanup &result);
 
@@ -206,7 +223,8 @@ private:
     // READY publishes completed initialization, or an opened window on startup
     // failure. REQUESTED retains an exit request before that publication. Only
     // the operation adding the second claim bit owns the core's window and return gate.
-    // The claimant publishes RELEASED after the batch report writeback completes.
+    // RELEASED follows clean-invalidation of the report and gate. On normal
+    // retirement no AICPU thread may touch either line again during this run.
     // Indexed by core id and reset before handshake in each generation.
     enum class RetirementBit : uint8_t { Ready, Requested, Released, Count };
     static constexpr uint8_t RETIREMENT_READY = 1u << static_cast<uint8_t>(RetirementBit::Ready);

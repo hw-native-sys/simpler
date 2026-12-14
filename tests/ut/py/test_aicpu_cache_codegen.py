@@ -45,6 +45,12 @@ def _compile_arm_assembly(tmp_path, source, arch):
     return assembly.read_text()
 
 
+def _extract_function_asm(assembly, name_substr):
+    match = re.search(rf"^(\S*{re.escape(name_substr)}\S*):\n([\s\S]*?^\s*\.size\s+\1,)", assembly, re.MULTILINE)
+    assert match is not None, f"Function assembly for {name_substr!r} not found"
+    return match.group(2)
+
+
 @pytest.mark.parametrize("arch,needs_maintenance", [("a2a3", True), ("a5", False)])
 def test_onboard_cache_maintenance_codegen(tmp_path, arch, needs_maintenance):
     code = _compile_arm_assembly(tmp_path, ROOT / "src" / arch / "platform/onboard/aicpu/cache_ops.cpp", arch)
@@ -53,6 +59,13 @@ def test_onboard_cache_maintenance_codegen(tmp_path, arch, needs_maintenance):
     assert bool(re.search(r"\bdsb\s+sy\b", code)) == needs_maintenance
     if not needs_maintenance:
         assert not re.search(r"\b(?:dsb|dmb|isb)\b", code)
+
+    invalidate_ranges_asm = _extract_function_asm(code, "invalidate_ranges_impl")
+    assert bool(re.search(r"\bdc\s+civac\b", invalidate_ranges_asm)) == needs_maintenance
+    assert bool(re.search(r"\bdsb\s+sy\b", invalidate_ranges_asm)) == needs_maintenance
+    assert bool(re.search(r"\bisb\b", invalidate_ranges_asm)) == needs_maintenance
+    if not needs_maintenance:
+        assert not re.search(r"\bdc\b|\b(?:dsb|dmb|isb)\b", invalidate_ranges_asm)
 
 
 @pytest.mark.parametrize(
