@@ -47,8 +47,7 @@ inline bool refine_sampled_vector_lanes(
         placement.logical_row_by_packed.size() != costs.size())
         return false;
     Shape shape;
-    if (phase.fanins.size() != tasks.size() || !describe(tasks, clusters, costs, &shape) ||
-        !validate_calendar_layout(tasks, clusters, shape, placement) ||
+    if (!describe(tasks, clusters, costs, &shape) || !validate_calendar_layout(tasks, clusters, shape, placement) ||
         !validate_calendar_layout(tasks, clusters, shape, sampled))
         return false;
     const auto task_at = [](const CalendarPlan &plan, uint32_t row) {
@@ -71,7 +70,7 @@ inline bool refine_sampled_vector_lanes(
     }
     std::vector<uint64_t> ready(tasks.size(), first_entry);
     for (uint32_t task = 0; task < tasks.size(); ++task)
-        for (int32_t dep : phase.fanins[task])
+        for (int32_t dep : phase.fanins(task))
             ready[task] = std::max(ready[task], completion[dep]);
 
     // The prefix of a different trained plan is not a timestamp observation.
@@ -92,7 +91,7 @@ inline bool refine_sampled_vector_lanes(
                 break;
             }
             const auto &sample = records[other++];
-            if (row == start && phase.fanins[task_at(placement, row)].empty() && sample.defer_register == 0 &&
+            if (row == start && phase.fanins(task_at(placement, row)).empty() && sample.defer_register == 0 &&
                 sample.end > first_entry) {
                 measured[placement.logical_row_by_packed[row]].occupancy_cycles = sample.end - first_entry;
             }
@@ -122,7 +121,7 @@ inline bool refine_sampled_vector_lanes(
             // constraint, regardless of the business kernel or graph shape.
             if (!consumer.sync_start && calendar_barrier_kind(consumer, clusters) == CalendarBarrierKind::None)
                 continue;
-            const auto &fanin = phase.fanins[successor];
+            const auto fanin = phase.fanins(successor);
             if (std::find(fanin.begin(), fanin.end(), static_cast<int32_t>(task)) == fanin.end()) continue;
             sources[{task, successor}].push_back({worker, row, std::max(prefix[row], ready[task])});
         }

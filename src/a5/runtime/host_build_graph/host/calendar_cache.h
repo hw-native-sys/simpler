@@ -47,9 +47,10 @@ enum class CalendarKeyKind : uint64_t { OUTER, GRAPH_ARGS, GRAPH_BUCKET };
 inline CalendarKey make_ordinary_phase_key(uint64_t outer_signature, const CalendarPhase &phase) {
     CalendarKey key{static_cast<uint64_t>(CalendarKeyKind::OUTER), outer_signature, phase.task_ids.size()};
     key.insert(key.end(), phase.task_ids.begin(), phase.task_ids.end());
-    for (const auto &fanins : phase.fanins) {
+    for (size_t id = 0; id < phase.tasks.size(); ++id) {
+        const auto fanins = phase.fanins(id);
         key.push_back(fanins.size());
-        key.insert(key.end(), fanins.begin(), fanins.end());
+        if (!fanins.empty()) key.insert(key.end(), fanins.begin(), fanins.end());
     }
     return key;
 }
@@ -867,18 +868,6 @@ struct CalendarTraining {
         if (!owns_training) return;
         const std::scoped_lock lock(cache->mutex);
         cache->training.erase(key);
-    }
-
-    // Training finishes after the source phases have gone out of scope.
-    // Keep the same protocol and rebind task pointers to our own fanins.
-    void copy_phase(const CalendarPhase &source) {
-        phase.invocation = source.invocation;
-        phase.phase_exit_sync = source.phase_exit_sync;
-        phase.allow_cross_group_handoffs = source.allow_cross_group_handoffs;
-        phase.task_ids = source.task_ids;
-        phase.tasks = source.tasks;
-        phase.fanins = source.fanins;
-        calendar_phase_detail::bind_fanins(phase);
     }
 
     void finish(

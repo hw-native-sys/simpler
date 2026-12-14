@@ -73,7 +73,8 @@ bool plan_paced_waits(const CalendarPhase &phase, const RangeCalendarTemplate &l
         for (uint32_t i = layout.indexes[worker]; i < layout.indexes[worker + 1]; ++i) {
             const auto task = percounter_order_task_id(layout.rows[i].entry);
             const auto &inputs = waits.task_fanins[task];
-            if (!eligible(task, i) || point_to_point[task] || inputs.size() != 1 || inputs != phase.fanins[task])
+            if (!eligible(task, i) || point_to_point[task] || inputs.size() != 1 || phase.fanins(task).size() != 1 ||
+                inputs.front() != phase.fanins(task).front())
                 continue;
             const uint32_t pred = inputs.front();
             if (pred >= task || point_to_point[pred] || !vector_producer(pred)) continue;
