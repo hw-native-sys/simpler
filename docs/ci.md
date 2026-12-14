@@ -706,6 +706,7 @@ The scoped skip audit preserves these existing exceptions:
 | HBG unpublished-dlopen validation runs only on sim | Exact skip exception on its onboard architecture. |
 | A2/A3 HBG graph-execution AICore SO-reload probe runs only on sim | Exact reason on A2/A3; reported as skipped, never qualified. |
 | Quarantined A5 chunked URMA fetch | Exact existing quarantine reason on A2/A3 and A5: collection preserves explicit skip markers before platform filtering. It remains skipped and cannot satisfy required execution. |
+| A5 URMA PUTs over 256 MiB ([#3085](https://github.com/hw-native-sys/simpler/issues/3085)) in `TestUrmaChunkedPut::test_run`, `TestUrmaMultiJettyLargePuts::test_run` and `TestHbgUrmaLargePuts::test_run` | Collection preserves explicit skips before platform filtering, so A2/A3 and A5 accept only the reason `A5 URMA PUTs over 256 MiB can stall a device pair (#3085)`. Remove both `skip` and `coverage_skip` once repeated large PUTs and subsequent small URMA transfers pass on the same A5 device pair without a reset. |
 | Visible-device remapping receives the identity two-device grant `[0, 1]` | Exact reason allowed on A2/A3 and A5; other skips fail verification. |
 | A5 manual CSA frozen fixture absent | Exact exception; reported as skipped, never qualified. |
 | Daily PMU counting-window case without `--enable-pmu 1` | Exact A2/A3 skip; the separate DFX smoke enables PMU and verifies actual counting. |
