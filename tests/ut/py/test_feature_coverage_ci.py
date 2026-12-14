@@ -335,6 +335,7 @@ def test_environment_callers_keep_trigger_and_device_contracts():
 
     ci, daily, comment = (workflow(name) for name in ("ci", "daily", "ci-a5-comment"))
     assert ci["on"] == {"pull_request": {"branches": ["main"]}}
+    assert daily["on"] == {"workflow_dispatch": ""}
     framework = ci["jobs"]["st-framework-a5"]
     assert framework["needs"] == ["detect-changes", "pre-commit"]
     assert framework["if"] == (

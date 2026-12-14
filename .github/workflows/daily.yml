@@ -4,8 +4,6 @@ permissions:
   contents: read
 
 on:
-  schedule:
-    - cron: "0 16 * * *"  # 00:00 Beijing
   workflow_dispatch:
 
 concurrency:
