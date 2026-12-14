@@ -8,38 +8,42 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-
 #include "orchestration_api.h"
-#include <memory>
 #include <vector>
-#include "../../../common/peer_binding.h"
-#include "layout.h"
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 63}; }
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 33}; }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    const auto phase = args.scalar<uint32_t>(0);
-    std::vector<unsigned> cores;
-    for (unsigned core = 0; core < 30; ++core)
-        if (args.scalar<uint32_t>(2 + core) < 80) cores.push_back(core);
-    auto blocks = std::make_unique<CoreTaskArgs[]>(cores.size());
-    CoreTaskArgs invocation;
-    WseLaunchSpec launch;
-    std::vector<simpler::hbg::Tensor> slots;
-    slots.reserve(cores.size());
-    for (unsigned index = 0; index < cores.size(); ++index) {
-        const auto core = cores[index];
-        blocks[index].add_inout(args.tensor(core).ref());
-        if (phase == 0) {
-            slots.push_back(peer::publication_slot(
-                args.tensor(30).ref(), args.scalar<uint32_t>(2 + core), dsv41::compressor_wkv::layout::Extent
-            ));
-            blocks[index].add_output(slots.back());
-        } else {
-            blocks[index].add_inout(args.tensor(30).ref());
+    const auto device = rt_wse_device_id();
+    for (uint32_t pe = 0; pe < 4; ++pe) {
+        std::vector<wse::GroupMember> members;
+        for (uint32_t slot = 0; slot < 20; ++slot) {
+            const auto word = args.scalar<uint64_t>(5 + slot / 12);
+            const auto core = uint32_t((word >> (5 * (slot % 12))) & 31);
+            members.push_back({device, core, pe});
         }
-        blocks[index].add_scalar(args.scalar<uint32_t>(2 + core), phase, args.scalar<uint32_t>(1));
-        launch.placement.emplace_back(core, std::vector<uint32_t>{0, 1, 2, 3});
-        launch.block_args.push_back(&blocks[index]);
+        rt_define_wse_group(pe, members);
     }
-    invocation.launch_spec.set_block_num(cores.size());
-    rt_submit_wse_task(phase, invocation, launch);
+    CoreTaskArgs blocks[20], invocation;
+    WseLaunchSpec launch;
+    launch.thread_num = 4;
+    launch.group_ids = {0, 1, 2, 3};
+
+    for (uint32_t core = 0; core < 20; ++core) {
+        blocks[core].add_inout(args.tensor(core).ref());
+        blocks[core].add_input(args.tensor(20).ref());
+        blocks[core].add_inout(args.tensor(21).ref());
+        blocks[core].add_inout(args.tensor(22).ref());
+        const auto physical = uint32_t((args.scalar<uint64_t>(5 + core / 12) >> (5 * (core % 12))) & 31);
+        const auto rank = uint32_t((args.scalar<uint64_t>(7 + core / 9) >> (7 * (core % 9))) & 127);
+        blocks[core].add_scalar(rank, device);
+        blocks[core].add_scalar(args.scalar<uint64_t>(1));
+        blocks[core].add_scalar(args.scalar<uint64_t>(2));
+        blocks[core].add_scalar(args.scalar<uint64_t>(3));
+        blocks[core].add_scalar(args.scalar<uint64_t>(4));
+
+        launch.placement.emplace_back(physical);
+        launch.block_args.push_back(&blocks[core]);
+    }
+    invocation.launch_spec.set_block_num(20);
+    invocation.launch_spec.set_require_sync_start(true);
+    rt_submit_wse_task(0, invocation, launch);
 }

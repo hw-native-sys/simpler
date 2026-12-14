@@ -1,16 +1,26 @@
-# C1 reuse FA tensor contract
+# Source tensor contract: c1_reuse_fa
 
-## Composition and placement
+The device images for C1 reuse and L25 determine the softmax prefix maximum in the logical order of window and compressed blocks. The FP32 exponential sum forms the denominator; PV uses unnormalized exponential weights rounded to BF16. Each attention shard requires atol=0.002, rtol=0.016, zero out-of-tolerance elements and NRMS≤0.008, and also checks the Recipes comparison rules for the complete logical output.
 
-The native deployment preserves `gather_segments -> sparse_fetch -> sparse_attn` as three dependent task groups in one Worker submission. The referenced attention operator is independently implemented under `operators/sparse_attn`; the C1 consumer calls its public native interface and binds actual gather/fetch tensors.
+## Source 120-Core deployment
 
-Four Devices each handle two tokens. A query has two 32-head halves; each half uses five Cores along S, with eight heads per PE. The placement for token t, half h and lane l is Device `device_ids[t // 2]`, Core `6*l + 3*(t % 2) + h`. Gather includes all 30 Cores of each Device, including inactive data owners, in its two source synchronization points.
+Read selected IDs and valid counts from the source layer, access the compressed cache through page tables, and use this layer's Q and private window. Each FA query has two groups of 32 heads; each group uses 5 Cores to partition S, with 8 heads per PE. There are at most 128 window positions plus 512 compressed positions; each group root delivers [32,512].
 
-| Stage | Inputs and encoding | Partition and outputs |
-| --- | --- | --- |
-| Record lookup | Q BF16 `[8,64,512]`, sink FP32 `[64]`; up to 128 window slots and 512 compressed IDs per query | Two head halves and five S lanes per token; dense window split 26/26/26/25/25; sparse lane 0 handles the window and four other lanes handle up to 128 compressed records each |
-| Window/cache gathering | Window U8 `[256,544]`: FP8 `[512]` plus BF16 `[16]` per record; compressed U8 `[320]`: FP4 E2M1 payload 256 bytes plus BF16 `[32]` scales | Page-table lookup uses 128 rows per page; invisible window slots are skipped; fetched buffers stay on the owning Core |
-| Attention | Decoded BF16 K/V `[512]`, Q, sink, valid counts | QK in K16 panels, FP32 maxima and denominator; BF16-rounded unnormalized PV weights; five-Core merge counts sink once per head |
-| Result | FP32 merged numerator and denominator | Divide once, cast to BF16 `[32,512]` at each of 16 roots; logical output `[8,64,512]` |
+## Inputs, shards and delivery
 
-Original cases `fixed_batch` and `full_640` run at full dimensions. Each owner is checked for shape, finite values, original tolerances and NRMS; the original whole-output `operator_precision` final check is also retained. Physical roots are Cores 0,1,3,4 on each Device. No Host recomputation replaces device intermediate tensors.
+| Stage | Logical inputs and types | Effective shards and compute members | Output, layout and delivery |
+| ----- | ------------------------ | ------------------------------------ | --------------------------- |
+| Locate window and compressed records | Q BF16 [8,64,512], sink FP32 [64]; at most 128 window slots and at most 512 compressed IDs per query | Two groups of 32 heads per query; 5 Cores partition S in each group, with 8 heads per PE. Window-only mode partitions positions as 26/26/26/25/25. In sparse mode, the first Core handles the window, and each of the other 4 Cores handles at most 128 compressed records | Window U8[256,544] contains FP8[512]+BF16[16]; each compressed-pool row U8[320] contains 256 B of E2M1 FP4[512] codes and BF16[32] scales, grouped by 16 channels |
+| Score and merge within group | Valid records decode to BF16[512]; skip window -1; locate compressed positions through the page table with 128 rows per page | Each head on each Core computes QK, an FP32 maximum and denominator; PV weights are rounded to BF16. The 5 Cores exchange statistics, counting sink once per head | Each group root publishes BF16[32,512], totaling [8,64,512]; WO-input reads heads from 16 roots |
+
+Cases in this source run: `fixed_batch` PASS, `full_640` PASS.
+
+The following device final-state view is for `fixed_batch`. Shapes include the capacity and padding actually observed by this case.
+
+| Final-state tensor | Observed shape per owner | dtype | Physical owner |
+| ------------------ | ------------------------ | ----- | -------------- |
+| `attention` | `[32, 512]` | bf16 | 0–1,3–4,30–31,33–34,60–61,63–64,90–91,93–94 |
+
+[Physical coordinates, data types and address lookup](../common/tensor-shapes.md#coordinates-encoding-and-runtime-addresses) · [Deployment](../../operators/c1_reuse_fa/kernels/orchestration/deploy.py)
+
+C1 reuse uses the same Cube QK dot product in K16 panels, accumulating each panel in FP32. After the FP32 block numerators are gathered and summed, the root divides by the FP32 denominator once before casting the FA output to BF16.

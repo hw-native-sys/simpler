@@ -49,3 +49,24 @@ Repository regression entry:
 python -m pytest tests/st/wse/host_build_graph/test_hardware_profile.py \
   --platform wsesim --device 0 --max-parallel 1 --require-pto-isa
 ```
+
+The original DSv4.1 Q `routes_default` case needs 128 distinct live owners.
+Use `q_128core.json` (32 Cores per Device, four Devices) for that full-size
+case; do not fold owners into the 120-Core L25 model or serialize receiver
+cohorts. It uses the same SRAM, GM and reserved-space settings. Build it in a
+separate directory with the same `build_profile` command:
+
+```bash
+python -m tests.st.wse.build_profile \
+  --config tests/st/wse/configs/q_128core.json \
+  --build-root /tmp/wse-q-128
+
+DSV41_PROFILE=/tmp/wse-q-128/profile.json \
+DSV41_FIXTURES=/tmp/wse-q-fixtures \
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/q \
+  --platform wsesim --runtime host_build_graph --device 0-3 \
+  --basetemp /tmp/wse-q-pytest
+```
+
+The Q runner verifies Core31 is available and Core32 is rejected. Other
+DSv4.1 operator cases continue to select the 30-Core profile explicitly.

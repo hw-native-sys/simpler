@@ -13,7 +13,11 @@ from dataclasses import dataclass
 import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from tests.st.wse.host_build_graph.dsv41.operators.common.deployment import require_die
+from tests.st.wse.host_build_graph.dsv41.common import host_binding
+from tests.st.wse.host_build_graph.dsv41.common.deployment import require_die
+from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import (
+    Endpoint,
+)
 
 from .layout import FIELDS, OUTPUT, WORKSPACE_BYTES
 
@@ -51,7 +55,11 @@ class Deployment:
                 raise ValueError("sparse-attention bindings contain only Tensor arguments")
             task = TaskArgs()
             for index in range(blueprint.tensor_count()):
-                task.add_tensor(blueprint.tensor(index), blueprint.tag(index), transfer=blueprint.transfer(index))
+                task.add_tensor(
+                    blueprint.tensor(index),
+                    blueprint.tag(index),
+                    transfer=blueprint.transfer(index),
+                )
             if dependencies:
                 task.add_dep(*dependencies)
             arguments.append(task)
@@ -63,7 +71,7 @@ class Deployment:
         )
 
 
-def bind_chained(worker, bindings, *, workspaces, device_ids=DEVICE_IDS, online=True):
+def bind_chained(worker, bindings, *, workspaces, device_ids=DEVICE_IDS, online=True):  # noqa: PLR0912
     """Bind existing device views; retain workspace ownership through completion.
 
     Keys are (token, half, lane). Values are ordinary Tensor field bindings.
@@ -73,7 +81,52 @@ def bind_chained(worker, bindings, *, workspaces, device_ids=DEVICE_IDS, online=
     The online choice selects the source softmax mode; it never rewrites input payloads.
     """
     device_ids = tuple(device_ids)
-    require_die(worker, device_ids)
+    memories = require_die(worker, device_ids)
+    live, writes = [], []
+    # All eighty inputs remain live while every workspace is initialized.
+    for token in range(8):
+        child = token // 2
+        for half in range(2):
+            for lane in range(5):
+                key = token, half, lane
+                _, core = placement(*key, device_ids)
+                fields = bindings[key]
+                required = {"query", "sink", "window"}
+                if fields.get("has_selection", 1):
+                    required.add("visible")
+                    required.update(("lengths",) if "records" in fields else ("selection", "cache"))
+                else:
+                    required.add("positions")
+                if missing := required.difference(fields):
+                    raise ValueError(f"sparse-attention binding {key} lacks {sorted(missing)}")
+                if fields.get("query_compact", False) and not fields.get("chained", True):
+                    raise ValueError("compact sparse-attention query requires chained packing")
+                writes.append(
+                    (
+                        f"workspace{key}",
+                        Endpoint(
+                            workspaces[key],
+                            WORKSPACE_BYTES,
+                            child,
+                            core,
+                            device_ids[child],
+                        ),
+                    )
+                )
+                for name in FIELDS:
+                    if name == "workspace" or name not in fields:
+                        continue
+                    source = host_binding.tensor_endpoint(
+                        fields[name],
+                        memories[child],
+                        child=child,
+                        core=core,
+                        device_id=device_ids[child],
+                        allow_global=name in ("window", "cache"),
+                    )
+                    if source is not None:
+                        live.append((f"{name}{key}", source))
+    host_binding.validate(memories, device_ids, live=live, writes=writes)
     tasks, outputs, addresses = [], {}, {}
     for child in range(4):
         task = TaskArgs()

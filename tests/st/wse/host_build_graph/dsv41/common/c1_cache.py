@@ -1,0 +1,196 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Native resident bindings for the source C1/C2 main and index page layouts."""
+
+import numpy as np
+from simpler.task_interface import DataType
+
+from .deployment import require_die
+from .index_qw import upload
+from .tensor_transfer import Endpoint
+
+PAGE_ROWS = 128
+INDEX_LAYOUTS = {
+    "split_k": (("position", "byte"), 64),
+    "split_s": (("position", "byte"), 4),
+    "combined_k": (("group", "byte"), 544),
+}
+
+
+def _page_table(table, slots):
+    table = np.asarray(table)
+    if (
+        table.ndim != 1
+        or not table.size
+        or table.dtype.kind not in "iu"
+        or np.any(table < 0)
+        or np.any(table >= (slots + PAGE_ROWS - 1) // PAGE_ROWS)
+    ):
+        raise ValueError("invalid cache page table for the target capacity")
+    return table.astype("<u4", copy=True)
+
+
+def cache_slots(table, slots, start, rows):
+    """Validate the logical range and return the mapped physical slots."""
+    if type(start) is not int or rows < 0 or not 0 <= start <= 131072 - rows:
+        raise ValueError("cache range must fit in the 128K context")
+    pos = np.arange(start, start + rows, dtype="int64")
+    pages = pos // PAGE_ROWS
+    if len(pages) and pages[-1] >= len(table):
+        raise ValueError("cache page table is too short for this batch")
+    mapped = PAGE_ROWS * table[pages].astype("int64") + pos % PAGE_ROWS
+    if np.any(mapped < 0) or np.any(mapped >= slots):
+        raise ValueError("cache batch exceeds the target capacity")
+    return mapped
+
+
+def _resident(worker, memories, device_ids, owners, offset, axes, data, *, owner_placement=None):
+    """Bind an ordinary native SRAM Tensor at each explicitly selected owner."""
+
+    values = np.ascontiguousarray(data)
+    dtype = "u32" if values.dtype == np.dtype("<u4") else "u8"
+    native = DataType.UINT32 if dtype == "u32" else DataType.UINT8
+    placement = {owner: (owner % 4, owner // 4) for owner in owners} if owner_placement is None else owner_placement
+    if (
+        set(placement) != set(owners)
+        or len(set(placement.values())) != len(owners)
+        or any(not 0 <= child < 4 or not 0 <= core < 30 for child, core in placement.values())
+    ):
+        raise ValueError("cache owner placement must name each logical owner's actual child and Core")
+    addresses = {
+        owner: memories[placement[owner][0]].get_base_addr(coreid=placement[owner][1]) + offset for owner in owners
+    }
+    for address in addresses.values():
+        upload(worker, address, values.tobytes())
+    return dict(
+        worker=worker,
+        device_ids=tuple(device_ids),
+        owners=tuple(owners),
+        owner_placement=dict(placement),
+        axes=axes,
+        memory="sram",
+        shape=values.shape,
+        dtype=dtype,
+        addresses=addresses,
+        nbytes=values.nbytes,
+        endpoints={
+            owner: Endpoint(address, values.nbytes, *placement[owner], int(device_ids[placement[owner][0]]))
+            for owner, address in addresses.items()
+        },
+        tensors={owner: address.tensor(shapes=values.shape, dtype=native) for owner, address in addresses.items()},
+    )
+
+
+def bind_main_cache(worker, pool, table, *, owners, offset, page_offset, device_ids=(0, 1, 2, 3), owner_placement=None):
+    pool = np.asarray(pool)
+    if pool.dtype != np.dtype("u1") or pool.ndim != 2 or pool.shape[1] != 320:
+        raise ValueError("main pool must contain 320-byte records")
+    table = _page_table(table, pool.shape[0])
+    memories = require_die(worker, device_ids)
+
+    placement = {owner: (owner % 4, owner // 4) for owner in owners} if owner_placement is None else owner_placement
+    if (
+        set(placement) != set(owners)
+        or len(set(placement.values())) != len(owners)
+        or any(not 0 <= child < 4 or not 0 <= core < 30 for child, core in placement.values())
+    ):
+        raise ValueError("cache owner placement must name each logical owner's actual child and Core")
+    addresses = {owner: memories[placement[owner][0]].get_base_addr(memory="global") + offset for owner in owners}
+    if not addresses:
+        raise ValueError("main cache requires at least one consumer owner")
+    home_windows = tuple(memory.get_base_addr(memory="global") for memory in memories)
+    if len({int(device) // 4 for device in device_ids}) != 1:
+        raise ValueError("main cache home views require one shared GM domain")
+    if any(offset < 0 or offset > window.nbytes or pool.nbytes > window.nbytes - offset for window in home_windows):
+        raise ValueError("main cache payload exceeds a selected home GM window")
+    home_tensors = tuple((window + offset).tensor(shapes=pool.shape, dtype=DataType.UINT8) for window in home_windows)
+    # Four selected Devices share one payload with one canonical view per child.
+    upload(worker, next(iter(addresses.values())), np.ascontiguousarray(pool).tobytes())
+    binding = dict(
+        worker=worker,
+        device_ids=tuple(device_ids),
+        owners=tuple(owners),
+        owner_placement=dict(placement),
+        axes=("slot", "byte"),
+        shape=pool.shape,
+        dtype="u8",
+        memory="global",
+        home_tensors=home_tensors,
+        global_offset=offset,
+        addresses=addresses,
+        nbytes=pool.nbytes,
+        tensors={
+            owner: address.tensor(shapes=pool.shape, dtype=DataType.UINT8) for owner, address in addresses.items()
+        },
+    )
+    return dict(
+        pool=binding,
+        pages=_resident(worker, memories, device_ids, owners, page_offset, ("page",), table, owner_placement=placement),
+        table=table,
+    )
+
+
+def bind_index_cache(
+    worker,
+    split_table,
+    combined_table,
+    *,
+    owners,
+    offsets,
+    history=None,
+    initial=None,
+    device_ids=(0, 1, 2, 3),
+    owner_placement=None,
+):
+    """Initialize explicitly allocated SRAM replicas in their original byte layouts."""
+    if initial is None:
+        split_rows = PAGE_ROWS * np.asarray(split_table).size
+        combined_rows = PAGE_ROWS * np.asarray(combined_table).size
+    else:
+        split_rows = np.asarray(initial["split_k"]).shape[0]
+        combined_rows = 8 * np.asarray(initial["combined_k"]).shape[0]
+    split_table = _page_table(split_table, split_rows)
+    combined_table = _page_table(combined_table, combined_rows)
+    shapes = {"split_k": (split_rows, 64), "split_s": (split_rows, 4), "combined_k": (combined_rows // 8, 544)}
+    if initial is None:
+        keys, scales = history
+        if keys.shape != (len(keys), 64) or scales.shape != (len(keys), 4):
+            raise ValueError("index history requires 64 code bytes and 4 scale bytes per row")
+        split = cache_slots(split_table, split_rows, 0, len(keys))
+        combined = cache_slots(combined_table, combined_rows, 0, len(keys))
+        initial = {name: np.full(shape, 0xA5, "u1") for name, shape in shapes.items()}
+        initial["split_k"][split] = keys
+        initial["split_s"][split] = scales
+        packed = initial["combined_k"]
+        packed[:, :512].reshape(-1, 8, 64)[combined // 8, combined % 8] = keys
+        packed[:, 512:].reshape(-1, 8, 4)[combined // 8, combined % 8] = scales
+    memories = require_die(worker, device_ids)
+    result = dict(split_table=split_table, combined_table=combined_table)
+    for name, (axes, _) in INDEX_LAYOUTS.items():
+        data = np.asarray(initial[name])
+        if data.shape != shapes[name] or data.dtype != np.dtype("u1"):
+            raise ValueError(f"invalid index cache layout {name}")
+        result[name] = _resident(
+            worker, memories, device_ids, owners, offsets[name], axes, data, owner_placement=owner_placement
+        )
+    for name, table in (("split_pages", split_table), ("combined_pages", combined_table)):
+        result[name] = _resident(
+            worker, memories, device_ids, owners, offsets[name], ("page",), table, owner_placement=owner_placement
+        )
+    return result
+
+
+def cache_outputs(main, index, *, page_tables=True):
+    outputs = {name: index[name] for name in INDEX_LAYOUTS}
+    outputs["compressed_pool"] = main["pool"]
+    if page_tables:
+        outputs["compressed_pages"] = main["pages"]
+        outputs["combined_pages"] = index["combined_pages"]
+    return outputs

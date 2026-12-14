@@ -9,11 +9,19 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include <array>
-#include <cstdint>
-namespace hc_ffn_layout {
-constexpr uint32_t owners = 80, local_owners = 20, arena_bytes = 60160;
-constexpr std::array<uint32_t, 12> offsets = {0,     4096,  5120,  5888,  38656, 38784,
-                                              38912, 49152, 53248, 57344, 58368, 59136};
-constexpr std::array<uint32_t, 12> sizes = {4096, 1024, 768, 32768, 12, 96, 10240, 4096, 4096, 1024, 768, 1024};
-}  // namespace hc_ffn_layout
+namespace layout {
+constexpr unsigned RESIDUAL = 0;
+constexpr unsigned ATTENTION = 4096;
+constexpr unsigned COEFF = 5120;
+constexpr unsigned FN = 5888;
+constexpr unsigned SCALE = 38656;
+constexpr unsigned BIAS = 38720;
+constexpr unsigned GAMMA = 38848;
+constexpr unsigned Z = 49088;
+constexpr unsigned WORK = 53184;
+constexpr unsigned STATISTICS = 59328;
+constexpr unsigned FFN_COEFF = 60352;
+constexpr unsigned NORM = 61120;
+constexpr unsigned OBS = 62144;
+constexpr unsigned ARENA = 80064;
+}  // namespace layout

@@ -14,7 +14,7 @@ import numpy as np
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection import norm
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.indexer import operands
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
-from tests.st.wse.host_build_graph.dsv41.operators.common.deployment import CORES
+from tests.st.wse.host_build_graph.dsv41.common.deployment import CORES
 
 ROWS, HIDDEN, CHANNELS, SHARD_K = 8, 5120, 512, 64
 WORK_CORES = HIDDEN // SHARD_K

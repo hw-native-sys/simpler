@@ -9,30 +9,36 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "orchestration_api.h"
-#include "layout.h"
 #include <vector>
-
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 23}; }
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
+    return {.expected_arg_count = 20 * 2 + 3};
+}
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    using namespace hc_ffn_layout;
-    std::vector<CoreTaskArgs> blocks(local_owners);
-    std::vector<Tensor> views;
-    views.reserve(local_owners * 12);
-    WseLaunchSpec launch;
-    for (uint32_t core = 0; core < local_owners; ++core) {
-        blocks[core].add_inout(args.tensor(local_owners).ref());
-        for (uint32_t field = 0; field < offsets.size(); ++field) {
-            views.push_back(args.tensor(core).ref().slice(0, offsets[field], offsets[field] + sizes[field]));
-            if (field < 7) blocks[core].add_input(views.back());
-            else blocks[core].add_inout(views.back());
+    const unsigned phase = args.scalar<unsigned>(0), child = args.scalar<unsigned>(1);
+    const auto device = rt_wse_device_id();
+    for (unsigned id = 0; id < 4; ++id) {
+        std::vector<wse::GroupMember> members;
+        for (unsigned i = 0; i < 20; ++i) {
+            if (4 == 8 && i / 8 != id / 4) continue;
+            members.push_back({device, i, id % 4});
         }
-        blocks[core].add_scalar(
-            uint64_t(0), uint64_t(4 * core + args.scalar<uint32_t>(1)), uint64_t(args.scalar<uint32_t>(0))
-        );
-        launch.block_args.push_back(&blocks[core]);
-        launch.placement.emplace_back(core, std::vector<uint32_t>{0, 1, 2, 3});
+        rt_define_wse_group(id, members);
+    }
+    CoreTaskArgs blocks[20];
+    WseLaunchSpec launch;
+    launch.thread_num = 4;
+    for (unsigned id = 0; id < 4; ++id)
+        launch.group_ids.push_back(id);
+    for (unsigned i = 0; i < 20; ++i) {
+        blocks[i].add_inout(args.tensor(2 * i).ref());
+        blocks[i].add_input(args.tensor(2 * i + 1).ref());
+        blocks[i].add_inout(args.tensor(2 * 20).ref());
+        blocks[i].add_scalar(phase, i * 4 + child, device);
+        launch.placement.emplace_back(i);
+        launch.block_args.push_back(&blocks[i]);
     }
     CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(local_owners);
-    rt_submit_wse_task(0, invocation, launch);
+    invocation.launch_spec.set_block_num(20);
+    invocation.launch_spec.set_require_sync_start(true);
+    rt_submit_wse_task(phase, invocation, launch);
 }

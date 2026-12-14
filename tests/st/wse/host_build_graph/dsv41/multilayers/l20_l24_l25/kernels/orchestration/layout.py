@@ -1,0 +1,87 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Caller-owned private stage reservations for the original short-history case.
+
+These extents describe each public component arena, including its metadata.
+Dependency-private fields retain their original relative offsets. Every stage
+has independent storage through the final whole-chain observation.
+"""
+
+CODE_OFFSET = 0x6000000
+STACK_OFFSET = 0x6200000
+STACK_BYTES = 0x10000
+ALIGNMENT = 512
+
+STAGE_BYTES = {
+    20: {
+        "front": 6291456,
+        "wo_input": 137536,
+        "wo_projection": 1429504,
+        "hc_ffn": 80064,
+        "gate": 411560,
+        "ffn": 2141504,
+        "combine": 28728,
+        "compressor": 190080,
+        "q": 1239328,
+        "weights": 85504,
+        "k": 148416,
+        "scan": 2240,
+        "retrieve": 248832,
+        "attention": 467840,
+        "attention_selection": 5128,
+        "split_k": 8192,
+        "split_s": 512,
+        "combined_k": 8704,
+        "split_pages": 4,
+        "combined_pages": 4,
+        "main_pages": 8,
+        "compressed_pages": 8,
+    },
+    24: {
+        "front": 6291456,
+        "wo_input": 137536,
+        "wo_projection": 1429504,
+        "hc_ffn": 80064,
+        "gate": 411560,
+        "ffn": 2141504,
+        "combine": 28728,
+        "index_project": 229376,
+        "scan": 2304,
+        "attention": 4241728,
+    },
+    25: {
+        "front": 6291456,
+        "wo_input": 137536,
+        "wo_projection": 1429504,
+        "hc_ffn": 80064,
+        "gate": 411560,
+        "ffn": 2141504,
+        "combine": 28728,
+        "attention": 512256,
+    },
+}
+
+
+def allocate():
+    """Return three independent 512-byte-aligned sets of component arenas."""
+    cursor, offsets, ledger = 0, {}, []
+    for layer in (20, 24, 25):
+        offsets[layer] = {}
+        for name, nbytes in STAGE_BYTES[layer].items():
+            cursor = (cursor + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
+            offsets[layer][name] = cursor
+            reserved = (nbytes + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
+            ledger.append(
+                dict(layer=layer, stage=name, offset=cursor, nbytes=nbytes, reserved=reserved, end=cursor + nbytes)
+            )
+            cursor += reserved
+    if cursor > CODE_OFFSET:
+        raise ValueError("resident multi-layer data exceeds the original application code boundary")
+    return offsets, tuple(ledger), cursor

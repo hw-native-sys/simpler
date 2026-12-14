@@ -6,18 +6,12 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Original whole-operator cases and final-check flow on native Simpler."""
-
-from tests.st.wse.host_build_graph.dsv41.operators.wo_projection import program
-from tests.st.wse.host_build_graph.dsv41.operators.wo_projection.kernels.orchestration import deploy as deployment
 
 from . import golden
 
-build_spec = program.build
-deploy = deployment.deploy
-
-INTERFACE_VERSION = 2
 cases = ("fixed_batch", "native_grouped_projection")
+
+
 final_checks = {"operator_precision": golden.check_precision}
 
 

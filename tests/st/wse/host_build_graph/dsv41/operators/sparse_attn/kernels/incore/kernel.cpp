@@ -8,8 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "../../../common/sparse_attn/kernel.cpp"
-#include "../../../common/linx_core_context.h"
+#include "../../../../common/sparse_attn/kernel.cpp"
+#include "../../../../common/linx_core_context.h"
 #include "../orchestration/layout.h"
 #include "tensor.h"
 
@@ -31,7 +31,7 @@ static void execute_sparse_attn_native(int64_t *args) {
     uint64_t bases[5];
     for (unsigned i = 0; i < 5; ++i)
         bases[i] = args[FIELDS + 2 + i];
-    peer::Group lane{workspace, nullptr, WORKSPACE_BYTES, 0, rank, 5, bases, &barrier};
+    peer::Group lane{workspace, WORKSPACE_BYTES, rank, 5, bases, &barrier};
     sparse_attn_op::ThreadGroups groups[] = {{block, lane}, {block, lane}, {block, lane}, {block, lane}};
     execute<Online>(
         query, query_src, sparse_tensor<float>(args[2]), sparse_tensor<int32_t>(args[3]), meta[5], meta[6],

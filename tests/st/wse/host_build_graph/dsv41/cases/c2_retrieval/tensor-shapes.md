@@ -1,0 +1,30 @@
+# Source tensor contract: c2_retrieval
+
+## Source 120-Core deployment
+
+Retrieval reads populated index pages and the main KV pool. Each query scans blocks of eight positions across three columns, totaling 15 Cores, in one reticle; padding is masked by valid counts, and the root Core merges Top-512. C2 produces one compressed record per two rows.
+
+## Inputs, shards and delivery
+
+| Stage | Logical inputs and types | Effective shards and compute members | Output, layout and delivery |
+| ----- | ------------------------ | ------------------------------------ | --------------------------- |
+| Index pages | Separate pages and interleaved pages, each with its own page table | Each of 8 cache Cores holds a copy | Each position has 64 B of FP4 codes and 4 B of E8M0 scales. In the interleaved layout, each eight-position block has 512 B of codes followed by 32 B of scales |
+| Main KV pool | 320 B compressed records on Bailu and the main page table | FA maps selected logical positions to physical rows | The physical row is 128×page_table[logical_position//128]+offset_within_page |
+| LI scan and selection | 32 heads per query, head dimension 128; K grouped FP4/E8M0, scaled weights BF16[32] (64 B); valid history length floor((start+t+1)/2) | 15 Cores in three columns of the same reticle partition S in blocks of 8 positions; four PEs take turns handling matrix tiles of 32 positions, padding only the final matrix tile. Head-by-head BF16 accumulation preserves the original rounding order, and only final position scores go to Top-K | Each query root gathers 15 summaries and selects at most 512 positions; the header contains an I32 valid count plus 512 I32 IDs, with unused IDs=-1 |
+
+## Tasks and synchronization
+
+The Host prepares read-only caches during standalone deployment, rounds scaled FP32 logical weights to BF16 and writes them to scanning Cores, exporting them through `scan_weights`; the device executes only `scan_and_select` (120 Cores). L2 `scan_weights` have already been scaled by the upstream projection, and retrieval directly binds those shards. L2 receives caches already written by Compressor and C2 Indexer and explicitly deploys [sparse_attn](../sparse_attn/tensor-shapes.md) after `scan_and_select`, reading retrieval's Top-512 output and the compressed pool. Cache bytes and quantization midpoints are validated in the [dedicated C2 writeback cases](https://github.com/zhusy54/wse-kernel-lib/blob/905c503cf3446ca451de3b11add676dc61c4757e/examples/dsv41/cases/c2_cache_writeback/tensor-shapes.md).
+
+- For stripes with valid history, all four PEs jointly rearrange the query and read it after an intra-Core rendezvous. Scoring PEs directly read four blocks of historical K into their own matrix input buffers. Empty stripes publish empty summaries directly. After ReLU, QK is converted to BF16 and accumulated in head order 0–31 using BF16 TFMA, with one rounding per fused multiply-add. For stripes longer than 512 positions, two rounds of Tile histograms locate the threshold, and the four PEs write their own summary intervals according to selected counts. Ties at the threshold favor smaller global position IDs. If any PE has more than 512 candidates, the four PEs filter summaries in groups and PE0 merges retained candidates.
+
+The following device final-state views are for `fixed_batch`. Shapes include the capacity and padding actually observed by this case.
+
+| Final-state tensor | Observed shape per owner | dtype | Physical owner |
+| ------------------ | ------------------------ | ----- | -------------- |
+| `selected_positions` | `[1, 2052]` | u8 | 0,3,30,33,60,63,90,93 |
+| `scan_weights` | `[1, 32]` | bf16 | 0–119 |
+
+[Physical coordinates, data types and address lookup](../common/tensor-shapes.md#coordinates-encoding-and-runtime-addresses) · [Deployment](../../operators/c2_retrieval/kernels/orchestration/deploy.py)
+
+The compatibility path accepts index pages with `ratio=1` and additionally outputs at most 2048 candidate blocks. `ratio_one_history_16401` covers both long-stripe Top‑K and candidate-block output.

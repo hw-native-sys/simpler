@@ -1,34 +1,35 @@
-# c1_compressor tensor contract
+# Source tensor contract: c1_compressor
 
-The source contract is kernel-lib `905c503cf3446ca451de3b11add676dc61c4757e`,
-`examples/dsv41/operators/c1_compressor/{application.py,golden.py,tensor-shapes.md}`.
-The native target uses four Devices with 30 Cores and four PEs per Core.
+## Source 120-Core deployment
 
-| Field | Logical shape / dtype | Native ownership and storage |
-| --- | --- | --- |
-| X | `[8,5120]` BF16 | 80 logical ranks, K64 per Core: `[8,64]` |
-| Wkv | `[512,5120]` BF16 | K64 per rank, packed `[64,512]`; PE owns N128 and eight N16 matrix blocks |
-| Partial | `[8,512]` FP32 per rank | Rank-ordered N32 reduction; logical ranks0–7 retain their corresponding complete FP32 row |
-| Gamma | `[512]` FP32 | Same source values on result-row owners; four PE column stripes |
-| Query source | `[8,128,17]` U8 logical | Shard s at rank `s%80`, slot `s//80`; each Core reserves two `[8,17]` slots |
-| Latent output | `[8,512]` BF16 per rank | Four PEs normalize the owned row, then all80 ranks gather complete replicas |
-| Query gather | `[8,2176]` U8 per rank | All80 ranks hold exact complete Q; each PE gathers two token rows |
-| Latent observed | `[8,1,512]` FP32 | One row from each logical rank0–7 |
+The working group uses the first 80 entries of the Runtime owner table and supports permutations from logical rank to physical owner. Each working Core receives local BF16 `X[8,64]` and transposed weights `Wpacked[64,512]`. The compute and gather tasks each dispatch 80 blocks. By default, 120 Cores are resident, and the remaining 40 Cores participate in Runtime stage barriers.
 
-Default physical placement is `Device=r%4`, `Core=r//4`, twenty ranks on each
-Device. The source `permuted_two_batches` mapping remains physical owner
-`(11+29*r)%120`, mapped to `Device=owner//30`, `Core=owner%30`, with counts
-21/20/19/20. The logical K64 partition and rank reduction order are unchanged.
+## Inputs, shards and delivery
 
-Projection, ordered reduction, result-row collection/RMSNorm publication and
-Q/latent collection are four explicit native phases. All four Devices submit
-ready work together in each phase. Host completion supplies cross-Device
-readiness and consumption boundaries; no Device-local Group is used as a
-cross-Device barrier. Common transport encapsulates shared-GM publication,
-result addressing and PTO TLOAD/TSTORE. No cross-Device SRAM DMA is assumed.
+| Stage | Logical inputs and types | Effective shards and compute members | Output, layout and delivery |
+| ----- | ------------------------ | ------------------------------------ | --------------------------- |
+| Task 81 Wkv projection and directed SUM | X BF16[8,5120], Wkv BF16[512,5120] | 80 Cores partition K64, with N128 per PE across four PEs. Each PE reuses one X Tile to execute eight N16 output blocks. The same PE continues reducing the same column range; N32 blocks stagger reduction owners by PE. | Each N32 block is accumulated in logical rank order 0–79. Logical ranks 0–7 each gather one complete FP32 row in local `compressor_k[rank,:]`. |
+| Task 81 standalone RMSNorm | FP32[8,512] projection results and FP32[512] gamma | Ranks 0–7 each process one row, with the four PEs retaining the projection's N128 partitioning. | Each of the four PEs writes BF16 N128, forming `latent_out[rank,:]` on the same owner. |
+| Task 82 standalone Q and latent gathering | Indexer Q logical shards and published latent rows | Q shard `s` occupies a slot on rank `s%80`, indexed by `s//80`. Each token's shard contains 16 B of codes and 1 B of scale; one M32 Tile reads and writes the 17 valid bytes. | Each of the 80 working Cores gathers complete U8[8,2176] Q and BF16[8,512] latent. Each PE gathers Q for two tokens and moves 256 B from each remote latent row. |
 
-Each batch has an independent 131072-byte SRAM arena per Core and an independent
-common publication region. Batch1 cannot overwrite batch0 observed outputs.
-The private offset contract is in the operator's `kernels/orchestration/layout.h`
-and `layout.py`. The source main-cache mathematics remains compiled but is not
-part of these three standalone cases or their current native production binding.
+Standalone cases include `fixed_batch`, `two_batches` and `permuted_two_batches`. Two-batch cases retain final states per batch using suffixes `_0` and `_1`.
+
+L20 Task 81 reads local BF16 `norm[8,64]` from MLA prolog and gathers one complete FP32 row at each of logical ranks 0–7. PE0 performs RMSNorm in the original L20 accumulation order, publishing an unrotated BF16[1,512] row. The K pipeline gathers its own 64 columns according to `row_records`.
+
+The four PEs on each row-owning Core encode adjacent groups of 128 channels. PE3 rotates the last 64 dimensions in a local SRAM temporary buffer. Each row is mapped through the page table with 128 rows per page to a 320 B record on Bailu; the first 256 B hold 32 code groups and the last 64 B hold 32 BF16 scales. Each row-owning Core allocates a 56 B main-pool descriptor and a 128 B rotation buffer.
+
+Task 81 performs an 80-Core same-PE lane synchronization after projection and another after N32 block reduction. Result delivery writes only non-source blocks on the corresponding row owner. In standalone cases, each PE reads its published FP32 N128 once, rounds to BF16 RNE and reuses it in the Tile. The four PEs exchange N128 squared sums using four Core4 GMOV operations, each with one 128 B M16 Tile containing one valid FP32 value. Each PE adds in column order, computes the reciprocal RMS within the Tile, then multiplies by FP32 gamma and writes its own column segment using BF16 RNE. Per batch, projection reads on each row owner decrease from 4 KiB to 2 KiB.
+
+At the start of Task 82, Q source shards and each owner's BF16 latent source row have already been published. Source data is read-only during gathering; PEs write non-overlapping shards, and the Runtime stage boundary publishes results.
+
+Projection Cube Tiles use M32 and N8; FP32 reduction and gathering use M32; RMSNorm uses M16. SRAM tensors remain row-major.
+
+The following device final-state views are for `fixed_batch`. Shapes include the capacity and padding actually observed by this case.
+
+| Final-state tensor | Observed shape per owner | dtype | Physical owner |
+| ------------------ | ------------------------ | ----- | -------------- |
+| `latent` | `[1, 512]` | fp32 | Working-group ranks 0–7 |
+| `latent_out` | `[8, 512]` | bf16 | 80 working Cores |
+| `q_gather` | `[8, 2176]` | u8 | 80 working Cores |
+
+[Physical coordinates, data types and address lookup](../common/tensor-shapes.md#coordinates-encoding-and-runtime-addresses) · [Deployment](../../operators/c1_compressor/kernels/orchestration/deploy.py)

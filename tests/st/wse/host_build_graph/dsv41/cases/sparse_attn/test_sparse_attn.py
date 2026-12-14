@@ -9,15 +9,12 @@
 """The three original sparse-attention cases on the native four-Device topology."""
 
 import json
-from pathlib import Path
 
 import numpy as np
 import pytest
 from simpler import Worker
 from simpler.task_interface import CallConfig
 
-from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.build_profile import L25_CONFIG, build_profile
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.deploy import prepare_standalone
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.program import build_program
 
@@ -45,15 +42,9 @@ def compare(actual, expected, *, exact=False, atol=0, rtol=0, max_nrms=None):
             assert distance <= max_nrms * norm
 
 
-@pytest.fixture(scope="module")
-def sparse_attn_profile(tmp_path_factory):
-    profile = build_profile(L25_CONFIG, tmp_path_factory.mktemp("sparse_attn_runtime30"))
-    previous = RuntimeBuilder._LIB_DIR
-    RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
-    try:
-        yield profile
-    finally:
-        RuntimeBuilder._LIB_DIR = previous
+@pytest.fixture
+def sparse_attn_profile(dsv41_profile):
+    return dsv41_profile
 
 
 @pytest.mark.parametrize("case", cases)
@@ -63,7 +54,9 @@ def test_sparse_attn(case, tmp_path, st_platform, st_device_ids, sparse_attn_pro
     assert sparse_attn_profile["hardware"]["pe_per_core"] == 4
     device_ids = tuple(st_device_ids)
     program = build_program(tmp_path / "build")
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=device_ids, num_sub_workers=0)
+    worker = Worker(
+        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+    )
     try:
         handle = worker.register(program)
         worker.init()
