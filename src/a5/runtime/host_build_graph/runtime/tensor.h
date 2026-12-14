@@ -24,9 +24,11 @@
 #pragma once
 
 #include "task_interface/tensor.h"
+#if defined(__DAV_VEC__) || defined(__DAV_CUBE__)
+#include "host_build_graph/device/include/hbg_device_tensor.h"
+#else
 #include "host_build_graph/tensor.h"
+#endif
 
-// The name is unqualified for the same reason host_build_graph's own shim gives:
-// nothing on a kernel or orchestration include path reaches task_interface/buffer.h,
-// which declares a different `Tensor` at global scope.
-using Tensor = simpler::hbg::Tensor;
+// Kernel and orchestration sources share the public name.
+using simpler::hbg::Tensor;

@@ -12,13 +12,14 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
-#include "../common/launch_spec.h"
+#include "launch_spec.h"
+#include "host_build_graph/kernel_tensor_data.h"
 #include "host_build_graph/host/orchestrator.h"
 #include "launch.h"
 
 struct WseBlockArguments {
     WseBlockPlan plan{};
-    std::vector<simpler::hbg::Tensor> tensors;
+    std::vector<simpler::hbg::KernelTensorData> tensors;
     std::vector<TensorArgType> directions;
     std::vector<uint64_t> scalars;
     std::vector<int32_t> scalar_parameters;

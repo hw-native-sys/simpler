@@ -71,7 +71,8 @@ inline bool plan_calendar_args_dump(
             task.kernel_id[role] = shape.kernel_ids[role];
         task.argument_region_base = device_sm;
         task.argument_region_bytes = runtime->dev.sm_image_bytes;
-        if (payload.tensor_count > 0) task.tensors_address = image_address(payload.tensor_data());
+        if (payload.tensor_count > 0)
+            task.tensors_address = image_address(payload.tensor_data<simpler::hbg::KernelTensorData>());
         if (payload.scalar_count > 0) task.scalars_address = image_address(payload.scalar_data());
         if (!append_calendar_args_dump_task(*plan, level, task, payload.tensor_count, payload.scalar_count))
             return false;

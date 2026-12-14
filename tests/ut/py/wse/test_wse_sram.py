@@ -27,7 +27,7 @@ int main() {
     alignas(64) uint64_t data[16]{};
     Tensor tensor{};
     tensor.buffer.addr = reinterpret_cast<uint64_t>(data);
-    tensor.buffer.size = sizeof(data);
+    static_assert(sizeof(Tensor) == 64 && alignof(Tensor) == 64);
     tensor.dtype = DataType::UINT64;
     tensor.ndims = 1;
     tensor.shapes[0] = 3;
@@ -40,7 +40,16 @@ int main() {
     tensor.start_offset = 0;
     tensor.shapes[0] = 65537;
     tensor.strides[0] = 65536;
-    assert(!wse::tensor_span(tensor, address, bytes));
+    assert(wse::tensor_span(tensor, address, bytes));
+    assert(bytes == ((uint64_t{1} << 32) + 1) * sizeof(uint64_t));
+    wse::SramView view;
+    struct { wse::SramRegion region{}; wse::SramAllocation allocation{}; } map;
+    map.region.base = tensor.buffer.addr;
+    map.region.capacity = sizeof(data);
+    map.allocation.base = tensor.buffer.addr;
+    map.allocation.bytes = sizeof(data);
+    const wse::SramAccess access{0, offsetof(decltype(map), allocation), 1, 1};
+    assert(!wse::resolve_sram(reinterpret_cast<uint64_t>(&map), access, address, bytes, view));
     tensor.ndims = 2;
     tensor.shapes[0] = tensor.shapes[1] = UINT32_MAX;
     tensor.strides[0] = tensor.strides[1] = UINT32_MAX;
@@ -61,7 +70,7 @@ int main() {
         "src/wse/runtime/host_build_graph/runtime",
     ]
     subprocess.run(
-        [compiler.gxx15.cxx_path, "-std=c++17", "-O2"]
+        [compiler.gxx15.cxx_path, "-std=c++17", "-O2", "-D__CPU_SIM"]
         + ["-I" + str(root / path) for path in includes]
         + [str(source), "-o", str(binary)],
         check=True,

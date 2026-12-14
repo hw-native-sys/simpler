@@ -59,6 +59,7 @@
 #include "submission.h"
 #include "host_build_graph/host/graph_recorder_pool.h"
 #include "host_build_graph/runtime_core.h"
+#include "host_build_graph/host/image_pack.h"
 #include "host_build_graph/shared_memory.h"
 #include "host_build_graph/types.h"
 #include "host_build_graph/runtime.h"
@@ -678,8 +679,7 @@ bool create_scheduler_state(
         block_offsets[ref] = reserve(blocks.size() * sizeof(WseBlockPlan), alignof(WseBlockPlan));
         for (const auto &block : blocks) {
             auto plan = block.plan;
-            plan.tensors_offset =
-                reserve(block.tensors.size() * sizeof(simpler::hbg::Tensor), alignof(simpler::hbg::Tensor));
+            plan.tensors_offset = reserve(block.tensors.size() * sizeof(simpler::hbg::KernelTensorData), 64);
             // Scalar values and boundary indices are adjacent within this WSE-only image.
             plan.scalars_offset = reserve(block.scalars.size() * sizeof(uint64_t), alignof(uint64_t));
             reserve(block.scalar_parameters.size() * sizeof(int32_t), alignof(int32_t));
@@ -842,7 +842,7 @@ bool create_scheduler_state(
                 if (!block.tensors.empty())
                     std::memcpy(
                         descriptor_bytes + wire.tensors_offset, block.tensors.data(),
-                        block.tensors.size() * sizeof(simpler::hbg::Tensor)
+                        block.tensors.size() * sizeof(simpler::hbg::KernelTensorData)
                     );
                 if (!block.scalars.empty()) {
                     std::memcpy(
@@ -982,7 +982,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     );
     always_assert(compacted == image_bytes);
 
-    const sm_layout::SegmentOffsets device_segments = sm_layout::segment_offsets(sm_layout::image_extents(bind_usage));
+    const sm_layout::SegmentOffsets device_segments = sm_layout::image_segment_offsets(bind_usage);
     for (auto &instance : plan.native_graph.instances) {
         const auto *storage =
             reinterpret_cast<const ChipTaskStorage *>(upload_base + copied_bytes + device_segments.storage) +
@@ -1239,7 +1239,7 @@ int32_t run_host_orchestration(
         static_cast<uint64_t>(orch_state.tensor_pool_cursor),
         static_cast<uint64_t>(orch_state.scalar_pool_cursor),
     };
-    const uint64_t image_bytes = sm_layout::segment_offsets(sm_layout::image_extents(bind_usage)).end;
+    const uint64_t image_bytes = sm_layout::image_segment_offsets(bind_usage).end;
     runtime->dev.sm_image_bytes = image_bytes;
 
     // Commit grow-only arenas after orchestration determines image and heap sizes.

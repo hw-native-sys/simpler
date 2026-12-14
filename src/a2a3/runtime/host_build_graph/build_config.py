@@ -31,31 +31,24 @@
 # recursive glob: "host" code uses the STL containers the AICPU target forbids, so it
 # has to live outside any directory that target names.
 #
-# Headers stay flat there, except in host/orchestration: the API header includes
-# "tensor.h", which must resolve along the include path to the arch-local
-# runtime/tensor.h shim for the `using Tensor` alias that shim declares. A quoted
-# include searches its own directory first, so a header sitting next to the flat
-# tensor.h here would bind to this directory's definition and lose that alias.
-#
-# That directory is also on every target's include path, which is what lets the
-# runtime-agnostic platform and worker sources reach this runtime's runtime.h and
-# types.h by bare name: they resolve here when compiled for host_build_graph and to
-# tensormap_and_ringbuffer's own copies when compiled for that runtime. "runtime"
-# precedes it, so an arch-local header still wins over a shared one of the same name.
+# The device include path selects the launch-only runtime.h for AICore and
+# AICPU. The Host builds the full Runtime, including orchestration state.
+# Kernel and orchestration code enter through the arch-local runtime/tensor.h.
 SHARED = "../../../common/host_build_graph"
 
 BUILD_CONFIG = {
     "aicore": {
-        "include_dirs": ["runtime", "common", "..", SHARED],
+        "include_dirs": [f"{SHARED}/device/include", "runtime", "common", "..", SHARED],
         "source_dirs": ["aicore"],
     },
     "aicpu": {
-        "include_dirs": ["runtime", "common", "..", SHARED],
+        "include_dirs": [f"{SHARED}/device/include", "runtime", "common", "..", SHARED],
         "source_dirs": [
             "aicpu",
             "runtime",
             f"{SHARED}/device",
-            f"{SHARED}/shared",
+            f"{SHARED}/shared/assert",
+            f"{SHARED}/shared/memory",
             f"{SHARED}/full_arena",
         ],
     },

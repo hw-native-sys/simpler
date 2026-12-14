@@ -521,7 +521,10 @@ TEST(GraphScalarProvenance, EveryBoundaryParameterNamesItself) {
 
 TEST(GraphExecutionArguments, MaterializationWritesTheOnlyScalarStorage) {
     std::array<uint8_t, 64> first{}, second{};
-    const auto recorded_image = make_test_graph_image(0x1234, reinterpret_cast<uint64_t>(first.data()));
+    const auto recorded_image = make_test_graph_image(
+        0x1234, reinterpret_cast<uint64_t>(first.data()), 1, TestRoot::ORDINARY, TestEdDefect::NONE,
+        TestBoundary::WITH_TENSOR, GraphArgumentStorage::KERNEL_ARGUMENTS
+    );
     const TestGraphImageObject object(recorded_image);
     for (uint64_t value : {17U, 93U}) {
         OuterHeap heap(recorded_image, 0xa5, GraphArgumentStorage::KERNEL_ARGUMENTS);
@@ -536,7 +539,7 @@ TEST(GraphExecutionArguments, MaterializationWritesTheOnlyScalarStorage) {
             auto *args = execution->kernel_arguments(i);
             ASSERT_NE(args, nullptr);
             EXPECT_EQ(reinterpret_cast<uintptr_t>(args) % 64, 0U);
-            EXPECT_EQ(args[0], reinterpret_cast<uint64_t>(payload.tensor_data()));
+            EXPECT_EQ(args[0], reinterpret_cast<uint64_t>(payload.tensor_data<simpler::hbg::KernelTensorData>()));
             EXPECT_EQ(payload.scalar_data(), args + payload.tensor_count);
             EXPECT_EQ(args[payload.tensor_count], i == 0 ? value : 18U);
             payload.scalar_data()[0] = 271;
@@ -546,7 +549,10 @@ TEST(GraphExecutionArguments, MaterializationWritesTheOnlyScalarStorage) {
 }
 
 TEST(GraphExecutionArguments, AliasedPackedOutputsKeepPrivateExecutionArguments) {
-    const auto recorded_image = make_test_graph_image(0x1234, 0);
+    const auto recorded_image = make_test_graph_image(
+        0x1234, 0, 1, TestRoot::ORDINARY, TestEdDefect::NONE, TestBoundary::WITH_TENSOR,
+        GraphArgumentStorage::KERNEL_ARGUMENTS
+    );
     const TestGraphImageObject object(recorded_image);
     AlignedStorage outputs(object.graph()->required_heap, 0x5a);
     OuterHeap first(recorded_image, 0, GraphArgumentStorage::KERNEL_ARGUMENTS);
@@ -566,14 +572,62 @@ TEST(GraphExecutionArguments, AliasedPackedOutputsKeepPrivateExecutionArguments)
     EXPECT_EQ(a->task_at(0).task.packed_buffer_base, outputs.data());
     EXPECT_EQ(b->task_at(0).task.packed_buffer_base, outputs.data());
     const uint64_t output_view = reinterpret_cast<uint64_t>(outputs.bytes() + 16);
-    EXPECT_EQ(a->task_at(1).payload.tensor_data()[0].buffer.addr, output_view);
-    EXPECT_EQ(b->task_at(1).payload.tensor_data()[0].buffer.addr, output_view);
+    EXPECT_EQ(a->task_at(1).payload.tensor_data<simpler::hbg::KernelTensorData>()[0].buffer.addr, output_view);
+    EXPECT_EQ(b->task_at(1).payload.tensor_data<simpler::hbg::KernelTensorData>()[0].buffer.addr, output_view);
     EXPECT_NE(a->kernel_arguments(0), b->kernel_arguments(0));
     EXPECT_EQ(a->kernel_arguments(0)[1], 17U);
     EXPECT_EQ(b->kernel_arguments(0)[1], 93U);
     EXPECT_TRUE(std::all_of(outputs.bytes(), outputs.bytes() + outputs.size(), [](uint8_t value) {
         return value == 0x5a;
     }));
+}
+
+TEST(GraphExecutionArguments, CompactGraphRebindsPredicatesAndRejectsOutOfRangeReferences) {
+    for (const auto storage : {GraphArgumentStorage::SCALARS, GraphArgumentStorage::KERNEL_ARGUMENTS}) {
+        for (int mutation = 0; mutation < 6; ++mutation) {
+            SCOPED_TRACE(mutation);
+            auto image = make_test_graph_image(
+                0x1234, 0x1000, 1, TestRoot::PREDICATED, TestEdDefect::NONE, TestBoundary::WITH_TENSOR, storage
+            );
+            const auto *graph = reinterpret_cast<const Graph *>(image.data());
+            ASSERT_EQ(graph->off_scalars - graph->off_tensors, 2 * 64U);
+            auto *tensors = reinterpret_cast<simpler::hbg::KernelTensorData *>(image.data() + graph->off_tensors);
+            auto *predicate = reinterpret_cast<GraphPredicate *>(image.data() + graph->off_predicates);
+            switch (mutation) {
+            case 1:
+                tensors[0].buffer.addr = GRAPH_PARAMETER_TAG | 1;
+                break;
+            case 2:
+                tensors[1].buffer.addr = graph->required_heap - 1;
+                break;
+            case 3:
+                predicate->elem_offset = 1;
+                break;
+            case 4:
+                predicate->producer_plus_one = 1;
+                break;
+            case 5:
+                tensors[0].start_offset = UINT64_MAX;
+                break;
+            }
+            const TestGraphImageObject object(image);
+            OuterHeap heap(image, 0, storage);
+            auto *execution = heap.initialize_execution(object, 0x3000, 17);
+            ASSERT_NE(execution, nullptr);
+            const auto result = graph_execution_materialize_slice(*execution->outer_slot, *execution, heap.image(), 2);
+            if (mutation == 0) {
+                ASSERT_EQ(result, GraphMaterializeResult::MATERIALIZED);
+                EXPECT_EQ(execution->task_at(0).payload.predicate.addr, 0x3000U);
+                const auto *first = execution->task_at(0).payload.tensor_data<simpler::hbg::KernelTensorData>();
+                const auto *second = execution->task_at(1).payload.tensor_data<simpler::hbg::KernelTensorData>();
+                EXPECT_EQ(reinterpret_cast<uintptr_t>(second) - reinterpret_cast<uintptr_t>(first), 64U);
+                if (storage == GraphArgumentStorage::KERNEL_ARGUMENTS)
+                    EXPECT_EQ(execution->kernel_arguments(1)[0] - execution->kernel_arguments(0)[0], 64U);
+            } else {
+                EXPECT_EQ(result, GraphMaterializeResult::INVALID);
+            }
+        }
+    }
 }
 
 TEST(GraphExecutionStorage, ComputesAlignedExactSize) {
@@ -588,7 +642,7 @@ TEST(GraphExecutionStorage, ComputesAlignedExactSize) {
     EXPECT_GE(layout.tasks_offset, sizeof(GraphExecution));
     EXPECT_EQ(layout.tensors_offset, layout.tasks_offset + TASK_COUNT * sizeof(ChipTaskStorage));
     EXPECT_EQ(layout.tensors_offset % alignof(simpler::hbg::Tensor), 0U);
-    EXPECT_EQ(layout.arguments_offset, layout.tensors_offset + TENSOR_ARGS * sizeof(simpler::hbg::Tensor));
+    EXPECT_EQ(layout.arguments_offset, layout.tensors_offset + TENSOR_ARGS * sizeof(simpler::hbg::KernelTensorData));
     // The execution's own fanin CSR follows the scalar pool, whose element
     // alignment already covers both arrays, then the byte-aligned state array
     // closes the image.
@@ -700,7 +754,7 @@ TEST(GraphExecutionReplay, ResubmissionRebuildsFromGraph) {
     storage.slot.active_mask = LaneMask(/*aic=*/true, /*aiv0=*/true, /*aiv1=*/false);
     storage.payload.scalar_data()[0] = 2718;
     execution->task_at(1).payload.scalar_data()[0] = 31415;
-    storage.payload.tensor_data()[0].version = 1618;
+    storage.payload.tensor_data<simpler::hbg::KernelTensorData>()[0].start_offset = 1618;
     storage.slot.completed_subtasks.store(1, std::memory_order_relaxed);
     storage.payload.published_block_count.store(1, std::memory_order_relaxed);
 
@@ -717,11 +771,17 @@ TEST(GraphExecutionReplay, ResubmissionRebuildsFromGraph) {
     EXPECT_EQ(storage.slot.active_mask, LaneMask::aic());
     EXPECT_EQ(storage.payload.scalar_data()[0], 99U);
     EXPECT_EQ(execution->task_at(1).payload.scalar_data()[0], 18U);
-    EXPECT_EQ(storage.payload.tensor_data()[0].version, 0);
+    EXPECT_EQ(storage.payload.tensor_data<simpler::hbg::KernelTensorData>()[0].start_offset, 0);
     EXPECT_EQ(storage.task.task_id, TaskId::make_sub_task(/*parent_id=*/8, /*local_id=*/0));
     EXPECT_EQ(storage.task.packed_buffer_base, heap.base());
-    EXPECT_EQ(storage.payload.tensor_data()[0].buffer.addr, reinterpret_cast<uint64_t>(second_boundary.data()));
-    EXPECT_EQ(execution->task_at(1).payload.tensor_data()[0].buffer.addr, reinterpret_cast<uint64_t>(heap.base() + 16));
+    EXPECT_EQ(
+        storage.payload.tensor_data<simpler::hbg::KernelTensorData>()[0].buffer.addr,
+        reinterpret_cast<uint64_t>(second_boundary.data())
+    );
+    EXPECT_EQ(
+        execution->task_at(1).payload.tensor_data<simpler::hbg::KernelTensorData>()[0].buffer.addr,
+        reinterpret_cast<uint64_t>(heap.base() + 16)
+    );
     EXPECT_EQ(storage.slot.completed_subtasks.load(std::memory_order_relaxed), 0);
     EXPECT_EQ(storage.payload.published_block_count.load(std::memory_order_relaxed), 0);
     EXPECT_EQ(storage.payload.dump_metadata.dump_arg_mask, uint64_t{1} << 0);
@@ -768,8 +828,14 @@ TEST(GraphExecutionReplay, ReplaysABodyWithNoBoundaryTensor) {
     // Both body tensors resolve against the heap, because neither can name a parameter.
     ChipTaskStorage &root = execution->task_at(0);
     ASSERT_EQ(root.payload.tensor_count, 1);
-    EXPECT_EQ(root.payload.tensor_data()[0].buffer.addr, reinterpret_cast<uint64_t>(heap.base() + 64));
-    EXPECT_EQ(execution->task_at(1).payload.tensor_data()[0].buffer.addr, reinterpret_cast<uint64_t>(heap.base() + 16));
+    EXPECT_EQ(
+        root.payload.tensor_data<simpler::hbg::KernelTensorData>()[0].buffer.addr,
+        reinterpret_cast<uint64_t>(heap.base() + 64)
+    );
+    EXPECT_EQ(
+        execution->task_at(1).payload.tensor_data<simpler::hbg::KernelTensorData>()[0].buffer.addr,
+        reinterpret_cast<uint64_t>(heap.base() + 16)
+    );
     // The boundary still carries scalars, and the one that follows a parameter takes this
     // invocation's value.
     ASSERT_EQ(root.payload.scalar_count, 1);
@@ -789,7 +855,10 @@ TEST(GraphExecutionReplay, ReplaysABodyWithNoBoundaryTensor) {
         graph_execution_materialize_slice(outer_slot, *execution, heap.image(), 2), GraphMaterializeResult::MATERIALIZED
     );
     EXPECT_EQ(execution->task_at(0).payload.scalar_data()[0], 99U);
-    EXPECT_EQ(execution->task_at(0).payload.tensor_data()[0].buffer.addr, reinterpret_cast<uint64_t>(heap.base() + 64));
+    EXPECT_EQ(
+        execution->task_at(0).payload.tensor_data<simpler::hbg::KernelTensorData>()[0].buffer.addr,
+        reinterpret_cast<uint64_t>(heap.base() + 64)
+    );
 }
 
 // Each term that withholds ED_FLAG_CANDIDATE from a body root, one per case.
@@ -1124,7 +1193,7 @@ TEST(GraphExecutionMaterialize, DirtyStorageYieldsValidExecution) {
         ASSERT_EQ(storage.payload.scalar_count, 1);
         // A tensor address of 0xAAAAAAAAAAAAAAAA would mean the fill leaked
         // through into a field the scheduler later dereferences.
-        ASSERT_NE(storage.payload.tensor_data()[0].buffer.addr, 0xAAAAAAAAAAAAAAAAULL);
+        ASSERT_NE(storage.payload.tensor_data<simpler::hbg::KernelTensorData>()[0].buffer.addr, 0xAAAAAAAAAAAAAAAAULL);
         // make_test_graph_image assigns sub-task i the heap offset 64*i, so the
         // packed window starts at outer_base + 64*i, not at outer_base.
         ASSERT_EQ(storage.task.packed_buffer_base, static_cast<void *>(heap.base() + static_cast<size_t>(i) * 64));
@@ -1382,9 +1451,11 @@ TEST(GraphExecutionPipeline, RefusesAnOutOfRangeProducerWhenCopyingFanin) {
 }
 
 TEST(GraphExecutionPipeline, ReplayClearsTopologyAndExternalReadinessPerInvocation) {
-    const auto recorded_image = make_test_graph_image(0x1234, 0x1000);
-    const TestGraphImageObject object(recorded_image);
     for (auto storage : {GraphArgumentStorage::SCALARS, GraphArgumentStorage::KERNEL_ARGUMENTS}) {
+        const auto recorded_image = make_test_graph_image(
+            0x1234, 0x1000, 1, TestRoot::ORDINARY, TestEdDefect::NONE, TestBoundary::WITH_TENSOR, storage
+        );
+        const TestGraphImageObject object(recorded_image);
         OuterHeap heap(recorded_image, 0xAA, storage);
         auto *execution = heap.initialize_execution(object, 0x2000, 17, true);
         ASSERT_NE(execution, nullptr);
@@ -1403,7 +1474,8 @@ TEST(GraphExecutionPipeline, ReplayClearsTopologyAndExternalReadinessPerInvocati
             GraphMaterializeResult::MATERIALIZED
         );
         EXPECT_EQ(next->task_at(0).payload.scalar_data()[0], 23U);
-        EXPECT_EQ(next->task_at(0).payload.tensor_data()[0].buffer.addr, 0x3000U);
+        const auto &payload = next->task_at(0).payload;
+        EXPECT_EQ(payload.tensor_data<simpler::hbg::KernelTensorData>()[0].buffer.addr, 0x3000U);
     }
 }
 

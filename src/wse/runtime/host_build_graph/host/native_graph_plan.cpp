@@ -18,6 +18,7 @@
 
 #include "host_build_graph/graph_execution.h"
 #include "host_build_graph/types.h"
+#include "host_build_graph/tensor_span.h"
 #include "scheduler/scheduler_graph.h"
 #include "task_interface/callable_limits.h"
 
@@ -50,17 +51,12 @@ T element(const std::vector<std::byte> &image, uint32_t offset, uint32_t index) 
     return value;
 }
 
-bool tensor_record_valid(const simpler::hbg::TensorData &tensor, const Graph &graph, int32_t consumer) {
-    const TaskId owner = tensor.owner_task_id;
-    if (tensor.ndims == 0 || tensor.ndims > MAX_TENSOR_DIMS ||
-        (tensor.address_space != AddressSpace::HOST && tensor.address_space != AddressSpace::DEVICE))
-        return false;
-    if (owner.space() == TaskId::Space::PARAM) {
-        return owner.local_id() >= 0 && owner.local_id() < graph.boundary_tensor_count &&
-               owner == TaskId::make_param(owner.local_id()) && tensor.buffer.addr == 0;
-    }
-    return owner.space() == TaskId::Space::SUB_TASK && owner.local_id() >= 0 && owner.local_id() <= consumer &&
-           tensor.buffer.addr <= graph.required_heap && tensor.buffer.size <= graph.required_heap - tensor.buffer.addr;
+bool tensor_record_valid(const simpler::hbg::TensorFields &tensor, const Graph &graph, simpler::hbg::TensorSpan &span) {
+    if (!simpler::hbg::tensor_view_span(tensor, span)) return false;
+    const uint64_t address = tensor.buffer.addr;
+    if (address & GRAPH_PARAMETER_TAG)
+        return (address & ~GRAPH_PARAMETER_TAG) < static_cast<uint64_t>(graph.boundary_tensor_count);
+    return address <= graph.required_heap && span.offset + span.bytes <= graph.required_heap - address;
 }
 }  // namespace
 
@@ -96,7 +92,7 @@ bool native_graph_plan_template(
         !section<uint16_t>(graph, graph.off_root_indices, graph.root_count, regions) ||
         !section<uint64_t>(graph, graph.off_sub_task_offsets, graph.task_count, regions) ||
         !section<GraphSubTask>(graph, graph.off_sub_tasks, graph.task_count, regions) ||
-        !section<simpler::hbg::TensorData>(graph, graph.off_tensors, graph.tensor_arg_count, regions) ||
+        !section<simpler::hbg::KernelTensorData>(graph, graph.off_tensors, graph.tensor_arg_count, regions) ||
         !section<uint64_t>(graph, graph.off_scalars, graph.scalar_arg_count, regions) ||
         !section<GraphScalarInheritance>(graph, graph.off_scalar_inheritance, graph.scalar_arg_count, regions) ||
         !section<GraphPredicate>(graph, graph.off_predicates, graph.predicate_count, regions))
@@ -211,15 +207,16 @@ bool native_graph_plan_template(
         uint64_t scalar_bytes = 0;
         if (!scheduler_layout_checked_align(sizeof(uint64_t) * child.scalar_count, 64, &scalar_bytes) ||
             !scheduler_layout_reserve(
-                &next.args_bytes, sizeof(simpler::hbg::Tensor) * child.tensor_count, 64, &child.tensors_offset
+                &next.args_bytes, sizeof(simpler::hbg::KernelTensorData) * child.tensor_count, 64, &child.tensors_offset
             ) ||
             !scheduler_layout_reserve(&next.args_bytes, scalar_bytes, 64, &child.scalars_offset) ||
             (attrs.has_predicate() && !scheduler_layout_reserve(&next.args_bytes, 64, 64, &child.predicate_offset)))
             return fail(error, "native argument layout overflow");
         for (int32_t j = 0; j < task.tensor_count; ++j) {
             const auto tensor =
-                element<simpler::hbg::TensorData>(next.image, graph.off_tensors, task.tensor_offset + j);
-            if (!tensor_record_valid(tensor, graph, i)) return fail(error, "invalid tensor relocation");
+                element<simpler::hbg::KernelTensorData>(next.image, graph.off_tensors, task.tensor_offset + j);
+            simpler::hbg::TensorSpan span;
+            if (!tensor_record_valid(tensor, graph, span)) return fail(error, "invalid tensor relocation");
         }
         for (int32_t j = 0; j < task.scalar_count; ++j) {
             const auto ref =
@@ -229,13 +226,12 @@ bool native_graph_plan_template(
         }
         if (attrs.has_predicate()) {
             const auto predicate = element<GraphPredicate>(next.image, graph.off_predicates, task.predicate_slot - 1);
-            const auto owner = predicate.operand.owner_task_id;
+            simpler::hbg::TensorSpan span;
             const auto width = get_element_size(predicate.operand.dtype);
-            if (!tensor_record_valid(predicate.operand, graph, i) ||
-                (owner.space() == TaskId::Space::SUB_TASK && owner.local_id() == i) || predicate.op < 1 ||
-                predicate.op > 6 || predicate.elem_size != width ||
-                (width != 1 && width != 2 && width != 4 && width != 8) ||
-                predicate.elem_offset >= predicate.operand.extent_elem_cache ||
+            if (!tensor_record_valid(predicate.operand, graph, span) || !span.bytes ||
+                predicate.producer_plus_one > i || predicate.op < 1 || predicate.op > 6 ||
+                predicate.elem_size != width || (width != 1 && width != 2 && width != 4 && width != 8) ||
+                predicate.elem_offset >= span.bytes / width ||
                 std::any_of(std::begin(predicate.reserved), std::end(predicate.reserved), [](uint8_t v) {
                     return v != 0;
                 }))

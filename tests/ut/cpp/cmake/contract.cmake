@@ -99,6 +99,13 @@ function(simpler_ut_includes arch runtime tier out_var)
         list(APPEND _dirs "${_pto_root}/include")
         list(APPEND _dirs "${_pto_root}/pkg_inc")
     endif()
+    # Mixed Host/device tests must compile the Graph materializer against
+    # the same device Tensor as the AICPU target, even in a Host test binary.
+    if(runtime STREQUAL "host_build_graph")
+        set(_device "${SIMPLER_SRC}/common/host_build_graph/device")
+        set_source_files_properties("${_device}/graph_execution.cpp"
+            PROPERTIES INCLUDE_DIRECTORIES "${_device}/include")
+    endif()
     # Host image packing is selected by the runtime's own include directory.
     if(IS_DIRECTORY "${_rt}/host/image")
         list(APPEND _dirs "${_rt}/host/image")

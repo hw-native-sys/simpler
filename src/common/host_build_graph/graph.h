@@ -17,7 +17,7 @@
 
 #include "common/args_dump_task_metadata.h"
 #include "common/lane_mask.h"
-#include "host_build_graph/tensor_data.h"
+#include "host_build_graph/tensor_fields.h"
 
 inline constexpr int32_t SUB_TASK_MAX_NUM = 1024;
 
@@ -25,8 +25,8 @@ inline constexpr int32_t SUB_TASK_MAX_NUM = 1024;
 // of them are pointer-free, fixed-width and position-independent: a reference is an offset
 // from its owning header, never an address.
 //
-// A tensor travels as simpler::hbg::TensorData, the 96-byte base simpler::hbg::Tensor
-// derives from -- see its declaration for why the image cannot hold the aligned form.
+// Tensor records have fundamental alignment in a Graph section. The execution
+// binds them into an aligned pool with the same 64-byte stride.
 
 // Where one sub-task scalar slot takes its value from: the Graph's own
 // scalars[] entry, or the boundary parameter named by boundary_index(). It is the wire
@@ -72,18 +72,19 @@ private:
 // materialize rebinds the tensor for the execution and resolves the pair into
 // the address the scheduler reads at the dispatch point.
 struct GraphPredicate {
-    // A relocation record on the same terms as the off_tensors section: replay rebinds it
-    // before resolving the address below.
-    simpler::hbg::TensorData operand;
-    // Element index into the rebound operand tensor, added to its start_offset.
-    // Fixed at record time: a Graph with a variable simpler::hbg::Tensor shape is rejected
-    // before recording, so the operand's strides cannot change across replays.
+    simpler::hbg::TensorFields operand;
     uint64_t elem_offset;
     int64_t target;
     uint8_t elem_size;
     uint8_t op;
-    uint8_t reserved[6];
+    // A heap predicate cannot wait on its own output. Parameters have no producer.
+    uint16_t producer_plus_one;
+    uint8_t reserved[4];
 };
+
+// A tagged address names a boundary parameter. Other addresses are heap byte offsets.
+inline constexpr uint64_t GRAPH_PARAMETER_TAG = UINT64_C(1) << 63;
+static_assert(sizeof(GraphPredicate) == 88);
 
 struct GraphSubTask {
     int32_t kernel_id[SUBTASK_SLOT_COUNT];
@@ -179,18 +180,9 @@ struct Graph {
     // Every sub-task's tensor arguments, concatenated; a task names its own run
     // through tensor_offset / tensor_count.
     //
-    // These are **relocation records**, not tensors. Every other simpler::hbg::Tensor in
-    // this runtime -- a boundary parameter, an invocation's argument, a materialized task
-    // argument -- holds values that mean something on their own. One here does not: the
-    // two fields replay has a base for are stored relative, and which base to add follows
-    // the tensor's own owner_task_id, stamped by the recording.
-    //
-    //   field           owner PARAM                           owner SUB_TASK
-    //   buffer_addr     0 -- replay takes the whole buffer     offset into the graph heap,
-    //                   from this call's argument              whose base the execution has
-    //   start_offset    the view's offset inside that          the view's own origin,
-    //                   parameter; replay adds the             absolute in its own buffer
-    //                   argument's origin
+    // GRAPH_PARAMETER_TAG in buffer.addr marks a boundary parameter index.
+    // start_offset is relative to that parameter. A body allocation carries
+    // its heap byte offset and its own origin.
     //
     // Geometry, dtype and flags travel absolute, because graph_require_boundary_match pins
     // those equal before a Graph may be reused.
@@ -230,7 +222,7 @@ static_assert(std::is_standard_layout_v<Graph>);
 // no diagnostic.
 static_assert(
     alignof(GraphSubTask) <= alignof(std::max_align_t) &&
-        alignof(simpler::hbg::TensorData) <= alignof(std::max_align_t) &&
+        alignof(simpler::hbg::TensorFields) <= alignof(std::max_align_t) &&
         alignof(GraphScalarInheritance) <= alignof(std::max_align_t) &&
         alignof(GraphPredicate) <= alignof(std::max_align_t),
     "a Graph section type must not be over-aligned: its storage is a byte vector"

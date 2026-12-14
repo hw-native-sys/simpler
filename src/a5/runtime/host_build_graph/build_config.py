@@ -13,11 +13,11 @@ SHARED = "../../../common/host_build_graph"
 
 BUILD_CONFIG = {
     "aicore": {
-        "include_dirs": ["aicore", "runtime", "common", "..", SHARED],
+        "include_dirs": [f"{SHARED}/device/include", "aicore", "runtime", "common", "..", SHARED],
         "source_dirs": ["aicore"],
     },
     "aicpu": {
-        "include_dirs": ["aicpu", "runtime", "common", "..", SHARED],
+        "include_dirs": [f"{SHARED}/device/include", "aicpu", "runtime", "common", "..", SHARED],
         "source_dirs": ["aicpu", "runtime", f"{SHARED}/device", f"{SHARED}/shared/assert"],
     },
     "host": {

@@ -40,6 +40,7 @@
 #include "host_build_graph/shared_memory.h"
 #include "host_build_graph/shared_arena_layout.h"
 
+struct GraphTaskArgs;
 struct SchedulerState;
 struct AICoreCompletionMailbox;
 

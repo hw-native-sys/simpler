@@ -20,7 +20,6 @@
 
 #include "host_build_graph/task_id.h"
 #include "host_build_graph/runtime_types.h"
-#include "tensor.h"
 #include "graph_prestage_handoff.h"
 
 #include "graph.h"
@@ -103,7 +102,14 @@ struct GraphExecution {
     // offsets. Scalar-only storage uses scalar_offset; kernel-vector storage
     // gives each task GRAPH_KERNEL_ARGUMENT_WORDS words and aliases its Scalar
     // span to the vector's tail.
+    // Host readers see the packed image. Device readers use the aligned kernel type.
+#if __has_include("hbg_device_tensor.h")
     simpler::hbg::Tensor *task_tensor_pool{nullptr};
+    const simpler::hbg::Tensor *boundary_tensors{nullptr};
+#else
+    simpler::hbg::KernelTensorData *task_tensor_pool{nullptr};
+    const simpler::hbg::KernelTensorData *boundary_tensors{nullptr};
+#endif
     uint64_t *task_argument_pool{nullptr};
     // Where this execution's Graph image starts inside the launch section,
     // not a pointer into it. The section belongs to whichever thread's launch
@@ -123,11 +129,6 @@ struct GraphExecution {
     // relative to the recording's own output region, which is an affine image of this heap,
     // so the two added together are the real address.
     uintptr_t heap_base{0};
-    // This invocation's actual arguments, held in the outer Graph task's own argument
-    // pool. They are simpler::hbg::Tensors like every other task's, so a rebind that
-    // resolves to one copies it across rather than converting: the boundary is the one
-    // input that does not come from the image.
-    const simpler::hbg::Tensor *boundary_tensors{nullptr};
     int32_t boundary_tensor_count{0};
     const uint64_t *boundary_scalars{nullptr};
     int32_t boundary_scalar_count{0};
@@ -166,16 +167,9 @@ struct GraphExecution {
 };
 
 static_assert(std::is_trivially_destructible_v<ChipTaskStorage>);
-// The tensor pool starts right after the sub-task array, and the scalar pool starts
-// after a whole number of ChipTensors.
-static_assert(
-    alignof(ChipTaskStorage) % alignof(simpler::hbg::Tensor) == 0,
-    "a sub-task entry must be at least simpler::hbg::Tensor-aligned: the tensor pool follows the "
-    "sub-task array"
-);
-static_assert(
-    sizeof(simpler::hbg::Tensor) % alignof(uint64_t) == 0, "the tensor stride must keep the scalar pool aligned"
-);
+// Aligned descriptors follow the task array, then the scalar or argument pool.
+static_assert(alignof(ChipTaskStorage) % ARG_POOL_ALIGN == 0);
+static_assert(simpler::hbg::KERNEL_TENSOR_BYTES % alignof(uint64_t) == 0);
 static_assert(std::is_trivially_destructible_v<GraphExecution>);
 // The whole storage is aligned for its widest member, so one base check covers the
 // header as well as the sub-task array that follows it.
@@ -221,7 +215,8 @@ inline bool graph_execution_storage_layout(
     constexpr size_t ALIGNMENT = alignof(ChipTaskStorage);
     out->tasks_offset = (sizeof(GraphExecution) + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
     out->tensors_offset = out->tasks_offset + static_cast<size_t>(task_count) * sizeof(ChipTaskStorage);
-    out->arguments_offset = out->tensors_offset + static_cast<size_t>(tensor_arg_count) * sizeof(simpler::hbg::Tensor);
+    constexpr size_t stride = simpler::hbg::KERNEL_TENSOR_BYTES;
+    out->arguments_offset = out->tensors_offset + static_cast<size_t>(tensor_arg_count) * stride;
     // The fanin CSR follows the scalar pool, whose element is 8-byte aligned, so
     // the row array's 4 and the index array's 2 are already satisfied and no
     // padding is spent. Row count is task_count + 1, the same length the image
@@ -241,11 +236,12 @@ inline bool graph_execution_storage_layout(
 }
 
 inline bool graph_execution_storage_bytes(
-    int32_t task_count, int32_t tensor_arg_count, int32_t scalar_arg_count, int32_t edge_count, size_t *storage_bytes
+    int32_t task_count, int32_t tensor_arg_count, int32_t scalar_arg_count, int32_t edge_count, size_t *storage_bytes,
+    GraphArgumentStorage storage = GraphArgumentStorage::SCALARS
 ) {
     GraphExecutionStorageLayout layout{};
     if (storage_bytes == nullptr ||
-        !graph_execution_storage_layout(task_count, tensor_arg_count, scalar_arg_count, edge_count, &layout)) {
+        !graph_execution_storage_layout(task_count, tensor_arg_count, scalar_arg_count, edge_count, &layout, storage)) {
         return false;
     }
     *storage_bytes = layout.total_bytes;

@@ -483,7 +483,8 @@ bool graph_submit_recorded(
         );
         return false;
     }
-    const uint64_t reservation = state->separate_execution_storage ? execution_bytes : owned_heap;
+    const uint64_t reservation =
+        state->argument_storage == GraphArgumentStorage::KERNEL_ARGUMENTS ? execution_bytes : owned_heap;
     return graph_submit_outer(
         orch, state, recorded_graph->graph_key, static_cast<int32_t>(reservation), false, args, calendar_hint,
         submitted_id
@@ -517,7 +518,8 @@ bool graph_finalize_pending_submissions(OrchestratorState *orch, GraphHostState 
         }
         void *packed_base = nullptr;
         void *packed_end = nullptr;
-        const uint64_t reservation = state->separate_execution_storage ? execution_bytes : owned_heap;
+        const uint64_t reservation =
+            state->argument_storage == GraphArgumentStorage::KERNEL_ARGUMENTS ? execution_bytes : owned_heap;
         if (!orch->task_allocator.reserve_deferred_heap(static_cast<int32_t>(reservation), &packed_base, &packed_end)) {
             if (failed_key != nullptr) *failed_key = pending.graph_key;
             return false;
@@ -602,7 +604,7 @@ TaskOutputTensors graph_record_submit_sub_task(
     task.record_packed_base = packed_base_addr;
     task.total_output_size = aligned_output;
 
-    // Build the tensor list exactly as TaskPayload::init: inputs/inouts copy
+    // Build the tensor list exactly as init_task_payload: inputs/inouts copy
     // the caller's simpler::hbg::Tensor; outputs materialize from the create-info onto the
     // scratch buffer and carry the recorded task's owner id.
     const int32_t tensor_count = args.tensor_count();
@@ -686,10 +688,11 @@ TaskOutputTensors graph_record_submit_sub_task(
         // index vector that leaves the operand's extent is caught here too: materialize
         // would otherwise reject the baked offset on the device, where the failure is a
         // Scheduler fatal rather than a named unsupported construct.
+        const bool valid_operand = operand != nullptr && operand->address_space == AddressSpace::DEVICE &&
+                                   pred.operand.ndims <= operand->ndims && simpler::hbg::valid_device_view(*operand);
         const uint64_t flat_offset =
-            operand == nullptr ? 0 : operand->compute_flat_offset(pred.operand.indices, pred.operand.ndims);
-        if (operand == nullptr || operand->address_space != AddressSpace::DEVICE || operand->ndims > MAX_TENSOR_DIMS ||
-            pred.operand.ndims > operand->ndims || flat_offset < operand->start_offset ||
+            valid_operand ? operand->compute_flat_offset(pred.operand.indices, pred.operand.ndims) : 0;
+        if (!valid_operand || flat_offset < operand->start_offset ||
             flat_offset - operand->start_offset >= operand->extent_elem_cache ||
             !graph_classify_tensor(recording, task_index, *operand) ||
             (operand->owner_task_id.space() == TaskId::Space::SUB_TASK &&
@@ -1149,7 +1152,7 @@ bool OrchestratorState::graph_end() {
     }
 
     ORCH_PHASE_START();
-    std::optional<Graph> layout = graph_layout_image(*recording);
+    std::optional<Graph> layout = graph_layout_image(*recording, state->argument_storage);
     // The claim is what decides where this thread writes, so it precedes the fill
     // and never moves the arena: a Graph the retained capacity cannot hold is
     // built in a buffer of its own and copied at upload instead, which keeps the
@@ -1176,12 +1179,13 @@ bool OrchestratorState::graph_end() {
         ORCH_PHASE_END_WITH_INDEX(HostPhaseKind::OrchBuildGraphImage, recording->task_count, entry->submit_idx);
     }
     const Graph *header = built ? graph_from_cache_record(*state, record) : nullptr;
-    if (header == nullptr || !state->execution_storage_bytes(*header, &record.invocation_storage_bytes)) {
+    if (header == nullptr || header->execution_storage_bytes == 0) {
         debug_assert(false && "The recorded Graph contains a construct that Graph Execution does not support");
         LOG_WARN("%s", "[GraphExecution] asynchronous recording produced an unsupported Graph");
         graph_abort(entry);
         return false;
     }
+    record.invocation_storage_bytes = header->execution_storage_bytes;
     LOG_DEBUG(
         "[GraphExecution] define key=0x%llx tasks=%d bytes=%u", static_cast<unsigned long long>(header->graph_key),
         header->task_count, header->total_bytes

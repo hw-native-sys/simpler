@@ -157,7 +157,8 @@ inline TemplateResult read_graph_template(
 
     const size_t n = static_cast<size_t>(recorded_graph.task_count);
     if (recorded_graph.tensor_arg_count > 0) {
-        const auto bytes = static_cast<uint64_t>(recorded_graph.tensor_arg_count) * sizeof(simpler::hbg::TensorData);
+        const auto bytes =
+            static_cast<uint64_t>(recorded_graph.tensor_arg_count) * sizeof(simpler::hbg::KernelTensorData);
         uint32_t absolute = 0;
         if (bytes > UINT32_MAX ||
             !object.absolute(view, recorded_graph.off_tensors, static_cast<uint32_t>(bytes), &absolute))
@@ -185,7 +186,7 @@ inline TemplateResult read_graph_template(
         const size_t arguments_offset =
             layout.arguments_offset + static_cast<size_t>(i) * GRAPH_KERNEL_ARGUMENT_WORDS * sizeof(uint64_t);
         const size_t tensor_offset =
-            layout.tensors_offset + static_cast<size_t>(source.tensor_offset) * sizeof(simpler::hbg::Tensor);
+            layout.tensors_offset + static_cast<size_t>(source.tensor_offset) * sizeof(simpler::hbg::KernelTensorData);
         const size_t distance = source.tensor_count == 0 ? 0 : arguments_offset - tensor_offset;
         if (distance > UINT32_MAX)
             return TemplateResult{TemplateStatus::MALFORMED, "a body task's argument span is too large", i};

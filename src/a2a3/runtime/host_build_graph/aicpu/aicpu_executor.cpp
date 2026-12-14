@@ -280,9 +280,7 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
             const auto *initial =
                 sm_ptr == nullptr ? nullptr : static_cast<SharedMemoryHeader *>(sm_ptr)->tasks.initial_storage;
             const uint64_t sm_size =
-                initial == nullptr ?
-                    runtime->dev.sm_image_bytes :
-                    sm_layout::segment_offsets(sm_layout::image_extents({live_slots, 0, 0, 0})).fanin_pool;
+                initial == nullptr ? runtime->dev.sm_image_bytes : sm_layout::segment_offsets(live_slots, 0, 0, 0).end;
             if (!rt->sm_handle->attach_populated(
                     sm_ptr, sm_size, rt->prebuilt_layout.task_capacity, live_slots, sm_size
                 )) {

@@ -9,8 +9,13 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include "task_interface/tensor.h"
-#include "host_build_graph/tensor.h"
 
-// Kernel/orchestration includes must not import the unrelated L3 Buffer/Tensor types.
-using Tensor = simpler::hbg::Tensor;
+#include "task_interface/tensor.h"
+#if defined(__CPU_SIM)
+#include "host_build_graph/device/include/hbg_device_tensor.h"
+#else
+#include "host_build_graph/tensor.h"
+#endif
+
+// Kernel and orchestration sources share the public name.
+using simpler::hbg::Tensor;

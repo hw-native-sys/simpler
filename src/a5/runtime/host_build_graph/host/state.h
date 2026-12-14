@@ -644,7 +644,7 @@ inline int publish_calendar_state(
     for (const auto &invocation : graph.invocations) {
         for (const auto &task : graph.templates[invocation.template_index].tasks) {
             if (task.active_mask && task.prefetch.argument_bytes &&
-                !reserve_copies(body_id, task.prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor)))
+                !reserve_copies(body_id, task.prefetch.tensor_bytes / sizeof(simpler::hbg::KernelTensorData)))
                 return PTO_RUNTIME_ERR_INTERNAL;
             ++body_id;
         }
@@ -773,8 +773,8 @@ inline int publish_calendar_state(
             for (uint32_t i = 0; i < CALENDAR_DISPATCH_REPLICAS - 1; ++i) {
                 const auto offset = first + i * calendar_argument_copy_bytes(tensors);
                 calendar_copy_arguments(
-                    static_cast<uint8_t *>(host_base) + offset, device_base + offset, payload.tensor_data(),
-                    arguments[id].args, tensors, scalars
+                    static_cast<uint8_t *>(host_base) + offset, device_base + offset,
+                    payload.tensor_data<simpler::hbg::KernelTensorData>(), arguments[id].args, tensors, scalars
                 );
             }
         }

@@ -9,6 +9,15 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "host_build_graph/runtime.h"
+#pragma once
 
-void *Runtime::get_gm_sm_ptr() const { return dev.gm_sm_ptr_; }
+#include "host_build_graph/tensor_fields.h"
+
+namespace simpler::hbg {
+
+// Host-side image writer. Graph sections can be stored at fundamental alignment.
+struct KernelTensorData : TensorFields {};
+static_assert(sizeof(KernelTensorData) == KERNEL_TENSOR_BYTES && alignof(KernelTensorData) == 8);
+static_assert(std::is_standard_layout_v<KernelTensorData> && std::is_trivially_copyable_v<KernelTensorData>);
+
+}  // namespace simpler::hbg

@@ -17,6 +17,7 @@
 
 #include "host_build_graph/host/heap_planner.h"
 #include "host_build_graph/host/orchestrator.h"
+#include "host_build_graph/host/image_pack.h"
 #include "host_build_graph/shared_memory.h"
 #include "utils/device_arena.h"
 

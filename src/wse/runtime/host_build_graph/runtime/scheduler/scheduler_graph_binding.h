@@ -11,7 +11,10 @@
 
 #pragma once
 
+#include <cstring>
 #include "scheduler_graph.h"
+#include "host_build_graph/device/graph_tensor_binding.h"
+#include "tensor.h"
 
 enum class SchedulerGraphBindingError : uint32_t {
     NONE = 0,
@@ -32,92 +35,17 @@ scheduler_graph_image_element(uint64_t base, uint64_t bytes, uint32_t offset, in
     return reinterpret_cast<__gm__ const T *>(base + offset) + index;
 }
 
-struct SchedulerTensorBinding {
-    uint64_t address;
-    uint64_t bytes;
-    uint64_t origin;
-    AddressSpace address_space;
-};
-
-inline __aicore__ uint32_t scheduler_graph_element_size(DataType dtype) {
-    if (dtype == DataType::INT64 || dtype == DataType::UINT64) return 8;
-    if (dtype == DataType::FLOAT32 || dtype == DataType::INT32 || dtype == DataType::UINT32) return 4;
-    if (dtype == DataType::FLOAT16 || dtype == DataType::BFLOAT16 || dtype == DataType::INT16 ||
-        dtype == DataType::UINT16)
-        return 2;
-    if (dtype == DataType::INT8 || dtype == DataType::UINT8 || dtype == DataType::BOOL ||
-        dtype == DataType::FP8E4M3FN || dtype == DataType::FP8E8M0 || dtype == DataType::FP4E2M1)
-        return 1;
-    return 0;
-}
-
-inline __aicore__ bool scheduler_graph_relocate_tensor(
-    const __gm__ simpler::hbg::TensorData &record, const SchedulerNativeNode &node, SchedulerTensorBinding *out
-) {
+inline __aicore__ bool
+scheduler_graph_relocate_tensor(Tensor &tensor, const SchedulerNativeNode &node, simpler::hbg::TensorSpan &span) {
     const auto &instance = *node.instance;
-    const uint64_t owner = TaskId::to_uint64(record.owner_task_id);
-    const uint64_t space = owner >> TaskId::SPACE_SHIFT;
-    const uint32_t index = static_cast<uint32_t>(owner);
-    if (record.ndims == 0 || record.ndims > MAX_TENSOR_DIMS ||
-        (record.address_space != AddressSpace::HOST && record.address_space != AddressSpace::DEVICE))
+    const auto base = instance.boundary_tensors_address;
+    if ((tensor.buffer.addr & GRAPH_PARAMETER_TAG) &&
+        (!base || base % alignof(Tensor) != 0 || instance.boundary_tensor_count > (UINT64_MAX - base) / sizeof(Tensor)))
         return false;
-    out->address = record.buffer.addr;
-    out->bytes = record.buffer.size;
-    out->origin = record.start_offset;
-    out->address_space = record.address_space;
-    if (space == static_cast<uint64_t>(TaskId::Space::PARAM)) {
-        if (index >= instance.boundary_tensor_count ||
-            owner != ((static_cast<uint64_t>(TaskId::Space::PARAM) << TaskId::SPACE_SHIFT) | index) ||
-            record.buffer.addr != 0 || instance.boundary_tensors_address == 0 ||
-            instance.boundary_tensors_address % 64 != 0 ||
-            instance.boundary_tensor_count >
-                (UINT64_MAX - instance.boundary_tensors_address) / TASKPAYLOAD_TENSOR_STRIDE)
-            return false;
-        auto *boundary = reinterpret_cast<__gm__ const simpler::hbg::TensorData *>(
-            instance.boundary_tensors_address + static_cast<uint64_t>(index) * TASKPAYLOAD_TENSOR_STRIDE
-        );
-        if (out->origin > UINT64_MAX - boundary->start_offset ||
-            (boundary->address_space != AddressSpace::HOST && boundary->address_space != AddressSpace::DEVICE))
-            return false;
-        out->address = boundary->buffer.addr;
-        out->bytes = boundary->buffer.size;
-        out->origin += boundary->start_offset;
-        out->address_space = boundary->address_space;
-        const uint64_t element_bytes = scheduler_graph_element_size(record.dtype);
-        if (element_bytes == 0) return false;
-        const uint64_t capacity = out->bytes / element_bytes;
-        if (out->origin > capacity || record.extent_elem_cache > capacity - out->origin) return false;
-    } else if (space == static_cast<uint64_t>(TaskId::Space::SUB_TASK)) {
-        if (index > node.binding->source_index || record.buffer.addr > node.graph_template->required_heap ||
-            record.buffer.size > node.graph_template->required_heap - record.buffer.addr ||
-            record.buffer.addr > UINT64_MAX - instance.heap_base)
-            return false;
-        out->address += instance.heap_base;
-    } else {
-        return false;
-    }
-    return out->bytes <= UINT64_MAX - out->address;
-}
-
-inline __aicore__ void scheduler_graph_store_tensor(
-    __gm__ simpler::hbg::TensorData *dst, const __gm__ simpler::hbg::TensorData &src,
-    const SchedulerTensorBinding &bound
-) {
-    dst->buffer.addr = bound.address;
-    dst->buffer.size = bound.bytes;
-    TaskId::assign(dst->owner_task_id, src.owner_task_id);
-    dst->start_offset = bound.origin;
-    dst->version = src.version;
-    dst->ndims = src.ndims;
-    dst->dtype = src.dtype;
-    dst->manual_dep = src.manual_dep;
-    dst->is_contiguous = src.is_contiguous;
-    dst->address_space = bound.address_space;
-    for (uint32_t i = 0; i < MAX_TENSOR_DIMS; ++i) {
-        dst->shapes[i] = src.shapes[i];
-        dst->strides[i] = src.strides[i];
-    }
-    dst->extent_elem_cache = src.extent_elem_cache;
+    return graph_bind_kernel_tensor(
+        tensor, reinterpret_cast<__gm__ const Tensor *>(base), instance.boundary_tensor_count, instance.heap_base,
+        node.graph_template->required_heap, span
+    );
 }
 
 inline __aicore__ SchedulerGraphBindingError
@@ -151,18 +79,21 @@ scheduler_bind_graph_arguments(const SchedulerGraphAccess &graph, int64_t ref) {
         task->scalar_count > recorded_graph->scalar_arg_count - task->scalar_offset ||
         (task->predicate_slot == 0) != (child->predicate_offset == SCHEDULER_NATIVE_NO_PREDICATE))
         return SchedulerGraphBindingError::GRAPH_IMAGE;
-    for (uint32_t i = 0; i < child->tensor_count; ++i) {
-        auto *record = scheduler_graph_image_element<simpler::hbg::TensorData>(
-            graph_image_base, node.graph_template->graph_image_bytes, recorded_graph->off_tensors,
-            recorded_graph->tensor_arg_count, task->tensor_offset + i
-        );
-        SchedulerTensorBinding bound{};
-        if (record == nullptr || !scheduler_graph_relocate_tensor(*record, node, &bound))
+    if (child->tensor_count != 0) {
+        // Graph sections have fundamental alignment. Bind in the aligned execution pool.
+        if (recorded_graph->off_tensors < sizeof(Graph) ||
+            !scheduler_native_region_valid(
+                node.graph_template->graph_image_bytes, recorded_graph->off_tensors, recorded_graph->tensor_arg_count,
+                sizeof(Tensor), alignof(uint64_t)
+            ))
             return SchedulerGraphBindingError::TENSOR;
-        auto *dst = reinterpret_cast<__gm__ simpler::hbg::TensorData *>(
-            instance.args_base + child->tensors_offset + static_cast<uint64_t>(i) * TASKPAYLOAD_TENSOR_STRIDE
-        );
-        scheduler_graph_store_tensor(dst, *record, bound);
+        const auto source = graph_image_base + recorded_graph->off_tensors + task->tensor_offset * sizeof(Tensor);
+        auto *tensors = reinterpret_cast<__gm__ Tensor *>(instance.args_base + child->tensors_offset);
+        std::memcpy(tensors, reinterpret_cast<__gm__ const void *>(source), child->tensor_count * sizeof(Tensor));
+        for (uint32_t i = 0; i < child->tensor_count; ++i) {
+            simpler::hbg::TensorSpan span;
+            if (!scheduler_graph_relocate_tensor(tensors[i], node, span)) return SchedulerGraphBindingError::TENSOR;
+        }
     }
     for (uint32_t i = 0; i < child->scalar_count; ++i) {
         auto *inheritance = scheduler_graph_image_element<GraphScalarInheritance>(
@@ -195,22 +126,20 @@ scheduler_bind_graph_arguments(const SchedulerGraphAccess &graph, int64_t ref) {
             graph_image_base, node.graph_template->graph_image_bytes, recorded_graph->off_predicates,
             recorded_graph->predicate_count, task->predicate_slot - 1
         );
-        SchedulerTensorBinding bound{};
-        if (predicate == nullptr || !scheduler_graph_relocate_tensor(predicate->operand, node, &bound))
+        if (predicate == nullptr || predicate->producer_plus_one > node.binding->source_index)
             return SchedulerGraphBindingError::PREDICATE;
-        const uint64_t width = scheduler_graph_element_size(predicate->operand.dtype);
-        const uint64_t owner = TaskId::to_uint64(predicate->operand.owner_task_id);
-        if (width == 0 || width != predicate->elem_size || predicate->op < 1 || predicate->op > 6 ||
-            ((owner >> TaskId::SPACE_SHIFT) == static_cast<uint64_t>(TaskId::Space::SUB_TASK) &&
-             static_cast<uint32_t>(owner) == node.binding->source_index) ||
-            predicate->elem_offset >= predicate->operand.extent_elem_cache ||
-            predicate->elem_offset > UINT64_MAX - bound.origin)
+        Tensor operand{};
+        std::memcpy(&operand, &predicate->operand, sizeof(operand));
+        simpler::hbg::TensorSpan span;
+        if (!scheduler_graph_relocate_tensor(operand, node, span) || !span.bytes)
             return SchedulerGraphBindingError::PREDICATE;
-        const uint64_t element = bound.origin + predicate->elem_offset;
-        if (bound.bytes < width || element > (bound.bytes - width) / width)
+        const uint64_t width = get_element_size(operand.dtype);
+        if (width != predicate->elem_size || predicate->op < 1 || predicate->op > 6 ||
+            predicate->elem_offset >= span.bytes / width)
             return SchedulerGraphBindingError::PREDICATE;
+        const uint64_t element = operand.start_offset + predicate->elem_offset;
         auto *dst = reinterpret_cast<__gm__ SchedulerDispatchPredicate *>(instance.args_base + child->predicate_offset);
-        dst->addr = bound.address + element * width;
+        dst->addr = operand.buffer.addr + element * width;
         dst->target = predicate->target;
         dst->elem_size = predicate->elem_size;
         dst->op = predicate->op;

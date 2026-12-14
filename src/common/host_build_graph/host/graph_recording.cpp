@@ -102,36 +102,6 @@ bool graph_recording_reserve_storage(GraphRecording &recording) {
     return true;
 }
 
-// A recorded tensor as the relocation record graph_execution.h describes: the two fields
-// replay has a base for are relative here, and which base follows the owner.
-//
-// A parameter's buffer is replaced wholesale by this call's argument, so its recorded
-// address means nothing outside the recording that issued it and leaves as zero; its
-// origin becomes the view's offset inside that parameter, which replay adds the
-// argument's own origin to. A body tensor's buffer address becomes an offset into the
-// recording's output region -- an affine image of the heap a replay commits -- and its
-// origin is already its own.
-//
-// Between them the image holds no address from the recording's own space, and none from
-// the caller's either: it is readable knowing only the heap it will be bound to and the
-// arguments it will be bound against.
-void graph_tensor_relocation_record(
-    const GraphRecording &recording, const simpler::hbg::Tensor &tensor, simpler::hbg::TensorData *record
-) {
-    record->init_from(tensor);
-    const TaskId owner = tensor.owner_task_id;
-    if (owner.space() == TaskId::Space::PARAM) {
-        record->buffer.addr = 0;
-        // No view op lowers start_offset, so a tensor owned by parameter i has an origin at
-        // or after that parameter's own. The subtraction below is unsigned.
-        const uint64_t param_origin = recording.bound_boundary().params.tensor(owner.local_id()).ref().start_offset;
-        debug_assert(record->start_offset >= param_origin);
-        record->start_offset -= param_origin;
-    } else {
-        record->buffer.addr -= GRAPH_RECORD_BASE + recording.bound_boundary().param_used_heap_size;
-    }
-}
-
 template <typename T>
 bool graph_layout_section(size_t count, size_t *cursor, uint32_t *offset) {
     if (count == 0) {
@@ -156,7 +126,7 @@ T *graph_image_section(std::byte *image, uint32_t offset) {
 // before changing those addresses, including tensors used only by a predicate.
 bool compact_graph_heap(
     const GraphRecording &recording, Graph &recorded_graph, GraphSubTask *tasks, uint64_t *sub_task_offsets,
-    simpler::hbg::TensorData *tensors, GraphPredicate *predicates
+    simpler::hbg::KernelTensorData *tensors, GraphPredicate *predicates
 ) {
     using simpler::hbg::HeapBuffer;
     if (recorded_graph.required_heap == 0) return true;
@@ -181,8 +151,9 @@ bool compact_graph_heap(
             std::vector<uint64_t> addresses;
             for (int32_t j = 0; j < tasks[i].tensor_count; ++j) {
                 const auto &tensor = tensors[tasks[i].tensor_offset + j];
-                if (tensor.owner_task_id.space() == TaskId::Space::SUB_TASK && tensor.owner_task_id.local_id() == i &&
-                    tensor.buffer.addr >= base && tensor.buffer.addr < end) {
+                const auto owner = recording.task_tensors(source)[j].owner_task_id;
+                if (owner.space() == TaskId::Space::SUB_TASK && owner.local_id() == i && tensor.buffer.addr >= base &&
+                    tensor.buffer.addr < end) {
                     addresses.push_back(tensor.buffer.addr);
                 }
             }
@@ -194,18 +165,22 @@ bool compact_graph_heap(
 
     auto visit_operands = [&](auto &&visit) {
         for (int32_t i = 0; i < count; ++i) {
+            const auto &source = recording.tasks[i];
             for (int32_t j = 0; j < tasks[i].tensor_count; ++j) {
-                if (!visit(tensors[tasks[i].tensor_offset + j], i)) return false;
+                if (!visit(tensors[tasks[i].tensor_offset + j], recording.task_tensors(source)[j], i)) return false;
             }
-            if (tasks[i].predicate_slot != 0 && !visit(predicates[tasks[i].predicate_slot - 1].operand, i))
+            if (tasks[i].predicate_slot != 0 && !visit(
+                                                    predicates[tasks[i].predicate_slot - 1].operand,
+                                                    recording.predicates[source.predicate_index].operand, i
+                                                ))
                 return false;
         }
         return true;
     };
-    if (!visit_operands([&](const simpler::hbg::TensorData &tensor, int32_t i) {
-            if (tensor.owner_task_id.space() == TaskId::Space::PARAM || tensor.buffer.size == 0) return true;
+    if (!visit_operands([&](const simpler::hbg::TensorFields &tensor, const simpler::hbg::Tensor &source, int32_t i) {
+            if (source.owner_task_id.space() == TaskId::Space::PARAM || source.buffer.size == 0) return true;
             auto *buffer = find_heap_buffer(buffers, tensor.buffer.addr);
-            if (buffer == nullptr || tensor.buffer.size > buffer->vsize - (tensor.buffer.addr - buffer->vaddr))
+            if (buffer == nullptr || source.buffer.size > buffer->vsize - (tensor.buffer.addr - buffer->vaddr))
                 return false;
             if (!inline_alloc[i]) buffer->users.push_back(i);
             return true;
@@ -216,9 +191,9 @@ bool compact_graph_heap(
     uint64_t peak = 0;
     if (!pack_graph_heap(buffers, fanins, ed_flags, peak)) return false;
 
-    visit_operands([&](simpler::hbg::TensorData &tensor, int32_t) {
-        if (tensor.owner_task_id.space() == TaskId::Space::PARAM) return true;
-        if (tensor.buffer.size == 0) {
+    visit_operands([&](simpler::hbg::TensorFields &tensor, const simpler::hbg::Tensor &source, int32_t) {
+        if (source.owner_task_id.space() == TaskId::Space::PARAM) return true;
+        if (source.buffer.size == 0) {
             tensor.buffer.addr = 0;
             return true;
         }
@@ -228,7 +203,7 @@ bool compact_graph_heap(
         // handle has no physical span in the execution heap.
         if (buffer.aligned_size == 0) {
             tensor.buffer.addr = 0;
-            tensor.buffer.size = 0;
+            tensor.shapes[0] = 0;
         }
         return true;
     });
@@ -325,6 +300,26 @@ bool graph_recording_stand_up(GraphRecording &recording) {
     return true;
 }
 
+// Only the origin of a parameter and the address of a heap tensor are relative.
+bool graph_tensor_relocation_record(
+    const GraphRecording &recording, const simpler::hbg::Tensor &tensor, simpler::hbg::TensorFields &record
+) {
+    simpler::hbg::pack_kernel_tensor(tensor, record);
+    const TaskId owner = tensor.owner_task_id;
+    if (owner.space() == TaskId::Space::PARAM) {
+        if (owner.local_id() < 0 || owner.local_id() >= recording.bound_boundary().params.tensor_count()) return false;
+        const uint64_t origin = recording.bound_boundary().params.tensor(owner.local_id()).ref().start_offset;
+        if (record.start_offset < origin) return false;
+        record.start_offset -= origin;
+        record.buffer.addr = GRAPH_PARAMETER_TAG | static_cast<uint32_t>(owner.local_id());
+    } else {
+        if (owner.space() != TaskId::Space::SUB_TASK) return false;
+        record.buffer.addr -= GRAPH_RECORD_BASE + recording.bound_boundary().param_used_heap_size;
+        if (record.buffer.addr >= GRAPH_PARAMETER_TAG) return false;
+    }
+    return true;
+}
+
 // Whether a tensor the body used is one this recording can represent, and against the
 // thing it actually came from: the parameter its owner names, or the producing task's own
 // output block. Both containment tests live here rather than at replay -- the recorder has
@@ -385,7 +380,7 @@ bool graph_classify_tensor(const GraphRecording &recording, int32_t task_index, 
 // settled without writing any of it so the destination can be claimed at the
 // exact size. required_heap comes from the fill, which is the pass that walks the
 // tasks in order.
-std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
+std::optional<Graph> graph_layout_image(const GraphRecording &recording, GraphArgumentStorage storage) {
     // The boundary's tensor count is bounded above by the fixed boundary and not at all below.
     // GRAPH_MAX_TENSOR_ARGS is the cap `GraphTaskArgs` is sized to, so this states the same
     // contract `rt_graph_args_cacheable` admits a submission under; the two have to agree,
@@ -451,7 +446,7 @@ std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
     // Each invocation keeps a copy of the fanin CSR in its execution storage.
     if (!graph_execution_storage_bytes(
             recorded_graph.task_count, recorded_graph.tensor_arg_count, recorded_graph.scalar_arg_count,
-            recorded_graph.edge_count, &execution_storage_bytes
+            recorded_graph.edge_count, &execution_storage_bytes, storage
         ) ||
         execution_storage_bytes > UINT32_MAX) {
         return std::nullopt;
@@ -466,7 +461,9 @@ std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
         !graph_layout_section<uint16_t>(root_count, &image_bytes, &recorded_graph.off_root_indices) ||
         !graph_layout_section<uint64_t>(recording.task_count, &image_bytes, &recorded_graph.off_sub_task_offsets) ||
         !graph_layout_section<GraphSubTask>(recording.task_count, &image_bytes, &recorded_graph.off_sub_tasks) ||
-        !graph_layout_section<simpler::hbg::TensorData>(total_tensors, &image_bytes, &recorded_graph.off_tensors) ||
+        !graph_layout_section<simpler::hbg::KernelTensorData>(
+            total_tensors, &image_bytes, &recorded_graph.off_tensors
+        ) ||
         !graph_layout_section<uint64_t>(total_scalars, &image_bytes, &recorded_graph.off_scalars) ||
         !graph_layout_section<GraphScalarInheritance>(
             total_scalars, &image_bytes, &recorded_graph.off_scalar_inheritance
@@ -503,7 +500,7 @@ bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std
     auto *roots = graph_image_section<uint16_t>(image, recorded_graph.off_root_indices);
     auto *sub_task_offsets = graph_image_section<uint64_t>(image, recorded_graph.off_sub_task_offsets);
     auto *tasks = graph_image_section<GraphSubTask>(image, recorded_graph.off_sub_tasks);
-    auto *tensors = graph_image_section<simpler::hbg::TensorData>(image, recorded_graph.off_tensors);
+    auto *tensors = graph_image_section<simpler::hbg::KernelTensorData>(image, recorded_graph.off_tensors);
     auto *scalars = graph_image_section<uint64_t>(image, recorded_graph.off_scalars);
     auto *scalar_inheritance =
         graph_image_section<GraphScalarInheritance>(image, recorded_graph.off_scalar_inheritance);
@@ -588,9 +585,10 @@ bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std
         if (source.predicate_index >= 0) {
             if (static_cast<size_t>(source.predicate_index) >= recording.predicates.size()) return false;
             const GraphRecordedPredicate &recorded = recording.predicates[source.predicate_index];
-            if (recorded.operand.ndims > MAX_TENSOR_DIMS) return false;
             auto &packed = predicates[predicate_cursor];
-            graph_tensor_relocation_record(recording, recorded.operand, &packed.operand);
+            if (!graph_tensor_relocation_record(recording, recorded.operand, packed.operand)) return false;
+            const auto owner = recorded.operand.owner_task_id;
+            packed.producer_plus_one = owner.space() == TaskId::Space::SUB_TASK ? owner.local_id() + 1 : 0;
             packed.elem_offset = recorded.elem_offset;
             packed.target = recorded.target;
             packed.elem_size = recorded.elem_size;
@@ -599,8 +597,7 @@ bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std
         }
         const simpler::hbg::Tensor *source_tensors = recording.task_tensors(source);
         for (int32_t t = 0; t < source.tensor_count; ++t) {
-            if (source_tensors[t].ndims > MAX_TENSOR_DIMS) return false;
-            graph_tensor_relocation_record(recording, source_tensors[t], &tensors[tensor_cursor]);
+            if (!graph_tensor_relocation_record(recording, source_tensors[t], tensors[tensor_cursor])) return false;
             tensor_cursor++;
         }
         for (int32_t scalar_index = 0; scalar_index < source.scalar_count; ++scalar_index) {

@@ -47,6 +47,16 @@ template, sits in `entry_args.h` beside `tensor.h` rather than inside it; and
 `TaskArgs`, the blob codec and the submit checks — the parts whose element *is* the
 wire `Tensor` — sit in `task_args_wire.h`.
 
+For A2/A3, A5 and WSE HBG, both `Tensor` and `simpler::hbg::Tensor` refer to
+the 128-byte working type in Host orchestration and the 64-byte descriptor in
+device code. Host orchestration checks each view against its backing buffer at
+submission. Image packing then writes
+`KernelTensorData` directly into the task image or recorded Graph. The
+[shared fields](../src/common/host_build_graph/tensor_fields.h) are
+`buffer.addr`, `start_offset` in elements, five shapes, five element strides,
+`ndims`, `dtype` and `is_contiguous`. Rebuild HBG kernel binaries alongside the
+runtime when switching to this layout.
+
 That separation is what makes the unqualified spelling legal, so it is enforced
 rather than assumed: `tests/lint/check_kernel_wire_isolation.py` fails pre-commit on
 any new includer of `buffer.h` or `task_args_wire.h` outside the allowlist of places
@@ -72,9 +82,8 @@ Drop `buffer.addr`, add the buffer descriptor, and have the H2D copy-in step
 rewrite the backend tag and body (and mint a fresh identity for the device copy).
 That is self-consistent, but it charges the device for host-side fields:
 
-- **Device cost.** The payload embeds its tensors **by value** in the device task
-  ring, and the AICPU scheduler strides it with `TASKPAYLOAD_TENSOR_STRIDE`, so the
-  runtime's working tensor is pinned at **128 B** (2 cache lines). A merged struct is
+- **Device cost.** The TMR payload embeds its **128 B** working tensors by value
+  in the device task ring. A merged struct is
   ~192–216 B, taking `TaskPayload` from 4864 B to 6912–7680 B — **+42% to +58% per
   task slot**.
 - **Zero return for that cost.** Most of what a merge would add has no reader on
@@ -382,7 +391,7 @@ dtype size.
 HBG and TMR argument dumps preserve the original strides and record
 `is_contiguous` as a required JSON boolean for each tensor. Core Swimlane reads
 both fields from the manifest. Its replay generator uses the TMR descriptor
-layout, where the flag is at byte 42. The HBG descriptor has the flag at byte 39.
+layout, where the flag is at byte 42. The HBG kernel descriptor has the flag at byte 58.
 The HBG tests cover the exported metadata and payload, and the TMR tests also
 check the generated replay descriptor arguments.
 

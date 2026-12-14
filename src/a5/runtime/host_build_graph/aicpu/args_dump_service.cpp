@@ -14,8 +14,8 @@
 #include "aicpu/cache_maintenance.h"
 #include "aicpu/dfx_execution_aicpu.h"
 #include "common/memory_barrier.h"
+#include "hbg_device_tensor.h"
 #include "host_build_graph/runtime_types.h"
-#include "host_build_graph/tensor.h"
 
 namespace {
 template <typename T>

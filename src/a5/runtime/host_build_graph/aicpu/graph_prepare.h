@@ -537,10 +537,10 @@ inline SchedulerGraphResult bind_calendar_graph_task(
                                           ))
         return SchedulerGraphResult::INVALID_ARGUMENTS;
     if (payload.tensor_count != 0)
-        cache_flush_range(payload.tensor_data(), payload.tensor_count * sizeof(*payload.tensor_data()));
+        cache_flush_range(payload.tensor_data(), payload.tensor_count * simpler::hbg::KERNEL_TENSOR_BYTES);
     if (payload.tensor_count + payload.scalar_count != 0)
         cache_flush_range(args, (payload.tensor_count + payload.scalar_count) * sizeof(*args));
-    const size_t tensor_bytes = size_t{patch.replica_tensor_count} * sizeof(simpler::hbg::Tensor);
+    const size_t tensor_bytes = size_t{patch.replica_tensor_count} * simpler::hbg::KERNEL_TENSOR_BYTES;
     const size_t copy_bytes = calendar_argument_copy_bytes(patch.replica_tensor_count);
     if (patch.argument_replica_base != 0) {
         const auto origin = reinterpret_cast<uint64_t>(control);

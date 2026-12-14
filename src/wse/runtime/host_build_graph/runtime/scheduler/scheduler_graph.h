@@ -19,6 +19,7 @@
 #include "common/core_type.h"
 #include "common/platform_config.h"
 #include "dispatch_payload.h"
+#include "host_build_graph/tensor_fields.h"
 #include "scheduler_native_graph_access.h"
 
 #ifndef __gm__
@@ -301,7 +302,8 @@ scheduler_native_child_plan_checked(const SchedulerGraphView &graph, const Sched
     if (child->reserved != 0 || child->tensor_count > MAX_TENSOR_ARGS || child->scalar_count > MAX_SCALAR_ARGS ||
         child->tensors_offset % 64 != 0 || child->scalars_offset % 64 != 0 ||
         child->tensors_offset > node.graph_template->args_bytes ||
-        child->tensor_count > (node.graph_template->args_bytes - child->tensors_offset) / TASKPAYLOAD_TENSOR_STRIDE ||
+        child->tensor_count >
+            (node.graph_template->args_bytes - child->tensors_offset) / simpler::hbg::KERNEL_TENSOR_BYTES ||
         child->scalars_offset > node.graph_template->args_bytes ||
         child->scalar_count > (node.graph_template->args_bytes - child->scalars_offset) / sizeof(uint64_t) ||
         (child->predicate_offset != SCHEDULER_NATIVE_NO_PREDICATE &&

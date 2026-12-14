@@ -163,6 +163,13 @@ TEST_F(HbgSlotClaimTest, GraphOuterTaskClaimsAPoisonedSlot) {
     GraphImageView image{};
     image.section = section.data();
     image.bytes = static_cast<uint32_t>(section.size());
+    // This fixture executes directly in the Host allocation. Pack its one
+    // boundary slot before handing the payload to the device materializer.
+    auto &payload = outer.to_payload();
+    ASSERT_EQ(payload.tensor_count, 1);
+    simpler::hbg::KernelTensorData packed{};
+    simpler::hbg::pack_kernel_tensor(payload.tensor_data()[0], packed);
+    std::memcpy(payload.tensors.get(), &packed, sizeof(packed));
     const auto graph_image_offset = outer.to_descriptor().graph_image_offset;
     for (int round = 0; round < 3; ++round) {
         auto &header = *sm_handle->header;

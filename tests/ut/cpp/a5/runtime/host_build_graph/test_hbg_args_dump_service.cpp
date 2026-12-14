@@ -21,7 +21,7 @@
 #include "args_dump_service.h"
 #include "aicpu/dfx_execution_aicpu.h"
 #include "task_image_types.h"
-#include "host_build_graph/tensor.h"
+#include "hbg_device_tensor.h"
 
 namespace {
 std::function<void(const void *, size_t)> observe_invalidation;
@@ -74,7 +74,6 @@ protected:
             for (uint32_t slot = 0; slot < 2; ++slot) {
                 auto &tensor = tensors[id][slot];
                 tensor.buffer.addr = reinterpret_cast<uint64_t>(slot == 0 ? input.data() : output.data());
-                tensor.buffer.size = input.size() * sizeof(uint32_t);
                 tensor.dtype = DataType::UINT32;
                 tensor.ndims = 1;
                 tensor.shapes[0] = input.size();

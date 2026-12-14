@@ -71,6 +71,19 @@
     } while (0)
 #endif
 
+// During execution the detector publishes the failure for all scheduler threads.
+// A thread observing an existing failure must not report itself as its source.
+inline void report_scheduler_error(SharedMemoryHeader &header, int32_t thread_idx, int32_t code) {
+    if (code == SIMPLER_ERROR_NONE) return;
+    int32_t expected = SIMPLER_ERROR_NONE;
+    if (header.sched_error_code.compare_exchange_strong(expected, code, std::memory_order_acq_rel) && thread_idx >= 0) {
+        header.sched_error_thread.store(thread_idx, std::memory_order_release);
+    }
+    if (thread_idx >= 0 && thread_idx < 32) {
+        header.sched_error_bitmap.fetch_or(1U << static_cast<uint32_t>(thread_idx), std::memory_order_acq_rel);
+    }
+}
+
 // =============================================================================
 // Ready Queue (Lock-free bounded MPMC — Vyukov design)
 // =============================================================================

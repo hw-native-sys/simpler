@@ -40,7 +40,6 @@ extern "C" void kernel_entry(int64_t *args) {
         // This Block receives the SS result by address only. Its Tensor descriptor belongs to a different task.
         Tensor seed = tensor;
         seed.buffer.addr = static_cast<uint64_t>(args[4]);
-        seed.buffer.size = sizeof(float);
         seed.start_offset = 0;
         seed.shapes[0] = 1;
         wse::SramView view;

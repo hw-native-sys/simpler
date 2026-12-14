@@ -16,6 +16,7 @@
 #include <type_traits>
 
 #include "host_build_graph/task_id.h"
+#include "host_build_graph/kernel_tensor_data.h"
 #include "task_interface/buffer_handle.h"
 #include "task_interface/data_type.h"
 #include "task_interface/tensor_geometry.h"
@@ -23,12 +24,9 @@
 namespace simpler::hbg {
 
 /**
- * TensorData — every field a Tensor has (96B), and the form one travels in.
- *
- * A Graph image is built in a byte vector, which has nowhere to put a
- * 64-byte-aligned element, so the image stores this instead: the same fields in the
- * same types, packed to 8-byte alignment. Tensor derives from it, so one field set
- * serves both forms and a tensor moves between them by base-class assignment.
+ * TensorData holds the Host working tensor's fields at natural alignment.
+ * Only the Host uses this layout. Uploaded arguments and recorded Graphs
+ * use the 64-byte kernel layout.
  *
  * The field order is the aligned form's, not the packing-optimal one: the hot set
  * (buffer, owner, origin, version, flags, shapes) ends exactly at offset 64, so a
@@ -40,12 +38,8 @@ namespace simpler::hbg {
 struct TensorData {
     // === Cache line 1 (64B) — hot path ===
     PTOBufferHandle buffer;  // Underlying memory buffer (addr in bytes, size in bytes)
-    // Creator task; TaskId::invalid() for external tensors. On a tensor a modular task's
-    // body recorded, this says where the tensor CAME FROM rather than which run-time task
-    // owns it: the recorder stamps PARAM with a boundary parameter's index, or SUB_TASK
-    // with the producing block's index within that body. A replay rebinds the tensor
-    // without reminting the field (graph_rebind_tensor), so a materialized tensor still
-    // carries the recording's value — nothing on the device reads it back.
+    // Host provenance identifies a global producer, a boundary parameter or
+    // a Graph sub-task. Packing encodes Graph references in the address word.
     TaskId owner_task_id;
     uint64_t start_offset;             // 1D ELEMENT offset of the view origin into `buffer`
     int32_t version;                   // Tensor version for overlap detection
@@ -62,7 +56,7 @@ struct TensorData {
     uint64_t extent_elem_cache;         // Cached extent_elem (see extent_elem()); maintained by ops
     uint32_t strides[MAX_TENSOR_DIMS];  // Element stride per dimension; ALWAYS > 0 (type-enforced)
 
-    /// Copy the exact view geometry between the working tensor and its graph image.
+    /// Copy the active view geometry between Host tensors.
     void init_from(const TensorData &other) {
         init_geometry_from(other);
         extent_elem_cache = copy_tensor_view_strides(other, strides);
@@ -104,10 +98,24 @@ struct TensorData {
 
 static_assert(
     std::is_trivially_copyable_v<TensorData> && std::is_standard_layout_v<TensorData>,
-    "a Graph image holds these as raw bytes"
+    "Host tensor storage requires bytewise copies"
 );
-static_assert(sizeof(TensorData) == 96, "the wire layout is fixed: host and device read the same bytes");
+static_assert(sizeof(TensorData) == 96);
 static_assert(MAX_TENSOR_DIMS <= UINT8_MAX, "a tensor's rank must fit the byte that records it");
 static_assert(offsetof(TensorData, extent_elem_cache) == 64, "the hot set must end at the first cache line");
+
+// Orchestration has validated the view. Only its live dimensions are initialized.
+inline void pack_kernel_tensor(const TensorData &source, TensorFields &out) {
+    out = {};
+    out.buffer.addr = source.buffer.addr;
+    out.start_offset = source.start_offset;
+    out.ndims = source.ndims;
+    out.dtype = source.dtype;
+    out.is_contiguous = source.is_contiguous;
+    for (uint32_t d = 0; d < source.ndims; ++d) {
+        out.shapes[d] = source.shapes[d];
+        out.strides[d] = source.strides[d];
+    }
+}
 
 }  // namespace simpler::hbg

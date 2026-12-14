@@ -131,7 +131,8 @@ bool bind_range_calendar(
                 copy.prefetch_word = calendar_argument_prefetch_word(prefetch);
                 copy.args_address =
                     counter.argument_replica_base + prefetch.tensor_bytes +
-                    (replica - 1) * calendar_argument_copy_bytes(prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor));
+                    (replica - 1) *
+                        calendar_argument_copy_bytes(prefetch.tensor_bytes / sizeof(simpler::hbg::KernelTensorData));
             }
             // External waits and extras use image offsets. Only an inline wait moves with its dispatch.
             if (record.waits_offset == patch.offset + offsetof(CalendarDispatch, inline_wait))
