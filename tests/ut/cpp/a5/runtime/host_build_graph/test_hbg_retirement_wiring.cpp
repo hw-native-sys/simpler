@@ -30,6 +30,7 @@
 #include "host_build_graph/shared_memory.h"
 #include "runtime.h"
 #include "scheduler/wire_types.h"
+#include "scheduler_timeout.h"
 
 // The register-layer tests exercise the real ACK, close, read-back, drain and
 // release sequence. This seam verifies that the HBG lifecycle passes the real
@@ -287,6 +288,16 @@ TEST_F(HbgRetirementWiring, WorkWindowRejectsIncompleteEndpointsAndEntirelyIdleR
         EXPECT_EQ(result.start_cycle, 0u);
         EXPECT_EQ(result.end_cycle, 0u);
     }
+}
+
+TEST_F(HbgRetirementWiring, SchedulerTimeoutUsesCurrentPositiveOverrideOrDefault) {
+    EXPECT_EQ(scheduler_timeout_cycles(), SCHEDULER_TIMEOUT_CYCLES);
+    scheduler_timeout_ms = 1;
+    EXPECT_EQ(scheduler_timeout_cycles(), PLATFORM_PROF_SYS_CNT_FREQ / 1000);
+    scheduler_timeout_ms = 5000;
+    EXPECT_EQ(scheduler_timeout_cycles(), 5ULL * PLATFORM_PROF_SYS_CNT_FREQ);
+    scheduler_timeout_ms = -1;
+    EXPECT_EQ(scheduler_timeout_cycles(), SCHEDULER_TIMEOUT_CYCLES);
 }
 
 TEST_F(HbgRetirementWiring, PartialHandshakeTimeoutRetiresEveryAcceptedReport) {

@@ -614,6 +614,26 @@ protected:
     }
 };
 
+TEST_F(FailedInitBarrier, RetirementBarrierPreservesEarlierErrorsAndCountsEachArrivalOnce) {
+    uint64_t ticks = 0;
+    g_clock_hook.failed_init_clock = [&] {
+        return ticks += PLATFORM_PROF_SYS_CNT_FREQ / 1000;
+    };
+    runtime.set_gm_sm_ptr(&header_storage);
+    std::atomic<int32_t> arrivals{0};
+    EXPECT_EQ(join_retirement_barrier(&runtime, arrivals, 2, 0), -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_EQ(header().load(), SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_EQ(arrivals.load(), 1);
+
+    header().store(SIMPLER_ERROR_INVALID_ARGS);
+    EXPECT_EQ(join_retirement_barrier(&runtime, arrivals, 2, 0), 0);
+    EXPECT_EQ(arrivals.load(), 2);
+    std::atomic<int32_t> retired{0};
+    EXPECT_EQ(join_retirement_barrier(&runtime, retired, 2, -SIMPLER_ERROR_INVALID_ARGS), -SIMPLER_ERROR_INVALID_ARGS);
+    EXPECT_EQ(header().load(), SIMPLER_ERROR_INVALID_ARGS);
+    EXPECT_EQ(retired.load(), 1);
+}
+
 TEST_F(FailedInitBarrier, NonLastParticipantExitsBoundedlyWithoutUrmaBeforeLastArrival) {
     run_non_last_timeout_case(false);
 }

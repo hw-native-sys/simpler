@@ -11,26 +11,12 @@
 #include <atomic>
 #include <cstdint>
 
-#include "aicpu/aicpu_device_config.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu_executor.h"
-#include "common/platform_config.h"
 #include "supervisor.h"
 #include "runtime.h"
-#include "scheduler/scheduler_watchdog.h"
+#include "scheduler_timeout.h"
 #include "spin_hint.h"
-
-namespace {
-
-// The same budget host_build_graph's own waits use, read from the same knob.
-// Its copy of this is file-local to that translation unit.
-uint64_t scheduler_timeout_cycles() {
-    const int32_t timeout_ms = get_scheduler_timeout_ms();
-    return timeout_ms > 0 ? static_cast<uint64_t>(timeout_ms) * (PLATFORM_PROF_SYS_CNT_FREQ / 1000) :
-                            SCHEDULER_TIMEOUT_CYCLES;
-}
-
-}  // namespace
 
 bool AicpuExecutor::schedules_on_aicore(const Runtime *runtime) const {
     return simpler::percounter::percounter_mode_enabled(runtime);
