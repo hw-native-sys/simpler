@@ -1466,11 +1466,15 @@ class _TwoFrameLoopHarness:
     def admissible_sets(self, index: int) -> int:
         return _mailbox_load_i32(self.mailbox_addr + self._entry_offset(index) + worker_mod._OFF_ENTRY_ADMISSIBLE_SETS)
 
+    def run_id(self, index: int) -> int:
+        return _mailbox_load_u64(self.mailbox_addr + self._entry_offset(index) + worker_mod._OFF_ENTRY_RUN_ID)
+
     def publish(  # noqa: PLR0913 -- the harness sets individual fields of the dispatched frame
         self,
         index: int,
         dispatch_id: int,
         *,
+        run_id: int = 5,
         state: int = worker_mod._TASK_READY,
         generation: int = 11,
         diagnostics: bool = False,
@@ -1496,7 +1500,7 @@ class _TwoFrameLoopHarness:
         entry = self.buf[entry_off : entry_off + worker_mod.MAILBOX_RUN_ENTRY_STRIDE]
         try:
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_PROTOCOL, worker_mod._TASK_PROTOCOL_VERSION)
-            struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_RUN_ID, 5)
+            struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_RUN_ID, run_id)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_SLOT_ID, index)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_LEASE_GENERATION, generation)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_DISPATCH_ID, dispatch_id)
