@@ -73,13 +73,12 @@ def test_supervisor_bounds_returned_kernel_with_uncompleted_dependency(
         # A hardware abort can stop a lane before it publishes its current buffer.
         if st_platform == "a5" and not captures:
             # This single-device Worker issued exactly one invocation since the cursor.
-            # The receipt associates the checked error and the abort with its epoch.
-            epochs = re.findall(
-                rf"A5 Calendar run epoch ([1-9]\d*): runtime error {expected_code} \({expected_error}\), "
+            slots = re.findall(
+                rf"A5 Calendar slot (\d+): runtime error {expected_code} \({expected_error}\), "
                 r"AICPU error 507018, AICore stream abort returned 0(?=\s|$)",
                 host_evidence,
             )
-            assert len(set(epochs)) == 1, f"missing or ambiguous AICore abort receipt\n{evidence}"
+            assert len(set(slots)) == 1, f"missing or ambiguous AICore abort receipt\n{evidence}"
             return
         assert len(captures) == 1, captures
         capture = json.loads(captures[0].read_text())

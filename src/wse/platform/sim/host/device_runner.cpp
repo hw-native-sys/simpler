@@ -43,7 +43,7 @@ wse::SramRegion calendar_region(wse::SramRegion sync, uint32_t cores) {
 // Admission has validated these immutable tables. The pipeline slot retains
 // its descriptor until drain finishes, including when another slot is bound.
 bool write_calendar(
-    const std::filesystem::path &directory, const WseGraphDescriptor &descriptor, uint64_t epoch,
+    const std::filesystem::path &directory, const WseGraphDescriptor &descriptor, uint64_t pe_start_ns,
     const WseSyncWord *words, uint64_t word_count
 ) {
     const auto *base = reinterpret_cast<const std::byte *>(&descriptor);
@@ -57,7 +57,7 @@ bool write_calendar(
         if (words[i].role == WseSyncRole::COMPLETION) completions[words[i].task] = &words[i];
     }
     std::ofstream out(directory / "calendar.json");
-    out << "{\"epoch\":" << epoch << ",\"cores\":[";
+    out << "{\"pe_start_ns\":" << pe_start_ns << ",\"cores\":[";
     for (uint32_t core = 0; core < descriptor.calendar_core_count; ++core) {
         out << (core ? ",[" : "[");
         for (uint32_t i = indices[core]; i < indices[core + 1]; ++i) {
@@ -349,9 +349,9 @@ int DeviceRunner::prepare_execution(
     const auto group_port = run->groups ? run->groups->port() : wse::GroupPort{};
     char error[512]{};
     run->state = create_run_(
-        descriptor, prepared->num_aicore / WSE_PE_PER_CORE, identity.run_epoch, regions.data(), regions.size(),
-        allocations.data(), allocations.size(), &binding, config.enable_chip_swimlane, error, sizeof(error),
-        ports.data(), global_windows.data(), global_windows.size(), &group_port, &trace_port
+        descriptor, prepared->num_aicore / WSE_PE_PER_CORE, regions.data(), regions.size(), allocations.data(),
+        allocations.size(), &binding, config.enable_chip_swimlane, error, sizeof(error), ports.data(),
+        global_windows.data(), global_windows.size(), &group_port, &trace_port
     );
     if (!run->state) {
         if (config.output_prefix[0]) {
@@ -477,7 +477,8 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL, true);
     const auto &config = active.prepared->config;
     if (config.output_prefix[0]) {
-        const auto epoch = active.prepared->identity.run_epoch;
+        const auto pe_start_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(active_run_->started.time_since_epoch()).count();
         std::error_code error;
         std::filesystem::create_directories(config.output_prefix, error);
         if (error) {
@@ -489,10 +490,10 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         );
         const auto sync_word_count = active_run_->words.size();
         const auto *sync_words = active_run_->words.data();
-        if (!write_calendar(config.output_prefix, *descriptor, epoch, sync_words, sync_word_count))
+        if (!write_calendar(config.output_prefix, *descriptor, pe_start_ns, sync_words, sync_word_count))
             return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
         std::ofstream trace(std::filesystem::path(config.output_prefix) / "wse_events.jsonl");
-        trace << "{\"epoch\":" << epoch << ",\"expected_tasks\":" << active_run_->expected
+        trace << "{\"pe_start_ns\":" << pe_start_ns << ",\"expected_tasks\":" << active_run_->expected
               << ",\"core_count\":" << active.prepared->num_aicore / WSE_PE_PER_CORE;
         if (config.enable_chip_swimlane) trace << ",\"clock\":\"CLOCK_MONOTONIC\",\"timestamp_unit\":\"ns\"";
         trace << "}\n";
@@ -558,10 +559,12 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         memory << "]}";
         memory.close();
         if (!memory) return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
-        if (config.enable_chip_swimlane && !wse::write_swimlane_records(
-                                               config.output_prefix, *descriptor, epoch, config.enable_chip_swimlane,
-                                               active_run_->state, run_events_, sync_records_, &active_run_->dma_trace
-                                           )) {
+        if (config.enable_chip_swimlane &&
+            !wse::write_swimlane_records(
+                config.output_prefix, *descriptor, pe_start_ns, config.enable_chip_swimlane, active_run_->state,
+                run_events_, sync_records_, &active_run_->dma_trace,
+                active_run_->trace ? active_run_->trace->filename() : nullptr
+            )) {
             LOG_ERROR("Failed to write WSE swimlane records in %s", config.output_prefix);
             return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
         }

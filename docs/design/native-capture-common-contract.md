@@ -129,9 +129,9 @@ absent without replacing the original signed code and provenance.
 Program execution preserves its structured error record. For Kernel eager and
 capture alike, enabling any diagnostic in the call's `CallConfig` requests the
 private native result and retained replay history; with all diagnostics off,
-execution has no private record. The existing run epoch still identifies the
-packet and Core reports, independently of the optional result address. Required
-terminal handoff and actual signed RTS errors remain mandatory. No missing
+execution has no private record. The AICPU entry binds the optional result
+to the actual callback group. Terminal handoff and signed RTS errors remain
+mandatory. No missing
 private record establishes functional success or physical completion.
 
 Requested retained fault evidence does not decide whether a later independent invocation

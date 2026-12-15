@@ -48,7 +48,6 @@ TEST_F(LaunchEntryArgs, KernelPacketPreservesFirstInitializationAndUsesRunOwnedA
     auto args = entry_args(0, 1, 0x1111);
     runtime.set_active_callable_id(3);
     runtime.set_orch_args(args);
-    helper.args.run_result_epoch = 19;
     ASSERT_EQ(helper.prepare_runtime_args(runtime, allocator, slot), 0);
     const simpler::tmr::EntryCallableIdentity registered{3, 7, 0, 1};
     ASSERT_EQ(helper.prepare_entry_args(registered), 0);
@@ -60,7 +59,6 @@ TEST_F(LaunchEntryArgs, KernelPacketPreservesFirstInitializationAndUsesRunOwnedA
     auto copied = copy_launch();
     const auto &header = *static_cast<const KernelArgs *>(copied.data());
     EXPECT_EQ(header.run_result_data_base, 0u);
-    EXPECT_EQ(header.run_result_epoch, 19u);
     EXPECT_EQ(header.runtime_descriptor_bytes, 192U);
     EXPECT_EQ(header.runtime_section.packet_bytes, copied.bytes);
     EXPECT_EQ(header.runtime_section.descriptor_offset, LAUNCH_ENVELOPE_HEADER_BYTES);
@@ -70,20 +68,22 @@ TEST_F(LaunchEntryArgs, KernelPacketPreservesFirstInitializationAndUsesRunOwnedA
     const auto *resident = owner.bind(header);
     ASSERT_NE(resident, nullptr);
     simpler::tmr::EntryArgsStorage decoded{};
-    ASSERT_TRUE(simpler::tmr::admit_launch_entry(*resident, view, registered, header.run_result_epoch, &decoded));
+    ASSERT_TRUE(simpler::tmr::admit_launch_entry(*resident, view, registered, &decoded));
     EXPECT_EQ(decoded.scalar(0), 0x1111U);
     auto next_occupant = registered;
     ++next_occupant.generation;
-    EXPECT_FALSE(simpler::tmr::admit_launch_entry(*resident, view, next_occupant, 19, &decoded));
-    EXPECT_FALSE(simpler::tmr::admit_launch_entry(*resident, view, registered, 20, &decoded));
-    EXPECT_FALSE(simpler::tmr::admit_launch_entry(*resident, view, registered, 0, &decoded));
+    EXPECT_FALSE(simpler::tmr::admit_launch_entry(*resident, view, next_occupant, &decoded));
+    auto malformed = header;
+    malformed.runtime_section.descriptor_offset += 8;
+    auto corrupt_view = view;
+    corrupt_view.args_base = &malformed;
+    EXPECT_FALSE(simpler::tmr::admit_launch_entry(*resident, corrupt_view, registered, &decoded));
     EXPECT_EQ(decoded.scalar(0), 0x1111U);
 }
 
 TEST_F(LaunchEntryArgs, EmptyInvocationCarriesOnlyTheDescriptor) {
     runtime.set_active_callable_id(3);
     runtime.set_orch_args(entry_args(0, 0, 0));
-    helper.args.run_result_epoch = 19;
     const simpler::tmr::EntryCallableIdentity identity{3, 7, 0, 0};
     ASSERT_EQ(helper.prepare_runtime_args(runtime, allocator, slot), 0);
     ASSERT_EQ(helper.prepare_entry_args(identity), 0);
@@ -95,7 +95,7 @@ TEST_F(LaunchEntryArgs, EmptyInvocationCarriesOnlyTheDescriptor) {
     const auto *local = owner.bind(header);
     ASSERT_NE(local, nullptr);
     simpler::tmr::EntryArgsStorage decoded{};
-    ASSERT_TRUE(simpler::tmr::admit_launch_entry(*local, owner.entry_args(), identity, 19, &decoded));
+    ASSERT_TRUE(simpler::tmr::admit_launch_entry(*local, owner.entry_args(), identity, &decoded));
     EXPECT_EQ(decoded.tensor_count(), 0);
     EXPECT_EQ(decoded.scalar_count(), 0);
 }
@@ -103,7 +103,6 @@ TEST_F(LaunchEntryArgs, EmptyInvocationCarriesOnlyTheDescriptor) {
 TEST_F(LaunchEntryArgs, KernelPacketRejectsUndeclaredScalarBeforePublication) {
     runtime.set_active_callable_id(3);
     runtime.set_orch_args(entry_args(0, 1, 73));
-    helper.args.run_result_epoch = 19;
     ASSERT_EQ(helper.prepare_runtime_args(runtime, allocator, slot), 0);
     EXPECT_EQ(helper.prepare_entry_args({3, 7, 0, 0}), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
     EXPECT_EQ(rts.copies, 0);
@@ -121,7 +120,6 @@ TEST_F(LaunchEntryArgs, InvalidLaterTensorCannotAuthorizePublicationOfPartialTai
     arguments.add_tensor(tensor);
     runtime.set_active_callable_id(3);
     runtime.set_orch_args(arguments);
-    helper.args.run_result_epoch = 19;
     ASSERT_EQ(helper.prepare_runtime_args(runtime, allocator, slot), 0);
     EXPECT_EQ(helper.prepare_entry_args({3, 7, 2, 0}), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
     EXPECT_EQ(publish(), PTO_RUNTIME_ERR_INVALID_STATE);
@@ -139,7 +137,6 @@ TEST_F(LaunchEntryArgs, KernelPacketBorrowsCallerTensorDataWithoutHostInputReloc
     incoming.add_scalar(73);
     runtime.set_active_callable_id(3);
     runtime.set_orch_args(incoming);
-    helper.args.run_result_epoch = 19;
     const simpler::tmr::EntryCallableIdentity identity{3, 7, 1, 1};
     ASSERT_EQ(helper.prepare_runtime_args(runtime, allocator, slot), 0);
     ASSERT_EQ(helper.prepare_entry_args(identity), 0);
@@ -151,7 +148,7 @@ TEST_F(LaunchEntryArgs, KernelPacketBorrowsCallerTensorDataWithoutHostInputReloc
     const auto *local = owner.bind(header);
     ASSERT_NE(local, nullptr);
     simpler::tmr::EntryArgsStorage decoded{};
-    ASSERT_TRUE(simpler::tmr::admit_launch_entry(*local, view, identity, 19, &decoded));
+    ASSERT_TRUE(simpler::tmr::admit_launch_entry(*local, view, identity, &decoded));
     EXPECT_EQ(decoded.tensor(0).buffer.addr, reinterpret_cast<uint64_t>(caller_data.data()));
     EXPECT_EQ(decoded.scalar(0), 73U);
     EXPECT_EQ(caller_data, (std::array<float, 4>{1, 2, 3, 4}));
@@ -163,7 +160,6 @@ TEST_F(LaunchEntryArgs, KernelPacketBorrowsCallerTensorDataWithoutHostInputReloc
 TEST_F(LaunchEntryArgs, RuntimeSectionSurvivesPacketMoveAndRejectsInvalidFraming) {
     runtime.set_active_callable_id(3);
     runtime.set_orch_args(entry_args(0, 1, 73));
-    helper.args.run_result_epoch = 19;
     const simpler::tmr::EntryCallableIdentity identity{3, 7, 0, 1};
     ASSERT_EQ(helper.prepare_runtime_args(runtime, allocator, slot), 0);
     ASSERT_EQ(helper.prepare_entry_args(identity), 0);
@@ -179,7 +175,7 @@ TEST_F(LaunchEntryArgs, RuntimeSectionSurvivesPacketMoveAndRejectsInvalidFraming
     EXPECT_EQ(reinterpret_cast<uintptr_t>(local) % 64, 0U);
     const auto view = entry_view(header);
     simpler::tmr::EntryArgsStorage decoded{};
-    ASSERT_TRUE(simpler::tmr::admit_launch_entry(*local, view, identity, 19, &decoded));
+    ASSERT_TRUE(simpler::tmr::admit_launch_entry(*local, view, identity, &decoded));
     EXPECT_EQ(decoded.scalar(0), 73U);
 
     const KernelArgs valid = header;
@@ -211,14 +207,13 @@ TEST_F(LaunchEntryArgs, RuntimeSectionSurvivesPacketMoveAndRejectsInvalidFraming
     std::memcpy(packet + generation_offset, &wrong_generation, sizeof(wrong_generation));
     local = owner.bind(header);
     ASSERT_NE(local, nullptr);
-    EXPECT_FALSE(simpler::tmr::admit_launch_entry(*local, view, identity, 19, &decoded));
+    EXPECT_FALSE(simpler::tmr::admit_launch_entry(*local, view, identity, &decoded));
     EXPECT_EQ(decoded.scalar(0), 73U);
 }
 
 TEST_F(LaunchEntryArgs, KernelDescriptorCannotPublishWithoutItsValidatedInvocation) {
     runtime.set_active_callable_id(3);
     runtime.set_orch_args(entry_args(0, 1, 73));
-    helper.args.run_result_epoch = 19;
     ASSERT_EQ(helper.prepare_runtime_args(runtime, allocator, slot), 0);
     EXPECT_EQ(publish(), PTO_RUNTIME_ERR_INVALID_STATE);
     EXPECT_FALSE(helper.runtime_args_published());
@@ -296,7 +291,6 @@ TEST_F(LaunchEntryArgs, CapturedKernelDescriptorDoesNotDependOnLaterEagerPrepara
 TEST_F(LaunchEntryArgs, ProgramRegistrationAcceptsActualScalarOnlyArgumentsButKernelRemainsExact) {
     runtime.set_active_callable_id(3);
     runtime.set_orch_args(entry_args(0, 14, 73));
-    helper.args.run_result_epoch = 19;
     const simpler::tmr::EntryCallableIdentity program{
         3, 7, TMR_UNCONSTRAINED_ENTRY_COUNT, TMR_UNCONSTRAINED_ENTRY_COUNT
     };
@@ -311,21 +305,18 @@ TEST_F(LaunchEntryArgs, ProgramRegistrationAcceptsActualScalarOnlyArgumentsButKe
     ASSERT_NE(resident, nullptr);
     const auto view = owner.entry_args();
     simpler::tmr::EntryArgsStorage output{};
-    EXPECT_FALSE(simpler::tmr::admit_launch_entry(*resident, view, {3, 7, 0, 0}, 19, &output));
-    EXPECT_FALSE(
-        simpler::tmr::admit_launch_entry(*resident, view, {3, 7, TMR_UNCONSTRAINED_ENTRY_COUNT, 14}, 19, &output)
-    );
+    EXPECT_FALSE(simpler::tmr::admit_launch_entry(*resident, view, {3, 7, 0, 0}, &output));
+    EXPECT_FALSE(simpler::tmr::admit_launch_entry(*resident, view, {3, 7, TMR_UNCONSTRAINED_ENTRY_COUNT, 14}, &output));
     EXPECT_EQ(output.scalar_count(), 0);
-    ASSERT_TRUE(simpler::tmr::admit_launch_entry(*resident, view, program, 19, &output));
+    ASSERT_TRUE(simpler::tmr::admit_launch_entry(*resident, view, program, &output));
     ASSERT_EQ(output.scalar_count(), 14);
     for (int i = 0; i < 14; ++i)
         EXPECT_EQ(output.scalar(i), 73u + i);
     EXPECT_FALSE(
         simpler::tmr::admit_launch_entry(
-            *resident, view, {3, 8, TMR_UNCONSTRAINED_ENTRY_COUNT, TMR_UNCONSTRAINED_ENTRY_COUNT}, 19, &output
+            *resident, view, {3, 8, TMR_UNCONSTRAINED_ENTRY_COUNT, TMR_UNCONSTRAINED_ENTRY_COUNT}, &output
         )
     );
-    EXPECT_FALSE(simpler::tmr::admit_launch_entry(*resident, view, program, 20, &output));
 }
 
 TEST_F(LaunchEntryArgs, ProgramPreservesSeparateTensorAndScalarCapacities) {
@@ -340,7 +331,6 @@ TEST_F(LaunchEntryArgs, ProgramPreservesSeparateTensorAndScalarCapacities) {
         args.add_scalar(i);
     runtime.set_active_callable_id(3);
     runtime.set_orch_args(args);
-    helper.args.run_result_epoch = 19;
     const simpler::tmr::EntryCallableIdentity program{
         3, 7, TMR_UNCONSTRAINED_ENTRY_COUNT, TMR_UNCONSTRAINED_ENTRY_COUNT
     };
@@ -353,7 +343,7 @@ TEST_F(LaunchEntryArgs, ProgramPreservesSeparateTensorAndScalarCapacities) {
     const auto *resident = owner.bind(header);
     ASSERT_NE(resident, nullptr);
     simpler::tmr::EntryArgsStorage output{};
-    ASSERT_TRUE(simpler::tmr::admit_launch_entry(*resident, owner.entry_args(), program, 19, &output));
+    ASSERT_TRUE(simpler::tmr::admit_launch_entry(*resident, owner.entry_args(), program, &output));
     EXPECT_EQ(output.tensor_count(), CHIP_MAX_TENSOR_ARGS);
     EXPECT_EQ(output.scalar_count(), CHIP_MAX_SCALAR_ARGS);
     EXPECT_EQ(output.scalar(CHIP_MAX_SCALAR_ARGS - 1), uint64_t(CHIP_MAX_SCALAR_ARGS - 1));

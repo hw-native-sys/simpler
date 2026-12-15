@@ -280,7 +280,7 @@ def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PL
             continue
         core, pe = row["core_id"], row["pe_id"]
         task_id = row["task_id"]
-        args = {"seq": seq, "epoch": metadata["run_epoch"], "task": task_id}
+        args = {"seq": seq, "task": task_id}
         pid = _event_level(kind)
         if core is None and pe is None and kind == "TASK_DONE":
             tid = _HOST_TID
@@ -310,6 +310,8 @@ def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PL
         elif kind == "KERNEL_BEGIN":
             end = ends[seq]
             args["end_seq"] = end["seq"]
+            if metadata.get("barrier_files"):
+                (args["barrier_file"],) = metadata["barrier_files"]
             default_label = "Group" if tasks[task_id]["block_num"] > 1 else "SS"
             label = task_names.get(str(task_id), default_label)
             category = "wse.skipped" if version == 1 and (task_id, row["block_idx"]) in skipped else "wse.kernel"

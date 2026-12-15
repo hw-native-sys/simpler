@@ -788,8 +788,8 @@ inline int publish_calendar_state(
 
     {
         auto *control = region_at<PercounterControl>(host_base, layout.control_offset);
-        control->calendar_sample_epoch = collect_sample ? api->run_epoch() : 0;
-        control->calendar_sample_completed_epoch = 0;
+        control->calendar_sample_armed = collect_sample;
+        control->calendar_sample_complete = 0;
         if (!urma_domains.empty()) {
             auto *bindings = region_at<UrmaRunBinding>(host_base, bindings_offset);
             for (size_t i = 0; i < urma_domains.size(); ++i)
@@ -862,17 +862,16 @@ inline int publish_calendar_state(
             runtime->on_pending_execution_complete(
                 [sample_owner = std::move(sample_owner), training = std::move(training),
                  offsets = std::move(calendar.sample_offsets), timings_base = device_base + calendar_offset,
-                 completed =
-                     device_base + layout.control_offset + offsetof(PercounterControl, calendar_sample_completed_epoch),
-                 expected = control->calendar_sample_epoch](const HostApi &run_api) {
-                    uint64_t epoch = 0;
+                 completed = device_base + layout.control_offset +
+                             offsetof(PercounterControl, calendar_sample_complete)](const HostApi &run_api) {
+                    uint32_t ready = 0;
                     const int rc =
-                        run_api.copy_from_device(&epoch, reinterpret_cast<const void *>(completed), sizeof(epoch));
+                        run_api.copy_from_device(&ready, reinterpret_cast<const void *>(completed), sizeof(ready));
                     if (rc != 0) {
-                        LOG_WARN("A5 calendar: sample epoch readback failed: %d", rc);
+                        LOG_WARN("A5 calendar: sample completion readback failed: %d", rc);
                         return;
                     }
-                    if (epoch != expected) return;
+                    if (ready != 1) return;
                     for (size_t p = 0; p < training.size(); ++p) {
                         if (training[p] == nullptr) continue;
                         try {

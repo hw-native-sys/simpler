@@ -55,8 +55,8 @@ TEST(CalendarFaultRecoveryTest, ObservingRetiredPredecessorDoesNotPreventSuccess
     auto aborted = stream_aborted.get_future();
     std::mutex lane;
     CalendarFaultRecovery recovery;
-    const NativeRunIdentity first{1, 1, 1, 0};
-    const NativeRunIdentity second{2, 1, 2, 1};
+    const NativeRunIdentity first{1, 1, 0};
+    const NativeRunIdentity second{1, 2, 1};
     RunProgress predecessor, successor;
     predecessor.publish(RunProgressState::DeviceComplete);
     successor.publish(RunProgressState::Submitted);
@@ -92,14 +92,14 @@ TEST(CalendarFaultRecoveryTest, ReadbackRunsOutsidePollAndRetainsBackingUntilSet
     DeviceFaultMonitor monitor({});
     BlockingReadback readback;
     CalendarFaultRecovery recovery;
-    const auto watch = recovery.arm(watched(monitor, kSecond, {2, 1, 2, 1}), monitor, std::ref(readback));
+    const auto watch = recovery.arm(watched(monitor, kSecond, {1, 2, 1}), monitor, std::ref(readback));
     monitor.report(kSecond);
     readback.entered.get_future().wait();
     EXPECT_TRUE(recovery.pending(watch));
     EXPECT_FALSE(recovery.retire(watch, false));
 
     // Independent watches can share the same result metadata during the stalled SDK call.
-    const auto other = recovery.arm(watched(monitor, kFirst, {2, 1, 2, 1}), monitor, {});
+    const auto other = recovery.arm(watched(monitor, kFirst, {1, 2, 1}), monitor, {});
     EXPECT_FALSE(recovery.pending(other));
     EXPECT_TRUE(recovery.retire(other, false));
     EXPECT_FALSE(recovery.retire(watch, false));
@@ -112,8 +112,8 @@ TEST(CalendarFaultRecoveryTest, MatchedNoticeSurvivesUndecidedSnapshotAfterSdkEr
     DeviceFaultMonitor monitor({});
     std::atomic<int> reads{0};
     CalendarFaultRecovery recovery;
-    const auto watch = recovery.arm(watched(monitor, kSecond, {2, 1, 2, 1}), monitor, [&](const auto &run, int) {
-        EXPECT_EQ(run.identity, (NativeRunIdentity{2, 1, 2, 1}));
+    const auto watch = recovery.arm(watched(monitor, kSecond, {1, 2, 1}), monitor, [&](const auto &run, int) {
+        EXPECT_EQ(run.identity, (NativeRunIdentity{1, 2, 1}));
         if (++reads == 1) return Outcome::Retry;
         return Outcome::Aborted;
     });
@@ -140,7 +140,7 @@ TEST(CalendarFaultRecoveryTest, FirstMatchAfterNoticeDeadlineStillGetsReadbackBu
     CalendarFaultRecovery recovery([&] {
         return Clock::time_point(Ms(now_ms.load()));
     });
-    const NativeRunIdentity first{1, 1, 1, 0};
+    const NativeRunIdentity first{1, 1, 0};
     const auto busy = recovery.arm(watched(monitor, kFirst, first), monitor, [&](const auto &run, int failure) {
         if (run.identity == first) {
             first_readback_entered.set_value();
@@ -159,7 +159,7 @@ TEST(CalendarFaultRecoveryTest, FirstMatchAfterNoticeDeadlineStillGetsReadbackBu
 
     // Keep the observer busy until after B's notification wait expires.
     // B's callback is already readable when the observer resumes.
-    const auto watch = recovery.arm(watched(monitor, kSecond, {2, 1, 2, 1}), monitor, {});
+    const auto watch = recovery.arm(watched(monitor, kSecond, {1, 2, 1}), monitor, {});
     EXPECT_TRUE(recovery.pending(watch, true));
     now_ms.store(249);
     monitor.report(kSecond);
@@ -180,7 +180,7 @@ TEST(CalendarFaultRecoveryTest, MissingNoticeSettlesWithoutDeviceReadback) {
     CalendarFaultRecovery recovery([&] {
         return Clock::time_point(Ms(now_ms.load()));
     });
-    const auto watch = recovery.arm(watched(monitor, kSecond, {2, 1, 2, 1}), monitor, [&](const auto &, int) {
+    const auto watch = recovery.arm(watched(monitor, kSecond, {1, 2, 1}), monitor, [&](const auto &, int) {
         ADD_FAILURE() << "A device readback requires a notice matched to this run";
         return Outcome::Retired;
     });
@@ -195,7 +195,7 @@ TEST(CalendarFaultRecoveryTest, MissingNoticeSettlesWithoutDeviceReadback) {
 TEST(CalendarFaultRecoveryTest, BlockingRetirementAndObservationSurviveOtherWatchRemoval) {
     DeviceFaultMonitor monitor({});
     CalendarFaultRecovery recovery;
-    const NativeRunIdentity identity{1, 1, 1, 0};
+    const NativeRunIdentity identity{1, 1, 0};
     BlockingReadback readback;
     const auto watch = recovery.arm(watched(monitor, kFirst, identity), monitor, std::ref(readback));
     monitor.report(kFirst);
@@ -231,7 +231,7 @@ TEST(CalendarFaultRecoveryTest, StreamErrorWaitCoversOnlyLiveWatches) {
         if (std::this_thread::get_id() == observer) stream_error.set_value();
         return std::chrono::steady_clock::time_point{};
     });
-    const NativeRunIdentity identity{1, 1, 1, 0};
+    const NativeRunIdentity identity{1, 1, 0};
     const auto retired = recovery.arm(watched(monitor, kFirst, identity), monitor, {});
     EXPECT_TRUE(recovery.retire(retired, false));
     const auto a = recovery.arm(watched(monitor, kFirst, identity), monitor, {});
@@ -254,7 +254,7 @@ TEST(CalendarFaultRecoveryTest, StopDrainsActiveReadbackAndSettlesOldWatchesBefo
     CalendarFaultRecovery recovery([] {
         return std::chrono::steady_clock::time_point{};
     });
-    const NativeRunIdentity identity{1, 1, 1, 0};
+    const NativeRunIdentity identity{1, 1, 0};
     BlockingReadback readback;
     const auto busy = recovery.arm(watched(monitor, kFirst, identity), monitor, std::ref(readback));
     const auto pending = recovery.arm(watched(monitor, kSecond, identity), monitor, {});

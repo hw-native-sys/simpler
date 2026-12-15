@@ -334,13 +334,6 @@ static int get_pmu_enabled(void *runner_ctx) {
     return static_cast<WseHostRunner *>(runner_ctx)->pmu_enabled() ? 1 : 0;
 }
 
-static bool publish_chip_swimlane_extension(
-    void *runner_ctx, uint64_t run_epoch, ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
-) {
-    return runner_ctx != nullptr && static_cast<WseHostRunner *>(runner_ctx)
-                                        ->publish_chip_swimlane_extension(run_epoch, section, json_value, json_size);
-}
-
 static void *host_phase_pool_arm(void *runner_ctx, uint32_t pipeline_slot, int producer_wants_records) {
     if (runner_ctx == nullptr) return nullptr;
     return static_cast<WseHostRunner *>(runner_ctx)->host_phase_pool_arm(pipeline_slot, producer_wants_records != 0);
@@ -470,7 +463,7 @@ static const HostApiOps g_host_api_ops = {
     .get_pmu_enabled = get_pmu_enabled,
     .host_phase_pool_arm = host_phase_pool_arm,
     .host_phase_pool_finish = host_phase_pool_finish,
-    .publish_chip_swimlane_extension = publish_chip_swimlane_extension,
+    .publish_chip_swimlane_extension = nullptr,
     .declare_caller_device_writes = declare_caller_device_writes,
     .caller_device_span_written_by_other_run = caller_device_span_written_by_other_run,
     .get_orchestration_scratch = get_orchestration_scratch,
@@ -486,10 +479,6 @@ void destroy_device_context(DeviceContextHandle ctx) {
     if (runner != nullptr && (runner->native_runs_outstanding() || runner->caller_buffer_borrow_count() ||
                               runner->caller_buffer_retained_count())) {
         LOG_ERROR("destroy_device_context: refusing to destroy a context with live run or buffer references");
-        return;
-    }
-    if (runner != nullptr && runner->terminal_backing_retained()) {
-        LOG_ERROR("destroy_device_context: terminal backing requires close retry; leaving context alive");
         return;
     }
     delete runner;
@@ -558,11 +547,10 @@ int finalize_device(DeviceContextHandle ctx) {
         // An unclaimed runner owns no simulated binding. The caller thread
         // may still be bound to another worker's live device.
         if (runner->device_id() < 0) return 0;
-        // Publish what is still retained before any collector storage is
-        // released. A no-op on a collector that retains no run.
+        // Publish pending Host dependency graphs before closing the runner.
         runner->finish_retained_runs();
         int rc = runner->finalize();
-        if (rc != 0 || runner->terminal_backing_retained()) return rc;
+        if (rc != 0) return rc;
         int dev = pto_cpu_sim_get_bound_device();
         if (dev >= 0) {
             pto_cpu_sim_release_device(dev);
@@ -660,7 +648,7 @@ int simpler_init(
     // runtimes link the weak no-op. Only the ring sizing is read.
     if (prewarm_config != NULL) {
         try {
-            const HostApi prewarm_api(runner, 0, 0, 0, &g_host_api_ops);
+            const HostApi prewarm_api(runner, 0, 0, &g_host_api_ops);
             rc = prewarm_config_impl(
                 &prewarm_api, prewarm_config->runtime_env.ring_task_window, prewarm_config->runtime_env.ring_heap,
                 prewarm_config->runtime_env.ring_dep_pool
@@ -708,7 +696,7 @@ register_callable_locked(DeviceContextHandle ctx, int32_t callable_id, const voi
                 runner->release_chip_callable_buffer(artifacts.chip_buffer_hash);
             }
         });
-        const HostApi host_api(runner, 0, 0, 0, &g_host_api_ops);
+        const HostApi host_api(runner, 0, 0, &g_host_api_ops);
         int rc = register_callable_impl(chip_callable, &host_api, &artifacts);
         if (rc != 0) {
             return rc;
@@ -1047,11 +1035,6 @@ int simpler_prepare_run(
             );
         }
         if (rc != 0) return cleanup_failed_prepare(state, rc);
-        // The run's own identity, by value, from the descriptor it was prepared
-        // with: `prepare_execution` receives only a `NativeRunIdentity`, which
-        // carries no `run_id`, so an artifact could not otherwise name the
-        // submission that produced it.
-        state->prepared_execution->artifact_identity = state->artifact_identity();
         return 0;
     } catch (...) {
         if (state != nullptr) return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_INTERNAL);

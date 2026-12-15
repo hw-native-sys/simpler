@@ -293,10 +293,11 @@ Chip Swimlane covers actual execution, including Graph instances that do not
 contribute any online PGO samples. Online PGO uses its separate start, end,
 defer register and defer completion timing slots. On A5, eager Kernel calls
 can train a calendar with all diagnostics disabled. On a cache miss, the
-final AICPU callback confirms the run epoch in the calendar's sample storage
-after all callbacks succeed. For an unprofiled eager Kernel, a background job
-reads the epoch and timing rows from that run's retained scheduler storage and
-trains the plan. Calls submitted while training is pending can use the initial
+host arms a sample in storage held by that call. The AICPU leader clears
+its completion flag on entry. The last callback sets the flag only after
+the runtime and every callback succeed. For an unprofiled eager Kernel,
+a background job checks the flag before reading timing rows from the
+retained storage and training the plan. Calls submitted while training is pending can use the initial
 plan. Later calls hit the stored plan. The runner reserves ordinary execution
 storage before attempting a private sample. If the feedback job is busy or the
 private allocation fails, the call uses the reserved storage and a later call

@@ -136,7 +136,6 @@ TEST(KernelError, FailedBlockDoesNotCompleteOrReleaseConsumers) {
     DeferredCompletionSlab slab{};
     auto kernel_context = AsyncCtx::make(task.task_id, &slab);
     ASSERT_TRUE(report_kernel_error(kernel_context, KernelErrorCode::INDEX_OUT_OF_RANGE));
-    set_platform_run_result(0, 63);
     SchedulerContextTestPeer::finish(*context, producer, 0, 3, slab);
     EXPECT_TRUE(context->is_completed());
     EXPECT_EQ(header->sched_error_code.load(), 106);

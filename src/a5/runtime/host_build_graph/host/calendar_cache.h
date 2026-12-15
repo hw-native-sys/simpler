@@ -399,8 +399,9 @@ public:
     SampledCalendar *find_and_touch(const CalendarKey &key) { return bucket(key).find_and_touch(key); }
     const SampledCalendar &at(const CalendarKey &key) const { return bucket(key).at(key); }
 
-    std::pair<SampledCalendar *, bool> try_emplace(CalendarKey key, SampledCalendar value) {
-        return bucket(key).try_emplace(std::move(key), std::move(value));
+    std::pair<SampledCalendar *, bool> try_emplace(CalendarKey key, SampledCalendar &&value) {
+        auto &target = bucket(key);
+        return target.try_emplace(std::move(key), std::move(value));
     }
 
     std::pair<SampledCalendar *, bool> emplace(CalendarKey key, SampledCalendar value) {
@@ -509,7 +510,8 @@ public:
     const CalendarCohortSamples &at(const CalendarKey &key) const { return partition(key).entries.at(key); }
     CalendarCohortSamples &at(const CalendarKey &key) { return partition(key).entries.at(key); }
     CalendarCohortSamples &get_or_emplace(CalendarKey key) {
-        return partition(key).entries.get_or_emplace(std::move(key));
+        auto &part = partition(key);
+        return part.entries.get_or_emplace(std::move(key));
     }
     bool erase(const CalendarKey &key) {
         auto &part = partition(key);

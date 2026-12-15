@@ -641,7 +641,6 @@ void DeviceRunner::cleanup_execution(PreparedExecution &prepared, bool retire_ai
     if (!device_unusable_.load(std::memory_order_acquire)) {
         discharge_boundary_waits_noexcept(prepared, /*boundaries_complete=*/false);
     }
-    clear_whole_operator_boundary(prepared);
 
     // Discharge can poison the runner. Retirement uses the resulting state:
     // a poisoned card permits no per-resource frees or stream destroys.
@@ -934,7 +933,7 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
             // waits on it, so a successor's marker cannot stand in for the production wait
             // above. A failed record does not fail the run; it makes the position unavailable.
             if (!prepared.caller_owns_submission)
-                (void)mark_run_boundary(RunBoundaryMarks::Position::AicoreStart, prepared.identity, streams.aicore);
+                (void)mark_run_boundary(RunBoundaryMarks::Position::AicoreStart, prepared, streams.aicore);
 
             LOG_INFO("=== launch_aicore_kernel ===");
             int launch_rc = launch_aicore_kernel(streams.aicore, prepared.kernel_args);
@@ -986,13 +985,10 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
                 // end rather than an AICPU-kernel end. Recorded only on this path, because only
                 // here does the stream position carry that meaning.
                 if (!prepared.caller_owns_submission)
-                    (void)mark_run_boundary(
-                        RunBoundaryMarks::Position::WholeOperatorEnd, prepared.identity, streams.aicpu
-                    );
+                    (void)mark_run_boundary(RunBoundaryMarks::Position::WholeOperatorEnd, prepared, streams.aicpu);
             }
-            int boundary_rc = record_run_boundary(prepared, RunCompletionFence::StreamRole::Aicpu);
-            if (!prepared.caller_owns_submission && boundary_rc == 0 && whole_operator)
-                note_whole_operator_boundary(prepared);
+            const int boundary_rc =
+                record_run_boundary(prepared, RunCompletionFence::StreamRole::Aicpu, -1, whole_operator);
             if (boundary_rc != 0) return boundary_rc;
             return queue_caller_exit(prepared);
         }

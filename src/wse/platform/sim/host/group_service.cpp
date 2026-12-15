@@ -386,7 +386,9 @@ struct GroupService::Invocation {
             throw std::invalid_argument("invalid WSE submission participant identity");
         if (count > 1 && service.root_directory_.empty())
             throw std::invalid_argument("WSE grouped submission requires Worker control storage");
-        if (!service.root_directory_.empty()) {
+        // Direct calls have no peer process. Their local admission lives and
+        // dies with this object, even if the next call reuses every lease field.
+        if (key.owner && !service.root_directory_.empty()) {
             std::ostringstream name;
             name << service.root_directory_ << "/invocation-" << std::hex << key.owner << '-' << key.run << '-'
                  << key.task;
@@ -581,7 +583,7 @@ std::unique_ptr<GroupRun> GroupService::begin_submission(const NativeRunDescript
     std::memcpy(&owner, native.provenance.owner_instance_id, sizeof(owner));
     if (!required && !(owner && native.provenance.group_size > 1)) return {};
     auto run = std::unique_ptr<GroupRun>(new GroupRun(*this));
-    run->key_ = {owner, native.run_id, owner ? native.provenance.task_slot : native.run_epoch};
+    run->key_ = {owner, native.run_id, native.provenance.task_slot};
     run->invocation_ = std::make_unique<Invocation>(*this, run->key_, native);
     return run;
 }
@@ -666,7 +668,7 @@ std::unique_ptr<GroupRun> GroupService::prepare(
             Guard guard(*this);
             for (const auto &[id, members] : run->groups_) {
                 auto &s = header_->slots[id];
-                if (s.active && !(s.key == run->key_))
+                if (s.active && (!run->key_.owner || !(s.key == run->key_)))
                     throw std::runtime_error("WSE group ID is occupied by another collective invocation");
                 if (s.active && s.failed) throw std::runtime_error(s.error);
                 if (s.active && (s.count != members.size() ||
@@ -886,8 +888,11 @@ void GroupRun::abort(const char *reason) noexcept {
             if (invocation_) invocation_->fail(reason);
             if (!s.header_) return;
             GroupService::Guard guard(s);
-            for (auto &slot : s.header_->slots)
-                if (slot.active && slot.key == key_) s.fail(slot, reason);
+            for (const auto &[id, generation] : generations_) {
+                auto &slot = s.header_->slots[id];
+                if (generation && slot.active && slot.key == key_ && slot.generation == generation)
+                    s.fail(slot, reason);
+            }
             stamp = now_ns();
             s.wake();
         }

@@ -54,16 +54,12 @@
 #include "host/execution_mode_latch.h"
 #include "host/caller_device_buffers.h"
 #include "host/memory_allocator.h"
-#include "host/chip_swimlane_collector.h"
 #include "host/diagnostic_credit_signal.h"
 #include "host/dfx_run_config.h"
 #include "host/host_phase_records.h"
 #include "host/host_phase_run_state.h"
 #include "host/run_resource_slots.h"
-#include "host/args_dump_collector.h"
 #include "host/host_graph_exporter.h"
-#include "host/pmu_collector.h"
-#include "host/scope_stats_collector.h"
 #include "runtime.h"
 
 struct HostApi;  // common/host_api.h — fwd-declared to keep task_interface headers out
@@ -107,12 +103,7 @@ public:
         PreparedExecution(const NativeRunIdentity &identity_in, Runtime &runtime_in, const CallConfig &config_in) :
             identity(identity_in),
             runtime(&runtime_in),
-            config(config_in),
-            dfx(shared_collector_config(config_in)),
-            scope_stats_capacity(runtime_in.scope_stats_capacity()) {
-            // Device publication and host export share one resolved selection.
-            runtime_in.dev.pmu_event_type = dfx.pmu_enabled ? static_cast<uint32_t>(dfx.pmu_event_type) : 0;
-        }
+            config(config_in) {}
         virtual ~PreparedExecution() = default;
         PreparedExecution(const PreparedExecution &) = delete;
         PreparedExecution &operator=(const PreparedExecution &) = delete;
@@ -120,15 +111,9 @@ public:
         NativeRunIdentity identity{};
         Runtime *runtime{nullptr};
         CallConfig config{};
-        // Per-run diagnostic selection, fixed through prepare, execution and retirement.
-        DfxRunConfig dfx{};
-        simpler::dfx::scope_stats_runs::CapacityMetadata scope_stats_capacity;
         int num_aicore{0};
         int launch_aicpu_num{0};
         const int32_t *peer_cancel_request{};
-        // Artifact identity includes run_id and Worker provenance; NativeRunIdentity does not.
-        // An all-zero owner_instance_id denotes unspecified provenance.
-        NativeRunArtifactIdentity artifact_identity{};
     };
 
     struct ActiveExecution {
@@ -180,26 +165,6 @@ public:
     virtual DrainOutcome drain_execution(ActiveExecution &active) = 0;
     virtual int finalize() = 0;
 
-    // Device DepGen hooks default to no-ops. Host-built dependency graphs have
-    // a separate exporter owned by this runner.
-    virtual void configure_dep_gen_retention(bool /*enabled*/, std::size_t /*budget_bytes*/) {}
-    virtual bool dep_gen_retains_runs() const { return false; }
-    // Nonzero refuses launch; any already-admitted collectors must be withdrawn.
-    virtual int admit_dep_gen_run(
-        const DfxRunConfig & /*dfx*/, uint64_t /*run_epoch*/, simpler::dfx::runs::AdmissionRefusal * /*why*/ = nullptr
-    ) {
-        return 0;
-    }
-    // A device DepGen producer must support joined admission. Host graph capture
-    // does not use this hook.
-    virtual bool dep_gen_can_admit_joined_run(uint64_t /*run_epoch*/) const { return false; }
-    /** Resolve this run's dep_gen terminal bank, 0 when it holds none. */
-    virtual uint64_t dep_gen_run_terminal_bank(uint64_t /*run_epoch*/) const { return 0; }
-    /** Release an admitted run whose launch submitted nothing. */
-    virtual void withdraw_dep_gen_run(uint64_t /*run_epoch*/) noexcept {}
-    virtual bool dep_gen_flush_retained(int /*timeout_ms*/, std::string * /*error*/) { return true; }
-    virtual void dep_gen_finish_retained() {}
-
     // Transfer this thread's completed dependency graph to retained export during prepare.
     // False means the graph was dropped and diagnostics failed; never falls back to sync export.
     bool seal_host_dep_gen_graph(const DfxRunConfig &dfx) noexcept;
@@ -214,12 +179,6 @@ public:
     void release_native_run(const void *owner);
     bool native_run_active() const;
     bool native_runs_outstanding() const;
-    /** Cleanup-only terminal storage keeps this context alive for close retry. */
-    virtual bool terminal_backing_retained() const {
-        return dump_collector_.terminal_backing_retained() || pmu_collector_.terminal_backing_retained() ||
-               scope_stats_collector_.terminal_backing_retained();
-    }
-
     bool native_run_owned_by(const void *owner) const;
     bool can_accept_run() const { return !launch_poisoned_.load(std::memory_order_acquire); }
     void poison_launch() noexcept { launch_poisoned_.store(true, std::memory_order_release); }
@@ -390,15 +349,6 @@ public:
     void set_pmu_enabled(bool enabled) { pmu_enabled_ = enabled; }
     /** The runner's applied PMU selection, used by legacy HostApi callers; see the onboard base. */
     bool pmu_enabled() const { return pmu_enabled_; }
-    /** One run's host-side JSON section, addressed by that run's epoch; see the onboard base. */
-    bool publish_chip_swimlane_extension(
-        uint64_t run_epoch, ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
-    ) {
-        // Handed on as the caller's bytes: the collector copies them once,
-        // inside the charge its per-run budget admitted, so no payload-sized
-        // temporary is materialized on a path that may refuse it.
-        return chip_swimlane_collector_.set_json_extension(run_epoch, section, json_value, json_size);
-    }
     /** Hand one slot's host-phase state to the run about to bind into it. */
     void begin_host_phase_run(uint32_t pipeline_slot, const DfxRunConfig &dfx);
     HostPhaseRecordPool *host_phase_pool_arm(uint32_t pipeline_slot, bool producer_wants_records) noexcept;
@@ -406,86 +356,13 @@ public:
         if (pipeline_slot >= host_phase_runs_.size()) return;
         host_phase_runs_[pipeline_slot].records.finish(submitted_tasks, invocation_id);
     }
-    /** Hand this run's host-phase state to the resident collector, at launch. */
-    void publish_host_phase_run_to_collector(uint32_t pipeline_slot) noexcept;
-    /**
-     * This slot's own host-orchestration state, for a run that must not read
-     * the collector's single resident copy.
-     */
-    bool host_orchestrated_for_slot(uint32_t pipeline_slot) const noexcept {
-        const auto *state = host_phase_runs_.find(pipeline_slot);
-        return state != nullptr && state->host_orchestrated;
-    }
-    /** Hand this pass's records to the swimlane reader, just before its export. */
-    void publish_host_phase_records_to_swimlane(uint32_t pipeline_slot);
-    /**
-     * Publish arch-specific runtime metadata into the swimlane export, between
-     * the host-phase handoff and the export itself — the only point at which the
-     * collector holds this run's records but has not yet serialized them. a5
-     * overrides it; every other arch has nothing to add.
-     */
-    virtual void publish_chip_swimlane_runtime_extensions() {}
-    // Diagnostic admission is all-or-nothing for the run's DfxRunConfig.
-    // Refusal rolls back every earlier admission and reports the observed credit generation.
-    /** The outcome of one all-or-nothing admission attempt. */
-    struct DiagnosticAdmission {
-        simpler::dfx::runs::AdmissionRefusal refusal{simpler::dfx::runs::AdmissionRefusal::None};
-        const char *owner{nullptr};
-        uint64_t credit_generation{0};
-    };
-
-    int start_shared_collectors_for_run(
-        const DfxRunConfig &dfx, uint64_t run_epoch, const RunLocalDfxMetadata &run_metadata,
-        DiagnosticAdmission *admission = nullptr
-    );
-
-    // Undo admission without publishing restored capacity as new progress.
-    // Quarantined or failed owners still notify waiters of genuine capacity loss.
-    void undo_admission_attempt(const DfxRunConfig &dfx, uint64_t run_epoch) noexcept;
-
-    // Withdraw only after NotStarted, never after a partial launch.
-    // Returns true only when every admitted owner restored its capacity.
-    bool withdraw_unlaunched_collectors_for_run(const DfxRunConfig &dfx, uint64_t run_epoch) noexcept;
-
-    // Close the PMU window by quiesce/reconcile or retained run_close.
-    // Only joined producers justify device_producers_stopped; completion is a separate proof.
-    void close_pmu_run_boundary(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
-    );
-    void close_scope_stats_run_boundary(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
-    );
-
-    // Close ordinary or retained argument capture. An unproved ownership release
-    // returns an error; no unprocessed payload is acknowledged.
-    int close_args_dump_run_boundary(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
-    );
-
-    /**
-     * Whether a collector may hold a run past its boundary. Default off, and
-     * both retaining collectors are configured here for the reason the onboard
-     * base gives. PMU retention is independent of swimlane's.
-     */
+    // PE traces are written at drain. Only the host-built dependency graph
+    // can retain work after the native execution returns.
     void set_retain_runs(bool enabled) {
-        chip_swimlane_collector_.configure_retained_runs(enabled, simpler::dfx::runs::kDefaultBudgetBytes);
-        dump_collector_.configure_retained_runs(enabled, simpler::dfx::runs::kDefaultBudgetBytes);
-        pmu_collector_.configure_retained_runs(enabled);
-        scope_stats_collector_.configure_retained_runs(enabled, simpler::dfx::runs::kDefaultBudgetBytes);
-        configure_dep_gen_retention(enabled, simpler::dfx::runs::kDefaultBudgetBytes);
-        // A host-orchestrating runtime's graph is finished inside `prepare` and
-        // never reaches a device collector, so it has an owner of its own.
         host_graph_exporter_.configure_retained_runs(enabled, simpler::dfx::runs::kDefaultBudgetBytes);
-    }
-    bool retains_runs() const {
-        return chip_swimlane_collector_.retains_runs() || dump_collector_.retains_runs() ||
-               pmu_collector_.retains_runs();
     }
     int flush_diagnostics(int timeout_ms, std::string *error);
     void finish_retained_runs();
-    // Resolve this epoch's retained terminal bank, or zero when none exists.
-    // A previous run's terminal totals must survive successor counter resets.
-    uint64_t arm_chip_swimlane_run_terminal_bank(uint64_t run_epoch);
 
     // Credit reads and cancellation are nonblocking. wait_for_credit must not hold
     // a lock needed by collector writers, which publish capacity progress.
@@ -494,80 +371,6 @@ public:
         return static_cast<int>(credit_signal_.wait_for(seen, timeout_ms));
     }
     void cancel_credit_waits() { credit_signal_.cancel(); }
-
-    /** Record that a diagnostic output slot or terminal bank came back. */
-    void note_diagnostic_credit_released() { credit_signal_.advance(); }
-
-    // Joined admission requires each enabled owner to distinguish epochs and have
-    // both retained admission capacity and a free terminal bank.
-    bool every_enabled_owner_can_admit(const DfxRunConfig &dfx, uint64_t run_epoch) const;
-
-    // Write every terminal-bank address, including zero for disabled owners,
-    // so reused KernelArgs cannot retain a predecessor's bank.
-    void resolve_run_terminal_banks(const DfxRunConfig &dfx, uint64_t run_epoch, KernelArgs &kernel_args) const;
-
-    // Open retained terminal arrays before admission. An enabled owner that cannot
-    // allocate them fails; live counters cannot substitute for per-run terminal state.
-    int open_run_terminal_banks_for_enabled_owners(const DfxRunConfig &dfx);
-
-    /** Wire every collector's capacity release to this context's signal. */
-    void install_credit_release_notifiers();
-
-    // True while an unpublished retained consumer may still read its pools.
-    // No active kernel does not imply that these pools can be freed.
-    bool retained_consumers_outstanding() const;
-
-    /** The dep_gen half, on the arch runner that owns that collector. */
-    virtual bool dep_gen_retained_runs_outstanding() const { return false; }
-
-    /** The dep_gen half, on the arch runner that owns that collector. */
-    virtual void install_dep_gen_credit_release_notifier(const std::function<void()> & /*notify*/) {}
-
-    /** The dep_gen half, on the arch runner that owns that collector. */
-    virtual int open_dep_gen_run_terminal_banks(const DfxRunConfig & /*dfx*/) { return 0; }
-    /** Write this pass's per-event host phase records, if it collected any. */
-    void write_host_phase_records_artifact(const std::string &output_prefix, uint32_t pipeline_slot);
-    // After kernel synchronization, close clock correlation, then quiesce/reconcile/export
-    // collectors. Only observed completion allows reading terminal snapshots; joined
-    // producers independently allow failed-run backing to be withdrawn.
-    /**
-     * Returns non-zero when a collector's close reported an ownership failure
-     * the caller must surface — today only retained ArgsDump. A caller folds it
-     * into its own rc behind any device error, which stays the more useful
-     * diagnosis.
-     */
-    int teardown_shared_collectors_after_run(
-        const DfxRunConfig &dfx, uint32_t pipeline_slot, uint64_t run_epoch, bool device_execution_complete,
-        bool device_producers_stopped
-    );
-
-    // Join the run's producers before recording its stopped epoch. An exception
-    // leaves no proof. Epoch identity prevents one run from settling another's banks.
-    template <typename StopProducers>
-    void stop_run_producers(uint64_t run_epoch, StopProducers &&stop) {
-        producers_stopped_epoch_ = 0;
-        stop();
-        producers_stopped_epoch_ = run_epoch;
-    }
-
-    /** Whether *this* run's producers were stopped by the call above. */
-    bool run_producers_stopped(uint64_t run_epoch) const {
-        return run_epoch != 0 && producers_stopped_epoch_ == run_epoch;
-    }
-
-    // Settle using the recorded stopped epoch. Producer stop does not imply
-    // successful completion or permit reading an unpublished terminal snapshot.
-    int settle_run_after_producer_stop(
-        const DfxRunConfig &dfx, uint32_t pipeline_slot, uint64_t run_epoch, bool device_execution_complete
-    ) {
-        return teardown_shared_collectors_after_run(
-            dfx, pipeline_slot, run_epoch, device_execution_complete, run_producers_stopped(run_epoch)
-        );
-    }
-    // The run whose producers `stop_run_producers` stopped, or zero. Zero is
-    // the identity no run carries, so every run that has not reached its stop
-    // reads as unstopped.
-    uint64_t producers_stopped_epoch_ = 0;
 
     // Diagnostic artifact root directory (CallConfig::validate() enforces non-empty
     // upstream when any diagnostic is enabled).
@@ -812,55 +615,12 @@ protected:
     std::string aicpu_so_path_;
     std::string aicore_so_path_;
 
-    // Performance / diagnostics collectors shared across arches.
-    // Context-owned signal for blocked diagnostic admission; only integer tokens
-    // and opaque handles cross the runtime C ABI.
     simpler::dfx::credit::DiagnosticCreditSignal credit_signal_;
-
-    // Callbacks are installed once before any collector thread starts;
-    // concurrent replacement would race a writer invoking its callback.
-    bool credit_notifiers_installed_{false};
-
-    ChipSwimlaneCollector chip_swimlane_collector_;
-    // Per-slot Host phase records are populated during prepare and shared by independent
-    // diagnostic readers. A WSE runner holds the exclusive claim throughout a run.
     RunResourceSlots<HostPhaseRunState> host_phase_runs_;
-    ArgsDumpCollector dump_collector_;
-    PmuCollector pmu_collector_;
-    ScopeStatsCollector scope_stats_collector_;
     // The host-built graph's owner. Not a device collector: nothing it holds
     // is written by the device, and no run boundary reads it.
     simpler::dfx::host_graph::HostGraphExporter host_graph_exporter_;
 
-    // Collector pools are shaped by core/thread counts. A changed topology requires
-    // rebuilding pools only after all retained readers have released them.
-    struct CollectorShape {
-        bool latched{false};
-        int num_aicore{0};
-        int aicpu_thread_num{0};
-        int launch_aicpu_num{0};
-    };
-
-    // A changed shape requires rebuilding under the exclusive execution claim.
-    // No other run may execute against the pools during that rebuild.
-    bool collector_shape_is_stale(int num_aicore, int aicpu_thread_num, int launch_aicpu_num) const {
-        return collector_shape_.latched &&
-               (collector_shape_.num_aicore != num_aicore || collector_shape_.aicpu_thread_num != aicpu_thread_num ||
-                collector_shape_.launch_aicpu_num != launch_aicpu_num);
-    }
-
-    void latch_collector_shape(int num_aicore, int aicpu_thread_num, int launch_aicpu_num) {
-        collector_shape_ = CollectorShape{true, num_aicore, aicpu_thread_num, launch_aicpu_num};
-    }
-
-    /** Called by the subclass's finalize_collectors(): no pools are built now. */
-    void clear_collector_shape() { collector_shape_ = CollectorShape{}; }
-
-    CollectorShape collector_shape_{};
-
-    // Enablement flags. A run's own diagnostics configuration travels on its
-    // PreparedExecution::dfx; the runner keeps only what a device-context query
-    // answers from, plus the artifact root the host-phase pool arms against.
     bool pmu_enabled_{false};      // resolved from set_pmu_enabled()
     std::string output_prefix_{};  // diagnostic artifact root directory
 };

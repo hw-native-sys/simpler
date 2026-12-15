@@ -69,7 +69,7 @@ static void check_program_packet(
     args.add_tensor(make_tensor_external(&control, one, 1, DataType::INT32, AddressSpace::HOST, TensorTransfer::H2D));
     args.add_scalar(0);
     NativeRunDescriptor descriptor{};
-    descriptor.run_epoch = descriptor.generation = 1;
+    descriptor.generation = 1;
     auto run = reinterpret_cast<void *>(aligned);
     check(simpler_prepare_run(ctx, run, 0, &args, &config, &descriptor), "program-prepare");
     capture_test::begin_capture_publication_probe();
@@ -162,7 +162,6 @@ int main(int argc, char **argv) {
         const bool partial_submission = scenario == 11 && cycle == 0;
         NativeRunDescriptor descriptor{};
         descriptor.generation = cycle + 1;
-        descriptor.run_epoch = cycle + 1;
         const size_t publishes_before = capture_test::prepare_snapshot(ctx, scenario);
         check(simpler_prepare_caller_run(ctx, run, 0, &args, &config, &descriptor), "prepare-once");
         capture_test::check_prepare(ctx, scenario, publishes_before);
@@ -355,7 +354,7 @@ int main(int argc, char **argv) {
                 host_control = 13;
                 eager_args.add_scalar(same_size ? 6 : 16);
                 NativeRunDescriptor eager_descriptor{};
-                eager_descriptor.generation = eager_descriptor.run_epoch = round + 2;
+                eager_descriptor.generation = round + 2;
                 check(simpler_prepare_run(ctx, eager_run, 0, &eager_args, &config, &eager_descriptor), "prepare-eager");
                 capture_test::begin_capture_publication_probe();
                 check(simpler_launch_run_on_stream(ctx, eager_run, caller, nullptr), "launch-eager");

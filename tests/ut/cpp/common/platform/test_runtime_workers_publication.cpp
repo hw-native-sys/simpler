@@ -55,7 +55,6 @@ protected:
 
     int prepare_replayable() {
         runtime.set_active_callable_id(3);
-        helper.args.run_result_epoch = 19;
         const int rc = helper.prepare_runtime_args(runtime, allocator, slot);
         if (rc != 0) return rc;
         const auto plan = runtime_launch_entry_args_plan(runtime);

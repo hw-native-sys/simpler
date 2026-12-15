@@ -103,7 +103,7 @@ def build_trace(directory, capture, chip_level, *, barriers=True, folders=None):
         traces = (generate_wse_trace(read_recording(p), chip_level, task_names=names) for p in paths)
         trace = next(traces)
         if len(paths) > 1:
-            trace = _join_local_chip_traces(trace, traces)
+            trace = _join_local_chip_traces(paths, trace, traces)
         elif capture is not None and not records:
             scopes = capture.get("kernel_scope_count", len(capture.get("kernel_scopes", ())))
             kernels = sum(e.get("cat") == "wse.kernel" and e["ph"] == "X" for e in trace["traceEvents"])
@@ -132,23 +132,24 @@ def build_trace(directory, capture, chip_level, *, barriers=True, folders=None):
     return trace
 
 
-def _join_local_chip_traces(first, remaining):
+def _join_local_chip_traces(paths, first, remaining):
     """Place successive L2 dispatches on their physical tracks using the common Host clock."""
     meta = first["metadata"].copy()
-    meta.pop("run_epoch")
-    origins, epochs, metadata_events, events = [], set(), set(), []
+    meta.pop("pe_start_ns")
+    meta["barrier_files"] = []
+    origins, recordings, metadata_events, events = [], {}, set(), []
     last_flow = 0
-    for trace in chain([first], remaining):
+    for path, trace in zip(paths, chain([first], remaining), strict=True):
         current = trace["metadata"]
         if any(
             current.get(k) != meta.get(k)
             for k in ("memory_capture_id", "device_clock_domain", "core_count", "pes_per_core", "chip_swimlane_level")
         ):
             raise ValueError("L2 dispatches have different capture IDs, clocks or topology")
-        epoch = current["run_epoch"]
-        if epoch in epochs:
-            raise ValueError(f"duplicate L2 chip dispatch epoch {epoch}")
-        epochs.add(epoch)
+        if path.name in recordings:
+            raise ValueError(f"duplicate L2 chip recording {path.name}")
+        recordings[path.name] = current["pe_start_ns"]
+        meta["barrier_files"].extend(current.get("barrier_files", ()))
         start = current["timeline_origin_ns"]
         if start:
             origins.append(start)
@@ -161,7 +162,7 @@ def _join_local_chip_traces(first, remaining):
                 metadata_events.add(key)
             else:
                 event["ts"] = start + round(event["ts"] * 1000)
-                event.setdefault("args", {})["run_epoch"] = epoch
+                event.setdefault("args", {})["recording_file"] = path.name
                 if "id" in event:
                     event["id"] += flow_offset
                     last_flow = max(last_flow, event["id"])
@@ -170,7 +171,7 @@ def _join_local_chip_traces(first, remaining):
     for event in events:
         if "ts" in event:
             event["ts"] = (event["ts"] - origin) / 1000
-    meta.update(timeline_origin_ns=origin, run_epochs=sorted(epochs))
+    meta.update(timeline_origin_ns=origin, recordings=recordings)
     return {"metadata": meta, "traceEvents": events, "displayTimeUnit": "ns"}
 
 

@@ -18,11 +18,11 @@
 namespace simpler::tmr {
 
 inline bool admit_launch_entry(
-    const Runtime &runtime, const PlatformEntryArgs &view, const EntryCallableIdentity &registered, uint64_t run_epoch,
+    const Runtime &runtime, const PlatformEntryArgs &view, const EntryCallableIdentity &registered,
     EntryArgsStorage *output
 ) {
     if (!registered_entry_counts_match(registered, view.tensor_count, view.scalar_count) || view.args_base == nullptr ||
-        run_epoch == 0 || view.source != static_cast<uint32_t>(EntryArgsSource::RuntimeLaunch) ||
+        view.source != static_cast<uint32_t>(EntryArgsSource::RuntimeLaunch) ||
         runtime.get_entry_args_source() != EntryArgsSource::RuntimeLaunch ||
         view.runtime_descriptor_offset != LAUNCH_ENVELOPE_HEADER_BYTES ||
         view.runtime_descriptor_bytes != RUNTIME_LAUNCH_DESCRIPTOR_BYTES ||
@@ -37,8 +37,9 @@ inline bool admit_launch_entry(
         registered.callable_id, registered.generation, view.tensor_count, view.scalar_count
     };
     const size_t bytes = entry_payload_bytes(actual.tensor_count, actual.scalar_count);
-    if (header.run_result_epoch != run_epoch || header.runtime_section.packet_bytes < view.offset ||
-        header.runtime_section.packet_bytes - view.offset != bytes)
+    if (header.runtime_descriptor_bytes != view.runtime_descriptor_bytes ||
+        header.runtime_section.descriptor_offset != view.runtime_descriptor_offset ||
+        header.runtime_section.packet_bytes < view.offset || header.runtime_section.packet_bytes - view.offset != bytes)
         return false;
     const auto *payload = static_cast<const unsigned char *>(view.args_base) + view.offset;
     return consume_entry_payload(payload, bytes, actual, output);

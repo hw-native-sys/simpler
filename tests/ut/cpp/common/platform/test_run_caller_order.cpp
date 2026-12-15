@@ -20,8 +20,8 @@
 
 namespace {
 using Role = RunCompletionFence::StreamRole;
-constexpr NativeRunIdentity kRun{1, 1, 1, 0};
-constexpr NativeRunIdentity kNext{2, 1, 2, 0};
+constexpr NativeRunIdentity kRun{1, 1, 0};
+constexpr NativeRunIdentity kNext{1, 2, 0};
 
 class CallerOrderTest : public testing::Test {
 protected:

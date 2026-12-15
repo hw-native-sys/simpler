@@ -119,7 +119,6 @@ struct Image {
 NativeRunDescriptor identity(uint64_t run, uint32_t rank = 0, uint32_t count = 1) {
     NativeRunDescriptor native{};
     native.run_id = run;
-    native.run_epoch = run;
     native.provenance.owner_instance_id[0] = 7;
     native.provenance.group_index = rank;
     native.provenance.group_size = count;
@@ -508,11 +507,37 @@ TEST_F(GroupServiceTest, OrdinarySubmissionSupportsMoreThanThirtyTwoDevices) {
     for (auto &run : runs)
         EXPECT_NO_THROW(run->await_ready());
 }
+
+TEST_F(GroupServiceTest, RepeatedDirectCallsWithZeroDescriptorFieldsKeepSeparateRecordings) {
+    wse::GroupService service(directory, {0}, 1, 0);
+    Image image(1);
+    NativeRunDescriptor direct{};
+    for (int i = 0; i < 2; ++i) {
+        auto run = service.prepare(image.descriptor, direct, directory.c_str());
+        run->prepared();
+        run->await_ready();
+    }
+    size_t recordings = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(directory))
+        if (entry.path().extension() == ".jsonl") ++recordings;
+    EXPECT_EQ(recordings, 2U);
+}
+
+TEST_F(GroupServiceTest, UnadmittedDirectCallCannotAbortTheActiveGroup) {
+    wse::GroupService service(directory, {0}, 2, 0);
+    Image first(1), conflict(2);
+    NativeRunDescriptor direct{};
+    auto run = service.prepare(first.descriptor, direct, nullptr);
+    run->prepared();
+    EXPECT_THROW(service.prepare(conflict.descriptor, direct, nullptr), std::runtime_error);
+    EXPECT_NO_THROW(run->await_ready());
+}
+
 TEST_F(GroupServiceTest, LocalGroupDoesNotRequireAGroupedWorkerSubmission) {
     wse::GroupService service(directory, {0, 1}, 1, 0);
     Image image(1);
     NativeRunDescriptor native{};
-    native.run_id = native.run_epoch = 1;
+    native.run_id = 1;
     EXPECT_NO_THROW({
         auto run = service.prepare(image.descriptor, native, nullptr);
         run->prepared();

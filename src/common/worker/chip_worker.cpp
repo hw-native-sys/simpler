@@ -188,21 +188,10 @@ void release_device_owner(const ChipWorker::ExecutionEnvironment &environment) {
     simpler::worker::resident_device_execution_owners().release(environment);
 }
 
-uint64_t next_native_run_epoch() {
-    static std::atomic<uint64_t> epoch{0};
-    uint64_t current = epoch.load(std::memory_order_relaxed);
-    while (current != std::numeric_limits<uint64_t>::max()) {
-        if (epoch.compare_exchange_weak(current, current + 1, std::memory_order_relaxed)) {
-            return current + 1;
-        }
-    }
-    throw std::overflow_error("native-run epoch space is exhausted");
-}
-
 std::string format_native_run_identity(const ChipWorkerNativeRun &run) {
     return "(run_id=" + std::to_string(run.run_id()) + " slot=" + std::to_string(run.slot_id()) +
            " generation=" + std::to_string(run.generation()) + " dispatch_id=" + std::to_string(run.dispatch_id()) +
-           " run_epoch=" + std::to_string(run.run_epoch()) + ")";
+           ")";
 }
 
 std::string format_device_address(uint64_t addr) {
@@ -1406,7 +1395,6 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
     if (args == nullptr) {
         throw RunPreparationRefused("prepare_native_run requires task args");
     }
-    const uint64_t run_epoch = next_native_run_epoch();
     ChipWorkerNativeRun run;
     {
         std::lock_guard<std::mutex> lk(native_run_mu_);
@@ -1422,7 +1410,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
         }
         (void)count_unobserved_completed_locked();
         try {
-            run.entry_ = std::make_shared<NativeRunEntry>(*this, slot_id, generation, run_epoch, run_id, dispatch_id);
+            run.entry_ = std::make_shared<NativeRunEntry>(*this, slot_id, generation, run_id, dispatch_id);
             if (admit_pipeline_generation &&
                 !pipeline_generations_.is_admissible(PipelineSlotLease{slot_id, 0, generation})) {
                 throw RunPreparationRefused(
@@ -1493,7 +1481,6 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
         run_id,
         generation,
         dispatch_id,
-        run_epoch,
         accepted_state,
         accepted_value,
         launch_depth() > 1 ? 1u : 0u,

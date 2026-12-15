@@ -149,9 +149,9 @@ def _run(arch, runtime, device, faults_path=None):
         for ptr in host_buffers:
             assert ptr.value is not None
             views.append((ctypes.c_float * size).from_address(ptr.value))
-        for epoch in range(1, 5):
-            stream = streams[epoch % 2]
-            descriptor = NativeRunDescriptor(generation=1, run_epoch=epoch)
+        for iteration in range(1, 5):
+            stream = streams[iteration % 2]
+            descriptor = NativeRunDescriptor(generation=1)
             assert (
                 lib.simpler_prepare_run(ctx, run, 0, args.__ptr__(), ctypes.byref(config), ctypes.byref(descriptor))
                 == 0
@@ -169,7 +169,6 @@ def _run(arch, runtime, device, faults_path=None):
                 pending = False
                 # Partial enqueue cannot publish the clean no-submission receipt.
                 assert ctypes.string_at(run, 8) == bytes(8)
-                descriptor.run_epoch += 1
                 assert (
                     lib.simpler_prepare_run(ctx, run, 0, args.__ptr__(), ctypes.byref(config), ctypes.byref(descriptor))
                     != 0
@@ -182,7 +181,7 @@ def _run(arch, runtime, device, faults_path=None):
             # No synchronization separates caller writes from launch. These
             # buffers stay alive through the caller's final read below.
             for index in range(2):
-                views[index][:] = [float(epoch + index)] * size
+                views[index][:] = [float(iteration + index)] * size
                 assert lib.aclrtMemcpyAsync(device_buffers[index], nbytes, host_buffers[index], nbytes, 1, stream) == 0
             with contexts.other():
                 assert lib.simpler_launch_run_on_stream(ctx, run, stream, None) == -1003
@@ -191,11 +190,11 @@ def _run(arch, runtime, device, faults_path=None):
             # This is the user's stream, not either runtime stream. Numeric
             # output must be ready before simpler_wait_run/finalize is called.
             assert lib.aclrtSynchronizeStreamWithTimeout(stream, 60000) == 0
-            total = float(2 * epoch + 1)
+            total = float(2 * iteration + 1)
             expected = (total + 1) * (total + 2)
             if runtime == "tensormap_and_ringbuffer":
                 expected += total
-            assert all(value == expected for value in views[2]), (epoch, list(views[2][:8]), expected)
+            assert all(value == expected for value in views[2]), (iteration, list(views[2][:8]), expected)
             assert lib.simpler_wait_run(ctx, run) == 0
             assert lib.simpler_finalize_run(ctx, run) == 0
             pending = False

@@ -106,10 +106,10 @@ int g_comm_free_calls = 0;
 int g_context_rc = 0;
 struct StubCarrier {
     uint64_t magic;
-    uint64_t epoch;
+    uint64_t dispatch;
 };
 std::unordered_map<uint64_t, int> g_per_run_wait_rc;
-std::vector<uint64_t> g_waited_epochs;
+std::vector<uint64_t> g_waited_dispatches;
 
 int validate_context(void *) { return g_context_rc; }
 int g_comm_rc = 0;
@@ -162,7 +162,7 @@ int prepare_run(
         g_prepare_in_progress = false;
     }
     // The carrier the platform would place here; only its tag matters to the worker.
-    const StubCarrier carrier{kNativeRunContextMagic, descriptor->run_epoch};
+    const StubCarrier carrier{kNativeRunContextMagic, descriptor->dispatch_id};
     std::memcpy(runtime, &carrier, sizeof(carrier));
     return 0;
 }
@@ -185,8 +185,8 @@ int wait_run(void *, void *runtime) {
     StubCarrier carrier{};
     std::memcpy(&carrier, runtime, sizeof(carrier));
     std::lock_guard<std::mutex> lk(g_mu);
-    g_waited_epochs.push_back(carrier.epoch);
-    const auto found = g_per_run_wait_rc.find(carrier.epoch);
+    g_waited_dispatches.push_back(carrier.dispatch);
+    const auto found = g_per_run_wait_rc.find(carrier.dispatch);
     if (found != g_per_run_wait_rc.end()) return found->second;
     if (g_wait_rc == 0) g_poll_rc = SIMPLER_NATIVE_RUN_POLL_COMPLETE;
     return g_wait_rc;
@@ -296,7 +296,7 @@ void prime(ChipWorker &worker, uint32_t depth = 2) {
     g_comm_free_calls = 0;
     g_context_rc = 0;
     g_per_run_wait_rc.clear();
-    g_waited_epochs.clear();
+    g_waited_dispatches.clear();
     g_comm_rc = 0;
     g_comm_stream_free_calls = 0;
     g_comm_stream_rc = 0;
@@ -550,7 +550,7 @@ TEST(NativeRunOperationLeaseTest, SlotReuseKeepsEachUnobservedCallAndDoesNotForc
         EXPECT_NO_THROW(current = prepare(worker, (generation - 1) % 2, generation));
         if (!current) break;
         runs.push_back(*current);
-        g_per_run_wait_rc[current->run_epoch()] = -740 - static_cast<int>(generation);
+        g_per_run_wait_rc[current->dispatch_id()] = -740 - static_cast<int>(generation);
         worker.launch_native_run(*current);
         ASSERT_TRUE(worker.poll_native_run(*current));
         EXPECT_EQ(g_wait_calls, 0);
@@ -558,7 +558,7 @@ TEST(NativeRunOperationLeaseTest, SlotReuseKeepsEachUnobservedCallAndDoesNotForc
     }
     ASSERT_EQ(runs.size(), 6u) << "unobserved calls are not executing occupants of the pipeline slots";
     for (auto it = runs.rbegin(); it != runs.rend(); ++it) {
-        const int expected = g_per_run_wait_rc.at(it->run_epoch());
+        const int expected = g_per_run_wait_rc.at(it->dispatch_id());
         EXPECT_TRUE(worker.poll_native_run(*it));
         worker.wait_native_run(*it);
         worker.wait_native_run(*it);
@@ -571,10 +571,10 @@ TEST(NativeRunOperationLeaseTest, SlotReuseKeepsEachUnobservedCallAndDoesNotForc
     }
     EXPECT_EQ(g_wait_calls, 6);
     EXPECT_EQ(g_finalize_calls, 6);
-    std::vector<uint64_t> expected_epochs;
+    std::vector<uint64_t> expected_dispatches;
     for (auto it = runs.rbegin(); it != runs.rend(); ++it)
-        expected_epochs.push_back(it->run_epoch());
-    EXPECT_EQ(g_waited_epochs, expected_epochs);
+        expected_dispatches.push_back(it->dispatch_id());
+    EXPECT_EQ(g_waited_dispatches, expected_dispatches);
 }
 
 TEST(NativeRunOperationLeaseTest, ObserverErrorDoesNotProvePhysicalCompletionOrReleaseTheSlot) {
@@ -679,7 +679,7 @@ TEST(NativeRunOperationLeaseTest, ParkedWaiterKeepsItsOwnResultAcrossLaterAdmiss
     worker.launch_native_run(run);
 
     hold_wait();
-    g_per_run_wait_rc[run.run_epoch()] = -7;
+    g_per_run_wait_rc[run.dispatch_id()] = -7;
     ParkedWaiter waiter([&] {
         worker.wait_native_run(run);
     });
@@ -695,7 +695,7 @@ TEST(NativeRunOperationLeaseTest, ParkedWaiterKeepsItsOwnResultAcrossLaterAdmiss
 
     waiter.settle();
     ASSERT_NO_THROW(waiter.rethrow());
-    ASSERT_EQ(g_waited_epochs, std::vector<uint64_t>{run.run_epoch()});
+    ASSERT_EQ(g_waited_dispatches, std::vector<uint64_t>{run.dispatch_id()});
     expect_finalize_error(worker, run, -7);
     EXPECT_EQ(g_wait_calls, 1);
     for (const auto &launched : later) {
@@ -907,7 +907,8 @@ TEST(NativeRunOperationLeaseTest, FinalizedHandleCannotReachAReplacementOnTheSam
     EXPECT_EQ(old.generation(), lease.generation);
     EXPECT_EQ(old.run_id(), 19u);
     EXPECT_EQ(old.dispatch_id(), 23u);
-    EXPECT_NE(old.run_epoch(), current.run_epoch());
+    EXPECT_EQ(old.generation(), current.generation());
+    EXPECT_EQ(old.dispatch_id(), current.dispatch_id());
     EXPECT_EQ(worker.runtime_buffer_addr(old), 0u);
     EXPECT_THROW(worker.launch_native_run(old), std::runtime_error);
     worker.launch_native_run(current);
@@ -1342,11 +1343,12 @@ TEST(NativeRunOperationLeaseTest, ProducerConfirmationRequiresEvidenceAfterProbe
     RunRetentionProbeConfig config{};
     config.launch_successor = 1;
     EXPECT_EQ(worker.probe_run_retention(ahead, behind, config).successor_drain_rc, -1);
-    static uint64_t predecessor_epoch;
-    predecessor_epoch = ahead.run_epoch();
+    static uint64_t predecessor_dispatch;
+    predecessor_dispatch = ahead.dispatch_id();
     worker.query_run_completion_fn_ = [](void *, void *storage) -> int {
-        return static_cast<StubCarrier *>(storage)->epoch == predecessor_epoch ? SIMPLER_NATIVE_RUN_POLL_COMPLETE :
-                                                                                 g_poll_rc;
+        return static_cast<StubCarrier *>(storage)->dispatch == predecessor_dispatch ?
+                   SIMPLER_NATIVE_RUN_POLL_COMPLETE :
+                   g_poll_rc;
     };
     EXPECT_THROW(worker.control_ccu_terminal(ChipWorker::kCcuConfirmProducersStopped), std::runtime_error);
     EXPECT_THROW(worker.control_ccu_terminal(ChipWorker::kCcuStopMissions), std::runtime_error);

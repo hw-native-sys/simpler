@@ -340,7 +340,7 @@ HostApi make_host_api(uint32_t arena_bank = 0) {
         .upload_chip_callable_buffer = fake_upload_chip_callable_buffer,
         .stage_launch_metadata = fake_stage_launch_metadata,
     };
-    return HostApi(nullptr, 0, arena_bank, 1, &ops);
+    return HostApi(nullptr, 0, arena_bank, &ops);
 }
 
 ChipTensor make_tensor(std::vector<uint8_t> &storage, bool child_memory = false) {

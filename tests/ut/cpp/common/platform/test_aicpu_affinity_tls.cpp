@@ -303,9 +303,10 @@ TEST_P(AffinityInvocationRelease, RotatingCallbacksReturnRecordsBeforePublishing
     for (int round = 0; round < 4 * MAX_GATE_THREADS; ++round) {
         std::thread worker([&] {
             NativeInvocationResultStorage storage;
-            NativeInvocationEntry invocation{1,     reinterpret_cast<uint64_t>(&storage),
-                                             7,     aicpu_begin_native_invocation,
-                                             [] {}, aicpu_finish_native_invocation};
+            NativeInvocationEntry invocation{
+                1, reinterpret_cast<uint64_t>(&storage), aicpu_begin_native_invocation, [] {},
+                aicpu_finish_native_invocation
+            };
             struct Context {
                 NativeInvocationEntry *invocation;
                 bool reject;
@@ -364,8 +365,10 @@ INSTANTIATE_TEST_SUITE_P(SuccessErrorAndRejection, AffinityInvocationRelease, ::
 TEST(AicpuAffinityTls, ReleaseFailureCannotPublishSuccessOrReplaceWorkError) {
     for (const int32_t work_status : {0, -73}) {
         NativeInvocationResultStorage storage;
-        NativeInvocationEntry invocation{1,     reinterpret_cast<uint64_t>(&storage), 9, aicpu_begin_native_invocation,
-                                         [] {}, aicpu_finish_native_invocation};
+        NativeInvocationEntry invocation{
+            1, reinterpret_cast<uint64_t>(&storage), aicpu_begin_native_invocation, [] {},
+            aicpu_finish_native_invocation
+        };
         const int32_t allowed[] = {sched_getcpu()};
         const auto entry = platform_aicpu_entry_gate_filter(allowed, 1, 1, invocation.initializer());
         ASSERT_TRUE(entry.execute);

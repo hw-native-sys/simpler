@@ -42,7 +42,6 @@ TEST(EntryCacheProjection, ActualKernelEntryProjectsCompactArgumentsFromControl)
     KernelArgs args{};
     args.runtime_descriptor_bytes = RUNTIME_LAUNCH_DESCRIPTOR_BYTES;
     args.runtime_section = {LAUNCH_ENVELOPE_HEADER_BYTES, sizeof(packet)};
-    args.run_result_epoch = 19;
     std::memcpy(packet, &args, sizeof(args));
     std::memcpy(packet + LAUNCH_ENVELOPE_HEADER_BYTES, &runtime.dev, RUNTIME_LAUNCH_DESCRIPTOR_BYTES);
     const int before = calls;

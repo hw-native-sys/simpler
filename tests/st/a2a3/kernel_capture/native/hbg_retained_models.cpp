@@ -137,7 +137,7 @@ int main(int argc, char **argv) {
         );
         args.add_scalar(increment);
         NativeRunDescriptor descriptor{};
-        descriptor.generation = descriptor.run_epoch = descriptor.dispatch_id = ++identity;
+        descriptor.generation = descriptor.dispatch_id = ++identity;
         require(descriptor.pipeline_slot == 0, "same-pipeline-slot");
         const auto prepare_run = capture ? simpler_prepare_caller_run : simpler_prepare_run;
         const int rc = prepare_run(ctx, runs[tensor], callable_id, &args, &config, &descriptor);

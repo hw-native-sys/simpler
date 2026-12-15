@@ -22,7 +22,7 @@ import pytest
 
 _ROOT = Path(__file__).resolve().parents[3]
 
-_LANE_POISON_TAIL = "(run_id=0 slot=0 generation=2 dispatch_id=0 run_epoch=2)"
+_LANE_POISON_TAIL = "(run_id=0 slot=0 generation=2 dispatch_id=0)"
 
 
 def _load_root_conftest():

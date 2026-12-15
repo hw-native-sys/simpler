@@ -38,9 +38,9 @@ The resource contract classifies storage by its data flow and ownership:
   Run retirement and memory pressure never release this allocation; context
   teardown releases it after retained models and in-flight uses have ended.
   The HBG execution arena can grow when a graph needs more writable storage.
-- `REPORTED` storage holds device-written results for host observation. The
-  result pool keys ownership by run epoch; no runtime contract declares this
-  resource class yet.
+- `REPORTED` storage holds device-written results for host observation.
+  Each live call owns its result lease through last use. The pool retains
+  one idle region for reuse.
 - `EXEC_HANDLE` names an execution stream, independent of the pipeline slot.
 
 HBG Program and Kernel modes pool their GM heap within each context and deliver

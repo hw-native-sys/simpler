@@ -689,7 +689,6 @@ bool create_scheduler_state(
     if (native) {
         auto *header = reinterpret_cast<SchedulerNativeGraphHeader *>(image.bytes.get() + image.header_offset);
         header->image_bytes = graph_bytes;
-        header->run_epoch = api->run_epoch();
         header->control_inboxes_offset = graph_bytes;
         header->control_inbox_count = 0;
     }

@@ -141,7 +141,7 @@ def _observed_kernels(trace, capture):
         origin = trace["metadata"]["timeline_origin_ns"]
         return [
             (
-                tuple(e["args"][k] for k in ("task", "block_idx", "core_id", "pe_id")),
+                (*(e["args"][k] for k in ("task", "block_idx", "core_id", "pe_id")), e["args"].get("barrier_file")),
                 origin + round(e["ts"] * 1000),
                 origin + round((e["ts"] + e["dur"]) * 1000),
             )
@@ -167,7 +167,7 @@ def append_barrier_events(trace, directory, capture, *, folders=None):
         Path(directory),
         device=capture.get("device_id"),
         capture_id=capture["capture_id"],
-        run_epoch=metadata.get("run_epoch") if chip else None,
+        barrier_files=set(metadata.get("barrier_files", ())) if chip else None,
         folders=folders,
     )
     observed = _observed_kernels(trace, capture)

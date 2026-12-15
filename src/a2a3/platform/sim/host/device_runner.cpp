@@ -209,8 +209,6 @@ int DeviceRunner::ensure_binaries_loaded() {
             return PTO_RUNTIME_ERR_INTERNAL;
         if (!load_sym("set_platform_phase_base", reinterpret_cast<void **>(&set_platform_phase_base_func_)))
             return PTO_RUNTIME_ERR_INTERNAL;
-        if (!load_sym("set_platform_run_result", reinterpret_cast<void **>(&set_platform_run_result_func_)))
-            return PTO_RUNTIME_ERR_INTERNAL;
         if (!load_sym("set_dump_args_enabled", reinterpret_cast<void **>(&set_dump_args_enabled_func_)))
             return PTO_RUNTIME_ERR_INTERNAL;
         if (!load_sym(
@@ -520,8 +518,6 @@ int DeviceRunner::prepare_execution(
         return rc;
     }
 
-    kernel_args_.run_result_epoch = identity.run_epoch;
-
     // Lazy-allocate the 8-byte device_wall buffer on first run. Sim's "device
     // pointer" is a host malloc returned by allocate_tensor; the sim AICPU
     // thread writes through this pointer just like onboard's AICPU does.
@@ -592,11 +588,11 @@ int DeviceRunner::prepare_execution(
     if (aicpu_execute_func_ == nullptr || !native_invocation_functions_.ready() || bind_aicpu_thread_func_ == nullptr ||
         aicore_execute_func_ == nullptr || set_platform_regs_func_ == nullptr ||
         set_platform_dump_base_func_ == nullptr || set_platform_phase_base_func_ == nullptr ||
-        set_platform_run_result_func_ == nullptr || set_dump_args_enabled_func_ == nullptr ||
-        set_platform_pmu_base_func_ == nullptr || set_platform_pmu_reg_addrs_func_ == nullptr ||
-        set_pmu_enabled_func_ == nullptr || set_platform_dep_gen_base_func_ == nullptr ||
-        set_dep_gen_enabled_func_ == nullptr || set_scope_stats_enabled_func_ == nullptr ||
-        set_platform_scope_stats_base_func_ == nullptr || set_platform_chip_swimlane_base_func_ == nullptr ||
+        set_dump_args_enabled_func_ == nullptr || set_platform_pmu_base_func_ == nullptr ||
+        set_platform_pmu_reg_addrs_func_ == nullptr || set_pmu_enabled_func_ == nullptr ||
+        set_platform_dep_gen_base_func_ == nullptr || set_dep_gen_enabled_func_ == nullptr ||
+        set_scope_stats_enabled_func_ == nullptr || set_platform_scope_stats_base_func_ == nullptr ||
+        set_platform_chip_swimlane_base_func_ == nullptr ||
         set_platform_chip_swimlane_run_terminal_bank_func_ == nullptr ||
         set_platform_chip_swimlane_aicore_rotation_table_func_ == nullptr ||
         set_chip_swimlane_enabled_func_ == nullptr || set_platform_dump_args_run_terminal_func_ == nullptr ||
@@ -720,8 +716,6 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                 }
                 reset_device_phase_buffer(&run->phase_buf, over_launch);
                 set_platform_phase_base_func_(reinterpret_cast<uint64_t>(&run->phase_buf));
-                // The native result binding identifies the invocation's status.
-                set_platform_run_result_func_(prepared.result_region_base(), prepared.identity.run_epoch);
                 if (!open_dfx_execution(kernel_args_)) return PTO_RUNTIME_ERR_INTERNAL;
                 sim_t0 = std::chrono::steady_clock::now();
                 run_completion_.reset(static_cast<size_t>(over_launch) + static_cast<size_t>(num_aicore));
@@ -779,7 +773,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                         });
                         if (!run->startup.arrive_and_wait(affinity_error)) return;
                         auto invocation = native_invocation_functions_.bind(
-                            over_launch, result_base, kernel_args_.run_result_epoch, kernel_args_.dfx_execution_control,
+                            over_launch, result_base, kernel_args_.dfx_execution_control,
                             kernel_args_.dfx_recording_key, kernel_args_.dfx_enabled_features
                         );
                         const auto entry = run->entry_gate.enter(launch_aicpu_num, invocation.initializer());

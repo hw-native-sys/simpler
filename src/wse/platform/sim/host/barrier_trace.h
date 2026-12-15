@@ -18,13 +18,13 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <utility>
 
 namespace wse {
 class BarrierTrace {
 public:
     BarrierTrace(const char *directory, const NativeRunDescriptor &run, uint32_t device) noexcept :
         run_id_(run.run_id),
-        epoch_(run.run_epoch),
         dispatch_(run.dispatch_id),
         generation_(run.generation),
         slot_(run.pipeline_slot),
@@ -35,18 +35,18 @@ public:
             for (size_t i = 0; i < sizeof(provenance_.owner_instance_id); ++i)
                 std::snprintf(owner_ + 2 * i, 3, "%02x", provenance_.owner_instance_id[i]);
             std::filesystem::create_directories(directory);
-            const auto name = std::string("wse_barriers.") + owner_ + ".r" + std::to_string(run_id_) + ".t" +
-                              std::to_string(provenance_.task_slot) + ".d" + std::to_string(dispatch_) + ".e" +
-                              std::to_string(epoch_) + ".p" + std::to_string(getpid()) + ".device" +
-                              std::to_string(device_) + ".jsonl";
-            const auto path = std::filesystem::path(directory) / name;
-            const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+            // A descriptor may be reused verbatim. The recording itself
+            // provides the join to its PE trace, independent of lease values.
+            auto path = (std::filesystem::path(directory) / "wse_barriers.XXXXXX.jsonl").string();
+            const int fd = mkostemps(path.data(), 6, O_CLOEXEC);
             if (fd < 0) throw std::runtime_error("cannot create exclusive dispatch barrier recording");
             file_ = fdopen(fd, "w");
             if (!file_) {
                 close(fd);
                 throw std::runtime_error("cannot open dispatch barrier recording");
             }
+            path.erase(0, path.rfind('/') + 1);
+            filename_ = std::move(path);
             std::fputs("{\"record\":\"header\",\"version\":1,\"clock\":\"CLOCK_MONOTONIC\",\"capture_id\":", file_);
             quoted(std::getenv("SIMPLER_WSE_MEMORY_CAPTURE_ID"));
             identity();
@@ -63,6 +63,7 @@ public:
     }
     BarrierTrace(const BarrierTrace &) = delete;
     BarrierTrace &operator=(const BarrierTrace &) = delete;
+    const char *filename() const noexcept { return filename_.c_str(); }
     BarrierTracePort port() noexcept {
         if (!file_) return {};
         return {this, [](void *context, const BarrierRecord *record, const char *error) noexcept {
@@ -83,14 +84,14 @@ private:
     void identity() noexcept {
         std::fprintf(
             file_,
-            ",\"owner_instance_id\":\"%s\",\"host_pid\":%lld,\"run_id\":%llu,\"run_epoch\":%llu,\"endpoint_dispatch_"
-            "id\":%llu,"
+            ",\"owner_instance_id\":\"%s\",\"host_pid\":%lld,\"run_id\":%llu,"
+            "\"barrier_file\":\"%s\",\"endpoint_dispatch_id\":%llu,"
             "\"pipeline_generation\":%llu,\"pipeline_slot\":%u,\"chip_rank\":%u,\"local_capture_index\":%u,"
             "\"task_slot\":%u,\"group_index\":%u,\"group_size\":%u,\"device_id\":%u",
-            owner_, static_cast<long long>(getpid()), static_cast<unsigned long long>(run_id_),
-            static_cast<unsigned long long>(epoch_), static_cast<unsigned long long>(dispatch_),
-            static_cast<unsigned long long>(generation_), slot_, provenance_.chip_rank, provenance_.capture_index,
-            provenance_.task_slot, provenance_.group_index, provenance_.group_size, device_
+            owner_, static_cast<long long>(getpid()), static_cast<unsigned long long>(run_id_), filename_.c_str(),
+            static_cast<unsigned long long>(dispatch_), static_cast<unsigned long long>(generation_), slot_,
+            provenance_.chip_rank, provenance_.capture_index, provenance_.task_slot, provenance_.group_index,
+            provenance_.group_size, device_
         );
     }
     void write(const BarrierRecord &r, const char *error) noexcept {
@@ -134,7 +135,8 @@ private:
             std::fprintf(stderr, "WSE barrier trace unavailable\n");
         }
     }
-    uint64_t run_id_, epoch_, dispatch_, generation_, sequence_{};
+    std::string filename_;
+    uint64_t run_id_, dispatch_, generation_, sequence_{};
     uint32_t slot_;
     NativeRunProvenance provenance_;
     uint32_t device_;

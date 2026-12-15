@@ -838,27 +838,24 @@ TEST(ChipRunLaneJoinedLaunchTest, ABackendDeclineIsRetriedRatherThanRemembered) 
 
 namespace {
 
-// The fixed terminal-bank table, as the runner's own predicate sees it. `can_take_run_terminal_bank`
-// is the last thing `DeviceRunnerBase::can_join_diagnostic_run` asks, so for a swimlane pair this
-// *is* the backend's answer — which is why a case about it belongs here, where the lane's response
-// to that answer is observable.
+// Model the collector's admission check for each submitted recording.
 constexpr size_t kTerminalBanks = 3;
 std::map<uint64_t, int> g_bank_of;
 std::vector<uint64_t> g_bank_declined;
 std::vector<uint64_t> g_bank_permitted;
 std::array<uint64_t, 2> g_run_of_slot{};
 
-bool bank_available_for(uint64_t run_epoch) {
-    if (g_bank_of.count(run_epoch) != 0) return true;
+bool bank_available_for(uint64_t recording_key) {
+    if (g_bank_of.count(recording_key) != 0) return true;
     return g_bank_of.size() < kTerminalBanks;
 }
 
 int supports_joined_diagnostic_banked(void *, void *successor, void *predecessor) {
     g_diagnostic_queries++;
     g_diagnostic_pairs.emplace_back(slot_of(successor), slot_of(predecessor));
-    const uint64_t run_epoch = g_run_of_slot[slot_of(successor)];
-    const bool permitted = bank_available_for(run_epoch);
-    (permitted ? g_bank_permitted : g_bank_declined).push_back(run_epoch);
+    const uint64_t recording_key = g_run_of_slot[slot_of(successor)];
+    const bool permitted = bank_available_for(recording_key);
+    (permitted ? g_bank_permitted : g_bank_declined).push_back(recording_key);
     return permitted ? 1 : 0;
 }
 
@@ -872,22 +869,8 @@ size_t count_event(const std::string &event) {
 
 }  // namespace
 
-// Contract row 37 at the layer that decides it: a diagnostic successor that could not take a
-// terminal bank is **not launched at all**. It stays prepared, its permission is re-asked on a
-// later round, and the same run joins once a bank comes back.
-//
-// This is the lane's half, and it is the half that makes the row's "waits for a bank" true.
-// `DeviceRunnerBase::can_join_diagnostic_run` ends with
-// `can_take_run_terminal_bank(succ.identity.run_epoch)`, and `launch_ready_prefix` returns on a
-// false permission *before* it calls `launch_native_run_joined` — so the successor is left
-// `PREPARED` rather than ordered onto the device without somewhere to publish. That is a wait in
-// lane state; no thread blocks. The bank table's own behaviour — held by epoch, refused when
-// full, handed on at release — is `test_chip_swimlane_run_terminal.cpp`'s, and the two are
-// layered rather than repeated.
-//
-// The invariant this asserts about dropped output is the one the product actually has: a join is
-// permitted only in a round where a bank was available for that epoch. It does not claim the
-// successor has acquired one — the acquire happens later, at the arm.
+// A full terminal bank leaves the successor prepared. The lane asks again
+// before launch and joins only after a bank is available for the recording.
 TEST(ChipRunLaneJoinedLaunchTest, ADiagnosticSuccessorWithNoTerminalBankStaysPreparedUntilOneIsReleased) {
     ChipWorker worker;
     prime_worker(worker);
@@ -1815,8 +1798,8 @@ protected:
         worker.device_ctx_ = nullptr;
         worker.initialized_ = false;
     }
-    std::shared_ptr<ChipWorker::NativeRunEntry> launched_run(uint64_t epoch) {
-        auto entry = std::make_shared<ChipWorker::NativeRunEntry>(worker, 0, 1, epoch);
+    std::shared_ptr<ChipWorker::NativeRunEntry> launched_run(uint64_t run_id) {
+        auto entry = std::make_shared<ChipWorker::NativeRunEntry>(worker, 0, 1, run_id);
         entry->storage = ChipWorker::RuntimeStorage(64, 64, nullptr);
         std::memcpy(entry->storage.data(), &kNativeRunContextMagic, sizeof(kNativeRunContextMagic));
         entry->phase = ChipWorker::NativeRunPhase::LAUNCHED;

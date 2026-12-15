@@ -43,21 +43,21 @@ int main(int argc, char **argv) {
     std::strcpy(config.output_prefix, argv[1]);
     RuntimeHandle calls[2]{};
     int32_t cancel = 0;
-    auto launch = [&](RuntimeHandle &call, uint64_t id) {
+    auto launch = [&](RuntimeHandle &call) {
         assert(posix_memalign(&call, get_runtime_alignment(), get_runtime_size()) == 0);
         std::memset(call, 0, get_runtime_size());
         NativeRunDescriptor run{};
-        run.run_id = run.run_epoch = run.dispatch_id = run.generation = id;
         assert(simpler_prepare_run(ctx, call, 1, &args, &config, &run) == 0);
         assert(simpler_bind_peer_cancel(ctx, call, &cancel) == 0);
         assert(simpler_launch_run(ctx, call) == 0);
     };
-    launch(calls[0], 1);
+    launch(calls[0]);
     assert(simpler_wait_run_completion(ctx, calls[0]) == 0);
     assert(finalize_device(ctx) != 0);
 
     config.output_prefix[0] = '\0';
-    launch(calls[1], 2);
+    // Deliberately reuse the complete descriptor while the first observation is live.
+    launch(calls[1]);
     assert(simpler_wait_run(ctx, calls[1]) == 0);
     cancel = 1;
     assert(simpler_poll_run(ctx, calls[1]) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);

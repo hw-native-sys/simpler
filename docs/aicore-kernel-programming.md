@@ -160,8 +160,9 @@ cooperative polling or deferred completion for waits that require cancellation.
 For A2/A3 TMR ChipWorkers directly managed by the same local L3 Worker, a
 failed task requests cancellation of the other active tasks in that L3 run.
 The parent checks each mailbox entry's identity before publishing the request.
-The native wait forwards it with the invocation epoch; AICPU periodically
-checks it even while scheduling makes progress. An old epoch is ignored.
+The native wait sets the cancellation flag in the active invocation's private
+result storage. AICPU polls it even while scheduling makes progress. After a
+cancellation attempt the runner discards the storage at last use.
 The peer reports runtime error 108 (`SIMPLER_ERROR_PEER_RUN_FAILED`) unless
 an earlier local error already owns the primary result. This is a runtime
 status, not an additional value accepted by `report_kernel_error`.

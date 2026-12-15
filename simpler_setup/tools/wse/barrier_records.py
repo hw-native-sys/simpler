@@ -18,7 +18,7 @@ IDENTITY = (
     "owner_instance_id",
     "host_pid",
     "run_id",
-    "run_epoch",
+    "barrier_file",
     "endpoint_dispatch_id",
     "pipeline_generation",
     "pipeline_slot",
@@ -90,7 +90,7 @@ def _dispatch_rows(source, header, path, issue):
             yield row
 
 
-def read_records(directory, *, device=None, capture_id=None, run_epoch=None, folders=None):
+def read_records(directory, *, device=None, capture_id=None, barrier_files=None, folders=None):
     rows, issues, headers = [], [], {}
 
     def issue(status, path, message):
@@ -100,6 +100,7 @@ def read_records(directory, *, device=None, capture_id=None, run_epoch=None, fol
         paths = sorted(capture_files(directory, "wse_barriers.*.jsonl"))
     else:
         paths = [p for folder in folders for p in sorted(folder.glob("wse_barriers.*.jsonl"))]
+    paths = [path for path in paths if barrier_files is None or path.name in barrier_files]
     seen_folders = set()
     for path in paths:
         source = _read_source(path, issue)
@@ -118,7 +119,8 @@ def read_records(directory, *, device=None, capture_id=None, run_epoch=None, fol
         if capture_id is not None and header.get("capture_id") != capture_id:
             issue("mismatched", path, "barrier belongs to another capture")
             continue
-        if run_epoch is not None and header["run_epoch"] != run_epoch:
+        if header["barrier_file"] != path.name:
+            issue("mismatched", path, "barrier header names a different recording")
             continue
         key = dispatch(header)
         if key in headers:
@@ -133,6 +135,8 @@ def read_records(directory, *, device=None, capture_id=None, run_epoch=None, fol
         headers[key] = header
         seen_folders.add(path.parent)
         rows.extend(_dispatch_rows(source, header, path, issue))
+    for missing in set(barrier_files or ()) - {header["barrier_file"] for header in headers.values()}:
+        issue("incomplete", missing, "missing barrier recording for this PE trace")
     for folder in folders or ():
         if folder not in seen_folders:
             issue("incomplete", folder, "missing barrier recording for this dispatch")
@@ -168,6 +172,8 @@ def _match_kernels(kernels, observed, chip, issues):
     seen = set()
     for key, (begin, end) in list(kernels.items()):
         pe = tuple(begin[k] for k in ("task_id", "block_idx", "core_id", "pe_id"))
+        if chip:
+            pe = (*pe, begin["barrier_file"])
         intervals = observed_by_pe.get(pe, [])
         first, last = begin["monotonic_ns"], end["monotonic_ns"]
         # The chip interval encloses the barrier recorder; both enclose the instrumented invocation.

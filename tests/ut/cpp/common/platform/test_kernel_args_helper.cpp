@@ -71,7 +71,6 @@ protected:
 
     int prepare(KernelArgsHelper &current, SlotPersistentArgs &storage) {
         runtime.set_active_callable_id(3);
-        current.args.run_result_epoch = 19;
         const int rc = current.prepare_runtime_args(runtime, allocator, storage);
         if (rc != 0) return rc;
         const auto plan = runtime_launch_entry_args_plan(runtime);

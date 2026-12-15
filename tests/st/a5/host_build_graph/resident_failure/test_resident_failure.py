@@ -345,7 +345,7 @@ def test_two_wave_ticket_claim_timeout_keeps_failed_run_contained(st_platform, s
 
 
 _RECOVERY_MARKER = "RESIDENT_RECOVERY_EVIDENCE "
-_NATIVE_IDENTITY = re.compile(r"\(run_id=(\d+) slot=(\d+) generation=(\d+) dispatch_id=(\d+) run_epoch=(\d+)\)")
+_NATIVE_IDENTITY = re.compile(r"\(run_id=(\d+) slot=(\d+) generation=(\d+) dispatch_id=(\d+)\)")
 
 
 def _owned_wait_release(raw, snapshot, native_error):
@@ -373,9 +373,9 @@ def _owned_wait_release(raw, snapshot, native_error):
         )
         matches = _NATIVE_IDENTITY.findall(native_error)
         require(len(matches) == 1, "missing or ambiguous caught native identity")
-        run, slot, generation, dispatch, epoch = map(int, matches[0])
+        run, slot, generation, dispatch = map(int, matches[0])
         invocation = snapshot["call"]["host_invocation"]
-        require(epoch > 0 and invocation and invocation["pid"] == snapshot["pid"], "missing Host invocation")
+        require(invocation and invocation["pid"] == snapshot["pid"], "missing Host invocation")
         identity = {"gen": str(generation), "disp": str(dispatch), "slot": str(slot)}
         lines = raw.decode("utf-8").splitlines()
         anchors = {
@@ -552,20 +552,20 @@ def _confirm_abort_retained_buffers(artifacts, buffers, call, native_error):
     if not evidence["host_log_complete"]:
         return None
     log = (artifacts / evidence["log"]).read_text()
-    epochs = re.findall(
-        r"A5 Calendar run epoch (\d+): runtime error -100 \(SCHEDULER_TIMEOUT\), "
+    slots = re.findall(
+        r"A5 Calendar slot (\d+): runtime error -100 \(SCHEDULER_TIMEOUT\), "
         r"AICPU error 507018, AICore stream abort returned 0",
         log,
     )
-    if not epochs:
+    if not slots:
         return None
-    assert len(epochs) == 1 and int(epochs[0]) > 0, evidence
+    assert len(slots) == 1, evidence
     matches = _NATIVE_IDENTITY.findall(native_error)
-    assert len(matches) == 1 and matches[0][-1] == epochs[0], evidence
-    run, slot, generation, dispatch, _ = matches[0]
+    assert len(matches) == 1 and matches[0][1] == slots[0], evidence
+    run, slot, generation, dispatch = matches[0]
     release = f"gen={generation} disp={dispatch} slot={slot} run={run} proof=0 keep=1"
     assert re.search(rf"name=chip.run.borrow_release .* {release}", log), evidence
-    return int(epochs[0])
+    return int(slot)
 
 
 def _assert_resubmit_refused(worker, handle, args, config):
@@ -653,15 +653,15 @@ def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and
                     raise
                 # An aborted core may leave its active profiling buffer unpublished.
                 # Verify the abort and retained borrows before close resets the device.
-                run_epoch = _confirm_abort_retained_buffers(artifacts, buffers, proof_call, str(error.value))
-                if run_epoch is None:
+                slot = _confirm_abort_retained_buffers(artifacts, buffers, proof_call, str(error.value))
+                if slot is None:
                     raise
                 _assert_resubmit_refused(worker, handle, args, config)
                 evidence.append(
                     {
                         "capture": None,
                         "failed": True,
-                        "run_epoch": run_epoch,
+                        "pipeline_slot": slot,
                         "output_verified": False,
                         "native_error": str(error.value),
                         "run_seconds": elapsed,

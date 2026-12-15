@@ -19,7 +19,8 @@ struct ProgramRun {
     int32_t increment = 0;
 
     void prepare(
-        DeviceContextHandle ctx, int callable, const CallConfig &config, uint64_t epoch, uint32_t slot, int32_t addend
+        DeviceContextHandle ctx, int callable, const CallConfig &config, uint64_t sequence, uint32_t slot,
+        int32_t addend
     ) {
         storage.resize(get_runtime_size() + get_runtime_alignment());
         const auto aligned = (reinterpret_cast<uintptr_t>(storage.data()) + get_runtime_alignment() - 1) &
@@ -27,7 +28,7 @@ struct ProgramRun {
         run = reinterpret_cast<void *>(aligned);
         std::memset(run, 0, get_runtime_size());
         for (size_t i = 0; i < input.size(); ++i)
-            input[i] = static_cast<int32_t>(epoch * 100 + i);
+            input[i] = static_cast<int32_t>(sequence * 100 + i);
         output.fill(-123);
         increment = 3 + addend;
         const uint32_t shape[]{elements};
@@ -41,7 +42,7 @@ struct ProgramRun {
         args.add_scalar(uint64_t{elements});
         args.add_scalar(static_cast<uint64_t>(addend));
         NativeRunDescriptor desc{};
-        desc.run_epoch = desc.generation = desc.dispatch_id = epoch;
+        desc.generation = desc.dispatch_id = sequence;
         desc.pipeline_slot = desc.arena_bank = slot;
         check(simpler_prepare_run(ctx, run, callable, &args, &config, &desc), "program-prepare");
     }

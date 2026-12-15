@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -119,6 +120,20 @@ public:
         Unfenced,
     };
 
+private:
+    struct WaitCounts {
+        unsigned pending{0};
+        std::array<unsigned, kWaiterCount> committed{};
+
+        unsigned total() const {
+            unsigned count = 0;
+            for (unsigned waits : committed)
+                count += waits;
+            return count;
+        }
+    };
+
+public:
     /**
      * Boundary reference held by a successor or caller that queued a stream
      * wait on it.
@@ -135,11 +150,9 @@ public:
      * source, and move assignment is deleted rather than allowed to overwrite —
      * and so drop — a live destination token.
      *
-     * It also remembers which fence and which run it was minted against.
-     * Neither is decoration: the counters are per boundary role, so a token
-     * offered to the wrong fence, or to the right fence after it re-armed for a
-     * later run, would otherwise decrement whichever counter happened to match
-     * its two roles.
+     * Each token pins the counters for the event it reserved. Ordinary
+     * rearming requires zero references. A reset drops the event and its
+     * counters even if a token survives with identical launch metadata.
      */
     class WaitReference {
     public:
@@ -150,7 +163,7 @@ public:
 
         WaitReference(WaitReference &&other) noexcept :
             fence_(other.fence_),
-            identity_(other.identity_),
+            counts_(std::move(other.counts_)),
             boundary_(other.boundary_),
             waiter_(other.waiter_),
             state_(other.state_) {
@@ -168,14 +181,14 @@ public:
 
         void clear() {
             fence_ = nullptr;
-            identity_ = NativeRunIdentity{};
+            counts_.reset();
             boundary_ = StreamRole::Aicore;
             waiter_ = StreamRole::Aicore;
             state_ = State::Empty;
         }
 
         const RunCompletionFence *fence_{nullptr};
-        NativeRunIdentity identity_{};
+        std::shared_ptr<WaitCounts> counts_;
         StreamRole boundary_{StreamRole::Aicore};
         StreamRole waiter_{StreamRole::Aicore};
         State state_{State::Empty};
@@ -241,14 +254,14 @@ public:
     }
 
     /** Record this run's boundary on one stream, after that stream's kernel. */
-    int record(const NativeRunIdentity &identity, StreamRole role, void *stream) {
+    int record(const NativeRunIdentity &identity, StreamRole role, void *stream, bool whole_operator = false) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!owns(identity) || stream == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
         Boundary &target = boundary(role);
         if (target.event == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
         // A boundary another run's join still waits on cannot be re-recorded:
         // its wait would then be satisfied by this run's kernel instead.
-        if (target.committed_waits_total() > 0 || target.pending_reservations > 0) {
+        if (target.referenced()) {
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         int rc = ops_.record(target.event, stream);
@@ -257,6 +270,7 @@ public:
             return rc;
         }
         target.recorded = true;
+        target.whole_operator = whole_operator;
         target.complete = false;
         target.observation_budget.reset();
         trace_record(role, target.event, stream);
@@ -270,6 +284,13 @@ public:
     bool fenced(const NativeRunIdentity &identity) const {
         std::lock_guard<std::mutex> lock(mutex_);
         return owns(identity) && fully_fenced();
+    }
+
+    // A successor may wait on AICPU only when its record followed the
+    // intra-run wait for AICore. Re-arming the event clears that fact.
+    bool covers_operator(const NativeRunIdentity &identity) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return owns(identity) && boundary(StreamRole::Aicpu).whole_operator;
     }
 
     /** Whether any device operation still names this run's resources. */
@@ -474,9 +495,9 @@ public:
         if (!owns(identity)) return PTO_RUNTIME_ERR_INTERNAL;
         Boundary &target = boundary(boundary_role);
         if (!target.recorded) return PTO_RUNTIME_ERR_INTERNAL;
-        ++target.pending_reservations;
+        ++target.counts->pending;
         out->fence_ = this;
-        out->identity_ = identity;
+        out->counts_ = target.counts;
         out->boundary_ = boundary_role;
         out->waiter_ = waiter_role;
         out->state_ = WaitReference::State::Reserved;
@@ -500,9 +521,8 @@ public:
         if (ref.state_ != WaitReference::State::Reserved || !recognises(ref)) {
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-        Boundary &target = boundary(ref.boundary_);
-        --target.pending_reservations;
-        ++target.committed_waits[static_cast<size_t>(ref.waiter_)];
+        --ref.counts_->pending;
+        ++ref.counts_->committed[static_cast<size_t>(ref.waiter_)];
         ref.state_ = WaitReference::State::Committed;
         return 0;
     }
@@ -513,7 +533,7 @@ public:
         if (ref.state_ != WaitReference::State::Reserved || !recognises(ref)) {
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-        --boundary(ref.boundary_).pending_reservations;
+        --ref.counts_->pending;
         ref.clear();
         return 0;
     }
@@ -574,7 +594,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (!ref.valid()) return PTO_RUNTIME_ERR_INTERNAL;
         if (ref.fence_ != this) return PTO_RUNTIME_ERR_INTERNAL;
-        if (owns(ref.identity_)) return PTO_RUNTIME_ERR_INTERNAL;
+        if (recognises(ref)) return PTO_RUNTIME_ERR_INTERNAL;
         ref.clear();
         return 0;
     }
@@ -656,6 +676,12 @@ private:
     int prepare_resources_locked() {
         for (Boundary &boundary : boundaries_) {
             if (boundary.event != nullptr) continue;
+            // Allocate only when creating the event, never while submitting a wait.
+            try {
+                boundary.counts = std::make_shared<WaitCounts>();
+            } catch (const std::bad_alloc &) {
+                return PTO_RUNTIME_ERR_INTERNAL;
+            }
             void *event = nullptr;
             const int rc = ops_.create(&event);
             if (rc != 0) return rc;
@@ -668,29 +694,25 @@ private:
         void *event{nullptr};
         bool kernel_submitted{false};
         bool recorded{false};
+        bool whole_operator{false};
         bool complete{false};
         // First query / wait / record failure seen on this boundary.
         int error{0};
         EventObservationBudget observation_budget;
-        unsigned pending_reservations{0};
-        // Committed references, indexed by the stream holding the wait.
-        std::array<unsigned, kWaiterCount> committed_waits{};
+        std::shared_ptr<WaitCounts> counts;
 
         /** Drop the previous run's facts, keeping the event and its references. */
         void reset_run_facts() {
             kernel_submitted = false;
             recorded = false;
+            whole_operator = false;
             complete = false;
             error = 0;
             observation_budget.reset();
         }
 
-        unsigned committed_waits_total() const {
-            unsigned total = 0;
-            for (unsigned count : committed_waits)
-                total += count;
-            return total;
-        }
+        unsigned committed_waits_total() const { return counts ? counts->total() : 0; }
+        bool referenced() const { return counts && (counts->pending || counts->total()); }
     };
 
     struct WaitSlice {
@@ -741,16 +763,9 @@ private:
 
     bool owns(const NativeRunIdentity &identity) const { return armed_ && identity_ == identity; }
 
-    /**
-     * Whether this token names a reference on *this* fence's current arming.
-     *
-     * Both halves matter. The counters are per boundary role, so a token minted
-     * on another fence would decrement whichever of this fence's counters
-     * happened to share its roles; and a token minted before this fence
-     * re-armed names a generation whose counts are gone, so charging its
-     * release here would consume the current run's.
-     */
-    bool recognises(const WaitReference &ref) const { return ref.fence_ == this && owns(ref.identity_); }
+    bool recognises(const WaitReference &ref) const {
+        return armed_ && ref.fence_ == this && ref.counts_ == boundary(ref.boundary_).counts;
+    }
 
     Boundary &boundary(StreamRole role) { return boundaries_[static_cast<size_t>(role)]; }
     const Boundary &boundary(StreamRole role) const { return boundaries_[static_cast<size_t>(role)]; }
@@ -778,7 +793,7 @@ private:
 
     bool references_outstanding() const {
         for (const Boundary &target : boundaries_) {
-            if (target.pending_reservations > 0 || target.committed_waits_total() > 0) return true;
+            if (target.referenced()) return true;
         }
         return false;
     }
@@ -789,7 +804,7 @@ private:
      * what makes the counter this decrements the token's own.
      */
     int drop_committed_reference(WaitReference &ref) {
-        unsigned &count = boundary(ref.boundary_).committed_waits[static_cast<size_t>(ref.waiter_)];
+        unsigned &count = ref.counts_->committed[static_cast<size_t>(ref.waiter_)];
         if (count == 0) return PTO_RUNTIME_ERR_INTERNAL;
         --count;
         ref.clear();

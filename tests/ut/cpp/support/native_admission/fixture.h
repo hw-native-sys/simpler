@@ -78,7 +78,7 @@ public:
         DfxRunConfig dfx;
         dfx.scope_stats_enabled = true;
         args.run_result = results_[slot];
-        const int rc = ensure_device_run_result_region(NativeRunIdentity{epoch, epoch, epoch, slot}, args, dfx);
+        const int rc = ensure_device_run_result_region(NativeRunIdentity{epoch, epoch, slot}, args, dfx);
         results_[slot] = args.run_result;
         if (rc == 0) set_result_retain_evidence(args.run_result);
         return rc;
@@ -93,7 +93,7 @@ public:
         for (uint32_t slot = 0; slot < submission_storage_.size(); ++slot) {
             const uint64_t epoch = std::numeric_limits<uint64_t>::max() - slot;
             KernelArgsHelper args;
-            const int rc = ensure_device_run_result_region(NativeRunIdentity{epoch, epoch, epoch, slot}, args, dfx);
+            const int rc = ensure_device_run_result_region(NativeRunIdentity{epoch, epoch, slot}, args, dfx);
             if (rc != 0) return rc;
             release_device_run_result(args.run_result, true);
         }
@@ -261,7 +261,6 @@ struct Attempt {
         bytes(payload, 0x71) {
         storage = ::operator new(get_runtime_size(), std::align_val_t(get_runtime_alignment()));
         std::memset(storage, 0, get_runtime_size());
-        descriptor.run_epoch = epoch;
         descriptor.generation = epoch;
         descriptor.dispatch_id = epoch;
         descriptor.pipeline_slot = slot;

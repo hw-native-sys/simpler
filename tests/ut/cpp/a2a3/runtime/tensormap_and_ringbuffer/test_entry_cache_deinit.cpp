@@ -50,8 +50,9 @@ uint64_t get_sys_cnt_aicpu() {
     return 1;
 }
 uint64_t platform_aicore_exit_deadline() { return UINT64_MAX; }
-extern "C" uint64_t get_platform_run_result_epoch() { return 41; }
-extern "C" uint64_t get_platform_run_result_base() { return reinterpret_cast<uint64_t>(cancel_storage); }
+extern "C" const uint32_t *aicpu_peer_cancel_flag() {
+    return cancel_storage ? &cancel_storage->peer_cancel_requested : nullptr;
+}
 uint64_t read_reg(uint64_t, RegId) {
     ADD_FAILURE() << "cancel selection must not read core registers";
     return 0;

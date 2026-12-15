@@ -177,7 +177,7 @@ Onboard execution uses one argument layout for both runtimes and both
 Program and Kernel modes:
 
 ```text
-[KernelArgs, 192-byte header span]
+[KernelArgs, 184 bytes in a 192-byte aligned header span]
 [DeviceRuntimeLaunchDesc control prefix]
 [Runtime-specific arguments, from the next 64-byte boundary]
 ```
@@ -193,9 +193,9 @@ use an unconstrained sentinel (UINT32_MAX) for ProgramMode; KernelMode registers
 exact counts (including zero) and enforces them at preparation and device
 entry. Both paths independently check the delivered descriptor's counts and
 argument bounds. This does not introduce any additional launch section or
-change the callable signature used for Program IO binding. The existing run epoch in the
-platform header identifies the invocation, without an additional invocation
-header or binding. HBG's recorded Graph image and execution image ranges are
+change the callable signature used for Program IO binding. The AICPU entry
+binds the arguments to the descriptor in its own RTS packet. HBG's recorded
+Graph image and execution image ranges are
 packet-relative fields of its descriptor. The execution image length includes
 its header, snapshot and reference table.
 
@@ -235,8 +235,8 @@ arena and binds the device fields to their offsets in the RTS snapshot. Large
 images use partitioned cache maintenance; all participants finish before reference
 repair and task initialization release scheduling. On A5 HBG, the entry restores
 the mutable task prefix to its working arena. Ordered prerequisite copies stage
-the Calendar and run epoch in scheduler state, and AICPU assembles the
-executable lane calendars before START. When direct references are present, the
+the Calendar and the optional sample request in scheduler state. AICPU
+assembles the executable lane calendars before START. When direct references are present, the
 snapshot data starts at an actual 64-byte-aligned device address. Simpler
 retains this arena separately so it stays valid through device retirement and
 any retained model use. Simulation delivers the image through a synchronous copy.

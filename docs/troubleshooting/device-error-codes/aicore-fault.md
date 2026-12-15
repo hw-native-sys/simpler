@@ -76,7 +76,7 @@ The addresses and fingerprint describe the patched
 entire ELF.
 
 For a failed run boundary, `Run device failure` is emitted before recovery. It
-links `run_epoch`, `generation`, `dispatch_id`, `pipeline_slot`, and `cid` to
+links `generation`, `dispatch_id`, `pipeline_slot`, and `cid` to
 `chip_hash`, `chip_dev`, and the device `runtime_args` address. This identifies
 the run whose completion failed; an error propagated from a predecessor does
 not prove this run caused the fault. Match the device log's PID/device and time

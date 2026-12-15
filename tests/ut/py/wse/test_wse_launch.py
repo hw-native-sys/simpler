@@ -30,8 +30,12 @@ public:
 int main() {
     static_assert(!std::is_copy_constructible_v<WseLaunchPermit>);
     static_assert(!std::is_copy_constructible_v<WseLaunchReceipt>);
-    NativeRunIdentity identity{17,23,29,1}, other=identity;
-    ++other.run_epoch;
+    NativeRunIdentity identity{};
+    identity.generation = 23;
+    identity.dispatch_id = 29;
+    identity.pipeline_slot = 1;
+    auto other = identity;
+    ++other.generation;
     int calls=0;
     auto submit=[&](LaunchProgressSink &) { ++calls; return 0; };
     auto mismatch=wse::launch_transaction(other,WseHostRunner::mint(identity),submit);

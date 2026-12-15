@@ -144,7 +144,6 @@ protected:
     std::unique_ptr<Runtime> runtime = std::make_unique<Runtime>();
 
     void SetUp() override {
-        set_platform_run_result(0, 0);
         nonce_batches = 0;
         retirement_batches = 0;
         deadlines = 0;
@@ -580,7 +579,6 @@ TEST_F(SchedulerRetirement, InitializationClearsRequestAndReleaseForEveryCore) {
 }
 
 TEST_F(SchedulerRetirement, NativeRetirementUsesNonceAfterAssignment) {
-    set_platform_run_result(0, 42);
     SchedulerRetirementTestPeer::open_cores(*context);
     context->assign_own_clusters(0);
     context->assign_own_clusters(1);

@@ -442,7 +442,6 @@ DeviceRunnerBase::RunResourceStaging DeviceRunnerBase::build_run_resources(size_
     staged.submission_storage = RunResourceSlots<std::shared_ptr<PreparedSubmissionStorage>>::build(granted);
     for (auto &storage : staged.submission_storage)
         storage = make_submission_storage();
-    staged.whole_operator_boundaries = RunResourceSlots<NativeRunIdentity>::build(granted);
     staged.device_run_timing = RunResourceSlots<DeviceRunTiming>::build(granted);
     staged.device_timing_armed = RunResourceSlots<bool>::build(granted);
     staged.host_phase_runs = RunResourceSlots<HostPhaseRunState>::build(granted);
@@ -481,7 +480,6 @@ void DeviceRunnerBase::commit_run_resources(size_t granted, RunResourceStaging &
     run_image_stagings_.commit(std::move(staged.run_image_stagings));
     arena_banks_.commit(std::move(staged.arena_banks));
     submission_storage_.commit(std::move(staged.submission_storage));
-    whole_operator_boundaries_.commit(std::move(staged.whole_operator_boundaries));
     device_run_timing_.commit(std::move(staged.device_run_timing));
     device_timing_armed_.commit(std::move(staged.device_timing_armed));
     host_phase_runs_.commit(std::move(staged.host_phase_runs));
@@ -511,9 +509,7 @@ bool DeviceRunnerBase::set_run_resource_grant(size_t granted) {
     // for itself is asked here, before anything is built.
     {
         std::lock_guard<std::mutex> lk(native_run_mu_);
-        for (const NativeRunClaim &claim : active_native_runs_) {
-            if (claim.identity.run_epoch != 0) return false;
-        }
+        if (active_native_run_count_ != 0) return false;
         for (const NativeRunReservation &reservation : native_run_reservations_) {
             if (reservation.owner != nullptr) return false;
         }
@@ -621,7 +617,7 @@ bool DeviceRunnerBase::retire_caller_buffer_carrier(const void *owner, const Nat
     std::lock_guard<std::mutex> native_lock(native_run_mu_);
     const auto reserved =
         std::find_if(native_run_reservations_.begin(), native_run_reservations_.end(), [&](const auto &entry) {
-            return entry.owner == owner && entry.identity == identity && identity.run_epoch != 0;
+            return owner != nullptr && entry.owner == owner && entry.identity == identity;
         });
     if (reserved == native_run_reservations_.end()) return false;
     // Ordinary lane reservations leave slot borrows with their caller.
@@ -2676,10 +2672,10 @@ void DeviceRunnerBase::log_run_failure(const PreparedExecution &prepared, int rc
     const auto image = chip_callable_buffers_.find(chip_hash);
     const uint64_t chip_dev = image != chip_callable_buffers_.end() ? image->second.chip_dev : 0;
     LOG_ERROR(
-        "Run device failure: device=%d runner=%p rc=%d run_epoch=%lu generation=%lu dispatch_id=%lu "
+        "Run device failure: device=%d runner=%p rc=%d generation=%lu dispatch_id=%lu "
         "pipeline_slot=%u cid=%d chip_hash=0x%lx chip_dev=0x%lx runtime_args=%p",
-        device_id_, static_cast<const void *>(this), rc, prepared.identity.run_epoch, prepared.identity.generation,
-        prepared.identity.dispatch_id, prepared.pipeline_slot, cid, chip_hash, chip_dev,
+        device_id_, static_cast<const void *>(this), rc, prepared.identity.generation, prepared.identity.dispatch_id,
+        prepared.pipeline_slot, cid, chip_hash, chip_dev,
         prepared.kernel_args.args.runtime_descriptor_bytes == 0 ?
             static_cast<void *>(prepared.kernel_args.args.runtime_args) :
             nullptr
@@ -4187,15 +4183,9 @@ int DeviceRunnerBase::ensure_device_run_result_region(
     const NativeRunIdentity &identity, KernelArgsHelper &kernel_args, const DfxRunConfig &dfx
 ) {
     const uint32_t pipeline_slot = identity.pipeline_slot;
-    const uint64_t run_epoch = identity.run_epoch;
     kernel_args.args.run_result_data_base = 0;
-    kernel_args.args.run_result_epoch = run_epoch;
     if (pipeline_slot >= submission_storage_.size()) {
         LOG_ERROR("run-result region: pipeline slot %u is out of range", pipeline_slot);
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    if (run_epoch == 0) {
-        LOG_ERROR("run-result region: launch requires a nonzero stamp");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     if (execution_mode_latch().is_kernel() && !dfx.diagnostics_any()) return 0;
@@ -4946,11 +4936,11 @@ int DeviceRunnerBase::reclaim_caller_backing(PreparedExecution &prepared) {
     return rc != 0 ? rc : workspace_.release_prepared_backing(prepared.closing_backing);
 }
 
-int DeviceRunnerBase::close_caller_diagnostics(PreparedExecution &prepared) {
+int DeviceRunnerBase::close_caller_diagnostics(const void *owner, PreparedExecution &prepared) {
     if (!prepared.diagnostic_window_open) return prepared.caller_dfx_error;
     std::lock_guard<std::mutex> lock(native_run_mu_);
     for (size_t index = 0; index < active_native_run_count_; ++index) {
-        if (active_native_runs_[index].identity != prepared.identity) return PTO_RUNTIME_ERR_INVALID_STATE;
+        if (active_native_runs_[index].owner != owner) return PTO_RUNTIME_ERR_INVALID_STATE;
     }
     const uint64_t key = prepared.kernel_args.args.dfx_recording_key;
     if (!prepared.dfx_execution_sealed) {
@@ -5216,7 +5206,7 @@ int DeviceRunnerBase::arm_run_fence(const PreparedExecution &prepared) {
 }
 
 int DeviceRunnerBase::record_run_boundary(
-    const PreparedExecution &prepared, RunCompletionFence::StreamRole role, int32_t known_stream_id
+    const PreparedExecution &prepared, RunCompletionFence::StreamRole role, int32_t known_stream_id, bool whole_operator
 ) {
     const rtStream_t stream =
         role == RunCompletionFence::StreamRole::Aicpu ? prepared.streams.aicpu : prepared.streams.aicore;
@@ -5246,7 +5236,7 @@ int DeviceRunnerBase::record_run_boundary(
     // has to be recorded before anything that can still fail — otherwise a
     // failing record below would leave the run looking unsubmitted.
     fence.note_kernel_submitted(prepared.identity, role);
-    int rc = fence.record(prepared.identity, role, stream);
+    int rc = fence.record(prepared.identity, role, stream, whole_operator && !prepared.caller_owns_submission);
     if (rc != 0) {
         LOG_ERROR(
             "record_run_boundary: %s boundary of slot %u was not recorded: %d; this run holds submitted work no "
@@ -5403,14 +5393,16 @@ int DeviceRunnerBase::predecessor_boundary_unfired(const NativeRunJoin &join, bo
 }
 
 int DeviceRunnerBase::mark_run_boundary(
-    RunBoundaryMarks::Position position, const NativeRunIdentity &identity, void *stream
+    RunBoundaryMarks::Position position, PreparedExecution &prepared, void *stream
 ) {
-    return boundary_marks_->record(position, identity, stream);
+    return boundary_marks_->record(position, prepared.pipeline_slot, prepared.boundary_marks, stream);
 }
 
 RunBoundaryMarks::Mark
-DeviceRunnerBase::run_boundary_mark(RunBoundaryMarks::Position position, const NativeRunIdentity &identity) {
-    return boundary_marks_->read(position, identity, timeout_config_.stream_sync_timeout_ms);
+DeviceRunnerBase::run_boundary_mark(RunBoundaryMarks::Position position, PreparedExecution &prepared) {
+    return boundary_marks_->read(
+        position, prepared.pipeline_slot, prepared.boundary_marks, timeout_config_.stream_sync_timeout_ms
+    );
 }
 
 DeviceRunnerBase::JoinedLaunchRecord
@@ -5429,9 +5421,8 @@ DeviceRunnerBase::note_joined_launch(const NativeRunJoin &join, const NativeRunI
     if (!record.observed) {
         LOG_WARN(
             "joined launch: the identified predecessor's whole-operator boundary could not be read: %d "
-            "(successor_epoch=%llu predecessor_epoch=%llu)",
-            record.query_rc, static_cast<unsigned long long>(successor.run_epoch),
-            static_cast<unsigned long long>(join.predecessor_identity.run_epoch)
+            "(successor_slot=%u predecessor_slot=%u)",
+            record.query_rc, successor.pipeline_slot, join.predecessor_identity.pipeline_slot
         );
     }
     return record;
@@ -5487,21 +5478,9 @@ int DeviceRunnerBase::open_cross_run_wait(const PreparedExecution &prepared, voi
     return rc;
 }
 
-void DeviceRunnerBase::note_whole_operator_boundary(const PreparedExecution &prepared) {
-    std::lock_guard<std::mutex> lk(whole_operator_mu_);
-    whole_operator_boundaries_[prepared.pipeline_slot] = prepared.identity;
-}
-
-void DeviceRunnerBase::clear_whole_operator_boundary(const PreparedExecution &prepared) noexcept {
-    std::lock_guard<std::mutex> lk(whole_operator_mu_);
-    NativeRunIdentity &published = whole_operator_boundaries_[prepared.pipeline_slot];
-    if (published == prepared.identity) published = NativeRunIdentity{};
-}
-
 bool DeviceRunnerBase::has_whole_operator_boundary(const NativeRunIdentity &identity) const {
-    if (!whole_operator_boundaries_.holds(identity.pipeline_slot) || identity.run_epoch == 0) return false;
-    std::lock_guard<std::mutex> lk(whole_operator_mu_);
-    return whole_operator_boundaries_[identity.pipeline_slot] == identity;
+    return identity.pipeline_slot < submission_storage_.size() &&
+           submission_storage_[identity.pipeline_slot]->fence->covers_operator(identity);
 }
 
 int DeviceRunnerBase::commit_boundary_wait(QueuedStreamWaits::Shape shape, const PreparedExecution &prepared) {
@@ -5883,37 +5862,17 @@ int DeviceRunnerBase::init_runtime_args_with_metadata(
 bool DeviceRunnerBase::can_join_diagnostic_run(const PreparedExecution &succ, const PreparedExecution &pred) const {
     const char *declined_by = nullptr;
     const bool joinable = classify_joined_diagnostic_run(succ, pred, &declined_by);
-    if (joinable) {
-        // Once per successor, and the counterpart of the decline below: a pair
-        // that never joined and has neither line was never asked about, which
-        // is a refusal above this layer rather than one of these terms.
-        const uint64_t previous =
-            joined_agreed_logged_epoch_.exchange(succ.identity.run_epoch, std::memory_order_relaxed);
-        if (previous != succ.identity.run_epoch) {
-            LOG_INFO(
-                "Joined diagnostic launch admitted for run %llu behind run %llu",
-                static_cast<unsigned long long>(succ.identity.run_epoch),
-                static_cast<unsigned long long>(pred.identity.run_epoch)
-            );
-        }
-    }
-    if (!joinable && declined_by != nullptr) {
-        // One line per successor, not per round: this is asked on every
-        // scheduling round a prepared successor waits through, and a run that
-        // is never joined would otherwise repeat its reason until the deadline.
-        // Which term declined is the only thing that distinguishes "this build
-        // cannot join" from "capacity was busy this round", and neither the
-        // artifact nor the joined-launch receipt can say it — a refused join
-        // emits no receipt at all.
-        const uint64_t previous =
-            joined_decline_logged_epoch_.exchange(succ.identity.run_epoch, std::memory_order_relaxed);
-        if (previous != succ.identity.run_epoch) {
-            LOG_WARN(
-                "Joined diagnostic launch declined for run %llu behind run %llu: %s",
-                static_cast<unsigned long long>(succ.identity.run_epoch),
-                static_cast<unsigned long long>(pred.identity.run_epoch), declined_by
-            );
-        }
+    // The scheduler can ask about the same successor on every retry.
+    if (joinable && !succ.join_admitted_logged.exchange(true, std::memory_order_relaxed)) {
+        LOG_INFO(
+            "Joined diagnostic launch admitted for slot %u behind slot %u", succ.pipeline_slot, pred.pipeline_slot
+        );
+    } else if (!joinable && declined_by != nullptr &&
+               !succ.join_declined_logged.exchange(true, std::memory_order_relaxed)) {
+        LOG_WARN(
+            "Joined diagnostic launch declined for slot %u behind slot %u: %s", succ.pipeline_slot, pred.pipeline_slot,
+            declined_by
+        );
     }
     return joinable;
 }

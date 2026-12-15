@@ -112,10 +112,8 @@ typedef enum PipelineResourceClass {
        One instance per execution role: the platform holds the stream for the
        runner's lifetime. Not selected by a pipeline slot. */
     PTO_PIPELINE_EXEC_HANDLE = 2,
-    /* The device writes it and the host must read it back at an address it
-       knows. Keyed by run epoch rather than pipeline slot, so an unobserved
-       result is not overwritten by a successor. Declared here to reserve the
-       value; no runtime declares it yet. */
+    /* A device-written result is leased by its call through observation.
+       A successor may use the slot while this call still owns its result. */
     PTO_PIPELINE_REPORTED = 3,
     /* Shared scratch sized by host orchestration. The platform leases the
        GM heap from its heap pool and the writable runtime image from its
@@ -212,10 +210,9 @@ typedef struct PipelineSlotLease {
  * Assembled from a prepared run's descriptor and owned by every stage that
  * keeps it, so no consumer dereferences the submitter's storage. Deliberately
  * excludes the descriptor's acceptance sink and its value — a caller pointer
- * and its sentinel, which must never reach output metadata — and excludes
- * `run_epoch`, which a retaining collector already holds and publishes from its
- * own bucket. An all-zero `owner_instance_id` carries the same meaning it has
- * on `NativeRunProvenance`: nothing was stated, and the rest is not an identity.
+ * and its sentinel, which must never reach output metadata. As in
+ * `NativeRunProvenance`, an all-zero `owner_instance_id` means that this
+ * caller supplied no owner identity.
  */
 typedef struct NativeRunArtifactIdentity {
     uint64_t run_id;
@@ -235,9 +232,8 @@ typedef struct NativeRunArtifactIdentity {
  * `pipeline_slot` and `arena_bank` must be smaller than the run-resource grant
  * this context was given (`simpler_set_run_resource_grant_ctx`); they remain
  * explicit because some runtimes map a leased slot to a different arena bank.
- * `run_epoch` is the process-unique
- * identity used by later phase calls; lease generation, run id, and dispatch
- * id remain diagnostic after admission. A non-null acceptance sink is written
+ * Phase calls use the live prepared context. Lease and dispatch metadata can
+ * repeat across unrelated calls. A non-null acceptance sink is written
  * only at the real kernel-launch marker.
  */
 typedef struct NativeRunDescriptor {
@@ -246,7 +242,6 @@ typedef struct NativeRunDescriptor {
     uint64_t run_id;
     uint64_t generation;
     uint64_t dispatch_id;
-    uint64_t run_epoch;
     volatile int32_t *accepted_state;
     int32_t accepted_value;
     /**

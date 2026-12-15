@@ -38,9 +38,8 @@ inline __aicore__ __gm__ const SchedulerNativeGraphHeader *scheduler_native_head
         nodes == 0 || nodes > INT32_MAX || header->original_task_count != original_tasks || original_tasks == 0 ||
         original_tasks > TaskId::GLOBAL_TASK_MAX_NUM || header->instance_count == 0 ||
         header->instance_count > original_tasks || header->template_count == 0 ||
-        header->template_count > header->instance_count || header->run_epoch == 0 ||
-        header->readonly_end_offset > bytes || header->readonly_end_offset % SCHEDULER_STATE_ALIGNMENT != 0 ||
-        header->control_inbox_count != 0)
+        header->template_count > header->instance_count || header->readonly_end_offset > bytes ||
+        header->readonly_end_offset % SCHEDULER_STATE_ALIGNMENT != 0 || header->control_inbox_count != 0)
         return nullptr;
     const uint64_t end = header->readonly_end_offset;
     if (!scheduler_native_region_valid(

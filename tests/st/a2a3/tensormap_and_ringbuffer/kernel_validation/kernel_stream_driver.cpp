@@ -76,7 +76,7 @@ int main(int argc, char **argv) {
         make_tensor_external(output, shape, 1, DataType::INT32, AddressSpace::DEVICE, TensorTransfer::NONE)
     );
     NativeRunDescriptor descriptor{};
-    descriptor.generation = descriptor.run_epoch = 1;
+    descriptor.generation = 1;
     const auto prepare_run = capture ? simpler_prepare_caller_run : simpler_prepare_run;
     check(prepare_run(ctx, run, 0, &args, &config, &descriptor), "prepare");
     aclmdlRI model = nullptr;

@@ -742,8 +742,7 @@ _OWNED_WAIT_CASES = [
         "[mono_ns=1730408137667656][T0x7c3efc7ccb80][TIMING] emit_host_span: [STRACE] v=1 pid=3352729 "
         "tid=3352729 inv=2 hid=0 depth=0 name=chip.run ts=1730405625725568 dur=2511941537 run_id=0 "
         "dispatch_id=0 slot_id=0 generation=2 ctx=0xffd9f40\n",
-        "expected_error": "finalize_native_run failed with code 507018 (run_id=0 slot=0 generation=2 "
-        "dispatch_id=0 run_epoch=2)",
+        "expected_error": "finalize_native_run failed with code 507018 (run_id=0 slot=0 generation=2 dispatch_id=0)",
     },
     {
         "pid": 3358189,
@@ -825,8 +824,7 @@ _OWNED_WAIT_CASES = [
         "[mono_ns=1730449229697151][T0x77d7a085ab80][TIMING] emit_host_span: [STRACE] v=1 pid=3358189 "
         "tid=3358189 inv=2 hid=0 depth=0 name=chip.run ts=1730444926051113 dur=4303645347 run_id=0 "
         "dispatch_id=0 slot_id=0 generation=2 ctx=0x1fbee240\n",
-        "expected_error": "finalize_native_run failed with code 507018 (run_id=0 slot=0 generation=2 "
-        "dispatch_id=0 run_epoch=2)",
+        "expected_error": "finalize_native_run failed with code 507018 (run_id=0 slot=0 generation=2 dispatch_id=0)",
     },
 ]
 

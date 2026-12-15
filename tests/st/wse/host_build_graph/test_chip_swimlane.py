@@ -40,7 +40,7 @@ def read_swimlane(path, level):
     capture = path / "chip_swimlane_records.json"
     records = json.loads(capture.read_text())
     assert records["chip_swimlane_level"] == level
-    assert records["metadata"]["run_epoch"] == calendar["epoch"] == header["epoch"]
+    assert records["metadata"]["pe_start_ns"] == calendar["pe_start_ns"] == header["pe_start_ns"]
     assert [task["waits"] for task in sorted(records["tasks"], key=lambda task: task["task_id"])] == calendar["waits"]
 
     # The converter gets just the capture, in a fresh directory with no calendar or raw log.

@@ -49,9 +49,8 @@ public:
         // lifecycle, never for runtime work or image restoration. The RTS
         // entry has no independent allocation-length or pointer-ownership
         // proof; structurally invalid control must not authorize cleanup.
-        if (args.run_result_epoch != 0 && args.regs != 0 && local->dev.shared_state_addr != 0 &&
-            local->get_worker_count() >= 0 && local->get_worker_count() <= PLATFORM_MAX_CORES &&
-            local->get_aicpu_launch_count() > 0 &&
+        if (args.regs != 0 && local->dev.shared_state_addr != 0 && local->get_worker_count() >= 0 &&
+            local->get_worker_count() <= PLATFORM_MAX_CORES && local->get_aicpu_launch_count() > 0 &&
             local->get_aicpu_launch_count() <= PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH &&
             local->get_aicpu_allowed_cpu_count() >= 0 &&
             static_cast<size_t>(local->get_aicpu_allowed_cpu_count()) <= local->aicpu_allowed_cpus_capacity()) {
@@ -106,8 +105,7 @@ private:
             entry_args_.graph_source = desc.graph_section_source;
         } else {
             if (desc.entry_args_source_ != static_cast<uint32_t>(EntryArgsSource::RuntimeLaunch) ||
-                desc.entry_tensor_count_ > CHIP_MAX_TENSOR_ARGS || desc.entry_scalar_count_ > CHIP_MAX_SCALAR_ARGS ||
-                args.run_result_epoch == 0)
+                desc.entry_tensor_count_ > CHIP_MAX_TENSOR_ARGS || desc.entry_scalar_count_ > CHIP_MAX_SCALAR_ARGS)
                 return false;
             const size_t bytes = size_t(desc.entry_tensor_count_) * sizeof(ChipTensor) +
                                  size_t(desc.entry_scalar_count_) * sizeof(uint64_t);

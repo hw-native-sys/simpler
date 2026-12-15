@@ -363,6 +363,7 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
             auto *control = simpler::percounter::percounter_control(runtime);
             if (control != nullptr) {
                 cache_invalidate_range(control, sizeof(*control));
+                if (control->calendar_sample_armed) aicpu_arm_success_flag(&control->calendar_sample_complete);
                 if (simpler::percounter::valid_calendar_graph_prepare_region(control)) {
                     auto *prepare = simpler::percounter::percounter_region<simpler::percounter::PercounterGraphPrepare>(
                         control, control->graph_prepare_offset
@@ -755,13 +756,6 @@ int32_t AicpuExecutor::snapshot_run_terminal(Runtime *runtime, bool cores_retire
     // read stays and only the verdict is withheld.
     const bool normal_path = cores_retired && normal_path_claims_.load(std::memory_order_acquire) == aicpu_thread_num_;
     const auto selection = run_terminal_select(normal_path, header_status, terminal_);
-    if (selection.verdict == DeviceRunVerdict::Ok) {
-        auto *control = simpler::percounter::percounter_control(runtime);
-        if (control != nullptr && control->calendar_sample_epoch != 0 &&
-            control->calendar_sample_epoch == get_platform_run_result_epoch()) {
-            aicpu_request_success_epoch(&control->calendar_sample_completed_epoch);
-        }
-    }
     terminal_publisher_.take(selection, nullptr, 0);
     return header_status;
 }

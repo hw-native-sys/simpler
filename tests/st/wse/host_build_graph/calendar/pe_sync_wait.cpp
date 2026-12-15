@@ -136,7 +136,7 @@ int main(int argc, char **argv) {
                                     if (event->phase == wse::BarrierEventPhase::RELEASE) ++c.releases;
                                 }};
     execution = wse_create_run_with_gm_windows(
-        &d, core_count, 1, regions, core_count, nullptr, 0, &binding, 3, error, sizeof(error), nullptr, nullptr, 0,
+        &d, core_count, regions, core_count, nullptr, 0, &binding, 3, error, sizeof(error), nullptr, nullptr, 0,
         nullptr, &trace
     );
     if (!execution) {
@@ -150,6 +150,9 @@ int main(int argc, char **argv) {
             results[i] = wse_execute_pe(execution, i);
         });
     };
+    const auto pe_start_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count();
     const size_t last_pe = results.size() - 1;
     for (size_t i = 0; i < last_pe; ++i)
         start(i);
@@ -213,7 +216,7 @@ int main(int argc, char **argv) {
                        release == (sync_start && !fail ? 1u : 0u) && begin == (fail ? 0u : 2u) &&
                        counts.arrivals == (sync_start && !fail ? 8u : 0u) && counts.releases == counts.arrivals;
     const bool captured =
-        fail || wse::write_swimlane_records(argv[2], d, 1, 3, execution, wse_run_events, wse_sync_records);
+        fail || wse::write_swimlane_records(argv[2], d, pe_start_ns, 3, execution, wse_run_events, wse_sync_records);
     wse_destroy_run(execution);
     if (!valid) std::fprintf(stderr, "witness=%d, READY=%u, RELEASE=%u, BEGIN=%u\n", witnessed, ready, release, begin);
     return valid && captured ? 0 : 1;

@@ -284,7 +284,7 @@ TEST_F(SimCallablePoolTest, AThrowingLaunchStillOwnsItsPreparedState) {
     PoolRunner runner;
     Runtime runtime;
     auto prepared =
-        std::make_unique<PoolRunner::PreparedExecution>(NativeRunIdentity{10, 10, 10, 0}, runtime, CallConfig{}, 0);
+        std::make_unique<PoolRunner::PreparedExecution>(NativeRunIdentity{10, 10, 0}, runtime, CallConfig{}, 0);
     auto *original = prepared.get();
     runner.throw_on_launch = true;
     auto outcome = runner.launch_execution(std::move(prepared), LaunchPermit{});
@@ -303,7 +303,7 @@ TEST_F(SimCallablePoolTest, APartialLaunchStopsFurtherAdmission) {
     PoolRunner runner;
     Runtime runtime;
     auto prepared =
-        std::make_unique<PoolRunner::PreparedExecution>(NativeRunIdentity{10, 10, 10, 0}, runtime, CallConfig{}, 0);
+        std::make_unique<PoolRunner::PreparedExecution>(NativeRunIdentity{10, 10, 0}, runtime, CallConfig{}, 0);
     auto *original = prepared.get();
     runner.partial_on_launch = true;
     auto outcome = runner.launch_execution(std::move(prepared), LaunchPermit{});
