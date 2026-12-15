@@ -143,8 +143,7 @@ void gate_sum(unsigned rank, unsigned pe, float *scores, const peer::Group &lane
 //
 // Active implementation: bucket radix-select with 4 cooperating PEs (select_six_radix):
 //   - Distributed sqrtsoftplus: each PE computes its 96-element slice and reuses tile registers.
-//   - 4 PEs cooperate on histogram + cumsum + compact; GMOV provides hardware Core4 rendezvous.
-//   - select_six_scalar remains an inactive comparison/fallback implementation.
+//   - 4 PEs cooperate on histogram + cumsum + compact; TMOV through shared tile registers rendezvous.
 //
 // The pinned source reports 5-15x fewer operations for bucket selection at 384->6 (topk-scalar-vs-tile-radix-gate);
 // this is not a measurement from this migration.
@@ -155,7 +154,7 @@ void gate_select(
     float *scores = score_table + 384 * rank;
     auto &s = *selection;
     auto &rs = *scratch;
-    // Bucket radix-select with 4 cooperating PEs (GMOV synchronization, no block.sync).
+    // Bucket radix-select with 4 cooperating PEs (shared-tile relay, no block.sync).
     gate_math::select_six_radix(scores, bias, s.ids, s.weights, rs, pe);
 }
 
@@ -285,12 +284,19 @@ extern "C" void kernel_entry(int64_t *args) {
     operator_linx::invoke(args, [&] {
         if (entry == 38) gate_partial(rank, pe, x, weight, scores);
         else if (entry == 39 || entry == 139) {
+            constexpr unsigned members = 80, chunks_per_pe = 2 * 384 / 32;
+            const bool gather = entry == 139;
             auto barrier = wse::init_group(args, pe);
             auto lane = peer::mixed_group(
-                reinterpret_cast<uint8_t *>(scores), 8 * 384 * 4, rank, 80, endpoints, device, &barrier
+                reinterpret_cast<uint8_t *>(scores), 8 * 384 * 4, rank, members, endpoints, device, &barrier
             );
-            lane.observations = observation + 80 * pe;
-            gate_sum(rank, pe, scores, lane, entry == 39 ? allreduce::Phase::Reduce : allreduce::Phase::Gather);
+            if (gather || rank < chunks_per_pe) {
+                // Gather only reads owners of the 24 chunks in this PE's score slice.
+                const unsigned sources = gather ? chunks_per_pe : members;
+                lane.observations = observation + sources * pe;
+                __builtin_memset(lane.observations, 0, sources * sizeof(*lane.observations));
+            }
+            gate_sum(rank, pe, scores, lane, gather ? allreduce::Phase::Gather : allreduce::Phase::Reduce);
         } else if (entry == 40) gate_select(rank, pe, scores, bias, selection, scratch);
         else if (entry == 41) {
             if (pe == 0) gate_route(offset[19], slot_meta, table, map, pair, routes, count);

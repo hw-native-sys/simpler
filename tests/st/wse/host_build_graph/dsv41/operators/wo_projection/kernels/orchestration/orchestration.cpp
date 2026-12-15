@@ -8,10 +8,10 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "orchestration_api.h"
+#include "../../../../common/core_map.h"
 #include <vector>
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = 20 * 2 + 3};
+    return {.expected_arg_count = 20 * 2 + 6};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const unsigned phase = args.scalar<unsigned>(0), child = args.scalar<unsigned>(1);
@@ -19,8 +19,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     for (unsigned id = 0; id < 4; ++id) {
         std::vector<wse::GroupMember> members;
         for (unsigned i = 0; i < 20; ++i) {
-            if (4 == 8 && i / 8 != id / 4) continue;
-            members.push_back({device, i, id % 4});
+            members.push_back({device, dsv41::core_at(args, 2, i), id % 4});
         }
         rt_define_wse_group(id, members);
     }
@@ -34,7 +33,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         blocks[i].add_input(args.tensor(2 * i + 1).ref());
         blocks[i].add_inout(args.tensor(2 * 20).ref());
         blocks[i].add_scalar(phase, i * 4 + child, device);
-        launch.placement.emplace_back(i);
+        launch.placement.emplace_back(dsv41::core_at(args, 2, i));
         launch.block_args.push_back(&blocks[i]);
     }
     CoreTaskArgs invocation;

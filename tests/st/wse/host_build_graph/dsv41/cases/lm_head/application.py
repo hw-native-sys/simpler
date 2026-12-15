@@ -14,9 +14,10 @@ from tests.st.wse.host_build_graph.dsv41.cases.lm_head import golden
 cases = ("full_vocabulary",)
 
 
-def example(case, run, compare):
+def example(case, run, compare, *, repetitions=1):
     inputs = golden.make_inputs(case)
     expected = golden.reference(inputs)
-    actual = run(inputs)
-    for name, value in expected.items():
-        compare(actual[name], value, atol=0.002, rtol=0.016, max_nrms=0.008)
+    for _ in range(repetitions):
+        actual = run(inputs)
+        for name, value in expected.items():
+            compare(actual[name], value, atol=0.002, rtol=0.016, max_nrms=0.008)

@@ -63,13 +63,18 @@ def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, prog
             with pytest.raises((ValueError, RuntimeError, IndexError)):
                 memory.get_base_addr(coreid=30)
 
+        handles = compiled.register(worker, [30])
+        config = CallConfig()
+        config.output_prefix = str(work / "capture")
+        config.enable_chip_swimlane = 1
+        binding = publication_handles = None
+
         def run(inputs):
-            binding = program.prepare(worker, inputs, device_ids=device_ids)
-            handles = compiled.register(worker, [30])
-            publication_handles = publisher.register(worker, binding.publication.counts)
-            config = CallConfig()
-            config.output_prefix = str(work / "capture")
-            config.enable_chip_swimlane = 1
+            nonlocal binding, publication_handles
+            # Each submission reuses the same operands with fresh publication dependencies.
+            if binding is None:
+                binding = program.prepare(worker, inputs, device_ids=device_ids)
+                publication_handles = publisher.register(worker, binding.publication.counts)
             worker.submit(lambda orch, _args, _config: binding.launch(orch, handles, publication_handles, config)).wait(
                 timeout=3600
             )
@@ -102,6 +107,5 @@ def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, prog
                 values[width].append(read(worker, binding.fields[rank, "partial"], "bf16", (8, width)))
             return {f"partial_{width}": np.stack(rows) for width, rows in values.items()}
 
-        for _ in range(repetitions):
-            application.example(case, run, compare)
+        application.example(case, run, compare, repetitions=repetitions)
         return dict(case=case, repetitions=repetitions, owners=120, participants_per_device=[30] * 4)

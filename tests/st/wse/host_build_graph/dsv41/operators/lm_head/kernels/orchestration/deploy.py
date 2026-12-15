@@ -40,10 +40,8 @@ class Binding:
 
     def launch(self, orch, handles, publication_handles, config, *, dependencies=()):
         ready = self.publication.launch(orch, publication_handles, config, dependencies=dependencies)
-        for args in self.arguments:
-            for dependency in ready:
-                args.add_dep(dependency)
-        return (orch.submit_next_level_group(handles[30], list(self.arguments), config, workers=list(range(4))),)
+        arguments = [host_binding.invocation_args(blueprint, ready) for blueprint in self.arguments]
+        return (orch.submit_next_level_group(handles[30], arguments, config, workers=list(range(4))),)
 
 
 def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_offset=0x70000000):
@@ -58,13 +56,13 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
         raise ValueError("expected BF16 [vocab,hidden] weight")
     if np.asarray(inputs["x"]).shape != (8, HIDDEN):
         raise ValueError("expected X[8,5120]")
+    placement = tuple((r % 4, r // 4, devices[r % 4]) for r in range(CORES))
     live, writes = [], []
     for rank, width in enumerate(widths):
-        child, core = rank % 4, rank // 4
+        child, core, _ = placement[rank]
         offset = 0x10000
         for name, size in (
             ("source", 8 * HIDDEN * 2),
-            ("offsets", 16 * 8 * 4),
             ("partial", 8 * width * 2),
             ("w", width * HIDDEN * 2),
             ("observations", 4 * 56 + 4 * 32),
@@ -95,18 +93,11 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
             offset += (size + 63) // 64 * 64
     host_binding.validate(memories, devices, live=live, writes=writes)
     fields = {}
-    placement = []
     for rank, width in enumerate(widths):
-        child, core = rank % 4, rank // 4
-        placement.append((child, core, devices[child]))
+        child, core, _ = placement[rank]
         offset = 0x10000
         for name, size, payload in (
             ("source", 8 * HIDDEN * 2, encode_bf16(inputs["x"]) if rank == 0 else None),
-            (
-                "offsets",
-                16 * 8 * 4,
-                (2 * (np.arange(16, dtype="<u4")[:, None] + np.arange(8, dtype="<u4") * width)).tobytes(),
-            ),
             ("partial", 8 * width * 2, None),
             (
                 "w",
@@ -148,10 +139,10 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
     arguments = []
     for child in range(4):
         args = TaskArgs()
-        for rank in range(child, CORES, 4):
+        ranks = range(child, CORES, 4)
+        for rank in ranks:
             for name, tag in (
                 ("source", TensorArgType.INPUT),
-                ("offsets", TensorArgType.INPUT),
                 ("partial", TensorArgType.INOUT),
                 ("w", TensorArgType.INPUT),
             ):
@@ -160,6 +151,8 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
             args.add_tensor(fields[rank, "observations"].tensor(), TensorArgType.INOUT)
         args.add_scalar(30)
         args.add_scalar(child)
+        for word in host_binding.pack_cores(placement[rank][1] for rank in ranks):
+            args.add_scalar(word)
         arguments.append(args)
     return Binding(
         tuple(arguments),
@@ -167,6 +160,6 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
         peers,
         publication,
         widths,
-        tuple(placement),
+        placement,
         publication.next_global_offset,
     )

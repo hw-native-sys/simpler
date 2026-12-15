@@ -57,10 +57,11 @@ def _outputs(deployment):
 def _routes(deployment):
     local = foreign = 0
     for rank in range(80):
-        child, core = deployment.placement[rank]
+        child, _ = deployment.placement[rank]
         binding = deployment.bindings[0]
         table = binding.payloads[child]
         count = len(table) // 32
+        assert count == 64 and len(table) == count * 32
         records = np.frombuffer(
             _read(deployment.worker, deployment.addresses[rank] + L.OBS, 4 * count * 56),
             dtype=np.dtype(
@@ -78,9 +79,13 @@ def _routes(deployment):
             ),
         ).reshape(4, count)
         for pe, row in enumerate(records):
+            if (pe >> 1) != (rank & 1):
+                assert not any(np.any(row[field]) for field in row.dtype.names), (rank, pe)
+                continue
+            column = 32 * (2 * rank + (pe & 1))
             for source, record in enumerate(row):
-                if not record["bytes"]:
-                    continue
+                assert record["relative"] == column * 4, (rank, pe, source)
+                assert record["bytes"] == (7 * 5120 + 32) * 4, (rank, pe, source)
                 endpoint = np.frombuffer(
                     table[source * 32 : (source + 1) * 32],
                     dtype=np.dtype(
@@ -94,7 +99,7 @@ def _routes(deployment):
                     record["device"],
                     record["core"],
                     record["consumer"],
-                    bool(record["foreign"]),
+                    record["foreign"],
                 ) == (
                     endpoint["sram"],
                     endpoint["extent"],

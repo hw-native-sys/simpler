@@ -12,6 +12,18 @@
 import numpy as np
 
 
+def pack_cores(cores):
+    """Pack up to 30 physical core IDs in block order, twelve 5-bit IDs per word."""
+    words = [0, 0, 0]
+    seen = set()
+    for index, core in enumerate(cores):
+        if not 0 <= core < 30 or core in seen:
+            raise ValueError("expected distinct physical cores in [0, 30)")
+        seen.add(core)
+        words[index // 12] |= int(core) << (5 * (index % 12))
+    return words
+
+
 # Host input encoding.
 def bf16_bytes(values):
     """Pack logical floats as little-endian, nearest-even BF16, preserving Inf/NaN."""
@@ -23,7 +35,9 @@ def bf16_bytes(values):
 
 def encode_bf16(values):
     values = np.asarray(values)
-    return values.astype("<u2").tobytes() if values.dtype == np.uint16 else bf16_bytes(values)
+    if values.dtype.kind == "u" and values.dtype.itemsize == 2:
+        return values.astype("<u2", copy=False).tobytes()
+    return bf16_bytes(values)
 
 
 # Live SRAM bounds and overlap validation.
