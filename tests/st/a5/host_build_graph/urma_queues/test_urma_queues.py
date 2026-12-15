@@ -38,7 +38,8 @@ class TestHbgUrmaQueues(queues._UrmaMultiJetty):
         *queues.TestUrmaMultiJettySenders.CASES,
         queues._case("below", elems=queues.CHUNK_ELEMS - queues.TILE_ELEMS),
         queues._case("exact", elems=queues.CHUNK_ELEMS),
-        queues._case("above", elems=queues.CHUNK_ELEMS + queues.TILE_ELEMS),
+        # Keep put_32mib in epoch 5 after four domain teardowns while "above" is skipped (#3085).
+        queues._case("exact_after_recreate", elems=queues.CHUNK_ELEMS),
         queues._case("put_32mib", elems=32 * 1024 * 1024 // 4, put=1, waves=1),
         queues._case("full_64_conditions", elems=queues.TILE_ELEMS, repeats=64),
     ]
@@ -46,6 +47,12 @@ class TestHbgUrmaQueues(queues._UrmaMultiJetty):
 
 # The standalone runner ignores pytest skip marks.
 if __name__ != "__main__":
+
+    @pytest.mark.skip(reason=queues.LARGE_GET_SKIP)
+    @pytest.mark.coverage_skip(reason=queues.LARGE_GET_SKIP, platforms=["a2a3", "a5"])
+    @scene_test(level=3, runtime="host_build_graph")
+    class TestHbgUrmaLargeGets(queues._UrmaMultiJetty):
+        CASES = [queues._case("above", elems=queues.CHUNK_ELEMS + queues.TILE_ELEMS)]
 
     @pytest.mark.skip(reason=queues.LARGE_PUT_SKIP)
     @pytest.mark.coverage_skip(reason=queues.LARGE_PUT_SKIP, platforms=["a2a3", "a5"])

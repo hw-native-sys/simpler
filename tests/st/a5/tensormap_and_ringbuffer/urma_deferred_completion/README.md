@@ -72,6 +72,7 @@ task-submit --device auto --device-num 3 --timeout 1800 --max-time 1800 \
 `TestUrmaChunkedFetch` is temporarily skipped after a device scheduler timeout in
 [CI run 41609948645](https://github.com/hw-native-sys/simpler/actions/runs/41609948645).
 `TestUrmaChunkedPut` is skipped pending [#3085](https://github.com/hw-native-sys/simpler/issues/3085).
+The standalone runner also omits both chunked cases.
 Check the build's ISA revision against `pto_isa.pin` and retain the build log
 and pytest output, including each resource child result. Device logs remain
 under `outputs/urma/`.
