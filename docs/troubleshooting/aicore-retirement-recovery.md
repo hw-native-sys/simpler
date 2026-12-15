@@ -13,7 +13,8 @@ device recovery.
 `platform_retire_aicore_group` (after opening/signaling register windows) and
 `platform_retire_calendar_handshake_group` (awaiting self-retiring workers or
 after the caller publishes EXIT on the lifecycle slot) sweep the claimed group
-against one shared deadline.
+against one shared deadline (with dynamically enrolled A2/A3 TMR cooperative
+donor batches keeping their own per-batch exit deadlines within the sweep).
 A Core not acknowledged by that sweep remains unreleased (and unclosed on
 register paths). The helper returns failure and the scheduler's exclusive claim
 remains consumed. A matching ACK written after the helper returns does not

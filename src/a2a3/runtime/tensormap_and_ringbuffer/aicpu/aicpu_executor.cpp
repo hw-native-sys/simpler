@@ -972,7 +972,7 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
         }
     }
 
-    // Scheduler thread (orchestrator thread skips dispatch and exits after orchestration)
+    // Scheduler thread (orchestrator thread skips dispatch and joins teardown via shutdown())
     if (!sched_ctx_.is_completed() && thread_idx < sched_thread_num_) {
         // Device orchestration: wait for the primary orchestrator to initialize the SM header
         while (!runtime_init_ready_.load(std::memory_order_acquire)) {
@@ -986,7 +986,6 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
             // one that reports the failure.
             normal_path = false;
         } else {
-            sched_ctx_.bind_runtime(rt);
             if (serial_orch_sched_) {
                 sched_ctx_.wait_for_orchestration_done_before_dispatch(runtime, thread_idx);
             }
@@ -1007,7 +1006,7 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
     // to reach it — which is why a failed run_orchestration reports back here
     // instead of returning out of run(). A worker whose gate was never released
     // would spin until the op-execute timeout.
-    // platform_retire_aicore_group claims per core, so a concurrent
+    // SchedulerContext::retire_cores claims per core, so a concurrent
     // emergency_shutdown sweep and this call retire each core exactly once.
     int32_t shutdown_rc = sched_ctx_.shutdown(thread_idx, runtime);
     // Both outcomes reach the terminal record before this thread's arrival, and
@@ -1119,18 +1118,19 @@ void AicpuExecutor::reset_entry_state() {
     // Only invocation-private coordination is reset. The terminal publisher
     // and resource owners remain valid through teardown and publication.
     completion_gate_.reset();
-    runtime_init_ready_.store(false, std::memory_order_release);
+    runtime_init_ready_.store(false, std::memory_order_relaxed);
     terminal_.reset();
-    normal_path_claims_.store(0, std::memory_order_release);
+    normal_path_claims_.store(0, std::memory_order_relaxed);
     aicpu_thread_num_ = 0;
     sched_thread_num_ = 0;
     serial_orch_sched_ = false;
-    init_done_.store(false, std::memory_order_release);
-    init_failed_.store(false, std::memory_order_release);
-    hs_setup_done_.store(false, std::memory_order_release);
-    hs_arrived_.store(0, std::memory_order_release);
-    hs_thread_seq_.store(0, std::memory_order_release);
-    thread_idx_.store(0, std::memory_order_release);
+    init_done_.store(false, std::memory_order_relaxed);
+    init_failed_.store(false, std::memory_order_relaxed);
+    hs_setup_done_.store(false, std::memory_order_relaxed);
+    hs_arrived_.store(0, std::memory_order_relaxed);
+    hs_thread_seq_.store(0, std::memory_order_relaxed);
+    thread_idx_.store(0, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
 }
 
 void AicpuExecutor::deinit(Runtime *runtime) {
@@ -1242,10 +1242,10 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
 
     // PostOrch measures only the real teardown (deinit), and only on the last
     // thread to finish. Stamping it on every thread would let an orchestrator
-    // thread that finished early (it submits then returns while the scheduler
-    // threads are still draining) open the window at its early exit, so the
-    // cross-thread max(end)-min(start) reduction would absorb the orch-waits-for-
-    // sched overlap into post_orch — inflating it well past the actual teardown.
+    // thread that finishes early (e.g. when cooperative retirement is inactive
+    // or all schedulers finish ahead of it) open the window at its early exit, so
+    // the cross-thread max(end)-min(start) reduction would absorb the wait/
+    // retirement overlap into post_orch — inflating it past the actual teardown.
     // read_runtime_status is two atomic loads every thread needs, so it
     // stays outside the scope.
     int32_t runtime_rc = read_runtime_status(runtime);

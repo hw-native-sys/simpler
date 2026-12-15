@@ -282,7 +282,8 @@ See the completion and dispatch sources above and [A5 orchestration][a5-orch].
 ### Normal and fatal AICore retirement
 
 Both runtimes use a dedicated fatal latch, per-core retirement ownership,
-grouped EXIT signaling with a shared ACK deadline and an isolated GM return
+grouped EXIT signaling with a shared ACK deadline (or per-batch deadlines for
+dynamically enrolled A2/A3 TMR cooperative donor sets) and an isolated GM return
 gate. AICore waits for that gate before returning. An unacknowledged core
 remains unreleased and requires host recovery.
 

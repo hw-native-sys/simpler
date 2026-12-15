@@ -101,9 +101,19 @@ public:
     // Main scheduler thread entry: poll completion + dispatch ready tasks.
     int32_t resolve_and_dispatch(Runtime *runtime, int32_t thread_idx);
 
-    // Retire the cores this thread owns, on its way out of resolve_and_dispatch.
-    // Orchestrator threads own none and no-op. Runs before the completion
-    // latch, so no run() exit path can leave a worker blocked on its gate.
+    // Retire the cores this thread owns on its way out of resolve_and_dispatch.
+    // On decoupled 4-thread / 72-core runs, when all three schedulers donate
+    // before an abort is latched, each scheduler retires 18 cores while the idle
+    // orchestrator thread (thread_idx == 3) streamingly adopts and retires 6
+    // donated cores per scheduler, with active waits enrolling subsequent donors
+    // dynamically under their own per-batch exit deadlines (already-donated sets
+    // remain owned by the assistant). If pre-runtime failure, fatal shutdown,
+    // watchdog timeout (`SCHEDULER_TIMEOUT_CYCLES` / `scheduler_timeout_ms`), or
+    // abort occurs before donation in shutdown(), each scheduler falls back to
+    // retiring all 24 cores (no error latched for watchdog alone); handshake or
+    // init failures return early from init() via abort_and_shutdown() and leave
+    // initialized/late-publishing cores to the emergency sweep and READY. Runs
+    // before the completion latch, so no run() exit path leaves workers stuck.
     int32_t shutdown(int32_t thread_idx, Runtime *runtime);
 
     // Final consumers read this after every participant has joined. A zero
@@ -118,23 +128,15 @@ public:
             retirement_error_.load(std::memory_order_acquire) != 0) {
             return false;
         }
-        for (int32_t i = 0; i < cores_total_num_; ++i) {
-            if ((__atomic_load_n(&retirement_state_[i], __ATOMIC_ACQUIRE) & RETIREMENT_STATE_MASK) !=
-                RETIREMENT_STATE_MASK) {
-                return false;
-            }
-        }
-        return true;
+        return released_clean_count_.load(std::memory_order_acquire) == cores_total_num_;
     }
     // Only the last participant may call this, after all producers joined.
     void drain_cancelled_run(uint64_t deadline, KernelErrorCleanup &result);
 
     // Run all post-orchestration scheduler bookkeeping:
-    //  - publishes core assignments to the perf collector (SIMPLER_DFX)
     //  - latches submitted task count from shared memory
     //  - folds inline_completed_tasks into completed_tasks_
-    //  - flips orchestrator_done_ and triggers core transition
-    //    (skipped on fatal error — emergency_shutdown runs instead)
+    //  - flips orchestrator_done_ before running emergency_shutdown() on fatal orch_error_code
     // Callers must invoke rt_orchestration_done(rt) before this — that
     // step belongs to the orchestrator lifecycle, not the scheduler.
     void on_orchestration_done(Runtime *runtime, RuntimeContext *rt, int32_t thread_idx, int32_t total_tasks);
@@ -167,12 +169,17 @@ private:
     // --- Scheduler binding & per-core runtime state ---
     alignas(64) SchedulerState *sched_{nullptr};
     RuntimeContext *rt_{nullptr};
+    std::atomic<bool> runtime_bound_{false};
 
     // Per-core execution state, indexed by core_id (= worker_id)
-    CoreExecState core_exec_states_[RUNTIME_MAX_WORKER];
+    CoreExecState core_exec_states_[RUNTIME_MAX_WORKER]{};
 
     // Cluster-ordered core trackers, one per scheduler thread
     CoreTracker core_trackers_[MAX_AICPU_THREADS];
+    // Published with release ordering once a thread's core_id_map_ and masks
+    // are completely populated so cross-thread emergency diagnostics never read
+    // retained slots from a prior generation mid-initialization.
+    std::atomic<bool> tracker_ready_[MAX_AICPU_THREADS]{};
 
     // early_dispatch_shape's batch-pop scratch, one set per scheduler thread. The
     // two arrays are indexed in lockstep: task_id_snapshots[i] is the tag batch[i]
@@ -215,7 +222,8 @@ private:
     // Device orchestration: set by last orchestrator when graph is built; schedulers poll it.
     std::atomic<bool> orchestrator_done_{false};
     std::atomic<bool> completed_{false};
-    std::atomic<bool> fatal_shutdown_started_{false};
+    std::atomic<bool> clean_dispatch_completed_{false};
+    alignas(64) std::atomic<bool> fatal_shutdown_started_{false};
     // A timeout publisher reserves the shutdown path before publishing code 100.
     // Only a scheduler can finish that path, after capturing its running outputs.
     enum class ShutdownPath : uint8_t { Open, PublishingTimeout, SchedulerTimeout, Retiring };
@@ -225,14 +233,30 @@ private:
     // the operation adding the second claim bit owns the core's window and return gate.
     // RELEASED follows clean-invalidation of the report and gate. On normal
     // retirement no AICPU thread may touch either line again during this run.
-    // Indexed by core id and reset before handshake in each generation.
+    // Stored per core inside CoreExecState::retirement_state and reset before
+    // handshake in each generation.
     enum class RetirementBit : uint8_t { Ready, Requested, Released, Count };
     static constexpr uint8_t RETIREMENT_READY = 1u << static_cast<uint8_t>(RetirementBit::Ready);
     static constexpr uint8_t RETIREMENT_REQUESTED = 1u << static_cast<uint8_t>(RetirementBit::Requested);
     static constexpr uint8_t RETIREMENT_RELEASED = 1u << static_cast<uint8_t>(RetirementBit::Released);
     static constexpr uint8_t RETIREMENT_STATE_MASK = (1u << static_cast<uint8_t>(RetirementBit::Count)) - 1u;
-    uint8_t retirement_state_[PLATFORM_MAX_CORES]{};
     std::atomic<int32_t> retirement_error_{0};
+    // Count of active workers clean-invalidated and published RELEASED in this run.
+    alignas(64) std::atomic<int32_t> released_clean_count_{0};
+
+    // Cooperative 4x18 teardown constants for decoupled 4-thread / 72-core runs.
+    // Bits 0..2 publish scheduler readiness to donate cores [18..23]; bit 3 is
+    // set by the orchestrator on abort so handoff linearizes without orphans.
+    static constexpr int32_t kOrchAssistThreads = 4;
+    static constexpr int32_t kOrchAssistSchedThreads = 3;
+    static constexpr int32_t kOrchAssistCoresPerSched = 24;
+    static constexpr int32_t kOrchAssistSchedOwnCores = 18;
+    static constexpr int32_t kOrchAssistDonatedCores = kOrchAssistCoresPerSched - kOrchAssistSchedOwnCores;
+    static constexpr uint32_t kOrchAssistAllSchedMask = (1u << kOrchAssistSchedThreads) - 1u;
+    static constexpr uint32_t kOrchAssistAbortedBit = 1u << kOrchAssistSchedThreads;
+
+    alignas(64) std::atomic<uint32_t> sched_retire_ready_mask_{0};
+    bool orch_retire_assist_{false};
     // The active callable's registration-owned object-address table and the
     // number of entries it holds, both bound from the descriptor in the cold
     // path. The table is in the callable's registration block, not in the
@@ -290,12 +314,33 @@ private:
 #endif
     // Request the named cores; an unpublished core is retired by its publisher.
     // The second-bit winner alone reads execution state and manages the window.
-    int32_t retire_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num);
+    struct DonatedEnrollContext;
+    int32_t retire_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num, bool wave_close = false);
     void publish_retirement_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num);
     void publish_all_retirement_cores(Runtime *runtime);
     void publish_retirement_group(Runtime *runtime, int32_t owner_thread);
-    int32_t retire_claimed_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num);
+    int32_t retire_claimed_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num, bool wave_close = false);
+    int32_t retire_claimed_targets(
+        Runtime *runtime, int32_t *claimed_ids, AicoreExitTarget *targets, size_t count, AicoreExitReadiness readiness
+    );
     int32_t retire_all_cores(Runtime *runtime);
+    size_t claim_donated_mask(
+        uint32_t mask, uint32_t &adopted_mask, int32_t *out_claimed_ids, AicoreExitTarget *out_targets,
+        Runtime *runtime, size_t max_add
+    );
+    static size_t poll_donated_enrollment(
+        void *context, AicoreExitTarget *targets, size_t cur_count, size_t max_add, bool closing,
+        AicoreExitEnrollOut *out
+    );
+    int32_t assist_retire_donated_cores(Runtime *runtime);
+    int32_t
+    retire_donated_batch(Runtime *runtime, uint32_t mask, uint32_t &adopted_mask, bool wave_close, bool &abort_latched);
+    __attribute__((noinline, cold)) void handle_assist_abort(Runtime *runtime, uint32_t &adopted_mask, int32_t &rc);
+    bool is_aborting_shutdown() const;
+    bool can_use_wave_close() const;
+#if SIMPLER_DFX
+    void publish_chip_swimlane_core_assignments();
+#endif
     void emergency_shutdown(
         Runtime *runtime, int32_t thread_idx = -1, int32_t idle_iterations = 0, int32_t last_progress = 0
     );

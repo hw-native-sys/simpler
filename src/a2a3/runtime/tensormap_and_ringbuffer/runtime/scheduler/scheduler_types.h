@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "common/core_type.h"
 #include "common/platform_config.h"
@@ -98,7 +99,10 @@ struct alignas(64) CoreExecState {
     uint32_t dispatch_seq;                  // offset 32: monotonic dispatch counter
     SubtaskSlot running_subslot;            // offset 36: which subtask slot is running
     SubtaskSlot pending_subslot;            // offset 37: which subtask slot is pending
-    uint8_t pad0_[2];                       // offset 38: alignment padding
+    // Atomic per-core retirement claim/release bits; isolated on this core's
+    // cache line to eliminate cross-core false sharing during parallel teardown.
+    uint8_t retirement_state;  // offset 38: atomic per-core retirement bits
+    uint8_t pad0_;             // offset 39: alignment padding
     // Precomputed COND register pointer; resolved once in handshake so the
     // hot completion poll does a single volatile load instead of recomputing
     // reg_base + reg_offset(COND) on every iteration.
@@ -116,6 +120,8 @@ struct alignas(64) CoreExecState {
 #endif
 };
 static_assert(sizeof(CoreExecState) == 64, "CoreExecState must occupy exactly one cache line");
+static_assert(offsetof(CoreExecState, retirement_state) == 38, "retirement_state must occupy offset 38");
+static_assert(std::is_trivially_copyable_v<CoreExecState>, "CoreExecState must remain trivially copyable");
 
 // =============================================================================
 // CoreTracker: cluster-based bitmask tracker for idle/running core state.
@@ -486,7 +492,7 @@ public:
     int32_t core_num() const { return cluster_count_ * PLATFORM_CORES_PER_BLOCKDIM; }
 
 private:
-    int32_t cluster_count_;
+    int32_t cluster_count_{0};
     BitStates aic_mask_;
     BitStates aiv_mask_;
     BitStates core_states_;

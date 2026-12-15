@@ -36,7 +36,7 @@ Legacy per-task submit (`kernel_id + worker_type`) cannot express atomic co-disp
 
 Design must preserve the current main runtime architecture:
 
-1. Executor threading split (orchestrator thread vs scheduler threads); the orchestrator thread exits after the task graph is built while scheduler threads dispatch to completion.
+1. Executor threading split (orchestrator thread vs scheduler threads); the orchestrator thread builds the task graph and either exits or assists cooperative AICore retirement on decoupled 4-thread / 72-core runs while scheduler threads dispatch to completion.
 2. Shared-memory hot/cold split (`TaskDescriptor` hot + `TaskPayload` cold).
 
 ## 5. Terminology

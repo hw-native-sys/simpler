@@ -70,6 +70,7 @@ LoopAction SchedulerContext::handle_orchestrator_exit(
     // orchestrator_done_ publishes the final task count, including zero.
     task_count = total_tasks_;
     if (completed_tasks_.load(std::memory_order_relaxed) >= task_count) {
+        clean_dispatch_completed_.store(true, std::memory_order_release);
         completed_.store(true, std::memory_order_release);
         LOG_INFO(
             "Thread %d: completed tasks %d/%d", thread_idx, completed_tasks_.load(std::memory_order_relaxed), task_count
@@ -160,6 +161,13 @@ void format_core_status(
         kernel = core_state->running_slot_state->task->kernel_id[subslot];
         task_id = core_state->running_slot_state->task->task_id;
     }
+    if (reg_addr_for_cond == 0) {
+        snprintf(
+            buf, buf_size, "core%d(busy kernel=%d task=0x%" PRIx64 " cond_reg=unmapped)", core_id, kernel,
+            TaskId::to_uint64(task_id)
+        );
+        return;
+    }
     uint64_t cond_reg = read_reg(reg_addr_for_cond, RegId::COND);
     int32_t hw_state = EXTRACT_TASK_STATE(cond_reg);
     const char *cond_reg_state_str = (hw_state == TASK_ACK_STATE) ? "ack" : "fin";
@@ -183,6 +191,7 @@ void format_core_status(
 
 int32_t SchedulerContext::find_core_owner_thread(int32_t core_id) const {
     for (int32_t t = 0; t < aicpu_thread_num_; t++) {
+        if (!tracker_ready_[t].load(std::memory_order_acquire)) continue;
         const int32_t *ids = core_trackers_[t].core_ids();
         int32_t n = core_trackers_[t].core_num();
         for (int32_t i = 0; i < n; i++) {
@@ -193,6 +202,10 @@ int32_t SchedulerContext::find_core_owner_thread(int32_t core_id) const {
 }
 
 bool SchedulerContext::self_owns_running_task(int32_t thread_idx) const {
+    if (thread_idx < 0 || thread_idx >= MAX_AICPU_THREADS ||
+        !tracker_ready_[thread_idx].load(std::memory_order_acquire)) {
+        return false;
+    }
     const int32_t *cores = core_trackers_[thread_idx].core_ids();
     int32_t core_num = core_trackers_[thread_idx].core_num();
     for (int32_t i = 0; i < core_num; i++) {
@@ -222,6 +235,7 @@ bool SchedulerContext::no_thread_owns_running_task() const {
 
 void SchedulerContext::log_owned_dispatch_records(int32_t thread_idx, StallDumpReport report) {
     if (thread_idx < 0 || thread_idx >= active_sched_threads_) return;
+    if (!tracker_ready_[thread_idx].load(std::memory_order_acquire)) return;
     const CoreTracker &tracker = core_trackers_[thread_idx];
     STALL_DUMP_LOG(
         report, "[STALL thread=%d] publication_records=owner_local implicit_wait_metadata=unavailable", thread_idx
@@ -344,6 +358,10 @@ void SchedulerContext::log_global_stall_diagnostics(
 }
 
 void SchedulerContext::log_stall_diagnostics(int32_t thread_idx, int32_t idle_iterations, StallDumpReport report) {
+    if (thread_idx < 0 || thread_idx >= MAX_AICPU_THREADS ||
+        !tracker_ready_[thread_idx].load(std::memory_order_acquire)) {
+        return;
+    }
     if (report == StallDumpReport::Periodic) log_owned_dispatch_records(thread_idx, report);
     CoreTracker &tracker = core_trackers_[thread_idx];
 
@@ -389,7 +407,7 @@ void SchedulerContext::log_shutdown_stall_snapshot(
         "dumping all scheduler threads for stall diagnosis",
         trigger_thread_idx, reason, trigger_idle_iterations
     );
-    if (sched_ == nullptr) {
+    if (!runtime_bound_.load(std::memory_order_acquire) || sched_ == nullptr) {
         LOG_WARN(
             "[SHUTDOWN_SNAPSHOT trigger_thread=%d reason=%s] scheduler runtime is not bound; "
             "skipping stall diagnostics",
@@ -697,10 +715,34 @@ void SchedulerContext::log_chip_swimlane_summary(int32_t thread_idx, [[maybe_unu
 // same core. Emergency shutdown sweeps the whole table and claims per core, so
 // a core is retired exactly once no matter which path reaches it first.
 // =============================================================================
+bool SchedulerContext::is_aborting_shutdown() const {
+    if (fatal_shutdown_started_.load(std::memory_order_acquire) || handshake_failed_.load(std::memory_order_acquire) ||
+        retirement_error_.load(std::memory_order_acquire) != 0) {
+        return true;
+    }
+    if (runtime_bound_.load(std::memory_order_acquire) && sched_ != nullptr && sched_->sm_header != nullptr) {
+        if (sched_->sm_header->sched_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE ||
+            sched_->sm_header->orch_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SchedulerContext::can_use_wave_close() const {
+    return clean_dispatch_completed_.load(std::memory_order_acquire) && !is_aborting_shutdown();
+}
+
 int32_t SchedulerContext::shutdown(int32_t thread_idx, Runtime *runtime) {
     const int32_t *cores = core_trackers_[thread_idx].core_ids();
     const int32_t core_num = core_trackers_[thread_idx].core_num();
-    if (core_num == 0) return retirement_error();  // orchestrator threads own no core
+    if (core_num == 0) {
+        if (orch_retire_assist_ && thread_idx == kOrchAssistSchedThreads && runtime != nullptr &&
+            runtime_bound_.load(std::memory_order_acquire)) {
+            return assist_retire_donated_cores(runtime);
+        }
+        return retirement_error();  // orchestrator threads own no core
+    }
 
     // A peer can leave dispatch as soon as completion is published. Its own
     // retirement must not signal a running core while the winner captures it.
@@ -722,12 +764,192 @@ int32_t SchedulerContext::shutdown(int32_t thread_idx, Runtime *runtime) {
         pmu_aicpu_finalize(cores, core_num);
     }
 #endif
-    LOG_INFO("Thread %d: retiring %d cores", thread_idx, core_num);
-    const int32_t rc = retire_cores(runtime, cores, core_num);
+    const bool aborting = is_aborting_shutdown();
+    bool wave_close = can_use_wave_close();
+    int32_t retire_num = core_num;
+    if (orch_retire_assist_ && thread_idx >= 0 && thread_idx < kOrchAssistSchedThreads &&
+        core_num == kOrchAssistCoresPerSched && runtime_bound_.load(std::memory_order_acquire) && !aborting) {
+        const uint32_t prev =
+            sched_retire_ready_mask_.fetch_or(1u << static_cast<uint32_t>(thread_idx), std::memory_order_acq_rel);
+        if ((prev & kOrchAssistAbortedBit) == 0) {
+            retire_num = kOrchAssistSchedOwnCores;
+        } else {
+            wave_close = false;
+        }
+    }
+    LOG_INFO("Thread %d: retiring %d cores", thread_idx, retire_num);
+    const int32_t rc = retire_cores(runtime, cores, retire_num, wave_close);
     return rc != 0 ? rc : retirement_error();
 }
 
-int32_t SchedulerContext::retire_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num) {
+struct SchedulerContext::DonatedEnrollContext {
+    SchedulerContext *self;
+    Runtime *runtime;
+    int32_t *claimed_ids;
+    uint32_t &adopted_mask;
+    bool &abort_latched;
+};
+
+size_t SchedulerContext::claim_donated_mask(
+    uint32_t mask, uint32_t &adopted_mask, int32_t *out_claimed_ids, AicoreExitTarget *out_targets, Runtime *runtime,
+    size_t max_add
+) {
+    size_t added = 0;
+    while (mask != 0) {
+        if (max_add - added < static_cast<size_t>(kOrchAssistDonatedCores)) break;
+        const int32_t s = __builtin_ctz(mask);
+        mask &= mask - 1u;
+        adopted_mask |= (1u << static_cast<uint32_t>(s));
+        if (s < kOrchAssistSchedThreads && core_trackers_[s].core_num() == kOrchAssistCoresPerSched) {
+            const int32_t *sc = core_trackers_[s].core_ids();
+            for (int32_t i = kOrchAssistSchedOwnCores; i < kOrchAssistCoresPerSched; ++i) {
+                const int32_t core_id = sc[i];
+                if (core_id < 0 || core_id >= cores_total_num_) continue;
+                const uint64_t reg_addr = core_exec_states_[core_id].reg_addr;
+                if (reg_addr == 0) continue;
+                if (__atomic_fetch_or(
+                        &core_exec_states_[core_id].retirement_state, RETIREMENT_REQUESTED, __ATOMIC_ACQ_REL
+                    ) != RETIREMENT_READY) {
+                    continue;
+                }
+                out_claimed_ids[added] = core_id;
+                out_targets[added] = {
+                    reg_addr, &runtime->get_teardown_gates()[core_id], &runtime->get_workers()[core_id].exit_ack
+                };
+                ++added;
+            }
+        }
+    }
+    return added;
+}
+
+size_t SchedulerContext::poll_donated_enrollment(
+    void *context, AicoreExitTarget *targets, size_t cur_count, size_t max_add, bool closing, AicoreExitEnrollOut *out
+) {
+    auto *ctx = static_cast<DonatedEnrollContext *>(context);
+    if (ctx->abort_latched) {
+        if (out != nullptr) out->stop_enroll = true;
+        return 0;
+    }
+    SchedulerContext *self = ctx->self;
+    uint32_t pending =
+        (self->sched_retire_ready_mask_.load(std::memory_order_acquire) & kOrchAssistAllSchedMask) & ~ctx->adopted_mask;
+    if (closing || self->is_aborting_shutdown()) {
+        ctx->abort_latched = true;
+        if (out != nullptr) {
+            out->stop_wave_close = true;
+            out->stop_enroll = true;
+        }
+        const uint32_t final_mask =
+            self->sched_retire_ready_mask_.fetch_or(kOrchAssistAbortedBit, std::memory_order_acq_rel);
+        pending |= (final_mask & kOrchAssistAllSchedMask) & ~ctx->adopted_mask;
+    }
+    if (pending == 0) {
+        if (ctx->adopted_mask == kOrchAssistAllSchedMask && out != nullptr) out->stop_enroll = true;
+        return 0;
+    }
+    const size_t added = self->claim_donated_mask(
+        pending, ctx->adopted_mask, ctx->claimed_ids + cur_count, targets + cur_count, ctx->runtime, max_add
+    );
+    if (added > 0 && out != nullptr) {
+        out->added_deadline = platform_aicore_exit_deadline();
+    }
+    if (ctx->adopted_mask == kOrchAssistAllSchedMask && out != nullptr) {
+        out->stop_enroll = true;
+    }
+    return added;
+}
+
+int32_t SchedulerContext::retire_donated_batch(
+    Runtime *runtime, uint32_t mask, uint32_t &adopted_mask, bool wave_close, bool &abort_latched
+) {
+    static constexpr size_t kMaxDonatedCores =
+        static_cast<size_t>(kOrchAssistSchedThreads) * static_cast<size_t>(kOrchAssistDonatedCores);
+    int32_t claimed_ids[kMaxDonatedCores];
+    AicoreExitTarget targets[kMaxDonatedCores];
+    size_t count = claim_donated_mask(mask, adopted_mask, claimed_ids, targets, runtime, kMaxDonatedCores);
+    if (count == 0) return 0;
+
+    DonatedEnrollContext enroll_ctx{this, runtime, claimed_ids, adopted_mask, abort_latched};
+    AicoreExitReadiness readiness;
+    readiness.wave_close = wave_close && can_use_wave_close();
+    if (!abort_latched && adopted_mask != kOrchAssistAllSchedMask) {
+        readiness.enroll = {&enroll_ctx, &SchedulerContext::poll_donated_enrollment, targets, kMaxDonatedCores, &count};
+    }
+    return retire_claimed_targets(runtime, claimed_ids, targets, count, readiness);
+}
+
+__attribute__((noinline, cold)) void
+SchedulerContext::handle_assist_abort(Runtime *runtime, uint32_t &adopted_mask, int32_t &rc) {
+    const uint32_t final_mask = sched_retire_ready_mask_.fetch_or(kOrchAssistAbortedBit, std::memory_order_acq_rel);
+    const uint32_t stragglers = (final_mask & kOrchAssistAllSchedMask) & ~adopted_mask;
+    if (stragglers != 0) {
+        bool abort_latched = true;
+        const int32_t batch_rc = retire_donated_batch(runtime, stragglers, adopted_mask, false, abort_latched);
+        if (batch_rc != 0 && rc == 0) rc = batch_rc;
+    }
+}
+
+int32_t SchedulerContext::assist_retire_donated_cores(Runtime *runtime) {
+    uint64_t wait_budget_cycles = SCHEDULER_TIMEOUT_CYCLES;
+    const int32_t timeout_ms_override = get_scheduler_timeout_ms();
+    if (timeout_ms_override > 0) {
+        wait_budget_cycles = static_cast<uint64_t>(timeout_ms_override) * (PLATFORM_PROF_SYS_CNT_FREQ / 1000);
+    }
+    uint64_t last_progress_ts = get_sys_cnt_aicpu();
+    int32_t last_completed_tasks = completed_tasks_.load(std::memory_order_relaxed);
+    uint32_t timeout_check_countdown = FATAL_ERROR_CHECK_INTERVAL;
+
+    uint32_t adopted_mask = 0;
+    int32_t rc = 0;
+    bool abort_latched = false;
+    while (adopted_mask != kOrchAssistAllSchedMask) {
+        const uint32_t ready = sched_retire_ready_mask_.load(std::memory_order_acquire);
+        const uint32_t pending = (ready & kOrchAssistAllSchedMask) & ~adopted_mask;
+        if (pending != 0) {
+            const int32_t batch_rc =
+                retire_donated_batch(runtime, pending, adopted_mask, can_use_wave_close(), abort_latched);
+            if (batch_rc != 0 && rc == 0) rc = batch_rc;
+            if (batch_rc != 0) {
+                if (!abort_latched) {
+                    abort_latched = true;
+                    handle_assist_abort(runtime, adopted_mask, rc);
+                }
+                break;
+            }
+            if (abort_latched) break;
+            last_progress_ts = get_sys_cnt_aicpu();
+            last_completed_tasks = completed_tasks_.load(std::memory_order_relaxed);
+            timeout_check_countdown = FATAL_ERROR_CHECK_INTERVAL;
+            continue;
+        }
+        if (is_aborting_shutdown()) {
+            handle_assist_abort(runtime, adopted_mask, rc);
+            break;
+        }
+        if (--timeout_check_countdown == 0) {
+            timeout_check_countdown = FATAL_ERROR_CHECK_INTERVAL;
+            const uint64_t now = get_sys_cnt_aicpu();
+            const int32_t cur_completed = completed_tasks_.load(std::memory_order_relaxed);
+            if (cur_completed != last_completed_tasks) {
+                last_completed_tasks = cur_completed;
+                last_progress_ts = now;
+            } else if (now > last_progress_ts && (now - last_progress_ts) > wait_budget_cycles) {
+                LOG_WARN(
+                    "Thread %d: cooperative retirement assist wait exceeded budget "
+                    "(adopted_mask=0x%x, ready_mask=0x%x); falling back to per-scheduler retirement",
+                    kOrchAssistSchedThreads, adopted_mask, ready
+                );
+                handle_assist_abort(runtime, adopted_mask, rc);
+                break;
+            }
+        }
+        SPIN_WAIT_HINT();
+    }
+    return rc != 0 ? rc : retirement_error();
+}
+
+int32_t SchedulerContext::retire_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num, bool wave_close) {
     int32_t claimed_ids[PLATFORM_MAX_CORES];
     int32_t count = 0;
     for (int32_t i = 0; i < core_num; ++i) {
@@ -735,12 +957,12 @@ int32_t SchedulerContext::retire_cores(Runtime *runtime, const int32_t *core_ids
         if (core_id < 0 || core_id >= cores_total_num_) continue;
         // An early request remains pending. Only the operation adding the
         // second bit owns retirement; acquire observes the publisher's state.
-        if (__atomic_fetch_or(&retirement_state_[core_id], RETIREMENT_REQUESTED, __ATOMIC_ACQ_REL) ==
+        if (__atomic_fetch_or(&core_exec_states_[core_id].retirement_state, RETIREMENT_REQUESTED, __ATOMIC_ACQ_REL) ==
             RETIREMENT_READY) {
             claimed_ids[count++] = core_id;
         }
     }
-    return retire_claimed_cores(runtime, claimed_ids, count);
+    return retire_claimed_cores(runtime, claimed_ids, count, wave_close);
 }
 
 void SchedulerContext::publish_retirement_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num) {
@@ -752,7 +974,7 @@ void SchedulerContext::publish_retirement_cores(Runtime *runtime, const int32_t 
         // them until READY. Unmapped cores stay unpublished for host recovery.
         if (core_id < 0 || core_id >= cores_total_num_) continue;
         if (core_exec_states_[core_id].reg_addr == 0) continue;
-        if (__atomic_fetch_or(&retirement_state_[core_id], RETIREMENT_READY, __ATOMIC_ACQ_REL) ==
+        if (__atomic_fetch_or(&core_exec_states_[core_id].retirement_state, RETIREMENT_READY, __ATOMIC_ACQ_REL) ==
             RETIREMENT_REQUESTED) {
             claimed_ids[count++] = core_id;
         }
@@ -781,7 +1003,27 @@ void SchedulerContext::publish_retirement_group(Runtime *runtime, int32_t owner_
     publish_retirement_cores(runtime, ids, count);
 }
 
-int32_t SchedulerContext::retire_claimed_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num) {
+__attribute__((noinline, cold)) static void record_retirement_failure(
+    std::atomic<int32_t> &retirement_error, int32_t rc, const int32_t *claimed_ids, const AicoreExitTarget *targets,
+    const bool *released, size_t count
+) {
+    int32_t expected = 0;
+    retirement_error.compare_exchange_strong(expected, rc, std::memory_order_acq_rel);
+    // Naming the cores is the only signal an unreleased worker leaves: it
+    // spins on a gate it cannot log about, and the host sees just a stream
+    // timeout. See docs/troubleshooting/a2a3-worker-retirement.md.
+    for (size_t i = 0; i < count; ++i) {
+        if (!released[i]) {
+            LOG_ERROR(
+                "AICore retirement: core %d not released (COND=0x%llx); worker stays blocked", claimed_ids[i],
+                static_cast<unsigned long long>(read_reg(targets[i].reg_addr, RegId::COND))
+            );
+        }
+    }
+}
+
+int32_t
+SchedulerContext::retire_claimed_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num, bool wave_close) {
     AicoreExitTarget targets[PLATFORM_MAX_CORES];
     int32_t claimed_ids[PLATFORM_MAX_CORES];
     size_t count = 0;
@@ -796,13 +1038,55 @@ int32_t SchedulerContext::retire_claimed_cores(Runtime *runtime, const int32_t *
     }
     if (count == 0) return 0;
 
+    AicoreExitReadiness readiness;
+    readiness.wave_close = wave_close && can_use_wave_close();
+    return retire_claimed_targets(runtime, claimed_ids, targets, count, readiness);
+}
+
+namespace {
+__attribute__((always_inline)) inline void init_core_exec_state_preserving_retirement(
+    CoreExecState &st, uint8_t &core_type_slot, uint64_t reg_addr, int32_t worker_id, uint32_t pcid, CoreType core_type
+) {
+    // Populate each CoreExecState field-by-field while leaving `retirement_state`
+    // untouched so a concurrent RETIREMENT_REQUESTED bit is never clobbered.
+    st.reg_addr = reg_addr;
+    st.running_slot_state = nullptr;
+    st.pending_slot_state = nullptr;
+    st.running_reg_task_id = AICPU_TASK_INVALID;
+    st.pending_reg_task_id = AICPU_TASK_INVALID;
+    st.dispatch_seq = 0;
+    st.running_subslot = SubtaskSlot::AIC;
+    st.pending_subslot = SubtaskSlot::AIC;
+    st.cond_ptr = get_reg_ptr(reg_addr, RegId::COND);
+#if SIMPLER_DFX
+    (void)worker_id;
+    (void)pcid;
+    st.running_dispatch_timestamp = 0;
+    st.pending_dispatch_timestamp = 0;
+#else
+    st.worker_id = worker_id;
+    st.physical_core_id = pcid;
+    st.core_type = core_type;
+#endif
+    core_type_slot = static_cast<uint8_t>(core_type);
+}
+}  // namespace
+
+int32_t SchedulerContext::retire_claimed_targets(
+    Runtime *runtime, int32_t *claimed_ids, AicoreExitTarget *targets, size_t count, AicoreExitReadiness readiness
+) {
+    if (count == 0) return 0;
+
     // platform_retire_aicore_group fills every entry on every path it returns
     // from, so this needs no initializer.
     bool released[PLATFORM_MAX_CORES];
     // READY commits the current report, reset gate/request, and register
     // metadata before a unique retirement claimant can enter this helper.
     const uint64_t deadline = platform_aicore_exit_deadline();
-    const int32_t rc = platform_retire_aicore_group(targets, count, deadline, released);
+    const int32_t rc = platform_retire_aicore_group(targets, count, deadline, released, readiness);
+    if (readiness.enroll.poll != nullptr && readiness.enroll.final_count != nullptr) {
+        count = *readiness.enroll.final_count;
+    }
     static_assert(sizeof(Handshake) == sizeof(AicoreTeardownControl));
     static_assert(
         sizeof(RuntimeSharedState) == RUNTIME_MAX_WORKER * (sizeof(Handshake) + sizeof(AicoreTeardownControl))
@@ -829,25 +1113,18 @@ int32_t SchedulerContext::retire_claimed_cores(Runtime *runtime, const int32_t *
         // If a non-claimant can set another state bit, use fetch_or to preserve it.
         constexpr uint8_t kReleasedState = RETIREMENT_READY | RETIREMENT_REQUESTED | RETIREMENT_RELEASED;
         static_assert(kReleasedState == RETIREMENT_STATE_MASK, "Revisit the retirement release store for new bits");
+        int32_t newly_released = 0;
         for (size_t i = 0; i < count; ++i) {
             if (!released[i]) continue;
-            __atomic_store_n(&retirement_state_[claimed_ids[i]], kReleasedState, __ATOMIC_RELEASE);
+            __atomic_store_n(&core_exec_states_[claimed_ids[i]].retirement_state, kReleasedState, __ATOMIC_RELEASE);
+            ++newly_released;
+        }
+        if (newly_released > 0) {
+            released_clean_count_.fetch_add(newly_released, std::memory_order_release);
         }
     }
     if (rc != 0) {
-        int32_t expected = 0;
-        retirement_error_.compare_exchange_strong(expected, rc, std::memory_order_acq_rel);
-        // Naming the cores is the only signal an unreleased worker leaves: it
-        // spins on a gate it cannot log about, and the host sees just a stream
-        // timeout. See docs/troubleshooting/a2a3-worker-retirement.md.
-        for (size_t i = 0; i < count; ++i) {
-            if (!released[i]) {
-                LOG_ERROR(
-                    "AICore retirement: core %d not released (COND=0x%llx); worker stays blocked", claimed_ids[i],
-                    static_cast<unsigned long long>(read_reg(targets[i].reg_addr, RegId::COND))
-                );
-            }
-        }
+        record_retirement_failure(retirement_error_, rc, claimed_ids, targets, released, count);
     }
     return rc;
 }
@@ -866,7 +1143,7 @@ void SchedulerContext::drain_cancelled_run(uint64_t deadline, KernelErrorCleanup
     result.expected_cores = cores_total_num_;
     result.core_error = retirement_error();
     for (int32_t core = 0; core < cores_total_num_; ++core) {
-        if ((__atomic_load_n(&retirement_state_[core], __ATOMIC_ACQUIRE) & RETIREMENT_RELEASED) != 0) {
+        if ((__atomic_load_n(&core_exec_states_[core].retirement_state, __ATOMIC_ACQUIRE) & RETIREMENT_RELEASED) != 0) {
             ++result.released_cores;
         } else if (result.core == -1) {
             result.core = core;
@@ -1070,7 +1347,7 @@ void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32
     int32_t n_ready = 0;
 
     // Phase 1: collect every reported core in this slice and prefetch its
-    // CoreExecState line for write, so the Phase 4 struct store hits a warm line.
+    // CoreExecState line for write, so the Phase 4 field stores hit a warm line.
     for (int32_t remaining = hi - lo; remaining > 0;) {
         for (int32_t i = lo; i < hi; i++) {
             if (core_serviced[i]) continue;
@@ -1125,23 +1402,15 @@ void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32
         platform_init_aicore_regs(ready[r].reg_addr);
     }
 
-    // Phase 4: publish each CoreExecState with a single (prefetched) struct store.
+    // Phase 4: populate each CoreExecState field-by-field while leaving
+    // retirement_state untouched so a concurrent request bit is never clobbered.
     // core_exec_states_ is AICPU-private (the scheduler reads it, never the core),
     // so it may be written after the windows open.
     for (int32_t r = 0; r < n_ready; r++) {
-        int32_t i = ready[r].i;
-        CoreExecState st{};
-        st.reg_addr = ready[r].reg_addr;
-        st.cond_ptr = get_reg_ptr(ready[r].reg_addr, RegId::COND);
-        st.running_reg_task_id = AICPU_TASK_INVALID;
-        st.pending_reg_task_id = AICPU_TASK_INVALID;
-#if !SIMPLER_DFX
-        st.worker_id = i;
-        st.physical_core_id = ready[r].pcid;
-        st.core_type = ready[r].core_type;
-#endif
-        core_exec_states_[i] = st;
-        core_type_compact_[i] = static_cast<uint8_t>(ready[r].core_type);
+        const int32_t i = ready[r].i;
+        init_core_exec_state_preserving_retirement(
+            core_exec_states_[i], core_type_compact_[i], ready[r].reg_addr, i, ready[r].pcid, ready[r].core_type
+        );
 #if SIMPLER_DFX
         physical_core_ids_[i] = ready[r].pcid;
 #endif
@@ -1235,23 +1504,15 @@ void SchedulerContext::handshake_owned_clusters(Runtime *runtime, int32_t tidx, 
         platform_init_aicore_regs(ready[r].reg_addr);
     }
 
-    // Phase 4: publish each CoreExecState (AICPU-private, may follow the windows).
-    // reg_task_id fields start INVALID (pre_handshake_init memset zeroed them, and
-    // 0 is a valid task id); core_type_compact_ is filled for parity.
+    // Phase 4: populate each CoreExecState field-by-field while leaving
+    // retirement_state untouched so a concurrent request bit is never clobbered.
+    // reg_task_id fields start INVALID (0 is a valid task id);
+    // core_type_compact_ is filled for parity.
     for (int32_t r = 0; r < n_ready; r++) {
-        int32_t i = ready[r].i;
-        CoreExecState st{};
-        st.reg_addr = ready[r].reg_addr;
-        st.cond_ptr = get_reg_ptr(ready[r].reg_addr, RegId::COND);
-        st.running_reg_task_id = AICPU_TASK_INVALID;
-        st.pending_reg_task_id = AICPU_TASK_INVALID;
-#if !SIMPLER_DFX
-        st.worker_id = i;
-        st.physical_core_id = ready[r].pcid;
-        st.core_type = ready[r].core_type;
-#endif
-        core_exec_states_[i] = st;
-        core_type_compact_[i] = static_cast<uint8_t>(ready[r].core_type);
+        const int32_t i = ready[r].i;
+        init_core_exec_state_preserving_retirement(
+            core_exec_states_[i], core_type_compact_[i], ready[r].reg_addr, i, ready[r].pcid, ready[r].core_type
+        );
 #if SIMPLER_DFX
         physical_core_ids_[i] = ready[r].pcid;
 #endif
@@ -1293,6 +1554,7 @@ void SchedulerContext::assign_own_clusters(Runtime *runtime, int32_t tidx) {
     for (int32_t ci = tidx; ci < aic_n; ci += active) {
         tracker.set_cluster(local++, ci, aic_n + 2 * ci, aic_n + 2 * ci + 1);
     }
+    tracker_ready_[tidx].store(true, std::memory_order_release);
 
     // Per-cluster GlobalContext sub_block_id (mirrors post_handshake_init) for
     // this thread's owned cores only — a thread only ever dispatches to its own.
@@ -1350,8 +1612,22 @@ void SchedulerContext::post_handshake_profiling_init(Runtime *runtime) {
     if (is_pmu_enabled()) {
         pmu_aicpu_init(physical_core_ids_, cores_total_num_, static_cast<PmuEventType>(runtime->dev.pmu_event_type));
     }
+    publish_chip_swimlane_core_assignments();
 #endif
 }
+
+#if SIMPLER_DFX
+void SchedulerContext::publish_chip_swimlane_core_assignments() {
+    if (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) {
+        chip_swimlane_aicpu_init_core_assignments(cores_total_num_);
+        for (int32_t t = 0; t < active_sched_threads_; t++) {
+            chip_swimlane_aicpu_write_core_assignments_for_thread(
+                t, core_trackers_[t].core_ids(), core_trackers_[t].core_num()
+            );
+        }
+    }
+}
+#endif
 
 // =============================================================================
 // Assign discovered cores to scheduler threads (cluster-aligned round-robin).
@@ -1403,6 +1679,7 @@ bool SchedulerContext::assign_cores_to_threads() {
     }
 
     for (int32_t t = 0; t < aicpu_thread_num_; t++) {
+        tracker_ready_[t].store(true, std::memory_order_release);
         LOG_DEBUG(
             "Thread %d: total %d cores (%d clusters)", t, core_trackers_[t].core_num(),
             core_trackers_[t].get_cluster_count()
@@ -1483,7 +1760,8 @@ void SchedulerContext::emergency_shutdown(
 #endif
         shutdown_path_.store(ShutdownPath::Retiring, std::memory_order_release);
     } else {
-        const auto *header = sched_ != nullptr ? sched_->sm_header : nullptr;
+        const auto *header =
+            (runtime_bound_.load(std::memory_order_acquire) && sched_ != nullptr) ? sched_->sm_header : nullptr;
         const bool tensor_timeout = header != nullptr && header->orch_error_code.load(std::memory_order_acquire) ==
                                                              SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT;
         log_shutdown_stall_snapshot(
@@ -1508,10 +1786,17 @@ int32_t SchedulerContext::pre_handshake_init(
 ) {
     always_assert(runtime != nullptr);
 
-    // Zero all per-core execution state before handshake
+    // Zero all per-core execution state (including retirement_state) before handshake.
     memset(core_exec_states_, 0, sizeof(core_exec_states_));
-    memset(retirement_state_, 0, sizeof(retirement_state_));
+    for (int32_t t = 0; t < MAX_AICPU_THREADS; t++) {
+        tracker_ready_[t].store(false, std::memory_order_relaxed);
+    }
+    clean_dispatch_completed_.store(false, std::memory_order_relaxed);
+    runtime_bound_.store(false, std::memory_order_relaxed);
     retirement_error_.store(0, std::memory_order_relaxed);
+    released_clean_count_.store(0, std::memory_order_relaxed);
+    sched_retire_ready_mask_.store(0, std::memory_order_relaxed);
+    orch_retire_assist_ = false;
 
     // Wire thread/transition configuration that handshake/assign need to read.
     aicpu_thread_num_ = aicpu_thread_num;
@@ -1581,6 +1866,10 @@ int32_t SchedulerContext::pre_handshake_init(
     aic_count_ = cluster_num * PLATFORM_AIC_CORES_PER_BLOCKDIM;
     aiv_count_ = cluster_num * PLATFORM_AIV_CORES_PER_BLOCKDIM;
     active_sched_threads_ = (sched_thread_num_ > 0) ? sched_thread_num_ : aicpu_thread_num_;
+    const bool decouple_orch = (aicpu_thread_num_ > 1) && !runtime->dev.serial_orch_sched;
+    orch_retire_assist_ = decouple_orch && (aicpu_thread_num_ == kOrchAssistThreads) &&
+                          (sched_thread_num_ == kOrchAssistSchedThreads) &&
+                          (cores_total_num_ == kOrchAssistSchedThreads * kOrchAssistCoresPerSched);
     handshake_failed_.store(false, std::memory_order_release);
 
     // State the barrier-free per-thread init path no longer reaches via
@@ -1659,6 +1948,7 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
     if (is_pmu_enabled()) {
         pmu_aicpu_init(physical_core_ids_, cores_total_num_, static_cast<PmuEventType>(runtime->dev.pmu_event_type));
     }
+    publish_chip_swimlane_core_assignments();
 #endif
 
     // total_tasks_ is read in pre_handshake_init (before the orchestrator's early
@@ -1751,24 +2041,28 @@ void SchedulerContext::deinit() {
 
     // Reset sync-start drain coordination — a previous run that aborted mid-drain
     // would otherwise leave dirty pending/ack state for the next reuse.
-    drain_state_.sync_start_pending.store(0, std::memory_order_release);
-    drain_state_.drain_attempt.store(0, std::memory_order_release);
+    drain_state_.sync_start_pending.store(0, std::memory_order_relaxed);
+    drain_state_.drain_attempt.store(0, std::memory_order_relaxed);
     for (int32_t t = 0; t < MAX_AICPU_THREADS; t++) {
-        drain_ack_tokens_[t].store(0, std::memory_order_release);
+        drain_ack_tokens_[t].store(0, std::memory_order_relaxed);
     }
-    drain_state_.drain_stage_go.store(0, std::memory_order_release);
-    drain_state_.drain_stage_done_mask.store(0, std::memory_order_release);
-    drain_state_.drain_running_staged.store(0, std::memory_order_release);
-    drain_state_.pending_task.store(nullptr, std::memory_order_release);
+    drain_state_.drain_stage_go.store(0, std::memory_order_relaxed);
+    drain_state_.drain_stage_done_mask.store(0, std::memory_order_relaxed);
+    drain_state_.drain_running_staged.store(0, std::memory_order_relaxed);
+    drain_state_.pending_task.store(nullptr, std::memory_order_relaxed);
 
     // Reset task counters and orchestrator state
-    completed_tasks_.store(0, std::memory_order_release);
+    completed_tasks_.store(0, std::memory_order_relaxed);
     total_tasks_ = 0;
-    orchestrator_done_.store(false, std::memory_order_release);
-    completed_.store(false, std::memory_order_release);
-    shutdown_path_.store(ShutdownPath::Open, std::memory_order_release);
-    fatal_shutdown_started_.store(false, std::memory_order_release);
+    orchestrator_done_.store(false, std::memory_order_relaxed);
+    completed_.store(false, std::memory_order_relaxed);
+    clean_dispatch_completed_.store(false, std::memory_order_relaxed);
+    shutdown_path_.store(ShutdownPath::Open, std::memory_order_relaxed);
+    fatal_shutdown_started_.store(false, std::memory_order_relaxed);
     retirement_error_.store(0, std::memory_order_relaxed);
+    released_clean_count_.store(0, std::memory_order_relaxed);
+    sched_retire_ready_mask_.store(0, std::memory_order_relaxed);
+    orch_retire_assist_ = false;
 
     // Reset core discovery and assignment state
     aic_count_ = 0;
@@ -1778,19 +2072,24 @@ void SchedulerContext::deinit() {
     sched_thread_num_ = 0;
     active_sched_threads_ = 0;
     for (int32_t t = 0; t < MAX_AICPU_THREADS; t++) {
-        core_trackers_[t] = CoreTracker{};
+        tracker_ready_[t].store(false, std::memory_order_relaxed);
+        core_trackers_[t].init(0);
     }
 
     regs_ = 0;
+    runtime_bound_.store(false, std::memory_order_relaxed);
     sched_ = nullptr;
     rt_ = nullptr;
     func_id_to_addr_ = nullptr;
     func_id_to_addr_count_ = 0;
+
+    std::atomic_thread_fence(std::memory_order_release);
 }
 
 void SchedulerContext::bind_runtime(RuntimeContext *rt) {
     rt_ = rt;
     sched_ = &rt->scheduler;
+    runtime_bound_.store(true, std::memory_order_release);
 }
 
 void SchedulerContext::wait_for_orchestration_done_before_dispatch(Runtime *runtime, int32_t thread_idx) {
@@ -1840,17 +2139,4 @@ void SchedulerContext::on_orchestration_done(
     if (orch_err != SIMPLER_ERROR_NONE) {
         emergency_shutdown(runtime, -1);
     }
-
-#if SIMPLER_DFX
-    // Write the core-to-thread mapping so the profiling data reflects the
-    // scheduler threads' final core distribution.
-    if (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) {
-        chip_swimlane_aicpu_init_core_assignments(cores_total_num_);
-        for (int32_t t = 0; t < active_sched_threads_; t++) {
-            chip_swimlane_aicpu_write_core_assignments_for_thread(
-                t, core_trackers_[t].core_ids(), core_trackers_[t].core_num()
-            );
-        }
-    }
-#endif
 }

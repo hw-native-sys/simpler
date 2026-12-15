@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -19,8 +20,10 @@
 #include <thread>
 
 #include "aicpu/args_dump_aicpu.h"
+#include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
 #include "aicpu/platform_regs.h"
+#include "aicpu/pmu_collector_aicpu.h"
 #include "runtime.h"
 #include "runtime_core.h"
 #include "scheduler/scheduler_context.h"
@@ -48,7 +51,19 @@ extern "C" void unified_log_error(const char *func, const char *fmt, ...) {
 }
 
 uint64_t platform_aicore_exit_deadline() { return UINT64_MAX; }
-uint64_t read_reg(uint64_t, RegId) { return 0; }
+std::atomic<unsigned> read_reg_calls{0};
+uint64_t read_reg(uint64_t, RegId) {
+    read_reg_calls.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+}
+extern "C" bool is_pmu_enabled() { return false; }
+extern "C" unsigned long long get_dma_workspace_addr(int) { return 0; }
+extern "C" unsigned long long get_dev_l2_cache_offset() { return 0; }
+void pmu_aicpu_init(const uint32_t *, int, PmuEventType) {}
+void pmu_aicpu_close_run_cores(const int *, int) {}
+void pmu_aicpu_finalize(const int *, int) {}
+void platform_init_aicore_regs(uint64_t) {}
+uint32_t platform_get_physical_cores_count() { return PLATFORM_MAX_CORES; }
 void AsyncWaitList::log_diagnostics(AICoreCompletionMailbox *, const char *) {}
 int32_t
 platform_retire_aicore_group(const AicoreExitTarget *, size_t count, uint64_t, bool *released, AicoreExitReadiness) {
@@ -64,6 +79,7 @@ public:
     static void bind(SchedulerContext &ctx, SchedulerState &scheduler, SharedMemoryHeader &header, int lanes) {
         ctx.active_sched_threads_ = lanes;
         ctx.sched_ = &scheduler;
+        ctx.runtime_bound_.store(true, std::memory_order_release);
         scheduler.sm_header = &header;
         for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r)
             scheduler.ring_sched_states[r].ring = &header.rings[r];
@@ -74,7 +90,7 @@ public:
         ctx.cores_total_num_ = 1;
         ctx.core_exec_states_[0].running_slot_state = &slot;
         ctx.core_exec_states_[0].reg_addr = 1;
-        ctx.retirement_state_[0] = SchedulerContext::RETIREMENT_READY;
+        ctx.core_exec_states_[0].retirement_state = SchedulerContext::RETIREMENT_READY;
     }
     static void start_timeout(SchedulerContext &ctx, SharedMemoryHeader &header) {
         EXPECT_TRUE(ctx.latch_timeout_error(&header, 0));
@@ -85,6 +101,44 @@ public:
     }
     static int32_t deadline(SchedulerContext &ctx, int32_t lane, SharedMemoryHeader &header, Runtime &runtime) {
         return ctx.handle_timeout_exit(lane, &header, &runtime, 1, 0, 0);
+    }
+    static void handshake_owned(SchedulerContext &ctx, Runtime *runtime, int32_t tidx, int32_t active_threads) {
+        ctx.handshake_owned_clusters(runtime, tidx, active_threads);
+        ctx.assign_own_clusters(runtime, tidx);
+    }
+    static void handshake_part(SchedulerContext &ctx, Runtime *runtime, int32_t tidx, int32_t active_threads) {
+        ctx.handshake_partition(runtime, tidx, active_threads);
+    }
+    static void post_profiling_init(SchedulerContext &ctx, Runtime *runtime) {
+        ctx.post_handshake_profiling_init(runtime);
+    }
+    static int32_t post_init(SchedulerContext &ctx, Runtime *runtime) { return ctx.post_handshake_init(runtime); }
+    static int32_t tracker_core_num(const SchedulerContext &ctx, int32_t t) { return ctx.core_trackers_[t].core_num(); }
+    static const int32_t *tracker_core_ids(const SchedulerContext &ctx, int32_t t) {
+        return ctx.core_trackers_[t].core_ids();
+    }
+    static void clear_trackers(SchedulerContext &ctx) {
+        for (int32_t t = 0; t < MAX_AICPU_THREADS; ++t) {
+            ctx.tracker_ready_[t].store(false, std::memory_order_relaxed);
+            ctx.core_trackers_[t].init(0);
+        }
+    }
+    static void assign_partial_tracker(SchedulerContext &ctx, int32_t t, int32_t clusters) {
+        ctx.core_trackers_[t].init(clusters);
+    }
+    static void mark_busy_unmapped_core(SchedulerContext &ctx, int32_t t, int32_t core_id) {
+        ctx.core_trackers_[t].init(1);
+        ctx.core_trackers_[t].set_cluster(0, core_id, core_id + 1, core_id + 2);
+        ctx.core_trackers_[t].change_core_state(0);  // AIC core at offset 0 marked busy
+        ctx.core_exec_states_[core_id].reg_addr = 0;
+        ctx.tracker_ready_[t].store(true, std::memory_order_release);
+    }
+    static int32_t call_find_core_owner(const SchedulerContext &ctx, int32_t core_id) {
+        return ctx.find_core_owner_thread(core_id);
+    }
+    static bool call_no_thread_owns_running(const SchedulerContext &ctx) { return ctx.no_thread_owns_running_task(); }
+    static void call_log_snapshot(SchedulerContext &ctx) {
+        ctx.log_shutdown_stall_snapshot(0, 1, 0, "PARTIAL_INIT_TEST");
     }
 };
 
@@ -202,4 +256,146 @@ TEST(TimeoutShutdownDump, DeadlineReturnsErrorLatchedDuringStallDiagnosis) {
         EXPECT_EQ(header.sched_error_code.load(), code);
         EXPECT_EQ(rc, -code);
     }
+}
+
+TEST(TimeoutShutdownDump, ChipSwimlaneCoreAssignmentsPublishAtInitAcrossSchedulerCountChanges) {
+    const size_t perf_bytes = (calc_perf_data_size_with_phases() + 63) / 64 * 64;
+    std::unique_ptr<void, decltype(&std::free)> perf_mem(std::aligned_alloc(64, perf_bytes), &std::free);
+    ASSERT_NE(perf_mem, nullptr);
+    std::memset(perf_mem.get(), 0, perf_bytes);
+    auto *perf_header = get_chip_swimlane_header(perf_mem.get());
+
+    struct SwimlaneGuard {
+        ~SwimlaneGuard() {
+            set_chip_swimlane_enabled(false);
+            set_platform_chip_swimlane_base(0);
+        }
+    } guard;
+    set_chip_swimlane_enabled(true);
+    set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(perf_mem.get()));
+
+    auto ctx = std::make_unique<SchedulerContext>();
+    auto rt_ctx = std::make_unique<RuntimeContext>();
+    SharedMemoryHeader sm_header{};
+    Runtime runtime;
+    std::array<uint64_t, PLATFORM_MAX_CORES> regs{};
+    for (int i = 0; i < PLATFORM_MAX_CORES; ++i)
+        regs[i] = static_cast<uint64_t>(i + 1);
+
+    auto setup_workers = [&](int32_t workers, bool serial) {
+        runtime.set_worker_count(workers);
+        runtime.dev.serial_orch_sched = serial;
+        runtime.dev.chip_swimlane_level = static_cast<uint32_t>(ChipSwimlaneLevel::SCHED_PHASES);
+        const int32_t aic_n = workers / PLATFORM_CORES_PER_BLOCKDIM;
+        for (int32_t i = 0; i < workers; ++i) {
+            auto &hs = runtime.get_workers()[i];
+            hs.physical_core_id = static_cast<uint32_t>(i);
+            hs.core_type = i < aic_n ? CoreType::AIC : CoreType::AIV;
+            hs.aicore_done = 1;
+        }
+    };
+
+    auto verify_core_to_thread = [&](int32_t expected_workers, int32_t sched_threads) {
+        EXPECT_EQ(perf_header->num_phase_cores, static_cast<uint32_t>(expected_workers));
+        std::array<int8_t, PLATFORM_MAX_CORES> expected{};
+        expected.fill(-1);
+        for (int32_t t = 0; t < sched_threads; ++t) {
+            const int32_t n = SchedulerContextTestPeer::tracker_core_num(*ctx, t);
+            const int32_t *ids = SchedulerContextTestPeer::tracker_core_ids(*ctx, t);
+            for (int32_t i = 0; i < n; ++i) {
+                expected[ids[i]] = static_cast<int8_t>(t);
+            }
+        }
+        for (int32_t c = 0; c < PLATFORM_MAX_CORES; ++c) {
+            EXPECT_EQ(perf_header->core_to_thread[c], expected[c]) << "core " << c;
+        }
+    };
+
+    // Generation 1: decoupled 4 AICPU / 3 schedulers / 18 workers.
+    setup_workers(18, false);
+    ASSERT_EQ(ctx->pre_handshake_init(&runtime, 4, 3, reinterpret_cast<uint64_t>(regs.data())), 0);
+    SchedulerContextTestPeer::bind(*ctx, rt_ctx->scheduler, sm_header, 3);
+    for (int32_t t = 0; t < 3; ++t)
+        SchedulerContextTestPeer::handshake_owned(*ctx, &runtime, t, 3);
+    SchedulerContextTestPeer::post_profiling_init(*ctx, &runtime);
+    verify_core_to_thread(18, 3);
+    // on_orchestration_done() must not overwrite core_to_thread even if trackers
+    // are cleared concurrently.
+    SchedulerContextTestPeer::clear_trackers(*ctx);
+    ctx->on_orchestration_done(&runtime, rt_ctx.get(), 3, 0);
+    ctx->deinit();
+    for (int32_t c = 0; c < 18; ++c)
+        EXPECT_NE(perf_header->core_to_thread[c], -1);
+
+    // Generation 2: shrink to 3 AICPU / 2 schedulers / 12 workers.
+    setup_workers(12, false);
+    ASSERT_EQ(ctx->pre_handshake_init(&runtime, 3, 2, reinterpret_cast<uint64_t>(regs.data())), 0);
+    for (int32_t t = 0; t < 2; ++t)
+        SchedulerContextTestPeer::handshake_owned(*ctx, &runtime, t, 2);
+    SchedulerContextTestPeer::post_profiling_init(*ctx, &runtime);
+    verify_core_to_thread(12, 2);
+    for (int32_t c = 12; c < PLATFORM_MAX_CORES; ++c)
+        EXPECT_EQ(perf_header->core_to_thread[c], -1);
+    ctx->deinit();
+
+    // Generation 3: expand back to 4 AICPU / 3 schedulers / 24 workers.
+    setup_workers(24, false);
+    ASSERT_EQ(ctx->pre_handshake_init(&runtime, 4, 3, reinterpret_cast<uint64_t>(regs.data())), 0);
+    for (int32_t t = 0; t < 3; ++t)
+        SchedulerContextTestPeer::handshake_owned(*ctx, &runtime, t, 3);
+    SchedulerContextTestPeer::post_profiling_init(*ctx, &runtime);
+    verify_core_to_thread(24, 3);
+    ctx->deinit();
+
+    // Generation 4: serial path via post_handshake_init() with 2 schedulers / 6 workers.
+    setup_workers(6, true);
+    ASSERT_EQ(ctx->pre_handshake_init(&runtime, 3, 2, reinterpret_cast<uint64_t>(regs.data())), 0);
+    for (int32_t t = 0; t < 3; ++t)
+        SchedulerContextTestPeer::handshake_part(*ctx, &runtime, t, 3);
+    ASSERT_EQ(SchedulerContextTestPeer::post_init(*ctx, &runtime), 0);
+    verify_core_to_thread(6, 2);
+    ctx->deinit();
+}
+
+TEST(TimeoutShutdownDump, UnpublishedTrackerAfterDeinitSkippedByStallDiagnostics) {
+    auto ctx = std::make_unique<SchedulerContext>();
+    auto rt_ctx = std::make_unique<RuntimeContext>();
+    SharedMemoryHeader sm_header{};
+    Runtime runtime;
+    std::array<uint64_t, PLATFORM_MAX_CORES> regs{};
+    for (int i = 0; i < PLATFORM_MAX_CORES; ++i)
+        regs[i] = static_cast<uint64_t>(i + 1);
+
+    runtime.set_worker_count(PLATFORM_MAX_CORES);
+    runtime.dev.serial_orch_sched = false;
+    const int32_t aic_n = PLATFORM_MAX_CORES / PLATFORM_CORES_PER_BLOCKDIM;
+    for (int32_t i = 0; i < PLATFORM_MAX_CORES; ++i) {
+        auto &hs = runtime.get_workers()[i];
+        hs.physical_core_id = static_cast<uint32_t>(i);
+        hs.core_type = i < aic_n ? CoreType::AIC : CoreType::AIV;
+        hs.aicore_done = 1;
+    }
+
+    // Generation 1 populates tracker 0 with 72-core IDs, then deinit() keeps core_id_map_.
+    ASSERT_EQ(ctx->pre_handshake_init(&runtime, 4, 3, reinterpret_cast<uint64_t>(regs.data())), 0);
+    for (int32_t t = 0; t < 3; ++t)
+        SchedulerContextTestPeer::handshake_owned(*ctx, &runtime, t, 3);
+    ctx->deinit();
+
+    // Generation 2 resets reg_addrs and tracker_ready_, then starts init(8) without finishing set_cluster/publish.
+    ASSERT_EQ(ctx->pre_handshake_init(&runtime, 4, 3, reinterpret_cast<uint64_t>(regs.data())), 0);
+    SchedulerContextTestPeer::bind(*ctx, rt_ctx->scheduler, sm_header, 3);
+    SchedulerContextTestPeer::assign_partial_tracker(*ctx, 0, 8);
+
+    read_reg_calls.store(0, std::memory_order_relaxed);
+    EXPECT_EQ(SchedulerContextTestPeer::call_find_core_owner(*ctx, 24), -1);
+    EXPECT_TRUE(SchedulerContextTestPeer::call_no_thread_owns_running(*ctx));
+    SchedulerContextTestPeer::call_log_snapshot(*ctx);
+    EXPECT_EQ(read_reg_calls.load(std::memory_order_relaxed), 0u);
+
+    // Also verify a published tracker whose busy core has reg_addr == 0 never issues MMIO read_reg().
+    SchedulerContextTestPeer::mark_busy_unmapped_core(*ctx, 1, 3);
+    SchedulerContextTestPeer::call_log_snapshot(*ctx);
+    EXPECT_EQ(read_reg_calls.load(std::memory_order_relaxed), 0u);
+    ctx->deinit();
 }

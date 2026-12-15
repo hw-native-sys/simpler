@@ -76,7 +76,9 @@ tmr_case(test_aicore_retirement.cpp ARCHS a2a3 NO_OBJS TIMEOUT 20
 # GNU ld wrapping is available on the Linux CPU-test runners.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     foreach(target IN ITEMS test_a2a3_tmr_aicore_retirement test_a2a3_hbg_aicore_retirement)
-        target_link_options(${target} PRIVATE -Wl,--wrap=sched_yield -Wl,--wrap=_Z16reg_load_acquirePVKj)
+        target_link_options(
+            ${target} PRIVATE -Wl,--wrap=sched_yield -Wl,--wrap=_Z16reg_load_acquirePVKj -Wl,--wrap=_Z17get_sys_cnt_aicpuv
+        )
     endforeach()
 endif()
 

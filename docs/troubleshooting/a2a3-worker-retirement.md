@@ -64,7 +64,26 @@ replay, the AICore writes its physical identity and core type before publishing
 Each AICPU thread retires the cores it owns as it leaves the dispatch loop,
 before it reaches the completion latch. Core ownership is a partition —
 `assign_cores_to_threads` hands every cluster to exactly one scheduler thread —
-so those retirements run concurrently and never name the same core.
+so concurrent retirements never name the same core. In `tensormap_and_ringbuffer`,
+on decoupled 4-thread / 72-core runs, when a runtime is bound and no abort or
+failure is latched before donation, each scheduler thread publishes readiness to
+donate its trailing 6 cores and retires 18 cores while the idle orchestrator thread streamingly adopts and
+retires those 6 donated cores per scheduler, dynamically enrolling newly
+arriving donors into any active wait (stopping further enrollment polling once
+all donors are claimed while retaining per-target deadlines) and assigning each
+newly enrolled donor set its own full exit deadline concurrently so healthy late
+cores are never truncated behind a stalled earlier batch while overdue targets
+expire individually; on target expiry, assistant no-progress watchdog timeout
+(`SCHEDULER_TIMEOUT_CYCLES` / `scheduler_timeout_ms`), or abort, the assistant
+latches `kOrchAssistAbortedBit` to close further donations (without failing
+healthy long-running dispatches on watchdog expiry alone) and lets already-enrolled
+sets finish within their own deadlines while late schedulers fall back to retiring
+all 24 cores (already-donated sets remain owned by the assistant unless claimed
+by an emergency sweep); on pre-runtime creation failure, fatal shutdown, or abort
+observed before donation during `shutdown()`, each scheduler thread falls back to
+retiring all 24 cores, whereas handshake or init failures return early from
+`init()` via `abort_and_shutdown()` and leave initialized or late-publishing
+cores to the emergency sweep and READY publishers.
 
 Retirement must not hang off the completion latch. `ThreadCompletionGate` is a
 last-one-out counter, not a barrier: no participant waits, and a thread that
@@ -84,10 +103,27 @@ AICPU clears the request and return gate before READY or EXIT.
 The helper retires one claimed set in passes.
 
 1. Publish HBG nonce requests before sending EXIT to every core in the set.
-2. Poll for each target's current response against one shared deadline.
-   A core that never responds remains unclosed and unreleased for host recovery.
+2. Poll for each target's current response against its exit deadline (shared by
+   the initial group, while dynamically enrolled donor sets retain their own full
+   deadline). Targets already signaled before the first sweep receive one
+   immediate first-sweep poll (a delayed writer transitioning during the first
+   sweep is still validated against the deadline without cutting short
+   already-signaled peers' first-sweep poll or signaling later overdue writers);
+   on every subsequent sweep, each newly observed ACK is checked individually at
+   observation time via an ordered counter read against its deadline before
+   advancing to later targets or closing/releasing, and any core that fails to
+   acknowledge before expiry remains unclosed and unreleased for host recovery.
 3. Reset dispatch to IDLE and close every acknowledged window. Read back the
    MMIO windows, then drain those reads before publishing any GM return gate.
+   On the GM `exit_ack` normal clean-dispatch `shutdown()` path without a
+   register-writer readiness predicate, acknowledged cores are closed and read
+   back wave-by-wave while slower peers drain: non-final waves order close and
+   readback completion ahead of the deadline check before polling remaining
+   cores, while ACKs accepted on time before CLOSE still finish close, trailing
+   drain, and release even if a final MMIO readback crosses the deadline
+   (returning success only when every target acknowledged before expiry);
+   emergency, execution-error, and startup-abort paths keep the
+   quiesce-all-before-close order.
 4. Store `AICORE_POST_CLOSE_RELEASE` into `post_close_release` for acknowledged cores.
 5. AICore waits for that value and completes a final drain before returning.
 
@@ -136,9 +172,11 @@ handshake publishers have joined. Opening a window and storing `CoreExecState`
 alone do not publish READY. The normal dispatch loop does not read these bits.
 
 Both READY and REQUESTED use `__atomic_fetch_or` with acquire-release ordering
-on a `uint8_t` array, as in A5 TMR. Whichever atomic operation adds the second
-claim bit owns retirement. The request path acquires the publisher's initialized
-state.
+on a per-core `uint8_t` state byte (stored inside `CoreExecState::retirement_state`
+in A2/A3 TMR to avoid cross-core false sharing, and in a dedicated array in HBG/A5),
+preserving atomic state during handshake field initialization. Whichever atomic
+operation adds the second claim bit owns retirement. The request path acquires the
+publisher's initialized state.
 Duplicate requests and normal/emergency overlap cannot elect another owner.
 
 In A2/A3 TMR, the retirement owner clears the startup report for each
@@ -212,8 +250,9 @@ invalid-target rejection.
 cmake -S tests/ut/cpp -B tests/ut/cpp/build
 cmake --build tests/ut/cpp/build --parallel 2 \
   --target test_a2a3_tmr_aicore_retirement test_a2a3_hbg_aicore_retirement \
-  test_a2a3_tmr_scheduler_retirement test_a2a3_hbg_scheduler_retirement
-ctest --test-dir tests/ut/cpp/build -R '^test_a2a3_.*_retirement$' --output-on-failure
+  test_a2a3_tmr_scheduler_retirement test_a2a3_hbg_scheduler_retirement \
+  test_a2a3_tmr_coop_retirement_integration
+ctest --test-dir tests/ut/cpp/build -R '^test_a2a3_.*_retirement(_integration)?$' --output-on-failure
 ```
 
 These are software-ordering tests; they do not emulate silicon register

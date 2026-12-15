@@ -148,13 +148,49 @@ void platform_signal_aicore_exit(uint64_t reg_addr);
  */
 uint64_t platform_aicore_exit_deadline();
 
+struct AicoreExitTarget;
 struct AicoreTeardownControl;
+
+// Output control populated by `AicoreExitEnrollment::poll`.
+struct AicoreExitEnrollOut {
+    uint64_t added_deadline = 0;   // Pre-populated with `deadline`; override per enrolled batch
+    bool stop_wave_close = false;  // Switch subsequent passes to quiesce-all-before-close
+    bool stop_enroll = false;      // Permanently close further `poll` callbacks (deadlines stay live)
+};
+
+// Optional dynamic enrollment callback on the GM exit_ack path (`ready == nullptr`).
+// While polling with live_remaining > 0, `poll` may append up to `max_add` valid
+// GM exit_ack targets into `targets[cur_count .. cur_count + added - 1]` and
+// return `added`. `out->added_deadline` defaults to `deadline` and may be
+// overridden (for example `platform_aicore_exit_deadline()`) so each enrolled
+// batch keeps its full exit budget concurrently while overdue targets expire
+// independently. `closing` becomes `true` once any target expires so the caller
+// can close further donations and enroll pre-abort stragglers under that batch's
+// deadline in the same call. Setting `out->stop_wave_close = true` switches
+// subsequent passes to quiesce-all-before-close without reopening already-closed
+// windows, and setting `out->stop_enroll = true` closes further `poll` callbacks
+// while continuing to enforce per-target deadlines.
+struct AicoreExitEnrollment {
+    void *context = nullptr;
+    size_t (*poll)(
+        void *context, AicoreExitTarget *targets, size_t cur_count, size_t max_add, bool closing,
+        AicoreExitEnrollOut *out
+    ) = nullptr;
+    AicoreExitTarget *targets = nullptr;  // Caller-owned writable buffer [0..capacity)
+    size_t capacity = 0;                  // Must satisfy count <= capacity <= PLATFORM_MAX_CORES
+    size_t *final_count = nullptr;        // Receives total enrolled target count on return
+};
 
 // The optional predicate uses the target's array index. Once true it must
 // stay true: that target is closed to future register writes.
+// When `wave_close` is true and `ready == nullptr` on the GM `exit_ack` path,
+// callers must have already quiesced all dispatch writers; acknowledged windows
+// are closed and read back wave-by-wave while slower peers finish draining.
 struct AicoreExitReadiness {
-    const void *context;
-    bool (*ready)(const void *, size_t);
+    const void *context = nullptr;
+    bool (*ready)(const void *, size_t) = nullptr;
+    bool wave_close = false;
+    AicoreExitEnrollment enroll = {};
 };
 
 struct AicoreExitTarget {
@@ -172,18 +208,38 @@ void platform_open_aicore_exit_window(uint64_t reg_addr);
 // Core acknowledges once and makes no subsequent SPR writes.
 //
 // Publish requests, signal each ready target, and collect matching
-// acknowledgments against one shared deadline. A pending writer on one target leaves
-// other targets free to signal and acknowledge. Close/read back every acknowledged
-// window, drain the closes, then release only those cores. An unacknowledged
-// core is neither closed nor released; it remains owned by host recovery.
-// ACK arriving after return does not run another close/release pass. A failed
-// group remains retained until device-owner recovery proves it safe to retire;
-// repeating a kernel or publishing another request is not that proof.
+// acknowledgments. Every target signaled before the first sweep receives one
+// immediate first-sweep poll (so already-acknowledged targets release on a
+// zero-budget probe while silent peers time out; a delayed writer transitioning
+// on the first sweep is still checked against `deadline` without cutting short
+// already-signaled peers' first-sweep poll or signaling later overdue
+// writers); on every subsequent sweep, each newly observed ACK is checked
+// against its deadline (`deadline` for initial targets; `out->added_deadline` for
+// dynamically enrolled batches, expiring independently without truncating live
+// peers) before advancing to later targets or closing/releasing. A pending
+// writer on one target leaves other targets free to signal and acknowledge. When every target uses a
+// non-null `exit_ack`, `wave_close` is true, and no readiness predicate is given,
+// each non-final wave orders close and readbacks ahead of the deadline check
+// before polling remaining cores, while any wave whose ACKs were accepted on
+// time finishes close, trailing drain, and release even if a final MMIO readback
+// crosses the deadline. When `enroll.poll` is provided (`ready == nullptr`, GM
+// `exit_ack` only), `released` (if non-null) must hold at least `enroll.capacity`
+// entries; newly enrolled targets are signalled immediately and share the trailing
+// drain.
+// An expired or unacknowledged core is neither closed nor released; it remains
+// owned by host recovery. ACK arriving after expiry or return does not run
+// another close/release pass. A failed group remains retained until
+// device-owner recovery proves it safe to retire; repeating a kernel or
+// publishing another request is not that proof.
 //
 // `released`, when non-null, receives one flag per target on every return,
-// including rejection. A count above PLATFORM_MAX_CORES is rejected and only
-// PLATFORM_MAX_CORES entries are filled. Return 0 if all targets were released,
-// otherwise -1. Concurrent callers must never claim the same core.
+// including rejection: fixed batches initialize `min(count,
+// PLATFORM_MAX_CORES)` entries; when `readiness.enroll.poll != nullptr`, the
+// caller's `released` buffer has capacity `readiness.enroll.capacity`, so
+// `min(readiness.enroll.capacity, PLATFORM_MAX_CORES)` entries are initialized
+// and `*readiness.enroll.final_count` is capped at that same bound.
+// Return 0 if all targets were released, otherwise -1. Concurrent callers must
+// never claim the same core.
 int32_t platform_retire_aicore_group(
     const AicoreExitTarget *targets, size_t count, uint64_t deadline, bool *released = nullptr,
     AicoreExitReadiness readiness = {}
