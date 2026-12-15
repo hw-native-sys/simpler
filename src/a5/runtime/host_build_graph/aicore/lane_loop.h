@@ -304,6 +304,7 @@ struct PercounterLaneBinding {
     uint32_t barrier_count;
     bool valid_task_count;
     bool args_dump_enabled;
+    bool calendar_valid;
 };
 
 inline __aicore__ void
@@ -312,6 +313,7 @@ percounter_warm_calendar_metadata(__gm__ PercounterControl *control, int block_i
     if (block_idx < 0 || offset < sizeof(PercounterControl) || offset % alignof(CalendarRangeHeader) != 0 ||
         offset > binding.image_bytes || sizeof(CalendarRangeHeader) > binding.image_bytes - offset)
         return;
+    binding.calendar_valid = true;
     const auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, offset);
     const uint64_t max_bytes = binding.image_bytes - offset;
     if (calendar->barrier_count != 0) {
@@ -329,6 +331,14 @@ percounter_warm_calendar_metadata(__gm__ PercounterControl *control, int block_i
         calendar->lanes_offset <= bytes && uint64_t{workers} * sizeof(CalendarLane) <= bytes - calendar->lanes_offset) {
         auto *preload_base = reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ CalendarRangeHeader *>(calendar));
         dc_preload(preload_base, calendar->lanes_offset + static_cast<uint32_t>(block_idx) * sizeof(CalendarLane));
+        if (control->graph_invocation_count != 0 && calendar->bootstrap_lane_cut != 0) {
+            const uint64_t boot_offset = uint64_t{calendar->lanes_offset} + uint64_t{workers} * sizeof(CalendarLane);
+            if (boot_offset <= bytes && uint64_t{workers} * sizeof(CalendarLaneBootstrap) <= bytes - boot_offset) {
+                dc_preload(
+                    preload_base, boot_offset + static_cast<uint32_t>(block_idx) * sizeof(CalendarLaneBootstrap)
+                );
+            }
+        }
     }
 #endif
 }
@@ -601,58 +611,262 @@ inline __aicore__ void percounter_clear_mix_signal() {
 #include "calendar_args_dump.h"
 #include "calendar_loop.h"
 
-#if defined(__CCE_AICORE__)
-// Host-bound rows and arguments are immutable. Stage calls only on the
-// same physical die. START is still required to issue the first call.
-static inline __attribute__((noinline)) __aicore__ bool percounter_stage_launch_window(
-    LaneConfig &cfg, const PercounterLaneBinding &binding, uint32_t worker, CalendarLaunchWindow &window
+enum class CalendarLaunchStage : uint8_t { None = 0, Full = 1 };
+
+struct CalendarLaunchPlan {
+    const __gm__ CalendarRangeHeader *calendar{nullptr};
+    const __gm__ CalendarLane *lane{nullptr};
+    const __gm__ CalendarExecutionRow *rows{nullptr};
+    uint32_t count{0};
+    uint32_t replica{0};
+    CalendarLaunchStage stage{CalendarLaunchStage::None};
+    bool warm_first_row{false};
+    bool preload_single_callable{false};
+    bool prefetch_arguments{false};
+};
+
+inline __aicore__ bool percounter_estimate_dispatch_replica(
+    int32_t cluster_index, uint32_t physical_core_id, uint32_t cluster_count, uint32_t &replica_out
 ) {
-    if (binding.barrier_count == 0 || cfg.control->graph_invocation_count != 0 || binding.profiling_level ||
-        cfg.pmu_reg_base || cfg.task_timing_slots || cfg.args_dump_enabled || !binding.valid_task_count)
+    constexpr uint32_t copies = CALENDAR_DISPATCH_REPLICAS / PLATFORM_NUM_DIES;
+    constexpr uint32_t lanes_per_die = PLATFORM_AICORE_PER_DIE * PLATFORM_CORES_PER_BLOCKDIM;
+    const uint32_t die = physical_core_id / lanes_per_die;
+    if (die >= PLATFORM_NUM_DIES || cluster_count == 0 || cluster_index < 0 ||
+        static_cast<uint32_t>(cluster_index) >= cluster_count)
         return false;
-    // A nonzero binding.barrier_count requires a validated header and barrier table.
+    if (cluster_count > PLATFORM_AICORE_PER_DIE) {
+        const uint32_t logical = static_cast<uint32_t>(cluster_index) * CALENDAR_DISPATCH_REPLICAS / cluster_count;
+        if (logical / copies == die) {
+            replica_out = logical;
+            return true;
+        }
+    }
+    const uint32_t local = physical_core_id % lanes_per_die;
+    const uint32_t local_cluster =
+        local < PLATFORM_AICORE_PER_DIE ? local : (local - PLATFORM_AICORE_PER_DIE) / PLATFORM_AIV_CORES_PER_BLOCKDIM;
+    const uint32_t per_die_clusters =
+        cluster_count >= PLATFORM_NUM_DIES ? cluster_count / PLATFORM_NUM_DIES : cluster_count;
+    const uint32_t split = per_die_clusters > 0 && per_die_clusters < PLATFORM_AICORE_PER_DIE ?
+                               (per_die_clusters + 1U) / 2U :
+                               PLATFORM_AICORE_PER_DIE / 2U;
+    replica_out = die * copies + (local_cluster >= split ? 1U : 0U);
+    return true;
+}
+
+inline __aicore__ bool percounter_admit_staged_replica(uint32_t staged_replica, uint32_t actual_replica) {
+    return actual_replica < CALENDAR_DISPATCH_REPLICAS && actual_replica == staged_replica;
+}
+
+// Host-authored metadata and ordinary dispatches in [0, source_bytes) are
+// immutable before START. Replica 1..3 argument copies reside in Host-staged
+// state, while Replica 0 points to the execution image restored before START.
+static inline __aicore__ CalendarLaunchPlan percounter_plan_launch_window(
+    const LaneConfig &cfg, const PercounterLaneBinding &binding, uint32_t worker, uint32_t physical_core_id
+) {
+    CalendarLaunchPlan plan{};
+    if (!binding.calendar_valid || binding.profiling_level || cfg.pmu_reg_base || cfg.task_timing_slots ||
+        cfg.args_dump_enabled || !binding.valid_task_count || cfg.aiv_per_cluster != PLATFORM_AIV_CORES_PER_BLOCKDIM ||
+        cfg.cluster_index < 0 || cfg.cluster_count == 0)
+        return plan;
     const auto *header = scheduler_state_at<CalendarRangeHeader>(cfg.control, binding.calendar_offset);
-    if (header->boundary_count || header->patch_offset || header->has_deferred_tasks ||
-        header->execution_bytes > binding.image_bytes - binding.calendar_offset ||
+    const uint64_t max_bytes = binding.image_bytes - binding.calendar_offset;
+    const uint64_t source_bytes = header->source_bytes;
+    const uint64_t exec_bytes = header->execution_bytes;
+    if (header->has_deferred_tasks || source_bytes < sizeof(CalendarRangeHeader) || source_bytes > max_bytes ||
+        exec_bytes < source_bytes || exec_bytes > max_bytes ||
         header->worker_count != cfg.cluster_count * PLATFORM_CORES_PER_BLOCKDIM || worker >= header->worker_count)
-        return false;
+        return plan;
     const auto *image = reinterpret_cast<const __gm__ uint8_t *>(header);
-    const uint64_t bytes = header->execution_bytes;
     const auto *lanes =
-        percounter_calendar_table<CalendarLane>(image, bytes, header->lanes_offset, header->worker_count);
-    if (!lanes) return false;
+        percounter_calendar_table<CalendarLane>(image, source_bytes, header->lanes_offset, header->worker_count);
+    if (!lanes) return plan;
     const auto &lane = lanes[worker];
     const uint64_t stride = lane.dispatch_replica_stride;
     const uint32_t total = lane.row_count;
-    // Only prepare complete windows here. Longer lanes and control rows
-    // continue to share the ordinary interpreter's binding pass.
-    if (!stride || !total || total > CALENDAR_WINDOW_SIZE || total != lane.business_end || lane.diagnostics_offset ||
-        header->progress_notify)
-        return false;
-    const auto *rows = percounter_calendar_table<CalendarExecutionRow>(image, bytes, lane.rows_offset, total);
-    if (!rows) return false;
-    constexpr uint32_t copies = CalendarLaunchWindow::local_replicas;
-    const uint32_t die = get_physical_core_id() / (PLATFORM_AICORE_PER_DIE * PLATFORM_CORES_PER_BLOCKDIM);
-    if (die >= PLATFORM_NUM_DIES) return false;
-    // The ordinary immutable calls carry no input waits. Use a logical
-    // reader group only on its own physical die, falling back otherwise.
-    const uint32_t replica = static_cast<uint32_t>(cfg.cluster_index) * CALENDAR_DISPATCH_REPLICAS / cfg.cluster_count;
-    if (replica / copies != die) return false;
-    const uint64_t displacement = replica * stride;
-    if (displacement >= bytes) return false;
-    const auto *base = image + displacement;
-    for (uint32_t i = 0; i < total; ++i) {
-        if (!percounter_window_row(rows[i])) return false;
-        const uint64_t offset = calendar_dispatch_offset(rows[i].dispatch_and_barriers);
-        if (offset + displacement + sizeof(CalendarDispatch) > bytes) return false;
-        dc_preload(reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ uint8_t *>(base) + offset), 0);
+    if (!stride || !total || lane.diagnostics_offset) return plan;
+    uint32_t replica = 0;
+    if (!percounter_estimate_dispatch_replica(cfg.cluster_index, physical_core_id, cfg.cluster_count, replica))
+        return plan;
+
+    const bool has_graph = cfg.control->graph_invocation_count != 0;
+    const __gm__ CalendarExecutionRow *rows = nullptr;
+    uint32_t available_rows = total;
+    if (!has_graph) {
+        if (header->boundary_count || header->patch_offset) return plan;
+        rows = percounter_calendar_table<CalendarExecutionRow>(image, source_bytes, lane.rows_offset, total);
+    } else {
+        if (!header->bootstrap_lane_cut) return plan;
+        const uint64_t boot_offset =
+            uint64_t{header->lanes_offset} + uint64_t{header->worker_count} * sizeof(CalendarLane);
+        if (boot_offset > source_bytes) return plan;
+        const auto *boot_lanes = percounter_calendar_table<CalendarLaneBootstrap>(
+            image, source_bytes, static_cast<uint32_t>(boot_offset), header->worker_count
+        );
+        if (!boot_lanes) return plan;
+        const auto &boot = boot_lanes[worker];
+        available_rows = boot.row_count;
+        if (!available_rows || available_rows > total || boot.diagnostics_offset) return plan;
+        rows = percounter_calendar_table<CalendarExecutionRow>(image, source_bytes, boot.rows_offset, available_rows);
     }
-    if (percounter_bind_window(base, rows, total, 0, false, window.calls, &window.first_prefetch) != total)
+    if (!rows) return plan;
+
+    if (has_graph && header->initial_graph_invocation != 0) {
+        plan.calendar = header;
+        plan.lane = &lane;
+        plan.rows = rows;
+        plan.preload_single_callable = true;
+        return plan;
+    }
+
+    if (replica != 0 && stride > source_bytes / replica) return plan;
+    const uint64_t displacement = uint64_t{replica} * stride;
+    if (displacement >= source_bytes) return plan;
+    const auto fits_dispatch = [&](const __gm__ CalendarExecutionRow &row) __aicore__ {
+        const uint64_t offset = calendar_dispatch_offset(row.dispatch_and_barriers);
+        return offset >= sizeof(CalendarRangeHeader) && offset <= source_bytes - displacement &&
+               sizeof(CalendarDispatch) <= source_bytes - displacement - offset &&
+               (offset + displacement) % alignof(CalendarDispatch) == 0;
+    };
+    if (!has_graph && !header->progress_notify && total <= CALENDAR_WINDOW_SIZE && total == lane.business_end &&
+        calendar_window_length(rows[0]) == total) {
+        bool all_window = true;
+        for (uint32_t i = 0; i < total; ++i) {
+            if (!percounter_window_row(rows[i]) || !fits_dispatch(rows[i])) {
+                all_window = false;
+                break;
+            }
+        }
+        if (all_window) {
+            plan.calendar = header;
+            plan.lane = &lane;
+            plan.rows = rows;
+            plan.count = total;
+            plan.replica = replica;
+            plan.stage = CalendarLaunchStage::Full;
+            plan.prefetch_arguments = replica != 0;
+            return plan;
+        }
+    }
+    constexpr uint16_t non_call = CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_PREDICATE;
+    if (!calendar_row_is_sync_all(rows[0].flags) && !(rows[0].flags & non_call) && fits_dispatch(rows[0])) {
+        plan.calendar = header;
+        plan.lane = &lane;
+        plan.rows = rows;
+        plan.replica = replica;
+        plan.warm_first_row = true;
+        plan.prefetch_arguments = replica != 0;
+    }
+    return plan;
+}
+
+struct DefaultLaunchStageOps {
+    __aicore__ void preload_dispatch(const __gm__ uint8_t *base, uint64_t offset) const {
+#if defined(__CCE_AICORE__)
+        dc_preload(reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ uint8_t *>(base) + offset), 0);
+#else
+        (void)base;
+        (void)offset;
+#endif
+    }
+
+    __aicore__ void preload_entry(uint64_t function) const {
+#if defined(__CCE_AICORE__)
+        percounter_preload_calendar_entry(function);
+#else
+        (void)function;
+#endif
+    }
+
+    __aicore__ void prefetch_arguments(__gm__ DispatchPayload *payload, uint64_t prefetch_word) const {
+#if defined(__CCE_AICORE__)
+        percounter_prefetch_arguments(payload, prefetch_word);
+#else
+        (void)payload;
+        (void)prefetch_word;
+#endif
+    }
+};
+
+// Stage a complete plain window or pre-warm the first launch row before START.
+template <typename StageOps = DefaultLaunchStageOps>
+static inline __aicore__ bool percounter_stage_launch_window_with_ops(
+    LaneConfig &cfg, const PercounterLaneBinding &binding, uint32_t worker, uint32_t physical_core_id,
+    CalendarLaunchWindow &window, StageOps ops = {}
+) {
+    const auto plan = percounter_plan_launch_window(cfg, binding, worker, physical_core_id);
+    if (plan.stage == CalendarLaunchStage::None) {
+        if (plan.preload_single_callable) {
+            if (cfg.control->callable_addresses_address != 0 &&
+                cfg.control->callable_addresses_address % alignof(uint64_t) == 0 &&
+                cfg.control->callable_addresses_count == 1) {
+                const uint64_t entry =
+                    *reinterpret_cast<const __gm__ uint64_t *>(cfg.control->callable_addresses_address);
+                if (entry != 0) ops.preload_entry(entry);
+            }
+        } else if (plan.warm_first_row) {
+            const auto *image = reinterpret_cast<const __gm__ uint8_t *>(plan.calendar);
+            const auto *base = image + uint64_t{plan.replica} * plan.lane->dispatch_replica_stride;
+            const uint64_t offset = calendar_dispatch_offset(plan.rows[0].dispatch_and_barriers);
+            ops.preload_dispatch(base, offset);
+            const auto *dispatch = reinterpret_cast<const __gm__ CalendarDispatch *>(base + offset);
+            const uint64_t entry = dispatch->kernel_entry;
+            if (entry != 0) ops.preload_entry(entry);
+            if (plan.prefetch_arguments) {
+                auto *payload = reinterpret_cast<__gm__ DispatchPayload *>(dispatch->args_address);
+                if (payload != nullptr) ops.prefetch_arguments(payload, dispatch->prefetch_word);
+            }
+        }
         return false;
-    window.calendar = header;
-    window.lane = &lane;
-    window.count = total;
+    }
+    const auto *image = reinterpret_cast<const __gm__ uint8_t *>(plan.calendar);
+    const auto *base = image + uint64_t{plan.replica} * plan.lane->dispatch_replica_stride;
+    const auto *rows = plan.rows;
+    for (uint32_t i = 0; i < plan.count; ++i) {
+        const uint64_t offset = calendar_dispatch_offset(rows[i].dispatch_and_barriers);
+        ops.preload_dispatch(base, offset);
+    }
+    if (percounter_bind_window(
+            base, rows, plan.count, 0, false, window.calls, &window.first_prefetch, nullptr, nullptr, 0,
+            plan.prefetch_arguments, ops
+        ) != plan.count)
+        return false;
+    if (plan.prefetch_arguments) {
+        ops.prefetch_arguments(
+            reinterpret_cast<__gm__ DispatchPayload *>(window.calls[0].arguments), window.first_prefetch
+        );
+    }
+    window.calendar = plan.calendar;
+    window.lane = plan.lane;
+    window.count = plan.count;
+    window.replica = plan.replica;
     return true;
+}
+
+template <typename PrefetchFirst, typename IssueWindow, typename RunFallback>
+inline __aicore__ AicoreWorkWindow percounter_dispatch_staged_window(
+    bool staged, const CalendarLaunchWindow &window, uint32_t actual_replica, LaneConfig &cfg,
+    __gm__ volatile uint32_t *lifecycle, PrefetchFirst &&prefetch_first, IssueWindow &&issue_window,
+    RunFallback &&run_fallback
+) {
+    if (staged && percounter_admit_staged_replica(window.replica, actual_replica)) {
+        cfg.dispatch_replica = actual_replica;
+        cfg.lifecycle_notify = lifecycle;
+        if (actual_replica == 0) {
+            prefetch_first(
+                reinterpret_cast<__gm__ DispatchPayload *>(window.calls[0].arguments), window.first_prefetch
+            );
+        }
+        return issue_window();
+    }
+    return run_fallback();
+}
+
+#if defined(__CCE_AICORE__)
+// Stage a complete plain window or pre-warm the first launch row before START.
+static inline __attribute__((noinline, cold)) __aicore__ bool percounter_stage_launch_window(
+    LaneConfig &cfg, const PercounterLaneBinding &binding, uint32_t worker, CalendarLaunchWindow &window
+) {
+    return percounter_stage_launch_window_with_ops(cfg, binding, worker, get_physical_core_id(), window);
 }
 #endif
 
@@ -696,6 +910,17 @@ inline __aicore__ void percounter_prepare_lane_context(
     context->global.async_group_index = static_cast<uint32_t>(block_idx);
     context->global.async_output_capture_refused = 0;
     percounter_ssbuf_store_field(&context->async_touched, uint32_t{0});
+    if (control->graph_invocation_count != 0 && coordinate.cluster_index >= 0 &&
+        static_cast<uint32_t>(coordinate.cluster_index) < SCHEDULER_CLUSTER_CAPACITY) {
+        const uint64_t prepare_offset = control->graph_prepare_offset;
+        if (prepare_offset >= sizeof(PercounterControl) && prepare_offset % alignof(PercounterGraphPrepare) == 0 &&
+            prepare_offset <= binding.image_bytes &&
+            sizeof(PercounterGraphPrepare) <= binding.image_bytes - prepare_offset) {
+            cfg.graph_ready_state = &scheduler_state_at<PercounterGraphPrepare>(control, prepare_offset)
+                                         ->cluster_ready[coordinate.cluster_index]
+                                         .state;
+        }
+    }
     cfg.args_dump_enabled = binding.args_dump_enabled;
     if (SIMPLER_GET_DFX_FLAG(get_aicore_profiling_flag(), SIMPLER_DFX_FLAG_PMU))
         cfg.pmu_reg_base = get_aicore_pmu_reg_base();
@@ -776,17 +1001,6 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
     if (!binding.valid_task_count) {
         percounter_fail(cfg, SchedulerGraphResult::INVALID_TASK_COUNT);
         return {};
-    }
-    if (control->graph_invocation_count != 0 && coordinate.cluster_index >= 0 &&
-        static_cast<uint32_t>(coordinate.cluster_index) < SCHEDULER_CLUSTER_CAPACITY) {
-        const uint64_t prepare_offset = control->graph_prepare_offset;
-        if (prepare_offset >= sizeof(PercounterControl) && prepare_offset % alignof(PercounterGraphPrepare) == 0 &&
-            prepare_offset <= binding.image_bytes &&
-            sizeof(PercounterGraphPrepare) <= binding.image_bytes - prepare_offset) {
-            cfg.graph_ready_state = &scheduler_state_at<PercounterGraphPrepare>(control, prepare_offset)
-                                         ->cluster_ready[coordinate.cluster_index]
-                                         .state;
-        }
     }
 #if defined(__CPU_SIM)
     if (!percounter_bind_sim_context(cfg.lane_context)) {
@@ -1016,29 +1230,36 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
         percounter_ssbuf_store_field(&cluster->start[0], launch_signal);
         percounter_ssbuf_store_field(&cluster->start[1], launch_signal);
 #endif
+#if defined(__CCE_AICORE__)
+        const uint32_t actual_replica = staged ? control->dispatch_replica_by_worker[block_idx] : 0U;
+#endif
         write_reg(RegId::COND, AICORE_IDLE_VALUE);
 #if defined(__CCE_AICORE__)
         // START certifies the full worker count checked against the header.
         // The staged calls need no topology-dependent Graph patching.
-        if (staged) {
-            cfg.lifecycle_notify = lifecycle;
-            percounter_prefetch_arguments(
-                reinterpret_cast<__gm__ DispatchPayload *>(window.calls[0].arguments), window.first_prefetch
-            );
-            percounter_ssbuf_store_field(&cfg.lane_context->global.async_present, uint32_t{0});
-            if (percounter_issue_window(cfg, window.calls, window.count, true, CalendarBarrierKind::None)) {
-                const auto &lane = *window.lane;
-                percounter_calendar_wait_exit(
-                    cfg, reinterpret_cast<const __gm__ uint8_t *>(window.calendar), window.calendar->execution_bytes,
-                    lane.exit_wait_offset, lane.exit_wait_count
-                );
+        work_window = percounter_dispatch_staged_window(
+            staged, window, actual_replica, cfg, lifecycle,
+            [&](__gm__ DispatchPayload *payload, uint64_t prefetch_word) __aicore__ {
+                percounter_prefetch_arguments(payload, prefetch_word);
+            },
+            [&]() __aicore__ {
+                percounter_ssbuf_store_field(&cfg.lane_context->global.async_present, uint32_t{0});
+                if (percounter_issue_window(cfg, window.calls, window.count, true, CalendarBarrierKind::None)) {
+                    const auto &lane = *window.lane;
+                    percounter_calendar_wait_exit(
+                        cfg, reinterpret_cast<const __gm__ uint8_t *>(window.calendar),
+                        window.calendar->execution_bytes, lane.exit_wait_offset, lane.exit_wait_count
+                    );
+                }
+                return cfg.work_window;
+            },
+            [&]() __aicore__ {
+                return run_percounter_lane<Empty, early>(control, block_idx, core_type, lifecycle, binding, cfg);
             }
-            work_window = cfg.work_window;
-        } else
+        );
+#else
+        work_window = run_percounter_lane<Empty, early>(control, block_idx, core_type, lifecycle, binding, cfg);
 #endif
-        {
-            work_window = run_percounter_lane<Empty, early>(control, block_idx, core_type, lifecycle, binding, cfg);
-        }
         // Normal completion already retired all work and trailing barriers on
         // this lane; derive the EXIT word directly from START to avoid a
         // trailing SoC SRAM poll round-trip.

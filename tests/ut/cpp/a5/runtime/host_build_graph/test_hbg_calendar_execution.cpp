@@ -2325,3 +2325,765 @@ TEST(PercounterScalarStorage, RejectsPartialExtendedRowsAndOverflowingAbsoluteTi
     cursor = 0;
     EXPECT_FALSE(percounter_decode_scalar_storage(&duration, 1, cursor, UINT64_MAX, record));
 }
+
+TEST(CalendarLaunchStaging, PreparesGraphReadyStateBeforeStartWhenControlAndClusterFit) {
+    struct Image {
+        PercounterControl control;
+        alignas(128) PercounterGraphPrepare prepare;
+        alignas(64) CalendarRangeHeader calendar;
+    } image{};
+    image.control.graph_invocation_count = 2;
+    image.control.graph_prepare_offset = offsetof(Image, prepare);
+    image.control.calendar_offset = offsetof(Image, calendar);
+    image.control.image_bytes = sizeof(image);
+    image.control.cluster_count = 4;
+    image.control.aiv_per_cluster = PLATFORM_AIV_CORES_PER_BLOCKDIM;
+    image.control.task_count = 1;
+    image.control.table_task_count = 1;
+    image.calendar.barrier_count = 3;
+    image.calendar.barrier_kinds_offset = sizeof(CalendarRangeHeader);
+
+    PercounterLaneBinding binding{};
+    binding.image_bytes = sizeof(image);
+    binding.calendar_offset = offsetof(Image, calendar);
+    percounter_warm_calendar_metadata(&image.control, 0, binding);
+    EXPECT_TRUE(binding.calendar_valid);
+    EXPECT_EQ(binding.barrier_count, 3U);
+
+    PercounterLaneBinding bad_binding{};
+    bad_binding.image_bytes = sizeof(PercounterControl) + sizeof(CalendarRangeHeader) - 1U;
+    bad_binding.calendar_offset = sizeof(PercounterControl);
+    percounter_warm_calendar_metadata(&image.control, 0, bad_binding);
+    EXPECT_FALSE(bad_binding.calendar_valid);
+
+    bad_binding = {};
+    bad_binding.image_bytes = sizeof(image);
+    bad_binding.calendar_offset = offsetof(Image, calendar) + 4U;
+    percounter_warm_calendar_metadata(&image.control, 0, bad_binding);
+    EXPECT_FALSE(bad_binding.calendar_valid);
+
+    bad_binding = {};
+    bad_binding.image_bytes = sizeof(image);
+    bad_binding.calendar_offset = sizeof(PercounterControl) - 8U;
+    percounter_warm_calendar_metadata(&image.control, 0, bad_binding);
+    EXPECT_FALSE(bad_binding.calendar_valid);
+
+    bad_binding = {};
+    bad_binding.image_bytes = sizeof(image);
+    bad_binding.calendar_offset = offsetof(Image, calendar);
+    percounter_warm_calendar_metadata(&image.control, -1, bad_binding);
+    EXPECT_FALSE(bad_binding.calendar_valid);
+
+    registers.fill(0);
+    startup_ssbuf.fill(0);
+    PercounterLaneBinding valid_binding = percounter_prepare_lane_binding(&image.control, 0, 4);
+    valid_binding.image_bytes = sizeof(image);
+    valid_binding.calendar_offset = offsetof(Image, calendar);
+    percounter_warm_calendar_metadata(&image.control, 0, valid_binding);
+    EXPECT_TRUE(valid_binding.calendar_valid);
+
+    LaneConfig cfg{};
+    percounter_prepare_lane_context(
+        cfg, &image.control, 0, valid_binding, SchedulerClusterCoordinate{2, 0}, 4, PLATFORM_AIV_CORES_PER_BLOCKDIM
+    );
+    EXPECT_EQ(cfg.graph_ready_state, &image.prepare.cluster_ready[2].state);
+
+    LaneConfig zero_graph_cfg{};
+    image.control.graph_invocation_count = 0;
+    percounter_prepare_lane_context(
+        zero_graph_cfg, &image.control, 0, valid_binding, SchedulerClusterCoordinate{2, 0}, 4,
+        PLATFORM_AIV_CORES_PER_BLOCKDIM
+    );
+    EXPECT_EQ(zero_graph_cfg.graph_ready_state, nullptr);
+
+    LaneConfig misaligned_cfg{};
+    image.control.graph_invocation_count = 2;
+    image.control.graph_prepare_offset = offsetof(Image, prepare) + 8;
+    percounter_prepare_lane_context(
+        misaligned_cfg, &image.control, 0, valid_binding, SchedulerClusterCoordinate{2, 0}, 4,
+        PLATFORM_AIV_CORES_PER_BLOCKDIM
+    );
+    EXPECT_EQ(misaligned_cfg.graph_ready_state, nullptr);
+
+    LaneConfig oob_cluster_cfg{};
+    image.control.graph_prepare_offset = offsetof(Image, prepare);
+    percounter_prepare_lane_context(
+        oob_cluster_cfg, &image.control, 0, valid_binding,
+        SchedulerClusterCoordinate{static_cast<int32_t>(SCHEDULER_CLUSTER_CAPACITY), 0}, 4,
+        PLATFORM_AIV_CORES_PER_BLOCKDIM
+    );
+    EXPECT_EQ(oob_cluster_cfg.graph_ready_state, nullptr);
+
+    LaneConfig truncated_cfg{};
+    valid_binding.image_bytes = offsetof(Image, prepare) + sizeof(PercounterGraphPrepare) - 1U;
+    percounter_prepare_lane_context(
+        truncated_cfg, &image.control, 0, valid_binding, SchedulerClusterCoordinate{2, 0}, 4,
+        PLATFORM_AIV_CORES_PER_BLOCKDIM
+    );
+    EXPECT_EQ(truncated_cfg.graph_ready_state, nullptr);
+}
+
+TEST(CalendarLaunchStaging, EstimatesDieLocalDispatchReplicaAcrossFullAndPartialTopologies) {
+    constexpr uint32_t lanes_per_die = PLATFORM_AICORE_PER_DIE * PLATFORM_CORES_PER_BLOCKDIM;
+    const auto aiv_phys = [&](uint32_t die, uint32_t local_cluster, uint32_t sub = 0) {
+        return die * lanes_per_die + PLATFORM_AICORE_PER_DIE + local_cluster * PLATFORM_AIV_CORES_PER_BLOCKDIM + sub;
+    };
+
+    uint32_t replica = UINT32_MAX;
+    // 32-cluster (16 per die): matching die logical clusters follow per-die half-split even with fused-off physical
+    // gaps.
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(0, 0U, 32U, replica));
+    EXPECT_EQ(replica, 0U);
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(7, 7U, 32U, replica));
+    EXPECT_EQ(replica, 0U);
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(7, 9U, 32U, replica));
+    EXPECT_EQ(replica, 0U);
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(7, aiv_phys(0, 9, 1), 32U, replica));
+    EXPECT_EQ(replica, 0U);
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(8, 10U, 32U, replica));
+    EXPECT_EQ(replica, 1U);
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(8, aiv_phys(0, 10, 0), 32U, replica));
+    EXPECT_EQ(replica, 1U);
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(15, 17U, 32U, replica));
+    EXPECT_EQ(replica, 1U);
+
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(23, lanes_per_die + 9U, 32U, replica));
+    EXPECT_EQ(replica, 2U);
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(23, aiv_phys(1, 9, 1), 32U, replica));
+    EXPECT_EQ(replica, 2U);
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(24, lanes_per_die + 10U, 32U, replica));
+    EXPECT_EQ(replica, 3U);
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(31, aiv_phys(1, 17, 0), 32U, replica));
+    EXPECT_EQ(replica, 3U);
+
+    // Asymmetric cluster_index crossing dies falls back to the physical per-die half-split.
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(16, 7U, 32U, replica));
+    EXPECT_EQ(replica, 0U);
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(16, 8U, 32U, replica));
+    EXPECT_EQ(replica, 1U);
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(15, lanes_per_die + 8U, 32U, replica));
+    EXPECT_EQ(replica, 3U);
+
+    // Full 36-cluster chip (18 per die, split at 9).
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(8, 8U, 36U, replica));
+    EXPECT_EQ(replica, 0U);
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(9, 9U, 36U, replica));
+    EXPECT_EQ(replica, 1U);
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(26, aiv_phys(1, 8, 1), 36U, replica));
+    EXPECT_EQ(replica, 2U);
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(27, aiv_phys(1, 9, 0), 36U, replica));
+    EXPECT_EQ(replica, 3U);
+
+    // Single-cluster and partial 2-cluster topologies use per-die physical half-split.
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(0, 0U, 1U, replica));
+    EXPECT_EQ(replica, 0U);
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(0, aiv_phys(0, 0, 1), 1U, replica));
+    EXPECT_EQ(replica, 0U);
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(0, 0U, 2U, replica));
+    EXPECT_EQ(replica, 0U);
+    ASSERT_TRUE(percounter_estimate_dispatch_replica(0, 2U, 2U, replica));
+    EXPECT_EQ(replica, 1U);
+
+    // Reject out-of-range physical core IDs, invalid cluster_index, and zero cluster count.
+    EXPECT_FALSE(percounter_estimate_dispatch_replica(0, PLATFORM_NUM_DIES * lanes_per_die, 32U, replica));
+    EXPECT_FALSE(percounter_estimate_dispatch_replica(-1, 0U, 32U, replica));
+    EXPECT_FALSE(percounter_estimate_dispatch_replica(32, 0U, 32U, replica));
+    EXPECT_FALSE(percounter_estimate_dispatch_replica(0, 0U, 0U, replica));
+}
+
+TEST(CalendarLaunchStaging, ClassifiesZeroGraphFullAndFirstRowWarming) {
+    constexpr uint32_t clusters = 2;
+    constexpr uint32_t workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
+    constexpr uint32_t kMaxRows = CALENDAR_WINDOW_SIZE + 2;
+    constexpr uint32_t kLanesPerDie = PLATFORM_AICORE_PER_DIE * PLATFORM_CORES_PER_BLOCKDIM;
+    struct Calendar {
+        CalendarRangeHeader header;
+        CalendarLane lanes[workers];
+        CalendarExecutionRow rows[kMaxRows];
+        CalendarDispatch dispatches[CALENDAR_DISPATCH_REPLICAS][kMaxRows];
+    };
+    struct Image {
+        PercounterControl control;
+        Calendar calendar;
+    } image{};
+    image.control.cluster_count = clusters;
+    image.control.aiv_per_cluster = PLATFORM_AIV_CORES_PER_BLOCKDIM;
+    image.control.calendar_offset = offsetof(Image, calendar);
+    image.control.image_bytes = sizeof(image);
+    image.control.task_count = 1;
+    image.control.table_task_count = 1;
+
+    auto &cal = image.calendar;
+    cal.header.worker_count = workers;
+    cal.header.lanes_offset = offsetof(Calendar, lanes);
+    cal.header.source_bytes = sizeof(Calendar);
+    cal.header.execution_bytes = sizeof(Calendar);
+    cal.lanes[0].rows_offset = offsetof(Calendar, rows);
+    cal.lanes[0].row_count = 2;
+    cal.lanes[0].business_end = 2;
+    cal.lanes[0].flags = CALENDAR_LANE_PLAIN_CALLS;
+    cal.lanes[0].dispatch_replica_stride = sizeof(CalendarDispatch) * kMaxRows;
+    for (uint32_t i = 0; i < kMaxRows; ++i) {
+        const uint32_t rem = i == 0 ? 1U : 0U;
+        cal.rows[i] = {
+            static_cast<uint32_t>(offsetof(Calendar, dispatches) + i * sizeof(CalendarDispatch)),
+            rem << CALENDAR_WINDOW_SHIFT,
+            0,
+            1,
+            0,
+            CALENDAR_EXEC_WINDOW
+        };
+    }
+
+    PercounterLaneBinding binding{};
+    binding.image_bytes = sizeof(image);
+    binding.calendar_offset = offsetof(Image, calendar);
+    binding.valid_task_count = true;
+    percounter_warm_calendar_metadata(&image.control, 0, binding);
+    ASSERT_TRUE(binding.calendar_valid);
+
+    LaneConfig cfg{};
+    cfg.control = &image.control;
+    cfg.cluster_index = 0;
+    cfg.cluster_lane = 0;
+    cfg.cluster_count = clusters;
+    cfg.aiv_per_cluster = PLATFORM_AIV_CORES_PER_BLOCKDIM;
+
+    // 0-Graph single-window lanes stage as Full across all four die-local replicas with or without barriers.
+    const std::array<std::pair<uint32_t, uint32_t>, 4> core_replicas{
+        std::pair<uint32_t, uint32_t>{0U, 0U},
+        std::pair<uint32_t, uint32_t>{1U, 1U},
+        std::pair<uint32_t, uint32_t>{kLanesPerDie, 2U},
+        std::pair<uint32_t, uint32_t>{kLanesPerDie + 1U, 3U},
+    };
+    for (const uint32_t barriers : {0U, 4U}) {
+        binding.barrier_count = barriers;
+        for (const auto [phys_core, expected_rep] : core_replicas) {
+            const auto plan = percounter_plan_launch_window(cfg, binding, 0, phys_core);
+            EXPECT_EQ(plan.stage, CalendarLaunchStage::Full);
+            EXPECT_EQ(plan.count, 2U);
+            EXPECT_EQ(plan.replica, expected_rep);
+            EXPECT_EQ(plan.rows, cal.rows);
+            EXPECT_FALSE(plan.warm_first_row);
+            EXPECT_FALSE(plan.preload_single_callable);
+            EXPECT_EQ(plan.prefetch_arguments, expected_rep != 0U);
+        }
+    }
+    binding.barrier_count = 0;
+
+    // Fallback to warm_first_row when progress_notify != 0, window length < total, row_count > window size, or
+    // non-window row exists.
+    cal.header.progress_notify = 1;
+    auto notify_plan = percounter_plan_launch_window(cfg, binding, 0, 1U);
+    EXPECT_EQ(notify_plan.stage, CalendarLaunchStage::None);
+    EXPECT_TRUE(notify_plan.warm_first_row);
+    EXPECT_EQ(notify_plan.replica, 1U);
+    EXPECT_TRUE(notify_plan.prefetch_arguments);
+    cal.header.progress_notify = 0;
+
+    cal.rows[0].mix_delta = 0;
+    auto split_window_plan = percounter_plan_launch_window(cfg, binding, 0, 1U);
+    EXPECT_EQ(split_window_plan.stage, CalendarLaunchStage::None);
+    EXPECT_TRUE(split_window_plan.warm_first_row);
+    EXPECT_EQ(split_window_plan.replica, 1U);
+    EXPECT_TRUE(split_window_plan.prefetch_arguments);
+    cal.rows[0].mix_delta = 1U << CALENDAR_WINDOW_SHIFT;
+
+    const uint32_t saved_row0_tag = cal.rows[0].dispatch_and_barriers;
+    cal.rows[0].dispatch_and_barriers = 0;
+    auto zero_offset_plan = percounter_plan_launch_window(cfg, binding, 0, 0U);
+    EXPECT_EQ(zero_offset_plan.stage, CalendarLaunchStage::None);
+    EXPECT_FALSE(zero_offset_plan.warm_first_row);
+    cal.rows[0].dispatch_and_barriers = saved_row0_tag;
+
+    cal.lanes[0].row_count = 3;
+    cal.lanes[0].business_end = 2;
+    auto tail_plan = percounter_plan_launch_window(cfg, binding, 0, 0U);
+    EXPECT_EQ(tail_plan.stage, CalendarLaunchStage::None);
+    EXPECT_TRUE(tail_plan.warm_first_row);
+    EXPECT_FALSE(tail_plan.prefetch_arguments);
+
+    cal.lanes[0].business_end = 3;
+    cal.rows[2].flags = 0;
+    cal.rows[2].wait_count = 1;
+    auto mixed_plan = percounter_plan_launch_window(cfg, binding, 0, 0U);
+    EXPECT_EQ(mixed_plan.stage, CalendarLaunchStage::None);
+    EXPECT_TRUE(mixed_plan.warm_first_row);
+    EXPECT_FALSE(mixed_plan.prefetch_arguments);
+    cal.rows[2].flags = CALENDAR_EXEC_WINDOW;
+    cal.rows[2].wait_count = 0;
+
+    cal.lanes[0].row_count = kMaxRows;
+    cal.lanes[0].business_end = kMaxRows;
+    auto long_plan = percounter_plan_launch_window(cfg, binding, 0, kLanesPerDie);
+    EXPECT_EQ(long_plan.stage, CalendarLaunchStage::None);
+    EXPECT_TRUE(long_plan.warm_first_row);
+    EXPECT_EQ(long_plan.replica, 2U);
+    EXPECT_TRUE(long_plan.prefetch_arguments);
+
+    // Non-window call row warms row 0, while SyncAll, control, and predicate rows never warm.
+    cal.rows[0].flags = 0;
+    cal.rows[0].wait_count = 1;
+    auto warm_plan = percounter_plan_launch_window(cfg, binding, 0, 0U);
+    EXPECT_EQ(warm_plan.stage, CalendarLaunchStage::None);
+    EXPECT_TRUE(warm_plan.warm_first_row);
+    EXPECT_FALSE(warm_plan.prefetch_arguments);
+
+    cal.rows[0].flags = CALENDAR_EXEC_SYNC_ALL;
+    EXPECT_FALSE(percounter_plan_launch_window(cfg, binding, 0, 0U).warm_first_row);
+    cal.rows[0].flags = CALENDAR_EXEC_CONTROL;
+    EXPECT_FALSE(percounter_plan_launch_window(cfg, binding, 0, 0U).warm_first_row);
+    cal.rows[0].flags = CALENDAR_EXEC_PREDICATE;
+    EXPECT_FALSE(percounter_plan_launch_window(cfg, binding, 0, 0U).warm_first_row);
+    cal.rows[0].flags = CALENDAR_EXEC_WINDOW;
+    cal.rows[0].wait_count = 0;
+    cal.lanes[0].row_count = 2;
+    cal.lanes[0].business_end = 2;
+
+    // Reject out-of-bounds stride displacement, out-of-bounds dispatch offset, misaligned dispatch, and invalid gates.
+    cal.lanes[0].dispatch_replica_stride = UINT32_MAX;
+    auto overflow_plan = percounter_plan_launch_window(cfg, binding, 0, 1U);
+    EXPECT_EQ(overflow_plan.stage, CalendarLaunchStage::None);
+    EXPECT_FALSE(overflow_plan.warm_first_row);
+    EXPECT_EQ(percounter_plan_launch_window(cfg, binding, 0, kLanesPerDie).stage, CalendarLaunchStage::None);
+
+    cal.lanes[0].dispatch_replica_stride = sizeof(CalendarDispatch) * kMaxRows;
+    cal.header.source_bytes = offsetof(Calendar, dispatches[0][0]) + sizeof(CalendarDispatch) - 1U;
+    auto oob_plan = percounter_plan_launch_window(cfg, binding, 0, 0U);
+    EXPECT_EQ(oob_plan.stage, CalendarLaunchStage::None);
+    EXPECT_FALSE(oob_plan.warm_first_row);
+    cal.header.source_bytes = sizeof(Calendar);
+
+    cal.lanes[0].dispatch_replica_stride = sizeof(CalendarDispatch) * kMaxRows + 8U;
+    auto misalign_plan = percounter_plan_launch_window(cfg, binding, 0, 1U);
+    EXPECT_EQ(misalign_plan.stage, CalendarLaunchStage::None);
+    EXPECT_FALSE(misalign_plan.warm_first_row);
+    cal.lanes[0].dispatch_replica_stride = sizeof(CalendarDispatch) * kMaxRows;
+
+    cal.lanes[0].diagnostics_offset = offsetof(Calendar, rows);
+    EXPECT_EQ(percounter_plan_launch_window(cfg, binding, 0, 0U).stage, CalendarLaunchStage::None);
+    cal.lanes[0].diagnostics_offset = 0;
+
+    cal.header.boundary_count = 1;
+    EXPECT_EQ(percounter_plan_launch_window(cfg, binding, 0, 0U).stage, CalendarLaunchStage::None);
+    cal.header.boundary_count = 0;
+
+    cal.header.patch_offset = 1;
+    EXPECT_EQ(percounter_plan_launch_window(cfg, binding, 0, 0U).stage, CalendarLaunchStage::None);
+    cal.header.patch_offset = 0;
+
+    cal.header.has_deferred_tasks = 1;
+    EXPECT_EQ(percounter_plan_launch_window(cfg, binding, 0, 0U).stage, CalendarLaunchStage::None);
+    cal.header.has_deferred_tasks = 0;
+
+    binding.profiling_level = 2;
+    EXPECT_EQ(percounter_plan_launch_window(cfg, binding, 0, 0U).stage, CalendarLaunchStage::None);
+    binding.profiling_level = 0;
+
+    binding.calendar_valid = false;
+    EXPECT_EQ(percounter_plan_launch_window(cfg, binding, 0, 0U).stage, CalendarLaunchStage::None);
+}
+
+TEST(CalendarLaunchStaging, ClassifiesMultiGraphPhaseZeroWarmingWithoutReadingExecutionRows) {
+    constexpr uint32_t clusters = 2;
+    constexpr uint32_t workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
+    constexpr uint32_t kLanesPerDie = PLATFORM_AICORE_PER_DIE * PLATFORM_CORES_PER_BLOCKDIM;
+    struct Calendar {
+        CalendarRangeHeader header;
+        CalendarLane lanes[workers];
+        CalendarLaneBootstrap boot_lanes[workers];
+        CalendarExecutionRow boot_rows[3];
+        CalendarDispatch dispatches[CALENDAR_DISPATCH_REPLICAS][2];
+        CalendarExecutionRow exec_rows[4];
+    };
+    struct Image {
+        PercounterControl control;
+        Calendar calendar;
+    } image{};
+    image.control.cluster_count = clusters;
+    image.control.aiv_per_cluster = PLATFORM_AIV_CORES_PER_BLOCKDIM;
+    image.control.graph_invocation_count = 2;
+    image.control.calendar_offset = offsetof(Image, calendar);
+    image.control.image_bytes = sizeof(image);
+    image.control.task_count = 4;
+    image.control.table_task_count = 2;
+
+    auto &cal = image.calendar;
+    cal.header.worker_count = workers;
+    cal.header.lanes_offset = offsetof(Calendar, lanes);
+    cal.header.boundary_count = 1;
+    cal.header.bootstrap_lane_cut = 2;
+    cal.header.initial_graph_invocation = 0;
+    cal.header.source_bytes = offsetof(Calendar, exec_rows);
+    cal.header.execution_bytes = sizeof(Calendar);
+    cal.lanes[0].rows_offset = offsetof(Calendar, exec_rows);
+    cal.lanes[0].row_count = 4;
+    cal.lanes[0].business_end = 4;
+    cal.lanes[0].flags = CALENDAR_LANE_PLAIN_CALLS;
+    cal.lanes[0].dispatch_replica_stride = sizeof(CalendarDispatch) * 2;
+    cal.boot_lanes[0].rows_offset = offsetof(Calendar, boot_rows);
+    cal.boot_lanes[0].row_count = 3;
+    // Leave exec_rows zeroed to ensure pre-START planning never reads >= source_bytes.
+    cal.boot_rows[0] = {
+        static_cast<uint32_t>(offsetof(Calendar, dispatches[0][0])),
+        1U << CALENDAR_WINDOW_SHIFT,
+        0,
+        1,
+        0,
+        CALENDAR_EXEC_WINDOW
+    };
+    cal.boot_rows[1] = {static_cast<uint32_t>(offsetof(Calendar, dispatches[0][1])), 0, 0, 1, 0, CALENDAR_EXEC_WINDOW};
+    cal.boot_rows[2] = {0, 1, 0, 0, 0, CALENDAR_EXEC_SYNC_ALL | CALENDAR_EXEC_SYNC_GRAPH_ENTRY};
+
+    PercounterLaneBinding binding{};
+    binding.image_bytes = sizeof(image);
+    binding.calendar_offset = offsetof(Image, calendar);
+    binding.valid_task_count = true;
+    percounter_warm_calendar_metadata(&image.control, 0, binding);
+    ASSERT_TRUE(binding.calendar_valid);
+
+    LaneConfig cfg{};
+    cfg.control = &image.control;
+    cfg.cluster_index = 1;
+    cfg.cluster_lane = 0;
+    cfg.cluster_count = clusters;
+    cfg.aiv_per_cluster = PLATFORM_AIV_CORES_PER_BLOCKDIM;
+
+    // Ordinary Multi-Graph Phase 0 (initial_graph_invocation == 0) warms row 0 via boot_lanes.
+    for (const uint32_t barriers : {0U, 3U}) {
+        binding.barrier_count = barriers;
+        const auto plan = percounter_plan_launch_window(cfg, binding, 0, kLanesPerDie);
+        EXPECT_EQ(plan.stage, CalendarLaunchStage::None);
+        EXPECT_TRUE(plan.warm_first_row);
+        EXPECT_FALSE(plan.preload_single_callable);
+        EXPECT_EQ(plan.rows, cal.boot_rows);
+        EXPECT_EQ(plan.replica, 2U);
+        EXPECT_TRUE(plan.prefetch_arguments);
+
+        const auto rep0_plan = percounter_plan_launch_window(cfg, binding, 0, 0U);
+        EXPECT_EQ(rep0_plan.stage, CalendarLaunchStage::None);
+        EXPECT_TRUE(rep0_plan.warm_first_row);
+        EXPECT_FALSE(rep0_plan.preload_single_callable);
+        EXPECT_EQ(rep0_plan.replica, 0U);
+        EXPECT_FALSE(rep0_plan.prefetch_arguments);
+    }
+    binding.barrier_count = 0;
+
+    // Initial Graph invocation requests single-callable preload without reading dispatches or prefetching arguments.
+    cal.header.initial_graph_invocation = 1;
+    const auto graph_first_plan = percounter_plan_launch_window(cfg, binding, 0, 0U);
+    EXPECT_EQ(graph_first_plan.stage, CalendarLaunchStage::None);
+    EXPECT_FALSE(graph_first_plan.warm_first_row);
+    EXPECT_TRUE(graph_first_plan.preload_single_callable);
+    EXPECT_FALSE(graph_first_plan.prefetch_arguments);
+    EXPECT_EQ(graph_first_plan.rows, cal.boot_rows);
+    cal.header.initial_graph_invocation = 0;
+
+    // SyncAll boot_rows[0] disables ordinary first-row warming.
+    cal.boot_rows[0] = {0, 1, 0, 0, 0, CALENDAR_EXEC_SYNC_ALL | CALENDAR_EXEC_SYNC_GRAPH_ENTRY};
+    const auto idle_plan = percounter_plan_launch_window(cfg, binding, 0, kLanesPerDie);
+    EXPECT_EQ(idle_plan.stage, CalendarLaunchStage::None);
+    EXPECT_FALSE(idle_plan.warm_first_row);
+    EXPECT_FALSE(idle_plan.preload_single_callable);
+
+    // Reject missing bootstrap cut, zero or overflowing boot_rows, and bootstrap diagnostics.
+    cal.boot_rows[0] = {
+        static_cast<uint32_t>(offsetof(Calendar, dispatches[0][0])),
+        1U << CALENDAR_WINDOW_SHIFT,
+        0,
+        1,
+        0,
+        CALENDAR_EXEC_WINDOW
+    };
+    cal.header.bootstrap_lane_cut = 0;
+    EXPECT_FALSE(percounter_plan_launch_window(cfg, binding, 0, 0U).warm_first_row);
+    cal.header.bootstrap_lane_cut = 2;
+
+    cal.boot_lanes[0].row_count = 0;
+    EXPECT_FALSE(percounter_plan_launch_window(cfg, binding, 0, 0U).warm_first_row);
+    cal.boot_lanes[0].row_count = cal.lanes[0].row_count + 1U;
+    EXPECT_FALSE(percounter_plan_launch_window(cfg, binding, 0, 0U).warm_first_row);
+
+    const uint32_t overflow_rows = static_cast<uint32_t>(
+        (cal.header.source_bytes - cal.boot_lanes[0].rows_offset) / sizeof(CalendarExecutionRow) + 1U
+    );
+    cal.lanes[0].row_count = overflow_rows;
+    cal.lanes[0].business_end = overflow_rows;
+    cal.boot_lanes[0].row_count = overflow_rows;
+    EXPECT_FALSE(percounter_plan_launch_window(cfg, binding, 0, 0U).warm_first_row);
+    cal.lanes[0].row_count = 4;
+    cal.lanes[0].business_end = 4;
+    cal.boot_lanes[0].row_count = 3;
+
+    cal.boot_lanes[0].diagnostics_offset = 64U;
+    EXPECT_FALSE(percounter_plan_launch_window(cfg, binding, 0, 0U).warm_first_row);
+    cal.boot_lanes[0].diagnostics_offset = 0;
+
+    cal.boot_rows[0].dispatch_and_barriers = 0;
+    EXPECT_FALSE(percounter_plan_launch_window(cfg, binding, 0, 0U).warm_first_row);
+    EXPECT_FALSE(percounter_plan_launch_window(cfg, binding, 0, kLanesPerDie).warm_first_row);
+}
+
+TEST(CalendarLaunchStaging, StagesReplicaPrefetchSafelyAndDispatchesOrFallsBackThroughProductionPath) {
+    constexpr uint32_t clusters = 2;
+    constexpr uint32_t workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
+    constexpr uint32_t kWorker = 0;
+    struct Calendar {
+        CalendarRangeHeader header;
+        CalendarLane lanes[workers];
+        CalendarLaneBootstrap boot_lanes[workers];
+        CalendarExecutionRow rows[2];
+        CalendarExecutionRow boot_rows[2];
+        CalendarExecutionExtra extra;
+        CalendarDispatch dispatches[CALENDAR_DISPATCH_REPLICAS][2];
+    };
+    struct Image {
+        PercounterControl control;
+        Calendar calendar;
+    } image{};
+
+    struct StageRecord {
+        std::vector<const void *> dispatch_preloads;
+        std::vector<uint64_t> entry_preloads;
+        std::vector<std::pair<const DispatchPayload *, uint64_t>> arg_prefetches;
+    };
+    struct RecordingStageOps {
+        StageRecord *record{nullptr};
+
+        void preload_dispatch(const uint8_t *base, uint64_t offset) const {
+            record->dispatch_preloads.push_back(base + offset);
+        }
+
+        void preload_entry(uint64_t function) const { record->entry_preloads.push_back(function); }
+
+        void prefetch_arguments(DispatchPayload *payload, uint64_t prefetch_word) const {
+            record->arg_prefetches.emplace_back(payload, prefetch_word);
+        }
+    };
+
+    alignas(32) uint32_t lifecycle = 2U;
+    uint64_t rep_state[CALENDAR_DISPATCH_REPLICAS][2]{};
+    DispatchPayload payloads[CALENDAR_DISPATCH_REPLICAS][2]{};
+    for (uint32_t rep = 0; rep < CALENDAR_DISPATCH_REPLICAS; ++rep) {
+        for (uint32_t row = 0; row < 2; ++row) {
+            payloads[rep][row].args[0] = reinterpret_cast<int64_t>(rep_state[rep]);
+            payloads[rep][row].args[1] = static_cast<int64_t>(row);
+        }
+    }
+    auto kernel = +[](int64_t *args) {
+        auto *state = reinterpret_cast<uint64_t *>(args[0]);
+        __atomic_fetch_add(&state[0], UINT64_C(1), __ATOMIC_RELEASE);
+        state[1] |= UINT64_C(1) << static_cast<uint32_t>(args[1]);
+    };
+    uint64_t single_callable = reinterpret_cast<uint64_t>(kernel);
+
+    const auto offset = offsetof(Image, calendar);
+    image.control.cluster_count = clusters;
+    image.control.aiv_per_cluster = PLATFORM_AIV_CORES_PER_BLOCKDIM;
+    image.control.calendar_offset = offset;
+    image.control.image_bytes = sizeof(image);
+    image.control.task_count = 2;
+    image.control.table_task_count = 2;
+
+    auto &cal = image.calendar;
+    cal.header.worker_count = workers;
+    cal.header.lanes_offset = offsetof(Calendar, lanes) - offsetof(Calendar, header);
+    cal.header.source_bytes = sizeof(Calendar);
+    cal.header.execution_bytes = sizeof(Calendar);
+    cal.lanes[kWorker].rows_offset = offsetof(Calendar, rows) - offsetof(Calendar, header);
+    cal.lanes[kWorker].row_count = 2;
+    cal.lanes[kWorker].business_end = 2;
+    cal.lanes[kWorker].flags = CALENDAR_LANE_PLAIN_CALLS;
+    cal.lanes[kWorker].dispatch_replica_stride = sizeof(CalendarDispatch) * 2;
+    cal.boot_lanes[kWorker].rows_offset = offsetof(Calendar, boot_rows) - offsetof(Calendar, header);
+    cal.boot_lanes[kWorker].row_count = 2;
+    for (uint32_t rep = 0; rep < CALENDAR_DISPATCH_REPLICAS; ++rep) {
+        for (uint32_t row = 0; row < 2; ++row) {
+            cal.dispatches[rep][row].kernel_entry = reinterpret_cast<uint64_t>(kernel);
+            cal.dispatches[rep][row].args_address = reinterpret_cast<uint64_t>(&payloads[rep][row]);
+            cal.dispatches[rep][row].extra_offset = offsetof(Calendar, extra) - offsetof(Calendar, header);
+            cal.dispatches[rep][row].prefetch_word = 100U + rep * 10U + row;
+        }
+    }
+    const auto row_tag = [&](uint32_t row) {
+        return static_cast<uint32_t>(
+            offsetof(Calendar, dispatches[0][0]) - offsetof(Calendar, header) + row * sizeof(CalendarDispatch)
+        );
+    };
+    cal.rows[0] = {row_tag(0), 1U << CALENDAR_WINDOW_SHIFT, 0, 1, 0, CALENDAR_EXEC_WINDOW};
+    cal.rows[1] = {row_tag(1), 0, 0, 1, 0, CALENDAR_EXEC_WINDOW};
+    cal.boot_rows[0] = {row_tag(0), 1U << CALENDAR_WINDOW_SHIFT, 0, 1, 0, CALENDAR_EXEC_WINDOW};
+    cal.boot_rows[1] = {row_tag(1), 0, 0, 1, 0, CALENDAR_EXEC_WINDOW};
+
+    PercounterLaneBinding binding{};
+    binding.image_bytes = sizeof(image);
+    binding.calendar_offset = offset;
+    binding.valid_task_count = true;
+    percounter_warm_calendar_metadata(&image.control, kWorker, binding);
+    ASSERT_TRUE(binding.calendar_valid);
+
+    PercounterSsbufRegion cluster{};
+    LaneConfig cfg{};
+    cfg.control = &image.control;
+    cfg.lifecycle_notify = &lifecycle;
+    cfg.cluster_index = 0;
+    cfg.cluster_lane = 0;
+    cfg.cluster_count = clusters;
+    cfg.aiv_per_cluster = PLATFORM_AIV_CORES_PER_BLOCKDIM;
+    cfg.bind_ssbuf(&cluster);
+
+    // Replica 0 Full staging never prefetches any row arguments before START.
+    CalendarLaunchWindow rep0_window{};
+    StageRecord rep0_rec{};
+    ASSERT_TRUE(
+        percounter_stage_launch_window_with_ops(cfg, binding, kWorker, 0U, rep0_window, RecordingStageOps{&rep0_rec})
+    );
+    EXPECT_EQ(rep0_window.replica, 0U);
+    EXPECT_EQ(rep0_window.count, 2U);
+    EXPECT_EQ(rep0_window.first_prefetch, 100U);
+    EXPECT_EQ(rep0_rec.dispatch_preloads.size(), 2U);
+    EXPECT_EQ(rep0_rec.entry_preloads.size(), 1U);
+    EXPECT_TRUE(rep0_rec.arg_prefetches.empty());
+
+    // Replica 1 Full staging prefetches Replica-1 row 1 in percounter_bind_window and row 0 before START.
+    CalendarLaunchWindow rep1_window{};
+    StageRecord rep1_rec{};
+    ASSERT_TRUE(
+        percounter_stage_launch_window_with_ops(cfg, binding, kWorker, 2U, rep1_window, RecordingStageOps{&rep1_rec})
+    );
+    EXPECT_EQ(rep1_window.replica, 1U);
+    EXPECT_EQ(rep1_window.count, 2U);
+    EXPECT_EQ(rep1_window.first_prefetch, 110U);
+    EXPECT_EQ(rep1_rec.dispatch_preloads.size(), 2U);
+    EXPECT_EQ(rep1_rec.entry_preloads.size(), 1U);
+    ASSERT_EQ(rep1_rec.arg_prefetches.size(), 2U);
+    EXPECT_EQ(rep1_rec.arg_prefetches[0].first, &payloads[1][1]);
+    EXPECT_EQ(rep1_rec.arg_prefetches[0].second, 111U);
+    EXPECT_EQ(rep1_rec.arg_prefetches[1].first, &payloads[1][0]);
+    EXPECT_EQ(rep1_rec.arg_prefetches[1].second, 110U);
+
+    // First-row warming respects the same Replica 0 vs Replica 1..3 argument prefetch gate.
+    cal.header.progress_notify = 1;
+    CalendarLaunchWindow warm_window{};
+    StageRecord warm_rep0_rec{};
+    EXPECT_FALSE(percounter_stage_launch_window_with_ops(
+        cfg, binding, kWorker, 0U, warm_window, RecordingStageOps{&warm_rep0_rec}
+    ));
+    EXPECT_EQ(warm_rep0_rec.dispatch_preloads.size(), 1U);
+    EXPECT_EQ(warm_rep0_rec.entry_preloads.size(), 1U);
+    EXPECT_TRUE(warm_rep0_rec.arg_prefetches.empty());
+
+    StageRecord warm_rep1_rec{};
+    EXPECT_FALSE(percounter_stage_launch_window_with_ops(
+        cfg, binding, kWorker, 2U, warm_window, RecordingStageOps{&warm_rep1_rec}
+    ));
+    EXPECT_EQ(warm_rep1_rec.dispatch_preloads.size(), 1U);
+    EXPECT_EQ(warm_rep1_rec.entry_preloads.size(), 1U);
+    ASSERT_EQ(warm_rep1_rec.arg_prefetches.size(), 1U);
+    EXPECT_EQ(warm_rep1_rec.arg_prefetches[0].first, &payloads[1][0]);
+    EXPECT_EQ(warm_rep1_rec.arg_prefetches[0].second, 110U);
+    cal.header.progress_notify = 0;
+
+    // Initial-Graph single-callable preload touches only the callable entry without preloading dispatches or arguments.
+    image.control.graph_invocation_count = 2;
+    image.control.callable_addresses_address = reinterpret_cast<uint64_t>(&single_callable);
+    image.control.callable_addresses_count = 1;
+    cal.header.bootstrap_lane_cut = 2;
+    cal.header.initial_graph_invocation = 1;
+    StageRecord graph_rec{};
+    EXPECT_FALSE(
+        percounter_stage_launch_window_with_ops(cfg, binding, kWorker, 0U, warm_window, RecordingStageOps{&graph_rec})
+    );
+    EXPECT_TRUE(graph_rec.dispatch_preloads.empty());
+    EXPECT_TRUE(graph_rec.arg_prefetches.empty());
+    ASSERT_EQ(graph_rec.entry_preloads.size(), 1U);
+    EXPECT_EQ(graph_rec.entry_preloads[0], single_callable);
+    cal.header.initial_graph_invocation = 0;
+    cal.header.bootstrap_lane_cut = 0;
+    image.control.callable_addresses_address = 0;
+    image.control.callable_addresses_count = 0;
+    image.control.graph_invocation_count = 0;
+
+    // Drive the production admission/dispatch helper on match (Replica 0 and Replica 1) and mismatch.
+    uint32_t issue_calls = 0;
+    uint32_t fallback_calls = 0;
+    std::vector<std::pair<const DispatchPayload *, uint64_t>> post_start_prefetches;
+    const auto dispatch_after_start = [&](bool is_staged, const CalendarLaunchWindow &win, uint32_t actual_replica) {
+        std::memset(rep_state, 0, sizeof(rep_state));
+        image.control.lane_error = 0;
+        image.control.lane_error_claim = 0;
+        cfg.work_window = {};
+        cfg.dispatch_replica = UINT32_MAX;
+        issue_calls = 0;
+        fallback_calls = 0;
+        post_start_prefetches.clear();
+        return percounter_dispatch_staged_window(
+            is_staged, win, actual_replica, cfg, &lifecycle,
+            [&](DispatchPayload *payload, uint64_t prefetch_word) {
+                post_start_prefetches.emplace_back(payload, prefetch_word);
+            },
+            [&]() {
+                ++issue_calls;
+                for (uint32_t i = 0; i < win.count; ++i) {
+                    win.calls[i].kernel(win.calls[i].arguments);
+                }
+                return AicoreWorkWindow{10U, 20U};
+            },
+            [&]() {
+                ++fallback_calls;
+                cfg.dispatch_replica = actual_replica;
+                percounter_calendar_loop(cfg, offset, sizeof(image));
+                return cfg.work_window;
+            }
+        );
+    };
+
+    // Matched Replica 0 prefetches row 0 after START and issues the staged calls directly.
+    const auto rep0_win = dispatch_after_start(true, rep0_window, 0U);
+    EXPECT_EQ(rep0_win.start_cycle, 10U);
+    EXPECT_EQ(cfg.dispatch_replica, 0U);
+    EXPECT_EQ(issue_calls, 1U);
+    EXPECT_EQ(fallback_calls, 0U);
+    ASSERT_EQ(post_start_prefetches.size(), 1U);
+    EXPECT_EQ(post_start_prefetches[0].first, &payloads[0][0]);
+    EXPECT_EQ(post_start_prefetches[0].second, 100U);
+    EXPECT_EQ(rep_state[0][0], 2U);
+    EXPECT_EQ(rep_state[0][1], UINT64_C(0b11));
+
+    // Matched Replica 1 skips post-START row-0 prefetch and issues Replica-1 calls directly.
+    const auto rep1_win = dispatch_after_start(true, rep1_window, 1U);
+    EXPECT_EQ(rep1_win.start_cycle, 10U);
+    EXPECT_EQ(cfg.dispatch_replica, 1U);
+    EXPECT_EQ(issue_calls, 1U);
+    EXPECT_EQ(fallback_calls, 0U);
+    EXPECT_TRUE(post_start_prefetches.empty());
+    EXPECT_EQ(rep_state[1][0], 2U);
+    EXPECT_EQ(rep_state[1][1], UINT64_C(0b11));
+
+    // Mismatched Replica (staged 1 vs actual 0) falls back to the normal runner from row 0 on actual replica 0.
+    dispatch_after_start(true, rep1_window, 0U);
+    EXPECT_EQ(image.control.lane_error, 0U);
+    EXPECT_EQ(issue_calls, 0U);
+    EXPECT_EQ(fallback_calls, 1U);
+    EXPECT_TRUE(post_start_prefetches.empty());
+    EXPECT_EQ(rep_state[0][0], 2U);
+    EXPECT_EQ(rep_state[0][1], UINT64_C(0b11));
+    EXPECT_EQ(rep_state[1][0], 0U);
+
+    // Unstaged invocation ignores matching window.replica and enters the normal runner.
+    dispatch_after_start(false, rep1_window, 1U);
+    EXPECT_EQ(image.control.lane_error, 0U);
+    EXPECT_EQ(issue_calls, 0U);
+    EXPECT_EQ(fallback_calls, 1U);
+    EXPECT_TRUE(post_start_prefetches.empty());
+    EXPECT_EQ(rep_state[1][0], 2U);
+    EXPECT_EQ(rep_state[1][1], UINT64_C(0b11));
+    EXPECT_EQ(rep_state[0][0], 0U);
+
+    // Out-of-range actual replica also falls back cleanly without issuing staged calls.
+    image.control.lane_error = 0;
+    dispatch_after_start(true, rep1_window, CALENDAR_DISPATCH_REPLICAS);
+    EXPECT_EQ(issue_calls, 0U);
+    EXPECT_EQ(fallback_calls, 1U);
+    EXPECT_EQ(image.control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
+}

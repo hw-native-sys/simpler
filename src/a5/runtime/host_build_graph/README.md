@@ -172,26 +172,49 @@ steady-state GM invalidation writes when startup markers are already zero.
 Rejected lanes acknowledge via `rejected_exit_` and withdraw their own
 `aicore_done` before returning. Non-calendar A5 HBG and A5 TMR keep the COND
 nonce handshake.
+
 After reporting, an active A5 lane can use the discovery interval to prepare
-its local SSBUF context from the launch shape and Host metadata. It invalidates
-the data cache before this preparation. Until START, cached reads must stay
-off every cache line the AICPU can update.
+its local SSBUF context and `graph_ready_state` pointer from the launch shape
+and Host metadata inside `[0, source_bytes)`, preloading its `CalendarLane`
+entry and, when `bootstrap_lane_cut != 0`, its `CalendarLaneBootstrap` entry. It
+invalidates the data cache before this preparation. Until START, cached reads
+must stay off every cache line the AICPU can update.
 
-An ordinary calendar with hardware barriers can stage an entire lane that
-fits in one local window of at most twelve calls. The calls must have no
-predicates, software input waits or wide MIX joins. The Host binds
-all four ordinary dispatch replicas to equivalent read-only argument slots
-and descriptors. Every replica uses the same kernel entry, completion
-credits and tensor buffers. A lane divides the logical cluster range into
-four reader groups and stages only a replica on its own physical die.
-A group on the other die, a partial window, Graph assembly, deferred work
-or diagnostic collection retains the normal binding and replica selection.
+A lane can plan and stage an eligible complete plain window or pre-warm a
+leading dispatch before START:
 
-A staged lane checks the header's worker count against its launch shape.
-The supervisor already validates that same count against all discovered
-workers before issuing START. Only after acquiring START can a lane
-prefetch the first argument vector and issue the staged calls. This path
-retains hardware synchronization, per-call completion and final exit waits.
+- **`0-Graph` (`graph_invocation_count == 0`)**:
+  Stages a short single-window plain lane (`Full`, at most twelve calls without
+  `progress_notify`, predicates, software input waits, diagnostics, or wide MIX
+  joins, and matching Host's encoded `calendar_window_length(rows[0]) == row_count`
+  so consecutive barrierless windows stay on the normal interpreter) on its
+  estimated die-local replica, preloading dispatch cache lines and binding the
+  local call window. Replicas `1..3` prefetch argument vectors from Host-staged
+  copies before START, while Replica `0` points to the execution image restored
+  by AICPU and defers Call 0 argument prefetch until after START admission.
+  Longer, multi-window, or non-window ordinary lanes fall back to first-row
+  warming, preloading the first dispatch cache line and callable entry, and
+  prefetching Call 0's argument vector before START only on Replicas `1..3`.
+- **Multi-Graph Phase 0 (`graph_invocation_count != 0` and `bootstrap_lane_cut != 0`)**:
+  Uses Host-authored `boot_lanes` rows strictly inside `[0, source_bytes)`
+  without reading post-`source_bytes` execution rows. When
+  `initial_graph_invocation == 0`, it pre-warms the ordinary Phase-0 first row
+  (including argument prefetch only on Replicas `1..3`); when
+  `initial_graph_invocation != 0` and the run registers a single callable
+  (`callable_addresses_count == 1`), it preloads that callable entry without
+  reading unpatched Graph dispatches before START.
+
+The Host binds all four ordinary dispatch replicas (`0..3`) to equivalent
+read-only argument slots, kernel entries, completion credits, and tensor
+buffers. Multi-die launches (`cluster_count > PLATFORM_AICORE_PER_DIE`) estimate
+the die-local replica from `cluster_index` when on-die (matching per-die active
+bisection across fused-off clusters) and otherwise fall back to the per-die
+physical cluster half-split. After acquiring START, a staged `Full` lane checks
+`dispatch_replica_by_worker` against the staged replica before issuing any call
+(`percounter_admit_staged_replica`), falling back to the normal runner from row 0
+on mismatch. On match it sets `cfg.dispatch_replica`, issues the staged calls,
+and finishes with `exit_wait`, retaining hardware synchronization, per-call
+completion, and retirement.
 
 Each AIV initializes its own SSBUF mailbox with the prior lifecycle word
 before reporting. After acquiring START the AIC forwards it to both AIVs.

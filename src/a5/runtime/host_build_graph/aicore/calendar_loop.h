@@ -1142,7 +1142,6 @@ inline __aicore__ void percounter_observe_calendar_range(__gm__ void *begin, __g
     percounter_memory_barrier();
 }
 
-#if defined(__CCE_AICORE__)
 // Each phase's bindings are immutable once START or its Graph entry gate admits it.
 // The block context becomes live at each call.
 struct CalendarLocalCall {
@@ -1167,9 +1166,31 @@ struct CalendarLaunchWindow {
     const __gm__ CalendarLane *lane;
     uint64_t first_prefetch;
     uint32_t count;
+    uint32_t replica;
 };
 
 inline constexpr uint16_t CALENDAR_LOCAL_RELEASE = 1U << 6;
+
+struct DefaultCalendarWindowPrefetcher {
+    __aicore__ void preload_entry(uint64_t function) const {
+#if defined(__CCE_AICORE__)
+        percounter_preload_calendar_entry(function);
+#else
+        (void)function;
+#endif
+    }
+
+    __aicore__ void prefetch_arguments(__gm__ DispatchPayload *payload, uint64_t prefetch_word) const {
+#if defined(__CCE_AICORE__)
+        percounter_prefetch_arguments(payload, prefetch_word);
+#else
+        (void)payload;
+        (void)prefetch_word;
+#endif
+    }
+};
+
+#if defined(__CCE_AICORE__)
 // Start filling the dispatch cache once the rows belong to this phase.
 // A scan only reads immutable metadata and issues preloads, never a call.
 template <bool Trace>
@@ -1203,14 +1224,16 @@ static inline __aicore__ uint32_t percounter_prefetch_window(
     }
     return count;
 }
+#endif
 
 // Return the number bound. Only the active path reports a malformed
 // binding. A speculative load can fall back to normal dispatch after START.
-template <bool Trace = false>
+template <bool Trace = false, typename Prefetcher = DefaultCalendarWindowPrefetcher>
 static inline __aicore__ uint32_t percounter_bind_window(
     const __gm__ uint8_t *base, const __gm__ CalendarExecutionRow *rows, uint32_t count, uint64_t prefetched_entry,
     bool arguments_prefetched, CalendarLocalCall *calls, uint64_t *first_prefetch = nullptr,
-    const LaneConfig *profile = nullptr, uint64_t *entries = nullptr, uint32_t skip = 0
+    const LaneConfig *profile = nullptr, uint64_t *entries = nullptr, uint32_t skip = 0, bool prefetch_arguments = true,
+    Prefetcher prefetcher = {}
 ) {
     uint64_t previous_entry = prefetched_entry;
     for (uint32_t i = 0; i < count; ++i) {
@@ -1221,12 +1244,17 @@ static inline __aicore__ uint32_t percounter_bind_window(
         const uint64_t function = i == 0 && prefetched_entry ? prefetched_entry : binding->kernel_entry;
         auto *payload = reinterpret_cast<__gm__ DispatchPayload *>(binding->args_address);
         if (function == 0 || payload == nullptr) return i;
-        if (function != previous_entry) percounter_preload_calendar_entry(function);
+        if (function != previous_entry) prefetcher.preload_entry(function);
         previous_entry = function;
-        // Keep the first argument lines hot by prefetching them at START.
-        // The remaining calls can overlap their prefetch with discovery.
-        if (first_prefetch && i == 0) *first_prefetch = binding->prefetch_word;
-        else if (i != 0 || !arguments_prefetched) percounter_prefetch_arguments(payload, binding->prefetch_word);
+        // Startup windows (first_prefetch != nullptr) record row 0's prefetch word
+        // and prefetch subsequent rows only when prefetch_arguments is true
+        // (Replicas 1..3 use Host-staged copies; Replica 0 defers until START).
+        if (first_prefetch != nullptr) {
+            if (i == 0) *first_prefetch = binding->prefetch_word;
+            else if (prefetch_arguments) prefetcher.prefetch_arguments(payload, binding->prefetch_word);
+        } else if (i != 0 || !arguments_prefetched) {
+            prefetcher.prefetch_arguments(payload, binding->prefetch_word);
+        }
         auto &call = calls[i];
         call.kernel = reinterpret_cast<PercounterKernelFunc>(function);
         call.arguments = reinterpret_cast<__gm__ int64_t *>(payload->args);
@@ -1271,6 +1299,7 @@ static inline __aicore__ uint32_t percounter_bind_window(
     return count;
 }
 
+#if defined(__CCE_AICORE__)
 template <bool Trace = false, typename Stage = std::nullptr_t>
 static inline __aicore__ bool percounter_issue_window(
     const LaneConfig &cfg, const CalendarLocalCall *calls, uint32_t count, bool last, CalendarBarrierKind signaled,
