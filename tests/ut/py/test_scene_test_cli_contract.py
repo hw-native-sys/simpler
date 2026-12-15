@@ -589,6 +589,32 @@ def test_standalone_dispatch_forwards_every_diagnostic_flag(monkeypatch) -> None
     assert command[0] == sys.executable
 
 
+def test_standalone_l3_child_preserves_selected_cases(monkeypatch) -> None:
+    scene_test_module = importlib.import_module("simpler_setup.scene_test")
+
+    class Scene:
+        _st_level = 3
+        _st_runtime = "host_build_graph"
+        CASES = [{"name": name, "platforms": ["a5"], "manual": True} for name in ("first", "other", "last")]
+
+    commands = []
+
+    def capture(jobs, *_args, **_kwargs):
+        commands.extend(job.build_cmd([0, 1]) for job in jobs)
+        return [SimpleNamespace(returncode=0) for _ in jobs]
+
+    monkeypatch.setattr(scene_test_module, "ensure_pto_isa_root", lambda **_kwargs: None)
+    monkeypatch.setattr(scene_test_module, "_discover_module_test_classes", lambda _module: [Scene])
+    monkeypatch.setattr(parallel_scheduler, "run_jobs", capture)
+    argv = ["test_scene.py", "-p", "a5", "-d", "0-1", "--manual", "only", "--case", "first", "--case", "Scene::last"]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as result:
+        SceneTestCase.run_module(__name__)
+    assert result.value.code == 0
+    (command,) = commands
+    assert [command[i + 1] for i, arg in enumerate(command) if arg == "--case"] == ["Scene::first", "Scene::last"]
+
+
 @pytest.mark.parametrize("child", [False, True])
 def test_standalone_runtime_and_level_filter_without_marking_a_child(monkeypatch, child) -> None:
     scene_test_module = importlib.import_module("simpler_setup.scene_test")

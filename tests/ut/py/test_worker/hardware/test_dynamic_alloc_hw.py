@@ -40,6 +40,9 @@ import pytest
 @pytest.mark.requires_hardware
 @pytest.mark.platforms(["a2a3", "a5"])
 @pytest.mark.device_count(2)
+# A5 peer MapMem can fail with 507899 on the first domain allocation in either runtime.
+# https://github.com/hw-native-sys/simpler/actions/runs/49453246809/job/152232897988
+@pytest.mark.manual(["a5"])
 @pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
 def test_two_rank_allocate_release_round_trip(st_platform, st_device_ids, runtime):
     """End-to-end 2-rank hardware alloc + release round trip.

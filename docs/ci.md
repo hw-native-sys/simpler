@@ -35,10 +35,16 @@ A5 UT allows 60 minutes overall, including setup and device-queue waits. Each
 task client waits up to 60 minutes for queueing and execution together; actual
 device execution remains capped at 30 minutes per task.
 
-The Python `test_two_rank_comm_lifecycle` UT is manual-only on A5 while its
-barrier stream-sync timeout is investigated in [#3232](https://github.com/hw-native-sys/simpler/issues/3232).
-Default A5 UT runs exclude this case; `--manual include` or `--manual only`
-selects it for diagnostics. A2/A3 retains automatic coverage.
+Two Python hardware UTs run only as manual diagnostics on A5:
+
+- `test_two_rank_comm_lifecycle` can time out during barrier stream synchronization
+  ([#3232](https://github.com/hw-native-sys/simpler/issues/3232)).
+- `test_two_rank_allocate_release_round_trip` can fail on the first domain
+  allocation with [peer MapMem error 507899](https://github.com/hw-native-sys/simpler/actions/runs/49453246809/job/152232897988)
+  in both HBG and TMR.
+
+Use `--manual only` or `--manual include` to select these tests on A5.
+A2/A3 retains automatic coverage.
 
 ## Full Job Matrix
 
@@ -157,7 +163,7 @@ Maintainer/admin PR comment /run a3-network1
 | `st-onboard-a2a3` | a2a3 self-hosted | `pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device ...`, then separate SDMA-demo and `sdma_fault` device tasks; the RDMA demo is excluded. Daily adds the onboard DFX smokes. |
 | `st-framework-a2a3` | a2a3 self-hosted | `pytest examples tests/st --platform a2a3 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 4 -p no:xdist` in one exclusive four-device task, then verify plan/JUnit |
 | `ut-a5` | a5 self-hosted | SDK-only pytest and CTest run on the host. Device UT runs on four allocated cards. |
-| `st-onboard-a5` | a5 self-hosted | SDMA+URMA+RDMA build and `pytest examples tests/st --platform a5 --exclude-level 4 --device ...`, including SDMA and the active URMA regressions but excluding the RDMA demo. Daily adds the onboard DFX smokes. |
+| `st-onboard-a5` | a5 self-hosted | SDMA+URMA+RDMA build and `pytest examples tests/st --platform a5 --exclude-level 4 --device ...`, including SDMA and one URMA GET smoke but excluding the RDMA demo. Daily adds the other active URMA tests and onboard DFX smokes. |
 | `st-framework-a5` | a5 self-hosted | `pytest examples tests/st --platform a5 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 4 -p no:xdist` in one exclusive four-device task, then verify plan/JUnit |
 | `st-network1-onboard-a2a3` (Daily or `/run a3-network1`) | a pair of `a2a3pod` machines | `pytest examples tests/st --level 4 --platform a2a3 --device ... --max-parallel 1`, one L3 daemon on the peer |
 | `st-model-onboard-a5` | a5 self-hosted | Run the two-card EP2 DSpark K5 HBG smoke in Per-PR and the golden comparison in Daily. |
@@ -401,6 +407,24 @@ Use `"manual": True` on an individual `SceneTestCase.CASES` entry and
 `@pytest.mark.manual` on a standalone pytest test. The reusable scene-test
 workflows accept `manual_mode`; Per-PR callers use its `exclude` default and the
 Daily caller passes `include`.
+
+On A5 hardware, Per-PR keeps one URMA smoke test,
+`TestUrmaDeferredCompletionDemo` (`peer_fetch`). Each rank reads 64 KiB
+from its peer and checks the data and the dependent consumer's output.
+Keep other URMA scene tests, including new cases, in Daily until the
+stalls tracked in [#3085](https://github.com/hw-native-sys/simpler/issues/3085)
+are resolved. Set `"manual": ["a5"]` on each scene case so pytest and
+the standalone runner select the same cases. Use `@pytest.mark.manual(["a5"])`
+for standalone pytest functions. Pass `--manual include` to both the
+precompiler and pytest to reproduce Daily selection locally.
+
+Use `--manual only` to select manual cases, optionally with `--case`
+for a specific scene case. The HBG recovery script
+`tests/st/a5/host_build_graph/urma_recovery/test_urma_host_drain.py`
+calls pytest directly. Its default selection is empty. Pass
+`--platform a5 --manual only` or `--platform a5 --manual include` to
+select both `wait` and `poll`. Add `--collect-only` to inspect the selection
+without running on devices.
 
 The Sim host-build-graph invalid-input test keeps every distinct owner, output,
 dependency, and block-count error path in Per-PR, with two wide-count boundaries.
@@ -717,7 +741,7 @@ The scoped skip audit preserves these existing exceptions:
 | HBG unpublished-dlopen validation runs only on sim | Exact skip exception on its onboard architecture. |
 | A2/A3 HBG graph-execution AICore SO-reload probe runs only on sim | Exact reason on A2/A3; reported as skipped, never qualified. |
 | Quarantined A5 chunked URMA fetch | Exact existing quarantine reason on A2/A3 and A5: collection preserves explicit skip markers before platform filtering. It remains skipped and cannot satisfy required execution. |
-| A5 URMA GETs over 256 MiB ([#3085](https://github.com/hw-native-sys/simpler/issues/3085)) in `TestUrmaMultiJettyLargeGets::test_run`, `TestUrmaMultiJettyTiming::test_run` and `TestHbgUrmaLargeGets::test_run` | A2/A3 and A5 accept only the reason `A5 URMA GETs over 256 MiB are isolated pending investigation (#3085)`. The limit applies per request. PRs still run GETs at exactly 256 MiB. Remove both skip markers once repeated large GETs and subsequent small transfers pass on the same A5 device pair without a reset. |
+| A5 URMA GETs over 256 MiB ([#3085](https://github.com/hw-native-sys/simpler/issues/3085)) in `TestUrmaMultiJettyLargeGets::test_run`, `TestUrmaMultiJettyTiming::test_run` and `TestHbgUrmaLargeGets::test_run` | A2/A3 and A5 accept only the reason `A5 URMA GETs over 256 MiB are isolated pending investigation (#3085)`. The limit applies per request. Daily runs GETs at exactly 256 MiB. Remove both skip markers once repeated large GETs and subsequent small transfers pass on the same A5 device pair without a reset. |
 | A5 URMA PUTs over 256 MiB ([#3085](https://github.com/hw-native-sys/simpler/issues/3085)) in `TestUrmaChunkedPut::test_run`, `TestUrmaMultiJettyLargePuts::test_run` and `TestHbgUrmaLargePuts::test_run` | Collection preserves explicit skips before platform filtering, so A2/A3 and A5 accept only the reason `A5 URMA PUTs over 256 MiB can stall a device pair (#3085)`. Remove both `skip` and `coverage_skip` once repeated large PUTs and subsequent small URMA transfers pass on the same A5 device pair without a reset. |
 | Visible-device remapping receives the identity two-device grant `[0, 1]` | Exact reason allowed on A2/A3 and A5; other skips fail verification. |
 | A5 manual CSA frozen fixture absent | Exact exception; reported as skipped, never qualified. |

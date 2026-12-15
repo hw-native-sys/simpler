@@ -142,6 +142,7 @@ def _compile_terminal_get(platform):
     return compile_chip_callable_spec(spec, platform, runtime, key)
 
 
+@pytest.mark.manual(["a5"])
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime("host_build_graph")
 @pytest.mark.device_count(2)

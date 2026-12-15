@@ -79,8 +79,8 @@ under `outputs/urma/`.
 
 ## Validation scope
 
-The A5 onboard PR job exercises Gather PUT and contiguous GET. Daily includes
-the manual transfer and lifecycle cases. Use the three-device command above
+The A5 onboard Daily job covers Gather PUT, contiguous GET and the other
+transfer and lifecycle cases. Use the three-device command above
 to run the same selection locally. RDMA remains OFF by default.
 
 These cases request `workspace_engines=("urma",)` and obtain a checked context
