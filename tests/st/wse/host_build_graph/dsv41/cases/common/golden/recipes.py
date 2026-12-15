@@ -11,14 +11,23 @@
 """CANN package adapters shared by DSv4.1 A5 replay entry points."""
 
 import ctypes as ct
+import hashlib
+import importlib.util
+import json
 import os
 import subprocess
+import sys
+from contextlib import contextmanager
 from pathlib import Path
+from types import ModuleType
+from unittest.mock import patch
 
 import numpy as np
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_encoding import fp4_pack
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import F4, decode_fp8
+
+RECIPES_REVISION = "2239704f489094605cf6db9bf9d5837841754c1c"
 
 
 def cann_environment():
@@ -43,6 +52,51 @@ def cann_environment():
 
 def revision(directory):
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=directory, text=True).strip()
+
+
+def _unused_indexer_metadata(*args, **kwargs):
+    raise RuntimeError("unexpected Indexer metadata generation in a single-operator Recipes replay")
+
+
+def optional_imports(stack):
+    """Allow the single-card image to import classes for unused indexer paths."""
+    import torch_npu  # noqa: F401 -- registers operators before the vendor module loads.
+    from cann_ops_transformer.ops import ds41
+
+    if importlib.util.find_spec("cann_ops_transformer_experimental") is None:
+        module = ModuleType("cann_ops_transformer_experimental")
+        stack.enter_context(patch.dict(sys.modules, {module.__name__: module}))
+    if not hasattr(ds41, "quant_lightning_indexer_metadata"):
+        stack.enter_context(
+            patch.object(ds41, "quant_lightning_indexer_metadata", _unused_indexer_metadata, create=True)
+        )
+
+
+@contextmanager
+def recipes_model_namespace():
+    """Temporarily free the top-level models namespace for the Recipes checkout."""
+
+    def model_names():
+        return [name for name in sys.modules if name == "models" or name.startswith("models.")]
+
+    original = {name: sys.modules.pop(name) for name in model_names()}
+    try:
+        yield
+    finally:
+        for name in model_names():
+            del sys.modules[name]
+        sys.modules.update(original)
+
+
+def input_sha256(inputs):
+    """Hash names, logical shapes, dtypes and bytes in canonical sorted order."""
+    digest = hashlib.sha256()
+    for name, array in sorted(inputs.items()):
+        array = np.ascontiguousarray(array)
+        header = json.dumps([name, array.dtype.str, list(array.shape)], separators=(",", ":"))
+        digest.update(header.encode("ascii") + b"\n")
+        digest.update(memoryview(array).cast("B"))
+    return digest.hexdigest()
 
 
 class Aclnn:

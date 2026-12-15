@@ -8,23 +8,23 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "orchestration_api.h"
+#include "../../../../common/core_placement.h"
 #include <vector>
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
-    const unsigned mode = 1;
     const unsigned count = 20;
-    return {.expected_arg_count = 4 * count + 5};
+    return {.expected_arg_count = 4 * count + 5 + dsv41::CoreListWords};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const unsigned child = args.scalar<unsigned>(0), phase = args.scalar<unsigned>(1), mode = 1;
     const unsigned count = 20;
+    const dsv41::CoreList cores(args, 3);
     const auto device = rt_wse_device_id();
     const bool collective = true;
     if (collective)
         for (unsigned pe = 0; pe < 4; ++pe) {
             std::vector<wse::GroupMember> members;
             for (unsigned local = 0; local < count; ++local)
-                members.push_back({device, local, pe});
+                members.push_back({device, cores.core_at(local), pe});
             rt_define_wse_group(pe, members);
         }
     CoreTaskArgs blocks[20];
@@ -39,7 +39,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         blocks[local].add_input(args.tensor(4 * local + 2).ref());
         blocks[local].add_input(args.tensor(4 * local + 3).ref());
         blocks[local].add_scalar(4 * local + child, phase, device, args.scalar<uint32_t>(2));
-        launch.placement.emplace_back(local);
+        launch.placement.emplace_back(cores.core_at(local));
         launch.block_args.push_back(&blocks[local]);
     }
     CoreTaskArgs invocation;

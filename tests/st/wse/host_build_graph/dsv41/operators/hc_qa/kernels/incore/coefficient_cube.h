@@ -41,10 +41,16 @@ inline void coefficient_tile(__bf16 *input, __bf16 *weights, float *statistics, 
         TCVT(high, high_columns);
         TCVT(low, low_columns);
         TADD(local, high, low);
-        GMOV(stream0, 0, local);
-        GMOV(stream1, 1, local);
-        GMOV(stream2, 2, local);
-        GMOV(stream3, 3, local);
+        // Each PE publishes its partial to a separate shared Tile.
+        SharedTile<Panel> partial0, partial1, partial2, partial3;
+        TMOV<8>(partial0, local);
+        TMOV<4>(partial1, local);
+        TMOV<2>(partial2, local);
+        TMOV<1>(partial3, local);
+        TMOV(stream0, partial0);
+        TMOV(stream1, partial1);
+        TMOV(stream2, partial2);
+        TMOV(stream3, partial3);
         Panel zero, sum0, sum1, sum2, total;
         TEXPANDS(zero, 0.f);
         TADD(sum0, zero, stream0);

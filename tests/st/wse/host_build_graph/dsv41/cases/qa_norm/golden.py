@@ -25,6 +25,8 @@ class Tolerance(NamedTuple):
 
 
 QKV_BF16 = Tolerance(1e-2, 1 / 128, 0.005, "deepseek_v4_1_flash/qkv_proj_rope.py:compare_qkv_output")
+TAIL_BF16 = QKV_BF16._replace(max_error_ratio=0)
+CASES = ("fixed_batch", "random", "boundary")
 
 
 def measure(actual, expected, tolerance=None):
@@ -86,20 +88,19 @@ def regression_inputs(case):
         groups[0, :2] = [2.0**-122, -(2.0**-122)]  # zero E8M0 scale for a nonzero peak
         return np.ones((8, 1280), dtype="<f4"), bf16(groups.ravel())
 
-    # Hold the inputs fixed across these cases except for the tail value or the zero row.
     rng = np.random.default_rng(41)
     qa = rng.normal(size=(8, 1280)).astype("<f4")
     gamma = rng.uniform(-2, 2, size=1280).astype("<f4")
-    if case == "tail":
-        qa[0, -1] = 128
-    if case == "zero":
-        qa[3] = 0
+    qa[0, -1] = 128
+    qa[3] = 0
     return bf16(qa), bf16(gamma)
 
 
 def make_inputs(case):
-    gamma, qa = qr_fixture(41080)
+    if case not in CASES:
+        raise ValueError(f"unknown qa_norm case: {case}")
     if case == "fixed_batch":
+        gamma, qa = qr_fixture(41080)
         qa = np.where(qa < 0, -1.0, 1.0).astype("f4") * np.exp2(np.arange(8, dtype="f4")[:, None] - 4)
     else:
         qa, gamma = regression_inputs(case)
@@ -112,19 +113,29 @@ def reference(inputs):
     return dict(qr=qr.reshape(80, 1, 128), qr_codes=codes.reshape(80, 1, 128), qr_scales=scales.reshape(80, 1, 4))
 
 
+def check_random_rows(actual, expected):
+    """Check the tail's effect on the other channels and require an exact zero row."""
+    return {
+        "qr_tail_row": measure(actual[0], expected[0], TAIL_BF16),
+        "qr_zero_row": measure(actual[3], np.zeros_like(expected[3])),
+    }
+
+
 def check_shards(case, views):
     inputs = make_inputs(case)
     expected = reference(inputs)
     outputs = {name: np.stack([parts[b] for b in range(80)]) for name, parts in views.items()}
     errors = []
     for name, values in outputs.items():
-        tolerance = QKV_BF16 if name == "qr" and case not in ("fixed_batch", "boundary") else None
+        tolerance = QKV_BF16 if name == "qr" and case == "random" else None
         result = measure(values, expected[name], tolerance)
         if not result["passed"]:
             errors.append(f"{name}: {result}")
     qr = outputs["qr"].reshape(8, 1280)
-    if case == "zero" and np.any(qr[3]):
-        errors.append("QR row 3 must be exactly zero")
+    if case == "random":
+        for name, result in check_random_rows(qr, expected["qr"].reshape(8, 1280)).items():
+            if not result["passed"]:
+                errors.append(f"{name}: {result}")
     codes, scales = mx(qr)
     for name, derived in (("qr_codes", codes), ("qr_scales", scales)):
         if not np.array_equal(outputs[name].reshape(derived.shape), derived):

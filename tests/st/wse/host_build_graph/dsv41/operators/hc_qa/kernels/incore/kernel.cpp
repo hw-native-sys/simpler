@@ -8,7 +8,6 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#define DSV41_FRONT_TP80
 #include "coefficient_cube.h"
 #include "../../../../common/mx_quant.h"
 
@@ -30,7 +29,6 @@ template <class T, int C>
 using Vector = VecTileM16<T, 1, C>;
 template <class T, int C>
 using Memory = global_tensor<T, RowMajor<1, C>>;
-using Scalar = VecTileM16<float, 1, 1>;
 
 template <class T>
 T *at(uint8_t *local, uint64_t offset) {
@@ -38,19 +36,12 @@ T *at(uint8_t *local, uint64_t offset) {
 }
 #include "mix_ops.h"
 
-using hc_qa_math::exp_value;
 using hc_qa_math::mix_chunk;
 using hc_qa_math::sqrt_value;
-using hc_qa_math::sum;
-using hc_qa_math::weight_stream;
 
-#ifdef DSV41_FRONT_TP80
 static constexpr unsigned FrontMembers = 80;
-#else
-static constexpr unsigned FrontMembers = 32;
-#endif
 static constexpr unsigned HiddenShard = 5120 / FrontMembers;
-static constexpr unsigned PanelK = ((HiddenShard + 127) / 128) * 128;
+static constexpr unsigned PanelK = 128;
 
 static void prepare_token(uint8_t *local, unsigned pe, unsigned t, BF *input, float *pre_mix) {
     const unsigned width = HiddenShard;
@@ -65,10 +56,7 @@ static void prepare_token(uint8_t *local, unsigned pe, unsigned t, BF *input, fl
     stat[25] = y2;
 }
 
-template <bool PackCube>
-static void apply_norm32(
-    BF *y, BF *gamma, float inv, BF *out, F8 *codes, E8 *scale_byte, F8 *cube = nullptr, E8 *cube_scale = nullptr
-) {
+static void apply_norm32(BF *y, BF *gamma, float inv, BF *out, F8 *codes, E8 *scale_byte, F8 *cube, E8 *cube_scale) {
     Memory<BF, 32> my(y), mg(gamma), mn(out);
     Vector<BF, 32> yb, gb, norm;
     Vector<float, 32> yf, gf, unit, weighted;
@@ -84,7 +72,7 @@ static void apply_norm32(
     dsv41::Ocp32Scale scale;
     dsv41::quantize_ocp32(norm, packed, scale);
     dsv41::store_ocp32(packed, scale, codes, scale_byte);
-    if constexpr (PackCube) dsv41::store_ocp32(packed, scale, cube, cube_scale);
+    dsv41::store_ocp32(packed, scale, cube, cube_scale);
 }
 
 static void normalize_quantize(uint8_t *local, unsigned pe, unsigned t, float rms_epsilon) {
@@ -93,41 +81,14 @@ static void normalize_quantize(uint8_t *local, unsigned pe, unsigned t, float rm
         1.0f / sqrt_value(stat[25] * (1.0f / 5120) + rms_epsilon, at<float>(local, layout::SCRATCH) + 32 * pe);
     for (unsigned g = 0; g < HiddenShard / 32; ++g) {
         BF *y = at<BF>(local, layout::Y) + t * HiddenShard + 32 * g;
-        const unsigned row = FrontMembers == 80 ? t : 8 * pe + (t % 2);
-        apply_norm32<true>(
+        apply_norm32(
             y, at<BF>(local, layout::GAMMA) + 32 * g, inv, at<BF>(local, layout::NORM) + HiddenShard * t + 32 * g,
             at<F8>(local, layout::Q) + HiddenShard * t + 32 * g,
             at<E8>(local, layout::QSCALE) + (HiddenShard / 32) * t + g,
-            at<F8>(local, layout::CUBE_A) + PanelK * row + 32 * g,
-            at<E8>(local, layout::CUBE_AS) + (PanelK / 32) * row + g
+            at<F8>(local, layout::CUBE_A) + PanelK * t + 32 * g, at<E8>(local, layout::CUBE_AS) + (PanelK / 32) * t + g
         );
     }
 }
-
-#ifndef DSV41_FRONT_TP80
-// Each PE has its own 8-row operand: two real token rows and six zero
-// rows. No compute PE reads input written by another PE. K=160 uses two
-// K128 panels, with zero codes in the last 96 channels of panel 1.
-static void project_qa(uint8_t *local, unsigned pe) {
-    const unsigned pitch = 1280;
-    for (unsigned n = 0; n < 1280; n += 32) {
-        dsv41::Acc prev;
-        dsv41::mx_tile<256, 1280>(
-            at<F8>(local, layout::CUBE_A) + pe * 8 * 256, at<E8>(local, layout::CUBE_AS) + pe * 8 * 8,
-            at<F8>(local, layout::WQA), at<E8>(local, layout::WSCALE), n,
-            at<float>(local, layout::CUBE_OUT) + pe * 8 * 32, prev
-        );
-        for (unsigned row = 0; row < 2; ++row) {
-            Memory<float, 32> src(at<float>(local, layout::CUBE_OUT) + 32 * (8 * pe + row));
-            Memory<float, 32> dst(at<float>(local, layout::PACKED) + (2 * pe + row) * pitch + n);
-            Vector<float, 32> partial;
-            TLOAD(partial, src);
-            TSTORE(dst, partial);
-        }
-    }
-}
-
-#endif
 
 static void prepare_local(uint8_t *local, unsigned pe, BF *x, float *pre_mix) {
     for (unsigned t = pe * 2; t < pe * 2 + 2; ++t) {
@@ -140,7 +101,6 @@ static void prepare_local(uint8_t *local, unsigned pe, BF *x, float *pre_mix) {
     );
 }
 
-#ifdef DSV41_FRONT_TP80
 static void project_qa_columns(uint8_t *local, unsigned pe) {
     // All ten output panels use the same eight K128 activation rows.
     static_assert(PanelK == 128);
@@ -172,7 +132,6 @@ static void project_qa_columns(uint8_t *local, unsigned pe) {
         TSTORE(output, result);
     }
 }
-#endif
 
 template <unsigned Cols, unsigned Members>
 static void reduce(uint8_t *local, unsigned pe, uint64_t offset, const peer::Group &lane, allreduce::Phase phase) {
@@ -207,9 +166,6 @@ static void finalize(uint8_t *local, unsigned pe) {
             TSTORE(md, dest);
         }
     }
-#ifdef DSV41_QA_RECEIVERS128
-    if (rank >= FrontMembers) return;
-#endif
     write_coefficients(local, pe);
 }
 
@@ -255,12 +211,12 @@ extern "C" void kernel_entry(int64_t *args) {
     const auto rms_epsilon = __builtin_bit_cast(float, static_cast<uint32_t>(args[9]));
     auto block = wse::init_block_group(args);
     auto barrier = wse::init_group(args, pe);
-    auto lane = peer::mixed_group(local, layout::ARENA_BYTES, rank, 80, endpoints, device, &barrier);
-    lane.observations = observations + pe * 80;
+    auto lane = peer::mixed_group(local, layout::ARENA_BYTES, rank, FrontMembers, endpoints, device, &barrier);
+    lane.observations = observations + pe * FrontMembers;
     operator_linx::invoke(args, [&] {
         dsv41::prepare_hc_qa_norm(local, pe, phase, lane, rms_epsilon, x, pre_mix);
         dsv41::project_and_finish_hc_qa(local, pe, phase, lane, block);
         if (phase == 0) lane.publish(at<float>(local, layout::STATISTICS) + pe * 64, 64 * sizeof(float));
-        if (phase == 3) peer::publish_rows(lane, at<float>(local, layout::PACKED), 8, 1280 * 4, 1280 * 4, pe, 32 * 4);
+        if (phase == 3) peer::publish_rows(lane, at<float>(local, layout::PACKED), 8, 1280 * 4, 1280 * 4, pe);
     });
 }

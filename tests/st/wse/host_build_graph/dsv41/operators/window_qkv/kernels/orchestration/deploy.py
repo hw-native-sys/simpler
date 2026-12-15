@@ -15,16 +15,22 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from simpler.task_interface import DataType, TaskArgs, TensorArgType
+from simpler.task_interface import TaskArgs, TensorArgType
 
-from .....common.deployment import require_die
-from .....common.host_binding import encode_bf16
+from .....common.deployment import COLUMNS, RETICLES, ROWS, core_lists, pack_core_list, require_die
+from .....common.host_binding import encode_bf16, validate
 from .....common.peer_binding import prepare_peers as bind_peers
 from .....common.rotation import bf16_rotation
 from .....common.tensor_transfer import Endpoint
 from .layout import ARENA_BYTES, FIELDS
 
-OBSERVATION_BYTES = 4 * 40 * 56
+QUERY_RANKS = 64
+KV_RANKS = 40
+KV_CORES_PER_DEVICE = KV_RANKS // RETICLES
+KV_OFFSET = FIELDS["hidden"][0]
+KV_FIELDS = ("hidden", "kv_codes", "kv_scales", "wkv", "skv", "kv_sum", "kv_rotation")
+QUERY_FIELDS = tuple(name for name in FIELDS if name not in KV_FIELDS)
+OBSERVATION_BYTES = 4 * KV_RANKS * 56
 
 
 def checked(root, meta, name):
@@ -61,7 +67,7 @@ def bind_q_projection(inputs, rank, rotation):
     return {
         "wq": np.asarray(inputs["wq"])[16 * rank : 16 * (rank + 1)].transpose(1, 0, 2).tobytes(),
         "sq": np.asarray(inputs["sq"])[:, 512 * rank : 512 * (rank + 1)].transpose(1, 0, 2).tobytes(),
-        "rotation": bf16_rotation(rotation).tobytes(),
+        "rotation": rotation,
         "qr_input": None
         if inputs.get("qr_input") is None
         else np.asarray(getattr(inputs["qr_input"], "data", inputs["qr_input"]), "u1").tobytes(),
@@ -71,7 +77,7 @@ def bind_q_projection(inputs, rank, rotation):
     }
 
 
-def bind_kv_projection(inputs, rank):
+def bind_kv_projection(inputs, rank, rotation):
     hidden = inputs.get("hidden")
     hidden = (
         None if hidden is None else np.asarray(getattr(hidden, "data", hidden)).reshape(8, 80, 64).transpose(1, 0, 2)
@@ -80,13 +86,17 @@ def bind_kv_projection(inputs, rank):
         "hidden": None if hidden is None else encode_bf16(hidden[2 * rank : 2 * (rank + 1)]),
         "wkv": np.asarray(inputs["wkv"])[:, 128 * rank : 128 * (rank + 1)].transpose(1, 0, 2).tobytes(),
         "skv": np.asarray(inputs["skv"])[:, 4 * rank : 4 * (rank + 1)].tobytes(),
+        "kv_rotation": rotation if rank < 32 else None,
     }
 
 
 @dataclass
 class Binding:
     device_ids: tuple
-    arenas: dict
+    query_cores: tuple
+    kv_cores: tuple
+    query_arenas: tuple[Endpoint, ...]
+    kv_arenas: tuple[Endpoint, ...]
     observations: dict
     peers: object
     inputs: dict
@@ -100,21 +110,29 @@ class Binding:
     def output_endpoints(self):
         return self.outputs
 
+    @property
+    def next_global_offset(self):
+        return self.peers.next_global_offset
+
+    def add_core_tensors(self, args, child, *, kv):
+        arenas = self.kv_arenas if kv else self.query_arenas
+        for rank, arena in enumerate(arenas[child::4]):
+            args.add_tensor(arena.tensor(), TensorArgType.INOUT)
+            if kv:
+                observation = self.observations[4 * rank + child]
+                args.add_tensor(observation.tensor(), TensorArgType.INOUT)
+        if kv:
+            args.add_tensor(self.peers.endpoints[child], TensorArgType.INPUT)
+            args.add_tensor(self.peers.transport[child], TensorArgType.INOUT)
+
     def _launch(self, orch, handles, config, mode, phase, dependencies):
-        count = 10 if mode == 18 else 16
+        kv = mode == 18
         arguments = []
         for child in range(4):
             args = TaskArgs()
-            for local in range(count):
-                rank = 4 * local + child
-                args.add_tensor(
-                    self.arenas[rank].tensor(shapes=(ARENA_BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT
-                )
-                observation = self.observations[rank]
-                args.add_tensor(observation.tensor(), TensorArgType.INOUT)
-            args.add_tensor(self.peers.endpoints[child], TensorArgType.INPUT)
-            args.add_tensor(self.peers.transport[child], TensorArgType.INOUT)
-            for value in (child, phase, mode):
+            self.add_core_tensors(args, child, kv=kv)
+            cores = self.kv_cores if kv else self.query_cores
+            for value in (child, phase, mode, *pack_core_list(cores[child])):
                 args.add_scalar(value)
             for dependency in dependencies:
                 args.add_dep(dependency)
@@ -126,70 +144,107 @@ class Binding:
 
     def launch_kv(self, orch, handles, config, *, dependencies=()):
         projected = self._launch(orch, handles, config, 18, 0, dependencies)
-        reduced = self._launch(orch, handles, config, 18, 1, (projected,))
+        return self.finish_kv(orch, handles, config, dependencies=(projected,))
+
+    def finish_kv(self, orch, handles, config, *, dependencies):
+        reduced = self._launch(orch, handles, config, 18, 1, dependencies)
         return self._launch(orch, handles, config, 18, 2, (reduced,))
 
-    def launch(self, orch, handles, config, *, dependencies=(), compensated=False):
+    def launch(self, orch, handles, config, *, dependencies=(), compensated=True):
         query = self.launch_query(orch, handles, config, dependencies=dependencies, compensated=compensated)
         kv = self.launch_kv(orch, handles, config, dependencies=dependencies)
         return query, kv
 
 
-def deploy_window_qkv(worker, inputs, *, device_ids=(0, 1, 2, 3), workspace_offset=0, global_offset=96 * 1024 * 1024):
+def deploy_window_qkv(
+    worker,
+    inputs,
+    *,
+    device_ids=(0, 1, 2, 3),
+    workspace_offset=0,
+    global_offset=96 * 1024 * 1024,
+    query_cores=None,
+    kv_cores=None,
+):
     memories = require_die(worker, device_ids)
     if workspace_offset < 0 or workspace_offset % 64:
         raise ValueError("QKV workspace must be aligned")
+    query_cores = core_lists(query_cores, QUERY_RANKS // 4)
+    kv_cores = core_lists(kv_cores, KV_CORES_PER_DEVICE, first_core=ROWS * COLUMNS - KV_CORES_PER_DEVICE)
     if "options" in inputs:
         q, kv, rotation = capture_projection_inputs(inputs["options"])
         inputs = dict(inputs, **q, **kv, rotation=rotation)
-    arenas, observations = {}, {}
-    exposed = {name: {} for name in FIELDS}
-    for rank in range(64):
-        child, core = rank % 4, rank // 4
-        arena = memories[child].get_base_addr(coreid=core) + workspace_offset
-        if ARENA_BYTES + OBSERVATION_BYTES > arena.nbytes:
-            raise ValueError("QKV arena exceeds application SRAM")
-        arenas[rank] = arena
-        host = worker.create_buffer(ARENA_BYTES)
-        try:
-            host.shm.buf[:] = bytes(ARENA_BYTES)
-            parts = bind_q_projection(inputs, rank, inputs["rotation"])
-            if rank < 40:
-                parts.update(bind_kv_projection(inputs, rank))
-            for name, payload in parts.items():
-                if payload is None:
-                    continue
-                offset, size = FIELDS[name]
-                if len(payload) != size:
-                    raise ValueError(f"QKV {name} bytes differ from source shape")
-                host.shm.buf[offset : offset + size] = payload
-            worker.copy_to(arena, host)
-        finally:
-            worker.release_buffer(host)
-        for name, (offset, size) in FIELDS.items():
-            if name in ("hidden", "kv_codes", "kv_scales", "wkv", "skv", "kv_sum") and rank >= 40:
-                continue
-            exposed[name][rank] = Endpoint(arena + offset, size, child, core, device_ids[child])
-        observations[rank] = Endpoint(arena + ARENA_BYTES, OBSERVATION_BYTES, child, core, device_ids[child])
-    sources = tuple(
-        Endpoint(arenas[rank], ARENA_BYTES, rank % 4, rank // 4, device_ids[rank % 4]) for rank in range(40)
+
+    def region(rank, cores, offset, size):
+        child = rank % 4
+        core = cores[child][rank // 4]
+        address = memories[child].get_base_addr(coreid=core) + workspace_offset + offset
+        return Endpoint(address, size, child, core, device_ids[child])
+
+    query_arenas = tuple(region(rank, query_cores, 0, KV_OFFSET) for rank in range(QUERY_RANKS))
+    kv_arenas = tuple(region(rank, kv_cores, KV_OFFSET, ARENA_BYTES - KV_OFFSET) for rank in range(KV_RANKS))
+    observations = {rank: region(rank, kv_cores, ARENA_BYTES, OBSERVATION_BYTES) for rank in range(KV_RANKS)}
+    validate(
+        memories,
+        device_ids,
+        live=(),
+        writes=(
+            *((f"Q arena {rank}", arena) for rank, arena in enumerate(query_arenas)),
+            *((f"KV arena {rank}", arena) for rank, arena in enumerate(kv_arenas)),
+            *((f"KV observations {rank}", endpoint) for rank, endpoint in observations.items()),
+        ),
     )
+
+    rotation = bf16_rotation(inputs["rotation"]).tobytes()
+    encoded = []
+    exposed = {name: {} for name in FIELDS}
+    for arenas, fields, base_offset, bind in (
+        (query_arenas, QUERY_FIELDS, 0, lambda rank: bind_q_projection(inputs, rank, rotation)),
+        (kv_arenas, KV_FIELDS, KV_OFFSET, lambda rank: bind_kv_projection(inputs, rank, rotation)),
+    ):
+        for rank, arena in enumerate(arenas):
+            parts = bind(rank)
+            for name in fields:
+                offset, size = FIELDS[name]
+                if name != "kv_rotation" or rank < 32:
+                    exposed[name][rank] = arena.slice(offset - base_offset, size)
+            for name, payload in parts.items():
+                if payload is not None and len(payload) != FIELDS[name][1]:
+                    raise ValueError(f"QKV {name} bytes differ from source shape")
+            encoded.append((arena, base_offset, parts))
+
     peers = bind_peers(
         worker,
-        sources,
+        tuple(exposed["kv_sum"].values()),
         memories,
         consumer_devices=device_ids,
         global_offset=global_offset,
         observations=observations,
         device_ids=device_ids,
     )
+    for arena, base_offset, parts in encoded:
+        host = worker.create_buffer(arena.nbytes)
+        try:
+            host.shm.buf[:] = bytes(arena.nbytes)
+            for name, payload in parts.items():
+                if payload is not None:
+                    offset, size = FIELDS[name]
+                    first = offset - base_offset
+                    host.shm.buf[first : first + size] = payload
+            worker.copy_to(arena.address, host)
+        finally:
+            worker.release_buffer(host)
+
     return Binding(
         tuple(device_ids),
-        arenas,
+        query_cores,
+        kv_cores,
+        query_arenas,
+        kv_arenas,
         observations,
         peers,
         {name: exposed[name] for name in ("hidden", "qr_input", "qr_scales")},
-        {name: exposed[name] for name in ("query", "kv_codes", "kv_scales", "kv_sum", "rotation")},
+        {name: exposed[name] for name in ("query", "kv_codes", "kv_scales", "kv_sum", "rotation", "kv_rotation")},
     )
 
 
@@ -198,8 +253,12 @@ def deploy(worker, inputs, **kwargs):
 
 
 def prepare_resident(worker, projection_inputs, **kwargs):
-    return deploy_window_qkv(worker, dict(projection_inputs, hidden=None, qr_input=None, qr_scales=None), **kwargs)
+    return deploy_window_qkv(
+        worker,
+        dict(projection_inputs, hidden=None, qr_input=None, qr_scales=None),
+        **kwargs,
+    )
 
 
-def launch(worker, handles, binding, config):
-    return worker.submit(lambda orch, _args, _config: binding.launch(orch, handles, config))
+def launch(worker, handles, binding, config, *, compensated=True):
+    return worker.submit(lambda orch, _args, _config: binding.launch(orch, handles, config, compensated=compensated))

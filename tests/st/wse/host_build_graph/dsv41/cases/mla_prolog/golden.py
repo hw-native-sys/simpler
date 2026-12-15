@@ -13,6 +13,7 @@ import numpy as np
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.attention import update_window, window_qkv
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.mhc import qr_fixture
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.projection import qa_projection
 from tests.st.wse.host_build_graph.dsv41.cases.hc_qa import golden as hc
 from tests.st.wse.host_build_graph.dsv41.cases.qa_norm import golden as qa
 from tests.st.wse.host_build_graph.dsv41.cases.window_cache import golden as cache
@@ -29,30 +30,30 @@ def make_inputs(case):
 
 def reference(inputs):
     front = hc.compute(*inputs["front"][0])
-    normalized = qa.compute(front["qa"], inputs["front"][1])
+    weight, weight_scale = inputs["front"][0][-2:]
+    # The QR byte reference follows the ordered K64 partial sums feeding the native QA normalization.
+    qa_input = qa_projection(front["q"], front["qscale"], weight, weight_scale)
+    normalized = qa.compute(qa_input, inputs["front"][1])
     qr_codes, qr_scales = qa.mx(normalized)
-    # Only this independent oracle constructs logical intermediates on the Host.
-    q_inputs = dict(qr=normalized, hidden=front["norm"], options=inputs["options"])
-    projected = window_qkv(**qkv.logical_inputs(q_inputs))
-    cache_input = cache.make_inputs("fixed_batch")
-    logical = cache.logical_inputs(cache_input)
-    logical["kv"] = projected["kv_sum"]
-    # The production source's rotation comes from projection capture, shared by Q and KV.
-    projected_inputs = qkv.logical_inputs(q_inputs)
-    window = update_window(
-        logical["kv"],
-        logical["gamma"],
-        projected_inputs["cos"],
-        projected_inputs["sin"],
-        logical["initial"],
-        logical["slots"],
+    options = inputs["options"]
+    projection = qkv.logical_inputs(dict(qr=normalized, hidden=front["norm"], options=options))
+    projected = window_qkv(**projection)
+    capture_dir = options.get("rotated_cache_by_layer", {}).get(str(options.get("layer")), options["cache_capture"])
+    cache_inputs = cache.logical_inputs(
+        dict(
+            paths=dict(options, cache_capture=capture_dir),
+            kv=projected["kv_sum"],
+            rotation=np.stack((projection["cos"], projection["sin"]), axis=2),
+        )
     )
+    window = update_window(**cache_inputs)
     return dict(
         front=front,
         qr_codes=qr_codes.reshape(80, 128),
         qr_scales=qr_scales.reshape(80, 4),
         projected=projected,
         window=window,
+        window_slots=cache_inputs["slots"],
     )
 
 
@@ -75,16 +76,27 @@ def check(actual, expected):
         value = np.stack([actual[name][rank] for rank in range(80)]).reshape(expected[name].shape)
         results[name] = qa.measure(value, expected[name])
     projected = expected["projected"]
-    for rank, value in actual["projected_query"].items():
-        results[f"projected_query_{rank}"] = qkv.measure(value, projected["query"][:, rank], qkv.QKV_BF16)
-    for rank, value in actual["kv_sum"].items():
+    query = qkv.gather(actual["projected_query"]).transpose(1, 0, 2)
+    results["projected_query"] = qkv.measure(query, projected["query"], qkv.QKV_BF16)
+    for name in ("kv_codes", "kv_scales"):
+        values = qkv.gather(actual[name]).transpose(1, 0, 2).reshape(projected[name].shape)
+        results[name] = qkv.measure(values, projected[name])
+    kv_replicas = actual["kv_sum"]
+    first_kv = kv_replicas[min(kv_replicas)]
+    for rank, value in kv_replicas.items():
         results[f"kv_sum_{rank}"] = qkv.measure(value, projected["kv_sum"], qkv.KV_ACCUMULATOR)
+        results[f"kv_sum_replica_{rank}"] = qkv.measure(value, first_kv)
     for group, members in enumerate(FA_GROUPS):
         token, half = divmod(group, 2)
         for owner in members:
             results[f"query_{owner}"] = qkv.measure(
                 actual["query"][owner], projected["query"][token, half * 32 : (half + 1) * 32], qkv.QKV_BF16
             )
-    for owner, value in actual["window"].items():
+    slots = expected["window_slots"]
+    expected_fields = cache.fields(expected["window"], slots)
+    for owner in actual["query"]:
+        value = actual["window"][owner]
         results[f"window_{owner}"] = cache.measure(value, expected["window"])
+        for name, field in cache.fields(value, slots).items():
+            results[f"{name}_{owner}"] = cache.measure(field, expected_fields[name], cache.RULES[name])
     return results

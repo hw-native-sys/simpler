@@ -76,10 +76,11 @@ def run_case(
     built = indexer_build.add_qw(
         with_k=True, k_postprocess=k_postprocess, build_dir=work / "build", pto_isa_root=pto_isa_root
     )
-    (work / "producer-qa").mkdir(parents=True, exist_ok=True)
-    qa_callable = qa_norm.build(build_dir=work / "producer-qa") if case == "li_chain_bound" else None
+    qa_programs = (
+        qa_norm.build(build_dir=work / "producer-qa", pto_isa_root=pto_isa_root) if case == "li_chain_bound" else None
+    )
     fixture_callable = (
-        program.build_fixture(build_dir=work / "producer-copy", pto_isa_root=pto_isa_root) if qa_callable else None
+        program.build_fixture(build_dir=work / "producer-copy", pto_isa_root=pto_isa_root) if qa_programs else None
     )
     evidence = []
     try:
@@ -113,7 +114,7 @@ def run_case(
                         ],
                         k_inputs=dict(inputs["k_inputs"], x=np.full_like(inputs["k_inputs"]["x"], 0x3F80)),
                     )
-                    producer_handles = producer.register(worker, qa_callable, fixture_callable)
+                    producer_handles = producer.register(worker, qa_programs, fixture_callable)
                 binding = deploy(
                     worker,
                     deployed,
@@ -171,7 +172,9 @@ def run_case(
                 )
                 registration.retire(completion)
                 if producer_handles:
-                    for handle in reversed(producer_handles):
+                    qa_handles, fixture_handle = producer_handles
+                    worker.unregister(fixture_handle)
+                    for handle in qa_handles.values():
                         worker.unregister(handle)
                 record["registrations_retired"] = True
                 evidence.append(record)

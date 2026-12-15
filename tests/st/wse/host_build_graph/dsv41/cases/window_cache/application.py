@@ -12,7 +12,7 @@ from tests.st.wse.host_build_graph.dsv41.operators.window_cache import program
 
 INTERFACE_VERSION = 2
 
-cases = ("fixed_batch",)
+cases = ("fixed_batch", "low_amplitude")
 
 
 final_checks = {"operator_precision": golden.check_precision}

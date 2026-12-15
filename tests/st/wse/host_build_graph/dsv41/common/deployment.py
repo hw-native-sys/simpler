@@ -26,8 +26,13 @@ __all__ = [
     "EXPERT_UP",
     "EXPERT_DOWN",
     "require_die",
+    "core_lists",
+    "pack_core_list",
+    "CORE_LIST_WORDS",
     "balanced_expert_placement",
 ]
+
+CORE_LIST_WORDS = 2
 
 SOURCE_REVISION = "7ac79f42060231d9b320d50587ae83337497b235"
 ROUTED_UP = tuple(tuple(range(30 * r, 30 * r + 24)) for r in range(3))
@@ -52,6 +57,32 @@ def require_die(worker, device_ids=(0, 1, 2, 3)):
             continue
         raise ValueError("DSv4.1 requires the selected 30-Core test model")
     return memories
+
+
+def core_lists(placement, counts, *, first_core=0):
+    """Validate per-Device rows indexed by local logical Block."""
+    counts = (counts,) * RETICLES if isinstance(counts, int) else tuple(counts)
+    rows = (
+        tuple(tuple(range(first_core, first_core + count)) for count in counts)
+        if placement is None
+        else tuple(tuple(row) for row in placement)
+    )
+    if len(rows) != RETICLES:
+        raise ValueError("placement requires one Core list per Device")
+    for row, count in zip(rows, counts, strict=True):
+        if len(row) != count or any(type(core) is not int or not 0 <= core < ROWS * COLUMNS for core in row):
+            raise ValueError(f"placement requires {count} valid physical Core IDs per Device")
+        if len(set(row)) != count:
+            raise ValueError("placement requires distinct physical Cores within each Device")
+    return rows
+
+
+def pack_core_list(row):
+    """Match CoreList in core_placement.h: twelve 5-bit Core IDs per scalar."""
+    words = [0] * CORE_LIST_WORDS
+    for block, core in enumerate(row):
+        words[block // 12] |= core << (5 * (block % 12))
+    return words
 
 
 def balanced_expert_placement(device_ids=(0, 1, 2, 3), *, remapped=False):

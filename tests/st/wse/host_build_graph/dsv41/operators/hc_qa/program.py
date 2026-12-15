@@ -16,6 +16,7 @@ from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
+from ...common.deployment import CORE_LIST_WORDS
 from .kernels.orchestration.deploy import (
     bind_resident_inputs,
     deploy,
@@ -54,7 +55,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
         "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
     )
     return ChipCallable.build(
-        signature=[D.INOUT, D.INOUT, D.IN, D.IN] * 20 + [D.IN, D.INOUT] + [D.SCALAR] * 3,
+        signature=[D.INOUT, D.INOUT, D.IN, D.IN] * 20 + [D.IN, D.INOUT] + [D.SCALAR] * (3 + CORE_LIST_WORDS),
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=orchestration,

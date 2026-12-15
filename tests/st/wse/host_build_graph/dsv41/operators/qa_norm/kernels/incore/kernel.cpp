@@ -42,10 +42,16 @@ void rms_inverse(unsigned pe, BF *qa, Scalar &inverse) {
         TADD(total, total, chunk);
     }
     Scalar s0, s1, s2, s3, first_two, first_three, sum, mean, shifted, root;
-    GMOV(s0, 0, total);
-    GMOV(s1, 1, total);
-    GMOV(s2, 2, total);
-    GMOV(s3, 3, total);
+    // Each PE publishes its partial to a separate shared Tile.
+    SharedTile<Scalar> partial0, partial1, partial2, partial3;
+    TMOV<8>(partial0, total);
+    TMOV<4>(partial1, total);
+    TMOV<2>(partial2, total);
+    TMOV<1>(partial3, total);
+    TMOV(s0, partial0);
+    TMOV(s1, partial1);
+    TMOV(s2, partial2);
+    TMOV(s3, partial3);
     TADD(first_two, s0, s1);
     TADD(first_three, first_two, s2);
     TADD(sum, first_three, s3);
@@ -91,17 +97,22 @@ void prepare_qr_shards(
 }  // namespace dsv41
 
 extern "C" void kernel_entry(int64_t *args) {
-    const auto &arena = *reinterpret_cast<const Tensor *>(args[0]);
-    wse::SramView local;
-    if (!wse::make_sram_view(args, arena, local, get_core_id(args))) __builtin_trap();
-    const unsigned rank = args[1], pe = get_pe_id(args);
+    const auto &qa_input = *reinterpret_cast<const Tensor *>(args[0]);
+    const auto &arena = *reinterpret_cast<const Tensor *>(args[1]);
+    const unsigned core = get_core_id(args);
+    wse::SramView qa_view, local;
+    if (!wse::make_sram_view(args, qa_input, qa_view, core) || !wse::make_sram_view(args, arena, local, core))
+        __builtin_trap();
+    const unsigned rank = args[2], pe = get_pe_id(args);
+    const bool publish_bf16 = args[3] != 0;
     auto *base = reinterpret_cast<uint8_t *>(local.address);
     operator_linx::invoke(args, [&] {
         using namespace qa_norm_layout;
         dsv41::prepare_qr_shards(
-            rank, pe, reinterpret_cast<__bf16 *>(base + qa), reinterpret_cast<__bf16 *>(base + qa_norm_layout::gamma),
-            reinterpret_cast<__bf16 *>(base + qr), reinterpret_cast<__fp8_e4m3 *>(base + qr_codes),
-            reinterpret_cast<__fp8_e8m0 *>(base + qr_scales)
+            rank, pe, reinterpret_cast<__bf16 *>(qa_view.address), reinterpret_cast<__bf16 *>(base),
+            publish_bf16 ? reinterpret_cast<__bf16 *>(base + qr - qa_norm_layout::gamma) : nullptr,
+            reinterpret_cast<__fp8_e4m3 *>(base + qr_codes - qa_norm_layout::gamma),
+            reinterpret_cast<__fp8_e8m0 *>(base + qr_scales - qa_norm_layout::gamma)
         );
     });
 }

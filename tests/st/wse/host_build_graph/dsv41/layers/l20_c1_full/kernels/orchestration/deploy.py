@@ -209,7 +209,7 @@ def deploy(  # noqa: PLR0913
         task_traffic_peer_bytes=True,
         max_steps=inputs["options"].get("step_budget", 2_000_000_000),
     )
-    cache = input_window(binding, inputs)
+    cache = input_window(binding, dict(inputs, compensated_wq_b=True))
     sparse = dict(
         inputs["attention"],
         cache_bindings=cache,

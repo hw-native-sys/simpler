@@ -33,14 +33,13 @@ def build(
     recipes_dispatch=False,
     recipes_bf16=False,
     compensated_projection=False,
-    wq_b_compensated=False,
 ):
     root = Path(build_dir)
     root.mkdir(parents=True, exist_ok=True)
     programs = {}
     for name, module, flags in (
         ("engram", engram_program, {}),
-        ("front", mla_program, {"wq_b_compensated": wq_b_compensated}),
+        ("front", mla_program, {}),
         ("wo_input", input_program, {}),
         ("wo_projection", projection_program, {}),
         ("hc_ffn", hc_program, {}),

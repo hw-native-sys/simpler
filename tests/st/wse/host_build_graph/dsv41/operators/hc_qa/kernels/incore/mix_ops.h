@@ -29,18 +29,6 @@ static float sqrt_value(float x, float *scratch) {
     return *reinterpret_cast<volatile float *>(scratch);
 }
 
-// Keep the scalar control math on the device; use the model's vector EXP
-// for the nonlinear parts of the 4x4 coefficient matrix.
-static float exp_value(float x, float *scratch) {
-    *scratch = x;
-    Memory<float, 1> mem(scratch);
-    Scalar a, b;
-    TLOAD(a, mem);
-    TEXP(b, a);
-    TSTORE(mem, b);
-    return *reinterpret_cast<volatile float *>(scratch);
-}
-
 template <int C>
 static float sum(Vector<float, C> &v, float *scratch) {
     VecTileM16<float, 1, C, 1, 1> total;
@@ -86,14 +74,6 @@ static void mix_chunk(BF *x, unsigned width, const float *pre, BF *y, float *scr
     x2 += sum(s3, scratch);
 }
 
-static void weight_stream(BF *source, float weight, Vector<float, 32> &result) {
-    Memory<BF, 32> memory(source);
-    Vector<BF, 32> raw;
-    Vector<float, 32> value;
-    TLOAD(raw, memory);
-    TCVT(value, raw);
-    TMULS(result, value, weight);
-}
 // Two consecutive tokens occupy one PE. Each 4x4 FP32 matrix uses 16 lanes of
 // the same 128 B M32 tile. Indexed shuffles always keep the token bit (bit 4).
 using MatrixPair = VecTileM32<float, 32, 1>;

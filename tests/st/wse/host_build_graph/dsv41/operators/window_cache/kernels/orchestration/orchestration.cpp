@@ -8,17 +8,24 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "orchestration_api.h"
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 9}; }
+#include "../../../../common/core_placement.h"
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
+    return {.expected_arg_count = 8 * 4 + 2 + dsv41::CoreListWords};
+}
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     CoreTaskArgs blocks[8];
     WseLaunchSpec launch;
     launch.thread_num = 4;
     const unsigned child = args.scalar<unsigned>(0);
+    const auto rms_epsilon_bits = args.scalar<uint32_t>(1);
+    const dsv41::CoreList cores(args, 2);
+    if (child >= 4) __builtin_trap();
     for (unsigned local = 0; local < 8; ++local) {
-        blocks[local].add_inout(args.tensor(local).ref());
-        blocks[local].add_scalar(4 * local + child);
-        launch.placement.emplace_back(local);
+        for (unsigned input = 0; input < 3; ++input)
+            blocks[local].add_input(args.tensor(4 * local + input).ref());
+        blocks[local].add_inout(args.tensor(4 * local + 3).ref());
+        blocks[local].add_scalar(4 * local + child, rms_epsilon_bits);
+        launch.placement.emplace_back(cores.core_at(local));
         launch.block_args.push_back(&blocks[local]);
     }
     CoreTaskArgs invocation;

@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#define DSV41_WINDOW_QUERY_ENTRY
 #include "kernel.cpp"
 
-extern "C" void kernel_entry(int64_t *args) { window_qkv_entry<false>(args); }
+extern "C" void kernel_entry(int64_t *args) { project_window_q<false>(args); }

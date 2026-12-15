@@ -154,7 +154,7 @@ def _validate_residual(binding, inputs, memories, endpoints, attention_frames):
     )
 
 
-def input_window(binding, inputs, *, attention_frames=None):
+def input_window(binding, inputs, *, attention_frames=None, window_rms_epsilon=1e-20):
     opts = inputs["options"]
     if opts.get("input_layout", "sharded") != "sharded":
         raise ValueError("hc_qa supports only the sharded input layout on the 120-core runtime")
@@ -215,6 +215,7 @@ def input_window(binding, inputs, *, attention_frames=None):
         workspace_offset=binding.offset("front"),
         global_offset=binding.next_global_offset,
         rms_epsilon=1e-20,
+        window_rms_epsilon=window_rms_epsilon,
     )
     if (
         layer not in ENGRAM_LAYERS
@@ -228,11 +229,11 @@ def input_window(binding, inputs, *, attention_frames=None):
         mla_prolog.launch(binding.worker, handles, front, binding.config_for("front")),
         registrations=(
             handles["hc_qa"],
-            handles["qa_norm"],
+            handles["parallel"],
             *handles["window_qkv"].values(),
             handles["window_cache"],
-            *front.transfer_handles.values(),
             *front.gather_handles.values(),
+            *front.cache.transfer_handles.values(),
             *front.front.owned_transfer_handles,
         ),
     )

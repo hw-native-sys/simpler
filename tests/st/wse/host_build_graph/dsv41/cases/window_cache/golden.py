@@ -91,6 +91,9 @@ def make_inputs(case):
     rng.standard_normal((8, 32768))  # Preserve the fixed case's KV fixture.
     kv = rng.normal(size=(8, 512)).astype("f4")
     kv[0] = 0
+    if case == "low_amplitude":
+        kv[1].fill(1e-5)
+        angle[1].fill(0)
     return dict(
         paths=paths,
         kv=kv,

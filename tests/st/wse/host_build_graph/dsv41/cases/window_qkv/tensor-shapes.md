@@ -8,6 +8,10 @@ Q uses 64 Cores, each projecting one 512-dimensional head, with 128 columns per 
 
 Standalone cases register `project_window_q` (ID 17, 64 blocks) and `project_window_kv` (ID 18, 40 blocks), with four PEs per block. Logical blocks 0–39 execute KV projection and reduction. The complete layer registers `hc_qa` (ID 16), `window_kv` (ID 18) and `window_q` (ID 17) in that order. The complete-layer KV task launches 120 blocks; logical blocks 80–119 execute projection and reduction.
 
+Source revision `3523b69` builds standalone ID 17 with
+`DSV41_WQ_B_COMPENSATED`. The L20, L24 and L25 layer builds enable the same
+compensated Wq_b accumulation.
+
 The complete layer's `window_q` binds QA normalization, QR sharding and Q projection in one device argument block. Logical Cores 0–79 normalize and publish QR shards, and all 80 Cores participate in two platform Gathers. Cores 0–63 compute Q-B and RoPE after gathering the complete contiguous matrix and synchronizing within the Core. The complete layer's `window_kv` uses another device argument block to bind KV quantization, projection, reduction and cache postprocessing. Both branches read their own local copies from the same RoPE-coefficient binding.
 
 ## Inputs, shards and delivery
@@ -23,13 +27,11 @@ The complete layer executes AllGatherV separately after `rope_q`. Each FA Core g
 
 In complete-layer deployment, Core `80+r` consumes the two BF16 shards published by hc_qa, reads them in place, quantizes and projects them, then reduces across the last 40 Cores. KV results and rotation parameters on Cores 80–111 are delivered to window normalization.
 
-## Projection reuse and synchronization
+## Source projection reuse and synchronization
 
 Each PE reuses the FP8 activations and E8M0 scales of each K128 panel for four N32 output tiles. Q processes 10 panels in order, retaining four FP32 accumulators in tile registers; the last 64 columns undergo RoPE before writeback. Each KV PE loads only one set of activations and scales.
 
 Q gathering and KV quantization publish data within the Core using all four PEs before projection. KV projection writes by column and publishes all columns through intra-Core synchronization before SUM. After SUM, KV projection synchronizes all four PEs on Cores preparing cache in the same task, ensuring that local result rows have been fully written before cache reads. Complete-layer deployment assigns this synchronization to the first 32 KV blocks (80–111). The standalone KV case and complete-layer Cores 112–119 rely on Runtime task completion to deliver results.
-
-The pinned version's common helpers still contain two exit barriers that could be simplified. KV `sum_inplace` performs a 40-Core lane synchronization before returning, while its local consumers already have the intra-Core synchronization or task-completion guarantees above. Upstream `hc_qa` `gather_rows` performs a three-Core-group lane synchronization before returning, while KV reads the gathered results only in the next task. Both sites can be revalidated after the platform supports skipping exit barriers by call site. Entry synchronization and the middle SUM synchronization still publish data needed by remote reads.
 
 The following device final-state views are for the standalone case. Shapes include the capacity and padding actually observed by this case.
 
@@ -42,32 +44,60 @@ The following device final-state views are for the standalone case. Shapes inclu
 
 [Physical coordinates, data types and address lookup](../common/tensor-shapes.md#coordinates-encoding-and-runtime-addresses) · [MLA Prolog deployment](../../operators/mla_prolog/kernels/orchestration/deploy.py)
 
-## Standalone task regression
+## Simpler WSE placement and validation
 
-Run the following commands separately in the baseline and candidate source directories. Pass the same pinned-platform `WSE_SIM_ROOT`, 120-Core `RT120` (runtime directory) and `SDK` to both runs; use a fresh absolute path for each `OUT`.
+| Entry | Rank | Device-list index | Local Core |
+| ----- | ---- | ----------------- | ---------- |
+| Compensated Q 137 (standalone default) or Q 17 | 0–63 | rank % 4 | rank // 4 |
+| Standalone KV 18 (default) | 0–39 | rank % 4 | 20 + rank // 4 |
+| MLA Prolog KV 18 (default) | 0–39 | rank % 4 | 20 + rank // 4 |
+| MLA Prolog cache preparation 20 | 0–31 | rank % 4 | 20 + rank // 4 |
+
+The table shows default Core IDs. Deployment can use an ordered per-Device
+Core list for each projection. Host SRAM endpoints and the native placement
+and KV Group members use that same list. MLA takes the first 16 QA/HC blocks
+for Q and the first eight KV blocks for cache preparation. The lists preserve
+logical shard order when physical placement changes.
+
+MLA submits QA Norm and the local KV projection in one native graph after HC completes. Each reticle schedules 20 QA Norm Cores and 10 KV projection Cores at the same calendar tick. The parallel entry checks that the actual Core sets are disjoint on each Device. QR collection and KV reduction begin after the grouped run completes.
+
+Q and KV bind disjoint SRAM views. KV synchronizes its four PEs after local
+quantization and again after projection. Each PE then publishes its own
+128-column stripe through the common transport. The cross-Device reduction
+and gather each wait for the preceding grouped task. The KV PEs synchronize at
+the end of gather. Cache preparation waits for gather completion and reads the
+first 32 local KV result views directly.
+
+### Arithmetic and regression checks
+
+The source Q projection uses `TMATMUL_MX_ACC`. Its model, SuperScalarModel
+`34c11013`, computes each K128 panel from zero and then adds the previous
+accumulator. PTO-ISA `b226bae3` initializes the panel FMA with the previous
+accumulator. The native Q kernel computes each panel with `TMATMUL_MX` and adds
+it with `TADD` at the source panel boundary. Mode 137 uses the existing TwoSum
+path. Mode 18 uses one K128 panel per rank and preserves the FP32 reduction order.
+
+The independent test runs both original cases through the default compensated
+entry and also runs the synthetic case with explicitly uncompensated Q.
+It poisons the output and published partial buffers before replay, then checks
+precision with finite inputs and verifies fresh observations for both local SRAM
+and foreign GM. Each replay checks that all three KV stages execute on
+Cores 20–29 on every reticle.
+
+Run the independent projection and cache cases and the MLA composition with
+aligned four-Device allocations. The same command accepts `--device 4-7` to
+exercise the nonzero shared-GM domain.
 
 ```bash
-export OPENBLAS_NUM_THREADS=1
-python examples/build/build.py dsv41/operators/window_qkv --blocks 120 \
-    --runtime-manifest "$RT120/manifest.json" --toolchain "$SDK" --out "$OUT/application"
-python tools/soc_sim.py run "$OUT/application/scenario.json" --all-cases \
-    --host-threads 24 --timeout 3600 --out "$OUT/run"
-```
-
-In each side's `run/{synthetic,fixed_batch}/prepared-scenario.json`, check entries, IDs, block counts, PE counts and `owners` in `launch_plan.tasks`. Device, protocol and numerical checks in `verification.json` must all pass. Align logical blocks using the table above, check input and golden digests, then compare all four kinds of final-state tensors byte for byte. When using the `wse-remove-init-tasks` skill, set `COMPARE_FINAL` to the path of its `scripts/compare_final.py`:
-
-```bash
-for case in synthetic fixed_batch; do
-    python "$COMPARE_FINAL" "$BASE_OUT/run/$case" "$CAND_OUT/run/$case" || exit 1
-done
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/{window_qkv,window_cache,mla_prolog} \
+    --platform wsesim --runtime host_build_graph --device 0-3 --require-pto-isa --manual include
 ```
 
 ## WQ-B projection modes
 
-Entry 17 uses the standard projection in the standalone operator, L0,
-L2 and L3. Standalone L20, L24 and L25 and the resident chain compile
-entry 17 with the compensated projection. Resident L25 selects entry 137
-explicitly. Both compensated paths use the same TwoSum correction over
-ten K128 panels before BF16 conversion and RoPE. The standard path adds
-each panel result to the previous FP32 sum. KV uses a single panel in
-both builds.
+Entry 17 always runs the standard projection and adds each K128 panel
+to the previous FP32 sum. Entry 137 always runs the TwoSum compensated
+projection over the ten panels before BF16 conversion and RoPE. L0, L2,
+and L3 select entry 17. L20, L24, L25, and the resident chain select
+entry 137, which is also the standalone default. Entry 18 runs KV with
+one K128 panel per rank.
