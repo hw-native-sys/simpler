@@ -37,7 +37,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 100
           persist-credentials: false
 
@@ -77,12 +77,13 @@ jobs:
             exit 1
           fi
           echo "base_sha=$MERGE_BASE" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$HEAD_REV" >> "$GITHUB_OUTPUT"
 
       - name: Select lint build target
         id: lint-build
         env:
           BASE_SHA: ${{ steps.base.outputs.base_sha }}
-          HEAD_SHA: ${{ inputs.ref || github.sha }}
+          HEAD_SHA: ${{ steps.base.outputs.head_sha }}
         run: |
           needs_build=false
 
@@ -159,7 +160,7 @@ jobs:
       - name: Run pre-commit
         env:
           BASE_SHA: ${{ steps.base.outputs.base_sha }}
-          HEAD_SHA: ${{ inputs.ref || github.sha }}
+          HEAD_SHA: ${{ steps.base.outputs.head_sha }}
         run: |
           python -m pip install --retries 5 --timeout 60 "pre-commit==4.5.1"
           python -m pre_commit run --show-diff-on-failure --color=always \

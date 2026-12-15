@@ -77,6 +77,8 @@ struct Request {
     Scratch &scratch;
     uint32_t sync_id;
     bool put;
+    // Borrowed sessions retain their native workspace/QP binding across posts.
+    pto::comm::AsyncSession *existing_session = nullptr;
 };
 
 template <typename Tensor>
@@ -139,7 +141,7 @@ contains_transfer(const __gm__ pto::comm::rdma::RdmaMemInfo &mr, uint64_t addres
 template <typename Writer, typename Scratch>
 inline __aicore__ SubmitResult post_transfer(
     Writer &writer, InDieTarget target, const pto::comm::rdma::in_die::Transfer &transfer, Scratch &scratch,
-    uint32_t sync_id
+    uint32_t sync_id, pto::comm::AsyncSession *existing_session = nullptr
 ) {
     auto *info = target.info;
     auto *workspace = reinterpret_cast<__gm__ uint8_t *>(info);
@@ -148,13 +150,20 @@ inline __aicore__ SubmitResult post_transfer(
         transfer.bytes % 64 != 0 || !contains_transfer(memory[target.local_rank], transfer.local, transfer.bytes) ||
         !contains_transfer(memory[target.peer_rank], transfer.remote, transfer.bytes))
         return reject_invalid(writer);
-    pto::comm::AsyncSession session;
-    if (!pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(
-            scratch, workspace, target.local_rank, session, sync_id, target.qp_index
-        )) {
+    pto::comm::AsyncSession local_session;
+    auto &session = existing_session ? *existing_session : local_session;
+    if (existing_session) {
+        // The supplied binding is checked before slab reservation or WQE posting.
+        if (!session.valid || session.engine != pto::comm::DmaEngine::RDMA || session.contextGm != workspace ||
+            session.syncId != sync_id || session.qpIdxBase != target.qp_index)
+            return reject_invalid(writer);
+    } else if (!pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(
+                   scratch, workspace, target.local_rank, session, sync_id, target.qp_index
+               )) {
         return reject_invalid(writer);
     }
     const auto execution = pto::comm::rdma::MakeExecContext(session, target.peer_rank);
+    if (execution.myPe != target.local_rank) return reject_invalid(writer);
     auto *queue = pto::comm::rdma::in_die::GetQueue(info, target.peer_rank, target.qp_index);
     if (queue->sq.head == 0 || queue->sq.tail == 0 || queue->cq.tail == 0 || queue->sq.doorbell == 0 ||
         queue->cq.doorbell == 0 || queue->cq.buffer == 0 || queue->cq.stride != 32 || queue->sq.stride != 64 ||
@@ -216,7 +225,10 @@ inline __aicore__ SubmitResult post_transfer(
 }
 
 template <typename Writer, typename Dst, typename Src, typename Scratch>
-inline __aicore__ SubmitResult submit_request(Writer &writer, RdmaRequestDescriptor<Dst, Src, Scratch> request) {
+inline __aicore__ SubmitResult submit_request(
+    Writer &writer, RdmaRequestDescriptor<Dst, Src, Scratch> request,
+    pto::comm::AsyncSession *existing_session = nullptr
+) {
     using Element = typename Src::RawDType;
     static_assert(
         std::is_same_v<Element, typename Dst::RawDType> && Src::layout == Dst::layout,
@@ -236,8 +248,15 @@ inline __aicore__ SubmitResult submit_request(Writer &writer, RdmaRequestDescrip
         put ? pto::comm::rdma::in_die::kWrite : pto::comm::rdma::in_die::kRead
     };
     return post_transfer(
-        writer, {info, request.peer_rank, request.local_rank, 0}, transfer, request.scratch, request.sync_id
+        writer, {info, request.peer_rank, request.local_rank, 0}, transfer, request.scratch, request.sync_id,
+        existing_session
     );
+}
+
+template <typename Writer, typename Dst, typename Src, typename Scratch>
+inline __aicore__ SubmitResult
+submit_request(Writer &writer, RdmaRequestDescriptor<Dst, Src, Scratch> request, pto::comm::AsyncSession &session) {
+    return submit_request(writer, request, &session);
 }
 
 // The standalone builtin supplies domain-relative offsets and an explicit QP in its six scalar arguments.
@@ -276,7 +295,7 @@ inline __aicore__ SubmitResult submit_request(Writer &writer, const Request<Scra
     };
     return post_transfer(
         writer, {info, peer_rank, context->rankId, static_cast<uint32_t>(args.qp_index)}, transfer, request.scratch,
-        request.sync_id
+        request.sync_id, request.existing_session
     );
 }
 

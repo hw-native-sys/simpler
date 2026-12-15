@@ -472,6 +472,13 @@ int main(int argc, char **argv) {
         assert(context->windowsIn[0] == first.window && context->windowsOut[0] == first.window);
         assert(comm_workspace<CommWorkspaceKind::RDMA>(*context).addr != 0);
         assert(rdma_fixture::providers == 1);
+        size_t count = 0;
+        assert(comm_query_domain_allocation(first.handle.get(), 1, nullptr, 0, &count) == 0);
+        assert(count == 2);
+        std::vector<CommAllocationSpan> views(count);
+        assert(comm_query_domain_allocation(first.handle.get(), 1, views.data(), views.size(), &count) == 0);
+        assert(views[0].addr == first.context && views[0].bytes == sizeof(CommContext));
+        assert(views[1].addr == first.window && views[1].bytes == first.size);
         if (scenario == "gm_cleanup" || scenario == "ctx_cleanup") {
             fail_device_free_call = device_free_calls + (scenario == "gm_cleanup" ? 1 : 3);
             assert(first.release() == COMM_RECLAMATION_UNCONFIRMED);

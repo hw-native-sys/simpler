@@ -95,6 +95,16 @@ def test_selection_script_delegates_path_matching_to_the_shared_helper() -> None
     assert 'case "$path"' not in script
 
 
+def test_precommit_checks_the_resolved_checkout_commit() -> None:
+    workflow = yaml.safe_load(WORKFLOW.read_text())
+    steps = workflow["jobs"]["run"]["steps"]
+    checkout = next(step for step in steps if step.get("name") == "Checkout target")
+    assert checkout["with"]["ref"] == "${{ inputs.ref || github.sha }}"
+    for name in ("Select lint build target", "Run pre-commit"):
+        step = next(step for step in steps if step.get("name") == name)
+        assert step["env"]["HEAD_SHA"] == "${{ steps.base.outputs.head_sha }}"
+
+
 def test_clang_tidy_hook_delegates_path_matching_to_the_shared_helper() -> None:
     config = yaml.safe_load(PRE_COMMIT_CONFIG.read_text())
     clang_tidy_hook = next(

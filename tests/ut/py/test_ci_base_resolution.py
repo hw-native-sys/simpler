@@ -126,7 +126,7 @@ def test_local_base_needs_no_network(tmp_path, fork_history, workflow):
     assert result.returncode == 0, result.stderr
     assert fetches == []
     if workflow == "_pre-commit.yml":
-        assert outputs == {"base_sha": common}
+        assert outputs == {"base_sha": common, "head_sha": head}
     else:
         assert outputs["non_code_only"] == "true"
         assert outputs["a2a3_changed"] == outputs["a5_changed"] == "false"
@@ -138,7 +138,7 @@ def test_fork_with_diverged_main_preserves_the_pr_diff(tmp_path, fork_history, w
     result, outputs, fetches = _run_step(tmp_path, fork_history, checkout, head, workflow, fork_history[3])
     assert result.returncode == 0, result.stderr
     if workflow == "_pre-commit.yml":
-        assert outputs == {"base_sha": fork_history[2]}
+        assert outputs == {"base_sha": fork_history[2], "head_sha": head}
     else:
         assert outputs["non_code_only"] == "true"
         assert outputs["a2a3_changed"] == outputs["a5_changed"] == "false"
@@ -155,6 +155,52 @@ def test_omitted_head_sha_deepens_the_checked_out_commit(tmp_path, fork_history)
     assert outputs["non_code_only"] == "true"
     origin_fetches = [args for args in fetches if "origin" in args]
     assert origin_fetches and all(args[-1] == head for args in origin_fetches)
+
+
+@pytest.mark.parametrize(("path", "needs_build"), [("docs/new.md", "false"), ("src/common/new.cpp", "true")])
+def test_precommit_uses_checkout_when_event_commit_is_missing(tmp_path, fork_history, path, needs_build):
+    checkout, _ = _checkout(tmp_path, fork_history, 1)
+    env = fork_history[-1]
+    changed = checkout / path
+    changed.parent.mkdir(parents=True, exist_ok=True)
+    changed.write_text("change\n")
+    _git(checkout, "add", path, env=env)
+    _git(checkout, "commit", "-m", "checked out change", env=env)
+    head = _git(checkout, "rev-parse", "HEAD", env=env)
+    source = fork_history[0]
+    tree = _git(source, "rev-parse", "HEAD^{tree}", env=env)
+    event_head = _git(source, "commit-tree", tree, "-p", fork_history[3], "-m", "old merge snapshot", env=env)
+    missing = subprocess.run(
+        ["git", "cat-file", "-e", event_head], check=False, cwd=checkout, env=env, capture_output=True
+    )
+    assert missing.returncode != 0
+
+    result, outputs, fetches = _run_step(
+        tmp_path, fork_history, checkout, event_head, "_pre-commit.yml", fork_history[2]
+    )
+    assert result.returncode == 0, result.stderr
+    assert outputs == {"base_sha": fork_history[2], "head_sha": head}
+    assert fetches == []
+
+    workflow = yaml.safe_load((_ROOT / ".github/workflows/_pre-commit.yml").read_text())
+    selection = next(step for step in workflow["jobs"]["run"]["steps"] if step.get("id") == "lint-build")
+    output = tmp_path / "selection-output"
+    selected = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", selection["run"]],
+        cwd=checkout,
+        env={
+            **env,
+            "BASE_SHA": outputs["base_sha"],
+            "HEAD_SHA": outputs["head_sha"],
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_WORKSPACE": str(_ROOT),
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert selected.returncode == 0, selected.stderr
+    assert output.read_text().strip() == f"needs_build={needs_build}"
 
 
 @pytest.mark.parametrize("workflow", ["_pre-commit.yml", "_detect-changes.yml"])
