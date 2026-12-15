@@ -15,6 +15,7 @@
 #include "sram_storage.h"
 #include "dma_engine.h"
 #include "group_service.h"
+#include "counter_service.h"
 
 class DeviceRunner : public WseHostRunner {
 public:
@@ -60,6 +61,7 @@ private:
     void unload_executor();
     wse::SramStorage sram_;
     std::unique_ptr<wse::GroupService> group_service_;
+    std::unique_ptr<wse::CounterService> counter_service_;
     std::vector<std::unique_ptr<wse::DmaEngine>> dma_engines_;
     MemoryAllocator host_graph_storage_;
     struct ActiveRun;

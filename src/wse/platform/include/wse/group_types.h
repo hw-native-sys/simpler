@@ -18,12 +18,12 @@ struct GroupMember {
 static_assert(std::is_trivially_copyable_v<GroupMember> && std::is_standard_layout_v<GroupMember>);
 struct GroupPort {
     void *context{};
-    uint32_t (*rank)(void *, uint32_t, uint32_t, uint32_t){};
-    uint32_t (*size)(void *, uint32_t){};
-    GroupMember (*member)(void *, uint32_t, uint32_t){};
-    void (*sync)(void *, uint32_t, uint32_t, uint32_t){};
+    uint32_t (*rank)(void *, uint64_t task, uint32_t, uint32_t, uint32_t){};
+    uint32_t (*size)(void *, uint64_t task, uint32_t){};
+    GroupMember (*member)(void *, uint64_t task, uint32_t, uint32_t){};
+    void (*sync)(void *, uint64_t task, uint32_t, uint32_t, uint32_t){};
     void (*abort)(void *, const char *){};
-    void (*depart)(void *, uint32_t group_mask, uint32_t core, uint32_t pe){};
+    void (*depart)(void *, uint64_t task, uint32_t group_mask, uint32_t core, uint32_t pe){};
 };
 struct BlockGroupPort {
     void *context{};

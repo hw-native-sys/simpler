@@ -70,15 +70,41 @@ void define_group(OrchContext *ctx, uint32_t id, const std::vector<wse::GroupMem
                 throw std::invalid_argument("WSE group has duplicate or invalid members");
         }
         std::lock_guard lock(state.launches_mutex);
-        auto found = state.launches.groups.find(id);
-        if (found != state.launches.groups.end() &&
-            (found->second.size() != members.size() ||
-             std::memcmp(found->second.data(), members.data(), members.size() * sizeof(wse::GroupMember)) != 0))
-            throw std::invalid_argument("conflicting WSE group definition");
-        state.launches.groups[id] = members;
+        if (state.launches.groups.size() >= UINT32_MAX)
+            throw std::overflow_error("WSE group declaration count overflow");
+        state.launches.groups.push_back({id, members});
+        state.launches.current_groups[id] = state.launches.groups.size() - 1;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "WSE group definition rejected: %s\n", e.what());
         ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "%s", e.what());
+    }
+}
+wse::CounterHandle alloc_counter(OrchContext *ctx, const std::string &key, const WseCounterSpec &requested) {
+    auto &state = *static_cast<WseLaunchState *>(static_cast<const WseOrchOps *>(ctx->ops)->launch_state);
+    try {
+        auto spec = requested;
+        if (spec.device_ids.empty()) spec.device_ids.push_back(state.device_id);
+        std::sort(spec.device_ids.begin(), spec.device_ids.end());
+        if (key.empty() || key.size() > 128 || !spec.wait_timeout_ms ||
+            std::adjacent_find(spec.device_ids.begin(), spec.device_ids.end()) != spec.device_ids.end() ||
+            !std::binary_search(spec.device_ids.begin(), spec.device_ids.end(), state.device_id))
+            throw std::invalid_argument("invalid WSE counter declaration");
+        std::lock_guard lock(state.launches_mutex);
+        auto &definitions = state.launches.counters;
+        for (uint32_t i = 0; i < definitions.size(); ++i)
+            if (definitions[i].key == key) {
+                const auto &old = definitions[i].spec;
+                if (old.initial_value != spec.initial_value || old.device_ids != spec.device_ids ||
+                    old.wait_timeout_ms != spec.wait_timeout_ms)
+                    throw std::invalid_argument("conflicting WSE counter declaration");
+                return {i};
+            }
+        if (definitions.size() >= UINT32_MAX) throw std::overflow_error("WSE counter binding count overflow");
+        definitions.push_back({key, std::move(spec)});
+        return {uint32_t(definitions.size() - 1)};
+    } catch (const std::exception &error) {
+        ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "%s", error.what());
+        return {UINT32_MAX};
     }
 }
 TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &args, const WseLaunchSpec &launch) {
@@ -108,13 +134,23 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
         if (recording && !launch.group_ids.empty())
             throw std::invalid_argument("WSE group launches cannot be recorded in a Graph");
         for (auto id : launch.group_ids) {
-            if (id >= WSE_GROUP_COUNT || !state.launches.groups.count(id) || (group_mask & (1u << id)))
+            if (id >= WSE_GROUP_COUNT || !state.launches.current_groups.count(id) || (group_mask & (1u << id)))
                 throw std::invalid_argument("WSE launch group is undefined, duplicated or out of range");
             group_mask |= 1u << id;
         }
         if (group_mask && args.predicate().op != PredicateOp::NONE)
             throw std::invalid_argument("WSE group launches cannot be predicated");
         WseKernelLaunch captured;
+        {
+            std::lock_guard lock(state.launches_mutex);
+            for (auto id : launch.group_ids)
+                captured.groups.push_back(state.launches.current_groups.at(id));
+            for (auto counter : launch.counters) {
+                if (counter.index >= state.launches.counters.size())
+                    throw std::invalid_argument("WSE launch binds an unallocated counter");
+                captured.counters.push_back(counter.index);
+            }
+        }
         captured.blocks.resize(count);
         size_t tensor_count = 0;
         for (int32_t b = 0; b < count; ++b) {
@@ -232,6 +268,7 @@ void wse::bind_ops(OrchContext *ctx, WseOrchOps &ops, WseLaunchState &state) {
     ops.device_id = state.device_id;
     ops.global_tensor = global_tensor;
     ops.define_group = define_group;
+    ops.alloc_counter = alloc_counter;
     ops.submit_wse = submit;
     ops.launch_state = &state;
     ctx->ops = &ops;

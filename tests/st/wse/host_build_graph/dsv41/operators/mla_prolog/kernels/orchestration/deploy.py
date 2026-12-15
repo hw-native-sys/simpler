@@ -256,6 +256,7 @@ def deploy(
         dict(**q, **kv, rotation=rotation),
         device_ids=device_ids,
         workspace_offset=workspace_offset + 2 * 1024 * 1024,
+        kv_core_offset=20,
         global_offset=front.next_global_offset,
     )
     opts = inputs["options"]
@@ -266,6 +267,7 @@ def deploy(
         dict(initial, kv_sum=None, gamma=window_cache.cache_gamma(opts), rotation=rotation),
         device_ids=device_ids,
         workspace_offset=workspace_offset + 4 * 1024 * 1024,
+        producer_core_offset=20,
         global_offset=qkv.peers.next_global_offset,
         gather_program=built["exchange"],
     )
@@ -370,8 +372,31 @@ def deploy(
     )
 
 
-def prepare_resident(worker, inputs, **kwargs):
-    return deploy(worker, inputs, **kwargs)
+def prepare_resident(worker, inputs, *, reservations=None, **kwargs):
+    if reservations is None:
+        return deploy(worker, inputs, **kwargs)
+    devices = kwargs.get("device_ids", (0, 1, 2, 3))
+    reservations.check_devices(devices)
+    if "workspace_offset" in kwargs or "global_offset" in kwargs:
+        raise ValueError("reserved preparation owns its SRAM and GM offsets")
+    base = reservations.reserve(
+        "front",
+        6 * 1024 * 1024,
+        tuple((child, core) for child in range(4) for core in range(30)),
+        reason="original MLA Host contract reserves six MiB; internal gaps retained",
+    )
+    native = deploy(worker, inputs, workspace_offset=base, global_offset=reservations.global_offset, **kwargs)
+    outputs = dict(native.outputs)
+    for name in ("query", "window"):
+        outputs[name] = {
+            (*divmod(group, 2), lane): native.outputs[name][owner]
+            for group, owners in enumerate(FA_GROUPS)
+            for lane, owner in enumerate(owners)
+        }
+    for name, count in (("rotation", 64), ("x", 80), ("coefficients", 80)):
+        outputs[name] = tuple(native.outputs[name][rank] for rank in range(count))
+    outputs["window_replicas"] = tuple(native.outputs["window"][owner] for owner in sorted(native.outputs["window"]))
+    return reservations.finish(native, outputs)
 
 
 def launch(worker, handles, binding, config):

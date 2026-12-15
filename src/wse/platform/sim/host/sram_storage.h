@@ -18,6 +18,7 @@
 #include <vector>
 
 namespace wse {
+uint32_t global_memory_domain(uint32_t device);
 // Local SRAM belongs to each Core, sync SRAM to the device and global memory to its sharing domain.
 class SramStorage {
 public:

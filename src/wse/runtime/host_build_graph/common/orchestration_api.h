@@ -32,4 +32,9 @@ static inline void rt_define_wse_group(uint32_t id, const std::vector<wse::Group
     auto *ctx = current_orch_context();
     if (!ctx->ops->is_fatal(ctx)) static_cast<const WseOrchOps *>(ctx->ops)->define_group(ctx, id, members);
 }
+static inline wse::CounterHandle rt_alloc_wse_counter(const std::string &key, const WseCounterSpec &spec = {}) {
+    auto *ctx = current_orch_context();
+    if (ctx->ops->is_fatal(ctx)) return {UINT32_MAX};
+    return static_cast<const WseOrchOps *>(ctx->ops)->alloc_counter(ctx, key, spec);
+}
 static inline int32_t rt_available_core_count() { return rt_available_cluster_count(); }

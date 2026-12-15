@@ -13,7 +13,7 @@ import json
 import re
 from pathlib import Path
 
-from .barrier_records import IDENTITY, associate, endpoint, kernel_key, read_records
+from .barrier_records import IDENTITY, associate, counter_events, endpoint, kernel_key, read_records
 from .memory_capture import RUN, dispatch_files
 
 
@@ -79,6 +79,33 @@ def _events(rows, kernels, rounds, lanes, origin, *, include_kernels, bound_only
                         "args": {k: row[k] for k in IDENTITY},
                     }
                 )
+    waits, arrivals = counter_events(rows, kernels, [])
+    for start, end in waits:
+        if endpoint(start) in lanes and (not bound_only or kernel_key(start) in kernels):
+            result.append(
+                span(
+                    start,
+                    end["monotonic_ns"],
+                    f"Counter wait >= {start['threshold']}",
+                    "wse.sync.counter",
+                    observed=end["value"],
+                )
+            )
+    for row in arrivals:
+        if endpoint(row) in lanes and (not bound_only or kernel_key(row) in kernels):
+            pid, tid = lanes[endpoint(row)]
+            result.append(
+                {
+                    "ph": "i",
+                    "s": "t",
+                    "cat": "wse.sync.counter",
+                    "name": "Counter arrive",
+                    "pid": pid,
+                    "tid": tid,
+                    "ts": (row["monotonic_ns"] - origin) / 1000,
+                    "args": row,
+                }
+            )
     return result
 
 

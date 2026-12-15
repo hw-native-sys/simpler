@@ -9,6 +9,8 @@
 
 """Window-only source adapter with SRAM query/window inputs."""
 
+from collections.abc import Mapping
+
 import numpy as np
 from simpler.task_interface import DataType
 
@@ -157,3 +159,44 @@ def deploy(worker, inputs, *, device_ids=(0, 1, 2, 3), workspace_offset=0):  # n
 
 prepare_standalone = deploy
 bind_resident = deploy
+
+
+def prepare(worker, inputs, *, reservations, device_ids=(0, 1, 2, 3)):
+    reservations.check_devices(device_ids)
+    inputs = dict(inputs)
+    query, window = inputs["query"], inputs["window"]
+    keys = tuple((token, half, lane) for token in range(8) for half in range(2) for lane in range(5))
+    if (
+        not isinstance(query, Mapping)
+        or not isinstance(window, Mapping)
+        or set(query) != set(keys)
+        or set(window) != set(keys)
+    ):
+        raise ValueError("resident SWA requires complete logical token/head-half/lane query and window bindings")
+    linked = {key: dict(query=query[key], window=window[key], query_compact=True) for key in keys}
+    places = tuple((token // 2, placement(token, half, lane, device_ids)[1]) for token, half, lane in keys)
+    base = reservations.reserve(
+        "swa",
+        WORKSPACE_BYTES + 32 * 4 + 128 * 4,
+        places,
+        reason="resident query/window are upstream views; only workspace, sink and positions are deployed",
+    )
+    native = deploy(
+        worker,
+        dict(cache_bindings=linked, visible=inputs["visible"], sink=inputs["sink"]),
+        device_ids=device_ids,
+        workspace_offset=base,
+    )
+    roots = tuple(
+        Endpoint(
+            native.output_addresses[token, half],
+            32 * 512 * 2,
+            token // 2,
+            placement(token, half, 0, device_ids)[1],
+            device_ids[token // 2],
+        )
+        for token in range(8)
+        for half in range(2)
+    )
+    reservations.omissions["swa_query_window_bytes_not_deployed"] = len(keys) * (32 * 512 * 2 + 256 * 544)
+    return reservations.finish(native, dict(attention=roots))

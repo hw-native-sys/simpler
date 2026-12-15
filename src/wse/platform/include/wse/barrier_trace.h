@@ -21,9 +21,21 @@ struct BarrierRecord {
     BarrierKind kind;
     BarrierEventPhase phase;
 };
+enum class CounterEventPhase : uint32_t { ARRIVE, WAIT, RELEASE, ABORT };
+struct CounterEndpoint {
+    uint64_t task;
+    uint32_t block, core, pe;
+};
+struct CounterRecord {
+    CounterEndpoint endpoint;
+    uint64_t monotonic_ns, key, generation, value, threshold;
+    CounterEventPhase phase;
+};
+static_assert(std::is_trivially_copyable_v<CounterRecord> && std::is_standard_layout_v<CounterRecord>);
 struct BarrierTracePort {
     void *context{};
     void (*record)(void *, const BarrierRecord *, const char *) noexcept {};
+    void (*counter)(void *, const CounterRecord *, const char *) noexcept {};
 };
 static_assert(std::is_trivially_copyable_v<BarrierRecord> && std::is_standard_layout_v<BarrierRecord>);
 static_assert(std::is_trivially_copyable_v<BarrierTracePort> && std::is_standard_layout_v<BarrierTracePort>);

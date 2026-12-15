@@ -170,3 +170,61 @@ def test_wrong_dispatch_sidecar_cannot_supply_kernels(tmp_path):
     trace = generate_group_trace(tmp_path)
     assert trace["metadata"]["status"] == "mismatched"
     assert trace["metadata"]["kernel_intervals"] == 0
+
+
+@pytest.mark.parametrize("fault", [None, "missing-release", "unsatisfied-threshold", "wrong-run"])
+def test_counter_wait_is_distinct_from_arrive_and_computation(tmp_path, fault):
+    header, rows = recording()
+    source = next(r for r in rows if r["kind"] == "kernel" and r["phase"] == "begin")
+    counter = {**source, "kind": "counter", "counter_key": 1234, "counter_generation": 1, "threshold": 2}
+    extra = [
+        {**counter, "phase": "arrive", "monotonic_ns": 135, "value": 1},
+        {**counter, "phase": "wait", "monotonic_ns": 155, "value": 1},
+        {**counter, "phase": "release", "monotonic_ns": 170, "value": 3},
+    ]
+    if fault == "missing-release":
+        extra.pop()
+    elif fault == "unsatisfied-threshold":
+        extra[-1]["value"] = 1
+    elif fault == "wrong-run":
+        extra[1]["run_id"] = 99
+    rows.extend(extra)
+    rows.sort(key=lambda r: r["monotonic_ns"])
+    write(tmp_path, header, rows)
+    trace = generate_group_trace(tmp_path)
+    expected = "complete" if fault is None else "incomplete" if fault == "missing-release" else "mismatched"
+    assert trace["metadata"]["status"] == expected
+    waits = [e for e in trace["traceEvents"] if e.get("cat") == "wse.sync.counter" and e["ph"] == "X"]
+    if fault is None:
+        assert len(waits) == 1 and waits[0]["dur"] == 0.015
+        assert waits[0]["args"]["observed"] == 3
+    else:
+        assert not waits
+
+
+def test_shared_group_round_spans_two_tasks(tmp_path):
+    header, rows = recording()
+    for row in rows:
+        row["task_id"] = row["rank"]
+        row["block_idx"] = 0
+        if row["kind"] == "startup":
+            row["rank"] = 0
+            row["member_count"] = 1
+    write(tmp_path, header, rows)
+    trace = generate_group_trace(tmp_path)
+    assert trace["metadata"]["status"] == "complete", trace["metadata"]
+    assert trace["metadata"]["barrier_rounds"] == 1
+    assert trace["metadata"]["startup_rounds"] == 2
+    waits = [e for e in trace["traceEvents"] if e.get("cat") == "wse.sync.barrier" and e["args"]["kind"] == "group"]
+    assert {e["args"]["task_id"] for e in waits} == {0, 1}
+
+
+def test_shared_group_release_cannot_move_to_another_task(tmp_path):
+    header, rows = recording()
+    for row in rows:
+        if row["kind"] == "group" and row["phase"] == "release" and row["rank"] == 1:
+            row["task_id"] = 99
+    write(tmp_path, header, rows)
+    trace = generate_group_trace(tmp_path)
+    assert trace["metadata"]["status"] == "mismatched"
+    assert any("endpoint or Block changed" in issue["message"] for issue in trace["metadata"]["diagnostics"])

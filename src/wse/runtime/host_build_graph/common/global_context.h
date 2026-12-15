@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include "wse/dma_types.h"
 #include "wse/group_types.h"
+#include "wse/counter_types.h"
 
 namespace wse {
 struct KernelSyncRegion {
@@ -34,4 +35,5 @@ struct GlobalContext {
     wse::KernelSyncRegion kernel_sync;
     wse::DmaPort dma;
     wse::GroupPort groups;
+    wse::CounterPort counters;
 };

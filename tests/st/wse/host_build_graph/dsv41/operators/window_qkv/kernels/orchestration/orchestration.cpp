@@ -13,18 +13,19 @@
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
     const unsigned mode = args.scalar<unsigned>(2);
     const unsigned count = (mode == 18 ? 10u : 16u);
-    return {.expected_arg_count = 2 * count + 5};
+    return {.expected_arg_count = 2 * count + 6};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const unsigned child = args.scalar<unsigned>(0), phase = args.scalar<unsigned>(1), mode = args.scalar<unsigned>(2);
     const unsigned count = (mode == 18 ? 10u : 16u);
     const auto device = rt_wse_device_id();
+    const auto core_offset = args.scalar<unsigned>(3);
     const bool collective = mode == 18;
     if (collective)
         for (unsigned pe = 0; pe < 4; ++pe) {
             std::vector<wse::GroupMember> members;
             for (unsigned local = 0; local < count; ++local)
-                members.push_back({device, local, pe});
+                members.push_back({device, core_offset + local, pe});
             rt_define_wse_group(pe, members);
         }
     CoreTaskArgs blocks[20];
@@ -35,9 +36,11 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         blocks[local].add_inout(args.tensor(2 * local).ref());
         blocks[local].add_input(args.tensor(2 * count).ref());
         blocks[local].add_inout(args.tensor(2 * local + 1).ref());
-        blocks[local].add_inout(args.tensor(2 * count + 1).ref());
+        if (collective) blocks[local].add_inout(args.tensor(2 * count + 1).ref());
+        else blocks[local].add_no_dep(args.tensor(2 * count + 1).ref());  // Q never accesses KV transport.
+
         blocks[local].add_scalar(4 * local + child, phase, device, mode);
-        launch.placement.emplace_back(local);
+        launch.placement.emplace_back(core_offset + local);
         launch.block_args.push_back(&blocks[local]);
     }
     CoreTaskArgs invocation;

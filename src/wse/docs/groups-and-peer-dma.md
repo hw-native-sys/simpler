@@ -27,10 +27,18 @@ eight. A barrier containing every selected PE across several Cores can use one I
 Those semantics are different: independent lanes are never silently merged into
 one wider barrier, and there are no hidden extra per-PE system group IDs.
 
-IDs are leased to a collective invocation through physical completion and cleanup.
-Only then may an ID be reused with different members. Epochs and repeated handle
-initialization do not allocate or free IDs. Invalid IDs and live conflicting
-leases fail rather than falling back to another group.
+The eight physical IDs belong to the Device, not to individual tasks. Several
+concurrent tasks can bind one explicitly declared Group: all listed PEs rendezvous
+at the same barrier epoch, even when they execute different kernel tasks. There
+is no task-exclusive lease or automatic serialization between those tasks.
+Repeated handle initialization does not reset the barrier.
+
+Each declaration is captured by subsequent launches. To change membership, declare
+the same ID again and order the new consumers after all old participants finish.
+The runtime retains both membership snapshots within one submission; it does not
+allocate a ninth physical ID. Reconfiguration while old members remain active
+fails rather than mixing incompatible member tables. Separate Worker invocations
+retain their existing Device-scoped lease and cleanup checks.
 
 ## Orchestration declares and binds groups
 
@@ -50,7 +58,7 @@ rt_submit_wse_task(0, task, launch);
 ```
 
 Each Device declares the complete ordered membership of its local Group. The runtime captures definitions and launch bindings by value. It
-rejects duplicates, unknown devices, missing PE bindings and conflicting lists.
+rejects duplicate members, invalid IDs, unknown devices and missing PE bindings.
 `rt_wse_device_id()` returns the executing device's physical ID.
 
 For four independent lanes, use four IDs and select all four PEs in the launch:
@@ -75,6 +83,34 @@ At L3 submit participating chip calls together through the existing
 `submit_next_level_group`. Its provenance supplies one invocation identity to
 child prepares. Python does not define member sets or split the original kernel.
 Do not put producer-completion edges between members of this same invocation.
+
+## One Group shared by multiple tasks
+
+```cpp
+const auto device = uint32_t(rt_wse_device_id());
+rt_define_wse_group(0, {{device, 0, 0}, {device, 1, 0},
+                      {device, 2, 0}, {device, 3, 0}});
+// a and b carry the respective operator arguments and have two Blocks each.
+WseLaunchSpec a_launch, b_launch;
+a_launch.placement = {{0, {0}}, {1, {0}}};
+b_launch.placement = {{2, {0}}, {3, {0}}};
+a_launch.group_ids = b_launch.group_ids = {0};
+rt_submit_wse_task(a_kernel, a, a_launch);
+rt_submit_wse_task(b_kernel, b, b_launch);
+```
+
+Place cooperating concurrent kernels on disjoint Core sets. If kernels reuse a
+Core, attach the required task completion dependencies explicitly, including when
+their PE selections differ. Such serialized tasks must not wait for each other
+at a common barrier; use their respective stage memberships when reusing an ID.
+
+Both kernels call `wse::init_group(args, 0).sync()`. The four physical PEs must
+arrive before any returns. All four see the same size and ordered ranks; the
+barrier is not split by task ID. The runnable scene is
+`tests/st/wse/host_build_graph/groups/test_shared_tasks.py`; it also covers all
+eight IDs, repeated submissions and membership changes between dependent stages.
+Barrier records retain each PE's actual task, while the converter groups Group
+rounds by dispatch, physical ID, declaration generation and epoch.
 
 ## In-core initialization and reusable barriers
 
@@ -112,8 +148,10 @@ current kernel invocation and must not escape it.
 
 Every `sync()` publishes that member's next epoch, then waits until all members
 have reached it. Monotonic epochs permit a fast member to enter the next barrier
-while a slow member is leaving the preceding one. Member state is reset only for
-a new drained invocation. The backend uses the same reusable epoch primitive
+while a slow member is leaving the preceding one. Member state resets only when
+a new declaration takes effect after its prior members depart, or when a new drained
+invocation starts. Continuing to use the same declaration preserves epochs across
+task boundaries. The backend uses the same reusable epoch primitive
 for explicit Groups, Block barriers and runtime `sync_start`. Explicit Groups
 retain process-shared control storage; local barriers use selected-PE state.
 The runtime start cohort includes every selected PE of every placed Block in
@@ -144,12 +182,13 @@ removed after every local prepare acknowledges completion, including mixed
 Group/ordinary submissions. Failed records remain until all expected prepares
 acknowledge them, so a late peer cannot admit an already failed invocation.
 
-Currently one device invocation supports **one system-group-bearing kernel task**
-with multiple placed Blocks. Other tasks in that invocation may precede or follow
-it and may use local Block barriers. Multiple system-group-bearing tasks and Graph
-recording of system groups reject during prepare. This prevents a member waiting
-for another invocation queued behind itself. Preserve each original kernel entry;
-use a separate grouped submission for a subsequent collective-bearing entry.
+One Device invocation may contain multiple Group-bearing tasks. Declare one
+ordered member table for cooperating tasks and bind that declaration to each
+launch. Do not add a completion dependency between tasks that must meet at the
+same barrier: that would keep a required member from starting. For sequential
+stages, use task dependencies and reuse IDs after the preceding participants
+finish. ID bounds and member/placement validation remain enforced; task count
+and repeated IDs alone do not reject a submission.
 
 A member exception aborts the invocation's groups and wakes peer waiters. A member
 returning before a required later round wakes peers waiting for that member.

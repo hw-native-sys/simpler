@@ -751,7 +751,8 @@ public:
 
     bool run_begin(
         uint64_t recording_key, const std::string &csv_path, EventType event_type,
-        simpler::dfx::runs::AdmissionRefusal *why = nullptr, RecordingOutput output = {}
+        simpler::dfx::runs::AdmissionRefusal *why = nullptr,
+        RecordingOutput output = {}  // NOLINT(performance-unnecessary-value-param): epoch retains the moved handle.
     ) {
         const bool recorded_window = static_cast<bool>(output);
         if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Fatal;

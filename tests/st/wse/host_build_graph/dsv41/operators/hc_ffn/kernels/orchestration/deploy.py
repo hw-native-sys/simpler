@@ -20,6 +20,7 @@ from .....common.deployment import require_die
 from .....common.exchange.native import upload
 from .....common.host_binding import encode_bf16 as _bf
 from .....common.host_binding import resident_dependencies
+from .....common.orchestration.prepared import pending_outputs
 from .....common.peer_binding import prepare_peers as bind_peers
 from . import layout as L
 
@@ -124,6 +125,7 @@ def prepare(  # noqa: PLR0912
     *,
     device_ids=DEVICE_IDS,
     arena_offset=0,
+    reservations=None,
     global_offset=0,
     build_dir=None,
     pto_isa_root=None,
@@ -131,6 +133,39 @@ def prepare(  # noqa: PLR0912
     dependencies = list(resident_dependencies(inputs))
     memories = require_die(worker, device_ids)
     placement = tuple((r % 4, r // 4) for r in range(80))
+    if reservations is not None:
+        reservations.check_devices(device_ids)
+        if arena_offset or global_offset:
+            raise ValueError("reserved preparation owns its SRAM and GM offsets")
+        prefix = 0
+
+        residual = inputs.get("x", inputs.get("residual"))
+        if isinstance(residual, dict) and "endpoints" in residual:
+            residual = residual["endpoints"]
+        if (
+            isinstance(residual, (tuple, list))
+            and len(residual) == 80
+            and all(
+                isinstance(value, tensor_transfer.Endpoint)
+                and value.nbytes == 4096
+                and (value.child, value.core, value.device_id) == (child, core, device_ids[child])
+                for value, (child, core) in zip(residual, placement, strict=True)
+            )
+        ):
+            prefix = L.ATTENTION
+        reservations.omissions["hc_ffn_residual_prefix_bytes_not_deployed"] = len(placement) * prefix
+        arena_offset = reservations.reserve(
+            "hc_ffn",
+            L.ARENA,
+            placement,
+            unused_prefix=prefix,
+            reason=(
+                "same-Core residual aliases upstream; separate residual Tensor, private view starts at ATTENTION"
+                if prefix
+                else "native frame/peer layout retained; mandatory staging and internal gaps are not subtracted"
+            ),
+        )
+        global_offset = reservations.global_offset
     addresses = tuple(memories[child].get_base_addr(coreid=core) + arena_offset for child, core in placement)
     edges = []
 
@@ -276,4 +311,6 @@ def prepare(  # noqa: PLR0912
         result.next_global_offset = result.transfers.next_global_offset
         result.transfer_program = tensor_transfer.build(build_dir=build_dir, pto_isa_root=pto_isa_root)
 
+    if reservations is not None:
+        return reservations.finish(result, pending_outputs(result.resident_outputs(None)))
     return result

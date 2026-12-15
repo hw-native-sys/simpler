@@ -9,16 +9,16 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "orchestration_api.h"
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 9}; }
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 10}; }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     CoreTaskArgs blocks[8];
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    const unsigned child = args.scalar<unsigned>(0);
+    const unsigned child = args.scalar<unsigned>(0), core_offset = args.scalar<unsigned>(1);
     for (unsigned local = 0; local < 8; ++local) {
         blocks[local].add_inout(args.tensor(local).ref());
         blocks[local].add_scalar(4 * local + child);
-        launch.placement.emplace_back(local);
+        launch.placement.emplace_back(core_offset + local);
         launch.block_args.push_back(&blocks[local]);
     }
     CoreTaskArgs invocation;

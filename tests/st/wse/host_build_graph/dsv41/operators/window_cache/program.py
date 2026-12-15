@@ -40,7 +40,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
         "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
     )
     return ChipCallable.build(
-        signature=[D.INOUT] * 8 + [D.SCALAR],
+        signature=[D.INOUT] * 8 + [D.SCALAR] * 2,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=orchestration,

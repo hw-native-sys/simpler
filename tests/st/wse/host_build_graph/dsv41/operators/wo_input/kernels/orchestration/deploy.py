@@ -20,6 +20,7 @@ from .....common.exchange import native as exchange
 from .....common.exchange.native import upload
 from .....common.host_binding import encode_bf16 as _bf
 from .....common.host_binding import resident_dependencies
+from .....common.orchestration.prepared import pending_outputs
 from .....common.peer_binding import prepare_peers as bind_peers
 from . import layout as L
 
@@ -120,6 +121,7 @@ def prepare(  # noqa: PLR0912
     *,
     device_ids=DEVICE_IDS,
     arena_offset=0,
+    reservations=None,
     global_offset=0,
     build_dir=None,
     pto_isa_root=None,
@@ -129,6 +131,17 @@ def prepare(  # noqa: PLR0912
     placement = tuple(
         ((r // 8) % 4, (r // 32) * 8 + r % 8) if r < 64 else ((r - 64) % 4, 16 + (r - 64) // 4) for r in range(120)
     )
+    if reservations is not None:
+        reservations.check_devices(device_ids)
+        if arena_offset or global_offset:
+            raise ValueError("reserved preparation owns its SRAM and GM offsets")
+        arena_offset = reservations.reserve(
+            "wo_input",
+            L.ARENA,
+            placement,
+            reason="native frame/peer layout retained; mandatory staging and internal gaps are not subtracted",
+        )
+        global_offset = reservations.global_offset
     addresses = tuple(memories[child].get_base_addr(coreid=core) + arena_offset for child, core in placement)
     edges = []
 
@@ -286,4 +299,6 @@ def prepare(  # noqa: PLR0912
         result.transfer_program = tensor_transfer.build(build_dir=build_dir, pto_isa_root=pto_isa_root)
     result.gather = gather
     result.gather_program = exchange.build(build_dir=build_dir, pto_isa_root=pto_isa_root)
+    if reservations is not None:
+        return reservations.finish(result, pending_outputs(result.resident_outputs(None)))
     return result

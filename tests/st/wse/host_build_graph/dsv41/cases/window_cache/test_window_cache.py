@@ -55,6 +55,8 @@ def test_window_cache(case, tmp_path, native_profile, st_platform, st_device_ids
         def run(inputs):
             kwargs = {"gather_program": transfer} if transfer is not None else {}
             binding = program.deploy(worker, inputs, **kwargs, device_ids=st_device_ids)
+            for rank, endpoint in binding.output_endpoints["shard"].items():
+                assert (endpoint.device_id, endpoint.core) == (st_device_ids[rank % 4], 20 + rank // 4)
             for iteration in range(2):
                 config.output_prefix = str(tmp_path / "trace" / str(iteration))
                 program.launch(worker, handles, binding, config).wait(timeout=1800)

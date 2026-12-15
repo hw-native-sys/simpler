@@ -55,6 +55,7 @@ class Binding:
     replicas: object
     gather_program: object
     transfer_handles: dict
+    producer_core_offset: int = 20
 
     @property
     def input_endpoints(self):
@@ -74,6 +75,7 @@ class Binding:
                     TensorArgType.INOUT,
                 )
             args.add_scalar(child)
+            args.add_scalar(self.producer_core_offset)
             for dependency in dependencies:
                 args.add_dep(dependency)
             arguments.append(args)
@@ -120,6 +122,7 @@ def deploy_window_cache(
     workspace_offset=0,
     global_offset=128 * 1024 * 1024,
     gather_program=None,
+    producer_core_offset=20,
 ):
     memories = require_die(worker, device_ids)
     if workspace_offset < 0 or workspace_offset % 64:
@@ -128,6 +131,8 @@ def deploy_window_cache(
         inputs = dict(
             inputs, **cache_inputs(inputs["paths"]), gamma=cache_gamma(inputs["paths"]), kv_sum=inputs.get("kv")
         )
+    if producer_core_offset != 20:
+        raise ValueError("source window cache producers occupy [80:112], Core20–27 per Device")
     producers = {}
     exposed = {name: {} for name in ("kv_sum", "shard")}
     windows = {}
@@ -144,8 +149,8 @@ def deploy_window_cache(
             host = worker.create_buffer(ARENA_BYTES)
             try:
                 host.shm.buf[:] = bytes(ARENA_BYTES)
-                if core < 8:
-                    rank = 4 * core + child
+                if producer_core_offset <= core < producer_core_offset + 8:
+                    rank = 4 * (core - producer_core_offset) + child
                     producers[rank] = arena
                     for name, payload in bind_kv_cache(inputs, rank).items():
                         if payload is None:
@@ -189,6 +194,7 @@ def deploy_window_cache(
         replicas,
         gather_program,
         handles,
+        producer_core_offset=producer_core_offset,
     )
 
 

@@ -21,6 +21,7 @@
 #include <stdexcept>
 
 namespace wse {
+uint32_t global_memory_domain(uint32_t device) { return device / DEVICES_PER_GM_DOMAIN; }
 void SramStorage::Unmap::operator()(std::byte *p) const noexcept { munmap(p, bytes); }
 
 SramStorage::Mapping SramStorage::map(size_t bytes, int shared_fd) {
@@ -76,7 +77,7 @@ void SramStorage::bind_group_memory(int32_t device_id) {
             "WSE group expects device " + std::to_string(group.device_id) + ", got " + std::to_string(device_id)
         );
     if (global_backing_) return;
-    const uint32_t domain_id = device_id / DEVICES_PER_GM_DOMAIN;
+    const uint32_t domain_id = global_memory_domain(device_id);
     const auto label = "WSE device " + std::to_string(device_id) + ", GM domain " + std::to_string(domain_id);
     if (group.directory.empty()) throw std::invalid_argument(label + ": missing worker group directory");
     auto &devices = group_->devices;
@@ -91,7 +92,7 @@ void SramStorage::bind_group_memory(int32_t device_id) {
     // produce identical file offsets in every child, including for sparse groups.
     std::vector<uint32_t> domains;
     for (int32_t member : devices) {
-        const uint32_t domain = member / DEVICES_PER_GM_DOMAIN;
+        const uint32_t domain = global_memory_domain(member);
         if (domains.empty() || domains.back() != domain) domains.push_back(domain);
     }
     const long page = sysconf(_SC_PAGESIZE);
@@ -140,7 +141,7 @@ void SramStorage::initialize(uint32_t device_id) {
     auto local = map(total_bytes_);
     auto sync = map((DEFAULT_KERNEL_SYNC_BYTES + DEFAULT_CALENDAR_SYNC_BYTES));
     if (!global_backing_) {
-        const auto domain = device_id / DEVICES_PER_GM_DOMAIN;
+        const auto domain = global_memory_domain(device_id);
         auto mapping = map(DEFAULT_GLOBAL_MEMORY_BYTES);
         global_windows_ = {{domain, {reinterpret_cast<uint64_t>(mapping.get()), DEFAULT_GLOBAL_MEMORY_BYTES}, 0}};
         global_ = std::move(mapping);
