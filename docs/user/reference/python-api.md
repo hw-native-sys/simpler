@@ -73,8 +73,10 @@ Buffers remain available for resident data.
 Automatic deployment uses Linux and matching MPICH, mpi4py, and native MPI
 support. Call the first MPI Worker's `init()` on the application main thread.
 The declared children use `a2a3` or `a2a3sim` with
-`tensormap_and_ringbuffer`. Use a reachable controller address for a
-multi-host job.
+`tensormap_and_ringbuffer` or `host_build_graph`. Use a reachable controller
+address for a multi-host job. A standalone A2/A3 `host_build_graph` Worker
+uses the local transport by default. To select Direct MPI, construct it with
+`Worker(level=3, platform="a2a3", runtime="host_build_graph", device_ids=[0], l2_transport="mpi")`.
 
 ### Lifecycle
 

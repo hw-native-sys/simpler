@@ -1413,7 +1413,7 @@ void MpiGroupMailboxTransport::shutdown() {
 
 RemoteL3Endpoint::RemoteL3Endpoint(
     int32_t worker_id, uint64_t session_id, std::string transport_name, std::unique_ptr<RemoteL3Transport> transport,
-    WorkerEndpointKind endpoint_kind, bool stage_l3_host_buffers
+    WorkerEndpointKind endpoint_kind, bool stage_l3_host_buffers, bool stage_l2_host_none
 ) :
     session_id_(session_id),
     transport_(std::move(transport)) {
@@ -1426,6 +1426,7 @@ RemoteL3Endpoint::RemoteL3Endpoint(
     caps_.supports_task_dispatch = true;
     caps_.supports_control = true;
     caps_.supports_host_staging = endpoint_kind == WorkerEndpointKind::REMOTE_L2 || stage_l3_host_buffers;
+    caps_.supports_host_none = stage_l3_host_buffers || stage_l2_host_none;
     caps_.transport = std::move(transport_name);
 }
 
@@ -1458,10 +1459,11 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_task_payload(
     payload.args.tensors.reserve(static_cast<size_t>(a.tensor_count()));
     payload.args.remote_desc.reserve(static_cast<size_t>(a.tensor_count()));
 
-    const auto host_staging =
-        caps_.supports_host_staging ?
-            remote_l3::plan_host_staging(a, sidecar, caps_.kind == WorkerEndpointKind::REMOTE_L3) :
-            std::vector<remote_l3::HostStagingRange>{};
+    const auto host_staging = caps_.supports_host_staging ?
+                                  remote_l3::plan_host_staging(
+                                      a, sidecar, caps_.kind == WorkerEndpointKind::REMOTE_L3, caps_.supports_host_none
+                                  ) :
+                                  std::vector<remote_l3::HostStagingRange>{};
     for (int32_t i = 0; i < a.tensor_count(); ++i) {
         const Tensor &ref = a.tensor(i);
         RemoteTensorSidecar tensor_sidecar{};
@@ -1489,6 +1491,12 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_task_payload(
             }
             if (caps_.kind == WorkerEndpointKind::REMOTE_L3) {
                 desc.flags |= remote_l3::host_inline_l3_args_flags(a.tag(i), a.transfer(i));
+            } else if (a.transfer(i) == TensorTransfer::NONE) {
+                // CHIP signature directions, rather than the parent DAG tags, govern writeback.
+                const auto tag = !staging.writes ? TensorArgType::INPUT :
+                                 staging.reads   ? TensorArgType::INOUT :
+                                                   TensorArgType::OUTPUT_EXISTING;
+                desc.flags |= remote_l3::host_inline_l3_args_flags(tag, TensorTransfer::NONE);
             }
 
             Tensor wire_tensor = ref;

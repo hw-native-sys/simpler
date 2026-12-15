@@ -34,7 +34,7 @@ static constexpr uint32_t MAX_TENSORS = 4096U;
 static constexpr uint32_t MAX_SCALARS = 4096U;
 static constexpr uint32_t MAX_INLINE_PAYLOAD_BYTES = 1024U * 1024U;
 inline constexpr uint64_t HOST_INLINE_WRITEBACK = 1;
-// Optional staged HOST argument metadata for Direct MPI L4 -> L3.
+// Optional staged HOST argument metadata for Direct MPI callbacks and HBG chip tasks.
 inline constexpr uint64_t HOST_INLINE_L3_ARGS = 1ULL << 1;
 inline constexpr unsigned HOST_INLINE_TRANSFER_SHIFT = 2;
 inline constexpr unsigned HOST_INLINE_TAG_SHIFT = 4;
@@ -52,8 +52,9 @@ struct HostStagingRange {
 };
 
 // Validate the local views without reading them. The scheduler copies inputs once ready.
-std::vector<HostStagingRange>
-plan_host_staging(const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags = false);
+std::vector<HostStagingRange> plan_host_staging(
+    const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags = false, bool allow_host_none = false
+);
 
 static constexpr uint32_t MAX_TRANSPORT_PROFILE_BYTES = 128U;
 static constexpr uint32_t MAX_TRANSPORT_DESCRIPTOR_BYTES = 4096U;

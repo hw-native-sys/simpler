@@ -22,6 +22,14 @@ from typing import Any
 from .remote_l3_limits import MAX_FRAME_BYTES
 
 
+def supports_a3_direct_mpi(platform: str, runtime: str) -> bool:
+    return platform in ("a2a3", "a2a3sim") and runtime in ("tensormap_and_ringbuffer", "host_build_graph")
+
+
+def supports_mpi_l2_host_none(platform: str, runtime: str) -> bool:
+    return platform in ("a2a3", "a2a3sim") and runtime == "host_build_graph"
+
+
 def _normalize_device_ips(device_ips: Sequence[str | None] | None, count: int) -> tuple[str | None, ...]:
     if device_ips is None:
         return (None,) * count
@@ -163,7 +171,7 @@ def build_l4_mpi_topology(
         role = child.get("role", "worker")
         child_platform = child.get("platform", default_platform)
         if child_platform not in ("a2a3", "a2a3sim") or (platform and child_platform != platform):
-            raise ValueError("automatic L4 launch requires an A2/A3 tensor-map L3 matching the parent platform")
+            raise ValueError("automatic L4 launch requires an A2/A3 L3 matching the parent platform")
         if role == "subworker":
             if child.keys() - {"role", "host", "platform"}:
                 raise ValueError("a Host subworker cannot own devices or children")
@@ -176,8 +184,8 @@ def build_l4_mpi_topology(
         if not isinstance(devices, Sequence) or isinstance(devices, (str, bytes)) or not (devices or child_subworkers):
             raise ValueError(f"L3 worker_id {worker_id} requires non-empty device_ids or Python subworkers")
         runtime = child.get("runtime", "tensormap_and_ringbuffer")
-        if runtime != "tensormap_and_ringbuffer":
-            raise ValueError("automatic L4 launch requires an A2/A3 tensor-map L3")
+        if not supports_a3_direct_mpi(child_platform, runtime):
+            raise ValueError("automatic L4 launch requires an A2/A3 tensor-map or host-built graph L3")
         executors.append(
             {
                 **{key: value for key, value in child.items() if key != "role"},

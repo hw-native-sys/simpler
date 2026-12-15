@@ -47,6 +47,7 @@ from simpler.mpi_direct_supervisor import (
 from simpler.mpi_direct_topology import MpiDirectTopology, expand_l4_mpi_topology, load_runtime_manifest_data
 from simpler.mpi_direct_worker_launch import _timed_mpi_call
 from simpler.task_interface import (
+    ChipCallable,
     DataType,
     RemoteAddressSpace,
     RemoteTensorRef,
@@ -162,16 +163,24 @@ def test_nested_deferred_notify_classifies_host_soc(tmp_path, monkeypatch, model
     ]
 
 
-def test_l4_deployment_declares_callable_targets_before_init():
+@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+def test_l4_deployment_declares_callable_targets_before_init(runtime):
     declaration = {
         "controller_host": "192.0.2.10",
         "children": [
-            {"host": "192.0.2.20", "device_ids": [4], "platform": "a2a3sim"},
-            {"host": "192.0.2.10", "device_ids": [4], "platform": "a2a3sim"},
+            {"host": "192.0.2.20", "device_ids": [4], "platform": "a2a3sim", "runtime": runtime},
+            {"host": "192.0.2.10", "device_ids": [4], "platform": "a2a3sim", "runtime": runtime},
         ],
     }
     with Worker(level=4, deployment=declaration) as worker:
+        launch = worker._owned_mpi_launch
+        assert launch is not None
+        children = launch.topology.children_of(0)
+        assert len(children) == 2
+        for child in children:
+            assert child.runtime == launch.topology.children_of(child.rank)[0].runtime == runtime
         declaration["children"].clear()
+        worker.register(ChipCallable.build(signature=[], func_name="dispatch", binary=b"\0", children=[]))
         worker.register(RemoteCallable("app:dispatch"), workers=[0, 1])
         with pytest.raises(ValueError, match="workers must name"):
             worker.register(RemoteCallable("app:dispatch"), workers=[2])
@@ -833,6 +842,16 @@ def test_worker_resolves_controller_and_validates_normalized_placement(monkeypat
         Worker(level=3, controller_host=local, device_ids=[4, 5], global_device_ranks=[7])
     with pytest.raises(ValueError, match="global_device_ranks must contain unique non-negative integers"):
         Worker(level=3, controller_host=local, device_ids=[4, 5], global_device_ranks=[7, 7])
+
+
+@pytest.mark.parametrize("launch_options", [{}, {"launch_depth": 2}])
+def test_standalone_hbg_keeps_local_transport_by_default(monkeypatch, launch_options):
+    launch = Mock(side_effect=AssertionError("default HBG Worker selected Direct MPI"))
+    monkeypatch.setattr("simpler.worker._WorkerMpiLaunch", launch)
+    with Worker(level=3, platform="a2a3sim", runtime="host_build_graph", device_ids=[0], **launch_options) as worker:
+        assert not worker._use_default_l3_mpi
+        assert worker._owned_mpi_launch is None
+    launch.assert_not_called()
 
 
 def test_default_l3_rejects_unsupported_mpi_pipeline_depth_before_startup(monkeypatch):
@@ -1840,7 +1859,10 @@ def test_health_timeout_is_independent_of_native_command_timeout(
         progress.assert_called_once_with(mpi, world, context._hub, health_timeout, failure=None)
         assert native.add_remote_l3_mpi.call_count == len(topology.executors)
         assert all(call.args[-2:] == (command_timeout, 3) for call in native.add_remote_l3_mpi.call_args_list)
-        assert all(call.kwargs == {"stage_l3_host_buffers": False} for call in native.add_remote_l3_mpi.call_args_list)
+        assert all(
+            call.kwargs == {"stage_l3_host_buffers": False, "stage_l2_host_none": False}
+            for call in native.add_remote_l3_mpi.call_args_list
+        )
     finally:
         worker._worker = None
         worker.close()
