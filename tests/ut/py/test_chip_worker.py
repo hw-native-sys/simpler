@@ -2107,6 +2107,38 @@ class TestWorkerNativeChip:
             assert not captured[0].initialized
             assert captured[0]._execution_environment is None
 
+    @pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+    @pytest.mark.parametrize(
+        ("platform", "generation", "grant", "expected_depth"),
+        [
+            ("a2a3", 77, 2, 2),
+            ("a2a3", 77, 1, 1),
+            ("a2a3", None, 2, 1),
+            ("a5", 77, 2, 1),
+        ],
+    )
+    def test_direct_worker_launch_depth(
+        self, monkeypatch, kernel_symbol_runtime, runtime, platform, generation, grant, expected_depth
+    ):
+        import simpler.worker as worker_module  # noqa: PLC0415
+
+        from simpler_setup import runtime_builder  # noqa: PLC0415
+
+        host = kernel_symbol_runtime(borrowed=True, memory=True, progress=grant == 2)
+        bins = SimpleNamespace(host_path=host, aicpu_path=os.devnull, aicore_path=os.devnull)
+        monkeypatch.setattr(runtime_builder, "RuntimeBuilder", lambda *_: SimpleNamespace(get_binaries=lambda _: bins))
+        monkeypatch.setattr(worker_module, "_a5_l2_initialized", False)
+        worker = Worker(level=2, device_id=0, platform=platform, runtime=runtime)
+        try:
+            worker.init(borrowed_context_generation=generation)
+            native = worker._chip_worker
+            assert native is not None
+            assert native.pipeline_depth == grant
+            assert native.launch_depth == expected_depth
+            assert native.supports_joined_native_launch == (expected_depth > 1)
+        finally:
+            worker.close()
+
     def test_direct_worker_owns_native_chip_without_public_wrapper(self, monkeypatch, kernel_symbol_runtime):
         import simpler.worker as worker_module  # noqa: PLC0415
 

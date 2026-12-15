@@ -703,17 +703,10 @@ def _validated_pending_run_depth(config: dict, level: int) -> int:
 def _validated_launch_depth(config: dict, level: int) -> int:
     """This Worker's ``launch_depth``, validated before any startup side effect.
 
-    How many runs may have their device work launched at once. One — the default — keeps a
-    successor's work off the device until its predecessor is terminal, which is what every Worker
-    did before this key existed. Two lets a staged successor's work reach the device while its
-    predecessor is still executing; the device still runs one operator at a time, ordered by a
-    queued wait for the predecessor's whole-operator completion boundary.
-
-    Not bounded by any fixed number here: a launched run holds its run-resource set for its whole
-    lifetime, so what bounds it is the grant, and the grant is checked against the child's own
-    answer once that child publishes it. Refused on a level < 3 Worker for the same reason
-    ``pending_run_depth`` is — the runs being ordered are the chip child's, and a Worker below the
-    admission FIFO owns neither.
+    The L3+ admission FIFO owns this explicit limit. Direct L2 Workers do
+    not take a user setting. On A2/A3 a borrowed L2 context requests its
+    native resource depth during initialization. At either level the chip
+    lane orders eligible successors by whole-operator completion events.
     """
     if "launch_depth" not in config:
         return 1
@@ -10882,6 +10875,10 @@ class Worker:
         # budget is supported on. Validated here, before the ChipWorker exists.
         workspace_budget = self._validated_workspace_budget(platform)
         self._chip_worker = _ChipWorker()
+        assert self._chip_worker is not None
+        if platform == "a2a3" and borrowed_context_generation is not None:
+            # Native admission checks the resource grant and both runs' storage borrows.
+            self._chip_worker.configure_launch_depth(self._pipeline_depth_request)
         if platform == "a5":
             device_id = int(device_id)
             # The binding accepts a C++ int, and native init rejects negatives before loading CANN.
@@ -10907,7 +10904,6 @@ class Worker:
 
         # Pre-warm any registered ChipCallable so the first run(handle, …)
         # does not pay the H2D upload cost.
-        assert self._chip_worker is not None
         for cid, target in self._callable_registry.items():
             if isinstance(target, ChipCallable):
                 self._chip_worker.register_callable(cid, target)
@@ -17054,7 +17050,13 @@ class Worker:
         ``caller_stream``: Direct L2 RTS stream handle, required for a borrowed
         environment. Successful submit enqueues the caller exit dependency before
         returning. The caller keeps the stream and external allocations alive through
-        explicit wait or close. Graph recording uses ``prepare_submission`` with
+        explicit wait or close. A borrowed A2/A3 L2 Worker can enqueue a
+        successor before its predecessor completes when the runtime has spare
+        capacity and all device spans are covered by native borrows. The
+        device executes the two runs in order. Use ``register_device_storage``
+        for externally owned allocations.
+
+        Graph recording uses ``prepare_submission`` with
         a framework adapter that retains the original run through its last model use.
 
         Graph construction remains serialized. A local L3 Worker that owns its

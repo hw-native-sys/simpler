@@ -711,11 +711,7 @@ void ChipWorker::init(
             // granted, never the request and never a host-build constant --
             // the runtime is loaded, so only it knows its device bound.
             //
-            // A depth below two asks for nothing: that is L2's shape, whose
-            // launch budget is one, and it keeps the shipped capacity without
-            // being asked about separately. Only a success return records the
-            // grant; absence or refusal leaves this Worker exactly as a module
-            // without the entry leaves it.
+            // A refusal leaves the existing diagnostic capacity in place.
             const uint32_t depth =
                 launch_depth_ < resolved_contract.pipeline_depth ? launch_depth_ : resolved_contract.pipeline_depth;
             if (depth > simpler::dfx::runs::kMaxOpenEpochs && set_retained_epoch_limit_fn_ != nullptr &&
@@ -1340,8 +1336,7 @@ bool ChipWorker::supports_concurrent_native_prepare() const {
 }
 
 bool ChipWorker::supports_joined_native_launch() const {
-    return initialized_ && launch_depth_ > 1 && pipeline_contract_.pipeline_depth > 1 &&
-           supports_joined_native_launch_fn_(device_ctx_) > 0;
+    return initialized_ && launch_depth() > 1 && supports_joined_native_launch_fn_(device_ctx_) > 0;
 }
 
 bool ChipWorker::supports_joined_diagnostic_launch(
@@ -1501,7 +1496,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
         run_epoch,
         accepted_state,
         accepted_value,
-        launch_depth_ > 1 ? 1u : 0u,
+        launch_depth() > 1 ? 1u : 0u,
         provenance,
         ccu_workspace,
         waiting_attempt ? prepared.get() : nullptr

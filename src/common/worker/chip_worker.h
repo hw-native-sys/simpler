@@ -643,10 +643,8 @@ public:
     /**
      * Ask for a launch depth, before init.
      *
-     * Depth one is the serial path every run took before this existed: nothing
-     * is ordered behind anything, and no run constructs the boundary that would
-     * let it be. A greater depth is a request — `launch_depth()` reports what it
-     * resolved to against the backend's contract.
+     * Depth one serializes launches. A greater request is bounded by the
+     * resource grant. Each run pair still needs backend approval.
      */
     void configure_launch_depth(unsigned depth);
 
