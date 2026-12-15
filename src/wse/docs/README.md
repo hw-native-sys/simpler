@@ -156,7 +156,7 @@ For example, run the cross-core exchange with all three enabled.
 
 ```sh
 python -m pytest tests/st/wse/host_build_graph/memory_access/test_memory_access.py \
-    --platform wsesim --device 0 --enable-chip-swimlane 2 --enable-memory-trace --enable-sync-trace
+    --platform wsesim --manual include --device 0 --enable-chip-swimlane 2 --enable-memory-trace --enable-sync-trace
 ```
 
 Memory and Sync use the AArch64 DynamoRIO SDK. Set `DYNAMORIO_ROOT` to the installed SDK or put its

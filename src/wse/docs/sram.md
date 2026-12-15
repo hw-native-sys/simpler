@@ -245,7 +245,7 @@ a memory trace or include a swimlane level for calendar execution. For example:
 
 ```bash
 python -m pytest tests/st/wse/host_build_graph/memory_access/test_memory_access.py \
-    --platform wsesim --device 0 --enable-memory-trace --enable-chip-swimlane 2
+    --platform wsesim --manual include --device 0 --enable-memory-trace --enable-chip-swimlane 2
 ```
 
 | Output | How to use it |

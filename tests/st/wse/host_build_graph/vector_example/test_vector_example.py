@@ -62,6 +62,7 @@ def check_vector(worker, windows, values, expected):
     torch.testing.assert_close(values[2], expected, rtol=0, atol=0)
 
 
+@pytest.mark.manual(["wsesim"])
 def test_vector_fixed_sram(tmp_path, st_platform, request):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     worker.init()

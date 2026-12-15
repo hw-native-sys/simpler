@@ -37,6 +37,7 @@ def build_predicate(platform):
     )
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize(("enabled", "level"), [(False, 1), (False, 2), (True, 2)])
 def test_predicate_fixed_sram(tmp_path, st_platform, enabled, level):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)

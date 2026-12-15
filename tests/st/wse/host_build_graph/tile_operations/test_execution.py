@@ -93,14 +93,14 @@ def prepare(worker, tensors):
 @pytest.mark.parametrize(
     "blocks",
     [
-        1,
-        5,
-        DEFAULT_CORES - 1,
-        DEFAULT_CORES,
-        DEFAULT_TOTAL_PES - 1,
-        DEFAULT_TOTAL_PES,
+        pytest.param(1, marks=pytest.mark.manual(["wsesim"])),
+        pytest.param(5, marks=pytest.mark.manual(["wsesim"])),
+        pytest.param(DEFAULT_CORES - 1, marks=pytest.mark.manual(["wsesim"])),
+        pytest.param(DEFAULT_CORES, marks=pytest.mark.manual(["wsesim"])),
+        pytest.param(DEFAULT_TOTAL_PES - 1, marks=pytest.mark.manual(["wsesim"])),
+        pytest.param(DEFAULT_TOTAL_PES, marks=pytest.mark.manual(["wsesim"])),
         DEFAULT_TOTAL_PES + 1,
-        2 * DEFAULT_TOTAL_PES + 3,
+        pytest.param(2 * DEFAULT_TOTAL_PES + 3, marks=pytest.mark.manual(["wsesim"])),
     ],
 )
 def test_linx_matmul_keeps_independent_blocks(tmp_path, st_platform, blocks):
@@ -131,6 +131,7 @@ def test_linx_matmul_keeps_independent_blocks(tmp_path, st_platform, blocks):
         worker.close()
 
 
+@pytest.mark.manual(["wsesim"])
 def test_waiting_thread_holds_its_block_but_not_other_cores(tmp_path, st_platform):
     gate = load_gate(tmp_path, "wse_independent_probe", 30)
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)

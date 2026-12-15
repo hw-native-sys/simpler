@@ -17,6 +17,7 @@ from .application import cases
 from .runner import run_case
 
 pytestmark = [
+    pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.device_count(4, aligned=True),
     pytest.mark.runtime("host_build_graph"),

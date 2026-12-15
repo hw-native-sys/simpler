@@ -21,6 +21,7 @@ from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.program import bu
 from .application import cases, example
 
 pytestmark = [
+    pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
     pytest.mark.device_count(4, aligned=True),

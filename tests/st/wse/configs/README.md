@@ -64,7 +64,7 @@ python -m tests.st.wse.build_profile \
 DSV41_PROFILE=/tmp/wse-q-128/profile.json \
 DSV41_FIXTURES=/tmp/wse-q-fixtures \
 python -m pytest tests/st/wse/host_build_graph/dsv41/cases/q \
-  --platform wsesim --runtime host_build_graph --device 0-3 \
+  --platform wsesim --manual include --runtime host_build_graph --device 0-3 \
   --basetemp /tmp/wse-q-pytest
 ```
 

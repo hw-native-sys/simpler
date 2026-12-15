@@ -118,6 +118,7 @@ def audit(path, worker, buffers, *, sync, second_core):
     assert sorted(e["task"] for e in events if e["kind"] == TASK_DONE) == [0, 1, 2]
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize("sync", [False, True], ids=["independent", "sync_start"])
 def test_direct_spmd_start(tmp_path, st_platform, sync):
     # The ordinary launch must enter B1 on the free Core before the host releases the busy Core.
@@ -163,7 +164,9 @@ def competing_kernel_entry(tmp_path):
 
 
 @pytest.mark.usefixtures("competing_kernel_entry")
-@pytest.mark.parametrize("sync", [False, True], ids=["independent", "sync_start"])
+@pytest.mark.parametrize(
+    "sync", [pytest.param(False, marks=pytest.mark.manual(["wsesim"])), True], ids=["independent", "sync_start"]
+)
 def test_linx_group_uses_physical_pe(tmp_path, st_platform, sync):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     try:
@@ -189,6 +192,7 @@ def test_linx_group_uses_physical_pe(tmp_path, st_platform, sync):
         worker.close()
 
 
+@pytest.mark.manual(["wsesim"])
 def test_sync_start_rejects_single_and_duplicate_cores(tmp_path, st_platform):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     try:
@@ -253,6 +257,7 @@ def test_busy_core_failure_wakes_sync_waiters(tmp_path, st_platform):
         worker.close()
 
 
+@pytest.mark.manual(["wsesim"])
 def test_task_state_follows_explicit_core_placement(tmp_path, st_platform):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     try:

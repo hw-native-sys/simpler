@@ -128,6 +128,7 @@ def config_for(path):
     return config
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize("split", [False, True])
 def test_counter_graph_rebind_and_reuse(tmp_path, st_platform, split):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
@@ -168,6 +169,7 @@ def prepare_values(base):
     ]
 
 
+@pytest.mark.manual(["wsesim"])
 def test_counter_wait_timeout_and_close(tmp_path, st_platform):
     gate = load_gate(tmp_path, "wse_counter_probe", 0b110)
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
@@ -225,6 +227,7 @@ def test_counter_pending_runs_and_device_isolation(tmp_path, st_platform):
             worker.close()
 
 
+@pytest.mark.manual(["wsesim"])
 def test_counter_rejects_round_target_overflow(tmp_path, st_platform):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     try:

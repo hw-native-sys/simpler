@@ -80,6 +80,7 @@ def run_case(output, st_platform, mode=0, reverse=False, repeats=1, diagnostics=
         worker.close()
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize("mode", [0, 1, 4, 13], ids=["two-reticles", "eight-ids", "four-reticles", "all-pes-one-id"])
 def test_group_exchange(tmp_path, mode, st_platform):
     run_case(tmp_path, st_platform, mode)
@@ -95,7 +96,14 @@ def test_group_exchange(tmp_path, mode, st_platform):
 
 @pytest.mark.parametrize(
     "mode",
-    [2, 3, 5, 6, 9, 10],
+    [
+        pytest.param(2, marks=pytest.mark.manual(["wsesim"])),
+        pytest.param(3, marks=pytest.mark.manual(["wsesim"])),
+        pytest.param(5, marks=pytest.mark.manual(["wsesim"])),
+        6,
+        pytest.param(9, marks=pytest.mark.manual(["wsesim"])),
+        pytest.param(10, marks=pytest.mark.manual(["wsesim"])),
+    ],
     ids=["duplicate", "cross-device", "ninth-id", "member-failure", "wrong-pe", "unknown-device"],
 )
 def test_group_rejects_invalid(tmp_path, mode, capfd, st_platform):
@@ -118,6 +126,7 @@ def test_group_reordered_devices_and_reuse(tmp_path, st_platform):
     run_case(tmp_path, st_platform, reverse=True, repeats=3)
 
 
+@pytest.mark.manual(["wsesim"])
 def test_block_group_selected_pes(tmp_path, st_platform):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     handle = worker.register(
@@ -191,11 +200,13 @@ def run_lanes(tmp_path, devices, st_platform, chip_level=2):
         worker.close()
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize("devices", [[0], [1, 0], [0, 1, 2, 3]], ids=["one-reticle", "two-reticles", "four-reticles"])
 def test_block_and_independent_lanes(tmp_path, devices, st_platform):
     run_lanes(tmp_path, devices, st_platform)
 
 
+@pytest.mark.manual(["wsesim"])
 def test_group_exchange_without_diagnostics(tmp_path, st_platform, monkeypatch):
     import simpler.worker as worker_module  # noqa: PLC0415
 
