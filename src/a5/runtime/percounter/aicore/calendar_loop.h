@@ -1405,6 +1405,47 @@ inline __aicore__ bool percounter_calendar_execute_lane(
         percounter_l2_interval(cfg, PercounterTaskEventKind::HandoffLoadBinding, entry, bind_begin);
         return call_prepared;
     };
+    // Prefer a ready ordinary home row at launch. Only peek: its normal claim,
+    // input ordering, and completion path still decide who actually executes it.
+    const auto first_home_ready = [&]() __aicore__ {
+        const auto &row = rows[0];
+        const uint16_t flags = row.flags;
+        constexpr uint16_t cooperative = CALENDAR_EXEC_SYNC_START | CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_PREDICATE |
+                                         CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER |
+                                         CALENDAR_EXEC_BARRIER_RECEIVE;
+        const uint32_t offset = claim_offsets[0];
+        if ((flags & cooperative) || (offset & (CALENDAR_MIX_CLAIM | CALENDAR_COHORT_CLAIM)) ||
+            (row.mix_delta && !(flags & CALENDAR_EXEC_FANIN)))
+            return false;
+
+        uint32_t count;
+        const __gm__ CalendarWait *waits;
+        if (offset) {
+            auto *cell = const_cast<__gm__ CalendarBlockClaim *>(
+                percounter_calendar_table<CalendarBlockClaim>(image, bytes, offset, 1)
+            );
+            if (!cell || percounter_gm_read(cell->state) != 0) return false;
+            count = cell->wait_count;
+            waits = percounter_calendar_table<CalendarWait>(image, bytes, cell->waits_offset, count);
+        } else {
+            // A fused fan-in can require active service from this lane.
+            if (flags & CALENDAR_EXEC_FANIN) return false;
+            count = row.wait_count;
+            if (!count) return true;
+            const auto *binding = reinterpret_cast<const __gm__ CalendarDispatch *>(
+                dispatch_base + calendar_dispatch_offset(row.dispatch_and_barriers)
+            );
+            waits = (flags & CALENDAR_EXEC_INLINE_WAIT) ? &binding->inline_wait :
+                        percounter_calendar_table<CalendarWait>(image, bytes, binding->waits_offset, count);
+        }
+        for (uint32_t w = 0; w < count; ++w) {
+            if (!waits || (waits[w].read_cmd & CALENDAR_WAIT_TAG_MASK) != CALENDAR_WAIT_NOTIFY ||
+                percounter_calendar_poll_completion(cfg, waits[w].read_cmd, waits[w].target, nullptr) !=
+                    CompletionPollState::READY)
+                return false;
+        }
+        return true;
+    };
     const auto probe_batch = [&](bool *executed) __aicore__ {
         if (!pool) return true;
         const uint32_t first = cursor;
@@ -1419,7 +1460,7 @@ inline __aicore__ bool percounter_calendar_execute_lane(
         const bool may_help = ClaimedRows && (pool || mix.pool || cohort.cursor < cohort.count) && !call_prepared &&
                               !boundaries.issued && !pending_mix_release && signaled_entry == CalendarBarrierKind::None;
         if constexpr (ClaimedRows) {
-            if (may_help && pool && !probe_batch(nullptr)) return false;
+            if (may_help && pool && (i != 0 || !first_home_ready()) && !probe_batch(nullptr)) return false;
         }
         __gm__ CalendarCohortBlock *cohort_block = nullptr;
         __gm__ CalendarCohort *cohort_group = nullptr;

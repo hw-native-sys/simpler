@@ -1769,13 +1769,13 @@ TEST_F(CalendarDeferTest, ClaimedBlockRetiresAtItsOriginalCalendarRow) {
 TEST_F(CalendarDeferTest, ChecksCalendarBetweenBoundedPoolBatches) {
     struct Program {
         CalendarRangeHeader header;
-        CalendarExecutionRow home, tickets[7];
+        CalendarExecutionRow home[2], tickets[7];
         CalendarDispatch home_call, ticket_call;
         CalendarExecutionExtra extra;
         CalendarLane pool;
         CalendarBlockClaim claims[7];
         CalendarWait blocked;
-        uint32_t offsets[7], home_claim;
+        uint32_t offsets[7], home_claim[2];
         CalendarLocalJoin join;
     } program{};
     DispatchPayload home_args{}, ticket_args{};
@@ -1796,7 +1796,7 @@ TEST_F(CalendarDeferTest, ChecksCalendarBetweenBoundedPoolBatches) {
     program.ticket_call.done_add_cmd = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
     program.home_call.inline_wait = {reinterpret_cast<uint64_t>(&done) | CALENDAR_WAIT_NOTIFY, 1};
     program.blocked = {reinterpret_cast<uint64_t>(&second_input) | CALENDAR_WAIT_NOTIFY, 1};
-    program.home = {offsetof(Program, home_call), 0, 0, 1, 1, CALENDAR_EXEC_INLINE_WAIT};
+    program.home[0] = {offsetof(Program, home_call), 0, 0, 1, 1, CALENDAR_EXEC_INLINE_WAIT};
     program.claims[0].wait_count = 1;
     program.claims[0].waits_offset = offsetof(Program, blocked);
     for (uint32_t i = 0; i < 7; ++i) {
@@ -1838,7 +1838,7 @@ TEST_F(CalendarDeferTest, ChecksCalendarBetweenBoundedPoolBatches) {
     EXPECT_EQ(program.claims[2].state, 0U);
 
     // This time the lane has reported to a MIX leader. No further ticket can be taken.
-    program.home.mix_delta = offsetof(Program, join);
+    program.home[0].mix_delta = offsetof(Program, join);
     program.join.leader_lane = 1;
     program.join.arrive[0] = program.join.arrive[1] = 1;
     program.claims[1].state = 0;
@@ -1850,7 +1850,7 @@ TEST_F(CalendarDeferTest, ChecksCalendarBetweenBoundedPoolBatches) {
 
     // Four initial misses count as four probes. The next batch takes 4, 5, 6, then wraps to 0.
     lifecycle = done = 0;
-    program.home.mix_delta = 0;
+    program.home[0].mix_delta = 0;
     program.pool.row_count = 7;
     program.claims[0].waits_offset = offsetof(Program, home_call) + offsetof(CalendarDispatch, inline_wait);
     for (uint32_t i = 1; i < 4; ++i) {
@@ -1875,20 +1875,30 @@ TEST_F(CalendarDeferTest, ChecksCalendarBetweenBoundedPoolBatches) {
     EXPECT_EQ(program.claims[0].state, 0U);
     EXPECT_EQ(home_args.args[0], 3);
 
-    // A ready Calendar row follows four ready vector tickets, even when a fifth ticket is ready.
+    // Both home rows are ready. Record the number of tickets completed when each starts.
     producer.cluster_lane = 1;
     producer.cluster_count = 7;  // First vector worker starts at pool index zero.
     producer.bind_ssbuf(&region);
-    program.home.flags |= 1;
+    program.home[0].flags |= 1;
+    program.home[1] = program.home[0];
+    lane.row_count = lane.business_end = 2;
+    home_args.args[0] = ticket_args.args[0] = 0;
+    home_args.args[1] = reinterpret_cast<int64_t>(&ticket_args);
+    program.home_call.kernel_entry = reinterpret_cast<uint64_t>(+[](int64_t *args) {
+        const auto &tickets = *reinterpret_cast<const DispatchPayload *>(args[1]);
+        args[2 + args[0]++] = tickets.args[0];
+    });
     program.pool.row_count = 7;
     for (uint32_t i = 0; i < 7; ++i) {
         program.tickets[i].flags = 1;
         program.claims[i] = {};
     }
     ASSERT_TRUE(run_bounded(four));
+    EXPECT_EQ(home_args.args[0], 2);
+    EXPECT_EQ(home_args.args[2], 0);
+    EXPECT_EQ(home_args.args[3], 4);
     EXPECT_EQ(done, 6U);
     EXPECT_EQ(program.claims[4].state, 0U);
-    EXPECT_EQ(home_args.args[0], 4);
 }
 
 TEST_F(CalendarDeferTest, PacedWaitSeparatesExitCancellationFromInvalidMetadata) {
