@@ -59,12 +59,13 @@ class _Invocation:
     graph: int = _PRIMARY_GRAPH
 
 
-def _build_callable(platform, entry="aicpu_orchestration_entry"):
+def _build_callable(platform, entry="aicpu_orchestration_entry", *, static_calendar=False):
     test_dir = Path(__file__).resolve().parent
     hbg = test_dir.parents[1] / "host_build_graph"
+    source = "static_calendar.cpp" if static_calendar else "graph_calendar_cache.cpp"
     spec = {
         "orchestration": {
-            "source": str(test_dir / "kernels/orchestration/graph_calendar_cache.cpp"),
+            "source": str(test_dir / "kernels/orchestration" / source),
             "function_name": entry,
             "signature": [D.INOUT, D.INOUT, *([D.IN] * 7)],
         },
@@ -92,7 +93,7 @@ def _build_callable(platform, entry="aicpu_orchestration_entry"):
                 "signature": [D.OUT],
             }
         )
-    return compile_chip_callable_spec(spec, platform, "host_build_graph", (__file__, platform, entry))
+    return compile_chip_callable_spec(spec, platform, "host_build_graph", (__file__, platform, entry, static_calendar))
 
 
 def _expected_output(blocks, invocation):
@@ -179,6 +180,68 @@ def calendar_worker(st_platform, st_device_ids, caplog):
     caplog.set_level(logging.INFO, logger="simpler")
     with _calendar_worker(st_platform, st_device_ids[0]) as resources:
         yield resources
+
+
+@pytest.mark.parametrize("disable_pgo", [False, True], ids=["pgo-on", "pgo-off"])
+def test_static_calendar_reuses_only_identical_bindings(
+    calendar_worker, st_platform, capfd, drain_host_log, disable_pgo
+):
+    worker, (out_a, out_b, prefix_out) = calendar_worker
+    handle = worker.register(_build_callable(st_platform, static_calendar=True), disable_pgo=disable_pgo)
+    cases = (
+        (out_a, _Invocation(mark=1), _OUT_ELEMENTS, False),
+        (out_a, _Invocation(mark=1), _OUT_ELEMENTS, True),
+        (out_a, _Invocation(mark=1), _OUT_ELEMENTS, True),
+        (out_b, _Invocation(mark=1), _OUT_ELEMENTS, False),
+        (out_b, _Invocation(mark=2), _OUT_ELEMENTS, False),
+        (out_b, _Invocation(mark=2), _OUT_ELEMENTS // 2, False),
+        (out_b, _Invocation(mark=2), _OUT_ELEMENTS // 2, True),
+    )
+    image_hits = 0
+    for out, invocation, elements, reuse in cases:
+        _run(worker, handle, (out, prefix_out), invocation, tensor_elements=elements)
+        log = drain_host_log(capfd)
+        assert ("host-orch: heap_plan" not in log) == reuse, log
+        if "A5 calendar: reusing static Calendar seed" in log:
+            assert reuse, log
+        if "A5 calendar: reusing static range image" in log:
+            assert reuse, log
+            image_hits += 1
+    assert image_hits > 0
+
+
+@pytest.mark.parametrize("mode", ["disabled", "graph_only"])
+def test_static_ordinary_calendar_reuses_seed_and_can_train(calendar_worker, st_platform, capfd, drain_host_log, mode):
+    worker, (out, _, prefix) = calendar_worker
+    handle = worker.register(
+        _build_callable(st_platform, entry="aicpu_orchestration_entry_outer", static_calendar=True)
+    )
+    config = CallConfig()
+    config.calendar_pgo_mode = mode
+    args = (worker, handle, (out, prefix), _Invocation(mark=1))
+
+    _run(*args, config=config)
+    cold = drain_host_log(capfd)
+    assert "A5 calendar: reusing static Calendar seed" not in cold, cold
+    assert not _ANY_EVENT.findall(cold), cold
+
+    _run(*args, config=config)
+    warm = drain_host_log(capfd)
+    assert "A5 calendar: reusing static Calendar seed" in warm, warm
+    assert "A5 calendar: reusing static range image" in warm, warm
+    assert not _ANY_EVENT.findall(warm), warm
+
+    _run(*args)
+    trained = drain_host_log(capfd)
+    _expect_events(trained, "outer", "MISS", "STORE")
+    assert "A5 calendar: reusing static range image" not in trained, trained
+
+    _run(*args)
+    _expect_events(drain_host_log(capfd), "outer", "HIT")
+    _run(*args)
+    sampled_hit = drain_host_log(capfd)
+    _expect_events(sampled_hit, "outer", "HIT")
+    assert "A5 calendar: reusing static range image" in sampled_hit, sampled_hit
 
 
 def test_graph_calendar_reuses_plan_across_runs(calendar_worker, st_platform, capfd, drain_host_log):

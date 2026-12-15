@@ -510,6 +510,7 @@ struct HostOrchEntryPoints {
     OrchestrationBindFunc bind{nullptr};
     // Releases the per-bind registry before its orchestration context is unbound.
     OrchestrationFinishFunc finish{nullptr};
+    bool static_calendar{false};
 };
 
 // host_build_graph host-orch: the orchestrator builds the task graph in a host
@@ -729,6 +730,43 @@ void release_scheduler_state(Runtime *runtime) {
 
 using simpler::percounter::HostPreparePlan;
 
+bool same_tensor(const ChipTensor &left, const ChipTensor &right) {
+    return left.buffer.addr == right.buffer.addr && left.buffer.size == right.buffer.size &&
+           left.start_offset == right.start_offset && left.ndims == right.ndims && left.dtype == right.dtype &&
+           std::equal(left.shapes, left.shapes + left.ndims, right.shapes) &&
+           std::equal(left.strides, left.strides + left.ndims, right.strides);
+}
+
+struct StaticCalendarRecording {
+    HostPreparePlan plan;
+    uint64_t callable_hash;
+    int32_t callable_id;
+    int32_t worker_count;
+    std::vector<ChipTensor> tensors;
+    std::vector<uint64_t> scalars;
+
+    bool matches(const Runtime &runtime, const ChipStorageTaskArgs &args, uint64_t tasks, uint64_t heap) const {
+        if (plan.task_capacity != tasks || plan.heap_bytes != heap || worker_count != runtime.get_worker_count() ||
+            callable_id != runtime.get_active_callable_id() || callable_hash != runtime.callable_content_hash() ||
+            tensors.size() != static_cast<size_t>(args.tensor_count()) ||
+            scalars.size() != static_cast<size_t>(args.scalar_count()))
+            return false;
+        for (int i = 0; i < args.tensor_count(); ++i) {
+            if (!same_tensor(tensors[i], args.tensor(i))) return false;
+        }
+        for (int i = 0; i < args.scalar_count(); ++i) {
+            if (scalars[i] != args.scalar(i)) return false;
+        }
+        return true;
+    }
+};
+
+struct A5OrchestrationScratch : OrchestrationScratch {
+    // The recorded plan borrows the same slot's SM mirror and Graph staging.
+    // Clear it before an orchestration can overwrite either buffer.
+    std::optional<StaticCalendarRecording> recording;
+};
+
 int create_scheduler_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, const HostPreparePlan &plan,
     const sm_layout::HeapRebase &heap
@@ -936,7 +974,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
 
 int32_t run_host_orchestration(
     Runtime *runtime, const HostApi *api, HostTensorAccessor &tensor_access, uint64_t sm_size, uint64_t task_capacity,
-    void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan
+    void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan, OrchestrationScratch &storage
 ) {
     // The dep_gen graph belongs to the orchestration that is about to run.
     dep_gen_host_graph_begin_capture();
@@ -960,18 +998,6 @@ int32_t run_host_orchestration(
     }
     std::memset(host_sm, 0, sm_segs.storage);
 
-    // Storage is retained per slot; the orchestrator and its context belong to this bind.
-    auto scratch = api->get_orchestration_scratch();
-    if (!scratch) {
-        try {
-            scratch = std::make_shared<OrchestrationScratch>();
-        } catch (const std::bad_alloc &) {
-            LOG_ERROR("host-orch: failed to allocate retained orchestration storage");
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
-        api->set_orchestration_scratch(scratch);
-    }
-    auto &storage = *static_cast<OrchestrationScratch *>(scratch.get());
     OrchestratorState orchestrator{};
     storage.swap_storage(orchestrator);
     OrchContext orch_ctx{};
@@ -1386,6 +1412,10 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
         eps->entry = reinterpret_cast<OrchestrationEntryFunc>(entry);
         eps->bind = reinterpret_cast<OrchestrationBindFunc>(bind_sym);
         eps->finish = reinterpret_cast<OrchestrationFinishFunc>(finish_sym);
+        using StaticCalendarDeclaration = bool (*)();
+        auto static_calendar =
+            reinterpret_cast<StaticCalendarDeclaration>(dlsym(handle, "aicpu_orchestration_static_calendar"));
+        eps->static_calendar = static_calendar != nullptr && static_calendar();
         out->host_dlopen_handle = handle;
         out->host_orch_func_ptr = eps;
         LOG_INFO("host-orch: loaded orchestration entry '%s' on host", orch_func_name);
@@ -1476,6 +1506,30 @@ extern "C" int bind_callable_to_runtime_impl(
         LOG_ERROR("HBG heap capacity must be in [1024, %" PRIu64 "] bytes", uint64_t{MAX_HEAP_CAPACITY});
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
+
+    const auto *entry = static_cast<const HostOrchEntryPoints *>(host_orch_func_ptr);
+    if (entry == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    auto storage = std::static_pointer_cast<A5OrchestrationScratch>(api->get_orchestration_scratch());
+    if (!storage) {
+        storage = std::make_shared<A5OrchestrationScratch>();
+        api->set_orchestration_scratch(storage);
+    }
+    bool reuse_recording = entry->static_calendar && !dep_gen_host_graph_enabled() &&
+                           runtime->dev.chip_swimlane_level == 0 && runtime->dev.dump_args_level == 0 &&
+                           !api->pmu_enabled();
+    for (int i = 0; reuse_recording && i < tensor_count; ++i) {
+        const auto &tensor = orch_args->tensor(i);
+        reuse_recording = tensor.is_device_memory() && tensor.transfer == TensorTransfer::NONE;
+    }
+    if (reuse_recording && storage->recording &&
+        storage->recording->matches(*runtime, *orch_args, task_capacity, heap_capacity)) {
+        runtime->set_orch_args(*orch_args);
+        auto plan = std::make_shared<HostPreparePlan>(storage->recording->plan);
+        const int rc = resume_host_plan(runtime, api, plan);
+        prepared = rc == 0;
+        return rc;
+    }
+    storage->recording.reset();
 
     // Build device args: copy from input, replace host tensor pointers with device pointers
     ChipStorageTaskArgs device_args;
@@ -1617,18 +1671,11 @@ extern "C" int bind_callable_to_runtime_impl(
     runtime->set_orch_args(device_args);
 
     // Record host tasks into the SM mirror before building their device calendar.
-    // register_callable_impl guarantees host_orch_func_ptr is non-null on success
-    // (it fails the whole prepare otherwise), so this is an assertion-style
-    // guard, not a fallback path.
-    if (host_orch_func_ptr == nullptr) {
-        LOG_ERROR("host-orch: orchestration entry points were not resolved");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
     {
         ChipTaskArgs orch_l2;
         orch_l2.create_from_entry_storage(runtime->get_orch_args());
         int32_t total_tasks = run_host_orchestration(
-            runtime, api, tensor_access, sm_size, task_capacity, host_orch_func_ptr, orch_l2, *plan
+            runtime, api, tensor_access, sm_size, task_capacity, host_orch_func_ptr, orch_l2, *plan, *storage
         );
         const BindPhaseMark view_close_phase = bind_phase_begin();
         tensor_access.close();
@@ -1648,6 +1695,26 @@ extern "C" int bind_callable_to_runtime_impl(
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
     plan->heap_bytes = heap_capacity;
+
+    if (reuse_recording) {
+        plan->recorded_calendar = std::make_shared<simpler::percounter::RecordedRangeCalendar>();
+        auto &recording = storage->recording.emplace(
+            StaticCalendarRecording{
+                *plan,
+                runtime->callable_content_hash(),
+                runtime->get_active_callable_id(),
+                runtime->get_worker_count(),
+                {},
+                {}
+            }
+        );
+        recording.tensors.reserve(tensor_count);
+        recording.scalars.reserve(scalar_count);
+        for (int i = 0; i < tensor_count; ++i)
+            recording.tensors.push_back(orch_args->tensor(i));
+        for (int i = 0; i < scalar_count; ++i)
+            recording.scalars.push_back(orch_args->scalar(i));
+    }
 
     plan->diagnostic_outcome = dep_gen_host_graph_take(&plan->diagnostic_graph);
     plan->park(*runtime);

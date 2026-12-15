@@ -65,6 +65,30 @@ its local release when it reaches the call. The compact L2 recorder shares
 the window path with L0. Deferred tasks, full diagnostics, argument capture
 and task timing keep the ordinary row path.
 
+### Static orchestration
+
+An orchestration shared object can export the function
+`extern "C" bool aicpu_orchestration_static_calendar()` and return `true` to
+reuse its recorded tasks and Graph definitions on a persistent worker. This
+declaration applies to every entry in the shared object. The orchestration
+must be a pure function of the device tensor views, scalar arguments, and
+launch geometry.
+
+The cache holds one recording per pipeline slot. A hit requires the same
+registered callable, buffer addresses and sizes, view shapes and strides,
+element offsets and types, scalar bits, worker count, and workspace sizes.
+Device tensors must remain live during each call. Tensor contents may change
+between executions. Host transfers and diagnostics that record the graph
+or its tasks run fresh orchestration.
+
+The recording retains one unsampled seed schedule per phase, including the
+prepared prefix for an ordinary Calendar. A seed hit requires matching worker
+topology, PGO mode, phase membership, and dependencies. PGO keeps its own
+trained schedules and takes precedence when it selects one. The recording also
+reuses the unbound range image when the selected schedules match. An execution
+patches a fresh copy with its current device addresses and completion counters.
+Placement changes and training samples build their own image.
+
 ### Graph boundaries
 
 Graph invocations execute serially. The Host places external producers before
@@ -420,10 +444,11 @@ block count or a phase anchor in Config equality. Bind reports the first
 structural difference from the earlier body before Calendar lookup or training.
 The check applies to both explicit buckets and the exact argument path.
 
-Calendar cache diagnostics label each `MISS`, `REUSE`, `HIT` and `STORE`
+Calendar cache diagnostics label each `MISS`, `REUSE`, `HIT`, `SEED` and `STORE`
 as `kind=graph_bucket`, `kind=graph_args` or `kind=outer`. The `key` field
 identifies the lookup key in logs. A successful `STORE` records one trained
-plan, and `REUSE` denotes an in-flight initial plan.
+plan. `REUSE` denotes an in-flight initial plan, and `SEED` denotes a hit in
+the recording's unsampled schedules.
 `COHORT_SAMPLE` reports progress toward the three valid observations, and
 `COHORT_SCORE` records the selected and initial placements' predictions on
 each original observation.

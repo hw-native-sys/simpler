@@ -260,10 +260,79 @@ inline int checked_urma_bindings_layout(
     return 0;
 }
 
+// The recording fixes task descriptors and Graph definitions. Placement and
+// PGO can still change which tasks and schedules participate in each phase.
+struct RecordedRangeCalendar {
+    struct Phase {
+        std::shared_ptr<const CalendarPlan> plan;
+        int32_t invocation;
+        bool allow_cross_group_handoffs;
+        bool phase_exit_sync;
+        std::vector<uint32_t> tasks;
+        std::vector<std::vector<int32_t>> fanins;
+
+        Phase(std::shared_ptr<const CalendarPlan> schedule, const CalendarPhase &phase) :
+            plan(std::move(schedule)),
+            invocation(phase.invocation),
+            allow_cross_group_handoffs(phase.allow_cross_group_handoffs),
+            phase_exit_sync(phase.phase_exit_sync),
+            tasks(phase.task_ids),
+            fanins(phase.fanins) {}
+
+        bool matches(const CalendarPhase &phase) const {
+            return invocation == phase.invocation && allow_cross_group_handoffs == phase.allow_cross_group_handoffs &&
+                   phase_exit_sync == phase.phase_exit_sync && tasks == phase.task_ids && fanins == phase.fanins;
+        }
+    };
+
+    struct Seed {
+        CalendarKey key;
+        Phase phase;
+    };
+
+    std::vector<std::optional<Seed>> seeds;
+    std::vector<Phase> phases;
+    RangeCalendarImage image;
+    CalendarPgoMode mode{CalendarPgoMode::Default};
+    uint32_t clusters{0};
+
+    void set_scope(CalendarPgoMode pgo_mode, uint32_t cluster_count, size_t phase_count) {
+        if (mode != pgo_mode || clusters != cluster_count || seeds.size() != phase_count) {
+            seeds.clear();
+            seeds.resize(phase_count);
+            phases.clear();
+            image = {};
+            mode = pgo_mode;
+            clusters = cluster_count;
+        }
+    }
+
+    bool matches(const std::vector<RangeCalendarInput> &inputs) const {
+        if (image.bytes.empty() || phases.size() != inputs.size()) return false;
+        for (size_t i = 0; i < phases.size(); ++i) {
+            const auto &candidate = inputs[i];
+            const auto &saved = phases[i];
+            if (saved.plan != candidate.plan || !saved.matches(*candidate.phase)) return false;
+        }
+        return true;
+    }
+
+    void save(const std::vector<RangeCalendarInput> &inputs, const RangeCalendarImage &unbound) {
+        std::vector<Phase> selected;
+        selected.reserve(inputs.size());
+        for (const auto &input : inputs)
+            selected.emplace_back(input.plan, *input.phase);
+        RangeCalendarImage replacement = unbound;
+        image = std::move(replacement);
+        phases = std::move(selected);
+    }
+};
+
 struct HostPreparePlan : RetainedHostPrepareState {
     sm_layout::SegmentOffsets device_segments{};
     std::map<int32_t, simpler::hbg::GraphCalendarHint> calendar_hints;
     std::vector<int32_t> phase_anchors;
+    std::shared_ptr<RecordedRangeCalendar> recorded_calendar;
 };
 
 // The scheduler reads the packed task records while it binds counters.
@@ -456,6 +525,32 @@ inline int publish_calendar_state(
         range_inputs.resize(phases.size());
         training.resize(phases.size());
         calendar_events.resize(phases.size());
+        const auto &recording = plan.recorded_calendar;
+        if (recording != nullptr) recording->set_scope(pgo_mode, cluster_count, phases.size());
+        const bool whole_calendar = phases.size() == 1 && graph_plan.invocation_count == 0;
+        const auto build_seed = [&](size_t index, const CalendarKey &key, bool prepare_prefix, bool sample,
+                                    CalendarEvent *event) -> std::shared_ptr<const CalendarPlan> {
+            const auto &phase = phases[index];
+            auto *slot = recording ? &recording->seeds[index] : nullptr;
+            if (slot != nullptr && *slot && (*slot)->key == key && (*slot)->phase.matches(phase) &&
+                (!prepare_prefix || (*slot)->phase.plan->prepared)) {
+                if (event != nullptr && !sample) event->status = "SEED";
+                LOG_INFO("A5 calendar: reusing static Calendar seed");
+                return (*slot)->phase.plan;
+            }
+            auto initial = std::make_shared<CalendarPlan>();
+            if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}))
+                return nullptr;
+            if (prepare_prefix) {
+                using namespace range_calendar_detail;
+                auto prepared = std::make_shared<PreparedOrdinaryCalendar>();
+                if (!prepare_ordinary_calendar(phase, *initial, cluster_count, *prepared)) return nullptr;
+                initial->prepared = std::move(prepared);
+            }
+            // The recording bounds the cold plans independently of PGO's measured winners.
+            if (slot != nullptr && !sample) slot->emplace(RecordedRangeCalendar::Seed{key, {initial, phase}});
+            return initial;
+        };
         // The last equivalent Graph invocation supplies the timing sample.
         // Earlier invocations in the bind share its immutable seed plan.
         for (size_t p = phases.size(); p != 0; --p) {
@@ -466,10 +561,8 @@ inline int publish_calendar_state(
             const bool cache_phase =
                 phase.invocation < 0 ? (use_ordinary_cache && outer_signature_id.has_value()) : use_graph_cache;
             if (!cache_phase) {
-                auto initial = std::make_shared<CalendarPlan>();
-                if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}))
-                    break;
-                entry.plan = std::move(initial);
+                entry.plan = build_seed(n, {}, recording && whole_calendar, false, nullptr);
+                if (!entry.plan) break;
                 continue;
             }
             CalendarKey key;
@@ -527,19 +620,11 @@ inline int publish_calendar_state(
                     continue;
                 }
             }
-            auto initial = std::make_shared<CalendarPlan>();
-            const bool whole_calendar = range_inputs.size() == 1 && graph_plan.invocation_count == 0;
-            if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}))
-                break;
-            if (whole_calendar) {
-                using namespace range_calendar_detail;
-                auto prepared = std::make_shared<PreparedOrdinaryCalendar>();
-                if (!prepare_ordinary_calendar(phase, *initial, cluster_count, *prepared)) break;
-                initial->prepared = std::move(prepared);
-            }
             event.status = "MISS";
+            auto initial = build_seed(n, key, whole_calendar, feedback_enabled, &event);
+            if (!initial) break;
             entry.plan = initial;
-            if (api->calendar_feedback_mode() == CalendarFeedbackMode::Disabled) continue;
+            if (!feedback_enabled) continue;
             const auto sample = std::make_shared<CalendarTraining>();
             sample->cache = cache;
             sample->baseline = initial;
@@ -556,12 +641,24 @@ inline int publish_calendar_state(
             entry.sample = true;
             training[n] = sample;
         }
-        if (!build_range_calendar(
-                range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
-                api->pmu_enabled() ? task_metadata.data() : nullptr
-            )) {
-            LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
-            return PTO_RUNTIME_ERR_INTERNAL;
+        const bool cacheable =
+            recording && std::all_of(range_inputs.begin(), range_inputs.end(), [](const auto &input) {
+                return input.plan != nullptr && !input.sample;
+            });
+        if (cacheable && recording->matches(range_inputs)) {
+            calendar = recording->image;
+            LOG_INFO("A5 calendar: reusing static range image");
+        } else {
+            if (!build_range_calendar(
+                    range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
+                    api->pmu_enabled() ? task_metadata.data() : nullptr
+                )) {
+                LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
+                return PTO_RUNTIME_ERR_INTERNAL;
+            }
+            // Keep the unbound image. The launch patches its own copy with
+            // the addresses and notification lease obtained below.
+            if (cacheable) recording->save(range_inputs, calendar);
         }
     }
 
