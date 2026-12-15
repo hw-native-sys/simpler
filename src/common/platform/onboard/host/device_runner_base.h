@@ -745,10 +745,8 @@ public:
     /**
      * Let this context size its own concurrency from the resources it proves.
      *
-     * Requested once, before anything is prepared, by a context whose caller
-     * configured no depth and no budget. An explicitly configured context, a
-     * borrowed one and a simulated one never ask, and every admission figure
-     * below then reports what it reported before.
+     * Both owned and borrowed contexts can request this once their workspace
+     * owner is installed and before preparing any run.
      */
     void enable_automatic_admission() { auto_admission_.configure(granted_run_resource_sets_); }
 
@@ -785,7 +783,10 @@ public:
     int abort_run_plan(uint32_t pipeline_slot, const void *wait_owner);
     void rollback_run_plan(uint32_t pipeline_slot);
 
-    WorkspaceManager::Run adopt_run_plan_attempt(uint32_t pipeline_slot, bool retain_fixed_plan);
+    WorkspaceManager::Run adopt_run_plan_attempt(
+        uint32_t pipeline_slot, bool retain_fixed_plan,
+        WorkspaceRun::RetirementOwner owner = WorkspaceRun::RetirementOwner::Worker
+    );
     void release_attempt_refs(uint32_t pipeline_slot, const WorkspaceManager::Run &run, const void *wait_owner);
 
     /** Withdraw a slot's resource proof. */
@@ -1702,11 +1703,8 @@ public:
          * intra-run wait for its own AICore boundary queued ahead of its AICPU
          * boundary record, so that the AICPU boundary covers both kernels.
          *
-         * A property of the launching Worker's configured depth rather than of
-         * this run, because a predecessor is launched before any successor can
-         * be authorized to join it — a boundary constructed only once a join is
-         * known would never exist when it is needed. At depth one it stays
-         * false and the launch path is the one that shipped without it.
+         * Multi-slot workers request it for every run because a successor
+         * may become admissible after the predecessor has launched.
          */
         bool joinable_boundary{false};
         /**
@@ -1894,7 +1892,7 @@ public:
         return prepared.streams.ready() ? 0 : PTO_RUNTIME_ERR_INVALID_STATE;
     }
     virtual int reclaim_execution_streams() { return 0; }
-    int prepare_run_storage(uint32_t pipeline_slot);
+    int prepare_run_storage(uint32_t pipeline_slot, bool caller_owned);
     int retain_prepared_run_resources(PreparedExecution &prepared, RegionBanks banks, int32_t callable_id = -1);
     int retain_prepared_run_resources(PreparedExecution &prepared, uint32_t arena_bank, int32_t callable_id = -1) {
         return retain_prepared_run_resources(prepared, RegionBanks{arena_bank, arena_bank, arena_bank}, callable_id);

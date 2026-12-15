@@ -126,9 +126,8 @@ public:
     /**
      * Turn automatic admission on for `granted` slots, once.
      *
-     * Off until a context asks: an explicitly configured context, a borrowed
-     * one and a simulated one can keep automatic growth disabled. Fixed-grant
-     * A5 calendar preparation can still retain an in-progress plan.
+     * Fixed-grant A5 calendar preparation can still retain an in-progress
+     * plan without enabling automatic resource growth.
      */
     void configure(size_t granted) {
         std::scoped_lock lk(mu_);

@@ -861,10 +861,8 @@ bool WorkerThread::authorize_staged_launch(RunId run_id) {
     if (staged_index >= lanes_.size()) return false;
     LaneState &staged = lane_at(staged_index);
     if (staged.dispatch_id == 0) return false;
-    // Only a natively prepared frame holds work that can be ordered behind
-    // another run. A validated-only one fell back to depth one at the child, and
-    // a frame whose staging has not been observed yet has said nothing at all;
-    // both take the ordinary path when they reach the front.
+    // Validated-only frames have no prepared work to launch. Wait for the
+    // child to report native preparation or for the run to reach the head.
     if (staged.preparation_disposition != MailboxPreparationDisposition::NATIVE_PREPARED) return false;
     if (staged.activation_requested) return false;
     staged.activation_requested = true;
@@ -972,18 +970,9 @@ void WorkerThread::progress() {
     }
 
     bool changed = false;
-    // Every lane, oldest first. Only the active lane can hold an activation
-    // while the launch depth is one; above it, a staged run authorized to
-    // launch early keeps its own lane — the predecessor still owns the active
-    // one — so its activation has to be published from there, and so does the
-    // one behind it when the depth allows a third.
-    // Reused rather than allocated: this runs on every scheduler progress tick,
-    // once per worker, and the fixed array it replaced allocated nothing. Owned
-    // by the progress thread alone — `WorkerManager::progress` is reached only
-    // from the scheduler loop, under its loop mutex — and its last use here
-    // precedes every callout that could re-enter, so nothing observes it
-    // half-written. Sized in `start` alongside `lanes_`, whose count is fixed
-    // from then on.
+    // Each authorized successor keeps its staged lane while the head runs.
+    // Publish activations oldest first using the scratch space sized to the
+    // endpoint grant at startup. Only the scheduler progress thread uses it.
     std::vector<RunId> &activate = activation_scratch_;
     std::fill(activate.begin(), activate.end(), INVALID_RUN_ID);
     {
@@ -1068,11 +1057,8 @@ void WorkerThread::finish_progress_dispatch(const WorkerEndpointProgress &progre
         // keeps the progress poll moving; acceptance, completion, and inflight
         // ownership intentionally remain unchanged until activation/terminal.
         //
-        // What it does settle is whether that frame can be launched early at
-        // all. Staging admits a validated-only frame too, and such a frame fell
-        // back to depth one at the child: it holds no native preparation, so
-        // authorizing it would spend an activation the child then declines.
-        // Recording the disposition here is what lets the authorization refuse.
+        // A validated-only frame has no native preparation. Save the
+        // disposition so authorization waits for normal head activation.
         {
             std::lock_guard<std::mutex> lane_lk(lane_mu_);
             LaneState &active = lane(LaneKind::ACTIVE);
@@ -1318,6 +1304,8 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     entry->error = 0;
     entry->observation_requested = 0;
     entry->peer_cancel_requested = 0;
+    // Cancellation or validation failure can return without a capacity report.
+    entry->admissible_run_resource_sets = 0;
     entry->preparation_disposition = static_cast<int32_t>(MailboxPreparationDisposition::NONE);
     std::memset(entry->error_text, 0, MAILBOX_ERROR_MSG_SIZE);
     entry->protocol = MAILBOX_TASK_PROTOCOL_VERSION;
@@ -1950,7 +1938,9 @@ void LocalMailboxEndpoint::request_peer_cancel(RunId run_id) {
         const auto state = static_cast<MailboxState>(load_entry_i32(&entry->state));
         if (state != MailboxState::TASK_DONE && state != MailboxState::TASK_FAILED) {
             store_entry_i32(&entry->peer_cancel_requested, 1);
-            if (record.dispatch.active_prepare && !record.activation_published) {
+            // A cancelled successor cannot receive normal FIFO activation. Wake the child
+            // to abandon it, including when cancellation arrives before FRAME_STAGED.
+            if ((record.dispatch.active_prepare || record.dispatch.prepare_only) && !record.activation_published) {
                 record.activation_requested = true;
                 (void)try_publish_activation(record, entry);
             }

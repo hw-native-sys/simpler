@@ -2109,9 +2109,11 @@ static int prepare_native_run(
         }
         state->runner_reserved = true;
         // Take over the parked graph before attach or bind can fail.
+        const bool retain_fixed_plan = !independent_preparation && supports_concurrent_native_prepare_ctx(ctx) ==
+                                                                       PTO_NATIVE_PREPARE_DEVICE_ADDRESS_ONLY;
         state->workspace = runner->adopt_run_plan_attempt(
-            state->descriptor.pipeline_slot, !independent_preparation && supports_concurrent_native_prepare_ctx(ctx) ==
-                                                                             PTO_NATIVE_PREPARE_DEVICE_ADDRESS_ONLY
+            state->descriptor.pipeline_slot, retain_fixed_plan,
+            independent_preparation ? WorkspaceRun::RetirementOwner::Caller : WorkspaceRun::RetirementOwner::Worker
         );
         workspace_scope->set_run(state->descriptor.pipeline_slot, state->workspace);
         const bool overlaps_active_run = allow_prepared_successor && runner->native_run_active();
@@ -2151,7 +2153,7 @@ static int prepare_native_run(
             retained_staging_bytes
         );
         if (reclaim_rc != 0) return cleanup_failed_prepare(state, reclaim_rc, thread_attached);
-        const int storage_rc = runner->prepare_run_storage(state->descriptor.pipeline_slot);
+        const int storage_rc = runner->prepare_run_storage(state->descriptor.pipeline_slot, independent_preparation);
         if (storage_rc != 0) return cleanup_failed_prepare(state, storage_rc, thread_attached);
 
         if (overlaps_active_run) {
@@ -2255,7 +2257,11 @@ static int prepare_native_run(
             // The bind is where both growth points live — this run's inputs and
             // its pooled regions — so it is the one step that can ask to be
             // stood down rather than ended.
-            if (is_resource_wait(rc)) return park_prepare(state, rc);
+            if (is_resource_wait(rc)) {
+                // Caller-owned submission has no pending FIFO entry to resume.
+                if (!independent_preparation) return park_prepare(state, rc);
+                rc = SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
+            }
             return cleanup_failed_prepare(state, rc, thread_attached);
         }
         if (set_run_ccu_workspace_impl != nullptr) {
@@ -3744,9 +3750,8 @@ int simpler_set_retained_epoch_limit_ctx(DeviceContextHandle ctx, int32_t limit)
     // nothing to hold three runs for, so it keeps the shipped two rather than
     // reserving storage no run will reach.
     if (joined_diagnostic_launch_supported_impl() == 0) return PTO_RUNTIME_ERR_UNSUPPORTED;
-    // The device side of a retained run is its terminal bank, indexed by the
-    // pipeline slot, so this module's bank count is the ceiling that matters
-    // here rather than whatever the host binding was built against.
+    // The collector assigns a terminal bank to each retained run. Its
+    // capacity is a property of this runtime module.
     if (limit > PLATFORM_RUN_TERMINAL_BANKS) return PTO_RUNTIME_ERR_UNSUPPORTED;
     try {
         return static_cast<DeviceRunnerBase *>(ctx)->set_retained_epoch_limit(static_cast<size_t>(limit)) ?

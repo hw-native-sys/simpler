@@ -133,46 +133,46 @@ public:
     bool activate_prepared(RunId run_id);
     void progress();                          // called only by Scheduler
     bool idle() const;                        // active lane is free
-    bool can_stage() const;                   // staged lane is free
-    bool busy() const;                        // either lane owns work
+    bool can_stage() const;                   // capacity for a staged dispatch
+    bool busy() const;                        // some lane owns work
     const WorkerEndpointCaps &caps() const;
     int32_t worker_id() const;
 
 private:
     Ring *ring_;                       // reads slot state via ring->slot_state(id)
     std::unique_ptr<WorkerEndpoint> endpoint_;
-    std::atomic<uint32_t> inflight_;     // endpoint capacity accounting
-    std::array<LaneState, 2> lanes_;     // active and staged identities
+    std::atomic<uint32_t> inflight_;            // awaiting terminal delivery
+    std::atomic<uint32_t> execution_inflight_;  // using execution capacity
+    std::vector<LaneState> lanes_;              // active and staged identities
 };
 ```
 
 Every endpoint is progress-driven: Scheduler submission publishes work,
 forwards a latched activation when supported, and polls monotonic
-`FRAME_STAGED`, `ACCEPTED`, and `COMPLETED` events. The lane array owns task
-identity and disposition while `inflight_` independently enforces endpoint
-capacity. The forked child loop lives in Python (`_chip_process_loop`,
-`_child_worker_loop`, or `_sub_worker_loop` in `python/simpler/worker.py`); the
-parent does not fork children.
+`FRAME_STAGED`, `ACCEPTED`, and `COMPLETED` events. The lanes retain each task's identity and preparation disposition.
+`execution_inflight_` tracks physical execution capacity. `inflight_` tracks
+tasks awaiting final delivery. The Python facade starts the child loops
+in `python/simpler/worker.py`.
 
 `WorkerDispatch` begins with `{task_slot, group_index}`. `WorkerThread` assigns
 `dispatch_id` under the lane lock before endpoint submission. A submission
 failure terminalizes that same identity exactly once. It also sets
-`prepare_only` for the one staged successor. The endpoint combines this carrier
+`prepare_only` for each staged successor. The endpoint combines this carrier
 with `slot.run_id`, `slot.pipeline_lease`, `slot.callable`, `slot.task_args`,
 and `slot.config` read from `ring->slot_state(task_slot)`. The request frame
 names a run-state entry by index and generation. The entry holds the dispatch
 identity through completion, even after the frame has been reused.
 
-The two capacity lanes have different meanings:
+The endpoint reserves one active lane and sizes its staging capacity
+from the endpoint grant.
 
-- The **active lane** accepts ordinary tasks from the FIFO-head run. `idle()`
-  refers only to this lane, so an active run cannot use the second frame to run
-  two tasks on one device.
-- The **staged-successor lane** accepts at most the first eligible single
-  NEXT_LEVEL task from the prepared FIFO successor. It remains staged until
-  that run becomes the FIFO head and `activate_prepared(run_id)` succeeds.
-- Prepared groups dispatch normally after FIFO promotion; they are not split
-  across staged lanes.
+- The **active lane** accepts ordinary tasks from the FIFO head.
+  `idle()` refers to this lane.
+- A **staged lane** holds an eligible single NEXT_LEVEL task from a
+  prepared successor. Staging follows FIFO order on the target worker.
+  Early activation preserves the task's staged lane while the predecessor
+  owns the active lane. FIFO promotion moves the task to the active lane.
+- Groups dispatch together after FIFO promotion.
 
 For a group slot with `group_size() == N`, the Scheduler pushes N ordinary
 `WorkerDispatch` entries onto N exact NEXT_LEVEL targets, or N distinct idle
@@ -209,11 +209,11 @@ entry carries the run's identity, state, return code, inline error text,
 preparation disposition, and the acceptance word the *device* writes — which is
 why that word cannot live on the frame, since the frame is gone by then.
 
-Only the entry table grows with the grant, so a context granted 1024 sets costs
-~590 KB rather than 64 MB. The facade sizes the region from this Worker's
-`pipeline_depth` request before the fork, which is an upper bound on any grant a
-child can then publish, and the endpoint is constructed with the count that child
-negotiated. **No launch is accepted without both an entry and a granted set.**
+The facade allocates the mailbox before the chip child starts. A local
+A2/A3 or A5 startup root uses a 64 KiB run-state table to bound its
+identity directory. Other startup roles use the native bootstrap count.
+Each endpoint registers the grant its child actually published. The parent
+validates that the mailbox has room for all entries in this grant.
 
 ### Who writes what
 
@@ -235,22 +235,15 @@ under the new identity.
 At import, Python checks each entry offset against the C++ `offsetof` exported
 by the binding. Both sides must agree before a child writes to shared memory.
 
-`granted_sets` is the run-resource capacity contract, not a request-frame count.
-Each direct chip child publishes its resolved grant after `init`; the parent
-validates it against the mailbox allocation and registers that same grant. The
-mailbox has a fixed pool of `MAILBOX_REQUEST_FRAMES` payload frames, reusable as
-soon as the child copies a submission, and a separate run-state table with
-`granted_sets + MAILBOX_REQUEST_FRAMES` entries. Thus a frame hand-off can wait
-for a run-resource set without keeping a payload frame occupied for the run's
-lifetime. Whole-run admission is bounded by the minimum child grant and launch
-capability. Remote endpoints have capacity one and advance their framed
-transport incrementally.
+A child with `granted_sets` resource sets can use
+`granted_sets + MAILBOX_REQUEST_FRAMES` run-state entries. This leaves
+space for handoffs awaiting a slot while the payload frames are reused.
+The smallest direct chip grant bounds the parent's FIFO and lease pool.
+Resource reports can tighten or widen admission within that bound at
+physical retirement. See [automatic admission](task-flow.md#automatic-run-admission).
 
-The capability is answered per device context, so a level-3 Worker configured at
-`launch_depth >= 2` passes that request to every one of its local device
-children and each endpoint negotiates its own count. A nested Worker inherits
-nothing: its budgets come from its own configuration. Remote and mpirun
-manifests carry no launch depth, so those subtrees keep the default.
+A nested Worker follows its own runtime grant. Remote endpoints accept
+one task at a time and advance their framed transport incrementally.
 
 ### 3.1 Single-set progress path
 
@@ -269,12 +262,12 @@ overwriting task state.
 
 ### 3.2 Staged progress path
 
-A `LocalMailboxEndpoint` advertises `supports_frame_staging` and is
-driven through `submit_progress`, `activate_progress`, and `poll_progress`.
-The Scheduler thread is the only parent-side progress owner. The child uses
-`run_two_frame_loop`; it services the separate control frame, stages requests,
-and owns the bounded active/prepared native lifecycles. Request-frame capacity
-limits outstanding hand-offs; run-state capacity comes from the grant.
+A `LocalMailboxEndpoint` with a grant greater than one advertises
+`supports_frame_staging`. The scheduler thread owns parent progress through
+`submit_progress`, `activate_progress` and `poll_progress`. The child runs
+`run_staged_frame_loop`, which services control requests, copies request
+frames and progresses native work. Request frames limit concurrent handoffs.
+The run-state table retains each dispatch beyond that handoff.
 
 The ordinary active dispatch and the staged successor use distinct initial
 states:
@@ -287,33 +280,20 @@ successor: IDLE -> PREPARE_READY -> FRAME_STAGED -> ACTIVATE
                                                    -> TASK_DONE | TASK_FAILED
 ```
 
-`FRAME_STAGED` means the child validated the frame identity and arguments,
-resolved the callable digest, rewrote any mapped host addresses, and retained
-an immutable snapshot. The state does not by itself distinguish validation-only
-staging from completed native preparation. When both an HBG successor and its
-already-active predecessor are non-diagnostic, the child prepares a
-generation-bound native token in the successor's leased inactive bank before
-publishing `FRAME_STAGED`. A successor that arrives before any active claim
-publishes validation-only, allowing the parent to activate it; native prepare
-follows that activation or a later predecessor claim without another mailbox
-state transition. HBG tasks adjacent to diagnostic state and all TMR tasks keep
-the same two-frame protocol but defer native prepare because their shared
-diagnostic or device-scratch state cannot be rewritten while another run is
-active.
+`FRAME_STAGED` means that the child validated the dispatch, resolved the
+callable and retained an immutable snapshot. The child reports whether
+it could prepare a native run. An entry marked `NATIVE_PREPARED` may
+receive early activation if the orchestrator authorizes its entire FIFO
+prefix. A validated-only entry waits for ordinary head activation.
 
-An HBG token remains unlaunched and unaccepted until activation, and no backend
-launches a successor until the predecessor is polled and finalized. Shutdown,
-stale activation, and pre-launch failure finalize any unlaunched token exactly
-once.
-
-Activation is sticky on the parent side: FIFO promotion may be observed before
-the child reaches `FRAME_STAGED`. The endpoint records that permission and
-publishes `ACTIVATE` only by a compare/exchange from the matching
-`FRAME_STAGED` state. The child validates all newly visible frame metadata
-before choosing the next active frame by `dispatch_id`; capable native prepare
-starts for that frame first, and a successor prepares only after the selected
-predecessor owns the active claim. Frame index therefore cannot let a later
-dispatch bypass an earlier eligible dispatch.
+The parent retains activation requests until the matching entry is
+staged. It uses a generation-checked compare/exchange to publish
+`ACTIVATE`. The child processes dispatch identities in order. It can
+enqueue a prepared successor before its predecessor finishes when the
+backend can order their execution and both runs have the resources
+required to join. If the check fails the successor keeps its FIFO place.
+Shutdown, stale activation and pre-launch errors require cleanup of
+unlaunched native tokens exactly once.
 
 Task-frame publication briefly shares the base control mutex so it has a
 defined order relative to a control request. Once published, ordinary controls

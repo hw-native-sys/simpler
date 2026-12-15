@@ -45,6 +45,7 @@ from simpler.buffer import create_host_shared_buffer, mint_owner_instance_id
 
 from simpler_setup.tools.strace_timing import parse_spans
 from tests.st.a2a3.tensormap_and_ringbuffer.dfx_joined_launch.control import UnsettledSubmission, gated_refill
+from tests.st.admission_probes import ReuseEvidence, wait_for_first_release
 
 #: The suites carrying this reader. Both are loaded, because they hold separate copies of it and a
 #: repair applied to one would otherwise go missing from the other.
@@ -268,7 +269,18 @@ def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path, 
         tiles.append(actual.numel())
         return torch.allclose(actual, expected, **kwargs)
 
+    class Fifo:
+        @property
+        def _active_run_id(self):
+            assert len(jobs) == 2 and not jobs[1].ended
+            if not jobs[0].ended:
+                retire(jobs[0])
+                return 1
+            events.append(("credit", 1))
+            return 2
+
     scene.update(
+        wait_for_first_release=wait_for_first_release,
         torch=SimpleNamespace(frombuffer=tracked_frombuffer, allclose=allclose),
         gated_refill=gated_refill,
         UnsettledSubmission=UnsettledSubmission,
@@ -299,6 +311,7 @@ def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path, 
         _wait_for_both_runs=lambda *_args, **_kwargs: spans,
     )
     worker = SimpleNamespace(
+        _orch=SimpleNamespace(_o=Fifo()),
         _config={"device_ids": [0]},
         create_buffer=lambda nbytes: SimpleNamespace(shm=SimpleNamespace(buf=bytearray(nbytes))),
         flush_diagnostics=flush,
@@ -313,6 +326,7 @@ def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path, 
         scene["_refill_owns_its_records"](case, worker, tmp_path / name, False, trace)
     except AssertionError as error:
         pytest.fail(f"{error}\ncontrolled two-credit/strong-observer events: {events}")
+    assert events.index(("physical_end", 1)) < events.index(("credit", 1)) < events.index(("submit", 3))
     assert tiles == [16384] * 6
     assert events.index(("submit", 6)) < events.index(("wait", 1))
     assert [epoch for event, epoch in events if event == "wait"] == list(range(1, 7))
@@ -1238,3 +1252,42 @@ def test_dfx_failure_streams_only_the_opened_window(name, tmp_path, monkeypatch)
     assert "inv=9 " not in timing
     assert "ts=999 " not in timing, "partial final records are not evidence"
     assert "refusal: current failure" in result
+
+
+def test_reuse_evidence_distinguishes_physical_end_from_retained_result():
+    from simpler.worker import _TASK_ACCEPTED, _TASK_ENDED, _TASK_LAUNCHED  # noqa: PLC0415
+
+    def row(dispatch, slot, generation, state=_TASK_LAUNCHED):
+        return ((1, dispatch, slot, generation, dispatch, 0, 0, 1), state, _TASK_ACCEPTED)
+
+    evidence = ReuseEvidence(grant=11)
+    initial = [row(i + 1, i, 1) for i in range(8)]
+    evidence.observe(initial)
+    with pytest.raises(AssertionError):
+        evidence.assert_refilled()
+    evidence.observe([row(1, 0, 1, _TASK_ENDED), *initial[1:], row(9, 0, 2)])
+    evidence.assert_refilled()
+    assert evidence.peak_held == evidence.peak_launched == 8
+    assert evidence.histories[0] == [(1, 1), (9, 2)]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        [(9, 1, 2), (10, 1, 3)],  # simultaneous lease
+        [(9, 1, 2), (9, 2, 1)],  # duplicate dispatch
+        [(9, 8, 1)],  # outside grant
+        [(9, 1, 1)],  # stale generation
+        [(6, 1, 2)],  # reordered dispatch
+    ],
+)
+def test_reuse_evidence_refuses_invalid_leases(invalid):
+    from simpler.worker import _TASK_ACCEPTED, _TASK_LAUNCHED  # noqa: PLC0415
+
+    def row(dispatch, slot, generation):
+        return ((1, dispatch, slot, generation, dispatch, 0, 0, 1), _TASK_LAUNCHED, _TASK_ACCEPTED)
+
+    evidence = ReuseEvidence(grant=8)
+    evidence.observe([row(7, 1, 1)])
+    with pytest.raises(AssertionError):
+        evidence.observe([row(*entry) for entry in invalid])

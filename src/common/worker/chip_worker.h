@@ -144,6 +144,10 @@ public:
     /// `enable_sdma` is set; an empty path (or an arch that builds no such ELF)
     /// only costs that first-call latency.
     ///
+    /// A nonzero slot_directory_size lets a managed onboard runtime report
+    /// admissible sets after each prepare. The grant bounds identities only.
+    /// Without this reporting protocol the bootstrap grant bounds admission.
+    ///
     /// borrowed_context_generation selects the caller-owned, already-current RTS
     /// context. It must be nonzero; absent means the existing owned-device init.
     /// Both onboard routes manage internal workspace and accept an optional byte budget.
@@ -164,7 +168,7 @@ public:
         const std::string &dispatcher_path, int device_id, const CallConfig *prewarm_config = nullptr,
         bool enable_sdma = false, const std::string &sim_context_path = "", const std::string &sdma_warmup_path = "",
         bool collect_across_runs = false, uint64_t workspace_budget_bytes = 0, bool manage_workspace = false,
-        uint32_t requested_pipeline_depth = 0, std::optional<uint64_t> borrowed_context_generation = std::nullopt,
+        uint32_t slot_directory_size = 0, std::optional<uint64_t> borrowed_context_generation = std::nullopt,
         bool disable_pgo = false
     );
 
@@ -370,11 +374,10 @@ public:
     /// `aicpu_dlopen_count` for the trb path; returns 0 on device-orch variants.
     size_t host_dlopen_count() const;
 
-    /// Number of AICore run streams the bound runner has created. One AICPU +
-    /// AICore pair serves every run for the runner's lifetime. The AICPU stream
-    /// persists; the AICore stream is recreated when a new code upload makes it
-    /// stale, and destroyed when an unproven completion retires it. Platforms
-    /// using the persistent bootstrap pair report 0.
+    /// Number of AICore run streams the bound runner has created. A2/A3
+    /// Program runs can retain exclusive pairs through observation. The
+    /// pool grows when no pair is free and replaces stale or unproven
+    /// streams. Platforms using the persistent bootstrap pair report 0.
     size_t run_stream_set_create_count() const;
 
     /// Which device-side scheduler the most recent bind selected
@@ -547,14 +550,6 @@ public:
     int native_prepare_mode() const;
     bool supports_concurrent_native_prepare() const;
 
-    /**
-     * Let this worker's device context size its own run concurrency.
-     *
-     * @return false when the loaded module or the context cannot, in which case
-     *         the worker keeps admitting exactly what it was granted
-     */
-    bool enable_automatic_admission();
-
     /** Whether this worker's context sizes its own concurrency. */
     bool automatic_admission() const { return automatic_admission_; }
 
@@ -631,22 +626,6 @@ public:
      */
     void set_exported_device_regions_live(bool live) { exported_device_regions_live_ = live; }
     bool exported_device_regions_live() const { return exported_device_regions_live_; }
-    /**
-     * How many runs this worker may have launched at once. One unless the
-     * caller configured a greater depth and the backend supports it, and never
-     * more than the contract's pipeline depth.
-     */
-    unsigned launch_depth() const {
-        if (!initialized_ || launch_depth_ <= pipeline_contract_.pipeline_depth) return launch_depth_;
-        return pipeline_contract_.pipeline_depth;
-    }
-    /**
-     * Ask for a launch depth, before init.
-     *
-     * Depth one serializes launches. A greater request is bounded by the
-     * resource grant. Each run pair still needs backend approval.
-     */
-    void configure_launch_depth(unsigned depth);
 
     /// Diagnostic snapshot of this run's opaque host storage, or zero when
     /// unavailable. The caller must exclude finalization while using the address.
@@ -880,13 +859,11 @@ private:
     // the lane order more runs than the collector can hold.
     size_t retained_epoch_limit_granted_ = simpler::dfx::runs::kMaxOpenEpochs;
     using SimplerSetWorkspaceBudgetFn = decltype(&simpler_set_workspace_budget_ctx);
-    using SimplerEnableAutomaticAdmissionFn = decltype(&simpler_enable_automatic_admission_ctx);
     using SimplerAdmissibleRunResourceSetsFn = decltype(&simpler_admissible_run_resource_sets_ctx);
     using SimplerAbortRunPlanFn = decltype(&simpler_abort_run_plan_ctx);
     using SimplerEnableWorkspaceManagementFn = decltype(&simpler_enable_workspace_management_ctx);
     using SimplerGetWorkspaceReportFn = decltype(&simpler_get_workspace_report_ctx);
     SimplerSetWorkspaceBudgetFn set_workspace_budget_fn_ = nullptr;
-    SimplerEnableAutomaticAdmissionFn enable_automatic_admission_fn_ = nullptr;
     SimplerAdmissibleRunResourceSetsFn admissible_run_resource_sets_fn_ = nullptr;
     SimplerAbortRunPlanFn abort_run_plan_fn_ = nullptr;
     bool automatic_admission_ = false;
@@ -1248,10 +1225,6 @@ private:
     void clear_finalize_reservation_noexcept(NativeRunEntry &entry) noexcept;
     PipelineSlotGenerationFilter pipeline_generations_;
     PipelineContract pipeline_contract_{PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 1, {}};
-    // How many runs may be launched at once. One is the serial path; a greater
-    // value is clamped to the contract's pipeline depth at init, because a
-    // launched run holds a slot for its whole lifetime.
-    unsigned launch_depth_ = 1;
     // Set by the host side that owns exported device regions, which this class
     // neither creates nor tracks. Plain: written and read from the one thread
     // that drives this worker's control commands and its run lane.

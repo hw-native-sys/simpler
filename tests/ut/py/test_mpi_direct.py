@@ -844,11 +844,10 @@ def test_worker_resolves_controller_and_validates_normalized_placement(monkeypat
         Worker(level=3, controller_host=local, device_ids=[4, 5], global_device_ranks=[7, 7])
 
 
-@pytest.mark.parametrize("launch_options", [{}, {"launch_depth": 2}])
-def test_standalone_hbg_keeps_local_transport_by_default(monkeypatch, launch_options):
+def test_standalone_hbg_keeps_local_transport_by_default(monkeypatch):
     launch = Mock(side_effect=AssertionError("default HBG Worker selected Direct MPI"))
     monkeypatch.setattr("simpler.worker._WorkerMpiLaunch", launch)
-    with Worker(level=3, platform="a2a3sim", runtime="host_build_graph", device_ids=[0], **launch_options) as worker:
+    with Worker(level=3, platform="a2a3sim", runtime="host_build_graph", device_ids=[0]) as worker:
         assert not worker._use_default_l3_mpi
         assert worker._owned_mpi_launch is None
     launch.assert_not_called()
@@ -857,13 +856,9 @@ def test_standalone_hbg_keeps_local_transport_by_default(monkeypatch, launch_opt
 def test_default_l3_rejects_unsupported_mpi_pipeline_depth_before_startup(monkeypatch):
     launch = Mock(side_effect=AssertionError("MPI launch should not be constructed"))
     monkeypatch.setattr("simpler.worker._WorkerMpiLaunch", launch)
-    worker = Worker(level=3, device_ids=[0], pipeline_depth=3)
-    try:
-        with pytest.raises(ValueError, match="Direct MPI supports pipeline_depth up to 2"):
-            worker.init()
-        launch.assert_not_called()
-    finally:
-        worker.close()
+    with pytest.raises(TypeError, match=r"Worker.pipeline_depth was removed"):
+        Worker(level=3, device_ids=[0], pipeline_depth=3)
+    launch.assert_not_called()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="automatic MPI launch requires Linux")

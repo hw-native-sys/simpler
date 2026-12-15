@@ -264,7 +264,7 @@ struct ChipRunLaneState {
         if (position != fifo.end()) fifo.erase(position);
     }
 
-    void require_eager_admission() const {
+    void require_eager_admission(size_t available_sets) const {
         bool retained = false;
         for (const auto &run : fifo) {
             if (run->owner != ChipRunOwner::Caller) continue;
@@ -274,7 +274,7 @@ struct ChipRunLaneState {
         }
         // Only live Host carriers occupy execution grants. Do not drain ordinary
         // work to manufacture a grant while retained models are present.
-        if (retained && execution_size() >= generations.size())
+        if (retained && execution_size() >= available_sets)
             throw RunPreparationRefused("eager admission has no free granted lane slot beside retained models");
     }
 
@@ -838,7 +838,7 @@ struct ChipRunLaneState {
      * for one more. `permits_joined_diagnostic_launch` decides the first here,
      * and asks the backend the second.
      */
-    bool permits_joined_launch(const ChipRunState &predecessor, const ChipRunState &successor) const {
+    bool permits_joined_launch(const ChipRunState &predecessor, const ChipRunState &successor, size_t launched) const {
         if (!worker->supports_joined_native_launch()) return false;
         if (predecessor.phase != ChipRunState::Phase::LAUNCHED) return false;
         if (successor.phase != ChipRunState::Phase::PREPARED) return false;
@@ -847,6 +847,9 @@ struct ChipRunLaneState {
         if (!joinable_shape(predecessor) || !joinable_shape(successor)) return false;
         if (worker->holds_live_comm_resources()) return false;
         if (predecessor.config.diagnostics_any() || successor.config.diagnostics_any()) {
+            // The collector may have granted fewer epochs than the slot
+            // directory. A refusal here can clear as the oldest run retires.
+            if (launched >= worker->retained_epoch_limit_granted_) return false;
             return permits_joined_diagnostic_launch(predecessor, successor);
         }
         return true;
@@ -883,7 +886,8 @@ struct ChipRunLaneState {
 
     /**
      * Launch the front, then every activated run behind it that may follow it
-     * onto the device, up to the configured launch depth.
+     * onto the device. Every prepared run already owns a slot. A smaller
+     * capacity report affects new leases only.
      *
      * The launched runs are a prefix of the queue: only the front is launched
      * on its own, and each further one is ordered behind the newest launched
@@ -910,11 +914,11 @@ struct ChipRunLaneState {
         launch_front();
         if (poison != nullptr) return;
         size_t launched = launched_count();
-        while (launched != 0 && launched < static_cast<size_t>(worker->launch_depth())) {
+        while (launched != 0) {
             const auto predecessor = execution_at(launched - 1);
             const auto successor = execution_at(launched);
             if (!predecessor || !successor) return;
-            if (!permits_joined_launch(*predecessor, *successor)) return;
+            if (!permits_joined_launch(*predecessor, *successor, launched)) return;
             bool joined = false;
             const uint64_t generation_before = credit_generation();
             try {
@@ -1668,7 +1672,7 @@ ChipRun ChipRunLane::submit(
     } catch (const std::runtime_error &error) {
         throw RunPreparationRefused(error.what());
     }
-    state_->require_eager_admission();
+    state_->require_eager_admission(state_->generations.size());
     if (lease.reserved != 0 || lease.generation == 0 || lease.slot_id >= state_->generations.size()) {
         throw RunPreparationRefused("chip run lane received an invalid pipeline lease");
     }
@@ -1771,21 +1775,18 @@ ChipRun ChipRunLane::submit(
     const bool caller_owned = owner == ChipRunOwner::Caller;
     if (caller_owned && (!caller_stream || !prepared_out || state_->execution_size() != 0))
         throw RunPreparationRefused("caller-owned submission requires an available lane and a caller stream");
-    state_->require_eager_admission();
-
-    // Direct admission follows the runtime contract but keeps the lane as its
-    // only authority. A run whose predecessor permits a native successor may queue behind it up to
-    // the lane's capacity; otherwise admission drains the front and retains depth-one behavior.
-    // In particular, the submit past that capacity waits here before a slot generation is
-    // minted or native preparation begins.
-    while (!caller_owned) {
-        state_->require_eager_admission();
+    // A direct submission acquires a slot here. An existing lease survives
+    // a reduction in capacity, but still counts against new admissions.
+    // Re-read the report after each drain: retiring a run can return memory
+    // or complete a waiting prepare, changing the admissible prefix.
+    uint32_t admitted_sets;
+    for (;;) {
+        admitted_sets = state_->worker->admissible_run_resource_sets();
+        state_->require_eager_admission(admitted_sets);
         const auto front = state_->execution_at(0);
         if (!front) break;
-        const auto predecessor = state_->execution_back();
-        const bool has_successor_capacity =
-            state_->execution_size() < state_->generations.size() && state_->permits_native_successor(*predecessor);
-        if (has_successor_capacity) break;
+        if (state_->execution_size() < admitted_sets && state_->permits_native_successor(*state_->execution_back()))
+            break;
         if (state_->drain_front() == ChipRunLaneState::DrainOutcome::CreditBlocked) {
             // Retrying under this lock would spin: the capacity comes back on
             // a collector's writer, which this thread is holding the lane
@@ -1801,7 +1802,7 @@ ChipRun ChipRunLane::submit(
     }
 
     uint32_t slot_id = 0;
-    for (; slot_id < state_->generations.size(); ++slot_id) {
+    for (; slot_id < admitted_sets; ++slot_id) {
         const bool occupied = std::any_of(
             state_->fifo.begin(), state_->fifo.end(), [slot_id](const std::shared_ptr<ChipRunState> &candidate) {
                 return !ChipRunLaneState::external_only(*candidate) && candidate->lease.slot_id == slot_id;
@@ -1809,7 +1810,7 @@ ChipRun ChipRunLane::submit(
         );
         if (!occupied) break;
     }
-    if (slot_id == state_->generations.size()) {
+    if (slot_id == admitted_sets) {
         throw std::runtime_error("chip run lane has no free direct runtime slot after admission");
     }
     if (state_->direct_generation == std::numeric_limits<uint64_t>::max()) {
@@ -1874,16 +1875,12 @@ ChipRun ChipRunLane::submit(
         run->phase = ChipRunState::Phase::CALLER_SUBMITTED;
         return ChipRun(state_, std::move(run));
     }
-    if (state_->execution_at(0) == run) {
-        state_->launch_ready_prefix();
-    } else {
-        state_->prepare_successor_if_eligible(run);
-    }
+    if (state_->execution_at(0) != run) state_->prepare_successor_if_eligible(run);
+    state_->launch_ready_prefix();
     if (caller_stream != nullptr) {
         // Returning a prepared-only handle would let the caller enqueue its
         // consumer ahead of this run's exit wait. A declined join waits for
         // the predecessor here, before the caller can append any such work.
-        state_->launch_ready_prefix();
         while (run->phase != ChipRunState::Phase::LAUNCHED && run->phase != ChipRunState::Phase::TERMINAL) {
             const auto front = state_->execution_at(0);
             if (state_->drain_front() == ChipRunLaneState::DrainOutcome::CreditBlocked && front != nullptr) {

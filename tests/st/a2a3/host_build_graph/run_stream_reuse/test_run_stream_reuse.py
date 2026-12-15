@@ -7,20 +7,16 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""A2A3 reuses one AICore stream between code publications.
+"""A2A3 reuses run streams across execution slots and resident code images.
 
-A2A3 submits every run's AICore and AICPU kernels on its own run stream pair
-rather than on the persistent bootstrap pair. One pair carries all runs: the
-execution claim is exclusive, so runs reach the device one at a time and the
-stream orders them. A pipeline slot indexes the resources preparation mutates,
-and preparing a run writes nothing to a stream.
+A joinable Program run leases its own AICPU/AICore pair until observation.
+Polling physical completion frees the execution slot but leaves the pair with
+the run, so an outstanding result never waits for a successor on its streams.
+Sequential observed runs can reuse one pair across slots. Holding several
+unobserved runs grows the pool to their high-water mark.
 
-The AICPU stream carries no instruction-cache state. The AICore stream stays
-reusable until a new AICore code buffer is uploaded, which marks it stale; the
-next launch then replaces it.
-
-`Worker.run_stream_set_create_count` counts AICore stream creations, so runs
-plateau after the first launch until another code publication.
+A new AICore code upload marks existing AICore streams stale. Their next use
+replaces them. `Worker.run_stream_set_create_count` counts AICore creations.
 """
 
 import copy
@@ -83,7 +79,7 @@ class _SubtractCallable(SceneTestCase):
 
 @scene_test(level=2, runtime="host_build_graph")
 class TestRunStreamReuseHbg(SceneTestCase):
-    """One run stream pair serves every slot until a code publication."""
+    """Observed runs reuse their pair across slots until a code publication."""
 
     RTOL = 1e-5
     ATOL = 1e-5
@@ -259,7 +255,7 @@ class TestRunStreamReuseHbg(SceneTestCase):
             st_worker.unregister(add_handle)
 
     def test_depth_two_slots_reuse_one_pair_across_resident_images(self, st_platform, st_worker):
-        """Both slots submit on the one pair while resident images alternate."""
+        """Sequential runs on both slots reuse one pair while resident images alternate."""
         if st_platform != "a2a3":
             pytest.skip("AICore code images are an a2a3 onboard resource")
 
@@ -337,21 +333,38 @@ class TestRunStreamReuseHbg(SceneTestCase):
         finally:
             st_worker.unregister(add_handle)
 
-    def test_depth_two_slots_own_separate_resources(self, st_platform, st_worker):
-        """Four live calls preserve their outputs while both execution slots are reused."""
+    def test_two_slots_own_separate_resources(self, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
+        """Two slots serve four retained calls, then reuse every released stream pair."""
         if not st_platform.startswith("a2a3"):
             pytest.skip("pipeline slot banks are an a2a3 resource")
 
+        # Earlier tests may have left idle pairs in the pooled Worker.
+        with _l2_worker_pool.isolated(st_platform, self._st_runtime, device_pool, _l2_poisoned) as worker:
+            chip_worker = worker._chip_worker
+            assert chip_worker.pipeline_depth == chip_worker.runtime_slot_count >= 2
+            handle = worker.register(self.build_callable(st_platform))
+            before = worker.run_stream_set_create_count
+            first = self._retain_four_runs(worker, handle)
+            second = self._retain_four_runs(worker, handle)
+            worker.unregister(handle)
+
+            # A physical poll makes the slot available, while each unresolved
+            # Program call still needs its own pair. Check only after draining
+            # both waves so a count mismatch cannot strand any live workspace.
+            if st_platform == "a2a3":
+                assert first == [before + n for n in range(1, 5)]
+            else:
+                assert first == [0] * 4
+            assert second == [first[-1]] * 4
+
+    def _retain_four_runs(self, st_worker, handle):
         chip_worker = st_worker._chip_worker
-        assert chip_worker.pipeline_depth == 2
-        assert chip_worker.runtime_slot_count == 2
         records = []
-        handle = st_worker.register(self.build_callable(st_platform))
+        stream_counts = []
         try:
             state = st_worker._resolve_handle(handle)
             signature = self.CALLABLE["orchestration"]["signature"]
             config = self._build_config(self.CASES[0].get("config", {}))
-            stream_sets = st_worker.run_stream_set_create_count
             for index, slot_id in enumerate((0, 1, 0, 1)):
                 test_args = self.generate_args({})
                 test_args.a.add_(index)
@@ -390,8 +403,7 @@ class TestRunStreamReuseHbg(SceneTestCase):
                     assert torch.all(owner["args"].f == owner["sentinel"]), (
                         "physical poll delivered an unresolved output"
                     )
-                expected_increment = 1 if st_platform == "a2a3" else 0
-                assert st_worker.run_stream_set_create_count == stream_sets + expected_increment
+                stream_counts.append(st_worker.run_stream_set_create_count)
             # host_build_graph serves every bank's graph heap from the Worker's
             # shared ScratchPool, so the per-run runtime and staging addresses
             # above are the ownership evidence; a per-bank heap base is not.
@@ -403,7 +415,7 @@ class TestRunStreamReuseHbg(SceneTestCase):
                 assert chip_worker.runtime_buffer_addr(record["run"]) == 0
                 _compare_outputs(record["args"], record["golden"], record["outputs"], self.RTOL, self.ATOL)
                 records.pop()
-            st_worker.unregister(handle)
+            return stream_counts
         except BaseException:
             # Keep unknown last-use owners and their argument storage through teardown.
             _SLOT_ORACLE_FAILURE_KEEPERS.append((st_worker, handle, records))

@@ -1078,12 +1078,8 @@ private:
         bool activation_handed_off{false};
         RunId run_id{INVALID_RUN_ID};
         uint64_t dispatch_id{0};
-        // What the child reported it did with the staged frame. Staging admits
-        // both dispositions, and only a natively prepared one holds work that
-        // can be ordered behind another run — a validated-only frame fell back
-        // to depth one and has nothing to launch early. Recorded when the
-        // staging event arrives, so the authorization can refuse rather than
-        // spend an activation the child will decline.
+        // The child may validate a frame without preparing native work.
+        // Only a natively prepared frame can receive early activation.
         MailboxPreparationDisposition preparation_disposition{MailboxPreparationDisposition::NONE};
     };
 

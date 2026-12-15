@@ -136,28 +136,27 @@ worker.run(orchestration, args, config)
 worker.submit(orchestration, args, config).wait()
 ```
 
-L2 `submit()` returns a `RunHandle` for the chip run admitted by its native
-lane. The backend's negotiated capability determines whether a successor may
-prepare early or submission must drain its predecessor. Successful `wait()` /
-`result()` completes the run and its required finalization. At L3 and above, graph
-callbacks remain serialized. A later `submit` is admitted while logical
-pending-run capacity remains available; the default capacity follows the
-negotiated depth. `begin_run` may construct such a pending run without a native
-lease, and `refresh_leases_locked` assigns the lease when the run enters an
-active or preparable role. Endpoint acceptance remains the launch fence a run's
-own dispatches advance — on A2A3 onboard, after both device kernels are
-enqueued and before stream synchronization, with endpoints lacking an earlier
-signal falling back to completion — but it no longer gates the next callback.
-Each run still owns its completion error, keepalives, and cleanup independently.
+L2 `submit()` returns a `RunHandle` for the run admitted by its native
+lane. The lane checks resource capacity and backend support when deciding
+whether to prepare and enqueue a successor. Successful `wait()` or
+`result()` completes the run and its required finalization.
 
-`close_run_submission()` closes task declarations; tasks may still be PENDING
-or READY. A second `begin_run()` is rejected while construction remains open,
-but the executing FIFO head can dispatch tasks before its callback returns.
-An eligible successor may be sent to its endpoint with `prepare_only` while
-the predecessor executes. Closing submission or accepting every predecessor
-task does not activate that successor: the current FIFO advances only when
-the predecessor becomes terminal. A successor promoted while its callback is
-still open may then execute its ready tasks.
+At L3 and above, graph callbacks remain serialized. `begin_run` waits
+for room in the FIFO under the current admission capacity. A successor
+can begin building before a lease is available. Closing its submission
+makes the run eligible for a lease, which `refresh_leases_locked`
+assigns in FIFO order. Existing leases survive a capacity reduction.
+Physical retirement returns the lease and applies the smallest endpoint
+capacity report before waking waiting callers. See
+[automatic run admission](task-flow.md#automatic-run-admission).
+
+The active head can dispatch tasks while its callback is still building.
+A prepared successor can stage an eligible single with `prepare_only`.
+Early activation requires every earlier run to close submission and all
+its dispatches to reach acceptance without error. Both the scheduler and
+explicit observers consult this same contiguous prefix. The backend checks
+whether it can enqueue the successor and order its execution behind the
+predecessor. Physical retirement still controls FIFO head promotion.
 
 Python direct-control calls inside a callback must precede its first task
 submission and wait for that run to hold the FIFO head. Ownerless control

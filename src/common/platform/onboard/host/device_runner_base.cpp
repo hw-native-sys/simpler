@@ -942,10 +942,12 @@ void DeviceRunnerBase::set_prepare_plan(uint32_t slot, std::shared_ptr<void> pla
     prepare_plans_[slot] = std::move(plan);
 }
 
-WorkspaceManager::Run DeviceRunnerBase::adopt_run_plan_attempt(uint32_t pipeline_slot, bool retain_fixed_plan) {
+WorkspaceManager::Run DeviceRunnerBase::adopt_run_plan_attempt(
+    uint32_t pipeline_slot, bool retain_fixed_plan, WorkspaceRun::RetirementOwner owner
+) {
     if (retain_fixed_plan) auto_admission_.ensure_plan_slots(granted_run_resource_sets_);
     auto run = auto_admission_.adopt_plan_attempt(pipeline_slot);
-    if (!run && workspace_.enabled()) run = std::make_shared<WorkspaceRun>();
+    if (!run && workspace_.enabled()) run = std::make_shared<WorkspaceRun>(owner);
     return run;
 }
 
@@ -2459,15 +2461,13 @@ int DeviceRunnerBase::init_kernel_context(int device_id) {
     if (rc != 0) return rc;
     rc = prepare_kernel_arch_context(control_stream);
     if (rc != 0) return rc;
-    // The constructor or explicit grant has already committed every slot owner.
-    // Create actual RTS handles while initialization is outside recording.
-    for (size_t slot = 0; slot < submission_storage_.size(); ++slot) {
+    // Keep the initial capture slots ready before recording. The directory
+    // can be much larger than the number of runs the device can actually hold.
+    const auto bootstrap = std::min<size_t>(submission_storage_.size(), kDefaultRunResourceSets);
+    for (size_t slot = 0; slot < bootstrap; ++slot) {
         rc = prepare_submission_slot_resources(static_cast<uint32_t>(slot));
         if (rc != 0) return rc;
-    }
-    // Reserve each slot and initialize its private workers before recording.
-    for (auto &storage : submission_storage_) {
-        rc = reserve_slot_runtime_args(kernel_runtime_, mem_alloc_, storage->args, 0);
+        rc = reserve_slot_runtime_args(kernel_runtime_, mem_alloc_, submission_storage_[slot]->args, 0);
         if (rc != 0) return rc;
     }
     return prepare_spare_submission_storage(control_stream);
@@ -5107,7 +5107,7 @@ std::shared_ptr<PreparedSubmissionStorage> DeviceRunnerBase::make_submission_sto
     return storage;
 }
 
-int DeviceRunnerBase::prepare_run_storage(uint32_t slot) {
+int DeviceRunnerBase::prepare_run_storage(uint32_t slot, bool caller_owned) {
     std::shared_ptr<PreparedSubmissionStorage> backing;
     {
         std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
@@ -5126,6 +5126,10 @@ int DeviceRunnerBase::prepare_run_storage(uint32_t slot) {
     }
     auto &args = backing->args;
     if (!execution_mode_latch().is_kernel() || args.workers_initialized) return 0;
+    // Eager prepare is outside recording. Its normal argument reservation can
+    // initialize cold storage without synchronizing a predecessor's stream.
+    // A pending private clear must finish before another write to that storage.
+    if (!caller_owned && !args.worker_initialization_pending) return 0;
     if (args.shared_state == nullptr) {
         args.shared_state = static_cast<RuntimeSharedState *>(mem_alloc_.alloc(sizeof(RuntimeSharedState)));
         if (args.shared_state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;

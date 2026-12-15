@@ -331,8 +331,8 @@ class AutomaticAdmissionScene(SceneTestCase):
     def assert_mode(self, worker, platform):
         assert platform in ("a2a3", "a5")
         assert worker._automatic_admission_requested
-        assert not worker._pipeline_depth_requested_explicitly
-        assert not {"launch_depth", "pending_run_depth", "workspace_budget_bytes"}.intersection(worker._config)
+        assert "workspace_budget_bytes" not in worker._config
+        assert 1 <= worker._orch._o._admissible_depth <= min(worker._chip_run_resource_set_counts)
 
     def cold(self, worker):
         _SUB_ENTERED.clear()

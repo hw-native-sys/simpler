@@ -21,11 +21,8 @@
 #include "runtime_c_api.h"
 
 /**
- * How many run-resource sets a context holds when nothing configured it.
- *
- * Two is what every context held before the count could be requested, so a
- * context that wants more says so and an unconfigured one moves neither its
- * capacity nor its footprint.
+ * Initial slot directory for contexts without a negotiated grant. The
+ * runtime can resize it until the first lease has been handed out.
  */
 static constexpr uint32_t kDefaultRunResourceSets = 2;
 static_assert(kDefaultRunResourceSets >= 1, "a context must be able to hold at least one run");

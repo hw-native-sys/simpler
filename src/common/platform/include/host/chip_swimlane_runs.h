@@ -32,7 +32,10 @@ namespace simpler::dfx::runs {
 
 // Policy constants. Each is a minimum viable default, not a tuned value; every
 // one of them is a bound the contract promises rather than a performance knob.
-inline constexpr size_t kMaxOpenEpochs = 2;   // unpublished recordings, sealing and in-hand write included
+inline constexpr size_t kMaxOpenEpochs = 2;  // unpublished recordings, sealing and in-hand write included
+// The swimlane collector has additional storage. A runtime must grant its
+// use before a worker can count it toward diagnostic admission.
+inline constexpr size_t kMaxSwimlaneOpenEpochs = 3;
 inline constexpr size_t kMaxTombstones = 16;  // late-buffer classification ring only, never the error record
 inline constexpr size_t kDefaultBudgetBytes = 256ull * 1024 * 1024;
 inline constexpr size_t kMinWorkingSetBytes = 16ull * 1024 * 1024;

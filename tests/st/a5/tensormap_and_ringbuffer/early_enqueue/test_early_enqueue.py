@@ -20,8 +20,7 @@ runs share is read or written out of turn.
 What is checked, for exactly the runs each case submitted:
 
   admitted   two mailbox frames hold two *different* runs, both TASK_LAUNCHED with both sticky
-             acceptance words set. At depth one the endpoint negotiates a single task frame, so
-             that state is unreachable by construction rather than merely unobserved.
+             acceptance words set.
   ordered    for a named (predecessor, successor) pair, the successor's native submission
              *completed* while the identified predecessor's whole-operator boundary was still
              unfired.
@@ -39,7 +38,7 @@ What is checked, for exactly the runs each case submitted:
              distinguished from kernel attribution — with the join for *that exact
              pair* asserted, so the case cannot pass under serial submission.
   refused    a worker holding a live comm resource establishes no joined launch at all.
-  default    with ``launch_depth`` unset, none of it happens.
+  control    conflicting chip swimlane settings keep the two launches serial.
 
 **No device stream waits on the markers.** Recording an event is not a wait, so they add no
 ordering to the streams they sit in and cannot make a missing production wait look satisfied.
@@ -85,17 +84,16 @@ from simpler.task_interface import (
 from simpler.task_interface import ArgDirection as D
 from simpler.worker import (
     _OFF_ENTRY_ACCEPTED,
-    _OFF_ENTRY_GENERATION,
     _OFF_ENTRY_STATE,
     _TASK_ACCEPTED,
     _TASK_LAUNCHED,
     _mailbox_load_i32,
-    _mailbox_load_u64,
     _read_run_entry_identity,
 )
 
 from simpler_setup import SceneTestCase, scene_test
 from simpler_setup.tools.strace_timing import parse_spans
+from tests.st.admission_probes import ReuseEvidence, wait_for_first_release
 
 pytestmark = pytest.mark.manual(["a5"])
 
@@ -123,9 +121,7 @@ _DEVICE_SPIN_ITERS = 200_000_000
 # sampling pass rather than a whole host observation window.
 _REFILL_SPIN_ITERS = 40_000_000
 _SIZE = 128 * 128
-#: The task frames a5 TMR's endpoint negotiates with the opt-in set: one per run-resource set its
-#: published depth of two grants. Each case asserts the count it actually got rather than assuming
-#: this one, because the count is what decides whether a successor has anywhere to go.
+#: Minimum number of simultaneous launches for the paired submission cases.
 _FRAME_COUNT = 2
 #: Consecutive submissions the refill case makes.
 _REFILL_RUNS = 16
@@ -198,13 +194,7 @@ def _negotiated_frame_counts(worker):
     that number. Reading the parent's record is therefore reading the capacity a case actually
     runs on, not the width the mailbox happens to be laid out for.
 
-    Not a launch budget and not a request-frame count. Those are separate numbers: request frames
-    are a fixed pool that only carries hand-offs, and ``launch_depth`` bounds how many of these
-    sets may have device work launched at once.
-
-    Returned per endpoint rather than as one number, because the capability is answered per device
-    context: a Worker with two devices negotiates two counts, and a case that drives both has to
-    hold each of them.
+    Request frames carry hand-offs. The endpoint publishes its execution grant separately.
     """
     return [int(count) for count in worker._chip_run_resource_set_counts]  # noqa: SLF001 -- white-box negotiation
 
@@ -929,7 +919,9 @@ class _A5TmrEarlyEnqueueBase(SceneTestCase):
         tensor.fill_(value)
         return buffer, tensor
 
-    def _submit_vector(self, worker, arg_buffers, output_prefix, *, spin_iters=0, chip_index=0, callable_name="vector"):
+    def _submit_vector(
+        self, worker, arg_buffers, output_prefix, *, spin_iters=0, chip_index=0, callable_name="vector", swimlane=0
+    ):
         """One ``Worker.submit`` of the chain onto one endpoint.
 
         A non-empty output prefix is what makes the chip child bind its host log to a file instead
@@ -939,7 +931,7 @@ class _A5TmrEarlyEnqueueBase(SceneTestCase):
         """
         handle = type(self)._st_chip_handles[callable_name]
         signature = type(self)._st_chip_handles[f"{callable_name}_sig"]
-        config = self._build_config(self.CASES[0]["config"], output_prefix=output_prefix)
+        config = self._build_config(self.CASES[0]["config"], enable_chip_swimlane=swimlane, output_prefix=output_prefix)
 
         def graph(orch, _args, _cfg):
             orch.submit_next_level(handle, _chip_args(arg_buffers, signature, spin_iters), config, worker=chip_index)
@@ -998,8 +990,8 @@ class _A5TmrEarlyEnqueueBase(SceneTestCase):
         claim is the same one per device context.
         """
         negotiated = _negotiated_frame_counts(worker)[chip_index]
-        assert negotiated == _FRAME_COUNT, (
-            f"{what}: endpoint {chip_index} negotiated {negotiated} task frame(s) at launch_depth=2, so no "
+        assert negotiated >= _FRAME_COUNT, (
+            f"{what}: endpoint {chip_index} negotiated {negotiated} task frame(s), so no "
             f"successor can occupy one while its predecessor runs and the overlap below is unreachable"
         )
         pid = self._endpoint_pid(worker, chip_index)
@@ -1079,14 +1071,14 @@ class _A5TmrEarlyEnqueueBase(SceneTestCase):
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
-class TestA5TmrEarlyEnqueueDepthTwo(_A5TmrEarlyEnqueueBase):
-    """At ``launch_depth=2`` a successor's work reaches a5 TMR's device while its predecessor runs."""
+class TestA5TmrEarlyEnqueuePair(_A5TmrEarlyEnqueueBase):
+    """A successor's work reaches a5 TMR's device while its predecessor runs."""
 
     CASES = [
         {
             "name": "a5_tmr_early_enqueue",
             "platforms": ["a5"],
-            "config": {"device_count": 1, "num_sub_workers": 0, "launch_depth": 2},
+            "config": {"device_count": 1, "num_sub_workers": 0},
             "params": {},
         },
     ]
@@ -1096,9 +1088,6 @@ class TestA5TmrEarlyEnqueueDepthTwo(_A5TmrEarlyEnqueueBase):
         type(self)._st_chip_handles = compiled_callables
         type(self)._st_sub_handles = sub_handles
         assert str(worker._config["platform"]) in case["platforms"]  # noqa: SLF001 -- scene-test validation
-        assert worker._launch_depth == 2, (  # noqa: SLF001 -- scene-test validation
-            f"this class needs a Worker at launch_depth=2, got {worker._launch_depth}"  # noqa: SLF001
-        )
         self.test_two_runs_are_launched_and_accepted_at_once("a5", worker)
         self.test_sixteen_runs_keep_refilling_both_sets("a5", worker)
 
@@ -1131,8 +1120,8 @@ class TestA5TmrEarlyEnqueueDepthTwo(_A5TmrEarlyEnqueueBase):
         if st_platform != "a5":
             pytest.skip("a5 TMR early enqueue is gated to the a5 onboard tensormap_and_ringbuffer route")
         negotiated = _negotiated_frame_counts(st_worker)[0]
-        assert negotiated == _FRAME_COUNT, (
-            f"a5 TMR negotiated {negotiated} task frame(s) at launch_depth=2, so the refill below has only one "
+        assert negotiated >= _FRAME_COUNT, (
+            f"a5 TMR negotiated {negotiated} task frame(s), so the refill below has only one "
             f"frame to turn over and nothing it could observe two-deep"
         )
         pairs_seen: list[frozenset] = []
@@ -1156,7 +1145,7 @@ class TestA5TmrEarlyEnqueueDepthTwo(_A5TmrEarlyEnqueueBase):
                             seen = dispatches_by_slot.setdefault(slot_id, [])
                             if not seen or seen[-1] != dispatch_id:
                                 seen.append(dispatch_id)
-                        if len(keys) == _FRAME_COUNT:
+                        if len(keys) >= _FRAME_COUNT:
                             pair = frozenset(keys)
                             if pair not in pairs_seen:
                                 pairs_seen.append(pair)
@@ -1191,10 +1180,7 @@ class TestA5TmrEarlyEnqueueDepthTwo(_A5TmrEarlyEnqueueBase):
                 sampler.join(timeout=5.0)
 
         assert len(handles) == _REFILL_RUNS, f"only {len(handles)} of {_REFILL_RUNS} runs were submitted"
-        assert widest == _FRAME_COUNT, (
-            f"the widest instant held {widest} launched run(s), so two runs were never in flight over the "
-            f"two sets a5 TMR grants: per-set dispatch ids {dispatches_by_slot}"
-        )
+        assert _FRAME_COUNT <= widest <= negotiated, (widest, negotiated, dispatches_by_slot)
         frontiers = [max(dispatch_id for dispatch_id, _ in pair) for pair in pairs_seen]
         assert len(pairs_seen) >= 2 and max(frontiers) > min(frontiers), (
             f"two runs were never seen in flight together a second time over later identities, so the second "
@@ -1214,7 +1200,7 @@ class TestA5TmrEarlyEnqueueTwoEndpoints(_A5TmrEarlyEnqueueBase):
 
     This is the capability's actual scope rather than a widening of it: nothing on the admission
     path checks how many endpoints a Worker has, so a level-3 Worker configured at
-    ``launch_depth=2`` passes the request to *every* local device child. Each child is a separate
+    Each device negotiates its own resources. Each child is a separate
     process owning its own device context, pooled arena, slot storage and retained temporaries, so
     the two endpoints share none of the storage the ordering protects — and this case is what makes
     that a measurement rather than an argument from the process model.
@@ -1225,7 +1211,7 @@ class TestA5TmrEarlyEnqueueTwoEndpoints(_A5TmrEarlyEnqueueBase):
             "name": "a5_tmr_early_enqueue_two_endpoints",
             "platforms": ["a5"],
             "manual": True,
-            "config": {"device_count": 2, "num_sub_workers": 0, "launch_depth": 2},
+            "config": {"device_count": 2, "num_sub_workers": 0},
             "params": {},
         },
     ]
@@ -1248,7 +1234,7 @@ class TestA5TmrEarlyEnqueueTwoEndpoints(_A5TmrEarlyEnqueueBase):
             f"this case needs two a5 endpoints on one Worker, got {len(counts)}; without a second endpoint the "
             f"per-device-context scope of the capability is not observed at all"
         )
-        assert counts == [_FRAME_COUNT, _FRAME_COUNT], (
+        assert min(counts) >= _FRAME_COUNT, (
             f"the two endpoints negotiated {counts} task frames, so the capability did not reach every local "
             f"device child of this Worker"
         )
@@ -1356,7 +1342,7 @@ class TestA5TmrEarlyEnqueueErrorAttribution(_A5TmrEarlyEnqueueBase):
         {
             "name": "a5_tmr_early_enqueue_error_attribution",
             "platforms": ["a5"],
-            "config": {"device_count": 1, "num_sub_workers": 0, "launch_depth": 2},
+            "config": {"device_count": 1, "num_sub_workers": 0},
             "params": {},
         },
     ]
@@ -1381,7 +1367,7 @@ class TestA5TmrEarlyEnqueueErrorAttribution(_A5TmrEarlyEnqueueBase):
         """
         if st_platform != "a5":
             pytest.skip("a5 TMR early enqueue is gated to the a5 onboard tensormap_and_ringbuffer route")
-        assert _negotiated_frame_counts(st_worker)[0] == _FRAME_COUNT, (
+        assert _negotiated_frame_counts(st_worker)[0] >= _FRAME_COUNT, (
             "this case needs two negotiated frames, so that the failing run is admitted while its predecessor "
             "is still executing rather than after it has retired"
         )
@@ -1477,24 +1463,13 @@ class TestA5TmrEarlyEnqueueErrorAttribution(_A5TmrEarlyEnqueueBase):
         )
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
-class TestA5TmrEarlyEnqueueDepthOneControl(_A5TmrEarlyEnqueueBase):
-    """With ``launch_depth`` unset, a5 TMR keeps the serial path: no successor reaches the device.
-
-    The control reads the route it is actually on, and that route has the *ordinary* capacity. A
-    child's grant is its resolved pipeline depth, which the default leaves at two, so this child
-    is granted the same two resource sets as the opt-in class and its endpoint runs the same
-    staged loop. What the default withholds is the authorization for a *second* run to be launched
-    while the first is still live.
-
-    So the claim is established from the two things that do distinguish the routes: the grant is
-    the ordinary one, and no joined launch is ever established for runs this case is shown to have
-    run.
-    """
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", automatic_admission=True)
+class TestA5TmrEarlyEnqueueDiagnosticControl(_A5TmrEarlyEnqueueBase):
+    """A successor changing a shared chip swimlane setting must wait for the first run."""
 
     CASES = [
         {
-            "name": "a5_tmr_early_enqueue_depth_one",
+            "name": "a5_tmr_early_enqueue_diagnostic_control",
             "platforms": ["a5"],
             "manual": ["a5"],
             "config": {"device_count": 1, "num_sub_workers": 0},
@@ -1507,36 +1482,13 @@ class TestA5TmrEarlyEnqueueDepthOneControl(_A5TmrEarlyEnqueueBase):
         type(self)._st_chip_handles = compiled_callables
         type(self)._st_sub_handles = sub_handles
         assert str(worker._config["platform"]) in case["platforms"]  # noqa: SLF001 -- scene-test validation
-        self.test_no_overlap_without_the_opt_in("a5", worker)
+        self.test_incompatible_swimlanes_serialize("a5", worker)
 
     @pytest.mark.platforms(["a5"])
-    def test_no_overlap_without_the_opt_in(self, st_platform, st_worker):
-        """The default is unchanged: the same two submissions produce no joined launch at all.
-
-        What makes the default serial is the **launch** budget, not storage scarcity. The grant a
-        child publishes is its resolved pipeline depth, which the default leaves at two, so by
-        default a successor is still prepared and still holds a resource set of its own — it is
-        simply never authorized to reach the device. `ChipRunLane::launch_ready_prefix` stops at
-        `launch_depth`, so with the default of one the loop that orders a successor behind the
-        front never runs however many sets exist.
-
-        Asserting one set here would be asserting a different route than the default one, which is
-        why the capacity below is required to be the ordinary two.
-        """
+    def test_incompatible_swimlanes_serialize(self, st_platform, st_worker):
         if st_platform != "a5":
             pytest.skip("a5 TMR early enqueue is gated to the a5 onboard tensormap_and_ringbuffer route")
-        assert st_worker._launch_depth == 1, (  # noqa: SLF001 -- scene-test validation
-            f"this control needs a Worker at the default launch_depth, got {st_worker._launch_depth}"  # noqa: SLF001
-        )
-        # The default route with its ordinary capacity intact: the same grant the opt-in class
-        # runs on, and no authorization to launch into the second set. A control that ran with
-        # one set would pin resource scarcity instead of the launch budget this capability
-        # actually gates on.
-        negotiated = _negotiated_frame_counts(st_worker)[0]
-        assert negotiated == _FRAME_COUNT, (
-            f"the default granted {negotiated} run-resource sets on a5 TMR rather than {_FRAME_COUNT}, so this "
-            f"control is not observing the default route it exists to pin"
-        )
+        assert st_worker._chip_run_resource_set_counts[0] >= _FRAME_COUNT  # noqa: SLF001
         trace = _RunTrace(st_worker)
         stop = threading.Event()
         pid = self._endpoint_pid(st_worker)
@@ -1561,12 +1513,18 @@ class TestA5TmrEarlyEnqueueDepthOneControl(_A5TmrEarlyEnqueueBase):
                             buffers.extend(group)
                             expectations.append((out, expected))
                             handles.append(
-                                self._submit_vector(st_worker, group, output_prefix, spin_iters=_DEVICE_SPIN_ITERS)
+                                self._submit_vector(
+                                    st_worker,
+                                    group,
+                                    output_prefix,
+                                    spin_iters=_DEVICE_SPIN_ITERS,
+                                    swimlane=int(bool(handles)),
+                                )
                             )
                     finally:
-                        drain_failures = _drain_handles(handles, "a5 TMR depth-one control")
+                        drain_failures = _drain_handles(handles, "a5 TMR mixed diagnostic settings")
                     assert not drain_failures, f"a run of this case did not finish: {drain_failures}"
-                    _assert_results(expectations, trace, case_runs, "a5 TMR depth-one control")
+                    _assert_results(expectations, trace, case_runs, "a5 TMR mixed diagnostic settings")
             finally:
                 # The sampler reads the frame views, so it stops before they are released.
                 stop.set()
@@ -1582,13 +1540,11 @@ class TestA5TmrEarlyEnqueueDepthOneControl(_A5TmrEarlyEnqueueBase):
         records: list[dict] = []
         _await_records(trace, records, _EVIDENCE_BUDGET_S, lambda seen: bool(_established_pairs(seen, case_runs, pid)))
         assert not _established_pairs(records, case_runs, pid), (
-            f"a joined launch was established with launch_depth unset: {records}"
+            f"a joined launch was established with incompatible diagnostic settings: {records}"
         )
 
 
-#: Run-resource sets a case asks for when it is proving the capacity has no fixed number in it.
-#: Above the three every per-set owner used to be laid out for, so a pass here cannot be a pass on
-#: a width that happened to exist.
+#: Simultaneous launches this workload must demonstrate.
 _WIDE_SETS = 5
 #: How long the window is watched for the full width, after every submission is out. Bounded so a
 #: regression fails on the assertion rather than on the scene-test deadline.
@@ -1685,41 +1641,13 @@ class _EntrySampler:
         return False
 
 
-class _WorkedCapacityObserver(_EntrySampler):
-    """The worked example's evidence: sets held, runs launched, and how each set turned over.
+class _ReuseObserver(_EntrySampler):
+    def __init__(self, worker, entries, case_runs):
+        super().__init__(worker, entries, case_runs)
+        self.evidence = ReuseEvidence(worker._chip_run_resource_set_counts[0])  # noqa: SLF001
 
-    `widest_held` is the capacity actually in use at one instant, taken from the entry generations'
-    parity; `widest` is how many of those were launched and accepted. They are different numbers,
-    and keeping them apart is what separates the grant from the launch budget.
-
-    `frontiers` records the highest dispatch id at each new widest instant, so a width reached once
-    can be told from one reached again over later runs. `dispatches_by_slot` records the order each
-    set carried, which is what shows a set passing from one run to its successor.
-    """
-
-    def __init__(self, worker, entries, case_runs, chip_index=0):
-        super().__init__(worker, entries, case_runs, chip_index)
-        self.widest = 0
-        self.widest_held = 0
-        self.held_sets: set[int] = set()
-        self.frontiers: list[int] = []
-        self.dispatches_by_slot: dict[int, list[int]] = {}
-
-    def observe(self, snapshot) -> None:
-        held = _held_run_sets(self._entries)
-        if held is not None:
-            self.held_sets.update(held)
-            self.widest_held = max(self.widest_held, len(held))
-        keys = _launched_run_keys(snapshot)
-        if not keys:
-            return
-        if len(keys) >= self.widest and len(keys) > 1:
-            self.widest = len(keys)
-            self.frontiers.append(max(dispatch_id for dispatch_id, _ in keys))
-        for dispatch_id, slot_id in keys:
-            seen = self.dispatches_by_slot.setdefault(slot_id, [])
-            if not seen or seen[-1] != dispatch_id:
-                seen.append(dispatch_id)
+    def observe(self, snapshot):
+        self.evidence.observe(snapshot)
 
 
 class _WideWindowObserver(_EntrySampler):
@@ -1763,23 +1691,9 @@ class _WideWindowObserver(_EntrySampler):
         )
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", automatic_admission=True)
 class TestA5TmrCapacityBeyondTheOldCeiling(_A5TmrEarlyEnqueueBase):
-    """At ``pipeline_depth=5`` five runs are in flight at once on the shared-scratch runtime.
-
-    This is the backend the old declaration bounded at two, on the reasoning that one shared
-    device scratch cannot serve more runs. It can: the AICPU stream is a FIFO and that order is
-    transitive, so a run ordered behind the run ahead of it is ordered behind everything that run
-    was ordered behind. What actually bounds concurrency here is the per-run task-args region, and
-    a context gets one of those per set it was granted.
-
-    What each check can see:
-
-    granted    the endpoint negotiated five task frames, so five runs have somewhere to go.
-    accepted   five different runs were observed launched and accepted at one coherent instant.
-    distinct   every run's own output is correct, so the shared scratch served five runs in order
-               rather than letting any two of them write over each other.
-    """
+    """Five different runs are launched and accepted together, each with its own result."""
 
     CASES = [
         {
@@ -1789,8 +1703,6 @@ class TestA5TmrCapacityBeyondTheOldCeiling(_A5TmrEarlyEnqueueBase):
             "config": {
                 "device_count": 1,
                 "num_sub_workers": 0,
-                "launch_depth": _WIDE_SETS,
-                "pipeline_depth": _WIDE_SETS,
             },
             "params": {},
         },
@@ -1806,16 +1718,10 @@ class TestA5TmrCapacityBeyondTheOldCeiling(_A5TmrEarlyEnqueueBase):
 
     @staticmethod
     def _require_wide_sets(worker):
-        assert worker._pipeline_depth_request == _WIDE_SETS, (  # noqa: SLF001 -- scene-test validation
-            f"this class needs a Worker at pipeline_depth={_WIDE_SETS}, got {worker._pipeline_depth_request}"  # noqa: SLF001
-        )
         # The grant, not the request: this runtime used to declare two, so a negotiation that
         # still lands on two is the clamp this case exists to refuse.
         negotiated = _negotiated_frame_counts(worker)[0]
-        assert negotiated == _WIDE_SETS, (
-            f"the a5 TMR endpoint negotiated {negotiated} task frames for a {_WIDE_SETS}-set request, "
-            f"so the capacity was clamped somewhere and nothing below could observe it"
-        )
+        assert negotiated >= _WIDE_SETS, f"five runs require at least five granted sets, got {negotiated}"
 
     @pytest.mark.platforms(["a5"])
     def test_five_runs_are_launched_and_accepted_at_once(self, st_platform, st_worker):
@@ -1871,64 +1777,10 @@ class TestA5TmrCapacityBeyondTheOldCeiling(_A5TmrEarlyEnqueueBase):
                 )
 
 
-#: The contract's worked example: eight run-resource sets with four of them on the device at
-#: once, and sixty-four submissions turning over through them. Eight is above every width this
-#: layout ever had, and the launch budget is deliberately *below* the grant — the two are
-#: separate budgets and a case that conflates them proves neither.
-_WORKED_SETS = 8
-_WORKED_LAUNCH_DEPTH = 4
-_WORKED_SUBMISSIONS = 64
+_REUSE_SUBMISSIONS = 64
 
 
-def _held_run_sets(entries):
-    """Which resource sets hold a run at one coherent instant, or None.
-
-    An entry's generation is odd while it is occupied and even once released, so the odd ones are
-    the runs in flight — staged, activated and launched alike — and the sets they name are the
-    capacity actually in use. That is a different number from how many are *launched*: a run
-    holding its set while it waits behind the launch budget is precisely what the sets beyond that
-    budget buy, and it is the only observation that separates the two bounds.
-
-    Two passes, for the reason :func:`_coherent_snapshot` takes two: one pass over a table being
-    refilled can read a set after it was released and another before it was taken, and so report an
-    instant that never existed.
-    """
-
-    def _read():
-        return [
-            (_mailbox_load_u64(addr + _OFF_ENTRY_GENERATION), _read_run_entry_identity(buf)[2]) for addr, buf in entries
-        ]
-
-    before = _read()
-    after = _read()
-    if before != after:
-        return None
-    return {slot for generation, slot in after if generation % 2 == 1}
-
-
-def _observe_launch_prefix(entries, want, timeout, case_runs):
-    """Watch for `want` different runs launched and accepted at one coherent instant.
-
-    Returns the widest set of keys seen together, which the caller compares against what the
-    launch budget allows. Unlike the capacity cases this does not require the *grant*'s worth of
-    runs to be launched: `launch_depth` bounds how many reach the device, and that bound is the
-    claim.
-    """
-    deadline = time.monotonic() + timeout
-    widest: set = set()
-    while time.monotonic() < deadline:
-        snapshot = _coherent_snapshot(entries)
-        case_runs.note(snapshot)
-        keys = _launched_run_keys(snapshot)
-        if keys is not None and len(keys) > len(widest):
-            widest = set(keys)
-            if len(widest) >= want:
-                return widest
-        time.sleep(0.001)
-    return widest
-
-
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", automatic_admission=True)
 class TestA5TmrWideFailureAttribution(_A5TmrEarlyEnqueueBase):
     """Five accepted calls retain each successful output and every owned stream failure.
 
@@ -1945,8 +1797,6 @@ class TestA5TmrWideFailureAttribution(_A5TmrEarlyEnqueueBase):
             "config": {
                 "device_count": 1,
                 "num_sub_workers": 0,
-                "launch_depth": _WIDE_SETS,
-                "pipeline_depth": _WIDE_SETS,
             },
             "params": {},
         },
@@ -1965,10 +1815,7 @@ class TestA5TmrWideFailureAttribution(_A5TmrEarlyEnqueueBase):
         if st_platform != "a5":
             pytest.skip("a5 TMR early enqueue is gated to the a5 onboard tensormap_and_ringbuffer route")
         negotiated = _negotiated_frame_counts(st_worker)[0]
-        assert negotiated == _WIDE_SETS, (
-            f"the endpoint negotiated {negotiated} sets for a {_WIDE_SETS}-set request, so the failing run would "
-            f"not be one of a wide prefix of accepted runs"
-        )
+        assert negotiated >= _WIDE_SETS, f"five runs require at least five granted sets, got {negotiated}"
 
         trace = _RunTrace(st_worker)
         pid = self._endpoint_pid(st_worker)
@@ -2032,7 +1879,7 @@ class TestA5TmrWideFailureAttribution(_A5TmrEarlyEnqueueBase):
         _assert_stream_observations(trace, pid, case_runs, outcomes, [], "a5 TMR wide stream observation")
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", automatic_admission=True)
 class TestA5TmrWideTwoEndpoints(_A5TmrEarlyEnqueueBase):
     """Two endpoints at a wide grant: each negotiates it, and each run's result is its own.
 
@@ -2062,8 +1909,6 @@ class TestA5TmrWideTwoEndpoints(_A5TmrEarlyEnqueueBase):
             "config": {
                 "device_count": 2,
                 "num_sub_workers": 0,
-                "launch_depth": _WIDE_SETS,
-                "pipeline_depth": _WIDE_SETS,
             },
             "params": {},
         },
@@ -2084,10 +1929,7 @@ class TestA5TmrWideTwoEndpoints(_A5TmrEarlyEnqueueBase):
         counts = _negotiated_frame_counts(st_worker)
         assert len(counts) == 2, f"this case needs two chip endpoints, got {len(counts)}"
         for chip_index, negotiated in enumerate(counts):
-            assert negotiated == _WIDE_SETS, (
-                f"endpoint {chip_index} negotiated {negotiated} sets for a {_WIDE_SETS}-set request, so the grant "
-                f"did not hold on every endpoint"
-            )
+            assert negotiated >= _WIDE_SETS, f"five runs require at least five granted sets, got {negotiated}"
 
         handles: list = []
         buffers: list = []
@@ -2122,27 +1964,9 @@ class TestA5TmrWideTwoEndpoints(_A5TmrEarlyEnqueueBase):
                 torch.testing.assert_close(out, expected)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", automatic_admission=True)
 class TestA5TmrWorkedCapacityExample(_A5TmrEarlyEnqueueBase):
-    """The contract's worked example, end to end: eight sets, four launched, sixty-four runs.
-
-    Three claims this suite's other cases cannot make, because each needs the two budgets to be
-    *different* numbers and the run count to exceed the sets:
-
-    separated  `launch_depth=4` under `pipeline_depth=8` must hold the device to four runs while
-               more than four are admitted and prepared. A case where the two are equal cannot
-               tell a launch budget from a resource budget.
-    sustained  sixty-four submissions retire through eight reused sets, with the widest observed
-               instant reached again later over a strictly higher frontier of dispatch ids — a set
-               carrying a *later* run, not one opening window.
-    ordered    no set is ever seen carrying an earlier run after a later one, so a set passes from
-               one run to its successor rather than being shared.
-
-    What the reuse observation is: a run-state entry showing a set under a second run's identity.
-    That is a physical observation of the set being handed on, and the production path only hands
-    it on after the earlier run's lifetime closed — this case reads the handover, it does not
-    witness each step of that closure.
-    """
+    """Sixty-four submissions exercise launch, execution order and slot generation reuse."""
 
     CASES = [
         {
@@ -2152,8 +1976,6 @@ class TestA5TmrWorkedCapacityExample(_A5TmrEarlyEnqueueBase):
             "config": {
                 "device_count": 1,
                 "num_sub_workers": 0,
-                "launch_depth": _WORKED_LAUNCH_DEPTH,
-                "pipeline_depth": _WORKED_SETS,
             },
             "params": {},
         },
@@ -2164,29 +1986,13 @@ class TestA5TmrWorkedCapacityExample(_A5TmrEarlyEnqueueBase):
         type(self)._st_chip_handles = compiled_callables
         type(self)._st_sub_handles = sub_handles
         assert str(worker._config["platform"]) in case["platforms"]  # noqa: SLF001 -- scene-test validation
-        self._require_worked_budgets(worker)
-        self.test_sixty_four_runs_retire_through_eight_sets("a5", worker)
-
-    @staticmethod
-    def _require_worked_budgets(worker):
-        assert worker._pipeline_depth_request == _WORKED_SETS, (  # noqa: SLF001 -- scene-test validation
-            f"this class needs pipeline_depth={_WORKED_SETS}, got {worker._pipeline_depth_request}"  # noqa: SLF001
-        )
-        assert worker._launch_depth == _WORKED_LAUNCH_DEPTH, (  # noqa: SLF001 -- scene-test validation
-            f"this class needs launch_depth={_WORKED_LAUNCH_DEPTH}, got {worker._launch_depth}"  # noqa: SLF001
-        )
-        negotiated = _negotiated_frame_counts(worker)[0]
-        assert negotiated == _WORKED_SETS, (
-            f"the endpoint negotiated {negotiated} sets for a {_WORKED_SETS}-set request, so the capacity was "
-            f"clamped somewhere and nothing below could observe it"
-        )
+        self.test_sixty_four_runs_reuse_granted_sets("a5", worker)
 
     @pytest.mark.platforms(["a5"])
-    def test_sixty_four_runs_retire_through_eight_sets(self, st_platform, st_worker):
-        """Sustained submission at the contracted budgets, with the launch bound held."""
+    def test_sixty_four_runs_reuse_granted_sets(self, st_platform, st_worker):
+        """Verify every result and observe the sequence of leases on reused slots."""
         if st_platform != "a5":
             pytest.skip("the worked capacity example is gated to the a5 onboard tensormap_and_ringbuffer route")
-        self._require_worked_budgets(st_worker)
         trace = _RunTrace(st_worker)
         with _frame_views(st_worker) as entries:
             case_runs = _CaseRuns(entries)
@@ -2197,10 +2003,13 @@ class TestA5TmrWorkedCapacityExample(_A5TmrEarlyEnqueueBase):
             # Sampling spans the whole body, and the scope is what proves the sampler stopped
             # before the entry views it reads are released — on every path, including the
             # readiness handshake failing and a submission raising. See `_EntrySampler`.
-            with _WorkedCapacityObserver(st_worker, entries, case_runs) as observer:
+            with _ReuseObserver(st_worker, entries, case_runs) as observer:
                 with tempfile.TemporaryDirectory(prefix="simpler-a5-tmr-worked-") as output_prefix:
                     try:
-                        for index in range(_WORKED_SUBMISSIONS):
+                        for index in range(_REUSE_SUBMISSIONS):
+                            if index == 8:
+                                # Exercise reuse even when the directory can name all 64 runs.
+                                wait_for_first_release(st_worker, handles[0])
                             group, out, expected = self._three_buffers(
                                 st_worker, float(index % 7 + 2), float(index % 5 + 3)
                             )
@@ -2218,52 +2027,5 @@ class TestA5TmrWorkedCapacityExample(_A5TmrEarlyEnqueueBase):
                     assert not drain_failures, f"a run of this case did not finish: {drain_failures}"
                     _assert_results(expectations, trace, case_runs, "a5 worked capacity example")
 
-        assert len(handles) == _WORKED_SUBMISSIONS, f"only {len(handles)} of {_WORKED_SUBMISSIONS} runs were submitted"
-        # Four on the device at once, and never a fifth: the launch budget is a separate bound
-        # from the eight sets, and a run beyond it is prepared rather than launched.
-        assert observer.widest >= 2, (
-            f"no instant held two launched runs, so nothing above the serial path was observed: "
-            f"per-set dispatch ids {observer.dispatches_by_slot}"
-        )
-        # The configured grant, observed rather than inferred: every one of the eight sets holding a
-        # run at one coherent instant. That is what separates the grant from the launch budget —
-        # four is all the launch budget can ever account for — and it is the claim an implementation
-        # advertising eight while recycling fewer cannot satisfy.
-        #
-        # Occupancy comes from the entry generation's parity, which is what the protocol itself uses
-        # to mean occupied, so a set counted here holds a run whether that run is staged, activated
-        # or launched.
-        assert observer.widest_held == _WORKED_SETS, (
-            f"at most {observer.widest_held} of {_WORKED_SETS} resource sets were ever held at one instant, so the "
-            f"grant this Worker was given is not the capacity it reached: sets seen carrying a run "
-            f"{sorted(observer.held_sets)}"
-        )
-        assert len(observer.held_sets) == _WORKED_SETS, (
-            f"only {len(observer.held_sets)} resource set(s) ever carried a run across {_WORKED_SUBMISSIONS} "
-            f"submissions: {sorted(observer.held_sets)}"
-        )
-        assert observer.widest <= _WORKED_LAUNCH_DEPTH, (
-            f"{observer.widest} runs were launched and accepted at one instant, above the launch_depth of "
-            f"{_WORKED_LAUNCH_DEPTH} this Worker was configured with"
-        )
-        # The launch budget reached, not merely respected. With the grant full and the device
-        # busy, a peak below it would mean the configured depth is not what the lane actually
-        # fills — which a bound-only assertion cannot tell from a serial pipeline.
-        assert observer.widest == _WORKED_LAUNCH_DEPTH, (
-            f"the widest instant held {observer.widest} launched runs, not the {_WORKED_LAUNCH_DEPTH} this Worker "
-            f"was "
-            f"given, so the launch budget was never reached: per-set dispatch ids {observer.dispatches_by_slot}"
-        )
-        assert len(observer.frontiers) >= 2 and max(observer.frontiers) > min(observer.frontiers), (
-            f"the widest instant was never reached again over later identities, so the sets were filled once "
-            f"rather than refilled: observer.frontiers={observer.frontiers}"
-        )
-        regressed = {slot: ids for slot, ids in observer.dispatches_by_slot.items() if ids != sorted(ids)}
-        assert not regressed, (
-            f"a resource set was seen carrying an earlier run after a later one, so the sets are not passing "
-            f"from one run to its successor: {regressed}"
-        )
-        assert len(observer.dispatches_by_slot) >= 2, (
-            f"only {len(observer.dispatches_by_slot)} resource set(s) were ever seen carrying a run: "
-            f"{observer.dispatches_by_slot}"
-        )
+        assert len(handles) == _REUSE_SUBMISSIONS, f"only {len(handles)} of {_REUSE_SUBMISSIONS} runs were submitted"
+        observer.evidence.assert_refilled()

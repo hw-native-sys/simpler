@@ -575,6 +575,8 @@ inline void bind_worker(nb::module_ &m) {
         .def("scope_end", &Orchestrator::scope_end, "Close the innermost scope. Non-blocking.")
         .def("_scope_begin", &Orchestrator::scope_begin)
         .def("_scope_end", &Orchestrator::scope_end)
+        .def_prop_ro("_admissible_depth", &Orchestrator::admissible_depth, "Current FIFO admission capacity.")
+        .def_prop_ro("_active_run_id", &Orchestrator::active_run_id, "Current active run, or INVALID_RUN_ID.")
         .def("_begin_run", &Orchestrator::begin_run, nb::call_guard<nb::gil_scoped_release>())
         .def(
             "_request_parent_cancel", &Orchestrator::request_parent_cancel, nb::arg("run_id"),
@@ -618,7 +620,7 @@ inline void bind_worker(nb::module_ &m) {
         )
         .def(
             "_begin_run_waiter_count_for_test", &Orchestrator::begin_run_waiter_count_for_test,
-            "Return the number of begin_run calls currently waiting for a pipeline slot."
+            "Return the number of begin_run calls waiting for FIFO admission."
         )
         .def("_release_run", &Orchestrator::release_run, nb::arg("run_id"));
 
@@ -676,12 +678,8 @@ inline void bind_worker(nb::module_ &m) {
             "Add a NEXT_LEVEL sub-worker with an explicit worker id."
         )
         .def(
-            "configure_pipeline_depth", &Worker::configure_pipeline_depth, nb::arg("depth"),
-            nb::arg("pending_depth") = 0, nb::arg("launch_depth") = 1,
-            "Set run admission depth from the minimum direct-chip runtime capability before init. "
-            "`pending_depth` bounds non-terminal logical runs instead, and 0 derives it from `depth`. "
-            "`launch_depth` bounds how many runs may have their device work launched at once; 1 keeps a "
-            "successor's work off the device until its predecessor is terminal."
+            "configure_pipeline_depth", &Worker::configure_pipeline_depth, nb::arg("granted_sets"),
+            "Initialize run admission from the common resource grant before worker initialization."
         )
         .def(
             "add_sub_worker",

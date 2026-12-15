@@ -58,20 +58,16 @@ to C++:
 
 | Context | Namespace | How it's consumed |
 | ------- | --------- | ----------------- |
-| `w3.submit_next_level(handle, …)` dispatched to a chip child | `LOCAL_CHIP` | child resolves digest to its private chip slot, then uses blocking `ChipWorker::run` on the compatibility path or the prepare/launch/poll/finalize native lifecycle on a two-frame endpoint |
+| `w3.submit_next_level(handle, …)` dispatched to a chip child | `LOCAL_CHIP` | child resolves the digest to its private chip slot and submits through its native run lane |
 | `w4.submit_next_level(handle, …)` dispatched to an L3 `Worker` child | `LOCAL_PYTHON` | child resolves digest to an orchestration function and calls `inner_worker.run(orch_fn, …)` |
 | remote `w4.submit_next_level(handle, …)` dispatched to remote L3 | `REMOTE_TASK_DISPATCHER` | remote endpoint resolves digest in its dispatcher registry and calls its embedded L3 Worker |
 | `w3.submit_sub(handle, …)` dispatched to a SUB child | `LOCAL_PYTHON` | child resolves digest to a Python callable and calls `fn(args)` |
 
-All three paths share the same logical task-frame payload:
-`MAILBOX_OFF_CALLABLE` is reserved, the run's generation-safe pipeline lease
-follows `CallConfig`, and the 32-byte digest prefixes the args blob. SUB,
-nested/remote L3, simulation, A5, and depth-one fallbacks carry that payload in
-the base compatibility frame. A direct A2/A3 onboard chip child can instead
-use either of two task frames after the base control frame, with
-`PREPARE_READY -> FRAME_STAGED -> ACTIVATE` separating endpoint preparation
-from native launch. The receiving child resolves the digest in its own address
-space in both forms.
+Each local request carries the run's generation-safe pipeline lease after
+`CallConfig` and the 32-byte callable digest before the argument blob.
+The receiving child resolves that digest in its own address space. On a chip
+endpoint, the parent can reuse the payload frame as soon as the child copies
+the request. A separate entry retains the identity through completion.
 
 The remote L3 path keeps the same callable identity contract, but
 sends it in a versioned TASK frame. The remote endpoint resolves the digest
@@ -255,19 +251,14 @@ and does not provide — is explained in [run-pipeline.md](run-pipeline.md).
 
 #### Pipeline resource leases
 
-Every runtime declares no `pipeline_depth` limit of its own: the declaration
-says what the runtime can support, and how much of it a context uses is the
-grant that context was given. A caller may state that grant —
-`Worker(pipeline_depth=N)` — and an unconfigured local level-3 Worker on an
-onboard program backend instead lets its endpoints measure it (see
-[Automatic run admission](#automatic-run-admission)). Each owner of a per-run
-resource is built to the grant, so a declaration costs nothing until a run holds
-a set. The contract determines the concrete copy count rather than permitting
-concurrent device execution by itself:
+The runtime publishes its resource limits. The context sizes its slot
+directory within those limits and reports the resulting grant. Preparing a
+run acquires or reuses the actual storage it needs. A slot identity alone
+cannot guarantee a successful allocation.
 
 | Resource class | Copies | Selection |
 | -------------- | -----: | --------- |
-| `DELIVERED` | `pipeline_depth` | lease `slot_id` |
+| `DELIVERED` | one per live slot | lease `slot_id` |
 | `SCRATCH` | 1 | slot 0 |
 | `POOLED_SCRATCH` | 1 per context | shared GM heap lease; ordered device execution |
 | `EXEC_HANDLE` | 1 per execution role | runner-owned; not slot-indexed |
@@ -283,28 +274,35 @@ context cannot acquire more concurrency by failing.
 
 #### Automatic run admission
 
-A local level-3 `Worker` with direct device endpoints on an onboard program backend that configured no
-`pipeline_depth`, `pending_run_depth`, `launch_depth` or
-`workspace_budget_bytes`, and that is the root of its own startup, lets its
-endpoints size their own concurrency. Every other shape — an explicit
-configuration, a level-2 Worker, a nested level-3 child, a remote- or
-MPI-hosted inner Worker, a kernel or borrowed context, and any simulated
-platform or a root without local devices — keeps its existing behaviour.
+**Migration.** Omit `pipeline_depth`, `pending_run_depth` and
+`launch_depth` from `Worker` constructors and scene configurations.
+Supplying any of these keys raises an error, including with zero or `None`.
+For strictly serial submission, wait for each handle before submitting
+the next run. This also prevents preparation of the next run during execution.
 
-The **identity directory** bounds how many runs the mailbox can name. Its
-64 KiB run-state table provides
-`64 KiB / MAILBOX_RUN_ENTRY_STRIDE − MAILBOX_REQUEST_FRAMES` identities.
-Each identity costs one table entry and no device memory.
+On A2/A3 and A5, direct L2 Workers and local L3 startup roots with chip
+children use automatic admission. This includes owned and borrowed L2
+contexts. A same-process L2 Worker can set `workspace_budget_bytes` to
+limit managed workspace. The amount of memory needed for another run depends
+on which regions it can reuse and which allocations are still live.
 
-At startup each chip reports its pipeline depth and the number of run-resource
-sets it granted. The parent uses the smallest grant supported by all its
-direct chips for the first batch of submissions and as its launch ceiling.
-For example, if two endpoints grant four and two sets, the parent can admit
-two runs before the first retires. Each run still has to acquire its device
-resources during preparation and pass the backend's launch checks.
+The **identity directory** bounds how many slots a context can name. Its
+limit comes from the 64 KiB run-state table, computed as
+`64 KiB / MAILBOX_RUN_ENTRY_STRIDE − MAILBOX_REQUEST_FRAMES`.
+The same limit applies to direct L2 without allocating a mailbox.
+Simulation, nested Workers and remote or MPI startup use the native
+bootstrap count (`kDefaultRunResourceSets`) subject to backend limits.
+Each endpoint still enforces its own submission and staging capabilities.
 
-As runs execute, each endpoint reports a capacity based on its **proven
-prefix**. A slot becomes proven when a run there completes its resource
+At L3, the smallest direct chip grant sizes the lease pool and bounds
+initial admission. For example, grants of four and two allow at most two
+runs in the FIFO. The parent updates this bound at physical retirement.
+Direct L2 reads its own endpoint capacity before taking a new lease and
+rechecks it after draining work. Backends without capacity reporting use
+their grant.
+
+A reporting endpoint derives capacity from its **proven prefix**. A slot
+becomes proven when a run there completes its resource
 commit, including a commit that needs zero additional bytes. While no growth
 is in flight the endpoint offers one exploratory slot beyond that prefix,
 up to its grant.
@@ -389,11 +387,10 @@ artifact. Dependency capture moves with the plan and is restored only after imag
 publication succeeds, for the existing exporter on that thread. Diagnostic exclusivity and artifact
 formats are unchanged.
 
-There is no device-byte quota and no device-memory fraction. Only the four
-managed workspace regions take part in waiting and reclamation; per-set
-completion events, runtime storage and host buffers are separately fallible and
-fail outright, so this is not whole-device OOM recovery. No latency or
-throughput benefit is claimed.
+The managed workspace regions participate in waiting and reclamation.
+Completion events, other runtime storage and host buffers can still fail
+independently. The optional L2 workspace budget covers only memory managed
+by that workspace owner.
 
 `ChipWorker` is downstream of that pool and cannot re-derive ownership — it
 never sees an acquire or a release. It keeps a per-slot high-water mark and
@@ -430,90 +427,45 @@ and lives for the runner.
 
 #### Whole-run FIFO admission
 
-L3 graph callbacks remain synchronous and serialized, and how many live run
-reservations native admission allows is the depth the child backends
-negotiated — not a constant. At the negotiated depth two:
+L3 serializes graph callbacks. `begin_run` waits before invoking the callback
+when the number of unretired runs reaches the current admission capacity.
+At capacity two, the queue can hold an executing head and one successor.
+At capacity one, even the second callback waits. Use a separate control path
+to release a blocked predecessor so progress never depends on admitting
+its successor.
 
-```text
-run N:     EXECUTING
-run N+1:   PREPARED
-run N+2:   blocked in begin_run before its graph callback
-```
+The FIFO head receives a lease before dispatch. It may enter `EXECUTING`
+while its callback is still building, which lets it submit device work and
+wait for L2 communication. A successor starts in `BUILDING` with no lease.
+After its submission closes, `refresh_leases_locked` assigns slots to
+consecutive `PREPARED` successors in FIFO order, within current capacity.
+The reserved `generation == 0` identifies a run waiting for its lease.
+Granting the lease also stamps every task already registered for that run.
+A capacity reduction preserves existing leases, including any above the
+new slot range. They still count toward the number of occupied sets.
 
-Where a backend publishes depth one, the *second* submission is the one that
-blocks in `begin_run`, and there is no prepared successor at all. Code that
-relies on a later callback to unblock an earlier run deadlocks on such a
-backend.
+The scheduler and the observer use the same authorization rule. For a
+successor to qualify, it must hold its lease, remain `PREPARED` and have
+no pending parent cancellation. Every predecessor must have closed its
+submission and reached zero pending dispatch acceptances without error.
+The first gap stops the walk. With runs A, B and C, acceptance of all
+A dispatches can authorize B. C must also wait for B's last acceptance.
+This authorization lets the endpoint attempt an ordered launch.
+The device waits on the predecessor's whole-run completion event.
 
-A5 tensor-map-and-ring-buffer publishes depth two for whole-run admission, but
-its local endpoint still has one mailbox frame and device execution remains
-serial. The second reservation may build and become `PREPARED`; it does not
-gain a second concurrently executable device frame. A5 host-build-graph
-publishes no contract and stays at depth one.
+Physical retirement releases the lease, applies endpoint feedback and
+refreshes waiting leases before waking submitters. Result delivery can
+follow later. A retained handle for a retired run consumes no FIFO space.
+Graph failure cancels unstarted work and preserves the leases of work
+already submitted until safe retirement. The task ring and its host heap
+enforce their own allocation limits. TensorMap keys remain
+`(run_id, tensor_key)` so adjacent runs can reuse addresses.
 
-`begin_run` acquires a generation-safe lease before invoking the callback.
-The FIFO head may enter `EXECUTING` while its callback is still building, which
-preserves orchestration callbacks that submit device work and wait for L2
-communication before returning. A non-head run remains `BUILDING` or becomes
-`PREPARED` when graph construction closes; it cannot execute until every prior
-run is terminal. The scheduler observes only the ready-queue partition belonging
-to that single active FIFO head. A run's device effects therefore cannot
-interleave with another run even when both graphs contain ready tasks. TensorMap
-keys remain `(run_id, tensor_key)`, so adjacent runs may reuse the same tensor
-address without creating cross-run dependencies.
-
-The terminal transition releases the reservation exactly once, returns the
-lease if the run actually held one, wakes whichever submission was blocked on
-admission capacity, and re-lends the freed slot before activating the next
-prepared run. Empty runs take the same transition immediately. If graph
-construction fails, every unstarted slot is poisoned and consumed, its
-ready-queue partition is erased, and any lease the run held is returned without
-dispatching device work — a run that never reached an active or preparable role
-holds none and returns none.
-
-Each direct chip child publishes the depth it granted in the startup mailbox
-before `INIT_READY`, having already sized its own per-run resources to it. The
-parent configures the arena to the minimum published grant, and an explicit
-request the children could not meet fails startup rather than being quietly
-reduced. A backend that granted one therefore keeps depth-one serial behavior
-instead of receiving an invalid slot-1 lease.
-
-Logical admission and that lease pool are separate budgets. `begin_run` admits
-a run against the admission FIFO's own capacity and gives it no lease; the
-lease is handed to the two roles that can use one — the FIFO head and the first
-eligible preparable successor — when a run reaches that role. A run that has
-not reached one carries the reserved invalid lease encoding
-(`generation == 0`), which is neither dispatchable nor preparable. The FIFO
-bound is `Worker(pending_run_depth=...)` on a level >= 3 Worker; zero, the
-default, derives it from the native depth, so an unconfigured Worker admits
-exactly what it did when the two budgets were one. A positive value below the
-native depth is legal and simply leaves the successor role unfillable, since
-that role needs a second FIFO entry to exist.
-
-`pending_run_depth` bounds the count of non-terminal runs and nothing else. It
-is not a byte budget — the task-slot ring still limits slots and heap bytes
-during submission, waiting and then timing out on its own terms — and it does
-not bound a terminal run whose `RunHandle` the caller has not released, since a
-run leaves the FIFO at retirement rather than at release.
-
-Whole-run admission carries the lease from `TaskSlot` through the chip mailbox
-into the runtime slot, so a production run executes under the lease its run
-holds rather than unconditionally on slot 0. Slots a run registered before it
-acquired a lease are restamped when it does, which is what keeps both the
-`TASK_READY` and `PREPARE_READY` dispatch identities valid. The scheduler
-dispatches device work only for the run that holds the FIFO head and still owns
-its lease.
-
-The L2 host-runtime boundary exposes `prepare -> launch -> poll/wait ->
-finalize`, and the existing `simpler_run` / `ChipWorker.run` surface is the
-blocking composition of those phases. `prepare` constructs and binds the
-per-run `Runtime` without crossing the device launch fence; `launch` returns
-after the backend has actually submitted its execution; `finalize` owns
-validation, copy-back, DFX, and Runtime destruction. A backend that advertises
-concurrent native preparation may own one active token and one prepared but
-unlaunched and unaccepted successor token in separate lease-selected banks.
-Other backends permit only one unfinished native run, including a
-prepared-but-not-launched run.
+The L2 runtime lifecycle is `prepare → launch → poll/wait → finalize`.
+Preparation binds the run's storage. Launch enqueues its device work.
+Finalization owns result validation, output copy-back, diagnostic release
+and Runtime destruction. `simpler_run` and `ChipWorker.run` compose those
+phases into a blocking call.
 
 #### HBG build ownership
 
@@ -574,72 +526,28 @@ transfer, error and readiness contract, and the
 [Buffer memory model](buffer-abi.md#why-tensor-and-chiptensor-are-two-types)
 for argument materialization.
 
-#### Two-frame endpoint staging lane
+#### Endpoint staging and activation
 
-A direct A2/A3 chip endpoint with a negotiated depth of at least two uses two
-task frames and advertises `supports_frame_staging`. One `WorkerThread` owns
-both frames and drives them through a non-blocking progress interface; the
-child process likewise has one loop that services control traffic, both task
-frames, and the bounded active/prepared native lifecycles. There is no thread
-per frame.
+A chip mailbox uses two reusable request frames and a separate run-state
+table. The scheduler drives all endpoints. The child loop services control
+traffic, validates incoming requests and progresses native runs in dispatch
+order. A multi-set endpoint may stage one eligible single NEXT_LEVEL task
+per successor on each worker. Each earlier task targeting that worker must
+already have been published. Groups remain together for FIFO-head dispatch.
 
-The active and successor paths are:
+`FRAME_STAGED` records the child's immutable snapshot. The associated
+disposition distinguishes validation from native preparation. Only a
+natively prepared successor with FIFO authorization may receive an early
+`ACTIVATE`. The lane checks backend support, storage borrows on both
+runs, communication ownership, diagnostics and stream readiness. If it
+cannot join, the run keeps its place until ordinary execution is safe.
+An accepted launch still orders device execution after its predecessor.
 
-```text
-IDLE -> TASK_READY    -> FRAME_STAGED -> TASK_LAUNCHED -> TASK_DONE | TASK_FAILED
-IDLE -> PREPARE_READY -> FRAME_STAGED -> ACTIVATE -> TASK_LAUNCHED
-                                               -> TASK_DONE | TASK_FAILED
-```
-
-`FRAME_STAGED` means that the child owns an immutable frame snapshot; it does
-not by itself distinguish validation-only staging from completed native
-preparation. For a `host_build_graph` successor whose own configuration and
-active predecessor are both non-diagnostic, the child constructs a
-generation-bound native run in the leased inactive arena bank while the
-predecessor executes. If the predecessor is already active, that preparation
-finishes before `FRAME_STAGED` publication. A successor that reaches the child
-before any predecessor owns the active claim publishes validation-only, so the
-parent can activate it without deadlock; native prepare follows activation or
-a later predecessor claim without another mailbox state transition. HBG tasks
-adjacent to diagnostic state and all
-`tensormap_and_ringbuffer` tasks also use this as a validation-only state:
-native prepare waits for the predecessor's complete device fence because their
-shared diagnostic or device-scratch state is not safe to rewrite early.
-Backend and per-run capabilities, rather than the mailbox protocol, select
-between these meanings.
-
-An HBG successor's prepared token remains unlaunched and unaccepted until
-`ACTIVATE`, and activation still cannot launch it until the predecessor has
-polled complete and finalized. The sticky acceptance word therefore remains
-zero throughout preparation. Shutdown, stale activation, and pre-launch
-failure finalize the token exactly once before the frame becomes terminal.
-
-The scheduler stages only the first eligible single NEXT_LEVEL task from the
-prepared FIFO successor. Tasks from the active run use only the active lane, so
-the second frame cannot create same-device execution overlap. Prepared groups
-remain on their normal queue and dispatch synchronously after FIFO promotion.
-Remote, SUB, A5, simulation, nested-worker, and single-frame endpoints retain
-the blocking compatibility path.
-
-The child validates newly visible metadata from both frames before selecting
-the next active `dispatch_id`. It prepares that active token first; preparation
-of an ordinary HBG successor starts only after the selected predecessor owns
-the native active claim. Physical frame order therefore cannot reorder native
-prepare or launch.
-
-Every task frame carries protocol, run, lease slot, generation, dispatch, and
-callable identity. Its sticky acceptance word is separate from the state word
-and is set only by the real native launch marker. `FRAME_STAGED` never satisfies
-the launch fence. A terminal pre-launch failure may conservatively retire the
-run-level acceptance waiter, but it does not set the frame's acceptance word.
-The parent clears that word only immediately before reusing an `IDLE` frame.
-Control commands continue to use a separate base frame, so they cannot
-overwrite either staged task frame. Callable prepare/register/unregister
-commands defer while an active or backend-prepared token owns runtime state.
-The default unbounded control wait therefore follows child liveness through a
-long run; a finite control timeout includes this deferral interval, and expiry
-poisons the local endpoint because the pending command's completion is
-uncertain.
+The sticky acceptance word belongs to the run-state entry. Only the
+native launch marker sets it. A terminal failure can release an acceptance
+waiter without marking the launch as accepted. Every event is checked
+against the generation and dispatch identity, even after request-frame reuse.
+See [mailbox progress and activation](worker-manager.md#32-staged-progress-path).
 
 #### Retained temporary buffer
 
@@ -728,7 +636,7 @@ Where the data goes after submit:
 3. `CallConfig` — copied into `slot.config` (parent heap, POD)
 4. `PipelineSlotLease` — copied from the owning run into
    `slot.pipeline_lease`; local chip mailboxes forward `{slot_id, generation}`
-   to `ChipWorker::run_with_lease`.
+   to the native chip run lane.
 
 For the full submit mechanics (ring alloc, TensorMap lookup/insert, scope ref,
 fanout wiring), see [orchestrator.md](orchestrator.md).
@@ -750,7 +658,7 @@ observes it without releasing the mailbox. Other endpoint paths satisfy the
 same obligation conservatively when their completion returns. Acceptance is the
 launch fence for that run's own dispatches; it does not admit the next graph
 callback. Once the prior callback returns, `begin_run` may invoke the next
-serialized callback whenever a negotiated pipeline lease is free, even while
+serialized callback whenever the FIFO has capacity, even while
 the prior run remains below its acceptance or completion fence.
 
 Local mailbox path:
@@ -970,8 +878,8 @@ Step-by-step (one chip worker):
 | 3 | `Orchestrator::submit_next_level` | allocate a task slot; store its args; infer dependencies using canonical buffer identities and overlapping views; enqueue ready work |
 | 4 | Scheduler thread | pop `slot` from worker 0's FIFO; resolve stable worker ID 0 to WT_chip_0; dispatch |
 | 5 | WT_chip_0 parent side | encode one leased task frame: write `config`, digest prefix, and the args blob; publish `TASK_READY` for the active lane or `PREPARE_READY` for a staged successor |
-| 6 | chip_0 child process | validate the frame and resolve its digest; ordinary HBG with an active predecessor also prepares the leased inactive arena bank before publishing `FRAME_STAGED`, while a frame with no active predecessor, diagnostic HBG, and TMR publish after validation and defer native prepare |
-| 7 | chip_0 native-run path | after activation and the predecessor's finalization fence, launch an already-prepared HBG run or finish deferred native preparation and then launch; poll it to completion and finalize it before another staged frame may launch. Compatibility endpoints perform the equivalent operation through blocking `ChipWorker::run` |
+| 6 | chip_0 child process | validate the request, resolve the digest and report the snapshot and native preparation disposition |
+| 7 | chip_0 native-run path | prepare if needed, enqueue in FIFO order after any required activation, poll execution and finalize the run |
 | 8 | runtime.so | copy resolved host-backed tensors in to the device; dispatch AICPU / AICore; copy output back to `c` during finalization |
 | 9 | chip_0 child | native finalization returns; write `TASK_DONE` |
 | 10 | WT_chip_0 parent | observe `TASK_DONE`; push success completion |
@@ -1013,10 +921,9 @@ Slots carry scheduler-only state (atomics, mutex, `std::vector` of fanout
 consumers) that is parent-private. Putting them in shm would force cross-
 process atomics and shm-safe containers. The only data that needs to cross
 the fork boundary is per-task: callable, config, args — and that fits in a
-fixed 64 KiB task frame with a one-time memcpy per dispatch. A two-frame-capable
-local mailbox reserves a separate 64 KiB control base plus two such task frames;
-a single-frame endpoint uses the base frame for startup and control and task
-frame 0 for every dispatch, leaving the remaining reserved task frames unused.
+fixed 64 KiB request frame with one copy per dispatch. Local mailboxes
+reserve a separate control frame, two request frames and a table that
+tracks runs after the child has consumed each request.
 
 ### Why TaskArgs in slot (not encoded blob in slot)
 

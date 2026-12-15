@@ -2025,8 +2025,8 @@ int RunRetentionProbePeer::retire_predecessor_ownership(DeviceRunnerBase &runner
     // for the same reason: it keeps this run's later cleanup from replacing a
     // proven Complete retirement with an Unproven one.
     prepared.aicore_retirement_attempted = true;
-    // This shared-path fixture keeps the AICore stream on Complete, so the
-    // successor's `ensure()` can reuse it even before semantic observation.
+    // The probe retains the pair through observation and lends the same
+    // handles to the successor after this retirement succeeds.
     return self.retire_run_aicore_stream(prepared, RunStreamPair::CompletionStatus::Complete);
 }
 

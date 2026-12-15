@@ -196,16 +196,14 @@ def _parse_args():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--device", type=int, required=True)
     parser.add_argument("--request-steps", type=int, nargs="+", default=[63, 127, 95, 127, 97, 127])
-    parser.add_argument("--pipeline-depth", type=int, default=8)
-    parser.add_argument("--launch-depth", type=int, choices=(2, 4), default=4)
     parser.add_argument("--inject-partial-at", type=int)
     return parser.parse_args()
 
 
 def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the request pool and its cleanup
     args = _parse_args()
-    if len(args.request_steps) < 3 or min(args.request_steps) < 2 or args.pipeline_depth < 4:
-        raise ValueError("require at least three multi-step requests and at least four resource sets")
+    if len(args.request_steps) < 3 or min(args.request_steps) < 2:
+        raise ValueError("require at least three multi-step requests")
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output / "host").mkdir()
     from _task_interface import _set_host_log_directory  # noqa: PLC0415
@@ -241,8 +239,6 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the request pool and it
             runtime="host_build_graph",
             device_ids=[args.device],
             num_sub_workers=0,
-            pipeline_depth=args.pipeline_depth,
-            launch_depth=args.launch_depth,
         )
         chip_handle = worker.register(chip)
         worker.init()
@@ -286,8 +282,6 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the request pool and it
         report.update(
             code_head=_source_head(Path(__file__).resolve().parents[4]),
             consumer_sha256=_sha256(Path(__file__)),
-            pipeline_depth=args.pipeline_depth,
-            launch_depth=args.launch_depth,
             request_slots=2,
             granted_sets=worker._chip_run_resource_set_counts,
             reference_sums_sha256=reference_digest,

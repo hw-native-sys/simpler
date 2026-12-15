@@ -1449,12 +1449,9 @@ TEST(WorkspaceManagerDefault, ReferencedBackingIsRefusedByTheDetach) {
     EXPECT_TRUE(backend.released.empty());
 }
 
-// The holders a refused plan may wait for are the endpoint's launched runs,
-// whatever regions they hold: the blocks are charged against one allocator, so
-// a predecessor on another set holds bytes this request can receive. The
-// context's own backing is no consumer, and a run that has only prepared
-// cannot retire while the caller waits.
-TEST(WorkspaceManagerOwnership, EligibleHoldersAreTheEndpointsLaunchedRunsWhateverTheyHold) {
+// A launched run on another slot can release bytes to this request. A
+// prepared run and a caller-retained model cannot retire through lane progress.
+TEST(WorkspaceManagerOwnership, EligibleHoldersAreLaunchedRunsTheWorkerCanRetire) {
     FakeBackend backend;
     WorkspaceManager m;
     auto run = std::make_shared<WorkspaceRun>();
@@ -1475,6 +1472,10 @@ TEST(WorkspaceManagerOwnership, EligibleHoldersAreTheEndpointsLaunchedRunsWhatev
     void *context = m.acquire(context_own, nullptr, kOneMiB);
     ASSERT_NE(context, nullptr);
 
+    auto retained = std::make_shared<WorkspaceRun>(WorkspaceRun::RetirementOwner::Caller);
+    ASSERT_NE(m.acquire(WorkspaceManager::staging_region(4), retained, kOneMiB), nullptr);
+    m.note_run_fact(retained, WorkspaceManager::RunFact::Launched);
+
     auto holders = m.eligible_holders();
     ASSERT_EQ(holders.size(), 1u);
     EXPECT_EQ(holders[0], run);
@@ -1484,6 +1485,10 @@ TEST(WorkspaceManagerOwnership, EligibleHoldersAreTheEndpointsLaunchedRunsWhatev
     report_host_side_done(m, run);
     holders = m.eligible_holders();
     EXPECT_TRUE(holders.empty());
+    EXPECT_TRUE(m.holds_references(retained));
+    report_launched_and_drained(m, retained);
+    report_host_side_done(m, retained);
+    EXPECT_FALSE(m.holds_references(retained));
 }
 
 // The context's own backing is unreferenced from the moment it is published —

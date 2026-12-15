@@ -271,7 +271,7 @@ def main() -> int:  # noqa: PLR0912, PLR0915 -- one Worker owns the two request 
     from _task_interface import _set_host_log_directory  # noqa: PLC0415
 
     _set_host_log_directory(str(host_log_directory))
-    report = {"status": "running", "launch_depth": 2, "steps_requested": args.steps, "requests": [[], []]}
+    report = {"status": "running", "steps_requested": args.steps, "requests": [[], []]}
     worker = None
     error = None
     hosts = []
@@ -304,7 +304,6 @@ def main() -> int:  # noqa: PLR0912, PLR0915 -- one Worker owns the two request 
             runtime="host_build_graph",
             device_ids=[args.device],
             num_sub_workers=0,
-            launch_depth=2,
         )
         chip_handle = worker.register(chip)
         worker.init()

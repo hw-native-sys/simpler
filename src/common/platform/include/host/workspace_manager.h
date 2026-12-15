@@ -27,7 +27,15 @@
 // admission wait sets keep only the facts alive after a context relinquishes
 // its slot. The manager serializes all access to the facts.
 class WorkspaceRun {
+public:
+    enum class RetirementOwner { Worker, Caller };
+
+    explicit WorkspaceRun(RetirementOwner owner = RetirementOwner::Worker) :
+        retirement_owner(owner) {}
+
+private:
     friend class WorkspaceManager;
+    const RetirementOwner retirement_owner;
     bool launched{false};
     bool drain_proved{false};
     bool no_submission{false};
@@ -528,16 +536,17 @@ public:
         });
     }
 
-    // Every block charges the same allocator. Only launched consumers can
-    // progress while a plan waits, and only releasable storage can fund it.
+    // Only consumers the worker can drain can fund a waiting plan. A caller
+    // can retain a submitted model for replay indefinitely. Its references
+    // still protect its storage, even though draining the FIFO cannot free it.
     std::vector<Run> eligible_holders() const {
         std::scoped_lock lk(mu_);
         std::vector<Run> holders;
         for (const Block &b : blocks_) {
             if (b.released || b.quarantined || b.release_unconfirmed || b.mapping_retained) continue;
             for (const Run &run : b.refs) {
-                if (run->launched && std::find(holders.begin(), holders.end(), run) == holders.end())
-                    holders.push_back(run);
+                if (!run->launched || run->retirement_owner == WorkspaceRun::RetirementOwner::Caller) continue;
+                if (std::find(holders.begin(), holders.end(), run) == holders.end()) holders.push_back(run);
             }
         }
         return holders;

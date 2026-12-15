@@ -248,12 +248,9 @@ typedef struct NativeRunDescriptor {
      * Nonzero to have this run construct a whole-operator completion boundary,
      * so that another run may later be ordered behind it.
      *
-     * A property of the launching Worker's configured launch depth rather than
-     * of this run: a predecessor is launched before any successor can be
-     * authorized to join it, so a boundary constructed only once a join were
-     * known would never exist when it is needed. Zero keeps the boundary that
-     * covers one kernel and makes the run unjoinable, which is the behaviour a
-     * Worker at launch depth one gets on every run.
+     * A multi-slot worker needs the boundary even for its first run: a
+     * successor may become admissible only once that preparation commits.
+     * Single-slot workers can use a single-kernel boundary.
      */
     uint32_t joinable_boundary;
     /** Worker/parent identity for collective admission and artifact attribution. */
@@ -768,12 +765,11 @@ int simpler_get_workspace_report_ctx(DeviceContextHandle ctx, SimplerWorkspaceRe
 /**
  * Let this context size its own run concurrency from the resources it proves.
  *
- * Asked once, before anything is prepared, by a caller that was given no
- * explicit depth and no explicit byte budget. A context that is never asked
- * admits exactly what it was granted, as it did before.
+ * Owned and borrowed onboard contexts enable this before the first
+ * preparation. Any finite workspace budget still applies to allocations.
  *
- * @return 0 when the context will size itself, PTO_RUNTIME_ERR_UNSUPPORTED on a
- *         context that cannot (no managed workspace, or already prepared work)
+ * @return 0 on success, PTO_RUNTIME_ERR_UNSUPPORTED without managed
+ *         workspace, PTO_RUNTIME_ERR_INVALID_STATE with outstanding runs
  */
 int simpler_enable_automatic_admission_ctx(DeviceContextHandle ctx);
 

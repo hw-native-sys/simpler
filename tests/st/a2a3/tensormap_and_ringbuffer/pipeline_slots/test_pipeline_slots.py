@@ -7,7 +7,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""tensormap_and_ringbuffer's depth-two slot topology differs from host_build_graph's.
+"""tensormap_and_ringbuffer's slot topology differs from host_build_graph's.
 
 TMR classifies its GM heap, GM shared memory, and runtime image as
 `SCRATCH`, so every slot shares arena bank 0 — only its task args are
@@ -117,8 +117,7 @@ class TestPipelineSlotsTmr(SceneTestCase):
     def test_slot_one_keeps_tmr_per_run_state_separate(self, st_platform, st_worker):
         """Four live calls preserve their outputs while both execution slots are reused."""
         chip_worker = st_worker._chip_worker
-        assert chip_worker.pipeline_depth == 2
-        assert chip_worker.runtime_slot_count == 2
+        assert chip_worker.pipeline_depth == chip_worker.runtime_slot_count >= 2
         records = []
         handle = st_worker.register(self.build_callable(st_platform))
         try:

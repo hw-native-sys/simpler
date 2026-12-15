@@ -104,13 +104,10 @@ it does not observe SDK success or deliver Program outputs. A later explicit
 wait can still observe subsequent work queued on shared streams. A3 Program
 early enqueue instead leases an exclusive stream pair through observation.
 
-The pipeline depth therefore bounds concurrent *execution*, not the worker's
-host footprint: a retired call leaves the depth while keeping its carrier and
-staging, so the retained set grows with the number of results a caller has not
-taken. That is not a leak — each one is a result its handle still entitles the
-caller to — and it is deliberately uncapped, because capping it would reinstate
-the wait-before-refill coupling this separation exists to remove. Program
-staging pressure reclaims through the typed resource-wait path, which delivers
+The current admission capacity bounds new leases. A retired call
+can still hold its carrier and staging until the caller collects its result.
+The retained set can grow with the number of outstanding results.
+Program staging pressure triggers the typed resource wait, which delivers
 an older completed call to free its backing; a caller-owned-IO workload reaches
 no such pressure, so `ChipWorker.unobserved_completed_run_count` and its
 `..._high_water` peak are what make the retained set visible before it becomes
@@ -327,24 +324,22 @@ internal binary-path/logging adapter and executes through the existing native
 run lane. `Worker`'s operation lease and owner-thread close checks remain the
 direct L2 lifecycle authority.
 
-On A2/A3 a direct L2 Worker initialized with a borrowed context requests
-the native pipeline depth at startup. The runtime grant caps the number of
-launched runs. The lane checks each pair for complete device-storage
-borrows, available resources and stream ordering. Register external
-allocations with `Worker.register_device_storage`. An address-only device
-buffer cannot authorize an early launch. An eligible successor may queue
-while its predecessor executes. Device execution stays ordered by the
-predecessor's whole-operator event. L2 accepts no public `launch_depth`
-setting.
+On A2/A3 and A5, direct L2 uses the same resource checks for owned and
+borrowed contexts. The native lane reads the current admissible capacity
+before assigning a slot. Both Program and Kernel runs may join a predecessor
+when the runtime supports it, the two runs retain the necessary storage,
+and the streams and diagnostic resources are available. Register external
+allocations through `Worker.register_device_storage`. An address alone
+provides no ownership proof. The predecessor's whole-operator event orders
+the new run on the device.
 
 The direct `ChipWorker::submit_chip_run` / internal `_submit_chip_run_direct`
-entry accepts an optional caller stream. The lane validates it before admitting
-or preparing any new run. A successful return guarantees actual enqueue, not
-merely a prepared handle: it tries the existing joined-launch route, and drains
-a predecessor before launch if that route declines or the configured launch
-depth is one. Launch errors are thrown before returning instead of being deferred
-to the handle. Without a caller stream, the existing prepared-successor behavior
-is unchanged.
+entry accepts an optional caller stream. Both routes attempt an ordered
+launch as soon as the run is ready. With a caller stream, the lane validates
+the stream before admission and must enqueue the work before returning.
+If a join is unavailable it drains the predecessor first and surfaces launch
+errors immediately. Without a caller stream, a prepared successor can wait
+in the lane until it becomes eligible.
 
 The stream is recorded on that run, including a declined join's ordinary-launch
 fallback. Poll/wait/finalize and argument borrows remain the lane's existing

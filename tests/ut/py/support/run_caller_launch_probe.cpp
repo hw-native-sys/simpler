@@ -2005,7 +2005,7 @@ static void check_result_publication(bool has_caller, int failure_step) {
     }
     if (outcome.active != nullptr) outcome.active->prepared->kernel_args.release_run_view();
     // Capacity reuse cannot overwrite an earlier call's unconsumed observation.
-    assert(runner.prepare_run_storage(0) == 0);
+    assert(runner.prepare_run_storage(0, /*caller_owned=*/false) == 0);
     KernelArgsHelper next;
     assert(runner.ensure_device_run_result_region(NativeRunIdentity{1, 2, 0}, next, requested_native_result()) == 0);
     assert(next.args.run_result_data_base != reinterpret_cast<uint64_t>(result));
@@ -2501,7 +2501,7 @@ static void check_retained_submission_storage(bool grow) {
     runtime.dev.shared_state_addr = reinterpret_cast<uint64_t>(&runtime.host_shared_state_);
     const NativeRunIdentity id{1, 1, 0};
     auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(id, runtime, CallConfig{}, 0);
-    assert(runner.prepare_run_storage(0) == 0);
+    assert(runner.prepare_run_storage(0, /*caller_owned=*/true) == 0);
     auto old = runner.submission();
     assert(old->fence->prepare_resources() == 0);
     assert(old->caller_order->prepare_resources() == 0);
@@ -2525,7 +2525,7 @@ static void check_retained_submission_storage(bool grow) {
     const auto old_source_bytes = old->args.runtime_upload_bytes;
     std::weak_ptr<PreparedSubmissionStorage> old_weak = old;
     old.reset();
-    assert(runner.prepare_run_storage(0) == 0);
+    assert(runner.prepare_run_storage(0, /*caller_owned=*/true) == 0);
     auto current = runner.submission();
     assert(current != old_weak.lock());
     KernelArgsHelper next_args;

@@ -2425,6 +2425,7 @@ NB_MODULE(_task_interface, m) {
     );
 
     // --- Constants ---
+    m.attr("_DEFAULT_RUN_RESOURCE_SETS") = kDefaultRunResourceSets;
     m.attr("MAX_TENSOR_DIMS") = MAX_TENSOR_DIMS;
     m.attr("COMM_CONTEXT_ABI") = nb::make_tuple(
         sizeof(CommContext), offsetof(CommContext, rankId), offsetof(CommContext, windowsIn),
@@ -4175,20 +4176,20 @@ NB_MODULE(_task_interface, m) {
                const std::string &aicore_path, const std::string &dispatcher_path, int device_id,
                std::optional<CallConfig> prewarm_config, bool enable_sdma, const std::string &sim_context_path,
                const std::string &sdma_warmup_path, bool collect_across_runs, uint64_t workspace_budget_bytes,
-               bool manage_workspace, uint32_t requested_pipeline_depth,
-               std::optional<uint64_t> borrowed_context_generation, bool disable_pgo) {
+               bool manage_workspace, uint32_t slot_directory_size, std::optional<uint64_t> borrowed_context_generation,
+               bool disable_pgo) {
                 self.init(
                     host_lib_path, aicpu_path, aicore_path, dispatcher_path, device_id,
                     prewarm_config.has_value() ? &(*prewarm_config) : nullptr, enable_sdma, sim_context_path,
                     sdma_warmup_path, collect_across_runs, workspace_budget_bytes, manage_workspace,
-                    requested_pipeline_depth, borrowed_context_generation, disable_pgo
+                    slot_directory_size, borrowed_context_generation, disable_pgo
                 );
             },
             nb::arg("host_lib_path"), nb::arg("aicpu_path"), nb::arg("aicore_path"), nb::arg("dispatcher_path"),
             nb::arg("device_id"), nb::arg("prewarm_config") = nb::none(), nb::arg("enable_sdma") = false,
             nb::arg("sim_context_path") = "", nb::arg("sdma_warmup_path") = "", nb::arg("collect_across_runs") = false,
             nb::arg("workspace_budget_bytes") = 0, nb::arg("manage_workspace") = false,
-            nb::arg("requested_pipeline_depth") = 0, nb::kw_only(), nb::arg("borrowed_context_generation") = nb::none(),
+            nb::arg("slot_directory_size") = 0, nb::kw_only(), nb::arg("borrowed_context_generation") = nb::none(),
             nb::arg("disable_pgo") = false,
             // Release the GIL for the (potentially long) native device attach so
             // another Python thread can run during it — e.g. a concurrent close()
@@ -4560,12 +4561,6 @@ NB_MODULE(_task_interface, m) {
         )
         .def_prop_ro("pipeline_depth", &ChipWorker::pipeline_depth)
         .def_prop_ro("runtime_slot_count", &ChipWorker::runtime_slot_count)
-        .def(
-            "_enable_automatic_admission", &ChipWorker::enable_automatic_admission,
-            "Let this worker's device context size its own run concurrency from the resources it "
-            "proves. False when the loaded module or the context cannot, in which case the worker "
-            "keeps admitting exactly what it was granted."
-        )
         .def_prop_ro(
             "automatic_admission", &ChipWorker::automatic_admission,
             "Whether this worker's context sizes its own run concurrency."
@@ -4585,19 +4580,9 @@ NB_MODULE(_task_interface, m) {
         .def("_unmap_host_ddr", &ChipWorker::unmap_host_ddr, nb::call_guard<nb::gil_scoped_release>())
         .def("_quiesce_host_uses", &ChipWorker::quiesce_host_uses, nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro(
-            "launch_depth", &ChipWorker::launch_depth,
-            "How many runs this worker may have launched at once, after its request was resolved "
-            "against the runtime's pipeline contract."
-        )
-        .def_prop_ro(
             "supports_joined_native_launch", &ChipWorker::supports_joined_native_launch,
             "Whether this worker may order one run's native submission behind another's right now. "
             "Both a runtime capability and a moment-to-moment fact about the device streams."
-        )
-        .def(
-            "configure_launch_depth", &ChipWorker::configure_launch_depth, nb::arg("depth"),
-            "Ask, before init, for a launch depth. Depth 1 is the serial path: nothing is ordered "
-            "behind anything, and no run constructs the boundary that would let it be."
         )
         .def(
             "set_exported_device_regions_live", &ChipWorker::set_exported_device_regions_live, nb::arg("live"),

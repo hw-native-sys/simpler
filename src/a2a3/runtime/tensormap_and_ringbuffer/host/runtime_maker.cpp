@@ -554,7 +554,7 @@ extern "C" int build_kernel_pipeline_contract_impl(const CallConfig *config, Pip
     const PipelineContract candidate = {
         PTO_PIPELINE_CONTRACT_ABI_VERSION,
         6,
-        2,
+        get_pipeline_contract()->pipeline_depth,
         {
             {PTO_PIPELINE_TASK_ARGS, PTO_PIPELINE_DELIVERED, sizeof(ChipStorageTaskArgs)},
             {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_SCRATCH, sizes.total_heap},

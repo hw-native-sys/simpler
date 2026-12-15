@@ -91,6 +91,9 @@ from multiprocessing.shared_memory import SharedMemory
 from typing import Any, NamedTuple, NoReturn, cast
 
 import cloudpickle
+from _task_interface import (
+    _DEFAULT_RUN_RESOURCE_SETS as _BOOTSTRAP_SETS,
+)
 from _task_interface import (  # pyright: ignore[reportMissingImports]
     HOST_STRACE_ENABLED,
     MAX_REGISTERED_CALLABLE_IDS,
@@ -323,6 +326,7 @@ from .remote_l3_protocol import HOST_TCP_TRANSPORT_PROFILE, MAX_INLINE_PAYLOAD_B
 from .startup_artifacts import StartupArtifactSpec
 from .startup_preparation import NodeStartupHook, normalize_startup_artifacts, normalize_startup_hooks
 from .task_interface import (
+    _AUTOMATIC_IDENTITY_DIRECTORY_SETS,
     MAILBOX_ARGS_CAPACITY,
     MAILBOX_ERROR_DEFERRED,
     MAILBOX_ERROR_MSG_SIZE,
@@ -670,105 +674,6 @@ def _local_run_resource_set_count(pipeline_depth: int) -> int:
     if pipeline_depth < 1:
         raise ValueError("a chip worker must grant at least one run-resource set")
     return int(pipeline_depth)
-
-
-# `Orchestrator::configure_pipeline_depth` takes the budget as a uint32_t.
-_UINT32_MAX = 2**32 - 1
-
-# What a Worker requests when `pipeline_depth` is unset. Two is what every backend granted before
-# the key existed, so an unconfigured Worker keeps today's capacity and commits no third set —
-# raising a runtime's published maximum must not move this.
-_DEFAULT_PIPELINE_DEPTH_REQUEST = 2
-# Each identity occupies a mailbox table entry. Its device storage is acquired
-# when a run prepares on the endpoint.
-_AUTOMATIC_IDENTITY_DIRECTORY_SETS = max(
-    _DEFAULT_PIPELINE_DEPTH_REQUEST,
-    (64 * 1024) // MAILBOX_RUN_ENTRY_STRIDE - MAILBOX_REQUEST_FRAMES,
-)
-
-
-def _validated_pending_run_depth(config: dict, level: int) -> int:
-    """This Worker's `pending_run_depth`, validated before any startup side effect.
-
-    A level < 3 Worker owns no admission FIFO — its runs are the chip child's — so the key is
-    refused there rather than silently ignored.
-    """
-    if "pending_run_depth" not in config:
-        return 0
-    value = config["pending_run_depth"]
-    if level < 3:
-        raise ValueError(f"Worker pending_run_depth requires a level >= 3 Worker, got level {level}")
-    # bool is an int subclass, and True would silently mean depth one.
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"Worker pending_run_depth must be an int, got {type(value).__name__}")
-    if value < 0:
-        raise ValueError(f"Worker pending_run_depth must be >= 0, got {value}")
-    if value > _UINT32_MAX:
-        raise ValueError(f"Worker pending_run_depth must be <= {_UINT32_MAX}, got {value}")
-    return value
-
-
-def _validated_launch_depth(config: dict, level: int) -> int:
-    """This Worker's ``launch_depth``, validated before any startup side effect.
-
-    The L3+ admission FIFO owns this explicit limit. Direct L2 Workers do
-    not take a user setting. On A2/A3 a borrowed L2 context requests its
-    native resource depth during initialization. At either level the chip
-    lane orders eligible successors by whole-operator completion events.
-    """
-    if "launch_depth" not in config:
-        return 1
-    value = config["launch_depth"]
-    if level < 3:
-        raise ValueError(f"Worker launch_depth requires a level >= 3 Worker, got level {level}")
-    # bool is an int subclass, and True would silently mean depth one.
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"Worker launch_depth must be an int, got {type(value).__name__}")
-    if value < 1:
-        raise ValueError(f"Worker launch_depth must be >= 1, got {value}")
-    return value
-
-
-def _validated_pipeline_depth(config: dict, level: int) -> int:
-    """How many native run-resource sets this Worker requests, validated before any side effect.
-
-    This count bounds concurrent runs and is carried across the C++ uint32 ABI. It is not a byte
-    budget for the resources each set may allocate. The default remains two; a larger request is
-    honoured only where the child publishes support for it, and is refused rather than silently
-    reduced.
-
-    Mailbox tables, runner tables and native run storage are sized to the grant during startup.
-    Device workspace bytes have a separate budget and allocation path.
-    """
-    if "pipeline_depth" not in config:
-        return _DEFAULT_PIPELINE_DEPTH_REQUEST
-    value = config["pipeline_depth"]
-    if level < 3:
-        raise ValueError(f"Worker pipeline_depth requires a level >= 3 Worker, got level {level}")
-    # bool is an int subclass, and True would silently mean depth one.
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"Worker pipeline_depth must be an int, got {type(value).__name__}")
-    if value < 1:
-        raise ValueError(f"Worker pipeline_depth must be >= 1, got {value}")
-    if value > _UINT32_MAX:
-        raise ValueError(f"Worker pipeline_depth must be <= {_UINT32_MAX}, got {value}")
-    return value
-
-
-def _validated_run_depths(config: dict, level: int) -> tuple[int, int, int]:
-    """This Worker's three run budgets, ``(pipeline_depth, pending_run_depth, launch_depth)``.
-
-    All are validated before any startup side effect, and all are refused on a Worker below the
-    admission FIFO. They bound different things, and they are ordered: how many native resource
-    sets are requested, how many runs may be admitted into the logical FIFO, and how many of those
-    may have device work launched at once. The last is additionally clamped to the capacity the
-    children actually grant.
-    """
-    return (
-        _validated_pipeline_depth(config, level),
-        _validated_pending_run_depth(config, level),
-        _validated_launch_depth(config, level),
-    )
 
 
 def _shm_name(token: str, suffix: str):
@@ -4977,9 +4882,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     enable_sdma: bool = False,
     chip_rank: int | None = None,
     chip_count: int = 0,
-    launch_depth: int = 1,
     collect_across_runs: bool = False,
-    pipeline_depth_request: int = 0,
     disable_pgo: bool = False,
     automatic_admission: bool = False,
     fork_inherited: bool = True,
@@ -5005,11 +4908,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     reports_admissible_sets = False
     try:
         cw = _ChipWorker() if device_group is None else _ChipWorker._for_device_group(*device_group)
-        # Before init: the backend's own capability is only known once init binds the runtime, and
-        # `ChipWorker.launch_depth` is where the request and that capability meet.
-        if launch_depth > 1:
-            cw.configure_launch_depth(launch_depth)
-        _initialize_chip_runtime(
+        reports_admissible_sets = _initialize_chip_runtime(
             cw,
             device_id,
             bins,
@@ -5017,21 +4916,9 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
             prewarm_config=prewarm_config,
             enable_sdma=enable_sdma,
             collect_across_runs=collect_across_runs,
-            # Before prewarm, which commits one set's storage per slot: the granted count has to
-            # be decided while nothing has been built against the old one. The parent reads back
-            # what was granted after INIT_READY and cannot change it.
-            requested_pipeline_depth=pipeline_depth_request,
+            automatic_admission=automatic_admission,
             disable_pgo=disable_pgo,
         )
-        if automatic_admission:
-            # After init, which is what binds the runtime and installs the
-            # workspace owner this measures against, and before any run. A
-            # backend that cannot size itself — a module without the entry —
-            # answers False, and the endpoint then admits exactly what it was
-            # granted, which is what it did before. The answer decides whether
-            # this child reports a figure at all: an endpoint that does not
-            # measure itself has nothing to publish.
-            reports_admissible_sets = bool(cw._enable_automatic_admission())  # noqa: SLF001 -- no public equivalent
     except Exception as e:
         _tb.print_exc()
         # Publish the cause into the mailbox and flag INIT_FAILED so the
@@ -6687,6 +6574,12 @@ class Worker:
             or config.get("runtime") != "host_build_graph"
         ):
             raise ValueError("disable_pgo=True requires an A5 host_build_graph Worker at level 2 or 3")
+        for removed in ("pipeline_depth", "pending_run_depth", "launch_depth"):
+            if removed in config:
+                raise TypeError(
+                    f"Worker.{removed} was removed. Omit it to use resource-based admission. "
+                    "For serial execution, wait for each run before submitting the next."
+                )
         self._disable_pgo = disable_pgo
         controller_host = config.pop("controller_host", None)
         if "remote_devices" in config:
@@ -6798,22 +6691,8 @@ class Worker:
         self._startup_timeout_s = float(config.get("startup_timeout_s", _STARTUP_TIMEOUT_S))
         if not (self._startup_timeout_s > 0 and math.isfinite(self._startup_timeout_s)):
             raise ValueError("Worker startup_timeout_s must be a positive finite number of seconds")
-        # `pending_run_depth` bounds physically unretired runs in this Worker's admission FIFO; 0
-        # derives the bound from the negotiated direct-chip pipeline depth. That cap is a run
-        # count: it is not a memory budget, and a terminal run whose RunHandle is unreleased does
-        # not occupy it. `launch_depth` bounds how many of those runs may have their device work
-        # launched at once; 1 keeps a successor's work off the device until its predecessor physically retires.
-        self._pipeline_depth_request, self._pending_run_depth, self._launch_depth = _validated_run_depths(
-            config, int(level)
-        )
-        self._pipeline_depth_requested_explicitly = "pipeline_depth" in config
-        # The grant every mailbox this Worker creates is sized for. A region holds
-        # one control frame, a fixed pool of request frames, and one run-state
-        # entry per run a child could be asked to hold plus the hand-offs in
-        # flight. Sized from the request because the grant is a child's answer
-        # and never exceeds it, so a region sized here always reaches whatever
-        # that child then publishes.
-        self._mailbox_granted_sets = int(self._pipeline_depth_request)
+        # The parent allocates the mailbox before the child publishes its grant.
+        self._mailbox_granted_sets = _BOOTSTRAP_SETS
         # Per-startup bookkeeping consumed by the rollback path: PIDs the barrier
         # already reaped (must not be re-SIGKILLed — the PID may be reused) and
         # PIDs that reached their serve loop (READY → asked to close gracefully
@@ -7058,11 +6937,6 @@ class Worker:
         device_ips: Sequence[str | None] | None = None,
         python_executable: str | None = None,
     ) -> None:
-        if self._pipeline_depth_request > _DEFAULT_PIPELINE_DEPTH_REQUEST:
-            raise ValueError(
-                f"Direct MPI supports pipeline_depth up to {_DEFAULT_PIPELINE_DEPTH_REQUEST}; "
-                f"got {self._pipeline_depth_request}"
-            )
         config = self._config.copy()
         config.setdefault("startup_timeout_s", self._startup_timeout_s)
         launch_options = {} if self._l4_mpi_deployment is None else {"l4_deployment": self._l4_mpi_deployment}
@@ -10896,9 +10770,6 @@ class Worker:
         workspace_budget = self._validated_workspace_budget(platform)
         self._chip_worker = _ChipWorker()
         assert self._chip_worker is not None
-        if platform == "a2a3" and borrowed_context_generation is not None:
-            # Native admission checks the resource grant and both runs' storage borrows.
-            self._chip_worker.configure_launch_depth(self._pipeline_depth_request)
         if platform == "a5":
             device_id = int(device_id)
             # The binding accepts a C++ int, and native init rejects negatives before loading CANN.
@@ -10918,6 +10789,7 @@ class Worker:
             enable_sdma=bool(self._config.get("enable_sdma", False)),
             collect_across_runs=bool(self._config.get("collect_across_runs", False)),
             workspace_budget_bytes=workspace_budget,
+            automatic_admission=platform in ("a2a3", "a5"),
             borrowed_context_generation=borrowed_context_generation,
             disable_pgo=self._disable_pgo,
         )
@@ -10980,7 +10852,7 @@ class Worker:
         #    for the two numbers: the region is sized to the count the children
         #    are asked for, which is what keeps "a grant can never exceed the
         #    request" true.
-        self._mailbox_granted_sets = self._requested_chip_pipeline_depth()
+        self._mailbox_granted_sets = self._chip_directory_size()
         mailbox_bytes = mailbox_size(self._mailbox_granted_sets)
         for i in range(0 if self._mpi_subworker_specs else n_sub):
             shm = SharedMemory(create=True, size=mailbox_bytes, name=_shm_name(self._shm_token, f"sub-{i}"))
@@ -11119,9 +10991,7 @@ class Worker:
         if self._is_startup_root:
             self._startup_group_leader_pids.add(pid)
 
-    def _launch_chip_process(
-        self, idx, dev_id, identity_snapshot, chip_log_level, chip_pipeline_depth_request, deadline
-    ) -> int:
+    def _launch_chip_process(self, idx, dev_id, identity_snapshot, chip_log_level, deadline) -> int:
         if self._exec_chip:
             from .chip_process import launch_chip  # noqa: PLC0415
 
@@ -11131,7 +11001,6 @@ class Worker:
                 dev_id,
                 identity_snapshot,
                 chip_log_level,
-                chip_pipeline_depth_request,
                 deadline,
             )
         return os.fork()
@@ -11152,16 +11021,7 @@ class Worker:
         device_ids = tuple(self._config.get("device_ids", ()))
         n_sub = self._config.get("num_sub_workers", 0)
         deadline = self._startup_deadline
-        # The default request, not the ceiling: a route with no local chip child never reaches a
-        # grant, so this value is what its orchestrator is configured with. Raising the layout
-        # ceiling must not hand such a route a capacity no child ever granted.
-        direct_chip_pipeline_depth = (
-            self._pipeline_depth_request if self._owned_mpi_launch is not None else _DEFAULT_PIPELINE_DEPTH_REQUEST
-        )
-        # Resolved here, before any fork: an explicit request this configuration cannot serve is
-        # refused while nothing has been committed, rather than inside a child that has already
-        # begun building pools.
-        chip_pipeline_depth_request = self._requested_chip_pipeline_depth()
+        direct_chip_pipeline_depth = _BOOTSTRAP_SETS
         global_nodes = self._resolved_global_nodes() if self.level >= 4 else {}
 
         # Freeze the startup registry snapshot. init() already holds the epoch in
@@ -11268,7 +11128,6 @@ class Worker:
                     dev_id,
                     identity_snapshot,
                     chip_log_level,
-                    chip_pipeline_depth_request,
                     deadline,
                 )
                 if pid == 0:
@@ -11306,13 +11165,7 @@ class Worker:
                             device_group=device_group,
                             chip_rank=idx,
                             chip_count=len(device_ids),
-                            launch_depth=(
-                                chip_pipeline_depth_request
-                                if self._automatic_admission_requested
-                                else self._launch_depth
-                            ),
                             collect_across_runs=bool(self._config.get("collect_across_runs", False)),
-                            pipeline_depth_request=chip_pipeline_depth_request,
                             disable_pgo=self._disable_pgo,
                             automatic_admission=self._automatic_admission_requested,
                         )
@@ -11439,16 +11292,10 @@ class Worker:
         # descriptors. Register PROCESS-mode workers via the unified mailbox.
         dw = self._worker
         assert dw is not None
-        # Every direct chip must be able to serve a leased slot. An automatic
-        # Worker uses their common grant for its FIFO and launch window until
-        # the endpoints report the capacity measured during execution.
+        # A lease must be valid on every endpoint. Subsequent resource reports
+        # can reduce admission without invalidating any outstanding leases.
         common_grant = min([direct_chip_pipeline_depth, *self._chip_run_resource_set_counts])
-        if self._automatic_admission_requested:
-            dw.configure_pipeline_depth(common_grant, 0, common_grant)
-        else:
-            dw.configure_pipeline_depth(
-                direct_chip_pipeline_depth, self._pending_run_depth, min(self._launch_depth, common_grant)
-            )
+        dw.configure_pipeline_depth(common_grant)
 
         # Register chip workers as NEXT_LEVEL (L3). The child pid lets the C++
         # endpoint fail a dispatch whose child died instead of spinning on a
@@ -15127,7 +14974,7 @@ class Worker:
     def register_device_storage(
         self, owner: object, *, address: int, nbytes: int, access: AccessMode = AccessMode.READWRITE
     ) -> Buffer:
-        """Retain a native allocation owner on a borrowed direct L2 A2/A3 Worker.
+        """Retain a native allocation owner on a borrowed direct L2 Worker.
 
         Pass a simpler.NativeStorage capsule for the entire allocation, not a
         Tensor view. Close the returned source after the last proven use.
@@ -17075,40 +16922,25 @@ class Worker:
         ``caller_stream``: Direct L2 RTS stream handle, required for a borrowed
         environment. Successful submit enqueues the caller exit dependency before
         returning. The caller keeps the stream and external allocations alive through
-        explicit wait or close. A borrowed A2/A3 L2 Worker can enqueue a
+        explicit wait or close. A direct L2 Worker can enqueue a
         successor before its predecessor completes when the runtime has spare
         capacity and all device spans are covered by native borrows. The
         device executes the two runs in order. Use ``register_device_storage``
-        for externally owned allocations.
+        for externally owned allocations in a borrowed context.
 
         Graph recording uses ``prepare_submission`` with
         a framework adapter that retains the original run through its last model use.
 
-        Graph construction remains serialized. A local L3 Worker that owns its
-        startup and uses an onboard a2a3/a5 host_build_graph or
-        tensormap_and_ringbuffer backend automatically sizes admission when
-        ``pipeline_depth``, ``pending_run_depth``, ``launch_depth`` and
-        ``workspace_budget_bytes`` are all omitted. The first batch uses the
-        smallest pipeline and run-resource grant across direct chips. Native
-        preparation acquires device storage for each run. As runs retire,
-        endpoint capacity reports adjust the window for subsequent submissions.
+        Graph construction remains serialized. Direct L2 and local L3 roots
+        on A2/A3 and A5 acquire workspace as runs prepare. On L3 the smallest
+        grant across direct chips bounds the initial FIFO. Subsequent resource
+        reports adjust admission as runs retire. Endpoints without workspace
+        feedback use their native grant.
 
-        Supplying any of those controls selects explicit behavior. The
-        negotiated ``pipeline_depth`` bounds native slots; ``pending_run_depth``
-        bounds execution admission (zero derives it from the native grant).
-        ``launch_depth`` defaults to one and bounds early device enqueue.
-        Explicit requests remain subject to backend and topology validation;
-        nested, remote, MPI and simulated workers retain their existing
-        negotiated behavior rather than using local automatic resource proof.
-
-        Admission is separate from reaching the device. Automatic mode derives
-        its launch ceiling from the backend capability and resource-set grant;
-        explicit mode needs ``launch_depth`` above one for early enqueue. Both
-        require runtime support and compatible runs for joined launch. Device
-        execution remains ordered one whole operator at a time. A run must not
-        depend on a later Python graph callback entering while admission is
-        full. Completion and cleanup
-        stay attached to each handle.
+        Compatible runs may enqueue early when the backend can order them.
+        Device execution remains ordered one whole operator at a time. A run
+        must not depend on a later Python graph callback entering while admission
+        is full. Completion and cleanup stay attached to each handle.
         """
         submit_options = {}
         if caller_stream is not None:
@@ -17414,26 +17246,13 @@ class Worker:
                 held.discard(id(self))
 
     def _granted_chip_pipeline_depth(self, per_child: list[int]) -> int:
-        """The native resource-set count every chip child granted, or a startup failure.
-
-        Each child publishes what it granted before it signalled readiness, having sized its
-        native pools to that number ahead of prewarm. This side takes the smallest and refuses to
-        continue when an explicit request is larger: nothing here can resize those pools, so a
-        caller who asked for three runs in flight would otherwise get two with no way to tell.
-        """
+        """Validate chip grants against the identity directory shared with every child."""
         if any(depth <= 0 or depth > self._mailbox_granted_sets for depth in per_child):
             raise RuntimeError(
                 f"chip worker published invalid pipeline depths: {per_child}; this Worker requested "
                 f"{self._mailbox_granted_sets} and a grant can never exceed the request"
             )
-        granted = min(per_child)
-        if self._pipeline_depth_requested_explicitly and granted < self._pipeline_depth_request:
-            raise RuntimeError(
-                f"Worker pipeline_depth={self._pipeline_depth_request} was requested, but this configuration grants "
-                f"{granted} (platform={self._config.get('platform')}, runtime={self._config.get('runtime')}, "
-                f"per-child grants={per_child})"
-            )
-        return granted
+        return min(per_child)
 
     def _read_chip_startup_grants(self) -> tuple[list[int], list[int], set[int]]:
         """Read each chip child's depth, run-resource grant and memory capability.
@@ -17472,94 +17291,20 @@ class Worker:
             )
         return list(per_child)
 
-    def _pipeline_depth_scope_refusal(self) -> str | None:
-        """Why this Worker cannot carry a larger capacity request, or None when it can.
-
-        What remains is a question about who owns the admission FIFO, not about which backend can
-        serve how many sets. Every runtime declares no limit of its own, every per-run resource is
-        built to the grant at startup, and each endpoint's mailbox is sized to the request — so the
-        platform, the runtime, the number of local endpoints and the presence of sub-workers no
-        longer decide what can be granted.
-
-        This gate decides only whether the larger request is *carried* to the child. Whether the
-        child could serve it is a separate answer, and an explicit request is never silently
-        reduced: `_granted_chip_pipeline_depth` compares the grant against the explicit request
-        and fails startup when the child granted fewer.
-
-        Being a *root* is a property of this Worker's own startup, not of its level. A level-3
-        Worker is a legal child of a level-4 parent, and a remote or MPI session initializes the
-        inner Worker it hosts the same way a parent does — both reach `init()` with a startup
-        deadline, which is exactly what `_is_startup_root` records. So the level test alone does
-        not establish the shape; the two tests below are what do, and they are read after `init()`
-        has decided this Worker's role. It is the same question
-        :meth:`_chip_children_manage_workspace` asks, for the same reason: what a caller of this
-        Worker can act on depends on whether this Worker's startup is its own.
-        """
-        if self._topology_parent is not None:
-            return "this Worker is attached to a parent Worker, so it is not the root of its tree"
-        if not self._is_startup_root:
-            return "this Worker is initialized by another startup, so it is not the root of its tree"
-        if int(self.level) != 3:
-            return f"level {int(self.level)} is not the level-3 root this capacity is negotiated for"
-        return None
-
     @property
     def _automatic_admission_requested(self) -> bool:
-        """Whether this Worker lets its endpoints size their own run concurrency.
+        """A local L3 startup root owns the FIFO its chip endpoints report to."""
+        return (
+            self.level == 3
+            and self._topology_parent is None
+            and self._is_startup_root
+            and self._owned_mpi_launch is None
+            and bool(self._config.get("device_ids"))
+            and self._config.get("platform") in ("a2a3", "a5")
+        )
 
-        The default for a Worker that configured none of the capacity knobs and owns its own
-        admission. Every other shape keeps exactly what it does today, and each exclusion is a
-        fact about who decides, not a preference:
-
-        * an explicit ``pipeline_depth``, ``pending_run_depth`` or ``launch_depth`` is a caller
-          who has already decided, and a derived capacity would override that decision;
-        * an explicit ``workspace_budget_bytes`` is a caller who has decided the byte policy too;
-        * a Worker that is not the root of its own startup — nested under a parent, or hosted by a
-          remote or MPI session — does not own the admission its endpoints would be reporting to;
-        * a level other than 3, or a root without local devices, has no chip endpoints to measure;
-        * a simulated platform has no workspace owner to measure against.
-
-        The simulated exclusion is decided here and not inside the endpoint, because this answer
-        sizes the mailbox entry table and seeds the FIFO bound *before* any child reports
-        anything. A simulated endpoint would be granted the whole identity directory, and then —
-        having no ledger to prove a set with — would report that grant back as what it can hold.
-        """
-        if self._pipeline_depth_scope_refusal() is not None:
-            return False
-        if self._pipeline_depth_requested_explicitly:
-            return False
-        if not self._config.get("device_ids"):
-            return False
-        if str(self._config.get("platform", "")).endswith("sim"):
-            return False
-        return not any(key in self._config for key in ("pending_run_depth", "launch_depth", "workspace_budget_bytes"))
-
-    def _requested_chip_pipeline_depth(self) -> int:
-        """The capacity this Worker asks each chip child for.
-
-        A request above the default is carried wherever this Worker owns its own admission;
-        anywhere else the child is asked for the default, so it grants exactly what it always did.
-        An explicit request outside that scope is refused rather than quietly reduced — the caller
-        is told at startup, before any set is committed.
-
-        Automatic admission requests the identity directory. The startup grant
-        bounds the first batch. Each run acquires its device resources at prepare.
-        """
-        if self._automatic_admission_requested:
-            return _AUTOMATIC_IDENTITY_DIRECTORY_SETS
-        requested = int(self._pipeline_depth_request)
-        if requested <= _DEFAULT_PIPELINE_DEPTH_REQUEST:
-            return requested
-        refusal = self._pipeline_depth_scope_refusal()
-        if refusal is None:
-            return requested
-        if self._pipeline_depth_requested_explicitly:
-            raise RuntimeError(
-                f"Worker pipeline_depth={requested} is not supported by this configuration: {refusal}. "
-                f"A capacity above the default of {_DEFAULT_PIPELINE_DEPTH_REQUEST} is negotiated by the "
-                f"level-3 Worker that is the root of its own startup."
-            )
-        return _DEFAULT_PIPELINE_DEPTH_REQUEST
+    def _chip_directory_size(self) -> int:
+        return _AUTOMATIC_IDENTITY_DIRECTORY_SETS if self._automatic_admission_requested else _BOOTSTRAP_SETS
 
     def _cleanup_bearing_predecessor(self) -> RunHandle | None:
         """A live handle whose ordered cleanup must finish before admission.
@@ -18263,13 +18008,11 @@ class Worker:
     def run_stream_set_create_count(self) -> int:
         """L2 only: number of AICore run streams the runner has created.
 
-        One AICPU + AICore pair serves every run for the runner's lifetime. The
-        AICPU stream persists; the AICore stream is recreated when a new code
-        upload makes it stale, and destroyed when an unproven completion retires
-        it, so this advances per publication or unproven retirement rather than
-        once per run or per pipeline slot. Returns 0 on non-L2 workers and on
-        platforms whose runs use the persistent bootstrap stream pair
-        (simulation, a5).
+        On A2/A3, a joinable Program run can keep an exclusive pair
+        until observation. The count advances when the pool creates a pair
+        or replaces a stale or unproven AICore stream. Reusing a pair leaves
+        the count unchanged. Non-L2 workers and platforms that use the
+        persistent bootstrap pair (simulation, A5) report zero.
         """
         if self.level != 2 or self._chip_worker is None:
             return 0

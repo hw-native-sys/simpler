@@ -162,7 +162,7 @@ struct ChipSwimlaneModule {
      * refuse — `cut_arm` returning -1 downgrades that run to `CutUnknown` —
      * so the two counts are kept equal rather than tuned.
      */
-    static constexpr size_t kMaxOpenEpochs = 3;
+    static constexpr size_t kMaxOpenEpochs = simpler::dfx::runs::kMaxSwimlaneOpenEpochs;
     static constexpr size_t kMaxCutSlots = kMaxOpenEpochs;
 
     /**

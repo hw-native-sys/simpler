@@ -151,7 +151,7 @@ def _subworker_main(bootstrap_fd: int, tracker_fd: int) -> None:
     )
 
 
-def launch_chip(worker, index, device_id, snapshots, log_level, requested_depth, deadline) -> int:
+def launch_chip(worker, index, device_id, snapshots, log_level, deadline) -> int:
     """Pass owned bootstrap data and heap fds; never create a second child reaper."""
     from .comm_endpoints import DEVICE_AICORE, DEVICE_AICPU  # noqa: PLC0415
     from .task_interface import _bind_host_log_session_directory  # noqa: PLC0415
@@ -176,9 +176,7 @@ def launch_chip(worker, index, device_id, snapshots, log_level, requested_depth,
         log_level=log_level,
         host_log_directory=_bind_host_log_session_directory(),
         chip_rank=index,
-        launch_depth=requested_depth if worker._automatic_admission_requested else worker._launch_depth,
         collect_across_runs=bool(worker._config.get("collect_across_runs", False)),
-        pipeline_depth_request=requested_depth,
         automatic_admission=worker._automatic_admission_requested,
         shared_heap_files=worker._shared_heap_files,
         parent_pid=os.getpid(),
@@ -272,9 +270,7 @@ def _main(bootstrap_fd: int, tracker_fd: int, startup_fd: int) -> None:
             prewarm_config=_unpack_config(data["prewarm_config"]),
             enable_sdma=data["enable_sdma"],
             chip_rank=data["chip_rank"],
-            launch_depth=data["launch_depth"],
             collect_across_runs=data["collect_across_runs"],
-            pipeline_depth_request=data["pipeline_depth_request"],
             automatic_admission=data["automatic_admission"],
             fork_inherited=False,
             expected_parent_pid=data["parent_pid"],

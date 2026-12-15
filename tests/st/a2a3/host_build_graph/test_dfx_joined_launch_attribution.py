@@ -90,6 +90,7 @@ from simpler.task_interface import DataType, TaskArgs, Tensor, TensorArgType, Te
 from simpler_setup import SceneTestCase, scene_test
 from simpler_setup.tools.dfx_output import execution_prefix
 from simpler_setup.tools.strace_timing import parse_spans
+from tests.st.admission_probes import wait_for_first_release
 
 #: The payload that keeps a run on the device long enough for its successor to be offered beside
 #: it, with the chain and the spin this tree's own early-enqueue suite uses.
@@ -102,7 +103,7 @@ _SPIN_ITERS = 200_000_000
 #: What each run of a pair fills its two inputs with — `value` and `value + 1`. No two runs share
 #: one, so a record holding the other run's value is the two collections crossing in one artifact.
 _PAIR_INPUT_VALUES = (5.0, 11.0)
-#: Six runs exceed the two execution slots and the PMU unpublished-output table.
+#: Six runs exercise slot reuse and the PMU unpublished-output table.
 _REFILL_INPUT_VALUES = (5.0, 11.0, 17.0, 23.0, 29.0, 35.0)
 
 SIZE = 128 * 128
@@ -512,10 +513,7 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
         ],
     }
 
-    #: `launch_depth=2` authorizes a successor beside its predecessor; the retained mode the
-    #: capability *is* comes from the class's own `collect_across_runs`. The control varies the
-    #: diagnostics and keeps both runs, so what it controls for is the diagnostics rather than the
-    #: depth or the mode.
+    # Retain the diagnostics of both runs while varying only the collector settings.
     CASES = [
         {
             "name": "agreeing_pair",
@@ -524,7 +522,6 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
             "config": {
                 "device_count": 1,
                 "num_sub_workers": 0,
-                "launch_depth": 2,
             },
         },
     ]
@@ -679,7 +676,10 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
 
             # Submission uses physical execution credit. A strong wait here would also
             # observe already queued successors on their shared streams and serialize refill.
-            for buffers, _tensors, _prefix, config in prepared:
+            for index, (buffers, _tensors, _prefix, config) in enumerate(prepared):
+                if index == 2:
+                    # Refill the first released slot with the second run still in flight.
+                    wait_for_first_release(worker, handles[0])
                 handles.append(self._submit(worker, buffers, config, 0 if simulated else _SPIN_ITERS))
             self._drain(handles)
             for index, (_buffers, tensors, _prefix, _config) in enumerate(prepared):
