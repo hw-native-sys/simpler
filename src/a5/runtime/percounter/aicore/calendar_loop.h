@@ -2129,6 +2129,12 @@ inline __aicore__ bool percounter_calendar_execute_lane(
                 failed)
                 return false;
         }
+        // One circular pass after the last local row and cooperative handoff.
+        // A ticket that is still blocked remains the responsibility of its home row.
+        if (pool && row_count && !boundaries.count) {
+            if (!percounter_calendar_help_range(cfg, image, bytes, *pool, cursor)) return false;
+            if (cursor && !percounter_calendar_help_range(cfg, image, bytes, *pool, 0, cursor)) return false;
+        }
     }
     if (!percounter_calendar_wait_exit(cfg, image, bytes, lane.exit_wait_offset, lane.exit_wait_count)) return false;
     if (boundaries.received != boundaries.count) {

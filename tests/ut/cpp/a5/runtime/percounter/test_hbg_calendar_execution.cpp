@@ -1766,6 +1766,108 @@ TEST_F(CalendarDeferTest, ClaimedBlockRetiresAtItsOriginalCalendarRow) {
     EXPECT_EQ(gate.calls.load(), 1U);
 }
 
+TEST_F(CalendarDeferTest, RetiredVectorsHelpAfterCooperativeHandoff) {
+    for (bool mixed : {false, true}) {
+        SCOPED_TRACE(mixed);
+        struct Program {
+            CalendarRangeHeader header;
+            CalendarExecutionRow home, ticket;
+            CalendarDispatch local, cooperative, ordinary;
+            CalendarLane pool;
+            CalendarBlockClaim claim;
+            CalendarMixPool mix;
+            CalendarMixTicket mix_ticket;
+            uint64_t initialized[6];
+            CalendarCohortPool cohort;
+            CalendarCohort group;
+            CalendarCohortBlock blocks[2];
+            uint32_t home_claim, ticket_offset, group_offset;
+        } p{};
+        struct Seen {
+            std::atomic<unsigned> roles{0}, calls{0};
+            std::atomic<bool> release{false};
+        } seen;
+        DispatchPayload args{};
+        args.args[0] = reinterpret_cast<uint64_t>(&seen);
+        p.local.args_address = p.cooperative.args_address = p.ordinary.args_address =
+            reinterpret_cast<uint64_t>(&args);
+        p.local.kernel_entry = reinterpret_cast<uint64_t>(+[](int64_t *) {});
+        p.cooperative.kernel_entry = reinterpret_cast<uint64_t>(+[](int64_t *argv) {
+            auto &s = *reinterpret_cast<Seen *>(argv[0]);
+            const auto role = cohort_executor->cluster_lane;
+            s.roles.fetch_or(1U << role);
+            if (role == 1) {
+                while (!s.release.load())
+                    std::this_thread::yield();
+            }
+        });
+        p.ordinary.kernel_entry = reinterpret_cast<uint64_t>(+[](int64_t *argv) {
+            auto &s = *reinterpret_cast<Seen *>(argv[0]);
+            EXPECT_EQ(cohort_executor->cluster_lane, 2);
+            EXPECT_NE(s.roles.load() & (1U << 2), 0U);
+            ++s.calls;
+        });
+        p.home = {offsetof(Program, local), 0, 0, 1, 0, 1};
+        p.ticket = {offsetof(Program, ordinary), 0, 0, 1, 0, 1};
+        p.ticket_offset = offsetof(Program, claim);
+        p.pool.row_count = 1;
+        p.pool.rows_offset = offsetof(Program, ticket);
+        p.pool.claim_offsets_offset = offsetof(Program, ticket_offset);
+        p.mix = {offsetof(Program, mix_ticket), 1, offsetof(Program, initialized)};
+        p.mix_ticket.mask = 6;
+        p.mix_ticket.blocks = 1;
+        p.mix_ticket.dispatch[1] = p.mix_ticket.dispatch[2] = offsetof(Program, cooperative);
+        p.group_offset = offsetof(Program, group);
+        p.cohort = {offsetof(Program, group_offset), 1};
+        p.group.width = 2;
+        p.group.blocks_offset = offsetof(Program, blocks);
+        for (auto &block : p.blocks)
+            block = {0, p.group_offset, offsetof(Program, cooperative), 0};
+
+        CalendarLane lane{};
+        lane.rows_offset = offsetof(Program, home);
+        lane.row_count = lane.business_end = 1;
+        lane.claim_offsets_offset = offsetof(Program, home_claim);
+        lane.helper_range_offset = offsetof(Program, pool);
+        if (mixed)
+            lane.mix_pool_offset = offsetof(Program, mix);
+        else
+            lane.cohort_pool_offset = offsetof(Program, cohort);
+        PercounterSsbufRegion region{};
+        std::thread workers[2];
+        for (uint32_t role = 1; role <= 2; ++role) {
+            workers[role - 1] = std::thread([&, role] {
+                auto cfg = producer;
+                cfg.cluster_index = 1;
+                cfg.cluster_count = cfg.aiv_per_cluster = 2;
+                cfg.cluster_lane = role;
+                cfg.bind_ssbuf(&region);
+                cohort_executor = &cfg;
+                CalendarSyncState boundaries{};
+                EXPECT_TRUE((percounter_calendar_execute_lane<false, false, true, true>(
+                    cfg, reinterpret_cast<const uint8_t *>(&p), sizeof(p), lane, boundaries
+                )));
+            });
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while ((!seen.calls.load() || seen.roles.load() != 6) && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        EXPECT_EQ(seen.calls.load(), 1U);
+        EXPECT_EQ(seen.roles.load(), 6U);
+        if (!seen.calls.load() || seen.roles.load() != 6)
+            percounter_gm_store(lifecycle, AICORE_LIFECYCLE_EXIT_BIT);
+        seen.release = true;
+        for (auto &worker : workers)
+            worker.join();
+        EXPECT_EQ(seen.calls.load(), 1U);
+        EXPECT_EQ(p.claim.state, 7U);  // Worker 5 (cluster 1, AIV1) completed the ticket.
+        if (mixed)
+            EXPECT_EQ(p.mix_ticket.owner, 2U);
+        else
+            EXPECT_EQ(p.group.completed, 2U);
+    }
+}
+
 TEST_F(CalendarDeferTest, ChecksCalendarBetweenBoundedPoolBatches) {
     struct Program {
         CalendarRangeHeader header;
@@ -1788,8 +1890,10 @@ TEST_F(CalendarDeferTest, ChecksCalendarBetweenBoundedPoolBatches) {
         args[0] += 1;
         args[2] = lane.lane_context->local.block_idx;
         args[3] = lane.lane_context->local.block_num;
+        args[4] = *reinterpret_cast<uint32_t *>(args[5]);
     });
     home_args.args[1] = reinterpret_cast<int64_t>(&producer);
+    home_args.args[5] = reinterpret_cast<int64_t>(&done);
     program.home_call.args_address = reinterpret_cast<uint64_t>(&home_args);
     program.ticket_call.args_address = reinterpret_cast<uint64_t>(&ticket_args);
     program.home_call.extra_offset = program.ticket_call.extra_offset = offsetof(Program, extra);
@@ -1832,10 +1936,11 @@ TEST_F(CalendarDeferTest, ChecksCalendarBetweenBoundedPoolBatches) {
     EXPECT_EQ(home_args.args[0], 1);
     EXPECT_EQ(home_args.args[2], 0);
     EXPECT_EQ(home_args.args[3], 1);
-    EXPECT_EQ(ticket_args.args[0], 1);
+    EXPECT_EQ(home_args.args[4], 1);
+    EXPECT_EQ(ticket_args.args[0], 2);
     EXPECT_EQ(program.claims[0].state, 0U);
     EXPECT_GE(program.claims[1].state, 2U);
-    EXPECT_EQ(program.claims[2].state, 0U);
+    EXPECT_GE(program.claims[2].state, 2U);
 
     // This time the lane has reported to a MIX leader. No further ticket can be taken.
     program.home[0].mix_delta = offsetof(Program, join);
@@ -1846,7 +1951,7 @@ TEST_F(CalendarDeferTest, ChecksCalendarBetweenBoundedPoolBatches) {
     EXPECT_FALSE(run(one));
     EXPECT_EQ(region.mix.arrive[0], 1U);
     EXPECT_EQ(program.claims[1].state, 0U);
-    EXPECT_EQ(ticket_args.args[0], 1);
+    EXPECT_EQ(ticket_args.args[0], 2);
 
     // Four initial misses count as four probes. The next batch takes 4, 5, 6, then wraps to 0.
     lifecycle = done = 0;
@@ -1854,6 +1959,7 @@ TEST_F(CalendarDeferTest, ChecksCalendarBetweenBoundedPoolBatches) {
     program.pool.row_count = 7;
     program.claims[0].waits_offset = offsetof(Program, home_call) + offsetof(CalendarDispatch, inline_wait);
     for (uint32_t i = 1; i < 4; ++i) {
+        program.claims[i].state = 0;
         program.claims[i].waits_offset = offsetof(Program, blocked);
         program.claims[i].wait_count = 1;
     }
@@ -1864,15 +1970,16 @@ TEST_F(CalendarDeferTest, ChecksCalendarBetweenBoundedPoolBatches) {
     for (uint32_t i = 1; i < 4; ++i)
         EXPECT_EQ(program.claims[i].state, 0U);
 
-    // A smaller pool stops after one lap: ticket 0 becomes ready during this batch and must not be retried.
+    // Ticket 0 becomes ready during the batch. The retirement pass picks it up after the home row.
     program.pool.row_count = 3;
     done = 0;
     for (uint32_t i = 0; i < 3; ++i)
         program.claims[i].state = 0;
     program.claims[1].wait_count = program.claims[2].wait_count = 0;
     ASSERT_TRUE(run_bounded(four));
-    EXPECT_EQ(done, 2U);
-    EXPECT_EQ(program.claims[0].state, 0U);
+    EXPECT_EQ(done, 3U);
+    EXPECT_EQ(home_args.args[4], 2);
+    EXPECT_GE(program.claims[0].state, 2U);
     EXPECT_EQ(home_args.args[0], 3);
 
     // Both home rows are ready. Record the number of tickets completed when each starts.
@@ -1897,8 +2004,28 @@ TEST_F(CalendarDeferTest, ChecksCalendarBetweenBoundedPoolBatches) {
     EXPECT_EQ(home_args.args[0], 2);
     EXPECT_EQ(home_args.args[2], 0);
     EXPECT_EQ(home_args.args[3], 4);
-    EXPECT_EQ(done, 6U);
-    EXPECT_EQ(program.claims[4].state, 0U);
+    EXPECT_EQ(done, 10U);
+    EXPECT_EQ(ticket_args.args[0], 7);
+    for (const auto &claim : program.claims)
+        EXPECT_GE(claim.state, 2U);
+
+    // Worker 7 starts at ticket 1 in a three-ticket pool. Ticket 2 unlocks
+    // ticket 1, but the one retirement lap visits only 1, 2, 0.
+    lane.row_count = lane.business_end = 1;
+    program.home[0].wait_count = 0;
+    program.pool.row_count = 3;
+    for (auto &claim : program.claims)
+        claim = {};
+    program.claims[1].wait_count = 1;
+    program.claims[1].waits_offset = offsetof(Program, home_call) + offsetof(CalendarDispatch, inline_wait);
+    done = 0;
+    home_args.args[0] = ticket_args.args[0] = 0;
+    ASSERT_TRUE(run_bounded(one));
+    EXPECT_EQ(home_args.args[2], 0);
+    EXPECT_EQ(ticket_args.args[0], 2);
+    EXPECT_GE(program.claims[0].state, 2U);
+    EXPECT_EQ(program.claims[1].state, 0U);
+    EXPECT_GE(program.claims[2].state, 2U);
 }
 
 TEST_F(CalendarDeferTest, PacedWaitSeparatesExitCancellationFromInvalidMetadata) {
