@@ -2243,6 +2243,57 @@ TEST_F(HbgCalendarStorageTest, ASameSizedRunReusesItsSlotStorageAndAllocatesNoth
 }
 
 #if __has_include("scheduler/wire_types.h")
+#if __has_include("calendar_cache.h") || __has_include("host/calendar_cache.h")
+TEST_F(HbgCalendarStorageTest, FeedbackDisabledColdBindsPreserveHotOuterSignature) {
+    struct Probe {
+        std::shared_ptr<void> cache;
+        std::shared_ptr<void> structures;
+    } probe;
+    auto ops = fake_ops();
+    ops.acquire_callable_host_state = [](void *ctx, int32_t, CallableHostStateKind kind,
+                                         HostCallableStateFactory factory) {
+        auto &p = *static_cast<Probe *>(ctx);
+        auto &slot = kind == CallableHostStateKind::GraphConfigStructures ? p.structures : p.cache;
+        if (!slot) slot = factory();
+        return slot;
+    };
+
+    eps_ = {ordinary_orch_entry, capture_orch_bind};
+    const auto run_bind = [&](uint64_t scalar, CalendarFeedbackMode mode) {
+        Runtime runtime;
+        init_runtime(runtime);
+        auto cleanup = cleanup_runtime(runtime);
+        install_callable_tables(runtime);
+        api_ = HostApi(&probe, 0, RegionBanks{}, 1, &ops, HostApi::DiagnosticConfig{0, false}, nullptr, mode);
+        ChipStorageTaskArgs args;
+        args.add_scalar(scalar);
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    };
+
+    // 1. Register one hot ordinary signature via normal feedback-enabled bind.
+    ASSERT_NO_FATAL_FAILURE(run_bind(7, CalendarFeedbackMode::Background));
+    auto cache = std::static_pointer_cast<simpler::percounter::CalendarCache>(probe.cache);
+    ASSERT_NE(cache, nullptr);
+    ASSERT_EQ(cache->outer_signatures.size(), 1u);
+    EXPECT_EQ(cache->next_outer_signature_id, 1u);
+
+    // 2. Execute 130 cold binds with CalendarFeedbackMode::Disabled (standalone prepare).
+    //    None of these one-shot signatures may be interned or evict the hot signature.
+    for (uint64_t i = 0; i < simpler::percounter::CalendarCache::DEFAULT_MAX_OUTER_SIGNATURES + 2; ++i) {
+        ASSERT_NO_FATAL_FAILURE(run_bind(1000 + i, CalendarFeedbackMode::Disabled));
+    }
+    EXPECT_EQ(cache->outer_signatures.size(), 1u);
+    EXPECT_EQ(cache->next_outer_signature_id, 1u);
+
+    // 3. Re-binding the hot signature with feedback enabled still reuses ID 0.
+    ASSERT_NO_FATAL_FAILURE(run_bind(7, CalendarFeedbackMode::Background));
+    EXPECT_EQ(cache->outer_signatures.size(), 1u);
+    EXPECT_EQ(cache->next_outer_signature_id, 1u);
+}
+#endif
+
 TEST_F(HbgCalendarStorageTest, StaticOrdinaryCalendarSkipsSampleStorageAndFeedback) {
     int sample_requests = 0;
     auto ops = fake_ops();
@@ -2616,7 +2667,7 @@ TEST_F(HbgCalendarStorageTest, CalendarPgoMixedModeTwoRankGroupExchangeSucceeds)
         install_callable_tables(runtime);
         api_ = HostApi(
             &probe, 0, RegionBanks{}, 1, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
-            CalendarFeedbackMode::Disabled, mode
+            CalendarFeedbackMode::Synchronous, mode
         );
         api_.set_calendar_phase_group(&group);
         ChipStorageTaskArgs args;

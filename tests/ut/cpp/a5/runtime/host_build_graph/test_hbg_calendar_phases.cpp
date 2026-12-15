@@ -2972,7 +2972,8 @@ TEST(CalendarEvents, CohortObservationsAreScopedToTheSeedAndGroup) {
 
 TEST(CalendarEvents, CohortTrainingPublishesOnlyAfterThreeValidSamples) {
     auto cache = std::make_shared<CalendarCache>();
-    const CalendarKey key{static_cast<uint64_t>(CalendarKeyKind::OUTER), 42};
+    const uint64_t sig_id = cache->intern_outer_signature({42});
+    const CalendarKey key{static_cast<uint64_t>(CalendarKeyKind::OUTER), sig_id};
     std::vector<TaskInput> tasks(2);
     for (auto &task : tasks) {
         task.active_mask = 2;
@@ -3027,6 +3028,757 @@ TEST(CalendarEvents, CohortTrainingPublishesOnlyAfterThreeValidSamples) {
     EXPECT_EQ(costs[0].occupancy_cycles, 20U);
     EXPECT_EQ(costs[1].occupancy_cycles, 80U);
     EXPECT_EQ(costs[2].occupancy_cycles, 80U);
+}
+
+TEST(CalendarPhases, CohortBoundedAdmissionCompletes65CyclicKeysAndReclaimsStaleEntries) {
+    const auto cache = std::make_shared<CalendarCache>();
+    std::vector<TaskInput> tasks(2);
+    tasks[0].block_num = 1;
+    tasks[0].subtask_count = 1;
+    tasks[0].active_mask = 1;
+    tasks[1].core_type_index = 1;
+    tasks[1].block_num = 2;
+    tasks[1].subtask_count = 1;
+    tasks[1].active_mask = 2;
+    tasks[1].sync_start = true;
+    int32_t predecessor = 0;
+    tasks[1].fanin_count = 1;
+    tasks[1].fanin_ids = &predecessor;
+    auto baseline = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(tasks, 1, {}, baseline.get(), {.stable_mix_blocks = true}));
+    ASSERT_EQ(baseline->logical_row_by_packed.size(), 3U);
+
+    HostApiOps ops{};
+    ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
+        std::memcpy(dest, src, bytes);
+        return 0;
+    };
+    const HostApi api(nullptr, 0, 0, 1, &ops);
+
+    const auto finish_key = [&](const CalendarKey &key) {
+        CalendarTraining sample;
+        sample.cache = cache;
+        sample.key = key;
+        sample.baseline = baseline;
+        sample.cluster_count = 1;
+        sample.retain_costs = true;
+        sample.sample_group = 7;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        sample.copy_phase(phases.front());
+        std::vector<CalendarTiming> records(3);
+        const std::array<uint64_t, 3> costs{20, 80, 80};
+        for (size_t i = 0; i < records.size(); ++i) {
+            const auto row = baseline->logical_row_by_packed[i];
+            records[i].start = row == 0 ? 100 : 1000;
+            records[i].end = records[i].start + costs[row];
+        }
+        sample.finish(api, records.data());
+    };
+
+    // 65 distinct Graph bucket keys visited in fixed cyclic order with default
+    // cohort capacity (64). Wave 1 (0..63) finishes on round 3; key 64 is then
+    // admitted and finishes by round 5 without ever exceeding the 64-entry bound.
+    constexpr size_t key_count = CalendarCache::DEFAULT_MAX_COHORT_SAMPLES + 1;
+    std::vector<CalendarKey> keys;
+    keys.reserve(key_count);
+    for (size_t i = 0; i < key_count; ++i)
+        keys.push_back(make_bucket_graph_calendar_key(10, static_cast<uint64_t>(i), {1, 2}));
+
+    for (size_t round = 0; round < 5; ++round) {
+        for (const auto &key : keys) {
+            if (cache->plans.count(key) != 0) continue;
+            finish_key(key);
+            EXPECT_LE(cache->cohort_samples.size(), CalendarCache::DEFAULT_MAX_COHORT_SAMPLES);
+        }
+        if (round == 2) {
+            EXPECT_EQ(cache->plans.size(CalendarKeyKind::GRAPH_BUCKET), CalendarCache::DEFAULT_MAX_COHORT_SAMPLES);
+            EXPECT_EQ(cache->cohort_samples.size(), 1U);
+        }
+    }
+    EXPECT_EQ(cache->plans.size(CalendarKeyKind::GRAPH_BUCKET), key_count);
+    EXPECT_TRUE(cache->cohort_samples.empty());
+
+    // Abandoned keys must not pin slots forever: once cohort_stale_window finishes
+    // elapse without revisiting the oldest entry, a new key reclaims its slot and
+    // completes PGO training.
+    cache->cohort_samples.set_stale_window(CalendarKeyKind::GRAPH_BUCKET, 8);
+    for (size_t i = 0; i < CalendarCache::DEFAULT_MAX_COHORT_SAMPLES; ++i) {
+        finish_key(make_bucket_graph_calendar_key(20, static_cast<uint64_t>(i), {1, 2}));
+    }
+    ASSERT_EQ(cache->cohort_samples.size(), CalendarCache::DEFAULT_MAX_COHORT_SAMPLES);
+
+    const CalendarKey fresh_key = make_bucket_graph_calendar_key(30, 0, {1, 2});
+    // Wait until the oldest abandoned key ages past cohort_stale_window, then 3
+    // observations publish fresh_key while keeping cohort_samples bounded.
+    for (size_t attempt = 0;
+         attempt < cache->cohort_samples.stale_window(CalendarKeyKind::GRAPH_BUCKET) + CALENDAR_COHORT_SAMPLE_COUNT;
+         ++attempt) {
+        if (cache->plans.count(fresh_key) != 0) break;
+        finish_key(fresh_key);
+        EXPECT_LE(cache->cohort_samples.size(), CalendarCache::DEFAULT_MAX_COHORT_SAMPLES);
+    }
+    EXPECT_EQ(cache->plans.count(fresh_key), 1U);
+    EXPECT_EQ(cache->cohort_samples.count(fresh_key), 0U);
+}
+
+TEST(CalendarPhases, CohortPartitionedAdmissionPublishes513MixedPartitionCyclicKeys) {
+    const auto cache = std::make_shared<CalendarCache>();
+    std::vector<TaskInput> tasks(2);
+    tasks[0].block_num = 1;
+    tasks[0].subtask_count = 1;
+    tasks[0].active_mask = 1;
+    tasks[1].core_type_index = 1;
+    tasks[1].block_num = 2;
+    tasks[1].subtask_count = 1;
+    tasks[1].active_mask = 2;
+    tasks[1].sync_start = true;
+    int32_t predecessor = 0;
+    tasks[1].fanin_count = 1;
+    tasks[1].fanin_ids = &predecessor;
+    auto baseline = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(tasks, 1, {}, baseline.get(), {.stable_mix_blocks = true}));
+    ASSERT_EQ(baseline->logical_row_by_packed.size(), 3U);
+
+    HostApiOps ops{};
+    ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
+        std::memcpy(dest, src, bytes);
+        return 0;
+    };
+    const HostApi api(nullptr, 0, 0, 1, &ops);
+
+    const auto finish_key = [&](const CalendarKey &key) {
+        CalendarTraining sample;
+        sample.cache = cache;
+        sample.key = key;
+        sample.baseline = baseline;
+        sample.cluster_count = 1;
+        sample.retain_costs = true;
+        sample.sample_group = 7;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        sample.copy_phase(phases.front());
+        std::vector<CalendarTiming> records(3);
+        const std::array<uint64_t, 3> costs{20, 80, 80};
+        for (size_t i = 0; i < records.size(); ++i) {
+            const auto row = baseline->logical_row_by_packed[i];
+            records[i].start = row == 0 ? 100 : 1000;
+            records[i].end = records[i].start + costs[row];
+        }
+        sample.finish(api, records.data());
+    };
+
+    // 512 GRAPH_BUCKET keys + 1 GRAPH_ARGS key (513 total) all fit in CalendarPlanCache.
+    // Partitioned cohort epochs and stale windows ensure GRAPH_ARGS publishes on round 3
+    // and all 512 GRAPH_BUCKET keys publish progressively without starvation.
+    constexpr size_t bucket_count = CalendarPlanCache::DEFAULT_MAX_GRAPH_BUCKET;
+    std::vector<CalendarKey> bucket_keys;
+    bucket_keys.reserve(bucket_count);
+    for (size_t i = 0; i < bucket_count; ++i)
+        bucket_keys.push_back(make_bucket_graph_calendar_key(40, static_cast<uint64_t>(i), {1, 2}));
+    const CalendarKey graph_args_key{static_cast<uint64_t>(CalendarKeyKind::GRAPH_ARGS), 1, 2, 3};
+
+    const size_t waves = (bucket_count + CalendarCohortSampleCache::DEFAULT_MAX_GRAPH_BUCKET - 1) /
+                         CalendarCohortSampleCache::DEFAULT_MAX_GRAPH_BUCKET;
+    const size_t max_rounds = waves * CALENDAR_COHORT_SAMPLE_COUNT;
+    for (size_t round = 0; round < max_rounds; ++round) {
+        for (const auto &key : bucket_keys) {
+            if (cache->plans.count(key) != 0) continue;
+            finish_key(key);
+            EXPECT_LE(
+                cache->cohort_samples.size(CalendarKeyKind::GRAPH_BUCKET),
+                CalendarCohortSampleCache::DEFAULT_MAX_GRAPH_BUCKET
+            );
+        }
+        if (cache->plans.count(graph_args_key) == 0) {
+            finish_key(graph_args_key);
+            EXPECT_LE(
+                cache->cohort_samples.size(CalendarKeyKind::GRAPH_ARGS),
+                CalendarCohortSampleCache::DEFAULT_MAX_GRAPH_ARGS
+            );
+        }
+        if (round == 2) {
+            EXPECT_EQ(cache->plans.count(graph_args_key), 1U);
+            EXPECT_EQ(
+                cache->plans.size(CalendarKeyKind::GRAPH_BUCKET), CalendarCohortSampleCache::DEFAULT_MAX_GRAPH_BUCKET
+            );
+        }
+    }
+    EXPECT_EQ(cache->plans.count(graph_args_key), 1U);
+    EXPECT_EQ(cache->plans.size(CalendarKeyKind::GRAPH_BUCKET), bucket_count);
+    EXPECT_TRUE(cache->cohort_samples.empty());
+}
+
+TEST(CalendarPhases, CohortResettingKeysDoNotStarveStable65thKey) {
+    auto cache = std::make_shared<CalendarCache>();
+    std::vector<TaskInput> tasks(2);
+    tasks[0].block_num = 1;
+    tasks[0].subtask_count = 1;
+    tasks[0].active_mask = 1;
+    tasks[1].core_type_index = 1;
+    tasks[1].block_num = 2;
+    tasks[1].subtask_count = 1;
+    tasks[1].active_mask = 2;
+    tasks[1].sync_start = true;
+    int32_t predecessor = 0;
+    tasks[1].fanin_count = 1;
+    tasks[1].fanin_ids = &predecessor;
+    auto baseline = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(tasks, 1, {}, baseline.get(), {.stable_mix_blocks = true}));
+    ASSERT_EQ(baseline->logical_row_by_packed.size(), 3U);
+
+    HostApiOps ops{};
+    ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
+        std::memcpy(dest, src, bytes);
+        return 0;
+    };
+    const HostApi api(nullptr, 0, 0, 1, &ops);
+
+    const auto finish_key = [&](const CalendarKey &key, uint64_t group) {
+        CalendarTraining sample;
+        sample.cache = cache;
+        sample.key = key;
+        sample.baseline = baseline;
+        sample.cluster_count = 1;
+        sample.retain_costs = true;
+        sample.sample_group = group;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        sample.copy_phase(phases.front());
+        std::vector<CalendarTiming> records(3);
+        const std::array<uint64_t, 3> costs{20, 80, 80};
+        for (size_t i = 0; i < records.size(); ++i) {
+            const auto row = baseline->logical_row_by_packed[i];
+            records[i].start = row == 0 ? 100 : 1000;
+            records[i].end = records[i].start + costs[row];
+        }
+        sample.finish(api, records.data());
+    };
+
+    // 64 GRAPH_BUCKET keys switch comm groups every round after either 1 or 2
+    // observations (never reaching 3 consecutive observations), while the 65th
+    // bucket key always uses a fixed comm group. Resetting slots must not pin
+    // capacity and starve the stable 65th key in either cadence.
+    constexpr size_t oscillating_count = CalendarCohortSampleCache::DEFAULT_MAX_GRAPH_BUCKET;
+    std::vector<CalendarKey> oscillating_keys;
+    oscillating_keys.reserve(oscillating_count);
+    for (size_t i = 0; i < oscillating_count; ++i)
+        oscillating_keys.push_back(make_bucket_graph_calendar_key(50, static_cast<uint64_t>(i), {1, 2}));
+    const CalendarKey stable_key = make_bucket_graph_calendar_key(50, oscillating_count, {1, 2});
+
+    for (const size_t samples_per_round : {size_t{1}, size_t{2}}) {
+        SCOPED_TRACE(samples_per_round);
+        cache = std::make_shared<CalendarCache>();
+        for (size_t round = 0; round < 10; ++round) {
+            const uint64_t oscillating_group = (round % 2 == 0) ? 101ULL : 202ULL;
+            for (const auto &key : oscillating_keys) {
+                for (size_t rep = 0; rep < samples_per_round; ++rep) {
+                    finish_key(key, oscillating_group);
+                    EXPECT_LE(
+                        cache->cohort_samples.size(CalendarKeyKind::GRAPH_BUCKET),
+                        CalendarCohortSampleCache::DEFAULT_MAX_GRAPH_BUCKET
+                    );
+                }
+            }
+            if (cache->plans.count(stable_key) == 0) {
+                finish_key(stable_key, 777ULL);
+                EXPECT_LE(
+                    cache->cohort_samples.size(CalendarKeyKind::GRAPH_BUCKET),
+                    CalendarCohortSampleCache::DEFAULT_MAX_GRAPH_BUCKET
+                );
+            }
+        }
+        EXPECT_EQ(cache->plans.count(stable_key), 1U);
+        EXPECT_EQ(cache->cohort_samples.count(stable_key), 0U);
+        EXPECT_LE(
+            cache->cohort_samples.size(CalendarKeyKind::GRAPH_BUCKET),
+            CalendarCohortSampleCache::DEFAULT_MAX_GRAPH_BUCKET
+        );
+    }
+}
+
+TEST(CalendarPhases, CohortAlternatingTwoBatchesDoNotStarveDeferredStableKey) {
+    const auto cache = std::make_shared<CalendarCache>();
+    std::vector<TaskInput> tasks(2);
+    tasks[0].block_num = 1;
+    tasks[0].subtask_count = 1;
+    tasks[0].active_mask = 1;
+    tasks[1].core_type_index = 1;
+    tasks[1].block_num = 2;
+    tasks[1].subtask_count = 1;
+    tasks[1].active_mask = 2;
+    tasks[1].sync_start = true;
+    int32_t predecessor = 0;
+    tasks[1].fanin_count = 1;
+    tasks[1].fanin_ids = &predecessor;
+    auto baseline = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(tasks, 1, {}, baseline.get(), {.stable_mix_blocks = true}));
+    ASSERT_EQ(baseline->logical_row_by_packed.size(), 3U);
+
+    HostApiOps ops{};
+    ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
+        std::memcpy(dest, src, bytes);
+        return 0;
+    };
+    const HostApi api(nullptr, 0, 0, 1, &ops);
+
+    const auto finish_key = [&](const CalendarKey &key, uint64_t group) {
+        CalendarTraining sample;
+        sample.cache = cache;
+        sample.key = key;
+        sample.baseline = baseline;
+        sample.cluster_count = 1;
+        sample.retain_costs = true;
+        sample.sample_group = group;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        sample.copy_phase(phases.front());
+        std::vector<CalendarTiming> records(3);
+        const std::array<uint64_t, 3> costs{20, 80, 80};
+        for (size_t i = 0; i < records.size(); ++i) {
+            const auto row = baseline->logical_row_by_packed[i];
+            records[i].start = row == 0 ? 100 : 1000;
+            records[i].end = records[i].start + costs[row];
+        }
+        sample.finish(api, records.data());
+        EXPECT_LE(
+            cache->cohort_samples.size(CalendarKeyKind::GRAPH_BUCKET),
+            CalendarCohortSampleCache::DEFAULT_MAX_GRAPH_BUCKET
+        );
+        EXPECT_LE(
+            cache->cohort_samples.waiters_size(CalendarKeyKind::GRAPH_BUCKET),
+            CalendarCohortSampleCache::DEFAULT_MAX_WAITERS_GRAPH_BUCKET
+        );
+    };
+
+    // Two alternating batches of 64 GRAPH_BUCKET keys plus one stable key S
+    // (129 keys total, fitting within the 512-entry plan partition).
+    // Each round, the currently resident batch switches comm groups twice to
+    // become reclaimable, then the other cold batch arrives before S. Without
+    // FIFO deferred-waiter priority, the alternating cold batch would consume
+    // all 64 reclaimed slots every round and starve S indefinitely.
+    constexpr size_t batch_size = CalendarCohortSampleCache::DEFAULT_MAX_GRAPH_BUCKET;
+    std::vector<CalendarKey> batch_a;
+    std::vector<CalendarKey> batch_b;
+    batch_a.reserve(batch_size);
+    batch_b.reserve(batch_size);
+    for (size_t i = 0; i < batch_size; ++i) {
+        batch_a.push_back(make_bucket_graph_calendar_key(60, static_cast<uint64_t>(i), {1, 2}));
+        batch_b.push_back(make_bucket_graph_calendar_key(60, static_cast<uint64_t>(batch_size + i), {1, 2}));
+    }
+    const CalendarKey stable_key = make_bucket_graph_calendar_key(60, static_cast<uint64_t>(2 * batch_size), {1, 2});
+
+    // Seed batch A into all 64 slots.
+    for (const auto &key : batch_a)
+        finish_key(key, 101ULL);
+    ASSERT_EQ(cache->cohort_samples.size(CalendarKeyKind::GRAPH_BUCKET), batch_size);
+
+    for (size_t round = 0; round < 12 && cache->plans.count(stable_key) == 0; ++round) {
+        const auto &resident = (round % 2 == 0) ? batch_a : batch_b;
+        const auto &incoming = (round % 2 == 0) ? batch_b : batch_a;
+        // Resident batch switches comm group twice (each entry reaches reset_count >= 2).
+        for (const auto &key : resident)
+            finish_key(key, 200ULL + round * 3);
+        for (const auto &key : resident)
+            finish_key(key, 201ULL + round * 3);
+        // Incoming batch arrives before S and tries to claim all reclaimed slots.
+        for (const auto &key : incoming)
+            finish_key(key, 202ULL + round * 3);
+        // Stable key S arrives with its fixed comm group.
+        finish_key(stable_key, 777ULL);
+    }
+
+    EXPECT_EQ(cache->plans.count(stable_key), 1U);
+    EXPECT_EQ(cache->cohort_samples.count(stable_key), 0U);
+    EXPECT_LE(
+        cache->cohort_samples.size(CalendarKeyKind::GRAPH_BUCKET), CalendarCohortSampleCache::DEFAULT_MAX_GRAPH_BUCKET
+    );
+    EXPECT_LE(
+        cache->cohort_samples.waiters_size(CalendarKeyKind::GRAPH_BUCKET),
+        CalendarCohortSampleCache::DEFAULT_MAX_WAITERS_GRAPH_BUCKET
+    );
+}
+
+TEST(CalendarPhases, CohortOneShotWaiterFloodDoesNotStarveRecurringStableKey) {
+    const auto cache = std::make_shared<CalendarCache>();
+    std::vector<TaskInput> tasks(2);
+    tasks[0].block_num = 1;
+    tasks[0].subtask_count = 1;
+    tasks[0].active_mask = 1;
+    tasks[1].core_type_index = 1;
+    tasks[1].block_num = 2;
+    tasks[1].subtask_count = 1;
+    tasks[1].active_mask = 2;
+    tasks[1].sync_start = true;
+    int32_t predecessor = 0;
+    tasks[1].fanin_count = 1;
+    tasks[1].fanin_ids = &predecessor;
+    auto baseline = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(tasks, 1, {}, baseline.get(), {.stable_mix_blocks = true}));
+    ASSERT_EQ(baseline->logical_row_by_packed.size(), 3U);
+
+    HostApiOps ops{};
+    ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
+        std::memcpy(dest, src, bytes);
+        return 0;
+    };
+    const HostApi api(nullptr, 0, 0, 1, &ops);
+
+    const auto finish_key = [&](const CalendarKey &key, uint64_t group) {
+        CalendarTraining sample;
+        sample.cache = cache;
+        sample.key = key;
+        sample.baseline = baseline;
+        sample.cluster_count = 1;
+        sample.retain_costs = true;
+        sample.sample_group = group;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        sample.copy_phase(phases.front());
+        std::vector<CalendarTiming> records(3);
+        const std::array<uint64_t, 3> costs{20, 80, 80};
+        for (size_t i = 0; i < records.size(); ++i) {
+            const auto row = baseline->logical_row_by_packed[i];
+            records[i].start = row == 0 ? 100 : 1000;
+            records[i].end = records[i].start + costs[row];
+        }
+        sample.finish(api, records.data());
+        EXPECT_LE(
+            cache->cohort_samples.size(CalendarKeyKind::GRAPH_BUCKET),
+            CalendarCohortSampleCache::DEFAULT_MAX_GRAPH_BUCKET
+        );
+        EXPECT_LE(
+            cache->cohort_samples.waiters_size(CalendarKeyKind::GRAPH_BUCKET),
+            CalendarCohortSampleCache::DEFAULT_MAX_WAITERS_GRAPH_BUCKET
+        );
+    };
+
+    // Fill all 64 GRAPH_BUCKET cohort slots once, then alternate 512 unique
+    // one-shot keys (refilling the 512-entry waiters queue right as the prior
+    // batch hits stale_window=1024) with 512 feedbacks of a recurring stable
+    // key S. Unresponsive one-shot waiters must not starve S indefinitely.
+    constexpr size_t initial_count = CalendarCohortSampleCache::DEFAULT_MAX_GRAPH_BUCKET;
+    constexpr size_t flood_batch = CalendarCohortSampleCache::DEFAULT_MAX_WAITERS_GRAPH_BUCKET;
+    for (size_t i = 0; i < initial_count; ++i) {
+        finish_key(make_bucket_graph_calendar_key(70, static_cast<uint64_t>(i), {1, 2}), 101ULL);
+    }
+    ASSERT_EQ(cache->cohort_samples.size(CalendarKeyKind::GRAPH_BUCKET), initial_count);
+
+    const CalendarKey stable_key = make_bucket_graph_calendar_key(71, 999999ULL, {1, 2});
+    uint64_t next_oneshot = 1000ULL;
+    for (size_t round = 0; round < 4 && cache->plans.count(stable_key) == 0; ++round) {
+        for (size_t i = 0; i < flood_batch; ++i) {
+            finish_key(make_bucket_graph_calendar_key(72, next_oneshot++, {1, 2}), 202ULL);
+        }
+        for (size_t i = 0; i < flood_batch && cache->plans.count(stable_key) == 0; ++i) {
+            finish_key(stable_key, 777ULL);
+        }
+    }
+
+    EXPECT_EQ(cache->plans.count(stable_key), 1U);
+    EXPECT_EQ(cache->cohort_samples.count(stable_key), 0U);
+    EXPECT_LE(
+        cache->cohort_samples.size(CalendarKeyKind::GRAPH_BUCKET), CalendarCohortSampleCache::DEFAULT_MAX_GRAPH_BUCKET
+    );
+    EXPECT_LE(
+        cache->cohort_samples.waiters_size(CalendarKeyKind::GRAPH_BUCKET),
+        CalendarCohortSampleCache::DEFAULT_MAX_WAITERS_GRAPH_BUCKET
+    );
+}
+
+TEST(CalendarPhases, CohortMixedOneShotAndRecurringTrafficDoesNotStarveStableKey) {
+    std::vector<TaskInput> tasks(2);
+    tasks[0].block_num = 1;
+    tasks[0].subtask_count = 1;
+    tasks[0].active_mask = 1;
+    tasks[1].core_type_index = 1;
+    tasks[1].block_num = 2;
+    tasks[1].subtask_count = 1;
+    tasks[1].active_mask = 2;
+    tasks[1].sync_start = true;
+    int32_t predecessor = 0;
+    tasks[1].fanin_count = 1;
+    tasks[1].fanin_ids = &predecessor;
+    auto baseline = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(tasks, 1, {}, baseline.get(), {.stable_mix_blocks = true}));
+    ASSERT_EQ(baseline->logical_row_by_packed.size(), 3U);
+
+    HostApiOps ops{};
+    ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
+        std::memcpy(dest, src, bytes);
+        return 0;
+    };
+    const HostApi api(nullptr, 0, 0, 1, &ops);
+
+    // Verify both:
+    // (1) exact mixed sequence: 64 initial keys + rounds of 512 one-shot keys
+    //     followed by 8 groups of (16 one-shot + 47 stable S + 1 one-shot);
+    // (2) same mixed sequence after 512 promoted-then-abandoned ghost keys
+    //     (each deferred twice) have already filled the 512-entry waiters queue.
+    for (const bool prefill_ghost_waiters : {false, true}) {
+        SCOPED_TRACE(prefill_ghost_waiters);
+        const auto cache = std::make_shared<CalendarCache>();
+        const auto finish_key = [&](const CalendarKey &key, uint64_t group) {
+            CalendarTraining sample;
+            sample.cache = cache;
+            sample.key = key;
+            sample.baseline = baseline;
+            sample.cluster_count = 1;
+            sample.retain_costs = true;
+            sample.sample_group = group;
+            std::vector<CalendarPhase> phases;
+            ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+            sample.copy_phase(phases.front());
+            std::vector<CalendarTiming> records(3);
+            const std::array<uint64_t, 3> costs{20, 80, 80};
+            for (size_t i = 0; i < records.size(); ++i) {
+                const auto row = baseline->logical_row_by_packed[i];
+                records[i].start = row == 0 ? 100 : 1000;
+                records[i].end = records[i].start + costs[row];
+            }
+            sample.finish(api, records.data());
+            EXPECT_LE(
+                cache->cohort_samples.size(CalendarKeyKind::GRAPH_BUCKET),
+                CalendarCohortSampleCache::DEFAULT_MAX_GRAPH_BUCKET
+            );
+            EXPECT_LE(
+                cache->cohort_samples.waiters_size(CalendarKeyKind::GRAPH_BUCKET),
+                CalendarCohortSampleCache::DEFAULT_MAX_WAITERS_GRAPH_BUCKET
+            );
+            EXPECT_LE(
+                cache->cohort_samples.seen_deferred_size(CalendarKeyKind::GRAPH_BUCKET),
+                CalendarCohortSampleCache::DEFAULT_MAX_SEEN_DEFERRED_GRAPH_BUCKET
+            );
+        };
+
+        constexpr size_t initial_count = CalendarCohortSampleCache::DEFAULT_MAX_GRAPH_BUCKET;
+        constexpr size_t flood_batch = CalendarCohortSampleCache::DEFAULT_MAX_WAITERS_GRAPH_BUCKET;
+        for (size_t i = 0; i < initial_count; ++i) {
+            finish_key(make_bucket_graph_calendar_key(80, static_cast<uint64_t>(i), {1, 2}), 101ULL);
+        }
+        ASSERT_EQ(cache->cohort_samples.size(CalendarKeyKind::GRAPH_BUCKET), initial_count);
+
+        if (prefill_ghost_waiters) {
+            for (size_t i = 0; i < flood_batch; ++i) {
+                const CalendarKey ghost = make_bucket_graph_calendar_key(81, static_cast<uint64_t>(i), {1, 2});
+                finish_key(ghost, 150ULL);
+                finish_key(ghost, 150ULL);
+            }
+            ASSERT_GT(cache->cohort_samples.waiters_size(CalendarKeyKind::GRAPH_BUCKET), 0U);
+        }
+
+        const CalendarKey stable_key = make_bucket_graph_calendar_key(82, 999999ULL, {1, 2});
+        uint64_t next_oneshot = 10000ULL;
+        for (size_t round = 0; round < 4 && cache->plans.count(stable_key) == 0; ++round) {
+            for (size_t i = 0; i < flood_batch; ++i) {
+                finish_key(make_bucket_graph_calendar_key(83, next_oneshot++, {1, 2}), 202ULL);
+            }
+            for (size_t group = 0; group < 8 && cache->plans.count(stable_key) == 0; ++group) {
+                for (size_t i = 0; i < 16; ++i) {
+                    finish_key(make_bucket_graph_calendar_key(83, next_oneshot++, {1, 2}), 202ULL);
+                }
+                for (size_t i = 0; i < 47 && cache->plans.count(stable_key) == 0; ++i) {
+                    finish_key(stable_key, 777ULL);
+                }
+                if (cache->plans.count(stable_key) == 0) {
+                    finish_key(make_bucket_graph_calendar_key(83, next_oneshot++, {1, 2}), 202ULL);
+                }
+            }
+        }
+
+        EXPECT_EQ(cache->plans.count(stable_key), 1U);
+        EXPECT_EQ(cache->cohort_samples.count(stable_key), 0U);
+    }
+}
+
+TEST(CalendarPhases, OuterTrainingEvictedDuringScoringDoesNotPublishOrphanPlan) {
+    const auto cache = std::make_shared<CalendarCache>();
+    std::vector<TaskInput> tasks(2);
+    tasks[0].block_num = 1;
+    tasks[0].subtask_count = 1;
+    tasks[0].active_mask = 1;
+    tasks[1].core_type_index = 1;
+    tasks[1].block_num = 1;
+    tasks[1].subtask_count = 1;
+    tasks[1].active_mask = 2;
+    int32_t predecessor = 0;
+    tasks[1].fanin_count = 1;
+    tasks[1].fanin_ids = &predecessor;
+    auto baseline = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(tasks, 1, {}, baseline.get(), {.stable_mix_blocks = true}));
+    ASSERT_EQ(baseline->logical_row_by_packed.size(), 2U);
+
+    HostApiOps ops{};
+    ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
+        std::memcpy(dest, src, bytes);
+        return 0;
+    };
+    const HostApi api(nullptr, 0, 0, 1, &ops);
+
+    uint64_t stale_sig_id = 0;
+    {
+        const std::scoped_lock lock(cache->mutex);
+        stale_sig_id = cache->intern_outer_signature({9000});
+    }
+    const CalendarKey stale_key{static_cast<uint64_t>(CalendarKeyKind::OUTER), stale_sig_id, 2};
+
+    std::vector<CalendarTiming> records(2);
+    for (size_t i = 0; i < records.size(); ++i) {
+        records[i].start = 100 + i * 50;
+        records[i].end = records[i].start + 40;
+    }
+
+    // 1. Evict stale_sig_id synchronously inside the post-scoring hook (between
+    // off-lock scoring and final publish); publish must drop the orphaned plan
+    // and leave live OUTER plans untouched without spawning a blocking thread.
+    struct EvictHook {
+        std::shared_ptr<CalendarCache> cache;
+        std::shared_ptr<const CalendarPlan> baseline;
+        uint64_t stale_sig_id{0};
+        uint64_t live_sig_id{0};
+        CalendarKey live_key;
+        bool ran{false};
+    } hook{cache, baseline, stale_sig_id};
+
+    {
+        CalendarTraining sample;
+        sample.cache = cache;
+        sample.key = stale_key;
+        sample.baseline = baseline;
+        sample.cluster_count = 1;
+        sample.retain_costs = true;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        sample.copy_phase(phases.front());
+        sample.finish(
+            api, records.data(),
+            [](void *ctx) {
+                auto *state = static_cast<EvictHook *>(ctx);
+                state->ran = true;
+                const std::scoped_lock lock(state->cache->mutex);
+                for (size_t i = 0; i < CalendarCache::DEFAULT_MAX_OUTER_SIGNATURES; ++i) {
+                    const uint64_t id = state->cache->intern_outer_signature({9100 + i});
+                    if (i == 0) state->live_sig_id = id;
+                }
+                EXPECT_FALSE(state->cache->is_outer_signature_live(state->stale_sig_id));
+                EXPECT_TRUE(state->cache->is_outer_signature_live(state->live_sig_id));
+                state->live_key = {static_cast<uint64_t>(CalendarKeyKind::OUTER), state->live_sig_id, 2};
+                state->cache->plans.try_emplace(state->live_key, SampledCalendar{state->baseline, {}});
+            },
+            &hook
+        );
+    }
+    ASSERT_TRUE(hook.ran);
+    const CalendarKey &live_key = hook.live_key;
+
+    {
+        const std::scoped_lock lock(cache->mutex);
+        EXPECT_EQ(cache->plans.count(stale_key), 0U);
+        EXPECT_EQ(cache->plans.count(live_key), 1U);
+        EXPECT_EQ(cache->plans.size(CalendarKeyKind::OUTER), 1U);
+    }
+
+    // 2. Late feedback arriving after stale_sig_id is already evicted must be
+    // rejected at admission without inserting into cohort_samples or plans.
+    {
+        CalendarTraining late;
+        late.cache = cache;
+        late.key = stale_key;
+        late.baseline = baseline;
+        late.cluster_count = 1;
+        late.sample_group = 7;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        late.copy_phase(phases.front());
+        late.finish(api, records.data());
+    }
+    {
+        const std::scoped_lock lock(cache->mutex);
+        EXPECT_EQ(cache->cohort_samples.count(stale_key), 0U);
+        EXPECT_EQ(cache->plans.count(stale_key), 0U);
+        EXPECT_EQ(cache->plans.count(live_key), 1U);
+    }
+}
+
+TEST(CalendarPhases, OrdinaryPlacementExceedingOuterCapacityDegradesCleanly) {
+    constexpr size_t ordinary_count = CalendarPlanCache::DEFAULT_MAX_OUTER + 1;
+    // Construct 129 ordinary tasks separated by 128 Graph invocations so every
+    // ordinary task forms its own OUTER phase (129 > DEFAULT_MAX_OUTER).
+    std::vector<TaskInput> outer;
+    outer.reserve(ordinary_count * 2 - 1);
+    std::vector<HostGraphTemplate> bodies(1);
+    decltype(bodies[0].tasks)::value_type body_task{};
+    body_task.subtask_total = 1;
+    body_task.active_mask = 1;
+    body_task.block_num = 1;
+    body_task.sink = true;
+    bodies[0].tasks.push_back(body_task);
+    bodies[0].fanin_offsets = {0, 0};
+    std::vector<GraphInvocationInput> invocations;
+    invocations.reserve(ordinary_count - 1);
+    std::vector<int32_t> prev_ids(ordinary_count * 2 - 1, -1);
+    for (size_t i = 0; i < ordinary_count * 2 - 1; ++i) {
+        TaskInput task{};
+        task.block_num = 1;
+        task.subtask_count = 1;
+        task.active_mask = 1;
+        if (i > 0) {
+            prev_ids[i] = static_cast<int32_t>(i - 1);
+            task.fanin_count = 1;
+            task.fanin_ids = &prev_ids[i];
+        }
+        if (i % 2 == 1) {
+            const int32_t inv_idx = static_cast<int32_t>(invocations.size());
+            task.graph_invocation = inv_idx;
+            invocations.push_back(GraphInvocationInput{static_cast<uint32_t>(i), 0});
+        }
+        outer.push_back(task);
+    }
+
+    GraphPlanInput graph_plan{bodies.data(), bodies.size(), invocations.data(), invocations.size()};
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(outer, graph_plan, &phases));
+    std::vector<std::vector<uint32_t>> baseline_task_ids;
+    baseline_task_ids.reserve(phases.size());
+    for (const auto &phase : phases)
+        baseline_task_ids.push_back(phase.task_ids);
+
+    CalendarCache cache;
+    const uint64_t sig = cache.intern_outer_signature({42});
+    const auto plan = std::make_shared<const CalendarPlan>();
+    for (const auto &phase : phases) {
+        if (phase.invocation >= 0) continue;
+        cache.plans.try_emplace(make_ordinary_phase_key(sig, phase), SampledCalendar{plan, {{10, 0}}});
+    }
+    EXPECT_EQ(cache.plans.size(CalendarKeyKind::OUTER), CalendarPlanCache::DEFAULT_MAX_OUTER);
+
+    // Single-rank: cleanly skips cross-phase re-placement without modifying phases.
+    calendar_phase_detail::use_sampled_ordinary_placement(cache, sig, outer, graph_plan, 1, phases, nullptr);
+    ASSERT_EQ(phases.size(), baseline_task_ids.size());
+    for (size_t i = 0; i < phases.size(); ++i)
+        EXPECT_EQ(phases[i].task_ids, baseline_task_ids[i]);
+    EXPECT_EQ(cache.ordinary_phase_placements.count(sig), 0U);
+
+    // Multi-rank: still executes the group status exchange (ready=false) and keeps default placement.
+    int exchanges = 0;
+    CalendarPhaseGroup group{};
+    group.group_id = 5;
+    group.rank = 0;
+    group.size = 2;
+    group.context = &exchanges;
+    group.allgather = [](void *ctx, const void *send, size_t bytes, void *recv, size_t peer_bytes) {
+        if (peer_bytes < bytes * 2) return -1;
+        ++(*static_cast<int *>(ctx));
+        std::memcpy(recv, send, bytes);
+        std::memcpy(static_cast<uint8_t *>(recv) + bytes, send, bytes);
+        return 0;
+    };
+    calendar_phase_detail::use_sampled_ordinary_placement(cache, sig, outer, graph_plan, 1, phases, &group);
+    EXPECT_EQ(exchanges, 1);
+    ASSERT_EQ(phases.size(), baseline_task_ids.size());
+    for (size_t i = 0; i < phases.size(); ++i)
+        EXPECT_EQ(phases[i].task_ids, baseline_task_ids[i]);
+    EXPECT_EQ(cache.collective_phase_placements.count({sig, group.group_id}), 0U);
 }
 
 TEST(CalendarPhases, TransitiveWaitProofStopsAtTheBitmapBoundary) {
