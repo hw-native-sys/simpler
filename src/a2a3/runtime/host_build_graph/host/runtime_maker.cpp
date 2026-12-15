@@ -71,6 +71,7 @@
 #include "host_build_graph/host/ready_queue_sizing.h"
 #include "host_build_graph/host/graph_recorder_pool.h"
 #include "host_build_graph/runtime_core.h"
+#include "host_build_graph/host/image_pack.h"
 #include "host_build_graph/shared_memory.h"
 #include "host_build_graph/types.h"
 #include "host_build_graph/runtime.h"
@@ -713,7 +714,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     const uint64_t image_bytes = plan.image_bytes;
     const int32_t total_tasks = plan.total_tasks;
     const auto &bind_usage = plan.bind_usage;
-    const auto segments = sm_layout::segment_offsets(sm_layout::image_extents(bind_usage));
+    const auto segments = sm_layout::image_segment_offsets(bind_usage);
     const bool launch_image = api->launch_owns_execution_image();
     // Onboard only the working task records and completion bytes live here.
     // Their immutable fanin and argument pools stay in RTS launch storage.
@@ -1086,7 +1087,7 @@ int32_t run_host_orchestration(
         static_cast<uint64_t>(orch_state.tensor_pool_cursor),
         static_cast<uint64_t>(orch_state.scalar_pool_cursor),
     };
-    const uint64_t image_bytes = sm_layout::segment_offsets(sm_layout::image_extents(bind_usage)).end;
+    const uint64_t image_bytes = sm_layout::image_segment_offsets(bind_usage).end;
     runtime->dev.sm_image_bytes = image_bytes;
 
     // Orchestration determines the required span. Bind checks it against the

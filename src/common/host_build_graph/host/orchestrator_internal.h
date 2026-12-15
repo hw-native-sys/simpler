@@ -21,6 +21,7 @@
 #include "host_build_graph/task_id.h"
 #include "host_build_graph/host/tensormap.h"
 #include "host_build_graph/tensor.h"
+#include "host_build_graph/tensor_span.h"
 
 // The ordinary submit path's primitives, shared by the two translation units that submit
 // into one OrchestratorState: host/orchestrator.cpp, which defines them and runs the
@@ -52,16 +53,50 @@ struct DepGraphAnnotate {
     }
 };
 
+inline bool valid_device_view(const Tensor &tensor) {
+    TensorSpan span;
+    if (!tensor_view_span(tensor, span)) return false;
+    if (span.bytes == 0) return true;
+    return tensor.buffer.addr != 0 && tensor.buffer.size <= UINT64_MAX - tensor.buffer.addr &&
+           span.offset + span.bytes <= tensor.buffer.size;
+}
+
+// Output storage is allocated from the requested shape. Check the row-major
+// strides and byte count before computing the aligned allocation size.
+inline bool valid_output_shape(const TensorCreateInfo &info) {
+    const uint64_t width = get_element_size(info.dtype);
+    if (!width || !info.ndims || info.ndims > MAX_TENSOR_DIMS) return false;
+    uint64_t count = 1;
+    for (int d = info.ndims - 1; d >= 0; --d) {
+        if (!info.shapes[d]) return true;
+        if (count > UINT32_MAX) return false;
+        count *= info.shapes[d];
+    }
+    return count <= (UINT64_MAX - (PACKED_OUTPUT_ALIGN - 1)) / width;
+}
+
 template <typename Args>
 bool require_device_arguments(OrchestratorState *orch, const Args &args) {
     if (orch->is_fatal()) return false;
     if (args.has_error()) return true;
     for (int i = 0; i < args.tensor_count(); ++i) {
-        if (args.tag(i) != TensorArgType::OUTPUT && args.tensor(i).ref().address_space != AddressSpace::DEVICE) {
+        if (args.tag(i) == TensorArgType::OUTPUT) {
+            if (valid_output_shape(args.tensor(i).create_info())) continue;
+            orch->report_fatal(
+                SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "invalid output shape or dtype at argument %d", i
+            );
+            return false;
+        }
+        const auto &tensor = args.tensor(i).ref();
+        if (tensor.address_space != AddressSpace::DEVICE) {
             orch->report_fatal(
                 SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__,
                 "device task argument %d is HOST; pass a separate HOST/H2D or DEVICE/NONE argument", i
             );
+            return false;
+        }
+        if (!valid_device_view(tensor)) {
+            orch->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "invalid tensor view at argument %d", i);
             return false;
         }
     }

@@ -17,7 +17,7 @@
 
 #include "host_build_graph/runtime.h"
 #include "host_build_graph/host/dep_gen_host_graph.h"
-#include "host_build_graph/shared_memory.h"
+#include "host_build_graph/host/image_layout.h"
 #include "utils/device_arena.h"
 
 // The callback's result belongs to the slot, while each commit attempt has a

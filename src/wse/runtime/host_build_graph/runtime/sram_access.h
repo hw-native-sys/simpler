@@ -10,6 +10,7 @@
  */
 #pragma once
 #include "common/hardware_spec.h"
+#include "host_build_graph/tensor_span.h"
 #include "tensor.h"
 #include <cstdint>
 
@@ -26,19 +27,12 @@ struct SramView {
     uint32_t owner = 0;
 };
 inline bool tensor_span(const Tensor &tensor, uint64_t &address, uint64_t &bytes) noexcept {
-    const auto width = get_element_size(tensor.dtype);
-    if (!width || !tensor.ndims || tensor.ndims > MAX_TENSOR_DIMS || !tensor.buffer.addr ||
-        tensor.buffer.size > UINT64_MAX - tensor.buffer.addr)
+    simpler::hbg::TensorSpan span;
+    if (!tensor.buffer.addr || !simpler::hbg::tensor_view_span(tensor, span) || !span.bytes ||
+        span.offset + span.bytes > UINT64_MAX - tensor.buffer.addr)
         return false;
-    uint64_t last = tensor.start_offset;
-    for (uint32_t i = 0; i < tensor.ndims; ++i) {
-        if (!tensor.shapes[i] || !tensor.strides[i] || tensor.shapes[i] - 1 > (UINT64_MAX - last) / tensor.strides[i])
-            return false;
-        last += static_cast<uint64_t>(tensor.shapes[i] - 1) * tensor.strides[i];
-    }
-    if (last >= tensor.buffer.size / width) return false;
-    address = tensor.buffer.addr + tensor.start_offset * width;
-    bytes = (last - tensor.start_offset + 1) * width;
+    address = tensor.buffer.addr + span.offset;
+    bytes = span.bytes;
     return true;
 }
 inline bool resolve_sram(

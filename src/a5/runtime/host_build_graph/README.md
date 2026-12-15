@@ -38,6 +38,20 @@ Each block can enter after its own lane and dependencies are ready. The kernel
 handles any synchronization between blocks of the cohort.
 The kernel's output barrier precedes completion publication.
 
+A5 HBG kernels include `"tensor.h"`. Both `Tensor` and `simpler::hbg::Tensor`
+name a 64-byte, cache-line-aligned descriptor in AIC and AIV builds. It holds
+`buffer.addr`, the element offset `start_offset`, five shapes, five element
+strides, `ndims`, `dtype` and `is_contiguous`. Only the first `ndims` entries of
+each array describe axes. Recompile kernel binaries when changing this ABI.
+Host orchestration keeps the 128-byte working tensor. The Host writes
+`KernelTensorData` directly into the 64-byte slots for ordinary arguments and Graph
+boundaries. The AICore `struct Tensor` shares these fields and adds 64-byte alignment.
+Graph replay binds the same layout in its private tensor pool. Each dispatch
+replica uses that stride.
+Host orchestration checks each view against its allocation before claiming a task
+slot. Packing only copies the validated fields. Argument dumps use the same
+descriptors as the kernels.
+
 On A5, a lane can bind up to twelve consecutive calls in a local window.
 Each call uses 32 bytes of local metadata. After finalizing the DONE
 observers, the Host walks each lane backwards within its phase. It records

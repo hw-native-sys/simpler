@@ -22,6 +22,23 @@
 
 #include "common/lane_mask.h"
 
+typedef enum {
+    ASYNC_ENGINE_SDMA = 0,
+    ASYNC_ENGINE_ROCE = 1,
+    ASYNC_ENGINE_URMA = 2,
+    ASYNC_ENGINE_CCU = 3,
+    NUM_ASYNC_ENGINES = 4,
+} AsyncEngine;
+
+enum class CompletionType : int32_t {
+    COUNTER = 0,
+};
+
+enum class ScopeMode : uint8_t {
+    AUTO = 0,
+    MANUAL = 1,
+};
+
 inline constexpr int32_t INVALID_KERNEL_ID = -1;
 
 namespace simpler::hbg::recorded_dispatch {

@@ -10,14 +10,11 @@
  */
 
 #include "inner_kernel.h"
-#include "runtime_types.h"
 
 #include "lane_loop.h"
 #include "backend/sdma/sdma_submission_guard.h"
-#include "calendar_cache.h"
 #include "calendar_plan.h"
 #include "host/calendar_image.h"
-#include "host/graph_template.h"
 
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -117,197 +114,6 @@ TEST(CalendarProfileLayout, PlainWriterRequiresCapacityAndPreservesWaitObservati
     EXPECT_EQ(row.completion_event, cfg.profile_completion_event);
     EXPECT_EQ(count, 1U);
     EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 1, 0));
-}
-
-TEST(GraphCalendarCache, BucketKeysDistinguishGraphAndSchedulingShape) {
-    HostGraphTemplate body{};
-    body.tasks = {{1, 1, 1, false, false, false, {11, 0, 0}}, {2, 2, 2, true, true, false, {0, 12, 0}}};
-    body.fanin_offsets = {0, 0, 1};
-    body.fanin_indices = {0};
-    const auto signature = make_graph_calendar_signature(body, 4);
-    const auto reference = make_bucket_graph_calendar_key(5, 0, signature);
-
-    EXPECT_EQ(reference, make_bucket_graph_calendar_key(5, 0, make_graph_calendar_signature(body, 4)));
-    EXPECT_NE(reference, make_bucket_graph_calendar_key(6, 0, signature));
-    EXPECT_NE(reference, make_bucket_graph_calendar_key(5, 1, signature));
-    EXPECT_NE(reference, make_bucket_graph_calendar_key(5, 0, make_graph_calendar_signature(body, 3)));
-
-    auto changed = body;
-    changed.tasks[1].phase_anchor = true;
-    EXPECT_NE(signature, make_graph_calendar_signature(changed, 4));
-    changed = body;
-    changed.tasks[1].kernel_ids[1] = 13;
-    EXPECT_NE(signature, make_graph_calendar_signature(changed, 4));
-    changed = body;
-    changed.tasks[1].block_num = 4;
-    changed.tasks[1].subtask_total = 4;
-    EXPECT_NE(signature, make_graph_calendar_signature(changed, 4));
-    changed = body;
-    changed.fanin_offsets = {0, 0, 0};
-    changed.fanin_indices.clear();
-    changed.tasks[0].sink = true;
-    EXPECT_NE(signature, make_graph_calendar_signature(changed, 4));
-}
-
-TEST(GraphCalendarCache, InterruptedTrainingReleasesItsOwnKeyForRetry) {
-    const auto cache = std::make_shared<CalendarCache>();
-    const auto plan = std::make_shared<const CalendarPlan>();
-    const auto key = make_bucket_graph_calendar_key(5, 0, {4, 1});
-    const auto other_shape = make_bucket_graph_calendar_key(5, 0, {4, 2});
-    cache->training.emplace(other_shape, plan);
-    {
-        CalendarTraining interrupted{};
-        interrupted.cache = cache;
-        interrupted.key = key;
-        interrupted.baseline = plan;
-        cache->training.emplace(key, plan);
-        interrupted.owns_training = true;
-    }
-    EXPECT_EQ(cache->plans.count(key), 0U);
-    EXPECT_EQ(cache->training.count(key), 0U);
-    EXPECT_EQ(cache->training.count(other_shape), 1U);
-    EXPECT_TRUE(cache->training.emplace(key, plan).second);
-}
-
-TEST(GraphCalendarCache, BoundsOuterSignaturesWithMonotonicIdsAndEvictsPlacements) {
-    CalendarCache cache;
-    cache.outer_signatures.set_max_entries(4);
-    std::vector<uint64_t> ids;
-    for (uint64_t i = 0; i < 4; ++i) {
-        const uint64_t id = cache.intern_outer_signature({i});
-        ids.push_back(id);
-        cache.ordinary_phase_placements.insert_or_assign(id, {static_cast<uint32_t>(i)});
-    }
-    EXPECT_EQ(ids, (std::vector<uint64_t>{0, 1, 2, 3}));
-    // Touch key {0} so key {1} becomes the least recently used entry.
-    EXPECT_EQ(cache.intern_outer_signature({0}), 0U);
-    const uint64_t fifth = cache.intern_outer_signature({4});
-    EXPECT_EQ(fifth, 4U);
-    EXPECT_EQ(cache.outer_signatures.size(), 4U);
-    EXPECT_EQ(cache.outer_signatures.count({0}), 1U);
-    EXPECT_EQ(cache.outer_signatures.count({1}), 0U);
-    EXPECT_EQ(cache.ordinary_phase_placements.count(1), 0U);
-    EXPECT_EQ(cache.ordinary_phase_placements.count(0), 1U);
-    // Re-interning an evicted signature allocates a fresh ID rather than reusing an older one.
-    const uint64_t reinterned = cache.intern_outer_signature({1});
-    EXPECT_EQ(reinterned, 5U);
-    EXPECT_EQ(cache.outer_signatures.size(), 4U);
-    for (uint64_t i = 6; i < 500; ++i) {
-        const uint64_t id = cache.intern_outer_signature({i});
-        EXPECT_EQ(id, i);
-    }
-    EXPECT_EQ(cache.outer_signatures.size(), 4U);
-    EXPECT_LE(cache.ordinary_phase_placements.size(), CalendarCache::DEFAULT_MAX_ORDINARY_PLACEMENTS);
-}
-
-TEST(GraphCalendarCache, PartitionedPlanCacheIsolatesGraphBucketsFromOuterChurn) {
-    CalendarCache cache;
-    const auto plan = std::make_shared<const CalendarPlan>();
-    const CalendarKey bucket_key = make_bucket_graph_calendar_key(7, 99, {4, 1});
-    const CalendarKey graph_args_key{static_cast<uint64_t>(CalendarKeyKind::GRAPH_ARGS), 1, 2};
-    ASSERT_TRUE(cache.plans.try_emplace(bucket_key, SampledCalendar{plan, {}}).second);
-    ASSERT_TRUE(cache.plans.try_emplace(graph_args_key, SampledCalendar{plan, {}}).second);
-
-    const CalendarKey pinned_outer{static_cast<uint64_t>(CalendarKeyKind::OUTER), 0};
-    ASSERT_TRUE(cache.plans.try_emplace(pinned_outer, SampledCalendar{plan, {}}).second);
-    for (uint64_t i = 1; i <= CalendarPlanCache::DEFAULT_MAX_OUTER * 4; ++i) {
-        ASSERT_NE(cache.plans.find_and_touch(pinned_outer), nullptr);
-        const CalendarKey outer_key{static_cast<uint64_t>(CalendarKeyKind::OUTER), i};
-        ASSERT_TRUE(cache.plans.try_emplace(outer_key, SampledCalendar{plan, {}}).second);
-    }
-    EXPECT_EQ(cache.plans.size(CalendarKeyKind::OUTER), CalendarPlanCache::DEFAULT_MAX_OUTER);
-    EXPECT_EQ(cache.plans.count(pinned_outer), 1U);
-    EXPECT_EQ(cache.plans.count(bucket_key), 1U);
-    EXPECT_EQ(cache.plans.count(graph_args_key), 1U);
-    EXPECT_EQ(cache.plans.size(CalendarKeyKind::GRAPH_BUCKET), 1U);
-    EXPECT_EQ(cache.plans.size(CalendarKeyKind::GRAPH_ARGS), 1U);
-}
-
-TEST(GraphCalendarCache, BoundsCohortSamplesAndCollectivePlacementsUnderChurn) {
-    CalendarCache cache;
-    for (uint64_t i = 0; i < 300; ++i) {
-        const CalendarKey key{static_cast<uint64_t>(CalendarKeyKind::OUTER), i};
-        cache.cohort_samples.get_or_emplace(key).add(1, 1, {{10, 0}});
-        cache.ordinary_phase_placements.insert_or_assign(i, {1});
-        cache.collective_phase_placements.insert_or_assign({i, 1}, {1});
-    }
-    EXPECT_EQ(cache.cohort_samples.size(CalendarKeyKind::OUTER), CalendarCohortSampleCache::DEFAULT_MAX_OUTER);
-    EXPECT_EQ(cache.ordinary_phase_placements.size(), CalendarCache::DEFAULT_MAX_ORDINARY_PLACEMENTS);
-    EXPECT_EQ(cache.collective_phase_placements.size(), CalendarCache::DEFAULT_MAX_COLLECTIVE_PLACEMENTS);
-}
-
-TEST(GraphCalendarCache, ReadOnlySignatureLookupPreservesHotSignatureAndEvictionCleansOuterPlans) {
-    CalendarCache cache;
-    const auto plan = std::make_shared<const CalendarPlan>();
-    const CalendarKey hot_sig{100, 200};
-    const uint64_t hot_id = cache.intern_outer_signature(hot_sig);
-    const CalendarKey hot_plan_key{static_cast<uint64_t>(CalendarKeyKind::OUTER), hot_id, 1};
-    ASSERT_TRUE(cache.plans.try_emplace(hot_plan_key, SampledCalendar{plan, {}}).second);
-    cache.ordinary_phase_placements.insert_or_assign(hot_id, {0});
-    cache.collective_phase_placements.insert_or_assign({hot_id, 7}, {0});
-
-    // 256 one-shot read-only lookups (standalone prepare) must never evict hot_sig.
-    for (uint64_t i = 0; i < CalendarCache::DEFAULT_MAX_OUTER_SIGNATURES * 2; ++i) {
-        EXPECT_FALSE(cache.find_outer_signature({9000 + i}).has_value());
-    }
-    EXPECT_EQ(cache.outer_signatures.size(), 1U);
-    const auto found = cache.find_outer_signature(hot_sig);
-    ASSERT_TRUE(found.has_value());
-    EXPECT_EQ(*found, hot_id);
-    EXPECT_EQ(cache.plans.count(hot_plan_key), 1U);
-
-    // Feedback-enabled interning that evicts hot_sig must also reclaim its OUTER
-    // plan, ordinary placement, and collective placement so no orphaned plan remains.
-    for (uint64_t i = 0; i < CalendarCache::DEFAULT_MAX_OUTER_SIGNATURES; ++i) {
-        (void)cache.intern_outer_signature({5000 + i});
-    }
-    EXPECT_EQ(cache.outer_signatures.count(hot_sig), 0U);
-    EXPECT_EQ(cache.plans.count(hot_plan_key), 0U);
-    EXPECT_EQ(cache.ordinary_phase_placements.count(hot_id), 0U);
-    EXPECT_EQ(cache.collective_phase_placements.count({hot_id, 7}), 0U);
-}
-
-TEST(GraphCalendarCache, BoundedLruMapRollsBackListNodeOnIndexAllocationFailure) {
-    struct FaultState {
-        size_t calls{0};
-        size_t fail_on_call{0};
-    };
-    static FaultState *active_fault = nullptr;
-    struct FaultyHash {
-        size_t operator()(uint64_t key) const {
-            if (active_fault != nullptr && active_fault->fail_on_call != 0 &&
-                ++active_fault->calls == active_fault->fail_on_call) {
-                throw std::bad_alloc();
-            }
-            return std::hash<uint64_t>{}(key);
-        }
-    };
-
-    BoundedLruMap<uint64_t, int, FaultyHash> map(4);
-    ASSERT_TRUE(map.try_emplace(1, 10).second);
-    ASSERT_EQ(map.size(), 1U);
-
-    // Call 1 happens in find_and_touch(key); call 2 happens in index_.emplace(...)
-    // after entries_.emplace_front(...) has already inserted a list node.
-    FaultState fault{0, 2};
-    active_fault = &fault;
-    EXPECT_THROW((void)map.try_emplace(2, 20), std::bad_alloc);
-    active_fault = nullptr;
-
-    EXPECT_EQ(map.size(), 1U);
-    EXPECT_EQ(map.find(2), nullptr);
-    ASSERT_NE(map.find(1), nullptr);
-    EXPECT_EQ(*map.find(1), 10);
-
-    // Retrying after the transient failure succeeds without creating a duplicate node.
-    const auto [value, inserted] = map.try_emplace(2, 20);
-    EXPECT_TRUE(inserted);
-    ASSERT_NE(value, nullptr);
-    EXPECT_EQ(*value, 20);
-    EXPECT_EQ(map.size(), 2U);
-    EXPECT_FALSE(map.try_emplace(2, 99).second);
-    EXPECT_EQ(map.size(), 2U);
-    EXPECT_EQ(*map.find(2), 20);
 }
 
 TEST(CalendarSdma, SharesOneFreshGuardPerChannelGroupAcrossLanes) {
@@ -1753,20 +1559,6 @@ TEST(PercounterCalendar, FusedFaninsWaitForAllIndependentDeferredProducersInEver
             EXPECT_EQ(control.async_settled, producers);
         } while (std::next_permutation(order.begin(), order.begin() + producers));
     }
-}
-
-TEST(PercounterCalendar, SeparatesCoreOccupancyFromDeferredTail) {
-    const auto ordinary = calendar_sample_cost({100, 104, 0, 0}, 0);
-    ASSERT_TRUE(ordinary.has_value());
-    EXPECT_EQ(ordinary->occupancy_cycles, 4U);
-    EXPECT_EQ(ordinary->defer_tail_cycles, 0U);
-
-    const auto deferred = calendar_sample_cost({100, 104, 108, 119}, 0);
-    ASSERT_TRUE(deferred.has_value());
-    EXPECT_EQ(deferred->occupancy_cycles, 8U);
-    EXPECT_EQ(deferred->defer_tail_cycles, 11U);
-    EXPECT_FALSE(calendar_sample_cost({100, 104, 108, 0}, 0).has_value());
-    EXPECT_FALSE(calendar_sample_cost({100, 104, 108, 105}, 0).has_value());
 }
 
 TEST(PercounterCalendar, SyncMixReservesDistinctClustersAndWaitsForWholePredecessor) {

@@ -1020,8 +1020,7 @@ int32_t run_host_orchestration(
         LOG_ERROR("host-orch: failed to allocate Graph host state");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    graph_state->separate_execution_storage = true;
-    graph_state->execution_storage_bytes = task_image::graph_storage_bytes;
+    graph_state->argument_storage = GraphArgumentStorage::KERNEL_ARGUMENTS;
     GraphHostStateBinding graph_binding(orchestrator, graph_state.get());
 
     // Install the ops table (host s_runtime_ops) and latch this run's cluster

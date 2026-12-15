@@ -14,15 +14,23 @@ macro(a5_hbg_case src)
     hbg_case(${src} ARCHS a5 ${ARGN})
 endmacro()
 
+# Only sources that consume device images should see the device Runtime and Tensor.
+set(HBG_DEVICE_INCLUDE ${SIMPLER_SRC}/common/host_build_graph/device/include)
+set_property(SOURCE ${A5_HBG_DIR}/aicpu/args_dump_service.cpp test_hbg_calendar_execution.cpp
+    APPEND PROPERTY INCLUDE_DIRECTORIES ${HBG_DEVICE_INCLUDE})
+
+a5_hbg_case(test_hbg_args_dump_tensor.cpp NO_OBJS DEFINES __CPU_SIM __DAV_VEC__)
+
 a5_hbg_case(test_hbg_args_dump_service.cpp
-    INCLUDES ${A5_HBG_DIR}/aicpu
+    INCLUDES ${HBG_DEVICE_INCLUDE} ${A5_HBG_DIR}/aicpu
     SOURCES
         ${A5_HBG_DIR}/aicpu/args_dump_service.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/args_dump_aicpu.cpp)
 
 a5_hbg_case(test_hbg_task_image.cpp
     INCLUDES ${A5_HBG_DIR}/aicpu
-    SOURCES ${SIMPLER_SRC}/common/host_build_graph/shared/shared_memory.cpp)
+    SOURCES ${HBG_COMMON_SHARED_DIR}/memory/shared_memory.cpp
+        ${HBG_HOST_DIR}/shared_memory_init.cpp)
 
 a5_hbg_case(test_hbg_ccu_completion.cpp NO_OBJS LINK a5_ut_support TIMEOUT 20
     SOURCES ${HBG_COMMON_SHARED_DIR}/runtime.cpp)

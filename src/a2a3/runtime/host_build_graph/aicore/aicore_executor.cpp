@@ -17,7 +17,8 @@
 #include "common/chip_swimlane_profiling.h"
 #include "common/platform_config.h"  // Register-based communication
 #include "dispatch_payload.h"
-#include "runtime.h"
+#include "host_build_graph/device/include/hbg_device_tensor.h"
+#include "host_build_graph/device/include/runtime.h"
 
 /**
  * Unified function pointer type for kernel dispatch
@@ -202,14 +203,16 @@ __aicore__ __attribute__((weak)) void aicore_execute(__gm__ Runtime *runtime, in
                 // Each region is named by an int32 delta from the naming field's own
                 // address, so resolve the field, then add what it holds.
                 __gm__ char *tensors_field = src + TASKPAYLOAD_TENSORS_DELTA_OFFSET;
-                __gm__ char *src_tensors = tensors_field + *reinterpret_cast<__gm__ int32_t *>(tensors_field);
+                auto *src_tensors = reinterpret_cast<__gm__ simpler::hbg::Tensor *>(
+                    tensors_field + *reinterpret_cast<__gm__ int32_t *>(tensors_field)
+                );
                 __gm__ char *scalars_field = src + TASKPAYLOAD_SCALARS_DELTA_OFFSET;
                 __gm__ uint64_t *src_scalars = reinterpret_cast<__gm__ uint64_t *>(
                     scalars_field + *reinterpret_cast<__gm__ int32_t *>(scalars_field)
                 );
                 int n = 0;
                 for (int32_t i = 0; i < tensor_count; i++) {
-                    exec_payload->args[n++] = reinterpret_cast<uint64_t>(src_tensors + i * TASKPAYLOAD_TENSOR_STRIDE);
+                    exec_payload->args[n++] = reinterpret_cast<uint64_t>(&src_tensors[i]);
                 }
                 for (int32_t i = 0; i < scalar_count; i++) {
                     exec_payload->args[n++] = src_scalars[i];

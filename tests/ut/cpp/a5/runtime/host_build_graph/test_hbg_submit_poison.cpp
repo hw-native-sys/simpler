@@ -13,7 +13,7 @@
  *
  * host_build_graph does not zero-fill the shared-memory task table (init-on-write):
  * init_header writes only the header, and each slot's device-read fields are
- * written per task at submit (prepare_task + submit_task_common + TaskPayload::init).
+ * written per task at submit (prepare_task + submit_task_common + init_task_payload).
  * Nothing else clears the table, so a device-read field a submit forgets to write would
  * read as 0 only by allocator accident — passing every zero-backed test and failing
  * non-deterministically on device.

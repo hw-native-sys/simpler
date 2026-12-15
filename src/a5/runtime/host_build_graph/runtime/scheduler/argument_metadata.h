@@ -11,7 +11,7 @@
 #pragma once
 
 #include "dispatch_payload.h"
-#include "host_build_graph/tensor.h"
+#include "host_build_graph/tensor_fields.h"
 #include "scheduler/wire_types.h"
 #include "scheduler/scheduler_graph.h"
 
@@ -20,12 +20,12 @@ namespace simpler::percounter {
 inline constexpr CalendarArgumentPrefetch
 calendar_argument_prefetch(uint32_t tensor_count, uint32_t scalar_count, uint32_t tensor_distance) {
     constexpr uint32_t line = CALENDAR_PREFETCH_LINE_BYTES;
-    static_assert(alignof(DispatchPayload) == line && sizeof(simpler::hbg::Tensor) % line == 0);
+    static_assert(alignof(DispatchPayload) == line && simpler::hbg::KERNEL_TENSOR_BYTES % line == 0);
     static_assert(
-        MAX_TENSOR_ARGS * sizeof(simpler::hbg::Tensor) <= UINT16_MAX && sizeof(DispatchPayload) <= UINT16_MAX
+        MAX_TENSOR_ARGS * simpler::hbg::KERNEL_TENSOR_BYTES <= UINT16_MAX && sizeof(DispatchPayload) <= UINT16_MAX
     );
     const uint32_t argument_bytes = (tensor_count + scalar_count) * sizeof(uint64_t);
-    const uint32_t tensor_bytes = tensor_count * sizeof(simpler::hbg::Tensor);
+    const uint32_t tensor_bytes = tensor_count * simpler::hbg::KERNEL_TENSOR_BYTES;
     return {
         tensor_distance, static_cast<uint16_t>((argument_bytes + line - 1) & ~(line - 1)),
         static_cast<uint16_t>(tensor_bytes)

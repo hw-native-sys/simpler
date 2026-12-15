@@ -33,7 +33,7 @@ extern "C" void kernel_entry(int64_t *args) {
     log[3] = get_pe_id(args);
     if (stage == 1 && (b == 0 || b == get_block_num(args) - 1)) {
         Tensor bad = input;
-        bad.start_offset = input.buffer.size / 8;
+        bad.start_offset = UINT64_MAX;
         wse::SramView rejected;
         if (wse::make_sram_view(args, bad, rejected) || wse::make_sram_view(args, input, rejected, (in.owner + 1) % 2))
             y[b] = 0;
@@ -43,14 +43,12 @@ extern "C" void kernel_entry(int64_t *args) {
         if (global->sram_base != regions[0].base) y[b * output.strides[0]] = 0;
         bad = input;
         bad.buffer.addr = regions[0].runtime_base;
-        bad.buffer.size = 8;
         bad.start_offset = 0;
         bad.shapes[0] = bad.strides[0] = 1;
         if (wse::make_sram_view(args, bad, rejected)) y[b] = 0;
         // A Tensor crossing from application SRAM into the Core's runtime reserve is invalid.
         bad = input;
         bad.buffer.addr = regions[0].base + regions[0].capacity - regions[0].reserve - 8;
-        bad.buffer.size = 16;
         bad.start_offset = 0;
         bad.shapes[0] = 2;
         bad.strides[0] = 1;

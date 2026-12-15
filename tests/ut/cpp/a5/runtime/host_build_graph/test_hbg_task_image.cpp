@@ -83,8 +83,8 @@ TEST_F(TaskImageTest, PublishesArgumentsAndPredicatesWithoutAicpuSchedulingState
     std::memcpy(relocated.get(), packed.get(), layout.end);
     for (uint64_t i = 0; i < kTasks; ++i) {
         const auto &payload = task_image::payload(relocated.get(), layout, i);
-        ASSERT_NE(payload.tensor_data(), nullptr);
-        EXPECT_EQ(payload.tensor_data()->buffer.addr, 0x10000 + i * 64);
+        ASSERT_NE(payload.tensor_data<simpler::hbg::KernelTensorData>(), nullptr);
+        EXPECT_EQ(payload.tensor_data<simpler::hbg::KernelTensorData>()->buffer.addr, 0x10000 + i * 64);
         EXPECT_EQ(payload.scalar_data()[0], HEAP_VIRTUAL_BASE + 11);
         EXPECT_EQ(payload.fanin_count, i == 0 ? 0 : 1);
         if (i != 0) EXPECT_EQ(payload.fanin_data()[0], 0);
@@ -165,6 +165,11 @@ TEST_F(CalendarTaskImage, ScalarsAndKernelArgumentsUseTheSameStorage) {
             AddressSpace::DEVICE
         );
     }
+    tensors[1].start_offset = 1;
+    tensors[1].shapes[0] = 2;
+    tensors[1].strides[0] = 2;
+    tensors[1].is_contiguous = false;
+    tensors[1].shapes[1] = UINT32_MAX;
     const sm_layout::BindUsage usage{2, 0, 2, 16};
     const auto layout = task_image::layout(source(), capacity, usage);
     auto packed = image(layout.end);
@@ -179,12 +184,21 @@ TEST_F(CalendarTaskImage, ScalarsAndKernelArgumentsUseTheSameStorage) {
     const auto &payload = task_image::payload(packed.get(), layout, 0);
     EXPECT_EQ(payload.scalar_data(), args[0].args + 2);
     EXPECT_EQ(args[0].args[0], device_base + layout.tensor_pool);
-    EXPECT_EQ(args[0].args[1], device_base + layout.tensor_pool + 128);
+    EXPECT_EQ(args[0].args[1], device_base + layout.tensor_pool + 64);
     EXPECT_EQ(args[0].args[2], 17U);
     EXPECT_EQ(args[0].args[3], UINT64_MAX);
     EXPECT_EQ(args[0].args[4], 0x123456789abcdef0ULL);
-    EXPECT_EQ(payload.tensor_data()[0].buffer.addr, 0x40000U);
-    EXPECT_EQ(payload.tensor_data()[1].buffer.addr, 0x40010U);
+    EXPECT_EQ(payload.tensor_data<simpler::hbg::KernelTensorData>()[0].buffer.addr, 0x40000U);
+    const auto &view = payload.tensor_data<simpler::hbg::KernelTensorData>()[1];
+    EXPECT_EQ(view.buffer.addr, 0x40010U);
+    EXPECT_EQ(view.start_offset, 1U);
+    EXPECT_EQ(view.ndims, 1U);
+    EXPECT_EQ(view.dtype, DataType::UINT32);
+    EXPECT_EQ(view.shapes[0], 2U);
+    EXPECT_EQ(view.strides[0], 2U);
+    EXPECT_FALSE(view.is_contiguous);
+    EXPECT_EQ(view.shapes[1], 0U);
+    EXPECT_EQ(layout.scalar_pool - layout.tensor_pool, 128U);
     args[0].args[2] = 93;
     EXPECT_EQ(payload.scalar_data()[0], 93U);
     EXPECT_EQ(task_image::payload(packed.get(), layout, 1).scalar_data(), args[1].args);
@@ -204,9 +218,10 @@ TEST_F(CalendarTaskImage, ScalarsAndKernelArgumentsUseTheSameStorage) {
         EXPECT_EQ(counter.prefetch.argument_bytes, 64U);
         if (i == 0) {
             const auto descriptor_offset =
-                reinterpret_cast<uintptr_t>(packed_payload.tensor_data()) - reinterpret_cast<uintptr_t>(packed.get());
+                reinterpret_cast<uintptr_t>(packed_payload.tensor_data<simpler::hbg::KernelTensorData>()) -
+                reinterpret_cast<uintptr_t>(packed.get());
             EXPECT_EQ(counter.arguments_address - counter.prefetch.tensor_distance, device_base + descriptor_offset);
-            EXPECT_EQ(counter.prefetch.tensor_bytes, 256U);
+            EXPECT_EQ(counter.prefetch.tensor_bytes, 128U);
         } else {
             EXPECT_EQ(args[i].args[0], 93U);
             EXPECT_EQ(counter.prefetch.tensor_distance, 0U);

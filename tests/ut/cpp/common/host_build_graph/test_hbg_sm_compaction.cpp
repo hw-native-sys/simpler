@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "aicpu/hbg_execution_image.h"
+#include "host_build_graph/host/image_pack.h"
 #include "host_build_graph/shared_memory.h"
 #include "host_build_graph/task_id.h"
 
@@ -93,7 +94,14 @@ public:
                 fanin_pool() + i * FANIN_STRIDE
             );
             for (int32_t j = 0; j < TENSORS_PER_TASK; ++j) {
-                entry.payload.tensor_data()[j].buffer.addr = 0x1000 + i * 0x10 + j;
+                auto &tensor = entry.payload.tensor_data()[j];
+                tensor = {};
+                tensor.buffer.addr = 0x1000 + i * 0x10 + j;
+                tensor.buffer.size = 64;
+                tensor.ndims = 1;
+                tensor.dtype = DataType::FLOAT32;
+                tensor.shapes[0] = 16;
+                tensor.strides[0] = 1;
             }
             for (int32_t j = 0; j < SCALARS_PER_TASK; ++j) {
                 entry.payload.scalar_data()[j] = 0x3000 + i * 0x10 + j;
@@ -181,7 +189,7 @@ struct Compacted {
     explicit Compacted(
         Mirror &mirror, uint64_t submitted = SUBMITTED, const sm_layout::HeapRebase &rebase = kNoHeapAddresses
     ) :
-        image(sm_layout::segment_offsets(sm_layout::image_extents(usage_for(submitted))).end, 0xAA),
+        image(sm_layout::image_segment_offsets(usage_for(submitted)).end, 0xAA),
         bytes(0),
         used(usage_for(submitted)) {
         bytes = sm_layout::compact_live_image(mirror.base(), WINDOW, used, rebase, image.base());
@@ -189,11 +197,11 @@ struct Compacted {
     }
 
     sm_layout::SegmentOffsets off(uint64_t submitted = SUBMITTED) const {
-        return sm_layout::segment_offsets(sm_layout::image_extents(usage_for(submitted)));
+        return sm_layout::image_segment_offsets(usage_for(submitted));
     }
 
-    simpler::hbg::Tensor *tensor_pool() {
-        return reinterpret_cast<simpler::hbg::Tensor *>(image.base() + off().tensor_pool);
+    simpler::hbg::KernelTensorData *tensor_pool() {
+        return reinterpret_cast<simpler::hbg::KernelTensorData *>(image.base() + off().tensor_pool);
     }
     std::atomic<ChipTaskState> *task_states() {
         return reinterpret_cast<std::atomic<ChipTaskState> *>(image.base() + off().task_states);
@@ -307,7 +315,8 @@ TEST(HbgSmCompaction, CarriesEveryLiveSlotsContent) {
         const ChipTaskStorage &entry = compacted.storage[i];
         EXPECT_EQ(entry.task.task_id.local_id(), static_cast<int32_t>(i)) << "slot " << i;
         EXPECT_EQ(entry.payload.tensor_count, TENSORS_PER_TASK) << "slot " << i;
-        EXPECT_EQ(entry.payload.tensor_data()[0].buffer.addr, 0x1000 + i * 0x10) << "slot " << i;
+        EXPECT_EQ(entry.payload.tensor_data<simpler::hbg::KernelTensorData>()[0].buffer.addr, 0x1000 + i * 0x10)
+            << "slot " << i;
         EXPECT_EQ(entry.slot.sub_task_local_id, static_cast<int32_t>(200 + i)) << "slot " << i;
         const ChipTaskState expected_state = i & 1 ? CHIP_TASK_COMPLETED : CHIP_TASK_PENDING;
         EXPECT_EQ(compacted.task_states()[i].load(std::memory_order_relaxed), expected_state) << "slot " << i;
@@ -400,7 +409,8 @@ TEST(HbgSmCompaction, PackedPoolsShipFewerBytesAndStillResolve) {
         // Every element resolves through the re-taken delta, and lands on this slot's
         // own region rather than a neighbour's.
         for (int32_t j = 0; j < TENSORS_PER_TASK; ++j) {
-            EXPECT_EQ(shipped->tensor_data()[j].buffer.addr, 0x1000 + i * 0x10 + j) << "slot " << i << " arg " << j;
+            EXPECT_EQ(shipped->tensor_data<simpler::hbg::KernelTensorData>()[j].buffer.addr, 0x1000 + i * 0x10 + j)
+                << "slot " << i << " arg " << j;
         }
         for (int32_t j = 0; j < SCALARS_PER_TASK; ++j) {
             EXPECT_EQ(shipped->scalar_data()[j], 0x3000 + i * 0x10 + j) << "slot " << i << " arg " << j;
@@ -423,7 +433,7 @@ TEST(HbgSmCompaction, RebindsEveryArgumentRegionInsideTheImage) {
     const auto off = compacted.off();
     const char *base = compacted.image.base();
     const char *tensor_begin = base + off.tensor_pool;
-    const char *tensor_end = tensor_begin + compacted.used.tensor_elems * sizeof(simpler::hbg::Tensor);
+    const char *tensor_end = tensor_begin + compacted.used.tensor_elems * sizeof(simpler::hbg::KernelTensorData);
     const char *scalar_begin = base + off.scalar_pool;
     const char *scalar_end = scalar_begin + compacted.used.scalar_elems * sizeof(uint64_t);
     const char *fanin_begin = base + off.fanin_pool;
@@ -431,7 +441,7 @@ TEST(HbgSmCompaction, RebindsEveryArgumentRegionInsideTheImage) {
 
     for (uint64_t i = 0; i < SUBMITTED; ++i) {
         const TaskPayload *shipped = &compacted.storage[i].payload;
-        const char *t = reinterpret_cast<const char *>(shipped->tensor_data());
+        const char *t = reinterpret_cast<const char *>(shipped->tensor_data<simpler::hbg::KernelTensorData>());
         const char *s = reinterpret_cast<const char *>(shipped->scalar_data());
         const char *f = reinterpret_cast<const char *>(shipped->fanin_data());
         EXPECT_GE(t, tensor_begin) << "slot " << i;
@@ -459,7 +469,7 @@ TEST(HbgSmCompaction, UnboundRegionsStayUnbound) {
     Compacted compacted(mirror);
 
     const TaskPayload *shipped = &compacted.storage[GRAPH_SLOT].payload;
-    EXPECT_EQ(shipped->tensor_data(), nullptr);
+    EXPECT_EQ(shipped->tensor_data<simpler::hbg::KernelTensorData>(), nullptr);
     EXPECT_EQ(shipped->scalar_data(), nullptr);
     // Its fanin region still resolves, and still inside the image.
     const char *f = reinterpret_cast<const char *>(shipped->fanin_data());
@@ -469,8 +479,12 @@ TEST(HbgSmCompaction, UnboundRegionsStayUnbound) {
         EXPECT_EQ(shipped->fanin_data()[j], static_cast<int32_t>(0x50 + GRAPH_SLOT * 0x10 + j)) << "arg " << j;
     }
     // Its neighbours are untouched by the unbound slot.
-    EXPECT_EQ(compacted.storage[1].payload.tensor_data()[0].buffer.addr, 0x1000 + 1 * 0x10);
-    EXPECT_EQ(compacted.storage[3].payload.tensor_data()[0].buffer.addr, 0x1000 + 3 * 0x10);
+    EXPECT_EQ(
+        compacted.storage[1].payload.tensor_data<simpler::hbg::KernelTensorData>()[0].buffer.addr, 0x1000 + 1 * 0x10
+    );
+    EXPECT_EQ(
+        compacted.storage[3].payload.tensor_data<simpler::hbg::KernelTensorData>()[0].buffer.addr, 0x1000 + 3 * 0x10
+    );
 }
 
 // A slot names its payload, and a payload names its regions, by an int32 delta, so
@@ -495,6 +509,22 @@ TEST(HbgSmCompaction, LayoutStaysWithinDeltaReach) {
     }
     EXPECT_GT(window, static_cast<uint64_t>(CHIP_DEFAULT_GRAPH_TASKS));
     EXPECT_GT(sm_layout::segment_offsets(window).end, REACH);
+}
+
+TEST(HbgSmCompaction, MirrorAndImageShareTheSlotPrefixAndUseTheirOwnTensorStride) {
+    const auto prefix = sm_layout::segment_offsets(3, 0, 0, 0);
+    const auto mirror = sm_layout::segment_offsets(sm_layout::ImageExtents{3, 17, 3, 9});
+    const auto image = sm_layout::image_segment_offsets({3, 17, 3, 9});
+
+    for (const auto &layout : {mirror, image}) {
+        EXPECT_EQ(layout.storage, prefix.storage);
+        EXPECT_EQ(layout.task_states, prefix.task_states);
+        EXPECT_EQ(layout.fanin_pool, prefix.end);
+        EXPECT_EQ(layout.tensor_pool - layout.fanin_pool, 128U);
+        EXPECT_EQ(layout.end - layout.scalar_pool, 128U);
+    }
+    EXPECT_EQ(mirror.scalar_pool - mirror.tensor_pool, 3 * 128U);
+    EXPECT_EQ(image.scalar_pool - image.tensor_pool, 3 * 64U);
 }
 
 // A task id indexes its slot directly, so no slot lookup masks the capacity and a
@@ -543,7 +573,7 @@ TEST(HbgSmCompaction, MovesEveryHeapAddressOntoTheRealBase) {
         EXPECT_EQ(reinterpret_cast<uint64_t>(entry.task.packed_buffer_end), packed + Mirror::kPackedStride)
             << "slot " << i;
         EXPECT_EQ(entry.payload.predicate.addr, packed + 8) << "slot " << i;
-        EXPECT_EQ(entry.payload.tensor_data()[0].buffer.addr, packed) << "slot " << i;
+        EXPECT_EQ(entry.payload.tensor_data<simpler::hbg::KernelTensorData>()[0].buffer.addr, packed) << "slot " << i;
     }
 }
 
@@ -558,7 +588,11 @@ TEST(HbgSmCompaction, LeavesNonHeapAddressesAlone) {
 
     // Tensor 1 of every task kept the address the Mirror gave it.
     for (uint64_t i = 0; i < SUBMITTED; ++i) {
-        EXPECT_EQ(compacted.storage[i].payload.tensor_data()[1].buffer.addr, 0x1000 + i * 0x10 + 1) << "slot " << i;
+        EXPECT_EQ(
+            compacted.storage[i].payload.tensor_data<simpler::hbg::KernelTensorData>()[1].buffer.addr,
+            0x1000 + i * 0x10 + 1
+        ) << "slot "
+          << i;
     }
 }
 
@@ -595,7 +629,6 @@ TEST(HbgSmCompaction, MovesEveryGraphBoundaryAddressOntoTheRealBase) {
     graph_entry.payload.tensor_count = static_cast<int32_t>(BOUNDARIES);
     auto *boundaries = graph_entry.payload.tensor_data();
     for (uint32_t j = 0; j < BOUNDARIES; ++j) {
-        boundaries[j] = simpler::hbg::Tensor{};
         boundaries[j].buffer.addr = HEAP_VIRTUAL_BASE + 0x1000 * (j + 1);
         boundaries[j].buffer.size = 0x40;
         // A caller-owned tensor: the restack asserts nothing a recording addressed is here.
@@ -603,9 +636,9 @@ TEST(HbgSmCompaction, MovesEveryGraphBoundaryAddressOntoTheRealBase) {
     }
 
     Compacted compacted(mirror, SUBMITTED, {REAL_BASE, 1ULL << 30});
-    const auto *shipped = compacted.storage[GRAPH_SLOT].payload.tensor_data();
+    const auto *shipped = compacted.storage[GRAPH_SLOT].payload.tensor_data<simpler::hbg::KernelTensorData>();
     for (uint32_t j = 0; j < BOUNDARIES; ++j) {
         EXPECT_EQ(shipped[j].buffer.addr, REAL_BASE + 0x1000 * (j + 1)) << "boundary " << j;
-        EXPECT_EQ(shipped[j].buffer.size, 0x40u) << "boundary " << j << " had a neighbouring field rewritten";
+        EXPECT_EQ(shipped[j].shapes[0], 16u) << "boundary " << j << " had a neighbouring field rewritten";
     }
 }

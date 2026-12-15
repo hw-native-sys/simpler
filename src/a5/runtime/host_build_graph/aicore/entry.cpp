@@ -12,7 +12,7 @@
 // Dispatch to a separate executor compiled for each core type.
 #include "aicore/aicore.h"
 #include "aicore/aicore_profiling_state.h"
-#include "runtime.h"
+#include "host_build_graph/device/include/runtime.h"
 #include "scheduler/gm.h"
 
 template <CoreType Architecture>

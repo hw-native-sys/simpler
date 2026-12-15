@@ -15,7 +15,6 @@
 #include <cstdlib>
 
 #include "inner_kernel.h"
-#include "runtime_types.h"
 
 #include "lane_loop.h"
 

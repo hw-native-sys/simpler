@@ -46,12 +46,9 @@ uint32_t append_section(std::vector<std::byte> &image, const std::vector<T> &val
     return static_cast<uint32_t>(offset);
 }
 
-simpler::hbg::TensorData make_test_tensor(uint64_t address, TaskId owner) {
-    simpler::hbg::TensorData tensor{};
+simpler::hbg::KernelTensorData make_test_tensor(uint64_t address) {
+    simpler::hbg::KernelTensorData tensor{};
     tensor.buffer.addr = address;
-    tensor.buffer.size = 64;
-    tensor.owner_task_id = owner;
-    tensor.extent_elem_cache = 1;
     tensor.shapes[0] = 1;
     tensor.strides[0] = 1;
     tensor.ndims = 1;
@@ -60,12 +57,17 @@ simpler::hbg::TensorData make_test_tensor(uint64_t address, TaskId owner) {
     return tensor;
 }
 
-// The same tensor in the form a boundary holds it. A boundary is this invocation's actual
-// arguments rather than anything the image carries, so it is a simpler::hbg::Tensor, and
-// it carries the caller's own provenance.
 simpler::hbg::Tensor make_test_boundary(uint64_t address) {
     simpler::hbg::Tensor tensor{};
-    tensor.init_from(make_test_tensor(address, TaskId::invalid()));
+    tensor.buffer.addr = address;
+    tensor.buffer.size = 64;
+    tensor.owner_task_id = TaskId::invalid();
+    tensor.extent_elem_cache = 1;
+    tensor.shapes[0] = 1;
+    tensor.strides[0] = 1;
+    tensor.ndims = 1;
+    tensor.dtype = DataType::FLOAT32;
+    tensor.is_contiguous = true;
     return tensor;
 }
 
@@ -85,7 +87,8 @@ enum class TestBoundary { WITH_TENSOR, NONE };
 std::vector<std::byte> make_test_graph_image(
     uint64_t graph_key, uint64_t boundary_address, uint32_t boundary_scalar_count = 1,
     TestRoot root_variant = TestRoot::ORDINARY, TestEdDefect ed_defect = TestEdDefect::NONE,
-    TestBoundary boundary_variant = TestBoundary::WITH_TENSOR
+    TestBoundary boundary_variant = TestBoundary::WITH_TENSOR,
+    GraphArgumentStorage storage = GraphArgumentStorage::SCALARS
 ) {
     std::vector<std::byte> image(sizeof(Graph));
 
@@ -121,9 +124,7 @@ std::vector<std::byte> make_test_graph_image(
         tasks[0].task_attrs = root_attrs.raw();
         tasks[0].predicate_slot = 1;
         GraphPredicate predicate{};
-        // The operand came through the boundary, which its owner is what says: replay
-        // takes the buffer from parameter 0, so the recorded address is dropped.
-        predicate.operand = make_test_tensor(0, TaskId::make_param(0));
+        predicate.operand = make_test_tensor(GRAPH_PARAMETER_TAG);
         predicate.elem_size = static_cast<uint8_t>(get_element_size(DataType::FLOAT32));
         predicate.op = static_cast<uint8_t>(PredicateOp::EQ);
         predicates.push_back(predicate);
@@ -143,7 +144,7 @@ std::vector<std::byte> make_test_graph_image(
         tasks[1].task_attrs = attrs.raw();
         tasks[1].predicate_slot = static_cast<uint16_t>(predicates.size() + 1);
         GraphPredicate predicate{};
-        predicate.operand = make_test_tensor(0, TaskId::make_param(0));
+        predicate.operand = make_test_tensor(GRAPH_PARAMETER_TAG);
         predicate.elem_size = static_cast<uint8_t>(get_element_size(DataType::FLOAT32));
         predicate.op = static_cast<uint8_t>(PredicateOp::EQ);
         predicates.push_back(predicate);
@@ -155,19 +156,11 @@ std::vector<std::byte> make_test_graph_image(
         tasks[1].total_required_subtasks = 0;
         std::fill(std::begin(tasks[1].kernel_id), std::end(tasks[1].kernel_id), INVALID_KERNEL_ID);
     }
-    // Tensor 0 came through the boundary: its owner names parameter 0, and its recorded
-    // address is dropped because replay takes the buffer from this invocation's argument.
-    // Tensor 1 is task 0's output, so its address is an offset into the graph heap.
-    //
-    // Under TestBoundary::NONE tensor 0 is heap-owned too, at an offset clear of tensor 1:
-    // with no boundary tensor there is no parameter for it to name, and graph_rebind_tensor
-    // refuses a PARAM owner whose index is past boundary_tensor_count.
-    std::vector<simpler::hbg::TensorData> tensors{
-        boundary_variant == TestBoundary::WITH_TENSOR ? make_test_tensor(0, TaskId::make_param(0)) :
-                                                        make_test_tensor(64, TaskId::make_sub_task(0, 0)),
-        make_test_tensor(16, TaskId::make_sub_task(0, 0)),
+    // Slot 0 names boundary parameter 0 or a heap offset. Slot 1 is a heap view.
+    std::vector<simpler::hbg::KernelTensorData> tensors{
+        make_test_tensor(boundary_variant == TestBoundary::WITH_TENSOR ? GRAPH_PARAMETER_TAG : 64),
+        make_test_tensor(16),
     };
-    tensors[1].buffer.size = 32;
     std::vector<uint64_t> scalars{0, 18};
     std::vector<GraphScalarInheritance> scalar_inheritance{
         GraphScalarInheritance::from_boundary(boundary_scalar_count - 1),
@@ -201,7 +194,7 @@ std::vector<std::byte> make_test_graph_image(
     size_t execution_storage_bytes = 0;
     graph_execution_storage_bytes(
         recorded_graph.task_count, recorded_graph.tensor_arg_count, recorded_graph.scalar_arg_count,
-        recorded_graph.edge_count, &execution_storage_bytes
+        recorded_graph.edge_count, &execution_storage_bytes, storage
     );
     recorded_graph.execution_storage_bytes = static_cast<uint32_t>(execution_storage_bytes);
     recorded_graph.total_bytes = static_cast<uint32_t>(image.size());
@@ -282,7 +275,7 @@ private:
 // One outer GRAPH task's packed outputs, execution storage, and boundary payload.
 //
 // The boundary regions are sized by what graph_submit_outer reserves — one
-// simpler::hbg::Tensor slot per boundary tensor, and the ARG_POOL_ALIGN-rounded scalar
+// 64-byte slot per boundary tensor, and the ARG_POOL_ALIGN-rounded scalar
 // span — rather than by the GraphTaskArgs element caps, so the fixture reserves what
 // production reserves for the widest legal boundary. They are members, not separate
 // allocations: a payload names its regions through an int32 SelfRelativePtr delta, which
@@ -337,7 +330,7 @@ public:
         return reinterpret_cast<const std::byte *>(boundary_tensors_.data() + boundary_count);
     }
     size_t boundary_tail_bytes(uint32_t boundary_count) const {
-        return (TENSOR_SLOTS - boundary_count) * sizeof(simpler::hbg::Tensor);
+        return (TENSOR_SLOTS - boundary_count) * sizeof(simpler::hbg::KernelTensorData);
     }
 
     GraphExecution *initialize_execution(
@@ -349,11 +342,11 @@ public:
             recorded_graph->boundary_scalar_count > SCALAR_SPAN) {
             return nullptr;
         }
-        std::memset(boundary_tensors_.data(), 0, TENSOR_SLOTS * sizeof(simpler::hbg::Tensor));
+        std::memset(boundary_tensors_.data(), 0, TENSOR_SLOTS * sizeof(simpler::hbg::KernelTensorData));
         // Only as many slots as the Graph counts. A boundary of none reserves no slot,
         // so slot 0 is already the tail the cases below expect untouched.
         if (recorded_graph->boundary_tensor_count > 0) {
-            boundary_tensors_[0] = make_test_boundary(boundary_address);
+            boundary_tensors_[0] = make_test_tensor(boundary_address);
         }
         storage_entry_.payload.tensor_count = recorded_graph->boundary_tensor_count;
         storage_entry_.payload.scalar_count = recorded_graph->boundary_scalar_count;
@@ -381,7 +374,7 @@ private:
     // and payload by ChipTaskStorage's layout, so three separate members would
     // resolve outside themselves.
     ChipTaskStorage storage_entry_{};
-    std::array<simpler::hbg::Tensor, TENSOR_SLOTS> boundary_tensors_{};
+    alignas(64) std::array<simpler::hbg::KernelTensorData, TENSOR_SLOTS> boundary_tensors_{};
     std::array<uint64_t, SCALAR_SPAN> boundary_scalars_{};
 };
 

@@ -10,6 +10,8 @@
  */
 
 #include "graph_execution.h"
+#include "host_build_graph/device/graph_tensor_binding.h"
+#include "host_build_graph/tensor_span.h"
 
 #include <algorithm>
 #include <cstring>
@@ -64,12 +66,6 @@ void reset_graph_payload(TaskPayload &payload) {
     payload.early_sync_drain_state.store(EARLY_SYNC_DRAIN_NONE, std::memory_order_relaxed);
 }
 
-bool graph_tensor_heap_extent_valid(const simpler::hbg::TensorData &tensor, uint64_t heap_bytes) {
-    if (tensor.owner_task_id.space() == TaskId::Space::PARAM) return tensor.buffer.addr == 0;
-    return tensor.owner_task_id.space() == TaskId::Space::SUB_TASK && tensor.buffer.addr <= heap_bytes &&
-           tensor.buffer.size <= heap_bytes - tensor.buffer.addr;
-}
-
 // Each reader has its own launch-argument view. The scheduler needs only the
 // fanin rows and indices, retained in this execution after the view expires.
 bool copy_graph_fanin(GraphExecution &execution, const GraphImageView &image, const GraphImageValue &object) {
@@ -103,48 +99,6 @@ bool copy_graph_fanin(GraphExecution &execution, const GraphImageView &image, co
     return true;
 }
 
-// Rebuild one recorded tensor for this execution. A recorded tensor is a relocation
-// record, not a tensor: the two fields replay has a base for are stored relative, and
-// this is where the base is added. Which base follows the owner:
-//
-//   a parameter    buffer comes whole from this call's argument, and `start_offset` is
-//                  the view's own offset inside that parameter, so the argument's origin
-//                  is added to it
-//   a body tensor  buffer address is an offset into the graph heap, whose base this
-//                  execution was given; `start_offset` is already its own view origin
-//
-// Everything else travels absolute, because graph_require_boundary_match pins it equal
-// before a Graph may be reused. owner_task_id and version are not touched either --
-// nothing on the device reads them off a task's arguments, the scheduler hands the kernel a
-// Tensor
-// pointer and the body's dependencies come from the Graph's CSR.
-//
-// Adding the parameter's *own* origin, rather than a partition-wide shift, is what makes
-// this hold even when a boundary slipped through the arrangement check: each tensor is
-// rebuilt against the parameter it actually came from.
-//
-// The values themselves were checked where they were produced: the recorder resolved each
-// tensor against the parameter or the producing block it actually came from, and refused
-// the body otherwise. What is checked here is only what indexes an array of this
-// execution.
-bool graph_rebind_tensor(
-    const GraphExecution &execution, const simpler::hbg::TensorData &tensor_template, simpler::hbg::Tensor *rebound_out
-) {
-    rebound_out->init_from(tensor_template);
-    const TaskId owner = rebound_out->owner_task_id;
-    if (owner.space() == TaskId::Space::PARAM) {
-        const int32_t param_index = owner.local_id();
-        if (param_index < 0 || param_index >= execution.boundary_tensor_count) return false;
-        const simpler::hbg::Tensor &boundary = execution.boundary_tensors[param_index];
-        rebound_out->buffer = boundary.buffer;
-        rebound_out->start_offset += boundary.start_offset;
-        rebound_out->address_space = boundary.address_space;
-    } else {
-        rebound_out->buffer.addr += execution.heap_base;
-    }
-    return true;
-}
-
 // Turn a Graph predicate plus its rebound operand tensor into the address
 // the scheduler reads at the dispatch point. start_offset and elem_offset are
 // element counts, so the byte offset is their sum scaled by the element width —
@@ -152,9 +106,8 @@ bool graph_rebind_tensor(
 // The Graph crossed the host boundary, so every field it contributes is
 // range-checked here: pass() memcpys elem_size bytes into an int64_t, and the
 // address must land inside the operand's own buffer.
-bool graph_predicate_resolve(
-    const simpler::hbg::Tensor &operand, const GraphPredicate &predicate, DispatchPredicate *resolved_out
-) {
+bool graph_predicate_resolve(const GraphPredicate &predicate, uint64_t extent, DispatchPredicate *resolved_out) {
+    const auto &operand = predicate.operand;
     // pass() treats an operator it does not recognize as "always dispatch", so an
     // unknown code from the image must not reach it. Enumerating the operators
     // without a default makes a newly added one a build warning here rather than
@@ -175,7 +128,7 @@ bool graph_predicate_resolve(
     if (!operator_known) return false;
     const uint64_t element_size = get_element_size(operand.dtype);
     if (element_size != 1 && element_size != 2 && element_size != 4 && element_size != 8) return false;
-    if (predicate.elem_size != element_size || predicate.elem_offset >= operand.extent_elem_cache) return false;
+    if (predicate.elem_size != element_size || predicate.elem_offset >= extent) return false;
     // The recorder bounded elem_offset by the operand's own extent. That the extent itself
     // lies inside the operand's buffer is a property of the well-formed tensor the caller
     // passed, so the scaled sum stays inside the buffer this resolves against.
@@ -218,16 +171,12 @@ GraphExecution *graph_execution_initialize_shell(
     const uintptr_t outer_base = reinterpret_cast<uintptr_t>(task.packed_buffer_base);
     const uintptr_t outer_end = reinterpret_cast<uintptr_t>(task.packed_buffer_end);
     if (outer_end < outer_base || recorded_graph.required_heap > outer_end - outer_base) return nullptr;
-    GraphExecutionStorageLayout recorded_layout{}, execution_layout{};
+    GraphExecutionStorageLayout execution_layout{};
     if (!graph_execution_storage_layout(
             recorded_graph.task_count, recorded_graph.tensor_arg_count, recorded_graph.scalar_arg_count,
-            recorded_graph.edge_count, &recorded_layout
-        ) ||
-        recorded_layout.total_bytes > recorded_graph.execution_storage_bytes ||
-        !graph_execution_storage_layout(
-            recorded_graph.task_count, recorded_graph.tensor_arg_count, recorded_graph.scalar_arg_count,
             recorded_graph.edge_count, &execution_layout, argument_storage
-        ))
+        ) ||
+        execution_layout.total_bytes > recorded_graph.execution_storage_bytes)
         return nullptr;
     uintptr_t execution_address;
     size_t execution_bytes;
@@ -395,20 +344,22 @@ bool materialize_task(
     uint64_t *kernel_arguments = execution.kernel_arguments(i);
     uint64_t *scalar_destination = kernel_arguments == nullptr ? execution.task_argument_pool + source.scalar_offset :
                                                                  kernel_arguments + source.tensor_count;
-    payload.bind_regions(execution.task_tensor_pool + source.tensor_offset, scalar_destination, nullptr);
-    simpler::hbg::Tensor *task_tensors = payload.tensor_data();
+    auto *tensors = execution.task_tensor_pool + source.tensor_offset;
+    payload.bind_regions(tensors, scalar_destination, nullptr);
     for (int32_t j = 0; j < source.tensor_count; ++j) {
-        const int32_t tensor_index = source.tensor_offset + j;
-        simpler::hbg::TensorData record{};
-        if (!graph_image_load_element<simpler::hbg::TensorData>(
-                image, object, recorded_graph.off_tensors, recorded_graph.tensor_arg_count, tensor_index, &record
+        auto &record = tensors[j];
+        simpler::hbg::TensorSpan span;
+        if (!graph_image_load_element(
+                image, object, recorded_graph.off_tensors, recorded_graph.tensor_arg_count, source.tensor_offset + j,
+                &record
             ) ||
-            !graph_tensor_heap_extent_valid(record, recorded_graph.required_heap) ||
-            !graph_rebind_tensor(execution, record, &task_tensors[j])) {
+            !graph_bind_kernel_tensor(
+                record, execution.boundary_tensors, execution.boundary_tensor_count, execution.heap_base,
+                recorded_graph.required_heap, span
+            ))
             return false;
-        }
+        if (kernel_arguments != nullptr) kernel_arguments[j] = reinterpret_cast<uint64_t>(&record);
         ++tensors_written;
-        if (kernel_arguments != nullptr) kernel_arguments[j] = reinterpret_cast<uint64_t>(&task_tensors[j]);
     }
     uint64_t *task_scalars = payload.scalar_data();
     for (int32_t j = 0; j < source.scalar_count; ++j) {
@@ -445,25 +396,22 @@ bool materialize_task(
     // Resolved after the reset, which clears the predicate every task starts from.
     if (source.predicate_slot != 0) {
         const int32_t predicate_index = static_cast<int32_t>(source.predicate_slot) - 1;
-        simpler::hbg::Tensor operand;
-        // The consuming task's own output is a valid source for a tensor arg but never
-        // for an operand: it would bind the predicate to the buffer this task has yet
-        // to write, so the dispatch decision would read whatever the heap last held.
-        // The recorder refuses it; so does the image reader, reading the same owner the
-        // rebind resolves against.
         GraphPredicate predicate{};
-        const bool predicate_loaded = predicate_index < recorded_graph.predicate_count &&
-                                      graph_image_load_element<GraphPredicate>(
-                                          image, object, recorded_graph.off_predicates, recorded_graph.predicate_count,
-                                          predicate_index, &predicate
-                                      );
-        const TaskId operand_owner = predicate_loaded ? predicate.operand.owner_task_id : TaskId::invalid();
-        if (!predicate_loaded || !graph_tensor_heap_extent_valid(predicate.operand, recorded_graph.required_heap) ||
-            (operand_owner.space() == TaskId::Space::SUB_TASK && operand_owner.local_id() == i) ||
-            !graph_rebind_tensor(execution, predicate.operand, &operand) ||
-            !graph_predicate_resolve(operand, predicate, &payload.predicate)) {
+        simpler::hbg::TensorSpan span;
+        if (!graph_image_load_element(
+                image, object, recorded_graph.off_predicates, recorded_graph.predicate_count, predicate_index,
+                &predicate
+            ) ||
+            predicate.producer_plus_one > i ||
+            !graph_bind_kernel_tensor(
+                predicate.operand, execution.boundary_tensors, execution.boundary_tensor_count, execution.heap_base,
+                recorded_graph.required_heap, span
+            ) ||
+            span.bytes == 0)
             return false;
-        }
+        const auto &operand = predicate.operand;
+        const auto extent = span.bytes / get_element_size(operand.dtype);
+        return graph_predicate_resolve(predicate, extent, &payload.predicate);
     }
     return true;
 }

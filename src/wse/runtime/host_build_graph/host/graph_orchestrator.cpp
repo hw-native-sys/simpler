@@ -50,7 +50,9 @@
 #include "host_build_graph/task_id.h"
 #include "host_build_graph/runtime_status.h"
 #include "host_build_graph/runtime_types.h"
+#include "host_build_graph/host/image_layout.h"
 #include "host_build_graph/shared_memory.h"
+#include "host_build_graph/host/task_payload.h"
 #include "host_build_graph/host/tensormap.h"
 #include "host_build_graph/types.h"
 #include "host_build_graph/tensor.h"
@@ -349,10 +351,10 @@ static bool prepare_task(
     out->slot_state->reset_for_reuse();
     orch->sm_header->tasks.reset_task_state(out->alloc_result.task_id);
 
-    out->payload->prefetch(args.tensor_count(), args.scalar_count());
+    simpler::hbg::prefetch_task_payload(*out->payload, args.tensor_count(), args.scalar_count());
 
     // prepare_task does NO payload writes: all payload content (tensors/scalars +
-    // early-dispatch fields) is initialized in TaskPayload::init, the
+    // early-dispatch fields) is initialized in init_task_payload, the
     // single payload-init point, which runs before Orch-side wiring publish.
 
     // Fields already zeroed by the reset_for_reuse() above:
@@ -662,7 +664,7 @@ static TaskOutputTensors submit_task_common(
     // region and counted them in payload.fanin_count. payload.init writes
     // tensor_count/scalar_count only and must not touch either, or it would discard
     // that.
-    payload.init(args, result, prepared.alloc_result, layout);
+    simpler::hbg::init_task_payload(payload, args, result, prepared.alloc_result, layout);
 
     // Predicate validation runs before task allocation. Copy the resolved, bounded
     // operand address into the device payload only after the rest of the payload exists.
@@ -724,7 +726,7 @@ TaskOutputTensors OrchestratorState::submit_task(const MixedKernels &, const Cor
 TaskOutputTensors wse::submit_placed_task(
     OrchestratorState *orch, int32_t kernel, const CoreTaskArgs &args, const DepInputs &dependencies
 ) {
-    if (orch->is_fatal() || !require_device_arguments(orch, args)) return {};
+    if (orch->is_fatal()) return {};
 
     // The shared Graph image carries the single SS kernel entry in its first slot.
     const auto active_mask = LaneMask::aic();
@@ -872,7 +874,7 @@ TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
 
     TaskOutputTensors outputs;
     outputs.set_task_id(prepared.task_id);
-    payload.init(args, outputs, prepared.alloc_result, layout);
+    simpler::hbg::init_task_payload(payload, args, outputs, prepared.alloc_result, layout);
     payload.fanin_count = 0;  // hidden-alloc tasks have no producer dependencies
     ORCH_STEP_LAP(g_orch_args_ns);
 

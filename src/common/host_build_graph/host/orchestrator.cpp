@@ -49,7 +49,9 @@
 #include "host_build_graph/task_id.h"
 #include "host_build_graph/runtime_status.h"
 #include "host_build_graph/runtime_types.h"
+#include "host_build_graph/host/image_layout.h"
 #include "host_build_graph/shared_memory.h"
+#include "host_build_graph/host/task_payload.h"
 #include "host_build_graph/host/tensormap.h"
 #include "host_build_graph/types.h"
 #include "host_build_graph/tensor.h"
@@ -347,7 +349,7 @@ static bool prepare_task(
     out->task = &storage.task;
     out->payload = &storage.payload;
 
-    // Bind the three argument regions before prefetch() and init(), both of which
+    // Bind the three argument regions before prefetch and initialization, both of which
     // dereference them. The scalar cursor advances in whole cache lines because init()
     // rounds its scalar memcpy up to one; a packed advance would let that rounding
     // write into the next task's region. A tensor region is aligned for any count,
@@ -373,10 +375,10 @@ static bool prepare_task(
     out->slot_state->reset_for_reuse();
     orch->sm_header->tasks.reset_task_state(out->alloc_result.task_id);
 
-    out->payload->prefetch(args.tensor_count(), args.scalar_count());
+    simpler::hbg::prefetch_task_payload(*out->payload, args.tensor_count(), args.scalar_count());
 
     // prepare_task does NO payload writes: all payload content (tensors/scalars +
-    // early-dispatch fields) is initialized in TaskPayload::init, the
+    // early-dispatch fields) is initialized in init_task_payload, the
     // single payload-init point, which runs before Orch-side wiring publish.
 
     // Fields already zeroed by the reset_for_reuse() above:
@@ -698,7 +700,7 @@ static TaskOutputTensors submit_task_common(
     // region and counted them in payload.fanin_count. payload.init writes
     // tensor_count/scalar_count only and must not touch either, or it would discard
     // that.
-    payload.init(args, result, prepared.alloc_result, layout);
+    simpler::hbg::init_task_payload(payload, args, result, prepared.alloc_result, layout);
 
     // Predicate validation runs before task allocation. Copy the resolved, bounded
     // operand address into the device payload only after the rest of the payload exists.
@@ -986,7 +988,7 @@ TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
 
     TaskOutputTensors outputs;
     outputs.set_task_id(prepared.task_id);
-    payload.init(args, outputs, prepared.alloc_result, layout);
+    simpler::hbg::init_task_payload(payload, args, outputs, prepared.alloc_result, layout);
     payload.fanin_count = 0;  // hidden-alloc tasks have no producer dependencies
     ORCH_STEP_LAP(g_orch_args_ns);
 

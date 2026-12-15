@@ -23,6 +23,7 @@
 #include "cpu_sim_context.h"
 #include "host/raii_scope_guard.h"
 #include "host_build_graph/submit_types.h"
+#include "host_build_graph/tensor_span.h"
 #include "scheduler/scheduler_graph_binding.h"
 
 #include <atomic>
@@ -657,19 +658,17 @@ struct WseRun {
                 for (uint32_t i = 0; i < work.tensor_count; ++i) {
                     auto &tensor = image.at<Tensor>(core, work.tensors_offset)[i];
                     std::memcpy(&tensor, tensor_bytes + i * sizeof(Tensor), sizeof(Tensor));
+                    simpler::hbg::TensorSpan span;
                     if (child) {
-                        SchedulerTensorBinding bound{};
-                        if (!scheduler_graph_relocate_tensor(tensor, native_node, &bound))
+                        if (!scheduler_graph_relocate_tensor(tensor, native_node, span))
                             throw std::invalid_argument("invalid WSE Block Tensor Graph binding");
-                        tensor.buffer.addr = bound.address;
-                        tensor.buffer.size = bound.bytes;
-                        tensor.start_offset = bound.origin;
-                        tensor.address_space = bound.address_space;
-                    }
-                    uint64_t address = 0, bytes = 0;
-                    if (!wse::tensor_span(tensor, address, bytes))
+                    } else if (!simpler::hbg::tensor_view_span(tensor, span)) {
                         throw std::invalid_argument("invalid WSE Tensor span");
-                    validate_storage(tensor.buffer.addr, tensor.buffer.size);
+                    }
+                    if (!tensor.buffer.addr || !span.bytes ||
+                        span.offset + span.bytes > UINT64_MAX - tensor.buffer.addr)
+                        throw std::invalid_argument("invalid WSE Tensor span");
+                    validate_storage(tensor.buffer.addr, span.offset + span.bytes);
                 }
                 const auto *values = reinterpret_cast<const uint64_t *>(descriptor_region(
                     *d, placement.scalars_offset, work.scalar_count, sizeof(uint64_t) + sizeof(int32_t),

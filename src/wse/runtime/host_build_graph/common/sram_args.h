@@ -20,6 +20,13 @@ make_sram_view(int64_t *args, const Tensor &tensor, SramView &view, uint32_t exp
     uint64_t address = 0, bytes = 0;
     if (!global || !global->sram_base || !tensor_span(tensor, address, bytes)) return false;
     const auto &access = *reinterpret_cast<const SramAccess *>(global->sram_base + global->sram_access_offset);
-    return resolve_sram(global->sram_base, access, address, bytes, view, expected_owner);
+    // A shifted view must remain in the allocation that contains its buffer base.
+    if (!resolve_sram(
+            global->sram_base, access, tensor.buffer.addr, address - tensor.buffer.addr + bytes, view, expected_owner
+        ))
+        return false;
+    view.address = address;
+    view.bytes = bytes;
+    return true;
 }
 }  // namespace wse

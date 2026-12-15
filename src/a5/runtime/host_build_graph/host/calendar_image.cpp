@@ -302,7 +302,7 @@ bool build_range_calendar(
             if (extra_offset == 0) return false;
             image.extras.push_back({extra_offset, global, graph != nullptr});
             CalendarDispatchPatch patch{};
-            patch.replica_tensor_count = prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor);
+            patch.replica_tensor_count = prefetch.tensor_bytes / sizeof(simpler::hbg::KernelTensorData);
             patch.dispatch_replica_stride = replica_stride;
             if (task_input.has_predicate) patch.predicate_extra_offset = extra_offset;
             for (uint32_t role = 0; role < 3; ++role) {

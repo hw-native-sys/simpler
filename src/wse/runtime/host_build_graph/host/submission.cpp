@@ -20,6 +20,8 @@
 #include <string>
 #include "host_build_graph/host/dep_compute.h"
 #include "host_build_graph/host/graph_submit.h"
+#include "host_build_graph/host/graph_recording.h"
+#include "host_build_graph/host/orchestrator_internal.h"
 
 namespace {
 simpler::hbg::Tensor global_tensor(
@@ -120,6 +122,8 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
         for (int32_t b = 0; b < count; ++b) {
             const auto *input = launch.block_args.empty() ? &args : launch.block_args[b];
             if (!input || input->has_error()) throw std::invalid_argument("invalid WSE Block arguments");
+            if ((b == 0 || !launch.block_args.empty()) && !simpler::hbg::require_device_arguments(&orch, *input))
+                return {};
             if (!launch.block_args.empty() &&
                 (input->explicit_dep_count() || input->predicate().op != PredicateOp::NONE))
                 throw std::invalid_argument("dependencies and predicate belong to the Kernel invocation");
@@ -160,23 +164,15 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
                 if (input->tag(i) == TensorArgType::OUTPUT)
                     throw std::invalid_argument("WSE Block arguments require preallocated SRAM Tensor views");
                 const auto &tensor = input->tensor(i).ref();
-                if (tensor.address_space != AddressSpace::DEVICE || tensor.dtype != first->tensor(i).ref().dtype)
-                    throw std::invalid_argument("WSE Block Tensor signature or address space mismatch");
-                block.tensors[i].copy(tensor);
+                if (tensor.dtype != first->tensor(i).ref().dtype)
+                    throw std::invalid_argument("WSE Block Tensor signature mismatch");
                 block.directions.push_back(input->tag(i));
                 if (recording) {
-                    if (!graph_classify_tensor(*recording, recording->task_count, tensor))
+                    if (!graph_classify_tensor(*recording, recording->task_count, tensor) ||
+                        !graph_tensor_relocation_record(*recording, tensor, block.tensors[i]))
                         throw std::invalid_argument("WSE Block Tensor is outside the Graph boundary");
-                    auto &stored = block.tensors[i];
-                    if (tensor.owner_task_id.space() == TaskId::Space::PARAM) {
-                        stored.buffer.addr = 0;
-                        stored.start_offset -= recording->bound_boundary()
-                                                   .params.tensor(tensor.owner_task_id.local_id())
-                                                   .ref()
-                                                   .start_offset;
-                    } else {
-                        stored.buffer.addr -= GRAPH_RECORD_BASE + recording->bound_boundary().param_used_heap_size;
-                    }
+                } else {
+                    simpler::hbg::pack_kernel_tensor(tensor, block.tensors[i]);
                 }
             }
             block.scalars.resize(input->scalar_count());

@@ -121,11 +121,7 @@ struct GraphCacheRecord {
 };
 
 struct GraphHostState {
-    bool separate_execution_storage{false};
-    bool (*execution_storage_bytes)(const Graph &, uint64_t *) = [](const Graph &recorded_graph, uint64_t *bytes) {
-        *bytes = recorded_graph.execution_storage_bytes;
-        return *bytes != 0;
-    };
+    GraphArgumentStorage argument_storage{GraphArgumentStorage::SCALARS};
 
     // Synchronous callers lease independent scratch; retired entries return it here.
     std::array<std::unique_ptr<GraphRecording>, MAX_RECORDED_GRAPHS_PER_RUN> fallback_scratch_cache;

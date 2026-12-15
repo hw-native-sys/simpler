@@ -13,6 +13,7 @@
 
 #include <cstring>
 
+#include "host_build_graph/host/image_pack.h"
 #include "host_build_graph/shared_memory.h"
 #include "host_build_graph/graph_execution.h"
 #include "task_image_layout.h"
@@ -41,7 +42,7 @@ inline sm_layout::SegmentOffsets layout(const char *source, uint64_t capacity, c
         used.submitted_tasks <= capacity && used.tensor_elems <= limits.tensor_elems &&
         used.scalar_elems <= limits.scalar_elems && used.fanin_elems <= limits.fanin_elems
     );
-    auto result = sm_layout::segment_offsets(sm_layout::image_extents(used));
+    auto result = sm_layout::image_segment_offsets(used);
     const auto from = sm_layout::segment_offsets(capacity);
     const auto *storage = reinterpret_cast<const ChipTaskStorage *>(source + from.storage);
     const auto *source_tensors = reinterpret_cast<const simpler::hbg::Tensor *>(source + from.tensor_pool);
@@ -84,13 +85,12 @@ inline uint64_t pack(
     copy(to.storage, from.storage, used.submitted_tasks * sizeof(ChipTaskStorage));
     copy(to.task_states, from.task_states, used.submitted_tasks * sizeof(std::atomic<ChipTaskState>));
     copy(to.fanin_pool, from.fanin_pool, used.fanin_elems * sizeof(int32_t));
-    copy(to.tensor_pool, from.tensor_pool, used.tensor_elems * sizeof(simpler::hbg::Tensor));
     std::memset(out + to.scalar_pool, 0, static_cast<size_t>(to.end - to.scalar_pool));
     const auto *input = reinterpret_cast<const ChipTaskStorage *>(source + from.storage);
     const auto *source_tensors = reinterpret_cast<const simpler::hbg::Tensor *>(source + from.tensor_pool);
     const auto *source_fanins = reinterpret_cast<const int32_t *>(source + from.fanin_pool);
     auto *storage = reinterpret_cast<ChipTaskStorage *>(out + to.storage);
-    auto *tensors = reinterpret_cast<simpler::hbg::Tensor *>(out + to.tensor_pool);
+    auto *tensors = reinterpret_cast<simpler::hbg::KernelTensorData *>(out + to.tensor_pool);
     auto *fanins = reinterpret_cast<int32_t *>(out + to.fanin_pool);
     auto *arguments = reinterpret_cast<DispatchPayload *>(out + to.scalar_pool);
     auto *boundary = reinterpret_cast<uint64_t *>(arguments + used.submitted_tasks);
@@ -124,11 +124,7 @@ inline uint64_t pack(
         if (!graph) storage[i].task.graph_execution_bytes = 0;
         dst.predicate.addr = sm_layout::rebased_heap_addr(dst.predicate.addr, heap);
     }
-    for (uint64_t i = 0; i < used.tensor_elems; ++i) {
-        const TaskId owner = tensors[i].owner_task_id;
-        always_assert(!owner.is_valid() || owner.is_global());
-        tensors[i].buffer.addr = sm_layout::rebased_heap_addr(tensors[i].buffer.addr, heap);
-    }
+    sm_layout::pack_tensor_pool(source_tensors, tensors, used.tensor_elems, heap);
     return to.end;
 }
 inline const ChipTaskStorage &task_at(const void *image, const sm_layout::SegmentOffsets &layout, uint64_t task) {
@@ -143,7 +139,8 @@ inline bool graph_storage_bytes(const Graph &recorded_graph, uint64_t *bytes) {
             recorded_graph.task_count, recorded_graph.tensor_arg_count, recorded_graph.scalar_arg_count,
             recorded_graph.edge_count, &layout, GraphArgumentStorage::KERNEL_ARGUMENTS
         ) ||
-        layout.total_bytes > static_cast<size_t>(INT32_MAX))
+        layout.total_bytes > static_cast<size_t>(INT32_MAX) ||
+        layout.total_bytes != recorded_graph.execution_storage_bytes)
         return false;
     *bytes = layout.total_bytes;
     return true;

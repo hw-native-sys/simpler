@@ -47,6 +47,8 @@
 #include "common/host_api.h"
 #include "common/launch_entry_args.h"
 #include "host_build_graph/graph_execution.h"
+#include "host_build_graph/host/image_layout.h"
+#include "host_build_graph/shared_memory.h"
 #include "host_build_graph/host/graph_host_state.h"
 #include "host_build_graph/host/dep_gen_host_graph.h"
 #include "host_build_graph/host/host_tensor_access.h"

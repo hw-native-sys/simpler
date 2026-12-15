@@ -72,7 +72,9 @@ set(A5_HBG_CALENDAR_SOURCES
 # next one added to those directories is silently absent from every test that
 # should have had it.
 file(GLOB_RECURSE HBG_SHARED_RUNTIME_SOURCES CONFIGURE_DEPENDS ${HBG_COMMON_SHARED_DIR}/*.cpp)
-list(APPEND HBG_SHARED_RUNTIME_SOURCES ${HBG_HOST_DIR}/tensormap.cpp)
+list(APPEND HBG_SHARED_RUNTIME_SOURCES
+    ${HBG_HOST_DIR}/tensormap.cpp
+    ${HBG_HOST_DIR}/shared_memory_init.cpp)
 
 file(GLOB _hbg_orch_host_sources CONFIGURE_DEPENDS ${HBG_HOST_DIR}/*.cpp)
 # The orchestrator's two capture sinks are the exception: support/hbg_orch_stubs.cpp

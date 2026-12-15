@@ -464,11 +464,11 @@ answer this: a recording's space starts just above zero and a real device addres
 is 48-bit, so the two overlap, and an address test would attribute a foreign
 tensor to whichever parameter it happened to land on.
 
-**A recorded tensor is its own relocation record.** Nothing travels beside it
-saying where its storage comes from: its owner already says that, and only its
-buffer address has to move. A parameter's is dropped — replay takes the buffer
-from this invocation's argument — and a body tensor's is stored relative to the
-Graph's compacted output region `[0, required_heap)`. After recording,
+**A recorded tensor is its own relocation record.** The Host classifies
+the tensor using its owner. For a boundary parameter it stores the parameter
+index with bit 63 set in `buffer.addr`. Replay takes the buffer from that argument
+and adds its origin to the relative `start_offset`. A body tensor carries a
+byte offset into the compacted Graph heap and its own element origin. After recording,
 `compact_graph_heap` packs internal buffers by completion-lifetime order without
 adding dependencies: offsets may be reordered by size and non-overlapping
 lifetimes may share the same relative offset, while replay still adds only the
@@ -631,11 +631,13 @@ framing check requires the magic, a size that admits a `Graph`, a
 `total_bytes` equal to the header's own, and a key equal to the header's before
 any section offset is read out of the image.
 
-All references are 32-bit offsets from the Graph image base. A tensor is stored as
-`TensorData`, the 96-byte base the 64-byte-aligned runtime `Tensor` derives from:
-the image is built in a byte vector, which has nowhere to put an over-aligned
-element. The upload is therefore one contiguous copy with no raw Host pointers
-and no relocation pass.
+Section offsets are 32 bits relative to the Graph image base. A2/A3, A5 and
+WSE share one 64-byte layout for tensor arguments and predicate operands.
+The Host writes `KernelTensorData` records at natural alignment. A predicate
+also identifies the producer of a heap operand so the reader can reject a
+predicate on the consumer's own output. Each invocation copies the records
+into its 64-byte-aligned `Tensor` pool, resolves their buffer addresses and
+element origins, and publishes the kernel arguments.
 
 The recorder constructs the sub-tasks, their dependency rows and the packed argument
 layout before publishing the Graph. A2/A3 and A5 consume that topology directly.
@@ -660,12 +662,9 @@ For a cache hit, the Host Orchestrator:
 5. emits one outer `GRAPH` task;
 6. stores boundary values in the outer task's ordinary compact argument pools.
 
-The outer Graph's tensor region holds ordinary `Tensor` values, one pool slot per
-boundary parameter — the same element type and stride every other task's argument
-pool uses. That uniformity is what lets the shared-memory restack walk every
-task's tensors in one pass rather than switching element stride on the `GRAPH`
-kind. Graph scheduling never dispatches the outer payload as a kernel payload;
-device materialization reads the boundary from it directly.
+The outer Graph uses one tensor slot per boundary parameter with the same
+64-byte stride as ordinary tasks on all three backends. Graph scheduling reads the outer payload directly
+when binding the boundary.
 
 Sub-tasks consume no task-table slots. One execution storage range holds their
 descriptors, payloads, slot state, argument pools, fanin rows and completion states:

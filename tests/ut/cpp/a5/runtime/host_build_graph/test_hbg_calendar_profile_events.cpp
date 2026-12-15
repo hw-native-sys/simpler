@@ -10,7 +10,6 @@
  */
 
 #include "inner_kernel.h"
-#include "runtime_types.h"
 #include "scheduler/profiling_record.h"
 
 // Use the same translation-unit policy as the device's task_profiled.cpp.

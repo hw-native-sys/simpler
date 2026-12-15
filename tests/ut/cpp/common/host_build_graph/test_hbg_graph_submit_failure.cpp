@@ -113,6 +113,87 @@ protected:
     }
 };
 
+class InvalidTensorSubmitTest : public HbgGraphSubmitFailureTest,
+                                public ::testing::WithParamInterface<int> {};
+
+TEST_P(InvalidTensorSubmitTest, RefusesTheViewBeforeClaimingATask) {
+    const uint32_t shape[]{2};
+    simpler::hbg::Tensor tensor{};
+    tensor.init_external(reinterpret_cast<void *>(0x1000), 128, shape, 1, DataType::UINT32, 0, false);
+    switch (GetParam()) {
+    case 0:
+        tensor.ndims = 0;
+        break;
+    case 1:
+        tensor.ndims = MAX_TENSOR_DIMS + 1;
+        break;
+    case 2:
+        tensor.dtype = static_cast<DataType>(UINT8_MAX);
+        break;
+    case 3:
+        tensor.buffer.addr = 0;
+        break;
+    case 4:
+        tensor.buffer.addr = UINT64_MAX - 31;
+        break;
+    case 5:
+        tensor.start_offset = 31;
+        break;
+    case 6:
+        tensor.strides[0] = 0;
+        break;
+    case 7:
+        tensor.start_offset = UINT64_MAX;
+        break;
+    case 8:
+        tensor.strides[0] = UINT32_MAX;
+        break;
+    }
+    CoreTaskArgs args;
+    args.add_input(tensor);
+    orch.begin_scope();
+    EXPECT_FALSE(orch.submit_dummy_task(args).task_id().is_valid());
+    EXPECT_EQ(orch.fatal_code.load(), SIMPLER_ERROR_INVALID_ARGS);
+    EXPECT_EQ(orch.task_allocator.active_count(), 0);
+}
+INSTANTIATE_TEST_SUITE_P(Geometry, InvalidTensorSubmitTest, ::testing::Range(0, 9));
+
+TEST_F(HbgGraphSubmitFailureTest, RejectsUnrepresentableOutputStrideBeforeAllocation) {
+    const uint32_t shape[]{2, 65536, 65536};
+    TensorCreateInfo output(shape, 3, DataType::FLOAT32);
+    CoreTaskArgs args;
+    args.add_output(output);
+    orch.begin_scope();
+    EXPECT_FALSE(orch.alloc_tensors(args).task_id().is_valid());
+    EXPECT_EQ(orch.fatal_code.load(), SIMPLER_ERROR_INVALID_ARGS);
+    EXPECT_EQ(orch.task_allocator.active_count(), 0);
+    EXPECT_EQ(orch.task_allocator.heap_top(), 0U);
+}
+
+TEST_F(HbgGraphSubmitFailureTest, EmptyViewNeedsNoBackingBuffer) {
+    const uint32_t shape[]{0};
+    auto tensor = simpler::hbg::make_tensor_external(nullptr, shape, 1);
+    tensor.start_offset = UINT64_MAX;
+    CoreTaskArgs args;
+    args.add_input(tensor);
+    orch.begin_scope();
+    EXPECT_TRUE(orch.submit_dummy_task(args).task_id().is_valid());
+    EXPECT_FALSE(orch.is_fatal());
+}
+
+TEST_F(HbgGraphSubmitFailureTest, RejectsOutOfBoundsBoundaryBeforeOpeningGraph) {
+    const uint32_t shape[]{2};
+    auto tensor = simpler::hbg::make_tensor_external(reinterpret_cast<void *>(0x1000), shape, 1);
+    tensor.start_offset = 1;
+    GraphTaskArgs args;
+    args.add_input(tensor);
+    orch.begin_scope();
+    EXPECT_TRUE(orch.graph_begin(0x1714, args).has_error);
+    EXPECT_EQ(orch.fatal_code.load(), SIMPLER_ERROR_INVALID_ARGS);
+    EXPECT_FALSE(graph_state->any_recording());
+    EXPECT_EQ(orch.task_allocator.active_count(), 0);
+}
+
 TEST_F(HbgGraphSubmitFailureTest, InFlightGraphInvocationsReserveHeapOnlyAtCommit) {
     std::array<uint32_t, 16> storage{};
     uint32_t shape[] = {static_cast<uint32_t>(storage.size())};
@@ -1062,7 +1143,7 @@ TEST_F(HbgGraphSubmitFailureTest, AnOrdinaryAllocationInterleavesWithADeferredSh
 // two recordings under different graph_keys whatever their boundaries are.
 struct BoundaryRecording {
     uint64_t graph_key;
-    simpler::hbg::TensorData recorded;
+    simpler::hbg::KernelTensorData recorded;
 };
 
 TEST_F(HbgGraphSubmitFailureTest, RecordsAGraphWhoseBoundaryLivesInTheHeapWindow) {
@@ -1133,10 +1214,10 @@ TEST_F(HbgGraphSubmitFailureTest, RecordsAGraphWhoseBoundaryLivesInTheHeapWindow
         // off_tensors is an offset into the Graph image, whose base is what
         // graph_image resolves to. The body's one task takes the parameter first and
         // its own output second, so entry 0 is the tensor under test.
-        const auto *tensors = reinterpret_cast<const simpler::hbg::TensorData *>(
+        const auto *tensors = reinterpret_cast<const simpler::hbg::KernelTensorData *>(
             reinterpret_cast<const std::byte *>(recorded_graph) + recorded_graph->off_tensors
         );
-        if (tensors[0].owner_task_id.space() != TaskId::Space::PARAM) {
+        if (tensors[0].buffer.addr != GRAPH_PARAMETER_TAG) {
             ADD_FAILURE() << "graph_key " << graph_key << " did not record its first tensor arg as a parameter";
             return std::nullopt;
         }
@@ -1156,34 +1237,19 @@ TEST_F(HbgGraphSubmitFailureTest, RecordsAGraphWhoseBoundaryLivesInTheHeapWindow
     // Two distinct Graphs, so the comparison below is between two recordings
     // rather than one Graph against itself.
     EXPECT_NE(heap_recording->graph_key, caller_recording->graph_key);
-    // Field-wise rather than byte-wise: a Tensor writes only the shape and stride slots its
-    // ndims covers, so the trailing ones hold whatever the view before it left there.
-    const simpler::hbg::TensorData &from_heap = heap_recording->recorded;
-    const simpler::hbg::TensorData &from_caller = caller_recording->recorded;
-    EXPECT_EQ(from_heap.buffer.addr, 0u) << "a parameter's recorded address is dropped, not kept";
-    EXPECT_EQ(from_caller.buffer.addr, 0u) << "a parameter's recorded address is dropped, not kept";
-    const bool same =
-        from_heap.buffer.size == from_caller.buffer.size && from_heap.owner_task_id == from_caller.owner_task_id &&
-        from_heap.start_offset == from_caller.start_offset &&
-        from_heap.extent_elem_cache == from_caller.extent_elem_cache && from_heap.version == from_caller.version &&
-        from_heap.ndims == from_caller.ndims && from_heap.dtype == from_caller.dtype &&
-        from_heap.manual_dep == from_caller.manual_dep && from_heap.is_contiguous == from_caller.is_contiguous &&
-        from_heap.address_space == from_caller.address_space &&
-        std::equal(
-            std::begin(from_heap.shapes), std::begin(from_heap.shapes) + from_heap.ndims, std::begin(from_caller.shapes)
-        ) &&
-        std::equal(
-            std::begin(from_heap.strides), std::begin(from_heap.strides) + from_heap.ndims,
-            std::begin(from_caller.strides)
-        );
-    EXPECT_TRUE(same) << "a recorded parameter must not depend on where its buffer lives";
+    const auto &from_heap = heap_recording->recorded;
+    const auto &from_caller = caller_recording->recorded;
+    EXPECT_EQ(from_heap.buffer.addr, GRAPH_PARAMETER_TAG);
+    EXPECT_EQ(from_caller.buffer.addr, GRAPH_PARAMETER_TAG);
+    EXPECT_EQ(std::memcmp(&from_heap, &from_caller, sizeof(from_heap)), 0)
+        << "a recorded parameter must not depend on where its buffer lives";
     // The address the recording saw stayed in the heap window, i.e. the test really
     // exercised a heap-resident boundary rather than a coincidentally-real address.
     EXPECT_GE(reinterpret_cast<uint64_t>(heap_resident), HEAP_VIRTUAL_BASE);
     EXPECT_LT(reinterpret_cast<uint64_t>(heap_resident) + nbytes, HEAP_VIRTUAL_BASE + MAX_HEAP_CAPACITY);
 }
 
-// A hidden-alloc task's payload passes through TaskPayload::init() and nothing
+// A hidden-alloc task's payload passes through init_task_payload() and nothing
 // else — unlike an ordinary task, no dispatch-predicate assignment follows it,
 // and unlike an outer GRAPH task, no graph_reset_outer_payload precedes it. So
 // init() is where its predicate has to acquire a defined value: the ring's payload

@@ -33,7 +33,7 @@
 namespace simpler::hbg {
 
 /**
- * The runtime's working tensor (128B = 2 cache lines).
+ * The Host orchestrator's working tensor (128B = 2 cache lines).
  *
  * A `ChipTensor` names a resolved buffer and a strided view of it; this type adds
  * what the runtime has *decided* about that view — its producing task, its
@@ -61,13 +61,11 @@ namespace simpler::hbg {
  *
  * Layout: cache line 1 holds hot-path fields (buffer, owner_task_id,
  * start_offset, version, ndims, dtype, flags, shapes); cache line 2 holds
- * stride + cached extent_elem. The fields themselves live in TensorData, which is
- * the same set packed to 96 bytes for the Graph image; Tensor adds only the
- * alignment that puts the hot set in one line.
+ * strides and cached extent. The Host packs the live view into one
+ * KernelTensorData slot per kernel argument.
  *
  * Construction:
- * Default construction is public (Tensor doubles as wire / TaskArgs / blob
- * storage, which needs a default-constructible element) but yields an
+ * Host argument storage requires a default constructor. It yields an
  * UNINITIALIZED object that must be filled before use. The parameterized
  * constructor is private, so a *valid* Tensor (real buffer, row-major strides)
  * is obtained only through controlled entry points:
@@ -79,11 +77,11 @@ namespace simpler::hbg {
  * Tensor — TensorData in the runtime's own working form.
  *
  * Adds 64-byte alignment and nothing else: the hot set then occupies exactly one
- * cache line, so every field a dispatch reads comes in a single fetch. The alignment
+ * cache line, so orchestration can read the hot fields in one fetch. The alignment
  * is also what rounds 96 up to 128, which is where the second line's spare 32 bytes
  * come from — they are padding, not a field, and no reader may rely on their content.
  *
- * Declaring a data member here would end the standard layout the device copy requires:
+ * Declaring a data member here would end the standard layout Host argument storage requires:
  * at most one class in a hierarchy may have non-static data members.
  */
 struct alignas(64) Tensor : TensorData {
@@ -94,8 +92,7 @@ struct alignas(64) Tensor : TensorData {
     Tensor() = default;
 
     // --- Copy / move / destroy ---
-    // Trivially copyable: the payload is memcpy'd to the device, so the default
-    // copy must be byte-for-byte. init_from copies the active view geometry.
+    // Host copies preserve all fields. init_from copies the active view geometry.
     Tensor(const Tensor &) = default;
     Tensor &operator=(const Tensor &) = default;
     Tensor(Tensor &&) = default;
@@ -464,7 +461,7 @@ private:
 
 static_assert(
     std::is_trivially_copyable_v<Tensor> && std::is_standard_layout_v<Tensor>,
-    "the payload holding these is copied to the device verbatim"
+    "Host argument storage requires trivially copyable tensors"
 );
 static_assert(sizeof(Tensor) == 128, "Tensor must be exactly 2 cache lines (128 bytes)");
 

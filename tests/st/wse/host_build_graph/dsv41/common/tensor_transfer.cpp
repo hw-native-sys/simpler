@@ -21,8 +21,7 @@ struct ObservationHeader {
 static_assert(sizeof(ObservationHeader) == 32);
 
 uint8_t *bytes(const Tensor &tensor) {
-    if (tensor.ndims != 1 || tensor.dtype != DataType::UINT8 || tensor.strides[0] != 1 || !tensor.shapes[0] ||
-        tensor.start_offset > tensor.buffer.size || tensor.shapes[0] > tensor.buffer.size - tensor.start_offset)
+    if (tensor.ndims != 1 || tensor.dtype != DataType::UINT8 || tensor.strides[0] != 1 || !tensor.shapes[0])
         __builtin_trap();
     return reinterpret_cast<uint8_t *>(tensor.buffer.addr) + tensor.start_offset;
 }

@@ -40,6 +40,7 @@
 #include "host_build_graph/entry_args.h"  // EntryArgsStorage
 #include "profiling_config.h"
 #include "host_build_graph/submit_types.h"
+#include "host_build_graph/constants.h"
 #include "task_args.h"
 #include "tensor.h"
 #include "host_build_graph/tensor_create_info.h"  // runtime-only TensorCreateInfo + materialization helpers
@@ -49,26 +50,9 @@
 static_assert(NUM_TASK_TIMING_SLOTS <= 16, "timing tag must fit TaskAttrs' 4-bit field");
 static_assert(TASK_TIMING_SLOT_NONE == -1, "TaskAttrs::timing_slot() reports untagged as -1");
 
-typedef enum {
-    ASYNC_ENGINE_SDMA = 0,
-    ASYNC_ENGINE_ROCE = 1,
-    ASYNC_ENGINE_URMA = 2,
-    ASYNC_ENGINE_CCU = 3,
-    NUM_ASYNC_ENGINES = 4,
-} AsyncEngine;
-
-enum class CompletionType : int32_t {
-    COUNTER = 0,
-};
-
 // =============================================================================
 // Task Output ChipTensors (return value from submit)
 // =============================================================================
-
-enum class ScopeMode : uint8_t {
-    AUTO = 0,
-    MANUAL = 1,
-};
 
 /**
  * TaskOutputTensors — returned by submit, holds materialized output ChipTensors.
@@ -943,10 +927,6 @@ protected:
 //   orchestration (small, stack-friendly). On the inheritable layer: a sub-task's
 //   slot may forward a Graph boundary parameter.
 using CoreTaskArgs = InheritableArg<MAX_TENSOR_ARGS, MAX_SCALAR_ARGS>;
-
-// Tensor and scalar capacity of a Graph boundary.
-inline constexpr int32_t GRAPH_MAX_TENSOR_ARGS = 128;
-inline constexpr int32_t GRAPH_MAX_SCALAR_ARGS = 64;
 
 /**
  * A Graph's argument list.

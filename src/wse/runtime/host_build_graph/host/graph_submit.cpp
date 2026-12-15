@@ -565,7 +565,7 @@ TaskOutputTensors wse::graph_record_submit_with_dependencies(
     task.record_packed_base = packed_base_addr;
     task.total_output_size = aligned_output;
 
-    // Build the tensor list exactly as TaskPayload::init: inputs/inouts copy
+    // Build the tensor list exactly as init_task_payload: inputs/inouts copy
     // the caller's simpler::hbg::Tensor; outputs materialize from the create-info onto the
     // scratch buffer and carry the recorded task's owner id.
     const int32_t tensor_count = args.tensor_count();
@@ -639,10 +639,11 @@ TaskOutputTensors wse::graph_record_submit_with_dependencies(
         // index vector that leaves the operand's extent is caught here too: materialize
         // would otherwise reject the baked offset on the device, where the failure is a
         // Scheduler fatal rather than a named unsupported construct.
+        const bool valid_operand = operand != nullptr && operand->address_space == AddressSpace::DEVICE &&
+                                   pred.operand.ndims <= operand->ndims && simpler::hbg::valid_device_view(*operand);
         const uint64_t flat_offset =
-            operand == nullptr ? 0 : operand->compute_flat_offset(pred.operand.indices, pred.operand.ndims);
-        if (operand == nullptr || operand->address_space != AddressSpace::DEVICE || operand->ndims > MAX_TENSOR_DIMS ||
-            pred.operand.ndims > operand->ndims || flat_offset < operand->start_offset ||
+            valid_operand ? operand->compute_flat_offset(pred.operand.indices, pred.operand.ndims) : 0;
+        if (!valid_operand || flat_offset < operand->start_offset ||
             flat_offset - operand->start_offset >= operand->extent_elem_cache ||
             !graph_classify_tensor(recording, task_index, *operand) ||
             (operand->owner_task_id.space() == TaskId::Space::SUB_TASK &&

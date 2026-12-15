@@ -14,6 +14,7 @@
 
 #include "host_build_graph/host/tensormap.h"
 #include "host_build_graph/tensor.h"
+#include "host_build_graph/tensor_span.h"
 #include "task_interface/tensor.h"
 
 namespace {
@@ -68,13 +69,15 @@ TEST(HbgTensorContiguity, GraphImageCopyPreservesSingletonStrideAndExtent) {
     const auto arg = make_tensor_strided(reinterpret_cast<void *>(0x1000), shapes, strides, 2);
     const auto tensor = simpler::hbg::Tensor::from_boundary(arg);
     ASSERT_TRUE(tensor.is_contiguous);
-    simpler::hbg::TensorData image{};
-    image.init_from(tensor);
+    simpler::hbg::KernelTensorData image{};
+    simpler::hbg::pack_kernel_tensor(tensor, image);
+    simpler::hbg::TensorSpan span;
+    ASSERT_TRUE(simpler::hbg::tensor_view_span(image, span));
     EXPECT_TRUE(image.is_contiguous);
-    EXPECT_EQ(image.extent_elem_cache, 64U);
+    EXPECT_EQ(span.bytes, 64U * get_element_size(image.dtype));
     EXPECT_EQ(image.strides[1], 64U);
     simpler::hbg::Tensor restored;
-    restored.init_from(image);
+    restored.init_from(tensor);
     EXPECT_EQ(restored.to_boundary().strides[1], 64U);
     const uint32_t reshaped[] = {64};
     const auto view = restored.reshape(reshaped, 1);
@@ -99,13 +102,15 @@ TEST(HbgTensorContiguity, GraphImageCopyPreservesGappedStorage) {
     const uint32_t strides[] = {2, 64};
     const auto arg = make_tensor_strided(reinterpret_cast<void *>(0x1000), shapes, strides, 2);
     const auto tensor = simpler::hbg::Tensor::from_boundary(arg);
-    simpler::hbg::TensorData image{};
-    image.init_from(tensor);
+    simpler::hbg::KernelTensorData image{};
+    simpler::hbg::pack_kernel_tensor(tensor, image);
+    simpler::hbg::TensorSpan span;
+    ASSERT_TRUE(simpler::hbg::tensor_view_span(image, span));
     EXPECT_FALSE(image.is_contiguous);
-    EXPECT_EQ(image.extent_elem_cache, 127U);
+    EXPECT_EQ(span.bytes, 127U * get_element_size(image.dtype));
     EXPECT_EQ(image.strides[0], 2U);
     simpler::hbg::Tensor restored;
-    restored.init_from(image);
+    restored.init_from(tensor);
     EXPECT_FALSE(restored.is_contiguous);
     EXPECT_EQ(restored.extent_elem_cache, 127U);
     const uint32_t reshaped[] = {64};

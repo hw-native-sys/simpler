@@ -11,6 +11,12 @@
 
 #pragma once
 
+#include <cstdint>
+
+// Tensor and scalar capacity of a Graph boundary.
+inline constexpr int32_t GRAPH_MAX_TENSOR_ARGS = 128;
+inline constexpr int32_t GRAPH_MAX_SCALAR_ARGS = 64;
+
 #define CHIP_ALIGN_SIZE 64        // Cache line alignment
 #define PACKED_OUTPUT_ALIGN 1024  // Each output in packed buffer aligned to 1024B; gap is padding
 #define CHIP_ALIGN_UP(x, align) (((x) + (align) - 1) & ~((align) - 1))

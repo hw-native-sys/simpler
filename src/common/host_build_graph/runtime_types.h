@@ -52,7 +52,12 @@
 #include "host_build_graph/self_relative_ptr.h"
 #include "host_build_graph/submit_types.h"
 #include "host_build_graph/task_id.h"
+#if __has_include("hbg_device_tensor.h")
+#include "hbg_device_tensor.h"
+#include "task_interface/arg_direction.h"
+#else
 #include "host_build_graph/types.h"
+#endif
 
 // Spin-wait hint for AICPU threads.  On real hardware the AICPU has dedicated
 // ARM A55 cores — no OS yield is needed, so the hint is a no-op.  In simulation
@@ -162,9 +167,9 @@ inline constexpr uint64_t READY_QUEUE_CAPACITY_LIMIT = 131072;
 #define CHIP_MAX_FANIN 128
 
 // Alignment of every per-task region inside an argument pool. Each region starts
-// and ends on a cache line so TaskPayload::init's round-up scalar memcpy stays
-// inside the task's own region — see its comment. simpler::hbg::Tensor is already 2 cache
-// lines, so only the fanin and scalar regions need the round-up.
+// and ends on a cache line so the Host's rounded scalar copy stays
+// inside the task's own region. Host and device tensor strides are both whole
+// cache lines, so only the fanin and scalar regions need rounding.
 inline constexpr int32_t ARG_POOL_ALIGN = 64;
 
 // Dependency-degree diagnostic: warn once when a task's fanin or a producer's
@@ -381,7 +386,7 @@ struct TaskPayload {
     // classify_fanin_state against the shared-memory task_states. Hard-capped at
     // CHIP_MAX_FANIN (no dep-pool spill). Unbound on a sub-task, whose
     // dependencies live in the Graph's fanin CSR instead.
-    simpler::hbg::SelfRelativePtr<simpler::hbg::Tensor> tensors;
+    simpler::hbg::SelfRelativePtr<std::byte> tensors;
     simpler::hbg::SelfRelativePtr<uint64_t> scalars;
     simpler::hbg::SelfRelativePtr<int32_t> fanin;
     // On a launch-backed task, resolve all three deltas in the immutable RTS
@@ -443,8 +448,18 @@ struct TaskPayload {
     // a store through an unrelated pointer in the loop body is enough to stop the
     // compiler hoisting that load — build_payload's args[] writes are exactly that.
     const TaskPayload &argument_source() const { return image_arguments == nullptr ? *this : *image_arguments; }
-    simpler::hbg::Tensor *tensor_data() { return argument_source().tensors.get(); }
-    const simpler::hbg::Tensor *tensor_data() const { return argument_source().tensors.get(); }
+    template <class TensorType = simpler::hbg::Tensor>
+    TensorType *tensor_data() {
+        return const_cast<TensorType *>(static_cast<const TaskPayload &>(*this).tensor_data<TensorType>());
+    }
+    template <class TensorType = simpler::hbg::Tensor>
+    const TensorType *tensor_data() const {
+        static_assert(
+            std::is_same_v<TensorType, simpler::hbg::Tensor> ||
+            std::is_base_of_v<simpler::hbg::TensorFields, TensorType>
+        );
+        return reinterpret_cast<const TensorType *>(argument_source().tensors.get());
+    }
     uint64_t *scalar_data() { return argument_source().scalars.get(); }
     const uint64_t *scalar_data() const { return argument_source().scalars.get(); }
     int32_t *fanin_data() { return argument_source().fanin.get(); }
@@ -452,94 +467,26 @@ struct TaskPayload {
 
     /**
      * Point this payload's three argument regions at pool-resident storage. Must run
-     * before prefetch() and init(), which dereference them.
+     * before the Host prefetches and fills these regions.
      *
      * A sub-task passes nullptr for fanin: its dependencies come from the
      * Graph's CSR, so the region does not exist and fanin_count stays 0.
      */
     void bind_regions(simpler::hbg::Tensor *tensor_region, uint64_t *scalar_region, int32_t *fanin_region) {
+        bind_argument_bytes(reinterpret_cast<std::byte *>(tensor_region), scalar_region, fanin_region);
+    }
+
+    template <typename TensorType>
+    void bind_regions(TensorType *tensor_region, uint64_t *scalar_region, int32_t *fanin_region) {
+        static_assert(std::is_base_of_v<simpler::hbg::TensorFields, TensorType>);
+        bind_argument_bytes(reinterpret_cast<std::byte *>(tensor_region), scalar_region, fanin_region);
+    }
+
+    void bind_argument_bytes(std::byte *tensor_region, uint64_t *scalar_region, int32_t *fanin_region) {
         image_arguments = nullptr;
         tensors.set(tensor_region);
         scalars.set(scalar_region);
         fanin.set(fanin_region);
-    }
-
-    /**
-     * Prefetch (for write) the regions init() is about to fill so the stores land
-     * in warm cache. tensor_count/scalar_count come from the Arg — the payload's
-     * own counts are not set until init(). A member fn lowers to the same prefetch
-     * instructions as a free function (`this` is just a register), no cache impact.
-     */
-    void prefetch(int32_t tensor_count, int32_t scalar_count) const {
-        const simpler::hbg::Tensor *t = tensor_data();
-        for (int32_t i = 0; i < tensor_count; i++) {
-            __builtin_prefetch(&t[i], 1, 3);
-            __builtin_prefetch(reinterpret_cast<const char *>(&t[i]) + 64, 1, 3);
-        }
-        const uint64_t *s = scalar_data();
-        for (int32_t i = 0; i < scalar_count; i += 8) {
-            __builtin_prefetch(&s[i], 1, 3);
-        }
-        __builtin_prefetch(this, 1, 3);
-        __builtin_prefetch(reinterpret_cast<const char *>(this) + 64, 1, 3);
-        __builtin_prefetch(reinterpret_cast<const char *>(this) + 128, 1, 3);
-    }
-
-    /**
-     * Initialize payload: copy tensors, store scalars.
-     *
-     * For each param slot, the tensor source is determined by TensorArgType:
-     * - OUTPUT -> use materialized_outputs.output_ptr(out_idx++)
-     * - INPUT / INOUT -> use refs[i].tensor
-     *
-     * @param args                Task arguments (tensors + scalars)
-     * @param result  Materialized output tensors (from TensorCreateInfo path)
-     */
-    void
-    init(const CoreTaskArgs &args, TaskOutputTensors &result, TaskAllocResult &alloc_result, OutputLayout &layout) {
-        tensor_count = args.tensor_count();
-        scalar_count = args.scalar_count();
-
-        // bind_regions must already have run: an unbound region reads back as null and
-        // the stores below would go through it. A count of zero needs no region, so a
-        // task with neither argument kind may leave both unbound.
-        debug_assert(args.tensor_count() == 0 || tensor_data() != nullptr);
-        debug_assert(args.scalar_count() == 0 || scalar_data() != nullptr);
-
-        simpler::hbg::Tensor *dst = tensor_data();
-        for (int32_t i = 0; i < args.tensor_count(); i++) {
-            if (args.tag(i) != TensorArgType::OUTPUT) {
-                dst[i].copy(args.tensor(i).ref());
-            } else {
-                init_tensor_from_create_info(
-                    dst[i], args.tensor(i).create_info(),
-                    reinterpret_cast<void *>(reinterpret_cast<char *>(alloc_result.packed_base) + layout.offsets[i]),
-                    layout.buffer_sizes[i]
-                );
-                dst[i].owner_task_id = result.task_id();
-                result.materialize_output(dst[i]);
-            }
-        }
-        // A slot is a value, so this is one memcpy of scalar_count entries. The trailing
-        // padding of this task's cache-line-aligned region keeps whatever it held --
-        // nothing reads past the count.
-        args.pack_scalars(scalar_data());
-
-        // The task table's payload storage is raw shared memory that no constructor
-        // runs over, so an unset predicate reads back as whatever the slot last held —
-        // and compact_live_image translates predicate.addr as a graph-heap address
-        // for every submitted slot. An ordinary task overwrites this right
-        // after init(); a hidden-alloc task has nothing following it, so this is
-        // the only value its predicate ever gets.
-        predicate = DispatchPredicate{};
-        dump_metadata = {};
-#if SIMPLER_DFX
-        dump_metadata.dump_arg_mask = args.dump_arg_mask();
-        dump_metadata.dump_arg_flags = args.dump_arg_index_ambiguous_mask();
-        memcpy(dump_metadata.scalar_dtypes, args.scalar_dtypes(), args.scalar_count() * sizeof(uint8_t));
-#endif
-
-        reset_execution_state();
     }
 
     // Only execution progress: argument regions, predicate and dump metadata survive replay.
@@ -587,7 +534,6 @@ static_assert(
     std::is_trivially_copyable_v<TaskPayload> && std::is_standard_layout_v<TaskPayload>,
     "TaskPayload crosses to the device by memcpy"
 );
-static_assert(sizeof(simpler::hbg::Tensor) == 128, "simpler::hbg::Tensor must be 2 cache lines");
 
 /**
  * Per-task slot scheduling state. Only the scheduler mutates it, but it lives

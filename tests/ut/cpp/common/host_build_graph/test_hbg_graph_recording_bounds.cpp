@@ -97,6 +97,24 @@ TEST_F(HbgGraphRecordingBoundsTest, PackedImageIsIndependentOfPreviousBufferCont
     std::vector<std::byte> second(layout->total_bytes, std::byte{0x7F});
     ASSERT_TRUE(graph_pack_image(*recording, *layout, first.data()));
     ASSERT_TRUE(graph_pack_image(*recording, *layout, second.data()));
+
+    constexpr auto storage_kind = GraphArgumentStorage::KERNEL_ARGUMENTS;
+    const auto compact = graph_layout_image(*recording, storage_kind);
+    ASSERT_TRUE(compact.has_value());
+    ASSERT_EQ(compact->tensor_arg_count, 1);
+    EXPECT_EQ(compact->total_bytes - compact->off_tensors, 64U);
+    std::vector<std::byte> image(compact->total_bytes, std::byte{0x7F});
+    EXPECT_EQ(layout->off_tensors, compact->off_tensors);
+    EXPECT_EQ(layout->total_bytes, compact->total_bytes);
+    ASSERT_TRUE(graph_pack_image(*recording, *compact, image.data()));
+    simpler::hbg::KernelTensorData tensor{};
+    std::memcpy(&tensor, image.data() + compact->off_tensors, sizeof(tensor));
+    EXPECT_EQ(tensor.buffer.addr, GRAPH_PARAMETER_TAG);
+    EXPECT_EQ(tensor.ndims, 1U);
+    EXPECT_EQ(tensor.shapes[0], 16U);
+    EXPECT_EQ(tensor.strides[0], 1U);
+    EXPECT_EQ(tensor.shapes[1], 0U);
+    EXPECT_EQ(tensor.strides[1], 0U);
     ASSERT_TRUE(orch.graph_end());
 
     EXPECT_TRUE(std::equal(first.begin(), first.end(), second.begin()));

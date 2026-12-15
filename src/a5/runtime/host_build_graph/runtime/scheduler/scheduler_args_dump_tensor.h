@@ -11,8 +11,10 @@
 
 #pragma once
 
-#include "host_build_graph/tensor.h"
+#include "host_build_graph/device/include/hbg_device_tensor.h"
+#include "task_interface/data_type.h"
 
+// The Host bounds each view against its allocation before upload.
 // Visit the physical cache lines touched by the actual view, including a
 // non-unit innermost stride. No protocol/storage line is inferred from an
 // allocation-wide or whole-cache operation.
@@ -31,12 +33,8 @@ inline __aicore__ bool scheduler_args_dump_tensor_lines(const __gm__ simpler::hb
         elements *= shape;
     }
     const uint64_t base = tensor->buffer.addr;
-    if (base > UINT64_MAX - tensor->buffer.size) return false;
-    if (tensor->start_offset > tensor->buffer.size / element_bytes) return false;
-    const uint64_t origin = tensor->start_offset * element_bytes;
-    if (origin > tensor->buffer.size) return false;
     if (tensor->is_contiguous) {
-        if (elements > (tensor->buffer.size - origin) / element_bytes) return false;
+        const uint64_t origin = tensor->start_offset * element_bytes;
         const uint64_t start = base + origin;
         const uint64_t end = start + elements * element_bytes;
         for (uint64_t line = start & ~UINT64_C(63); line < end;) {
@@ -47,21 +45,16 @@ inline __aicore__ bool scheduler_args_dump_tensor_lines(const __gm__ simpler::hb
         return true;
     }
     uint64_t previous = UINT64_MAX;
-    if (element_bytes > tensor->buffer.size) return false;
-    const uint64_t maximum_source = (tensor->buffer.size - element_bytes) / element_bytes;
     for (uint64_t element = 0; element < elements; ++element) {
         uint64_t position = element;
         uint64_t source = tensor->start_offset;
-        if (source > maximum_source) return false;
         for (int32_t dimension = tensor->ndims - 1; dimension >= 0; --dimension) {
             const uint64_t coordinate = position % tensor->shapes[dimension];
             position /= tensor->shapes[dimension];
             const uint64_t stride = tensor->strides[dimension];
-            if (coordinate > (maximum_source - source) / stride) return false;
             source += coordinate * stride;
         }
         const uint64_t offset = source * element_bytes;
-        if (offset > tensor->buffer.size || element_bytes > tensor->buffer.size - offset) return false;
         const uint64_t start = base + offset;
         const uint64_t end = start + element_bytes;
         for (uint64_t line = start & ~UINT64_C(63); line < end;) {
