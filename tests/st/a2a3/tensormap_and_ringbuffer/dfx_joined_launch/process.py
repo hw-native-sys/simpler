@@ -181,7 +181,6 @@ def device_worker(payload, device_id, root):
         num_sub_workers=0,
         platform="a2a3",
         runtime="tensormap_and_ringbuffer",
-        launch_depth=2,
         collect_across_runs=True,
     )
     retain_until_owner_exit(worker)

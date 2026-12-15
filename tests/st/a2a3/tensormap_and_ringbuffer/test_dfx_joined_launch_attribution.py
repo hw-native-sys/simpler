@@ -109,6 +109,7 @@ from tests.st.a2a3.tensormap_and_ringbuffer.dfx_joined_launch.control import (
 )
 from tests.st.a2a3.tensormap_and_ringbuffer.dfx_joined_launch.notify import build_notify_helper
 from tests.st.a2a3.tensormap_and_ringbuffer.dfx_joined_launch.process import run_native_scene
+from tests.st.admission_probes import wait_for_first_release
 
 KERNELS_BASE = "dfx_joined_launch/kernels"
 _CHAIN_LENGTH = 64
@@ -123,7 +124,7 @@ def _native_notify_adapter(st_platform):
 #: What each run of a pair fills its two inputs with — `value` and `value + 1`. No two runs share
 #: one, so a record holding the other run's value is the two collections crossing in one artifact.
 _PAIR_INPUT_VALUES = (5.0, 11.0)
-#: Six runs exceed the two execution slots and the PMU unpublished-output table.
+#: Six runs exercise slot reuse and the PMU unpublished-output table.
 _REFILL_INPUT_VALUES = (5.0, 11.0, 17.0, 23.0, 29.0, 35.0)
 
 SIZE = 128 * 128
@@ -537,10 +538,7 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
         ],
     }
 
-    #: `launch_depth=2` authorizes a successor beside its predecessor; the retained mode the
-    #: capability *is* comes from the class's own `collect_across_runs`. The control varies the
-    #: diagnostics and keeps both runs, so what it controls for is the diagnostics rather than the
-    #: depth or the mode.
+    # Retain the diagnostics of both runs while varying only the collector settings.
     CASES = [
         {
             "name": "agreeing_pair",
@@ -549,7 +547,6 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
             "config": {
                 "device_count": 1,
                 "num_sub_workers": 0,
-                "launch_depth": 2,
             },
         },
     ]
@@ -737,13 +734,14 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
                 for buffers, _tensors, _prefix, config in prepared:
                     handles.append(self._submit(worker, buffers, config))
             else:
-                # With two native slots, run 3 reuses run 1's slot. Later runs
-                # carry no gate: result-entry pressure may strongly observe all
-                # queued streams, which must then be able to finish unaided.
+                # Gate the first two predecessors. The third submission
+                # can reuse the first lease while the second is still gated.
                 for _entry in prepared[:2]:
                     gates.append(self._notify.gate(_entry[2]))
 
                 def submit(index):
+                    if index == 2:
+                        wait_for_first_release(worker, handles[0])
                     buffers, _tensors, _prefix, config = prepared[index]
                     return self._submit(worker, buffers, config)
 

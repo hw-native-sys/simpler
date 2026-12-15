@@ -706,9 +706,8 @@ implication rather than strengthen it.
 
 `--require-hidden-prepare` adds the stronger claim that the preparation also
 *finishes* inside the predecessor's device window — fully hidden rather than
-merely concurrent. That is a statement about pipeline depth and it is sensitive
-to host scheduling, so it is opt-in and the scene test asserts only the overlap
-property.
+merely concurrent. This stronger check is sensitive to host scheduling,
+so it is opt-in and the scene test asserts only the overlap property.
 
 ### The scene test carries its own negative controls
 
@@ -743,9 +742,9 @@ configuration overlaps like any other. Host-orchestration phase records are
 held per pipeline slot and published to the resident collector at launch, so a
 level-4 run can overlap without resetting its predecessor's records.
 
-The Worker grants the run-resource depth and the backend reports its
-native preparation mode. Onboard runtimes declare no depth limit, and
-an unconfigured Worker gets the default depth of two. The simulator
+The Worker negotiates its run-resource grant with the backend. Capacity
+feedback determines how many runs it can admit within this grant.
+The backend separately reports its preparation mode. The simulator
 reports `PTO_NATIVE_PREPARE_UNAVAILABLE` (0). Onboard backends reporting
 `PTO_NATIVE_PREPARE_CONCURRENT` (1) require full borrow coverage of the
 predecessor's DEVICE spans for concurrent preparation. A5 HBG reports

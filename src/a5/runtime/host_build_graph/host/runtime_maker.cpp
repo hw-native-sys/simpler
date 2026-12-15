@@ -121,14 +121,6 @@ static_assert(
         PTO_RUNTIME_ERR_BASE < -PTO_RUNTIME_LATCHED_CODE_MAX,
     "host-side C API codes must stay below the negation of every latched device code"
 );
-/**
- * Run-resource sets a kernel-mode context of this runtime declares.
- *
- * A separate number from the program declaration below: `simpler_kernel_mode_init`
- * validates this contract and discards it, so the two are independent
- * declarations rather than one capability read twice.
- */
-static constexpr uint32_t kKernelPipelineDepth = 2;
 
 extern "C" const PipelineContract *get_pipeline_contract(void) {
     // Each launch supplies its initial image. Ordered executions share the
@@ -151,10 +143,9 @@ extern "C" const PipelineContract *get_pipeline_contract(void) {
 extern "C" int build_kernel_pipeline_contract_impl(const CallConfig *config, PipelineContract *out) {
     if (out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     if (config == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    // Retained preparations keep the shared heap allocation alive. Kernel's
-    // resource-set capacity remains independent of the program path's depth.
+    // Both modes share the slot directory. Retained preparations keep the
+    // heap allocation alive while caller ordering protects its contents.
     *out = *get_pipeline_contract();
-    out->pipeline_depth = kKernelPipelineDepth;
     return 0;
 }
 

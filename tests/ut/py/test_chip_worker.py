@@ -240,6 +240,7 @@ def kernel_symbol_runtime(tmp_path_factory):
         unproven_cleanup=False,
         init_error=None,
         progress=False,
+        reported_sets=2,
         shared_storage=False,
         comm_admission=False,
     ):
@@ -256,6 +257,7 @@ def kernel_symbol_runtime(tmp_path_factory):
             workspace,
             init_gate,
             unproven_cleanup,
+            reported_sets,
             init_error,
             progress,
             shared_storage,
@@ -368,7 +370,7 @@ def kernel_symbol_runtime(tmp_path_factory):
             f"size_t get_runtime_alignment() {{ return {alignment}; }}\n"
             "const PipelineContract *get_pipeline_contract() {\n"
             "    static const PipelineContract contract{PTO_PIPELINE_CONTRACT_ABI_VERSION, 2, "
-            f"{2 if progress else 1}, {{\n"
+            f"{reported_sets if progress else 1}, {{\n"
             "        {PTO_PIPELINE_AICPU_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0},\n"
             "        {PTO_PIPELINE_AICORE_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0}}};\n"
             "    return &contract;\n"
@@ -851,7 +853,7 @@ def semantic_terminal_owner(monkeypatch, kernel_symbol_runtime, request):
     from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
 
     monkeypatch.setattr(logging.getLogger("simpler"), "level", logging.WARNING)
-    runtime = kernel_symbol_runtime(borrowed=True, memory=True, progress=True)
+    runtime = kernel_symbol_runtime(borrowed=True, memory=True, progress=True, reported_sets=request.param)
     control = ctypes.CDLL(str(runtime))
     control.test_progress_init.argtypes = []
     control.test_progress_init.restype = ctypes.c_int
@@ -872,8 +874,6 @@ def semantic_terminal_owner(monkeypatch, kernel_symbol_runtime, request):
         num_sub_workers=0,
         platform="a2a3sim",
         runtime="tensormap_and_ringbuffer",
-        pipeline_depth=depth,
-        launch_depth=depth,
     )
     target = ChipCallable.build(signature=[], func_name="semantic_terminal_bridge", binary=b"\0", children=[])
     handle = worker.register(target)
@@ -911,7 +911,9 @@ def l3_progress_owner(monkeypatch, kernel_symbol_runtime, request):
     from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
 
     monkeypatch.setattr(logging.getLogger("simpler"), "level", logging.WARNING)
-    runtime = kernel_symbol_runtime(borrowed=True, memory=True, progress=True)
+    runtime = kernel_symbol_runtime(
+        borrowed=True, memory=True, progress=True, reported_sets=getattr(request, "param", 2)
+    )
     control = ctypes.CDLL(str(runtime))
     control.test_progress_set.argtypes = [ctypes.c_int, ctypes.c_int]
     control.test_progress_set.restype = None
@@ -920,8 +922,6 @@ def l3_progress_owner(monkeypatch, kernel_symbol_runtime, request):
     assert control.test_progress_init() == 0
     bins = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
     monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: bins)
-    depths = getattr(request, "param", 2)
-    pipeline_depth, launch_depth = depths if isinstance(depths, tuple) else (2, depths)
     worker = Worker(
         level=3,
         l2_transport="mailbox",
@@ -929,8 +929,6 @@ def l3_progress_owner(monkeypatch, kernel_symbol_runtime, request):
         num_sub_workers=0,
         platform="a2a3sim",
         runtime="tensormap_and_ringbuffer",
-        pipeline_depth=pipeline_depth,
-        launch_depth=launch_depth,
     )
     target = ChipCallable.build(signature=[], func_name="physical_delivery", binary=b"\0", children=[])
     handle = worker.register(target)
@@ -1546,7 +1544,7 @@ class TestWorkerNativeChip:
         finally:
             control.test_progress_set(3, 1)
 
-    @pytest.mark.parametrize("l3_progress_owner", [(1, 1), (2, 2)], indirect=True)
+    @pytest.mark.parametrize("l3_progress_owner", [1, 2], indirect=True)
     def test_l3_explicit_wait_polls_a_launched_call_before_physical_end(self, l3_progress_owner):
         worker, control, handle = l3_progress_owner
         run = _submit_progress_call(worker, handle)
@@ -1775,7 +1773,7 @@ class TestWorkerNativeChip:
             "SEMANTIC_TERMINAL_BRIDGE "
             + json.dumps(
                 {
-                    "grant": worker._pipeline_depth_request,
+                    "grant": worker._chip_run_resource_set_counts[0],
                     "observed_rc": observed_rc,
                     "physical_returns": control.test_progress_get(37),
                     "entry_before_observer_return": state_before,
@@ -2106,17 +2104,11 @@ class TestWorkerNativeChip:
             assert captured[0]._execution_environment is None
 
     @pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
-    @pytest.mark.parametrize(
-        ("platform", "generation", "grant", "expected_depth"),
-        [
-            ("a2a3", 77, 2, 2),
-            ("a2a3", 77, 1, 1),
-            ("a2a3", None, 2, 1),
-            ("a5", 77, 2, 1),
-        ],
-    )
-    def test_direct_worker_launch_depth(
-        self, monkeypatch, kernel_symbol_runtime, runtime, platform, generation, grant, expected_depth
+    @pytest.mark.parametrize("platform", ["a2a3", "a5"])
+    @pytest.mark.parametrize("generation", [None, 77], ids=["owned", "borrowed"])
+    @pytest.mark.parametrize("grant", [1, 2])
+    def test_direct_worker_uses_runtime_grant(
+        self, monkeypatch, kernel_symbol_runtime, runtime, platform, generation, grant
     ):
         import simpler.worker as worker_module  # noqa: PLC0415
 
@@ -2132,8 +2124,9 @@ class TestWorkerNativeChip:
             native = worker._chip_worker
             assert native is not None
             assert native.pipeline_depth == grant
-            assert native.launch_depth == expected_depth
-            assert native.supports_joined_native_launch == (expected_depth > 1)
+            assert native.supports_joined_native_launch == (grant > 1)
+            assert not native.automatic_admission
+            assert native.admissible_run_resource_sets == grant
         finally:
             worker.close()
 
@@ -2215,7 +2208,6 @@ class TestWorkerNativeChip:
             collect_across_runs=True,
             workspace_budget_bytes=1234,
             manage_workspace=True,
-            requested_pipeline_depth=4,
         )
         assert log_levels == [30]
         assert calls == [
@@ -2232,7 +2224,7 @@ class TestWorkerNativeChip:
                 True,
                 1234,
                 True,
-                4,
+                0,
             )
         ]
 

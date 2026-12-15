@@ -113,9 +113,6 @@ def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime):
         runtime=runtime,
         device_ids=list(devices),
         num_sub_workers=0,
-        pipeline_depth=2 if staged else 1,
-        pending_run_depth=2 if staged else 1,
-        launch_depth=1,
     )
     entry = worker.register(compiled)
     domains = {}

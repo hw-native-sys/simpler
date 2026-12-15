@@ -330,9 +330,8 @@ void prime(ChipWorker &worker, uint32_t depth = 2) {
 }
 
 // What the joined launch and the diagnostic capability query additionally need: both are gated on
-// a launch depth above one and on the backend answering that it can order two runs.
+// a multi-slot grant and on the backend answering that it can order two runs.
 void prime_joined(ChipWorker &worker) {
-    worker.launch_depth_ = 2;
     worker.launch_run_joined_fn_ = launch_run_joined;
     worker.supports_joined_native_launch_fn_ = supports_successor;
     worker.supports_joined_diagnostic_launch_fn_ = supports_joined_diagnostic_launch;

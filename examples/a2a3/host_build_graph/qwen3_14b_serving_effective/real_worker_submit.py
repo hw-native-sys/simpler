@@ -146,7 +146,6 @@ def main() -> int:
         runtime="host_build_graph",
         device_ids=[args.device],
         num_sub_workers=0,
-        launch_depth=1,
     )
     chip_handle = worker.register(chip)
     worker.init()

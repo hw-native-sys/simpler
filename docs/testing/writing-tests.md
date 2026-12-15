@@ -4,15 +4,15 @@
 
 ## New Scene Test
 
-An L3 scene that qualifies default automatic admission declares
-`@scene_test(level=3, runtime=..., automatic_admission=True)`. Both pytest and
-standalone factories then omit `pipeline_depth`, `launch_depth`,
-`pending_run_depth`, and `workspace_budget_bytes`; supplying any of them in its
-case config is an error, including `None` or zero. Existing scenes retain their
-explicit launch-depth policy. Each automatic class gets a fresh standalone
-Worker so cold-start assertions cannot inherit another class's capacity.
-This is scene metadata, not a Worker configuration option. Assert the actual
-Worker mode and use endpoint capacity/identity evidence in the scene.
+Omit `pipeline_depth`, `launch_depth` and `pending_run_depth` from scene
+configs. The runtime determines admission for pytest and standalone runs.
+For a serial control, wait for each handle before submitting the next run.
+
+A cold-start L3 admission test can request a fresh Worker with
+`@scene_test(level=3, runtime=..., automatic_admission=True)`.
+This metadata isolates the test from previous resource use. Check
+actual capacity, blocked callers, slot identities and launch markers to
+establish which operations overlapped.
 
 Create a `test_*.py` file using the `@scene_test` decorator:
 

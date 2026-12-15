@@ -1788,6 +1788,11 @@ def _resolve_collect_across_runs(collect_across_runs: bool | None, dfx_session: 
     return bool(dfx_session)
 
 
+# One 64 KiB mailbox table holds the run identities and in-flight handoffs.
+# The device allocates storage on demand as these identities are leased.
+_AUTOMATIC_IDENTITY_DIRECTORY_SETS = (64 * 1024) // MAILBOX_RUN_ENTRY_STRIDE - MAILBOX_REQUEST_FRAMES
+
+
 def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and environment options initialize one native owner
     impl: _ChipWorker,
     device_id: int,
@@ -1799,10 +1804,10 @@ def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and
     collect_across_runs: bool = False,
     workspace_budget_bytes: int = 0,
     manage_workspace: bool = False,
-    requested_pipeline_depth: int = 0,
+    automatic_admission: bool = False,
     borrowed_context_generation: int | None = None,
     disable_pgo: bool = False,
-) -> None:
+) -> bool:
     """Bind one native chip runtime from binary paths and initialize its host logger.
 
     The caller owns lifecycle admission, callable slots and cleanup after failure.
@@ -1833,9 +1838,12 @@ def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and
         bool(collect_across_runs),
         int(workspace_budget_bytes),
         bool(manage_workspace),
-        int(requested_pipeline_depth),
+        _AUTOMATIC_IDENTITY_DIRECTORY_SETS if automatic_admission else 0,
         **init_options,
     )
+    # The runtime installs its workspace owner during init. Only endpoints
+    # that can measure their resources publish updates to the orchestrator.
+    return automatic_admission and bool(impl.automatic_admission)
 
 
 class ChipWorker:
@@ -1884,7 +1892,6 @@ class ChipWorker:
         dfx_session: bool | None = None,
         workspace_budget_bytes: int = 0,
         manage_workspace: bool = False,
-        requested_pipeline_depth: int = 0,
         *,
         disable_pgo: bool = False,
     ):
@@ -1931,16 +1938,6 @@ class ChipWorker:
                 instead of discarded. Kept so existing callers keep working. A
                 simulated backend manages no device workspace and is
                 unchanged.
-            requested_pipeline_depth: How many native run-resource sets this
-                context may hold at once, or 0 for the standing default of
-                two — which is what every runtime granted before this
-                argument existed, so a caller who asks for nothing keeps that
-                capacity and that footprint however high the runtime's
-                published maximum goes. The granted count is the smaller of
-                what is asked and the runtime's supported maximum, and it is
-                latched here — before any per-slot storage is built or
-                prewarmed — because nothing can resize those pools
-                afterwards. `pipeline_depth` reports what was granted.
             collect_across_runs: Let a run's records outlive its own boundary,
                 so the sealing and the file write happen while the next run
                 executes instead of at the boundary. Off when neither this nor
@@ -2018,7 +2015,7 @@ class ChipWorker:
                 collect_across_runs=_resolve_collect_across_runs(collect_across_runs, dfx_session),
                 workspace_budget_bytes=workspace_budget_bytes,
                 manage_workspace=manage_workspace,
-                requested_pipeline_depth=requested_pipeline_depth,
+                automatic_admission=getattr(bins, "dispatcher_path", None) is not None,
                 disable_pgo=disable_pgo,
             )
             for slot_id, callable_obj in list(self._callable_registry.items()):
@@ -2396,21 +2393,6 @@ class ChipWorker:
         return self._impl.pipeline_depth
 
     @property
-    def launch_depth(self):
-        """How many runs this worker may have launched at once, after its request was resolved."""
-        return self._impl.launch_depth
-
-    def enable_automatic_admission(self) -> bool:
-        """Let this worker's device context size its own run concurrency.
-
-        Asked once, after init, by a caller that specified no depth and no byte budget. Returns
-        False when the loaded module or the context cannot — a simulated backend, a borrowed
-        context, or a module without the entry — and the worker then admits exactly what it was
-        granted, as it did before.
-        """
-        return bool(self._impl._enable_automatic_admission())  # noqa: SLF001 -- no public equivalent
-
-    @property
     def automatic_admission(self) -> bool:
         """Whether this worker's context sizes its own run concurrency."""
         return bool(self._impl.automatic_admission)
@@ -2425,22 +2407,6 @@ class ChipWorker:
         size itself.
         """
         return int(self._impl.admissible_run_resource_sets)
-
-    def configure_launch_depth(self, depth):
-        """Ask, before init, for a launch depth.
-
-        Depth 1 is the serial path: nothing is ordered behind anything, and no run constructs the
-        boundary that would let it be.
-
-        Rejected rather than coerced: ``int(1.9)`` is 1 and ``int(True)`` is 1, so coercion would
-        silently pick a device-work capacity the caller did not ask for. ``bool`` is an ``int``
-        subclass, hence the exact type test.
-        """
-        if type(depth) is not int:
-            raise TypeError(f"launch_depth must be an int, got {type(depth).__name__}")
-        if depth < 1:
-            raise ValueError(f"launch_depth must be >= 1, got {depth}")
-        self._impl.configure_launch_depth(depth)
 
     @property
     def supports_joined_native_launch(self):

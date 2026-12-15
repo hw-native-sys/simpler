@@ -40,8 +40,7 @@ from simpler.worker import Worker
 from simpler_setup.tools.strace_timing import parse_spans
 
 _METADATA = ("seq_lens", "slot_mapping", "block_table")
-LAUNCH_DEPTH = 2
-FRAME_COUNT = LAUNCH_DEPTH
+FRAME_COUNT = 2
 
 
 def _parse_args():
@@ -63,7 +62,7 @@ def _feedback_buffers(resident, outputs, metadata, previous_output=None):
     return buffers
 
 
-def _run_device_chain(steps, prepare, submit, finish, *, depth=LAUNCH_DEPTH, completed=None):
+def _run_device_chain(steps, prepare, submit, finish, *, depth=FRAME_COUNT, completed=None):
     if steps < 1 or depth not in (1, 2):
         raise ValueError("require positive steps and bounded depth one or two")
     pending = []
@@ -241,7 +240,6 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the bounded chain and i
     report = {
         "status": "running",
         "steps_requested": args.steps,
-        "launch_depth": LAUNCH_DEPTH,
         "frame_count": FRAME_COUNT,
         "accepted_count": 0,
         "staged_count": None,
@@ -290,7 +288,6 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the bounded chain and i
             runtime="host_build_graph",
             device_ids=[args.device],
             num_sub_workers=0,
-            launch_depth=LAUNCH_DEPTH,
         )
         chip_handle = worker.register(chip)
         worker.init()
@@ -356,7 +353,7 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the bounded chain and i
             report["steps"].append(row)
 
         started = time.perf_counter()
-        run_ids = _run_device_chain(args.steps, prepare, submit, finish, depth=LAUNCH_DEPTH, completed=completed)
+        run_ids = _run_device_chain(args.steps, prepare, submit, finish, completed=completed)
         report["chain_wall_s"] = time.perf_counter() - started
         report["run_ids"] = run_ids
         if any(run_id is None for run_id in run_ids):
@@ -364,7 +361,7 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the bounded chain and i
         report.update(_feedback_evidence(log_directory, child_pids, run_ids))
         if args.steps > 1 and report["joined_count"] == 0:
             raise AssertionError("supported DEVICE feedback chain fell back for every pair")
-        if args.steps > LAUNCH_DEPTH and report["refill_joined_count"] == 0:
+        if args.steps > FRAME_COUNT and report["refill_joined_count"] == 0:
             raise AssertionError("DEVICE feedback did not join after the initial submissions")
         for index, output in enumerate(sampled_outputs):
             worker.copy_from(resident_hosts["sampled_ids"], output)

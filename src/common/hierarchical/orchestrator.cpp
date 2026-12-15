@@ -98,7 +98,7 @@ RunId Orchestrator::begin_run() {
             // pipeline-slot lease here; `refresh_leases_locked` hands one out
             // when a run reaches a role that can use it.
             runs_cv_.wait(lk, [this] {
-                return run_fifo_.size() < pending_run_limit_ || cancel_cleanup_failed_;
+                return run_fifo_.size() < admission_depth_ || cancel_cleanup_failed_;
             });
         } catch (...) {
             --begin_run_waiters_;
@@ -149,22 +149,16 @@ RunId Orchestrator::begin_run() {
     return run_id;
 }
 
-void Orchestrator::configure_pipeline_depth(uint32_t depth, uint32_t pending_depth, uint32_t launch_depth) {
-    if (depth == 0) {
-        throw std::invalid_argument("Orchestrator: pipeline depth is outside the supported range");
-    }
-    if (launch_depth == 0 || launch_depth > depth) {
-        throw std::invalid_argument("Orchestrator: launch depth must be between one and the pipeline depth");
+void Orchestrator::configure_pipeline_depth(uint32_t granted_sets) {
+    if (granted_sets == 0) {
+        throw std::invalid_argument("Orchestrator: resource grant must be positive");
     }
     std::lock_guard<std::mutex> lk(runs_mu_);
     if (!runs_.empty() || building_run_id_ != INVALID_RUN_ID || active_run_id_ != INVALID_RUN_ID) {
-        throw std::logic_error("Orchestrator: pipeline depth cannot change after admission starts");
+        throw std::logic_error("Orchestrator: resource grant cannot change after admission starts");
     }
-    run_resources_.regrant(depth);
-    admission_depth_ = depth;
-    pending_run_limit_ = pending_depth == 0 ? admission_depth_ : pending_depth;
-    pending_run_limit_configured_ = pending_depth != 0;
-    launch_depth_ = launch_depth;
+    run_resources_.regrant(granted_sets);
+    admission_depth_ = granted_sets;
 }
 
 void Orchestrator::note_endpoint_capacity(int32_t worker_id, uint32_t sets) {
@@ -188,7 +182,6 @@ bool Orchestrator::apply_admissible_depth_locked(uint32_t sets) {
     const uint32_t clamped = sets == 0 ? 1u : (sets > grant ? grant : sets);
     const bool widened = clamped > admission_depth_;
     admission_depth_ = clamped;
-    if (!pending_run_limit_configured_) pending_run_limit_ = clamped;
     return widened;
 }
 
@@ -248,16 +241,15 @@ bool Orchestrator::refresh_leases_locked() {
     if (head == runs_.end()) return assigned;
     if (is_terminal(head->second->phase.load(std::memory_order_acquire))) return assigned;
     if (!acquire_lease_locked(head->second, &assigned)) return assigned;
-    // Then the runs behind it, in FIFO order, for as many leases as the pool holds. The head is
-    // leased first because a successor's preparation is judged against the run ahead of it, and
-    // the walk stops at the first run that cannot take one: a lease handed past a run that has
-    // none would let a successor prepare against a predecessor the device does not yet own.
-    for (size_t index = 1; index < run_fifo_.size(); ++index) {
+    // After a shrink, existing leases may be outside the new slot range.
+    // Count them toward capacity even if a lower-numbered slot is now free.
+    for (size_t index = 1; index < run_fifo_.size() && index < admission_depth_; ++index) {
         auto successor = runs_.find(run_fifo_[index]);
-        if (successor == runs_.end()) return assigned;
-        // Only a closed successor can be prepared, the same condition
-        // `preparable_run_id` reports on.
-        if (successor->second->phase.load(std::memory_order_acquire) != RunPhase::PREPARED) return assigned;
+        if (successor == runs_.end() ||
+            successor->second->phase.load(std::memory_order_acquire) != RunPhase::PREPARED ||
+            successor->second->parent_cancel_requested.load(std::memory_order_acquire)) {
+            break;
+        }
         if (!acquire_lease_locked(successor->second, &assigned)) return assigned;
     }
     return assigned;
@@ -593,6 +585,7 @@ bool Orchestrator::dispatchable_locked(RunId run_id) const {
     if (active_run_id_ != run_id) return false;
     auto it = runs_.find(run_id);
     return it != runs_.end() && it->second->phase.load(std::memory_order_acquire) == RunPhase::EXECUTING &&
+           !it->second->parent_cancel_requested.load(std::memory_order_acquire) &&
            run_resources_.owns(it->second->lease);
 }
 
@@ -606,14 +599,17 @@ RunId Orchestrator::dispatchable_run_id() const {
     // FIFO head: a head whose lease has been released is not dispatchable, and
     // answering with its id would send the scheduler looking for its tasks.
     std::lock_guard<std::mutex> lk(runs_mu_);
-    if (!dispatchable_locked(active_run_id_)) return INVALID_RUN_ID;
-    return runs_.at(active_run_id_)->parent_cancel_requested.load(std::memory_order_acquire) ? INVALID_RUN_ID :
-                                                                                               active_run_id_;
+    return dispatchable_locked(active_run_id_) ? active_run_id_ : INVALID_RUN_ID;
 }
 
 RunId Orchestrator::active_run_id() const {
     std::lock_guard<std::mutex> lk(runs_mu_);
     return active_run_id_;
+}
+
+bool Orchestrator::preparable_locked(const RunState &run) const {
+    return run.phase.load(std::memory_order_acquire) == RunPhase::PREPARED &&
+           !run.parent_cancel_requested.load(std::memory_order_acquire) && run_resources_.owns(run.lease);
 }
 
 std::vector<RunId> Orchestrator::preparable_run_ids() const {
@@ -627,10 +623,7 @@ std::vector<RunId> Orchestrator::preparable_run_ids() const {
     // is preparable either.
     for (size_t index = 1; index < run_fifo_.size(); ++index) {
         auto it = runs_.find(run_fifo_[index]);
-        if (it == runs_.end()) break;
-        if (it->second->phase.load(std::memory_order_acquire) != RunPhase::PREPARED) break;
-        if (it->second->parent_cancel_requested.load(std::memory_order_acquire)) break;
-        if (!run_resources_.owns(it->second->lease)) break;
+        if (it == runs_.end() || !preparable_locked(*it->second)) break;
         ids.push_back(it->first);
     }
     return ids;
@@ -639,11 +632,7 @@ std::vector<RunId> Orchestrator::preparable_run_ids() const {
 bool Orchestrator::can_stage_run_on_worker(RunId run_id, int32_t worker_id) const {
     std::lock_guard<std::mutex> lk(runs_mu_);
     auto candidate = runs_.find(run_id);
-    if (candidate == runs_.end() || candidate->second->phase.load(std::memory_order_acquire) != RunPhase::PREPARED ||
-        candidate->second->parent_cancel_requested.load(std::memory_order_acquire) ||
-        !run_resources_.owns(candidate->second->lease)) {
-        return false;
-    }
+    if (candidate == runs_.end() || !preparable_locked(*candidate->second)) return false;
     for (RunId predecessor_id : run_fifo_) {
         if (predecessor_id == run_id) return true;
         const auto &predecessor = runs_.at(predecessor_id);
@@ -666,120 +655,63 @@ bool Orchestrator::can_stage_run_on_worker(RunId run_id, int32_t worker_id) cons
 
 std::vector<RunId> Orchestrator::early_launch_run_ids() const {
     std::lock_guard<std::mutex> lk(runs_mu_);
-    return early_launch_prefix_locked();
+    if (run_fifo_.size() < 2) return {};
+    const auto count = launchable_prefix_size_locked();
+    if (count < 2) return {};
+    return {run_fifo_.begin() + 1, run_fifo_.begin() + count};
 }
 
 bool Orchestrator::run_activation_authorized(RunId run_id) const noexcept {
     try {
         std::lock_guard<std::mutex> lk(runs_mu_);
-        if (dispatchable_locked(run_id)) return true;
-        if (launch_depth_ < 2 || !dispatchable_locked(active_run_id_) || run_fifo_.size() < 2 ||
-            run_fifo_.front() != active_run_id_) {
-            return false;
-        }
-        for (size_t index = 0; index + 1 < run_fifo_.size() && index + 1 < launch_depth_; ++index) {
-            const RunId candidate = early_launch_successor_locked(index);
-            if (candidate == INVALID_RUN_ID) break;
-            if (candidate == run_id) return true;
-        }
+        if (run_id == active_run_id_) return dispatchable_locked(run_id);
+        const auto end = run_fifo_.begin() + launchable_prefix_size_locked();
+        return std::find(run_fifo_.begin(), end, run_id) != end;
     } catch (...) {
         // Losing overlap is preferable to stranding an explicit observer.
+        return false;
     }
-    return false;
 }
 
-std::vector<RunId> Orchestrator::early_launch_prefix_locked() const {
-    std::vector<RunId> ids;
-    if (launch_depth_ < 2) return ids;
-    if (!dispatchable_locked(active_run_id_) || run_fifo_.size() < 2 || run_fifo_.front() != active_run_id_) {
-        return ids;
+size_t Orchestrator::launchable_prefix_size_locked() const {
+    if (run_fifo_.empty() || run_fifo_.front() != active_run_id_ || !dispatchable_locked(active_run_id_)) {
+        return 0;
     }
-    // A run may be authorized only once every run ahead of it has had all of
-    // its dispatches accepted: that is what makes the predecessor's work whole
-    // to be ordered behind. The walk stops at the first run that fails either
-    // test, so an authorization never skips a run.
-    for (size_t index = 0; index + 1 < run_fifo_.size() && ids.size() + 1 < launch_depth_; ++index) {
-        const RunId successor = early_launch_successor_locked(index);
-        if (successor == INVALID_RUN_ID) break;
-        ids.push_back(successor);
+    // Stop at the first gap. A successor must never be submitted ahead of
+    // an outstanding predecessor dispatch, even on a different endpoint.
+    auto predecessor = runs_.find(active_run_id_);
+    size_t count = 1;
+    for (; count < run_fifo_.size(); ++count) {
+        if (!all_dispatches_accepted(predecessor->second)) break;
+        auto candidate = runs_.find(run_fifo_[count]);
+        if (candidate == runs_.end() || !preparable_locked(*candidate->second)) break;
+        predecessor = candidate;
     }
-    return ids;
-}
-
-RunId Orchestrator::preparable_run_id() const {
-    std::lock_guard<std::mutex> lk(runs_mu_);
-    if (!dispatchable_locked(active_run_id_) || run_fifo_.size() < 2 || run_fifo_.front() != active_run_id_) {
-        return INVALID_RUN_ID;
-    }
-    auto it = runs_.find(run_fifo_[1]);
-    if (it == runs_.end() || it->second->phase.load(std::memory_order_acquire) != RunPhase::PREPARED ||
-        it->second->parent_cancel_requested.load(std::memory_order_acquire) ||
-        !run_resources_.owns(it->second->lease)) {
-        return INVALID_RUN_ID;
-    }
-    return it->first;
+    return count;
 }
 
 bool Orchestrator::quiescent_locked() const { return runs_.empty() && building_run_id_ == INVALID_RUN_ID; }
 
 bool Orchestrator::all_dispatches_accepted(const std::shared_ptr<RunState> &run) {
     if (run == nullptr) return false;
-    if (is_terminal(run->phase.load(std::memory_order_acquire))) return false;
     std::lock_guard<std::mutex> lk(run->completion_mu);
+    if (is_terminal(run->phase.load(std::memory_order_acquire))) return false;
     // An error already recorded against this run says its remaining work will
     // not produce the completion a successor would be ordered behind, so it
     // does not open the gate even while its dispatches have all reported.
-    if (run->first_error) return false;
+    if (run->submission_failed || run->first_error) return false;
     return run->submission_closed && run->pending_accepts.load(std::memory_order_acquire) == 0;
 }
 
 bool Orchestrator::refresh_early_launch_locked() {
-    // The whole authorized prefix, not one latched successor: at a launch depth
-    // above two several runs are authorized at once, and a single id could name
-    // only the first of them. The prefix is recomputed rather than remembered,
-    // so every reader gets the current answer; what is kept here is only what
-    // was already authorized, to decide which transitions owe a wake.
-    std::vector<RunId> authorized = early_launch_prefix_locked();
-    bool newly_authorized = false;
-    for (RunId run_id : authorized) {
-        if (std::find(early_launch_authorized_.begin(), early_launch_authorized_.end(), run_id) ==
-            early_launch_authorized_.end()) {
-            newly_authorized = true;
-            break;
-        }
-    }
-    early_launch_authorized_ = std::move(authorized);
-    // Only a *new* authorization owes a wake. Re-deriving the same answer on
-    // every transition would otherwise wake the scheduler for nothing, and a
-    // prefix that only shrank as its head retired authorizes nobody new.
+    // Run IDs strictly increase and the FIFO only appends or erases. Any
+    // newly authorized successor must therefore extend the previous prefix
+    // past its last ID. Keep just that ID across progress callbacks.
+    const size_t count = run_fifo_.size() < 2 ? 0 : launchable_prefix_size_locked();
+    const RunId last = count > 1 ? run_fifo_[count - 1] : INVALID_RUN_ID;
+    const bool newly_authorized = last > last_authorized_successor_;
+    last_authorized_successor_ = last;
     return newly_authorized;
-}
-
-RunId Orchestrator::early_launch_run_id() const {
-    std::lock_guard<std::mutex> lk(runs_mu_);
-    return early_launch_first_locked();
-}
-
-RunId Orchestrator::early_launch_first_locked() const {
-    if (launch_depth_ < 2 || !dispatchable_locked(active_run_id_) || run_fifo_.size() < 2 ||
-        run_fifo_.front() != active_run_id_) {
-        return INVALID_RUN_ID;
-    }
-    return early_launch_successor_locked(0);
-}
-
-RunId Orchestrator::early_launch_successor_locked(size_t predecessor_index) const {
-    if (predecessor_index + 1 >= run_fifo_.size()) return INVALID_RUN_ID;
-    auto predecessor = runs_.find(run_fifo_[predecessor_index]);
-    if (predecessor == runs_.end() || !all_dispatches_accepted(predecessor->second)) return INVALID_RUN_ID;
-    auto candidate = runs_.find(run_fifo_[predecessor_index + 1]);
-    if (candidate == runs_.end()) return INVALID_RUN_ID;
-    const std::shared_ptr<RunState> &successor = candidate->second;
-    if (successor->phase.load(std::memory_order_acquire) != RunPhase::PREPARED ||
-        !run_resources_.owns(successor->lease)) {
-        return INVALID_RUN_ID;
-    }
-    return successor->id;
 }
 
 void Orchestrator::compact_if_quiescent() {

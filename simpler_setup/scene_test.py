@@ -53,9 +53,7 @@ logger = logging.getLogger(__name__)
 
 _compile_cache: dict[tuple, object] = {}
 
-_CASE_CONFIG_KEYS = frozenset(
-    {"aicpu_thread_num", "runtime_env", "device_count", "num_sub_workers", "launch_depth", "pipeline_depth"}
-)
+_CASE_CONFIG_KEYS = frozenset({"aicpu_thread_num", "runtime_env", "device_count", "num_sub_workers"})
 _TORCH_BACKEND_AUTOLOAD_ENV = "TORCH_DEVICE_BACKEND_AUTOLOAD"
 _TORCH_BACKEND_AUTOLOAD_VALUE_LIMIT = 64
 _RUNTIME_ENV_KEYS = frozenset({"ring_task_window", "ring_heap", "ring_dep_pool"})
@@ -260,63 +258,17 @@ def _class_wants_sdma(cls) -> bool:
     return False
 
 
-def _class_pipeline_depth(cls, cases) -> int:
-    """The one native run-resource capacity a class asks for, or zero when it asks for none.
-
-    `pipeline_depth` belongs to the Worker and is granted before its first run, so a class whose
-    cases disagree has no single answer. The pytest fixture refuses the same mix for the same
-    reason; this is the standalone path's copy of that rule, which is why the message matches.
-    """
-    requested = {int(c.get("config", {}).get("pipeline_depth", 0)) for c in cases}
-    if len(requested) > 1:
-        raise SystemExit(
-            f"{cls.__name__} mixes pipeline_depth values {sorted(requested)} across its cases; "
-            f"pipeline_depth applies to the whole Worker, so split them into one class per capacity"
-        )
-    return requested.pop() if requested else 0
-
-
-def _scene_admission_kwargs(cls, cases) -> dict:
-    """Preserve explicit scene controls, or omit every control for a default-mode scene."""
-    controls = {"pipeline_depth", "launch_depth", "pending_run_depth", "workspace_budget_bytes"}
-    if getattr(cls, "_st_automatic_admission", False):
-        if cls._st_level != 3:
-            raise ValueError("automatic_admission scene metadata requires level 3")
-        for case in cases:
-            contradictory = controls.intersection(case.get("config", {}))
-            if contradictory:
-                raise ValueError(f"{cls.__name__} automatic_admission contradicts {sorted(contradictory)}")
-        return {}
-    depths = {int(c.get("config", {}).get("launch_depth", 1)) for c in cases}
-    if len(depths) > 1:
-        raise SystemExit(
-            f"{cls.__name__} mixes launch_depth values {sorted(depths)} across its cases; "
-            "launch_depth applies to the whole Worker, so split them into one class per depth"
-        )
-    capacity = _class_pipeline_depth(cls, cases)
-    return {"launch_depth": depths.pop() if depths else 1, **({"pipeline_depth": capacity} if capacity else {})}
-
-
 def _standalone_worker_groups(selected_by_cls):
-    """The classes that may share one Worker, keyed by runtime, level, capacity, retention and cold-start owner.
+    """Group by runtime, level, diagnostic retention and cold-start owner.
 
-    Capacity is part of the key rather than something reconciled after grouping: a Worker's
-    `pipeline_depth` is granted once, before its first run, so classes that ask for different
-    numbers cannot share one. Partitioning here runs every class of a mixed module against the
-    capacity it asked for, instead of handing the whole module the smallest of them.
-
-    Cross-run diagnostic retention is in the key for the same reason and one more: it is also
-    granted once, and it changes what `run()` returning means — with it on, a diagnostic
-    artifact is not written until `flush_diagnostics()`. A class that never asked for it must
-    not be moved onto that path by a neighbour that did.
+    Retention changes the diagnostic publication barrier. Admission probes
+    measure cold startup and each need their own Worker.
     """
-    # Automatic scenes measure cold startup, so each class owns a fresh Worker.
-    groups: dict[tuple[str, int, int, bool, type | None], list[type]] = {}
-    for cls, cases in selected_by_cls.items():
+    groups: dict[tuple[str, int, bool, type | None], list[type]] = {}
+    for cls in selected_by_cls:
         key = (
             cls._st_runtime,
             cls._st_level,
-            _class_pipeline_depth(cls, cases),
             bool(getattr(cls, "_st_collect_across_runs", False)),
             cls if getattr(cls, "_st_automatic_admission", False) else None,
         )
@@ -1995,6 +1947,12 @@ def _validate_case_configs(cls: type) -> None:
                 f"{cls.__name__}.CASES[{index}] ({case_name!r}) config must be a mapping, got {type(config).__name__}"
             )
 
+        removed = sorted({"pipeline_depth", "launch_depth", "pending_run_depth"}.intersection(config))
+        if removed:
+            raise ValueError(
+                f"{cls.__name__}.CASES[{index}] ({case_name!r}) must omit {', '.join(removed)}. "
+                "The runtime determines admission from available resources."
+            )
         unknown_config = sorted(set(config) - _CASE_CONFIG_KEYS)
         if unknown_config:
             raise ValueError(
@@ -2027,9 +1985,9 @@ def scene_test(
 
     Platforms are declared per-case in CASES, not here.
 
-    ``automatic_admission`` is test-only metadata for an L3 Worker constructed
-    with all admission controls omitted. Explicit controls on such a class
-    are contradictory and rejected; existing scenes keep explicit launch depth.
+    ``automatic_admission`` isolates an L3 admission probe on a fresh Worker
+    so it can measure capacity growth from cold startup. All scenes use the
+    runtime's admission policy.
 
     ``collect_across_runs`` opts the class's Worker into cross-run diagnostic
     retention. It changes when a diagnostic file exists — with it on, ``run()``
@@ -2042,8 +2000,8 @@ def scene_test(
     def decorator(cls):
         level_decorator(cls)
         cls._st_automatic_admission = automatic_admission
-        if automatic_admission:
-            _scene_admission_kwargs(cls, cls.CASES)
+        if automatic_admission and cls._st_level != 3:
+            raise ValueError("automatic_admission scene metadata requires level 3")
         _validate_case_configs(cls)
         cls._st_runtime = runtime
         cls._st_collect_across_runs = collect_across_runs
@@ -2894,9 +2852,9 @@ class SceneTestCase:
         by_rt_level = _standalone_worker_groups(selected_by_cls)
 
         ok = True
-        for (runtime, level, capacity, retention, _automatic), group in by_rt_level.items():
+        for (runtime, level, retention, _automatic), group in by_rt_level.items():
             retained = "  Cross-run retention: on" if retention else ""
-            print(f"\n=== Runtime: {runtime}  Level: {level}  Pipeline depth: {capacity or 'default'}{retained} ===")
+            print(f"\n=== Runtime: {runtime}  Level: {level}{retained} ===")
             worker, per_class_sub_handles, per_class_chip_handles = _create_standalone_worker(
                 group, level, args, selected_by_cls
             )
@@ -3201,24 +3159,8 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
         (c.get("config", {}).get("num_sub_workers", 0) for cls in group for c in selected_by_cls.get(cls, [])),
         default=0,
     )
-    modes = {bool(getattr(cls, "_st_automatic_admission", False)) for cls in group}
-    if len(modes) > 1:
-        raise SystemExit("one Worker cannot serve both automatic and explicit admission scenes")
-    policies = [_scene_admission_kwargs(cls, selected_by_cls.get(cls, [])) for cls in group]
-    capacities = {policy.get("pipeline_depth", 0) for policy in policies}
-    if len(capacities) > 1:
-        raise SystemExit(f"one Worker cannot serve pipeline_depth values {sorted(capacities)}")
-    admission_kwargs = {}
-    if not modes.pop():
-        # Existing explicit classes sharing a Worker retain their conservative minimum.
-        admission_kwargs["launch_depth"] = min(policy["launch_depth"] for policy in policies)
-        capacity = capacities.pop()
-        if capacity:
-            admission_kwargs["pipeline_depth"] = capacity
-    # Not reconciled here either, and for a second reason on top of capacity's: retention changes
-    # what `run()` returning means, so neither answer is safe to pick for a class that chose the
-    # other. The caller partitions on it (see `_standalone_worker_groups`); this refusal is what a
-    # caller that grouped on runtime and level alone gets instead of a Worker.
+    if len(group) > 1 and any(getattr(cls, "_st_automatic_admission", False) for cls in group):
+        raise SystemExit("each admission probe requires a fresh Worker")
     retentions = {bool(getattr(cls, "_st_collect_across_runs", False)) for cls in group}
     if len(retentions) > 1:
         raise SystemExit(
@@ -3243,7 +3185,6 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
         runtime=first_cls._st_runtime,
         enable_sdma=any(_class_wants_sdma(c) for c in group),
         collect_across_runs=collect_across_runs,
-        **admission_kwargs,
     )
     # Prepare sub callables per-class to avoid name collisions.
     per_class_sub_handles: dict[type, dict] = {}

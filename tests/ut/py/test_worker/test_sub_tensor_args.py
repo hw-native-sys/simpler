@@ -176,10 +176,10 @@ def test_make_tensor_arg_share_memory_output_across_fork():
         hw.close()
 
 
-def test_default_cpu_l3_reads_plain_tensor_at_pipeline_depth_five():
+def test_default_cpu_l3_reads_plain_tensor_across_resource_reuse():
     source = torch.arange(4, dtype=torch.float32)
     target = torch.zeros_like(source).share_memory_()
-    worker = Worker(level=3, num_sub_workers=1, pipeline_depth=5)
+    worker = Worker(level=3, num_sub_workers=1)
 
     def copy(args):
         source_view = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
@@ -198,8 +198,9 @@ def test_default_cpu_l3_reads_plain_tensor_at_pipeline_depth_five():
             args.add_tensor(worker.make_tensor_arg(target, shapes=(4,), dtype=_F32), TensorArgType.OUTPUT_EXISTING)
             orch.submit_sub(handle, args)
 
-        worker.run(graph)
-        torch.testing.assert_close(target, source)
+        for _ in range(5):
+            worker.run(graph)
+            torch.testing.assert_close(target, source)
     finally:
         worker.close()
 

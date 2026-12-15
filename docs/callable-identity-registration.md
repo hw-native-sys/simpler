@@ -441,9 +441,8 @@ when the refcount reaches zero.
 Current local slot reuse rule:
 
 - A child resolves `hashid -> local_slot` immediately before execution.
-- A two-frame chip child may retain two resolved task snapshots while one
-  native run is active: the FIFO-head task and one staged successor. Both remain
-  users of the callable registration until their runs retire.
+- A chip child may retain several resolved task snapshots. Each active or
+  staged dispatch keeps its callable registration alive through retirement.
 - The base control frame is separate from the two task frames. Control commands
   serialize with other control commands. Device-registry mutation waits until
   the current native run is finalized, and final unregister also waits until no
@@ -452,8 +451,6 @@ Current local slot reuse rule:
 - Callers must not unregister a handle while any run may submit or use it. This
   run-lifetime rule ensures final unregister cannot release a private slot still
   retained by an active or staged frame.
-- A single-frame compatibility endpoint reuses the base frame for both task and
-  control traffic and therefore serializes those operations.
 
 This rule prevents stale slot reuse without exposing any extra public field.
 A future multi-flight control channel must add explicit
@@ -512,24 +509,14 @@ callable kind and target namespace. It never stores a child-local slot, `cid`,
 local handle id, or any other integer callable identity. Local mailbox task
 frames carry the fixed `sha256` digest.
 
-On a two-frame endpoint, the parent also binds the payload to a
-generation-safe dispatch identity:
-
-```text
-WorkerDispatch: task_slot, group_index, dispatch_id, prepare_only
-task-frame trailer: protocol, run_id, pipeline_slot, generation, dispatch_id
-```
-
-`WorkerThread` assigns `dispatch_id` under its lane lock before endpoint submission.
-The callable digest remains part of the immutable payload, while the trailer
-lets both sides reject a stale activation, acceptance, or completion from an
-older use of the same pipeline frame. `FRAME_STAGED` confirms that this exact
-payload has been validated and retained; it does not resolve to a different
-callable identity and does not by itself prove that a native run is prepared.
-An eligible HBG successor normally prepares before this publication when its
-predecessor is already active. A successor staged before any active claim
-publishes validation-only and may later gain a native token without another
-mailbox state transition.
+On a local chip endpoint the parent associates each payload with a
+generation-safe dispatch identity. `WorkerThread` assigns `dispatch_id`
+under the lane lock before endpoint submission. The request names a
+run-state entry by index and generation. Parent and child check this
+identity on activation, acceptance and completion, including after the
+payload frame has been reused. `FRAME_STAGED` confirms that the child
+validated and retained the snapshot. Its preparation disposition records
+whether the child prepared native work.
 
 The target child loop owns the final execution resolve:
 
@@ -615,18 +602,11 @@ task-frame trailer:
 The local mailbox task frame is fixed to `sha256` and carries only the raw
 32-byte digest. It does not carry `target_namespace`; the receiving child
 mailbox determines the target namespace and resolves the digest in its own
-`identity_table`. On a two-frame endpoint the shared region has a separate base
-control frame followed by task frames for pipeline lease slots 0 and 1. The
-frame index and the serialized lease slot must agree. Only the real native
-launch writes the task frame's sticky acceptance word; successful callable
-resolution and `FRAME_STAGED` do not satisfy the launch fence.
-
-Single-frame endpoints retain the blocking compatibility layout: task and
-control operations alternate on the base frame and the two reserved task-frame
-regions are unused. The current facade enables the two-frame task protocol only
-for direct A2/A3 onboard chip children with a published pipeline depth of at
-least two; this contract does not imply support on A5, simulation, SUB, nested
-Worker, or remote endpoints.
+`identity_table`. Local chip mailboxes use a separate base control frame,
+two reusable request frames and a run-state table sized for the resource
+grant and handoffs. A request-frame index is independent of the lease slot.
+Only the native launch marker sets the sticky acceptance word in the
+run-state entry. See [staged progress](worker-manager.md#32-staged-progress-path).
 
 This task frame layout is a clean-break wire-format change from the prior
 integer callable-id layout where `MAILBOX_OFF_CALLABLE` carried the callable
@@ -653,8 +633,8 @@ Target unregister sequence:
 6. Release the private slot for reuse.
 
 The public rule still forbids unregister racing a run that may newly submit the
-handle. The local two-frame endpoint additionally protects already-published
-active and staged frames, so a concurrent final unregister cannot invalidate
+handle. The chip endpoint also protects already-published
+active and staged dispatches, so a concurrent final unregister cannot invalidate
 their resolved callable before launch or completion.
 
 If failed-register cleanup cannot be confirmed, the parent must not dispatch
@@ -701,12 +681,9 @@ Local mailbox task frames are hashid-based:
 - The existing `TaskArgs` blob follows the digest prefix.
 - Chip and sub child loops resolve `hashid -> local_slot` immediately before
   execution.
-- A two-frame chip loop retains the resolved slot and immutable payload at
-  `FRAME_STAGED`; an eligible non-diagnostic HBG successor prepares a native
-  token in the lease-selected inactive bank once its predecessor owns the
-  active claim. A successor staged before that claim may gain the token without
-  another state transition. HBG tasks adjacent to diagnostics and all TMR
-  tasks wait for activation and native-run availability.
+- A chip child retains the resolved slot and immutable payload at
+  `FRAME_STAGED`. TMR and HBG both require native preparation and FIFO
+  authorization for early activation.
 - Protocol/run/lease-generation/dispatch identity guards task-frame reuse, and
   a separate sticky word records only real native launch acceptance.
 - `ChipWorker.run(local_slot)` remains private to the child process.

@@ -261,7 +261,7 @@ def test_chip_process_loop_inits_runs_and_finalizes(monkeypatch):
     monkeypatch.setattr(worker_mod, "_run_chip_main_loop", fake_run_chip_main_loop)
 
     bins = SimpleNamespace(host_path="host.so", aicpu_path="aicpu.so", aicore_path="aicore.bin")
-    shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST))
+    shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS))
     try:
         assert shm.buf is not None
         worker_mod._chip_process_loop(
@@ -281,8 +281,7 @@ def test_chip_process_loop_inits_runs_and_finalizes(monkeypatch):
         shm.close()
         shm.unlink()
 
-    # A chip child asked for no particular capacity passes zero through, which is what makes the
-    # grant the runtime's standing default rather than its published maximum.
+    # Without a measuring parent, zero selects the native bootstrap grant.
     assert events[0] == ("init", "host.so", "aicpu.so", "aicore.bin", "", 7, None, False, "", "", False, 0, False, 0)
     assert events[1][0] == "main_loop"
     assert events[1][2:] == ("a2a3", "tensormap_and_ringbuffer")
@@ -291,50 +290,25 @@ def test_chip_process_loop_inits_runs_and_finalizes(monkeypatch):
     assert published_frame_counts == [2]
 
 
-@pytest.mark.parametrize(
-    ("launch_depth", "configured"),
-    [
-        # The native entry is reached only above depth one, so the default route configures
-        # nothing on the ChipWorker.
-        (1, []),
-        # At depth two the child configures its own ChipWorker before init — the only place the
-        # request and the runtime's resolved capability meet.
-        (2, [2]),
-    ],
-)
-def test_chip_child_configures_its_launch_depth_through_the_native_entry(monkeypatch, launch_depth, configured):
-    """The launch budget reaches the ChipWorker; the grant the child publishes does not follow it.
-
-    ``ChipWorker.configure_launch_depth`` is the only configuration route below the public
-    Worker — it is bound for direct callers as well — so this covers both: the public route's
-    child arrives here, and a caller driving a ``ChipWorker`` itself reaches the same entry with
-    the same effect.
-
-    The grant is the second half, and the two rows are what make it a claim rather than a
-    coincidence. Whatever launch budget the child was started with, the sets it publishes are the
-    depth its ``ChipWorker`` resolved — a run-resource count, which request frames are separate
-    from and which the launch budget does not clip. A child that still derived its grant from the
-    launch budget would satisfy the configure half above and fail the publication below.
-    """
-    configured_depths: list[int] = []
+@pytest.mark.parametrize("measured", [False, True])
+def test_chip_child_publishes_native_grant_and_reporting_capability(monkeypatch, measured):
+    """Only the initialized backend can tell the parent whether it measures capacity."""
     published_depths: list[int] = []
     published_sets: list[int] = []
 
     class FakeChipWorker:
         pipeline_depth = 2
-        supports_joined_native_launch = launch_depth > 1
+        automatic_admission = measured
+        supports_joined_native_launch = True
 
-        def configure_launch_depth(self, depth: int) -> None:
-            configured_depths.append(int(depth))
-
-        def init(self, *_args):
-            pass
+        def init(self, *args):
+            assert args[12] == worker_mod._AUTOMATIC_IDENTITY_DIRECTORY_SETS
 
         def finalize(self) -> None:
             pass
 
     def fake_run_chip_main_loop(cw, *_args, granted_sets=1, **_kwargs):
-        del cw
+        assert _kwargs["reports_admissible_sets"] is measured
         depth, sets, _spare = worker_mod._PIPELINE_LEASE_FMT.unpack_from(_args[0], worker_mod._OFF_PIPELINE_LEASE)
         published_depths.append(depth)
         published_sets.append(granted_sets)
@@ -345,7 +319,7 @@ def test_chip_child_configures_its_launch_depth_through_the_native_entry(monkeyp
     monkeypatch.setattr(worker_mod, "_ChipWorker", FakeChipWorker)
     monkeypatch.setattr(worker_mod, "_run_chip_main_loop", fake_run_chip_main_loop)
 
-    shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST))
+    shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS))
     try:
         assert shm.buf is not None
         worker_mod._chip_process_loop(
@@ -360,18 +334,14 @@ def test_chip_child_configures_its_launch_depth_through_the_native_entry(monkeyp
             worker_mod.mint_owner_instance_id(),
             platform="a5",
             runtime="tensormap_and_ringbuffer",
-            launch_depth=launch_depth,
+            automatic_admission=True,
         )
     finally:
         shm.close()
         shm.unlink()
 
-    assert configured_depths == configured
     assert published_depths == [FakeChipWorker.pipeline_depth]
-    assert published_sets == [FakeChipWorker.pipeline_depth], (
-        f"a child started at launch_depth={launch_depth} published {published_sets} run-resource sets rather "
-        f"than the {FakeChipWorker.pipeline_depth} its ChipWorker resolved"
-    )
+    assert published_sets == [FakeChipWorker.pipeline_depth]
 
 
 def _dummy_l2_domain(domain_id: int):
@@ -693,26 +663,6 @@ def test_a_grant_below_one_set_is_refused_rather_than_published():
         worker_mod._local_run_resource_set_count(0)
 
 
-@pytest.mark.parametrize("level", [1, 2])
-def test_launch_depth_is_refused_below_the_admission_fifo(level):
-    """Direct workers take no explicit launch-depth setting."""
-    with pytest.raises(ValueError, match="requires a level >= 3 Worker"):
-        worker_mod._validated_launch_depth({"launch_depth": 2}, level)
-
-
-def test_launch_depth_comes_from_each_workers_own_config():
-    """Nothing is inherited: a nested Worker's depth is read from its own config or defaults to one.
-
-    ``_init_level3`` passes the *forking* Worker's resolved depth to that Worker's own chip
-    children, and a next-level child is a separate ``Worker`` whose budgets come from its own
-    config — so an inner Worker left unconfigured keeps the serial path even under a parent that
-    asked for two.
-    """
-    assert worker_mod._validated_launch_depth({"launch_depth": 2}, 3) == 2
-    assert worker_mod._validated_launch_depth({}, 3) == 1
-    assert worker_mod._validated_launch_depth({"pipeline_depth": 2}, 4) == 1
-
-
 @pytest.mark.parametrize(
     ("resource_counts", "depths"),
     [
@@ -722,7 +672,7 @@ def test_launch_depth_comes_from_each_workers_own_config():
         ([3], [2]),
         # Above the grant this Worker's mailbox was created for, so the extra run has no
         # run-state entry behind it.
-        ([worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST + 1], [worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST + 1]),
+        ([worker_mod._BOOTSTRAP_SETS + 1], [worker_mod._BOOTSTRAP_SETS + 1]),
         # One child's answer missing entirely.
         ([2], [2, 2]),
     ],
@@ -782,24 +732,17 @@ def test_the_unobserved_completed_backlog_forwards_each_value_from_the_chip_work
     assert worker.unobserved_completed_run_high_water == 7
 
 
-@pytest.mark.parametrize(("automatic", "undersized"), [(False, False), (True, False), (False, True)])
-def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkeypatch, automatic, undersized):
+@pytest.mark.parametrize(("onboard", "undersized"), [(False, False), (True, False), (False, True)])
+def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkeypatch, onboard, undersized):
     class FakeParentWorker:
         def __init__(self) -> None:
             self.configured_depths: list[int] = []
-            self.configured_pending_depths: list[int] = []
-            self.configured_launch_depths: list[int] = []
             self.next_level_calls: list[tuple[int, int, int, int]] = []
             self.initialized = False
 
-        def configure_pipeline_depth(self, depth: int, pending_depth: int = 0, launch_depth: int = 1) -> None:
-            # Three budgets: the negotiated native pipeline-slot depth, the
-            # logical admission cap that defaults to deriving from it, and how
-            # many of those runs may have device work launched at once.
+        def configure_pipeline_depth(self, depth: int) -> None:
             assert not self.initialized
             self.configured_depths.append(int(depth))
-            self.configured_pending_depths.append(int(pending_depth))
-            self.configured_launch_depths.append(int(launch_depth))
 
         def _map_mailbox(self, fd: int, extent: int) -> int:
             shm = next(shm for shm in worker._chip_shms if shm._fd == fd)
@@ -818,24 +761,23 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
         def get_orchestrator(self):
             return object()
 
-    depth_options: dict[str, Any] = {} if automatic else {"pipeline_depth": 2}
     worker = Worker(
         level=3,
         device_ids=[0, 1],
         num_sub_workers=0,
-        platform="a2a3",
+        platform="a2a3" if onboard else "a2a3sim",
         runtime="host_build_graph",
         device_ips=None,
-        **depth_options,
+        l2_transport="mailbox",
     )
     directory = worker_mod._AUTOMATIC_IDENTITY_DIRECTORY_SETS
-    depths = (directory, directory) if automatic else ((2, 1) if undersized else (2, 2))
-    grants = (4, 3) if automatic else (2, 1)
+    depths = (directory, directory) if onboard else ((2, 1) if undersized else (2, 2))
+    grants = (4, 3) if onboard else (2, 1)
     # _init_hierarchical resolves this before creating mailboxes; this fixture
     # enters _start_hierarchical directly after replacing those resources.
-    worker._mailbox_granted_sets = worker._requested_chip_pipeline_depth()
+    worker._mailbox_granted_sets = worker._chip_directory_size()
     worker._chip_shms = [
-        SharedMemory(create=True, size=worker_mod.mailbox_size(directory if automatic else 2)) for _ in range(2)
+        SharedMemory(create=True, size=worker_mod.mailbox_size(directory if onboard else 2)) for _ in range(2)
     ]
     worker._l3_bins = "bins"
     fake_parent = FakeParentWorker()
@@ -873,29 +815,19 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
     # and it is not the size that was asked for — macOS rounds a POSIX shm mapping up to a page.
     mapped_extents = [shm.buf.nbytes for shm in worker._chip_shms if shm.buf is not None]
     try:
-        if undersized:
-            with pytest.raises(RuntimeError, match="pipeline_depth"):
-                worker._start_hierarchical()
-            assert not fake_parent.initialized
-            assert not fake_parent.next_level_calls
-            return
         worker._start_hierarchical()
     finally:
         for shm in worker._chip_shms:
             shm.close()
             shm.unlink()
 
-    assert fake_parent.configured_depths == [3 if automatic else min(depths)]
-    assert fake_parent.configured_pending_depths == [0]
-    assert fake_parent.configured_launch_depths == [3 if automatic else 1]
+    assert fake_parent.configured_depths == [min(grants)]
     assert [call[2:] for call in fake_parent.next_level_calls] == list(zip((12001, 12002), grants))
     # Each registration carries the extent of the region this process actually mapped, not the one
     # the grant it publishes would imply: the C++ side checks the second against the first, so a
     # child that granted two sets is still registered against the whole mapping.
     assert [call[1] for call in fake_parent.next_level_calls] == mapped_extents
-    assert all(
-        extent >= worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST) for extent in mapped_extents
-    )
+    assert all(extent >= worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS) for extent in mapped_extents)
     assert fake_parent.initialized
     assert startup_events[0] == ("log", 60, True)
     assert startup_events[1:] == [("launch",), ("launch",), ("writer",)]
@@ -915,8 +847,8 @@ def test_start_hierarchical_seeds_the_logger_when_the_process_owns_no_chips(monk
             self.sub_workers: list[int] = []
             self.configured = None
 
-        def configure_pipeline_depth(self, depth: int, pending_depth: int = 0, launch_depth: int = 1) -> None:
-            self.configured = (depth, pending_depth, launch_depth)
+        def configure_pipeline_depth(self, depth: int) -> None:
+            self.configured = depth
 
         def _map_mailbox(self, fd: int, extent: int) -> int:
             shm = next(shm for shm in worker._sub_shms if shm._fd == fd)
@@ -939,9 +871,7 @@ def test_start_hierarchical_seeds_the_logger_when_the_process_owns_no_chips(monk
         platform="a2a3",
         runtime="host_build_graph",
     )
-    worker._sub_shms = [
-        SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST))
-    ]
+    worker._sub_shms = [SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS))]
     worker._worker = cast(Any, FakeParentWorker())
     worker._startup_deadline = time.monotonic() + 5.0
     startup_events: list[tuple] = []
@@ -970,7 +900,7 @@ def test_start_hierarchical_seeds_the_logger_when_the_process_owns_no_chips(monk
 
     assert worker._worker is not None
     assert worker._worker.initialized
-    assert worker._worker.configured == (worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST, 0, 1)
+    assert worker._worker.configured == worker_mod._BOOTSTRAP_SETS
     assert worker._worker.sub_workers == [13001]
     assert startup_events[0] == ("log", 60, True)
     assert startup_events[1:] == [("fork",), ("writer",)]
@@ -1348,7 +1278,7 @@ class _FakeTwoFrameChipWorker(_FakeNativeRunImpl):
     """
 
     pipeline_depth = 2
-    launch_depth = 1
+    automatic_admission = False
 
     def __init__(self, *, supports_concurrent_native_prepare: bool = False) -> None:
         super().__init__(supports_concurrent_native_prepare=supports_concurrent_native_prepare)
@@ -3989,7 +3919,7 @@ class TestLifecycle:
             hw.close()
 
     def test_broadcast_control_all_timeout_reports_failed_child(self):
-        shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST))
+        shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS))
         dw = _Worker(3)
         try:
             assert shm.buf is not None
@@ -4013,7 +3943,7 @@ class TestLifecycle:
 
     def test_broadcast_control_all_selected_pool_routing(self):
         def make_mailbox():
-            shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST))
+            shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS))
             assert shm.buf is not None
             _mailbox_store_i32(_buffer_field_addr(shm.buf, _OFF_STATE), _IDLE)
             return shm
@@ -7578,7 +7508,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
                 request_buf = request_shms[chip_idx].buf
                 assert request_buf is not None
                 release_headers[chip_idx] = worker_mod._DOMAIN_REQ_HEADER.unpack_from(request_buf, 0)[:4]
-                mailbox = memoryview(bytearray(worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST)))
+                mailbox = memoryview(bytearray(worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS)))
                 encoded = request_shms[chip_idx].name.encode("utf-8")
                 mailbox[worker_mod._OFF_ARGS : worker_mod._OFF_ARGS + len(encoded)] = encoded
                 worker_mod._handle_ctrl_release_domain(cw, mailbox, base_comm_handle=1)
@@ -7647,7 +7577,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
                 return 0xC7, 0xB000, 64
 
             cw.comm_alloc_domain_windows = committed
-            mailbox = memoryview(bytearray(worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST)))
+            mailbox = memoryview(bytearray(worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS)))
             for offset, shm_name in (
                 (worker_mod._OFF_ARGS, request.name),
                 (worker_mod._OFF_ARGS + worker_mod._CTRL_SHM_NAME_BYTES, reply.name),
@@ -7691,7 +7621,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
 
             cw = cast(Any, SimpleNamespace())
             cw.comm_alloc_domain_windows = committed_then_failed
-            mailbox = memoryview(bytearray(worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST)))
+            mailbox = memoryview(bytearray(worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS)))
             for offset, shm_name in (
                 (worker_mod._OFF_ARGS, request.name),
                 (worker_mod._OFF_ARGS + worker_mod._CTRL_SHM_NAME_BYTES, reply.name),
@@ -9580,7 +9510,7 @@ class TestChipMainLoopDigestRegister:
     def _build_mailbox():
         from simpler.worker import _IDLE, _OFF_STATE, _buffer_field_addr, _mailbox_store_i32  # noqa: PLC0415
 
-        shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST))
+        shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS))
         buf = shm.buf
         assert buf is not None
         # Loop reads the state field via a raw address (atomic_int32 in C++),
@@ -9943,7 +9873,7 @@ def test_a_failed_diagnostic_sidecar_write_fails_the_task_not_the_loop(tmp_path)
     # while output_prefix itself stays a directory the host log setter accepts.
     (tmp_path / "rank0").write_text("")
 
-    shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST))
+    shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS))
     buf = shm.buf
     assert buf is not None
     mailbox_addr = _mailbox_addr(shm)

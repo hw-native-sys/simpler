@@ -250,7 +250,7 @@ private:
  * by; this type names that existing capacity rather than introducing a second
  * one. `kTerminalBanks` is the device-side mirror and is deliberately a
  * different number — the two are independent, and neither follows the
- * configured execution depth.
+ * number of slots granted to the worker.
  */
 class RunCredits {
 public:

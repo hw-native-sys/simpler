@@ -37,6 +37,7 @@
 
 #include "../../support/scheduler_notification_cache_fixture.h"
 #include "call_config.h"
+#include "host/auto_admission.h"
 #include "host/caller_device_buffers.h"
 #include "run_resource_arena.h"
 #include "runtime_c_api.h"
@@ -57,12 +58,12 @@ extern "C" void fail_chip_run_allocation_after(int count);
 namespace {
 
 std::unordered_map<void *, uint32_t> g_slots;
-std::array<bool, 2> g_complete{};
+std::array<bool, 3> g_complete{};
 int g_wait_rc{0};
 int g_completion_rc{0};
-std::array<int, 2> g_launch_rc{};
-std::array<int, 2> g_prepare_rc{};
-std::array<bool, 2> g_joinable_boundary_requested{};
+std::array<int, 3> g_launch_rc{};
+std::array<int, 3> g_prepare_rc{};
+std::array<bool, 3> g_joinable_boundary_requested{};
 int g_joined_rc{0};
 bool g_joined_throws{false};
 bool g_supports_joined{true};
@@ -132,7 +133,7 @@ int supports_joined_diagnostic(void *, void *successor, void *predecessor) {
     return g_supports_joined_diagnostic ? 1 : 0;
 }
 
-void prime_worker(ChipWorker &worker, unsigned launch_depth = 2) {
+void prime_worker(ChipWorker &worker, uint32_t granted_sets = 2) {
     g_slots.clear();
     g_complete = {};
     g_wait_rc = 0;
@@ -148,15 +149,14 @@ void prime_worker(ChipWorker &worker, unsigned launch_depth = 2) {
     g_diagnostic_pairs.clear();
     g_finalize_rc = 0;
     g_events.clear();
-    worker.launch_depth_ = launch_depth;
     worker.initialized_ = true;
-    worker.pipeline_contract_ = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 2, {}};
+    worker.pipeline_contract_ = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, granted_sets, {}};
     // One generation per granted set, as `init` sizes it: an unsized filter has no entry for
     // slot 0, and `is_admissible` refuses a lease outside it, so every preparation would be
     // refused as stale before reaching the stubs below.
-    worker.pipeline_generations_.resize(2);
-    worker.runtime_bufs_.emplace_back(64, alignof(std::max_align_t), nullptr);
-    worker.runtime_bufs_.emplace_back(64, alignof(std::max_align_t), nullptr);
+    worker.pipeline_generations_.resize(granted_sets);
+    for (uint32_t slot = 0; slot < granted_sets; ++slot)
+        worker.runtime_bufs_.emplace_back(64, alignof(std::max_align_t), nullptr);
     worker.prepare_run_fn_ = prepare_run;
     worker.launch_run_fn_ = launch_run;
     worker.launch_run_joined_fn_ = launch_run_joined;
@@ -336,9 +336,10 @@ TEST(ChipRunLaneJoinedLaunchTest, CallerSubmitQueuesItsExitBeforeReturning) {
     lane.close();
 }
 
-TEST(ChipRunLaneJoinedLaunchTest, CallerSubmitWaitsForDepthOnePredecessorBeforeReturning) {
+TEST(ChipRunLaneJoinedLaunchTest, CallerSubmitWaitsForUnjoinablePredecessorBeforeReturning) {
     ChipWorker worker;
-    prime_worker(worker, 1);
+    prime_worker(worker);
+    g_supports_joined = false;
     prime_caller_streams(worker);
     ChipRunLane lane(worker);
     int caller;
@@ -368,7 +369,8 @@ TEST(ChipRunLaneJoinedLaunchTest, DeclinedCallerJoinKeepsItsStreamForOrdinaryLau
 
 TEST(ChipRunLaneJoinedLaunchTest, CallerValidationRefusesBeforeAdmissionOrPredecessorDrain) {
     ChipWorker worker;
-    prime_worker(worker, 1);
+    prime_worker(worker);
+    g_supports_joined = false;
     prime_caller_streams(worker);
     ChipRunLane lane(worker);
     int caller;
@@ -583,22 +585,83 @@ TEST(ChipRunLaneJoinedLaunchTest, TheSuccessorReachesTheDeviceWhileTheFrontStill
     worker.finalize();
 }
 
-TEST(ChipRunLaneJoinedLaunchTest, DepthOneNeitherJoinsNorAsksForAJoinableBoundary) {
+TEST(ChipRunLaneJoinedLaunchTest, DirectAdmissionFollowsResourceProofsOnBothStreamRoutes) {
+    for (bool with_caller : {false, true}) {
+        SCOPED_TRACE(with_caller);
+        AutoAdmissionState admission;
+        admission.configure(3);
+        ChipWorker worker;
+        prime_worker(worker, /*granted_sets=*/3);
+        prime_caller_streams(worker);
+        prime_caller_buffers(worker);
+        worker.device_ctx_ = &admission;
+        worker.destroy_device_context_fn_ = [](void *) {};
+        worker.automatic_admission_ = true;
+        worker.admissible_run_resource_sets_fn_ = [](void *ctx) {
+            return static_cast<AutoAdmissionState *>(ctx)->affordable_sets(3);
+        };
+        worker.prepare_run_fn_ = [](void *ctx, void *runtime, int32_t id, const void *args, const CallConfig *config,
+                                    const NativeRunDescriptor *descriptor) {
+            int rc = prepare_run(ctx, runtime, id, args, config, descriptor);
+            if (rc == 0) static_cast<AutoAdmissionState *>(ctx)->note_proven(descriptor->pipeline_slot);
+            return rc;
+        };
+        ChipRunLane lane(worker);
+        int caller;
+        auto direct = [&] {
+            return lane.submit(1, device_args(), CallConfig{}, nullptr, 0, with_caller ? &caller : nullptr);
+        };
+        ASSERT_EQ(worker.admissible_run_resource_sets(), 1u);
+        auto first = direct();
+        ASSERT_TRUE(g_joinable_boundary_requested[0]);
+        ASSERT_EQ(worker.admissible_run_resource_sets(), 2u);
+        auto second = direct();
+        ASSERT_TRUE(second.launched());
+        ASSERT_EQ(worker.admissible_run_resource_sets(), 3u);
+        auto third = direct();
+        ASSERT_TRUE(third.launched());
+        EXPECT_FALSE(g_complete[0]);
+        EXPECT_FALSE(g_complete[1]);
+        EXPECT_EQ(g_borrowed, (std::vector<uint64_t>{1, 2, 3}));
+        EXPECT_TRUE(g_released.empty());
+
+        // A missing proof stops new admission. Only after draining all
+        // earlier leases may another direct call use the first slot.
+        admission.clear_proven(0);
+        ASSERT_EQ(worker.admissible_run_resource_sets(), 1u);
+        auto fourth = direct();
+        EXPECT_TRUE(g_complete[1]);
+        EXPECT_TRUE(g_complete[2]);
+        EXPECT_EQ(g_borrowed, (std::vector<uint64_t>{1, 2, 3, 1}));
+        EXPECT_EQ(g_events.back(), "launch0");
+        EXPECT_EQ(worker.admissible_run_resource_sets(), 3u);
+        auto fifth = direct();
+        EXPECT_TRUE(fifth.launched());
+        EXPECT_EQ(g_events.back(), "joined1behind0");
+        EXPECT_EQ(g_caller_streams.size(), with_caller ? 5u : 0u);
+        lane.close();
+        EXPECT_EQ(g_released.size(), g_borrowed.size());
+        worker.finalize();
+    }
+}
+
+TEST(ChipRunLaneJoinedLaunchTest, SingleSlotNeitherJoinsNorAsksForAJoinableBoundary) {
     ChipWorker worker;
-    prime_worker(worker, /*launch_depth=*/1);
+    prime_worker(worker, /*granted_sets=*/1);
     ChipRunLane lane(worker);
 
     ChipRun first = submit(lane, 101, 0, true, host_args());
-    ChipRun second = submit(lane, 102, 1, false, host_args());
     EXPECT_FALSE(g_joinable_boundary_requested[0]);
+    EXPECT_THROW(submit(lane, 102, 1, false, host_args()), RunPreparationRefused);
     EXPECT_FALSE(g_joinable_boundary_requested[1]);
+    EXPECT_EQ(g_events, (Events{"prepare0", "launch0"}));
 
-    second.activate();
-    EXPECT_FALSE(second.launched());
     g_complete[0] = true;
     EXPECT_TRUE(first.done());
+    ChipRun second = submit(lane, 102, 0, true, host_args());
     EXPECT_TRUE(second.launched());
-    EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1", "launch1"}));
+    EXPECT_FALSE(g_joinable_boundary_requested[0]);
+    EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare0", "launch0"}));
     lane.close();
     worker.finalize();
 }
@@ -950,49 +1013,53 @@ TEST(ChipRunLaneJoinedLaunchTest, ARuntimeWithoutTheDiagnosticSymbolKeepsTheOldR
     worker.finalize();
 }
 
-TEST(ChipRunLaneJoinedLaunchTest, DepthThreeKeepsOrdinaryJoinsAndRefusesTheDiagnosticOne) {
+TEST(ChipRunLaneJoinedLaunchTest, DiagnosticCapacityStopsOnlyTheExcessJoinUntilRetirement) {
     ChipWorker worker;
-    prime_worker(worker, /*launch_depth=*/3);
-    worker.pipeline_contract_ = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 3, {}};
-    worker.runtime_bufs_.emplace_back(64, alignof(std::max_align_t), nullptr);
+    prime_worker(worker, /*granted_sets=*/3);
+    worker.retained_epoch_limit_granted_ = 2;
     ChipRunLane lane(worker);
     const CallConfig level_one = swimlane_config(1);
 
-    // The approved opening is one successor behind one predecessor. At depth
-    // three the real gate must refuse, and it must refuse inside the worker
-    // rather than by the backend answering no -- a backend that said yes would
-    // still be outside the contract.
     ChipRun first = submit(lane, 301, 0, true, host_args(), level_one);
     ChipRun second = submit(lane, 302, 1, false, host_args(), level_one);
     second.activate();
-    EXPECT_FALSE(second.launched());
-    EXPECT_EQ(g_diagnostic_queries, 0) << "the depth refusal precedes the backend question";
+    ASSERT_TRUE(second.launched());
+    ChipRun third = submit(lane, 303, 2, false, host_args(), level_one);
+    third.activate();
+    EXPECT_FALSE(third.launched());
+    EXPECT_EQ(g_diagnostic_queries, 1) << "the third run cannot ask for a third epoch";
 
     g_complete[0] = true;
     EXPECT_TRUE(first.done());
-    EXPECT_TRUE(second.launched()) << "it launches ordinarily once it reaches the front";
+    EXPECT_TRUE(third.launched());
+    EXPECT_FALSE(g_complete[1]);
+    EXPECT_EQ(g_diagnostic_queries, 2);
+    EXPECT_EQ(g_events.back(), "joined2behind1");
     lane.close();
     worker.finalize();
 }
 
-TEST(ChipRunLaneJoinedLaunchTest, DepthThreeStillJoinsNonDiagnosticRuns) {
+TEST(ChipRunLaneJoinedLaunchTest, OrdinaryRunsUseEveryGrantedSlotImmediately) {
     ChipWorker worker;
-    prime_worker(worker, /*launch_depth=*/3);
-    worker.pipeline_contract_ = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 3, {}};
-    worker.runtime_bufs_.emplace_back(64, alignof(std::max_align_t), nullptr);
+    prime_worker(worker, /*granted_sets=*/3);
     ChipRunLane lane(worker);
 
     // The diagnostic restriction must not narrow the ordinary path it sits
     // beside.
-    ChipRun first = submit(lane, 303, 0, true, host_args());
-    ChipRun second = submit(lane, 304, 1, false, host_args());
-    second.activate();
+    ChipRun first = lane.submit(1, host_args(), CallConfig{});
+    ChipRun second = lane.submit(1, host_args(), CallConfig{});
+    ChipRun third = lane.submit(1, host_args(), CallConfig{});
     EXPECT_TRUE(second.launched());
-
+    EXPECT_TRUE(third.launched());
+    EXPECT_FALSE(g_complete[0]);
+    EXPECT_FALSE(g_complete[1]);
+    EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1", "joined1behind0", "prepare2", "joined2behind1"}));
     g_complete[0] = true;
     EXPECT_TRUE(first.done());
     g_complete[1] = true;
     EXPECT_TRUE(second.done());
+    g_complete[2] = true;
+    EXPECT_TRUE(third.done());
     lane.close();
     worker.finalize();
 }

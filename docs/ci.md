@@ -418,11 +418,11 @@ Daily covers the full mask and failed-lane matrix.
 The A5 HBG and TMR early-enqueue suites run in Daily. To run either directory
 locally on A5 hardware, pass `--manual include` to pytest.
 The A2/A3 onboard Per-PR main sweep keeps small paged-attention and batch-attention
-cases, basic compute and SPMD, depth-two early enqueue, result dependencies,
+cases, basic compute and SPMD, two-run early enqueue, result dependencies,
 outstanding-close and lifetime checks, prepared-callable and stream-reuse contracts.
 Daily adds the benchmark BGEMM, large attention and unroll shapes, ringbuffer and
-sync-start stress, concurrent-prepare stress, wider early-enqueue capacities and
-its diagnostic variants. Softmax preparation keeps four boundary shapes in Per-PR;
+sync-start stress, concurrent-prepare stress, longer early-enqueue sequences and
+their diagnostic variants. Softmax preparation keeps four boundary shapes in Per-PR.
 Daily runs the full matrix.
 The existing TMR TPUSH/TPOP attention and 4D unroll cases retain their
 Per-PR selection, as does the dependency-chain test. The dependency-chain main

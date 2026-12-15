@@ -424,7 +424,7 @@ def test_retained_capture_driver_checks_actual_replays_and_independent_release(d
         "runtime": "host_build_graph",
         "platform": platform,
         "task_queue": "0",
-        "grants": 2,
+        "initial_admission": 1,
         "models": 3,
         "record_computed": False,
         "replays": [[10, 20, 44], [212, 222, 246], [414, 424, 448]],
@@ -437,6 +437,7 @@ def test_retained_capture_driver_checks_actual_replays_and_independent_release(d
     for invalid in (
         {**report, "platform": "a5" if platform == "a2a3" else "a2a3"},
         {**report, "models": 2},
+        {**report, "initial_admission": 168},
         {**report, "record_computed": True},
         {**report, "replays": [[10, 20, 44], [212, 222, 246], [414, 424, 446]]},
         {**report, "release_order": [0, 1, 2]},

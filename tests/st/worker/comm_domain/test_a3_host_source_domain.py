@@ -163,9 +163,6 @@ def test_a3_host_source_domain(  # noqa: PLR0912 -- covers supported and rejecte
         device_ids=list(st_device_ids[:2]),
         num_sub_workers=0,
         enable_sdma=sdma,
-        pipeline_depth=depth,
-        pending_run_depth=depth,
-        launch_depth=1,
     )
     chip = worker.register(_build_sdma_callable(st_platform) if sdma else _build_tload_callable(st_platform, _RUNTIME))
     request = dict(

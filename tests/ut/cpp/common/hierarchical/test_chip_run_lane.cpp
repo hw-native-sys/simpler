@@ -288,6 +288,9 @@ void prime_worker(ChipWorker &worker, size_t depth = 2) {
     };
     worker.finalize_run_fn_ = finalize_run;
     worker.supports_concurrent_native_prepare_fn_ = supports_successor;
+    worker.supports_joined_native_launch_fn_ = [](void *) {
+        return 0;
+    };
 }
 
 void prime_capture_worker(ChipWorker &worker, size_t depth = 2) {
@@ -2046,10 +2049,9 @@ TEST(ChipRunLaneTest, FailedCallerOwnedSubmitPreservesItsSlotUntilFinalization) 
     worker->finalize();
 }
 
-TEST(ChipRunLaneTest, LargerExplicitGrantSelectsOrdinaryJoinAfterMultipleRetainedModels) {
+TEST(ChipRunLaneTest, LargerGrantSelectsOrdinaryJoinAfterMultipleRetainedModels) {
     auto worker = std::make_shared<ChipWorker>();
     prime_capture_worker(*worker, 4);
-    worker->launch_depth_ = 2;
     worker->supports_joined_native_launch_fn_ = [](void *) {
         return 1;
     };

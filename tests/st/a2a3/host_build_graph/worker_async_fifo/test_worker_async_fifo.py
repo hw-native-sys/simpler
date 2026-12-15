@@ -9,10 +9,9 @@
 # -----------------------------------------------------------------------------------------------------------
 """Onboard validation for bounded whole-run FIFO admission.
 
-The second run builds and backend-prepares in the other pipeline slot while the
-first run acknowledges its device gate, but cannot launch until that gate and
-the first run's SubTask fence release. A third submission blocks before its
-graph callback while both slots are admitted.
+The second run can prepare behind the first run's device gate. Its launch
+requires the first run's SubTask fence to release. Once the live FIFO is full,
+the next submission must wait before entering its graph callback.
 """
 
 import atexit
@@ -35,6 +34,7 @@ from simpler.task_interface import (
     TaskArgs,
     TensorArgType,
     TensorTransfer,
+    mailbox_run_entry_count,
 )
 from simpler.task_interface import ArgDirection as D
 from simpler.worker import (
@@ -53,6 +53,7 @@ from simpler.worker import (
 
 from simpler_setup import SceneTestCase, scene_test
 from tests.st.a2a3.host_build_graph.worker_async_fifo.device_gate import DeviceGate, device_gate_environment
+from tests.st.admission_probes import fill_fifo
 
 _PIPELINED_VECTOR_ORCH = "kernels/orchestration/pipelined_vector_orch.cpp"
 _TMR_KERNELS = "../../tensormap_and_ringbuffer/worker_async_fifo/kernels"
@@ -158,7 +159,8 @@ def _wait_for_backend_prepared_successor(
         mapping = worker._chip_shms[rank].buf  # noqa: SLF001 -- identified mailbox evidence
         assert mapping is not None
         base = ctypes.addressof(ctypes.c_char.from_buffer(mapping))
-        entries.append([base + MAILBOX_RUN_ENTRY_TABLE_OFFSET + i * MAILBOX_RUN_ENTRY_STRIDE for i in range(2)])
+        count = mailbox_run_entry_count(worker._chip_run_resource_set_counts[rank])  # noqa: SLF001
+        entries.append([base + MAILBOX_RUN_ENTRY_TABLE_OFFSET + i * MAILBOX_RUN_ENTRY_STRIDE for i in range(count)])
 
     def read(address):
         generation = _mailbox_load_u64(address + _OFF_ENTRY_GENERATION)
@@ -398,8 +400,9 @@ class TestWorkerAsyncWholeRunFifo(SceneTestCase):
 
         _SUB_ENTERED.clear()
         _SUB_RELEASE.clear()
-        third_callback = threading.Event()
-        third_result = {}
+        admitted = []
+        deferred_callback = threading.Event()
+        deferred_result = {}
         buffers = []
         tensors = []
         submitter = None
@@ -450,39 +453,46 @@ class TestWorkerAsyncWholeRunFifo(SceneTestCase):
             assert second_graph_done.is_set(), "the second run did not build ahead"
             _wait_for_backend_prepared_successor(st_worker, first._run_id, second._run_id)
 
-            def third_graph(_orch, _args, _cfg):
-                third_callback.set()
+            admitted.extend((first, second))
+            fill_fifo(st_worker, admitted)
 
-            def submit_third():
+            def deferred_graph(_orch, _args, _cfg):
+                deferred_callback.set()
+
+            def submit_deferred():
                 try:
-                    third_result["handle"] = st_worker.submit(third_graph)
+                    deferred_result["handle"] = st_worker.submit(deferred_graph)
                 except BaseException as error:  # noqa: BLE001 -- re-raised on the test thread
-                    third_result["error"] = error
+                    deferred_result["error"] = error
 
-            submitter = threading.Thread(target=submit_third, daemon=True)
+            submitter = threading.Thread(target=submit_deferred, daemon=True)
             submitter.start()
             native = st_worker._orch._o  # noqa: SLF001 -- real admission waiter
             deadline = time.monotonic() + 10.0
             while native._begin_run_waiter_count_for_test() != 1:
-                assert not third_callback.is_set(), "the third callback bypassed full admission capacity"
-                assert time.monotonic() < deadline, "third submission never registered its native admission wait"
+                assert not deferred_callback.is_set(), "the deferred callback bypassed full admission capacity"
+                assert time.monotonic() < deadline, "deferred submission never registered its native admission wait"
                 time.sleep(0.001)
-            assert not third_callback.is_set(), "third callback entered while admission was parked"
+            assert not deferred_callback.is_set(), "deferred callback entered while admission was parked"
 
             gate.release()
             _SUB_RELEASE.set()
             first.wait(10.0)
             submitter.join(10.0)
             assert not submitter.is_alive()
-            if "error" in third_result:
-                raise third_result["error"]
-            assert third_callback.is_set(), "the third submission did not enter after the first run freed its slot"
+            if "error" in deferred_result:
+                raise deferred_result["error"]
+            assert deferred_callback.is_set(), (
+                "the deferred submission did not enter after the first run freed its slot"
+            )
             second.wait(10.0)
             second_scalar = second_b[0].item() if self._st_runtime == "host_build_graph" else 1
             second_expected = second_a + second_b + _CHAIN_LENGTH * second_scalar
             assert torch.allclose(first_out, first_expected), "the first run did not execute correctly on the NPU"
             assert torch.allclose(second_out, second_expected), "the prepared run did not execute correctly on the NPU"
-            third_result["handle"].wait(10.0)
+            for pending in admitted[2:]:
+                pending.wait(10.0)
+            deferred_result["handle"].wait(10.0)
         finally:
             if gate is not None:
                 with suppress(Exception):
@@ -490,7 +500,7 @@ class TestWorkerAsyncWholeRunFifo(SceneTestCase):
             _SUB_RELEASE.set()
             if submitter is not None:
                 submitter.join(10.0)
-            handles = [first, second, third_result.get("handle")]
+            handles = [first, second, *admitted[2:], deferred_result.get("handle")]
             for handle in handles:
                 if handle is not None:
                     with suppress(Exception):

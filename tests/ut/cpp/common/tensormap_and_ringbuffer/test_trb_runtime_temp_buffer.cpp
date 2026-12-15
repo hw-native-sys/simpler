@@ -1238,7 +1238,7 @@ TEST(KernelPipelineBuilder, DefaultAndPackedInputsPreserveProgramContract) {
     PipelineContract contract{};
     ASSERT_EQ(build_kernel_pipeline_contract_impl(&defaults, &contract), 0);
     EXPECT_TRUE(is_valid_tmr_kernel_pipeline_contract(&contract));
-    EXPECT_EQ(contract.pipeline_depth, 2u);
+    EXPECT_EQ(contract.pipeline_depth, program_before.pipeline_depth);
     // Per-run args are a pipelined host buffer: one copy per slot, of the size a
     // launch actually hands over.
     EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_TASK_ARGS), sizeof(ChipStorageTaskArgs));
@@ -1260,11 +1260,8 @@ TEST(KernelPipelineBuilder, DefaultAndPackedInputsPreserveProgramContract) {
     EXPECT_EQ(packed, before);
     expect_same_contract(*get_pipeline_contract(), program_before);
     EXPECT_TRUE(is_valid_pipeline_contract(get_pipeline_contract()));
-    // The program declares no depth limit of its own: one shared scratch serves any number of runs
-    // because the AICPU stream is a FIFO and that order is transitive, so what bounds concurrency
-    // is the per-run task-args region — one per set a context was granted. The kernel contract
-    // asserted above still declares two, which is why both are checked here rather than one
-    // standing in for the other.
+    // Both modes share scratch in stream order. The slot grant bounds
+    // per-run arguments, whose storage is independent of that scratch.
     EXPECT_EQ(get_pipeline_contract()->pipeline_depth, UINT32_MAX);
 }
 

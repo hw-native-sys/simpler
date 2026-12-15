@@ -129,15 +129,10 @@ class TestConcurrentPrepareStressHbg(SceneTestCase):
     def _chip_worker(self, worker):
         """Return the L2 ChipWorker backing ``worker``, ready to stage a successor.
 
-        The property folds ``initialized_``, the runtime PipelineContract's
-        ``pipeline_depth > 1``, and the runtime's concurrent-prepare capability
-        symbol. On a2a3 host_build_graph all three hold unconditionally — the
-        contract declares no limit of its own and this Worker is granted the
-        standing default of two — and the capability impl returns 1 outright —
-        so a false here means one of them regressed, not that this box is
-        differently configured. Neither is reachable from a CallConfig, which is
-        why this is an assert and not a skip: skipping would report green for the
-        one state in which the arms below cannot hold.
+        Concurrent preparation requires an initialized Worker, a grant of at
+        least two slots and runtime support. A2/A3 HBG provides those capabilities
+        on hardware. The current number of admissible runs grows as preparation
+        acquires workspace.
 
         The sim platform hardcodes the capability to 0, so overlap never happens
         there. Each arm's platform gate runs before this assert for that reason.

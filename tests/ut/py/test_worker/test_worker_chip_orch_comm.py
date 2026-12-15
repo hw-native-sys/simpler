@@ -363,7 +363,7 @@ class _EndpointFailingOrch:
 
 def _make_started_sim_worker() -> tuple[Worker, SharedMemory, _FakeDirectCWorker]:
     worker = Worker(level=3, device_ids=[0], platform="a2a3sim", runtime="tensormap_and_ringbuffer")
-    shm = SharedMemory(create=True, size=worker_module.mailbox_size(worker_module._DEFAULT_PIPELINE_DEPTH_REQUEST))
+    shm = SharedMemory(create=True, size=worker_module.mailbox_size(worker_module._BOOTSTRAP_SETS))
     assert shm.buf is not None
     _mailbox_store_i32(_buffer_field_addr(shm.buf, _OFF_STATE), _IDLE)
     fake_c_worker = _FakeDirectCWorker()
@@ -382,7 +382,7 @@ def _make_started_onboard_worker(monkeypatch, *, supports_map=True) -> tuple[Wor
     monkeypatch.setattr(
         worker_module, "_worker_host_counter_map_supported", lambda device_id: device_id == 2 and supports_map
     )
-    shm = SharedMemory(create=True, size=worker_module.mailbox_size(worker_module._DEFAULT_PIPELINE_DEPTH_REQUEST))
+    shm = SharedMemory(create=True, size=worker_module.mailbox_size(worker_module._BOOTSTRAP_SETS))
     assert shm.buf is not None
     _mailbox_store_i32(_buffer_field_addr(shm.buf, _OFF_STATE), _IDLE)
     fake_c_worker = _FakeDirectCWorker(

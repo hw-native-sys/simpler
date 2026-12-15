@@ -251,7 +251,7 @@ class _FakeChipImpl(FakeWorkspaceAccounting):
 
     supports_concurrent_native_prepare = False
     pipeline_depth = 1
-    launch_depth = 1
+    automatic_admission = False
     supports_joined_native_launch = False
     committed_device_memory = 0
 
@@ -281,9 +281,6 @@ class _FakeChipImpl(FakeWorkspaceAccounting):
         self.latch_workspace_budget(args[10])
         self.initialized = True
         self._execution_environment = (os.getpid(), id(self), 1, args[4], False)
-
-    def configure_launch_depth(self, depth: int) -> None:
-        self.launch_depth = int(depth)
 
     def set_exported_device_regions_live(self, live: bool) -> None:
         self.exported_device_regions_live = bool(live)

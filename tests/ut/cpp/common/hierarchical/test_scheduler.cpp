@@ -3048,7 +3048,7 @@ struct ProgressSchedulerFixture : public ::testing::Test {
 
     virtual uint32_t endpoint0_capacity() const { return 2; }
     virtual std::vector<uint32_t> endpoint_capacities() const { return {endpoint0_capacity(), 2}; }
-    virtual uint32_t pipeline_depth() const { return 2; }
+    virtual uint32_t granted_sets() const { return 2; }
     virtual bool supports_cohort_prepare() const { return false; }
 
     void SetUp() override {
@@ -3077,7 +3077,7 @@ struct ProgressSchedulerFixture : public ::testing::Test {
         orchestrator.init(&tensor_map, &allocator, &scope, &ready_sub, &ready_next, &manager, [this] {
             scheduler.notify_ready();
         });
-        orchestrator.configure_pipeline_depth(pipeline_depth());
+        orchestrator.configure_pipeline_depth(granted_sets());
 
         Scheduler::Config scheduler_config;
         scheduler_config.ring = &allocator;
@@ -3090,16 +3090,10 @@ struct ProgressSchedulerFixture : public ::testing::Test {
         scheduler_config.active_run_cb = [this] {
             return orchestrator.dispatchable_run_id();
         };
-        scheduler_config.preparable_run_cb = [this] {
+        scheduler_config.preparable_runs_cb = [this] {
             preparable_run_query_count.fetch_add(1, std::memory_order_relaxed);
-            return orchestrator.preparable_run_id();
+            return orchestrator.preparable_run_ids();
         };
-        if (pipeline_depth() > 2) {
-            scheduler_config.preparable_runs_cb = [this] {
-                preparable_run_query_count.fetch_add(1, std::memory_order_relaxed);
-                return orchestrator.preparable_run_ids();
-            };
-        }
         scheduler_config.can_stage_run_on_worker_cb = [this](RunId run_id, int32_t worker_id) {
             return orchestrator.can_stage_run_on_worker(run_id, worker_id);
         };
@@ -3142,7 +3136,7 @@ struct PartialStagingProgressSchedulerFixture : public ProgressSchedulerFixture 
 
 struct ThreeRunProgressSchedulerFixture : public ProgressSchedulerFixture {
     uint32_t endpoint0_capacity() const override { return 3; }
-    uint32_t pipeline_depth() const override { return 3; }
+    uint32_t granted_sets() const override { return 3; }
 };
 
 TEST_F(ThreeRunProgressSchedulerFixture, ColdQueuePublishesThreeRunsInFifoOrder) {
@@ -3211,13 +3205,7 @@ struct MailboxPipelineSchedulerFixture : public ::testing::Test {
         orchestrator.init(&tensor_map, &allocator, &scope, &ready_sub, &ready_next, &manager, [this] {
             scheduler.notify_ready();
         });
-        // All three budgets together, as `Worker::start` configures them. The launch depth is not
-        // decoration here: at a launch depth below two `Orchestrator::early_launch_prefix_locked`
-        // authorizes nobody, so no acceptance ever fires the orchestrator's ready notification —
-        // and a pipeline of three runs over a grant of three could never launch its second run
-        // either. A case that left it at one would be waiting for a wake the product has no
-        // reason to send.
-        orchestrator.configure_pipeline_depth(kGrantedSets, /*pending_run_depth=*/0, /*launch_depth=*/kGrantedSets);
+        orchestrator.configure_pipeline_depth(kGrantedSets);
 
         Scheduler::Config scheduler_config;
         scheduler_config.ring = &allocator;
@@ -3229,9 +3217,6 @@ struct MailboxPipelineSchedulerFixture : public ::testing::Test {
         };
         scheduler_config.active_run_cb = [this] {
             return orchestrator.dispatchable_run_id();
-        };
-        scheduler_config.preparable_run_cb = [this] {
-            return orchestrator.preparable_run_id();
         };
         scheduler_config.preparable_runs_cb = [this] {
             return orchestrator.preparable_run_ids();
@@ -3561,7 +3546,7 @@ TEST_F(ProgressSchedulerFixture, SuccessorStagesButActivatesOnlyAfterFifoPromoti
     EXPECT_FALSE(first_dispatch->prepare_only);
     EXPECT_TRUE(second_dispatch->prepare_only);
     EXPECT_EQ(orchestrator.active_run_id(), first_run);
-    EXPECT_EQ(orchestrator.preparable_run_id(), second_run);
+    EXPECT_EQ(orchestrator.preparable_run_ids(), (std::vector<RunId>{second_run}));
 
     // Deliver staging before the predecessor's completion. Endpoint progress
     // services requested activations before polling the next event.
@@ -3844,7 +3829,7 @@ TEST_F(ProgressSchedulerFixture, DiagnosticSuccessorStagesLikeAnyOther) {
     EXPECT_FALSE(first_dispatch->prepare_only);
     EXPECT_TRUE(second_dispatch->prepare_only);
     EXPECT_EQ(orchestrator.active_run_id(), first_run);
-    EXPECT_EQ(orchestrator.preparable_run_id(), second_run);
+    EXPECT_EQ(orchestrator.preparable_run_ids(), (std::vector<RunId>{second_run}));
 
     endpoint0->emit(WorkerProgressKind::ACCEPTED, *first_dispatch);
     endpoint0->emit(WorkerProgressKind::COMPLETED, *first_dispatch);
@@ -4004,7 +3989,7 @@ TEST_F(ProgressSchedulerFixture, PreparedSuccessorGroupRemainsQueuedUntilPromoti
     EXPECT_FALSE(worker0_submissions[1].prepare_only);
     EXPECT_FALSE(worker1_submissions[0].prepare_only);
     EXPECT_EQ(orchestrator.active_run_id(), second_run);
-    EXPECT_EQ(orchestrator.preparable_run_id(), INVALID_RUN_ID);
+    EXPECT_TRUE(orchestrator.preparable_run_ids().empty());
 
     endpoint0->emit(WorkerProgressKind::ACCEPTED, worker0_submissions[1]);
     endpoint1->emit(WorkerProgressKind::ACCEPTED, worker1_submissions[0]);
@@ -5945,7 +5930,7 @@ TEST_F(GroupSchedulerFixture, GroupDependencyChain) {
 
 struct CohortPrepareProgressSchedulerFixture : public ProgressSchedulerFixture {
     std::vector<uint32_t> endpoint_capacities() const override { return {1, 1, 1}; }
-    uint32_t pipeline_depth() const override { return 1; }
+    uint32_t granted_sets() const override { return 1; }
     bool supports_cohort_prepare() const override { return true; }
 
     bool wait_worker_staged_and_scheduler_settled(int32_t worker_id) {

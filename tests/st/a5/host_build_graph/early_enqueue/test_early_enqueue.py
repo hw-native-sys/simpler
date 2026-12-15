@@ -9,17 +9,11 @@
 # -----------------------------------------------------------------------------------------------------------
 """Onboard validation for early enqueue on a5, over the public ``Worker.submit`` route.
 
-a5 already prepared a successor's graph and arguments while its predecessor executed, but the
-successor's native submission waited for the predecessor to end. At ``launch_depth=2`` it no
-longer does. Four things are checked here, on the real submit route, for exactly the runs the
-case submitted — the same four the a2a3 class checks, because the claim is the same one:
+The backend can enqueue a successor while its predecessor executes. The following
+observations belong to the submitted runs.
 
   admitted   two mailbox frames hold two *different* runs, both TASK_LAUNCHED with both sticky
-             acceptance words set. At depth one that state is unreachable at any instant, and not
-             for timing reasons: the endpoint negotiates a single task frame, so the parent has
-             nowhere to publish a successor while the run ahead of it is live, and a successor's
-             launch is not attempted until it is the lane's front. Two coexisting launched runs
-             is the admission change itself.
+             acceptance words set.
   ordered    for a named (predecessor, successor) pair, the successor's native submission
              *completed* while the identified predecessor's whole-operator boundary was still
              unfired. That places the completed enqueue before the predecessor's completion,
@@ -69,17 +63,16 @@ from simpler.task_interface import (
 from simpler.task_interface import ArgDirection as D
 from simpler.worker import (
     _OFF_ENTRY_ACCEPTED,
-    _OFF_ENTRY_GENERATION,
     _OFF_ENTRY_STATE,
     _TASK_ACCEPTED,
     _TASK_LAUNCHED,
     _mailbox_load_i32,
-    _mailbox_load_u64,
     _read_run_entry_identity,
 )
 
 from simpler_setup import SceneTestCase, scene_test
 from simpler_setup.tools.strace_timing import parse_spans
+from tests.st.admission_probes import ReuseEvidence, fill_fifo, wait_for_first_release
 
 pytestmark = pytest.mark.manual(["a5"])
 
@@ -103,12 +96,8 @@ _DEVICE_SPIN_ITERS = 200_000_000
 # sampling pass rather than a whole host observation window.
 _REFILL_SPIN_ITERS = 40_000_000
 _SIZE = 128 * 128
-#: The task frames a5's endpoint negotiates with the opt-in set: one per run-resource set its
-#: published depth of two grants. Each case asserts the count it actually got rather than assuming
-#: this one, because the count is what decides whether a successor has anywhere to go.
+#: Minimum number of simultaneous launches for the paired submission cases.
 _FRAME_COUNT = 2
-#: The task frames a5's endpoint negotiates when three run-resource sets were requested and
-#: granted. The three-run class asserts the count it actually got rather than assuming this one.
 _THREE_FRAMES = 3
 #: Consecutive submissions the refill case makes.
 _REFILL_RUNS = 16
@@ -195,9 +184,7 @@ def _negotiated_frame_count(worker):
     that number. Reading the parent's record is therefore reading the capacity a case actually
     runs on, not the width the mailbox happens to be laid out for.
 
-    Not a launch budget and not a request-frame count. Those are separate numbers: request frames
-    are a fixed pool that only carries hand-offs, and ``launch_depth`` bounds how many of these
-    sets may have device work launched at once.
+    Request frames carry hand-offs. The endpoint publishes its execution grant separately.
     """
     counts = worker._chip_run_resource_set_counts  # noqa: SLF001 -- white-box negotiation observation
     assert len(counts) == 1, f"these cases drive one chip endpoint, got {len(counts)} grant records"
@@ -764,7 +751,7 @@ def _assert_results(expectations, trace, case_runs, what):
 
 
 class _A5EarlyEnqueueBase(SceneTestCase):
-    """The two-run sequence, shared by the opt-in class and its depth-one control."""
+    """Two-run sequence shared by the joined and serial cases."""
 
     CALLABLE = _CALLABLES
 
@@ -789,14 +776,14 @@ class _A5EarlyEnqueueBase(SceneTestCase):
         tensor.fill_(value)
         return buffer, tensor
 
-    def _submit_vector(self, worker, arg_buffers, output_prefix, *, spin_iters=0):
+    def _submit_vector(self, worker, arg_buffers, output_prefix, *, spin_iters=0, swimlane=0):
         vector_handle = type(self)._st_chip_handles["vector"]
         vector_signature = type(self)._st_chip_handles["vector_sig"]
         # A non-empty output prefix is what makes the chip child bind its host log to a file
         # instead of leaving it on the inherited stderr, which is what gives the joined-launch
         # spans a destination this process can read by child pid. No diagnostic flag is set, so
         # nothing else is written there.
-        config = self._build_config(self.CASES[0]["config"], output_prefix=output_prefix)
+        config = self._build_config(self.CASES[0]["config"], enable_chip_swimlane=swimlane, output_prefix=output_prefix)
 
         def graph(orch, _args, _cfg):
             chip_args = _chip_args(arg_buffers, vector_signature, spin_iters)
@@ -835,14 +822,14 @@ class _A5EarlyEnqueueBase(SceneTestCase):
 
 
 @scene_test(level=3, runtime="host_build_graph")
-class TestA5EarlyEnqueueDepthTwo(_A5EarlyEnqueueBase):
-    """At ``launch_depth=2`` a successor's work reaches a5's device while its predecessor runs."""
+class TestA5EarlyEnqueuePair(_A5EarlyEnqueueBase):
+    """A successor's work reaches a5's device while its predecessor runs."""
 
     CASES = [
         {
             "name": "a5_early_enqueue",
             "platforms": ["a5"],
-            "config": {"device_count": 1, "num_sub_workers": 0, "launch_depth": 2},
+            "config": {"device_count": 1, "num_sub_workers": 0},
             "params": {},
         },
     ]
@@ -852,9 +839,6 @@ class TestA5EarlyEnqueueDepthTwo(_A5EarlyEnqueueBase):
         type(self)._st_chip_handles = compiled_callables
         type(self)._st_sub_handles = sub_handles
         assert str(worker._config["platform"]) in case["platforms"]  # noqa: SLF001 -- scene-test validation
-        assert worker._launch_depth == 2, (  # noqa: SLF001 -- scene-test validation
-            f"this class needs a Worker at launch_depth=2, got {worker._launch_depth}"  # noqa: SLF001
-        )
         self.test_two_runs_are_launched_and_accepted_at_once("a5", worker)
         self.test_sixteen_runs_keep_refilling_both_sets("a5", worker)
 
@@ -863,13 +847,9 @@ class TestA5EarlyEnqueueDepthTwo(_A5EarlyEnqueueBase):
         """Admission, the ordering the admission exists for, and what the device then did."""
         if st_platform != "a5":
             pytest.skip("a5 early enqueue is gated to the a5 onboard host_build_graph route")
-        # The route this case needs: a second task frame for a successor to occupy while the run
-        # ahead of it is live. The child negotiates it only where its runtime resolved that one
-        # native submission may be ordered behind another, so this is the opt-in reaching the
-        # endpoint rather than a mailbox layout constant.
         negotiated = _negotiated_frame_count(st_worker)
-        assert negotiated == _FRAME_COUNT, (
-            f"a5 negotiated {negotiated} task frame(s) at launch_depth=2, so no successor can occupy one "
+        assert negotiated >= _FRAME_COUNT, (
+            f"a5 negotiated {negotiated} task frame(s), so no successor can occupy one "
             f"while its predecessor runs and the overlap below is unreachable by construction"
         )
         trace = _RunTrace(st_worker)
@@ -958,8 +938,8 @@ class TestA5EarlyEnqueueDepthTwo(_A5EarlyEnqueueBase):
         if st_platform != "a5":
             pytest.skip("a5 early enqueue is gated to the a5 onboard host_build_graph route")
         negotiated = _negotiated_frame_count(st_worker)
-        assert negotiated == _FRAME_COUNT, (
-            f"a5 negotiated {negotiated} task frame(s) at launch_depth=2, so the refill below has only one "
+        assert negotiated >= _FRAME_COUNT, (
+            f"a5 negotiated {negotiated} task frame(s), so the refill below has only one "
             f"frame to turn over and nothing it could observe two-deep"
         )
         pairs_seen: list[frozenset] = []
@@ -983,7 +963,7 @@ class TestA5EarlyEnqueueDepthTwo(_A5EarlyEnqueueBase):
                             seen = dispatches_by_slot.setdefault(slot_id, [])
                             if not seen or seen[-1] != dispatch_id:
                                 seen.append(dispatch_id)
-                        if len(keys) == _FRAME_COUNT:
+                        if len(keys) >= _FRAME_COUNT:
                             pair = frozenset(keys)
                             if pair not in pairs_seen:
                                 pairs_seen.append(pair)
@@ -1024,10 +1004,7 @@ class TestA5EarlyEnqueueDepthTwo(_A5EarlyEnqueueBase):
                 sampler.join(timeout=5.0)
 
         assert len(handles) == _REFILL_RUNS, f"only {len(handles)} of {_REFILL_RUNS} runs were submitted"
-        assert widest == _FRAME_COUNT, (
-            f"the widest instant held {widest} launched run(s), so two runs were never in flight over the "
-            f"two sets a5 grants: per-set dispatch ids {dispatches_by_slot}"
-        )
+        assert _FRAME_COUNT <= widest <= negotiated, (widest, negotiated, dispatches_by_slot)
         frontiers = [max(dispatch_id for dispatch_id, _ in pair) for pair in pairs_seen]
         assert len(pairs_seen) >= 2 and max(frontiers) > min(frontiers), (
             f"two runs were never seen in flight together a second time over later identities, so the "
@@ -1041,24 +1018,13 @@ class TestA5EarlyEnqueueDepthTwo(_A5EarlyEnqueueBase):
         )
 
 
-@scene_test(level=3, runtime="host_build_graph")
-class TestA5EarlyEnqueueDepthOneControl(_A5EarlyEnqueueBase):
-    """With ``launch_depth`` unset, a5 keeps the serial path: no successor reaches the device.
-
-    The control reads the route it is actually on, and that route has the *ordinary* capacity. A
-    child's grant is its resolved pipeline depth, which the default leaves at two, so this child
-    is granted the same two resource sets as the opt-in class and its endpoint runs the same
-    staged loop. What the default withholds is the authorization for a *second* run to be launched
-    while the first is still live.
-
-    So the claim is established from the two things that do distinguish the routes: the grant is
-    the ordinary one, and no joined launch is ever established for runs this case is shown to have
-    run.
-    """
+@scene_test(level=3, runtime="host_build_graph", automatic_admission=True)
+class TestA5EarlyEnqueueDiagnosticControl(_A5EarlyEnqueueBase):
+    """A successor changing a shared chip swimlane setting must wait for the first run."""
 
     CASES = [
         {
-            "name": "a5_early_enqueue_depth_one",
+            "name": "a5_early_enqueue_diagnostic_control",
             "platforms": ["a5"],
             "config": {"device_count": 1, "num_sub_workers": 0},
             "params": {},
@@ -1070,36 +1036,13 @@ class TestA5EarlyEnqueueDepthOneControl(_A5EarlyEnqueueBase):
         type(self)._st_chip_handles = compiled_callables
         type(self)._st_sub_handles = sub_handles
         assert str(worker._config["platform"]) in case["platforms"]  # noqa: SLF001 -- scene-test validation
-        self.test_no_overlap_without_the_opt_in("a5", worker)
+        self.test_incompatible_swimlanes_serialize("a5", worker)
 
     @pytest.mark.platforms(["a5"])
-    def test_no_overlap_without_the_opt_in(self, st_platform, st_worker):
-        """The default is unchanged: the same two submissions produce no joined launch at all.
-
-        What makes the default serial is the **launch** budget, not storage scarcity. The grant a
-        child publishes is its resolved pipeline depth, which the default leaves at two, so by
-        default a successor is still prepared and still holds a resource set of its own — it is
-        simply never authorized to reach the device. `ChipRunLane::launch_ready_prefix` stops at
-        `launch_depth`, so with the default of one the loop that orders a successor behind the
-        front never runs however many sets exist.
-
-        Asserting one set here would be asserting a different route than the default one, which is
-        why the capacity below is required to be the ordinary two.
-        """
+    def test_incompatible_swimlanes_serialize(self, st_platform, st_worker):
         if st_platform != "a5":
             pytest.skip("a5 early enqueue is gated to the a5 onboard host_build_graph route")
-        assert st_worker._launch_depth == 1, (  # noqa: SLF001 -- scene-test validation
-            f"this control needs a Worker at the default launch_depth, got {st_worker._launch_depth}"  # noqa: SLF001
-        )
-        # The default route with its ordinary capacity intact: the same grant the opt-in class
-        # runs on, and no authorization to launch into the second set. A control that ran with
-        # one set would pin resource scarcity instead of the launch budget this capability
-        # actually gates on.
-        negotiated = _negotiated_frame_count(st_worker)
-        assert negotiated == _FRAME_COUNT, (
-            f"the default granted {negotiated} run-resource sets on a5 rather than {_FRAME_COUNT}, so this "
-            f"control is not observing the default route it exists to pin"
-        )
+        assert st_worker._chip_run_resource_set_counts[0] >= _FRAME_COUNT  # noqa: SLF001
         trace = _RunTrace(st_worker)
         stop = threading.Event()
         with _frame_views(st_worker) as frames:
@@ -1128,12 +1071,18 @@ class TestA5EarlyEnqueueDepthOneControl(_A5EarlyEnqueueBase):
                             a, b, out = tensors[index * 3 : index * 3 + 3]
                             expectations.append((out, self._expected(a, b)))
                             handles.append(
-                                self._submit_vector(st_worker, group, output_prefix, spin_iters=_DEVICE_SPIN_ITERS)
+                                self._submit_vector(
+                                    st_worker,
+                                    group,
+                                    output_prefix,
+                                    spin_iters=_DEVICE_SPIN_ITERS,
+                                    swimlane=int(bool(handles)),
+                                )
                             )
                     finally:
-                        drain_failures = _drain_handles(handles, "a5 depth-one control")
+                        drain_failures = _drain_handles(handles, "a5 mixed diagnostic settings")
                     assert not drain_failures, f"a run of this case did not finish: {drain_failures}"
-                    _assert_results(expectations, trace, case_runs, "a5 depth-one control")
+                    _assert_results(expectations, trace, case_runs, "a5 mixed diagnostic settings")
             finally:
                 # The sampler reads the frame views, so it stops before they are released.
                 stop.set()
@@ -1151,35 +1100,13 @@ class TestA5EarlyEnqueueDepthOneControl(_A5EarlyEnqueueBase):
         records: list[dict] = []
         _await_records(trace, records, _EVIDENCE_BUDGET_S, lambda seen: bool(_established_pairs(seen, case_runs)))
         assert not _established_pairs(records, case_runs), (
-            f"a joined launch was established with launch_depth unset: {records}"
+            f"a joined launch was established with incompatible diagnostic settings: {records}"
         )
 
 
-@scene_test(level=3, runtime="host_build_graph")
+@scene_test(level=3, runtime="host_build_graph", automatic_admission=True)
 class TestA5ThreeRunCapacity(_A5EarlyEnqueueBase):
-    """At ``pipeline_depth=3`` a third run reaches a5's device while the first is still executing.
-
-    ``launch_depth`` alone cannot produce this: a launched run holds its resource set for its whole
-    life, so with two sets the third submission waits for a retirement however deep the launch
-    budget is. Requesting three sets is what lets the third run be prepared and accepted, and the
-    device still runs one whole operator at a time — each launch is queued behind the boundary of
-    the run immediately ahead of it.
-
-    What each check can see:
-
-    granted    the endpoint negotiated three task frames, so a third run has somewhere to go.
-    accepted   three different runs were observed launched and accepted at one instant, read from
-               a coherent mailbox snapshot, while none of them had finished.
-    ordered    the whole-operator boundaries the children recorded do not overlap, so three
-               accepted runs did not become three concurrent operators.
-    distinct   every run's own output is correct, so the three sets held three runs' parameters,
-               graphs and results rather than sharing any of them.
-    refilled   a later instant showed a different triple, which is a set freed by one retirement
-               carrying a later run rather than one opening window.
-    bounded    a device value in the host build's control position is refused rather than served,
-               and the explicit host copy the contract names is accepted — so the capacity does not
-               quietly widen what an early preparation may read.
-    """
+    """A third run reaches the device while the first is executing."""
 
     CASES = [
         {
@@ -1188,8 +1115,6 @@ class TestA5ThreeRunCapacity(_A5EarlyEnqueueBase):
             "config": {
                 "device_count": 1,
                 "num_sub_workers": 0,
-                "launch_depth": 3,
-                "pipeline_depth": 3,
             },
             "params": {},
         },
@@ -1208,22 +1133,7 @@ class TestA5ThreeRunCapacity(_A5EarlyEnqueueBase):
 
     @staticmethod
     def _require_three_sets(worker):
-        # Both paths give this class its own Worker: pytest builds one per class, and the
-        # standalone path partitions its groups by requested capacity. A Worker here at any other
-        # budget means this case is reading a Worker that is not the one it asked for.
-        assert worker._launch_depth == 3, (  # noqa: SLF001 -- scene-test validation
-            f"this class needs a Worker at launch_depth=3, got {worker._launch_depth}"  # noqa: SLF001
-        )
-        assert worker._pipeline_depth_request == 3, (  # noqa: SLF001 -- scene-test validation
-            f"this class needs a Worker at pipeline_depth=3, got {worker._pipeline_depth_request}"  # noqa: SLF001
-        )
-        # The grant, not the request: a declaration that stayed at two would leave this class
-        # asserting a capacity the child never gave it.
-        negotiated = _negotiated_frame_count(worker)
-        assert negotiated == _THREE_FRAMES, (
-            f"the a5 endpoint negotiated {negotiated} task frames for a three-set request, so the third set "
-            f"was never granted and nothing below could observe it"
-        )
+        assert worker._chip_run_resource_set_counts[0] >= _THREE_FRAMES  # noqa: SLF001
 
     def _submit_three(self, worker, output_prefix, spin_iters, frames, handles, buffers):
         """Three runs with no wait between them, each with its own buffers and expectation.
@@ -1349,8 +1259,7 @@ class TestA5ThreeRunCapacity(_A5EarlyEnqueueBase):
         accepted at once, over this case's own dispatch floor, so a set freed by an earlier
         retirement carried a later run.
 
-        No count here bounds concurrency from above: the mailbox this reads has three frames, so a
-        fourth simultaneous run would not be visible in it at all.
+        Each observation covers the whole mailbox and may include more than three launches.
         """
         if st_platform != "a5":
             pytest.skip("a5 three-run capacity is gated to the a5 onboard host_build_graph route")
@@ -1559,10 +1468,9 @@ class TestA5ThreeRunCapacity(_A5EarlyEnqueueBase):
         held        while a run naming ``y`` is in flight, ``memory.free(y)`` is refused, and the
                     same address releases cleanly once the chain has finished. That pair is the
                     borrow — the caller keeps the right to release, and only *now* is unsafe.
-        backpressed a fourth submission, made from its own thread, was observed *parked in the
-                    orchestrator's admission wait* across an interval in which three distinct runs
-                    held the three granted sets — and its graph callback had run by the time they
-                    had all retired. Both halves are positive readings. What this does **not**
+        backpressed a fourth chip submission parks at the observed FIFO limit while the three
+                    chained runs are launched. Empty graphs occupy any spare FIFO entries.
+                    Its graph callback runs after the FIFO releases space. What this does **not**
                     establish is which retirement released it, or the instant it was released: that
                     ordering is proven deterministically in
                     ``tests/ut/cpp/common/hierarchical/test_three_run_capacity.cpp``, where
@@ -1627,8 +1535,10 @@ class TestA5ThreeRunCapacity(_A5EarlyEnqueueBase):
                 with pytest.raises(RuntimeError, match="still referenced by an in-flight"):
                     memory.free(y)
 
-                # The fourth submission is made from a thread because its graph callback is what
-                # must not begin: with three sets occupied, admission blocks before invoking it.
+                # Keep the three chip dispatches visible while the rest of the
+                # FIFO holds empty graphs. The next graph must wait for space.
+                fill_fifo(worker, handles)
+
                 def submit_fourth():
                     try:
 
@@ -1652,8 +1562,7 @@ class TestA5ThreeRunCapacity(_A5EarlyEnqueueBase):
 
                 submitter = threading.Thread(target=submit_fourth, name="a5-fourth-submit", daemon=True)
                 submitter.start()
-                # Where that thread actually got to, before anything is claimed about it: parked in
-                # admission, which is the bound a fourth run meets while three sets are held.
+                # The next chip run must wait for the full FIFO to release space.
                 self._await_parked_admission(worker, 60.0, "a5 three-run device chain")
                 # The capacity, over an interval in which that park still holds.
                 together = self._observe_triple_while_admission_parked(
@@ -1893,9 +1802,7 @@ class TestA5ThreeRunCapacity(_A5EarlyEnqueueBase):
         shutil.rmtree(output_prefix, ignore_errors=True)
 
 
-#: Run-resource sets a case asks for when it is proving the capacity has no fixed number in it.
-#: Above the three every per-set owner used to be laid out for, so a pass here cannot be a pass on
-#: a width that happened to exist.
+#: Simultaneous launches this workload must demonstrate.
 _WIDE_SETS = 5
 #: How long the window is watched for the full width, after every submission is out. Bounded so a
 #: regression fails on the assertion rather than on the scene-test deadline.
@@ -1992,41 +1899,13 @@ class _EntrySampler:
         return False
 
 
-class _WorkedCapacityObserver(_EntrySampler):
-    """The worked example's evidence: sets held, runs launched, and how each set turned over.
+class _ReuseObserver(_EntrySampler):
+    def __init__(self, worker, entries, case_runs):
+        super().__init__(worker, entries, case_runs)
+        self.evidence = ReuseEvidence(worker._chip_run_resource_set_counts[0])  # noqa: SLF001
 
-    `widest_held` is the capacity actually in use at one instant, taken from the entry generations'
-    parity; `widest` is how many of those were launched and accepted. They are different numbers,
-    and keeping them apart is what separates the grant from the launch budget.
-
-    `frontiers` records the highest dispatch id at each new widest instant, so a width reached once
-    can be told from one reached again over later runs. `dispatches_by_slot` records the order each
-    set carried, which is what shows a set passing from one run to its successor.
-    """
-
-    def __init__(self, worker, entries, case_runs, chip_index=0):
-        super().__init__(worker, entries, case_runs, chip_index)
-        self.widest = 0
-        self.widest_held = 0
-        self.held_sets: set[int] = set()
-        self.frontiers: list[int] = []
-        self.dispatches_by_slot: dict[int, list[int]] = {}
-
-    def observe(self, snapshot) -> None:
-        held = _held_run_sets(self._entries)
-        if held is not None:
-            self.held_sets.update(held)
-            self.widest_held = max(self.widest_held, len(held))
-        keys = _launched_run_keys(snapshot)
-        if not keys:
-            return
-        if len(keys) >= self.widest and len(keys) > 1:
-            self.widest = len(keys)
-            self.frontiers.append(max(dispatch_id for dispatch_id, _ in keys))
-        for dispatch_id, slot_id in keys:
-            seen = self.dispatches_by_slot.setdefault(slot_id, [])
-            if not seen or seen[-1] != dispatch_id:
-                seen.append(dispatch_id)
+    def observe(self, snapshot):
+        self.evidence.observe(snapshot)
 
 
 class _WideWindowObserver(_EntrySampler):
@@ -2096,21 +1975,9 @@ def _submit_wide_window(case, worker, output_prefix, spin_iters, frames, handles
     return expectations
 
 
-@scene_test(level=3, runtime="host_build_graph")
+@scene_test(level=3, runtime="host_build_graph", automatic_admission=True)
 class TestA5RunCapacityBeyondTheOldCeiling(_A5EarlyEnqueueBase):
-    """At ``pipeline_depth=5`` five runs are in flight at once, which no fixed layout could carry.
-
-    Three was the width every per-set owner used to be built for, so a request of five is the
-    claim this capacity has no number in it any more: the arena, the mailbox, the per-run runner
-    storage, the wait table and the workspace ledger are each sized to what this Worker asked for.
-
-    What each check can see:
-
-    granted    the endpoint negotiated five task frames, so five runs have somewhere to go.
-    accepted   five different runs were observed launched and accepted at one coherent instant.
-    distinct   every run's own output is correct, so five sets held five runs' parameters, graphs
-               and results rather than sharing any of them.
-    """
+    """Five different runs are launched and accepted together, each with its own result."""
 
     CASES = [
         {
@@ -2119,8 +1986,6 @@ class TestA5RunCapacityBeyondTheOldCeiling(_A5EarlyEnqueueBase):
             "config": {
                 "device_count": 1,
                 "num_sub_workers": 0,
-                "launch_depth": _WIDE_SETS,
-                "pipeline_depth": _WIDE_SETS,
             },
             "params": {},
         },
@@ -2136,16 +2001,10 @@ class TestA5RunCapacityBeyondTheOldCeiling(_A5EarlyEnqueueBase):
 
     @staticmethod
     def _require_wide_sets(worker):
-        assert worker._pipeline_depth_request == _WIDE_SETS, (  # noqa: SLF001 -- scene-test validation
-            f"this class needs a Worker at pipeline_depth={_WIDE_SETS}, got {worker._pipeline_depth_request}"  # noqa: SLF001
-        )
         # The grant, not the request: a backend that clamped would leave this class asserting a
         # capacity the child never gave it, which is exactly the state this case exists to refuse.
         negotiated = _negotiated_frame_count(worker)
-        assert negotiated == _WIDE_SETS, (
-            f"the a5 endpoint negotiated {negotiated} task frames for a {_WIDE_SETS}-set request, so the "
-            f"capacity was clamped somewhere and nothing below could observe it"
-        )
+        assert negotiated >= _WIDE_SETS, f"five runs require at least five granted sets, got {negotiated}"
 
     @pytest.mark.platforms(["a5"])
     def test_five_runs_are_launched_and_accepted_at_once(self, st_platform, st_worker):
@@ -2187,64 +2046,10 @@ class TestA5RunCapacityBeyondTheOldCeiling(_A5EarlyEnqueueBase):
                 )
 
 
-#: The contract's worked example: eight run-resource sets with four of them on the device at
-#: once, and sixty-four submissions turning over through them. Eight is above every width this
-#: layout ever had, and the launch budget is deliberately *below* the grant — the two are
-#: separate budgets and a case that conflates them proves neither.
-_WORKED_SETS = 8
-_WORKED_LAUNCH_DEPTH = 4
-_WORKED_SUBMISSIONS = 64
+_REUSE_SUBMISSIONS = 64
 
 
-def _held_run_sets(entries):
-    """Which resource sets hold a run at one coherent instant, or None.
-
-    An entry's generation is odd while it is occupied and even once released, so the odd ones are
-    the runs in flight — staged, activated and launched alike — and the sets they name are the
-    capacity actually in use. That is a different number from how many are *launched*: a run
-    holding its set while it waits behind the launch budget is precisely what the sets beyond that
-    budget buy, and it is the only observation that separates the two bounds.
-
-    Two passes, for the reason :func:`_coherent_snapshot` takes two: one pass over a table being
-    refilled can read a set after it was released and another before it was taken, and so report an
-    instant that never existed.
-    """
-
-    def _read():
-        return [
-            (_mailbox_load_u64(addr + _OFF_ENTRY_GENERATION), _read_run_entry_identity(buf)[2]) for addr, buf in entries
-        ]
-
-    before = _read()
-    after = _read()
-    if before != after:
-        return None
-    return {slot for generation, slot in after if generation % 2 == 1}
-
-
-def _observe_launch_prefix(entries, want, timeout, case_runs):
-    """Watch for `want` different runs launched and accepted at one coherent instant.
-
-    Returns the widest set of keys seen together, which the caller compares against what the
-    launch budget allows. Unlike the capacity cases this does not require the *grant*'s worth of
-    runs to be launched: `launch_depth` bounds how many reach the device, and that bound is the
-    claim.
-    """
-    deadline = time.monotonic() + timeout
-    widest: set = set()
-    while time.monotonic() < deadline:
-        snapshot = _coherent_snapshot(entries)
-        case_runs.note(snapshot)
-        keys = _launched_run_keys(snapshot)
-        if keys is not None and len(keys) > len(widest):
-            widest = set(keys)
-            if len(widest) >= want:
-                return widest
-        time.sleep(0.001)
-    return widest
-
-
-@scene_test(level=3, runtime="host_build_graph")
+@scene_test(level=3, runtime="host_build_graph", automatic_admission=True)
 class TestA5WideDeviceResultChain(_A5EarlyEnqueueBase):
     """One device result feeds four later runs, and the caller keeps the right to release it.
 
@@ -2289,8 +2094,6 @@ class TestA5WideDeviceResultChain(_A5EarlyEnqueueBase):
             "config": {
                 "device_count": 1,
                 "num_sub_workers": 0,
-                "launch_depth": _WIDE_SETS,
-                "pipeline_depth": _WIDE_SETS,
             },
             "params": {},
         },
@@ -2314,10 +2117,7 @@ class TestA5WideDeviceResultChain(_A5EarlyEnqueueBase):
         if st_platform != "a5":
             pytest.skip("this capacity case is gated to the a5 onboard host_build_graph route")
         negotiated = _negotiated_frame_count(st_worker)
-        assert negotiated == _WIDE_SETS, (
-            f"the a5 endpoint negotiated {negotiated} task frames for a {_WIDE_SETS}-set request, so the four "
-            f"consumers of one device result could not all be admitted at once"
-        )
+        assert negotiated >= _WIDE_SETS, f"five runs require at least five granted sets, got {negotiated}"
 
         consumer_count = _WIDE_SETS - 1
         x_buffer, _ = self._tensor_from_host_buffer(st_worker, 2.0)
@@ -2430,27 +2230,9 @@ class TestA5WideDeviceResultChain(_A5EarlyEnqueueBase):
             memory.free(leftover)
 
 
-@scene_test(level=3, runtime="host_build_graph")
+@scene_test(level=3, runtime="host_build_graph", automatic_admission=True)
 class TestA5WorkedCapacityExample(_A5EarlyEnqueueBase):
-    """The contract's worked example, end to end: eight sets, four launched, sixty-four runs.
-
-    Three claims this suite's other cases cannot make, because each needs the two budgets to be
-    *different* numbers and the run count to exceed the sets:
-
-    separated  `launch_depth=4` under `pipeline_depth=8` must hold the device to four runs while
-               more than four are admitted and prepared. A case where the two are equal cannot
-               tell a launch budget from a resource budget.
-    sustained  sixty-four submissions retire through eight reused sets, with the widest observed
-               instant reached again later over a strictly higher frontier of dispatch ids — a set
-               carrying a *later* run, not one opening window.
-    ordered    no set is ever seen carrying an earlier run after a later one, so a set passes from
-               one run to its successor rather than being shared.
-
-    What the reuse observation is: a run-state entry showing a set under a second run's identity.
-    That is a physical observation of the set being handed on, and the production path only hands
-    it on after the earlier run's lifetime closed — this case reads the handover, it does not
-    witness each step of that closure.
-    """
+    """Sixty-four submissions exercise launch, execution order and slot generation reuse."""
 
     CASES = [
         {
@@ -2460,8 +2242,6 @@ class TestA5WorkedCapacityExample(_A5EarlyEnqueueBase):
             "config": {
                 "device_count": 1,
                 "num_sub_workers": 0,
-                "launch_depth": _WORKED_LAUNCH_DEPTH,
-                "pipeline_depth": _WORKED_SETS,
             },
             "params": {},
         },
@@ -2472,29 +2252,13 @@ class TestA5WorkedCapacityExample(_A5EarlyEnqueueBase):
         type(self)._st_chip_handles = compiled_callables
         type(self)._st_sub_handles = sub_handles
         assert str(worker._config["platform"]) in case["platforms"]  # noqa: SLF001 -- scene-test validation
-        self._require_worked_budgets(worker)
-        self.test_sixty_four_runs_retire_through_eight_sets("a5", worker)
-
-    @staticmethod
-    def _require_worked_budgets(worker):
-        assert worker._pipeline_depth_request == _WORKED_SETS, (  # noqa: SLF001 -- scene-test validation
-            f"this class needs pipeline_depth={_WORKED_SETS}, got {worker._pipeline_depth_request}"  # noqa: SLF001
-        )
-        assert worker._launch_depth == _WORKED_LAUNCH_DEPTH, (  # noqa: SLF001 -- scene-test validation
-            f"this class needs launch_depth={_WORKED_LAUNCH_DEPTH}, got {worker._launch_depth}"  # noqa: SLF001
-        )
-        negotiated = _negotiated_frame_count(worker)
-        assert negotiated == _WORKED_SETS, (
-            f"the endpoint negotiated {negotiated} sets for a {_WORKED_SETS}-set request, so the capacity was "
-            f"clamped somewhere and nothing below could observe it"
-        )
+        self.test_sixty_four_runs_reuse_granted_sets("a5", worker)
 
     @pytest.mark.platforms(["a5"])
-    def test_sixty_four_runs_retire_through_eight_sets(self, st_platform, st_worker):
-        """Sustained submission at the contracted budgets, with the launch bound held."""
+    def test_sixty_four_runs_reuse_granted_sets(self, st_platform, st_worker):
+        """Verify every result and observe the sequence of leases on reused slots."""
         if st_platform != "a5":
             pytest.skip("the worked capacity example is gated to the a5 onboard host_build_graph route")
-        self._require_worked_budgets(st_worker)
         with _frame_views(st_worker) as entries:
             case_runs = _CaseRuns(entries)
 
@@ -2504,10 +2268,13 @@ class TestA5WorkedCapacityExample(_A5EarlyEnqueueBase):
             # Sampling spans the whole body, and the scope is what proves the sampler stopped
             # before the entry views it reads are released — on every path, including the
             # readiness handshake failing and a submission raising. See `_EntrySampler`.
-            with _WorkedCapacityObserver(st_worker, entries, case_runs) as observer:
+            with _ReuseObserver(st_worker, entries, case_runs) as observer:
                 with tempfile.TemporaryDirectory(prefix="simpler-a5-hbg-worked-") as output_prefix:
                     try:
-                        for index in range(_WORKED_SUBMISSIONS):
+                        for index in range(_REUSE_SUBMISSIONS):
+                            if index == 8:
+                                # Exercise reuse even when the directory can name all 64 runs.
+                                wait_for_first_release(st_worker, handles[0])
                             group = []
                             tensors = []
                             for value in (float(index % 7 + 2), float(index % 5 + 3), 0.0):
@@ -2529,52 +2296,5 @@ class TestA5WorkedCapacityExample(_A5EarlyEnqueueBase):
                     for out, expected in expectations:
                         torch.testing.assert_close(out, expected)
 
-        assert len(handles) == _WORKED_SUBMISSIONS, f"only {len(handles)} of {_WORKED_SUBMISSIONS} runs were submitted"
-        # Four on the device at once, and never a fifth: the launch budget is a separate bound
-        # from the eight sets, and a run beyond it is prepared rather than launched.
-        assert observer.widest >= 2, (
-            f"no instant held two launched runs, so nothing above the serial path was observed: "
-            f"per-set dispatch ids {observer.dispatches_by_slot}"
-        )
-        # The configured grant, observed rather than inferred: every one of the eight sets holding a
-        # run at one coherent instant. That is what separates the grant from the launch budget —
-        # four is all the launch budget can ever account for — and it is the claim an implementation
-        # advertising eight while recycling fewer cannot satisfy.
-        #
-        # Occupancy comes from the entry generation's parity, which is what the protocol itself uses
-        # to mean occupied, so a set counted here holds a run whether that run is staged, activated
-        # or launched.
-        assert observer.widest_held == _WORKED_SETS, (
-            f"at most {observer.widest_held} of {_WORKED_SETS} resource sets were ever held at one instant, so the "
-            f"grant this Worker was given is not the capacity it reached: sets seen carrying a run "
-            f"{sorted(observer.held_sets)}"
-        )
-        assert len(observer.held_sets) == _WORKED_SETS, (
-            f"only {len(observer.held_sets)} resource set(s) ever carried a run across {_WORKED_SUBMISSIONS} "
-            f"submissions: {sorted(observer.held_sets)}"
-        )
-        assert observer.widest <= _WORKED_LAUNCH_DEPTH, (
-            f"{observer.widest} runs were launched and accepted at one instant, above the launch_depth of "
-            f"{_WORKED_LAUNCH_DEPTH} this Worker was configured with"
-        )
-        # The launch budget reached, not merely respected. With the grant full and the device
-        # busy, a peak below it would mean the configured depth is not what the lane actually
-        # fills — which a bound-only assertion cannot tell from a serial pipeline.
-        assert observer.widest == _WORKED_LAUNCH_DEPTH, (
-            f"the widest instant held {observer.widest} launched runs, not the {_WORKED_LAUNCH_DEPTH} this Worker "
-            f"was "
-            f"given, so the launch budget was never reached: per-set dispatch ids {observer.dispatches_by_slot}"
-        )
-        assert len(observer.frontiers) >= 2 and max(observer.frontiers) > min(observer.frontiers), (
-            f"the widest instant was never reached again over later identities, so the sets were filled once "
-            f"rather than refilled: observer.frontiers={observer.frontiers}"
-        )
-        regressed = {slot: ids for slot, ids in observer.dispatches_by_slot.items() if ids != sorted(ids)}
-        assert not regressed, (
-            f"a resource set was seen carrying an earlier run after a later one, so the sets are not passing "
-            f"from one run to its successor: {regressed}"
-        )
-        assert len(observer.dispatches_by_slot) >= 2, (
-            f"only {len(observer.dispatches_by_slot)} resource set(s) were ever seen carrying a run: "
-            f"{observer.dispatches_by_slot}"
-        )
+        assert len(handles) == _REUSE_SUBMISSIONS, f"only {len(handles)} of {_REUSE_SUBMISSIONS} runs were submitted"
+        observer.evidence.assert_refilled()

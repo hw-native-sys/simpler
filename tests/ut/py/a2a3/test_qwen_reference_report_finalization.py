@@ -76,7 +76,6 @@ def consumer(monkeypatch, tmp_path):
         device=0,
         steps=1,
         kv_reference=None,
-        depth2_probe=False,
     )
     (tmp_path / "SHA256SUMS").write_text("fixture identity")
     (tmp_path / "distributed_meta.json").write_text('{"params": []}')

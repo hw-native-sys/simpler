@@ -79,14 +79,14 @@ requires a new context. After orchestration, the aligned required span must fit
 this capacity or prepare reports required/configured bytes and fails before
 submission. There is no automatic growth. Small workloads should configure a
 smaller capacity: fixed reservation can use more memory than demand-sized heaps.
-The earlier 32 MiB and approximately 38.4 MiB heap workloads fit the default;
-this is headroom, not a guarantee for arbitrary graphs. Across pipeline depth D,
-heap storage is one configured capacity C rather than D independently owned C
-allocations (saving `(D - 1) * C` when comparing equal capacities).
+The earlier 32 MiB and approximately 38.4 MiB heap workloads fit the default.
+Check the required span for each graph. Across D live slots, sharing one
+heap of capacity C saves `(D - 1) * C` bytes compared with separate heaps
+of equal capacity.
 
 TMR declares its heap, shared memory and
-runtime image as scratch and delivers per-run task arguments. Resource sets
-are granted on demand; the declared depth is not a preallocation count.
+runtime image as scratch and delivers per-run task arguments. The runtime
+allocates or reuses the storage for each admitted run at prepare time.
 Prepared runs retain only their selected, committed regions. Heap, shared
 memory and runtime image have independent owners even when their bank number
 is the same; retaining one does not force replacement of the others.
@@ -121,10 +121,9 @@ A run is not only a device segment. It has:
 3. a host tail: observe completion, validate results, copy back outputs, drain
    DFX, release the runtime image and return the resource lease.
 
-A stream has no host completion callback. The host state machine that spans
-these three parts is real work, and the number of simultaneously live states is
-the pipeline depth. A complete run also needs a place to keep its host-owned
-state while the previous run's device segment is still executing.
+The host owns state across these phases. An execution slot may return to
+the pool before its caller receives the result. The retained handle keeps
+the data required for finalization alive.
 
 ### One run uses two streams that cannot be merged
 
@@ -137,11 +136,12 @@ on both execution roles; sharing scratch requires that device order.
 
 ## What overlaps today
 
-The current onboard program pipeline overlaps **host preparation** with device
-execution. At a granted depth of two, run N can be executing while run N+1 is
-prepared; run N+2 blocks before its host callback until an admission slot is
-free. Whole-run FIFO admission and queued device waits keep the device segments
-ordered even when several submitted runs await host finalization.
+Program and Kernel submissions share the native lane's ordering checks.
+With two available slots, the host can prepare and enqueue a successor
+while the previous run executes. Each successor still waits on the previous
+run's whole-execution event on the device. If a required stream, borrow,
+diagnostic record or other resource is unavailable, the lane keeps FIFO
+order until progress is safe.
 
 On A2/A3 TMR, a Kernel successor may retain an already initialized arena image
 while one predecessor is active. Preparation records the exact image identity
@@ -166,43 +166,30 @@ time, not time spent waiting behind another operation: on a2a3, three two-second
 operations queued on one stream under a three-second budget all completed, while
 a single six-second operation was reaped with `507018`.
 
-## Why the common depth is two
+## How many runs can be in flight?
 
-A run occupies the whole device — a run is never narrower than the device — so
-adding submission depth does not add device parallelism. The resource that can
-be idle is the host: while run N executes, the host could be preparing run N+1.
-One executing run plus one prepared run covers that overlap. A third slot buys
-no additional host preparation parallelism and costs another copy of every
-`DELIVERED` resource, though it can decouple submission from host finalization.
+The runtime grant limits the number of distinct run identities. Onboard
+Workers with resource feedback can reduce admission as memory becomes
+scarce and expand it again after resources are released. Shared scratch,
+reuse of an existing allocation and growth of per-run regions all change the
+cost of admitting another run. A slot can become reusable before the
+application collects its result.
 
-Depth is a **grant**, not a global constant. A2/A3 and A5 Program contracts
-publish `UINT32_MAX` as their resource-set ceiling; the context selects its
-actual grant. Kernel contracts retain their runtime-specific ceilings. The
-contract does not itself promise concurrent device execution.
+Direct L2 rechecks the runtime capacity when taking a slot. A local L3 root
+starts with the smallest chip grant, then folds endpoint capacity reports
+at physical retirement. A full FIFO blocks the next callback. When capacity
+shrinks, earlier leases stay valid and new work waits for space.
 
-## Target direction, not current behavior
-
-The following is the direction from the [run pipeline design
-discussion](https://github.com/hw-native-sys/simpler/issues/1853) and the
-interface review recorded on
-[#2223](https://github.com/hw-native-sys/simpler/issues/2223); it is not a
-description of the current implementation.
-
-- Unify device submission across Program and Kernel modes on a
-  `kernel_launch`-style layer, while preserving Program mode's concurrent host
-  orchestration.
-- Order simpler-owned uploads, clears and rebuilds—not just kernels—and keep
-  the caller-stream predecessor/successor relationships explicit. Accepting a
-  request into a host queue is not the same as submitting it to the caller's
-  stream.
-
-Device execution parallelism, host preparation concurrency and submission depth
-are separate quantities. A run occupying the whole device does not imply a
-two-slot lifetime limit; removing that limit also does not make the RTS queue or
-device memory unbounded.
+Every prepared run already holds a slot. The lane may enqueue consecutive
+eligible successors without a separate limit on launches. L3 still requires
+FIFO authorization, and every backend retains its preparation and launch
+checks. Applications that need one outstanding run can wait on each handle
+before submitting the next. See [automatic run admission](task-flow.md#automatic-run-admission)
+for migration and byte-budget details.
 
 ## Related
 
+- [Interface review](https://github.com/hw-native-sys/simpler/issues/2223).
 - [task-flow.md](task-flow.md) — pipeline resource leases and whole-run FIFO
   admission in the current execution leaf.
 - [chip-level-arch.md](chip-level-arch.md) — the host/AICPU/AICore split and

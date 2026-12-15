@@ -2401,12 +2401,6 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
     elif level == 3:
         max_devices = max((c.get("config", {}).get("device_count", 1) for c in cls.CASES), default=1)
         max_subs = max((c.get("config", {}).get("num_sub_workers", 0) for c in cls.CASES), default=0)
-        from simpler_setup.scene_test import _scene_admission_kwargs  # noqa: PLC0415
-
-        try:
-            admission_kwargs = _scene_admission_kwargs(cls, cls.CASES)
-        except SystemExit as error:
-            pytest.fail(str(error))
         ids = device_pool.allocate(max_devices)
         if not ids:
             pytest.fail(
@@ -2429,7 +2423,6 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
                 runtime=runtime,
                 enable_sdma=wants_sdma,
                 collect_across_runs=getattr(cls, "_st_collect_across_runs", False),
-                **admission_kwargs,
             )
             cleanup.callback(w.close)
             w._st_device_id = ids[0]  # expose primary device to test_run for profiling snapshots

@@ -6,16 +6,10 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""What each built host runtime declares as its run-resource capacity.
+"""Program and Kernel initialization share one resource contract per runtime.
 
-Read from the loaded component rather than from the source, because the number a
-context grants comes from the component the worker actually opens.
-
-Two declarations per runtime, and they are independent. `get_pipeline_contract`
-is the program path's maximum, clamped against the caller's request in
-`ChipWorker::init`. `build_kernel_pipeline_contract_impl` is what
-`simpler_kernel_mode_init` validates and discards; a kernel context's capacity
-is not the program path's, so raising one must not move the other.
+Read the declarations from the built libraries. Each context derives its
+own grant from the supported resources and the available identity directory.
 """
 
 from __future__ import annotations
@@ -111,46 +105,18 @@ def _kernel_contract(lib: ctypes.CDLL) -> _PipelineContract:
 
 
 @pytest.mark.requires_toolkit
-@pytest.mark.platforms(["a5"])
-def test_a5_host_build_graph_declares_no_program_limit():
-    """The program declaration that lets a Worker be granted as many sets as it asks for."""
-    assert _program_depth(_load("a5", "host_build_graph")) == _UNLIMITED_DEPTH
-
-
-@pytest.mark.requires_toolkit
-@pytest.mark.platforms(["a5"])
-def test_a5_host_build_graph_keeps_its_kernel_capacity_at_two():
-    """The kernel declaration did not move with the program one.
-
-    `simpler_kernel_mode_init` validates this contract before latching kernel mode, so a capacity
-    it never asked for must not arrive through the program path's maximum.
-    """
-    kernel = _kernel_contract(_load("a5", "host_build_graph"))
-    assert kernel.pipeline_depth == 2
-    # Same bank topology as the program declaration, which is what the kernel path validates.
-    program = _load("a5", "host_build_graph").get_pipeline_contract()
-    assert kernel.resource_count == program.contents.resource_count
+@pytest.mark.parametrize("arch", [pytest.param(arch, marks=pytest.mark.platforms([arch])) for arch in ("a2a3", "a5")])
+@pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
+def test_program_and_kernel_share_the_runtime_grant(arch, runtime):
+    lib = _load(arch, runtime)
+    program = lib.get_pipeline_contract().contents
+    kernel = _kernel_contract(lib)
+    assert kernel.abi_version == program.abi_version == _CONTRACT_ABI_VERSION
+    assert kernel.pipeline_depth == program.pipeline_depth == _UNLIMITED_DEPTH
+    assert kernel.resource_count == program.resource_count
     for index in range(kernel.resource_count):
-        assert kernel.resources[index].kind == program.contents.resources[index].kind
-        assert kernel.resources[index].resource_class == program.contents.resources[index].resource_class
-
-
-@pytest.mark.requires_toolkit
-@pytest.mark.platforms(["a5"])
-def test_a5_tensormap_and_ringbuffer_declares_no_program_limit():
-    """One shared scratch serves any number of runs, because the AICPU stream FIFO is transitive.
-
-    What bounds concurrency on this runtime is the per-run task-args region, and a context gets
-    one of those per set it was granted — so this declaration carries no limit either.
-    """
-    assert _program_depth(_load("a5", "tensormap_and_ringbuffer")) == _UNLIMITED_DEPTH
-
-
-@pytest.mark.requires_toolkit
-@pytest.mark.platforms(["a2a3"])
-def test_a2a3_host_build_graph_declares_no_program_limit():
-    """The platform this capacity shipped on first declares no limit either."""
-    assert _program_depth(_load("a2a3", "host_build_graph")) == _UNLIMITED_DEPTH
+        assert kernel.resources[index].kind == program.resources[index].kind
+        assert kernel.resources[index].resource_class == program.resources[index].resource_class
 
 
 @pytest.mark.ut_arches("wse")

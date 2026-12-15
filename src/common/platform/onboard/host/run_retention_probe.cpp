@@ -155,7 +155,15 @@ int run_retention_probe(
 
     DeviceRunnerBase::PreparedExecution *successor = prepared_successor.get();
     if (want_successor) {
-        // Step 3 — the one admission decision the fixture replaces.
+        // Step 3 — exercise a late read on the very same streams. A joinable
+        // Program normally acquires an exclusive pair while the predecessor
+        // still holds its observation lease. After both boundaries and owner
+        // retirement above, the probe can share that lease through both drains.
+        if (prepared.stream_owner != nullptr && !successor->streams.ready()) {
+            successor->stream_owner = prepared.stream_owner;
+            successor->stream_lifetime = prepared.stream_lifetime;
+            successor->streams = prepared.streams;
+        }
         const Clock::time_point launch_start = Clock::now();
         DeviceRunnerBase::LaunchOutcome launch = runner.launch_execution(
             std::move(prepared_successor), RunRetentionProbePeer::mint_permit(successor->identity)

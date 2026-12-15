@@ -30,6 +30,7 @@
 #include <pthread.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cassert>
@@ -280,7 +281,7 @@ void ChipWorker::init(
     const std::string &host_lib_path, const std::string &aicpu_path, const std::string &aicore_path,
     const std::string &dispatcher_path, int device_id, const CallConfig *prewarm_config, bool enable_sdma,
     const std::string &sim_context_path, const std::string &sdma_warmup_path, bool collect_across_runs,
-    uint64_t workspace_budget_bytes, bool manage_workspace, uint32_t requested_pipeline_depth,
+    uint64_t workspace_budget_bytes, bool manage_workspace, uint32_t slot_directory_size,
     std::optional<uint64_t> borrowed_context_generation, bool disable_pgo
 ) {
     if (finalized_) {
@@ -318,6 +319,7 @@ void ChipWorker::init(
     bind_device_fault_monitor(handle, "host runtime");
 
     GetPipelineContractFn get_pipeline_contract_fn = nullptr;
+    decltype(&simpler_enable_automatic_admission_ctx) enable_admission = nullptr;
     KernelSupportedFn kernel_supported_fn = nullptr;
     KernelInitFn kernel_init_fn = nullptr;
     KernelPrepareCallableFn kernel_prepare_callable_fn = nullptr;
@@ -399,11 +401,7 @@ void ChipWorker::init(
             set_retain_runs_fn_ = module->optional<SimplerSetRetainRunsFn>("simpler_set_dfx_session_ctx");
         }
         set_workspace_budget_fn_ = module->optional<SimplerSetWorkspaceBudgetFn>("simpler_set_workspace_budget_ctx");
-        // Automatic admission, resolved by name for the same reason as the
-        // entries above: a module built without them cannot size itself, and a
-        // caller that never asks for it never looks for them.
-        enable_automatic_admission_fn_ =
-            module->optional<SimplerEnableAutomaticAdmissionFn>("simpler_enable_automatic_admission_ctx");
+        enable_admission = module->optional<decltype(enable_admission)>("simpler_enable_automatic_admission_ctx");
         admissible_run_resource_sets_fn_ =
             module->optional<SimplerAdmissibleRunResourceSetsFn>("simpler_admissible_run_resource_sets_ctx");
         abort_run_plan_fn_ = module->optional<SimplerAbortRunPlanFn>("simpler_abort_run_plan_ctx");
@@ -551,16 +549,15 @@ void ChipWorker::init(
         throw std::runtime_error("host runtime returned a PipelineContract this build cannot accept");
     }
     PipelineContract resolved_contract = *contract;
-    // The runtime publishes what it *supports*; this decides how much of it this
-    // context uses. A caller that asked for nothing gets the standing default
-    // rather than the maximum, so raising a runtime's published support moves no
-    // existing route's capacity or footprint. Granted here, before any per-slot
-    // storage is built or prewarmed, because nothing downstream re-derives it and
-    // no caller can resize these pools once they exist.
-    const uint32_t wanted = requested_pipeline_depth != 0 ? requested_pipeline_depth : kDefaultRunResourceSets;
-    if (wanted < resolved_contract.pipeline_depth) {
-        resolved_contract.pipeline_depth = wanted;
-    }
+    // A directory is a ceiling on slot identities. Only a module that can
+    // install the grant, report affordable sets and cancel a waiting plan
+    // can use it. Other endpoints keep their bounded bootstrap grant.
+    const bool automatic = slot_directory_size != 0 && sim_context_path.empty() &&
+                           set_run_resource_grant_fn_ != nullptr && enable_admission != nullptr &&
+                           admissible_run_resource_sets_fn_ != nullptr && abort_run_plan_fn_ != nullptr;
+    const uint32_t directory_limit = slot_directory_size != 0 ? slot_directory_size : kDefaultRunResourceSets;
+    const uint32_t grant = automatic ? directory_limit : std::min(directory_limit, kDefaultRunResourceSets);
+    resolved_contract.pipeline_depth = std::min(resolved_contract.pipeline_depth, grant);
     // The generation filter is sized by the grant for the same reason the run
     // storage below is: a set exists because a run can hold it.
     pipeline_generations_.resize(resolved_contract.pipeline_depth);
@@ -695,17 +692,14 @@ void ChipWorker::init(
             if (set_retain_runs_fn_(device_ctx_, 1) != 0) {
                 throw std::runtime_error("ChipWorker::init: retaining runs across boundaries could not be enabled");
             }
-            // How many runs this Worker could ever have open at once: its own
-            // launch budget and the resource sets this context was actually
-            // granted, never the request and never a host-build constant --
-            // the runtime is loaded, so only it knows its device bound.
-            //
-            // A refusal leaves the existing diagnostic capacity in place.
-            const uint32_t depth =
-                launch_depth_ < resolved_contract.pipeline_depth ? launch_depth_ : resolved_contract.pipeline_depth;
-            if (depth > simpler::dfx::runs::kMaxOpenEpochs && set_retained_epoch_limit_fn_ != nullptr &&
-                set_retained_epoch_limit_fn_(device_ctx_, static_cast<int32_t>(depth)) == 0) {
-                retained_epoch_limit_granted_ = depth;
+            // A large slot directory must not ask the collector for more
+            // recording buckets than it owns. The runtime also checks the
+            // available device banks before granting additional epochs.
+            const auto epochs =
+                std::min<size_t>(resolved_contract.pipeline_depth, simpler::dfx::runs::kMaxSwimlaneOpenEpochs);
+            if (epochs > simpler::dfx::runs::kMaxOpenEpochs && set_retained_epoch_limit_fn_ != nullptr &&
+                set_retained_epoch_limit_fn_(device_ctx_, static_cast<int32_t>(epochs)) == 0) {
+                retained_epoch_limit_granted_ = epochs;
             }
         }
         // Onboard init installs workspace ownership for both owned and borrowed
@@ -760,6 +754,17 @@ void ChipWorker::init(
                 error += init_error_detail;
             }
             throw std::runtime_error(error);
+        }
+        // Both owned and borrowed init install the workspace. A large grant
+        // cannot become visible without the capacity report that bounds it.
+        if (automatic) {
+            init_rc = enable_admission(device_ctx_);
+            if (init_rc != 0) {
+                throw std::runtime_error(
+                    "ChipWorker::init: enabling automatic admission failed with code " + std::to_string(init_rc)
+                );
+            }
+            automatic_admission_ = true;
         }
     } catch (...) {
         // Onboard init can leave device resources behind on failure. Only a
@@ -1061,7 +1066,6 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     workspace_managed_ = false;
     workspace_limit_latched_ = false;
     automatic_admission_ = false;
-    enable_automatic_admission_fn_ = nullptr;
     admissible_run_resource_sets_fn_ = nullptr;
     abort_run_plan_fn_ = nullptr;
     set_workspace_budget_fn_ = nullptr;
@@ -1289,14 +1293,6 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_for_lane(
     );
 }
 
-bool ChipWorker::enable_automatic_admission() {
-    if (!initialized_ || device_ctx_ == nullptr) return false;
-    if (automatic_admission_) return true;
-    if (enable_automatic_admission_fn_ == nullptr) return false;
-    automatic_admission_ = enable_automatic_admission_fn_(device_ctx_) == 0;
-    return automatic_admission_;
-}
-
 uint32_t ChipWorker::admissible_run_resource_sets() const {
     if (!automatic_admission_ || admissible_run_resource_sets_fn_ == nullptr || device_ctx_ == nullptr) {
         return pipeline_contract_.pipeline_depth;
@@ -1325,25 +1321,13 @@ bool ChipWorker::supports_concurrent_native_prepare() const {
 }
 
 bool ChipWorker::supports_joined_native_launch() const {
-    return initialized_ && launch_depth() > 1 && supports_joined_native_launch_fn_(device_ctx_) > 0;
+    return initialized_ && pipeline_depth() > 1 && supports_joined_native_launch_fn_(device_ctx_) > 0;
 }
 
 bool ChipWorker::supports_joined_diagnostic_launch(
     const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &predecessor
 ) {
-    if (!initialized_) return false;
-    // As deep as this collector was actually granted, and no deeper. The
-    // backend answers how many runs it can hold open at once; ordering a
-    // further one behind them would leave the last with no bucket to be
-    // admitted into, and admission has no refusal for that — it waits. A
-    // module that exports no capacity entry, or refused the request, leaves
-    // this at the shipped two. Ordinary non-diagnostic joins keep the
-    // backend's own depth, which this does not touch.
-    if (launch_depth_ < 2 || launch_depth_ > retained_epoch_limit_granted_) return false;
-    if (pipeline_contract_.pipeline_depth <= 1) return false;
-    // An older `libhost_runtime.so` exports no such symbol. Absent means the
-    // refusal this call is asking to lift, so the caller keeps today's
-    // behaviour.
+    if (!initialized_ || pipeline_depth() <= 1 || retained_epoch_limit_granted_ < 2) return false;
     if (supports_joined_diagnostic_launch_fn_ == nullptr) return false;
     if (run.slot_id() >= runtime_bufs_.size() || predecessor.slot_id() >= runtime_bufs_.size()) return false;
     if (run.slot_id() == predecessor.slot_id()) return false;
@@ -1363,20 +1347,6 @@ bool ChipWorker::holds_live_comm_resources() const {
     std::lock_guard<std::mutex> lock(host_ddr_mutex_);
     return !comm_sessions_.empty() || !global_domain_ids_.empty() || exported_device_regions_live_ ||
            !host_ddr_mappings_.empty();
-}
-
-void ChipWorker::configure_launch_depth(unsigned depth) {
-    if (initialized_) {
-        throw std::runtime_error("ChipWorker::configure_launch_depth after init");
-    }
-    if (depth == 0) {
-        throw std::runtime_error("ChipWorker::configure_launch_depth requires a depth of at least one");
-    }
-    // Not clamped here: the contract's pipeline depth is unknown until init
-    // binds the runtime, and `supports_joined_native_launch` is where the two
-    // meet. The slot count bounds active execution; unobserved physically
-    // retired calls own separate observation storage.
-    launch_depth_ = depth;
 }
 
 ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
@@ -1483,7 +1453,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
         dispatch_id,
         accepted_state,
         accepted_value,
-        launch_depth() > 1 ? 1u : 0u,
+        pipeline_depth() > 1 ? 1u : 0u,
         provenance,
         ccu_workspace,
         waiting_attempt ? prepared.get() : nullptr

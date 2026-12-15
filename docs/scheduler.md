@@ -39,17 +39,19 @@ SUB without target -> ready_sub
 Both immediately-ready submissions and dependency-released consumers use
 this function. A directed task keeps its target even after waiting in PENDING.
 
-Each `ReadyQueue` is a mutex-protected non-blocking FIFO, partitioned by run:
-a task is enqueued under its own `run_id`, and the Scheduler pops only from the
-partition of the run that currently holds the FIFO head. That is what keeps two
-admitted runs from interleaving their device work while both are live.
+Each `ReadyQueue` is a mutex-protected non-blocking FIFO partitioned by
+`run_id`. Ordinary group, single and SUB dispatch share one active-head
+snapshot per pass. When a partition empties it is removed.
 
-An empty ready partition is removed, so a later task of that run re-enters
-partition insertion order. Whole-run ordering comes from the active-run
-snapshot, which is shared by group, single and SUB dispatch in one pass.
-For N: A -> B and N+1: C, C may stage while B is PENDING; it activates only
-after N becomes terminal. Successor staging uses a separate `prepare_only`
-path; see [Orchestrator lifecycle](orchestrator.md#1-python-facade-and-c-internal-api).
+For staging, the scheduler scans consecutive leased successors in FIFO
+order. A `prepare_only` task can stage only after earlier tasks targeting
+its endpoint have been published. For example, if A depends on B and
+targets worker 0, a later run must wait to stage on worker 0 until A is
+dispatched. It may stage on another available worker. Early activation
+requires all preceding submissions to close and all their dispatches to
+reach acceptance without error. The scheduler offers the entire authorized
+prefix to the endpoints. Only natively prepared work can activate early.
+See [Orchestrator lifecycle](orchestrator.md#1-python-facade-and-c-internal-api).
 
 Root submission, run activation, stop requests, a worker publishing itself
 idle, and group-member completions that do not enqueue a terminal task

@@ -49,7 +49,7 @@ def build_callable():
 
 def run(devices=(0, 1), *, staged=False, output_prefix=""):
     compiled = build_callable()
-    worker = make_worker(devices, staged)
+    worker = make_worker(devices)
     entry = worker.register(compiled)
     try:
         worker.init()

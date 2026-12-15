@@ -106,20 +106,13 @@ public:
         // Production workers expose exactly one whole-run FIFO head. Tests
         // that omit this callback retain the legacy unpartitioned queue path.
         std::function<RunId()> active_run_cb;
-        std::function<RunId()> preparable_run_cb;
-        // Every preparable successor, in FIFO order. Set alongside
-        // `preparable_run_cb`; the single-run form stays for callers that only
-        // ever have one.
+        // All preparable successors in FIFO order.
         std::function<std::vector<RunId>()> preparable_runs_cb;
         // An earlier run's undispatched work on this endpoint must precede a
         // staged successor in the endpoint's dispatch-id FIFO.
         std::function<bool(RunId, int32_t)> can_stage_run_on_worker_cb;
         // Every staged successor authorized to launch early, in FIFO order.
         std::function<std::vector<RunId>()> early_launch_runs_cb;
-        // The staged successor authorized to launch its device work while the
-        // active run is still executing, or INVALID_RUN_ID. Omitted by callers
-        // configured at launch depth one, which authorize nothing.
-        std::function<RunId()> early_launch_run_cb;
         // Called when a task reaches CONSUMED (TensorMap cleanup + ring release).
         std::function<void(TaskSlot)> on_consumed_cb;
         /**

@@ -555,9 +555,6 @@ void Scheduler::dispatch_ready(bool scan_preparable) {
         for (RunId early_launch : cfg_.early_launch_runs_cb()) {
             if (early_launch != INVALID_RUN_ID) (void)cfg_.manager->authorize_staged_launch(early_launch);
         }
-    } else if (cfg_.early_launch_run_cb) {
-        const RunId early_launch = cfg_.early_launch_run_cb();
-        if (early_launch != INVALID_RUN_ID) (void)cfg_.manager->authorize_staged_launch(early_launch);
     }
 }
 
@@ -629,16 +626,9 @@ void Scheduler::release_active_cohort_if_ready(RunId active_run, const NextLevel
 }
 
 void Scheduler::dispatch_preparable_next_level_singles() {
-    std::vector<RunId> preparable;
-    if (cfg_.preparable_runs_cb) {
-        preparable = cfg_.preparable_runs_cb();
-    } else if (cfg_.preparable_run_cb) {
-        const RunId single = cfg_.preparable_run_cb();
-        if (single != INVALID_RUN_ID) preparable.push_back(single);
-    }
-    // In FIFO order: staging the nearer successor is what leaves the one behind
-    // it a worker to stage into.
-    for (RunId run_id : preparable) {
+    if (!cfg_.preparable_runs_cb) return;
+    // Staging each nearer successor makes room to stage the one behind it.
+    for (RunId run_id : cfg_.preparable_runs_cb()) {
         stage_preparable_run(run_id);
     }
 }
