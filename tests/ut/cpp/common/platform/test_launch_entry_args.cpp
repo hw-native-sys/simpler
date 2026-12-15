@@ -148,7 +148,7 @@ TEST_F(LaunchEntryArgs, TwoRtsDescriptorCopiesKeepOneSharedStateWithoutOwningBor
     const auto *first = first_view.bind(*static_cast<const KernelArgs *>(recorded.data()));
     ASSERT_NE(first, nullptr);
     auto *shared = slot.shared_state;
-    shared->workers[0].report_epoch = 99;
+    shared->workers[0].task = 99;
     helper.release_run_view();
     runtime.set_worker_count(5);
     ASSERT_EQ(prepare(), 0);
@@ -163,7 +163,7 @@ TEST_F(LaunchEntryArgs, TwoRtsDescriptorCopiesKeepOneSharedStateWithoutOwningBor
     EXPECT_EQ(first->dev.worker_count, 3);
     EXPECT_EQ(second->dev.worker_count, 5);
     EXPECT_EQ(first->dev.shared_state_addr, second->dev.shared_state_addr);
-    EXPECT_EQ(shared->workers[0].report_epoch, 99U);
+    EXPECT_EQ(shared->workers[0].task, 99U);
     helper.release_run_view();
     first = first_view.bind(*static_cast<const KernelArgs *>(recorded.data()));
     ASSERT_NE(first, nullptr);

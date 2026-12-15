@@ -11,6 +11,6 @@
 
 #include "aicpu/abort_aicore_startup.h"
 
-extern "C" int32_t aicpu_abort_sim_native_startup(void *runtime, uint64_t regs, uint64_t epoch) {
-    return abort_aicore_startup(static_cast<Runtime *>(runtime), regs, epoch);
+extern "C" int32_t aicpu_abort_sim_native_startup(void *runtime, uint64_t regs) {
+    return abort_aicore_startup(static_cast<Runtime *>(runtime), regs);
 }

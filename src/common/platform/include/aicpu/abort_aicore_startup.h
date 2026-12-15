@@ -18,16 +18,16 @@
 #include "common/unified_log.h"
 #include "runtime.h"
 
-// Register-path startup abort uses retired_epoch for stamped A2/A3 TMR
+// Register-path startup abort uses exit_ack for A2/A3 TMR
 // and a COND nonce otherwise. A5 HBG Calendar uses a separate GM ACK.
 template <typename Target, typename Report>
-inline auto startup_abort_target(uint64_t reg, AicoreTeardownControl *gate, Report *report, uint64_t epoch)
-    -> decltype(Target{reg, gate, &report->retired_epoch, epoch}) {
-    return {reg, gate, &report->retired_epoch, epoch};
+inline auto startup_abort_target(uint64_t reg, AicoreTeardownControl *gate, Report *report)
+    -> decltype(Target{reg, gate, &report->exit_ack}) {
+    return {reg, gate, &report->exit_ack};
 }
 
 template <typename Target>
-inline Target startup_abort_target(uint64_t reg, AicoreTeardownControl *gate, const void *, uint64_t) {
+inline Target startup_abort_target(uint64_t reg, AicoreTeardownControl *gate, const void *) {
     return {reg, gate};
 }
 
@@ -59,9 +59,6 @@ inline auto try_retire_calendar_handshake(
     publish_aicore_lifecycle_word(notify, exit);
     retire_rc =
         platform_retire_calendar_handshake_group(hs_targets, count, exit, platform_aicore_exit_deadline(), released);
-    for (size_t i = 0; i < count; ++i) {
-        if (released[i]) rt->get_workers()[ids[i]].retired_lifecycle = 0;
-    }
     return true;
 }
 
@@ -78,7 +75,7 @@ inline bool try_retire_calendar_handshake(RuntimeType *, const int32_t *, size_t
 // only this launch's reports and retire without publishing tasks or READY.
 // A missing report/ACK leaves that core to host device recovery; returning an
 // error is never proof that its storage may be reused.
-inline int32_t abort_aicore_startup(Runtime *runtime, uint64_t regs_base, uint64_t epoch) {
+inline int32_t abort_aicore_startup(Runtime *runtime, uint64_t regs_base) {
     const int32_t total = runtime->dev.worker_count;
     if (total < 0 || total > PLATFORM_MAX_CORES || regs_base == 0) return -1;
     auto *regs = reinterpret_cast<const uint64_t *>(regs_base);
@@ -96,7 +93,7 @@ inline int32_t abort_aicore_startup(Runtime *runtime, uint64_t regs_base, uint64
     do {
         for (int32_t i = 0; i < total; ++i) {
             auto *report = &runtime->get_workers()[i];
-            if (observed[i] || !aicore_report_accepted(report, epoch)) continue;
+            if (observed[i] || !aicore_report_accepted(report)) continue;
             rmb();
             observed[i] = true;
             --remaining;
@@ -127,9 +124,8 @@ inline int32_t abort_aicore_startup(Runtime *runtime, uint64_t regs_base, uint64
         for (size_t i = 0; i < count; ++i) {
             // `ids[i]` indexes both runtime->get_workers() and teardown_gates; keep
             // the launch block index and worker report index aligned.
-            targets[i] = startup_abort_target<AicoreExitTarget>(
-                reg_addrs[i], &gates[ids[i]], &runtime->get_workers()[ids[i]], epoch
-            );
+            targets[i] =
+                startup_abort_target<AicoreExitTarget>(reg_addrs[i], &gates[ids[i]], &runtime->get_workers()[ids[i]]);
             platform_open_aicore_exit_window(targets[i].reg_addr);
         }
         retire_rc = platform_retire_aicore_group(targets, count, platform_aicore_exit_deadline(), released);
@@ -137,8 +133,7 @@ inline int32_t abort_aicore_startup(Runtime *runtime, uint64_t regs_base, uint64
     for (size_t i = 0; i < count; ++i) {
         if (!released[i]) continue;
         auto *report = &runtime->get_workers()[ids[i]];
-        report->aicore_done = 0;
-        report->aicpu_ready = 0;
+        aicore_invalidate_retired_report(report);
         cache_flush_range(report, sizeof(*report));
     }
     wmb();

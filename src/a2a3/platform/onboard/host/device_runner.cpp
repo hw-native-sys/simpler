@@ -789,9 +789,8 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
     const int launch_aicpu_num = prepared.launch_aicpu_num;
     // KernelLaunch is the pipeline boundary: this method submits exactly the
     // AICore and AICPU kernels. It intentionally performs no stream
-    // synchronization, no per-run cleanup, and no handshake reset — the
-    // handshake region belongs to the device, and this run's reports are told
-    // apart from a predecessor's by the report epoch.
+    // synchronization, per-run cleanup or handshake reset. AICPU retires
+    // each accepted report before the worker array can be reused.
     //
     // Kernel preparation binds its borrowed streams before capture. Program
     // selects its pair here under the execution claim, preserving earlier
@@ -906,10 +905,6 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
                 // slow-launch / 207001 wedge was measured on a5; this mirror is UNVERIFIED on
                 // a2a3 silicon (the dev box is a5-only), relying on CI. See
                 // docs/investigations/2026-06-pa-unroll-207001-optimeout-window.md.
-                // Nothing clears the handshake region here. It is the device's, and
-                // this run is told apart from its predecessors by identity rather than
-                // by a reset: the AICore stamps its report with this run's epoch and
-                // the AICPU sweep accepts only a report carrying it.
             } catch (...) {
                 LOG_ERROR("launch_run: arming failed before any stream submission");
                 return PTO_RUNTIME_ERR_INTERNAL;

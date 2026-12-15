@@ -201,7 +201,7 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
             return execute_platform_task(arg, runtime, runtime_view.entry_args());
         },
         [runtime, args] {
-            (void)abort_aicore_startup(runtime, args->regs, args->run_result_epoch);
+            (void)abort_aicore_startup(runtime, args->regs);
         },
         [] {
             return platform_aicpu_affinity_bind_thread(nullptr);

@@ -87,7 +87,7 @@
  * 4. Task Dispatch: AICPU writes DATA_MAIN_BASE after updating the per-core payload
  * 5. Task Execution: AICore reads the cached DispatchPayload and executes
  * 6. Task Completion: AICore writes FIN to COND; AICPU observes completion
- * 7. Shutdown (A2/A3): EXIT -> EXITED -> window-close -> GM release -> AICore returns
+ * 7. A2/A3 shutdown follows EXIT -> COND nonce -> close and readback -> GM release -> return
  *
  * Each AICore instance has its own handshake buffer to enable concurrent
  * task execution across multiple cores.
@@ -103,19 +103,13 @@
  * Field Access Patterns:
  * - aicpu_ready: the AICPU's per-worker start publication on WSE.
  *   A5 calendar lanes wait for START on the shared SoC SRAM word.
- * - aicore_done: Written by AICore, read by AICPU (final report; physical_core_id
- *   and core_type are published alongside it in the same write). AICPU clears
- *   this marker and aicpu_ready only after acknowledged retirement.
+ * - aicore_done: AICore publishes this marker after physical_core_id and core_type.
+ *   AICPU clears it after acknowledged retirement.
+ *   A rejected A5 lane without a retirement owner withdraws its own marker.
  * - task: Written by AICPU before window-open and read by AICore after window-open.
  *   A5 obtains its calendar control address from scheduler_bootstrap.
  * - core_type: Written by AICore (with aicore_done), read by AICPU (CoreType::AIC or CoreType::AIV)
  * - physical_core_id: Written by AICore (with aicore_done), read by AICPU
- * - report_epoch: This run's identity, written by AICore *after* the payload and
- *   its store barrier, so it commits the report. A native program run carries a
- *   non-zero epoch in its launch arguments and the AICPU accepts only a report
- *   bearing exactly that value; kernel/persistent launches carry 0 and keep the
- *   `aicore_done != 0` predicate. 0 is never a valid native epoch, so it cannot
- *   be confused with never-written device memory
  */
 struct Handshake {
     volatile uint32_t aicpu_ready;  // WSE per-worker start publication
@@ -123,7 +117,6 @@ struct Handshake {
     volatile uint64_t task;         // DispatchPayload* for dispatch-driven runtimes
     volatile CoreType core_type;    // Core type: CoreType::AIC or CoreType::AIV (reported by AICore with aicore_done)
     volatile uint32_t physical_core_id;   // Physical core ID (reported by AICore with aicore_done)
-    volatile uint64_t report_epoch;       // Commit marker for a native program run's report; 0 = unstamped
     volatile uint64_t work_start_cycle;   // First business kernel on this core; zero when no kernel executed
     volatile uint64_t work_end_cycle;     // Last business kernel on this core, after its output store barrier
     volatile uint32_t retired_lifecycle;  // Calendar EXIT generation echoed after quiescence
@@ -138,17 +131,22 @@ static_assert(sizeof(Handshake) == 64);
 static_assert(std::is_standard_layout_v<Handshake> && std::is_trivially_copyable_v<Handshake>);
 // The payload offsets are the device-side wire contract: AICore writes them and
 // the AICPU sweeps read them back, so a field that moved would mis-decode
-// silently. `report_epoch` occupies padding the struct already had, which is why
-// adding it moves nothing and leaves the whole report inside one cache line.
+// silently.
 static_assert(offsetof(Handshake, aicpu_ready) == 0);
 static_assert(offsetof(Handshake, aicore_done) == 4);
 static_assert(offsetof(Handshake, task) == 8);
 static_assert(offsetof(Handshake, core_type) == 16);
 static_assert(offsetof(Handshake, physical_core_id) == 20);
-static_assert(offsetof(Handshake, report_epoch) == 24);
-static_assert(offsetof(Handshake, work_start_cycle) == 32);
-static_assert(offsetof(Handshake, work_end_cycle) == 40);
-static_assert(offsetof(Handshake, retired_lifecycle) == 48);
+static_assert(offsetof(Handshake, work_start_cycle) == 24);
+static_assert(offsetof(Handshake, work_end_cycle) == 32);
+static_assert(offsetof(Handshake, retired_lifecycle) == 40);
+
+// Only the retirement owner can clear the Calendar ACK after releasing a worker.
+inline void aicore_invalidate_retired_report(Handshake *report) {
+    report->aicore_done = 0;
+    report->aicpu_ready = 0;
+    report->retired_lifecycle = 0;
+}
 
 // Read only after every core has retired. Missing endpoints invalidate the
 // whole window. A business-kernel window may explicitly exclude idle cores
@@ -162,76 +160,6 @@ aicore_reduce_work_window(const Handshake *reports, int count, AicoreWorkWindow 
         summary.add(reports[i].work_start_cycle, reports[i].work_end_cycle);
     }
     return summary.finish(out, allow_idle);
-}
-
-/**
- * Whether `handshake` carries a report this run may act on.
- *
- * `expected_epoch` is the run's own identity, which the host supplies in
- * `KernelArgs::run_result_epoch` and the AICPU reads back through
- * `get_platform_run_result_epoch()`. A native program run passes a non-zero
- * value and is answered only by a report stamped with exactly that number, so a
- * marker left by an earlier run is rejected rather than mistaken for this one's.
- *
- * A kernel/persistent launch passes 0 and keeps the original predicate: its
- * producer writes no stamp, and its per-run reset is what makes `aicore_done`
- * meaningful. HBG invalidates retired reports before serial reuse, including
- * replays with an unchanged epoch. In A5 HBG simulation, the acquire fence
- * after a match pairs with the core's release stores. AICPU callers also
- * issue rmb() before reading the device report payload.
- */
-inline bool aicore_report_accepted(const volatile Handshake *handshake, uint64_t expected_epoch) {
-#if defined(__CCE_AICORE__)
-    if (handshake->aicore_done == 0) return false;
-    return expected_epoch == 0 || handshake->report_epoch == expected_epoch;
-#else
-    if (__atomic_load_n(&handshake->aicore_done, __ATOMIC_RELAXED) == 0) return false;
-    if (expected_epoch != 0 && __atomic_load_n(&handshake->report_epoch, __ATOMIC_RELAXED) != expected_epoch) {
-        return false;
-    }
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    return true;
-#endif
-}
-
-/** Retire a report only after its core's final writeback and exit ACK.
- * The caller owns cache publication and excludes the next execution until it
- * completes. Payload and identity remain available for post-run diagnostics.
- */
-inline void aicore_invalidate_retired_report(Handshake *handshake) {
-    handshake->aicore_done = 0;
-    handshake->aicpu_ready = 0;
-    handshake->retired_lifecycle = 0;
-}
-
-/**
- * Stage everything a native program run's report publishes before its commit
- * marker, including the reverse hand-off words the AICPU will answer with.
- *
- * `pending_mode` is the value that means "no reply yet" for the caller's
- * protocol. Clearing the reply here is what makes an accepted report also mean
- * "this is not last run's READY": these stores and the marker that commits them
- * differ only by the caller's barrier, so an AICPU that accepts this run's
- * epoch cannot have seen the predecessor's reply still standing.
- *
- * The barrier, the marker store and the write-back stay at the call site: they
- * are architecture intrinsics, and their order relative to this staging is the
- * protocol.
- */
-inline __aicore__ void aicore_stage_native_report(
-    __gm__ Handshake *handshake, uint32_t physical_core_id, CoreType core_type, uint32_t done, uint32_t pending_mode
-) {
-    handshake->aicpu_ready = pending_mode;
-    handshake->task = 0;
-    handshake->physical_core_id = physical_core_id;
-    handshake->core_type = core_type;
-#if defined(__CCE_AICORE__)
-    handshake->retired_lifecycle = 0;
-    handshake->aicore_done = done;
-#else
-    __atomic_store_n(&handshake->retired_lifecycle, 0U, __ATOMIC_RELAXED);
-    __atomic_store_n(&handshake->aicore_done, done, __ATOMIC_RELEASE);
-#endif
 }
 
 /**

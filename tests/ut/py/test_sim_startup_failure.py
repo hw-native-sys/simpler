@@ -157,7 +157,7 @@ def test_sim_core_identity_failure_is_drained(arch, runtime, binding, tmp_path):
     if binding == "cancel_register" and arch != "a2a3":
         pytest.skip("cancel-register binding is an A2/A3 runner operation")
     # Wrapper key count is checked indirectly by the exact identity-source assertion below.
-    key_count = 6 if arch == "a2a3" else 10
+    key_count = 5 if arch == "a2a3" else 9
     # Device binding precedes the A2/A3 cancel register, core TLS and identities.
     cancel_bindings = int(arch == "a2a3")
     skip = {

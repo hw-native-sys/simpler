@@ -317,8 +317,7 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
                     error_code, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS)
                 );
             }
-            const int32_t shutdown_rc =
-                abort_aicore_startup(runtime, get_platform_regs(), get_platform_run_result_epoch());
+            const int32_t shutdown_rc = abort_aicore_startup(runtime, get_platform_regs());
             terminal_.record_participant(-SIMPLER_ERROR_INVALID_ARGS, shutdown_rc);
             (void)finish_urma_queues(runtime, shutdown_rc == 0);
             terminal_publisher_.take(run_terminal_select(false, read_runtime_status(runtime), terminal_), nullptr, 0);

@@ -23,7 +23,6 @@ struct TaskProfileCompilation<> {
 }  // namespace
 }  // namespace simpler::percounter
 
-uint64_t get_aicore_report_epoch();
 #include "lane_loop.h"
 
 #include <gtest/gtest.h>

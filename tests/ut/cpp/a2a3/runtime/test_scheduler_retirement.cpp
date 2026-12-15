@@ -118,23 +118,6 @@ bool assign_owned(Context &, Runtime *, int, long) {
 }  // namespace
 
 uint32_t platform_get_physical_cores_count() { return kCores; }
-static std::atomic<int> nonce_batches{0};
-static std::atomic<int> epoch_batches{0};
-#ifdef PTO_ASYNC_WAIT_H
-static uint64_t test_report_epoch = 0;
-extern "C" uint64_t get_platform_run_result_epoch() { return test_report_epoch; }
-static void set_test_epoch(uint64_t epoch) { test_report_epoch = epoch; }
-#else
-static void set_test_epoch(uint64_t epoch) { set_platform_run_result(0, epoch); }
-#endif
-uint64_t test_exit_epoch() {
-#ifdef SIMPLER_TEST_EPOCH_RETIREMENT
-    return get_platform_run_result_epoch();
-#else
-    return 0;
-#endif
-}
-
 uint64_t platform_aicore_exit_deadline() { return ++deadlines; }
 uint64_t read_reg(uint64_t, RegId) { return AICORE_IDLE_VALUE; }
 volatile uint32_t *get_reg_ptr(uint64_t address, RegId reg) {
@@ -182,8 +165,6 @@ void platform_init_aicore_regs(uint64_t address) {
 int32_t platform_retire_aicore_group(
     const AicoreExitTarget *targets, size_t count, uint64_t, bool *released, AicoreExitReadiness readiness
 ) {
-    if (test_exit_epoch() == 0) ++nonce_batches;
-    else ++epoch_batches;
     ++batches;
     if (peer_dispatch_exits.valid()) {
         EXPECT_EQ(peer_dispatch_exits.wait_for(std::chrono::seconds(2)), std::future_status::ready);
@@ -197,11 +178,10 @@ int32_t platform_retire_aicore_group(
         if (core >= kCores) continue;
         EXPECT_EQ(opened[core].load(), 1);
         EXPECT_NE(targets[i].teardown, nullptr);
-        EXPECT_EQ(targets[i].expected_epoch, test_exit_epoch());
-#ifdef SIMPLER_TEST_EPOCH_RETIREMENT
-        if (test_exit_epoch() != 0) EXPECT_EQ(targets[i].retired_epoch, &expected_reports[core]->retired_epoch);
+#ifdef PTO_ASYNC_WAIT_H
+        EXPECT_EQ(targets[i].exit_ack, &expected_reports[core]->exit_ack);
 #else
-        EXPECT_EQ(targets[i].retired_epoch, nullptr);
+        EXPECT_EQ(targets[i].exit_ack, nullptr);
 #endif
         sent[i] = !readiness.ready || readiness.ready(readiness.context, i);
         if (!sent[i]) continue;
@@ -225,12 +205,9 @@ int32_t platform_retire_aicore_group(
 #endif
         if (released != nullptr) released[i] = success;
         if (success && targets[i].teardown != nullptr) {
-            if (targets[i].expected_epoch != 0) {
-                __atomic_store_n(targets[i].retired_epoch, targets[i].expected_epoch, __ATOMIC_RELEASE);
-                __atomic_store_n(&targets[i].teardown->release_epoch, targets[i].expected_epoch, __ATOMIC_RELEASE);
-            } else {
-                __atomic_store_n(&targets[i].teardown->post_close_release, AICORE_POST_CLOSE_RELEASE, __ATOMIC_RELEASE);
-            }
+            if (targets[i].exit_ack != nullptr)
+                __atomic_store_n(targets[i].exit_ack, AICORE_EXIT_ACKNOWLEDGED, __ATOMIC_RELEASE);
+            __atomic_store_n(&targets[i].teardown->post_close_release, AICORE_POST_CLOSE_RELEASE, __ATOMIC_RELEASE);
         }
         timed_out |= !success;
     }
@@ -340,9 +317,6 @@ protected:
     std::array<uint64_t, kCores> regs{};
 
     void SetUp() override {
-        set_test_epoch(0);
-        nonce_batches = 0;
-        epoch_batches = 0;
         batches = 0;
         deadlines = 0;
         pause_open = false;
@@ -383,13 +357,8 @@ protected:
         for (int i = 0; i < kCores; ++i) {
             EXPECT_EQ(retired[i].load(), 1) << "core " << i;
             EXPECT_EQ(
-                runtime->get_teardown_gates()[i].release_epoch, silent_first_core && i == 0 ? 0U : test_exit_epoch()
-            );
-            EXPECT_EQ(
                 runtime->get_teardown_gates()[i].post_close_release,
-                ((silent_first_core && i == 0) || i == unacknowledged_core || test_exit_epoch() != 0) ?
-                    0U :
-                    AICORE_POST_CLOSE_RELEASE
+                ((silent_first_core && i == 0) || i == unacknowledged_core) ? 0U : AICORE_POST_CLOSE_RELEASE
             ) << "core "
               << i;
         }
@@ -419,8 +388,6 @@ protected:
     void SetUp() override {
         SchedulerRetirement::SetUp();
         ASSERT_EQ(aicpu_begin_native_invocation(3, reinterpret_cast<uint64_t>(&storage), epoch), 0);
-        for (int core = 0; core < kCores; ++core)
-            runtime->get_workers()[core].report_epoch = epoch;
         handshake();
         runtime->set_gm_sm_ptr(&header);
         scheduler.sm_header = &header;
@@ -898,8 +865,6 @@ TEST_F(SchedulerRetirement, GraphShellFailureStopsSchedulersAndPublishesHeaderEr
     NativeInvocationResultStorage storage{};
     ASSERT_EQ(aicpu_begin_native_invocation(3, reinterpret_cast<uint64_t>(&storage), epoch), 0);
     ASSERT_EQ(initialize(*context, runtime.get(), reinterpret_cast<uint64_t>(regs.data()), 0), 0);
-    for (int i = 0; i < kCores; ++i)
-        runtime->get_workers()[i].report_epoch = epoch;
     SchedulerContextTestPeer::assign(*context);
     handshake();
 
@@ -1496,50 +1461,42 @@ TEST_F(SchedulerRetirement, InitializationClearsRequestAndReleaseForEveryCore) {
         auto &control = runtime->get_teardown_gates()[i];
         control.post_close_release = AICORE_POST_CLOSE_RELEASE;
         control.exit_request = 9;
-        control.release_epoch = UINT64_MAX;
     }
     ASSERT_EQ(initialize(*context, runtime.get(), reinterpret_cast<uint64_t>(regs.data()), 0), 0);
     for (int i = 0; i < kCores; ++i) {
         const auto &control = runtime->get_teardown_gates()[i];
         EXPECT_EQ(control.post_close_release, 0u);
         EXPECT_EQ(control.exit_request, 0u);
-        EXPECT_EQ(control.release_epoch, 0U);
     }
 }
 
-TEST_F(SchedulerRetirement, NativeModeClaimsOnlyAfterCurrentReportAndUsesMatchingProtocol) {
-    set_test_epoch(42);
+TEST_F(SchedulerRetirement, OnlyReportedWorkersCanBeClaimed) {
     ASSERT_EQ(initialize(*context, runtime.get(), reinterpret_cast<uint64_t>(regs.data()), 0), 0);
     for (int i = 0; i < kCores; ++i) {
         EXPECT_EQ(runtime->get_teardown_gates()[i].exit_request, 0U);
         EXPECT_EQ(runtime->get_teardown_gates()[i].post_close_release, 0U);
-        runtime->get_workers()[i].report_epoch = 42;
     }
     SchedulerContextTestPeer::assign(*context);
     EXPECT_EQ(request_all(), 0);
-    EXPECT_EQ(nonce_batches.load(), 0);
+    EXPECT_EQ(batches.load(), 0);
     handshake();
     expect_once();
-    EXPECT_EQ(nonce_batches.load(), test_exit_epoch() == 0 ? 1 : 0);
-    EXPECT_EQ(epoch_batches.load(), test_exit_epoch() == 0 ? 0 : 1);
+    EXPECT_EQ(batches.load(), 1);
     for (int i = 0; i < kCores; ++i) {
-        EXPECT_EQ(runtime->get_teardown_gates()[i].release_epoch, test_exit_epoch());
         EXPECT_EQ(runtime->get_workers()[i].aicore_done, 0U);
     }
-    set_test_epoch(0);
 }
-TEST_F(SchedulerRetirement, UnstampedModeUsesNonceAfterOwnershipPublication) {
+TEST_F(SchedulerRetirement, RetiresAfterOwnershipPublication) {
     handshake();
     EXPECT_EQ(request_all(), 0);
     expect_once();
-    EXPECT_EQ(nonce_batches.load(), 1);
+    EXPECT_EQ(batches.load(), 1);
 }
 
 TEST_F(SchedulerRetirement, ReportsAreInvalidatedOnlyAfterTheirOwnExitAcknowledgement) {
     handshake();
     for (int i = 0; i < kCores; ++i) {
         runtime->get_workers()[i].aicpu_ready = 2;
-        runtime->get_workers()[i].report_epoch = 42;
     }
     silent_first_core = true;
     EXPECT_NE(request_all(), 0);
@@ -1547,8 +1504,7 @@ TEST_F(SchedulerRetirement, ReportsAreInvalidatedOnlyAfterTheirOwnExitAcknowledg
         const auto &report = runtime->get_workers()[i];
         EXPECT_EQ(report.aicore_done, i == 0 ? 1u : 0u);
         EXPECT_EQ(report.aicpu_ready, i == 0 ? 2u : 0u);
-        EXPECT_EQ(report.report_epoch, 42u);
-        EXPECT_EQ(aicore_report_accepted(&report, 42), i == 0);
+        EXPECT_EQ(aicore_report_accepted(&report), i == 0);
     }
     const int previous_batches = batches.load();
     emergency();

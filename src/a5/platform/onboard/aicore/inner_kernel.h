@@ -49,6 +49,11 @@
 // OUT_OF_ORDER_FULL_BARRIER - no-op on real hardware (dcci handles full cache coherency)
 #define OUT_OF_ORDER_FULL_BARRIER() ((void)0)
 
+__aicore__ inline void publish_aicore_ready(__gm__ volatile uint32_t *done, uint32_t ready) {
+    OUT_OF_ORDER_STORE_BARRIER();
+    *done = ready;
+}
+
 // AICPU owns the release line; AICore only observes it.
 __aicore__ inline void wait_for_post_close_release(__gm__ uint32_t *release) {
     while (static_cast<uint32_t>(ld_dev(release, 0)) != AICORE_POST_CLOSE_RELEASE) {

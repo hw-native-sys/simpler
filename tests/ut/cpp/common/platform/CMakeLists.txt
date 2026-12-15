@@ -66,9 +66,9 @@ platform_case(test_aicore_tls_keys.cpp PER_ARCH PER_RUNTIME
 
 foreach(arch a2a3 a5)
     if(arch STREQUAL "a2a3")
-        set(key_count 6)
+        set(key_count 5)
     else()
-        set(key_count 10)
+        set(key_count 9)
     endif()
     foreach(runtime ${SIMPLER_RUNTIMES})
         simpler_runtime_tag("${runtime}" tag)

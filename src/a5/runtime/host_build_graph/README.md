@@ -154,16 +154,19 @@ boundary. Each lane contributes another after its final work and boundary.
 The supervisor also waits for all asynchronous registrations to settle.
 
 One additional SoC SRAM SET slot carries START and EXIT for all workers in the
-run. Each lane samples the lifecycle word's previous value, clears
-`Handshake::retired_lifecycle` alongside `{0, 0}` work-window endpoints before
-ordering `aicore_done`/`report_epoch` into a single `dcci` startup flush (AICPU
-also clears `retired_lifecycle` after releasing each retired core). Active
-`Start` lanes flush non-zero `work_start_cycle`/`work_end_cycle` endpoints once
-work finishes before polling `EXIT`; upon observing `EXIT` (via `Start` or
-pre-start `Retire`), each reported calendar lane writes `retired_lifecycle =
-exit_signal`, flushes once, and waits on `post_close_release`. Rejected lanes
-exit via `rejected_exit_`, and non-calendar runs/TMR keep the `COND` nonce
-handshake.
+run. Each lane samples the previous lifecycle word, clears
+`Handshake::retired_lifecycle` and both work-window endpoints, then orders
+these stores and its identity before publishing `aicore_done`. A single
+`dcci` writes back the startup report.
+
+Active `Start` lanes flush nonzero `work_start_cycle` and `work_end_cycle`
+before polling EXIT. Each accepted lane, including one that observes EXIT
+before START, echoes the full EXIT word in `retired_lifecycle`, flushes once
+and waits for `post_close_release`. AICPU invalidates the startup markers
+and clears `retired_lifecycle` after releasing each matching lane. Rejected
+lanes acknowledge via `rejected_exit_` and withdraw their own `aicore_done`
+before returning. Non-calendar A5 HBG and A5 TMR keep the COND nonce handshake.
+
 After reporting, an active A5 lane can use the discovery interval to prepare
 its local SSBUF context from the launch shape and Host metadata. It invalidates
 the data cache before this preparation. Until START, cached reads must stay

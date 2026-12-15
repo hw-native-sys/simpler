@@ -72,17 +72,9 @@ __aicore__ __attribute__((weak)) void aicore_execute(__gm__ Runtime *runtime, in
         (__gm__ Handshake *)(&reinterpret_cast<__gm__ RuntimeSharedState *>(runtime->dev.shared_state_addr)
                                   ->workers[block_idx]);
 
-    // A replay can inherit a matching report_epoch. The AICPU clears
-    // aicore_done at retirement, so the payload must precede that fresh signal.
-    const uint64_t report_epoch = get_aicore_report_epoch();
     my_hank->physical_core_id = get_physical_core_id();
     my_hank->core_type = core_type;
-    OUT_OF_ORDER_STORE_BARRIER();
-    my_hank->aicore_done = block_idx + 1;
-    if (report_epoch != 0) {
-        OUT_OF_ORDER_STORE_BARRIER();
-        my_hank->report_epoch = report_epoch;
-    }
+    publish_aicore_ready(&my_hank->aicore_done, block_idx + 1);
     dcci(my_hank, SINGLE_CACHE_LINE, CACHELINE_OUT);
 
     // Phase 2: Wait for the AICPU to open our register window. A kernel launch
