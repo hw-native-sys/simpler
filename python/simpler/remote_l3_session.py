@@ -868,6 +868,11 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     """
     session_id = int(manifest["session_id"])
     worker_id = int(manifest["worker_id"])
+    label = f"remote worker_id={worker_id}"
+    if "mpi_worker_path" in manifest:
+        label += f" path={manifest['mpi_worker_path']}"
+        if manifest.get("device_ids"):
+            label += f" device={manifest['device_ids'][0]}"
     dispatch_registry: dict[bytes, Callable[..., Any]] = dict(manifest_dispatch_registry or {})
     prepared_dispatcher: dict[bytes, Callable[..., Any]] = {}
     prepared_inner: dict[tuple[CallableKind, bytes], Any] = {}
@@ -1592,7 +1597,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         control_name,
                         control_version,
                         _REMOTE_DEVICE_LEASE_RETRY if isinstance(exc, _DeviceLeaseReplyPending) else 1,
-                        _format_remote_error(f"remote worker_id={worker_id} control sequence={header.sequence}", exc),
+                        _format_remote_error(f"{label} control sequence={header.sequence}", exc),
                     )
                 continue
             if header.frame_type != FrameType.TASK:
@@ -1696,7 +1701,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     header.sequence,
                     1,
                     _format_remote_error(
-                        f"remote worker_id={worker_id} hashid={frame.payload[:32].hex()} sequence={header.sequence}",
+                        f"{label} hashid={frame.payload[:32].hex()} sequence={header.sequence}",
                         exc,
                     ),
                 )

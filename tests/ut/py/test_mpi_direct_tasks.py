@@ -213,8 +213,32 @@ def test_observer_reports_unknown_when_the_mpi_session_has_ended():
     assert replies == [{"task_id": 8, "status": "unknown", "uncertain": True}]
 
 
-@pytest.mark.parametrize("remote", [False, True])
-def test_busy_local_subworker_keeps_its_next_task_ready(tmp_path, remote):
+def test_a5_mpi_host_failure_identifies_the_target(require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    deployment = {"children": [{"device_ids": [0]}, {"role": "subworker"}]}
+    with Worker(level=4, platform="a5sim", runtime="host_build_graph", deployment=deployment) as worker:
+        handle = worker.register(transfer, workers=[1])
+        worker.init()
+        done = TaskCompletion()
+
+        def run(orch, _args, _config):
+            orch.submit_sub(handle, task_args({"fail": True}), worker=1, completion=done)
+            done.wait(10)
+
+        with pytest.raises(RuntimeError, match=r"(?s)worker_id=1 rank=\d+ host=.*communication task failed"):
+            worker.run(run)
+        assert done.done
+
+
+@pytest.mark.parametrize(
+    ("remote", "platform", "runtime"),
+    [
+        (False, "a2a3sim", "tensormap_and_ringbuffer"),
+        (True, "a2a3sim", "tensormap_and_ringbuffer"),
+        (True, "a5sim", "host_build_graph"),
+    ],
+)
+def test_busy_local_subworker_keeps_its_next_task_ready(tmp_path, remote, platform, runtime):
     if remote:
         pytest.importorskip("mpi4py")
         if not (shutil.which("mpirun") or shutil.which("mpiexec")):
@@ -225,7 +249,7 @@ def test_busy_local_subworker_keeps_its_next_task_ready(tmp_path, remote):
     for path in (gate, entered):
         os.mkfifo(path)
     with (
-        Worker(level=4, platform="a2a3sim", num_sub_workers=2, deployment=deployment) as worker,
+        Worker(level=4, platform=platform, runtime=runtime, num_sub_workers=2, deployment=deployment) as worker,
         os.fdopen(os.open(gate, os.O_RDWR | os.O_NONBLOCK), "wb", buffering=0) as release,
         os.fdopen(os.open(entered, os.O_RDWR | os.O_NONBLOCK), "rb", buffering=0) as started,
     ):
@@ -255,7 +279,7 @@ def test_busy_local_subworker_keeps_its_next_task_ready(tmp_path, remote):
                 following = submit(first, "following", 9, after=str(tmp_path / "slow"))
                 fast = submit(first + 1, "fast", 7, fn=fast_handle)
                 assert fast.wait(5) and json.loads((tmp_path / "fast").read_text()) == 7
-                assert not slow.done
+                assert not slow.wait(0) and not slow.done
                 if remote:
                     assert submit(1, "remote", 11).wait(5)
                     assert json.loads((tmp_path / "remote").read_text()) == 11

@@ -42,7 +42,7 @@ from .mpi_direct_topology import (
     MpiDirectExecutorSpec,
     MpiDirectTopology,
     load_runtime_manifest_data,
-    supports_a3_direct_mpi,
+    supports_direct_mpi,
 )
 from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_BYTES
 
@@ -886,6 +886,7 @@ def _run_subworker_executor(  # noqa: PLR0912, PLR0915 -- tasks, control, and sh
     identities: dict[bytes, int] = {}
     references: dict[bytes, int] = {}
     manifest = {"session_id": session_id, "worker_id": spec.worker_id}
+    label = f"MPI SubWorker worker_id={spec.worker_id} rank={spec.rank} host={spec.host}"
     failures = []
     try:
         hello = HelloPayload(session_id, spec.worker_id, PROTOCOL_VERSION, spec.comm_profile, 0, ReadyState.READY)
@@ -914,7 +915,7 @@ def _run_subworker_executor(  # noqa: PLR0912, PLR0915 -- tasks, control, and sh
                             context="MPI SubWorker",
                         )
                 except Exception as exc:  # noqa: BLE001
-                    error = _format_remote_error("MPI SubWorker control", exc)
+                    error = _format_remote_error(f"{label} control sequence={header.sequence}", exc)
                 _control_reply(
                     conn,
                     manifest,
@@ -934,7 +935,7 @@ def _run_subworker_executor(  # noqa: PLR0912, PLR0915 -- tasks, control, and sh
                 function = registry[identities[task.callable_digest]]
                 host_writeback = _execute_subworker_task(function, task.args)
             except Exception as exc:  # noqa: BLE001
-                error = _format_remote_error("MPI SubWorker", exc)
+                error = _format_remote_error(f"{label} sequence={header.sequence}", exc)
             send_frame(
                 conn,
                 FrameHeader(FrameType.COMPLETION, session_id, spec.worker_id, header.sequence),
@@ -1007,7 +1008,7 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
                 kwargs["task_scope"] = cast("Callable[[Any], contextlib.AbstractContextManager[Any]]", task_scope)
         if hook_state is not None:
             kwargs["task_completed"] = getattr(hook_state, "task_completed", None)
-        if spec.level == 2 and supports_a3_direct_mpi(spec.platform, spec.runtime):
+        if spec.level == 2 and supports_direct_mpi(spec.platform, spec.runtime):
             kwargs["run_task"] = channel.run_l2_task
         _run_command_loop(cast(socket.socket, channel), manifest, worker, inner_handles, dispatch_registry, **kwargs)
     except BaseException as exc:  # noqa: BLE001
@@ -1151,6 +1152,7 @@ def _create_rank_worker(topology: MpiDirectTopology, spec: MpiDirectExecutorSpec
     )
     return Worker(
         level=spec.level,
+        disable_pgo=spec.disable_pgo,
         collect_across_runs=spec.collect_across_runs,
         enable_sdma=spec.enable_sdma,
         platform=spec.platform,

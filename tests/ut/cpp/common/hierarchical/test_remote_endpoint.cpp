@@ -610,10 +610,10 @@ TEST(RemoteEndpoint, TaskDispatchUsesProgressSubmissionAndPolling) {
     ring.shutdown();
 }
 
-class MpiHostStaging : public testing::TestWithParam<WorkerEndpointKind> {};
+class MpiHostStaging : public testing::TestWithParam<std::pair<WorkerEndpointKind, bool>> {};
 
 TEST_P(MpiHostStaging, StagesHostInputAndValidatesWritebackBeforeCompletion) {
-    const auto kind = GetParam();
+    const auto [kind, hbg_chip] = GetParam();
     for (const bool valid_reply : {true, false}) {
         Ring ring;
         ring.init(1ULL << 20);
@@ -637,18 +637,22 @@ TEST_P(MpiHostStaging, StagesHostInputAndValidatesWritebackBeforeCompletion) {
         ref.dtype = DataType::UINT8;
         TaskArgs args;
         const bool is_l3 = kind == WorkerEndpointKind::REMOTE_L3;
-        args.add_tensor(ref, TensorArgType::INOUT, is_l3 ? TensorTransfer::NONE : TensorTransfer::H2D);
+        const auto transfer = is_l3 || hbg_chip ? TensorTransfer::NONE : TensorTransfer::H2D;
+        // At L2 the chip signature determines writeback even with a weaker DAG tag.
+        args.add_tensor(ref, hbg_chip ? TensorArgType::INPUT : TensorArgType::INOUT, transfer);
         TaskSlot slot = make_slot(ring, args);
         if (kind == WorkerEndpointKind::REMOTE_L2) {
-            ring.slot_state(slot)->remote_sidecar.host_directions = {ArgDirection::INOUT};
+            auto &sidecar = ring.slot_state(slot)->remote_sidecar;
+            sidecar.host_directions = {ArgDirection::INOUT};
+            if (hbg_chip) {
+                EXPECT_THROW(remote_l3::plan_host_staging(args, sidecar), std::invalid_argument);
+            }
         }
 
         auto *transport = new FakeRemoteTransport();
         transport->progress_polls_before_ready = 1;
         transport->next_host_writeback = valid_reply ? std::vector<uint8_t>{9, 10} : std::vector<uint8_t>{9};
-        RemoteL3Endpoint endpoint(
-            3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), kind, kind == WorkerEndpointKind::REMOTE_L3
-        );
+        RemoteL3Endpoint endpoint(3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), kind, is_l3, hbg_chip);
         storage[1] = 4;
         storage[2] = 7;
         WorkerDispatch dispatch;
@@ -659,7 +663,7 @@ TEST_P(MpiHostStaging, StagesHostInputAndValidatesWritebackBeforeCompletion) {
         auto task = remote_l3::decode_task_payload(frame.payload.data(), frame.payload.size());
         EXPECT_EQ(task.args.inline_payload, (std::vector<uint8_t>{4, 7}));
         EXPECT_EQ(task.args.tensors[0].buffer.backend_kind, static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR));
-        const uint64_t expected_flags = is_l3 ? (1u | (1u << 1) | (2u << 4)) : 1u;
+        const uint64_t expected_flags = is_l3 || hbg_chip ? (1u | (1u << 1) | (2u << 4)) : 1u;
         EXPECT_EQ(task.args.remote_desc[0].desc.flags, expected_flags);
         EXPECT_EQ(task.args.tensors[0].byte_offset, 0u);
 
@@ -679,7 +683,11 @@ TEST_P(MpiHostStaging, StagesHostInputAndValidatesWritebackBeforeCompletion) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    DirectMpi, MpiHostStaging, testing::Values(WorkerEndpointKind::REMOTE_L2, WorkerEndpointKind::REMOTE_L3)
+    DirectMpi, MpiHostStaging,
+    testing::Values(
+        std::make_pair(WorkerEndpointKind::REMOTE_L2, false), std::make_pair(WorkerEndpointKind::REMOTE_L2, true),
+        std::make_pair(WorkerEndpointKind::REMOTE_L3, false)
+    )
 );
 
 TEST(RemoteEndpoint, CancelAddressesOnlyItsOutstandingTaskAndDoesNotCompleteIt) {

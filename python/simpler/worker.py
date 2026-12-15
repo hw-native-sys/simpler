@@ -1122,6 +1122,8 @@ def _validate_global_comm_capability(label: str, platform: str, comm_profile: st
     the rule from here, so a new L3 launch path cannot admit a combination the
     others reject.
     """
+    if comm_profile == "mpi":
+        raise ValueError(f"{label} does not support global communication domains over Direct MPI")
     if comm_profile not in GLOBAL_DOMAIN_PROFILE_IDS:
         raise ValueError(f"{label}.comm_profile {comm_profile!r} is not supported")
     if comm_profile == GLOBAL_DOMAIN_PROFILE_A3_FABRIC:
@@ -6656,7 +6658,7 @@ class Worker:
 
     level=2: wraps the C++ ChipWorker (one NPU device).
     level=3: starts L2 workers in init() from device_ids and optional device_ips.
-             Standalone A3 tensor-ring device workers default to Direct MPI. A3
+             Standalone A3 tensor-ring device workers default to Direct MPI. A3 and A5
              host-built graph and CPU-only L3 workers can opt in with l2_transport="mpi".
     level=4+: wraps the C++ Worker composite with Worker(level-1)×N as
               NEXT_LEVEL children + SubWorker×M. Children are added via
@@ -6708,7 +6710,10 @@ class Worker:
             raise ValueError("deployment declares the complete placement for a level 4 Worker")
         self._l4_mpi_deployment = (
             build_l4_mpi_topology(
-                deployment, num_sub_workers=config.get("num_sub_workers", 0), platform=config.get("platform")
+                deployment,
+                num_sub_workers=config.get("num_sub_workers", 0),
+                platform=config.get("platform"),
+                runtime=config.get("runtime"),
             )
             if deployment is not None
             else None
@@ -7065,6 +7070,7 @@ class Worker:
             )
         config = self._config.copy()
         config.setdefault("startup_timeout_s", self._startup_timeout_s)
+        config["disable_pgo"] = self._disable_pgo
         launch_options = {} if self._l4_mpi_deployment is None else {"l4_deployment": self._l4_mpi_deployment}
         launch = _WorkerMpiLaunch(
             config, controller_host, device_ips, python_executable=python_executable, **launch_options
@@ -11162,7 +11168,7 @@ class Worker:
         # refused while nothing has been committed, rather than inside a child that has already
         # begun building pools.
         chip_pipeline_depth_request = self._requested_chip_pipeline_depth()
-        global_nodes = self._resolved_global_nodes() if self.level >= 4 else {}
+        global_nodes = self._resolved_global_nodes() if self.level >= 4 and self._mpi_direct_session is None else {}
 
         # Freeze the startup registry snapshot. init() already holds the epoch in
         # the INITIALIZING state, so a concurrent register/unregister is blocked

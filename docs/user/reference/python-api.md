@@ -72,11 +72,36 @@ Buffers remain available for resident data.
 
 Automatic deployment uses Linux and matching MPICH, mpi4py, and native MPI
 support. Call the first MPI Worker's `init()` on the application main thread.
-The declared children use `a2a3` or `a2a3sim` with
-`tensormap_and_ringbuffer` or `host_build_graph`. Use a reachable controller
-address for a multi-host job. A standalone A2/A3 `host_build_graph` Worker
-uses the local transport by default. To select Direct MPI, construct it with
+Use a reachable controller address for a multi-host job. Automatic L4
+deployment supports `a2a3` and `a2a3sim` with `tensormap_and_ringbuffer` or `host_build_graph`,
+and `a5` and `a5sim` with `host_build_graph`. A standalone A2/A3
+`host_build_graph` Worker uses the local transport by default. To select
+Direct MPI, construct it with
 `Worker(level=3, platform="a2a3", runtime="host_build_graph", device_ids=[0], l2_transport="mpi")`.
+
+L3 children inherit the parent's platform and runtime unless specified. An explicit child platform
+must match an explicit parent platform. Set `disable_pgo=True` on an A5 HBG
+L3 child to disable Calendar PGO on its devices. Host children run Python
+and own no devices.
+
+### A5 Direct MPI computation
+
+```python
+with Worker(level=3, platform="a5", runtime="host_build_graph",
+            device_ids=[3, 1], l2_transport="mpi", disable_pgo=True) as worker:
+    chip = worker.register(compiled_program)
+    worker.init()
+    # In an orchestration callback, worker=0 targets local device 3.
+    worker.run(dispatch)
+```
+
+The standalone A5 default remains mailbox. Explicit Direct MPI uses the
+`mpi` compute profile on hardware and `sim` in simulation. This route
+does not provide an A5 global communication domain or Fabric exports.
+Use `submit_next_level` for a named child and `submit_next_level_group`
+for a batch of L2 arguments in logical worker order. Keep large inputs
+resident on the owning L2 with `device_memory(worker_id=...)`.
+See the [runnable L3 and L4 examples](../../../examples/workers/l4/direct_mpi_tasks/README.md#a5-host-build-graph).
 
 ### Lifecycle
 

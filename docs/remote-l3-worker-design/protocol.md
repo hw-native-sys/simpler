@@ -154,8 +154,11 @@ TASK frames carry the raw digest from the submitted parent-facing
 `CallableHandle.hashid`. Parent-side dependency inference has already consumed
 `TaskArgs` tags. For a staged Host argument sent to a nested Direct MPI L3,
 `HOST_INLINE_L3_ARGS` also carries the tag so the receiver can restore it for
-inner orchestration.
-A same-host Direct MPI CPU SubWorker uses the standard TASK payload with inline
+inner orchestration. An A5 HBG L2 can also receive this metadata for a
+staged `HOST/NONE` control tensor. The sender derives its access direction
+from the chip signature. The receiving process materializes a local Host
+view for graph construction. The ordinary H2D path is unchanged.
+A Direct MPI CPU SubWorker uses the standard TASK payload with inline
 Host staging. The parent Scheduler copies readable views at dispatch, once
 their dependencies are ready. Views of the same backing share one staged byte
 range and keep their byte offsets. On success, the completion carries writable
@@ -298,7 +301,7 @@ Rules:
   that bits 2–3 carry `TensorTransfer` (`NONE` or `H2D`) and bits 4–6 carry
   `TensorArgType`. The receiving L3 advertises this support in HELLO and
   restores both values before invoking its orchestration.
-  A Direct MPI A2/A3 `host_build_graph` L2 also accepts this metadata with
+  A Direct MPI A2/A3 or A5 `host_build_graph` L2 also accepts this metadata with
   `NONE` so its Host graph can read a staged control tensor. The CHIP
   signature supplies the copy direction and the corresponding wire tag.
 - For non-`HOST_INLINE` descriptors, `inline_payload_len` must be zero.

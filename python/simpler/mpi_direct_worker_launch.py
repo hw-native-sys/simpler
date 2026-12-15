@@ -35,7 +35,7 @@ from .mpi_direct_runtime import (
     _make_hub,
     _native_progress_type,
 )
-from .mpi_direct_topology import MpiDirectTopology, _normalize_device_ips, build_l3_mpi_topology, supports_a3_direct_mpi
+from .mpi_direct_topology import MpiDirectTopology, _normalize_device_ips, build_l3_mpi_topology, mpi_compute_profile
 
 _T = TypeVar("_T")
 _mpi: Any = None
@@ -166,6 +166,17 @@ class _WorkerMpiLaunch:
             if l4_deployment is None
             else dict(l4_deployment)
         )
+        profile = deployment.get("controller_comm_profile")
+        if profile is not None and config.get("comm_profile", profile) != profile:
+            raise ValueError("Worker.comm_profile does not match the MPI deployment platform")
+        if l4_deployment is None:
+            config.update(
+                platform=deployment["controller_platform"],
+                runtime=deployment["controller_runtime"],
+                comm_profile=profile,
+                device_ids=(),
+                global_device_ranks=(),
+            )
         if "startup_timeout_s" in config:
             deployment["startup_timeout_s"] = config["startup_timeout_s"]
         if "remote_session_timeout_s" in config:
@@ -193,13 +204,7 @@ class _WorkerMpiLaunch:
         host, placement = _resolve_device_placement(config.get("device_ids", ()), device_ips, controller_host)
         platform = config.get("platform", "a2a3")
         runtime = config.get("runtime", "tensormap_and_ringbuffer")
-        if not supports_a3_direct_mpi(platform, runtime):
-            raise ValueError(
-                "automatic MPI launch requires a2a3 or a2a3sim with a tensor-map or host-built graph runtime"
-            )
-        profile = "sim" if platform == "a2a3sim" else "a3-fabric-v1"
-        if config.get("comm_profile", profile) != profile:
-            raise ValueError("Worker.comm_profile does not match the MPI deployment platform")
+        profile = mpi_compute_profile(platform, runtime)
         deployment = build_l3_mpi_topology(
             host,
             placement,
@@ -209,14 +214,13 @@ class _WorkerMpiLaunch:
             global_device_ranks=tuple(config.get("global_device_ranks", ())),
             num_sub_workers=config.get("num_sub_workers", 0),
         )
-        if config.get("enable_sdma", False):
-            for executor in deployment["executor_ranks"]:
-                if executor["level"] == 2:
-                    executor["enable_sdma"] = True
+        for executor in deployment["executor_ranks"]:
+            if executor["level"] == 2:
+                executor["enable_sdma"] = config.get("enable_sdma", False)
+                executor["disable_pgo"] = config.get("disable_pgo", False)
         if config.get("collect_across_runs", False):
             for executor in deployment["executor_ranks"]:
                 executor["collect_across_runs"] = True
-        config.update(platform=platform, runtime=runtime, comm_profile=profile, device_ids=(), global_device_ranks=())
         return deployment
 
     def set_prewarm_config(self, config) -> None:
