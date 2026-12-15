@@ -252,6 +252,28 @@ def test_explicit_subworker_ids_route_scoped_and_unrestricted_calls(tmp_path, le
         worker.unregister(pair)
 
 
+@pytest.mark.direct_mpi
+def test_a5_mpi_host_failure_identifies_the_target(require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    deployment = {"children": [{"device_ids": [0]}]}
+    with Worker(
+        level=4, platform="a5sim", runtime="host_build_graph", deployment=deployment, subworker_ids=[17]
+    ) as worker:
+        handle = worker.register(transfer, workers=[17])
+        worker.init()
+        done = TaskCompletion()
+
+        def run(orch, _args, _config):
+            orch.submit_sub(handle, task_args({"fail": True}), worker=17, completion=done)
+            done.wait(10)
+
+        with pytest.raises(
+            RuntimeError, match=r"(?s)worker_id=17 rank=\d+ host=\S+ sequence=\d+.*communication task failed"
+        ):
+            worker.run(run)
+        assert done.done
+
+
 @pytest.mark.parametrize("remote", [False, True])
 def test_busy_local_subworker_keeps_its_next_task_ready(tmp_path, remote):
     if remote:

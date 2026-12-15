@@ -481,6 +481,8 @@ def _rank_settings(topology: MpiDirectTopology, spec: MpiDirectExecutorSpec | No
         "remote_session_timeout_s": topology.session_timeout_s,
         "collect_across_runs": spec.collect_across_runs if spec else topology.collect_across_runs,
     }
+    if (spec.level if spec else topology.controller_level) in (2, 3):
+        settings["disable_pgo"] = topology.controller_disable_pgo
     if spec or topology.controller_platform:
         settings.update(
             platform=spec.platform if spec else topology.controller_platform,
@@ -1109,6 +1111,7 @@ def _run_subworker_executor(  # noqa: PLR0912, PLR0915 -- tasks, control, and sh
     identities: dict[bytes, int] = {}
     references: dict[bytes, int] = {}
     manifest = {"session_id": session_id, "worker_id": spec.worker_id}
+    label = f"MPI SubWorker worker_id={spec.public_worker_id} rank={spec.rank} host={spec.host}"
     failures = []
     try:
         hello = HelloPayload(session_id, spec.worker_id, PROTOCOL_VERSION, spec.comm_profile, 0, ReadyState.READY)
@@ -1137,7 +1140,7 @@ def _run_subworker_executor(  # noqa: PLR0912, PLR0915 -- tasks, control, and sh
                             context="MPI SubWorker",
                         )
                 except Exception as exc:  # noqa: BLE001
-                    error = _format_remote_error("MPI SubWorker control", exc)
+                    error = _format_remote_error(f"{label} control sequence={header.sequence}", exc)
                 _control_reply(
                     conn,
                     manifest,
@@ -1157,7 +1160,7 @@ def _run_subworker_executor(  # noqa: PLR0912, PLR0915 -- tasks, control, and sh
                 function = registry[identities[task.callable_digest]]
                 host_writeback = _execute_subworker_task(function, task.args)
             except Exception as exc:  # noqa: BLE001
-                error = _format_remote_error("MPI SubWorker", exc)
+                error = _format_remote_error(f"{label} sequence={header.sequence}", exc)
             conn.send_frame(
                 FrameHeader(FrameType.COMPLETION, session_id, spec.worker_id, header.sequence),
                 encode_completion(header.sequence, int(bool(error)), error, host_writeback),

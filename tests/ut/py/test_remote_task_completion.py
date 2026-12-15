@@ -139,7 +139,10 @@ def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal, protected):
 
     def run():
         remote_l3_session._run_command_loop(
-            conn, {"session_id": 1, "worker_id": 3}, worker, {(CallableKind.CHIP_CALLABLE, digest): Mock()}
+            conn,
+            {"session_id": 1, "worker_id": 3, "mpi_worker_path": "L4/L3[1]/L2[3]", "device_ids": [5]},
+            worker,
+            {(CallableKind.CHIP_CALLABLE, digest): Mock()},
         )
 
     if fatal and not protected:
@@ -153,6 +156,7 @@ def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal, protected):
         worker._close_framework.assert_not_called()
         assert received == [FrameType.TASK, FrameType.TASK, FrameType.SHUTDOWN]
         assert [struct.unpack_from("<Qi", reply.payload)[1] for reply in replies[1:]] == [1, int(fatal)]
+        assert b"path=L4/L3[1]/L2[3] device=5" in replies[1].payload
         if protected:
             assert b"device execution failed" in replies[1].payload
             assert b"task admission is closed" in replies[2].payload

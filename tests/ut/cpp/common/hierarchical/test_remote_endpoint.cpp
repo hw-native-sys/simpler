@@ -719,7 +719,8 @@ TEST(RemoteEndpoint, StridedHostControlCopiesOnlyElementsAcrossChunkBoundary) {
         tensor.shapes[0] = (bytes + 1) / 2;
         tensor.strides[0] = 2;
         TaskArgs args;
-        args.add_tensor(tensor, TensorArgType::INOUT, TensorTransfer::NONE);
+        // HBG writeback follows the chip signature even when the DAG only declares a read.
+        args.add_tensor(tensor, TensorArgType::INPUT, TensorTransfer::NONE);
         auto slot = make_slot(ring, args);
         ring.slot_state(slot)->remote_sidecar.host_directions = {ArgDirection::INOUT};
         auto *transport = new FakeRemoteTransport();

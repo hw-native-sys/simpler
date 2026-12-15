@@ -246,7 +246,7 @@ copy it before submitting the next call. The caller retains host backing through
 completion; argument registration does not transfer its ownership.
 
 [Remote protocol v13](direct-mpi/protocol.md#task-payload) represents location defaults and carries transfer metadata
-for staged Host tensors on declarative L4-to-L3 endpoints and A2/A3 `host_build_graph`
+for staged Host tensors on declarative L4-to-L3 endpoints and A2/A3 or A5 `host_build_graph`
 L2 Direct MPI endpoints. The encoder rejects requests the selected endpoint cannot represent.
 The 72-byte `ChipTensor` uses byte 70 for the request. Local endpoints must use the same build, as for every
 existing layout change. ChipTensor remains a transitional materialized ABI carrier,

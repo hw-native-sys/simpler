@@ -66,8 +66,9 @@ That rank imports `my_app:dispatch` and runs it with its own orchestrator.
 Its chip has local worker ID 0. MPI groups ranks by host, so always use
 the logical worker ID for submission.
 
-On Linux, A2/A3 supports Direct MPI with `tensormap_and_ringbuffer`
-and `host_build_graph`. A5 and A5Sim support only `tensormap_and_ringbuffer`.
+On Linux, A2/A3, A5 and their simulators support Direct MPI with
+`tensormap_and_ringbuffer` and `host_build_graph`. Standalone A5 and A5Sim
+L3 workers default to mailbox. Set `l2_transport="mpi"` to opt in.
 For standalone L3 and L4 Direct MPI, omit `comm_profile` or set it to
 `"a5-fabric-v1"` on A5 hardware and `"sim"` on A5Sim. Worker construction
 rejects a mismatch even when L4 infers the platform from its children.

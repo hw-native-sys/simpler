@@ -188,6 +188,8 @@ def test_nested_deferred_notify_classifies_host_soc(tmp_path, monkeypatch, model
         ("a2a3sim", "host_build_graph", "sim"),
         ("a5", "tensormap_and_ringbuffer", "a5-fabric-v1"),
         ("a5sim", "tensormap_and_ringbuffer", "sim"),
+        ("a5", "host_build_graph", "a5-fabric-v1"),
+        ("a5sim", "host_build_graph", "sim"),
     ],
 )
 def test_l4_deployment_declares_callable_targets_before_init(platform, runtime, profile):
@@ -259,8 +261,8 @@ def test_l4_mpi_places_l2_children_across_hosts(platform):
 @pytest.mark.parametrize(
     ("parent", "children", "message"),
     [
-        ("a5", [{"device_ids": [0], "runtime": "host_build_graph"}], "tensormap_and_ringbuffer"),
-        ("a5sim", [{"device_ids": [0], "runtime": "host_build_graph"}], "tensormap_and_ringbuffer"),
+        ("a5", [{"device_ids": [0], "runtime": "invalid"}], "runtime"),
+        ("a5sim", [{"device_ids": [0], "runtime": "invalid"}], "runtime"),
         ("a5", [{"device_ids": [0], "platform": "a2a3"}], "platform"),
         ("a5", [{"device_ids": [0]}, {"role": "subworker", "platform": "a2a3"}], "platform"),
         (None, [{"device_ids": [0], "platform": "a5"}, {"device_ids": [1]}], "platform"),
@@ -276,8 +278,8 @@ def test_l4_mpi_rejects_unsupported_a5_placements(parent, children, message):
 @pytest.mark.parametrize("parent", ["a5", None])
 def test_l4_mpi_rejects_unsupported_a5_controller_runtime(parent):
     deployment = {"children": [{"device_ids": [0], "platform": "a5"}]}
-    with pytest.raises(ValueError, match="tensormap_and_ringbuffer"):
-        Worker(level=4, platform=parent, deployment=deployment, runtime="host_build_graph")
+    with pytest.raises(ValueError, match="runtime"):
+        Worker(level=4, platform=parent, deployment=deployment, runtime="invalid")
 
 
 def test_direct_mpi_profiles_without_native_extension():
@@ -1641,10 +1643,98 @@ def test_standalone_worker_forwards_rank_python_to_supervisor(monkeypatch):
 
 
 @pytest.mark.parametrize("platform", ["a5", "a5sim"])
-def test_a5_tmr_keeps_mailbox_by_default(platform):
-    with Worker(level=3, platform=platform, device_ids=[0]) as worker:
+@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+def test_a5_keeps_mailbox_by_default(platform, runtime):
+    with Worker(level=3, platform=platform, device_ids=[0], runtime=runtime) as worker:
         assert not worker._use_default_l3_mpi
         assert worker._owned_mpi_launch is None
+
+
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+def test_l4_runtime_defaults_preserve_per_child_overrides(platform):
+    tmr = "tensormap_and_ringbuffer"
+    deployment = {"children": [{"device_ids": [0], "runtime": tmr}, {"device_ids": [1]}]}
+    with Worker(level=4, platform=platform, runtime="host_build_graph", deployment=deployment) as worker:
+        assert worker._owned_mpi_launch is not None
+        topology = worker._owned_mpi_launch.topology
+        first, second = topology.children_of(0)
+        assert first.runtime == tmr
+        assert second.runtime == ("host_build_graph" if platform == "a5sim" else tmr)
+        for child in (first, second):
+            (chip,) = topology.children_of(child.rank)
+            assert chip.runtime == child.runtime
+        if platform == "a5sim":
+            chip_fn = ChipCallable.build(signature=[], func_name="dispatch", binary=b"\0", children=[])
+            with pytest.raises(RuntimeError, match="heterogeneous chip child contexts"):
+                worker.register(chip_fn)
+
+
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+def test_a5_direct_hbg_tree(platform):
+    local, peer = "192.0.2.1", "192.0.2.2"
+    with Worker(
+        level=4,
+        platform=platform,
+        runtime="host_build_graph",
+        deployment={
+            "controller_host": local,
+            "children": [
+                {"host": peer, "device_ids": [3, 1]},
+                {"device_ids": [3]},
+                {"role": "subworker", "host": peer},
+            ],
+        },
+        num_sub_workers=1,
+    ) as worker:
+        assert worker._owned_mpi_launch is not None
+        topology = worker._owned_mpi_launch.topology
+        assert load_runtime_manifest_data(topology.runtime_manifest(7)) == (topology, 7)
+        profile = "a5-fabric-v1" if platform == "a5" else "sim"
+        assert (topology.controller_runtime, topology.controller_comm_profile) == ("host_build_graph", profile)
+        remote, here, host, extra = topology.children_of(0)
+        assert not topology.controller_disable_pgo
+        manifest = topology.runtime_manifest(7)
+        manifest["executor_ranks"][topology.children_of(remote.rank)[0].rank - 1]["disable_pgo"] = True
+        with pytest.raises(ValueError, match="disable_pgo"):
+            load_runtime_manifest_data(manifest)
+        assert remote.rank > here.rank
+        assert topology.device_members(remote) == ((3, peer, 0), (1, peer, 1))
+        assert topology.device_members(here) == ((3, local, 2),)
+        assert [(s.worker_id, s.host) for s in (host, extra)] == [(2, peer), (3, local)]
+        assert all(s.platform == platform for s in topology.executors)
+        for spec in topology.executors:
+            if spec.level:
+                assert (spec.runtime, spec.comm_profile) == ("host_build_graph", profile)
+            else:
+                assert spec.runtime == "python" and not spec.device_ids
+
+
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+def test_a5_hbg_mpi_forwards_pgo_only_to_chips(platform):
+    with Worker(
+        level=3,
+        platform=platform,
+        runtime="host_build_graph",
+        device_ids=[4, 0],
+        disable_pgo=True,
+        l2_transport="mpi",
+        subworker_ids=[17],
+    ) as worker:
+        assert worker._owned_mpi_launch is not None
+        chips = worker._mpi_direct_worker_specs
+        assert [(s.worker_id, s.device_ids) for s in chips] == [(0, (4,)), (1, (0,))]
+        topology = worker._owned_mpi_launch.topology
+        manifest = topology.runtime_manifest(7)
+        parsed, _ = load_runtime_manifest_data(manifest)
+        assert parsed.controller_disable_pgo
+        for chip in chips:
+            with runtime_mod._create_rank_worker(parsed, chip) as child:
+                assert child._disable_pgo
+        (host,) = worker._mpi_subworker_specs
+        assert host.public_worker_id == 17
+        manifest["executor_ranks"][0]["disable_pgo"] = False
+        with pytest.raises(ValueError, match="disable_pgo"):
+            load_runtime_manifest_data(manifest)
 
 
 @pytest.mark.parametrize("platform", ["a5", "a5sim"])
@@ -1699,8 +1789,8 @@ def test_a5_mpi_placement_keeps_device_identity_local_to_each_host(platform):
 @pytest.mark.parametrize(
     ("options", "message"),
     [
-        ({"runtime": "host_build_graph"}, "tensormap_and_ringbuffer"),
-        ({"runtime": "host_build_graph", "num_sub_workers": 1}, "tensormap_and_ringbuffer"),
+        ({"runtime": "invalid"}, "runtime"),
+        ({"runtime": "invalid", "num_sub_workers": 1}, "runtime"),
     ],
 )
 def test_a5_mpi_rejects_unsupported_options_before_launch(platform, options, message):

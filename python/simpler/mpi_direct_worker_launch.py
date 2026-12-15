@@ -200,10 +200,7 @@ class _WorkerMpiLaunch:
         platform = config.get("platform", "a2a3")
         runtime = config.get("runtime", "tensormap_and_ringbuffer")
         if not supports_direct_mpi(platform, runtime):
-            raise ValueError(
-                "automatic MPI launch requires A2/A3 with a tensor-map or host-built graph runtime "
-                "or A5 with tensormap_and_ringbuffer"
-            )
+            raise ValueError(f"unsupported Direct MPI platform {platform!r} with runtime {runtime!r}")
         profile = direct_mpi_comm_profile(platform, config)
         deployment = build_l3_mpi_topology(
             host,
@@ -215,6 +212,7 @@ class _WorkerMpiLaunch:
             num_sub_workers=0 if subworkers else config.get("num_sub_workers", 0),
             subworkers=resolved_subworkers,
         )
+        deployment["controller_disable_pgo"] = config.get("disable_pgo", False)
         if config.get("collect_across_runs", False):
             for executor in deployment["executor_ranks"]:
                 executor["collect_across_runs"] = True

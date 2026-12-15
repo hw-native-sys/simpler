@@ -6497,7 +6497,7 @@ class Worker:
              for local mailbox execution. On Linux, CPU-only L3 workers default
              to Direct MPI when the A2/A3 platform is explicitly selected and
              subworker_ids or a positive num_sub_workers is provided.
-             A5 tensor-ring workers default to mailbox and can opt in with
+             A5 tensor-ring and host-built graph workers default to mailbox and can opt in with
              l2_transport="mpi", device_ips or subworker_ips.
     level=4+: wraps the C++ Worker composite with Worker(level-1)×N as
               NEXT_LEVEL children + SubWorker×M. Children are added via
@@ -6542,7 +6542,7 @@ class Worker:
                 raise TypeError("WorkerSpec already declares level, device placement, SubWorkers and deployment")
             config["disable_pgo"] = disable_pgo
             plan, mode = resolve_launch_plan(spec, _adopt_canonical_collect_across_runs(config))
-            _validate_global_comm_capability("Worker", plan.settings["platform"], plan.settings["comm_profile"])
+            validate_global_comm_profile("Worker", plan.settings["platform"], plan.settings["comm_profile"])
             self._initialize_plan(plan, mode)
             return
         if spec is not None and level is not None:
@@ -6579,6 +6579,7 @@ class Worker:
                 num_sub_workers=config.get("num_sub_workers", 0),
                 subworkers=self._subworker_placement,
                 platform=config.get("platform"),
+                runtime=config.get("runtime", "tensormap_and_ringbuffer"),
             )
             if deployment is not None
             else None
@@ -6996,13 +6997,14 @@ class Worker:
     ) -> None:
         config = self._config.copy()
         config.setdefault("startup_timeout_s", self._startup_timeout_s)
+        config["disable_pgo"] = self._disable_pgo
         if self._mpi_deployment is not None:
             if self._worker_plan is not None:
                 config.update(device_ids=(), global_device_ranks=())
             platform = self._mpi_deployment["controller_platform"]
             if platform in ("a5", "a5sim"):
                 if not supports_direct_mpi(platform, config.get("runtime", "tensormap_and_ringbuffer")):
-                    raise ValueError("A5 Direct MPI requires tensormap_and_ringbuffer")
+                    raise ValueError("A5 Direct MPI requires runtime tensormap_and_ringbuffer or host_build_graph")
                 direct_mpi_comm_profile(platform, config)
         launch = _WorkerMpiLaunch(
             config,

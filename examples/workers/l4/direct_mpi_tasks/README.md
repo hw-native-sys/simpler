@@ -26,3 +26,42 @@ request's rank-1 communication task must finish before it releases that gate.
 Business ordering belongs to the client; L4 does not count chunks or gate Decode.
 Applications retain their buffer exports until communication completion is known;
 an unknown result requires reconciliation before releasing KV or Fabric windows.
+
+## A5 Host Build Graph
+
+Use the same MPI-enabled Simpler build, Python path, MPICH, mpi4py and A5
+runtime on every host. Run from the checkout root. Compile before requesting
+devices. For simulation, add `--platform a5sim` to both commands.
+
+```bash
+example=examples.workers.l4.direct_mpi_tasks.hbg
+python -m "$example" --compile --binary a5.bin
+```
+
+On shared servers run the platform precheck and each launch inside the
+corresponding device allocation. Substitute the granted IDs. For two hosts,
+start the MPICH proxy within the peer allocation. Only L4 reads the binary
+in a nested launch.
+
+```bash
+# One L3 with resident device buffers. Use --devices 0 for one chip.
+python -m "$example" --binary a5.bin --devices 0,1
+# Two local L3s take alternating entries from the device list.
+python -m "$example" --binary a5.bin --nested --devices 0,1
+# Two hosts with one chip each. Device IDs are local to each host.
+python -m "$example" --binary a5.bin --nested --controller "$LOCAL_IP" \
+    --peer "$PEER_IP" --devices 0 --peer-devices 0
+```
+
+The standalone L3 alternates targeted and group submissions on multiple
+devices. It disables Calendar PGO for diagnostics. Nested workers use the
+default policy and pass `outer_calendar_hash = 0` for this fixed graph.
+Each L3 reads the chip handle from `args.handle(0)` and forwards the inputs, output
+and Host control tensor. Every round checks all 4096 FP32 results against
+`2 * input + control + 4`.
+
+L4 places one Host SubWorker per chip after L3 workers 0 and 1. While Host 2
+waits on a FIFO, an independent task on Host 3 and one chip submission must
+finish. A dependent task on Host 3 must read Host 2's marker after release.
+The remaining rounds run with the gate open. These transfers use ordinary
+buffers and do not require Fabric or KV movement.

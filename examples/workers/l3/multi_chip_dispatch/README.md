@@ -197,12 +197,12 @@ and forwards its arguments to the corresponding Python interpreter.
 Standalone `a2a3` and `a2a3sim` Workers using
 `tensormap_and_ringbuffer` default to Direct MPI on Linux.
 Standalone `a5` and `a5sim` Workers use the mailbox by default. For an A5
-`tensormap_and_ringbuffer` Worker, set `l2_transport="mpi"` on one host or
+`tensormap_and_ringbuffer` or `host_build_graph` Worker, set `l2_transport="mpi"` on one host or
 pass `device_ips` or `subworker_ips` to place ranks across hosts.
 A5 Direct MPI supports ordinary device buffers and staged Host tensors.
 Onboard A5 also supports [exportable device buffers](../../../../docs/user/reference/python-api.md#shared-device-buffers).
 Fabric V2 requires a shared SuperPoD. IPC requires the same host and device.
-Global communication windows remain unavailable through A5 Direct MPI.
+A5 Direct MPI can map global Device windows across hosts in the same SuperPoD.
 As with the A5 mailbox,
 a peer failure can cancel a task before launch. Peer cancellation does not
 interrupt a kernel already running on an A5 device.
