@@ -390,6 +390,7 @@ public:
     CalendarPlanCache &operator=(const CalendarPlanCache &) = delete;
 
     size_t size() const { return buckets_[0].size() + buckets_[1].size() + buckets_[2].size(); }
+    bool empty() const { return size() == 0; }
     size_t size(CalendarKeyKind kind) const { return bucket(kind).size(); }
     size_t max_entries(CalendarKeyKind kind) const { return bucket(kind).max_entries(); }
     void set_max_entries(CalendarKeyKind kind, size_t limit) { bucket(kind).set_max_entries(limit); }
@@ -398,6 +399,13 @@ public:
     const SampledCalendar *find(const CalendarKey &key) const { return bucket(key).find(key); }
     SampledCalendar *find_and_touch(const CalendarKey &key) { return bucket(key).find_and_touch(key); }
     const SampledCalendar &at(const CalendarKey &key) const { return bucket(key).at(key); }
+
+    template <class OnEvict>
+    std::pair<SampledCalendar *, bool>
+    try_emplace_with_evict(CalendarKey key, OnEvict &&on_evict, SampledCalendar &&value) {
+        auto &target = bucket(key);
+        return target.try_emplace_with_evict(std::move(key), std::forward<OnEvict>(on_evict), std::move(value));
+    }
 
     std::pair<SampledCalendar *, bool> try_emplace(CalendarKey key, SampledCalendar &&value) {
         auto &target = bucket(key);
@@ -410,10 +418,18 @@ public:
 
     bool erase(const CalendarKey &key) { return bucket(key).erase(key); }
 
-    void erase_outer_signature(uint64_t signature_id) {
-        bucket(CalendarKeyKind::OUTER).erase_if([signature_id](const CalendarKey &key, const SampledCalendar &) {
-            return key.size() >= 2 && key[0] == static_cast<uint64_t>(CalendarKeyKind::OUTER) && key[1] == signature_id;
+    template <class OnEvict>
+    void erase_outer_signature(uint64_t signature_id, OnEvict &&on_evict) {
+        bucket(CalendarKeyKind::OUTER).erase_if([&](const CalendarKey &key, const SampledCalendar &entry) {
+            const bool match =
+                key.size() >= 2 && key[0] == static_cast<uint64_t>(CalendarKeyKind::OUTER) && key[1] == signature_id;
+            if (match && entry.plan != nullptr) on_evict(entry.plan.get());
+            return match;
         });
+    }
+
+    void erase_outer_signature(uint64_t signature_id) {
+        erase_outer_signature(signature_id, [](const CalendarPlan *) {});
     }
 
 private:
@@ -670,15 +686,85 @@ private:
     std::array<Partition, 3> partitions_;
 };
 
+struct RangeCalendarImage;
+
+struct CachedRangeCalendar {
+    struct PhaseTemplateKey {
+        const CalendarPlan *plan{nullptr};
+        CalendarKey shape;
+
+        bool operator==(const PhaseTemplateKey &other) const { return plan == other.plan && shape == other.shape; }
+        bool operator<(const PhaseTemplateKey &other) const {
+            return plan < other.plan || (plan == other.plan && shape < other.shape);
+        }
+    };
+    struct PhaseTemplate {
+        PhaseTemplateKey key;
+        // Non-owning reference to the CalendarPlan whose address is in key.plan.
+        // Prevents phase_templates from retaining rolled-back or replaced plans
+        // and rejects expired or reused plan addresses during lookup.
+        std::weak_ptr<const CalendarPlan> owner_plan;
+        range_calendar_detail::PreparedRangeTemplate prepared;
+    };
+    using Templates = std::map<PhaseTemplateKey, std::shared_ptr<const PhaseTemplate>>;
+
+    CalendarKey key;
+    // Pin selected plans for as long as their addresses remain in key and templates.
+    std::vector<std::shared_ptr<const CalendarPlan>> plans;
+    Templates templates;
+    std::shared_ptr<const RangeCalendarImage> image;
+};
+
+using CachedPhaseTemplate = CachedRangeCalendar::PhaseTemplate;
+
 struct CalendarCache {
+    static constexpr size_t max_range_images = 8;
+    static constexpr size_t max_phase_templates = 256;
     static constexpr size_t DEFAULT_MAX_OUTER_SIGNATURES = 128;
     static constexpr size_t DEFAULT_MAX_COHORT_SAMPLES = CalendarCohortSampleCache::DEFAULT_MAX_GRAPH_BUCKET;
     static constexpr size_t DEFAULT_MAX_ORDINARY_PLACEMENTS = 128;
     static constexpr size_t DEFAULT_MAX_COLLECTIVE_PLACEMENTS = 128;
 
+    using PhaseTemplatePool = std::vector<std::shared_ptr<const CachedPhaseTemplate>>;
     using CohortSampleStatus = CalendarCohortSampleCache::Status;
 
     std::mutex mutex;
+    // Most recently used first.
+    std::vector<std::shared_ptr<const CachedRangeCalendar>> range_images;
+    // Bounded MRU pool of immutable phase templates, decoupled from full-image
+    // admission. Storing shared_ptr<const CachedPhaseTemplate> keeps lock-held
+    // snapshots shallow (refcount copies only) and weak owner_plan avoids pinning
+    // rolled-back or replaced training plans.
+    PhaseTemplatePool phase_templates;
+
+    // Caller holds mutex.
+    void erase_cached_for_plan(const CalendarPlan *plan) {
+        phase_templates.erase(
+            std::remove_if(
+                phase_templates.begin(), phase_templates.end(),
+                [&](const std::shared_ptr<const CachedPhaseTemplate> &entry) {
+                    return entry == nullptr || entry->key.plan == plan || entry->owner_plan.expired();
+                }
+            ),
+            phase_templates.end()
+        );
+        range_images.erase(
+            std::remove_if(
+                range_images.begin(), range_images.end(),
+                [&](const std::shared_ptr<const CachedRangeCalendar> &entry) {
+                    if (entry == nullptr) return true;
+                    return std::any_of(
+                        entry->plans.begin(), entry->plans.end(),
+                        [&](const std::shared_ptr<const CalendarPlan> &pinned) {
+                            return pinned.get() == plan;
+                        }
+                    );
+                }
+            ),
+            range_images.end()
+        );
+    }
+
     // Monotonic ID prevents evicted outer signatures from colliding with plans
     // or collective placements still keyed by earlier signature IDs.
     uint64_t next_outer_signature_id{0};
@@ -725,7 +811,9 @@ struct CalendarCache {
                             return k.first == evicted_id;
                         }
                     );
-                    plans.erase_outer_signature(evicted_id);
+                    plans.erase_outer_signature(evicted_id, [&](const CalendarPlan *evicted_plan) {
+                        erase_cached_for_plan(evicted_plan);
+                    });
                     cohort_samples.erase_outer_signature(evicted_id);
                 },
                 id
@@ -861,6 +949,7 @@ struct CalendarTraining {
     uint32_t cluster_count{0};
     CalendarPhase phase;
     bool owns_training{false};
+    bool published_baseline{false};
     bool cache_prepared_prefix{false};
     bool retain_costs{false};
     std::optional<uint64_t> sample_group;
@@ -869,6 +958,7 @@ struct CalendarTraining {
         if (!owns_training) return;
         const std::scoped_lock lock(cache->mutex);
         cache->training.erase(key);
+        if (!published_baseline && baseline != nullptr) cache->erase_cached_for_plan(baseline.get());
     }
 
     // Training finishes after the source phases have gone out of scope.
@@ -1098,13 +1188,28 @@ struct CalendarTraining {
             report_ideal_candidates(ideal_candidates, costs, training_start);
         }
         if (after_score_hook != nullptr) after_score_hook(after_score_ctx);
+        const bool keep_baseline = selected == baseline;
         const std::scoped_lock lock(cache->mutex);
         if (!cache->is_key_live(key)) {
             LOG_INFO("A5 calendar: DROP_STALE_OUTER_PLAN pid=%d key=%016" PRIx64, getpid(), calendar_key_id(key));
             return;
         }
         SampledCalendar entry{std::move(selected), retain_costs ? std::move(costs) : std::vector<CalendarRowCost>{}};
-        if (cache->plans.try_emplace(key, std::move(entry)).second) {
+        const bool inserted = cache->plans
+                                  .try_emplace_with_evict(
+                                      key,
+                                      [&](const CalendarKey &, const SampledCalendar &evicted) {
+                                          if (evicted.plan != nullptr) cache->erase_cached_for_plan(evicted.plan.get());
+                                      },
+                                      std::move(entry)
+                                  )
+                                  .second;
+        if (inserted && keep_baseline) {
+            published_baseline = true;
+        } else if (baseline != nullptr) {
+            cache->erase_cached_for_plan(baseline.get());
+        }
+        if (inserted) {
             for (size_t i = 0; i < selected_sample_scores.size(); ++i)
                 LOG_INFO(
                     "A5 calendar: COHORT_SCORE sample=%zu base_cycles=%" PRIu64 " selected_cycles=%" PRIu64

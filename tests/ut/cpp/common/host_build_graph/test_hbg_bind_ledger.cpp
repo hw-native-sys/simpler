@@ -2566,6 +2566,8 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoHitsGraphAndKeepsFastPathWithoutOuter
     EXPECT_EQ(cache->plans.size(), 1u);
     EXPECT_EQ(cache->outer_signatures.size(), 0u);
     EXPECT_EQ(cache->ordinary_phase_placements.size(), 0u);
+    EXPECT_TRUE(cache->range_images.empty());
+    EXPECT_EQ(cache->phase_templates.size(), 1u);
 }
 
 TEST_F(HbgCalendarStorageTest, GraphOnlyPgoParticipatesInPhaseGroupBarrierAndDisabledSkipsAllCaching) {
@@ -2721,6 +2723,671 @@ TEST_F(HbgCalendarStorageTest, CalendarPgoMixedModeTwoRankGroupExchangeSucceeds)
     EXPECT_EQ(disabled_with_default_peer.cache_acquires, 0);
     EXPECT_EQ(disabled_with_default_peer.cache, nullptr);
     EXPECT_EQ(disabled_with_default_peer.exchanges, 1);
+}
+void single_graph_range_cache_orch_entry(const ChipTaskArgs &) {
+    auto &orch = *g_orch_runtime->orchestrator;
+    uint32_t data[16]{};
+    uint32_t shape[] = {16};
+    GraphTaskArgs boundary;
+    auto input = simpler::hbg::make_tensor_external(data, shape, 1);
+    boundary.add_input(input);
+    const simpler::hbg::GraphCalendarHint hint{1, 77, 1};
+    auto graph = orch.graph_begin(0x701, boundary, hint);
+    ASSERT_TRUE(graph.recording);
+    ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
+    CoreTaskArgs body_task;
+    body_task.add_input(graph.params->tensor(0).ref());
+    MixedKernels body_kernels{};
+    body_kernels.aic_kernel_id = 0;
+    ASSERT_TRUE(orch.submit_task(body_kernels, body_task).task_id().is_valid());
+    ASSERT_TRUE(orch.graph_end());
+    orch.graph_commit();
+}
+
+void second_graph_range_cache_orch_entry(const ChipTaskArgs &) {
+    auto &orch = *g_orch_runtime->orchestrator;
+    uint32_t data[16]{};
+    uint32_t shape[] = {16};
+    GraphTaskArgs boundary;
+    auto input = simpler::hbg::make_tensor_external(data, shape, 1);
+    boundary.add_input(input);
+    const simpler::hbg::GraphCalendarHint hint{1, 88, 1};
+    auto graph = orch.graph_begin(0x702, boundary, hint);
+    ASSERT_TRUE(graph.recording);
+    ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
+    CoreTaskArgs body_task;
+    body_task.add_input(graph.params->tensor(0).ref());
+    MixedKernels body_kernels{};
+    body_kernels.aic_kernel_id = 0;
+    ASSERT_TRUE(orch.submit_task(body_kernels, body_task).task_id().is_valid());
+    ASSERT_TRUE(orch.graph_end());
+    orch.graph_commit();
+}
+
+TEST_F(HbgCalendarStorageTest, FeedbackDisabledSkipsUnpublishedGraphImageCacheButHitsPublishedPlans) {
+    struct Probe {
+        std::shared_ptr<void> cache;
+        std::shared_ptr<void> structures;
+    } probe;
+    auto ops = fake_ops();
+    ops.acquire_callable_host_state = [](void *ctx, int32_t, CallableHostStateKind kind,
+                                         HostCallableStateFactory factory) {
+        auto &p = *static_cast<Probe *>(ctx);
+        auto &slot = kind == CallableHostStateKind::GraphConfigStructures ? p.structures : p.cache;
+        if (!slot) slot = factory();
+        return slot;
+    };
+    Runtime runtime;
+    init_runtime(runtime, 4);
+    auto cleanup = cleanup_runtime(runtime);
+    install_callable_tables(runtime);
+    eps_ = {single_graph_range_cache_orch_entry, capture_orch_bind};
+
+    // 1. Feedback Disabled with no published plan: ephemeral plans must not populate range_images.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Disabled);
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    }
+    auto cache = std::static_pointer_cast<simpler::percounter::CalendarCache>(probe.cache);
+    ASSERT_NE(cache, nullptr);
+    EXPECT_TRUE(cache->range_images.empty());
+    EXPECT_TRUE(cache->plans.empty());
+
+    // 2. Train once under Synchronous feedback so the Graph plan is published.
+    {
+        api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Synchronous);
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        const auto *control = calendar_control(runtime);
+        ASSERT_NE(control, nullptr);
+        ASSERT_TRUE(runtime.pending_publication().on_execution_complete);
+        auto feedback = runtime.pending_publication().on_execution_complete;
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        auto *dev_control = reinterpret_cast<simpler::percounter::PercounterControl *>(
+            runtime.dev.scheduler_bootstrap.worker_context_base
+        );
+        auto *dev_image =
+            reinterpret_cast<uint8_t *>(runtime.dev.scheduler_bootstrap.worker_context_base + control->calendar_offset);
+        simpler::percounter::CalendarRangeHeader header{};
+        std::memcpy(&header, dev_image, sizeof(header));
+        const auto *ranges =
+            reinterpret_cast<const simpler::percounter::CalendarRange *>(dev_image + header.range_offset);
+        const auto *sample_indexes = reinterpret_cast<const uint32_t *>(dev_image + header.sample_index_offset);
+        for (uint32_t i = 0; i < header.range_count; ++i) {
+            if (sample_indexes[i] == 0) continue;
+            auto *timings = reinterpret_cast<simpler::percounter::CalendarTiming *>(dev_image + sample_indexes[i]);
+            for (uint32_t r = 0; r < ranges[i].row_count; ++r) {
+                timings[r].start = 100 + r * 50;
+                timings[r].end = timings[r].start + 40;
+                timings[r].defer_register = 0;
+                timings[r].defer_completion = 0;
+            }
+        }
+        dev_control->calendar_sample_complete = 1;
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        feedback(api_);
+    }
+    ASSERT_FALSE(cache->plans.empty());
+    EXPECT_TRUE(cache->range_images.empty());
+    EXPECT_FALSE(cache->phase_templates.empty());
+
+    // 3. Feedback Disabled now selects the published plan, so range_images caches and hits it.
+    std::shared_ptr<const simpler::percounter::CachedRangeCalendar> cached_entry;
+    for (int pass = 0; pass < 2; ++pass) {
+        api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Disabled);
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        ASSERT_EQ(cache->range_images.size(), 1U);
+        if (pass == 0) cached_entry = cache->range_images.front();
+        else EXPECT_EQ(cache->range_images.front(), cached_entry);
+    }
+}
+
+TEST_F(HbgCalendarStorageTest, FailedBackgroundSampleStorageRetriesDoNotEvictWarmRangeImage) {
+    struct Probe {
+        std::shared_ptr<void> cache;
+        std::shared_ptr<void> structures;
+        uint32_t sample_storage_failures{0};
+    } probe;
+    auto ops = fake_ops();
+    ops.acquire_callable_host_state = [](void *ctx, int32_t, CallableHostStateKind kind,
+                                         HostCallableStateFactory factory) {
+        auto &p = *static_cast<Probe *>(ctx);
+        auto &slot = kind == CallableHostStateKind::GraphConfigStructures ? p.structures : p.cache;
+        if (!slot) slot = factory();
+        return slot;
+    };
+    ops.acquire_calendar_sample_storage = [](void *ctx, uint32_t, size_t, size_t, void **, void **,
+                                             std::shared_ptr<void> *) -> int {
+        ++static_cast<Probe *>(ctx)->sample_storage_failures;
+        return -1;
+    };
+
+    Runtime runtime;
+    init_runtime(runtime, 4);
+    auto cleanup = cleanup_runtime(runtime);
+    install_callable_tables(runtime);
+    eps_ = {single_graph_range_cache_orch_entry, capture_orch_bind};
+
+    // 1. Train once under Synchronous feedback so single_graph_range_cache_orch_entry publishes a plan.
+    {
+        api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Synchronous);
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        const auto *control = calendar_control(runtime);
+        ASSERT_NE(control, nullptr);
+        auto feedback = runtime.pending_publication().on_execution_complete;
+        ASSERT_TRUE(feedback);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        auto *dev_control = reinterpret_cast<simpler::percounter::PercounterControl *>(
+            runtime.dev.scheduler_bootstrap.worker_context_base
+        );
+        auto *dev_image =
+            reinterpret_cast<uint8_t *>(runtime.dev.scheduler_bootstrap.worker_context_base + control->calendar_offset);
+        simpler::percounter::CalendarRangeHeader header{};
+        std::memcpy(&header, dev_image, sizeof(header));
+        const auto *ranges =
+            reinterpret_cast<const simpler::percounter::CalendarRange *>(dev_image + header.range_offset);
+        const auto *sample_indexes = reinterpret_cast<const uint32_t *>(dev_image + header.sample_index_offset);
+        for (uint32_t i = 0; i < header.range_count; ++i) {
+            if (sample_indexes[i] == 0) continue;
+            auto *timings = reinterpret_cast<simpler::percounter::CalendarTiming *>(dev_image + sample_indexes[i]);
+            for (uint32_t r = 0; r < ranges[i].row_count; ++r) {
+                timings[r].start = 100 + r * 50;
+                timings[r].end = timings[r].start + 40;
+                timings[r].defer_register = 0;
+                timings[r].defer_completion = 0;
+            }
+        }
+        dev_control->calendar_sample_complete = 1;
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        feedback(api_);
+    }
+    auto cache = std::static_pointer_cast<simpler::percounter::CalendarCache>(probe.cache);
+    ASSERT_NE(cache, nullptr);
+    EXPECT_TRUE(cache->range_images.empty());
+
+    // Bind once unsampled to admit the warm entry into range_images.
+    {
+        api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background);
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    }
+    ASSERT_EQ(cache->range_images.size(), 1U);
+    const auto warm_entry = cache->range_images.front();
+    ASSERT_EQ(cache->phase_templates.size(), 1U);
+    const auto warm_template = cache->phase_templates.front();
+    ASSERT_NE(warm_template, nullptr);
+    EXPECT_FALSE(warm_template->owner_plan.expired());
+
+    // 2. Run 10 consecutive Background binds on a different Graph orchestration
+    // whose background sample storage allocation fails (forcing CalendarTraining
+    // rollback and fresh plan creation every time). None of these sampled binds
+    // may evict warm_entry from range_images or leave dead plans in phase_templates.
+    eps_ = {second_graph_range_cache_orch_entry, capture_orch_bind};
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background);
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        ASSERT_EQ(cache->range_images.size(), 1U);
+        EXPECT_EQ(cache->range_images.front(), warm_entry);
+        ASSERT_EQ(cache->phase_templates.size(), 1U);
+        EXPECT_EQ(cache->phase_templates.front(), warm_template);
+        EXPECT_FALSE(warm_template->owner_plan.expired());
+    }
+    EXPECT_EQ(probe.sample_storage_failures, 10U);
+
+    // 3. Rebinding the original warm Graph hits warm_entry directly and keeps warm_template.
+    eps_ = {single_graph_range_cache_orch_entry, capture_orch_bind};
+    {
+        api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background);
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        ASSERT_EQ(cache->range_images.size(), 1U);
+        EXPECT_EQ(cache->range_images.front(), warm_entry);
+        ASSERT_EQ(cache->phase_templates.size(), 1U);
+        EXPECT_EQ(cache->phase_templates.front(), warm_template);
+    }
+}
+
+void five_aiv_graph_range_cache_orch_entry(const ChipTaskArgs &) {
+    auto &orch = *g_orch_runtime->orchestrator;
+    uint32_t data[16]{};
+    uint32_t shape[] = {16};
+    GraphTaskArgs boundary;
+    auto input = simpler::hbg::make_tensor_external(data, shape, 1);
+    boundary.add_input(input);
+    const simpler::hbg::GraphCalendarHint hint{2, 91, 2};
+    auto graph = orch.graph_begin(0x711, boundary, hint);
+    ASSERT_TRUE(graph.recording);
+    ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
+    MixedKernels body_kernels{};
+    body_kernels.aiv0_kernel_id = 0;
+    for (int i = 0; i < 5; ++i) {
+        CoreTaskArgs body_task;
+        body_task.add_input(graph.params->tensor(0).ref());
+        ASSERT_TRUE(orch.submit_task(body_kernels, body_task).task_id().is_valid());
+    }
+    ASSERT_TRUE(orch.graph_end());
+    orch.graph_commit();
+}
+
+TEST_F(HbgCalendarStorageTest, ConcurrentReuseBindDoesNotRetainRolledBackOrReplacedTrainingPlan) {
+    struct Probe {
+        std::shared_ptr<void> cache;
+        std::shared_ptr<void> structures;
+        uint32_t sample_requests{0};
+    } probe;
+    auto ops = fake_ops();
+    ops.acquire_callable_host_state = [](void *ctx, int32_t, CallableHostStateKind kind,
+                                         HostCallableStateFactory factory) {
+        auto &p = *static_cast<Probe *>(ctx);
+        auto &slot = kind == CallableHostStateKind::GraphConfigStructures ? p.structures : p.cache;
+        if (!slot) slot = factory();
+        return slot;
+    };
+    ops.acquire_calendar_sample_storage = [](void *ctx, uint32_t, size_t bytes, size_t alignment, void **dev,
+                                             void **host, std::shared_ptr<void> *owner) -> int {
+        ++static_cast<Probe *>(ctx)->sample_requests;
+        const size_t align = std::max(alignment, alignof(std::max_align_t));
+        auto storage = std::make_shared<std::vector<uint8_t>>(bytes + align, uint8_t{0});
+        uintptr_t raw = reinterpret_cast<uintptr_t>(storage->data());
+        uintptr_t aligned = (raw + align - 1) & ~(align - 1);
+        *dev = reinterpret_cast<void *>(aligned);
+        *host = reinterpret_cast<void *>(aligned);
+        *owner = std::move(storage);
+        return 0;
+    };
+
+    Runtime runtime;
+    init_runtime(runtime, 2);
+    auto cleanup = cleanup_runtime(runtime);
+    install_callable_tables(runtime);
+
+    // 1. Warm the cache with single_graph_range_cache_orch_entry so range_images
+    // and phase_templates hold a pre-existing published entry.
+    eps_ = {single_graph_range_cache_orch_entry, capture_orch_bind};
+    {
+        api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Synchronous);
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        const auto *control = calendar_control(runtime);
+        ASSERT_NE(control, nullptr);
+        auto feedback = runtime.pending_publication().on_execution_complete;
+        ASSERT_TRUE(feedback);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        auto *dev_control = reinterpret_cast<simpler::percounter::PercounterControl *>(
+            runtime.dev.scheduler_bootstrap.worker_context_base
+        );
+        auto *dev_image =
+            reinterpret_cast<uint8_t *>(runtime.dev.scheduler_bootstrap.worker_context_base + control->calendar_offset);
+        simpler::percounter::CalendarRangeHeader header{};
+        std::memcpy(&header, dev_image, sizeof(header));
+        const auto *ranges =
+            reinterpret_cast<const simpler::percounter::CalendarRange *>(dev_image + header.range_offset);
+        const auto *sample_indexes = reinterpret_cast<const uint32_t *>(dev_image + header.sample_index_offset);
+        for (uint32_t i = 0; i < header.range_count; ++i) {
+            if (sample_indexes[i] == 0) continue;
+            auto *timings = reinterpret_cast<simpler::percounter::CalendarTiming *>(dev_image + sample_indexes[i]);
+            for (uint32_t r = 0; r < ranges[i].row_count; ++r) {
+                timings[r].start = 100 + r * 50;
+                timings[r].end = timings[r].start + 40;
+            }
+        }
+        dev_control->calendar_sample_complete = 1;
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        feedback(api_);
+    }
+    {
+        api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background);
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    }
+    auto cache = std::static_pointer_cast<simpler::percounter::CalendarCache>(probe.cache);
+    ASSERT_NE(cache, nullptr);
+    ASSERT_EQ(cache->range_images.size(), 1U);
+    const auto warm_entry = cache->range_images.front();
+    ASSERT_EQ(cache->phase_templates.size(), 1U);
+    const auto warm_template = cache->phase_templates.front();
+
+    // 2. Subtest A (rollback): Bind A starts background training for P1; Bind B
+    // hits the real REUSE path in state.h and completes; Bind A then rolls back.
+    eps_ = {five_aiv_graph_range_cache_orch_entry, capture_orch_bind};
+    {
+        api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background);
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(probe.sample_requests, 1U);
+        auto feedback_a = runtime.pending_publication().on_execution_complete;
+        ASSERT_TRUE(feedback_a);
+        ASSERT_EQ(cache->training.size(), 1U);
+        const std::weak_ptr<const simpler::percounter::CalendarPlan> p1_weak = cache->training.begin()->second;
+        ASSERT_FALSE(p1_weak.expired());
+        ASSERT_EQ(cache->range_images.size(), 1U);
+        EXPECT_EQ(cache->range_images.front(), warm_entry);
+        EXPECT_EQ(cache->phase_templates.size(), 2U);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+
+        // Concurrent Bind B hits REUSE on in-flight P1 while feedback_a is pending.
+        api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background);
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        EXPECT_EQ(probe.sample_requests, 1U);
+        const auto *control_b = calendar_control(runtime);
+        ASSERT_NE(control_b, nullptr);
+        EXPECT_EQ(control_b->calendar_sample_armed, 0U);
+        EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        ASSERT_EQ(cache->range_images.size(), 1U);
+        EXPECT_EQ(cache->range_images.front(), warm_entry);
+
+        // Roll back Bind A by dropping its pending completion callback.
+        feedback_a = nullptr;
+        EXPECT_TRUE(p1_weak.expired());
+        EXPECT_TRUE(cache->training.empty());
+        ASSERT_EQ(cache->range_images.size(), 1U);
+        EXPECT_EQ(cache->range_images.front(), warm_entry);
+        ASSERT_EQ(cache->phase_templates.size(), 1U);
+        EXPECT_EQ(cache->phase_templates.front(), warm_template);
+    }
+
+    // 3. Subtest B (replace with faster P2): Bind A starts background training for P1;
+    // Bind B hits REUSE and completes; Bind A finishes and publishes P2 != P1.
+    {
+        api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background);
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(probe.sample_requests, 2U);
+        const auto *control_a = calendar_control(runtime);
+        ASSERT_NE(control_a, nullptr);
+        const uint64_t sample_base_a = runtime.dev.scheduler_bootstrap.worker_context_base;
+        const uint64_t sample_calendar_offset_a = control_a->calendar_offset;
+        EXPECT_EQ(control_a->calendar_sample_armed, 1U);
+        auto feedback_a = runtime.pending_publication().on_execution_complete;
+        ASSERT_TRUE(feedback_a);
+        ASSERT_EQ(cache->training.size(), 1U);
+        const auto training_key = cache->training.begin()->first;
+        const std::weak_ptr<const simpler::percounter::CalendarPlan> p1_weak = cache->training.begin()->second;
+        const auto *p1_raw = p1_weak.lock().get();
+        ASSERT_NE(p1_raw, nullptr);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+
+        // Concurrent Bind B hits REUSE on in-flight P1 while feedback_a is pending.
+        api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background);
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        EXPECT_EQ(probe.sample_requests, 2U);
+        EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        ASSERT_EQ(cache->range_images.size(), 1U);
+        EXPECT_EQ(cache->range_images.front(), warm_entry);
+
+        // Complete Bind A's background sample with the second row on the 2-row lane
+        // taking 5000 cycles so training publishes a faster replacement plan P2 != P1.
+        auto *dev_control_a = reinterpret_cast<simpler::percounter::PercounterControl *>(sample_base_a);
+        auto *dev_image_a = reinterpret_cast<uint8_t *>(sample_base_a + sample_calendar_offset_a);
+        simpler::percounter::CalendarRangeHeader header{};
+        std::memcpy(&header, dev_image_a, sizeof(header));
+        const auto *ranges =
+            reinterpret_cast<const simpler::percounter::CalendarRange *>(dev_image_a + header.range_offset);
+        const auto *sample_indexes = reinterpret_cast<const uint32_t *>(dev_image_a + header.sample_index_offset);
+        for (uint32_t i = 0; i < header.range_count; ++i) {
+            if (sample_indexes[i] == 0) continue;
+            auto *timings = reinterpret_cast<simpler::percounter::CalendarTiming *>(dev_image_a + sample_indexes[i]);
+            for (uint32_t r = 0; r < ranges[i].row_count; ++r) {
+                const uint64_t duration = (ranges[i].row_count == 2 && r == 1) ? 5000U : 100U;
+                timings[r].start = 100 + r * 120;
+                timings[r].end = timings[r].start + duration;
+            }
+        }
+        dev_control_a->calendar_sample_complete = 1;
+        feedback_a(api_);
+        feedback_a = nullptr;
+
+        ASSERT_EQ(cache->plans.count(training_key), 1U);
+        EXPECT_NE(cache->plans.at(training_key).plan.get(), p1_raw);
+        EXPECT_TRUE(p1_weak.expired());
+        EXPECT_TRUE(cache->training.empty());
+        ASSERT_EQ(cache->range_images.size(), 1U);
+        EXPECT_EQ(cache->range_images.front(), warm_entry);
+        ASSERT_EQ(cache->phase_templates.size(), 1U);
+        EXPECT_EQ(cache->phase_templates.front(), warm_template);
+    }
+
+    // 4. Rebinding the original warm Graph still hits warm_entry directly.
+    eps_ = {single_graph_range_cache_orch_entry, capture_orch_bind};
+    {
+        api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background);
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        ASSERT_EQ(cache->range_images.size(), 1U);
+        EXPECT_EQ(cache->range_images.front(), warm_entry);
+        ASSERT_EQ(cache->phase_templates.size(), 1U);
+        EXPECT_EQ(cache->phase_templates.front(), warm_template);
+    }
+}
+
+void two_mix_graphs_timing_orch_entry(const ChipTaskArgs &args) {
+    auto &orch = *g_orch_runtime->orchestrator;
+    uint32_t data[16]{};
+    uint32_t shape[] = {16};
+    const uint64_t timed_mask = args.scalar_count() > 0 ? args.scalar(0) : 0;
+    for (uint32_t g = 0; g < 2; ++g) {
+        const bool timed = ((timed_mask >> g) & 1U) != 0;
+        GraphTaskArgs boundary;
+        auto input = simpler::hbg::make_tensor_external(data, shape, 1);
+        boundary.add_input(input);
+        const simpler::hbg::GraphCalendarHint hint{timed ? 12U : 11U, timed ? 202U : 201U, timed ? 12U : 11U};
+        auto graph = orch.graph_begin(timed ? 0x722U : 0x721U, boundary, hint);
+        if (graph.recording) {
+            ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
+            TensorCreateInfo out_info(shape, 1, DataType::UINT32);
+
+            CoreTaskArgs cube;
+            cube.add_input(graph.params->tensor(0).ref());
+            cube.add_output(out_info);
+            cube.launch_spec.set_block_num(2);
+            MixedKernels cube_kernels{};
+            cube_kernels.aic_kernel_id = 0;
+            const auto cube_out = orch.submit_task(cube_kernels, cube);
+            ASSERT_TRUE(cube_out.task_id().is_valid());
+
+            CoreTaskArgs vec;
+            vec.add_input(cube_out.get_ref(0));
+            vec.add_output(out_info);
+            vec.launch_spec.set_block_num(4);
+            vec.launch_spec.set_require_sync_start(true);
+            MixedKernels vec_kernels{};
+            vec_kernels.aiv0_kernel_id = 0;
+            const auto vec_out = orch.submit_task(vec_kernels, vec);
+            ASSERT_TRUE(vec_out.task_id().is_valid());
+
+            CoreTaskArgs mix;
+            mix.add_input(cube_out.get_ref(0));
+            mix.add_input(vec_out.get_ref(0));
+            mix.launch_spec.set_block_num(2);
+            mix.launch_spec.set_require_sync_start(true);
+            if (timed) mix.set_task_timing_slot(NUM_TASK_TIMING_SLOTS - 1);
+            MixedKernels mix_kernels{};
+            mix_kernels.aic_kernel_id = 0;
+            mix_kernels.aiv0_kernel_id = 0;
+            mix_kernels.aiv1_kernel_id = 0;
+            ASSERT_TRUE(orch.submit_task(mix_kernels, mix).task_id().is_valid());
+
+            ASSERT_TRUE(orch.graph_end());
+        }
+        orch.graph_commit();
+    }
+}
+
+TEST_F(HbgCalendarStorageTest, MixedTimingGraphsPreserveUntimedEntryBarriersInBothOrdersThroughBind) {
+    struct Probe {
+        std::shared_ptr<void> cache;
+        std::shared_ptr<void> structures;
+    } probe;
+    auto ops = fake_ops();
+    ops.acquire_callable_host_state = [](void *ctx, int32_t, CallableHostStateKind kind,
+                                         HostCallableStateFactory factory) {
+        auto &p = *static_cast<Probe *>(ctx);
+        auto &slot = kind == CallableHostStateKind::GraphConfigStructures ? p.structures : p.cache;
+        if (!slot) slot = factory();
+        return slot;
+    };
+
+    constexpr uint32_t clusters = 2;
+    Runtime runtime;
+    init_runtime(runtime, clusters);
+    auto cleanup = cleanup_runtime(runtime);
+    install_callable_tables(runtime);
+    eps_ = {two_mix_graphs_timing_orch_entry, capture_orch_bind};
+
+    // 1. Train both Graph templates (untimed and timed) once via Synchronous feedback
+    // so both plans are published in cache->plans before testing cold/warm range_images.
+    {
+        api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Synchronous);
+        ChipStorageTaskArgs args;
+        args.add_scalar(uint64_t{2});  // [untimed, timed]
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        const auto *control = calendar_control(runtime);
+        ASSERT_NE(control, nullptr);
+        auto feedback = runtime.pending_publication().on_execution_complete;
+        ASSERT_TRUE(feedback);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        auto *dev_control = reinterpret_cast<simpler::percounter::PercounterControl *>(
+            runtime.dev.scheduler_bootstrap.worker_context_base
+        );
+        auto *dev_image =
+            reinterpret_cast<uint8_t *>(runtime.dev.scheduler_bootstrap.worker_context_base + control->calendar_offset);
+        simpler::percounter::CalendarRangeHeader header{};
+        std::memcpy(&header, dev_image, sizeof(header));
+        const auto *ranges =
+            reinterpret_cast<const simpler::percounter::CalendarRange *>(dev_image + header.range_offset);
+        const auto *sample_indexes = reinterpret_cast<const uint32_t *>(dev_image + header.sample_index_offset);
+        for (uint32_t i = 0; i < header.range_count; ++i) {
+            if (sample_indexes[i] == 0) continue;
+            auto *timings = reinterpret_cast<simpler::percounter::CalendarTiming *>(dev_image + sample_indexes[i]);
+            for (uint32_t r = 0; r < ranges[i].row_count; ++r) {
+                timings[r].start = 100 + r * 50;
+                timings[r].end = timings[r].start + 40;
+            }
+        }
+        dev_control->calendar_sample_complete = 1;
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        feedback(api_);
+    }
+    auto cache = std::static_pointer_cast<simpler::percounter::CalendarCache>(probe.cache);
+    ASSERT_NE(cache, nullptr);
+    ASSERT_EQ(cache->plans.size(), 2U);
+    EXPECT_TRUE(cache->range_images.empty());
+
+    struct MixPhaseSummary {
+        size_t rows{0};
+        size_t entry_barriers{0};
+        size_t software_mix_sync{0};
+        size_t software_waits{0};
+        int32_t timing_slot{TASK_TIMING_SLOT_NONE};
+    };
+    const auto inspect_mix_phase = [](const uint8_t *image, uint32_t target_global) {
+        MixPhaseSummary summary{};
+        simpler::percounter::CalendarRangeHeader header{};
+        std::memcpy(&header, image, sizeof(header));
+        for (uint32_t r = 0; r < header.range_count; ++r) {
+            simpler::percounter::CalendarRange range{};
+            std::memcpy(&range, image + header.range_offset + r * sizeof(range), sizeof(range));
+            for (uint32_t i = 0; i < range.row_count; ++i) {
+                simpler::percounter::CalendarExecutionRow row{};
+                std::memcpy(&row, image + range.rows_offset + i * sizeof(row), sizeof(row));
+                if ((row.flags & simpler::percounter::CALENDAR_EXEC_CONTROL) != 0) continue;
+                simpler::percounter::CalendarDispatch dispatch{};
+                const uint32_t dispatch_offset =
+                    range.binding_offset + simpler::percounter::calendar_dispatch_offset(row.dispatch_and_barriers);
+                std::memcpy(&dispatch, image + dispatch_offset, sizeof(dispatch));
+                if (dispatch.profile_task_id != target_global) continue;
+                simpler::percounter::CalendarExecutionExtra extra{};
+                std::memcpy(&extra, image + dispatch.extra_offset, sizeof(extra));
+                if (summary.rows == 0) summary.timing_slot = extra.timing_slot;
+                else EXPECT_EQ(extra.timing_slot, summary.timing_slot);
+                if ((row.flags & simpler::percounter::CALENDAR_EXEC_BARRIER_RECEIVE) != 0) ++summary.entry_barriers;
+                if (row.mix_delta != 0) ++summary.software_mix_sync;
+                if (row.wait_count != 0) ++summary.software_waits;
+                ++summary.rows;
+            }
+        }
+        return summary;
+    };
+
+    // 2 outer shell tasks + 3 tasks per Graph body => MIX tasks at global IDs 4 and 7.
+    constexpr uint32_t phase0_mix_global = 4;
+    constexpr uint32_t phase1_mix_global = 7;
+    constexpr int32_t timed_slot = NUM_TASK_TIMING_SLOTS - 1;
+
+    const auto check_order = [&](uint64_t timed_mask, size_t expected_images) {
+        const bool p0_timed = (timed_mask & 1U) != 0;
+        const bool p1_timed = (timed_mask & 2U) != 0;
+        const bool expect_timing = p0_timed || p1_timed;
+        std::shared_ptr<const simpler::percounter::CachedRangeCalendar> cached_entry;
+        // Pass 0 exercises cold range_images build; Pass 1 exercises warm range_images hit.
+        for (int pass = 0; pass < 2; ++pass) {
+            api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background);
+            ChipStorageTaskArgs args;
+            args.add_scalar(timed_mask);
+            ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+            const auto *control = calendar_control(runtime);
+            ASSERT_NE(control, nullptr);
+            EXPECT_EQ(control->task_timing_offset != 0U, expect_timing);
+            const uint8_t *image = calendar_image_bytes(runtime, control);
+            ASSERT_NE(image, nullptr);
+
+            const auto check_phase = [&](const MixPhaseSummary &summary, bool timed) {
+                EXPECT_EQ(summary.rows, 3U * clusters);
+                EXPECT_EQ(summary.timing_slot, timed ? timed_slot : TASK_TIMING_SLOT_NONE);
+                if (timed) {
+                    EXPECT_EQ(summary.entry_barriers, 0U);
+                    EXPECT_EQ(summary.software_mix_sync, 3U * clusters);
+                    EXPECT_GT(summary.software_waits, 0U);
+                } else {
+                    EXPECT_EQ(summary.entry_barriers, 3U * clusters);
+                    EXPECT_EQ(summary.software_mix_sync, 0U);
+                    EXPECT_EQ(summary.software_waits, 0U);
+                }
+            };
+            check_phase(inspect_mix_phase(image, phase0_mix_global), p0_timed);
+            check_phase(inspect_mix_phase(image, phase1_mix_global), p1_timed);
+
+            ASSERT_EQ(cache->range_images.size(), expected_images);
+            if (pass == 0) cached_entry = cache->range_images.front();
+            else EXPECT_EQ(cache->range_images.front(), cached_entry);
+
+            ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+            ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        }
+    };
+
+    SCOPED_TRACE("[untimed, untimed] positive control");
+    ASSERT_NO_FATAL_FAILURE(check_order(0, 1));
+    SCOPED_TRACE("[untimed, timed] preserves entry barriers on untimed phase");
+    ASSERT_NO_FATAL_FAILURE(check_order(2, 2));
+    SCOPED_TRACE("[timed, untimed] preserves entry barriers on untimed phase");
+    ASSERT_NO_FATAL_FAILURE(check_order(1, 3));
+    SCOPED_TRACE("[untimed, untimed] warm re-hit preserves entry barriers");
+    ASSERT_NO_FATAL_FAILURE(check_order(0, 3));
 }
 #endif
 

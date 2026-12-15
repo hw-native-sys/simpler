@@ -389,8 +389,58 @@ DONE probes, fused producer counts, completion and lane retirement. It uses
 the latest ready block and the measured duration from the latest kernel entry
 of each cooperative cohort. The worker caches the placement with the smallest
 estimated end time. For an ordinary single-phase submission it also keeps the
-emitted execution rows and wait plan. The cache key includes the task timing slots. Each bind
-resolves addresses and counters for the current invocation.
+emitted execution rows and wait plan on `CalendarPlan::prepared`. The cache key
+includes the task timing slots.
+
+For multi-phase Graph submissions, `CalendarCache` adds a two-level Host cache
+on top of the selected `CalendarPlan`s:
+
+- **Phase templates** (`CachedPhaseTemplate` / `CachedRangeCalendar::PhaseTemplate`),
+  keyed by `(CalendarPlan identity, clusters, phase execution shape)`,
+  cache the emitted execution rows, local joins, barrier schedule, and wait plan
+  for a phase alongside a non-owning `owner_plan` (`std::weak_ptr<const CalendarPlan>`). Two phases sharing the same `CalendarPlan` but differing in
+  execution shape (for example handoff eligibility or per-phase task timing
+  slots) receive distinct templates in both cached and uncached assembly.
+  Hardware entry barriers, cross-group handoffs, and partial barriers remain
+  scoped per phase, matching AICore's per-row `CALENDAR_EXEC_BARRIER_RECEIVE`
+  execution while run-wide `cfg.task_timing_slots != nullptr` continues to
+  govern run-level execution mode selection such as `PlainCalls`.
+- **Unbound range images** (`RangeCalendarImage`), bounded to 8 most-recently-
+  used entries per Callable, cache the complete unbound image only when every
+  participating phase uses a cacheable, non-sampling published `CalendarPlan`
+  (`input.cacheable && !input.sample`).
+  The image key covers the exact inputs to image assembly (selected plans, phase
+  shapes and physical task IDs, Graph templates and invocations, sampling flags,
+  and PMU metadata).
+
+Reusable phase templates are also kept in a separate bounded MRU pool
+(`CalendarCache::phase_templates`, 256 `std::shared_ptr<const CachedPhaseTemplate>`
+entries per Callable), decoupled from full-image admission. Miss snapshots under
+`cache->mutex` copy only `shared_ptr` handles rather than deep-copying template
+keys. Because each `CachedPhaseTemplate` holds a `std::weak_ptr<const CalendarPlan>`
+`owner_plan`, pooled templates never keep rolled-back or replaced plans alive;
+`CalendarTraining` explicitly purges aborted or replaced baseline plans from
+`phase_templates` and `range_images`, `CalendarPlanCache` LRU / outer-signature
+evictions purge referencing entries from both caches so evicted plans are not
+retained by stale full images, and retention/lookup prunes expired entries so
+dead training plans cannot occupy pool slots. When a PGO update replaces one phase's
+`CalendarPlan`, the full image misses while unchanged phases reuse their
+prepared templates. When any phase is sampling (`input.sample == true`), borrows an in-flight
+training plan (`REUSE`, marked `input.cacheable = false`), or uses a one-shot
+ephemeral plan (for example `CalendarFeedbackMode::Disabled` with no published
+plan, or an uncached ordinary phase under `CalendarPgoMode::GraphOnly`),
+full-image admission is skipped so non-reusable images (including failed
+background sample allocations and retries) cannot occupy or evict warm
+`range_images` entries. Concurrent `REUSE` binds of an in-flight training plan
+may still read already-cached live templates from `phase_templates` for their
+own assembly, but never write back into `phase_templates` or admit into
+`range_images`—preventing both before-cleanup pinning and after-cleanup
+resurrection of rolled-back or replaced training plans. Cacheable phase
+templates built during a sampling bind remain in `phase_templates` while the
+owning training plan is live or after it is published. Each bind clones the immutable image outside the cache lock and
+rebinds all per-run state: SoC SRAM counter leases, completion and wait
+notifications, ordinary task kernel entries, argument addresses, argument
+replicas, predicates, and device buffers.
 
 For a declared multi-rank calendar group, a calendar containing unconditional
 synchronous cohorts collects three valid samples on the same initial
