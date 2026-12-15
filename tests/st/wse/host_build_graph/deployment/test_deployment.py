@@ -129,6 +129,7 @@ def configured_worker(platform):
     return worker
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize("native", [False, True])
 def test_deployment_block_counts_and_replay(tmp_path, st_platform, native):
     worker = configured_worker(st_platform)
@@ -150,6 +151,7 @@ def test_deployment_block_counts_and_replay(tmp_path, st_platform, native):
         worker.close()
 
 
+@pytest.mark.manual(["wsesim"])
 def test_deployment_topology_and_remote_owner(tmp_path, st_platform):
     owner = DEFAULT_CORES - 1
     worker = configured_worker(st_platform)
@@ -174,7 +176,7 @@ def assert_no_launch(path):
         assert not any(row.get("kind") in (3, 4) for row in rows)
 
 
-@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("native", [pytest.param(False, marks=pytest.mark.manual(["wsesim"])), True])
 def test_deployment_rejects_invalid_and_recovers(tmp_path, st_platform, native):
     worker = configured_worker(st_platform)
     try:
@@ -199,6 +201,7 @@ def test_deployment_rejects_invalid_and_recovers(tmp_path, st_platform, native):
         worker.close()
 
 
+@pytest.mark.manual(["wsesim"])
 def test_deployment_fixed_capacity_refuses_before_go(tmp_path, st_platform):
     worker = configured_worker(st_platform)
     try:
@@ -236,6 +239,7 @@ def build_deployed_counter(platform):
     )
 
 
+@pytest.mark.manual(["wsesim"])
 def test_deployment_sram_counter(tmp_path, st_platform):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     try:
@@ -315,7 +319,7 @@ def test_deployment_timeout_ownership_and_close(tmp_path, st_platform):
         worker.close()
 
 
-@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("native", [pytest.param(False, marks=pytest.mark.manual(["wsesim"])), True])
 def test_deployment_cached_binding_and_predicate(tmp_path, st_platform, native):
     worker = configured_worker(st_platform)
     try:

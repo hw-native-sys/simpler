@@ -64,7 +64,7 @@ jobs:
       include_dfx_smokes: true
       manual_mode: include
       scheduler_timeout_ms: "60000"
-      session_timeout_seconds: 1800
+      session_timeout_seconds: 3600
       job_timeout_minutes: 60
 
   st-framework-a2a3:

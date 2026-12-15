@@ -17,6 +17,7 @@ import pytest
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l25_c1_reuse.runner import run_with_worker
 
 pytestmark = [
+    pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
     pytest.mark.device_count(4, aligned=True),

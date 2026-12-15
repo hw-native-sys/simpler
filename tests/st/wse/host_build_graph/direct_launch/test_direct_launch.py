@@ -68,6 +68,7 @@ def audit_events(path, cores, blocks):
         assert all((e["block"], e["core"], e["pe"]) in starts for e in by_kind[4])
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize(
     "blocks",
     [

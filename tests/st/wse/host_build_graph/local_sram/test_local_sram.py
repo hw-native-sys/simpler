@@ -31,6 +31,7 @@ from tests.st.wse.host_build_graph.test_fixed_sram import fixed_layout
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
 
+@pytest.mark.manual(["wsesim"])
 def test_fixed_sram_bounds_and_backing_lifetime(st_platform):
     capacities, sizes, global_bytes = fixed_layout()
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
@@ -81,6 +82,7 @@ def test_fixed_sram_bounds_and_backing_lifetime(st_platform):
         worker.copy_from(out, local)
 
 
+@pytest.mark.manual(["wsesim"])
 def test_sram_counter_replay_and_residency(tmp_path, st_platform):
     counter.test_counter_graph_rebind_and_reuse(tmp_path, st_platform, True)
     records = list(tmp_path.rglob("wse_sram.json"))
@@ -146,6 +148,7 @@ def memory_args(worker, blocks, owner, stride=1, *, native=True, skew=False):
     return args, buffers, tensors
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize("blocks", [5, DEFAULT_CORES, DEFAULT_TOTAL_PES, DEFAULT_TOTAL_PES + 3])
 def test_sram_remote_owner_and_cross_kernel(tmp_path, st_platform, blocks):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
@@ -172,6 +175,7 @@ def test_sram_remote_owner_and_cross_kernel(tmp_path, st_platform, blocks):
         worker.close()
 
 
+@pytest.mark.manual(["wsesim"])
 def test_sram_runtime_capacity_rejects_before_go_and_recovers(tmp_path, st_platform):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     worker.init()

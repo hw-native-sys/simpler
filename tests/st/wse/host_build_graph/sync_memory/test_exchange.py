@@ -72,6 +72,7 @@ def run_case(output, *, remote=False, early=False, repeat=False, platform="wsesi
     (output / "memory_annotations.json").write_text(json.dumps(annotations))
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize(("remote", "early"), [(False, False), (False, True), (True, False)])
 def test_exchange(tmp_path, st_platform, st_device_ids, remote, early, request):
     run_case(

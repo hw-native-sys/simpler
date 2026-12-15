@@ -281,6 +281,7 @@ def test_kv_across_devices(tmp_path, same_domain, st_platform, request):
     run_case(tmp_path, devices, st_platform, chip_level=requested_chip_level(request, 1))
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize("missing_domain", [True, False], ids=["unmapped-domain", "range-exceeds-capacity"])
 def test_read_requires_mapped_gm_range(st_platform, missing_domain):
     width = hardware_spec()["devices_per_gm_domain"]
@@ -295,6 +296,7 @@ def test_read_requires_mapped_gm_range(st_platform, missing_domain):
             submit_kernel(worker, 0, reader, home, WORDS, local, WORDS, CallConfig(), domain, offset)
 
 
+@pytest.mark.manual(["wsesim"])
 def test_shared_domain_is_private_to_each_worker(st_platform):
     devices = shared_devices()
     with make_worker(st_platform, devices) as first, make_worker(st_platform, devices) as second:
@@ -348,7 +350,9 @@ def mapped_file_identity(pid, address):
     pytest.fail(f"no mapping at the global memory address {address:#x}")
 
 
-@pytest.mark.parametrize("failure", ["second-fork", "missing-group-directory"])
+@pytest.mark.parametrize(
+    "failure", ["second-fork", pytest.param("missing-group-directory", marks=pytest.mark.manual(["wsesim"]))]
+)
 def test_startup_failure_releases_domains(tmp_path, monkeypatch, st_platform, failure):
     fork = os.fork
     children = []

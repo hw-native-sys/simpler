@@ -16,6 +16,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.wo_projection.resident_chain impo
 from tests.st.wse.host_build_graph.dsv41.cases.wo_projection.runner import run_case
 
 pytestmark = [
+    pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
     pytest.mark.device_count(4, aligned=True),

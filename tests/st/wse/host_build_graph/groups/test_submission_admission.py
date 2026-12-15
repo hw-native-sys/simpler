@@ -106,7 +106,9 @@ def run_probe(tmp_path, platform, physical, monkeypatch, invalid=None):
     assert not root.exists()
 
 
-@pytest.mark.parametrize("failure_stage", ["orchestration", "placement"])
+@pytest.mark.parametrize(
+    "failure_stage", [pytest.param("orchestration", marks=pytest.mark.manual(["wsesim"])), "placement"]
+)
 def test_invalid_peer_keeps_all_gm_markers_unchanged(tmp_path, st_platform, st_device_ids, monkeypatch, failure_stage):
     run_probe(tmp_path, st_platform, st_device_ids, monkeypatch, invalid=failure_stage)
 

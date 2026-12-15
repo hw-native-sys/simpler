@@ -94,6 +94,7 @@ def admission_artifacts(tmp_path_factory):
     return path, marker
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize(
     "arch",
     [

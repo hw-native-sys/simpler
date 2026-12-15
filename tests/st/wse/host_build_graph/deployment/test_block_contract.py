@@ -42,6 +42,7 @@ def start(platform):
     return worker
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize("native", [False, True])
 def test_one_to_four_pes_and_block_binding(tmp_path, st_platform, native):
     worker = start(st_platform)

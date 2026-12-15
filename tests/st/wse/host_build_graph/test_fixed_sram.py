@@ -62,6 +62,7 @@ def test_l0_diagnostic_is_rejected_before_execution(tmp_path, st_platform):
         worker.close()
 
 
+@pytest.mark.manual(["wsesim"])
 def test_standard_worker_fixed_sram_and_empty_run(st_platform):
     assert not any(
         hasattr(_task_interface, name) for name in ("_wse_malloc", "_wse_submit", "_wse_query", "_wse_configure")
@@ -104,6 +105,7 @@ def test_standard_worker_fixed_sram_and_empty_run(st_platform):
         memory.get_base_addr(memory="global")
 
 
+@pytest.mark.manual(["wsesim"])
 def test_l3_child_fixed_memory_windows(st_platform, st_device_ids):
     worker = Worker(
         level=3, num_sub_workers=0, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids[:1]
@@ -132,6 +134,7 @@ def test_l3_child_fixed_memory_windows(st_platform, st_device_ids):
         worker.close()
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize("blocks", [8, 40, 96])
 def test_standard_submission_uses_all_cores(tmp_path, st_platform, blocks):
     _, sizes, _ = fixed_layout()

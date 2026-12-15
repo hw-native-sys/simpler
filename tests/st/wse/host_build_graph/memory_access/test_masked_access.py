@@ -79,6 +79,7 @@ def verify_capture(directory):
         assert event["bytes"] == 8 and event["measured_bytes"] == 12
 
 
+@pytest.mark.manual(["wsesim"])
 def test_native_linx_masked_access(tmp_path, st_platform, st_device_ids):
     run_case(tmp_path, st_platform, st_device_ids[0])
 

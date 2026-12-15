@@ -18,6 +18,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.lm_head.runner import run_case
 from tests.st.wse.host_build_graph.dsv41.layers.lm_head import program
 
 pytestmark = [
+    pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.device_count(4, aligned=True),
     pytest.mark.runtime("host_build_graph"),

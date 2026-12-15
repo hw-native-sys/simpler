@@ -97,7 +97,7 @@ available compiler/dependencies:
 . .venv/bin/activate
 python -m pip install --no-index --no-deps --no-build-isolation \
   --config-settings=build.targets=build_package_wsesim -e .
-python -m pytest tests/st/wse/host_build_graph/groups --platform wsesim \
+python -m pytest tests/st/wse/host_build_graph/groups --platform wsesim --manual include \
   --require-pto-isa -q
 ```
 

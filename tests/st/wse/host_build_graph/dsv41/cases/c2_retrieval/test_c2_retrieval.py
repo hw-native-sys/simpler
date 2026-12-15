@@ -23,6 +23,7 @@ from tests.st.wse.host_build_graph.dsv41.operators.c2_retrieval.program import b
 from . import application
 
 pytestmark = [
+    pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
     pytest.mark.device_count(4, aligned=True),

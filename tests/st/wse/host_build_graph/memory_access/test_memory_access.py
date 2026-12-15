@@ -150,6 +150,7 @@ def verify_operations(output):
     print("Verified remote read/write and row-strided TSTORE with an untouched 8-byte gap.")
 
 
+@pytest.mark.manual(["wsesim"])
 def test_ss_group_memory_access(st_platform, st_device_ids, tmp_path, request):
     run_case(
         tmp_path, st_platform, st_device_ids[0], chip_level=request.config.getoption("--enable-chip-swimlane") or 0
