@@ -210,8 +210,83 @@ inline __aicore__ void percounter_calendar_record_defer_completion(uint64_t addr
     });
 }
 
+// A direct dependency wait can keep one owned group between list visits.
+// The registration and its queue binding stay live until the run retires.
+inline constexpr uint32_t CALENDAR_URMA_PROBE_INTERVAL = 32;
+
+struct CalendarUrmaFastPoll {
+    UrmaPollCache urma{};
+    uint64_t ref{0};
+    uint64_t completion{0};
+    uint64_t sample{0};
+    uint32_t polls{0};
+    bool row_busy{false};
+};
+
+inline __aicore__ uint64_t percounter_calendar_owner_id(const LaneConfig &cfg) {
+    return 1 + cfg.cluster_index * PLATFORM_CORES_PER_BLOCKDIM + cfg.cluster_lane;
+}
+
+inline __aicore__ void percounter_calendar_finish_defer(
+    const LaneConfig &cfg, uint32_t task, uint64_t ref, __gm__ PercounterAsyncCompletion &group,
+    const CalendarUrmaFastPoll *fast = nullptr
+) {
+    percounter_record_task_event(
+        cfg, PercounterTaskEventKind::DeferSignalReady, 0, percounter_task_event_clock(cfg), ref
+    );
+    percounter_calendar_record_defer_completion(fast ? fast->sample : percounter_gm_read(group.calendar_sample));
+    percounter_memory_barrier();
+    const uint64_t completion = fast ? fast->completion : percounter_gm_read(group.completion_add_cmd);
+    if (completion != 0) percounter_calendar_add(completion);
+    else percounter_gm_fetch_add_issue(cfg.counters[task].calendar_barrier_defer_pending, UINT64_MAX);
+    const uint64_t issued = percounter_task_event_clock(cfg);
+    percounter_memory_barrier();
+    percounter_gm_fetch_add_issue(cfg.control->async_settled, uint64_t{1});
+    percounter_gm_store(group.calendar_defer_owner, UINT64_MAX);
+    percounter_record_task_event(cfg, PercounterTaskEventKind::DeferredCompletionIssue, 0, issued, ref);
+}
+
 static inline __attribute__((noinline, cold)) __aicore__ bool
-percounter_calendar_service_defer(const LaneConfig &cfg, uint32_t task, uint64_t *cursor) {
+percounter_calendar_settle_urma(const LaneConfig &cfg, uint32_t task, CalendarUrmaFastPoll &fast) {
+    ProfileScope profile_scope(cfg.scalar, ProfilePhase::AsyncPoll);
+    // Both periodic probes and list rescans can retry a row whose publisher
+    // advanced CQ tail before releasing ownership.
+    if (fast.row_busy && percounter_gm_read(fast.urma.owner->value) != 0) return true;
+    const auto result = fast.urma.poll_locked(&fast.row_busy);
+    if (result.state == CompletionPollState::PENDING) return true;
+    const uint64_t ref = fast.ref;
+    fast.ref = 0;
+    if (result.state == CompletionPollState::FAILED) {
+        percounter_fail(cfg, SchedulerGraphResult::ASYNC_COMPLETION_INVALID, task);
+        return false;
+    }
+    auto &group = cfg.async_completions[ref - 1];
+    percounter_gm_store(group.pending_mask, uint64_t{0});
+    percounter_calendar_finish_defer(cfg, task, ref, group, &fast);
+    return true;
+}
+
+enum class CalendarUrmaStep { Pending, Scan, Stop };
+
+inline __aicore__ CalendarUrmaStep
+percounter_calendar_probe_urma(const LaneConfig &cfg, uint32_t task, CalendarUrmaFastPoll &fast) {
+    if (++fast.polls < CALENDAR_URMA_PROBE_INTERVAL) {
+        if (!fast.row_busy && !fast.urma.needs_locked_poll()) return CalendarUrmaStep::Pending;
+    } else {
+        // An already advanced tail can require one last locked poll. Even a busy
+        // row must give the list its turn before another batch of probes.
+        if (fast.polls > CALENDAR_URMA_PROBE_INTERVAL || !fast.urma.target_reached()) {
+            fast.polls = 0;
+            return CalendarUrmaStep::Scan;
+        }
+    }
+    if (!percounter_calendar_settle_urma(cfg, task, fast)) return CalendarUrmaStep::Stop;
+    return fast.ref ? CalendarUrmaStep::Pending : CalendarUrmaStep::Scan;
+}
+
+static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calendar_service_defer(
+    const LaneConfig &cfg, uint32_t task, uint64_t *cursor, CalendarUrmaFastPoll *fast = nullptr
+) {
     const uint64_t ref = *cursor != 0 ? *cursor : percounter_gm_read(cfg.counters[task].calendar_defer_head);
     if (ref == 0) return true;
     if (ref > cfg.async_completion_capacity) {
@@ -220,7 +295,8 @@ percounter_calendar_service_defer(const LaneConfig &cfg, uint32_t task, uint64_t
     }
     auto &group = cfg.async_completions[ref - 1];
     *cursor = percounter_gm_read(group.next);
-    const uint64_t lane = 1 + cfg.cluster_index * PLATFORM_CORES_PER_BLOCKDIM + cfg.cluster_lane;
+    if (fast && fast->ref == ref) return percounter_calendar_settle_urma(cfg, task, *fast);
+    const uint64_t lane = percounter_calendar_owner_id(cfg);
     auto &owner_word = group.calendar_defer_owner;
     uint64_t owner = percounter_gm_read(owner_word);
     if (owner == 0) {
@@ -237,6 +313,12 @@ percounter_calendar_service_defer(const LaneConfig &cfg, uint32_t task, uint64_t
     ProfileScope profile_scope(cfg.scalar, ProfilePhase::AsyncPoll);
     const uint64_t pending = percounter_gm_read(group.pending_mask);
     uint64_t remaining = pending;
+    // Keep the current probe while scanning a group that might still need
+    // several conditions. It can take over on a later single-condition visit.
+    const bool multiple = (pending & (pending - 1)) != 0;
+    auto *probe = fast && (!fast->ref || !multiple) ? &fast->urma : nullptr;
+    const uint64_t saved_address = probe ? probe->probe_address : 0;
+    if (probe) probe->probe_address = 0;
     for (uint64_t conditions = pending; conditions != 0; conditions &= conditions - 1) {
         const uint32_t index = static_cast<uint32_t>(__builtin_ctzll(conditions));
         auto &entry = group.entries[index];
@@ -244,7 +326,7 @@ percounter_calendar_service_defer(const LaneConfig &cfg, uint32_t task, uint64_t
         const CompletionToken token{
             entry.addr, entry.expected_value, entry.engine, entry.completion_type, entry.backend_cookie
         };
-        const CompletionPollResult result = percounter_poll_valid_completion(token, cfg.control, group);
+        const auto result = percounter_poll_valid_completion(token, cfg.control, group, probe);
         if (result.state == CompletionPollState::FAILED) {
             percounter_fail(cfg, SchedulerGraphResult::ASYNC_COMPLETION_INVALID, task);
             return false;
@@ -252,44 +334,45 @@ percounter_calendar_service_defer(const LaneConfig &cfg, uint32_t task, uint64_t
         if (result.state == CompletionPollState::READY) remaining &= ~(uint64_t{1} << index);
     }
     if (remaining != pending) percounter_gm_store(group.pending_mask, remaining);
+    if (probe) {
+        if (!probe->valid()) {
+            probe->probe_address = saved_address;
+        } else if ((remaining & (remaining - 1)) == 0) {
+            fast->completion = percounter_gm_read(group.completion_add_cmd);
+            fast->sample = percounter_gm_read(group.calendar_sample);
+            fast->polls = 0;
+            fast->row_busy = false;
+            fast->ref = ref;
+        } else {
+            // A multi-condition group stays on the regular cursor.
+            fast->ref = 0;
+        }
+    }
     if (remaining != 0) return true;
-
-    percounter_record_task_event(
-        cfg, PercounterTaskEventKind::DeferSignalReady, 0, percounter_task_event_clock(cfg), ref
-    );
-    percounter_calendar_record_defer_completion(percounter_gm_read(group.calendar_sample));
-    percounter_memory_barrier();
-    const uint64_t completion = percounter_gm_read(group.completion_add_cmd);
-    if (completion != 0) percounter_calendar_add(completion);
-    else percounter_gm_fetch_add_issue(cfg.counters[task].calendar_barrier_defer_pending, UINT64_MAX);
-    const uint64_t issued = percounter_task_event_clock(cfg);
-    percounter_memory_barrier();
-    percounter_gm_fetch_add_issue(cfg.control->async_settled, uint64_t{1});
-    percounter_gm_store(owner_word, UINT64_MAX);
-    percounter_record_task_event(cfg, PercounterTaskEventKind::DeferredCompletionIssue, 0, issued, ref);
+    percounter_calendar_finish_defer(cfg, task, ref, group);
     return true;
 }
 
 inline __aicore__ CompletionPollState percounter_calendar_check_deferred_word(
     const LaneConfig &cfg, uint32_t word, uint32_t target, uint32_t task, uint32_t bit, uint64_t *cursor,
-    uint32_t *remaining
+    uint32_t *remaining, CalendarUrmaFastPoll *fast = nullptr
 ) {
     const uint32_t observed = word & CALENDAR_COUNT_MASK;
     if (observed >= target) return CompletionPollState::READY;
     const bool has_defer = (word & bit) != 0;
     if (remaining != nullptr) *remaining = has_defer ? 0 : target - observed;
-    if (__builtin_expect(has_defer, false) && !percounter_calendar_service_defer(cfg, task, cursor))
+    if (__builtin_expect(has_defer, false) && !percounter_calendar_service_defer(cfg, task, cursor, fast))
         return CompletionPollState::FAILED;
     return CompletionPollState::PENDING;
 }
 
 inline __aicore__ CompletionPollState percounter_calendar_poll_deferred_count(
     const LaneConfig &cfg, uint64_t address, uint32_t target, uint32_t task, uint32_t bit, uint64_t *cursor,
-    uint32_t *remaining = nullptr
+    uint32_t *remaining = nullptr, CalendarUrmaFastPoll *fast = nullptr
 ) {
     auto *counter = reinterpret_cast<__gm__ volatile uint32_t *>(address);
     return percounter_calendar_check_deferred_word(
-        cfg, percounter_soc_sram_read(*counter), target, task, bit, cursor, remaining
+        cfg, percounter_soc_sram_read(*counter), target, task, bit, cursor, remaining, fast
     );
 }
 
@@ -302,15 +385,25 @@ static __attribute__((noinline)) __aicore__ bool percounter_calendar_wait_pendin
     bool first = true;
     bool failed = false;
     uint64_t cursor = 0;
+    CalendarUrmaFastPoll fast{};
     uint32_t retry_delay = 0;
     const bool finished = percounter_calendar_wait(
         cfg,
         [&]() __aicore__ {
+            if (fast.ref != 0) {
+                const auto step = percounter_calendar_probe_urma(cfg, task, fast);
+                if (step == CalendarUrmaStep::Pending) return false;
+                if (step == CalendarUrmaStep::Stop) {
+                    failed = true;
+                    return true;
+                }
+            }
             const uint32_t word = first ? first_word : percounter_soc_sram_read(*counter);
             first = false;
             uint32_t remaining = 0;
-            const auto state =
-                percounter_calendar_check_deferred_word(cfg, word, target, task, bit, &cursor, &remaining);
+            const auto state = percounter_calendar_check_deferred_word(
+                cfg, word, target, task, bit, &cursor, &remaining, !fused ? &fast : nullptr
+            );
             failed = state == CompletionPollState::FAILED;
             retry_delay =
                 fused ? (remaining > 2 ? retry_cycles : 0) : retry_cycles * percounter_calendar_retry_scale(remaining);
@@ -331,7 +424,8 @@ inline __aicore__ bool percounter_calendar_wait_deferred_threshold(
 }
 
 inline __aicore__ CompletionPollState percounter_calendar_poll_completion(
-    const LaneConfig &cfg, uint64_t command, uint64_t target, uint64_t *cursor, uint32_t *remaining = nullptr
+    const LaneConfig &cfg, uint64_t command, uint64_t target, uint64_t *cursor, uint32_t *remaining = nullptr,
+    CalendarUrmaFastPoll *fast = nullptr
 ) {
     const uint64_t tag = command & CALENDAR_WAIT_TAG_MASK;
     auto *counter = reinterpret_cast<__gm__ volatile uint32_t *>(command & ~CALENDAR_WAIT_TAG_MASK);
@@ -346,7 +440,7 @@ inline __aicore__ CompletionPollState percounter_calendar_poll_completion(
     }
     return percounter_calendar_poll_deferred_count(
         cfg, command & ~CALENDAR_WAIT_TAG_MASK, static_cast<uint32_t>(target) & CALENDAR_COUNT_MASK, task,
-        uint32_t{1} << bit_index, cursor, remaining
+        uint32_t{1} << bit_index, cursor, remaining, fast
     );
 }
 
@@ -799,16 +893,54 @@ inline __aicore__ bool percounter_calendar_enter(
     return true;
 }
 
-template <bool Summarized = false, typename WaitTable>
+template <bool Summarized, bool CheckDefer>
+struct CalendarFollowerPoll {
+    struct NoProbe {};
+    static constexpr bool probe_enabled = !Summarized && CheckDefer;
+    uint32_t attempts{0};
+    uint64_t cursor{0};
+    std::conditional_t<probe_enabled, CalendarUrmaFastPoll, NoProbe> fast{};
+    PercounterWaitSource source{PercounterWaitSource::DirectCounter};
+
+    inline __aicore__ CompletionPollState
+    step(const LaneConfig &cfg, uint64_t command, uint64_t target, uint32_t sequence) {
+        const uint32_t peer = 3 - cfg.cluster_lane;
+        if (percounter_ssbuf_load_field(&cfg.ssbuf->mix.release[peer]) >= sequence) {
+            if constexpr (TaskProfileCompilation<>::enabled) source = PercounterWaitSource::MixRelease;
+            return CompletionPollState::READY;
+        }
+        // An owner can be waiting on another rank. Keep the original counter
+        // escape, but service this lane's claimed URMA record every turn.
+        if constexpr (Summarized) {
+            if (++attempts % CALENDAR_FOLLOWER_FANIN_INTERVAL != 0) return CompletionPollState::PENDING;
+            auto *summary = reinterpret_cast<__gm__ volatile uint32_t *>(command & ~CALENDAR_WAIT_TAG_MASK);
+            return (percounter_soc_sram_read(*summary) & CALENDAR_COUNT_MASK) >= static_cast<uint32_t>(target) ?
+                       CompletionPollState::READY :
+                       CompletionPollState::PENDING;
+        } else {
+            CalendarUrmaFastPoll *probe = nullptr;
+            if constexpr (probe_enabled) probe = &fast;
+            if (probe && probe->ref != 0) {
+                const auto action = percounter_calendar_probe_urma(cfg, static_cast<uint32_t>(target >> 32), *probe);
+                if (action == CalendarUrmaStep::Pending) return CompletionPollState::PENDING;
+                if (action == CalendarUrmaStep::Stop) return CompletionPollState::FAILED;
+            } else if (++attempts % CALENDAR_FOLLOWER_DONE_INTERVAL != 0) {
+                return CompletionPollState::PENDING;
+            }
+            return percounter_calendar_poll_completion(cfg, command, target, &cursor, nullptr, probe);
+        }
+    }
+};
+
+template <bool Summarized = false, bool CheckDefer = true, typename WaitTable>
 inline __aicore__ bool
 percounter_calendar_wait_cluster_input(const LaneConfig &cfg, WaitTable wait_table, uint32_t sequence, uint64_t entry) {
-    const uint32_t peer = 3 - cfg.cluster_lane;
     const auto *wait = wait_table();
     const uint64_t command = wait->read_cmd;
     const uint64_t target = wait->target;
-    auto *summary = reinterpret_cast<__gm__ volatile uint32_t *>(command & ~CALENDAR_WAIT_TAG_MASK);
-    const uint32_t threshold = static_cast<uint32_t>(target);
     if constexpr (Summarized) {
+        auto *summary = reinterpret_cast<__gm__ volatile uint32_t *>(command & ~CALENDAR_WAIT_TAG_MASK);
+        const uint32_t threshold = static_cast<uint32_t>(target);
         const uint64_t tag = command & CALENDAR_WAIT_TAG_MASK;
         const uint32_t writers = static_cast<uint32_t>(target >> 32);
         if (summary == nullptr || threshold == 0 || threshold > CALENDAR_COUNT_MASK ||
@@ -818,36 +950,20 @@ percounter_calendar_wait_cluster_input(const LaneConfig &cfg, WaitTable wait_tab
             return false;
         }
     }
-    uint32_t attempts = 0;
-    PercounterWaitSource source = PercounterWaitSource::DirectCounter;
+    CalendarFollowerPoll<Summarized, CheckDefer> poll{};
     const uint64_t wait_begin = percounter_l2_clock();
-    uint64_t cursor = 0;
     bool failed = false;
     if (!percounter_calendar_wait(
             cfg,
             [&]() __aicore__ {
-                if (percounter_ssbuf_load_field(&cfg.ssbuf->mix.release[peer]) >= sequence) {
-                    if constexpr (TaskProfileCompilation<>::enabled) source = PercounterWaitSource::MixRelease;
-                    return true;
-                }
-                // Device communication may have dependencies outside this rank's
-                // calendar. Keep the original DONE observer as an escape path.
-                constexpr uint32_t interval =
-                    Summarized ? CALENDAR_FOLLOWER_FANIN_INTERVAL : CALENDAR_FOLLOWER_DONE_INTERVAL;
-                if (++attempts % interval != 0) return false;
-                if constexpr (Summarized) {
-                    // A follower has no assigned producer to service.
-                    return (percounter_soc_sram_read(*summary) & CALENDAR_COUNT_MASK) >= threshold;
-                } else {
-                    const auto state = percounter_calendar_poll_completion(cfg, command, target, &cursor);
-                    failed = state == CompletionPollState::FAILED;
-                    return state != CompletionPollState::PENDING;
-                }
+                const auto state = poll.step(cfg, command, target, sequence);
+                failed = state == CompletionPollState::FAILED;
+                return state != CompletionPollState::PENDING;
             }
         ) ||
         failed)
         return false;
-    percounter_confirm_l2_wait(cfg, wait_begin, source);
+    percounter_confirm_l2_wait(cfg, wait_begin, poll.source);
     // The memory barrier before kernel entry acquires either observation.
     percounter_record_task_event(cfg, PercounterTaskEventKind::InputsReady, entry, percounter_detail_event_clock(cfg));
     return true;
@@ -1934,9 +2050,10 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 return false;
             }
             const uint32_t sequence = sequence_base + mix_delta;
-            const bool ready = (flags & CALENDAR_EXEC_FANIN) != 0 ?
-                                   percounter_calendar_wait_cluster_input<true>(cfg, wait_table, sequence, entry) :
-                                   percounter_calendar_wait_cluster_input(cfg, wait_table, sequence, entry);
+            const bool ready =
+                (flags & CALENDAR_EXEC_FANIN) != 0 ?
+                    percounter_calendar_wait_cluster_input<true>(cfg, wait_table, sequence, entry) :
+                    percounter_calendar_wait_cluster_input<false, CheckDefer>(cfg, wait_table, sequence, entry);
             if (!ready) return false;
         } else if ((flags & CALENDAR_EXEC_FANIN) != 0) {
             const auto retry_cycles = percounter_calendar_retry_cycles(cfg, blocks, wait_count != 0);

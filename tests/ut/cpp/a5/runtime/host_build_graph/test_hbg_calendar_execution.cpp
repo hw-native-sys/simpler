@@ -26,10 +26,13 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
+
+#include "../urma_queue_fixture.h"
 
 namespace {
 using namespace simpler::percounter;
@@ -392,6 +395,303 @@ struct CalendarDeferTest : testing::Test {
         ASSERT_TRUE(deferred);
     }
 };
+
+struct CalendarUrmaPollTest : CalendarDeferTest {
+    struct RunImage {
+        PercounterControl control{};
+        UrmaRunBinding binding{};
+    } image;
+    simpler::test::UrmaQueueFixture queues;
+    std::array<UrmaRowOwner, simpler::test::kRows> owners{};
+    std::array<PercounterAsyncCompletion, 7> registrations{};
+    std::array<DeferredCompletionEntry, 2> conditions{};
+    PercounterSsbufRegion cluster{};
+    LaneConfig follower{};
+    CalendarFollowerPoll<false, true> poll{};
+
+    CalendarUrmaPollTest() {
+        image.binding = {queues.addr(), queues.workspace_size(), reinterpret_cast<uint64_t>(owners.data()), 0, 4, 2, 2};
+        image.control.urma.offset = offsetof(RunImage, binding);
+        image.control.urma.count = 1;
+        image.control.image_bytes = sizeof(image);
+        producer.control = &image.control;
+        producer.async_entries = conditions.data();
+        producer.async_completions = registrations.data();
+        producer.async_completion_capacity = registrations.size();
+        producer.urma_sender_plus_one = 1;
+        follower = producer;
+        follower.cluster_lane = 2;
+        follower.bind_ssbuf(&cluster);
+    }
+
+    void register_urma(uint32_t row, bool with_counter = false) {
+        auto &entry = conditions[0];
+        entry.addr = (uint64_t{row} << 32) | 1U;
+        entry.expected_value = 1;
+        entry.engine = COMPLETION_ENGINE_URMA;
+        entry.completion_type = COMPLETION_TYPE_URMA_EVENT_HANDLE;
+        entry.backend_cookie = queues.addr();
+        conditions[1] = entries[0];
+        scratch.count = with_counter ? 2 : 1;
+        bool deferred = false;
+        ASSERT_TRUE(percounter_calendar_seal(producer, &extra, &sample, 0, false, &deferred));
+        ASSERT_TRUE(deferred);
+    }
+
+    CompletionPollState step() { return poll.step(follower, wait.read_cmd, wait.target, 1); }
+
+    void pending(uint32_t rounds) {
+        for (uint32_t i = 0; i < rounds; ++i)
+            ASSERT_EQ(step(), CompletionPollState::PENDING) << i;
+    }
+};
+
+TEST_F(CalendarUrmaPollTest, FollowerProbesItsClaimAheadOfSixForeignRecordsAndPublishesOnce) {
+    wait.target += 6;
+    for (uint32_t i = 0; i < 6; ++i) {
+        conditions[0] = entries[0];
+        seal(sample);
+        percounter_gm_store(registrations[i].calendar_defer_owner, uint64_t{2});
+    }
+    register_urma(4);
+    pending(CALENDAR_FOLLOWER_DONE_INTERVAL - 1);
+    EXPECT_EQ(registrations[6].calendar_defer_owner, 0U);
+    pending(1);
+    ASSERT_EQ(poll.fast.ref, 7U);
+    ASSERT_EQ(poll.cursor, 6U);
+    pending(CALENDAR_URMA_PROBE_INTERVAL - 1);
+    EXPECT_EQ(poll.cursor, 6U);
+    pending(1);
+    EXPECT_EQ(poll.cursor, 5U);
+    ASSERT_EQ(poll.fast.ref, 7U);
+    LaneConfig other = producer;
+    other.cluster_lane = 1;
+    signal = 1;
+    uint64_t other_cursor = 6;
+    for (uint32_t i = 0; i < 6; ++i)
+        ASSERT_TRUE(percounter_calendar_service_defer(other, 0, &other_cursor));
+    ASSERT_EQ(done, defer_bit | 6U);
+    queues.set_cqe(4, 0, true);
+    ASSERT_EQ(step(), CompletionPollState::READY);
+    EXPECT_EQ(registrations[6].pending_mask, 0U);
+    EXPECT_EQ(registrations[6].calendar_defer_owner, UINT64_MAX);
+    EXPECT_EQ(done, defer_bit | 7U);
+    EXPECT_EQ(image.control.async_settled, 7U);
+    ASSERT_TRUE(percounter_calendar_wait_list(follower, &wait, 1));
+    EXPECT_EQ(image.control.async_settled, 7U);
+}
+
+TEST_F(CalendarUrmaPollTest, BusyClaimDoesNotStarveALateGroupOrDisplaceTheRescanCursor) {
+    wait.target += 1;
+    register_urma(4);
+    pending(CALENDAR_FOLLOWER_DONE_INTERVAL);
+    ASSERT_EQ(poll.fast.ref, 1U);
+    ASSERT_EQ(poll.cursor, 0U);
+    queues.set_cqe(4, 0, true);
+    owners[4].value = UrmaRowOwner::inspecting;
+    register_urma(5);
+    pending(CALENDAR_URMA_PROBE_INTERVAL - 1);
+    EXPECT_EQ(registrations[1].calendar_defer_owner, 0U);
+    EXPECT_EQ(poll.fast.ref, 1U);
+    pending(1);
+    EXPECT_EQ(poll.cursor, 1U);
+    ASSERT_EQ(poll.fast.ref, 2U);
+    EXPECT_EQ(owners[4].value, UrmaRowOwner::inspecting);
+    EXPECT_EQ(done, defer_bit);
+    queues.set_cqe(5, 0, true);
+    pending(1);
+    EXPECT_EQ(done, defer_bit | 1U);
+    EXPECT_EQ(registrations[1].calendar_defer_owner, UINT64_MAX);
+    owners[4].value = 0;
+    for (uint32_t i = 0; i <= 2 * CALENDAR_FOLLOWER_DONE_INTERVAL && !(done & 2U); ++i)
+        ASSERT_NE(step(), CompletionPollState::FAILED);
+    EXPECT_EQ(done, defer_bit | 2U);
+    EXPECT_EQ(image.control.async_settled, 2U);
+}
+
+TEST_F(CalendarUrmaPollTest, TailDetectsAnOlderCompletionAfterTheCqeHasWrapped) {
+    register_urma(4);
+    pending(CALENDAR_FOLLOWER_DONE_INTERVAL);
+    ASSERT_EQ(poll.fast.ref, 1U);
+    queues.set_cqe(4, simpler::test::kDepth, true);
+    const auto tail = simpler::test::kDepth + 1;
+    queues.cq_tail[4] = queues.sq_tail[4] = queues.cq_doorbell[4] = tail;
+    pending(CALENDAR_URMA_PROBE_INTERVAL - 1);
+    EXPECT_EQ(done, defer_bit);
+    ASSERT_EQ(step(), CompletionPollState::READY);
+    EXPECT_EQ(queues.cq_tail[4], tail);
+    EXPECT_EQ(queues.sq_tail[4], tail);
+    EXPECT_EQ(queues.cq_doorbell[4], tail);
+    EXPECT_EQ(image.control.async_settled, 1U);
+}
+
+TEST_F(CalendarUrmaPollTest, ArmsOnlyTheRemainingUrmaConditionAndPropagatesItsError) {
+    register_urma(4, true);
+    pending(CALENDAR_FOLLOWER_DONE_INTERVAL);
+    EXPECT_EQ(poll.fast.ref, 0U);
+    EXPECT_EQ(registrations[0].pending_mask, 3U);
+    signal = 1;
+    pending(CALENDAR_FOLLOWER_DONE_INTERVAL);
+    ASSERT_EQ(poll.fast.ref, 1U);
+    EXPECT_EQ(registrations[0].pending_mask, 1U);
+    queues.set_cqe(4, 0, true, 1);
+    EXPECT_EQ(step(), CompletionPollState::FAILED);
+    EXPECT_EQ(poll.fast.ref, 0U);
+    EXPECT_EQ(image.control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::ASYNC_COMPLETION_INVALID));
+    EXPECT_EQ(owners[4].value, 0U);
+    EXPECT_EQ(queues.cq_tail[4], 0U);
+    EXPECT_EQ(done, defer_bit);
+    EXPECT_EQ(image.control.async_settled, 0U);
+}
+
+TEST_F(CalendarUrmaPollTest, PeerReleasePrecedesAnActiveProbe) {
+    register_urma(4);
+    pending(CALENDAR_FOLLOWER_DONE_INTERVAL);
+    ASSERT_NE(poll.fast.ref, 0U);
+    queues.set_cqe(4, 0, true, 1);
+    percounter_ssbuf_store_release(&cluster.mix.release[1], 1);
+    EXPECT_EQ(step(), CompletionPollState::READY);
+    EXPECT_EQ(image.control.lane_error, 0U);
+    EXPECT_EQ(image.control.async_settled, 0U);
+}
+
+#if defined(__linux__)
+// Step the simulated wait at SPIN_WAIT_HINT without racing the polling thread.
+static thread_local std::function<void()> on_calendar_yield;
+extern "C" int __real_sched_yield();
+extern "C" int __wrap_sched_yield() {
+    if (!on_calendar_yield) return __real_sched_yield();
+    on_calendar_yield();
+    return 0;
+}
+
+struct CalendarUrmaWaitTest : CalendarUrmaPollTest {
+    void TearDown() override { on_calendar_yield = {}; }
+
+    void complete_on_first_retry() {
+        wait.target += 6;
+        for (uint32_t i = 0; i < 6; ++i) {
+            conditions[0] = entries[0];
+            seal(sample);
+        }
+        signal = 1;
+        uint64_t cursor = 0;
+        for (uint32_t i = 0; i < 6; ++i)
+            ASSERT_TRUE(percounter_calendar_service_defer(producer, 0, &cursor));
+        ASSERT_EQ(done, defer_bit | 6U);
+        register_urma(4);
+        on_calendar_yield = [&] {
+            if (++retries == 1) queues.set_cqe(4, 0, true);
+            if (retries > 8) lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+        };
+    }
+
+    uint32_t retries{0};
+};
+
+TEST_F(CalendarUrmaWaitTest, ActiveProbeReturnsToTheLifecycleCheckWithoutPublishing) {
+    register_urma(4);
+    on_calendar_yield = [&] {
+        if (++retries == CALENDAR_FOLLOWER_DONE_INTERVAL) lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    };
+    EXPECT_FALSE(percounter_calendar_wait_cluster_input(
+        follower,
+        [&] {
+            return &wait;
+        },
+        1, 0
+    ));
+    EXPECT_EQ(registrations[0].calendar_defer_owner, percounter_calendar_owner_id(follower));
+    EXPECT_EQ(image.control.lane_error, 0U);
+    EXPECT_EQ(image.control.async_settled, 0U);
+    EXPECT_EQ(done, defer_bit);
+    EXPECT_EQ(owners[4].value, 0U);
+}
+
+TEST_F(CalendarUrmaWaitTest, DirectInputProbesBeforeRevisitingSixSettledRecords) {
+    ASSERT_NO_FATAL_FAILURE(complete_on_first_retry());
+    ASSERT_TRUE(percounter_calendar_wait_list(follower, &wait, 1));
+    EXPECT_EQ(retries, 1U);
+    EXPECT_EQ(image.control.async_settled, 7U);
+}
+
+TEST_F(CalendarUrmaWaitTest, ExitWaitProbesTheSecondInputIndependently) {
+    ASSERT_NO_FATAL_FAILURE(complete_on_first_retry());
+    second_input = 1;
+    struct Program {
+        CalendarRangeHeader header{};
+        CalendarWait inputs[2]{};
+    } program;
+    program.inputs[0] = {reinterpret_cast<uint64_t>(&second_input) | CALENDAR_WAIT_NOTIFY, 1};
+    program.inputs[1] = wait;
+    ASSERT_TRUE(percounter_calendar_wait_exit(
+        follower, reinterpret_cast<const uint8_t *>(&program), sizeof(program), offsetof(Program, inputs), 2
+    ));
+    EXPECT_EQ(retries, 1U);
+    EXPECT_EQ(image.control.async_settled, 7U);
+}
+
+TEST_F(CalendarUrmaWaitTest, WaveWaitProbesAfterThePhysicalBarrier) {
+    ASSERT_NO_FATAL_FAILURE(complete_on_first_retry());
+    bool saw_pending = false;
+    ASSERT_TRUE(percounter_calendar_wait_wave_defer(follower, &wait, saw_pending));
+    EXPECT_TRUE(saw_pending);
+    EXPECT_EQ(retries, 1U);
+    EXPECT_EQ(image.control.async_settled, 7U);
+}
+
+TEST_F(CalendarUrmaWaitTest, FusedHelperKeepsCheckingTheSharedThreshold) {
+    register_urma(4);
+    const uint64_t address = reinterpret_cast<uint64_t>(&done);
+    const uint64_t target = (uint64_t{2} << 32) | 2;
+    const CalendarWait inputs[]{{address | CALENDAR_WAIT_FUSED_FANIN, target}, {wait.read_cmd, wait.target + 1}};
+    on_calendar_yield = [&] {
+        if (++retries == 1) queues.set_cqe(4, 0, true);
+        if (retries == 2) {
+            EXPECT_EQ(done, defer_bit | 1U);
+            done += 1;
+        }
+        if (retries > 2) lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    };
+    ASSERT_TRUE(percounter_calendar_wait_fused_fanin(follower, inputs, address, target, 0, 1, 0, 0));
+    EXPECT_EQ(retries, 2U);
+    EXPECT_EQ(image.control.async_settled, 1U);
+}
+#endif
+
+TEST_F(CalendarUrmaPollTest, MultiConditionScanKeepsTheActiveProbe) {
+    wait.target += 1;
+    register_urma(4);
+    pending(CALENDAR_FOLLOWER_DONE_INTERVAL);
+    ASSERT_EQ(poll.fast.ref, 1U);
+    const auto address = poll.fast.urma.probe_address;
+    register_urma(5, true);
+    pending(CALENDAR_URMA_PROBE_INTERVAL);
+    ASSERT_EQ(registrations[1].pending_mask, 3U);
+    ASSERT_EQ(poll.fast.ref, 1U);
+    EXPECT_EQ(poll.fast.urma.probe_address, address);
+    queues.set_cqe(4, 0, true);
+    pending(1);
+    EXPECT_EQ(done, defer_bit | 1U);
+    EXPECT_EQ(queues.cq_tail[4], 1U);
+    EXPECT_EQ(queues.cq_tail[5], 0U);
+}
+
+TEST_F(CalendarUrmaPollTest, BusyProbeRetriesAsSoonAsTheRowIsFree) {
+    register_urma(4);
+    pending(CALENDAR_FOLLOWER_DONE_INTERVAL);
+    queues.set_cqe(4, 0, true);
+    owners[4].value = UrmaRowOwner::inspecting;
+    pending(1);
+    ASSERT_TRUE(poll.fast.row_busy);
+    pending(2);
+    EXPECT_TRUE(poll.fast.row_busy);
+    EXPECT_EQ(done, defer_bit);
+    owners[4].value = 0;
+    EXPECT_EQ(step(), CompletionPollState::READY);
+    EXPECT_FALSE(poll.fast.row_busy);
+    EXPECT_EQ(image.control.async_settled, 1U);
+}
 
 TEST(CalendarLifecycle, EarlyAndLateWorkersAcknowledgeOnlyTheirOwnRejectedExitAcrossWrap) {
     PercounterControl control{};

@@ -1879,6 +1879,34 @@ TEST(CalendarPhases, DiamondPreservesBothCounterWaits) {
     }
 }
 
+TEST(CalendarPhases, DeferredInputsKeepSingleAndMultiBlockWaitsUnpaced) {
+    for (const int blocks : {1, 2}) {
+        for (bool deferred : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "producer blocks=" << blocks << " deferred=" << deferred);
+            auto phase = wave_phase({vector_wave(blocks), cube_wave(1, {0})}, false);
+            phase.tasks[0].may_defer = deferred;
+            PreparedOrdinaryCalendar prepared;
+            ASSERT_TRUE(prepare_fixed_waves(phase, 3, {0, 2}, prepared));
+            const auto row = prepared.row(prepared.layout.indexes[2]);
+            ASSERT_EQ(row.wait_count, 1U);
+            EXPECT_EQ((row.flags & CALENDAR_EXEC_PACED_WAIT) != 0, !deferred);
+        }
+    }
+}
+
+TEST(CalendarPhases, EitherDeferredInputPreventsPacingThePair) {
+    for (const int deferred : {-1, 0, 1}) {
+        SCOPED_TRACE(deferred);
+        auto phase = wave_phase({vector_wave(1), vector_wave(1), cube_wave(1, {0, 1})}, false);
+        if (deferred >= 0) phase.tasks[deferred].may_defer = true;
+        PreparedOrdinaryCalendar prepared;
+        ASSERT_TRUE(prepare_fixed_waves(phase, 3, {0, 2, 2}, prepared));
+        const auto row = prepared.row(prepared.layout.indexes[2]);
+        ASSERT_EQ(row.wait_count, 2U);
+        EXPECT_EQ((row.flags & CALENDAR_EXEC_PACED_WAIT) != 0, deferred < 0);
+    }
+}
+
 TEST(CalendarPhases, CubeFanoutUsesPacedCounterPolling) {
     constexpr uint32_t clusters = 2;
     const std::vector<std::vector<int32_t>> fanins{{}, {0}, {0}};

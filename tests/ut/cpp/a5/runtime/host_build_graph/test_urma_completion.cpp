@@ -25,6 +25,7 @@
 namespace {
 using simpler::percounter::poll_urma;
 using simpler::percounter::urma_token_valid;
+using simpler::percounter::UrmaPollCache;
 
 struct CoreObserver : simpler::test::UrmaQueueFixture {
     UrmaRowOwner owners[simpler::test::kRows]{};
@@ -132,6 +133,86 @@ TEST(HbgUrma, BusyRowAndPendingPrefixLeaveBothTargetsAlone) {
     EXPECT_EQ(poll_urma(row.event(3, 2), row.binding, 1).state, CompletionPollState::FAILED);
     EXPECT_EQ(row.cq_tail[0], 0u);
     EXPECT_EQ(row.sq_tail[0], 0u);
+}
+
+TEST(HbgUrma, OnlyTheFirstMissingCqeArmsAProbeAndABusyRetryKeepsIt) {
+    CoreObserver row;
+    row.binding.jetties_per_core = row.info.jettiesPerCore = 2;
+    UrmaPollCache probe{};
+    const auto target = row.event(3, 2);
+    row.owners[0].value = UrmaRowOwner::inspecting;
+    EXPECT_EQ(poll_urma(target, row.binding, 1, &probe).state, CompletionPollState::PENDING);
+    EXPECT_FALSE(probe.valid());
+    row.owners[0].value = 0;
+    row.set_cqe(0, 0, true, 0, 0, 1);
+    ASSERT_EQ(poll_urma(target, row.binding, 1, &probe).state, CompletionPollState::PENDING);
+    // The same group can have a later condition that is already ready.
+    row.set_cqe(1, 0, true);
+    ASSERT_EQ(poll_urma(row.event(1, 1, 1), row.binding, 1, &probe).state, CompletionPollState::READY);
+    ASSERT_TRUE(probe.valid());
+    EXPECT_FALSE(probe.needs_locked_poll());
+    EXPECT_FALSE(probe.target_reached());
+    row.owners[0].value = UrmaRowOwner::inspecting;
+    row.set_cqe(0, 1, true, 0, 0, 2);
+    EXPECT_TRUE(probe.needs_locked_poll());
+    EXPECT_EQ(probe.poll_locked().state, CompletionPollState::PENDING);
+    EXPECT_TRUE(probe.valid());
+    EXPECT_EQ(row.owners[0].value, UrmaRowOwner::inspecting);
+    EXPECT_EQ(row.cq_tail[0], 0u);
+    EXPECT_EQ(row.sq_tail[0], 0u);
+    row.owners[0].value = 0;
+    ASSERT_EQ(probe.poll_locked().state, CompletionPollState::READY);
+    EXPECT_EQ(row.cq_tail[0], 2u);
+    EXPECT_EQ(row.sq_tail[0], 3u);
+    EXPECT_EQ(row.cq_doorbell[0], 2u);
+    EXPECT_EQ(row.owners[0].verified_targets, (uint64_t{2} << 32) | 3);
+    EXPECT_EQ(row.owners[0].value, 0u);
+}
+
+TEST(HbgUrma, LockedRetryChecksErrorsAcrossTheWholeCqePrefix) {
+    for (const uint32_t failed : {0u, 1u}) {
+        CoreObserver row;
+        UrmaPollCache probe{};
+        ASSERT_EQ(poll_urma(row.event(2, 2), row.binding, 1, &probe).state, CompletionPollState::PENDING);
+        ASSERT_TRUE(probe.valid());
+        if (failed == 1) {
+            row.set_cqe(0, 0, true);
+            ASSERT_TRUE(probe.needs_locked_poll());
+            ASSERT_EQ(probe.poll_locked().state, CompletionPollState::PENDING);
+            EXPECT_FALSE(probe.needs_locked_poll());
+        }
+        row.set_cqe(0, failed, true, 1);
+        ASSERT_TRUE(probe.needs_locked_poll());
+        const auto result = probe.poll_locked();
+        EXPECT_EQ(result.state, CompletionPollState::FAILED);
+        EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+        EXPECT_EQ(row.cq_tail[0], 0u);
+        EXPECT_EQ(row.sq_tail[0], 0u);
+        EXPECT_EQ(row.cq_doorbell[0], 0u);
+        EXPECT_EQ(row.owners[0].verified_targets, 0u);
+        EXPECT_EQ(row.owners[0].value, 0u);
+    }
+}
+
+TEST(HbgUrma, CqTailCatchesAReusedProbeSlotAfterAnOddLap) {
+    CoreObserver row;
+    UrmaPollCache probe{};
+    ASSERT_EQ(poll_urma(row.event(1, 1), row.binding, 1, &probe).state, CompletionPollState::PENDING);
+    ASSERT_TRUE(probe.valid());
+    constexpr uint32_t depth = simpler::test::kDepth;
+    for (uint32_t seq = 0; seq < depth; ++seq)
+        row.set_cqe(0, seq, true);
+    ASSERT_EQ(poll_urma(row.event(depth, depth), row.binding, 1).state, CompletionPollState::READY);
+    row.set_cqe(0, depth, true);
+    constexpr uint32_t newer = depth + 1;
+    ASSERT_EQ(poll_urma(row.event(newer, newer), row.binding, 1).state, CompletionPollState::READY);
+    EXPECT_FALSE(probe.needs_locked_poll());
+    ASSERT_TRUE(probe.target_reached());
+    EXPECT_EQ(probe.poll_locked().state, CompletionPollState::READY);
+    EXPECT_EQ(row.cq_tail[0], newer);
+    EXPECT_EQ(row.sq_tail[0], newer);
+    EXPECT_EQ(row.cq_doorbell[0], newer);
+    EXPECT_EQ(row.owners[0].verified_targets, (uint64_t{newer} << 32) | newer);
 }
 
 TEST(HbgUrma, RejectsHardwareDoorbellWithoutPublishing) {
@@ -245,6 +326,23 @@ TEST(HbgUrma, ZeroPackedTargetAfterWrapStillRequiresTheBoundPeerAndSender) {
     EXPECT_EQ(poll_urma(token, row.binding, 1).state, CompletionPollState::PENDING);
     row.set_cqe(0, UINT32_MAX, true);
     EXPECT_EQ(poll_urma(token, row.binding, 1).state, CompletionPollState::READY);
+    EXPECT_EQ(row.sq_tail[0], 0u);
+    EXPECT_EQ(row.cq_tail[0], 0u);
+}
+
+TEST(HbgUrma, AProbeCanTrackZeroTargetsAcrossSequenceWrap) {
+    CoreObserver row;
+    const auto token = row.event(0, 0);
+    row.cq_tail[0] = row.sq_tail[0] = UINT32_MAX;
+    row.set_cqe(0, UINT32_MAX, false);
+    UrmaPollCache probe{};
+    ASSERT_EQ(poll_urma(token, row.binding, 1, &probe).state, CompletionPollState::PENDING);
+    ASSERT_TRUE(probe.valid());
+    EXPECT_FALSE(probe.needs_locked_poll());
+    EXPECT_FALSE(probe.target_reached());
+    row.set_cqe(0, UINT32_MAX, true);
+    EXPECT_TRUE(probe.needs_locked_poll());
+    EXPECT_EQ(probe.poll_locked().state, CompletionPollState::READY);
     EXPECT_EQ(row.sq_tail[0], 0u);
     EXPECT_EQ(row.cq_tail[0], 0u);
 }

@@ -34,7 +34,7 @@ a5_hbg_case(test_hbg_calendar_execution.cpp NO_OBJS TIMEOUT 20
 
 a5_hbg_case(test_hbg_calendar_scalar_memory.cpp NO_OBJS TIMEOUT 20
     SOURCES scalar_memory_unprofiled.cpp test_urma_completion.cpp test_urma_requests.cpp
-    INCLUDES ${SIMPLER_SRC}/a5/platform/sim/aicore
+    INCLUDES ${A5_HBG_DIR} ${A5_HBG_DIR}/aicore ${SIMPLER_SRC}/a5/platform/sim/aicore
     DEFINES __CPU_SIM)
 
 a5_hbg_case(test_hbg_calendar_phases.cpp ORCH TIMEOUT 20
@@ -57,6 +57,9 @@ a5_hbg_case(test_hbg_nonce_exit.cpp NO_OBJS TIMEOUT 20
         ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/cache_ops.cpp
     INCLUDES ${SIMPLER_SRC}/a5/platform/sim/aicore ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Use the simulator spin hint so the wait tests can advance CQEs between polls.
+    target_include_directories(test_a5_hbg_calendar_execution PRIVATE ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu)
+    target_link_options(test_a5_hbg_calendar_execution PRIVATE -Wl,--wrap=sched_yield)
     target_link_options(test_a5_hbg_nonce_exit PRIVATE -Wl,--wrap=sched_yield)
 endif()
 
