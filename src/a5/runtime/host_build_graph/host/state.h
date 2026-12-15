@@ -470,6 +470,7 @@ inline int publish_calendar_state(
                 if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}))
                     break;
                 entry.plan = std::move(initial);
+                entry.cacheable = false;
                 continue;
             }
             CalendarKey key;
@@ -524,6 +525,9 @@ inline int publish_calendar_state(
                 entry.plan = pending->second.lock();
                 if (entry.plan) {
                     event.status = "REUSE";
+                    // Borrowed in-flight training plans may read live templates for this bind
+                    // but must not write back into phase_templates or admit into range_images.
+                    entry.cacheable = false;
                     continue;
                 }
             }
@@ -539,7 +543,10 @@ inline int publish_calendar_state(
             }
             event.status = "MISS";
             entry.plan = initial;
-            if (api->calendar_feedback_mode() == CalendarFeedbackMode::Disabled) continue;
+            if (api->calendar_feedback_mode() == CalendarFeedbackMode::Disabled) {
+                entry.cacheable = false;
+                continue;
+            }
             const auto sample = std::make_shared<CalendarTraining>();
             sample->cache = cache;
             sample->baseline = initial;
@@ -556,9 +563,9 @@ inline int publish_calendar_state(
             entry.sample = true;
             training[n] = sample;
         }
-        if (!build_range_calendar(
+        if (!build_cached_range_calendar(
                 range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
-                api->pmu_enabled() ? task_metadata.data() : nullptr
+                api->pmu_enabled() ? task_metadata.data() : nullptr, cache.get()
             )) {
             LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
             return PTO_RUNTIME_ERR_INTERNAL;

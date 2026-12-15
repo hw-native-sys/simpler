@@ -420,4 +420,31 @@ bool prepare_ordinary_calendar(
     return true;
 }
 
+bool prepare_range_template(
+    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, PreparedRangeTemplate &prepared
+) {
+    RangeCalendarImage image;
+    image.bytes.resize(sizeof(CalendarRangeHeader));
+    PreparedRangeTemplate result;
+    if (!emit_template(image, phase, plan, clusters, result.layout)) return false;
+    result.execution_rows.resize(result.layout.rows.size());
+    const size_t rows_bytes = result.execution_rows.size() * sizeof(CalendarExecutionRow);
+    std::memcpy(result.execution_rows.data(), image.bytes.data() + result.layout.rows_offset, rows_bytes);
+    result.has_join_table = image.bytes.size() > result.layout.rows_offset + rows_bytes;
+    result.layout.rows_offset = 0;
+    result.uses_cluster_input_share = image.uses_cluster_input_share;
+    prepared = std::move(result);
+    return true;
+}
+
+uint32_t append_range_template(RangeCalendarImage &image, const PreparedRangeTemplate &prepared) {
+    // When materialized, joins immediately follow aligned rows in both images,
+    // so each row's relative join delta is invariant.
+    static_assert(alignof(CalendarExecutionRow) % alignof(CalendarLocalJoin) == 0);
+    const uint32_t rows_offset = image.append_table(prepared.execution_rows);
+    if (rows_offset == 0 || (prepared.has_join_table && image.append_table(prepared.layout.joins) == 0)) return 0;
+    image.uses_cluster_input_share |= prepared.uses_cluster_input_share;
+    return rows_offset;
+}
+
 }  // namespace simpler::percounter::range_calendar_detail
