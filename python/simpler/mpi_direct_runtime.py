@@ -38,7 +38,12 @@ from .mpi_direct_protocol import (
     _gate_recv,
     _gate_send,
 )
-from .mpi_direct_topology import MpiDirectExecutorSpec, MpiDirectTopology, load_runtime_manifest_data
+from .mpi_direct_topology import (
+    MpiDirectExecutorSpec,
+    MpiDirectTopology,
+    load_runtime_manifest_data,
+    supports_a3_direct_mpi,
+)
 from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_BYTES
 
 COMMAND_REQUEST_TAG = int(MpiDirectTag.COMMAND_REQUEST)
@@ -1002,7 +1007,7 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
                 kwargs["task_scope"] = cast("Callable[[Any], contextlib.AbstractContextManager[Any]]", task_scope)
         if hook_state is not None:
             kwargs["task_completed"] = getattr(hook_state, "task_completed", None)
-        if spec.level == 2 and spec.platform in ("a2a3", "a2a3sim") and spec.runtime == "tensormap_and_ringbuffer":
+        if spec.level == 2 and supports_a3_direct_mpi(spec.platform, spec.runtime):
             kwargs["run_task"] = channel.run_l2_task
         _run_command_loop(cast(socket.socket, channel), manifest, worker, inner_handles, dispatch_registry, **kwargs)
     except BaseException as exc:  # noqa: BLE001

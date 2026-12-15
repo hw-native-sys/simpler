@@ -305,7 +305,12 @@ from .global_comm_domain import (
 )
 from .host_ddr import HostMappingRegistry
 from .host_ddr_l3 import ChildHostMappings, ParentHostMappings
-from .mpi_direct_topology import MpiDirectExecutorSpec, MpiDirectTopology, build_l4_mpi_topology
+from .mpi_direct_topology import (
+    MpiDirectExecutorSpec,
+    MpiDirectTopology,
+    build_l4_mpi_topology,
+    supports_mpi_l2_host_none,
+)
 from .mpi_direct_worker_launch import _WorkerMpiLaunch
 from .orchestrator import (
     Orchestrator,
@@ -6651,8 +6656,8 @@ class Worker:
 
     level=2: wraps the C++ ChipWorker (one NPU device).
     level=3: starts L2 workers in init() from device_ids and optional device_ips.
-             Standalone A3 tensor-ring device workers default to Direct MPI. CPU-only L3
-             workers can opt in with l2_transport="mpi".
+             Standalone A3 tensor-ring device workers default to Direct MPI. A3
+             host-built graph and CPU-only L3 workers can opt in with l2_transport="mpi".
     level=4+: wraps the C++ Worker composite with Worker(level-1)×N as
               NEXT_LEVEL children + SubWorker×M. Children are added via
               add_worker() before init(). An L4 with deployment= declares the
@@ -7961,7 +7966,8 @@ class Worker:
                     remaining,
                     session_timeout,
                     spec.level,
-                    stage_l3_host_buffers=self._mpi_l3_stages_host(spec.worker_id),
+                    stage_l3_host_buffers=spec.level == 3 and self._mpi_l3_stages_host(spec.worker_id),
+                    stage_l2_host_none=(spec.level == 2 and supports_mpi_l2_host_none(spec.platform, spec.runtime)),
                 )
             self._remaining_until(deadline, "direct MPI L3 activation")
             self._observe_mpi_sessions()
