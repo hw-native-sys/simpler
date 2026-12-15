@@ -946,6 +946,45 @@ def test_standalone_worker_forwards_rank_python_to_supervisor(monkeypatch):
         worker.close()
 
 
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+def test_a5_tmr_keeps_mailbox_by_default(platform):
+    with Worker(level=3, platform=platform, device_ids=[0]) as worker:
+        assert not worker._use_default_l3_mpi
+        assert worker._owned_mpi_launch is None
+
+
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+def test_a5_mpi_placement_keeps_device_identity_local_to_each_host(platform):
+    with Worker(
+        level=3,
+        platform=platform,
+        controller_host="192.0.2.10",
+        device_ids=[4, 4, 5],
+        device_ips=[None, "192.0.2.20", None],
+    ) as worker:
+        specs = worker._mpi_direct_worker_specs
+        assert [(s.worker_id, s.host, s.device_ids) for s in specs] == [
+            (0, "192.0.2.10", (4,)),
+            (1, "192.0.2.20", (4,)),
+            (2, "192.0.2.10", (5,)),
+        ]
+        assert all(s.platform == platform and s.comm_profile == "sim" for s in specs)
+
+
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"runtime": "host_build_graph"}, "tensormap_and_ringbuffer"),
+        ({"num_sub_workers": 1}, "Python SubWorkers"),
+        ({"comm_profile": "a3-fabric-v1"}, "comm_profile"),
+    ],
+)
+def test_a5_mpi_rejects_unsupported_options_before_launch(platform, options, message):
+    with pytest.raises(ValueError, match=message):
+        Worker(level=3, platform=platform, device_ids=[0], l2_transport="mpi", **options)
+
+
 def test_l2_submission_requests_pending_cancel_before_launch(monkeypatch):
     import _task_interface  # noqa: PLC0415
 

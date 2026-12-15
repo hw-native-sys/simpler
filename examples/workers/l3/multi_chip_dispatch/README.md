@@ -158,16 +158,17 @@ from host memory, but the runtime handles DMA transparently based on the
 ### Direct MPI across one or more hosts
 
 Run your application with `python app.py` and pass the deployment to its
-`Worker(level=3)`. `Worker.init()` starts an L2 rank for each card. For example,
-use one local card and one remote card:
+`Worker(level=3)`. `Worker.init()` starts an L2 rank for each card. In this
+chip-only example, a single L3 controls a local L2 (worker 0) and a remote
+L2 (worker 1). Both hosts can use the same device ID.
 
 ```python
 worker = Worker(
     level=3,
-    platform="a2a3",
+    platform="a5",  # Use "a2a3" for A2/A3.
     runtime="tensormap_and_ringbuffer",
     controller_host="192.0.2.10",
-    device_ids=[4, 5],
+    device_ids=[4, 4],
     device_ips=[None, "192.0.2.20"],
 )
 # Register ChipCallables here.
@@ -195,7 +196,16 @@ and forwards its arguments to the corresponding Python interpreter.
 
 Standalone `a2a3` and `a2a3sim` Workers using
 `tensormap_and_ringbuffer` default to Direct MPI.
-For a single host, pass only `device_ids`. For a multi-host deployment, pass
+Standalone `a5` and `a5sim` Workers use the mailbox by default. For an A5
+`tensormap_and_ringbuffer` Worker with only chip children, set
+`l2_transport="mpi"` alongside `device_ids` on one host, or pass `device_ips`
+to opt in across hosts. A5 Direct MPI supports ordinary device buffers and
+staged Host tensors. Onboard A5 global communication windows and exportable
+device buffers are unavailable through this path. As with the A5 mailbox,
+a peer failure can cancel a task before launch. Peer cancellation does not
+interrupt a kernel already running on an A5 device.
+
+For a multi-host deployment, pass
 one `device_ips` entry per card. Use `None` or a local IPv4 address for a
 local card, and the target IPv4 address for a remote card. Worker IDs follow
 the input order even when the launcher groups MPI ranks by host. Set
@@ -205,17 +215,20 @@ A standalone CPU-only L3 created with `Worker(level=3, num_sub_workers=N)`
 uses local mailbox subworkers. Set `l2_transport="mpi"` to run its Python
 subworkers as MPI ranks on the controller host.
 
-Direct MPI supports regular Host tensors from `Worker.create_buffer()`, local
-Python subworkers, prewarming, and chip diagnostics. Use
+Direct MPI supports regular Host tensors from `Worker.create_buffer()`,
+prewarming, and chip diagnostics. Only A2/A3 chip Workers can also include
+local Python subworkers in a Direct MPI deployment. Use
 `Worker.flush_diagnostics()` to wait for reports from L2 and
 `Worker.device_memory_info(worker_id)` to query an onboard chip. For local
 workloads using mailbox-specific features, set `l2_transport="mailbox"`.
 
 L2 ranks initialize devices after the application joins the MPI communicator.
-After device initialization is released, the application allows the
-supervisor the cleanup timeout to collect results and exit. A rank without a
-terminal cleanup report stays `unknown`. Restart the application if a dynamic
-join timeout requests it.
+After a fatal L2 command failure, the supervisor waits up to
+`remote_session_timeout_s` (default 30 seconds) for final cleanup reports
+before terminating the remaining MPI job. A rank without a final report has
+`unknown` cleanup status. Restart the application after such a failure or
+when a dynamic join timeout requests it. After a normal close, the application
+can create another MPI Worker.
 
 Direct MPI accepts contiguous Host tensors backed by `make_tensor_arg()` or
 `Worker.create_buffer()`. The scheduler stages inputs when a task is ready and writes outputs back
