@@ -4559,17 +4559,14 @@ NB_MODULE(_task_interface, m) {
             "unmanaged. limit_bytes covers HOST argument staging and the pooled arena "
             "regions only (coverage_is_partial is always 1), so it is not a device-wide ceiling."
         )
-        .def_prop_ro("pipeline_depth", &ChipWorker::pipeline_depth)
-        .def_prop_ro("runtime_slot_count", &ChipWorker::runtime_slot_count)
+        .def_prop_ro("_run_slot_grant", &ChipWorker::runtime_slot_count)
         .def_prop_ro(
             "automatic_admission", &ChipWorker::automatic_admission,
             "Whether this worker's context sizes its own run concurrency."
         )
         .def_prop_ro(
-            "admissible_run_resource_sets", &ChipWorker::admissible_run_resource_sets,
-            "Run-resource sets this context reports it can hold right now: a count of identities, "
-            "never a byte figure. One until a run has completed its resource commit; the granted "
-            "count on a context that does not size itself."
+            "_admissible_run_resource_sets", &ChipWorker::admissible_run_resource_sets,
+            "Capacity report for the parent worker's admission queue."
         )
         .def_prop_ro(
             "supports_concurrent_native_prepare", &ChipWorker::supports_concurrent_native_prepare,

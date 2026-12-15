@@ -55,7 +55,7 @@ def test_chip_startup_uploads_every_callable(monkeypatch):
     target = ChipCallable.build(signature=[], func_name="entry", binary=b"host", children=[(2, child)])
 
     cw = MagicMock()
-    cw.pipeline_depth = 1
+    cw._run_slot_grant = 1
     monkeypatch.setattr(worker_module, "_ChipWorker", lambda: cw)
     monkeypatch.setattr(worker_module, "_initialize_chip_runtime", lambda *args, **kwargs: None)
     monkeypatch.setattr(worker_module, "_run_chip_main_loop", lambda *args, **kwargs: None)

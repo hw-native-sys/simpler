@@ -279,6 +279,9 @@ context cannot acquire more concurrency by failing.
 Supplying any of these keys raises an error, including with zero or `None`.
 For strictly serial submission, wait for each handle before submitting
 the next run. This also prevents preparation of the next run during execution.
+The Python `ChipWorker` interface no longer publishes `pipeline_depth`,
+`runtime_slot_count` or `admissible_run_resource_sets`. Applications can
+submit work directly and use the returned handles to observe completion.
 
 On A2/A3 and A5, direct L2 Workers and local L3 startup roots with chip
 children use automatic admission. This includes owned and borrowed L2
@@ -294,14 +297,23 @@ Simulation, nested Workers and remote or MPI startup use the native
 bootstrap count (`kDefaultRunResourceSets`) subject to backend limits.
 Each endpoint still enforces its own submission and staging capabilities.
 
+Direct L2 takes a free slot when the preceding run allows preparation.
+The first prepare on a slot allocates its host runtime storage. A call keeps
+that storage until finalization, even if its slot becomes available earlier.
+The slot caches one released block for reuse. A new call using the same slot
+while the old call still owns its block gets separate storage.
+
+Preparation checks actual resource availability. If a live consumer can
+release the required resources, the waiting preparation keeps its slot and
+queue position. A later submission cannot pass it. Losing a cached resource
+on one slot leaves the other slots eligible for direct submission.
+
 At L3, the smallest direct chip grant sizes the lease pool and bounds
 initial admission. For example, grants of four and two allow at most two
 runs in the FIFO. The parent updates this bound at physical retirement.
-Direct L2 reads its own endpoint capacity before taking a new lease and
-rechecks it after draining work. Backends without capacity reporting use
-their grant.
+Backends without capacity reporting use their grant.
 
-A reporting endpoint derives capacity from its **proven prefix**. A slot
+For the L3 parent, a reporting endpoint derives capacity from its **proven prefix**. A slot
 becomes proven when a run there completes its resource
 commit, including a commit that needs zero additional bytes. While no growth
 is in flight the endpoint offers one exploratory slot beyond that prefix,

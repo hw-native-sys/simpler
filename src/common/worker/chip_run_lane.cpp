@@ -264,7 +264,7 @@ struct ChipRunLaneState {
         if (position != fifo.end()) fifo.erase(position);
     }
 
-    void require_eager_admission(size_t available_sets) const {
+    void require_eager_admission() const {
         bool retained = false;
         for (const auto &run : fifo) {
             if (run->owner != ChipRunOwner::Caller) continue;
@@ -274,7 +274,7 @@ struct ChipRunLaneState {
         }
         // Only live Host carriers occupy execution grants. Do not drain ordinary
         // work to manufacture a grant while retained models are present.
-        if (retained && execution_size() >= available_sets)
+        if (retained && execution_size() >= generations.size())
             throw RunPreparationRefused("eager admission has no free granted lane slot beside retained models");
     }
 
@@ -1672,7 +1672,7 @@ ChipRun ChipRunLane::submit(
     } catch (const std::runtime_error &error) {
         throw RunPreparationRefused(error.what());
     }
-    state_->require_eager_admission(state_->generations.size());
+    state_->require_eager_admission();
     if (lease.reserved != 0 || lease.generation == 0 || lease.slot_id >= state_->generations.size()) {
         throw RunPreparationRefused("chip run lane received an invalid pipeline lease");
     }
@@ -1775,18 +1775,15 @@ ChipRun ChipRunLane::submit(
     const bool caller_owned = owner == ChipRunOwner::Caller;
     if (caller_owned && (!caller_stream || !prepared_out || state_->execution_size() != 0))
         throw RunPreparationRefused("caller-owned submission requires an available lane and a caller stream");
-    // A direct submission acquires a slot here. An existing lease survives
-    // a reduction in capacity, but still counts against new admissions.
-    // Re-read the report after each drain: retiring a run can return memory
-    // or complete a waiting prepare, changing the admissible prefix.
-    uint32_t admitted_sets;
+    // Direct submission can try the next free identity immediately. Prepare
+    // checks actual workspace demand, including reuse and any required wait.
+    // A parked prepare keeps its slot and prevents another successor passing it.
+    const size_t slot_count = state_->generations.size();
     for (;;) {
-        admitted_sets = state_->worker->admissible_run_resource_sets();
-        state_->require_eager_admission(admitted_sets);
+        state_->require_eager_admission();
         const auto front = state_->execution_at(0);
         if (!front) break;
-        if (state_->execution_size() < admitted_sets && state_->permits_native_successor(*state_->execution_back()))
-            break;
+        if (state_->execution_size() < slot_count && state_->permits_native_successor(*state_->execution_back())) break;
         if (state_->drain_front() == ChipRunLaneState::DrainOutcome::CreditBlocked) {
             // Retrying under this lock would spin: the capacity comes back on
             // a collector's writer, which this thread is holding the lane
@@ -1802,7 +1799,7 @@ ChipRun ChipRunLane::submit(
     }
 
     uint32_t slot_id = 0;
-    for (; slot_id < admitted_sets; ++slot_id) {
+    for (; slot_id < slot_count; ++slot_id) {
         const bool occupied = std::any_of(
             state_->fifo.begin(), state_->fifo.end(), [slot_id](const std::shared_ptr<ChipRunState> &candidate) {
                 return !ChipRunLaneState::external_only(*candidate) && candidate->lease.slot_id == slot_id;
@@ -1810,7 +1807,7 @@ ChipRun ChipRunLane::submit(
         );
         if (!occupied) break;
     }
-    if (slot_id == admitted_sets) {
+    if (slot_id == slot_count) {
         throw std::runtime_error("chip run lane has no free direct runtime slot after admission");
     }
     if (state_->direct_generation == std::numeric_limits<uint64_t>::max()) {

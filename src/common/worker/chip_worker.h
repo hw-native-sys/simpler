@@ -1006,7 +1006,6 @@ private:
         void *data() { return data_; }
         const void *data() const { return data_; }
         size_t size() const noexcept { return size_; }
-        size_t alignment() const noexcept { return alignment_; }
 
         /**
          * Give up ownership of the block without freeing it.
@@ -1023,7 +1022,6 @@ private:
     private:
         void *data_{nullptr};
         size_t size_{0};
-        size_t alignment_{0};
         std::shared_ptr<RuntimeModule> module_;
     };
 
@@ -1124,9 +1122,11 @@ private:
     friend class ChipRunLane;
     friend class ChipRun;
     friend class NativeSubmissionState;
-    // One reusable idle carrier per slot, with opaque runtime size/alignment.
-    // A live call moves its carrier into NativeRunEntry until finalize; slot
-    // reuse can allocate another while an old observation remains live.
+    void configure_runtime_storage(uint32_t slots, size_t size, size_t alignment);
+    // Slots start empty and cache at most one idle host carrier each. A live
+    // run owns its carrier until finalize, even if its slot is reused earlier.
+    size_t runtime_storage_size_{0};
+    size_t runtime_storage_alignment_{0};
     std::vector<RuntimeStorage> runtime_bufs_;
     // The worker owns cleanup even when every caller has dropped its handle.
     // Retirement detaches storage before the last external handle can outlive it.

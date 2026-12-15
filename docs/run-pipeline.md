@@ -168,17 +168,17 @@ a single six-second operation was reaped with `507018`.
 
 ## How many runs can be in flight?
 
-The runtime grant limits the number of distinct run identities. Onboard
-Workers with resource feedback can reduce admission as memory becomes
-scarce and expand it again after resources are released. Shared scratch,
-reuse of an existing allocation and growth of per-run regions all change the
-cost of admitting another run. A slot can become reusable before the
-application collects its result.
+The runtime grant bounds the number of execution slots. A direct L2 Worker
+can prepare a successor as soon as a slot and the predecessor allow it.
+Preparation tries to reuse or allocate the resources the call actually needs.
+An outstanding allocation wait keeps its place in the queue. Other submissions
+cannot bypass it. A slot can become reusable before the application collects
+its result.
 
-Direct L2 rechecks the runtime capacity when taking a slot. A local L3 root
-starts with the smallest chip grant, then folds endpoint capacity reports
-at physical retirement. A full FIFO blocks the next callback. When capacity
-shrinks, earlier leases stay valid and new work waits for space.
+A local L3 root must limit the queue before running the graph callback.
+It starts with the smallest chip grant and updates the limit from endpoint
+capacity reports at physical retirement. A full FIFO blocks the next callback.
+When capacity shrinks, earlier leases stay valid and new work waits for space.
 
 Every prepared run already holds a slot. The lane may enqueue consecutive
 eligible successors without a separate limit on launches. L3 still requires

@@ -481,8 +481,7 @@ void bind_program_lane(ChipWorker &worker, FencedCompletionRunner &runner) {
     worker.device_ctx_ = &runner;
     worker.pipeline_contract_ = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 2, {}};
     worker.pipeline_generations_.resize(2);
-    for (int slot = 0; slot != 2; ++slot)
-        worker.runtime_bufs_.emplace_back(get_runtime_size(), get_runtime_alignment(), nullptr);
+    worker.configure_runtime_storage(2, get_runtime_size(), get_runtime_alignment());
     worker.prepare_run_fn_ = simpler_prepare_run;
     worker.launch_run_fn_ = simpler_launch_run;
     worker.launch_run_joined_fn_ = simpler_launch_run_joined;

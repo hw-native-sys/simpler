@@ -117,7 +117,7 @@ class TestPipelineSlotsTmr(SceneTestCase):
     def test_slot_one_keeps_tmr_per_run_state_separate(self, st_platform, st_worker):
         """Four live calls preserve their outputs while both execution slots are reused."""
         chip_worker = st_worker._chip_worker
-        assert chip_worker.pipeline_depth == chip_worker.runtime_slot_count >= 2
+        assert chip_worker._run_slot_grant >= 2
         records = []
         handle = st_worker.register(self.build_callable(st_platform))
         try:

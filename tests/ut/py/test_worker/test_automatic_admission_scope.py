@@ -10,11 +10,14 @@
 """Local L3 roots with onboard chips receive measured capacity updates."""
 
 import time
+from multiprocessing.shared_memory import SharedMemory
 
 import pytest
 from simpler.worker import (
     _AUTOMATIC_IDENTITY_DIRECTORY_SETS,
     _BOOTSTRAP_SETS,
+    _CHIP_STARTUP_FMT,
+    _OFF_PIPELINE_LEASE,
     MAILBOX_REQUEST_FRAMES,
     MAILBOX_RUN_ENTRY_STRIDE,
     RemoteWorkerSpec,
@@ -120,10 +123,17 @@ def test_removed_controls_are_rejected_before_startup(level, key, value):
         Worker(level=level, **{key: value})
 
 
-def test_child_grants_must_fit_the_shared_directory():
+@pytest.mark.parametrize("grant", [0, _AUTOMATIC_IDENTITY_DIRECTORY_SETS + 1])
+def test_child_grants_must_fit_the_shared_directory(grant):
     worker = _default_worker()
     worker._mailbox_granted_sets = worker._chip_directory_size()
-    assert worker._granted_chip_pipeline_depth([8, 4, 6]) == 4
-    for invalid in [0, -1, worker._mailbox_granted_sets + 1]:
-        with pytest.raises(RuntimeError, match="invalid pipeline depths"):
-            worker._granted_chip_pipeline_depth([1, invalid])
+    mailbox = SharedMemory(create=True, size=mailbox_size(worker._mailbox_granted_sets))
+    try:
+        assert mailbox.buf is not None
+        _CHIP_STARTUP_FMT.pack_into(mailbox.buf, _OFF_PIPELINE_LEASE, grant, 0)
+        worker._chip_shms = [mailbox]
+        with pytest.raises(RuntimeError, match=f"invalid run-slot grant {grant}"):
+            worker._read_chip_startup_grants()
+    finally:
+        mailbox.close()
+        mailbox.unlink()

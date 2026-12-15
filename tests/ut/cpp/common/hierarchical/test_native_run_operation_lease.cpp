@@ -317,9 +317,7 @@ void prime(ChipWorker &worker, uint32_t depth = 2) {
     // slot 0, and `is_admissible` refuses a lease outside it, so every preparation would be
     // refused as stale before reaching the stubs below.
     worker.pipeline_generations_.resize(depth);
-    for (uint32_t slot = 0; slot < depth; ++slot) {
-        worker.runtime_bufs_.emplace_back(64, alignof(std::max_align_t), worker.runtime_module_);
-    }
+    worker.configure_runtime_storage(depth, 64, alignof(std::max_align_t));
     worker.prepare_run_fn_ = prepare_run;
     worker.launch_run_fn_ = launch_run;
     worker.poll_run_fn_ = poll_run;
@@ -821,6 +819,41 @@ TEST(NativeRunOperationLeaseTest, CapabilityQueryRefusesRatherThanWaiting) {
     waiter.join();
 }
 
+TEST(NativeRunOperationLeaseTest, InvalidStorageLayoutIsRejectedBeforePreparation) {
+    ChipWorker worker;
+    EXPECT_THROW(worker.configure_runtime_storage(2, kNativeRunPrepareReleaseBytes - 1, 64), std::runtime_error);
+    EXPECT_THROW(worker.configure_runtime_storage(2, 64, 3 * sizeof(void *)), std::runtime_error);
+    EXPECT_EQ(worker.runtime_slot_count(), 0u);
+}
+
+TEST(NativeRunOperationLeaseTest, OnlyPreparedSlotsAllocateAndReuseHostStorage) {
+    ChipWorker worker;
+    constexpr uint32_t slots = 8;
+    prime(worker, slots);
+    ASSERT_EQ(worker.runtime_slot_count(), slots);
+    for (const auto &cache : worker.runtime_bufs_)
+        EXPECT_EQ(cache.data(), nullptr);
+
+    const auto first = prepare(worker, slots - 1, 1);
+    const auto address = worker.runtime_buffer_addr(first);
+    ASSERT_NE(address, 0u);
+    EXPECT_EQ(address % alignof(std::max_align_t), 0u);
+    EXPECT_EQ(worker.runtime_bufs_.back().data(), nullptr);
+    worker.launch_native_run(first);
+    worker.wait_native_run(first);
+    worker.finalize_native_run(first);
+    EXPECT_EQ(reinterpret_cast<uint64_t>(worker.runtime_bufs_.back().data()), address);
+    for (uint32_t i = 0; i < slots - 1; ++i)
+        EXPECT_EQ(worker.runtime_bufs_[i].data(), nullptr);
+
+    const auto second = prepare(worker, slots - 1, 2);
+    EXPECT_EQ(worker.runtime_buffer_addr(second), address);
+    EXPECT_EQ(worker.runtime_buffer_addr(first), 0u);
+    worker.launch_native_run(second);
+    worker.wait_native_run(second);
+    worker.finalize_native_run(second);
+}
+
 TEST(NativeRunOperationLeaseTest, StorageFollowsTheHandleAcrossSameSlotReuseAndReverseFinalization) {
     ChipWorker worker;
     prime(worker);
@@ -1147,6 +1180,7 @@ TEST(NativeRunOperationLeaseTest, PoisonedLaneRefusesDeviceTeardownWithLiveCommu
         EXPECT_EQ(g_finalize_calls, 1);
         EXPECT_EQ(worker.unproven_native_run_count(), 0u);
         uint64_t tag = kNativeRunContextMagic;
+        ASSERT_NE(worker.runtime_bufs_[0].data(), nullptr);
         std::memcpy(&tag, worker.runtime_bufs_[0].data(), sizeof(tag));
         EXPECT_EQ(tag, 0u);
         if (!failed) {
@@ -1945,7 +1979,8 @@ TEST(NativeRunOperationLeaseTest, WholeCloseRetainsAnUnprovenRunWhenDeviceTeardo
     EXPECT_EQ(g_device_finalize_calls, 1);
     EXPECT_EQ(g_destroy_context_calls, 0) << "the context was destroyed behind an undestroyed run";
     EXPECT_NE(worker.device_ctx_, nullptr);
-    EXPECT_FALSE(worker.runtime_bufs_.empty()) << "the carrier's storage was released under it";
+    ASSERT_FALSE(worker.runtime_bufs_.empty());
+    EXPECT_EQ(worker.runtime_bufs_[0].data(), nullptr) << "an unproven carrier was cached for reuse";
     EXPECT_TRUE(worker.has_isolated_native_run());
     // The refusal is not a one-shot: a second close sees the same unproven run and refuses again
     // without re-entering the partially executed destructor. The common close may retry its proof.

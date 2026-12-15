@@ -341,7 +341,7 @@ class TestRunStreamReuseHbg(SceneTestCase):
         # Earlier tests may have left idle pairs in the pooled Worker.
         with _l2_worker_pool.isolated(st_platform, self._st_runtime, device_pool, _l2_poisoned) as worker:
             chip_worker = worker._chip_worker
-            assert chip_worker.pipeline_depth == chip_worker.runtime_slot_count >= 2
+            assert chip_worker._run_slot_grant >= 2
             handle = worker.register(self.build_callable(st_platform))
             before = worker.run_stream_set_create_count
             first = self._retain_four_runs(worker, handle)

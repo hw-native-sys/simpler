@@ -27,7 +27,7 @@ def test_two_slots_keep_distinct_carriers_and_fixed_outputs(st_platform):
     try:
         worker.init()
         chip = worker._chip_worker
-        assert chip.pipeline_depth == chip.runtime_slot_count == 2
+        assert chip._run_slot_grant == 2
         handle = worker.register(build_vector(st_platform))
         state = worker._resolve_handle(handle)
         addresses = []

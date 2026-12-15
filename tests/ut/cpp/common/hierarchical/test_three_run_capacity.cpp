@@ -188,9 +188,7 @@ void prime_worker(ChipWorker &worker, uint32_t depth) {
     // slot 0, and `is_admissible` refuses a lease outside it, so every preparation would be
     // refused as stale before reaching the stubs below.
     worker.pipeline_generations_.resize(depth);
-    for (uint32_t slot = 0; slot < depth; ++slot) {
-        worker.runtime_bufs_.emplace_back(64, alignof(std::max_align_t), nullptr);
-    }
+    worker.configure_runtime_storage(depth, 64, alignof(std::max_align_t));
     worker.prepare_run_fn_ = prepare_run;
     worker.launch_run_fn_ = launch_run;
     worker.launch_run_joined_fn_ = launch_run_joined;
