@@ -311,6 +311,7 @@ from .host_ddr_l3 import ChildHostMappings, ParentHostMappings
 from .mpi_direct_topology import (
     MpiDirectExecutorSpec,
     MpiDirectTopology,
+    _subworker_placement,
     build_l4_mpi_topology,
     supports_mpi_l2_host_none,
 )
@@ -6419,6 +6420,10 @@ class Worker:
               add_worker() before init(). An L4 with deployment= declares the
               entire Direct MPI tree at construction and starts it in init().
 
+    At L3 and L4, choose ``num_sub_workers`` for an automatic pool or
+    ``subworker_ids`` for explicit, parent-local IDs. Pair the latter with
+    ``subworker_ips`` for Direct MPI placement. At L4 this requires ``deployment``.
+
     ``disable_pgo=True`` disables online Calendar PGO for an A5 HBG Worker
     (L2 or L3, including simulation). It is a temporary DFX option for
     diagnosing cache growth and is discouraged in production releases.
@@ -6431,6 +6436,8 @@ class Worker:
         level: int,
         *,
         device_ips: Sequence[str | None] | None = None,
+        subworker_ids: Sequence[int] | None = None,
+        subworker_ips: Sequence[str | None] | None = None,
         deployment: Mapping[str, Any] | None = None,
         disable_pgo: bool = False,
         **config,
@@ -6450,6 +6457,11 @@ class Worker:
                     "For serial execution, wait for each run before submitting the next."
                 )
         self._disable_pgo = disable_pgo
+        if (subworker_ids is not None or subworker_ips is not None) and level not in (3, 4):
+            raise ValueError("subworker_ids require an L3 or L4 Worker")
+        if level == 4 and subworker_ips is not None and deployment is None:
+            raise ValueError("L4 subworker_ips requires deployment with the controller and L3 children")
+        self._set_subworker_placement(_subworker_placement(subworker_ids, subworker_ips, config))
         controller_host = config.pop("controller_host", None)
         if "remote_devices" in config:
             raise TypeError("Worker.remote_devices was removed; use device_ids and device_ips")
@@ -6458,7 +6470,7 @@ class Worker:
             raise ValueError("l2_transport must be 'mailbox' or 'mpi'")
         mpi_python_executable = config.pop("mpi_python_executable", None)
         explicit_mpi = l2_transport == "mpi" or any(
-            option is not None for option in (controller_host, device_ips, mpi_python_executable)
+            option is not None for option in (controller_host, device_ips, subworker_ips, mpi_python_executable)
         )
         if deployment is not None and (
             level != 4
@@ -6470,15 +6482,20 @@ class Worker:
             raise ValueError("deployment declares the complete placement for a level 4 Worker")
         self._l4_mpi_deployment = (
             build_l4_mpi_topology(
-                deployment, num_sub_workers=config.get("num_sub_workers", 0), platform=config.get("platform")
+                deployment,
+                num_sub_workers=config.get("num_sub_workers", 0),
+                subworkers=self._subworker_placement,
+                platform=config.get("platform"),
             )
             if deployment is not None
             else None
         )
         if level != 3 and self._l4_mpi_deployment is None and (explicit_mpi or l2_transport is not None):
-            raise ValueError("L2 placement and transport options require an L3 Worker")
+            raise ValueError("L2 and SubWorker placement and transport options require an L3 Worker")
         if explicit_mpi and l2_transport == "mailbox":
             raise ValueError("L3 MPI placement options cannot be used with l2_transport='mailbox'")
+        if self._subworker_placement:
+            config["num_sub_workers"] = len(self._subworker_placement)
         self.level = level
         self._delegated_control_path = _format_worker_path(int(level))
         self._delegated_session_fatal: BaseException | None = None
@@ -6810,7 +6827,12 @@ class Worker:
         config.setdefault("startup_timeout_s", self._startup_timeout_s)
         launch_options = {} if self._l4_mpi_deployment is None else {"l4_deployment": self._l4_mpi_deployment}
         launch = _WorkerMpiLaunch(
-            config, controller_host, device_ips, python_executable=python_executable, **launch_options
+            config,
+            controller_host,
+            device_ips,
+            subworkers=self._subworker_placement,
+            python_executable=python_executable,
+            **launch_options,
         )
         previous_config, self._config = self._config, config
         try:
@@ -7024,7 +7046,7 @@ class Worker:
             raise ValueError("a direct MPI L3 must launch all L2 devices as MPI executors")
         if self.level >= 4:
             self._check_mpi_controller_children()
-        first_id = max(self._next_level_worker_id_count, len(self._config.get("device_ids", ())))
+        first_id = self._first_subworker_slot()
         expected_ids = tuple(range(first_id, first_id + len(specs)))
         if self._mpi_direct_session is not None or tuple(spec.worker_id for spec in specs) != expected_ids:
             raise ValueError("MPI direct worker ids must match dense NEXT_LEVEL allocation order")
@@ -7032,6 +7054,11 @@ class Worker:
             MpiSessionView(self._delegated_control_path, session_id, 1, spec.rank, spec.worker_id, False)
         if subworker_count:
             self._config["num_sub_workers"] = subworker_count
+            self._set_subworker_placement(
+                tuple(
+                    (spec.subworker_id, spec.host) for spec in children[len(specs) :] if spec.subworker_id is not None
+                )
+            )
         self._next_level_worker_id_count = first_id
         self._mpi_direct_worker_ids = [self._allocate_next_level_worker_id() for _ in specs]
         self._mpi_direct_session = _MpiDirectSessionRuntime(
@@ -9187,6 +9214,7 @@ class Worker:
 
         Pass a Python function to register on all local and MPI Subworkers.
         Supply workers=[...] to restrict the function to direct Subworker IDs.
+        When subworker_ids is set, use its values regardless of the number of compute children.
         Integer execution slots remain private to the local target process.
         Submit APIs consume the returned handle and dispatch by its stable
         SHA-256 callable identity.
@@ -9321,9 +9349,27 @@ class Worker:
             raise
         return handle
 
-    def _subworker_ids(self) -> range:
-        first = max(self._next_level_worker_id_count, len(self._config.get("device_ids", ())))
+    def _set_subworker_placement(self, placement: tuple[tuple[int, str | None], ...]) -> None:
+        """Keep declared IDs in native SUB slot order for both dispatch and diagnostics."""
+        self._subworker_placement = placement
+        self._subworker_indices = {sub_id: i for i, (sub_id, _) in enumerate(placement)}
+
+    def _first_subworker_slot(self) -> int:
+        return max(self._next_level_worker_id_count, len(self._config.get("device_ids", ())))
+
+    def _subworker_ids(self) -> Sequence[int]:
+        if self._subworker_indices:
+            return tuple(self._subworker_indices)
+        first = self._first_subworker_slot()
         return range(first, first + self._config.get("num_sub_workers", 0))
+
+    def _subworker_slot(self, worker_id: int) -> int:
+        """Translate at the native boundary, after the parent has allocated its compute children."""
+        if not self._subworker_indices:
+            return worker_id
+        if worker_id not in self._subworker_indices:
+            raise ValueError(f"unknown SubWorker ID {worker_id}")
+        return self._first_subworker_slot() + self._subworker_indices[worker_id]
 
     def _python_worker_types(self) -> list[WorkerType]:
         worker_types: list[WorkerType] = []
@@ -9539,16 +9585,20 @@ class Worker:
                 payload,
                 digest,
                 timeout_s=self._py_control_timeout_s,
-                **({"workers": list(selected)} if selected else {}),
+                **({"workers": [self._subworker_slot(i) for i in selected]} if selected else {}),
             )
             all_results.extend(results)
         return all_results
 
-    @staticmethod
-    def _control_errors(results: list[Any]) -> list[str]:
-        return [
-            f"{result.worker_type}[{result.worker_id}]: {result.error_message}" for result in results if not result.ok
-        ]
+    def _control_target(self, result: Any) -> str:
+        worker_id = result.worker_id
+        if result.worker_type == "SUB" and self._subworker_placement:
+            index = worker_id - self._first_subworker_slot()
+            worker_id = self._subworker_placement[index][0]
+        return f"{result.worker_type}[{worker_id}]"
+
+    def _control_errors(self, results: list[Any]) -> list[str]:
+        return [f"{self._control_target(result)}: {result.error_message}" for result in results if not result.ok]
 
     def _broadcast_py_control(
         self,
@@ -9866,9 +9916,9 @@ class Worker:
                     timeout_s=self._py_control_timeout_s,
                 )
                 if not cleanup.ok:
-                    errors.append(f"{cleanup.worker_type}[{cleanup.worker_id}]: {cleanup.error_message}")
+                    errors.append(f"{self._control_target(cleanup)}: {cleanup.error_message}")
             except Exception as exc:  # noqa: BLE001
-                errors.append(f"{result.worker_type}[{result.worker_id}]: {exc}")
+                errors.append(f"{self._control_target(result)}: {exc}")
         return errors
 
     @staticmethod
@@ -10888,7 +10938,6 @@ class Worker:
         if self._mpi_direct_session is not None and self.level >= 4:
             self._check_mpi_controller_children()
         device_ids = tuple(self._config.get("device_ids", ()))
-        n_sub = self._config.get("num_sub_workers", 0)
         deadline = self._startup_deadline
         direct_chip_pipeline_depth = _BOOTSTRAP_SETS
         global_nodes = self._resolved_global_nodes() if self.level >= 4 else {}
@@ -10944,11 +10993,12 @@ class Worker:
 
         # An application may already have MPI and Scheduler threads from
         # another Worker. Owned MPI Workers start their CPU children by exec.
-        for i in range(0 if self._mpi_subworker_specs else n_sub):
+        local_sub_ids = () if self._mpi_subworker_specs else self._subworker_ids()
+        for i, sub_id in enumerate(local_sub_ids):
             sub_snapshot = identity_snapshot + [
                 (state.digest, state.target, state.ref_count, state.kind, state.target_namespace)
                 for state in scoped
-                if self._subworker_ids()[i] in state.eligible_worker_ids
+                if sub_id in state.eligible_worker_ids
             ]
             if self._owned_mpi_launch is not None:
                 from .chip_process import launch_subworker  # noqa: PLC0415

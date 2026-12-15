@@ -25,7 +25,7 @@ from simpler_setup import KernelCompiler, SceneTestCase, scene_test
 ## `Worker`
 
 ```python
-Worker(level: int, *, device_ips=None, deployment=None, disable_pgo=False, **config)
+Worker(level: int, *, device_ips=None, subworker_ids=None, subworker_ips=None, deployment=None, disable_pgo=False, **config)
 ```
 
 The recognized placement and configuration keys are:
@@ -38,8 +38,10 @@ The recognized placement and configuration keys are:
 | `device_ids` | L3+ | one chip child process per entry |
 | `device_ips` | L3 | optional host address for each entry in `device_ids` |
 | `l2_transport` | standalone L3 | `"mailbox"` or `"mpi"`. A5 and A5Sim default to mailbox. To use Direct MPI, select `tensormap_and_ringbuffer` with only chip children and set `l2_transport="mpi"` or supply `device_ips`. |
+| `subworker_ids` | L3, L4 | nonempty list of distinct non-negative integer IDs for this parent's Python SubWorkers |
+| `subworker_ips` | L3, L4 on A2/A3 | optional Direct MPI placement, one IPv4 address or `None` per explicit SubWorker ID |
 | `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
-| `num_sub_workers` | L3+ | number of host-side Python SubWorkers |
+| `num_sub_workers` | L3+ | size of the automatically numbered Python SubWorker pool, mutually exclusive with `subworker_ids` |
 | `enable_sdma` | a2a3 | provisions the SDMA workspace; defaults to `False` |
 | `disable_pgo` | A5 HBG L2/L3, including simulation | uses static calendars for temporary diagnostics; defaults to `False` |
 | `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal HOST argument staging (retained temporary storage, and read-only input staging on A2/A3 HBG) and three pooled arenas; both owned and borrowed contexts manage these regions by default |
@@ -48,10 +50,37 @@ The recognized placement and configuration keys are:
 | `remote_session_timeout_s` | standalone Direct MPI L3, L4 | Session timeout in seconds (default 30). On a fatal L2 failure, this bounds how long the supervisor waits for cleanup reports. |
 
 `level` selects the topology: `2` is one chip, `>= 3` is hierarchical. Anything
-else raises. Remote-worker and remote-memory calls require `level >= 4`.
+else raises. The `add_remote_worker` and remote-memory APIs require `level >= 4`.
 To run one local L2 and one remote L2 under the same L3, pass
 `device_ips=[None, "192.0.2.20"]` alongside two device IDs.
 See the [A5 Direct MPI example](../../../examples/workers/l3/multi_chip_dispatch/README.md#direct-mpi-across-one-or-more-hosts).
+
+### SubWorker IDs and placement
+
+Use `num_sub_workers=N` for an automatically numbered local pool. For explicit
+placement, start with consecutive IDs such as `subworker_ids=[0, 1]` and
+omit `num_sub_workers` on that parent. Each parent has its own SubWorker IDs,
+independent of its compute children. IDs may also be sparse or out of order.
+Each ID pairs with the IP at the same list position. Adding a device or
+regrouping MPI ranks leaves explicit IDs unchanged.
+
+With no address list, SubWorkers run on their parent's host. On `a2a3` and
+`a2a3sim`, pair each ID with an entry in `subworker_ips` to place the processes
+using Direct MPI. A standalone L3 can do this with or without devices. It
+cannot combine the address list with `l2_transport="mailbox"`.
+
+```python
+worker = Worker(
+    level=3, platform="a2a3sim", controller_host="192.0.2.10", device_ids=[0],
+    subworker_ids=[0, 1], subworker_ips=[None, "192.0.2.20"],
+)
+handle = worker.register(transfer, workers=[1])
+```
+
+Here `orch.submit_sub(handle, args, worker=1)` targets the remote process.
+SubWorker 0 and L2 Worker 0 are distinct targets selected by `submit_sub` and
+`submit_next_level`, respectively. Set `controller_host`
+when routes to remote devices and SubWorkers need different local addresses.
 
 ### L4 Direct MPI deployment
 
@@ -60,9 +89,30 @@ The child index is its logical Worker ID. Each child can specify an IPv4
 `host`, which defaults to the controller host.
 
 - An L3 declares `device_ids` and can use `device_ips` to place its L2s.
-  An L3 without devices must set a positive `num_sub_workers`.
+  An L3 without devices must declare at least one SubWorker. It can set
+  `subworker_ids` and `subworker_ips` in its own child entry.
+  A `None` or loopback address selects that L3's host, even for a remote L3.
 - A Host child sets `role="subworker"` and has no devices or children.
   This deployment requires at least one L3 with devices.
+
+For explicit IDs on the L4 itself, pass the lists to `Worker` alongside
+`deployment`. Omit `role="subworker"` children on that same parent. In this
+example each parent runs SubWorker 0 locally. L4 runs SubWorker 1 on the
+second host, while the L3 there runs its own SubWorker 1 on the first host.
+
+```python
+worker = Worker(
+    level=4, platform="a2a3sim",
+    subworker_ids=[0, 1], subworker_ips=[None, "192.0.2.20"],
+    deployment={
+        "controller_host": "192.0.2.10",
+        "children": [{
+            "host": "192.0.2.20", "device_ids": [0],
+            "subworker_ids": [0, 1], "subworker_ips": [None, "192.0.2.10"],
+        }],
+    },
+)
+```
 
 Construct the L4, register its callables, and call `init()` from the application. The initializer
 joins the application process to the MPI job and makes its declared children
@@ -264,8 +314,8 @@ children with `role: "subworker"` and an optional `host`. A Host child owns no
 devices or children. Set `platform` on the parent to share it across the deployment.
 The default is `a2a3` for both roles. Use `a2a3sim` for simulation.
 
-Worker IDs are unique within a parent. Compute children come first, followed by
-declared Host children and then the parent's `num_sub_workers` local workers.
+Without explicit `subworker_ids`, automatic IDs start with compute children,
+followed by declared Host children and then the parent's `num_sub_workers` pool.
 MPI rank placement does not change these IDs. For one compute child and two
 Host children, `worker.register(transfer)` installs `transfer(args)` on both
 Subworkers. Use `worker.register(transfer, workers=[1, 2])` to restrict registration.

@@ -23,7 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 from simpler.mpi_direct_protocol import MPI_DIRECT_STARTUP_TOKEN_ENV
-from simpler.task_interface import TaskCompletion
+from simpler.task_interface import TaskArgs, TaskCompletion
 from simpler.worker import Worker
 
 from examples.workers.l4.direct_mpi_tasks.main import observe, task_args, transfer
@@ -211,6 +211,41 @@ def test_observer_reports_unknown_when_the_mpi_session_has_ended():
     replies = []
     observe(SimpleNamespace(wait=lambda **_: False), {"task_id": 8}, None, Lock(), replies.append, lambda: True)
     assert replies == [{"task_id": 8, "status": "unknown", "uncertain": True}]
+
+
+@pytest.mark.parametrize("level", [3, 4])
+def test_explicit_subworker_ids_route_scoped_and_unrestricted_calls(tmp_path, level):
+    def record_pid(args):
+        (tmp_path / str(args.scalar(0))).write_text(str(os.getpid()))
+
+    with Worker(level=level, subworker_ids=[15, 0, 8]) as worker:
+        with pytest.raises(ValueError, match="direct Subworker IDs"):
+            worker.register(record_pid, workers=[1])
+        selected = worker.register(record_pid, workers=[15])
+        all_workers = worker.register(record_pid)
+        worker.init()
+        pair = worker.register(record_pid, workers=[0, 8])
+
+        def graph(orch, _args, _config):
+            def submit(handle, output, target=None):
+                args = TaskArgs()
+                args.add_scalar(output)
+                orch.submit_sub(handle, args, worker=target)
+
+            submit(selected, 0)
+            submit(all_workers, 1, 15)
+            submit(pair, 2, 0)
+            submit(pair, 3, 8)
+            with pytest.raises(ValueError, match="SubWorker"):
+                submit(all_workers, 4, 1)
+            with pytest.raises(ValueError, match="requires a worker"):
+                submit(pair, 5, 15)
+
+        worker.run(graph)
+        pids = [(tmp_path / str(i)).read_text() for i in range(4)]
+        assert pids[0] == pids[1]
+        assert len(set(pids)) == 3
+        worker.unregister(pair)
 
 
 @pytest.mark.parametrize("remote", [False, True])

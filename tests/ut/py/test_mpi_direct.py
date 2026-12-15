@@ -280,6 +280,20 @@ def test_l4_expansion_keeps_cpu_only_child_workers_in_mpi(controller_subworkers)
     assert [spec.role for spec in topology.children_of(0)] == ["L3"] + ["SUB"] * (controller_subworkers or 0)
 
 
+def test_cpu_only_l3_rejects_subworker_count_alongside_expanded_subworker_ranks():
+    data = _topology_dict()
+    parent = data["executor_ranks"][0]
+    parent.update(device_ids=[], subworker_ids=[0], subworker_ips=["192.0.2.20"])
+    data["executor_ranks"] = [parent]
+    expanded, _ = expand_l4_mpi_topology(data)
+    topology = MpiDirectTopology.from_dict(expanded)
+    assert [child.subworker_id for child in topology.children_of(1)] == [0]
+
+    expanded["executor_ranks"][0]["num_sub_workers"] = 2
+    with pytest.raises(ValueError, match="num_sub_workers"):
+        MpiDirectTopology.from_dict(expanded)
+
+
 def test_standalone_l3_keeps_all_l2_placements_in_mpi():
     from simpler.mpi_direct_topology import build_l3_mpi_topology  # noqa: PLC0415
 
@@ -317,9 +331,40 @@ def test_subworker_rank_follows_its_parent_without_renumbering_devices():
     assert parsed.device_members(child) == ((5, "192.0.2.2", 0), (4, "192.0.2.1", 1))
     nested_cpu = parsed.children_of(child.rank)[2]
     assert (nested_cpu.role, nested_cpu.host) == ("SUB", child.host)
-    topology["executor_ranks"][nested_cpu.rank - 1]["host"] = root_cpu.host
-    with pytest.raises(ValueError, match="must share its .*parent's host"):
-        MpiDirectTopology.from_dict(topology, require_grouped_hosts=False)
+
+
+def test_nested_subworker_placement_is_relative_to_l3_and_preserves_child_ids():
+    from simpler.mpi_direct_topology import build_l4_mpi_topology  # noqa: PLC0415
+
+    root, peer = "192.0.2.1", "192.0.2.2"
+    data = build_l4_mpi_topology(
+        {
+            "controller_host": root,
+            "children": [
+                {
+                    "host": peer,
+                    "device_ids": [4],
+                    "subworker_ids": [15, 0, 8],
+                    "subworker_ips": [None, root, "127.0.0.1"],
+                },
+                {"subworker_ids": [15], "subworker_ips": [peer]},
+            ],
+        },
+        platform="a2a3sim",
+    )
+    topology = MpiDirectTopology.from_dict(data)
+    first, second = topology.children_of(0)
+    assert [s.subworker_id for s in topology.children_of(first.rank)] == [None, 15, 0, 8]
+    assert [s.subworker_id for s in topology.children_of(second.rank)] == [15]
+    assert [(s.worker_id, s.role, s.host) for s in topology.children_of(first.rank)] == [
+        (0, "L2", peer),
+        (1, "SUB", peer),
+        (2, "SUB", root),
+        (3, "SUB", peer),
+    ]
+    assert [(s.worker_id, s.host) for s in topology.children_of(second.rank)] == [(0, peer)]
+    assert topology.hosts == (root,) * 3 + (peer,) * 5
+    assert load_runtime_manifest_data(topology.runtime_manifest(27)) == (topology, 27)
 
 
 def test_l4_topology_resolves_nested_l2_by_parent_instead_of_host():
@@ -358,13 +403,14 @@ def test_l4_expansion_preserves_ordered_device_placements_and_bootstrap_rank_map
     assert expand_l4_mpi_topology(expanded)[0] == expanded
 
 
-@pytest.mark.parametrize("device_ips", [None, ["192.0.2.20"]])
-def test_explicit_l2_rank_rejects_device_ips(device_ips):
+@pytest.mark.parametrize("field", ["device_ips", "subworker_ips", "subworker_ids"])
+@pytest.mark.parametrize("ips", [None, ["192.0.2.20"]])
+def test_explicit_l2_rank_rejects_placement_lists(field, ips):
     expanded, _ = expand_l4_mpi_topology(_topology_dict())
     l2 = next(spec for spec in expanded["executor_ranks"] if spec["level"] == 2)
-    l2["device_ips"] = device_ips
+    l2[field] = ips
 
-    with pytest.raises(ValueError, match=rf"rank {l2['rank']}.*device_ips.*Use host"):
+    with pytest.raises(ValueError, match=rf"rank {l2['rank']}.*{field}.*Use host"):
         MpiDirectTopology.from_dict(expanded)
 
 
@@ -829,11 +875,70 @@ def test_worker_registers_external_targets_without_starting_mpi(monkeypatch):
     launch.assert_not_called()
 
 
+def test_standalone_subworker_placement_preserves_ids_across_host_groups():
+    local, peer = "192.0.2.10", "192.0.2.20"
+    with Worker(
+        level=3,
+        controller_host=local,
+        device_ids=[4, 4],
+        device_ips=[peer, None],
+        subworker_ids=[15, 0, 8],
+        subworker_ips=[peer, None, "127.0.0.1"],
+    ) as worker:
+        assert worker._mpi_direct_session is not None
+        topology = worker._mpi_direct_session.topology
+        assert [(s.worker_id, s.role, s.host) for s in topology.children_of(0)] == [
+            (0, "L2", peer),
+            (1, "L2", local),
+            (2, "SUB", peer),
+            (3, "SUB", local),
+            (4, "SUB", local),
+        ]
+        assert topology.hosts == (local,) * 4 + (peer,) * 2
+        assert [s.subworker_id for s in topology.children_of(0) if s.level == 0] == [15, 0, 8]
+
+
+def test_l4_explicit_subworker_ids_can_overlap_compute_and_nested_ids():
+    root, peer = "192.0.2.10", "192.0.2.20"
+    child = {"host": peer, "device_ids": [4], "subworker_ids": [0], "subworker_ips": [root]}
+    with Worker(
+        level=4,
+        deployment={"controller_host": root, "children": [child]},
+        subworker_ids=[15, 0],
+        subworker_ips=[peer, None],
+    ) as worker:
+        assert worker._mpi_direct_session is not None
+        topology = worker._mpi_direct_session.topology
+        l3, remote, local = topology.children_of(0)
+        assert (l3.worker_id, remote.subworker_id, local.subworker_id) == (0, 15, 0)
+        assert (remote.host, local.host) == (peer, root)
+        assert topology.children_of(l3.rank)[1].subworker_id == 0
+        assert load_runtime_manifest_data(topology.runtime_manifest(27)) == (topology, 27)
+        ledger = MpiDirectCleanupLedger(topology, "job", 27).snapshot()
+        assert ledger[local.rank].worker_id == ledger[l3.rank].worker_id == 0
+        assert ledger[remote.rank].worker_id == 15
+
+
+@pytest.mark.parametrize("bad_id", [None, 15, -1, False])
+def test_manifest_rejects_incomplete_duplicate_or_invalid_subworker_ids(bad_id):
+    with Worker(level=3, subworker_ids=[15, 8], subworker_ips=[None, None]) as worker:
+        assert worker._mpi_direct_session is not None
+        manifest = worker._mpi_direct_session.topology.runtime_manifest(27)
+    manifest["executor_ranks"][1]["subworker_id"] = bad_id
+    with pytest.raises(ValueError, match="subworker_id"):
+        load_runtime_manifest_data(manifest)
+
+
 def test_worker_resolves_controller_and_validates_normalized_placement(monkeypatch):
     peer = "192.0.2.20"
     local = "192.0.2.10"
     monkeypatch.setattr(worker_launch_mod, "_source_address", lambda _: local)
-    assert worker_launch_mod._resolve_device_placement([4], [peer], None) == (local, [(peer, 4)])
+    with Worker(level=3, device_ids=[4], device_ips=[peer]) as worker:
+        assert worker._mpi_direct_session is not None
+        assert worker._mpi_direct_session.topology.hosts == (local, peer)
+    with Worker(level=3, subworker_ids=[8, 3], subworker_ips=[peer, local]) as worker:
+        assert worker._mpi_direct_session is not None
+        assert worker._mpi_direct_session.topology.hosts == (local, local, peer)
     with pytest.raises(ValueError, match="same length"):
         Worker(level=3, device_ids=[4], device_ips=[None, peer])
     with pytest.raises(ValueError, match="host/device pair"):
@@ -851,6 +956,55 @@ def test_standalone_hbg_keeps_local_transport_by_default(monkeypatch):
         assert not worker._use_default_l3_mpi
         assert worker._owned_mpi_launch is None
     launch.assert_not_called()
+
+
+@pytest.mark.parametrize("ips", ["192.0.2.1", [], [None, None], [1], ["invalid"], ["::1"]])
+@pytest.mark.parametrize("nested", [False, True])
+def test_l3_subworker_placement_requires_one_ipv4_or_none_per_worker(ips, nested):
+    placement = {"subworker_ids": [8], "subworker_ips": ips}
+    with pytest.raises(ValueError, match="subworker_ips"):
+        if nested:
+            Worker(level=4, deployment={"children": [placement]})
+        else:
+            Worker(level=3, **placement)
+
+
+@pytest.mark.parametrize("ids", [[], [-1], [True], [1.5], [0, 0], "1", 1])
+@pytest.mark.parametrize("nested", [False, True])
+def test_invalid_explicit_subworker_ids_are_rejected_before_launch(ids, nested):
+    with pytest.raises(ValueError, match="subworker_ids"):
+        if nested:
+            Worker(level=4, deployment={"children": [{"device_ids": [0], "subworker_ids": ids}]})
+        else:
+            Worker(level=3, subworker_ids=ids)
+
+
+def test_subworker_placement_requires_one_declaration_per_parent():
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        Worker(level=3, num_sub_workers=0, subworker_ids=[7])
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        Worker(level=4, deployment={"children": [{"num_sub_workers": 1, "subworker_ids": [7]}]})
+    with pytest.raises(ValueError, match="subworker_ids"):
+        Worker(level=3, num_sub_workers=1, subworker_ips=[None])
+    with pytest.raises(ValueError, match="subworker_ids"):
+        Worker(level=4, deployment={"children": [{"device_ids": [0]}, {"role": "subworker"}]}, subworker_ids=[7])
+    with pytest.raises(ValueError, match="deployment"):
+        Worker(level=4, subworker_ids=[7], subworker_ips=[None])
+    with pytest.raises(ValueError, match="mailbox"):
+        Worker(level=3, subworker_ids=[7], subworker_ips=[None], l2_transport="mailbox")
+    with pytest.raises(ValueError, match="L3 or L4"):
+        Worker(level=2, subworker_ids=[0])
+
+
+def test_subworker_and_device_routes_must_agree_on_controller(monkeypatch):
+    probe = Mock()
+    probe.getsockname.side_effect = [("192.0.2.1", 1000), ("192.0.2.2", 1001)]
+    monkeypatch.setattr(socket, "socket", lambda *_: nullcontext(probe))
+    with pytest.raises(ValueError, match="different local addresses"):
+        Worker(level=3, device_ids=[1], device_ips=["192.0.2.10"], subworker_ids=[3], subworker_ips=["192.0.2.20"])
+    probe.connect.side_effect = OSError("no route to host")
+    with pytest.raises(ValueError, match="cannot select a route"):
+        Worker(level=3, subworker_ids=[3], subworker_ips=["192.0.2.30"])
 
 
 def test_default_l3_rejects_unsupported_mpi_pipeline_depth_before_startup(monkeypatch):
@@ -1368,7 +1522,7 @@ def _forward_subworker_args(orch, args, _config):
     digest = b"".join(args.scalar(i).to_bytes(8, "little") for i in range(4)).hex()
     child = TaskArgs()
     child.add_tensor(args.tensor(0), TensorArgType.INOUT)
-    orch.submit_sub(get_inner_handle(digest), child)
+    orch.submit_sub(get_inner_handle(digest), child, worker=15)
 
 
 def _increment_subworker_host_value(args):
@@ -1378,12 +1532,12 @@ def _increment_subworker_host_value(args):
 
 def _subworker_host_copy_case(*, nested):
     config = (
-        {"level": 4, "deployment": {"children": [{"num_sub_workers": 1}]}}
+        {"level": 4, "deployment": {"children": [{"subworker_ids": [15], "subworker_ips": [None]}]}}
         if nested
         else {"level": 3, "platform": "a2a3sim", "l2_transport": "mpi"}
     )
-    with Worker(num_sub_workers=1, **config) as worker:
-        update = worker.register(_update_subworker_host_views)
+    with Worker(subworker_ids=[0], subworker_ips=[None], **config) as worker:
+        update = worker.register(_update_subworker_host_views, workers=[0])
         if nested:
             increment = worker.register(_increment_subworker_host_value)
             forward = worker.register(RemoteCallable("test_mpi_direct:_forward_subworker_args"), workers=[0])
@@ -1431,18 +1585,46 @@ def _subworker_host_copy_case(*, nested):
             worker.release_buffer(host)
 
 
-@pytest.mark.direct_mpi
-@pytest.mark.parametrize("nested", [False, True], ids=["l3", "l4"])
-def test_mpi_subworker_copies_host_arguments_and_writes_back_only_on_success(nested, require_mpi):
-    require_mpi(native=True, default_mpich=True)
+def _exit_after_subworker_update(args):
+    struct.pack_into("<q", args[0].buffer, 0, 99)
+    print("SubWorker exiting after private update", flush=True)
+    os._exit(31)
+
+
+def _subworker_disconnect_case():
+    worker = Worker(
+        level=3, platform="a2a3sim", subworker_ids=[8, 3], subworker_ips=[None, "127.0.0.1"], remote_session_timeout_s=5
+    )
+    disconnected = False
+    try:
+        target = worker.register(_exit_after_subworker_update, workers=[3])
+        worker.init()
+        host = worker.create_buffer(8)
+        try:
+            with host.host_view() as data:
+                struct.pack_into("<q", data, 0, 41)
+            args = TaskArgs()
+            args.add_tensor(host.tensor((1,), DataType.INT64), TensorArgType.INOUT)
+            with pytest.raises(RuntimeError):
+                worker.run(lambda orch, _args, _cfg: orch.submit_sub(target, args, worker=3))
+            disconnected = True
+            with host.host_view() as data:
+                assert struct.unpack_from("<q", data) == (41,)
+        finally:
+            worker.release_buffer(host)
+    finally:
+        if disconnected:
+            with pytest.raises(RuntimeError):
+                worker.close()
+        else:
+            worker.close()
+
+
+def _run_mpi_subworker_case(expression):
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join((str(Path(__file__).parent), env.get("PYTHONPATH", "")))
     result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            f"from test_mpi_direct import _subworker_host_copy_case; _subworker_host_copy_case(nested={nested!r})",
-        ],
+        [sys.executable, "-c", f"import test_mpi_direct; test_mpi_direct.{expression}"],
         env=env,
         capture_output=True,
         text=True,
@@ -1450,6 +1632,27 @@ def test_mpi_subworker_copies_host_arguments_and_writes_back_only_on_success(nes
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout + result.stderr
+
+
+@pytest.mark.direct_mpi
+@pytest.mark.parametrize("nested", [False, True], ids=["l3", "l4"])
+def test_mpi_subworker_copies_host_arguments_and_writes_back_only_on_success(nested, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    _run_mpi_subworker_case(f"_subworker_host_copy_case(nested={nested!r})")
+
+
+@pytest.mark.direct_mpi
+def test_mpi_subworker_disconnect_preserves_host_data_and_reports_unknown_cleanup(require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    output = _run_mpi_subworker_case("_subworker_disconnect_case()")
+    assert "SubWorker exiting after private update" in output, output
+    reports = [
+        json.loads(line)["mpi_direct_cleanup"]
+        for line in output.splitlines()
+        if line.startswith('{"mpi_direct_cleanup":')
+    ]
+    assert any(r["role"] == "SUB" and r["worker_id"] == 3 and r["cleanup"] == "unknown" for r in reports), output
 
 
 def test_executor_cleanup_closes_worker_when_channel_close_fails(monkeypatch):
