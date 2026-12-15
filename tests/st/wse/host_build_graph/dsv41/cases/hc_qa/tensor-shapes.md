@@ -13,9 +13,12 @@ In the 120-Core Runtime, logical blocks 0–79 execute D80–D84, with 4 PEs per
 | Compute stage | Global logical input → output | Effective per-Core input → output |
 | ------------- | ----------------------------- | --------------------------------- |
 | D80 `hc_pre_attn` | **Input** BF16 `X [8,4,5120]`, FP32 `Pre [8,4]`, `Fn [24,4,5120]`, `Scale [3]`, `Base [24]`.; **Output** BF16 `Y [8,5120]`. After coefficient projection and squared-sum reduction, `finalize` writes FP32 `AttnPre [8,4]`, `Post [8,4]`, `Comb [8,4,4]`. | **Input** BF16 `X [8,4,64]`, local `Fn [24,4,64]` (logical FP32), and FP32 copies of `Pre [8,4]`, `Scale [3]`, `Base [24]`.; **Output** BF16 `y [8,64]`, FP32 coefficient-projection partial sums `[8,24]`, and squared sums `[8]` each for `X` and `y`. After finalization, each Core holds complete FP32 `coefficients [8,24]`. |
-| D81 `pre_attn_norm` | **Input** BF16 `Y [8,5120]`, `Gamma [5120]`, FP32 full-row `SumSq [8]`.; **Output** BF16 `Xnorm [8,5120]`. | **Input** BF16 `y [8,64]`, `gamma [64]`, reduced FP32 `SumSq [8]`.; **Output** BF16 `norm [8,64]`. The denominator uses statistics over all 5120 columns: `sqrt(SumSq / 5120 + 1e-20)`. |
+| D81 `pre_attn_norm` | **Input** BF16 `Y [8,5120]`, `Gamma [5120]`, FP32 full-row `SumSq [8]`.; **Output** BF16 `Xnorm [8,5120]`. | **Input** BF16 `y [8,64]`, `gamma [64]`, reduced FP32 `SumSq [8]`.; **Output** BF16 `norm [8,64]`. The denominator is `sqrt(SumSq / 5120 + rms_epsilon)` and uses statistics over all 5120 columns. |
 | D82 `quant_q` | **Input** BF16 `Xnorm [8,5120]`.; **Output** E4M3FN `Xq [8,5120]`, E8M0 `X_scale [8,160]`. | **Input** BF16 `norm [8,64]` rounded by D81.; **Output** E4M3FN `q [8,64]`, E8M0 `qscale [8,2]`, with two MX32 groups per row. |
 | D83 `wq_a` | **Input** E4M3FN `Xq [8,5120]`, `Wqa [1280,5120]`, E8M0 `X_scale [8,160]`, `Wqa_scale [1280,160]`.; **Output** FP32 `QA_part [80,8,1280]`, whose first axis is the contributing Core. After D84 aggregation, deliver BF16 `QA [8,1280]`. | **Input** E4M3FN `q [8,64]`, `Wqa [1280,64]`, E8M0 `qscale [8,2]`, `Wqa_scale [1280,2]`.; **Output** FP32 `QA_part [8,1280]`, covering all output channels. After D84 and finalization, each Core receives a complete copy of BF16 `qa [8,1280]`. |
+
+D80 HC Pre and D81 RMSNorm in L1 and L14 use `1e-20`, matching the DeepSeek-V4.1-Flash model configuration used by CANN Recipes.
+In standalone runs, D80 HC Pre also uses `1e-20`. D81 RMSNorm uses `1e-6`, which the standalone Recipes replay passes explicitly.
 
 ### PE partitioning, layout and reduction
 

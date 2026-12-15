@@ -21,7 +21,7 @@ from simpler_setup.runtime_builder import RuntimeBuilder
 
 from ...operators.hc_ffn import program
 from ...operators.hc_ffn.kernels.orchestration import layout as L
-from . import application
+from . import golden
 
 
 def _read(worker, address, size):
@@ -39,9 +39,7 @@ def _outputs(deployment):
         values = []
         for address, size in views:
             raw = _read(deployment.worker, address, size)
-            if name in ("codes", "scales"):
-                value = np.frombuffer(raw, "u1").reshape(8, -1)
-            elif name == "ffn_coeff":
+            if name == "ffn_coeff":
                 value = np.frombuffer(raw, "<f4").reshape(8, 24)
             else:
                 value = (
@@ -55,9 +53,9 @@ def _outputs(deployment):
 
 
 def _routes(deployment):
-    local = foreign = 0
+    phases = {phase: dict(local=0, foreign=0) for phase in ("reduce", "gather")}
     for rank in range(80):
-        child, core = deployment.placement[rank]
+        child, _ = deployment.placement[rank]
         binding = deployment.bindings[0]
         table = binding.payloads[child]
         count = len(table) // 32
@@ -79,7 +77,14 @@ def _routes(deployment):
         ).reshape(4, count)
         for pe, row in enumerate(records):
             for source, record in enumerate(row):
-                if not record["bytes"]:
+                # Each PE reduces two 128-byte rows on logical owners 0 and 1.
+                # Their reads of one another are overwritten by the later gather.
+                if source < 2 and source != rank:
+                    phase, chunk = "gather", source
+                elif rank < 2:
+                    phase, chunk = "reduce", rank
+                else:
+                    assert record["bytes"] == 0
                     continue
                 endpoint = np.frombuffer(
                     table[source * 32 : (source + 1) * 32],
@@ -87,6 +92,8 @@ def _routes(deployment):
                         [("sram", "<u8"), ("published", "<u8"), ("extent", "<u8"), ("device", "<u4"), ("core", "<u4")]
                     ),
                 )[0]
+                source_child, source_core = deployment.placement[source]
+                assert (endpoint["device"], endpoint["core"]) == (deployment.device_ids[source_child], source_core)
                 remote = int(endpoint["device"]) != deployment.device_ids[child]
                 assert (
                     record["base"],
@@ -105,13 +112,16 @@ def _routes(deployment):
                 )
                 relative = int(record["relative"])
                 size = int(record["bytes"])
-                assert size and relative + size <= int(endpoint["extent"])
+                assert (relative, size) == (256 * pe + 128 * chunk, 128)
+                assert relative + size <= int(endpoint["extent"])
                 assert record["address"] == int(endpoint["published"] if remote else endpoint["sram"]) + relative
-                foreign += remote
-                local += not remote
-    assert local
-    assert foreign
-    return dict(local=local, foreign=foreign)
+                phases[phase]["foreign" if remote else "local"] += 1
+    for result in phases.values():
+        assert result["local"] and result["foreign"]
+    return dict(
+        **{route: sum(result[route] for result in phases.values()) for route in ("local", "foreign")},
+        **phases,
+    )
 
 
 def run_case(case, work, *, platform="wsesim", capture=False, device_ids=(0, 1, 2, 3)):
@@ -134,13 +144,14 @@ def run_case(case, work, *, platform="wsesim", capture=False, device_ids=(0, 1, 
         worker.init()
         evidence = []
 
-        def run(inputs):
+        def run(inputs, owners):
             deployment = program.prepare(
                 worker,
                 inputs,
                 build_dir=work / "communication-build",
                 pto_isa_root=None,
                 device_ids=device_ids,
+                owners=owners,
             )
             config = CallConfig()
             config.enable_chip_swimlane = 2 if capture else 0
@@ -148,31 +159,22 @@ def run_case(case, work, *, platform="wsesim", capture=False, device_ids=(0, 1, 
             deployment.launch(entry, config=config).wait(timeout=600)
             if deployment.transfers:
                 deployment.transfers.verify(worker)
-            if deployment.gather:
-                deployment.gather.verify(worker)
             replicas = [_read(worker, address + L.STATISTICS, 1024) for address in deployment.addresses]
             assert all(value == replicas[0] for value in replicas)
-            evidence.append(_routes(deployment))
+            assert deployment.placement == tuple((owner % 4, owner // 4) for owner in owners)
+            evidence.append(dict(owners=owners, **_routes(deployment)))
             return _outputs(deployment)
 
-        def compare(actual, expected=None, *, final_check=None):
-            if final_check is None:
-                np.testing.assert_array_equal(actual, expected)
-            else:
-                views = {name: {rank: shard for rank, shard in enumerate(array)} for name, array in outputs.items()}
-                errors, _ = application.final_checks[final_check](case, views)
-                assert not errors, "\n".join(errors)
-
-        # The same SRAM/GM region is reused only after all consumers complete.
-        for repetition in range(2):
-            outputs = {}
-
-            def collect(inputs):
-                nonlocal outputs
-                outputs = run(inputs)
-                return outputs
-
-            application.example(case, collect, compare)
+        inputs = golden.make_inputs(case)
+        for owners, amplitude in ((tuple(range(80)), 1.0), (tuple(range(1, 80)) + (0,), -(2.0**-13))):
+            # Reuse the same SRAM/GM ranges with different payloads and a different rank-to-Core mapping.
+            run_inputs = dict(inputs)
+            for name in ("attention", "residual"):
+                value = (inputs[name].astype("<u4") << 16).view("<f4")
+                run_inputs[name] = ((value * np.float32(amplitude)).view("<u4") >> 16).astype("<u2")
+            outputs = run(run_inputs, owners)
+            errors, _ = golden.check_precision(case, run_inputs, outputs)
+            assert not errors, "\n".join(errors)
         (work / "routes.json").write_text(json.dumps(evidence, indent=2))
         return dict(case=case, status="PASS", repetitions=2, routes=evidence)
     finally:

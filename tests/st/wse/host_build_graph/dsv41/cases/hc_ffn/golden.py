@@ -16,7 +16,7 @@ from typing import NamedTuple
 import numpy as np
 
 from ..common.golden.attention import read_bf16
-from ..common.golden.cann_hc import hc_post, hc_pre_rms
+from ..common.golden.cann_hc import hc_post, hc_pre, recipes_rms_norm
 from ..common.golden.generated_inputs import generated
 
 
@@ -32,6 +32,9 @@ class RecipesMhcTolerance(NamedTuple):
     pct_thd: float
     source: str
 
+
+RMS_EPS = 1e-20
+HC_EPS = 1e-6
 
 RMS_BF16 = Tolerance(1e-4, 1 / 128, 0.005, "deepseek_v4_flash_lowlat/rmsnorm.py:x_normed")
 
@@ -102,13 +105,10 @@ def coefficients(actual, expected):
     }
 
 
-def gather(views):
-    return np.stack([views[owner] for owner in sorted(views)])
-
-
 def hc_ffn(residual, attention, coefficients, fn, gamma, scale, bias):
-    post = hc_post(attention, residual, coefficients)
-    output = hc_pre_rms(post, coefficients[:, :4], fn, gamma, scale, bias)
+    post = hc_post(attention, residual, coefficients, fused_updates=True)
+    output = hc_pre(post, coefficients[:, :4], fn, scale, bias, norm_eps=RMS_EPS, hc_eps=HC_EPS)
+    output["norm"] = recipes_rms_norm(output["y"], gamma, eps=RMS_EPS)
     return dict(output, post_z=post)
 
 
@@ -155,27 +155,18 @@ def values(result):
     )
 
 
-def reference(inputs):
-    result = hc_ffn(**logical_inputs(inputs))
-    return dict(
-        post_z=result["post_z"].reshape(32, 80, 64).transpose(1, 0, 2),
-        xffn=result["norm"].reshape(8, 80, 64).transpose(1, 0, 2),
-        ffn_coeff=np.broadcast_to(result["coefficients"], (80, 8, 24)),
-    )
-
-
-def check_precision(case, views):
-    expected = hc_ffn(**logical_inputs(make_inputs(case)))
+def check_precision(case, inputs, outputs):
+    expected = hc_ffn(**logical_inputs(inputs))
     observations = {}
     for name, source in (("post_z", "post_z"), ("xffn", "norm")):
-        value = gather(views[name]).transpose(1, 0, 2).reshape(expected[source].shape)
+        value = outputs[name].transpose(1, 0, 2).reshape(expected[source].shape)
         observations[name] = value, expected[source], RULES[name]
-    replicas = views["ffn_coeff"]
-    first_owner = min(replicas)
-    for owner, value in sorted(replicas.items()):
+    replicas = outputs["ffn_coeff"]
+    assert replicas.shape == (80, 8, 24)
+    for owner, value in enumerate(replicas):
         observations.update(
             {f"{name}_core_{owner}": tensors for name, tensors in coefficients(value, expected["coefficients"]).items()}
         )
-        if owner != first_owner and not np.array_equal(value, replicas[first_owner]):
-            observations[f"ffn_coeff_replica_core_{owner}"] = value, replicas[first_owner]
+        if owner and not np.array_equal(value, replicas[0]):
+            observations[f"ffn_coeff_replica_core_{owner}"] = value, replicas[0]
     return report(case, observations)

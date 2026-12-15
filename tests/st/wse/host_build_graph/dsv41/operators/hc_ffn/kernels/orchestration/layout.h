@@ -18,9 +18,9 @@ constexpr unsigned BIAS = 38720;
 constexpr unsigned GAMMA = 38848;
 constexpr unsigned Z = 49088;
 constexpr unsigned WORK = 53184;
-constexpr unsigned STATISTICS = 59328;
-constexpr unsigned FFN_COEFF = 60352;
-constexpr unsigned NORM = 61120;
-constexpr unsigned OBS = 62144;
-constexpr unsigned ARENA = 80064;
+constexpr unsigned STATISTICS = 55232;
+constexpr unsigned FFN_COEFF = 56256;
+constexpr unsigned NORM = 57024;
+constexpr unsigned OBS = 58048;
+constexpr unsigned ARENA = 75968;
 }  // namespace layout

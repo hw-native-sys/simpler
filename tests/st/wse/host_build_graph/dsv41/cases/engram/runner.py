@@ -17,7 +17,9 @@ import numpy as np
 from simpler import Worker
 from simpler.task_interface import CallConfig
 
+from ...common.exchange.native import upload
 from ...common.peer_binding import ROUTE_BYTES
+from ...common.tensor_transfer import Endpoint
 from ...operators.engram import program
 from ...operators.engram.kernels.orchestration import layout as L
 from ..common.native_validation import read
@@ -37,7 +39,7 @@ def verify_routes(worker, binding, device_ids, owners):
         if not binding.all_masked:
             if rank < 4:
                 spans.update({8 + r: ("reduce", r, rank * 128, 128) for r in range(80)})
-            spans.update({88 + pe: ("gates", pe, pe * 128, 96) for pe in range(4)})
+            spans.update({88 + pe: ("gather", pe, pe * 128, 128) for pe in range(4) if pe != rank})
         for index in range(92):
             record = struct.unpack_from("<5Q4I", raw, index * ROUTE_BYTES)
             if index not in spans:
@@ -65,7 +67,7 @@ def verify_routes(worker, binding, device_ids, owners):
     return counts
 
 
-def run_case(case, work, *, device_ids):
+def run_case(case, work, *, device_ids, chip_level):
     work = Path(work)
     owners = tuple(range(1, 120)) + (0,) if case == "remapped" else tuple(range(120))
     worker = Worker(
@@ -83,12 +85,14 @@ def run_case(case, work, *, device_ids):
         names = {}
 
         def run(inputs):
+            if case == "fixed_batch":
+                verify_rejected_inputs_preserve_sram(worker, inputs, device_ids)
             if case == "remapped":
                 with np.testing.assert_raises_regex(ValueError, "requires an explicit owners"):
                     application.deploy(worker, inputs, case=case, device_ids=device_ids)
             binding = application.deploy(worker, inputs, case=case, owners=owners, device_ids=device_ids)
             config = CallConfig()
-            config.enable_chip_swimlane = 1
+            config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
             completion = binding.launch(entry, config=config)
             completion.wait(timeout=600)
@@ -128,6 +132,21 @@ def run_case(case, work, *, device_ids):
         return evidence
     finally:
         worker.close()
+
+
+def verify_rejected_inputs_preserve_sram(worker, inputs, device_ids):
+    base = worker.device_memory(worker_id=0).get_base_addr(coreid=0)
+    sentinel = np.full(64, 0xA5, dtype=np.uint8)
+    regions = tuple(Endpoint(base + offset, sentinel.nbytes, 0, 0, device_ids[0]) for offset in (L.ARENA, L.WINDOWS))
+    for region in regions:
+        upload(worker, region.address, sentinel.tobytes())
+
+    for field, error in (("table_codes", "table_codes"), ("wkv_codes", "Expected WKV codes")):
+        invalid_inputs = dict(inputs, **{field: inputs[field][:0]})
+        with np.testing.assert_raises_regex(ValueError, error):
+            program.deploy(worker, invalid_inputs, device_ids=device_ids)
+        for region in regions:
+            np.testing.assert_array_equal(read(worker, region, "u1", (-1,)), sentinel, err_msg=field)
 
 
 def verify_handoff(worker, binding, inputs):

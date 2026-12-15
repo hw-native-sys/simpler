@@ -78,6 +78,19 @@ def prepare_lookup(inputs):
     return windows, multipliers, buckets, offsets, table_ids, slots
 
 
+def _prepare_weights(inputs):
+    codes = np.asarray(inputs["wkv_codes"])
+    scales = np.asarray(inputs["wkv_scales"])
+    weight = np.asarray(inputs["gate_weight"], dtype=np.float32)
+    if codes.shape != (OUTPUT_WIDTH, INPUT_WIDTH) or codes.dtype != np.uint8:
+        raise ValueError("Expected WKV codes uint8 [25600,6144]")
+    if scales.shape != (OUTPUT_WIDTH, INPUT_WIDTH // MX_GROUP) or scales.dtype != np.uint8:
+        raise ValueError("Expected WKV scales uint8 [25600,192]")
+    if weight.shape != (STREAMS, HIDDEN):
+        raise ValueError("Expected fused gate weight [4,5120]")
+    return codes, scales, weight
+
+
 def bind_residual(arenas, x):
     size = TOKENS * STREAMS * SHARD * 2
     if isinstance(x, dict):
@@ -200,9 +213,9 @@ def deploy(
     for r, endpoint in enumerate(x):
         (writes if initial else sources).append((f"x[{r}]", endpoint))
     host_binding.validate(memories, device_ids, live=sources, writes=writes)
-    for r, payload in enumerate(initial):
-        upload(worker, x[r].address, payload)
     if bypass:
+        for r, payload in enumerate(initial):
+            upload(worker, x[r].address, payload)
         upstream = None if initial else inputs["x"]["completion"]
         return Deployment(
             worker, arenas, x, {"y": x}, None, global_offset, observe_lookup, True, dependencies, upstream
@@ -215,7 +228,10 @@ def deploy(
         raise ValueError(f"table_codes: expected uint8 [{table_ids.size},{ROW_WIDTH}]")
     if table_scales.shape != (table_ids.size, ROW_WIDTH // MX_GROUP) or table_scales.dtype != np.uint8:
         raise ValueError(f"table_scales: expected uint8 [{table_ids.size},{ROW_WIDTH // MX_GROUP}]")
+    codes, scales, weight = _prepare_weights(inputs)
 
+    for r, payload in enumerate(initial):
+        upload(worker, x[r].address, payload)
     for rank, owner in enumerate(arenas[:LOOKUP_OWNERS]):
         token_slice = slice(rank * LOOKUP_TOKENS, (rank + 1) * LOOKUP_TOKENS)
         needed = np.unique(slots[token_slice])
@@ -236,15 +252,6 @@ def deploy(
         outputs["rows"] = (arenas[0].slice(L.ROWS, TOKENS * HASH_COLS * 4),)
         outputs["codes"] = (arenas[0].slice(L.CODES, TOKENS * INPUT_WIDTH),)
         outputs["scales"] = (arenas[0].slice(L.SCALES, TOKENS * INPUT_WIDTH // MX_GROUP),)
-    codes = np.asarray(inputs["wkv_codes"])
-    scales = np.asarray(inputs["wkv_scales"])
-    weight = np.asarray(inputs["gate_weight"], dtype=np.float32)
-    if codes.shape != (OUTPUT_WIDTH, INPUT_WIDTH) or codes.dtype != np.uint8:
-        raise ValueError("Expected WKV codes uint8 [25600,6144]")
-    if scales.shape != (OUTPUT_WIDTH, INPUT_WIDTH // MX_GROUP) or scales.dtype != np.uint8:
-        raise ValueError("Expected WKV scales uint8 [25600,192]")
-    if weight.shape != (STREAMS, HIDDEN):
-        raise ValueError("Expected fused gate weight [4,5120]")
     columns = np.arange(STREAMS + 1)[:, None] * HIDDEN + np.arange(SHARD)
     for rank, owner in enumerate(arenas):
         last_axis = slice(rank * SHARD, (rank + 1) * SHARD)

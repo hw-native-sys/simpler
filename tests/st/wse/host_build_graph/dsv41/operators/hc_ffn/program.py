@@ -30,7 +30,7 @@ class Program:
     def register(self, worker):
         return worker.register(
             ChipCallable.build(
-                signature=[D.INOUT, D.IN, D.IN] * 20 + [D.INOUT, D.SCALAR, D.SCALAR],
+                signature=[D.INOUT, D.IN, D.IN] * 20 + [D.INOUT] + [D.SCALAR] * 41,
                 func_name="aicpu_orchestration_entry",
                 config_name="aicpu_orchestration_config",
                 binary=self.orchestration,

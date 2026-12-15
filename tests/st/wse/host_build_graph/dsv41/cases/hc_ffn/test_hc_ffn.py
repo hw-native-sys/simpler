@@ -11,7 +11,6 @@
 
 import pytest
 
-from tests.st.wse.host_build_graph.dsv41.cases.hc_ffn.application import cases
 from tests.st.wse.host_build_graph.dsv41.cases.hc_ffn.runner import run_case
 
 pytestmark = [
@@ -22,6 +21,6 @@ pytestmark = [
 ]
 
 
-@pytest.mark.parametrize("case", cases)
+@pytest.mark.parametrize("case", ("fixed_batch",))
 def test_whole_operator(case, tmp_path, st_device_ids):
     run_case(case, tmp_path / case, device_ids=st_device_ids)
