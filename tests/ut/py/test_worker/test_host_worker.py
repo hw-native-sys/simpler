@@ -194,20 +194,6 @@ class _ObservedLock:
         self._lock.release()
 
 
-def _roundtrip_py_callable_payload(target):
-    from simpler.worker import _load_py_callable_from_shm, _pack_py_callable_payload  # noqa: PLC0415
-
-    payload = _pack_py_callable_payload(target)
-    shm = SharedMemory(create=True, size=len(payload))
-    try:
-        assert shm.buf is not None
-        shm.buf[: len(payload)] = payload
-        return _load_py_callable_from_shm(shm.name)
-    finally:
-        shm.close()
-        shm.unlink()
-
-
 def _slot_for(worker: Worker, handle: CallableHandle) -> int:
     return worker._identity_registry[handle.digest].slot_id
 
@@ -3515,7 +3501,7 @@ class TestLifecycle:
             (AddValue(7), 4, 11),
         ]
         for target, arg, expected in cases:
-            loaded = _roundtrip_py_callable_payload(target)
+            loaded = worker_mod._load_py_callable_from_payload(_pack_py_callable_payload(target))
             assert callable(loaded)
             assert loaded(arg) == expected
 

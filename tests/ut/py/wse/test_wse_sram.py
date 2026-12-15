@@ -10,10 +10,33 @@
 
 import json
 import subprocess
+import sys
+import textwrap
 
 import pytest
 
 from simpler_setup.kernel_compiler import KernelCompiler
+
+
+def test_fixed_window_reply_leaves_no_child_cleanup():
+    script = textwrap.dedent(
+        """
+        import os
+        from pathlib import Path
+        from simpler import Worker
+
+        with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0],
+                    num_sub_workers=0, l2_transport="mailbox") as worker:
+            worker.init()
+            memory = worker.device_memory(worker_id=0)
+            window = memory.get_base_addr(memory="global")
+            assert window.base and window.nbytes > 0
+            assert not list(Path("/dev/shm").glob(f"simpler-cb-{os.getpid()}-*"))
+        """
+    )
+    result = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert "resource_tracker" not in result.stderr, result.stderr
 
 
 def test_sram_tensor_span_rejects_overflow(tmp_path):

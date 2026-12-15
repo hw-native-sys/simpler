@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Native mailbox lifetime after Python cleanup refuses to release a Worker."""
+"""Native mailbox and control payload lifetimes across Worker processes."""
 
 import subprocess
 import sys
@@ -15,6 +15,30 @@ from multiprocessing.shared_memory import SharedMemory
 
 import pytest
 from simpler.worker import _OFF_SHUTDOWN, _mailbox_addr, _mailbox_extent, _mailbox_load_i32, _Worker, mailbox_size
+
+
+def test_dynamic_registration_leaves_no_child_cleanup(tmp_path):
+    script = textwrap.dedent(
+        """
+        import sys
+        from pathlib import Path
+        from simpler import Worker
+
+        result = Path(sys.argv[1])
+        with Worker(level=3, num_sub_workers=1) as worker:
+            worker.init()
+            worker.run(lambda orch, args, cfg: None)
+            handle = worker.register(lambda args: result.write_text("ran"))
+            worker.run(lambda orch, args, cfg: orch.submit_sub(handle))
+        """
+    )
+    marker = tmp_path / "result"
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(marker)], check=False, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    assert marker.read_text() == "ran"
+    assert "resource_tracker" not in result.stderr, result.stderr
 
 
 @pytest.mark.parametrize("destroy", ["close", "destructor", "interpreter"])

@@ -88,7 +88,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from multiprocessing import resource_tracker
 from multiprocessing.shared_memory import SharedMemory
-from typing import Any, NamedTuple, NoReturn, cast
+from typing import Any, NamedTuple, NoReturn
 
 import cloudpickle
 from _task_interface import (  # pyright: ignore[reportMissingImports]
@@ -2127,13 +2127,6 @@ def _validate_domain_allocation(
     return resources
 
 
-def _read_ctrl_staged_shm_name(buf: memoryview) -> str:
-    """Decode the staged-payload shm name a broadcast_control_all left at _OFF_ARGS."""
-    raw = bytes(buf[_OFF_ARGS : _OFF_ARGS + _CTRL_SHM_NAME_BYTES])
-    nul = raw.find(b"\x00")
-    return raw[: nul if nul >= 0 else _CTRL_SHM_NAME_BYTES].decode("utf-8", "replace")
-
-
 def _allocate_local_slot(registry: dict[int, Any]) -> int:
     for i in range(MAX_REGISTERED_CALLABLE_IDS):
         if i not in registry:
@@ -2362,56 +2355,9 @@ def _validate_chip_payload_digest(
     _validate_descriptor_digest(expected=digest, descriptor=descriptor, context=context)
 
 
-def _read_py_callable_payload_from_shm(shm_name: str) -> bytes:
-    shm = SharedMemory(name=shm_name)
-    shm_buf = shm.buf
-    assert shm_buf is not None
-    try:
-        if shm.size < _PY_CALLABLE_HEADER.size:
-            raise RuntimeError(f"python callable payload too small: {shm.size} bytes")
-        magic, version, serializer, flags, payload_size = _PY_CALLABLE_HEADER.unpack_from(shm_buf, 0)
-        if magic != _PY_CALLABLE_MAGIC:
-            raise RuntimeError(f"invalid python callable payload magic: {magic!r}")
-        if version != _PY_CALLABLE_VERSION:
-            raise RuntimeError(f"unsupported python callable payload version: {version}")
-        if serializer != _PY_CALLABLE_SERIALIZER_CLOUDPICKLE:
-            raise RuntimeError(f"unsupported python callable serializer: {serializer}")
-        if flags != 0:
-            raise RuntimeError(f"unsupported python callable payload flags: {flags}")
-        expected_size = _PY_CALLABLE_HEADER.size + int(payload_size)
-        if expected_size > shm.size:
-            raise RuntimeError(f"python callable payload size mismatch: header={payload_size}, shm={shm.size}")
-        payload = bytes(shm_buf[:expected_size])
-        return payload
-    finally:
-        shm_buf.release()
-        shm.close()
-
-
-def _read_raw_payload_from_shm(shm_name: str, payload_size: int) -> bytes:
-    shm = SharedMemory(name=shm_name)
-    shm_buf = shm.buf
-    assert shm_buf is not None
-    try:
-        if payload_size <= 0 or payload_size > shm.size:
-            raise RuntimeError(f"raw control payload size mismatch: payload={payload_size}, shm={shm.size}")
-        return bytes(shm_buf[:payload_size])
-    finally:
-        shm_buf.release()
-        shm.close()
-
-
-def _read_chip_callable_from_shm(shm_name: str, payload_size: int) -> ChipCallable:
-    shm = SharedMemory(name=shm_name)
-    shm_buf = shm.buf
-    assert shm_buf is not None
-    try:
-        if payload_size <= 0 or payload_size > shm.size:
-            raise RuntimeError(f"CTRL_REGISTER payload size mismatch: payload={payload_size}, shm={shm.size}")
-        return ChipCallable.from_bytes(bytes(shm_buf[:payload_size]))
-    finally:
-        shm_buf.release()
-        shm.close()
+def _read_chip_callable(buf: memoryview) -> ChipCallable:
+    with _ctrl_payload(buf, what="CTRL_REGISTER") as payload:
+        return ChipCallable.from_bytes(bytes(payload))
 
 
 def _load_py_callable_from_payload(payload: bytes):
@@ -2420,10 +2366,6 @@ def _load_py_callable_from_payload(payload: bytes):
     if not callable(fn):
         raise RuntimeError(f"python callable payload decoded to non-callable {type(fn).__name__}")
     return fn
-
-
-def _load_py_callable_from_shm(shm_name: str):
-    return _load_py_callable_from_payload(_read_py_callable_payload_from_shm(shm_name))
 
 
 def _load_py_import_target(target: str):
@@ -2688,11 +2630,9 @@ def _handle_py_callable_control(
 ) -> None:
     digest = _read_control_digest(buf)
     payload = b""
-    if sub_cmd == _CTRL_PY_REGISTER:
-        payload = _read_py_callable_payload_from_shm(_read_shm_name(buf, _OFF_ARGS))
-    elif sub_cmd == _CTRL_PY_IMPORT_REGISTER:
-        payload_size = struct.unpack_from("Q", buf, _CTRL_OFF_ARG0)[0]
-        payload = _read_raw_payload_from_shm(_read_shm_name(buf, _OFF_ARGS), int(payload_size))
+    if sub_cmd in (_CTRL_PY_REGISTER, _CTRL_PY_IMPORT_REGISTER):
+        with _ctrl_payload(buf, what="Python callable") as staged:
+            payload = bytes(staged)
     _apply_py_callable_control(registry, identity_table, identity_refs, sub_cmd, digest, payload, context=context)
 
 
@@ -3216,48 +3156,31 @@ class _L2GlobalDomainStore:
     domains: dict[int, _L2GlobalDomain] = field(default_factory=dict)
 
 
-def _open_ctrl_payload(buf: memoryview, *, what: str) -> tuple[SharedMemory, memoryview, int]:
-    payload_size = int(struct.unpack_from("Q", buf, _CTRL_OFF_ARG0)[0])
-    if payload_size <= 0:
+@contextlib.contextmanager
+def _ctrl_payload(buf: memoryview, *, what: str) -> Iterator[memoryview]:
+    """Borrow only the bytes declared in this control frame. The sender owns the name."""
+    size = struct.unpack_from("Q", buf, _CTRL_OFF_ARG0)[0]
+    if not size:
         raise RuntimeError(f"{what} control payload must be non-empty")
-    staged = SharedMemory(name=_read_ctrl_staged_shm_name(buf))
-    staged_buf = cast(memoryview, staged.buf)
-    if payload_size > staged.size:
-        staged_buf.release()
-        staged.close()
-        raise RuntimeError(f"{what} control payload exceeds staged shm")
-    return staged, staged_buf, payload_size
+    with contextlib.closing(SharedMemoryAttachment.from_name(_read_shm_name(buf, _OFF_ARGS))) as staged:
+        if size > staged.size:
+            raise RuntimeError(f"{what} control payload exceeds staged shm")
+        assert staged.buf is not None
+        with staged.buf[:size] as payload:
+            yield payload
 
 
 def _ccu_control_requires_idle(buf: memoryview) -> bool:
     try:
-        staged, payload, size = _open_ctrl_payload(buf, what="CCU domain")
+        with _ctrl_payload(buf, what="CCU domain") as payload:
+            if len(payload) < _CCU_DOMAIN_REQUEST.size:
+                return False
+            operation = _CCU_DOMAIN_REQUEST.unpack_from(payload)[2]
     except Exception:  # noqa: BLE001 -- the control handler reports malformed requests
         return False
-    try:
-        if size < _CCU_DOMAIN_REQUEST.size:
-            return False
-        operation = _CCU_DOMAIN_REQUEST.unpack_from(payload)[2]
-        # Terminal preflight owns its native-state check and must reach prepared
-        # successors even when the parent will never activate them.
-        return operation not in (6, _CCU_CONFIRM_PRODUCERS_STOPPED, _CCU_STOP_MISSIONS)
-    finally:
-        payload.release()
-        staged.close()
-
-
-def _release_ctrl_payload(staged: SharedMemory, payload: memoryview, view: memoryview) -> None:
-    try:
-        view.release()
-    finally:
-        try:
-            payload.release()
-        finally:
-            staged.close()
-
-
-def _open_global_domain_payload(buf: memoryview) -> tuple[SharedMemory, memoryview, int]:
-    return _open_ctrl_payload(buf, what="Global CommDomain")
+    # Terminal preflight owns its native-state check and must reach prepared
+    # successors even when the parent will never activate them.
+    return operation not in (6, _CCU_CONFIRM_PRODUCERS_STOPPED, _CCU_STOP_MISSIONS)
 
 
 def _delegated_next_child_id(current_path: str, provider_path: bytes, worker: Worker) -> int:
@@ -3306,23 +3229,15 @@ def _forward_delegated_region(worker: Worker, current_path: str, staged: memoryv
 
 
 def _handle_ctrl_delegated_region_hop(buf: memoryview, inner_worker: Worker, current_path: str) -> None:
-    staged, payload, payload_size = _open_ctrl_payload(buf, what="delegated region")
-    view = payload[:payload_size]
-    try:
+    with _ctrl_payload(buf, what="delegated region") as view:
         _forward_delegated_region(inner_worker, current_path, view)
-    finally:
-        _release_ctrl_payload(staged, payload, view)
 
 
 def _handle_ctrl_delegated_region_terminal(
     buf: memoryview, table: ProviderTransactionTable, store: ProviderRegionStore
 ) -> None:
-    staged, payload, payload_size = _open_ctrl_payload(buf, what="delegated region")
-    view = payload[:payload_size]
-    try:
+    with _ctrl_payload(buf, what="delegated region") as view:
         handle_terminal_delegated_region(view, table, store)
-    finally:
-        _release_ctrl_payload(staged, payload, view)
 
 
 def _delegated_allocate_outcome_is_fatal(outcome: DelegatedAllocateReply) -> bool:
@@ -3348,25 +3263,15 @@ def _validate_local_global_header(
         raise RuntimeError(f"{operation}: domain identity must be positive")
 
 
-@contextlib.contextmanager
-def _global_domain_payload(buf, *, direct: bool):
-    if direct:
-        with memoryview(buf) as payload:
-            yield payload, len(payload)
-        return
-    staged, payload, payload_size = _open_global_domain_payload(buf)
-    try:
-        yield payload, payload_size
-    finally:
-        payload.release()
-        staged.close()
+def _global_domain_payload(buf, *, direct: bool) -> contextlib.AbstractContextManager[memoryview]:
+    return memoryview(buf) if direct else _ctrl_payload(buf, what="Global CommDomain")
 
 
 def _handle_ctrl_global_domain_prepare(
     cw: _ChipWorker, buf, store: _L2GlobalDomainStore, *, direct: bool = False
 ) -> None:
-    with _global_domain_payload(buf, direct=direct) as (payload, payload_size):
-        if payload_size < max(LOCAL_PREPARE_REQUEST.size, LOCAL_PREPARE_REPLY.size + GLOBAL_DOMAIN_DESCRIPTOR_BYTES):
+    with _global_domain_payload(buf, direct=direct) as payload:
+        if len(payload) < max(LOCAL_PREPARE_REQUEST.size, LOCAL_PREPARE_REPLY.size + GLOBAL_DOMAIN_DESCRIPTOR_BYTES):
             raise RuntimeError("Global CommDomain prepare payload is too small")
         fields = LOCAL_PREPARE_REQUEST.unpack_from(payload, 0)
         magic, version, domain_id, generation, domain_rank, rank_count, profile_id, window_size = fields
@@ -3434,13 +3339,13 @@ def _handle_ctrl_global_domain_prepare(
 def _handle_ctrl_global_domain_import(
     cw: _ChipWorker, buf, store: _L2GlobalDomainStore, *, direct: bool = False
 ) -> None:
-    with _global_domain_payload(buf, direct=direct) as (payload, payload_size):
-        if payload_size < LOCAL_IMPORT_REQUEST.size:
+    with _global_domain_payload(buf, direct=direct) as payload:
+        if len(payload) < LOCAL_IMPORT_REQUEST.size:
             raise RuntimeError("Global CommDomain import payload is truncated")
         magic, version, domain_id, generation, descriptor_count = LOCAL_IMPORT_REQUEST.unpack_from(payload, 0)
         _validate_local_global_header(magic, version, domain_id, generation, operation="import")
         expected_size = LOCAL_IMPORT_REQUEST.size + int(descriptor_count) * GLOBAL_DOMAIN_DESCRIPTOR_BYTES
-        if descriptor_count <= 0 or descriptor_count > GLOBAL_DOMAIN_MAX_RANKS or expected_size > payload_size:
+        if descriptor_count <= 0 or descriptor_count > GLOBAL_DOMAIN_MAX_RANKS or expected_size > len(payload):
             raise RuntimeError("Global CommDomain import descriptor table size is invalid")
         entry = store.domains.get(int(domain_id))
         if entry is None or entry.generation != generation:
@@ -3463,7 +3368,7 @@ def _handle_ctrl_global_domain_import(
             if entry.device_ctx == 0:
                 raise RuntimeError("Global CommDomain backend returned a zero device context")
             entry.descriptor_table = descriptor_bytes
-        if payload_size < LOCAL_IMPORT_REPLY.size:
+        if len(payload) < LOCAL_IMPORT_REPLY.size:
             raise RuntimeError("Global CommDomain import reply capacity is too small")
         LOCAL_IMPORT_REPLY.pack_into(
             payload,
@@ -3481,8 +3386,8 @@ def _handle_ctrl_global_domain_import(
 def _handle_ctrl_global_domain_release(
     cw: _ChipWorker, buf, store: _L2GlobalDomainStore, *, unmap_only: bool = False, direct: bool = False
 ) -> None:
-    with _global_domain_payload(buf, direct=direct) as (payload, payload_size):
-        if payload_size < LOCAL_RELEASE_REQUEST.size:
+    with _global_domain_payload(buf, direct=direct) as payload:
+        if len(payload) < LOCAL_RELEASE_REQUEST.size:
             raise RuntimeError("Global CommDomain release payload is truncated")
         magic, version, domain_id, generation = LOCAL_RELEASE_REQUEST.unpack_from(payload, 0)
         _validate_local_global_header(magic, version, domain_id, generation, operation="release")
@@ -3503,8 +3408,8 @@ def _handle_ctrl_global_domain_release(
 def _handle_ctrl_global_domain_copy(
     cw: _ChipWorker, buf, store: _L2GlobalDomainStore, *, copy_to_device: bool, direct: bool = False
 ) -> None:
-    with _global_domain_payload(buf, direct=direct) as (payload, payload_size):
-        if payload_size < LOCAL_COPY_REQUEST.size:
+    with _global_domain_payload(buf, direct=direct) as payload:
+        if len(payload) < LOCAL_COPY_REQUEST.size:
             raise RuntimeError("Global CommDomain copy payload is truncated")
         magic, version, domain_id, generation, offset, nbytes = LOCAL_COPY_REQUEST.unpack_from(payload, 0)
         operation = "copy-to" if copy_to_device else "copy-from"
@@ -3518,7 +3423,7 @@ def _handle_ctrl_global_domain_copy(
             raise RuntimeError(f"Global CommDomain {operation} range exceeds the local window")
         if copy_to_device:
             data_offset = LOCAL_COPY_REQUEST.size
-            if data_offset + nbytes > payload_size:
+            if data_offset + nbytes > len(payload):
                 raise RuntimeError("Global CommDomain copy-to data is truncated")
             exported = ctypes.c_char.from_buffer(payload, data_offset)
             try:
@@ -3527,7 +3432,7 @@ def _handle_ctrl_global_domain_copy(
                 del exported
         else:
             data_offset = LOCAL_COPY_REPLY.size
-            if data_offset + nbytes > payload_size:
+            if data_offset + nbytes > len(payload):
                 raise RuntimeError("Global CommDomain copy-from reply capacity is too small")
             exported = ctypes.c_char.from_buffer(payload, data_offset)
             try:
@@ -3841,16 +3746,11 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             if terminal and sub_cmd != _CTRL_DFX_FLUSH:
                 reclaim_stopped_ccu_owners()
             if sub_cmd == _CTRL_BUFFER_EXPORT:
-                staged, payload, size = _open_ctrl_payload(buf, what="VMM buffer")
-                view = payload[:size]
-                try:
-                    view[:] = _buffer_export._handle_command(cw, view)
-                finally:
-                    _release_ctrl_payload(staged, payload, view)
+                with _ctrl_payload(buf, what="VMM buffer") as payload:
+                    payload[:] = _buffer_export._handle_command(cw, payload)
             elif sub_cmd == _CTRL_FIXED_MEMORY_WINDOW:
-                staged, payload, size = _open_ctrl_payload(buf, what="fixed memory window")
-                try:
-                    if size != _FIXED_WINDOW_FRAME.size:
+                with _ctrl_payload(buf, what="fixed memory window") as payload:
+                    if len(payload) != _FIXED_WINDOW_FRAME.size:
                         raise ValueError("invalid fixed memory window request size")
                     core_id, _, _ = _FIXED_WINDOW_FRAME.unpack_from(payload)
                     try:
@@ -3859,9 +3759,6 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         _FIXED_WINDOW_FRAME.pack_into(payload, 0, _FIXED_WINDOW_UNAVAILABLE, 0, 0)
                     except ValueError:
                         _FIXED_WINDOW_FRAME.pack_into(payload, 0, _FIXED_WINDOW_INVALID_CORE, 0, 0)
-                finally:
-                    payload.release()
-                    staged.close()
             elif sub_cmd == _CTRL_MALLOC:
                 size = struct.unpack_from("Q", buf, _CTRL_OFF_ARG0)[0]
                 ptr = cw.malloc(size)
@@ -3896,50 +3793,33 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 _ensure_prepared(cw, registry, prepared, int(cid), device_id=device_id)
             elif sub_cmd == _CTRL_REGISTER:
                 digest = _read_control_digest(buf)
-                payload_size = struct.unpack_from("Q", buf, _CTRL_OFF_ARG0)[0]
-                shm_name = _read_ctrl_staged_shm_name(buf)
-                # The native sender unlinks this temporary payload itself.
-                shm = SharedMemory(name=shm_name) if fork_inherited else SharedMemoryAttachment.from_name(shm_name)
-                shm_buf = shm.buf
-                assert shm_buf is not None
-                try:
-                    if payload_size <= 0 or payload_size > shm.size:
-                        raise RuntimeError(
-                            f"CTRL_REGISTER payload size mismatch: payload={payload_size}, shm={shm.size}"
-                        )
-                    callable_obj = ChipCallable.from_bytes(bytes(shm_buf[:payload_size]))
-                    _validate_chip_payload_digest(
-                        callable_obj,
-                        digest,
-                        platform=chip_platform,
-                        runtime=chip_runtime,
-                        context=f"chip_process dev={device_id}",
-                    )
-                    if digest in identity_table:
-                        identity_refs[digest] = identity_refs.get(digest, 1) + 1
-                    else:
-                        cid = _allocate_local_slot(registry)
-                        # Self-heal when a prior unregister popped the local
-                        # identity table but failed before clearing device
-                        # prepared state for the reusable private slot.
-                        if int(cid) in prepared:
-                            try:
-                                cw.unregister_callable(int(cid))
-                            except Exception:  # noqa: BLE001
-                                pass
-                            prepared.discard(int(cid))
-                        cw.register_callable_from_blob(int(cid), callable_obj.buffer_ptr())
-                        prepared.add(int(cid))
-                        # The native slot is ready before the digest can be resolved.
-                        registry[cid] = callable_obj
-                        identity_refs[digest] = 1
-                        identity_table[digest] = cid
-                finally:
-                    shm_buf.release()
-                    # Release the local mmap as soon as prepare returns;
-                    # register_callable has already H2D-copied the bytes to
-                    # device GM, so the child no longer needs the shm.
-                    shm.close()
+                callable_obj = _read_chip_callable(buf)
+                _validate_chip_payload_digest(
+                    callable_obj,
+                    digest,
+                    platform=chip_platform,
+                    runtime=chip_runtime,
+                    context=f"chip_process dev={device_id}",
+                )
+                if digest in identity_table:
+                    identity_refs[digest] = identity_refs.get(digest, 1) + 1
+                else:
+                    cid = _allocate_local_slot(registry)
+                    # Self-heal when a prior unregister popped the local
+                    # identity table but failed before clearing device
+                    # prepared state for the reusable private slot.
+                    if int(cid) in prepared:
+                        try:
+                            cw.unregister_callable(int(cid))
+                        except Exception:  # noqa: BLE001
+                            pass
+                        prepared.discard(int(cid))
+                    cw.register_callable_from_blob(int(cid), callable_obj.buffer_ptr())
+                    prepared.add(int(cid))
+                    # The native slot is ready before the digest can be resolved.
+                    registry[cid] = callable_obj
+                    identity_refs[digest] = 1
+                    identity_table[digest] = cid
             elif sub_cmd == _CTRL_UNREGISTER:
                 digest = _read_control_digest(buf)
                 cid = identity_table.get(digest)
@@ -3963,8 +3843,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             elif sub_cmd == _CTRL_ALLOC_DOMAIN:
                 _handle_ctrl_alloc_domain(cw, buf, base_comm_handle=base_comm_handle)
             elif sub_cmd == _CTRL_CCU_DOMAIN:
-                staged, payload, size = _open_ctrl_payload(buf, what="CCU domain")
-                try:
+                with _ctrl_payload(buf, what="CCU domain") as payload:
+                    size = len(payload)
                     if size < _CCU_DOMAIN_REQUEST.size:
                         raise ValueError("CCU domain control payload size mismatch")
                     allocation, generation, operation, digest, _ = _CCU_DOMAIN_REQUEST.unpack_from(payload)
@@ -4053,9 +3933,6 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             raise ValueError("CCU run control payload size mismatch")
                         result = cw.control_ccu_run(comm, allocation, operation, generation)
                     struct.pack_into("<i", payload, _CCU_DOMAIN_REQUEST.size - 4, result)
-                finally:
-                    payload.release()
-                    staged.close()
             elif sub_cmd == _CTRL_RELEASE_DOMAIN:
                 released, marker_cleanup_error = _handle_ctrl_release_domain(cw, buf, base_comm_handle=base_comm_handle)
                 for registration, binding in tuple(ccu_bindings.items()):
@@ -4073,15 +3950,11 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 mappings = import_registry.host_mappings
                 if not isinstance(mappings, ChildHostMappings):
                     raise RuntimeError("L3 MAP requires local onboard TMR chip workers")
-                staged_shm, payload, payload_size = _open_ctrl_payload(buf, what="Host DDR")
-                try:
-                    reply = mappings.handle(bytes(payload[:payload_size]))
-                    if len(reply) != payload_size:
+                with _ctrl_payload(buf, what="Host DDR") as payload:
+                    reply = mappings.handle(bytes(payload))
+                    if len(reply) != len(payload):
                         raise RuntimeError("Host DDR control reply size differs from its request")
-                    payload[:payload_size] = reply
-                finally:
-                    payload.release()
-                    staged_shm.close()
+                    payload[:] = reply
             elif sub_cmd == _CTRL_DELEGATED_REGION:
                 _handle_ctrl_delegated_region_terminal(buf, provider_transaction_table, provider_region_store)
             elif sub_cmd == _CTRL_COMMITTED_DEVICE_MEMORY:
@@ -5346,9 +5219,7 @@ def _child_worker_loop(
         try:
             if sub_cmd == _CTRL_REGISTER:
                 digest = _read_control_digest(buf)
-                payload_size = struct.unpack_from("Q", buf, _CTRL_OFF_ARG0)[0]
-                shm_name = _read_ctrl_staged_shm_name(buf)
-                callable_obj = _read_chip_callable_from_shm(shm_name, int(payload_size))
+                callable_obj = _read_chip_callable(buf)
                 inner_registered = False
                 try:
                     inner_worker._register_child_chip(callable_obj, digest=digest)
@@ -5382,12 +5253,11 @@ def _child_worker_loop(
             elif sub_cmd == _CTRL_GLOBAL_DOMAIN_NODE:
                 if global_node is None:
                     raise RuntimeError("Global CommDomain control requires a local L3 child")
-                staged, payload, payload_size = _open_global_domain_payload(buf)
-                try:
-                    if payload_size < _LOCAL_GLOBAL_CONTROL_HEADER.size:
+                with _ctrl_payload(buf, what="Global CommDomain") as payload:
+                    if len(payload) < _LOCAL_GLOBAL_CONTROL_HEADER.size:
                         raise RuntimeError("local Global CommDomain control payload is truncated")
                     control_name, request_size, response_size = _LOCAL_GLOBAL_CONTROL_HEADER.unpack_from(payload, 0)
-                    capacity = payload_size - _LOCAL_GLOBAL_CONTROL_HEADER.size
+                    capacity = len(payload) - _LOCAL_GLOBAL_CONTROL_HEADER.size
                     if request_size > capacity:
                         raise RuntimeError("local Global CommDomain request exceeds staged payload")
                     if response_size != 0:
@@ -5411,9 +5281,6 @@ def _child_worker_loop(
                         int(request_size),
                         len(response),
                     )
-                finally:
-                    payload.release()
-                    staged.close()
             elif sub_cmd == _CTRL_DELEGATED_REGION:
                 if not control_path:
                     raise RuntimeError("delegated region hop requires the parent-registry control path")

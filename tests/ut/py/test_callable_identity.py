@@ -13,6 +13,7 @@ import hashlib
 import itertools
 import os
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -69,11 +70,14 @@ from simpler.task_interface import (
     get_element_size,
 )
 from simpler.worker import (
+    _CTRL_OFF_ARG0,
+    _CTRL_SHM_NAME_BYTES,
+    _OFF_ARGS,
     RemoteCallable,
     RemoteWorkerSpec,
     Worker,
+    _ctrl_payload,
     _pack_py_callable_payload,
-    _read_raw_payload_from_shm,
 )
 
 _LOCAL_REF_BID = itertools.count(1)
@@ -518,17 +522,24 @@ def test_python_import_descriptor_hash_is_stable():
 def test_raw_control_payload_uses_explicit_size():
     payload = b"tests.ut.py.test_callable_identity:_remote_inner_sub_noop"
     shm = SharedMemory(create=True, size=len(payload) + 16)
-    shm_buf = None
     try:
-        shm_buf = shm.buf
-        assert shm_buf is not None
-        shm_buf[: len(payload)] = payload
-        shm_buf[len(payload) :] = b"\x00" * (len(shm_buf) - len(payload))
+        assert shm.buf is not None
+        shm.buf[: len(payload)] = payload
+        frame = bytearray(_OFF_ARGS + _CTRL_SHM_NAME_BYTES)
+        struct.pack_into("Q", frame, _CTRL_OFF_ARG0, len(payload))
+        frame[_OFF_ARGS : _OFF_ARGS + len(shm.name)] = shm.name.encode()
+        with _ctrl_payload(memoryview(frame), what="Python callable") as staged:
+            assert bytes(staged) == payload
+        with pytest.raises(ValueError, match="released memoryview"):
+            bytes(staged)
 
-        assert _read_raw_payload_from_shm(shm.name, len(payload)) == payload
+        struct.pack_into("Q", frame, _CTRL_OFF_ARG0, shm.size + 1)
+        with (
+            pytest.raises(RuntimeError, match="exceeds staged shm"),
+            _ctrl_payload(memoryview(frame), what="Python callable"),
+        ):
+            pytest.fail("oversized payload was accepted")
     finally:
-        if shm_buf is not None:
-            shm_buf.release()
         shm.close()
         shm.unlink()
 
