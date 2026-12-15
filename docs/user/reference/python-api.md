@@ -37,9 +37,9 @@ The recognized placement and configuration keys are:
 | `device_id` | L2 | the single chip this worker drives |
 | `device_ids` | L3+ | one chip child process per entry |
 | `device_ips` | L3 | optional host address for each entry in `device_ids` |
-| `l2_transport` | standalone L3 | `"mailbox"` or `"mpi"`. A5 and A5Sim default to mailbox. To use Direct MPI, select `tensormap_and_ringbuffer` with only chip children and set `l2_transport="mpi"` or supply `device_ips`. |
+| `l2_transport` | standalone L3 | `"mailbox"` or `"mpi"`. A5 and A5Sim default to mailbox. To use Direct MPI, select `tensormap_and_ringbuffer` and set `l2_transport="mpi"` or supply `device_ips` or `subworker_ips`. |
 | `subworker_ids` | L3, L4 | nonempty list of distinct non-negative integer IDs for this parent's Python SubWorkers |
-| `subworker_ips` | L3, L4 on A2/A3 | optional Direct MPI placement, one IPv4 address or `None` per explicit SubWorker ID |
+| `subworker_ips` | L3 and L4 on A2/A3, standalone L3 on A5 (including simulation) | optional Direct MPI placement, one IPv4 address or `None` per explicit SubWorker ID |
 | `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
 | `num_sub_workers` | L3+ | size of the automatically numbered Python SubWorker pool, mutually exclusive with `subworker_ids` |
 | `enable_sdma` | a2a3 | provisions the SDMA workspace; defaults to `False` |
@@ -71,10 +71,14 @@ independent of its compute children. IDs may also be sparse or out of order.
 Each ID pairs with the IP at the same list position. Adding a device or
 regrouping MPI ranks leaves explicit IDs unchanged.
 
-With no address list, SubWorkers run on their parent's host. On `a2a3` and
-`a2a3sim`, pair each ID with an entry in `subworker_ips` to place the processes
-using Direct MPI. A standalone L3 can do this with or without devices. It
-cannot combine the address list with `l2_transport="mailbox"`.
+With no address list, SubWorkers run on their parent's host. For an automatic
+pool, set `num_sub_workers` and omit `workers` at registration and `worker` at
+submission to let the scheduler choose an available SubWorker.
+
+For explicit Direct MPI placement, pair each ID with an entry in `subworker_ips`.
+A standalone L3 can do this with or without devices, including on `a5` and
+`a5sim` with `tensormap_and_ringbuffer`. It cannot combine the address list
+with `l2_transport="mailbox"`.
 
 ```python
 worker = Worker(

@@ -396,7 +396,7 @@ class MpiDirectExecutorSpec:
         if spec.level not in (0, 2, 3) or spec.parent_rank < 0:
             raise ValueError("executor must be a CPU SubWorker, L2 or L3 with a non-negative parent rank")
         if spec.level == 0 and (
-            spec.platform not in ("cpu", "a2a3", "a2a3sim")
+            spec.platform not in ("cpu", "a2a3", "a2a3sim", "a5", "a5sim")
             or spec.runtime != "python"
             or spec.device_ids
             or spec.num_sub_workers

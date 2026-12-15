@@ -209,8 +209,6 @@ class _WorkerMpiLaunch:
                 "automatic MPI launch requires A2/A3 with a tensor-map or host-built graph runtime "
                 "or A5 with tensormap_and_ringbuffer"
             )
-        if platform in ("a5", "a5sim") and config.get("num_sub_workers", 0):
-            raise ValueError("A5 Direct MPI does not support Python SubWorkers")
         # Only real A3 ranks advertise a Fabric backend. Ordinary device tasks need no global domain.
         profile = "a3-fabric-v1" if platform == "a2a3" else "sim"
         if config.get("comm_profile", profile) != profile:

@@ -995,8 +995,10 @@ Tests that start a Direct MPI job use the `direct_mpi` marker. The Linux UT
 Direct MPI lane, the regular Linux simulation lanes and the main single-host
 hardware lanes for A2/A3 and A5 pass `--require-direct-mpi`. A marked case
 must pass or report a skip with the exact declared reason on an allowed
-platform. A5 runs a standalone L3 Worker with two local chip ranks. The
-onboard job compiles its vector-add kernels before requesting devices.
+platform. The Linux UT lane exercises automatic dispatch to two A5Sim Python
+SubWorkers without a chip. A5 simulation and onboard jobs run standalone L3
+cases with two local chip ranks and with one chip rank plus two Python
+SubWorkers. The onboard job compiles its vector-add kernels before requesting devices.
 Nested Fabric Deferred Notify runs in simulation and on single-host
 A3 with two allocated devices. The single-host lane assumes both allocated
 devices share a SoC model and probes it once. The case may skip when the

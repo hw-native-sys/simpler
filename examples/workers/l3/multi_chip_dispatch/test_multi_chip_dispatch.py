@@ -10,6 +10,7 @@
 
 import ctypes
 import os
+import select
 import struct
 import subprocess
 import sys
@@ -17,9 +18,17 @@ from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 
 import pytest
-from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType, _bind_host_log_session_directory
+from simpler.task_interface import (
+    CallConfig,
+    DataType,
+    TaskArgs,
+    TaskCompletion,
+    TensorArgType,
+    _bind_host_log_session_directory,
+)
 from simpler.worker import Worker
 
+from examples.workers.l4.direct_mpi_tasks.main import task_args, transfer
 from simpler_setup import SceneTestLevel, scene_level
 from simpler_setup.torch_interop import make_tensor_arg
 
@@ -147,6 +156,89 @@ def test_direct_mpi_host_buffer_reuse(st_platform, st_device_ids, capsys, requir
 def test_direct_mpi_two_local_chips(st_platform, st_device_ids, capsys, require_mpi):
     require_mpi(native=True, default_mpich=True)
     _check_direct_mpi_host_buffers(st_platform, st_device_ids, capsys, l2_transport="mpi")
+
+
+@pytest.mark.platforms(["a5sim", "a5"])
+@pytest.mark.direct_mpi
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(1)
+def test_direct_mpi_subworker_does_not_block_other_ranks(st_platform, st_device_ids, tmp_path, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+
+    def increment(args):
+        value = struct.unpack_from("<q", args[0].buffer)[0]
+        struct.pack_into("<q", args[0].buffer, 0, value + 1)
+        if args.scalar(0):
+            raise ValueError("injected error after private update")
+
+    gate, entered = tmp_path / "gate", tmp_path / "entered"
+    for path in (gate, entered):
+        os.mkfifo(path)
+    with (
+        Worker(
+            level=3,
+            platform=st_platform,
+            device_ids=[int(st_device_ids[0])],
+            subworker_ids=[0, 1],
+            subworker_ips=[None, None],
+        ) as worker,
+        os.fdopen(os.open(gate, os.O_RDWR | os.O_NONBLOCK), "wb", buffering=0) as release,
+        os.fdopen(os.open(entered, os.O_RDWR | os.O_NONBLOCK), "rb", buffering=0) as started,
+    ):
+        chip = worker.register(build_chip_callable(st_platform))
+        slow = worker.register(transfer, workers=[0])
+        fast = worker.register(increment, workers=[1])
+        worker.init()
+
+        counter = worker.create_buffer(8)
+        with counter.host_view() as data:
+            struct.pack_into("<q", data, 0, 41)
+
+        def update(fail):
+            args = TaskArgs()
+            args.add_tensor(counter.tensor((1,), DataType.INT64), TensorArgType.INOUT)
+            args.add_scalar(fail)
+            return args
+
+        with pytest.raises(RuntimeError, match="injected error after private update"):
+            worker.run(lambda orch, _args, _cfg: orch.submit_sub(fast, update(1), worker=1))
+        with counter.host_view() as data:
+            assert struct.unpack_from("<q", data) == (41,)
+
+        shape = (N_ROWS, N_COLS)
+        count = N_ROWS * N_COLS
+        lhs, rhs, out = [worker.create_buffer(4 * count) for _ in range(3)]
+        for buffer, value in ((lhs, 2.0), (rhs, 3.0), (out, -1.0)):
+            with buffer.host_view() as data:
+                data[:] = struct.pack("f", value) * count
+        add = TaskArgs()
+        add.add_tensor(lhs.tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+        add.add_tensor(rhs.tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+        add.add_tensor(out.tensor(shape, DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
+
+        def graph(orch, _args, config):
+            blocked, cpu_done, chip_done = TaskCompletion(), TaskCompletion(), TaskCompletion()
+            params = dict(result=str(tmp_path / "result"), value=3, entered=str(entered), gate=str(gate))
+            orch.submit_sub(slow, task_args(params), worker=0, completion=blocked)
+            try:
+                assert select.select([started], [], [], 5)[0] and started.read(1) == b"x"
+                orch.submit_sub(fast, update(0), worker=1, completion=cpu_done)
+                orch.submit_next_level(chip, add, config, worker=0, completion=chip_done)
+                assert cpu_done.wait(5)
+                assert chip_done.wait(10)
+                assert not blocked.done
+            finally:
+                release.write(b"x")
+            assert blocked.wait(5)
+
+        worker.run(graph)
+        assert (tmp_path / "result").read_text() == "3"
+        with counter.host_view() as data:
+            assert struct.unpack_from("<q", data) == (42,)
+        with out.host_view() as data:
+            assert data == struct.pack("f", 5.0) * count
+        for buffer in (counter, lhs, rhs, out):
+            worker.release_buffer(buffer)
 
 
 @scene_level(SceneTestLevel.NETWORK1)

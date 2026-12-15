@@ -197,9 +197,9 @@ and forwards its arguments to the corresponding Python interpreter.
 Standalone `a2a3` and `a2a3sim` Workers using
 `tensormap_and_ringbuffer` default to Direct MPI.
 Standalone `a5` and `a5sim` Workers use the mailbox by default. For an A5
-`tensormap_and_ringbuffer` Worker with only chip children, set
-`l2_transport="mpi"` alongside `device_ids` on one host, or pass `device_ips`
-to opt in across hosts. A5 Direct MPI supports ordinary device buffers and
+`tensormap_and_ringbuffer` Worker, set `l2_transport="mpi"` on one host or
+pass `device_ips` or `subworker_ips` to place ranks across hosts.
+A5 Direct MPI supports ordinary device buffers and
 staged Host tensors. Onboard A5 global communication windows and exportable
 device buffers are unavailable through this path. As with the A5 mailbox,
 a peer failure can cancel a task before launch. Peer cancellation does not
@@ -212,7 +212,7 @@ the input order even when the launcher groups MPI ranks by host. Set
 `controller_host` when the routes to remote hosts use different local addresses.
 
 A standalone CPU-only L3 created with `Worker(level=3, num_sub_workers=N)`
-uses local mailbox subworkers. On `a2a3` and `a2a3sim`, set `l2_transport="mpi"`
+uses local mailbox subworkers. Set `l2_transport="mpi"`
 to run these Python subworkers as MPI ranks on the controller host. To place
 two subworkers on different hosts, set `subworker_ids=[0, 1]` and
 `subworker_ips=[None, "192.0.2.20"]`. This list selects Direct MPI and works
@@ -220,8 +220,7 @@ with or without devices. Use `orch.submit_sub(handle, args, worker=1)` to
 target the second host regardless of the number of L2 workers.
 
 Direct MPI supports regular Host tensors from `Worker.create_buffer()`,
-prewarming, and chip diagnostics. Only A2/A3 Direct MPI deployments can
-include local or remote Python subworkers. Use
+prewarming, and chip diagnostics. Use
 `Worker.flush_diagnostics()` to wait for reports from L2 and
 `Worker.device_memory_info(worker_id)` to query an onboard chip. For local
 workloads using mailbox-specific features, set `l2_transport="mailbox"`.
