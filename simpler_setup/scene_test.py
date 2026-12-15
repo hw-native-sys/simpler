@@ -2980,15 +2980,19 @@ def _dispatch_test_phases_standalone(module_name, selected_by_cls, args):  # noq
         class_dev_count = max(int(c.get("config", {}).get("device_count", 1)) for c in cases)
         label = f"L3 {cls.__name__} (rt={cls._st_runtime}, dev={class_dev_count})"
 
-        def _build(ids, _cls=cls.__name__, _rt=cls._st_runtime):
+        # A class-wide selector would re-enable siblings excluded by the parent's --case.
+        filters = (f"{cls.__name__}::",)
+        if args.case and len(cases) < len(cls.CASES):
+            filters = tuple(f"{cls.__name__}::{case['name']}" for case in cases)
+
+        def _build(ids, _filters=filters, _rt=cls._st_runtime):
             return [
                 sys.executable,
                 script,
                 *common,
                 "-d",
                 format_device_range(ids),
-                "--case",
-                f"{_cls}::",
+                *(arg for selector in _filters for arg in ("--case", selector)),
                 "--runtime",
                 _rt,
                 "--level",

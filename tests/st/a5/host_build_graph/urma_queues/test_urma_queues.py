@@ -34,11 +34,11 @@ class TestHbgUrmaTwoPeers(senders._UrmaConcurrentSenders):
 @scene_test(level=3, runtime="host_build_graph")
 class TestHbgUrmaQueues(queues._UrmaMultiJetty):
     CASES = [
-        *queues._small_requests(manual_reuse=False),
+        *queues.TestUrmaMultiJettySmallRequests.CASES,
         *queues.TestUrmaMultiJettySenders.CASES,
         queues._case("below", elems=queues.CHUNK_ELEMS - queues.TILE_ELEMS),
         queues._case("exact", elems=queues.CHUNK_ELEMS),
-        # Keep put_32mib in epoch 5 after four domain teardowns while "above" is skipped (#3085).
+        # The six-case reproducer repeats the exact GET in a fresh domain before put_32mib (#3085).
         queues._case("exact_after_recreate", elems=queues.CHUNK_ELEMS),
         queues._case("put_32mib", elems=32 * 1024 * 1024 // 4, put=1, waves=1),
         queues._case("full_64_conditions", elems=queues.TILE_ELEMS, repeats=64),

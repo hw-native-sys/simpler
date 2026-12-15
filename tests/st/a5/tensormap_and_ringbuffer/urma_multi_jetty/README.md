@@ -26,12 +26,12 @@ Input values differ between 256 MiB chunks and between logical data slots.
 
 | Class | Coverage |
 | ----- | -------- |
-| `TestUrmaMultiJettyBoundaries` | GET and PUT at 256 MiB minus 32 KiB and exactly 256 MiB on one and two jetties. PRs run `get_exact_j2`. |
+| `TestUrmaMultiJettyBoundaries` | GET and PUT at 256 MiB minus 32 KiB and exactly 256 MiB on one and two jetties. Daily includes `get_exact_j2`. |
 | `TestUrmaMultiJettySmallRequests` | `small_get` and `small_put` restart at jetty zero for every request. `reused_small` checks round-robin progression across requests and a dependent GET readback. |
 | `TestUrmaMultiJettySenders` | Two simultaneous SPMD AIV owners with disjoint two-jetty groups |
 | `TestUrmaMultiJettyDepth` | Explicit SQ depth request of 1024; actual SQ/CQ capacities are recorded for both jetties |
 | `TestUrmaMultiJettyQueueWrap` | Repeated tasks cross the actual SQ/CQ capacity of jetty zero while jetty one stays unused |
-| `TestHbgUrmaQueues` | PR coverage includes the five 32 KiB PUTs in `reused_small`, GETs below and at 256 MiB, one 32 MiB workspace PUT and 64 completion conditions |
+| `TestHbgUrmaQueues` | Daily includes the five 32 KiB PUTs in `reused_small`, GETs below and at 256 MiB, one 32 MiB workspace PUT and 64 completion conditions |
 | `TestUrmaMultiJettyLargeGets` (skipped) | GET at 256 MiB and 512 MiB each with a 32 KiB tail on one and two jetties |
 | `TestUrmaMultiJettyTiming` (skipped) | Single-sender GET at 512 MiB plus 32 KiB, 21 waves per jetty count and queue budget |
 | `TestHbgUrmaLargeGets` (skipped) | The HBG `above` GET at 256 MiB plus 32 KiB |
@@ -41,7 +41,7 @@ GET and PUT requests over 256 MiB are temporarily skipped pending
 The limit applies to each logical request. In
 [job 151467753733](https://github.com/hw-native-sys/simpler/actions/runs/49232432644/job/151467753733),
 the GET just above 256 MiB completed before the next 32 MiB PUT and readback
-case timed out. The cause of that timeout remains open. In the HBG PR sequence,
+case timed out. The cause of that timeout remains open. In the six-case HBG reproducer,
 `exact_after_recreate` repeats the 256 MiB GET in a fresh domain in place of
 `above`. This keeps `put_32mib` in the fifth domain after four teardowns.
 `TestUrmaMultiJettyLargePuts` covers the multi-WQE boundaries, timing and
@@ -63,14 +63,26 @@ This example exercises the HBG round-robin check.
 
 ```bash
 node=tests/st/a5/host_build_graph/urma_queues/test_urma_queues.py::TestHbgUrmaQueues
-.venv/bin/python -m simpler_setup.tools.scene_test_compile "$node" --platform a5 --require-pto-isa &&
-.claude/skills/onboard-arch-precheck/check.sh a5 &&
+.venv/bin/python -m simpler_setup.tools.scene_test_compile "$node" --platform a5 --manual include --require-pto-isa &&
 task-submit --device auto --device-num 2 --timeout 1800 --max-time 1800 \
-  --run "PYTEST_ADDOPTS=-s .venv/bin/python -m pytest $node --case reused_small \
-    --platform a5 --device \$TASK_DEVICE --require-pto-isa --pto-session-timeout 1200 -v -s"
+  --run "bash .claude/skills/onboard-arch-precheck/check.sh a5 && \
+    PYTEST_ADDOPTS=-s .venv/bin/python -m pytest $node --case reused_small \
+    --platform a5 --manual include --device \$TASK_DEVICE --require-pto-isa --pto-session-timeout 1200 -v -s"
 ```
 
 `PYTEST_ADDOPTS=-s` also exposes queue records from the scheduled pytest children.
+
+Both pytest and the standalone scripts require `--manual only` or
+`--manual include` for these regressions. To reproduce the six-domain
+sequence, pass the following options in one invocation of
+`test_urma_queues.py` on two allocated A5 devices. The cases share one
+Worker and run in declaration order. Running the whole class also
+selects three additional cases before `put_32mib`.
+
+```text
+--manual only --case reused_small --case below --case exact --case exact_after_recreate --case put_32mib --case full_64_conditions
+```
+
 The timing cases remain skipped even with `--manual include`. For comparison
 of historical runs, check the workload, device order, ISA pin and CANN installation.
 The `equal_sq_capacity` cases request SQ depth 2048 for one jetty and 1024

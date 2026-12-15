@@ -92,11 +92,11 @@ class TestUrmaDeferredCompletionDemo(SceneTestCase):
             }
         ],
     }
+    # This two-rank GET is the only A5 per-PR URMA smoke while #3085 is open.
     CASES = [
         {
             "name": "peer_fetch",
             "platforms": ["a5"],
-            "manual": ["a5"],
             "config": {"device_count": NRANKS, "num_sub_workers": 0},
             "params": {},
         }
