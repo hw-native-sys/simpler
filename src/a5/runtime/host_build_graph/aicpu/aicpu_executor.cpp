@@ -24,8 +24,6 @@
 #include "calendar_task_timing.h"
 #include "supervisor.h"
 #include "urma_shutdown_drain.h"
-#include "aicore_scheduler_error.h"
-#include "aicpu/aicpu_device_config.h"
 #include "aicpu/cache_maintenance.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_phase_aicpu.h"
@@ -37,6 +35,7 @@
 #include "runtime.h"
 #include "scheduler/scheduler_types.h"
 #include "scheduler/scheduler_watchdog.h"
+#include "scheduler_timeout.h"
 #include "spin_hint.h"
 
 #include "common/run_terminal_accumulator.h"
@@ -62,12 +61,6 @@ extern "C" int32_t aicpu_release_callables() {
     return g_aicpu_executor.init_done_.load(std::memory_order_acquire) ? -1 : 0;
 }
 
-static uint64_t scheduler_timeout_cycles() {
-    const int32_t timeout_ms = get_scheduler_timeout_ms();
-    return timeout_ms > 0 ? static_cast<uint64_t>(timeout_ms) * (PLATFORM_PROF_SYS_CNT_FREQ / 1000) :
-                            SCHEDULER_TIMEOUT_CYCLES;
-}
-
 static UrmaDrainState finish_urma_queues(Runtime *runtime, bool cores_retired) {
     auto *control = simpler::percounter::percounter_control(runtime);
     if (control == nullptr || control->urma.count == 0) return UrmaDrainState::READY;
@@ -86,11 +79,20 @@ static bool wait_with_scheduler_timeout(Predicate predicate) {
 }
 
 static void record_lifecycle_timeout(Runtime *runtime, const char *site) {
-    if (runtime != nullptr && runtime->get_gm_sm_ptr() != nullptr) {
-        auto *error_code = task_image_error_code(runtime->get_gm_sm_ptr());
-        (void)latch_aicore_scheduler_runtime_error(error_code, static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT));
-    }
+    if (runtime != nullptr) latch_task_image_error(runtime->get_gm_sm_ptr(), SchedulerGraphResult::TIMEOUT);
     LOG_ERROR("A5 HBG AICore lifecycle timeout at %s", site);
+}
+
+static int32_t
+join_retirement_barrier(Runtime *runtime, std::atomic<int32_t> &arrived, int32_t participants, int32_t run_rc) {
+    arrived.fetch_add(1, std::memory_order_acq_rel);
+    if (!wait_with_scheduler_timeout([&] {
+            return arrived.load(std::memory_order_acquire) >= participants;
+        })) {
+        record_lifecycle_timeout(runtime, "retirement barrier");
+        if (run_rc == 0) return -SIMPLER_ERROR_SCHEDULER_TIMEOUT;
+    }
+    return run_rc;
 }
 
 static bool wait_for_calendar_start_gate(const Runtime *runtime) {
@@ -157,8 +159,9 @@ static void join_initialization_phase(Runtime *runtime, Predicate predicate, std
 }
 
 static int32_t read_runtime_status(Runtime *runtime) {
-    if (runtime == nullptr || runtime->get_gm_sm_ptr() == nullptr) return 0;
+    if (runtime == nullptr) return 0;
     auto *error_code = task_image_error_code(runtime->get_gm_sm_ptr());
+    if (error_code == nullptr) return 0;
     int32_t sched_error_code = error_code->load(std::memory_order_acquire);
     return runtime_status_from_error_code(sched_error_code);
 }
@@ -311,12 +314,7 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
         int32_t callback = platform_aicpu_affinity_thread_idx();
         if (callback < 0) callback = hs_thread_seq_.fetch_add(1, std::memory_order_acq_rel);
         if (callback == 0) {
-            if (runtime->get_gm_sm_ptr() != nullptr) {
-                auto *error_code = task_image_error_code(runtime->get_gm_sm_ptr());
-                (void)latch_aicore_scheduler_runtime_error(
-                    error_code, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS)
-                );
-            }
+            latch_task_image_error(runtime->get_gm_sm_ptr(), SchedulerGraphResult::INVALID_ARGUMENTS);
             const int32_t shutdown_rc = abort_aicore_startup(runtime, get_platform_regs());
             terminal_.record_participant(-SIMPLER_ERROR_INVALID_ARGS, shutdown_rc);
             (void)finish_urma_queues(runtime, shutdown_rc == 0);
@@ -437,12 +435,7 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
         completion_gate_.reset();
         if (aicore_lifecycle_.validate_discovery() != 0 || !schedules_on_aicore(runtime)) {
             LOG_ERROR("A5 HBG: invalid scheduler bootstrap");
-            if (runtime->get_gm_sm_ptr() != nullptr) {
-                auto *error_code = task_image_error_code(runtime->get_gm_sm_ptr());
-                (void)latch_aicore_scheduler_runtime_error(
-                    error_code, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS)
-                );
-            }
+            latch_task_image_error(runtime->get_gm_sm_ptr(), SchedulerGraphResult::INVALID_ARGUMENTS);
             init_failed_.store(true, std::memory_order_release);
         }
         if (!init_failed_.load(std::memory_order_acquire) &&
@@ -575,12 +568,7 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
 
 int32_t AicpuExecutor::finish_failed_init(Runtime *runtime, int32_t shutdown_rc) {
     if (schedules_on_aicore(runtime)) (void)settle_run_error(runtime);
-    if (runtime->get_gm_sm_ptr() != nullptr) {
-        auto *error_code = task_image_error_code(runtime->get_gm_sm_ptr());
-        (void)latch_aicore_scheduler_runtime_error(
-            error_code, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS)
-        );
-    }
+    latch_task_image_error(runtime->get_gm_sm_ptr(), SchedulerGraphResult::INVALID_ARGUMENTS);
     const int32_t header_status = read_runtime_status(runtime);
     const int32_t init_rc = header_status != 0 ? header_status : -SIMPLER_ERROR_INVALID_ARGS;
     terminal_.record_participant(init_rc, shutdown_rc);
@@ -654,25 +642,13 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
     if (args_dump_services_ != nullptr) args_dump_services_[thread_idx].stop();
     if (!broadcast_exit) {
         aicore_lifecycle_.signal_shutdown_partition(thread_idx);
-        shutdown_signaled_.fetch_add(1, std::memory_order_acq_rel);
-        if (!wait_with_scheduler_timeout([this] {
-                return shutdown_signaled_.load(std::memory_order_acquire) >= aicpu_thread_num_;
-            })) {
-            record_lifecycle_timeout(runtime, "retirement barrier");
-            if (run_rc == 0) run_rc = -SIMPLER_ERROR_SCHEDULER_TIMEOUT;
-        }
+        run_rc = join_retirement_barrier(runtime, shutdown_signaled_, aicpu_thread_num_, run_rc);
     }
     int32_t shutdown_rc = aicore_lifecycle_.finish_shutdown_partition(thread_idx, runtime);
     if (auto *control = simpler::percounter::percounter_control(runtime);
         control != nullptr && control->urma.count != 0 && aicpu_thread_num_ > 1) {
         if (thread_idx == 0) parallel_urma_drained_ = true;
-        retirement_arrived_.fetch_add(1, std::memory_order_acq_rel);
-        if (!wait_with_scheduler_timeout([this] {
-                return retirement_arrived_.load(std::memory_order_acquire) >= aicpu_thread_num_;
-            })) {
-            record_lifecycle_timeout(runtime, "retirement barrier");
-            if (run_rc == 0) run_rc = -SIMPLER_ERROR_SCHEDULER_TIMEOUT;
-        }
+        run_rc = join_retirement_barrier(runtime, retirement_arrived_, aicpu_thread_num_, run_rc);
         urma_partition_reports_[thread_idx] = simpler::percounter::inspect_shutdown_urma_device_partition(
             *control, aicore_lifecycle_.cores_retired(), scheduler_timeout_cycles(), thread_idx, aicpu_thread_num_
         );
@@ -804,9 +780,6 @@ void AicpuExecutor::deinit(Runtime * /*runtime*/) {
     aicore_lifecycle_.deinit();
 
     reset_entry_state();
-    LOG_INFO("DeInit: Runtime execution state reset");
-
-    LOG_INFO("DeInit: AicpuExecutor reset complete");
 }
 
 // ===== Public Entry Point =====
@@ -862,7 +835,7 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
 
     // The finalizer publishes cleanup eligibility only after runtime destruction.
     if (g_aicpu_executor.completion_gate_.claim_cleanup()) {
-        LOG_INFO("aicpu_execute: All threads finished, cleaning up");
+        LOG_DEBUG("aicpu_execute: All threads finished, cleaning up");
         g_aicpu_executor.deinit(runtime);
         g_aicpu_executor.handoff_run_terminal();
     }
@@ -872,10 +845,8 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
         return runtime_rc;
     }
 
-    if (rc != 0) {
-        return rc;
+    if (rc == 0) {
+        LOG_DEBUG("%s", "aicpu_execute: Kernel execution completed successfully");
     }
-
-    LOG_INFO("%s", "aicpu_execute: Kernel execution completed successfully");
-    return 0;
+    return rc;
 }

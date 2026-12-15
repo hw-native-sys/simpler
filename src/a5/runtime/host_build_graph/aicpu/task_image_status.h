@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdint>
 
+#include "aicore_scheduler_error.h"
 #include "task_image_layout.h"
 
 struct alignas(64) TaskImageStatus {
@@ -25,4 +26,8 @@ inline std::atomic<int32_t> *task_image_error_code(void *image) {
     return image == nullptr ?
                nullptr :
                reinterpret_cast<std::atomic<int32_t> *>(static_cast<uint8_t *>(image) + TASK_IMAGE_ERROR_CODE_OFFSET);
+}
+
+inline void latch_task_image_error(void *image, SchedulerGraphResult error) {
+    (void)latch_aicore_scheduler_runtime_error(task_image_error_code(image), static_cast<uint64_t>(error));
 }

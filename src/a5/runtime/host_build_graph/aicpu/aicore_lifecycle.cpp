@@ -15,17 +15,16 @@
 #include "calendar_pmu.h"
 #include "scheduler/profiling_types.h"
 #endif
-#include "aicore_scheduler_error.h"
 
 #include "scheduler/scheduler_watchdog.h"
 #include "scheduler/scheduler_types.h"
+#include "scheduler_timeout.h"
 
 #include <algorithm>
 #include <cinttypes>
 #include <cstring>
 
 #include "aicpu/args_dump_aicpu.h"
-#include "aicpu/aicpu_device_config.h"
 #include "aicpu/cache_maintenance.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_time.h"
@@ -41,12 +40,6 @@
 #include "spin_hint.h"
 
 namespace {
-
-uint64_t scheduler_timeout_cycles() {
-    const int32_t timeout_ms = get_scheduler_timeout_ms();
-    return timeout_ms > 0 ? static_cast<uint64_t>(timeout_ms) * (PLATFORM_PROF_SYS_CNT_FREQ / 1000) :
-                            SCHEDULER_TIMEOUT_CYCLES;
-}
 
 // One AICPU thread consolidates diagnostics for all cores after retirement.
 constexpr int32_t kDiagnosticDumpLane = 0;
@@ -122,12 +115,6 @@ bool publish_calendar_swimlane(Runtime *runtime, int32_t worker_count) {
     return complete;
 }
 #endif
-
-void record_lifecycle_timeout(Runtime *runtime) {
-    if (runtime == nullptr || runtime->get_gm_sm_ptr() == nullptr) return;
-    auto *error_code = task_image_error_code(runtime->get_gm_sm_ptr());
-    (void)latch_aicore_scheduler_runtime_error(error_code, static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT));
-}
 
 }  // namespace
 
@@ -224,7 +211,7 @@ void AicoreLifecycle::handshake_partition(
         }
         if (scheduler_watchdog_expired(wait_start, get_sys_cnt_aicpu(), timeout_cycles)) {
             LOG_ERROR("A5 HBG AICore Scheduler handshake timeout thread=%d remaining=%d", tidx, remaining);
-            record_lifecycle_timeout(runtime);
+            if (runtime != nullptr) latch_task_image_error(runtime->get_gm_sm_ptr(), SchedulerGraphResult::TIMEOUT);
             handshake_failed_.store(true, std::memory_order_release);
             return;
         }
@@ -371,7 +358,7 @@ int32_t AicoreLifecycle::finish_shutdown_partition(int32_t thread_idx, Runtime *
     int32_t proved = 0;
     AicoreWorkWindowAccumulator work_window;
     if (count != static_cast<size_t>(hi - lo) && rc == 0) {
-        record_lifecycle_timeout(runtime);
+        if (runtime != nullptr) latch_task_image_error(runtime->get_gm_sm_ptr(), SchedulerGraphResult::TIMEOUT);
         rc = -SIMPLER_ERROR_SCHEDULER_TIMEOUT;
     }
     if (count != 0) rmb();
