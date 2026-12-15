@@ -242,11 +242,11 @@ public:
         return *value;
     }
 
-    template <class OnEvict, class... Args>
-    std::pair<Value *, bool> try_emplace_with_evict(Key key, OnEvict &&on_evict, Args &&...args) {
+    template <class KeyArg, class OnEvict, class... Args>
+    std::pair<Value *, bool> try_emplace_with_evict(KeyArg &&key, OnEvict &&on_evict, Args &&...args) {
         if (auto *existing = find_and_touch(key); existing != nullptr) return {existing, false};
         entries_.emplace_front(
-            std::piecewise_construct, std::forward_as_tuple(std::move(key)),
+            std::piecewise_construct, std::forward_as_tuple(std::forward<KeyArg>(key)),
             std::forward_as_tuple(std::forward<Args>(args)...)
         );
         try {
@@ -259,9 +259,11 @@ public:
         return {&entries_.front().second, true};
     }
 
-    template <class... Args>
-    std::pair<Value *, bool> try_emplace(Key key, Args &&...args) {
-        return try_emplace_with_evict(std::move(key), [](const Key &, const Value &) {}, std::forward<Args>(args)...);
+    template <class KeyArg, class... Args>
+    std::pair<Value *, bool> try_emplace(KeyArg &&key, Args &&...args) {
+        return try_emplace_with_evict(
+            std::forward<KeyArg>(key), [](const Key &, const Value &) {}, std::forward<Args>(args)...
+        );
     }
 
     std::pair<Value *, bool> emplace(Key key, Value value) { return try_emplace(std::move(key), std::move(value)); }
@@ -274,7 +276,7 @@ public:
         return *try_emplace(std::move(key), std::move(value)).first;
     }
 
-    Value &get_or_emplace(Key key) { return *try_emplace(std::move(key)).first; }
+    Value &get_or_emplace(const Key &key) { return *try_emplace(key).first; }
 
     bool erase(const Key &key) {
         const auto it = index_.find(&key);
@@ -399,13 +401,13 @@ public:
     SampledCalendar *find_and_touch(const CalendarKey &key) { return bucket(key).find_and_touch(key); }
     const SampledCalendar &at(const CalendarKey &key) const { return bucket(key).at(key); }
 
-    std::pair<SampledCalendar *, bool> try_emplace(CalendarKey key, SampledCalendar &&value) {
+    std::pair<SampledCalendar *, bool> try_emplace(const CalendarKey &key, SampledCalendar &&value) {
         auto &target = bucket(key);
-        return target.try_emplace(std::move(key), std::move(value));
+        return target.try_emplace(key, std::move(value));
     }
 
-    std::pair<SampledCalendar *, bool> emplace(CalendarKey key, SampledCalendar value) {
-        return try_emplace(std::move(key), std::move(value));
+    std::pair<SampledCalendar *, bool> emplace(const CalendarKey &key, SampledCalendar &&value) {
+        return try_emplace(key, std::move(value));
     }
 
     bool erase(const CalendarKey &key) { return bucket(key).erase(key); }
@@ -509,9 +511,9 @@ public:
     size_t count(const CalendarKey &key) const { return partition(key).entries.count(key); }
     const CalendarCohortSamples &at(const CalendarKey &key) const { return partition(key).entries.at(key); }
     CalendarCohortSamples &at(const CalendarKey &key) { return partition(key).entries.at(key); }
-    CalendarCohortSamples &get_or_emplace(CalendarKey key) {
+    CalendarCohortSamples &get_or_emplace(const CalendarKey &key) {
         auto &part = partition(key);
-        return part.entries.get_or_emplace(std::move(key));
+        return part.entries.get_or_emplace(key);
     }
     bool erase(const CalendarKey &key) {
         auto &part = partition(key);
@@ -710,7 +712,11 @@ struct CalendarCache {
         return existing == nullptr ? std::nullopt : std::optional<uint64_t>(*existing);
     }
 
-    uint64_t intern_outer_signature(CalendarKey signature) {
+    uint64_t intern_outer_signature(const CalendarKey &signature) {
+        return intern_outer_signature(CalendarKey(signature));
+    }
+
+    uint64_t intern_outer_signature(CalendarKey &&signature) {
         if (const auto *existing = outer_signatures.find_and_touch(signature); existing != nullptr) return *existing;
         const uint64_t id = next_outer_signature_id++;
         active_outer_signature_ids.insert(id);

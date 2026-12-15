@@ -52,6 +52,63 @@ std::vector<TaskInput> cube_tasks(const std::vector<std::vector<int32_t>> &fanin
     return tasks;
 }
 
+TEST(CalendarPhases, PersistentWaitKeepsTheCounterPeriodInItsImmutableTarget) {
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}};
+    auto tasks = cube_tasks(fanins);
+    tasks[0].block_num = tasks[1].block_num = 2;
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phases[0].tasks, 2, {}, plan.get()));
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), 2, &image, nullptr, 1024));
+    const auto header = image.load<CalendarRangeHeader>(0);
+    EXPECT_EQ(header.replay_steps, 1024U);
+    EXPECT_EQ(calendar_progress_target(header), 1029U);
+    struct Tables {
+        PercounterControl control{};
+        std::array<PercounterCounter, 2> counters{};
+    } tables;
+    PercounterLayout layout{};
+    layout.task_count = tasks.size();
+    layout.counters_offset = offsetof(Tables, counters);
+    ASSERT_TRUE(bind_range_calendar(image, layout, &tables, {0x1000, 0x1020}));
+    const auto bound = image.load<CalendarRangeHeader>(0);
+    tables.control.calendar_offset = sizeof(tables.control);
+    tables.control.image_bytes = tables.control.calendar_offset + bound.execution_bytes;
+    EXPECT_TRUE(validate_calendar_assembly(&tables.control, bound));
+    for (const auto &patch : image.waits) {
+        ASSERT_EQ(patch.kind, RangeCalendarImage::WaitKind::COMPLETION);
+        const auto wait = image.load<CalendarWait>(patch.offset);
+        EXPECT_EQ(wait.read_cmd, 0x1000U | CALENDAR_WAIT_NOTIFY);
+        EXPECT_EQ(wait.target, (uint64_t{4} << 32) | (patch.index == 0 ? 2U : 4U));
+    }
+    RangeCalendarImage overflow;
+    ASSERT_TRUE(build_range_calendar(
+        {{&phases[0], plan, false}}, {}, tasks.size(), 2, &overflow, nullptr, CALENDAR_COUNT_MASK / 2
+    ));
+    EXPECT_FALSE(bind_range_calendar(overflow, layout, &tables, {0x1000, 0x1020}));
+}
+
+TEST(CalendarPhases, PersistentGraphStartRequiresEverySegmentAndPublishedBinding) {
+    PercounterControl control{};
+    control.graph_invocation_count = 2;
+    CalendarRangeHeader header{};
+    header.replay_steps = 1024;
+    header.boundary_count = 3;
+    PercounterGraphPrepare progress{};
+    progress.assembled_lane_cut = calendar_full_lane_cut(header) - 1;
+    progress.published_step = 2;
+    EXPECT_FALSE(calendar_start_ready(&control, header, progress));
+    ++progress.assembled_lane_cut;
+    progress.published_step = 1;
+    EXPECT_FALSE(calendar_start_ready(&control, header, progress));
+    ++progress.published_step;
+    EXPECT_TRUE(calendar_start_ready(&control, header, progress));
+    progress.error = static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS);
+    EXPECT_FALSE(calendar_start_ready(&control, header, progress));
+}
+
 TEST(CalendarPhases, TimingTagsDoNotSelectCounterWaits) {
     const std::vector<std::vector<int32_t>> fanins(4);
     auto tasks = cube_tasks(fanins);

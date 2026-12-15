@@ -227,6 +227,13 @@ typedef struct NativeRunArtifactIdentity {
     uint32_t group_size;
 } NativeRunArtifactIdentity;
 
+/** One retained contiguous device-to-host span for a native completion. */
+typedef struct NativeRunReceipt {
+    uint64_t device_source;
+    uint64_t host_destination;
+    uint64_t bytes;
+} NativeRunReceipt;
+
 /**
  * Immutable resource and trace identity copied into one prepared run.
  * `pipeline_slot` and `arena_bank` must be smaller than the run-resource grant
@@ -268,6 +275,8 @@ typedef struct NativeRunDescriptor {
      * compared. Leave null if the caller only retries or closes the context.
      */
     const void *wait_owner;
+    /** Optional ordered device-to-host completion copy. The caller owns the destination through finalization. */
+    NativeRunReceipt receipt;
 } NativeRunDescriptor;
 
 /**

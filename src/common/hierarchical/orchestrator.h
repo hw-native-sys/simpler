@@ -97,6 +97,17 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+class Orchestrator;
+
+class PreparedChipGroup {
+    friend class Orchestrator;
+    const Orchestrator *owner_{nullptr};
+    uint64_t id_{0};
+    CallableIdentity callable_;
+    std::vector<TaskArgs> args_;
+    std::vector<int32_t> workers_;
+};
+
 class Orchestrator {
 public:
     void init(
@@ -154,6 +165,11 @@ public:
         const std::vector<int32_t> &worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids = {},
         const std::vector<RemoteTaskArgsSidecar> &remote_sidecars = {}
     );
+    std::shared_ptr<PreparedChipGroup> prepare_chip_group(
+        const CallableIdentity &callable, const std::vector<TaskArgs> &args, const std::vector<int32_t> &workers,
+        const std::vector<std::vector<int32_t>> &eligible_workers
+    );
+    SubmitResult submit_prepared_chip_group(const PreparedChipGroup &group, const CallConfig &config);
 
     // Submit a SUB task by registered callable identity.
     SubmitResult submit_sub(
@@ -412,6 +428,7 @@ private:
     // someone new and therefore owes the scheduler a wake.
     std::vector<RunId> early_launch_authorized_;
     RunId next_run_id_{1};
+    uint64_t next_prepared_chip_group_id_{1};
     RunId building_run_id_{INVALID_RUN_ID};
     RunId active_run_id_{INVALID_RUN_ID};
     size_t begin_run_waiters_{0};
@@ -514,12 +531,14 @@ private:
         WorkerType worker_type, const CallableIdentity &callable, const CallConfig &config,
         std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids = {},
         std::vector<std::vector<int32_t>> eligible_worker_ids = {},
-        std::vector<RemoteTaskArgsSidecar> remote_sidecars = {}, std::shared_ptr<TaskCompletion> completion = {}
+        std::vector<RemoteTaskArgsSidecar> remote_sidecars = {}, std::shared_ptr<TaskCompletion> completion = {},
+        uint64_t prepared_chip_group_id = 0
     );
     SubmitResult build_task_slot(
         const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
         const CallConfig &config, std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids,
-        std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion
+        std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion,
+        uint64_t prepared_chip_group_id = 0
     );
 
     // Size, in aligned bytes, an OUTPUT tensor should occupy in the HeapRing.

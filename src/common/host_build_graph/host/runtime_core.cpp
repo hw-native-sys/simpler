@@ -212,9 +212,21 @@ static const OrchOps s_orch_ops = {
 #endif
     .graph_record_start = graph_record_start_impl,
     .graph_record_wait = graph_record_wait_impl,
-    .retain_graph_config_id = [](OrchContext *ctx) {
-        return ctx->retain_graph_config_id;
-    },
+    .retain_graph_config_id =
+        [](OrchContext *ctx) {
+            return ctx->retain_graph_config_id;
+        },
+    .set_calendar_steps =
+        [](OrchContext *ctx, uint32_t steps) {
+            if (ctx->calendar_steps == nullptr || steps == 0) {
+                ctx->orchestrator->report_fatal(
+                    SIMPLER_ERROR_INVALID_ARGS, "rt_set_calendar_steps",
+                    "a positive replay count requires A5 HBG outer orchestration"
+                );
+                return;
+            }
+            *ctx->calendar_steps = steps;
+        },
 };
 
 // =============================================================================

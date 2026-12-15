@@ -82,7 +82,7 @@ public:
 
     std::filesystem::path directory() const {
         if (!state_) return {};
-        std::lock_guard<std::mutex> lock(state_->mutex);
+        std::scoped_lock<std::mutex> lock(state_->mutex);
         if (state_->path.empty()) state_->path = reserve_recording_directory(state_->root);
         return state_->path;
     }

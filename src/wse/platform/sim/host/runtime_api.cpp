@@ -507,7 +507,7 @@ int device_borrow_caller_buffers_ctx(
             resolved[i] = CallerDeviceBuffers::Span{spans[i].addr, spans[i].bytes};
         }
         auto *runner = static_cast<WseHostRunner *>(ctx);
-        std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
+        std::scoped_lock<std::mutex> lock(runner->callable_registration_mutex());
         if (!runner->program_initialized()) return PTO_RUNTIME_ERR_INVALID_STATE;
         const bool held = runner->borrow_caller_buffers(borrow_id, resolved.data(), resolved.size());
         return held ? 0 : PTO_RUNTIME_ERR_INVALID_STATE;
@@ -537,7 +537,7 @@ int finalize_device(DeviceContextHandle ctx) {
         WseHostRunner *runner = static_cast<WseHostRunner *>(ctx);
         // Teardown clears the registry, so it is ordered against registration
         // and unregistration. Initialization still relies on the caller contract.
-        std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
+        std::scoped_lock<std::mutex> lock(runner->callable_registration_mutex());
         if (runner->native_runs_outstanding() || runner->caller_buffer_borrow_count() ||
             runner->caller_buffer_retained_count()) {
             LOG_ERROR("finalize_device: outstanding runs or borrowed fixed memory");
@@ -734,7 +734,7 @@ int simpler_register_callable_v2(
     if (rc != 0) return rc;
     auto *runner = static_cast<WseHostRunner *>(ctx);
     try {
-        std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
+        std::scoped_lock<std::mutex> lock(runner->callable_registration_mutex());
         if (runner->execution_mode_latch().is_kernel()) {
             LOG_ERROR("simpler_register_callable_v2: kernel mode is not supported by the simulator");
             return PTO_RUNTIME_ERR_INVALID_STATE;
@@ -768,7 +768,7 @@ int simpler_register_callable_v2(
 int simpler_register_callable(DeviceContextHandle ctx, int32_t callable_id, const void *callable) {
     if (ctx == NULL || callable == NULL) return PTO_RUNTIME_ERR_INTERNAL;
     auto *runner = static_cast<WseHostRunner *>(ctx);
-    std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
+    std::scoped_lock<std::mutex> lock(runner->callable_registration_mutex());
     return register_callable_locked(ctx, callable_id, callable, "simpler_register_callable");
 }
 
@@ -912,6 +912,7 @@ int simpler_prepare_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
     const NativeRunDescriptor *descriptor
 ) {
+    if (descriptor != nullptr && descriptor->receipt.bytes != 0) return PTO_RUNTIME_ERR_UNSUPPORTED;
     // The thread owns capture/prepare state even when a recursive call names
     // another runner or disables capture. Hold admission through all cleanup.
     static simpler::ModuleThreadValue<bool> preparing;
@@ -1422,7 +1423,7 @@ int simpler_unregister_callable(DeviceContextHandle ctx, int32_t callable_id) {
     if (ctx == NULL) return PTO_RUNTIME_ERR_INTERNAL;
     try {
         WseHostRunner *runner = static_cast<WseHostRunner *>(ctx);
-        std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
+        std::scoped_lock<std::mutex> lock(runner->callable_registration_mutex());
         if (runner->native_run_active()) {
             LOG_ERROR(
                 "simpler_unregister_callable: native run must be finalized before mutating the callable registry"

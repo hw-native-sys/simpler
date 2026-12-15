@@ -260,10 +260,134 @@ inline int checked_urma_bindings_layout(
     return 0;
 }
 
+struct BoundCalendarImage {
+    std::shared_ptr<ResidentCalendarLease> lease = std::make_shared<ResidentCalendarLease>();
+    std::shared_ptr<const void> notifications;
+    uint64_t generation{0};
+    CalendarPgoMode mode{CalendarPgoMode::Default};
+    uint32_t steps{0};
+    int32_t aicpu_threads{0};
+    SchedulerBootstrapInputs bootstrap{};
+    void *task_image{nullptr};
+    uint64_t task_image_bytes{0};
+    uint64_t task_states_offset{0};
+    int32_t task_count{0};
+    std::array<std::byte, sizeof(SharedMemoryHeader)> header{};
+    std::vector<std::byte> task_states;
+    std::vector<std::byte> simulated_counters;
+    PercounterControl control{};
+
+    bool matches(const HostApi &api, uint32_t calendar_steps) const {
+        return lease->available && generation == api.resident_calendar_generation && mode == api.calendar_pgo_mode() &&
+               steps == calendar_steps && aicpu_threads == api.resident_calendar_aicpu_threads;
+    }
+
+    void bind(Runtime &runtime, const HostApi &api) {
+        lease->available = false;
+        api.resident_calendar = lease;
+        api.reuse_resident_calendar = true;
+        runtime.dev.scheduler_bootstrap = bootstrap;
+        runtime.dev.host_total_tasks = task_count;
+        runtime.dev.sm_image_bytes = task_image_bytes;
+        runtime.set_gm_sm_ptr(task_image);
+        runtime.add_pending_metadata(task_image, header.data(), header.size(), HostPhaseKind::Count, {});
+        if (!task_states.empty()) {
+            runtime.add_pending_metadata(
+                static_cast<std::byte *>(task_image) + task_states_offset, task_states.data(), task_states.size(),
+                HostPhaseKind::Count, {}
+            );
+        }
+        control.async_run_epoch = next_async_run_epoch();
+        auto *scheduler = reinterpret_cast<std::byte *>(bootstrap.worker_context_base);
+        runtime.add_pending_metadata(scheduler, &control, sizeof(control), HostPhaseKind::Count, {});
+        if (!simulated_counters.empty()) {
+            runtime.add_pending_metadata(
+                scheduler + control.counters_offset, simulated_counters.data(), simulated_counters.size(),
+                HostPhaseKind::Count, {}
+            );
+        }
+        api.record_scheduler_runtime_mode(SCHEDULER_RUNTIME_MODE_CALENDAR);
+        LOG_INFO("A5 calendar: reusing bound device image");
+    }
+};
+
+// The recording fixes task descriptors and Graph definitions. Placement and
+// PGO can still change which tasks and schedules participate in each phase.
+struct RecordedRangeCalendar {
+    struct Phase {
+        std::shared_ptr<const CalendarPlan> plan;
+        int32_t invocation;
+        bool allow_cross_group_handoffs;
+        bool phase_exit_sync;
+        std::vector<uint32_t> tasks;
+        std::vector<std::vector<int32_t>> fanins;
+
+        Phase(std::shared_ptr<const CalendarPlan> schedule, const CalendarPhase &phase) :
+            plan(std::move(schedule)),
+            invocation(phase.invocation),
+            allow_cross_group_handoffs(phase.allow_cross_group_handoffs),
+            phase_exit_sync(phase.phase_exit_sync),
+            tasks(phase.task_ids),
+            fanins(phase.fanins) {}
+
+        bool matches(const CalendarPhase &phase) const {
+            return invocation == phase.invocation && allow_cross_group_handoffs == phase.allow_cross_group_handoffs &&
+                   phase_exit_sync == phase.phase_exit_sync && tasks == phase.task_ids && fanins == phase.fanins;
+        }
+    };
+
+    struct Seed {
+        CalendarKey key;
+        Phase phase;
+    };
+
+    std::vector<std::optional<Seed>> seeds;
+    std::optional<BoundCalendarImage> bound;
+    std::vector<Phase> phases;
+    RangeCalendarImage image;
+    CalendarPgoMode mode{CalendarPgoMode::Default};
+    uint32_t clusters{0};
+    uint32_t steps{0};
+
+    void set_scope(CalendarPgoMode pgo_mode, uint32_t cluster_count, uint32_t calendar_steps, size_t phase_count) {
+        if (mode != pgo_mode || clusters != cluster_count || steps != calendar_steps || seeds.size() != phase_count) {
+            seeds.clear();
+            seeds.resize(phase_count);
+            phases.clear();
+            image = {};
+            mode = pgo_mode;
+            clusters = cluster_count;
+            steps = calendar_steps;
+        }
+    }
+
+    bool matches(const std::vector<RangeCalendarInput> &inputs) const {
+        if (image.bytes.empty() || phases.size() != inputs.size()) return false;
+        for (size_t i = 0; i < phases.size(); ++i) {
+            const auto &candidate = inputs[i];
+            const auto &saved = phases[i];
+            if (saved.plan != candidate.plan || !saved.matches(*candidate.phase)) return false;
+        }
+        return true;
+    }
+
+    void save(const std::vector<RangeCalendarInput> &inputs, const RangeCalendarImage &unbound) {
+        std::vector<Phase> selected;
+        selected.reserve(inputs.size());
+        for (const auto &input : inputs)
+            selected.emplace_back(input.plan, *input.phase);
+        RangeCalendarImage replacement = unbound;
+        image = std::move(replacement);
+        phases = std::move(selected);
+    }
+};
+
 struct HostPreparePlan : RetainedHostPrepareState {
     sm_layout::SegmentOffsets device_segments{};
     std::map<int32_t, simpler::hbg::GraphCalendarHint> calendar_hints;
     std::vector<int32_t> phase_anchors;
+    uint32_t calendar_steps{1};
+    std::shared_ptr<RecordedRangeCalendar> recorded_calendar;
 };
 
 // The scheduler reads the packed task records while it binds counters.
@@ -296,6 +420,11 @@ inline int publish_calendar_state(
     const auto &calendar_hints = plan.calendar_hints;
     const int32_t total_tasks = plan.total_tasks;
     if (total_tasks < 0) return PTO_RUNTIME_ERR_INTERNAL;
+    if (plan.calendar_steps > 1 &&
+        (runtime->dev.chip_swimlane_level > 1 || runtime->dev.dump_args_level != 0 || api->pmu_enabled())) {
+        LOG_ERROR("A5 HBG calendar replay requires per-task diagnostics to be disabled");
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
     const size_t task_count = static_cast<size_t>(total_tasks);
     std::vector<bool> inline_completed(task_count, false);
     for (int64_t id : inline_completed_task_ids)
@@ -456,6 +585,32 @@ inline int publish_calendar_state(
         range_inputs.resize(phases.size());
         training.resize(phases.size());
         calendar_events.resize(phases.size());
+        const auto &recording = plan.recorded_calendar;
+        if (recording != nullptr) recording->set_scope(pgo_mode, cluster_count, plan.calendar_steps, phases.size());
+        const bool whole_calendar = phases.size() == 1 && graph_plan.invocation_count == 0;
+        const auto build_seed = [&](size_t index, const CalendarKey &key, bool prepare_prefix, bool sample,
+                                    CalendarEvent *event) -> std::shared_ptr<const CalendarPlan> {
+            const auto &phase = phases[index];
+            auto *slot = recording ? &recording->seeds[index] : nullptr;
+            if (slot != nullptr && *slot && (*slot)->key == key && (*slot)->phase.matches(phase) &&
+                (!prepare_prefix || (*slot)->phase.plan->prepared)) {
+                if (event != nullptr && !sample) event->status = "SEED";
+                LOG_INFO("A5 calendar: reusing static Calendar seed");
+                return (*slot)->phase.plan;
+            }
+            auto initial = std::make_shared<CalendarPlan>();
+            if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}))
+                return nullptr;
+            if (prepare_prefix) {
+                using namespace range_calendar_detail;
+                auto prepared = std::make_shared<PreparedOrdinaryCalendar>();
+                if (!prepare_ordinary_calendar(phase, *initial, cluster_count, *prepared)) return nullptr;
+                initial->prepared = std::move(prepared);
+            }
+            // The recording bounds the cold plans independently of PGO's measured winners.
+            if (slot != nullptr && !sample) slot->emplace(RecordedRangeCalendar::Seed{key, {initial, phase}});
+            return initial;
+        };
         // The last equivalent Graph invocation supplies the timing sample.
         // Earlier invocations in the bind share its immutable seed plan.
         for (size_t p = phases.size(); p != 0; --p) {
@@ -466,10 +621,8 @@ inline int publish_calendar_state(
             const bool cache_phase =
                 phase.invocation < 0 ? (use_ordinary_cache && outer_signature_id.has_value()) : use_graph_cache;
             if (!cache_phase) {
-                auto initial = std::make_shared<CalendarPlan>();
-                if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}))
-                    break;
-                entry.plan = std::move(initial);
+                entry.plan = build_seed(n, {}, recording && whole_calendar, false, nullptr);
+                if (!entry.plan) break;
                 continue;
             }
             CalendarKey key;
@@ -527,19 +680,12 @@ inline int publish_calendar_state(
                     continue;
                 }
             }
-            auto initial = std::make_shared<CalendarPlan>();
-            const bool whole_calendar = range_inputs.size() == 1 && graph_plan.invocation_count == 0;
-            if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}))
-                break;
-            if (whole_calendar) {
-                using namespace range_calendar_detail;
-                auto prepared = std::make_shared<PreparedOrdinaryCalendar>();
-                if (!prepare_ordinary_calendar(phase, *initial, cluster_count, *prepared)) break;
-                initial->prepared = std::move(prepared);
-            }
+            const bool sample_run = feedback_enabled && plan.calendar_steps == 1;
             event.status = "MISS";
+            auto initial = build_seed(n, key, whole_calendar, sample_run, &event);
+            if (!initial) break;
             entry.plan = initial;
-            if (api->calendar_feedback_mode() == CalendarFeedbackMode::Disabled) continue;
+            if (!sample_run) continue;
             const auto sample = std::make_shared<CalendarTraining>();
             sample->cache = cache;
             sample->baseline = initial;
@@ -556,12 +702,24 @@ inline int publish_calendar_state(
             entry.sample = true;
             training[n] = sample;
         }
-        if (!build_range_calendar(
-                range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
-                api->pmu_enabled() ? task_metadata.data() : nullptr
-            )) {
-            LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
-            return PTO_RUNTIME_ERR_INTERNAL;
+        const bool cacheable =
+            recording && std::all_of(range_inputs.begin(), range_inputs.end(), [](const auto &input) {
+                return input.plan != nullptr && !input.sample;
+            });
+        if (cacheable && recording->matches(range_inputs)) {
+            calendar = recording->image;
+            LOG_INFO("A5 calendar: reusing static range image");
+        } else {
+            if (!build_range_calendar(
+                    range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
+                    api->pmu_enabled() ? task_metadata.data() : nullptr, plan.calendar_steps
+                )) {
+                LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
+                return PTO_RUNTIME_ERR_INTERNAL;
+            }
+            // Keep the unbound image. The launch patches its own copy with
+            // the addresses and notification lease obtained below.
+            if (cacheable) recording->save(range_inputs, calendar);
         }
     }
 
@@ -827,7 +985,7 @@ inline int publish_calendar_state(
             LOG_ERROR("A5 calendar: failed to bind leased SoC SRAM counters");
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-        if (notifications.owner != nullptr) runtime->retain_pending_resource(std::move(notifications.owner));
+        if (notifications.owner != nullptr) runtime->retain_pending_resource(notifications.owner);
         auto *host_calendar = region_at<std::byte>(host_base, calendar_offset);
         std::memcpy(host_calendar, calendar.bytes.data(), calendar_upload);
         runtime->add_pending_metadata(
@@ -907,6 +1065,44 @@ inline int publish_calendar_state(
     runtime->add_pending_metadata(
         device_state, host_base, static_cast<size_t>(layout.upload_size), HostPhaseKind::Count, {}
     );
+    bool retain_bound = plan.recorded_calendar && api->resident_calendar_generation != 0 && graph.invocations.empty() &&
+                        !calendar_header.has_deferred_tasks && dump_offset == 0 && !collect_sample &&
+                        !calendar.has_task_timing && layout.profiling_bytes == 0 && urma_domains.empty() &&
+                        plan.staging_bytes == 0;
+    const auto &orch_args = runtime->get_orch_args();
+    for (int32_t i = 0; retain_bound && i < orch_args.tensor_count(); ++i) {
+        const auto &tensor = orch_args.tensor(i);
+        retain_bound = api->owns_calendar_span(tensor.buffer.addr, tensor.buffer.size);
+    }
+    if (retain_bound) {
+        auto &saved = plan.recorded_calendar->bound.emplace();
+        saved.notifications = std::move(notifications.owner);
+        saved.generation = api->resident_calendar_generation;
+        saved.mode = api->calendar_pgo_mode();
+        saved.steps = plan.calendar_steps;
+        saved.aicpu_threads = api->resident_calendar_aicpu_threads;
+        saved.bootstrap = runtime->dev.scheduler_bootstrap;
+        saved.task_image = runtime->get_gm_sm_ptr();
+        saved.task_image_bytes = image.bytes;
+        saved.task_count = plan.total_tasks;
+        saved.task_states_offset = device_segments.task_states;
+        std::memcpy(saved.header.data(), image.data, saved.header.size());
+        saved.task_states.resize(task_count * sizeof(std::atomic<ChipTaskState>));
+        if (!saved.task_states.empty()) {
+            std::memcpy(
+                saved.task_states.data(), static_cast<const std::byte *>(image.data) + saved.task_states_offset,
+                saved.task_states.size()
+            );
+        }
+        saved.control = *region_at<PercounterControl>(host_base, layout.control_offset);
+        if (simulated) {
+            // The simulator implements hardware barrier notifications with writable task counters.
+            saved.simulated_counters.resize(task_count * sizeof(PercounterCounter));
+            if (!saved.simulated_counters.empty())
+                std::memcpy(saved.simulated_counters.data(), counters, saved.simulated_counters.size());
+        }
+        api->resident_calendar = saved.lease;
+    }
     runtime->set_pending_publication(
         runtime->get_gm_sm_ptr(), image.data, image.bytes, plan.bind_usage.fanin_elems, plan.bind_usage.tensor_elems,
         plan.bind_usage.scalar_elems

@@ -915,7 +915,7 @@ public:
     PublishResult publish_execution(const DfxExecutionEndRecord &end) {
         int slot;
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            std::scoped_lock<std::mutex> lock(mu_);
             slot = find_slot(end.recording_key);
             if (slot < 0) return PublishResult::Failed;
             const auto &epoch = epochs_[static_cast<size_t>(slot)];
@@ -929,7 +929,7 @@ public:
         const auto expected = dfx_feature_end(end, DfxExecutionFeature::Pmu).published_buffers;
         typename decltype(epoch.executions)::node_type node;
         {
-            std::lock_guard<std::mutex> lock(epoch.execution_mu);
+            std::scoped_lock<std::mutex> lock(epoch.execution_mu);
             if (sequence <= epoch.last_settled_sequence) {
                 epoch.recorded_verdict = Verdict::CutUnproved;
                 return PublishResult::Failed;
@@ -974,7 +974,7 @@ public:
     // cut and orphan check remain, even when the recording was never replayed.
     int close_execution_window(uint64_t key) {
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            std::scoped_lock<std::mutex> lock(mu_);
             const int found = find_slot(key);
             if (found < 0) return 0;
             const auto &epoch = epochs_[static_cast<size_t>(found)];
@@ -987,7 +987,7 @@ public:
     }
 
     bool settle_execution_end(uint64_t key, const DfxExecutionEndRecord &end) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock<std::mutex> lock(mu_);
         const int found = find_slot(key);
         if (found < 0) return false;
         auto &epoch = epochs_[static_cast<size_t>(found)];
@@ -1272,7 +1272,7 @@ public:
             return;
         }
         if (const auto sequence = owner_.buffer_execution_sequence(buf_host_ptr); sequence != 0) {
-            std::lock_guard<std::mutex> lock(epoch.execution_mu);
+            std::scoped_lock<std::mutex> lock(epoch.execution_mu);
             if (auto *receipt = execution_receipt(epoch, sequence)) ++receipt->received_buffers;
         }
         if (!ensure_shard_open(static_cast<size_t>(slot), shard)) return;
@@ -1304,12 +1304,12 @@ public:
 
     void note_execution_buffer_loss(uint64_t key, uint64_t sequence, uint32_t records) {
         if (key == 0 || sequence == 0) return;
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock<std::mutex> lock(mu_);
         const int found = find_slot(key);
         if (found < 0) return;
         auto &epoch = epochs_[static_cast<size_t>(found)];
         if (epoch.state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Admitting)) return;
-        std::lock_guard<std::mutex> execution_lock(epoch.execution_mu);
+        std::scoped_lock<std::mutex> execution_lock(epoch.execution_mu);
         auto *receipt = execution_receipt(epoch, sequence);
         if (receipt != nullptr) {
             ++receipt->retired_buffers;
@@ -1613,7 +1613,7 @@ private:
         const uint64_t sequence = owner_.buffer_execution_sequence(buffer);
         ExecutionReceipt *receipt = nullptr;
         {
-            std::lock_guard<std::mutex> lock(epoch.execution_mu);
+            std::scoped_lock<std::mutex> lock(epoch.execution_mu);
             receipt = execution_receipt(epoch, sequence);
             if (receipt == nullptr) return;
             ++receipt->appending;  // Pins this entry until its shard stream has closed.
@@ -1635,7 +1635,7 @@ private:
         } catch (const std::exception &) {
             // Count this buffer as received even if its write failed. END must settle.
         }
-        std::lock_guard<std::mutex> lock(epoch.execution_mu);
+        std::scoped_lock<std::mutex> lock(epoch.execution_mu);
         --receipt->appending;
         ++receipt->received_buffers;
         if (!written) receipt->io_failed = true;

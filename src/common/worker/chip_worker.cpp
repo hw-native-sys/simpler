@@ -1281,11 +1281,11 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_for_lane(
     int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, const PipelineSlotLease &lease,
     uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value,
     bool pipeline_leased, NativeRunProvenance provenance, SimplerPrepareRunFn prepare,
-    ChipWorkerNativeRun &waiting_attempt
+    ChipWorkerNativeRun &waiting_attempt, NativeRunReceipt receipt
 ) {
     return prepare_native_run_on_slot(
         callable_id, args, config, lease.slot_id, lease.generation, run_id, dispatch_id, accepted_state, accepted_value,
-        pipeline_leased, provenance, prepare, &waiting_attempt
+        pipeline_leased, provenance, prepare, &waiting_attempt, receipt
     );
 }
 
@@ -1383,7 +1383,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
     int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, uint32_t slot_id,
     uint64_t generation, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
     int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance, SimplerPrepareRunFn prepare,
-    ChipWorkerNativeRun *waiting_attempt
+    ChipWorkerNativeRun *waiting_attempt, NativeRunReceipt receipt
 ) {
     validate_execution_process();
     require_ccu_run_admission();
@@ -1486,7 +1486,8 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
         launch_depth() > 1 ? 1u : 0u,
         provenance,
         ccu_workspace,
-        waiting_attempt ? prepared.get() : nullptr
+        waiting_attempt ? prepared.get() : nullptr,
+        receipt
     };
     if (!reset_native_run_storage(run_storage, prepared->storage.size())) {
         throw std::runtime_error("native prepare requires reusable storage " + format_native_run_identity(run));
@@ -1534,11 +1535,12 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
 ChipRun ChipWorker::submit_chip_run(
     int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, const PipelineSlotLease &lease,
     uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value, bool activated,
-    NativeRunProvenance provenance
+    NativeRunProvenance provenance, NativeRunReceipt receipt
 ) {
     if (run_lane_ == nullptr) throw std::runtime_error("ChipWorker run lane is not initialized");
     return run_lane_->submit(
-        callable_id, args, config, lease, run_id, dispatch_id, accepted_state, accepted_value, activated, provenance
+        callable_id, args, config, lease, run_id, dispatch_id, accepted_state, accepted_value, activated, provenance,
+        receipt
     );
 }
 

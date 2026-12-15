@@ -190,3 +190,52 @@ class TestL3ReplaySnapshot(SceneTestCase):
         memories[1].free(addends[1])
         check_rejected(1, [0, 1])  # Correct targets, second allocation retired.
         memories[0].free(addends[0])
+
+
+@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+class TestL3PreparedChipGroup(SceneTestCase):
+    CALLABLE = TestL3TensorDispatch.CALLABLE
+    CASES = [{"name": "prepared", "platforms": ["a2a3sim"], "config": {"device_count": 2}}]
+
+    def test_run(self, st_worker):
+        worker = st_worker
+        vector = type(self)._st_chip_handles["vector"]
+        nbytes = SIZE * DTYPE.itemsize
+        memories = [worker.device_memory(worker_id=rank) for rank in range(2)]
+        allocations = [[memory.malloc(nbytes) for _ in range(3)] for memory in memories]
+        inputs = [worker.create_buffer(nbytes) for _ in range(2)]
+        output = worker.create_buffer(nbytes)
+        group = [_vector_snapshot(*rank_allocations) for rank_allocations in allocations]
+        captured = []
+
+        def capture(orch, _args, cfg):
+            _, binding = orch._capture_chip_group(vector, group, cfg, [0, 1])
+            assert binding is not None
+            captured.append(binding)
+
+        def replay(orch, _args, cfg):
+            assert orch._try_submit_prepared_chip_group(captured[0], cfg)
+
+        def view(buffer):
+            return torch.frombuffer(buffer.shm.buf, dtype=DTYPE, count=SIZE)
+
+        for step in range(3):
+            for rank, (first, second, _) in enumerate(allocations):
+                view(inputs[rank]).fill_(step + rank)
+                worker.copy_to(first, inputs[rank])
+                worker.copy_to(second, inputs[rank])
+            worker.run(capture if step == 0 else replay)
+            for rank, (_, _, result) in enumerate(allocations):
+                worker.copy_from(output, result)
+                expected = torch.full((SIZE,), step + rank, dtype=DTYPE)
+                torch.testing.assert_close(view(output), _golden(expected, expected), rtol=0, atol=0)
+
+        memories[1].free(allocations[1].pop())
+
+        def stale(orch, _args, cfg):
+            assert not orch._try_submit_prepared_chip_group(captured[0], cfg)
+
+        worker.run(stale)
+        for memory, rank_allocations in zip(memories, allocations, strict=True):
+            for allocation in rank_allocations:
+                memory.free(allocation)

@@ -105,4 +105,5 @@ struct OrchOps {
     void (*graph_record_wait)(OrchContext *ctx);
     // Set for schedulers that validate Graph structure across binds.
     bool (*retain_graph_config_id)(OrchContext *ctx){nullptr};
+    void (*set_calendar_steps)(OrchContext *ctx, uint32_t steps);
 };

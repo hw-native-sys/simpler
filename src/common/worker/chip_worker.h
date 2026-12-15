@@ -314,7 +314,7 @@ public:
     ChipRun submit_chip_run(
         int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, const PipelineSlotLease &lease,
         uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state = nullptr, int32_t accepted_value = 0,
-        bool activated = true, NativeRunProvenance provenance = {}
+        bool activated = true, NativeRunProvenance provenance = {}, NativeRunReceipt receipt = {}
     );
     // Direct admission uses the lane's capacity and generations. With a caller
     // stream, success means the whole run and its exit wait have been enqueued;
@@ -1114,13 +1114,13 @@ private:
         int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, uint32_t slot_id,
         uint64_t generation, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
         int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance,
-        SimplerPrepareRunFn prepare, ChipWorkerNativeRun *waiting_attempt = nullptr
+        SimplerPrepareRunFn prepare, ChipWorkerNativeRun *waiting_attempt = nullptr, NativeRunReceipt receipt = {}
     );
     ChipWorkerNativeRun prepare_native_run_for_lane(
         int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, const PipelineSlotLease &lease,
         uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value,
         bool pipeline_leased, NativeRunProvenance provenance, SimplerPrepareRunFn prepare,
-        ChipWorkerNativeRun &waiting_attempt
+        ChipWorkerNativeRun &waiting_attempt, NativeRunReceipt receipt
     );
     void submit_native_run_to_caller(const ChipWorkerNativeRun &run, void *caller_stream);
     bool progress_native_run_observation(const ChipWorkerNativeRun &run);

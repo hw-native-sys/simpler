@@ -91,6 +91,13 @@ static_assert(offsetof(OrchContext, ops) == 0, "OrchContext ops layout drift");
 
 static inline OrchContext *current_orch_context() { return framework_current_orch_context(); }
 
+// Execute this outer orchestration's synchronous A5 Calendar on stable device
+// addresses for the requested number of steps in one launch.
+static inline void rt_set_calendar_steps(uint32_t steps) {
+    auto *ctx = current_orch_context();
+    ctx->ops->set_calendar_steps(ctx, steps);
+}
+
 // Where the previous submission on this thread left off, so the generated code's own
 // work between two submissions can be named rather than showing as an unattributed gap.
 // Per thread because a recording worker submits from its own thread.

@@ -76,6 +76,8 @@ struct LaneConfig {
     mutable PercounterTaskTiming pending_task{};
     mutable bool pending_task_valid{false};
     mutable AicoreWorkWindow work_window{};
+    mutable uint32_t calendar_iteration{0};
+    mutable uint32_t calendar_sequence_epoch{0};
     __gm__ TaskTimingRecord *task_timing_slots{nullptr};
     mutable __gm__ ChipSwimlaneAicoreTaskRecord *pending_stream_record{nullptr};
     uint32_t barrier_count{0};

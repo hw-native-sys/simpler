@@ -99,12 +99,14 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _CallArgumentSnapshot,
     _ChipRun,
     _decode_buffer_descriptor_wire,
+    _decode_completion_copy,
     _DeviceBufferInUse,
     _DeviceLeaseControlNotSent,
     _DeviceLeaseRejected,
     _DeviceLeaseReplyPending,
     _emit_host_span,
     _encode_buffer_descriptor_wire,
+    _encode_completion_copy,
     _mailbox_load_i32,
     _mailbox_load_u64,
     _mailbox_store_i32,
@@ -330,6 +332,7 @@ from .task_interface import (
     MAILBOX_OFF_ERROR_MSG,
     MAILBOX_OFF_TEARDOWN_REPORT,
     MAILBOX_PREPARATION_DISPOSITION_VALUES,
+    MAILBOX_PREPARED_CHIP_GROUP_REFERENCE,
     MAILBOX_REQUEST_FRAME_OFFSETS,
     MAILBOX_REQUEST_FRAMES,
     MAILBOX_RUN_ENTRY_OFFSETS,
@@ -454,7 +457,7 @@ _DISPOSITION_NONE = 0
 _VALIDATED_ONLY = 1
 _NATIVE_PREPARED = 2
 _TASK_ACCEPTED = 1
-_TASK_PROTOCOL_VERSION = 10
+_TASK_PROTOCOL_VERSION = 11
 
 # A request frame's own header: which run-state entry this payload belongs to,
 # that entry's generation, and this frame's generation — which the child echoes
@@ -965,7 +968,9 @@ _CCU_CONFIRM_PRODUCERS_STOPPED = 11
 _CCU_STOP_MISSIONS = 12
 _CTRL_BUFFER_EXPORT = 30
 _CTRL_FIXED_MEMORY_WINDOW = 31
+_CTRL_COMPLETION_COPY = 32
 _CTRL_OP_NAMES[_CTRL_FIXED_MEMORY_WINDOW] = "fixed_memory_window"
+_CTRL_OP_NAMES[_CTRL_COMPLETION_COPY] = "completion_copy"
 _FIXED_WINDOW_FRAME = struct.Struct("<qQQ")  # request: core, 0, 0; reply: status, base, size
 _FIXED_WINDOW_UNAVAILABLE = 1
 _FIXED_WINDOW_INVALID_CORE = 2
@@ -3780,6 +3785,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
     ccu_binding_acquisitions = {}
     ccu_callables = {}
     ccu_contexts = {}
+    completion_copy = None
 
     def read_task_config(
         task_buf: memoryview,
@@ -3834,7 +3840,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
         *,
         terminal: bool = False,
     ) -> tuple[int, str]:
-        nonlocal base_comm_handle, ccu_terminal_requested
+        nonlocal base_comm_handle, ccu_terminal_requested, completion_copy
         code = 0
         msg = ""
         try:
@@ -3862,12 +3868,34 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 finally:
                     payload.release()
                     staged.close()
+            elif sub_cmd == _CTRL_COMPLETION_COPY:
+                if chip_platform != "a5" or chip_runtime != "host_build_graph":
+                    raise NotImplementedError("Completion copies require an onboard A5 host_build_graph worker")
+                staged, payload, size = _open_ctrl_payload(buf, what="completion copy")
+                try:
+                    if size == 1 and payload[0] == 0:
+                        completion_copy = None
+                    else:
+                        dst_desc, src_desc, n, dst_off, src_off = _decode_completion_copy(bytes(payload[:size]))
+                        if n == 0 or dst_desc.backend_kind != BackendKind.POSIX_SHM:
+                            raise ValueError("Completion copy requires a nonempty owned Host destination")
+                        if src_desc.backend_kind != BackendKind.DEVICE_MALLOC:
+                            raise ValueError("Completion copy requires a local device allocation")
+                        dst = _copy_span_base(import_registry.materialize(dst_desc).base, dst_off)
+                        src_base = import_registry.materialize(src_desc).base
+                        src = _copy_span_base(src_base, src_off)
+                        completion_copy = (dst_desc.identity, src_desc.identity, src_base, src, dst, n)
+                finally:
+                    payload.release()
+                    staged.close()
             elif sub_cmd == _CTRL_MALLOC:
                 size = struct.unpack_from("Q", buf, _CTRL_OFF_ARG0)[0]
                 ptr = cw.malloc(size)
                 struct.pack_into("Q", buf, _CTRL_OFF_RESULT, ptr)
             elif sub_cmd == _CTRL_FREE:
                 ptr = struct.unpack_from("Q", buf, _CTRL_OFF_ARG0)[0]
+                if completion_copy is not None and completion_copy[2] == ptr:
+                    raise RuntimeError("Clear the completion copy before freeing its source")
                 if not (
                     isinstance(import_registry.host_mappings, ChildHostMappings)
                     and import_registry.host_mappings.native_finalized
@@ -4107,7 +4135,10 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     cw.flush_diagnostics(min(int(timeout_ms), _MAX_FLUSH_TIMEOUT_MS))
                 _DFX_FLUSH_REPORT.pack_into(buf, _CTRL_OFF_RESULT, 0, 0, 0, 0)
             elif sub_cmd == _CTRL_IMPORT_RELEASE:
-                import_registry.unregister(_unpack_identity_wire(_read_control_digest(buf)))
+                released = _unpack_identity_wire(_read_control_digest(buf))
+                if completion_copy is not None and released in completion_copy[:2]:
+                    raise RuntimeError("Clear the completion copy before releasing its buffers")
+                import_registry.unregister(released)
             elif sub_cmd == CTRL_GLOBAL_DOMAIN_PREPARE:
                 _handle_ctrl_global_domain_prepare(cw, buf, global_domain_store)
             elif sub_cmd == CTRL_GLOBAL_DOMAIN_IMPORT:
@@ -4254,9 +4285,14 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             ccu_started: bool = False
             native_activated: bool = False
             cancelled_before_launch: bool = False
+            prepared_chip_group_id: int = 0
+            request_frame_generation: int = 0
+            pending_args: Any = None
+            materialized_args: Any = None
 
         staged_runs: dict[int, _StagedRun] = {}
         terminal_staged_runs: list[_StagedRun] = []
+        prepared_chip_groups: dict[int, tuple[int, int, bytes, Any]] = {}
 
         def task_frame_references_digest(digest: bytes) -> bool:
             # A live run's digest, from this side's own record of it: the frame
@@ -4333,9 +4369,17 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         f"cid {cid} not prepared before task publication (register via _CTRL_PREPARE first)"
                     )
                 staged_config, staged_provenance = read_task_config(frame_buf, identity, digest)
-                # The args blob is the last thing read out of the frame, and the
-                # only thing that still needs it.
-                args = read_args_from_blob(frame_addrs[frame_index] + _OFF_TASK_ARGS_BLOB, _MAILBOX_ARGS_CAPACITY)
+                prepared_wire = struct.unpack_from("Q", frame_buf, _OFF_CALLABLE)[0]
+                prepared_id = prepared_wire & ~MAILBOX_PREPARED_CHIP_GROUP_REFERENCE
+                args = None
+                materialized_args = None
+                if prepared_wire & MAILBOX_PREPARED_CHIP_GROUP_REFERENCE:
+                    cached = prepared_chip_groups.get(slot_id)
+                    if cached is None or not prepared_id or cached[1:3] != (prepared_id, digest):
+                        raise RuntimeError(f"prepared chip group {prepared_id} is absent in resource slot {slot_id}")
+                    materialized_args = cached[3]
+                else:
+                    args = read_args_from_blob(frame_addr + _OFF_TASK_ARGS_BLOB, _MAILBOX_ARGS_CAPACITY)
                 staged = _StagedRun(
                     index=entry_index,
                     entry_buf=entry_buf,
@@ -4348,8 +4392,11 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     activated=frame_state in (_TASK_READY, _ACTIVATE),
                     digest=digest,
                     prepare_front=frame_state == _ACTIVE_PREPARE_READY,
+                    prepared_chip_group_id=prepared_id,
+                    request_frame_generation=frame_generation,
+                    pending_args=args,
+                    materialized_args=materialized_args,
                 )
-                staged.pending_args = args  # type: ignore[attr-defined]
             except Exception as e:  # noqa: BLE001
                 message = _format_exc(f"chip_process dev={device_id} frame={frame_index}", e)
                 # Reached only with the entry's identity already established, so this run is this
@@ -4364,13 +4411,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             release_request_frame(frame_index, entry_addr, frame_generation)
             return staged
 
-        def submit_run(staged: _StagedRun, *, defer_staged_publish: bool = False) -> None:
-            _protocol, run_id, slot_id, generation, dispatch_id, _task_slot, _group_index, _group_size = staged.identity
-            # The bytes were decoded into the wire TaskArgs while the frame was still held; those
-            # tensors resolve to local bases (map-once, cached by canonical identity) and rebuild
-            # at those bases, as the non-pipelined task path does. The lane copies the args into
-            # its own storage, so this POD need not outlive the call.
-            args = staged.pending_args  # type: ignore[attr-defined]
+        def materialize_staged_args(staged: _StagedRun, dispatch_id: int) -> Any:
+            args = staged.pending_args
             plan = args.ccu_bindings()
             staged.uses_ccu = bool(plan)
             if staged.uses_ccu:
@@ -4391,12 +4433,38 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             if import_registry.host_mappings is not None:
                 import_registry.host_mappings.acquire(staged.identity, args)
             try:
-                chip_args = _materialize_chip_task_args(args, import_registry)
+                return _materialize_chip_task_args(args, import_registry)
             except BaseException:
                 if import_registry.host_mappings is not None:
                     import_registry.host_mappings.release(staged.identity)
                 raise
+
+        def submit_run(staged: _StagedRun, *, defer_staged_publish: bool = False) -> None:
+            _protocol, run_id, slot_id, generation, dispatch_id, _task_slot, _group_index, _group_size = staged.identity
+            chip_args = staged.materialized_args
+            if chip_args is None:
+                chip_args = materialize_staged_args(staged, dispatch_id)
+                if staged.prepared_chip_group_id:
+                    cached = prepared_chip_groups.get(slot_id)
+                    if cached is None or cached[0] < staged.request_frame_generation:
+                        prepared_chip_groups[slot_id] = (
+                            staged.request_frame_generation,
+                            staged.prepared_chip_group_id,
+                            staged.digest,
+                            chip_args,
+                        )
             try:
+                receipt = (
+                    {}
+                    if completion_copy is None
+                    else dict(
+                        zip(
+                            ("receipt_device_source", "receipt_host_destination", "receipt_bytes"),
+                            completion_copy[3:],
+                            strict=True,
+                        )
+                    )
+                )
                 staged.chip_run = cw._submit_chip_run_materialized(
                     staged.cid,
                     chip_args,
@@ -4409,8 +4477,10 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     _TASK_ACCEPTED,
                     False,
                     **staged.provenance._asdict(),
+                    **receipt,
                 )
-                staged.pending_args = None  # type: ignore[attr-defined]
+                staged.pending_args = None
+                staged.materialized_args = None
                 staged.chip_run.bind_peer_cancel(staged.entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED)
                 if getattr(staged, "prepare_front", False):
                     staged.chip_run._prepare_front()
@@ -4639,7 +4709,13 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     break
                 if control_state == _CONTROL_REQUEST:
                     sub_cmd = struct.unpack_from("Q", buf, _OFF_CALLABLE)[0]
-                    registry_control = sub_cmd in (_CTRL_PREPARE, _CTRL_REGISTER, _CTRL_UNREGISTER, _CTRL_HOST_DDR)
+                    registry_control = sub_cmd in (
+                        _CTRL_PREPARE,
+                        _CTRL_REGISTER,
+                        _CTRL_UNREGISTER,
+                        _CTRL_HOST_DDR,
+                        _CTRL_COMPLETION_COPY,
+                    )
                     if sub_cmd == _CTRL_CCU_DOMAIN:
                         if ccu_control_requires_idle is None:
                             ccu_control_requires_idle = _ccu_control_requires_idle(buf)
@@ -6579,24 +6655,28 @@ class _DeviceAllocations:
     Not a lock: the caller holds ``Worker._child_prov_lock`` across every method.
     """
 
-    __slots__ = ("_snapshots", "_table")
+    __slots__ = ("_snapshots", "_table", "generation")
 
     def __init__(self) -> None:
         self._snapshots: dict[CanonicalIdentity, Buffer] = {}
         self._table = ProvenanceTable()
+        self.generation = 0
 
     def register(self, snapshot: Buffer) -> None:
         """Make ``snapshot`` nameable by an operand. It must be a Buffer no caller can still reach,
         so that neither form can drift from the descriptor registered here."""
+        self.generation += 1
         self._snapshots[snapshot.identity] = snapshot
         self._table.insert(snapshot.to_descriptor(), int(snapshot.owner_worker_id))
 
     def revoke(self, identity: CanonicalIdentity) -> None:
         """Drop one allocation; an identity that is not registered is left alone."""
-        self._snapshots.pop(identity, None)
+        if self._snapshots.pop(identity, None) is not None:
+            self.generation += 1
         self._table.erase(identity)
 
     def clear(self) -> None:
+        self.generation += 1
         self._snapshots.clear()
         self._table.clear()
 
@@ -6760,6 +6840,7 @@ class Worker:
         # attempt is marked INCOMPLETE, worker stays CLOSED) — a tree with a live
         # operation is never destroyed under it. Guarded by _hierarchical_start_cv.
         self._active_ops: int = 0
+        self._completion_copies: dict[int, tuple[CanonicalIdentity, CanonicalIdentity]] = {}
         # Per-thread lease depth. A thread inside a leased operation that calls
         # close() would drain its own never-releasing lease, so close() rejects
         # such a reentrant call (e.g. worker.close() from inside an orch fn).
@@ -16212,6 +16293,9 @@ class Worker:
             if self.level != 2:
                 self._check_chip_worker_id(wid)
             with self._device_control_admission(api), self._child_prov_worker_lock(wid):
+                configured = self._completion_copies.get(wid)
+                if configured is not None and handle.identity == configured[1]:
+                    raise RuntimeError("Clear the completion copy before freeing its source")
                 # L2 submission publishes its accepted identities under this same chip lock.
                 # The earlier fast refusal may precede that publication.
                 if self.level == 2:
@@ -16637,6 +16721,58 @@ class Worker:
     # Post-fork zero-copy host buffers
     # ------------------------------------------------------------------
 
+    def _set_completion_copy(
+        self, dst: Buffer, src: Buffer, *, dst_offset: int = 0, src_offset: int = 0, nbytes: int | None = None
+    ) -> None:
+        """Copy this chip's device span to owned shared Host storage on every successful run."""
+        api = "Worker._set_completion_copy"
+        if self.level != 3 or not self._chip_shms:
+            raise NotImplementedError("Completion copies require local mailbox chip workers")
+        if _callback_frame_for(self) is not None:
+            raise RuntimeError("Configure completion copies outside orchestration")
+        host, _, extent = self._host_side_of_copy(dst, writing=True, api=api)
+        if host is not dst or dst.backend_kind != BackendKind.POSIX_SHM:
+            raise ValueError("Completion copy requires owned shared Host storage")
+        src_offset, dst_offset, nbytes = self._copy_extent(
+            extent, src_offset, dst_offset, nbytes, host_side="dst", api=api
+        )
+        if not nbytes:
+            raise ValueError("Completion copy requires a nonempty span")
+        self._require_device_end(src, api=api)
+        wid = self._device_worker_for(src.identity, api=api)
+        self._check_chip_worker_id(wid)
+        with self._operation_lease(api), self._control_reservation(api), self._child_prov_worker_lock(wid):
+            with self._registry_lock:
+                if self._buffers.get(int(dst.identity.buffer_id)) is not dst:
+                    raise ValueError("Completion copy destination must belong to this Worker")
+            with self._child_prov_lock:
+                registered = self._require_device_capability_locked(
+                    src.identity, BufferCapability.COPY_FROM, nbytes, offset=src_offset, api=api
+                )
+            request = _encode_completion_copy(
+                dst.to_descriptor(), registered.to_descriptor(), nbytes, dst_offset, src_offset
+            )
+            assert self._worker is not None
+            self._worker.control_payload(
+                WorkerType.NEXT_LEVEL, wid, _CTRL_COMPLETION_COPY, request, self._py_control_timeout_s
+            )
+            self._completion_copies[wid] = (dst.identity, src.identity)
+
+    def _clear_completion_copy(self, worker_id: int) -> None:
+        """Withdraw the ordered copy after the chip's last admitted run retires."""
+        api = "Worker._clear_completion_copy"
+        if _callback_frame_for(self) is not None:
+            raise RuntimeError("Clear completion copies outside orchestration")
+        self._check_chip_worker_id(worker_id)
+        with self._operation_lease(api), self._control_reservation(api), self._child_prov_worker_lock(worker_id):
+            if worker_id not in self._completion_copies:
+                return
+            assert self._worker is not None
+            self._worker.control_payload(
+                WorkerType.NEXT_LEVEL, worker_id, _CTRL_COMPLETION_COPY, b"\x00", self._py_control_timeout_s
+            )
+            self._completion_copies.pop(worker_id, None)
+
     def create_buffer(self, nbytes: int) -> Buffer:
         """Allocate ordinary shared Host storage owned by this Worker."""
         if self.level < 2:
@@ -16988,6 +17124,8 @@ class Worker:
             # ordering identical to the plain lock this used to be, and buffer release
             # is not on a hot path, so there is nothing to win by weakening it.
             with self._submit_mu.exclusive(), self._hierarchical_start_cv:
+                if any(buffer.identity == dst for dst, _ in self._completion_copies.values()):
+                    raise RuntimeError("Clear the completion copy before releasing its destination")
                 for handle in self._accepted_run_handles:
                     if not handle._cleanup_published and buffer.identity in handle._resources.touched_identities:
                         raise RuntimeError(f"release_buffer: {buffer.identity} is still referenced by an in-flight run")

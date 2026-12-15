@@ -592,6 +592,7 @@ int DeviceRunnerBase::free_caller_buffer(void *dev_ptr) {
     int status = PTO_RUNTIME_ERR_INVALID_STATE;
     if (!caller_device_buffers_.forget_if_unborrowed(dev_ptr, [&] {
             status = free_tensor(dev_ptr);
+            if (status == 0) invalidate_resident_calendar();
             return status == 0;
         })) {
         LOG_ERROR(
@@ -1485,7 +1486,7 @@ int DeviceRunnerBase::stage_launch_metadata(
             return slot.staged_launch_metadata.prepare(nullptr, 0);
         }
         if (active_native_run_count_ == 0) {
-            invalidate_arena_initialization();
+            prebuilt_runtime_arena_cache_.forget_initialization();
             const int rc =
                 rtMemcpy(image.device_target, image.bytes, image.host_source, image.bytes, RT_MEMCPY_HOST_TO_DEVICE);
             if (rc == 0) {
@@ -1499,7 +1500,7 @@ int DeviceRunnerBase::stage_launch_metadata(
     }
     // An ordered publication may be partial or may never execute. It does not
     // establish a new synchronous-initialization proof.
-    invalidate_arena_initialization();
+    prebuilt_runtime_arena_cache_.forget_initialization();
     std::shared_ptr<const RuntimeImageStorage> image_owner;
     if (regions != nullptr && pipeline_slot < run_image_stagings_.size()) {
         const auto &staging = run_image_stagings_[pipeline_slot];
@@ -1519,7 +1520,7 @@ void DeviceRunnerBase::configure_arena_initialization(uint32_t slot, bool enable
     auto &args = submission_storage_[slot]->args;
     args.arena_initialization_enabled = enabled;
     args.reused_arena_image = {};
-    if (!enabled) invalidate_arena_initialization();
+    if (!enabled) prebuilt_runtime_arena_cache_.forget_initialization();
     // Only a successful synchronous copy in this bind may certify its store.
     initialized_arena_image_ = {};
 }
@@ -3226,6 +3227,8 @@ int DeviceRunnerBase::unregister_callable(int32_t callable_id) {
     if (it == callables_.end()) {
         return 0;
     }
+    for (auto &scratch : orchestration_scratch_)
+        scratch.reset();
     if (it->second.use.use_count() > 1) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (it->second.host_dlopen_handle != nullptr) {
         if (dlclose(it->second.host_dlopen_handle) != 0) return PTO_RUNTIME_ERR_INTERNAL;
@@ -3628,6 +3631,8 @@ int DeviceRunnerBase::finalize_common() { return finalize_common_impl(false); }
 int DeviceRunnerBase::abandon_common_after_device_failure() { return finalize_common_impl(true); }
 
 int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
+    for (auto &scratch : orchestration_scratch_)
+        scratch.reset();
     if (abandon_device_resources) {
         if (!prepared_resources_can_abandon()) return PTO_RUNTIME_ERR_INVALID_STATE;
         std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
@@ -4695,7 +4700,8 @@ std::vector<std::shared_ptr<const void>> prepared_shared_resources(const Runtime
 }  // namespace
 
 int DeviceRunnerBase::retain_prepared_run_resources(
-    PreparedExecution &prepared, RegionBanks banks, int32_t callable_id
+    PreparedExecution &prepared, RegionBanks banks, int32_t callable_id,
+    std::shared_ptr<const PreparedRunResources> resident
 ) {
     std::shared_ptr<const void> streams;
     const int streams_rc = prepare_execution_streams(prepared, &streams);
@@ -4703,6 +4709,12 @@ int DeviceRunnerBase::retain_prepared_run_resources(
     std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
     const uint32_t slot = prepared.pipeline_slot;
     if (slot >= run_image_stagings_.size() || prepared.prepared_use) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (resident) {
+        auto use = std::make_shared<PreparedRunUse>(std::move(resident));
+        prepared_uses_.push_back(use);
+        prepared.prepared_use = std::move(use);
+        return 0;
+    }
     std::vector<std::shared_ptr<ArenaRegion>> selected;
     std::vector<WorkspaceManager::BackingLease> leases;
     for (size_t i = 0; i < 3; ++i) {
@@ -5016,9 +5028,17 @@ bool DeviceRunnerBase::prepared_storage_in_use() const {
 }
 
 bool DeviceRunnerBase::has_live_prepared_owners_locked() const {
-    return std::any_of(prepared_resource_owners_.begin(), prepared_resource_owners_.end(), [](const auto &owner) {
-        return !owner.expired();
+    return std::any_of(prepared_resource_owners_.begin(), prepared_resource_owners_.end(), [&](const auto &owner) {
+        const bool resident =
+            !owner.owner_before(resident_calendar_owner_) && !resident_calendar_owner_.owner_before(owner);
+        // The idle Calendar cache holds one reference until teardown evicts it.
+        return owner.use_count() > (resident ? 1 : 0);
     });
+}
+
+void DeviceRunnerBase::note_resident_calendar_owner(const std::shared_ptr<const PreparedRunResources> &owner) {
+    std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+    resident_calendar_owner_ = owner;
 }
 
 bool DeviceRunnerBase::prepared_resources_can_abandon() const {
@@ -5157,6 +5177,8 @@ int DeviceRunnerBase::release_submission_storage(PreparedSubmissionStorage &stor
         storage.fence->abandon();
         abandon_slot_persistent_args(storage.args);
         storage.device_wall = nullptr;
+        storage.receipt_staging.reset();
+        storage.receipt_capacity = 0;
         return 0;
     }
     // Event owners refuse outstanding waits. Do not drop their backing if that
@@ -5165,6 +5187,8 @@ int DeviceRunnerBase::release_submission_storage(PreparedSubmissionStorage &stor
     if (rc != 0) return rc;
     rc = storage.fence->release();
     if (rc != 0) return rc;
+    storage.receipt_staging.reset();
+    storage.receipt_capacity = 0;
     rc = release_slot_persistent_args(storage.args, mem_alloc_);
     for (void **ptr : {&storage.device_wall}) {
         if (*ptr == nullptr) continue;
@@ -5173,6 +5197,29 @@ int DeviceRunnerBase::release_submission_storage(PreparedSubmissionStorage &stor
         else if (rc == 0) rc = free_rc;
     }
     return rc;
+}
+
+int DeviceRunnerBase::prepare_completion_receipt(PreparedExecution &prepared, const NativeRunReceipt &receipt) {
+    if (receipt.bytes == 0) return 0;
+    if (receipt.device_source == 0 || receipt.host_destination == 0 || receipt.bytes > SIZE_MAX ||
+        receipt.bytes > UINT64_MAX - receipt.host_destination ||
+        !owns_calendar_tensor(receipt.device_source, receipt.bytes))
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+    auto &storage = *submission_storage_[prepared.pipeline_slot];
+    if (storage.receipt_staging.use_count() != 1 || storage.receipt_capacity < receipt.bytes) {
+        void *target = nullptr;
+        const int rc = rtMallocHost(&target, static_cast<size_t>(receipt.bytes), 0);
+        if (rc != 0) return rc;
+        if (target == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+        storage.receipt_staging = std::shared_ptr<void>(target, [](void *ptr) {
+            (void)rtFreeHost(ptr);
+        });
+        storage.receipt_capacity = static_cast<size_t>(receipt.bytes);
+    }
+    prepared.receipt = receipt;
+    prepared.receipt_staging = storage.receipt_staging;
+    return 0;
 }
 
 int DeviceRunnerBase::prepare_submission_resources(const PreparedExecution &prepared) {
@@ -5395,14 +5442,27 @@ int DeviceRunnerBase::predecessor_boundary_unfired(const NativeRunJoin &join, bo
 int DeviceRunnerBase::mark_run_boundary(
     RunBoundaryMarks::Position position, PreparedExecution &prepared, void *stream
 ) {
+    if (!device_phase_capture_enabled()) return 0;
     return boundary_marks_->record(position, prepared.pipeline_slot, prepared.boundary_marks, stream);
 }
 
-RunBoundaryMarks::Mark
-DeviceRunnerBase::run_boundary_mark(RunBoundaryMarks::Position position, PreparedExecution &prepared) {
-    return boundary_marks_->read(
-        position, prepared.pipeline_slot, prepared.boundary_marks, timeout_config_.stream_sync_timeout_ms
-    );
+void DeviceRunnerBase::collect_run_boundary_marks(
+    PreparedExecution &prepared, bool defer, RunBoundaryMarks::Sink sink
+) noexcept {
+    try {
+        RunBoundaryMarks::ThreadFactory start;
+        if (defer) {
+            start = [this](std::function<void()> read) {
+                return create_thread(std::move(read));
+            };
+        }
+        boundary_marks_->collect(
+            prepared.pipeline_slot, prepared.boundary_marks, timeout_config_.stream_sync_timeout_ms, std::move(sink),
+            std::move(start)
+        );
+    } catch (...) {
+        // Passive timestamp evidence has no bearing on the run's outcome.
+    }
 }
 
 DeviceRunnerBase::JoinedLaunchRecord

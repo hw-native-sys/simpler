@@ -19,6 +19,7 @@
 #include <future>
 #include <map>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -990,24 +991,79 @@ TEST(RunBoundaryMarksTest, IdenticalSubmissionsCannotShareAnEndTimestamp) {
     RunBoundaryMarks::Recording first{};
     ASSERT_EQ(marks.record(Position::AicoreStart, 0, first, nullptr), 0);
     ASSERT_EQ(marks.record(Position::WholeOperatorEnd, 0, first, nullptr), 0);
-    ASSERT_TRUE(marks.read(Position::AicoreStart, 0, first, 1).available);
-    ASSERT_TRUE(marks.read(Position::WholeOperatorEnd, 0, first, 1).available);
 
     RunBoundaryMarks::Recording second{};
     ASSERT_EQ(marks.record(Position::AicoreStart, 0, second, nullptr), 0);
-    ASSERT_TRUE(marks.read(Position::AicoreStart, 0, second, 1).available);
-    const auto absent = marks.read(Position::WholeOperatorEnd, 0, second, 1);
-    EXPECT_FALSE(absent.available);
-    EXPECT_NE(absent.rc, 0);
-    EXPECT_EQ(marks.read(Position::AicoreStart, 0, first, 1).timestamp, 1u);
-    EXPECT_EQ(marks.read(Position::AicoreStart, 0, second, 1).timestamp, 3u);
+    marks.collect(0, first, 1, [&](const auto &values) {
+        EXPECT_TRUE(values[0].available);
+        EXPECT_EQ(values[0].timestamp, 1u);
+        EXPECT_TRUE(values[1].available);
+        EXPECT_EQ(values[1].timestamp, 2u);
+    });
+    marks.collect(0, second, 1, [&](const auto &values) {
+        EXPECT_TRUE(values[0].available);
+        EXPECT_EQ(values[0].timestamp, 3u);
+        EXPECT_FALSE(values[1].available);
+        EXPECT_NE(values[1].rc, 0);
+    });
+    EXPECT_EQ(marks.release(), 0);
+}
 
-    // After an unread record, this event can no longer establish attribution.
-    RunBoundaryMarks::Recording skipped{}, next{};
-    ASSERT_EQ(marks.record(Position::WholeOperatorEnd, 0, skipped, nullptr), 0);
-    ASSERT_EQ(marks.record(Position::WholeOperatorEnd, 0, next, nullptr), 0);
-    EXPECT_EQ(marks.read(Position::WholeOperatorEnd, 0, next, 1).rc, PTO_RUNTIME_ERR_INVALID_STATE);
-    EXPECT_EQ(ticks, 3u);
+TEST(RunBoundaryMarksTest, ABlockedReaderLeavesAnotherBankForASuccessor) {
+    using Position = RunBoundaryMarks::Position;
+    uint64_t ticks = 0;
+    std::promise<void> reading;
+    std::promise<void> resume;
+    auto started = reading.get_future();
+    auto gate = resume.get_future();
+    std::vector<RunBoundaryMarks::Marks> delivered;
+    RunBoundaryMarks marks({
+        [](void **out) {
+            *out = new uint64_t{0};
+            return 0;
+        },
+        [&](void *event, void *) {
+            *static_cast<uint64_t *>(event) = ++ticks;
+            return 0;
+        },
+        [&](void *event, int) -> int {
+            if (*static_cast<uint64_t *>(event) != 1) return 0;
+            reading.set_value();
+            return gate.wait_for(std::chrono::seconds(5)) == std::future_status::ready ? 0 : PTO_RUNTIME_ERR_INTERNAL;
+        },
+        [](void *event, uint64_t *out) {
+            *out = *static_cast<uint64_t *>(event);
+            return 0;
+        },
+        [](void *event) {
+            delete static_cast<uint64_t *>(event);
+            return 0;
+        },
+    });
+    const auto start = [](auto read) {
+        return std::thread(std::move(read));
+    };
+    const auto sink = [&](const auto &values) {
+        delivered.push_back(values);
+    };
+    RunBoundaryMarks::Recording first{}, second{}, dropped{};
+    ASSERT_EQ(marks.record(Position::AicoreStart, 0, first, nullptr), 0);
+    marks.collect(0, first, 1, sink, start);
+    EXPECT_EQ(started.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_EQ(marks.record(Position::AicoreStart, 0, second, nullptr), 0);
+    marks.collect(0, second, 1, sink, start);
+    EXPECT_EQ(marks.record(Position::AicoreStart, 0, dropped, nullptr), PTO_RUNTIME_ERR_INVALID_STATE);
+    marks.collect(0, dropped, 1, [](const auto &values) {
+        EXPECT_FALSE(values[0].available);
+        EXPECT_EQ(values[0].rc, PTO_RUNTIME_ERR_INVALID_STATE);
+    });
+    resume.set_value();
+    marks.stop_reader();
+    ASSERT_EQ(delivered.size(), 2u);
+    EXPECT_TRUE(delivered[0][0].available);
+    EXPECT_EQ(delivered[0][0].timestamp, 1u);
+    EXPECT_TRUE(delivered[1][0].available);
+    EXPECT_EQ(delivered[1][0].timestamp, 2u);
     EXPECT_EQ(marks.release(), 0);
 }
 

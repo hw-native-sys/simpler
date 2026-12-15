@@ -170,6 +170,13 @@ counter readings in its attributes. New logs tag it `clk=host`; the parser also
 recognizes old logs that tagged this point `clk=dev` so its absolute Host `ts`
 does not stretch a merged timeline.
 
+A5 Host Build Graph Program runs with diagnostics off collect the passive event
+timestamps on a runner-owned reader. The point keeps the completing invocation
+and its host timestamp even when it is printed after the run returns. Each
+pipeline slot has two event banks. If both are busy, the point reports the
+boundary times as unavailable. Stream completion and error observation still
+use the production fences and the explicit stream result.
+
 Span names and attributes percent-encode control bytes and record delimiters.
 They are length-capped (with `~` marking truncation) so each marker remains a
 single atomic pipe write even when forked workers share captured stderr.

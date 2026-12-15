@@ -376,6 +376,13 @@ public:
      */
     void *allocate_caller_buffer(size_t bytes);
     int free_caller_buffer(void *dev_ptr);
+    uint64_t resident_calendar_generation() const {
+        return resident_calendar_generation_.load(std::memory_order_acquire);
+    }
+    bool owns_calendar_tensor(uint64_t address, uint64_t bytes) const {
+        CallerDeviceBuffers::Allocation owner{};
+        return caller_device_buffers_.resolve(address, bytes, &owner);
+    }
 
     bool borrow_caller_buffers(uint64_t identity, const CallerDeviceBuffers::Span *spans, size_t count);
     void release_caller_buffers(uint64_t identity, bool keep);
@@ -383,7 +390,9 @@ public:
     bool register_domain_buffer_owner(
         uint64_t session, uint64_t allocation, const CallerDeviceBuffers::Span *spans, std::size_t count
     ) {
-        return caller_device_buffers_.register_domain_owner(session, allocation, spans, count);
+        const bool added = caller_device_buffers_.register_domain_owner(session, allocation, spans, count);
+        if (added) resident_calendar_generation_.fetch_add(1, std::memory_order_release);
+        return added;
     }
 
     bool has_domain_buffer_owner(uint64_t session, uint64_t allocation) const {
@@ -391,11 +400,14 @@ public:
     }
 
     CallerDeviceBuffers::DomainReleaseStartStatus start_domain_session_release(uint64_t session) {
-        return caller_device_buffers_.start_domain_session_release(session);
+        const auto status = caller_device_buffers_.start_domain_session_release(session);
+        if (status == CallerDeviceBuffers::DomainReleaseStartStatus::Reserved)
+            resident_calendar_generation_.fetch_add(1, std::memory_order_release);
+        return status;
     }
 
     bool begin_domain_session_release(uint64_t session) {
-        return caller_device_buffers_.begin_domain_session_release(session);
+        return start_domain_session_release(session) == CallerDeviceBuffers::DomainReleaseStartStatus::Reserved;
     }
 
     bool finish_domain_session_release(uint64_t session, int outcome) {
@@ -408,11 +420,15 @@ public:
     }
 
     CallerDeviceBuffers::DomainReleaseStartStatus start_domain_buffer_release(uint64_t session, uint64_t allocation) {
-        return caller_device_buffers_.start_domain_release(session, allocation);
+        const auto status = caller_device_buffers_.start_domain_release(session, allocation);
+        if (status == CallerDeviceBuffers::DomainReleaseStartStatus::Reserved)
+            resident_calendar_generation_.fetch_add(1, std::memory_order_release);
+        return status;
     }
 
     bool begin_domain_buffer_release(uint64_t session, uint64_t allocation) {
-        return caller_device_buffers_.begin_domain_release(session, allocation);
+        return start_domain_buffer_release(session, allocation) ==
+               CallerDeviceBuffers::DomainReleaseStartStatus::Reserved;
     }
 
     bool finish_domain_buffer_release(uint64_t session, uint64_t allocation, int outcome) {
@@ -991,6 +1007,7 @@ protected:
     // The device allocations a caller minted through this context, and which runs still hold them
     // — see host/caller_device_buffers.h.
     CallerDeviceBuffers caller_device_buffers_;
+    std::atomic<uint64_t> resident_calendar_generation_{1};
     RunResourceSlots<void *> retained_temp_addrs_;
     RunResourceSlots<size_t> retained_temp_sizes_;
     // One pipeline slot's recorded Graph bytes: `staging` is what the

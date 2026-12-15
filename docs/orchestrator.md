@@ -44,6 +44,13 @@ submission checks. Device allocations are checked against the target worker.
 The runtime cannot verify the lifetime of fork-inherited host addresses or
 resources named by scalars.
 
+PyPTO can also retain a validated local chip group on the same Worker. Each
+submission enrolls its live retained domains and infers the current run's
+dependencies. Local mailboxes send the prepared group identity after the
+child has completed a run with those bindings on the same resource slot.
+The child retains one resolved argument set per slot and receives the
+current run identity and configuration for every submission.
+
 The C++ `SubmitResult` name is an alias of the same run-scoped handle:
 
 ```cpp

@@ -1171,6 +1171,7 @@ static int prepare_native_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
     const NativeRunDescriptor *descriptor, const CalendarPhaseGroup *phase_group
 ) {
+    if (descriptor != nullptr && descriptor->receipt.bytes != 0) return PTO_RUNTIME_ERR_UNSUPPORTED;
     // The thread owns capture/prepare state even when a recursive call names
     // another runner or disables capture. Hold admission through all cleanup.
     static simpler::ModuleThreadValue<bool> preparing;
@@ -1231,6 +1232,14 @@ static int prepare_native_run(
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         state->runner_claimed = true;
+        if (args != nullptr && granted_sets == 1 && phase_group == nullptr && descriptor->ccu_workspace_addr == 0 &&
+            !DfxRunConfig::from(*config).diagnostics_any()) {
+            state->host_api.resident_calendar_generation = runner->resident_calendar_generation();
+            state->host_api.resident_calendar_aicpu_threads = config->aicpu_thread_num;
+            state->host_api.owns_resident_calendar_span = [](void *context, uint64_t address, uint64_t bytes) {
+                return static_cast<SimDeviceRunnerBase *>(context)->owns_calendar_tensor(address, bytes);
+            };
+        }
         state->trace_inv = trace_inv;
         state->trace_start_ns = trace_start_ns;
         if (config->enable_chip_swimlane >= 3) state->clock_log_offset = host_clock_alignment_log_offset();
@@ -1409,12 +1418,13 @@ static void collect_completion_feedback(SimNativeRunContext *state) {
     if (!state->physical_complete || state->completion_rc != 0 || state->completion_feedback_attempted ||
         state->runtime == nullptr || runtime_completion_feedback_impl == nullptr)
         return;
-    const auto *feedback = runtime_completion_feedback_impl(state->runtime.get());
-    if (feedback == nullptr) return;
     state->completion_feedback_attempted = true;
     try {
-        if (state->active_execution->prepared->terminal_result().state == DeviceRunTerminalState::Succeeded)
-            (*feedback)(state->host_api);
+        if (state->active_execution->prepared->terminal_result().state != DeviceRunTerminalState::Succeeded) return;
+        const auto &resident = state->host_api.resident_calendar;
+        if (resident && state->host_api.resident_calendar_generation == state->runner->resident_calendar_generation())
+            resident->available = true;
+        if (const auto *feedback = runtime_completion_feedback_impl(state->runtime.get())) (*feedback)(state->host_api);
     } catch (...) {
         LOG_WARN("Completion feedback could not be collected (%s)", state->trace_attrs);
     }

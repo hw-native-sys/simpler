@@ -115,7 +115,7 @@ public:
     ChipRun submit(
         int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, const PipelineSlotLease &lease,
         uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state = nullptr, int32_t accepted_value = 0,
-        bool activated = true, NativeRunProvenance provenance = {}
+        bool activated = true, NativeRunProvenance provenance = {}, NativeRunReceipt receipt = {}
     );
     // A non-null caller stream requires actual enqueue before a successful
     // return. Stream work appended after that return is ordered after both kernels.

@@ -67,7 +67,7 @@ inline bool refine_sampled_vector_lanes(
         const auto task = task_at(sampled, i);
         if (task >= tasks.size() || record.start == 0 || record.end < record.start) return false;
         first_entry = std::min(first_entry, record.start);
-        completion[task] = std::max(completion[task], std::max(record.end, record.defer_completion));
+        completion[task] = std::max({completion[task], record.end, record.defer_completion});
     }
     std::vector<uint64_t> ready(tasks.size(), first_entry);
     for (uint32_t task = 0; task < tasks.size(); ++task)

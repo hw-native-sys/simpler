@@ -38,7 +38,7 @@ import contextlib
 import operator
 import threading
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 from _task_interface import _Orchestrator as _COrchestrator  # pyright: ignore[reportMissingImports]
@@ -69,6 +69,16 @@ from .task_interface import (
     get_element_size,
 )
 from .workspace_config import WorkspaceEngines
+
+
+@dataclass(frozen=True)
+class _PreparedChipGroupBinding:
+    native: Any
+    callable_handle: CallableHandle
+    owner_id: str
+    allocation_generation: int
+    touched_identities: frozenset
+    domains: tuple[CommDomainHandle, ...]
 
 
 def _require_handle(
@@ -446,6 +456,7 @@ class Orchestrator:
         *,
         workers: list,
         ccu_bindings=None,
+        _capture_prepared: list[_PreparedChipGroupBinding] | None = None,
     ) -> TaskHandle:
         """Submit a group of NEXT_LEVEL tasks (N TaskArgs → N worker selections, 1 DAG node).
 
@@ -599,9 +610,69 @@ class Orchestrator:
                 for c_args in c_args_list:
                     worker._record_touched_identities(c_args, provenance_locked=bool(member_checks))
             _admit_task_submission(self._worker)
+            if (
+                _capture_prepared is not None
+                and worker is not None
+                and target_namespace == "LOCAL_CHIP"
+                and member_checks
+                and remote_sidecars is None
+                and ccu_bindings is None
+                and not cfg.output_prefix
+            ):
+                resources = worker._building_run_resources
+                if resources is not None:
+                    domains = tuple(resources.live_domains.values())
+                    if not resources.live_global_domains and all(
+                        domain.retain_after_run and domain._request_owner is None for domain in domains
+                    ):
+                        native = self._o._prepare_chip_group(
+                            digest, kind, target_namespace, c_args_list, worker_ids, worker_id_sets
+                        )
+                        if native is not None:
+                            binding = _PreparedChipGroupBinding(
+                                native,
+                                callable_handle,
+                                worker._owner_id,
+                                worker._child_alloc.generation,
+                                frozenset(resources.touched_identities),
+                                domains,
+                            )
+                            result = self._o._submit_prepared_chip_group(native, cfg)
+                            _capture_prepared.append(binding)
+                            return result
             return self._o.submit_next_level_group(
                 digest, kind, target_namespace, c_args_list, cfg, worker_ids, worker_id_sets, remote_sidecars
             )
+
+    def _capture_chip_group(self, callable_handle, args_list, config, workers):
+        bindings: list[_PreparedChipGroupBinding] = []
+        result = self.submit_next_level_group(
+            callable_handle, args_list, config, workers=workers, _capture_prepared=bindings
+        )
+        return result, bindings[0] if bindings else None
+
+    def _try_submit_prepared_chip_group(self, binding: _PreparedChipGroupBinding, config: CallConfig) -> bool:
+        worker = self._worker
+        if worker is None or worker._owner_id != binding.owner_id or config.output_prefix:
+            return False
+        resources = worker._building_run_resources
+        if resources is None or _callback_frame_for(worker) is None:
+            return False
+        try:
+            worker._resolve_handle(binding.callable_handle, expected_namespace="LOCAL_CHIP")
+        except KeyError:
+            return False
+        with worker._child_prov_lock:
+            if worker._child_alloc.generation != binding.allocation_generation or any(
+                domain.released or worker._live_domains.get(domain.name) is not domain for domain in binding.domains
+            ):
+                return False
+            for domain in binding.domains:
+                worker._use_domain(domain)
+            resources.touched_identities.update(binding.touched_identities)
+            _admit_task_submission(worker)
+            self._o._submit_prepared_chip_group(binding.native, config)
+        return True
 
     def submit_sub(
         self,

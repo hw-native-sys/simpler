@@ -40,6 +40,7 @@ void TaskSlotState::reset() {
     worker_type = WorkerType::NEXT_LEVEL;
     callable = CallableIdentity{};
     config = CallConfig{};
+    prepared_chip_group_id = 0;
     task_args.clear();
     task_args_list.clear();
     is_group_ = false;

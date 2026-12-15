@@ -44,13 +44,23 @@ bool bind_range_calendar(
         if (a5_soc_sram_add_address(notifications[i]) == 0) return false;
         image.store(header.notify_slots_offset + static_cast<uint32_t>(i * sizeof(uint64_t)), notifications[i]);
     }
-    if (header.boundary_count != 0 || header.graph_order_offset != 0) {
-        if (notifications.empty() || uint64_t{header.boundary_count} + header.worker_count > CALENDAR_COUNT_MASK)
-            return false;
+    if (header.graph_order_offset != 0 || header.replay_steps > 1) {
+        if (notifications.empty() || calendar_progress_target(header) > CALENDAR_COUNT_MASK) return false;
         header.progress_notify = notifications.back();
         image.store(0, header);
     }
     auto *counters = region_at<PercounterCounter>(host, layout.counters_offset);
+    const bool replay = header.replay_steps > 1;
+    std::vector<uint32_t> period_credits;
+    if (replay) {
+        period_credits.resize(image.completion.slot_count);
+        for (const auto &task : image.completion.tasks) {
+            if (task.slot == UINT32_MAX) continue;
+            if (task.slot >= period_credits.size() || uint64_t{task.target} * header.replay_steps > CALENDAR_COUNT_MASK)
+                return false;
+            period_credits[task.slot] = std::max(period_credits[task.slot], task.target);
+        }
+    }
     for (size_t task_id = 0; task_id < image.completion.tasks.size(); ++task_id) {
         const auto &mapped = image.completion.tasks[task_id];
         if (mapped.slot == UINT32_MAX) continue;
@@ -64,6 +74,7 @@ bool bind_range_calendar(
     std::copy(image.sync_widths.begin(), image.sync_widths.end(), control->max_sync_blocks);
     const size_t first_fanin_slot = image.completion.slot_count;
     for (const auto &group : image.fused_fanins) {
+        if (replay && uint64_t{group.credits} * header.replay_steps > CALENDAR_COUNT_MASK) return false;
         const size_t slot = first_fanin_slot + group.slot;
         if (slot >= notifications.size()) return false;
         for (uint32_t member = 0; member < group.producer_count; ++member) {
@@ -83,7 +94,13 @@ bool bind_range_calendar(
             if (patch.index >= layout.task_count || counters[patch.index].completion_notify_address == 0) return false;
             const bool fused = image.completion.tasks[patch.index].slot == UINT32_MAX;
             if (fused != (patch.kind == RangeCalendarImage::WaitKind::FUSED_PRODUCER)) return false;
-            image.store(patch.offset, range_completion_wait(counters[patch.index], patch.index));
+            auto wait = range_completion_wait(counters[patch.index], patch.index);
+            if (replay) {
+                const uint32_t period = fused ? counters[patch.index].completion_notify_target :
+                                                period_credits[image.completion.tasks[patch.index].slot];
+                wait.target |= uint64_t{period} << 32;
+            }
+            image.store(patch.offset, wait);
             break;
         }
         case RangeCalendarImage::WaitKind::BARRIER_DEFER:
@@ -95,8 +112,11 @@ bool bind_range_calendar(
             break;
         case RangeCalendarImage::WaitKind::FANIN: {
             const size_t slot = first_fanin_slot + patch.index;
-            if (slot >= notifications.size()) return false;
-            image.store(patch.offset, CalendarWait{notifications[slot] | CALENDAR_WAIT_NOTIFY, patch.target});
+            if (slot >= notifications.size() ||
+                (replay && uint64_t{patch.target} * header.replay_steps > CALENDAR_COUNT_MASK))
+                return false;
+            const uint64_t target = (replay ? uint64_t{patch.target} << 32 : 0) | patch.target;
+            image.store(patch.offset, CalendarWait{notifications[slot] | CALENDAR_WAIT_NOTIFY, target});
             break;
         }
         case RangeCalendarImage::WaitKind::FUSED_FANIN: {

@@ -26,7 +26,7 @@ struct UrmaCommContext {
     template <typename Acquire>
     int acquire(Acquire acquire_domains) {
         if (!handle.load(std::memory_order_acquire)) return 0;
-        std::lock_guard lock(mutex);
+        std::scoped_lock lock(mutex);
         void *comm = handle.load(std::memory_order_relaxed);
         return comm ? acquire_domains(comm) : 0;
     }

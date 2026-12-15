@@ -43,6 +43,7 @@ struct ChipRunState {
     // Where the submission came from, for diagnostic attribution only. Stored
     // because a queued run prepares at the front, long after its submit.
     NativeRunProvenance provenance{};
+    NativeRunReceipt receipt{};
     volatile int32_t *accepted_state{nullptr};
     const int32_t *peer_cancel_request{nullptr};
     std::shared_ptr<ChipRunCancelFlag> owned_peer_cancel;
@@ -374,7 +375,7 @@ struct ChipRunLaneState {
             run->callable_id, &run->args, run->config, run->lease, run->run_id, run->dispatch_id, run->accepted_state,
             run->accepted_value, run->pipeline_leased, run->provenance,
             run->owner == ChipRunOwner::Caller ? worker->prepare_caller_run_fn_ : worker->prepare_run_fn_,
-            run->waiting_attempt
+            run->waiting_attempt, run->receipt
         );
         run->waiting_attempt = {};
         run->phase = ChipRunState::Phase::PREPARED;
@@ -408,6 +409,7 @@ struct ChipRunLaneState {
      */
     void borrow_device_spans(const std::shared_ptr<ChipRunState> &run) {
         std::vector<ChipWorker::CallerDeviceSpan> spans;
+        if (run->receipt.bytes != 0) spans.push_back({run->receipt.device_source, run->receipt.bytes});
         for (int32_t i = 0; i < run->args.tensor_count(); ++i) {
             const auto tensor = run->args.tensor(i);
             if (!tensor.is_device_memory()) continue;
@@ -1657,7 +1659,7 @@ ChipRunLane::~ChipRunLane() {
 ChipRun ChipRunLane::submit(
     int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, const PipelineSlotLease &lease,
     uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value, bool activated,
-    NativeRunProvenance provenance
+    NativeRunProvenance provenance, NativeRunReceipt receipt
 ) {
     state_->validate_process();
     std::lock_guard<std::mutex> lk(state_->mu);
@@ -1704,6 +1706,7 @@ ChipRun ChipRunLane::submit(
         run->run_id = run_id;
         run->dispatch_id = dispatch_id;
         run->provenance = provenance;
+        run->receipt = receipt;
         run->accepted_state = accepted_state;
         run->accepted_value = accepted_value;
         run->pipeline_leased = true;

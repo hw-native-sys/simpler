@@ -81,6 +81,8 @@
 #include "common/host_log_state.h"
 #include "common/host_span.h"
 #include "common/log_level.h"
+#include "host/raii_scope_guard.h"
+#include "host_log.h"
 #include "utils/tensor_lease_release.h"
 
 namespace finalize_prefix_test {
@@ -955,9 +957,13 @@ TEST(DiagnosticCapacityRefusalPhaseTest, WithheldUnsubmittedDeliveryKeepsTheClea
 }
 
 TEST(DiagnosticCapacityRefusalPhaseTest, ClockExportFollowsItsRootAfterSlotReuse) {
-    char path[] = "/tmp/simpler-sim-clock-XXXXXX";
-    ASSERT_NE(mkdtemp(path), nullptr);
+    auto path = (std::filesystem::temp_directory_path() / "simpler-sim-clock-XXXXXX").string();
+    ASSERT_NE(mkdtemp(path.data()), nullptr);
     const std::filesystem::path directory(path);
+    const auto cleanup = RAIIScopeGuard([&] {
+        std::error_code error;
+        std::filesystem::remove_all(directory, error);
+    });
     static SimplerHostLogState log_state{};
     log_state.threshold = static_cast<int>(simpler::log::LogLevel::TIMING);
     log_state.sink_owner_pid = log_state.sink_process_pid = getpid();
@@ -972,11 +978,18 @@ TEST(DiagnosticCapacityRefusalPhaseTest, ClockExportFollowsItsRootAfterSlotReuse
         __atomic_fetch_sub(&state->sink_producer_state, UINT64_C(1), __ATOMIC_RELEASE);
         return written ? 1 : 0;
     };
-    std::memcpy(log_state.log_directory, path, sizeof(path));
+    ASSERT_LT(path.size(), sizeof(log_state.log_directory));
+    std::memcpy(log_state.log_directory, path.c_str(), path.size() + 1);
     log_state.log_directory_bound = 1;
     pthread_key_t key;
     ASSERT_EQ(pthread_key_create(&key, std::free), 0);
     log_state.trace_key_plus_one = static_cast<uint64_t>(key) + 1;
+    auto *previous_log_state = HostLogger::get_instance().state();
+    const auto restore = RAIIScopeGuard([&] {
+        (void)simpler_host_log_bind_state(previous_log_state);
+        std::free(pthread_getspecific(key));
+        pthread_key_delete(key);
+    });
     ASSERT_EQ(simpler_host_log_bind_state(&log_state), 0);
 
     PreparedRun run;
@@ -984,7 +997,8 @@ TEST(DiagnosticCapacityRefusalPhaseTest, ClockExportFollowsItsRootAfterSlotReuse
     run.runner.consume_drain_once = run.runner.clock_timing = true;
     ASSERT_TRUE(run.runner.stand_up());
     CallConfig config{};
-    std::memcpy(config.output_prefix, path, sizeof(path));
+    ASSERT_LT(path.size(), sizeof(config.output_prefix));
+    std::memcpy(config.output_prefix, path.c_str(), path.size() + 1);
     ASSERT_EQ(run.prepare(config), 0);
     const uint64_t invocation = run.state()->trace_inv;
     const auto runner_records = [&] {

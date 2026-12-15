@@ -192,13 +192,28 @@ inline void clear_calendar_graph_prepare_error(PercounterGraphPrepare &prepare) 
     __atomic_store_n(&prepare.aborted, uint64_t{0}, __ATOMIC_RELAXED);
 }
 
+inline bool validate_calendar_progress_layout(const CalendarRangeHeader &header, bool has_graph) {
+    const bool replay = header.replay_steps > 1;
+    if (header.replay_steps == 0 ||
+        (replay && (header.has_deferred_tasks != 0 || header.replay_sequence_stride == 0 ||
+                    uint64_t{header.replay_steps} * header.replay_sequence_stride > UINT32_MAX)))
+        return false;
+    const bool progress = has_graph || replay;
+    if ((header.progress_notify != 0) != progress ||
+        (progress && calendar_progress_target(header) > CALENDAR_COUNT_MASK))
+        return false;
+    const uint64_t arrivals = uint64_t{header.boundary_count} + replay;
+    return arrivals == 0 ? header.boundary_arrivals_offset == 0 :
+                           header.boundary_arrivals_offset >= sizeof(header) &&
+                               calendar_span<uint64_t>(header.boundary_arrivals_offset, arrivals, header.source_bytes);
+}
+
 inline bool validate_calendar_graph_spans(PercounterControl *control, const CalendarRangeHeader &header) {
     const bool valid_boundaries =
         header.boundary_count == 0 ?
-            (header.boundary_arrivals_offset == 0 && header.boundary_graphs_offset == 0) :
-            (header.boundary_arrivals_offset != 0 && header.boundary_graphs_offset != 0 &&
-             calendar_span<uint64_t>(header.boundary_arrivals_offset, header.boundary_count, header.source_bytes) &&
-             calendar_span<uint32_t>(header.boundary_graphs_offset, header.boundary_count, header.source_bytes));
+            header.boundary_graphs_offset == 0 :
+            header.boundary_graphs_offset >= sizeof(header) &&
+                calendar_span<uint32_t>(header.boundary_graphs_offset, header.boundary_count, header.source_bytes);
     const uint32_t full_cut = (header.boundary_count << 1U) | 1U;
     const uint32_t boot_cut = header.bootstrap_lane_cut;
     const uint64_t boot_table_offset =
@@ -209,9 +224,8 @@ inline bool validate_calendar_graph_spans(PercounterControl *control, const Cale
          (boot_cut == full_cut ||
           ((boot_cut & 1U) == 0U && (boot_cut >> 1U) >= 1U && (boot_cut >> 1U) <= header.boundary_count)) &&
          calendar_span<CalendarLaneBootstrap>(boot_table_offset, header.worker_count, header.source_bytes));
-    return header.progress_notify != 0 &&
-           uint64_t{header.boundary_count} + header.worker_count <= CALENDAR_COUNT_MASK && valid_boundaries &&
-           valid_bootstrap && header.graph_order_offset != 0 &&
+    return validate_calendar_progress_layout(header, true) && valid_boundaries && valid_bootstrap &&
+           header.graph_order_offset != 0 &&
            calendar_span<uint32_t>(header.graph_order_offset, control->graph_invocation_count, header.source_bytes) &&
            calendar_span<uint32_t>(header.worker_index_offset, header.worker_count + 1, header.source_bytes) &&
            calendar_span<CalendarRange>(header.range_offset, header.range_count, header.source_bytes) &&
@@ -441,10 +455,11 @@ inline bool validate_calendar_assembly(
         !calendar_span<uint8_t>(control->calendar_offset, header.execution_bytes, control->image_bytes) ||
         !calendar_span<CalendarLane>(header.lanes_offset, header.worker_count, header.source_bytes))
         return false;
-    if (control->graph_invocation_count == 0)
+    if (control->graph_invocation_count == 0) {
         return header.boundary_count == 0 && header.boundary_graphs_offset == 0 && header.graph_order_offset == 0 &&
-               header.initial_graph_invocation == 0 && header.bootstrap_lane_cut == 0 && header.progress_notify == 0 &&
-               header.source_bytes == header.execution_bytes;
+               header.initial_graph_invocation == 0 && header.bootstrap_lane_cut == 0 &&
+               validate_calendar_progress_layout(header, false) && header.source_bytes == header.execution_bytes;
+    }
 
     if (!validate_calendar_graph_spans(control, header)) return false;
 
@@ -607,6 +622,10 @@ inline uint64_t calendar_initial_ready_steps(const CalendarRangeHeader &header) 
 
 inline uint32_t calendar_full_lane_cut(const CalendarRangeHeader &header) { return (header.boundary_count << 1U) | 1U; }
 
+inline uint64_t calendar_start_steps(const PercounterControl &control, const CalendarRangeHeader &header) {
+    return header.replay_steps > 1 ? control.graph_invocation_count : calendar_initial_ready_steps(header);
+}
+
 inline uint32_t calendar_required_lane_cut(
     const CalendarRangeHeader &header, const PercounterGraphPrepare &progress,
     const PercounterGraphInvocation *invocations, const uint32_t *order, uint64_t step_count
@@ -627,10 +646,11 @@ inline uint32_t calendar_initial_lane_cut(
 inline bool calendar_start_ready(
     PercounterControl *control, const CalendarRangeHeader &header, const PercounterGraphPrepare &progress
 ) {
+    const uint32_t start_cut =
+        header.replay_steps > 1 ? calendar_full_lane_cut(header) : calendar_initial_lane_cut(control, header, progress);
     return !calendar_prepare_stopped(progress) &&
-           __atomic_load_n(&progress.assembled_lane_cut, __ATOMIC_ACQUIRE) >=
-               calendar_initial_lane_cut(control, header, progress) &&
-           __atomic_load_n(&progress.published_step, __ATOMIC_ACQUIRE) >= calendar_initial_ready_steps(header);
+           __atomic_load_n(&progress.assembled_lane_cut, __ATOMIC_ACQUIRE) >= start_cut &&
+           __atomic_load_n(&progress.published_step, __ATOMIC_ACQUIRE) >= calendar_start_steps(*control, header);
 }
 
 inline void advance_published_calendar_graphs(
@@ -810,7 +830,9 @@ inline bool calendar_graph_prepare_step(
     const uint32_t initial_cut = calendar_initial_lane_cut(control, header, progress);
     const uint32_t assembled = __atomic_load_n(&progress.assembled_lane_cut, __ATOMIC_ACQUIRE);
     uint32_t required_cut = 0;
-    if (max_steps <= initial_steps || assembled < initial_cut || urgent_first_graph) {
+    if (header.replay_steps > 1) {
+        required_cut = calendar_full_lane_cut(header);
+    } else if (max_steps <= initial_steps || assembled < initial_cut || urgent_first_graph) {
         required_cut = initial_cut;
     } else {
         const uint64_t cut_lookahead = published < 2 ? uint64_t{2} : CALENDAR_GRAPH_LOCALIZE_LOOKAHEAD;

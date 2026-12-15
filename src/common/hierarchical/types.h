@@ -459,6 +459,7 @@ struct TaskSlotState {
     // execution slots stay private to the target process.
     CallableIdentity callable{};
     CallConfig config{};  // NEXT_LEVEL config (block_dim, aicpu_thread_num, diagnostics sub-features)
+    uint64_t prepared_chip_group_id{0};
 
     // Unified task-args storage: `task_args` is the single-task builder;
     // when `is_group_` is true, `task_args_list` carries one TaskArgs per

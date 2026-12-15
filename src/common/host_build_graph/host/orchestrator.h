@@ -252,6 +252,7 @@ struct OrchContext {
     // closed rather than dereference one.
     HostTensorAccessor *tensor_access;
     bool retain_graph_config_id{false};
+    uint32_t *calendar_steps{nullptr};
 };
 
 // The .so compiles against the ops-pointer partial definition in orchestration_api.h

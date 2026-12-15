@@ -1576,22 +1576,38 @@ native_run_context(DeviceContextHandle ctx, RuntimeHandle runtime, const char *o
  * line is emitted for every launched run, including one at depth one whose whole-operator marker
  * was never recorded, so an absence is visible rather than silent.
  */
-static void emit_device_boundary_marks(OnboardNativeRunContext *state) {
-    if (!device_phase_capture_enabled()) return;
-    auto &prepared = *state->active_execution->prepared;
-    const RunBoundaryMarks::Mark start =
-        state->runner->run_boundary_mark(RunBoundaryMarks::Position::AicoreStart, prepared);
-    const RunBoundaryMarks::Mark end =
-        state->runner->run_boundary_mark(RunBoundaryMarks::Position::WholeOperatorEnd, prepared);
+static void emit_device_boundary_marks(
+    uint64_t inv, uint64_t hid, long long completed_at, int device, const RunBoundaryMarks::Marks &marks
+) {
+    const auto &[start, end] = marks;
     char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
     (void)std::snprintf(
-        attrs, sizeof(attrs), "clk=host dev_id=%d aic_start=%llu aic_rc=%d wo_end=%llu wo_rc=%d ts_hz=%llu",
-        state->runner->device_id(), static_cast<unsigned long long>(start.available ? start.timestamp : 0), start.rc,
+        attrs, sizeof(attrs), "clk=host dev_id=%d aic_start=%llu aic_rc=%d wo_end=%llu wo_rc=%d ts_hz=%llu", device,
+        static_cast<unsigned long long>(start.available ? start.timestamp : 0), start.rc,
         static_cast<unsigned long long>(end.available ? end.timestamp : 0), end.rc,
         static_cast<unsigned long long>(PLATFORM_ACL_EVENT_TIMESTAMP_FREQ_HZ)
     );
-    STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
-    STRACE_HOST_SPAN_AT_A("chip.run.runner_run.device_boundaries", STRACE_NOW_NS(), 0, 2, attrs);
+    STRACE_CONTEXT(inv, hid, 1);
+    STRACE_HOST_SPAN_AT_A("chip.run.runner_run.device_boundaries", completed_at, 0, 2, attrs);
+}
+
+static void collect_device_boundary_marks(OnboardNativeRunContext *state) noexcept {
+    try {
+        const auto &prepared = state->active_execution->prepared;
+        if (!prepared || prepared->caller_owns_submission) return;
+        const bool defer = !state->runner->execution_mode_latch().is_kernel() && !prepared->dfx.diagnostics_any() &&
+                           dep_gen_host_graph_active() && std::strcmp(get_platform(), "a5") == 0;
+        const bool emit = device_phase_capture_enabled();
+        state->runner->collect_run_boundary_marks(
+            *prepared, defer,
+            [emit, inv = state->trace_inv, hid = state->trace_hid, completed_at = STRACE_NOW_NS(),
+             device = state->runner->device_id()](const RunBoundaryMarks::Marks &marks) {
+                if (emit) emit_device_boundary_marks(inv, hid, completed_at, device, marks);
+            }
+        );
+    } catch (...) {
+        // Timestamp delivery is independent of both stream and runtime error observation.
+    }
 }
 
 static void
@@ -2108,6 +2124,16 @@ static int prepare_native_run(
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         state->runner_reserved = true;
+        if (args != nullptr && granted_sets == 1 && !independent_preparation &&
+            !runner->execution_mode_latch().is_kernel() && !DfxRunConfig::from(*config).diagnostics_any() &&
+            phase_group == nullptr && calendar_gate == nullptr && descriptor->ccu_workspace_addr == 0 &&
+            std::strcmp(get_platform(), "a5") == 0) {
+            state->host_api.resident_calendar_generation = runner->resident_calendar_generation();
+            state->host_api.resident_calendar_aicpu_threads = config->aicpu_thread_num;
+            state->host_api.owns_resident_calendar_span = [](void *context, uint64_t address, uint64_t bytes) {
+                return static_cast<DeviceRunnerBase *>(context)->owns_calendar_tensor(address, bytes);
+            };
+        }
         // Take over the parked graph before attach or bind can fail.
         state->workspace = runner->adopt_run_plan_attempt(
             state->descriptor.pipeline_slot, !independent_preparation && supports_concurrent_native_prepare_ctx(ctx) ==
@@ -2303,7 +2329,17 @@ static int prepare_native_run(
             state->host_api.bind_run_result(result->region);
         rc = prepare_urma_report(*state, independent_preparation);
         if (rc != 0) return cleanup_failed_prepare(state, rc, thread_attached);
-        rc = runner->retain_prepared_run_resources(*state->prepared_execution, state->banks, callable_id);
+        if (descriptor->receipt.bytes != 0) {
+            if (independent_preparation || runner->execution_mode_latch().is_kernel() || !dep_gen_host_graph_active() ||
+                std::strcmp(get_platform(), "a5") != 0)
+                return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_UNSUPPORTED, thread_attached);
+            rc = runner->prepare_completion_receipt(*state->prepared_execution, descriptor->receipt);
+            if (rc != 0) return cleanup_failed_prepare(state, rc, thread_attached);
+        }
+        rc = runner->retain_prepared_run_resources(
+            *state->prepared_execution, state->banks, callable_id,
+            state->host_api.reuse_resident_calendar ? state->host_api.resident_calendar->resources : nullptr
+        );
         if (rc != 0) return cleanup_failed_prepare(state, rc, thread_attached);
         // A launch-time property of the run, carried from the descriptor the
         // caller filled: whether it builds the boundary that makes it joinable.
@@ -2826,6 +2862,17 @@ retire_completed_native_run(OnboardNativeRunContext *state, NativeRetirementMode
     if (rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return rc;
     note_workspace_fact(state, WorkspaceManager::RunFact::DrainProvedComplete);
     if (state->completion_rc == 0) collect_completion_feedback(state);
+    const auto &resident = state->host_api.resident_calendar;
+    if (resident && state->completion_rc == 0 && state->runner->can_accept_run() &&
+        state->runner->resident_calendar_generation() == state->host_api.resident_calendar_generation) {
+        const auto result = execution_result(*state);
+        if (state->runner->read_device_run_result(result) == 0 &&
+            state->runner->device_run_terminal(result).state == DeviceRunTerminalState::Succeeded) {
+            resident->resources = state->active_execution->prepared->prepared_use->resources();
+            state->runner->note_resident_calendar_owner(resident->resources);
+            resident->available = true;
+        }
+    }
     const bool pending_outputs =
         state->runtime != nullptr && std::any_of(
                                          state->runtime->tensor_leases().begin(), state->runtime->tensor_leases().end(),
@@ -2853,7 +2900,7 @@ retire_completed_native_run(OnboardNativeRunContext *state, NativeRetirementMode
     STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
     emit_native_run_runner_wall(state);
     emit_device_phase_markers(state->runner, state->descriptor.pipeline_slot);
-    emit_device_boundary_marks(state);
+    collect_device_boundary_marks(state);
     state->runner->release_device_run_timing(state->descriptor.pipeline_slot);
     state->clock_alignment_log_required =
         state->runner->host_clock_alignment_log_required(state->descriptor.pipeline_slot);
@@ -3367,7 +3414,28 @@ static int finalize_native_run(
                 emit_device_phase_markers(state->runner, state->descriptor.pipeline_slot);
                 // Placed here and only here: this run's completion is established, which is what
                 // each retrieval's own host-blocking completion step is called after.
-                emit_device_boundary_marks(state);
+                collect_device_boundary_marks(state);
+            }
+            if (launched && deliver_outputs && execution_rc == 0 && validation_rc == 0 &&
+                state->descriptor.receipt.bytes != 0) {
+                STRACE("chip.run.receipt");
+                const auto &active = *state->active_execution->prepared;
+                const auto result = execution_result(*state);
+                if (!state->physical_complete || !active.receipt_enqueued ||
+                    state->runner->read_device_run_result(result) != 0) {
+                    validation_rc = PTO_RUNTIME_ERR_INTERNAL;
+                } else {
+                    const auto terminal = state->runner->device_run_terminal(result);
+                    if (terminal.state == DeviceRunTerminalState::Succeeded) {
+                        std::memcpy(
+                            reinterpret_cast<void *>(active.receipt.host_destination), active.receipt_staging.get(),
+                            static_cast<size_t>(active.receipt.bytes)
+                        );
+                    } else {
+                        validation_rc =
+                            terminal.state == DeviceRunTerminalState::Failed ? terminal.code : PTO_RUNTIME_ERR_INTERNAL;
+                    }
+                }
             }
         } else {
             validation_rc = attach_rc;

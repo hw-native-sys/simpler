@@ -2234,6 +2234,50 @@ TEST(WorkerManagerTest, CapacityOneMailboxUsesTheProgressTaskFrame) {
     allocator.shutdown();
 }
 
+TEST(WorkerManagerTest, PreparedChipGroupReferencesRequireSuccessfulInstallInTheSameSlot) {
+    alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
+    Ring allocator;
+    allocator.init(/*heap_bytes=*/0);
+    LocalMailboxEndpoint endpoint(/*worker_id=*/0, mailbox.data(), mailbox.size(), /*child_pid=*/-1,
+                                  /*granted_sets=*/2);
+    const auto submit = [&](RunId run, uint32_t slot_id, uint64_t group_id, uint64_t expected_wire,
+                            MailboxState terminal) {
+        const TaskSlot slot = make_progress_slot(allocator, run, slot_id, run);
+        ASSERT_NE(slot, INVALID_SLOT);
+        auto *state = allocator.slot_state(slot);
+        state->prepared_chip_group_id = group_id;
+        state->is_group_ = true;
+        state->task_args_list.resize(2);
+        state->task_args_list[0].add_scalar(run);
+
+        char *frame = test_task_frame(mailbox, 0);
+        std::memset(frame + MAILBOX_OFF_TASK_ARGS_BLOB, 0xA5, 16);
+        endpoint.submit_progress(&allocator, WorkerDispatch{slot, 0, run});
+        uint64_t sent = 0;
+        std::memcpy(&sent, frame + MAILBOX_OFF_CALLABLE, sizeof(sent));
+        EXPECT_EQ(sent, expected_wire);
+        EXPECT_EQ(
+            static_cast<uint8_t>(frame[MAILBOX_OFF_TASK_ARGS_BLOB]) == 0xA5,
+            (expected_wire & MAILBOX_PREPARED_CHIP_GROUP_REFERENCE) != 0
+        );
+
+        set_test_entry_state(test_entry(mailbox, 0), terminal);
+        WorkerEndpointProgress progress;
+        ASSERT_TRUE(endpoint.poll_progress(progress));
+        EXPECT_EQ(progress.kind, WorkerProgressKind::COMPLETED);
+        EXPECT_EQ(progress.dispatch.dispatch_id, run);
+        allocator.release(slot);
+    };
+    constexpr uint64_t ref = MAILBOX_PREPARED_CHIP_GROUP_REFERENCE;
+    submit(1, 0, 7, 7, MailboxState::TASK_FAILED);
+    submit(2, 0, 7, 7, MailboxState::TASK_DONE);
+    submit(3, 0, 7, ref | 7, MailboxState::TASK_DONE);
+    submit(4, 1, 7, 7, MailboxState::TASK_DONE);
+    submit(5, 0, 8, 8, MailboxState::TASK_DONE);
+    submit(6, 0, 7, 7, MailboxState::TASK_DONE);
+    allocator.shutdown();
+}
+
 TEST(WorkerManagerTest, StaleActivationObservationCannotOverwriteTerminalState) {
     // The exchange is over the state word itself, wherever it lives; an entry's
     // state is at the same offset as a frame's, so this drives the word

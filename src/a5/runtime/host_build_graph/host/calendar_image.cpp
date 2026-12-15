@@ -73,9 +73,9 @@ uint32_t emit_execution_extra(RangeCalendarImage &image, const CalendarExecution
 
 bool build_range_calendar(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks
+    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks, uint32_t replay_steps
 ) {
-    if (clusters == 0 || clusters > PLATFORM_MAX_BLOCKDIM || out == nullptr) return false;
+    if (clusters == 0 || clusters > PLATFORM_MAX_BLOCKDIM || out == nullptr || replay_steps == 0) return false;
     RangeCalendarImage image;
     image.bytes.resize(sizeof(CalendarRangeHeader));
     std::vector<uint32_t> body_base;
@@ -94,6 +94,7 @@ bool build_range_calendar(
 
     const uint32_t workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
     const bool has_graph = graphs.invocation_count != 0;
+    const bool replay = replay_steps > 1;
     if (inputs.size() > CALENDAR_COUNT_MASK - workers || (!has_graph && inputs.size() > 1)) return false;
     if (has_graph && (inputs.empty() || inputs.front().phase == nullptr || inputs.back().phase == nullptr))
         return false;
@@ -376,6 +377,13 @@ bool build_range_calendar(
         sequence_base += longest;
     }
 
+    if (replay && (sequence_base == 0 || uint64_t{sequence_base} * replay_steps > UINT32_MAX || has_deferred_tasks ||
+                   image.has_task_timing || pmu_outer_tasks != nullptr ||
+                   std::any_of(inputs.begin(), inputs.end(), [](const auto &input) {
+                       return input.sample;
+                   })))
+        return false;
+
     if (!barrier_schedule.empty()) {
         image.barrier_kinds_offset = image.append_table(barrier_schedule);
         if (image.barrier_kinds_offset == 0) return false;
@@ -450,15 +458,16 @@ bool build_range_calendar(
         embed_bootstrap ? lane_table + static_cast<uint32_t>(workers * sizeof(CalendarLane)) : 0;
     const uint32_t ranges_offset = image.allocate<CalendarRange>(std::max(1U, total_ranges));
     const uint32_t worker_offset = image.allocate<uint32_t>(workers + 1);
-    const uint64_t slots = uint64_t{image.completion.slot_count} + image.fanin_slot_count + has_graph;
+    const uint64_t slots = uint64_t{image.completion.slot_count} + image.fanin_slot_count + (has_graph || replay);
     if (slots > UINT32_MAX) return false;
     const uint32_t notify_slots = image.allocate<uint64_t>(slots);
-    const uint32_t arrivals = image.allocate<uint64_t>(boundary_count);
+    const uint32_t arrival_count = boundary_count + replay;
+    const uint32_t arrivals = image.allocate<uint64_t>(arrival_count);
     const uint32_t boundary_graphs_offset = boundary_count != 0 ? image.append_table(boundary_graphs) : 0;
     const uint32_t graph_order_offset = has_graph ? image.append_table(graph_order) : 0;
     if (worker_offset == 0 || ranges_offset == 0 || lane_table == 0 || (sampled && sample_indexes == 0) ||
-        (slots != 0 && notify_slots == 0) || (boundary_count != 0 && (arrivals == 0 || boundary_graphs_offset == 0)) ||
-        (has_graph && graph_order_offset == 0))
+        (slots != 0 && notify_slots == 0) || (arrival_count != 0 && arrivals == 0) ||
+        (boundary_count != 0 && boundary_graphs_offset == 0) || (has_graph && graph_order_offset == 0))
         return false;
     CalendarRangeHeader header{
         workers,
@@ -479,6 +488,9 @@ bool build_range_calendar(
     header.boundary_graphs_offset = boundary_graphs_offset;
     header.graph_order_offset = graph_order_offset;
     header.initial_graph_invocation = initial_graph_invocation;
+    header.replay_steps = replay_steps;
+    header.replay_sequence_stride = sequence_base;
+    if (calendar_progress_target(header) > CALENDAR_COUNT_MASK) return false;
 
     uint32_t index = 0;
     for (uint32_t worker = 0; worker < workers; ++worker) {
@@ -589,7 +601,8 @@ bool build_range_calendar(
                     );
             }
         }
-        if (meta.row_count != 0) image.range_worker_end[worker < clusters ? 0 : 1] = worker + 1;
+        const bool cube = worker < clusters;
+        if (meta.row_count != 0 || replay) image.range_worker_end[cube ? 0 : 1] = worker + 1;
         image.store(lane_table + worker * sizeof(CalendarLane), lane);
     }
     if (!has_graph) {

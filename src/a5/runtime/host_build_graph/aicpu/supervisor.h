@@ -172,7 +172,8 @@ inline int32_t percounter_post_handshake_init(
         LOG_ERROR("A5 HBG calendar: invalid run completion notification");
         return -1;
     }
-    if (calendar->barrier_count != 0 || calendar->boundary_count != 0 || control->graph_invocation_count != 0) {
+    if (calendar->barrier_count != 0 || calendar->boundary_count != 0 || control->graph_invocation_count != 0 ||
+        calendar->replay_steps > 1) {
         if (calendar->worker_count != static_cast<uint32_t>(lifecycle.core_count())) {
             LOG_ERROR("A5 HBG calendar: completion barrier group differs from the launch topology");
             return -1;
@@ -252,7 +253,8 @@ inline int32_t percounter_settle_run_error(Runtime *runtime, bool check_graph_pr
 
 /**
  * Wait until the top-level sinks and deferred completions settle, an error
- * arrives, or progress stalls. Graph runs publish one credit per boundary and lane.
+ * arrives, or progress stalls. Calendar rendezvous and lane retirement publish
+ * credits when the bind reserved a run-wide progress counter.
  */
 template <typename ServiceArgsDump>
 inline int32_t percounter_supervise(
@@ -272,8 +274,7 @@ inline int32_t percounter_supervise(
     const auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, control->calendar_offset);
     cache_invalidate_range(calendar, sizeof(*calendar));
     const uint64_t progress_notify = calendar->progress_notify;
-    const uint64_t completion_target =
-        progress_notify == 0 ? control->sink_count : uint64_t{calendar->boundary_count} + calendar->worker_count;
+    const uint64_t completion_target = progress_notify == 0 ? control->sink_count : calendar_progress_target(*calendar);
     const uint64_t *sinks = scheduler_state_at<uint64_t>(control, control->sinks_offset);
     // Host-built and immutable for the run, but this line can still hold what
     // the previous run left at the same address.

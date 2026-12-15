@@ -877,9 +877,11 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
             void *core_done = nullptr;
             bool whole_operator = false;
             // Caller exit ordering requires this join even without a successor.
-            const bool needs_join = prepared.joinable_boundary || prepared.caller_stream != nullptr;
+            const bool needs_join =
+                prepared.joinable_boundary || prepared.caller_stream != nullptr || prepared.receipt.bytes != 0;
             const int own_rc = needs_join ? open_own_boundary_wait(prepared, &core_done) : 0;
             if (prepared.caller_stream != nullptr && own_rc != 0) return own_rc;
+            if (prepared.receipt.bytes != 0 && own_rc != 0) return own_rc;
             if (needs_join && own_rc == 0) {
                 const int wait_rc = queue_own_boundary_wait(prepared, streams.aicpu, core_done);
                 if (wait_rc != 0) return wait_rc;
@@ -901,6 +903,16 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                     LOG_ERROR("URMA drain report enqueue failed: %d", rc);
                     return rc;
                 }
+            }
+            if (prepared.receipt.bytes != 0) {
+                const auto bytes = static_cast<size_t>(prepared.receipt.bytes);
+                const int rc = rtMemcpyAsync(
+                    prepared.receipt_staging.get(), bytes,
+                    reinterpret_cast<const void *>(prepared.receipt.device_source), bytes, RT_MEMCPY_DEVICE_TO_HOST,
+                    streams.aicpu
+                );
+                if (rc != 0) return rc;
+                prepared.receipt_enqueued = true;
             }
             const int boundary_rc =
                 record_run_boundary(prepared, RunCompletionFence::StreamRole::Aicpu, stream_id, whole_operator);
@@ -1762,6 +1774,7 @@ int DeviceRunner::force_reset_device() {
 // `DeviceRunnerBase`.
 
 int DeviceRunner::finalize_impl() {
+    stop_boundary_mark_reader();
     calendar_faults_.stop();
     // Fatal cleanup must not walk poisoned streams, mappings, or allocations.
     // Stop collector threads locally, drain and force-reset the card, then

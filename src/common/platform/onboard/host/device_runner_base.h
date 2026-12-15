@@ -122,6 +122,8 @@ struct PreparedSubmissionStorage {
     std::unique_ptr<RunCompletionFence> fence;
     std::unique_ptr<RunCallerOrder> caller_order;
     void *device_wall{nullptr};
+    std::shared_ptr<void> receipt_staging;
+    size_t receipt_capacity{0};
 };
 
 class CalendarFaultWatch;
@@ -484,7 +486,19 @@ public:
     int copy_to_device(void *dev_ptr, const void *host_ptr, std::size_t bytes);
     void configure_arena_initialization(uint32_t slot, bool enabled);
     int revalidate_reused_arena(uint32_t slot);
-    void invalidate_arena_initialization() { prebuilt_runtime_arena_cache_.forget_initialization(); }
+    void invalidate_arena_initialization() {
+        prebuilt_runtime_arena_cache_.forget_initialization();
+        invalidate_resident_calendar();
+    }
+
+    void invalidate_resident_calendar() { resident_calendar_generation_.fetch_add(1, std::memory_order_release); }
+    uint64_t resident_calendar_generation() const {
+        return resident_calendar_generation_.load(std::memory_order_acquire);
+    }
+    bool owns_calendar_tensor(uint64_t address, uint64_t bytes) const {
+        CallerDeviceBuffers::Allocation owner{};
+        return caller_device_buffers_.resolve(address, bytes, &owner);
+    }
     int stage_launch_metadata(
         uint32_t pipeline_slot, const HostMetadataRegion *regions, size_t count,
         std::vector<HbgImageReference> *owner = nullptr
@@ -535,7 +549,9 @@ public:
     bool register_domain_buffer_owner(
         uint64_t session, uint64_t allocation, const CallerDeviceBuffers::Span *spans, std::size_t count
     ) {
-        return caller_device_buffers_.register_domain_owner(session, allocation, spans, count);
+        const bool added = caller_device_buffers_.register_domain_owner(session, allocation, spans, count);
+        if (added) invalidate_resident_calendar();
+        return added;
     }
 
     bool has_domain_buffer_owner(uint64_t session, uint64_t allocation) const {
@@ -543,11 +559,13 @@ public:
     }
 
     CallerDeviceBuffers::DomainReleaseStartStatus start_domain_session_release(uint64_t session) {
-        return caller_device_buffers_.start_domain_session_release(session);
+        const auto status = caller_device_buffers_.start_domain_session_release(session);
+        if (status == CallerDeviceBuffers::DomainReleaseStartStatus::Reserved) invalidate_resident_calendar();
+        return status;
     }
 
     bool begin_domain_session_release(uint64_t session) {
-        return caller_device_buffers_.begin_domain_session_release(session);
+        return start_domain_session_release(session) == CallerDeviceBuffers::DomainReleaseStartStatus::Reserved;
     }
 
     bool finish_domain_session_release(uint64_t session, int outcome) {
@@ -560,11 +578,14 @@ public:
     }
 
     CallerDeviceBuffers::DomainReleaseStartStatus start_domain_buffer_release(uint64_t session, uint64_t allocation) {
-        return caller_device_buffers_.start_domain_release(session, allocation);
+        const auto status = caller_device_buffers_.start_domain_release(session, allocation);
+        if (status == CallerDeviceBuffers::DomainReleaseStartStatus::Reserved) invalidate_resident_calendar();
+        return status;
     }
 
     bool begin_domain_buffer_release(uint64_t session, uint64_t allocation) {
-        return caller_device_buffers_.begin_domain_release(session, allocation);
+        return start_domain_buffer_release(session, allocation) ==
+               CallerDeviceBuffers::DomainReleaseStartStatus::Reserved;
     }
 
     bool finish_domain_buffer_release(uint64_t session, uint64_t allocation, int outcome) {
@@ -1612,6 +1633,9 @@ public:
             prepared_use(std::move(other.prepared_use)),
             urma_report_source(std::exchange(other.urma_report_source, 0)),
             urma_report_target(std::exchange(other.urma_report_target, nullptr)),
+            receipt(other.receipt),
+            receipt_staging(std::move(other.receipt_staging)),
+            receipt_enqueued(other.receipt_enqueued),
             streams(std::exchange(other.streams, RunStreams{})),
             stream_owner(std::exchange(other.stream_owner, nullptr)),
             stream_lifetime(std::move(other.stream_lifetime)),
@@ -1666,6 +1690,9 @@ public:
         std::shared_ptr<PreparedRunUse> prepared_use;
         uint64_t urma_report_source{0};
         void *urma_report_target{nullptr};
+        NativeRunReceipt receipt{};
+        std::shared_ptr<void> receipt_staging;
+        bool receipt_enqueued{false};
         // Bound before publication under the execution claim, unchanged through
         // retirement. The runner retains its Core stream and the caller owns
         // an aliased CPU stream. Neither preparation nor moving this state
@@ -1734,7 +1761,8 @@ public:
 
     // Passive timestamps are recorded and read while this execution still holds its slot.
     int mark_run_boundary(RunBoundaryMarks::Position position, PreparedExecution &prepared, void *stream);
-    RunBoundaryMarks::Mark run_boundary_mark(RunBoundaryMarks::Position position, PreparedExecution &prepared);
+    /** Hand off the completed execution's passive timestamp recording. */
+    void collect_run_boundary_marks(PreparedExecution &prepared, bool defer, RunBoundaryMarks::Sink sink) noexcept;
 
     virtual int prepare_collector_storage(const Runtime &, PreparedExecution &) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
 
@@ -1895,7 +1923,11 @@ public:
     }
     virtual int reclaim_execution_streams() { return 0; }
     int prepare_run_storage(uint32_t pipeline_slot);
-    int retain_prepared_run_resources(PreparedExecution &prepared, RegionBanks banks, int32_t callable_id = -1);
+    int prepare_completion_receipt(PreparedExecution &prepared, const NativeRunReceipt &receipt);
+    int retain_prepared_run_resources(
+        PreparedExecution &prepared, RegionBanks banks, int32_t callable_id = -1,
+        std::shared_ptr<const PreparedRunResources> resident = {}
+    );
     int retain_prepared_run_resources(PreparedExecution &prepared, uint32_t arena_bank, int32_t callable_id = -1) {
         return retain_prepared_run_resources(prepared, RegionBanks{arena_bank, arena_bank, arena_bank}, callable_id);
     }
@@ -1913,6 +1945,7 @@ public:
     virtual bool supports_caller_swimlane() const { return false; }
     virtual bool supports_caller_args_dump() const { return false; }
     bool prepared_storage_in_use() const;
+    void note_resident_calendar_owner(const std::shared_ptr<const PreparedRunResources> &owner);
     bool prepared_resources_can_abandon() const;
 
     /**
@@ -3265,6 +3298,7 @@ protected:
     // contents mean nothing between binds.
     using RetainedSmMirror = AlignedImageStorage;
     RunResourceSlots<std::shared_ptr<void>> orchestration_scratch_;
+    std::atomic<uint64_t> resident_calendar_generation_{1};
     RunResourceSlots<std::shared_ptr<void>> prepare_plans_;
     RunResourceSlots<RetainedSmMirror> sm_mirrors_;
 
@@ -3306,6 +3340,7 @@ protected:
     std::vector<std::shared_ptr<PreparedRunUse>> prepared_uses_;
     // External owners can still hold the backing after the last proof arrives.
     std::vector<std::weak_ptr<const PreparedRunResources>> prepared_resource_owners_;
+    std::weak_ptr<const PreparedRunResources> resident_calendar_owner_;
     bool has_live_prepared_owners_locked() const;
     void note_prepared_waits_consumed(const std::shared_ptr<PreparedRunUse> &use);
     void release_settled_use_locked(const std::shared_ptr<PreparedRunUse> &use);
@@ -3387,6 +3422,7 @@ protected:
     // handles with a separate creation flag, because a timestamp needs a capability the
     // completion flag does not promise and the fence contract must not change to borrow it.
     std::unique_ptr<RunBoundaryMarks> boundary_marks_;
+    void stop_boundary_mark_reader() { boundary_marks_->stop_reader(); }
 
     // What this runner's finalize() observed about its own device teardown.
     // Outlives nothing: `copy_teardown_report` must be called while the runner

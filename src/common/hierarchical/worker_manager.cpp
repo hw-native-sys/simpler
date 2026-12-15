@@ -341,6 +341,7 @@ LocalMailboxEndpoint::LocalMailboxEndpoint(
     // publishes, and the run it names waits for a set without holding a frame.
     entries_.resize(mailbox_run_entry_count(granted_sets));
     request_frames_.resize(MAILBOX_REQUEST_FRAMES);
+    prepared_chip_groups_.resize(granted_sets);
     // Every entry starts free and at an even generation, so a reference from a
     // previous mapping of this region is refused rather than matched.
     for (size_t index = 0; index < entries_.size(); ++index) {
@@ -1246,14 +1247,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     }
 
 #if SIMPLER_HOST_STRACE
-    std::optional<simpler::host_trace::SpanScope> frame_submit_trace;
-    if (simpler::host_trace::enabled()) {
-        frame_submit_trace.emplace(
-            simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::FrameSubmit), state.run_id,
-            trace_callable_hash(ring, dispatch.task_slot), 0,
-            trace_dispatch_attrs(state.run_id, dispatch, caps_, "worker")
-        );
-    }
+    const int64_t trace_start_ns = simpler::host_trace::enabled() ? simpler::host_trace::now_ns() : 0;
 #endif
 
     // Linearize task-frame publication against base-frame controls. The
@@ -1336,8 +1330,18 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     store_entry_i32(&entry->state, static_cast<int32_t>(MailboxState::IDLE));
 
     // The frame carries the payload and the header that binds it to the entry.
-    uint64_t reserved_callable = 0;
-    std::memcpy(frame + MAILBOX_OFF_CALLABLE, &reserved_callable, sizeof(reserved_callable));
+    const uint64_t frame_generation = next_frame_generation_++;
+    const uint64_t prepared_group_id = slot_id < prepared_chip_groups_.size() ? state.prepared_chip_group_id : 0;
+    uint64_t prepared_group_wire = prepared_group_id;
+    if (prepared_group_id != 0) {
+        auto &cached = prepared_chip_groups_[slot_id];
+        if (cached.id == prepared_group_id) {
+            prepared_group_wire |= MAILBOX_PREPARED_CHIP_GROUP_REFERENCE;
+        } else {
+            cached = {0, frame_generation};
+        }
+    }
+    std::memcpy(frame + MAILBOX_OFF_CALLABLE, &prepared_group_wire, sizeof(prepared_group_wire));
     std::memcpy(frame + MAILBOX_OFF_CONFIG, &state.config, sizeof(CallConfig));
     std::memcpy(frame + MAILBOX_OFF_PIPELINE_LEASE, &state.pipeline_lease, sizeof(PipelineSlotLease));
     std::memcpy(
@@ -1348,9 +1352,18 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     // The versioned, length-prefixed Tensor blob (the L3->L2 wire; the child
     // materializes it to a ChipTensor blob before run).
     uint8_t *blob = reinterpret_cast<uint8_t *>(frame + MAILBOX_OFF_TASK_ARGS_BLOB);
-    write_blob(blob, a);
+    const bool prepared_reference = (prepared_group_wire & MAILBOX_PREPARED_CHIP_GROUP_REFERENCE) != 0;
+    if (!prepared_reference) write_blob(blob, a);
+#if SIMPLER_HOST_STRACE
+    const uint64_t trace_hash = trace_start_ns != 0 ? trace_callable_hash(ring, dispatch.task_slot) : 0;
+    std::string trace_attributes;
+    if (trace_start_ns != 0) {
+        trace_attributes = trace_dispatch_attrs(state.run_id, dispatch, caps_, "worker") +
+                           " prepared_chip_group=" + std::to_string(prepared_group_id) +
+                           " prepared_reference=" + (prepared_reference ? "1" : "0");
+    }
+#endif
 
-    const uint64_t frame_generation = next_frame_generation_++;
     const uint64_t entry_index_wire = static_cast<uint64_t>(entry_index);
     std::memcpy(frame + MAILBOX_OFF_FRAME_ENTRY_INDEX, &entry_index_wire, sizeof(entry_index_wire));
     std::memcpy(frame + MAILBOX_OFF_FRAME_ENTRY_GENERATION, &entry_generation, sizeof(entry_generation));
@@ -1363,6 +1376,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     record.slot_id = slot_id;
     record.generation = state.pipeline_lease.generation;
     record.group_size = group_size;
+    record.prepared_chip_group_id = prepared_group_id;
     record.request_frame = frame_index;
     record.request_frame_generation = frame_generation;
     record.entry_generation = entry_generation;
@@ -1377,6 +1391,14 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
             MailboxState::PREPARE_READY :
             (dispatch.active_prepare ? MailboxState::ACTIVE_PREPARE_READY : MailboxState::TASK_READY);
     write_mailbox_state(initial_state, frame);
+#if SIMPLER_HOST_STRACE
+    if (trace_start_ns != 0) {
+        simpler::host_trace::emit(
+            simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::FrameSubmit), state.run_id, trace_hash,
+            0, trace_start_ns, simpler::host_trace::now_ns() - trace_start_ns, trace_attributes.c_str()
+        );
+    }
+#endif
 }
 
 bool LocalMailboxEndpoint::entry_identity_matches(const EntryRecord &record, const MailboxRunEntry *entry) const {
@@ -1688,6 +1710,16 @@ bool LocalMailboxEndpoint::poll_progress(WorkerEndpointProgress &progress) {
             progress.kind = WorkerProgressKind::COMPLETED;
             progress.dispatch = record.dispatch;
             progress.completion = terminal_completion(record, entry, state);
+            if (record.prepared_chip_group_id != 0) {
+                auto &cached = prepared_chip_groups_[record.slot_id];
+                if (progress.completion.outcome != EndpointOutcome::SUCCESS &&
+                    cached.id == record.prepared_chip_group_id) {
+                    cached.id = 0;
+                } else if (progress.completion.outcome == EndpointOutcome::SUCCESS &&
+                           cached.frame_generation == record.request_frame_generation) {
+                    cached.id = record.prepared_chip_group_id;
+                }
+            }
             release_entry_locked(index);
             poll_cursor_ = (index + 1) % entry_count;
             return true;

@@ -59,6 +59,39 @@ acquire_hbg_urma_run(void *handle, const uint64_t *scalars, int32_t count, UrmaR
 }
 
 namespace native_admission_test {
+TEST_F(NativeAdmissionTest, StagingWritableMetadataPreservesResidentCalendarGeneration) {
+    Runner runner;
+    const auto generation = runner.resident_calendar_generation();
+    unsigned char source[64]{};
+    unsigned char target[64]{};
+    const HostMetadataRegion reset{target, source, sizeof(source)};
+
+    runner.configure_arena_initialization(0, false);
+    ASSERT_EQ(runner.stage_launch_metadata(0, &reset, 1), 0);
+    EXPECT_EQ(runner.resident_calendar_generation(), generation);
+
+    runner.invalidate_arena_initialization();
+    EXPECT_NE(runner.resident_calendar_generation(), generation);
+}
+
+TEST_F(NativeAdmissionTest, DomainReleaseInvalidatesResidentCalendarGeneration) {
+    Runner runner;
+    uint64_t buffer[8]{};
+    const CallerDeviceBuffers::Span domain_span{reinterpret_cast<uint64_t>(buffer), sizeof(buffer)};
+    constexpr uint64_t session = 1;
+    constexpr uint64_t allocation = 2;
+
+    ASSERT_TRUE(runner.register_domain_buffer_owner(session, allocation, &domain_span, 1));
+    const auto generation = runner.resident_calendar_generation();
+
+    ASSERT_EQ(
+        runner.start_domain_buffer_release(session, allocation), CallerDeviceBuffers::DomainReleaseStartStatus::Reserved
+    );
+    EXPECT_NE(runner.resident_calendar_generation(), generation);
+    ASSERT_TRUE(runner.finish_domain_buffer_release(session, allocation, SIMPLER_DOMAIN_RELEASE_CONFIRMED));
+    EXPECT_FALSE(runner.owns_calendar_tensor(domain_span.addr, domain_span.bytes));
+}
+
 TEST_F(NativeAdmissionTest, ExternalImageIsCopiedAfterOwnedPacketStaging) {
     Runner runner;
     unsigned char external[64]{};

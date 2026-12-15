@@ -41,6 +41,13 @@ enum class SchedulerStorageKind { Execution, Profiling };
 enum class CalendarFeedbackMode { Synchronous, Background, Disabled };
 enum class CalendarPgoMode : int32_t { Default = 0, GraphOnly = 1, Disabled = 2 };
 
+class PreparedRunResources;
+
+struct ResidentCalendarLease {
+    std::shared_ptr<const PreparedRunResources> resources;
+    bool available{false};
+};
+
 inline constexpr bool is_valid_calendar_pgo_mode(int32_t mode) noexcept {
     return mode >= static_cast<int32_t>(CalendarPgoMode::Default) &&
            mode <= static_cast<int32_t>(CalendarPgoMode::Disabled);
@@ -342,6 +349,17 @@ public:
     CalendarPgoMode calendar_pgo_mode() const { return calendar_pgo_mode_; }
 
     UrmaRunLease urma;
+
+    // Zero excludes transports and submissions that cannot retain an exclusive image.
+    uint64_t resident_calendar_generation{0};
+    int32_t resident_calendar_aicpu_threads{0};
+    bool (*owns_resident_calendar_span)(void *, uint64_t, uint64_t){nullptr};
+    mutable std::shared_ptr<ResidentCalendarLease> resident_calendar;
+    mutable bool reuse_resident_calendar{false};
+
+    bool owns_calendar_span(uint64_t address, uint64_t bytes) const {
+        return owns_resident_calendar_span && owns_resident_calendar_span(runner_ctx_, address, bytes);
+    }
 
     bool launch_owns_execution_image() const { return ops_->launch_owns_execution_image; }
     CalendarFeedbackMode calendar_feedback_mode() const { return calendar_feedback_mode_; }

@@ -1238,6 +1238,43 @@ SubmitResult Orchestrator::submit_next_level_group(
     );
 }
 
+std::shared_ptr<PreparedChipGroup> Orchestrator::prepare_chip_group(
+    const CallableIdentity &callable, const std::vector<TaskArgs> &args, const std::vector<int32_t> &workers,
+    const std::vector<std::vector<int32_t>> &eligible_workers
+) {
+    if (callable.kind != CallableKind::CHIP_CALLABLE || callable.target_namespace != TargetNamespace::LOCAL_CHIP ||
+        args.size() < 2)
+        return {};
+    for (const auto &member : args) {
+        if (member.explicit_dep_count() != 0 || !member.ccu_bindings().empty()) return {};
+        for (int32_t i = 0; i < member.tensor_count(); ++i) {
+            const auto &buffer = member.tensor(i).buffer;
+            const auto backend = static_cast<BackendKind>(buffer.backend_kind);
+            if (member.transfer(i) != TensorTransfer::NONE ||
+                static_cast<AddressSpace>(buffer.address_space) != AddressSpace::DEVICE ||
+                (backend != BackendKind::DEVICE_MALLOC && backend != BackendKind::VMM_WINDOW))
+                return {};
+        }
+    }
+    (void)current_building_run();
+    validate_worker_eligibility(WorkerType::NEXT_LEVEL, args.size(), workers, eligible_workers);
+    validate_submit_args(args);
+    if (next_prepared_chip_group_id_ == MAILBOX_PREPARED_CHIP_GROUP_REFERENCE) return {};
+    auto group = std::make_shared<PreparedChipGroup>();
+    group->owner_ = this;
+    group->callable_ = callable;
+    group->args_ = args;
+    group->workers_ = workers;
+    group->id_ = next_prepared_chip_group_id_++;
+    return group;
+}
+
+SubmitResult Orchestrator::submit_prepared_chip_group(const PreparedChipGroup &group, const CallConfig &config) {
+    if (group.owner_ != this || group.id_ == 0) throw std::invalid_argument("invalid prepared chip group owner");
+    const uint64_t id = !config.diagnostics_any() && !config.output_prefix_set() ? group.id_ : 0;
+    return submit_impl(WorkerType::NEXT_LEVEL, group.callable_, config, group.args_, group.workers_, {}, {}, {}, id);
+}
+
 SubmitResult Orchestrator::submit_sub(
     const CallableIdentity &callable, const TaskArgs &args, std::optional<int32_t> worker_id,
     std::shared_ptr<TaskCompletion> completion
@@ -1260,7 +1297,8 @@ SubmitResult Orchestrator::submit_sub_group(const CallableIdentity &callable, co
 SubmitResult Orchestrator::submit_impl(
     WorkerType worker_type, const CallableIdentity &callable, const CallConfig &config, std::vector<TaskArgs> args_list,
     std::vector<int32_t> target_worker_ids, std::vector<std::vector<int32_t>> eligible_worker_ids,
-    std::vector<RemoteTaskArgsSidecar> remote_sidecars, std::shared_ptr<TaskCompletion> completion
+    std::vector<RemoteTaskArgsSidecar> remote_sidecars, std::shared_ptr<TaskCompletion> completion,
+    uint64_t prepared_chip_group_id
 ) {
     auto run = current_building_run();
     if (args_list.empty()) throw std::invalid_argument("Orchestrator: args_list must not be empty");
@@ -1279,7 +1317,7 @@ SubmitResult Orchestrator::submit_impl(
     try {
         return build_task_slot(
             run, worker_type, callable, config, std::move(args_list), std::move(target_worker_ids),
-            std::move(remote_sidecars), completion
+            std::move(remote_sidecars), completion, prepared_chip_group_id
         );
     } catch (...) {
         auto error = std::current_exception();
@@ -1295,7 +1333,8 @@ SubmitResult Orchestrator::submit_impl(
 SubmitResult Orchestrator::build_task_slot(
     const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
     const CallConfig &config, std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids,
-    std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion
+    std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion,
+    uint64_t prepared_chip_group_id
 ) {
     if (completion) request_run_observation(run);
 
@@ -1367,6 +1406,7 @@ SubmitResult Orchestrator::build_task_slot(
     s.worker_type = worker_type;
     s.callable = callable;
     s.config = config;
+    s.prepared_chip_group_id = prepared_chip_group_id;
     // --- Step 2: Walk tags → tensormap.lookup (deps) + tensormap.insert
     // (outputs). Must happen before we move args_list into the slot because
     // infer_deps reads tensor data pointers and tags from it.

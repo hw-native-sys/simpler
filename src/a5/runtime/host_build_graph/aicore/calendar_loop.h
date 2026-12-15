@@ -89,6 +89,10 @@ inline __aicore__ void percounter_calendar_add(uint64_t address) {
     if (address != 0) percounter_soc_sram_increment(address);
 }
 
+inline __aicore__ uint32_t percounter_step_threshold(const LaneConfig &cfg, uint64_t target) {
+    return static_cast<uint32_t>(target) + static_cast<uint32_t>(target >> 32) * cfg.calendar_iteration;
+}
+
 static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calendar_seal(
     const LaneConfig &cfg, const __gm__ CalendarExecutionExtra *extra, __gm__ CalendarTiming *sample, uint64_t entry,
     bool barrier_only, bool *deferred
@@ -336,8 +340,9 @@ inline __aicore__ CompletionPollState percounter_calendar_poll_completion(
     const uint64_t tag = command & CALENDAR_WAIT_TAG_MASK;
     auto *counter = reinterpret_cast<__gm__ volatile uint32_t *>(command & ~CALENDAR_WAIT_TAG_MASK);
     if (tag == CALENDAR_WAIT_NOTIFY)
-        return (percounter_soc_sram_read(*counter) & CALENDAR_COUNT_MASK) >= target ? CompletionPollState::READY :
-                                                                                      CompletionPollState::PENDING;
+        return (percounter_soc_sram_read(*counter) & CALENDAR_COUNT_MASK) >= percounter_step_threshold(cfg, target) ?
+                   CompletionPollState::READY :
+                   CompletionPollState::PENDING;
     const uint32_t task = static_cast<uint32_t>(target >> 32);
     const uint32_t bit_index = static_cast<uint8_t>(target >> 24);
     if (tag != CALENDAR_WAIT_DEFER || task >= cfg.task_count || bit_index < 24 || bit_index >= 32) {
@@ -362,7 +367,7 @@ inline __aicore__ bool percounter_calendar_wait_list(
         const uint64_t tag = command & CALENDAR_WAIT_TAG_MASK;
         const uint64_t address = command & ~CALENDAR_WAIT_TAG_MASK;
         if (tag == CALENDAR_WAIT_NOTIFY) {
-            if (!percounter_calendar_wait_threshold(cfg, address, static_cast<uint32_t>(target), retry_cycles))
+            if (!percounter_calendar_wait_threshold(cfg, address, percounter_step_threshold(cfg, target), retry_cycles))
                 return false;
         } else if (tag == CALENDAR_WAIT_DEFER) {
             const uint32_t task = static_cast<uint32_t>(target >> 32);
@@ -399,9 +404,11 @@ inline __aicore__ bool percounter_calendar_wait_fused_fanin(
         return false;
     }
 
-    if (count == 0) return percounter_calendar_wait_threshold(cfg, address, target, retry_cycles);
+    const uint32_t absolute_target = target * (cfg.calendar_iteration + 1);
+    if (count == 0) return percounter_calendar_wait_threshold(cfg, address, absolute_target, retry_cycles);
 
-    if constexpr (!CheckDefer) return percounter_calendar_wait_threshold<true>(cfg, address, target, retry_cycles);
+    if constexpr (!CheckDefer)
+        return percounter_calendar_wait_threshold<true>(cfg, address, absolute_target, retry_cycles);
 
     // A helper services deferred completion for its assigned producer.
     const auto *member = waits + 1 + begin;
@@ -435,7 +442,8 @@ inline __aicore__ bool percounter_calendar_wait_fanin(
         return percounter_calendar_wait_fused_fanin<CheckDefer>(
             cfg, waits, address, target, begin, count, entry, retry_cycles
         );
-    if (count > CALENDAR_FANIN_TASKS_PER_LANE || begin > target || count > target - begin ||
+    const uint32_t relative_target = static_cast<uint32_t>(target);
+    if (count > CALENDAR_FANIN_TASKS_PER_LANE || begin > relative_target || count > relative_target - begin ||
         tag != CALENDAR_WAIT_NOTIFY) {
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, percounter_order_task_id(entry));
         return false;
@@ -472,7 +480,7 @@ inline __aicore__ bool percounter_calendar_wait_fanin(
             failed)
             return false;
     }
-    return percounter_calendar_wait_threshold(cfg, address, static_cast<uint32_t>(target), retry_cycles);
+    return percounter_calendar_wait_threshold(cfg, address, percounter_step_threshold(cfg, target), retry_cycles);
 }
 
 inline __aicore__ bool percounter_calendar_wait_exit(
@@ -575,7 +583,8 @@ inline __aicore__ bool percounter_advance_calendar_barrier(
 #if defined(__CPU_SIM)
     if (kind == CalendarBarrierKind::Mix || kind == CalendarBarrierKind::Cube || kind == CalendarBarrierKind::Vector) {
         auto &arrivals = cfg.counters[task_id].calendar_barrier_sim_entered;
-        const uint32_t expected = kind == CalendarBarrierKind::Mix ? blocks * PLATFORM_CORES_PER_BLOCKDIM : blocks;
+        const uint64_t members = kind == CalendarBarrierKind::Mix ? blocks * PLATFORM_CORES_PER_BLOCKDIM : blocks;
+        const uint64_t expected = members * (cfg.calendar_iteration + 1);
         percounter_gm_fetch_add(arrivals, uint64_t{1});
         return percounter_calendar_wait(cfg, [&]() __aicore__ {
             return percounter_gm_read(arrivals) == expected;
@@ -807,13 +816,16 @@ percounter_calendar_wait_cluster_input(const LaneConfig &cfg, WaitTable wait_tab
     const uint64_t command = wait->read_cmd;
     const uint64_t target = wait->target;
     auto *summary = reinterpret_cast<__gm__ volatile uint32_t *>(command & ~CALENDAR_WAIT_TAG_MASK);
-    const uint32_t threshold = static_cast<uint32_t>(target);
+    const uint32_t credits = static_cast<uint32_t>(target);
+    const uint64_t tag = command & CALENDAR_WAIT_TAG_MASK;
+    const uint32_t threshold = tag == CALENDAR_WAIT_FUSED_FANIN ? credits * (cfg.calendar_iteration + 1) :
+                                                                  percounter_step_threshold(cfg, target);
     if constexpr (Summarized) {
-        const uint64_t tag = command & CALENDAR_WAIT_TAG_MASK;
         const uint32_t writers = static_cast<uint32_t>(target >> 32);
         if (summary == nullptr || threshold == 0 || threshold > CALENDAR_COUNT_MASK ||
-            (tag == CALENDAR_WAIT_FUSED_FANIN ? (writers < 2 || writers > CALENDAR_FUSED_FANIN_MAX_PRODUCERS) :
-                                                (tag != CALENDAR_WAIT_NOTIFY || writers != 0))) {
+            (tag == CALENDAR_WAIT_FUSED_FANIN ?
+                 (writers < 2 || writers > CALENDAR_FUSED_FANIN_MAX_PRODUCERS) :
+                 (tag != CALENDAR_WAIT_NOTIFY || (writers != 0 && writers != credits)))) {
             percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, percounter_order_task_id(entry));
             return false;
         }
@@ -917,6 +929,7 @@ struct CalendarSyncState {
     uint64_t boundary_credit{0};
 #if defined(__CPU_SIM)
     uint32_t participants{0};
+    uint32_t prior_rounds{0};
     __gm__ uint64_t *arrivals{nullptr};
     __gm__ uint64_t *graph_ready_waits{nullptr};
 #endif
@@ -943,7 +956,7 @@ struct CalendarSyncState {
     inline __aicore__ bool acquire(const LaneConfig &cfg, bool fence) {
 #if defined(__CPU_SIM)
         if (!percounter_calendar_wait(cfg, [&]() __aicore__ {
-                return percounter_gm_read(arrivals[received - 1]) == participants;
+                return percounter_gm_read(arrivals[received - 1]) >= uint64_t{participants} * (prior_rounds + 1);
             }))
             return false;
 #else
@@ -1427,7 +1440,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
         return false;
     }
-    uint32_t sequence_base = 0;
+    uint32_t sequence_base = cfg.calendar_sequence_epoch;
     uint32_t phase_begin = 0;
     const bool profile_tasks =
         compact_l2 || (RecordDiagnostics && (cfg.profile != nullptr || cfg.profile_buffer != nullptr));
@@ -1513,7 +1526,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                     cfg, image, bytes, row->dispatch_and_barriers, row->wait_count, row->mix_delta
                 ))
                 return false;
-            if (calendar_row_is_graph_entry_sync(row->flags)) {
+            if (calendar_row_is_graph_entry_sync(row->flags) && cfg.calendar_iteration == 0) {
                 if (!percounter_calendar_wait_graph_ready(cfg, ++boundaries.graphs_entered, boundaries)) return false;
                 // Invalidate any Scalar DCache lines covering or prefetched past
                 // this SyncAll row before reading the newly assembled Graph segment.
@@ -1533,7 +1546,8 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 }
             }
             if (!boundaries.issued) boundaries.issue(cfg);
-            sequence_base = uint32_t{row->block_index} | (uint32_t{row->block_count} << 16);
+            sequence_base =
+                cfg.calendar_sequence_epoch + (uint32_t{row->block_index} | (uint32_t{row->block_count} << 16));
             phase_begin = i + 1;
             const bool has_successor = i + 1 < row_count && !(row->flags & CALENDAR_EXEC_NEXT_SYNC_ALL);
             bool bind_window = false;
@@ -2141,7 +2155,8 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 return false;
             }
 #if defined(__CPU_SIM)
-            const uint32_t expected = kind == CalendarBarrierKind::Mix ? blocks * PLATFORM_CORES_PER_BLOCKDIM : blocks;
+            const uint64_t members = kind == CalendarBarrierKind::Mix ? blocks * PLATFORM_CORES_PER_BLOCKDIM : blocks;
+            const uint64_t expected = members * (cfg.calendar_iteration + 1);
             if (!percounter_calendar_wait(cfg, [&]() __aicore__ {
                     return percounter_gm_read(cfg.counters[row_task_id()].calendar_barrier_sim_arrived) == expected;
                 }))
@@ -2258,21 +2273,25 @@ inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t 
     }
     const auto &lane = lanes[worker];
     CalendarSyncState boundaries{calendar->boundary_count};
-    // A single Graph still requires lane retirement credits even without a SyncAll.
-    uint64_t credit = 0;
-    if (calendar->graph_order_offset != 0) {
-        if (calendar->initial_graph_invocation != 0) boundaries.graphs_entered = 1;
-        credit = percounter_soc_sram_add_address(calendar->progress_notify);
-        if (worker + 1 == workers) boundaries.boundary_credit = credit;
+    const bool replay = calendar->replay_steps > 1;
+    CalendarSyncState step_gate{1};
+    const uint64_t credit = percounter_soc_sram_add_address(calendar->progress_notify);
+    if (worker + 1 == workers) {
+        if (calendar->graph_order_offset != 0) boundaries.boundary_credit = credit;
+        if (replay) step_gate.boundary_credit = credit;
     }
 #if defined(__CPU_SIM)
     boundaries.participants = workers;
     boundaries.arrivals = const_cast<__gm__ uint64_t *>(
-        percounter_calendar_table<uint64_t>(image, bytes, calendar->boundary_arrivals_offset, boundaries.count)
+        percounter_calendar_table<uint64_t>(image, bytes, calendar->boundary_arrivals_offset, boundaries.count + replay)
     );
-    if (boundaries.count != 0 && boundaries.arrivals == nullptr) {
+    if ((boundaries.count != 0 || replay) && boundaries.arrivals == nullptr) {
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
         return;
+    }
+    if (replay) {
+        step_gate.arrivals = boundaries.arrivals + boundaries.count;
+        step_gate.participants = workers;
     }
 #endif
     const bool diagnostics = lane.diagnostics_offset != 0 || cfg.pmu_reg_base != 0 ||
@@ -2306,7 +2325,23 @@ inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t 
     };
     const bool defer = calendar->has_deferred_tasks != 0;
     if (!defer) percounter_ssbuf_store_field(&cfg.lane_context->global.async_present, uint32_t{0});
-    if ((defer ? execute(std::true_type{}) : execute(std::false_type{})) && credit != 0) {
+    for (uint32_t step = 0; step < calendar->replay_steps; ++step) {
+        cfg.calendar_iteration = step;
+        cfg.calendar_sequence_epoch = step * calendar->replay_sequence_stride;
+        boundaries.received = 0;
+        boundaries.graphs_entered = calendar->initial_graph_invocation != 0;
+#if defined(__CPU_SIM)
+        boundaries.prior_rounds = step;
+        step_gate.prior_rounds = step;
+#endif
+        if (!(defer ? execute(std::true_type{}) : execute(std::false_type{}))) return;
+        if (step + 1 == calendar->replay_steps) break;
+        step_gate.received = 0;
+        step_gate.issue(cfg);
+        ++step_gate.received;
+        if (!step_gate.acquire(cfg, true)) return;
+    }
+    if (credit != 0) {
         percounter_memory_barrier();
         percounter_calendar_add(credit);
     }

@@ -110,7 +110,13 @@ struct CalendarRangeHeader {
     uint32_t initial_graph_invocation{0};  // 1-based Graph invocation at Phase 0, or 0 when Phase 0 is ordinary.
     uint32_t bootstrap_lane_cut{0};        // Initial lane cut embedded within [0, source_bytes), or 0.
     uint64_t progress_notify{0};
+    uint32_t replay_steps{1};
+    uint32_t replay_sequence_stride{0};
 };
+
+inline constexpr uint64_t calendar_progress_target(const CalendarRangeHeader &header) {
+    return header.worker_count + uint64_t{header.replay_steps} * header.boundary_count + header.replay_steps - 1;
+}
 
 struct CalendarRange {
     uint32_t rows_offset;
@@ -450,7 +456,7 @@ struct CalendarDispatchPatch {
     uint32_t dispatch_replica_stride;
 };
 
-static_assert(sizeof(CalendarRangeHeader) == 88);
+static_assert(sizeof(CalendarRangeHeader) == 96);
 static_assert(std::is_trivially_copyable_v<CalendarRangeHeader> && std::is_standard_layout_v<CalendarRangeHeader>);
 static_assert(sizeof(CalendarRange) == 36);
 static_assert(sizeof(CalendarLane) == 32);

@@ -103,7 +103,7 @@ bool mailbox_compare_exchange_state(char *frame, MailboxState expected, MailboxS
 static constexpr size_t MAILBOX_FRAME_SIZE = 65536;
 static constexpr size_t MAILBOX_CONTROL_FRAME = 0;
 static constexpr size_t MAILBOX_FIRST_TASK_FRAME = 1;
-static constexpr uint32_t MAILBOX_TASK_PROTOCOL_VERSION = 10;
+static constexpr uint32_t MAILBOX_TASK_PROTOCOL_VERSION = 11;
 
 // Error message region. 256 B of headroom is enough for
 // `<ExceptionType>: <short message>` produced by the child-side Python loops;
@@ -264,6 +264,7 @@ static constexpr size_t MAILBOX_SIZE = mailbox_size(MAILBOX_DEFAULT_GRANTED_SETS
 static constexpr ptrdiff_t MAILBOX_OFF_STATE = 0;
 static constexpr ptrdiff_t MAILBOX_OFF_ERROR = 4;
 static constexpr ptrdiff_t MAILBOX_OFF_CALLABLE = 8;  // also: control sub-command (uint64)
+static constexpr uint64_t MAILBOX_PREPARED_CHIP_GROUP_REFERENCE = uint64_t{1} << 63;
 static constexpr ptrdiff_t MAILBOX_OFF_CONFIG = 16;
 static constexpr ptrdiff_t MAILBOX_OFF_PIPELINE_LEASE =
     (MAILBOX_OFF_CONFIG + static_cast<ptrdiff_t>(sizeof(CallConfig)) + 7) & ~ptrdiff_t{7};
@@ -815,6 +816,7 @@ private:
         uint64_t slot_id{0};
         uint64_t generation{0};
         uint64_t group_size{0};
+        uint64_t prepared_chip_group_id{0};
         // Which request frame carried this run's payload, and that frame's
         // generation. The parent reclaims the frame when the child echoes the
         // generation back, which is a level rather than a pulse — so an
@@ -827,6 +829,11 @@ private:
     };
     static constexpr size_t kNoRequestFrame = static_cast<size_t>(-1);
     std::vector<EntryRecord> entries_;
+    struct PreparedChipGroupSlot {
+        uint64_t id{0};
+        uint64_t frame_generation{0};
+    };
+    std::vector<PreparedChipGroupSlot> prepared_chip_groups_;
 
     /** Per request frame: whether the parent still owns it, and its generation. */
     struct RequestFrameRecord {

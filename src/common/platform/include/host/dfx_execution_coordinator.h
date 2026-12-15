@@ -36,7 +36,7 @@ public:
     ~ExecutionCoordinator() { stop(); }
 
     bool start(void *device, Copy up, Copy down, const ThreadFactory &thread_factory) {
-        const std::lock_guard<std::mutex> lifecycle(lifecycle_mu_);
+        const std::scoped_lock<std::mutex> lifecycle(lifecycle_mu_);
         if (reader_.joinable()) return true;
         shared_ = {};
         reader_service_.reset_transport();
@@ -44,7 +44,7 @@ public:
         device_ = device != nullptr ? device : &shared_;
         up_ = std::move(up);
         down_ = std::move(down);
-        const std::lock_guard<std::mutex> lock(mu_);
+        const std::scoped_lock<std::mutex> lock(mu_);
         stopping_ = false;
         error_ = nullptr;
         publication_error_ = nullptr;
@@ -69,7 +69,7 @@ public:
 
     // The caller proved that this recording cannot have submitted any work.
     void cancel(uint64_t key) {
-        const std::lock_guard<std::mutex> lock(mu_);
+        const std::scoped_lock<std::mutex> lock(mu_);
         const auto found = recordings_.find(key);
         if (found != recordings_.end() && !found->second.pending) {
             recordings_.erase(found);
@@ -80,7 +80,7 @@ public:
     // A failed device fence may leave a late producer. Retain the routing
     // entry until shutdown so its END can still be acknowledged safely.
     void abandon(uint64_t key) {
-        const std::lock_guard<std::mutex> lock(mu_);
+        const std::scoped_lock<std::mutex> lock(mu_);
         const auto found = recordings_.find(key);
         if (found == recordings_.end()) return;
         found->second.discard = true;
@@ -111,14 +111,14 @@ public:
     }
 
     const char *error() const {
-        const std::lock_guard<std::mutex> lock(mu_);
+        const std::scoped_lock<std::mutex> lock(mu_);
         return error_ ? error_ : publication_error_;
     }
 
     void stop() {
-        const std::lock_guard<std::mutex> lifecycle(lifecycle_mu_);
+        const std::scoped_lock<std::mutex> lifecycle(lifecycle_mu_);
         {
-            const std::lock_guard<std::mutex> lock(mu_);
+            const std::scoped_lock<std::mutex> lock(mu_);
             stopping_ = true;
             running_ = false;
             ready_.notify_all();
@@ -130,7 +130,7 @@ public:
 
     void forget_transport() {
         stop();
-        const std::lock_guard<std::mutex> lock(mu_);
+        const std::scoped_lock<std::mutex> lock(mu_);
         device_ = nullptr;
         up_ = {};
         down_ = {};
@@ -165,7 +165,7 @@ private:
     };
 
     bool register_recording(uint64_t key, uint32_t features, Publisher &&publish) {
-        const std::lock_guard<std::mutex> lock(mu_);
+        const std::scoped_lock<std::mutex> lock(mu_);
         if (!running_ || stopping_ || error_ || !ExecutionService::is_recording_key(key) || features == 0 ||
             (features & ~DFX_EXECUTION_FEATURE_MASK) != 0)
             return false;
@@ -227,7 +227,7 @@ private:
     }
 
     Admission accept(const DfxExecutionEndRecord &end) {
-        const std::lock_guard<std::mutex> lock(mu_);
+        const std::scoped_lock<std::mutex> lock(mu_);
         if (error_ || stopping_) return Admission::Invalid;
         const auto found = recordings_.find(end.recording_key);
         if (found == recordings_.end() || end.enabled_features != found->second.enabled) return Admission::Invalid;

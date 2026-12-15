@@ -11,10 +11,14 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -46,13 +50,11 @@
  * event's completion first, bounded by the caller's timeout, and then retrieves. A failure at
  * either step is unavailable with that rc.
  *
- * The completion step is a host call that blocks the host, and it is taken under this object's
- * mutex, so it can delay another position's record. What it does not do is reach a stream: it is
- * per event rather than a stream drain, and it queues nothing, so no device ordering edge exists
- * because of it. `read()` is called at a run's finalize, once that run's own completion has been
- * established.
+ * After production completion, retirement hands the execution's recording to a reader. The
+ * reader holds its event bank across SDK calls while the other bank can record a successor.
+ * When both banks are occupied, the new invocation's passive mark is unavailable.
  *
- * **Ownership is per slot for the runner's life, not per run.** A queued record names its event and
+ * **Each slot has two event banks for the runner's life.** A queued record names its event and
  * the API documents no guarantee that a *failed* record was not queued, so an event is never
  * destroyed per run. It is destroyed at teardown, and only once the streams that recorded it are
  * proven retired — a run stream whose own destroy failed is kept by `RunStreamPair` because it may
@@ -94,18 +96,54 @@ public:
         bool available{false};
     };
 
-    using Recording = std::array<Mark, static_cast<size_t>(Position::kCount)>;
+    using Marks = std::array<Mark, static_cast<size_t>(Position::kCount)>;
+    using Sink = std::function<void(const Marks &)>;
+    using ThreadFactory = std::function<std::thread(std::function<void()>)>;
+
+    class Recording {
+    public:
+        Recording() = default;
+        Recording(const Recording &) = delete;
+        Recording &operator=(const Recording &) = delete;
+        Recording(Recording &&other) noexcept { *this = std::move(other); }
+        Recording &operator=(Recording &&other) noexcept {
+            if (this != &other) {
+                bank = std::exchange(other.bank, std::nullopt);
+                marks = std::exchange(other.marks, {});
+            }
+            return *this;
+        }
+
+    private:
+        friend class RunBoundaryMarks;
+        std::optional<size_t> bank;
+        Marks marks{};
+    };
 
     explicit RunBoundaryMarks(DeviceEventOps ops) :
         ops_(std::move(ops)) {}
 
+    ~RunBoundaryMarks() { stop_reader(); }
+
     int record(Position position, uint32_t slot, Recording &recording, void *stream) {
         const size_t index = static_cast<size_t>(position);
-        if (slot >= slots_.size() || index >= recording.size()) return PTO_RUNTIME_ERR_INTERNAL;
+        if (slot >= slots_.size() || index >= recording.marks.size()) return PTO_RUNTIME_ERR_INTERNAL;
         std::lock_guard<std::mutex> lock(mutex_);
-        auto &state = slots_[slot].positions[index];
-        Mark &mark = recording[index];
+        auto &banks = slots_[slot];
+        Mark &mark = recording.marks[index];
         mark = {};
+        if (!recording.bank) {
+            const auto free = std::find_if(banks.begin(), banks.end(), [](const Bank &bank) {
+                return bank.phase == Phase::Idle;
+            });
+            if (free == banks.end()) {
+                mark.rc = PTO_RUNTIME_ERR_INVALID_STATE;
+                return mark.rc;
+            }
+            recording.bank = static_cast<size_t>(free - banks.begin());
+            free->phase = Phase::Recording;
+        }
+        auto &state = banks[*recording.bank].positions[index];
         if (state.event == nullptr) {
             mark.rc = ops_.create(&state.event);
             if (mark.rc != 0) {
@@ -119,33 +157,54 @@ public:
         return mark.rc;
     }
 
-    /** Called after completion and before releasing the slot. Repeated reads use this execution's answer. */
-    Mark read(Position position, uint32_t slot, Recording &recording, int timeout_ms) {
-        const size_t index = static_cast<size_t>(position);
-        if (slot >= slots_.size() || index >= recording.size()) return {};
-        std::lock_guard<std::mutex> lock(mutex_);
-        Mark &mark = recording[index];
-        if (mark.available || mark.rc != 0) return mark;
+    /** Consume the completed invocation's recording before yielding its pipeline slot. */
+    void collect(uint32_t slot, Recording &recording, int timeout_ms, Sink sink, ThreadFactory start = {}) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (slot >= slots_.size() || !recording.bank) {
+            const Marks marks = std::exchange(recording.marks, {});
+            lock.unlock();
+            sink(marks);
+            return;
+        }
+        auto &bank = slots_[slot][*std::exchange(recording.bank, std::nullopt)];
+        bank.marks = std::exchange(recording.marks, {});
+        bank.timeout_ms = timeout_ms;
+        if (start) {
+            if (!reader_.joinable()) {
+                try {
+                    reader_ = start([this] {
+                        read_pending();
+                    });
+                } catch (...) {
+                    for (auto &mark : bank.marks)
+                        if (mark.rc == 0) mark.rc = PTO_RUNTIME_ERR_INTERNAL;
+                    const Marks marks = bank.marks;
+                    bank.phase = Phase::Idle;
+                    lock.unlock();
+                    sink(marks);
+                    return;
+                }
+            }
+            bank.sink = std::move(sink);
+            bank.phase = Phase::Queued;
+            ready_.notify_one();
+            return;
+        }
+        bank.phase = Phase::Reading;
+        lock.unlock();
+        finish_read(bank, sink);
+    }
 
-        auto &state = slots_[slot].positions[index];
-        if (state.uncertain || !state.pending || state.event == nullptr) {
-            mark.rc = PTO_RUNTIME_ERR_INVALID_STATE;
-            return mark;
+    void stop_reader() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!reader_.joinable()) return;
+            stopping_ = true;
+            ready_.notify_one();
         }
-        // The timestamp is retrievable only after this event's own completion.
-        uint64_t timestamp = 0;
-        mark.rc = ops_.synchronize(state.event, timeout_ms);
-        if (mark.rc == 0) mark.rc = ops_.read_timestamp(state.event, &timestamp);
-        if (mark.rc == 0 && timestamp <= state.last_timestamp) mark.rc = PTO_RUNTIME_ERR_INVALID_STATE;
-        if (mark.rc != 0) {
-            state.uncertain = true;
-            return mark;
-        }
-        state.pending = false;
-        state.last_timestamp = timestamp;
-        mark.timestamp = timestamp;
-        mark.available = true;
-        return mark;
+        reader_.join();
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopping_ = false;
     }
 
     /**
@@ -159,19 +218,21 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (retained_) return PTO_RUNTIME_ERR_INVALID_STATE;
         int first_error = 0;
-        for (SlotState &slot : slots_) {
-            for (PositionState &state : slot.positions) {
-                if (state.event == nullptr) continue;
-                int rc = ops_.destroy(state.event);
-                if (rc != 0) {
-                    if (first_error == 0) first_error = rc;
-                    continue;
+        if (reader_.joinable()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        for (auto &slot : slots_)
+            for (Bank &bank : slot) {
+                if (bank.phase == Phase::Queued || bank.phase == Phase::Reading) return PTO_RUNTIME_ERR_INVALID_STATE;
+                for (PositionState &state : bank.positions) {
+                    if (state.event == nullptr) continue;
+                    int rc = ops_.destroy(state.event);
+                    if (rc != 0) {
+                        if (first_error == 0) first_error = rc;
+                        continue;
+                    }
+                    state = {};
                 }
-                // A destroyed event's successor would be a new one with its own value sequence,
-                // so the attribution state goes with it.
-                state = PositionState{};
+                bank.phase = Phase::Idle;
             }
-        }
         return first_error;
     }
 
@@ -198,11 +259,8 @@ public:
     /** Forget every event after a device reset, without invoking destroy. */
     void abandon() {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (SlotState &slot : slots_) {
-            for (PositionState &state : slot.positions) {
-                state = PositionState{};
-            }
-        }
+        for (auto &slot : slots_)
+            slot = {};
         retained_ = false;
     }
 
@@ -210,11 +268,10 @@ public:
     size_t live_event_count() const {
         std::lock_guard<std::mutex> lock(mutex_);
         size_t live = 0;
-        for (const SlotState &slot : slots_) {
-            for (const PositionState &state : slot.positions) {
-                if (state.event != nullptr) ++live;
-            }
-        }
+        for (const auto &slot : slots_)
+            for (const Bank &bank : slot)
+                for (const PositionState &state : bank.positions)
+                    if (state.event != nullptr) ++live;
         return live;
     }
 
@@ -226,9 +283,77 @@ private:
         bool uncertain{false};
     };
 
-    struct SlotState {
+    enum class Phase { Idle, Recording, Queued, Reading };
+
+    struct Bank {
         std::array<PositionState, static_cast<size_t>(Position::kCount)> positions{};
+        Marks marks{};
+        Sink sink;
+        int timeout_ms{0};
+        Phase phase{Phase::Idle};
     };
+
+    using SlotState = std::array<Bank, 2>;
+
+    void read(PositionState &state, Mark &mark, int timeout_ms) {
+        if (mark.rc != 0) return;
+        if (state.uncertain || !state.pending || state.event == nullptr) {
+            mark.rc = PTO_RUNTIME_ERR_INVALID_STATE;
+            return;
+        }
+        uint64_t timestamp = 0;
+        mark.rc = ops_.synchronize(state.event, timeout_ms);
+        if (mark.rc == 0) mark.rc = ops_.read_timestamp(state.event, &timestamp);
+        if (mark.rc == 0 && timestamp <= state.last_timestamp) mark.rc = PTO_RUNTIME_ERR_INVALID_STATE;
+        if (mark.rc != 0) {
+            state.uncertain = true;
+            return;
+        }
+        state.pending = false;
+        state.last_timestamp = timestamp;
+        mark.timestamp = timestamp;
+        mark.available = true;
+    }
+
+    Bank *next_pending() {
+        for (auto &slot : slots_)
+            for (Bank &bank : slot)
+                if (bank.phase == Phase::Queued) return &bank;
+        return nullptr;
+    }
+
+    void read_pending() {
+        for (;;) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            ready_.wait(lock, [this] {
+                return stopping_ || next_pending() != nullptr;
+            });
+            Bank *bank = next_pending();
+            if (bank == nullptr) return;
+            Sink sink = std::move(bank->sink);
+            bank->phase = Phase::Reading;
+            lock.unlock();
+            finish_read(*bank, sink);
+        }
+    }
+
+    void finish_read(Bank &bank, const Sink &sink) {
+        for (size_t i = 0; i < bank.marks.size(); ++i) {
+            try {
+                read(bank.positions[i], bank.marks[i], bank.timeout_ms);
+            } catch (...) {
+                bank.positions[i].uncertain = true;
+                bank.marks[i] = {};
+            }
+        }
+        try {
+            sink(bank.marks);
+        } catch (...) {
+            // Passive timestamp delivery has no bearing on the run's outcome.
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        bank.phase = Phase::Idle;
+    }
 
 public:
     using Storage = std::vector<SlotState>;
@@ -245,11 +370,13 @@ public:
      */
     bool grant_is_replaceable() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (const SlotState &slot : slots_) {
-            for (const PositionState &state : slot.positions) {
-                if (state.event != nullptr || state.pending) return false;
+        if (reader_.joinable()) return false;
+        for (const auto &slot : slots_)
+            for (const Bank &bank : slot) {
+                if (bank.phase != Phase::Idle) return false;
+                for (const PositionState &state : bank.positions)
+                    if (state.event != nullptr || state.pending) return false;
             }
-        }
         return true;
     }
 
@@ -266,4 +393,7 @@ private:
     std::vector<SlotState> slots_ = std::vector<SlotState>(kDefaultRunResourceSets);
     bool retained_{false};
     DeviceEventOps ops_;
+    std::condition_variable ready_;
+    std::thread reader_;
+    bool stopping_{false};
 };

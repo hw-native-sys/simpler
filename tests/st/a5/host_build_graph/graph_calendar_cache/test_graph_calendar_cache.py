@@ -59,12 +59,13 @@ class _Invocation:
     graph: int = _PRIMARY_GRAPH
 
 
-def _build_callable(platform, entry="aicpu_orchestration_entry"):
+def _build_callable(platform, entry="aicpu_orchestration_entry", *, static_calendar=False):
     test_dir = Path(__file__).resolve().parent
     hbg = test_dir.parents[1] / "host_build_graph"
+    source = "static_calendar.cpp" if static_calendar else "graph_calendar_cache.cpp"
     spec = {
         "orchestration": {
-            "source": str(test_dir / "kernels/orchestration/graph_calendar_cache.cpp"),
+            "source": str(test_dir / "kernels/orchestration" / source),
             "function_name": entry,
             "signature": [D.INOUT, D.INOUT, *([D.IN] * 7)],
         },
@@ -92,7 +93,7 @@ def _build_callable(platform, entry="aicpu_orchestration_entry"):
                 "signature": [D.OUT],
             }
         )
-    return compile_chip_callable_spec(spec, platform, "host_build_graph", (__file__, platform, entry))
+    return compile_chip_callable_spec(spec, platform, "host_build_graph", (__file__, platform, entry, static_calendar))
 
 
 def _expected_output(blocks, invocation):
@@ -181,6 +182,23 @@ def calendar_worker(st_platform, st_device_ids, caplog):
         yield resources
 
 
+def test_static_calendar_reuses_only_identical_bindings(calendar_worker, st_platform, capfd, drain_host_log):
+    worker, (out_a, out_b, prefix_out) = calendar_worker
+    handle = worker.register(_build_callable(st_platform, static_calendar=True))
+    cases = (
+        (out_a, _Invocation(mark=1), _OUT_ELEMENTS, False),
+        (out_a, _Invocation(mark=1), _OUT_ELEMENTS, True),
+        (out_b, _Invocation(mark=1), _OUT_ELEMENTS, False),
+        (out_b, _Invocation(mark=2), _OUT_ELEMENTS, False),
+        (out_b, _Invocation(mark=2), _OUT_ELEMENTS // 2, False),
+        (out_b, _Invocation(mark=2), _OUT_ELEMENTS // 2, True),
+    )
+    for out, invocation, elements, reuse in cases:
+        _run(worker, handle, (out, prefix_out), invocation, tensor_elements=elements)
+        log = drain_host_log(capfd)
+        assert ("host-orch: heap_plan" not in log) == reuse, log
+
+
 def test_graph_calendar_reuses_plan_across_runs(calendar_worker, st_platform, capfd, drain_host_log):
     worker, (out_a, out_b, prefix_out) = calendar_worker
     target = _build_callable(st_platform)
@@ -219,6 +237,85 @@ def test_graph_calendar_reuses_plan_across_runs(calendar_worker, st_platform, ca
     handle = worker.register(target)
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=4))
     assert _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE") == (stored, stored)
+
+
+@pytest.mark.parametrize("disable_pgo", [False, True], ids=["pgo-on", "pgo-off"])
+def test_static_calendar_reuses_multistep_seed(st_platform, st_device_ids, caplog, capfd, drain_host_log, disable_pgo):
+    caplog.set_level(logging.INFO, logger="simpler")
+    target = _build_callable(st_platform, "aicpu_orchestration_entry_steps", static_calendar=True)
+    with _calendar_worker(st_platform, st_device_ids[0], disable_pgo=disable_pgo) as (worker, (out, other, prefix)):
+        handle = worker.register(target)
+        for buffer, steps in ((out, 8), (out, 64), (other, 64)):
+            invocation = _Invocation(mark=1, bucket=steps)
+            _run(worker, handle, (buffer, prefix), invocation)
+            cold = drain_host_log(capfd)
+            assert "reusing static Calendar seed" not in cold, cold
+            assert "reusing static range image" not in cold, cold
+
+            _run(worker, handle, (buffer, prefix), invocation)
+            warm = drain_host_log(capfd)
+            assert "reusing static Calendar seed" in warm, warm
+            assert "reusing static range image" in warm, warm
+
+
+def test_bound_calendar_invalidates_changed_bindings(st_platform, st_device_ids, caplog):
+    caplog.set_level(logging.INFO, logger="simpler")
+    target = _build_callable(st_platform, "aicpu_orchestration_entry_steps", static_calendar=True)
+    log_dir = Path(_bind_host_log_session_directory())
+    worker = Worker(
+        level=3,
+        platform=st_platform,
+        runtime="host_build_graph",
+        device_ids=st_device_ids,
+        pipeline_depth=1,
+        disable_pgo=True,
+    )
+    try:
+        handle = worker.register(target)
+        worker.init()
+        (pid,) = worker._chip_pids  # noqa: SLF001
+        child_log = log_dir / f"host.{pid}.log"
+        memory = worker.device_memory(worker_id=0)
+        host = worker.create_buffer(_OUT_ELEMENTS * 4)
+        out, other, prefix = (memory.malloc(host.nbytes) for _ in range(3))
+        sentinel = _expected_output(2, None)
+
+        def submit(orch, args, config):
+            orch.submit_next_level(handle, args, config, worker=0)
+
+        def step(buffer, mark, steps, elements):
+            invocation = _Invocation(mark=mark, bucket=steps)
+            ctypes.memmove(host.base, sentinel.data_ptr(), host.nbytes)
+            worker.copy_to(buffer, host)
+            worker.copy_to(prefix, host)
+            worker.run(submit, _graph_args((buffer, prefix), (elements,), 2, invocation))
+            worker.copy_from(host, buffer)
+            with host.host_view() as host_view:
+                output = torch.frombuffer(bytearray(host_view), dtype=torch.float32)
+            torch.testing.assert_close(output, _expected_output(2, invocation), atol=0, rtol=0)
+
+        cases = (
+            (out, 1, 8, _OUT_ELEMENTS),
+            (other, 1, 8, _OUT_ELEMENTS),
+            (other, 2, 8, _OUT_ELEMENTS),
+            (other, 2, 64, _OUT_ELEMENTS),
+            (other, 2, 64, _OUT_ELEMENTS // 2),
+        )
+        for case in cases:
+            step(*case)
+            step(*case)
+
+        scratch = memory.malloc(host.nbytes)
+        memory.free(scratch)
+        step(*cases[-1])
+    finally:
+        worker.close()
+
+    log = child_log.read_text()
+    events = re.findall(r"Device orchestration ready|reusing bound device image|reusing static range image", log)
+    assert events == ["Device orchestration ready", "reusing bound device image"] * len(cases) + [
+        "reusing static range image"
+    ], log
 
 
 def test_graph_calendar_keeps_exact_argument_lookup(calendar_worker, st_platform, capfd, drain_host_log):

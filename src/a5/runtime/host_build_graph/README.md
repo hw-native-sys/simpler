@@ -65,6 +65,56 @@ its local release when it reaches the call. The compact L2 recorder shares
 the window path with L0. Deferred tasks, full diagnostics, argument capture
 and task timing keep the ordinary row path.
 
+### Persistent steps
+
+An outer A5 HBG orchestration can call `rt_set_calendar_steps(n)` to run
+the same synchronous Calendar `n` times per launch. It supplies the
+stable tensor addresses and scalar arguments for the entire sequence.
+Carry state between steps in device tensors that remain live throughout
+the call. The AICPU assembles Graph phases ahead of START, and subsequent
+steps reuse the rows and Graph argument bindings. A hardware rendezvous
+orders each step's writes before the next step reads them.
+
+Completion targets and SSBUF tokens advance with the step. Bind checks the
+24-bit counter and 32-bit sequence capacities. Deferred completions and
+per-task diagnostic capture use the single-step path. Replay requests
+with these features fail at bind.
+
+For a distributed step that dispatches the same callable on every rank, submit
+the wave with `Orchestrator.submit_next_level_group` after forming all rank
+arguments. With local mailbox cohort preparation, the complete group can stage
+before activation. The step rendezvous in the Calendar orders work on a single
+chip. Cross-rank communication remains the responsibility of the kernels.
+
+### Static orchestration
+
+An orchestration shared object can export the function
+`extern "C" bool aicpu_orchestration_static_calendar()` and return `true` to
+reuse its recorded tasks and Graph definitions on a persistent worker. This
+declaration applies to every entry in the shared object. The orchestration
+must be a pure function of the device tensor views, scalar arguments, and
+launch geometry.
+
+The cache holds one recording per pipeline slot. A hit requires the same
+registered callable, buffer addresses and sizes, view shapes and strides,
+element offsets and types, scalar bits, worker count, and workspace sizes.
+Device tensors must remain live during each call. Tensor contents may change
+between executions. Host transfers and diagnostics that record the graph
+or its tasks run fresh orchestration.
+
+The recording retains one unmeasured seed per phase while its topology, policy,
+membership, dependencies, and step count agree. A measured winning schedule
+takes priority and replaces the range image when the selected plan changes.
+
+An exclusive Program slot can retain the bound image after a successful run of
+an ordinary synchronous Calendar with tracked device allocations. Reuse keeps
+the task image, scheduler tables, argument replicas, workspace and completion
+counter lease live. Each use publishes fresh execution state and gets its own
+completion evidence. The context invalidates the image on allocation or domain
+release, callable retirement, and device reset. The step count must come from
+the recorded tensor descriptors or scalar arguments under the same static
+orchestration contract.
+
 ### Graph boundaries
 
 Graph invocations execute serially. The Host places external producers before

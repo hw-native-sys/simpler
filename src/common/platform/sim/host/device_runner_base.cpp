@@ -557,6 +557,7 @@ int SimDeviceRunnerBase::free_caller_buffer(void *dev_ptr) {
         return PTO_RUNTIME_ERR_INVALID_STATE;
     }
     free_tensor(dev_ptr);
+    resident_calendar_generation_.fetch_add(1, std::memory_order_release);
     return 0;
 }
 
@@ -968,6 +969,8 @@ int SimDeviceRunnerBase::record_host_orch_callable(
 }
 
 int SimDeviceRunnerBase::unregister_callable(int32_t callable_id) {
+    for (auto &scratch : orchestration_scratch_)
+        scratch.reset();
     auto it = callables_.find(callable_id);
     if (it == callables_.end()) {
         return 0;
@@ -992,7 +995,7 @@ std::shared_ptr<void> SimDeviceRunnerBase::acquire_callable_host_state(
 ) {
     const bool is_calendar_cache = kind == CallableHostStateKind::CalendarCache;
     if (is_calendar_cache && calendar_pgo_disabled_) return {};
-    const std::lock_guard<std::mutex> lock(callable_registration_mu_);
+    const std::scoped_lock<std::mutex> lock(callable_registration_mu_);
     auto it = callables_.find(callable_id);
     if (it == callables_.end() || it->second.host_dlopen_handle == nullptr) return {};
     if (is_calendar_cache && it->second.calendar_pgo_disabled) return {};

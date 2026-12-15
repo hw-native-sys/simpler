@@ -442,6 +442,7 @@ inline void bind_worker(nb::module_ &m) {
     // Bound as `_Orchestrator` because the Python user-facing `Orchestrator`
     // wrapper (simpler.orchestrator.Orchestrator) holds a borrowed reference
     // to this C++ type.
+    nb::class_<PreparedChipGroup>(m, "_PreparedChipGroup");
     nb::class_<Orchestrator>(m, "_Orchestrator")
         .def(
             "submit_next_level",
@@ -475,6 +476,20 @@ inline void bind_worker(nb::module_ &m) {
             nb::arg("remote_sidecars") = nb::none(),
             "Submit a group of NEXT_LEVEL tasks by registered callable digest. "
             "workers= selects one exact stable NEXT_LEVEL worker id per member."
+        )
+        .def(
+            "_prepare_chip_group",
+            [](Orchestrator &self, nb::bytes digest, const std::string &kind, const std::string &target_namespace,
+               const std::vector<TaskArgs> &args, const std::vector<int32_t> &workers,
+               const std::vector<std::vector<int32_t>> &eligible_workers) {
+                const auto callable = make_callable_identity(digest, kind, target_namespace);
+                nb::gil_scoped_release release;
+                return self.prepare_chip_group(callable, args, workers, eligible_workers);
+            }
+        )
+        .def(
+            "_submit_prepared_chip_group", &Orchestrator::submit_prepared_chip_group,
+            nb::call_guard<nb::gil_scoped_release>()
         )
         .def(
             "submit_sub",
@@ -1273,6 +1288,7 @@ inline void bind_worker(nb::module_ &m) {
     m.attr("TEARDOWN_REPORT_SCHEMA") = static_cast<int>(TEARDOWN_REPORT_SCHEMA);
     m.attr("MAILBOX_ARGS_CAPACITY") = static_cast<int>(MAILBOX_ARGS_CAPACITY);
     m.attr("MAILBOX_TASK_PROTOCOL_VERSION") = static_cast<uint32_t>(MAILBOX_TASK_PROTOCOL_VERSION);
+    m.attr("MAILBOX_PREPARED_CHIP_GROUP_REFERENCE") = MAILBOX_PREPARED_CHIP_GROUP_REFERENCE;
     m.attr("MAX_RING_DEPTH") = static_cast<int32_t>(MAX_RING_DEPTH);
     m.attr("MAX_SCOPE_DEPTH") = static_cast<int32_t>(MAX_SCOPE_DEPTH);
 
@@ -1480,4 +1496,21 @@ inline void bind_worker(nb::module_ &m) {
         "`(dst_descriptor, src_descriptor, nbytes, dst_offset, src_offset)`. Both descriptors are "
         "validated on the way out, and each offset+length is bounded against the backing it arrived with."
     );
+    m.def(
+        "_encode_completion_copy", [](const BufferDescriptor &dst, const BufferDescriptor &src, uint64_t nbytes,
+                                      uint64_t dst_offset, uint64_t src_offset) {
+            const ControlCopyRequest request{dst, src, CopySpan{nbytes, dst_offset, src_offset}};
+            validate_control_copy_request(request);
+            return nb::bytes(reinterpret_cast<const char *>(&request), sizeof(request));
+        }
+    );
+    m.def("_decode_completion_copy", [](nb::bytes payload) {
+        if (payload.size() != sizeof(ControlCopyRequest)) throw std::invalid_argument("invalid completion copy size");
+        ControlCopyRequest request{};
+        std::memcpy(&request, payload.data(), sizeof(request));
+        validate_control_copy_request(request);
+        return nb::make_tuple(
+            request.dst, request.src, request.span.nbytes, request.span.dst_offset, request.span.src_offset
+        );
+    });
 }
