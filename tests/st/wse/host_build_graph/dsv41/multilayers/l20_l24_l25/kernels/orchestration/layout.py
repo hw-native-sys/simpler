@@ -14,6 +14,8 @@ Dependency-private fields retain their original relative offsets. Every stage
 has independent storage through the final whole-chain observation.
 """
 
+from tests.st.wse.host_build_graph.dsv41.operators.wo_input.kernels.orchestration import layout as wo_input_layout
+
 CODE_OFFSET = 0x6000000
 STACK_OFFSET = 0x6200000
 STACK_BYTES = 0x10000
@@ -22,7 +24,7 @@ ALIGNMENT = 512
 STAGE_BYTES = {
     20: {
         "front": 6291456,
-        "wo_input": 137536,
+        "wo_input": wo_input_layout.ARENA,
         "wo_projection": 1429504,
         "hc_ffn": 80064,
         "gate": 411560,
@@ -46,7 +48,7 @@ STAGE_BYTES = {
     },
     24: {
         "front": 6291456,
-        "wo_input": 137536,
+        "wo_input": wo_input_layout.ARENA,
         "wo_projection": 1429504,
         "hc_ffn": 80064,
         "gate": 411560,
@@ -59,7 +61,7 @@ STAGE_BYTES = {
     },
     25: {
         "front": 6291456,
-        "wo_input": 137536,
+        "wo_input": wo_input_layout.ARENA,
         "wo_projection": 1429504,
         "hc_ffn": 80064,
         "gate": 411560,

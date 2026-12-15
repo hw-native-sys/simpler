@@ -14,7 +14,8 @@
 #include <wse/group.h>
 #include "../orchestration/layout.h"
 #include "../../../../common/mx_tile.h"
-#include "../../../../common/peer.h"
+#include "../../../../common/shared_relay.h"
+#include "../../../../common/exchange/reduce_scatter.h"
 #include "../../../../common/linx_core_context.h"
 namespace {
 using namespace pto;
@@ -74,15 +75,13 @@ using WoBLeft = CubeTileM32<dsv41::F8, 8, 128>;
 using WoBLeftScale = CubeTileM32<dsv41::E8, 8, 4>;
 using ScaleFields = M32<uint32_t, 4, 4>;
 
-// GMOV is a Core4 rendezvous: every PE pulls group k from PE k, so the K128
-// left operand never passes through SRAM. Slots fill in ordinal order, and the
-// code assembly produces the K128 operand used by WO-B.
+// Each PE publishes its MX32 group through a shared tile register and reads
+// group k back from PE k, so the K128 left operand never passes through SRAM.
+// Slots fill in ordinal order, and the code assembly produces the K128 operand
+// used by WO-B.
 __attribute__((always_inline)) static WoBLeft gather_codes(Clipped &clipped) {
     Clipped g0, g1, g2, g3;
-    GMOV(g0, 0, clipped);
-    GMOV(g1, 1, clipped);
-    GMOV(g2, 2, clipped);
-    GMOV(g3, 3, clipped);
+    dsv41::relay_core4(g0, g1, g2, g3, clipped);
     using Part = CubeTileM32<dsv41::F8, 8, 32>;
     TileWriter<WoBLeft> codes;
     constexpr unsigned cells = Part::LogicalTileBytes / 128;
@@ -98,8 +97,9 @@ __attribute__((always_inline)) static WoBLeft gather_codes(Clipped &clipped) {
 }
 
 // PE p owns scale column p. Merge the disjoint FP32 bit fields in registers.
-// With divergent upstream PE histories a second B.ASSEMBLE can alias the
-// codes parent on the pinned Core4 simulator. GMOV and TOR preserve every bit.
+// A second shared assembly can alias the codes parent on the pinned Core4
+// simulator, so this relay uses fresh shared tile registers. TMOV and TOR
+// preserve every bit.
 __attribute__((always_inline)) static ScaleFields gather_scales(Col32<float> &code, unsigned pe) {
     CubeTileM32<uint32_t, 32, 4, 8, 4> columns;
     TCI(columns, 0u);
@@ -114,10 +114,7 @@ __attribute__((always_inline)) static ScaleFields gather_scales(Col32<float> &co
     TSEL(local, mask, expanded, local);
 
     ScaleFields g0, g1, g2, g3, low, high, result;
-    GMOV(g0, 0, local);
-    GMOV(g1, 1, local);
-    GMOV(g2, 2, local);
-    GMOV(g3, 3, local);
+    dsv41::relay_core4(g0, g1, g2, g3, local);
     TOR(low, g0, g1);
     TOR(high, g2, g3);
     TOR(result, low, high);
@@ -199,39 +196,6 @@ static void project(
     }
 }
 
-using Sum = pto::VecTileM32<float, 32, 32, 8, 32>;
-
-template <unsigned Rank>
-__attribute__((always_inline)) inline void
-accumulate(const peer::Group &lane, uint64_t block, Sum &previous, __bf16 *out) {
-    Sum input, sum;
-    pto::global_tensor<float, pto::RowMajor<8, 5120>> source(
-        reinterpret_cast<float *>(lane.peer_address(Rank, block, (7 * 5120 + 32) * sizeof(float)))
-    );
-    pto::TLOAD(input, source);
-    pto::TADD(sum, previous, input);
-    if constexpr (Rank + 1 < 64) accumulate<Rank + 1>(lane, block, sum, out);
-    else {
-        pto::VecTileM32<__bf16, 32, 32, 8, 32> rounded;
-        pto::TCVT(rounded, sum);
-        pto::global_tensor<__bf16, pto::RowMajor<8, 64>> target(out);
-        pto::TSTORE(target, rounded);
-    }
-}
-
-inline void reduce(const peer::Group &lane, float *partial, __bf16 *out, unsigned rank, unsigned pe) {
-    if (lane.size() != 64 || rank >= 80 || pe >= 4) __builtin_trap();
-    if ((pe >> 1) != (rank & 1)) return;
-    const unsigned half = pe & 1;
-    const auto block = reinterpret_cast<uint64_t>(partial + 32 * (2 * rank + half));
-    Sum first;
-    pto::global_tensor<float, pto::RowMajor<8, 5120>> source(
-        reinterpret_cast<float *>(lane.peer_address(0, block, (7 * 5120 + 32) * sizeof(float)))
-    );
-    pto::TLOAD(first, source);
-    accumulate<1>(lane, block, first, out + 32 * half);
-}
-
 static void project_wo(
     unsigned phase, unsigned rank, unsigned pe, unsigned device, uint8_t *arena, const peer::Endpoint *endpoints,
     const wse::Group &barrier
@@ -250,7 +214,10 @@ static void project_wo(
             );
         lane.sync();
         if (rank < 64) peer::publish_rows(lane, partial, 8, 5120 * 4, 5120 * 4, pe, 32 * 4);
-    } else reduce(lane, partial, reinterpret_cast<__bf16 *>(arena + layout::OUT), rank, pe);
+    } else
+        exchange::ReduceScatter8x64<64, 80>::run(
+            lane, partial, reinterpret_cast<__bf16 *>(arena + layout::OUT), rank, pe
+        );
 }
 }  // namespace
 extern "C" void kernel_entry(int64_t *args) {

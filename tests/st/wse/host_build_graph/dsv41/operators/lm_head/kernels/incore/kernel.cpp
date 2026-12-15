@@ -11,9 +11,10 @@
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
 #include "intrinsic.h"
-#include "../../../../common/peer.h"
+#include "../../../../common/exchange/broadcast.h"
 #include "../../../../common/linx_core_context.h"
 using BF = __bf16;
+using Input = exchange::BroadcastPanels<BF, 8, 5120, 64>;
 using Right = pto::SharedTile<pto::SharedMatrixRight<BF, 8, 64>>;
 using Sum = pto::CubeAccumulatorM32<float, 16, 8>;
 struct Sums {
@@ -33,10 +34,9 @@ __attribute__((always_inline)) static inline void update_group(BF *weight, Right
 }
 template <bool First>
 __attribute__((always_inline)) static inline void
-project_panel(BF *source, BF *weight, unsigned pe, unsigned width, Sums &sums, uint64_t *counts) {
+project_panel(const Input &input, unsigned k, BF *weight, unsigned pe, unsigned width, Sums &sums, uint64_t *counts) {
     Right right;
-    pto::global_tensor<BF, pto::RowMajor<8, 5120>> x(source);
-    pto::TLOAD<1>(right, x);
+    input.load(right, k);
     if (pe == 0) {
         ++counts[0];
         counts[1] += 8 * 64 * sizeof(BF);
@@ -71,29 +71,27 @@ __attribute__((always_inline)) static inline void publish(BF *dst, unsigned pe, 
 template <class T>
 static T *pointer(int64_t value) {
     const auto &tensor = *reinterpret_cast<const Tensor *>(value);
-    return reinterpret_cast<T *>(tensor.buffer.addr) + tensor.start_offset;
+    // Deployment binds every field as a UINT8 view, so its element offset is in bytes.
+    return reinterpret_cast<T *>(tensor.buffer.addr + tensor.start_offset);
 }
 extern "C" void vocab_project(int64_t *args) {
-    const unsigned pe = get_pe_id(), rank = args[6], device = args[7];
+    const unsigned pe = get_pe_id(), rank = args[5], device = args[6];
     auto group =
-        peer::mixed_group(pointer<uint8_t>(args[0]), 8 * 5120 * 2, 0, 1, pointer<peer::Endpoint>(args[4]), device);
-    group.observations = pointer<peer::RouteObservation>(args[5]) + pe;
-    auto *source = reinterpret_cast<BF *>(
-        group.peer_address(0, reinterpret_cast<uint64_t>(pointer<uint8_t>(args[0])), 8 * 5120 * 2)
-    );
-    auto *weights = pointer<BF>(args[3]);
-    auto *partial = pointer<BF>(args[2]);
+        peer::mixed_group(pointer<uint8_t>(args[0]), 8 * 5120 * 2, 0, 1, pointer<peer::Endpoint>(args[3]), device);
+    group.observations = pointer<peer::RouteObservation>(args[4]) + pe;
+    Input input(group, pointer<BF>(args[0]));
+    auto *weights = pointer<BF>(args[2]);
+    auto *partial = pointer<BF>(args[1]);
     constexpr unsigned tiles = 129280 / 16;
     const unsigned width = 16 * (((rank + 1) * tiles / 120) - (rank * tiles / 120));
-    auto *counts = reinterpret_cast<uint64_t *>(pointer<uint8_t>(args[5]) + 4 * 56) + pe * 4;
+    auto *counts = reinterpret_cast<uint64_t *>(pointer<uint8_t>(args[4]) + 4 * 56) + pe * 4;
     for (unsigned index = 0; index < 4; ++index)
         counts[index] = 0;
     Sums sums;
     sums.counts = counts;
-    project_panel<true>(source, weights, pe, width, sums, counts);
+    project_panel<true>(input, 0, weights, pe, width, sums, counts);
     for (unsigned k = 64; k < 5120; k += 64)
-        project_panel<false>(source + k, weights + k, pe, width, sums, counts);
-    // Source offsets encode token/column byte addresses; native strided TSTORE spells out that same mapping.
+        project_panel<false>(input, k, weights + k, pe, width, sums, counts);
     publish(partial, pe, width, sums);
 }
 extern "C" void kernel_entry(int64_t *args) {

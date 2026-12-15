@@ -66,6 +66,8 @@ class Deployment:
             args.add_tensor(self.transport[child], TensorArgType.INOUT)
             args.add_scalar(phase)
             args.add_scalar(child)
+            for word in host_binding.pack_cores(self.placement[rank][1] for rank in ranks):
+                args.add_scalar(word)
             for dep in dependencies:
                 args.add_dep(dep)
             arguments.append(args)

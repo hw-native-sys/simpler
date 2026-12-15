@@ -68,6 +68,8 @@ class Deployment:
             args.add_tensor(self.transport[child], TensorArgType.INOUT)
             args.add_scalar(phase)
             args.add_scalar(child)
+            for word in host_binding.pack_cores(self.placement[rank][1] for rank in ranks):
+                args.add_scalar(word)
             for dep in dependencies:
                 args.add_dep(dep)
             arguments.append(args)
@@ -171,8 +173,6 @@ def prepare(  # noqa: PLR0912
     )
     if bound_rotation and len(rotation) != 64:
         raise ValueError("rotation requires sixty-four original head owners")
-    for rank in range(120):
-        writes.append((f"observations[{rank}]", endpoint(rank, L.OBS, 26880)))
     for rank in range(64):
         for name, offset, size in (
             ("heads", L.HEADS, 8192),
@@ -180,6 +180,7 @@ def prepare(  # noqa: PLR0912
             ("prefix", L.PREFIX, 36),
             ("codes", L.CODES, 32768),
             ("scales", L.SCALES, 1024),
+            ("observations", L.OBS, L.OBS_BYTES),
         ):
             writes.append((f"{name}[{rank}]", endpoint(rank, offset, size)))
         target = endpoint(rank, L.ROTATION, 2048)
@@ -198,8 +199,8 @@ def prepare(  # noqa: PLR0912
                 rank = next(rank for rank, place in enumerate(placement) if place == (root // 30, root % 30))
                 writes.append((f"attention_root[{root}]", endpoint(rank, L.ROOT, 32768)))
     host_binding.validate(memories, device_ids, live=live, writes=writes)
-    for address in addresses:
-        upload(worker, address + L.OBS, bytes(26880))
+    for address in addresses[:64]:
+        upload(worker, address + L.OBS, bytes(L.OBS_BYTES))
 
     roots = [(t // 2) * 30 + 3 * (t % 2) + half for t in range(8) for half in range(2)]
     source = resident("attention")
