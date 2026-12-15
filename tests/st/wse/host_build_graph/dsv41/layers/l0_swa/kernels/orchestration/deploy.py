@@ -280,9 +280,9 @@ def output_ffn(binding, inputs, *, observe_dispatch=False):
         hc_ffn,
         "hc_ffn",
         dict(
-            x=_resident((front.outputs["x"][r] for r in range(80)), binding.completion),
-            attention_out=projected["attention_out"],
-            coefficients=_resident((front.outputs["coefficients"][r] for r in range(80)), binding.completion),
+            residual=_resident((front.outputs["x"][r] for r in range(80)), binding.completion),
+            attention=projected["attention_out"],
+            coeff=_resident((front.outputs["coefficients"][r] for r in range(80)), binding.completion),
             native_root=opts["native_root"],
         ),
     )

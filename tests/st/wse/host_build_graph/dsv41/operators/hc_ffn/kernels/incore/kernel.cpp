@@ -19,14 +19,12 @@ namespace mhc_ref {
 
 using BF = __bf16;
 
-constexpr unsigned kTokenCount = 8;
 constexpr unsigned kStreamCount = 4;
 constexpr unsigned kHiddenSize = 5120;
 constexpr unsigned kTileWidth = 32;
 constexpr unsigned kMixCount = 24;
 
 constexpr unsigned kStatSlots = 32;
-constexpr unsigned kStatMixes = 0;
 constexpr unsigned kStatSumSqZ = 24;
 constexpr unsigned kStatSumSqY = 25;
 constexpr float kRmsEpsilon = 1e-20f;
@@ -52,16 +50,6 @@ static float tile_sqrt(float x, float *scratch) {
     return *reinterpret_cast<volatile float *>(scratch);
 }
 
-[[maybe_unused]] static float tile_exp(float x, float *scratch) {
-    *scratch = x;
-    GlobalRow<float, 1> mem(scratch);
-    ScalarSlot a, b;
-    TLOAD(a, mem);
-    TEXP(b, a);
-    TSTORE(mem, b);
-    return *reinterpret_cast<volatile float *>(scratch);
-}
-
 template <unsigned C>
 static float tile_row_sum(TileRow<float, C> &v, float *scratch) {
     ScalarSlot total;
@@ -69,13 +57,6 @@ static float tile_row_sum(TileRow<float, C> &v, float *scratch) {
     TCOLSUM(total, v);
     TSTORE(dest, total);
     return *reinterpret_cast<volatile float *>(scratch);
-}
-
-static void clear_contribution_row(float *stats_row) {
-    TileRow<float, kTileWidth> zero;
-    TEXPANDS(zero, 0.f);
-    GlobalRow<float, kTileWidth> dest(stats_row);
-    TSTORE(dest, zero);
 }
 
 static void scale_input_stream(BF *source, float weight, TileRow<float, kTileWidth> &result) {
@@ -93,22 +74,17 @@ struct LocalSums {
 };
 
 static void hc_pre_tile(
-    BF *z, unsigned block, unsigned stream_stride, const float *mix_coefficients, BF *y_block, float *scratch,
+    TileRow<BF, kTileWidth> (&post)[kStreamCount], const float *mix_coefficients, BF *y_block, float *scratch,
     LocalSums &sums
 ) {
-    TileRow<BF, kTileWidth> z_raw0, z_raw1, z_raw2, z_raw3, y_bf16;
+    TileRow<BF, kTileWidth> y_bf16;
     TileRow<float, kTileWidth> x0, x1, x2, x3, weighted0, weighted1, weighted2, weighted3;
     TileRow<float, kTileWidth> sum01, sum012, y_fp32, y_upcast, y_squared;
-    GlobalRow<BF, kTileWidth> source0(z + block), source1(z + stream_stride + block),
-        source2(z + 2 * stream_stride + block), source3(z + 3 * stream_stride + block), y_dest(y_block);
-    TLOAD(z_raw0, source0);
-    TLOAD(z_raw1, source1);
-    TLOAD(z_raw2, source2);
-    TLOAD(z_raw3, source3);
-    TCVT(x0, z_raw0);
-    TCVT(x1, z_raw1);
-    TCVT(x2, z_raw2);
-    TCVT(x3, z_raw3);
+    GlobalRow<BF, kTileWidth> y_dest(y_block);
+    TCVT(x0, post[0]);
+    TCVT(x1, post[1]);
+    TCVT(x2, post[2]);
+    TCVT(x3, post[3]);
 
     TMULS(weighted0, x0, mix_coefficients[0]);
     TMULS(weighted1, x1, mix_coefficients[1]);
@@ -136,32 +112,31 @@ static void hc_pre_tile(
 }
 
 template <unsigned KTile, unsigned KTotal, unsigned InputStride>
-static void cube_mixes_full(const BF *z_all, const float *packed_weights, float *stats_out) {
+static void cube_mixes_pair(const BF *z_all, const float *packed_weights, float *stats_out) {
     static_assert(KTotal % KTile == 0);
     constexpr auto opt = fixp::Options<FixpAttr::keep_acc()>{};
-    CubeTileM32<BF, 8, KTile> a;
+    CubeTileM32<BF, 2, KTile> a;
     CubeTileN8<float, KTile, 32> b;
-    CubeAccumulatorM32<float, 8, 32> acc;
-    global_tensor<BF, RowMajor<8, InputStride>> x0(const_cast<BF *>(z_all));
+    CubeAccumulatorM32<float, 2, 32> acc;
+    global_tensor<BF, RowMajor<2, InputStride>> x0(const_cast<BF *>(z_all));
     global_tensor<float, RowMajor<KTile, 32>> w0(const_cast<float *>(packed_weights));
     TLOAD(a, x0);
     TLOAD(b, w0);
     TMATMUL(acc, a, b, opt.raw_acc());
     for (unsigned k = KTile; k < KTotal; k += KTile) {
-        global_tensor<BF, RowMajor<8, InputStride>> ak(const_cast<BF *>(z_all + k));
+        global_tensor<BF, RowMajor<2, InputStride>> ak(const_cast<BF *>(z_all + k));
         global_tensor<float, RowMajor<KTile, 32>> bk(const_cast<float *>(packed_weights + k * 32));
         TLOAD(a, ak);
         TLOAD(b, bk);
-        CubeAccumulatorM32<float, 8, 32> next;
+        CubeAccumulatorM32<float, 2, 32> next;
         TMATMUL_ACC(next, acc, a, b, opt.raw_acc().acc_hint());
         acc = next;
     }
-    global_tensor<float, RowMajor<8, 32>> dst(stats_out);
+    global_tensor<float, RowMajor<2, 32>> dst(stats_out);
     TSTORE(dst, acc);
 }
 
-static void normalize_tile(const BF *y_block, BF *gamma_block, float inv_rms, BF *dst_block, float *scratch) {
-    (void)scratch;
+static void normalize_tile(const BF *y_block, BF *gamma_block, float inv_rms, BF *dst_block) {
     TileRow<BF, kTileWidth> y_raw, gamma_raw, out_bf16;
     TileRow<float, kTileWidth> y_fp32, gamma_fp32, scaled, product;
     GlobalRow<BF, kTileWidth> source(y_block), gamma_source(gamma_block), dest(dst_block);
@@ -177,7 +152,6 @@ static void normalize_tile(const BF *y_block, BF *gamma_block, float inv_rms, BF
 
 using Vec4c = Tile<Location::Vec, float, 32, 1, BLayout::CubeM32, 4, 1>;
 
-using RowSum1 [[maybe_unused]] = Tile<Location::Vec, float, 32, 1, BLayout::CubeM32, 1, 1>;
 using G4c = GlobalRow<float, 4>;
 
 static float vec4c_sum(Vec4c &v, float *scratch) {
@@ -250,10 +224,8 @@ static void sinkhorn_rows(Vec4c &r0, Vec4c &r1, Vec4c &r2, Vec4c &r3, float *scr
 }
 
 static void finalize_coefficients(
-    const float *v, float sum_sq_z, const float *scales, const float *bias, float *scratch, float *stage, float *out24
+    const float *v, float sum_sq_z, const float *scales, const float *bias, float *scratch, float *out24
 ) {
-    (void)stage;
-
     const float inv = 1.f / tile_sqrt(sum_sq_z * (1.f / (kStreamCount * kHiddenSize)) + kRmsEpsilon, scratch);
     float *vp = const_cast<float *>(v);
     float *bp = const_cast<float *>(bias);
@@ -325,79 +297,66 @@ static void finalize_coefficients(
 using namespace mhc_ref;
 
 static void post_and_mix_ffn(
-    unsigned core_rank, unsigned pe_index, unsigned replicated_input, BF *residual_base, BF *attention_base,
-    float *coeff_base, float *fn_base, float *scale_base, float *bias_base, BF *gamma_base, BF *z_base,
-    float *work_base, float *statistics_base, float *ffn_coeff_base, BF *norm_base, const wse::BlockGroup &block_group
+    unsigned core_rank, unsigned pe_index, BF *residual_base, BF *attention_base, float *coeff_base, float *fn_base,
+    BF *z_base, float *work_base, float *statistics_base, BF *norm_base
 ) {
     using namespace mhc_ref;
-    const unsigned column_first = 64 * core_rank, column_count = 64;
+    constexpr unsigned column_count = 64;
     if (core_rank >= kOwnerCount) return;
 
     float *scratch = work_base + 128 * pe_index;
 
-    LocalSums saved_sums[2] = {{0.f, 0.f}, {0.f, 0.f}};
+    const unsigned first_token = 2 * pe_index;
+    LocalSums saved_sums[2] = {};
 
-    for (unsigned token = (2 * pe_index); token < (2 * pe_index) + 2; ++token) {
-        float *stats_row = statistics_base + kStatSlots * token;
-        clear_contribution_row(stats_row);
-
+    for (unsigned token = first_token; token < first_token + 2; ++token) {
         const float *mix_coefficients = coeff_base + kMixCount * token;
 
-        const bool replicated = replicated_input != 0;
-        const unsigned input_stride = replicated ? kHiddenSize : column_count;
-        const unsigned input_col0 = replicated ? column_first : 0;
-        BF *attention_row = attention_base + token * input_stride + input_col0;
-        BF *residual = residual_base + kStreamCount * token * input_stride + input_col0;
+        BF *attention_row = attention_base + token * column_count;
+        BF *residual = residual_base + kStreamCount * token * column_count;
         BF *z = z_base + kStreamCount * token * column_count;
         LocalSums sums = {0.f, 0.f};
 
         for (unsigned block = 0; block < column_count; block += kTileWidth) {
-            TileRow<BF, kTileWidth> post_raw;
+            TileRow<BF, kTileWidth> attention_raw, post[kStreamCount];
             TileRow<float, kTileWidth> post_att;
             GlobalRow<BF, kTileWidth> attention_source(attention_row + block);
-            TLOAD(post_raw, attention_source);
-            TCVT(post_att, post_raw);
+            TLOAD(attention_raw, attention_source);
+            TCVT(post_att, attention_raw);
             for (unsigned out_stream = 0; out_stream < kStreamCount; ++out_stream) {
                 TileRow<float, kTileWidth> a0, a1, a2, a3;
                 TileRow<float, kTileWidth> sum01, sum012, sum4, weighted, output;
 
                 scale_input_stream(residual + block, mix_coefficients[8 + out_stream], a0);
-                scale_input_stream(residual + input_stride + block, mix_coefficients[12 + out_stream], a1);
-                scale_input_stream(residual + 2 * input_stride + block, mix_coefficients[16 + out_stream], a2);
-                scale_input_stream(residual + 3 * input_stride + block, mix_coefficients[20 + out_stream], a3);
+                scale_input_stream(residual + column_count + block, mix_coefficients[12 + out_stream], a1);
+                scale_input_stream(residual + 2 * column_count + block, mix_coefficients[16 + out_stream], a2);
+                scale_input_stream(residual + 3 * column_count + block, mix_coefficients[20 + out_stream], a3);
                 TADD(sum01, a0, a1);
                 TADD(sum012, sum01, a2);
                 TADD(sum4, sum012, a3);
 
                 TMULS(weighted, post_att, mix_coefficients[4 + out_stream]);
                 TADD(output, weighted, sum4);
-                TCVT(post_raw, output);
+                TCVT(post[out_stream], output);
                 GlobalRow<BF, kTileWidth> z_dest(z + out_stream * column_count + block);
-                TSTORE(z_dest, post_raw);
+                TSTORE(z_dest, post[out_stream]);
             }
 
             BF *y_dest = norm_base + token * column_count + block;
-            hc_pre_tile(z, block, column_count, mix_coefficients, y_dest, scratch, sums);
+            hc_pre_tile(post, mix_coefficients, y_dest, scratch, sums);
         }
 
-        saved_sums[token - (2 * pe_index)] = sums;
+        saved_sums[token - first_token] = sums;
     }
 
-    block_group.sync();
-    const BF *z_all = z_base;
-    const float *all_weights = fn_base;
-    float *gemm_out = work_base + 512 + 256 * pe_index;
-    cube_mixes_full<64, 256, 256>(z_all, all_weights, gemm_out);
+    constexpr unsigned input_stride = kStreamCount * column_count;
+    float *stats_pair = statistics_base + kStatSlots * first_token;
+    cube_mixes_pair<64, input_stride, input_stride>(z_base + first_token * input_stride, fn_base, stats_pair);
 
-    for (unsigned token = (2 * pe_index); token < (2 * pe_index) + 2; ++token) {
-        float *stats_row = statistics_base + kStatSlots * token;
-        float *gemm_row = gemm_out + kStatSlots * token;
-        TileRow<float, kTileWidth> row;
-        GlobalRow<float, kTileWidth> src(gemm_row), dst(stats_row);
-        TLOAD(row, src);
-        TSTORE(dst, row);
-        stats_row[kStatSumSqZ] = saved_sums[token - (2 * pe_index)].sum_sq_z_flat;
-        stats_row[kStatSumSqY] = saved_sums[token - (2 * pe_index)].sum_sq_y;
+    for (unsigned row = 0; row < 2; ++row) {
+        float *stats_row = stats_pair + kStatSlots * row;
+        stats_row[kStatSumSqZ] = saved_sums[row].sum_sq_z_flat;
+        stats_row[kStatSumSqY] = saved_sums[row].sum_sq_y;
     }
 }
 
@@ -411,9 +370,8 @@ static void reduce_ffn_stats(
 }
 
 static void normalize_ffn_owner(
-    unsigned core_rank, unsigned pe_index, unsigned replicated_input, BF *residual_base, BF *attention_base,
-    float *coeff_base, float *fn_base, float *scale_base, float *bias_base, BF *gamma_base, BF *z_base,
-    float *work_base, float *statistics_base, float *ffn_coeff_base, BF *norm_base, const wse::BlockGroup &block_group
+    unsigned core_rank, unsigned pe_index, float *scale_base, float *bias_base, BF *gamma_base, float *work_base,
+    float *statistics_base, float *ffn_coeff_base, BF *norm_base
 ) {
     using namespace mhc_ref;
     const unsigned column_first = 64 * core_rank, column_count = 64;
@@ -424,13 +382,11 @@ static void normalize_ffn_owner(
         const float inv_rms = 1.f / tile_sqrt(stats_row[kStatSumSqY] / kHiddenSize + kRmsEpsilon, scratch);
         for (unsigned block = 0; block < column_count; block += kTileWidth) {
             BF *shard = norm_base + token * column_count + block;
-            normalize_tile(shard, gamma_base + column_first + block, inv_rms, shard, scratch);
+            normalize_tile(shard, gamma_base + column_first + block, inv_rms, shard);
         }
 
-        float *coef_stage = work_base + 512 + 64 * pe_index;
         finalize_coefficients(
-            stats_row, stats_row[kStatSumSqZ], scale_base, bias_base, scratch, coef_stage,
-            ffn_coeff_base + kMixCount * token
+            stats_row, stats_row[kStatSumSqZ], scale_base, bias_base, scratch, ffn_coeff_base + kMixCount * token
         );
     }
 }
@@ -445,7 +401,6 @@ extern "C" void kernel_entry(int64_t *args) {
         reinterpret_cast<const peer::Endpoint *>(reinterpret_cast<const uint8_t *>(e->buffer.addr) + e->start_offset);
     const auto *x = reinterpret_cast<const Tensor *>(args[3]);
     const unsigned phase = args[4], rank = args[5], device = args[6], pe = get_pe_id();
-    auto block = wse::init_block_group(args);
     auto barrier = wse::init_group(args, pe);
     auto lane = peer::mixed_group(arena + layout::STATISTICS, 1024, rank, 80, endpoints, device, &barrier);
     lane.observations = reinterpret_cast<peer::RouteObservation *>(arena + layout::OBS) + pe * 80;
@@ -462,14 +417,9 @@ extern "C" void kernel_entry(int64_t *args) {
     auto *ffn_coeff = reinterpret_cast<float *>(arena + layout::FFN_COEFF);
     auto *norm = reinterpret_cast<BF *>(arena + layout::NORM);
     if (phase == 34) {
-        post_and_mix_ffn(
-            rank, pe, 0, residual, attention, coeff, fn, scale, bias, gamma, z, work, statistics, ffn_coeff, norm, block
-        );
+        post_and_mix_ffn(rank, pe, residual, attention, coeff, fn, z, work, statistics, norm);
         lane.publish_striped(statistics, 1024, pe);
     } else if (phase == 35) reduce_ffn_stats(rank, pe, statistics, lane, allreduce::Phase::Reduce);
     else if (phase == 135) reduce_ffn_stats(rank, pe, statistics, lane, allreduce::Phase::Gather);
-    else
-        normalize_ffn_owner(
-            rank, pe, 0, residual, attention, coeff, fn, scale, bias, gamma, z, work, statistics, ffn_coeff, norm, block
-        );
+    else normalize_ffn_owner(rank, pe, scale, bias, gamma, work, statistics, ffn_coeff, norm);
 }

@@ -286,7 +286,7 @@ def headers(rows, cap):
 def _recipes_hc_pre_rms(x, pre, fn, gamma, scale, bias, *, norm_eps=1e-20, hc_eps=1e-6):
     """Independent Recipes HcPreV2 + RMSNorm (DSv4.1-Flash norm_eps=1e-20, Sinkhorn hc_eps=1e-6)."""
     flat = bf16(x).reshape(len(x), -1)
-    mix = flat @ hf32(fn, upstream=False).reshape(len(fn), -1).T
+    mix = flat @ hf32(fn).reshape(len(fn), -1).T
     mix /= np.sqrt(np.mean(flat * flat, axis=1, keepdims=True) + np.float32(norm_eps))
     streams = x.shape[1]
     keys = (streams, 2 * streams)

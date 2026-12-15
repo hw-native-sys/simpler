@@ -12,8 +12,9 @@
 # Activate the Recipes NPU environment and set the absolute checkout/output paths.
 # CASE is one of fixed_batch. Choose a new RECIPES_OUT for each case.
 # cd "$RECIPES_REPO"  # commit 2239704f489094605cf6db9bf9d5837841754c1c
-# ASCEND_RT_VISIBLE_DEVICES=7 PYTHONPATH="$GOLDEN_REPO:$RECIPES_REPO${PYTHONPATH:+:$PYTHONPATH}" \
-#   python -m examples.dsv41.operators.hc_ffn.recipes "$CASE" \
+# DSV41_FIXTURES="$FIXTURE_CACHE" ASCEND_RT_VISIBLE_DEVICES=7 \
+#   PYTHONPATH="$GOLDEN_REPO/tests/st/wse/host_build_graph:$RECIPES_REPO${PYTHONPATH:+:$PYTHONPATH}" \
+#   python -m dsv41.cases.hc_ffn.recipes "$CASE" \
 #   --out "$RECIPES_OUT" --compat-unused-indexer-imports
 
 import argparse
@@ -57,7 +58,7 @@ class Recipes:
 
     def rms(self, values, gamma):
         torch = self.torch
-        layer = self.model.DeepseekV41RMSNorm(len(gamma), 1e-6).to("npu:0")
+        layer = self.model.DeepseekV41RMSNorm(len(gamma), golden.RMS_EPS).to("npu:0")
         layer.weight = torch.nn.Parameter(self.tensor(gamma, torch.bfloat16), requires_grad=False)
         return layer(values)
 
@@ -73,8 +74,8 @@ class Recipes:
             self.tensor(bias),
             4,
             20,
-            1e-6,
-            1e-6,
+            golden.RMS_EPS,
+            golden.HC_EPS,
         )
         return y, torch.cat((next_pre.reshape(-1, 4), post.reshape(-1, 4), comb.reshape(-1, 16)), dim=-1)
 
@@ -159,7 +160,7 @@ def main():
     recipes = Path.cwd().resolve()
     if revision(recipes) != RECIPES_REVISION:
         cli.error(f"run from the Recipes checkout at {RECIPES_REVISION}")
-    wse = Path(__file__).resolve().parents[4]
+    wse = Path(__file__).resolve().parents[7]
     logical, expected, rules = prepare(args.case)
     wanted = recipes / "models/deepseek_v4_1/models/modeling_deepseek.py"
     args.out.mkdir(parents=True, exist_ok=False)

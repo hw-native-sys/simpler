@@ -13,7 +13,9 @@
 #include "intrinsic.h"
 #include <wse/group.h>
 #include "../orchestration/layout.h"
+#include "../../../../common/allreduce/inplace.h"
 #include "../../../../common/exchange/rows.h"
+#include <array>
 #include "../../../../common/mx_tile.h"
 #include "../../../../common/linx_core_context.h"
 
@@ -86,21 +88,34 @@ void copy_row(T *output, T *input) {
     pto::TSTORE(target, data);
 }
 
-void gather_lookup(unsigned pe, uint8_t *arena, bool observe, peer::Group lane, peer::RouteObservation *routes) {
-    lane.sync();
-    lane.observations = routes;
-    const auto packet_source =
-        lane.peer_address(pe, reinterpret_cast<uint64_t>(arena + layout::SourcePacket), LookupPacketBytes);
-    auto *packet = arena + layout::Packet + pe * LookupPacketBytes;
-    exchange::copy_bytes(packet, reinterpret_cast<const uint8_t *>(packet_source), LookupPacketBytes);
+template <unsigned Bytes>
+constexpr auto lookup_prefix() {
+    std::array<uint32_t, Owners + 1> prefix{};
+    for (unsigned rank = 0; rank <= Owners; ++rank)
+        prefix[rank] = (rank < LookupOwners ? rank : LookupOwners) * Bytes;
+    return prefix;
+}
+
+void gather_lookup(
+    unsigned pe, uint8_t *arena, bool observe, peer::Group lane, peer::RouteObservation *routes,
+    const wse::BlockGroup &block
+) {
+    constexpr auto packets = lookup_prefix<LookupPacketBytes>();
+    constexpr auto rows = lookup_prefix<LookupRowBytes>();
+    // Each lane reads the same source extents. One lane records them.
+    lane.observations = pe == 0 ? routes : nullptr;
+    exchange::gather_rows(lane, pe, 1, packets.data(), arena + layout::SourcePacket, arena + layout::Packet, -1);
+    if (observe) {
+        lane.observations = pe == 0 ? routes + LookupOwners : nullptr;
+        exchange::gather_rows(lane, pe, 1, rows.data(), arena + layout::SourceRows, arena + layout::Rows, 0);
+    }
+    block.sync();
     if (observe && lane.rank() == 0) {
-        lane.observations = routes + LookupOwners;
-        const auto source =
-            lane.peer_address(pe, reinterpret_cast<uint64_t>(arena + layout::SourceRows), LookupRowBytes);
-        copy_row<LookupRowBytes>(arena + layout::Rows + pe * LookupRowBytes, reinterpret_cast<uint8_t *>(source));
         for (unsigned token = pe * LookupTokens; token < (pe + 1) * LookupTokens; ++token) {
             auto *row = arena + layout::Packet + token * PacketRowBytes;
-            exchange::copy_bytes(arena + layout::Codes + token * InputWidth, row, InputWidth);
+            auto *codes = arena + layout::Codes + token * InputWidth;
+            for (unsigned column = 0; column < InputWidth; column += RowWidth)
+                copy_row<RowWidth>(codes + column, row + column);
             copy_row<ScaleCols>(arena + layout::Scales + token * ScaleCols, row + InputWidth);
         }
     }
@@ -267,30 +282,10 @@ inline void write_residual(
     pto::TSTORE(target, selected);
 }
 
-inline void reduce_gate_stats(peer::Group lane, unsigned owner, float *stats) {
-    using StatsTile = pto::VecTileM32<float, 1, StatsWidth>;
-    Matrix<float, 1, StatsWidth> local(stats);
-    const auto peer_stats = [&](unsigned rank) {
-        return reinterpret_cast<float *>(
-            lane.peer_address(rank, reinterpret_cast<uint64_t>(stats), sizeof(float) * StatsWidth)
-        );
-    };
-
-    lane.sync();
-    if (lane.rank() == owner) {
-        StatsTile sum, contribution;
-        Matrix<float, 1, StatsWidth> first(peer_stats(0));
-        pto::TLOAD(sum, first);
-        for (unsigned rank = 1; rank < Owners; ++rank) {
-            Matrix<float, 1, StatsWidth> source(peer_stats(rank));
-            pto::TLOAD(contribution, source);
-            pto::TADD(sum, sum, contribution);
-        }
-        pto::TSTORE(local, sum);
-        lane.publish(stats, StatsWidth * sizeof(float));
-    }
-
-    lane.sync();
+inline void exchange_gate_stats(uint8_t *arena, const peer::Group &lane, allreduce::Phase phase) {
+    allreduce::sum_inplace<Streams, StatsWidth, StatsWidth, Owners>(
+        lane, {reinterpret_cast<float *>(arena + layout::Stats)}, phase
+    );
 }
 
 // Only the two value producers spill BF16 tiles across the cross-Device reduction.
@@ -322,8 +317,7 @@ inline void apply_gate(
         return;
     }
     GateColumn gates;
-    const auto address = lane.peer_address(pe, reinterpret_cast<uint64_t>(stats), 3 * Tokens * sizeof(float));
-    compute_gates(reinterpret_cast<float *>(address), gates);
+    compute_gates(stats, gates);
     Matrix<uint8_t, Tokens, 1> mask_mem(arena + layout::ImageMask);
     pto::VecTileM32<uint8_t, Tokens, 1> mask_bytes;
     pto::VecTileM32<uint16_t, Tokens, 1> mask_column;
@@ -337,9 +331,13 @@ inline void apply_gate(
     ProjectionTile value_low, value_high;
     if (pe % 2 == 0) pto::TLOAD(local_value, value_mem);
     else pto::TEXPANDS(local_value, static_cast<BF>(0.f));
-    pto::GMOV(value_low, 0, local_value);
+    pto::SharedTile<ProjectionTile> shared_low, shared_high;
+    // The mask maps PE 0 to bit 3 and PE 2 to bit 1.
+    pto::TMOV<0x8>(shared_low, local_value);
+    pto::TMOV(value_low, shared_low);
     write_residual(y, x_low, value_low, gates, mask);
-    pto::GMOV(value_high, 2, local_value);
+    pto::TMOV<0x2>(shared_high, local_value);
+    pto::TMOV(value_high, shared_high);
     write_residual(y + TileCols, x_high, value_high, gates, mask);
 }
 
@@ -395,20 +393,23 @@ extern "C" void engram_compute(int64_t *args) {
     }
     ProjectionTile key_low, key_high, value;
     if (phase == 1) {
-        auto barrier = wse::init_group(args, pe);
-        lane.barrier = &barrier;
-        gather_lookup(pe, arena, observe, lane, routes);
-        block.sync();
+        // Lookup publication on all Devices completes before this invocation.
+        gather_lookup(pe, arena, observe, lane, routes, block);
         project(pe, arena, observe ? reinterpret_cast<BF *>(arena + layout::KV) : nullptr, key_low, key_high, value);
         apply_gate(pe, arena, x, lane, all_masked, key_low, key_high, value, false);
     } else if (phase == 2) {
-        auto barrier = wse::init_group(args, pe);
-        lane.barrier = &barrier;
-        lane.observations = routes + 2 * LookupOwners;
-        reduce_gate_stats(lane, pe, reinterpret_cast<float *>(arena + layout::Stats) + pe * StatsWidth);
+        // The four owners reduce disjoint rows after all partials are published.
+        if (rank < Streams && pe == rank) {
+            lane.observations = routes + 2 * LookupOwners;
+            exchange_gate_stats(arena, lane, allreduce::Phase::Reduce);
+        }
     } else {
-        lane.observations = routes + 2 * LookupOwners + Owners;
         operator_linx::invoke(args, [&] {
+            if (pe == 0) {
+                lane.observations = routes + 2 * LookupOwners + Owners;
+                exchange_gate_stats(arena, lane, allreduce::Phase::Gather);
+            }
+            block.sync();
             apply_gate(pe, arena, x, lane, false, key_low, key_high, value, true);
         });
     }

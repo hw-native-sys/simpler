@@ -54,12 +54,12 @@ def _collect(deployment, completion, fields):
     return result
 
 
-def _transport(deployment):
+def _transport(worker, transfers, gather=None):
     evidence = {}
-    if deployment.transfers:
-        evidence["transfers"] = deployment.transfers.verify(deployment.worker)
-    if deployment.gather:
-        evidence["gather"] = deployment.gather.verify(deployment.worker)
+    if transfers:
+        evidence["transfers"] = transfers.verify(worker)
+    if gather:
+        evidence["gather"] = gather.verify(worker)
     return evidence
 
 
@@ -161,7 +161,11 @@ def run_resident_chain(work, *, platform="wsesim", capture=False, device_ids=(0,
                 for group in range(8):
                     for rank in range(group * 8, group * 8 + 8):
                         np.testing.assert_array_equal(packed[name][rank], packed[name][group * 8])
-            input_evidence = dict(transport=_transport(first), collective=input_routes(first), exact_owners=64)
+            input_evidence = dict(
+                transport=_transport(worker, first.transfers, first.gather),
+                collective=input_routes(first),
+                exact_owners=64,
+            )
             second_run = second.launch(programs["wo_projection"], config=configs["wo_projection"])
             attention_binding = second.resident_outputs(second_run)["attention_out"]
             assert len(attention_binding["endpoints"]) == 80
@@ -189,7 +193,10 @@ def run_resident_chain(work, *, platform="wsesim", capture=False, device_ids=(0,
             precision = wo_golden.compare_output(logical_attention, expected_attention)
             assert precision["passed"], precision
             wo_evidence = dict(
-                transport=_transport(second), collective=wo_routes(second), precision=precision, owners=80
+                transport=_transport(worker, second.transfers, second.gather),
+                collective=wo_routes(second),
+                precision=precision,
+                owners=80,
             )
             assert wo_evidence["transport"]["transfers"]["local_sram_pe_spans"] > 0
             assert wo_evidence["transport"]["transfers"]["foreign_gm_pe_spans"] > 0
@@ -210,7 +217,10 @@ def run_resident_chain(work, *, platform="wsesim", capture=False, device_ids=(0,
             for replica in statistics[1:]:
                 np.testing.assert_array_equal(replica, statistics[0])
             hc_evidence = dict(
-                transport=_transport(third), collective=hc_routes(third), precision=hc_precision, statistics_replicas=80
+                transport=_transport(worker, third.transfers),
+                collective=hc_routes(third),
+                precision=hc_precision,
+                statistics_replicas=80,
             )
             # The next repetition reuses SRAM and the full shared-GM interval
             # only after the final real consumer has completed.

@@ -56,7 +56,7 @@ class Recipes:
 
     def rms(self, values, gamma):
         torch = self.torch
-        layer = self.model.DeepseekV41RMSNorm(len(gamma), 1e-6).to("npu:0")
+        layer = self.model.DeepseekV41RMSNorm(len(gamma), golden.STANDALONE_RMS_EPS).to("npu:0")
         layer.weight = torch.nn.Parameter(self.tensor(gamma, torch.bfloat16), requires_grad=False)
         return layer(values)
 
@@ -93,8 +93,8 @@ class Recipes:
             self.tensor(bias),
             4,
             20,
-            1e-6,
-            1e-6,
+            golden.HC_PRE_RMS_EPS,
+            golden.HC_EPS,
         )
         return y, torch.cat((next_pre.reshape(-1, 4), post.reshape(-1, 4), comb.reshape(-1, 16)), dim=-1)
 

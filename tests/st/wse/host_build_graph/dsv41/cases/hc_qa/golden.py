@@ -14,11 +14,15 @@ from typing import NamedTuple
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import hc_pre_rms
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import hc_pre, recipes_rms_norm
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.mhc import fixture
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16, mx_decode
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.projection import recipes_mx_dot
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.quant import quantize
+
+HC_PRE_RMS_EPS = 1e-20
+STANDALONE_RMS_EPS = 1e-6
+HC_EPS = 1e-6
 
 
 class Tolerance(NamedTuple):
@@ -113,8 +117,13 @@ def gather(views):
     return np.stack([views[owner] for owner in sorted(views)])
 
 
+def _hc_pre_rms(x, pre, fn, gamma, scale, bias):
+    output = hc_pre(x, pre, fn, scale, bias, norm_eps=HC_PRE_RMS_EPS, hc_eps=HC_EPS)
+    return dict(output, norm=recipes_rms_norm(output["y"], gamma, eps=STANDALONE_RMS_EPS))
+
+
 def compute(x, pre, fn, gamma, scale, bias, weight, weight_scale):
-    output = hc_pre_rms(x, pre, fn, gamma, scale, bias)
+    output = _hc_pre_rms(x, pre, fn, gamma, scale, bias)
     codes, scales = quantize(output["norm"], "ocp_e4m3")
     qa = bf16(recipes_mx_dot(mx_decode(codes, scales), mx_decode(weight, weight_scale)))
     return dict(output, qa=qa, q=codes, qscale=scales)
@@ -214,7 +223,7 @@ def check_precision(case, views):
 
 def check_mx_panels(case, views):
     operands = logical_inputs(make_inputs(case))
-    reference_norm = hc_pre_rms(**{name: operands[name] for name in INPUTS[:6]})["norm"]
+    reference_norm = _hc_pre_rms(**{name: operands[name] for name in INPUTS[:6]})["norm"]
     reference_codes, reference_scales = quantize(reference_norm, "ocp_e4m3")
     errors = []
     checked = 0
