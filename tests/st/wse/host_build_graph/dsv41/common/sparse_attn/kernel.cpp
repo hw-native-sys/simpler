@@ -54,7 +54,7 @@ static void compute_sparse_attn(
             count = 128;
             mode = 0;
         } else if (records) {
-            count = lengths[1];
+            count = *lengths;
             if (count > 128) count = 128;
             mode = 2;
         } else {

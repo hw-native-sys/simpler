@@ -11,28 +11,45 @@
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.cases.c2_retrieval.golden import key_midpoint_projection
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection import latent, norm, sample
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import updated_cache
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_history import index_keys
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_midpoints import midpoint_row
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection import (
+    latent,
+    norm,
+    sample,
+    scan_qw_outputs,
+)
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import (
+    index_key_projection,
+    index_key_records,
+    updated_cache,
+)
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.retrieval import check_selection as check_retrieval
+from tests.st.wse.host_build_graph.dsv41.common.topology import LI_GROUPS
 
 
 def make_inputs(case):
-    start = 251 if case == "cross_page_two_batches" else 11
+    start = {"cross_page_two_batches": 251, "scan_top512": 1059}.get(case, 11)
     rng = np.random.default_rng(41083)
     split = np.array([0, 2, 1], "<u4")
     combined = np.array([1, 0, 2], "<u4")
     main = np.array([2, 1, 0], "<u4")
-    pool = rng.integers(0, 256, (384, 320), "u1")
-    keys = rng.integers(0, 256, (start // 2, 64), "u1")
-    scales = rng.integers(122, 128, (start // 2, 4), "u1")
-    inputs = dict(main=main, split=split, combined=combined, pool=pool, keys=keys, scales=scales, query=sample(2))
+    if case == "scan_top512":
+        split, combined, main = (rng.permutation(5).astype("<u4") for _ in range(3))
+    pool = rng.integers(0, 256, (128 * len(main), 320), "u1")
+    keys, scales = index_keys(41083, start // 2, {})
+    inputs = dict(main=main, split=split, combined=combined, pool=pool, keys=keys, scales=scales)
     if case == "key_midpoints":
-        weight, gamma, rotation = key_midpoint_projection()
+        weight = np.zeros((128, 512), "<f4")
+        weight[:, 0] = 1
+        gamma = np.tile(midpoint_row(), 4) * np.repeat([1, -1, 1, -1], 32)
+        rotation = np.zeros((4, 32, 2), "<f4")
+        rotation[..., 0] = 1
         return dict(
             inputs,
-            key_parameters=(weight, gamma),
+            key_parameters=(weight, gamma.astype("<f4")),
             latent=np.ones((4, 512), "<f4"),
-            batches=[dict(start=start, rotation=rotation[:4])],
+            batches=[dict(start=start, rotation=rotation)],
         )
 
     wk = np.zeros((512, 5120), "<f4")
@@ -49,6 +66,8 @@ def make_inputs(case):
         angles = rng.uniform(-1, 1, (4, 32))
         rotation = np.stack((np.cos(angles), np.sin(angles)), axis=-1).astype("<f4")
         batches.append(dict(start=start + offset, x=x, rotation=rotation))
+    if case == "scan_top512":
+        inputs["query"] = sample(2)
     return dict(inputs, compressor=compressor, key_parameters=key_parameters, batches=batches)
 
 
@@ -66,7 +85,13 @@ def reference(inputs):
             normalized = norm(pooled, compressor["gamma"])
             compressor["state"] = state
         history = (inputs["split"], inputs["combined"], *inputs["key_parameters"], data["rotation"], keys, scales)
-        caches = updated_cache(normalized, 2, data["start"], inputs["main"], pool, history)
+        records = index_key_records(normalized, *inputs["key_parameters"], data["rotation"], {})
+        if direct_key_input:
+            roped = index_key_projection(normalized, *inputs["key_parameters"], data["rotation"], {})
+            expected_rope = np.broadcast_to(inputs["key_parameters"][1], (4, 128))
+            np.testing.assert_array_equal(roped, expected_rope)
+            expected[f"key_rope_{batch}"] = roped[None]
+        caches = updated_cache(normalized, 2, data["start"], inputs["main"], pool, history, key_records=records)
         if not direct_key_input:
             pool = caches["pool"]
         pos = data["start"] // 2 + np.arange(len(normalized))
@@ -75,9 +100,39 @@ def reference(inputs):
         keys = np.concatenate((keys, codes))
         scales = np.concatenate((scales, exponents))
         records = np.concatenate((codes, exponents), axis=1)
-        expected[f"records_{batch}"] = records[:, None, :]
+        expected[f"records_{batch}"] = records[None, :, :]
+        shards = normalized.reshape(4, 8, 64).transpose(1, 0, 2)
+        expected[f"k_input_{batch}"] = np.pad(shards, ((0, 0), (0, 124), (0, 0)))
         expected[f"latest_{batch}"] = np.broadcast_to(records[-1], (1, 16, 68))
     expected["compressed_pool"] = pool[None]
     for name in ("split_k", "split_s", "combined_k"):
         expected[name] = np.broadcast_to(caches[name], (8, *caches[name].shape))
+    if "query" in inputs:
+        expected.update(scan_qw_outputs(inputs["query"]))
     return expected
+
+
+def check_selection(case, views):
+    inputs = make_inputs(case)
+    expected = reference(inputs)
+
+    roots = [members[0] for members in LI_GROUPS]
+    q = expected["scan_q"][roots, 0]
+    w = expected["scan_weights"][roots, 0]
+    start = inputs["batches"][0]["start"]
+    return check_retrieval(
+        dict(
+            start=start,
+            query_codes=q,
+            scan_weights=w,
+            history=(inputs["split"],),
+            read_only_cache={name: expected[name][0] for name in ("split_k", "split_s")},
+            observe_scores=True,
+        ),
+        views,
+        2,
+        False,
+        check_attention=False,
+        ordered=True,
+        cutoff_last=True,
+    )

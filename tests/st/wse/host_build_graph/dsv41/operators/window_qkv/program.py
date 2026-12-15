@@ -21,7 +21,7 @@ from .kernels.orchestration.deploy import capture_projection_inputs, deploy, lau
 __all__ = ["build", "register", "deploy", "launch", "prepare_resident", "capture_projection_inputs"]
 
 
-def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+def build(platform="wsesim", *, build_dir=None, pto_isa_root=None, wq_b_compensated=False):
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
@@ -29,7 +29,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     core = CoreCallable.build(
         signature=[D.INOUT, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 4,
         binary=compiler.compile_incore(
-            str(root / "incore/kernel.cpp"),
+            str(root / "incore" / ("compensated.cpp" if wq_b_compensated else "standard.cpp")),
             core_type="",
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
             build_dir=build_dir,

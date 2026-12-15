@@ -112,6 +112,20 @@ def tensor_endpoint(tensor, memory, *, child, core, device_id, allow_global=Fals
 
 
 # Resident producer completion dependencies.
+def invocation_args(blueprint, dependencies):
+    """Bind the prepared operands to this invocation's dependencies only."""
+    from simpler.task_interface import TaskArgs  # noqa: PLC0415
+
+    args = TaskArgs()
+    for index in range(blueprint.tensor_count()):
+        args.add_tensor(blueprint.tensor(index), blueprint.tag(index), transfer=blueprint.transfer(index))
+    for index in range(blueprint.scalar_count()):
+        args.add_scalar(blueprint.scalar(index))
+    if dependencies:
+        args.add_dep(*dependencies)
+    return args
+
+
 def resident_dependencies(inputs):
     """Wait submitted producers and retain genuine native task dependencies.
 

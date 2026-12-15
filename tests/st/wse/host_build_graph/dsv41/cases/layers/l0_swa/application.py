@@ -13,7 +13,7 @@ from tests.st.wse.host_build_graph.dsv41.layers.l0_swa import program
 
 from . import golden
 
-cases = ("l0_swa",)
+cases = tuple(golden.CASE_LAYERS)
 __all__ = ["program", "golden", "cases"]
 
 
@@ -24,7 +24,7 @@ def example(case, run, compare):
     for name, value in expected.items():
         if name in ("weights", "c2_state") or "_weight_" in name:
             compare(actual[name], value, atol=1e-5, rtol=1e-4, max_nrms=0.008)
-        elif name.endswith("_result"):
+        elif name == "engram_y" or name.endswith("_result"):
             compare(actual[name], value, atol=0.002, rtol=0.016, max_nrms=0.008)
         else:
             compare(actual[name], value)

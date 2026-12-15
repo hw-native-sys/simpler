@@ -9,23 +9,41 @@
 
 """End-to-end CPU evaluation. Source weights, EP itinerary and incoming cache are logical inputs."""
 
+import json
+from dataclasses import replace
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
 from tests.st.wse.host_build_graph.dsv41.common.deployment import EXPERT_UP
 from tests.st.wse.host_build_graph.dsv41.layers.sources import layer_sources
 
-from .attention import attend, c1_reuse_attention, read_bf16, update_window, window_projection, wo
-from .expert_projection import expert_outputs
+from .attention import attend, c1_reuse_attention, read_bf16, rotate, update_window, window_projection, wo
+from .cann_hc import hf32
+from .expert_projection import decoded_weight, expert_outputs
 from .experts import route_capacity
-from .gate import gate_reference
+from .gate import gate_reference, select_from_logits
 from .index_encoding import fp4_pack
 from .index_projection import latent, norm
-from .index_search import main_cache_encoding
-from .mix import hc_results
-from .numerics import bf16, mx_decode
+from .index_search import dequant, main_cache_encoding, position_scores
+from .mix import attention_coefficients, hc_results
+from .numerics import bf16, mx_decode, mx_quantize, rms_norm, round_fp64_to_bf16
 from .quant import quantize
+from .weights_reference import from_bf16
+
+
+class LayerTolerance(NamedTuple):
+    atol: float
+    rtol: float
+    max_error_ratio: float
+    source: str
+
+
+LAYER_RESULT_TOL = LayerTolerance(1e-2, 1 / 128, 0.005, "deepseek_v4_1_flash/moe.py:layer ffn output")
+LAYER_WEIGHT_TOL = LayerTolerance(1e-3, 1e-2, 0.0, "test_npu_moe_gating_top_k.py:routing weights")
+LAYER_K_DEQUANT_TOL = LayerTolerance(1e-2, 1 / 128, 0.005, "deepseek_v4_1_flash/indexer.py:k_cache dequant")
+FP4_BYTE_MATCH_RATIO = 0.01  # >99% packed-byte match (custom-npu_swiglu_group_quant.md:180)
 
 
 def front(config, operands):
@@ -44,27 +62,46 @@ def front(config, operands):
 
 
 def source_cache(cfg, hidden, attention, sample):
-    ratio, start, seed = cfg["index_ratio"], cfg["index_start"], cfg["index_seed"]  # noqa: F841
+    ratio, start = cfg["index_ratio"], cfg["index_start"]
+    family, _, _ = layer_sources(cfg["layer"])
     _, _, _, wk, wg, gamma, state, _ = sample["operands"]
     pooled, carry = latent(dict(x=hidden, wk=wk, wg=wg, state=state, start=start, ratio=ratio))
     y = norm(pooled, gamma)
     table, pool = attention["table"], attention["pool"]
     key_records = None
-    if cfg.get("layer") == 20:
-        # L20 uses BF16 Hadamard key projection; main-cache encoding consumes
-        # the Compressor latent.
-        from .k_reference import wk_partial, postprocess, quantize_k, sylvester, decode  # noqa: PLC0415, I001
-        from .weights_reference import sum_partials  # noqa: PLC0415
-
-        _, _, wk, gamma, cs, _, _ = sample["history"]
-        reduced = sum_partials(wk_partial(y[:, b : b + 64], wk[:, b : b + 64]) for b in range(0, 512, 64))
-        ht = decode(cfg["li_hadamard_transpose"]) if "li_hadamard_transpose" in cfg else sylvester().T
-        _, _, _, output = postprocess(
-            reduced, gamma, np.repeat(cs[:, :, 1], 2, axis=1), np.repeat(cs[:, :, 0], 2, axis=1), ht
-        )
-        key_records = quantize_k(output)
-    updated = updated_cache(y, ratio, start, table, pool, sample["history"], key_records=key_records)
+    key_projection = attention.get("index_projection") if family == "c2_full" else None
+    if family in ("c2_full", "c1_full"):
+        wk, gamma, cs = key_projection or sample["history"][2:5]
+        key_records = index_key_records(y, wk, gamma, cs, cfg)
+    updated = updated_cache(y, ratio, start, table, pool, sample["history"], key_projection, key_records=key_records)
     return dict(updated, carry=carry)
+
+
+def index_key_projection(y, wk, gamma, cs, options):
+    from .k_reference import decode, postprocess, sylvester, wk_partial  # noqa: PLC0415
+    from .weights_reference import sum_partials  # noqa: PLC0415
+
+    matrix = options.get("li_hadamard_transpose")
+    ht = (
+        decode(matrix)
+        if matrix is not None
+        else (sylvester().T if options.get("index_transform") == "hadamard" else None)
+    )
+    reduced = sum_partials(wk_partial(y[:, b : b + 64], wk[:, b : b + 64]) for b in range(0, 512, 64))
+    cs = np.asarray(cs)[: len(y)]
+    _, _, _, output = postprocess(
+        reduced, gamma, np.repeat(cs[:, :, 1], 2, axis=1), np.repeat(cs[:, :, 0], 2, axis=1), ht
+    )
+    return output
+
+
+def index_key_records(y, wk, gamma, cs, options):
+    output = index_key_projection(y, wk, gamma, cs, options)
+    if "li_hadamard_transpose" in options or options.get("index_transform") == "hadamard":
+        from .k_reference import quantize_k  # noqa: PLC0415
+
+        return quantize_k(output)
+    return fp4_pack(output)
 
 
 def updated_cache(y, ratio, start, table, pool, history, index_projection=None, *, key_records=None):
@@ -107,9 +144,10 @@ def updated_cache(y, ratio, start, table, pool, history, index_projection=None, 
     return dict(pool=pool, split_k=k, split_s=s, combined_k=both)
 
 
-def evaluate(inputs, *, attend=attend):
+def evaluate(inputs):
     cfg = inputs.options
     layer = cfg["layer"]
+    family, _, _ = layer_sources(layer)
     cache_dir = Path(cfg.get("rotated_cache_by_layer", {}).get(str(layer), cfg["cache_capture"]))
     x, mix, qa, qr = front(cfg, inputs.front)
     q, kv, cs, sn = window_projection(cfg, qr, mix["norm"], bf16_angles=True)
@@ -122,7 +160,7 @@ def evaluate(inputs, *, attend=attend):
         np.fromfile(cache_dir / "slots.bin", "<u4"),
     )
     outputs = {"window": window}
-    if layer == 0:
+    if family == "swa":
         visible, sink = inputs.sliding
         pool = None
         table = None
@@ -131,11 +169,11 @@ def evaluate(inputs, *, attend=attend):
         visible = inputs.attention["visible"]
         table = inputs.attention["table"]
         sink = inputs.attention["sink"]
-        if layer in (2, 20):
+        if family in ("c2_full", "c1_full"):
             updated = source_cache(cfg, mix["norm"], inputs.attention, inputs.index)
             outputs.update(updated)
             pool = updated["pool"]
-            # The complete visible set for these histories fits within 512 slots.
+            # For these signed short histories the entire visible set fits the 512 slots.
             ids = [np.arange((cfg["index_start"] + t + 1) // cfg["index_ratio"], dtype="<i4") for t in range(8)]
         else:
             pool = inputs.incoming["pool"]
@@ -245,12 +283,521 @@ def headers(rows, cap):
     return out.view("u1")[:, None, :]
 
 
-def layer_reference(inp):
+def _recipes_hc_pre_rms(x, pre, fn, gamma, scale, bias, *, norm_eps=1e-20, hc_eps=1e-6):
+    """Independent Recipes HcPreV2 + RMSNorm (DSv4.1-Flash norm_eps=1e-20, Sinkhorn hc_eps=1e-6)."""
+    flat = bf16(x).reshape(len(x), -1)
+    mix = flat @ hf32(fn, upstream=False).reshape(len(fn), -1).T
+    mix /= np.sqrt(np.mean(flat * flat, axis=1, keepdims=True) + np.float32(norm_eps))
+    streams = x.shape[1]
+    keys = (streams, 2 * streams)
+    pre_logits, post_logits, comb_logits = np.split(mix, keys, axis=1)
+    pre_bias, post_bias, comb_bias = np.split(bias, keys)
+    y = bf16(np.sum(x * np.asarray(pre, dtype=np.float32)[:, :, None], axis=1))
+    eps = np.float32(hc_eps)
+
+    def sigmoid(values):
+        return np.float32(1) / (np.float32(1) + np.exp(-values))
+
+    next_pre = sigmoid(pre_logits * scale[0] + pre_bias) + eps
+    post = np.float32(2) * sigmoid(post_logits * scale[1] + post_bias)
+    comb = (comb_logits * scale[2] + comb_bias).reshape(len(x), streams, streams)
+    comb = np.exp(comb - comb.max(axis=-1, keepdims=True))
+    comb = comb / comb.sum(axis=-1, keepdims=True) + eps
+    comb /= comb.sum(axis=-2, keepdims=True) + eps
+    for _ in range(19):
+        comb /= comb.sum(axis=-1, keepdims=True) + eps
+        comb /= comb.sum(axis=-2, keepdims=True) + eps
+    coeff = np.concatenate((next_pre, post, comb.reshape(len(x), -1)), axis=1)
+    return dict(y=y, norm=rms_norm(y, gamma, eps=norm_eps), coefficients=coeff)
+
+
+def _recipes_window_projection(config, qr, hidden):
+    """Independent Recipes Q/KV projections: FP64 matmul + BF16 RoPE angles."""
+    root = Path(config["projection"])
+    w = np.fromfile(root / "w_nz.bin", "u1").reshape(1024, 1280, 32).transpose(0, 2, 1).reshape(32768, 1280)
+    s = np.fromfile(root / "w_scale.bin", "u1").reshape(20, 32768, 2).transpose(1, 0, 2).reshape(32768, 40)
+    qr_act = mx_decode(*quantize(qr, "ocp_e4m3")).astype(np.float64)
+    q = np.empty((len(qr), 64, 512), dtype="<f4")
+    for head in range(64):
+        n = slice(512 * head, 512 * (head + 1))
+        q[:, head] = bf16((qr_act @ mx_decode(w[n], s[n]).astype(np.float64).T).astype(np.float32))
+    cos, sin = [
+        bf16(np.fromfile(Path(config["rotation"]) / (n + ".bin"), "<f4").reshape(8, 64)[:, ::2]) for n in ("cos", "sin")
+    ]
+    q = rotate(q, cos, sin)
+    root = Path(config["kv_projection"])
+    w = np.fromfile(root / "w_nz.bin", "u1").reshape(16, 5120, 32).transpose(0, 2, 1).reshape(512, 5120)
+    s = np.fromfile(root / "w_scale.bin", "u1").reshape(80, 512, 2).transpose(1, 0, 2).reshape(512, 160)
+    x = mx_decode(*quantize(hidden, "ocp_e4m3")).astype(np.float64)
+    kv = (x @ mx_decode(w, s).astype(np.float64).T).astype(np.float32)
+    return q, kv, cos, sin
+
+
+def _recipes_update_window(kv, gamma, cos, sin, initial, slots):
+    v = rms_norm(bf16(kv), gamma, eps=1e-20)
+    codes, scale = mx_quantize(rotate(v, cos, sin))
+    records = np.concatenate((codes, (scale.astype("<u2") << 7).view("u1")), axis=1)
+    result = initial.copy()
+    result[slots] = records
+    return result
+
+
+def _recipes_source_cache(cfg, hidden, attention, sample):
+    """Independent Recipes C1 source cache update: FP64 proj, eps=1e-20 RMSNorm, BF16 RoPE, Formula-B RNE FP4."""
+    from .k_reference import decode, sylvester  # noqa: PLC0415
+
+    ratio, start = cfg["index_ratio"], cfg["index_start"]
+    _, _, _, wk, wg, gamma, state, _ = sample["operands"]
+    pooled, carry = latent(dict(x=hidden, wk=wk, wg=wg, state=state, start=start, ratio=ratio))
+    y = rms_norm(pooled, gamma, eps=1e-20)
+    table, pool = attention["table"], attention["pool"].copy()
+    split, combined, w_key, g_key, cs, hist, scales = sample["history"]
+    n = len(y)
+    pos = np.arange(start // ratio, start // ratio + n)
+    cs_bf16 = bf16(cs)
+
+    def rotate_tail(a):
+        v = a.copy()
+        u, w = a[:, -64::2], a[:, -63::2]
+        v[:, -64::2] = bf16(u * cs_bf16[:n, :, 0] - w * cs_bf16[:n, :, 1])
+        v[:, -63::2] = bf16(w * cs_bf16[:n, :, 0] + u * cs_bf16[:n, :, 1])
+        return v
+
+    for slot, row in zip(128 * table[pos // 128] + pos % 128, rotate_tail(y)):
+        pool[slot] = np.frombuffer(main_cache_encoding(row), "u1")
+
+    key_proj = bf16((y.astype(np.float64) @ w_key.astype(np.float64).T).astype(np.float32))
+    key = rotate_tail(rms_norm(key_proj, g_key, eps=1e-20))
+    if "li_hadamard_transpose" in cfg or cfg.get("index_transform") == "hadamard":
+        ht = decode(cfg["li_hadamard_transpose"]) if "li_hadamard_transpose" in cfg else sylvester().T
+        key = bf16((key.astype(np.float64) @ ht.astype(np.float64).T / np.sqrt(128.0)).astype(np.float32))
+    packed = fp4_pack(key)
+    rows = len(split) * 128
+    k = np.full((rows, 64), 0xA5, "u1")
+    s = np.full((rows, 4), 0xA5, "u1")
+    both = np.full((rows // 8, 544), 0xA5, "u1")
+    for i, row in enumerate(np.concatenate((np.concatenate((hist, scales), axis=1), packed))):
+        slot = 128 * int(split[i // 128]) + i % 128
+        k[slot] = row[:64]
+        s[slot] = row[64:]
+        slot = 128 * int(combined[i // 128]) + i % 128
+        g, j = divmod(slot, 8)
+        both[g, 64 * j : 64 * j + 64] = row[:64]
+        both[g, 512 + 4 * j : 516 + 4 * j] = row[64:]
+    return dict(pool=pool, split_k=k, split_s=s, combined_k=both, carry=carry)
+
+
+def recipes_query_packet(qr_val, qweights, cs_q, options=None):
+    """Build the per-token (tokens, 32, 68) Indexer Q handoff packet aligned with Q/indexer_qw."""
+    from .k_reference import decode, sylvester  # noqa: PLC0415
+
+    cfg = options or {}
+    qr_f64 = np.asarray(qr_val, dtype=np.float64)
+    cs_f32 = np.asarray(cs_q, dtype=np.float32)
+    ht = None
+    if "li_hadamard_transpose" in cfg or cfg.get("index_transform") == "hadamard":
+        ht = (decode(cfg["li_hadamard_transpose"]) if "li_hadamard_transpose" in cfg else sylvester().T).astype(
+            np.float64
+        )
+    packet = np.empty((len(qr_f64), len(qweights), 68), dtype=np.uint8)
+    for h, (codes, scales) in enumerate(qweights):
+        w_q = mx_decode(codes, scales).astype(np.float64)
+        raw = (qr_f64 @ w_q.T).astype(np.float32)
+        rot = raw.copy()
+        left, right = raw[:, 64::2], raw[:, 65::2]
+        rot[:, 64::2] = left * cs_f32[:, :, 0] - right * cs_f32[:, :, 1]
+        rot[:, 65::2] = right * cs_f32[:, :, 0] + left * cs_f32[:, :, 1]
+        rot = bf16(rot)
+        if ht is not None:
+            rot = bf16((rot.astype(np.float64) @ ht.T / np.sqrt(128.0)).astype(np.float32))
+        packet[:, h] = fp4_pack(rot, "q")
+    return packet
+
+
+def _recipes_select_ids(cfg, qr, hidden, sample, split_k, split_s, split_pages, incoming, layer):
+    """Independent QLI/QSLI BF16-FMA Lightning Indexer scoring + Top-512 selection."""
+    _, _, ww, _, _, _, _, cs_q = sample["operands"]
+    qr_val = mx_decode(*quantize(qr, "ocp_e4m3"))
+    packet = recipes_query_packet(qr_val, sample["qweights"], cs_q, cfg)
+    decoded_q = dequant(packet[..., :64], packet[..., 64:])
+    head_w = bf16((bf16(hidden).astype(np.float64) @ ww.astype(np.float64).T).astype(np.float32) / np.float32(64.0))
+    ratio, start = cfg["index_ratio"], cfg["index_start"]
+    ids = []
+    if layer == 20:
+        for t in range(len(qr)):
+            visible = (start + t + 1) // ratio
+            pos = np.arange(visible, dtype=np.int32)
+            phys = 128 * split_pages[pos // 128] + pos % 128
+            k_val = dequant(split_k[phys], split_s[phys])
+            scores = position_scores(k_val @ decoded_q[t].T, head_w[t])
+            k_top = min(len(pos), 512)
+            chosen = pos[np.lexsort((pos, -scores))[:k_top]]
+            ids.append(np.sort(chosen).astype("<i4"))
+    else:
+        candidates = incoming["candidates"]
+        lengths = incoming["lengths"]
+        combined_pages = incoming["combined_pages"]
+        combined_k = incoming["combined"][0]
+        for t in range(len(qr)):
+            visible = (start + t + 1) // ratio
+            pos = np.array(
+                sorted(
+                    i
+                    for block in candidates[t, : lengths[t]]
+                    for i in range(int(block) * 8, min(int(block) * 8 + 8, visible))
+                ),
+                dtype=np.int32,
+            )
+            if len(pos) == 0:
+                ids.append(np.empty((0,), "<i4"))
+                continue
+            phys = 128 * combined_pages[pos // 128] + pos % 128
+            grp, off = divmod(phys, 8)
+            k_codes = np.stack([combined_k[g, 64 * j : 64 * j + 64] for g, j in zip(grp, off)])
+            k_scales = np.stack([combined_k[g, 512 + 4 * j : 516 + 4 * j] for g, j in zip(grp, off)])
+            k_val = dequant(k_codes, k_scales)
+            scores = position_scores(k_val @ decoded_q[t].T, head_w[t])
+            k_top = min(len(pos), 512)
+            chosen = pos[np.lexsort((pos, -scores))[:k_top]]
+            ids.append(np.sort(chosen).astype("<i4"))
+    return ids
+
+
+def _recipes_expert_outputs(seed, shared, slot_maps, weights, external):
+    fixture_columns = np.diff(16 * (320 * np.arange(37) // 36))
+    for slot in range(4):
+        route = np.asarray(slot_maps[slot], dtype=np.int32).reshape(-1, 2)
+        if not len(route):
+            yield np.empty((0, 5120), np.float32)
+            continue
+        x = shared[route[:, 1]] if slot == 3 else external[route[:, 0], route[:, 1]].copy()
+        if slot < 3:
+            local = route[:, 0] == 0
+            x[local] = shared[route[local, 1]]
+        inp = mx_decode(*quantize(x, "ocp_e4m3")).astype(np.float64)
+        w_gate = np.concatenate([decoded_weight(weights, seed, slot, j, 0, 64, 5120) for j in range(36)], axis=0)
+        w_up = np.concatenate([decoded_weight(weights, seed, slot, j, 1, 64, 5120) for j in range(36)], axis=0)
+        w_down = np.concatenate(
+            [decoded_weight(weights, seed, slot, j, 2, int(w), 2304) for j, w in enumerate(fixture_columns)], axis=0
+        )
+        # Gate/Up grouped matmul publishes BF16. An intermediate FP32 cast
+        # can turn a near-midpoint result into a tie before SwiGLU.
+        gate = np.minimum(round_fp64_to_bf16(inp @ w_gate.astype(np.float64).T), np.float32(10.0))
+        up = np.clip(round_fp64_to_bf16(inp @ w_up.astype(np.float64).T), np.float32(-10.0), np.float32(10.0))
+        with np.errstate(over="ignore"):
+            hidden = (gate / (np.float32(1.0) + np.exp(-gate))) * up
+        # Matches cann-recipes-infer swiglu_group_quant(quant_mode=1, round_scale=True, clamp_limit=10.0).
+        hq, hs = mx_quantize(hidden, round_input=False)
+        yield bf16((mx_decode(hq, hs).astype(np.float64) @ w_down.astype(np.float64).T).astype(np.float32))
+
+
+def recipes_routes(cfg, choices):
+    mapped = []
+    for slot, itinerary in enumerate(cfg["slot_rows"]):
+        route = [(rank, token) for rank, token in itinerary]
+        if slot == 3:
+            mapped.append(route)
+            continue
+        current = [(r, t) for r, t in route if r or slot in choices[t]]
+        current += [(0, t) for t in range(8) if (0, t) not in route and slot in choices[t]]
+        mapped.append(current)
+    return mapped
+
+
+def evaluate_recipes(inputs, *, wse_mhc=False):
+    """End-to-end Recipes-aligned CPU evaluation for rectified C1 layers (L20 Full, L24 Reindex)."""
+    cfg = inputs.options
+    layer = cfg["layer"]
+    cache_dir = Path(cfg.get("rotated_cache_by_layer", {}).get(str(layer), cfg["cache_capture"]))
+    x, pre, fn, gamma, scale, bias, w, ws = inputs.front[0]
+    mix = _recipes_hc_pre_rms(x, pre, fn, gamma, scale, bias)
+    encoded = mx_decode(*quantize(mix["norm"], "ocp_e4m3")).astype(np.float64)
+    qa = bf16((encoded @ mx_decode(w, ws).astype(np.float64).T).astype(np.float32))
+    qr = rms_norm(qa, inputs.front[1], eps=1e-20)
+    q, kv, cs, sn = _recipes_window_projection(cfg, qr, mix["norm"])
+    window = _recipes_update_window(
+        kv,
+        read_bf16(Path(cfg["kv_norm"]) / "gamma.bin", 512),
+        cs,
+        sn,
+        np.fromfile(cache_dir / "initial.bin", "u1").reshape(256, 544),
+        np.fromfile(cache_dir / "slots.bin", "<u4"),
+    )
+    outputs = {"window": window}
+    visible = inputs.attention["visible"]
+    table = inputs.attention["table"]
+    sink = inputs.attention["sink"]
+    if layer == 20:
+        updated = _recipes_source_cache(cfg, mix["norm"], inputs.attention, inputs.index)
+        outputs.update(updated)
+        pool = updated["pool"]
+        ids = _recipes_select_ids(
+            cfg,
+            qr,
+            mix["norm"],
+            inputs.index,
+            updated["split_k"],
+            updated["split_s"],
+            inputs.index["history"][0],
+            None,
+            layer=20,
+        )
+    else:
+        pool = inputs.incoming["pool"]
+        if layer == 24:
+            ids = _recipes_select_ids(
+                cfg,
+                qr,
+                mix["norm"],
+                inputs.index,
+                None,
+                None,
+                None,
+                inputs.incoming,
+                layer=24,
+            )
+        else:
+            ids = inputs.incoming["ids"]
+    outputs["ids"] = ids
+    fa = c1_reuse_attention(q, window, visible, sink, pool, table, ids)
+    attention, _ = wo(cfg, fa, cs, sn)
+    # WSE reduces the mHC projection and RMS statistics over 80 K64 owners.
+    # FP32 rounding in the coefficients can change a downstream MXFP8 code.
+    coeff = mix["coefficients"]
+    if wse_mhc:
+        coeff = attention_coefficients(x, fn, scale, bias, cfg.get("attn_coeff_cube", False))
+    comb = coeff[:, 8:].reshape(8, 4, 4)
+    combined = np.sum(x[:, :, None, :] * comb[..., None], axis=1)
+    z = bf16(combined + attention[:, None, :] * coeff[:, 4:8, None])
+    native = Path(cfg["native_root"])
+    pre_dir = native / "ffn-hc-950"
+    post = _recipes_hc_pre_rms(
+        z,
+        coeff[:, :4],
+        np.fromfile(pre_dir / "fn.bin", "<f4").reshape(24, 4, 5120),
+        read_bf16(native / "norm-a3-D105/gamma.bin", 5120),
+        np.fromfile(pre_dir / "scales.bin", "<f4"),
+        np.fromfile(pre_dir / "base.bin", "<f4"),
+    )
+    hidden = post["norm"]
+    gw, bias = inputs.gate
+    choices, weights = select_from_logits(bf16(hidden) @ bf16(gw).T, bias, upstream=True)
+    mapped = recipes_routes(cfg, choices)
+    rows = _recipes_expert_outputs(
+        cfg.get("expert_seed", 41112),
+        hidden,
+        mapped,
+        inputs.expert_weights,
+        inputs.tensors["ep"].data,
+    )
+    outputs.update(
+        expert=list(rows),
+        mapping=mapped,
+        choices=choices,
+        weights=weights,
+        dispatch_input=hidden,
+        post_z=z,
+        ffn_coeff=post["coefficients"],
+    )
+    return outputs
+
+
+def _measure_layer_tensor(actual, expected, tolerance=None):
+    if actual.shape != expected.shape or actual.dtype != expected.dtype:
+        return dict(
+            passed=False,
+            elements=0,
+            reason="shape/dtype mismatch",
+            actual=(actual.shape, actual.dtype.str),
+            expected=(expected.shape, expected.dtype.str),
+        )
+    size = int(expected.size)
+    if tolerance is None:
+        mask = actual != expected
+        errors = int(np.count_nonzero(mask))
+        first = list(map(int, np.argwhere(mask)[0])) if errors else None
+        return dict(passed=errors == 0, elements=size, bad=errors, allowed=0, first=first)
+    if not (np.isfinite(actual).all() and np.isfinite(expected).all()):
+        return dict(passed=False, elements=size, reason="non-finite values", source=tolerance.source)
+    value = actual.astype("f4", copy=False)
+    ref = expected.astype("f4", copy=False)
+    error = np.abs(value - ref)
+    metrics = tolerance._asdict()
+    mask = error > tolerance.atol + tolerance.rtol * np.abs(ref)
+    allowed = round(tolerance.max_error_ratio * size)
+    bad = int(np.count_nonzero(mask))
+    ref_norm = float(np.linalg.norm(ref.astype("f8").ravel()))
+    err_norm = float(np.linalg.norm(error.astype("f8").ravel()))
+    nrms = err_norm / ref_norm if ref_norm else (None if err_norm else 0.0)
+    first = list(map(int, np.argwhere(mask)[0])) if bad else None
+    return dict(
+        passed=bad <= allowed,
+        elements=size,
+        bad=bad,
+        allowed=allowed,
+        max_abs=float(error.max(initial=0)),
+        nrms=nrms,
+        first=first,
+        **metrics,
+    )
+
+
+def _measure_fp4_bytes(actual, expected, max_error_ratio=FP4_BYTE_MATCH_RATIO):
+    if actual.shape != expected.shape or actual.dtype != expected.dtype:
+        return dict(
+            passed=False,
+            elements=0,
+            reason="shape/dtype mismatch",
+            actual=(actual.shape, actual.dtype.str),
+            expected=(expected.shape, expected.dtype.str),
+        )
+    size = int(expected.size)
+    mask = actual != expected
+    bad = int(np.count_nonzero(mask))
+    allowed = round(max_error_ratio * size)
+    first = list(map(int, np.argwhere(mask)[0])) if bad else None
+    return dict(
+        passed=bad <= allowed,
+        elements=size,
+        bad=bad,
+        allowed=allowed,
+        first=first,
+        max_error_ratio=max_error_ratio,
+        source="custom-npu_swiglu_group_quant.md:fp4 byte match >99%",
+    )
+
+
+def _new_index_slots(inputs, combined=False):
+    history = inputs.index["history"]
+    pages, records = history[int(combined)], history[5]
+    ratio, start = (inputs.options[key] for key in ("index_ratio", "index_start"))
+    positions = np.arange(len(records), (start + len(inputs.front[0][0])) // ratio)
+    return 128 * pages[positions // 128] + positions % 128
+
+
+def measure_layer_fp4(name, actual, expected, inputs):
+    """Allow FP4 code differences only in the slots written by this invocation."""
+    reference = expected[name]
+    if actual.shape != reference.shape or actual.dtype != reference.dtype:
+        return {name: _measure_layer_tensor(actual, reference)}
+    slots = _new_index_slots(inputs, combined=name == "combined_k")
+    if name == "split_k":
+        payload = actual[0]
+        reference_payload = reference[0]
+    else:
+        payload = actual[0, :, :512].reshape(-1, 64)
+        reference_payload = reference[0, :, :512].reshape(-1, 64)
+
+    mask = np.zeros(reference.shape[1:], dtype=bool)
+    if name == "split_k":
+        mask[slots] = True
+    else:
+        groups, columns = np.divmod(slots, 8)
+        mask[groups[:, None], columns[:, None] * 64 + np.arange(64)] = True
+    results = {
+        name: _measure_fp4_bytes(payload[slots], reference_payload[slots]),
+        f"{name}_unchanged": _measure_layer_tensor(actual[0][~mask], reference[0][~mask]),
+        f"{name}_replicas": _measure_layer_tensor(actual[1:], np.broadcast_to(actual[0], actual[1:].shape)),
+    }
+    if name == "combined_k" and len(slots):
+        scales = actual[0, :, 512:].reshape(-1, 4)[slots]
+        reference_scales = reference[0, :, 512:].reshape(-1, 4)[slots]
+        results["combined_k_dequant"] = _measure_layer_tensor(
+            dequant(payload[slots], scales),
+            dequant(reference_payload[slots], reference_scales),
+            LAYER_K_DEQUANT_TOL,
+        )
+    return results
+
+
+def measure_layer_outputs(inputs, views, expected):
+    """Measure layer outputs against the reference in logical shard order."""
+    results = {}
+    for name, ref in expected.items():
+        if name not in views:
+            results[name] = dict(passed=False, elements=int(ref.size), reason="missing view")
+            continue
+        actual = np.stack([views[name][owner] for owner in sorted(views[name])])
+        if name == "weights" or "_weight_" in name:
+            results[name] = _measure_layer_tensor(actual, ref, LAYER_WEIGHT_TOL)
+        elif name.endswith("_result"):
+            results[name] = _measure_layer_tensor(actual, ref, LAYER_RESULT_TOL)
+        elif name in ("split_k", "combined_k"):
+            results.update(measure_layer_fp4(name, actual, expected, inputs))
+        else:
+            results[name] = _measure_layer_tensor(actual, ref, None)
+    if "split_k" in views and "split_s" in views and "split_k" in expected:
+        actual_k = np.stack([views["split_k"][o] for o in sorted(views["split_k"])])
+        actual_s = np.stack([views["split_s"][o] for o in sorted(views["split_s"])])
+        slots = _new_index_slots(inputs)
+        if len(slots) and actual_k.shape == expected["split_k"].shape and actual_s.shape == expected["split_s"].shape:
+            results["split_k_dequant"] = _measure_layer_tensor(
+                dequant(actual_k[0, slots], actual_s[0, slots]),
+                dequant(expected["split_k"][0, slots], expected["split_s"][0, slots]),
+                LAYER_K_DEQUANT_TOL,
+            )
+    return results
+
+
+def check_layer_precision(
+    case, inputs, views, *, separately_checked=(), wse_mhc=False, observations=None, exported=None
+):
+    expected = layer_reference(inputs, wse_mhc=wse_mhc)
+    if exported is not None:
+        # L24 binds the default reference for example() and selects WSE mHC for its final check.
+        original = layer_reference(inputs) if wse_mhc else expected
+        if original.keys() != exported.keys() or any(
+            value.dtype != exported[name].dtype
+            or value.shape != exported[name].shape
+            or value.tobytes() != exported[name].tobytes()
+            for name, value in original.items()
+        ):
+            raise ValueError("native predecessor references differ from the logical layer inputs")
+    for name in separately_checked:
+        del expected[name]
+    results = measure_layer_outputs(inputs, views, expected)
+    if observations is not None:
+        observations.update(results)
+    print(json.dumps(dict(case=case, observations=results), sort_keys=True), flush=True)
+    errors = [f"{case} {name}: {res}" for name, res in results.items() if not res["passed"]]
+    return errors, sum(res["elements"] for res in results.values())
+
+
+def layer_reference(inp, *, wse_mhc=False):
     layer = inp.options["layer"]
-    result = evaluate(inp, attend=c1_reuse_attention if layer == 25 else attend)
+    engram_y = None
+    if getattr(inp, "engram", None) is not None:
+        from . import engram as engram_golden  # noqa: PLC0415
+
+        operands, qr_gamma = inp.front
+        x = operands[0]
+        x = np.asarray(x if isinstance(x, np.ndarray) else getattr(x, "data", x))
+        if x.dtype.kind == "u" and x.dtype.itemsize == 2:
+            x = from_bf16(x)
+        mask = np.asarray(inp.engram["image_mask"])
+        if mask.shape != (engram_golden.TOKENS,) or mask.dtype != np.bool_:
+            raise ValueError("Expected boolean image mask [8]")
+        if mask.all():
+            residual = bf16(x)
+            engram_y = engram_golden.residual_shards(residual)
+        else:
+            engram_y = engram_golden.reference(dict(inp.engram, x=x))["y"]
+            shards = engram_y.reshape(engram_golden.OWNERS, *x.shape[:2], engram_golden.SHARD)
+            residual = shards.transpose(1, 2, 0, 3).reshape(x.shape)
+        inp = replace(inp, front=((residual, *operands[1:]), qr_gamma))
+    if layer in (20, 24):
+        result = evaluate_recipes(inp, wse_mhc=wse_mhc)
+    else:
+        result = evaluate(inp)
+    expected = layer_outputs(inp, result)
+    if engram_y is not None:
+        expected["engram_y"] = engram_y
+    return expected
+
+
+def layer_outputs(inp, result):
+    layer = inp.options["layer"]
     expected = tail_outputs(inp, result)
-    if layer == 0:
-        return expected
     (family, _, _) = layer_sources(layer)
     if family.endswith("full") or family == "c1_reindex":
         expected["selected_positions"] = headers(result["ids"], 512)
@@ -263,5 +810,8 @@ def layer_reference(inp):
         if family == "c2_full":
             expected["c2_state"] = result["carry"].reshape(2, 8, 64).transpose(1, 0, 2)
         else:
-            expected["candidate_blocks"] = headers([np.arange((len(row) + 7) // 8) for row in result["ids"]], 2048)
+            candidates = result.get("candidates")
+            if candidates is None:
+                candidates = [np.arange((len(row) + 7) // 8) for row in result["ids"]]
+            expected["candidate_blocks"] = headers(candidates, 2048)
     return expected

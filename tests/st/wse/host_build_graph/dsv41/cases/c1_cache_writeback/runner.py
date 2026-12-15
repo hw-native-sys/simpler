@@ -32,8 +32,13 @@ def compare(actual, expected, *, exact=False):
 def _collect(worker, binding):
     if "endpoint" in binding:
         return read(worker, binding["endpoint"], "u1", binding["shape"])
-    if isinstance(binding.get("endpoints"), list):
-        return np.stack([read(worker, endpoint, "u1", (1, 1024)) for endpoint in binding["endpoints"]])
+    if isinstance(binding.get("endpoints"), (list, tuple)):
+        return np.stack(
+            [
+                read(worker, endpoint, binding.get("dtype", "u1"), binding["shape"][1:])
+                for endpoint in binding["endpoints"]
+            ]
+        )
     if binding["memory"] == "global":
         host = worker.create_buffer(binding["nbytes"])
         try:
@@ -82,8 +87,13 @@ def run_case(case, work, *, profile=None, pto_isa_root=None, capture=False, devi
                     for name, binding in bindings.items():
                         if name in ("compressed_pool", "split_k", "split_s", "combined_k") or name not in actual:
                             actual[name] = _collect(worker, binding)
-                    assert record["delivery"]["foreign_gm_pe_spans"] > 0
-                    assert record["delivery"]["local_sram_pe_spans"] > 0
+                    assert record["delivery"]["foreign_bytes"] > 0
+                    assert record["delivery"]["local_bytes"] > 0
+                    assert record["delivery"]["measured_bytes"] == 8192
+                    assert record["delivery"]["members"] == record["delivery"]["receivers"] == 120
+                    assert len(record["delivery"]["zero_incoming_members"]) == 112
+                    assert record["writeback"]["publication_payload_bytes"] == 8 * 68
+                    assert record["writeback"]["target_payload_bytes"] == 8 * 8 * 136
                     assert record["reader"]["members"] == record["reader"]["receivers"] == 120
                     assert record["reader"]["measured_bytes"] == 16 * 68
                     assert record["reader"]["foreign_bytes"] > 0

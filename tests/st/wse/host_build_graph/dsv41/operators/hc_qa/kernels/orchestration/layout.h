@@ -11,8 +11,6 @@
 #pragma once
 #include <cstdint>
 namespace layout {
-inline constexpr uint64_t X = 0;
-inline constexpr uint64_t PRE_MIX = 4096;
 inline constexpr uint64_t FN = 4224;
 inline constexpr uint64_t GAMMA = 28800;
 inline constexpr uint64_t SCALES = 28928;

@@ -165,47 +165,32 @@ class Deployment:
         }
 
     def resident_outputs(self, completion):
-        owners = tuple(range(8))
-        addresses = {owner: self.addresses[owner] + L.LATENT for owner in owners}
-        endpoints = {
-            owner: tensor_transfer.Endpoint(
-                addresses[owner], 1024, *self.placement[owner], self.device_ids[self.placement[owner][0]]
-            )
-            for owner in owners
-        }
-        latent = dict(
-            worker=self.worker,
-            memory="sram",
-            device_ids=self.device_ids,
-            owners=owners,
-            shape=(4, 64),
-            dtype="bf16",
-            addresses=addresses,
-            endpoints=endpoints,
-            nbytes=1024,
-            backing_bytes=1024,
-            completion=completion,
-        )
-        return dict(
-            latent_k64=latent,
-            c2_state=dict(
+        owners = self.options["owners"]
+
+        def resident(offset, shape, dtype, nbytes):
+            addresses = {owner: self.addresses[rank] + offset for rank, owner in enumerate(owners)}
+            endpoints = {
+                owner: tensor_transfer.Endpoint(
+                    addresses[owner], nbytes, *self.placement[rank], self.device_ids[self.placement[rank][0]]
+                )
+                for rank, owner in enumerate(owners)
+            }
+            return dict(
                 worker=self.worker,
                 memory="sram",
                 device_ids=self.device_ids,
                 owners=owners,
-                shape=(2, 64),
-                dtype="fp32",
-                addresses={o: self.addresses[o] + L.STATE for o in owners},
-                endpoints={
-                    o: tensor_transfer.Endpoint(
-                        self.addresses[o] + L.STATE, 512, *self.placement[o], self.device_ids[self.placement[o][0]]
-                    )
-                    for o in owners
-                },
-                nbytes=512,
+                shape=shape,
+                dtype=dtype,
+                addresses=addresses,
+                endpoints=endpoints,
+                nbytes=nbytes,
                 completion=completion,
-            ),
-        )
+            )
+
+        latent = resident(L.LATENT, (4, 64), "bf16", 1024)
+        latent["backing_bytes"] = 1024
+        return dict(latent_k64=latent, c2_state=resident(L.STATE, (2, 64), "fp32", 512))
 
     def _resident(self, memories, *, build_dir, pto_isa_root):
         cursor = self.binding.next_global_offset + 64
@@ -354,6 +339,7 @@ def prepare(
         {"c2_state": [(r, L.STATE, 512) for r in range(8)], "latent_k64": [(r, L.LATENT, 512) for r in range(8)]},
         dict(
             batches=len(batch_bindings),
+            owners=tuple(members[:8]),
             start=inputs["start"],
             main="main_cache" in inputs,
         ),

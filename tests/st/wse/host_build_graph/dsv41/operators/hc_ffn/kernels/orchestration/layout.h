@@ -10,7 +10,6 @@
  */
 #pragma once
 namespace layout {
-constexpr unsigned RESIDUAL = 0;
 constexpr unsigned ATTENTION = 4096;
 constexpr unsigned COEFF = 5120;
 constexpr unsigned FN = 5888;

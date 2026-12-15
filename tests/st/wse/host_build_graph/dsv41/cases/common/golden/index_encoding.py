@@ -17,9 +17,11 @@ def fp4_pack(x, branch=None):
     if branch == "q":
         exponent = np.where(np.all(grouped == 0, axis=-1), 0, exponent)
     reduced = grouped / np.exp2(exponent).astype("f4")[..., None]
-    if branch in ("q", "k"):
+    if branch == "q":
+        reduced = np.where(grouped == 0, np.float32(0), reduced)
+    if branch == "k":
         cutoffs = np.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5], dtype="f4")
-        n = np.searchsorted(cutoffs, np.abs(reduced), side="right" if branch == "q" else "left").astype("u1")
+        n = np.searchsorted(cutoffs, np.abs(reduced), side="left").astype("u1")
         n = (n | ((reduced < 0).astype("u1") << 3)).reshape(x.shape)
         return np.concatenate((n[..., ::2] | (n[..., 1::2] << 4), (exponent + 127).astype("u1")), axis=-1)
     levels = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], "f4")
@@ -31,18 +33,3 @@ def fp4_pack(x, branch=None):
     o = np.take_along_axis(distance, odd[..., None], axis=-1)[..., 0]
     n = (np.where(e <= o, even, odd) | (np.signbit(reduced) << 3)).astype("u1").reshape(x.shape)
     return np.concatenate((n[..., ::2] | (n[..., 1::2] << 4), (exponent + 127).astype("u1")), axis=-1)
-
-
-def query_rotation(raw, cs, mode):
-    out = raw.copy()
-    if mode == "qw_split_k_adjacent":
-        tail = raw[:, 64:]
-        partner = np.concatenate((-tail[:, 32:], tail[:, :32]), axis=1)
-        cos = np.repeat(cs[:, :, 0], 2, axis=1)
-        sin = np.repeat(cs[:, :, 1], 2, axis=1)
-        out[:, 64:] = ((tail * cos).astype("f8") + partner.astype("f8") * sin).astype("f4")
-    else:
-        left, right = raw[:, 64::2], raw[:, 65::2]
-        out[:, 64::2] = left * cs[:, :, 0] - right * cs[:, :, 1]
-        out[:, 65::2] = right * cs[:, :, 0] + left * cs[:, :, 1]
-    return out

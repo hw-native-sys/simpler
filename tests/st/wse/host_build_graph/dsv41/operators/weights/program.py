@@ -27,14 +27,14 @@ class Program:
     core: object
     orchestration: bytes
 
-    def register(self, worker):
+    def register(self, worker, *, kernel_id=0):
         return worker.register(
             ChipCallable.build(
                 signature=[D.INOUT] * 20 + [D.IN, D.INOUT] + [D.SCALAR] * 9,
                 func_name="aicpu_orchestration_entry",
                 config_name="aicpu_orchestration_config",
                 binary=self.orchestration,
-                children=[(0, self.core)],
+                children=[(kernel_id, self.core)],
             )
         )
 

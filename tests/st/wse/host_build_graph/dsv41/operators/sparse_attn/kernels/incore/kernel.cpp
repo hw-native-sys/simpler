@@ -45,18 +45,10 @@ static void execute_sparse_attn_native(int64_t *args) {
 }
 
 extern "C" void execute_sparse_attn(int64_t *args) {
+    const auto *metadata = sparse_tensor<uint64_t>(args[0]);
     operator_linx::invoke(args, [&] {
-        execute_sparse_attn_native<false>(args);
+        if (metadata[8]) execute_sparse_attn_native<true>(args);
+        else execute_sparse_attn_native<false>(args);
     });
 }
-extern "C" void execute_sparse_attn_online(int64_t *args) {
-    operator_linx::invoke(args, [&] {
-        execute_sparse_attn_native<true>(args);
-    });
-}
-extern "C" void kernel_entry(int64_t *args) {
-    const auto *workspace = sparse_tensor<uint8_t>(args[0]);
-    const auto *metadata = reinterpret_cast<const uint64_t *>(workspace);
-    if (metadata[8]) execute_sparse_attn_online(args);
-    else execute_sparse_attn(args);
-}
+extern "C" void kernel_entry(int64_t *args) { execute_sparse_attn(args); }

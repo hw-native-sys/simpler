@@ -18,6 +18,8 @@ from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_groups
+from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_compressor
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor.kernels.orchestration import layout as L
 
@@ -50,7 +52,7 @@ def _read(worker, address, nbytes):
 def compare(actual, expected, *, exact=False, atol=0, rtol=0, max_nrms=None):
     actual = np.asarray(actual)
     expected = np.asarray(expected)
-    assert actual.shape == expected.shape
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
     if exact or (atol == 0 and rtol == 0):
         np.testing.assert_array_equal(actual, expected)
         return
@@ -134,6 +136,9 @@ def run_case(case, work, *, platform="wsesim", capture=False, device_ids=(0, 1, 
         entry = compiled.register(worker)
         worker.init()
 
+        result = {}
+        checks = []
+
         def run(inputs):
             deployment = program.prepare(
                 worker,
@@ -143,9 +148,8 @@ def run_case(case, work, *, platform="wsesim", capture=False, device_ids=(0, 1, 
                 device_ids=device_ids,
             )
             config = CallConfig()
-            config.enable_chip_swimlane = 2 if capture else 0
+            config.enable_chip_swimlane = 2 if capture else int(os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1")
             config.output_prefix = str(work / "capture")
-            result = {}
             for batch in range(len(inputs["batches"])):
                 deployment.launch_batch(entry, batch, config=config).wait(timeout=600)
                 suffix = f"_{batch}" if len(inputs["batches"]) > 1 else ""
@@ -153,6 +157,9 @@ def run_case(case, work, *, platform="wsesim", capture=False, device_ids=(0, 1, 
                 if deployment.transfers is not None:
                     deployment.transfers.verify(worker)
                 route = _routes(deployment)
+            check_compressor(
+                work / "capture", entry, device_ids, inputs["members"], batches=len(inputs["batches"]), collect=True
+            )
             (work / "routes.json").write_text(json.dumps(route, indent=2))
             # Every source-declared collected copy is exact against its first replica.
             for name, value in result.items():
@@ -160,7 +167,20 @@ def run_case(case, work, *, platform="wsesim", capture=False, device_ids=(0, 1, 
                     np.testing.assert_array_equal(value, np.broadcast_to(value[0], value.shape))
             return result
 
-        application.example(case, run, compare)
+        groups = {}
+
+        def check(actual, expected=None, *, final_check=None, **kwargs):
+            name = next(name for name, value in result.items() if value is actual)
+            if final_check is not None:
+                groups.setdefault(final_check, []).append(name)
+            else:
+                compare(actual, expected, **kwargs)
+                checks.append(dict(output=name, check="owner" if kwargs else "exact", elements=actual.size, **kwargs))
+
+        application.example(case, run, check)
+        views = {key: dict(enumerate(rows)) for key, rows in result.items()}
+        checks.extend(check_groups(case, application.final_checks, groups, views))
+        (work / "checks.json").write_text(json.dumps(checks, indent=2) + "\n")
         return {"case": case, "status": "PASS"}
     finally:
         worker.close()

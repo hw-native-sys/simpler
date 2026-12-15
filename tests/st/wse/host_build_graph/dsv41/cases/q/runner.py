@@ -17,7 +17,7 @@ from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
 from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_groups, read
 from tests.st.wse.host_build_graph.dsv41.cases.q import application, golden, qa_norm_input
 from tests.st.wse.host_build_graph.dsv41.common import tensor_transfer
 from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
@@ -33,7 +33,7 @@ def _profile(profile):
     return manifest
 
 
-def compare(actual, expected, *, exact=False):
+def compare_exact(actual, expected, *, exact=False):
     actual, expected = np.asarray(actual), np.asarray(expected)
     assert exact
     assert actual.shape == expected.shape, (actual.shape, expected.shape)
@@ -172,8 +172,29 @@ def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, sour
                 )
             return actual
 
+        checks = []
+
+        def observe(inputs):
+            observed.clear()
+            observed.update(run(inputs))
+            return observed
+
+        def compare(actual, expected=None, *, exact=False, final_check=None):
+            name = next(name for name, array in observed.items() if array is actual)
+            if final_check is None:
+                compare_exact(actual, expected, exact=exact)
+                checks.append(dict(output=name, check="exact", elements=actual.size))
+                return
+            groups.setdefault(final_check, []).append(name)
+
+        observed = {}
+        spec = qa_norm_input.input_spec() if source_mode else None
         for _ in range(repetitions):
-            application.example(case, run, compare, spec=qa_norm_input.input_spec() if source_mode else None)
+            groups = {}
+            application.example(case, observe, compare, spec=spec)
+            views = {field: dict(enumerate(array)) for field, array in observed.items()}
+            checks.extend(check_groups(case, application.final_checks, groups, views, spec=spec))
+        (work / "checks.json").write_text(json.dumps(checks, indent=2) + "\n")
         (work / "binding-evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
         return dict(
             case=case,

@@ -62,14 +62,14 @@ class Program:
         }
 
 
-def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_bf16=True):
+def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_bf16=True, compensated_projection=False):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = Compiler(platform, recipes_bf16=recipes_bf16)
     root = Path(__file__).parent / "kernels"
     core = CoreCallable.build(
         signature=[D.INOUT, D.IN, D.IN, D.INOUT, D.IN] + [D.SCALAR] * 4,
         binary=compiler.compile_incore(
-            str(root / "incore/kernel.cpp"),
+            str(root / "incore" / ("compensated.cpp" if compensated_projection else "standard.cpp")),
             core_type="",
             build_dir=build_dir,
             pto_isa_root=pto_isa_root,

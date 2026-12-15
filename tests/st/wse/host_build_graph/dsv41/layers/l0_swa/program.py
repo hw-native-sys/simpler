@@ -11,6 +11,7 @@
 
 from pathlib import Path
 
+from ...operators.engram import program as engram_program
 from ...operators.ffn import program as ffn_program
 from ...operators.gate import program as gate_program
 from ...operators.hc_ffn import program as hc_program
@@ -23,22 +24,30 @@ from .kernels.orchestration.deploy import create_binding, deploy, input_window, 
 __all__ = ["build", "create_binding", "deploy", "input_window", "output_ffn"]
 
 
-def build(platform="wsesim", *, build_dir, pto_isa_root=None, publish_layer_output=False):
+def build(
+    platform="wsesim",
+    *,
+    build_dir,
+    pto_isa_root=None,
+    publish_layer_output=False,
+    recipes_dispatch=False,
+    recipes_bf16=False,
+    compensated_projection=False,
+    wq_b_compensated=False,
+):
     root = Path(build_dir)
     root.mkdir(parents=True, exist_ok=True)
     programs = {}
-    for name, module in (
-        ("front", mla_program),
-        ("wo_input", input_program),
-        ("wo_projection", projection_program),
-        ("hc_ffn", hc_program),
-        ("gate", gate_program),
-        ("ffn", ffn_program),
+    for name, module, flags in (
+        ("engram", engram_program, {}),
+        ("front", mla_program, {"wq_b_compensated": wq_b_compensated}),
+        ("wo_input", input_program, {}),
+        ("wo_projection", projection_program, {}),
+        ("hc_ffn", hc_program, {}),
+        ("gate", gate_program, {"recipes_dispatch": recipes_dispatch}),
+        ("ffn", ffn_program, {"recipes_bf16": recipes_bf16, "compensated_projection": compensated_projection}),
     ):
-        source_flags = (
-            {"recipes_dispatch": False} if name == "gate" else {"recipes_bf16": False} if name == "ffn" else {}
-        )
-        programs[name] = module.build(platform, build_dir=root / name, pto_isa_root=pto_isa_root, **source_flags)
+        programs[name] = module.build(platform, build_dir=root / name, pto_isa_root=pto_isa_root, **flags)
     programs["swa"] = swa_program.build_program(root / "swa", pto_isa_root=pto_isa_root)
     if publish_layer_output:
         programs["combine"] = ffn_program.build_combine(platform, build_dir=root / "combine", pto_isa_root=pto_isa_root)

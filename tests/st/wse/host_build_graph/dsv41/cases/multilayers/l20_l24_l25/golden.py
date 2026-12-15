@@ -97,7 +97,7 @@ def evaluate_chain(inputs, *, actual_boundary=None):
                 x = x.transpose(1, 2, 0, 3).reshape(8, 4, 5120)
                 pre_mix = actual_boundary[f"l{previous}_pre_mix"][0]
             sample = with_boundary(sample, x, pre_mix, incoming)  # noqa: F821 -- previous source loop iteration publishes incoming.
-        result = evaluate_l25(sample) if layer == 25 else layer_math.evaluate(sample)
+        result = evaluate_l25(sample) if layer == 25 else layer_math.evaluate_recipes(sample, wse_mhc=True)
         outputs = layer_math.tail_outputs(sample, result)
         for slot, width in enumerate((64, 64, 64, 128)):
             name = f"slot{slot}_result"
@@ -114,6 +114,8 @@ def evaluate_chain(inputs, *, actual_boundary=None):
                 pool=result["pool"],
                 candidates=headers.view("<i4")[:, 0, 1:],
                 lengths=np.array([len(row) for row in candidates]),
+                combined=[result["combined_k"]],
+                combined_pages=sample.index["history"][1],
             )
             outputs.update(
                 compressed_pool=result["pool"][None],

@@ -16,37 +16,31 @@ struct Segment {
     uint32_t source, from, to, bytes;
 };
 
-template <class Group>
-inline uint64_t segment_source(const Group &lane, const Segment &span) {
-    if constexpr (requires { lane.segment_source(span.source, uint64_t(span.from), uint64_t(span.bytes)); })
-        return lane.segment_source(span.source, span.from, span.bytes);
-    else return lane.peer_address(span.source, reinterpret_cast<uint64_t>(lane.local + span.from), span.bytes);
+inline uint64_t segment_source(peer::Group lane, const Segment &span, uint64_t first, uint64_t bytes, unsigned) {
+    // One route slot per PE and source records the largest executed slice.
+    if (span.source >= lane.size()) __builtin_trap();
+    if (lane.observations && lane.observations[span.source].bytes > bytes) lane.observations = nullptr;
+    return lane.peer_address(span.source, reinterpret_cast<uint64_t>(lane.local + span.from + first), bytes);
 }
-template <class Group>
-inline void observe_segment_read(const Group &lane, unsigned member, uint64_t from, uint64_t bytes, unsigned pe) {
-    if constexpr (requires { lane.observe_read(member, from, bytes, pe); }) lane.observe_read(member, from, bytes, pe);
+inline uint64_t
+segment_source(const peer_regions::Group &lane, const Segment &span, uint64_t first, uint64_t bytes, unsigned pe) {
+    const auto source = lane.segment_source(span.source, span.from, span.bytes);
+    lane.observe_read(span.source, uint64_t(span.from) + first, bytes, pe);
+    return source + first;
 }
 template <class Group>
 inline void
 gather_segments(const Group &lane, unsigned pe, const Segment *spans, uint64_t count, uint8_t *destination = nullptr) {
     if (pe >= 4) __builtin_trap();
-    unsigned full_tiles = 0;
     if (lane.has_barrier()) lane.sync();
     for (uint64_t i = 0; i < count; ++i) {
         const auto &span = spans[i];
-        auto *src = reinterpret_cast<const uint8_t *>(segment_source(lane, span));
-        auto *dst = (destination ? destination : lane.local) + span.to;
-        if (span.bytes == 128 && ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 31u) == 0) {
-            if (full_tiles++ % 4 == pe) {
-                observe_segment_read(lane, span.source, span.from, 128, pe);
-                copy_bytes(dst, src, 128);
-            }
-            continue;
-        }
         const uint64_t first = uint64_t(span.bytes) * pe / 4;
         const uint64_t end = uint64_t(span.bytes) * (pe + 1) / 4;
-        observe_segment_read(lane, span.source, uint64_t(span.from) + first, end - first, pe);
-        copy_bytes(dst + first, src + first, end - first);
+        if (first == end) continue;
+        auto *src = reinterpret_cast<const uint8_t *>(segment_source(lane, span, first, end - first, pe));
+        auto *dst = (destination ? destination : lane.local) + span.to;
+        copy_bytes(dst + first, src, end - first);
     }
     if (lane.has_barrier()) lane.sync();
 }

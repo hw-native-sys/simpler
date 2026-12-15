@@ -21,6 +21,7 @@ from tests.st.wse.build_profile import L25_CONFIG, digest
 from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import collect
 from tests.st.wse.host_build_graph.dsv41.layers.l0_swa import program
 
+from ...engram.runner import verify_handoff
 from . import golden
 
 
@@ -70,7 +71,10 @@ def run_case(case, work, *, capture=False, device_ids=(0, 1, 2, 3)):
         for name in ("gate", "ffn"):
             roots = [stages[name].arenas[r] for r in (0, 30, 60, 90)]
             assert len({e.device_id for e in roots}) == 4
+        if "engram_y" in expected:
+            routes["engram"] = verify_handoff(worker, binding, inputs)
         evidence = dict(
+            layer=inputs.options["layer"],
             case=case,
             checks=checks,
             routes=routes,

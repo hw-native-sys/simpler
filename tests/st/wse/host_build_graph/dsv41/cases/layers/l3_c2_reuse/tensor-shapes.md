@@ -1,9 +1,8 @@
 # l3_c2_reuse
 
 The contract comes from original wse-kernel-lib revision
-`905c503cf3446ca451de3b11add676dc61c4757e`, matching
+`7ac79f42060231d9b320d50587ae83337497b235`, matching
 `examples/dsv41/layers/l3_c2_reuse/tensor-shapes.md` and `application.py`.
-The native candidate has not yet passed a whole-layer numerical run.
 
 The full die has four Devices, each with 30 Cores and four PEs. Logical
 geometry owner `o` is Device child `o // 30`, Core `o % 30`; physical

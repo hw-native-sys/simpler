@@ -7,8 +7,14 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
+from tests.st.wse.host_build_graph.dsv41.operators.c1_retrieval.kernels.orchestration.deploy import deploy
+from tests.st.wse.host_build_graph.dsv41.operators.c1_retrieval.program import build_program
+
 from . import golden
 
+__all__ = ["INTERFACE_VERSION", "build_program", "cases", "deploy", "example", "final_checks"]
+
+INTERFACE_VERSION = 2
 cases = ("fixed_batch", "history_513", "candidate_capacity", "history_128k")
 
 
@@ -20,11 +26,8 @@ def example(case, run, compare):
         compare(actual["scan_scores"], final_check="selection")
     for name, expected in golden.reference(inputs).items():
         compare(actual[name], expected)
+        compare(actual[name], final_check="precision")
     compare(actual["candidate_blocks"], final_check="selection")
 
 
-def check_selection(case, views):
-    return golden.selection_reference(golden.make_inputs(case), views)
-
-
-final_checks = {"selection": check_selection}
+final_checks = {"selection": golden.check_selection, "precision": golden.check_precision}

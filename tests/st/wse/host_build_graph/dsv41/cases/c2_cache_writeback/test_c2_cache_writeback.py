@@ -25,3 +25,14 @@ pytestmark = [
 @pytest.mark.parametrize("case", cases)
 def test_whole_case(case, tmp_path, st_device_ids):
     run_case(case, tmp_path / case, device_ids=st_device_ids)
+
+
+def test_c2_writeback_probe_targets_remapped_physical_owner(tmp_path, st_device_ids):
+    owners = list(range(120))
+    for left, right in ((114, 115), (0, 1), (2, 34)):
+        owners[left], owners[right] = owners[right], owners[left]
+    verdict = run_case("single_page", tmp_path / "remapped", device_ids=st_device_ids, scope_owners=owners)
+    first = verdict["records"][0]
+    assert first["probe"] == dict(owner=115, device=st_device_ids[3], core=25)
+    assert first["replicas"] == [34, 5, 18, 26, 44, 65, 89, 110]
+    assert first["writeback"]["foreign_payload_bytes"] == 4 * 5 * 136

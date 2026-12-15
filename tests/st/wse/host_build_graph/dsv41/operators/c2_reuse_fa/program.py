@@ -31,7 +31,7 @@ class Program:
         return dict(
             fetch=worker.register(self.fetch),
             attention=worker.register(self.attention),
-            exchange=self.exchange.register(worker, deployment.selection.counts) if deployment.selection else {},
+            exchange=self.exchange.register(worker, deployment.selection.counts),
         )
 
 

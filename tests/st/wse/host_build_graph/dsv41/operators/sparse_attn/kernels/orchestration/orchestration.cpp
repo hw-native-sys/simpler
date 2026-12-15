@@ -15,7 +15,7 @@
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
     return {.expected_arg_count = 20 * sparse_attn_layout::FIELDS};
 }
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+static void launch_attention(const ChipTaskArgs &args, unsigned entry) {
     using namespace sparse_attn_layout;
     const auto device = rt_wse_device_id();
     for (unsigned group = 0; group < 4; ++group) {
@@ -47,5 +47,9 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(20);
     invocation.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(0, invocation, launch);
+    rt_submit_wse_task(entry, invocation, launch);
 }
+
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) { launch_attention(args, 134); }
+
+extern "C" void standalone_attention(const ChipTaskArgs &args) { launch_attention(args, 1); }

@@ -9,6 +9,8 @@
 
 """Independent expected bytes for real 80-core outputs."""
 
+from typing import NamedTuple
+
 import numpy as np
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.weights_reference import (
@@ -37,3 +39,53 @@ def projection_inputs():
 def golden(mode, fixtures):
     partials = (project_partial(v["x"], v["w"]) for v in fixtures) if mode == "projection_pipeline" else fixtures
     return postprocess(sum_partials(partials))[None, ...]
+
+
+class Tolerance(NamedTuple):
+    atol: float
+    rtol: float
+    max_error_ratio: float
+    source: str
+
+
+WEIGHT_BF16 = Tolerance(1e-2, 1 / 128, 0.005, "deepseek_v4_1_flash/indexer.py:weights_bf16")
+
+
+def measure(actual, expected, tolerance=None):
+    if actual.shape != expected.shape or actual.dtype != expected.dtype:
+        return dict(
+            passed=False,
+            elements=0,
+            reason="shape/dtype mismatch",
+            actual=(actual.shape, actual.dtype.str),
+            expected=(expected.shape, expected.dtype.str),
+        )
+    size = int(expected.size)
+    if tolerance is None:
+        mask = actual != expected
+        errors = int(np.count_nonzero(mask))
+        first = list(map(int, np.argwhere(mask)[0])) if errors else None
+        return dict(passed=errors == 0, elements=size, bad=errors, allowed=0, first=first)
+    if not (np.isfinite(actual).all() and np.isfinite(expected).all()):
+        return dict(passed=False, elements=size, reason="non-finite values", source=tolerance.source)
+    value = actual.astype("f4", copy=False)
+    ref = expected.astype("f4", copy=False)
+    error = np.abs(value - ref)
+    metrics = tolerance._asdict()
+    mask = error > tolerance.atol + tolerance.rtol * np.abs(ref)
+    allowed = round(tolerance.max_error_ratio * size)
+    bad = int(np.count_nonzero(mask))
+    ref_norm = float(np.linalg.norm(ref.astype("f8").ravel()))
+    err_norm = float(np.linalg.norm(error.astype("f8").ravel()))
+    nrms = err_norm / ref_norm if ref_norm else (None if err_norm else 0.0)
+    first = list(map(int, np.argwhere(mask)[0])) if bad else None
+    return dict(
+        passed=bad <= allowed,
+        elements=size,
+        bad=bad,
+        allowed=allowed,
+        max_abs=float(error.max(initial=0)),
+        nrms=nrms,
+        first=first,
+        **metrics,
+    )

@@ -11,15 +11,18 @@
 #include "orchestration_api.h"
 #include <vector>
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = 30 * 7 + 4};
+    return {.expected_arg_count = 30 * 7 + 4 + 3};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const auto device = rt_wse_device_id();
+    auto core_at = [&](unsigned i) {
+        return unsigned((args.scalar<uint64_t>(i / 12) >> (5 * (i % 12))) & 31);
+    };
     for (unsigned token = 0; token < 2; ++token)
         for (unsigned pe = 0; pe < 4; ++pe) {
             std::vector<wse::GroupMember> members;
             for (unsigned stripe = 0; stripe < 15; ++stripe)
-                members.push_back({device, 6 * (stripe % 5) + 3 * token + stripe / 5, pe});
+                members.push_back({device, core_at(15 * token + stripe), pe});
             rt_define_wse_group(4 * token + pe, members);
         }
     std::vector<CoreTaskArgs> blocks(30);
@@ -37,7 +40,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
             for (unsigned f = 5; f < 7; ++f)
                 blocks[i].add_inout(args.tensor(7 * i + f).ref());
             blocks[i].add_scalar(4 * token);
-            launch.placement.emplace_back(6 * (stripe % 5) + 3 * token + stripe / 5);
+            launch.placement.emplace_back(core_at(15 * token + stripe));
             launch.block_args.push_back(&blocks[i]);
         }
     CoreTaskArgs invocation;

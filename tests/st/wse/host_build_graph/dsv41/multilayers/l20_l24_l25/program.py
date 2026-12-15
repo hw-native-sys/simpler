@@ -19,11 +19,15 @@ from .kernels.orchestration.deploy import deploy
 __all__ = ["build", "deploy"]
 
 
-def build(platform="wsesim", *, build_dir, pto_isa_root=None):
+def build(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="single_pe_sram"):
     root = Path(build_dir)
     return {
         layer: module.build(
-            platform, build_dir=root / f"l{layer}", pto_isa_root=pto_isa_root, publish_layer_output=True
+            platform,
+            build_dir=root / f"l{layer}",
+            pto_isa_root=pto_isa_root,
+            publish_layer_output=True,
+            **({"k_postprocess": k_postprocess} if layer == 20 else {}),
         )
         for layer, module in ((20, l20), (24, l24), (25, l25))
     }

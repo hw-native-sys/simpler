@@ -75,9 +75,9 @@ extern "C" void k_pipeline_entry4threads(int64_t *args) {
             0,
             int(rows)
         };
-        if (args[18] == 0) k_postprocess<true>(post, pe, block, address<uint8_t>(args[11]));
-        else k_postprocess<false>(post, pe, block, address<uint8_t>(args[11]));
-        block.sync();
+        if (args[18] == 2) k_postprocess_roped(post, pe, block, address<uint8_t>(args[11]));
+        else k_postprocess(post, pe, block, address<uint8_t>(args[11]));
+        if (args[19]) block.sync();
     });
 }
 extern "C" void kernel_entry(int64_t *args) { k_pipeline_entry4threads(args); }

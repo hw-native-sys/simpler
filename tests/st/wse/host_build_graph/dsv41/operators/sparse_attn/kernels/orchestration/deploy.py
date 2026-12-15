@@ -30,6 +30,22 @@ def placement(token, half, lane, device_ids=DEVICE_IDS):
     return device_ids[token // 2], 6 * lane + 3 * (token % 2) + half
 
 
+def validate_fetch_inputs(inputs):
+    """Validate the fixed window, visible positions and per-head bounds before SRAM initialization."""
+    visible = np.asarray(inputs["visible"])
+    if visible.shape != (8, 128) or visible.dtype.kind not in "iu" or np.any(visible < -1) or np.any(visible >= 256):
+        raise ValueError("invalid visible positions for the 256-record window")
+    sink = np.asarray(inputs["sink"])
+    if sink.size != 64 or sink.dtype.kind != "f":
+        raise ValueError("Fetch requires a sink value for each of 64 heads")
+    if inputs.get("cache_bindings") is None:
+        query, window = np.asarray(inputs["q"]), np.asarray(inputs["window"])
+        if query.dtype != np.dtype("<u2") or query.size != 8 * 64 * 512:
+            raise ValueError("Fetch requires BF16 query words for eight tokens and 64 heads")
+        if window.dtype != np.uint8 or window.size != 256 * 544:
+            raise ValueError("Fetch requires 256 window records of 544 bytes")
+
+
 def upload(worker, address, data):
     payload = memoryview(np.ascontiguousarray(data)).cast("B")
     staging = worker.create_buffer(len(payload))
@@ -75,7 +91,7 @@ def bind_chained(worker, bindings, *, workspaces, device_ids=DEVICE_IDS, online=
     """Bind existing device views; retain workspace ownership through completion.
 
     Keys are (token, half, lane). Values are ordinary Tensor field bindings.
-    Required C1 fields: query, sink, window, visible, records, lengths.
+    Selected cache lanes consume one u32 count and up to 128 local 320-byte records.
     query_compact=True packs 32 real heads into the first 64 rows of reserved [128,512] Q storage.
     Each workspace is a DeviceAddress of at least WORKSPACE_BYTES on placement().
     The online choice selects the source softmax mode; it never rewrites input payloads.
@@ -97,6 +113,19 @@ def bind_chained(worker, bindings, *, workspaces, device_ids=DEVICE_IDS, online=
                     required.update(("lengths",) if "records" in fields else ("selection", "cache"))
                 else:
                     required.add("positions")
+                if "unused" in fields and (lane != 0 or "records" in fields or "lengths" in fields):
+                    raise ValueError("only the window lane accepts unused record slots")
+                if "records" in fields:
+                    if (
+                        lane == 0
+                        or fields["records"].dtype != DataType.UINT8.value
+                        or tuple(fields["records"].shapes) != (128, 320)
+                        or tuple(fields["records"].strides) != (320, 1)
+                    ):
+                        raise ValueError("cache records require a cache lane and a [128,320] byte Tensor")
+                    lengths = fields.get("lengths")
+                    if lengths is None or lengths.dtype != DataType.UINT32.value or tuple(lengths.shapes) != (1,):
+                        raise ValueError("each selected cache lane requires one u32 count")
                 if missing := required.difference(fields):
                     raise ValueError(f"sparse-attention binding {key} lacks {sorted(missing)}")
                 if fields.get("query_compact", False) and not fields.get("chained", True):
@@ -135,16 +164,6 @@ def bind_chained(worker, bindings, *, workspaces, device_ids=DEVICE_IDS, online=
                 for lane in range(5):
                     key = token, half, lane
                     fields = bindings[key]
-                    required = {"query", "sink", "window"}
-                    if fields.get("has_selection", 1):
-                        required.add("visible")
-                        required.update(("lengths",) if "records" in fields else ("selection", "cache"))
-                    else:
-                        required.add("positions")
-                    if missing := required.difference(fields):
-                        raise ValueError(f"sparse-attention binding {key} lacks {sorted(missing)}")
-                    if fields.get("query_compact", False) and not fields.get("chained", True):
-                        raise ValueError("compact sparse-attention query requires chained packing")
                     workspace = workspaces[key]
                     meta = np.array(
                         [
@@ -165,6 +184,9 @@ def bind_chained(worker, bindings, *, workspaces, device_ids=DEVICE_IDS, online=
                     upload(worker, workspace, meta)
                     dummy = fields["query"]
                     native = dict(fields)
+                    # All Blocks in a WSE launch require the same dtype in every Tensor slot.
+                    if "unused" in fields:
+                        native["records"], native["lengths"] = fields["unused"]
                     native["workspace"] = workspace.tensor(shapes=(WORKSPACE_BYTES,), dtype=DataType.UINT8)
                     for name in FIELDS:
                         direction = TensorArgType.INOUT if name == "workspace" else TensorArgType.INPUT
@@ -237,4 +259,4 @@ def prepare_standalone(worker, inputs, *, device_ids=DEVICE_IDS, workspace_offse
                 )
                 if has_cache:
                     bindings[key]["cache"] = (gm + window.nbytes).tensor(shapes=cache.shape, dtype=DataType.UINT8)
-    return bind_chained(worker, bindings, workspaces=workspaces, device_ids=device_ids, online=False)
+    return bind_chained(worker, bindings, workspaces=workspaces, device_ids=device_ids, online=True)

@@ -16,7 +16,7 @@ from simpler.task_interface import CallConfig, DataType, TaskArgs, TaskHandle, T
 
 from .....common import host_binding, peer_binding, tensor_transfer
 from .....common.deployment import require_die
-from .....common.host_binding import encode_bf16
+from .....common.exchange import native as exchange
 from . import layout as L
 from .upstream_input import transfers, validate_source
 
@@ -35,13 +35,6 @@ def _packed(values, width, per_word, words):
     for i, value in enumerate(values):
         result[i // per_word] |= int(value) << (width * (i % per_word))
     return result
-
-
-def _bind_hidden(images, offset, values, *, weight=False):
-    for rank, image in enumerate(images):
-        shard = np.asarray(values)[:, rank * 64 : (rank + 1) * 64]
-        payload = encode_bf16(shard.T if weight else shard)
-        image[offset : offset + len(payload)] = payload
 
 
 def _native(worker, images, members, devices, global_offset, arena_offset, *, live=()):
@@ -108,7 +101,7 @@ class Deployment:
                 )
             args.add_tensor(self.binding.endpoints[child], TensorArgType.INPUT)
             args.add_tensor(self.transport[child], TensorArgType.INOUT)
-            for value in (child, phase, *options):
+            for value in (self.options["kernel_id"], phase, *options):
                 args.add_scalar(int(value))
             for value in _packed([self.placement[r][1] for r in ranks], 5, 12, 2) + _packed(ranks, 7, 9, 3):
                 args.add_scalar(value)
@@ -117,34 +110,52 @@ class Deployment:
             bindings.append(args)
         return orch.submit_next_level_group(entry, bindings, config, workers=list(range(4)))
 
+    @property
+    def weight(self):
+        rank = self.options["owner"]
+        child, core = self.placement[rank]
+        return tensor_transfer.Endpoint(self.addresses[rank] + L.RESULT, 512, child, core, self.device_ids[child])
+
+    @property
+    def next_global_offset(self):
+        return (self.transfers or self.binding).next_global_offset
+
     def output_bindings(self):
         return {
             name: [(self.addresses[rank] + offset, nbytes) for rank, offset, nbytes in views]
             for name, views in self.outputs.items()
         }
 
-    def _resident(self, inputs, memories, *, build_dir, pto_isa_root):
-        source = validate_source(self.worker, inputs["norm"])
+    def _resident(self, source, members, memories, count, kernel_id, *, build_dir, pto_isa_root):
         self.input_dependencies = source["dependencies"]
         self.deferred_input = source.get("producer_stage") is not None
-        targets = [
-            tensor_transfer.Endpoint(address + L.XP, 1024, child, core, self.device_ids[child])
-            for address, (child, core) in zip(self.addresses, self.placement, strict=True)
-        ]
-        edges = transfers(source, targets)
-        if edges:
-            self.transfers = tensor_transfer.prepare(
-                self.worker,
-                edges,
-                memories,
-                global_offset=self.binding.next_global_offset,
-                device_ids=self.device_ids,
-            )
-            self.transfer_program = tensor_transfer.build(build_dir=build_dir, pto_isa_root=pto_isa_root)
+        regions, spans = transfers(source, members, memories, count)
+        receivers = []
+        for owner in range(count):
+            child, core = owner % 4, owner // 4
+            if owner in members:
+                address = self.addresses[members.index(owner)] + L.XP
+            else:
+                address = memories[child].get_base_addr(coreid=core)
+            dst = tensor_transfer.Endpoint(address, 1024, child, core, self.device_ids[child])
+            receivers.append((owner, dst, dst, spans[owner]))
+        self.transfers = exchange.prepare_regions(
+            self.worker,
+            regions,
+            receivers,
+            memories,
+            members=count,
+            global_offset=self.binding.next_global_offset,
+            device_ids=self.device_ids,
+            kernel_id=kernel_id,
+        )
+        self.transfer_program = exchange.build(build_dir=build_dir, pto_isa_root=pto_isa_root)
 
     def register_transport(self):
         """Register static common transport before entering an orchestration callback."""
-        return self.transfer_program.register(self.worker, self.transfers.counts) if self.transfers else None
+        if self.transfers is None:
+            return None
+        return self.transfer_program.register(self.worker, self.transfers.counts, kernel_id=self.transfers.kernel_id)
 
     def launch_into(
         self, orch, entry, config=None, *, dependencies=(), producer_dependencies=(), transfer_handles=None
@@ -208,6 +219,9 @@ def prepare(  # noqa: PLR0912
     pto_isa_root=None,
 ):
     members, owner = mapping(inputs)
+    count = inputs.get("resident_cores", 120)
+    if type(count) is not int or not 80 <= count <= 120 or max(members) >= count:
+        raise ValueError("weights membership exceeds the resident scope")
     pipeline = inputs["mode"] == "projection_pipeline"
     if inputs["mode"] not in ("projection_pipeline", "sum_fixture"):
         raise ValueError("unknown weights mode")
@@ -217,9 +231,11 @@ def prepare(  # noqa: PLR0912
     images = [bytearray(L.ARENA) for _ in range(80)]
     for image, data in zip(images, fixtures, strict=True):
         if pipeline:
+            if np.shape(data["w"]) != (64, 32):
+                raise ValueError("expected BF16 W[64,32]")
             packed = (
                 pack_projection_input(data)
-                if "input_source" not in inputs
+                if inputs.get("input_source") is None
                 else dict(
                     xp=np.zeros((64, 64), "<u2"),
                     wt=np.asarray(data["w"], "<u2").T.copy(),
@@ -230,7 +246,7 @@ def prepare(  # noqa: PLR0912
         else:
             image[L.PARTIAL : L.PARTIAL + 1024] = np.ascontiguousarray(data, dtype="<f4").tobytes()
     live = []
-    if "input_source" in inputs:
+    if inputs.get("input_source") is not None:
         if not pipeline:
             raise ValueError("bound X requires projection_pipeline")
         source = validate_source(worker, inputs["input_source"])
@@ -254,14 +270,15 @@ def prepare(  # noqa: PLR0912
         transport,
         binding,
         {"weights": [(members.index(owner), L.RESULT, 512)]},
-        dict(mode=pipeline, owner=members.index(owner)),
+        dict(mode=pipeline, owner=members.index(owner), kernel_id=inputs.get("kernel_id", 0)),
     )
-    if "input_source" in inputs:
-        if not pipeline:
-            raise ValueError("bound X requires projection_pipeline")
+    if inputs.get("input_source") is not None:
         result._resident(
-            {"norm": inputs["input_source"]},
+            source,
+            members,
             memories,
+            count,
+            inputs.get("gather_kernel_id", 1),
             build_dir=build_dir,
             pto_isa_root=pto_isa_root,
         )

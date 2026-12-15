@@ -9,34 +9,27 @@
 
 """Source reticle geometry and native model validation shared by DSv4.1 operators."""
 
-RETICLES = 4
-ROWS = 5
-COLUMNS = 6
-CORES = RETICLES * ROWS * COLUMNS
+from .topology import COLUMNS, CORES, FA_GROUPS, LI_GROUPS, RETICLES, ROWS, coordinate, core_id
 
+__all__ = [
+    "COLUMNS",
+    "CORES",
+    "FA_GROUPS",
+    "LI_GROUPS",
+    "RETICLES",
+    "ROWS",
+    "coordinate",
+    "core_id",
+    "SOURCE_REVISION",
+    "ROUTED_UP",
+    "SHARED_UP",
+    "EXPERT_UP",
+    "EXPERT_DOWN",
+    "require_die",
+    "balanced_expert_placement",
+]
 
-def core_id(reticle, row, column):
-    if not (0 <= reticle < RETICLES and 0 <= row < ROWS and 0 <= column < COLUMNS):
-        raise ValueError("invalid reticle coordinate")
-    return (reticle * ROWS + row) * COLUMNS + column
-
-
-def coordinate(owner):
-    if not 0 <= owner < CORES:
-        raise ValueError("physical owner outside 120-core die")
-    reticle, local = divmod(owner, ROWS * COLUMNS)
-    row, column = divmod(local, COLUMNS)
-    return reticle, row, column
-
-
-# Each query owns three adjacent columns on one reticle. Stripe rank counts
-# down a column before advancing to the next column.
-LI_GROUPS = tuple(
-    tuple(core_id(query // 2, row, (query % 2) * 3 + column) for column in range(3) for row in range(ROWS))
-    for query in range(8)
-)
-# The first two columns of each query hold its two 32-head groups.
-FA_GROUPS = tuple(group[5 * half : 5 * (half + 1)] for group in LI_GROUPS for half in range(2))
+SOURCE_REVISION = "7ac79f42060231d9b320d50587ae83337497b235"
 ROUTED_UP = tuple(tuple(range(30 * r, 30 * r + 24)) for r in range(3))
 SHARED_UP = tuple(range(90, 120)) + tuple(30 * r + lane for r in range(3) for lane in (24, 25))
 EXPERT_UP = (*ROUTED_UP, SHARED_UP)

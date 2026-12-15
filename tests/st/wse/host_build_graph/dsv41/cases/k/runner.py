@@ -18,10 +18,10 @@ from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
 from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_groups, read
 from tests.st.wse.host_build_graph.dsv41.cases.k import pipeline_case
 from tests.st.wse.host_build_graph.dsv41.common import c1_cache, tensor_transfer
-from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
+from tests.st.wse.host_build_graph.dsv41.common.exchange.native import RegionPlan, upload
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Edge, Endpoint
 from tests.st.wse.host_build_graph.dsv41.operators.k import program
 
@@ -35,7 +35,7 @@ def _profile(profile):
     return manifest
 
 
-def compare(actual, expected, *, exact=False):
+def compare_exact(actual, expected, *, exact=False):
     actual, expected = np.asarray(actual), np.asarray(expected)
     assert exact
     assert actual.shape == expected.shape, (actual.shape, expected.shape)
@@ -127,11 +127,21 @@ def _check_cache(worker, cache, inputs):
             assert np.all(value[~masks[name]] == 0xA5)
 
 
-def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, source_mode=None, device_ids=(0, 1, 2, 3)):
+def run_case(
+    case,
+    work,
+    *,
+    profile=None,
+    repetitions=2,
+    pto_isa_root=None,
+    source_mode=None,
+    k_postprocess="single_pe_sram",
+    device_ids=(0, 1, 2, 3),
+):
     _profile(profile)
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    compiled = program.build(build_dir=work / "build", pto_isa_root=pto_isa_root)
+    compiled = program.build(build_dir=work / "build", pto_isa_root=pto_isa_root, k_postprocess=k_postprocess)
     with Worker(
         level=3, platform="wsesim", runtime="host_build_graph", device_ids=device_ids, num_sub_workers=0
     ) as worker:
@@ -156,7 +166,7 @@ def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, sour
             config = CallConfig()
             config.output_prefix = str(work / "capture")
             config.enable_chip_swimlane = 1
-            handles = compiled.register(worker, [len(binding.members)])
+            handles = compiled.register(worker, [len(binding.members)], kernel_id=inputs.get("kernel_id", 4))
             delivery_handles, writeback_handles = binding.register_transport(
                 worker, build_dir=work / "transport-build", pto_isa_root=pto_isa_root
             )
@@ -189,7 +199,11 @@ def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, sour
                 if plan is None:
                     continue
                 publications.update(binding.device_ids[child] for group in plan.publications for child in group)
-                consumptions.update(binding.device_ids[child] for group in plan.consumptions for child in group)
+                consumptions.update(
+                    binding.device_ids[child]
+                    for group in (plan.gathers if isinstance(plan, RegionPlan) else plan.consumptions)
+                    for child in group
+                )
             if binding.writeback is not None:
                 publications.update(
                     binding.device_ids[child] for group in binding.writeback.publications for child in group
@@ -201,6 +215,7 @@ def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, sour
                 dict(
                     case=case,
                     source_mode=source_mode,
+                    k_postprocess=k_postprocess,
                     compute_devices=[binding.device_ids[0]],
                     compute_placement=[
                         dict(logical=member, child=child, core=core, device=device)
@@ -269,14 +284,36 @@ def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, sour
                 result["cube"] = read(worker, binding.fields[0, "cube"], "<f4", (3, 128))[None]
             return result
 
+        checks = []
+
+        def observe(inputs):
+            observed.clear()
+            observed.update(run(inputs))
+            return observed
+
+        def compare(actual, expected=None, *, exact=False, final_check=None):
+            name = next(name for name, array in observed.items() if array is actual)
+            if final_check is None:
+                compare_exact(actual, expected, exact=exact)
+                checks.append(dict(output=name, check="exact", elements=actual.size))
+                return
+            groups.setdefault(final_check, []).append(name)
+
+        observed = {}
+
         for _ in range(repetitions):
-            application.example(case, run, compare)
+            groups = {}
+            application.example(case, observe, compare)
+            owner = evidence[-1]["logical_owner"]
+            views = {field: {owner: array[0]} for field, array in observed.items()}
+            checks.extend(check_groups(case, application.final_checks, groups, views))
+        (work / "checks.json").write_text(json.dumps(checks, indent=2) + "\n")
         (work / "binding-evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
         return dict(
             case=case,
             repetitions=repetitions,
             devices=sorted({device for record in evidence for device in record["expected_devices"]}),
-            compute_devices=[0],
+            compute_devices=[device_ids[0]],
             evidence=evidence,
             ordered_members=[entry["logical"] for entry in evidence[-1]["compute_placement"]],
         )

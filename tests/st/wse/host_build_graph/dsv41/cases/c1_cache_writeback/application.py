@@ -16,13 +16,12 @@ from simpler.task_interface import CallConfig
 from tests.st.wse.host_build_graph.dsv41.common import c1_cache, peer_binding, tensor_transfer
 from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program as compressor
-from tests.st.wse.host_build_graph.dsv41.operators.c1_index_qw import program as index_qw
 from tests.st.wse.host_build_graph.dsv41.operators.k import program as k
 
 from . import golden
 
 INTERFACE_VERSION = 2
-cases = ("single_page", "cross_page_two_batches")
+cases = ("single_page", "cross_page_two_batches", "key_midpoints")
 CACHE_OWNERS = (2, 5, 18, 26, 44, 65, 89, 110)
 PROBE_OWNER = 114
 INDEX_OFFSETS = dict(
@@ -30,14 +29,12 @@ INDEX_OFFSETS = dict(
 )
 
 
-def build_spec(platform="wsesim", *, build_dir, pto_isa_root=None):
+def build_spec(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="single_pe_sram"):
     build_dir = Path(build_dir)
     return dict(
         compressor=compressor.build(platform, build_dir=build_dir / "compressor", pto_isa_root=pto_isa_root),
-        k=k.build(platform, build_dir=build_dir / "k", pto_isa_root=pto_isa_root),
-        index_qw=index_qw.build(platform, build_dir=build_dir / "index_qw", pto_isa_root=pto_isa_root),
+        k=k.build(platform, k_postprocess=k_postprocess, build_dir=build_dir / "k", pto_isa_root=pto_isa_root),
         exchange=exchange.build(platform, build_dir=build_dir / "exchange", pto_isa_root=pto_isa_root),
-        transfer=tensor_transfer.build(platform, build_dir=build_dir / "transfer", pto_isa_root=pto_isa_root),
     )
 
 
@@ -109,7 +106,6 @@ def deploy_cache_chain(worker, inputs, programs, *, work, pto_isa_root=None, cap
     outputs = c1_cache.cache_outputs(main, index, page_tables=False)
     compressor_entry = programs["compressor"].register(worker)
     k_handles = programs["k"].register(worker, (8,))
-    index_entry = worker.register(programs["index_qw"])
     for batch, data in enumerate(inputs["batches"]):
         batch_work = work / f"batch_{batch}"
         batch_work.mkdir(parents=True, exist_ok=True)
@@ -132,7 +128,9 @@ def deploy_cache_chain(worker, inputs, programs, *, work, pto_isa_root=None, cap
             latent_source=resident["k_source"],
             index_cache=index,
             start=data["start"],
-            k_members=(7, 9, 14, 3, 20, 25, 28, 31),
+            k_members=golden.K_MEMBERS,
+            gather_kernel_id=120,
+            observe_input=True,
             k_owner=3,
         )
         if batch == 0:
@@ -177,25 +175,14 @@ def deploy_cache_chain(worker, inputs, programs, *, work, pto_isa_root=None, cap
             return reader.launch(orch, reader_handles, config)
 
         worker.submit(launch_reader).wait(timeout=600)
-        # Replay the deterministic producer to exercise Task 69's public completion fence.
-        completion = produced.launch(compressor_entry, config=config)
-        resident = produced.resident_outputs(completion)
-        baseline = index_qw.prepare_latent(
-            worker,
-            dict(gamma=inputs["gamma"], latent=resident["compressor_k"]),
-            workspace_offset=0x800000 + batch * 0x40000,
-            transport_offset=0x80000000,
-            device_ids=device_ids,
-        )
-        index_qw.launch(
-            worker, index_entry, baseline, config, build_dir=batch_work / "baseline-transfer", pto_isa_root=pto_isa_root
-        ).wait(timeout=600)
         outputs[f"latest_{batch}"] = dict(endpoint=latest, shape=(1, 16, 68))
         outputs[f"normalized_{batch}"] = dict(
             endpoints=[record["endpoint"] for record in resident["k_source"]["row_records"]], shape=(8, 1, 1024)
         )
-        outputs[f"baseline_norm_{batch}"] = dict(
-            endpoints=list(baseline["outputs"]["normalized"]["endpoints"].values()), shape=(8, 1, 1024)
+        outputs[f"k_input_{batch}"] = dict(
+            endpoints=tuple(key.outputs["input_k64"][key.members.index(owner)] for owner in sorted(key.members)),
+            dtype="bf16",
+            shape=(8, 128, 64),
         )
         outputs[f"records_{batch}"] = dict(endpoint=key.outputs["records"], shape=(1, 8, 68))
         yield (
@@ -212,9 +199,9 @@ def deploy_cache_chain(worker, inputs, programs, *, work, pto_isa_root=None, cap
                 reader_owner=PROBE_OWNER,
                 delivery=key.delivery.verify(worker),
                 writeback=key.writeback.verify(worker),
+                traffic=key.traffic,
                 reader=reader.verify(worker),
-                baseline_producer_waited_by_consumer_prepare=True,
-                baseline_delivery=baseline["resident_transfer_plan"].verify(worker),
+                producer_waited_by_consumer_prepare=True,
                 source=[
                     dict(
                         owner=record["owner"],

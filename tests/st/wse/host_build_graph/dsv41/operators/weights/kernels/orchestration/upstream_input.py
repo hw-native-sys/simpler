@@ -10,7 +10,8 @@
 """Native normalized-X descriptors corresponding to the original public source."""
 
 from .....common.host_binding import resident_dependencies
-from .....common.tensor_transfer import Edge, Endpoint
+from .....common.peer_binding import Region
+from .....common.tensor_transfer import Endpoint
 
 
 def validate_source(worker, source):
@@ -40,6 +41,9 @@ def validate_source(worker, source):
         column, stride = shard.get("column"), shard.get("row_stride_bytes", 128)
         if (
             not isinstance(endpoint, Endpoint)
+            or type(shard.get("owner")) is not int
+            or not 0 <= shard["owner"] < 120
+            or shard.get("shape") != [8, 64]
             or type(column) is not int
             or column not in range(0, 5120, 64)
             or column in by_column
@@ -63,11 +67,17 @@ def validate_source(worker, source):
     )
 
 
-def transfers(source, targets):
-    result = []
-    for rank, dst in enumerate(targets):
+def transfers(source, members, memories, count):
+    regions = []
+    spans = [[] for _ in range(count)]
+    for rank, dst in enumerate(members):
         shard = source["shards"][rank]
-        stride = shard.get("row_stride_bytes", 128)
+        owner, endpoint, stride = shard["owner"], shard["endpoint"], shard.get("row_stride_bytes", 128)
+        offset = endpoint.address.base - memories[endpoint.child].get_base_addr(coreid=endpoint.core).base
+        if stride == 128:
+            regions.append(Region(owner, offset, endpoint.slice(0, 1024)))
         for row in range(8):
-            result.append(Edge(shard["endpoint"].slice(row * stride, 128), dst.slice(128 * row, 128)))
-    return result
+            if stride != 128:
+                regions.append(Region(owner, offset + row * stride, endpoint.slice(row * stride, 128)))
+            spans[dst].append((owner, offset + row * stride, 128 * row, 128))
+    return regions, spans

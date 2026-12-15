@@ -21,7 +21,9 @@ from simpler.task_interface import CallConfig
 from simpler_setup.runtime_builder import RuntimeBuilder
 from simpler_setup.tools.wse.group_trace import generate_group_trace
 from tests.st.wse.host_build_graph.dsv41.cases.common import hc_norm
+from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_compressor
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program
+from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor.kernels.orchestration import layout as L
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program as hc_program
 
 from . import golden
@@ -51,7 +53,7 @@ def run_resident_case(case, work, *, platform="wsesim", capture=False, device_id
         producer_entry = hc_program.register(worker, platform, build_dir=work / "build-producer", pto_isa_root=pin)
         worker.init()
         config = CallConfig()
-        config.enable_chip_swimlane = 2 if capture else 0
+        config.enable_chip_swimlane = 2 if capture else int(os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1")
         config.output_prefix = str(work / "capture")
         count = 1 if case == "norm" else 2
         sources, values, readbacks, records = hc_norm.produce(
@@ -102,9 +104,14 @@ def run_resident_case(case, work, *, platform="wsesim", capture=False, device_id
             for batch in range(count):
                 completion = deployment.launch_batch(entry, batch, config=config)
                 completion.wait(timeout=600)
-                rows = deployment.resident_outputs(completion)["compressor_k"]["row_records"]
+                # The non-collect projection is private and reused after the batch fence.
                 actual = np.stack(
-                    [np.frombuffer(_read(worker, row["endpoint"].address, 2048), "<f4").reshape(1, 512) for row in rows]
+                    [
+                        np.frombuffer(
+                            _read(worker, deployment.addresses[row] + L.PARTIAL + row * 2048, 2048), "<f4"
+                        ).reshape(1, 512)
+                        for row in range(8)
+                    ]
                 )
                 suffix = f"_{batch}" if count == 2 else ""
                 compare(actual, expected["latent" + suffix], atol=1e-5, rtol=1e-4, max_nrms=0.008)
@@ -114,6 +121,7 @@ def run_resident_case(case, work, *, platform="wsesim", capture=False, device_id
                     assert route["foreign_gm_pe_spans"] > 0
                 transfers.append(dict(round=round_index, batch=batch, route=route))
                 routes.append(dict(round=round_index, batch=batch, **_routes(deployment)))
+        check_compressor(work / "capture", entry, device_ids, members, batches=2 * count, collect=False)
         # Original non-collect batches reuse one projection arena after consumption.
         assert len(deployment.metadata["batch_bindings"]) == count
         for batch, source_binding in enumerate(sources):

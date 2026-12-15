@@ -50,6 +50,7 @@ def production_namespace(wse):
 
 
 def optional_imports(stack):
+    import torch_npu  # noqa: F401  Register TorchNPU before loading the vendor module.
     from cann_ops_transformer.ops import ds41
 
     def unused_indexer(*args, **kwargs):
@@ -234,7 +235,7 @@ def main():
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--compat-unused-indexer-imports", action="store_true")
     args = cli.parse_args()
-    recipes, wse = Path.cwd(), Path(__file__).resolve().parents[4]
+    recipes, wse = Path.cwd(), Path(__file__).resolve().parents[7]
     if revision(recipes) != RECIPES_REVISION:
         cli.error(f"run from the Recipes checkout at {RECIPES_REVISION}")
     args.out.mkdir(parents=True, exist_ok=False)
@@ -245,9 +246,11 @@ def main():
             digest.update(f"{array.shape}:{array.dtype}".encode())
             digest.update(np.ascontiguousarray(array).tobytes())
     with production_namespace(wse), ExitStack() as stack:
-        import custom_ops  # noqa: F401 register vendor ops
+        # isort: off
         import torch
         import torch_npu
+        import custom_ops  # noqa: F401  Register installed production kernels.
+        # isort: on
 
         if args.compat_unused_indexer_imports:
             optional_imports(stack)

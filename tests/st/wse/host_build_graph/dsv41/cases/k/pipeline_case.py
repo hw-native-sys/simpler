@@ -50,7 +50,7 @@ def reference(inputs):
     _, rope, _, output = postprocess(
         reduced, decode(inputs["gamma"]), inputs["sine"], inputs["cosine"], decode(inputs["ht"])
     )
-    records = quantize_k(output, standalone=inputs["quant_mode"] == 0)
+    records = quantize_k(output)
     return dict(
         k_pipeline_partial=reduced[None],
         k_pipeline_rope=rope[None],

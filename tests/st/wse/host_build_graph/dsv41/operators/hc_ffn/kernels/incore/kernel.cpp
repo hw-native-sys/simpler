@@ -439,15 +439,17 @@ extern "C" void kernel_entry(int64_t *args) {
     using namespace mhc_ref;
     auto *a = reinterpret_cast<Tensor *>(args[0]);
     auto *e = reinterpret_cast<Tensor *>(args[1]);
-    auto *arena = reinterpret_cast<uint8_t *>(a->buffer.addr) + a->start_offset;
+    // The INOUT view starts at ATTENTION. Layout offsets are relative to the whole SRAM frame.
+    auto *arena = reinterpret_cast<uint8_t *>(a->buffer.addr) + a->start_offset - layout::ATTENTION;
     auto *endpoints =
         reinterpret_cast<const peer::Endpoint *>(reinterpret_cast<const uint8_t *>(e->buffer.addr) + e->start_offset);
-    const unsigned phase = args[3], rank = args[4], device = args[5], pe = get_pe_id();
+    const auto *x = reinterpret_cast<const Tensor *>(args[3]);
+    const unsigned phase = args[4], rank = args[5], device = args[6], pe = get_pe_id();
     auto block = wse::init_block_group(args);
     auto barrier = wse::init_group(args, pe);
     auto lane = peer::mixed_group(arena + layout::STATISTICS, 1024, rank, 80, endpoints, device, &barrier);
     lane.observations = reinterpret_cast<peer::RouteObservation *>(arena + layout::OBS) + pe * 80;
-    auto *residual = reinterpret_cast<BF *>(arena + layout::RESIDUAL);
+    auto *residual = reinterpret_cast<BF *>(x->buffer.addr + x->start_offset);
     auto *attention = reinterpret_cast<BF *>(arena + layout::ATTENTION);
     auto *coeff = reinterpret_cast<float *>(arena + layout::COEFF);
     auto *fn = reinterpret_cast<float *>(arena + layout::FN);

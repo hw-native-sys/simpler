@@ -15,8 +15,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from .....common import tensor_transfer
-from .....common.deployment import EXPERT_UP, balanced_expert_placement, require_die
-from .....common.host_binding import encode_bf16
+from .....common.deployment import EXPERT_UP, require_die
+from .....common.host_binding import encode_bf16, validate
 from .....common.tensor_transfer import Edge, Endpoint
 from .deploy import DOWN_WIDTHS, _launch, _upload
 
@@ -49,13 +49,7 @@ class Binding:
         return self.transfers.verify(worker)
 
 
-def prepare(worker, experts, routes, mixed, capacity, remote, *, sram_offset, global_offset, device_ids=(0, 1, 2, 3)):  # noqa: PLR0912 -- original resident binding loops.
-    memories = require_die(worker, device_ids)
-    outputs = [experts[f"slot{slot}_result"] for slot in range(SLOTS)]
-    if [len(values) for values in outputs] != [80, 80, 80, 40]:
-        raise ValueError("source combine requires retained ordered Down shards [80,80,80,40]")
-    if isinstance(remote, np.ndarray) and remote.shape != (TOKENS, 3, HIDDEN_OWNERS * WIDTH):
-        raise ValueError("combine requires remote expert outputs [8,3,5120]")
+def _layout(capacity):
     sizes = dict(
         sources=SLOTS * 24,
         selection=TOKENS * 8,
@@ -76,28 +70,50 @@ def prepare(worker, experts, routes, mixed, capacity, remote, *, sram_offset, gl
         offsets[name] = cursor
         cursor += size
     total = (cursor + 511) // 512 * 512
+    return sizes, offsets, total
+
+
+def frame_bytes(capacity):
+    """Include the seven metadata words and the reserved argument views in _launch."""
+    return _layout(capacity)[2] + 7 * 8 + 128 + 32
+
+
+def _destinations(memories, device_ids, sram_offset, capacity, outputs, routes, mixed, remote):
+    # The source combines into the first 80 hidden owners. Expert roots use
+    # another permutation, so a Down shard can be live on a different rank.
+    live = []
+    for slot, members in enumerate(EXPERT_UP):
+        live.extend((f"Down[{slot},{i}]", ep) for i, ep in enumerate(outputs[slot]))
+        live.extend((name, routes[name][members[0]]) for name in ("slot_count", "slot_map"))
+    live.extend(("selection", ep) for ep in routes["selection"])
+    for name in ("post_z", "ffn_coeff"):
+        live.extend((name, ep) for ep in mixed[name])
+    if not isinstance(remote, np.ndarray):
+        live.extend(("remote", ep) for ep in remote)
+    span = frame_bytes(capacity)
+    frames = []
+    for rank in range(HIDDEN_OWNERS):
+        core, child = divmod(rank, 4)
+        address = memories[child].get_base_addr(coreid=core) + sram_offset
+        frames.append(Endpoint(address, span, child, core, device_ids[child]))
+    validate(memories, device_ids, live=live, writes=[(f"combine[{i}]", ep) for i, ep in enumerate(frames)])
+    return frames
+
+
+def prepare(worker, experts, routes, mixed, capacity, remote, *, sram_offset, global_offset, device_ids=(0, 1, 2, 3)):  # noqa: PLR0912 -- original resident binding loops.
+    memories = require_die(worker, device_ids)
+    outputs = [experts[f"slot{slot}_result"] for slot in range(SLOTS)]
+    if [len(values) for values in outputs] != [80, 80, 80, 40]:
+        raise ValueError("source combine requires retained ordered Down shards [80,80,80,40]")
+    if isinstance(remote, np.ndarray) and remote.shape != (TOKENS, 3, HIDDEN_OWNERS * WIDTH):
+        raise ValueError("combine requires remote expert outputs [8,3,5120]")
+    sizes, offsets, total = _layout(capacity)
     arenas, metadata, edges = [], [], []
     result = {"x": [], "pre_mix": []}
-    placement = balanced_expert_placement(device_ids)
-    for block, (child, core, device) in enumerate(placement[:80]):
-        base = memories[child].get_base_addr(coreid=core) + sram_offset
-        arena = Endpoint(base, total, child, core, device)
+    frames = _destinations(memories, device_ids, sram_offset, capacity, outputs, routes, mixed, remote)
+    for block, frame in enumerate(frames):
+        arena = frame.slice(0, total)
         fields = {name: arena.slice(offsets[name], size) for name, size in sizes.items()}
-        source_endpoints = []
-        for stride, shards, members in zip(DOWN_WIDTHS, outputs, EXPERT_UP, strict=True):
-            shard, _ = divmod(block * WIDTH, stride)
-            source_endpoints.extend((shards[shard], routes["slot_count"][members[0]], routes["slot_map"][members[0]]))
-        source_endpoints.extend((*routes["selection"], mixed["post_z"][block], mixed["ffn_coeff"][block]))
-        if not isinstance(remote, np.ndarray):
-            source_endpoints.append(remote[block])
-        for source in source_endpoints:
-            if (
-                source.child == child
-                and source.core == core
-                and max(source.address.base, base.base)
-                < min(source.address.base + source.nbytes, base.base + total + 56)
-            ):
-                raise ValueError("combine input is still live in its requested private SRAM frame")
         _upload(worker, arena, bytes(total))
         addresses = []
         for slot, (stride, shards, members) in enumerate(zip(DOWN_WIDTHS, outputs, EXPERT_UP, strict=True)):
@@ -128,7 +144,7 @@ def prepare(worker, experts, routes, mixed, capacity, remote, *, sram_offset, gl
             edges.append(Edge(remote[block], fields["remote"]))
         for source, name in ((mixed["post_z"][block], "post_z"), (mixed["ffn_coeff"][block], "coefficients")):
             edges.append(Edge(source, fields[name]))
-        meta = Endpoint(base + total, 56, child, core, device)
+        meta = frame.slice(total, 7 * 8)
         _upload(
             worker,
             meta,

@@ -17,6 +17,7 @@ from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.common.deployment import FA_GROUPS
+from tests.st.wse.host_build_graph.dsv41.common.index_scan_inputs import SELECTION, bind_id_rows
 from tests.st.wse.host_build_graph.dsv41.operators.c1_reuse_fa.kernels.orchestration.deploy import deploy
 from tests.st.wse.host_build_graph.dsv41.operators.c1_reuse_fa.program import build_program
 
@@ -46,7 +47,7 @@ def read(worker, address, shape, dtype):
 
 
 @pytest.mark.parametrize("case", application.cases)
-def test_c1_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile):
+def test_c1_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile, monkeypatch):
     assert st_platform == "wsesim"
     assert native_profile["hardware"]["core_count"] == 30
     assert native_profile["hardware"]["pe_per_core"] == 4
@@ -65,7 +66,26 @@ def test_c1_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile)
             with pytest.raises((ValueError, RuntimeError, IndexError)):
                 memory.get_base_addr(coreid=30)
 
+        def reject_write(*args, **kwargs):
+            pytest.fail("invalid C1 header reached a device write")
+
         def run(inputs):
+            if case == "fixed_batch":
+                with monkeypatch.context() as guard:
+                    guard.setattr(worker, "copy_to", reject_write)
+                    rows = bind_id_rows("selection_fa", SELECTION, [[0]] * 8, 2)
+                    too_many, negative = rows[0].copy(), rows[0].copy()
+                    too_many[0, 0], negative[0, 1] = SELECTION, -1
+                    for header in (rows[0].astype("<i8"), rows[0][:, :-1], too_many, negative):
+                        with pytest.raises(ValueError, match="selection_fa"):
+                            deploy(worker, dict(inputs, selection_fa={**rows, 0: header}), device_ids=devices)
+                for invalid in ([-1], [0, 0], list(range(513))):
+                    with pytest.raises(ValueError, match="selection_fa"):
+                        deploy(worker, dict(inputs, ids=[invalid, *inputs["ids"][1:]]), device_ids=devices)
+                with pytest.raises(ValueError, match="page table"):
+                    deploy(
+                        worker, dict(inputs, ids=[[128 * len(inputs["table"])], *inputs["ids"][1:]]), device_ids=devices
+                    )
             deployment = deploy(worker, inputs, device_ids=devices)
             handles = program.register(worker, deployment)
             evidence = []
@@ -78,24 +98,24 @@ def test_c1_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile)
                     deployment.launch(orch, handles, config)
 
                 worker.submit(launch).wait(timeout=1800)
-                if hasattr(deployment, "verify"):
-                    evidence.append(deployment.verify(worker))
+                evidence.append(deployment.verify(worker))
+                for (token, _, lane), fields in deployment.endpoints.items():
+                    if not lane:
+                        assert "records" not in fields and "count" not in fields
+                        continue
+                    ids = inputs["ids"][token][(lane - 1) * 128 : lane * 128]
+                    count = read(worker, fields["count"].address, (1,), "<u4")
+                    assert count[0] == len(ids)
+                    slots = 128 * inputs["table"][ids // 128] + ids % 128
+                    records = read(worker, fields["records"].address, (128, 320), "u1")
+                    np.testing.assert_array_equal(records[: len(ids)], inputs["pool"][slots])
+                    assert np.all(records[len(ids) :] == 0xA5)
                 attention = {}
                 for i, group in enumerate(FA_GROUPS):
                     token, half = divmod(i, 2)
                     bits = read(worker, deployment.output_addresses[token, half], (32, 512), "<u2")
                     attention[group[0]] = (bits.astype("<u4") << 16).view("<f4")
                 views["attention"] = attention
-                if hasattr(deployment, "selected"):
-                    views["selected_positions"] = {
-                        owner: read(worker, endpoint.address, (1, 513), "<i4")
-                        for owner, endpoint in deployment.selected.items()
-                    }
-                    if inputs.get("observe_scores"):
-                        views["scan_scores"] = {
-                            owner: read(worker, endpoint.address, (endpoint.nbytes // 4,), "<f4")
-                            for owner, endpoint in deployment.scan_scores.items()
-                        }
                 actual = np.stack([attention[group[0]] for group in FA_GROUPS])
                 if previous is not None:
                     np.testing.assert_array_equal(actual, previous)
@@ -103,7 +123,7 @@ def test_c1_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile)
             (tmp_path / "evidence.json").write_text(
                 json.dumps(dict(case=case, generations=2, evidence=evidence), indent=2) + "\n"
             )
-            return dict(attention=actual, selected_positions=views.get("selected_positions"))
+            return dict(attention=actual)
 
         def compare(actual, expected=None, *, atol=0, rtol=0, max_nrms=None, final_check=None):
             if final_check is not None:

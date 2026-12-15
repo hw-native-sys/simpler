@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+
 """Verify K layout, candidate prefix and position IDs against independently reconstructed scores."""
 
 import numpy as np
@@ -44,6 +45,40 @@ def validate_top(ids, scores, valid):
         return True
     threshold = np.partition(scores[valid], -k)[-k]
     return set(valid[scores[valid] > threshold]) <= set(chosen) and np.all(scores[chosen] >= threshold)
+
+
+def attention_positions(rows, scored, *, cap=512):
+    """Decode only structurally valid selections for replaying sparse attention."""
+    rows = np.asarray(rows)
+    tokens = len(scored)
+    if rows.dtype.kind not in "iu" or rows.shape not in ((tokens, cap), (tokens, 1, cap)):
+        return None
+    positions = []
+    for row, (_, valid) in zip(rows.reshape(tokens, cap), scored, strict=True):
+        count = min(cap, len(valid))
+        chosen = row[:count]
+        if np.any(row[count:] != -1) or len(np.unique(chosen)) != count or not np.isin(chosen, valid).all():
+            return None
+        positions.append(np.sort(chosen).astype("<i4"))
+    return positions
+
+
+def measure_topk(rows, scored, *, cap=512, source="FP32 Top-K by position"):
+    """Check the padded production IDs against logical FP32 scores, allowing ties."""
+    tokens = len(scored)
+    rows = np.asarray(rows)
+    if rows.dtype.kind not in "iu" or rows.shape not in ((tokens, cap), (tokens, 1, cap)):
+        return dict(passed=False, elements=tokens * cap, reason="unexpected Top-K output shape or dtype")
+    rows = rows.reshape(tokens, cap)
+    failed = [t for t, (scores, valid) in enumerate(scored) if not validate_top(rows[t], scores, valid)]
+    return dict(
+        passed=not failed,
+        elements=rows.size,
+        bad=len(failed),
+        allowed=0,
+        first=failed[0] if failed else None,
+        source=source,
+    )
 
 
 def main_cache_encoding(row):

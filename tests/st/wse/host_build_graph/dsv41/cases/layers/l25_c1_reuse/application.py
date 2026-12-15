@@ -9,22 +9,97 @@
 
 """Original full layer comparison and native public build/deploy entry."""
 
-from ....layers.l25_c1_reuse.program import build, deploy
+from ....common.deployment import EXPERT_UP, FA_GROUPS, balanced_expert_placement
+from ....layers.l25_c1_reuse.program import build
+from ....layers.l25_c1_reuse.program import deploy as deploy_component
+from ...common.layer_outputs import assemble, validate_c1_layout
 from . import golden
 
 INTERFACE_VERSION = 2
 cases = ("l25_c1_reuse",)
-__all__ = ["build", "deploy", "example", "cases"]
+final_checks = {golden.PRECISION_CHECK: golden.check_precision}
+__all__ = ["build", "deploy", "example", "cases", "final_checks"]
+
+
+def deploy(worker, inputs, *, reference_dir, **kwargs):
+    reference = golden.save_device_reference(inputs, reference_dir)
+    binding = deploy_component(worker, inputs, observe_dispatch=True, **kwargs)
+    binding.layer_contract["final_references"] = {"window": reference}
+    return binding
 
 
 def example(case, run, compare):
     inputs = golden.make_inputs(case)
-    expected = golden.reference(inputs)
-    actual = run(inputs)
-    for name, value in expected.items():
-        if name in ("weights", "c2_state") or "_weight_" in name:
-            compare(actual[name], value, atol=1e-5, rtol=1e-4, max_nrms=0.008)
-        elif name.endswith("_result"):
-            compare(actual[name], value, atol=0.002, rtol=0.016, max_nrms=0.008)
-        else:
-            compare(actual[name], value)
+    for output in run(inputs).values():
+        compare(output, final_check=golden.PRECISION_CHECK)
+
+
+def output_owners(capacity):
+    """Logical block order of each public L25 endpoint tuple."""
+    owners = dict(
+        window=sorted(rank for group in FA_GROUPS for rank in group), selected=list(range(8)), weights=list(range(8))
+    )
+    for slot, members in enumerate(EXPERT_UP):
+        for field in ("count", "expert_input_q", "expert_input_s"):
+            owners[f"slot{slot}_{field}"] = list(members)
+        root = [members[0]]
+        owners[f"slot{slot}_result"] = root
+        if slot == 3:
+            continue
+        owners[f"slot{slot}_map"] = root
+        for row in range(capacity):
+            owners[f"slot{slot}_index_{row}"] = root
+            owners[f"slot{slot}_weight_{row}"] = root
+    return owners
+
+
+def output_placement(owners, devices):
+    """Window replicas use the FA grid. Gate and FFN use their expert placement."""
+    experts = balanced_expert_placement(devices)
+    if len({device // len(devices) for device in devices}) != 1:
+        raise ValueError("L25 devices must share one GM domain")
+    windows = []
+    for rank in owners["window"]:
+        child, core = divmod(rank, 30)
+        windows.append((child, core, devices[child]))
+    return {name: windows if name == "window" else [experts[rank] for rank in ranks] for name, ranks in owners.items()}
+
+
+def validate_records(records, expected, devices):
+    """Match the archived readback against the independently bound producer views."""
+    owners = output_owners(expected["slot3_expert_input_q"].shape[1])
+    placement = output_placement(owners, devices)
+    if records.keys() != owners.keys() or expected.keys() != owners.keys():
+        raise ValueError("L25 output names differ from the declared layout")
+    physical = {}
+    for name, ranks in owners.items():
+        output = records[name]
+        value = expected[name]
+        dtype = "bf16" if name.endswith("_result") else value.dtype.str
+        validate_c1_layout(name, output, value, dtype, physical)
+        if output["reference"] != f"reference/{name}.npy" or len(value) != len(ranks):
+            raise ValueError(f"{name}: invalid L25 reference or replica count")
+        for rank, location, entry in zip(ranks, placement[name], output["owners"], strict=True):
+            if (entry["child"], entry["core"], entry["device_id"]) != location or entry["owner"] != rank:
+                raise ValueError(f"{name}[{rank}]: L25 physical owner differs")
+            if (
+                entry["file"] != f"actual/{name}-{rank}.bin"
+                or entry["shape"] != list(value.shape[1:])
+                or entry["storage_dtype"] != dtype
+                or entry["address_space"] != "sram"
+            ):
+                raise ValueError(f"{name}[{rank}]: L25 physical output binding differs")
+
+
+def compare_outputs(case, actual, expected, owners, references):
+    """Run the same bound final check on live and exported L25 observations."""
+    if case not in cases or set(references) != {"window"}:
+        raise ValueError("L25 requires the original case and its bound window reference")
+    if owners != output_owners(expected["slot3_expert_input_q"].shape[1]):
+        raise ValueError("L25 logical output ownership differs")
+    views = assemble(actual, owners, references)
+    comparisons = {}
+    errors, _ = final_checks[golden.PRECISION_CHECK](case, views, comparisons=comparisons, exported=expected)
+    if bool(errors) != any(not result["passed"] for result in comparisons.values()):
+        raise ValueError("L25 per-output verdict differs from the final check")
+    return comparisons

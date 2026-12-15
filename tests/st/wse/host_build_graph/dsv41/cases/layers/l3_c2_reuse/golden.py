@@ -22,7 +22,9 @@ from ...common.layer_outputs import check, measure
 
 
 def make_inputs(case):
-    inp = source_inputs(case)
+    if case != "l3_c2_reuse":
+        raise ValueError(case)
+    inp = source_inputs("l2_c2_full")
     inp.options["layer"] = 3
     base, cache, incoming = private_window_and_cache(inp, layer=3, cache_layer=2)
     bind_selection(inp, base, cache, incoming, id_layer=2)

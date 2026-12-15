@@ -20,9 +20,12 @@ from .....common.c1_cache import bind_index_cache, bind_main_cache, cache_output
 from .....common.deployment import LI_GROUPS, coordinate, require_die
 from .....common.exchange import native as exchange
 from .....common.host_binding import encode_bf16
-from .....common.index_scan_inputs import scan_context
+from .....common.index_scan_inputs import SELECTION, bind_scan_query, scan_context
+from .....common.index_traffic import track_transfers
 from .....common.tensor_transfer import Endpoint
 from .layout import (
+    LOCAL_CANDIDATES,
+    align,
     block_output_offset,
     prefix_offset,
     received_offset,
@@ -54,6 +57,7 @@ class Deployment:
     outputs: dict
     output_addresses: dict
     ledger: tuple
+    traffic_ranges: dict
     device_ids: tuple
     next_global_offset: int
 
@@ -131,8 +135,80 @@ class Deployment:
         return dict(
             routes=checked,
             cache_ledger=self.ledger,
+            traffic_ranges=self.traffic_ranges,
             active_scan_cores_per_device=[30] * 4,
         )
+
+
+def _scan_bytes(stripe, padded, capacity, local_k, local_b):
+    base = workspace_bytes if not stripe else received_offset
+    return base(padded, capacity, local_k, local_b) + (align(SELECTION * 4) if stripe < 10 else 0)
+
+
+def _validate_pages(inputs, split, combined, blocks):
+    if "index_cache" in inputs:
+        cache = inputs["index_cache"]
+        shapes = {name: tuple(cache[name]["shape"]) for name in ("split_k", "split_s", "combined_k")}
+    else:
+        cache = inputs["read_only_cache"]
+        shapes = {name: np.asarray(cache[name]).shape for name in ("split_k", "split_s", "combined_k")}
+        if any(np.asarray(cache[name]).dtype != np.uint8 for name in shapes):
+            raise ValueError("index cache requires byte records")
+    if (
+        len(shapes["split_k"]) != 2
+        or shapes["split_k"][1] != 64
+        or shapes["split_s"] != (shapes["split_k"][0], 4)
+        or len(shapes["combined_k"]) != 2
+        or shapes["combined_k"][1] != 544
+    ):
+        raise ValueError("invalid split or combined cache shape")
+    for values, rows in ((split, shapes["split_k"][0] // 8), (combined, shapes["combined_k"][0])):
+        table = np.asarray(values)
+        if (
+            table.ndim != 1
+            or table.dtype.kind not in "ui"
+            or len(table) * 16 < blocks
+            or np.any(table < 0)
+            or np.any(table >= len(table))
+        ):
+            raise ValueError("invalid or short scan page table")
+        block = np.arange(blocks)
+        if np.any(16 * table[block // 16].astype("i8") + block % 16 >= rows):
+            raise ValueError("scan page table exceeds cache capacity")
+
+
+def _resident_pool_end(worker, main, pages, memories, device_ids):
+    pool = main["pool"]
+    placement = main["pages"]["owner_placement"]
+    if (
+        set(placement) != set(range(8))
+        or len(set(placement.values())) != 8
+        or any(
+            pages[name]["owner_placement"] != placement
+            for name in ("split_k", "split_s", "combined_k", "split_pages", "combined_pages")
+        )
+    ):
+        raise ValueError("main and index cache must share the ordered eight-owner prefix")
+    start = pool["global_offset"]
+    shape = tuple(pool["shape"])
+    if (
+        pool["worker"] is not worker
+        or tuple(pool["device_ids"]) != device_ids
+        or pool["memory"] != "global"
+        or type(start) is not int
+        or start < 0
+        or len(shape) != 2
+        or shape[1] != 320
+        or shape[0] <= 0
+        or pool["nbytes"] != 320 * shape[0]
+    ):
+        raise ValueError("invalid main pool binding")
+    end = start + pool["nbytes"]
+    for memory, tensor in zip(memories, pool["home_tensors"], strict=True):
+        window = memory.get_base_addr(memory="global")
+        if end > window.nbytes or tensor != (window + start).tensor(shapes=shape, dtype=DataType.UINT8):
+            raise ValueError("main pool must bind the same home GM range on every child")
+    return end
 
 
 def _preflight_retrieval(inputs, memories, device_ids, workspace_offset):
@@ -182,20 +258,15 @@ def _preflight_retrieval(inputs, memories, device_ids, workspace_offset):
                 )
                 cache_writes.append((f"initialize_{name}[{owner}]", endpoint))
                 internal_cache.append((f"readonly_{name}[{owner}]", endpoint))
+    _validate_pages(inputs, sp, cp, blocks)
     linked = "scan_q" in inputs
     rows = inputs.get("query_rows", 1)
-    if linked and rows not in (1, 8):
-        raise ValueError("scan query row count differs from the original source contract")
     for token, group in enumerate(LI_GROUPS):
         for stripe, owner in enumerate(group):
             child, row, column = coordinate(owner)
             core = 6 * row + column
             base = memories[child].get_base_addr(coreid=core) + workspace_offset
-            size = (
-                workspace_bytes(padded, capacity, local_k, local_b)
-                if stripe == 0
-                else received_offset(padded, capacity, local_k, local_b)
-            )
+            size = _scan_bytes(stripe, padded, capacity, local_k, local_b)
             scan_writes.append(
                 (
                     f"scan_workspace[{token},{stripe}]",
@@ -212,6 +283,8 @@ def _preflight_retrieval(inputs, memories, device_ids, workspace_offset):
                         or source.nbytes < minimum
                     ):
                         raise ValueError("scan query/weight differs from complete actual source-owned Core SRAM")
+                    if name == "scan_q":
+                        bind_scan_query(source, rows)
                     live.append((f"{name}[{token},{stripe}]", source))
             else:
                 for name, extent in (("query", 2176), ("weight", 64)):
@@ -243,11 +316,17 @@ def deploy(worker, inputs, *, device_ids=DEVICE_IDS, workspace_offset=0, global_
     ratio, start = inputs["ratio"], inputs["start"]
     if ratio not in (1, 2) or type(start) is not int or not 0 <= start <= 131072 - 8:
         raise ValueError("LI expects a valid eight-token decode batch in the 128K context")
+    if type(global_offset) is not int or global_offset < 0 or global_offset % 64:
+        raise ValueError("scan GM offset must be a nonnegative aligned byte offset")
+    linked = "scan_q" in inputs
+    context = None if linked else scan_context(inputs)
     _preflight_retrieval(inputs, memories, device_ids, workspace_offset)
     source_owners = tuple(range(8))
     source_placement = {rank: (0, rank) for rank in source_owners}
     if "index_cache" in inputs:
         main, pages = inputs["main_cache"], inputs["index_cache"]
+        pool_end = _resident_pool_end(worker, main, pages, memories, device_ids)
+        global_offset = max(global_offset, (pool_end + 63) // 64 * 64)
     else:
         data = inputs["read_only_cache"]
         pool_offset = inputs.get("pool_offset", global_offset)
@@ -285,17 +364,11 @@ def deploy(worker, inputs, *, device_ids=DEVICE_IDS, workspace_offset=0, global_
     words = 2 + 2 * (local_k + local_b)
     capacity = max(8 * padded, min(blocks * 8, 15 * local_k), min(blocks, 15 * local_b), 128)
     sp, cp = pages["split_table"], pages["combined_table"]
-    linked = "scan_q" in inputs
-    context = None if linked else scan_context(inputs)
     arenas = {}
     for token, group in enumerate(LI_GROUPS):
         for stripe, owner in enumerate(group):
             child, row, col = coordinate(owner)
-            size = (
-                workspace_bytes(padded, capacity, local_k, local_b)
-                if stripe == 0
-                else received_offset(padded, capacity, local_k, local_b)
-            )
+            size = _scan_bytes(stripe, padded, capacity, local_k, local_b)
             arenas[token, stripe] = Endpoint(
                 memories[child].get_base_addr(coreid=6 * row + col) + workspace_offset,
                 size,
@@ -303,6 +376,11 @@ def deploy(worker, inputs, *, device_ids=DEVICE_IDS, workspace_offset=0, global_
                 6 * row + col,
                 device_ids[child],
             )
+    outputs["selection_fa"] = {
+        (token, stripe // 5, stripe % 5): arena.slice(arena.nbytes - align(SELECTION * 4), SELECTION * 4)
+        for (token, stripe), arena in arenas.items()
+        if stripe < 10
+    }
     ledger = []
     for name in ("split_k", "split_s", "combined_k"):
         binding = pages[name]
@@ -377,22 +455,7 @@ def deploy(worker, inputs, *, device_ids=DEVICE_IDS, workspace_offset=0, global_
                     query_source = inputs["scan_q"][token, stripe]
                     weight_source = inputs["scan_weights"][token, stripe]
                     rows = inputs.get("query_rows", 1)
-                    if rows not in (1, 8):
-                        raise ValueError("scan_q must follow original one-record or C1 eight-record contract")
-                    query_stride = 2176 if rows == 8 else 0
-                    for e in (query_source, weight_source):
-                        if not isinstance(e, Endpoint) or (
-                            e.child,
-                            e.core,
-                            e.device_id,
-                        ) != (
-                            child,
-                            arena.core,
-                            device_ids[child],
-                        ):
-                            raise ValueError("scan query/weights must bind their actual source-owned Core SRAM")
-                    if query_source.nbytes < rows * 2176 or weight_source.nbytes < 64:
-                        raise ValueError("scan query/weight source extent is incomplete")
+                    query_stride = bind_scan_query(query_source, rows)
                     query = query_source.address.tensor(shapes=(rows, 2176), dtype=DataType.UINT8)
                     weight = weight_source.address.tensor(shapes=(1, 32), dtype=DataType.BFLOAT16)
                 else:
@@ -477,6 +540,14 @@ def deploy(worker, inputs, *, device_ids=DEVICE_IDS, workspace_offset=0, global_
         outputs,
         addresses,
         tuple(ledger),
+        track_transfers(
+            **{name: tuple(pages[name]["endpoints"].values()) for name in ("split_k", "split_s", "combined_k")},
+            local_candidates=tuple(arena.slice(LOCAL_CANDIDATES, 4) for arena in arenas.values()),
+            scan_summary=tuple(arena.slice(summary_offset(padded, capacity), 4 * words) for arena in arenas.values()),
+            selected_positions=tuple(
+                arenas[t, 0].slice(selected_offset(padded, capacity, local_k, local_b), 1025 * 4) for t in range(8)
+            ),
+        ),
         device_ids,
         global_offset,
     )

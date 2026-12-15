@@ -24,8 +24,6 @@ class Compiler(KernelCompiler):
         return [
             *super()._sim_incore_compile_flags(core_type),
             "-ffp-contract=off",
-            "-DDSV41_K_SINGLE_PE_SRAM",
-            "-DDSV41_FRONTEND_DIAGNOSTICS",
         ]
 
 

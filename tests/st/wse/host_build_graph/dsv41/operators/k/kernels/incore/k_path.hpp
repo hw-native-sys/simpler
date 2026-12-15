@@ -47,10 +47,9 @@ struct KPostArgs {
     __bf16 *norm, *rope, *transformed;
     float *cube;
     int row_begin, row_end, reduced_stride = 128, row_stride = 128, trig_stride = 64;
-    float epsilon = 1e-6f, hadamard_scale = 0.08838834764831845f;
+    float epsilon = 1e-20f, hadamard_scale = 0.08838834764831845f;
     float *norm_sum = nullptr;  // Optional component-only diagnostic; no WSE ABI field.
 };
-template <bool Standalone = true>
 __attribute__((always_inline)) inline void k_hadamard_row(
     const KPostArgs &args, int row, int pe, SharedTile<SharedMatrixLeft<__bf16, 128, 128>> &left,
     uint8_t *records = nullptr, int record_stride = 68
@@ -80,7 +79,7 @@ __attribute__((always_inline)) inline void k_hadamard_row(
     // Compiler 1ff emits unsupported raw S32 spills with direct column quant.
     // Explicit 64B/PE BF16 GM materialization bridges M32 column to row quant.
     if (records)
-        k_quant_group32<Standalone>(
+        k_quant_group32(
             args.transformed + row * args.row_stride + pe * 32, records + row * record_stride + pe * 16,
             records + row * record_stride + 64 + pe
         );
@@ -160,6 +159,10 @@ inline __attribute__((always_inline)) void k_norm_rope_row(const KPostArgs &args
         );
         TLOAD(s, sine);
         TLOAD(c, cosine);
+        TCVT<LINX_RNE>(rounded, s);
+        TCVT(s, rounded);
+        TCVT<LINX_RNE>(rounded, c);
+        TCVT(c, rounded);
         TMUL(base, value, c);
         TMUL(cross, swapped, s);
         TSUB(minus, base, cross);
@@ -174,7 +177,7 @@ inline __attribute__((always_inline)) void k_norm_rope_row(const KPostArgs &args
         TSTORE(output, rounded);
     }
 }
-template <bool Standalone = true, class Block>
+template <class Block>
 __attribute__((always_inline)) inline void
 k_postprocess(const KPostArgs &args, int pe, const Block &block, uint8_t *records = nullptr, int record_stride = 68) {
     if (args.row_begin == args.row_end) return;
@@ -189,7 +192,7 @@ k_postprocess(const KPostArgs &args, int pe, const Block &block, uint8_t *record
         // piece. Later rows use disjoint GM rows. This boundary does not publish
         // data to another PE; record publication is handled by the entry. GMOV
         // readiness on the fixed model remains a separate I17 limitation.
-        k_hadamard_row<Standalone>(args, row, pe, left, records, record_stride);
+        k_hadamard_row(args, row, pe, left, records, record_stride);
     }
 }
 #else
@@ -252,6 +255,10 @@ k_norm_rope_quarter(const KPostArgs &args, int row, int quarter, KLaneH &rounded
         );
         TLOAD(s, sine);
         TLOAD(c, cosine);
+        TCVT<LINX_RNE>(rounded, s);
+        TCVT(s, rounded);
+        TCVT<LINX_RNE>(rounded, c);
+        TCVT(c, rounded);
         TMUL(base, value, c);
         TMUL(cross, swapped, s);
         TSUB(minus, base, cross);
@@ -295,7 +302,7 @@ inline __attribute__((always_inline)) void k_norm_rope_row(const KPostArgs &args
     k_norm_rope_quarter(args, row, 3, x3, rms);
 }
 
-template <bool Standalone = true, class Block>
+template <class Block>
 __attribute__((always_inline)) inline void
 k_postprocess(const KPostArgs &args, int pe, const Block &block, uint8_t *records = nullptr, int record_stride = 68) {
     if (args.row_begin == args.row_end) return;
@@ -308,8 +315,23 @@ k_postprocess(const KPostArgs &args, int pe, const Block &block, uint8_t *record
         // Publish PE0's four SRAM stores before the Shared TLOAD. On later rows
         // this also joins the previous row's readers before reusing Shared IDs.
         block.sync();
-        k_hadamard_row<Standalone>(args, row, pe, left, records, record_stride);
+        k_hadamard_row(args, row, pe, left, records, record_stride);
     }
 }
 #endif
+template <class Block>
+__attribute__((always_inline)) inline void
+k_postprocess_roped(const KPostArgs &args, int pe, const Block &block, uint8_t *records) {
+    for (int row = args.row_begin; row < args.row_end; ++row) {
+#ifdef DSV41_K_SINGLE_PE_SRAM
+        if (pe == 0) k_norm_rope_row(args, row);
+#else
+        k_norm_rope_row(args, row, pe);
+#endif
+        block.sync();  // Publish the quarters; retain the four-PE Norm rendezvous.
+        k_quant_group32(
+            args.rope + row * args.row_stride + pe * 32, records + row * 68 + pe * 16, records + row * 68 + 64 + pe
+        );
+    }
+}
 }  // namespace dsv41_li_frontend

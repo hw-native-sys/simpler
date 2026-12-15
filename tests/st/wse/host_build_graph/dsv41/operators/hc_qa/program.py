@@ -17,6 +17,7 @@ from simpler.task_interface import ChipCallable, CoreCallable
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from .kernels.orchestration.deploy import (
+    bind_resident_inputs,
     deploy,
     launch,
     prepare_resident,
@@ -26,6 +27,7 @@ from .kernels.orchestration.deploy import (
 __all__ = [
     "build",
     "register",
+    "bind_resident_inputs",
     "deploy",
     "launch",
     "prepare_resident",
@@ -39,7 +41,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     compiler = KernelCompiler(platform)
     root = Path(__file__).parent / "kernels"
     core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 4,
+        signature=[D.INOUT, D.IN, D.INOUT, D.INOUT, D.IN, D.IN] + [D.SCALAR] * 4,
         binary=compiler.compile_incore(
             str(root / "incore/kernel.cpp"),
             core_type="",
@@ -52,7 +54,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
         "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
     )
     return ChipCallable.build(
-        signature=[D.INOUT] * 40 + [D.IN, D.INOUT] + [D.SCALAR] * 3,
+        signature=[D.INOUT, D.INOUT, D.IN, D.IN] * 20 + [D.IN, D.INOUT] + [D.SCALAR] * 3,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=orchestration,

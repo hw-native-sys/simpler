@@ -10,6 +10,7 @@
 """Observe the resident three-layer image and apply its original final checks."""
 
 import json
+import struct
 from dataclasses import replace
 from pathlib import Path
 
@@ -17,8 +18,20 @@ import numpy as np
 from simpler.task_interface import CallConfig
 
 from ....common.deployment import LI_GROUPS
+from ....common.host_binding import same_span, tensor_endpoint
+from ....common.sparse_attn.fetch import FIELDS
 from ....multilayers.l20_l24_l25 import program
-from ...common.layer_outputs import collect, tail_fields
+from ...common.layer_outputs import (
+    collect,
+    measure_owner,
+    tail_fields,
+    verify_c1_fetch,
+    verify_candidate_pool,
+    verify_indexer,
+)
+from ...common.native_validation import read
+from ...common.task_barrier import check_layer
+from ...layers.l20_c1_full.application import candidate_pool
 from ...layers.l20_c1_full.runner import fields as l20_fields
 from . import golden
 
@@ -77,15 +90,10 @@ def check(case, actual, expected):
         else:
             results[name] = dict(passed=bool(np.array_equal(value, reference)), exact=True, elements=int(value.size))
             continue
-        owners = []
-        for observed, wanted in zip(value, reference, strict=True):
-            error = golden.nrms(observed, wanted)
-            owners.append(
-                dict(
-                    passed=bool(np.allclose(observed, wanted, atol=atol, rtol=rtol) and error <= 0.008),
-                    nrms=float(error),
-                )
-            )
+        owners = [
+            measure_owner(observed, wanted, atol=atol, rtol=rtol, max_nrms=0.008)
+            for observed, wanted in zip(value, reference, strict=True)
+        ]
         results[name] = dict(
             passed=all(row["passed"] for row in owners), owners=owners, atol=atol, rtol=rtol, max_nrms=0.008
         )
@@ -94,12 +102,54 @@ def check(case, actual, expected):
     return results
 
 
+def verify_resident(binding, inputs):
+    """Check the exact views wired between the three native programs."""
+    l20, l24, l25 = (binding.layers[layer] for layer in (20, 24, 25))
+    for source, target in ((l20, l24), (l24, l25)):
+        front = target.stages["front"].front
+        assert front.resident_transfer is None
+        for name in ("x", "pre_mix"):
+            for rank, endpoint in enumerate(source.outputs[name]):
+                assert same_span(endpoint, front.input_endpoints[name][rank])
+    scan = l24.stages["reindex"]
+    pages = inputs[20].index["history"][1]
+    for token, group in enumerate(LI_GROUPS):
+        child = token // 2
+        memory = binding.worker.device_memory(worker_id=child)
+        source = l20.outputs["index_cache"]["combined_k"]["endpoints"][token]
+        sram, published, size, device, core = struct.unpack_from("<QQQII", scan.cache_peers.payloads[child], 32 * token)
+        assert (sram, size, device, core) == (source.address.base, source.nbytes, source.device_id, source.core)
+        assert bool(published) == (source.child != child)
+        for stripe, owner in enumerate(group):
+            args = scan.scan_args[child]
+            first = 8 * (15 * (token % 2) + stripe)
+            location = dict(child=child, core=owner % 30, device_id=binding.device_ids[child])
+            local = tensor_endpoint(args.tensor(first + 4), memory, **location)
+            assert same_span(local, l20.outputs["cand_pool"][owner])
+            table = tensor_endpoint(args.tensor(first + 3), memory, **location)
+            np.testing.assert_array_equal(read(binding.worker, table, "<u4", pages.shape), pages)
+    pool = l20.outputs["main_cache"]["pool"]
+    for layer, fetch in ((20, l20.stages["indexed_attention"]), (24, scan.fetch), (25, l25.stages["c1_reuse_fa"])):
+        for key, fields in fetch.endpoints.items():
+            token, half, lane = key
+            child = token // 2
+            native = pool["home_tensors"][child]
+            offset = (10 * (token % 2) + 5 * half + lane) * len(FIELDS)
+            actual = fetch.fetch_args[child].tensor(offset + FIELDS.index("pool"))
+            assert actual.buffer == native.buffer and actual.byte_offset == native.byte_offset == pool["global_offset"]
+            assert tuple(actual.shapes) == tuple(pool["shape"])
+            if layer in (24, 25):
+                assert same_span(fields["pages"], l24.resident_inputs["page_bindings"][key])
+                assert same_span(fields["selection"], l24.outputs["selection_fa"][key])
+
+
 def run_with_worker(worker, case, work, *, built=None, config=None, pto_isa_root=None, device_ids=(0, 1, 2, 3)):
     """Execute one original case using the caller's exclusive four-Device Worker."""
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     inputs = golden.make_inputs(case)
     expected, remote = golden.evaluate_chain(inputs)
+    expected["l20_cand_pool"] = candidate_pool(expected["l20_candidate_blocks"])
     inputs = {layer: replace(sample, remote_expert_outputs=remote[layer]) for layer, sample in inputs.items()}
     built = program.build(build_dir=work / "build", pto_isa_root=pto_isa_root) if built is None else built
     if config is None:
@@ -120,14 +170,27 @@ def run_with_worker(worker, case, work, *, built=None, config=None, pto_isa_root
     checks = check(case, actual, expected)
     routes = {}
     for layer, child in binding.layers.items():
+        check_layer(child, layer, combine=True)
         routes[str(layer)] = dict(
             front=child.stages["front"].verify_routes(worker),
             gate=child.stages["gate"].verify(worker),
             ffn=child.stages["ffn"].verify(worker),
         )
-        for name in ("retrieve", "reindex", "c1_reuse_fa", "distribute_scan_inputs", "index_qr_inputs"):
+        if layer in (20, 24):
+            routes[str(layer)]["indexer"] = verify_indexer(child)
+        if layer == 20:
+            routes["20"]["gen_cand_pool"] = verify_candidate_pool(child)
+        for name in ("retrieve", "indexed_attention", "reindex", "c1_reuse_fa"):
             if name in child.stages:
                 routes[str(layer)][name] = child.stages[name].verify(worker)
+        verify_c1_fetch(
+            child,
+            layer,
+            actual["l20_selected_positions" if layer == 20 else "l24_selected_positions"],
+            actual["l20_compressed_pool"][0],
+            inputs[20].attention["table"],
+        )
+    verify_resident(binding, inputs)
     evidence = dict(
         case=case,
         source_outputs=sorted(actual),

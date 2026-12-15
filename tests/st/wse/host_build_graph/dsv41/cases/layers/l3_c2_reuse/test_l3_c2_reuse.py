@@ -38,7 +38,18 @@ def test_whole_layer(case, tmp_path, st_device_ids, monkeypatch):
     if not (original / "native-layer.json").is_file():
         original /= "l2_c2_full"
     manifest = json.loads((original / "native-layer.json").read_text())
-    for fault in ("missing-native", "failed-precision", "empty-evidence"):
+    for fault in (
+        "missing-native",
+        "failed-precision",
+        "empty-evidence",
+        "missing-field",
+        "missing-index-basis",
+        "wrong-index-basis",
+        "wrong-case",
+        "wrong-layer",
+        "wrong-root",
+        "extra-observation",
+    ):
         root = tmp_path / fault
         predecessor = root / "layers/l2_c2_full/run"
         shutil.copytree(original, predecessor, copy_function=os.link)
@@ -49,6 +60,23 @@ def test_whole_layer(case, tmp_path, st_device_ids, monkeypatch):
             next(iter(invalid["comparisons"].values()))["passed"] = False
         elif fault == "empty-evidence":
             invalid["outputs"], invalid["comparisons"] = {}, {}
+        elif fault == "missing-index-basis":
+            del invalid["index_cache_basis"]
+        elif fault == "wrong-index-basis":
+            invalid["index_cache_basis"] = "different"
+        elif fault == "missing-field":
+            for field in ("slot1_result", "slot0_weight_0"):
+                del invalid["outputs"][field], invalid["comparisons"][field]
+        elif fault == "wrong-case":
+            invalid["case"] = "with_engram"
+        elif fault == "wrong-layer":
+            invalid["layer"] = 14
+            invalid["case"] = "with_engram"
+        elif fault == "wrong-root":
+            root_owner = invalid["outputs"]["selected_positions"]["owners"][0]
+            root_owner["core"] = (root_owner["core"] + 1) % 30
+        elif fault == "extra-observation":
+            (predecessor / "actual/engram_y-0.bin").write_bytes(bytes(4096))
         if fault != "missing-native":
             path.write_text(json.dumps(invalid))
         started = []

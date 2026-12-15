@@ -70,7 +70,10 @@ def test_window_cache(case, tmp_path, native_profile, st_platform, st_device_ids
                         for rank, value in owners.items():
                             assert np.array_equal(value, all_values[name][rank])
                 all_values.update(values)
-                routes.append(binding.replicas.verify(worker))
+                observed = binding.replicas.verify(worker)
+                slots = len(set(application.golden.logical_inputs(inputs)["slots"]))
+                assert observed["observed_slices"] == {f"{pe}:{32 * pe}:32": 80 * 4 * slots for pe in range(4)}
+                routes.append(observed)
             return values
 
         def compare(actual, expected=None, *, final_check=None, atol=0, rtol=0, max_nrms=None):

@@ -22,7 +22,6 @@ from simpler.worker import RunHandle
 from .....common import host_binding
 from .....common.deployment import FA_GROUPS, require_die
 from .....common.exchange.native import prepare as prepare_gathers
-from .....common.host_binding import resident_dependencies
 from .....common.tensor_transfer import Edge, Endpoint
 from .....common.tensor_transfer import prepare as prepare_transfers
 from ....hc_qa import program as hc_qa
@@ -206,11 +205,11 @@ def deploy(
         zip(("x", "pre_mix", "fn", "gamma", "scales", "base", "wqa", "wscale"), operands[0], strict=True)
     )
     if inputs.get("resident"):
-        if set(inputs["resident"]) != {"x", "pre_mix"}:
-            raise ValueError("MLA resident inputs require exactly x and pre_mix")
+        expected = {"pre_mix"} if isinstance(front_inputs["x"], dict) else {"x", "pre_mix"}
+        if set(inputs["resident"]) != expected or not all(isinstance(v, dict) for v in inputs["resident"].values()):
+            raise ValueError("MLA requires one residual source and a resident pre_mix descriptor")
         front_inputs.update(inputs["resident"])
-    sources = hc_qa.resident_endpoints(front_inputs)
-    resident_dependencies(front_inputs)
+    sources, _ = hc_qa.bind_resident_inputs(front_inputs)
     memories = require_die(worker, device_ids)
     if workspace_offset < 0 or workspace_offset % 64:
         raise ValueError("MLA composition workspace must be nonnegative and aligned")

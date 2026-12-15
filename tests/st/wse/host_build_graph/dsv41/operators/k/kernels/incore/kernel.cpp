@@ -36,8 +36,7 @@ extern "C" void k_post_entry4threads(int64_t *args) {
             0,
             3
         };
-        if (args[12] == 0) k_postprocess<true>(post, pe, block, ptr<uint8_t>(args[9]));
-        else k_postprocess<false>(post, pe, block, ptr<uint8_t>(args[9]));
+        k_postprocess(post, pe, block, ptr<uint8_t>(args[9]));
         block.sync();
         for (unsigned row = pe; row < 3; row += 4) {
             using Payload = pto::VecTileM32<uint8_t, 32, 4, 32, 2>;

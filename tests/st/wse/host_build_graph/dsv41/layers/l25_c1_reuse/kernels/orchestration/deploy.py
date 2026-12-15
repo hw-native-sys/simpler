@@ -35,10 +35,11 @@ def deploy(  # noqa: PLR0912
     config=None,
     pto_isa_root=None,
     stage_offsets=None,
+    observe_dispatch=False,
 ):
     inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
     incoming = inputs["incoming"]
-    resident_fields = ("pool_binding", "combined_sources", "candidate_records", "selection_fa", "selection_sources")
+    resident_fields = ("pool_binding", "selection_fa", "page_bindings")
     completion = incoming.get("completion")
     if any(name in incoming for name in resident_fields) and not isinstance(completion, RunHandle):
         raise ValueError("resident layer predecessors require their actual native whole-run completion")
@@ -78,7 +79,7 @@ def deploy(  # noqa: PLR0912
         task_traffic_peer_bytes=True,
         max_steps=inputs["options"].get("step_budget", 2_000_000_000),
     )
-    cache = input_window(binding, dict(inputs, compensated_wq_b=True))
+    cache = input_window(binding, inputs)
     opts = inputs["options"]
     sparse = dict(
         inputs["attention"],
@@ -97,9 +98,7 @@ def deploy(  # noqa: PLR0912
                     query=cache.outputs["query"][owner], window=cache.outputs["window"][owner], query_compact=True
                 )
     if "selection_fa" in incoming:
-        sparse.update(selection_fa=incoming["selection_fa"], online_entry=True)
-    elif "selection_sources" in incoming:
-        sparse["selection_sources"] = incoming["selection_sources"]
+        sparse["selection_fa"] = incoming["selection_fa"]
     else:
         sparse["ids"] = incoming["ids"]
     for name in ("pool_binding", "pool_slots", "page_bindings", "page_count"):
@@ -116,7 +115,7 @@ def deploy(  # noqa: PLR0912
     config = binding.config_for("c1_reuse_fa")
     binding.complete(
         worker.submit(lambda orch, _args, _config: attention.launch(orch, handles, config)),
-        registrations=(handles["fetch"], handles["attention"], *handles["exchange"].values()),
+        registrations=(handles["fetch"], handles["attention"]),
     )
     binding.stages["c1_reuse_fa"] = attention
     binding.next_global_offset = attention.next_global_offset
@@ -137,6 +136,7 @@ def deploy(  # noqa: PLR0912
                 for half in range(2)
             ),
         ),
+        observe_dispatch=observe_dispatch,
     )
     binding.outputs["window"] = tuple(cache.outputs["window"][r] for r in sorted(cache.outputs["window"]))
     binding.outputs["provenance"] = incoming.get("provenance", [])

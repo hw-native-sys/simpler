@@ -144,6 +144,7 @@ class Plan:
 
     def verify(self, worker):
         records = []
+        slices = {}
         for endpoint, table, members, consumer in self.observations:
             host = worker.create_buffer(endpoint.nbytes)
             try:
@@ -167,10 +168,13 @@ class Plan:
                     ):
                         raise AssertionError("native gather executed route differs from actual bound source")
                     records.append(dict(pe=pe, source=source, bytes=count, foreign=bool(foreign)))
+                    key = f"{pe}:{relative}:{count}"
+                    slices[key] = slices.get(key, 0) + 1
         if not records:
             raise AssertionError("native gather produced no executed route observations")
         return dict(
             records=len(records),
+            observed_slices=slices,
             local=sum(not r["foreign"] for r in records),
             foreign=sum(r["foreign"] for r in records),
         )

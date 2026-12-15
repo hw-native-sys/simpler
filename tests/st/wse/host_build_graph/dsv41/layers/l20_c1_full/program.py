@@ -11,22 +11,32 @@
 
 from pathlib import Path
 
+from ...common.indexer_build import add_qw
+from ...common.sparse_attn import fetch as attention
 from ...operators.c1_compressor import program as compressor
 from ...operators.c1_retrieval import program as retrieve
-from ...operators.sparse_attn import program as attention
 from ..l0_swa.program import build as base_build
-from ..li_frontend.program import build as li_build
 from .kernels.orchestration.deploy import deploy
 
 __all__ = ["build", "deploy", "resident_outputs"]
 
 
-def build(platform="wsesim", *, build_dir, pto_isa_root=None, publish_layer_output=False):
+def build(
+    platform="wsesim", *, build_dir, pto_isa_root=None, publish_layer_output=False, k_postprocess="single_pe_sram"
+):
     root = Path(build_dir)
     programs = base_build(
-        platform, build_dir=root / "output_ffn", pto_isa_root=pto_isa_root, publish_layer_output=publish_layer_output
+        platform,
+        build_dir=root / "output_ffn",
+        pto_isa_root=pto_isa_root,
+        publish_layer_output=publish_layer_output,
+        recipes_bf16=True,
+        wq_b_compensated=True,
+        compensated_projection=True,
     )
-    programs["li"] = li_build(platform, build_dir=root / "li_frontend", pto_isa_root=pto_isa_root)
+    programs["index_project"] = add_qw(
+        platform, build_dir=root / "index_project", pto_isa_root=pto_isa_root, with_k=True, k_postprocess=k_postprocess
+    )
     programs["compressor"] = compressor.build(platform, build_dir=root / "compressor", pto_isa_root=pto_isa_root)
     programs["retrieve"] = retrieve.build_program(root / "retrieve", pto_isa_root=pto_isa_root)
     programs["indexed_attention"] = attention.build_program(root / "indexed_attention", pto_isa_root=pto_isa_root)
@@ -46,8 +56,8 @@ def resident_outputs(binding):
         pool_slots=main["pool"]["shape"][0],
         combined_sources=tuple(index["combined_k"]["endpoints"][r] for r in range(8)),
         combined_pages=index["combined_table"],
-        candidate_records=binding.outputs["candidate_records"],
-        selection_sources=binding.outputs["selected_records"],
+        index_cache_basis=binding.layer_contract["index_cache_basis"],
+        cand_pool=binding.outputs["cand_pool"],
         completion=binding.completion,
         global_high_watermark=high_watermark,
         provenance=binding.outputs["provenance"],

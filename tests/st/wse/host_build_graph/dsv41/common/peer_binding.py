@@ -189,8 +189,7 @@ def prepare_regions(
         if relative < 0 or relative > window.nbytes or source.nbytes > window.nbytes - relative:
             raise ValueError("source region exceeds its actual Core application SRAM")
         if any(device != source.device_id for device in consumers):
-            # Preserve the source low five address bits: gather's original
-            # aligned-128B branch assigns a whole tile to one PE.
+            # Keep the same 32-byte source alignment in local and published views.
             own_gm = memories[source.child].get_base_addr(memory="global")
             padding = (source.address.base - own_gm.base - cursor) & 31
             slots = tuple(memory.get_base_addr(memory="global") + cursor + padding for memory in memories)

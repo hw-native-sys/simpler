@@ -8,6 +8,9 @@
 # -----------------------------------------------------------------------------------------------------------
 
 
+ENGRAM_LAYERS = (1, 14)
+
+
 def layer_sources(layer):
     """Return layer family, compressed cache source and selection source."""
     if not 0 <= layer < 40:

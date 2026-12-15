@@ -11,7 +11,7 @@
 #include "orchestration_api.h"
 #include <vector>
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &a) {
-    return {.expected_arg_count = 14 * a.scalar<unsigned>(0) + 6};
+    return {.expected_arg_count = 14 * a.scalar<unsigned>(0) + 7};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
     const unsigned count = a.scalar<unsigned>(0), pipeline = a.scalar<unsigned>(1), rows = a.scalar<unsigned>(2),
@@ -36,7 +36,10 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
                 blocks[rank].add_input(a.tensor(rank * 14 + field).ref());
             else blocks[rank].add_inout(a.tensor(rank * 14 + field).ref());
         }
-        if (pipeline) blocks[rank].add_scalar(rows, unsigned(rank == owner), rank, rt_wse_device_id(), mode);
+        if (pipeline)
+            blocks[rank].add_scalar(
+                rows, unsigned(rank == owner), rank, rt_wse_device_id(), mode, a.scalar<unsigned>(6)
+            );
         else blocks[rank].add_scalar(mode);
         launch.placement.emplace_back(rank);
         launch.block_args.push_back(&blocks[rank]);

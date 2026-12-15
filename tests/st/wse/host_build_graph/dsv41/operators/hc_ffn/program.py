@@ -30,7 +30,7 @@ class Program:
     def register(self, worker):
         return worker.register(
             ChipCallable.build(
-                signature=[v for _ in range(20) for v in (D.INOUT, D.IN)] + [D.INOUT, D.SCALAR, D.SCALAR],
+                signature=[D.INOUT, D.IN, D.IN] * 20 + [D.INOUT, D.SCALAR, D.SCALAR],
                 func_name="aicpu_orchestration_entry",
                 config_name="aicpu_orchestration_config",
                 binary=self.orchestration,
@@ -45,7 +45,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     compiler = KernelCompiler(platform)
     root = Path(__file__).parent
     core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.INOUT] + [D.SCALAR] * 3,
+        signature=[D.INOUT, D.IN, D.INOUT, D.IN] + [D.SCALAR] * 3,
         binary=compiler.compile_incore(
             str(root / "kernels/incore/kernel.cpp"),
             core_type="",

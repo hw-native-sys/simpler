@@ -11,6 +11,8 @@
 
 from tests.st.wse.host_build_graph.dsv41.cases.k import golden, pipeline_case
 
+final_checks = {"operator_precision": golden.check_precision}
+
 cases = (
     "signed_permuted",
     "random",
@@ -30,3 +32,16 @@ def example(case, run, compare):
     expected = reference.reference(inputs)
     for name, value in expected.items():
         compare(actual[name], value, exact=True)
+    for name in (
+        "rope",
+        "output",
+        "records",
+        "payload",
+        "scales",
+        "k_pipeline_partial",
+        "k_pipeline_rope",
+        "k_pipeline_output",
+        "k_pipeline_records",
+    ):
+        if name in actual:
+            compare(actual[name], final_check="operator_precision")

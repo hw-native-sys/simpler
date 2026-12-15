@@ -168,40 +168,8 @@ class Deployment:
         }
 
     def resident_outputs(self, completion):
-        owners = tuple(range(8))
-        row_records = []
-        for row in owners:
-            child, core = self.placement[row]
-            row_records.append(
-                dict(
-                    owner=row,
-                    row=row,
-                    ready_after_task=completion,
-                    endpoint=tensor_transfer.Endpoint(
-                        self.addresses[row] + L.PARTIAL + row * 2048, 2048, child, core, self.device_ids[child]
-                    ),
-                )
-            )
-        result = dict(
-            compressor_k=dict(
-                worker=self.worker,
-                memory="sram",
-                device_ids=self.device_ids,
-                owners=owners,
-                shape=(8, 512),
-                dtype="fp32",
-                addresses={o: self.addresses[o] + L.PARTIAL for o in owners},
-                endpoints={
-                    o: tensor_transfer.Endpoint(
-                        self.addresses[o] + L.PARTIAL, 16384, *self.placement[o], self.device_ids[self.placement[o][0]]
-                    )
-                    for o in owners
-                },
-                nbytes=16384,
-                row_records=row_records,
-                completion=completion,
-            )
-        )
+        owners = self.options["owners"]
+        result = {}
         if self.options["main"]:
             result["k_source"] = dict(
                 rows=8,
@@ -210,7 +178,7 @@ class Deployment:
                 completion=completion,
                 row_records=[
                     dict(
-                        owner=o,
+                        owner=owners[o],
                         row=o,
                         ready_after_task=completion,
                         endpoint=tensor_transfer.Endpoint(
@@ -220,7 +188,7 @@ class Deployment:
                             self.device_ids[self.placement[o][0]],
                         ),
                     )
-                    for o in owners
+                    for o in range(8)
                 ],
             )
         return result
@@ -380,7 +348,7 @@ def prepare(
             "q_gather": [(r, L.Q_GATHER, 17408) for r in range(80)],
         }
         if collect
-        else {"compressor_k": [(r, L.PARTIAL, 16384) for r in range(8)]}
+        else ({"normalized": [(r, L.NORMALIZED, 1024) for r in range(8)]} if main is not None else {})
     )
     result = Deployment(
         worker,
@@ -392,7 +360,13 @@ def prepare(
         transport,
         binding,
         outputs,
-        dict(batches=batches, collect=collect, main=main is not None, start=inputs.get("start", 0)),
+        dict(
+            owners=tuple(members[:8]),
+            batches=batches,
+            collect=collect,
+            main=main is not None,
+            start=inputs.get("start", 0),
+        ),
     )
     cache = inputs.get("main_cache")
     if cache is None:
