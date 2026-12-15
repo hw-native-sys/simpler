@@ -80,7 +80,7 @@ def _bind(lib):
 
 
 class _Recording:
-    def __init__(self, lib, ctx, caller, epoch):
+    def __init__(self, lib, ctx, caller, node):
         from simpler.task_interface import AddressSpace, ChipStorageTaskArgs, ChipTensor, DataType  # noqa: PLC0415
 
         self.lib, self.ctx, self.caller = lib, ctx, caller
@@ -100,7 +100,7 @@ class _Recording:
                 ChipTensor.make(ptr.value, (_COUNT,), DataType.FLOAT32, address_space=AddressSpace.DEVICE)
             )
         self.storage, self.run = _native_run_storage(lib)
-        self.descriptor = NativeRunDescriptor(generation=epoch, dispatch_id=epoch, run_epoch=epoch)
+        self.descriptor = NativeRunDescriptor(generation=node, dispatch_id=node)
 
     def prepare(self, config, *, capture=True):
         self.capture = capture
@@ -144,9 +144,9 @@ class _Recording:
 
 
 class _Model:
-    def __init__(self, lib, ctx, caller, config, epochs):
+    def __init__(self, lib, ctx, caller, config, nodes):
         self.lib, self.caller = lib, caller
-        self.nodes = [_Recording(lib, ctx, caller, epoch) for epoch in epochs]
+        self.nodes = [_Recording(lib, ctx, caller, node) for node in nodes]
         self.model = ctypes.c_void_p()
         # Cold preparation, including diagnostic window setup, precedes capture.
         # Later nodes reuse the slot after the preceding submission yields it.
@@ -196,8 +196,8 @@ def _run(arch, device, scenario):
         == 0
     )
     assert lib.simpler_kernel_mode_prepare_callable(ctx, 0, image, len(image)) == 0
-    epochs = (1, 2) if scenario == "two-nodes" else (1,)
-    models = [_Model(lib, ctx, caller, config, epochs)]
+    nodes = (1, 2) if scenario == "two-nodes" else (1,)
+    models = [_Model(lib, ctx, caller, config, nodes)]
     if scenario == "serial-models":
         # The first model still holds its code, source image and device backing.
         models.append(_Model(lib, ctx, caller, config, (2,)))

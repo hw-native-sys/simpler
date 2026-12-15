@@ -92,7 +92,7 @@ def _controlled_admission_fault(monkeypatch, tmp_path, fault="propagated"):
     error = (
         "finalize_native_run failed with code 507018 "
         f"(run_id={observer_run} slot={observer_slot} generation=5 "
-        f"dispatch_id={observer_run} run_epoch={observer_run})"
+        f"dispatch_id={observer_run})"
     )
 
     class Buffer:
@@ -112,7 +112,7 @@ def _controlled_admission_fault(monkeypatch, tmp_path, fault="propagated"):
                     native_row = (
                         "Run device failure: "
                         f"device={3 if fault in ('foreign_native', 'first_observer_good_foreign_native') else device} "
-                        f"runner=0xabc rc=507018 run_epoch={observer_run} generation=5 "
+                        f"runner=0xabc rc=507018 generation=5 "
                         f"dispatch_id={observer_run} pipeline_slot={observer_slot} "
                         "cid=1 chip_hash=0x1 chip_dev=0x2 runtime_args=(nil)"
                     )
@@ -138,12 +138,12 @@ def _controlled_admission_fault(monkeypatch, tmp_path, fault="propagated"):
             if fault in ("independent_observations", "missing_independent_anchor"):
                 run, slot = (32, 1) if fault == "missing_independent_anchor" else (31, 0)
                 append(
-                    f"Run device failure: device={device} runner=0xabc rc=507018 run_epoch={run} generation=5 "
+                    f"Run device failure: device={device} runner=0xabc rc=507018 generation=5 "
                     f"dispatch_id={run} pipeline_slot={slot} cid=1 chip_hash=0x1 chip_dev=0x2 runtime_args=(nil)"
                 )
                 raise RuntimeError(
                     "finalize_native_run failed with code 507018 "
-                    f"(run_id={run} slot={slot} generation=5 dispatch_id={run} run_epoch={run})"
+                    f"(run_id={run} slot={slot} generation=5 dispatch_id={run})"
                 )
             raise RuntimeError("chip run lane is poisoned: " + error)
 

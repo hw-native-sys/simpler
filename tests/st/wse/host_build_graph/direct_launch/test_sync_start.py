@@ -67,7 +67,7 @@ def audit(path, worker, buffers, *, sync, second_core):
     header, *events = map(json.loads, (path / "wse_events.jsonl").read_text().splitlines())
     assert header["expected_tasks"] == 3
     calendar = json.loads((path / "calendar.json").read_text())
-    assert calendar["epoch"] == header["epoch"]
+    assert calendar["pe_start_ns"] == header["pe_start_ns"]
     assert calendar["waits"][:2] == [[], []] and set(calendar["waits"][2]) == {0, 1}
     rows = [row for core in calendar["cores"] for row in core if row["task"] == 1]
     assert len(rows) == 2

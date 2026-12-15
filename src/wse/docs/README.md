@@ -218,6 +218,11 @@ for the last participant from time taken to resume after release. At level 3,
 the additional PE detail track shows individual checks and blocking waits.
 
 Startup and shutdown diagnostics remain available in `wse_events.jsonl`.
+The simulator records the monotonic time when it starts the PEs as
+`pe_start_ns` in that file, `calendar.json` and `chip_swimlane_records.json`.
+When local submissions share a capture directory, each retained PE recording
+has its own filename. The merged trace lists each filename and start time in
+`metadata.recordings`. Two recordings can have the same start time.
 
 ## Implementation boundary
 

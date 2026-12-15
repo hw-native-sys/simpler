@@ -732,14 +732,14 @@ struct WseRun {
 };
 
 extern "C" WseRun *wse_create_run_with_gm_windows(
-    const WseGraphDescriptor *d, uint32_t cores, uint64_t epoch, const wse::SramRegion *regions, uint32_t region_count,
+    const WseGraphDescriptor *d, uint32_t cores, const wse::SramRegion *regions, uint32_t region_count,
     const wse::SramAllocation *allocations, uint32_t allocation_count, const WseCalendarBinding *binding,
     uint32_t swimlane_level, char *error, size_t error_size, const wse::DmaPort *dma_ports,
     const wse::GlobalMemoryWindow *global_windows, size_t global_window_count, const wse::GroupPort *groups,
     const wse::BarrierTracePort *trace
 ) {
     try {
-        if (!d || !cores || cores > region_count || region_count > wse::MAX_CORE_COUNT || !epoch || !regions)
+        if (!d || !cores || cores > region_count || region_count > wse::MAX_CORE_COUNT || !regions)
             throw std::invalid_argument("invalid WSE SRAM run descriptor");
         if (d->descriptor_bytes < sizeof(*d) || d->nodes_address - reinterpret_cast<uintptr_t>(d) < sizeof(*d))
             throw std::invalid_argument("WSE descriptor lacks per-PE calendar header");

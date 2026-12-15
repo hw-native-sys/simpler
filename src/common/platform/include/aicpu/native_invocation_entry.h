@@ -19,8 +19,7 @@
 struct NativeInvocationEntry {
     int32_t callbacks;
     uint64_t result_base;
-    uint64_t result_epoch;
-    int32_t (*begin)(int32_t, uint64_t, uint64_t);
+    int32_t (*begin)(int32_t, uint64_t);
     void (*reset)();
     int32_t (*finish)(int32_t, int32_t, void (*)(int32_t));
     const void *execution_image{nullptr};
@@ -37,7 +36,7 @@ struct NativeInvocationEntry {
     static int32_t initialize(void *opaque) {
         auto &entry = *static_cast<NativeInvocationEntry *>(opaque);
         if (entry.begin == nullptr || entry.reset == nullptr || entry.finish == nullptr) return -1;
-        const int32_t rc = entry.begin(entry.callbacks, entry.result_base, entry.result_epoch);
+        const int32_t rc = entry.begin(entry.callbacks, entry.result_base);
         entry.reset();
         const int32_t dfx_rc =
             entry.configure_dfx != nullptr ?
@@ -89,7 +88,7 @@ struct NativeInvocationEntry {
 
 // Dynamic loaders share the same required symbol set and refusal rule.
 struct NativeInvocationFunctions {
-    int32_t (*begin)(int32_t, uint64_t, uint64_t){nullptr};
+    int32_t (*begin)(int32_t, uint64_t){nullptr};
     void (*reset)(){nullptr};
     int32_t (*finish)(int32_t, int32_t, void (*)(int32_t)){nullptr};
     int32_t (*configure_dfx)(uint64_t, uint64_t, uint32_t){nullptr};
@@ -111,10 +110,10 @@ struct NativeInvocationFunctions {
                load_symbol("aicpu_abort_sim_native_startup", reinterpret_cast<void **>(&abort_sim_startup)) && ready();
     }
     NativeInvocationEntry bind(
-        int32_t callbacks, uint64_t base, uint64_t epoch, uint64_t dfx_execution_control, uint64_t dfx_recording_key,
+        int32_t callbacks, uint64_t base, uint64_t dfx_execution_control, uint64_t dfx_recording_key,
         uint32_t dfx_enabled_features
     ) const {
-        NativeInvocationEntry entry{callbacks, base, epoch, begin, reset, finish};
+        NativeInvocationEntry entry{callbacks, base, begin, reset, finish};
         entry.dfx_execution_control = dfx_execution_control;
         entry.dfx_recording_key = dfx_recording_key;
         entry.dfx_enabled_features = dfx_enabled_features;

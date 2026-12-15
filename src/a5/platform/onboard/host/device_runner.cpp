@@ -599,9 +599,7 @@ int DeviceRunner::prepare_execution(
                 bool reservations_ok = true;
                 for (const NativeRunReservation &res : native_run_reservations_) {
                     if (res.owner == nullptr) continue;
-                    if (sole_owner != nullptr || res.independent_preparation ||
-                        res.pipeline_slot != execution->pipeline_slot ||
-                        res.identity.run_epoch != execution->identity.run_epoch) {
+                    if (sole_owner != nullptr || res.independent_preparation || res.identity != execution->identity) {
                         reservations_ok = false;
                         break;
                     }
@@ -795,7 +793,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
             // waits on it, so a successor's marker cannot stand in for the production wait
             // above. A failed record does not fail the run; it makes the position unavailable.
             if (!prepared.caller_owns_submission)
-                (void)mark_run_boundary(RunBoundaryMarks::Position::AicoreStart, prepared.identity, streams.aicore);
+                (void)mark_run_boundary(RunBoundaryMarks::Position::AicoreStart, prepared, streams.aicore);
 
             LOG_INFO("=== launch_aicore_kernel ===");
             if (!prepared.caller_owns_submission) prepared.device_progress.publish(RunProgressState::Submitted);
@@ -859,9 +857,8 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                     prepared.aicpu_fault_watch = arm_calendar_fault(prepared, *monitor, std::move(notice));
                 } else {
                     LOG_WARN(
-                        "A5 Calendar run epoch %llu: AICPU fault watch unbound (task rc=%d id=%u, stream rc=%d id=%d)",
-                        static_cast<unsigned long long>(prepared.identity.run_epoch), task_rc, task_id, stream_rc,
-                        stream_id
+                        "A5 Calendar slot %u: AICPU fault watch unbound (task rc=%d id=%u, stream rc=%d id=%d)",
+                        prepared.pipeline_slot, task_rc, task_id, stream_rc, stream_id
                     );
                     if (stream_rc != ACL_SUCCESS) stream_id = -1;
                 }
@@ -892,9 +889,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                 // end rather than an AICPU-kernel end. Recorded only on this path, because only
                 // here does the stream position carry that meaning.
                 if (!prepared.caller_owns_submission)
-                    (void)mark_run_boundary(
-                        RunBoundaryMarks::Position::WholeOperatorEnd, prepared.identity, streams.aicpu
-                    );
+                    (void)mark_run_boundary(RunBoundaryMarks::Position::WholeOperatorEnd, prepared, streams.aicpu);
             }
             if (prepared.urma_report_target != nullptr) {
                 const int rc = rtMemcpyAsync(
@@ -907,9 +902,8 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                     return rc;
                 }
             }
-            const int boundary_rc = record_run_boundary(prepared, RunCompletionFence::StreamRole::Aicpu, stream_id);
-            if (!prepared.caller_owns_submission && boundary_rc == 0 && whole_operator)
-                note_whole_operator_boundary(prepared);
+            const int boundary_rc =
+                record_run_boundary(prepared, RunCompletionFence::StreamRole::Aicpu, stream_id, whole_operator);
             if (boundary_rc != 0) return boundary_rc;
             return queue_caller_exit(prepared);
         }
@@ -984,7 +978,6 @@ CalendarFaultRecovery::Outcome
 DeviceRunner::recover_calendar_fault(const CalendarFaultRecovery::Run &fault, int failure) {
     using Outcome = CalendarFaultRecovery::Outcome;
     const auto slot = fault.identity.pipeline_slot;
-    const auto epoch = fault.identity.run_epoch;
     const int read_rc = read_device_run_result(fault.run_result, /*failure_only=*/true);
     bool core_done = false;
     if (run_fence(slot).query_boundary(fault.identity, RunCompletionFence::StreamRole::Aicore, &core_done) == 0 &&
@@ -1009,8 +1002,8 @@ DeviceRunner::recover_calendar_fault(const CalendarFaultRecovery::Run &fault, in
     const char *name =
         terminal.code < 0 && terminal.code >= -PTO_RUNTIME_LATCHED_CODE_MAX ? error_name(-terminal.code) : "unknown";
     LOG_ERROR(
-        "A5 Calendar run epoch %llu: runtime error %d (%s), AICPU error %d, AICore stream abort returned %d",
-        static_cast<unsigned long long>(epoch), terminal.code, name, failure, abort_rc
+        "A5 Calendar slot %u: runtime error %d (%s), AICPU error %d, AICore stream abort returned %d", slot,
+        terminal.code, name, failure, abort_rc
     );
     calendar_stream_abort_rc_.store(failure, std::memory_order_release);
     return Outcome::Aborted;
@@ -1462,7 +1455,6 @@ void DeviceRunner::cleanup_execution(PreparedExecution &prepared, bool launched)
     if (can_accept_run()) {
         discharge_boundary_waits_noexcept(prepared, /*boundaries_complete=*/false);
     }
-    clear_whole_operator_boundary(prepared);
 
     // A poisoned card cannot retire per-resource frees, and issuing them can
     // block in the driver. Drop host-side ownership instead: the blocks stay

@@ -143,15 +143,14 @@ bool recording_extension_callback(void *, uint64_t recording_key, ChipSwimlaneEx
 TEST(HostApiTest, BoundRunnerSlotBankAndResultSurviveConcurrentCrossThreadCalls) {
     constexpr uint32_t kRunnerASlot = 1;
     constexpr uint32_t kRunnerABank = 3;
-    constexpr uint64_t kPublication = 41;
     constexpr uint32_t kRunnerBSlot = 7;
     constexpr uint32_t kRunnerBBank = 5;
     constexpr int kCallsPerThread = 128;
 
     FakeRunner runner_a;
     FakeRunner runner_b;
-    HostApi api_a(&runner_a, kRunnerASlot, kRunnerABank, kPublication, &fake_ops());
-    HostApi api_b(&runner_b, kRunnerBSlot, kRunnerBBank, kPublication, &fake_ops());
+    HostApi api_a(&runner_a, kRunnerASlot, kRunnerABank, &fake_ops());
+    HostApi api_b(&runner_b, kRunnerBSlot, kRunnerBBank, &fake_ops());
     DeviceRunResultRegion a{}, b{};
     a.verdict = b.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
     a.completion_code = b.completion_code = -1;
@@ -198,7 +197,7 @@ TEST(HostApiTest, BoundRunnerSlotBankAndResultSurviveConcurrentCrossThreadCalls)
 
 TEST(HostApiTest, RoutesEachPooledRegionToItsSelectedBank) {
     FakeRunner runner;
-    const HostApi api(&runner, 2, RegionBanks{3, 4, 5}, 9, &bank_routing_ops());
+    const HostApi api(&runner, 2, RegionBanks{3, 4, 5}, &bank_routing_ops());
     EXPECT_EQ(api.setup_static_arena(1, 2, 3), 0);
     (void)api.acquire_pooled_gm_heap();
     (void)api.acquire_pooled_gm_sm();
@@ -213,7 +212,7 @@ TEST(HostApiTest, RoutesEachPooledRegionToItsSelectedBank) {
 
 TEST(HostApiTest, RunResultIsAbsentWhenTheBackendProvidesNoRegion) {
     const HostApiOps ops{};
-    const HostApi api(nullptr, 0, 0, 1, &ops);
+    const HostApi api(nullptr, 0, 0, &ops);
 
     size_t bytes = 123;
     EXPECT_EQ(api.run_result(&bytes), nullptr);
@@ -222,7 +221,7 @@ TEST(HostApiTest, RunResultIsAbsentWhenTheBackendProvidesNoRegion) {
 
 TEST(HostApiTest, MappedRunResultRequiresCommittedFailureAndBoundedPayload) {
     const HostApiOps ops{};
-    HostApi api(nullptr, 0, 0, 42, &ops);
+    HostApi api(nullptr, 0, 0, &ops);
     DeviceRunResultRegion region{};
     api.bind_run_result(region);
     region.payload_bytes = 1;
@@ -243,7 +242,7 @@ TEST(HostApiTest, MappedRunResultRequiresCommittedFailureAndBoundedPayload) {
 TEST(HostApiTest, PublicationExceptionsBecomeFailureResults) {
     HostApiOps ops{};
     ops.publish_chip_swimlane_extension = throwing_extension_callback;
-    const HostApi api(nullptr, 0, 0, 0, &ops);
+    const HostApi api(nullptr, 0, 0, &ops);
 
     EXPECT_FALSE(api.publish_chip_swimlane_extension(ChipSwimlaneExtensionSection::SchedulerRecords, "{}", 2, 1));
 }
@@ -252,10 +251,9 @@ TEST(HostApiTest, PublicationExceptionsBecomeFailureResults) {
 // state: a retaining collector keeps one bucket per open run, and a predecessor
 // publishes after its successor has been admitted.
 TEST(HostApiTest, PublicationRequiresAnExplicitRecordingKey) {
-    constexpr uint64_t kEpoch = 4242;
     HostApiOps ops{};
     ops.publish_chip_swimlane_extension = recording_extension_callback;
-    const HostApi api(nullptr, /*pipeline_slot=*/0, /*arena_bank=*/0, kEpoch, &ops);
+    const HostApi api(nullptr, /*pipeline_slot=*/0, /*arena_bank=*/0, &ops);
 
     g_published_key = 0;
     EXPECT_FALSE(api.publish_chip_swimlane_extension(ChipSwimlaneExtensionSection::AicoreTasks, "[]", 2, 0));
@@ -297,9 +295,9 @@ TEST(HostApi, OrchestrationScratchIsIsolatedByRunnerAndPipelineSlot) {
     ops.set_orchestration_scratch = [](void *ctx, uint32_t slot, std::shared_ptr<void> scratch) {
         (*static_cast<ScratchSlots *>(ctx))[slot] = std::move(scratch);
     };
-    const HostApi a(&first, 0, 0, 1, &ops);
-    const HostApi b(&first, 1, 0, 2, &ops);
-    const HostApi other(&second, 0, 0, 1, &ops);
+    const HostApi a(&first, 0, 0, &ops);
+    const HostApi b(&first, 1, 0, &ops);
+    const HostApi other(&second, 0, 0, &ops);
     auto value = std::make_shared<int>(7);
     std::weak_ptr<int> lifetime = value;
     a.set_orchestration_scratch(value);
@@ -311,14 +309,14 @@ TEST(HostApi, OrchestrationScratchIsIsolatedByRunnerAndPipelineSlot) {
     a.set_orchestration_scratch({});
     EXPECT_TRUE(lifetime.expired());
     HostApiOps unsupported{};
-    const HostApi fallback(nullptr, 0, 0, 0, &unsupported);
+    const HostApi fallback(nullptr, 0, 0, &unsupported);
     EXPECT_EQ(fallback.get_orchestration_scratch(), nullptr);
     fallback.set_orchestration_scratch({});
 }
 
 TEST(HostApiTest, LegacyDiagnosticQueriesKeepRunnerFallbackAndAbsentDefaults) {
     HostApiOps ops{};
-    HostApi absent(nullptr, 0, 0, 0, &ops);
+    HostApi absent(nullptr, 0, 0, &ops);
     EXPECT_TRUE(absent.pmu_enabled());
     EXPECT_EQ(absent.chip_swimlane_level(), 0u);
     struct Selection {
@@ -331,7 +329,7 @@ TEST(HostApiTest, LegacyDiagnosticQueriesKeepRunnerFallbackAndAbsentDefaults) {
     ops.get_chip_swimlane_level = [](void *ctx) {
         return static_cast<Selection *>(ctx)->level;
     };
-    HostApi legacy(&selection, 0, 0, 0, &ops);
+    HostApi legacy(&selection, 0, 0, &ops);
     EXPECT_FALSE(legacy.pmu_enabled());
     EXPECT_EQ(legacy.chip_swimlane_level(), 0u);
     selection = {1, 3};

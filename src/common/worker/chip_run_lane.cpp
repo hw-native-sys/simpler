@@ -1865,7 +1865,7 @@ ChipRun ChipRunLane::submit(
             state_->fail_prepare(run);
             state_->rethrow_run_error(run);
         }
-        // The original run owns its epoch's buffer references through finalization.
+        // The submitted call holds its buffer references through finalization.
         // A successful enqueue releases the slot, even before device execution.
         state_->worker->submit_native_run_to_caller(run->native_run, caller_stream);
         run->crossed_launch_fence = true;

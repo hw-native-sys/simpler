@@ -57,7 +57,6 @@ struct alignas(64) SchedulerNativeGraphHeader {
     uint64_t control_inboxes_offset;
     uint64_t control_inbox_count;
     uint64_t readonly_end_offset;
-    uint64_t run_epoch;
     uint64_t reserved;
 };
 

@@ -54,7 +54,6 @@ constexpr int32_t kAcceptedValue = 17;
 
 NativeRunDescriptor make_descriptor(volatile int32_t *accepted_state) {
     NativeRunDescriptor descriptor{};
-    descriptor.run_epoch = 11;
     descriptor.generation = 13;
     descriptor.dispatch_id = 17;
     descriptor.pipeline_slot = kPipelineSlot;

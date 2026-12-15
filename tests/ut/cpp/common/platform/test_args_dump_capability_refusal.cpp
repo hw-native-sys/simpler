@@ -165,14 +165,13 @@ protected:
     }
 
     /** Drive the real sim `simpler_prepare_run` with this diagnostic request. */
-    int prepare(const CallConfig &config, uint64_t epoch = 7701) {
+    int prepare(const CallConfig &config) {
         NativeRunDescriptor descriptor{};
         descriptor.pipeline_slot = 0;
         descriptor.arena_bank = 0;
         descriptor.run_id = 7700;
         descriptor.generation = 1;
         descriptor.dispatch_id = 3;
-        descriptor.run_epoch = epoch;
         return simpler_prepare_run(
             static_cast<DeviceContextHandle>(&runner), storage.handle(), kCallableId, nullptr, &config, &descriptor
         );
@@ -249,7 +248,6 @@ TEST_F(ArgsDumpCapabilityRefusalTest, LeavesTheNoDiagnosticsPathAlone) {
     descriptor.run_id = 7800;
     descriptor.generation = 1;
     descriptor.dispatch_id = 4;
-    descriptor.run_epoch = 7801;
     ASSERT_EQ(
         simpler_prepare_run(
             static_cast<DeviceContextHandle>(&runner), storage.handle(), kCallableId, nullptr, &quiet, &descriptor
@@ -268,7 +266,7 @@ TEST_F(ArgsDumpCapabilityRefusalTest, UnsupportedReceiptNamesOnlyItsRunnerAndAll
     EXPECT_FALSE(consume_released_preparation(storage.handle(), get_runtime_size(), &other));
     ASSERT_TRUE(consume_released_preparation(storage.handle(), get_runtime_size(), &runner));
     EXPECT_FALSE(consume_released_preparation(storage.handle(), get_runtime_size(), &runner));
-    ASSERT_EQ(prepare(CallConfig{}, 7702), 0);
+    ASSERT_EQ(prepare(CallConfig{}), 0);
     EXPECT_EQ(runner.prepare_calls, 1);
     ASSERT_EQ(finalize(), 0);
     char error[256]{};
@@ -280,7 +278,6 @@ TEST_F(ArgsDumpCapabilityRefusalTest, EarlyRefusalCannotReuseAPreviousRelease) {
     ASSERT_EQ(prepare(config_with(1, false)), PTO_RUNTIME_ERR_UNSUPPORTED);
     NativeRunDescriptor invalid{};
     invalid.pipeline_slot = 1;
-    invalid.run_epoch = 7701;
     const CallConfig config{};
     EXPECT_EQ(
         simpler_prepare_run(&runner, storage.handle(), kCallableId, nullptr, &config, &invalid),
@@ -292,13 +289,12 @@ TEST_F(ArgsDumpCapabilityRefusalTest, EarlyRefusalCannotReuseAPreviousRelease) {
 TEST_F(ArgsDumpCapabilityRefusalTest, UnsupportedRequestPreservesLiveCarrierWithoutReleaseProof) {
     ASSERT_EQ(prepare(CallConfig{}), 0);
     const auto before = storage.bytes;
-    EXPECT_EQ(prepare(config_with(1, false), 7702), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(prepare(config_with(1, false)), PTO_RUNTIME_ERR_INTERNAL);
     EXPECT_EQ(storage.bytes, before);
     EXPECT_FALSE(consume_released_preparation(storage.handle(), get_runtime_size(), &runner));
     EXPECT_TRUE(carrier_present());
     RuntimeStorage other;
     NativeRunDescriptor descriptor{};
-    descriptor.run_epoch = 7702;
     const auto unsupported = config_with(1, false);
     EXPECT_EQ(
         simpler_prepare_run(&runner, other.handle(), kCallableId, nullptr, &unsupported, &descriptor),
@@ -312,7 +308,6 @@ TEST_F(ArgsDumpCapabilityRefusalTest, UnsupportedRequestPreservesLiveCarrierWith
 TEST_F(ArgsDumpCapabilityRefusalTest, UnsupportedRequestDoesNotCertifyInvalidStorageOrDescriptor) {
     const auto config = config_with(1, false);
     NativeRunDescriptor descriptor{};
-    descriptor.run_epoch = 7701;
     const auto untouched = storage.bytes;
     EXPECT_EQ(
         simpler_prepare_run(nullptr, storage.handle(), kCallableId, nullptr, &config, &descriptor),

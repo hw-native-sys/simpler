@@ -447,10 +447,10 @@ def _controlled_stream_fault_case(
         return f"[STRACE] v=1 pid={pid} tid={pid} inv={100 + index} hid=abc depth=0 name={name} ts=100 dur=1 {attrs}"
 
     def error():
-        _, run, slot, generation, dispatch, epoch = identity(original)
+        _, run, slot, generation, dispatch, _ = identity(original)
         return (
             f"chip run lane is poisoned: finalize_native_run failed with code 507018 "
-            f"(run_id={run} slot={slot} generation={generation} dispatch_id={dispatch} run_epoch={epoch})"
+            f"(run_id={run} slot={slot} generation={generation} dispatch_id={dispatch})"
         )
 
     class Buffer:
@@ -470,10 +470,10 @@ def _controlled_stream_fault_case(
                     views[2][-1] += 1
                 return
             if self.index == original:
-                _, _run, slot, generation, dispatch, epoch = identity(original)
+                _, _run, slot, generation, dispatch, _ = identity(original)
                 append(
                     f"[mono_ns=100][T0x1092][ERROR] log_run_failure: Run device failure: device={device} "
-                    f"runner=0xabc rc=507018 run_epoch={epoch} generation={generation} "
+                    f"runner=0xabc rc=507018 generation={generation} "
                     f"dispatch_id={dispatch} pipeline_slot={slot} cid=1 chip_hash=0x1 chip_dev=0x2 runtime_args=0x3"
                 )
             if copied_failed_output:
@@ -700,7 +700,7 @@ def test_queued_stream_error_still_requires_this_exact_pair_to_have_joined(scene
     assert controlled.waited == [0, 1]
 
 
-def _synthetic_stream_rows(*, run=1, dispatch=1, slot=0, generation=1, epoch=1, device=2, pid=4242):
+def _synthetic_stream_rows(*, run=1, dispatch=1, slot=0, generation=1, device=2, pid=4242):
     """Exact existing record schemas, deliberately synthetic CPU parser input."""
     head = f"[STRACE] v=1 pid={pid} tid={pid} inv=100 hid=abc depth=0 "
     root = head + (
@@ -713,12 +713,12 @@ def _synthetic_stream_rows(*, run=1, dispatch=1, slot=0, generation=1, epoch=1, 
     )
     native = (
         f"[mono_ns=100][T0x1092][ERROR] log_run_failure: Run device failure: device={device} "
-        f"runner=0xabc rc=507018 run_epoch={epoch} generation={generation} dispatch_id={dispatch} "
+        f"runner=0xabc rc=507018 generation={generation} dispatch_id={dispatch} "
         f"pipeline_slot={slot} cid=1 chip_hash=0x1 chip_dev=0x2 runtime_args=0x3\n"
     )
     error = (
         f"chip run lane is poisoned: finalize_native_run failed with code 507018 "
-        f"(run_id={run} slot={slot} generation={generation} dispatch_id={dispatch} run_epoch={epoch})"
+        f"(run_id={run} slot={slot} generation={generation} dispatch_id={dispatch})"
     )
     return root, boundary, native, error
 
@@ -732,7 +732,7 @@ def _owned_stream_cursor(suite, monkeypatch, tmp_path, before="", device=2):
 
 @pytest.mark.parametrize("zero_values", [False, True])
 def test_owned_stream_failure_joins_exact_fields_including_zero(suite, monkeypatch, tmp_path, zero_values):
-    values = dict(run=0, dispatch=0, slot=0, generation=0, epoch=0, device=0) if zero_values else {}
+    values = dict(run=0, dispatch=0, slot=0, generation=0, device=0) if zero_values else {}
     root, boundary, native, error = _synthetic_stream_rows(**values)
     trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path, device=0 if zero_values else 2)
     path.write_text(native)
@@ -772,7 +772,7 @@ def test_owned_native_failure_with_exact_root_needs_no_device_boundary(suite, mo
     )
 
 
-@pytest.mark.parametrize("field", ["device", "run_epoch", "generation", "dispatch_id", "pipeline_slot", "rc"])
+@pytest.mark.parametrize("field", ["device", "generation", "dispatch_id", "pipeline_slot", "rc"])
 def test_owned_stream_failure_rejects_each_mismatched_native_field(suite, monkeypatch, tmp_path, field):
     root, boundary, native, error = _synthetic_stream_rows()
     trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path)
@@ -784,7 +784,7 @@ def test_owned_stream_failure_rejects_each_mismatched_native_field(suite, monkey
     assert trace.stream_failure(4242, error) is None
 
 
-@pytest.mark.parametrize("field", ["run_id", "slot", "generation", "dispatch_id", "run_epoch"])
+@pytest.mark.parametrize("field", ["run_id", "slot", "generation", "dispatch_id"])
 def test_owned_stream_failure_rejects_each_mismatched_handle_field(suite, monkeypatch, tmp_path, field):
     root, boundary, native, error = _synthetic_stream_rows()
     trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path)
@@ -884,7 +884,7 @@ def test_stream_identity_rejects_native_device_outside_its_owned_pid_binding(sui
 
 def test_propagated_lane_error_needs_an_independently_failed_handle(suite, monkeypatch, tmp_path):
     root, boundary, native, error = _synthetic_stream_rows()
-    second_root, second_boundary, _native, _error = _synthetic_stream_rows(run=2, dispatch=2, slot=1, epoch=2)
+    second_root, second_boundary, _native, _error = _synthetic_stream_rows(run=2, dispatch=2, slot=1)
     trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path)
     path.write_text(
         root

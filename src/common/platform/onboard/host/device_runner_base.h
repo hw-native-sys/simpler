@@ -207,27 +207,6 @@ public:
     int predecessor_boundary_unfired(const NativeRunJoin &join, bool *unfired) const;
 
     /**
-     * Record this run's passive device-timestamp marker for one stream position.
-     *
-     * Adds no stream ordering and no device wait — see host/run_boundary_marks.h for the two
-     * positions, why each latches its own recording run, and why a record failure is remembered
-     * against the position instead of failing the run.
-     */
-    int mark_run_boundary(RunBoundaryMarks::Position position, const NativeRunIdentity &identity, void *stream);
-
-    /**
-     * What one position's marker says for one run, or unavailable with the reason.
-     *
-     * Call once that run's own completion has been established, which is where every caller reads
-     * it: retrieval establishes the marker event's own completion first, a host-blocking step
-     * bounded by the configured stream-synchronize timeout. Whether the reading belongs to the run
-     * that asked is `RunBoundaryMarks`' decision, and it answers unavailable when it cannot tell.
-     * Not `const` because a read advances the attribution state that keeps one run's reading from
-     * being returned as another's.
-     */
-    RunBoundaryMarks::Mark run_boundary_mark(RunBoundaryMarks::Position position, const NativeRunIdentity &identity);
-
-    /**
      * Whether every stream that could have recorded a boundary marker is proven retired.
      *
      * Asked at teardown, immediately before the markers would be destroyed: a stream that kept
@@ -1652,6 +1631,9 @@ public:
             joinable_boundary(other.joinable_boundary),
             join(other.join),
             device_progress(std::move(other.device_progress)),
+            boundary_marks(std::exchange(other.boundary_marks, {})),
+            join_admitted_logged(other.join_admitted_logged.load(std::memory_order_relaxed)),
+            join_declined_logged(other.join_declined_logged.load(std::memory_order_relaxed)),
             boundary_completion(std::exchange(other.boundary_completion, RunCompletionFence::Completion::Pending)),
             physical_complete(std::exchange(other.physical_complete, false)),
             retirement_diagnostics_rc(other.retirement_diagnostics_rc),
@@ -1735,6 +1717,9 @@ public:
          */
         NativeRunJoin join{};
         RunProgress device_progress{};
+        RunBoundaryMarks::Recording boundary_marks{};
+        mutable std::atomic<bool> join_admitted_logged{false};
+        mutable std::atomic<bool> join_declined_logged{false};
         // The last event observation survives fence retirement. Stream sync can prove last use independently.
         RunCompletionFence::Completion boundary_completion{RunCompletionFence::Completion::Pending};
         bool physical_complete{false};
@@ -1746,6 +1731,10 @@ public:
         std::shared_ptr<CalendarFaultWatch> aicpu_fault_watch;
         int aicpu_fault_sdk_rc{0};
     };
+
+    // Passive timestamps are recorded and read while this execution still holds its slot.
+    int mark_run_boundary(RunBoundaryMarks::Position position, PreparedExecution &prepared, void *stream);
+    RunBoundaryMarks::Mark run_boundary_mark(RunBoundaryMarks::Position position, PreparedExecution &prepared);
 
     virtual int prepare_collector_storage(const Runtime &, PreparedExecution &) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
 
@@ -1838,12 +1827,6 @@ public:
         const PreparedExecution &succ, const PreparedExecution &pred, const char **declined_by
     ) const;
 
-    // The successor a decline was last reported for, so the reason is logged
-    // once per run rather than once per scheduling round it waits through.
-    mutable std::atomic<uint64_t> joined_decline_logged_epoch_{0};
-    // The same, for the successor this layer last agreed to join.
-    mutable std::atomic<uint64_t> joined_agreed_logged_epoch_{0};
-
     /**
      * Fill this run's four queue-pair terminal bank addresses into its kernel
      * arguments, from the banks its own admission reserved.
@@ -1918,7 +1901,7 @@ public:
     }
     int prepare_caller_diagnostics(PreparedExecution &prepared);
     int reclaim_caller_backing(PreparedExecution &prepared);
-    int close_caller_diagnostics(PreparedExecution &prepared);
+    int close_caller_diagnostics(const void *owner, PreparedExecution &prepared);
     int prepare_caller_submission(void *owner, PreparedExecution &prepared);
     void yield_caller_submission(void *owner, const NativeRunIdentity &identity);
     int finish_caller_submission(ActiveExecution &active);
@@ -2229,10 +2212,7 @@ protected:
                     active.stream_retirement
                 );
                 if (rc != 0) {
-                    LOG_ERROR(
-                        "Could not retire proven stream owner for epoch %llu: %d",
-                        static_cast<unsigned long long>(prepared.identity.run_epoch), rc
-                    );
+                    LOG_ERROR("Could not retire proven stream owner for slot %u: %d", prepared.pipeline_slot, rc);
                     return rc;
                 }
                 prepared.aicore_retirement_attempted = true;
@@ -2575,7 +2555,8 @@ protected:
      * failure cannot be mistaken for a kernel that never launched.
      */
     int record_run_boundary(
-        const PreparedExecution &prepared, RunCompletionFence::StreamRole role, int32_t known_stream_id = -1
+        const PreparedExecution &prepared, RunCompletionFence::StreamRole role, int32_t known_stream_id = -1,
+        bool whole_operator = false
     );
 
     /**
@@ -2633,17 +2614,6 @@ protected:
      * on it would order the successor ahead of work still running.
      */
     int open_cross_run_wait(const PreparedExecution &prepared, void **predecessor_boundary_out);
-
-    /**
-     * Publish that this run's AICPU boundary covers its whole operator, which is
-     * what makes the run joinable. Called once the intra-run wait is committed
-     * and the boundary behind it recorded — never on a launch that skipped or
-     * failed either step, so a run whose construction degraded is simply not
-     * joined rather than joined unsafely.
-     */
-    void note_whole_operator_boundary(const PreparedExecution &prepared);
-    /** Withdraw that publication as the run ends. */
-    void clear_whole_operator_boundary(const PreparedExecution &prepared) noexcept;
 
     /** Promote a queued wait, or drop one that was never queued. */
     int commit_boundary_wait(QueuedStreamWaits::Shape shape, const PreparedExecution &prepared);
@@ -3376,7 +3346,6 @@ protected:
         RunResourceSlots<std::shared_ptr<PreparedRunResources::ImageStorage>>::Storage run_image_stagings;
         RunResourceSlots<std::shared_ptr<ArenaBank>>::Storage arena_banks;
         RunResourceSlots<std::shared_ptr<PreparedSubmissionStorage>>::Storage submission_storage;
-        RunResourceSlots<NativeRunIdentity>::Storage whole_operator_boundaries;
         RunResourceSlots<DeviceRunTiming>::Storage device_run_timing;
         RunResourceSlots<bool>::Storage device_timing_armed;
         RunResourceSlots<HostPhaseRunState>::Storage host_phase_runs;
@@ -3418,13 +3387,6 @@ protected:
     // handles with a separate creation flag, because a timestamp needs a capability the
     // completion flag does not promise and the fence contract must not change to borrow it.
     std::unique_ptr<RunBoundaryMarks> boundary_marks_;
-
-    // Which run of each slot has published a whole-operator AICPU boundary, or
-    // an empty identity while that slot's run has not. Held beside the claim
-    // because it is read by a *successor's* launch to decide whether the run it
-    // was ordered behind can be joined at all.
-    mutable std::mutex whole_operator_mu_;
-    RunResourceSlots<NativeRunIdentity> whole_operator_boundaries_;
 
     // What this runner's finalize() observed about its own device teardown.
     // Outlives nothing: `copy_teardown_report` must be called while the runner

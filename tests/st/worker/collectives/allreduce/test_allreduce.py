@@ -523,7 +523,7 @@ def _assert_rejected_domain_error(error, platform, rank_logs):
     match = re.search(
         r"chip_process dev=(\d+): chip run: RuntimeError: chip run lane is poisoned: "
         r"finalize_native_run failed with code 507018 "
-        r"\(run_id=\d+ slot=\d+ generation=\d+ dispatch_id=\d+ run_epoch=\d+\)",
+        r"\(run_id=\d+ slot=\d+ generation=\d+ dispatch_id=\d+\)",
         error,
     )
     assert match is not None, error

@@ -141,9 +141,8 @@ struct KernelArgs {
     // Zero when the buffer was not allocated.
     uint64_t device_wall_data_base{0};
 
-    // Private result storage is optional. A nonzero base requires a nonzero epoch.
+    // A zero address disables private result publication.
     uint64_t run_result_data_base{0};
-    uint64_t run_result_epoch{0};
 
     // This run's per-run terminal banks for the four queue-pair diagnostic
     // owners, each the address of that bank's first producer entry, resolved by
@@ -184,12 +183,12 @@ static_assert(
 // the four are read by name, so only their offsets say whether the group was
 // reordered or one of them was dropped.
 static_assert(
-    offsetof(KernelArgs, args_dump_run_terminal_bank) == 112, "KernelArgs::args_dump_run_terminal_bank offset drift"
+    offsetof(KernelArgs, args_dump_run_terminal_bank) == 104, "KernelArgs::args_dump_run_terminal_bank offset drift"
 );
-static_assert(offsetof(KernelArgs, dfx_recording_key) == 152, "DFX recording key offset drift");
-static_assert(offsetof(KernelArgs, dfx_execution_control) == 160, "DFX execution control offset drift");
-static_assert(offsetof(KernelArgs, runtime_section) == 184, "runtime descriptor section offset drift");
-static_assert(sizeof(KernelArgs) == 192, "KernelArgs launch-payload size drift");
+static_assert(offsetof(KernelArgs, dfx_recording_key) == 144, "DFX recording key offset drift");
+static_assert(offsetof(KernelArgs, dfx_execution_control) == 152, "DFX execution control offset drift");
+static_assert(offsetof(KernelArgs, runtime_section) == 176, "runtime descriptor section offset drift");
+static_assert(sizeof(KernelArgs) == 184, "KernelArgs launch-payload size drift");
 static_assert(alignof(KernelArgs) == 8, "KernelArgs launch-payload alignment drift");
 // No conditional members: the struct body carries no preprocessor branch, so
 // these values are the same in every translation unit that sees this header.

@@ -159,7 +159,8 @@ public:
 
     /**
      * Retire every wait naming a boundary of `boundary_owner` that the caller's
-     * evidence covers.
+     * evidence covers. A completed waiter also checks its outgoing proof
+     * before reusing its descriptor, even if its predecessor is still live.
      *
      * `boundaries_complete` is the caller's first-hand observation that
      * `boundary_owner`'s own boundaries completed. It retires that run's own
@@ -298,8 +299,9 @@ private:
     ) {
         int first_rc = 0;
         for (Entry &entry : entries_) {
-            if (!entry.occupied || entry.boundary_owner != boundary_owner) continue;
-            if (!entry.reference.committed()) continue;
+            if (!entry.occupied || !entry.reference.committed()) continue;
+            const bool completed_waiter = boundaries_complete && entry.waiter == boundary_owner;
+            if (entry.boundary_owner != boundary_owner && !completed_waiter) continue;
             if (entry.shape == Shape::Own) {
                 if (!boundaries_complete) continue;
                 // The stream the proof is about comes from the token because

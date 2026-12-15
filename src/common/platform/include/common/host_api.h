@@ -326,7 +326,7 @@ struct HostApiOps {
 
 /**
  * One run's binding of the immutable function table to a runner and that run's
- * slot/bank selection and epoch. Constructed per run and passed by const
+ * slot and bank selection. Constructed per run and passed by const
  * pointer into the runtime impls; a callback reaches its runner and resources
  * through the bound members instead of a thread-local.
  */
@@ -380,7 +380,7 @@ public:
     // Native runs supply their own selection before bind. Registration and
     // prewarm callers without a run retain the runner-query fallback.
     HostApi(
-        void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, uint64_t run_epoch, const HostApiOps *ops,
+        void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, const HostApiOps *ops,
         std::optional<DiagnosticConfig> diagnostics = std::nullopt, AcquireSplitStaging split_staging = nullptr,
         CalendarFeedbackMode feedback_mode = CalendarFeedbackMode::Synchronous,
         CalendarPgoMode pgo_mode = CalendarPgoMode::Default
@@ -388,26 +388,18 @@ public:
         runner_ctx_(runner_ctx),
         pipeline_slot_(pipeline_slot),
         banks_(banks),
-        run_epoch_(run_epoch),
         ops_(ops),
         diagnostics_(diagnostics),
         acquire_split_staging_(split_staging),
         calendar_feedback_mode_(feedback_mode),
         calendar_pgo_mode_(pgo_mode) {}
 
-    // Compatibility constructor for callers whose regions share one bank.
+    // All regions share the same bank.
     HostApi(
-        void *runner_ctx, uint32_t pipeline_slot, uint32_t arena_bank, uint64_t run_epoch, const HostApiOps *ops,
+        void *runner_ctx, uint32_t pipeline_slot, uint32_t arena_bank, const HostApiOps *ops,
         std::optional<DiagnosticConfig> diagnostics = std::nullopt
     ) noexcept :
-        HostApi(
-            runner_ctx, pipeline_slot, RegionBanks{arena_bank, arena_bank, arena_bank}, run_epoch, ops, diagnostics
-        ) {}
-
-    // The epoch this run was given. Runtimes that build their own swimlane
-    // record streams stamp it into each row: per-task tokens restart every run,
-    // so a row without it cannot be attributed once one file holds several runs.
-    uint64_t run_epoch() const { return run_epoch_; }
+        HostApi(runner_ctx, pipeline_slot, RegionBanks{arena_bank, arena_bank, arena_bank}, ops, diagnostics) {}
 
     int acquire_scheduler_notifications(
         SchedulerNotificationPurpose purpose, size_t count, SchedulerDoneNotifications *out
@@ -688,7 +680,6 @@ private:
     void *runner_ctx_{nullptr};
     uint32_t pipeline_slot_{0};
     RegionBanks banks_{};
-    uint64_t run_epoch_{0};
     const HostApiOps *ops_{nullptr};
     std::optional<DiagnosticConfig> diagnostics_;
     AcquireSplitStaging acquire_split_staging_;

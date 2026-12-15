@@ -159,12 +159,9 @@ def test_input_index_reaches_host(st_platform, st_device_ids, capfd, index):
         assert args.output.item() == 77
     finally:
         worker.close()
-    # The failure can reach the caller before the Host finishes logging the epoch.
+    # The failure can reach the caller before the host finishes logging the diagnostic.
     out, err = capfd.readouterr()
-    pattern = (
-        rf"Kernel validation: code=106 task=0x[0-9a-f]+ func=219 block=0 arg=0 value={index} range=\[0,129280\)"
-        r" epoch=[1-9]\d*"
-    )
+    pattern = rf"Kernel validation: code=106 task=0x[0-9a-f]+ func=219 block=0 arg=0 value={index} range=\[0,129280\)"
     match = re.search(pattern, out + err)
     assert match, out + err
     print(match.group())

@@ -73,7 +73,7 @@ void failure_export(bool key_creation, bool existing_record, bool reopen = false
     ops.host_phase_pool_finish = [](void *ctx, uint32_t, uint64_t tasks, uint64_t inv) {
         static_cast<simpler::dfx::HostPhaseRecordStore *>(ctx)->finish(tasks, inv);
     };
-    HostApi api(&store, 0, 0, 1, &ops);
+    HostApi api(&store, 0, 0, &ops);
     host_phase_trace_begin(&api);
     if (existing_record) record();
     fail_key.store(key_creation);

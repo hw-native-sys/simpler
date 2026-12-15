@@ -57,7 +57,7 @@ public:
     CallConfig config{};
     std::vector<Model> models;
     volatile int32_t accepted = 0;
-    uint64_t epoch = 0;
+    uint64_t sequence = 0;
     bool tmr;
     int device;
     void *input = nullptr;
@@ -199,7 +199,7 @@ public:
                 current.runtime_env.ring_heap[ring] = workspace_bytes / RUNTIME_ENV_RING_COUNT;
         }
         NativeRunDescriptor descriptor{};
-        descriptor.generation = descriptor.run_epoch = descriptor.dispatch_id = ++epoch;
+        descriptor.generation = descriptor.dispatch_id = ++sequence;
         descriptor.accepted_state = &accepted;
         descriptor.accepted_value = 1;
         accepted = 0;

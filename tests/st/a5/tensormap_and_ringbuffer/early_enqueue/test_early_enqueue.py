@@ -405,7 +405,7 @@ def _native_stream_failure(line):
     """The existing native SDK failure record; it deliberately carries no run_id."""
     match = re.search(
         r"Run device failure: device=(?P<device>-?\d+) runner=(?P<ctx>0x[0-9a-fA-F]+) rc=(?P<rc>-?\d+) "
-        r"run_epoch=(?P<run_epoch>\d+) generation=(?P<generation>\d+) "
+        r"generation=(?P<generation>\d+) "
         r"dispatch_id=(?P<dispatch_id>\d+) pipeline_slot=(?P<slot_id>\d+) "
         r"cid=-?\d+ chip_hash=0x[0-9a-fA-F]+ chip_dev=0x[0-9a-fA-F]+ "
         r"runtime_args=(?:0x[0-9a-fA-F]+|\(nil\))\s*$",
@@ -420,7 +420,7 @@ def _handle_stream_failure(error):
         re.finditer(
             r"finalize_native_run failed with code (?P<rc>-?\d+) "
             r"\(run_id=(?P<run_id>\d+) slot=(?P<slot_id>\d+) generation=(?P<generation>\d+) "
-            r"dispatch_id=(?P<dispatch_id>\d+) run_epoch=(?P<run_epoch>\d+)\)",
+            r"dispatch_id=(?P<dispatch_id>\d+)\)",
             error,
         )
     )
@@ -597,8 +597,7 @@ class _RunTrace:
         records = [
             row
             for row in self.native_stream_failures
-            if row["run_epoch"] == fields["run_epoch"]
-            and all(
+            if all(
                 row[name] == identity[name] for name in ("pid", "ctx", "device", "generation", "dispatch_id", "slot_id")
             )
         ]

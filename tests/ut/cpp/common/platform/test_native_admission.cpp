@@ -562,7 +562,7 @@ TEST_F(NativeAdmissionTest, ManualWorkspaceRefusalKeepsRetainedSourceAndSameRequ
     EXPECT_EQ(runner.plan(0).phase, AutoAdmissionState::Phase::None);
     EXPECT_EQ(std::memcmp(source, snapshot.data(), extent), 0);
     ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
-    candidate.descriptor.run_epoch = candidate.descriptor.generation = candidate.descriptor.dispatch_id = 3;
+    candidate.descriptor.generation = candidate.descriptor.dispatch_id = 3;
     const int retry = candidate.prepare();
     if (retry != 0) EXPECT_TRUE(candidate.consume_release());
     ASSERT_EQ(retry, 0);
@@ -1334,7 +1334,6 @@ TEST_F(NativeAdmissionTest, ReusedSlotReleasesCallerBorrowOnlyAfterItsOwnBoundar
                 const NativeRunIdentity second_identity = failed_state->active_execution->prepared->identity;
                 require(second_identity.pipeline_slot == first_identity.pipeline_slot, 13);
                 require(second_identity.generation != first_identity.generation, 14);
-                require(second_identity.run_epoch != first_identity.run_epoch, 15);
                 require(second_identity.dispatch_id != first_identity.dispatch_id, 16);
                 require(runner.boundary_events(second_identity) == first_events, 17);
                 const auto &boundary = failed_state->active_execution->prepared->boundary_completion;
@@ -1396,11 +1395,9 @@ TEST_F(NativeAdmissionTest, ReusedSlotReleasesCallerBorrowOnlyAfterItsOwnBoundar
                 require(control().observed_streams.size() == observations, 41);
                 std::fprintf(
                     stdout,
-                    "RESIDENT_BORROW own_complete=%d first_epoch=%llu second_epoch=%llu generations=[%llu,%llu] "
+                    "RESIDENT_BORROW own_complete=%d generations=[%llu,%llu] "
                     "same_events=1 sdk=507018 owners=%zu reservations=%zu retained=%zu free=%s\n",
-                    own_complete ? 1 : 0, static_cast<unsigned long long>(first_identity.run_epoch),
-                    static_cast<unsigned long long>(second_identity.run_epoch),
-                    static_cast<unsigned long long>(first_identity.generation),
+                    own_complete ? 1 : 0, static_cast<unsigned long long>(first_identity.generation),
                     static_cast<unsigned long long>(second_identity.generation), worker.native_runs_.size(),
                     runner.reservations(), runner.caller_buffer_retained_count(), own_complete ? "released" : "refused"
                 );
@@ -1535,20 +1532,19 @@ TEST_F(NativeAdmissionTest, KnownLaneFailureDoesNotPublishUnobservedProgramOutpu
     }
 }
 
-TEST_F(NativeAdmissionTest, OptionalResultKernelHelperKeepsIdentityWithoutPrivateSideEffects) {
+TEST_F(NativeAdmissionTest, OptionalResultKernelHelperAvoidsPrivateSideEffects) {
     FencedCompletionRunner runner;
     ASSERT_EQ(initialize_capture_runner(runner), 0);
     KernelArgsHelper args;
     const size_t allocations = control().allocations;
     const size_t uploads = control().uploads.size();
-    ASSERT_EQ(runner.ensure_device_run_result_region(NativeRunIdentity{94001, 1, 1, 0}, args, {}), 0);
+    ASSERT_EQ(runner.ensure_device_run_result_region(NativeRunIdentity{1, 1, 0}, args, {}), 0);
     EXPECT_EQ(args.args.run_result_data_base, 0u);
-    EXPECT_EQ(args.args.run_result_epoch, 94001u);
     EXPECT_EQ(runner.outstanding_result_count(), 0u);
     EXPECT_EQ(control().allocations, allocations);
     EXPECT_EQ(control().uploads.size(), uploads);
-    EXPECT_NE(runner.ensure_device_run_result_region(NativeRunIdentity{0, 1, 1, 0}, args, {}), 0);
-    EXPECT_NE(runner.ensure_device_run_result_region(NativeRunIdentity{94002, 1, 1, 99}, args, {}), 0);
+    EXPECT_EQ(runner.ensure_device_run_result_region(NativeRunIdentity{}, args, {}), 0);
+    EXPECT_NE(runner.ensure_device_run_result_region(NativeRunIdentity{1, 1, 99}, args, {}), 0);
 }
 
 TEST_F(NativeAdmissionTest, OptionalResultNativeKernelPreparationsDoNotBindAPrivateRecord) {
@@ -1562,7 +1558,6 @@ TEST_F(NativeAdmissionTest, OptionalResultNativeKernelPreparationsDoNotBindAPriv
         ASSERT_EQ(attempt.prepare(), 0);
         const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
         EXPECT_EQ(state->prepared_execution->kernel_args.args.run_result_data_base, 0u);
-        EXPECT_EQ(state->prepared_execution->kernel_args.args.run_result_epoch, attempt.descriptor.run_epoch);
         EXPECT_FALSE(runner.result_region().retain_evidence);
         const size_t downloads = control().d2h_calls;
         ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
@@ -1663,9 +1658,7 @@ TEST_F(NativeAdmissionTest, OptionalResultKernelObserverErrorRemainsTheOriginalS
             attempt.caller_owned = false;
             if (attempt.prepare() != 0) std::_Exit(2);
             auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
-            if (state->prepared_execution->kernel_args.args.run_result_data_base != 0 ||
-                state->prepared_execution->kernel_args.args.run_result_epoch != attempt.descriptor.run_epoch)
-                std::_Exit(3);
+            if (state->prepared_execution->kernel_args.args.run_result_data_base != 0) std::_Exit(3);
             int caller;
             if (simpler_launch_run_on_stream(&runner, attempt.storage, &caller, nullptr) != 0) std::_Exit(4);
             if (simpler_poll_run(&runner, attempt.storage) != SIMPLER_NATIVE_RUN_POLL_COMPLETE) std::_Exit(5);
@@ -1710,7 +1703,11 @@ TEST_F(NativeAdmissionTest, SkippedDeviceRunCanFinalizeAndReuseItsSlot) {
 TEST_F(NativeAdmissionTest, DirectJoinedLaunchChecksDiagnosticsOnEitherRun) {
     class JoinRunner : public Runner {
     public:
-        using Runner::note_whole_operator_boundary;
+        void record_predecessor(const NativeRunIdentity &identity) {
+            auto &fence = run_fence(identity.pipeline_slot);
+            ASSERT_EQ(fence.arm(identity), 0);
+            ASSERT_EQ(fence.record(identity, RunCompletionFence::StreamRole::Aicpu, this, true), 0);
+        }
     };
     enum class Diagnostic { Off, L0, Pmu };
     const auto configure = [](CallConfig &config, Diagnostic channel) {
@@ -1736,7 +1733,7 @@ TEST_F(NativeAdmissionTest, DirectJoinedLaunchChecksDiagnosticsOnEitherRun) {
         ASSERT_EQ(simpler_launch_run(&runner, pred.storage), 0);
         ASSERT_EQ(succ.prepare(), 0);
         auto *pred_state = static_cast<NativeRunContext<DeviceRunnerBase> *>(pred.storage);
-        runner.note_whole_operator_boundary(*pred_state->active_execution->prepared);
+        runner.record_predecessor(pred_state->identity());
         EXPECT_EQ(supports_joined_diagnostic_launch_ctx(&runner, succ.storage, pred.storage), 0);
         if (before == Diagnostic::Off && after == Diagnostic::Off) {
             EXPECT_EQ(simpler_launch_run_joined(&runner, succ.storage, pred.storage), 0);
@@ -2029,7 +2026,7 @@ TEST_F(NativeAdmissionTest, PreparedUsesWithEqualMetadataNeedTheirOwnWaitAndObse
         size_t pending() const { return prepared_uses_.size(); }
     } runner;
     Runtime runtime;
-    const NativeRunIdentity id{10, 10, 10, 0};
+    const NativeRunIdentity id{10, 10, 0};
     auto prepare = [&] {
         auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(id, runtime, CallConfig{}, 0);
         EXPECT_EQ(runner.retain_prepared_run_resources(*prepared, 0), 0);
@@ -2066,9 +2063,8 @@ TEST_F(NativeAdmissionTest, PreparedUsesWithEqualMetadataNeedTheirOwnWaitAndObse
 TEST_F(NativeAdmissionTest, DroppingPreparedExecutionDoesNotSettleItsOutstandingUse) {
     Runner runner;
     Runtime runtime;
-    auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(
-        NativeRunIdentity{10, 10, 10, 0}, runtime, CallConfig{}, 0
-    );
+    auto prepared =
+        std::make_unique<DeviceRunnerBase::PreparedExecution>(NativeRunIdentity{10, 10, 0}, runtime, CallConfig{}, 0);
     ASSERT_EQ(runner.retain_prepared_run_resources(*prepared, 0), 0);
     std::weak_ptr<PreparedRunUse> outstanding = prepared->prepared_use;
     runner.note_prepared_run_fact(prepared->prepared_use, Fact::NoDeviceSubmission);
@@ -3201,7 +3197,7 @@ TEST_F(NativeAdmissionTest, BoundaryObservationStaysWithTheExecutionAcrossFenceR
     using Role = RunCompletionFence::StreamRole;
     using Completion = RunCompletionFence::Completion;
     Runtime runtime;
-    const NativeRunIdentity identity{1, 1, 1, 0};
+    const NativeRunIdentity identity{1, 1, 0};
     Runner::PreparedExecution first(identity, runtime, CallConfig{}, 0);
     Runner::PreparedExecution next(identity, runtime, CallConfig{}, 0);
     int cpu, core;
@@ -3232,7 +3228,7 @@ TEST_F(NativeAdmissionTest, ExecutionKeepsUnfencedPendingAndFailedBoundaryObserv
     using Completion = RunCompletionFence::Completion;
     BoundaryRunner runner;
     Runtime runtime;
-    const NativeRunIdentity identity{1, 1, 1, 0};
+    const NativeRunIdentity identity{1, 1, 0};
     Runner::ActiveExecution active(
         std::make_unique<Runner::PreparedExecution>(identity, runtime, CallConfig{}, 0), LaunchProgress::Complete
     );
@@ -3259,7 +3255,7 @@ TEST_F(NativeAdmissionTest, ExecutionKeepsUnfencedPendingAndFailedBoundaryObserv
 
 TEST_F(NativeAdmissionTest, ExecutionMovePreservesProgressAcrossResourceSlotReuse) {
     Runtime runtime;
-    Runner::PreparedExecution first({1, 1, 1, 0}, runtime, CallConfig{}, 0);
+    Runner::PreparedExecution first({1, 1, 0}, runtime, CallConfig{}, 0);
     EXPECT_EQ(first.device_progress.state(), RunProgressState::Idle);
     first.device_progress.publish(RunProgressState::Enqueuing);
     Runner::PreparedExecution active(std::move(first));
@@ -3271,7 +3267,7 @@ TEST_F(NativeAdmissionTest, ExecutionMovePreservesProgressAcrossResourceSlotReus
     Runner::PreparedExecution observed(std::move(active));
     EXPECT_EQ(active.device_progress.state(), RunProgressState::Idle);
     EXPECT_FALSE(active.physical_complete);
-    Runner::PreparedExecution successor({2, 2, 2, 0}, runtime, CallConfig{}, 0);
+    Runner::PreparedExecution successor({2, 2, 0}, runtime, CallConfig{}, 0);
     EXPECT_EQ(successor.device_progress.state(), RunProgressState::Idle);
     successor.device_progress.publish(RunProgressState::Submitted);
     EXPECT_EQ(observed.device_progress.state(), RunProgressState::Drained);
@@ -3282,7 +3278,7 @@ TEST_F(NativeAdmissionTest, ExecutionMovePreservesProgressAcrossResourceSlotReus
 
 TEST_F(NativeAdmissionTest, DrainedPublishesTheExecutionsOwnCompletionProof) {
     Runtime runtime;
-    Runner::PreparedExecution prepared({1, 1, 1, 0}, runtime, CallConfig{}, 0);
+    Runner::PreparedExecution prepared({1, 1, 0}, runtime, CallConfig{}, 0);
     prepared.device_progress.publish(RunProgressState::Submitted);
     std::promise<void> polling;
     auto observed = std::async(std::launch::async, [&] {
@@ -3303,7 +3299,7 @@ TEST_F(NativeAdmissionTest, DrainedPublishesTheExecutionsOwnCompletionProof) {
 TEST_F(NativeAdmissionTest, OwnerAllocationFailureReturnsPreparedWithoutEnteringTheBackend) {
     Runner runner;
     Runtime runtime;
-    const NativeRunIdentity identity{10, 10, 10, 0};
+    const NativeRunIdentity identity{10, 10, 0};
     auto prepared = std::make_unique<Runner::PreparedExecution>(identity, runtime, CallConfig{}, 0);
     auto *original = prepared.get();
     refuse_next_host_allocation = true;
@@ -3323,7 +3319,7 @@ TEST_F(NativeAdmissionTest, OwnerAllocationFailureReturnsPreparedWithoutEntering
 TEST_F(NativeAdmissionTest, FailurePolicyCannotReplaceTheResultOrLoseTheOwner) {
     Runner runner;
     Runtime runtime;
-    const NativeRunIdentity identity{10, 10, 10, 0};
+    const NativeRunIdentity identity{10, 10, 0};
     auto prepared = std::make_unique<Runner::PreparedExecution>(identity, runtime, CallConfig{}, 0);
     auto *original = prepared.get();
     runner.launch_refusal_rc = -4321;
@@ -3431,7 +3427,6 @@ TEST_F(NativeAdmissionTest, CaptureColdPreparationFailurePreservesTheEarlierBack
     EXPECT_EQ(runner.reservations(), 1u);
     EXPECT_EQ(state->prepared_execution->prepared_use->resources(), resources);
     EXPECT_EQ(std::memcmp(original.data(), first_heap, original.size()), 0);
-    second.descriptor.run_epoch = 9302;
     ASSERT_EQ(second.prepare(), 0);
     EXPECT_EQ(std::memcmp(original.data(), first_heap, original.size()), 0);
     ASSERT_EQ(simpler_finalize_run(&runner, second.storage), 0);
@@ -3499,7 +3494,6 @@ TEST_F(NativeAdmissionTest, CaptureColdPreparationRejectsAnotherBindUntilItsOwne
         }
         ASSERT_EQ(second.prepare(), 0);
         if (fail_first) {
-            first.descriptor.run_epoch = 9402;
             ASSERT_EQ(first.prepare(), 0);
         }
         ASSERT_EQ(simpler_finalize_run(&runner, second.storage), 0);
@@ -3562,7 +3556,7 @@ TEST_F(NativeAdmissionTest, CapacityRefusalAllowsTheSamePreparedIdentityToLaunch
 TEST_F(NativeAdmissionTest, UnstartedLaunchRetiresOnlyItsUnsubmittedCallerOrder) {
     CallerOrderRunner runner;
     Runtime runtime;
-    const NativeRunIdentity identity{10, 10, 10, 0};
+    const NativeRunIdentity identity{10, 10, 0};
     int cpu, core;
     auto &order = runner.caller_order(0);
     ASSERT_EQ(order.arm(identity, nullptr, &cpu, &core), 0);
@@ -3582,8 +3576,8 @@ TEST_F(NativeAdmissionTest, UnstartedLaunchRetiresOnlyItsUnsubmittedCallerOrder)
 TEST_F(NativeAdmissionTest, RefusedCallerRollbackKeepsActiveOwnershipAndThePrimaryError) {
     CallerOrderRunner runner;
     Runtime runtime;
-    const NativeRunIdentity identity{10, 10, 10, 0};
-    const NativeRunIdentity other{11, 11, 11, 0};
+    const NativeRunIdentity identity{10, 10, 0};
+    const NativeRunIdentity other{11, 11, 0};
     int cpu, core;
     auto &order = runner.caller_order(0);
     ASSERT_EQ(order.arm(other, nullptr, &cpu, &core), 0);
@@ -3611,7 +3605,7 @@ TEST_F(NativeAdmissionTest, RefusedCallerRollbackKeepsActiveOwnershipAndThePrima
 TEST_F(NativeAdmissionTest, PartialLaunchDoesNotRetireItsCallerOrder) {
     CallerOrderRunner runner;
     Runtime runtime;
-    const NativeRunIdentity identity{10, 10, 10, 0};
+    const NativeRunIdentity identity{10, 10, 0};
     int cpu, core;
     auto &order = runner.caller_order(0);
     ASSERT_EQ(order.arm(identity, nullptr, &cpu, &core), 0);
@@ -3635,7 +3629,7 @@ TEST_F(NativeAdmissionTest, PartialLaunchDoesNotRetireItsCallerOrder) {
 TEST_F(NativeAdmissionTest, CompleteSubmissionHandsOffItsOwnerWithoutAnyLaterAllocation) {
     Runner runner;
     Runtime runtime;
-    const NativeRunIdentity identity{10, 10, 10, 0};
+    const NativeRunIdentity identity{10, 10, 0};
     auto prepared = std::make_unique<Runner::PreparedExecution>(identity, runtime, CallConfig{}, 0);
     auto *original = prepared.get();
     runner.forbid_post_submit_allocation = true;
@@ -4244,7 +4238,6 @@ TEST_F(NativeAdmissionTest, CalendarRetriesAndCancelsTheSavedGraphUnderOnePoolQu
             EXPECT_EQ(runner.get_prepare_plan(1), nullptr);
         }
         ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
-        next.descriptor.run_epoch = 22;
         ASSERT_EQ(next.prepare(), 0);
         EXPECT_EQ(callbacks, baseline + (cancel ? 3 : 2));
         EXPECT_EQ(runner.get_prepare_plan(1), nullptr);
@@ -4308,13 +4301,11 @@ TEST_F(NativeAdmissionTest, NativePrepareParksAndDestroysTheAttemptBeforeAnEarly
     EXPECT_TRUE(runner.plan(1).holds_token);
     EXPECT_EQ(runner.plan(1).staging_snapshot, std::vector<WorkspaceManager::Run>{runner.direct_runs[0]});
     const auto allocations = control().allocations;
-    candidate.descriptor.run_epoch = 21;
     NativeRunDescriptor retried{};
     EXPECT_EQ(candidate.prepare(&retried), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
     EXPECT_EQ(runner.plan(1).wait_owner, &retried);
     EXPECT_EQ(control().allocations, allocations);
     control().attach_rc = -77;
-    candidate.descriptor.run_epoch = 22;
     EXPECT_EQ(candidate.prepare(), -77);
     control().attach_rc = 0;
     EXPECT_TRUE(candidate.consume_release());
@@ -4357,7 +4348,6 @@ TEST_F(NativeAdmissionTest, ParkedHbgPrepareKeepsInputOnlyForASavedGraph) {
         EXPECT_TRUE(candidate.empty());
         runner.retire(0);
         control().ceiling = std::numeric_limits<size_t>::max();
-        candidate.descriptor.run_epoch = 21;
         ASSERT_EQ(candidate.prepare(), 0);
         EXPECT_EQ(callbacks, prior_callbacks + 1);
         EXPECT_EQ(candidate.workspace == saved, save_graph);
@@ -4380,7 +4370,6 @@ TEST_F(NativeAdmissionTest, NativePrepareResumesAfterItsLaunchedConsumerRetires)
     EXPECT_EQ(runner.plan(1).wait_owner, &parked);
     runner.retire(0);
     control().ceiling = std::numeric_limits<size_t>::max();
-    candidate.descriptor.run_epoch = 21;
     ASSERT_EQ(candidate.prepare(), 0);
     EXPECT_EQ(runner.reservations(), 1u);
     EXPECT_EQ(runner.plan(1).wait_owner, nullptr);
@@ -4453,7 +4442,7 @@ TEST_F(NativeAdmissionTest, AWaitingPlanCannotReleaseBorrowsWhileItsSlotStillOwn
     // A live owner prevents cancellation even with a different descriptor.
     // The abort guard and caller allocation table are the production implementations.
     int owner = 0;
-    NativeRunIdentity identity{21, 21, 21, 1};
+    NativeRunIdentity identity{21, 21, 1};
     LaunchPermit permit;
     ASSERT_TRUE(runner.try_reserve_native_run(&owner, 1, candidate.descriptor.arena_bank, true));
     EXPECT_EQ(simpler_abort_run_plan_ctx(&runner, 1, &current), PTO_RUNTIME_ERR_INVALID_STATE);
@@ -4775,7 +4764,7 @@ TEST_F(NativeAdmissionTest, ResultReadKeepsTheTransferErrorAndDoesNotRetryOnSlot
     Runner runner;
     KernelArgsHelper first;
     KernelArgsHelper next;
-    const NativeRunIdentity identity{10017, 1, 1, 0};
+    const NativeRunIdentity identity{1, 1, 0};
     ASSERT_EQ(runner.ensure_device_run_result_region(identity, first, {}), 0);
     ASSERT_EQ(runner.ensure_device_run_result_region(identity, next, {}), 0);
     const auto reads = control().d2h_calls;
@@ -4798,7 +4787,7 @@ TEST_F(NativeAdmissionTest, ResultReadKeepsTheTransferErrorAndDoesNotRetryOnSlot
 
 TEST_F(NativeAdmissionTest, ReusedResultIsUndecidedBeforeDeviceEntryEvenWithIdenticalLaunchMetadata) {
     Runner runner;
-    const NativeRunIdentity identity{10020, 1, 1, 0};
+    const NativeRunIdentity identity{1, 1, 0};
     KernelArgsHelper prior, current;
     ASSERT_EQ(runner.ensure_device_run_result_region(identity, prior, {}), 0);
     const auto address = prior.args.run_result_data_base;
@@ -4822,7 +4811,7 @@ TEST_F(NativeAdmissionTest, ReusedResultIsUndecidedBeforeDeviceEntryEvenWithIden
 
 TEST_F(NativeAdmissionTest, FailedVerdictResetDoesNotExposeOldResultAndCanRetry) {
     Runner runner;
-    const NativeRunIdentity identity{10025, 1, 1, 0};
+    const NativeRunIdentity identity{1, 1, 0};
     KernelArgsHelper prior, next;
     ASSERT_EQ(runner.ensure_device_run_result_region(identity, prior, {}), 0);
     auto *storage = reinterpret_cast<NativeInvocationResultStorage *>(prior.args.run_result_data_base);
@@ -4869,7 +4858,7 @@ TEST_F(NativeAdmissionTest, RetainedResultCannotAttributeAnEarlierPrefixToALater
 
 TEST_F(NativeAdmissionTest, IndependentExecutionsWithIdenticalLaunchMetadataKeepSeparateResults) {
     Runner runner;
-    const NativeRunIdentity identity{10019, 1, 1, 0};
+    const NativeRunIdentity identity{1, 1, 0};
     KernelArgsHelper first;
     KernelArgsHelper second;
     ASSERT_EQ(runner.ensure_device_run_result_region(identity, first, {}), 0);
@@ -5076,7 +5065,6 @@ KernelArgs recording_args(const Attempt &attempt) {
     const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
     const auto &args = state->prepared_execution->kernel_args.args;
     EXPECT_TRUE(simpler::dfx::ExecutionService::is_recording_key(args.dfx_recording_key));
-    EXPECT_NE(args.dfx_recording_key, attempt.descriptor.run_epoch);
     return args;
 }
 
@@ -5299,7 +5287,6 @@ public:
             set_scope_stats_enabled(false);
             set_platform_scope_stats_base(0);
             set_platform_scope_stats_run_terminal(0);
-            set_platform_run_result(0, 0);
         }
         scope_stats_collector_.finalize(nullptr, [this](void *pointer) {
             return mem_alloc_.free(pointer);
@@ -5359,7 +5346,6 @@ public:
             set_platform_scope_stats_base(prepared.kernel_args.args.scope_stats_data_base);
             set_platform_scope_stats_run_terminal(prepared.kernel_args.args.scope_stats_run_terminal_bank);
             scope_stats_aicpu_set_orch_thread_idx(0);
-            set_platform_run_result(0, prepared.identity.run_epoch);
             scope_stats_aicpu_begin_run();
             scope_stats_set_pending_site("native-eager.cpp", 120);
             scope_stats_begin(0, 1, 2, 1024, 2048, 1, 2, 3);
@@ -5707,7 +5693,6 @@ TEST_F(NativeAdmissionTest, OptionalResultNativeRecordingKeepsFiveModelsWithoutP
         ASSERT_EQ(attempt.prepare(), 0) << index;
         const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
         EXPECT_EQ(state->prepared_execution->kernel_args.args.run_result_data_base, 0u);
-        EXPECT_EQ(state->prepared_execution->kernel_args.args.run_result_epoch, attempt.descriptor.run_epoch);
         control().recording_active = true;
         ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
         EXPECT_FALSE(runner.result_region(index % 2).retain_evidence);
@@ -5757,6 +5742,19 @@ TEST_F(NativeAdmissionTest, CallerPmuWindowSurvivesFailedFinalize) {
     EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), -996);
     EXPECT_EQ(control().pmu_stop_calls, 0u);
     control().stream_sync_rc = 0;
+
+    // A different owner can occupy this slot with the same submission metadata.
+    Attempt eager(runner, 0, 9700);
+    eager.args.tensor(0).address_space = AddressSpace::DEVICE;
+    eager.args.tensor(0).transfer = TensorTransfer::NONE;
+    ASSERT_EQ(eager.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run_on_stream(&runner, eager.storage, &caller, nullptr), 0);
+    const int close_rc = simpler_finalize_run(&runner, attempt.storage);
+    EXPECT_EQ(control().pmu_stop_calls, 0u);
+    ASSERT_EQ(simpler_finalize_run(&runner, eager.storage), 0);
+    if (close_rc == 0) release.dismiss();
+    ASSERT_EQ(close_rc, PTO_RUNTIME_ERR_INVALID_STATE);
+
     ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
     release.dismiss();
     EXPECT_EQ(control().pmu_stop_calls, 1u);
@@ -6405,7 +6403,6 @@ TEST_F(NativeAdmissionTest, FiveLiveCallerRunsKeepDistinctRtsSnapshotsUntilFinal
         EXPECT_EQ(control().capture_mode_exchanges, 0u) << index;
         const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
         EXPECT_EQ(state->prepared_execution->kernel_args.args.run_result_data_base, 0u) << index;
-        EXPECT_EQ(state->prepared_execution->kernel_args.args.run_result_epoch, attempt.descriptor.run_epoch);
         EXPECT_EQ(runner.outstanding_result_count(), 0u);
         auto &args = runner.result_storage(slot).args;
         EXPECT_EQ(std::count(runtimes.begin(), runtimes.end(), args.shared_state), 0);
@@ -6729,7 +6726,6 @@ TEST_F(NativeAdmissionTest, ProgramKeepsItsRecordAndPreservesAllocationFailureCo
         ASSERT_EQ(succeeding.prepare(), 0);
         const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(succeeding.storage);
         EXPECT_NE(state->prepared_execution->kernel_args.args.run_result_data_base, 0u);
-        EXPECT_EQ(state->prepared_execution->kernel_args.args.run_result_epoch, succeeding.descriptor.run_epoch);
         EXPECT_EQ(simpler_finalize_run(&runner, succeeding.storage), 0);
     }
     EXPECT_EQ(runner.finalize(), 0);
@@ -6797,13 +6793,13 @@ TEST_F(NativeAdmissionTest, DefaultAllocatorReturnsNullButTracksFailedNonNullOut
     EXPECT_EQ(control().bytes, 0u);
 }
 
-TEST_F(NativeAdmissionTest, NoRecordKernelStillRejectsMissingEpochAndInvalidSlot) {
+TEST_F(NativeAdmissionTest, NoRecordKernelAcceptsZeroMetadataAndRejectsInvalidSlot) {
     ColdKernelRunner runner;
     ASSERT_EQ(initialize_cold_kernel_runner(runner, 2), 0);
     KernelArgsHelper args;
     const size_t allocations = control().allocations;
-    EXPECT_NE(runner.ensure_device_run_result_region(NativeRunIdentity{0, 1, 1, 0}, args, {}), 0);
-    EXPECT_NE(runner.ensure_device_run_result_region(NativeRunIdentity{1, 1, 1, 2}, args, {}), 0);
+    EXPECT_EQ(runner.ensure_device_run_result_region(NativeRunIdentity{}, args, {}), 0);
+    EXPECT_NE(runner.ensure_device_run_result_region(NativeRunIdentity{1, 1, 2}, args, {}), 0);
     EXPECT_EQ(control().allocations, allocations);
     EXPECT_EQ(runner.outstanding_result_count(), 0u);
     EXPECT_EQ(runner.finalize(), 0);
@@ -6876,7 +6872,6 @@ TEST_F(NativeAdmissionTest, NativeDiagnosticPrepareReusesResultBackingAndKeepsRe
     EXPECT_EQ(
         state->prepared_execution->kernel_args.args.run_result_data_base, reinterpret_cast<uint64_t>(initial_result)
     );
-    EXPECT_EQ(state->prepared_execution->kernel_args.args.run_result_epoch, attempt.descriptor.run_epoch);
     EXPECT_EQ(uploads_to(runner.result_region().device_ptr), uploads_before + 1);
     EXPECT_EQ(control().event_create_calls, initial_events);
     EXPECT_EQ(control().binary_register_calls, initial_binaries);
@@ -7752,9 +7747,10 @@ public:
                 const int commit_rc = commit_boundary_wait(QueuedStreamWaits::Shape::Own, prepared);
                 if (wait_rc != 0) return wait_rc;
                 if (commit_rc != 0) return commit_rc;
-                const int boundary_rc = record_run_boundary(prepared, RunCompletionFence::StreamRole::Aicpu);
+                const int boundary_rc = record_run_boundary(
+                    prepared, RunCompletionFence::StreamRole::Aicpu, -1, prepared.joinable_boundary
+                );
                 if (boundary_rc != 0) return boundary_rc;
-                if (prepared.joinable_boundary) note_whole_operator_boundary(prepared);
                 return queue_caller_exit(prepared);
             }
         );
@@ -8041,7 +8037,7 @@ TEST_F(NativeAdmissionTest, ActiveNativeOwnerKeepsArenaPublicationOrdered) {
     runner.configure_arena_initialization(0, true);
     int owner = 0;
     LaunchPermit permit;
-    NativeRunIdentity identity{90, 90, 90, 0};
+    NativeRunIdentity identity{90, 90, 0};
     ASSERT_TRUE(runner.try_reserve_native_run(&owner, 0, 0, true));
     ASSERT_TRUE(runner.try_acquire_native_run(&owner, identity, &permit));
     const auto uploads = control().uploads.size();
@@ -8068,7 +8064,7 @@ TEST_F(NativeAdmissionTest, JoinedA3TmrPrepareKeepsInitializedArenaResident) {
     ASSERT_EQ(target, source);
     int owner = 0;
     LaunchPermit permit;
-    NativeRunIdentity identity{90, 90, 90, 0};
+    NativeRunIdentity identity{90, 90, 0};
     ASSERT_TRUE(runner.try_reserve_native_run(&owner, 0, 0, true));
     ASSERT_TRUE(runner.try_acquire_native_run(&owner, identity, &permit));
     int successor = 0;
@@ -8081,7 +8077,7 @@ TEST_F(NativeAdmissionTest, JoinedA3TmrPrepareKeepsInitializedArenaResident) {
     EXPECT_EQ(target.front(), 31);
     EXPECT_EQ(runner.result_storage(1).args.staged_launch_metadata.size(), 0u);
     runner.invalidate_arena_initialization();
-    const NativeRunIdentity successor_identity{91, 91, 91, 1};
+    const NativeRunIdentity successor_identity{91, 91, 1};
     const NativeRunJoin join{&owner, identity};
     LaunchPermit successor_permit;
     ASSERT_TRUE(runner.try_acquire_native_run(&successor, successor_identity, &successor_permit, &join));
@@ -8111,8 +8107,8 @@ TEST_F(NativeAdmissionTest, KernelSuccessorReusesOnlyItsOrderedInitializedArena)
     runner.configure_arena_initialization(0, true);
     ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
     int owner = 0, successor = 0;
-    const NativeRunIdentity identity{90, 90, 90, 0};
-    const NativeRunIdentity next_identity{91, 91, 91, 1};
+    const NativeRunIdentity identity{90, 90, 0};
+    const NativeRunIdentity next_identity{91, 91, 1};
     LaunchPermit permit, next_permit;
     ASSERT_TRUE(runner.try_reserve_native_run(&owner, 0, 0, true));
     ASSERT_TRUE(runner.try_acquire_native_run(&owner, identity, &permit));
@@ -8125,7 +8121,7 @@ TEST_F(NativeAdmissionTest, KernelSuccessorReusesOnlyItsOrderedInitializedArena)
     EXPECT_EQ(control().uploads.size(), uploads);
     EXPECT_EQ(target.front(), 31);
 
-    const NativeRunJoin wrong_generation{&owner, NativeRunIdentity{90, 89, 90, 0}};
+    const NativeRunJoin wrong_generation{&owner, NativeRunIdentity{89, 90, 0}};
     EXPECT_FALSE(runner.try_acquire_native_run(&successor, next_identity, &next_permit, &wrong_generation));
     const NativeRunJoin join{&owner, identity};
     ASSERT_TRUE(runner.try_acquire_native_run(&successor, next_identity, &next_permit, &join));
@@ -8157,8 +8153,8 @@ TEST_F(NativeAdmissionTest, KernelSuccessorRejectsReplacedArenaGeneration) {
     runner.configure_arena_initialization(0, true);
     ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
     int owner = 0, successor = 0;
-    const NativeRunIdentity identity{90, 90, 90, 0};
-    const NativeRunIdentity next_identity{91, 91, 91, 1};
+    const NativeRunIdentity identity{90, 90, 0};
+    const NativeRunIdentity next_identity{91, 91, 1};
     LaunchPermit permit, next_permit;
     ASSERT_TRUE(runner.try_reserve_native_run(&owner, 0, 0, true));
     ASSERT_TRUE(runner.try_acquire_native_run(&owner, identity, &permit));
@@ -8413,7 +8409,7 @@ TEST_F(NativeAdmissionTest, IneligibleCachedKernelArenaReuseKeepsPublicationOrde
         runner.configure_arena_initialization(0, true);
         ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
         int owner = 0;
-        const NativeRunIdentity identity{10230, 10230, 10230, 0};
+        const NativeRunIdentity identity{10230, 10230, 0};
         LaunchPermit permit;
         ASSERT_TRUE(runner.try_reserve_native_run(&owner, 0, 0, true));
         ASSERT_TRUE(runner.try_acquire_native_run(&owner, identity, &permit));

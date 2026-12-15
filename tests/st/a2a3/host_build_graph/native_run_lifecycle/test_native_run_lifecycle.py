@@ -156,8 +156,6 @@ class TestNativeRunLifecycle(SceneTestCase):
                 _SLOT, chip_args, slot_id=_SLOT, generation=_GENERATION, config=config
             )
             first_run = native_run
-            first_epoch = first_run.run_epoch
-            assert first_epoch > 0
             assert (first_run.run_id, first_run.dispatch_id) == (0, 0)
             # Preparation stops short of the device launch fence, and that
             # includes the run streams: the pair is readied by launch, under the
@@ -208,8 +206,8 @@ class TestNativeRunLifecycle(SceneTestCase):
             )
             assert first_run.slot_id == native_run.slot_id == _SLOT
             assert first_run.generation == native_run.generation == _GENERATION
-            assert first_run.run_epoch == first_epoch
-            assert native_run.run_epoch != first_epoch
+            assert first_run is not native_run
+            assert (native_run.run_id, native_run.dispatch_id) == (0, 0)
             with pytest.raises(RuntimeError, match="stale|already finalized"):
                 chip_worker._finalize_native_run(first_run)
             with pytest.raises(RuntimeError, match="stale|wrong phase"):
@@ -270,7 +268,7 @@ class TestNativeRunLifecycle(SceneTestCase):
                     chip_worker._launch_native_run(successor_run)
                 assert "slot=1" in str(claim_error.value)
                 assert "generation=1" in str(claim_error.value)
-                assert "run_epoch=" in str(claim_error.value)
+                assert "dispatch_id=0" in str(claim_error.value)
 
                 chip_worker._wait_native_run(native_run)
                 chip_worker._finalize_native_run(native_run)

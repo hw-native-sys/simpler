@@ -146,16 +146,8 @@ extern "C" int set_run_ccu_workspace_impl(Runtime *runtime, uint64_t address) {
 extern "C" int joined_native_launch_supported_impl(void) { return 1; }
 
 extern "C" int joined_diagnostic_launch_supported_impl(void) {
-    // The five device owners can hold two runs open on this runtime. Every
-    // producer stamps the run epoch its AICPU op was launched with onto the
-    // buffer it publishes, and settles that run's own accounting into the
-    // terminal bank its pipeline slot reserves, so the host tells the two
-    // apart by identity rather than by arrival order.
-    //
-    // The ordering above is what makes that sufficient here: a successor's
-    // AICPU op cannot begin before its predecessor's has returned, so the two
-    // runs' device producers never record at the same instant. Only their host
-    // collection overlaps.
+    // The device runs in stream order. The host may collect both recordings
+    // concurrently because each owns a separate terminal bank.
     return 1;
 }
 

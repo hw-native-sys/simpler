@@ -906,7 +906,7 @@ protected:
     }
 
     FakeHostApi fake_;
-    HostApi api_{nullptr, 0, 0, 1, &fake_ops()};
+    HostApi api_{nullptr, 0, 0, &fake_ops()};
     TestHostOrchEntryPoints eps_{empty_orch_entry, empty_orch_bind};
 };
 
@@ -1096,7 +1096,7 @@ TEST_F(HbgBindLedgerTest, StagedImageRecordsHostWorkWithoutAnUploadAnchor) {
         snapshot.assign(regions, regions + count);
         return 0;
     };
-    HostApi api(&staged, 0, 0, 1, &ops);
+    HostApi api(&staged, 0, 0, &ops);
     ASSERT_EQ(publish_run_image_impl(&runtime, &api), 0);
     ASSERT_FALSE(staged.empty());
     EXPECT_EQ(fake_.copies.size(), copies_before);
@@ -1788,7 +1788,7 @@ TEST_F(HbgBindLedgerTest, OldReleaseDoesNotCloseSuccessorTrace) {
     ChipStorageTaskArgs args;
     ASSERT_EQ(bind(predecessor, args, nullptr, 0), 0);
     ASSERT_EQ(publish_run_image_impl(&predecessor, &api_), 0);
-    HostApi successor_api{nullptr, 1, 1, 2, &fake_ops()};
+    HostApi successor_api{nullptr, 1, 1, &fake_ops()};
     uint64_t win[4] = {8, 0, 0, 0};
     ASSERT_EQ(
         bind_callable_to_runtime_impl(&successor, &successor_api, &args, &eps_, nullptr, 0, win, nullptr, nullptr), 0
@@ -2130,11 +2130,9 @@ protected:
         after.enable_pmu = after_pmu;
         after.enable_chip_swimlane = after_level;
         NativeRunDescriptor first_id{};
-        first_id.run_epoch = 11;
         NativeRunDescriptor second_id{};
         second_id.pipeline_slot = 1;
         second_id.arena_bank = 1;
-        second_id.run_epoch = 12;
         NativeRunContext<Runner> first(&runner, before, 0, first_id, &ops);
         NativeRunContext<Runner> second(&runner, after, 0, second_id, &ops);
         auto cleanup = RAIIScopeGuard([&]() {
@@ -2264,7 +2262,7 @@ TEST_F(HbgCalendarStorageTest, FeedbackDisabledColdBindsPreserveHotOuterSignatur
         init_runtime(runtime);
         auto cleanup = cleanup_runtime(runtime);
         install_callable_tables(runtime);
-        api_ = HostApi(&probe, 0, RegionBanks{}, 1, &ops, HostApi::DiagnosticConfig{0, false}, nullptr, mode);
+        api_ = HostApi(&probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr, mode);
         ChipStorageTaskArgs args;
         args.add_scalar(scalar);
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -2306,8 +2304,7 @@ TEST_F(HbgCalendarStorageTest, StaticOrdinaryCalendarSkipsSampleStorageAndFeedba
         ++*static_cast<int *>(ctx);
         return -1;
     };
-    api_ =
-        HostApi(&sample_requests, 0, RegionBanks{}, 11, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background);
+    api_ = HostApi(&sample_requests, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background);
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
@@ -2318,7 +2315,7 @@ TEST_F(HbgCalendarStorageTest, StaticOrdinaryCalendarSkipsSampleStorageAndFeedba
     ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
     const auto *control = calendar_control(runtime);
     ASSERT_NE(control, nullptr);
-    EXPECT_EQ(control->calendar_sample_epoch, 0u);
+    EXPECT_EQ(control->calendar_sample_armed, 0u);
     EXPECT_EQ(sample_requests, 0);
     EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
 }
@@ -2328,6 +2325,9 @@ TEST_F(HbgCalendarStorageTest, OneImageBudgetServesTwoColdCallsAndRetriesWhenCap
         std::shared_ptr<void> cache;
         bool allow_second_image{false};
         int sample_requests{0};
+        int timing_reads{0};
+        uint32_t completion{0};
+        const void *flag{nullptr};
         bool can_use(uint32_t slot) const {
             return allow_second_image || g_fake->scheduler_slots[slot].device ||
                    !g_fake->scheduler_slots[1 - slot].device;
@@ -2357,7 +2357,7 @@ TEST_F(HbgCalendarStorageTest, OneImageBudgetServesTwoColdCallsAndRetriesWhenCap
             ctx, 1, bytes, alignment, dev, host, SchedulerStorageKind::Execution
         );
     };
-    api_ = HostApi(&probe, 0, RegionBanks{}, 11, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background);
+    api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background);
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
@@ -2370,7 +2370,7 @@ TEST_F(HbgCalendarStorageTest, OneImageBudgetServesTwoColdCallsAndRetriesWhenCap
         EXPECT_EQ(probe.sample_requests, attempt);
         EXPECT_EQ(slot(0).grows, 1);
         EXPECT_EQ(slot(1).grows, 0);
-        EXPECT_EQ(calendar_control(runtime)->calendar_sample_epoch, 0u);
+        EXPECT_EQ(calendar_control(runtime)->calendar_sample_armed, 0u);
         EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
         ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
@@ -2381,8 +2381,29 @@ TEST_F(HbgCalendarStorageTest, OneImageBudgetServesTwoColdCallsAndRetriesWhenCap
     ASSERT_NE(calendar_control(runtime), nullptr);
     EXPECT_EQ(slot(0).grows, 1);
     EXPECT_EQ(slot(1).grows, 1);
-    EXPECT_EQ(calendar_control(runtime)->calendar_sample_epoch, 11u);
-    EXPECT_TRUE(runtime.pending_publication().on_execution_complete);
+    EXPECT_EQ(calendar_control(runtime)->calendar_sample_armed, 1u);
+    EXPECT_EQ(calendar_control(runtime)->calendar_sample_complete, 0u);
+    const auto &feedback = runtime.pending_publication().on_execution_complete;
+    ASSERT_TRUE(feedback);
+    probe.flag = reinterpret_cast<const void *>(
+        runtime.dev.scheduler_bootstrap.worker_context_base +
+        offsetof(simpler::percounter::PercounterControl, calendar_sample_complete)
+    );
+    ops.copy_from_device = [](void *ctx, void *dst, const void *src, size_t bytes) {
+        auto &p = *static_cast<Probe *>(ctx);
+        if (src == p.flag) {
+            EXPECT_EQ(bytes, sizeof(p.completion));
+            std::memcpy(dst, &p.completion, sizeof(p.completion));
+            return 0;
+        }
+        ++p.timing_reads;
+        return -1;
+    };
+    feedback(api_);
+    EXPECT_EQ(probe.timing_reads, 0);
+    probe.completion = 1;
+    feedback(api_);
+    EXPECT_GT(probe.timing_reads, 0);
 }
 
 void prefill_graph_and_changing_ordinary_orch_entry(const ChipTaskArgs &args) {
@@ -2452,8 +2473,8 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoHitsGraphAndKeepsFastPathWithoutOuter
         );
     };
     api_ = HostApi(
-        &probe, 0, RegionBanks{}, 1, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
-        CalendarFeedbackMode::Background, CalendarPgoMode::GraphOnly
+        &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr, CalendarFeedbackMode::Background,
+        CalendarPgoMode::GraphOnly
     );
     Runtime runtime;
     init_runtime(runtime, 4);
@@ -2469,7 +2490,7 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoHitsGraphAndKeepsFastPathWithoutOuter
         const auto *control = calendar_control(runtime);
         ASSERT_NE(control, nullptr);
         EXPECT_EQ(probe.sample_requests, 1);
-        EXPECT_EQ(control->calendar_sample_epoch, 1u);
+        EXPECT_EQ(control->calendar_sample_armed, 1u);
         ASSERT_TRUE(runtime.pending_publication().on_execution_complete);
         auto feedback = runtime.pending_publication().on_execution_complete;
         const uint8_t *image = calendar_image_bytes(runtime, control);
@@ -2498,7 +2519,7 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoHitsGraphAndKeepsFastPathWithoutOuter
                 timings[r].defer_completion = 0;
             }
         }
-        dev_control->calendar_sample_completed_epoch = control->calendar_sample_epoch;
+        dev_control->calendar_sample_complete = 1;
         ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
         feedback(api_);
     }
@@ -2512,7 +2533,7 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoHitsGraphAndKeepsFastPathWithoutOuter
     // Rounds 2..20: outer ordinary tasks and scalars vary every round, while the Graph stays HIT.
     for (uint64_t round = 1; round <= 20; ++round) {
         api_ = HostApi(
-            &probe, 0, RegionBanks{}, round + 1, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
+            &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
             CalendarFeedbackMode::Background, CalendarPgoMode::GraphOnly
         );
         ChipStorageTaskArgs args;
@@ -2521,7 +2542,7 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoHitsGraphAndKeepsFastPathWithoutOuter
         const auto *control = calendar_control(runtime);
         ASSERT_NE(control, nullptr);
         EXPECT_EQ(probe.sample_requests, 1);
-        EXPECT_EQ(control->calendar_sample_epoch, 0u);
+        EXPECT_EQ(control->calendar_sample_armed, 0u);
         EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
         const uint8_t *image = calendar_image_bytes(runtime, control);
         ASSERT_NE(image, nullptr);
@@ -2592,8 +2613,8 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoParticipatesInPhaseGroupBarrierAndDis
     eps_ = {prefill_graph_and_changing_ordinary_orch_entry, capture_orch_bind};
 
     api_ = HostApi(
-        &probe, 0, RegionBanks{}, 1, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
-        CalendarFeedbackMode::Background, CalendarPgoMode::Disabled
+        &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr, CalendarFeedbackMode::Background,
+        CalendarPgoMode::Disabled
     );
     api_.set_calendar_phase_group(&group);
     ChipStorageTaskArgs args;
@@ -2603,7 +2624,7 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoParticipatesInPhaseGroupBarrierAndDis
     EXPECT_EQ(probe.sample_requests, 0);
     const auto *control = calendar_control(runtime);
     ASSERT_NE(control, nullptr);
-    EXPECT_EQ(control->calendar_sample_epoch, 0u);
+    EXPECT_EQ(control->calendar_sample_armed, 0u);
     EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
     const uint8_t *image = calendar_image_bytes(runtime, control);
     ASSERT_NE(image, nullptr);
@@ -2666,7 +2687,7 @@ TEST_F(HbgCalendarStorageTest, CalendarPgoMixedModeTwoRankGroupExchangeSucceeds)
         auto cleanup = cleanup_runtime(runtime);
         install_callable_tables(runtime);
         api_ = HostApi(
-            &probe, 0, RegionBanks{}, 1, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
+            &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
             CalendarFeedbackMode::Synchronous, mode
         );
         api_.set_calendar_phase_group(&group);
@@ -2792,7 +2813,7 @@ TEST_F(HbgCalendarStorageTest, TwoPipelineSlotsHoldDistinctStorage) {
     eps_ = {ordinary_orch_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
     uint64_t win[4] = {8, 0, 0, 0};
-    HostApi other_slot{nullptr, 1, 1, 2, &fake_ops()};
+    HostApi other_slot{nullptr, 1, 1, &fake_ops()};
     auto cleanup_second = RAIIScopeGuard([&second, &other_slot]() {
         EXPECT_EQ(release_run_bindings_impl(&second, &other_slot), 0);
     });
@@ -3534,7 +3555,7 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
         }
         return 0;
     };
-    api_ = HostApi(&staging, 0, 0, 1, &ops);
+    api_ = HostApi(&staging, 0, 0, &ops);
     for (TestOrchEntryFunc entry : {ordinary_orch_entry, recording_orch_entry, empty_orch_entry, ordinary_orch_entry}) {
         SCOPED_TRACE(entry == empty_orch_entry ? "empty" : entry == ordinary_orch_entry ? "resident" : "graph");
         eps_ = {entry, capture_orch_bind};
@@ -3652,7 +3673,7 @@ TEST_F(HbgBindLedgerTest, MissingFinishCallbackRejectsBeforeOrchestration) {
 }
 
 TEST_F(HbgCalendarStorageTest, ArgsDumpUsesCalendarTaskIdentities) {
-    api_ = HostApi(nullptr, 0, 0, 11, &fake_ops());
+    api_ = HostApi(nullptr, 0, 0, &fake_ops());
     for (TestOrchEntryFunc entry : {scalar_dump_orch_entry, native_scalar_dump_orch_entry}) {
         const bool graph = entry == native_scalar_dump_orch_entry;
         Runtime runtime;
@@ -3691,7 +3712,7 @@ TEST_F(HbgCalendarStorageTest, ArgsDumpUsesCalendarTaskIdentities) {
 }
 
 TEST_F(HbgCalendarStorageTest, ArgsDumpExcludesControlRows) {
-    api_ = HostApi(nullptr, 0, 0, 11, &fake_ops());
+    api_ = HostApi(nullptr, 0, 0, &fake_ops());
     for (TestOrchEntryFunc entry : {pending_inline_dump_orch_entry, native_inline_dump_orch_entry}) {
         const bool graph = entry == native_inline_dump_orch_entry;
         Runtime runtime;

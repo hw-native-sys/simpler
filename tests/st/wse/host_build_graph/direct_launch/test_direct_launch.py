@@ -131,7 +131,7 @@ def test_graph_record_replay_and_rebinding(tmp_path, st_platform):
     try:
         worker.init()
         handle = worker.register(build_graph(st_platform))
-        epochs = []
+        starts_ns = []
         for repeat in range(2):
             tensors = [torch.full((DEFAULT_CORES * 3 * 16,), float(-7 - repeat)) for _ in range(3)]
             buffers = []
@@ -154,7 +154,7 @@ def test_graph_record_replay_and_rebinding(tmp_path, st_platform):
                 torch.testing.assert_close(tensor, expected, rtol=0, atol=0)
                 release_view(worker, buffer)
             rows = [json.loads(line) for line in (tmp_path / str(repeat) / "wse_events.jsonl").read_text().splitlines()]
-            epochs.append(rows[0]["epoch"])
+            starts_ns.append(rows[0]["pe_start_ns"])
             assert rows[0]["expected_tasks"] == 9  # Three enter/kernel/exit instances.
             completed = [row for row in rows[1:] if row["kind"] == 6]
             assert len(completed) == 9 and len({row["task"] for row in completed}) == 9
@@ -166,7 +166,7 @@ def test_graph_record_replay_and_rebinding(tmp_path, st_platform):
                 child_begins = [row["seq"] for row in rows[1:] if row["kind"] == 4 and row["task"] == child]
                 assert done[enter] < min(child_begins)
                 assert done[child] < done[exit_node]
-        assert epochs[0] != epochs[1]
+        assert 0 < starts_ns[0] <= starts_ns[1]
         worker.unregister(handle)
     finally:
         worker.close()

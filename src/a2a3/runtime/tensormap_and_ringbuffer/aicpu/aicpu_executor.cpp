@@ -623,8 +623,7 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
             const bool launch_entry = entry_view.source == static_cast<uint32_t>(EntryArgsSource::RuntimeLaunch);
             const bool args_admitted = launch_entry ?
                                            simpler::tmr::admit_launch_entry(
-                                               *runtime, entry_view, entry.entry_identity,
-                                               get_platform_run_result_epoch(), &launch_entry_storage_
+                                               *runtime, entry_view, entry.entry_identity, &launch_entry_storage_
                                            ) :
                                            entry_view.source == static_cast<uint32_t>(EntryArgsSource::Descriptor) &&
                                                runtime->get_entry_args_source() == EntryArgsSource::Descriptor;

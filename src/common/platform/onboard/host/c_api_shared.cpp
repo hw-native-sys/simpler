@@ -1196,7 +1196,7 @@ int simpler_init(
         try {
             // Prewarm publishes backing owned by the context.
             DeviceRunnerBase::PrepareWorkspaceScope prewarm_workspace;
-            const HostApi prewarm_api(runner, 0, 0, 0, &g_host_api_ops);
+            const HostApi prewarm_api(runner, 0, 0, &g_host_api_ops);
             rc = prewarm_config_impl(
                 &prewarm_api, prewarm_config->runtime_env.ring_task_window, prewarm_config->runtime_env.ring_heap,
                 prewarm_config->runtime_env.ring_dep_pool
@@ -1239,7 +1239,7 @@ static int record_callable_on_runner(
             runner->release_chip_callable_buffer(artifacts.chip_buffer_hash);
         }
     });
-    const HostApi host_api(runner, 0, 0, 0, &g_host_api_ops);
+    const HostApi host_api(runner, 0, 0, &g_host_api_ops);
     int rc = register_callable_impl(chip_callable, &host_api, &artifacts);
     if (rc != 0) return rc;
 
@@ -1578,10 +1578,11 @@ native_run_context(DeviceContextHandle ctx, RuntimeHandle runtime, const char *o
  */
 static void emit_device_boundary_marks(OnboardNativeRunContext *state) {
     if (!device_phase_capture_enabled()) return;
+    auto &prepared = *state->active_execution->prepared;
     const RunBoundaryMarks::Mark start =
-        state->runner->run_boundary_mark(RunBoundaryMarks::Position::AicoreStart, state->identity());
+        state->runner->run_boundary_mark(RunBoundaryMarks::Position::AicoreStart, prepared);
     const RunBoundaryMarks::Mark end =
-        state->runner->run_boundary_mark(RunBoundaryMarks::Position::WholeOperatorEnd, state->identity());
+        state->runner->run_boundary_mark(RunBoundaryMarks::Position::WholeOperatorEnd, prepared);
     char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
     (void)std::snprintf(
         attrs, sizeof(attrs), "clk=host dev_id=%d aic_start=%llu aic_rc=%d wo_end=%llu wo_rc=%d ts_hz=%llu",
@@ -2472,22 +2473,8 @@ int supports_joined_native_launch_ctx(DeviceContextHandle ctx) {
     return static_cast<DeviceRunnerBase *>(ctx)->ready_to_join_launch() ? 1 : 0;
 }
 
-/**
- * Bind one named handle to the execution state that actually owns its
- * configuration, refusing anything that is not this context's live run.
- *
- * `native_run_context` already proves the storage carries this context's magic
- * and names this runner. What it cannot prove is that the handle is the run the
- * caller means: storage is reused across runs on the same slot, so a stale
- * token can still look structurally valid. The identity comparison below closes
- * that — the descriptor is immutable for the life of the context, and the
- * prepared execution carries the identity it was created with, so a prepared
- * state left over from an earlier run on this slot cannot match.
- *
- * Identity does not pin the storage; the caller's lane ownership, slot lease
- * and held locks do. This is a validation, not a lifetime guarantee, exactly as
- * for the other handle-taking entry points.
- */
+// The caller holds the lane, slot lease and locks for this live context.
+// Descriptor fields can repeat after reuse. They check consistency only.
 static const DeviceRunnerBase::PreparedExecution *owned_prepared_execution(
     DeviceContextHandle ctx, RuntimeHandle handle, NativeRunPhase required_phase, const char *operation
 ) {
@@ -3260,7 +3247,7 @@ static int finalize_native_run(
     }
     int caller_diagnostics_rc = 0;
     if (prepared) {
-        caller_diagnostics_rc = state->runner->close_caller_diagnostics(*prepared);
+        caller_diagnostics_rc = state->runner->close_caller_diagnostics(state, *prepared);
         if (caller_diagnostics_rc != 0 && prepared->diagnostic_window_open) return caller_diagnostics_rc;
     }
     note_workspace_fact(

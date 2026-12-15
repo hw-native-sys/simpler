@@ -163,10 +163,9 @@ retain raw synchronization records rather than manufacturing successful releases
 
 ## Observation and deferred DMA
 
-When `--enable-sync-trace` is active, each dispatch emits its own
-`wse_barriers.<owner>.r<run>.t<task>.d<dispatch>.e<epoch>.p<pid>.device<Device>.jsonl`.
-Exclusive file creation prevents a shared output prefix from overwriting another
-dispatch. Records retain Worker owner, run, dispatch, pipeline generation, task,
+With `--enable-sync-trace`, each dispatch creates an exclusive
+`wse_barriers.*.jsonl` file. The PE recording lists its files in
+`metadata.barrier_files` so repeated descriptors can share a directory. Records retain Worker owner, run, dispatch, pipeline generation, task,
 Group binding/generation, barrier round, logical rank and physical Device/Core/PE.
 In an L2 capture that reuses one output directory, each dispatch retains its
 chip recording and the usual `chip_swimlane_records.json` points to the most

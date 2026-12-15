@@ -18,7 +18,7 @@
 #include "aicpu/platform_aicpu_affinity.h"
 #include "common/native_invocation_evidence.h"
 namespace {
-int32_t initialize(void *storage) { return aicpu_begin_native_invocation(6, reinterpret_cast<uint64_t>(storage), 7); }
+int32_t initialize(void *storage) { return aicpu_begin_native_invocation(6, reinterpret_cast<uint64_t>(storage)); }
 void run(NativeInvocationResultStorage &storage, int32_t error, bool handoff) {
     std::atomic<int> finished{0}, destructed{0}, last_index{-1};
     std::array<int32_t, 6> returns{};
@@ -83,30 +83,32 @@ TEST(NativeInvocationEntry, MissingTerminalCannotReusePreviouslyPublishedSuccess
     EXPECT_EQ(device_run_result_terminal(storage.result).state, DeviceRunTerminalState::Undecided);
     EXPECT_EQ(storage.evidence.read_after_exit().kind, NativeInvocationEvidence::Kind::MissingTerminal);
 }
-TEST(NativeInvocationEntry, MissingRegionCompatibilityAndHalfBindingRefusal) {
-    ASSERT_EQ(aicpu_begin_native_invocation(1, 0, 0), 0);
-    RunTerminalPublisher publisher;
-    publisher.take({DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None}, nullptr, 0);
-    ASSERT_TRUE(publisher.handoff());
-    EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
+TEST(NativeInvocationEntry, CancellationFlagFollowsTheCurrentInvocation) {
     NativeInvocationResultStorage storage;
-    ASSERT_NE(aicpu_begin_native_invocation(1, reinterpret_cast<uint64_t>(&storage), 0), 0);
-    EXPECT_NE(aicpu_finish_native_invocation(0, -1), 0);
+    storage.peer_cancel_requested = 1;
+    ASSERT_EQ(aicpu_begin_native_invocation(1, reinterpret_cast<uint64_t>(&storage)), 0);
+    EXPECT_EQ(aicpu_peer_cancel_flag(), &storage.peer_cancel_requested);
+    EXPECT_EQ(storage.peer_cancel_requested, 1u);
+    EXPECT_EQ(aicpu_finish_native_invocation(0, -74), -74);
+
+    ASSERT_EQ(aicpu_begin_native_invocation(1, 0), 0);
+    EXPECT_EQ(aicpu_peer_cancel_flag(), nullptr);
+    ASSERT_TRUE(aicpu_accept_runtime_terminal({DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None}, nullptr, 0));
+    EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
 }
 
-TEST(NativeInvocationEntry, UnrequestedRecordKeepsTheInvocationIdentityAndSignedErrors) {
+TEST(NativeInvocationEntry, UnrequestedRecordKeepsSignedErrors) {
     for (int error : {0, -73}) {
-        ASSERT_EQ(aicpu_begin_native_invocation(2, 0, 719), 0);
-        EXPECT_EQ(get_platform_run_result_epoch(), 719u);
+        ASSERT_EQ(aicpu_begin_native_invocation(2, 0), 0);
         RunTerminalPublisher publisher;
         publisher.take({DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None}, nullptr, 0);
         ASSERT_TRUE(publisher.handoff());
         EXPECT_EQ(aicpu_finish_native_invocation(0, error), 0);
         EXPECT_EQ(aicpu_finish_native_invocation(1, 0), error);
     }
-    ASSERT_EQ(aicpu_begin_native_invocation(1, 0, 720), 0);
+    ASSERT_EQ(aicpu_begin_native_invocation(1, 0), 0);
     EXPECT_NE(aicpu_finish_native_invocation(0, 0), 0);
-    ASSERT_EQ(aicpu_begin_native_invocation(1, 0, 721), 0);
+    ASSERT_EQ(aicpu_begin_native_invocation(1, 0), 0);
     ASSERT_TRUE(aicpu_accept_runtime_terminal({DeviceRunVerdict::Error, -74, DeviceRunCodeSource::Header}, nullptr, 0));
     EXPECT_EQ(aicpu_finish_native_invocation(0, 0), -74);
 }
@@ -121,7 +123,7 @@ TEST(NativeInvocationEntry, InitializerFailureIsReturnedOnlyByLastCallback) {
     } context{&storage, &initialized};
     const auto reject = [](void *opaque) -> int32_t {
         auto &ctx = *static_cast<Context *>(opaque);
-        EXPECT_EQ(aicpu_begin_native_invocation(6, reinterpret_cast<uint64_t>(ctx.storage), 7), 0);
+        EXPECT_EQ(aicpu_begin_native_invocation(6, reinterpret_cast<uint64_t>(ctx.storage)), 0);
         ctx.initialized->fetch_add(1);
         return -51;
     };
@@ -161,7 +163,7 @@ TEST(NativeInvocationEntry, InitializerFailureIsReturnedOnlyByLastCallback) {
 
 TEST(NativeInvocationEntry, ControlledEarlyReturnWithoutRuntimeHandoffStillReportsOriginalError) {
     NativeInvocationResultStorage storage;
-    ASSERT_EQ(aicpu_begin_native_invocation(6, reinterpret_cast<uint64_t>(&storage), 7), 0);
+    ASSERT_EQ(aicpu_begin_native_invocation(6, reinterpret_cast<uint64_t>(&storage)), 0);
     EXPECT_EQ(aicpu_finish_native_invocation(0, -67), 0);
     for (int i = 1; i < 5; ++i)
         EXPECT_EQ(aicpu_finish_native_invocation(i, 0), 0);
@@ -174,7 +176,7 @@ TEST(NativeInvocationEntry, ControlledEarlyReturnWithoutRuntimeHandoffStillRepor
 TEST(NativeInvocationEntry, MissingContributionNeverPublishesEvenWithRuntimeSuccess) {
     NativeInvocationResultStorage storage;
     run(storage, 0, true);
-    ASSERT_EQ(aicpu_begin_native_invocation(3, reinterpret_cast<uint64_t>(&storage), 7), 0);
+    ASSERT_EQ(aicpu_begin_native_invocation(3, reinterpret_cast<uint64_t>(&storage)), 0);
     RunTerminalPublisher publisher;
     publisher.take({DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None}, nullptr, 0);
     ASSERT_TRUE(publisher.handoff());
@@ -205,7 +207,7 @@ TEST(NativeInvocationEntry, MissingContributionNeverPublishesEvenWithRuntimeSucc
 
 TEST(NativeInvocationEntry, MalformedRuntimeTerminalCannotPublishSuccess) {
     NativeInvocationResultStorage storage;
-    ASSERT_EQ(aicpu_begin_native_invocation(2, reinterpret_cast<uint64_t>(&storage), 7), 0);
+    ASSERT_EQ(aicpu_begin_native_invocation(2, reinterpret_cast<uint64_t>(&storage)), 0);
     EXPECT_FALSE(aicpu_accept_runtime_terminal({DeviceRunVerdict::Ok, -3, DeviceRunCodeSource::ThreadRc}, nullptr, 0));
     EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
     EXPECT_EQ(aicpu_finish_native_invocation(1, 0), -1);
@@ -218,14 +220,14 @@ TEST(NativeInvocationEntry, HandoffDropsSuccessPayloadAndConsumesTheSnapshot) {
     const auto base = reinterpret_cast<uint64_t>(&storage);
     RunTerminalPublisher publisher;
     constexpr uint8_t payload[]{7, 7, 7};
-    ASSERT_EQ(aicpu_begin_native_invocation(1, base, 7), 0);
+    ASSERT_EQ(aicpu_begin_native_invocation(1, base), 0);
     publisher.take({DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None}, payload, sizeof(payload));
     ASSERT_TRUE(publisher.handoff());
     EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
     EXPECT_EQ(storage.result.payload_bytes, 0u);
     EXPECT_EQ(device_run_result_terminal(storage.result).state, DeviceRunTerminalState::Succeeded);
 
-    ASSERT_EQ(aicpu_begin_native_invocation(1, base, 7), 0);
+    ASSERT_EQ(aicpu_begin_native_invocation(1, base), 0);
     EXPECT_FALSE(publisher.handoff());
     EXPECT_EQ(aicpu_finish_native_invocation(0, 0), -1);
     EXPECT_EQ(device_run_result_terminal(storage.result).state, DeviceRunTerminalState::Undecided);
@@ -233,7 +235,7 @@ TEST(NativeInvocationEntry, HandoffDropsSuccessPayloadAndConsumesTheSnapshot) {
 
 TEST(NativeInvocationEntry, MissingOptionalPayloadKeepsTheRealFunctionalFailure) {
     NativeInvocationResultStorage storage;
-    ASSERT_EQ(aicpu_begin_native_invocation(1, reinterpret_cast<uint64_t>(&storage), 7), 0);
+    ASSERT_EQ(aicpu_begin_native_invocation(1, reinterpret_cast<uint64_t>(&storage)), 0);
     RunTerminalPublisher publisher;
     publisher.take(
         {DeviceRunVerdict::Error, -79, DeviceRunCodeSource::Header}, nullptr, DEVICE_RUN_RESULT_PAYLOAD_BYTES + 1
@@ -242,29 +244,6 @@ TEST(NativeInvocationEntry, MissingOptionalPayloadKeepsTheRealFunctionalFailure)
     EXPECT_EQ(aicpu_finish_native_invocation(0, 0), -79);
     EXPECT_EQ(device_run_result_terminal(storage.result).code, -79);
     EXPECT_EQ(storage.result.payload_bytes, 0u);
-}
-
-TEST(NativeInvocationEntry, InvalidPublicationBindingFailsSuccessButPreservesOriginalError) {
-    for (const int code : {0, -79}) {
-        NativeInvocationResultStorage storage;
-        ASSERT_EQ(aicpu_begin_native_invocation(1, reinterpret_cast<uint64_t>(&storage), 7), 0);
-        RunTerminalPublisher publisher;
-        publisher.take(
-            code == 0 ? RunTerminalSelection{DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None} :
-                        RunTerminalSelection{DeviceRunVerdict::Error, code, DeviceRunCodeSource::Header},
-            nullptr, 0
-        );
-        ASSERT_TRUE(publisher.handoff());
-        // Deliberately violate the binding contract, not a simulated DMA fault.
-        set_platform_run_result(0, 7);
-        EXPECT_EQ(aicpu_finish_native_invocation(0, 0), code == 0 ? -1 : code);
-        EXPECT_EQ(storage.result.verdict, static_cast<uint32_t>(DeviceRunVerdict::None));
-        EXPECT_EQ(
-            storage.evidence.read_after_exit().kind,
-            code == 0 ? NativeInvocationEvidence::Kind::PublicationFailed : NativeInvocationEvidence::Kind::Error
-        );
-    }
-    set_platform_run_result(0, 0);
 }
 
 TEST(NativeInvocationEntry, ObservedFailureDoesNotRepeatOnIndependentSuccess) {
@@ -282,8 +261,9 @@ TEST(NativeInvocationEntry, ObservedFailureDoesNotRepeatOnIndependentSuccess) {
 
 TEST(NativeInvocationEntry, SharedAdapterFinishesAfterWorkAndItsCleanup) {
     NativeInvocationResultStorage storage;
-    NativeInvocationEntry entry{1,     reinterpret_cast<uint64_t>(&storage), 7, aicpu_begin_native_invocation,
-                                [] {}, aicpu_finish_native_invocation};
+    NativeInvocationEntry entry{
+        1, reinterpret_cast<uint64_t>(&storage), aicpu_begin_native_invocation, [] {}, aicpu_finish_native_invocation
+    };
     ASSERT_EQ(NativeInvocationEntry::initialize(&entry), 0);
     bool cleaned = false;
     EXPECT_EQ(
@@ -316,7 +296,7 @@ TEST(NativeInvocationEntry, AttributableRejectionFinishesDiagnosticsOnceAfterCle
     } diagnostics;
     diagnostics = {};
 
-    NativeInvocationEntry entry{2, 0, 7, aicpu_begin_native_invocation, [] {}, aicpu_finish_native_invocation};
+    NativeInvocationEntry entry{2, 0, aicpu_begin_native_invocation, [] {}, aicpu_finish_native_invocation};
     entry.preflight_status = -79;
     entry.dfx_execution_control = 23;
     entry.dfx_recording_key = 53;

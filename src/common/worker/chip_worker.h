@@ -1055,20 +1055,17 @@ private:
     // can be accessed outside the lock during prepare, a lease or finalization.
     struct NativeRunEntry {
         NativeRunEntry(
-            ChipWorker &worker, uint32_t slot, uint64_t lease_generation, uint64_t epoch, uint64_t run = 0,
-            uint64_t dispatch = 0
+            ChipWorker &worker, uint32_t slot, uint64_t lease_generation, uint64_t run = 0, uint64_t dispatch = 0
         ) noexcept :
             owner(&worker),
             slot_id(slot),
             generation(lease_generation),
-            run_epoch(epoch),
             run_id(run),
             dispatch_id(dispatch) {}
 
         ChipWorker *const owner;
         const uint32_t slot_id;
         const uint64_t generation;
-        const uint64_t run_epoch;
         const uint64_t run_id;
         const uint64_t dispatch_id;
         RuntimeStorage storage;
@@ -1302,7 +1299,6 @@ public:
     explicit operator bool() const noexcept { return entry_ != nullptr; }
     uint32_t slot_id() const noexcept { return entry_ ? entry_->slot_id : 0; }
     uint64_t generation() const noexcept { return entry_ ? entry_->generation : 0; }
-    uint64_t run_epoch() const noexcept { return entry_ ? entry_->run_epoch : 0; }
     uint64_t run_id() const noexcept { return entry_ ? entry_->run_id : 0; }
     uint64_t dispatch_id() const noexcept { return entry_ ? entry_->dispatch_id : 0; }
 

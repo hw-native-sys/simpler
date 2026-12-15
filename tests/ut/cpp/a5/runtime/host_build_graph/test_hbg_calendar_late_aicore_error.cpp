@@ -108,14 +108,12 @@ public:
 
 namespace {
 
-constexpr uint64_t kEpoch = 0x5100'0000'0000'0007ULL;
-
 /** A finished calendar run: one participant, the audited path claimed, nothing failed. */
 class CalendarFinalizer : public ::testing::Test {
 protected:
-    void SetUp() override { begin_run(1, reinterpret_cast<uint64_t>(&result_storage), kEpoch); }
+    void SetUp() override { begin_run(1, reinterpret_cast<uint64_t>(&result_storage)); }
 
-    void begin_run(int32_t participants, uint64_t private_result, uint64_t epoch) {
+    void begin_run(int32_t participants, uint64_t private_result) {
         runtime.set_worker_count(8);
         runtime.set_gm_sm_ptr(&header_storage);
         runtime.publish_scheduler_bootstrap(
@@ -124,7 +122,7 @@ protected:
         );
         executor.aicpu_thread_num_ = participants;
         executor.normal_path_claims_.store(participants);
-        ASSERT_EQ(aicpu_begin_native_invocation(participants, private_result, epoch), 0);
+        ASSERT_EQ(aicpu_begin_native_invocation(participants, private_result), 0);
     }
 
     std::atomic<int32_t> &header() { return header_storage.sched_error_code; }
@@ -231,53 +229,69 @@ TEST_F(CalendarFinalizer, AnUnprovedStopCannotPublishTheSuccessItsParticipantsCl
 // sample still needs the terminal decision from all platform callbacks.
 class CalendarEagerSample : public CalendarFinalizer {
 protected:
-    void SetUp() override { begin_run(2, /*private_result=*/0, kEpoch); }
+    void SetUp() override { begin_run(2, /*private_result=*/0); }
 
-    void handoff_success(uint64_t requested_epoch) {
-        run_control.calendar_sample_epoch = requested_epoch;
+    void handoff_success(bool requested = true) {
+        if (requested) aicpu_arm_success_flag(&run_control.calendar_sample_complete);
         executor.snapshot_run_terminal(&runtime, /*cores_retired=*/true);
         executor.handoff_run_terminal();
     }
 };
 
-TEST_F(CalendarEagerSample, LastSuccessfulCallbackPublishesEpochWithoutPrivateResult) {
-    handoff_success(kEpoch);
-    EXPECT_EQ(run_control.calendar_sample_completed_epoch, 0u);
+TEST_F(CalendarEagerSample, LastSuccessfulCallbackConfirmsSampleWithoutPrivateResult) {
+    handoff_success();
+    EXPECT_EQ(run_control.calendar_sample_complete, 0u);
 
     EXPECT_EQ(aicpu_finish_native_invocation(1, 0), 0);
-    EXPECT_EQ(run_control.calendar_sample_completed_epoch, 0u);
+    EXPECT_EQ(run_control.calendar_sample_complete, 0u);
     EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
-    EXPECT_EQ(run_control.calendar_sample_completed_epoch, kEpoch);
+    EXPECT_EQ(run_control.calendar_sample_complete, 1u);
+}
+
+TEST_F(CalendarEagerSample, ReplayedSampleCannotInheritPreviousSuccess) {
+    handoff_success();
+    ASSERT_EQ(aicpu_finish_native_invocation(0, 0), 0);
+    ASSERT_EQ(aicpu_finish_native_invocation(1, 0), 0);
+    ASSERT_EQ(run_control.calendar_sample_complete, 1u);
+
+    begin_run(2, /*private_result=*/0);
+    handoff_success();
+    EXPECT_EQ(run_control.calendar_sample_complete, 0u);
+    EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
+    EXPECT_EQ(aicpu_finish_native_invocation(1, -57), -57);
+    EXPECT_EQ(run_control.calendar_sample_complete, 0u);
 }
 
 TEST_F(CalendarEagerSample, LatePlatformErrorPreventsPublishingSuccessfulRuntimeSample) {
-    handoff_success(kEpoch);
+    handoff_success();
     EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
-    EXPECT_EQ(run_control.calendar_sample_completed_epoch, 0u);
+    EXPECT_EQ(run_control.calendar_sample_complete, 0u);
 
     constexpr int32_t platform_error = -57;
     EXPECT_EQ(aicpu_finish_native_invocation(1, platform_error), platform_error);
-    EXPECT_EQ(run_control.calendar_sample_completed_epoch, 0u);
+    EXPECT_EQ(run_control.calendar_sample_complete, 0u);
 }
 
-TEST_F(CalendarEagerSample, StaleRequestCannotPublishTheCurrentEpoch) {
-    handoff_success(kEpoch - 1);
+TEST_F(CalendarEagerSample, UnrequestedSampleHasNoCompletion) {
+    handoff_success(false);
     EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
     EXPECT_EQ(aicpu_finish_native_invocation(1, 0), 0);
-    EXPECT_EQ(run_control.calendar_sample_completed_epoch, 0u);
+    EXPECT_EQ(run_control.calendar_sample_complete, 0u);
 }
 
-TEST_F(CalendarEagerSample, NextRunWithoutARequestLeavesPreviousCompletionUntouched) {
-    handoff_success(kEpoch);
+TEST_F(CalendarEagerSample, NextRunWithoutARequestCannotConfirmThePreviousSample) {
+    handoff_success();
     ASSERT_EQ(aicpu_finish_native_invocation(0, 0), 0);
     ASSERT_EQ(aicpu_finish_native_invocation(1, 0), 0);
-    ASSERT_EQ(run_control.calendar_sample_completed_epoch, kEpoch);
+    ASSERT_EQ(run_control.calendar_sample_complete, 1u);
 
-    begin_run(2, /*private_result=*/0, kEpoch + 1);
-    handoff_success(/*requested_epoch=*/0);
+    // The owner has consumed the first sample. A later invocation has no request.
+    run_control.calendar_sample_complete = 0;
+    begin_run(2, /*private_result=*/0);
+    handoff_success(false);
     EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
     EXPECT_EQ(aicpu_finish_native_invocation(1, 0), 0);
-    EXPECT_EQ(run_control.calendar_sample_completed_epoch, kEpoch);
+    EXPECT_EQ(run_control.calendar_sample_complete, 0u);
 }
 
 struct alignas(128) CalendarGraphMockImage {
@@ -332,8 +346,7 @@ TEST_F(CalendarFinalizer, GraphPrepareErrorSettlesOnlyWhenInitialized) {
     for (const bool initialized : {false, true}) {
         header().store(SIMPLER_ERROR_NONE);
         executor.reset_entry_state();
-        const uint64_t epoch = kEpoch + (initialized ? 2 : 1);
-        begin_run(1, reinterpret_cast<uint64_t>(&result_storage), epoch);
+        begin_run(1, reinterpret_cast<uint64_t>(&result_storage));
         CalendarGraphMockImage image{};
         uint32_t progress_word = 0;
         image.init(3, 1, &progress_word);
@@ -400,6 +413,8 @@ TEST_F(CalendarFinalizer, DelayedNonLeaderPastEarlyBootstrapTimeoutExitsWithoutP
     CalendarGraphMockImage image{};
     uint32_t progress_word = 0;
     image.init(kWorkers, 1, &progress_word);
+    image.control.calendar_sample_armed = 1;
+    image.control.calendar_sample_complete = 1;  // Prior execution of the same image.
 
     alignas(64) std::array<std::array<uint8_t, SIM_REG_TOTAL_SIZE>, kWorkers> core_regs{};
     std::array<uint64_t, PLATFORM_MAX_CORES> reg_ptrs{};
@@ -407,7 +422,7 @@ TEST_F(CalendarFinalizer, DelayedNonLeaderPastEarlyBootstrapTimeoutExitsWithoutP
         reg_ptrs[w] = reinterpret_cast<uint64_t>(core_regs[w].data());
     set_platform_regs(reinterpret_cast<uint64_t>(reg_ptrs.data()));
 
-    begin_run(/*participants=*/2, reinterpret_cast<uint64_t>(&result_storage), kEpoch + 9);
+    begin_run(/*participants=*/2, reinterpret_cast<uint64_t>(&result_storage));
     runtime.set_worker_count(kWorkers);
     runtime.dev.aicpu_thread_num = 2;
     lifecycle = 0;
@@ -499,6 +514,7 @@ TEST_F(CalendarFinalizer, DelayedNonLeaderPastEarlyBootstrapTimeoutExitsWithoutP
     leader.join();
     peer.join();
 
+    EXPECT_EQ(image.control.calendar_sample_complete, 0u);
     EXPECT_EQ(leader_rc, -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
     EXPECT_EQ(peer_rc, -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
     EXPECT_EQ(header().load(), SIMPLER_ERROR_SCHEDULER_TIMEOUT);
@@ -518,11 +534,12 @@ protected:
     }
 
     void run_non_last_timeout_case(bool with_urma) {
+        constexpr uint64_t kUrmaEpoch = 0x5100'0000'0000'0007ULL;
         HbgUrmaShutdownQueueFixture urma_queue;
 
-        begin_run(2, reinterpret_cast<uint64_t>(&result_storage), kEpoch);
+        begin_run(2, reinterpret_cast<uint64_t>(&result_storage));
         if (with_urma) {
-            urma_queue.init(kEpoch);
+            urma_queue.init(kUrmaEpoch);
             urma_queue.post();
             runtime.publish_scheduler_bootstrap(
                 SCHEDULER_RUNTIME_MODE_CALENDAR, HbgUrmaShutdownQueueFixture::address(&urma_queue.image.control),
@@ -606,7 +623,7 @@ protected:
         EXPECT_EQ(terminal.source, DeviceRunCodeSource::Header);
         if (with_urma) {
             EXPECT_EQ(urma_queue.image.control.urma_drain.state, UrmaDrainState::READY);
-            EXPECT_EQ(urma_queue.image.control.urma_drain.completed_epoch, kEpoch);
+            EXPECT_EQ(urma_queue.image.control.urma_drain.completed_epoch, kUrmaEpoch);
             EXPECT_EQ(urma_queue.sq_tail, 1u);
             EXPECT_EQ(urma_queue.cq_tail, 1u);
             EXPECT_EQ(urma_queue.cq_db, 1u);

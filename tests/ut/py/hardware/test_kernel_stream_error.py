@@ -988,7 +988,7 @@ def _probe_resident_timeout(device, failure, output, shape=(4, 2)):  # noqa: PLR
         )
     for scalar in (1, *shape, fixture["stall_ms"] if failure else 0):
         args.add_scalar(scalar)
-    descriptor = NativeRunDescriptor(generation=1, dispatch_id=1, run_epoch=1)
+    descriptor = NativeRunDescriptor(generation=1, dispatch_id=1)
     observed = _observe_resident_entry(
         lib,
         ctx,
@@ -1251,7 +1251,7 @@ def _probe(arch, runtime, error_origin, device, failure, output):
     args = ChipStorageTaskArgs()
     if device_tensor.value is not None:
         args.add_tensor(ChipTensor.make(device_tensor.value, (1,), DataType.INT32, address_space=AddressSpace.DEVICE))
-    descriptor = NativeRunDescriptor(generation=1, run_epoch=1)
+    descriptor = NativeRunDescriptor(generation=1)
     assert lib.simpler_prepare_run(ctx, run, 0, args.__ptr__(), ctypes.byref(config), ctypes.byref(descriptor)) == 0
     assert lib.simpler_launch_run_on_stream(ctx, run, caller, None) == 0
     # This is the first execution observer: neither native wait nor finalize ran.

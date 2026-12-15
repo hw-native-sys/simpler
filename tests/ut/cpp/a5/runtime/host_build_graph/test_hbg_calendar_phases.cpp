@@ -2992,7 +2992,7 @@ TEST(CalendarEvents, CohortTrainingPublishesOnlyAfterThreeValidSamples) {
         std::memcpy(dest, src, bytes);
         return 0;
     };
-    const HostApi api(nullptr, 0, 0, 1, &ops);
+    const HostApi api(nullptr, 0, 0, &ops);
     const auto train = [&](const std::array<uint64_t, 3> &costs, bool valid) {
         CalendarTraining sample;
         sample.cache = cache;
@@ -3053,7 +3053,7 @@ TEST(CalendarPhases, CohortBoundedAdmissionCompletes65CyclicKeysAndReclaimsStale
         std::memcpy(dest, src, bytes);
         return 0;
     };
-    const HostApi api(nullptr, 0, 0, 1, &ops);
+    const HostApi api(nullptr, 0, 0, &ops);
 
     const auto finish_key = [&](const CalendarKey &key) {
         CalendarTraining sample;
@@ -3145,7 +3145,7 @@ TEST(CalendarPhases, CohortPartitionedAdmissionPublishes513MixedPartitionCyclicK
         std::memcpy(dest, src, bytes);
         return 0;
     };
-    const HostApi api(nullptr, 0, 0, 1, &ops);
+    const HostApi api(nullptr, 0, 0, &ops);
 
     const auto finish_key = [&](const CalendarKey &key) {
         CalendarTraining sample;
@@ -3232,7 +3232,7 @@ TEST(CalendarPhases, CohortResettingKeysDoNotStarveStable65thKey) {
         std::memcpy(dest, src, bytes);
         return 0;
     };
-    const HostApi api(nullptr, 0, 0, 1, &ops);
+    const HostApi api(nullptr, 0, 0, &ops);
 
     const auto finish_key = [&](const CalendarKey &key, uint64_t group) {
         CalendarTraining sample;
@@ -3320,7 +3320,7 @@ TEST(CalendarPhases, CohortAlternatingTwoBatchesDoNotStarveDeferredStableKey) {
         std::memcpy(dest, src, bytes);
         return 0;
     };
-    const HostApi api(nullptr, 0, 0, 1, &ops);
+    const HostApi api(nullptr, 0, 0, &ops);
 
     const auto finish_key = [&](const CalendarKey &key, uint64_t group) {
         CalendarTraining sample;
@@ -3422,7 +3422,7 @@ TEST(CalendarPhases, CohortOneShotWaiterFloodDoesNotStarveRecurringStableKey) {
         std::memcpy(dest, src, bytes);
         return 0;
     };
-    const HostApi api(nullptr, 0, 0, 1, &ops);
+    const HostApi api(nullptr, 0, 0, &ops);
 
     const auto finish_key = [&](const CalendarKey &key, uint64_t group) {
         CalendarTraining sample;
@@ -3508,7 +3508,7 @@ TEST(CalendarPhases, CohortMixedOneShotAndRecurringTrafficDoesNotStarveStableKey
         std::memcpy(dest, src, bytes);
         return 0;
     };
-    const HostApi api(nullptr, 0, 0, 1, &ops);
+    const HostApi api(nullptr, 0, 0, &ops);
 
     // Verify both:
     // (1) exact mixed sequence: 64 initial keys + rounds of 512 one-shot keys
@@ -3613,7 +3613,7 @@ TEST(CalendarPhases, OuterTrainingEvictedDuringScoringDoesNotPublishOrphanPlan) 
         std::memcpy(dest, src, bytes);
         return 0;
     };
-    const HostApi api(nullptr, 0, 0, 1, &ops);
+    const HostApi api(nullptr, 0, 0, &ops);
 
     uint64_t stale_sig_id = 0;
     {

@@ -377,7 +377,6 @@ void seed_two_slots(ChipReadyQueue &queue, ChipReadyQueueSlot (&slots)[2]) {
 
 class HbgDispatchFailure : public SchedulerRetirement {
 protected:
-    static constexpr uint64_t epoch = 43;
     NativeInvocationResultStorage storage{};
     SharedMemoryHeader header{};
     SchedulerState scheduler{};
@@ -387,7 +386,7 @@ protected:
 
     void SetUp() override {
         SchedulerRetirement::SetUp();
-        ASSERT_EQ(aicpu_begin_native_invocation(3, reinterpret_cast<uint64_t>(&storage), epoch), 0);
+        ASSERT_EQ(aicpu_begin_native_invocation(3, reinterpret_cast<uint64_t>(&storage)), 0);
         handshake();
         runtime->set_gm_sm_ptr(&header);
         scheduler.sm_header = &header;
@@ -861,9 +860,8 @@ TEST_F(SchedulerRetirement, DeferredHandshakeRetirementFailureSurvivesSuccessful
 }
 
 TEST_F(SchedulerRetirement, GraphShellFailureStopsSchedulersAndPublishesHeaderError) {
-    constexpr uint64_t epoch = 42;
     NativeInvocationResultStorage storage{};
-    ASSERT_EQ(aicpu_begin_native_invocation(3, reinterpret_cast<uint64_t>(&storage), epoch), 0);
+    ASSERT_EQ(aicpu_begin_native_invocation(3, reinterpret_cast<uint64_t>(&storage)), 0);
     ASSERT_EQ(initialize(*context, runtime.get(), reinterpret_cast<uint64_t>(regs.data()), 0), 0);
     SchedulerContextTestPeer::assign(*context);
     handshake();

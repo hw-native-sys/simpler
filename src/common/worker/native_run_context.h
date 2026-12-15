@@ -62,7 +62,7 @@ struct NativeRunContext {
         descriptor(descriptor_in),
         banks(banks_in),
         host_api(
-            runner_in, descriptor_in.pipeline_slot, banks_in, descriptor_in.run_epoch, host_api_ops,
+            runner_in, descriptor_in.pipeline_slot, banks_in, host_api_ops,
             HostApi::DiagnosticConfig{static_cast<uint32_t>(config_in.enable_chip_swimlane), config_in.enable_pmu > 0},
             split_staging, feedback_mode, static_cast<CalendarPgoMode>(config_in.calendar_pgo_mode)
         ),
@@ -204,9 +204,7 @@ struct NativeRunContext {
     bool runner_claimed{false};
 
     NativeRunIdentity identity() const {
-        return NativeRunIdentity{
-            descriptor.run_epoch, descriptor.generation, descriptor.dispatch_id, descriptor.pipeline_slot
-        };
+        return NativeRunIdentity{descriptor.generation, descriptor.dispatch_id, descriptor.pipeline_slot};
     }
 
     /**

@@ -155,7 +155,6 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
     NativeInvocationEntry invocation{
         runtime->get_aicpu_launch_count(),
         args->run_result_data_base,
-        args->run_result_epoch,
         aicpu_begin_native_invocation,
         aicpu_reset_execution_entry,
         aicpu_finish_native_invocation,

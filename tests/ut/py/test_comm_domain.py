@@ -77,7 +77,7 @@ def test_rejected_collective_requires_owned_fault_and_strong_error(
     failure = (
         "chip_process dev=3: chip run: RuntimeError: chip run lane is poisoned: "
         "finalize_native_run failed with code 507018 "
-        "(run_id=1 slot=0 generation=1 dispatch_id=1 run_epoch=1)"
+        "(run_id=1 slot=0 generation=1 dispatch_id=1)"
     )
     fault = (
         "[mono_ns=123][T0x1][ERROR] copy_back_run_outputs_impl: [runtime_maker.cpp:1111] "

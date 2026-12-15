@@ -438,7 +438,6 @@ TEST_F(NativeAdmissionTest, CallbackExceptionUnwindsOuterOwnershipAndAllowsTheNe
     EXPECT_EQ(outer_runner.get_prepare_plan(1), nullptr);
     ASSERT_EQ(inner.prepare(), 0);
     ASSERT_EQ(simpler_finalize_run(&inner_runner, inner.storage), 0);
-    outer.descriptor.run_epoch = 21;
     ASSERT_EQ(outer.prepare(), 0);
     EXPECT_TRUE(outer_runner.holds(outer.workspace));
     EXPECT_EQ(outer_runner.workspace_live_consumers(), 1u);
@@ -545,7 +544,6 @@ TEST_F(NativeAdmissionTest, RealHbgCallbackAndOwnedInputsSurviveNativeParkExactl
     std::fill(candidate.bytes.begin(), candidate.bytes.end(), 0x42);
     runner.retire(0);
     control().ceiling = std::numeric_limits<size_t>::max();
-    candidate.descriptor.run_epoch = 21;
     auto resumed = std::async(std::launch::async, [&] {
         return candidate.prepare();
     });
@@ -1069,7 +1067,6 @@ TEST_F(NativeAdmissionTest, RealHbgCallbackSurvivesNativeParkAndAicpuSubmissionF
     EXPECT_EQ(runner.reservations(), 0u);
     runner.retire(0);
     control().ceiling = std::numeric_limits<size_t>::max();
-    candidate.descriptor.run_epoch = 21;
     ASSERT_EQ(candidate.prepare(), 0);
     EXPECT_EQ(simpler_launch_run(&runner, candidate.storage), -88);
     EXPECT_EQ(simpler_finalize_run(&runner, candidate.storage), -88);
@@ -1136,7 +1133,6 @@ TEST_F(NativeAdmissionTest, UnsupportedArgsDumpCannotReplaceLiveCarrierOrItsEpoc
     std::vector<unsigned char> before(get_runtime_size());
     std::memcpy(before.data(), live.storage, before.size());
     live.config.enable_dump_args = 1;
-    live.descriptor.run_epoch = 20;
     EXPECT_EQ(live.prepare(), PTO_RUNTIME_ERR_INTERNAL);
     EXPECT_EQ(std::memcmp(before.data(), live.storage, before.size()), 0);
     EXPECT_FALSE(live.consume_release());
@@ -1790,7 +1786,7 @@ TEST_F(NativeAdmissionTest, HbgPrerequisitesAndRtsImageAreDeliveredFromOwnedSnap
         ADD_FAILURE() << "unexpected synchronous image copy";
         return -4291;
     };
-    HostApi api(&runner, 0, 0, 0, &ops);
+    HostApi api(&runner, 0, 0, &ops);
     ASSERT_EQ(publish_run_image_impl(runtime.get(), &api), 0);
     first_source.fill(0xe1);
     second_source.fill(0xe2);
@@ -1837,7 +1833,7 @@ TEST_F(NativeAdmissionTest, SynchronousHbgBackendKeepsPrerequisiteAndImagePublic
     ops.copy_to_device = [](void *, void *target, const void *source, size_t bytes) {
         return rtMemcpy(target, bytes, source, bytes, RT_MEMCPY_HOST_TO_DEVICE);
     };
-    HostApi api(nullptr, 0, 0, 0, &ops);
+    HostApi api(nullptr, 0, 0, &ops);
     ASSERT_EQ(publish_run_image_impl(runtime.get(), &api), 0);
     ASSERT_EQ(control().uploads.size(), 3u);
     EXPECT_EQ(control().uploads[0].first, &first_target);
@@ -1914,7 +1910,6 @@ TEST_F(NativeAdmissionTest, PoisonedPrepareWithholdsCleanReleaseReceiptAndStopsA
                 ASSERT_EQ(attempt.prepare(), 0);
                 ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
 
-                ++attempt.descriptor.run_epoch;
                 runner.fail_with_unproven_dma = true;
                 EXPECT_EQ(attempt.prepare(), -4333);
                 EXPECT_EQ(runner.recovery_calls, 1);
@@ -1949,14 +1944,12 @@ TEST_F(NativeAdmissionTest, FailedHbgPublicationPreservesTheUnprovenBindingRelea
                 attempt.args.tensor(0).transfer = TensorTransfer::NONE;
                 ASSERT_EQ(attempt.prepare(), 0);
                 ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
-                ++attempt.descriptor.run_epoch;
                 const size_t uploads = control().uploads.size();
                 control().copy_rc = -4321;
                 ASSERT_EQ(attempt.prepare(), 0);
                 EXPECT_EQ(control().uploads.size(), uploads);
                 control().copy_rc = 0;
                 ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
-                ++attempt.descriptor.run_epoch;
                 set_binding_release_result(nullptr, -4324);
                 set_publication_result(nullptr, -4321);
                 EXPECT_EQ(attempt.prepare(), -4324);

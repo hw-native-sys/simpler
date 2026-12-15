@@ -118,7 +118,7 @@ def check(worker, buffers, tensors, base, cores, path, split, *, placements=None
     ends = [(e["task"], e["block"]) for e in events[1:] if e["kind"] == 5]
     assert sorted(starts) == sorted(ends) and len(starts) == len(set(starts))
     assert (path / "deps.json").is_file()
-    return events[0]["epoch"]
+    return events[0]["pe_start_ns"]
 
 
 def config_for(path):
@@ -134,7 +134,7 @@ def test_counter_graph_rebind_and_reuse(tmp_path, st_platform, split):
     try:
         worker.init()
         handle = worker.register(build_counter(st_platform))
-        epochs = []
+        starts_ns = []
         for repeat, base in enumerate((0, 17)):
             args, buffers, tensors = prepare(worker, base, split)
             for reuse in range(2):
@@ -143,7 +143,7 @@ def test_counter_graph_rebind_and_reuse(tmp_path, st_platform, split):
                         copy_to(worker, buffer, tensor)
                 path = tmp_path / f"{repeat}-{reuse}"
                 worker.run(handle, args, config_for(path))
-                epochs.append(check(worker, buffers, tensors, base, DEFAULT_CORES, path, split))
+                starts_ns.append(check(worker, buffers, tensors, base, DEFAULT_CORES, path, split))
             for buffer in buffers:
                 release_view(worker, buffer)
             # Clearing the case's placement cursors leaves the Worker's SRAM windows alive.
@@ -152,7 +152,7 @@ def test_counter_graph_rebind_and_reuse(tmp_path, st_platform, split):
             persisted = torch.empty_like(tensors[0])
             worker.copy_from(persisted, counter_address)
             torch.testing.assert_close(persisted, tensors[0])
-        assert len(set(epochs)) == 4
+        assert starts_ns[0] > 0 and starts_ns == sorted(starts_ns)
         worker.unregister(handle)
     finally:
         worker.close()

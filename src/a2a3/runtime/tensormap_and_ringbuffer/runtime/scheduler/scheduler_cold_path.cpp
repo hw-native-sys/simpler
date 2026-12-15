@@ -80,17 +80,14 @@ LoopAction SchedulerContext::handle_orchestrator_exit(
 }
 
 void SchedulerContext::poll_peer_cancellation(int32_t thread_idx, SharedMemoryHeader *header) {
-    const uint64_t result_base = get_platform_run_result_base();
-    if (result_base != 0) {
-        auto *storage = reinterpret_cast<NativeInvocationResultStorage *>(result_base);
-        cache_invalidate_range(&storage->peer_cancel_requested, sizeof(storage->peer_cancel_requested));
-        if (__atomic_load_n(&storage->peer_cancel_requested, __ATOMIC_ACQUIRE) != 0) {
-            latch_scheduler_error(header, thread_idx, SIMPLER_ERROR_PEER_RUN_FAILED);
-            const int32_t prior = header->sched_error_code.load(std::memory_order_acquire);
-            int32_t expected = SIMPLER_ERROR_NONE;
-            header->orch_error_code.compare_exchange_strong(expected, prior, std::memory_order_acq_rel);
-        }
-    }
+    const auto *flag = aicpu_peer_cancel_flag();
+    if (flag == nullptr) return;
+    cache_invalidate_range(flag, sizeof(*flag));
+    if (__atomic_load_n(flag, __ATOMIC_ACQUIRE) == 0) return;
+    latch_scheduler_error(header, thread_idx, SIMPLER_ERROR_PEER_RUN_FAILED);
+    const int32_t prior = header->sched_error_code.load(std::memory_order_acquire);
+    int32_t expected = SIMPLER_ERROR_NONE;
+    header->orch_error_code.compare_exchange_strong(expected, prior, std::memory_order_acq_rel);
 }
 
 LoopAction SchedulerContext::check_idle_fatal_error(int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime) {

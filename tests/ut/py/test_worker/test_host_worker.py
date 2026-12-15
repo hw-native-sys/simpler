@@ -1122,7 +1122,6 @@ class _FakeNativeRunImpl:
         token = SimpleNamespace(
             slot_id=slot,
             generation=int(generation),
-            run_epoch=slot + 1,
             accepted_addr=int(accepted_addr),
             accepted_value=int(accepted_value),
         )

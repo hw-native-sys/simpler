@@ -289,13 +289,13 @@ public:
                 return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL);
             }
             auto &region = active.prepared->result_storage.result;
-            const uint64_t epoch = active.prepared->identity.run_epoch;
+            const uint64_t dispatch = active.prepared->identity.dispatch_id;
             region.verdict = static_cast<uint32_t>(drain_rc == 0 ? DeviceRunVerdict::Ok : DeviceRunVerdict::Error);
             region.completion_code = drain_rc;
             if (drain_rc != 0) {
                 region.code_source = static_cast<uint32_t>(DeviceRunCodeSource::ThreadRc);
-                region.payload_bytes = sizeof(epoch);
-                std::memcpy(region.payload, &epoch, sizeof(epoch));
+                region.payload_bytes = sizeof(dispatch);
+                std::memcpy(region.payload, &dispatch, sizeof(dispatch));
             }
             if (clock_timing) device_phase_ns_[static_cast<int>(AicpuPhase::RunWall)] = 1000;
         }
@@ -369,7 +369,6 @@ struct PreparedRun {
         descriptor.run_id = 4100;
         descriptor.generation = 1;
         descriptor.dispatch_id = 2;
-        descriptor.run_epoch = 9100;
         descriptor.accepted_state = &accepted;
         descriptor.accepted_value = kAccepted;
         return simpler_prepare_run(
@@ -379,7 +378,6 @@ struct PreparedRun {
 
     int prepare_successor(RuntimeStorage &successor) {
         auto descriptor = state()->descriptor;
-        ++descriptor.run_epoch;
         ++descriptor.generation;
         ++descriptor.dispatch_id;
         CallConfig config{};
@@ -883,9 +881,9 @@ TEST(DiagnosticCapacityRefusalPhaseTest, RetiredResultsAndOutputSurviveTheSucces
             const void *payload = run.state()->host_api.run_result(&bytes);
             ASSERT_NE(payload, nullptr);
             ASSERT_EQ(bytes, sizeof(uint64_t));
-            uint64_t epoch = 0;
-            std::memcpy(&epoch, payload, sizeof(epoch));
-            EXPECT_EQ(epoch, 9100u);
+            uint64_t dispatch = 0;
+            std::memcpy(&dispatch, payload, sizeof(dispatch));
+            EXPECT_EQ(dispatch, 2u);
         }
         EXPECT_EQ(run.state()->runtime->tensor_leases().front().dev_ptr, backing);
         EXPECT_EQ(output.front(), 0x71);
@@ -1119,7 +1117,6 @@ void check_sim_finalize_prefix_allocation_failure(bool launched, bool delivery_e
     ++next.run_id;
     ++next.generation;
     ++next.dispatch_id;
-    ++next.run_epoch;
     ASSERT_EQ(simpler_prepare_run(&run.runner, successor.handle(), kCallableId, nullptr, &config, &next), 0);
     run.runner.refuse_for_capacity = false;
     ASSERT_EQ(simpler_launch_run(&run.runner, successor.handle()), 0);

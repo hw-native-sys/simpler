@@ -12,20 +12,22 @@ import json
 
 import pytest
 
-from simpler_setup.tools.wse.group_trace import generate_group_trace
+from simpler_setup.tools.wse.barrier_records import read_records
+from simpler_setup.tools.wse.capture_export import _join_local_chip_traces
+from simpler_setup.tools.wse.group_trace import append_barrier_events, generate_group_trace
 
 
-def recording(run=1):
+def recording(run=1, filename=None):
     identity = dict(
         owner_instance_id="0700000000000000",
         host_pid=1000,
+        barrier_file=filename or f"wse_barriers.run{run}.jsonl",
         run_id=run,
-        run_epoch=10 + run,
         endpoint_dispatch_id=run,
         pipeline_generation=run,
         pipeline_slot=0,
         chip_rank=0,
-        local_capture_index=run - 1,
+        local_capture_index=max(0, run - 1),
         task_slot=0,
         group_index=0,
         group_size=1,
@@ -73,7 +75,7 @@ def write(directory, header, rows, *, footer=True):
     records = [header, *rows]
     if footer:
         records.append(dict(record="footer", events=len(rows)))
-    path = directory / f"wse_barriers.run{header['run_id']}.jsonl"
+    path = directory / header["barrier_file"]
     path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
 
 
@@ -118,6 +120,47 @@ def test_shared_prefix_retains_separate_dispatches(tmp_path):
     assert trace["metadata"]["kernel_intervals"] == 4
     assert trace["metadata"]["barrier_rounds"] == 2
     assert {e["args"]["run_id"] for e in trace["traceEvents"] if e.get("cat") == "wse.kernel"} == {1, 2}
+
+
+def test_reused_direct_identity_keeps_barriers_in_their_own_file(tmp_path):
+    for suffix in ("a", "b"):
+        write(tmp_path, *recording(0, f"wse_barriers.{suffix}.jsonl"))
+    trace = generate_group_trace(tmp_path)
+    assert trace["metadata"]["status"] == "complete"
+    assert trace["metadata"]["dispatches"] == 2
+    assert trace["metadata"]["barrier_rounds"] == 2
+
+
+@pytest.mark.parametrize("selection", [{}, {"selected_tasks": [0]}, {"projected_tasks": [0]}])
+def test_merged_pe_traces_select_recordings_by_file_with_identical_start_times(tmp_path, selection):
+    paths = [tmp_path / "first.json", tmp_path / "second.json"]
+    for suffix in ("a", "b", "unrelated"):
+        write(tmp_path, *recording(0, f"wse_barriers.{suffix}.jsonl"))
+
+    def capture(suffix):
+        name = f"wse_barriers.{suffix}.jsonl"
+        metadata = {"timeline_origin_ns": 10, "pe_start_ns": 10, "barrier_files": [name], "chip_swimlane_level": 2}
+        events = []
+        for block, (core, pe) in enumerate(((2, 1), (6, 3))):
+            args = {"name": f"Core {core} / PE {pe}"}
+            events.append({"ph": "M", "name": "thread_name", "pid": 1, "tid": block, "args": args})
+            kernel = {"task": 0, "block_idx": block, "core_id": core, "pe_id": pe, "barrier_file": name}
+            events.append({"ph": "X", "cat": "wse.kernel", "ts": 0, "dur": 0.08, "args": kernel})
+        return {"metadata": metadata, "traceEvents": events}
+
+    trace = _join_local_chip_traces(paths, capture("a"), [capture("b")])
+    assert {e["args"]["recording_file"] for e in trace["traceEvents"] if e["ph"] == "X"} == {p.name for p in paths}
+    append_barrier_events(trace, tmp_path, {"capture_id": "capture", **selection})
+    evidence = trace["metadata"]["barrier_evidence"]
+    assert evidence["status"] == "complete"
+    assert evidence["dispatches"] == 2 and evidence["kernel_intervals"] == 4
+
+
+def test_missing_recording_does_not_fall_back_to_another_file(tmp_path):
+    write(tmp_path, *recording(0, "wse_barriers.other.jsonl"))
+    rows, headers, issues = read_records(tmp_path, barrier_files={"wse_barriers.missing.jsonl"})
+    assert not rows and not headers
+    assert [i["status"] for i in issues] == ["incomplete"]
 
 
 def test_wrong_dispatch_sidecar_cannot_supply_kernels(tmp_path):

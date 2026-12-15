@@ -1720,7 +1720,6 @@ class NativeRunDescriptor(ctypes.Structure):
         ("run_id", ctypes.c_uint64),
         ("generation", ctypes.c_uint64),
         ("dispatch_id", ctypes.c_uint64),
-        ("run_epoch", ctypes.c_uint64),
         ("accepted_state", ctypes.POINTER(ctypes.c_int32)),
         ("accepted_value", ctypes.c_int32),
         ("joinable_boundary", ctypes.c_uint32),
@@ -1891,7 +1890,7 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
         )
         assert lib.simpler_kernel_mode_prepare_callable(ctx, 0, image, len(image)) == 0
         _storage, run = _native_run_storage(lib)
-        descriptor = NativeRunDescriptor(generation=1, run_epoch=1)
+        descriptor = NativeRunDescriptor(generation=1)
 
         def prepare(args):
             return lib.simpler_prepare_run(ctx, run, 0, args.__ptr__(), ctypes.byref(config), ctypes.byref(descriptor))
@@ -1941,8 +1940,7 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
         receipt = (ctypes.c_uint64 * 3).from_address(run)
         release_magic = receipt[0]
         assert release_magic != 0 and receipt[1:] == [ctx, run]
-        for epoch in (1, 2):
-            descriptor.run_epoch = epoch
+        for _ in range(2):
             assert prepare(device_args) == 0
             prepared = True
             assert lib.finalize_device(ctx) != 0
@@ -1974,7 +1972,6 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
         host_value = ctypes.c_int32(11)
         host_args = arguments(ctypes.addressof(host_value), AddressSpace.HOST, TensorTransfer.NONE)
         for expected in (18, 25):
-            descriptor.run_epoch += 1
             rc = prepare(host_args)
             if runtime == "host_build_graph":
                 assert rc == 0
@@ -1994,7 +1991,6 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
             faults.set_binding_release_result(release_function, -4324)
             if runtime == "host_build_graph":
                 faults.set_publication_result(publication_function, -4321)
-            descriptor.run_epoch += 1
             release_unproven = True
             prepare_rc = prepare(device_args if runtime == "host_build_graph" else host_args)
             assert prepare_rc == -4324, prepare_rc

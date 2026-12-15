@@ -15,19 +15,19 @@
 #include "common/unified_log.h"
 #include "task_interface/kernel_error.h"
 
-inline void log_kernel_validation(const kernel_validation::Failure &failure, uint64_t epoch) {
+inline void log_kernel_validation(const kernel_validation::Failure &failure) {
     if (!is_kernel_error(failure.code)) return;
     if (failure.arg_index < 0) {
         LOG_ERROR(
-            "Kernel validation: code=%d task=0x%" PRIx64 " func=%d block=%d epoch=%" PRIu64, failure.code, failure.task,
-            failure.func, failure.block, epoch
+            "Kernel validation: code=%d task=0x%" PRIx64 " func=%d block=%d", failure.code, failure.task, failure.func,
+            failure.block
         );
         return;
     }
     LOG_ERROR(
         "Kernel validation: code=%d task=0x%" PRIx64 " func=%d block=%d arg=%d value=%" PRId64 " range=[%" PRId64
-        ",%" PRId64 ") epoch=%" PRIu64,
+        ",%" PRId64 ")",
         failure.code, failure.task, failure.func, failure.block, failure.arg_index, failure.value, failure.lower,
-        failure.upper, epoch
+        failure.upper
     );
 }

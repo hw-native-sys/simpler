@@ -46,8 +46,8 @@ so the host validates their publication together.
 Program execution retains its structured result record. Kernel execution
 requests that record when any diagnostic in its own `CallConfig` is enabled;
 DFX-off eager and captured Kernel calls have no private record. A zero
-result address disables private publication. The launch packet
-still carries a nonzero stamp for entry checks and Calendar feedback.
+result address disables private publication. AICPU binds each invocation
+when its entry gate admits the callback group.
 Required terminal handoff, signed callback errors and explicit RTS observation
 remain part of execution without a private record.
 
@@ -846,6 +846,8 @@ storage last-use dependency, not a check of the predecessor's semantic result.
 3. Commit the reference once the wait is attempted, including an API error that
    does not prove refusal. A reservation may be revoked only before submission.
 4. Release the reference exactly once, after its own CPU proof event is observed.
+   If the successor retires first it checks this event itself. Its descriptor
+   can then be reused while the predecessor still awaits host retirement.
    An unproved CPU cross-run wait survives generic predecessor-pair quiescence;
    without actual stream provenance that fallback cannot establish consumption.
    Unknown completion retains the reference and refuses unsafe reuse/release.
@@ -854,36 +856,21 @@ A verified device reset can invalidate device references. Terminal quarantine
 instead retains backing with unknown use and stops admission. Neither makes an
 ordinary event or successful pair sync a cross-run retirement proof.
 
-A reference *is* a count, and there is exactly one way to get a count wrong:
-decrement one that is not yours. Every rule below closes one route to that.
+The fence records whether its AICPU event covers both kernels under the same
+lock as the event record. Rearming clears that fact. A slot number, dispatch
+ID or lease generation can repeat and cannot prove that the wait was queued.
 
-- **The token moves, never copies, and a move empties the source.** Two tokens
-  naming one reference would each be releasable, and the second release would
-  consume some other live wait's count. Move assignment is deleted rather than
-  allowed to overwrite — and so silently drop — a live destination token.
-- **The token carries the fence and the arming it was minted against, and every
-  mutation re-checks both.** The counters are per boundary role, so a token
-  offered to the wrong fence, or to the right fence after it re-armed for a
-  later run, would otherwise decrement whichever counter happened to share its
-  two roles. Both are refused.
-- **A fence holding any reservation or committed reference refuses `arm`,
-  `record`, `retire` and `release`.** The first three keep it from re-recording
-  an event a queued wait still names; `release` is the last place the event
-  could be destroyed under one, so it is guarded rather than trusted, and leaves
-  handles and counters intact for a caller that has since released.
-- **Only a verified reset may drop a count without a per-stream proof, and it
-  does so wholesale.** `abandon()` invalidates the generation and its counts
-  together. Tokens still held against it then name counters that are gone, and
-  `discard_stale_wait_reference` is how their holders drop them. Only the fence
-  that minted a token may judge it stale, and it refuses two cases rather than
-  one: a token it still recognises is current, so emptying it would leak the
-  count it holds; and a token *another* fence minted is not stale here either —
-  emptying it would strand the count over there, leaving that fence blocked from
-  retiring with no token left to release it. "Not mine" and "no longer live" are
-  different questions.
-- **`NotStarted` kernels do not imply no reference.** A run whose own kernels
-  never launched can still have queued a wait, and that reference has to be
-  released rather than assumed away.
+Each event owns its wait counters. The fence allocates them when it creates
+the event and reuses them on ordinary launches. A move-only wait reference
+retains these counters until the wait is discharged. Recording over the
+event, rearming the fence, retiring it or releasing its events requires that
+all affected references have been discharged. A wait can exist even if the
+successor never submitted its own kernels.
+
+After a verified reset, `abandon()` detaches the old counters. A stale token
+still holds those counters, so it cannot decrement the counters of a new
+event even with identical launch metadata. Only the original fence may
+discard the detached reference. It refuses to discard a live reference.
 
 ## Where this lives
 
@@ -941,15 +928,14 @@ A replaced image or generation remains an error, not a retryable refusal.
 ## Borrowed TMR eager invocation ownership
 
 Borrowed TMR eager calls use the existing native-run lane, caller ordering and
-completion fence. Their launch package carries a 40-byte invocation header,
-the device Runtime address and nonzero run epoch, followed by DEVICE Tensor
-descriptors and scalar values. The callable occupancy generation is allocated
+completion fence. Their launch package carries the common header, the
+Runtime descriptor, DEVICE Tensor descriptors and scalar values. The callable occupancy generation is allocated
 by the runner's registry and recorded independently by AICPU registration.
 ID reuse gets a new generation.
 
 The Host packet is a snapshot of the prepared Runtime image. It survives until
 RTS copies the launch package. AICPU checks framing, registered counts and
-generation, the run binding and Tensor geometry before materializing argument
+generation, payload bounds and Tensor geometry before materializing argument
 storage owned by the executor. Orchestration borrows that storage through the
 same completion and teardown path as a program call; cleanup drops the
 orchestration view before clearing the storage.

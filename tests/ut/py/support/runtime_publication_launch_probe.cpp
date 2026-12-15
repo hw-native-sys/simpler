@@ -31,7 +31,6 @@ prepare_test_packet(KernelArgsHelper &helper, Runtime &runtime, MemoryAllocator 
         if (rc != 0) return rc;
     }
     if (runtime.get_active_callable_id() < 0) runtime.set_active_callable_id(0);
-    if (helper.args.run_result_epoch == 0) helper.args.run_result_epoch = 1;
     const int rc = helper.prepare_runtime_args(runtime, allocator, slot);
     if (rc != 0) return rc;
     const auto plan = runtime_launch_entry_args_plan(runtime);
@@ -85,7 +84,7 @@ int main() {
     runtime.dev.shared_state_addr = reinterpret_cast<uint64_t>(&runtime.host_shared_state_);
     MemoryAllocator allocator;
     SlotPersistentArgs slot;
-    NativeRunIdentity id{1, 1, 1, 0};
+    NativeRunIdentity id{1, 1, 0};
     int stream_token = 0;
     // Unprepared, prepared then released, failed publish, published then released.
     for (int arm = 0; arm != 4; ++arm) {

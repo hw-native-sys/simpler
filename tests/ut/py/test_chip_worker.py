@@ -1540,9 +1540,7 @@ class TestWorkerNativeChip:
                 f"facts={facts}"
             )
             assert "507018" in outcomes["second"]
-            original_identity = re.search(
-                r"\(run_id=1 slot=0 generation=1 dispatch_id=1 run_epoch=[1-9]\d*\)", outcomes["first"]
-            )
+            original_identity = re.search(r"\(run_id=1 slot=0 generation=1 dispatch_id=1\)", outcomes["first"])
             assert original_identity is not None
             assert original_identity.group() in outcomes["second"]
         finally:

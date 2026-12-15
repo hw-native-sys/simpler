@@ -550,11 +550,11 @@ public:
         return true;
     }
 
-    PreparedExecution prepare_dump_run(uint64_t native_epoch, const std::string &prefix) {
+    PreparedExecution prepare_dump_run(const std::string &prefix) {
         CallConfig config;
         config.enable_dump_args = true;
         std::snprintf(config.output_prefix, sizeof(config.output_prefix), "%s", prefix.c_str());
-        return PreparedExecution(NativeRunIdentity{native_epoch}, runtime_, config, 0);
+        return PreparedExecution(NativeRunIdentity{}, runtime_, config, 0);
     }
 
     int start_failed_run(PreparedExecution &prepared, DiagnosticAdmission *admission = nullptr) {
@@ -622,7 +622,7 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AFailedTeardownThatProvedTheStop
     SettlementRunner runner;
     ASSERT_TRUE(runner.stand_up());
 
-    auto first = runner.prepare_dump_run(kFirstRun, root.prefix(kFirstRun));
+    auto first = runner.prepare_dump_run(root.prefix(kFirstRun));
     ASSERT_EQ(runner.start_failed_run(first), 0);
     ASSERT_NE(runner.dump_bank_of(first), 0u) << "the admitted run was given no terminal bank";
 
@@ -643,7 +643,7 @@ TEST(RunTerminalStopSettlementThroughTheRunner, CompletionCannotReplaceAJoin) {
     OutputRoot root("runner-missing-join");
     SettlementRunner runner;
     ASSERT_TRUE(runner.stand_up());
-    auto run = runner.prepare_dump_run(kFirstRun, root.prefix(kFirstRun));
+    auto run = runner.prepare_dump_run(root.prefix(kFirstRun));
     ASSERT_EQ(runner.start_failed_run(run), 0);
     const auto held = runner.dump_bank_of(run);
     ASSERT_NE(held, 0u);
@@ -664,7 +664,7 @@ TEST(RunTerminalStopSettlementThroughTheRunner, TheStopRunsBeforeTheSettlementAn
     SettlementRunner runner;
     ASSERT_TRUE(runner.stand_up());
 
-    auto first = runner.prepare_dump_run(kFirstRun, root.prefix(kFirstRun));
+    auto first = runner.prepare_dump_run(root.prefix(kFirstRun));
     ASSERT_EQ(runner.start_failed_run(first), 0);
     const uint64_t held = runner.dump_bank_of(first);
     ASSERT_NE(held, 0u);
@@ -682,7 +682,7 @@ TEST(RunTerminalStopSettlementThroughTheRunner, TheStopRunsBeforeTheSettlementAn
     EXPECT_TRUE(bank_still_held_during_stop) << "the bank was settled before its producers were stopped";
     EXPECT_FALSE(proof_raised_during_stop) << "the proof was raised before the stop had returned";
     EXPECT_TRUE(first.producers_stopped()) << "a completed stop left no proof";
-    auto second = runner.prepare_dump_run(kFirstRun, root.prefix(kSecondRun));
+    auto second = runner.prepare_dump_run(root.prefix(kSecondRun));
     EXPECT_FALSE(second.producers_stopped()) << "one run's stop answered for another";
 
     EXPECT_EQ(runner.settle_failed_run(first), 0);
@@ -699,7 +699,7 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AStopThatThrewLeavesNoProofAndWi
     SettlementRunner runner;
     ASSERT_TRUE(runner.stand_up());
 
-    auto second = runner.prepare_dump_run(kSecondRun, root.prefix(kSecondRun));
+    auto second = runner.prepare_dump_run(root.prefix(kSecondRun));
     ASSERT_EQ(runner.start_failed_run(second), 0);
     const uint64_t held = runner.dump_bank_of(second);
     ASSERT_NE(held, 0u);
@@ -731,7 +731,7 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AReturnedBankIsTheNextRunsAndAWi
     SettlementRunner runner;
     ASSERT_TRUE(runner.stand_up());
 
-    auto first = runner.prepare_dump_run(kFirstRun, root.prefix(kFirstRun));
+    auto first = runner.prepare_dump_run(root.prefix(kFirstRun));
     ASSERT_EQ(runner.start_failed_run(first), 0);
     const uint64_t returned = runner.dump_bank_of(first);
     ASSERT_NE(returned, 0u) << "the admitted run was given no terminal bank";
@@ -739,7 +739,7 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AReturnedBankIsTheNextRunsAndAWi
     ASSERT_EQ(runner.settle_failed_run(first), 0);
     EXPECT_EQ(runner.dump_banks_in_use(), 0u) << "a stopped failed run kept its bank";
 
-    auto second = runner.prepare_dump_run(kSecondRun, root.prefix(kSecondRun));
+    auto second = runner.prepare_dump_run(root.prefix(kSecondRun));
     ASSERT_EQ(runner.start_failed_run(second), 0);
     // The storage really came back: this run holds the very bank the first one
     // returned, which a pool that merely stopped counting it would not give.
@@ -764,18 +764,18 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AdmissionAfterTheseTwoRunsIsRefu
     SettlementRunner runner;
     ASSERT_TRUE(runner.stand_up());
 
-    auto first = runner.prepare_dump_run(kFirstRun, root.prefix(kFirstRun));
+    auto first = runner.prepare_dump_run(root.prefix(kFirstRun));
     ASSERT_EQ(runner.start_failed_run(first), 0);
     first.stop_run_producers([] {});
     ASSERT_EQ(runner.settle_failed_run(first), 0);
 
-    auto second = runner.prepare_dump_run(kSecondRun, root.prefix(kSecondRun));
+    auto second = runner.prepare_dump_run(root.prefix(kSecondRun));
     ASSERT_EQ(runner.start_failed_run(second), 0);
     ASSERT_EQ(runner.settle_failed_run(second), 0);
     ASSERT_EQ(runner.dump_banks_in_use(), 1u);
 
     SettlementRunner::DiagnosticAdmission admission;
-    auto third = runner.prepare_dump_run(kForeignRun, root.prefix(kForeignRun));
+    auto third = runner.prepare_dump_run(root.prefix(kForeignRun));
     EXPECT_NE(runner.start_failed_run(third, &admission), 0);
     EXPECT_EQ(admission.refusal, simpler::dfx::runs::AdmissionRefusal::Capacity)
         << "a refusal for want of an output slot was reported as this owner being unusable";
@@ -794,7 +794,7 @@ TEST(RunTerminalStopSettlementThroughTheRunner, AFailedTeardownWithoutTheProofWi
     SettlementRunner runner;
     ASSERT_TRUE(runner.stand_up());
 
-    auto second = runner.prepare_dump_run(kSecondRun, root.prefix(kSecondRun));
+    auto second = runner.prepare_dump_run(root.prefix(kSecondRun));
     ASSERT_EQ(runner.start_failed_run(second), 0);
     const uint64_t held = runner.dump_bank_of(second);
     ASSERT_NE(held, 0u);

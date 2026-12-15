@@ -115,7 +115,6 @@ TEST(ChipSwimlaneAicoreAccountingTest, ReplaysPublishDistinctEndsWithTheirReadyB
 
     const uint64_t recording_key = DFX_RECORDING_KEY_TAG | 3100;
     DfxExecutionEndQueue queue{};
-    const uint64_t native_epoch = 3080;
     const uint64_t first_slot = DFX_EXECUTION_END_CAPACITY - 1;
     queue.head = first_slot;
     queue.tail = first_slot;
@@ -127,7 +126,6 @@ TEST(ChipSwimlaneAicoreAccountingTest, ReplaysPublishDistinctEndsWithTheirReadyB
         dfx_feature_bit(DfxExecutionFeature::ChipSwimlane) | dfx_feature_bit(DfxExecutionFeature::ArgsDump);
     const int cores[] = {0};
     for (uint64_t offset = 0; offset < 2; ++offset) {
-        set_platform_run_result(0, native_epoch + offset);
         set_chip_swimlane_enabled(true);
         set_chip_swimlane_recorded_window(true);
         const int reserved = configure_dfx_execution_aicpu(reinterpret_cast<uint64_t>(&queue), recording_key, features);
@@ -187,13 +185,12 @@ TEST(ChipSwimlaneAicoreAccountingTest, ReplaysPublishDistinctEndsWithTheirReadyB
     collector.finalize(nullptr, aicore_test_free);
 }
 
-TEST(ChipSwimlaneAicoreAccountingTest, MissingRecordingKeyFailsEvenWithNativeEpoch) {
+TEST(ChipSwimlaneAicoreAccountingTest, MissingRecordingKeyFails) {
     ChipSwimlaneCollector collector;
     ASSERT_EQ(init_collector(collector, 1), 0);
     void *shm = collector.get_chip_swimlane_setup_device_ptr();
     DfxExecutionEndQueue queue{};
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
-    set_platform_run_result(0, 3070);
     set_chip_swimlane_enabled(true);
     EXPECT_NE(
         configure_dfx_execution_aicpu(

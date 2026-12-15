@@ -2422,7 +2422,7 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveDeviceEndsReleaseBuffersAndKeepEmptyExecu
     RetainedRunsFixture fx("recorded-device-ends", 1, 1, 0, ChipSwimlaneLevel::SCHEDULE_TIMING, true);
     fx.collector.configure_retained_runs(false, simpler::dfx::runs::kDefaultBudgetBytes);
     const int cores[] = {0};
-    constexpr uint64_t kRuntimeEpoch = 52100;
+    constexpr uint64_t kUnregisteredKey = 52100;
     simpler::dfx::ExecutionCoordinator execution_service;
     ASSERT_TRUE(execution_service.start(nullptr, {}, {}, retained_thread_factory));
     const uint32_t features = dfx_feature_bit(DfxExecutionFeature::ChipSwimlane);
@@ -2434,7 +2434,7 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveDeviceEndsReleaseBuffersAndKeepEmptyExecu
         }
     ));
     ASSERT_NE(recording_key, 0u);
-    ASSERT_NE(recording_key, kRuntimeEpoch);
+    ASSERT_NE(recording_key, kUnregisteredKey);
     EXPECT_NE(execution_service.allocate_recording_key(), recording_key);
     ChipSwimlaneCollector::RunExport metadata;
     metadata.output_prefix = fx.dir.str();
@@ -2448,10 +2448,10 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveDeviceEndsReleaseBuffersAndKeepEmptyExecu
     metadata.host_phase_submitted_tasks = 1;
     metadata.host_phase_total_records = 1;
     const simpler::dfx::RecordingOutput output(fx.dir.path());
-    EXPECT_FALSE(fx.collector.begin_recorded_window(kRuntimeEpoch, metadata));
+    EXPECT_FALSE(fx.collector.begin_recorded_window(kUnregisteredKey, metadata));
     ASSERT_TRUE(fx.collector.begin_recorded_window(recording_key, metadata, nullptr, 0, nullptr, nullptr, output));
     EXPECT_TRUE(fs::is_empty(fx.dir.path()));
-    EXPECT_FALSE(fx.collector.recorded_window_open(kRuntimeEpoch));
+    EXPECT_FALSE(fx.collector.recorded_window_open(kUnregisteredKey));
     set_chip_swimlane_enabled(true);
     set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(fx.shm()));
     set_platform_chip_swimlane_aicore_rotation_table(0);
@@ -2473,7 +2473,6 @@ TEST(ChipSwimlaneRetainedRunsTest, LiveDeviceEndsReleaseBuffersAndKeepEmptyExecu
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
         ASSERT_TRUE(ready());
-        set_platform_run_result(0, kRuntimeEpoch + execution);
         set_chip_swimlane_recorded_window(true);
         const int started = simpler::dfx::device_execution::begin(
             reinterpret_cast<uint64_t>(execution_service.device_pointer()), recording_key, features
@@ -2711,7 +2710,6 @@ static void check_program_execution_output(bool retain) {
     set_platform_chip_swimlane_aicore_rotation_table(0);
     set_chip_swimlane_recorded_window(false);
     for (size_t i = 0; i < std::size(keys); ++i) {
-        set_platform_run_result(0, 1000 + i);
         const int bank = fx.collector.acquire_run_terminal_bank(keys[i]);
         ASSERT_GE(bank, 0);
         set_platform_chip_swimlane_run_terminal_bank(

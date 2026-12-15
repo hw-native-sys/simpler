@@ -19,16 +19,16 @@
 static atomic_int entered_fd = -1;
 static int release_fd;
 
-void gate_calendar_epoch_read(int entered, int release) {
+void gate_calendar_completion_read(int entered, int release) {
     release_fd = release;
     atomic_store(&entered_fd, entered);
 }
 
-// This isolated probe has one 8-byte D2H transfer: the cold sample's completed epoch.
+// This isolated probe has one 4-byte D2H transfer for the cold sample's completion flag.
 int rtMemcpy(void *dst, size_t capacity, const void *src, size_t bytes, int kind) {
     int fd = -1;
     char token = 0;
-    if (kind == 2 && bytes == sizeof(uint64_t) && capacity == bytes) {
+    if (kind == 2 && bytes == sizeof(uint32_t) && capacity == bytes) {
         fd = atomic_exchange(&entered_fd, -1);
         if (fd >= 0) {
             struct pollfd gate = {release_fd, POLLIN, 0};

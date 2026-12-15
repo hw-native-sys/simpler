@@ -198,15 +198,8 @@ extern "C" int joined_native_launch_supported_impl(void) {
 }
 
 extern "C" int joined_diagnostic_launch_supported_impl(void) {
-    // Every diagnostic producer this runtime admits can hold two runs open.
-    // Argument dumping is admitted only on the AICore-scheduler route.
-    // Every producer stamps the run epoch its AICPU op
-    // was launched with onto the buffer it publishes, and settles that run's
-    // own accounting into the terminal bank its pipeline slot reserves, so the
-    // host tells the two apart by identity rather than by arrival order.
-    //
-    // AicoreLifecycle initializes and settles each run's diagnostics across
-    // its init and shutdown partitions.
+    // Each recording owns a terminal bank through collection. Argument
+    // dumping is available only on the AICore scheduler route.
     return 1;
 }
 

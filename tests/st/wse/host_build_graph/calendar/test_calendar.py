@@ -72,7 +72,7 @@ def run_graph(worker, handle, path, instances, *, graph_variant=None, first_core
 
 def assert_calendar_matches_dispatch(path, header, events):
     calendar = json.loads((path / "calendar.json").read_text())
-    assert calendar["epoch"] == header["epoch"]
+    assert calendar["pe_start_ns"] == header["pe_start_ns"]
     assert len(calendar["cores"]) == header["core_count"]
     executions = sorted((e for e in events if e["kind"] in (16, 17)), key=lambda e: e["seq"])
     for core, queues in enumerate(calendar["pes"]):
@@ -109,7 +109,7 @@ def test_native_graph_one_to_many_to_one(tmp_path, st_platform):
     try:
         worker.init()
         handle = worker.register(build_graph(st_platform))
-        epochs = []
+        starts_ns = []
         for repeat in range(2):
             instances = []
             for instance in range(2):
@@ -129,8 +129,8 @@ def test_native_graph_one_to_many_to_one(tmp_path, st_platform):
             assert len(shells) == 2
             boundary_ids = [{arg["tensor_id"] for arg in shell["args"]} for shell in shells]
             assert len(boundary_ids[0]) == len(boundary_ids[1]) == 5 and boundary_ids[0].isdisjoint(boundary_ids[1])
-            epochs.append(header["epoch"])
-        assert epochs[0] != epochs[1]
+            starts_ns.append(header["pe_start_ns"])
+        assert 0 < starts_ns[0] <= starts_ns[1]
         worker.unregister(handle)
     finally:
         worker.close()
@@ -258,7 +258,7 @@ def test_pe_calendar_matches_kernel_identity_and_waits(tmp_path, st_platform, st
         (3, 0, 2, 3, [1]),
     ]
     header, *events = map(json.loads, (tmp_path / "wse_events.jsonl").read_text().splitlines())
-    assert calendar["epoch"] == header["epoch"]
+    assert calendar["pe_start_ns"] == header["pe_start_ns"]
     completed = {e["task"]: e["seq"] for e in events if e["kind"] == TASK_DONE}
     starts = [e for e in events if e["kind"] == 16]
     actual = [(e["task"], e["block"], e["core"], e["pe"]) for e in starts]

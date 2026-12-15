@@ -115,7 +115,6 @@ TEST(SimRegionBanks, PrepareRoutesEachRegionFromTheContract) {
         NativeRunDescriptor descriptor{};
         descriptor.pipeline_slot = 1;
         descriptor.arena_bank = pipeline_resource_banks_for_slot(contract, 1).heap;
-        descriptor.run_epoch = shape + 1;
         ASSERT_EQ(simpler_prepare_run(&runner, storage.handle(), kCallableId, nullptr, &config, &descriptor), 0);
         const auto *state = static_cast<const NativeRunContext<SimDeviceRunnerBase> *>(storage.handle());
         const RegionBanks expected[] = {{0, 0, 1}, {0, 1, 1}, {1, 0, 0}};
@@ -142,7 +141,6 @@ TEST(SimRegionBanksTest, InvalidCalendarPgoModeRejectedAndContextRemainsReusable
     NativeRunDescriptor descriptor{};
     descriptor.pipeline_slot = 0;
     descriptor.arena_bank = 0;
-    descriptor.run_epoch = 1;
     for (int32_t invalid : {-1, 3, 99}) {
         CallConfig bad{};
         bad.calendar_pgo_mode = invalid;

@@ -39,7 +39,6 @@ alignas(64) std::array<uint8_t, 0x10000> registers{};
 std::atomic<bool> reject_binding{false};
 std::atomic<int> finishes{0};
 std::atomic<bool> retired{false};
-constexpr uint64_t result_epoch = 42;
 bool expire_immediately = false;
 int32_t finish(int32_t index, int32_t rc, void (*finish_dfx)(int32_t)) {
     if (finishes.fetch_add(1) == 2 && !retired.load()) std::_Exit(20);
@@ -76,7 +75,6 @@ void rejected_launch(uint32_t mode, bool valid_base = true, bool reject_payload 
     header.runtime_descriptor_bytes = RUNTIME_LAUNCH_DESCRIPTOR_BYTES;
     header.runtime_section = {LAUNCH_ENVELOPE_HEADER_BYTES, static_cast<uint32_t>(packet.size())};
     header.run_result_data_base = reinterpret_cast<uint64_t>(&result);
-    header.run_result_epoch = result_epoch;
     header.regs = reinterpret_cast<uint64_t>(regs.data());
     runtime->set_aicpu_launch_count(3);
     runtime->set_aicpu_allowed_cpu_count(1);
@@ -110,7 +108,7 @@ void rejected_launch(uint32_t mode, bool valid_base = true, bool reject_payload 
                         std::_Exit(28);
                 }
                 NativeInvocationEntry invocation{
-                    3, reinterpret_cast<uint64_t>(&result), result_epoch, aicpu_begin_native_invocation, [] {}, finish
+                    3, reinterpret_cast<uint64_t>(&result), aicpu_begin_native_invocation, [] {}, finish
                 };
                 invocation.preflight_status = reject_payload ? -1 : 0;
                 const auto gate = platform_aicpu_entry_gate_filter(allowed, 1, 3, invocation.initializer());
@@ -213,7 +211,6 @@ TEST(AbortAicoreStartup, RejectionControlNeedsValidFramingAndStartupBinding) {
     auto &header = *reinterpret_cast<KernelArgs *>(packet.data());
     header.runtime_descriptor_bytes = RUNTIME_LAUNCH_DESCRIPTOR_BYTES;
     header.runtime_section = {LAUNCH_ENVELOPE_HEADER_BYTES, static_cast<uint32_t>(packet.size())};
-    header.run_result_epoch = result_epoch;
     std::array<uint64_t, PLATFORM_MAX_CORES> regs{};
     header.regs = reinterpret_cast<uint64_t>(regs.data());
     auto refresh = [&] {

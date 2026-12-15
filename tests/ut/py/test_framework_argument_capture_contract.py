@@ -292,8 +292,7 @@ def transport(consumer, monkeypatch, tmp_path):
                 _seed(Path(cfg.output_prefix), index, cfg.enable_dump_args, materialized=geometry)
             status = -1004 if state.defect == "wrong_status" else -1001
             message = (
-                f"prepare_native_run failed with code {status} "
-                f"(run_id=0 slot=0 generation={index + 1} dispatch_id=0 run_epoch={index + 1})"
+                f"prepare_native_run failed with code {status} (run_id=0 slot=0 generation={index + 1} dispatch_id=0)"
             )
             if state.defect == "wrong_reason":
                 message = "another refusal with code -1001"

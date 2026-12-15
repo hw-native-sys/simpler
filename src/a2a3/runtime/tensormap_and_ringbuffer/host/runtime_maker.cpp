@@ -148,16 +148,8 @@ extern "C" int peer_cancel_supported_impl(void) { return 1; }
 extern "C" int joined_native_launch_supported_impl(void) { return 1; }
 
 extern "C" int joined_diagnostic_launch_supported_impl(void) {
-    // The five device owners can hold two runs open on this runtime. Every
-    // producer stamps the run epoch its AICPU op was launched with onto the
-    // buffer it publishes, and settles that run's own accounting into the
-    // terminal bank its pipeline slot reserves, so the host tells the two
-    // apart by identity rather than by arrival order.
-    //
-    // The ordering above is what makes that sufficient here: a successor's
-    // AICPU op cannot begin before its predecessor's has returned, so the two
-    // runs' device producers never record at the same instant. Only their host
-    // collection overlaps.
+    // The device runs in stream order. The host may collect both recordings
+    // concurrently because each owns a separate terminal bank.
     return 1;
 }
 
@@ -1156,7 +1148,7 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
         int32_t sched_error_code = host_header.sched_error_code.load(std::memory_order_relaxed);
         LOG_RUNTIME_FAILURE(orch_error_code, sched_error_code, runtime_status);
         if (host_header.kernel_failure.code == orch_error_code || host_header.kernel_failure.code == sched_error_code)
-            log_kernel_validation(host_header.kernel_failure, api->run_epoch());
+            log_kernel_validation(host_header.kernel_failure);
         // A scheduler no-progress timeout (code 100) carries a device-classified
         // sub-reason + locators so the failure line is self-diagnosing without a
         // device-log dive. The full stall snapshot stays in the device log / plog.

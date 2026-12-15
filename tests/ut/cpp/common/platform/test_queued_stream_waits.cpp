@@ -26,8 +26,8 @@ namespace {
 using Shape = QueuedStreamWaits::Shape;
 using StreamRole = RunCompletionFence::StreamRole;
 
-constexpr NativeRunIdentity kPredecessor{9, 1, 41, 0};
-constexpr NativeRunIdentity kSuccessor{10, 1, 42, 1};
+constexpr NativeRunIdentity kPredecessor{1, 41, 0};
+constexpr NativeRunIdentity kSuccessor{1, 42, 1};
 constexpr int kTimeoutMs = 1500;
 
 // Ordered fake device queues, so an event completes only once everything ahead
@@ -194,18 +194,17 @@ protected:
     }
 
     /** A successor's cross-run wait on the predecessor's whole-operator boundary. */
-    void open_cross_run_wait(bool record_proof = true) {
+    void open_cross_run_wait(bool record_proof = true, StreamRole waiter = StreamRole::Aicore) {
         void *boundary = nullptr;
         ASSERT_EQ(
-            waits_.open(
-                Shape::CrossRun, kSuccessor, kPredecessor, fence_, StreamRole::Aicpu, StreamRole::Aicore, &boundary
-            ),
-            0
+            waits_.open(Shape::CrossRun, kSuccessor, kPredecessor, fence_, StreamRole::Aicpu, waiter, &boundary), 0
         );
         ASSERT_NE(boundary, nullptr);
         ASSERT_EQ(waits_.commit(Shape::CrossRun, kSuccessor), 0);
         if (record_proof) {
-            ASSERT_EQ(waits_.record_proof(kSuccessor, device_.successor_aicore_stream()), 0);
+            auto *stream =
+                waiter == StreamRole::Aicpu ? device_.successor_aicpu_stream() : device_.successor_aicore_stream();
+            ASSERT_EQ(waits_.record_proof(kSuccessor, stream), 0);
         }
     }
 
@@ -250,6 +249,29 @@ TEST_F(Fixture, CrossRunWaitRetiresWhenItsProofEventCompletes) {
     device_.complete_next(device_.successor_aicore_stream(), 1);
     EXPECT_EQ(waits_.discharge(kPredecessor, /*boundaries_complete=*/false, kTimeoutMs), 0);
     EXPECT_FALSE(waits_.holds_reference_to(kPredecessor));
+    EXPECT_EQ(device_.waits(), 0);
+}
+
+TEST_F(Fixture, SuccessorCanReuseItsDescriptorBeforePredecessorReaping) {
+    open_own_wait();
+    open_cross_run_wait(/*record_proof=*/true, StreamRole::Aicpu);
+    ASSERT_EQ(waits_.discharge(kSuccessor, false, kTimeoutMs), 0);
+    EXPECT_EQ(waits_.live_count(), 2u);
+
+    complete_predecessor_boundaries();
+    device_.complete_next(device_.successor_aicpu_stream(), 1);
+    device_.fail_next_queries(1);
+    EXPECT_EQ(waits_.discharge(kSuccessor, true, kTimeoutMs), -203);
+    EXPECT_EQ(waits_.live_count(), 2u);
+    ASSERT_EQ(waits_.discharge(kSuccessor, true, kTimeoutMs), 0);
+    EXPECT_EQ(waits_.live_count(), 1u);
+    EXPECT_TRUE(waits_.holds_reference_to(kPredecessor));
+
+    open_cross_run_wait(/*record_proof=*/true, StreamRole::Aicpu);
+    ASSERT_EQ(waits_.live_count(), 2u);
+    device_.complete_next(device_.successor_aicpu_stream(), 1);
+    ASSERT_EQ(waits_.discharge(kPredecessor, true, kTimeoutMs), 0);
+    EXPECT_EQ(waits_.live_count(), 0u);
     EXPECT_EQ(device_.waits(), 0);
 }
 
@@ -306,6 +328,8 @@ TEST_F(Fixture, AFailingProofQueryReportsItsErrorAndKeepsTheReference) {
 TEST_F(Fixture, AWaitWhoseProofWasNeverRecordedRetiresOnlyOnQuiescence) {
     open_cross_run_wait(/*record_proof=*/false);
 
+    EXPECT_EQ(waits_.discharge(kSuccessor, true, kTimeoutMs), 0);
+    EXPECT_TRUE(waits_.holds_reference_to(kPredecessor));
     // No proof was recorded, so no per-stream evidence exists at any rung, even
     // with the predecessor's own boundaries complete.
     complete_predecessor_boundaries();
@@ -423,8 +447,8 @@ TEST_F(Fixture, DischargingOneBoundaryOwnerLeavesAnotherOwnersWaitAlone) {
     open_own_wait();
 
     // A second predecessor on its own fence, with its own successor's wait.
-    constexpr NativeRunIdentity kOtherPredecessor{11, 1, 43, 1};
-    constexpr NativeRunIdentity kOtherSuccessor{12, 1, 44, 0};
+    constexpr NativeRunIdentity kOtherPredecessor{1, 43, 1};
+    constexpr NativeRunIdentity kOtherSuccessor{1, 44, 0};
     RunCompletionFence other(device_.ops());
     ASSERT_EQ(other.arm(kOtherPredecessor), 0);
     other.note_kernel_submitted(kOtherPredecessor, StreamRole::Aicpu);
@@ -490,12 +514,7 @@ TEST_F(Fixture, AnUnjoinedRunClimbsNoRungAtAll) {
 }
 
 TEST_F(Fixture, PredecessorPairQuiescenceDoesNotCoverAnotherCallerCpuWait) {
-    void *boundary = nullptr;
-    ASSERT_EQ(
-        waits_.open(Shape::CrossRun, kSuccessor, kPredecessor, fence_, StreamRole::Aicpu, StreamRole::Aicpu, &boundary),
-        0
-    );
-    ASSERT_EQ(waits_.commit(Shape::CrossRun, kSuccessor), 0);
+    open_cross_run_wait(/*record_proof=*/false, StreamRole::Aicpu);
     device_.fail_next_records(1);
     EXPECT_EQ(waits_.record_proof(kSuccessor, device_.successor_aicpu_stream()), -202);
     complete_predecessor_boundaries();
@@ -515,13 +534,7 @@ TEST_F(Fixture, PredecessorPairQuiescenceDoesNotCoverAnotherCallerCpuWait) {
 }
 
 TEST_F(Fixture, AnotherCallerCpuWaitRetiresFromItsOwnProof) {
-    void *boundary = nullptr;
-    ASSERT_EQ(
-        waits_.open(Shape::CrossRun, kSuccessor, kPredecessor, fence_, StreamRole::Aicpu, StreamRole::Aicpu, &boundary),
-        0
-    );
-    ASSERT_EQ(waits_.commit(Shape::CrossRun, kSuccessor), 0);
-    ASSERT_EQ(waits_.record_proof(kSuccessor, device_.successor_aicpu_stream()), 0);
+    open_cross_run_wait(/*record_proof=*/true, StreamRole::Aicpu);
     complete_predecessor_boundaries();
     device_.complete_next(device_.successor_aicpu_stream(), 1);
     LadderSteps steps;
