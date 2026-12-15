@@ -49,10 +49,11 @@ The L3 handle exposes `descriptor_scalars`, `payload_write`, `payload_read`,
 `counter(offset)`, and `free`. Payload operations copy contiguous bytes between
 the caller's Host buffer and the region payload range. The steady-state data
 path runs in the L3 Host process on both simulation and onboard platforms.
-Simulation maps a shared POSIX backing object. Onboard imports the child-owned
-GM region through a VMM shareable handle and moves bytes with ACL copy
-operations. Counter handles expose `notify`, `test`, and `wait` over
-address-based `int32_t` counters.
+Simulation uses POSIX shared memory. On hardware the Host imports the child’s
+payload and counter ranges through separate VMM shareable handles. It transfers
+payload bytes with ACL copies. Counter handles expose `notify`, `test`, and
+`wait` over 32-bit values using the [counter access path](#4-signal-counters)
+selected for the provider device.
 
 On L2, orchestration code consumes the descriptor and builds an endpoint:
 
@@ -165,7 +166,7 @@ delegated work, and tears the Worker down at its next safe boundary. Region
 poison (§8) stays the narrower, per-region outcome for data-plane failures.
 
 Steady-state `payload_write`, `payload_read`, `SIGNAL_NOTIFY`, `SIGNAL_TEST`,
-and `SIGNAL_WAIT` run in the L3 Host against parent-private direct-access
+and `SIGNAL_WAIT` run in the L3 Host against parent-private import
 metadata. The descriptor still contains L2-side payload and counter addresses
 for the L2 AICPU endpoint; L3 Host operations do not dereference descriptor
 addresses.
@@ -179,12 +180,19 @@ Python region is published into its run. An interruption during import, wrapper
 construction, or run publication closes the parent mapping and rolls back the
 child region instead of leaving either resource untracked.
 
+On the `a2a3` platform, a request to try Host counter mapping requires the Host
+to bind the provider device before sending the allocation request. This prepares
+the Host context before the child maps the counter range. The Host chooses the
+actual counter access path after receiving the child's import metadata.
+
 Every native payload, counter, and wait operation holds a lease on that parent
 mapping for the complete GIL-released access. Closing first rejects new leases,
 then waits for all active leases and the physical unmap to finish before it
 returns; concurrent duplicate closes join that same completion. The Worker can
 therefore release the child allocation only after no parent operation can still
-touch it.
+touch it. After a successful unmap, the Host attempts to free the imported
+physical handle and release the virtual address even if the first release
+fails. Cleanup reports both errors if necessary and retries only failed releases.
 
 If an unadopted native owner reports a cleanup failure while an import unwinds,
 the owner records the diagnostic under its Worker's stable owner token. The
@@ -226,13 +234,36 @@ ep.signal_wait(
 - `Add`: add the operand to the current counter value.
 
 `Add` is a convenience read-modify-write operation, not an atomic operation.
-On simulation, L3 counter reads and writes access the parent-side mapping
-directly. On onboard, L3 counter reads and writes use 4-byte ACL copy
-operations through the imported GM pointer; the parent does not CPU-dereference
-imported GM counters. The primitive layer requires only 4-byte counter-address
-alignment and does not force 64-byte counter offsets. This leaves room for one
-writer to pack a batch of related counters into the same cache line when that
-is the right protocol shape.
+
+On hardware, the plan requests Host mapping if the runtime exposes
+`aclrtMemSetAccess`. The L3 Host chooses the actual counter access path when it
+imports the provider's counter range. The driver results for that device
+determine which path it takes.
+
+1. For a mapping attempt, query the Host–Device connection with
+   `aclrtGetDeviceInfo`. A non-UB result or unavailable query uses the default
+   route.
+2. For UB, import the shareable handle and call `aclrtMemMapSetLink` before
+   reserving the virtual address and calling `aclrtMapMem`. Try single-port UB
+   first. Try multi-port UB only when single-port returns `207021` (link type
+   unsupported). If link selection fails or the API is unavailable, use the
+   default route for copies.
+3. Once the device mapping is in place, call `aclrtMemSetAccess` for Host
+   read/write permission if a mapping attempt is still active. A successful
+   grant lets the L3 CPU read and write the child's counter memory with acquire
+   loads and release stores. A failed grant on the default route leaves the
+   device mapping usable for copies. If `aclrtMapMem` or the Host grant fails
+   after selecting an explicit UB link, close that import and reimport on the
+   default route for copies.
+
+On the copy path, each `aclrtMemcpy` reads or writes four bytes through the
+importing device's mapping. If the runtime has no Host grant API, the Host
+imports directly for copies. If the default import or device mapping fails,
+region creation fails. Onboard payload transfers use `aclrtMemcpy` through the
+separate payload import. Simulation reads and writes POSIX shared memory.
+
+The primitive layer requires only 4-byte counter-address alignment, allowing
+one writer to pack related counters into the same cache line.
 
 The ownership invariant is still single-writer per 64-byte cache line: all
 counters in one cache line must have the same writer. Counters written by
@@ -257,11 +288,9 @@ ordered before the notify. A matched `signal_test` or `signal_wait` is the
 observe point before reading protected data. A failed `signal_test` does not
 establish observe semantics.
 
-That contract is not provided by Host-side `atomic_thread_fence` calls alone.
-Cross-agent payload and counter visibility comes from successful parent-side
-direct transfers, backend DMA ordering, endpoint cache maintenance on onboard
-builds, and wrapper-level sequencing that publishes only after prior writes are
-complete.
+Onboard, cross-agent visibility relies on ordered Host accesses on the mapped
+path or completed ACL copies on the copy path, together with endpoint cache
+maintenance. Wrappers publish the signal after prior writes complete.
 
 Primitive signal code does not impose sequence monotonicity and does not treat
 `observed > cmp_value` as a protocol error. Queue, stream, or channel wrappers
@@ -332,8 +361,8 @@ the L3 Host orchestration code: runtime Host tensors, `bytes`, `bytearray`, and
 writable contiguous memoryviews for reads are valid according to the
 operation's read/write direction.
 
-On onboard platforms, the L3 Host imports the child-owned region through ACL
-IPC and copies directly through ACL runtime primitives. Payload buffers must be
+On hardware, the L3 Host imports the child-owned payload range through its VMM
+shareable handle and transfers payload bytes with `aclrtMemcpy`. Payload buffers must be
 ordinary contiguous L3 Host-accessible byte spans according to the operation's
 read/write direction.
 
@@ -351,11 +380,8 @@ does not poison the primitive region by itself.
 Failures that may corrupt payload or region progress poison the corresponding
 L3 Host region:
 
-- DMA failure after a payload command is issued;
-- signal notify failure;
-- L3 Host transfer failure after operation issue;
-- direct L3 Host mapped-region failure after a payload or counter primitive is
-  issued;
+- L3 Host payload transfer failure after issue, including DMA failure;
+- L3 Host counter access failure after issue, including signal notify failure;
 - L2 endpoint fatal error reported with a valid `region_id`;
 - explicit wrapper-level poison in future queue or stream abstractions.
 
@@ -382,10 +408,8 @@ L3 Host poisons only the region parsed from that text.
 
 - `a2a3sim`: full API and protocol support.
 - `a5sim`: full API and protocol support.
-- `a2a3` onboard: full API support with direct L3 Host VMM payload and
-  counter operations.
-- `a5` onboard: full API support with direct L3 Host VMM payload and
-  counter operations.
+- `a2a3` and `a5` onboard: full API support with ACL payload copies and
+  [counter access selected at import](#4-signal-counters).
 
 Simulation backends preserve the same API, ordering, timeout, and error
 semantics as onboard backends.

@@ -41,9 +41,19 @@ def _install_lifecycle_spies(monkeypatch) -> list[tuple]:
     original_close = comm_region._worker_host_mapped_region_close
     original_release = Worker._dispatch_delegated_release
 
-    def spy_import(device_id, shareable_handle, mapping_bytes, owner_token):
-        handle = original_import(device_id, shareable_handle, mapping_bytes, owner_token)
-        events.append(("import", int(handle), int(shareable_handle), int(mapping_bytes)))
+    def spy_import(device_id, shareable_handle, mapping_bytes, owner_token, map_counters, copy_counter):
+        handle = original_import(device_id, shareable_handle, mapping_bytes, owner_token, map_counters, copy_counter)
+        events.append(
+            (
+                "import",
+                int(handle),
+                int(shareable_handle),
+                int(mapping_bytes),
+                map_counters,
+                copy_counter,
+                handle.counter_access,
+            )
+        )
         return handle
 
     def spy_close(handle):
@@ -66,12 +76,17 @@ def _install_lifecycle_spies(monkeypatch) -> list[tuple]:
     return events
 
 
-def _assert_independent_handles(imports: list[tuple[int, int, int]]) -> None:
+def _assert_independent_handles(imports: list[tuple[int, int, int, bool, bool, str]]) -> None:
     assert len(imports) == 2
-    first_handle, first_shareable, first_bytes = imports[0]
-    second_handle, second_shareable, second_bytes = imports[1]
+    first_handle, first_shareable, first_bytes, payload_mapped, payload_copy_counter, payload_access = imports[0]
+    second_handle, second_shareable, second_bytes, try_map, use_copy, counter_access = imports[1]
     assert first_handle != second_handle
     assert first_shareable != second_shareable
+    assert payload_mapped is False
+    assert payload_copy_counter is False
+    assert payload_access == "none"
+    assert (try_map, use_copy) in ((True, False), (False, True))
+    assert counter_access in (("map", "copy") if try_map else ("copy",))
     # Import order is PAYLOAD then COUNTER. mapping_bytes covers each logical
     # span plus VMM granularity and need not equal the requested sizes.
     assert first_bytes >= _PAYLOAD_BYTES

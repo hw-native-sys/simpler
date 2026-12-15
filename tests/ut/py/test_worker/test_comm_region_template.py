@@ -1100,8 +1100,8 @@ def region_worker(monkeypatch):
         worker._worker = _FakeNativeWorker(calls, owner_nonce, fail_release=fail_release)
         monkeypatch.setattr(worker, "_consume_worker_host_mapped_cleanup_error", lambda _api: None)
 
-        def fake_import(_worker_id, _resource_id, export, *, part=None, expected_device_id=None):
-            del part, expected_device_id
+        def fake_import(_worker_id, _resource_id, export, *, part=None, expected_device_id=None, map_counter=False):
+            del part, expected_device_id, map_counter
             name = "payload" if not leases else "counter"
             lease = _FakeLease(
                 calls,

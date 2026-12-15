@@ -217,7 +217,14 @@ def _manual_two_member_context(
         counter=ce.RegionPartPlan(
             part=ce.RegionPartKind.COUNTER,
             backend_kind=ce.BackendKind.VMM_SHAREABLE,
-            attachments=part_attachments,
+            attachments=(
+                provider_attachment,
+                dataclasses.replace(
+                    consumer_attachment,
+                    adapter_kind=ce.AdapterKind.DIRECT_MAP,
+                    adapter_profile=ce.AdapterProfile.HOST_SVM_MAP,
+                ),
+            ),
         ),
         topology_plan=ce.SingleOwnerPlan(provider_endpoint=provider.identity),
     )
@@ -408,7 +415,13 @@ def test_shape_validation_rejects_unsupported_plan_and_non_vmm_backing():
     )
 
 
-def test_shape_validation_rejects_direct_map_and_extra_consumers():
+def test_shape_validation_rejects_swapped_payload_and_counter():
+    ctx = _accepted_context()
+    swapped = dataclasses.replace(ctx.plan, payload=ctx.plan.counter, counter=ctx.plan.payload)
+    _assert_refusal(dataclasses.replace(ctx, plan=swapped), RefusalReason.UNSUPPORTED_ATTACHMENT)
+
+
+def test_shape_validation_rejects_payload_mapping_and_extra_consumers():
     ctx = _accepted_context()
     host = validate_single_owner_region_shape(ctx).consumer.identity
     payload_by_member = _attachments(ctx.plan.payload)
@@ -432,6 +445,11 @@ def test_shape_validation_rejects_direct_map_and_extra_consumers():
             ce.BackendKind.VMM_SHAREABLE,
             ce.AdapterKind.OWNER_DELEGATED_COPY,
             ce.AdapterProfile.HOST_VMM_COPY,
+        ): True,
+        (
+            ce.BackendKind.VMM_SHAREABLE,
+            ce.AdapterKind.DIRECT_MAP,
+            ce.AdapterProfile.HOST_SVM_MAP,
         ): True,
         (
             ce.BackendKind.VMM_SHAREABLE,
@@ -677,7 +695,7 @@ def region_worker(monkeypatch):
         )
         monkeypatch.setattr(worker, "_consume_worker_host_mapped_cleanup_error", lambda _api: None)
 
-        def fake_import(_worker_id, _resource_id, descriptor, *, part=None, expected_device_id=None):
+        def fake_import(_worker_id, _resource_id, descriptor, *, part=None, expected_device_id=None, map_counter=False):
             name = "payload" if not leases else "counter"
             lease = _FakeLease(
                 calls,
@@ -1384,7 +1402,7 @@ def _install_mapped_base_imports(
     counter_base: Optional[int] = 64,
     fail_close: bool = False,
 ) -> None:
-    def fake_import(_worker_id, _resource_id, descriptor, *, part=None, expected_device_id=None):
+    def fake_import(_worker_id, _resource_id, descriptor, *, part=None, expected_device_id=None, map_counter=False):
         name = "payload" if not leases else "counter"
         lease = _FakeLease(
             calls,
@@ -1985,7 +2003,7 @@ def test_compatibility_create_uses_projection_result_not_a_fabricated_spec(monke
     monkeypatch.setattr(
         worker,
         "_import_region_part_lease",
-        lambda _worker_id, _resource_id, _desc, *, part=None, expected_device_id=None: _FakeLease(
+        lambda _worker_id, _resource_id, _desc, *, part=None, expected_device_id=None, map_counter=False: _FakeLease(
             [],
             "payload" if part is RegionPartKind.PAYLOAD else "counter",
             1,
@@ -2470,12 +2488,15 @@ def test_l4_onboard_import_uses_provider_device_id_not_local_device_list(monkeyp
 
     worker = _l4_with_local_l3(device_ids=[4])
     worker._config = {**worker._config, "platform": "a2a3", "device_ids": []}
-    imported: list[tuple[int, int, int]] = []
+    imported: list[tuple[int, int, int, bool, bool]] = []
     monkeypatch.setattr(worker_mod, "_region_vmm_granularity", lambda _device_id: 64)
     monkeypatch.setattr(
         worker_mod,
         "_worker_host_mapped_region_import_onboard",
-        lambda device_id, handle, mapping_bytes, owner: imported.append((device_id, handle, mapping_bytes)) or 21,
+        lambda device_id, handle, mapping_bytes, owner, map_counters, copy_counter: imported.append(
+            (device_id, handle, mapping_bytes, map_counters, copy_counter)
+        )
+        or 21,
     )
     body = (
         (4).to_bytes(4, "little", signed=True)
@@ -2495,7 +2516,7 @@ def test_l4_onboard_import_uses_provider_device_id_not_local_device_list(monkeyp
         worker._import_provider_part(descriptor, part=RegionPartKind.PAYLOAD, worker_id=0)
     handle = worker._import_region_part_lease(0, 11, descriptor, part=RegionPartKind.PAYLOAD, expected_device_id=4)
     assert handle == 21
-    assert imported == [(4, 21, 64)]
+    assert imported == [(4, 21, 64, False, False)]
 
 
 def test_delegated_shape_refuses_aicore_without_dispatch():

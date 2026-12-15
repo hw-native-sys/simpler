@@ -18,9 +18,14 @@ the channel's current design.
 | **Creating the channel** | `orch.create_worker_chip_queue(worker_id=0, depth=8, input_arena_bytes=..., output_arena_bytes=...)`. |
 | **Handing it to L2** | `queue.chip_task_arg_scalars()` packs the `SPSQ` binding into `TaskArgs` as exactly 10 scalars — the L2 side needs no other setup. |
 | **Full-duplex, decoupled** | The host enqueues two requests, drains **three** responses, then enqueues two more. Requests and responses are not paired one-to-one. |
-| **Zero-copy reads** | `queue.output.peek(timeout)` → `read_into(message, buf)` → `release(message)`. `release` is what returns arena space; skipping it stalls the producer once the queue fills. |
+| **Reading and releasing output** | `queue.output.peek(timeout)` returns the message descriptor. `read_into(message, buf)` copies its payload into `buf`, and `release(message)` returns the queue slot and arena space. |
 | **Cooperative shutdown** | `queue.request_stop(timeout)` lets the L2 side finish work already accepted. Responses queued before the stop are still drained afterwards. |
 | **Application-level correlation** | The queue's `seq` is transport ordering only. This example carries its own 64-byte headers — `request_id` in, `(request_id, kind, aux)` out — because responses may arrive out of request order and one request may produce several. |
+
+On hardware, the Host transfers queue payload bytes with `aclrtMemcpy`.
+Queue counters use direct Host access when the driver grants it at import,
+with four-byte copies as the fallback. See the
+[counter access path](../../../../docs/l3-l2-orch-comm.md#4-signal-counters).
 
 The mode field in each request drives the L2 kernel. Payload-header
 `request_id` values are `0, 0, 0, 7`:

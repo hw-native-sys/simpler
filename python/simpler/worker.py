@@ -116,6 +116,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _set_host_span_level_prefix,
     _snapshot_local_task_args,
     _UnadmittedAllocationError,
+    _worker_host_counter_map_supported,
     _worker_host_mapped_region_ack_cleanup_error,
     _worker_host_mapped_region_import_onboard,
     _worker_host_mapped_region_import_sim,
@@ -239,9 +240,11 @@ from .comm_provider_control import (
 from .comm_region import (
     MaterializationContext,
     MaterializationError,
+    MaterializationRefusal,
     RegionInstance,
     RegionInstanceRegistry,
     RegionInstanceState,
+    _resolve_delegated_provider_route,
     materialize_region_instance,
     project_region_allocation_spec,
     validate_single_owner_region_shape,
@@ -9340,9 +9343,20 @@ class Worker:
         self, registry: EndpointRegistry, resolved: ResolvedRegionSpec, layout: RegionLayoutSpec
     ) -> BackendPlan | UnsupportedRegionPlan:
         self._validate_endpoint_registry(registry, resolved.members)
-        plan = BackendResolver(registry, self._get_region_access_service()).plan(resolved, layout)
+        plan = BackendResolver(registry, self._get_region_access_service(), self._supports_host_counter_map).plan(
+            resolved, layout
+        )
         self._validate_endpoint_registry(registry, resolved.members)
         return plan
+
+    def _supports_host_counter_map(self, provider_path: str) -> bool:
+        try:
+            _, device_id, platform = _resolve_delegated_provider_route(self, provider_path)
+        except MaterializationRefusal:
+            return False
+        if platform in ("a2a3sim", "a5sim"):
+            return True
+        return platform in ("a2a3", "a5") and _worker_host_counter_map_supported(device_id)
 
     def _get_region_access_service(self) -> RegionAccessService:
         service = self._region_access_service
@@ -11907,6 +11921,7 @@ class Worker:
         part: RegionPartKind | None = None,
         worker_id: int = 0,
         expected_device_id: int | None = None,
+        map_counter: bool = False,
     ):
         expected = self._provider_import_backend_kind()
         if descriptor.backend_kind is not expected:
@@ -11942,6 +11957,8 @@ class Worker:
                 int(shareable_handle),
                 int(mapping_bytes),
                 self._owner_id,
+                selected is RegionPartKind.COUNTER and map_counter,
+                selected is RegionPartKind.COUNTER and not map_counter,
             )
         raise RuntimeError("create_worker_chip_region: unsupported import backend")
 
@@ -11964,6 +11981,7 @@ class Worker:
         *,
         part: RegionPartKind | None = None,
         expected_device_id: int | None = None,
+        map_counter: bool = False,
     ):
         del resource_id
         return self._import_provider_part(
@@ -11971,6 +11989,7 @@ class Worker:
             part=part,
             worker_id=int(worker_id),
             expected_device_id=expected_device_id,
+            map_counter=map_counter,
         )
 
     def _create_worker_chip_region(self, worker_id: int, payload_bytes: int, counter_bytes: int):
