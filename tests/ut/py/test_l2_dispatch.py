@@ -423,6 +423,8 @@ def test_direct_mpi_probe(maybe_skip):
         encoding="utf-8",
     )
     env = dict(os.environ, SIMPLER_MPI_SKIP_TEST_MODE=mode, PYTEST_ADDOPTS="", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    # This standalone pytest session needs both device IDs, even when its parent is an xdist worker.
+    env.pop("PYTEST_XDIST_WORKER", None)
     paths = [str(_ROOT), str(_ROOT / "python")]
     if env.get("PYTHONPATH"):
         paths.append(env["PYTHONPATH"])
