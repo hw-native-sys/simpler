@@ -1107,13 +1107,15 @@ def _host_consumer_candidates(query: BufferAccessQuery) -> tuple[_AdapterCandida
     if backend_kind is BackendKind.DEVICE_MALLOC:
         return (_AdapterCandidate(AdapterKind.OWNER_DELEGATED_COPY, AdapterProfile.OWNER_DEVICE_COPY),)
     if backend_kind in (BackendKind.VMM_WINDOW, BackendKind.VMM_SHAREABLE):
+        copy = _AdapterCandidate(AdapterKind.OWNER_DELEGATED_COPY, AdapterProfile.HOST_VMM_COPY)
         if (
             backend_kind is BackendKind.VMM_SHAREABLE
             and query.region_part is RegionPartKind.COUNTER
             and query.host_counter_map_supported
         ):
-            return (_AdapterCandidate(AdapterKind.DIRECT_MAP, AdapterProfile.HOST_SVM_MAP),)
-        return (_AdapterCandidate(AdapterKind.OWNER_DELEGATED_COPY, AdapterProfile.HOST_VMM_COPY),)
+            # The runtime probe cannot decide whether the access policy permits mapping.
+            return (_AdapterCandidate(AdapterKind.DIRECT_MAP, AdapterProfile.HOST_SVM_MAP), copy)
+        return (copy,)
     return _explicit_transfer_candidates(f"unsupported backend {backend_kind!r}")
 
 

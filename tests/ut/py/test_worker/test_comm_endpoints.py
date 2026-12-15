@@ -733,6 +733,41 @@ def test_device_backend_host_selects_counter_adapter_for_provider_device(monkeyp
         assert counter_host.adapter_profile is ce.AdapterProfile.HOST_VMM_COPY
 
 
+@pytest.mark.parametrize("allow_copy", [True, False])
+def test_host_counter_mapping_probe_respects_access_policy(monkeypatch, allow_copy):
+    worker = _l3(device_ids=[4])
+    worker._config["platform"] = "a5"
+    monkeypatch.setattr(worker_module, "_worker_host_counter_map_supported", lambda device: True)
+    provider = ce.at("L3/L2[0]", ce.DEVICE_AICPU)
+    members = [ce.at("L3", ce.HOST_CPU), provider]
+    copy_key = _access_key(
+        ce.BackendKind.VMM_SHAREABLE, ce.AdapterKind.OWNER_DELEGATED_COPY, ce.AdapterProfile.HOST_VMM_COPY
+    )
+
+    class AccessPolicy(ce.StaticRegionAccessService):
+        def evaluate_buffer_access(self, query, candidate):
+            if query.region_part is ce.RegionPartKind.COUNTER and not allow_copy:
+                return ce.RegionAccessDecision(False)
+            return super().evaluate_buffer_access(query, candidate)
+
+    worker._region_access_service = AccessPolicy({copy_key: True})
+    plan = _plan(worker, members, ce.SingleOwner(provider=provider))
+    if allow_copy:
+        assert isinstance(plan, ce.BackendPlan)
+        host = _record(worker, "L3", ce.HOST_CPU)
+        for part in (plan.payload, plan.counter):
+            attachment = _attachments_by_member(part)[host.identity]
+            assert attachment.adapter_kind is ce.AdapterKind.OWNER_DELEGATED_COPY
+            assert attachment.adapter_profile is ce.AdapterProfile.HOST_VMM_COPY
+    else:
+        assert isinstance(plan, ce.UnsupportedRegionPlan)
+        assert plan.reason is ce.BackendUnsupportedReason.ADAPTER_UNSUPPORTED
+        assert [(a.part, a.adapter_profile) for a in plan.attempted_adapters] == [
+            (ce.RegionPartKind.COUNTER, ce.AdapterProfile.HOST_SVM_MAP),
+            (ce.RegionPartKind.COUNTER, ce.AdapterProfile.HOST_VMM_COPY),
+        ]
+
+
 def test_nested_region_uses_leaf_platform_and_device(monkeypatch):
     worker = _l4_with_local_l3(device_ids=[8, 3])
     worker._next_level_workers[0]._config["platform"] = "a2a3"
