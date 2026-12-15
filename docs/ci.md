@@ -103,9 +103,9 @@ timeouts remain a per-connection safeguard, not a wall-clock guarantee.
 
 Before an A2/A3 onboard build, `setup-a2a3-rdma` runs
 [`prepare_a2a3_rdma.sh`](../tools/ci/prepare_a2a3_rdma.sh). This temporary CI
-preparation fetches the latest default branch of
+preparation fetches the revision pinned in [`hcomm.pin`](../hcomm.pin) from
 [HCOMM on GitHub](https://github.com/hicann/hcomm) into `build/ci-rdma/hcomm`,
-logs the fetched commit, and sets `PTO_HCCP_INCLUDE_DIR` to its HCCP header
+verifies and logs the commit, and sets `PTO_HCCP_INCLUDE_DIR` to its HCCP header
 directory. Provision the libibverbs development headers (for example,
 `libibverbs-dev` on Ubuntu) on each A2/A3 runner, including both Network1 hosts.
 CMake finds `infiniband/verbs.h` in the system include paths or in a directory
@@ -304,7 +304,7 @@ devices. The parent invokes the shared preparation script after applying any
 nonempty Network1 proxy settings; empty settings preserve the runner's existing
 proxy environment. Both hosts source their own `build/ci-rdma/env.sh` before
 `pip install`, and the parent also exports the include path through `GITHUB_ENV`.
-Each host fetches the latest HCOMM source independently and logs its commit. The
+Both hosts independently fetch and verify the same pinned HCOMM commit. The
 peer does not inherit `GITHUB_ENV`, and checkout synchronization excludes `build/`.
 
 Staging and the peer-side build are the job's whole cost, and every network1 test

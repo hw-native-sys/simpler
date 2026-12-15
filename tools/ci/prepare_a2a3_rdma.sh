@@ -26,24 +26,33 @@ git_network() {
 }
 
 # CANN does not yet ship the HCCP headers needed by PTO's IN_DIE host provider.
-# Fetch the current default branch on every preparation; the checkout supplies
-# headers only. HCCP runtime symbols still come from the installed CANN libraries.
-if [[ -d "$hcomm_root/.git" ]]; then
-    git_network -C "$hcomm_root" fetch --depth 1 origin HEAD
-    git_network -C "$hcomm_root" checkout --detach FETCH_HEAD
-else
-    git_network clone --depth 1 --filter=blob:none --sparse https://github.com/hicann/hcomm.git "$hcomm_root"
+# The pin covers headers only. Runtime symbols come from the installed CANN libraries.
+revision=$(<"$repo_root/hcomm.pin")
+if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "ERROR: hcomm.pin must contain a full HCOMM commit SHA." >&2
+    exit 1
 fi
-
-printf 'HCOMM headers commit: %s\n' "$(git -C "$hcomm_root" rev-parse HEAD)"
-mapfile -t headers < <(git -C "$hcomm_root" ls-tree -r --name-only HEAD | sed -n '\|/hccp\.h$|p')
+if [[ ! -d "$hcomm_root/.git" ]]; then
+    git init -q "$hcomm_root"
+    git -C "$hcomm_root" remote add origin https://github.com/hicann/hcomm.git
+fi
+git_network -C "$hcomm_root" fetch --depth 1 --filter=blob:none origin "$revision"
+mapfile -t headers < <(git -C "$hcomm_root" ls-tree -r --name-only "$revision" | sed -n '\|/hccp\.h$|p')
 if [[ ${#headers[@]} != 1 ]]; then
     echo "ERROR: expected exactly one hccp.h in HCOMM; found ${#headers[@]}." >&2
     exit 1
 fi
 header_dir=$(dirname "${headers[0]}")
 git_network -C "$hcomm_root" sparse-checkout set "$header_dir"
-if [[ ! -f "$hcomm_root/$header_dir/hccp_common.h" ]]; then
+git_network -C "$hcomm_root" checkout --detach "$revision"
+actual=$(git -C "$hcomm_root" rev-parse HEAD)
+if [[ "$actual" != "$revision" ]] || ! git -C "$hcomm_root" diff --quiet HEAD -- "$header_dir"; then
+    echo "ERROR: HCOMM headers do not match hcomm.pin ($revision)." >&2
+    exit 1
+fi
+printf 'HCOMM headers commit: %s\n' "$actual"
+if ! git -C "$hcomm_root" cat-file -e "HEAD:$header_dir/hccp_common.h" ||
+    [[ ! -f "$hcomm_root/$header_dir/hccp_common.h" ]]; then
     echo "ERROR: HCOMM's hccp.h directory does not contain hccp_common.h." >&2
     exit 1
 fi

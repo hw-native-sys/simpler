@@ -75,7 +75,7 @@ def hcomm(tmp_path):
     assert not package_log.exists(), package_log.read_text()
 
 
-def _commit_headers(hcomm, headers):
+def _commit_headers(hcomm, headers, *, pin=True):
     _git(hcomm.upstream, "rm", "-r", "--ignore-unmatch", ".", env=hcomm.env)
     for relative, contents in headers.items():
         path = hcomm.upstream / relative
@@ -83,7 +83,10 @@ def _commit_headers(hcomm, headers):
         path.write_text(contents)
     _git(hcomm.upstream, "add", ".", env=hcomm.env)
     _git(hcomm.upstream, "commit", "-m", "Update headers", env=hcomm.env)
-    return _git(hcomm.upstream, "rev-parse", "HEAD", env=hcomm.env)
+    commit = _git(hcomm.upstream, "rev-parse", "HEAD", env=hcomm.env)
+    if pin:
+        (hcomm.root / "hcomm.pin").write_text(f"{commit}\n")
+    return commit
 
 
 def _prepare(hcomm):
@@ -117,8 +120,9 @@ def _include_directory(hcomm):
     return Path(result.stdout)
 
 
-def test_action_exports_latest_hcomm_headers(hcomm):
+def test_action_exports_pinned_hcomm_headers(hcomm):
     head = _commit_headers(hcomm, {"include/hccp.h": "hccp v1\n", "include/hccp_common.h": "common v1\n"})
+    _commit_headers(hcomm, {"include/hccp.h": "v2\n", "include/hccp_common.h": "common v2\n"}, pin=False)
     action = yaml.safe_load((_ROOT / _ACTION / "action.yml").read_text())
     step = action["runs"]["steps"][0]
     result = subprocess.run(
@@ -186,14 +190,20 @@ def test_host_build_uses_runner_verbs_headers(hcomm, has_verbs):
         assert "requires infiniband/verbs.h" in result.stderr
 
 
-def test_preparation_refreshes_moved_headers_from_new_default_branch_commit(hcomm):
+def test_preparation_refreshes_moved_headers_only_when_pin_changes(hcomm):
     first = _commit_headers(hcomm, {"old/include/hccp.h": "v1\n", "old/include/hccp_common.h": "common\n"})
     result = _prepare(hcomm)
     assert result.returncode == 0, result.stdout + result.stderr
     assert first in result.stdout
     old_include = _include_directory(hcomm)
-    latest = _commit_headers(hcomm, {"new/sdk/hccp.h": "v2\n", "new/sdk/hccp_common.h": "common v2\n"})
+    latest = _commit_headers(hcomm, {"new/sdk/hccp.h": "v2\n", "new/sdk/hccp_common.h": "common v2\n"}, pin=False)
 
+    result = _prepare(hcomm)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _git(old_include, "rev-parse", "HEAD", env=hcomm.env) == first
+    assert (old_include / "hccp.h").read_text() == "v1\n"
+
+    (hcomm.root / "hcomm.pin").write_text(f"{latest}\n")
     result = _prepare(hcomm)
 
     assert result.returncode == 0, result.stdout + result.stderr
@@ -204,6 +214,33 @@ def test_preparation_refreshes_moved_headers_from_new_default_branch_commit(hcom
     assert (include / "hccp_common.h").read_text() == "common v2\n"
     assert not (old_include / "hccp.h").exists()
     assert _git(include, "rev-parse", "HEAD", env=hcomm.env) == latest
+
+
+def test_modified_cached_header_is_not_exported(hcomm):
+    _commit_headers(hcomm, {"include/hccp.h": "valid\n", "include/hccp_common.h": "common\n"})
+    assert _prepare(hcomm).returncode == 0
+    (_include_directory(hcomm) / "hccp.h").write_text("modified\n")
+    assert _prepare(hcomm).returncode != 0
+    assert not (hcomm.root / "build/ci-rdma/env.sh").exists()
+
+
+def test_untracked_common_header_cannot_complete_an_invalid_pin(hcomm):
+    _commit_headers(hcomm, {"include/hccp.h": "incomplete\n"})
+    assert _prepare(hcomm).returncode != 0
+    (hcomm.root / "build/ci-rdma/hcomm/include/hccp_common.h").write_text("stale\n")
+    result = _prepare(hcomm)
+    assert result.returncode != 0
+    assert "does not contain hccp_common.h" in result.stderr
+    assert not (hcomm.root / "build/ci-rdma/env.sh").exists()
+
+
+@pytest.mark.parametrize("pin", ["HEAD", "a" * 40], ids=["floating-ref", "unavailable-commit"])
+def test_bad_pin_never_exports_cached_headers(hcomm, pin):
+    _commit_headers(hcomm, {"include/hccp.h": "valid\n", "include/hccp_common.h": "common\n"})
+    assert _prepare(hcomm).returncode == 0
+    (hcomm.root / "hcomm.pin").write_text(f"{pin}\n")
+    assert _prepare(hcomm).returncode != 0
+    assert not (hcomm.root / "build/ci-rdma/env.sh").exists()
 
 
 @pytest.mark.parametrize(

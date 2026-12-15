@@ -272,7 +272,7 @@ pip install --no-build-isolation -e . --config-settings=build.targets=build_pack
 `infiniband/verbs.h`. Missing headers fail the build rather than producing a
 runtime without RDMA support.
 
-CI temporarily obtains the HCCP headers from the latest default branch of
+CI temporarily obtains the HCCP headers at the [pinned revision](../hcomm.pin) of
 [HCOMM on GitHub](https://github.com/hicann/hcomm) while supported CANN packages
 omit them. To use the same preparation from a source checkout:
 
@@ -281,7 +281,7 @@ bash tools/ci/prepare_a2a3_rdma.sh
 source build/ci-rdma/env.sh
 ```
 
-The script records the fetched commit and exports `PTO_HCCP_INCLUDE_DIR`
+The script verifies the checkout against `hcomm.pin` and exports `PTO_HCCP_INCLUDE_DIR`
 through the generated environment file. Provision the libibverbs development
 headers when setting up the build host, or point `CMAKE_INCLUDE_PATH` at an
 existing installation. Execution uses the installed CANN libraries. This is a
