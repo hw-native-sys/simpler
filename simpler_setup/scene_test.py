@@ -1795,6 +1795,7 @@ def compile_chip_callable_spec(spec, platform, runtime, cache_key, *, cache_only
 
     orch = spec["orchestration"]
     incores = spec["incores"]
+    cache_only = cache_only or os.environ.get("SIMPLER_REQUIRE_CACHED_CALLABLES") == "1"
     if not cache_only and cache_key in _compile_cache:
         return _compile_cache[cache_key]
 

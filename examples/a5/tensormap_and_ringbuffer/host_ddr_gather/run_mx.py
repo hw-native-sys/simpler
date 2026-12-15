@@ -20,7 +20,7 @@ from simpler.worker import Worker
 from simpler_setup.scene_test import compile_chip_callable_spec
 
 
-def run(device=0, runtime="tensormap_and_ringbuffer"):
+def build_callable(runtime):
     root = Path(__file__).resolve().parent
     project = root.parents[3]
     spec = {
@@ -47,7 +47,11 @@ def run(device=0, runtime="tensormap_and_ringbuffer"):
             },
         ],
     }
-    compiled = compile_chip_callable_spec(spec, "a5", runtime, ("host_ddr_mx", runtime))
+    return compile_chip_callable_spec(spec, "a5", runtime, ("host_ddr_mx", runtime))
+
+
+def run(device=0, runtime="tensormap_and_ringbuffer"):
+    compiled = build_callable(runtime)
     worker = Worker(level=2, platform="a5", runtime=runtime, device_id=device)
     handles = []
     table = None

@@ -252,6 +252,33 @@ def test_callable_key_reuses_precomputed_incore_keys(monkeypatch, tmp_path):
     assert len(captured["metadata"]["incores"][0]["artifact_key"]) == 64
 
 
+def test_a5_preparation_rejects_unpublished_callable(monkeypatch, tmp_path, caplog):
+    from tests.ut.py.hardware.a5_ut_fixtures import prepare_inputs
+
+    _configure_fake_compilation(monkeypatch, tmp_path)
+    spec, _ = _cacheable_spec(tmp_path)
+    replace = os.replace
+
+    def build():
+        return compile_chip_callable_spec(spec, "a5sim", "host_build_graph", ("fixture",))
+
+    def deny_callable_write(source, target):
+        if Path(target).name == "callable.bin":
+            raise PermissionError("read-only callable directory")
+        return replace(source, target)
+
+    with monkeypatch.context() as writer:
+        writer.setattr(os, "replace", deny_callable_write)
+        with pytest.raises(RuntimeError, match="Missing prepared callable"):
+            prepare_inputs([], [build])
+    assert "read-only callable directory" in caplog.text
+    assert _FakeKernelCompiler.orchestration_compiles == 1
+
+    clear_compile_cache()
+    prepare_inputs([], [build])
+    assert _FakeKernelCompiler.orchestration_compiles == 2
+
+
 def test_cache_only_never_compiles_on_a_miss(monkeypatch, tmp_path):
     _configure_fake_compilation(monkeypatch, tmp_path)
     spec, header = _cacheable_spec(tmp_path)
