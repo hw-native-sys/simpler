@@ -1127,7 +1127,7 @@ class Orchestrator:
         return self._worker._malloc_device_buffer(rank, nbytes, exportable=exportable)
 
     def export_child_buffer(self, buffer: Buffer) -> BufferExport:
-        """Lease a shareable child allocation to a process on the child's host."""
+        """Lease a shareable child allocation to a trusted consumer."""
         if self._worker is None:
             raise RuntimeError("orch.export_child_buffer requires a Worker context")
         return self._worker.export_buffer(buffer)

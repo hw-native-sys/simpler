@@ -2995,6 +2995,11 @@ uint64_t ChipWorker::malloc(size_t size) {
     return reinterpret_cast<uint64_t>(ptr);
 }
 
+bool ChipWorker::supports_shareable_storage() const noexcept {
+    return initialized_ && device_owner_reserved_ && runtime_module_ != nullptr &&
+           runtime_module_->optional<void *>("device_adopt_caller_buffer_ctx") != nullptr;
+}
+
 void ChipWorker::adopt_shared_buffer(
     uint64_t base, size_t logical_bytes, size_t physical_bytes, CallerStorageReleaseFn release_storage, void *storage
 ) {

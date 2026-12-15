@@ -60,7 +60,7 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_sdk }}
         run: |
           source /usr/local/Ascend/cann/set_env.sh
-          .venv/bin/python -m pytest tests/ut -m requires_toolkit --ut-arches a5 -q
+          .venv/bin/python -m pytest tests/ut -m requires_toolkit --ut-arches a5 -v
 
       - name: Build and run SDK C++ unit tests on the host (a5)
         id: sdk_cpp

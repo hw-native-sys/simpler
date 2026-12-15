@@ -15352,11 +15352,13 @@ class Worker:
     def register_device_storage(
         self, owner: object, *, address: int, nbytes: int, access: AccessMode = AccessMode.READWRITE
     ) -> Buffer:
-        """Retain a native allocation owner on a borrowed direct L2 Worker.
+        """Retain a native allocation owner on a borrowed A2/A3 direct L2 Worker.
 
         Pass a simpler.NativeStorage capsule for the entire allocation, not a
         Tensor view. Close the returned source after the last proven use.
         """
+        if self._config.get("platform") == "a5":
+            raise NotImplementedError("register_device_storage requires A2/A3 onboard")
         source = self.device_location._source
         registration = _NativeRegistration(self, owner)
         try:
@@ -16234,7 +16236,9 @@ class Worker:
                     self._fixed_allocations.pop(buffer.identity)
                     buffer.closed = True
 
-    def _malloc_device_buffer(self, worker_id: int, nbytes: int, *, exportable: bool) -> Buffer:
+    def _malloc_device_buffer(
+        self, worker_id: int, nbytes: int, *, exportable: bool, require_fabric: bool = False
+    ) -> Buffer:
         if isinstance(nbytes, bool):
             raise TypeError("nbytes must be an integer byte count")
         nbytes = operator.index(nbytes)
@@ -16252,7 +16256,7 @@ class Worker:
                 if self._is_remote_chip(worker_id):
                     return self._allocate_mpi_device_buffer(worker_id, nbytes, identity, exportable=exportable)
                 if exportable:
-                    ptr = self._allocate_exportable(identity, nbytes, worker_id)
+                    ptr = self._allocate_exportable(identity, nbytes, worker_id, require_fabric)
                 elif self.level == 2:
                     assert self._chip_worker is not None
                     ptr = int(self._chip_worker.malloc(nbytes))
@@ -16284,15 +16288,15 @@ class Worker:
         from .remote_l3_protocol import ControlName  # noqa: PLC0415
 
         expected_device = None
+        same_host = True
         if exportable:
             session = self._mpi_direct_session
             assert session is not None
             spec = next(spec for spec in self._mpi_direct_worker_specs if spec.worker_id == worker_id)
             topology = session.topology
-            if topology.deployment_host(session.parent_rank) != topology.deployment_host(spec.rank):
-                raise ValueError("exportable Direct MPI buffers require the owner L2 on the same host")
-            if spec.platform != "a2a3":
-                raise NotImplementedError("exportable Direct MPI buffers require A2/A3 onboard")
+            same_host = topology.deployment_host(session.parent_rank) == topology.deployment_host(spec.rank)
+            if spec.platform not in ("a2a3", "a5"):
+                raise NotImplementedError("exportable Direct MPI buffers require an onboard chip")
             if nbytes == 0:
                 raise ValueError("exportable Direct MPI buffers must be nonempty")
             expected_device = spec.device_ids[0]
@@ -16312,7 +16316,7 @@ class Worker:
         for reference in tuple(unpublished):
             self._free_unpublished_mpi_allocation(worker_id, reference)
         reply = self._mpi_device_control(worker_id, command, struct.pack("<Q", nbytes))
-        reply_bytes = _buffer_export._MPI_ALLOC_REPLY.size if exportable else struct.calcsize("<QQ")
+        reply_bytes = _buffer_export._MPI_ALLOCATION_SIZE if exportable else struct.calcsize("<QQ")
         if len(reply) != reply_bytes:
             self._last_mpi_allocation_id[worker_id] = None
             raise RuntimeError("invalid Direct MPI device allocation reply size; allocation is unconfirmed")
@@ -16328,12 +16332,14 @@ class Worker:
         try:
             allocation = None
             if exportable:
-                _, _, shareable_handle, mapping_bytes, device_id = _buffer_export._MPI_ALLOC_REPLY.unpack(reply)
-                if device_id != expected_device or mapping_bytes < nbytes:
-                    raise RuntimeError(
-                        "Direct MPI VMM allocation does not match the selected device or requested extent"
-                    )
-                allocation = _buffer_export._AllocationInfo(0, shareable_handle, mapping_bytes, device_id)
+                try:
+                    allocation = _buffer_export._unpack_share(reply[_buffer_export._MPI_REFERENCE.size :], nbytes)
+                except ValueError as error:
+                    raise RuntimeError("invalid Direct MPI shared allocation metadata") from error
+                if allocation.device_id != expected_device:
+                    raise RuntimeError("Direct MPI shared allocation does not match the selected device")
+                if allocation.superpod_id == -1 and not same_host:
+                    raise ValueError("Direct MPI IPC allocations require the owner L2 on the same host")
             handle = Buffer(
                 identity=identity,
                 address_space=AddressSpace.DEVICE,
@@ -16376,9 +16382,9 @@ class Worker:
         token: int = 0,
         *,
         retiring: bool = False,
-    ) -> tuple[int, int, int, int, int]:
+    ) -> bytes:
         """Send a VMM command while the caller holds admission and the device lock."""
-        payload = _buffer_export._CONTROL_FRAME.pack(operation, base, size, token, 0)
+        payload = _buffer_export._CONTROL_FRAME.pack(operation, base, size, token)
         if self.level == 2:
             assert self._chip_worker is not None
             reply = _buffer_export._handle_command(self._chip_worker, payload)
@@ -16392,21 +16398,25 @@ class Worker:
                 self._py_control_timeout_s,
                 retiring=retiring,
             )
-        return _buffer_export._CONTROL_FRAME.unpack(reply)
+        if len(reply) != _buffer_export._CONTROL_FRAME.size:
+            raise RuntimeError("invalid VMM mailbox reply size")
+        return reply
 
-    def _allocate_exportable(self, identity: CanonicalIdentity, nbytes: int, worker_id: int) -> int:
-        if str(self._config.get("platform", "")).startswith("a5"):
-            raise ValueError("exportable VMM buffers are supported on A2/A3 only")
-        base, shareable_handle, mapping_bytes, device_id, _reserved = self._vmm_request(
-            worker_id, _buffer_export._ControlOp.ALLOCATE, nbytes
-        )
-        allocation = _buffer_export._AllocationInfo(base, shareable_handle, mapping_bytes, device_id)
+    def _allocate_exportable(
+        self, identity: CanonicalIdentity, nbytes: int, worker_id: int, require_fabric: bool
+    ) -> int:
+        op = _buffer_export._ControlOp.ALLOCATE_FABRIC if require_fabric else _buffer_export._ControlOp.ALLOCATE
+        reply = self._vmm_request(worker_id, op, nbytes)
+        (base,) = _buffer_export._BASE.unpack_from(reply)
+        share = _buffer_export._unpack_share(reply[_buffer_export._BASE.size :], nbytes)
+        allocation = replace(share, base=base)
         self._vmm_buffers[identity] = allocation
         return allocation.base
 
     def export_buffer(self, buffer: Buffer | FixedMemoryAddress) -> BufferExport:
         """Retain one consumer lease over a live, exportable allocation.
 
+        The handle allows access without PID validation. Send it only to trusted consumers.
         The controller holds this Worker alive and arranges computation/consumer ordering.
         A missing control confirmation retains the pending lease and prevents free/close.
 
@@ -16414,7 +16424,7 @@ class Worker:
             buffer: A complete live Buffer allocated by this Worker with exportable=True.
 
         Returns:
-            Same-host VMM metadata; the consumer maps its own device VA from the shareable handle.
+            IPC or Fabric V2 metadata; the consumer maps its own device VA from the shareable handle.
         """
         if isinstance(buffer, FixedMemoryAddress):
             raise ValueError("fixed memory windows cannot be exported")
@@ -16443,6 +16453,8 @@ class Worker:
                     allocation.device_id,
                     allocation.shareable_handle,
                     allocation.mapping_bytes,
+                    allocation.superpod_id,
+                    allocation.fabric_handle,
                 )
                 # A lost retain reply does not prove that the consumer lease was never established.
                 lease = _buffer_export._ExportLease(exported)
