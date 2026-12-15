@@ -17,11 +17,14 @@ from typing import Any, Optional, Union
 
 import pytest
 from simpler import comm_endpoints as ce
+from simpler import comm_region
 from simpler.buffer import AccessMode, AddressSpace, BackendKind, BufferDescriptor, CanonicalIdentity
 from simpler.comm_provider import (
+    ProviderCleanupFailure,
     ProviderReleaseResult,
     ProviderReleaseStatus,
     RegionAllocationError,
+    RegionCleanupCause,
     RegionControlError,
     RegionControlErrorKind,
     RegionOperationKind,
@@ -539,10 +542,10 @@ class _FakeLease:
     def close(self) -> None:
         if self.closed:
             return
-        self.closed = True
         self._calls.append(("mapping_close", self._name))
         if self._fail_close:
             raise RuntimeError(f"{self._name} mapping close failed")
+        self.closed = True
 
 
 class _FakeNativeWorker:
@@ -695,7 +698,16 @@ def region_worker(monkeypatch):
         )
         monkeypatch.setattr(worker, "_consume_worker_host_mapped_cleanup_error", lambda _api: None)
 
-        def fake_import(_worker_id, _resource_id, descriptor, *, part=None, expected_device_id=None, map_counter=False):
+        def fake_import(
+            _worker_id,
+            _resource_id,
+            descriptor,
+            *,
+            part=None,
+            expected_device_id=None,
+            import_owner=None,
+            map_counter=False,
+        ):
             name = "payload" if not leases else "counter"
             lease = _FakeLease(
                 calls,
@@ -842,7 +854,7 @@ def test_region_instance_close_failure_marks_failed_and_poisons_worker(region_wo
             instance.close()
 
     assert instance.state is RegionInstanceState.CLOSE_FAILED
-    assert _tracked(worker) == ()
+    assert _tracked(worker) == (instance,)
     with pytest.raises(RuntimeError, match="no further work is admitted"):
         worker._require_no_ordered_cleanup_failure("test")
     with pytest.raises(RuntimeError, match="not live"):
@@ -855,7 +867,6 @@ def test_region_instance_close_failure_marks_failed_and_poisons_worker(region_wo
         ("import", "counter", 128, RegionPartKind.COUNTER),
         ("mapping_close", "payload"),
         ("mapping_close", "counter"),
-        ("release", 1, 42),
     ]
 
 
@@ -870,7 +881,7 @@ def test_region_instance_close_failure_replays_cached_error(region_worker):
             instance.close()
 
     assert instance.state is RegionInstanceState.CLOSE_FAILED
-    assert _tracked(worker) == ()
+    assert _tracked(worker) == (instance,)
     assert second_excinfo.value is first_excinfo.value
     assert calls == [
         ("allocate", 64, 128),
@@ -878,7 +889,6 @@ def test_region_instance_close_failure_replays_cached_error(region_worker):
         ("import", "counter", 128, RegionPartKind.COUNTER),
         ("mapping_close", "payload"),
         ("mapping_close", "counter"),
-        ("release", 1, 42),
     ]
 
 
@@ -1239,6 +1249,261 @@ def test_allocation_error_with_debt_survives_run_cleanup_until_sweep_without_rel
     assert calls == [("allocate", 64, 128)]
 
 
+@pytest.mark.parametrize("part", [RegionPartKind.PAYLOAD, RegionPartKind.COUNTER])
+def test_interrupted_import_recovers_registered_mapping_before_release(region_worker, monkeypatch, part):
+    worker, calls, leases = region_worker()
+    original_import = worker._import_region_part_lease
+    pending = {}
+
+    def interrupt_import(*args, import_owner, **kwargs):
+        lease = original_import(*args, **kwargs)
+        if kwargs["part"] is part:
+            pending[import_owner] = lease
+            raise KeyboardInterrupt
+        return lease
+
+    def close_owner(owner):
+        pending.pop(owner).close()
+
+    monkeypatch.setattr(worker, "_import_region_part_lease", interrupt_import)
+    monkeypatch.setattr(comm_region, "_worker_host_mapped_region_close_owner", close_owner)
+    with pytest.raises(KeyboardInterrupt):
+        _materialize_default_region(worker)
+    assert not pending
+    assert leases and all(lease.closed for lease in leases)
+    assert calls[-1] == ("release", 1, 42)
+    assert not _tracked(worker)
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_mpi_provider_release_debt_survives_sweep(region_worker, recovered):
+    worker, calls, leases = region_worker(fail_release=True)
+    instance = _materialize_default_region(worker)
+    instance._mpi_provider = True
+    worker._mpi_direct_worker_ids = (1,)
+    native = worker._worker
+    from simpler.worker import _CTRL_DELEGATED_REGION  # noqa: PLC0415
+
+    native.remote_domain_control = lambda worker_id, _command, payload: native.control_payload(
+        None, worker_id, _CTRL_DELEGATED_REGION, payload, None
+    )
+    with worker._control_reservation("test_region_instance"):
+        with pytest.raises(RuntimeError, match="release failed"):
+            instance.close()
+    assert all(lease.closed for lease in leases)
+    if recovered:
+        worker._worker._fail_release = False
+        worker._region_instance_registry.sweep()
+        assert not _tracked(worker)
+        assert instance.state is RegionInstanceState.CLOSED
+    else:
+        with pytest.raises(RuntimeError, match="release failed"):
+            worker._region_instance_registry.sweep()
+        assert _tracked(worker) == (instance,)
+    assert calls.count(("release", 1, 42)) == 2
+    assert [call for call in calls if call[0] == "mapping_close"] == [
+        ("mapping_close", "payload"),
+        ("mapping_close", "counter"),
+    ]
+
+
+@pytest.mark.parametrize("route_unavailable", [False, True])
+def test_nested_provider_release_forwards_only_terminal_route_failure(region_worker, route_unavailable):
+    from simpler.comm_provider_control import (
+        RELEASE_REPLY_BYTES,
+        DelegatedReleaseReplyTag,
+        DelegatedReleaseRequest,
+        encode_request,
+        parse_reply,
+    )
+    from simpler.worker import _forward_delegated_region
+
+    worker, _, _ = region_worker()
+    parent_path = "L4/L3[0]"
+    spec = SimpleNamespace(worker_id=1, level=2)
+    hub = SimpleNamespace(session_snapshot=lambda: (False, "", [1] if route_unavailable else []))
+    worker._mpi_direct_worker_ids = (1,)
+    worker._mpi_direct_session = SimpleNamespace(
+        hub=hub, retired=False, topology=SimpleNamespace(children_of=lambda _rank: [spec]), parent_rank=1
+    )
+
+    def fail(*_args):
+        raise TimeoutError("provider release reply timed out")
+
+    worker._worker.remote_domain_control = fail
+    request = DelegatedReleaseRequest(
+        session_instance_id=bytes.fromhex("0102030405060708"), transaction_id=1, provider_path=b"L4/L3[0]/L2[1]"
+    )
+    staged = encode_request(request, staged_capacity=RELEASE_REPLY_BYTES)
+    with memoryview(staged) as view:
+        if not route_unavailable:
+            with pytest.raises(TimeoutError, match="provider release reply timed out"):
+                _forward_delegated_region(worker, parent_path, view)
+            return
+        _forward_delegated_region(worker, parent_path, view)
+        reply = parse_reply(view).decode_outcome()
+    assert reply.tag == DelegatedReleaseReplyTag.ERROR
+    assert reply.error_kind == RegionControlErrorKind.STORE_LIFECYCLE
+    assert reply.transaction_id == request.transaction_id
+
+
+def test_mpi_region_close_retries_when_only_planning_session_is_retired(region_worker, monkeypatch):
+    worker, calls, leases = region_worker()
+    instance = _materialize_default_region(worker)
+    instance._mpi_provider = True
+    worker._mpi_direct_worker_ids = (1,)
+    hub = SimpleNamespace(session_snapshot=lambda: (False, "", []))
+    session = SimpleNamespace(hub=hub, retired=False, active=True, session_epoch=1, failure="")
+    worker._mpi_direct_session = session
+    worker._worker.check_control_payloads_retired = lambda: None
+    worker._worker.close = lambda: calls.append(("ordered_shutdown",))
+
+    def release(**_route):
+        assert session.retired and all(lease.closed for lease in leases)
+        calls.append(("release_attempt",))
+        if calls.count(("release_attempt",)) == 1:
+            raise TimeoutError("provider release reply timed out")
+        return ProviderReleaseResult(42, ProviderReleaseStatus.ALREADY_GONE)
+
+    monkeypatch.setattr(worker, "_dispatch_delegated_release", release)
+    with pytest.raises(TimeoutError, match="provider release reply timed out"):
+        worker.close()
+    assert _tracked(worker) == (instance,) and ("ordered_shutdown",) not in calls
+    assert worker._region_instance_registry.terminal_release_error is None
+
+    worker.close()
+    assert not _tracked(worker)
+    assert calls.count(("release_attempt",)) == 2
+    assert calls.count(("ordered_shutdown",)) == 1
+
+
+@pytest.mark.parametrize("failure", ["provider_reply", "hub_terminal", "route_unavailable", "vmm_unconfirmed"])
+def test_mpi_terminal_region_release_aborts_without_ordered_shutdown(region_worker, monkeypatch, failure):
+    from simpler.comm_provider_control import DelegatedReleaseReply, DelegatedReleaseReplyTag  # noqa: PLC0415
+
+    worker, calls, leases = region_worker()
+    instance = _materialize_default_region(worker)
+    instance._mpi_provider = True
+
+    def release(*, session_instance_id, transaction_id, provider_path):
+        calls.append(("terminal_release", transaction_id))
+        assert all(lease.closed for lease in leases)
+        if failure == "vmm_unconfirmed":
+            return ProviderReleaseResult(
+                42,
+                ProviderReleaseStatus.CLEANUP_INCOMPLETE,
+                (
+                    ProviderCleanupFailure(
+                        RegionPartKind.PAYLOAD,
+                        RegionOperationKind.RELEASE,
+                        RegionCleanupCause.RELEASE_OUTCOME_UNCONFIRMED,
+                    ),
+                ),
+            )
+        if failure != "provider_reply":
+            raise RuntimeError("Direct MPI release did not get a reply")
+        return DelegatedReleaseReply(
+            tag=DelegatedReleaseReplyTag.ERROR,
+            session_instance_id=session_instance_id,
+            transaction_id=transaction_id,
+            error_kind=RegionControlErrorKind.INTERNAL_INVARIANT,
+        )
+
+    monkeypatch.setattr(worker, "_dispatch_delegated_release", release)
+
+    class Hub:
+        terminal_error = ""
+
+        def fail(self, message):
+            self.terminal_error = message
+            calls.append(("mpi_failure",))
+
+        def session_snapshot(self):
+            error = "health check failed" if failure == "hub_terminal" else ""
+            unavailable = [1] if failure == "route_unavailable" else []
+            return False, error, unavailable
+
+    hub = Hub()
+    worker._mpi_direct_session = SimpleNamespace(hub=hub, retired=False, active=True, session_epoch=1, failure="")
+    worker._mpi_direct_worker_ids = (1,)
+    worker._worker.check_control_payloads_retired = lambda: None
+    worker._worker.close = lambda: calls.append(("abort" if hub.terminal_error else "ordered_shutdown",))
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="provider release.*unconfirmed"):
+            worker.close()
+
+    assert calls.count(("terminal_release", 1)) == 1
+    assert calls[-2:] == [("mpi_failure",), ("abort",)]
+    assert not _tracked(worker)
+    assert instance.state is RegionInstanceState.CLOSE_FAILED
+    completion = worker._close_completion
+    assert completion is not None and completion._outcome is not None
+    assert not completion._outcome.cleanup_complete
+
+
+def test_mpi_host_acknowledges_only_successfully_processed_releases():
+    ctx = _accepted_context()
+    shape = validate_single_owner_region_shape(ctx)
+    instances = []
+    for tx in (1, 2, 3, 4):
+        instance = RegionInstance.planned(ctx, shape)
+        instance._mpi_provider = True
+        ctx.worker._region_instance_registry.track(instance, None)
+        instance._bind_delegated_identity(_DELEGATED_SESSION_A, tx, b"L3/L2[1]")
+        instance._commit_delegated_allocation(tx)
+        instance._state = RegionInstanceState.LIVE
+        instances.append(instance)
+    calls = []
+
+    def release(*, transaction_id, acknowledged_transaction_id=None, **_route):
+        calls.append((transaction_id, acknowledged_transaction_id))
+        if len(calls) == 2:
+            raise RuntimeError("release reply lost")
+        return ProviderReleaseResult(transaction_id, ProviderReleaseStatus.RELEASED)
+
+    ctx.worker._dispatch_delegated_release = release
+    instances[0]._close_owned(poison_on_error=False)
+    with pytest.raises(RuntimeError, match="reply lost"):
+        instances[1]._close_owned(poison_on_error=False)
+    instances[2]._close_owned(poison_on_error=False)
+    instances[1]._close_owned(poison_on_error=False, retry_cleanup=True)
+    instances[3]._close_owned(poison_on_error=False)
+    assert calls == [(1, None), (2, 1), (3, 1), (2, 3), (4, 2)]
+
+
+@pytest.mark.parametrize("status", [ProviderReleaseStatus.CLEANUP_INCOMPLETE, ProviderReleaseStatus.UNKNOWN_RESOURCE])
+def test_mailbox_terminal_release_is_reported_after_unmap_retry(region_worker, monkeypatch, status):
+    worker, calls, leases = region_worker(fail_mapping_close=True)
+    instance = _materialize_default_region(worker)
+    failures = (
+        (ProviderCleanupFailure(RegionPartKind.COUNTER, RegionOperationKind.RELEASE, RegionCleanupCause.BACKEND_ERROR),)
+        if status is ProviderReleaseStatus.CLEANUP_INCOMPLETE
+        else ()
+    )
+
+    def release(**_route):
+        assert all(lease.closed for lease in leases)
+        calls.append(("release_attempt",))
+        return ProviderReleaseResult(42, status, failures)
+
+    monkeypatch.setattr(worker, "_dispatch_delegated_release", release)
+    worker._worker.check_control_payloads_retired = lambda: None
+    worker._worker.close = lambda: calls.append(("mailbox_shutdown",))
+    with pytest.raises(RuntimeError, match="mapping close failed"):
+        worker.close()
+    assert _tracked(worker) == (instance,)
+    assert ("release_attempt",) not in calls
+
+    for lease in leases:
+        lease._fail_close = False
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match=f"provider release unconfirmed.*{status.name}"):
+            worker.close()
+    assert not _tracked(worker) and not instance._provider_release_committed
+    assert calls.count(("release_attempt",)) == 1
+    assert calls.count(("mailbox_shutdown",)) == 1
+
+
 def test_provider_release_failure_keeps_diagnostic_until_sweep(region_worker):
     worker, calls, _leases = region_worker(fail_release=True)
     instance = _materialize_default_region(worker)
@@ -1304,21 +1569,25 @@ def test_payload_validation_close_failure_keeps_primary_and_poisons(region_worke
     assert instance._state is RegionInstanceState.CLOSE_FAILED
     assert instance._cleanup_error is not None
     assert "payload mapping close failed" in str(instance._cleanup_error)
-    assert leases[0].closed is True
+    assert not leases[0].closed
     assert calls == [
         ("allocate", 64, 128),
         ("import", "payload", 64, RegionPartKind.PAYLOAD),
         ("mapping_close", "payload"),
-        ("release", 1, 42),
     ]
     with pytest.raises(RuntimeError, match="no further work is admitted"):
         worker._require_no_ordered_cleanup_failure("test")
+    with pytest.raises(RuntimeError, match="payload mapping close failed"):
+        worker._region_instance_registry.sweep()
+    assert _tracked(worker) == (instance,)
+    assert ("release", 1, 42) not in calls
+    leases[0]._fail_close = False
     worker._region_instance_registry.sweep()
     assert _tracked(worker) == ()
     assert calls.count(("release", 1, 42)) == 1
 
 
-def test_counter_validation_both_close_failures_keep_primary_order_and_release_once(region_worker, monkeypatch):
+def test_counter_validation_both_close_failures_keep_primary_and_hold_provider(region_worker, monkeypatch):
     worker, calls, leases = region_worker(fail_mapping_close=True)
     primary = MaterializationError("counter runtime validation failed")
     _raise_on_part_validation(monkeypatch, RegionPartKind.COUNTER, primary)
@@ -1330,22 +1599,27 @@ def test_counter_validation_both_close_failures_keep_primary_order_and_release_o
     instance = tracked[0]
     assert instance._state is RegionInstanceState.CLOSE_FAILED
     assert instance._cleanup_error is not None
-    assert str(instance._cleanup_error) == "counter mapping close failed"
+    assert str(instance._cleanup_error) == "payload mapping close failed"
     assert [item for item in calls if item[0] in ("mapping_close", "release")] == [
-        ("mapping_close", "counter"),
         ("mapping_close", "payload"),
-        ("release", 1, 42),
+        ("mapping_close", "counter"),
     ]
-    assert leases[0].closed is True
-    assert leases[1].closed is True
+    assert not leases[0].closed
+    assert not leases[1].closed
     with pytest.raises(RuntimeError, match="no further work is admitted"):
         worker._require_no_ordered_cleanup_failure("test")
     worker._region_instance_registry.cleanup_run(None)
+    with pytest.raises(RuntimeError, match="payload mapping close failed"):
+        worker._region_instance_registry.sweep()
+    assert _tracked(worker) == (instance,)
+    assert ("release", 1, 42) not in calls
+    for lease in leases:
+        lease._fail_close = False
     worker._region_instance_registry.sweep()
     assert _tracked(worker) == ()
     assert calls.count(("release", 1, 42)) == 1
-    assert calls.count(("mapping_close", "counter")) == 1
-    assert calls.count(("mapping_close", "payload")) == 1
+    assert calls.count(("mapping_close", "counter")) == 3
+    assert calls.count(("mapping_close", "payload")) == 3
 
 
 def test_clean_partial_import_rollback_closes_and_does_not_poison(region_worker, monkeypatch):
@@ -1360,8 +1634,8 @@ def test_clean_partial_import_rollback_closes_and_does_not_poison(region_worker,
     assert leases[0].closed is True
     assert leases[1].closed is True
     assert [item for item in calls if item[0] in ("mapping_close", "release")] == [
-        ("mapping_close", "counter"),
         ("mapping_close", "payload"),
+        ("mapping_close", "counter"),
         ("release", 1, 42),
     ]
 
@@ -1402,7 +1676,16 @@ def _install_mapped_base_imports(
     counter_base: Optional[int] = 64,
     fail_close: bool = False,
 ) -> None:
-    def fake_import(_worker_id, _resource_id, descriptor, *, part=None, expected_device_id=None, map_counter=False):
+    def fake_import(
+        _worker_id,
+        _resource_id,
+        descriptor,
+        *,
+        part=None,
+        expected_device_id=None,
+        import_owner=None,
+        map_counter=False,
+    ):
         name = "payload" if not leases else "counter"
         lease = _FakeLease(
             calls,
@@ -1441,8 +1724,8 @@ def test_counter_mapped_base_misaligned_is_materialization_error(region_worker, 
     assert leases[0].closed is True
     assert leases[1].closed is True
     assert [item for item in calls if item[0] in ("mapping_close", "release")] == [
-        ("mapping_close", "counter"),
         ("mapping_close", "payload"),
+        ("mapping_close", "counter"),
         ("release", 1, 42),
     ]
 
@@ -1466,8 +1749,8 @@ def test_counter_mapped_base_getter_failure_is_materialization_error(region_work
     assert leases[0].closed is True
     assert leases[1].closed is True
     assert [item for item in calls if item[0] in ("mapping_close", "release")] == [
-        ("mapping_close", "counter"),
         ("mapping_close", "payload"),
+        ("mapping_close", "counter"),
         ("release", 1, 42),
     ]
 
@@ -1490,11 +1773,15 @@ def test_counter_mapped_base_getter_failure_with_close_diagnostic_poisons(region
     instance = tracked[0]
     assert instance._state is RegionInstanceState.CLOSE_FAILED
     assert instance._cleanup_error is not None
-    assert str(instance._cleanup_error) == "counter mapping close failed"
+    assert str(instance._cleanup_error) == "payload mapping close failed"
     assert primary is not instance._cleanup_error
     with pytest.raises(RuntimeError, match="no further work is admitted"):
         worker._require_no_ordered_cleanup_failure("test")
-    assert calls.count(("release", 1, 42)) == 1
+    assert ("release", 1, 42) not in calls
+    with pytest.raises(RuntimeError, match="payload mapping close failed"):
+        worker._region_instance_registry.sweep()
+    for lease in leases:
+        lease._fail_close = False
     worker._region_instance_registry.sweep()
     assert calls.count(("release", 1, 42)) == 1
 
@@ -1668,6 +1955,24 @@ def test_endpoint_unknown_resource_poisons_worker(region_worker):
         _materialize_default_region(worker)
 
 
+def test_draining_provider_without_device_record_fences_admission_only(region_worker):
+    worker, calls, _leases = region_worker()
+    resources = _RunResources()
+    worker._building_run_resources = resources
+    try:
+        instance = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    poison = worker._poison_worker_chip_region_from_endpoint_error
+    assert not poison(RuntimeError("device error 507018"), resources)
+    assert poison(RuntimeError("remote worker_id=0 sequence=5 [L2 draining] device error 507018"), resources)
+    assert instance.data_plane_error is None
+    with pytest.raises(RuntimeError, match="no further work is admitted"):
+        worker._require_no_ordered_cleanup_failure("test")
+    worker._region_instance_registry.cleanup_run(resources)
+    assert len([item for item in calls if item[0] == "release"]) == 1
+
+
 def test_endpoint_duplicate_match_poisons_worker(region_worker):
     worker, calls, _leases = region_worker()
     resources = _RunResources()
@@ -1778,7 +2083,8 @@ def test_record_data_plane_failure_by_allocation_identity_duplicate_match_is_inv
     assert second.data_plane_error is None
 
 
-def test_queue_endpoint_error_correlates_unique_allocation_identity(region_worker):
+@pytest.mark.parametrize("bounded", [False, True])
+def test_queue_endpoint_error_correlates_unique_allocation_identity(region_worker, bounded):
     worker, calls, _leases = region_worker()
     resources = _RunResources()
     worker._building_run_resources = resources
@@ -1787,7 +2093,15 @@ def test_queue_endpoint_error_correlates_unique_allocation_identity(region_worke
     finally:
         worker._building_run_resources = None
     session, transaction_id = instance._allocation_identity
-    error = _queue_endpoint_error(session, transaction_id)
+    if bounded:
+        instance._delegated_transaction_id = (1 << 64) - 1
+        message = (
+            f"SPSC queue endpoint error [session=0x{int.from_bytes(session, 'little'):016x} "
+            f"transaction={instance._delegated_transaction_id}] op=output.try_reserve kind=2 msg=failed"
+        )
+        error = RuntimeError(message[:95].rsplit(" ", 1)[0])
+    else:
+        error = _queue_endpoint_error(session, transaction_id)
     assert worker._poison_spsc_queue_from_endpoint_error(error, resources) is True
     assert instance.data_plane_error is error
     assert instance._close_attempted is False
@@ -2003,7 +2317,7 @@ def test_compatibility_create_uses_projection_result_not_a_fabricated_spec(monke
     monkeypatch.setattr(
         worker,
         "_import_region_part_lease",
-        lambda _worker_id, _resource_id, _desc, *, part=None, expected_device_id=None, map_counter=False: _FakeLease(
+        lambda _worker_id, _resource_id, _desc, *, part=None, **_options: _FakeLease(
             [],
             "payload" if part is RegionPartKind.PAYLOAD else "counter",
             1,
@@ -2440,13 +2754,18 @@ def test_committed_allocated_installs_release_edge_and_close_sends_once():
     mapping_calls: list[str] = []
     payload_error = RuntimeError("payload mapping close failed")
     instance._state = RegionInstanceState.LIVE
-    instance._payload_attachment = _recording_attachment(
-        ctx, "payload", _RecordingLease("payload", mapping_calls, fail=payload_error)
-    )
+    payload_lease = _RecordingLease("payload", mapping_calls, fail=payload_error)
+    instance._payload_attachment = _recording_attachment(ctx, "payload", payload_lease)
     instance._counter_attachment = _recording_attachment(ctx, "counter", _RecordingLease("counter", mapping_calls))
     with pytest.raises(RuntimeError, match="payload mapping close failed"):
         instance._close_owned(poison_on_error=False)
     assert mapping_calls == ["payload", "counter"]
+    assert not releases
+    with pytest.raises(RuntimeError, match="payload mapping close failed"):
+        instance._close_owned(poison_on_error=False)
+    payload_lease.fail = None
+    ctx.worker._region_instance_registry.sweep()
+    assert mapping_calls == ["payload", "counter", "payload"]
     assert releases == [
         {
             "session_instance_id": _DELEGATED_SESSION_A,
@@ -2454,8 +2773,7 @@ def test_committed_allocated_installs_release_edge_and_close_sends_once():
             "provider_path": b"L3/L2[1]",
         }
     ]
-    with pytest.raises(RuntimeError, match="payload mapping close failed"):
-        instance._close_owned(poison_on_error=False)
+    instance._close_owned(poison_on_error=False)
     assert len(releases) == 1
 
 
@@ -2676,6 +2994,7 @@ def test_l3_and_l4_plans_use_the_same_delegated_materializer_core():
     l4_dispatches: list[bytes] = []
     l4_worker = _l4_with_local_l3(device_ids=[4])
     l4_worker._config = {**l4_worker._config, "platform": "a2a3sim", "device_ids": [4]}
+    l4_worker._next_level_workers[0]._config["platform"] = "a2a3sim"
     l4_ctx = _context(
         l4_worker,
         [ce.at("L4", ce.HOST_CPU), ce.at("L4/L3[0]/L2[0]", ce.DEVICE_AICPU)],
@@ -2754,8 +3073,66 @@ def test_delegated_import_failure_sends_one_release(fail_on_import, error_factor
     assert ctx.worker._region_instance_registry._next_delegated_transaction_id == 2
 
 
-def test_delegated_malformed_allocated_reply_does_not_import_or_release():
+@pytest.mark.parametrize("interrupt_at", ["dispatch", "backend", "foreign"])
+def test_mpi_interrupted_allocation_preserves_release_for_retry(monkeypatch, interrupt_at):
     ctx = _accepted_context()
+    worker = ctx.worker
+    worker._mpi_direct_worker_ids = [1]
+    imports = []
+
+    def reply_factory(session, transaction_id, **kwargs):
+        if interrupt_at == "foreign":
+            transaction_id += 1
+        return _posix_allocated_reply(session, transaction_id, **kwargs)
+
+    _install_delegated_dispatch(worker, [], import_calls=imports, reply_factory=reply_factory)
+    dispatch = worker._dispatch_delegated_allocate
+    interrupt = KeyboardInterrupt("after ALLOCATED")
+
+    def interrupted(staged):
+        reply = dispatch(staged)
+        staged[: len(reply)] = reply
+        raise interrupt
+
+    if interrupt_at != "backend":
+        monkeypatch.setattr(worker, "_dispatch_delegated_allocate", interrupted)
+    else:
+
+        def fail_backend(*_args):
+            raise interrupt
+
+        monkeypatch.setattr(worker, "_provider_import_backend_kind", fail_backend)
+    releases = []
+
+    def release(**kwargs):
+        releases.append(kwargs)
+        if len(releases) == 1:
+            raise TimeoutError("lost release reply")
+        return ProviderReleaseResult(provider_resource_id=11, status=ProviderReleaseStatus.ALREADY_GONE)
+
+    monkeypatch.setattr(worker, "_dispatch_delegated_release", release)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        materialize_region_instance(ctx)
+    assert raised.value is interrupt
+    assert not imports
+    if interrupt_at == "foreign":
+        assert not releases
+        assert not _tracked(worker)
+        return
+    assert releases == [
+        {"session_instance_id": ctx.registry.session_instance_id, "transaction_id": 1, "provider_path": b"L3/L2[1]"}
+    ]
+    assert len(_tracked(worker)) == 1
+    worker._region_instance_registry.sweep()
+    assert releases == [releases[0]] * 2
+    assert not _tracked(worker)
+
+
+@pytest.mark.parametrize("mpi", [False, True])
+def test_invalid_descriptors_block_import_and_compensate_confirmed_mpi_allocation(mpi):
+    ctx = _accepted_context()
+    if mpi:
+        ctx.worker._mpi_direct_worker_ids = [1]
     captured: dict[str, RegionInstance] = {}
     original_track = ctx.worker._region_instance_registry.track
 
@@ -2784,12 +3161,17 @@ def test_delegated_malformed_allocated_reply_does_not_import_or_release():
     fatal = ctx.worker._delegated_session_fatal
     assert fatal is not None
     assert excinfo.value is fatal
-    assert instance._delegated_allocation_committed is False
+    assert instance._delegated_allocation_committed is mpi
     assert instance._delegated_release_edge is False
-    assert instance._provider_resource_id == 0
+    assert instance._provider_resource_id == (11 if mpi else 0)
     assert import_calls == []
     assert close_calls == []
-    assert releases == []
+    if mpi:
+        assert releases == [
+            {"session_instance_id": ctx.registry.session_instance_id, "transaction_id": 1, "provider_path": b"L3/L2[1]"}
+        ]
+    else:
+        assert releases == []
     assert ctx.worker._region_instance_registry._delegated_admission_closed is True
     assert id(instance) not in ctx.worker._region_instance_registry._instances
 
@@ -2920,7 +3302,17 @@ def test_epoch_change_after_allocated_releases_without_import(release_status):
 
     ctx.worker._dispatch_delegated_allocate = _stale
     ctx.worker._dispatch_delegated_release = lambda **kwargs: releases.append(kwargs) or ProviderReleaseResult(
-        provider_resource_id=11, status=release_status
+        provider_resource_id=11,
+        status=release_status,
+        failures=(
+            (
+                ProviderCleanupFailure(
+                    RegionPartKind.COUNTER, RegionOperationKind.RELEASE, RegionCleanupCause.BACKEND_ERROR
+                ),
+            )
+            if release_status is ProviderReleaseStatus.CLEANUP_INCOMPLETE
+            else ()
+        ),
     )
     with pytest.raises(MaterializationRefusal) as excinfo:
         materialize_region_instance(ctx)

@@ -169,7 +169,7 @@ static uint32_t g_orch_submit_idx = 0;
 #define CYCLE_COUNT_ORCH_SUBMIT_RECORD(tid)
 #endif
 
-static int32_t orch_mark_fatal(OrchestratorState *orch, int32_t error_code) {
+static int32_t orch_mark_fatal(OrchestratorState *orch, int32_t error_code, bool *first = nullptr) {
     always_assert(orch != nullptr);
     orch->fatal = true;
     if (error_code == SIMPLER_ERROR_NONE || orch->sm_header == nullptr) {
@@ -179,6 +179,7 @@ static int32_t orch_mark_fatal(OrchestratorState *orch, int32_t error_code) {
     int32_t expected = SIMPLER_ERROR_NONE;
     std::atomic<int32_t> &orch_error_code = orch->sm_header->orch_error_code;
     if (orch_error_code.compare_exchange_strong(expected, error_code, std::memory_order_acq_rel)) {
+        if (first != nullptr) *first = true;
         return error_code;
     }
     return expected;
@@ -186,7 +187,8 @@ static int32_t orch_mark_fatal(OrchestratorState *orch, int32_t error_code) {
 
 static void
 orch_report_fatal_v(OrchestratorState *orch, int32_t error_code, const char *func, const char *fmt, va_list args) {
-    int32_t latched_code = orch_mark_fatal(orch, error_code);
+    bool first = false;
+    int32_t latched_code = orch_mark_fatal(orch, error_code, &first);
 
 #if SIMPLER_DFX
     // Flush the current scope's peaks BEFORE the FATAL log line, so the
@@ -206,7 +208,19 @@ orch_report_fatal_v(OrchestratorState *orch, int32_t error_code, const char *fun
     }
 
     char message[1024];
-    vsnprintf(message, sizeof(message), fmt, args);
+    const int length = vsnprintf(message, sizeof(message), fmt, args);
+    if (first && error_code == SIMPLER_ERROR_EXPLICIT_ORCH_FATAL && length > 0) {
+        auto &detail = orch->sm_header->orch_error_detail;
+        size_t bytes = static_cast<size_t>(length);
+        if (bytes >= sizeof(detail)) {
+            // Never publish a truncated numeric identity as a different valid ID.
+            bytes = sizeof(detail) - 1;
+            while (bytes > 0 && message[bytes] != ' ')
+                --bytes;
+        }
+        memcpy(detail, message, bytes);
+        detail[bytes] = '\0';
+    }
     if (latched_code != SIMPLER_ERROR_NONE && latched_code != error_code) {
         unified_log_error(func, "FATAL(code=%d, latched=%d): %s", error_code, latched_code, message);
         return;

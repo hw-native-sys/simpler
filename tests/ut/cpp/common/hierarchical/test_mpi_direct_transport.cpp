@@ -11,12 +11,14 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <exception>
 #include <future>
 #include <memory>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -382,6 +384,49 @@ TEST(MpiDirectTransport, RejectsHelloProfileAndSessionMismatch) {
         MpiDirectTransport transport(hub, WORKER_ID, 1.0, 1.0);
         EXPECT_THROW(transport.expect_hello_ready(), std::runtime_error);
     }
+}
+
+TEST(MpiDirectTransport, DelegatedRegionReleaseRetryIgnoresOnlyTheTimedOutReply) {
+    auto hub = ready_hub();
+    auto transport = std::make_unique<MpiDirectTransport>(hub, WORKER_ID, 1.0, 0.01, true);
+    transport->expect_hello_ready();
+    RemoteL3Endpoint endpoint(WORKER_ID, SESSION_ID, "mpi", std::move(transport));
+    constexpr auto control_name = remote_l3::ControlName::DELEGATED_REGION;
+    // The first two words after the version identify the request size and operation.
+    std::vector<uint8_t> release{0, 0, 2, 0, 0x54, 0x43, 0x52, 0x44, 48, 0, 0, 0, 2, 0, 0, 0};
+    release.resize(72);  // The staging buffer also holds the release reply.
+    release[16] = 1;     // Session identity.
+    release[24] = 2;     // Transaction identity.
+    constexpr std::string_view provider = "L3/L2[7]";
+    release[32] = static_cast<uint8_t>(provider.size());
+    std::copy(provider.begin(), provider.end(), release.begin() + 40);
+
+    EXPECT_THROW(endpoint.control_remote_domain(control_name, release), std::runtime_error);
+    ASSERT_FALSE(hub->terminal());
+    auto first = hub->poll_outbound(0.0);
+    ASSERT_TRUE(first.has_value());
+    hub->complete_outbound(first->ticket);
+
+    remote_l3::ControlReplyPayload reply;
+    reply.sequence = 1;
+    reply.control_name = control_name;
+    reply.result_bytes = {42};
+    hub->deliver(
+        MPI_RANK, MpiDirectTag::COMMAND_REPLY,
+        make_frame(remote_l3::FrameType::CONTROL_REPLY, reply.sequence, remote_l3::encode_control_reply(reply))
+    );
+    reply.sequence = 2;
+    reply.result_bytes = {43};
+    hub->deliver(
+        MPI_RANK, MpiDirectTag::COMMAND_REPLY,
+        make_frame(remote_l3::FrameType::CONTROL_REPLY, reply.sequence, remote_l3::encode_control_reply(reply))
+    );
+    EXPECT_EQ(endpoint.control_remote_domain(control_name, release), reply.result_bytes);
+    EXPECT_FALSE(hub->terminal());
+
+    release[12] = 1;  // An ALLOCATE control has no replay contract.
+    EXPECT_THROW(endpoint.control_remote_domain(control_name, release), std::runtime_error);
+    EXPECT_TRUE(hub->terminal());
 }
 
 TEST(MpiDirectTransport, ExportLeaseCanRetireAfterRetainAndReleaseReplyTimeouts) {

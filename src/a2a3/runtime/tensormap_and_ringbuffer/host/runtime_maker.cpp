@@ -270,6 +270,9 @@ static int32_t read_published_run_status(const HostApi *api, SharedMemoryHeader 
     }
     int32_t orch_error_code = host_header->orch_error_code.load(std::memory_order_relaxed);
     int32_t sched_error_code = host_header->sched_error_code.load(std::memory_order_relaxed);
+    if (orch_error_code == SIMPLER_ERROR_EXPLICIT_ORCH_FATAL) {
+        api->record_orch_error(host_header->orch_error_detail);
+    }
     return runtime_status_from_error_codes(orch_error_code, sched_error_code);
 }
 

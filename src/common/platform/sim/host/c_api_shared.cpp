@@ -1535,7 +1535,9 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     return state->completion_rc;
 }
 
-static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, bool deliver_outputs) try {
+static int finalize_native_run(
+    DeviceContextHandle ctx, RuntimeHandle runtime, bool deliver_outputs, char *detail, size_t capacity
+) try {
     SimNativeRunContext *state = native_run_context(ctx, runtime, "simpler_finalize_run");
     if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     NativeRunPhase phase = state->phase.load(std::memory_order_acquire);
@@ -1612,6 +1614,7 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
                             launched ? 1 : 0
                         ) :
                         0;
+                state->host_api.copy_orch_error(detail, capacity);
                 // This run is the only user of its bindings, so they end here,
                 // after output delivery or its refusal has ended that reader.
                 const int release_rc =
@@ -1651,9 +1654,15 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
     return PTO_RUNTIME_ERR_INTERNAL;
 }
 
-int simpler_finalize_run_with_delivery(DeviceContextHandle ctx, RuntimeHandle runtime, int deliver_outputs) {
+int simpler_finalize_run_with_error(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int deliver_outputs, char *detail, size_t capacity
+) {
     if (deliver_outputs != 0 && deliver_outputs != 1) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    return finalize_native_run(ctx, runtime, deliver_outputs != 0);
+    return finalize_native_run(ctx, runtime, deliver_outputs != 0, detail, capacity);
+}
+
+int simpler_finalize_run_with_delivery(DeviceContextHandle ctx, RuntimeHandle runtime, int deliver_outputs) {
+    return simpler_finalize_run_with_error(ctx, runtime, deliver_outputs, nullptr, 0);
 }
 
 int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime) {

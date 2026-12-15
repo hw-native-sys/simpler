@@ -67,11 +67,26 @@ def test_timeout_is_nonterminal(st_platform, st_device_ids):
 @pytest.mark.device_count(1)
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 def test_peer_rejects_zero_transaction(st_platform, st_device_ids):
-    worker, chip_handle = make_l3_worker(st_platform, int(st_device_ids[0]))
+    _check_zero_transaction(st_platform, st_device_ids, "mailbox")
+
+
+@pytest.mark.platforms(["a2a3sim"])
+@pytest.mark.device_count(1)
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.direct_mpi
+def test_mpi_peer_rejects_zero_transaction(st_platform, st_device_ids, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    _check_zero_transaction(st_platform, st_device_ids, "mpi")
+
+
+def _check_zero_transaction(st_platform, st_device_ids, transport):
+    worker, chip_handle = make_l3_worker(st_platform, int(st_device_ids[0]), l2_transport=transport)
     primary = None
+    submitted = False
     try:
 
         def orch(orch_handle, _args, cfg):
+            nonlocal submitted
             queue = create_queue(orch_handle)
             scalars = list(queue.chip_task_arg_scalars())
             scalars[2] = 0
@@ -79,11 +94,15 @@ def test_peer_rejects_zero_transaction(st_platform, st_device_ids):
             for value in scalars:
                 task_args.add_scalar(int(value))
             orch_handle.submit_next_level(chip_handle, task_args, cfg, worker=0)
+            submitted = True
 
-        with pytest.raises(BaseException) as excinfo:  # noqa: PT011
+        # The chip reports SIMPLER_ERROR_EXPLICIT_ORCH_FATAL for an invalid queue binding.
+        with pytest.raises(RuntimeError, match=r"failed with code -9\b") as excinfo:
             worker.run(orch)
+        assert submitted
         text = _exception_text(excinfo.value)
         assert "transaction=" not in text
+        assert worker._region_instance_registry._instances == {}
     except BaseException as exc:
         primary = exc
         raise

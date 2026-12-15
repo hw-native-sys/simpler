@@ -164,6 +164,91 @@ def test_command_loop_preserves_runtime_error_and_collects_buffer_release_errors
     assert cleanup_errors == ([release_error] if release_fails else [])
 
 
+@pytest.mark.parametrize("level", [2, 3])
+@pytest.mark.parametrize(("version", "flags"), [(2, 0), (1, wire.FRAME_FLAG_GROUP_TARGET)])
+def test_mpi_region_rejects_unsupported_envelope_before_dispatch(monkeypatch, level, version, flags):
+    manifest = _manifest(remote_worker_level=level, mpi_worker_path="L3/L2[0]" if level == 2 else "L4/L3[0]")
+    command = wire.Frame(
+        wire.FrameHeader(wire.FrameType.CONTROL, 1, 0, 1, flags=flags),
+        struct.pack("<III", wire.ControlName.DELEGATED_REGION, version, 0),
+    )
+    end = wire.Frame(wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, 0), b"")
+    replies = Mock()
+    parse = Mock(side_effect=AssertionError("unexpected Region dispatch"))
+    monkeypatch.setattr(remote_l3_session, "read_frame", Mock(side_effect=[command, end]))
+    monkeypatch.setattr(remote_l3_session, "send_frame", Mock())
+    monkeypatch.setattr(remote_l3_session, "_control_reply", replies)
+    monkeypatch.setattr(remote_l3_session, "parse_request", parse)
+    remote_l3_session._run_command_loop(Mock(), manifest, Mock(level=level))
+    parse.assert_not_called()
+    replies.assert_called_once()
+    assert replies.call_args.args[-2] != 0
+    assert "delegated region" in replies.call_args.args[-1]
+
+
+@pytest.mark.parametrize(("shutdown", "holds_resources"), [(False, True), (True, True), (True, False)])
+def test_mpi_provider_loop_only_sweeps_authorized_cleanup(monkeypatch, shutdown, holds_resources):
+    store = Mock(holds_resources=holds_resources, sweep=Mock(return_value=()))
+    worker = Mock(level=2)
+    manifest = _manifest(
+        remote_worker_level=2,
+        rank=1,
+        device_ids=[4],
+        mpi_worker_path="L3/L2[0]",
+        runtime="tensormap_and_ringbuffer",
+    )
+    command = SimpleNamespace(
+        header=wire.FrameHeader(wire.FrameType.CONTROL, 1, 0, 1),
+        payload=b"",
+    )
+    end = (
+        SimpleNamespace(header=wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, 0))
+        if shutdown
+        else RuntimeError("MPI job is closing")
+    )
+    monkeypatch.setattr(remote_l3_session, "read_frame", Mock(side_effect=[command, end]))
+    monkeypatch.setattr(remote_l3_session, "send_frame", Mock())
+    monkeypatch.setattr(remote_l3_session, "_control_result_reply", Mock())
+    monkeypatch.setattr(remote_l3_session, "ProviderRegionStore", Mock(return_value=store))
+    monkeypatch.setattr(remote_l3_session, "handle_terminal_delegated_region", Mock())
+    monkeypatch.setattr(
+        remote_l3_session,
+        "parse_request",
+        Mock(return_value=SimpleNamespace(provider_path=b"L3/L2[0]")),
+    )
+    monkeypatch.setattr(
+        remote_l3_session,
+        "decode_control",
+        Mock(
+            return_value=SimpleNamespace(
+                control_name=wire.ControlName.DELEGATED_REGION,
+                command_bytes=b"",
+                control_version=1,
+            )
+        ),
+    )
+    cleanup_errors = []
+
+    def close_link():
+        store.sweep.assert_called_once_with(release_active=False)
+        if holds_resources:
+            assert isinstance(cleanup_errors[0], remote_l3_session.ProviderRegionDrainUnconfirmed)
+
+    link = Mock(close=Mock(side_effect=close_link))
+    monkeypatch.setattr(remote_l3_session, "_HostImports", Mock(return_value=Mock(link=link)))
+    if shutdown:
+        remote_l3_session._run_command_loop(Mock(), manifest, worker, cleanup_errors=cleanup_errors)
+    else:
+        with pytest.raises(RuntimeError, match="MPI job is closing"):
+            remote_l3_session._run_command_loop(Mock(), manifest, worker, cleanup_errors=cleanup_errors)
+    link.close.assert_called_once_with()
+    if holds_resources:
+        assert len(cleanup_errors) == 1
+        assert isinstance(cleanup_errors[0], remote_l3_session.ProviderRegionDrainUnconfirmed)
+    else:
+        assert not cleanup_errors
+
+
 def test_read_runner_ready_times_out_without_payload():
     ready_r, ready_w = os.pipe()
     try:
