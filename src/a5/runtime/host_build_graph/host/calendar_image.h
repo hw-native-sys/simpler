@@ -71,6 +71,11 @@ struct RangeCalendarImage {
         uint32_t defer_mask;
     };
 
+    struct NotifyResetRange {
+        uint32_t begin{0};
+        uint32_t end{0};
+    };
+
     std::vector<std::byte> bytes;
     std::vector<WaitPatch> waits;
     std::vector<DispatchPatch> dispatches;
@@ -83,6 +88,9 @@ struct RangeCalendarImage {
     CalendarCompletionPlan completion;
     std::array<uint64_t, 3> sync_widths{};
     uint32_t fanin_slot_count{0};
+    std::vector<uint32_t> completion_slot_remap;
+    std::vector<uint32_t> fanin_slot_remap;
+    std::vector<NotifyResetRange> invocation_notify_resets;
     bool uses_cluster_input_share{false};
     bool has_task_timing{false};
     std::array<uint32_t, 2> range_worker_end{};

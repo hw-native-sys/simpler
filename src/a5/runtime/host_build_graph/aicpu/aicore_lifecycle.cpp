@@ -444,7 +444,8 @@ int32_t AicoreLifecycle::initialize_pmu(Runtime *runtime) {
 }
 
 // The calendar leader publishes this after validating all reports and making
-// the topology and reset dependency counters visible. Only this leader writes START.
+// the topology and startup dependency counters (all on 0-Graph; HEAD plus
+// progress_notify on phased Graph calendars) visible. Only this leader writes START.
 void AicoreLifecycle::publish_lifecycle_start() {
     if (is_l0_swimlane_enabled()) {
         for (int32_t i = 0; i < core_count_; ++i) {

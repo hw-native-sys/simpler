@@ -2324,10 +2324,10 @@ class TestWorkerNativeChip:
             host_path=Path("host.so"),
             aicpu_path=Path("cpu.so"),
             aicore_path=Path("core.o"),
-            a5_calendar_host_contract_version=1,
+            a5_calendar_host_contract_version=2,
         )
         task_module._initialize_chip_runtime(fake, 0, bins_with_contract)
-        assert calls[-1][1] == {"required_a5_calendar_host_contract": 1}
+        assert calls[-1][1] == {"required_a5_calendar_host_contract": 2}
 
     def test_in_place_calendar_upgrade_rejects_stale_loaded_host_and_succeeds_fresh_process(
         self, tmp_path, kernel_symbol_runtime
@@ -2346,8 +2346,8 @@ class TestWorkerNativeChip:
 
         mismatch_log = tmp_path / "mismatch_lifecycle.log"
         legacy_host = kernel_symbol_runtime()
-        upgraded_host = kernel_symbol_runtime(calendar_host_contract=1)
-        mismatched_host = kernel_symbol_runtime(calendar_host_contract=2, lifecycle_log=mismatch_log)
+        upgraded_host = kernel_symbol_runtime(calendar_host_contract=2)
+        mismatched_host = kernel_symbol_runtime(calendar_host_contract=1, lifecycle_log=mismatch_log)
 
         lib_dir = tmp_path / "lib"
         rt_dir = lib_dir / "a5" / "sim" / "host_build_graph"
@@ -2387,8 +2387,8 @@ class TestWorkerNativeChip:
 
             # Upgrade the directory in place while the legacy handle stays mapped.
             place_binary(upgraded_host, host_dest)
-            aicpu_dest.write_bytes(b"aicpu-v1")
-            aicore_dest.write_bytes(b"aicore-v1")
+            aicpu_dest.write_bytes(b"aicpu-v2")
+            aicore_dest.write_bytes(b"aicore-v2")
             _write_calendar_manifest(
                 rt_dir / "calendar.sha256",
                 {
@@ -2401,7 +2401,7 @@ class TestWorkerNativeChip:
             builder = RuntimeBuilder("a5sim")
             builder._LIB_DIR = lib_dir
             upgraded_bins = builder.get_binaries("host_build_graph", build=False)
-            assert upgraded_bins.a5_calendar_host_contract_version == 1
+            assert upgraded_bins.a5_calendar_host_contract_version == 2
 
             stale_worker = _ChipWorker()
             with pytest.raises(RuntimeError, match="A5 Calendar host contract"):
@@ -2441,7 +2441,7 @@ from simpler_setup.runtime_builder import RuntimeBuilder
 builder = RuntimeBuilder("a5sim")
 builder._LIB_DIR = Path(sys.argv[1])
 bins = builder.get_binaries("host_build_graph", build=False)
-assert bins.a5_calendar_host_contract_version == 1
+assert bins.a5_calendar_host_contract_version == 2
 worker = _ChipWorker()
 task_module._initialize_chip_runtime(worker, 0, bins)
 try:

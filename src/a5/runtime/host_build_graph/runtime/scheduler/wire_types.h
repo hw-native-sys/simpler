@@ -128,6 +128,9 @@ struct alignas(64) PercounterGraphInvocation {
     uint32_t completed_tasks;
     uint32_t prep_state;
     uint32_t entry_boundary;
+    // Contiguous [begin, end) notify slot indices cleared before publishing this invocation.
+    uint32_t notify_reset_begin{0};
+    uint32_t notify_reset_end{0};
 };
 static_assert(sizeof(PercounterGraphInvocation) == 64, "a graph invocation owns exactly one cache line");
 static_assert(

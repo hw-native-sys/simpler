@@ -93,9 +93,10 @@ Runtime binaries (host `.so`, aicpu `.so`, aicore `.o`) are pre-built during `pi
 
 For A5 `host_build_graph`, deploy and roll back the host, AICPU and AICore
 binaries together with `calendar.sha256` on both hardware and simulation.
-The three binaries must agree on the register table size and the Calendar
-EXIT release word. A mixed pair can acknowledge EXIT while the worker
-continues waiting for a different release value.
+The three binaries must agree on the register table size, the Calendar range
+header and notification reset layout, and the Calendar EXIT release word. A
+mixed pair can acknowledge EXIT while the worker continues waiting for a
+different release value.
 
 `RuntimeBuilder` serializes concurrent builds targeting the same `(arch, variant,
 runtime)` output directory (even when callers use separate cache directories)

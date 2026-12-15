@@ -546,7 +546,7 @@ class DSparkBenchmarkTests(unittest.TestCase):
             for name, path in paths.items():
                 path.write_bytes(f"stub-{name}".encode())
 
-            binaries = RuntimeBinaries(**paths, a5_calendar_host_contract_version=1)
+            binaries = RuntimeBinaries(**paths, a5_calendar_host_contract_version=2)
             fake_builder = Mock()
             fake_builder.get_binaries.return_value = binaries
             with patch.dict(os.environ, {}, clear=False):
@@ -560,7 +560,7 @@ class DSparkBenchmarkTests(unittest.TestCase):
                     self.assertEqual(set(identity["runtime_sha256"]), set(paths))
                     for name, path in paths.items():
                         self.assertEqual(identity["runtime_sha256"][name], adapter.file_hash(path.resolve(strict=True)))
-                    self.assertEqual(identity["a5_calendar_host_contract_version"], 1)
+                    self.assertEqual(identity["a5_calendar_host_contract_version"], 2)
                     self.assertIsNone(identity["gate_sha256"])
 
 

@@ -90,7 +90,7 @@ typedef void *DeviceContextHandle;
 enum {
     PTO_PIPELINE_CONTRACT_ABI_VERSION = 2,
     PTO_PIPELINE_MAX_RESOURCES = 8,
-    SIMPLER_A5_CALENDAR_HOST_CONTRACT_VERSION = 1,
+    SIMPLER_A5_CALENDAR_HOST_CONTRACT_VERSION = 2,
 };
 
 /**
@@ -491,8 +491,9 @@ const PipelineContract *get_pipeline_contract(void);
 
 /**
  * Return the A5 host_build_graph Calendar host contract version supported by
- * this host runtime module (full physical-capacity register table and shared
- * allocation generation propagation). Exported only by A5
+ * this host runtime module (full physical-capacity register table, shared
+ * allocation generation propagation, and 96-byte phased notification reset
+ * calendar wire header / per-invocation reset intervals). Exported only by A5
  * host_build_graph libhost_runtime.so (onboard and sim).
  */
 uint32_t simpler_a5_calendar_host_contract_version(void);
