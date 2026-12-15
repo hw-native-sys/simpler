@@ -97,7 +97,9 @@ struct AicpuExecutor {
     int32_t init(Runtime *runtime);
     int32_t run(Runtime *runtime);
     // Copy one pending argument record for this thread, if the run dumps args.
-    bool service_args_dump(int32_t thread_idx);
+    bool service_args_dump(int32_t thread_idx) {
+        return args_dump_services_ != nullptr && args_dump_services_[thread_idx].step();
+    }
     void deinit(Runtime *runtime);
     void reset_early_graph_state();
     void reset_entry_state();

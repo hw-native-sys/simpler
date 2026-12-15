@@ -95,7 +95,7 @@ void AicpuExecutor::await_shutdown(Runtime *runtime, int32_t thread_idx) {
         uint64_t written = 0;
         while (!shutdown_ready_.load(std::memory_order_acquire) &&
                simpler::percounter::calendar_graph_prepare_step(runtime, control, thread_idx, &prepared, &written)) {
-            if (args_dump_services_ != nullptr) service_args_dump(thread_idx);
+            service_args_dump(thread_idx);
             if (poll_swimlane && ++checks == 64) {
                 checks = 0;
                 chip_swimlane_aicpu_poll_self_scheduled_cores(
@@ -112,7 +112,7 @@ void AicpuExecutor::await_shutdown(Runtime *runtime, int32_t thread_idx) {
     }
     if (timing != nullptr) timing->shutdown_start_cycles = get_sys_cnt_aicpu();
     while (!shutdown_ready_.load(std::memory_order_acquire)) {
-        if (args_dump_services_ != nullptr) service_args_dump(thread_idx);
+        service_args_dump(thread_idx);
         if (poll_swimlane && ++checks == 64) {
             checks = 0;
             chip_swimlane_aicpu_poll_self_scheduled_cores(thread_idx, aicpu_thread_num_, runtime->get_worker_count());
