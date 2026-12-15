@@ -782,12 +782,9 @@ def pytest_configure(config):
     # interactively with `kill -USR1 <pid>`.
     _install_child_faulthandler()
 
-    # xdist worker: bind this process to a single device id from the --device range.
-    # The dispatcher (or the user) supplies --device 0-7; xdist spawns N workers
-    # labelled gw0..gwN-1. We slice device_ids[worker_index] so each worker owns
-    # exactly one device. L2 Worker is session-scoped inside xdist children, so
-    # all tests on this worker share one ChipWorker init().
-    worker_id = os.environ.get("PYTEST_XDIST_WORKER")
+    # Bind gwN to the Nth device only for this session's xdist workers.
+    # Independent pytest subprocesses inherit PYTEST_XDIST_WORKER, but not workerinput.
+    worker_id = getattr(config, "workerinput", {}).get("workerid")
     if worker_id and worker_id.startswith("gw"):
         try:
             idx = int(worker_id[2:])

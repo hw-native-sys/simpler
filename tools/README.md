@@ -67,10 +67,11 @@ The A5 Daily job builds each example and runs its smoke script on an allocated
 card. With the A5 dispatcher built and the CANN environment loaded, use:
 
 ```bash
-export SMOKE_INVENTORY=$(mktemp)
-tools/build_cann_examples.sh dav-c310-cube --build-for-smoke "$SMOKE_INVENTORY"
+SMOKE_INVENTORY=$(mktemp) &&
+export SMOKE_INVENTORY &&
+tools/build_cann_examples.sh dav-c310-cube --build-for-smoke "$SMOKE_INVENTORY" &&
 task-submit --device auto --device-num 4 --env SMOKE_INVENTORY \
-  --run 'tools/build_cann_examples.sh dav-c310-cube --run-only "$TASK_DEVICE" "$SMOKE_INVENTORY"'
+  --run 'bash .claude/skills/onboard-arch-precheck/check.sh a5 && tools/build_cann_examples.sh dav-c310-cube --run-only "$TASK_DEVICE" "$SMOKE_INVENTORY"'
 ```
 
 For a build-only check use `tools/build_cann_examples.sh [cube-arch]`. The
