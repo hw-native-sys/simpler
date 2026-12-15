@@ -376,6 +376,10 @@ ordering-only `WAIT` edges. Handles must come from a NEXT_LEVEL submit in the
 same orchestration run; they are opaque and cannot be constructed by the
 caller.
 
+[`TaskArgs.snapshot_for_replay()`](../../orchestrator.md#1-python-facade-and-c-internal-api)
+copies local argument descriptors. Retain the backing through the last replay.
+Never reuse `orch.alloc()` or `worker.alloc_shared_tensor()` buffers across runs.
+
 ```python
 args = TaskArgs()
 args.add_tensor(Tensor(device_buffer, shapes=(rows, cols), dtype=DataType.FLOAT32), TensorArgType.INPUT)

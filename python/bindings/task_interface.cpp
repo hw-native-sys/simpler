@@ -3326,6 +3326,21 @@ NB_MODULE(_task_interface, m) {
         )
 
         .def("clear", &TaskArgs::clear)
+        .def(
+            "snapshot_for_replay",
+            [](const TaskArgs &args) -> std::optional<TaskArgs> {
+                if (args.explicit_dep_count() != 0 || !args.ccu_bindings().empty()) return std::nullopt;
+                for (int32_t i = 0; i < args.tensor_count(); ++i) {
+                    const auto backend = static_cast<BackendKind>(args.tensor(i).buffer.backend_kind);
+                    if (args.transfer(i) == TensorTransfer::MAP || backend == BackendKind::REMOTE_SIDECAR ||
+                        backend == BackendKind::SHARED_FD_SLICE || backend == BackendKind::VMM_SHAREABLE) {
+                        return std::nullopt;
+                    }
+                }
+                return args;
+            },
+            "Copy local argument descriptors for replay, or return None for unsupported metadata."
+        )
 
         .def(
             "__len__",

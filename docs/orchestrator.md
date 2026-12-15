@@ -26,6 +26,24 @@ return opaque `TaskHandle` objects. A later `TaskArgs.add_dep(handle)` or
 inference cannot derive.
 `submit_sub` and `submit_sub_group` still return `None`.
 
+`TaskArgs.snapshot_for_replay()` copies tensor views, tags, transfer requests,
+and scalars into an independent builder for local `submit_next_level` or
+`submit_next_level_group` calls. It returns `None` for explicit task dependencies,
+CCU bindings, `TensorTransfer.MAP`, remote sidecars, domain-context bindings,
+file-backed heap slices (`SHARED_FD_SLICE`) and Region-private `VMM_SHAREABLE` handles.
+
+The snapshot does not copy tensor data or extend any resource lifetime. Keep
+buffer addresses and identities stable and retain the buffers and any resources
+named by scalars until the last replay completes. Never replay intermediates
+from `orch.alloc()` or `worker.alloc_shared_tensor()` across runs. Their heap
+slots can be reused after scope exit and consumer completion, even when a
+fork-inherited `FORK_SHM` view yields a snapshot.
+
+Each submission infers dependencies for the current run and applies the usual
+submission checks. Device allocations are checked against the target worker.
+The runtime cannot verify the lifetime of fork-inherited host addresses or
+resources named by scalars.
+
 The C++ `SubmitResult` name is an alias of the same run-scoped handle:
 
 ```cpp
