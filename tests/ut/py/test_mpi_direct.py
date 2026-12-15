@@ -23,6 +23,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, call
 
 import pytest
@@ -297,6 +298,79 @@ def test_standalone_l3_keeps_all_l2_placements_in_mpi():
         assert [(spec.rank, spec.worker_id, spec.level) for spec in topology.executors] == [(1, 0, 2), (2, 1, 2)]
         assert tuple(spec.host for spec in topology.executors) == hosts
         assert load_runtime_manifest_data(topology.runtime_manifest(27)) == (topology, 27)
+
+
+@pytest.mark.parametrize(("platform", "profile"), [("a5", "mpi"), ("a5sim", "sim")])
+def test_a5_direct_hbg_tree(platform, profile):
+    local, peer = "192.0.2.1", "192.0.2.2"
+    with Worker(
+        level=4,
+        platform=platform,
+        runtime="host_build_graph",
+        deployment={
+            "controller_host": local,
+            "children": [
+                {"host": peer, "device_ids": [3, 1], "disable_pgo": True},
+                {"device_ids": [3]},
+                {"role": "subworker", "host": peer},
+            ],
+        },
+        num_sub_workers=1,
+    ) as worker:
+        assert worker._owned_mpi_launch is not None
+        topology = worker._owned_mpi_launch.topology
+        assert load_runtime_manifest_data(topology.runtime_manifest(7)) == (topology, 7)
+        assert (topology.controller_runtime, topology.controller_comm_profile) == ("host_build_graph", profile)
+        remote, here, host, extra = topology.children_of(0)
+        assert remote.rank > here.rank
+        assert topology.device_members(remote) == ((3, peer, 0), (1, peer, 1))
+        assert topology.device_members(here) == ((3, local, 2),)
+        assert [(s.worker_id, s.host) for s in (host, extra)] == [(2, peer), (3, local)]
+        assert all(s.platform == platform for s in topology.executors)
+        for spec in topology.executors:
+            if spec.level:
+                assert (spec.runtime, spec.comm_profile) == ("host_build_graph", profile)
+                assert spec.disable_pgo == (spec.host == peer)
+            else:
+                assert spec.runtime == "python" and not spec.device_ids
+
+
+@pytest.mark.parametrize("overrides", [{"comm_profile": "a3-fabric-v1"}, {"runtime": "bad"}, {"platform": "a2a3"}])
+def test_a5_l4_rejects_mismatched_parent(overrides):
+    child = dict(platform="a5", runtime="host_build_graph", device_ids=[0])
+    config = {"platform": "a5", "runtime": "host_build_graph", **overrides}
+    with pytest.raises(ValueError, match="platform|runtime"):
+        Worker(level=4, deployment={"children": [child]}, **config)
+
+
+def test_a5_direct_l3_is_explicit():
+    options: dict[str, Any] = dict(
+        level=3, platform="a5", runtime="host_build_graph", device_ids=[4, 0], disable_pgo=True
+    )
+    with Worker(**options) as local:
+        assert not local._use_default_l3_mpi and local._owned_mpi_launch is None
+    with Worker(**options, l2_transport="mpi") as worker:
+        assert worker._owned_mpi_launch is not None
+        topology = worker._owned_mpi_launch.topology
+        assert [(s.worker_id, s.device_ids) for s in topology.children_of(0)] == [(0, (4,)), (1, (0,))]
+        assert all(s.disable_pgo and s.comm_profile == "mpi" for s in topology.executors)
+        with pytest.raises(ValueError, match="communication domains"):
+            worker._resolved_global_nodes()
+
+
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        ({"runtime": "bad"}, "runtime"),
+        ({"device_ids": [-1]}, "device_ids"),
+        ({"comm_profile": "a3-fabric-v1"}, "comm_profile"),
+        ({"device_ids": [1, 1]}, "host/device"),
+    ],
+)
+def test_a5_mpi_rejects_invalid_placement(options, error):
+    config = {"platform": "a5", "runtime": "host_build_graph", "device_ids": [1], **options}
+    with pytest.raises(ValueError, match=error):
+        Worker(level=3, l2_transport="mpi", **config)
 
 
 def test_subworker_rank_follows_its_parent_without_renumbering_devices():
@@ -1168,9 +1242,12 @@ def test_controller_attach_rejects_local_children(children):
     assert not context._workers
 
 
-def test_mpi_l2_buffer_from_previous_session_cannot_access_reused_id():
+@pytest.mark.parametrize(
+    ("platform", "runtime"), [("a2a3sim", "tensormap_and_ringbuffer"), ("a5sim", "host_build_graph")]
+)
+def test_mpi_l2_buffer_from_previous_session_cannot_access_reused_id(platform, runtime):
     def started_worker():
-        worker = Worker(level=3, platform="a2a3sim", controller_host="127.0.0.1", device_ids=[0])
+        worker = Worker(level=3, platform=platform, runtime=runtime, controller_host="127.0.0.1", device_ids=[0])
         backing = ctypes.c_uint64()
         native = Mock(remote_malloc=Mock(return_value=(0, 1, 1, int(RemoteAddressSpace.REMOTE_DEVICE), 8, 0, 0, 0)))
         native.remote_copy_to.side_effect = lambda _worker, _buffer, _gen, _offset, source, size, _capacity: (

@@ -230,6 +230,16 @@ tag cannot authorize additional host writes. Strided HOST/NONE views are accepte
 HOST/NONE views with a writer are rejected. Empty views bind but have no readable
 or writable elements. Bind does not create a device allocation for these views.
 
+Direct MPI additionally requires contiguous staged Host views. A5 HBG
+supports small Host inputs, outputs and `HOST/NONE` control data through
+the [inline TASK protocol](remote-l3-worker-design/protocol.md). The staging
+arena and writeback each have a 1 MiB limit per task. Reusing the parent
+Buffer across runs is supported. Each MPI hop stages fresh bytes, so the
+child cannot retain the parent's virtual address. For resident device
+data, allocate on the owning L2 via `worker.device_memory(worker_id=...)`
+or `orch.alloc_child_tensor`. Copy once and reuse the logical Buffer
+reference. The owner checks its identity and generation on later access.
+
 After H2D binding, the orchestration argument is DEVICE/NONE. Device tasks,
 Graph boundaries and dispatch predicates reject HOST arguments. HBG host access
 rejects DEVICE arguments regardless of producer readiness: it performs no hidden
@@ -241,7 +251,7 @@ copy it before submitting the next call. The caller retains host backing through
 completion; argument registration does not transfer its ownership.
 
 Remote protocol v6 represents location defaults and carries transfer metadata
-for staged Host tensors on declarative L4-to-L3 endpoints and A2/A3 `host_build_graph`
+for staged Host tensors on declarative L4-to-L3 endpoints and A2/A3 or A5 `host_build_graph`
 L2 Direct MPI endpoints. The encoder rejects requests the selected endpoint cannot represent.
 Tensor/ChipTensor sizes remain 144/72 bytes; the internal ChipTensor carrier uses
 byte 70 for the request. Local endpoints must use the same build, as for every

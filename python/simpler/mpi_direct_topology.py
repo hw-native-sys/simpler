@@ -21,13 +21,24 @@ from typing import Any
 
 from .remote_l3_limits import MAX_FRAME_BYTES
 
-
-def supports_a3_direct_mpi(platform: str, runtime: str) -> bool:
-    return platform in ("a2a3", "a2a3sim") and runtime in ("tensormap_and_ringbuffer", "host_build_graph")
+_MPI_PROFILES = {"a2a3": "a3-fabric-v1", "a2a3sim": "sim", "a5": "mpi", "a5sim": "sim"}
 
 
 def supports_mpi_l2_host_none(platform: str, runtime: str) -> bool:
-    return platform in ("a2a3", "a2a3sim") and runtime == "host_build_graph"
+    return platform in _MPI_PROFILES and runtime == "host_build_graph"
+
+
+def supports_direct_mpi(platform: str, runtime: str) -> bool:
+    return supports_mpi_l2_host_none(platform, runtime) or (
+        platform in ("a2a3", "a2a3sim") and runtime == "tensormap_and_ringbuffer"
+    )
+
+
+def mpi_compute_profile(platform: str, runtime: str) -> str:
+    """A5 uses MPI for computation without a global communication backend."""
+    if not supports_direct_mpi(platform, runtime):
+        raise ValueError(f"unsupported Direct MPI platform {platform!r} with runtime {runtime!r}")
+    return _MPI_PROFILES[platform]
 
 
 def _normalize_device_ips(device_ips: Sequence[str | None] | None, count: int) -> tuple[str | None, ...]:
@@ -137,7 +148,7 @@ def expand_l4_mpi_topology(
 
 
 def build_l4_mpi_topology(
-    deployment: Mapping[str, Any], *, num_sub_workers: int = 0, platform: str | None = None
+    deployment: Mapping[str, Any], *, num_sub_workers: int = 0, platform: str | None = None, runtime: str | None = None
 ) -> dict[str, Any]:
     """Convert a Worker deployment into a rank tree in child declaration order."""
     if not isinstance(deployment, Mapping) or deployment.keys() - {"controller_host", "children"}:
@@ -158,6 +169,7 @@ def build_l4_mpi_topology(
         "platform",
         "runtime",
         "global_device_ranks",
+        "disable_pgo",
         "enable_sdma",
         "collect_across_runs",
         "num_sub_workers",
@@ -170,8 +182,8 @@ def build_l4_mpi_topology(
             host = root
         role = child.get("role", "worker")
         child_platform = child.get("platform", default_platform)
-        if child_platform not in ("a2a3", "a2a3sim") or (platform and child_platform != platform):
-            raise ValueError("automatic L4 launch requires an A2/A3 L3 matching the parent platform")
+        if child_platform not in _MPI_PROFILES or (platform and child_platform != platform):
+            raise ValueError("automatic L4 launch requires a supported child platform matching the parent platform")
         if role == "subworker":
             if child.keys() - {"role", "host", "platform"}:
                 raise ValueError("a Host subworker cannot own devices or children")
@@ -183,9 +195,8 @@ def build_l4_mpi_topology(
         child_subworkers = _subworker_count(child.get("num_sub_workers", 0))
         if not isinstance(devices, Sequence) or isinstance(devices, (str, bytes)) or not (devices or child_subworkers):
             raise ValueError(f"L3 worker_id {worker_id} requires non-empty device_ids or Python subworkers")
-        runtime = child.get("runtime", "tensormap_and_ringbuffer")
-        if not supports_a3_direct_mpi(child_platform, runtime):
-            raise ValueError("automatic L4 launch requires an A2/A3 tensor-map or host-built graph L3")
+        child_runtime = child.get("runtime", runtime if runtime is not None else "tensormap_and_ringbuffer")
+        profile = mpi_compute_profile(child_platform, child_runtime)
         executors.append(
             {
                 **{key: value for key, value in child.items() if key != "role"},
@@ -193,17 +204,21 @@ def build_l4_mpi_topology(
                 "worker_id": worker_id,
                 "host": host,
                 "platform": child_platform,
-                "runtime": runtime,
+                "runtime": child_runtime,
                 "device_ids": list(devices),
-                "comm_profile": "sim" if child_platform == "a2a3sim" else "a3-fabric-v1",
+                "comm_profile": profile,
             }
         )
     if host_workers and not any(node["device_ids"] for node in executors):
         raise ValueError("L4 Host subworkers require a compute child with devices")
+    controller = {"controller_platform": default_platform}
+    if default_platform in ("a5", "a5sim"):
+        controller["controller_runtime"] = runtime if runtime is not None else "host_build_graph"
+        controller["controller_comm_profile"] = mpi_compute_profile(default_platform, controller["controller_runtime"])
     expanded, _ = expand_l4_mpi_topology(
         {
             "controller_host": root,
-            "controller_platform": default_platform,
+            **controller,
             "executor_ranks": executors,
             "num_sub_workers": _subworker_count(num_sub_workers),
         },
@@ -294,6 +309,7 @@ class MpiDirectExecutorSpec:
     level: int = 3
     parent_rank: int = 0
     collect_across_runs: bool = False
+    disable_pgo: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MpiDirectExecutorSpec:
@@ -303,6 +319,7 @@ class MpiDirectExecutorSpec:
                 "Use host for explicit rank placement."
             )
         spec = cls(
+            disable_pgo=data.get("disable_pgo", False),
             collect_across_runs=data.get("collect_across_runs", False),
             enable_sdma=data.get("enable_sdma", False),
             level=int(data.get("level", 3)),
@@ -317,6 +334,16 @@ class MpiDirectExecutorSpec:
             comm_profile=str(data.get("comm_profile", "sim")),
             global_device_ranks=tuple(int(item) for item in data.get("global_device_ranks", ())),
         )
+        if type(spec.disable_pgo) is not bool or (
+            spec.disable_pgo and (spec.platform not in ("a5", "a5sim") or spec.runtime != "host_build_graph")
+        ):
+            raise ValueError("disable_pgo must be a boolean and requires A5 host_build_graph when enabled")
+        if (
+            spec.level
+            and spec.platform in ("a5", "a5sim")
+            and spec.comm_profile != mpi_compute_profile(spec.platform, spec.runtime)
+        ):
+            raise ValueError("executor comm_profile does not match its MPI platform")
         if type(spec.enable_sdma) is not bool:
             raise ValueError("executor enable_sdma must be a boolean")
         if type(spec.collect_across_runs) is not bool:
@@ -328,7 +355,7 @@ class MpiDirectExecutorSpec:
         if spec.level not in (0, 2, 3) or spec.parent_rank < 0:
             raise ValueError("executor must be a CPU SubWorker, L2 or L3 with a non-negative parent rank")
         if spec.level == 0 and (
-            spec.platform not in ("cpu", "a2a3", "a2a3sim")
+            (spec.platform != "cpu" and spec.platform not in _MPI_PROFILES)
             or spec.runtime != "python"
             or spec.device_ids
             or spec.num_sub_workers

@@ -26,19 +26,24 @@ from simpler.mpi_direct_topology import MpiDirectTopology
 
 
 @pytest.mark.parametrize("resources_remain", [False, True])
-def test_standalone_l2_reports_startup_rollback(monkeypatch, resources_remain):
+@pytest.mark.parametrize(
+    ("platform", "runtime"), [("a2a3sim", "tensormap_and_ringbuffer"), ("a5sim", "host_build_graph")]
+)
+def test_standalone_l2_reports_startup_rollback(monkeypatch, resources_remain, platform, runtime):
     topology = MpiDirectTopology.from_dict(
         {
             "controller_level": 3,
             "controller_host": "127.0.0.1",
-            "controller_platform": "a2a3sim",
+            "controller_platform": platform,
+            "controller_runtime": runtime,
             "executor_ranks": [
                 {
                     "rank": 1,
                     "worker_id": 0,
                     "level": 2,
                     "host": "127.0.0.1",
-                    "platform": "a2a3sim",
+                    "platform": platform,
+                    "runtime": runtime,
                     "device_ids": [0],
                 }
             ],
