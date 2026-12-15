@@ -509,4 +509,97 @@ TEST_F(InDieFixture, RejectedSubmissionsCannotPublishOrReclaim) {
     }
 }
 
+static_assert(
+    sizeof(simpler::rdma::InDieCompletionCache) ==
+    simpler::rdma::InDieCompletionCache::kCapacity * sizeof(simpler::rdma::InDieCompletionCursor) + sizeof(uint64_t)
+);
+
+TEST_F(InDieFixture, CompletionCacheResetOnEmptyCacheIsNoop) {
+    simpler::rdma::InDieCompletionCache cache;
+    cache.reset();
+    EXPECT_EQ(cache.next, 0U);
+    EXPECT_EQ(cache.count, 0U);
+
+    auto &c = cache.cursor_for(0x1000, 1, 7);
+    c.depth = 32;
+    EXPECT_EQ(cache.next, 1U);
+    EXPECT_EQ(cache.count, 1U);
+    EXPECT_EQ(&cache.cursor_for(0x1000, 1, 7), &cache.cursors[0]);
+    EXPECT_EQ(cache.next, 1U);
+    EXPECT_EQ(cache.count, 1U);
+}
+
+TEST_F(InDieFixture, CompletionCachePartialFillResetAndPostResetReuse) {
+    simpler::rdma::InDieCompletionCache cache;
+    for (uint64_t i = 1; i <= 5; ++i) {
+        auto &c = cache.cursor_for(0x2000, static_cast<uint32_t>(i), 10 + i);
+        c.depth = static_cast<uint32_t>(i * 4);
+    }
+    EXPECT_EQ(cache.next, 5U);
+    EXPECT_EQ(cache.count, 5U);
+
+    // Place a sentinel beyond high-water to verify bounded scan/reset stays within [0, next).
+    cache.cursors[10].workspace = 0xDEAD;
+    cache.cursors[10].queue_index = 9;
+    cache.cursors[10].owner_epoch = 99;
+    EXPECT_EQ(cache.cursor_for(0x2000, 1, 11).depth, 4U);
+
+    cache.reset();
+    EXPECT_EQ(cache.next, 0U);
+    EXPECT_EQ(cache.count, 0U);
+    for (size_t i = 0; i < 5; ++i) {
+        EXPECT_EQ(cache.cursors[i].workspace, 0U);
+        EXPECT_EQ(cache.cursors[i].depth, 0U);
+    }
+    EXPECT_EQ(cache.cursors[10].workspace, 0xDEADU);
+
+    auto &reused = cache.cursor_for(0x2000, 1, 11);
+    EXPECT_EQ(&reused, &cache.cursors[0]);
+    EXPECT_EQ(reused.depth, 0U);
+    EXPECT_EQ(cache.count, 1U);
+    EXPECT_EQ(cache.next, 1U);
+}
+
+TEST_F(InDieFixture, CompletionCacheWraparoundAndFullReset) {
+    simpler::rdma::InDieCompletionCache cache;
+    const size_t cap = simpler::rdma::InDieCompletionCache::kCapacity;
+    for (size_t i = 0; i < cap; ++i) {
+        auto &c = cache.cursor_for(0x3000, static_cast<uint32_t>(i), i + 1);
+        c.depth = static_cast<uint32_t>(100 + i);
+    }
+    EXPECT_EQ(cache.next, 0U);
+    EXPECT_EQ(cache.count, cap);
+    EXPECT_EQ(cache.cursor_for(0x3000, 0, 1).depth, 100U);
+    EXPECT_EQ(
+        cache.cursor_for(0x3000, static_cast<uint32_t>(cap - 1), cap).depth, static_cast<uint32_t>(100 + cap - 1)
+    );
+
+    // Distinct entry after full fill overwrites slot 0 and advances next to 1.
+    auto &evicted = cache.cursor_for(0x4000, 0, 999);
+    EXPECT_EQ(&evicted, &cache.cursors[0]);
+    EXPECT_EQ(evicted.depth, 0U);
+    for (size_t i = 1; i <= cap; ++i) {
+        auto &slot = cache.cursor_for(0x4000, static_cast<uint32_t>(i), 999);
+        EXPECT_EQ(&slot, &cache.cursors[i % cap]);
+        EXPECT_EQ(cache.count, cap);
+    }
+    EXPECT_EQ(&cache.cursor_for(0x4000, 1, 999), &cache.cursors[1]);
+    EXPECT_EQ(cache.next, 1U);
+    EXPECT_EQ(cache.count, cap);
+
+    cache.reset();
+    EXPECT_EQ(cache.next, 0U);
+    EXPECT_EQ(cache.count, 0U);
+    for (size_t i = 0; i < cap; ++i) {
+        EXPECT_EQ(cache.cursors[i].workspace, 0U);
+        EXPECT_EQ(cache.cursors[i].owner_epoch, 0U);
+        EXPECT_EQ(cache.cursors[i].depth, 0U);
+    }
+
+    auto &fresh = cache.cursor_for(0x4000, 0, 999);
+    EXPECT_EQ(&fresh, &cache.cursors[0]);
+    EXPECT_EQ(cache.next, 1U);
+    EXPECT_EQ(cache.count, 1U);
+}
+
 }  // namespace

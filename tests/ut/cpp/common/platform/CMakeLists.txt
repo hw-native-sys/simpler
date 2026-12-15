@@ -508,6 +508,7 @@ add_device_phase_capture_test(test_device_phase_capture_compile_off 0 1 0)
 # ---------------------------------------------------------------------------
 
 platform_case(test_runtime_timeout_config.cpp PER_ARCH)
+platform_case(test_device_time.cpp PER_ARCH)
 
 # Both axes for all four PMU cases: the records they build carry the runtime's
 # TaskId, so each resolves its bare "task_id.h" to the runtime it was built for.
