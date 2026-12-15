@@ -10,6 +10,7 @@
 """Whole original cases; all operator math runs through native public entries."""
 
 import json
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -18,6 +19,7 @@ from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import peer_routes, read
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program
+from tests.st.wse.host_build_graph.dsv41.operators.hc_qa.kernels.orchestration.deploy import OBSERVATION_BYTES
 
 from . import application
 
@@ -42,66 +44,60 @@ SHAPES = {
 @pytest.mark.parametrize("case", application.cases)
 def test_hc_qa(case, tmp_path, native_profile, st_platform, st_device_ids):
     built = program.build(st_platform, build_dir=str(tmp_path / "build"))
-    transfer = None
     worker = Worker(
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
     )
     try:
-        handles = (
-            {mode: worker.register(value) for mode, value in built.items()}
-            if isinstance(built, dict)
-            else worker.register(built)
-        )
+        handle = worker.register(built)
         worker.init()
         config = CallConfig()
         config.enable_chip_swimlane = 2
-        config.output_prefix = str(tmp_path / "trace")
         all_values = {}
         checks = set()
         routes = []
 
         def run(inputs):
-            kwargs = {"transfer_program": transfer} if transfer is not None else {}
-            binding = program.deploy(worker, inputs, **kwargs, device_ids=st_device_ids)
-            for iteration in range(2):
-                config.output_prefix = str(tmp_path / "trace" / str(iteration))
-                program.launch(worker, handles, binding, config).wait(timeout=1800)
-                values = {
-                    name: {
-                        rank: read(worker, endpoint, dtype, shape)
-                        for rank, endpoint in binding.output_endpoints[name].items()
+            binding = program.deploy(worker, inputs, device_ids=st_device_ids)
+            statistics = replace(binding, observations=binding.statistics_observations)
+            observation_endpoints = (*binding.observations.values(), *statistics.observations.values())
+            # Each PE reduces two statistics chunks on ranks 0 and 1 but has one QA chunk on every rank.
+            expected_stats = {rank: 4 * (80 if rank < 2 else 2) for rank in range(80)}
+            expected_qa = dict.fromkeys(range(80), 4 * 80)
+            zero = worker.create_buffer(OBSERVATION_BYTES)
+            try:
+                zero.shm.buf[:] = bytes(OBSERVATION_BYTES)
+                for iteration in range(2):
+                    for endpoint in observation_endpoints:
+                        worker.copy_to(endpoint.address, zero)
+                    config.output_prefix = str(tmp_path / "trace" / str(iteration))
+                    program.launch(worker, handle, binding, config).wait(timeout=1800)
+                    iteration_routes = {
+                        "statistics": peer_routes(worker, statistics, 80),
+                        "qa": peer_routes(worker, binding, 80),
                     }
-                    for name, (shape, dtype) in SHAPES.items()
-                }
-                if all_values:
-                    for name, owners in values.items():
-                        for rank, value in owners.items():
-                            assert np.array_equal(value, all_values[name][rank])
-                all_values.update(values)
-                if hasattr(binding, "peers"):
-                    routes.append(peer_routes(worker, binding, 80))
-                else:
-                    routes.append(binding.replicas.verify(worker))
-            return values
+                    for name, expected in (("statistics", expected_stats), ("qa", expected_qa)):
+                        actual = {row["rank"]: row["records"] for row in iteration_routes[name]}
+                        assert actual == expected, f"iteration {iteration}: incomplete {name} route observations"
+                    routes.append(iteration_routes)
 
-        def compare(actual, expected=None, *, final_check=None, atol=0, rtol=0, max_nrms=None):
-            if final_check is not None:
-                checks.add(final_check)
-                return
-            values = np.stack([actual[rank] for rank in sorted(actual)])
-            assert values.shape == expected.shape
-            assert values.dtype == expected.dtype
-            if max_nrms is None and atol == 0 and rtol == 0:
-                assert np.array_equal(values, expected)
-                return
-            for value, reference in zip(values, expected, strict=True):
-                delta = value.astype("f8") - reference
-                assert np.isfinite(delta).all()
-                assert np.all(np.abs(delta) <= atol + rtol * np.abs(reference))
-                if max_nrms is not None:
-                    distance = np.linalg.norm(delta)
-                    reference_norm = np.linalg.norm(reference.astype("f8"))
-                    assert distance <= max_nrms * reference_norm
+                    values = {
+                        name: {
+                            rank: read(worker, endpoint, dtype, shape)
+                            for rank, endpoint in binding.output_endpoints[name].items()
+                        }
+                        for name, (shape, dtype) in SHAPES.items()
+                    }
+                    if all_values:
+                        for name, owners in values.items():
+                            for rank, value in owners.items():
+                                assert np.array_equal(value, all_values[name][rank])
+                    all_values.update(values)
+            finally:
+                worker.release_buffer(zero)
+            return all_values
+
+        def compare(_actual, *, final_check):
+            checks.add(final_check)
 
         application.example(case, run, compare)
         for check in checks:

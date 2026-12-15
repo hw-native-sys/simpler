@@ -12,7 +12,7 @@
 from dataclasses import dataclass
 
 import numpy as np
-from simpler.task_interface import DataType, TaskArgs, TaskHandle, TensorArgType
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from tests.st.wse.host_build_graph.dsv41.common import host_binding
 from tests.st.wse.host_build_graph.dsv41.common.deployment import require_die
@@ -32,22 +32,23 @@ class Binding:
     outputs: dict
     frames: tuple
 
-    def register(self, worker, qa_callable, fixture_callable):
-        return worker.register(qa_callable), worker.register(fixture_callable)
+    def register(self, worker, qa_programs, fixture_callable):
+        qa_handles = {count: worker.register(callable) for count, callable in qa_programs.items()}
+        return qa_handles, worker.register(fixture_callable)
 
     def launch(self, orch, handles, config):
-        qr = self.qa.launch(orch, handles[0], config)
-        assert isinstance(qr, TaskHandle)
+        qa_handles, fixture_handle = handles
+        qr = self.qa.launch(orch, qa_handles, config)
         tasks = []
         for child, arenas in enumerate(self.fixture):
             task = TaskArgs()
             for arena in arenas:
                 task.add_tensor(arena, TensorArgType.INOUT)
             task.add_scalar(child)
-            task.add_dep(qr)
+            task.add_dep(*qr)
             tasks.append(task)
-        fixture = orch.submit_next_level_group(handles[1], tasks, config, workers=list(range(4)))
-        return dict(qr_dependencies=(qr, fixture), weight_dependencies=(fixture,), k_dependencies=(fixture,))
+        fixture = orch.submit_next_level_group(fixture_handle, tasks, config, workers=list(range(4)))
+        return dict(qr_dependencies=(*qr, fixture), weight_dependencies=(fixture,), k_dependencies=(fixture,))
 
 
 def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), offset=0):

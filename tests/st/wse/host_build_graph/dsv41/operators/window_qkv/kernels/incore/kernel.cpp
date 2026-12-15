@@ -58,11 +58,10 @@ struct KvProjectionArgs {
     BF *norm;
     MxProjectionArgs mx;
     float *partial;
-    unsigned first_block, cache_blocks;
 };
 // PE3 rotates each BF16 tail tile before its first store to SRAM.
 __attribute__((always_inline)) inline void
-rope_q(unsigned pe, const QProjectionArgs &a, unsigned column, RoundedProjection &rounded) {
+rope_q(const QProjectionArgs &a, unsigned column, RoundedProjection &rounded) {
     using PairWords = VecTileM32<uint32_t, TokenRows, PairsPerTile>;
     using Fp32Pairs = VecTileM32<float, TokenRows, PairsPerTile>;
     using Bf16Pairs = VecTileM32<BF, TokenRows, PairsPerTile>;
@@ -122,7 +121,7 @@ using ActivationScale = CubeTileM32<E8, TokenRows, PanelK / 32>;
 
 template <unsigned K, unsigned Panel>
 __attribute__((always_inline)) inline void
-load_activation(unsigned pe, const MxProjectionArgs &mx, Activation &input, ActivationScale &input_scale) {
+load_activation(const MxProjectionArgs &mx, Activation &input, ActivationScale &input_scale) {
     constexpr unsigned k = Panel * PanelK;
     Global<F8, TokenRows, K> x(mx.codes + k);
     Global<E8, TokenRows, K / 32> xs(mx.scales + k / 32);
@@ -132,8 +131,7 @@ load_activation(unsigned pe, const MxProjectionArgs &mx, Activation &input, Acti
 
 template <unsigned K, unsigned Panel, bool Accumulate = true>
 __attribute__((always_inline)) inline void project_column(
-    unsigned pe, const MxProjectionArgs &mx, unsigned column, Activation &input, ActivationScale &input_scale,
-    Acc &output
+    const MxProjectionArgs &mx, unsigned column, Activation &input, ActivationScale &input_scale, Acc &output
 ) {
     constexpr unsigned k = Panel * PanelK;
     CubeTileN8<F8, PanelK, TileCols> weight;
@@ -152,12 +150,11 @@ __attribute__((always_inline)) inline void project_column(
     }
 }
 
-__attribute__((always_inline)) inline void
-store_query(unsigned pe, const QProjectionArgs &a, unsigned column, Acc &result) {
+__attribute__((always_inline)) inline void store_query(const QProjectionArgs &a, unsigned column, Acc &result) {
     RoundedProjection rounded;
     TCVT<LINX_RNE>(rounded, result);
     if (column >= HeadCols - RotaryCols) {
-        rope_q(pe, a, column, rounded);
+        rope_q(a, column, rounded);
     } else {
         Global<BF, TokenRows, HeadCols> output(a.query + column);
         TSTORE(output, rounded);
@@ -171,16 +168,16 @@ struct QueryAccumulator {
 
 template <unsigned K, unsigned Panel>
 __attribute__((always_inline)) inline void accumulate_query_panel(
-    unsigned pe, const MxProjectionArgs &mx, unsigned column, Activation &input, ActivationScale &input_scale,
+    const MxProjectionArgs &mx, unsigned column, Activation &input, ActivationScale &input_scale,
     QueryAccumulator &output
 ) {
     if constexpr (Panel == 0) {
-        project_column<K, Panel>(pe, mx, column, input, input_scale, output.sum);
+        project_column<K, Panel>(mx, column, input, input_scale, output.sum);
         TEXPANDS(output.correction, 0.0f);
     } else {
         // TwoSum recovers the low bits discarded at each K128 panel boundary.
         Acc panel, sum, panel_hi, sum_hi, sum_lo, panel_lo, error;
-        project_column<K, Panel, false>(pe, mx, column, input, input_scale, panel);
+        project_column<K, Panel, false>(mx, column, input, input_scale, panel);
         TADD(sum, output.sum, panel);
         TSUB(panel_hi, sum, output.sum);
         TSUB(sum_hi, sum, panel_hi);
@@ -201,10 +198,9 @@ __attribute__((always_inline)) inline Acc &query_sum(QueryAccumulator &output) {
 
 template <unsigned K, unsigned Panel>
 __attribute__((always_inline)) inline void accumulate_query_panel(
-    unsigned pe, const MxProjectionArgs &mx, unsigned column, Activation &input, ActivationScale &input_scale,
-    Acc &output
+    const MxProjectionArgs &mx, unsigned column, Activation &input, ActivationScale &input_scale, Acc &output
 ) {
-    project_column<K, Panel>(pe, mx, column, input, input_scale, output);
+    project_column<K, Panel>(mx, column, input, input_scale, output);
 }
 
 __attribute__((always_inline)) inline Acc &query_sum(Acc &output) { return output; }
@@ -212,18 +208,18 @@ __attribute__((always_inline)) inline Acc &query_sum(Acc &output) { return outpu
 // Share each activation panel across this PE's output accumulators.
 template <unsigned Panel, unsigned... Columns, class... Accumulators>
 __attribute__((always_inline)) inline void project_query_panels(
-    unsigned pe, const QProjectionArgs &a, unsigned first, std::integer_sequence<unsigned, Columns...> columns,
+    const QProjectionArgs &a, unsigned first, std::integer_sequence<unsigned, Columns...> columns,
     Accumulators &...accumulators
 ) {
     constexpr unsigned K = 1280;
     Activation input;
     ActivationScale input_scale;
-    load_activation<K, Panel>(pe, a.mx, input, input_scale);
-    (accumulate_query_panel<K, Panel>(pe, a.mx, first + Columns * TileCols, input, input_scale, accumulators), ...);
+    load_activation<K, Panel>(a.mx, input, input_scale);
+    (accumulate_query_panel<K, Panel>(a.mx, first + Columns * TileCols, input, input_scale, accumulators), ...);
     if constexpr ((Panel + 1) * PanelK < K) {
-        project_query_panels<Panel + 1>(pe, a, first, columns, accumulators...);
+        project_query_panels<Panel + 1>(a, first, columns, accumulators...);
     } else {
-        (store_query(pe, a, first + Columns * TileCols, query_sum(accumulators)), ...);
+        (store_query(a, first + Columns * TileCols, query_sum(accumulators)), ...);
     }
 }
 
@@ -231,17 +227,17 @@ template <class Accumulator>
 __attribute__((noinline)) void project_query(unsigned pe, const QProjectionArgs &a) {
     static_assert(ColsPerPe == 4 * TileCols);
     Accumulator a0, a1, a2, a3;
-    project_query_panels<0>(pe, a, pe * ColsPerPe, std::integer_sequence<unsigned, 0, 1, 2, 3>{}, a0, a1, a2, a3);
+    project_query_panels<0>(a, pe * ColsPerPe, std::integer_sequence<unsigned, 0, 1, 2, 3>{}, a0, a1, a2, a3);
 }
 
 __attribute__((noinline)) void project_kv(unsigned pe, const KvProjectionArgs &a) {
     Activation input;
     ActivationScale input_scale;
-    load_activation<PanelK, 0>(pe, a.mx, input, input_scale);
+    load_activation<PanelK, 0>(a.mx, input, input_scale);
     const unsigned first = pe * ColsPerPe;
     for (unsigned column = first; column < first + ColsPerPe; column += TileCols) {
         Acc result;
-        project_column<PanelK, 0>(pe, a.mx, column, input, input_scale, result);
+        project_column<PanelK, 0>(a.mx, column, input, input_scale, result);
         Global<float, TokenRows, HeadCols> output(a.partial + column);
         TSTORE(output, result);
     }
@@ -285,7 +281,6 @@ __attribute__((noinline)) static void quantize_kv(unsigned pe, const KvProjectio
     TANDS(exponents, bits, uint16_t{0x7f80});
     TROWMAX(peaks, exponents);
 
-    using ScaleColumn = VecTileM32<float, 32, 1, GroupsPerPe, 1>;
     using ScaleWord = VecTileM32<uint32_t, 32, 1, GroupsPerPe, 1>;
     ScaleWord peak_exponent, scale, reciprocal_bits;
     TCVT(peak_exponent, peaks);
@@ -320,65 +315,67 @@ __attribute__((noinline)) static void quantize_kv(unsigned pe, const KvProjectio
     TSTORE(output, codes);
 }
 
-namespace dsv41 {
+namespace {
+uint8_t *bytes(int64_t value) {
+    const auto &tensor = *reinterpret_cast<const Tensor *>(value);
+    return reinterpret_cast<uint8_t *>(tensor.buffer.addr) + tensor.start_offset;
+}
+
 template <bool Compensated>
-void project_window_q(unsigned pe, const QProjectionArgs &args) {
-    if constexpr (Compensated) project_query<QueryAccumulator>(pe, args);
-    else project_query<Acc>(pe, args);
-}
-void project_window_q_compensated(unsigned pe, const QProjectionArgs &args) {
-    project_query<QueryAccumulator>(pe, args);
-}
-void project_window_kv(
-    unsigned pe, const KvProjectionArgs &args, unsigned phase, const peer::Group &lane, const wse::BlockGroup &block
-) {
-    if (phase == 0) {
-        quantize_kv(pe, args);
-        block.sync();
-        project_kv(pe, args);
-        block.sync();
-    }
-    allreduce::Fp32View<2, 512, 512> v{args.partial + 1024 * pe};
-    if (phase == 1) allreduce::sum_inplace<2, 512, 512, 40>(lane, v, allreduce::Phase::Reduce);
-    if (phase == 2) {
-        allreduce::sum_inplace<2, 512, 512, 40>(lane, v, allreduce::Phase::Gather);
-        block.sync();
-    }
-}
-}  // namespace dsv41
-template <bool Compensated>
-void window_qkv_entry(int64_t *args) {
-    auto bytes = [](int64_t value) {
-        const auto &t = *reinterpret_cast<const Tensor *>(value);
-        return reinterpret_cast<uint8_t *>(t.buffer.addr) + t.start_offset;
+void project_window_q(int64_t *args) {
+    auto *local = bytes(args[0]);
+    QProjectionArgs a{
+        {reinterpret_cast<F8 *>(local + layout::QR_INPUT), reinterpret_cast<E8 *>(local + layout::QR_SCALES),
+         reinterpret_cast<F8 *>(local + layout::WQ), reinterpret_cast<E8 *>(local + layout::SQ)},
+        reinterpret_cast<float *>(local + layout::ROTATION),
+        reinterpret_cast<BF *>(local + layout::QUERY)
     };
+    const unsigned pe = get_pe_id();
+    if constexpr (Compensated) project_query<QueryAccumulator>(pe, a);
+    else project_query<Acc>(pe, a);
+}
+
+void project_window_kv(int64_t *args) {
     auto *local = bytes(args[0]);
     auto *endpoints = reinterpret_cast<const peer::Endpoint *>(bytes(args[1]));
-    auto *observations = reinterpret_cast<peer::RouteObservation *>(bytes(args[2]));
-    const unsigned rank = args[4], phase = args[5], device = args[6], pe = get_pe_id(), mode = args[7];
-    if (mode == 17 || mode == 137) {
-        QProjectionArgs a{
-            {reinterpret_cast<F8 *>(local + layout::QR_INPUT), reinterpret_cast<E8 *>(local + layout::QR_SCALES),
-             reinterpret_cast<F8 *>(local + layout::WQ), reinterpret_cast<E8 *>(local + layout::SQ)},
-            reinterpret_cast<float *>(local + layout::ROTATION),
-            reinterpret_cast<BF *>(local + layout::QUERY)
-        };
-        if (mode == 137) dsv41::project_window_q_compensated(pe, a);
-        else dsv41::project_window_q<Compensated>(pe, a);
+    const unsigned rank = args[4], phase = args[5], device = args[6], pe = get_pe_id();
+    KvProjectionArgs a{
+        reinterpret_cast<BF *>(local),
+        {reinterpret_cast<F8 *>(local + (layout::KV_CODES - layout::HIDDEN)),
+         reinterpret_cast<E8 *>(local + (layout::KV_SCALES - layout::HIDDEN)),
+         reinterpret_cast<F8 *>(local + (layout::WKV - layout::HIDDEN)),
+         reinterpret_cast<E8 *>(local + (layout::SKV - layout::HIDDEN))},
+        reinterpret_cast<float *>(local + (layout::KV_SUM - layout::HIDDEN))
+    };
+    constexpr unsigned RowBytes = HeadCols * sizeof(float);
+    constexpr unsigned SumBytes = TokenRows * RowBytes;
+
+    if (phase == 0) {
+        auto block = wse::init_block_group(args);
+        quantize_kv(pe, a);
+        block.sync();
+        project_kv(pe, a);
+        block.sync();
+        auto lane =
+            peer::mixed_group(reinterpret_cast<uint8_t *>(a.partial), SumBytes, rank, KvBlocks, endpoints, device);
+        peer::publish_rows(lane, a.partial, TokenRows, RowBytes, RowBytes, pe);
         return;
     }
+
     auto barrier = wse::init_group(args, pe);
-    auto block = wse::init_block_group(args);
-    auto lane = peer::mixed_group(local, layout::ARENA_BYTES, rank, 40, endpoints, device, &barrier);
-    lane.observations = observations + pe * 40;
-    KvProjectionArgs a{
-        reinterpret_cast<BF *>(local + layout::HIDDEN),
-        {reinterpret_cast<F8 *>(local + layout::KV_CODES), reinterpret_cast<E8 *>(local + layout::KV_SCALES),
-         reinterpret_cast<F8 *>(local + layout::WKV), reinterpret_cast<E8 *>(local + layout::SKV)},
-        reinterpret_cast<float *>(local + layout::KV_SUM),
-        0,
-        0
-    };
-    dsv41::project_window_kv(pe, a, phase, lane, block);
-    if (phase == 0) peer::publish_rows(lane, a.partial, 8, 512 * 4, 512 * 4, pe, 32 * 4);
+    auto lane = peer::mixed_group(
+        reinterpret_cast<uint8_t *>(a.partial), SumBytes, rank, KvBlocks, endpoints, device, &barrier
+    );
+    auto *observations = reinterpret_cast<peer::RouteObservation *>(bytes(args[2]));
+    lane.observations = observations + pe * KvBlocks;
+    allreduce::Fp32View<2, HeadCols, HeadCols> v{a.partial + 2 * HeadCols * pe};
+    allreduce::sum_inplace<2, HeadCols, HeadCols, KvBlocks>(
+        lane, v, phase == 1 ? allreduce::Phase::Reduce : allreduce::Phase::Gather
+    );
+    if (phase == 2) wse::init_block_group(args).sync();
 }
+}  // namespace
+
+#ifndef DSV41_WINDOW_QUERY_ENTRY
+extern "C" void kernel_entry(int64_t *args) { project_window_kv(args); }
+#endif

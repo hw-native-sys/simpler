@@ -83,7 +83,7 @@ def deploy(  # noqa: PLR0912
         task_traffic_peer_bytes=True,
         max_steps=inputs["options"].get("step_budget", 2_000_000_000),
     )
-    cache = input_window(binding, inputs)
+    cache = input_window(binding, dict(inputs, compensated_wq_b=True))
     operands = make_qw_inputs(
         linked_inputs(index_projection(inputs), projection_inputs(cache, binding.completion), inputs["options"]), CORES
     )

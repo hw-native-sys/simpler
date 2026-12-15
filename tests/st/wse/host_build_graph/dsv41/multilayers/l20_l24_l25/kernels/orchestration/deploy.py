@@ -234,7 +234,7 @@ def deploy(
     config.output_prefix = prefix + "-l25" if prefix else ""
     l25 = l25_program.deploy(
         worker,
-        dict(values[25], publish_layer_output=True, compensated_wq_b=True, resident=_resident(l24), incoming=selected),
+        dict(values[25], publish_layer_output=True, resident=_resident(l24), incoming=selected),
         built=built[25],
         build_dir=build_dir / "l25",
         device_ids=device_ids,

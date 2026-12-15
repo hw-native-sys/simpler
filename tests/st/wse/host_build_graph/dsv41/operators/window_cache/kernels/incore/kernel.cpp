@@ -12,7 +12,6 @@
 #include "tensor.h"
 #include "intrinsic.h"
 #include "../../../../common/linx_core_context.h"
-#include "../orchestration/layout.h"
 
 #include "cache_quant.h"
 #include "../../../../common/indices.h"
@@ -20,12 +19,11 @@
 namespace {
 using namespace pto;
 using namespace dsv41_cache;
-// GMOV transports a full 128 B tile with one valid FP32 value.
 using RmsScalar = CacheColumn<float, 1>;
 template <class T>
 using RmsBlock = VecTileM32<T, kChunk, kChunk, 4, kChunk>;
 
-void rms_inverse(RmsScalar &inverse, const float *raw, unsigned pe) {
+void rms_inverse(RmsScalar &inverse, const float *raw, unsigned pe, float rms_epsilon) {
     RmsBlock<float> input, values, squares;
     RmsBlock<Bf16> rounded;
     VecTileM32<float, kChunk, kChunk, 4, 1> row_sums;
@@ -41,10 +39,16 @@ void rms_inverse(RmsScalar &inverse, const float *raw, unsigned pe) {
 
     RmsScalar local_sum, pe0, pe1, pe2, pe3;
     TCOLSUM(local_sum, sums);
-    GMOV(pe0, 0, local_sum);
-    GMOV(pe1, 1, local_sum);
-    GMOV(pe2, 2, local_sum);
-    GMOV(pe3, 3, local_sum);
+    // Each PE publishes its partial to a separate shared Tile.
+    SharedTile<RmsScalar> partial0, partial1, partial2, partial3;
+    TMOV<8>(partial0, local_sum);
+    TMOV<4>(partial1, local_sum);
+    TMOV<2>(partial2, local_sum);
+    TMOV<1>(partial3, local_sum);
+    TMOV(pe0, partial0);
+    TMOV(pe1, partial1);
+    TMOV(pe2, partial2);
+    TMOV(pe3, partial3);
 
     // Preserve the FP32 accumulation order for every PE.
     RmsScalar first_two, first_three, sum;
@@ -54,7 +58,7 @@ void rms_inverse(RmsScalar &inverse, const float *raw, unsigned pe) {
 
     RmsScalar mean, shifted, root, one;
     TMULS(mean, sum, 1.f / kWidth);
-    TADDS(shifted, mean, 1e-20f);
+    TADDS(shifted, mean, rms_epsilon);
     TSQRT(root, shifted);
     TEXPANDS(one, 1.f);
     TDIV(inverse, one, root);
@@ -95,7 +99,8 @@ void rotate_cache_tail(CacheColumn<Bf16> &output, CacheColumn<Bf16> &input, cons
 
 namespace dsv41 {
 void prepare_cache_shard(
-    unsigned owner, unsigned pe, float *partial, float *rotation, Bf16 *gamma_ptr, uint8_t *shard
+    unsigned owner, unsigned pe, const float *partial, const float *rotation, const Bf16 *gamma_ptr, uint8_t *shard,
+    float rms_epsilon
 ) {
     if (owner < 80 || owner >= 112) return;
     const unsigned rank = owner - 80;
@@ -107,9 +112,9 @@ void prepare_cache_shard(
     RmsScalar inverse;
     CacheColumn<float> input, values, gamma, unit, scaled;
     CacheColumn<Bf16> rounded, weight, normalized;
-    rms_inverse(inverse, raw, pe);
-    ChunkMem<float> x(raw + channel);
-    ChunkMem<Bf16> gamma_mem(gamma_ptr + offset);
+    rms_inverse(inverse, raw, pe, rms_epsilon);
+    ChunkMem<const float> x(raw + channel);
+    ChunkMem<const Bf16> gamma_mem(gamma_ptr + offset);
     TLOAD(input, x);
     TLOAD(weight, gamma_mem);
     TCVT(rounded, input);
@@ -132,14 +137,17 @@ void prepare_cache_shard(
 
 }  // namespace dsv41
 extern "C" void kernel_entry(int64_t *args) {
-    const auto &tensor = *reinterpret_cast<const Tensor *>(args[0]);
-    auto *local = reinterpret_cast<uint8_t *>(tensor.buffer.addr) + tensor.start_offset;
-    const unsigned rank = args[1], pe = get_pe_id();
+    const auto bytes = [](int64_t arg) {
+        const auto &tensor = *reinterpret_cast<const Tensor *>(arg);
+        return reinterpret_cast<uint8_t *>(tensor.buffer.addr) + tensor.start_offset;
+    };
+    const unsigned rank = args[4], pe = get_pe_id();
+    const auto rms_epsilon = __builtin_bit_cast(float, static_cast<uint32_t>(args[5]));
     operator_linx::invoke(args, [&] {
         dsv41::prepare_cache_shard(
-            80 + rank, pe, reinterpret_cast<float *>(local + layout::KV_SUM),
-            reinterpret_cast<float *>(local + layout::ROTATION), reinterpret_cast<Bf16 *>(local + layout::GAMMA),
-            local + layout::SHARD
+            80 + rank, pe, reinterpret_cast<const float *>(bytes(args[0])),
+            reinterpret_cast<const float *>(bytes(args[1])), reinterpret_cast<const Bf16 *>(bytes(args[2])),
+            bytes(args[3]), rms_epsilon
         );
     });
 }

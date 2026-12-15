@@ -16,9 +16,12 @@ from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
+from ...common.deployment import CORE_LIST_WORDS
 from .kernels.orchestration.deploy import cache_gamma, cache_inputs, deploy, launch, prepare_resident
 
 __all__ = ["build", "register", "deploy", "launch", "prepare_resident", "cache_gamma", "cache_inputs"]
+
+CACHE_TENSORS = [D.IN, D.IN, D.IN, D.INOUT]
 
 
 def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
@@ -27,7 +30,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     compiler = KernelCompiler(platform)
     root = Path(__file__).parent / "kernels"
     core = CoreCallable.build(
-        signature=[D.INOUT, D.SCALAR],
+        signature=CACHE_TENSORS + [D.SCALAR, D.SCALAR],
         binary=compiler.compile_incore(
             str(root / "incore/kernel.cpp"),
             core_type="",
@@ -40,7 +43,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
         "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
     )
     return ChipCallable.build(
-        signature=[D.INOUT] * 8 + [D.SCALAR],
+        signature=CACHE_TENSORS * 8 + [D.SCALAR] * (2 + CORE_LIST_WORDS),
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=orchestration,

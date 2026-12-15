@@ -20,10 +20,9 @@ from simpler.task_interface import TaskHandle
 from simpler.worker import RunHandle
 
 from .....common import host_binding
-from .....common.deployment import FA_GROUPS, require_die
+from .....common.deployment import FA_GROUPS, core_lists, pack_core_list, require_die
 from .....common.exchange.native import prepare as prepare_gathers
-from .....common.tensor_transfer import Edge, Endpoint
-from .....common.tensor_transfer import prepare as prepare_transfers
+from .....common.tensor_transfer import Endpoint
 from ....hc_qa import program as hc_qa
 from ....qa_norm import program as qa_norm
 from ....window_cache import program as window_cache
@@ -37,52 +36,47 @@ class Binding:
     qkv: object
     cache: object
     hidden: object
-    qa_input: object
     qr_input: object
-    cache_input: object
     gathered_q: object
-    transfer_handles: dict
     gather_handles: dict
     query: dict
     outputs: dict
     compensated: bool
     next_global_offset: int
 
-    def _transfer(self, orch, plan, config, dependencies):
-        return plan.launch(orch, self.transfer_handles, config, dependencies=dependencies)
-
     def hc_qa(self, orch, handles, config, *, dependencies=()):
         norm = self.front.launch_prepare_norm(orch, handles["hc_qa"], config, dependencies=dependencies)
         gathered = self.hidden.launch(orch, self.gather_handles, config, dependencies=(norm,))
         return self.front.launch_finish(orch, handles["hc_qa"], config, dependencies=gathered)
 
-    def run_window_q(self, orch, handles, config, *, dependencies=(), compensated=False):
-        qa_ready = self._transfer(orch, self.qa_input, config, dependencies)
-        qr_ready = self.qa.launch(orch, handles["qa_norm"], config, dependencies=qa_ready)
-        codes = self.qr_input[0].launch(orch, self.gather_handles, config, dependencies=(qr_ready,))
+    def launch_parallel(self, orch, handle, config, *, dependencies):
+        arguments = []
+        for child, qa_args in enumerate(self.qa.arguments):
+            args = host_binding.invocation_args(qa_args, dependencies)
+            self.qkv.add_core_tensors(args, child, kv=True)
+            args.add_scalar(child)
+            for row in (self.qa.cores[child], self.qkv.kv_cores[child]):
+                for word in pack_core_list(row):
+                    args.add_scalar(word)
+            arguments.append(args)
+        return orch.submit_next_level_group(handle, arguments, config, workers=list(range(len(arguments))))
+
+    def window_q(self, orch, handles, config, *, dependencies):
+        codes = self.qr_input[0].launch(orch, self.gather_handles, config, dependencies=dependencies)
         gathered = self.qr_input[1].launch(orch, self.gather_handles, config, dependencies=codes)
         return self.qkv.launch_query(
-            orch, handles["window_qkv"], config, dependencies=gathered, compensated=compensated
+            orch, handles["window_qkv"], config, dependencies=gathered, compensated=self.compensated
         )
 
-    def window_q(self, orch, handles, config, *, dependencies=()):
-        return self.run_window_q(orch, handles, config, dependencies=dependencies)
-
-    def window_q_compensated(self, orch, handles, config, *, dependencies=()):
-        return self.run_window_q(orch, handles, config, dependencies=dependencies, compensated=True)
-
-    def window_kv(self, orch, handles, config, *, dependencies=()):
-        projected = self.qkv.launch_kv(orch, handles["window_qkv"], config, dependencies=dependencies)
-        bound = self._transfer(orch, self.cache_input, config, (projected,))
-        return self.cache.launch_prepare(orch, handles["window_cache"], config, dependencies=bound)
+    def window_kv(self, orch, handles, config, *, dependencies):
+        projected = self.qkv.finish_kv(orch, handles["window_qkv"], config, dependencies=dependencies)
+        return self.cache.launch_prepare(orch, handles["window_cache"], config, dependencies=(projected,))
 
     def launch(self, orch, handles, config, *, dependencies=()):
         front = self.hc_qa(orch, handles, config, dependencies=dependencies)
-        # The two original entries are independent after the fused front entry.
-        kv = self.window_kv(orch, handles, config, dependencies=(front,))
-        q = (self.window_q_compensated if self.compensated else self.window_q)(
-            orch, handles, config, dependencies=(front,)
-        )
+        projected = self.launch_parallel(orch, handles["parallel"], config, dependencies=(front,))
+        kv = self.window_kv(orch, handles, config, dependencies=(projected,))
+        q = self.window_q(orch, handles, config, dependencies=(projected,))
         query = self.gathered_q.launch(orch, self.gather_handles, config, dependencies=(q,))
         window = self.cache.launch_replicas(orch, config, dependencies=(kv,))
         return (*query, *window)
@@ -93,9 +87,7 @@ class Binding:
             for plan in (
                 *((self.front.resident_transfer,) if self.front.resident_transfer is not None else ()),
                 self.hidden,
-                self.qa_input,
                 *self.qr_input,
-                self.cache_input,
                 self.gathered_q,
                 self.cache.replicas,
             )
@@ -111,52 +103,48 @@ def norm_source(norm, ready):
     """
     if not isinstance(ready, (RunHandle, TaskHandle)):
         raise TypeError("normalized hidden source requires an actual RunHandle or native TaskHandle")
-    if not isinstance(norm, Mapping) or len(norm) != 80:
+    if not isinstance(norm, Mapping) or norm.keys() != set(range(80)):
         raise ValueError("normalized hidden source requires eighty rank-ordered Endpoint shards")
     shards = []
-    for b, (owner, endpoint) in enumerate(norm.items()):
-        if (
-            type(owner) is not int
-            or owner < 0
-            or not isinstance(endpoint, Endpoint)
-            or endpoint.nbytes < 8 * 128
-            or endpoint.address.base % 2
-        ):
+    for owner in range(80):
+        endpoint = norm[owner]
+        if not isinstance(endpoint, Endpoint) or endpoint.nbytes < 8 * 128 or endpoint.address.base % 2:
             raise ValueError("normalized hidden source requires bounded BF16 [8,64] Endpoint shards")
-        shards.append(dict(owner=owner, column=64 * b, shape=[8, 64], endpoint=endpoint, row_stride_bytes=128))
+        shards.append(dict(owner=owner, column=64 * owner, shape=[8, 64], endpoint=endpoint, row_stride_bytes=128))
     return dict(shape=[8, 5120], dtype="bf16", shards=shards, completion=ready)
 
 
 def qr_source(codes, scales, ready):
     """Publish paired Endpoint owners in token, then K128 order.
 
-    Both mappings retain the original logical-owner insertion order. Integer
-    source task indices are diagnostic metadata and cannot fence native work.
+    Both mappings are keyed by logical rank, independent of physical placement
+    and insertion order.
     """
     if not isinstance(ready, (RunHandle, TaskHandle)):
         raise TypeError("QR source requires an actual RunHandle or native TaskHandle")
     if (
         not isinstance(codes, Mapping)
         or not isinstance(scales, Mapping)
-        or tuple(codes) != tuple(scales)
+        or codes.keys() != scales.keys()
         or len(codes) % 10
         or not 10 <= len(codes) <= 80
+        or codes.keys() != set(range(len(codes)))
+        or any(type(rank) is not int for rank in codes)
     ):
         raise ValueError("QR needs ten paired K128 shards per token")
     tokens = len(codes) // 10
     shards = []
-    for b, ((owner, code), scale) in enumerate(zip(codes.items(), scales.values(), strict=True)):
+    for rank in range(len(codes)):
+        code, scale = codes[rank], scales[rank]
         if (
-            type(owner) is not int
-            or owner < 0
-            or not isinstance(code, Endpoint)
+            not isinstance(code, Endpoint)
             or not isinstance(scale, Endpoint)
             or code.nbytes != 128
             or scale.nbytes != 4
             or (code.child, code.core, code.device_id) != (scale.child, scale.core, scale.device_id)
         ):
             raise ValueError("QR requires paired 128-byte payload and 4-byte scale Endpoints on each owner")
-        shards.append(dict(owner=owner, row=b // 10, column=128 * (b % 10), payload=code, scale=scale))
+        shards.append(dict(owner=rank, row=rank // 10, column=128 * (rank % 10), payload=code, scale=scale))
     return dict(shape=[tokens, 1280], scale_shape=[tokens, 40], shards=shards, ready_after_task=ready)
 
 
@@ -198,6 +186,9 @@ def deploy(
     workspace_offset=0,
     global_offset=160 * 1024 * 1024,
     rms_epsilon=1e-6,
+    window_rms_epsilon=1e-20,
+    qa_cores=None,
+    kv_cores=None,
 ):
     inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
     operands = inputs["front"]
@@ -213,6 +204,10 @@ def deploy(
     memories = require_die(worker, device_ids)
     if workspace_offset < 0 or workspace_offset % 64:
         raise ValueError("MLA composition workspace must be nonnegative and aligned")
+    qa_cores = core_lists(qa_cores, 20)
+    kv_cores = core_lists(kv_cores, 10, first_core=20)
+    if any(set(qa) & set(kv) for qa, kv in zip(qa_cores, kv_cores, strict=True)):
+        raise ValueError("MLA QA normalization and KV projection require disjoint Core groups")
     # Each caller reserves six MiB per Core for this composition's private writes.
     writes = [
         (
@@ -246,9 +241,16 @@ def deploy(
         global_offset=global_offset,
         built_transfers=built["transfers"],
         rms_epsilon=rms_epsilon,
+        cores=qa_cores,
     )
     qa = qa_norm.prepare_resident(
-        worker, operands[1], device_ids=device_ids, workspace_offset=workspace_offset + 1024 * 1024
+        worker,
+        operands[1],
+        qa_endpoints=front.output_endpoints["qa"],
+        device_ids=device_ids,
+        workspace_offset=workspace_offset + 1024 * 1024,
+        publish_bf16=False,
+        cores=qa_cores,
     )
     q, kv, rotation = window_qkv.capture_projection_inputs(inputs["options"])
     qkv = window_qkv.prepare_resident(
@@ -257,25 +259,27 @@ def deploy(
         device_ids=device_ids,
         workspace_offset=workspace_offset + 2 * 1024 * 1024,
         global_offset=front.next_global_offset,
+        query_cores=tuple(row[:16] for row in qa_cores),
+        kv_cores=kv_cores,
     )
     opts = inputs["options"]
     capture_dir = opts.get("rotated_cache_by_layer", {}).get(str(opts.get("layer")), opts["cache_capture"])
     initial = window_cache.cache_inputs(dict(opts, cache_capture=capture_dir))
     cache = window_cache.prepare_resident(
         worker,
-        dict(initial, kv_sum=None, gamma=window_cache.cache_gamma(opts), rotation=rotation),
+        dict(initial, gamma=window_cache.cache_gamma(opts)),
+        resident={
+            name: dict(endpoints={rank: qkv.output_endpoints[field][rank] for rank in range(32)}, completion=None)
+            for name, field in (("kv_sum", "kv_sum"), ("rotation", "kv_rotation"))
+        },
         device_ids=device_ids,
         workspace_offset=workspace_offset + 4 * 1024 * 1024,
-        global_offset=qkv.peers.next_global_offset,
+        global_offset=qkv.next_global_offset,
         gather_program=built["exchange"],
+        rms_epsilon=window_rms_epsilon,
+        cores=tuple(row[:8] for row in kv_cores),
     )
     cursor = cache.replicas.next_global_offset
-
-    def connect(edges):
-        nonlocal cursor
-        plan = prepare_transfers(worker, edges, memories, device_ids=device_ids, global_offset=cursor)
-        cursor = plan.next_global_offset
-        return plan
 
     hidden_groups = []
     for rank in range(40):
@@ -297,7 +301,6 @@ def deploy(
         worker, hidden_groups, memories, device_ids=device_ids, global_offset=cursor, local_barriers=False
     )
     cursor = hidden.next_global_offset
-    qa_input = connect([Edge(front.output_endpoints["qa"][rank], qa.input_endpoints["qa"][rank]) for rank in range(80)])
     qr_input = []
     for source_name, target_name, width in (("qr_codes", "qr_input", 128), ("qr_scales", "qr_scales", 4)):
         sources = tuple(qa.output_endpoints[source_name][rank] for rank in range(80))
@@ -322,9 +325,6 @@ def deploy(
         cursor = plan.next_global_offset
         qr_input.append(plan)
     qr_input = tuple(qr_input)
-    cache_input = connect(
-        [Edge(qkv.output_endpoints["kv_sum"][rank], cache.input_endpoints["kv_sum"][rank]) for rank in range(32)]
-    )
     query, gathered = gather_window_q(
         worker,
         qkv.output_endpoints["query"],
@@ -334,8 +334,6 @@ def deploy(
         global_offset=cursor,
     )
     cursor = gathered.next_global_offset
-    counts = set().union(qa_input.counts, cache_input.counts)
-    handles = built["transfers"].register(worker, counts)
     gather_counts = set().union(hidden.counts, *(plan.counts for plan in qr_input), gathered.counts)
     gather_handles = built["exchange"].register(worker, gather_counts)
     outputs = (
@@ -357,11 +355,8 @@ def deploy(
         qkv,
         cache,
         hidden,
-        qa_input,
         qr_input,
-        cache_input,
         gathered,
-        handles,
         gather_handles,
         query,
         outputs,

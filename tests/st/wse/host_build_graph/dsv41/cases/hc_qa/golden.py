@@ -16,7 +16,8 @@ import numpy as np
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import hc_pre_rms
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.mhc import fixture
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.projection import qa_projection
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16, mx_decode
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.projection import recipes_mx_dot
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.quant import quantize
 
 
@@ -115,7 +116,7 @@ def gather(views):
 def compute(x, pre, fn, gamma, scale, bias, weight, weight_scale):
     output = hc_pre_rms(x, pre, fn, gamma, scale, bias)
     codes, scales = quantize(output["norm"], "ocp_e4m3")
-    qa = qa_projection(codes, scales, weight, weight_scale)
+    qa = bf16(recipes_mx_dot(mx_decode(codes, scales), mx_decode(weight, weight_scale)))
     return dict(output, qa=qa, q=codes, qscale=scales)
 
 

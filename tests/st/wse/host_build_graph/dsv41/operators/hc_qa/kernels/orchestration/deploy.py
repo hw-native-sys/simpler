@@ -15,7 +15,7 @@ import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from .....common import host_binding, tensor_transfer
-from .....common.deployment import require_die
+from .....common.deployment import core_lists, pack_core_list, require_die
 from .....common.host_binding import encode_bf16, resident_dependencies
 from .....common.peer_binding import prepare_peers as bind_peers
 from .....common.tensor_transfer import Edge, Endpoint
@@ -46,8 +46,10 @@ def pack_hc_wscale(local):
 @dataclass
 class Binding:
     device_ids: tuple
+    cores: tuple
     arenas: dict
     observations: dict
+    statistics_observations: dict
     peers: object
     inputs: dict
     outputs: dict
@@ -75,6 +77,7 @@ class Binding:
 
     def _launch(self, orch, handle, config, phase, dependencies):
         arguments = []
+        observations = self.statistics_observations if phase in (1, 2) else self.observations
         for child in range(4):
             args = TaskArgs()
             for local in range(20):
@@ -82,7 +85,7 @@ class Binding:
                 offset = FIELDS["fn"][0]
                 workspace = (self.arenas[rank] + offset).tensor(shapes=(ARENA_BYTES - offset,), dtype=DataType.UINT8)
                 args.add_tensor(workspace, TensorArgType.INOUT)
-                args.add_tensor(self.observations[rank].tensor(), TensorArgType.INOUT)
+                args.add_tensor(observations[rank].tensor(), TensorArgType.INOUT)
                 args.add_tensor(self.inputs["x"][rank].tensor(), TensorArgType.INPUT)
                 args.add_tensor(self.inputs["pre_mix"][rank].tensor(), TensorArgType.INPUT)
             args.add_tensor(self.peers.endpoints[child], TensorArgType.INPUT)
@@ -90,6 +93,8 @@ class Binding:
             args.add_scalar(child)
             args.add_scalar(phase)
             args.add_scalar(np.asarray(self.rms_epsilon, dtype="<f4").view("<u4").item())
+            for word in pack_core_list(self.cores[child]):
+                args.add_scalar(word)
             for dependency in dependencies:
                 args.add_dep(dependency)
             arguments.append(args)
@@ -162,6 +167,7 @@ def deploy_hc_qa(
     global_offset=64 * 1024 * 1024,
     built_transfers=None,
     rms_epsilon=1e-6,
+    cores=None,
 ):
     rms_epsilon = float(np.float32(rms_epsilon))
     if not np.isfinite(rms_epsilon) or rms_epsilon <= 0:
@@ -174,11 +180,14 @@ def deploy_hc_qa(
     memories = require_die(worker, device_ids)
     if workspace_offset < 0 or workspace_offset % 64:
         raise ValueError("HC workspace must be aligned")
-    arenas, observations = {}, {}
+    cores = core_lists(cores, 20)
+    arenas, observations, statistics_observations = {}, {}, {}
+    allocation_bytes = ARENA_BYTES + 2 * OBSERVATION_BYTES
     exposed = {name: {} for name in FIELDS}
     writes = []
     for rank in range(80):
-        child, core = rank % 4, rank // 4
+        child = rank % 4
+        core = cores[child][rank // 4]
         arena = memories[child].get_base_addr(coreid=core) + workspace_offset
         arenas[rank] = arena
         writes.append(
@@ -186,7 +195,7 @@ def deploy_hc_qa(
                 f"HC arena and observations rank {rank}",
                 Endpoint(
                     arena,
-                    ARENA_BYTES + OBSERVATION_BYTES,
+                    allocation_bytes,
                     child,
                     core,
                     device_ids[child],
@@ -209,11 +218,12 @@ def deploy_hc_qa(
         writes=writes,
     )
     for rank in range(80):
-        child, core = rank % 4, rank // 4
+        child = rank % 4
+        core = cores[child][rank // 4]
         arena = arenas[rank]
-        host = worker.create_buffer(ARENA_BYTES)
+        host = worker.create_buffer(allocation_bytes)
         try:
-            host.shm.buf[:] = bytes(ARENA_BYTES)
+            host.shm.buf[:] = bytes(allocation_bytes)
             parts = {
                 "x": None
                 if "x" in sources or inputs.get("x") is None
@@ -241,8 +251,12 @@ def deploy_hc_qa(
         finally:
             worker.release_buffer(host)
         observations[rank] = Endpoint(arena + ARENA_BYTES, OBSERVATION_BYTES, child, core, device_ids[child])
+        statistics_observations[rank] = Endpoint(
+            arena + ARENA_BYTES + OBSERVATION_BYTES, OBSERVATION_BYTES, child, core, device_ids[child]
+        )
     peer_sources = tuple(
-        Endpoint(arenas[rank], ARENA_BYTES, rank % 4, rank // 4, device_ids[rank % 4]) for rank in range(80)
+        Endpoint(arenas[rank], ARENA_BYTES, rank % 4, cores[rank % 4][rank // 4], device_ids[rank % 4])
+        for rank in range(80)
     )
     peers = bind_peers(
         worker,
@@ -250,7 +264,6 @@ def deploy_hc_qa(
         memories,
         consumer_devices=device_ids,
         global_offset=global_offset,
-        observations=observations,
         device_ids=device_ids,
     )
     resident_transfer = None
@@ -266,8 +279,10 @@ def deploy_hc_qa(
         transfer_handles = built_transfers.register(worker, resident_transfer.counts)
     return Binding(
         tuple(device_ids),
+        cores,
         arenas,
         observations,
+        statistics_observations,
         peers,
         {name: exposed[name] for name in OPERANDS},
         {

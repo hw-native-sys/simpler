@@ -16,38 +16,50 @@ from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
+from ...common.deployment import CORE_LIST_WORDS
 from .kernels.orchestration.deploy import capture_projection_inputs, deploy, launch, prepare_resident
 
 __all__ = ["build", "register", "deploy", "launch", "prepare_resident", "capture_projection_inputs"]
 
 
-def build(platform="wsesim", *, build_dir=None, pto_isa_root=None, wq_b_compensated=False):
+def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
     root = Path(__file__).parent / "kernels"
-    core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 4,
-        binary=compiler.compile_incore(
-            str(root / "incore" / ("compensated.cpp" if wq_b_compensated else "standard.cpp")),
-            core_type="",
-            extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
-            build_dir=build_dir,
-            pto_isa_root=pto_isa_root,
-        ),
-    )
+
+    def build_core(source, signature):
+        return CoreCallable.build(
+            signature=signature,
+            binary=compiler.compile_incore(
+                str(root / "incore" / source),
+                core_type="",
+                extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
+                build_dir=build_dir,
+                pto_isa_root=pto_isa_root,
+            ),
+        )
+
+    compensated_core = build_core("compensated.cpp", [D.INOUT])
+    query_core = build_core("standard.cpp", [D.INOUT])
+    kv_core = build_core("kernel.cpp", [D.INOUT, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 3)
     orchestration = compiler.compile_orchestration(
         "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
     )
+    modes = (
+        (17, query_core, [D.INOUT] * 16),
+        (18, kv_core, [D.INOUT] * 20 + [D.IN, D.INOUT]),
+        (137, compensated_core, [D.INOUT] * 16),
+    )
     return {
         mode: ChipCallable.build(
-            signature=[D.INOUT] * (2 * count) + [D.IN, D.INOUT] + [D.SCALAR] * 3,
+            signature=signature + [D.SCALAR] * (3 + CORE_LIST_WORDS),
             func_name="aicpu_orchestration_entry",
             config_name="aicpu_orchestration_config",
             binary=orchestration,
             children=[(mode, core)],
         )
-        for mode, count in ((17, 16), (18, 10), (137, 16))
+        for mode, core, signature in modes
     }
 
 

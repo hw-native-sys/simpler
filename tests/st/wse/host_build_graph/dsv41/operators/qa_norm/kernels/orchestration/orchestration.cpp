@@ -8,22 +8,15 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "orchestration_api.h"
-#include "layout.h"
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 21}; }
+#include "submit.h"
+
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
+    return {.expected_arg_count = 2 * args.scalar<unsigned>(2) + 3 + dsv41::CoreListWords};
+}
+
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    const unsigned child = args.scalar<int64_t>(0);
-    CoreTaskArgs blocks[20];
-    WseLaunchSpec launch;
-    launch.thread_num = 4;
-    for (unsigned b = 0; b < 20; ++b) {
-        const unsigned rank = 4 * b + child;
-        blocks[b].add_inout(args.tensor(b).ref());
-        blocks[b].add_scalar(rank);
-        launch.placement.emplace_back(b);
-        launch.block_args.push_back(&blocks[b]);
-    }
-    CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(20);
-    rt_submit_wse_task(14, invocation, launch);
+    qa_norm::submit(
+        args, 0, args.scalar<int64_t>(0), args.scalar<unsigned>(2), args.scalar<unsigned>(1) != 0,
+        dsv41::CoreList(args, 3)
+    );
 }

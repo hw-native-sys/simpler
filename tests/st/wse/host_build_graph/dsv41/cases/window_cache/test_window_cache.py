@@ -53,6 +53,8 @@ def test_window_cache(case, tmp_path, native_profile, st_platform, st_device_ids
         routes = []
 
         def run(inputs):
+            with pytest.raises(ValueError, match="window cache requires kv_sum"):
+                program.deploy(worker, dict(inputs, kv=None), gather_program=transfer, device_ids=st_device_ids)
             kwargs = {"gather_program": transfer} if transfer is not None else {}
             binding = program.deploy(worker, inputs, **kwargs, device_ids=st_device_ids)
             for iteration in range(2):

@@ -13,16 +13,38 @@ import json
 import os
 from pathlib import Path
 
-from simpler.task_interface import CallConfig
+from simpler.task_interface import CallConfig, DataType
 from simpler.worker import Worker
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.build_profile import L25_CONFIG, digest
 from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import collect
+from tests.st.wse.host_build_graph.dsv41.common.deployment import FA_GROUPS
 from tests.st.wse.host_build_graph.dsv41.layers.l0_swa import program
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.layout import FIELDS
 
 from ...engram.runner import verify_handoff
 from . import golden
+
+
+def _check_attention_sources(front, attention):
+    for group, owners in enumerate(FA_GROUPS):
+        child, local_group = divmod(group, 4)
+        task = attention.task_args_by_device[child]
+        for lane, owner in enumerate(owners):
+            field_start = (local_group * len(owners) + lane) * len(FIELDS)
+            for name, shape, dtype in (
+                ("query", (32, 512), DataType.BFLOAT16),
+                ("window", (256, 544), DataType.UINT8),
+            ):
+                expected = front.outputs[name][owner].tensor(shapes=shape, dtype=dtype)
+                actual = task.tensor(field_start + FIELDS.index(name))
+                assert actual.buffer == expected.buffer and actual.byte_offset == expected.byte_offset
+                assert (actual.shapes, actual.strides, actual.dtype) == (
+                    expected.shapes,
+                    expected.strides,
+                    expected.dtype,
+                )
 
 
 def run_case(case, work, *, capture=False, device_ids=(0, 1, 2, 3)):
@@ -63,6 +85,7 @@ def run_case(case, work, *, capture=False, device_ids=(0, 1, 2, 3)):
         actual = collect(worker, binding, expected)
         checks = golden.check(actual, expected)
         stages = binding.stages
+        _check_attention_sources(stages["front"], stages["swa"])
         routes = dict(
             front=stages["front"].verify_routes(worker),
             gate=stages["gate"].verify(worker),

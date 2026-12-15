@@ -22,5 +22,6 @@ FIELDS = {
     "wkv": (699776, 65536),
     "skv": (765312, 2048),
     "kv_sum": (767360, 16384),
+    "kv_rotation": (783744, 2048),
 }
-ARENA_BYTES = 783744
+ARENA_BYTES = 785792

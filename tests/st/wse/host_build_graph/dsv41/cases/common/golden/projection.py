@@ -25,6 +25,15 @@ def qa_projection(codes, scales, weight, weight_scale):
     return bf16(result)
 
 
+def recipes_mx_dot(activation, weight):
+    """Project decoded MX operands with a plain FP32 matmul; weight is [N,K]."""
+    activation = np.asarray(activation, dtype=np.float32)
+    weight = np.asarray(weight, dtype=np.float32)
+    if activation.ndim != 2 or weight.ndim != 2 or activation.shape[1] != weight.shape[1]:
+        raise ValueError("incompatible projection operands")
+    return activation @ weight.T
+
+
 def project_kv(activation, codes, scales):
     weight = mx_decode(codes, scales)
     result = np.zeros((len(activation), len(weight)), dtype="<f4")

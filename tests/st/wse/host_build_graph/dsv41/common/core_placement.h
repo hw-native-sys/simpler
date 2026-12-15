@@ -9,12 +9,27 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include <cstdint>
-namespace layout {
-inline constexpr uint64_t KV_SUM = 0;
-inline constexpr uint64_t ROTATION = 16384;
-inline constexpr uint64_t GAMMA = 18432;
-inline constexpr uint64_t SHARD = 18688;
-inline constexpr uint64_t WINDOW = 18880;
-inline constexpr uint64_t ARENA_BYTES = 158144;
-}  // namespace layout
+#include "orchestration_api.h"
+
+namespace dsv41 {
+inline constexpr unsigned CoreListWords = 2;
+
+// Twelve 5-bit physical Core IDs per word, in logical Block order.
+struct CoreList {
+    uint64_t words[CoreListWords];
+
+    CoreList(const ChipTaskArgs &args, unsigned scalar_base) :
+        words{args.scalar<uint64_t>(scalar_base), args.scalar<uint64_t>(scalar_base + 1)} {}
+
+    unsigned core_at(unsigned block) const {
+        return static_cast<unsigned>((words[block / 12] >> (5 * (block % 12))) & 31);
+    }
+
+    uint32_t mask(unsigned count) const {
+        uint32_t result = 0;
+        for (unsigned block = 0; block < count; ++block)
+            result |= uint32_t{1} << core_at(block);
+        return result;
+    }
+};
+}  // namespace dsv41

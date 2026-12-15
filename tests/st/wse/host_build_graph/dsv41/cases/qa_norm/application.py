@@ -8,11 +8,15 @@
 # -----------------------------------------------------------------------------------------------------------
 """Original qa_norm cases and final-check dispatch on native Simpler."""
 
+from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program
+
 from . import golden
 
 INTERFACE_VERSION = 2
-cases = ("fixed_batch", "random", "tail", "zero", "boundary")
+cases = golden.CASES
 final_checks = {"qa_norm_shards": golden.check_shards}
+deploy = program.deploy
+build_spec = program.build
 
 
 def example(case, run, compare):
