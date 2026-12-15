@@ -16,11 +16,13 @@ import pytest
 from simpler import Worker
 from simpler.task_interface import CallConfig
 
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_search import dequant, position_scores
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache, bind_main_cache
 from tests.st.wse.host_build_graph.dsv41.operators.c2_retrieval.kernels.orchestration.deploy import deploy
 from tests.st.wse.host_build_graph.dsv41.operators.c2_retrieval.program import build_program
 
 from . import application
+from .golden import make_inputs
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -139,8 +141,19 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
         worker.close()
 
 
+def check_c2_cutoff_scores_from_logical_inputs():
+    inputs = make_inputs("score_rounding_top512")
+    keys, scales = inputs["history"][-2:]
+    cutoff_keys = dequant(keys[511:513], scales[511:513])
+    for query, weights in zip(inputs["query_codes"], inputs["scan_weights"], strict=True):
+        qk = cutoff_keys @ dequant(query[:, :64], query[:, 64:]).T
+        np.testing.assert_array_equal(position_scores(qk, weights), [1.0078125, 1.015625])
+
+
 @pytest.mark.parametrize("case", application.cases)
 def test_c2_retrieval(case, tmp_path, st_platform, st_device_ids, native_profile):
+    if case == "score_rounding_top512":
+        check_c2_cutoff_scores_from_logical_inputs()
     _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profile)
 
 

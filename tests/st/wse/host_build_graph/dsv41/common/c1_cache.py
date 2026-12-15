@@ -13,7 +13,7 @@ import numpy as np
 from simpler.task_interface import DataType
 
 from .deployment import require_die
-from .index_qw import upload
+from .exchange.native import upload
 from .tensor_transfer import Endpoint
 
 PAGE_ROWS = 128

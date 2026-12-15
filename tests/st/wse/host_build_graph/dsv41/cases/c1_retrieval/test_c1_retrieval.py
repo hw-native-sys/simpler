@@ -16,9 +16,10 @@ import pytest
 from simpler import Worker
 from simpler.task_interface import CallConfig
 
+from tests.st.wse.host_build_graph.dsv41.cases.c1_candidate_capacity import application as capacity
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_groups
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache, bind_main_cache
-from tests.st.wse.host_build_graph.dsv41.operators.c1_retrieval.kernels.orchestration.deploy import deploy
-from tests.st.wse.host_build_graph.dsv41.operators.c1_retrieval.program import build_program
+from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS
 
 from . import application
 
@@ -52,9 +53,13 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
     assert native_profile["hardware"]["pe_per_core"] == 4
     devices = tuple(st_device_ids)
     assert st_platform == "wsesim" and len(devices) == 4
-    program = build_program(tmp_path / "build", pto_isa_root=None)
     worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    scenario = capacity if case == "candidate_capacity" else application
+    scenario_case = "capacity" if scenario is capacity else case
+    program = scenario.build_program(tmp_path / "build", pto_isa_root=None)
     views = {}
+    outputs = {}
+    checks = []
     try:
         worker.init()
         for child in range(4):
@@ -93,8 +98,17 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
                     device_ids=devices,
                 )
                 bound_inputs = dict(inputs, main_cache=main, index_cache=pages)
-                global_offset = 0x100000000
-            deployment = deploy(worker, bound_inputs, device_ids=devices, global_offset=global_offset)
+                with pytest.raises(ValueError, match="page table"):
+                    scenario.deploy(worker, dict(bound_inputs, start=256), device_ids=devices)
+            deployment = scenario.deploy(worker, bound_inputs, device_ids=devices, global_offset=global_offset)
+            if bound_cache:
+                assert deployment.next_global_offset >= main["pool"]["nbytes"]
+                pool = main["pool"]
+                base = worker.device_memory(worker_id=0).get_base_addr(memory="global")
+                for published in deployment.peer_bindings:
+                    for slots in published.publications:
+                        if slots is not None:
+                            assert slots[0].base >= base.base + pool["nbytes"]
             handles = program.register(worker, deployment)
             previous = {}
             evidence = []
@@ -115,6 +129,15 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
                         owner: read(worker, endpoint, bf16=is_bf16, shape=(1, 32) if name == "scan_weights" else None)
                         for owner, endpoint in endpoints.items()
                     }
+                selections = deployment.outputs["selection_fa"]
+                assert len(selections) == 80
+                for (token, half, lane), endpoint in selections.items():
+                    owner = LI_GROUPS[token][5 * half + lane]
+                    assert (endpoint.child, endpoint.core) == divmod(owner, 30)
+                    np.testing.assert_array_equal(
+                        read(worker, endpoint), views["selected_positions"][LI_GROUPS[token][0]]
+                    )
+                evidence[-1]["selection_replicas"] = len(selections)
                 if previous:
                     for name, fields in views.items():
                         for owner, value in fields.items():
@@ -125,16 +148,25 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
             (tmp_path / "evidence.json").write_text(
                 json.dumps(dict(case=case, generations=2, evidence=evidence), indent=2) + "\n"
             )
-            return {name: np.stack([fields[owner] for owner in sorted(fields)]) for name, fields in views.items()}
+            outputs.update(
+                {name: np.stack([fields[owner] for owner in sorted(fields)]) for name, fields in views.items()}
+            )
+            return outputs
+
+        groups = {}
 
         def compare(actual, expected=None, *, final_check=None):
+            name = next(name for name, value in outputs.items() if value is actual)
             if final_check is not None:
-                errors, _ = application.final_checks[final_check](case, views)
-                assert not errors, "\n".join(errors)
+                groups.setdefault(final_check, []).append(name)
             else:
+                assert actual.dtype == expected.dtype
                 np.testing.assert_array_equal(actual, expected)
+                checks.append(dict(output=name, check="exact", elements=actual.size))
 
-        application.example(case, run, compare)
+        scenario.example(scenario_case, run, compare)
+        checks.extend(check_groups(scenario_case, scenario.final_checks, groups, views))
+        (tmp_path / "checks.json").write_text(json.dumps(checks, indent=2) + "\n")
     finally:
         worker.close()
 

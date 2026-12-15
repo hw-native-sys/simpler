@@ -43,5 +43,5 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     }
     invocation.launch_spec.set_block_num(20);
     invocation.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(0, invocation, launch);
+    rt_submit_wse_task(args.scalar<uint32_t>(0), invocation, launch);
 }

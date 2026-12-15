@@ -37,9 +37,12 @@ RECIPES_REVISION = "2239704f489094605cf6db9bf9d5837841754c1c"
 
 class Recipes:
     def __init__(self):
-        import custom_ops  # noqa: F401  Register installed production kernels.
+        # isort: off
         import torch
         import torch_npu
+        import custom_ops  # noqa: F401  Register installed production kernels.
+
+        # isort: on
         from models.deepseek_v4_1.models import modeling_deepseek as model
 
         if torch.npu.device_count() != 1:
@@ -67,6 +70,7 @@ def unused_indexer_metadata(*args, **kwargs):
 
 def optional_imports(stack):
     """Allow the single-card image to import classes for unused indexer paths."""
+    import torch_npu  # noqa: F401  Register TorchNPU before loading the vendor module.
     from cann_ops_transformer.ops import ds41
 
     if importlib.util.find_spec("cann_ops_transformer_experimental") is None:
@@ -213,7 +217,7 @@ def main():
     recipes = Path.cwd().resolve()
     if revision(recipes) != RECIPES_REVISION:
         cli.error(f"run from the Recipes checkout at {RECIPES_REVISION}")
-    wse = Path(__file__).resolve().parents[4]
+    wse = Path(__file__).resolve().parents[7]
     logical, expected, rules = prepare(args.case)
     wanted = recipes / "models/deepseek_v4_1/models/modeling_deepseek.py"
     args.out.mkdir(parents=True, exist_ok=False)

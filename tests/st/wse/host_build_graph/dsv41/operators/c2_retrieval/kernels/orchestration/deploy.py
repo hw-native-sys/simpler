@@ -17,10 +17,10 @@ from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from .....common import host_binding
 from .....common.c1_cache import bind_index_cache, bind_main_cache, cache_outputs
-from .....common.deployment import LI_GROUPS, coordinate, require_die
+from .....common.deployment import LI_GROUPS, require_die
 from .....common.exchange import native as exchange
 from .....common.host_binding import encode_bf16
-from .....common.index_scan_inputs import scan_context
+from .....common.index_scan_inputs import bind_scan_query, scan_context
 from .....common.tensor_transfer import Endpoint
 from .layout import (
     block_output_offset,
@@ -48,6 +48,7 @@ def upload(worker, address, data):
 @dataclass
 class Deployment:
     task_args: tuple
+    scan_cores: tuple
     publications: tuple
     peer_bindings: tuple
     observations: tuple
@@ -68,10 +69,12 @@ class Deployment:
             for item in plan.launch(orch, handles["exchange"], config, dependencies=dependencies)
         )
         tasks = []
-        for blueprint in self.task_args:
+        for blueprint, cores in zip(self.task_args, self.scan_cores, strict=True):
             task = TaskArgs()
             for i in range(blueprint.tensor_count()):
                 task.add_tensor(blueprint.tensor(i), blueprint.tag(i))
+            for start in range(0, len(cores), 12):
+                task.add_scalar(sum(core << (5 * column) for column, core in enumerate(cores[start : start + 12])))
             if dependencies or ready:
                 task.add_dep(*dependencies, *ready)
             tasks.append(task)
@@ -135,14 +138,38 @@ class Deployment:
         )
 
 
-def _preflight_retrieval(inputs, memories, device_ids, workspace_offset):
-    """Enumerate source scan/cache bindings and private scan allocations."""
-    ratio, start = inputs["ratio"], inputs["start"]
+def scan_geometry(start, ratio):
     blocks = ((start + 8) // ratio + 7) // 8
     padded = 1 << (max(1, (blocks + 14) // 15) - 1).bit_length()
     local_k = min(512, padded * 8)
     local_b = min(2048, padded) if ratio == 1 else 0
     capacity = max(8 * padded, min(blocks * 8, 15 * local_k), min(blocks, 15 * local_b), 128)
+    return padded, capacity, local_k, local_b
+
+
+def _scan_placement(inputs):
+    """Preserve the projected logical order within each Device-local token group."""
+    placement = {}
+    for token, group in enumerate(LI_GROUPS):
+        for stripe, owner in enumerate(group):
+            if "scan_q" in inputs:
+                query = inputs["scan_q"][token, stripe]
+                if not isinstance(query, Endpoint):
+                    raise ValueError("scan Q requires an actual projected Endpoint")
+                placement[token, stripe] = query.child, query.core
+            else:
+                placement[token, stripe] = divmod(owner, 30)
+        if len({placement[token, stripe][0] for stripe in range(15)}) != 1:
+            raise ValueError("the fifteen stripes of each scan token must share one Device")
+    if set(placement.values()) != {(child, core) for child in range(4) for core in range(30)}:
+        raise ValueError("projected Q must cover all 120 scan Cores exactly once")
+    return placement
+
+
+def _preflight_retrieval(inputs, memories, device_ids, workspace_offset, placement):
+    """Enumerate source scan/cache bindings and private scan allocations."""
+    ratio, start = inputs["ratio"], inputs["start"]
+    padded, capacity, local_k, local_b = scan_geometry(start, ratio)
     live, cache_writes, internal_cache, scan_writes = [], [], [], []
     if "index_cache" in inputs:
         pages = inputs["index_cache"]
@@ -184,12 +211,9 @@ def _preflight_retrieval(inputs, memories, device_ids, workspace_offset):
                 internal_cache.append((f"readonly_{name}[{owner}]", endpoint))
     linked = "scan_q" in inputs
     rows = inputs.get("query_rows", 1)
-    if linked and rows not in (1,):
-        raise ValueError("scan query row count differs from the original source contract")
     for token, group in enumerate(LI_GROUPS):
         for stripe, owner in enumerate(group):
-            child, row, column = coordinate(owner)
-            core = 6 * row + column
+            child, core = placement[token, stripe]
             base = memories[child].get_base_addr(coreid=core) + workspace_offset
             size = (
                 workspace_bytes(padded, capacity, local_k, local_b)
@@ -204,6 +228,7 @@ def _preflight_retrieval(inputs, memories, device_ids, workspace_offset):
             )
             cursor = size
             if linked:
+                bind_scan_query(inputs["scan_q"][token, stripe], rows)
                 for name, minimum in (("scan_q", rows * 2176), ("scan_weights", 64)):
                     source = inputs[name][token, stripe]
                     if (
@@ -243,7 +268,8 @@ def deploy(worker, inputs, *, device_ids=DEVICE_IDS, workspace_offset=0, global_
     ratio, start = inputs["ratio"], inputs["start"]
     if ratio not in (1, 2) or type(start) is not int or not 0 <= start <= 131072 - 8:
         raise ValueError("LI expects a valid eight-token decode batch in the 128K context")
-    _preflight_retrieval(inputs, memories, device_ids, workspace_offset)
+    placement = _scan_placement(inputs)
+    _preflight_retrieval(inputs, memories, device_ids, workspace_offset, placement)
     source_owners = tuple(range(8))
     source_placement = {rank: (0, rank) for rank in source_owners}
     if "index_cache" in inputs:
@@ -278,29 +304,25 @@ def deploy(worker, inputs, *, device_ids=DEVICE_IDS, workspace_offset=0, global_
         )
         global_offset = max(global_offset, (pool_offset + main["pool"]["nbytes"] + 63) // 64 * 64)
     outputs = cache_outputs(main, pages, page_tables=inputs.get("publish_pages", "cache_bindings" in inputs))
-    blocks = ((start + 8) // ratio + 7) // 8
-    padded = 1 << (max(1, (blocks + 14) // 15) - 1).bit_length()
-    local_k = min(512, padded * 8)
-    local_b = min(2048, padded) if ratio == 1 else 0
+    padded, capacity, local_k, local_b = scan_geometry(start, ratio)
     words = 2 + 2 * (local_k + local_b)
-    capacity = max(8 * padded, min(blocks * 8, 15 * local_k), min(blocks, 15 * local_b), 128)
     sp, cp = pages["split_table"], pages["combined_table"]
     linked = "scan_q" in inputs
     context = None if linked else scan_context(inputs)
     arenas = {}
     for token, group in enumerate(LI_GROUPS):
         for stripe, owner in enumerate(group):
-            child, row, col = coordinate(owner)
+            child, core = placement[token, stripe]
             size = (
                 workspace_bytes(padded, capacity, local_k, local_b)
                 if stripe == 0
                 else received_offset(padded, capacity, local_k, local_b)
             )
             arenas[token, stripe] = Endpoint(
-                memories[child].get_base_addr(coreid=6 * row + col) + workspace_offset,
+                memories[child].get_base_addr(coreid=core) + workspace_offset,
                 size,
                 child,
-                6 * row + col,
+                core,
                 device_ids[child],
             )
     ledger = []
@@ -337,7 +359,7 @@ def deploy(worker, inputs, *, device_ids=DEVICE_IDS, workspace_offset=0, global_
             global_offset=global_offset,
             device_ids=device_ids,
             source_indices=tuple(
-                token for token, source in enumerate(sources) if source.device_id != device_ids[token // 2]
+                token for token, source in enumerate(sources) if source.device_id != arenas[token, 0].device_id
             ),
         )
         peer_bindings.append(peers)
@@ -345,6 +367,7 @@ def deploy(worker, inputs, *, device_ids=DEVICE_IDS, workspace_offset=0, global_
         global_offset = plan.next_global_offset
     observations = []
     task_args = []
+    scan_cores = []
     addresses = {
         name: {}
         for name in (
@@ -356,9 +379,13 @@ def deploy(worker, inputs, *, device_ids=DEVICE_IDS, workspace_offset=0, global_
     }
     for child in range(4):
         task = TaskArgs()
-        for token in range(2 * child, 2 * child + 2):
+        cores = []
+        for token in range(8):
+            if arenas[token, 0].child != child:
+                continue
             for stripe in range(15):
                 arena = arenas[token, stripe]
+                cores.append(arena.core)
                 cursor = arena.nbytes
 
                 def alloc(data, dtype, shape=None):
@@ -377,22 +404,7 @@ def deploy(worker, inputs, *, device_ids=DEVICE_IDS, workspace_offset=0, global_
                     query_source = inputs["scan_q"][token, stripe]
                     weight_source = inputs["scan_weights"][token, stripe]
                     rows = inputs.get("query_rows", 1)
-                    if rows != 1:
-                        raise ValueError("scan_q must follow original one-record or C1 eight-record contract")
-                    query_stride = 2176 if rows == 8 else 0
-                    for e in (query_source, weight_source):
-                        if not isinstance(e, Endpoint) or (
-                            e.child,
-                            e.core,
-                            e.device_id,
-                        ) != (
-                            child,
-                            arena.core,
-                            device_ids[child],
-                        ):
-                            raise ValueError("scan query/weights must bind their actual source-owned Core SRAM")
-                    if query_source.nbytes < rows * 2176 or weight_source.nbytes < 64:
-                        raise ValueError("scan query/weight source extent is incomplete")
+                    query_stride = bind_scan_query(query_source, rows)
                     query = query_source.address.tensor(shapes=(rows, 2176), dtype=DataType.UINT8)
                     weight = weight_source.address.tensor(shapes=(1, 32), dtype=DataType.BFLOAT16)
                 else:
@@ -466,11 +478,13 @@ def deploy(worker, inputs, *, device_ids=DEVICE_IDS, workspace_offset=0, global_
         ):
             task.add_tensor(value, TensorArgType.INPUT)
         task_args.append(task)
+        scan_cores.append(tuple(cores))
     for name, binding in addresses.items():
         if binding and (name != "scan_scores" or inputs.get("observe_scores")):
             outputs[name] = {owner: e.tensor() for owner, e in binding.items()}
     return Deployment(
         tuple(task_args),
+        tuple(scan_cores),
         tuple(publications),
         tuple(peer_bindings),
         tuple(observations),

@@ -10,41 +10,9 @@
 """Validate native resident index-record sources, replica targets and page-table initialization."""
 
 import numpy as np
-from simpler.worker import RunHandle
 
 from .c1_cache import INDEX_LAYOUTS, cache_slots
 from .tensor_transfer import Edge
-
-
-def index_record_addresses(deployment, index_records, rows):
-    """Return addresses from a declared native producer after its actual completion."""
-    if index_records is not None:
-        if not isinstance(index_records, dict) or index_records.get("rows") != rows:
-            raise ValueError("index_records requires one 68-byte K record per cache row")
-        owner = index_records.get("owner")
-        addresses = index_records.get("record_addresses")
-        completion = index_records.get("completion")
-        if (
-            type(owner) is not int
-            or owner not in deployment["owners"]
-            or not isinstance(completion, RunHandle)
-            or not isinstance(addresses, (list, tuple))
-            or len(addresses) != rows
-        ):
-            raise ValueError("invalid index_records owner, addresses or completion boundary")
-        # wait() propagates producer failure and completes cleanup; done alone is insufficient.
-        completion.wait()
-        for address in addresses:
-            numeric = address.base
-            if not any(
-                r["owner"] == owner and r["address"].base <= numeric and numeric + 68 <= r["address"].base + r["bytes"]
-                for r in deployment["application_regions"]
-            ):
-                raise ValueError("index_records requires a declared 68-byte source region")
-        if len({address.base for address in addresses}) != rows:
-            raise ValueError("index_records requires distinct row addresses")
-        return addresses
-    return None
 
 
 def index_target_addresses(worker, cache, start, rows):
@@ -56,9 +24,13 @@ def index_target_addresses(worker, cache, start, rows):
     ):
         raise ValueError("K index targets must bind resident SRAM in this Worker")
     owners = buffers[0]["owners"]
+    if not owners or len(set(owners)) != len(owners):
+        raise ValueError("K index targets require distinct resident owners")
     for buffer, (axes, width) in zip(buffers, INDEX_LAYOUTS.values(), strict=True):
         if (
-            set(buffer["owners"]) != set(owners)
+            len(buffer["owners"]) != len(owners)
+            or set(buffer["owners"]) != set(owners)
+            or set(buffer["endpoints"]) != set(owners)
             or buffer["axes"] != axes
             or len(buffer["shape"]) != 2
             or buffer["shape"][1] != width
@@ -109,7 +81,12 @@ def index_target_spans(worker, cache, start, rows):
                 (combined, 544 * block + 512 + 4 * within, 4),
             ):
                 endpoint = binding["endpoints"][owner]
-                if endpoint.address.base != binding["addresses"][owner].base or endpoint.nbytes < binding["nbytes"]:
+                if (
+                    (endpoint.child, endpoint.core) != binding["owner_placement"][owner]
+                    or endpoint.address.identity != binding["addresses"][owner].identity
+                    or endpoint.address.base != binding["addresses"][owner].base
+                    or endpoint.nbytes < binding["nbytes"]
+                ):
                     raise ValueError("index target endpoint differs from its declared resident allocation")
                 spans.append(endpoint.slice(offset, extent))
         result.append(tuple(spans))

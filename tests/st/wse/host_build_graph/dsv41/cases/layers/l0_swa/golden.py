@@ -18,15 +18,19 @@ from ...common.layer_outputs import check, measure
 __all__ = ["make_inputs", "reference", "measure", "check"]
 
 
+CASE_LAYERS = {"l0_swa": 0, "with_engram": 1}
+
+
 def make_inputs(case):
-    if case != "l0_swa":
+    if case not in CASE_LAYERS:
         raise ValueError(case)
+    layer = CASE_LAYERS[case]
     return sample(
         dict(
             cache_capture=str(generated("window-20")),
             swa_sample=str(generated("swa")),
             swa_window_source=str(generated("c1")),
-            layer=0,
+            layer=layer,
             step_budget=16000000000,
             input_pattern="embedding",
             full_backbone_image=True,

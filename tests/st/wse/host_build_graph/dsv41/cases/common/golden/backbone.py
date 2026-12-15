@@ -34,6 +34,16 @@ class LayerSample:
     attention: dict
     resident: dict = None
     remote_expert_outputs: object = None
+    engram: dict | None = None
+
+
+def slot_rows():
+    return [
+        [[1, 0], [0, 3]],
+        [[1, 1], [1, 2]],
+        [[0, 2]],
+        [[0, 3], [0, 6], [0, 1], [0, 4], [0, 7], [0, 2], [0, 5], [0, 0]],
+    ]
 
 
 def sample(options):
@@ -51,12 +61,7 @@ def sample(options):
         "native_root": str(generated("hc")),
         "gate": True,
         "tie_case": True,
-        "slot_rows": [
-            [[1, 0], [0, 3]],
-            [[1, 1], [1, 2]],
-            [[0, 2]],
-            [[0, 3], [0, 6], [0, 1], [0, 4], [0, 7], [0, 2], [0, 5], [0, 0]],
-        ],
+        "slot_rows": slot_rows(),
         "delivery_rows": (9, 10, 8, 8),
         "compact_expert_weights": True,
     }
@@ -85,16 +90,26 @@ def sample(options):
         from .window import sample as window_sample  # noqa: PLC0415
 
         sliding = chained_slots(options), window_sample(options)[-1].ravel()
+    operands = mhc.fixture(seed, options.get("input_pattern", "normal"))
+    layer = options.get("layer")
+    engram_case = {1: "fixed_batch", 14: "masked"}.get(layer)
+    engram = None
+    if engram_case is not None:
+        from .engram import make_inputs  # noqa: PLC0415
+
+        engram = make_inputs(engram_case, seed=4191 + layer)
+        engram.pop("x")
+        operands[0][engram["image_mask"], 0, 0] = -0.0
     return LayerSample(
         options,
         dict(ep=SimpleNamespace(data=source)),
         incoming,
-        (mhc.fixture(seed, options.get("input_pattern", "normal")), mhc.qr_fixture(seed)[0]),
+        (operands, mhc.qr_fixture(seed)[0]),
         mhc.ffn_inputs(seed, options.get("tie_case", False))[-2:],
         weights,
         quantize(source, "ocp_e4m3"),
         index,
         sliding,
         attention,
-        None,
+        engram=engram,
     )

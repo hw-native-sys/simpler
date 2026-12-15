@@ -21,7 +21,6 @@ from simpler.task_interface import CallConfig
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.mhc import fixture
 from tests.st.wse.host_build_graph.dsv41.cases.hc_qa import golden as hc_golden
-from tests.st.wse.host_build_graph.dsv41.common import tensor_transfer
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import encode_bf16
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program as hc_program
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa.kernels.orchestration.layout import ARENA_BYTES, FIELDS
@@ -54,7 +53,10 @@ def _source(worker, endpoints):
         worker=worker,
         shape=[8, 5120],
         dtype="bf16",
-        shards=[dict(column=64 * rank, endpoint=endpoints[rank], row_stride_bytes=128) for rank in range(80)],
+        shards=[
+            dict(owner=rank, shape=[8, 64], column=64 * rank, endpoint=endpoints[rank], row_stride_bytes=128)
+            for rank in range(80)
+        ],
     )
 
 
@@ -118,9 +120,9 @@ def _check_consumer(worker, deployment, source_payloads, expected):
     compare(actual, expected, exact=True)
     assert deployment.transfers is not None
     transfers = deployment.transfers.verify(worker)
-    assert transfers["publication_pe_spans"] > 0
-    assert transfers["local_sram_pe_spans"] > 0
-    assert transfers["foreign_gm_pe_spans"] > 0
+    assert len([p for p in deployment.transfers.region_binding.publications if p is not None]) == 40
+    assert transfers["local_bytes"] == transfers["foreign_bytes"] == 40 * 1024
+    assert transfers["members"] == transfers["receivers"] == 80
     return dict(
         result_sha256=_digest(actual.tobytes()),
         full_reduction_replicas=80,
@@ -159,6 +161,7 @@ def _generation(worker, hc_handle, entry, work, generation, members, previous_ad
         mode="projection_pipeline",
         fixtures=fixtures,
         weight_members=members,
+        resident_cores=80,
         weight_owner=members[37],
         input_source=source,
     )
@@ -241,7 +244,6 @@ def run_resident(work, *, platform="wsesim", device_ids=(0, 1, 2, 3)):
         pto = None
         hc_callable = hc_program.build(platform, build_dir=work / "hc-build", pto_isa_root=pto)
         compiled = program.build(platform, build_dir=work / "weights-build", pto_isa_root=pto)
-        tensor_transfer.build(platform, build_dir=work / "transfer-build", pto_isa_root=pto)
         worker = Worker(
             level=3,
             platform=platform,

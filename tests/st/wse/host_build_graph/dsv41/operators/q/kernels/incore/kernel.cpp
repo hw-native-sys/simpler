@@ -66,7 +66,8 @@ extern "C" void frontend_entry4threads(int64_t *args) {
                 int q = tasks[h.qr_tasks + h.qb_tasks + i].row_begin;
                 auto *input = reinterpret_cast<__bf16 *>(destination + h.phase_stride + 64 + q * 64 * 128 * 2);
                 auto *output = ptr<uint8_t>(local + a.records) + 64 + q * h.heads * 68;
-                if (h.quant_mode == 0)
+                if (h.quant_mode == 2) dsv41_q_path::quantize_roped_q(output, input, h.heads);
+                else if (h.quant_mode == 0)
                     dsv41_q_path::hadamard_quant_q<true>(output, input, ptr<__bf16>(local + a.hadamard), h.heads, norm);
                 else
                     dsv41_q_path::hadamard_quant_q<false>(

@@ -76,7 +76,7 @@ def norm_tree_fixture():
     return reduced, gamma, np.sin(angles).astype(np.float32), np.cos(angles).astype(np.float32)
 
 
-def postprocess(reduced, gamma, sine, cosine, ht, epsilon=1e-6, scale=1 / np.sqrt(128)):
+def postprocess(reduced, gamma, sine, cosine, ht=None, epsilon=1e-20, scale=1 / np.sqrt(128)):
     """Four-PE tree design reference, including FP32/BF16 operation boundaries.
 
     The requested reduction order is pending pto-spec #438; this does not claim
@@ -89,18 +89,22 @@ def postprocess(reduced, gamma, sine, cosine, ht, epsilon=1e-6, scale=1 / np.sqr
     denom = np.float32(np.float32(sums / np.float32(128)) + np.float32(epsilon))
     rms = np.float32(1 / np.sqrt(denom))
     norm = bf16(np.float32(np.float32(x * rms[:, None]) * gamma))
+    sine, cosine = bf16(sine), bf16(cosine)
     rope = norm.copy()
     e = norm[:, 64::2]
     o = norm[:, 65::2]
     rope[:, 64::2] = bf16(np.float32(np.float32(e * cosine[:, ::2]) - np.float32(o * sine[:, ::2])))
     rope[:, 65::2] = bf16(np.float32(np.float32(e * sine[:, 1::2]) + np.float32(o * cosine[:, 1::2])))
+    if ht is None:
+        return norm, rope, None, rope
     cube = np.zeros_like(rope)
     for k in range(128):
         cube = np.float32(cube + np.float32(rope[:, k, None] * ht[None, :, k]))
     return norm, rope, cube, bf16(np.float32(cube * np.float32(scale)))
 
 
-def quantize_k(x, standalone=True):
+def quantize_k(x):
+    """Formula B scaling and nearest-even E2M1 with signed zero."""
     x = bf16(x)
     records = np.zeros((len(x), 68), np.uint8)
     levels = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], np.float32)
@@ -113,20 +117,14 @@ def quantize_k(x, standalone=True):
             u = f.view(np.uint32)
             e = int(u >> 23) + int((u & 0x7FFFFF) != 0)
             records[row, 64 + g] = e
-            inv = np.array(np.uint32((254 - e) << 23)).view(np.float32)
-            if standalone and e == 254:
-                inv = np.float32(2.0**-127)
+            inv = np.float32(2.0 ** (127 - e))
             z = np.float32(v * inv)
             codes = np.empty(32, np.uint8)
             for i, value in enumerate(z):
                 distance = np.abs(levels - np.abs(value))
                 candidates = np.flatnonzero(distance == distance.min())
-                code = (
-                    int(candidates[0])
-                    if standalone
-                    else int(next((c for c in candidates if c % 2 == 0), candidates[0]))
-                )
-                sign = int(v[i] < 0) if standalone else int(np.signbit(value))
+                code = int(next((c for c in candidates if c % 2 == 0), candidates[0]))
+                sign = int(np.signbit(value))
                 codes[i] = code + 8 * sign
             records[row, g * 16 : (g + 1) * 16] = codes[::2] | (codes[1::2] << 4)
     return records

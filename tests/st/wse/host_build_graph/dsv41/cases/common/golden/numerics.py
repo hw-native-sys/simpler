@@ -85,9 +85,9 @@ def encode_fp8(x):
     return code | (np.signbit(x).astype(np.uint8) << 7)
 
 
-def mx_quantize(x):
-    """BF16 input -> per-row, per-32 FP8/E8M0, matching fast_round_scale."""
-    x = bf16(x)
+def mx_quantize(x, *, round_input=True):
+    """Input -> per-row, per-32 FP8/E8M0, matching fast_round_scale / swiglu_group_quant."""
+    x = bf16(x) if round_input else np.asarray(x, dtype=np.float32)
     if x.shape[-1] % 32:
         raise ValueError("MX quantization requires K divisible by 32")
     grouped = x.reshape(*x.shape[:-1], -1, 32)

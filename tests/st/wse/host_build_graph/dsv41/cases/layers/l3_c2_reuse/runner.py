@@ -130,9 +130,7 @@ def run_case(case, work, *, capture=False, device_ids=(0, 1, 2, 3)):
             gate=binding.stages["gate"].verify(worker),
             ffn=binding.stages["ffn"].verify(worker),
         )
-        for name in ("index_to_scan", "selection_to_attention", "retrieval", "reuse"):
-            if name in binding.stages:
-                routes[name] = binding.stages[name].verify(worker)
+        routes["reuse"] = binding.stages["reuse"].verify(worker)
         evidence = dict(
             case=case,
             checks=checks,
@@ -150,7 +148,7 @@ def run_case(case, work, *, capture=False, device_ids=(0, 1, 2, 3)):
         checkout = next(p for p in Path(__file__).resolve().parents if (p / "CLAUDE.md").is_file())
         export_root = Path(os.environ.get("DSV41_NATIVE_EXPORT_ROOT", work / "producer"))
         export_layer(
-            worker,
+            binding,
             export_root,
             layer=inputs.options["layer"],
             case=case,

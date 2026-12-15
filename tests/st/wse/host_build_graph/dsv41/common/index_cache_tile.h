@@ -17,12 +17,7 @@ using BF = __bf16;
 
 inline float expanded(uint16_t bits) { return __builtin_bit_cast(float, uint32_t(bits) << 16); }
 
-using Floats = VecTileM16<float, 1, 32>;
-using Bf16 = VecTileM16<BF, 1, 32>;
-using FloatMem = global_tensor<float, RowMajor<1, 32>>;
 using PackedPairs = VecTileM32<uint16_t, 32, 2, 16, 2>;
-using RoundedPairs = VecTileM32<BF, 32, 2, 16, 2>;
-using FloatPairs = VecTileM32<float, 32, 2, 16, 2>;
 
 template <class Input>
 __attribute__((always_inline)) inline void rotate_pairs(Input &packed, PackedPairs &interleaved, const float *cs) {
@@ -109,95 +104,6 @@ __attribute__((noinline)) inline uint16_t encode_main_group(const uint16_t *sour
     for (unsigned j = 0; j < 8; ++j)
         output[j] = packed[j];
     return scale;
-}
-
-__attribute__((noinline)) inline void norm_partial(const float *input, float *output) {
-    Floats raw, values, squares;
-    Bf16 bf;
-    FloatMem src(const_cast<float *>(input));
-    TLOAD(raw, src);
-    TCVT<LINX_RNE>(bf, raw);
-    TCVT(values, bf);
-    TMUL(squares, values, values);
-    VecTileM16<float, 1, 32, 1, 1> sum;
-    global_tensor<float, RowMajor<1, 1>> part(output);
-    TROWSUM(sum, squares);
-    TSTORE(part, sum);
-}
-
-__attribute__((always_inline)) inline void
-normalize(const float *input, const float *weights, float inv, RoundedPairs &rounded) {
-    FloatPairs raw, values, scaled, gamma;
-    RoundedPairs bf;
-    global_tensor<float, RowMajor<16, 2>> src(const_cast<float *>(input));
-    TLOAD(raw, src);
-    TCVT<LINX_RNE>(bf, raw);
-    TCVT(values, bf);
-    global_tensor<float, RowMajor<16, 2>> gamma_mem(const_cast<float *>(weights));
-    TLOAD(gamma, gamma_mem);
-    TMULS(scaled, values, inv);
-    TMUL(scaled, scaled, gamma);
-    TCVT<LINX_RNE>(rounded, scaled);
-}
-
-template <class Input>
-__attribute__((always_inline)) inline void quantize_index_group(Input &raw, uint8_t *output, uint8_t &scale) {
-    using RowPeaks = VecTileM32<float, 32, 2, 16, 1>;
-    using Peak = VecTileM32<float, 32, 2, 1, 1>;
-    using Codes = VecTileM32<__fp4_e2m1x2, 32, 8, 16, 2>;
-
-    FloatPairs values, magnitude, ordered;
-    PredicateTile<FloatPairs> predicate;
-    TCVT(values, raw);
-    TABS(magnitude, values);
-    // The original ordered comparison ignored NaNs when computing the peak.
-    TCMP<CmpMode::EQ>(predicate, magnitude, magnitude);
-    TEXPANDS(ordered, 0.0f);
-    TSEL(ordered, predicate, magnitude, ordered);
-    RowPeaks row_maximum;
-    Peak maximum;
-    float peak;
-    global_tensor<float, RowMajor<1, 1>> peak_mem(&peak);
-    TROWMAX(row_maximum, ordered);
-    TCOLMAX(maximum, row_maximum);
-    TSTORE(peak_mem, maximum);
-
-    const uint32_t bits = __builtin_bit_cast(uint32_t, *static_cast<volatile float *>(&peak));
-    const int exponent = int(bits >> 23) - 2 + int((bits & 0x7fffff) > 0x400000);
-    scale = uint8_t(exponent < 1 ? 1 : exponent);
-    FloatPairs divisor, scaled, chosen, level;
-    TEXPANDS(divisor, __builtin_bit_cast(float, uint32_t(scale) << 23));
-    TDIV(scaled, values, divisor);
-    TABS(magnitude, scaled);
-
-    // Select exact representable magnitudes before packing. A strict comparison
-    // keeps the lower magnitude at each midpoint, including 0.75 and 1.75.
-    constexpr float midpoints[] = {0.25f, 0.75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.0f};
-    constexpr float levels[] = {0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-    TEXPANDS(chosen, 0.0f);
-#pragma clang loop unroll(full)
-    for (unsigned i = 0; i < 7; ++i) {
-        TCMPS<CmpMode::GT>(predicate, magnitude, midpoints[i]);
-        TEXPANDS(level, levels[i]);
-        TSEL(chosen, predicate, level, chosen);
-    }
-    TCMPS<CmpMode::LT>(predicate, scaled, 0.0f);
-    TNEG(level, chosen);
-    TSEL(chosen, predicate, level, chosen);
-
-    Codes codes;
-    TCVT<LINX_RNE>(codes, chosen);
-    global_tensor<__fp4_e2m1x2, RowMajor<16, 2>> dest(reinterpret_cast<__fp4_e2m1x2 *>(output));
-    TSTORE(dest, codes);
-}
-
-// Each shard owns only its code bytes and its two or four scale bytes.
-inline void publish_key_bytes(uint8_t *split, uint8_t *combined, const uint8_t *source, unsigned size) {
-    for (unsigned i = 0; i < size; ++i) {
-        const uint8_t value = source[i];
-        split[i] = value;
-        combined[i] = value;
-    }
 }
 
 }  // namespace index_cache_tile

@@ -61,3 +61,13 @@ for case in synthetic fixed_batch; do
     python "$COMPARE_FINAL" "$BASE_OUT/run/$case" "$CAND_OUT/run/$case" || exit 1
 done
 ```
+
+## WQ-B projection modes
+
+Entry 17 uses the standard projection in the standalone operator, L0,
+L2 and L3. Standalone L20, L24 and L25 and the resident chain compile
+entry 17 with the compensated projection. Resident L25 selects entry 137
+explicitly. Both compensated paths use the same TwoSum correction over
+ten K128 panels before BF16 conversion and RoPE. The standard path adds
+each panel result to the previous FP32 sum. KV uses a single panel in
+both builds.

@@ -13,17 +13,13 @@
 #include "intrinsic.h"
 #include "../../../../common/exchange/indexed_rows.h"
 #include "../../../../common/linx_core_context.h"
+#include "../../../../common/selection_fa.h"
 #include "../orchestration/layout.h"
 #include "top_indices.h"
 namespace {
 using namespace index120;
 using namespace pto;
 using BF = __bf16;
-inline uint16_t rounded(float f) {
-    unsigned b = __builtin_bit_cast(unsigned, f);
-    return (b + 0x7fffu + ((b >> 16) & 1)) >> 16;
-}
-inline float expanded(uint16_t b) { return __builtin_bit_cast(float, uint32_t(b) << 16); }
 using E8 = __fp8_e8m0;
 using F4 = __fp4_e2m1x2;
 void prepare_scan_history(
@@ -39,7 +35,7 @@ void prepare_scan_history(
     if (!pe) *scan_n = count;
     for (unsigned i = pe; i < count; i += 4) {
         unsigned block = input[1 + lo + i];
-        if (8 * block >= visible_limit) __builtin_trap();
+        if (block >= (visible_limit + 7) / 8 || block / 16 >= page_count) __builtin_trap();
         scan_blocks[i] = block;
         auto *pages = combined_pages;
         unsigned p = 16 * pages[block / 16] + block % 16;
@@ -49,7 +45,7 @@ void prepare_scan_history(
 }
 void score_scan_stripe(
     unsigned pe, unsigned visible_limit, uint32_t *scan_n, uint32_t *scan_blocks, uint8_t *scan_work,
-    uint8_t *query_data, uint8_t *scan_history, float *weights, float *scan_scores
+    uint8_t *query_data, uint8_t *scan_history, const BF *weights, float *scan_scores
 ) {
     unsigned count = *scan_n;
     if (!count) return;
@@ -107,30 +103,24 @@ void score_scan_stripe(
         auto *product_data = reinterpret_cast<float *>(work);
         global_tensor<float, RowMajor<32, Positions>> product_mem(product_data);
         TSTORE(product_mem, product);
-        Vector total;
-        TEXPANDS(total, 0.0f);
+        Rounded total;
+        TEXPANDS(total, BF(0.0f));
         for (unsigned h = 0; h < 32; ++h) {
-            Rounded rounded_score, rounded_sum;
-            Vector score, term, sum, next;
             Vector row;
+            Rounded positive, weight;
             global_tensor<float, RowMajor<1, Positions>> row_mem(product_data + h * Positions);
             TLOAD(row, row_mem);
-            TCVT(rounded_score, row);
-            TCVT(score, rounded_score);
-            PredicateTile<Vector> positive;
-            TCMPS<CmpMode::GT>(positive, score, 0.0f);
-            const float weight = expanded(rounded(weights[h]));
-            TMULS(term, score, weight);
-            TADD(sum, total, term);
-            TCVT<LINX_RNE>(rounded_sum, sum);
-            TCVT(next, rounded_sum);
-            // Preserve the original conditional update and per-head BF16 rounding.
-            TSEL(total, positive, next, total);
+            TMAXS(row, row, 0.0f);
+            TCVT(positive, row);
+            TEXPANDS(weight, weights[h]);
+            TFMA(total, positive, weight, total);
         }
+        Vector final_scores;
+        TCVT(final_scores, total);
         // Only final scores leave the registers. Copy valid blocks so a short
         // stripe never writes 32 positions into an 8/16-position allocation.
         global_tensor<float, RowMajor<1, Positions>> out(result);
-        TSTORE(out, total);
+        TSTORE(out, final_scores);
         for (unsigned j = 0; j < valid * 8; ++j) {
             const bool visible = 8 * scan_blocks[group + j / 8] + j % 8 < visible_limit;
             scan_scores[8 * group + j] = visible ? result[j] : 0.0f;
@@ -215,8 +205,8 @@ extern "C" void scan_and_select(int64_t *args) {
     );
     block.sync();
     score_scan_stripe(
-        pe, visible_limit, scan_n, scan_blocks, scan_work, scan_tensor<uint8_t>(args[1]), scan_history,
-        scan_tensor<float>(args[2]), scan_scores
+        pe, visible_limit, scan_n, scan_blocks, scan_work, scan_tensor<uint8_t>(args[1]) + token * meta[23],
+        scan_history, scan_tensor<BF>(args[2]), scan_scores
     );
     block.sync();
     select_scan_stripe(pe, visible_limit, local_k, scan_n, scan_blocks, scan_scores, summary);
@@ -228,6 +218,9 @@ extern "C" void scan_and_select(int64_t *args) {
         block.sync();
         merge_scan_summaries(stripe, pe, local_k, selected, received);
     }
+    const uint64_t root_address = summary_bases[0] + selected_offset(padded, local_k) - summary_offset(padded);
+    const uint64_t output = stripe ? received_offset(padded, local_k) : workspace_bytes(padded, local_k);
+    dsv41::publish_selection_fa(lane, block, pe, root_address, stripe < 10 ? arena + output : nullptr);
 }
 extern "C" void kernel_entry(int64_t *args) {
     operator_linx::invoke(args, [&] {

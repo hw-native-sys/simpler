@@ -79,10 +79,12 @@ class Binding:
             args = TaskArgs()
             for local in range(20):
                 rank = 4 * local + child
-                args.add_tensor(
-                    self.arenas[rank].tensor(shapes=(ARENA_BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT
-                )
+                offset = FIELDS["fn"][0]
+                workspace = (self.arenas[rank] + offset).tensor(shapes=(ARENA_BYTES - offset,), dtype=DataType.UINT8)
+                args.add_tensor(workspace, TensorArgType.INOUT)
                 args.add_tensor(self.observations[rank].tensor(), TensorArgType.INOUT)
+                args.add_tensor(self.inputs["x"][rank].tensor(), TensorArgType.INPUT)
+                args.add_tensor(self.inputs["pre_mix"][rank].tensor(), TensorArgType.INPUT)
             args.add_tensor(self.peers.endpoints[child], TensorArgType.INPUT)
             args.add_tensor(self.peers.transport[child], TensorArgType.INOUT)
             args.add_scalar(child)
@@ -112,18 +114,17 @@ class Binding:
 
 
 def resident_endpoints(inputs):
-    """Return paired rank-ordered resident x/pre_mix endpoints without Worker access."""
-    names = ("x", "pre_mix")
-    if not any(isinstance(inputs.get(name), dict) for name in names):
-        return {}
+    """Resolve HC input shards independently of the Host operands."""
     sources = {}
-    for name in names:
+    for name in ("x", "pre_mix"):
         descriptor = inputs[name]
-        if not isinstance(descriptor, dict) or set(descriptor) != {
-            "endpoints",
-            "completion",
-        }:
-            raise ValueError("resident HC x/pre_mix require paired endpoints and completion descriptors")
+        if not isinstance(descriptor, dict):
+            continue
+        fields = {"endpoints", "completion"}
+        if name == "x" and descriptor.get("host_initialized") is True and descriptor.get("completion") is None:
+            fields.add("host_initialized")
+        if set(descriptor) != fields:
+            raise ValueError(f"resident HC {name} requires endpoints and a completion descriptor")
         endpoints = descriptor["endpoints"]
         if not isinstance(endpoints, tuple) or len(endpoints) != 80:
             raise ValueError(f"resident HC {name} requires eighty rank-ordered Endpoint objects")
@@ -131,6 +132,25 @@ def resident_endpoints(inputs):
             raise ValueError(f"resident HC {name} endpoint extent differs from its source shard")
         sources[name] = endpoints
     return sources
+
+
+def bind_resident_inputs(inputs):
+    sources = resident_endpoints(inputs)
+    # A synchronous Host upload for an all-masked residual has no producer task.
+    producers = {name: inputs[name] for name in sources if "host_initialized" not in inputs[name]}
+    return sources, resident_dependencies(producers)
+
+
+def _bind_shards(exposed, sources):
+    edges = []
+    for name, endpoints in sources.items():
+        for rank, source in enumerate(endpoints):
+            target = exposed[name][rank]
+            if (source.child, source.core) == (target.child, target.core):
+                exposed[name][rank] = source
+            else:
+                edges.append(Edge(source, target))
+    return edges
 
 
 def deploy_hc_qa(
@@ -150,10 +170,7 @@ def deploy_hc_qa(
         inputs = dict(zip(OPERANDS, inputs[0], strict=True))
     if inputs.get("input_layout", "sharded") != "sharded":
         raise ValueError("HC requires sharded layout")
-    sources = resident_endpoints(inputs)
-    dependencies = resident_dependencies(inputs)
-    if sources and built_transfers is None:
-        raise ValueError("resident HC requires an independently built common transfer program")
+    sources, dependencies = bind_resident_inputs(inputs)
     memories = require_die(worker, device_ids)
     if workspace_offset < 0 or workspace_offset % 64:
         raise ValueError("HC workspace must be aligned")
@@ -163,6 +180,7 @@ def deploy_hc_qa(
     for rank in range(80):
         child, core = rank % 4, rank // 4
         arena = memories[child].get_base_addr(coreid=core) + workspace_offset
+        arenas[rank] = arena
         writes.append(
             (
                 f"HC arena and observations rank {rank}",
@@ -175,6 +193,11 @@ def deploy_hc_qa(
                 ),
             )
         )
+        for name, (offset, size) in FIELDS.items():
+            exposed[name][rank] = Endpoint(arena + offset, size, child, core, device_ids[child])
+    edges = _bind_shards(exposed, sources)
+    if edges and built_transfers is None:
+        raise ValueError("cross-Core HC inputs require an independently built common transfer program")
     host_binding.validate(
         memories,
         device_ids,
@@ -187,10 +210,7 @@ def deploy_hc_qa(
     )
     for rank in range(80):
         child, core = rank % 4, rank // 4
-        arena = memories[child].get_base_addr(coreid=core) + workspace_offset
-        if ARENA_BYTES + OBSERVATION_BYTES > arena.nbytes:
-            raise ValueError("HC arena exceeds application SRAM")
-        arenas[rank] = arena
+        arena = arenas[rank]
         host = worker.create_buffer(ARENA_BYTES)
         try:
             host.shm.buf[:] = bytes(ARENA_BYTES)
@@ -221,8 +241,6 @@ def deploy_hc_qa(
         finally:
             worker.release_buffer(host)
         observations[rank] = Endpoint(arena + ARENA_BYTES, OBSERVATION_BYTES, child, core, device_ids[child])
-        for name, (offset, size) in FIELDS.items():
-            exposed[name][rank] = Endpoint(arena + offset, size, child, core, device_ids[child])
     peer_sources = tuple(
         Endpoint(arenas[rank], ARENA_BYTES, rank % 4, rank // 4, device_ids[rank % 4]) for rank in range(80)
     )
@@ -237,14 +255,10 @@ def deploy_hc_qa(
     )
     resident_transfer = None
     transfer_handles = None
-    if sources:
+    if edges:
         resident_transfer = tensor_transfer.prepare(
             worker,
-            [
-                Edge(endpoint, exposed[name][rank])
-                for name, endpoints in sources.items()
-                for rank, endpoint in enumerate(endpoints)
-            ],
+            edges,
             memories,
             device_ids=device_ids,
             global_offset=peers.next_global_offset,

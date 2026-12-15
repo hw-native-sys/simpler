@@ -9,22 +9,50 @@
 
 """Original full layer comparison and native public build/deploy entry."""
 
+import numpy as np
+
+from ....common.deployment import LI_GROUPS
 from ....layers.l20_c1_full.program import build, deploy
 from . import golden
 
 INTERFACE_VERSION = 2
 cases = ("l20_c1_full",)
-__all__ = ["build", "deploy", "example", "cases"]
+__all__ = ["build", "deploy", "example", "cases", "final_checks"]
+
+
+# These records are published to downstream layers.
+HANDOFF_EXACT = (
+    "selected_positions",
+    "candidate_blocks",
+    "compressed_pool",
+    "compressed_pages",
+    "combined_pages",
+    "split_s",
+)
+
+
+def candidate_pool(headers):
+    if headers.shape != (8, 1, 8196) or headers.dtype != np.uint8:
+        raise ValueError("expected eight complete candidate headers")
+    expected = np.empty((120, *headers.shape[1:]), dtype=headers.dtype)
+    for group, row in zip(LI_GROUPS, headers, strict=True):
+        expected[list(group)] = row
+    return expected
+
+
+def compare_candidate_pool(actual, headers, compare):
+    compare(actual, candidate_pool(headers))
 
 
 def example(case, run, compare):
     inputs = golden.make_inputs(case)
     expected = golden.reference(inputs)
     actual = run(inputs)
+    compare_candidate_pool(actual["cand_pool"], expected["candidate_blocks"], compare)
     for name, value in expected.items():
-        if name in ("weights", "c2_state") or "_weight_" in name:
-            compare(actual[name], value, atol=1e-5, rtol=1e-4, max_nrms=0.008)
-        elif name.endswith("_result"):
-            compare(actual[name], value, atol=0.002, rtol=0.016, max_nrms=0.008)
-        else:
+        if name in HANDOFF_EXACT:
             compare(actual[name], value)
+        compare(actual[name], final_check="layer_precision")
+
+
+final_checks = {"layer_precision": golden.check_precision}

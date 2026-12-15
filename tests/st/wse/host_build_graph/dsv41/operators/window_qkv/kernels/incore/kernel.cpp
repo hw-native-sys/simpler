@@ -8,7 +8,6 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#define DSV41_MULTILAYER_WQ_B_COMPENSATED
 #include <utility>
 #include <wse/group.h>
 #include "tensor.h"
@@ -165,7 +164,6 @@ store_query(unsigned pe, const QProjectionArgs &a, unsigned column, Acc &result)
     }
 }
 
-#if defined(DSV41_WQ_B_COMPENSATED) || defined(DSV41_MULTILAYER_WQ_B_COMPENSATED)
 struct QueryAccumulator {
     Acc sum;
     Acc correction;
@@ -200,7 +198,6 @@ __attribute__((always_inline)) inline void accumulate_query_panel(
 }
 
 __attribute__((always_inline)) inline Acc &query_sum(QueryAccumulator &output) { return output.sum; }
-#endif
 
 template <unsigned K, unsigned Panel>
 __attribute__((always_inline)) inline void accumulate_query_panel(
@@ -324,7 +321,11 @@ __attribute__((noinline)) static void quantize_kv(unsigned pe, const KvProjectio
 }
 
 namespace dsv41 {
-void project_window_q(unsigned pe, const QProjectionArgs &args) { project_query<Acc>(pe, args); }
+template <bool Compensated>
+void project_window_q(unsigned pe, const QProjectionArgs &args) {
+    if constexpr (Compensated) project_query<QueryAccumulator>(pe, args);
+    else project_query<Acc>(pe, args);
+}
 void project_window_q_compensated(unsigned pe, const QProjectionArgs &args) {
     project_query<QueryAccumulator>(pe, args);
 }
@@ -345,7 +346,8 @@ void project_window_kv(
     }
 }
 }  // namespace dsv41
-extern "C" void kernel_entry(int64_t *args) {
+template <bool Compensated>
+void window_qkv_entry(int64_t *args) {
     auto bytes = [](int64_t value) {
         const auto &t = *reinterpret_cast<const Tensor *>(value);
         return reinterpret_cast<uint8_t *>(t.buffer.addr) + t.start_offset;
@@ -362,7 +364,7 @@ extern "C" void kernel_entry(int64_t *args) {
             reinterpret_cast<BF *>(local + layout::QUERY)
         };
         if (mode == 137) dsv41::project_window_q_compensated(pe, a);
-        else dsv41::project_window_q(pe, a);
+        else dsv41::project_window_q<Compensated>(pe, a);
         return;
     }
     auto barrier = wse::init_group(args, pe);

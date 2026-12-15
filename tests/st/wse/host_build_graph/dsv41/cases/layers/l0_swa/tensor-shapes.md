@@ -1,6 +1,6 @@
 # L0 SWA full-layer case
 
-The fixed source is kernel-lib `905c503cf3446ca451de3b11add676dc61c4757e`.
+The fixed source is kernel-lib `7ac79f42060231d9b320d50587ae83337497b235`.
 The native case retains batch 8, hidden 5120, 64 attention heads, 384 expert
 scores and four complete expert-slot outputs. The selected runtime is the
 explicit `tests/st/wse/configs/l25_c1_reuse_30core.json` model, four Devices,
@@ -33,3 +33,12 @@ real remote expert outputs. No intermediate payload is reconstructed on Host.
 Initial operands come from original deterministic seed generators. Set
 `DSV41_FIXTURES` to an external input cache. The test runner writes builds,
 profiles, captures and evidence only to its externally supplied work directory.
+
+## L1 `with_engram`
+
+The `with_engram` case selects L1. [Engram](../../engram/tensor-shapes.md)
+uses the 80 dense HC owners. The BF16 `engram_y` view has shape
+`[80,8,256]`. HC QA and HC FFN both consume the same local residual
+addresses. The original floating check applies per owner with atol 0.002,
+rtol 0.016 and max_nrms 0.008. The original `l0_swa` case has no Engram
+input or output.

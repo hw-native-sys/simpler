@@ -9,8 +9,13 @@
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.backbone import sample
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.generated_inputs import generated
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import layer_reference as reference
-from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import check, measure
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_history import with_index_history
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import (
+    check_layer_precision,
+)
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import (
+    layer_reference as reference,
+)
 
 
 def input_options(case):
@@ -35,7 +40,14 @@ def input_options(case):
 
 
 def make_inputs(case):
-    return sample(input_options(case))
+    return with_index_history(sample(input_options(case)))
 
 
-__all__ = ["input_options", "make_inputs", "reference", "check", "measure"]
+def check_precision(case, views, *, observations=None, provenance=None, exported=None):
+    inputs = make_inputs(case)
+    if provenance is not None and list(provenance) != list(inputs.incoming.get("provenance", ())):
+        raise ValueError("native predecessor provenance differs from the actual layer inputs")
+    return check_layer_precision(case, inputs, views, observations=observations, exported=exported)
+
+
+__all__ = ["make_inputs", "reference", "check_precision"]

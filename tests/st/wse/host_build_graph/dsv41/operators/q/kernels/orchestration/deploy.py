@@ -17,12 +17,20 @@ from simpler.task_interface import DataType, TaskArgs, TaskHandle, TensorArgType
 from simpler.worker import RunHandle
 
 from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
-from tests.st.wse.host_build_graph.dsv41.common.frontend_plan import FrontendPlan, default_plan
+from tests.st.wse.host_build_graph.dsv41.common.frontend_plan import (
+    make_q_inputs as make_inputs,
+)
+from tests.st.wse.host_build_graph.dsv41.common.frontend_plan import (
+    q_core_count as core_count,
+)
+from tests.st.wse.host_build_graph.dsv41.common.host_binding import invocation_args
 from tests.st.wse.host_build_graph.dsv41.common.peer_binding import Region
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 
 from .qa_norm_input import transfers as input_transfers
 from .qa_norm_input import validate_source
+
+__all__ = ["make_inputs", "core_count", "prepare", "GUARD", "OFFSETS", "pack_initial_states"]
 
 FIELDS = (
     "header",
@@ -49,51 +57,6 @@ FIELDS = (
 OFFSETS = FIELDS
 GUARD = 0xA5
 ARGS_BYTES = 184
-
-
-def make_inputs(case, spec=None):
-    if case not in ("routes_small", "routes_default", "q_small"):
-        raise ValueError("unknown frontend case " + case)
-    spec = {} if spec is None else spec
-    if set(spec) - {"plan", "seed", "quant_mode"}:
-        raise ValueError("unknown frontend input field")
-    if "plan" in spec:
-        plan = FrontendPlan.from_dict(spec["plan"])
-    elif case == "routes_default":
-        plan = default_plan()
-    else:
-        plan = default_plan(
-            query_count=2,
-            qr_width=128,
-            heads=1,
-            qr_cores=(3, 1, 6),
-            qb_cores=(5, 2),
-            k_token_owners=(6, 1),
-            wk_cores=(6, 2, 4, 0),
-            li_receivers=((0, 7), (4, 3)),
-            weights_owner=5,
-        )
-    quant_mode = spec.get("quant_mode", 0)
-    if quant_mode not in (0, 1):
-        raise ValueError("quant_mode must be 0 or 1")
-    seed = spec.get("seed", 20261125)
-    if type(seed) is not int or seed < 0:
-        raise ValueError("invalid seed")
-    return dict(
-        plan=plan,
-        mode=int(case.startswith("q_")),
-        quant_mode=quant_mode,
-        seed=seed,
-        input_spec=dict(plan=plan.to_dict(), seed=seed, quant_mode=quant_mode),
-    )
-
-
-def core_count(inputs):
-    p = inputs["plan"]
-    # This executor covers Q arithmetic and four exchanges; weights projection
-    # and SUM use the separate eighty-core executable. Count only resident roles.
-    roles = [t.core for ts in (p.qr_tasks, p.qb_tasks, p.wk_tasks) for t in ts] + [p.weights_owner]
-    return 1 + max(roles + list(p.k_token_owners) + [c for row in p.li_receivers for c in row])
 
 
 def landing_spans(plan, phase, offset, count):
@@ -130,7 +93,7 @@ def pack_initial_states(inputs, cores):
     initial_sources = inputs["sources"]
     states = []
     for c in range(cores):
-        qt = []  # Legacy Plan qr_tasks now describe prequantized input placement only.
+        qt = []  # QR shards are prequantized.
         bt = []
         for t in p.qb_tasks:
             if t.core == c:
@@ -209,17 +172,17 @@ class Binding:
     deferred_input: bool
     allocations: tuple
 
+    @property
+    def query_receivers(self):
+        return self.inputs["plan"].li_receivers
+
     def launch(self, orch, handles, gather_handles, config, *, dependencies=()):
         if self.deferred_input and not dependencies:
             raise ValueError("QR declared producer stage requires actual TaskHandle dependencies")
         ready = (*dependencies, *self.input_dependencies)
-        for stage in range(4):
+        for stage in range(len(self.arguments)):
             if stage:
-                invocations = []
-                for args in self.arguments[stage]:
-                    for dependency in ready:
-                        args.add_dep(dependency)
-                    invocations.append(args)
+                invocations = [invocation_args(args, ready) for args in self.arguments[stage]]
                 ready = (
                     orch.submit_next_level_group(handles[self.counts[0]], invocations, config, workers=list(range(4))),
                 )
@@ -230,7 +193,23 @@ class Binding:
         return ready
 
 
+def _placement(inputs, memories):
+    cores = inputs.get("resident_cores", max(8, core_count(inputs)))
+    if cores % 4 or cores > 128:
+        raise ValueError("Q resident owners must map evenly to four Devices, at most 128 owners")
+    count = cores // 4
+    owners = tuple(inputs.get("scope_owners", range(cores)))
+    if len(owners) != cores or any(type(owner) is not int for owner in owners) or set(owners) != set(range(cores)):
+        raise ValueError("Q scope requires a permutation of every resident owner")
+    logical_rank = {owner: rank for rank, owner in enumerate(owners)}
+    for memory in memories:
+        memory.get_base_addr(coreid=count - 1)
+    return cores, count, owners, logical_rank
+
+
 def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_offset=0x50000000, arena_offset=0x10000):  # noqa: PLR0912
+    if inputs["quant_mode"] not in (0, 1, 2):
+        raise ValueError("unknown Q quantization profile")
     raw_source = inputs.get("qr_source")
     if "qr_source" in inputs and not isinstance(raw_source, dict):
         raise ValueError("Q requires an explicit QR source")
@@ -244,12 +223,7 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
         raw_source["ready_after_task"].wait()
     devices = tuple(device_ids)
     memories = tuple(memories or (worker.device_memory(worker_id=c) for c in range(4)))
-    cores = inputs.get("resident_cores", max(8, core_count(inputs)))
-    if cores % 4 or cores > 128:
-        raise ValueError("Q resident owners must map evenly to four Devices, at most 128 owners")
-    count = cores // 4
-    for memory in memories:
-        memory.get_base_addr(coreid=count - 1)
+    cores, count, owners, logical_rank = _placement(inputs, memories)
     qr_source = None
     if raw_source is not None:
         if inputs["plan"].qr_width != 1280 or inputs["mode"] != 1:
@@ -278,7 +252,8 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
     allocations = []
     uploads = []
     for rank, initial in enumerate(states):
-        child, core = rank % 4, rank // 4
+        owner = owners[rank]
+        child, core = divmod(owner, 30) if cores == 120 else (owner % 4, owner // 4)
         placement.append((child, core, devices[child]))
         start = arena_offset
         for left, right in sorted(occupied.get((child, core), ())):
@@ -303,11 +278,12 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
     for address, payload in uploads:
         exchange.upload(worker, address, payload)
     arguments = []
-    for stage in range(4):
+    for stage in range(4 if inputs.get("emit_progress", True) else 3):
         by_child = []
         for child in range(4):
             args = TaskArgs()
-            for rank in range(child, cores, 4):
+            for core in range(count):
+                rank = logical_rank[child * 30 + core if cores == 120 else 4 * core + child]
                 args.add_tensor(arenas[rank][0], TensorArgType.INOUT)
                 args.add_tensor(metadata[rank], TensorArgType.INPUT)
             args.add_scalar(count)
@@ -319,6 +295,8 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
     members = tuple(range(cores))
     ranks = {owner: rank for rank, owner in enumerate(members)}
     for phase, plan in enumerate(inputs["plan"].exchanges()):
+        if phase >= 2 and not inputs.get("auxiliary_routes", True):
+            break
         if phase == 0 and qr_source is not None:
             receivers = tuple(dict.fromkeys(task.core for task in inputs["plan"].qb_tasks))
             transfer_lists = input_transfers(qr_source, receivers, cores, 64, 64 + 64 * 1280)

@@ -95,3 +95,18 @@ def directed_routes(worker, endpoints, published, write_offset, completion_offse
                     counts[key] += 1
     assert all(counts.values()), counts
     return counts
+
+
+def check_groups(case, final_checks, groups, views, **kwargs):
+    """Apply each application check once to just the fields registered for that tag."""
+    results = []
+    for tag, names in groups.items():
+        tensors = {name: views[name] for name in names}
+        errors, count = final_checks[tag](case, tensors, **kwargs)
+        if not isinstance(errors, list) or not all(isinstance(error, str) for error in errors):
+            raise ValueError(f"{tag}: invalid final check errors")
+        if not isinstance(count, int) or count <= 0:
+            raise ValueError(f"{tag}: invalid final check element count")
+        results.append(dict(outputs=list(tensors), check=tag, elements=count, errors=errors))
+        assert not errors, "\n".join(errors)
+    return results

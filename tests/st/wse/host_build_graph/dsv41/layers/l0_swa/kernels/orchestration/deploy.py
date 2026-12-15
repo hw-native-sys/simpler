@@ -19,19 +19,33 @@ from pathlib import Path
 import numpy as np
 from simpler.task_interface import CallConfig
 
+from .....common import host_binding
 from .....common.deployment import EXPERT_UP, require_die
+from .....common.host_binding import resident_dependencies
 from .....common.tensor_transfer import Endpoint
+from .....operators.engram import program as engram
+from .....operators.engram.kernels.orchestration import layout as engram_layout
 from .....operators.ffn import program as ffn
+from .....operators.ffn.kernels.orchestration import combine
+from .....operators.ffn.kernels.orchestration.deploy import frame_bytes as ffn_frame_bytes
 from .....operators.gate import program as gate
+from .....operators.gate.kernels.orchestration.deploy import frame_bytes as gate_frame_bytes
+from .....operators.gate.kernels.orchestration.deploy import route_capacity
 from .....operators.hc_ffn import program as hc_ffn
+from .....operators.hc_ffn.kernels.orchestration import layout as hc_layout
 from .....operators.mla_prolog import program as mla_prolog
+from .....operators.sparse_attn.kernels.orchestration.layout import WORKSPACE_BYTES
 from .....operators.swa.kernels.orchestration.deploy import bind_resident as swa
 from .....operators.wo_input import program as wo_input
+from .....operators.wo_input.kernels.orchestration import layout as input_layout
 from .....operators.wo_projection import program as wo_projection
+from .....operators.wo_projection.kernels.orchestration import layout as projection_layout
+from ....sources import ENGRAM_LAYERS
 
 MIB = 1024 * 1024
 OFFSETS = dict(
     front=0,
+    engram=20 * MIB,
     swa=8 * MIB,
     wo_input=12 * MIB,
     wo_projection=14 * MIB,
@@ -105,10 +119,94 @@ def index_projection(inputs):
     )
 
 
-def input_window(binding, inputs):
+def _swa_frames(binding, inputs, child, core):
+    # The two head halves occupy columns 0, 1, 3 and 4 of each row.
+    if core % 3 != 2:
+        half = core % 3
+        sink = np.asarray(inputs["sliding"][1])[32 * half : 32 * (half + 1)]
+        yield "swa", binding.offset("swa"), WORKSPACE_BYTES + (sink.nbytes + 63) // 64 * 64 + 128 * 4
+
+
+def _validate_residual(binding, inputs, memories, endpoints, attention_frames):
+    """Check the live residual against each reserved frame on its own Core."""
+    capacity = route_capacity(inputs["options"]["slot_rows"])
+    tail = [
+        ("wo_input", binding.offset("wo_input"), input_layout.ARENA),
+        ("wo_projection", binding.offset("wo_projection"), projection_layout.ARENA),
+        ("hc_ffn", binding.offset("hc_ffn") + hc_layout.ATTENTION, hc_layout.ARENA - hc_layout.ATTENTION),
+        ("gate", binding.offset("gate"), gate_frame_bytes(capacity, len(inputs["ep_mx"][0]))),
+        ("ffn", binding.offset("ffn"), ffn_frame_bytes(capacity)),
+    ]
+    if inputs["options"]["layer"] in ENGRAM_LAYERS:
+        tail.append(("front", binding.offset("front"), 6 * MIB))
+    if inputs.get("publish_layer_output", False):
+        tail.append(("combine", binding.offset("combine"), combine.frame_bytes(capacity)))
+    writes = []
+    for endpoint in endpoints:
+        if not isinstance(endpoint, Endpoint):
+            raise ValueError("Expected a resident BF16 Endpoint")
+        child, core = endpoint.child, endpoint.core
+        base = memories[child].get_base_addr(coreid=core)
+        for name, offset, size in (*attention_frames(binding, inputs, child, core), *tail):
+            writes.append((name, Endpoint(base + offset, size, child, core, binding.device_ids[child])))
+    host_binding.validate(
+        memories, binding.device_ids, live=[(f"residual[{r}]", e) for r, e in enumerate(endpoints)], writes=writes
+    )
+
+
+def input_window(binding, inputs, *, attention_frames=None):
     opts = inputs["options"]
     if opts.get("input_layout", "sharded") != "sharded":
         raise ValueError("hc_qa supports only the sharded input layout on the 120-core runtime")
+    layer = opts.get("layer")
+    if layer in ENGRAM_LAYERS:
+        engram_inputs = inputs.get("engram")
+        if engram_inputs is None:
+            raise ValueError(f"L{layer} requires Engram inputs")
+        operands, qr_gamma = inputs["front"]
+        resident = dict(inputs.get("resident") or {})
+        x = resident.pop("x", operands[0])
+        pre_mix = resident.get("pre_mix", operands[1])
+        resident_dependencies(dict(x=x, pre_mix=pre_mix))
+        if attention_frames is not None:
+            memories = require_die(binding.worker, binding.device_ids)
+            bypass = bool(np.asarray(engram_inputs["image_mask"]).all())
+            if bypass and isinstance(x, dict):
+                endpoints = x["endpoints"]
+            else:
+                offset = binding.offset("engram") + (engram_layout.ARENA if bypass else engram_layout.Y)
+                endpoints = tuple(
+                    Endpoint(
+                        memories[r % 4].get_base_addr(coreid=r // 4) + offset,
+                        4096,
+                        r % 4,
+                        r // 4,
+                        binding.device_ids[r % 4],
+                    )
+                    for r in range(80)
+                )
+            _validate_residual(binding, inputs, memories, endpoints, attention_frames)
+        shards = pre_mix["endpoints"] if isinstance(pre_mix, dict) else ()
+        live = [(f"pre_mix[{rank}]", e) for rank, e in enumerate(shards)]
+        stage = engram.deploy(
+            binding.worker,
+            dict(engram_inputs, x=x),
+            device_ids=binding.device_ids,
+            arena_offset=binding.offset("engram"),
+            global_offset=binding.next_global_offset,
+            live=live,
+        )
+        binding.stages["engram"] = stage
+        binding.next_global_offset = stage.next_global_offset
+        completion = stage.upstream
+        if stage.peers is not None:
+            handle = binding.worker.register(binding.built["engram"])
+            completion = binding.complete(
+                stage.launch(handle, config=binding.config_for("engram")), registrations=(handle,)
+            )
+        residual = stage.resident_output(completion)
+        binding.outputs["engram_y"] = residual["endpoints"]
+        inputs = dict(inputs, front=((residual, *operands[1:]), qr_gamma), resident=resident)
     front = mla_prolog.prepare_resident(
         binding.worker,
         inputs,
@@ -118,6 +216,13 @@ def input_window(binding, inputs):
         global_offset=binding.next_global_offset,
         rms_epsilon=1e-20,
     )
+    if (
+        layer not in ENGRAM_LAYERS
+        and attention_frames is not None
+        and (inputs.get("resident") or isinstance(inputs["front"][0][0], dict))
+    ):
+        memories = require_die(binding.worker, binding.device_ids)
+        _validate_residual(binding, inputs, memories, tuple(front.outputs["x"].values()), attention_frames)
     handles = mla_prolog.register(binding.worker, binding.built["front"])
     binding.complete(
         mla_prolog.launch(binding.worker, handles, front, binding.config_for("front")),
@@ -157,7 +262,7 @@ def _prepare(binding, module, name, inputs):
     return stage.resident_outputs(binding.completion)
 
 
-def output_ffn(binding, inputs):
+def output_ffn(binding, inputs, *, observe_dispatch=False):
     opts, front = inputs["options"], inputs["front"]
     encoded = _prepare(
         binding,
@@ -247,6 +352,9 @@ def output_ffn(binding, inputs):
     )
     for slot, members in enumerate(EXPERT_UP):
         binding.outputs[f"slot{slot}_count"] = tuple(views["slot_count"][rank] for rank in members)
+        if observe_dispatch:
+            for field in ("expert_input_q", "expert_input_s"):
+                binding.outputs[f"slot{slot}_{field}"] = tuple(views[field][rank] for rank in members)
         if slot == 3:
             continue
         root = members[0]
@@ -269,7 +377,7 @@ def create_binding(
     pto_isa_root=None,
     stage_offsets=None,
 ):
-    require_die(worker, device_ids)
+    """Build host metadata. The first operator validates device windows after its resident inputs complete."""
     config = config or CallConfig()
     offsets = dict(OFFSETS, **({} if stage_offsets is None else stage_offsets))
     if any(type(value) is not int or value < 0 or value % 512 for value in offsets.values()):
@@ -312,7 +420,7 @@ def deploy(
         pto_isa_root=pto_isa_root,
         stage_offsets=stage_offsets,
     )
-    cache = input_window(binding, inputs)
+    cache = input_window(binding, inputs, attention_frames=_swa_frames)
     slots, sink = inputs["sliding"]
     linked = {}
     for token in range(8):

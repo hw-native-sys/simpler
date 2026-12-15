@@ -45,7 +45,7 @@ def build_program(work_dir, *, pto_isa_root=None):
         ),
     )
     scan = ChipCallable.build(
-        signature=([D.INOUT] + [D.IN] * 4 + [D.INOUT] * 2) * 30 + [D.IN] * 4,
+        signature=([D.INOUT] + [D.IN] * 4 + [D.INOUT] * 2) * 30 + [D.IN] * 4 + [D.SCALAR] * 3,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=compiler.compile_orchestration(

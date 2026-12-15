@@ -12,6 +12,7 @@
 from dataclasses import replace
 
 from ....multilayers.l20_l24_l25.program import build, deploy
+from ...layers.l20_c1_full import application as l20
 from . import golden
 
 INTERFACE_VERSION = 2
@@ -26,6 +27,7 @@ def example(case, run, compare):
     actual = run(
         {layer: replace(sample, remote_expert_outputs=remote_outputs[layer]) for layer, sample in inputs.items()}
     )
+    l20.compare_candidate_pool(actual["l20_cand_pool"], expected["l20_candidate_blocks"], compare)
     for name, value in expected.items():
         if golden.needs_precision_check(name):
             compare(actual[name], final_check="layer_precision")

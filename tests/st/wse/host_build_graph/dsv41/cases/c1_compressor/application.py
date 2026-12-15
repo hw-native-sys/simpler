@@ -11,6 +11,7 @@ from . import golden
 
 INTERFACE_VERSION = 2
 cases = ("fixed_batch", "two_batches", "permuted_two_batches")
+final_checks = {"operator_precision": golden.check_precision}
 
 
 def example(case, run, compare):
@@ -23,3 +24,4 @@ def example(case, run, compare):
             compare(actual[name], expected, atol=0.002, rtol=0.016, max_nrms=0.008)
         else:
             compare(actual[name], expected, atol=1e-5, rtol=1e-4, max_nrms=0.008)
+        compare(actual[name], final_check="operator_precision")

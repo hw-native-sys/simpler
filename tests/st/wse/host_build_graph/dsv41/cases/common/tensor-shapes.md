@@ -2,23 +2,40 @@
 
 The source deployment uses 4 reticles × 30 Cores, with 4 PEs per Core. Each entry lists logical tensors, intra-Core shards, delivery and observed shapes.
 
+## Task completion
+
+Kernel-lib `7ac79f42060231d9b320d50587ae83337497b235` uses
+`dsv41_task_barrier` (139) to join PE0 across the source scope after each
+Core has joined its producer PEs. In native HBG, all four Devices submit
+one grouped producer. Within a Run, each reader uses `TaskArgs.add_dep`
+on that group's completion. Across Runs, `RunHandle.wait()` finishes the
+producer and its cleanup before the consumer binds storage. Device-local
+Group IDs remain independent. Source 139 has no device payload or native
+child registration. Native Gate child 139 is unrelated.
+
+With synchronization recording enabled, [task_barrier.py](task_barrier.py)
+checks physical participants and paired kernel end and begin events across
+these boundaries. The event order describes the recorded execution.
+The deployment's explicit dependencies provide the ordering guarantee.
+
 ## Standalone operators
 
 - [c1_compressor](../c1_compressor/tensor-shapes.md)
-- [c1_index_qw](../c1_index_qw/tensor-shapes.md)
 - [c1_reindex_fa](../c1_reindex_fa/tensor-shapes.md)
-- [c1_reindex_qw](../c1_reindex_qw/tensor-shapes.md)
 - [c1_retrieval](../c1_retrieval/tensor-shapes.md)
 - [c1_reuse_fa](../c1_reuse_fa/tensor-shapes.md)
 - [c2_compressor](../c2_compressor/tensor-shapes.md)
-- [c2_index_qw](../c2_index_qw/tensor-shapes.md)
 - [c2_retrieval](../c2_retrieval/tensor-shapes.md)
 - [c2_reuse_fa](../c2_reuse_fa/tensor-shapes.md)
+- [engram](../engram/tensor-shapes.md)
 - [ffn](../ffn/tensor-shapes.md)
 - [gate](../gate/tensor-shapes.md)
 - [hc_ffn](../hc_ffn/tensor-shapes.md)
 - [hc_qa](../hc_qa/tensor-shapes.md)
 - [lm_head](../lm_head/tensor-shapes.md)
+- [q](../q/tensor-shapes.md)
+- [weights](../weights/tensor-shapes.md)
+- [k](../k/tensor-shapes.md)
 - [qa_norm](../qa_norm/tensor-shapes.md)
 - [sparse_attn](../sparse_attn/tensor-shapes.md)
 - [swa](../swa/tensor-shapes.md)
@@ -29,32 +46,59 @@ The source deployment uses 4 reticles × 30 Cores, with 4 PEs per Core. Each ent
 
 ## Representative source layers and LM Head
 
-- [l0_swa](https://github.com/zhusy54/wse-kernel-lib/blob/905c503cf3446ca451de3b11add676dc61c4757e/examples/dsv41/layers/l0_swa/tensor-shapes.md)
-- [l20_c1_full](https://github.com/zhusy54/wse-kernel-lib/blob/905c503cf3446ca451de3b11add676dc61c4757e/examples/dsv41/layers/l20_c1_full/tensor-shapes.md)
-- [l24_c1_reindex](https://github.com/zhusy54/wse-kernel-lib/blob/905c503cf3446ca451de3b11add676dc61c4757e/examples/dsv41/layers/l24_c1_reindex/tensor-shapes.md)
-- [l25_c1_reuse](https://github.com/zhusy54/wse-kernel-lib/blob/905c503cf3446ca451de3b11add676dc61c4757e/examples/dsv41/layers/l25_c1_reuse/tensor-shapes.md)
-- [l2_c2_full](https://github.com/zhusy54/wse-kernel-lib/blob/905c503cf3446ca451de3b11add676dc61c4757e/examples/dsv41/layers/l2_c2_full/tensor-shapes.md)
-- [l3_c2_reuse](https://github.com/zhusy54/wse-kernel-lib/blob/905c503cf3446ca451de3b11add676dc61c4757e/examples/dsv41/layers/l3_c2_reuse/tensor-shapes.md)
-- [lm_head](https://github.com/zhusy54/wse-kernel-lib/blob/905c503cf3446ca451de3b11add676dc61c4757e/examples/dsv41/layers/lm_head/tensor-shapes.md)
+- [l0_swa](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/l0_swa/tensor-shapes.md)
+- [l20_c1_full](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/l20_c1_full/tensor-shapes.md)
+- [l24_c1_reindex](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/l24_c1_reindex/tensor-shapes.md)
+- [l25_c1_reuse](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/l25_c1_reuse/tensor-shapes.md)
+- [l2_c2_full](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/l2_c2_full/tensor-shapes.md)
+- [l3_c2_reuse](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/l3_c2_reuse/tensor-shapes.md)
+- [lm_head](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/lm_head/tensor-shapes.md)
 
 ## Additional source scenarios
 
-- [c1_cache_writeback](https://github.com/zhusy54/wse-kernel-lib/blob/905c503cf3446ca451de3b11add676dc61c4757e/examples/dsv41/cases/c1_cache_writeback/tensor-shapes.md)
-- [c1_candidate_capacity](https://github.com/zhusy54/wse-kernel-lib/blob/905c503cf3446ca451de3b11add676dc61c4757e/examples/dsv41/cases/c1_candidate_capacity/tensor-shapes.md)
-- [c1_reindex_history](https://github.com/zhusy54/wse-kernel-lib/blob/905c503cf3446ca451de3b11add676dc61c4757e/examples/dsv41/cases/c1_reindex_history/tensor-shapes.md)
-- [c2_cache_writeback](https://github.com/zhusy54/wse-kernel-lib/blob/905c503cf3446ca451de3b11add676dc61c4757e/examples/dsv41/cases/c2_cache_writeback/tensor-shapes.md)
-- [c2_compressor_two_batches](https://github.com/zhusy54/wse-kernel-lib/blob/905c503cf3446ca451de3b11add676dc61c4757e/examples/dsv41/cases/c2_compressor_two_batches/tensor-shapes.md)
-- [c2_cross_page_top512](https://github.com/zhusy54/wse-kernel-lib/blob/905c503cf3446ca451de3b11add676dc61c4757e/examples/dsv41/cases/c2_cross_page_top512/tensor-shapes.md)
-- [expert_skew_empty](https://github.com/zhusy54/wse-kernel-lib/blob/905c503cf3446ca451de3b11add676dc61c4757e/examples/dsv41/cases/expert_skew_empty/tensor-shapes.md)
-- [wo_mx32_boundary](https://github.com/zhusy54/wse-kernel-lib/blob/905c503cf3446ca451de3b11add676dc61c4757e/examples/dsv41/cases/wo_mx32_boundary/tensor-shapes.md)
+- [Indexer Q and Weights](../indexer_qw/tensor-shapes.md)
+- [Resident LI chain](../li_chain/tensor-shapes.md)
+
+- [c1_cache_writeback](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/c1_cache_writeback/tensor-shapes.md)
+- [c1_candidate_capacity](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/c1_candidate_capacity/tensor-shapes.md)
+- [c1_reindex_history](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/c1_reindex_history/tensor-shapes.md)
+- [c2_cache_writeback](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/c2_cache_writeback/tensor-shapes.md)
+- [c2_compressor_two_batches](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/c2_compressor_two_batches/tensor-shapes.md)
+- [c2_cross_page_top512](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/c2_cross_page_top512/tensor-shapes.md)
+- [expert_skew_empty](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/expert_skew_empty/tensor-shapes.md)
+- [wo_mx32_boundary](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/wo_mx32_boundary/tensor-shapes.md)
 
 ## Coordinates, encoding and runtime addresses
 
 Each reticle has 5 rows × 6 columns, with physical number `30*r + 6*row + col`. The 8 LI queries occupy the left or right three columns of a reticle in order; stripe ranks traverse all five rows of one column first. FA uses the first two columns of each query, and the first Core in each column is the corresponding 32-head group root. Routed slots occupy the first 24 Cores of the first three reticles; shared uses 90–119 and 24,25,54,55,84,85. FFN Down uses 80 Cores jointly for routed experts and 40 Cores for the shared expert.
 
-BF16 in tables means 16-bit values on the device; the Host may expand them to FP32 for comparison. MX-FP8 data uses E4M3, and MX32 scales use E8M0 bytes. Multi-Core output views are ordered by ascending physical owner. Capacity, valid counts and padding are described separately; when reading an index table, first decode its little-endian I32 valid count, then read that many IDs.
+BF16 in tables means 16-bit values on the device; the Host may expand them to FP32 for comparison. MX-FP8 data uses E4M3, and MX32 scales use E8M0 bytes. Multi-Core outputs follow source logical owner order. The backing Device is the ordered allocation at the endpoint’s child index. Capacity, valid counts and padding are described separately; when reading an index table, first decode its little-endian I32 valid count, then read that many IDs.
 
-To locate tensors from a run, use `outputs` in `execution.json` to find final-state views by `tensor_name` and `owner`; for intermediate buffers, use `name` and `owner` in `scene.launch_plan.application_regions`, take the corresponding `address` and `bytes`, and check `layout.json`. After page-table mapping, Bailu-pool records are located at 320 bytes per row.
+The native layer manifest `native-layer.json` lists the actual address, size,
+backing identity, Device, child and Core for every output owner. Each shared
+home-GM pool row occupies 320 bytes. The `index_cache_basis` field describes
+the quantization used by the producer for all packed historical K pages.
+L20 and L24 archives retain a result for each exact handoff comparison
+and each component of `layer_precision`. The file reader checks the complete
+set of outputs, source revision, memory bounds, physical owners, reference
+and payload digests, and reruns the CPU comparisons before exposing bytes.
+
+Standalone [L20](../layers/l20_c1_full/recipes.py) and
+[L24](../layers/l24_c1_reindex/recipes.py) replay tools use Recipes
+`2239704f489094605cf6db9bf9d5837841754c1c` and one visible A5.
+Set `DSV41_FIXTURES` to an external fixture directory. The L20 replay
+writes its handoff archive only on success. L24 accepts that run directory
+through `--predecessor` and checks the report, revision and archive digest.
+Without this option, L24 uses the verified native L20 run under
+`DSV41_RUN_ROOT`. The WSE cases require no vendor replay packages.
+
+Platform `47694ec5` divides every gather span of length `n` among the four PEs.
+PE `p` copies the half-open range `[n*p//4, n*(p+1)//4)`. Empty slices keep
+the same group barriers. Native copies use bounded 1×128 RowMajor byte tiles.
+The per-PE route records in the [window cache case](../window_cache/tensor-shapes.md)
+cover the 32-byte slices of each aligned 128-byte payload. Same-Device
+reads resolve to peer SRAM. Remote reads consume an earlier shared-GM
+publication and finish before the producer may reuse the region.
 
 ## Single-entry expert fusion
 

@@ -11,13 +11,20 @@
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_encoding import fp4_pack, query_rotation
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_encoding import fp4_pack
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.indexer import operands, qweights
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16, mx_decode
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import rms_norm as norm
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.projection import panel_dot
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.q_reference import records, rope, sylvester, unbf16
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.quant import quantize
-from tests.st.wse.host_build_graph.dsv41.common.deployment import coordinate
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.weights_reference import (
+    bf16_bits,
+    postprocess,
+    project_partial,
+    sum_partials,
+)
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, LI_GROUPS
 
 
 def sample(ratio):
@@ -56,15 +63,32 @@ def latent(inputs):
     return pooled, np.stack((k[last], g[last]))
 
 
+def query_rope(inputs):
+    qr = mx_decode(inputs["qr"], inputs["qs"])
+    cos_sin = np.asarray(inputs["cs"], dtype="f4")
+    cosine, sine = (np.repeat(cos_sin[..., i], 2, axis=1) for i in (0, 1))
+    return np.stack(
+        [unbf16(rope(panel_dot(qr, mx_decode(codes, scales)), sine, cosine)) for codes, scales in inputs["qweights"]],
+        axis=1,
+    )
+
+
 def query_and_weight(inputs):
-    x = mx_decode(inputs["qr"], inputs["qs"])
-    heads = []
-    for codes, scales in inputs["qweights"]:
-        raw = panel_dot(x, mx_decode(codes, scales))
-        q = fp4_pack(query_rotation(raw, inputs["cs"], "qw_split_k_adjacent"), "q")
-        heads.append(q)
-    packet = np.stack(heads, axis=1).reshape(8, 2176)
-    return packet, inputs["x"] @ inputs["ww"].T
+    rotated = query_rope(inputs)
+    options = inputs.get("options", {})
+    ht = options.get("li_hadamard_transpose")
+    if ht is not None or options.get("index_transform") == "hadamard":
+        h = sylvester(128) if ht is None else unbf16(ht).T
+        mixed = (rotated.reshape(-1, 128).astype("f8") @ h.astype("f8")).astype("f4")
+        q = records(bf16(mixed * np.float32(1 / np.sqrt(128))), True)
+    else:
+        q = fp4_pack(rotated, "q")
+    packet = q.reshape(8, 2176)
+    x, w = (np.asarray(inputs[n]) for n in ("x", "ww"))
+    x = x if x.dtype == np.uint16 else bf16_bits(x)
+    w = w if w.dtype == np.uint16 else bf16_bits(w)
+    parts = (project_partial(x[:, k : k + 64], w[:, k : k + 64].T) for k in range(0, 5120, 64))
+    return packet, postprocess(sum_partials(parts))
 
 
 def compressor_inputs(case, ratio):
@@ -84,13 +108,9 @@ def compressor_outputs(inputs):
     )
 
 
-def qw_outputs(inputs, mode):
+def scan_qw_outputs(inputs):
     packet, weight = query_and_weight(inputs)
-    owners = np.array([2 * coordinate(c)[0] + coordinate(c)[2] // 3 for c in range(120)])
-    out = dict(scan_q=packet[owners, None, :], scan_weights=weight[owners, None, :] / 64)
-    if mode == "c2":
-        out["scan_weights"] = bf16(out["scan_weights"])
-    if mode != "reindex":
-        y = inputs["latent"] if mode == "c2" else norm(inputs["latent"], inputs["gamma"])
-        out["latent_k64"] = y.reshape(len(y), 8, 64).transpose(1, 0, 2)
-    return out
+    tokens = np.empty(CORES, dtype=np.intp)
+    for token, blocks in enumerate(LI_GROUPS):
+        tokens[list(blocks)] = token
+    return dict(scan_q=packet[tokens, None, :], scan_weights=weight[tokens, None, :])

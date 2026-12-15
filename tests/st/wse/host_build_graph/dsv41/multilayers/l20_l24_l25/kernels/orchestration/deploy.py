@@ -17,14 +17,15 @@ from simpler.task_interface import CallConfig
 
 from .....common import host_binding
 from .....common.deployment import require_die
-from .....common.index_qw import upload
+from .....common.exchange.native import upload
+from .....common.index_traffic import trace_handoff
 from .....common.tensor_transfer import Endpoint
 from .....layers.l20_c1_full import program as l20_program
 from .....layers.l24_c1_reindex import program as l24_program
 from .....layers.l25_c1_reuse import program as l25_program
 from .layout import CODE_OFFSET, STACK_BYTES, STACK_OFFSET, allocate
 
-__all__ = ["deploy", "trace", "CODE_OFFSET", "STACK_OFFSET", "STACK_BYTES"]
+__all__ = ["deploy", "CODE_OFFSET", "STACK_OFFSET", "STACK_BYTES"]
 
 
 @dataclass
@@ -48,22 +49,23 @@ class Binding:
         return tuple(run for layer in (20, 24, 25) for run in self.layers[layer].runs)
 
 
-def trace(binding, label, endpoints, producer, consumer):
-    """Record each original required-written edge against its actual native view."""
-    for owner, endpoint in enumerate(endpoints):
-        binding.handoffs.append(
-            dict(
-                name=f"{label}-{owner}",
-                address=endpoint.address.base,
-                bytes=endpoint.nbytes,
-                child=endpoint.child,
-                core=endpoint.core,
-                device_id=endpoint.device_id,
-                producer=producer,
-                consumer=consumer,
-                require_written=True,
-            )
-        )
+def _trace_attention(binding, layer, fetch, selection, producer):
+    fetch_name = f"L{layer}.fetch_sparse_shard"
+    selected, records = {}, {}
+    for key, source in selection.items():
+        fields = fetch.endpoints[key]
+        owner = source.child * 30 + source.core
+        if not host_binding.same_span(fields["selection"], source):
+            raise ValueError(f"L{layer} Fetch selection differs from its producer")
+        selected[owner] = source
+        if key[2]:
+            records[owner] = fields["records"]
+    if len(selected) != 80 or len(records) != 64:
+        raise ValueError("Fetch requires eighty local headers and sixty-four record buffers")
+    trace_handoff(binding.handoffs, f"l{layer}.selection_fa_to_fetch", selected, producer, fetch_name)
+    trace_handoff(
+        binding.handoffs, f"l{layer}.fetch_to_fa_records", records, fetch_name, f"L{layer}.execute_sparse_attn"
+    )
 
 
 def _resident(binding):
@@ -190,14 +192,22 @@ def deploy(
     )
     pages = _compressed_pages(binding, values[20]["attention"]["table"], stage_offsets[20]["compressed_pages"])
     incoming.update(table=None, page_bindings=pages, page_count=2)
-    if not {"pool_binding", "combined_sources", "candidate_records", "global_high_watermark"} <= incoming.keys():
+    if not {"pool_binding", "combined_sources", "cand_pool", "global_high_watermark"} <= incoming.keys():
         raise ValueError("L20 must publish actual resident cache and candidate producers")
 
     config.output_prefix = prefix + "-l24" if prefix else ""
+    l24_options = dict(values[24]["options"])
+    for option in ("li_hadamard_transpose", "index_transform"):
+        if option in values[20]["options"]:
+            l24_options.setdefault(option, values[20]["options"][option])
     l24 = l24_program.deploy(
         worker,
         dict(
-            values[24], publish_layer_output=True, publish_selection_fa=True, resident=_resident(l20), incoming=incoming
+            values[24],
+            options=l24_options,
+            publish_layer_output=True,
+            resident=_resident(l20),
+            incoming=incoming,
         ),
         built=built[24],
         build_dir=build_dir / "l24",
@@ -253,23 +263,32 @@ def deploy(
             or any(entry["end"] > memory.get_base_addr(memory="global").nbytes for memory in memories)
         ):
             raise ValueError("resident GM high watermark must cover live pool and remain in the actual home window")
-    for name in ("x", "pre_mix"):
-        trace(binding, f"l20-to-l24-{name}", l20.outputs[name], "L20.combine_expert_residual", "L24.input_window")
-        trace(binding, f"l24-to-l25-{name}", l24.outputs[name], "L24.combine_expert_residual", "L25.input_window")
-    trace(
-        binding, "l20-to-l24-candidates", l20.outputs["candidate_records"], "L20.scan_and_select", "L24.scan_and_select"
+    for source, target in ((20, 24), (24, 25)):
+        for name in ("x", "pre_mix"):
+            trace_handoff(
+                binding.handoffs,
+                f"l{source}-to-l{target}-{name}",
+                dict(enumerate(binding.layers[source].outputs[name])),
+                f"L{source}.combine_expert_residual",
+                f"L{target}.input_window",
+            )
+    full_scan = "L20.c1_retrieval_scan_and_select"
+    pool_scan = "L24.scan_and_select"
+    trace_handoff(
+        binding.handoffs,
+        "l20.candidate_blocks_to_pool",
+        l20.stages["retrieve"].output_addresses["candidate_blocks"],
+        full_scan,
+        "L20.gen_cand_pool",
     )
-    trace(
-        binding,
-        "l24-selected-positions",
-        l24.outputs["selected_records"],
-        "L24.scan_and_select",
-        "L24.selection_gather",
-    )
-    trace(
-        binding, "l24-to-l25-positions", selected["selection_fa"].values(), "L24.selection_gather", "L25.fetch_selected"
-    )
+    trace_handoff(binding.handoffs, "l24.cand_pool_to_scan", l20.outputs["cand_pool"], "L20.gen_cand_pool", pool_scan)
+    _trace_attention(binding, 20, l20.stages["indexed_attention"], l20.outputs["selection_fa"], full_scan)
+    _trace_attention(binding, 24, l24.stages["reindex"].fetch, l24.outputs["selection_fa"], pool_scan)
+    _trace_attention(binding, 25, l25.stages["c1_reuse_fa"], l24.outputs["selection_fa"], pool_scan)
     binding.outputs = {
-        f"l{layer}_{name}": value for layer, child in binding.layers.items() for name, value in child.outputs.items()
+        f"l{layer}_{name}": value
+        for layer, child in binding.layers.items()
+        for name, value in child.outputs.items()
+        if name != "selection_fa"
     }
     return binding

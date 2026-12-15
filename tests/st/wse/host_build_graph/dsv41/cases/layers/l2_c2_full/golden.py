@@ -15,11 +15,17 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import (
     layer_reference as reference,
 )
 
+from ...common.golden.index_history import with_index_history
 from ...common.layer_outputs import check, measure
 
+CASE_LAYERS = {"l2_c2_full": 2, "with_engram": 14}
 
-def make_inputs(case):
-    options = {
+
+def input_options(case):
+    if case not in CASE_LAYERS:
+        raise ValueError(case)
+    layer = CASE_LAYERS[case]
+    return {
         "cache_capture": str(generated("window-2")),
         "fa_sample": str(generated("c2")),
         "connected_index": True,
@@ -27,8 +33,8 @@ def make_inputs(case):
         "index_ratio": 2,
         "index_start": 1,
         "step_budget": 48000000000,
-        "source_layer": 2,
-        "layer": 2,
+        "source_layer": layer,
+        "layer": layer,
         "full_backbone_image": True,
         "stable_task_roster": True,
         "compressed_pool_offset": 2147483648,
@@ -39,7 +45,10 @@ def make_inputs(case):
         "c2_compressor_cube": True,
         "index_key_cube": True,
     }
-    return sample(options)
+
+
+def make_inputs(case):
+    return with_index_history(sample(input_options(case)))
 
 
 __all__ = ["make_inputs", "reference", "check", "measure"]

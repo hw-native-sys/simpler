@@ -11,8 +11,10 @@
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.cases.q.golden import golden
+from tests.st.wse.host_build_graph.dsv41.cases.q.golden import check_precision, golden
 from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.deploy import make_inputs
+
+final_checks = {"operator_precision": check_precision}
 
 cases = ("routes_small", "routes_default", "q_small")
 
@@ -33,3 +35,6 @@ def example(case, run, compare, *, spec=None):
             if tensor == name
         ]
         compare(actual[name], np.stack(values), exact=True)
+    for name in ("records", "progress"):
+        if name in actual:
+            compare(actual[name], final_check="operator_precision")

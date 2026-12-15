@@ -11,6 +11,18 @@
 
 import numpy as np
 
+from .topology import LI_GROUPS, ROWS
+
+SELECTION = 513
+CAND_POOL = 2049
+
+
+def bind_scan_query(endpoint, rows):
+    """Validate the complete local view and return the kernel byte stride."""
+    if rows not in (1, 8) or endpoint.nbytes != rows * 2176:
+        raise ValueError("scan Q requires one local record or an eight-token array of 2176-byte records")
+    return 2176 if rows == 8 else 0
+
 
 def scan_context(inputs):
     query = np.asarray(inputs["query_codes"])
@@ -20,3 +32,25 @@ def scan_context(inputs):
     if weight.shape != (8, 32) or weight.dtype != np.dtype("<f4"):
         raise ValueError("scan_weights requires scaled FP32 [8,32]")
     return dict(query=query.reshape(8, 2176), weight=weight)
+
+
+def query_groups(columns):
+    """Select each query's leading columns in column-major stripe order."""
+    if columns not in (2, 3):
+        raise ValueError("expected two FA columns or three scan columns")
+    return tuple(group[: columns * ROWS] for group in LI_GROUPS)
+
+
+def bind_id_rows(name, spec, ids, columns):
+    """Place Host rows in the same receiver layout as the resident producer."""
+    shards = {}
+    for receivers, values in zip(query_groups(columns), ids, strict=True):
+        values = np.asarray(values, "<i4")
+        if values.ndim != 1 or len(values) >= spec or np.any(values < 0) or len(np.unique(values)) != len(values):
+            raise ValueError(f"invalid {name} row")
+        header = np.full((1, spec), -1, "<i4")
+        header[0, 0] = len(values)
+        header[0, 1 : 1 + len(values)] = values
+        for owner in receivers:
+            shards[owner] = header
+    return shards

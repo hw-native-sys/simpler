@@ -11,6 +11,7 @@
 
 import numpy as np
 
+from .....common.deployment import SOURCE_REVISION
 from .....common.tensor_transfer import Endpoint
 from .....operators.c2_reuse_fa.kernels.orchestration.deploy import (
     bind_resident as reuse,
@@ -42,7 +43,8 @@ def deploy(
         if (
             native["worker"] is not worker
             or native["layer"] != 2
-            or native["source_revision"] != ("905c503cf3446ca451de3b11add676dc61c4757e")
+            or native["source_revision"] != SOURCE_REVISION
+            or native["completion"] is not native["storage"].completion
         ):
             raise ValueError("L3 resident input requires this Worker's actual source L2 outputs")
         if tuple(native["device_ids"]) != tuple(device_ids) or native["storage"].worker is not worker:

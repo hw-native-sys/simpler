@@ -108,6 +108,19 @@ __attribute__((always_inline)) inline void quant_group32_tile(
         convert_store_rows<PayloadStride, O>(reinterpret_cast<__fp4_e2m1x2 *>(payload), values, output_rows);
     }
 }
+inline void quantize_roped_q(uint8_t *records, __bf16 *input, int heads) {
+    using Group = VecTileM32<__bf16, 32, 32, 1, 32>;
+    for (int head = get_thread_idx(); head < heads; head += 4) {
+#pragma clang loop unroll(full)
+        for (int group = 0; group < 4; ++group) {
+            Group values;
+            global_tensor<__bf16, RowMajor<1, 32>> source(input + head * 128 + group * 32);
+            TLOAD(values, source);
+            quant_group32_tile<false, true>(values, records + head * 68 + group * 16, records + head * 68 + 64 + group);
+        }
+    }
+}
+
 // Hadamard output stays on the producing Cube PE through FP32 scaling,
 // BF16 RNE, and independent group32 FP4 quantization. Only final records store.
 // Keep one typed epilogue boundary. Flattening this matmul and quantizer

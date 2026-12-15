@@ -17,9 +17,19 @@ from pathlib import Path
 
 import numpy as np
 
-from .layer_outputs import check
+from ...common.deployment import (
+    COLUMNS,
+    EXPERT_UP,
+    FA_GROUPS,
+    LI_GROUPS,
+    SOURCE_REVISION,
+    balanced_expert_placement,
+    coordinate,
+)
+from .golden.backbone import slot_rows
+from .golden.experts import route_capacity
+from .layer_outputs import check, check_c1, validate_c1_layout
 
-SOURCE_REVISION = "905c503cf3446ca451de3b11add676dc61c4757e"
 BACKEND = "simpler-native-wsesim-layer-v1"
 
 
@@ -49,8 +59,185 @@ def _decode(raw, dtype, shape):
     return values.reshape(shape)
 
 
+def _compare(layer, case, actual, expected, records, references, provenance):
+    owners = {name: [entry["owner"] for entry in record["owners"]] for name, record in records.items()}
+    if layer == 25:
+        from ..layers.l25_c1_reuse.application import compare_outputs  # noqa: PLC0415
+
+        return compare_outputs(case, actual, expected, owners, references)
+    if references:
+        raise ValueError("unexpected bound references for layer")
+    if layer in (20, 24):
+        from ..layers.l20_c1_full import application as full  # noqa: PLC0415
+        from ..layers.l24_c1_reindex import application as reindex  # noqa: PLC0415
+
+        return check_c1(full if layer == 20 else reindex, case, actual, expected, owners, provenance=provenance)
+    return check(actual, expected)
+
+
+def _index_output_owners(layer, case):
+    """Reconstruct the full source observation set without reading an archive."""
+    cases = {"l2_c2_full": 2, "with_engram": 14, "l20_c1_full": 20, "l24_c1_reindex": 24}
+    if cases.get(case) != layer:
+        raise ValueError("native predecessor case and source layer differ")
+    tokens = list(range(8))
+    owners = dict(
+        window=sorted(owner for group in FA_GROUPS for owner in group),
+        selected=tokens,
+        weights=tokens,
+        selected_positions=[members[0] for members in LI_GROUPS],
+    )
+    if layer in (2, 14, 20):
+        owners.update(
+            compressed_pool=[2**32 - 1],
+            compressed_pages=[0],
+            combined_pages=[0],
+            split_k=tokens,
+            split_s=tokens,
+            combined_k=tokens,
+        )
+        if layer == 20:
+            owners["candidate_blocks"] = [members[0] for members in LI_GROUPS]
+            owners["cand_pool"] = list(range(120))
+        else:
+            owners["c2_state"] = tokens
+    if case == "with_engram":
+        owners["engram_y"] = list(range(80))
+    capacity = route_capacity(slot_rows())
+    for slot, members in enumerate(EXPERT_UP):
+        root = [members[0]]
+        owners[f"slot{slot}_count"] = list(members)
+        owners[f"slot{slot}_result"] = root
+        if slot == 3:
+            continue
+        owners[f"slot{slot}_map"] = root
+        for row in range(capacity):
+            owners[f"slot{slot}_index_{row}"] = root
+            owners[f"slot{slot}_weight_{row}"] = root
+    return owners
+
+
+def _location(name, rank, experts):
+    if name.startswith("slot") or name in ("selected", "weights"):
+        return experts[rank][:2]
+    if name in ("window", "selected_positions", "candidate_blocks", "cand_pool"):
+        child, row, column = coordinate(rank)
+        return child, row * COLUMNS + column
+    if name in ("c2_state", "engram_y"):
+        return rank % 4, rank // 4
+    if name == "compressed_pool":
+        return 0, 0
+    # Split/combined cache records and their page tables reside on child zero.
+    return 0, rank
+
+
+def _c1_layout(worker, name, endpoints):
+    layout = []
+    for endpoint in endpoints:
+        memory = worker.device_memory(worker_id=endpoint.child)
+        window = (
+            memory.get_base_addr(memory="global")
+            if name == "compressed_pool"
+            else memory.get_base_addr(coreid=endpoint.core)
+        )
+        if endpoint.address.identity != window.identity:
+            raise ValueError(f"{name}: C1 output has the wrong backing window")
+        layout.append(
+            dict(address=endpoint.address.base, base=window.base, size=window.nbytes, identity=repr(window.identity))
+        )
+    return layout
+
+
+def _validate_index_records(layer, case, records, expected, topology):
+    owners = _index_output_owners(layer, case)
+    if records.keys() != owners.keys() or expected.keys() != owners.keys():
+        raise ValueError("native predecessor requires every original Indexer layer observation")
+    physical = {}
+    experts = balanced_expert_placement([item["device_id"] for item in topology])
+    for name, ranks in owners.items():
+        record = records[name]
+        value = expected[name]
+        dtype = "bf16" if name.endswith("_result") or name == "engram_y" else value.dtype.str
+        if (
+            record["reference"] != f"reference/{name}.npy"
+            or len(value) != len(ranks)
+            or len(record["owners"]) != len(ranks)
+        ):
+            raise ValueError(f"native predecessor {name} replica count or reference differs")
+        if layer in (20, 24):
+            validate_c1_layout(name, record, value, dtype, physical)
+        for rank, entry in zip(ranks, record["owners"], strict=True):
+            child, core = _location(name, rank, experts)
+            if (
+                entry["owner"] != rank
+                or (entry["child"], entry["core"], entry["device_id"]) != (child, core, topology[child]["device_id"])
+                or entry["address_space"] != ("global" if name == "compressed_pool" else "sram")
+                or entry["file"] != f"actual/{name}-{rank}.bin"
+                or entry["shape"] != list(value.shape[1:])
+                or entry["storage_dtype"] != dtype
+            ):
+                raise ValueError(f"native predecessor {name} shard differs from the Indexer layer output contract")
+
+
+def _validate_records(layer, case, records, expected, topology):
+    if layer in (2, 14, 20, 24):
+        _validate_index_records(layer, case, records, expected, topology)
+    if layer == 25:
+        from ..layers.l25_c1_reuse.application import validate_records  # noqa: PLC0415
+
+        validate_records(records, expected, tuple(device["device_id"] for device in topology))
+
+
+def _archive_references(final_references, payloads):
+    references = {}
+    for name, reference in final_references.items():
+        contents = Path(reference["file"]).read_bytes()
+        digest = hashlib.sha256(contents).hexdigest()
+        if digest != reference["sha256"]:
+            raise ValueError(f"{name} reference digest mismatch")
+        filename = f"reference/{name}-{digest}.npz"
+        references[name] = dict(file=filename, sha256=digest)
+        payloads[filename] = contents
+    return references
+
+
+def _cache_metadata(layer, source):
+    if layer not in (2, 14, 20, 24):
+        return {}
+    basis = source.get("index_cache_basis")
+    if not isinstance(basis, str) or not basis:
+        raise ValueError("native predecessor requires the producer index cache basis")
+    from ...common.indexer_qw import index_cache_basis  # noqa: PLC0415
+    from ..layers.l2_c2_full.golden import input_options as c2_options  # noqa: PLC0415
+    from ..layers.l20_c1_full.golden import input_options as c1_options  # noqa: PLC0415
+
+    if layer in (20, 24):
+        options = c1_options("l20_c1_full")
+    else:
+        options = c2_options("l2_c2_full" if layer == 2 else "with_engram")
+    if basis != index_cache_basis(options):
+        raise ValueError("native predecessor index cache basis differs from the producer fixture")
+    return dict(index_cache_basis=basis)
+
+
+def _check_export_profile(profile, topology):
+    if profile["hardware"]["core_count"] != 30 or profile["hardware"]["pe_per_core"] != 4:
+        raise ValueError("native handoff requires the selected 30-Core/four-PE model")
+    if len(topology) != 4 or any(
+        v["core_count"] != 30 or v["pe_per_core"] != 4 or not v["core29_accessible"] or not v["core30_rejected"]
+        for v in topology
+    ):
+        raise ValueError("native handoff requires four actually probed Device windows")
+    if len({v["device_id"] for v in topology}) != 4:
+        raise ValueError("native handoff requires four distinct physical Devices")
+    if sha(profile["config"]) != profile["config_sha256"]:
+        raise ValueError("native handoff configuration changed")
+    if any(sha(path) != digest for path, digest in profile["binaries"].items()):
+        raise ValueError("native handoff runtime binary changed")
+
+
 def export_layer(
-    worker,
+    binding,
     root,
     *,
     layer,
@@ -68,22 +255,14 @@ def export_layer(
     Its ordered owner axis must match the independent golden reference.
     This function never uploads a reference or an intermediate tensor.
     """
+    worker = binding.worker
+    metadata = _cache_metadata(
+        layer, binding.resident_inputs if layer == 24 else getattr(binding, "layer_contract", {})
+    )
     root = Path(root)
     if root.exists():
         raise ValueError("native predecessor output directory must be fresh")
-    if profile["hardware"]["core_count"] != 30 or profile["hardware"]["pe_per_core"] != 4:
-        raise ValueError("native handoff requires the selected 30-Core/four-PE model")
-    if len(topology) != 4 or any(
-        v["core_count"] != 30 or v["pe_per_core"] != 4 or not v["core29_accessible"] or not v["core30_rejected"]
-        for v in topology
-    ):
-        raise ValueError("native handoff requires four actually probed Device windows")
-    if len({v["device_id"] for v in topology}) != 4:
-        raise ValueError("native handoff requires four distinct physical Devices")
-    if sha(profile["config"]) != profile["config_sha256"]:
-        raise ValueError("native handoff configuration changed")
-    if any(sha(path) != digest for path, digest in profile["binaries"].items()):
-        raise ValueError("native handoff runtime binary changed")
+    _check_export_profile(profile, topology)
     if set(fields) != set(expected):
         raise ValueError("native handoff must observe the complete original output set")
     actual, records = {}, {}
@@ -125,10 +304,16 @@ def export_layer(
                 )
             )
         actual[name] = np.stack(observed)
-        records[name] = dict(owners=entries, reference=f"reference/{name}.npy")
-    checks = check(actual, expected)
-    if any(not result["passed"] for result in checks.values()):
+        layout = {"layout": field["layout"]} if "layout" in field else {}
+        if layer in (20, 24):
+            layout["layout"] = _c1_layout(worker, name, field["endpoints"])
+        records[name] = dict(owners=entries, reference=f"reference/{name}.npy", **layout)
+    _validate_records(layer, case, records, expected, topology)
+    final_references = {name: field["final_reference"] for name, field in fields.items() if "final_reference" in field}
+    checks = _compare(layer, case, actual, expected, records, final_references, provenance)
+    if checks.keys() != records.keys() or any(not result["passed"] for result in checks.values()):
         raise ValueError("native predecessor requires every complete original golden check to PASS")
+    references = _archive_references(final_references, payloads)
     root.mkdir(parents=True)
     (root / "actual").mkdir()
     (root / "reference").mkdir()
@@ -149,10 +334,26 @@ def export_layer(
         profile=profile,
         outputs=records,
         comparisons=checks,
+        final_references=references,
         provenance=list(provenance),
+        **metadata,
     )
     (root / "native-layer.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
+
+
+def _check_index_archive(root, outputs):
+    # A relabelled L14 manifest must not hide its Engram observation.
+    required = {entry["file"] for output in outputs.values() for entry in output["owners"]}
+    required.update(output["reference"] for output in outputs.values())
+    archived = {
+        path.relative_to(root).as_posix()
+        for folder in ("actual", "reference")
+        for path in (root / folder).rglob("*")
+        if path.is_file()
+    }
+    if required != archived:
+        raise ValueError("native predecessor Indexer archive differs from the full observation set")
 
 
 class NativeProducer:
@@ -178,6 +379,7 @@ class NativeProducer:
             or any(not result["passed"] for result in meta["comparisons"].values())
         ):
             raise ValueError("native predecessor requires complete PASS comparisons")
+        metadata = _cache_metadata(layer, meta)
         topology = meta["topology"]
         if (
             len(topology) != 4
@@ -205,23 +407,39 @@ class NativeProducer:
             if sha(ref) != output["reference_sha256"]:
                 raise ValueError("native predecessor reference changed")
             expected[name] = np.load(ref, allow_pickle=False)
+        _validate_records(layer, meta.get("case"), meta["outputs"], expected, topology)
+        if layer in (2, 14, 20, 24):
+            _check_index_archive(self.root, meta["outputs"])
+        files = set()
+        for name, output in meta["outputs"].items():
             values = []
             for entry in output["owners"]:
                 path = self._file(entry["file"])
+                if layer in (2, 14, 20, 24, 25):
+                    stat = path.stat()
+                    identity = stat.st_dev, stat.st_ino
+                    if identity in files:
+                        raise ValueError("native predecessor reuses an output file")
+                    files.add(identity)
                 payload = path.read_bytes()
-                if len(payload) != entry["bytes"] or sha(path) != entry["sha256"]:
+                if len(payload) != entry["bytes"] or hashlib.sha256(payload).hexdigest() != entry["sha256"]:
                     raise ValueError("native predecessor actual output changed")
                 if entry["device_id"] != topology[entry["child"]]["device_id"] or not 0 <= entry["core"] < 30:
                     raise ValueError("native predecessor output physical owner differs")
                 values.append(_decode(payload, entry["storage_dtype"], entry["shape"]))
             actual[name] = np.stack(values)
-        checks = check(actual, expected)
+        references = {
+            name: dict(ref, file=str(self._file(ref["file"]))) for name, ref in meta["final_references"].items()
+        }
+        checks = _compare(layer, meta["case"], actual, expected, meta["outputs"], references, meta["provenance"])
         if checks != meta["comparisons"] or any(not v["passed"] for v in checks.values()):
             raise ValueError("native predecessor numerical evidence differs")
-        self.meta = dict(dsv41_layer=layer, predecessor_outputs=meta["provenance"])
+        self.meta = dict(dsv41_layer=layer, predecessor_outputs=meta["provenance"], **metadata)
         self.layer, self.run_id = layer, meta["run_id"]
         self.digest, self.reads = hashlib.sha256(raw).hexdigest(), []
         self.outputs = meta["outputs"]
+        # The source FP4 check above covers all eight combined owners together.
+        self.checked_combined = actual["combined_k"] if layer == 20 else None
         if (
             hashlib.sha256(json.dumps(meta["target"]["files"], sort_keys=True).encode()).hexdigest()
             != meta["target"]["dirty_source_sha256"]
@@ -241,6 +459,9 @@ class NativeProducer:
         raw = self._file(entry["file"]).read_bytes()
         if len(raw) != entry["bytes"] or hashlib.sha256(raw).hexdigest() != entry["sha256"]:
             raise ValueError("native predecessor actual output changed before read")
+        if name == "combined_k" and self.checked_combined is not None:
+            if self.checked_combined[owner].tobytes() != raw:
+                raise ValueError("native predecessor combined K differs from its checked replica")
         reference = self.outputs[name]
         if sha(self._file(reference["reference"])) != reference["reference_sha256"]:
             raise ValueError("native predecessor reference changed before read")

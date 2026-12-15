@@ -1,18 +1,20 @@
-# weights tensor contract
+# Indexer head weights
 
-See the [model tensor shapes](../common/li-frontend-tensor-shapes.md#weights80) for logical shapes, storage, quantization, and handoff bytes.
+The 80 ordered members each own 64 of the 5,120 hidden channels.
+A resident source supplies eight BF16 rows per shard with explicit
+owner, stride, extent and producer completion. The segment gather
+retains every member of the caller's scope, including empty receivers.
+Each PE copies 32 bytes of a 128-byte row. Foreign reads use published GM.
 
-Weights uses four PEs on each of 80 ordered member cores. The configured weight_owner owns the final BF16 result; SUM members retain their FP32 results.
+The local X operand has eight live rows padded to BF16 `[64,64]`.
+W occupies BF16 `[32,64]`. Four PEs participate in the M64 matmul and
+each owns 16 output rows. PE0 stores all eight valid rows to the local
+FP32 `[8,32]` partial buffer. The `sum_fixture` case supplies those partials
+directly. The `projection_pipeline` case starts from X and W.
 
-The projection input stores the eight BF16 token rows at the start of a
-zero-padded `[64,64]` tile. All four PEs participate in the M64 MAC, with
-16 consecutive output rows per PE. PE0 owns all eight valid rows and stores
-its FP32 `[8,32]` tile once into the in-place SUM buffer. On the result owner,
-PE0 scales the sum by 1/64 and rounds to BF16. The kernel argument block is
-80 bytes, including base and stride.
-
-Both named cases publish a single `weights` view, BF16 `[8,32]` (512 bytes)
-on the configured owner. `projection_pipeline` computes its reference from
-the 80 logical X and W shards. `sum_fixture` supplies the 80 FP32 partials
-directly. Both references sum in member order and apply the same scaling and
-BF16 rounding as the LI handoff.
+Projection, ordered reduction and all-gather run as three dependent
+four-Device groups. Each Device has 20 members. PE0 sums in rank order.
+All 80 members receive the complete FP32 result. On the selected owner,
+PE0 multiplies by 1/64 and rounds to BF16. The only `weights` endpoint
+is 512 bytes. Scan consumes one 64-byte token row per receiver.
+Entry IDs are 0 for standalone, 2 for LI and 131 for Indexer.

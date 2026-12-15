@@ -6,11 +6,15 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Synthetic V4.1 window + TopK cache inputs for the 120-core FA layout."""
+
+"""Independent CPU reference and logical comparisons for sparse_attn."""
+
+import json
+from typing import NamedTuple
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.attention import attend
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.attention import c1_reuse_attention
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16, mx_quantize
 from tests.st.wse.host_build_graph.dsv41.cases.common.inputs import Inputs, Tensor
 
@@ -21,6 +25,69 @@ WINDOW_ROWS = 128
 CACHE_ROWS = 640
 TOPK = 512
 HEADS_PER_GROUP = 32
+
+
+class Tolerance(NamedTuple):
+    atol: float
+    rtol: float
+    max_error_ratio: float
+    source: str
+
+
+SPARSE_ATTN = Tolerance(0.003, 0.03, 0.0, "deepseek_v4_1_flash/sparse_attention.py:multirow output")
+
+
+def measure(actual, expected, tolerance=None):
+    """Compare one logical tensor and return JSON-serializable evidence."""
+    if actual.shape != expected.shape or actual.dtype != expected.dtype:
+        return dict(
+            passed=False,
+            elements=0,
+            reason="shape/dtype mismatch",
+            actual=(actual.shape, actual.dtype.str),
+            expected=(expected.shape, expected.dtype.str),
+        )
+    size = int(expected.size)
+    if tolerance is None:
+        mask = actual != expected
+        errors = int(np.count_nonzero(mask))
+        first = list(map(int, np.argwhere(mask)[0])) if errors else None
+        return dict(passed=errors == 0, elements=size, bad=errors, allowed=0, first=first)
+    if not (np.isfinite(actual).all() and np.isfinite(expected).all()):
+        return dict(passed=False, elements=size, reason="non-finite values", source=tolerance.source)
+    value = actual.astype("f4", copy=False)
+    reference = expected.astype("f4", copy=False)
+    error = np.abs(value - reference)
+    metrics = tolerance._asdict()
+    mask = error > tolerance.atol + tolerance.rtol * np.abs(reference)
+    allowed = round(tolerance.max_error_ratio * size)
+    bad = int(np.count_nonzero(mask))
+    reference_norm = float(np.linalg.norm(reference.astype("f8").ravel()))
+    error_norm = float(np.linalg.norm(error.astype("f8").ravel()))
+    nrms = error_norm / reference_norm if reference_norm else (None if error_norm else 0.0)
+    first = list(map(int, np.argwhere(mask)[0])) if bad else None
+    return dict(
+        passed=bad <= allowed,
+        elements=size,
+        bad=bad,
+        allowed=allowed,
+        max_abs=float(error.max(initial=0)),
+        nrms=nrms,
+        first=first,
+        **metrics,
+    )
+
+
+def report(case, observations):
+    """Return the final_check verdict and emit the per-observation evidence."""
+    results = {name: measure(*values) for name, values in observations.items()}
+    print(json.dumps(dict(case=case, observations=results), sort_keys=True), flush=True)
+    errors = [f"{case} {name}: {result}" for name, result in results.items() if not result["passed"]]
+    return errors, sum(result["elements"] for result in results.values())
+
+
+def gather(views):
+    return np.stack([views[owner] for owner in sorted(views)])
 
 
 def _e2m1(x):
@@ -88,7 +155,7 @@ def _case(case):
     raise ValueError("unknown sparse_attn case: " + str(case))
 
 
-def make_inputs(case):
+def fixture(case):
     seed, cache_rows, topk = _case(case)
     rng = np.random.default_rng(seed)
     q = bf16(rng.normal(0.0, 0.5, (QUERIES, HEADS, HEAD_DIM)).astype("<f4"))
@@ -115,26 +182,62 @@ def make_inputs(case):
     if topk:
         for query in range(QUERIES):
             cache_ids[query] = rng.permutation(cache_rows)[:topk]
+    return dict(q=q, window=window, window_slots=window_slots, cache=cache, cache_ids=cache_ids, table=table, sink=sink)
+
+
+def make_inputs(case):
+    data = fixture(case)
     return Inputs(
-        q=Tensor(("query", "head", "dim"), q, "bf16"),
-        window=Tensor(("slot", "byte"), window, "u8"),
-        window_slots=Tensor(("query", "position"), window_slots, "i32"),
-        cache=Tensor(("slot", "byte"), cache, "u8"),
-        cache_ids=Tensor(("query", "position"), cache_ids, "i32"),
-        table=Tensor(("page",), table, "u32"),
-        sink=Tensor(("head",), sink, "fp32"),
+        q=Tensor(("query", "head", "dim"), data["q"], "bf16"),
+        window=Tensor(("slot", "byte"), data["window"], "u8"),
+        window_slots=Tensor(("query", "position"), data["window_slots"], "i32"),
+        cache=Tensor(("slot", "byte"), data["cache"], "u8"),
+        cache_ids=Tensor(("query", "position"), data["cache_ids"], "i32"),
+        table=Tensor(("page",), data["table"], "u32"),
+        sink=Tensor(("head",), data["sink"], "fp32"),
+    )
+
+
+def logical_arrays(data):
+    cache = data["cache"]
+    cache_ids = data["cache_ids"]
+    return dict(
+        q=data["q"].astype("<f4"),
+        window=data["window"],
+        visible=data["window_slots"],
+        sink=data["sink"],
+        pool=cache if cache.shape[0] else None,
+        table=data["table"] if cache.shape[0] else None,
+        ids=cache_ids if cache_ids.shape[1] else None,
+    )
+
+
+def logical_reference(logical):
+    ids = [row[row >= 0] for row in logical["ids"]] if logical["ids"] is not None else None
+    return c1_reuse_attention(
+        logical["q"],
+        logical["window"],
+        logical["visible"],
+        logical["sink"],
+        logical["pool"],
+        logical["table"],
+        ids,
+    )
+
+
+def logical_inputs(inputs):
+    return logical_arrays(
+        {name: inputs[name].data for name in ("q", "window", "window_slots", "cache", "cache_ids", "table", "sink")}
     )
 
 
 def reference(inputs):
-    q = inputs["q"].data.astype("<f4")
-    window = inputs["window"].data
-    visible = inputs["window_slots"].data
-    sink = inputs["sink"].data
-    cache_ids = inputs["cache_ids"].data
-    cache = inputs["cache"].data
-    pool = cache if cache.shape[0] else None
-    selected = cache_ids if cache_ids.shape[1] else None
-    table = inputs["table"].data if cache.shape[0] else None
-    result = attend(q, window, visible, sink, pool, table, selected)
-    return dict(attention=result.reshape(16, HEADS_PER_GROUP, HEAD_DIM))
+    attention = logical_reference(logical_inputs(inputs))
+    return dict(attention=attention.reshape(16, HEADS_PER_GROUP, HEAD_DIM))
+
+
+def check_precision(case, views):
+    expected = logical_reference(logical_inputs(make_inputs(case)))
+    actual = gather(views["attention"]).reshape(expected.shape)
+    rule = None if case == "rounding_sink" else SPARSE_ATTN
+    return report(case, {"attention": (actual, expected, rule)})

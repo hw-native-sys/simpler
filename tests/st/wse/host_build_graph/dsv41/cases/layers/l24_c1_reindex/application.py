@@ -14,7 +14,11 @@ from . import golden
 
 INTERFACE_VERSION = 2
 cases = ("l24_c1_reindex",)
-__all__ = ["build", "deploy", "example", "cases"]
+__all__ = ["build", "deploy", "example", "cases", "final_checks"]
+
+
+HANDOFF_EXACT = ("selected_positions",)
+final_checks = {"layer_precision": golden.check_precision}
 
 
 def example(case, run, compare):
@@ -22,9 +26,6 @@ def example(case, run, compare):
     expected = golden.reference(inputs)
     actual = run(inputs)
     for name, value in expected.items():
-        if name in ("weights", "c2_state") or "_weight_" in name:
-            compare(actual[name], value, atol=1e-5, rtol=1e-4, max_nrms=0.008)
-        elif name.endswith("_result"):
-            compare(actual[name], value, atol=0.002, rtol=0.016, max_nrms=0.008)
-        else:
+        if name in HANDOFF_EXACT:
             compare(actual[name], value)
+        compare(actual[name], final_check="layer_precision")

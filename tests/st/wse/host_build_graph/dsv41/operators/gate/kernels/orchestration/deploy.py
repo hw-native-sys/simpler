@@ -54,6 +54,15 @@ STAGES = {
 }
 
 
+def route_capacity(routes):
+    return 8 * ((max(8, max(len(route) + 8 for route in routes[:3])) + 7) // 8)  # noqa: PLW3301 -- original capacity formula.
+
+
+def frame_bytes(capacity, external_rows):
+    """Reserve the arena, metadata words and argument views used by the native launch."""
+    return layout(capacity, external_rows)[2] + 8 * (len(FIELDS) + 2) + 256
+
+
 def layout(capacity, external_rows):
     # The two fields read by gate_to_roots stay in one narrow source envelope.
     sizes = dict(
@@ -176,7 +185,7 @@ def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids
     routes = inputs["options"]["slot_rows"]
     if len(routes) != 4 or sorted(map(tuple, routes[3])) != [(0, t) for t in range(8)]:
         raise ValueError("expected original three routed slots plus all eight shared tokens")
-    cap = 8 * ((max(8, max(len(route) + 8 for route in routes[:3])) + 7) // 8)  # noqa: PLW3301 -- original capacity formula.
+    cap = route_capacity(routes)
     ext_q, ext_s = inputs["external_mx"]
     offsets, sizes, total = layout(cap, len(ext_q))
     placement = balanced_expert_placement(device_ids)

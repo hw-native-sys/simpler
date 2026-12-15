@@ -16,7 +16,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
-from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration.deploy import prepare  # noqa: E402
+from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration.deploy import index_key_arguments, prepare
 
 
 class Compiler(KernelCompiler):
@@ -41,7 +41,7 @@ class Program:
     cores: tuple
     orchestration: bytes
 
-    def register(self, worker, counts):
+    def register(self, worker, counts, *, kernel_id=4):
         return {
             count: worker.register(
                 ChipCallable.build(
@@ -49,7 +49,7 @@ class Program:
                     func_name="aicpu_orchestration_entry",
                     config_name="aicpu_orchestration_config",
                     binary=self.orchestration,
-                    children=CHILDREN(self.cores),
+                    children=[(0, self.cores[0])] if count == 1 else [(kernel_id, self.cores[1])],
                 )
             )
             for count in sorted(set(counts))
@@ -75,7 +75,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="sin
     )
     binaries.append(
         CoreCallable.build(
-            signature=[D.IN if i in (0, 1, 3, 4, 5, 6, 12) else D.INOUT for i in range(14)] + [D.SCALAR] * 5,
+            signature=[D.IN if i in (0, 1, 3, 4, 5, 6, 12) else D.INOUT for i in range(14)] + [D.SCALAR] * 6,
             binary=compiler.compile_incore(
                 str(root / "incore/pipeline.cpp"),
                 core_type="",
@@ -98,11 +98,7 @@ def SIGNATURE(count):
         D.IN if i in ((0, 1, 2, 3, 4, 12) if count == 1 else (0, 1, 3, 4, 5, 6, 12)) else D.INOUT
         for _ in range(count)
         for i in range(14)
-    ] + [D.SCALAR] * 6
+    ] + [D.SCALAR] * 7
 
 
-def CHILDREN(cores):
-    return [(0, cores[0]), (4, cores[1]), (1, cores[1])]
-
-
-__all__ = ["prepare", "build"]
+__all__ = ["prepare", "build", "index_key_arguments"]

@@ -2,7 +2,7 @@
 
 ## Source contract
 
-Source revision: `905c503cf3446ca451de3b11add676dc61c4757e`.
+Source revision: `7ac79f42060231d9b320d50587ae83337497b235`.
 Original operator: `models/dsv41/operators/sparse_attn/deploy.py`.
 Shared computation: `models/dsv41/common/sparse_attn/{kernel.cpp,sparse_attn_multi.hpp}`.
 
@@ -14,14 +14,18 @@ Each group root (lane 0) returns BF16 `[32,512]`; reconstructed output is `[16,3
 
 | Case | Window | Cache pool | Selected cache | Seed | Comparison |
 | ---- | ------ | ---------- | -------------- | ---- | ---------- |
-| hybrid640 | 128 FP8 records | 640 FP4 records | 512 positions per query | 42002 | atol .005, rtol .02, owner NRMS .005 |
-| dense128 | 128 FP8 records | empty | empty | 42001 | atol .005, rtol .02, owner NRMS .005 |
+| hybrid640 | 128 FP8 records | 640 FP4 records | 512 positions per query | 42002 | atol .003, rtol .03, zero outliers |
+| dense128 | 128 FP8 records | empty | empty | 42001 | atol .003, rtol .03, zero outliers |
 | rounding_sink | two visible positions, final query empty | empty | empty | 42001 | exact |
 
 Window rows store 512 E4M3 codes plus 16 BF16 scales (544 bytes).
 Compressed rows store 256 packed E2M1 bytes plus 32 BF16 scales (320 bytes).
 Host standalone deployment resolves the original page table and slices selected positions;
-C1 binds actual device `records[128,320]` and `lengths[2]` produced by fetch.
+C1 binds the local `records[128,320]` and single u32 count produced by
+[Fetch](../../common/sparse_attn/fetch.cpp). C2 supplies its own Fetch records and
+a one-word view at byte offset 4 in its two-word lengths buffer.
+Only lanes 1 through 4 consume records and counts. The window lane's
+unused Tensor slots have matching dtypes for native Block admission.
 The common attention does not gather selections or fetch cache pages on C1's behalf.
 
 ## Device storage and arithmetic
@@ -46,9 +50,12 @@ Four full-PE Groups (IDs 0..3) on each Device retain logical five-Core rank orde
 Merging four PE lane barriers into one 20-member native Group keeps compatible barrier sequences;
 root-only arithmetic never skips the next rendezvous. No cross-Device payload transport is required.
 
-## Acceptance status
+## Entry selection and precision
 
-Compilation of the single native object covers both source modes. Three original cases collect.
-The migration agent does not initialize Workers. Numerical, placement/event and C1 composition
-acceptance is performed by the coordinating validation run; compilation and golden preparation
-alone do not establish those results.
+The standalone program binds child ID 1. Chained calls bind ID 134.
+One native object contains both template instantiations. Binding metadata selects
+online softmax for standalone sparse attention, C1 reindex, C1 reuse and all
+three C1 layers.
+SWA and C2 use the regular softmax path. The standalone final check assembles
+all 16 roots into `[8,64,512]` and compares against an independent CPU online
+softmax, including an exact check for `rounding_sink`.

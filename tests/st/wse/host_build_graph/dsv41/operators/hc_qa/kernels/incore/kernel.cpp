@@ -52,7 +52,7 @@ static constexpr unsigned FrontMembers = 32;
 static constexpr unsigned HiddenShard = 5120 / FrontMembers;
 static constexpr unsigned PanelK = ((HiddenShard + 127) / 128) * 128;
 
-static void prepare_token(uint8_t *local, unsigned pe, unsigned t, BF *input) {
+static void prepare_token(uint8_t *local, unsigned pe, unsigned t, BF *input, float *pre_mix) {
     const unsigned width = HiddenShard;
     BF *x = input + t * 4 * width;
     BF *y = at<BF>(local, layout::Y) + t * width;
@@ -60,7 +60,7 @@ static void prepare_token(uint8_t *local, unsigned pe, unsigned t, BF *input) {
     float *scratch = at<float>(local, layout::SCRATCH) + 32 * pe;
     float x2 = 0, y2 = 0;
     for (unsigned k = 0; k < width; k += 32)
-        mix_chunk<32>(x + k, width, at<float>(local, layout::PRE_MIX) + 4 * t, y + k, scratch, x2, y2);
+        mix_chunk<32>(x + k, width, pre_mix + 4 * t, y + k, scratch, x2, y2);
     stat[24] = x2;
     stat[25] = y2;
 }
@@ -129,12 +129,12 @@ static void project_qa(uint8_t *local, unsigned pe) {
 
 #endif
 
-static void prepare_local(uint8_t *local, unsigned pe) {
+static void prepare_local(uint8_t *local, unsigned pe, BF *x, float *pre_mix) {
     for (unsigned t = pe * 2; t < pe * 2 + 2; ++t) {
-        prepare_token(local, pe, t, at<BF>(local, layout::X));
+        prepare_token(local, pe, t, x, pre_mix);
     }
     auto *weights = at<BF>(local, layout::FN) + pe * HiddenShard * 48;
-    auto *input = at<BF>(local, layout::X) + pe * HiddenShard;
+    auto *input = x + pe * HiddenShard;
     hc_qa_math::coefficient_tile<HiddenShard, 4 * HiddenShard>(
         input, weights, at<float>(local, layout::STATISTICS), pe
     );
@@ -214,8 +214,10 @@ static void finalize(uint8_t *local, unsigned pe) {
 }
 
 namespace dsv41 {
-void prepare_hc_qa_norm(uint8_t *local, unsigned pe, unsigned phase, const peer::Group &lane, float rms_epsilon) {
-    if (phase == 0) prepare_local(local, pe);
+void prepare_hc_qa_norm(
+    uint8_t *local, unsigned pe, unsigned phase, const peer::Group &lane, float rms_epsilon, BF *x, float *pre_mix
+) {
+    if (phase == 0) prepare_local(local, pe, x, pre_mix);
     if (phase == 1) reduce_stats(local, pe, lane, allreduce::Phase::Reduce);
     if (phase == 2) {
         reduce_stats(local, pe, lane, allreduce::Phase::Gather);
@@ -243,17 +245,20 @@ extern "C" void kernel_entry(int64_t *args) {
         const auto &t = *reinterpret_cast<const Tensor *>(value);
         return reinterpret_cast<uint8_t *>(t.buffer.addr) + t.start_offset;
     };
-    auto *local = tensor(args[0]);
+    // The INOUT view starts at FN. Layout offsets are relative to the whole SRAM frame.
+    auto *local = tensor(args[0]) - layout::FN;
     const auto *endpoints = reinterpret_cast<const peer::Endpoint *>(tensor(args[1]));
     auto *observations = reinterpret_cast<peer::RouteObservation *>(tensor(args[2]));
-    const unsigned rank = args[4], phase = args[5], device = args[6], pe = get_pe_id();
-    const auto rms_epsilon = __builtin_bit_cast(float, static_cast<uint32_t>(args[7]));
+    auto *x = reinterpret_cast<BF *>(tensor(args[4]));
+    auto *pre_mix = reinterpret_cast<float *>(tensor(args[5]));
+    const unsigned rank = args[6], phase = args[7], device = args[8], pe = get_pe_id();
+    const auto rms_epsilon = __builtin_bit_cast(float, static_cast<uint32_t>(args[9]));
     auto block = wse::init_block_group(args);
     auto barrier = wse::init_group(args, pe);
     auto lane = peer::mixed_group(local, layout::ARENA_BYTES, rank, 80, endpoints, device, &barrier);
     lane.observations = observations + pe * 80;
     operator_linx::invoke(args, [&] {
-        dsv41::prepare_hc_qa_norm(local, pe, phase, lane, rms_epsilon);
+        dsv41::prepare_hc_qa_norm(local, pe, phase, lane, rms_epsilon, x, pre_mix);
         dsv41::project_and_finish_hc_qa(local, pe, phase, lane, block);
         if (phase == 0) lane.publish(at<float>(local, layout::STATISTICS) + pe * 64, 64 * sizeof(float));
         if (phase == 3) peer::publish_rows(lane, at<float>(local, layout::PACKED), 8, 1280 * 4, 1280 * 4, pe, 32 * 4);

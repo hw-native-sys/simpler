@@ -82,6 +82,14 @@ def down_weight_bytes(seed, slot, first, end, weights):
     return encode_weight(w, slot), scales
 
 
+METADATA_WORDS = 72
+
+
+def frame_bytes(capacity):
+    """Include the ABI record and the same argument reservation as Binding.arena_bytes."""
+    return layout(capacity)[2] + 8 * METADATA_WORDS + 256
+
+
 def layout(capacity):
     sizes = dict(
         input_q=capacity * 5120,
@@ -245,7 +253,7 @@ def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids
         record = (
             [offsets[name] for name in ("input_q", "input_s", "gate_w", "gate_s", "up_w", "up_s", "hq", "hs", "count")]
             + [0]
-            + [0] * 62
+            + [0] * (METADATA_WORDS - 10)
         )
         record[71] = offsets["sync"]
         records.append(record)

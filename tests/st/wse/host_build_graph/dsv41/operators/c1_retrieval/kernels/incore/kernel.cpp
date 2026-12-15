@@ -10,6 +10,7 @@
  */
 #include "../../../../common/index_scan_tile.h"
 #include "../../../../common/linx_core_context.h"
+#include "../../../../common/selection_fa.h"
 #include "../orchestration/layout.h"
 #include "tensor.h"
 #include "intrinsic.h"
@@ -55,6 +56,11 @@ extern "C" void c1_retrieval_scan_and_select(int64_t *args) {
         reinterpret_cast<int32_t *>(arena + block_output_offset(padded, capacity, local_k, local_b)), key_group,
         scale_group, lane, block, false
     );
+    const uint64_t root_address =
+        meta[16] + selected_offset(padded, capacity, local_k, local_b) - summary_offset(padded, capacity);
+    const uint64_t output = stripe ? received_offset(padded, capacity, local_k, local_b) :
+                                     workspace_bytes(padded, capacity, local_k, local_b);
+    dsv41::publish_selection_fa(lane, block, pe, root_address, stripe < 10 ? arena + output : nullptr);
 }
 extern "C" void kernel_entry(int64_t *args) {
     operator_linx::invoke(args, [&] {

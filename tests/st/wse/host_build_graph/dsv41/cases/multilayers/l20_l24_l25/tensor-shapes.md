@@ -10,22 +10,43 @@ examples/dsv41/run.sh multilayers/l20_l24_l25 --prepared
 
 ## Attention handoff
 
+L20 and L24 reserve separate Indexer Q, Weights and 64-byte scan-weight
+regions. Each scan reads the local Q row from its own eight-record view.
+L24 inherits the L20 transform and explicit matrix unless its caller
+provides them. Before reading combined K, L24 checks that the resulting
+basis matches the producer tag, including the exact BF16 matrix digest.
+
 | Producer and data | Producer device layout | Consumer and access method |
 | ----------------- | ---------------------- | -------------------------- |
-| L20 `compressed_pool` | Bailu, [256, 320] U8, one compressed KV per row | L24 and L25 fetch bind to the same Bailu address |
-| `compressed_pages` | 2 U32 values initialized on each of the 80 FA cores at startup | L24 and L25 fetch read the same local SRAM page table |
+| L20 `compressed_pool` | Bailu, [256, 320] U8, one compressed KV per row | L20, L24 and L25 Fetch use the same shared home-GM payload |
+| `compressed_pages` | 2 U32 values initialized on each of the 80 FA cores at startup | L20 uses its private table. L24 and L25 share the same resident copy on each Core |
 | `combined_pages` | 1 U32 value initialized on each of the 120 L24 scan cores at startup | L24 scans read local SRAM directly |
 | L20 `combined_k` | Cores 0–7 each store [16, 544] U8 combined records, each containing 8×64 B codewords and 8×4 B scales | L24 scan tasks read according to the page table and candidate block positions |
-| L20 `candidate_blocks` | One I32[2049] record per token, containing count, logical block IDs, and -1 padding | L24 scan cores fetch candidates from the writing root by token |
-| L24 `selected_positions` | One I32[513] record per token, containing count, logical positions, and -1 padding | L24 distributes to 80 FA cores; L24 and L25 fetch read the same local replica directly |
+| L20 `candidate_blocks` → `cand_pool` | Eight roots supply I32[2049] headers containing count, logical block IDs and -1 padding | L24 scan reads its local L20 header on all 120 Cores |
+| L24 `selected_positions` | One I32[513] record per token, containing count, logical positions, and -1 padding | Scan 75 publishes to 80 FA Cores. L24 and L25 Fetch share each local replica |
 
 The token root cores for both index record types are 0, 3, 30, 33, 60, 63, 90, 93 in order. Host loads weights, initial caches, page tables, and task descriptors at startup. Data is accessed through device-buffer bindings during execution, and end-state observations are used for golden comparison.
 
-L20 `c1_retrieval_scan_and_select` (kernel 138) publishes candidate blocks. L24 `gather_segments` distributes candidates from the resident L20 buffer. The following `scan_and_select` (kernel 75) fuses history reads, scoring, and position selection. `selected_to_fa` distributes selected positions to 80 FA cores; the cross-layer selection trace connects this gather to L25 fetch.
+| Layer | Ordered retrieval and attention tasks |
+| ----- | ------------------------------------- |
+| L20 | Full Scan 138 → gen_cand_pool 120 → Fetch 56 → Attention 134 |
+| L24 | Pool Scan 75 → Fetch 56 → Attention 134 |
+| L25 | Fetch 56 → Attention 134 |
+
+Scan publishes selections after the four root PEs join. For each query
+the first ten stripes receive the I32[513] header. The 16 five-Core groups
+each process 32 heads. Lane 0 computes the local window. Lanes 1–4 each
+read up to 128 records of 320 bytes and pass a U32 count to Attention.
+The chain records 80 local headers and 64 record buffers for each Fetch.
+It checks the actual Scan and Fetch bindings, the local page tables,
+the eight combined K owners and all 120 candidate copies. The independent
+`l20_cand_pool` comparison is exact and separate from `layer_precision`.
 
 ## MoE to the next layer frontend
 
-Each layer's `ffn_entry` leaves BF16 expert rows on the Down producer cores. For each of the three routed slots, cores 0–79 hold [capacity, 64] shards in column order, and core `b` runs `combine` to read its three local shards directly. For the shared slot, cores 80–119 hold [capacity, 128] shards in column order, with two `combine` cores each reading 64 columns from each shard. The default capacity is 16.
+The complete Down Run on all four Devices precedes each layer's combine input transfers and computation. The 80 combine outputs use the HC layout. Rank `r` writes both `x` and `pre_mix` on child `r % 4`, Core `r // 4`. The next HC stage consumes those same SRAM views. See [task completion](../../common/tensor-shapes.md#task-completion).
+
+Each layer's `ffn_entry` leaves BF16 expert rows on the Down producer cores. For each of the three routed slots, logical ranks 0–79 hold [capacity, 64] shards in column order. The native transfer delivers the three routed shards to the corresponding HC owner before `combine` runs. For the shared slot, logical ranks 80–119 hold [capacity, 128] shards in column order, with two `combine` cores each reading 64 columns from each shard. The default capacity is 16.
 
 CPU computes experts 3–5 for the fixed sample from each layer's independent reference FFN inputs, producing unweighted BF16 rows with shape [8 token, 3 experts, 5120 hidden]. Deployment splits hidden into 80 shards of [8, 3, 64] and writes them directly to combine-core SRAM before startup. Device `ffn_entry` computes local experts 0–2 and shared.
 
@@ -39,6 +60,15 @@ CPU computes experts 3–5 for the fixed sample from each layer's independent re
 L24 and L25 `hc_qa` directly read the two addresses written by the preceding layer on the same core. Each layer's activations and indices remain resident until validation ends, for platform trace and final comparison access.
 
 ## Numerical acceptance
+
+All three resident layers use ordinary Gate dispatch, BF16 FFN projection
+outputs, compensated FFN and WQ-B projections, and online softmax. L25
+selects WQ-B entry 137. The CPU reference runs `evaluate_recipes` with
+`wse_mhc=True` for L20 and L24, then L25's own `evaluate`. L24 consumes
+the logical L20 combined K and pages. Each reference layer combines its
+own expert rows before passing the result to the next reference layer.
+This case requires exact L20 split and combined K bytes, including all
+replicas. The single-layer FP4 byte budget applies only to standalone L20.
 
 Primary acceptance uses CPU to compute caches, selected positions, `x`, and `pre_mix` layer by layer from the logical L20 inputs. This recurrence is the reference for L24 and L25 windows, expert outputs, routing weights, and `pre_mix`. Page tables, selected positions, routing IDs, and historical window records are compared exactly item by item; each layer also checks that all 80 `pre_mix` replicas match elementwise.
 

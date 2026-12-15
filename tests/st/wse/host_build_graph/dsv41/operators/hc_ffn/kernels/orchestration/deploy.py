@@ -40,6 +40,7 @@ class Deployment:
     transport: tuple
     bindings: tuple
     outputs: dict
+    residual: tuple[tensor_transfer.Endpoint, ...]
     next_global_offset: int
     device_ids: tuple = DEVICE_IDS
     transfers: object = None
@@ -56,8 +57,8 @@ class Deployment:
             for rank in ranks:
                 args.add_tensor(
                     tensor_transfer.Endpoint(
-                        self.addresses[rank],
-                        L.ARENA,
+                        self.addresses[rank] + L.ATTENTION,
+                        L.ARENA - L.ATTENTION,
                         child,
                         self.placement[rank][1],
                         self.device_ids[child],
@@ -65,6 +66,7 @@ class Deployment:
                     TensorArgType.INOUT,
                 )
                 args.add_tensor(self.tables[rank], TensorArgType.INPUT)
+                args.add_tensor(self.residual[rank].tensor(), TensorArgType.INPUT)
             args.add_tensor(self.transport[child], TensorArgType.INOUT)
             args.add_scalar(phase)
             args.add_scalar(child)
@@ -136,18 +138,6 @@ def prepare(  # noqa: PLR0912
         child, core = placement[rank]
         return tensor_transfer.Endpoint(addresses[rank] + offset, size, child, core, device_ids[child])
 
-    def put(rank, offset, value, size=None):
-        if isinstance(value, tensor_transfer.Endpoint):
-            if size is not None and size != value.nbytes:
-                raise ValueError("source resident extent differs from declared field")
-            target = endpoint(rank, offset, value.nbytes)
-            if value.address.base != target.address.base or value.device_id != target.device_id:
-                edges.append(tensor_transfer.Edge(value, target))
-        else:
-            if size is not None and len(value) != size:
-                raise ValueError("encoded field extent differs from original deployment")
-            upload(worker, addresses[rank] + offset, value)
-
     def resident(name):
         value = inputs[name]
         if isinstance(value, dict) and "endpoints" in value:
@@ -176,6 +166,7 @@ def prepare(  # noqa: PLR0912
             gamma=np.fromfile(root / "norm-a3-D105/gamma.bin", "<u2"),
         )
     live, writes = [], []
+    residual = [endpoint(rank, L.RESIDUAL, 4096) for rank in range(80)]
     # Source input bindings are read-only; private outputs and observations are writable.
     for name, offset, size in [
         ("residual", L.RESIDUAL, 4096),
@@ -197,8 +188,12 @@ def prepare(  # noqa: PLR0912
                 if not isinstance(source, tensor_transfer.Endpoint) or source.nbytes != size:
                     raise ValueError(f"{name}: resident field extent differs from the source deployment")
                 live.append((f"{name}[{rank}]", source))
+                if name == "residual" and (source.child, source.core) == placement[rank]:
+                    residual[rank] = source
+                    continue
                 if host_binding.same_span(source, target):
                     continue
+                edges.append(tensor_transfer.Edge(source, target))
             writes.append((f"{name}[{rank}]", target))
     for rank in range(80):
         for name, offset, size in [
@@ -226,7 +221,6 @@ def prepare(  # noqa: PLR0912
         ):
             value = resident(name)
             if isinstance(value, (tuple, list)) and value and isinstance(value[0], tensor_transfer.Endpoint):
-                put(rank, offset, value[rank], size)
                 continue
             value = np.asarray(value)
             if name in ("residual", "attention"):
@@ -243,7 +237,9 @@ def prepare(  # noqa: PLR0912
                 payload = _bf(value)
             else:
                 payload = _bytes(value, "<f4")
-            put(rank, offset, payload, size)
+            if len(payload) != size:
+                raise ValueError("encoded field extent differs from original deployment")
+            upload(worker, addresses[rank] + offset, payload)
     binding = bind_peers(
         worker,
         [endpoint(r, L.STATISTICS, 1024) for r in range(80)],
@@ -270,6 +266,7 @@ def prepare(  # noqa: PLR0912
         tuple(transport),
         tuple(bindings),
         outputs,
+        tuple(residual),
         cursor,
         tuple(device_ids),
         dependencies=tuple(dependencies),
