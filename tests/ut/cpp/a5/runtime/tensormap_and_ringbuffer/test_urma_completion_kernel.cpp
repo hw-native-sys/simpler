@@ -921,6 +921,68 @@ TEST_P(A5UrmaChunkedSubmission, BothQueueTargetsSurviveCounterWrap) {
     scheduler->destroy();
 }
 
+TEST_P(A5UrmaChunkedSubmission, FoldKeepsInconsistentBbCqeTarget) {
+    DeviceArena sm_arena, sched_arena;
+    auto scheduler = std::make_unique<SchedulerState>();
+    auto *sm = SharedMemoryHandle::create_and_init_default(sm_arena);
+    ASSERT_NE(sm, nullptr);
+    const auto layout = SchedulerState::reserve_layout(sched_arena);
+    ASSERT_NE(sched_arena.commit(), nullptr);
+    ASSERT_TRUE(scheduler->init_data_from_layout(layout, sched_arena, sm->header));
+    scheduler->wire_arena_pointers(layout, sched_arena);
+    ChipTaskSlotState producer{}, consumer{};
+    TaskPayload payload{};
+    TaskDescriptor consumer_task{};
+    producer.task_state.store(CHIP_TASK_PENDING);
+    producer.active_mask = LaneMask::aiv0();
+    producer.total_required_subtasks = 1;
+    producer.logical_block_num = 1;
+    producer.payload = &payload;
+    TaskPayload consumer_payload{};
+    consumer.payload = &consumer_payload;
+    consumer.task = &consumer_task;
+    consumer.task_state.store(CHIP_TASK_PENDING);
+    consumer.active_mask = LaneMask::aiv0();
+    consumer.logical_block_num = 1;
+    consumer.total_required_subtasks = 1;
+    consumer.fanin_count = 1;
+    consumer.fanin_refcount.store(0);
+    auto &ready = scheduler->ready_queues[static_cast<int32_t>(consumer.active_mask.to_shape())];
+    DepListEntry edge{&consumer, nullptr};
+    producer.fanout_head = &edge;
+    producer.fanout_count = 1;
+    auto &waits = scheduler->async_wait_list;
+    waits.count = 1;
+    auto &entry = waits.entries[0];
+    entry.slot_state = &producer;
+    entry.task_token = ctx.task_token;
+    entry.normal_done = true;
+    constexpr uint64_t row = 6;
+    const uint64_t workspace_addr = reinterpret_cast<uint64_t>(workspace());
+    int32_t error = SIMPLER_ERROR_NONE;
+    // One CQE can advance only one BB, so (bb=2, cqe=1) is inconsistent.
+    ASSERT_TRUE(waits.append_condition_locked(
+        entry, (row << 32) | 2u, workspace_addr, 1, ASYNC_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, error
+    ));
+    // The later (bb=2, cqe=2) must not fold the invalid target away.
+    ASSERT_TRUE(waits.append_condition_locked(
+        entry, (row << 32) | 2u, workspace_addr, 2, ASYNC_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, error
+    ));
+    ASSERT_EQ(entry.condition_count, 2);
+    UrmaQueueFixtureStorage<16>::set_cqe(6, 0, true, 0, 0, 0);
+    UrmaQueueFixtureStorage<16>::set_cqe(6, 1, true, 0, 0, 1);
+    ChipTaskSlotState *releases[1]{};
+    int32_t release_count = 0;
+    const auto result = waits.poll_and_complete<false>(nullptr, scheduler.get(), releases, release_count, 1);
+    EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(result.completed, 0);
+    EXPECT_EQ(release_count, 0);
+    EXPECT_EQ(producer.task_state.load(), CHIP_TASK_PENDING);
+    EXPECT_EQ(consumer.fanin_refcount.load(), 0);
+    EXPECT_EQ(ready.pop(), nullptr);
+    scheduler->destroy();
+}
+
 TEST_P(A5UrmaChunkedSubmission, SecondChunkPartialFailureRetainsTargetsAndBlocksConsumer) {
     script.events[1].postFailed = true;
     ASSERT_FALSE(submit());

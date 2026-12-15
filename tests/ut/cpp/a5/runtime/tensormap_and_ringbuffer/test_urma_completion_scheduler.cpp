@@ -672,3 +672,60 @@ TEST(A5UrmaCompletionMerge, UrmaAppendAfterSatisfiedAddsSlot) {
     ASSERT_EQ(entry.condition_count, 2);
     EXPECT_EQ(entry.waiting_completion_count, 1);
 }
+
+TEST(A5UrmaCompletionMerge, UrmaAppendKeepsInconsistentPairSeparate) {
+    auto waits = std::make_unique<AsyncWaitList>();
+    auto &entry = waits->entries[0];
+    constexpr uint64_t kWorkspace = 0x100000;
+    int32_t error = SIMPLER_ERROR_NONE;
+    // One CQE can advance only one BB, so (bb=2, cqe=1) is inconsistent.
+    // The later (bb=2, cqe=2) must not fold it away before poll_row can
+    // reject the invalid target.
+    ASSERT_TRUE(waits->append_condition_locked(
+        entry, 2, kWorkspace, 1, ASYNC_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, error
+    ));
+    ASSERT_TRUE(waits->append_condition_locked(
+        entry, 2, kWorkspace, 2, ASYNC_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, error
+    ));
+    EXPECT_EQ(error, SIMPLER_ERROR_NONE);
+    ASSERT_EQ(entry.condition_count, 2);
+    EXPECT_EQ(entry.conditions[0].expected_value, 1u);
+    EXPECT_EQ(entry.conditions[1].expected_value, 2u);
+}
+
+TEST(A5UrmaCompletionMerge, SdmaAppendOverflowsWithoutMerge) {
+    auto waits = std::make_unique<AsyncWaitList>();
+    auto &entry = waits->entries[0];
+    int32_t error = SIMPLER_ERROR_NONE;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(MAX_COMPLETIONS_PER_TASK); ++i) {
+        ASSERT_TRUE(waits->append_condition_locked(
+            entry, 0x2000 + i * 0x100, i + 1, 0, ASYNC_ENGINE_SDMA, COMPLETION_TYPE_SDMA_EVENT_RECORD, error
+        ));
+    }
+    EXPECT_FALSE(waits->append_condition_locked(
+        entry, 0x2000 + 0x100 * static_cast<uint64_t>(MAX_COMPLETIONS_PER_TASK),
+        static_cast<uint64_t>(MAX_COMPLETIONS_PER_TASK) + 1u, 0, ASYNC_ENGINE_SDMA, COMPLETION_TYPE_SDMA_EVENT_RECORD,
+        error
+    ));
+    EXPECT_EQ(error, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+    EXPECT_EQ(entry.condition_count, MAX_COMPLETIONS_PER_TASK);
+}
+
+TEST(A5UrmaCompletionMerge, SdmaAppendFoldsTwoPostDoneStreams) {
+    auto waits = std::make_unique<AsyncWaitList>();
+    auto &entry = waits->entries[0];
+    int32_t error = SIMPLER_ERROR_NONE;
+    for (uint32_t lane = 0; lane < 2; ++lane) {
+        const uint64_t addr = 0x2000 + lane * 0x100;
+        for (uint32_t post_id = 1; post_id <= 33; ++post_id) {
+            ASSERT_TRUE(waits->append_condition_locked(
+                entry, addr, post_id, 0, ASYNC_ENGINE_SDMA, COMPLETION_TYPE_SDMA_EVENT_RECORD, error
+            ));
+        }
+    }
+    EXPECT_EQ(error, SIMPLER_ERROR_NONE);
+    ASSERT_EQ(entry.condition_count, 2);
+    EXPECT_EQ(entry.conditions[0].backend_cookie, 33u);
+    EXPECT_EQ(entry.conditions[1].backend_cookie, 33u);
+    EXPECT_EQ(entry.waiting_completion_count, 2);
+}

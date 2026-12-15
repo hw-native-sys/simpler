@@ -159,7 +159,7 @@ class TestSdmaMultiBlock(_SdmaDeferredCompletion):
 @pytest.mark.sdma(worker_workspace=False)
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestSdmaQueueWrap(_SdmaDeferredCompletion):
-    CASES = _case("queue_wrap", repeats=32, elems=524288, chunk=8192, lanes=2)
+    CASES = _case("queue_wrap", repeats=33, elems=540672, chunk=8192, lanes=2)
 
 
 if __name__ == "__main__":

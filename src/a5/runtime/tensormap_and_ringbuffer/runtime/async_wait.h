@@ -85,8 +85,14 @@ inline bool CompletionCondition::covers(const CompletionCondition &other) const 
     case COMPLETION_TYPE_URMA_EVENT_HANDLE: {
         const uint32_t bb = static_cast<uint32_t>(addr);
         const uint32_t other_bb = static_cast<uint32_t>(other.addr);
-        return simpler::comm::async::urma::has_reached(expected_value, other.expected_value) &&
-               simpler::comm::async::urma::has_reached(bb, other_bb);
+        if (!simpler::comm::async::urma::has_reached(expected_value, other.expected_value) ||
+            !simpler::comm::async::urma::has_reached(bb, other_bb)) {
+            return false;
+        }
+        // Each additional CQE must advance at least one SQ basic block. If the
+        // deltas disagree, keep the pair separate so poll_row can reject the
+        // inconsistent target instead of folding it away.
+        return (expected_value - other.expected_value) <= (bb - other_bb);
     }
     case COMPLETION_TYPE_SDMA_EVENT_RECORD:
         return backend_cookie >= other.backend_cookie;
