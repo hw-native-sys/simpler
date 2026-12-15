@@ -138,9 +138,33 @@ Buffers remain available for resident data.
 
 Automatic deployment uses Linux and matching MPICH, mpi4py, and native MPI
 support. Call the first MPI Worker's `init()` on the application main thread.
-The declared children use `a2a3` or `a2a3sim` with
-`tensormap_and_ringbuffer` or `host_build_graph`. Use a reachable controller
-address for a multi-host job. A standalone A2/A3 `host_build_graph` Worker
+Use a reachable controller address for a multi-host job.
+
+On `a5` and `a5sim`, Direct MPI supports L3 and L2 compute workers with
+`tensormap_and_ringbuffer`. Set the platform on the L4 to apply it to every
+child, or specify the same platform on all children. Each L3 owns the L2s in
+its `device_ids` list. A `None` entry in `device_ips` places that L2 on the
+L3's own host. Device numbers are local to a host, so two hosts can both
+use device 0. A5 hardware can run these tasks without a global communication
+domain. Declarative A5 L4 deployments support compute workers only. Use a
+standalone L3 for A5 Python SubWorkers. A5 Direct MPI has no Fabric windows.
+
+```python
+deployment = {
+    "controller_host": "192.0.2.10",
+    "children": [
+        {"device_ids": [0]},
+        {"host": "192.0.2.20", "device_ids": [0]},
+    ],
+}
+worker = Worker(level=4, platform="a5", deployment=deployment)
+```
+
+To use one L3 on the controller host for the same two devices, set
+`children` to `[{"device_ids": [0, 0], "device_ips": [None, "192.0.2.20"]}]`.
+
+On `a2a3` or `a2a3sim`, declared children can use `tensormap_and_ringbuffer`
+or `host_build_graph`. A standalone A2/A3 `host_build_graph` Worker
 uses the local transport by default. To select Direct MPI, construct it with
 `Worker(level=3, platform="a2a3", runtime="host_build_graph", device_ids=[0], l2_transport="mpi")`.
 

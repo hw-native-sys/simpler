@@ -63,6 +63,36 @@ job/session and worker/role identity, final sequence, shutdown observation,
 and successful local release result. A missing remote report fails the example
 even when its workload and launcher exit succeeded.
 
+## A5 declarative compute tests
+
+The A5 cases use the tensor-map and ring-buffer runtime without a global
+communication domain. The A5Sim compute tests run on one host by default.
+The Network1 tests use two hosts and one A5 device per host.
+
+| Case | Controller host | Peer host |
+| ---- | --------------- | --------- |
+| `two-l3` | L4, L3 and its L2 | L3 and its L2 |
+| `one-l3` | L4, L3 and its first L2 | The same L3's second L2 |
+
+On the controller, prepare the callable, inputs and expected results before
+allocating either device. Use the same checkout and cache for execution.
+
+```bash
+source .venv/bin/activate
+python -m examples.workers.l4.vector_add_mpi_direct_l3.prepare
+```
+
+On A5 hosts with IPoURMA interfaces, Simpler filters these interfaces
+during MPI initialization. To select a specific reachable interface, set
+`UCX_NET_DEVICES` in the controller and rank environments.
+
+The Network1 test reads the prepared data and requires a cache hit. Select
+one parameter of `test_network1_declarative_l4_compute` per device allocation.
+The two rounds reuse Host Buffers on both routes. Each L3 checks its own
+rank and uses an intermediate owned by the expected L2 to compute
+`(lhs + rhs) + rhs`. The controller checks the returned bytes and the final
+cleanup report from every rank.
+
 ## Running it in CI
 
 The network1 job's `network1-stage` action writes the per-machine launcher on both

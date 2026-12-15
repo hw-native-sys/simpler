@@ -45,7 +45,12 @@ from simpler.mpi_direct_supervisor import (
     _mpi_vendor_family,
     _startup_gate,
 )
-from simpler.mpi_direct_topology import MpiDirectTopology, expand_l4_mpi_topology, load_runtime_manifest_data
+from simpler.mpi_direct_topology import (
+    MpiDirectTopology,
+    build_l4_mpi_topology,
+    expand_l4_mpi_topology,
+    load_runtime_manifest_data,
+)
 from simpler.mpi_direct_worker_launch import _timed_mpi_call
 from simpler.task_interface import (
     ChipCallable,
@@ -167,22 +172,37 @@ def test_nested_deferred_notify_classifies_host_soc(tmp_path, monkeypatch, model
     ]
 
 
-@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
-def test_l4_deployment_declares_callable_targets_before_init(runtime):
+@pytest.mark.parametrize(
+    ("platform", "runtime", "profile"),
+    [
+        ("a2a3", "tensormap_and_ringbuffer", "a3-fabric-v1"),
+        ("a2a3sim", "tensormap_and_ringbuffer", "sim"),
+        ("a2a3sim", "host_build_graph", "sim"),
+        ("a5", "tensormap_and_ringbuffer", "sim"),
+        ("a5sim", "tensormap_and_ringbuffer", "sim"),
+    ],
+)
+def test_l4_deployment_declares_callable_targets_before_init(platform, runtime, profile):
     declaration = {
         "controller_host": "192.0.2.10",
         "children": [
-            {"host": "192.0.2.20", "device_ids": [4], "platform": "a2a3sim", "runtime": runtime},
-            {"host": "192.0.2.10", "device_ids": [4], "platform": "a2a3sim", "runtime": runtime},
+            {"host": "192.0.2.20", "device_ids": [4], "platform": platform, "runtime": runtime},
+            {"host": "192.0.2.10", "device_ids": [4], "platform": platform, "runtime": runtime},
         ],
     }
     with Worker(level=4, deployment=declaration) as worker:
         launch = worker._owned_mpi_launch
         assert launch is not None
+        if platform in ("a5", "a5sim"):
+            assert launch.topology.controller_platform == platform
         children = launch.topology.children_of(0)
-        assert len(children) == 2
+        assert [(spec.worker_id, spec.host) for spec in children] == [(0, "192.0.2.20"), (1, "192.0.2.10")]
         for child in children:
-            assert child.runtime == launch.topology.children_of(child.rank)[0].runtime == runtime
+            (chip,) = launch.topology.children_of(child.rank)
+            assert chip.level == 2 and chip.host == child.host and chip.device_ids == (4,)
+            assert child.platform == chip.platform == platform
+            assert child.runtime == chip.runtime == runtime
+            assert child.comm_profile == chip.comm_profile == profile
         declaration["children"].clear()
         worker.register(ChipCallable.build(signature=[], func_name="dispatch", binary=b"\0", children=[]))
         worker.register(RemoteCallable("app:dispatch"), workers=[0, 1])
@@ -206,6 +226,75 @@ def test_l4_deployment_declares_callable_targets_before_init(runtime):
 def test_l4_deployment_rejects_invalid_placements(children, message):
     with pytest.raises(ValueError, match=message):
         Worker(level=4, deployment={"controller_host": "192.0.2.10", "children": children})
+
+
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+def test_l4_mpi_places_l2_children_across_hosts(platform):
+    local, remote = "192.0.2.10", "192.0.2.20"
+    deployment = {
+        "controller_host": local,
+        "children": [{"device_ids": [4, 4], "device_ips": [remote, None]}],
+    }
+    with Worker(level=4, platform=platform, deployment=deployment) as worker:
+        assert worker._owned_mpi_launch is not None
+        topology = worker._owned_mpi_launch.topology
+        (node,) = topology.children_of(0)
+        assert node.host == local and node.platform == platform
+        chips = topology.children_of(node.rank)
+        assert [(chip.worker_id, chip.host, chip.device_ids) for chip in chips] == [(0, remote, (4,)), (1, local, (4,))]
+        assert all(chip.platform == platform and chip.comm_profile == "sim" for chip in chips)
+
+
+@pytest.mark.parametrize(
+    ("parent", "children", "message"),
+    [
+        ("a5", [{"device_ids": [0], "runtime": "host_build_graph"}], "tensormap_and_ringbuffer"),
+        ("a5sim", [{"device_ids": [0], "runtime": "host_build_graph"}], "tensormap_and_ringbuffer"),
+        ("a5", [{"device_ids": [0], "platform": "a2a3"}], "platform"),
+        ("a5", [{"device_ids": [0]}, {"role": "subworker", "platform": "a2a3"}], "platform"),
+        (None, [{"device_ids": [0], "platform": "a5"}, {"device_ids": [1]}], "platform"),
+        (None, [{"device_ids": [0]}, {"device_ids": [1], "platform": "a5"}], "platform"),
+        (None, [{"device_ids": [0], "platform": "a5"}, {"device_ids": [1], "platform": "a5sim"}], "platform"),
+    ],
+)
+def test_l4_mpi_rejects_unsupported_a5_placements(parent, children, message):
+    with pytest.raises(ValueError, match=message):
+        Worker(level=4, platform=parent, deployment={"children": children})
+
+
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+def test_l4_mpi_inferred_a5_rejects_subworkers_before_rank_creation(platform):
+    deployment = {"children": [{"platform": platform, "device_ids": [0], "num_sub_workers": 1}]}
+    with pytest.raises(ValueError, match="A5 Direct MPI L4 deployments do not support Python SubWorkers"):
+        build_l4_mpi_topology(deployment)
+
+
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+@pytest.mark.parametrize(
+    ("child_options", "host_children", "options"),
+    [
+        ({"num_sub_workers": 1}, [], {}),
+        ({"subworker_ids": [7]}, [], {}),
+        ({}, [{"role": "subworker"}], {}),
+        ({}, [], {"num_sub_workers": 1}),
+        ({}, [], {"subworker_ids": [7]}),
+    ],
+)
+def test_l4_mpi_rejects_a5_python_subworkers(platform, child_options, host_children, options):
+    deployment = {"children": [{"device_ids": [0], **child_options}, *host_children]}
+    with pytest.raises(ValueError, match="A5 Direct MPI L4 deployments do not support Python SubWorkers"):
+        Worker(level=4, platform=platform, deployment=deployment, **options)
+
+
+@pytest.mark.parametrize("parent", ["a5", None])
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [({"runtime": "host_build_graph"}, "tensormap_and_ringbuffer"), ({"comm_profile": "a3-fabric-v1"}, "comm_profile")],
+)
+def test_l4_mpi_rejects_unsupported_a5_controller_options(parent, options, message):
+    deployment = {"children": [{"device_ids": [0], "platform": "a5"}]}
+    with pytest.raises(ValueError, match=message):
+        Worker(level=4, platform=parent, deployment=deployment, **options)
 
 
 _RANK_ENV_NAMES = ("OMPI_COMM_WORLD_RANK", "PMI_RANK", "PMIX_RANK", "MV2_COMM_WORLD_RANK", "SLURM_PROCID")
@@ -368,8 +457,6 @@ def test_standalone_l3_keeps_all_l2_placements_in_mpi():
 
 
 def test_subworker_rank_follows_its_parent_without_renumbering_devices():
-    from simpler.mpi_direct_topology import build_l4_mpi_topology  # noqa: PLC0415
-
     topology = build_l4_mpi_topology(
         {
             "controller_host": "192.0.2.1",
@@ -388,8 +475,6 @@ def test_subworker_rank_follows_its_parent_without_renumbering_devices():
 
 
 def test_nested_subworker_placement_is_relative_to_l3_and_preserves_child_ids():
-    from simpler.mpi_direct_topology import build_l4_mpi_topology  # noqa: PLC0415
-
     root, peer = "192.0.2.1", "192.0.2.2"
     data = build_l4_mpi_topology(
         {

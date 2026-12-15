@@ -313,6 +313,8 @@ from .mpi_direct_topology import (
     MpiDirectTopology,
     _subworker_placement,
     build_l4_mpi_topology,
+    direct_mpi_comm_profile,
+    supports_direct_mpi,
     supports_mpi_l2_host_none,
 )
 from .mpi_direct_worker_launch import _WorkerMpiLaunch
@@ -6814,14 +6816,21 @@ class Worker:
     ) -> None:
         config = self._config.copy()
         config.setdefault("startup_timeout_s", self._startup_timeout_s)
-        launch_options = {} if self._l4_mpi_deployment is None else {"l4_deployment": self._l4_mpi_deployment}
+        if self._l4_mpi_deployment is not None:
+            platform = self._l4_mpi_deployment["controller_platform"]
+            if platform in ("a5", "a5sim"):
+                if not supports_direct_mpi(platform, config.get("runtime", "tensormap_and_ringbuffer")):
+                    raise ValueError("A5 Direct MPI requires tensormap_and_ringbuffer")
+                _validate_global_comm_capability(
+                    "Worker", platform, config.get("comm_profile", direct_mpi_comm_profile(platform))
+                )
         launch = _WorkerMpiLaunch(
             config,
             controller_host,
             device_ips,
             subworkers=self._subworker_placement,
             python_executable=python_executable,
-            **launch_options,
+            l4_deployment=self._l4_mpi_deployment,
         )
         previous_config, self._config = self._config, config
         try:
