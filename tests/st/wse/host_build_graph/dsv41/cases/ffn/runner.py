@@ -110,11 +110,16 @@ def run_case(case, work, *, repeats=2, capture=False, device_ids=(0, 1, 2, 3)):
             if errors:
                 raise AssertionError("\n".join(errors))
             routes = binding.verify(worker)
+            assert routes["counts"]["measured_bytes"] == sum(map(len, DOWN_GROUPS)) * 8
+            assert routes["counts"]["foreign_bytes"] == sum(map(len, DOWN_GROUPS)) * 6
             for slot, (codes, _scales) in enumerate(inputs["shards"]):
                 for phase in ("gathers", "publications"):
                     observed = routes[phase][slot]
                     if len(codes):
-                        assert observed["records"] > 0, "nonempty expert rows require executed payload routes"
+                        expected = len(DOWN_GROUPS[slot]) * 4
+                        if phase == "gathers":
+                            expected *= len(EXPERT_UP[slot])
+                        assert observed["records"] == expected
                     else:
                         assert observed["records"] == 0 and observed["zero_byte_resolutions"] > 0
             evidence.append(

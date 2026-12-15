@@ -17,7 +17,10 @@ from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.c1_candidate_capacity import application as capacity
-from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_groups
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
+    check_groups,
+    check_retrieval_registration,
+)
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache, bind_main_cache
 from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS
 
@@ -57,6 +60,7 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
     scenario = capacity if case == "candidate_capacity" else application
     scenario_case = "capacity" if scenario is capacity else case
     program = scenario.build_program(tmp_path / "build", pto_isa_root=None)
+    check_retrieval_registration(program.scan)
     views = {}
     outputs = {}
     checks = []

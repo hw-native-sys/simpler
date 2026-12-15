@@ -14,6 +14,25 @@
 #include "../../../../common/exchange/rows.h"
 #include "../../../../common/linx_core_context.h"
 
+namespace expert120 {
+// All four PEs advance through the same K128 panels. Only the owning PE
+// reads the activation and MX scales from SRAM for each M8 row block.
+template <unsigned K>
+__attribute__((always_inline)) inline void
+load_panel(CubeTileM32<F8, 8, 128> &x, CubeTileM32<E8, 8, 4> &xs, F8 *q, E8 *s, bool active = true) {
+    global_tensor<F8, RowMajor<8, K>> input(q);
+    global_tensor<E8, RowMajor<8, K / 32>> scales(s);
+    SharedTile<SharedMatrixLeft<F8, 8, 128>> codes;
+    SharedTile<SharedMatrixLeft<E8, 8, 32, 8, 4>> factors;
+    TLOAD<1>(codes, input);
+    TLOAD<1>(factors, scales);
+    if (active) {
+        TMOV(x, codes);
+        TMOV(xs, factors);
+    }
+}
+}  // namespace expert120
+
 namespace up {
 using namespace expert120;
 using ProjectionTile = CubeAccumulatorM32<float, 8, 32>;
@@ -145,27 +164,28 @@ __attribute__((always_inline)) static inline void gate_up_pair(
     CubeTileN8<W, 128, 32> w;
     CubeTileM32<E8, 32, 4> ws;
     Projection<Compensated> gate, up;
-    global_tensor<F8, RowMajor<8, 5120>> input(input_q + row * 5120 + P * 128);
-    global_tensor<E8, RowMajor<8, 160>> input_scale(input_s + row * 160 + P * 4);
-    TLOAD(x, input);
-    TLOAD(xs, input_scale);
-    global_tensor<W, RowMajor<128, Width>> gate_weight(
-        reinterpret_cast<W *>(gate_w + (P * 128 * Width + column) / pack)
-    );
-    global_tensor<E8, RowMajor<32, 160>> gate_scale(gate_s + column * 160 + P * 4);
-    TLOAD(w, gate_weight);
-    TLOAD(ws, gate_scale);
-    accumulate_projection<P>(gate, previous_gate, x, xs, w, ws);
-    global_tensor<W, RowMajor<128, Width>> up_weight(reinterpret_cast<W *>(up_w + (P * 128 * Width + column) / pack));
-    global_tensor<E8, RowMajor<32, 160>> up_scale(up_s + column * 160 + P * 4);
-    TLOAD(w, up_weight);
-    TLOAD(ws, up_scale);
-    accumulate_projection<P>(up, previous_up, x, xs, w, ws);
+    load_panel<5120>(x, xs, input_q + row * 5120 + P * 128, input_s + row * 160 + P * 4, column < Width);
+    if (column < Width) {
+        global_tensor<W, RowMajor<128, Width>> gate_weight(
+            reinterpret_cast<W *>(gate_w + (P * 128 * Width + column) / pack)
+        );
+        global_tensor<E8, RowMajor<32, 160>> gate_scale(gate_s + column * 160 + P * 4);
+        TLOAD(w, gate_weight);
+        TLOAD(ws, gate_scale);
+        accumulate_projection<P>(gate, previous_gate, x, xs, w, ws);
+        global_tensor<W, RowMajor<128, Width>> up_weight(
+            reinterpret_cast<W *>(up_w + (P * 128 * Width + column) / pack)
+        );
+        global_tensor<E8, RowMajor<32, 160>> up_scale(up_s + column * 160 + P * 4);
+        TLOAD(w, up_weight);
+        TLOAD(ws, up_scale);
+        accumulate_projection<P>(up, previous_up, x, xs, w, ws);
+    }
     if constexpr (P + 1 < 40)
         gate_up_pair<W, Width, Compensated, P + 1>(
             input_q, input_s, gate_w, gate_s, up_w, up_s, hq, hs, row, column, gate, up
         );
-    else {
+    else if (column < Width) {
         if constexpr (Compensated) {
             prepare_bf16_rounding(gate);
             prepare_bf16_rounding(up);
@@ -179,11 +199,8 @@ static void project(
     F8 *input_q, E8 *input_s, uint8_t *gate_w, E8 *gate_s, uint8_t *up_w, E8 *up_s, F8 *hq, E8 *hs, unsigned pe,
     unsigned rows
 ) {
-    constexpr unsigned column_tiles = Width / 32;
-    const unsigned tiles = ((rows + 7) / 8) * column_tiles;
-    for (unsigned tile = pe; tile < tiles; tile += 4) {
-        const unsigned row = (tile / column_tiles) * 8;
-        const unsigned column = (tile % column_tiles) * 32;
+    const unsigned column = pe * 32;
+    for (unsigned row = 0; row < rows; row += 8) {
         Projection<Compensated> gate, up;
         gate_up_pair<W, Width, Compensated>(
             input_q, input_s, gate_w, gate_s, up_w, up_s, hq, hs, row, column, gate, up
@@ -206,7 +223,12 @@ static void project_activate_quantize(
 
 namespace down {
 using namespace expert120;
+struct Origin {
+    uint32_t rank, token;
+};
+static_assert(sizeof(Origin) == 8);
 struct Expert {
+    const Origin *origins;
     const peer::Group *gather_group;
     unsigned lane;
     const uint64_t *count;
@@ -226,7 +248,8 @@ static void gather_hidden(const Expert *experts, unsigned pe, const uint8_t *hq,
         const auto &e = experts[slot];
         if (!e.gather_group) continue;
         const auto &lane = *e.gather_group;
-        const unsigned rows = *e.count;
+        // Producer-only members still enter both collective barriers.
+        const unsigned rows = e.local ? *e.count : 0;
         exchange::gather_rows(lane, pe, rows, e.qp, hq, reinterpret_cast<uint8_t *>(e.q), -1);
         exchange::gather_rows(lane, pe, rows, e.sp, hs, reinterpret_cast<uint8_t *>(e.s), -1);
     }
@@ -243,10 +266,7 @@ project_tile(const Expert &e, unsigned pe, unsigned row, CubeAccumulatorM32<floa
     CubeTileN8<W, 128, columns> w;
     CubeTileM32<E8, columns, 4> ws;
     CubeAccumulatorM32<float, 8, columns> result;
-    global_tensor<F8, RowMajor<8, 2304>> input(e.q + row * 2304 + P * 128);
-    global_tensor<E8, RowMajor<8, 72>> input_scale(e.s + row * 72 + P * 4);
-    TLOAD(x, input);
-    TLOAD(xs, input_scale);
+    load_panel<2304>(x, xs, e.q + row * 2304 + P * 128, e.s + row * 72 + P * 4);
     global_tensor<W, RowMajor<128, Width>> weight(reinterpret_cast<W *>(e.w + (P * 128 * Width + column) / pack));
     global_tensor<E8, RowMajor<columns, 72>> scale(e.ws + column * 72 + P * 4);
     TLOAD(w, weight);
@@ -270,7 +290,7 @@ static void project(const Expert &e, unsigned pe, unsigned capacity) {
         project_tile<W, Width>(e, pe, row, result);
     }
     // Each PE owns these columns, including the padded entries of its last tile.
-    if (!e.output && rows < capacity) {
+    if (e.origins && rows < capacity) {
         constexpr unsigned columns = Width / 4;
         VecTileM32<BF, 1, columns> zero;
         TEXPANDS(zero, static_cast<BF>(0.f));
@@ -289,6 +309,23 @@ static void project_entry(const Expert *experts, unsigned pe, unsigned capacity)
         if (slot == 3) project<F8, 128>(e, pe, capacity);
         else project<F4, 64>(e, pe, capacity);
     }
+}
+
+// Preserve the full Down shard for the EP output. The combine exchange
+// reads only the eight local rows, packed in token order by one PE per slot.
+static void pack_local(const Expert &e, unsigned width, unsigned capacity) {
+    constexpr unsigned tokens = 8;
+    const auto count = *e.count;
+    if (count > capacity) __builtin_trap();
+    unsigned seen = 0;
+    for (unsigned row = 0; row < count; ++row) {
+        const auto origin = e.origins[row];
+        if (origin.rank != 0) continue;
+        if (origin.token >= tokens || (seen & (1u << origin.token))) __builtin_trap();
+        seen |= 1u << origin.token;
+        peer::copy_bytes(e.output + origin.token * width, e.local + row * width, width * sizeof(BF));
+    }
+    if (seen != (1u << tokens) - 1) __builtin_trap();
 }
 
 static void publish_rows(const Expert *experts, unsigned pe, unsigned capacity) {
@@ -352,8 +389,13 @@ void ffn_entry(int64_t *args) {
             return;
         }
         down::Expert experts[4]{};
+        bool pack_for_combine = false;
         for (unsigned slot = 0; slot < 4; ++slot) {
             const auto *record = offset + 10 + 10 * slot;
+            if (offset[72 + slot]) {
+                experts[slot].origins = reinterpret_cast<const down::Origin *>(arena + offset[72 + slot]);
+                pack_for_combine = true;
+            }
             experts[slot].count = reinterpret_cast<const uint64_t *>(arena + record[0]);
             experts[slot].q = reinterpret_cast<expert120::F8 *>(arena + record[1]);
             experts[slot].s = reinterpret_cast<expert120::E8 *>(arena + record[2]);
@@ -366,8 +408,13 @@ void ffn_entry(int64_t *args) {
             experts[slot].qp = reinterpret_cast<const uint32_t *>(arena + record[9]);
             experts[slot].sp = reinterpret_cast<const uint32_t *>(arena + offset[59 + slot]);
         }
-        if (entry == 47) down::project_entry(experts, pe, capacity);
-        else if (entry == 46 || entry == 48) {
+        if (entry == 47) {
+            down::project_entry(experts, pe, capacity);
+            if (pack_for_combine) {
+                wse::init_block_group(args).sync();
+                if (experts[pe].origins) down::pack_local(experts[pe], pe == 3 ? 128 : 64, capacity);
+            }
+        } else if (entry == 46 || entry == 48) {
             auto barrier = wse::init_group(args, pe);
             const auto *record = offset + 10 + 10 * selected;
             auto *reference = entry == 46 ? arena + offset[6] : reinterpret_cast<uint8_t *>(experts[selected].local);

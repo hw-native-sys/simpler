@@ -221,7 +221,8 @@ def _k_fields(inputs):
     for rank, member in enumerate(members):
         sizes = [("x", 128 * 64 * 2), ("wk", 128 * 64 * 2), ("partial", 128 * 128 * 4)]
         for name in ("gamma", "sine", "cosine", "ht"):
-            sizes.append((name, np.asarray(inputs[name]).nbytes if member == owner else 128))
+            used = member == owner and (name != "ht" or inputs.get("quant_mode") != 2)
+            sizes.append((name, np.asarray(inputs[name]).nbytes if used else 128))
         for name, size in (
             ("norm", rows * 256),
             ("rope", rows * 256),

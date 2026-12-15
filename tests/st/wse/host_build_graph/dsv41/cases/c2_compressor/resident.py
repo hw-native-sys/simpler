@@ -155,8 +155,9 @@ def run_resident_case(case, work, *, platform="wsesim", capture=False, device_id
             for batch, plan in enumerate(deployment.metadata["batch_transfers"]):
                 assert plan is not None
                 route = plan.verify(worker)
-                assert route["local_sram_pe_spans"] > 0
-                assert count == 1 or route["foreign_gm_pe_spans"] > 0
+                assert route["measured_bytes"] == 80 * 8 * 128
+                assert route["local_bytes"] > 0
+                assert count == 1 or route["foreign_bytes"] > 0
                 transfers.append(dict(round=round_index, batch=batch, route=route))
             routes.append(dict(round=round_index, **_routes(deployment)))
             if cache is not None:

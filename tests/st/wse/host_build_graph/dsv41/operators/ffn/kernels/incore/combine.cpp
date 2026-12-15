@@ -22,40 +22,11 @@ using BFVec = VecTileM32<BF, 1, tile_width>;
 using Vec = VecTileM32<float, 1, tile_width>;
 using BFMem = global_tensor<BF, RowMajor<1, tile_width>>;
 
-struct Origin {
-    uint32_t rank, token;
-};
 struct Selection {
     int32_t ids[top_k];
     float weights[top_k];
 };
-struct SlotSource {
-    BF *rows;
-    const uint64_t *count;
-    const Origin *origins;
-};
-static_assert(sizeof(SlotSource) == 24);
-static_assert(sizeof(Origin) == 8 && sizeof(Selection) == 48);
-
-unsigned find_local_row(const SlotSource &source, unsigned token, unsigned capacity) {
-    const auto count = *source.count;
-    if (count > capacity) __builtin_trap();
-    unsigned found = capacity;
-    for (unsigned row = 0; row < count; ++row) {
-        const auto &origin = source.origins[row];
-        if (origin.rank == 0 && origin.token == token) {
-            if (found != capacity) __builtin_trap();
-            found = row;
-        }
-    }
-    if (found == capacity) __builtin_trap();
-    return found;
-}
-
-template <class T>
-T *at(uint64_t base, uint64_t offset) {
-    return reinterpret_cast<T *>(base + offset);
-}
+static_assert(sizeof(Selection) == 48);
 
 __attribute__((always_inline)) inline void load_bf16(Vec &values, BF *source) {
     BFVec bits;
@@ -107,8 +78,8 @@ finish_half(Vec &routed, BF *shared, BF *post_z, const float *coeff, BF *output)
 }  // namespace
 
 void combine_expert_residual(
-    const SlotSource *sources, const Selection *const *selections, BF *remote, unsigned capacity, BF *post_z,
-    float *coefficients, BF *output, float *pre_mix, unsigned pe
+    BF *const *sources, const Selection *const *selections, BF *remote, BF *post_z, float *coefficients, BF *output,
+    float *pre_mix, unsigned pe
 ) {
     for (unsigned token = pe; token < tokens; token += 4) {
         Vec low, high;
@@ -123,9 +94,7 @@ void combine_expert_residual(
 
             BF *values;
             if (expert < local_experts) {
-                const auto &source = sources[expert];
-                const unsigned row = find_local_row(source, token, capacity);
-                values = source.rows + row * width;
+                values = sources[expert] + token * width;
             } else {
                 values = remote + (token * (top_k - local_experts) + expert - local_experts) * width;
             }
@@ -138,13 +107,14 @@ void combine_expert_residual(
             TADD(low, low, low_values);
             TADD(high, high, high_values);
         }
-        const auto &shared = sources[local_experts];
-        const unsigned shared_row = find_local_row(shared, token, capacity);
-        auto *shared_values = shared.rows + shared_row * (2 * width);
+        auto *shared_values = sources[local_experts] + token * width;
 
         const float *coeff = coefficients + token * 24;
-        for (unsigned stream = 0; stream < streams; ++stream)
-            pre_mix[token * streams + stream] = coeff[stream];
+        VecTileM32<float, 1, streams> mix;
+        global_tensor<const float, RowMajor<1, streams>> source(coeff);
+        global_tensor<float, RowMajor<1, streams>> dest(pre_mix + token * streams);
+        TLOAD(mix, source);
+        TSTORE(dest, mix);
 
         const unsigned offset = token * streams * width;
         finish_half(low, shared_values, post_z + offset, coeff, output + offset);
@@ -166,9 +136,9 @@ extern "C" void kernel_entry(int64_t *args) {
     const auto *offset = pointer<uint64_t>(args[1]);
     operator_linx::invoke(args, [&] {
         combine_expert_residual(
-            reinterpret_cast<const SlotSource *>(arena + offset[0]),
+            reinterpret_cast<BF *const *>(arena + offset[0]),
             reinterpret_cast<const Selection *const *>(arena + offset[1]), reinterpret_cast<BF *>(arena + offset[2]),
-            args[8], reinterpret_cast<BF *>(arena + offset[3]), reinterpret_cast<float *>(arena + offset[4]),
+            reinterpret_cast<BF *>(arena + offset[3]), reinterpret_cast<float *>(arena + offset[4]),
             reinterpret_cast<BF *>(arena + offset[5]), reinterpret_cast<float *>(arena + offset[6]), get_pe_id()
         );
     });

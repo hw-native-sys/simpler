@@ -12,9 +12,8 @@
 #include <cstdint>
 namespace retrieval_layout {
 constexpr uint64_t align(uint64_t n) { return (n + 511) / 512 * 512; }
-constexpr uint64_t META = 0, BLOCKS = 512, LOCAL_CANDIDATES = 320;
-constexpr uint64_t scores_offset(unsigned p) { return align(BLOCKS + 4 * p); }
-constexpr uint64_t work_offset(unsigned p) { return align(scores_offset(p) + (p > 16 ? p : 16) * 8 * 2); }
+constexpr uint64_t META = 0, PREFIX = 256, LOCAL_CANDIDATES = 320, SCORES = 512;
+constexpr uint64_t work_offset(unsigned p) { return align(SCORES + (p > 16 ? p : 16) * 8 * 2); }
 constexpr uint64_t select_work_offset(unsigned p) { return work_offset(p) + 16 * 544; }
 constexpr uint64_t ids_offset(unsigned p) { return align(select_work_offset(p) + 208 * 1024); }
 constexpr uint64_t compact_scores_offset(unsigned p, unsigned c) { return align(ids_offset(p) + 4 * c); }
@@ -22,7 +21,6 @@ constexpr uint64_t summary_offset(unsigned p, unsigned c) { return align(compact
 constexpr uint64_t received_offset(unsigned p, unsigned c, unsigned k, unsigned b) {
     return align(summary_offset(p, c) + 4 * (2 + 2 * (k + b)));
 }
-constexpr uint64_t prefix_offset(unsigned p, unsigned c, unsigned k, unsigned b) { return 256; }
 constexpr uint64_t selected_offset(unsigned p, unsigned c, unsigned k, unsigned b) {
     return align(received_offset(p, c, k, b) + 15 * 4 * (2 + 2 * (k + b)));
 }

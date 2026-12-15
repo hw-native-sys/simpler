@@ -21,9 +21,10 @@ from tests.st.wse.host_build_graph.dsv41.common.index_cache_binding import index
 from tests.st.wse.host_build_graph.dsv41.common.indexer_build import add_qw
 from tests.st.wse.host_build_graph.dsv41.common.peer_binding import Region
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program as compressor
-from tests.st.wse.host_build_graph.dsv41.operators.c2_retrieval import program as retrieval
-from tests.st.wse.host_build_graph.dsv41.operators.c2_retrieval.kernels.orchestration.deploy import bind_resident
 from tests.st.wse.host_build_graph.dsv41.operators.k import program as k
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval import program as retrieval
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import RetrievalMode
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import deploy as retrieve
 
 from . import golden
 
@@ -113,9 +114,10 @@ def _scan(worker, query, programs, work, memories, main, index, start, config, s
         worker, projection, memories, device_ids=device_ids, global_offset=projection.next_global_offset
     )
     delivery_handles = built.exchange.register(worker, delivery.counts, kernel_id=indexer_qw.QW_IDS["gather"])
-    consumer = bind_resident(
+    consumer = retrieve(
         worker,
         dict(scan, main_cache=main, index_cache=index, start=start, ratio=2, observe_scores=True),
+        mode=RetrievalMode.C2,
         device_ids=device_ids,
         workspace_offset=40 * 1024**2,
         global_offset=delivery.next_global_offset,

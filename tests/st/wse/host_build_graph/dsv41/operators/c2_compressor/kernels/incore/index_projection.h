@@ -10,6 +10,7 @@
  */
 #pragma once
 #include <pto/pto-inst.hpp>
+#include "../../../../common/shared_relay.h"
 
 namespace c2 {
 using namespace pto;
@@ -53,7 +54,10 @@ __attribute__((always_inline)) inline void project_next(ProjectionInput &lhs, BF
 __attribute__((noinline)) inline void project_shard(BF *x, BF *wk, BF *wg, float *k, float *g) {
     ProjectionInput lhs;
     global_tensor<BF, RowMajor<Rows, ShardK>> input(x);
-    TLOAD(lhs, input);
+    // One SRAM read for all four column owners. Keep the M8 local matmul layout.
+    SharedTile<SharedMatrixLeft<BF, Rows, ShardK>> shared;
+    TLOAD<1>(shared, input);
+    TMOV(lhs, shared);
     project_next(lhs, wk, wg, k, g);
 }
 
@@ -87,7 +91,7 @@ __attribute__((always_inline)) inline void square_sum(Shard<float> &values, Scal
 }
 
 __attribute__((always_inline)) inline void
-scale_and_store(Shard<float> &values, float *gamma, Scalar &inverse, BF *output, BF *local) {
+scale_and_store(Shard<float> &values, float *gamma, Scalar &inverse, BF *output) {
     Shard<float> weights, scaled, weighted;
     Shard<BF> rounded;
     Memory<float> scale(gamma);
@@ -97,35 +101,25 @@ scale_and_store(Shard<float> &values, float *gamma, Scalar &inverse, BF *output,
     TMUL(weighted, scaled, weights);
     TCVT<LINX_RNE>(rounded, weighted);
     TSTORE(dest, rounded);
-    if (local) {
-        Memory<BF> mirror(local);
-        TSTORE(mirror, rounded);
-    }
 }
 
 // Keep both pool tiles live through RMSNorm and the K64 stores.
 __attribute__((always_inline)) inline void
-normalize_and_store(Shard<BF> &left_pool, Shard<BF> &right_pool, float *gamma, BF *left, BF *right, BF *local_output) {
+normalize_and_store(Shard<BF> &left_pool, Shard<BF> &right_pool, float *gamma, BF *output) {
     Shard<float> first, second;
     TCVT(first, left_pool);
     TCVT(second, right_pool);
-    Scalar first_sum, second_sum, local, s0, s1, s2, s3, s01, s012, sum, mean, stabilized, root, inverse;
+    Scalar first_sum, second_sum, local, sum, mean, stabilized, root, inverse;
     square_sum(first, first_sum);
     square_sum(second, second_sum);
     TADD(local, first_sum, second_sum);
-    GMOV(s0, 0, local);
-    GMOV(s1, 1, local);
-    GMOV(s2, 2, local);
-    GMOV(s3, 3, local);
-    TADD(s01, s0, s1);
-    TADD(s012, s01, s2);
-    TADD(sum, s012, s3);
+    dsv41::sum_core4_ordered(sum, local);
     TMULS(mean, sum, 1.f / Channels);
     TADDS(stabilized, mean, 1e-6f);
     TSQRT(root, stabilized);
     TRECIP(inverse, root);
 
-    scale_and_store(first, gamma, inverse, left, local_output);
-    scale_and_store(second, gamma + ShardK, inverse, right, local_output ? local_output + ShardK : nullptr);
+    scale_and_store(first, gamma, inverse, output);
+    scale_and_store(second, gamma + ShardK, inverse, output + ShardK);
 }
 }  // namespace c2

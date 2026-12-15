@@ -46,7 +46,12 @@ the eight combined K owners and all 120 candidate copies. The independent
 
 The complete Down Run on all four Devices precedes each layer's combine input transfers and computation. The 80 combine outputs use the HC layout. Rank `r` writes both `x` and `pre_mix` on child `r % 4`, Core `r // 4`. The next HC stage consumes those same SRAM views. See [task completion](../../common/tensor-shapes.md#task-completion).
 
-Each layer's `ffn_entry` leaves BF16 expert rows on the Down producer cores. For each of the three routed slots, logical ranks 0–79 hold [capacity, 64] shards in column order. The native transfer delivers the three routed shards to the corresponding HC owner before `combine` runs. For the shared slot, logical ranks 80–119 hold [capacity, 128] shards in column order, with two `combine` cores each reading 64 columns from each shard. The default capacity is 16.
+Each layer retains the full BF16 Down outputs in Gate order. Ranks 0–79
+hold three routed shards of shape `[capacity,64]`. Ranks 80–119 hold
+one shared shard of shape `[capacity,128]`. The default capacity is 16.
+Each producer packs the eight local rows in token order. Combine receives
+only `[8,64]` for each expert, including its half of the shared shard.
+The Gate counts and origin maps stay with the Down computation.
 
 CPU computes experts 3–5 for the fixed sample from each layer's independent reference FFN inputs, producing unweighted BF16 rows with shape [8 token, 3 experts, 5120 hidden]. Deployment splits hidden into 80 shards of [8, 3, 64] and writes them directly to combine-core SRAM before startup. Device `ffn_entry` computes local experts 0–2 and shared.
 

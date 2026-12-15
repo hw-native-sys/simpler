@@ -17,9 +17,10 @@ from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_search import dequant, position_scores
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_retrieval_registration
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache, bind_main_cache
-from tests.st.wse.host_build_graph.dsv41.operators.c2_retrieval.kernels.orchestration.deploy import deploy
-from tests.st.wse.host_build_graph.dsv41.operators.c2_retrieval.program import build_program
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import RetrievalMode, deploy
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import build_program
 
 from . import application
 from .golden import make_inputs
@@ -55,6 +56,7 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
     devices = tuple(st_device_ids)
     assert st_platform == "wsesim" and len(devices) == 4
     program = build_program(tmp_path / "build", pto_isa_root=None)
+    check_retrieval_registration(program.scan)
     worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
     views = {}
     try:
@@ -96,7 +98,13 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
                 )
                 bound_inputs = dict(inputs, main_cache=main, index_cache=pages)
                 global_offset = 0x100000000
-            deployment = deploy(worker, bound_inputs, device_ids=devices, global_offset=global_offset)
+                with pytest.raises(ValueError, match="page table"):
+                    deploy(worker, dict(bound_inputs, start=131064), mode=RetrievalMode.C2, device_ids=devices)
+            deployment = deploy(
+                worker, bound_inputs, mode=RetrievalMode.C2, device_ids=devices, global_offset=global_offset
+            )
+            assert "selection_fa" not in deployment.outputs
+            assert ("candidate_blocks" in deployment.outputs) == (inputs["ratio"] == 1)
             handles = program.register(worker, deployment)
             previous = {}
             evidence = []

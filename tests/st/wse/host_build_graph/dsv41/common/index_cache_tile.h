@@ -80,9 +80,11 @@ __attribute__((noinline)) inline uint16_t encode_main_group(const uint16_t *sour
     TSTORE(peak, maximum);
     const unsigned e = *static_cast<volatile uint16_t *>(&max_bits) >> 7;
     const uint16_t scale = e == 255 ? 0x7f81 : e > 2 ? (e - 2) << 7 : 0;
+    VecTileM16<uint8_t, 1, 8> bytes;
+    global_tensor<uint8_t, RowMajor<1, 8>> payload(output);
     if (e == 0 || e == 255) {
-        for (unsigned j = 0; j < 8; ++j)
-            output[j] = 0;
+        TEXPANDS(bytes, uint8_t{0});
+        TSTORE(payload, bytes);
         return scale;
     }
     auto input = reinterpret_tile<BF>(bits);
@@ -101,8 +103,9 @@ __attribute__((noinline)) inline uint16_t encode_main_group(const uint16_t *sour
     alignas(16) uint8_t packed[16];
     global_tensor<F4, RowMajor<1, 16>> dst(reinterpret_cast<F4 *>(packed));
     TSTORE(dst, codes);
-    for (unsigned j = 0; j < 8; ++j)
-        output[j] = packed[j];
+    global_tensor<uint8_t, RowMajor<1, 8>> staging(packed);
+    TLOAD(bytes, staging);
+    TSTORE(payload, bytes);
     return scale;
 }
 

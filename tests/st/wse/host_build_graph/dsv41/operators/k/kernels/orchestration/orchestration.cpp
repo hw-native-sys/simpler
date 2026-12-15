@@ -36,10 +36,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
                 blocks[rank].add_input(a.tensor(rank * 14 + field).ref());
             else blocks[rank].add_inout(a.tensor(rank * 14 + field).ref());
         }
-        if (pipeline)
-            blocks[rank].add_scalar(
-                rows, unsigned(rank == owner), rank, rt_wse_device_id(), mode, a.scalar<unsigned>(6)
-            );
+        if (pipeline) blocks[rank].add_scalar(rows, owner, rank, rt_wse_device_id(), mode, a.scalar<unsigned>(6));
         else blocks[rank].add_scalar(mode);
         launch.placement.emplace_back(rank);
         launch.block_args.push_back(&blocks[rank]);

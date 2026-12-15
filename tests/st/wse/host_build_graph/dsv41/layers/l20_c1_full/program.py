@@ -14,7 +14,7 @@ from pathlib import Path
 from ...common.indexer_build import add_qw
 from ...common.sparse_attn import fetch as attention
 from ...operators.c1_compressor import program as compressor
-from ...operators.c1_retrieval import program as retrieve
+from ...operators.retrieval import program as retrieve
 from ..l0_swa.program import build as base_build
 from .kernels.orchestration.deploy import deploy
 

@@ -34,10 +34,14 @@ extern "C" void weights80_entry4threads(int64_t *args) {
                     partial
                 );
             });
-        if (pe == 0) lane.publish(partial, 1024);
+        if (pe == 0) {
+            // Each FP32 row has one reduction owner. Local readers consume SRAM directly.
+            for (unsigned row = 0; row < 8; ++row)
+                if (endpoints[row].device_id != device) lane.publish(partial + row * 32, 128);
+        }
     } else if (pe == 0) {
         allreduce::sum_inplace<8, 32, 32, 80>(
-            lane, {partial}, phase == 1 ? allreduce::Phase::Reduce : allreduce::Phase::Gather
+            lane, {partial}, phase == 1 ? allreduce::Phase::Reduce : allreduce::Phase::Gather, 0, owner
         );
         if (phase == 2 && rank == owner)
             weights_postprocess<8>(partial, reinterpret_cast<__bf16 *>(base + layout::RESULT), 1.f / 64, pe);

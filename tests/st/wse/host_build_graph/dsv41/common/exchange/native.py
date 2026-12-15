@@ -579,7 +579,6 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
         nbytes = 4 * len(regions) * peer_binding.OBSERVATION_BYTES
         observation = memories[child].get_base_addr(memory="global") + cursor
         cursor += (nbytes + 63) // 64 * 64
-        upload(worker, observation, bytes(nbytes))
         gathers.append(
             (
                 child,
@@ -605,4 +604,26 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
         tuple(observations),
         members,
         kernel_id=kernel_id,
+    )
+
+
+def prepare_strided_rows(worker, sources, destinations, memories, *, rows, width, device_ids, global_offset):
+    """Gather one strided source shard per member into contiguous rows."""
+    from ..peer_binding import Region  # noqa: PLC0415
+
+    regions, receivers = [], []
+    for rank, ((source, stride), dst) in enumerate(zip(sources, destinations, strict=True)):
+        if stride < width or width <= 0 or rows <= 0:
+            raise ValueError("invalid source row extent")
+        if stride == width:
+            regions.append(Region(rank, 0, source.slice(0, rows * width)))
+            spans = [(rank, 0, 0, rows * width)]
+        else:
+            spans = []
+            for row in range(rows):
+                regions.append(Region(rank, row * stride, source.slice(row * stride, width)))
+                spans.append((rank, row * stride, row * width, width))
+        receivers.append((rank, dst, dst, spans))
+    return prepare_regions(
+        worker, regions, receivers, memories, members=len(receivers), device_ids=device_ids, global_offset=global_offset
     )

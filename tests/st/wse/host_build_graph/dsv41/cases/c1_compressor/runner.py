@@ -15,29 +15,20 @@ from pathlib import Path
 
 import numpy as np
 from simpler import Worker
+from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_groups
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
+    check_groups,
+    check_registration,
+    compressor_routes,
+)
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_compressor
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor.kernels.orchestration import layout as L
 
 from . import application
-
-ROUTE = np.dtype(
-    [
-        ("source_base", "<u8"),
-        ("extent", "<u8"),
-        ("relative", "<u8"),
-        ("address", "<u8"),
-        ("bytes", "<u8"),
-        ("source_device", "<u4"),
-        ("source_core", "<u4"),
-        ("consumer_device", "<u4"),
-        ("foreign", "<u4"),
-    ]
-)
 
 
 def _read(worker, address, nbytes):
@@ -86,35 +77,31 @@ def _outputs(deployment):
 
 
 def _routes(deployment):
-    local = foreign = 0
-    published = deployment.binding.publications
+    devices = [child for child, _ in deployment.placement]
     for rank, address in enumerate(deployment.addresses):
-        observations = np.frombuffer(_read(deployment.worker, address + L.OBS, 4 * 80 * 56), ROUTE).reshape(4, 80)
-        consumer = deployment.device_ids[deployment.placement[rank][0]]
-        for row in observations:
-            for source, record in enumerate(row):
-                if record["bytes"] == 0:
-                    continue
-                source_child, core = deployment.placement[source]
-                assert record["source_base"] == deployment.addresses[source].base
-                assert record["source_core"] == core
-                assert record["source_device"] == deployment.device_ids[source_child]
-                assert record["consumer_device"] == consumer
-                remote = deployment.device_ids[source_child] != consumer
-                assert bool(record["foreign"]) == remote
-                offset = int(record["relative"])
-                nbytes = int(record["bytes"])
-                assert nbytes > 0 and offset + nbytes <= L.ARENA
-                expected = (
-                    published[source][deployment.placement[rank][0]].base
-                    if remote
-                    else deployment.addresses[source].base
-                ) + offset
-                assert record["address"] == expected
-                foreign += remote
-                local += not remote
-    assert local and foreign
-    return dict(local_observations=local, foreign_observations=foreign)
+        published = np.frombuffer(_read(deployment.worker, address + L.PUBLISH_STATS, 32), "<u8")
+        for pe in range(4):
+            owners = ((20 * pe + chunk) % 80 for chunk in range(32))
+            assert published[pe] == 128 * sum(devices[owner] != devices[rank] for owner in owners)
+    offsets = [L.OBS, L.PROJECTION_OBS]
+    if deployment.options["collect"]:
+        offsets.extend([L.Q_OBS, L.LATENT_OBS])
+    tables, counts = compressor_routes(deployment, L, offsets)
+    reduction, projection = tables[:2]
+    assert np.count_nonzero(reduction["bytes"]) == 4 * 32 * 80
+    for rank in range(8):
+        for pe in range(4):
+            owners = {(20 * pe + 4 * rank + i) % 80 for i in range(4)}
+            assert set(np.flatnonzero(projection["bytes"][rank, pe])) == owners - {rank}
+    assert not np.any(projection["bytes"][8:])
+    if deployment.options["collect"]:
+        query, latent = tables[2:]
+        assert np.all(query["bytes"] == 17)
+        for rank in range(80):
+            rows = set(range(8)) - {rank}
+            for pe in range(4):
+                assert set(np.flatnonzero(latent["bytes"][rank, pe])) == rows
+    return counts
 
 
 def run_case(case, work, *, platform="wsesim", capture=False, device_ids=(0, 1, 2, 3)):
@@ -133,6 +120,12 @@ def run_case(case, work, *, platform="wsesim", capture=False, device_ids=(0, 1, 
     )
     try:
         compiled = program.build(platform, build_dir=work / "build", pto_isa_root=None)
+        shared = [D.IN, D.INOUT, D.INOUT]
+        check_registration(
+            compiled.chip,
+            chip_args=[D.INOUT] * 20 + shared + [D.SCALAR] * 11,
+            core_args=[D.INOUT] + shared + [D.SCALAR] * 7,
+        )
         entry = compiled.register(worker)
         worker.init()
 

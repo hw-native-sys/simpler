@@ -17,7 +17,6 @@ from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common import tensor_transfer
 from ...common.exchange import native
 from .kernels.orchestration.combine import prepare as prepare_combine
 from .kernels.orchestration.deploy import prepare
@@ -42,7 +41,6 @@ class Program:
     core: object
     orchestration: bytes
     exchange: object
-    transfer: object
     entries: tuple
 
     def register(self, worker, counts):
@@ -82,7 +80,6 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_bf16=True,
             "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
         ),
         native.build(platform, build_dir=build_dir, pto_isa_root=pto_isa_root),
-        tensor_transfer.build(platform, build_dir=build_dir, pto_isa_root=pto_isa_root),
         (44, 46, 47, 48, 144),
     )
 
@@ -108,6 +105,5 @@ def build_combine(platform="wsesim", *, build_dir, pto_isa_root=None):
             "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
         ),
         native.build(platform, build_dir=build_dir, pto_isa_root=pto_isa_root),
-        tensor_transfer.build(platform, build_dir=build_dir, pto_isa_root=pto_isa_root),
         (136,),
     )

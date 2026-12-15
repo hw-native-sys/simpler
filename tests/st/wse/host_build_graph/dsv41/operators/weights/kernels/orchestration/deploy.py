@@ -37,7 +37,7 @@ def _packed(values, width, per_word, words):
     return result
 
 
-def _native(worker, images, members, devices, global_offset, arena_offset, *, live=()):
+def _native(worker, images, members, devices, global_offset, arena_offset, *, input_offset, live=()):
     memories = require_die(worker, devices)
     if len(members) != 80 or len(set(members)) != 80 or any(type(o) is not int or not 0 <= o < 120 for o in members):
         raise ValueError("requires eighty distinct source logical owners")
@@ -67,7 +67,7 @@ def _native(worker, images, members, devices, global_offset, arena_offset, *, li
         observations=observations,
     )
     for address, image in zip(addresses, images, strict=True):
-        _upload(worker, address, bytes(image))
+        _upload(worker, address + input_offset, bytes(image))
     transport = binding.transport
     return memories, placement, ranks, addresses, transport, binding
 
@@ -75,7 +75,6 @@ def _native(worker, images, members, devices, global_offset, arena_offset, *, li
 @dataclass
 class Deployment:
     worker: object
-    images: list
     device_ids: tuple
     placement: list
     ranks: list
@@ -228,7 +227,9 @@ def prepare(  # noqa: PLR0912
     fixtures = inputs["fixtures"]
     if len(fixtures) != 80:
         raise ValueError("one logical input per member required")
-    images = [bytearray(L.ARENA) for _ in range(80)]
+    # prepare_peers clears the observations. Initialize only the live operands.
+    start, end = (L.XP, L.PARTIAL) if pipeline else (L.PARTIAL, L.RESULT)
+    images = [bytearray(end - start) for _ in range(80)]
     for image, data in zip(images, fixtures, strict=True):
         if pipeline:
             if np.shape(data["w"]) != (64, 32):
@@ -244,7 +245,7 @@ def prepare(  # noqa: PLR0912
             image[L.XP : L.XP + 8192] = packed["xp"].tobytes()
             image[L.WT : L.WT + 4096] = packed["wt"].tobytes()
         else:
-            image[L.PARTIAL : L.PARTIAL + 1024] = np.ascontiguousarray(data, dtype="<f4").tobytes()
+            image[:] = np.ascontiguousarray(data, dtype="<f4").reshape(8, 32).tobytes()
     live = []
     if inputs.get("input_source") is not None:
         if not pipeline:
@@ -259,10 +260,10 @@ def prepare(  # noqa: PLR0912
         global_offset,
         arena_offset,
         live=live,
+        input_offset=start,
     )
     result = Deployment(
         worker,
-        images,
         tuple(device_ids),
         placement,
         ranks,

@@ -29,6 +29,29 @@ segment_source(const peer_regions::Group &lane, const Segment &span, uint64_t fi
     return source + first;
 }
 template <class Group>
+inline void gather_slice(
+    const Group &lane, unsigned pe, const Segment &span, uint64_t first, uint64_t bytes, uint8_t *destination
+) {
+    if (!bytes) return;
+    auto *src = reinterpret_cast<const uint8_t *>(segment_source(lane, span, first, bytes, pe));
+    copy_bytes(destination + span.to + first, src, bytes);
+}
+
+// Regular layouts generate segments in PE-interleaved order. Each PE owns
+// whole segments so the consuming calculation can retain its column stripe.
+template <class SegmentAt>
+inline void gather_segments(const peer::Group &lane, unsigned pe, unsigned count, SegmentAt segment_at) {
+    if (pe >= 4) __builtin_trap();
+    if (lane.has_barrier()) lane.sync();
+    for (unsigned i = pe; i < count; i += 4) {
+        const Segment span = segment_at(i);
+        if (span.to > lane.extent || span.bytes > lane.extent - span.to) __builtin_trap();
+        gather_slice(lane, pe, span, 0, span.bytes, lane.local);
+    }
+    if (lane.has_barrier()) lane.sync();
+}
+
+template <class Group>
 inline void
 gather_segments(const Group &lane, unsigned pe, const Segment *spans, uint64_t count, uint8_t *destination = nullptr) {
     if (pe >= 4) __builtin_trap();
@@ -37,10 +60,7 @@ gather_segments(const Group &lane, unsigned pe, const Segment *spans, uint64_t c
         const auto &span = spans[i];
         const uint64_t first = uint64_t(span.bytes) * pe / 4;
         const uint64_t end = uint64_t(span.bytes) * (pe + 1) / 4;
-        if (first == end) continue;
-        auto *src = reinterpret_cast<const uint8_t *>(segment_source(lane, span, first, end - first, pe));
-        auto *dst = (destination ? destination : lane.local) + span.to;
-        copy_bytes(dst + first, src, end - first);
+        gather_slice(lane, pe, span, first, end - first, destination ? destination : lane.local);
     }
     if (lane.has_barrier()) lane.sync();
 }

@@ -133,23 +133,17 @@ __attribute__((noinline)) void hadamard_q_tiles(__bf16 *input, __bf16 *hadamard,
     using Hadamard = SharedMatrixRight<__bf16, 64, 128>;
     using Result = CubeAccumulatorM16<float, 16, 64>;
     const int pe = get_thread_idx();
+    SharedTile<Input> input_tile;
+    global_tensor<__bf16, RowMajor<64, 128>> input_view(input);
+    TLOAD<1>(input_tile, input_view);
 #pragma clang loop unroll(disable)
-    for (int row = 0; row < 64; row += 64) {
-#pragma clang loop unroll(disable)
-        for (int column = 0; column < 128; column += 64) {
-            Result result;
-#pragma clang loop unroll(full)
-            for (int k = 0; k < 128; k += 128) {
-                SharedTile<Input> input_tile;
-                SharedTile<Hadamard> hadamard_tile;
-                global_tensor<__bf16, RowMajor<64, 128>> input_view(input + row * 128 + k);
-                global_tensor<__bf16, RowMajor<64, 128>> hadamard_view(hadamard + column * 128 + k);
-                TLOAD<1>(input_tile, input_view);
-                TLOAD<1>(hadamard_tile, hadamard_view);
-                TMATMUL(result, input_tile, hadamard_tile, fixp::keep_acc());
-            }
-            epilogue(result, row + pe * 16, column);
-        }
+    for (int column = 0; column < 128; column += 64) {
+        Result result;
+        SharedTile<Hadamard> hadamard_tile;
+        global_tensor<__bf16, RowMajor<64, 128>> hadamard_view(hadamard + column * 128);
+        TLOAD<1>(hadamard_tile, hadamard_view);
+        TMATMUL(result, input_tile, hadamard_tile, fixp::keep_acc());
+        epilogue(result, pe * 16, column);
     }
 }
 template <bool Standalone>

@@ -192,6 +192,9 @@ def run_case(
             if cache is not None:
                 _check_cache(worker, cache, inputs)
             delivery_result = binding.delivery.verify(worker) if binding.delivery is not None else None
+            if source_mode == "external":
+                assert delivery_result["measured_bytes"] == 8 * binding.rows * 128
+                assert delivery_result["foreign_bytes"] == 6 * binding.rows * 128
             writeback_result = binding.writeback.verify(worker) if binding.writeback is not None else None
             publications = set()
             consumptions = set()
@@ -252,7 +255,15 @@ def run_case(
                             )
                             assert count == 128 and relative + count <= extent and address == actual + relative
                             observed += 1
-                    assert observed > 0
+                    # One reduction per live row and one final receiver.
+                    expected = (
+                        8
+                        if rank < binding.rows
+                        else binding.rows
+                        if rank == binding.members.index(binding.owner)
+                        else 0
+                    )
+                    assert observed == 4 * expected, (rank, observed, expected)
                     evidence[-1].setdefault("sum_routes", []).append(dict(rank=rank, records=observed))
                 owner = binding.members.index(binding.owner)
                 rows = inputs["x"].shape[0]

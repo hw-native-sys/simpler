@@ -140,7 +140,7 @@ def _validate_residual(binding, inputs, memories, endpoints, attention_frames):
     if inputs["options"]["layer"] in ENGRAM_LAYERS:
         tail.append(("front", binding.offset("front"), 6 * MIB))
     if inputs.get("publish_layer_output", False):
-        tail.append(("combine", binding.offset("combine"), combine.frame_bytes(capacity)))
+        tail.append(("combine", binding.offset("combine"), combine.frame_bytes()))
     writes = []
     for endpoint in endpoints:
         if not isinstance(endpoint, Endpoint):
@@ -328,10 +328,9 @@ def output_ffn(binding, inputs, *, observe_dispatch=False):
     if publish_layer_output:
         combined = ffn.prepare_combine(
             binding.worker,
-            outputs.resident_outputs(),
+            outputs.combine_inputs(),
             routed.resident_outputs(),
             {name: value["endpoints"] for name, value in mixed.items()},
-            routed.capacity,
             inputs["remote_expert_outputs"],
             sram_offset=binding.offset("combine"),
             global_offset=binding.next_global_offset,

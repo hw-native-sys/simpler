@@ -24,6 +24,15 @@ def bind_scan_query(endpoint, rows):
     return 2176 if rows == 8 else 0
 
 
+def scan_page_slice(start, ratio, token, stripe):
+    """Mirror index_scan_tile::run, with eight positions per block and 16 blocks per page."""
+    blocks = ((start + token + 1) // ratio + 7) // 8
+    stripes = len(LI_GROUPS[token])
+    first = blocks * stripe // stripes
+    end = blocks * (stripe + 1) // stripes
+    return slice(first // 16, (end + 15) // 16) if first < end else slice(0, 0)
+
+
 def scan_context(inputs):
     query = np.asarray(inputs["query_codes"])
     weight = np.asarray(inputs["scan_weights"])

@@ -28,7 +28,7 @@ from tests.st.wse.host_build_graph.dsv41.operators.weights import program
 from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration import layout as L
 
 from . import golden
-from .runner import _outputs, _read, _routes, compare
+from .runner import _check_reduction, _outputs, _read, _routes, compare
 
 
 def _config(work, name):
@@ -108,14 +108,9 @@ def _placement(binding, deployment):
 
 
 def _check_consumer(worker, deployment, source_payloads, expected):
-    replica = None
     for rank, address in enumerate(deployment.addresses):
         assert _read(worker, address + L.XP, 1024) == source_payloads[rank]
-        partial = np.frombuffer(_read(worker, address + L.PARTIAL, 1024), "<f4")
-        if replica is None:
-            replica = partial.copy()
-        else:
-            np.testing.assert_array_equal(partial, replica)
+    _check_reduction(worker, deployment)
     actual = _outputs(deployment)["weights"]
     compare(actual, expected, exact=True)
     assert deployment.transfers is not None
@@ -125,7 +120,7 @@ def _check_consumer(worker, deployment, source_payloads, expected):
     assert transfers["members"] == transfers["receivers"] == 80
     return dict(
         result_sha256=_digest(actual.tobytes()),
-        full_reduction_replicas=80,
+        full_reduction_replicas=1,
         final_output_owners=1,
         input_shards=80,
         transfers=transfers,

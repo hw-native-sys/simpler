@@ -2,15 +2,20 @@
 
 ## Source 120-Core deployment
 
-The working group uses the first 80 entries of the Runtime owner table and supports permutations from logical rank to physical owner. Each working Core receives local BF16 `X[8,64]` and transposed weights `Wpacked[64,512]`. The compute and gather tasks each dispatch 80 blocks. The source deployment binds the task barrier to the same 80-member work scope. The other 40 resident Cores are outside this group.
+The working group uses the first 80 entries of the Runtime owner table and supports permutations from logical rank to physical owner. Each working Core receives local BF16 `X[8,64]` and transposed weights `Wpacked[64,512]`. The compute and gather tasks each dispatch 80 blocks. The source deployment binds the task barrier to the same 80-member work scope. The other 40 resident Cores are outside this group. Resident inputs use `gather_segments` with one 1024 B segment per contiguous K64 shard or eight 128 B segments per strided shard.
 
 ## Inputs, shards and delivery
 
 | Stage | Logical inputs and types | Effective shards and compute members | Output, layout and delivery |
 | ----- | ------------------------ | ------------------------------------ | --------------------------- |
-| Task 81 Wkv projection and directed SUM | X BF16[8,5120], Wkv BF16[512,5120] | 80 Cores partition K64, with N128 per PE across four PEs. Each PE reuses one X Tile to execute eight N16 output blocks. The same PE continues reducing the same column range; N32 blocks stagger reduction owners by PE. | Each N32 block is accumulated in logical rank order 0–79. Logical ranks 0–7 each gather one complete FP32 row in its private projection buffer. |
+| Task 81 Wkv projection and reduce-scatter | X BF16[8,5120], Wkv BF16[512,5120] | 80 Cores partition K64, with N128 per PE across four PEs. A single shared load supplies X to all four PEs. Each PE executes eight N16 output blocks. The same PE continues reducing the same column range; N32 blocks stagger reduction owners by PE. | The reduction phase of `sum_inplace` accumulates each N32 block in logical rank order 0–79. Ranks 0–7 each use `gather_segments` to assemble their own FP32 row in the projection buffer. |
 | Task 81 standalone RMSNorm | FP32[8,512] projection results and FP32[512] gamma | Ranks 0–7 each process one row, with the four PEs retaining the projection's N128 partitioning. | Each of the four PEs writes BF16 N128, forming `latent_out[rank,:]` on the same owner. |
-| Task 82 standalone Q and latent gathering | Indexer Q logical shards and published latent rows | Q shard `s` occupies a slot on rank `s%80`, indexed by `s//80`. Each token's shard contains 16 B of codes and 1 B of scale; one M32 Tile reads and writes the 17 valid bytes. | Each of the 80 working Cores gathers complete U8[8,2176] Q and BF16[8,512] latent. Each PE gathers Q for two tokens and moves 256 B from each remote latent row. |
+| Task 82 standalone Q and latent gathering | Indexer Q logical shards and published latent rows | Q shard `s` occupies a slot on rank `s%80`, indexed by `s//80`. Each token contributes 16 B of codes and 1 B of scale. Each rank publishes only its live shards. | Each of the 80 working Cores uses `gather_segments` for U8[8,2176] Q and BF16[8,512] latent. Each PE gathers Q for two tokens and moves 256 B from each remote latent row. |
+
+A producer publishes an N32 partial to GM only when its reduction owner
+is on another Device. All batches on a Core share the first arena’s weights and gamma.
+Only the eight row owners receive gamma and any cache writeback fields. Each launch
+updates the live X and Q shards or binds the resident X transfer.
 
 Standalone cases include `fixed_batch`, `two_batches` and `permuted_two_batches`. Two-batch cases retain final states per batch using suffixes `_0` and `_1`.
 
@@ -18,7 +23,7 @@ L20 Task 81 reads local BF16 `norm[8,64]` from MLA prolog and gathers one comple
 
 The four PEs on each row-owning Core encode adjacent groups of 128 channels. PE3 rotates the last 64 dimensions in a local SRAM temporary buffer. Each row is mapped through the page table with 128 rows per page to a 320 B record in shared GM; the first 256 B hold 32 code groups and the last 64 B hold 32 BF16 scales. Each row-owning Core allocates a native main-pool descriptor and a 128 B rotation buffer.
 
-Task 81 performs an 80-Core same-PE lane synchronization after projection and another after N32 block reduction. Result delivery writes only non-source blocks on the corresponding row owner. In standalone cases, each PE reads its published FP32 N128 once, rounds to BF16 RNE and reuses it in the Tile. The four PEs exchange N128 squared sums using four Core4 GMOV operations, each with one 128 B M16 Tile containing one valid FP32 value. Each PE adds in column order, computes the reciprocal RMS within the Tile, then multiplies by FP32 gamma and writes its own column segment using BF16 RNE.
+Task 81 performs an 80-Core same-PE lane synchronization after projection and another after N32 block reduction. Result delivery writes only non-source blocks on the corresponding row owner. In standalone cases, each PE reads its published FP32 N128 once, rounds to BF16 RNE and reuses it in the Tile. The four PEs exchange N128 squared sums through four shared M16 tiles. A singleton TMOV mask selects the publishing PE for each FP32 partial. Each PE adds in column order, computes the reciprocal RMS within the Tile, then multiplies by FP32 gamma and writes its own column segment using BF16 RNE.
 
 For each collected batch the Host initializes Q shards. Task 81 publishes the BF16 latent rows.
 Task 82 on all 80 owners depends on completion of native phase 2 on all four Devices.

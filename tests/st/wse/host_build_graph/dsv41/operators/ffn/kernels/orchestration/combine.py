@@ -14,16 +14,16 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .....common import tensor_transfer
-from .....common.deployment import EXPERT_UP, require_die
+from .....common.deployment import require_die
+from .....common.exchange import native
 from .....common.host_binding import encode_bf16, validate
-from .....common.tensor_transfer import Edge, Endpoint
-from .deploy import DOWN_WIDTHS, _launch, _upload
+from .....common.tensor_transfer import Endpoint
+from .deploy import DOWN_WIDTHS, LOCAL_TOKENS, _launch, _upload
 
 HIDDEN_OWNERS = 80
 WIDTH = 64
 SLOTS = 4
-TOKENS = 8
+TOKENS = LOCAL_TOKENS
 
 
 @dataclass
@@ -38,20 +38,20 @@ class Binding:
     def register(self, worker, program):
         return dict(
             core=program.register(worker, range(1, 31)),
-            transfer=program.transfer.register(worker, self.transfers.counts),
+            exchange=program.exchange.register(worker, self.transfers.counts),
         )
 
     def launch(self, orch, handles, config, *, dependencies=()):
-        ready = self.transfers.launch(orch, handles["transfer"], config, dependencies=dependencies)
+        ready = self.transfers.launch(orch, handles["exchange"], config, dependencies=dependencies)
         return _launch(self, orch, handles["core"], 136, range(80), config, ready)
 
     def verify(self, worker):
         return self.transfers.verify(worker)
 
 
-def _layout(capacity):
+def _layout():
     sizes = dict(
-        sources=SLOTS * 24,
+        sources=SLOTS * 8,
         selection=TOKENS * 8,
         remote=TOKENS * 3 * WIDTH * 2,
         post_z=TOKENS * 4 * WIDTH * 2,
@@ -60,10 +60,8 @@ def _layout(capacity):
         pre_mix=TOKENS * 4 * 4,
         selection_rows=TOKENS * 48,
     )
-    for slot, stride in enumerate(DOWN_WIDTHS):
-        sizes[f"rows_{slot}"] = capacity * stride * 2
-        sizes[f"count_{slot}"] = 8
-        sizes[f"origins_{slot}"] = capacity * 8
+    for slot in range(SLOTS):
+        sizes[f"rows_{slot}"] = TOKENS * WIDTH * 2
     offsets, cursor = {}, 0
     for name, size in sizes.items():
         cursor = (cursor + 511) // 512 * 512
@@ -73,24 +71,23 @@ def _layout(capacity):
     return sizes, offsets, total
 
 
-def frame_bytes(capacity):
+def frame_bytes():
     """Include the seven metadata words and the reserved argument views in _launch."""
-    return _layout(capacity)[2] + 7 * 8 + 128 + 32
+    return _layout()[2] + 7 * 8 + 128 + 32
 
 
-def _destinations(memories, device_ids, sram_offset, capacity, outputs, routes, mixed, remote):
+def _destinations(memories, device_ids, sram_offset, outputs, routes, mixed, remote):
     # The source combines into the first 80 hidden owners. Expert roots use
     # another permutation, so a Down shard can be live on a different rank.
     live = []
-    for slot, members in enumerate(EXPERT_UP):
+    for slot in range(SLOTS):
         live.extend((f"Down[{slot},{i}]", ep) for i, ep in enumerate(outputs[slot]))
-        live.extend((name, routes[name][members[0]]) for name in ("slot_count", "slot_map"))
     live.extend(("selection", ep) for ep in routes["selection"])
     for name in ("post_z", "ffn_coeff"):
         live.extend((name, ep) for ep in mixed[name])
     if not isinstance(remote, np.ndarray):
         live.extend(("remote", ep) for ep in remote)
-    span = frame_bytes(capacity)
+    span = frame_bytes()
     frames = []
     for rank in range(HIDDEN_OWNERS):
         core, child = divmod(rank, 4)
@@ -100,50 +97,64 @@ def _destinations(memories, device_ids, sram_offset, capacity, outputs, routes, 
     return frames
 
 
-def prepare(worker, experts, routes, mixed, capacity, remote, *, sram_offset, global_offset, device_ids=(0, 1, 2, 3)):  # noqa: PLR0912 -- original resident binding loops.
+def _sources(outputs, routes, mixed, remote):
+    """Index each published shard once, including the shared expert's two-column-block shards."""
+    sources, indices = [], {}
+
+    def add(name, endpoints, count, width):
+        if len(endpoints) != count or any(ep.nbytes != width for ep in endpoints):
+            raise ValueError(f"invalid combine input extent for {name}")
+        indices[name] = len(sources)
+        sources.extend(endpoints)
+
+    for slot, stride in enumerate(DOWN_WIDTHS):
+        add(f"rows_{slot}", outputs[slot], HIDDEN_OWNERS * WIDTH // stride, TOKENS * stride * 2)
+    add("selection", routes["selection"], TOKENS, 48)
+    add("post_z", mixed["post_z"], HIDDEN_OWNERS, TOKENS * 4 * WIDTH * 2)
+    add("ffn_coeff", mixed["ffn_coeff"], HIDDEN_OWNERS, TOKENS * 24 * 4)
+    if not isinstance(remote, np.ndarray):
+        add("remote", remote, HIDDEN_OWNERS, TOKENS * 3 * WIDTH * 2)
+    return sources, indices
+
+
+def prepare(worker, experts, routes, mixed, remote, *, sram_offset, global_offset, device_ids=(0, 1, 2, 3)):
     memories = require_die(worker, device_ids)
     outputs = [experts[f"slot{slot}_result"] for slot in range(SLOTS)]
-    if [len(values) for values in outputs] != [80, 80, 80, 40]:
-        raise ValueError("source combine requires retained ordered Down shards [80,80,80,40]")
     if isinstance(remote, np.ndarray) and remote.shape != (TOKENS, 3, HIDDEN_OWNERS * WIDTH):
         raise ValueError("combine requires remote expert outputs [8,3,5120]")
-    sizes, offsets, total = _layout(capacity)
-    arenas, metadata, edges = [], [], []
+    sizes, offsets, total = _layout()
+    sources, indices = _sources(outputs, routes, mixed, remote)
+    arenas, metadata, receivers = [], [], []
     result = {"x": [], "pre_mix": []}
-    frames = _destinations(memories, device_ids, sram_offset, capacity, outputs, routes, mixed, remote)
+    frames = _destinations(memories, device_ids, sram_offset, outputs, routes, mixed, remote)
     for block, frame in enumerate(frames):
         arena = frame.slice(0, total)
         fields = {name: arena.slice(offsets[name], size) for name, size in sizes.items()}
         _upload(worker, arena, bytes(total))
-        addresses = []
-        for slot, (stride, shards, members) in enumerate(zip(DOWN_WIDTHS, outputs, EXPERT_UP, strict=True)):
+        addresses, spans = [], []
+        for slot, stride in enumerate(DOWN_WIDTHS):
             shard, column = divmod(block * WIDTH, stride)
-            for source, name in (
-                (shards[shard], f"rows_{slot}"),
-                (routes["slot_count"][members[0]], f"count_{slot}"),
-                (routes["slot_map"][members[0]], f"origins_{slot}"),
-            ):
-                edges.append(Edge(source, fields[name]))
-            addresses.extend(
-                (
-                    fields[f"rows_{slot}"].address.base + 2 * column,
-                    fields[f"count_{slot}"].address.base,
-                    fields[f"origins_{slot}"].address.base,
-                )
-            )
-        _upload(worker, fields["sources"], struct.pack("<12Q", *addresses))
+            rows = f"rows_{slot}"
+            source = indices[rows] + shard
+            if stride == WIDTH:
+                spans.append((source, 0, offsets[rows], sizes[rows]))
+            else:
+                for row in range(TOKENS):
+                    spans.append((source, 2 * (row * stride + column), offsets[rows] + 2 * row * WIDTH, 2 * WIDTH))
+            addresses.append(fields[rows].address.base)
+        _upload(worker, fields["sources"], struct.pack("<4Q", *addresses))
         selections = []
-        for token, source in enumerate(routes["selection"]):
-            target = fields["selection_rows"].slice(48 * token, 48)
-            edges.append(Edge(source, target))
-            selections.append(target.address.base)
+        for token in range(TOKENS):
+            spans.append((indices["selection"] + token, 0, offsets["selection_rows"] + 48 * token, 48))
+            selections.append(fields["selection_rows"].address.base + 48 * token)
         _upload(worker, fields["selection"], struct.pack("<8Q", *selections))
         if isinstance(remote, np.ndarray):
             _upload(worker, fields["remote"], encode_bf16(remote[:, :, block * WIDTH : (block + 1) * WIDTH]))
         else:
-            edges.append(Edge(remote[block], fields["remote"]))
-        for source, name in ((mixed["post_z"][block], "post_z"), (mixed["ffn_coeff"][block], "coefficients")):
-            edges.append(Edge(source, fields[name]))
+            spans.append((indices["remote"] + block, 0, offsets["remote"], sizes["remote"]))
+        spans.append((indices["post_z"] + block, 0, offsets["post_z"], sizes["post_z"]))
+        spans.append((indices["ffn_coeff"] + block, 0, offsets["coefficients"], sizes["coefficients"]))
+        receivers.append((block, arena, arena, spans))
         meta = frame.slice(total, 7 * 8)
         _upload(
             worker,
@@ -160,9 +171,15 @@ def prepare(worker, experts, routes, mixed, capacity, remote, *, sram_offset, gl
         metadata.append(meta)
         for name, values in result.items():
             values.append(fields[name])
-    transfers = tensor_transfer.prepare(worker, edges, memories, global_offset=global_offset, device_ids=device_ids)
+    transfers = native.prepare(
+        worker,
+        [dict(kind="segments", sources=sources, receivers=receivers)],
+        memories,
+        global_offset=global_offset,
+        device_ids=device_ids,
+    )
     return Binding(
-        capacity,
+        TOKENS,
         tuple(arenas),
         tuple(metadata),
         {name: tuple(values) for name, values in result.items()},

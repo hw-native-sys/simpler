@@ -21,8 +21,8 @@ static T *address(int64_t value) {
     return reinterpret_cast<T *>(t->buffer.addr) + t->start_offset;
 }
 template <unsigned Rows>
-static void reduce_rows(const peer::Group &lane, float *p) {
-    allreduce::sum_inplace<Rows, 32, 128, 8>(lane, {p});
+static void reduce_rows(const peer::Group &lane, float *p, unsigned owner) {
+    allreduce::sum_inplace<Rows, 32, 128, 8>(lane, {p}, allreduce::Phase::Complete, 0, owner);
 }
 extern "C" void k_pipeline_entry4threads(int64_t *args) {
     operator_linx::invoke(args, [&] {
@@ -44,9 +44,9 @@ extern "C" void k_pipeline_entry4threads(int64_t *args) {
         block.sync();
         float *p = address<float>(args[2]) + pe * 32;
         switch (rows) {
-#define ROW(N)                   \
-    case N:                      \
-        reduce_rows<N>(lane, p); \
+#define ROW(N)                          \
+    case N:                             \
+        reduce_rows<N>(lane, p, owner); \
         break;
             ROW(1)
             ROW(2)
@@ -60,7 +60,7 @@ extern "C" void k_pipeline_entry4threads(int64_t *args) {
         default:
             __builtin_trap();
         }
-        if (!owner) return;
+        if (rank != owner) return;
         block.sync();
         KPostArgs post{
             address<float>(args[2]),

@@ -11,6 +11,7 @@
 #include "../../../../common/indices.h"
 #pragma once
 #include <pto/pto-inst.hpp>
+#include "../../../../common/shared_relay.h"
 #include "rsqrt.hpp"
 #include <cstdint>
 #include "k_path_quant.hpp"
@@ -84,21 +85,42 @@ __attribute__((always_inline)) inline void k_hadamard_row(
             records + row * record_stride + 64 + pe
         );
 }
+using GammaTile = VecTileM32<__bf16, 32, 2, 32, 1>;
+struct Gamma {
+#ifdef DSV41_K_SINGLE_PE_SRAM
+    GammaTile values[4];
+#else
+    GammaTile values[1];
+#endif
+    __attribute__((always_inline)) inline void load(const KPostArgs &args, int pe) {
+#ifdef DSV41_K_SINGLE_PE_SRAM
+        if (pe != 0) return;
+#pragma clang loop unroll(full)
+        for (int q = 0; q < 4; ++q) {
+            global_tensor<__bf16, RowMajor<32, 1>> source(const_cast<__bf16 *>(args.gamma) + q * 32);
+            TLOAD(values[q], source);
+        }
+#else
+        global_tensor<__bf16, RowMajor<32, 1>> source(const_cast<__bf16 *>(args.gamma) + pe * 32);
+        TLOAD(values[0], source);
+#endif
+    }
+};
+
 #ifndef DSV41_K_SINGLE_PE_SRAM
 // One token per iteration; PE p owns dimensions [32*p,32*p+32).
 // Explicit TSHUF/TADD trees implement the requested hardware algorithm.
 // This is NOT the current TROWSUM left-fold contract: pto-spec issue #438
 // requests deterministic tree semantics. No model/ISA behavior is overridden.
-inline __attribute__((always_inline)) void k_norm_rope_row(const KPostArgs &args, int row, int pe) {
+inline __attribute__((always_inline)) void k_norm_rope_row(const KPostArgs &args, int row, int pe, Gamma &gamma) {
     using H = VecTileM32<__bf16, 32, 2, 32, 1>;
     using F = VecTileM32<float, 32, 1>;
     using U = VecTileM32<uint32_t, 32, 1>;
-    H rounded, gamma;
-    F raw, source, sum, peer, pairs, total, mean, denom, rms, gf, unit, weighted;
+    H rounded;
+    F raw, source, sum, pairs, other_pair, total, mean, denom, rms, gf, unit, weighted;
     global_tensor<float, RowMajor<32, 1>> input(
         const_cast<float *>(args.reduced) + row * args.reduced_stride + pe * 32
     );
-    global_tensor<__bf16, RowMajor<32, 1>> weights(const_cast<__bf16 *>(args.gamma) + pe * 32);
     TLOAD(raw, input);
     TCVT(rounded, raw);
     TCVT(source, rounded);
@@ -113,14 +135,14 @@ inline __attribute__((always_inline)) void k_norm_rope_row(const KPostArgs &args
         TSHUF(shifted, sum, controls, 2ull | (4ull << 8));
         TADD(sum, sum, shifted);
     }
-    // All four PEs reach the same two instances with symmetric allocation
-    // histories. ISA requires Core4 readiness and read-old snapshot semantics;
-    // fixed-model enforcement is incomplete (I17), not a proven hardware fence.
-    // First (s0+s1)/(s2+s3), then their root: the full 128-leaf tree.
-    GMOV(peer, uint64_t(pe ^ 1), sum);
-    TADD(pairs, sum, peer);
-    GMOV(peer, uint64_t(pe ^ 2), pairs);
-    TADD(total, pairs, peer);
+    // Both levels use the same four partials. Each PE pairs with its XOR-1
+    // neighbor and then adds the pair rooted at its XOR-2 neighbor.
+    F partials[4];
+    dsv41::relay_core4(partials[0], partials[1], partials[2], partials[3], sum);
+    const int other = pe ^ 2;
+    TADD(pairs, sum, partials[pe ^ 1]);
+    TADD(other_pair, partials[other], partials[other ^ 1]);
+    TADD(total, pairs, other_pair);
 #ifdef DSV41_FRONTEND_DIAGNOSTICS
     if (args.norm_sum) {
         global_tensor<float, RowMajor<32, 1>> sum_debug(args.norm_sum + row * 128 + pe * 32);
@@ -130,8 +152,7 @@ inline __attribute__((always_inline)) void k_norm_rope_row(const KPostArgs &args
     TMULS(mean, total, 1.0f / 128);
     TADDS(denom, mean, args.epsilon);
     rms_detail::rsqrt_regbase(rms, denom);
-    TLOAD(gamma, weights);
-    TCVT(gf, gamma);
+    TCVT(gf, gamma.values[0]);
     TMUL(unit, source, rms);
     TMUL(weighted, unit, gf);
     TCVT(rounded, weighted);  // Required BF16 Norm boundary stays in Local tile.
@@ -185,13 +206,13 @@ k_postprocess(const KPostArgs &args, int pe, const Block &block, uint8_t *record
     SharedTile<A> left;
     global_tensor<__bf16, RowMajor<128, 128>> gh(args.hadamard_transpose);
     TLOAD<1>(left, gh);
+    Gamma gamma;
+    gamma.load(args, pe);
     for (int row = args.row_begin; row < args.row_end; ++row) {
-        k_norm_rope_row(args, row, pe);
+        k_norm_rope_row(args, row, pe, gamma);
         block.sync();
         // Each PE consumes its own Hadamard output and writes its own record
-        // piece. Later rows use disjoint GM rows. This boundary does not publish
-        // data to another PE; record publication is handled by the entry. GMOV
-        // readiness on the fixed model remains a separate I17 limitation.
+        // piece. Later rows use disjoint GM rows. The entry publishes the records.
         k_hadamard_row(args, row, pe, left, records, record_stride);
     }
 }
@@ -199,7 +220,7 @@ k_postprocess(const KPostArgs &args, int pe, const Block &block, uint8_t *record
 // PE0 owns all 128 Norm/RoPE channels. Keep the original adjacent FP32
 // tree and BF16 boundaries. Use the existing SRAM row and Shared TLOAD
 // handoff until canonical CUBE-to-Shared TMOV is supported by the locked
-// platform. No private model fix or cross-PE GMOV is required.
+// platform.
 using KLaneH = VecTileM32<__bf16, 32, 2, 32, 1>;
 using KLaneF = VecTileM32<float, 32, 1>;
 using KLaneU = VecTileM32<uint32_t, 32, 1>;
@@ -225,13 +246,10 @@ k_square_sum(const KPostArgs &args, int row, int quarter, KLaneH &rounded, KLane
 }
 
 inline __attribute__((always_inline)) void
-k_norm_rope_quarter(const KPostArgs &args, int row, int quarter, KLaneH &rounded, KLaneF &rms) {
-    KLaneH gamma;
+k_norm_rope_quarter(const KPostArgs &args, int row, int quarter, KLaneH &rounded, KLaneF &rms, Gamma &gamma) {
     KLaneF source, gf, unit, weighted;
-    global_tensor<__bf16, RowMajor<32, 1>> weights(const_cast<__bf16 *>(args.gamma) + quarter * 32);
     TCVT(source, rounded);
-    TLOAD(gamma, weights);
-    TCVT(gf, gamma);
+    TCVT(gf, gamma.values[quarter]);
     TMUL(unit, source, rms);
     TMUL(weighted, unit, gf);
     TCVT(rounded, weighted);
@@ -275,7 +293,7 @@ k_norm_rope_quarter(const KPostArgs &args, int row, int quarter, KLaneH &rounded
     TSTORE(rope_output, rounded);  // Four disjoint 64B stores form one 256B SRAM row.
 }
 
-inline __attribute__((always_inline)) void k_norm_rope_row(const KPostArgs &args, int row) {
+inline __attribute__((always_inline)) void k_norm_rope_row(const KPostArgs &args, int row, Gamma &gamma) {
     // PE0 retains four BF16 quarters; combine quarter sums in the fixed tree.
     KLaneH x0, x1, x2, x3;
     KLaneF s0, s1, s2, s3, p01, p23, total, mean, denom, rms;
@@ -296,10 +314,10 @@ inline __attribute__((always_inline)) void k_norm_rope_row(const KPostArgs &args
     TMULS(mean, total, 1.0f / 128);
     TADDS(denom, mean, args.epsilon);
     rms_detail::rsqrt_regbase(rms, denom);
-    k_norm_rope_quarter(args, row, 0, x0, rms);
-    k_norm_rope_quarter(args, row, 1, x1, rms);
-    k_norm_rope_quarter(args, row, 2, x2, rms);
-    k_norm_rope_quarter(args, row, 3, x3, rms);
+    k_norm_rope_quarter(args, row, 0, x0, rms, gamma);
+    k_norm_rope_quarter(args, row, 1, x1, rms, gamma);
+    k_norm_rope_quarter(args, row, 2, x2, rms, gamma);
+    k_norm_rope_quarter(args, row, 3, x3, rms, gamma);
 }
 
 template <class Block>
@@ -310,8 +328,10 @@ k_postprocess(const KPostArgs &args, int pe, const Block &block, uint8_t *record
     SharedTile<A> left;
     global_tensor<__bf16, RowMajor<128, 128>> gh(args.hadamard_transpose);
     TLOAD<1>(left, gh);
+    Gamma gamma;
+    gamma.load(args, pe);
     for (int row = args.row_begin; row < args.row_end; ++row) {
-        if (pe == 0) k_norm_rope_row(args, row);
+        if (pe == 0) k_norm_rope_row(args, row, gamma);
         // Publish PE0's four SRAM stores before the Shared TLOAD. On later rows
         // this also joins the previous row's readers before reusing Shared IDs.
         block.sync();
@@ -322,11 +342,13 @@ k_postprocess(const KPostArgs &args, int pe, const Block &block, uint8_t *record
 template <class Block>
 __attribute__((always_inline)) inline void
 k_postprocess_roped(const KPostArgs &args, int pe, const Block &block, uint8_t *records) {
+    Gamma gamma;
+    gamma.load(args, pe);
     for (int row = args.row_begin; row < args.row_end; ++row) {
 #ifdef DSV41_K_SINGLE_PE_SRAM
-        if (pe == 0) k_norm_rope_row(args, row);
+        if (pe == 0) k_norm_rope_row(args, row, gamma);
 #else
-        k_norm_rope_row(args, row, pe);
+        k_norm_rope_row(args, row, pe, gamma);
 #endif
         block.sync();  // Publish the quarters; retain the four-PE Norm rendezvous.
         k_quant_group32(

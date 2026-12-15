@@ -12,6 +12,27 @@
 import struct
 
 import numpy as np
+from simpler.task_interface import ArgDirection as D
+
+
+def check_registration(chip, *, chip_args, core_args):
+    assert chip.child_count == 1
+    for name, target, expected in (("Chip", chip, chip_args), ("Core", chip.child(0), core_args)):
+        assert target.sig_count == len(expected), (name, target.sig_count, len(expected))
+        for slot, direction in enumerate(expected):
+            actual = target.sig(slot)
+            assert actual == direction, (name, slot, actual, direction)
+
+
+def check_retrieval_registration(scan):
+    # Arena, Q, weights, split pages, key observations and scale observations.
+    block = [D.INOUT, D.IN, D.IN, D.IN, D.INOUT, D.INOUT]
+    peers = [D.IN] * 4
+    check_registration(
+        scan,
+        chip_args=block * 30 + peers + [D.SCALAR] * 3,
+        core_args=block[:4] + peers + block[4:] + [D.SCALAR],
+    )
 
 
 def read(worker, endpoint, dtype, shape):
@@ -58,43 +79,53 @@ def peer_routes(worker, binding, members):
     return evidence
 
 
-def directed_routes(worker, endpoints, published, write_offset, completion_offset, *, pes):
-    """Check executed directed writes and foreign-only inbox completion against actual owners."""
-    counts = dict(local_writes=0, foreign_writes=0, local_completion_skips=0, foreign_completions=0)
-    for owner, endpoint in enumerate(endpoints):
-        for completion, offset in ((False, write_offset), (True, completion_offset)):
-            span = endpoint.slice(offset, pes * len(endpoints) * 56)
-            raw = read(worker, span, "u1", (span.nbytes,)).tobytes()
-            for pe in range(pes):
-                for peer in range(len(endpoints)):
-                    record = struct.unpack_from("<5Q4I", raw, (pe * len(endpoints) + peer) * 56)
-                    if not any(record):
-                        continue
-                    source, target = (endpoints[peer], endpoint) if completion else (endpoint, endpoints[peer])
-                    base, extent, relative, address, size, source_device, source_core, device, core = record
-                    foreign = source.device_id != target.device_id
-                    assert (base, extent, source_device, source_core, device, core) == (
-                        target.address.base,
-                        target.nbytes,
-                        source.device_id,
-                        source.core,
-                        target.device_id,
-                        target.core,
-                    )
-                    assert relative <= extent and 128 <= extent - relative
-                    child = target.child if completion else source.child
-                    target_owner = owner if completion else peer
-                    expected = published(target_owner, child) if foreign else target.address.base
-                    assert address == expected + relative
-                    assert size == (0 if completion and not foreign else 128)
-                    key = (
-                        ("foreign_completions" if foreign else "local_completion_skips")
-                        if completion
-                        else ("foreign_writes" if foreign else "local_writes")
-                    )
-                    counts[key] += 1
-    assert all(counts.values()), counts
-    return counts
+ROUTE = np.dtype(
+    [
+        ("source_base", "<u8"),
+        ("extent", "<u8"),
+        ("relative", "<u8"),
+        ("address", "<u8"),
+        ("bytes", "<u8"),
+        ("source_device", "<u4"),
+        ("source_core", "<u4"),
+        ("consumer_device", "<u4"),
+        ("foreign", "<u4"),
+    ]
+)
+
+
+def compressor_routes(deployment, layout, offsets):
+    """Validate one read record per phase, PE and source against the physical endpoint table."""
+    from ...common.tensor_transfer import Endpoint  # noqa: PLC0415
+
+    table_bytes = 4 * 80 * ROUTE.itemsize
+    assert list(offsets) == [layout.OBS + i * table_bytes for i in range(len(offsets))]
+    tables = np.empty((len(offsets), 80, 4, 80), dtype=ROUTE)
+    for rank, address in enumerate(deployment.addresses):
+        child, core = deployment.placement[rank]
+        device = deployment.device_ids[child]
+        endpoint = Endpoint(address + layout.OBS, len(offsets) * table_bytes, child, core, device)
+        records = read(deployment.worker, endpoint, ROUTE, (len(offsets), 4, 80))
+        tables[:, rank] = records
+        for phase, pe, source in zip(*np.nonzero(records["bytes"]), strict=True):
+            record = records[phase, pe, source]
+            source_child, source_core = deployment.placement[source]
+            source_device = deployment.device_ids[source_child]
+            remote = source_device != device
+            sram = deployment.addresses[source]
+            base = deployment.binding.publications[source][child] if remote else sram
+            assert record["source_base"] == sram.base
+            assert record["source_core"] == source_core
+            assert record["source_device"] == source_device
+            assert record["consumer_device"] == device
+            assert bool(record["foreign"]) == remote
+            assert record["extent"] == layout.ARENA
+            assert int(record["relative"]) + int(record["bytes"]) <= layout.ARENA
+            assert record["address"] == base.base + int(record["relative"])
+    foreign = np.count_nonzero(tables["foreign"])
+    local = np.count_nonzero(tables["bytes"]) - foreign
+    assert local and foreign
+    return tables, dict(local_observations=local, foreign_observations=foreign)
 
 
 def check_groups(case, final_checks, groups, views, **kwargs):

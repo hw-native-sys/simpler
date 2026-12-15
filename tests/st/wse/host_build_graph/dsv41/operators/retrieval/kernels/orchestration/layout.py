@@ -15,16 +15,13 @@ def align(n):
 
 
 META = 0
+PREFIX = 256
 LOCAL_CANDIDATES = 320
-BLOCKS = 512
-
-
-def scores_offset(p):
-    return align(BLOCKS + 4 * p)
+SCORES = 512
 
 
 def work_offset(p):
-    return align(scores_offset(p) + max(16, p) * 8 * 2)
+    return align(SCORES + max(16, p) * 8 * 2)
 
 
 def select_work_offset(p):
@@ -45,10 +42,6 @@ def summary_offset(p, c):
 
 def received_offset(p, c, k, b):
     return align(summary_offset(p, c) + 4 * (2 + 2 * (k + b)))
-
-
-def prefix_offset(p, c, k, b):
-    return 256
 
 
 def selected_offset(p, c, k, b):

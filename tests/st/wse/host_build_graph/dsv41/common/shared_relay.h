@@ -12,11 +12,9 @@
 #include <pto/pto-inst.hpp>
 
 namespace dsv41 {
-// Core4 all-gather through shared tile registers. GMOV is going away, so each
-// PE publishes its local tile with one singleton TMOV and every PE reads the
-// four publications back. Mask bit (8 >> k) selects PE k: slot 0 therefore
-// carries PE0. A singleton publish does not wait; the four reads are the
-// rendezvous, and a PE returns only after all four members have published.
+// Each PE publishes its local tile with a singleton TMOV. Mask bit (8 >> k)
+// selects PE k for slot k. A PE completes all four reads only after all four
+// members have published.
 // The payload stays in shared tile registers and does not pass through SRAM.
 template <class Local>
 __attribute__((always_inline)) inline void
@@ -30,5 +28,15 @@ relay_core4(Local &from0, Local &from1, Local &from2, Local &from3, Local &local
     pto::TMOV(from1, s1);
     pto::TMOV(from2, s2);
     pto::TMOV(from3, s3);
+}
+
+// The compressor folds FP32 partials in increasing PE order.
+template <class Local>
+__attribute__((always_inline)) inline void sum_core4_ordered(Local &sum, Local &local) {
+    Local s0, s1, s2, s3, s01, s012;
+    relay_core4(s0, s1, s2, s3, local);
+    pto::TADD(s01, s0, s1);
+    pto::TADD(s012, s01, s2);
+    pto::TADD(sum, s012, s3);
 }
 }  // namespace dsv41

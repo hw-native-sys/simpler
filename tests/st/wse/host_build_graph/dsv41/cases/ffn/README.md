@@ -39,8 +39,8 @@ direction. An exact tie retains nearest-even rounding.
 
 Down computes 18 K128 panels, adding each panel's FP32 result to the
 preceding accumulator before converting the final sum to BF16.
-The resident chain combines the independently produced expert shards
-through entry 136.
+Each Down Core retains its full shard and packs the eight local tokens in
+order. Entry 136 combines those compact shards on the 80 hidden owners.
 
 ## Optional Recipes replay
 

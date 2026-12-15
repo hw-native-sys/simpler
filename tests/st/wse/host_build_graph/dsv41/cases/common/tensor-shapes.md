@@ -18,6 +18,16 @@ checks physical participants and paired kernel end and begin events across
 these boundaries. The event order describes the recorded execution.
 The deployment's explicit dependencies provide the ordering guarantee.
 
+## Retrieval scan and selection
+
+[C1](../c1_retrieval/tensor-shapes.md) and [C2](../c2_retrieval/tensor-shapes.md)
+use the same [Retrieval operator](../../operators/retrieval/kernels/orchestration/deploy.py).
+Three packed words per Device map the 30 logical blocks to physical Cores.
+Both the launch placement and the 15-Core synchronization groups use this map.
+Each stripe stores 16 U32 byte offsets at `PREFIX = 256` in its SRAM workspace.
+The root uses adjacent offsets to determine each of the 15 summary widths
+for `gather_rows`. The next field begins at byte 320.
+
 ## Standalone operators
 
 - [c1_compressor](../c1_compressor/tensor-shapes.md)
@@ -92,9 +102,12 @@ through `--predecessor` and checks the report, revision and archive digest.
 Without this option, L24 uses the verified native L20 run under
 `DSV41_RUN_ROOT`. The WSE cases require no vendor replay packages.
 
-Platform `47694ec5` divides every gather span of length `n` among the four PEs.
-PE `p` copies the half-open range `[n*p//4, n*(p+1)//4)`. Empty slices keep
-the same group barriers. Native copies use bounded 1×128 RowMajor byte tiles.
+For a segment table supplied by the Host, PE `p` copies the half-open byte
+range `[n*p//4, n*(p+1)//4)` of each segment of length `n`. For regular
+compressor layouts, `gather_segments` generates whole segments in PE order.
+PE `p` handles segment indices `p, p+4, ...` so it can consume its own column
+stripe. Empty slices and ranks without output participate in the same group
+barriers. Native copies use 1×128 M16 byte tiles with a dynamic valid column count and RowMajor memory views.
 The per-PE route records in the [window cache case](../window_cache/tensor-shapes.md)
 cover the 32-byte slices of each aligned 128-byte payload. Same-Device
 reads resolve to peer SRAM. Remote reads consume an earlier shared-GM

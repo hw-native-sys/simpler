@@ -7,14 +7,18 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-from tests.st.wse.host_build_graph.dsv41.operators.c1_retrieval.kernels.orchestration.deploy import deploy
-from tests.st.wse.host_build_graph.dsv41.operators.c1_retrieval.program import build_program
+from functools import partial
+
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import RetrievalMode
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import deploy as deploy_scan
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import build_program
 
 from . import golden
 
 __all__ = ["INTERFACE_VERSION", "build_program", "cases", "deploy", "example", "final_checks"]
 
 INTERFACE_VERSION = 2
+deploy = partial(deploy_scan, mode=RetrievalMode.C1)
 cases = ("fixed_batch", "history_513", "candidate_capacity", "history_128k")
 
 

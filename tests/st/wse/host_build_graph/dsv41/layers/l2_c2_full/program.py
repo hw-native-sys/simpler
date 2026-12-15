@@ -14,7 +14,7 @@ from pathlib import Path
 from ...common import tensor_transfer
 from ...common.indexer_build import add_qw
 from ...operators.c2_compressor import program as compressor
-from ...operators.c2_retrieval import program as retrieval
+from ...operators.retrieval import program as retrieval
 from ...operators.sparse_attn import program as attention
 from ..l0_swa import program as backbone
 from .kernels.orchestration.deploy import deploy, resident_outputs

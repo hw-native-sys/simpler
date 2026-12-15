@@ -272,7 +272,7 @@ def deploy(
                 f"L{source}.combine_expert_residual",
                 f"L{target}.input_window",
             )
-    full_scan = "L20.c1_retrieval_scan_and_select"
+    full_scan = "L20.retrieval_scan_and_select"
     pool_scan = "L24.scan_and_select"
     trace_handoff(
         binding.handoffs,

@@ -17,6 +17,7 @@ from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from .....common import host_binding, peer_binding, tensor_transfer
 from .....common.c1_cache import cache_slots
 from .....common.deployment import require_die
+from .....common.exchange import native as exchange
 from .....common.host_binding import encode_bf16, resident_dependencies
 from . import layout as L
 
@@ -41,7 +42,7 @@ def _bind_hidden(images, offset, values, *, weight=False):
     for rank, image in enumerate(images):
         shard = np.asarray(values)[:, rank * 64 : (rank + 1) * 64]
         payload = encode_bf16(shard.T if weight else shard)
-        image[offset : offset + len(payload)] = payload
+        image[offset] = payload
 
 
 def _batch_binding(source, query=None):
@@ -105,7 +106,6 @@ def _native(worker, images, members, devices, global_offset, arena_offset, *, ba
         tensor_transfer.Endpoint(address, L.ARENA, child, core, devices[child])
         for address, (child, core) in zip(addresses, placement, strict=True)
     ]
-    observations = {rank: source.slice(L.OBS, 4 * 80 * 56) for rank, source in enumerate(sources)}
     binding = peer_binding.prepare_peers(
         worker,
         sources,
@@ -113,10 +113,15 @@ def _native(worker, images, members, devices, global_offset, arena_offset, *, ba
         consumer_devices=devices,
         global_offset=global_offset,
         device_ids=devices,
-        observations=observations,
     )
+    # Scratch is overwritten by the kernel. Only route observations and counters
+    # require a clean initial state.
     for address, image in zip(addresses, images, strict=True):
-        _upload(worker, address, bytes(image))
+        for offset, payload in image.items():
+            if offset + len(payload) > L.OBS:
+                raise ValueError("compressor input exceeds the private data region")
+            _upload(worker, address + offset, payload)
+        _upload(worker, address + L.OBS, bytes(L.ARENA - L.OBS))
     transport = binding.transport
     return memories, placement, ranks, addresses, transport, binding
 
@@ -124,7 +129,6 @@ def _native(worker, images, members, devices, global_offset, arena_offset, *, ba
 @dataclass
 class Deployment:
     worker: object
-    images: list
     device_ids: tuple
     placement: list
     ranks: list
@@ -195,27 +199,31 @@ class Deployment:
     def _resident(self, memories, *, build_dir, pto_isa_root):
         cursor = self.binding.next_global_offset + 64
         for batch, binding in enumerate(self.metadata["batch_bindings"]):
-            edges = []
+            if not binding["shards"]:
+                continue
             addresses = self.addresses
             offset = L.X if batch == 0 else L.FOLLOWING
-            for rank, shard in enumerate(binding["shards"]):
-                endpoint = shard["endpoint"]
-                stride = shard.get("row_stride_bytes", 128)
-                child, core = self.placement[rank]
-                target = tensor_transfer.Endpoint(addresses[rank] + offset, 1024, child, core, self.device_ids[child])
-                for row in range(8):
-                    edges.append(tensor_transfer.Edge(endpoint.slice(row * stride, 128), target.slice(row * 128, 128)))
-            if edges:
-                binding["transfer"] = tensor_transfer.prepare(
-                    self.worker, edges, memories, global_offset=cursor, device_ids=self.device_ids
-                )
-                cursor = binding["transfer"].next_global_offset
+            targets = [
+                tensor_transfer.Endpoint(address + offset, 1024, child, core, self.device_ids[child])
+                for address, (child, core) in zip(addresses, self.placement, strict=True)
+            ]
+            binding["transfer"] = exchange.prepare_strided_rows(
+                self.worker,
+                [(shard["endpoint"], shard.get("row_stride_bytes", 128)) for shard in binding["shards"]],
+                targets,
+                memories,
+                rows=8,
+                width=128,
+                global_offset=cursor,
+                device_ids=self.device_ids,
+            )
+            cursor = binding["transfer"].next_global_offset
         plans = tuple(binding["transfer"] for binding in self.metadata["batch_bindings"])
         self.metadata["batch_transfers"] = plans
         self.metadata["next_global_offset"] = cursor
         self.transfers = next((plan for plan in plans if plan is not None), None)
         if self.transfers is not None:
-            self.transfer_program = tensor_transfer.build(build_dir=build_dir, pto_isa_root=pto_isa_root)
+            self.transfer_program = exchange.build(build_dir=build_dir, pto_isa_root=pto_isa_root)
 
     def launch(self, entry, *, config=None, consumers=()):
         if self.metadata.get("completion") is not None:
@@ -237,7 +245,7 @@ class Deployment:
                 if transfer is not None:
                     previous = transfer.launch(orch, handles, config, dependencies=previous)
                 opts = (self.options["start"], self.options["main"], batch, batch + 1 == self.options["batches"])
-                for phase in range(4):
+                for phase in range(4 if batch + 1 == self.options["batches"] else 3):
                     previous = (self._phase(orch, entry, config, phase, opts, previous),)
 
         completion = self.worker.submit(orchestration)
@@ -266,10 +274,12 @@ def _bind_main_writeback(images, inputs, batches, members):
     pages = np.asarray(cache["table"], "<u4").ravel()
     if pages.nbytes > L.MAIN - L.PAGES:
         raise ValueError("main page table exceeds arena")
-    for rank, image in enumerate(images):
-        image[L.PAGES : L.PAGES + pages.nbytes] = pages.tobytes()
-        image[L.ROTATION : L.ROTATION + rotation.nbytes] = rotation.tobytes()
-        image[L.MAIN : L.MAIN + 16] = np.asarray(
+    for rank, image in enumerate(images[:4]):
+        image[L.PAGES] = pages.tobytes()
+        for row in range(rank, rows, 4):
+            offset = L.ROTATION + row * 256
+            image[offset] = rotation[row].tobytes()
+        image[L.MAIN] = np.asarray(
             [
                 pool["addresses"][next(owner for owner in pool["owners"] if owner % 4 == members[rank] % 4)].base,
                 pool["shape"][0],
@@ -305,16 +315,16 @@ def prepare(
             if binding["shards"]
         }
     )
-    images = [bytearray(L.ARENA) for _ in range(80)]
+    images = [{} for _ in range(80)]
     for batch, binding in enumerate(batch_bindings):
         if not binding["shards"]:
             _bind_hidden(images, L.X if batch == 0 else L.FOLLOWING, binding["source"])
     _bind_hidden(images, L.WK, inputs["wk"], weight=True)
     _bind_hidden(images, L.WG, inputs["wg"], weight=True)
-    for image in images:
-        image[L.GAMMA : L.GAMMA + 2048] = np.asarray(inputs["gamma"], "<f4").tobytes()
+    for image in images[:4]:
+        image[L.GAMMA] = np.asarray(inputs["gamma"], "<f4").reshape(512).tobytes()
     if inputs["start"] & 1:
-        images[0][L.CARRY : L.CARRY + 4096] = np.asarray(inputs["state"], "<f4").tobytes()
+        images[0][L.CARRY] = np.asarray(inputs["state"], "<f4").reshape(2, 512).tobytes()
     if "main_cache" in inputs:
         _bind_main_writeback(images, inputs, batch_bindings, members)
     memories, placement, ranks, addresses, transport, binding = _native(
@@ -329,7 +339,6 @@ def prepare(
     )
     result = Deployment(
         worker,
-        images,
         tuple(device_ids),
         placement,
         ranks,
