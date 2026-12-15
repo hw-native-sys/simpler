@@ -12,8 +12,8 @@
 from simpler.worker import RunHandle
 
 from .....common.deployment import require_die as require_native_die
+from .....common.sparse_attn.fetch import fetch_attention
 from .....common.tensor_transfer import Endpoint
-from .....operators.c1_reuse_fa.kernels.orchestration.deploy import bind_resident as reuse
 from ....l0_swa.program import create_binding, input_window, output_ffn
 
 CORES = 120
@@ -104,7 +104,7 @@ def deploy(  # noqa: PLR0912
     for name in ("pool_binding", "pool_slots", "page_bindings", "page_count"):
         if name in incoming:
             sparse[name] = incoming[name]
-    attention = reuse(
+    attention = fetch_attention(
         worker,
         sparse,
         device_ids=device_ids,

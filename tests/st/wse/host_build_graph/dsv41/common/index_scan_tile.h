@@ -17,10 +17,24 @@ namespace index_scan_tile {
 using BF = __bf16;
 using Scratch = qli_topk_cooperative::Scratch<16384>;
 static_assert(sizeof(Scratch) <= 208 * 1024);
+
+// local_selection truncates only the last block. A candidate row may list the
+// partial block anywhere, so exchange it with the stripe's last ID before QK.
+inline unsigned candidate_id(const uint32_t *ids, unsigned index, unsigned first, unsigned end, unsigned visible) {
+    const unsigned id = ids[index];
+    if (visible % 8 == 0) return id;
+    const unsigned tail = visible / 8;
+    if (id == tail) return ids[end - 1];
+    if (index == end - 1)
+        for (unsigned i = first; i < index; ++i)
+            if (ids[i] == tail) return tail;
+    return id;
+}
+
 inline void score_stripe(
     unsigned first, unsigned end, unsigned pages, unsigned pe, const uint32_t *split_pages, uint8_t *work,
     uint8_t *query, const BF *weight, BF *score_data, const peer::Group &keys, const peer::Group &scales_group,
-    const wse::BlockGroup &block
+    const wse::BlockGroup &block, unsigned visible, const uint32_t *cand_pool, int32_t *ids
 ) {
     if (first == end) return;
     dsv41_qli_topk::QueryTile q;
@@ -30,7 +44,13 @@ inline void score_stripe(
     for (unsigned offset = first; offset < end; offset += 16) {
         for (unsigned j = pe; j < 16; j += 4) {
             if (offset + j < end) {
-                const unsigned id = offset + j;
+                const unsigned index = offset + j;
+                const unsigned id = cand_pool ? candidate_id(cand_pool + 1, index, first, end, visible) : index;
+                if (cand_pool) {
+                    if (id >= (visible + 7) / 8 || id / 16 >= pages) __builtin_trap();
+                    for (unsigned k = 0; k < 8; ++k)
+                        ids[8 * (index - first) + k] = 8 * id + k;
+                }
                 unsigned page = split_pages[id / 16];
                 if (page >= pages) __builtin_trap();
                 unsigned row = 16 * page + id % 16;
@@ -62,11 +82,12 @@ inline void score_stripe(
 
 inline void local_selection(
     unsigned first, unsigned blocks, unsigned positions, unsigned local_k, unsigned local_b, unsigned pe,
-    int32_t *packet, Scratch *scratch, BF *score_data, BF *compact_scores, const wse::BlockGroup &block
+    int32_t *packet, Scratch *scratch, BF *score_data, BF *compact_scores, const wse::BlockGroup &block,
+    const int32_t *indices
 ) {
-    // Logical IDs are contiguous within a stripe even when cache pages are remapped.
+    // Full scans use contiguous logical IDs. Candidate scans supply the original global positions.
     int n = qli_topk_cooperative::select<true, false>(
-        reinterpret_cast<BF *>(packet + 2 + local_k), packet + 2, score_data, nullptr, positions, local_k, 8 * first,
+        reinterpret_cast<BF *>(packet + 2 + local_k), packet + 2, score_data, indices, positions, local_k, 8 * first,
         *scratch, pe, block
     );
     if (pe == 0) packet[0] = n;
@@ -123,13 +144,22 @@ run(unsigned visible, unsigned pages, unsigned local_k, unsigned local_b, unsign
     uint32_t *split_pages, uint8_t *work, uint8_t *query, const BF *weight, BF *score_data, int32_t *packet,
     Scratch *scratch, int32_t *ids, BF *compact_scores, uint32_t *prefix, int32_t *received, int32_t *selected,
     int32_t *block_output, const peer::Group &keys, const peer::Group &scales, const peer::Group &lane,
-    const wse::BlockGroup &block, bool cutoff_last) {
-    const unsigned blocks = (visible + 7) / 8;
+    const wse::BlockGroup &block, bool cutoff_last, const uint32_t *cand_pool) {
+    const unsigned visible_blocks = (visible + 7) / 8;
+    const unsigned blocks = cand_pool ? cand_pool[0] : visible_blocks;
+    if (cand_pool && (blocks > 2048 || blocks > visible_blocks)) __builtin_trap();
     const unsigned first = blocks * stripe / 15, end = blocks * (stripe + 1) / 15;
-    const unsigned positions = (end == blocks ? visible : 8 * end) - 8 * first;
-    score_stripe(first, end, pages, pe, split_pages, work, query, weight, score_data, keys, scales, block);
+    score_stripe(
+        first, end, pages, pe, split_pages, work, query, weight, score_data, keys, scales, block, visible, cand_pool,
+        ids
+    );
+    unsigned positions = 8 * (end - first);
+    // The last block can be partial even in a non-final candidate stripe.
+    if (positions && (cand_pool ? unsigned(ids[positions - 1]) >= visible : 8 * end > visible))
+        positions -= 8 - visible % 8;
     local_selection(
-        first, end - first, positions, local_k, local_b, pe, packet, scratch, score_data, compact_scores, block
+        first, end - first, positions, local_k, local_b, pe, packet, scratch, score_data, compact_scores, block,
+        cand_pool ? ids : nullptr
     );
     exchange::gather_rows(
         lane, pe, 1, prefix, reinterpret_cast<uint8_t *>(packet), reinterpret_cast<uint8_t *>(received), 0

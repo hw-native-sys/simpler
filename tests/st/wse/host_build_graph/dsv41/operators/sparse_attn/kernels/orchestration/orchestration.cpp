@@ -8,21 +8,22 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "orchestration_api.h"
+#include "../../../../common/core_placement.h"
 #include "layout.h"
 #include <vector>
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = 20 * sparse_attn_layout::FIELDS};
+    return {.expected_arg_count = 20 * sparse_attn_layout::FIELDS + 2};
 }
 static void launch_attention(const ChipTaskArgs &args, unsigned entry) {
     using namespace sparse_attn_layout;
     const auto device = rt_wse_device_id();
+    const dsv41::CoreList cores(args, 0);
     for (unsigned group = 0; group < 4; ++group) {
         std::vector<wse::GroupMember> members;
         for (unsigned lane = 0; lane < 5; ++lane)
             for (unsigned pe = 0; pe < 4; ++pe)
-                members.push_back({device, 6 * lane + 3 * (group / 2) + group % 2, pe});
+                members.push_back({device, cores.core_at(5 * group + lane), pe});
         rt_define_wse_group(group, members);
     }
     std::vector<CoreTaskArgs> blocks(20);
@@ -40,7 +41,7 @@ static void launch_attention(const ChipTaskArgs &args, unsigned entry) {
                 const auto &workspace = args.tensor((5 * group + rank) * FIELDS).ref();
                 blocks[index].add_scalar(workspace.buffer.addr + workspace.start_offset);
             }
-            launch.placement.emplace_back(6 * lane + 3 * (group / 2) + group % 2);
+            launch.placement.emplace_back(cores.core_at(index));
             launch.block_args.push_back(&blocks[index]);
         }
     }

@@ -49,7 +49,7 @@ static inline float expand(uint16_t b) { return __builtin_bit_cast(float, uint32
 // BF16 rows into the per-core kv_block because decoded Vec tiles cannot be
 // used directly as a Shared QK-B or Local PV-V operand; each PE decodes its
 // disjoint 32-key slice and block.sync() publishes the block before QK/PV.
-template <class dtype, int HeadDim, bool OnlineSoftmax = false>
+template <class dtype, int HeadDim>
 void sparse_attn_partial_matmul(
     float *local_stat, float *all_stats, float *out_num, dtype *q, const uint8_t *window_pool,
     const uint8_t *cache_pool, const int *positions, int count, int mode, dtype *kv_block, float *sink,
@@ -59,9 +59,7 @@ void sparse_attn_partial_matmul(
     static_assert(HeadDim > 0 && HeadDim % 64 == 0, "HeadDim must be a multiple of 64");
     constexpr int kHeads = 16, kKeysPerBlock = 128, kDimsPerBlock = 64;
     constexpr int kDimBlocks = HeadDim / kDimsPerBlock;
-    // Match the C1 Recipes Cube reduction: round each K16 dot to FP32
-    // before accumulating it. PV still consumes 128 keys and emits D64 tiles.
-    constexpr int kQkColumns = OnlineSoftmax ? 16 : kDimsPerBlock;
+    constexpr int kQkColumns = 16;
     constexpr int kWindowRecord = HeadDim + (HeadDim / 32) * 2;
     constexpr int kCacheRecord = HeadDim / 2 + (HeadDim / 16) * 2;
 
@@ -225,56 +223,42 @@ void sparse_attn_partial_matmul(
     for (unsigned r = 0; r < 8; ++r)
         local_stat[8 * pe + r] = reduce_stage[r * kKeysPerBlock];
     gather_stats();
-    // C1 reuse rounds exp(score - prefix_peak) before PV. The other
-    // attention paths round the fully normalized probability instead.
+    // Each lane rounds weights relative to the peak through its own rank, including the sink.
     alignas(128) float peak[kHeads] = {};
     alignas(128) float final_peak[kHeads] = {};
     gmHeadStats sink_mem(sink);
     HeadStats maximum;
-    if constexpr (OnlineSoftmax) {
-        TLOAD(maximum, sink_mem);
-    } else {
-        TEXPANDS(maximum, -__builtin_inff());
-    }
+    TLOAD(maximum, sink_mem);
     for (unsigned rank = 0; rank < 5; ++rank) {
         HeadStats values;
         load_rank_stats(values, rank);
         TMAX(maximum, maximum, values);
-        if constexpr (OnlineSoftmax) {
-            if (rank == groups[pe].lane.rank()) {
-                gmHeadStats prefix_mem(peak);
-                TSTORE(prefix_mem, maximum);
-            }
+        if (rank == groups[pe].lane.rank()) {
+            gmHeadStats prefix_mem(peak);
+            TSTORE(prefix_mem, maximum);
         }
     }
-    // An empty window/cache has only the sink in its denominator.
-    HeadStats sink_values;
-    TLOAD(sink_values, sink_mem);
-    const auto empty = TCMPS<CmpMode::EQ>(maximum, -__builtin_inff());
-    TSEL(maximum, empty, sink_values, maximum);
     gmHeadStats final_peak_mem(final_peak);
     TSTORE(final_peak_mem, maximum);
     tileMax peak_tile, scale;
-    gmRow peak_mem(OnlineSoftmax ? peak : final_peak);
+    gmRow peak_mem(peak);
     TLOAD(peak_tile, peak_mem);
     TROWEXPANDSUB(scores, scores, peak_tile);
     TEXP(scores, scores);
     TROWSUM(reduce, scores);
     TSTORE(gReduce, reduce);
     alignas(128) float correction[kHeads];
-    if constexpr (OnlineSoftmax) {
-        // Rescale each lane's mass and numerator into the final peak's units.
-        gmExpRow correction_mem(correction);
-        for (unsigned r = 0; r < kHeads; ++r)
-            correction[r] = peak[r] - final_peak[r];
-        ExpRow relative_peak;
-        TLOAD(relative_peak, correction_mem);
-        TEXP(relative_peak, relative_peak);
-        TSTORE(correction_mem, relative_peak);
-    }
+    // Rescale each lane's mass and numerator into the final peak's units.
+    gmExpRow correction_mem(correction);
+    for (unsigned r = 0; r < kHeads; ++r)
+        correction[r] = peak[r] - final_peak[r];
+    ExpRow relative_peak;
+    TLOAD(relative_peak, correction_mem);
+    TEXP(relative_peak, relative_peak);
+    TSTORE(correction_mem, relative_peak);
     for (unsigned r = 0; r < 8; ++r) {
         float mass = reduce_stage[r * kKeysPerBlock];
-        if constexpr (OnlineSoftmax) mass *= correction[r];
+        mass *= correction[r];
         local_stat[8 * pe + r] = mass;
     }
     gather_stats();
@@ -297,14 +281,11 @@ void sparse_attn_partial_matmul(
     TLOAD(denominator, sink_mass_mem);
     TADD(denominator, denominator, sum);
     TSTORE(sink_mass_mem, denominator);
-    if constexpr (OnlineSoftmax) {
-        // Preserve scalar SRAM publication for the peer PEs in the merge.
-        for (unsigned r = 0; r < 8; ++r)
-            local_stat[8 * pe + r] = row_stage[r];
-    }
-    gmRow scale_mem(OnlineSoftmax ? correction : row_stage);
+    // Preserve scalar SRAM publication for the peer PEs in the merge.
+    for (unsigned r = 0; r < 8; ++r)
+        local_stat[8 * pe + r] = row_stage[r];
+    gmRow scale_mem(correction);
     TLOAD(scale, scale_mem);
-    if constexpr (!OnlineSoftmax) TROWEXPANDDIV(scores, scores, scale);
     tileP probability;
     TCVT(probability, scores);
 #pragma clang loop unroll(full)
@@ -315,13 +296,9 @@ void sparse_attn_partial_matmul(
         TLOAD(tv, gv);
         tileO pv;
         TMATMUL(pv, probability, tv);
-        if constexpr (OnlineSoftmax) {
-            tileO weighted;
-            TROWEXPANDMUL(weighted, pv, scale);
-            TSTORE(view, weighted);
-        } else {
-            TSTORE(view, pv);
-        }
+        tileO weighted;
+        TROWEXPANDMUL(weighted, pv, scale);
+        TSTORE(view, weighted);
     }
 }
 }  // namespace sparse_attn_op

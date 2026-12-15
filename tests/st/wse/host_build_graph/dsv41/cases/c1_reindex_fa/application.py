@@ -23,7 +23,7 @@ def example(case, run, compare):
     actual = run(dict(inputs, observe_selection_fa=observe_selection))
     if observe_selection:
         scores = golden.compute_scores(golden.logical_inputs(inputs))
-        rows = headers([ordered_ids(values, positions, 512, threshold_last=True) for values, positions in scores], 512)
+        rows = headers([ordered_ids(values, positions, 512) for values, positions in scores], 512)
         # The runner assembles the 80 receiver views in logical block order.
         token_by_block = {block: half // 2 for half, group in enumerate(FA_GROUPS) for block in group}
         compare(actual["selection_fa"], rows[[token_by_block[b] for b in sorted(token_by_block)]])

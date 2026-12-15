@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 from simpler.task_interface import CallConfig
 
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import verify_full_scan
 from tests.st.wse.host_build_graph.dsv41.common import c1_cache, indexer_qw, tensor_transfer
 from tests.st.wse.host_build_graph.dsv41.common.deployment import require_die
 from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
@@ -140,7 +141,7 @@ def _scan(worker, query, programs, work, memories, main, index, start, config, s
     report = dict(
         q=[plan.verify(worker) for plan in projection.q_binding.gathers],
         delivery=delivery.verify(worker),
-        retrieval=consumer.verify(worker),
+        retrieval=verify_full_scan(worker, consumer),
     )
     return outputs, report
 

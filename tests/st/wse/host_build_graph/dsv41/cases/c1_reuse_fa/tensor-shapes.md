@@ -28,6 +28,6 @@ The following device final-state view is for `fixed_batch`. Shapes include the c
 | ------------------ | ------------------------ | ----- | -------------- |
 | `attention` | `[32, 512]` | bf16 | 0–1,3–4,30–31,33–34,60–61,63–64,90–91,93–94 |
 
-[Physical coordinates, data types and address lookup](../common/tensor-shapes.md#coordinates-encoding-and-runtime-addresses) · [Deployment](../../operators/c1_reuse_fa/kernels/orchestration/deploy.py)
+[Physical coordinates, data types and address lookup](../common/tensor-shapes.md#coordinates-encoding-and-runtime-addresses) · [Deployment](../../common/sparse_attn/fetch.py)
 
 C1 reuse uses the same Cube QK dot product in K16 panels, accumulating each panel in FP32. After the FP32 block numerators are gathered and summed, the root divides by the FP32 denominator once before casting the FA output to BF16.

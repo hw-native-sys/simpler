@@ -70,7 +70,6 @@ def run_with_worker(worker, case, work, *, built=None, config=None, pto_isa_root
         gate=binding.stages["gate"].verify(worker),
         ffn=binding.stages["ffn"].verify(worker),
     )
-    routes["reindex"] = binding.stages["reindex"].verify(worker)
     verify_c1_fetch(binding, 24, actual["selected_positions"], inputs.incoming["pool"], inputs.incoming["table"])
     evidence = dict(
         case=case,

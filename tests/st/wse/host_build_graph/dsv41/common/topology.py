@@ -13,6 +13,23 @@ RETICLES = 4
 ROWS = 5
 COLUMNS = 6
 CORES = RETICLES * ROWS * COLUMNS
+CORES_PER_DEVICE = ROWS * COLUMNS
+
+
+def scope_placement(scope_owners=None):
+    """Map logical die owners to physical owners without crossing a Device boundary."""
+    if scope_owners is None:
+        return tuple(range(CORES))
+    owners = tuple(scope_owners)
+    if (
+        len(owners) != CORES
+        or any(
+            type(core) is not int or core // CORES_PER_DEVICE != i // CORES_PER_DEVICE for i, core in enumerate(owners)
+        )
+        or len(set(owners)) != CORES
+    ):
+        raise ValueError("scope_owners requires a permutation of the 30 Cores within each Device")
+    return owners
 
 
 def core_id(reticle, row, column):

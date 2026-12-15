@@ -16,15 +16,21 @@ from ...operators.ffn import program as ffn_program
 from ...operators.gate import program as gate_program
 from ...operators.hc_ffn import program as hc_program
 from ...operators.mla_prolog import program as mla_program
-from ...operators.swa import program as swa_program
+from ...operators.sparse_attn import program as attention
 from ...operators.wo_input import program as input_program
 from ...operators.wo_projection import program as projection_program
 from .kernels.orchestration.deploy import create_binding, deploy, input_window, output_ffn
 
-__all__ = ["build", "create_binding", "deploy", "input_window", "output_ffn"]
+__all__ = ["build", "build_backbone", "create_binding", "deploy", "input_window", "output_ffn"]
 
 
-def build(
+def build(platform="wsesim", *, build_dir, pto_isa_root=None, **kwargs):
+    programs = build_backbone(platform, build_dir=build_dir, pto_isa_root=pto_isa_root, **kwargs)
+    programs["swa"] = attention.build_program(Path(build_dir) / "swa", pto_isa_root=pto_isa_root)
+    return programs
+
+
+def build_backbone(
     platform="wsesim",
     *,
     build_dir,
@@ -47,7 +53,6 @@ def build(
         ("ffn", ffn_program, {"recipes_bf16": recipes_bf16, "compensated_projection": compensated_projection}),
     ):
         programs[name] = module.build(platform, build_dir=root / name, pto_isa_root=pto_isa_root, **flags)
-    programs["swa"] = swa_program.build_program(root / "swa", pto_isa_root=pto_isa_root)
     if publish_layer_output:
         programs["combine"] = ffn_program.build_combine(platform, build_dir=root / "combine", pto_isa_root=pto_isa_root)
     return programs

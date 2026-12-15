@@ -20,6 +20,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.c1_candidate_capacity import appl
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
     check_groups,
     check_retrieval_registration,
+    verify_full_scan,
 )
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache, bind_main_cache
 from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS
@@ -124,7 +125,7 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
                     deployment.launch(orch, handles, config)
 
                 worker.submit(launch).wait(timeout=2400)
-                evidence.append(deployment.verify(worker))
+                evidence.append(verify_full_scan(worker, deployment))
                 for name, endpoints in deployment.output_addresses.items():
                     if not endpoints or (name == "scan_scores" and not inputs.get("observe_scores")):
                         continue

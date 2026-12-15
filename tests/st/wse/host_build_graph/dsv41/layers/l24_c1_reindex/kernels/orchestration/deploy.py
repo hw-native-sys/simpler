@@ -14,8 +14,9 @@ from simpler.worker import RunHandle
 from .....common.deployment import LI_GROUPS
 from .....common.deployment import require_die as require_native_die
 from .....common.indexer_qw import linked_inputs, make_qw_inputs, require_index_cache_basis, scan_inputs
+from .....common.sparse_attn.fetch import fetch_attention
 from .....common.tensor_transfer import Endpoint
-from .....operators.c1_reindex_fa.kernels.orchestration.deploy import bind_resident as reindex
+from .....operators.retrieval.kernels.orchestration.deploy import RetrievalMode, bind_scan, plan_scan
 from ....index_project import project, projection_inputs
 from ....l0_swa.kernels.orchestration.deploy import index_projection
 from ....l0_swa.program import create_binding, input_window, output_ffn
@@ -26,6 +27,25 @@ MIB = 1024 * 1024
 
 def require_die(worker, device_ids=(0, 1, 2, 3)):
     return require_native_die(worker, device_ids)
+
+
+def bind_indexed_attention(worker, inputs, *, device_ids, workspace_offset=0, global_offset=0):
+    """Check both SRAM layouts before uploading either stage's inputs."""
+    plan = plan_scan(
+        worker, inputs, mode=RetrievalMode.C1, device_ids=device_ids, workspace_offset=workspace_offset + 4 * MIB
+    )
+    attention = fetch_attention(
+        worker,
+        inputs,
+        plan.selection_fa,
+        device_ids=device_ids,
+        workspace_offset=workspace_offset,
+        global_offset=global_offset,
+        extra_live=plan.live,
+        extra_writes=plan.writes,
+    )
+    scan = bind_scan(worker, plan, global_offset=attention.next_global_offset)
+    return scan, attention
 
 
 def deploy(  # noqa: PLR0912
@@ -43,7 +63,7 @@ def deploy(  # noqa: PLR0912
     inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
     incoming = inputs["incoming"]
     require_index_cache_basis(incoming.get("index_cache_basis"), inputs["options"])
-    resident_fields = ("pool_binding", "combined_sources", "cand_pool", "page_bindings")
+    resident_fields = ("pool_binding", "index_cache", "cand_pool", "page_bindings")
     completion = incoming.get("completion")
     if any(name in incoming for name in resident_fields) and not isinstance(completion, RunHandle):
         raise ValueError("resident layer predecessors require their actual native whole-run completion")
@@ -88,7 +108,6 @@ def deploy(  # noqa: PLR0912
         linked_inputs(index_projection(inputs), projection_inputs(cache, binding.completion), inputs["options"]), CORES
     )
     index = project(binding, operands)
-    scan = scan_inputs(binding, index, built=binding.built["index_project"])
     opts = inputs["options"]
     sparse = dict(
         inputs["attention"],
@@ -98,7 +117,6 @@ def deploy(  # noqa: PLR0912
         history=inputs["index"]["history"],
         pool=incoming["pool"],
         table=incoming["table"],
-        combined_pages=incoming["combined_pages"],
     )
     for token in range(8):
         for half in range(2):
@@ -107,33 +125,42 @@ def deploy(  # noqa: PLR0912
                 sparse["cache_bindings"][token, half, lane] = dict(
                     query=cache.outputs["query"][owner], window=cache.outputs["window"][owner], query_compact=True
                 )
-    sparse.update(scan)
-    if "combined_sources" in incoming:
-        sparse["combined_sources"] = incoming["combined_sources"]
+    sparse.update(scan_inputs(binding, index, built=binding.built["index_project"]))
+    if "index_cache" in incoming:
+        sparse.update(index_cache=incoming["index_cache"], cand_pool=incoming["cand_pool"])
     else:
-        sparse["combined"] = incoming["combined"]
-    if "cand_pool" in incoming:
-        sparse["cand_pool"] = incoming["cand_pool"]
-    else:
-        sparse["blocks"] = [row[:n] for row, n in zip(incoming["candidates"], incoming["lengths"], strict=True)]
+        sparse["read_only_cache"] = incoming["read_only_cache"]
+        sparse["cand_pool"] = [row[:n] for row, n in zip(incoming["candidates"], incoming["lengths"], strict=True)]
     for name in ("pool_binding", "pool_slots", "page_bindings", "page_count"):
         if name in incoming:
             sparse[name] = incoming[name]
-    attention = reindex(
+    scan, attention = bind_indexed_attention(
         worker,
         sparse,
         device_ids=device_ids,
         workspace_offset=binding.offset("attention", 40 * MIB),
         global_offset=binding.next_global_offset,
     )
-    handles = built["reindex"].register(worker, attention)
+    scan_handles = built["reindex"].register(worker, scan)
+    handles = built["indexed_attention"].register(worker, attention)
     config = binding.config_for("reindex")
+
+    def launch(orch, _args, _config):
+        selected = scan.launch(orch, scan_handles, config)
+        return attention.launch(orch, handles, config, dependencies=(selected,))
+
     binding.complete(
-        worker.submit(lambda orch, _args, _config: attention.launch(orch, handles, config)),
-        registrations=(handles["fetch"], handles["attention"], handles["scan"], *handles["exchange"].values()),
+        worker.submit(launch),
+        registrations=(
+            handles["fetch"],
+            handles["attention"],
+            scan_handles["scan"],
+            *scan_handles["exchange"].values(),
+        ),
     )
-    binding.stages["reindex"] = attention
-    binding.next_global_offset = attention.next_global_offset
+    binding.stages["reindex"] = scan
+    binding.stages["indexed_attention"] = attention
+    binding.next_global_offset = scan.next_global_offset
     output_ffn(
         binding,
         dict(
@@ -152,9 +179,9 @@ def deploy(  # noqa: PLR0912
             ),
         ),
     )
-    binding.outputs["selected_positions"] = attention.outputs["selected_positions"]
-    binding.outputs["selected_records"] = tuple(attention.selected[g[0]] for g in LI_GROUPS)
-    binding.outputs["selection_fa"] = attention.outputs["selection_fa"]
+    binding.outputs["selected_positions"] = scan.outputs["selected_positions"]
+    binding.outputs["selected_records"] = tuple(scan.output_addresses["selected_positions"][g[0]] for g in LI_GROUPS)
+    binding.outputs["selection_fa"] = scan.outputs["selection_fa"]
     binding.outputs["window"] = tuple(cache.outputs["window"][r] for r in sorted(cache.outputs["window"]))
     binding.outputs["provenance"] = incoming.get("provenance", [])
     return binding

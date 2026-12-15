@@ -28,6 +28,10 @@ def make_inputs(case, *, incoming=None):
         incoming.update(
             candidates=candidates,
             lengths=counts,
+            read_only_cache=dict(
+                split_k=cache.read("split_k", 0, "u1", (-1, 64)),
+                split_s=cache.read("split_s", 0, "u1", (-1, 4)),
+            ),
             combined=[cache.read("combined_k", c, "u1", (-1, 544)) for c in range(8)],
             index_cache_basis=cache.meta.get("index_cache_basis"),
             combined_pages=cache.read("combined_pages", 0, "<u4", (-1,)),

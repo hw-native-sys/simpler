@@ -25,13 +25,13 @@ def check_registration(chip, *, chip_args, core_args):
 
 
 def check_retrieval_registration(scan):
-    # Arena, Q, weights, split pages, key observations and scale observations.
-    block = [D.INOUT, D.IN, D.IN, D.IN, D.INOUT, D.INOUT]
+    # Arena, Q, weights, split pages and candidate header.
+    block = [D.INOUT] + [D.IN] * 4
     peers = [D.IN] * 4
     check_registration(
         scan,
         chip_args=block * 30 + peers + [D.SCALAR] * 3,
-        core_args=block[:4] + peers + block[4:] + [D.SCALAR],
+        core_args=block + peers + [D.SCALAR],
     )
 
 
@@ -45,6 +45,69 @@ def read(worker, endpoint, dtype, shape):
     if dtype == "bf16":
         return (np.frombuffer(raw, "<u2").astype("<u4") << 16).view("<f4").reshape(shape)
     return np.frombuffer(raw, dtype).copy().reshape(shape)
+
+
+def verify_full_scan(worker, scan):
+    """Verify executed reads and source cache placement for a full C1 or C2 scan."""
+    checked = {
+        "local_key": 0,
+        "foreign_key": 0,
+        "local_scale": 0,
+        "foreign_scale": 0,
+    }
+    for kind, endpoint, token, table, pitch in scan.observations:
+        data = read(worker, endpoint, "u1", (endpoint.nbytes,))
+        source_sram, published, extent, device, core = struct.unpack_from("<QQQII", table, 32 * token)
+        for pe in range(4):
+            values = struct.unpack_from("<5Q4I", data, (8 * pe + token) * 56)
+            if not any(values):
+                continue
+            (
+                sram,
+                size,
+                relative,
+                address,
+                count,
+                source_device,
+                source_core,
+                consumer_device,
+                foreign,
+            ) = values
+            remote = int(device != endpoint.device_id)
+            if (
+                (sram, size, source_device, source_core, consumer_device, foreign)
+                != (source_sram, extent, device, core, endpoint.device_id, remote)
+                or count != pitch
+                or relative % pitch
+                or relative + count > extent
+                or address != (published if remote else source_sram) + relative
+            ):
+                raise AssertionError("scan read differs from its actual original cache-owner endpoint")
+            checked[("foreign_" if remote else "local_") + kind] += 1
+    if not any(checked.values()):
+        raise AssertionError("scan did not execute source cache reads")
+    ledger = []
+    for name in ("split_k", "split_s", "combined_k"):
+        binding = scan.outputs[name]
+        placement = binding["owner_placement"]
+        entries = []
+        for logical in range(8):
+            endpoint = binding["endpoints"][logical]
+            child, core = placement[logical]
+            if (endpoint.child, endpoint.core, endpoint.device_id) != (child, core, scan.device_ids[child]):
+                raise AssertionError("read-only cache differs from its declared producer placement")
+            memory = worker.device_memory(worker_id=child).get_base_addr(coreid=core)
+            address, size = endpoint.address.base, endpoint.nbytes
+            if address < memory.base or size > memory.nbytes - (address - memory.base):
+                raise AssertionError("cache replica exceeds its actual original SRAM owner extent")
+            entries.append((logical, child, core, endpoint.device_id, address, size))
+        ledger.append(dict(field=name, shape=list(binding["shape"]), owners=tuple(entries), owner_placement=placement))
+    return dict(
+        routes=checked,
+        cache_ledger=tuple(ledger),
+        traffic_ranges=scan.traffic_ranges,
+        active_scan_cores_per_device=[30] * 4,
+    )
 
 
 def peer_routes(worker, binding, members):

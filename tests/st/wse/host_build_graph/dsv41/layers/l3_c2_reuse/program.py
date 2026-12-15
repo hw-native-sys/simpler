@@ -11,8 +11,8 @@
 
 from pathlib import Path
 
-from ...operators.c2_reuse_fa import program as reuse
-from ..l0_swa import program as backbone
+from ...common.sparse_attn import fetch
+from ..l0_swa.program import build_backbone
 from .kernels.orchestration.deploy import deploy
 
 __all__ = ["build", "deploy"]
@@ -20,12 +20,11 @@ __all__ = ["build", "deploy"]
 
 def build(platform="wsesim", *, build_dir, pto_isa_root=None, publish_layer_output=False):
     root = Path(build_dir)
-    programs = backbone.build(
+    programs = build_backbone(
         platform,
         build_dir=root,
         pto_isa_root=pto_isa_root,
         publish_layer_output=publish_layer_output,
     )
-    programs.pop("swa")
-    programs["reuse"] = reuse.build_program(root / "reuse", pto_isa_root=pto_isa_root)
+    programs["reuse"] = fetch.build_program(root / "reuse", pto_isa_root=pto_isa_root, gather=True)
     return programs

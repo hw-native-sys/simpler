@@ -13,24 +13,24 @@ examples/dsv41/run.sh multilayers/l20_l24_l25 --prepared
 L20 and L24 reserve separate Indexer Q, Weights and 64-byte scan-weight
 regions. Each scan reads the local Q row from its own eight-record view.
 L24 inherits the L20 transform and explicit matrix unless its caller
-provides them. Before reading combined K, L24 checks that the resulting
+provides them. Before reading split K and scales, L24 checks that the resulting
 basis matches the producer tag, including the exact BF16 matrix digest.
 
 | Producer and data | Producer device layout | Consumer and access method |
 | ----------------- | ---------------------- | -------------------------- |
 | L20 `compressed_pool` | Bailu, [256, 320] U8, one compressed KV per row | L20, L24 and L25 Fetch use the same shared home-GM payload |
 | `compressed_pages` | 2 U32 values initialized on each of the 80 FA cores at startup | L20 uses its private table. L24 and L25 share the same resident copy on each Core |
-| `combined_pages` | 1 U32 value initialized on each of the 120 L24 scan cores at startup | L24 scans read local SRAM directly |
-| L20 `combined_k` | Cores 0–7 each store [16, 544] U8 combined records, each containing 8×64 B codewords and 8×4 B scales | L24 scan tasks read according to the page table and candidate block positions |
+| `split_pages` | 1 U32 value initialized on each of the 120 L24 scan cores at startup | L24 scans read local SRAM directly |
+| L20 split K and scales | Cores 0–7 each store [128, 64] U8 codes and [128, 4] U8 scales | L24 scan tasks read according to the page table and candidate block positions |
 | L20 `candidate_blocks` → `cand_pool` | Eight roots supply I32[2049] headers containing count, logical block IDs and -1 padding | L24 scan reads its local L20 header on all 120 Cores |
-| L24 `selected_positions` | One I32[513] record per token, containing count, logical positions, and -1 padding | Scan 75 publishes to 80 FA Cores. L24 and L25 Fetch share each local replica |
+| L24 `selected_positions` | One I32[513] record per token, containing count, logical positions, and -1 padding | Scan 138 publishes to 80 FA Cores. L24 and L25 Fetch share each local replica |
 
 The token root cores for both index record types are 0, 3, 30, 33, 60, 63, 90, 93 in order. Host loads weights, initial caches, page tables, and task descriptors at startup. Data is accessed through device-buffer bindings during execution, and end-state observations are used for golden comparison.
 
 | Layer | Ordered retrieval and attention tasks |
 | ----- | ------------------------------------- |
 | L20 | Full Scan 138 → gen_cand_pool 120 → Fetch 56 → Attention 134 |
-| L24 | Pool Scan 75 → Fetch 56 → Attention 134 |
+| L24 | Pool Scan 138 → Fetch 56 → Attention 134 |
 | L25 | Fetch 56 → Attention 134 |
 
 Scan publishes selections after the four root PEs join. For each query
@@ -39,7 +39,7 @@ each process 32 heads. Lane 0 computes the local window. Lanes 1–4 each
 read up to 128 records of 320 bytes and pass a U32 count to Attention.
 The chain records 80 local headers and 64 record buffers for each Fetch.
 It checks the actual Scan and Fetch bindings, the local page tables,
-the eight combined K owners and all 120 candidate copies. The independent
+the eight split K and scale owners and all 120 candidate copies. The independent
 `l20_cand_pool` comparison is exact and separate from `layer_precision`.
 
 ## MoE to the next layer frontend

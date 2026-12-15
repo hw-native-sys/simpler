@@ -130,7 +130,6 @@ def run_case(case, work, *, capture=False, device_ids=(0, 1, 2, 3)):
             gate=binding.stages["gate"].verify(worker),
             ffn=binding.stages["ffn"].verify(worker),
         )
-        routes["reuse"] = binding.stages["reuse"].verify(worker)
         evidence = dict(
             case=case,
             checks=checks,

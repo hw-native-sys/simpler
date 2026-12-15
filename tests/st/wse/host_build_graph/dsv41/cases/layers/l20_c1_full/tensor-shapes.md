@@ -6,12 +6,13 @@ The kernel-lib contract is `7ac79f42060231d9b320d50587ae83337497b235`. The L25 f
 
 L20 produces the main KV, split and combined index K, per-query candidate blocks, valid counts, and this layer's TopID. Outputs are collected separately in four routed/shared slots; the four roots are 0, 30, 60, 90.
 
-Compressor Task 81 passes the full normalized row to K and writes shared home GM according to the main KV page table. K pipeline Task 132 preserves the 68 B record and writes index replicas through a dependent native transfer to all eight owners. Each Q head consists of a 64 B codeword and a 4 B scale; each query has 32 scaled BF16 weights (64 B in total). The retrieval scan writes both root-core headers and delivers ten local selection copies per query. L24 consumes candidates and read-only combined K.
+Compressor Task 81 passes the full normalized row to K and writes shared home GM according to the main KV page table. K pipeline Task 132 preserves the 68 B record and writes index replicas through a dependent native transfer to all eight owners. Each Q head consists of a 64 B codeword and a 4 B scale; each query has 32 scaled BF16 weights (64 B in total). The retrieval scan writes both root-core headers and delivers ten local selection copies per query.
 
 Both Q and K use adjacent RoPE followed by direct MXFP4 RNE by default.
-Nonempty K history must carry the exact `index_cache_basis`. L20 passes
-this tag to L24 alongside the combined pages. Each of eight tokens has
-15 scan Cores. Each Core reads the token's 2176-byte Q record locally and
+Nonempty K history must carry the exact `index_cache_basis`. L24 checks
+this tag before rescoring L20's `cand_pool` using `split_k`, `split_s`
+and their page table. Each of the eight tokens has 15 scan Cores.
+Each Core reads the token's 2176-byte Q record locally and
 gathers one BF16 [1,32] weight row from the single owner. A custom Q
 placement adds a Q transfer for each missing receiver only.
 

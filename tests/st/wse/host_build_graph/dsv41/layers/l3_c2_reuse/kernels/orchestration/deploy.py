@@ -12,10 +12,8 @@
 import numpy as np
 
 from .....common.deployment import SOURCE_REVISION
+from .....common.sparse_attn.fetch import fetch_attention
 from .....common.tensor_transfer import Endpoint
-from .....operators.c2_reuse_fa.kernels.orchestration.deploy import (
-    bind_resident as reuse,
-)
 from ....l0_swa.kernels.orchestration.deploy import (
     create_binding,
     input_window,
@@ -85,11 +83,12 @@ def deploy(
             pool_slots=native["pool_shape"][0],
             selection_sources=native["selection_sources"],
         )
-    attention = reuse(
+    attention = fetch_attention(
         worker,
         sparse,
         device_ids=device_ids,
         workspace_offset=11 * MIB,
+        gather=True,
         global_offset=binding.next_global_offset,
     )
     binding.stages["reuse"] = attention

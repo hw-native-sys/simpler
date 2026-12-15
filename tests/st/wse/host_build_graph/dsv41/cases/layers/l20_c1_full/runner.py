@@ -27,6 +27,7 @@ from ...common.layer_outputs import (
     verify_indexer,
 )
 from ...common.native_predecessor import export_layer, target_fingerprint
+from ...common.native_validation import verify_full_scan
 from ...common.task_barrier import check_layer
 from . import application, golden
 
@@ -110,9 +111,8 @@ def run_with_worker(
         gate=binding.stages["gate"].verify(worker),
         ffn=binding.stages["ffn"].verify(worker),
     )
-    routes["retrieve"] = binding.stages["retrieve"].verify(worker)
+    routes["retrieve"] = verify_full_scan(worker, binding.stages["retrieve"])
     routes["gen_cand_pool"] = verify_candidate_pool(binding)
-    routes["indexed_attention"] = binding.stages["indexed_attention"].verify(worker)
     verify_c1_fetch(binding, 20, actual["selected_positions"], actual["compressed_pool"][0], inputs.attention["table"])
     evidence = dict(
         case=case,

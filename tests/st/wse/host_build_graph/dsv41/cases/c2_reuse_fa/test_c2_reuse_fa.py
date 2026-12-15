@@ -9,18 +9,16 @@
 
 """Original whole-operator cases with native resident ownership and reuse checks."""
 
-import json
-
 import numpy as np
 import pytest
 from simpler import Worker
 from simpler.task_interface import CallConfig, DataType
 
-from tests.st.wse.host_build_graph.dsv41.common.deployment import FA_GROUPS
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import headers
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
-from tests.st.wse.host_build_graph.dsv41.common.peer_binding import OBSERVATION_BYTES
-from tests.st.wse.host_build_graph.dsv41.operators.c2_reuse_fa.kernels.orchestration.deploy import deploy
-from tests.st.wse.host_build_graph.dsv41.operators.c2_reuse_fa.program import build_program
+from tests.st.wse.host_build_graph.dsv41.common.index_scan_inputs import SELECTION
+from tests.st.wse.host_build_graph.dsv41.common.sparse_attn.fetch import build_program, fetch_attention
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, CORES_PER_DEVICE, FA_GROUPS, LI_GROUPS
 
 from . import application
 
@@ -54,11 +52,10 @@ def test_c2_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile,
     assert native_profile["hardware"]["pe_per_core"] == 4
     devices = tuple(st_device_ids)
     assert len(devices) == 4
-    program = build_program(tmp_path / "build", pto_isa_root=None)
+    program = build_program(tmp_path / "build", gather=True)
     worker = Worker(
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
     )
-    views = {}
     try:
         worker.init()
         for child in range(4):
@@ -71,6 +68,16 @@ def test_c2_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile,
             pytest.fail("invalid C2 inputs reached a device write")
 
         def run(inputs):
+            if case == "full_640":
+                # Source each header on the next Device and rotate each Device's Core map independently.
+                owners = tuple(
+                    child * CORES_PER_DEVICE + (core + child + 1) % CORES_PER_DEVICE
+                    for child in range(len(devices))
+                    for core in range(CORES_PER_DEVICE)
+                )
+                roots = tuple(group[-1] for group in LI_GROUPS[2:] + LI_GROUPS[:2])
+                inputs = dict(inputs, roots=roots, scope_owners=owners)
+            options = dict(device_ids=devices, gather=True)
             with monkeypatch.context() as guard:
                 guard.setattr(worker, "copy_to", reject_write)
                 slots = len(inputs["pool"])
@@ -89,34 +96,19 @@ def test_c2_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile,
                     dict(pool_binding=pool_views[::-1], pool_slots=slots),
                 ):
                     with pytest.raises(ValueError):
-                        deploy(worker, dict(inputs, **bad), device_ids=devices)
+                        fetch_attention(worker, dict(inputs, **bad), **options)
 
-            deployment = deploy(worker, inputs, device_ids=devices)
+            deployment = fetch_attention(worker, inputs, **options)
             handles = program.register(worker, deployment)
-            evidence = []
+            expected = headers(inputs["ids"], SELECTION - 1)
+            owners = inputs.get("scope_owners", range(CORES))
+            assert len(deployment.endpoints) == sum(len(group) for group in FA_GROUPS)
             previous = None
-            cleared = []
             for generation in range(2):
                 if generation:
-                    # Region observations accumulate reads, each generation has an independent measurement.
-                    plan = deployment.selection
-                    clear = bytes(4 * len(plan.region_binding.regions) * OBSERVATION_BYTES)
-                    observations = {
-                        (child, core): obs
-                        for group in plan.gathers
-                        for child, batch in group.items()
-                        for _, _, _, _, obs, core in batch
-                    }
-                    for address, child, rank, spans in plan.region_observations:
-                        tensor = observations[child, rank % 30]
-                        assert tensor == address.tensor(shapes=(len(clear),), dtype=DataType.UINT8)
-                        pool = deployment.fetch_args[child].tensor(7)
-                        assert tensor.byte_offset >= pool.byte_offset + int(np.prod(pool.shapes))
-                        before = read(worker, address, (len(clear),), "u1")
-                        assert bool(np.any(before)) == bool(spans)
-                        upload(worker, address, clear)
-                        assert not np.any(read(worker, address, (len(clear),), "u1"))
-                        cleared.append((rank, tensor.byte_offset, len(clear)))
+                    # Clear the first delivery so a missed gather cannot pass on stale headers.
+                    for fields in deployment.endpoints.values():
+                        upload(worker, fields["selection"].address, bytes(fields["selection"].nbytes))
                 config = CallConfig()
                 config.output_prefix = str(tmp_path / f"run_{generation}")
 
@@ -124,41 +116,39 @@ def test_c2_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile,
                     deployment.launch(orch, handles, config)
 
                 worker.submit(launch).wait(timeout=1800)
-                evidence.append(deployment.verify(worker))
-                routes = evidence[-1]["selection_routes"]
-                receivers = {owner for group in FA_GROUPS for owner in group}
-                members = max(receivers) + 1
-                assert routes["members"] == routes["receivers"] == members
-                assert routes["zero_incoming_members"] == sorted(set(range(members)) - receivers)
-                assert routes["local_bytes"] == routes["measured_bytes"] == len(receivers) * 513 * 4
-                assert routes["copy_ranges"] == len(receivers) * 4
-                attention = {}
-                for i, group in enumerate(FA_GROUPS):
-                    token, half = divmod(i, 2)
-                    bits = read(worker, deployment.output_addresses[token, half], (32, 512), "<u2")
-                    attention[group[0]] = (bits.astype("<u4") << 16).view("<f4")
-                views["attention"] = attention
-                actual = np.stack([attention[group[0]] for group in FA_GROUPS])
+                if case == "full_640" and generation == 0:
+                    routes = deployment.selection.verify(worker)
+                    header_bytes = len(deployment.endpoints) * expected[0].nbytes
+                    assert routes["foreign_bytes"] == routes["measured_bytes"] == header_bytes
+                for (token, half, lane), fields in deployment.endpoints.items():
+                    endpoint = fields["selection"]
+                    owner = owners[FA_GROUPS[2 * token + half][lane]]
+                    assert (endpoint.child, endpoint.core) == divmod(owner, CORES_PER_DEVICE)
+                    header = read(worker, endpoint.address, expected[token].shape, "u1")
+                    np.testing.assert_array_equal(header, expected[token])
+                    if lane:
+                        ids = inputs["ids"][token][128 * (lane - 1) : 128 * lane]
+                        count = read(worker, fields["count"].address, (1,), "<u4")[0]
+                        assert count == len(ids)
+                        if count:
+                            slots = 128 * inputs["table"][ids // 128] + ids % 128
+                            rows = read(worker, fields["records"].address, (len(ids), 320), "u1")
+                            np.testing.assert_array_equal(rows, inputs["pool"][slots])
+                addresses = deployment.output_addresses
+                bits = np.stack([read(worker, addresses[key], (32, 512), "<u2") for key in sorted(addresses)])
+                actual = (bits.astype("<u4") << 16).view("<f4")
                 if previous is not None:
                     np.testing.assert_array_equal(actual, previous)
                 previous = actual.copy()
-            (tmp_path / "evidence.json").write_text(
-                json.dumps(dict(case=case, generations=2, evidence=evidence, cleared_observations=cleared), indent=2)
-                + "\n"
-            )
             return dict(attention=actual)
 
-        def compare(actual, expected=None, *, atol=0, rtol=0, max_nrms=None, final_check=None):
-            if final_check is not None:
-                errors, _ = application.final_checks[final_check](case, views)
-                assert not errors, "\n".join(errors)
-                return
+        def compare(actual, expected, *, atol=0, rtol=0, max_nrms=None):
             actual, expected = np.asarray(actual), np.asarray(expected)
             assert actual.shape == expected.shape
             assert np.isfinite(actual).all()
             np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol)
             if max_nrms is not None:
-                for a, b in zip(actual, expected, strict=True):
+                for a, b in zip(actual, expected):
                     delta = np.linalg.norm(a.astype("f8") - b)
                     norm = np.linalg.norm(b.astype("f8"))
                     assert delta <= max_nrms * norm

@@ -9,7 +9,7 @@
 
 from . import golden
 
-cases = ("fixed_batch",)
+cases = ("fixed_batch", "full_640")
 
 
 def example(case, run, compare):
