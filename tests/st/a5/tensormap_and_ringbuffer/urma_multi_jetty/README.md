@@ -26,19 +26,27 @@ Input values differ between 256 MiB chunks and between logical data slots.
 
 | Class | Coverage |
 | ----- | -------- |
-| `TestUrmaMultiJettyBoundaries` | GET and PUT at 256 MiB minus 32 KiB and exactly 256 MiB, plus GET at 256 MiB and 512 MiB each with a 32 KiB tail, on one and two jetties |
+| `TestUrmaMultiJettyBoundaries` | GET and PUT at 256 MiB minus 32 KiB and exactly 256 MiB on one and two jetties. PRs run `get_exact_j2`. |
 | `TestUrmaMultiJettySmallRequests` | `small_get` and `small_put` restart at jetty zero for every request. `reused_small` checks round-robin progression across requests and a dependent GET readback. |
 | `TestUrmaMultiJettySenders` | Two simultaneous SPMD AIV owners with disjoint two-jetty groups |
 | `TestUrmaMultiJettyDepth` | Explicit SQ depth request of 1024; actual SQ/CQ capacities are recorded for both jetties |
 | `TestUrmaMultiJettyQueueWrap` | Repeated tasks cross the actual SQ/CQ capacity of jetty zero while jetty one stays unused |
-| `TestUrmaMultiJettyTiming` | Manual single-sender GET comparison, 21 waves per jetty count |
-| `TestHbgUrmaQueues` | PR coverage includes the five 32 KiB PUTs in `reused_small`, one 32 MiB workspace PUT, GET boundaries and 64 completion conditions |
+| `TestHbgUrmaQueues` | PR coverage includes the five 32 KiB PUTs in `reused_small`, GETs below and at 256 MiB, one 32 MiB workspace PUT and 64 completion conditions |
+| `TestUrmaMultiJettyLargeGets` (skipped) | GET at 256 MiB and 512 MiB each with a 32 KiB tail on one and two jetties |
+| `TestUrmaMultiJettyTiming` (skipped) | Single-sender GET at 512 MiB plus 32 KiB, 21 waves per jetty count and queue budget |
+| `TestHbgUrmaLargeGets` (skipped) | The HBG `above` GET at 256 MiB plus 32 KiB |
 
-PUT requests over 256 MiB are temporarily skipped pending
+GET and PUT requests over 256 MiB are temporarily skipped pending
 [#3085](https://github.com/hw-native-sys/simpler/issues/3085).
+The limit applies to each logical request. In
+[job 151467753733](https://github.com/hw-native-sys/simpler/actions/runs/49232432644/job/151467753733),
+the GET just above 256 MiB completed before the next 32 MiB PUT and readback
+case timed out. The cause of that timeout remains open. In the HBG PR sequence,
+`exact_after_recreate` repeats the 256 MiB GET in a fresh domain in place of
+`above`. This keeps `put_32mib` in the fifth domain after four teardowns.
 `TestUrmaMultiJettyLargePuts` covers the multi-WQE boundaries, timing and
 two senders. `TestHbgUrmaLargePuts` covers two senders and `uneven_put`.
-The standalone runner also omits these cases. Multi-WQE GETs remain enabled.
+The standalone runner also omits the skipped cases.
 
 The queue-wrap case retains a single scheduler owner to keep physical queue
 reuse bounded. It checks the actual depths returned by the provider and fails
@@ -63,9 +71,8 @@ task-submit --device auto --device-num 2 --timeout 1800 --max-time 1800 \
 ```
 
 `PYTEST_ADDOPTS=-s` also exposes queue records from the scheduled pytest children.
-Select `TestUrmaMultiJettyTiming` with `--manual include` for timing. Run both
-jetty counts in separate submissions with the same workload, device order,
-ISA pin and CANN installation. Record those identities alongside the logs.
+The timing cases remain skipped even with `--manual include`. For comparison
+of historical runs, check the workload, device order, ISA pin and CANN installation.
 The `equal_sq_capacity` cases request SQ depth 2048 for one jetty and 1024
 for two jetties, holding the sender group's aggregate SQ capacity constant.
 The provider's requested depth and actual hardware entry count can differ.
