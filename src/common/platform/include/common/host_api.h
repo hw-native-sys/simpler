@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -627,6 +628,15 @@ public:
     void set_observed_run_status(int32_t code) noexcept { observed_run_status_ = code; }
     std::optional<int32_t> observed_run_status() const noexcept { return observed_run_status_; }
 
+    // Runtime validation observes a const API. Keep the diagnostic local to
+    // this run until the platform copies it out during finalization.
+    void record_orch_error(const char (&detail)[96]) const noexcept {
+        std::memcpy(orch_error_, detail, sizeof(orch_error_) - 1);
+    }
+    void copy_orch_error(char *out, size_t capacity) const noexcept {
+        if (out != nullptr && capacity >= sizeof(orch_error_)) std::memcpy(out, orch_error_, sizeof(orch_error_));
+    }
+
     // Directly mapped results remain owned by the execution through its last host observation.
     void bind_run_result(const DeviceRunResultRegion &region) noexcept { result_region_ = &region; }
 
@@ -671,6 +681,7 @@ public:
 
 private:
     std::optional<int32_t> observed_run_status_;
+    mutable char orch_error_[96]{};
     const DeviceRunResultRegion *result_region_{nullptr};
     /**
      * This run's identity for the caller-buffer table: its pipeline slot, offset so it is never

@@ -207,8 +207,8 @@ class _EndpointTopologyEntry:
     path: str
     deployment: EndpointDeployment
     node_identity: str
-    #: Endpoint incarnation nonce. Local HOST_CPU/AICPU/AICORE entries carry one; Remote/MPI
-    #: entries leave it absent. Allocator presence is a separate frozen startup fact.
+    #: Local endpoints and Direct MPI AICPU Region providers carry an owner nonce.
+    #: Other remote endpoints omit it. Allocator presence is a separate startup fact.
     owner_instance_id: bytes | None = None
     has_buffer_identity_allocator: bool | None = None
     mpi_session: MpiSessionView | None = None
@@ -316,8 +316,8 @@ class EndpointRegistry:
                 self.registry_epoch,
             ):
                 raise ValueError("MPI endpoint record does not belong to this registry identity")
-            self._parse(view.owner_path)
-            rank_path = _format_worker_path(3, parent_path=view.owner_path, index=view.worker_id)
+            owner_level = self._parse(view.owner_path).segments[-1].level
+            rank_path = _format_worker_path(owner_level - 1, parent_path=view.owner_path, index=view.worker_id)
             if record.path != rank_path and not record.path.startswith(rank_path + "/"):
                 raise ValueError("MPI session view does not match its endpoint path")
             session_key = (view.owner_path, view.session_id)
@@ -465,9 +465,8 @@ class EndpointRegistry:
         therefore a registry judgement, and this is the binding that makes it one, so a consumer
         deciding whether a device reference may reach it has a deployment to test against.
 
-        Raises when the nonce belongs to a Worker this registry cannot see — a remote Worker mints
-        in its own process, and its binding has to arrive over a session channel rather than be
-        inferred here.
+        Direct MPI Region providers and the topology builder derive the same nonce from the
+        job session ID and the L2 rank. Lookup raises if the snapshot has no binding for the nonce.
         """
         record = self._by_owner_instance_id.get(bytes(owner_instance_id))
         if record is None:

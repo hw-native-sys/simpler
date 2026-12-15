@@ -35,8 +35,10 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _region_vmm_granularity,
     _region_vmm_release,
     _region_vmm_zero_bytes,
+    _RegionVmmReleaseUnconfirmed,
 )
 
+from ._shared_memory import SharedMemoryAttachment
 from .buffer import Buffer, EndpointBufferIdentityAllocator, _wrap_vmm_shareable, intern_worker_path
 
 _UINT64_MAX = (1 << 64) - 1
@@ -112,6 +114,7 @@ class RegionCleanupCause(IntEnum):
     BACKEND_ERROR = 1
     INTERRUPTED = 2
     BACKEND_STATE_MISMATCH = 3
+    RELEASE_OUTCOME_UNCONFIRMED = 4
 
 
 REGION_PARTS = (RegionPartKind.PAYLOAD, RegionPartKind.COUNTER)
@@ -292,7 +295,7 @@ def _posix_token_from_descriptor(descriptor: BufferDescriptor) -> str:
 
 
 def _posix_object_size(token: str) -> int:
-    shm = SharedMemory(name=_posix_shm_create_name(token), create=False)
+    shm = SharedMemoryAttachment.from_name(_posix_shm_create_name(token))
     try:
         return int(shm.size)
     finally:
@@ -421,6 +424,10 @@ class ProviderReleaseResult:
         elif failures:
             raise ValueError(f"{status.name} must not carry cleanup failures")
         object.__setattr__(self, "failures", failures)
+
+    @property
+    def has_unconfirmed_release(self) -> bool:
+        return any(failure.typed_cause is RegionCleanupCause.RELEASE_OUTCOME_UNCONFIRMED for failure in self.failures)
 
 
 class RegionProviderError(Exception):
@@ -641,6 +648,30 @@ class SimPosixShmAllocation:
         self._release_once_count += 1
         if self._release_once_count > 1:
             return self._first_cleanup_failure
+        return self._release_pending()
+
+    def release_with_retry(self, *, retrying: bool) -> ProviderCleanupFailure | None:
+        if retrying:
+            failure = self._first_cleanup_failure
+            if failure is not None and failure.typed_cause is RegionCleanupCause.RELEASE_OUTCOME_UNCONFIRMED:
+                return failure
+            self.local_cleanup_details.clear()
+            self._first_cleanup_failure = None
+        failure = self._release_pending(retry_safe_only=True)
+        # An interrupt can leave the part pending before either step starts.
+        # Only an issued step with an unknown outcome prevents replay.
+        if (self._close_attempted and not self._close_complete) or (
+            self._unlink_attempted and not self._unlink_complete
+        ):
+            failure = ProviderCleanupFailure(
+                part=self._part,
+                backend_operation=RegionOperationKind.RELEASE,
+                typed_cause=RegionCleanupCause.RELEASE_OUTCOME_UNCONFIRMED,
+            )
+            self._first_cleanup_failure = failure
+        return failure
+
+    def _release_pending(self, *, retry_safe_only: bool = False) -> ProviderCleanupFailure | None:
         if self._shm_object_installed and not self._close_attempted:
             self._close_attempted = True
             self._mapping_keepalive = None
@@ -649,13 +680,24 @@ class SimPosixShmAllocation:
                     self._shm.close()
                 self._close_complete = True
             except BaseException as exc:
+                # A borrowed view stops mmap.close before it closes the mapping.
+                if isinstance(exc, BufferError):
+                    self._close_attempted = False
                 self._record_cleanup_failure("close", exc)
         if self._name_ownership_known and not self._unlink_attempted:
             self._unlink_attempted = True
             try:
-                self._unlink_owned_name()
+                if retry_safe_only:
+                    # SharedMemory.unlink() can fail in tracker bookkeeping after the
+                    # name is gone. Only retry failures of the unlink syscall itself.
+                    _unlink_posix_shm_token(self.candidate_name)
+                else:
+                    self._unlink_owned_name()
                 self._unlink_complete = True
             except BaseException as exc:
+                # An ordinary unlink syscall error leaves ownership of the name intact.
+                if isinstance(exc, OSError) and exc.errno != errno.EINTR:
+                    self._unlink_attempted = False
                 self._record_cleanup_failure("unlink", exc)
         return self._first_cleanup_failure
 
@@ -823,19 +865,33 @@ class VmmAllocation:
         self._release_once_count += 1
         if self._release_once_count > 1:
             return self._first_cleanup_failure
+        return self._release_vmm()
+
+    def retry_release(self) -> ProviderCleanupFailure | None:
+        self.local_cleanup_details.clear()
+        self._first_cleanup_failure = None
+        return self._release_vmm(retry_safe_only=True)
+
+    def _release_vmm(self, *, retry_safe_only: bool = False) -> ProviderCleanupFailure | None:
         if self._handle is None:
             return None
         try:
-            _region_vmm_release(self._handle)
+            if retry_safe_only:
+                _region_vmm_release(self._handle, retry_safe_only=True)
+            else:
+                _region_vmm_release(self._handle)
         except BaseException as exc:
             self._record_cleanup_failure("release", exc)
             return self._first_cleanup_failure
         self._handle = None
         self._mapping_available = False
-        return self._first_cleanup_failure
+        return None
 
     def _record_cleanup_failure(self, step: str, exc: BaseException) -> None:
-        cause = RegionCleanupCause.INTERRUPTED if _interrupt_like(exc) else RegionCleanupCause.BACKEND_ERROR
+        if isinstance(exc, _RegionVmmReleaseUnconfirmed):
+            cause = RegionCleanupCause.RELEASE_OUTCOME_UNCONFIRMED
+        else:
+            cause = RegionCleanupCause.INTERRUPTED if _interrupt_like(exc) else RegionCleanupCause.BACKEND_ERROR
         failure = ProviderCleanupFailure(
             part=self._part,
             backend_operation=RegionOperationKind.RELEASE,
@@ -960,6 +1016,10 @@ class ProviderRegionResource:
         self.local_views: dict[RegionPartKind, RegionPartLocalView] = {}
 
 
+class ProviderRegionDrainUnconfirmed(RuntimeError):
+    """Provider memory is still owned and device teardown must not claim cleanup."""
+
+
 class ProviderRegionStore:
     """Provider-agent physical ownership authority for one store incarnation."""
 
@@ -968,6 +1028,8 @@ class ProviderRegionStore:
         context: RegionAllocationContext,
         identity_allocator: EndpointBufferIdentityAllocator,
         *,
+        retry_release: bool = False,
+        mpi_rank: int | None = None,
         _shell_factory: ShellFactory | None = None,
     ) -> None:
         if not isinstance(context, RegionAllocationContext):
@@ -979,9 +1041,16 @@ class ProviderRegionStore:
         self._identity_allocator = identity_allocator
         self._allocator_nonce = owner_nonce
         self._state = ProviderRegionStoreState.OPEN
-        self._next_provider_resource_id = 1
+        # The endpoint descriptor has one uint64 resource ID and no route.
+        # MPI ranks in the same tree must never issue overlapping IDs.
+        if mpi_rank is not None and not 0 <= mpi_rank < 1 << 31:
+            raise ValueError("invalid MPI provider rank")
+        self._resource_id_base = 0 if mpi_rank is None else mpi_rank << 32
+        self._resource_id_limit = _UINT64_MAX if mpi_rank is None else self._resource_id_base + (1 << 32) - 1
+        self._next_provider_resource_id = self._resource_id_base + 1
         self._resources: dict[int, ProviderRegionResource] = {}
         self._shell_factory = _closed_part_dispatcher if _shell_factory is None else _shell_factory
+        self._retry_release = retry_release
 
     @property
     def context(self) -> RegionAllocationContext:
@@ -1089,7 +1158,8 @@ class ProviderRegionStore:
         return view
 
     def release(self, provider_resource_id: int) -> ProviderReleaseResult:
-        self._require_open()
+        if not (self._retry_release and self._state is ProviderRegionStoreState.CLOSE_FAILED):
+            self._require_open()
         resource_id = self._require_resource_id(provider_resource_id)
         classified = self._classify_absent_id(resource_id)
         if classified is not None:
@@ -1108,14 +1178,17 @@ class ProviderRegionStore:
         self._state = ProviderRegionStoreState.CLOSE_FAILED
         return self._incomplete_result(resource)
 
-    def sweep(self) -> tuple[ProviderReleaseResult, ...]:
+    def sweep(self, *, release_active: bool = True) -> tuple[ProviderReleaseResult, ...]:
         if self._state is ProviderRegionStoreState.CLOSED:
             return ()
         self._state = ProviderRegionStoreState.CLOSING
         results: list[ProviderReleaseResult] = []
         for resource_id in sorted(self._resources):
             resource = self._resources[resource_id]
-            if resource.state in (
+            if not release_active and resource.state is ProviderRegionResourceState.ACTIVE:
+                continue
+            pending_retry = self._retry_release and resource.state is ProviderRegionResourceState.CLEANUP_PENDING
+            if pending_retry or resource.state in (
                 ProviderRegionResourceState.ACTIVE,
                 ProviderRegionResourceState.CREATING,
             ):
@@ -1144,7 +1217,7 @@ class ProviderRegionStore:
 
     def _burn_id(self) -> int:
         resource_id = self._next_provider_resource_id
-        if resource_id > _UINT64_MAX:
+        if resource_id > self._resource_id_limit:
             raise RegionControlError(
                 RegionControlErrorKind.INTERNAL_INVARIANT,
                 "provider_resource_id space exhausted",
@@ -1161,7 +1234,7 @@ class ProviderRegionStore:
     def _classify_absent_id(self, resource_id: int) -> ProviderReleaseStatus | None:
         if resource_id in self._resources:
             return None
-        if resource_id < self._next_provider_resource_id:
+        if self._resource_id_base < resource_id < self._next_provider_resource_id:
             return ProviderReleaseStatus.ALREADY_GONE
         return ProviderReleaseStatus.UNKNOWN_RESOURCE
 
@@ -1169,7 +1242,7 @@ class ProviderRegionStore:
         resource_id = self._require_resource_id(provider_resource_id)
         resource = self._resources.get(resource_id)
         if resource is None:
-            if resource_id < self._next_provider_resource_id:
+            if self._classify_absent_id(resource_id) is ProviderReleaseStatus.ALREADY_GONE:
                 raise _invalid_resource_id_error("provider_resource_id is already gone")
             raise _invalid_resource_id_error("provider_resource_id is unknown")
         if resource.state is not ProviderRegionResourceState.ACTIVE:
@@ -1399,9 +1472,18 @@ class ProviderRegionStore:
             part = resource.parts.get(kind)
             if part is None or part.state is ProviderPartResourceState.RELEASED:
                 continue
+            retrying = part.state is ProviderPartResourceState.CLEANUP_PENDING
+            allocation = part.allocation
             part.state = ProviderPartResourceState.CLEANUP_PENDING
             try:
-                returned = part.allocation.release_once()
+                if self._retry_release and isinstance(allocation, SimPosixShmAllocation):
+                    returned = allocation.release_with_retry(retrying=retrying)
+                elif retrying and self._retry_release and isinstance(allocation, VmmAllocation):
+                    returned = allocation.retry_release()
+                elif retrying:
+                    continue
+                else:
+                    returned = allocation.release_once()
             except BaseException as exc:
                 part.cleanup_failure = _cleanup_failure_from_exception(kind, exc)
                 continue

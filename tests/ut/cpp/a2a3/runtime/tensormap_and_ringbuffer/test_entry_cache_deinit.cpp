@@ -582,6 +582,18 @@ TEST(EntryCacheDeinit, PublicAndInternalOrchestrationErrorsRetainTheirDiagnostic
     EXPECT_FALSE(header.is_application_error(SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT));
 }
 
+TEST(EntryCacheDeinit, OnlyFirstExplicitFatalPublishesRegionDetail) {
+    for (const int code : {9, 101001}) {
+        auto context = std::make_unique<RuntimeContext>();
+        SharedMemoryHeader header{};
+        context->orchestrator.sm_header = &header;
+        rt_report_fatal(context.get(), code, __func__, "endpoint region=%d", 7);
+        rt_report_fatal(context.get(), code, __func__, "endpoint region=%d", 8);
+        EXPECT_STREQ(header.orch_error_detail, "endpoint region=7");
+        EXPECT_FALSE(header.is_application_error(code));
+    }
+}
+
 TEST(EntryCacheDeinit, TensorDeadlineFollowsFirstSourceBeforeTerminalPublication) {
     for (const int code : {8, 100901}) {
         for (const bool application_first : {false, true}) {
@@ -594,6 +606,8 @@ TEST(EntryCacheDeinit, TensorDeadlineFollowsFirstSourceBeforeTerminalPublication
             context->orchestrator.report_fatal(code, __func__, "tensor wait");
             if (!application_first) rt_report_fatal(context.get(), code, __func__, "application");
             EXPECT_EQ(header.orch_error_code.load(), code);
+            rt_report_fatal(context.get(), SIMPLER_ERROR_EXPLICIT_ORCH_FATAL, __func__, "late error");
+            EXPECT_EQ(header.orch_error_detail[0], 0);
             EXPECT_EQ(header.has_tensor_wait_timeout(), !application_first);
         }
     }

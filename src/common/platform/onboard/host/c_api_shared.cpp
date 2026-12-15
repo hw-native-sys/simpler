@@ -3144,7 +3144,7 @@ enum class NativeFinalizeMode { StrongObserve, FrameworkTransfer };
 
 static int finalize_native_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, bool deliver_outputs,
-    NativeFinalizeMode mode = NativeFinalizeMode::StrongObserve
+    NativeFinalizeMode mode = NativeFinalizeMode::StrongObserve, char *detail = nullptr, size_t capacity = 0
 ) try {
     OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_finalize_run");
     if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
@@ -3329,6 +3329,7 @@ static int finalize_native_run(
                     note_workspace_fact(state, WorkspaceManager::RunFact::CopybackReturned);
                 }
                 validation_rc = state->copyback_rc;
+                state->host_api.copy_orch_error(detail, capacity);
                 // This run is the only user of its bindings, so they end here,
                 // after output delivery or its refusal has ended that reader.
                 // Returning at all is what ends the copy-back reader, whether
@@ -3491,9 +3492,15 @@ int simpler_observe_framework_submissions(DeviceContextHandle ctx, int *all_obse
     }
 }
 
-int simpler_finalize_run_with_delivery(DeviceContextHandle ctx, RuntimeHandle runtime, int deliver_outputs) {
+int simpler_finalize_run_with_error(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int deliver_outputs, char *detail, size_t capacity
+) {
     if (deliver_outputs != 0 && deliver_outputs != 1) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    return finalize_native_run(ctx, runtime, deliver_outputs != 0);
+    return finalize_native_run(ctx, runtime, deliver_outputs != 0, NativeFinalizeMode::StrongObserve, detail, capacity);
+}
+
+int simpler_finalize_run_with_delivery(DeviceContextHandle ctx, RuntimeHandle runtime, int deliver_outputs) {
+    return simpler_finalize_run_with_error(ctx, runtime, deliver_outputs, nullptr, 0);
 }
 
 int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime) {

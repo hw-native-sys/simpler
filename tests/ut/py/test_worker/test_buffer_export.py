@@ -35,6 +35,8 @@ from simpler.buffer_export import (
     _unpack_share,
 )
 from simpler.comm_domain import CommDomainRef
+from simpler.comm_provider import RegionControlError
+from simpler.comm_provider_control import parse_request
 from simpler.mpi_direct_topology import MpiDirectTopology, build_l3_mpi_topology
 from simpler.remote_l3_protocol import (
     CallableKind,
@@ -212,7 +214,8 @@ def test_mpi_export_control_fence_precedes_chip_lock(monkeypatch, shareable_stor
         assert actions == [1, 0]
 
 
-def test_mpi_export_retires_after_host_cleanup_failure(monkeypatch, shareable_storage):
+@pytest.mark.parametrize("failure", ["ordered-cleanup", "delegated-region"])
+def test_mpi_export_retires_after_host_cleanup_failure(monkeypatch, shareable_storage, failure):
     with fake_chip_l3(monkeypatch, device_ids=(0, 1)) as owner:
         memory = owner.device_memory(worker_id=0)
         buffer = memory.malloc(512, exportable=True)
@@ -241,7 +244,21 @@ def test_mpi_export_retires_after_host_cleanup_failure(monkeypatch, shareable_st
         exported = owner.export_buffer(buffer)
         retired = False
         try:
-            owner._record_unreclaimable("injected unconfirmed domain cleanup")
+            if failure == "delegated-region":
+
+                def malformed_reply(staged):
+                    assert parse_request(staged).provider_path == b"L3/L2[1]"
+                    staged[:] = bytes(len(staged))
+
+                monkeypatch.setattr(owner, "_exchange_delegated_region", malformed_reply)
+                with pytest.raises(RegionControlError, match="unsupported delegated-region version"):
+                    owner.run(
+                        lambda orch, _args, _cfg: orch.create_worker_chip_region(
+                            worker_id=1, payload_bytes=512, counter_bytes=64
+                        )
+                    )
+            else:
+                owner._record_unreclaimable("injected unconfirmed domain cleanup")
             with pytest.raises(RuntimeError, match="no further work is admitted"):
                 owner.export_buffer(buffer)
             with pytest.raises(RuntimeError, match="external buffer exports"):

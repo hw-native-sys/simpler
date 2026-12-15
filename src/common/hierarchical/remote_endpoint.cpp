@@ -165,6 +165,24 @@ uint64_t get_u64(const std::vector<uint8_t> &data, size_t &offset) {
     return v;
 }
 
+bool can_retire_timed_out_control_reply(
+    remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes
+) {
+    // RELEASE can retire an exact lease token even if its RETAIN reply never arrives.
+    if (control_name == remote_l3::ControlName::LEASE_L2_DEVICE_BUFFER) return true;
+    // The delegated-region request starts with magic/version, request size and operation.
+    // RELEASE transactions retain their result at the provider for replay.
+    constexpr uint64_t REGION_MAGIC_VERSION = 0x4452435400020000ULL;
+    constexpr uint32_t REGION_RELEASE = 2;
+    constexpr size_t OPERATION_OFFSET = sizeof(uint64_t) + sizeof(uint32_t);
+    if (control_name != remote_l3::ControlName::DELEGATED_REGION ||
+        command_bytes.size() < OPERATION_OFFSET + sizeof(uint32_t))
+        return false;
+    size_t offset = 0;
+    return get_u64(command_bytes, offset) == REGION_MAGIC_VERSION &&
+           read_le_u32(command_bytes.data() + OPERATION_OFFSET) == REGION_RELEASE;
+}
+
 int32_t get_i32(const std::vector<uint8_t> &data, size_t &offset) {
     if (offset > data.size() || data.size() - offset < 4) {
         throw std::runtime_error("RemoteL3Endpoint: truncated int32 result");
@@ -2519,7 +2537,7 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
         }
         std::optional<std::vector<uint8_t>> reply_bytes =
             lease ? transport_->wait_for_lease_reply(sequence, timeout_s) :
-            control_name == remote_l3::ControlName::LEASE_L2_DEVICE_BUFFER ?
+            can_retire_timed_out_control_reply(control_name, command_bytes) ?
                     transport_->wait_for_recoverable_control_reply(sequence, timeout_s) :
                     transport_->wait_for_reply(remote_l3::FrameType::CONTROL_REPLY, sequence, timeout_s);
         if (!reply_bytes) {

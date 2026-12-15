@@ -561,6 +561,11 @@ domain requests and results. L2 borrows the mappings while serving a command.
 - `RELEASE_CHIP_DOMAIN` (42) revokes the references before backend release.
   If the reply is lost, L3 checks the release status in that request's mapping.
 
+Direct MPI sends `DELEGATED_REGION` (29) to a single endpoint with
+`control_version = 1` and no frame flags. The command carries a DRCT v2
+allocation or release request. An intermediate L3 forwards it to the
+provider's L2 rank.
+
 Required Global CommDomain controls:
 
 - `COMM_INIT`
@@ -999,7 +1004,13 @@ Rules:
 - If health expires or the process exits, the parent fabricates a failed
   `CONTROL_REPLY` for every in-flight control sequence.
 
-Control waits obey the same timeout policy as task waits.
+Control waits follow the task timeout policy by default. Direct MPI has
+command-specific recovery for [buffer leases and export retirement](#remote-buffer-export-and-import-controls)
+and [delegated Region control](../l3-l2-orch-comm.md#3-control-path).
+For `DELEGATED_REGION`, an allocation timeout fails the transport. A release
+timeout retires the reply sequence so a late reply is discarded. While the
+route remains available, the Host can retry release with the same session,
+transaction and provider path on a new sequence.
 
 ## Ordering
 

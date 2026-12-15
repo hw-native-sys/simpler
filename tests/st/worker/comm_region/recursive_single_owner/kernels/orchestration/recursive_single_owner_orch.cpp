@@ -31,7 +31,7 @@ void report_endpoint_error(const WorkerChipOrchEndpoint &endpoint) {
     const WorkerChipEndpointError &err = endpoint.error();
     rt_report_fatal(
         SIMPLER_ERROR_EXPLICIT_ORCH_FATAL,
-        "region endpoint error op=%s kind=%u region=%llu counter_addr=%llu counter_operand=%d observed_counter=%d "
+        "L3-L2 endpoint error op=%s kind=%u region=%llu counter_addr=%llu counter_operand=%d observed_counter=%d "
         "msg=%s",
         worker_chip_endpoint_op_to_string(err.op), static_cast<unsigned>(err.kind),
         static_cast<unsigned long long>(err.region_id), static_cast<unsigned long long>(err.counter_addr),

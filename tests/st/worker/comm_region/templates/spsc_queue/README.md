@@ -23,9 +23,10 @@ binds the SPSC template; it does not call `create_worker_chip_region()`.
 - Sim-only faults: positive-timeout empty peek, zero-transaction and wrong-magic
   peer construction (run fails without a trusted `transaction=` marker on the
   host exception), smashed descriptor (host observes remote abort), and stale
-  output release (local poison). Peer fatal strings live on the AICPU log and
-  are not Python exception text. Those cases do not stand in for hardware cache
-  or HostVmmCopyAccess.
+  output release (local poison). A2/A3 TMR can include a bounded prefix of
+  the first explicit fatal message in the Python exception when the run
+  publishes its diagnostic snapshot. The AICPU log retains the full message.
+  These cases do not cover hardware cache behavior or HostVmmCopyAccess.
 
 Success cases run on simulation and onboard platforms. Fault cases stay on
 simulation.

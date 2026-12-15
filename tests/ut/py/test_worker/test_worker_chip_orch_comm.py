@@ -444,8 +444,11 @@ def test_sim_direct_region_uses_lifecycle_control_and_worker_host_metadata(monke
         assert int(region._instance._payload_attachment.native_lease) == 99
         assert int(region._instance._counter_attachment.native_lease) == 99
         assert int(region._instance._payload_attachment.native_lease) != region.descriptor.payload_base
-        assert calls[0] == ("import", "sim-direct-1-p", 64, worker._owner_id)
-        assert calls[1] == ("import", "sim-direct-1-c", 128, worker._owner_id)
+        assert calls[0][:3] == ("import", "sim-direct-1-p", 64)
+        assert calls[1][:3] == ("import", "sim-direct-1-c", 128)
+        assert calls[0][3].startswith(worker._owner_id)
+        assert calls[1][3].startswith(worker._owner_id)
+        assert calls[0][3] != calls[1][3]
         assert calls[2][0:3] == ("write", 99, 0)
         assert calls[3][0:3] == ("read", 99, 8)
         assert calls[4] == ("test", 99, 64, 7, int(WaitCmp.EQ))
@@ -482,8 +485,12 @@ def test_onboard_region_imports_counter_with_planned_access(monkeypatch, support
         assert 123 not in region.descriptor_scalars()
         assert region._instance._payload_attachment is not None
         assert int(region._instance._payload_attachment.native_lease) == 123
-        assert calls[0] == ("import_onboard", 2, 0xABCDEF, 64, worker._owner_id, False, False)
-        assert calls[1] == ("import_onboard", 2, 0xABCDEF + 1, 128, worker._owner_id, supports_map, not supports_map)
+        assert calls[0][:4] == ("import_onboard", 2, 0xABCDEF, 64)
+        assert calls[1][:4] == ("import_onboard", 2, 0xABCDEF + 1, 128)
+        assert calls[0][4] == region._instance._payload_attachment.import_owner
+        assert calls[1][4] == region._instance._counter_attachment.import_owner
+        assert calls[0][5:] == (False, False)
+        assert calls[1][5:] == (supports_map, not supports_map)
         assert calls[2] == ("notify", 123, 64, 9, int(NotifyOp.Set))
     finally:
         worker._close_worker_chip_orch_comm()
@@ -602,10 +609,8 @@ def test_onboard_direct_mapping_bytes_cover_each_independent_part(monkeypatch):
 
         region = worker._create_worker_chip_region(0, 64, 128)
 
-        assert calls == [
-            (2, 0xABCDEF, 191, worker._owner_id, False, False),
-            (2, 0xABCDEF + 1, 191, worker._owner_id, True, False),
-        ]
+        assert [call[:3] for call in calls] == [(2, 0xABCDEF, 191), (2, 0xABCDEF + 1, 191)]
+        assert [call[4:] for call in calls] == [(False, False), (True, False)]
         assert region._instance._payload_attachment is not None
         assert int(region._instance._payload_attachment.native_lease) == 123
         assert int(region._instance._counter_attachment.native_lease) == 123
@@ -628,10 +633,8 @@ def test_onboard_direct_mapping_allows_granularity_aligned_mapping(monkeypatch):
 
         region = worker._create_worker_chip_region(0, 64, 128)
 
-        assert calls == [
-            (2, 0xABCDEF, 65536, worker._owner_id, False, False),
-            (2, 0xABCDEF + 1, 65536, worker._owner_id, True, False),
-        ]
+        assert [call[:3] for call in calls] == [(2, 0xABCDEF, 65536), (2, 0xABCDEF + 1, 65536)]
+        assert [call[4:] for call in calls] == [(False, False), (True, False)]
         assert region._instance._payload_attachment is not None
         assert int(region._instance._payload_attachment.native_lease) == 123
         assert int(region._instance._counter_attachment.native_lease) == 123
@@ -692,12 +695,14 @@ def test_direct_region_create_mapping_rollback_failure_poisons_worker(monkeypatc
             worker._create_worker_chip_region(0, 64, 128)
 
         assert isinstance(excinfo.value.__cause__, RuntimeError)
-        assert fake_c_worker.release_calls == [(0, 1)]
-        assert worker._region_instance_registry._instances == {}
+        assert not fake_c_worker.release_calls
+        assert worker._region_instance_registry._instances
         with pytest.raises(RuntimeError, match="no further work is admitted"):
             worker._require_no_ordered_cleanup_failure("submit")
     finally:
+        monkeypatch.setattr(comm_region, "_worker_host_mapped_region_close", lambda _handle: None)
         worker._close_worker_chip_orch_comm()
+        assert fake_c_worker.release_calls == [(0, 1)]
         shm.close()
         shm.unlink()
 
@@ -1006,7 +1011,9 @@ def test_late_cleanup_error_after_successful_close_replays_stably(monkeypatch):
     assert errors == {}
 
 
-def test_close_replay_does_not_double_release_worker_chip_region_after_mapping_close_failure(monkeypatch):
+@pytest.mark.parametrize("entry", ["close", "rollback"])
+@pytest.mark.parametrize("persistent", [False, True], ids=["transient", "persistent"])
+def test_region_recovery_waits_for_both_host_unmaps(monkeypatch, entry, persistent):
     worker, shm, fake_c_worker = _make_started_sim_worker()
     worker._init_owner_thread = threading.current_thread()
     handles = iter((77, 78))
@@ -1015,32 +1022,55 @@ def test_close_replay_does_not_double_release_worker_chip_region_after_mapping_c
         "_worker_host_mapped_region_import_sim",
         lambda _token, _size, _owner_token: next(handles),
     )
+    native_close = MagicMock()
+    monkeypatch.setattr(fake_c_worker, "close", native_close)
     close_calls: list[int] = []
-    fail_next_mapping_close = True
+    fail_counter_close = True
 
     def close_mapping(handle: int) -> None:
-        nonlocal fail_next_mapping_close
+        nonlocal fail_counter_close
         close_calls.append(int(handle))
-        if fail_next_mapping_close:
-            fail_next_mapping_close = False
-            raise RuntimeError("mapping close failed")
+        if handle == 78 and fail_counter_close:
+            fail_counter_close = persistent
+            raise RuntimeError("counter mapping close failed")
 
     monkeypatch.setattr(comm_region, "_worker_host_mapped_region_close", close_mapping)
 
-    try:
-        region = worker._create_worker_chip_region(0, 64, 128)
-        with pytest.raises(RuntimeError, match="mapping close failed"):
-            worker.close()
+    def validate(_descriptor, _lease, *, part, expected_backend_kind):
+        if part is RegionPartKind.COUNTER:
+            raise comm_region.MaterializationError("injected counter validation failure")
 
-        assert close_calls == [77, 78]
-        assert fake_c_worker.release_calls == [(0, 1)]
-        assert worker._region_instance_registry._instances == {}
-        assert region.expired
+    try:
+        if entry == "rollback":
+            monkeypatch.setattr(comm_region, "_validate_imported_lease", validate)
+            with pytest.raises(comm_region.MaterializationError, match="injected counter validation failure"):
+                worker._create_worker_chip_region(0, 64, 128)
+        else:
+            worker._create_worker_chip_region(0, 64, 128)
+            with pytest.raises(RuntimeError, match="counter mapping close failed"):
+                worker.close()
+
+        assert not fake_c_worker.release_calls
+        native_close.assert_not_called()
+        assert worker._region_instance_registry._instances
+        assert close_calls.count(77) == close_calls.count(78) == 1
+
+        if persistent:
+            with pytest.raises(RuntimeError, match="counter mapping close failed"):
+                worker.close()
+            assert not fake_c_worker.release_calls
+            native_close.assert_not_called()
+            assert worker._region_instance_registry._instances
+            assert close_calls.count(77) == 1 and close_calls.count(78) == 2
+            fail_counter_close = False
 
         worker.close()
-
-        assert close_calls == [77, 78]
+        worker.close()
+        assert close_calls.count(77) == 1
+        assert close_calls.count(78) == (3 if persistent else 2)
         assert fake_c_worker.release_calls == [(0, 1)]
+        native_close.assert_called_once()
+        assert not worker._region_instance_registry._instances
     finally:
         with contextlib.suppress(FileNotFoundError):
             shm.close()
@@ -1410,7 +1440,7 @@ def test_region_neutral_counter_wait_timeout_reports_last_observed_value():
         shm.unlink()
 
 
-def test_region_neutral_import_registry_failure_releases_pre_registry_mapping():
+def test_region_neutral_import_registry_failure_precedes_mapping_acquisition():
     if not os.path.exists("/proc/self/maps"):
         pytest.skip("requires Linux procfs resource accounting")
 
@@ -1583,7 +1613,7 @@ def test_worker_host_mapped_import_owner_closes_unadopted_mapping():
         shm.unlink()
 
 
-def test_sim_import_registry_failure_releases_pre_registry_mapping():
+def test_sim_import_registry_failure_precedes_mapping_acquisition():
     if not os.path.exists("/proc/self/maps"):
         pytest.skip("requires Linux procfs resource accounting")
 
@@ -2033,6 +2063,8 @@ def counter_driver(tmp_path, request):
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
+#include <stdatomic.h>
+#include <sched.h>
 struct location {
     uint32_t id;
     int type;
@@ -2065,6 +2097,9 @@ static void new_import(void **out) {
     *out = current;
 }
 static int link_type = -1;
+static atomic_int map_started, block_map_call;
+void block_map(int block) { atomic_store(&block_map_call, block); }
+int mapping_started(void) { return atomic_load(&map_started); }
 void set_link_type(int type) { link_type = type; }
 #ifndef OMIT_LINK_QUERY
 int aclrtGetDeviceInfo(uint32_t id, int attr, int64_t *out) {
@@ -2121,7 +2156,9 @@ int aclrtMapMem(void *base, size_t size, size_t offset, void *physical, uint64_t
     if (physical != current || !current->live || base != address || mapped) abort();
     record(current->link ? "map-ub" : "map-default");
     ++map_calls;
-    if ((current->link && failure == 8) || (imports == 2 && failure == 12)) return 507899;
+    atomic_store(&map_started, 1);
+    while (atomic_load(&block_map_call)) sched_yield();
+    if (failure == 13 || (current->link && failure == 8) || (imports == 2 && failure == 12)) return 507899;
     mapped = current;
     return 0;
 }
@@ -2238,6 +2275,75 @@ def test_counter_driver_rejects_copy_beyond_capacity(counter_driver):
     assert destination.raw == b"keep\0"
 
 
+def _run_counter_driver_program(counter_driver: Path, program: str, *args: str) -> None:
+    env = os.environ.copy()
+    source_path = str(Path(__file__).resolve().parents[4] / "python")
+    inherited = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = os.pathsep.join([source_path, inherited]) if inherited else source_path
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(counter_driver), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_host_mapping_owner_cleanup_waits_for_import(counter_driver, fails):
+    program = r"""
+import ctypes
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+driver = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
+import _task_interface as native
+
+fails = sys.argv[2] == "True"
+driver.fail_stage(13 if fails else 0)
+driver.block_map(1)
+
+with ThreadPoolExecutor(max_workers=2) as pool:
+    imported = pool.submit(
+        native._worker_host_mapped_region_import_onboard,
+        4, 23, 4096, "concurrent-import", True,
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while not driver.mapping_started():
+            assert time.monotonic() < deadline, "import did not reach the blocked driver"
+            time.sleep(0.001)
+        closed = pool.submit(native._worker_host_mapped_region_close_owner, "concurrent-import")
+        deadline = time.monotonic() + 5
+        while not native._worker_host_mapped_region_owner_waiting_for_initialization_for_test("concurrent-import"):
+            assert not closed.done(), "owner closed a partially initialized import"
+            assert time.monotonic() < deadline, "owner close did not reach the native import wait"
+            time.sleep(0.001)
+        assert [driver.count(i) for i in range(3, 6)] == [0, 0, 0]
+    finally:
+        driver.block_map(0)
+    try:
+        handle = imported.result(timeout=5)
+    except RuntimeError as error:
+        assert fails and "aclrtMapMem" in str(error), str(error)
+    else:
+        assert not fails
+        closed.result(timeout=5)
+        try:
+            native._worker_host_mapped_region_mapped_base(int(handle))
+        except RuntimeError as error:
+            assert "closed or unknown" in str(error)
+        else:
+            raise AssertionError("owner cleanup left the mapping accessible")
+    closed.result(timeout=5)
+assert [driver.count(i) for i in range(3, 6)] == [int(not fails), 1, 1]
+"""
+    _run_counter_driver_program(counter_driver, program, str(fails))
+
+
 def test_counter_max_timeout_waits_for_notification(counter_driver):
     # Bound the process lifetime even if the native wait stops releasing the GIL.
     program = r"""
@@ -2309,21 +2415,22 @@ except RuntimeError as error:
     assert ("aclrtUnmapMem" in str(error)) == (stage == 3), str(error)
     assert ("aclrtReleaseMemAddress" in str(error)) == (stage in (4, 10)), str(error)
     assert ("aclrtFreePhysical" in str(error)) == (stage in (5, 9, 10)), str(error)
+    assert [driver.count(i) for i in range(3, 6)] == [1, int(stage != 3), int(stage != 3)]
+    try:
+        counter.notify(12)
+    except RuntimeError as closed:
+        assert "closed or unknown" in str(closed), str(closed)
+    else:
+        raise AssertionError("counter remained usable with cleanup pending")
+    driver.fail_stage(0)
+    native._region_close(int(handle))
 else:
     assert stage == 0
 assert [driver.count(i) for i in range(6)] == [
     0, 1, 0, 1 + (stage == 3), 1 + (stage in (4, 10)), 1 + (stage in (5, 9, 10))
 ]
 """
-    result = subprocess.run(
-        [sys.executable, "-c", program, str(counter_driver), str(stage)],
-        env=os.environ.copy(),
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
+    _run_counter_driver_program(counter_driver, program, str(stage))
 
 
 @pytest.mark.parametrize(
