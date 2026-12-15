@@ -23,25 +23,24 @@ CASE = Path(__file__).resolve().parent.name
 # Rank zero's unused Mesh counter padding, reset by lowlat.window each round.
 LOCAL_TIMEOUTS = 1
 DROP_FIRST_MESH_NOTIFY = 2
+SECOND_MESH_ORDER = 3
 
 
-def run_round(worker, handle, table, window, tag, config):
+def run_round(worker, handle, table, window, storage, config):
     def tensor(array):
         return worker.make_tensor_arg(array, (array.size,), DataType.INT32.value)
 
-    stamps = np.zeros(lowlat.EXECUTIONS, dtype=np.int32)
     args = TaskArgs()
     args.add_tensor(tensor(table), TensorArgType.INPUT, transfer=TensorTransfer.NONE)
-    args.add_tensor(tensor(stamps), TensorArgType.INOUT)
     args.add_tensor(tensor(window), TensorArgType.INOUT)
+    state = lowlat.model.initial_state()
+    args.add_tensor(storage, TensorArgType.INOUT, transfer=TensorTransfer.NONE)
+    args.add_tensor(tensor(state.view(np.int32)), TensorArgType.INOUT)
     args.add_scalar(len(table))
     args.add_scalar(0)  # Local GM window without a communication domain.
-    args.add_scalar(tag)
+    args.add_scalar(0)
     worker.run(handle, args, config)
-    if window[LOCAL_TIMEOUTS]:
-        missing = np.flatnonzero(stamps == 0)
-        print(f"{window[LOCAL_TIMEOUTS]} timeouts, {missing.size} missing execution stamps, first slots {missing[:8]}")
-    return stamps
+    return state
 
 
 @scene_test(level=2, runtime=lowlat.RUNTIME)
@@ -71,17 +70,18 @@ class TestDS41LowlatSingleCard(SceneTestCase):
 
         handle = st_worker.register(lowlat.TestDS41Lowlat.load_callable(), disable_pgo=True)
         table, _, _ = lowlat.schedule()
-        slots = np.arange(lowlat.EXECUTIONS, dtype=np.int32)
 
-        for iteration in range(rounds):
-            tag = (iteration % 1000 + 1) * 1000000
-            initial = lowlat.window(0, tag)
-            window = initial.copy()
-            stamps = run_round(st_worker, handle, table, window, tag, config)
-            np.testing.assert_array_equal(stamps, slots + tag)
-            lowlat.check_window(window, [initial], 0)
-            publications = lowlat.EXCHANGES * 7 + lowlat.HEAD
-            print(f"Round {iteration} OK, {slots.size} executions and {publications} local packets")
+        with lowlat.model.stage_model(st_worker, 1) as (storage,):
+            for iteration in range(rounds):
+                tag = (iteration % 1000 + 1) * 1000000
+                initial = lowlat.window(0, tag)
+                window = initial.copy()
+                state = run_round(st_worker, handle, table, window, storage, config)
+                assert window[LOCAL_TIMEOUTS] == 0, f"{window[LOCAL_TIMEOUTS]} local wait timeouts"
+                lowlat.model.check_state(state, rank=0, ranks=1)
+                lowlat.check_window(window, [initial], 0)
+                publications = lowlat.EXCHANGES * 7 + lowlat.HEAD
+                print(f"Round {iteration} OK, {publications} local packets")
 
         if output is not None:
             lowlat.audit_directories([output], chip_swimlane=config.enable_chip_swimlane, dep_gen=config.enable_dep_gen)
@@ -91,20 +91,23 @@ class TestDS41LowlatSingleCard(SceneTestCase):
         if not self._matching_cases(st_platform, request):
             pytest.skip("No matching low-latency replay")
         handle = st_worker.register(lowlat.TestDS41Lowlat.load_callable(), disable_pgo=True)
-        table, _, _ = lowlat.schedule()
-        tag = 1000000
-        window = lowlat.window(0, tag)
-        window[DROP_FIRST_MESH_NOTIFY] = 1
-        stamps = run_round(st_worker, handle, table, window, tag, CallConfig())
+        table, records, _ = lowlat.schedule()
+        # A synchronized start gives the two participants in the fault handshake distinct workers.
+        mesh = [i for i, row in enumerate(records) if row["name"].startswith("mesh_reduce")]
+        assert records[mesh[1]]["name"] == "mesh_reduce_hc_post"
+        table[mesh[1], 2] = 1  # sync_start in the fault test only
+        initial = lowlat.window(0, 1000000)
+        initial[DROP_FIRST_MESH_NOTIFY] = 1
+        window = initial.copy()
+        with lowlat.model.stage_model(st_worker, 1) as (storage,):
+            run_round(st_worker, handle, table, window, storage, CallConfig())
 
-        # Source 1 copied its packet and published all but the first notification.
-        sent, received = lowlat.packets(window)[0, 1]
-        np.testing.assert_array_equal(received, sent)
-        assert window[lowlat.SNAPSHOT + 1] == lowlat.MESH - 1
         # Only blocks in the first Mesh can race to report a timeout.
-        mesh = table[table[:, 9] == lowlat.OPERATIONS["mesh_reduce"]]
-        assert 1 <= window[LOCAL_TIMEOUTS] <= mesh[0, 1]
-        for row in mesh:
-            blocks, start = row[1], row[7]
-            assert not stamps[start : start + blocks].any()
-        assert stamps[-1] == tag + lowlat.EXECUTIONS - 1
+        assert 1 <= window[LOCAL_TIMEOUTS] <= int(records[mesh[0]]["blocks"])
+        assert window[SECOND_MESH_ORDER] == 2, "second Mesh sender did not observe the consumer skip"
+        # All packets arrive, but source 1 only publishes 87 of its 88 notifications.
+        expected = lowlat.expected_control([initial], 0)
+        expected[LOCAL_TIMEOUTS] = window[LOCAL_TIMEOUTS]
+        expected[SECOND_MESH_ORDER] = 2
+        expected[lowlat.SNAPSHOT + 1] -= 1
+        np.testing.assert_array_equal(window[: lowlat.CONTROL_WORDS], expected)
