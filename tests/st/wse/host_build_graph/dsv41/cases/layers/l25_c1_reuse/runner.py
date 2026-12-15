@@ -107,7 +107,6 @@ def run_with_worker(worker, case, work, *, built=None, config=None, pto_isa_root
         gate=binding.stages["gate"].verify(worker),
         ffn=binding.stages["ffn"].verify(worker),
     )
-    routes["c1_reuse_fa"] = binding.stages["c1_reuse_fa"].verify(worker)
     verify_c1_fetch(binding, 25, None, inputs.incoming["pool"], inputs.incoming["table"])
     evidence = dict(
         case=case,

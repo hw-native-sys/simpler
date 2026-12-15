@@ -4,12 +4,12 @@ The kernel-lib contract is `7ac79f42060231d9b320d50587ae83337497b235`. The L25 f
 
 ## Current 120-core deployment
 
-L24/28/32/36 consume L20 combined K and candidates for rescoring. L24 records the L20 outputs actually read and publishes the IDs for this run. Outputs are collected separately in four routed/shared slots; the four roots are 0, 30, 60, 90.
+L24/28/32/36 consume L20 split K, scales and candidates for rescoring. L24 records the L20 outputs actually read and publishes the IDs for this run. Outputs are collected separately in four routed/shared slots; the four roots are 0, 30, 60, 90.
 
 L24 checks the inherited `index_cache_basis` before starting its frontend.
 The 120 scan Cores read Q locally with a token stride of 2176 bytes.
 After Q and Weights complete, a gather distributes a BF16 [1,32] weight row
-to each receiver. Scan 75 consumes those rows and the L20 combined pages.
+to each receiver. C1 Retrieval 138 scores the L20 candidate blocks using split K and scales.
 The file-backed case rebuilds 15 local candidate headers per token from
 the eight validated roots. In the resident case, all 120 scan Cores read
 the actual L20 `cand_pool` addresses directly. Each query root distributes
@@ -47,7 +47,7 @@ The following is the device end-state view for `l24_c1_reindex`. Shapes include 
 
 [hc_qa](../../hc_qa/tensor-shapes.md) → [qa_norm](../../qa_norm/tensor-shapes.md) → [window_qkv](../../window_qkv/tensor-shapes.md) → [window_cache](../../window_cache/tensor-shapes.md) → [Q](../../q/tensor-shapes.md) → [Weights](../../weights/tensor-shapes.md) → [c1_reindex_fa](../../c1_reindex_fa/tensor-shapes.md) → [wo_input](../../wo_input/tensor-shapes.md) → [wo_projection](../../wo_projection/tensor-shapes.md) → [hc_ffn](../../hc_ffn/tensor-shapes.md) → [gate](../../gate/tensor-shapes.md) → [ffn](../../ffn/tensor-shapes.md)
 
-L20 candidate headers I32[2049], their valid counts, combined K[block_count,544] from 8 owners, page tables, and the main pool enter L24; this layer rechecks them with local Q/W and publishes new I32[513] selection headers. [Address lookup](../../common/tensor-shapes.md#coordinates-encoding-and-runtime-addresses)
+L20 candidate headers I32[2049], their valid counts, split K[position,64] and scales[position,4] from 8 owners, page tables, and the main pool enter L24; this layer rechecks them with local Q/W and publishes new I32[513] selection headers. [Address lookup](../../common/tensor-shapes.md#coordinates-encoding-and-runtime-addresses)
 
 ## Precision and handoff
 
@@ -59,6 +59,6 @@ before SwiGLU, and online softmax.
 
 Before the Q/W projection, the reader verifies L20 acceptance and checks
 the quantization basis. It reads the compressed pool and table, the eight
-candidate headers, all eight combined K replicas and the combined page
-table in order. The checks include the [L20 FP4 limits](../l20_c1_full/tensor-shapes.md#precision-and-handoff).
+candidate headers and split records. The independent CPU reference still
+reads the combined K replicas and the combined page table. The checks include the [L20 FP4 limits](../l20_c1_full/tensor-shapes.md#precision-and-handoff).
 The L24 archive records the actual predecessor reads and execution digests.

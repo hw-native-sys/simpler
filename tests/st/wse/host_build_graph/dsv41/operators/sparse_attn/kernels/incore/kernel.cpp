@@ -18,7 +18,7 @@ static T *sparse_tensor(int64_t value) {
     const auto &tensor = *reinterpret_cast<const Tensor *>(value);
     return reinterpret_cast<T *>(tensor.buffer.addr + tensor.start_offset * get_element_size(tensor.dtype));
 }
-template <bool Online>
+
 static void execute_sparse_attn_native(int64_t *args) {
     using namespace sparse_attn_layout;
     auto *workspace = sparse_tensor<uint8_t>(args[0]);
@@ -33,7 +33,7 @@ static void execute_sparse_attn_native(int64_t *args) {
         bases[i] = args[FIELDS + 2 + i];
     peer::Group lane{workspace, WORKSPACE_BYTES, rank, 5, bases, &barrier};
     sparse_attn_op::ThreadGroups groups[] = {{block, lane}, {block, lane}, {block, lane}, {block, lane}};
-    execute<Online>(
+    execute(
         query, query_src, sparse_tensor<float>(args[2]), sparse_tensor<int32_t>(args[3]), meta[5], meta[6],
         reinterpret_cast<float *>(workspace + LOCAL_STAT), reinterpret_cast<float *>(workspace + ALL_STATS),
         reinterpret_cast<float *>(workspace + PARTIAL_O), reinterpret_cast<float *>(workspace + GATHERED_O),
@@ -45,10 +45,8 @@ static void execute_sparse_attn_native(int64_t *args) {
 }
 
 extern "C" void execute_sparse_attn(int64_t *args) {
-    const auto *metadata = sparse_tensor<uint64_t>(args[0]);
     operator_linx::invoke(args, [&] {
-        if (metadata[8]) execute_sparse_attn_native<true>(args);
-        else execute_sparse_attn_native<false>(args);
+        execute_sparse_attn_native(args);
     });
 }
 extern "C" void kernel_entry(int64_t *args) { execute_sparse_attn(args); }

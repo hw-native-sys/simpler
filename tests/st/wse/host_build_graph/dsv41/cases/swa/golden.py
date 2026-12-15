@@ -7,13 +7,14 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""B=1, T=8 sliding window, generated paged inputs and two independent CPU comparisons."""
+"""B=1, T=8 sliding window with paged inputs and independent CPU references."""
 
 import hashlib
 import json
 
 import numpy as np
 
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.attention import attend
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_attention import window_attention
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.generated_inputs import generated
 from tests.st.wse.host_build_graph.dsv41.cases.common.inputs import Inputs, Tensor
@@ -44,31 +45,40 @@ def make_inputs(case):
     slots[valid] = 128 * read("ori_block_table").ravel()[slots[valid] // 128] + slots[valid] % 128
     if case == "empty_window":
         slots.fill(-1)
-    elif case == "spread_window":
+    elif case in ("spread_window", "whole_window"):
         # Keep the same keys and order while distributing visible slots across ranks.
         for row in slots:
             keys = row[row >= 0]
             row.fill(-1)
             row[np.linspace(0, len(row) - 1, len(keys), dtype=int)] = keys
+    window = read("ori_kv").reshape(256, 544)
+    if case == "whole_window":
+        # Amplify the effect of rounding each shard relative to its prefix peak.
+        window[:, 512:].view("<u2")[:] += 3 << 7
     return Inputs(
         q=Tensor(("token", "head", "channel"), read("q").reshape(8, 64, 512), "bf16"),
-        window=Tensor(("slot", "byte"), read("ori_kv").reshape(256, 544), "u8"),
+        window=Tensor(("slot", "byte"), window, "u8"),
         slots=Tensor(("token", "position"), slots.astype("<i4"), "i32"),
         sink=Tensor(("head",), read("sinks").astype("<f4").ravel(), "fp32"),
     )
 
 
 def reference(inputs):
-    if np.all(inputs["slots"].data == -1):
-        return (np.zeros((16, 32, 512), "<f4"),)
+    q = (inputs["q"].data.astype("<u4") << 16).view("<f4")
+    output = attend(q, inputs["window"].data, inputs["slots"].data, inputs["sink"].data)
+    return output.reshape(16, 32, 512)
+
+
+def window_references(inputs):
+    """Cross-check the unscaled fixtures against both full-window CPU references."""
     window = inputs["window"].data
+    q = (inputs["q"].data.astype("<u4") << 16).view("<f4")
     raw = window[:, :512].astype("i4")
     exponent, fraction = (raw & 127) // 8, raw & 7
     kv = np.where(exponent, (1 + fraction / 8) * np.exp2(exponent - 7), fraction * 2.0**-9)
     kv *= np.where(raw & 128, -1, 1)
     scale = (window[:, 512:].copy().view("<u2").astype("u4") << 16).view("f4")
     kv = _bf16(kv.reshape(256, 16, 32).astype("f4") * scale[:, :, None]).reshape(256, 512)
-    q = (inputs["q"].data.astype("u4") << 16).view("f4")
     output = np.empty_like(q)
     for token, row in enumerate(inputs["slots"].data):
         values = kv[row[row >= 0]]

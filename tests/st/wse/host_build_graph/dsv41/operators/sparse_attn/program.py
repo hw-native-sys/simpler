@@ -22,7 +22,6 @@ def build_program(work_dir, *, pto_isa_root=None, chained=True):
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler("wsesim")
-    # Both source entry modes share the same native object; binding metadata selects one.
     incore = compiler.compile_incore(
         str(HERE / "kernels/incore/kernel.cpp"),
         core_type="",
@@ -36,7 +35,7 @@ def build_program(work_dir, *, pto_isa_root=None, chained=True):
         build_dir=str(work_dir),
     )
     return ChipCallable.build(
-        signature=([D.INOUT] + [D.IN] * 10) * 20,
+        signature=([D.INOUT] + [D.IN] * 10) * 20 + [D.SCALAR] * 2,
         func_name="aicpu_orchestration_entry" if chained else "standalone_attention",
         config_name="aicpu_orchestration_config",
         binary=orch,

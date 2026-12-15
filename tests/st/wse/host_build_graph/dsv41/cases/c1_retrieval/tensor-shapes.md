@@ -4,15 +4,17 @@
 
 Each nonempty scan stripe loads its Q codes, scales and 32 head weights
 once for all four PEs and reuses them across 128-position K blocks.
-Each stripe receives the split page entries covering its own blocks
-at their original offsets. Empty stripes receive no page entries.
+In a full scan, each stripe receives the split page entries covering
+its own blocks at their original offsets. Empty stripes receive no entries.
 The cache retains its combined table for consumers of interleaved records.
 
 The root shares the selected IDs in groups of 32 and pads the tail with
 `INT_MAX`. Each PE accumulates ranks in a local Tile and scatters valid
 IDs and score bits directly. The final score restore follows a Core barrier.
 
-Retrieval reads populated index pages and exposes the main KV pool for Fetch. Each query scans blocks of eight positions across three columns, totaling 15 Cores, in one reticle; padding is masked by valid counts, and the root Core merges Top-512 while also producing at most 2048 candidate blocks.
+L20 scans the full history, publishes Top-512 positions and up to 2048 candidate blocks, and exposes the main KV pool for Fetch.
+
+In L24, [C1 Reindex](../c1_reindex_fa/tensor-shapes.md) reads one `cand_pool` row (`I32[2049]`) per Core. Each stripe receives the full split page table because the candidate blocks can appear in any order. It rescores the listed blocks and publishes up to 512 positions per query. An empty row selects no positions.
 
 ## Inputs, shards and delivery
 
@@ -20,7 +22,7 @@ Retrieval reads populated index pages and exposes the main KV pool for Fetch. Ea
 | ----- | ------------------------ | ------------------------------------ | --------------------------- |
 | Index pages | Separate pages and interleaved pages, each with its own page table | Each of 8 cache Cores holds a copy | Each position has 64 B of FP4 codes and 4 B of E8M0 scales. In the interleaved layout, each eight-position block has 512 B of codes followed by 32 B of scales |
 | Main KV pool | 320 B compressed records on Bailu and the main page table | FA maps selected logical positions to physical rows | Each physical row is 128×page_table[logical_position//128]+offset_within_page |
-| LI scan and selection | 32 heads per query, head dimension 128; K grouped FP4/E8M0, scaled weights BF16[32] (64 B); valid history length floor((start+t+1)/1) | 15 Cores in three columns of the same reticle partition S in blocks of 8 positions; four PEs handle matrix Tiles of 32 positions, padding only the final Tile. After ReLU, QK is converted to BF16 and accumulated in head order 0–31 using BF16 TFMA, with one rounding per fused multiply-add | Each query root gathers 15 summaries and selects at most 512 positions; the header contains an I32 valid count plus 512 I32 IDs, with unused IDs=-1; it also publishes a valid block count and at most 2048 eight-position block IDs |
+| LI scan and selection | 32 heads per query, head dimension 128; K grouped FP4/E8M0, scaled weights BF16[32] (64 B); valid history length floor((start+t+1)/1) | 15 Cores across three columns of one reticle split the sequence into blocks of 8 positions. Each Core scores 128 positions per tile (32 per PE). The final tile is padded as needed. After ReLU, each PE converts QK to BF16 and accumulates heads 0–31 in order using BF16 TFMA, rounding once per fused multiply-add | Each query root merges 15 summaries into an I32 count and 512 I32 position IDs padded with -1. The full scan also publishes a count and up to 2048 block IDs |
 
 ## Tasks and synchronization
 

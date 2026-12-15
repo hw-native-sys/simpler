@@ -16,11 +16,12 @@ import numpy as np
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import retrieval
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.attention import c1_reuse_attention
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_search import dequant, position_scores, validate_top
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_search import dequant, position_scores
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import headers
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.sparse_inputs import make_sample
 from tests.st.wse.host_build_graph.dsv41.common.deployment import FA_GROUPS, LI_GROUPS
 
-CASES = ("fixed_batch", "history_513", "history_16401", "score_rounding_top512")
+CASES = ("fixed_batch", "history_513", "history_16401", "history_128k", "score_rounding_top512")
 
 
 class Tolerance(NamedTuple):
@@ -113,7 +114,14 @@ def make_inputs(case):
     k[:, 512:] = 125
     inputs.update(query=q, weight=rng.uniform(0.01, 0.05, (8, 32)).astype("<f4"), combined=k)
     inputs.update(ratio=1, start=8, combined_pages=np.array([0], "<u4"))
-    return retrieval.with_history(inputs, case, 1, True)
+    inputs = retrieval.with_history(inputs, case, 1, True)
+    if case == "history_128k":
+        # Keep the first query empty. Put the last visible block first, including partial tails.
+        for token, row in enumerate(inputs["blocks"][1:], 1):
+            last = (inputs["start"] + token) // 8
+            inputs["blocks"][token] = np.r_[last, row[row != last][: len(row) - 1]]
+        inputs["weight"][1].fill(0)  # All visible candidates tie for this query.
+    return inputs
 
 
 def logical_inputs(inputs):
@@ -162,31 +170,12 @@ def check_precision(case, views):
     if inputs.get("check_order"):
         return selection_reference(inputs, views)
     logical = logical_inputs(inputs)
-    scored = compute_scores(logical)
-    ids = []
-    sel_bad = 0
-    sel_first = None
-    sel_elements = 0
-    for t, (scores, pos) in enumerate(scored):
-        root = LI_GROUPS[t][0]
-        row = views["selected_positions"][root].view("<i4").ravel()
-        sel_elements += row.size
-        if row[0] != min(len(pos), 512) or not validate_top(row[1:], scores, pos):
-            sel_bad += 1
-            if sel_first is None:
-                sel_first = [t, int(row[0])]
-        ids.append(row[1 : 1 + max(0, min(int(row[0]), 512))])
+    ids = [retrieval.ordered_ids(scores, pos, 512) for scores, pos in compute_scores(logical)]
+    expected_rows = headers(ids, 512).view("<i4")[:, 0]
+    actual_rows = np.stack([views["selected_positions"][group[0]].view("<i4").ravel() for group in LI_GROUPS])
+    selection = measure(actual_rows, expected_rows)
+    selection["source"] = "quant_sparse_lightning_indexer (BF16 FMA scores)"
 
-    extra = {
-        "selected_positions": dict(
-            passed=sel_bad == 0,
-            elements=sel_elements,
-            bad=sel_bad,
-            allowed=0,
-            first=sel_first,
-            source="quant_sparse_lightning_indexer (BF16 FMA scores)",
-        )
-    }
     expected_attn = c1_reuse_attention(
         logical["q"],
         logical["window"],
@@ -197,7 +186,7 @@ def check_precision(case, views):
         ids,
     )
     actual_attn = np.stack([views["attention"][g[0]] for g in FA_GROUPS]).reshape(expected_attn.shape)
-    return report(case, {"attention": (actual_attn, expected_attn, SPARSE_ATTN)}, extra)
+    return report(case, {"attention": (actual_attn, expected_attn, SPARSE_ATTN)}, {"selected_positions": selection})
 
 
 def selection_reference(inputs, views):

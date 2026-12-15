@@ -7,40 +7,51 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Native fetch and public sparse-attention compilation/registration."""
+"""Build and launch KV Fetch and sparse attention with an optional selection gather."""
 
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable, DataType, TaskArgs, TensorArgType
+from simpler.task_interface import ChipCallable, CoreCallable, DataType, TaskArgs, Tensor, TensorArgType
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...operators.sparse_attn.kernels.orchestration.deploy import bind_chained, placement, upload, validate_fetch_inputs
-from ...operators.sparse_attn.kernels.orchestration.layout import FIELDS as ATTENTION_FIELDS
+from ...operators.sparse_attn.kernels.orchestration.deploy import (
+    bind_chained,
+    placement,
+    upload,
+    validate_fetch_inputs,
+)
 from ...operators.sparse_attn.kernels.orchestration.layout import WORKSPACE_BYTES
 from ...operators.sparse_attn.program import build_program as build_attention
 from .. import host_binding
-from ..deployment import require_die
-from ..index_scan_inputs import SELECTION, query_groups
+from ..deployment import pack_core_list, require_die
+from ..exchange import native as exchange
+from ..index_scan_inputs import SELECTION, bind_id_rows, query_groups
+from ..peer_binding import Region
 from ..tensor_transfer import Endpoint
+from ..topology import CORES_PER_DEVICE, FA_GROUPS, scope_placement
 
 
 @dataclass
 class Program:
     fetch: object
     attention: object
+    exchange: object = None
 
     def register(self, worker, deployment):
-        return dict(
+        handles = dict(
             fetch=worker.register(self.fetch),
             attention=worker.register(self.attention),
         )
+        if self.exchange is not None:
+            handles["exchange"] = self.exchange.register(worker, deployment.selection.counts)
+        return handles
 
 
-def build_program(work_dir, *, pto_isa_root=None):
+def build_program(work_dir, *, pto_isa_root=None, gather=False):
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     here = Path(__file__).parent
@@ -56,7 +67,7 @@ def build_program(work_dir, *, pto_isa_root=None):
         ),
     )
     fetch = ChipCallable.build(
-        signature=([D.IN] * 2 + [D.INOUT] * 2 + [D.IN] * 2) * 20 + [D.SCALAR] * 2,
+        signature=([D.IN] * 2 + [D.INOUT] * 2 + [D.IN] * 2) * 20 + [D.SCALAR] * 4,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=compiler.compile_orchestration(
@@ -64,12 +75,16 @@ def build_program(work_dir, *, pto_isa_root=None):
         ),
         children=[(56, core)],
     )
-    return Program(
-        fetch,
-        build_attention(work_dir / "attention", pto_isa_root=pto_isa_root),
-    )
+    attention = build_attention(work_dir / "attention", pto_isa_root=pto_isa_root)
+    selection = None
+    if gather:
+        selection = exchange.build(
+            build_dir=str(work_dir / "exchange"), pto_isa_root=str(pto_isa_root) if pto_isa_root else None
+        )
+    return Program(fetch, attention, selection)
 
 
+HEADER_BYTES = SELECTION * 4
 FIELDS = ("role", "selection", "records", "count", "pages", "pool")
 
 
@@ -80,7 +95,7 @@ class Deployment:
     device_ids: tuple
     endpoints: dict
     next_global_offset: int
-    pool: tuple
+    selection: object = None
 
     @property
     def outputs(self):
@@ -91,62 +106,36 @@ class Deployment:
         return self.attention.output_addresses
 
     def launch(self, orch, handles, config, *, dependencies=()):
+        if self.selection is not None:
+            dependencies = self.selection.launch(orch, handles["exchange"], config, dependencies=dependencies)
         tasks = [host_binding.invocation_args(blueprint, dependencies) for blueprint in self.fetch_args]
         fetched = orch.submit_next_level_group(handles["fetch"], tasks, config, workers=list(range(4)))
         return self.attention.launch(orch, handles["attention"], config, dependencies=(fetched,))
 
-    def verify(self, worker):
-        per_device, readers = [0] * 4, [0] * 4
-        for key, fields in self.endpoints.items():
-            token, half, lane = key
-            child = token // 2
-            index = 10 * (token % 2) + 5 * half + lane
-            fetch = self.fetch_args[child]
-            attention = self.attention.task_args_by_device[child]
-            args = {name: fetch.tensor(len(FIELDS) * index + i) for i, name in enumerate(FIELDS)}
-            fa = {name: attention.tensor(len(ATTENTION_FIELDS) * index + i) for i, name in enumerate(ATTENTION_FIELDS)}
-            if args["pool"] != self.pool[child] or args["pool"] != fa["cache"]:
-                raise AssertionError("Fetch and FA must bind the same home GM pool")
-            expected = dict(
-                role=fields["role"].tensor(shapes=(2,), dtype=DataType.UINT32),
-                selection=fields["selection"].tensor(shapes=(SELECTION,), dtype=DataType.INT32),
-                pages=fields["pages"].tensor(shapes=(fetch.scalar(0),), dtype=DataType.UINT32),
-            )
-            if lane:
-                expected.update(
-                    records=fields["records"].tensor(shapes=(128, 320)),
-                    count=fields["count"].tensor(shapes=(1,), dtype=DataType.UINT32),
-                )
-                if fa["records"] != expected["records"] or fa["lengths"] != expected["count"]:
-                    raise AssertionError("FA must consume the local Fetch records and count")
-                readers[child] += 1
-            if fa["selection"] != expected["selection"] or any(
-                args[name] != tensor for name, tensor in expected.items()
-            ):
-                raise AssertionError("Fetch slot differs from its original owner or byte extent")
-            per_device[child] += 1
-        if per_device != [20] * 4 or readers != [16] * 4:
-            raise AssertionError("C1 requires 80 selection receivers and 64 Fetch readers")
-        return dict(active_cores_per_device=per_device, fetch_readers_per_device=readers)
 
-
-def _pool_views(worker, inputs, memories, devices, offset):
+def _pool_views(worker, inputs, memories, devices, offset, *, allow_views_only):
     if type(offset) is not int or offset < 0:
         raise ValueError("Fetch GM offset must be a nonnegative byte offset")
     resident = inputs.get("pool_binding")
     if resident is None:
         data = np.asarray(inputs["pool"])
         if data.dtype != np.uint8 or data.ndim != 2 or data.shape[1] != 320:
-            raise ValueError("C1 requires a byte pool of 320-byte KV records")
+            raise ValueError("Fetch requires a byte pool of 320-byte KV records")
         slots = len(data)
         start = offset
     else:
         data = None
-        pool = inputs["pool"]
+        if len(resident) != len(devices) or any(not isinstance(view, Tensor) for view in resident):
+            raise ValueError("Fetch requires one pool view per child")
         slots = inputs["pool_slots"]
-        start = pool["global_offset"]
-        if (
-            pool["worker"] is not worker
+        start = resident[0].byte_offset
+        pool = inputs.get("pool")
+        if not isinstance(pool, dict):
+            if not allow_views_only:
+                raise ValueError("resident C1 Fetch requires the producer pool metadata")
+        elif (
+            pool["global_offset"] != start
+            or pool["worker"] is not worker
             or tuple(pool["device_ids"]) != devices
             or pool["memory"] != "global"
             or pool["nbytes"] != slots * 320
@@ -164,44 +153,138 @@ def _pool_views(worker, inputs, memories, devices, offset):
     return views, (windows[0] + start, data), max(offset, (start + slots * 320 + 63) // 64 * 64)
 
 
-def _resident(fields, name, endpoint, owner, nbytes, live):
-    child, core = divmod(owner, 30)
+def _resident(fields, name, endpoint, owner, nbytes, live, *, allow_prefix=False):
+    child, core = divmod(owner, CORES_PER_DEVICE)
     if (
         not isinstance(endpoint, Endpoint)
         or (endpoint.child, endpoint.core) != (child, core)
-        or endpoint.nbytes != nbytes
+        or endpoint.nbytes < nbytes
+        or (not allow_prefix and endpoint.nbytes != nbytes)
     ):
         raise ValueError(f"{name} needs its complete local SRAM binding on Core {owner}")
-    fields[name] = endpoint
+    fields[name] = endpoint if endpoint.nbytes == nbytes else endpoint.slice(0, nbytes)
     live.append((f"{name}[{owner}]", endpoint))
 
 
-def _check_host_selection(selection, groups, page_count, table, slots):
+def selection_headers(ids):
+    """Check ID range before bind_id_rows narrows the values to signed 32-bit words."""
+    rows = tuple(np.asarray(row) for row in ids)
+    for row in rows:
+        if row.size and (row.dtype.kind not in "iu" or np.any(row < 0) or np.any(row > 0x7FFFFFFF)):
+            raise ValueError("invalid selection_fa row")
+    shards = bind_id_rows("selection_fa", SELECTION, rows, 2)
+    return tuple(shards[group[0]] for group in query_groups(2))
+
+
+def _local_headers(selection, groups):
+    """Check independently supplied C1 replicas and yield one header per token."""
     for receivers in groups:
-        first = selection[receivers[0]]
-        for owner in receivers:
+        first = np.asarray(selection[receivers[0]])
+        if first.shape != (1, SELECTION) or first.dtype != np.dtype("<i4"):
+            raise ValueError("selection_fa requires one i32[1,513] header per receiver")
+        count = int(first[0, 0])
+        if not 0 <= count < SELECTION or np.any(first[0, 1 + count :] != -1):
+            raise ValueError("invalid selection_fa count or padding")
+        ids = first[0, 1 : 1 + count]
+        if np.any(ids < 0) or len(np.unique(ids)) != count:
+            raise ValueError("selection_fa requires distinct nonnegative IDs")
+        for owner in receivers[1:]:
             row = np.asarray(selection[owner])
-            if row.shape != (1, SELECTION) or row.dtype != np.dtype("<i4"):
-                raise ValueError("selection_fa requires one i32[1,513] header per receiver")
-            count = int(row[0, 0])
-            if not 0 <= count < SELECTION or np.any(row[0, 1 + count :] != -1):
-                raise ValueError("invalid selection_fa count or padding")
-            ids = row[0, 1 : 1 + count]
-            if np.any(ids < 0) or len(np.unique(ids)) != count or not np.array_equal(row, first):
-                raise ValueError("selection_fa requires consistent rows of distinct nonnegative IDs")
-            if np.any(ids // 128 >= page_count) or (
-                table is not None and np.any(128 * table[ids // 128].astype("i8") + ids % 128 >= slots)
-            ):
-                raise ValueError("selected C1 ID exceeds page table or pool capacity")
+            if row.dtype != first.dtype or not np.array_equal(row, first):
+                raise ValueError("selection_fa requires consistent rows across receivers")
+        yield first
+
+
+def _selection_sources(inputs, memories, devices, owners, workspace_offset):
+    resident = inputs.get("selection_sources")
+    if "selection_offset" in inputs or (resident is not None and "roots" in inputs):
+        raise ValueError("provide Host ids with optional roots, or resident selection_sources")
+    if resident is not None:
+        if len(resident) != 8 or any(not isinstance(e, Endpoint) or e.nbytes < HEADER_BYTES for e in resident):
+            raise ValueError("selection requires eight complete token-root Endpoints")
+        if len({(e.child, e.core) for e in resident}) != 8:
+            raise ValueError("selection sources must occupy eight distinct physical Cores")
+        return tuple(resident), None
+
+    roots = tuple(inputs.get("roots", [group[0] for group in FA_GROUPS[::2]]))
+    if len(roots) != 8 or any(type(r) is not int or not 0 <= r < len(owners) for r in roots) or len(set(roots)) != 8:
+        raise ValueError("roots must name eight distinct logical Cores")
+    headers = selection_headers(inputs["ids"])
+    sources = []
+    for root in roots:
+        child, core = divmod(owners[root], CORES_PER_DEVICE)
+        address = memories[child].get_base_addr(coreid=core) + workspace_offset + WORKSPACE_BYTES + 0x80000
+        sources.append(Endpoint(address, HEADER_BYTES, child, core, devices[child]))
+    return tuple(sources), headers
+
+
+def _gather_selection(worker, fetch, sources, headers, memories, owners, workspace_offset):
+    """Deliver one header per token to the local SRAM views consumed by Fetch."""
+    devices = fetch.device_ids
+    regions = []
+    for token, source in enumerate(sources):
+        if headers is not None:
+            upload(worker, source.address, headers[token])
+        # Keep the full source live through preflight. Only the header is distributed.
+        source = source.slice(0, HEADER_BYTES)
+        window = memories[source.child].get_base_addr(coreid=source.core)
+        member = owners.index(CORES_PER_DEVICE * source.child + source.core)
+        regions.append(Region(member, source.address.base - window.base, source))
+
+    targets = {}
+    for (token, half, lane), fields in fetch.endpoints.items():
+        region = regions[token]
+        rank = FA_GROUPS[2 * token + half][lane]
+        destination = fields["selection"]
+        targets[rank] = destination, ((region.member, region.offset, 0, HEADER_BYTES),)
+    members = 1 + max(*targets, *(region.member for region in regions))
+    receivers = []
+    for rank in range(members):
+        if rank in targets:
+            destination, spans = targets[rank]
+        else:
+            child, core = divmod(owners[rank], CORES_PER_DEVICE)
+            base = memories[child].get_base_addr(coreid=core) + workspace_offset
+            destination = Endpoint(base, 1, child, core, devices[child])
+            spans = ()
+        receivers.append((rank, destination, destination, spans))
+    fetch.selection = exchange.prepare_regions(
+        worker,
+        regions,
+        receivers,
+        memories,
+        members=members,
+        device_ids=devices,
+        global_offset=fetch.next_global_offset,
+        local_barriers=True,
+    )
+    fetch.next_global_offset = fetch.selection.next_global_offset
 
 
 def fetch_attention(  # noqa: PLR0912, PLR0915
-    worker, inputs, selection, *, device_ids, workspace_offset, global_offset, extra_live=(), extra_writes=()
+    worker,
+    inputs,
+    selection=None,
+    *,
+    device_ids,
+    workspace_offset=0,
+    global_offset=0,
+    gather=False,
+    extra_live=(),
+    extra_writes=(),
 ):
+    """Use local selection headers or gather one header per token into the Fetch inputs."""
     devices = tuple(device_ids)
     memories = require_die(worker, devices)
-    pool, (pool_address, data), next_offset = _pool_views(worker, inputs, memories, devices, global_offset)
+    physical = scope_placement(inputs.get("scope_owners"))
+    if gather and (type(global_offset) is not int or global_offset < 0 or global_offset % 64):
+        raise ValueError("selection GM offset must be a nonnegative aligned byte offset")
+    pool, (pool_address, data), next_offset = _pool_views(
+        worker, inputs, memories, devices, global_offset, allow_views_only=gather
+    )
     slots = pool[0].shapes[0]
+    if gather and data is None and pool[0].byte_offset <= global_offset < pool[0].byte_offset + slots * 320:
+        raise ValueError("selection gather GM offset overlaps the live pool")
     pages = inputs.get("page_bindings")
     if pages is None:
         table = np.asarray(inputs["table"])
@@ -211,49 +294,76 @@ def fetch_attention(  # noqa: PLR0912, PLR0915
             or np.any(table < 0)
             or np.any(table >= (slots + 127) // 128)
         ):
-            raise ValueError("invalid C1 page table for the selected pool")
+            raise ValueError("invalid Fetch page table for the selected pool")
         table = table.astype("<u4")
         page_count = len(table)
     else:
         page_count = inputs["page_count"]
     if type(page_count) is not int or page_count <= 0:
         raise ValueError("Fetch needs a nonempty page table")
-    validate_fetch_inputs(inputs)
+    query = validate_fetch_inputs(inputs)
     visible = np.asarray(inputs["visible"], "<i4")
     sink = np.asarray(inputs["sink"], "<f4").reshape(64)
     cache = inputs.get("cache_bindings")
     if cache is None:
-        query = np.asarray(inputs["q"], "<u2").reshape(8, 64, 512)
         window = np.asarray(inputs["window"], "u1").reshape(256, 544)
     groups = query_groups(2)
     owners = {owner for group in groups for owner in group}
     keys = {(token, half, lane) for token in range(8) for half in range(2) for lane in range(5)}
-    host_selection = set(selection) == owners
-    if (not host_selection and set(selection) != keys) or (pages is not None and set(pages) != keys):
-        raise ValueError("C1 requires 80 local selections and page tables")
-    if host_selection:
-        _check_host_selection(selection, groups, page_count, table if pages is None else None, slots)
+    if selection is None:
+        selection = inputs.get("selection_fa")
+    if gather:
+        selection_sources, headers = _selection_sources(inputs, memories, devices, physical, workspace_offset)
+        if headers is not None:
+            roots = [(f"root[{i}]", e) for i, e in enumerate(selection_sources)]
+            extra_writes = [*extra_writes, *roots]
+    elif selection is None:
+        headers = selection_headers(inputs["ids"])
+    elif set(selection) == owners:
+        headers = tuple(_local_headers(selection, groups))
+    elif set(selection) == keys:
+        headers = None
+    else:
+        raise ValueError("Fetch requires 80 local selection headers")
+    if pages is not None and set(pages) != keys:
+        raise ValueError("Fetch requires 80 local page tables")
+    if headers is not None:
+        for row in headers:
+            ids = row[0, 1 : 1 + int(row[0, 0])]
+            if np.any(ids // 128 >= page_count) or (
+                pages is None and np.any(128 * table[ids // 128].astype("i8") + ids % 128 >= slots)
+            ):
+                raise ValueError("selected ID exceeds page table or pool capacity")
     live, writes, incoming = [], [], list(extra_live)
+    if gather:
+        incoming.extend((f"selection_source[{i}]", e) for i, e in enumerate(selection_sources))
     uploads, bindings, workspaces, endpoints = [], {}, {}, {}
     tasks = [TaskArgs() for _ in devices]
+    cores = [[] for _ in devices]
     for token, receivers in enumerate(groups):
         child = token // 2
         for stripe, owner in enumerate(receivers):
             half, lane = divmod(stripe, 5)
             key = token, half, lane
-            _, core = placement(*key, devices)
+            _, core = placement(*key, devices, physical)
+            cores[child].append(core)
             base = memories[child].get_base_addr(coreid=core) + workspace_offset
             workspaces[key] = base
             writes.append((f"attention_workspace{key}", Endpoint(base, WORKSPACE_BYTES, child, core, devices[child])))
             fields = {}
             cursor = WORKSPACE_BYTES
 
-            def alloc(name, payload):
+            def reserve(name, nbytes, source=None):
                 nonlocal cursor
-                endpoint = Endpoint(base + cursor, payload.nbytes, child, core, devices[child])
-                cursor += (payload.nbytes + 63) // 64 * 64
+                endpoint = Endpoint(base + cursor, nbytes, child, core, devices[child])
+                cursor += (nbytes + 63) // 64 * 64
                 fields[name] = endpoint
-                writes.append((f"{name}{key}", endpoint))
+                if source is None or not host_binding.same_span(source.slice(0, nbytes), endpoint):
+                    writes.append((f"{name}{key}", endpoint))
+                return endpoint
+
+            def alloc(name, payload):
+                endpoint = reserve(name, payload.nbytes)
                 uploads.append((endpoint.address, payload))
 
             if cache is None:
@@ -262,19 +372,21 @@ def fetch_attention(  # noqa: PLR0912, PLR0915
                 alloc("window", window)
             else:
                 compact = cache[key].get("query_compact", True)
-                _resident(fields, "query", cache[key]["query"], owner, (32 if compact else 128) * 512 * 2, live)
-                _resident(fields, "window", cache[key]["window"], owner, 256 * 544, live)
+                for name, size in (("query", (32 if compact else 128) * 512 * 2), ("window", 256 * 544)):
+                    _resident(fields, name, cache[key][name], physical[owner], size, live, allow_prefix=gather)
             alloc("sink", sink[32 * half : 32 * (half + 1)])
             alloc("role", np.array([token, lane], "<u4"))
-            if host_selection:
-                alloc("selection", selection[owner])
+            if gather:
+                reserve("selection", HEADER_BYTES, source=selection_sources[token])
+            elif headers is not None:
+                alloc("selection", headers[token])
             else:
-                _resident(fields, "selection", selection[key], owner, SELECTION * 4, incoming)
+                _resident(fields, "selection", selection[key], physical[owner], HEADER_BYTES, incoming)
             alloc("visible", visible[token])
             if pages is None:
                 alloc("pages", table)
             else:
-                _resident(fields, "pages", pages[key], owner, page_count * 4, live)
+                _resident(fields, "pages", pages[key], physical[owner], page_count * 4, live)
             header = fields["selection"].tensor(shapes=(SELECTION,), dtype=DataType.INT32)
             bindings[key] = dict(
                 query=fields["query"].tensor(shapes=(32 if compact else 128, 512), dtype=DataType.BFLOAT16),
@@ -288,14 +400,14 @@ def fetch_attention(  # noqa: PLR0912, PLR0915
                 selection=header,
             )
             if lane:
-                alloc("records", np.full((128, 320), 0xA5, "u1"))
-                alloc("count", np.full((1,), 0xFFFFFFFF, "<u4"))
+                reserve("records", 128 * 320)
+                reserve("count", 4)
                 records = fields["records"].tensor(shapes=(128, 320))
                 count = fields["count"].tensor(shapes=(1,), dtype=DataType.UINT32)
                 bindings[key].update(records=records, lengths=count)
             else:
                 # The uniform Core ABI requires two unused, disjoint writable placeholders on the window lane.
-                alloc("unused", np.zeros(2, "<u4"))
+                reserve("unused", 8)
                 records = fields["unused"].slice(0, 4).tensor()
                 count = fields["unused"].slice(4, 4).tensor(shapes=(1,), dtype=DataType.UINT32)
                 bindings[key]["unused"] = records, count
@@ -307,7 +419,7 @@ def fetch_attention(  # noqa: PLR0912, PLR0915
                 fields["pages"].tensor(shapes=(page_count,), dtype=DataType.UINT32),
                 pool[child],
             )
-            for name, tensor in zip(FIELDS, tensors, strict=True):
+            for name, tensor in zip(FIELDS, tensors):
                 tasks[child].add_tensor(
                     tensor, TensorArgType.INOUT if name in ("records", "count") else TensorArgType.INPUT
                 )
@@ -319,8 +431,13 @@ def fetch_attention(  # noqa: PLR0912, PLR0915
         upload(worker, pool_address, data)
     for address, payload in uploads:
         upload(worker, address, payload)
-    for task in tasks:
+    for task, placement_ids in zip(tasks, cores):
         task.add_scalar(page_count)
         task.add_scalar(slots)
-    attention = bind_chained(worker, bindings, workspaces=workspaces, device_ids=devices, online=True)
-    return Deployment(tuple(tasks), attention, devices, endpoints, next_offset, pool)
+        for word in pack_core_list(placement_ids):
+            task.add_scalar(word)
+    attention = bind_chained(worker, bindings, workspaces=workspaces, device_ids=devices, scope_owners=physical)
+    fetch = Deployment(tuple(tasks), attention, devices, endpoints, next_offset)
+    if gather:
+        _gather_selection(worker, fetch, selection_sources, headers, memories, physical, workspace_offset)
+    return fetch

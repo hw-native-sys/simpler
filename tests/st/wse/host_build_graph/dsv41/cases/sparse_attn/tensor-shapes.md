@@ -7,8 +7,9 @@ Original operator: `models/dsv41/operators/sparse_attn/deploy.py`.
 Shared computation: `models/dsv41/common/sparse_attn/{kernel.cpp,sparse_attn_multi.hpp}`.
 
 Eight queries each carry 64 heads of dimension 512. Each query has two 32-head groups,
-each group has five KV owners. Logical `(token, half, lane)` maps to physical
+each group has five KV owners. By default, logical `(token, half, lane)` maps to physical
 `device_ids[token // 2]`, local Core `6 * lane + 3 * (token % 2) + half`.
+An optional `scope_owners` permutation remaps those Cores within each Device.
 Each Device uses 20 Cores with four PEs; the selected model has 30 Cores per Device.
 Each group root (lane 0) returns BF16 `[32,512]`; reconstructed output is `[16,32,512]`.
 
@@ -20,13 +21,10 @@ Each group root (lane 0) returns BF16 `[32,512]`; reconstructed output is `[16,3
 
 Window rows store 512 E4M3 codes plus 16 BF16 scales (544 bytes).
 Compressed rows store 256 packed E2M1 bytes plus 32 BF16 scales (320 bytes).
-Host standalone deployment resolves the original page table and slices selected positions;
-C1 binds the local `records[128,320]` and single u32 count produced by
-[Fetch](../../common/sparse_attn/fetch.cpp). C2 supplies its own Fetch records and
-a one-word view at byte offset 4 in its two-word lengths buffer.
-Only lanes 1 through 4 consume records and counts. The window lane's
-unused Tensor slots have matching dtypes for native Block admission.
-The common attention does not gather selections or fetch cache pages on C1's behalf.
+Standalone attention resolves page indices on the host. The C1 paths and
+`c2_reuse_fa` use [Fetch](../../common/sparse_attn/fetch.cpp) to supply
+lanes 1–4 with local `U8[128,320]` records and one `U32` count each.
+In `l2_c2_full`, attention reads the paged cache directly.
 
 ## Device storage and arithmetic
 
@@ -36,14 +34,13 @@ A compact chained Q `[32,512]` is packed with device PTO loads/stores into priva
 
 Each Core decodes up to 128 KV records to BF16 `[128,512]`, with PE p decoding rows
 p, p+4, ... and a native Block barrier publishing them before Shared QK/PV.
-Non-online QK preserves eight K64 `TMATMUL` panels followed by `TADD` in source order.
-Online QK preserves 32 K16 panels. Both modes retain native Shared operands and matrix instructions.
+QK uses Shared `TMATMUL` and accumulates 32 K16 panels with `TADD` in order.
 Statistics gather occurs twice over five ranks; root merge gathers four real head rows per
-round and adds ranks 0..4 in order, preserving source BF16 probability/output conversion points.
+round and adds ranks 0..4 in order.
 
 The private workspace occupies 467840 bytes per participating Core. Query, sink, positions,
 window, records and lengths are separately bound ordinary device Tensors. Workspace metadata
-contains only static flags, dimensions and source case counts/modes. Input and workspace owners
+contains binding flags, dimensions, record counts and the KV layout. Input and workspace owners
 must remain alive through grouped completion; buffers cannot be reused while attention runs.
 
 Four full-PE Groups (IDs 0..3) on each Device retain logical five-Core rank order.
@@ -53,9 +50,15 @@ root-only arithmetic never skips the next rendezvous. No cross-Device payload tr
 ## Entry selection and precision
 
 The standalone program binds child ID 1. Chained calls bind ID 134.
-One native object contains both template instantiations. Binding metadata selects
-online softmax for standalone sparse attention, C1 reindex, C1 reuse and all
-three C1 layers.
-SWA and C2 use the regular softmax path. The standalone final check assembles
-all 16 roots into `[8,64,512]` and compares against an independent CPU online
-softmax, including an exact check for `rounding_sink`.
+Both entries use online softmax. For each head, rank i takes the maximum
+of the sink and the scores on ranks 0 through i. It rounds the exponentials
+relative to that peak to BF16 before PV. Each rank rescales its FP32 mass
+and PV result to the final peak. The root divides the merged numerator
+by the denominator, which counts the sink once.
+
+[SWA](../swa/tensor-shapes.md) and dense attention split the 128 window
+slots across five ranks before masking padding. With compressed KV, rank 0
+owns the window and ranks 1–4 each own up to 128 selected records.
+
+The standalone check assembles all 16 roots into `[8,64,512]` and compares
+against an independent CPU online softmax. `rounding_sink` must match exactly.

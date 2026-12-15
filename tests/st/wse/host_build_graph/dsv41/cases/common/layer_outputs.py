@@ -297,10 +297,7 @@ def verify_candidate_pool(binding):
 
 def verify_c1_fetch(binding, layer, positions, pool, table):
     """Check the full local headers and identify actual readers separately."""
-    if layer == 24:
-        fetch = binding.stages["reindex"].fetch
-    else:
-        fetch = binding.stages["indexed_attention" if layer == 20 else "c1_reuse_fa"]
+    fetch = binding.stages["c1_reuse_fa" if layer == 25 else "indexed_attention"]
     for token, group in enumerate(LI_GROUPS):
         for stripe, owner in enumerate(group[:10]):
             half, lane = divmod(stripe, 5)

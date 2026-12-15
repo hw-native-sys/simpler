@@ -13,7 +13,6 @@
 using namespace pto;
 using BF = __bf16;
 
-template <bool online_softmax>
 static void compute_sparse_attn(
     BF *query, const BF *query_src, float *sink, const int32_t *positions, uint32_t count, uint32_t mode,
     float *local_stat, float *all_stats, float *partial_o, BF *kv_block, const uint8_t *window_pool,
@@ -67,7 +66,7 @@ static void compute_sparse_attn(
             mode = paged ? 3 : 1;
         }
     }
-    sparse_attn_op::sparse_attn_partial_matmul<BF, 512, online_softmax>(
+    sparse_attn_op::sparse_attn_partial_matmul<BF, 512>(
         local_stat, all_stats, partial_o + 16 * pe * 512, query, window_pool, records ? records : cache_pool, positions,
         count, mode, kv_block, sink + 8 * pe, groups, paged ? cache_pages : nullptr, paged ? page_count : 0, cache_rows
     );
@@ -78,7 +77,6 @@ using Mem = global_tensor<float, RowMajor<1, 32>>;
 using BFVec = VecTileM32<BF, 1, 32>;
 using BFMem = global_tensor<BF, RowMajor<1, 32>>;
 
-template <bool online_softmax>
 static void merge_sparse_attn(
     float *local_stat, float *partial_o, float *gathered_o, BF *output, sparse_attn_op::ThreadGroups *groups
 ) {
@@ -94,7 +92,7 @@ static void merge_sparse_attn(
         );
         if (lane.rank() != 0) continue;
         Vec denominator;
-        if constexpr (online_softmax) TEXPANDS(denominator, local_stat[first + pe]);
+        TEXPANDS(denominator, local_stat[first + pe]);
         for (unsigned k = 0; k < 512; k += 32) {
             Vec total;
             TEXPANDS(total, 0.0f);
@@ -104,7 +102,7 @@ static void merge_sparse_attn(
                 TLOAD(part, src);
                 TADD(total, total, part);
             }
-            if constexpr (online_softmax) TDIV(total, total, denominator);
+            TDIV(total, total, denominator);
             BFVec result;
             TCVT(result, total);
             BFMem dest(output + (first + pe) * 512 + k);
@@ -113,7 +111,6 @@ static void merge_sparse_attn(
     }
 }
 
-template <bool online_softmax>
 static void execute(
     BF *query, const BF *query_src, float *sink, const int32_t *positions, uint32_t count, uint32_t mode,
     float *local_stat, float *all_stats, float *partial_o, float *gathered_o, BF *output, BF *kv_block,
@@ -121,11 +118,11 @@ static void execute(
     bool chained, unsigned has_selection, const uint8_t *records, const uint32_t *lengths, const uint32_t *cache_pages,
     uint64_t page_count, uint64_t cache_rows, sparse_attn_op::ThreadGroups *groups
 ) {
-    compute_sparse_attn<online_softmax>(
+    compute_sparse_attn(
         query, query_src, sink, positions, count, mode, local_stat, all_stats, partial_o, kv_block, window_pool,
         cache_pool, selection, visible, chained, has_selection, records, lengths, cache_pages, page_count, cache_rows,
         groups
     );
     groups[get_pe_id()].block.sync();
-    merge_sparse_attn<online_softmax>(local_stat, partial_o, gathered_o, output, groups);
+    merge_sparse_attn(local_stat, partial_o, gathered_o, output, groups);
 }

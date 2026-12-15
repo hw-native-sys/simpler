@@ -12,8 +12,9 @@
 from pathlib import Path
 
 from ...common.indexer_build import add_qw
-from ...operators.c1_reindex_fa import program as reindex
-from ..l0_swa.program import build as base_build
+from ...common.sparse_attn import fetch
+from ...operators.retrieval import program as retrieve
+from ..l0_swa.program import build_backbone
 from .kernels.orchestration.deploy import deploy
 
 __all__ = ["build", "deploy", "resident_outputs"]
@@ -21,7 +22,7 @@ __all__ = ["build", "deploy", "resident_outputs"]
 
 def build(platform="wsesim", *, build_dir, pto_isa_root=None, publish_layer_output=False):
     root = Path(build_dir)
-    programs = base_build(
+    programs = build_backbone(
         platform,
         build_dir=root / "output_ffn",
         pto_isa_root=pto_isa_root,
@@ -32,7 +33,8 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, publish_layer_outp
     programs["index_project"] = add_qw(
         platform, build_dir=root / "index_project", pto_isa_root=pto_isa_root, with_k=False
     )
-    programs["reindex"] = reindex.build_program(root / "reindex", pto_isa_root=pto_isa_root)
+    programs["reindex"] = retrieve.build_program(root / "reindex", pto_isa_root=pto_isa_root)
+    programs["indexed_attention"] = fetch.build_program(root / "indexed_attention", pto_isa_root=pto_isa_root)
     return programs
 
 

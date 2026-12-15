@@ -9,17 +9,16 @@
 
 """Original whole-operator cases with native resident ownership and reuse checks."""
 
-import json
-
 import numpy as np
 import pytest
 from simpler import Worker
 from simpler.task_interface import CallConfig
 
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16_bytes
 from tests.st.wse.host_build_graph.dsv41.common.deployment import FA_GROUPS
+from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.index_scan_inputs import SELECTION, bind_id_rows
-from tests.st.wse.host_build_graph.dsv41.operators.c1_reuse_fa.kernels.orchestration.deploy import deploy
-from tests.st.wse.host_build_graph.dsv41.operators.c1_reuse_fa.program import build_program
+from tests.st.wse.host_build_graph.dsv41.common.sparse_attn.fetch import build_program, fetch_attention
 
 from . import application
 
@@ -70,6 +69,7 @@ def test_c1_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile,
             pytest.fail("invalid C1 header reached a device write")
 
         def run(inputs):
+            options = dict(device_ids=devices)
             if case == "fixed_batch":
                 with monkeypatch.context() as guard:
                     guard.setattr(worker, "copy_to", reject_write)
@@ -78,19 +78,26 @@ def test_c1_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile,
                     too_many[0, 0], negative[0, 1] = SELECTION, -1
                     for header in (rows[0].astype("<i8"), rows[0][:, :-1], too_many, negative):
                         with pytest.raises(ValueError, match="selection_fa"):
-                            deploy(worker, dict(inputs, selection_fa={**rows, 0: header}), device_ids=devices)
+                            fetch_attention(worker, dict(inputs, selection_fa={**rows, 0: header}), **options)
                 for invalid in ([-1], [0, 0], list(range(513))):
                     with pytest.raises(ValueError, match="selection_fa"):
-                        deploy(worker, dict(inputs, ids=[invalid, *inputs["ids"][1:]]), device_ids=devices)
+                        fetch_attention(worker, dict(inputs, ids=[invalid, *inputs["ids"][1:]]), **options)
                 with pytest.raises(ValueError, match="page table"):
-                    deploy(
-                        worker, dict(inputs, ids=[[128 * len(inputs["table"])], *inputs["ids"][1:]]), device_ids=devices
+                    fetch_attention(
+                        worker, dict(inputs, ids=[[128 * len(inputs["table"])], *inputs["ids"][1:]]), **options
                     )
-            deployment = deploy(worker, inputs, device_ids=devices)
+            deployment = fetch_attention(worker, inputs, **options)
             handles = program.register(worker, deployment)
-            evidence = []
+            output_shape = (32, 512)
+            nan_output = bf16_bytes(np.full(output_shape, np.nan, dtype=np.float32))
             previous = None
             for generation in range(2):
+                for fields in deployment.endpoints.values():
+                    if "records" in fields:
+                        upload(worker, fields["records"].address, b"\xa5" * fields["records"].nbytes)
+                        upload(worker, fields["count"].address, b"\xff" * fields["count"].nbytes)
+                for address in deployment.output_addresses.values():
+                    upload(worker, address, nan_output)
                 config = CallConfig()
                 config.output_prefix = str(tmp_path / f"run_{generation}")
 
@@ -98,7 +105,6 @@ def test_c1_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile,
                     deployment.launch(orch, handles, config)
 
                 worker.submit(launch).wait(timeout=1800)
-                evidence.append(deployment.verify(worker))
                 for (token, _, lane), fields in deployment.endpoints.items():
                     if not lane:
                         assert "records" not in fields and "count" not in fields
@@ -113,16 +119,14 @@ def test_c1_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile,
                 attention = {}
                 for i, group in enumerate(FA_GROUPS):
                     token, half = divmod(i, 2)
-                    bits = read(worker, deployment.output_addresses[token, half], (32, 512), "<u2")
+                    bits = read(worker, deployment.output_addresses[token, half], output_shape, "<u2")
                     attention[group[0]] = (bits.astype("<u4") << 16).view("<f4")
                 views["attention"] = attention
                 actual = np.stack([attention[group[0]] for group in FA_GROUPS])
+                assert np.isfinite(actual).all()
                 if previous is not None:
                     np.testing.assert_array_equal(actual, previous)
                 previous = actual.copy()
-            (tmp_path / "evidence.json").write_text(
-                json.dumps(dict(case=case, generations=2, evidence=evidence), indent=2) + "\n"
-            )
             return dict(attention=actual)
 
         def compare(actual, expected=None, *, atol=0, rtol=0, max_nrms=None, final_check=None):
@@ -132,10 +136,9 @@ def test_c1_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile,
                 return
             actual, expected = np.asarray(actual), np.asarray(expected)
             assert actual.shape == expected.shape
-            assert np.isfinite(actual).all()
             np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol)
             if max_nrms is not None:
-                for a, b in zip(actual, expected, strict=True):
+                for a, b in zip(actual, expected):
                     delta = np.linalg.norm(a.astype("f8") - b)
                     norm = np.linalg.norm(b.astype("f8"))
                     assert delta <= max_nrms * norm

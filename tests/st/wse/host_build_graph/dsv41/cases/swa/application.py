@@ -9,11 +9,14 @@
 
 from . import golden
 
-cases = ("padded_window", "empty_window", "spread_window")
+cases = ("padded_window", "empty_window", "spread_window", "whole_window")
 
 
 def example(case, run, compare):
     inputs = golden.make_inputs(case)
     output = run(inputs)["attention"]
-    for expected in golden.reference(inputs):
-        compare(output, expected, atol=0.002, rtol=0.016, max_nrms=0.008)
+    expected = [golden.reference(inputs)]
+    if case in ("padded_window", "spread_window"):
+        expected.extend(golden.window_references(inputs))
+    for value in expected:
+        compare(output, value, atol=0.002, rtol=0.016, max_nrms=0.008)

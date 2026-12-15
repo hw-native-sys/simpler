@@ -34,8 +34,8 @@ from .....operators.gate.kernels.orchestration.deploy import route_capacity
 from .....operators.hc_ffn import program as hc_ffn
 from .....operators.hc_ffn.kernels.orchestration import layout as hc_layout
 from .....operators.mla_prolog import program as mla_prolog
+from .....operators.sparse_attn.kernels.orchestration.deploy import bind_window
 from .....operators.sparse_attn.kernels.orchestration.layout import WORKSPACE_BYTES
-from .....operators.swa.kernels.orchestration.deploy import bind_resident as swa
 from .....operators.wo_input import program as wo_input
 from .....operators.wo_input.kernels.orchestration import layout as input_layout
 from .....operators.wo_projection import program as wo_projection
@@ -122,9 +122,7 @@ def index_projection(inputs):
 def _swa_frames(binding, inputs, child, core):
     # The two head halves occupy columns 0, 1, 3 and 4 of each row.
     if core % 3 != 2:
-        half = core % 3
-        sink = np.asarray(inputs["sliding"][1])[32 * half : 32 * (half + 1)]
-        yield "swa", binding.offset("swa"), WORKSPACE_BYTES + (sink.nbytes + 63) // 64 * 64 + 128 * 4
+        yield "swa", binding.offset("swa"), WORKSPACE_BYTES + 32 * 4 + 128 * 4
 
 
 def _validate_residual(binding, inputs, memories, endpoints, attention_frames):
@@ -430,11 +428,12 @@ def deploy(
                 linked[token, half, lane] = dict(
                     query=cache.outputs["query"][owner], window=cache.outputs["window"][owner], query_compact=True
                 )
-    attention = swa(
+    attention = bind_window(
         worker,
         dict(cache_bindings=linked, visible=slots, sink=sink),
         device_ids=device_ids,
         workspace_offset=binding.offset("swa"),
+        chained=True,
     )
     binding.stages["swa"] = attention
     handle = worker.register(built["swa"])

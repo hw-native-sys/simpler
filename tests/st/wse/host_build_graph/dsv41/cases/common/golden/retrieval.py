@@ -186,7 +186,7 @@ def check_selection(  # noqa: PLR0912
         if row[0] != min(len(pos), 512) or not validate_top(row[1:], scores, pos):
             errors.append(f"query {t}: invalid visible position, padding, count, duplicate or score threshold")
         ids.append(row[1 : 1 + row[0]])
-        if ordered and not np.array_equal(ids[-1], ordered_ids(scores, pos, 512, recheck or cutoff_last)):
+        if ordered and not np.array_equal(ids[-1], ordered_ids(scores, pos, 512, cutoff_last)):
             errors.append(f"query {t}: selected positions differ in membership or publication order")
         if ratio == 1 and not recheck:
             maxima = np.maximum.reduceat(scores, np.arange(0, visible, 8))

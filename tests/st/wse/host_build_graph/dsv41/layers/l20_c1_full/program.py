@@ -15,7 +15,7 @@ from ...common.indexer_build import add_qw
 from ...common.sparse_attn import fetch as attention
 from ...operators.c1_compressor import program as compressor
 from ...operators.retrieval import program as retrieve
-from ..l0_swa.program import build as base_build
+from ..l0_swa.program import build_backbone
 from .kernels.orchestration.deploy import deploy
 
 __all__ = ["build", "deploy", "resident_outputs"]
@@ -25,7 +25,7 @@ def build(
     platform="wsesim", *, build_dir, pto_isa_root=None, publish_layer_output=False, k_postprocess="single_pe_sram"
 ):
     root = Path(build_dir)
-    programs = base_build(
+    programs = build_backbone(
         platform,
         build_dir=root / "output_ffn",
         pto_isa_root=pto_isa_root,
@@ -53,8 +53,7 @@ def resident_outputs(binding):
         table=main["table"],
         pool_binding=main["pool"]["home_tensors"],
         pool_slots=main["pool"]["shape"][0],
-        combined_sources=tuple(index["combined_k"]["endpoints"][r] for r in range(8)),
-        combined_pages=index["combined_table"],
+        index_cache=index,
         index_cache_basis=binding.layer_contract["index_cache_basis"],
         cand_pool=binding.outputs["cand_pool"],
         completion=binding.completion,

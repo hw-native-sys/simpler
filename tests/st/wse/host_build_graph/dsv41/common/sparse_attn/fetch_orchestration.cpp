@@ -8,12 +8,13 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "orchestration_api.h"
+#include "../core_placement.h"
 #include <vector>
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = 20 * 6 + 2};
+    return {.expected_arg_count = 20 * 6 + 4};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+    const dsv41::CoreList cores(args, 2);
     std::vector<CoreTaskArgs> blocks(20);
     WseLaunchSpec launch;
     launch.thread_num = 4;
@@ -26,7 +27,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
                     else blocks[i].add_input(args.tensor(6 * i + field).ref());
                 }
                 blocks[i].add_scalar(args.scalar<uint64_t>(0), args.scalar<uint64_t>(1));
-                launch.placement.emplace_back(6 * lane + 3 * token + half);
+                launch.placement.emplace_back(cores.core_at(i));
                 launch.block_args.push_back(&blocks[i]);
             }
     CoreTaskArgs invocation;

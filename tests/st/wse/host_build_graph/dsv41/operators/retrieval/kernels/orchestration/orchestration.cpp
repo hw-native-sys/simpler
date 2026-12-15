@@ -11,7 +11,7 @@
 #include "../../../../common/core_map.h"
 #include <vector>
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = 30 * 6 + 4 + 3};
+    return {.expected_arg_count = 30 * 5 + 4 + 3};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const auto device = rt_wse_device_id();
@@ -29,13 +29,11 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     for (unsigned token = 0; token < 2; ++token)
         for (unsigned stripe = 0; stripe < 15; ++stripe) {
             const auto i = 15 * token + stripe;
-            blocks[i].add_inout(args.tensor(6 * i).ref());
-            for (unsigned f = 1; f < 4; ++f)
-                blocks[i].add_input(args.tensor(6 * i + f).ref());
+            blocks[i].add_inout(args.tensor(5 * i).ref());
+            for (unsigned f = 1; f < 5; ++f)
+                blocks[i].add_input(args.tensor(5 * i + f).ref());
             for (unsigned f = 0; f < 4; ++f)
-                blocks[i].add_input(args.tensor(30 * 6 + f).ref());
-            for (unsigned f = 4; f < 6; ++f)
-                blocks[i].add_inout(args.tensor(6 * i + f).ref());
+                blocks[i].add_input(args.tensor(30 * 5 + f).ref());
             blocks[i].add_scalar(4 * token);
             launch.placement.emplace_back(dsv41::core_at(args, 0, i));
             launch.block_args.push_back(&blocks[i]);

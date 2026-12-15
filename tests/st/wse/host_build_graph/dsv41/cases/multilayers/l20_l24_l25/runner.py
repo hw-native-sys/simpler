@@ -29,7 +29,7 @@ from ...common.layer_outputs import (
     verify_candidate_pool,
     verify_indexer,
 )
-from ...common.native_validation import read
+from ...common.native_validation import read, verify_full_scan
 from ...common.task_barrier import check_layer
 from ...layers.l20_c1_full.application import candidate_pool
 from ...layers.l20_c1_full.runner import fields as l20_fields
@@ -112,24 +112,30 @@ def verify_resident(binding, inputs):
             for rank, endpoint in enumerate(source.outputs[name]):
                 assert same_span(endpoint, front.input_endpoints[name][rank])
     scan = l24.stages["reindex"]
-    pages = inputs[20].index["history"][1]
+    assert not scan.output_addresses["candidate_blocks"]
+    pages = inputs[20].index["history"][0]
     for token, group in enumerate(LI_GROUPS):
         child = token // 2
         memory = binding.worker.device_memory(worker_id=child)
-        source = l20.outputs["index_cache"]["combined_k"]["endpoints"][token]
-        sram, published, size, device, core = struct.unpack_from("<QQQII", scan.cache_peers.payloads[child], 32 * token)
-        assert (sram, size, device, core) == (source.address.base, source.nbytes, source.device_id, source.core)
-        assert bool(published) == (source.child != child)
+        for name, peer in zip(("split_k", "split_s"), scan.peer_bindings, strict=True):
+            source = l20.outputs["index_cache"][name]["endpoints"][token]
+            sram, published, size, device, core = struct.unpack_from("<QQQII", peer.payloads[child], 32 * token)
+            assert (sram, size, device, core) == (source.address.base, source.nbytes, source.device_id, source.core)
+            assert bool(published) == (source.child != child)
         for stripe, owner in enumerate(group):
-            args = scan.scan_args[child]
-            first = 8 * (15 * (token % 2) + stripe)
+            args = scan.task_args[child]
+            first = 5 * (15 * (token % 2) + stripe)
             location = dict(child=child, core=owner % 30, device_id=binding.device_ids[child])
             local = tensor_endpoint(args.tensor(first + 4), memory, **location)
             assert same_span(local, l20.outputs["cand_pool"][owner])
             table = tensor_endpoint(args.tensor(first + 3), memory, **location)
             np.testing.assert_array_equal(read(binding.worker, table, "<u4", pages.shape), pages)
     pool = l20.outputs["main_cache"]["pool"]
-    for layer, fetch in ((20, l20.stages["indexed_attention"]), (24, scan.fetch), (25, l25.stages["c1_reuse_fa"])):
+    for layer, fetch in (
+        (20, l20.stages["indexed_attention"]),
+        (24, l24.stages["indexed_attention"]),
+        (25, l25.stages["c1_reuse_fa"]),
+    ):
         for key, fields in fetch.endpoints.items():
             token, half, lane = key
             child = token // 2
@@ -189,9 +195,7 @@ def run_with_worker(worker, case, work, *, built=None, config=None, pto_isa_root
             routes[str(layer)]["indexer"] = verify_indexer(child)
         if layer == 20:
             routes["20"]["gen_cand_pool"] = verify_candidate_pool(child)
-        for name in ("retrieve", "indexed_attention", "reindex", "c1_reuse_fa"):
-            if name in child.stages:
-                routes[str(layer)][name] = child.stages[name].verify(worker)
+            routes["20"]["retrieve"] = verify_full_scan(worker, child.stages["retrieve"])
         verify_c1_fetch(
             child,
             layer,

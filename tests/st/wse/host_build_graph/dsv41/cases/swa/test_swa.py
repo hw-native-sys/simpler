@@ -9,16 +9,16 @@
 
 """Original whole-operator cases with native resident ownership and reuse checks."""
 
-import json
-
 import numpy as np
 import pytest
 from simpler import Worker
 from simpler.task_interface import CallConfig
 
-from tests.st.wse.host_build_graph.dsv41.common.deployment import FA_GROUPS
-from tests.st.wse.host_build_graph.dsv41.operators.swa.kernels.orchestration.deploy import deploy
-from tests.st.wse.host_build_graph.dsv41.operators.swa.program import build_program
+from tests.st.wse.host_build_graph.dsv41.common.topology import COLUMNS, RETICLES, ROWS
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.deploy import (
+    bind_window,
+)
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.program import build_program
 
 from . import application
 
@@ -52,11 +52,10 @@ def test_swa(case, tmp_path, st_platform, st_device_ids, native_profile):
     assert native_profile["hardware"]["pe_per_core"] == 4
     devices = tuple(st_device_ids)
     assert len(devices) == 4
-    program = build_program(tmp_path / "build", pto_isa_root=None)
+    program = build_program(tmp_path / "build")
     worker = Worker(
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
     )
-    views = {}
     try:
         worker.init()
         for child in range(4):
@@ -66,9 +65,19 @@ def test_swa(case, tmp_path, st_platform, st_device_ids, native_profile):
                 memory.get_base_addr(coreid=30)
 
         def run(inputs):
-            deployment = deploy(worker, inputs, device_ids=devices)
+            if case == "spread_window":
+                per_device = ROWS * COLUMNS
+                owners = tuple(
+                    child * per_device + core for child in range(RETICLES) for core in reversed(range(per_device))
+                )
+                inputs = dict(inputs, scope_owners=owners)
+            values = {name: value.data if hasattr(value, "axes") else value for name, value in inputs.items()}
+            values["visible"] = values.pop("slots")
+            deployment = bind_window(worker, values, device_ids=devices, chained=True)
+            if case == "spread_window":
+                root = worker.device_memory(worker_id=0).get_base_addr(coreid=per_device - 1)
+                assert deployment.workspaces[0, 0, 0] == root
             handles = worker.register(program)
-            evidence = []
             previous = None
             for generation in range(2):
                 config = CallConfig()
@@ -78,44 +87,21 @@ def test_swa(case, tmp_path, st_platform, st_device_ids, native_profile):
                     deployment.launch(orch, handles, config)
 
                 worker.submit(launch).wait(timeout=1800)
-                if hasattr(deployment, "verify"):
-                    evidence.append(deployment.verify(worker))
-                attention = {}
-                for i, group in enumerate(FA_GROUPS):
-                    token, half = divmod(i, 2)
-                    bits = read(worker, deployment.output_addresses[token, half], (32, 512), "<u2")
-                    attention[group[0]] = (bits.astype("<u4") << 16).view("<f4")
-                views["attention"] = attention
-                if hasattr(deployment, "selected"):
-                    views["selected_positions"] = {
-                        owner: read(worker, endpoint.address, (1, 513), "<i4")
-                        for owner, endpoint in deployment.selected.items()
-                    }
-                    if inputs.get("observe_scores"):
-                        views["scan_scores"] = {
-                            owner: read(worker, endpoint.address, (endpoint.nbytes // 4,), "<f4")
-                            for owner, endpoint in deployment.scan_scores.items()
-                        }
-                actual = np.stack([attention[group[0]] for group in FA_GROUPS])
+                addresses = deployment.output_addresses
+                bits = np.stack([read(worker, addresses[key], (32, 512), "<u2") for key in sorted(addresses)])
+                actual = (bits.astype("<u4") << 16).view("<f4")
                 if previous is not None:
                     np.testing.assert_array_equal(actual, previous)
                 previous = actual.copy()
-            (tmp_path / "evidence.json").write_text(
-                json.dumps(dict(case=case, generations=2, evidence=evidence), indent=2) + "\n"
-            )
-            return dict(attention=actual, selected_positions=views.get("selected_positions"))
+            return dict(attention=actual)
 
-        def compare(actual, expected=None, *, atol=0, rtol=0, max_nrms=None, final_check=None):
-            if final_check is not None:
-                errors, _ = application.final_checks[final_check](case, views)
-                assert not errors, "\n".join(errors)
-                return
+        def compare(actual, expected, *, atol=0, rtol=0, max_nrms=None):
             actual, expected = np.asarray(actual), np.asarray(expected)
             assert actual.shape == expected.shape
             assert np.isfinite(actual).all()
             np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol)
             if max_nrms is not None:
-                for a, b in zip(actual, expected, strict=True):
+                for a, b in zip(actual, expected):
                     delta = np.linalg.norm(a.astype("f8") - b)
                     norm = np.linalg.norm(b.astype("f8"))
                     assert delta <= max_nrms * norm

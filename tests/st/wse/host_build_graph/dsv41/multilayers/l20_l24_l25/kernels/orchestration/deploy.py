@@ -192,7 +192,7 @@ def deploy(
     )
     pages = _compressed_pages(binding, values[20]["attention"]["table"], stage_offsets[20]["compressed_pages"])
     incoming.update(table=None, page_bindings=pages, page_count=2)
-    if not {"pool_binding", "combined_sources", "cand_pool", "global_high_watermark"} <= incoming.keys():
+    if not {"pool_binding", "index_cache", "cand_pool", "global_high_watermark"} <= incoming.keys():
         raise ValueError("L20 must publish actual resident cache and candidate producers")
 
     config.output_prefix = prefix + "-l24" if prefix else ""
@@ -273,7 +273,7 @@ def deploy(
                 f"L{target}.input_window",
             )
     full_scan = "L20.retrieval_scan_and_select"
-    pool_scan = "L24.scan_and_select"
+    pool_scan = "L24.retrieval_scan_and_select"
     trace_handoff(
         binding.handoffs,
         "l20.candidate_blocks_to_pool",
@@ -283,7 +283,7 @@ def deploy(
     )
     trace_handoff(binding.handoffs, "l24.cand_pool_to_scan", l20.outputs["cand_pool"], "L20.gen_cand_pool", pool_scan)
     _trace_attention(binding, 20, l20.stages["indexed_attention"], l20.outputs["selection_fa"], full_scan)
-    _trace_attention(binding, 24, l24.stages["reindex"].fetch, l24.outputs["selection_fa"], pool_scan)
+    _trace_attention(binding, 24, l24.stages["indexed_attention"], l24.outputs["selection_fa"], pool_scan)
     _trace_attention(binding, 25, l25.stages["c1_reuse_fa"], l24.outputs["selection_fa"], pool_scan)
     binding.outputs = {
         f"l{layer}_{name}": value

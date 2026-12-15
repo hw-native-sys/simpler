@@ -14,16 +14,21 @@ import json
 import numpy as np
 import pytest
 from simpler import Worker
-from simpler.task_interface import CallConfig
+from simpler.task_interface import CallConfig, DataType
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_search import dequant
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16, bf16_fma
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.retrieval import ordered_ids, rounding_recheck_sample
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_groups
-from tests.st.wse.host_build_graph.dsv41.common.deployment import FA_GROUPS
+from tests.st.wse.host_build_graph.dsv41.common.deployment import COLUMNS, CORES, FA_GROUPS, LI_GROUPS, RETICLES, ROWS
+from tests.st.wse.host_build_graph.dsv41.common.host_binding import same_span
+from tests.st.wse.host_build_graph.dsv41.common.index_scan_inputs import SELECTION
+from tests.st.wse.host_build_graph.dsv41.common.sparse_attn.fetch import build_program as build_fetch
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
-from tests.st.wse.host_build_graph.dsv41.operators.c1_reindex_fa.kernels.orchestration.deploy import deploy
-from tests.st.wse.host_build_graph.dsv41.operators.c1_reindex_fa.program import build_program
+from tests.st.wse.host_build_graph.dsv41.layers.l24_c1_reindex.kernels.orchestration.deploy import (
+    bind_indexed_attention,
+)
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import build_program
 
 from . import application
 from .golden import compute_scores
@@ -71,7 +76,7 @@ def check_c1_reindex_cutoff_matches_qsli_bf16_fma():
     )
     scores, positions = compute_scores(logical)[0]
     np.testing.assert_array_equal(scores[511:513], [1.0078125, 1.015625])
-    np.testing.assert_array_equal(ordered_ids(scores, positions, 512, threshold_last=True), np.r_[0:511, 512])
+    np.testing.assert_array_equal(ordered_ids(scores, positions, 512), np.r_[0:511, 512])
     # Separate FP32 mul/add + BF16 rounding and pure FP32 sum both drop -2^-25 and pick 511.
     q = fixture["query_codes"].reshape(8, 32, 68)[0]
     dq = dequant(q[:, :64], q[:, 64:])
@@ -89,6 +94,25 @@ def check_c1_reindex_cutoff_matches_qsli_bf16_fma():
     assert fp32[0] == fp32[1]
 
 
+def split_scan_inputs(inputs, *, shift_pages):
+    """Prepare split K/S while the independent reference uses interleaved records."""
+    packed = inputs["combined"]
+    split_pages = inputs["combined_pages"]
+    if shift_pages:
+        # Shift split pages by one physical page. A page holds 16 groups of eight keys.
+        packed = np.roll(packed, 16, axis=0)
+        split_pages = (split_pages + 1) % len(split_pages)
+    split = dict(split_k=packed[:, :512].reshape(-1, 64), split_s=packed[:, 512:].reshape(-1, 4))
+    return dict(
+        inputs,
+        query_codes=inputs["query"],
+        scan_weights=inputs["weight"],
+        cand_pool=inputs["blocks"],
+        history=(split_pages,),
+        read_only_cache=split,
+    )
+
+
 @pytest.mark.parametrize("case", application.cases)
 def test_c1_reindex_fa(case, tmp_path, st_platform, st_device_ids, native_profile, monkeypatch):
     if case == "score_rounding_top512":
@@ -99,7 +123,8 @@ def test_c1_reindex_fa(case, tmp_path, st_platform, st_device_ids, native_profil
     assert native_profile["hardware"]["pe_per_core"] == 4
     devices = tuple(st_device_ids)
     assert len(devices) == 4
-    program = build_program(tmp_path / "build", pto_isa_root=None)
+    program = build_program(tmp_path / "build")
+    fetch_program = build_fetch(tmp_path / "fetch")
     worker = Worker(
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
     )
@@ -116,50 +141,65 @@ def test_c1_reindex_fa(case, tmp_path, st_platform, st_device_ids, native_profil
             pytest.fail("invalid Reindex inputs reached a device write")
 
         def run(inputs):
+            inputs = split_scan_inputs(inputs, shift_pages=case == "history_128k")
+            split = inputs["read_only_cache"]
             if case == "fixed_batch":
                 with monkeypatch.context() as guard:
                     guard.setattr(worker, "copy_to", reject_write)
                     for bad in (
-                        dict(query=inputs["query"][..., :-1]),
-                        dict(weight=inputs["weight"][:, :-1]),
-                        dict(combined=inputs["combined"][:, :-1]),
-                        dict(start=256, blocks=[[16]] * 8),
+                        dict(query_codes=inputs["query_codes"][..., :-1]),
+                        dict(scan_weights=inputs["scan_weights"][:, :-1]),
+                        dict(read_only_cache=dict(split, split_k=split["split_k"][:, :-1])),
+                        dict(start=256, cand_pool=[[16]] * 8),
                     ):
                         with pytest.raises(ValueError):
-                            deploy(worker, dict(inputs, **bad), device_ids=devices)
+                            bind_indexed_attention(worker, dict(inputs, **bad), device_ids=devices)
 
-            deployment = deploy(worker, inputs, device_ids=devices)
+            per_device = ROWS * COLUMNS
+            owners = range(CORES)
+            if case == "history_513":
+                owners = tuple(
+                    child * per_device + core for child in range(RETICLES) for core in reversed(range(per_device))
+                )
+                inputs = dict(inputs, scope_owners=owners)
+            deployment, fetch = bind_indexed_attention(worker, inputs, device_ids=devices)
+            assert not deployment.output_addresses["candidate_blocks"]
+            selected = deployment.outputs["selected_positions"]
+            records = deployment.output_addresses["selected_positions"]
+            assert set(selected) == {group[0] for group in LI_GROUPS}
+            header_bytes = SELECTION * np.dtype("<i4").itemsize
+            for owner, endpoint in records.items():
+                assert selected[owner] == endpoint.tensor(shapes=(1, header_bytes), dtype=DataType.UINT8)
             handles = program.register(worker, deployment)
-            evidence = []
+            fetch_handles = fetch_program.register(worker, fetch)
             previous = None
             for generation in range(2):
                 config = CallConfig()
                 config.output_prefix = str(tmp_path / f"run_{generation}")
 
                 def launch(orch, _args, _config):
-                    deployment.launch(orch, handles, config)
+                    ready = deployment.launch(orch, handles, config)
+                    fetch.launch(orch, fetch_handles, config, dependencies=(ready,))
 
                 worker.submit(launch).wait(timeout=1800)
-                evidence.append(deployment.verify(worker))
                 attention = {}
                 for i, group in enumerate(FA_GROUPS):
                     token, half = divmod(i, 2)
-                    bits = read(worker, deployment.output_addresses[token, half], (32, 512), "<u2")
+                    bits = read(worker, fetch.output_addresses[token, half], (32, 512), "<u2")
                     attention[group[0]] = (bits.astype("<u4") << 16).view("<f4")
                 views["attention"] = attention
                 views["selected_positions"] = {
-                    owner: read(worker, endpoint.address, (1, 513), "<i4")
-                    for owner, endpoint in deployment.selected.items()
+                    owner: read(worker, endpoint.address, (1, 513), "<i4") for owner, endpoint in records.items()
                 }
                 replicas = deployment.outputs["selection_fa"]
                 assert len(replicas) == 80
                 copies = {}
                 for (token, half, lane), endpoint in replicas.items():
+                    assert same_span(endpoint, fetch.endpoints[token, half, lane]["selection"])
                     owner = FA_GROUPS[2 * token + half][lane]
-                    assert (endpoint.child, endpoint.core) == divmod(owner, 30)
+                    assert (endpoint.child, endpoint.core) == divmod(owners[owner], per_device)
                     copies[owner] = read(worker, endpoint.address, (1, 513), "<i4")
                     np.testing.assert_array_equal(copies[owner], views["selected_positions"][FA_GROUPS[2 * token][0]])
-                evidence[-1]["selection_replicas"] = len(copies)
                 if inputs["observe_selection_fa"]:
                     views["selection_fa"] = {owner: row.view("u1") for owner, row in copies.items()}
                 if previous is not None:
@@ -167,20 +207,17 @@ def test_c1_reindex_fa(case, tmp_path, st_platform, st_device_ids, native_profil
                         for owner, value in fields.items():
                             np.testing.assert_array_equal(value, previous[name][owner])
                 previous = views.copy()
-            (tmp_path / "evidence.json").write_text(
-                json.dumps(dict(case=case, generations=2, evidence=evidence), indent=2) + "\n"
-            )
             if case == "fixed_batch":
                 # A resident page may not overlap the Scan metadata, even before the first task starts.
-                pages = {key: fields["pages"] for key, fields in deployment.fetch.endpoints.items()}
+                pages = {key: fields["pages"] for key, fields in fetch.endpoints.items()}
                 arena = (
                     worker.device_memory(worker_id=0).get_base_addr(coreid=0)
-                    + deployment.scan_args[0].tensor(0).byte_offset
+                    + deployment.task_args[0].tensor(0).byte_offset
                 )
                 pages[0, 0, 0] = Endpoint(arena, pages[0, 0, 0].nbytes, 0, 0, devices[0])
                 original = read(worker, arena, (1,), "<u4")
                 with pytest.raises(ValueError, match="overlaps writable"):
-                    deploy(
+                    bind_indexed_attention(
                         worker,
                         dict(inputs, start=inputs["start"] + 1, page_bindings=pages, page_count=len(inputs["table"])),
                         device_ids=devices,
