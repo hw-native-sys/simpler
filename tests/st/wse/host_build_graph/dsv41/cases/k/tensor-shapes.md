@@ -15,7 +15,10 @@ quarter uses five adjacent tree levels. The four sums combine as
 round to BF16, then expand to FP32. The last 64 channels rotate adjacent
 pairs with separate FP32 operations, then round to BF16.
 The default `single_pe_sram` build places Norm and RoPE on PE0.
-The `four_pe` build distributes the quarters over four PEs. A Block
+The `four_pe` build distributes the quarters over four PEs. Each PE
+publishes its FP32 partial once using a masked TMOV to a shared M32 tile.
+Each PE reads the four partials, forms the XOR-1 pairs and adds the pair
+rooted at its XOR-2 neighbor. A Block
 barrier publishes each row before the four PEs read their assigned data.
 
 ## Eight-Core pipeline
@@ -25,13 +28,18 @@ All eight ranks use Cores 0–7 on child 0, with a separate Group for each
 PE lane. X has 1–8 valid rows padded with zeros to `[128,64]`. WK has
 shape `[128,64]`. The projection generates FP32 `[128,128]` partials.
 Each lane reduces 32 columns of each live row in increasing rank order
-and replicates the sums across all eight members.
+and delivers the reduced rows only to the result owner. A reducer keeps
+its own row in place. All eight members participate in the synchronization.
+The postprocessing kernel loads each gamma slice once for all live rows.
+Mode 2 skips the Hadamard matrix upload.
 
 Resident delivery gathers either 128 bytes per normalized C1 row and
 rank or one contiguous live slice per C2 shard. C2 supplies four rows,
 so each gather reads 512 of the producer's 1,024 allocated bytes. Each
 of the eight `input_k64` observations includes the full zero tail.
-External complete padded X bindings use a bounded transfer.
+External X bindings cover the complete padded tensor. The same segment
+gather reads only the live rows from each K64 shard. The destination
+allocation supplies the zero-filled tail.
 
 The result owner exports FP32 partials, BF16 RoPE and output views,
 and `[rows,68]` U8 records. In Indexer mode 2, output aliases RoPE.

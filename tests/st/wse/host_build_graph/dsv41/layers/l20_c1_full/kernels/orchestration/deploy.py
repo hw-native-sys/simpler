@@ -21,8 +21,9 @@ from .....common.indexer_qw import KERNEL_IDS, index_cache_basis, require_index_
 from .....common.peer_binding import Region
 from .....common.sparse_attn.fetch import fetch_attention
 from .....operators.c1_compressor import program as compressor
-from .....operators.c1_retrieval.kernels.orchestration.deploy import bind_resident as retrieve
 from .....operators.mla_prolog.kernels.orchestration.deploy import norm_source
+from .....operators.retrieval.kernels.orchestration.deploy import RetrievalMode
+from .....operators.retrieval.kernels.orchestration.deploy import deploy as retrieve
 from ....index_project import project, projection_inputs
 from ....l0_swa.kernels.orchestration.deploy import index_projection
 from ....l0_swa.program import create_binding, input_window, output_ffn
@@ -115,6 +116,7 @@ def index_and_retrieve(binding, inputs, sparse, k_source, main_cache, index_cach
             ratio=sparse["ratio"],
             publish_pages=True,
         ),
+        mode=RetrievalMode.C1,
         device_ids=binding.device_ids,
         workspace_offset=binding.offset("retrieve", 42 * MIB),
         global_offset=binding.next_global_offset,

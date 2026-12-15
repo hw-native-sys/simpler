@@ -24,19 +24,10 @@ __all__ = ["Program", "build", "prepare"]
 
 @dataclass
 class Program:
-    core: object
-    orchestration: bytes
+    chip: ChipCallable
 
     def register(self, worker):
-        return worker.register(
-            ChipCallable.build(
-                signature=[D.INOUT] * 20 + [D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 10,
-                func_name="aicpu_orchestration_entry",
-                config_name="aicpu_orchestration_config",
-                binary=self.orchestration,
-                children=[(0, self.core)],
-            )
-        )
+        return worker.register(self.chip)
 
 
 def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
@@ -45,7 +36,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     here = Path(__file__).parent
     compiler = KernelCompiler(platform)
     core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 6,
+        signature=[D.INOUT, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 7,
         binary=compiler.compile_incore(
             str(here / "kernels/incore/kernel.cpp"),
             core_type="",
@@ -54,7 +45,13 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
-    orch = compiler.compile_orchestration(
-        "host_build_graph", str(here / "kernels/orchestration/orchestration.cpp"), build_dir=build_dir
+    chip = ChipCallable.build(
+        signature=[D.INOUT] * 20 + [D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 11,
+        func_name="aicpu_orchestration_entry",
+        config_name="aicpu_orchestration_config",
+        binary=compiler.compile_orchestration(
+            "host_build_graph", str(here / "kernels/orchestration/orchestration.cpp"), build_dir=build_dir
+        ),
+        children=[(0, core)],
     )
-    return Program(core, orch)
+    return Program(chip)

@@ -21,14 +21,15 @@ from .....common.c1_cache import bind_index_cache, bind_main_cache
 from .....common.deployment import LI_GROUPS, SOURCE_REVISION, coordinate, require_die
 from .....operators.c2_compressor import program as compressor
 from .....operators.c2_compressor.kernels.orchestration import layout as compressor_layout
-from .....operators.c2_retrieval.kernels.orchestration import layout as scan_layout
-from .....operators.c2_retrieval.kernels.orchestration.deploy import (
-    bind_resident as retrieve,
-)
-from .....operators.c2_retrieval.kernels.orchestration.deploy import (
+from .....operators.k import program as index_key
+from .....operators.retrieval.kernels.orchestration import layout as scan_layout
+from .....operators.retrieval.kernels.orchestration.deploy import (
+    RetrievalMode,
     scan_geometry,
 )
-from .....operators.k import program as index_key
+from .....operators.retrieval.kernels.orchestration.deploy import (
+    deploy as retrieve,
+)
 from .....operators.sparse_attn.kernels.orchestration.deploy import bind_chained, upload
 from .....operators.sparse_attn.kernels.orchestration.layout import WORKSPACE_BYTES
 from .....operators.weights.kernels.orchestration import layout as weights_layout
@@ -374,6 +375,7 @@ def deploy(
             publish_pages=True,
             history=inputs["index"]["history"],
         ),
+        mode=RetrievalMode.C2,
         device_ids=device_ids,
         workspace_offset=OFFSETS["retrieval"],
         global_offset=binding.next_global_offset,

@@ -83,11 +83,21 @@ def _outputs(deployment):
     return result
 
 
+def _check_reduction(worker, deployment):
+    owner = deployment.options["owner"]
+    result = _read(worker, deployment.addresses[owner] + L.PARTIAL, 1024)
+    for row in range(8):
+        source = deployment.addresses[row] + L.PARTIAL + 128 * row
+        assert _read(worker, source, 128) == result[128 * row : 128 * (row + 1)]
+
+
 def _routes(deployment):
     local = foreign = 0
     published = deployment.binding.publications
     for rank, address in enumerate(deployment.addresses):
         observations = np.frombuffer(_read(deployment.worker, address + L.OBS, 4 * 80 * 56), ROUTE).reshape(4, 80)
+        expected = 80 if rank < 8 else 8 if rank == deployment.options["owner"] else 0
+        assert np.count_nonzero(observations["bytes"]) == expected
         consumer = deployment.device_ids[deployment.placement[rank][0]]
         for row in observations:
             for source, record in enumerate(row):
@@ -147,13 +157,7 @@ def run_case(case, work, *, platform="wsesim", capture=False, device_ids=(0, 1, 
             config.output_prefix = str(work / "capture")
             result = {}
             deployment.launch(entry, config=config).wait(timeout=600)
-            replica = None
-            for address in deployment.addresses:
-                partial = np.frombuffer(_read(worker, address + L.PARTIAL, 1024), "<f4")
-                if replica is None:
-                    replica = partial
-                else:
-                    np.testing.assert_array_equal(partial, replica)
+            _check_reduction(worker, deployment)
             if deployment.transfers is not None:
                 deployment.transfers.verify(worker)
             result = _outputs(deployment)

@@ -17,20 +17,20 @@ namespace index_scan_tile {
 using BF = __bf16;
 using Scratch = qli_topk_cooperative::Scratch<16384>;
 static_assert(sizeof(Scratch) <= 208 * 1024);
-inline unsigned score_stripe(
-    unsigned visible, unsigned pages, unsigned stripe, unsigned pe, uint32_t *block_ids, const uint32_t *split_pages,
-    uint8_t *work, uint8_t *query, const BF *weight, BF *score_data, const peer::Group &keys,
-    const peer::Group &scales_group, const wse::BlockGroup &block
+inline void score_stripe(
+    unsigned first, unsigned end, unsigned pages, unsigned pe, const uint32_t *split_pages, uint8_t *work,
+    uint8_t *query, const BF *weight, BF *score_data, const peer::Group &keys, const peer::Group &scales_group,
+    const wse::BlockGroup &block
 ) {
-    const unsigned blocks = (visible + 7) / 8;
-    const unsigned first = blocks * stripe / 15, end = blocks * (stripe + 1) / 15;
+    if (first == end) return;
+    dsv41_qli_topk::QueryTile q;
+    q.load(query, weight);
     auto *codes = work;
     auto *scales = codes + 128 * 64;
     for (unsigned offset = first; offset < end; offset += 16) {
         for (unsigned j = pe; j < 16; j += 4) {
             if (offset + j < end) {
-                unsigned id = offset + j;
-                block_ids[offset + j - first] = id;
+                const unsigned id = offset + j;
                 unsigned page = split_pages[id / 16];
                 if (page >= pages) __builtin_trap();
                 unsigned row = 16 * page + id % 16;
@@ -54,26 +54,20 @@ inline unsigned score_stripe(
             }
         }
         block.sync();
-        dsv41_qli_topk::compute_scores(
-            score_data + 8 * (offset - first), query + 0, codes, scales, weight, 128, pe, block
-        );
+        dsv41_qli_topk::compute_scores(score_data + 8 * (offset - first), q, codes, scales, pe);
+        // The next iteration reuses the staging buffer on all four PEs.
+        block.sync();
     }
-    return end - first;
 }
 
 inline void local_selection(
-    unsigned visible, unsigned blocks, unsigned local_k, unsigned local_b, unsigned pe, int32_t *packet,
-    Scratch *scratch, int32_t *ids, const int32_t *block_ids, BF *score_data, BF *compact_scores,
-    const wse::BlockGroup &block
+    unsigned first, unsigned blocks, unsigned positions, unsigned local_k, unsigned local_b, unsigned pe,
+    int32_t *packet, Scratch *scratch, BF *score_data, BF *compact_scores, const wse::BlockGroup &block
 ) {
-    unsigned positions = 8 * blocks;
-    if (blocks && 8u * (block_ids[blocks - 1] + 1) > visible) positions -= 8 - visible % 8;
-    for (unsigned i = pe; i < positions; i += 4)
-        ids[i] = 8 * block_ids[i / 8] + i % 8;
-    block.sync();
+    // Logical IDs are contiguous within a stripe even when cache pages are remapped.
     int n = qli_topk_cooperative::select<true, false>(
-        reinterpret_cast<BF *>(packet + 2 + local_k), packet + 2, score_data, ids, positions, local_k, 0, *scratch, pe,
-        block
+        reinterpret_cast<BF *>(packet + 2 + local_k), packet + 2, score_data, nullptr, positions, local_k, 8 * first,
+        *scratch, pe, block
     );
     if (pe == 0) packet[0] = n;
     if (local_b) {
@@ -82,7 +76,7 @@ inline void local_selection(
         block.sync();
         auto *dest = packet + 2 + 2 * local_k;
         n = qli_topk_cooperative::select<true, false>(
-            reinterpret_cast<BF *>(dest + local_b), dest, maxima, block_ids, blocks, local_b, 0, *scratch, pe, block
+            reinterpret_cast<BF *>(dest + local_b), dest, maxima, nullptr, blocks, local_b, first, *scratch, pe, block
         );
         if (pe == 0) packet[1] = n;
     }
@@ -100,10 +94,9 @@ inline void merge_selection(
         unsigned n = packet[blocks ? 1 : 0];
         const auto *src = packet + 2 + (blocks ? 2 * local_k : 0);
         const BF *values = reinterpret_cast<const BF *>(src + (blocks ? local_b : local_k));
-        for (unsigned i = pe; i < n; i += 4) {
-            ids[total + i] = src[i];
-            scores[total + i] = values[i];
-        }
+        const unsigned begin = n * pe / 4, end = n * (pe + 1) / 4;
+        peer::copy_bytes(ids + total + begin, src + begin, (end - begin) * sizeof(*src));
+        peer::copy_bytes(scores + total + begin, values + begin, (end - begin) * sizeof(*values));
         total += n;
     }
     block.sync();
@@ -115,23 +108,28 @@ inline void merge_selection(
         cutoff_last && total >= capacity
     );
     if (count < 0) __builtin_trap();
-    for (unsigned i = count + pe; i < capacity; i += 4)
-        header[1 + i] = -1;
+    for (unsigned i = count + pe * 32; i < capacity; i += 4 * 32) {
+        const unsigned rows = capacity - i < 32 ? capacity - i : 32;
+        pto::VecTileM32<int32_t, 32, 1, pto::DYNAMIC, 1> invalid(rows);
+        pto::global_tensor<int32_t, pto::RowMajor<32, 1>> out(header + 1 + i);
+        TEXPANDS(invalid, int32_t{-1});
+        TSTORE(out, invalid);
+    }
     if (pe == 0) header[0] = count;
 }
 
 inline void
 run(unsigned visible, unsigned pages, unsigned local_k, unsigned local_b, unsigned stripe, unsigned pe,
-    uint32_t *split_pages, uint8_t *work, uint8_t *query, const BF *weight, BF *score_data, uint32_t *block_ids,
-    int32_t *packet, Scratch *scratch, int32_t *ids, BF *compact_scores, uint32_t *prefix, int32_t *received,
-    int32_t *selected, int32_t *block_output, const peer::Group &keys, const peer::Group &scales,
-    const peer::Group &lane, const wse::BlockGroup &block, bool cutoff_last) {
-    unsigned blocks = score_stripe(
-        visible, pages, stripe, pe, block_ids, split_pages, work, query, weight, score_data, keys, scales, block
-    );
+    uint32_t *split_pages, uint8_t *work, uint8_t *query, const BF *weight, BF *score_data, int32_t *packet,
+    Scratch *scratch, int32_t *ids, BF *compact_scores, uint32_t *prefix, int32_t *received, int32_t *selected,
+    int32_t *block_output, const peer::Group &keys, const peer::Group &scales, const peer::Group &lane,
+    const wse::BlockGroup &block, bool cutoff_last) {
+    const unsigned blocks = (visible + 7) / 8;
+    const unsigned first = blocks * stripe / 15, end = blocks * (stripe + 1) / 15;
+    const unsigned positions = (end == blocks ? visible : 8 * end) - 8 * first;
+    score_stripe(first, end, pages, pe, split_pages, work, query, weight, score_data, keys, scales, block);
     local_selection(
-        visible, blocks, local_k, local_b, pe, packet, scratch, ids, reinterpret_cast<const int32_t *>(block_ids),
-        score_data, compact_scores, block
+        first, end - first, positions, local_k, local_b, pe, packet, scratch, score_data, compact_scores, block
     );
     exchange::gather_rows(
         lane, pe, 1, prefix, reinterpret_cast<uint8_t *>(packet), reinterpret_cast<uint8_t *>(received), 0

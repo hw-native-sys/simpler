@@ -102,6 +102,11 @@ def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, sour
                 for phase, gather in enumerate(binding.gathers)
                 if phase < 2 or inputs.get("auxiliary_routes", True)
             ]
+            plan = inputs["plan"]
+            assert routes[1]["measured_bytes"] == sum(map(len, plan.li_receivers)) * plan.q_width * 2
+            assert sum(r.endpoint.nbytes for r in binding.gathers[1].region_binding.regions) == (
+                plan.query_count * plan.q_width * 2
+            )
             reports.extend(routes)
             for guard in guards:
                 assert np.all(read(worker, guard, "u1", (guard.nbytes,)) == 0xA5)

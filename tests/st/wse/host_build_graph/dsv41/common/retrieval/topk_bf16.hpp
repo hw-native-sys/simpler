@@ -35,7 +35,6 @@ struct Scratch {
     alignas(512) int32_t raw[Capacity + 32];
     alignas(512) int32_t selected_index[kMaxK + 32];
     alignas(512) int32_t selected_raw[kMaxK + 32];
-    alignas(512) int32_t rank[kMaxK + 32];
     alignas(512) int32_t sorted_raw[kMaxK + 32];
     int32_t slots;
     static constexpr int capacity = Capacity;
@@ -114,11 +113,11 @@ inline void prepare_partition(
         }
 }
 
-// Rank compares complete 16-column M32 blocks. Only the final scratch
+// Rank compares complete 32-column M32 blocks. Only the final scratch
 // block needs INT_MAX sentinels; they are never less than a valid index.
 template <int C>
 inline void pad_selected_tail(int take, Scratch<C> &s) {
-    const int tail = (16 - take % 16) % 16;
+    const int tail = (32 - take % 32) % 32;
     if (tail) {
         VecTileM32<int32_t, 32, 1, DYNAMIC, 1> sentinel(tail);
         TEXPANDS(sentinel, INT_MAX);
@@ -127,54 +126,44 @@ inline void pad_selected_tail(int take, Scratch<C> &s) {
     }
 }
 
-// Rank <=kMaxK unique indices with M32 32x16 comparison blocks. Sixteen
-// comparison columns and all 32 rows occupy complete S32 CELLs (2 KiB).
-// The rank accumulator stays in GM at the dynamic loop backedge because the
-// fixed compiler cannot carry a dynamic Local tile through that PHI.
+// Each 128-byte CELL contains 32 consecutive IDs. Read it as a column
+// for the PE's own rows and as a row for comparisons across all PEs.
 template <int C>
-inline void rank_partition(int take, Scratch<C> &s, int pe, int participants) {
-    using Matrix = VecTileM32<int32_t, 32, 16, DYNAMIC, 16>;
-    using Predicate = PredicateTile<Matrix>;
-    using Rows = VecTileM32<int32_t, 32, 1, DYNAMIC, 1>;
-    using Cols = VecTileM32<int32_t, 32, 16, 1, 16>;
-    using Reduction = VecTileM32<int32_t, 32, 16, DYNAMIC, 1>;
-    for (int p = pe * 32; p < take; p += participants * 32) {
-        const int vr = min_i(32, take - p);
-        Rows mine(vr), rank(vr);
-        global_tensor<int32_t, RowMajor<32, 1>> gm(s.selected_index + p), gr(s.rank + p);
-        TLOAD(mine, gm);
+inline void rank_and_scatter(int32_t *out_indices, int take, Scratch<C> &s, int pe) {
+    using Buffer = SharedMatrixLeft<int32_t, kMaxK / 32, 32, DYNAMIC, 32>;
+    using Matrix = VecTileM32<int32_t, 32, 32>;
+    using Cols = VecTileM32<int32_t, 32, 32, 1, 32>;
+    using Reduction = VecTileM32<int32_t, 32, 32, 32, 1>;
+    const int cells = (take + 31) / 32;
+    Buffer shape(cells);
+    SharedTile<Buffer> indices(shape);
+    global_tensor<int32_t, RowMajor<kMaxK / 32, 32>> source(s.selected_index);
+    TLOAD<1>(indices, source);
+    TileReader ids(indices);
+    C32 lane = load32(lanes);
+    for (int p = pe * 32; p < take; p += 4 * 32) {
+        C32 global_index, rank;
+        TMOV(global_index, ids.template read<SharedMatrixLeft<int32_t, 32, 1>>(p / 32));
+        Matrix mine;
+        TROWEXPAND(mine, global_index);
         TEXPANDS(rank, 0);
-        TSTORE(gr, rank);
-        for (int q = 0; q < take; q += 16) {
+        for (int q = 0; q < cells; ++q) {
             Cols others;
-            global_tensor<int32_t, RowMajor<1, 16>> go(s.selected_index + q);
-            TLOAD(others, go);
-            Matrix a(vr), b(vr), diff(vr), chosen(vr);
-            Predicate mask(vr, 16);
-            TROWEXPAND(a, mine);
-            TCOLEXPAND(b, others);
-            TSUB(diff, a, b);
-            TCMPS<CmpMode::GT>(mask, diff, 0);
+            TMOV(others, ids.template read<SharedMatrixLeft<int32_t, 1, 32>>(q));
+            Matrix comparison, diff, chosen;
+            PredicateTile<Matrix> less;
+            TCOLEXPAND(comparison, others);
+            TSUB(diff, mine, comparison);
+            TCMPS<CmpMode::GT>(less, diff, 0);
             TEXPANDS(chosen, 1);
-            TSELS(chosen, mask, 0, chosen);
-            Reduction partial(vr);
+            TSELS(chosen, less, 0, chosen);
+            Reduction partial;
             TROWSUM(partial, chosen);
-            // Fixed reduction descriptors retain the input physical column width.
-            // Dedicated TROWEXPAND narrows to a 128B CELL; no add-0/multiply-1 copy.
-            Rows reduced(vr), acc(vr);
+            C32 reduced;
             TROWEXPAND(reduced, partial);
-            TLOAD(acc, gr);
-            TADD(acc, acc, reduced);
-            TSTORE(gr, acc);
+            TADD(rank, rank, reduced);
         }
-    }
-}
-
-template <int C>
-inline void scatter_partition(int32_t *out_indices, int take, Scratch<C> &s, int pe, int participants) {
-    for (int p = pe * 32; p < take; p += participants * 32) {
-        C32 rank = load32(s.rank + p), global_index = load32(s.selected_index + p), raw = load32(s.selected_raw + p),
-            lane = load32(lanes), byte_offset;
+        C32 raw = load32(s.selected_raw + p), byte_offset;
         P32 mask;
         TMULS(byte_offset, rank, 4);
         TCMPS<CmpMode::LT>(mask, lane, min_i(32, take - p));

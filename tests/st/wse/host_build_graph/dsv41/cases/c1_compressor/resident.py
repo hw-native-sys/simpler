@@ -116,9 +116,10 @@ def run_resident_case(case, work, *, platform="wsesim", capture=False, device_id
                 suffix = f"_{batch}" if count == 2 else ""
                 compare(actual, expected["latent" + suffix], atol=1e-5, rtol=1e-4, max_nrms=0.008)
                 route = deployment.transfers.verify(worker)
-                assert route["local_sram_pe_spans"] > 0
+                assert route["measured_bytes"] == 80 * 8 * 128
+                assert route["local_bytes"] > 0
                 if count == 2:
-                    assert route["foreign_gm_pe_spans"] > 0
+                    assert route["foreign_bytes"] > 0
                 transfers.append(dict(round=round_index, batch=batch, route=route))
                 routes.append(dict(round=round_index, batch=batch, **_routes(deployment)))
         check_compressor(work / "capture", entry, device_ids, members, batches=2 * count, collect=False)

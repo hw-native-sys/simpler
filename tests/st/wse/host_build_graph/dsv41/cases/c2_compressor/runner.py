@@ -18,24 +18,11 @@ from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import compressor_routes
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor.kernels.orchestration import layout as L
 
 from . import application
-
-ROUTE = np.dtype(
-    [
-        ("source_base", "<u8"),
-        ("extent", "<u8"),
-        ("relative", "<u8"),
-        ("address", "<u8"),
-        ("bytes", "<u8"),
-        ("source_device", "<u4"),
-        ("source_core", "<u4"),
-        ("consumer_device", "<u4"),
-        ("foreign", "<u4"),
-    ]
-)
 
 
 def _read(worker, address, nbytes):
@@ -84,8 +71,6 @@ def _outputs(deployment):
 
 
 def _routes(deployment):
-    local = foreign = 0
-    published = deployment.binding.publications
     publication_batches = set()
     for address in deployment.addresses:
         statistics = np.frombuffer(_read(deployment.worker, address + L.PUBLISH_STATS, 64), "<u8").reshape(4, 2)
@@ -93,54 +78,29 @@ def _routes(deployment):
         assert np.all(statistics[:, 0] == statistics[:, 1] * 6144), statistics
         publication_batches.update(map(int, statistics[:, 1]))
     assert len(publication_batches) == 1
-    for rank, address in enumerate(deployment.addresses):
-        observations = np.frombuffer(_read(deployment.worker, address + L.OBS, 4 * 80 * 56), ROUTE).reshape(4, 80)
-        consumer = deployment.device_ids[deployment.placement[rank][0]]
-        for row in observations:
-            for source, record in enumerate(row):
-                if record["bytes"] == 0:
-                    continue
-                source_child, core = deployment.placement[source]
-                assert record["source_base"] == deployment.addresses[source].base
-                assert record["source_core"] == core
-                assert record["source_device"] == deployment.device_ids[source_child]
-                assert record["consumer_device"] == consumer
-                remote = deployment.device_ids[source_child] != consumer
-                assert bool(record["foreign"]) == remote
-                offset = int(record["relative"])
-                nbytes = int(record["bytes"])
-                assert nbytes > 0 and offset + nbytes <= L.ARENA
-                expected = (
-                    published[source][deployment.placement[rank][0]].base
-                    if remote
-                    else deployment.addresses[source].base
-                ) + offset
-                assert record["address"] == expected
-                foreign += remote
-                local += not remote
-    assert local and foreign
-    from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import directed_routes  # noqa: PLC0415
-    from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint  # noqa: PLC0415
-
-    endpoints = tuple(
-        Endpoint(
-            address,
-            L.ARENA,
-            deployment.placement[rank][0],
-            deployment.placement[rank][1],
-            deployment.device_ids[deployment.placement[rank][0]],
-        )
-        for rank, address in enumerate(deployment.addresses)
-    )
-    writes = directed_routes(
-        deployment.worker,
-        endpoints,
-        lambda target, child: published[target][child].base,
-        L.WRITE_OBS,
-        L.WRITE_COMPLETE,
-        pes=4,
-    )
-    return dict(local_observations=local, foreign_observations=foreign, directed_writes=writes)
+    tables, counts = compressor_routes(deployment, L, [L.OBS, L.PROJECTION_OBS, L.LATENT_OBS])
+    reduction, projection, latent = tables
+    assert np.count_nonzero(reduction["bytes"]) == 4 * 64 * 80
+    assert not np.any(projection["bytes"][8:]) and not np.any(latent["bytes"][8:])
+    odd = deployment.options["start"] & 1
+    for rank in range(8):
+        # A row owner consumes a pair. The final state retains token 6 or 7.
+        tokens = {6 + odd}
+        if rank < 4:
+            tokens.update(token for token in (2 * rank - odd, 2 * rank + 1 - odd) if token >= 0)
+        sources = np.nonzero(projection["bytes"][rank])[1]
+        assert {int(source % 32 // 4) for source in sources} == tokens
+        for pe, source in zip(*np.nonzero(projection["bytes"][rank]), strict=True):
+            record = projection[rank, pe, source]
+            row, col = divmod(int(record["relative"]) - L.K, 2048)
+            assert record["bytes"] == 128 and col % 128 == 0
+            assert source == row * 4 + (col % 512) // 128
+        assert np.count_nonzero(latent["bytes"][rank]) == 4
+        for row in range(4):
+            record = latent[rank, row, row]
+            assert record["bytes"] == 128
+            assert record["relative"] == L.NORMALIZED + rank * 128
+    return counts
 
 
 def run_case(case, work, *, platform="wsesim", capture=False, device_ids=(0, 1, 2, 3)):

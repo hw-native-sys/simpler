@@ -71,6 +71,7 @@ inline __attribute__((always_inline)) void rope_q_tile(
     CubeAccumulatorM16<float, 16, 64> &x, __bf16 *out, const float *sine, const float *cosine, int row, int begin,
     int end, int channel, int output_stride
 ) {
+    if (row >= end || row + 16 <= begin) return;
     using F = VecTileM16<float, 16, 64>;
     if (channel % 128 == 0) {
         store_q_rope(x, out, row, begin, end, channel, output_stride);

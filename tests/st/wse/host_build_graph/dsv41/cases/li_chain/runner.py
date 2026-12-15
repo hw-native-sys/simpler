@@ -142,11 +142,8 @@ def run_case(
                 outputs = _read_outputs(worker, binding, producer)
                 routes = [plan.verify(worker) for plan in binding.q_binding.gathers]
                 assert len(routes) == 2
-                for phase, route in enumerate(routes):
-                    if phase == 0 and binding.q_binding.qr_source is not None:
-                        assert route["local_bytes"] > 0 and route["foreign_bytes"] > 0
-                    else:
-                        assert route["local"] > 0 and route["foreign"] > 0
+                for route in routes:
+                    assert route["local_bytes"] > 0 and route["foreign_bytes"] > 0
                 if producer:
                     norm = binding.weight_binding.transfers.verify(worker)
                     latent = binding.k_binding.delivery.verify(worker)

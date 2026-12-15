@@ -17,7 +17,8 @@ The explicit Hadamard path carries a distinct cache basis.
 
 A token has 15 recipients, covering three adjacent columns of five
 Cores on its logical reticle in column-major order. Each recipient
-uses the local eight-row view at byte 64 of its Q records. The row stride
+gathers the BF16 projection for its own token and writes its encoded
+row into the eight-row view at byte 64 of its Q records. The row stride
 is 2176 bytes. Its own row contains 32 contiguous 68-byte records,
 each with 64 packed code bytes followed by four scales. A single-row
 scan view uses stride zero. L20 can assign fewer Q recipients and

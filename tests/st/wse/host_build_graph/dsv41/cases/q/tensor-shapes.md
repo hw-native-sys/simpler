@@ -27,8 +27,12 @@ A row shuffle handles non-prefix intervals before the bounded store.
 
 ## Packets and handoff
 
-The second gather creates a zero-padded BF16 `[64,128]` block for each
-query. Mode 2 assigns heads `pe, pe+4, ...` and encodes four groups of 32
+The second gather sends each query only to its assigned scan recipients.
+Each recipient assembles its zero-padded BF16 `[64,128]` block at the
+original token offset. With eight queries, 32 heads and 15 recipients
+per query, this moves 983,040 bytes in total. Foreign publication covers
+only the live slices of each phase. The two Hadamard column tiles share
+one input load. Mode 2 assigns heads `pe, pe+4, ...` and encodes four groups of 32
 per head with E2M1 nearest-even rounding. Explicit Hadamard modes 0 and 1
 apply the supplied BF16 transform and FP32 scaling before encoding.
 Each head occupies 64 code bytes followed by four E8M0 bytes.

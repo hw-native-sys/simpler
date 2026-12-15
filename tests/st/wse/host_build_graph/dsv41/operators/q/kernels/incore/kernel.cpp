@@ -61,7 +61,7 @@ extern "C" void frontend_entry4threads(int64_t *args) {
         if (stage == 2 && h.mode == 1) {
             // H and normalization are explicit input values. The scalar factor occupies
             // sine's padded row 8 and is control metadata, not a tensor reduction.
-            float norm = ptr<float>(local + a.sine)[8 * 64];
+            float norm = h.quant_mode == 2 || !h.post_tasks ? 1.f : ptr<float>(local + a.sine)[8 * 64];
             for (int i = 0; i < h.post_tasks; ++i) {
                 int q = tasks[h.qr_tasks + h.qb_tasks + i].row_begin;
                 auto *input = reinterpret_cast<__bf16 *>(destination + h.phase_stride + 64 + q * 64 * 128 * 2);

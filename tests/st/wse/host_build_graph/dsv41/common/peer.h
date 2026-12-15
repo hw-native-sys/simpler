@@ -22,7 +22,7 @@ inline void copy_bytes(void *destination, const void *source, uint64_t bytes) {
     auto *src = reinterpret_cast<const uint8_t *>(source);
     while (bytes) {
         const auto count = bytes < 128 ? bytes : 128;
-        pto::Tile<pto::Location::Vec, uint8_t, 1, 128, pto::BLayout::RowMajor, 1, -1> value(count);
+        pto::VecTileM16<uint8_t, 1, 128, 1, pto::DYNAMIC> value(count);
         pto::global_tensor<uint8_t, pto::RowMajor<1, 128>> from(const_cast<uint8_t *>(src)), to(dst);
         pto::TLOAD(value, from);
         pto::TSTORE(to, value);
@@ -31,12 +31,6 @@ inline void copy_bytes(void *destination, const void *source, uint64_t bytes) {
         bytes -= count;
     }
 }
-
-struct WriteObservation {
-    uint64_t target_sram, extent, relative, address, bytes;
-    uint32_t source_device, source_core, target_device, target_core;
-};
-static_assert(sizeof(WriteObservation) == 56);
 
 // An ordered peer view, analogous to the source cooperative::Group address
 // view. Local groups use admitted SRAM bases; mixed groups select each actual
@@ -51,7 +45,6 @@ struct Group {
     const Endpoint *endpoints = nullptr;
     unsigned device_id = 0;
     RouteObservation *observations = nullptr;
-    WriteObservation *writes = nullptr, *write_completions = nullptr;
 
     unsigned size() const { return members; }
     unsigned rank() const { return logical_rank; }
@@ -78,37 +71,6 @@ struct Group {
         if (is_local()) return local_bases[member] + relative;
         __builtin_trap();
     }
-    uint64_t peer_write_address(unsigned member, uint64_t reference, uint64_t bytes) const {
-        if (!endpoints || member >= members || logical_rank >= members) __builtin_trap();
-        const auto relative = offset(reinterpret_cast<const void *>(reference), bytes);
-        const auto &source = endpoints[logical_rank], &target = endpoints[member];
-        if (target.extent < relative || bytes > target.extent - relative) __builtin_trap();
-        const auto base = target.device_id == device_id ? target.sram : target.published;
-        if (!base || relative > UINT64_MAX - base) __builtin_trap();
-        if (writes)
-            writes[member] = {target.sram,      target.extent,  relative,         base + relative, bytes,
-                              source.device_id, source.core_id, target.device_id, target.core_id};
-        return base + relative;
-    }
-    void complete_peer_write(unsigned producer, void *reference, uint64_t bytes) const {
-        if (!endpoints || producer >= members || logical_rank >= members) __builtin_trap();
-        const auto relative = offset(reference, bytes);
-        const auto &source = endpoints[producer], &target = endpoints[logical_rank];
-        const bool foreign = source.device_id != device_id;
-        if (target.device_id != device_id || relative > target.extent || bytes > target.extent - relative)
-            __builtin_trap();
-        const auto base = foreign ? target.published : target.sram;
-        if (!base || relative > UINT64_MAX - base) __builtin_trap();
-        if (foreign) {
-            copy_bytes(reference, reinterpret_cast<const void *>(base + relative), bytes);
-            pipe_sync();
-        }
-        if (write_completions)
-            write_completions[producer] = {target.sram,     target.extent,       relative,
-                                           base + relative, foreign ? bytes : 0, source.device_id,
-                                           source.core_id,  target.device_id,    target.core_id};
-    }
-    void finish_peer_writes() const { pipe_sync(); }
     bool is_local() const { return local_bases != nullptr; }
     bool has_barrier() const { return barrier != nullptr; }
     uint64_t offset(const void *address, uint64_t bytes = 0) const {
@@ -176,15 +138,14 @@ inline uint64_t publish_rows_for_receivers(
     const Group &group, const void *reference, uint64_t rows, uint64_t row_bytes, uint64_t stride_bytes, unsigned pe,
     unsigned first_owner, unsigned owners_per_row, uint64_t chunk_bytes
 ) {
-    if (pe >= 4 || !group.endpoints || !chunk_bytes || stride_bytes < row_bytes ||
+    if (pe >= 4 || !group.endpoints || first_owner >= group.members || !chunk_bytes || stride_bytes < row_bytes ||
         row_bytes != 4 * owners_per_row * chunk_bytes)
         __builtin_trap();
     const auto *source = reinterpret_cast<const uint8_t *>(reference);
     uint64_t published = 0;
     for (uint64_t row = 0; row < rows; ++row)
         for (unsigned chunk = 0; chunk < owners_per_row; ++chunk) {
-            const auto owner = first_owner + row * owners_per_row + chunk;
-            if (owner >= group.members) __builtin_trap();
+            const auto owner = (first_owner + row * owners_per_row + chunk) % group.members;
             if (group.endpoints[owner].device_id == group.device_id) continue;
             if (!group.endpoints[group.rank()].published) __builtin_trap();
             published +=

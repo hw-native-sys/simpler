@@ -62,7 +62,10 @@ def deploy(worker, inputs, built, work, device_ids):
         )
         outputs["query_rope"] = read(worker, endpoint, "bf16", (1, 32, 128))
     routes = [p.verify(worker) for p in projection.q_binding.gathers]
-    assert len(routes) == 2 and all(row["local"] > 0 and row["foreign"] > 0 for row in routes)
+    assert len(routes) == 2 and all(row["local_bytes"] > 0 and row["foreign_bytes"] > 0 for row in routes)
+    assert routes[1]["measured_bytes"] == 120 * 32 * 128 * 2
+    regions = projection.q_binding.gathers[1].region_binding
+    assert sum(r.endpoint.nbytes for r in regions.regions) == 8 * 32 * 128 * 2
     delivery = plan.verify(worker)
     assert delivery["regions"] == 1 and delivery["receivers"] == 120
     assert delivery["local_bytes"] == 30 * 64 and delivery["foreign_bytes"] == 90 * 64

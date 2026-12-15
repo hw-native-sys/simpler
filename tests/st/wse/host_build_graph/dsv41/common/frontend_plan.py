@@ -169,7 +169,7 @@ class FrontendPlan:
     request: int = 0
     layer: int = 0
     version: int = VERSION
-    q_scope: str = "all_queries"
+    q_scope: str = "per_query"
     hadamard_contract: str = "explicit_bf16_matrix_and_fp32_normalization"
     q_boundary: str = "fp32_projection_rope_then_bf16"
     k_boundary: str = "fp32_sum_to_bf16_then_approved_rmsnorm"
@@ -216,7 +216,7 @@ class FrontendPlan:
             or not 1 <= self.query_count <= 8
             or self.qr_width not in (128, 1280)
             or not 1 <= self.heads <= 32
-            or self.q_scope != "all_queries"
+            or self.q_scope != "per_query"
             or self.epoch < 1
             or self.cache_state != "caller_owned_uncommitted"
             or self.hadamard_contract != "explicit_bf16_matrix_and_fp32_normalization"
@@ -322,7 +322,7 @@ class FrontendPlan:
             for r in range(*t.rows):
                 b, e = t.channels
                 off = (r * n + b) * 2
-                qrope.extend(Segment(t.core, core, off, off, (e - b) * 2) for core in li)
+                qrope.extend(Segment(t.core, core, off, off, (e - b) * 2) for core in self.li_receivers[r])
         latent = []
         for t in self.wk_tasks:
             b, e = t.k
@@ -344,7 +344,7 @@ class FrontendPlan:
                 tuple(t.core for t in self.qr_tasks) + qr_consumers,
             ),
             exchange(
-                "q_allgather", qrope, q * n * 2, q * n * 2, "all_queries", tuple(t.core for t in self.qb_tasks) + li
+                "q_allgather", qrope, q * n * 2, q * n * 2, "per_query", tuple(t.core for t in self.qb_tasks) + li
             ),
             exchange(
                 "k_alltoall",

@@ -212,10 +212,8 @@ inline void compact4(Scratch<C> &s, int n, int threshold, int limit, int pe, boo
 template <bool Complete, int C, class Block>
 inline void
 sort_selected4(__bf16 *out_scores, int32_t *out_indices, int take, Scratch<C> &s, int pe, const Block &block) {
-    // Each PE consumes exactly the rank chunk it produced; only the following
-    // scatter crosses PE ownership and must rendezvous before restore_scores.
-    rank_partition(take, s, pe, 4);
-    scatter_partition(out_indices, take, s, pe, 4);
+    // Scattered scores cross PE ownership and must rendezvous before restore_scores.
+    rank_and_scatter(out_indices, take, s, pe);
     block.sync();
     restore_scores(out_scores, take, s, pe, 4);
     if constexpr (Complete) block.sync();
@@ -273,7 +271,7 @@ inline int select(
     // Stage 4: compact the exact winners, rank by index, and restore score bits.
     if (pe == 0) {
         s.slots = 0;
-        pad_selected_tail(take, s);
+        if constexpr (Sorted) pad_selected_tail(take, s);
     }
     block.sync();
     compact4(s, n, threshold, limit, pe, cutoff_last);

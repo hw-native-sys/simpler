@@ -10,13 +10,13 @@
  */
 #include "orchestration_api.h"
 #include <vector>
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 33}; }
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 34}; }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const auto device = rt_wse_device_id();
     for (uint32_t pe = 0; pe < 4; ++pe) {
         std::vector<wse::GroupMember> members;
         for (uint32_t slot = 0; slot < 20; ++slot) {
-            const auto word = args.scalar<uint64_t>(5 + slot / 12);
+            const auto word = args.scalar<uint64_t>(6 + slot / 12);
             const auto core = uint32_t((word >> (5 * (slot % 12))) & 31);
             members.push_back({device, core, pe});
         }
@@ -32,13 +32,14 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         blocks[core].add_input(args.tensor(20).ref());
         blocks[core].add_inout(args.tensor(21).ref());
         blocks[core].add_inout(args.tensor(22).ref());
-        const auto physical = uint32_t((args.scalar<uint64_t>(5 + core / 12) >> (5 * (core % 12))) & 31);
-        const auto rank = uint32_t((args.scalar<uint64_t>(7 + core / 9) >> (7 * (core % 9))) & 127);
+        const auto physical = uint32_t((args.scalar<uint64_t>(6 + core / 12) >> (5 * (core % 12))) & 31);
+        const auto rank = uint32_t((args.scalar<uint64_t>(8 + core / 9) >> (7 * (core % 9))) & 127);
         blocks[core].add_scalar(rank, device);
         blocks[core].add_scalar(args.scalar<uint64_t>(1));
         blocks[core].add_scalar(args.scalar<uint64_t>(2));
         blocks[core].add_scalar(args.scalar<uint64_t>(3));
         blocks[core].add_scalar(args.scalar<uint64_t>(4));
+        blocks[core].add_scalar(args.scalar<uint64_t>(5));
 
         launch.placement.emplace_back(physical);
         launch.block_args.push_back(&blocks[core]);

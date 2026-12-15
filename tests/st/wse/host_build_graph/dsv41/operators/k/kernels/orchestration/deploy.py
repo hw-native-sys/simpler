@@ -24,7 +24,7 @@ from tests.st.wse.host_build_graph.dsv41.common.index_cache_binding import index
 from tests.st.wse.host_build_graph.dsv41.common.index_traffic import track_transfers
 from tests.st.wse.host_build_graph.dsv41.common.peer_binding import Region
 from tests.st.wse.host_build_graph.dsv41.common.peer_binding import prepare_peers as bind_peers
-from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Edge, Endpoint
+from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 
 from .latent_binding import validate_latent_k64, validate_latent_source
 
@@ -109,13 +109,9 @@ class Binding:
         build_dir = Path(build_dir)
         delivery = {}
         writeback = {}
-        if isinstance(self.delivery, exchange.RegionPlan):
+        if self.delivery is not None:
             delivery = exchange.build(build_dir=build_dir / "delivery", pto_isa_root=pto_isa_root).register(
                 worker, self.delivery.counts, kernel_id=self.delivery.kernel_id
-            )
-        elif self.delivery is not None:
-            delivery = tensor_transfer.build(build_dir=build_dir / "delivery", pto_isa_root=pto_isa_root).register(
-                worker, self.delivery.counts
             )
         if self.writeback is not None and self.writeback.counts:
             writeback = tensor_transfer.build(build_dir=build_dir / "writeback", pto_isa_root=pto_isa_root).register(
@@ -277,7 +273,6 @@ def prepare(  # noqa: PLR0912,PLR0913,PLR0915
         validate_endpoint(endpoint)
     fields = {}
     cursor = {rank: workspace_offset for rank in range(len(members))}
-    edges = []
     uploads = []
 
     def allocate(rank, name, size, payload=None):
@@ -312,19 +307,17 @@ def prepare(  # noqa: PLR0912,PLR0913,PLR0915
                 source = external[source_owner]
                 if not isinstance(source, Endpoint) or source.nbytes != target.nbytes:
                     raise ValueError("K external X must bind a complete padded native Endpoint")
-                edges.append(Edge(source, target))
             allocate(rank, "wk", 128 * 64 * 2, np.ascontiguousarray(wk[:, rank * 64 : (rank + 1) * 64]).tobytes())
             allocate(rank, "partial", 128 * 128 * 4)
         else:
             allocate(rank, "reduced", 3 * 128 * 4, np.asarray(inputs["reduced"], "<f4").tobytes())
         for name in ("gamma", "sine", "cosine", "ht"):
-            value = np.ascontiguousarray(inputs[name])
-            allocate(
-                rank,
-                name,
-                128 if pipeline and source_owner != owner else value.nbytes,
-                None if pipeline and source_owner != owner else value.tobytes(),
-            )
+            used = (not pipeline or source_owner == owner) and (name != "ht" or mode != 2)
+            if used:
+                value = np.ascontiguousarray(inputs[name])
+                allocate(rank, name, value.nbytes, value.tobytes())
+            else:
+                allocate(rank, name, 128)
         for name, size in (
             ("norm", rows * 128 * 2),
             ("rope", rows * 128 * 2),
@@ -387,12 +380,14 @@ def prepare(  # noqa: PLR0912,PLR0913,PLR0915
             global_offset=global_offset,
         )
         global_offset = writeback.next_global_offset
-    if source_records is not None or shards is not None:
-        sources = (
-            [(record["owner"], record["endpoint"]) for record in source_records]
-            if source_records is not None
-            else [(owner, shards["endpoints"][owner].slice(0, 128 * rows)) for owner in shards["owners"]]
-        )
+    if source_records is not None or shards is not None or external is not None:
+        if source_records is not None:
+            sources = [(record["owner"], record["endpoint"]) for record in source_records]
+        elif shards is not None:
+            sources = [(owner, shards["endpoints"][owner].slice(0, 128 * rows)) for owner in shards["owners"]]
+        else:
+            # The destination has a zero-filled M128 tail. Only the live rows cross cores.
+            sources = [(owner, external[owner].slice(0, 128 * rows)) for owner in members]
         delivery = _latent_delivery(
             worker,
             memories,
@@ -403,11 +398,8 @@ def prepare(  # noqa: PLR0912,PLR0913,PLR0915
             sources,
             global_offset,
             inputs.get("gather_kernel_id", 1),
-            sharded=shards is not None,
+            sharded=source_records is None,
         )
-        global_offset = delivery.next_global_offset
-    elif edges:
-        delivery = tensor_transfer.prepare(worker, edges, memories, global_offset=global_offset, device_ids=devices)
         global_offset = delivery.next_global_offset
     args = TaskArgs()
     for rank in range(len(members)):

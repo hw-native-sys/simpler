@@ -9,12 +9,14 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include <pto/pto-inst.hpp>
+#include "../../../../common/shared_relay.h"
 #include "tensor.h"
 #include "intrinsic.h"
 #include "../../../../common/linx_core_context.h"
 #include "../../../../common/c1_latent_norm.h"
 #include "../../../../common/index_cache_tile.h"
-#include "../../../../common/peer.h"
+#include "../../../../common/allreduce/inplace.h"
+#include "../../../../common/exchange/segments.cpp"
 #include "../orchestration/layout.h"
 namespace dsv41::compressor_wkv {
 namespace {
@@ -40,62 +42,25 @@ __attribute__((always_inline)) inline void project_next(ProjectionInput &lhs, BF
 __attribute__((noinline)) void project_shard(BF16 *x, BF16 *weight, float *output) {
     ProjectionInput lhs;
     global_tensor<BF16, RowMajor<Rows, ShardK>> input(x);
-    TLOAD(lhs, input);
+    // One SRAM read for all four column owners. Keep the M8 local matmul layout.
+    SharedTile<SharedMatrixLeft<BF16, Rows, ShardK>> shared;
+    TLOAD<1>(shared, input);
+    TMOV(lhs, shared);
     project_next(lhs, weight, output);
 }
 
-using SumTile = VecTileM32<float, ChunkCols, 1>;
-using SumMemory = global_tensor<float, RowMajor<ChunkCols, 1>>;
-// Static expansion keeps the running sum in a tile and preserves rank order.
-template <unsigned Peer>
-__attribute__((always_inline)) inline void sum_chunk(const peer::Group &lane, float *local, SumTile &previous) {
-    auto *remote = reinterpret_cast<float *>(lane.peer_address(Peer, reinterpret_cast<uint64_t>(local), 128));
-    SumTile value, sum;
-    SumMemory source(remote);
-    TLOAD(value, source);
-    TADD(sum, previous, value);
-    if constexpr (Peer + 1 < ComputeCores) sum_chunk<Peer + 1>(lane, local, sum);
-    else {
-        SumMemory dest(local);
-        TSTORE(dest, sum);
-        lane.publish(local, 128);
-    }
-}
+constexpr unsigned ChunksPerPe = ColsPerPe / ChunkCols;
+constexpr unsigned rotation(unsigned pe) { return pe * (ComputeCores / Pes); }
 
-void reduce_to_row_owners(const peer::Group &lane, unsigned pe, float *slice, bool gather) {
-    constexpr unsigned ChunksPerRow = ColsPerPe / ChunkCols;
-    static_assert(ColsPerPe % ChunkCols == 0 && Rows * ChunksPerRow <= ComputeCores);
-    const unsigned rank = lane.rank();
-    if (lane.size() != ComputeCores || rank >= ComputeCores) __builtin_trap();
-
-    // Each lane waits for its own projection columns, then reduces disjoint N32
-    // chunks in logical rank order. Rotate the chunk owners across lanes.
-    const unsigned rotation = pe * (ComputeCores / Pes);
-    const unsigned chunk = (rank + ComputeCores - rotation) % ComputeCores;
-    if (!gather && chunk < Rows * ChunksPerRow) {
-        auto *local = slice + chunk / ChunksPerRow * Channels + chunk % ChunksPerRow * ChunkCols;
-        auto *remote = reinterpret_cast<float *>(lane.peer_address(0, reinterpret_cast<uint64_t>(local), 128));
-        SumTile first;
-        SumMemory source(remote);
-        TLOAD(first, source);
-        sum_chunk<1>(lane, local, first);
-    }
-    if (!gather && lane.has_barrier()) lane.sync();
-
-    // Only rank r needs the completed row r. A copy overwrites a local slot
-    // only when that slot is not the source of the reduced chunk.
-    if (gather && rank < Rows) {
-        for (unsigned col = 0; col < ChunksPerRow; ++col) {
-            const unsigned owner = (rank * ChunksPerRow + col + rotation) % ComputeCores;
-            if (owner == rank) continue;
-            auto *local = slice + rank * Channels + col * ChunkCols;
-            auto *remote = reinterpret_cast<float *>(lane.peer_address(owner, reinterpret_cast<uint64_t>(local), 128));
-            SumTile sum;
-            SumMemory source(remote), dest(local);
-            TLOAD(sum, source);
-            TSTORE(dest, sum);
-        }
-    }
+void gather_projection(const peer::Group &lane, unsigned pe) {
+    const unsigned row = lane.rank();
+    exchange::gather_segments(lane, pe, row < Rows ? ChunksPerPe * Pes : 0, [=](unsigned index) {
+        const unsigned chunk = index / Pes;
+        const unsigned owner = (row * ChunksPerPe + chunk + rotation(pe)) % ComputeCores;
+        const unsigned col = pe * ColsPerPe + chunk * ChunkCols;
+        const unsigned offset = layout::PARTIAL + (row * Channels + col) * sizeof(float);
+        return exchange::Segment{owner, offset, offset, owner == row ? 0u : 128u};
+    });
 }
 
 template <class T>
@@ -116,20 +81,14 @@ void rmsnorm_shard(float *input, float *gamma, BF16 *output) {
     TMUL(squared, values, values);
 
     NormReduction reduced;
-    Scalar local, first, second, third, fourth, sum01, sum012, sum, mean, stabilized, root, inverse;
+    Scalar local, sum, mean, stabilized, root, inverse;
     // The reduction retains the source pitch in its one-valid-column result.
     TROWSUM(reduced, squared);
     TROWEXPAND(local, reduced);
 
     // Four PEs exchange only their N128 sums and fold them in column order.
     static_assert(Pes == 4);
-    GMOV(first, 0, local);
-    GMOV(second, 1, local);
-    GMOV(third, 2, local);
-    GMOV(fourth, 3, local);
-    TADD(sum01, first, second);
-    TADD(sum012, sum01, third);
-    TADD(sum, sum012, fourth);
+    dsv41::sum_core4_ordered(sum, local);
     TMULS(mean, sum, 1.f / Channels);
     TADDS(stabilized, mean, 1e-6f);
     TSQRT(root, stabilized);
@@ -174,62 +133,31 @@ __attribute__((noinline)) void write_main_row(
         encode_main_groups(rotated, record, first + plain, RopeGroups);
     }
 }
-template <unsigned Rows, unsigned QueryShards, unsigned QueryRowBytes, unsigned ComputeCores>
-inline void gather_published_q(const peer::Group &lane, unsigned pe, const uint8_t *local_source, uint8_t *output) {
-    constexpr unsigned Pes = 4, RowsPerPe = Rows / Pes;
-    static_assert(Rows % Pes == 0);
-    if (pe >= Pes || lane.size() != ComputeCores) __builtin_trap();
-    using QueryTile = pto::VecTileM32<uint8_t, QueryRowBytes, 1>;
-    using QueryMemory = pto::global_tensor<uint8_t, pto::RowMajor<QueryRowBytes, 1>>;
-    const unsigned first_row = pe * RowsPerPe;
-    for (unsigned peer = 0; peer < ComputeCores; ++peer) {
-        const auto *source = local_source;
-        for (unsigned shard = peer; shard < QueryShards; shard += ComputeCores, source += Rows * QueryRowBytes) {
-            for (unsigned row = first_row; row < first_row + RowsPerPe; ++row) {
-                QueryTile values;
-                QueryMemory from(
-                    reinterpret_cast<uint8_t *>(
-                        lane.peer_address(peer, reinterpret_cast<uint64_t>(source + row * QueryRowBytes), QueryRowBytes)
-                    )
-                );
-                QueryMemory to(output + (row * QueryShards + shard) * QueryRowBytes);
-                pto::TLOAD(values, from);
-                pto::TSTORE(to, values);
-            }
-        }
-    }
-}
 
-template <unsigned Rows, unsigned QueryShards, unsigned QueryRowBytes, unsigned ComputeCores, unsigned LatentRowBytes>
-inline void gather_index_q_c1(
-    const peer::Group &lane, unsigned pe, const uint8_t *q_source, uint8_t *q_gather, uint8_t *latent_out
-) {
-    constexpr unsigned Pes = 4, LatentBytesPerPe = LatentRowBytes / Pes;
-    static_assert(LatentRowBytes % Pes == 0 && LatentBytesPerPe % 32 == 0);
-    const unsigned rank = lane.rank();
-    if (lane.size() != ComputeCores || rank >= ComputeCores || pe >= Pes) __builtin_trap();
-    gather_published_q<Rows, QueryShards, QueryRowBytes, ComputeCores>(lane, pe, q_source, q_gather);
-    using LatentTile = pto::VecTileM32<uint8_t, 32, LatentBytesPerPe / 32>;
-    using LatentMemory = pto::global_tensor<uint8_t, pto::RowMajor<32, LatentBytesPerPe / 32>>;
-    auto *latent = latent_out + pe * LatentBytesPerPe;
-    for (unsigned row = 0; row < Rows; ++row) {
-        if (row == rank) continue;
-        auto *dest = latent + row * LatentRowBytes;
-        auto *source =
-            reinterpret_cast<uint8_t *>(lane.peer_address(row, reinterpret_cast<uint64_t>(dest), LatentBytesPerPe));
-        LatentTile values;
-        LatentMemory from(source), to(dest);
-        pto::TLOAD(values, from);
-        pto::TSTORE(to, values);
-    }
-}
+constexpr unsigned QueryShards = 128, QueryRowBytes = 17, LatentRowBytes = Channels * sizeof(BF16);
 
+void gather_index_q_c1(peer::Group lane, unsigned pe) {
+    lane.observations = reinterpret_cast<peer::RouteObservation *>(lane.local + layout::Q_OBS) + pe * ComputeCores;
+    exchange::gather_segments(lane, pe, Rows * QueryShards, [](unsigned index) {
+        const unsigned shard = index / Rows, row = index % Rows;
+        const unsigned from = layout::Q_SOURCE + (shard / ComputeCores * Rows + row) * QueryRowBytes;
+        const unsigned to = layout::Q_GATHER + (row * QueryShards + shard) * QueryRowBytes;
+        return exchange::Segment{shard % ComputeCores, from, to, QueryRowBytes};
+    });
+    lane.observations = reinterpret_cast<peer::RouteObservation *>(lane.local + layout::LATENT_OBS) + pe * ComputeCores;
+    exchange::gather_segments(lane, pe, Rows * Pes, [&](unsigned index) {
+        const unsigned row = index / Pes;
+        const unsigned offset = layout::LATENT + index * (LatentRowBytes / Pes);
+        return exchange::Segment{row, offset, offset, row == lane.rank() ? 0u : LatentRowBytes / Pes};
+    });
+}
 }  // namespace
 }  // namespace dsv41::compressor_wkv
 using namespace dsv41::compressor_wkv;
 extern "C" void compress_wkv_c1_k64(int64_t *args) {
     const auto &arena = *reinterpret_cast<const Tensor *>(args[0]);
-    auto *base = reinterpret_cast<uint8_t *>(arena.buffer.addr) + arena.start_offset;
+    auto *constants = reinterpret_cast<uint8_t *>(arena.buffer.addr) + arena.start_offset;
+    auto *base = constants + args[10] * layout::ARENA;
     const auto &table = *reinterpret_cast<const Tensor *>(args[1]);
     auto *endpoints = reinterpret_cast<const peer::Endpoint *>(table.buffer.addr + table.start_offset);
     const unsigned rank = args[4], device = args[5], phase = args[6], pe = get_pe_id();
@@ -237,37 +165,44 @@ extern "C" void compress_wkv_c1_k64(int64_t *args) {
     const uint64_t start = args[9];
     auto barrier = wse::init_group(args, pe);
     auto lane = peer::mixed_group(base, layout::ARENA, rank, 80, endpoints, device, &barrier);
-    lane.observations = reinterpret_cast<peer::RouteObservation *>(base + layout::OBS) + pe * 80;
+    const auto observations = phase == 2 ? layout::PROJECTION_OBS : layout::OBS;
+    lane.observations = reinterpret_cast<peer::RouteObservation *>(base + observations) + pe * ComputeCores;
     auto *partial = reinterpret_cast<float *>(base + layout::PARTIAL);
     if (phase == 0) {
-        project_shard(
-            reinterpret_cast<BF16 *>(base + layout::X), reinterpret_cast<BF16 *>(base + layout::W) + 128 * pe,
-            partial + 128 * pe
-        );
+        operator_linx::invoke(args, [&] {
+            project_shard(
+                reinterpret_cast<BF16 *>(base + layout::X), reinterpret_cast<BF16 *>(constants + layout::W) + 128 * pe,
+                partial + 128 * pe
+            );
+        });
         barrier.sync();
-        peer::publish_rows(lane, partial, 8, 2048, 2048, pe);
+        auto *published = reinterpret_cast<uint64_t *>(base + layout::PUBLISH_STATS);
+        published[pe] =
+            peer::publish_rows_for_receivers(lane, partial, Rows, 2048, 2048, pe, rotation(pe), ChunksPerPe, 128);
     } else if (phase == 1) {
-        reduce_to_row_owners(lane, pe, partial + 128 * pe, false);
+        allreduce::sum_inplace<Rows, ColsPerPe, Channels, ComputeCores>(
+            lane, {partial + pe * ColsPerPe}, allreduce::Phase::Reduce, rotation(pe)
+        );
     } else if (phase == 2) {
-        reduce_to_row_owners(lane, pe, partial + 128 * pe, true);
+        gather_projection(lane, pe);
         if (rank < 8 && (collect || main_cache))
             operator_linx::invoke(args, [&] {
                 if (main_cache)
                     write_main_row(base, wse::init_block_group(args), pe, rank, partial + rank * 512, start);
                 else
                     rmsnorm_shard(
-                        partial + rank * 512 + pe * 128, reinterpret_cast<float *>(base + layout::GAMMA) + pe * 128,
+                        partial + rank * 512 + pe * 128,
+                        reinterpret_cast<float *>(constants + layout::GAMMA) + pe * 128,
                         reinterpret_cast<BF16 *>(base + layout::LATENT) + rank * 512 + pe * 128
                     );
             });
         if (collect) {
-            lane.publish_striped(base + layout::Q_SOURCE, 272, pe);
+            const unsigned shards = 1 + (rank + ComputeCores < QueryShards);
+            lane.publish_striped(base + layout::Q_SOURCE, shards * Rows * QueryRowBytes, pe);
             if (rank < 8) lane.publish(base + layout::LATENT + rank * 1024 + pe * 256, 256);
         }
     } else if (phase == 3 && collect) {
-        gather_index_q_c1<8, 128, 17, 80, 1024>(
-            lane, pe, base + layout::Q_SOURCE, base + layout::Q_GATHER, base + layout::LATENT
-        );
+        gather_index_q_c1(lane, pe);
     }
 }
 

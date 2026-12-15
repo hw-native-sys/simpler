@@ -124,6 +124,8 @@ def pack_initial_states(inputs, cores):
         destination[64 + 64 * k : 64 + 64 * k + 64 * k // 32] = 127
         destination[stride + 64 : stride + 64 + q * 64 * 128 * 2] = 0
         record_bytes = np.full(128 + q * p.heads * 68, GUARD, np.uint8)
+        rotates = inputs["mode"] and any(begin % 128 for _, (begin, _) in bt)
+        transforms = inputs["mode"] and posts and inputs["quant_mode"] != 2
         initial = dict(
             header=header,
             tasks=task_bytes,
@@ -132,9 +134,9 @@ def pack_initial_states(inputs, cores):
             destination=destination.tobytes(),
             qb_weights=wb,
             qb_scales=sb,
-            sine=sine.tobytes(),
-            cosine=cosine.tobytes(),
-            hadamard=inputs["hadamard_transpose"].tobytes(),
+            sine=sine[:16].tobytes() if rotates or transforms else b"",
+            cosine=cosine[:16].tobytes() if rotates else b"",
+            hadamard=inputs["hadamard_transpose"].tobytes() if transforms else b"",
             records=record_bytes.tobytes(),
             progress=bytes(4),
         )
@@ -349,18 +351,18 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
                         size,
                     )
                 )
-        group = dict(
-            kind="segments",
-            sources=[fields[owner, "source"] for owner in members],
-            receivers=[
+        # The four phases share a guarded arena. Publish only the live slices of this phase.
+        slices = {(src, start, n) for spans in by_receiver.values() for src, start, _, n in spans}
+        regions = [Region(src, start, fields[src, "source"].slice(start, n)) for src, start, n in sorted(slices)]
+        gather = exchange.prepare_regions(
+            worker,
+            regions,
+            [
                 (ranks[owner], fields[owner, "source"], fields[owner, "destination"], by_receiver[owner])
                 for owner in members
             ],
-        )
-        gather = exchange.prepare(
-            worker,
-            [group],
             memories,
+            members=cores,
             device_ids=devices,
             global_offset=global_offset,
             local_barriers=True,

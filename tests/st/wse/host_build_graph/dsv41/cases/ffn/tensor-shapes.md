@@ -11,13 +11,28 @@ R is the actual row count, C is the M8-aligned capacity, D=5120 and F=2304. Ther
 | Down complete H codes/scales | [C,2304]/[C,72] per expert, three experts per Core | One expert [C,2304]/[C,72] | Separate SRAM buffers, FP8/E8M0 |
 | Down weights | [2304,64] per expert, scales [64,72] | [2304,128], scales [128,72] | Routed FP4/shared FP8, E8M0 scales |
 | Down compute Tile | M8×N16 per PE | M8×N32 per PE | K128×18, FP32 accumulation, direct conversion to BF16 |
-| Down shards | [C,64] per expert | [C,128] | BF16; written out only for final gathering |
+| Down shards | [C,64] per expert | [C,128] | BF16 in Gate row order |
 | Final expert output | [C,5120] | Same | BF16; roots are 0/30/60/90 |
 
-Down: logical Cores 0–79 each compute three routed experts, while 80–119 compute the shared expert. Within-group column order is determined by `DOWN_GROUPS` in `_down.py`. Each expert group places its output root first and the remaining members in ascending order; the lane determines the contiguous output-column interval. Physical owners can follow the caller's mapping.
+Up and Down load each M8×K128 activation panel and its four MX scales per
+row once per Core. A shared Tile supplies the PEs computing different output
+columns. Gate and Up reuse the same panel.
 
-H gathering reuses the platform gather_rows. Members are the original ordered Up members followed by Down consumers not already present; non-producers have zero prefix width. The four groups have 80/80/84/44 members and all members receive data; the actual Down consumer counts are 80/80/80/40. Separate expert buffers let the same Core consume three routed experts; gathering preserves the original H column order. Final outputs are also gathered to each group's rank 0 through platform gather_rows, without cross-Core summation.
+The 108 Up producers gather their resident Gate inputs. Ranks 0–79 compute
+the three routed Down experts and ranks 80–119 compute the shared expert.
+Each Down Core gathers only the counts for its own experts. The four
+`gather_rows` groups retain 80/80/84/44 members in Up column order,
+including all producers. Only 80/80/80/40 Down consumers receive H.
+Producer-only members participate in the barriers with zero payload.
 
-All four stage synchronizations cover 480 PEs, and observe_sync checks epoch=4. The root Core's four PEs take turns zeroing tail rows with a 1×256 BF16 zero Tile (512B). External observation still retains complete H views on the original first 20 Up Cores of each expert to reuse the existing exact reference; this does not mean Down uses only 20 Cores.
+Standalone `DOWN_GROUPS` place each output root first. Each lane supplies
+one contiguous column interval to the root through `gather_rows`. Resident
+Down shards use ascending rank order and retain all C rows. For Combine,
+one PE per expert reads the Gate origin map once and packs the eight local
+rows in token order. Each of 80 Combine Cores gathers three routed
+`[8,64]` shards and its own 64 columns of the shared `[8,128]` shard.
+The same segment plan supplies the selections and residual inputs.
+
+In standalone mode all four stage synchronizations cover 480 PEs, and observe_sync checks epoch=4. The root Core's four PEs take turns zeroing tail rows with a 1×256 BF16 zero Tile (512B). External observation still retains complete H views on the original first 20 Up Cores of each expert to reuse the existing exact reference; this does not mean Down uses only 20 Cores.
 
 The six named local scenarios and six backbone layers share the [caller-specific projection modes](README.md#gate-and-up-projection). Numerical accuracy thresholds, output shapes of the four experts, dtypes and root Cores remain unchanged.

@@ -42,6 +42,15 @@ extern "C" void kernel_entry(int64_t *args) {
                 device,    reinterpret_cast<const peer_regions::Region *>(exchange::native::bytes(args[2])),
                 barrier,   reinterpret_cast<peer_regions::Observation *>(exchange::native::bytes(args[4]))
             };
+            // A reusable plan reports the bytes read during this invocation.
+            auto *records = group.observations + pe * group.region_count;
+            constexpr unsigned bytes = sizeof(peer_regions::Observation);
+            pto::VecTileM16<uint8_t, 1, bytes> zero;
+            pto::TEXPANDS(zero, uint8_t(0));
+            for (unsigned i = 0; i < group.region_count; ++i) {
+                pto::global_tensor<uint8_t, pto::RowMajor<1, bytes>> out(reinterpret_cast<uint8_t *>(records + i));
+                pto::TSTORE(out, zero);
+            }
             exchange::gather_segments(
                 group, pe, reinterpret_cast<const exchange::Segment *>(config + 8), config[4], destination
             );

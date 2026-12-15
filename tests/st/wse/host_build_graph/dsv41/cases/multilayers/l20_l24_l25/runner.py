@@ -175,7 +175,16 @@ def run_with_worker(worker, case, work, *, built=None, config=None, pto_isa_root
             front=child.stages["front"].verify_routes(worker),
             gate=child.stages["gate"].verify(worker),
             ffn=child.stages["ffn"].verify(worker),
+            combine=child.stages["combine"].verify(worker),
         )
+        # Each PE reads four compact Down shards, eight selections and two residual fields.
+        combine = routes[str(layer)]["combine"]
+        ffn = routes[str(layer)]["ffn"]
+        capacity = child.stages["ffn"].capacity
+        assert ffn["resident_inputs"]["measured_bytes"] == 108 * (8 + capacity * (5120 + 160))
+        assert ffn["counts"]["measured_bytes"] == 280 * (8 + capacity * 8)
+        assert combine["records"] == 80 * 4 * (4 + 8 + 2)
+        assert combine["local"] and combine["foreign"]
         if layer in (20, 24):
             routes[str(layer)]["indexer"] = verify_indexer(child)
         if layer == 20:

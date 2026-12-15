@@ -12,9 +12,10 @@ each owns 16 output rows. PE0 stores all eight valid rows to the local
 FP32 `[8,32]` partial buffer. The `sum_fixture` case supplies those partials
 directly. The `projection_pipeline` case starts from X and W.
 
-Projection, ordered reduction and all-gather run as three dependent
-four-Device groups. Each Device has 20 members. PE0 sums in rank order.
-All 80 members receive the complete FP32 result. On the selected owner,
-PE0 multiplies by 1/64 and rounds to BF16. The only `weights` endpoint
+Projection, ordered reduction and result gathering run as three dependent
+four-Device groups. Each Device has 20 members. PE0 publishes a partial row
+to GM only when its reducer is on another Device. Ranks 0–7 each reduce one
+row in rank order. Only the selected owner gathers the complete FP32 result.
+PE0 on that owner multiplies by 1/64 and rounds to BF16. The only `weights` endpoint
 is 512 bytes. Scan consumes one 64-byte token row per receiver.
 Entry IDs are 0 for standalone, 2 for LI and 131 for Indexer.
