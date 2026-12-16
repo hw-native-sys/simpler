@@ -10,8 +10,7 @@
  */
 
 /**
- * CallConfig — per-NEXT_LEVEL-task config. Carries the execution knob
- * (`aicpu_thread_num`), per-task runtime-environment overrides
+ * CallConfig — per-NEXT_LEVEL-task config. Carries per-task runtime-environment overrides
  * (`runtime_env.ring_task_window` / `.ring_heap` / `.ring_dep_pool`, each a per-ring array) plus the six parallel
  * diagnostics sub-features under the profiling umbrella: `enable_chip_swimlane` (swimlane), `enable_core_swimlane`
  * (onboard hardware capture), `enable_dump_args`, `enable_pmu`, `enable_dep_gen`, and `enable_scope_stats`. All six
@@ -55,9 +54,7 @@ inline constexpr int RUNTIME_ENV_FIELD_GROUPS = 3;  // ring_task_window, ring_he
 inline constexpr int RUNTIME_ENV_UINT64_FIELD_COUNT = RUNTIME_ENV_FIELD_GROUPS * RUNTIME_ENV_RING_COUNT;
 
 #pragma pack(push, 1)
-// Per-task runtime-environment overrides — the programmatic equivalent of the
-// ring sizes, grouped under their own sub-struct so they read as a
-// distinct configuration tier from the top-level `aicpu_thread_num` knob.
+// Per-task ring sizes. The platform determines the active AICPU threads.
 // TMR consumes all rings. A2/A3 and A5 HBG use ring_task_window[0] and ring_heap[0];
 // ring_heap[0] fixes the context heap capacity on first prepare (0 = 256 MiB).
 //
@@ -110,9 +107,6 @@ struct alignas(uint64_t) RuntimeEnv {
 };
 
 struct alignas(uint64_t) CallConfig {
-    // 0 = auto: use the architecture default (a2a3: 4; a5: 5).
-    // Explicit normal-run values must be at least 2.
-    int32_t aicpu_thread_num = 0;
     int32_t enable_chip_swimlane = 0;
     int32_t enable_core_swimlane =
         0;  // 0 = disabled; 1 = capture on hardware (writes <output_prefix>/core_swimlane/raw/)
@@ -122,7 +116,6 @@ struct alignas(uint64_t) CallConfig {
     int32_t enable_scope_stats = 0;           // writes <output_prefix>/scope_stats/scope_stats.jsonl
     int32_t core_swimlane_ring_size_mib = 0;  // Per physical subcore; zero leaves the size unspecified.
     int32_t calendar_pgo_mode = 0;            // 0 = default, 1 = graph_only, 2 = disabled
-    int32_t calendar_pgo_reserved_ = 0;       // Keeps runtime_env 8-byte aligned.
     RuntimeEnv runtime_env;                   // per-task ring sizing
     char output_prefix[1024] = {};
 
@@ -175,8 +168,8 @@ struct alignas(uint64_t) CallConfig {
 #pragma pack(pop)
 static_assert(sizeof(RuntimeEnv) == RUNTIME_ENV_UINT64_FIELD_COUNT * sizeof(uint64_t), "RuntimeEnv wire layout drift");
 static_assert(
-    sizeof(CallConfig) == 10 * sizeof(int32_t) + RUNTIME_ENV_UINT64_FIELD_COUNT * sizeof(uint64_t) + 1024,
+    sizeof(CallConfig) == 8 * sizeof(int32_t) + RUNTIME_ENV_UINT64_FIELD_COUNT * sizeof(uint64_t) + 1024,
     "CallConfig wire layout drift"
 );
 static_assert(alignof(RuntimeEnv) == alignof(uint64_t) && alignof(CallConfig) == alignof(uint64_t));
-static_assert(offsetof(CallConfig, runtime_env) == 10 * sizeof(int32_t));
+static_assert(offsetof(CallConfig, runtime_env) == 8 * sizeof(int32_t));

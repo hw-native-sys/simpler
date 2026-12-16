@@ -83,7 +83,7 @@ has its own README with the run commands and what the golden check proves.
 ### Driving a task that is already running
 
 Both submit one long-lived L2 task and then exchange data with it in flight —
-a serving loop rather than a batch DAG. Each needs `aicpu_thread_num = 2`.
+a serving loop rather than a batch DAG.
 
 | Directory | New concept |
 | --------- | ----------- |

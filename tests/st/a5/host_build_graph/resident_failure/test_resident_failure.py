@@ -216,7 +216,6 @@ def _check_failed_capture(raw, root_id, blocks, mask, lane, *, nonreturning=Fals
                 "successor started before its inputs finished"
             )
     lifecycle = raw["aicpu_lifecycle_records"]
-    assert {row["aicpu_thread_id"] for row in lifecycle} == {0, 1}
     observers = [row for row in lifecycle if row.get("observe_start_cycles")]
     assert observers and all(
         row["observe_end_cycles"] >= row["observe_start_cycles"] and row["sinks_observed_cycles"] == 0
@@ -601,6 +600,7 @@ def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and
     run_in_flight = False
     evidence = []
     healthy_root = None
+    healthy_threads = None
     proof_call = {
         "platform": platform,
         "device": int(device_id),
@@ -621,8 +621,6 @@ def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and
             prefix = artifacts / ("recovered" if recovery else "failed" if duration else "healthy")
             prefix.mkdir()
             config = CallConfig()
-            # The public runner requires at least two threads; either watchdog can publish first.
-            config.aicpu_thread_num = 2
             config.enable_chip_swimlane = 4
             config.output_prefix = str(prefix)
             before = worker.scheduler_mode_publish_count
@@ -673,16 +671,24 @@ def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and
                 continue
             sequence, invocation = _check_calendar_capture(raw, native_graph, failed)
             proof_call.update(capture=str(path), host_invocation=invocation)
+            # A graph materialization event can name a thread whose lifecycle record is missing.
+            thread_ids = {
+                row["aicpu_thread_id"] for row in raw["aicpu_lifecycle_records"] if "graph_shell_id" not in row
+            }
             if failed:
                 assert sequence > evidence[-1]["execution_sequence"]
                 if invocation is not None:
                     assert invocation != evidence[-1]["host_invocation"]
+                # A failed run must report all the same active participants as the healthy run.
+                assert thread_ids == healthy_threads
                 assert healthy_root is not None
                 root_id, launched = healthy_root
                 successor_returned = _check_failed_capture(
                     raw, root_id, launched, mask, lane, nonreturning=nonreturning, stall_ms=stall_ms
                 )
             else:
+                assert len(thread_ids) >= 2 and thread_ids == set(range(len(thread_ids)))
+                healthy_threads = thread_ids
                 healthy_root = _root_block_num(raw)
                 _, launched = healthy_root
                 assert blocks < 0 or launched == blocks

@@ -227,8 +227,7 @@ class TestVectorExample(SceneTestCase):
     ]
 ```
 
-Omitting `aicpu_thread_num` selects the architecture default. Set it only when
-the workload intentionally requires a particular AICPU thread topology.
+The runtime selects the AICPU thread count from the device topology and workload.
 Programmatic users select the runtime when constructing `Worker` and may pass a
 `CallConfig` to `worker.run()` for the same per-run overrides.
 

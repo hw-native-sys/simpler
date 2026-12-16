@@ -24,7 +24,6 @@ from pathlib import Path
 from time import monotonic
 
 _CONFIG_FIELDS = (
-    "aicpu_thread_num",
     "enable_chip_swimlane",
     "enable_core_swimlane",
     "core_swimlane_ring_size_mib",

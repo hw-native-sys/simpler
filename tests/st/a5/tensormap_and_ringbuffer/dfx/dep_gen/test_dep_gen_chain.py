@@ -81,14 +81,11 @@ class TestDepGenChain(SceneTestCase):
     SENTINEL = 42.0
     INIT_VAL = -1.0
 
-    # One scheduler owns every core, keeping the capture shard topology fixed
-    # while the explicit-dependency count crosses overflow boundaries.
     CASES = [
         {
             "name": "n_64_no_chain",
             "platforms": ["a5sim", "a5"],
             "manual": ["a5sim"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"n": 64},
         },
         # Keep one representative boundary in the default Sim sweep; the
@@ -96,21 +93,18 @@ class TestDepGenChain(SceneTestCase):
         {
             "name": "n_65_single_overflow",
             "platforms": ["a5sim", "a5"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"n": 65},
         },
         {
             "name": "n_200_single_overflow",
             "platforms": ["a5sim", "a5"],
             "manual": ["a5sim", "a5"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"n": 200},
         },
         {
             "name": "n_589_two_overflow",
             "platforms": ["a5sim", "a5"],
             "manual": ["a5sim"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"n": 589},
         },
     ]

@@ -29,7 +29,6 @@ from ._helpers import (
     error_payload,
     expected_compute_payload,
     make_l3_worker,
-    stream_config,
     submit_queue,
     wrap_payload,
 )
@@ -111,7 +110,7 @@ def test_l3_single_hop(st_platform, st_device_ids):
             with pytest.raises(RuntimeError):
                 queue.input.try_enqueue(_SMALL_ECHO, len(_SMALL_ECHO))
 
-        worker.run(orch, args=None, config=stream_config())
+        worker.run(orch)
     except BaseException as exc:
         primary = exc
         raise

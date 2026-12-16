@@ -167,7 +167,7 @@ class TestDepGenAcrossRuns(SceneTestCase):
             "name": "barrier",
             "platforms": ["a5sim", "a5"],
             "manual": ["a5sim", "a5"],
-            "config": {"device_count": 1, "num_sub_workers": 0, "aicpu_thread_num": 2},
+            "config": {"device_count": 1, "num_sub_workers": 0},
             "params": {"graph": "barrier"},
         },
     ]

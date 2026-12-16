@@ -54,10 +54,8 @@ constexpr uint32_t SCHEDULER_RUNTIME_MODE_CALENDAR = 5;
 constexpr int PLATFORM_MAX_AICPU_THREADS = 5;
 
 /**
- * Default active AICPU thread count when aicpu_thread_num is left at 0 (auto):
- * 1 orchestrator + 4 schedulers. Keep this distinct from the active upper
- * bound even while both values are 5; the two settings have different runtime
- * semantics and match the A2/A3 platform contract.
+ * Target active AICPU thread count. The platform caps it at the number
+ * of stably reachable CPUs and requires at least two.
  */
 constexpr int PLATFORM_DEFAULT_AICPU_THREAD_NUM = 5;  // 1 orch + 4 sched
 

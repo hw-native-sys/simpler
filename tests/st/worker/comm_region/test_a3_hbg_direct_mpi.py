@@ -11,7 +11,7 @@ from contextlib import ExitStack
 from struct import Struct
 
 import pytest
-from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from tests.st.worker.comm_region._hbg_direct import _RUNTIME, build_hbg_callable, check_hbg_tree
@@ -48,9 +48,6 @@ def test_default_hbg_accepts_bulk_host_inputs(st_platform, st_device_ids):
     scalar = Struct("<f")
     tile = Struct(f"<{tile_elements}f")
     chip = _HbgVectorScene().build_callable(st_platform)
-    config = CallConfig()
-    config.aicpu_thread_num = 2
-
     with (
         Worker(level=3, platform=st_platform, runtime=_RUNTIME, device_ids=st_device_ids) as worker,
         ExitStack() as buffers,
@@ -69,6 +66,6 @@ def test_default_hbg_accepts_bulk_host_inputs(st_platform, st_device_ids):
                 view[:] = scalar.pack(value) * elements
             args.add_tensor(buffer.tensor((elements,), DataType.FLOAT32), tag)
 
-        worker.run(lambda orch, _, cfg: orch.submit_next_level(handle, args, cfg, worker=0), config=config)
+        worker.run(lambda orch, _, cfg: orch.submit_next_level(handle, args, cfg, worker=0))
         with buffer.host_view() as view:
             assert tile.unpack(view) == (42.0,) * tile_elements

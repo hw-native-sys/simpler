@@ -713,9 +713,9 @@ def main(argv=None) -> int:
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     param_names = [param["name"].split("__ssa_", 1)[0] for param in metadata["params"]]
     _validate_param_names(param_names)
-    metadata["distributed_config"].update(
-        {"device_ids": [args.device_id], "runtime": "host_build_graph", "aicpu_thread_num": 0}
-    )
+    distributed_config = metadata["distributed_config"]
+    distributed_config.pop("aicpu_thread_num", None)
+    distributed_config.update({"device_ids": [args.device_id], "runtime": "host_build_graph"})
     metadata_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 
     child_output_dir = output_dir / "next_levels" / "decode_fwd"

@@ -44,8 +44,6 @@ class TestSchedulerPhases(SceneTestCase):
             "name": "resolve_dummy",
             "platforms": ["a2a3sim", "a2a3"],
             "manual": ["a2a3sim", "a2a3"],
-            # One S thread and one P thread each take one of the two outer slots.
-            "config": {"aicpu_thread_num": 2},
             "params": {},
         },
     ]
@@ -91,8 +89,13 @@ class TestSchedulerPhases(SceneTestCase):
             records = [record for record in resolution_thread if record.get("phase") in required]
             assert all(record["loop_iter"] > 0 for record in records)
             assert all(record["end_time_us"] >= record["start_time_us"] for record in records)
-            assert sum(record["tasks_processed"] for record in records if record["phase"] == "resolution_intake") == 1
-            assert sum(record["tasks_processed"] for record in records if record["phase"] == "resolve_standalone") >= 1
+            # The outer slots are three AIV producers and their dummy join.
+            # The core-less P thread takes the final slot in each complete stride.
+            intake_stride = len(assigned_threads) + 1
+            assert sum(record["tasks_processed"] for record in records if record["phase"] == "resolution_intake") == (
+                4 // intake_stride
+            )
+            assert sum(record["tasks_processed"] for record in records if record["phase"] == "resolve_standalone") == 3
             assert sum(record["tasks_processed"] for record in records if record["phase"] == "dummy") == 1
             assert len(resolution_thread) < 64, "P-thread phase aggregation produced excessive records"
 

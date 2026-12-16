@@ -89,14 +89,12 @@ def _run_scenario(*, device_id: int, platform: str, prewarm: bool) -> None:
             worker.init()
 
         params = case.get("params", {})
-        config_dict = case.get("config", {})
         orch_sig = TestDummyTask.CALLABLE.get("orchestration", {}).get("signature", [])
 
         test_args = TestDummyTask().generate_args(params)
         args, _output_names = _build_l2_ref_args(test_args, orch_sig, worker)
 
         run_cfg = CallConfig()
-        run_cfg.aicpu_thread_num = config_dict.get("aicpu_thread_num", 2)
         run_cfg.runtime_env.ring_task_window = _RING
 
         worker.run(handle, args, config=run_cfg)

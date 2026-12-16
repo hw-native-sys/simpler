@@ -484,14 +484,6 @@ int SimDeviceRunnerBase::ensure_dma_workspace_provisioned() {
 }
 
 int SimDeviceRunnerBase::prepare_launch_shape(Runtime &runtime, const CallConfig &config) {
-    if (config.aicpu_thread_num == 1 || config.aicpu_thread_num < 0 ||
-        config.aicpu_thread_num > PLATFORM_MAX_AICPU_THREADS) {
-        LOG_ERROR(
-            "launch_aicpu_num (%d) must be 0 (auto) or in range [2, %d]", config.aicpu_thread_num,
-            PLATFORM_MAX_AICPU_THREADS
-        );
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
     // A run always takes the whole simulated device; orchestration sizes its
     // cohorts from rt_available_cluster_count() rather than a per-call width.
     const int block_dim = SIM_AUTO_BLOCKDIM;
@@ -506,7 +498,6 @@ int SimDeviceRunnerBase::prepare_launch_shape(Runtime &runtime, const CallConfig
     block_dim_ = block_dim;
     runtime.set_worker_count(num_aicore);
     worker_count_ = num_aicore;
-    runtime.set_aicpu_thread_num(config.aicpu_thread_num);
     runtime.dev.chip_swimlane_level = static_cast<uint32_t>(config.enable_chip_swimlane);
     runtime.dev.dump_args_level = static_cast<uint32_t>(config.enable_dump_args);
 

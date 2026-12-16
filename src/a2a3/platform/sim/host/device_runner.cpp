@@ -493,19 +493,13 @@ int DeviceRunner::prepare_execution(
 
     apply_call_config(config);
     const int block_dim = runtime.get_worker_count() / cores_per_blockdim_;
-    int launch_aicpu_num = config.aicpu_thread_num;
     clear_cpu_sim_shared_storage();
-    // Sim has no hardware topology to probe, so auto uses the architecture
-    // default directly. Publish the effective count so AICPU init and DFX
-    // setup match the launch gate.
-    const auto plan = simpler::a2a3::HbgThreadPlan::resolve(
-        launch_aicpu_num, PLATFORM_MAX_AICPU_THREADS, runtime.has_recorded_graphs()
-    );
+    const auto plan = simpler::a2a3::HbgThreadPlan::resolve(PLATFORM_MAX_AICPU_THREADS, runtime.has_recorded_graphs());
     if (!plan.valid()) {
         LOG_ERROR("Invalid active AICPU thread plan");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    launch_aicpu_num = plan.active_count;
+    const int launch_aicpu_num = plan.active_count;
     runtime.set_aicpu_thread_num(launch_aicpu_num);
     if (block_dim < 1) {
         LOG_ERROR("prepare_execution computed block_dim < 1 from worker_count=%d", runtime.get_worker_count());

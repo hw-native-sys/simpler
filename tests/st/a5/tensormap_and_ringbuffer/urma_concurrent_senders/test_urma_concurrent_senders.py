@@ -251,9 +251,9 @@ class TestUrmaQueueWrap(_UrmaConcurrentSenders):
             "name": "queue_wrap",
             "platforms": ["a5"],
             "manual": True,
-            # One scheduler owner keeps the two producers on a bounded set of queues for physical ring reuse.
-            "config": {"device_count": 2, "num_sub_workers": 0, "aicpu_thread_num": 2},
-            "params": {"slots": 2, "peers": 1, "waves": 4097, "repeats": 8, "independent": 1, "wrap": True},
+            "config": {"device_count": 2, "num_sub_workers": 0},
+            # Cover two sender queues per scheduler across all four scheduler partitions.
+            "params": {"slots": 2, "peers": 1, "waves": 4097, "repeats": 32, "independent": 1, "wrap": True},
         }
     ]
 

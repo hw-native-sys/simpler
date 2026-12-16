@@ -49,21 +49,22 @@ from simpler.worker import Worker, _Lifecycle
 class TestCallConfig:
     def test_defaults(self):
         config = CallConfig()
-        # 0 is the "auto" sentinel for the per-architecture runtime default.
-        assert config.aicpu_thread_num == 0
         assert config.enable_chip_swimlane == 0
         assert config.enable_dump_args == 0
         assert config.enable_pmu == 0
         assert config.enable_dep_gen is False
+
+    def test_rejects_per_call_thread_count(self):
+        config = CallConfig()
+        with pytest.raises(AttributeError, match="aicpu_thread_num"):
+            config.aicpu_thread_num = 2
 
     def test_setters(self):
         # enable_chip_swimlane accepts both an int perf_level (0-4) and a Python
         # bool. `True` maps to level 4 (preserves the pre-perf_level "fully on"
         # semantics for legacy callers); explicit ints select a specific level.
         config = CallConfig()
-        config.aicpu_thread_num = 4
         config.enable_chip_swimlane = True
-        assert config.aicpu_thread_num == 4
         assert config.enable_chip_swimlane == 4
         config.enable_chip_swimlane = 2
         assert config.enable_chip_swimlane == 2
@@ -3854,7 +3855,6 @@ class TestMailboxConfigRoundtrip:
         )
 
         cfg = CallConfig()
-        cfg.aicpu_thread_num = 2
         cfg.enable_chip_swimlane = 3
         cfg.enable_core_swimlane = enable_l0
         cfg.core_swimlane_ring_size_mib = 128 if enable_l0 else 0
@@ -3872,7 +3872,6 @@ class TestMailboxConfigRoundtrip:
         _CFG_FMT.pack_into(
             buf,
             _OFF_CONFIG,
-            cfg.aicpu_thread_num,
             cfg.enable_chip_swimlane,
             int(cfg.enable_core_swimlane),
             int(cfg.enable_dump_args),
@@ -3881,19 +3880,17 @@ class TestMailboxConfigRoundtrip:
             int(cfg.enable_scope_stats),
             cfg.core_swimlane_ring_size_mib,
             cfg.calendar_pgo_mode,
-            0,
             *cfg.runtime_env.ring_task_window,
             *cfg.runtime_env.ring_heap,
             *cfg.runtime_env.ring_dep_pool,
             cfg.output_prefix.encode(),
         )
 
-        assert _CFG_FMT.size == 1160
-        assert struct.unpack_from("=i", buf, _OFF_CONFIG + 28) == (cfg.core_swimlane_ring_size_mib,)
-        assert struct.unpack_from("=i", buf, _OFF_CONFIG + 32) == (cfg.calendar_pgo_mode,)
-        assert struct.unpack_from("=4Q", buf, _OFF_CONFIG + 40) == (16, 32, 128, 256)
+        assert _CFG_FMT.size == 1152
+        assert struct.unpack_from("=i", buf, _OFF_CONFIG + 24) == (cfg.core_swimlane_ring_size_mib,)
+        assert struct.unpack_from("=i", buf, _OFF_CONFIG + 28) == (cfg.calendar_pgo_mode,)
+        assert struct.unpack_from("=4Q", buf, _OFF_CONFIG + 32) == (16, 32, 128, 256)
         decoded = _read_config_from_mailbox(memoryview(buf))
-        assert decoded.aicpu_thread_num == 2
         assert decoded.enable_chip_swimlane == 3
         assert decoded.enable_core_swimlane is enable_l0
         assert decoded.core_swimlane_ring_size_mib == cfg.core_swimlane_ring_size_mib
@@ -3962,7 +3959,6 @@ class TestMailboxConfigRoundtrip:
             _CFG_FMT.pack_into(
                 buf,
                 _OFF_CONFIG,
-                cfg.aicpu_thread_num,
                 cfg.enable_chip_swimlane,
                 int(cfg.enable_core_swimlane),
                 int(cfg.enable_dump_args),
@@ -3971,7 +3967,6 @@ class TestMailboxConfigRoundtrip:
                 int(cfg.enable_scope_stats),
                 cfg.core_swimlane_ring_size_mib,
                 cfg.calendar_pgo_mode,
-                0,
                 *cfg.runtime_env.ring_task_window,
                 *cfg.runtime_env.ring_heap,
                 *cfg.runtime_env.ring_dep_pool,

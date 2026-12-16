@@ -48,10 +48,13 @@ case timed out. The cause of that timeout remains open. In the six-case HBG repr
 two senders. `TestHbgUrmaLargePuts` covers two senders and `uneven_put`.
 The standalone runner also omits the skipped cases.
 
-The queue-wrap case retains a single scheduler owner to keep physical queue
-reuse bounded. It checks the actual depths returned by the provider and fails
-if no queue wraps; 4097 waves of eight small requests cover the current default
-32768-entry queues. Cross-task counters must continue from the last observation
+The queue-wrap case launches a full AIV cohort and selects the same two
+physical senders in each wave by their native queue group. Each sender posts
+32 small requests per wave for 1025 waves. The two senders together use at
+most 64 completion slots per TMR task without relying on target merging.
+Each sender posts 32800 requests, enough to cross the default depth of 32768.
+The test checks the actual depths returned by the provider and requires a
+measured wrap. Cross-task counters must continue from the last observation
 of the same row. This case does not claim hardware wrap coverage for every jetty.
 Deterministic C++ tests cover counter wrap, exhausted capacity, delayed queue
 completion and partial failures without deliberately poisoning a shared device.

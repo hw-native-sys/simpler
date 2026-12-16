@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from struct import Struct
 
 from simpler.remote_l3_session import get_inner_handle
-from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType, TensorTransfer
+from simpler.task_interface import DataType, TaskArgs, TensorArgType, TensorTransfer
 from simpler.worker import RemoteCallable, Worker
 
 from examples.workers.l2.framework_kernel.value_arguments import _compile as _compile_framework_host_values
@@ -47,8 +47,6 @@ def _forward(orch, args, config):
 
 
 def _run_golden(worker, chip, target, worker_ids, *, resident):
-    config = CallConfig()
-    config.aicpu_thread_num = 2
     for round_id in (1, 2):
         with ExitStack() as stack:
             frames = []
@@ -83,7 +81,7 @@ def _run_golden(worker, chip, target, worker_ids, *, resident):
                 else:
                     orch.submit_next_level_group(target, frames, cfg, workers=list(worker_ids))
 
-            worker.run(orchestrate, config=config)
+            worker.run(orchestrate)
             for index, (host, device_output, expected) in enumerate(outputs):
                 if device_output is not None:
                     worker.copy_from(host, device_output)
@@ -94,8 +92,6 @@ def _run_golden(worker, chip, target, worker_ids, *, resident):
 
 def _run_host_control(worker, chip, target, worker_ids, *, nested):
     values = Struct("<4096f")
-    config = CallConfig()
-    config.aicpu_thread_num = 2
     with ExitStack() as stack:
         frames = []
         outputs = []
@@ -126,7 +122,7 @@ def _run_host_control(worker, chip, target, worker_ids, *, nested):
             else:
                 orch.submit_next_level_group(target, frames, cfg, workers=list(worker_ids))
 
-        worker.run(orchestrate, config=config)
+        worker.run(orchestrate)
         for destination, output, expected in outputs:
             with output.host_view() as view:
                 assert values.unpack(view) == (expected,) * 4096

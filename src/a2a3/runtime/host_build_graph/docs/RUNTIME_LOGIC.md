@@ -543,11 +543,12 @@ tests check lane eligibility and placement.
 
 ## Graph preparation threads
 
-A run with a Graph image section reserves a dedicated materialization thread M,
-in addition to completion resolution P. With five active AICPU threads, three
+A run with a recorded Graph requires five active AICPU threads. Three
 S threads own AICore clusters, P resolves completed tasks and external Graph
-gates, and M prepares Graph bodies. Explicit counts of three and four allocate
-one and two S threads respectively. Runs without Graph keep the S+P layout.
+gates, and M prepares Graph bodies. Runs without recorded Graphs use
+`min(4, usable)` active threads, reserving one for P and the rest for S.
+The host rejects pools with fewer than five usable CPUs for recorded Graphs
+or fewer than two otherwise.
 
 `HbgThreadPlan` defines the active participant count and derives the S/P/M
 indices for both Host validation and device initialization. The platform maps

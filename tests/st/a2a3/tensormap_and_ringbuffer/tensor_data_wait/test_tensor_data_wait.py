@@ -44,7 +44,6 @@ class TestTensorDataWait(SceneTestCase):
             "platforms": ["a2a3sim"],
             "params": {"delay_ms": delay_ms},
             # Scalar reads block orchestration; keep a separate scheduler thread.
-            "config": {"aicpu_thread_num": 2},
         }
         for name, delay_ms in [("short_producer", 2000), ("slow_producer", 18000)]
     ]

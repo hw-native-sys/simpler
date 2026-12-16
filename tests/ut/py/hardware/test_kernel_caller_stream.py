@@ -124,7 +124,6 @@ def _run(arch, runtime, device, faults_path=None):
             assert lib.aclrtMallocHost(ctypes.byref(ptr), nbytes) == 0
         aicpu, aicore, dispatcher = _binaries(arch, runtime)
         config = CallConfig()
-        config.aicpu_thread_num = 2
         assert (
             lib.simpler_kernel_mode_init(
                 ctx,

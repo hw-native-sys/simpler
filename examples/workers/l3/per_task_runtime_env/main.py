@@ -153,7 +153,6 @@ def _l2_config(base: CallConfig, spec: dict) -> CallConfig:
     child L2. So copy those over and override only the ring sizing.
     """
     cfg = CallConfig()
-    cfg.aicpu_thread_num = base.aicpu_thread_num
     cfg.enable_chip_swimlane = base.enable_chip_swimlane
     cfg.enable_core_swimlane = base.enable_core_swimlane
     cfg.core_swimlane_ring_size_mib = base.core_swimlane_ring_size_mib

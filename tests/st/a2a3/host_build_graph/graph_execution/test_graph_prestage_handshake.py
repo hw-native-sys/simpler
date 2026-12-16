@@ -190,8 +190,7 @@ class TestGraphPrestageHandshake(SceneTestCase):
             )
             task_args, _ = _build_l2_ref_args(args, self.CALLABLE["orchestration"]["signature"], worker)
             registered = worker.register(type(self).compile_chip_callable(st_platform))
-            # One M, one P and one S make the later witness a deterministic S-loop oracle.
-            handle = worker.submit(registered, task_args, config=self._build_config({"aicpu_thread_num": 3}))
+            handle = worker.submit(registered, task_args)
             gate.wait_entered()
             witness_gate.wait_entered()
             run = worker._chip_run_for(handle._run_id)

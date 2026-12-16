@@ -125,8 +125,6 @@ class TestPercounterGraphSpmd(SceneTestCase):
 class TestPercounterPredicate(SceneTestCase):
     CALLABLE = deepcopy(_Predicate.CALLABLE)
     CASES = deepcopy(_Predicate.CASES)
-    for _case in CASES:
-        _case.get("config", {}).pop("aicpu_thread_num", None)
     RTOL = _Predicate.RTOL
     ATOL = _Predicate.ATOL
     generate_args = _Predicate.generate_args

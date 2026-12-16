@@ -438,8 +438,6 @@ int DeviceRunner::prepare_execution(
         cleanup_execution(*execution, /*launched=*/false);
     });
     const int block_dim = runtime.get_worker_count() / cores_per_blockdim_;
-    int requested_aicpu_num = config.aicpu_thread_num;
-    const bool automatic_aicpu_num = requested_aicpu_num == 0;
     // A prior AICore launch/sync error poisoned the device context and the
     // in-place drain could not clear it. Refuse to run rather than cascade
     // into halResMap rc=62 (init_aicore_register_addresses) or rtMalloc
@@ -457,9 +455,6 @@ int DeviceRunner::prepare_execution(
         );
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    if (validate_launch_aicpu_num(requested_aicpu_num) != 0) return PTO_RUNTIME_ERR_INTERNAL;
-    int active_aicpu_num = automatic_aicpu_num ? PLATFORM_DEFAULT_AICPU_THREAD_NUM : requested_aicpu_num;
-    runtime.set_aicpu_thread_num(active_aicpu_num);
 
     int rc = ensure_device_initialized();
     if (rc != 0) {
@@ -498,9 +493,7 @@ int DeviceRunner::prepare_execution(
     // filter-style gate (see src/common/platform/onboard/aicpu/
     // platform_aicpu_affinity.cpp::platform_aicpu_affinity_gate_filter).
     // Convention: indices 0..active-2 are scheduler slots and the last slot
-    // is the orchestrator. In auto mode only, unknown shapes may reduce the
-    // active count to the available pool, but execution keeps at least one of
-    // each role.
+    // is the orchestrator. The reachable pool must fit both roles.
     {
         simpler::a5::AicpuTopology topology;
         runtime.set_aicpu_allowed_cpu_count(0);
@@ -514,7 +507,7 @@ int DeviceRunner::prepare_execution(
         }
         simpler::a5::AicpuLaunchPlan launch_plan;
         std::string plan_error;
-        if (!simpler::a5::build_aicpu_launch_plan(topology, requested_aicpu_num, launch_plan, plan_error)) {
+        if (!simpler::a5::build_aicpu_launch_plan(topology, launch_plan, plan_error)) {
             LOG_ERROR(
                 "cannot build AICPU launch plan: soc=%s scenario=%s occupy=0x%llx reason=%s",
                 topology.soc_name.empty() ? "(unknown)" : topology.soc_name.c_str(),
@@ -524,7 +517,8 @@ int DeviceRunner::prepare_execution(
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         const auto &allowed = launch_plan.allowed_cpus;
-        active_aicpu_num = launch_plan.effective_active_count;
+        const int active_aicpu_num = launch_plan.effective_active_count;
+        execution->launch_aicpu_num = active_aicpu_num;
         runtime.set_aicpu_thread_num(active_aicpu_num);
         {
             const size_t cap = runtime.aicpu_allowed_cpus_capacity();
@@ -546,11 +540,11 @@ int DeviceRunner::prepare_execution(
             if (launch_plan.warn_cpu_topology_unavailable) {
                 LOG_WARN(
                     "AICPU CPU_TOPO unavailable; using %s: soc=%s occupy=0x%llx "
-                    "stable_reachable=%d requested=%d effective=%d affinity=[%s]%s",
+                    "stable_reachable=%d effective=%d affinity=[%s]%s",
                     simpler::a5::aicpu_topology_source_name(topology.source),
                     topology.soc_name.empty() ? "(unknown)" : topology.soc_name.c_str(),
                     static_cast<unsigned long long>(topology.device_occupancy.occupy),
-                    launch_plan.stable_reachable_count, requested_aicpu_num, active_aicpu_num, dump.c_str(),
+                    launch_plan.stable_reachable_count, active_aicpu_num, dump.c_str(),
                     topology.source == simpler::a5::AicpuTopologySource::kOccupyFallback ?
                         "; physical/SMT/cluster/die placement is unknown" :
                         ""
@@ -559,12 +553,12 @@ int DeviceRunner::prepare_execution(
             if (launch_plan.warn_stable_reachable_below_default) {
                 LOG_WARN(
                     "AICPU stable reachable CPUs below active capacity: soc=%s scenario=%s occupy=0x%llx "
-                    "stable_reachable=%d capacity=%d requested=%d effective=%d affinity=[%s]",
+                    "stable_reachable=%d capacity=%d effective=%d affinity=[%s]",
                     topology.soc_name.empty() ? "(unknown)" : topology.soc_name.c_str(),
                     simpler::a5::aicpu_scenario_name(topology.scenario_type),
                     static_cast<unsigned long long>(topology.device_occupancy.occupy),
-                    launch_plan.stable_reachable_count, PLATFORM_DEFAULT_AICPU_THREAD_NUM, requested_aicpu_num,
-                    active_aicpu_num, dump.c_str()
+                    launch_plan.stable_reachable_count, PLATFORM_DEFAULT_AICPU_THREAD_NUM, active_aicpu_num,
+                    dump.c_str()
                 );
             }
             LOG_INFO(
@@ -585,7 +579,6 @@ int DeviceRunner::prepare_execution(
     if (rc != 0) return rc;
 
     execution->num_aicore = num_aicore;
-    execution->launch_aicpu_num = active_aicpu_num;
     rc = prepare_submission_resources(*execution);
     if (rc != 0) return rc;
     if (execution->scheduler_runtime_mode == SCHEDULER_RUNTIME_MODE_CALENDAR && !execution_mode_latch_.is_kernel() &&

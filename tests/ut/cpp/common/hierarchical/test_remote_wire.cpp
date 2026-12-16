@@ -182,7 +182,7 @@ TEST(RemoteWire, TensorRecordCarriesWholeBackingAndByteOffset) {
 TEST(RemoteWire, TaskPayloadPreservesScopeStatsCallConfig) {
     remote_l3::TaskPayloadWire payload;
     payload.callable_digest.fill(0xAB);
-    payload.config.aicpu_thread_num = 5;
+    payload.config.enable_chip_swimlane = 2;
     payload.config.enable_scope_stats = 1;
     payload.config.enable_core_swimlane = 1;
     payload.config.core_swimlane_ring_size_mib = 128;
@@ -191,10 +191,15 @@ TEST(RemoteWire, TaskPayloadPreservesScopeStatsCallConfig) {
     std::memcpy(payload.config.output_prefix, prefix, std::strlen(prefix));
     payload.args.tensors.push_back(remote_arg_tensor());
 
+    const auto config = remote_l3::encode_call_config(payload.config);
+    ASSERT_EQ(config.size(), 8 * sizeof(int32_t) + sizeof(uint32_t) + std::strlen(prefix));
+    EXPECT_EQ(config[0], 2);
+    EXPECT_EQ(config[sizeof(int32_t)], 1);
+
     auto encoded = remote_l3::encode_task_payload(payload);
     auto decoded = remote_l3::decode_task_payload(encoded.data(), encoded.size());
 
-    EXPECT_EQ(decoded.config.aicpu_thread_num, 5);
+    EXPECT_EQ(decoded.config.enable_chip_swimlane, 2);
     EXPECT_EQ(decoded.config.enable_scope_stats, 1);
     EXPECT_EQ(decoded.config.enable_core_swimlane, 1);
     EXPECT_EQ(decoded.config.core_swimlane_ring_size_mib, 128);

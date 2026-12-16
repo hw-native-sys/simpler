@@ -297,8 +297,8 @@ public:
     );
 
     // Publish PE geometry from the fixed SRAM Core count and PEs per Core before
-    // bind_callable_to_runtime builds the graph. WSE requires aicpu_thread_num == 0
-    // and rejects legacy device diagnostics. Returns zero on success, an error on refusal.
+    // bind_callable_to_runtime builds the graph. WSE rejects unsupported diagnostics.
+    // Returns zero on success, an error on refusal.
     virtual int prepare_launch_shape(Runtime &runtime, const CallConfig &config) = 0;
     uint64_t upload_chip_callable_buffer(const ChipCallable *callable);
     int release_chip_callable_buffer(uint64_t hash);

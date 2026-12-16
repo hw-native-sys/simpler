@@ -16,26 +16,14 @@ in the framework exercises that — ``--rounds > 1`` disables every diagnostic
 channel (``effective_diagnostic_options``), so "one worker, several runs, DFX
 on" does not otherwise occur in the test suite.
 
-Two distinct failures are covered, both silent — they produce *wrong artifacts*
-rather than an error:
+A record vector or device counter carried over makes a run's artifact describe
+an earlier one. For ``deps.json`` a leaked device counter makes
+``reconcile_counters`` compare one run's collected count against a device total
+accumulated over both, which suppresses the export entirely.
 
-* **Leaked per-run state.** A record vector or device counter carried over makes
-  a run's artifact describe an earlier one. For ``deps.json`` a leaked device
-  counter makes ``reconcile_counters`` compare one run's collected count against
-  a device total accumulated over both, which suppresses the export entirely.
-  For the swimlane the observed shape is subtler than duplication: the merge of
-  the collector shards is latched by a "already merged" flag, so a second run
-  re-exports the *first run's records verbatim* — same count, same everything.
-  A count or non-emptiness check therefore cannot see it, and neither can
-  comparing the two runs' payloads, which are identical by construction. What
-  separates them is time: the runs are sequential, so their record windows
-  cannot overlap, and a re-export of stale records lands in the earlier window.
-
-* **A latched pool shape.** Collector pools are seeded for the core and
-  AICPU-thread counts of the run that built them, and a core's recycled lane is
-  assigned modulo the thread count. A run with different counts must rebuild
-  them, so the last run here asks for a different ``aicpu_thread_num`` and must
-  still produce a complete artifact.
+A stale swimlane merge flag can cause a second run to re-export the first
+run's records verbatim. The payloads are identical by construction, so this
+test checks that the record windows of sequential runs never overlap.
 
 Scope, stated plainly: this catches dep_gen and the swimlane export. The other
 three channels (pmu, args_dump, scope_stats) reconcile with a WARN and export
@@ -63,9 +51,7 @@ from simpler_setup.tools.dfx_output import single_execution_directory
 
 KERNELS_BASE = "../../../../../../examples/a2a3/tensormap_and_ringbuffer/vector_example/kernels"
 
-# Runs 0 and 1 share a shape, so residency keeps their pools. Run 2 changes it,
-# which forces the collectors to rebuild.
-RUN_THREAD_COUNTS = (2, 2, 3)
+RUN_COUNT = 3
 
 EXPECTED_TASKS = 5
 EXPECTED_EDGES = 6
@@ -160,7 +146,7 @@ class TestCollectorResidency(SceneTestCase):
         orch_sig = self.CALLABLE.get("orchestration", {}).get("signature", [])
 
         artifacts = []
-        for run_index, thread_count in enumerate(RUN_THREAD_COUNTS):
+        for run_index in range(RUN_COUNT):
             prefix = build_output_prefix(f"{type(self).__name__}_{case['name']}_run{run_index}")
             args = self.generate_args(case.get("params", {}))
             chip_args, _output_names = _build_l2_ref_args(args, orch_sig, st_worker)
@@ -169,14 +155,13 @@ class TestCollectorResidency(SceneTestCase):
             # dep_gen is a bool; chip_swimlane is a level.
             config.enable_dep_gen = True
             config.enable_chip_swimlane = 1
-            config.aicpu_thread_num = thread_count
             config.output_prefix = str(prefix)
             st_worker.run(handle, chip_args, config)
             artifacts.append(single_execution_directory(prefix))
 
         assert len(set(artifacts)) == len(artifacts), "the runs shared an output prefix; the test proves nothing"
 
-        # A pool rebuild must preserve the device sequence and discard all previous rows.
+        # Collector reuse must preserve the device sequence and discard all previous rows.
         previous_sequence = previous_end = 0
         for run_index, prefix in enumerate(artifacts):
             deps = self._deps(prefix)

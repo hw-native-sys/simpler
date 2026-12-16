@@ -99,7 +99,6 @@ int main(int argc, char **argv) {
     auto ctx = create_device_context();
     require(ctx != nullptr, "native-context");
     CallConfig config{};
-    config.aicpu_thread_num = 3;
     if (shared_heap) config.runtime_env.ring_heap[0] = 128 * 1024;
     check(
         simpler_kernel_mode_init(

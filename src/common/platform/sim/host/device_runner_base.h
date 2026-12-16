@@ -553,12 +553,12 @@ public:
     );
 
     // Publish this run's core geometry onto `Runtime` before the graph is
-    // built: resolves block_dim (SIM_AUTO_BLOCKDIM on auto), derives num_aicore,
-    // and publishes worker_count / aicpu_thread_num plus the AIC/AIV-typed
+    // built: uses SIM_AUTO_BLOCKDIM, derives num_aicore,
+    // and publishes worker_count plus the AIC/AIV-typed
     // handshake array. Callers run this before bind_callable_to_runtime so a
     // host-side orchestrator sees the real core count while it submits, rather
     // than the zeros a freshly constructed Runtime carries. Returns 0 on
-    // success, -1 on a bad block_dim / aicpu_thread_num.
+    // success, -1 on a bad block_dim.
     int prepare_launch_shape(Runtime &runtime, const CallConfig &config);
     uint64_t upload_chip_callable_buffer(const ChipCallable *callable);
     int release_chip_callable_buffer(uint64_t hash);

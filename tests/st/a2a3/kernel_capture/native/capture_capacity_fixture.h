@@ -72,7 +72,6 @@ public:
         require(argc == 7, "usage-device-callable-cpu-core-dispatcher-runtime");
         tmr = std::strcmp(argv[6], "tensormap_and_ringbuffer") == 0;
         const auto callable = read(argv[2]), cpu = read(argv[3]), core = read(argv[4]), dispatcher = read(argv[5]);
-        config.aicpu_thread_num = 2;
         if (tmr) {
             for (int ring = 0; ring < RUNTIME_ENV_RING_COUNT; ++ring) {
                 config.runtime_env.ring_task_window[ring] = 64;

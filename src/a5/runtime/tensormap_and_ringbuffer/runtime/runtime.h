@@ -141,7 +141,7 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
 
     // Execution parameters for AICPU scheduling.
     //
-    // aicpu_thread_num is the *total* AICPU thread count launched on this run
+    // aicpu_thread_num counts active participants after the affinity gate
     // (= orch + schedulers). AicpuExecutor splits this into one orchestrator
     // thread (highest idx, runs aicpu_orchestration_entry) and the remaining
     // aicpu_thread_num-1 scheduler threads that dispatch tasks to AICore.

@@ -81,10 +81,12 @@ Each sub-level macro requires `SIMPLER_DFX=1`:
 
 ### Level 1: Basic Profiling (SIMPLER_DFX=1)
 
-host_build_graph boots **scheduler-only** — the orchestrator runs on the host,
-so the device log carries no `orch_start`/`orch_end`/`orch_cost` lines and no
-`total submitted tasks` line (see the note at the top of this file). Every
-AICPU thread schedules its own core slice, so `N_sched == aicpu_thread_num`.
+The host runs orchestration, so the device log carries no
+`orch_start`/`orch_end`/`orch_cost` lines and no `total submitted tasks` line.
+`N_sched` counts only core-owning schedulers. With recorded Graphs, three
+schedulers work alongside a completion resolver and a materializer. Other
+runs reserve one active thread for completion resolution, leaving
+`min(4, usable) - 1` schedulers.
 
 **What's compiled:**
 
@@ -109,7 +111,8 @@ AICPU thread schedules its own core slice, so `N_sched == aicpu_thread_num`.
 
 > See the table at the end for concrete counts based on the `paged_attention` example.
 
-**Example log output** (`paged_attention`, `aicpu_thread_num=4`, scheduler-only):
+**Historical log example** (`paged_attention`, four scheduler threads).
+The current plan emits at most three of these timing and summary pairs.
 
 ```text
 Thread 0: sched_start=48214752948200 sched_end=48214752963571 sched_cost=320.000us
@@ -591,14 +594,13 @@ definitions to runtime headers.
 
 ## Log Output Summary
 
-> Example: `paged_attention` on Ascend hardware, `aicpu_thread_num=4`, normal
-> run (no stall/timeout). host_build_graph boots scheduler-only, so the Level-1
-> count is `N_sched*2` with no orchestrator lines (`N_sched == aicpu_thread_num`).
+> For a normal `paged_attention` run with three core-owning schedulers,
+> the Level-1 timing and summary records total `N_sched * 2` lines.
 
 | Level | Macro Settings | LOG_INFO Count | Description |
 | ----- | -------------- | -------------- | ----------- |
 | 0 | `SIMPLER_DFX=0` | 0 | No timing output |
-| 1 | `SIMPLER_DFX=1` | 8 | Scheduler timing + summary (4 threads × 2) |
+| 1 | `SIMPLER_DFX=1` | 6 | Scheduler timing + summary (3 schedulers × 2) |
 | 2 | `+SIMPLER_SCHED_PROFILING=1` | — | Scheduler detailed phase breakdown |
 | 3 | `+SIMPLER_ORCH_PROFILING=1` | — | Orchestrator detailed phase breakdown |
 | 4 | `+SIMPLER_TENSORMAP_PROFILING=1` | — | TensorMap lookup stats |

@@ -26,9 +26,9 @@ struct HbgThreadPlan {
     int colocated_count() const { return has_graphs ? resolution_thread() + 1 : std::min(active_count, 4); }
     int materialization_thread() const { return has_graphs ? active_count - 1 : -1; }
 
-    static HbgThreadPlan resolve(int requested, int usable, bool graphs) {
-        const int desired = requested == 0 ? (graphs ? 5 : PLATFORM_DEFAULT_AICPU_THREAD_NUM) : requested;
-        HbgThreadPlan plan{graphs ? desired : std::min(desired, usable), graphs};
+    static HbgThreadPlan resolve(int usable, bool graphs) {
+        // A recorded graph also needs a dedicated materialization thread.
+        HbgThreadPlan plan{graphs ? 5 : std::min<int>(PLATFORM_DEFAULT_AICPU_THREAD_NUM, usable), graphs};
         return plan.valid() && plan.active_count <= usable ? plan : HbgThreadPlan{};
     }
 };

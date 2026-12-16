@@ -12,9 +12,9 @@
 /**
  * Issue #1548: an early sync-start cohort that fits one a5 scheduler.
  *
- * Mode 0 uses a slow, flagged one-block AIC producer and covers both one and
- * three scheduler threads, with the consumer cohort sized to fit one local
- * owner. Mode 1 fills every AIV running slot with a blocker. Scheduler-loop
+ * Mode 0 uses a slow, flagged one-block AIC producer. Its dependent
+ * consumer cohort fits the local idle AIV capacity of any scheduler.
+ * Mode 1 fills every AIV running slot with a blocker. Scheduler-loop
  * fences first retire every blocker dispatch ACK, then give the speculative
  * consumer one full loop to stage while the one-second blockers remain active.
  */

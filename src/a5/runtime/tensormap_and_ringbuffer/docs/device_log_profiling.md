@@ -16,7 +16,10 @@ ls -lt $HOME/ascend/log/debug/device-<device_id>/ | head -5
 
 ## Log Structure Overview
 
-A single run produces two profiling blocks in the device log:
+The examples below show four active AICPU threads. The last active thread
+runs orchestration and the others schedule tasks. On an A5 with five active
+threads, use Thread 4 for orchestration and Threads 0–3 for scheduling in
+the log filters.
 
 | Block | Emitted by | Function | Content |
 | ----- | ---------- | -------- | ------- |

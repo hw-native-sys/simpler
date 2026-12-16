@@ -52,7 +52,7 @@ constexpr int PLATFORM_AIV_CORES_PER_BLOCKDIM = 2;
 constexpr int PLATFORM_MAX_AICPU_THREADS = 5;
 
 /**
- * Default active AICPU thread count for non-Graph runs when left at 0 (auto):
+ * Target active AICPU thread count for runs without recorded graphs:
  * 1 orchestrator + 3 schedulers. DeviceRunner clamps it to the probed usable
  * count (PG/OS cores are absent from the AICPU OCCUPY bitmap), runs with fewer
  * schedulers if usable < default, and errors if fewer than 2 AICPU are usable.

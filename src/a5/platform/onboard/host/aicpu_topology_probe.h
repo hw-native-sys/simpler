@@ -76,7 +76,6 @@ struct AicpuTopology {
 // Complete host decision for one AICPU launch. The affinity convention is
 // [scheduler..., orchestrator], so allowed_cpus.back() always carries O.
 struct AicpuLaunchPlan {
-    int32_t requested_active_count{0};  // 0 means automatic
     int32_t effective_active_count{0};
     int32_t stable_reachable_count{0};
     int32_t launch_count{0};
@@ -169,12 +168,10 @@ bool compute_unknown_allowed_cpus(
     const AicpuTopology &topology, int32_t active_count, std::vector<int32_t> &out_allowed_cpus
 );
 
-// Resolve automatic/manual active count, affinity and physical launch count.
-// Automatic mode shrinks when fewer than PLATFORM_DEFAULT_AICPU_THREAD_NUM CPUs are
-// stably reachable. Manual mode is exact. Launch coverage is never clamped.
-bool build_aicpu_launch_plan(
-    const AicpuTopology &topology, int32_t requested_active_count, AicpuLaunchPlan &out_plan, std::string &out_error
-);
+// Resolve active count, affinity and physical launch count.
+// Active roles use up to PLATFORM_DEFAULT_AICPU_THREAD_NUM stably reachable
+// CPUs. Physical launch covers every CPU in the device's OCCUPY mask.
+bool build_aicpu_launch_plan(const AicpuTopology &topology, AicpuLaunchPlan &out_plan, std::string &out_error);
 
 const char *aicpu_scenario_name(AicpuScenarioType scenario);
 const char *aicpu_topology_source_name(AicpuTopologySource source);

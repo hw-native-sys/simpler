@@ -69,7 +69,6 @@ int main(int argc, char **argv) {
     require(ctx != nullptr, "program-context");
     check(simpler_set_run_resource_grant_ctx(ctx, 2), "program-grant-two");
     CallConfig config{};
-    config.aicpu_thread_num = 2;
     for (int ring = 0; ring < RUNTIME_ENV_RING_COUNT; ++ring) {
         config.runtime_env.ring_task_window[ring] = 64;
         config.runtime_env.ring_heap[ring] = 1ULL << 20;

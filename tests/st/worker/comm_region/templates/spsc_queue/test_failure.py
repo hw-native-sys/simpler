@@ -25,7 +25,6 @@ from ._helpers import (
     echo_payload,
     enqueue_bytes,
     make_l3_worker,
-    stream_config,
     submit_queue,
 )
 
@@ -56,7 +55,7 @@ def test_timeout_is_nonterminal(st_platform, st_device_ids):
             assert queue.input.try_enqueue(_SMALL_ECHO, len(_SMALL_ECHO)) is True
             queue.free()
 
-        worker.run(orch, args=None, config=stream_config())
+        worker.run(orch)
     except BaseException as exc:
         primary = exc
         raise
@@ -82,7 +81,7 @@ def test_peer_rejects_zero_transaction(st_platform, st_device_ids):
             orch_handle.submit_next_level(chip_handle, task_args, cfg, worker=0)
 
         with pytest.raises(BaseException) as excinfo:  # noqa: PT011
-            worker.run(orch, args=None, config=stream_config())
+            worker.run(orch)
         text = _exception_text(excinfo.value)
         assert "transaction=" not in text
     except BaseException as exc:
@@ -110,7 +109,7 @@ def test_peer_rejects_wrong_magic(st_platform, st_device_ids):
             orch_handle.submit_next_level(chip_handle, task_args, cfg, worker=0)
 
         with pytest.raises(BaseException) as excinfo:  # noqa: PT011
-            worker.run(orch, args=None, config=stream_config())
+            worker.run(orch)
         text = _exception_text(excinfo.value)
         assert "transaction=" not in text
     except BaseException as exc:
@@ -138,7 +137,7 @@ def test_malformed_descriptor_poisons_with_identity(st_platform, st_device_ids):
             queue.output.peek(timeout=_TIMEOUT_S)
 
         with pytest.raises(BaseException) as excinfo:  # noqa: PT011
-            worker.run(orch, args=None, config=stream_config())
+            worker.run(orch)
         text = _exception_text(excinfo.value)
         assert "remote abort" in text
     except BaseException as exc:
@@ -169,7 +168,7 @@ def test_stale_release_poisons_locally(st_platform, st_device_ids):
             saw_local_poison = True
 
         try:
-            worker.run(orch, args=None, config=stream_config())
+            worker.run(orch)
         except BaseException:
             if not saw_local_poison:
                 raise

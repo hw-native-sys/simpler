@@ -35,7 +35,7 @@ Every task flowing through any level carries exactly three pieces of data:
 | ------ | ---- | ---------- |
 | `CallableHandle` / `CallableIdentity` | hash digest + kind + namespace | What the target worker should execute; targets resolve the digest to a local slot |
 | `TaskArgs` | user builder class | Self-describing Tensor views + scalars + per-tensor tags (IN/OUT/INOUT/etc.) |
-| `CallConfig` | small POD | Execution knobs (aicpu_thread_num, profiling/dump/PMU flags, …) |
+| `CallConfig` | small POD | Per-run diagnostics, Calendar PGO mode and ring sizing |
 
 Everything else in the engine is either plumbing (slots, ring, tensormap,
 scheduler) or target-local executable state resolved from the callable digest.
@@ -200,12 +200,14 @@ process, without a mailbox. It accepts `TaskArgs`, not `ChipStorageTaskArgs`.
 
 ```cpp
 struct CallConfig {
-    int32_t aicpu_thread_num = 0;  // auto
     int32_t enable_chip_swimlane = 0;  // perf_level 0–4 (0=off, 4=full)
+    int32_t enable_core_swimlane = 0;
     int32_t enable_dump_args = 0;
     int32_t enable_pmu = 0;           // 0 = disabled; >0 selects PMU event type
     int32_t enable_dep_gen = 0;
     int32_t enable_scope_stats = 0;
+    int32_t core_swimlane_ring_size_mib = 0;
+    int32_t calendar_pgo_mode = 0;
     RuntimeEnv runtime_env;      // three arrays of four uint64_t overrides
     char    output_prefix[1024] = {};
 };

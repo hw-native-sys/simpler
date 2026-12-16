@@ -1281,8 +1281,7 @@ void SchedulerContext::assign_own_clusters(Runtime *runtime, int32_t tidx) {
     // sent AICORE_EXIT to a core the scheduler was still dispatching to.
     if (own_n > CoreTracker::MAX_CLUSTERS) {
         LOG_ERROR(
-            "Thread %d owns %d clusters, exceeding CoreTracker capacity %d (raise aicpu_thread_num)", tidx, own_n,
-            CoreTracker::MAX_CLUSTERS
+            "Thread %d owns %d clusters, exceeding CoreTracker capacity %d", tidx, own_n, CoreTracker::MAX_CLUSTERS
         );
         handshake_failed_.store(true, std::memory_order_release);
         publish_retirement_group(runtime, tidx);

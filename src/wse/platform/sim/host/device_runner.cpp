@@ -248,10 +248,6 @@ int DeviceRunner::prepare_launch_shape(Runtime &runtime, const CallConfig &confi
         LOG_ERROR("WSE requires at least one configured Core (core_count=%u)", cores);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    if (config.aicpu_thread_num != 0) {
-        LOG_ERROR("WSE requires aicpu_thread_num=0 (got %d)", config.aicpu_thread_num);
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
     if (config.enable_chip_swimlane < 0 ||
         config.enable_chip_swimlane > static_cast<int>(ChipSwimlaneLevel::ORCH_PHASES) || config.enable_dump_args ||
         config.enable_pmu || config.enable_scope_stats || config.enable_core_swimlane) {

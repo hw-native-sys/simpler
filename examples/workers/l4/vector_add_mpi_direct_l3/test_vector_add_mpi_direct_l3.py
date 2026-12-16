@@ -295,9 +295,7 @@ def test_declarative_l4_starts_mpi_tree_and_writes_host_output(st_platform, st_d
         def graph(orch, _args, config):
             orch.submit_next_level(target, task, config, worker=0)
 
-        config = CallConfig()
-        config.aicpu_thread_num = 2
-        worker.run(graph, config=config)
+        worker.run(graph)
         with inputs[2].host_view() as view:
             assert bytes(view) == bytes(_array(5.0))
 

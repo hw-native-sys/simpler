@@ -39,8 +39,8 @@ pytest examples/workers/l3/worker_chip_orch_comm_stream --platform a2a3 --device
 The test file is also the example — `run_closed_loop_stream(platform,
 device_id)` is importable directly.
 
-`config.aicpu_thread_num = 2` is required: one AICPU thread polls the counter
-while the other runs the transform kernel.
+The AICPU orchestration thread polls the counter
+while the schedulers dispatch the transform kernel to the AICore.
 
 ## Verification
 

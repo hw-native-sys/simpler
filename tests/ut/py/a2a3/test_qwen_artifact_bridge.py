@@ -235,13 +235,13 @@ def test_explicit_empty_kernel_signature_is_preserved(bridge, artifact):
 def test_runtime_configuration_survives_bridge(bridge, artifact):
     path = artifact / "callable_spec.json"
     spec = json.loads(path.read_text())
-    spec["runtime_config"]["aicpu_thread_num"] = 6
+    spec["runtime_config"]["runtime_env"] = {"ring_task_window": 64}
     path.write_text(json.dumps(spec))
     manifest_path = artifact / "hbg_artifact_manifest.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["callable_spec_sha256"] = _digest(path)
     manifest_path.write_text(json.dumps(manifest))
-    assert bridge.inspect_artifact(artifact).runtime_config == {"runtime": "host_build_graph", "aicpu_thread_num": 6}
+    assert bridge.inspect_artifact(artifact).runtime_config == spec["runtime_config"]
 
 
 @pytest.fixture

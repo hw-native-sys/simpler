@@ -194,7 +194,7 @@ def _run(device, root, replays, image=None):
     assert ctx
     assert lib.aclrtCreateStream(ctypes.byref(caller)) == 0
     aicpu, aicore, dispatcher = _binaries(arch, _RUNTIME)
-    config = CallConfig(aicpu_thread_num=2, enable_scope_stats=1, output_prefix=str(root).encode())
+    config = CallConfig(enable_scope_stats=1, output_prefix=str(root).encode())
     assert (
         lib.simpler_kernel_mode_init(
             ctx, device, aicpu, len(aicpu), aicore, len(aicore), dispatcher, len(dispatcher), ctypes.byref(config), 1

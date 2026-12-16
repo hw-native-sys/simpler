@@ -769,10 +769,10 @@ different routes:
   consumer. A shell occupies no core, so its readiness is a release rather than a
   dispatch and needs no queue of its own.
 
-Graph runs default to five active AICPU threads: three core-owning dispatchers
-(S), one completion resolver (P) and one materializer (M). Explicit counts of
-three, four and five reserve one, two and three S threads respectively. The Host
-requires the requested Graph count to fit the actual usable AICPU pool. M reads
+A2A3 runs with recorded Graphs require five active AICPU threads. Three
+core-owning dispatchers (S) work alongside one completion resolver (P) and
+one materializer (M). The host rejects the run if the probed pool contains
+fewer than five usable CPUs. M reads
 its own launch-package Graph image view and never participates in the S drain.
 Normal termination requires both task completion and M's final publication tail;
 actual materialization progress contributes to the scheduling watchdog.

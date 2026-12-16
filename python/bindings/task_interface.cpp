@@ -3879,7 +3879,6 @@ NB_MODULE(_task_interface, m) {
     // --- CallConfig ---
     nb::class_<CallConfig>(m, "CallConfig")
         .def(nb::init<>())
-        .def_rw("aicpu_thread_num", &CallConfig::aicpu_thread_num)
         // runtime_env returns an internal reference so `cfg.runtime_env.ring_heap = X`
         // writes through to the owning CallConfig (rv_policy::reference_internal).
         .def_prop_rw(
@@ -4045,8 +4044,7 @@ NB_MODULE(_task_interface, m) {
         )
         .def("__repr__", [append_ring_values](const CallConfig &self) -> std::string {
             std::ostringstream os;
-            os << "CallConfig(aicpu_thread_num=" << self.aicpu_thread_num
-               << ", enable_chip_swimlane=" << self.enable_chip_swimlane
+            os << "CallConfig(enable_chip_swimlane=" << self.enable_chip_swimlane
                << ", enable_core_swimlane=" << (self.enable_core_swimlane ? "True" : "False")
                << ", core_swimlane_ring_size_mib=" << self.core_swimlane_ring_size_mib
                << ", enable_dump_args=" << self.enable_dump_args << ", enable_pmu=" << self.enable_pmu

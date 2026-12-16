@@ -36,6 +36,9 @@
 #include "aicpu/device_run_result_base_aicpu.h"
 #include "aicpu/runtime_launch_view.h"
 #include "aicpu_topology_probe.h"
+#ifndef CONTEXT_ARCH_A5
+#include "common/hbg_thread_plan.h"
+#endif
 #include "context_preparation.h"
 #include "callable.h"
 #include "fixture.h"
@@ -1288,7 +1291,6 @@ TEST_F(NativeAdmissionTest, ReusedSlotReleasesCallerBorrowOnlyAfterItsOwnBoundar
                 ChipStorageTaskArgs args;
                 args.add_tensor(tensor);
                 CallConfig config{};
-                config.aicpu_thread_num = 2;
                 for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
                     config.runtime_env.ring_task_window[ring] = 4;
                     config.runtime_env.ring_heap[ring] = test_heap_capacity();
@@ -1442,7 +1444,6 @@ TEST_F(NativeAdmissionTest, KnownLaneFailureDoesNotPublishUnobservedProgramOutpu
             std::vector<uint8_t> second_host(first_host.size(), 0x71);
             std::array<void *, 2> device_outputs{};
             CallConfig config{};
-            config.aicpu_thread_num = 2;
             for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
                 config.runtime_env.ring_task_window[ring] = 4;
                 config.runtime_env.ring_heap[ring] = test_heap_capacity();
@@ -2527,7 +2528,6 @@ static void check_retirement_pending_program_lane(bool blocking) {
     {
         ChipRunLane lane(worker);
         CallConfig config{};
-        config.aicpu_thread_num = 2;
         for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
             config.runtime_env.ring_task_window[ring] = 4;
             config.runtime_env.ring_heap[ring] = test_heap_capacity();
@@ -3208,8 +3208,9 @@ TEST_F(NativeAdmissionTest, EarlyPrepareFailureDoesNotBlockTheNormalRunCompositi
     EXPECT_EQ(simpler_prepare_run(nullptr, nullptr, 0, nullptr, nullptr, nullptr), PTO_RUNTIME_ERR_INTERNAL);
     Runner runner;
     Attempt failed(runner, 0, 10);
-    failed.config.aicpu_thread_num = 1;
+    runner.set_max_block_dim(0);
     EXPECT_EQ(failed.prepare(), PTO_RUNTIME_ERR_INTERNAL);
+    runner.set_max_block_dim(1);
     EXPECT_TRUE(failed.consume_release());
     EXPECT_TRUE(failed.empty());
     Attempt next(runner, 0, 20);
@@ -4084,10 +4085,11 @@ TEST_F(NativeAdmissionTest, MultiregionFailureKeepsEveryPublishedBackingAndRolls
         EXPECT_EQ(runner.charged(), charged + 4 * kUnit + DeviceArena::kDefaultBaseAlign - 1);
         const auto allocations = control().allocations;
         Attempt next(runner, 0, epoch + 1);
-        next.config.aicpu_thread_num = 1;
+        runner.set_max_block_dim(0);
         // The real C API must reclaim after attach and before launch-shape
         // validation or allocation, even when this next prepare also fails.
         EXPECT_EQ(next.prepare(), PTO_RUNTIME_ERR_INTERNAL);
+        runner.set_max_block_dim(1);
         EXPECT_TRUE(next.consume_release());
         EXPECT_TRUE(next.empty());
         EXPECT_EQ(control().allocations, allocations);
@@ -6116,7 +6118,6 @@ int initialize_cold_kernel_runner(ColdKernelRunner &runner, uint32_t grant) {
     control().loader_start_rc = 0;
     const uint8_t binary = 1;
     CallConfig config{};
-    config.aicpu_thread_num = 2;
     for (int i = 0; i < RUNTIME_ENV_RING_COUNT; ++i) {
         config.runtime_env.ring_task_window[i] = 4;
         config.runtime_env.ring_heap[i] = test_heap_capacity();
@@ -6943,7 +6944,6 @@ TEST_F(NativeAdmissionTest, KernelCapturePreparesColdSlotBeforeRecording) {
     control().loader_start_rc = 0;
     const uint8_t binary = 1;
     CallConfig config{};
-    config.aicpu_thread_num = 2;
     for (int i = 0; i < RUNTIME_ENV_RING_COUNT; ++i) {
         config.runtime_env.ring_task_window[i] = 4;
         config.runtime_env.ring_heap[i] = test_heap_capacity();
@@ -6983,7 +6983,6 @@ TEST_F(NativeAdmissionTest, FailedFixedResourceCreationKeepsHandlesThroughChecke
     control().fail_event_create = static_cast<size_t>(KernelEventKind::Count) + 3u;
     const uint8_t binary = 1;
     CallConfig config{};
-    config.aicpu_thread_num = 2;
     for (int i = 0; i < RUNTIME_ENV_RING_COUNT; ++i) {
         config.runtime_env.ring_task_window[i] = 4;
         config.runtime_env.ring_heap[i] = test_heap_capacity();
@@ -7023,7 +7022,8 @@ public:
         const int rc = warm_controls();
         if (rc != 0) return rc;
         std::vector<int32_t> allowed;
-        if (!selected(runtime.get_aicpu_thread_num(), allowed)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        if (!selected(allowed)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        runtime.set_aicpu_thread_num(static_cast<int>(allowed.size()));
         for (size_t i = 0; i < allowed.size(); ++i)
             runtime.get_aicpu_allowed_cpus()[i] = allowed[i];
         runtime.set_aicpu_allowed_cpu_count(static_cast<int32_t>(allowed.size()));
@@ -7040,10 +7040,10 @@ public:
     bool pending{false};
     simpler::a5::AicpuDeviceOccupancy occupancy{};
     simpler::a5::AicpuTopology topology{};
-    bool selected(int threads, std::vector<int32_t> &allowed) {
+    bool selected(std::vector<int32_t> &allowed) const {
         simpler::a5::AicpuLaunchPlan plan;
         std::string error;
-        if (!simpler::a5::build_aicpu_launch_plan(topology, threads, plan, error)) return false;
+        if (!simpler::a5::build_aicpu_launch_plan(topology, plan, error)) return false;
         allowed = plan.allowed_cpus;
         return true;
     }
@@ -7051,8 +7051,9 @@ public:
     uint64_t c2c_address{0};
     bool c2c_valid{false};
     std::vector<simpler::a2a3::AicpuLogicalCpu> topology;
-    bool selected(int threads, std::vector<int32_t> &allowed) {
-        return simpler::a2a3::compute_allowed_cpus(topology, threads, allowed);
+    bool selected(std::vector<int32_t> &allowed) const {
+        const auto plan = simpler::a2a3::HbgThreadPlan::resolve(static_cast<int>(topology.size()), false);
+        return plan.valid() && simpler::a2a3::compute_allowed_cpus(topology, plan.active_count, allowed);
     }
 #endif
 protected:
@@ -7119,6 +7120,7 @@ void install_topology_reply(int launch_rc = 0, int sync_rc = 0) {
 
 TEST_F(NativeAdmissionTest, KernelContextControlsPrecedeActivePrepareOnTheActualHiddenStream) {
     ContextControlRunner runner;
+    control().topology_mask = 0xfu;
     install_topology_reply();
     ASSERT_EQ(initialize_cold_kernel_runner(runner, 2), 0);
     EXPECT_EQ(runner.prepare_arch_calls, 1u);
@@ -7143,12 +7145,13 @@ TEST_F(NativeAdmissionTest, KernelContextControlsPrecedeActivePrepareOnTheActual
     ASSERT_EQ(attempt.prepare(), 0);
     auto *native = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
     EXPECT_EQ(native->prepared_execution->kernel_args.args.regs, runner.ctrl_table());
-    std::vector<int32_t> two, three, invalid;
-    EXPECT_TRUE(runner.selected(2, two));
-    EXPECT_TRUE(runner.selected(3, three));
-    EXPECT_EQ(two.size(), 2u);
-    EXPECT_EQ(three.size(), 3u);
-    EXPECT_FALSE(runner.selected(100, invalid));
+    std::vector<int32_t> allowed;
+    ASSERT_TRUE(runner.selected(allowed));
+    ASSERT_EQ(allowed.size(), 4u);
+    EXPECT_EQ(native->runtime->get_aicpu_thread_num(), 4);
+    ASSERT_EQ(native->runtime->get_aicpu_allowed_cpu_count(), 4);
+    for (size_t i = 0; i < allowed.size(); ++i)
+        EXPECT_EQ(native->runtime->get_aicpu_allowed_cpus()[i], allowed[i]);
     EXPECT_EQ(control().ctrl_query_calls, queries);
     EXPECT_EQ(control().topology_query_calls, topology_queries);
     EXPECT_EQ(control().c2c_calls, c2c_queries);
@@ -7315,7 +7318,8 @@ TEST_F(NativeAdmissionTest, KernelContextTopologyIsDiscoveredAgainAfterItsOwnerR
         install_topology_reply();
         ASSERT_EQ(initialize_cold_kernel_runner(runner, 2), 0);
         std::vector<int32_t> allowed;
-        ASSERT_TRUE(runner.selected(3, allowed));
+        ASSERT_TRUE(runner.selected(allowed));
+        EXPECT_EQ(allowed.size(), mask == 0xfu ? 4u : static_cast<size_t>(PLATFORM_DEFAULT_AICPU_THREAD_NUM));
         for (int32_t cpu : allowed)
             EXPECT_NE(mask & (1ULL << cpu), 0u);
 #ifndef CONTEXT_ARCH_A5
@@ -8718,7 +8722,6 @@ TEST_F(NativeAdmissionTest, WorkerFirstWaitBindRefusalRetriesBackendAndPreserves
         ChipStorageTaskArgs args;
         args.add_tensor(tensor);
         CallConfig config{};
-        config.aicpu_thread_num = 2;
         for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
             config.runtime_env.ring_task_window[ring] = 4;
             config.runtime_env.ring_heap[ring] = test_heap_capacity();
