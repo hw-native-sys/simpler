@@ -213,11 +213,9 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
 
     // Execution parameters for AICPU scheduling.
     //
-    // aicpu_thread_num is the total AICPU thread count launched on this run.
-    // host_build_graph builds the task graph on the host, so there is no
-    // on-device orchestrator: every thread is a scheduler that dispatches tasks
-    // to AICore. The highest-index thread additionally performs the one-time
-    // host-orch boot (attach SM, latch task count) before it starts dispatching.
+    // aicpu_thread_num counts active participants after the affinity gate.
+    // The architecture assigns their roles. On A2/A3 a recorded graph
+    // dedicates one participant to materialization.
     int aicpu_thread_num;
     uint64_t ccu_workspace_addr;
 

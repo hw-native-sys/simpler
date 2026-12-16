@@ -83,9 +83,6 @@ def _exercise_aicore_timeout(st_platform, st_device_ids, monkeypatch, tmp_path, 
     close_elapsed = None
     try:
         config = CallConfig()
-        # >=2 so the orchestration thread and the scheduler thread don't fight
-        # for a single AICPU; smaller configs may not dispatch the AIC task.
-        config.aicpu_thread_num = 2
         # Keep device-backed DFX buffers alive through the injected failure.
         # Fatal cleanup must stop the host threads and forget those mappings
         # without unregistering/freeing buffers on the poisoned card.

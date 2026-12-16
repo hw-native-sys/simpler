@@ -283,7 +283,6 @@ class CallConfig(ctypes.Structure):
 
     _pack_ = 1
     _fields_ = [
-        ("aicpu_thread_num", ctypes.c_int32),
         ("enable_chip_swimlane", ctypes.c_int32),
         ("enable_core_swimlane", ctypes.c_int32),
         ("enable_dump_args", ctypes.c_int32),
@@ -292,7 +291,6 @@ class CallConfig(ctypes.Structure):
         ("enable_scope_stats", ctypes.c_int32),
         ("core_swimlane_ring_size_mib", ctypes.c_int32),
         ("calendar_pgo_mode", ctypes.c_int32),
-        ("calendar_pgo_reserved_", ctypes.c_int32),
         ("runtime_env", ctypes.c_uint64 * _RUNTIME_ENV_UINT64_FIELDS),
         ("output_prefix", ctypes.c_char * _OUTPUT_PREFIX_BYTES),
     ]
@@ -1881,9 +1879,6 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
     contexts.open_alternate()
     faults.arm_acl_guard()
     config = CallConfig()
-    # No kernel is launched; two threads are the smallest legal explicit shape
-    # for preparing either runtime without a ChipWorker's topology resolver.
-    config.aicpu_thread_num = 2
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
     ctx = lib.create_device_context()
     assert ctx

@@ -16,7 +16,7 @@ from typing import Any
 
 from simpler.comm_region_template import SpscQueueEndpointBinding, _BoundSpscQueue
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, ChipCallable, CoreCallable, TaskArgs
+from simpler.task_interface import ChipCallable, CoreCallable, TaskArgs
 from simpler.worker import Worker, attach_exception_note
 from simpler.worker_chip_message_queue import WorkerChipQueue, WorkerChipQueueOpcode
 
@@ -77,12 +77,6 @@ def build_chip_callable(platform: str) -> ChipCallable:
         binary=orch,
         children=[(0, child)],
     )
-
-
-def stream_config() -> CallConfig:
-    config = CallConfig()
-    config.aicpu_thread_num = 2
-    return config
 
 
 def close_owned_workers(primary: BaseException | None, *workers: Any) -> None:

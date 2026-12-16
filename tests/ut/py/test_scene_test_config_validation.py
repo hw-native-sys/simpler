@@ -28,7 +28,6 @@ def test_scene_test_accepts_all_config_keys_and_custom_case_keys() -> None:
                 "name": "valid",
                 "platforms": ["a2a3sim"],
                 "config": {
-                    "aicpu_thread_num": 2,
                     "runtime_env": {
                         "ring_task_window": 64,
                         "ring_heap": 1024,
@@ -46,9 +45,10 @@ def test_scene_test_accepts_all_config_keys_and_custom_case_keys() -> None:
     assert decorated.CASES[0]["required_sched_phases"] == ("release",)
 
 
-def test_scene_test_rejects_unknown_config_key() -> None:
-    with pytest.raises(ValueError, match=r"ConfigScene\.CASES\[0\].*block_dim.*allowed keys"):
-        _decorate([{"name": "bad", "config": {"block_dim": 24}}])
+@pytest.mark.parametrize(("key", "value"), [("block_dim", 24), ("aicpu_thread_num", 0)])
+def test_scene_test_rejects_unknown_config_key(key, value) -> None:
+    with pytest.raises(ValueError, match=rf"ConfigScene\.CASES\[0\].*{key}.*allowed keys"):
+        _decorate([{"name": "bad", "config": {key: value}}])
 
 
 def test_scene_test_rejects_unknown_runtime_env_key() -> None:

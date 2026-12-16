@@ -17,9 +17,9 @@
 └───────────────────────────┬───────────────────────────────────────────┘
                             │ device memory / GM
 ┌───────────────────────────▼───────────────────────────────────────────┐
-│                     AICPU (4 threads)                                  │
-│  Thread 3: Orchestrator (builds task graph)                           │
-│  Threads 0-2: Schedulers (dispatch tasks to AICore)                   │
+│                     AICPU (5 active threads shown)                    │
+│  Thread 4: Orchestrator (builds task graph)                           │
+│  Threads 0-3: Schedulers (dispatch tasks to AICore)                   │
 │                                                                       │
 │  ┌─────────────────────────────────────────────────────────────────┐  │
 │  │                   Shared Memory (GM)                             │  │
@@ -52,8 +52,7 @@ The primary production runtime. Uses ring buffers for task slots and output memo
 - **Task storage**: `TaskDescriptor[]` in shared memory ring buffer
 - **Memory**: GM Heap ring for output buffer allocation
 - **Dependencies**: automatically derived from tensor read/write patterns via TensorMap
-- **Thread model**: `aicpu_thread_num - 1` scheduler threads + 1 orchestrator
-  thread on AICPU; the default five-thread configuration uses 4 schedulers
+- **Thread model**: one orchestrator and up to four scheduler threads on AICPU
 - **Multi-ring**: HeapRing, TaskRing, and DepPool are split into `CHIP_MAX_RING_DEPTH` (4) independent instances for nested scope isolation. See [MULTI_RING.md](MULTI_RING.md) for details.
 - **Use case**: production workloads; supports streaming, flow control, and large batch sizes
 
@@ -564,10 +563,11 @@ verified by review.
 
 ### 8.1 Thread Model
 
-With the default `aicpu_thread_num=5`, the AICPU runs 5 threads. The core counts below
-describe the 36-cluster target in §2.3; the runtime partitions the detected
-cores across the scheduler threads, so smaller SKUs use proportionally smaller
-slices.
+The runtime selects `min(5, stable_reachable)` active AICPU threads and
+requires at least two stable reachable CPUs. The physical launch covers
+every CPU in the device-side OCCUPY mask. The affinity gate admits the
+selected CPUs, one for orchestration and the others for scheduling.
+The table shows the 36-cluster target in §2.3 with five active threads.
 
 | Thread | Role | Cores |
 | ------ | ---- | ----- |
@@ -577,7 +577,7 @@ slices.
 | 3 | Scheduler | 9 AIC + 18 AIV |
 | 4 | Orchestrator | none |
 
-Core assignment: AICs and AIVs are divided equally among the 4 scheduler threads.
+The runtime partitions the detected clusters across the active schedulers.
 
 ### 8.2 Scheduler Main Loop
 
@@ -939,9 +939,8 @@ class TestBatchPagedAttention(SceneTestCase):
     ]
 ```
 
-The omitted config selects the A5 default of five AICPU threads. Every run uses
-the detected device width, up to 36 clusters; there is no per-run `block_dim`
-knob.
+The runtime chooses the active AICPU roles from the probed topology.
+Every run uses the detected device width, up to 36 clusters.
 
 ### 12.2 Orchestration Structure
 

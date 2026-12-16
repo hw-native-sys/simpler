@@ -152,12 +152,12 @@ report what user code can address.
 
 | You are doing… | Use |
 | -------------- | --- |
-| Configuring runtime `aicpu_thread_num` | **0 = auto** → architecture default 5; explicit values pass configuration validation in `[2, 5]`. The device-visible OCCUPY population may be larger because launch coverage and active O/S roles are separate counts |
+| Predicting active AICPU roles | The runtime selects `min(5, stable_reachable)` active CPUs from the probed topology. It rejects a pool with fewer than two stable reachable CPUs. |
 | Setting kernel `block_dim` for AICore | **user-visible** (per CANN ini for your specific SKU) |
 | Counting cores in a multi-die a5 device | **per-device** HAL CORE_NUM (= 2 × per-die) |
 | Reasoning about hyperthreading on AICPU | **DSMI CPU_TOPO** (only it shows the hyperthread pair on cpu_id 1+2) |
 | Writing code expected to also work on a3 | **ACL or CANN ini only** — HAL semantics differ |
-| Debugging AICPU launch versus active counts | active cap is **5** (`PLATFORM_MAX_AICPU_THREADS`); all 6 device-side OCCUPY CPUs are launched so the affinity gate sees the complete pool, while at most 5 receive active O/S roles |
+| Comparing launch coverage with active roles | The host launches one thread per set bit in the device-side OCCUPY mask. On the measured six-CPU pool this gives the affinity gate six candidates for at most five active roles. |
 
 For cross-generation portable code: **always go through ACL or CANN
 ini, never HAL**. HAL's CORE_NUM semantics shift between a3 and a5 in
@@ -179,8 +179,7 @@ The packaged JSON preserves verified CPU_TOPO-less signatures, including
 logical-to-physical mapping and selection policy. A signature is used only
 when its SoC and every constraint declared by that entry match. The 9599 entry
 is host-independent and requires exact device-side `OCCUPY=0x1f8`; the 9579
-entry additionally constrains host architecture. The verified generic policy
-continues to honor an explicit `aicpu_thread_num`.
+entry additionally constrains host architecture.
 When neither the driver nor a verified JSON entry provides CPU_TOPO, the
 runtime uses the set bits in OCCUPY as schedulable CPU IDs and applies the
 unknown-topology fallback without inferring physical cores, SMT siblings,
@@ -297,9 +296,8 @@ If CPU_TOPO does not match FG, PG1, or PG2 by **surviving cluster/die
 layout** (logical CPU count is not a gate), the runtime uses a deterministic
 fallback: valid metadata is sorted by `(die, cluster,
 physical CPU, hyperthread, logical CPU)`; OCCUPY-only metadata reduces this to
-logical CPU ID order. Automatic mode keeps at most five and may shrink to the
-available count. A manual request from 2 through 5 must be satisfied exactly.
-The last selection is the Orchestrator and preceding selections are
+logical CPU ID order. Both paths select up to five stable reachable CPUs.
+In TMR the last selected CPU runs the Orchestrator and the others run
 Schedulers. The launch count remains the full device-side OCCUPY population
 required by the filter gate and may therefore exceed the active cap. On
 `Ascend950PR_9599`, a measured 9-logical layout with four clusters classifies

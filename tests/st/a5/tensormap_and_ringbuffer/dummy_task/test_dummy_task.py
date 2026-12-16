@@ -71,26 +71,21 @@ class TestDummyTask(SceneTestCase):
         ],
     }
 
-    # One scheduler owns every core, so these cases isolate dummy-ready-queue
-    # ordering and retirement from cross-scheduler routing.
     CASES = [
         {
             "name": "SingleDummyAutoDep",
             "platforms": ["a5sim", "a5"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"case": 1},
         },
         {
             "name": "LongDummyChain",
             "platforms": ["a5sim", "a5"],
             "manual": True,
-            "config": {"aicpu_thread_num": 2},
             "params": {"case": 2},
         },
         {
             "name": "DummyExplicitDepBarrier",
             "platforms": ["a5sim", "a5"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"case": 3},
         },
         {
@@ -100,7 +95,6 @@ class TestDummyTask(SceneTestCase):
             "name": "DenseFanoutFanin",
             "platforms": ["a5sim", "a5"],
             "manual": ["a5sim"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"case": 4},
         },
     ]

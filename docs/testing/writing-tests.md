@@ -89,11 +89,9 @@ Key fields:
   where nothing survived (that means the SDK is missing). Used by
   [`qwen3_14b_decode`](../../examples/a2a3/tensormap_and_ringbuffer/qwen3_14b_decode/)
   for its CANN attention extern.
-- `CASES[].config` is optional. Ordinary cases should omit `aicpu_thread_num`
-  and use the architecture default; set it only when the test specifically
-  exercises a thread-count or scheduler-topology behavior.
+- `CASES[].config` is optional. The runtime selects the AICPU thread count.
 - The framework owns the `config` namespace. Its keys are
-  `aicpu_thread_num`, `runtime_env`, `device_count`, and `num_sub_workers`;
+  `runtime_env`, `device_count`, and `num_sub_workers`;
   `runtime_env` accepts `ring_task_window`, `ring_heap`, and `ring_dep_pool`.
   On A2/A3 and A5, `host_build_graph` reads slot 0 of `ring_task_window` and
   `ring_heap`. The graph heap defaults to 256 MiB. When a graph exceeds that

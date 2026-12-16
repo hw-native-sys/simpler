@@ -46,11 +46,11 @@ Completion counts are checked against the adapter's chunk size:
 transfer record must report success and no completion error, and the final
 payload and downstream consumer must match the peer-specific input.
 
-The wrap case verifies physical ring reuse, not 32-bit counter overflow. Its
-single scheduler owner concentrates requests on a bounded set of queues; its
-iteration count fails explicitly if no queue reaches its actual depth.
-4097 waves of eight requests target queues of depth 32768; acceptance still
-requires measured progress to exceed both actual depths on at least one queue.
+The wrap case checks physical ring reuse. Each of the two independent senders
+issues 32 requests per wave for 4097 waves. This covers up to eight queues of
+depth 32768 (two AIVs per scheduler across four scheduler partitions). The
+test checks actual SQ and CQ progress by physical queue row and requires
+both counters to exceed their observed depths on at least one queue.
 Each wave closes its own scope so completed tasks and dependency entries can
 be reclaimed during the run. Explicit dependencies between waves preserve PUT
 ordering and the final GET; the consumer depends on the GET output through
@@ -76,12 +76,12 @@ Use the onboard architecture precheck and the device queue:
 ```bash
 python -m simpler_setup.tools.scene_test_compile \
   tests/st/a5/tensormap_and_ringbuffer/urma_concurrent_senders \
-  --platform a5 --require-pto-isa --compile-workers 4
+  --platform a5 --manual include --require-pto-isa --compile-workers 4
 mkdir -p outputs/urma_concurrent/ascend
 export ASCEND_PROCESS_LOG_PATH="$PWD/outputs/urma_concurrent/ascend"
 .claude/skills/onboard-arch-precheck/check.sh a5
 task-submit --device auto --device-num 3 --timeout 1800 --max-time 1800 \
-  --run ".venv/bin/python -m pytest tests/st/a5/tensormap_and_ringbuffer/urma_concurrent_senders --platform a5 --device \$TASK_DEVICE --require-pto-isa --pto-session-timeout 1200 -v"
+  --run ".venv/bin/python -m pytest tests/st/a5/tensormap_and_ringbuffer/urma_concurrent_senders --platform a5 --manual include --device \$TASK_DEVICE --require-pto-isa --pto-session-timeout 1200 -v"
 ```
 
 Select an individual case with `--case same_peer` or another name from the table.

@@ -145,11 +145,11 @@ correctness, prefer ACL or CANN ini.
 
 | You are doing… | Use |
 | -------------- | --- |
-| Configuring runtime `aicpu_thread_num` (per-case config) | **0 = auto** → 5 for HBG runs containing Graphs (3S + 1P + 1M), 4 for non-Graph HBG and TMR; explicit Graph counts are `[3, 5]`, other runs `[2, 5]`. Graph requests must fit the probed usable AICPU pool; other runs cap the effective count to that pool |
+| Predicting active AICPU roles | HBG with recorded Graphs requires **5** usable CPUs (3 schedulers, 1 completion resolver, 1 materializer). Other HBG runs and TMR use `min(4, usable)` with at least 2 usable CPUs. The runtime rejects a smaller pool. |
 | Setting kernel `block_dim` for AICore launch | **user-accessible** (24 — runtime rejects > 24) |
 | Reading the spec sheet / product datasheet | **spec / user-accessible** (24 AIC, 6 AICPU) |
 | Asking "what is in silicon" | **HAL physical** (25 AIC, 8 AICPU slots) — 1 PG-disabled + 1 OS-reserved on AICPU; 1 PG-disabled on AICore |
-| Debugging "I set `aicpu_thread_num=8`, got error" | active cap is **5** (`PLATFORM_MAX_AICPU_THREADS`); 6 is the launch pool (popcount OCCUPY). Gap to 8 AICPU slots = **cpu_id 0 (OS) + cpu_id 1 (PG)**, both unreachable from runtime |
+| Comparing launch coverage with active roles | The host launches up to **6** threads to cover the probed user pool. The affinity gate admits only the selected CPUs. On the measured A3 device, **cpu_id 0 (OS) + cpu_id 1 (PG)** account for the gap between 8 slots and 6 usable CPUs. |
 | Debugging "I set `block_dim=25`, got error" | runtime cap is **24**; the +1 slot is PG fab-disabled |
 | Building a chip-management dashboard | use HAL OCCUPY + OS_SCHED to expose the split; cite `tools/cann-examples/aicpu-device-query/` for the OS_SCHED query |
 

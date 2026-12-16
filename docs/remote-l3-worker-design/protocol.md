@@ -18,7 +18,7 @@ versioned frame header:
 ```text
 FrameHeader:
   magic = "SLR3"
-  version = 6
+  version
   frame_type =
     HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | PEER_CANCEL
   session_id
@@ -72,14 +72,13 @@ Encoding rules:
 - Reserved fields must be written as zero and rejected when non-zero unless a
   later protocol version assigns them.
 
-SLR3 v7 encodes the following `CallConfigWire` fields in order.
+The remote encoder writes `CallConfigWire` fields in the order shown below.
 Every TASK carries the L0 switch, the per-physical-subcore ring size, and the
 per-dispatch A5 HBG Calendar PGO mode (`0 = default`, `1 = graph_only`,
 `2 = disabled`). A ring size of zero leaves the size unspecified; positive
 sizes are expressed in MiB.
 
 ```text
-aicpu_thread_num: int32
 enable_chip_swimlane: int32
 enable_core_swimlane: int32
 enable_dump_args: int32
@@ -91,14 +90,15 @@ calendar_pgo_mode: int32
 output_prefix: string(max=1024)
 ```
 
-The local codec implementation in `src/common/hierarchical/remote_wire.*`
-encodes these fields explicitly and rejects drift through decode-time bounds
-checks. The local fork/shm mailbox copies the packed `CallConfig` directly.
-Local mailbox task protocol v10 stores `enable_core_swimlane` at byte offset 8,
-`core_swimlane_ring_size_mib` at byte offset 28, `calendar_pgo_mode` at byte
-offset 32, four reserved bytes at offset 36, and `runtime_env` (8-byte aligned)
-at byte offset 40 within `CallConfig`. The [local run-state entry](../worker-manager.md#34-frame-layout)
-holds the protocol version and dispatch identity separately from the request frame.
+The remote codec in `src/common/hierarchical/remote_wire.*` writes the eight
+integers followed by a length-prefixed `output_prefix`. It omits `runtime_env`.
+
+The local fork/shm mailbox copies all 1,152 bytes of `CallConfig` directly.
+The same eight integers occupy bytes 0–31. `enable_core_swimlane` starts at
+offset 4, `core_swimlane_ring_size_mib` at 24 and `calendar_pgo_mode` at 28.
+The 8-byte-aligned `runtime_env` starts at offset 32 and the 1,024-byte
+`output_prefix` at offset 128. The [local run-state entry](../worker-manager.md#34-frame-layout)
+holds dispatch identity separately from the request frame.
 
 A remote TASK argument is a `TensorWire`, defined with the rest of the TASK
 payload below.
@@ -182,7 +182,7 @@ encoded frame through `RemoteL3Transport`. The simulation session runner
 resolves the digest in its dispatcher registry, materializes the sidecar
 descriptors, and calls `inner_worker.run()`.
 
-`RemoteTaskArgsWire` in SLR3 v7 contains:
+`RemoteTaskArgsWire` contains the following fields.
 
 ```text
 tensor_count: uint32

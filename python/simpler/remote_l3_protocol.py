@@ -469,7 +469,6 @@ def encode_hello(payload: HelloPayload) -> bytes:
 
 def decode_call_config(reader: _Reader) -> CallConfig:
     cfg = CallConfig()
-    cfg.aicpu_thread_num = reader.i32()
     cfg.enable_chip_swimlane = reader.i32()
     cfg.enable_core_swimlane = bool(reader.i32())
     cfg.enable_dump_args = reader.i32()

@@ -71,7 +71,6 @@ class _Fixture:
         handle = self.worker.register_callable(_build_callable(platform, runtime))
         self.cid = self.worker._resolve_handle(handle).slot_id
         self.config = CallConfig()
-        self.config.aicpu_thread_num = 2
         # The first launch after publishing AICore code replaces a stale stream.
         # Complete it before the two runs share that stream.
         self._run_once_normally()

@@ -19,7 +19,7 @@ import struct
 
 import pytest
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, ChipCallable, CoreCallable, TaskArgs
+from simpler.task_interface import ChipCallable, CoreCallable, TaskArgs
 from simpler.worker import Worker
 from simpler.worker_chip_message_queue import WorkerChipQueueOpcode
 
@@ -163,8 +163,6 @@ def run_worker_chip_message_queue_example(platform: str, device_id: int) -> None
     handle = worker.register(chip_callable)
     worker.init()
     try:
-        config = CallConfig()
-        config.aicpu_thread_num = 2
 
         def orch(orch_handle, _args, cfg):
             queue = orch_handle.create_worker_chip_queue(
@@ -194,7 +192,7 @@ def run_worker_chip_message_queue_example(platform: str, device_id: int) -> None
 
             queue.free()
 
-        worker.run(orch, args=None, config=config)
+        worker.run(orch)
     finally:
         worker.close()
 

@@ -136,7 +136,6 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd)
     output = [torch.full((16,), 0x55555555, dtype=torch.int32).share_memory_() for _ in range(2)]
     handle = worker.register(build_fault_callable(platform, tmp_path))
     config = CallConfig()
-    config.aicpu_thread_num = 3
     config.enable_chip_swimlane = 0
 
     def allocate(orch, _args, _config):

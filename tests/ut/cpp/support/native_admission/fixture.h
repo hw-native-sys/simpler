@@ -69,6 +69,7 @@ public:
         callables_[1] = std::move(callable);
         chip_callable_buffers_[1] = ChipCallableBuffer{};
     }
+    void set_max_block_dim(int limit) { max_block_dim_ = limit; }
     void use_inout_argument() { callables_.at(1).signature = {ArgDirection::INOUT}; }
     size_t scheduler_capacity(uint32_t slot) const { return run_resource_cost(slot).scheduler_bytes; }
     using DeviceRunnerBase::ensure_device_run_result_region;
@@ -265,7 +266,6 @@ struct Attempt {
         descriptor.dispatch_id = epoch;
         descriptor.pipeline_slot = slot;
         descriptor.arena_bank = arena_bank(slot);
-        config.aicpu_thread_num = 2;
         for (int i = 0; i < RUNTIME_ENV_RING_COUNT; ++i) {
             config.runtime_env.ring_task_window[i] = 4;
             config.runtime_env.ring_heap[i] = test_heap_capacity();

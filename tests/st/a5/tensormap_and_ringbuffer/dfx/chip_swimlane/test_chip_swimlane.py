@@ -68,10 +68,6 @@ class TestChipSwimlane(SceneTestCase):
         ],
     }
 
-    # The host's drain/collector thread count follows aicpu_thread_num, so the
-    # low-thread cases exercise a shard layout the 5-thread default never
-    # reaches. The task-count assertions below are exact, so a record lost to a
-    # mis-sharded buffer fails the run rather than degrading it silently.
     CASES = [
         {
             "name": "default",
@@ -81,14 +77,6 @@ class TestChipSwimlane(SceneTestCase):
             # Tiny 5-task graphs often seal before an idle drain, so post-seal
             # elision may drop every deferred release. Release E2E lives in
             # TestChipSwimlaneManyAdds below.
-            "required_sched_phases": (),
-        },
-        {
-            "name": "aicpu_threads_2",
-            "platforms": ["a5sim", "a5"],
-            "manual": True,
-            "config": {"aicpu_thread_num": 2},
-            "params": {},
             "required_sched_phases": (),
         },
     ]

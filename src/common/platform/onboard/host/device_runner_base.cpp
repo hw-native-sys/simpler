@@ -4127,32 +4127,6 @@ int DeviceRunnerBase::launch_aicore_kernel(rtStream_t stream, const KernelArgsHe
 // run() sub-sequence helpers — head + tail chunks shared by both arches
 // =============================================================================
 
-int DeviceRunnerBase::validate_launch_aicpu_num(int launch_aicpu_num) {
-    if (launch_aicpu_num == 1 || launch_aicpu_num < 0 || launch_aicpu_num > PLATFORM_MAX_AICPU_THREADS) {
-        LOG_ERROR(
-            "launch_aicpu_num (%d) must be 0 (auto) or in range [2, %d]", launch_aicpu_num, PLATFORM_MAX_AICPU_THREADS
-        );
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    return 0;
-}
-
-int DeviceRunnerBase::resolve_aicpu_thread_num(int requested, int usable, int arch_default) {
-    if (usable < 2) {
-        LOG_ERROR("AICPU usable count %d < 2 (need >=1 orchestrator + >=1 scheduler)", usable);
-        return -1;
-    }
-    int desired = (requested > 0) ? requested : arch_default;
-    int total = std::min(desired, usable);
-    if (total < desired) {
-        LOG_WARN(
-            "AICPU: requested %d active threads, only %d usable on this die — running 1 orch + %d sched", desired,
-            usable, total - 1
-        );
-    }
-    return total;
-}
-
 const DeviceRunnerBase::DeviceRunTiming &DeviceRunnerBase::device_run_timing(uint32_t pipeline_slot) const {
     static const DeviceRunTiming kEmpty{};
     if (pipeline_slot >= device_run_timing_.size()) return kEmpty;
@@ -4509,9 +4483,6 @@ int DeviceRunnerBase::resolve_block_dim() {
 }
 
 int DeviceRunnerBase::prepare_launch_shape(Runtime &runtime, const CallConfig &config) {
-    if (validate_launch_aicpu_num(config.aicpu_thread_num) != 0) {
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
     int block_dim = resolve_block_dim();
     if (block_dim < 0) {
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -4524,7 +4495,6 @@ int DeviceRunnerBase::prepare_launch_shape(Runtime &runtime, const CallConfig &c
     }
 
     runtime.set_worker_count(num_aicore);
-    runtime.set_aicpu_thread_num(config.aicpu_thread_num);
     runtime.dev.chip_swimlane_level = static_cast<uint32_t>(config.enable_chip_swimlane);
     runtime.dev.dump_args_level = static_cast<uint32_t>(config.enable_dump_args);
 

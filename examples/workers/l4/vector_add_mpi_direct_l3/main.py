@@ -165,9 +165,7 @@ def controller(context) -> None:
             for worker_id, task_args in zip(worker_ids, local_args):
                 orch.submit_next_level(remote_handle, task_args, cfg, worker=worker_id)
 
-        config = CallConfig()
-        config.aicpu_thread_num = 2
-        worker.run(parent_orch, config=config)
+        worker.run(parent_orch)
 
         for worker_id, handles in task_inputs.items():
             output, wanted = expected[worker_id]

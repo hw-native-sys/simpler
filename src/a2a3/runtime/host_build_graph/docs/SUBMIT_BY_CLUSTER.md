@@ -107,11 +107,11 @@ Completion flags are monotonic, so a task never needs periodic fanin polling.
 
 ## Executor Model
 
-The host loads and executes the orchestration shared object synchronously. The
-device has no orchestration thread: every launched AICPU thread participates in
-scheduling its assigned cores after the boot thread attaches the prebuilt graph.
-Cluster ownership is assigned during the AICore handshake and remains stable for
-the run.
+The host loads and executes the orchestration shared object synchronously.
+On A2A3 the affinity gate selects active AICPU threads from the launch pool.
+Only scheduler threads own clusters. One additional thread resolves completions,
+and runs with recorded Graphs also have a dedicated materializer. Cluster
+ownership is assigned during the AICore handshake and remains stable for the run.
 
 ## Capacity
 
@@ -130,6 +130,6 @@ pytest examples tests/st --platform a2a3sim --runtime host_build_graph
 pytest examples tests/st --platform a5sim --runtime host_build_graph
 ```
 
-The `host_build_graph_wide_dispatch` scene specifically covers wide AIV work,
-sync-start MIX placement, normal MIX placement, and bit offsets above 63 with
-`aicpu_thread_num=2`.
+The `host_build_graph_wide_dispatch` scene covers wide AIV work, sync-start MIX
+placement and normal MIX placement at the detected device width. The A2A3
+`test_hbg_core_tracker.cpp` unit test covers bit offsets above 63 at maximum width.

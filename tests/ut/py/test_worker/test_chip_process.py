@@ -28,7 +28,6 @@ from ._harness import TEST_WALL_BUDGET_S, chip_callable, hard_timeout
 
 def test_bootstrap_config_keeps_per_ring_sizes_and_diagnostics():
     config = CallConfig()
-    config.aicpu_thread_num = 2
     config.enable_chip_swimlane = 3
     config.enable_scope_stats = True
     config.output_prefix = "capture"

@@ -21,7 +21,6 @@ from ._helpers import (
     _RUNTIME,
     FAULT_PLATFORMS,
     _install_release_probe,
-    _stream_config,
     build_chip_callable,
     close_owned_workers,
     create_live_region,
@@ -87,7 +86,7 @@ def _exception_chain(exc: BaseException) -> list[BaseException]:
 
 def _run_expect_fatal(worker: Worker, orch) -> None:
     with pytest.raises(BaseException) as excinfo:  # noqa: PT011
-        worker.run(orch, args=None, config=_stream_config())
+        worker.run(orch)
     fatal = worker._delegated_session_fatal
     assert fatal is not None
     assert any(item is fatal for item in _exception_chain(excinfo.value))

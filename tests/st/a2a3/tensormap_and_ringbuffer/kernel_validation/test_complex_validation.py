@@ -102,7 +102,6 @@ def test_complex_validation(st_platform, st_device_ids, tmp_path, capfd, monkeyp
         worker.init()
         task_args, _ = _build_l2_ref_args(args, [D.OUT], worker)
         config = CallConfig()
-        config.aicpu_thread_num = 3
         config.enable_chip_swimlane = 0
         started = time.monotonic()
         if code:

@@ -194,7 +194,7 @@ def _run(arch, device, scenario):
     assert ctx
     assert lib.aclrtCreateStream(ctypes.byref(caller)) == 0
     aicpu, aicore, dispatcher = _binaries(arch, "tensormap_and_ringbuffer")
-    config = CallConfig(aicpu_thread_num=2)
+    config = CallConfig()
     assert (
         lib.simpler_kernel_mode_init(
             ctx, device, aicpu, len(aicpu), aicore, len(aicore), dispatcher, len(dispatcher), ctypes.byref(config), 1

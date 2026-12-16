@@ -255,7 +255,6 @@ def main() -> int:
     distributed = DistributedConfig(
         device_ids=[args.device_id],
         runtime="host_build_graph",
-        aicpu_thread_num=0,
     )
     compiled = DistributedCompiledProgram.from_dir(
         decode_dir,

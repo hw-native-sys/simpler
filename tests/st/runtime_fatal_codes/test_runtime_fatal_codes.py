@@ -296,7 +296,6 @@ def _make_worker(platform: str, device_id: int, case_name: str, monkeypatch):
     handle = worker.register(chip_callable)
     worker.init()
     config = CallConfig()
-    config.aicpu_thread_num = 2
     for key, value in case["runtime_env"].items():
         setattr(config.runtime_env, key, value)
     return worker, handle, config

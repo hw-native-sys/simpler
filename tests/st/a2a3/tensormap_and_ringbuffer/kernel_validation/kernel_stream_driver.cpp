@@ -56,7 +56,6 @@ int main(int argc, char **argv) {
     auto ctx = create_device_context();
     require(ctx != nullptr, "context");
     CallConfig config{};
-    config.aicpu_thread_num = 2;
     config.enable_chip_swimlane = 0;
     check(
         simpler_kernel_mode_init(

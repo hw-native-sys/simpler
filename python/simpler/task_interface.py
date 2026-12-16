@@ -180,10 +180,7 @@ def _assert_bindings_match_source_tree() -> None:
     (``editable.rebuild = false``) while this file is read live, so switching
     branches or rebasing moves the Python source out from under a fixed binary.
     Nothing then rebuilds, and a changed struct layout — `CallConfig` losing a
-    field, say — makes attributes read as 0 with no error at all. That surfaces
-    much later as a plausible-looking runtime rejection
-    (``launch_aicpu_num (1) must be 0 (auto) or in range [2, 4]``) and reads as a product
-    bug, so it is worth one git call at import to stop.
+    field, say — makes attributes read as 0 with no error at all.
 
     Only source-tree installs are checked: a wheel has no ``.git`` to compare
     against, and a build with no git available carries an empty stamp.
@@ -2189,8 +2186,8 @@ class ChipWorker:
                 their live source registration. ChipStorageTaskArgs is accepted
                 for compatibility with callers supplying resolved addresses.
             config: Optional CallConfig. If None, a default is created.
-            **kwargs: Overrides applied to config (e.g.
-                ``aicpu_thread_num=2``). A run always takes the whole device;
+            **kwargs: Overrides applied to config, such as ``output_prefix``.
+                A run always takes the whole device;
                 orchestration reads the resulting width back through
                 ``rt_available_cluster_count()``.
 

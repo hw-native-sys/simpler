@@ -63,7 +63,7 @@ def multi_jetty_orch(orch, callables, task_args, config):
 
 
 def _case(name, *, elems, jetties=2, put=0, waves=2, repeats=1, slots=1, **extra):
-    case = {
+    return {
         "name": name,
         "platforms": ["a5"],
         "manual": ["a5"],  # Keep URMA regressions in Daily until #3085 is resolved.
@@ -78,10 +78,6 @@ def _case(name, *, elems, jetties=2, put=0, waves=2, repeats=1, slots=1, **extra
             **extra,
         },
     }
-    if extra.get("wrap"):
-        # A single scheduler owner bounds the queue owners used across tasks.
-        case["config"]["aicpu_thread_num"] = 2
-    return case
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
@@ -319,7 +315,12 @@ class TestUrmaMultiJettyDepth(_UrmaMultiJetty):
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestUrmaMultiJettyQueueWrap(_UrmaMultiJetty):
-    CASES = [_case("small_queue_wrap", elems=TILE_ELEMS, put=1, waves=4097, repeats=8, slots=2, wrap=True)]
+    CASES = [
+        # Bound both senders to 64 completion targets per task without relying on target merging.
+        _case(
+            "small_queue_wrap", elems=TILE_ELEMS, put=1, waves=1025, repeats=32, slots=2, fixed_senders=True, wrap=True
+        )
+    ]
 
 
 def _timing_cases(*, put):

@@ -283,7 +283,6 @@ def _run_graph_wait_lane_error_pass(platform, device, workdir, inject_error):
         args.add_tensor(bufs[2].tensor(shapes=(256,), dtype=DataType.INT32), TensorArgType.OUTPUT_EXISTING)
         args.add_scalar(int(inject_error))
         cfg = CallConfig()
-        cfg.aicpu_thread_num = 2 if inject_error else 3
         cfg.enable_chip_swimlane = 2
         cfg.output_prefix = str(workdir / ("err_cap" if inject_error else "ok_cap"))
         try:

@@ -68,12 +68,10 @@ class SpareLanesBase(SceneTestCase):
             },
         ],
     }
-    # A fixed thread budget keeps multiple schedulers competing over MIX and pure queues.
     CASES = [
         {
             "name": f"mask{mask}",
             "platforms": ["a2a3sim", "a2a3", "a5sim", "a5"],
-            "config": {"aicpu_thread_num": 3},
             "params": {"mask": mask},
         }
         for mask in [3, 5, 6, 7]

@@ -7,15 +7,17 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Regression for #1548: an a5 early sync-start cohort fits one scheduler.
+"""Regression for #1548: an early sync-start cohort fits one scheduler.
 
-Idle-capacity cases run with one and three schedulers, using a cohort sized to
-fit any local owner in that topology. A pending-capacity case fills every AIV
-running slot first, forcing the local owner to stage the eight-block consumer
-entirely into free pending slots. A scheduler-loop fence makes the setup
-deterministic; a second fence keeps the blockers running through the consumer's
-early-dispatch opportunity during their measured one-second hold. Phase capture
-then verifies all eight local stages.
+The four-block consumer fits within a single owner's local AIV slots. The
+idle case checks that dispatch leaves peers running. The pending case fills
+every AIV running slot with a blocker. A scheduler-loop fence retires all
+blocker ACKs before submission. A second fence ensures an early-dispatch
+opportunity during the blockers' measured one-second hold. Phase capture
+checks that all four blocks staged locally.
+
+The phase assertion runs only with chip swimlane level >= 3. The ordinary scene
+test still checks workload correctness when diagnostics are disabled.
 """
 
 from __future__ import annotations
@@ -76,32 +78,19 @@ class TestSyncStartEarlyLocalOwner(SceneTestCase):
 
     CASES = [
         {
-            "name": "single_scheduler_idle",
+            "name": "local_idle",
             "platforms": ["a5sim", "a5"],
             "manual": True,
-            # One orchestrator plus one scheduler. The scheduler owns every AIV
-            # core, so this eight-block cohort fits its local idle capacity.
-            "config": {"aicpu_thread_num": 2},
-            "params": {"mode": 0, "consumer_blocks": 8},
-        },
-        {
-            "name": "three_schedulers_idle",
-            "platforms": ["a5sim", "a5"],
-            "manual": True,
-            # One orchestrator plus three schedulers. The popping scheduler can
-            # stage all four blocks without stopping either peer.
-            "config": {"aicpu_thread_num": 4},
             "params": {"mode": 0, "consumer_blocks": 4},
         },
         {
-            "name": "single_scheduler_pending_only",
+            "name": "local_pending",
             "platforms": ["a5sim", "a5"],
             "manual": True,
             # Every blocker reports started before an ACK-sweep fence. A second
             # scheduler-loop fence completes during their measured one-second
             # hold, proving the consumer used pending rather than idle slots.
-            "config": {"aicpu_thread_num": 2},
-            "params": {"mode": 1, "consumer_blocks": 8},
+            "params": {"mode": 1, "consumer_blocks": 4},
         },
     ]
 

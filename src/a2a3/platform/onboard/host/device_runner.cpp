@@ -390,7 +390,6 @@ int DeviceRunner::prepare_execution(
         cleanup_execution(*execution, /*retire_aicore=*/false);
     });
     const int block_dim = runtime.get_worker_count() / cores_per_blockdim_;
-    int launch_aicpu_num = config.aicpu_thread_num;
     // A prior AICore launch/sync error poisoned the device context and the
     // in-place drain could not clear it. Refuse to run rather than cascade into
     // rtMalloc 507899 / halResMap rc=62 (init_aicore_register_addresses). A soft
@@ -408,7 +407,6 @@ int DeviceRunner::prepare_execution(
         );
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    if (validate_launch_aicpu_num(launch_aicpu_num) != 0) return PTO_RUNTIME_ERR_INTERNAL;
 
     int rc = ensure_device_initialized();
     if (rc != 0) {
@@ -466,21 +464,12 @@ int DeviceRunner::prepare_execution(
         const auto &user_cpus = aicpu_topology_;
         const bool has_graphs = runtime.has_recorded_graphs();
         const int usable = static_cast<int>(user_cpus.size());
-        const auto plan =
-            has_graphs ?
-                simpler::a2a3::HbgThreadPlan::resolve(config.aicpu_thread_num, usable, true) :
-                simpler::a2a3::HbgThreadPlan{
-                    resolve_aicpu_thread_num(runtime.get_aicpu_thread_num(), usable, PLATFORM_DEFAULT_AICPU_THREAD_NUM),
-                    false
-                };
-        const int resolved_aicpu = plan.valid() ? plan.active_count : -1;
-        if (resolved_aicpu < 0) {
-            LOG_ERROR(
-                "A2A3 cannot fit active threads: requested=%d usable=%zu graph=%d (Graph auto=5, minimum=3)",
-                config.aicpu_thread_num, user_cpus.size(), has_graphs
-            );
+        const auto plan = simpler::a2a3::HbgThreadPlan::resolve(usable, has_graphs);
+        if (!plan.valid()) {
+            LOG_ERROR("A2A3 cannot fit active AICPU threads: usable=%d graph=%d", usable, has_graphs);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
+        const int resolved_aicpu = plan.active_count;
         if (!simpler::a2a3::compute_allowed_cpus(user_cpus, resolved_aicpu, allowed, plan.colocated_count())) {
             LOG_ERROR(
                 "A2A3 AICPU topology has %zu user cpus, cannot fit %d active threads", user_cpus.size(), resolved_aicpu
@@ -488,7 +477,7 @@ int DeviceRunner::prepare_execution(
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         runtime.set_aicpu_thread_num(resolved_aicpu);
-        launch_aicpu_num = resolved_aicpu;
+        execution->launch_aicpu_num = resolved_aicpu;
         const size_t cap = runtime.aicpu_allowed_cpus_capacity();
         if (allowed.size() > cap) {
             LOG_ERROR("A2A3 compute_allowed_cpus returned %zu > cap %zu", allowed.size(), cap);
@@ -539,7 +528,6 @@ int DeviceRunner::prepare_execution(
     }
 
     execution->num_aicore = num_aicore;
-    execution->launch_aicpu_num = launch_aicpu_num;
     rc = prepare_submission_resources(*execution);
     if (rc != 0) return rc;
     prepare_rollback.dismiss();

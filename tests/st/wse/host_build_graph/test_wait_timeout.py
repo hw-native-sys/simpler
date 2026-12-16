@@ -137,11 +137,6 @@ def test_wait_timeout_retains_buffer_until_real_completion(tmp_path, st_platform
         args = TaskArgs()
         args.add_tensor(buffer.tensor(shapes=(1,), dtype=DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
         publications = worker.scheduler_mode_publish_count
-        bad_config = CallConfig()
-        bad_config.aicpu_thread_num = 1
-        with pytest.raises(RuntimeError, match="failed with code"):
-            worker.run(handle, args, bad_config)
-        assert worker.scheduler_mode_publish_count == publications
         for option in ("enable_dump_args", "enable_pmu", "enable_scope_stats"):
             unsupported = CallConfig()
             unsupported.output_prefix = str(tmp_path / "unsupported")

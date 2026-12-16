@@ -1039,14 +1039,13 @@ int simpler_register_callable_v2(
  * Per-stage run timing is not returned — the platform emits it as `[STRACE]`
  * log markers (see docs/dfx/host-trace.md).
  *
- * `config` carries aicpu_thread_num, the five diagnostic
- * enables + output_prefix, and the per-task ring sizing overrides
+ * `config` carries diagnostics, output_prefix, calendar PGO mode and
+ * per-task ring sizing overrides
  * (`runtime_env.ring_task_window` / `.ring_heap` / `.ring_dep_pool`, each a
  * per-scope-depth-ring array of RUNTIME_ENV_RING_COUNT entries; 0 = unset,
  * precedence per ring: per-ring entry > compile-time
- * default). Ring overrides are consumed by tensormap_and_ringbuffer only; other
- * runtime variants accept and ignore them. Wire-compatible POD; prepare copies
- * it into the native-run context before returning.
+ * default). See call_config.h for the rings used by each runtime.
+ * Prepare copies the POD into the native-run context before returning.
  *
  * `descriptor` carries this run's immutable resource selection, trace identity,
  * and optional launch-acceptance sink. It is copied before prepare returns. The

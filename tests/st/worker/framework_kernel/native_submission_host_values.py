@@ -61,7 +61,8 @@ def main():
                 keepalive=(source, output, stream, *buffers),
             )
             tickets.append(ticket)
-            config.aicpu_thread_num = 9999
+            # PMU without an output prefix is invalid if enqueue re-reads this config.
+            config.enable_pmu = 1
             control[1] = 19
             scalar_wrappers[0].value = 5.0
             call_args.clear()

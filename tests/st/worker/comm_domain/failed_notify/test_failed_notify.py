@@ -192,7 +192,6 @@ def run_case(st_platform, st_device_ids, tmp_path, mode):
                     orch.submit_next_level(handle, args, config, worker=rank)
 
         config = CallConfig()
-        config.aicpu_thread_num = 3
         config.enable_chip_swimlane = 0
         print("PEER_COUNTER_STAGE run", time.monotonic(), flush=True)
         (tmp_path / "probe.ready").touch()

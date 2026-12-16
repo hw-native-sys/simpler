@@ -87,18 +87,15 @@ class TestPredicatedDispatchA5(SceneTestCase):
         ],
     }
 
-    # Two AICPU threads satisfy the public launch contract; each AICore schedules itself.
     CASES = [
         {
             "name": "PredicateFalseSkips",
             "platforms": ["a5sim", "a5"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"case": 1},
         },
         {
             "name": "PredicateTrueDispatches",
             "platforms": ["a5sim", "a5"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"case": 2},
         },
     ]

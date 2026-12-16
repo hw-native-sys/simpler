@@ -121,7 +121,6 @@ def _run_peer_fetch(worker, platform):
                 torch.testing.assert_close(actual, golden, rtol=0, atol=0, msg=f"rank={rank} buffer={name}")
 
     config = CallConfig()
-    config.aicpu_thread_num = 3
     config.enable_chip_swimlane = 0
     worker.init()
     worker.run(allocate)

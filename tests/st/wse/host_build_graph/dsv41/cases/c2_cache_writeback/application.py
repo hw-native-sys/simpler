@@ -39,7 +39,6 @@ PROBE_BLOCK = 114
 def _named_config(config, name):
     selected = CallConfig()
     for field in (
-        "aicpu_thread_num",
         "enable_chip_swimlane",
         "enable_core_swimlane",
         "core_swimlane_ring_size_mib",

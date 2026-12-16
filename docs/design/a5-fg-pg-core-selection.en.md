@@ -5,9 +5,10 @@
 This document defines AICPU core-selection logic for all currently known A5
 topology scenarios: default FG, one failed cluster (PG1), and two failed
 clusters (PG2). Scheduler SMT availability is a topology property of these
-scenarios, not a separate scenario. A5 supports two through five active AICPU
-threads: one Orchestrator and one through four Schedulers. `1O+4S` remains the
-automatic default; Sections 4-6 define the detailed rules.
+scenarios, not a separate scenario. The runtime selects up to five active AICPU
+threads (one Orchestrator and up to four Schedulers) based on the number of
+stable reachable CPUs. It requires at least one Scheduler. Sections 4-6 describe
+the placement rules.
 
 This document is the design contract for A5 AICPU core selection. The runtime
 implements device-side occupancy query, scenario classification
@@ -188,7 +189,7 @@ classification and launch decision for tests and DFX:
 
 The JSON array serializes every `AicpuLogicalCpu` field rather than maintaining
 a second ID-only representation. Device-mask validity, topology source,
-selection policy, and requested/effective/launch counts are also serialized so
+selection policy, and effective and launch counts are also serialized so
 tests and DFX can reproduce every placement decision. The interface combines
 these signals using the priority in Section 3.2 and returns `kUnknown` when
 classification is ambiguous.
@@ -345,8 +346,8 @@ Determinism and state consistency:
 
 - When several locations are equivalent, use a fixed die, cluster, physical
   CPU, and logical CPU ordering.
-- Actual launch count, active O/S count, Runtime state, DFX state, and the
-  affinity array must match.
+- The active O/S count in Runtime and DFX must match the affinity array.
+  The launch count covers the full device-side `OCCUPY` population.
 - Use only schedulable logical CPUs returned by the driver.
 - Every selected `cpu_id` must be unique and must belong to
   `os_schedulable_cpus`.
@@ -363,11 +364,11 @@ Determinism and state consistency:
    existing non-PG path and does not enter this flow.
 2. Group logical CPUs by `phy_cpu_id`, and retain their `cluster_id`, `die_id`,
    and `hyperthread_id`.
-3. Select a scenario policy from `kFg`, `kPg1`, or `kPg2`, or take the
-   `kUnknown` fallback in step 8.
-4. Resolve `aicpu_thread_num=0` to the automatic default of five. Reject manual
-   values outside 2-5. For every known scenario and active count, validate the
-   common requirements and the policy-specific capacity in Section 5.
+3. Set the active count to `min(5, stable_reachable_count)`. Reject a pool
+   with fewer than two stable reachable CPUs.
+4. Select a scenario policy from `kFg`, `kPg1`, or `kPg2`, or take the
+   `kUnknown` fallback in step 8. Validate the common requirements and
+   policy-specific capacity in Section 5.
 5. Place O and S using the selected scenario policy in Section 4. The scenario
    policy overrides the global placement preferences where Section 4 states an
    exception.
@@ -378,11 +379,9 @@ Determinism and state consistency:
    emitting a partial affinity array.
 8. For `kUnknown`, sort valid metadata by die, cluster, physical CPU,
    hyperthread, and logical CPU. OCCUPY-only inputs have no physical metadata,
-   so their order reduces to logical CPU ID. A manual request selects exactly
-   that many CPUs and fails on insufficient capacity; automatic mode selects up
-   to five and may shrink to the available count. At least two CPUs are
-   required. The last selection is O and the preceding selections are S. Emit
-   a Host warning when this fallback is reached because live CPU_TOPO was
+   so their order reduces to logical CPU ID. Select the active count from
+   step 3. The last selection is O and the preceding selections are S.
+   Emit a Host warning when this fallback is reached because live CPU_TOPO was
    unavailable. Driver-provided but unclassified topology remains observable
    through the `kUnknown` scenario without being reported as a query failure.
 
@@ -390,11 +389,9 @@ Before the generic `kUnknown` fallback, a packaged JSON entry may preserve a
 verified CPU_TOPO-less signature. Its SoC and every constraint declared by the
 entry must match. The 9599 entry is host-independent but requires exact
 device-side `OCCUPY=0x1f8`; the 9579 entry also constrains host architecture.
-Entries marked `generic` use `compute_allowed_cpus()` and honor an explicit
-active count.
+Entries marked `generic` use `compute_allowed_cpus()`.
 
 The fallback's active count is the number selected, while the AICPU launch
 count remains the full device-side `OCCUPY` population so the filter gate sees
 one representative on every schedulable CPU. This launch count may exceed the
-active limit of five and is independently capped at 14. Unknown automatic mode
-may shrink the active count; a manual count is never silently changed.
+active limit of five and is independently capped at 14.

@@ -40,13 +40,12 @@ class TestDeferredSlabReuse(SceneTestCase):
             }
         ],
     }
-    # All cases share the fixture's Worker and registered L2 handle. Two AICPU
-    # threads give one scheduler owner; single-block tasks reuse its parity slabs.
+    # All invocations share the Worker's registered handle. The recorded slab
+    # addresses identify reuse even when different schedulers dispatch consecutive tasks.
     CASES = [
         {
             "name": f"invocation_{invocation}",
             "platforms": ["a5", "a5sim"],
-            "config": {"aicpu_thread_num": 2},
             "params": {},
         }
         for invocation in range(3)

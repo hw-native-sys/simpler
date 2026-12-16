@@ -1398,7 +1398,7 @@ public:
      * Publish this run's core geometry onto `Runtime` before the graph is
      * built: resolves `block_dim`, derives `num_aicore = block_dim *
      * cores_per_blockdim_`, range-checks against `RUNTIME_MAX_WORKER`,
-     * publishes the Runtime's `worker_count` / `aicpu_thread_num`,
+     * publishes the Runtime's `worker_count`,
      * and zero-initializes the handshake worker array with AIC/AIV core
      * typing (first `block_dim` cores are AIC, remaining are AIV).
      *
@@ -1407,7 +1407,7 @@ public:
      * the zeros a freshly constructed `Runtime` carries. Needs
      * `ensure_device_initialized()` to have latched `max_block_dim_`.
      *
-     * Returns 0 on success, -1 on a bad `block_dim` / `aicpu_thread_num`.
+     * Returns 0 on success, -1 on a bad `block_dim`.
      */
     int prepare_launch_shape(Runtime &runtime, const CallConfig &config);
 
@@ -2437,23 +2437,6 @@ protected:
     // address setup, profiling flag building, init_*, collector start /
     // teardown, dep_gen, ffts setup, kernel launches). These helpers
     // cover the byte-identical sub-sequences at the head and tail.
-
-    /**
-     * Validate the caller's `launch_aicpu_num` against
-     * `PLATFORM_MAX_AICPU_THREADS`. Returns 0 on success, -1 on
-     * out-of-range with a logged error.
-     */
-    int validate_launch_aicpu_num(int launch_aicpu_num);
-
-    /**
-     * Resolve the active AICPU thread count for partial-good tolerance.
-     * requested == 0 means auto (use arch_default = 1 orch + N sched); the
-     * result is clamped to `usable` (the probed AICPU count — PG/OS cores are
-     * absent from OCCUPY) so a degraded die runs with fewer schedulers, and
-     * returns <0 if usable < 2 (need >=1 orch + >=1 sched). Returns the active
-     * total otherwise.
-     */
-    int resolve_aicpu_thread_num(int requested, int usable, int arch_default);
 
     /**
      * Prepare the device-phase/task-timing buffer for one run, in that run's

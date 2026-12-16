@@ -432,7 +432,7 @@ TEST(A5AicpuTopologySelection, MatchesPg2ComputeOnlyDiagram) {
     EXPECT_EQ(allowed, (std::vector<int32_t>{4, 5, 6, 3, 7}));
 }
 
-TEST(A5AicpuLaunchPlan, AutoShrinksAndWarnsBelowFiveStableCpus) {
+TEST(A5AicpuLaunchPlan, ShrinksAndWarnsBelowFiveStableCpus) {
     AicpuTopology topology;
     topology.source = AicpuTopologySource::kDriver;
     topology.scenario_type = AicpuScenarioType::kUnknown;
@@ -441,7 +441,7 @@ TEST(A5AicpuLaunchPlan, AutoShrinksAndWarnsBelowFiveStableCpus) {
     AicpuLaunchPlan plan;
     std::string error;
 
-    ASSERT_TRUE(build_aicpu_launch_plan(topology, /*requested_active_count=*/0, plan, error)) << error;
+    ASSERT_TRUE(build_aicpu_launch_plan(topology, plan, error)) << error;
     EXPECT_EQ(plan.effective_active_count, 4);
     EXPECT_EQ(plan.launch_count, 4);
     EXPECT_TRUE(plan.warn_stable_reachable_below_default);
@@ -459,7 +459,7 @@ TEST(A5AicpuLaunchPlan, AssignsRolesFromFiveCpuOccupyMask) {
     AicpuLaunchPlan plan;
     std::string error;
 
-    ASSERT_TRUE(build_aicpu_launch_plan(topology, 0, plan, error)) << error;
+    ASSERT_TRUE(build_aicpu_launch_plan(topology, plan, error)) << error;
     EXPECT_EQ(plan.stable_reachable_count, 5);
     EXPECT_EQ(plan.effective_active_count, 5);
     EXPECT_EQ(plan.launch_count, 5);
@@ -486,31 +486,38 @@ TEST(A5AicpuLaunchPlan, WarnsWhenCpuTopologyFallsBackToPackagedJson) {
 
     AicpuLaunchPlan plan;
     std::string error;
-    ASSERT_TRUE(build_aicpu_launch_plan(topology, 0, plan, error)) << error;
+    ASSERT_TRUE(build_aicpu_launch_plan(topology, plan, error)) << error;
     EXPECT_TRUE(plan.warn_cpu_topology_unavailable);
     EXPECT_FALSE(plan.warn_stable_reachable_below_default);
     EXPECT_EQ(plan.effective_active_count, 5);
     EXPECT_EQ(plan.launch_count, 6);
 }
 
-TEST(A5AicpuLaunchPlan, EnforcesManualAndLaunchCapacityWithoutClamping) {
+TEST(A5AicpuLaunchPlan, EnforcesMinimumStableCpusAndPhysicalLaunchCapacity) {
     AicpuTopology topology;
     topology.source = AicpuTopologySource::kOccupyFallback;
     topology.scenario_type = AicpuScenarioType::kUnknown;
-    ASSERT_TRUE(enumerate_cpus_from_occupy((1ULL << 4) - 1, topology.os_schedulable_cpus));
-    set_device_occupy(topology, (1ULL << 4) - 1);
+    ASSERT_TRUE(enumerate_cpus_from_occupy(0x1U, topology.os_schedulable_cpus));
+    set_device_occupy(topology, 0x1U);
     AicpuLaunchPlan plan;
     std::string error;
-    EXPECT_FALSE(build_aicpu_launch_plan(topology, 5, plan, error));
+    EXPECT_FALSE(build_aicpu_launch_plan(topology, plan, error));
+
+    ASSERT_TRUE(enumerate_cpus_from_occupy(0x3U, topology.os_schedulable_cpus));
+    set_device_occupy(topology, 0x3U);
+    ASSERT_TRUE(build_aicpu_launch_plan(topology, plan, error)) << error;
+    EXPECT_EQ(plan.effective_active_count, 2);
+    EXPECT_EQ(plan.launch_count, 2);
 
     ASSERT_TRUE(enumerate_cpus_from_occupy((1ULL << 14) - 1, topology.os_schedulable_cpus));
     set_device_occupy(topology, (1ULL << 14) - 1);
-    ASSERT_TRUE(build_aicpu_launch_plan(topology, 5, plan, error)) << error;
+    ASSERT_TRUE(build_aicpu_launch_plan(topology, plan, error)) << error;
+    EXPECT_EQ(plan.effective_active_count, 5);
     EXPECT_EQ(plan.launch_count, 14);
 
     ASSERT_TRUE(enumerate_cpus_from_occupy((1ULL << 15) - 1, topology.os_schedulable_cpus));
     set_device_occupy(topology, (1ULL << 15) - 1);
-    EXPECT_FALSE(build_aicpu_launch_plan(topology, 5, plan, error));
+    EXPECT_FALSE(build_aicpu_launch_plan(topology, plan, error));
     EXPECT_NE(error.find("launch capacity"), std::string::npos);
 }
 
@@ -526,7 +533,7 @@ TEST(A5AicpuLaunchPlan, LaunchesFullOccupyPopulationWhenCpuTopoIsIncomplete) {
 
     AicpuLaunchPlan plan;
     std::string error;
-    ASSERT_TRUE(build_aicpu_launch_plan(topology, 0, plan, error)) << error;
+    ASSERT_TRUE(build_aicpu_launch_plan(topology, plan, error)) << error;
     EXPECT_EQ(plan.stable_reachable_count, 5);
     EXPECT_EQ(plan.effective_active_count, 5);
     EXPECT_EQ(plan.launch_count, 6);
@@ -544,7 +551,6 @@ TEST(A5AicpuTopologyDiagnostic, JsonIncludesEscapedTopologyAndLaunchDecision) {
     set_device_occupy(topology, 0x3eU);
 
     AicpuLaunchPlan plan;
-    plan.requested_active_count = 0;
     plan.effective_active_count = 2;
     plan.stable_reachable_count = 2;
     plan.launch_count = 5;
@@ -554,6 +560,8 @@ TEST(A5AicpuTopologyDiagnostic, JsonIncludesEscapedTopologyAndLaunchDecision) {
     EXPECT_NE(json.find("\"soc_name\": \"Ascend950PR_\\\"test\\\"\\\\line\\n\""), std::string::npos);
     EXPECT_NE(json.find("\"topology_source\": \"json_fallback\""), std::string::npos);
     EXPECT_NE(json.find("\"selection_policy\": \"sequential_fallback\""), std::string::npos);
+    EXPECT_NE(json.find("\"effective_active_count\": 2"), std::string::npos);
+    EXPECT_NE(json.find("\"stable_reachable_count\": 2"), std::string::npos);
     EXPECT_NE(json.find("\"launch_count\": 5"), std::string::npos);
     EXPECT_NE(json.find("\"allowed_cpus\": [1, 2]"), std::string::npos);
 }

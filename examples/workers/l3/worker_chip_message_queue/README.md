@@ -54,8 +54,8 @@ pytest examples/workers/l3/worker_chip_message_queue --platform a5 --manual incl
 The test file is also the example — `run_worker_chip_message_queue_example(platform,
 device_id)` is importable directly.
 
-`config.aicpu_thread_num = 2` is required: one AICPU thread drains the queue
-while the other runs the transform kernel.
+The AICPU orchestration thread drains the queue
+while the schedulers dispatch the transform kernel to the AICore.
 
 ## Verification
 
