@@ -38,9 +38,10 @@ def prepare():
     demo = Demo()
     demo.build_callable("a2a3")
     load_prepared_callable()
-    inputs = demo.generate_args({})
+    params = CASE["params"]
+    inputs = demo.generate_args(params)
     expected = inputs.clone()
-    demo.compute_golden(expected, {})
+    demo.compute_golden(expected, params)
     torch.save([{name: getattr(args, name) for name in args.tensor_names()} for args in (inputs, expected)], DATA)
 
 
@@ -52,7 +53,9 @@ class PreparedDemo(Demo):
         self.checked = False
 
     def generate_args(self, params):
-        return TaskArgsBuilder(*(TensorArg(name, value) for name, value in self.inputs.items()))
+        args = TaskArgsBuilder(*(TensorArg(name, value) for name, value in self.inputs.items()))
+        args.add_scalar("reuse_session", int(params["reuse_session"]))
+        return args
 
     def compute_golden(self, args, params):
         for name, value in self.expected.items():
