@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Exercise RDMA dependency preparation against an isolated local HCOMM remote."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -289,3 +290,244 @@ def test_onboard_workflows_prepare_rdma_before_building_only_on_a2a3(suite, plat
             index for index, step in enumerate(steps) if step.get("uses", "").startswith("actions/checkout@")
         )
         assert checkout < preparations[0] < setup
+
+
+def _watch(hcomm, command, **env):
+    return subprocess.run(
+        [sys.executable, str(_ROOT / "tools/ci/hcomm_watch.py"), command],
+        check=False,
+        cwd=hcomm.root,
+        env={**hcomm.env, **env},
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+
+
+@pytest.mark.parametrize("change", ["same", "docs", "indirect", "move", "ambiguous", "missing"])
+def test_watch_compares_pinned_and_default_header_trees_without_rewriting_pin(watch, change):
+    headers = {"sdk/hccp.h": "h", "sdk/hccp_common.h": "c", "sdk/opcode.h": "v1"}
+    pin = _commit_headers(watch, headers)
+    if change == "move":
+        headers = {"new/" + name: value for name, value in headers.items()}
+    elif change == "indirect":
+        headers["sdk/opcode.h"] = "v2"
+    elif change == "docs":
+        headers["README.md"] = "new"
+    elif change == "missing":
+        del headers["sdk/hccp_common.h"]
+    elif change == "ambiguous":
+        headers["extra/hccp.h"] = "h"
+    candidate = pin if change == "same" else _commit_headers(watch, headers, pin=False)
+    output = watch.root / "watch-output"
+    result = _watch(watch, "probe", GITHUB_OUTPUT=str(output))
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert (watch.root / "hcomm.pin").read_text() == pin + "\n"
+    if change in ("ambiguous", "missing"):
+        assert result.returncode != 0 and "hccp" in result.stderr
+        assert "changed" not in outputs
+    else:
+        assert result.returncode == 0, result.stderr
+        assert outputs["pin"] == pin and outputs["candidate"] == candidate
+        assert outputs["changed"] == ("true" if change in ("indirect", "move") else "false")
+
+
+@pytest.fixture
+def watch(hcomm):
+    gh = hcomm.root.parent / "bin/gh"
+    gh.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1 $2" = "issue list" ]; then\n'
+        '  echo "$@" >>reads\n'
+        '  printf "%s\\n" "$ISSUES"\n'
+        "else\n"
+        '  printf "%s\\0" "$@" >>writes\n'
+        "fi\n"
+    )
+    gh.chmod(0o755)
+    hcomm.env.update(ISSUES="[]", RUN_URL="https://example.invalid/run")
+    hcomm.writes = hcomm.root / "writes"
+    return hcomm
+
+
+def _probe(watch):
+    output = watch.root / "probe"
+    output.write_text("")
+    result = _watch(watch, "probe", GITHUB_OUTPUT=str(output))
+    assert result.returncode == 0, result.stderr
+    return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+
+def _report(watch, outputs, stage):
+    watch.writes.unlink(missing_ok=True)
+    result = _watch(watch, "report", STAGE=stage, **{k.upper(): v for k, v in outputs.items()})
+    assert result.returncode == 0, result.stderr
+    return watch.writes.read_text().split("\0")[:-1] if watch.writes.exists() else []
+
+
+def _track(watch, outputs, stage="passed"):
+    args = _report(watch, outputs, stage)
+    assert args[:2] == ["issue", "create"]
+    issue = {
+        "number": 12,
+        "state": "OPEN",
+        "title": args[args.index("--title") + 1],
+        "body": args[args.index("--body") + 1],
+    }
+    watch.env["ISSUES"] = json.dumps([issue])
+    return issue
+
+
+def test_watch_reuses_only_a_pass_for_the_same_pin_path_and_tree(watch):
+    headers = {"sdk/hccp.h": "old", "sdk/hccp_common.h": "base"}
+    pin = _commit_headers(watch, headers)
+    headers["sdk/hccp.h"] = "new"
+    candidate = _commit_headers(watch, headers, pin=False)
+    first = _probe(watch)
+    assert first["changed"] == "true" and first["verified"] == "false"
+    issue = _track(watch, first)
+    assert f"/compare/{pin}...{candidate}" in issue["body"]
+    assert watch.env["RUN_URL"] in issue["body"]
+    assert _probe(watch)["verified"] == "true"
+
+    watch.env["RUN_URL"] += "/retry"
+    _commit_headers(watch, {**headers, "README.md": "docs"}, pin=False)
+    docs = _probe(watch)
+    assert docs["candidate"] != candidate and docs["verified"] == "true"
+    assert not _report(watch, docs, "skipped")
+    assert not _report(watch, docs, "passed")
+
+    _commit_headers(watch, {f"new/{name}": data for name, data in headers.items()}, pin=False)
+    assert _probe(watch)["verified"] == "false"
+    _commit_headers(watch, {**headers, "sdk/other.h": "new"}, pin=False)
+    assert _probe(watch)["verified"] == "false"
+    new_pin = _commit_headers(watch, {"sdk/hccp.h": "v3", "sdk/hccp_common.h": "base"})
+    _commit_headers(watch, headers, pin=False)
+    updated = _probe(watch)
+    assert updated["pin"] == new_pin and updated["changed"] == "true" and updated["verified"] == "false"
+
+
+def test_watch_closes_on_upgrade_and_reopens_the_same_issue(watch):
+    headers = {"sdk/hccp.h": "old", "sdk/hccp_common.h": "base"}
+    _commit_headers(watch, headers)
+    _commit_headers(watch, {**headers, "sdk/hccp.h": "new"}, pin=False)
+    first = _probe(watch)
+    issue = _track(watch, first)
+    (watch.root / "hcomm.pin").write_text(first["candidate"] + "\n")
+    current = _probe(watch)
+    close = _report(watch, current, "skipped")
+    assert "repos/{owner}/{repo}/issues/12" in close and "state=closed" in close
+    assert any("skipped" in arg and current["pin"] in arg for arg in close)
+    issue.update(state="CLOSED", body=next(a[5:] for a in close if a.startswith("body=")))
+    watch.env["ISSUES"] = json.dumps([dict(issue, number=3, body="unrelated"), issue])
+    assert not _report(watch, current, "skipped")
+    _commit_headers(watch, headers, pin=False)
+    new = _probe(watch)
+    assert new["verified"] == "false"
+    reopen = _report(watch, new, "passed")
+    assert "repos/{owner}/{repo}/issues/12" in reopen and "state=open" in reopen
+    assert any(f"/compare/{new['pin']}...{new['candidate']}" in arg for arg in reopen)
+    for read in (watch.root / "reads").read_text().splitlines():
+        assert "--state all" in read and "--app github-actions" in read
+
+
+@pytest.mark.parametrize("stage", ["baseline", "candidate", "discovery"])
+def test_watch_retries_failure_without_repeated_issue_writes(watch, stage):
+    headers = {"sdk/hccp.h": "old", "sdk/hccp_common.h": "base"}
+    _commit_headers(watch, headers)
+    _commit_headers(watch, {**headers, "sdk/hccp.h": "new"}, pin=False)
+    probe = _probe(watch)
+    failed = {} if stage == "discovery" else probe
+    issue = _track(watch, failed, stage)
+    expected = {
+        "baseline": "Candidate: not run",
+        "candidate": "Candidate build or RDMA failed",
+        "discovery": "Header discovery failed",
+    }
+    assert expected[stage] in issue["body"]
+    assert _probe(watch)["verified"] == "false"
+    watch.env["RUN_URL"] += "/retry"
+    assert not _report(watch, failed, stage)
+    recovery = _report(watch, probe, "passed")
+    assert "state=open" in recovery and any("candidate validation passed" in arg for arg in recovery)
+    (watch.root / "hcomm.pin").write_text(probe["candidate"] + "\n")
+    current = _probe(watch)
+    skipped = _report(watch, current, "skipped")
+    if stage == "discovery":
+        assert "state=closed" in skipped
+    else:
+        assert not skipped
+    assert "state=closed" in _report(watch, current, "passed")
+
+
+@pytest.mark.parametrize("scenario", ["stale", "prepare_error", "no_marker", "queue_error", "success"])
+def test_watch_requires_fresh_builds_and_completed_device_validation(hcomm, scenario):
+    action = yaml.safe_load((_ROOT / ".github/actions/check-hcomm/action.yml").read_text())
+    script = action["runs"]["steps"][-1]["run"].replace("source /usr/local/Ascend/cann/set_env.sh", ":")
+    root = hcomm.root
+    (root / "build/ci-rdma").mkdir(parents=True)
+    for runtime in ("host_build_graph", "tensormap_and_ringbuffer"):
+        library = root / f"build/lib/a2a3/onboard/{runtime}/libhost_runtime.so"
+        library.parent.mkdir(parents=True)
+        library.write_text("built")
+        cache = root / f"build/cache/a2a3/onboard/{runtime}/host/CMakeCache.txt"
+        cache.parent.mkdir(parents=True)
+        path = "old" if scenario == "stale" and runtime == "host_build_graph" else "new"
+        cache.write_text(f"PTO_HCCP_INCLUDE_DIR:PATH={path}\n")
+    python = root / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_text('#!/bin/sh\necho "$@" >> steps\nexit "$PREPARE_STATUS"\n')
+    python.chmod(0o755)
+    queue = root.parent / "bin/task-submit"
+    queue.write_text('#!/bin/sh\necho "$@" >> steps\necho "$MARKER"\nexit "$STATUS"\n')
+    queue.chmod(0o755)
+    env = dict(
+        hcomm.env,
+        PTO_HCCP_INCLUDE_DIR="new",
+        PREPARE_STATUS="1" if scenario == "prepare_error" else "0",
+        STATUS="1" if scenario == "queue_error" else "0",
+        MARKER="skipped" if scenario == "no_marker" else "PASS put_get_256b",
+    )
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", script], check=False, cwd=root, env=env, capture_output=True, timeout=15
+    )
+    assert (result.returncode == 0) == (scenario == "success"), result.stderr
+    if scenario == "stale":
+        assert not (root / "steps").exists()
+    elif scenario == "prepare_error":
+        assert (root / "steps").read_text().splitlines() == ["-m tools.ci.hcomm_rdma prepare"]
+    else:
+        prepare, task = (root / "steps").read_text().splitlines()
+        assert prepare == "-m tools.ci.hcomm_rdma prepare"
+        assert "--device-num 2" in task and "tools.ci.hcomm_rdma device" in task
+
+
+def test_watch_runs_weekly_or_manually_without_repository_writes():
+    workflow = yaml.load((_ROOT / ".github/workflows/hcomm-watch.yml").read_text(), Loader=yaml.BaseLoader)
+    assert set(workflow["on"]) == {"schedule", "workflow_dispatch"}
+    assert workflow["on"]["schedule"] == [{"cron": "23 19 * * 0"}]
+    jobs = workflow["jobs"]
+    assert set(jobs) == {"probe", "validate", "report"}
+    assert workflow["permissions"] == {"contents": "read"}
+    assert jobs["probe"]["permissions"] == {"contents": "read", "issues": "read"}
+    assert "permissions" not in jobs["validate"]
+    assert jobs["report"]["permissions"] == {"contents": "read", "issues": "write"}
+    assert jobs["report"]["needs"] == ["probe", "validate"]
+    report = jobs["report"]["steps"][-1]
+    for field in ("pin", "candidate", "changed", "header_key"):
+        assert report["env"][field.upper()] == "${{ needs.probe.outputs." + field + " }}"
+    assert "needs.validate.result == 'skipped'" in report["env"]["STAGE"]
+    assert "!cancelled()" in jobs["report"]["if"]
+    assert "needs.validate.result == 'success'" not in jobs["report"]["if"]
+    assert (
+        jobs["validate"]["if"].split()
+        == (
+            "github.event_name == 'workflow_dispatch' || "
+            "(needs.probe.outputs.changed == 'true' && needs.probe.outputs.verified != 'true')"
+        ).split()
+    )
+    checks = [step for step in jobs["validate"]["steps"] if step.get("uses") == "./.github/actions/check-hcomm"]
+    assert [step["with"]["revision"] for step in checks] == [
+        "${{ needs.probe.outputs.pin }}",
+        "${{ needs.probe.outputs.candidate }}",
+    ]

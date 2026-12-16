@@ -69,7 +69,7 @@ ordinary onboard, and NPU unit-test bodies are split by architecture so each
 job renders only its own steps. The framework environment shares `_st-framework.yml`;
 callers supply matching `platform` and `runs_on` inputs. Shared step scaffolding
 that is safe to run after checkout lives in composite actions under `.github/actions/`
-(`apt-install`, `cache-ccache`, `cache-pip`, `run-onboard-dfx-smokes`,
+(`apt-install`, `cache-ccache`, `cache-pip`, `check-hcomm`, `run-onboard-dfx-smokes`,
 `setup-a2a3-rdma`, `setup-framework`, `setup-gcc-15`, `setup-python`, `setup-venv`,
 `upload-diagnostics`, and the three `network1-*` actions).
 Optional onboard, Network1, and framework diagnostic uploads use the local
@@ -360,6 +360,38 @@ work logs and task IDs are kept under `output/network1-ci-<run>-<attempt>/`.
 Writing an example — the files, the entry module, the `run(...)` entry point,
 the `test_*.py` network1 wrapper, and the manual `run_parent.sh` — is covered in
 [`examples/workers/README.md`](../examples/workers/README.md).
+
+### HCOMM header compatibility
+
+[`hcomm-watch.yml`](../.github/workflows/hcomm-watch.yml) checks HCOMM on
+upstream `main` every Sunday at 19:23 UTC. Ordinary builds use `hcomm.pin`.
+The watch resolves the upstream default branch once, then compares the path
+and Git tree of the directory containing `hccp.h` with the pinned version.
+A missing or ambiguous header layout fails discovery.
+
+The weekly run validates changed headers unless the open tracking issue
+already records a pass for this pin, directory path and tree. Changes outside
+that directory preserve the tested SHA and run link. Failed checks remain
+eligible for retry. After upgrading CANN, run
+`gh workflow run hcomm-watch.yml --ref main` to force full validation even
+when the headers match or the last run passed.
+
+Set `HCOMM_ROCE_RUNNER` to a self-hosted runner label with a RoCE-enabled A3
+pair and `task-submit` if the default `a2a3` pool cannot guarantee both.
+The same runner tests the pin first, then a distinct upstream SHA in a clean
+checkout. Each check verifies both host libraries (TMR and HBG) and their
+HCCP include paths. Compilation, disk-cache readback and reference data
+generation precede the two-device TMR `put_get_256b` run.
+
+Only the reporting job can write issues. It reuses **CI: HCOMM header watch**
+for failures and pending upgrades, recording the revisions, comparison and
+validation result when headers, pin or status change. A matching tree closes
+a pending upgrade. A skipped device check cannot clear a failed build or
+RDMA run. The next change or failure reopens the same issue.
+
+Maintainers decide when the candidate fits the deployed CANN version.
+Submit the `hcomm.pin` change from a personal fork, request `/run a3-network1`
+and confirm both hosts built with the candidate SHA before merging.
 
 ### Daily full scene-test sweep
 
