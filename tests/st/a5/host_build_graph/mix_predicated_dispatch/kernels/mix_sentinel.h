@@ -14,9 +14,7 @@
  * argument list and each writes only its own slot, so a per-subtask sentinel
  * identifies exactly which subtasks ran.
  *
- * args[0..2] = the three sentinel tensors (INOUT, FP32).
- * MIX_SENTINEL_SLOT selects which one this translation unit writes, and
- * MIX_SENTINEL_VALUE is the value it writes.
+ * Each block writes a separate cache line in its role's sentinel tensor.
  */
 
 #pragma once
@@ -52,6 +50,10 @@ static __aicore__ void mix_sentinel_write(__gm__ int64_t *args, int32_t slot, fl
     __gm__ Tensor *out_tensor = reinterpret_cast<__gm__ Tensor *>(args[slot]);
     __gm__ float *out = reinterpret_cast<__gm__ float *>(out_tensor->buffer.addr) + out_tensor->start_offset;
 
-    out[0] = value;
-    dcci(&out[0], SINGLE_CACHE_LINE, CACHELINE_OUT);
+    const auto block = get_block_idx(args);
+    const auto offset = block * (64 / sizeof(float));
+    out[offset] = value;
+    out[offset + 1] = static_cast<float>(block);
+    out[offset + 2] = static_cast<float>(get_block_num(args));
+    dcci(&out[offset], SINGLE_CACHE_LINE, CACHELINE_OUT);
 }

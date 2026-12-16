@@ -107,16 +107,18 @@
  *   An accepted A5 Calendar lane clears both startup markers before its retirement ACK.
  *   A rejected A5 lane withdraws its own marker. On register paths AICPU clears the
  *   markers after acknowledged retirement and window close.
- * - task: Written by AICPU before window-open and read by AICore after window-open.
- *   A5 obtains its calendar control address from scheduler_bootstrap.
+ * - task: DispatchPayload* written by AICPU before window-open and read by AICore
+ *   on dispatch-driven runtimes. On A5 Calendar, AICore writes
+ *   SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL before aicore_done and AICPU validates it
+ *   during discovery (A5 obtains its calendar control address from scheduler_bootstrap).
  * - core_type: Written by AICore (with aicore_done), read by AICPU (CoreType::AIC or CoreType::AIV)
  * - physical_core_id: Written by AICore (with aicore_done), read by AICPU
  */
 struct Handshake {
     volatile uint32_t aicpu_ready;  // WSE per-worker start publication
     volatile uint32_t aicore_done;  // AICore ready signal: 0=not ready, core_id+1=ready
-    volatile uint64_t task;         // DispatchPayload* for dispatch-driven runtimes
-    volatile CoreType core_type;    // Core type: CoreType::AIC or CoreType::AIV (reported by AICore with aicore_done)
+    volatile uint64_t task;       // DispatchPayload* on dispatch-driven runtimes; A5 Calendar bootstrap protocol report
+    volatile CoreType core_type;  // Core type: CoreType::AIC or CoreType::AIV (reported by AICore with aicore_done)
     volatile uint32_t physical_core_id;   // Physical core ID (reported by AICore with aicore_done)
     volatile uint64_t work_start_cycle;   // First business kernel on this core; zero when no kernel executed
     volatile uint64_t work_end_cycle;     // Last business kernel on this core, after its output store barrier
@@ -179,15 +181,16 @@ aicore_reduce_work_window(const Handshake *reports, int count, AicoreWorkWindow 
 
 /**
  * Host-authored scheduler bootstrap inputs. The device reads them after launch.
- * A5 publishes the calendar mode and its shared control block. WSE publishes
- * the resident mode and the base of its worker-context array.
+ * A5 publishes its Calendar bootstrap wire protocol (distinct from the Host-reported
+ * SCHEDULER_RUNTIME_MODE_CALENDAR) and shared control block. WSE publishes the
+ * resident scheduler mode and the base of its worker-context array.
  *
  * A2/A3 ignores the allocation generation. The dedicated cache line lets
  * AICore acquire these words without fetching fields another tier writes.
  */
 struct alignas(64) SchedulerBootstrapInputs {
-    volatile uint32_t runtime_mode;         // SCHEDULER_RUNTIME_MODE_*; 0 before publication
-    uint32_t calendar_worker_limits;        // Exclusive A5 worker bounds: low 16 bits AIC, high 16 bits AIV.
+    volatile uint32_t runtime_mode;   // A5 Calendar bootstrap protocol or SCHEDULER_RUNTIME_MODE_*; 0 before publish
+    uint32_t calendar_worker_limits;  // Exclusive A5 worker bounds: low 16 bits AIC, high 16 bits AIV.
     volatile uint64_t worker_context_base;  // A5 calendar control or WSE worker contexts
     uint64_t lifecycle_notify_address;      // A5 calendar SoC SRAM START/EXIT broadcast
     uint64_t rejected_exit_address;         // Launch-cleared per-worker slots for rejected discovery

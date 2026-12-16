@@ -81,6 +81,7 @@ uint32_t emit_execution_extra(RangeCalendarImage &image, const CalendarExecution
         offset + offsetof(CalendarExecutionExtra, barrier_defer_wait_count), execution.barrier_defer_wait_count
     );
     image.store(offset + offsetof(CalendarExecutionExtra, may_defer), execution.may_defer);
+    image.store(offset + offsetof(CalendarExecutionExtra, shared_predicate), execution.shared_predicate);
     return offset;
 }
 
@@ -479,7 +480,13 @@ bool assemble_range_calendar(
                 }
             }
             const CalendarExecutionExtra extra{
-                global, timed ? slot : TASK_TIMING_SLOT_NONE, 0, barrier_wait, barrier_count, task_input.may_defer
+                global,
+                timed ? slot : TASK_TIMING_SLOT_NONE,
+                0,
+                barrier_wait,
+                barrier_count,
+                task_input.may_defer,
+                task_input.has_predicate && (task_input.block_num > 1 || task_input.subtask_count > 1)
             };
             const uint32_t extra_offset =
                 emit_execution_extra(image, extra, graph == nullptr || task_input.has_predicate);

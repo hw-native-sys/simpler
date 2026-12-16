@@ -18,6 +18,7 @@
 #include "calendar_plan.h"
 #include "host/calendar_image.h"
 #include "host/graph_template.h"
+#include "scheduler/calendar_lane_assembly.h"
 
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -25,6 +26,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -1127,6 +1129,714 @@ TEST_F(CalendarDeferTest, PlainRowWaitsForTheCounterSelectedByItsInlineHint) {
         ASSERT_TRUE(run());
         EXPECT_EQ(args.args[0], 1);
     }
+}
+
+TEST_F(CalendarDeferTest, SharedPredicateRetiresEveryRoleOnRunAndSkip) {
+    producer.run_generation = aicore_lifecycle_next_start(0U) + 1U;
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow row;
+        CalendarDispatch dispatch;
+        CalendarExecutionExtra extra;
+    } program{};
+    alignas(32) int32_t count = 2;
+    SchedulerDispatchPredicate predicate{};
+    predicate.addr = reinterpret_cast<uint64_t>(&count);
+    predicate.elem_size = sizeof(count);
+    predicate.op = 3;  // GT
+    program.extra.predicate_address = reinterpret_cast<uint64_t>(&predicate);
+    program.extra.shared_predicate = 1;
+
+    DispatchPayload args{};
+    const PercounterKernelFunc increment = [](int64_t *arguments) {
+        ++arguments[0];
+    };
+    program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(increment);
+    program.dispatch.args_address = reinterpret_cast<uint64_t>(&args);
+    program.dispatch.extra_offset = offsetof(Program, extra);
+    program.dispatch.done_add_cmd = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+    program.row.dispatch_and_barriers = offsetof(Program, dispatch);
+    program.row.block_count = 2;
+    const CalendarLane lane{offsetof(Program, row), 1, 1, 0, 0, 0, 0, sizeof(CalendarDispatch)};
+    PercounterSsbufRegion cluster{};
+    producer.bind_ssbuf(&cluster);
+    const auto run = [&](uint32_t subtask) {
+        program.row.block_index = subtask / 3;
+        program.row.flags = (subtask % 3) | CALENDAR_EXEC_PREDICATE | CALENDAR_EXEC_SYNC_START;
+        CalendarSyncState boundaries{};
+        return percounter_calendar_execute_lane<false, false>(
+            producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), lane, boundaries
+        );
+    };
+
+    // The first ready row is neither block zero nor the Cube role.
+    ASSERT_TRUE(run(5));
+    count = 0;
+    for (uint32_t subtask = 0; subtask < 5; ++subtask)
+        ASSERT_TRUE(run(subtask));
+    EXPECT_EQ(args.args[0], 6);
+    EXPECT_EQ(done, 6U);
+
+    // A later run must ignore the previous PASS. Once this round latches
+    // FAIL, changing the operand cannot launch any of the remaining roles.
+    producer.run_generation =
+        aicore_lifecycle_next_start((AICORE_LIFECYCLE_GENERATION_MASK - 2U) | AICORE_LIFECYCLE_EXIT_BIT) + 1U;
+    ASSERT_TRUE(run(2));
+    count = 2;
+    for (uint32_t subtask : {0U, 1U, 3U, 4U, 5U})
+        ASSERT_TRUE(run(subtask));
+    EXPECT_EQ(args.args[0], 6);
+    EXPECT_EQ(done, 12U);
+
+    // A new run can reuse the bound image and the predicate slot even when the
+    // 31-bit START generation wraps back to 1 (numerically below the stale word).
+    const uint64_t wrapped_generation =
+        aicore_lifecycle_next_start(AICORE_LIFECYCLE_GENERATION_MASK | AICORE_LIFECYCLE_EXIT_BIT) + 1U;
+    ASSERT_EQ(wrapped_generation, 1U);
+    ASSERT_LT(wrapped_generation, producer.run_generation);
+    producer.run_generation = wrapped_generation;
+    for (uint32_t subtask = 0; subtask < 6; ++subtask)
+        ASSERT_TRUE(run(subtask));
+    EXPECT_EQ(args.args[0], 12);
+    EXPECT_EQ(done, 18U);
+    EXPECT_EQ(control.async_registered, 0U);
+    EXPECT_EQ(control.async_settled, 0U);
+}
+
+TEST_F(CalendarDeferTest, SharedMalformedPredicateDoesNotLaunchOrRetire) {
+    producer.run_generation = aicore_lifecycle_next_start(0U) + 1U;
+    extra.shared_predicate = 1;
+    extra.predicate_address = 0;
+    EXPECT_EQ(percounter_decide_special_dispatch(producer, extra, false, true, false), CalendarDispatchDecision::Stop);
+    EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
+    EXPECT_EQ(done, 0U);
+    alignas(32) int32_t count = 1;
+    SchedulerDispatchPredicate predicate{};
+    predicate.addr = reinterpret_cast<uint64_t>(&count);
+    predicate.elem_size = sizeof(count);
+    predicate.op = 3;
+    extra.predicate_address = reinterpret_cast<uint64_t>(&predicate);
+    SchedulerPredicateResult verdict;
+    ASSERT_TRUE(percounter_calendar_predicate(producer, extra, verdict));
+    EXPECT_EQ(verdict, SchedulerPredicateResult::MALFORMED);
+}
+
+TEST_F(CalendarDeferTest, SharedPredicateFollowerWaitsForTheVerdict) {
+    producer.run_generation = 1U;
+    extra.shared_predicate = 1;
+    // The elected row has claimed this generation without publishing a verdict.
+    counter.calendar_predicate_decision = 4;
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    SchedulerPredicateResult verdict = SchedulerPredicateResult::PASS;
+    EXPECT_FALSE(percounter_calendar_predicate(producer, extra, verdict));
+    EXPECT_EQ(counter.calendar_predicate_decision, 4U);
+    EXPECT_EQ(done, 0U);
+    EXPECT_EQ(control.lane_error, 0U);
+}
+
+TEST_F(CalendarDeferTest, SharedPredicateRejectsInvalidGenerationWithoutSpinning) {
+    extra.shared_predicate = 1;
+    for (const uint64_t bad_generation : {uint64_t{0}, (UINT64_MAX >> 2) + 1U}) {
+        producer.run_generation = bad_generation;
+        SchedulerPredicateResult verdict = SchedulerPredicateResult::PASS;
+        ASSERT_TRUE(percounter_calendar_predicate(producer, extra, verdict));
+        EXPECT_EQ(verdict, SchedulerPredicateResult::MALFORMED);
+        EXPECT_EQ(counter.calendar_predicate_decision, 0U);
+    }
+}
+
+#if defined(__linux__)
+TEST_F(CalendarDeferTest, SharedPredicateFollowerWakesOnPublishedPassAndFail) {
+    struct YieldGuard {
+        ~YieldGuard() { on_calendar_yield = {}; }
+    } yield_guard;
+
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow row;
+        CalendarDispatch dispatch;
+        CalendarExecutionExtra extra;
+    } program{};
+    alignas(32) int32_t operand = 0;
+    SchedulerDispatchPredicate predicate{};
+    predicate.addr = reinterpret_cast<uint64_t>(&operand);
+    predicate.elem_size = sizeof(operand);
+    predicate.op = 3;  // GT 0
+    program.extra.predicate_address = reinterpret_cast<uint64_t>(&predicate);
+    program.extra.shared_predicate = 1;
+
+    DispatchPayload args{};
+    const PercounterKernelFunc increment = [](int64_t *arguments) {
+        ++arguments[0];
+    };
+    program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(increment);
+    program.dispatch.args_address = reinterpret_cast<uint64_t>(&args);
+    program.dispatch.extra_offset = offsetof(Program, extra);
+    program.dispatch.done_add_cmd = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+    program.row.dispatch_and_barriers = offsetof(Program, dispatch);
+    program.row.block_count = 2;
+    program.row.block_index = 1;
+    program.row.flags = 1U | CALENDAR_EXEC_PREDICATE | CALENDAR_EXEC_SYNC_START;
+    const CalendarLane lane{offsetof(Program, row), 1, 1, 0, 0, 0, 0, sizeof(CalendarDispatch)};
+    PercounterSsbufRegion cluster{};
+    producer.bind_ssbuf(&cluster);
+
+    for (const auto published : {SchedulerPredicateResult::PASS, SchedulerPredicateResult::FAIL}) {
+        const uint64_t generation = published == SchedulerPredicateResult::PASS ? 1U : 3U;
+        const uint64_t claim = generation << 2;
+        producer.run_generation = generation;
+        // Keep the live operand opposite to the published verdict so re-evaluation fails the test.
+        operand = published == SchedulerPredicateResult::PASS ? 0 : 5;
+        counter.calendar_predicate_decision = claim;
+        lifecycle = 0;
+        const int64_t runs_before = args.args[0];
+        const uint32_t done_before = done;
+        uint32_t retries = 0;
+        on_calendar_yield = [&] {
+            if (++retries == 1) {
+                percounter_gm_store(counter.calendar_predicate_decision, claim + 1U + static_cast<uint64_t>(published));
+            } else if (retries > 4) {
+                lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+            }
+        };
+        CalendarSyncState boundaries{};
+        ASSERT_TRUE((percounter_calendar_execute_lane<false, false>(
+            producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), lane, boundaries
+        )));
+        EXPECT_EQ(retries, 1U);
+        EXPECT_EQ(args.args[0], runs_before + (published == SchedulerPredicateResult::PASS ? 1 : 0));
+        EXPECT_EQ(done, done_before + 1U);
+        EXPECT_EQ(control.lane_error, 0U);
+    }
+}
+
+TEST_F(CalendarDeferTest, SharedPredicateDownstreamWaitsForLastParticipantOnRunAndSkip) {
+    struct YieldGuard {
+        ~YieldGuard() { on_calendar_yield = {}; }
+    } yield_guard;
+
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow producer_row;
+        CalendarExecutionRow consumer_row;
+        CalendarDispatch producer_dispatch;
+        CalendarDispatch consumer_dispatch;
+        CalendarExecutionExtra producer_extra;
+        CalendarExecutionExtra consumer_extra;
+        CalendarWait consumer_wait;
+    } program{};
+
+    alignas(32) int32_t gate = 2;
+    SchedulerDispatchPredicate predicate{};
+    predicate.addr = reinterpret_cast<uint64_t>(&gate);
+    predicate.elem_size = sizeof(gate);
+    predicate.op = 3;  // GT 0
+    program.producer_extra.task_id = 0;
+    program.producer_extra.predicate_address = reinterpret_cast<uint64_t>(&predicate);
+    program.producer_extra.shared_predicate = 1;
+    program.consumer_extra.task_id = 0;
+
+    DispatchPayload producer_args{}, consumer_args{};
+    const PercounterKernelFunc increment = [](int64_t *arguments) {
+        ++arguments[0];
+    };
+    program.producer_dispatch.kernel_entry = reinterpret_cast<uint64_t>(increment);
+    program.producer_dispatch.args_address = reinterpret_cast<uint64_t>(&producer_args);
+    program.producer_dispatch.extra_offset = offsetof(Program, producer_extra);
+    program.producer_dispatch.done_add_cmd = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+    program.producer_row.dispatch_and_barriers = offsetof(Program, producer_dispatch);
+    program.producer_row.block_count = 2;
+
+    program.consumer_dispatch.kernel_entry = reinterpret_cast<uint64_t>(increment);
+    program.consumer_dispatch.args_address = reinterpret_cast<uint64_t>(&consumer_args);
+    program.consumer_dispatch.extra_offset = offsetof(Program, consumer_extra);
+    program.consumer_dispatch.waits_offset = offsetof(Program, consumer_wait);
+    program.consumer_row.dispatch_and_barriers = offsetof(Program, consumer_dispatch);
+    program.consumer_row.wait_count = 1;
+    program.consumer_row.block_count = 1;
+    program.consumer_wait = {reinterpret_cast<uint64_t>(&done) | CALENDAR_WAIT_NOTIFY, 6U};
+
+    const CalendarLane producer_lane{offsetof(Program, producer_row), 1, 1, 0, 0, 0, 0, sizeof(CalendarDispatch)};
+    const CalendarLane consumer_lane{offsetof(Program, consumer_row), 1, 1, 0, 0, 0, 0, sizeof(CalendarDispatch)};
+    PercounterSsbufRegion cluster{};
+    producer.bind_ssbuf(&cluster);
+
+    const auto run_participant = [&](uint32_t subtask) {
+        program.producer_row.block_index = subtask / 3U;
+        program.producer_row.flags = (subtask % 3U) | CALENDAR_EXEC_PREDICATE | CALENDAR_EXEC_SYNC_START;
+        CalendarSyncState boundaries{};
+        return percounter_calendar_execute_lane<false, false>(
+            producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), producer_lane, boundaries
+        );
+    };
+    const auto run_consumer = [&] {
+        CalendarSyncState boundaries{};
+        return percounter_calendar_execute_lane<false, false>(
+            producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), consumer_lane, boundaries
+        );
+    };
+
+    for (const bool should_run : {true, false}) {
+        producer.run_generation = should_run ? 3U : 5U;
+        gate = should_run ? 2 : 0;
+        done = 0;
+        producer_args.args[0] = 0;
+        consumer_args.args[0] = 0;
+        lifecycle = 0;
+
+        // Complete 5 of 6 participants and withhold the final participant's credit.
+        for (uint32_t subtask = 0; subtask < 5; ++subtask)
+            ASSERT_TRUE(run_participant(subtask));
+        EXPECT_EQ(done, 5U);
+
+        uint32_t consumer_waits = 0;
+        on_calendar_yield = [&] {
+            ++consumer_waits;
+            lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+        };
+        EXPECT_FALSE(run_consumer());
+        EXPECT_GE(consumer_waits, 1U);
+        EXPECT_EQ(consumer_args.args[0], 0);
+
+        // Release the final participant and confirm downstream runs exactly once.
+        on_calendar_yield = {};
+        lifecycle = 0;
+        ASSERT_TRUE(run_participant(5));
+        EXPECT_EQ(done, 6U);
+        EXPECT_EQ(producer_args.args[0], should_run ? 6 : 0);
+
+        uint32_t post_release_waits = 0;
+        on_calendar_yield = [&] {
+            ++post_release_waits;
+            lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+        };
+        ASSERT_TRUE(run_consumer());
+        EXPECT_EQ(post_release_waits, 0U);
+        EXPECT_EQ(consumer_args.args[0], 1);
+    }
+}
+#endif
+
+struct alignas(32) CalendarTestNotifySlot {
+    uint32_t value{0};
+};
+
+SchedulerDispatchPredicate make_gt_zero_predicate(int32_t &value) {
+    SchedulerDispatchPredicate pred{};
+    pred.addr = reinterpret_cast<uint64_t>(&value);
+    pred.target = 0;
+    pred.elem_size = sizeof(int32_t);
+    pred.op = 3;  // GT
+    return pred;
+}
+
+uint8_t *make_aligned_calendar_image_copy(const RangeCalendarImage &image, std::vector<uint8_t> &storage) {
+    constexpr size_t kAlignment = 128;
+    const auto header = image.load<CalendarRangeHeader>(0);
+    const size_t copy_bytes = header.source_bytes != 0U ? header.source_bytes : image.bytes.size();
+    const size_t exec_bytes = std::max<size_t>(header.execution_bytes, copy_bytes);
+    storage.assign(exec_bytes + (kAlignment - 1U), 0);
+    void *aligned = storage.data();
+    size_t capacity = storage.size();
+    if (std::align(kAlignment, exec_bytes, aligned, capacity) == nullptr) {
+        ADD_FAILURE() << "failed to align calendar image storage";
+        return nullptr;
+    }
+    auto *ptr = static_cast<uint8_t *>(aligned);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(ptr) % kAlignment, 0U);
+    std::memcpy(ptr, image.bytes.data(), copy_bytes);
+    return ptr;
+}
+
+TEST_F(CalendarDeferTest, SharedPredicateHostImageEmitsFlagAndExecutesAlignedOuterTask) {
+    // Real Host image construction for single-row, 2-block, and 1-block MIX outer tasks.
+    constexpr uint32_t kClusters = 2;
+    std::vector<TaskInput> outer(3);
+    outer[0].active_mask = 1;
+    outer[0].block_num = 1;
+    outer[0].subtask_count = 1;
+    outer[0].has_predicate = true;
+
+    outer[1].active_mask = 1;
+    outer[1].block_num = 2;
+    outer[1].subtask_count = 1;
+    outer[1].sync_start = true;
+    outer[1].has_predicate = true;
+
+    outer[2].is_mix = true;
+    outer[2].active_mask = 7;
+    outer[2].block_num = 1;
+    outer[2].subtask_count = 3;
+    outer[2].has_predicate = true;
+
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(outer, {}, &phases));
+    ASSERT_EQ(phases.size(), 1U);
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phases[0].tasks, kClusters, {}, plan.get()));
+    std::vector<RangeCalendarInput> inputs{{&phases[0], plan, false}};
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar(inputs, {}, static_cast<uint32_t>(outer.size()), kClusters, &image));
+
+    std::array<uint32_t, 3> extra_offsets{};
+    std::array<uint32_t, 3> role_counts{};
+    for (const auto &patch : image.dispatches) {
+        ASSERT_LT(patch.global_task, 3U);
+        const auto dispatch = image.load<CalendarDispatch>(patch.offset);
+        ASSERT_NE(dispatch.extra_offset, 0U);
+        const auto emitted = image.load<CalendarExecutionExtra>(dispatch.extra_offset);
+        EXPECT_EQ(emitted.task_id, patch.global_task);
+        EXPECT_EQ(emitted.shared_predicate, patch.global_task == 0U ? 0U : 1U);
+        if (extra_offsets[patch.global_task] == 0U) {
+            extra_offsets[patch.global_task] = dispatch.extra_offset;
+        } else {
+            EXPECT_EQ(extra_offsets[patch.global_task], dispatch.extra_offset);
+        }
+        ++role_counts[patch.global_task];
+    }
+    EXPECT_EQ(role_counts[0], 1U);
+    EXPECT_EQ(role_counts[1], 1U);
+    EXPECT_EQ(role_counts[2], 3U);
+
+    // Execute the Host-built 2-block outer task directly: flipping the live gate after block 1
+    // must not change block 0's outcome (fails immediately if shared_predicate was not emitted).
+    struct HostTables {
+        PercounterControl control{};
+        std::array<PercounterCounter, 3> counters{};
+    } tables{};
+    const uint64_t part_a_generation = aicore_lifecycle_next_start(0U) + 1U;
+    const auto header = image.load<CalendarRangeHeader>(0);
+    std::vector<CalendarTestNotifySlot> notify_slots(header.notify_slots_count);
+    std::vector<uint64_t> notify_addrs(header.notify_slots_count);
+    for (size_t i = 0; i < notify_slots.size(); ++i)
+        notify_addrs[i] = reinterpret_cast<uint64_t>(&notify_slots[i].value);
+
+    alignas(32) int32_t gate0 = 0;
+    alignas(32) int32_t gate1 = 1;
+    alignas(32) int32_t gate2 = 0;
+    SchedulerDispatchPredicate pred0 = make_gt_zero_predicate(gate0);
+    SchedulerDispatchPredicate pred1 = make_gt_zero_predicate(gate1);
+    SchedulerDispatchPredicate pred2 = make_gt_zero_predicate(gate2);
+    DispatchPayload payload0{}, payload1{}, payload2{};
+    const PercounterKernelFunc count_launch = [](int64_t *arguments) {
+        __atomic_fetch_add(&arguments[0], INT64_C(1), __ATOMIC_ACQ_REL);
+    };
+    const std::array<uint64_t, 3> preds{
+        reinterpret_cast<uint64_t>(&pred0), reinterpret_cast<uint64_t>(&pred1), reinterpret_cast<uint64_t>(&pred2)
+    };
+    const std::array<DispatchPayload *, 3> payloads{&payload0, &payload1, &payload2};
+    for (uint32_t t = 0; t < 3; ++t) {
+        tables.counters[t].predicate_address = preds[t];
+        tables.counters[t].arguments_address = reinterpret_cast<uint64_t>(payloads[t]);
+        for (uint32_t role = 0; role < PLATFORM_CORES_PER_BLOCKDIM; ++role)
+            tables.counters[t].function_addresses[role] = reinterpret_cast<uint64_t>(count_launch);
+    }
+    PercounterLayout layout{};
+    layout.task_count = tables.counters.size();
+    layout.control_offset = offsetof(HostTables, control);
+    layout.counters_offset = offsetof(HostTables, counters);
+    ASSERT_TRUE(bind_range_calendar(image, layout, &tables, notify_addrs));
+
+    std::vector<uint8_t> exec_storage;
+    const uint8_t *exec_base = make_aligned_calendar_image_copy(image, exec_storage);
+    ASSERT_NE(exec_base, nullptr);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(exec_base) % 128U, 0U);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(exec_base) % alignof(CalendarDispatch), 0U);
+    const auto &exec_header = *reinterpret_cast<const CalendarRangeHeader *>(exec_base);
+    ASSERT_EQ(exec_header.execution_bytes, image.bytes.size());
+
+    const auto *lanes = reinterpret_cast<const CalendarLane *>(exec_base + exec_header.lanes_offset);
+    std::vector<std::pair<uint32_t, uint32_t>> task1_rows;
+    for (uint32_t w = 0; w < exec_header.worker_count; ++w) {
+        const auto *rows = reinterpret_cast<const CalendarExecutionRow *>(exec_base + lanes[w].rows_offset);
+        for (uint32_t r = 0; r < lanes[w].row_count; ++r) {
+            const uint32_t dispatch_off = calendar_dispatch_offset(rows[r].dispatch_and_barriers);
+            const auto *dispatch = reinterpret_cast<const CalendarDispatch *>(exec_base + dispatch_off);
+            ASSERT_EQ(reinterpret_cast<uintptr_t>(dispatch) % alignof(CalendarDispatch), 0U);
+            ASSERT_NE(dispatch->extra_offset, 0U);
+            const auto *emitted = reinterpret_cast<const CalendarExecutionExtra *>(exec_base + dispatch->extra_offset);
+            if (emitted->task_id == 1U) {
+                EXPECT_NE(rows[r].flags & CALENDAR_EXEC_PREDICATE, 0U);
+                task1_rows.emplace_back(w, r);
+            }
+        }
+    }
+    ASSERT_EQ(task1_rows.size(), 2U);
+    std::array<PercounterSsbufRegion, kClusters> ssbufs{};
+    const auto run_single_row = [&](uint32_t worker_id, uint32_t row_idx) {
+        LaneConfig cfg = producer;
+        cfg.control = &tables.control;
+        cfg.counters = tables.counters.data();
+        cfg.task_count = static_cast<uint32_t>(tables.counters.size());
+        cfg.run_generation = part_a_generation;
+        cfg.cluster_index = static_cast<int32_t>(worker_id % kClusters);
+        cfg.cluster_lane = 0;
+        cfg.bind_ssbuf(&ssbufs[cfg.cluster_index]);
+        CalendarLane single = lanes[worker_id];
+        single.rows_offset += row_idx * sizeof(CalendarExecutionRow);
+        single.row_count = 1;
+        single.business_end = 1;
+        single.exit_wait_offset = 0;
+        single.exit_wait_count = 0;
+        CalendarSyncState boundaries{};
+        return percounter_calendar_execute_lane<false, false>(
+            cfg, exec_base, exec_header.execution_bytes, single, boundaries
+        );
+    };
+    // Execute the second row first, then flip gate1 to 0 before the remaining row runs.
+    ASSERT_TRUE(run_single_row(task1_rows[1].first, task1_rows[1].second));
+    gate1 = 0;
+    ASSERT_TRUE(run_single_row(task1_rows[0].first, task1_rows[0].second));
+    EXPECT_EQ(payload1.args[0], 2);
+    const uint32_t task1_slot = image.completion.tasks[1].slot;
+    ASSERT_LT(task1_slot, notify_slots.size());
+    EXPECT_EQ(notify_slots[task1_slot].value, 2U);
+}
+
+TEST_F(CalendarDeferTest, SharedPredicateGraphInstancesIsolateAndReplaySnapshot) {
+    // Two instances of the same cooperative MIX Graph template with opposite gates,
+    // each feeding a Graph-body downstream consumer, followed by same-capture replays across
+    // both START generation wraparound (without resetting counters) and counters snapshot reset.
+    constexpr uint32_t kClusters = 2;
+    constexpr uint32_t kWorkers = kClusters * PLATFORM_CORES_PER_BLOCKDIM;
+    const BodyTaskShape body_shapes[] = {
+        {7, true, true, 2, 6},    // body 0: 2-block 3-role predicated MIX
+        {1, false, false, 1, 1},  // body 1: downstream consumer waiting on body 0
+    };
+    const int32_t offsets[] = {0, 0, 1};
+    const int32_t fanins[] = {0};
+    HostGraphTemplate body;
+    ASSERT_EQ(build_graph_template(body_shapes, 2, offsets, fanins, 1, kWorkers, &body).status, TemplateStatus::OK);
+
+    const std::vector<GraphInvocationInput> invocations{{0, 0}, {1, 0}};
+    const GraphPlanInput graphs{&body, 1, invocations.data(), invocations.size()};
+    std::vector<TaskInput> outer(2);
+    outer[0].active_mask = 1;
+    outer[0].graph_invocation = 0;
+    outer[1].active_mask = 1;
+    outer[1].graph_invocation = 1;
+
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(outer, graphs, &phases));
+    std::vector<std::shared_ptr<CalendarPlan>> plans(phases.size());
+    std::vector<RangeCalendarInput> inputs;
+    for (size_t p = 0; p < phases.size(); ++p) {
+        plans[p] = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(phases[p].tasks, kClusters, {}, plans[p].get()));
+        inputs.push_back({&phases[p], plans[p], false});
+    }
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar(inputs, graphs, static_cast<uint32_t>(outer.size()), kClusters, &image));
+
+    const auto header = image.load<CalendarRangeHeader>(0);
+    ASSERT_EQ(image.completion.tasks.size(), 6U);
+    const uint32_t inst0_mix = 2;
+    const uint32_t inst0_consumer = 3;
+    const uint32_t inst1_mix = 4;
+    const uint32_t inst1_consumer = 5;
+    const auto patch0 =
+        image.load<CalendarDispatchPatch>(header.patch_offset + inst0_mix * sizeof(CalendarDispatchPatch));
+    const auto patch0_cons =
+        image.load<CalendarDispatchPatch>(header.patch_offset + inst0_consumer * sizeof(CalendarDispatchPatch));
+    const auto patch1 =
+        image.load<CalendarDispatchPatch>(header.patch_offset + inst1_mix * sizeof(CalendarDispatchPatch));
+    const auto patch1_cons =
+        image.load<CalendarDispatchPatch>(header.patch_offset + inst1_consumer * sizeof(CalendarDispatchPatch));
+    ASSERT_NE(patch0.predicate_extra_offset, 0U);
+    ASSERT_NE(patch1.predicate_extra_offset, 0U);
+    EXPECT_NE(patch0.predicate_extra_offset, patch1.predicate_extra_offset);
+    const auto extra0 = image.load<CalendarExecutionExtra>(patch0.predicate_extra_offset);
+    const auto extra1 = image.load<CalendarExecutionExtra>(patch1.predicate_extra_offset);
+    EXPECT_EQ(extra0.task_id, inst0_mix);
+    EXPECT_EQ(extra1.task_id, inst1_mix);
+    EXPECT_EQ(extra0.shared_predicate, 1U);
+    EXPECT_EQ(extra1.shared_predicate, 1U);
+
+    struct GraphHostTables {
+        PercounterControl control{};
+        PercounterGraphPrepare prepare{};
+        std::array<PercounterCounter, 6> counters{};
+    } tables{};
+    tables.control.cluster_count = kClusters;
+    tables.control.aiv_per_cluster = PLATFORM_AIV_CORES_PER_BLOCKDIM;
+    tables.control.graph_invocation_count = invocations.size();
+    tables.control.graph_prepare_offset = offsetof(GraphHostTables, prepare);
+    tables.control.counters_offset = offsetof(GraphHostTables, counters);
+    tables.control.task_count = tables.counters.size();
+    tables.control.table_task_count = tables.counters.size();
+    tables.control.image_bytes = sizeof(GraphHostTables);
+    for (uint32_t c = 0; c < kClusters; ++c)
+        tables.prepare.cluster_ready[c].state = uint64_t{2} << PERCOUNTER_GRAPH_READY_STEP_SHIFT;
+
+    std::vector<CalendarTestNotifySlot> notify_slots(header.notify_slots_count);
+    std::vector<uint64_t> notify_addrs(header.notify_slots_count);
+    for (size_t i = 0; i < notify_slots.size(); ++i)
+        notify_addrs[i] = reinterpret_cast<uint64_t>(&notify_slots[i].value);
+    PercounterLayout layout{};
+    layout.task_count = tables.counters.size();
+    layout.control_offset = offsetof(GraphHostTables, control);
+    layout.counters_offset = offsetof(GraphHostTables, counters);
+    ASSERT_TRUE(bind_range_calendar(image, layout, &tables, notify_addrs));
+
+    std::vector<uint8_t> exec_storage;
+    uint8_t *exec_base = make_aligned_calendar_image_copy(image, exec_storage);
+    ASSERT_NE(exec_base, nullptr);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(exec_base) % 128U, 0U);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(exec_base) % alignof(CalendarDispatch), 0U);
+    auto &exec_header = *reinterpret_cast<CalendarRangeHeader *>(exec_base);
+    for (uint32_t w = 0; w < kWorkers; ++w)
+        ASSERT_TRUE(assemble_calendar_lane(exec_base, exec_header, w));
+
+    alignas(32) int32_t gate0 = 1;
+    alignas(32) int32_t gate1 = 0;
+    SchedulerDispatchPredicate pred0 = make_gt_zero_predicate(gate0);
+    SchedulerDispatchPredicate pred1 = make_gt_zero_predicate(gate1);
+    DispatchPayload payload0{}, payload0_cons{}, payload1{}, payload1_cons{};
+    const PercounterKernelFunc count_launch = [](int64_t *arguments) {
+        __atomic_fetch_add(&arguments[0], INT64_C(1), __ATOMIC_ACQ_REL);
+    };
+    const auto patch_task = [&](const CalendarDispatchPatch &patch, SchedulerDispatchPredicate *pred,
+                                DispatchPayload &payload, uint32_t expected_roles) {
+        if (pred != nullptr) {
+            auto *emitted_extra = reinterpret_cast<CalendarExecutionExtra *>(exec_base + patch.predicate_extra_offset);
+            emitted_extra->predicate_address = reinterpret_cast<uint64_t>(pred);
+        }
+        uint32_t patched_roles = 0;
+        for (uint32_t role = 0; role < PLATFORM_CORES_PER_BLOCKDIM; ++role) {
+            if (patch.dispatch_offsets[role] == 0U) continue;
+            ++patched_roles;
+            for (uint32_t replica = 0; replica < CALENDAR_DISPATCH_REPLICAS; ++replica) {
+                auto *dispatch = reinterpret_cast<CalendarDispatch *>(
+                    exec_base + patch.dispatch_offsets[role] + replica * patch.dispatch_replica_stride
+                );
+                ASSERT_EQ(reinterpret_cast<uintptr_t>(dispatch) % alignof(CalendarDispatch), 0U);
+                dispatch->kernel_entry = reinterpret_cast<uint64_t>(count_launch);
+                dispatch->args_address = reinterpret_cast<uint64_t>(&payload);
+            }
+        }
+        EXPECT_EQ(patched_roles, expected_roles);
+    };
+    patch_task(patch0, &pred0, payload0, 3U);
+    patch_task(patch0_cons, nullptr, payload0_cons, 1U);
+    patch_task(patch1, &pred1, payload1, 3U);
+    patch_task(patch1_cons, nullptr, payload1_cons, 1U);
+
+    // Save the initial zeroed counter table snapshot (models RTS capture-replay snapshot reset).
+    const auto counters_snapshot = tables.counters;
+    const auto *lanes = reinterpret_cast<const CalendarLane *>(exec_base + exec_header.lanes_offset);
+    const auto run_all_workers = [&](uint32_t previous_lifecycle) {
+        std::array<PercounterSsbufRegion, kClusters> ssbufs{};
+        std::vector<uint64_t> arrivals(exec_header.boundary_count, 0);
+        std::array<bool, kWorkers> ok{};
+        std::vector<std::thread> threads;
+        threads.reserve(kWorkers);
+        for (uint32_t w = 0; w < kWorkers; ++w) {
+            threads.emplace_back([&, w] {
+                const auto binding = percounter_prepare_lane_binding(
+                    &tables.control, static_cast<int>(w), kClusters, previous_lifecycle
+                );
+                LaneConfig cfg = producer;
+                cfg.control = &tables.control;
+                cfg.counters = binding.counters;
+                cfg.task_count = binding.task_count;
+                cfg.run_generation = binding.generation;
+                const bool is_cube = w < kClusters;
+                cfg.cluster_index = static_cast<int32_t>(is_cube ? w : (w - kClusters) / 2U);
+                cfg.cluster_lane = is_cube ? 0U : 1U + ((w - kClusters) % 2U);
+                cfg.graph_ready_state = &tables.prepare.cluster_ready[cfg.cluster_index].state;
+                cfg.bind_ssbuf(&ssbufs[cfg.cluster_index]);
+                CalendarSyncState boundaries{exec_header.boundary_count};
+                boundaries.graphs_entered = exec_header.initial_graph_invocation != 0 ? 1U : 0U;
+                boundaries.participants = kWorkers;
+                boundaries.arrivals = arrivals.empty() ? nullptr : arrivals.data();
+                ok[w] = percounter_calendar_execute_lane<false, false>(
+                    cfg, exec_base, exec_header.execution_bytes, lanes[w], boundaries
+                );
+            });
+        }
+        for (auto &t : threads)
+            t.join();
+        for (uint32_t w = 0; w < kWorkers; ++w)
+            EXPECT_TRUE(ok[w]) << "worker=" << w;
+    };
+
+    const uint32_t inst0_slot = image.completion.tasks[inst0_mix].slot;
+    const uint32_t inst1_slot = image.completion.tasks[inst1_mix].slot;
+    ASSERT_LT(inst0_slot, notify_slots.size());
+    ASSERT_LT(inst1_slot, notify_slots.size());
+    const uint32_t inst0_expected_final =
+        inst0_slot == inst1_slot ? image.completion.tasks[inst1_mix].target : image.completion.tasks[inst0_mix].target;
+    EXPECT_EQ(image.completion.tasks[inst0_mix].target, 6U);
+    EXPECT_EQ(image.completion.tasks[inst1_mix].target, inst0_slot == inst1_slot ? 12U : 6U);
+
+    // Verify percounter_prepare_lane_context wires binding.generation into cfg.run_generation.
+    {
+        const uint32_t prev = (AICORE_LIFECYCLE_GENERATION_MASK - 2U) | AICORE_LIFECYCLE_EXIT_BIT;
+        const auto binding = percounter_prepare_lane_binding(&tables.control, 0, kClusters, prev);
+        LaneConfig bound_cfg{};
+        percounter_prepare_lane_context(
+            bound_cfg, &tables.control, 0, binding, {0, 0}, kClusters, PLATFORM_AIV_CORES_PER_BLOCKDIM
+        );
+        EXPECT_EQ(bound_cfg.run_generation, aicore_lifecycle_next_start(prev) + 1U);
+        EXPECT_EQ(bound_cfg.run_generation, binding.generation);
+    }
+
+    // Round 1: highest 31-bit START generation (0x7fffffff); inst0 hits, inst1 skips.
+    const uint32_t prev_round1 = (AICORE_LIFECYCLE_GENERATION_MASK - 2U) | AICORE_LIFECYCLE_EXIT_BIT;
+    const uint64_t gen_round1 = aicore_lifecycle_next_start(prev_round1) + 1U;
+    run_all_workers(prev_round1);
+    EXPECT_EQ(payload0.args[0], 6);
+    EXPECT_EQ(payload0_cons.args[0], 1);
+    EXPECT_EQ(payload1.args[0], 0);
+    EXPECT_EQ(payload1_cons.args[0], 1);
+    EXPECT_EQ(notify_slots[inst0_slot].value, inst0_expected_final);
+    EXPECT_EQ(notify_slots[inst1_slot].value, image.completion.tasks[inst1_mix].target);
+    EXPECT_EQ(tables.counters[inst0_mix].calendar_predicate_decision, (gen_round1 << 2) + 1U);
+    EXPECT_EQ(tables.counters[inst1_mix].calendar_predicate_decision, (gen_round1 << 2) + 2U);
+
+    // Round 2 (same-capture replay across START wrap without resetting counters):
+    // generation wraps to 1 (< gen_round1), flip both gates, verify opposite outcomes.
+    const uint32_t prev_round2 = AICORE_LIFECYCLE_GENERATION_MASK | AICORE_LIFECYCLE_EXIT_BIT;
+    const uint64_t gen_round2 = aicore_lifecycle_next_start(prev_round2) + 1U;
+    ASSERT_EQ(gen_round2, 1U);
+    for (auto &slot : notify_slots)
+        slot.value = 0;
+    payload0.args[0] = 0;
+    payload0_cons.args[0] = 0;
+    payload1.args[0] = 0;
+    payload1_cons.args[0] = 0;
+    gate0 = 0;
+    gate1 = 1;
+    run_all_workers(prev_round2);
+    EXPECT_EQ(payload0.args[0], 0);
+    EXPECT_EQ(payload0_cons.args[0], 1);
+    EXPECT_EQ(payload1.args[0], 6);
+    EXPECT_EQ(payload1_cons.args[0], 1);
+    EXPECT_EQ(notify_slots[inst0_slot].value, inst0_expected_final);
+    EXPECT_EQ(notify_slots[inst1_slot].value, image.completion.tasks[inst1_mix].target);
+    EXPECT_EQ(tables.counters[inst0_mix].calendar_predicate_decision, (gen_round2 << 2) + 2U);
+    EXPECT_EQ(tables.counters[inst1_mix].calendar_predicate_decision, (gen_round2 << 2) + 1U);
+
+    // Round 3 (same-capture snapshot reset at the same generation): restore zeroed counters,
+    // flip gates back, and confirm opposite outcomes again on the identical image.
+    tables.counters = counters_snapshot;
+    for (auto &slot : notify_slots)
+        slot.value = 0;
+    payload0.args[0] = 0;
+    payload0_cons.args[0] = 0;
+    payload1.args[0] = 0;
+    payload1_cons.args[0] = 0;
+    gate0 = 1;
+    gate1 = 0;
+    run_all_workers(prev_round2);
+    EXPECT_EQ(payload0.args[0], 6);
+    EXPECT_EQ(payload0_cons.args[0], 1);
+    EXPECT_EQ(payload1.args[0], 0);
+    EXPECT_EQ(payload1_cons.args[0], 1);
+    EXPECT_EQ(notify_slots[inst0_slot].value, inst0_expected_final);
+    EXPECT_EQ(notify_slots[inst1_slot].value, image.completion.tasks[inst1_mix].target);
+    EXPECT_EQ(tables.counters[inst0_mix].calendar_predicate_decision, (gen_round2 << 2) + 1U);
+    EXPECT_EQ(tables.counters[inst1_mix].calendar_predicate_decision, (gen_round2 << 2) + 2U);
 }
 
 TEST_F(CalendarDeferTest, SuccessorHintsPreserveContinuousLaneOrderAcrossSyncAll) {

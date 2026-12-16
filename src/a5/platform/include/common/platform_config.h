@@ -44,8 +44,10 @@ constexpr int PLATFORM_CORES_PER_BLOCKDIM = 3;
 constexpr int PLATFORM_AIC_CORES_PER_BLOCKDIM = 1;
 constexpr int PLATFORM_AIV_CORES_PER_BLOCKDIM = 2;
 constexpr uint32_t PLATFORM_SSBUF_SIZE = 3 * 1024;
-// Bootstrap marker shared between the Host, AICPU and AICore.
+// Stable scheduler mode reported to the Host caller.
 constexpr uint32_t SCHEDULER_RUNTIME_MODE_CALENDAR = 5;
+// Wire protocol shared by the Host image, AICPU supervisor and AICore lanes.
+constexpr uint32_t SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL = 6;
 
 /**
  * Maximum AICPU scheduling threads

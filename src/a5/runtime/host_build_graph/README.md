@@ -129,6 +129,16 @@ waits for that condition and express the constraint in the submitted ordering.
 
 ### Task completion
 
+Predicated multi-block and MIX tasks share one verdict per task and launch
+generation (derived from the lane's `START` lifecycle word). The first row to
+reach the dispatch point after observing its inputs evaluates the operand and
+publishes the result. Every other row uses that verdict after its own input and
+rendezvous checks. On a false predicate each row skips its kernel and retires
+with its ordinary completion protocol, so a dependent task can still observe
+the full cohort's completion. The Host, AICPU, and AICore must agree on the
+Calendar bootstrap protocol before START. Use executor artifacts from the same
+runtime build.
+
 After its output fence, a producer publishes its completion credit or registers deferred
 work. Consumers use the counted dependency to enter the kernel. Deferred work contributes
 its credit after settlement. MIX rendezvous, ordered group barriers and cluster-local

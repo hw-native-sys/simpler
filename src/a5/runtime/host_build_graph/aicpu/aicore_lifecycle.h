@@ -30,11 +30,13 @@ public:
     struct alignas(64) PartitionDiscoverySummary {
         uint64_t seen_phys_lo{0};
         uint64_t seen_phys_hi{0};
+        uint64_t mismatched_protocol{0};
         uint32_t active_die_mask[PLATFORM_NUM_DIES]{};
         int32_t lo{0};
         int32_t hi{0};
         int32_t aic_count{0};
         int32_t aiv_count{0};
+        int32_t mismatched_protocol_worker{-1};
         bool populated{false};
         bool discovery_valid{false};
         bool topology_valid{false};
@@ -104,6 +106,7 @@ public:
     // Whether `worker` reported to this run: only an accepted report fills its
     // register address, so a silent worker must not be told READY.
     bool core_reported(int32_t worker) const { return cores_[worker].reg_addr != 0; }
+    uint64_t reported_protocol(int32_t worker) const { return cores_[worker].reported_protocol; }
     uint32_t physical_core_id(int32_t worker) const { return physical_core_ids_[worker]; }
     const PartitionDiscoverySummary &partition_summary(int32_t thread_idx) const {
         return partition_summaries_[thread_idx];
@@ -118,6 +121,7 @@ private:
 
     struct CoreState {
         uint64_t reg_addr;
+        uint64_t reported_protocol;
         uint32_t physical_core_id;
         CoreType core_type;
     };

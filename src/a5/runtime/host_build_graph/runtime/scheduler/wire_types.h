@@ -80,8 +80,10 @@ struct alignas(128) PercounterCounter {
     uint64_t calendar_barrier_defer_pending;
     uint64_t calendar_barrier_sim_arrived;
     uint64_t calendar_barrier_sim_entered;
+    uint64_t calendar_predicate_decision;  // Replay generation and latched predicate verdict.
 };
 static_assert(sizeof(PercounterCounter) == 128);
+static_assert(std::is_trivially_copyable_v<PercounterCounter> && std::is_standard_layout_v<PercounterCounter>);
 
 inline constexpr uint32_t PERCOUNTER_ASYNC_CAPACITY = MAX_COMPLETIONS_PER_TASK;
 static_assert(PERCOUNTER_ASYNC_CAPACITY <= 64);

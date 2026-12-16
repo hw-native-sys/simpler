@@ -266,10 +266,12 @@ void AicoreLifecycle::handshake_partition(
     bool observed[kMaxWorkers]{};
     uint64_t seen_phys_lo = 0;
     uint64_t seen_phys_hi = 0;
+    uint64_t mismatched_protocol = 0;
     uint32_t active_die_mask[PLATFORM_NUM_DIES]{};
     uint8_t worker_clusters[kMaxWorkers]{};
     int32_t local_aic_count = 0;
     int32_t local_aiv_count = 0;
+    int32_t mismatched_protocol_worker = -1;
     bool discovery_valid = true;
     bool topology_valid = true;
     bool barrier_topology_ordered = true;
@@ -306,10 +308,16 @@ void AicoreLifecycle::handshake_partition(
                     continue;
                 }
                 const CoreType reported_type = handshake->core_type;
+                const uint64_t reported_protocol = handshake->task;
                 const uint64_t addr = regs[physical_core_id];
                 // Discovery also owns failure cleanup, even if a peer never reports.
-                cores_[i] = {addr, physical_core_id, reported_type};
+                cores_[i] = {addr, reported_protocol, physical_core_id, reported_type};
                 physical_core_ids_[i] = physical_core_id;
+
+                if (reported_protocol != SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL && mismatched_protocol_worker < 0) {
+                    mismatched_protocol_worker = i;
+                    mismatched_protocol = reported_protocol;
+                }
 
                 if (addr == 0) {
                     discovery_valid = false;
@@ -353,12 +361,14 @@ void AicoreLifecycle::handshake_partition(
         auto &summary = partition_summaries_[tidx];
         summary.seen_phys_lo = seen_phys_lo;
         summary.seen_phys_hi = seen_phys_hi;
+        summary.mismatched_protocol = mismatched_protocol;
         for (uint32_t die = 0; die < PLATFORM_NUM_DIES; ++die)
             summary.active_die_mask[die] = active_die_mask[die];
         summary.lo = lo;
         summary.hi = hi;
         summary.aic_count = local_aic_count;
         summary.aiv_count = local_aiv_count;
+        summary.mismatched_protocol_worker = mismatched_protocol_worker;
         summary.discovery_valid = discovery_valid;
         summary.topology_valid = topology_valid;
         summary.barrier_topology_ordered = barrier_topology_ordered;

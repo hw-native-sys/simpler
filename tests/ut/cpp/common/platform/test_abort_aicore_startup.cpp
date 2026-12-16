@@ -154,10 +154,10 @@ TEST(AbortAicoreStartupDeathTest, BindingFailureRetiresRealCoreBeforeLastCallbac
         final_bind_only = final_bind;
         EXPECT_EXIT(rejected_launch(0), testing::ExitedWithCode(0), "");
 #ifdef TEST_CALENDAR_STARTUP
-        EXPECT_EXIT(rejected_launch(SCHEDULER_RUNTIME_MODE_CALENDAR), testing::ExitedWithCode(0), "");
-        for (uint32_t mode : {3U, 4U, UINT32_MAX})
+        EXPECT_EXIT(rejected_launch(SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL), testing::ExitedWithCode(0), "");
+        for (uint32_t mode : {3U, 4U, SCHEDULER_RUNTIME_MODE_CALENDAR, UINT32_MAX})
             EXPECT_EXIT(rejected_launch(mode), testing::ExitedWithCode(0), "");
-        EXPECT_EXIT(rejected_launch(SCHEDULER_RUNTIME_MODE_CALENDAR, false), testing::ExitedWithCode(0), "");
+        EXPECT_EXIT(rejected_launch(SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, false), testing::ExitedWithCode(0), "");
 #endif
     }
 }
@@ -165,7 +165,7 @@ TEST(AbortAicoreStartupDeathTest, BindingFailureRetiresRealCoreBeforeLastCallbac
 TEST(AbortAicoreStartupDeathTest, RejectedPayloadRetiresRealCoreBeforeLastCallback) {
     EXPECT_EXIT(rejected_launch(0, true, true), testing::ExitedWithCode(0), "");
 #ifdef TEST_CALENDAR_STARTUP
-    EXPECT_EXIT(rejected_launch(SCHEDULER_RUNTIME_MODE_CALENDAR, true, true), testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(rejected_launch(SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, true, true), testing::ExitedWithCode(0), "");
 #endif
 }
 
@@ -176,8 +176,8 @@ TEST(AbortAicoreStartup, LateCalendarCoreWithdrawsReportBeforeReplay) {
     simpler::percounter::PercounterControl control{};
     alignas(32) uint32_t lifecycle = 0;
     runtime->publish_scheduler_bootstrap(
-        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&control), reinterpret_cast<uint64_t>(&lifecycle),
-        reinterpret_cast<uint64_t>(control.rejected_exit)
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&control),
+        reinterpret_cast<uint64_t>(&lifecycle), reinterpret_cast<uint64_t>(control.rejected_exit)
     );
     registers.fill(0);
     std::array<uint64_t, PLATFORM_MAX_CORES> regs{};

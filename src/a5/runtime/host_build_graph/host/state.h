@@ -1151,7 +1151,7 @@ inline int publish_calendar_state(
         calendar, graph_plan
     );
     runtime->publish_scheduler_bootstrap(
-        SCHEDULER_RUNTIME_MODE_CALENDAR, device_base + layout.control_offset, lifecycle_notify,
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, device_base + layout.control_offset, lifecycle_notify,
         device_base + layout.control_offset + offsetof(PercounterControl, rejected_exit)
     );
     const bool has_idle_tail = calendar.range_worker_end[0] < cluster_count ||
