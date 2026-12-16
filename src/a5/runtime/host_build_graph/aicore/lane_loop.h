@@ -1065,7 +1065,7 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
     dcci(handshake, SINGLE_CACHE_LINE, CACHELINE_OUT);
     dsb((mem_dsb_t)0);
     OUT_OF_ORDER_STORE_BARRIER();
-    wait_for_post_close_release(&teardown_gate->post_close_release);
+    wait_for_post_close_release(&teardown_gate->post_close_release, exit_signal);
 }
 
 }  // namespace

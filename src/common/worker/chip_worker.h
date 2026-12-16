@@ -166,7 +166,7 @@ public:
         bool enable_sdma = false, const std::string &sim_context_path = "", const std::string &sdma_warmup_path = "",
         bool collect_across_runs = false, uint64_t workspace_budget_bytes = 0, bool manage_workspace = false,
         uint32_t slot_directory_size = 0, std::optional<uint64_t> borrowed_context_generation = std::nullopt,
-        bool disable_pgo = false
+        bool disable_pgo = false, uint32_t required_a5_calendar_host_contract = 0
     );
 
     /**
@@ -698,6 +698,7 @@ private:
     using GetArenaBankGmHeapBaseFn = uint64_t (*)(void *, uint32_t);
     using GetRetainedTempAddrFn = uint64_t (*)(void *, uint32_t);
     using GetPipelineContractFn = const PipelineContract *(*)();
+    using GetA5CalendarHostContractVersionFn = decltype(&simpler_a5_calendar_host_contract_version);
     using SimplerUnregisterCallableFn = int (*)(void *, int32_t);
     using GetAicpuDlopenCountFn = size_t (*)(void *);
     using FinalizeDeviceFn = int (*)(void *);

@@ -8,8 +8,11 @@
 # -----------------------------------------------------------------------------------------------------------
 """Tests for RuntimeBuilder class."""
 
+import fcntl
+import hashlib
 import logging
 import textwrap
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -299,6 +302,183 @@ class TestRuntimeBuilderGetBinaries:
         builder = RuntimeBuilder(platform=platform)
         builder._LIB_DIR = tmp_path / "lib"
         return builder, mock_instance
+
+    @pytest.mark.parametrize("platform", ["a5", "a5sim"])
+    @patch("simpler_setup.runtime_builder.RuntimeCompiler")
+    def test_calendar_rejects_partial_runtime_replacement(self, MockCompiler, tmp_path, monkeypatch, platform):
+        from simpler_setup import pto_isa  # noqa: PLC0415
+
+        name = "host_build_graph"
+        self._make_runtime(tmp_path, "a5").rename(tmp_path / "src" / "a5" / "runtime" / name)
+        builder, compiler = self._isolated_builder(MockCompiler, tmp_path, monkeypatch, platform)
+        builder._CACHE_DIR = tmp_path / "cache"
+        monkeypatch.setattr(pto_isa, "validate_runtime_pto_isa_current_pin", lambda *args, **kwargs: None)
+        monkeypatch.setattr(builder, "ensure_sim_context", lambda **kwargs: builder._resolve_sim_context_path())
+        for path in (builder._resolve_dispatcher_path(), builder._resolve_sim_context_path()):
+            if path is not None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+
+        for target in ("host", "aicpu", "aicore"):
+            getattr(compiler, f"{target}_target").get_binary_name.return_value = f"lib{target}.so"
+
+        def compile_target(target, *args, output_dir, **kwargs):
+            output_dir.mkdir(parents=True, exist_ok=True)
+            binary = output_dir / f"lib{target}.so"
+            binary.write_bytes(target.encode())
+            return binary
+
+        compiler.compile.side_effect = compile_target
+        built = builder.get_binaries(name, build=True)
+        assert built.a5_calendar_host_contract_version == 1
+        for binary in (built.host_path, built.aicpu_path, built.aicore_path):
+            assert binary is not None
+            original = binary.read_bytes()
+            binary.write_bytes(b"x" * len(original))
+            with pytest.raises(RuntimeError, match="A5 Calendar"):
+                builder.get_binaries(name)
+            binary.write_bytes(original)
+        assert builder.get_binaries(name) == built
+
+        def interrupted_build(target, *args, output_dir, **kwargs):
+            if target == "aicore":
+                raise RuntimeError("AICore build failed")
+            binary = compile_target(target, output_dir=output_dir)
+            binary.write_bytes(b"replacement")
+            return binary
+
+        compiler.compile.side_effect = interrupted_build
+        with pytest.raises(RuntimeError, match="AICore build failed"):
+            builder.get_binaries(name, build=True)
+        with pytest.raises(RuntimeError, match="A5 Calendar"):
+            builder.get_binaries(name)
+        compiler.compile.side_effect = compile_target
+        builder.get_binaries(name, build=True)
+        assert builder.get_binaries(name) == built
+        (built.host_path.parent / "calendar.sha256").unlink()
+        with pytest.raises(RuntimeError, match="A5 Calendar"):
+            builder.get_binaries(name)
+
+    @pytest.mark.parametrize("platform", ["a5", "a5sim"])
+    @patch("simpler_setup.runtime_builder.RuntimeCompiler")
+    def test_calendar_concurrent_builds_serialize_manifest_publication(
+        self, MockCompiler, tmp_path, monkeypatch, platform
+    ):
+        import simpler_setup.runtime_builder as rb_module  # noqa: PLC0415
+        from simpler_setup import pto_isa  # noqa: PLC0415
+
+        name = "host_build_graph"
+        self._make_runtime(tmp_path, "a5").rename(tmp_path / "src" / "a5" / "runtime" / name)
+        builder_a, compiler = self._isolated_builder(MockCompiler, tmp_path, monkeypatch, platform)
+        builder_b, _ = self._isolated_builder(MockCompiler, tmp_path, monkeypatch, platform)
+        cache_a = tmp_path / "cache_a"
+        cache_b = tmp_path / "cache_b"
+        builder_a._CACHE_DIR = cache_a
+        builder_b._CACHE_DIR = cache_b
+        expected_lock = builder_a._LIB_DIR / f".{builder_a._arch}.{builder_a._variant}.{name}.lock"
+        monkeypatch.setattr(pto_isa, "validate_runtime_pto_isa_current_pin", lambda *args, **kwargs: None)
+        monkeypatch.setattr(builder_a, "ensure_sim_context", lambda **kwargs: builder_a._resolve_sim_context_path())
+        monkeypatch.setattr(builder_b, "ensure_sim_context", lambda **kwargs: builder_b._resolve_sim_context_path())
+        for path in (builder_a._resolve_dispatcher_path(), builder_a._resolve_sim_context_path()):
+            if path is not None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+
+        for target in ("host", "aicpu", "aicore"):
+            getattr(compiler, f"{target}_target").get_binary_name.return_value = f"lib{target}.so"
+
+        a_build_barrier = threading.Barrier(3, timeout=5)
+        b_build_barrier = threading.Barrier(3, timeout=5)
+        a_ready_to_publish = threading.Event()
+        release_a_publish = threading.Event()
+        b_waiting_on_lock = threading.Event()
+        b_entered_compile = threading.Event()
+
+        def compile_target(target, *args, output_dir, cmake_defines=None, **kwargs):
+            tag = "A" if (cmake_defines or {}).get("SIMPLER_DFX", "1") == "1" else "B"
+            if tag == "B":
+                b_entered_compile.set()
+                b_build_barrier.wait()
+            else:
+                a_build_barrier.wait()
+            output_dir.mkdir(parents=True, exist_ok=True)
+            binary = output_dir / f"lib{target}.so"
+            binary.write_bytes(f"build-{tag}-{target}".encode())
+            return binary
+
+        compiler.compile.side_effect = compile_target
+
+        orig_write_manifest = rb_module._write_calendar_manifest
+        a_host_digest = hashlib.sha256(b"build-A-host").hexdigest()
+
+        def gated_write_manifest(manifest_path, digests):
+            if digests.get("host") == a_host_digest:
+                a_ready_to_publish.set()
+                assert release_a_publish.wait(timeout=5), "timed out waiting to release build A manifest write"
+            orig_write_manifest(manifest_path, digests)
+
+        monkeypatch.setattr(rb_module, "_write_calendar_manifest", gated_write_manifest)
+
+        orig_flock = fcntl.flock
+
+        def wrapped_flock(fd, operation):
+            if (
+                threading.current_thread().name == "builder-B"
+                and Path(fd.name) == expected_lock
+                and operation == fcntl.LOCK_EX
+            ):
+                try:
+                    orig_flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    b_waiting_on_lock.set()
+                else:
+                    orig_flock(fd, fcntl.LOCK_UN)
+                    raise AssertionError(f"expected {expected_lock.name} to be held by build A")
+            return orig_flock(fd, operation)
+
+        monkeypatch.setattr(rb_module.fcntl, "flock", wrapped_flock)
+
+        errors = []
+
+        def run_a():
+            try:
+                builder_a.get_binaries(name, build=True, profiling_config={"SIMPLER_DFX": "1"})
+            except BaseException as exc:  # pragma: no cover - surfaced by errors assertion
+                errors.append(exc)
+
+        def run_b():
+            try:
+                builder_b.get_binaries(name, build=True, profiling_config={"SIMPLER_DFX": "0"})
+            except BaseException as exc:  # pragma: no cover - surfaced by errors assertion
+                errors.append(exc)
+
+        thread_a = threading.Thread(target=run_a, name="builder-A")
+        thread_b = threading.Thread(target=run_b, name="builder-B")
+        started_threads = []
+        try:
+            thread_a.start()
+            started_threads.append(thread_a)
+            assert a_ready_to_publish.wait(timeout=5), "build A never reached manifest publication"
+
+            thread_b.start()
+            started_threads.append(thread_b)
+            assert b_waiting_on_lock.wait(timeout=5), "build B never observed output lock contention"
+            assert not b_entered_compile.is_set(), "build B started overwriting outputs before build A released lock"
+        finally:
+            release_a_publish.set()
+            for thread in started_threads:
+                thread.join(timeout=10)
+        assert not thread_a.is_alive() and not thread_b.is_alive()
+        assert errors == []
+
+        assert expected_lock.exists()
+        assert not (builder_a._LIB_DIR / builder_a._arch / builder_a._variant / name / ".runtime.lock").exists()
+        resolved = builder_a.get_binaries(name, build=False)
+        assert resolved.a5_calendar_host_contract_version == 1
+        assert resolved.aicpu_path is not None
+        assert resolved.host_path.read_bytes() == b"build-B-host"
+        assert resolved.aicpu_path.read_bytes() == b"build-B-aicpu"
+        assert resolved.aicore_path.read_bytes() == b"build-B-aicore"
 
     @patch("simpler_setup.runtime_builder.RuntimeCompiler")
     def test_sdma_warmup_path_is_none_when_nothing_staged(self, MockCompiler, tmp_path, monkeypatch):

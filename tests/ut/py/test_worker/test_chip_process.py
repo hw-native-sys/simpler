@@ -273,8 +273,18 @@ def test_default_chip_launcher_scope(monkeypatch, platform, runtime, exec_chip):
 def test_invalid_direct_a5_device_keeps_l3_fork(monkeypatch):
     import simpler.worker as worker_module  # noqa: PLC0415
 
+    from simpler_setup.runtime_builder import RuntimeBinaries  # noqa: PLC0415
+
+    bins = RuntimeBinaries(
+        host_path=Path("host.so"),
+        aicpu_path=Path("aicpu.so"),
+        aicore_path=Path("aicore.o"),
+    )
     monkeypatch.setattr(worker_module, "_a5_l2_initialized", False)
-    monkeypatch.setattr("simpler_setup.runtime_builder.RuntimeBuilder", lambda _platform: Mock())
+    monkeypatch.setattr(
+        "simpler_setup.runtime_builder.RuntimeBuilder",
+        lambda _platform: Mock(get_binaries=Mock(return_value=bins)),
+    )
     runtime = "tensormap_and_ringbuffer"
     direct = Worker(level=2, platform="a5", runtime=runtime, device_id=-1)
     try:

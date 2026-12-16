@@ -37,6 +37,32 @@ TEST_F(LaunchEntryArgs, AnAbsentLaunchRouteIsNotAnInvalidCount) {
     EXPECT_EQ(prepare(), 0) << "nothing here fails a prepare";
 }
 
+TEST_F(LaunchEntryArgs, PublishedGenerationFollowsTheSharedStateAllocation) {
+    // A snapshot of the host Runtime alone cannot identify the slot's device allocation.
+    runtime.dev.scheduler_bootstrap.shared_state_generation = 0;
+    uint64_t first_generation = 0;
+    for (int run = 0; run < 3; ++run) {
+        if (run == 2) {
+            helper.release_run_view();
+            ASSERT_EQ(release_slot_persistent_args(slot, allocator), 0);
+            EXPECT_EQ(slot.shared_state_generation, 0U);
+        }
+        ASSERT_EQ(run_once(), 0);
+        ASSERT_NE(slot.shared_state_generation, 0U);
+        if (run == 0) first_generation = slot.shared_state_generation;
+        if (run == 1) EXPECT_EQ(slot.shared_state_generation, first_generation);
+        if (run == 2) EXPECT_NE(slot.shared_state_generation, first_generation);
+
+        auto packet = copy_launch();
+        RuntimeLaunchView view;
+        const auto *device = view.bind(*static_cast<const KernelArgs *>(packet.data()));
+        ASSERT_NE(device, nullptr);
+        EXPECT_EQ(device->dev.shared_state_addr, reinterpret_cast<uint64_t>(slot.shared_state));
+        EXPECT_EQ(device->dev.scheduler_bootstrap.shared_state_generation, slot.shared_state_generation);
+        EXPECT_EQ(runtime.dev.scheduler_bootstrap.shared_state_generation, 0U);
+    }
+}
+
 TEST_F(LaunchEntryArgs, RuntimeDescriptorPrecedesGraphImageInTheSamePackage) {
     std::array<unsigned char, 128> graph_image{};
     graph_image.fill(0x3b);

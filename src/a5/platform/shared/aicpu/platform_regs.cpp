@@ -190,7 +190,7 @@ int32_t platform_retire_calendar_handshake_group(
     int32_t rc = 0;
     for (size_t i = 0; i < count; ++i) {
         if (acknowledged[i]) {
-            __atomic_store_n(&targets[i].teardown->post_close_release, AICORE_POST_CLOSE_RELEASE, __ATOMIC_RELAXED);
+            __atomic_store_n(&targets[i].teardown->post_close_release, expected_exit_signal, __ATOMIC_RELAXED);
         } else {
             rc = -1;
         }

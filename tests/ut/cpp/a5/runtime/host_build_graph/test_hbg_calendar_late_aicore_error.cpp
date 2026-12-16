@@ -29,6 +29,7 @@
 // with simulated registers. FailedInitBarrier holds back the last participant
 // until the first has returned from the timed wait.
 #include "aicpu/aicpu_device_config.h"
+#include "aicpu/native_invocation_entry.h"
 #include "common/host_build_graph/hbg_urma_shutdown_fixture.h"
 #include "common/native_invocation_evidence.h"
 #include "host_build_graph/shared_memory.h"
@@ -1050,8 +1051,9 @@ TEST_F(OneshotRun, OneshotNormalRunRetiresWithoutBroadcastingExit) {
     EXPECT_EQ(rc, 0);
     EXPECT_EQ(peer_rc, 0);
     EXPECT_FALSE(exited());
+    const uint32_t expected_exit = __atomic_load_n(&lifecycle, __ATOMIC_ACQUIRE) | AICORE_LIFECYCLE_EXIT_BIT;
     for (int w = 0; w < kWorkers; ++w)
-        EXPECT_EQ(runtime.get_teardown_gates()[w].post_close_release, AICORE_POST_CLOSE_RELEASE);
+        EXPECT_EQ(runtime.get_teardown_gates()[w].post_close_release, expected_exit);
     EXPECT_EQ(finish(rc, peer_rc).state, DeviceRunTerminalState::Succeeded);
 }
 
@@ -1072,8 +1074,9 @@ TEST_F(OneshotRun, OneshotLaneErrorBroadcastsExitToUnblockPeersAndIsolatesSilent
     const int peer_rc = executor.run(&runtime);
     EXPECT_EQ(peer_rc, rc);
     EXPECT_FALSE(executor.aicore_lifecycle_.cores_retired());
-    EXPECT_EQ(runtime.get_teardown_gates()[0].post_close_release, AICORE_POST_CLOSE_RELEASE);
-    EXPECT_EQ(runtime.get_teardown_gates()[1].post_close_release, AICORE_POST_CLOSE_RELEASE);
+    const uint32_t expected_exit = __atomic_load_n(&lifecycle, __ATOMIC_ACQUIRE) | AICORE_LIFECYCLE_EXIT_BIT;
+    EXPECT_EQ(runtime.get_teardown_gates()[0].post_close_release, expected_exit);
+    EXPECT_EQ(runtime.get_teardown_gates()[1].post_close_release, expected_exit);
     EXPECT_EQ(runtime.get_teardown_gates()[2].post_close_release, 0u);
     EXPECT_EQ(header().load(), SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
     const auto terminal = finish(rc, peer_rc);
@@ -1157,8 +1160,9 @@ TEST_F(OneshotRun, OneshotWatchdogStallBroadcastsExitAndTimesOut) {
     EXPECT_LE(exit_at, kBudget + kBudget / 10);
     EXPECT_EQ(rc, -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
     EXPECT_FALSE(executor.aicore_lifecycle_.cores_retired());
-    EXPECT_EQ(runtime.get_teardown_gates()[0].post_close_release, AICORE_POST_CLOSE_RELEASE);
-    EXPECT_EQ(runtime.get_teardown_gates()[1].post_close_release, AICORE_POST_CLOSE_RELEASE);
+    const uint32_t expected_exit = __atomic_load_n(&lifecycle, __ATOMIC_ACQUIRE) | AICORE_LIFECYCLE_EXIT_BIT;
+    EXPECT_EQ(runtime.get_teardown_gates()[0].post_close_release, expected_exit);
+    EXPECT_EQ(runtime.get_teardown_gates()[1].post_close_release, expected_exit);
     EXPECT_EQ(runtime.get_teardown_gates()[2].post_close_release, 0u);
     EXPECT_EQ(header().load(), SIMPLER_ERROR_SCHEDULER_TIMEOUT);
     const auto terminal = finish(rc);
@@ -1448,4 +1452,470 @@ TEST_F(OneshotRun, OneshotUrmaWaitFollowsTheActivePartitionProgress) {
     EXPECT_EQ(queue.cq_tail, 1u);
     EXPECT_EQ(queue.cq_db, 1u);
 }
+
+struct alignas(128) StaticCalendarMockImage {
+    static constexpr uint32_t kWorkers = 6;
+    static constexpr uint32_t kBarriers = 6;
+    static constexpr uint32_t kNotifySlots = 5;
+
+    simpler::percounter::PercounterControl control{};
+    uint64_t sink_index{0};
+    simpler::percounter::PercounterCounter counter{};
+    alignas(64) simpler::percounter::CalendarRangeHeader calendar{};
+    simpler::percounter::CalendarLane lanes[kWorkers]{};
+    simpler::percounter::CalendarBarrierKind barrier_kinds[kBarriers]{};
+    uint64_t notify_slot_addrs[kNotifySlots]{};
+    alignas(64) std::array<uint32_t, kNotifySlots> notify_values{};
+    std::atomic<uint32_t> completion_word{0};
+    alignas(64) std::array<simpler::percounter::PercounterAicpuTiming, PLATFORM_MAX_AICPU_THREADS> aicpu_timing{};
+    uint8_t dummy_kernel{0};
+
+    void init() {
+        const size_t cal = offsetof(StaticCalendarMockImage, calendar);
+        control = {};
+        sink_index = 0;
+        counter = {};
+        completion_word.store(0, std::memory_order_relaxed);
+        aicpu_timing = {};
+        calendar = {};
+        for (uint32_t i = 0; i < kBarriers; ++i)
+            barrier_kinds[i] = simpler::percounter::CalendarBarrierKind::Vector;
+        for (uint32_t i = 0; i < kNotifySlots; ++i) {
+            notify_values[i] = 0x1111U + i;
+            notify_slot_addrs[i] = reinterpret_cast<uint64_t>(&notify_values[i]);
+        }
+        calendar.worker_count = kWorkers;
+        calendar.barrier_count = kBarriers;
+        calendar.barrier_kinds_offset = static_cast<uint32_t>(offsetof(StaticCalendarMockImage, barrier_kinds) - cal);
+        calendar.lanes_offset = static_cast<uint32_t>(offsetof(StaticCalendarMockImage, lanes) - cal);
+        calendar.notify_slots_offset =
+            static_cast<uint32_t>(offsetof(StaticCalendarMockImage, notify_slot_addrs) - cal);
+        calendar.notify_slots_count = kNotifySlots;
+        calendar.source_bytes = static_cast<uint32_t>(offsetof(StaticCalendarMockImage, notify_values) - cal);
+        calendar.execution_bytes = calendar.source_bytes;
+
+        control.calendar_offset = cal;
+        control.image_bytes = static_cast<uint32_t>(offsetof(StaticCalendarMockImage, notify_values));
+        control.sinks_offset = sizeof(simpler::percounter::PercounterControl);
+        control.counters_offset = sizeof(simpler::percounter::PercounterControl);
+        control.callable_addresses_address = reinterpret_cast<uint64_t>(&dummy_kernel);
+        control.callable_addresses_count = 1;
+        control.profiling_address = reinterpret_cast<uint64_t>(aicpu_timing.data());
+        control.profiling_bytes = sizeof(aicpu_timing);
+        control.aicpu_profile_offset = 0;
+    }
+
+    void enable_completion_gate() {
+        completion_word.store(0, std::memory_order_relaxed);
+        counter = {};
+        counter.completion_notify_address = reinterpret_cast<uint64_t>(&completion_word);
+        counter.completion_notify_target = 1;
+        control.task_count = 1;
+        control.table_task_count = 1;
+        control.sink_count = 1;
+        control.sinks_offset = static_cast<uint64_t>(offsetof(StaticCalendarMockImage, sink_index));
+        control.counters_offset = static_cast<uint64_t>(offsetof(StaticCalendarMockImage, counter));
+    }
+};
+
+struct ExecutorSingletonCleanupGuard {
+    ~ExecutorSingletonCleanupGuard() {
+        (void)aicpu_release_callables();
+        aicpu_reset_execution_entry();
+        set_platform_regs(0);
+    }
+};
+
+template <typename Responder>
+std::array<int32_t, 3>
+run_production_aicpu_execute_three_threads(Runtime &runtime, uint64_t result_base, Responder &&on_lifecycle) {
+    constexpr int32_t kThreads = 3;
+    std::array<int32_t, kThreads> rcs{{-1, -1, -1}};
+    std::atomic<bool> stop{false};
+    std::thread responder([&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            on_lifecycle();
+            std::this_thread::yield();
+        }
+    });
+    struct StopGuard {
+        std::atomic<bool> &flag;
+        std::thread &t;
+        ~StopGuard() {
+            flag.store(true, std::memory_order_release);
+            if (t.joinable()) t.join();
+        }
+    } guard{stop, responder};
+
+    EXPECT_EQ(aicpu_begin_native_invocation(kThreads, result_base), 0);
+    aicpu_reset_execution_entry();
+    std::array<std::thread, kThreads> workers;
+    for (int32_t idx = 0; idx < kThreads; ++idx) {
+        workers[idx] = std::thread([&, idx] {
+            rcs[idx] = aicpu_execute(&runtime);
+            (void)aicpu_finish_native_invocation(idx, rcs[idx]);
+        });
+    }
+    for (auto &w : workers)
+        w.join();
+    return rcs;
+}
+
+TEST_F(CalendarFinalizer, NativeInvocationEntryPreservesMonotonicGatesAndResetsOnColdClose) {
+    ExecutorSingletonCleanupGuard singleton_guard;
+    constexpr uint32_t kWorkers = StaticCalendarMockImage::kWorkers;
+    alignas(64) std::array<std::array<uint8_t, SIM_REG_TOTAL_SIZE>, kWorkers> core_regs{};
+    std::array<uint64_t, DAV_3510::PLATFORM_MAX_PHYSICAL_CORES * PLATFORM_CORES_PER_BLOCKDIM> reg_ptrs{};
+    for (uint32_t w = 0; w < kWorkers; ++w)
+        reg_ptrs[w] = reinterpret_cast<uint64_t>(core_regs[w].data());
+    set_platform_regs(reinterpret_cast<uint64_t>(reg_ptrs.data()));
+
+    StaticCalendarMockImage image{};
+    image.init();
+    lifecycle = 0;
+
+    auto reset_workers = [&] {
+        for (uint32_t w = 0; w < kWorkers; ++w) {
+            auto &hs = runtime.get_workers()[w];
+            hs = {};
+            hs.physical_core_id = w;
+            hs.core_type = w < 2 ? CoreType::AIC : CoreType::AIV;
+            __atomic_store_n(&hs.aicore_done, w + 1U, __ATOMIC_RELEASE);
+        }
+    };
+    runtime.set_worker_count(kWorkers);
+    runtime.dev.aicpu_thread_num = 3;
+    runtime.publish_scheduler_bootstrap(
+        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+        reinterpret_cast<uint64_t>(&lifecycle)
+    );
+
+    auto run_with_start_check = [&](bool &saw_start, uint32_t &seen_start, bool &all_gates_zero,
+                                    bool &sentinels_preserved, uint32_t expected_sentinel_base) {
+        image.enable_completion_gate();
+        saw_start = false;
+        seen_start = 0;
+        all_gates_zero = false;
+        sentinels_preserved = false;
+        const uint32_t prior_lifecycle = __atomic_load_n(&lifecycle, __ATOMIC_ACQUIRE);
+        uint32_t acked_exit = 0;
+        const auto rcs =
+            run_production_aicpu_execute_three_threads(runtime, reinterpret_cast<uint64_t>(&result_storage), [&] {
+                const uint32_t word = __atomic_load_n(&lifecycle, __ATOMIC_ACQUIRE);
+                if (word != 0 && word != prior_lifecycle && (word & AICORE_LIFECYCLE_EXIT_BIT) == 0 && !saw_start) {
+                    saw_start = true;
+                    seen_start = word;
+                    bool all_zero = true;
+                    bool all_match = true;
+                    for (uint32_t w = 0; w < kWorkers; ++w) {
+                        const uint32_t gate =
+                            __atomic_load_n(&runtime.get_teardown_gates()[w].post_close_release, __ATOMIC_RELAXED);
+                        all_zero &= (gate == 0U);
+                        all_match &= (gate == expected_sentinel_base + w);
+                    }
+                    all_gates_zero = all_zero;
+                    sentinels_preserved = all_match;
+                    image.completion_word.store(1U, std::memory_order_release);
+                    const uint32_t self_exit = word | AICORE_LIFECYCLE_EXIT_BIT;
+                    for (uint32_t w = 0; w < kWorkers; ++w) {
+                        auto &hs = runtime.get_workers()[w];
+                        __atomic_store_n(&hs.aicpu_ready, 0U, __ATOMIC_RELAXED);
+                        __atomic_store_n(&hs.aicore_done, 0U, __ATOMIC_RELAXED);
+                        __atomic_store_n(&hs.retired_lifecycle, self_exit, __ATOMIC_RELEASE);
+                    }
+                    acked_exit = self_exit;
+                }
+                if ((word & AICORE_LIFECYCLE_EXIT_BIT) != 0 && word != acked_exit) {
+                    for (uint32_t w = 0; w < kWorkers; ++w)
+                        __atomic_store_n(&runtime.get_workers()[w].retired_lifecycle, word, __ATOMIC_RELEASE);
+                    acked_exit = word;
+                }
+            });
+        for (int32_t rc : rcs)
+            EXPECT_EQ(rc, 0);
+        for (uint32_t w = 0; w < kWorkers; ++w) {
+            EXPECT_EQ(
+                __atomic_load_n(&runtime.get_teardown_gates()[w].post_close_release, __ATOMIC_RELAXED),
+                seen_start | AICORE_LIFECYCLE_EXIT_BIT
+            );
+        }
+    };
+
+    // Run 1: initial launch clears every gate to 0 (0 != 0xA5A50000).
+    for (uint32_t w = 0; w < kWorkers; ++w)
+        runtime.get_teardown_gates()[w].post_close_release = 0xA5A50000U + w;
+    reset_workers();
+    bool saw_start = false, all_gates_zero = false, sentinels_preserved = false;
+    uint32_t seen_start = 0;
+    run_with_start_check(saw_start, seen_start, all_gates_zero, sentinels_preserved, 0xA5A50000U);
+    EXPECT_TRUE(saw_start);
+    EXPECT_EQ(seen_start, 2U);
+    EXPECT_TRUE(all_gates_zero);
+    EXPECT_FALSE(sentinels_preserved);
+    EXPECT_EQ(lifecycle, 2U);
+
+    // Run 2 through NativeInvocationEntry::reset path preserves monotonic gate sentinels across oneshot retire.
+    image.init();
+    reset_workers();
+    for (uint32_t w = 0; w < kWorkers; ++w)
+        runtime.get_teardown_gates()[w].post_close_release = 0xBEEF1000U + w;
+    run_with_start_check(saw_start, seen_start, all_gates_zero, sentinels_preserved, 0xBEEF1000U);
+    EXPECT_TRUE(saw_start);
+    EXPECT_EQ(seen_start, 4U);
+    EXPECT_FALSE(all_gates_zero);
+    EXPECT_TRUE(sentinels_preserved);
+    EXPECT_EQ(lifecycle, 4U);
+
+    // Intervening rejected Run B sharing teardown_gates overwrites them with EXIT=7 via startup abort,
+    // without touching Run A's lifecycle word (4). Run A's subsequent launch (next EXIT=7) MUST clear gates.
+    {
+        alignas(32) uint32_t lifecycle_b = 4U;
+        image.init();
+        reset_workers();
+        runtime.publish_scheduler_bootstrap(
+            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            reinterpret_cast<uint64_t>(&lifecycle_b)
+        );
+        NativeInvocationEntry rejected_entry{
+            1,
+            reinterpret_cast<uint64_t>(&result_storage),
+            aicpu_begin_native_invocation,
+            aicpu_reset_execution_entry,
+            aicpu_finish_native_invocation,
+            nullptr,
+            nullptr,
+            0,
+            -1
+        };
+        const int32_t init_rc = NativeInvocationEntry::initialize(&rejected_entry);
+        EXPECT_EQ(init_rc, -1);
+        std::atomic<bool> stop_b{false};
+        std::thread responder_b([&] {
+            while (!stop_b.load(std::memory_order_acquire)) {
+                const uint32_t word = __atomic_load_n(&lifecycle_b, __ATOMIC_ACQUIRE);
+                if ((word & AICORE_LIFECYCLE_EXIT_BIT) != 0) {
+                    for (uint32_t w = 0; w < kWorkers; ++w)
+                        __atomic_store_n(&runtime.get_workers()[w].retired_lifecycle, word, __ATOMIC_RELEASE);
+                    break;
+                }
+                std::this_thread::yield();
+            }
+        });
+        const AicpuEntryGateResult gate_b{0, init_rc, false};
+        const int32_t complete_rc = rejected_entry.complete(
+            gate_b,
+            [] {
+                return 0;
+            },
+            [&] {
+                (void)abort_aicore_startup(&runtime, get_platform_regs());
+            }
+        );
+        stop_b.store(true, std::memory_order_release);
+        responder_b.join();
+        EXPECT_EQ(complete_rc, -1);
+        EXPECT_EQ(lifecycle_b, 7U);
+        EXPECT_EQ(lifecycle, 4U);
+        for (uint32_t w = 0; w < kWorkers; ++w)
+            EXPECT_EQ(runtime.get_teardown_gates()[w].post_close_release, 7U);
+
+        runtime.publish_scheduler_bootstrap(
+            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            reinterpret_cast<uint64_t>(&lifecycle)
+        );
+        image.init();
+        reset_workers();
+        run_with_start_check(saw_start, seen_start, all_gates_zero, sentinels_preserved, 7U);
+        EXPECT_TRUE(saw_start);
+        EXPECT_EQ(seen_start, 6U);
+        EXPECT_TRUE(all_gates_zero);
+        EXPECT_FALSE(sentinels_preserved);
+        EXPECT_EQ(lifecycle, 6U);
+    }
+
+    // Run 4 resumes monotonic gate preservation across consecutive retired invocations.
+    image.init();
+    reset_workers();
+    for (uint32_t w = 0; w < kWorkers; ++w)
+        runtime.get_teardown_gates()[w].post_close_release = 0xBEEF4000U + w;
+    run_with_start_check(saw_start, seen_start, all_gates_zero, sentinels_preserved, 0xBEEF4000U);
+    EXPECT_TRUE(saw_start);
+    EXPECT_EQ(seen_start, 8U);
+    EXPECT_FALSE(all_gates_zero);
+    EXPECT_TRUE(sentinels_preserved);
+    EXPECT_EQ(lifecycle, 8U);
+
+    // Cold close resets retained history so Run 5 clears every gate to 0 again.
+    ASSERT_EQ(aicpu_release_callables(), 0);
+    image.init();
+    reset_workers();
+    for (uint32_t w = 0; w < kWorkers; ++w)
+        runtime.get_teardown_gates()[w].post_close_release = 0xCAFE2000U + w;
+    run_with_start_check(saw_start, seen_start, all_gates_zero, sentinels_preserved, 0xCAFE2000U);
+    EXPECT_TRUE(saw_start);
+    EXPECT_EQ(seen_start, 10U);
+    EXPECT_TRUE(all_gates_zero);
+    EXPECT_FALSE(sentinels_preserved);
+    EXPECT_EQ(lifecycle, 10U);
+}
+
+TEST_F(CalendarFinalizer, StaticCalendarPreparationExecutesEveryPartitionAndRejectsInvalidPartitions) {
+    ExecutorSingletonCleanupGuard singleton_guard;
+    constexpr uint32_t kWorkers = StaticCalendarMockImage::kWorkers;
+    alignas(64) std::array<std::array<uint8_t, SIM_REG_TOTAL_SIZE>, kWorkers> core_regs{};
+    std::array<uint64_t, DAV_3510::PLATFORM_MAX_PHYSICAL_CORES * PLATFORM_CORES_PER_BLOCKDIM> reg_ptrs{};
+    for (uint32_t w = 0; w < kWorkers; ++w)
+        reg_ptrs[w] = reinterpret_cast<uint64_t>(core_regs[w].data());
+    set_platform_regs(reinterpret_cast<uint64_t>(reg_ptrs.data()));
+
+    StaticCalendarMockImage image{};
+    auto setup_workers = [&] {
+        for (uint32_t w = 0; w < kWorkers; ++w) {
+            auto &hs = runtime.get_workers()[w];
+            hs = {};
+            hs.physical_core_id = w;
+            hs.core_type = w < 2 ? CoreType::AIC : CoreType::AIV;
+            __atomic_store_n(&hs.aicore_done, w + 1U, __ATOMIC_RELEASE);
+        }
+    };
+    runtime.set_worker_count(kWorkers);
+    runtime.dev.aicpu_thread_num = 3;
+
+    // 1. Already-ready handshakes still clear all 5 notification slots across 3 threads before START.
+    {
+        image.init();
+        image.enable_completion_gate();
+        lifecycle = 0;
+        header().store(SIMPLER_ERROR_NONE);
+        runtime.publish_scheduler_bootstrap(
+            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            reinterpret_cast<uint64_t>(&lifecycle)
+        );
+        setup_workers();
+        bool saw_start = false;
+        bool all_slots_zero_at_start = false;
+        const uint32_t prior_lifecycle = __atomic_load_n(&lifecycle, __ATOMIC_ACQUIRE);
+        uint32_t acked_exit = 0;
+        const auto rcs =
+            run_production_aicpu_execute_three_threads(runtime, reinterpret_cast<uint64_t>(&result_storage), [&] {
+                const uint32_t word = __atomic_load_n(&lifecycle, __ATOMIC_ACQUIRE);
+                if (word != 0 && word != prior_lifecycle && (word & AICORE_LIFECYCLE_EXIT_BIT) == 0 && !saw_start) {
+                    saw_start = true;
+                    bool zeroed = true;
+                    for (uint32_t i = 0; i < StaticCalendarMockImage::kNotifySlots; ++i)
+                        zeroed &= (__atomic_load_n(&image.notify_values[i], __ATOMIC_ACQUIRE) == 0U);
+                    all_slots_zero_at_start = zeroed;
+                    image.completion_word.store(1U, std::memory_order_release);
+                    const uint32_t self_exit = word | AICORE_LIFECYCLE_EXIT_BIT;
+                    for (uint32_t w = 0; w < kWorkers; ++w) {
+                        auto &hs = runtime.get_workers()[w];
+                        __atomic_store_n(&hs.aicpu_ready, 0U, __ATOMIC_RELAXED);
+                        __atomic_store_n(&hs.aicore_done, 0U, __ATOMIC_RELAXED);
+                        __atomic_store_n(&hs.retired_lifecycle, self_exit, __ATOMIC_RELEASE);
+                    }
+                    acked_exit = self_exit;
+                }
+                if ((word & AICORE_LIFECYCLE_EXIT_BIT) != 0 && word != acked_exit) {
+                    for (uint32_t w = 0; w < kWorkers; ++w)
+                        __atomic_store_n(&runtime.get_workers()[w].retired_lifecycle, word, __ATOMIC_RELEASE);
+                    acked_exit = word;
+                }
+            });
+        for (int32_t rc : rcs)
+            EXPECT_EQ(rc, 0);
+        EXPECT_TRUE(saw_start);
+        EXPECT_TRUE(all_slots_zero_at_start);
+        EXPECT_NE(image.aicpu_timing[0].ready_publish_end_cycles, 0U);
+        for (uint32_t i = 0; i < StaticCalendarMockImage::kNotifySlots; ++i)
+            EXPECT_EQ(image.notify_values[i], 0U);
+        for (uint32_t w = 0; w < kWorkers; ++w) {
+            EXPECT_EQ(runtime.get_teardown_gates()[w].post_close_release, acked_exit);
+            EXPECT_EQ(runtime.get_workers()[w].retired_lifecycle, acked_exit);
+            EXPECT_EQ(runtime.get_workers()[w].aicore_done, 0U);
+        }
+    }
+
+    // 2. Invalid barrier kind in a non-leader partition prevents START and retires cleanly.
+    {
+        image.init();
+        image.enable_completion_gate();
+        image.barrier_kinds[StaticCalendarMockImage::kBarriers - 1] =
+            static_cast<simpler::percounter::CalendarBarrierKind>(99);
+        lifecycle = 0;
+        header().store(SIMPLER_ERROR_NONE);
+        runtime.publish_scheduler_bootstrap(
+            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            reinterpret_cast<uint64_t>(&lifecycle)
+        );
+        setup_workers();
+        bool saw_start = false;
+        uint32_t acked_exit = 0;
+        const auto rcs =
+            run_production_aicpu_execute_three_threads(runtime, reinterpret_cast<uint64_t>(&result_storage), [&] {
+                const uint32_t word = __atomic_load_n(&lifecycle, __ATOMIC_ACQUIRE);
+                if (word != 0 && (word & AICORE_LIFECYCLE_EXIT_BIT) == 0) {
+                    saw_start = true;
+                    image.completion_word.store(1U, std::memory_order_release);
+                }
+                if ((word & AICORE_LIFECYCLE_EXIT_BIT) != 0 && word != acked_exit) {
+                    for (uint32_t w = 0; w < kWorkers; ++w)
+                        __atomic_store_n(&runtime.get_workers()[w].retired_lifecycle, word, __ATOMIC_RELEASE);
+                    acked_exit = word;
+                }
+            });
+        EXPECT_FALSE(saw_start);
+        EXPECT_EQ(image.aicpu_timing[0].ready_publish_start_cycles, 0U);
+        EXPECT_EQ(image.aicpu_timing[0].ready_publish_end_cycles, 0U);
+        for (int32_t rc : rcs)
+            EXPECT_EQ(rc, -SIMPLER_ERROR_INVALID_ARGS);
+        EXPECT_NE(acked_exit, 0U);
+        for (uint32_t w = 0; w < kWorkers; ++w) {
+            EXPECT_EQ(runtime.get_teardown_gates()[w].post_close_release, acked_exit);
+            EXPECT_EQ(runtime.get_workers()[w].retired_lifecycle, 0U);
+            EXPECT_EQ(runtime.get_workers()[w].aicore_done, 0U);
+        }
+    }
+
+    // 3. A zero notification address after a valid slot clears preceding slot, prevents START, and retires cleanly.
+    {
+        image.init();
+        image.enable_completion_gate();
+        image.notify_slot_addrs[StaticCalendarMockImage::kNotifySlots - 1] = 0;
+        lifecycle = 0;
+        header().store(SIMPLER_ERROR_NONE);
+        runtime.publish_scheduler_bootstrap(
+            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            reinterpret_cast<uint64_t>(&lifecycle)
+        );
+        setup_workers();
+        bool saw_start = false;
+        uint32_t acked_exit = 0;
+        const auto rcs =
+            run_production_aicpu_execute_three_threads(runtime, reinterpret_cast<uint64_t>(&result_storage), [&] {
+                const uint32_t word = __atomic_load_n(&lifecycle, __ATOMIC_ACQUIRE);
+                if (word != 0 && (word & AICORE_LIFECYCLE_EXIT_BIT) == 0) {
+                    saw_start = true;
+                    image.completion_word.store(1U, std::memory_order_release);
+                }
+                if ((word & AICORE_LIFECYCLE_EXIT_BIT) != 0 && word != acked_exit) {
+                    for (uint32_t w = 0; w < kWorkers; ++w)
+                        __atomic_store_n(&runtime.get_workers()[w].retired_lifecycle, word, __ATOMIC_RELEASE);
+                    acked_exit = word;
+                }
+            });
+        EXPECT_FALSE(saw_start);
+        EXPECT_EQ(image.aicpu_timing[0].ready_publish_start_cycles, 0U);
+        EXPECT_EQ(image.aicpu_timing[0].ready_publish_end_cycles, 0U);
+        EXPECT_EQ(image.notify_values[StaticCalendarMockImage::kNotifySlots - 2], 0U);
+        for (int32_t rc : rcs)
+            EXPECT_EQ(rc, -SIMPLER_ERROR_INVALID_ARGS);
+        EXPECT_NE(acked_exit, 0U);
+        for (uint32_t w = 0; w < kWorkers; ++w) {
+            EXPECT_EQ(runtime.get_teardown_gates()[w].post_close_release, acked_exit);
+            EXPECT_EQ(runtime.get_workers()[w].retired_lifecycle, 0U);
+            EXPECT_EQ(runtime.get_workers()[w].aicore_done, 0U);
+        }
+    }
+}
+
 }  // namespace

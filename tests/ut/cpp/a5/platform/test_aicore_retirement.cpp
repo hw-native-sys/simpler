@@ -461,7 +461,7 @@ TEST(CalendarHandshakeRetirement, RetiresGroupWhenAllCoresMatchExpectedExitGener
     EXPECT_EQ(rc.load(std::memory_order_acquire), 0);
     for (size_t i = 0; i < targets.size(); ++i) {
         EXPECT_TRUE(released[i]);
-        EXPECT_EQ(__atomic_load_n(&controls[i].post_close_release, __ATOMIC_ACQUIRE), AICORE_POST_CLOSE_RELEASE);
+        EXPECT_EQ(__atomic_load_n(&controls[i].post_close_release, __ATOMIC_ACQUIRE), kExpectedExit);
     }
 }
 
@@ -479,9 +479,30 @@ TEST(CalendarHandshakeRetirement, DeadlineRejectsStaleGenerationsAndIsolatesSile
     EXPECT_TRUE(released[0]);
     EXPECT_FALSE(released[1]);
     EXPECT_FALSE(released[2]);
-    EXPECT_EQ(__atomic_load_n(&controls[0].post_close_release, __ATOMIC_ACQUIRE), AICORE_POST_CLOSE_RELEASE);
+    EXPECT_EQ(__atomic_load_n(&controls[0].post_close_release, __ATOMIC_ACQUIRE), kCurrentExit);
     EXPECT_EQ(__atomic_load_n(&controls[1].post_close_release, __ATOMIC_ACQUIRE), 0U);
     EXPECT_EQ(__atomic_load_n(&controls[2].post_close_release, __ATOMIC_ACQUIRE), 0U);
+}
+
+TEST(CalendarHandshakeRetirement, OverwritesPriorGenerationOnlyForAcknowledgedCores) {
+    constexpr uint32_t kPriorExit = 0x2U | AICORE_LIFECYCLE_EXIT_BIT;
+    constexpr uint32_t kNextExit = 0x4U | AICORE_LIFECYCLE_EXIT_BIT;
+    std::array<uint32_t, 3> acks{kNextExit, kPriorExit, 0U};
+    std::array<AicoreTeardownControl, 3> controls{};
+    for (auto &control : controls)
+        control.post_close_release = kPriorExit;
+    const std::array<AicoreHandshakeExitTarget, 3> targets{
+        {{&acks[0], &controls[0]}, {&acks[1], &controls[1]}, {&acks[2], &controls[2]}}
+    };
+    bool released[3]{true, true, true};
+
+    EXPECT_EQ(platform_retire_calendar_handshake_group(targets.data(), targets.size(), kNextExit, 0, released), -1);
+    EXPECT_TRUE(released[0]);
+    EXPECT_FALSE(released[1]);
+    EXPECT_FALSE(released[2]);
+    EXPECT_EQ(__atomic_load_n(&controls[0].post_close_release, __ATOMIC_ACQUIRE), kNextExit);
+    EXPECT_EQ(__atomic_load_n(&controls[1].post_close_release, __ATOMIC_ACQUIRE), kPriorExit);
+    EXPECT_EQ(__atomic_load_n(&controls[2].post_close_release, __ATOMIC_ACQUIRE), kPriorExit);
 }
 
 TEST(CalendarHandshakeRetirement, RejectsInvalidInputsAndInitializesReleasedBuffer) {
@@ -543,6 +564,6 @@ TEST(CalendarHandshakeRetirement, PollCallbackSwitchesDeadlineOnAbortAndIsolates
     EXPECT_EQ(state.last_remaining, 1u);
     EXPECT_TRUE(released[0]);
     EXPECT_FALSE(released[1]);
-    EXPECT_EQ(__atomic_load_n(&controls[0].post_close_release, __ATOMIC_ACQUIRE), AICORE_POST_CLOSE_RELEASE);
+    EXPECT_EQ(__atomic_load_n(&controls[0].post_close_release, __ATOMIC_ACQUIRE), kExpectedExit);
     EXPECT_EQ(__atomic_load_n(&controls[1].post_close_release, __ATOMIC_ACQUIRE), 0U);
 }

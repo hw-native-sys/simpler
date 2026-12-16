@@ -31,6 +31,7 @@
 #include "runtime.h"
 #include "scheduler/wire_types.h"
 #include "scheduler_timeout.h"
+#include "supervisor.h"
 
 // The register-layer tests exercise the real ACK, close, read-back, drain and
 // release sequence. This seam verifies that the HBG lifecycle passes the real
@@ -72,9 +73,25 @@ uint32_t register_writes = 0;
 int32_t dump_initializations = 0;
 std::vector<int> dump_flushes;
 std::vector<int> dump_closes;
+uint32_t physical_cores_count_override = 3;
 }  // namespace
 
-uint32_t platform_get_physical_cores_count() { return 3; }
+uint32_t platform_get_physical_cores_count() { return physical_cores_count_override; }
+
+uint32_t platform_cluster_from_core_id(uint32_t core_id, uint32_t launch_clusters) {
+    if (physical_cores_count_override > 3U) {
+        constexpr uint32_t kLanesPerDie = PLATFORM_AICORE_PER_DIE * PLATFORM_CORES_PER_BLOCKDIM;
+        if (core_id >= PLATFORM_NUM_DIES * kLanesPerDie) return UINT32_MAX;
+        const uint32_t local = core_id % kLanesPerDie;
+        const uint32_t cluster = local < PLATFORM_AICORE_PER_DIE ?
+                                     local :
+                                     (local - PLATFORM_AICORE_PER_DIE) / PLATFORM_AIV_CORES_PER_BLOCKDIM;
+        return (core_id / kLanesPerDie) * PLATFORM_AICORE_PER_DIE + cluster;
+    }
+    if (launch_clusters > PLATFORM_MAX_BLOCKDIM || core_id >= launch_clusters * PLATFORM_CORES_PER_BLOCKDIM)
+        return UINT32_MAX;
+    return core_id < launch_clusters ? core_id : (core_id - launch_clusters) / PLATFORM_AIV_CORES_PER_BLOCKDIM;
+}
 
 uint64_t platform_aicore_exit_deadline() { return std::numeric_limits<uint64_t>::max(); }
 
@@ -209,6 +226,7 @@ protected:
         pmu_registers.fill(0);
         register_reads = 0;
         register_writes = 0;
+        physical_cores_count_override = 3;
         set_platform_pmu_base(0);
         set_pmu_enabled(false);
     }
@@ -875,4 +893,681 @@ TEST(HandshakeReport, KernelWindowExcludesIdleCoresButRejectsIncompleteEndpoints
     EXPECT_FALSE(aicore_reduce_work_window(reports, 3, window, true));
     Handshake idle[2]{};
     EXPECT_FALSE(aicore_reduce_work_window(idle, 2, window, true));
+}
+
+TEST_F(HbgRetirementWiring, SkipsTeardownGateClearAcrossMonotonicRetiredCalendarLaunches) {
+    auto runtime = std::make_unique<Runtime>();
+    runtime->set_worker_count(3);
+    alignas(32) uint32_t notification = 1U;
+    runtime->dev.scheduler_bootstrap.lifecycle_notify_address = reinterpret_cast<uint64_t>(&notification);
+    AicoreLifecycle lifecycle;
+
+    ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 2, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+    for (int i = 0; i < 3; ++i) {
+        runtime->get_workers()[i].physical_core_id = static_cast<uint32_t>(i);
+        runtime->get_workers()[i].core_type = i == 0 ? CoreType::AIC : CoreType::AIV;
+        runtime->get_workers()[i].aicore_done = static_cast<uint32_t>(i + 1);
+    }
+    lifecycle.handshake_partition(runtime.get(), 0, 2);
+    lifecycle.handshake_partition(runtime.get(), 1, 2);
+    ASSERT_EQ(lifecycle.validate_discovery(), 0);
+    lifecycle.publish_lifecycle_start();
+    ASSERT_EQ(lifecycle.release_partition(runtime.get(), 0, true), 0);
+    ASSERT_EQ(lifecycle.release_partition(runtime.get(), 1, true), 0);
+    lifecycle.signal_shutdown_partition(0);
+    ASSERT_EQ(lifecycle.finish_shutdown_partition(0, runtime.get()), 0);
+    ASSERT_EQ(lifecycle.finish_shutdown_partition(1, runtime.get()), 0);
+    ASSERT_TRUE(lifecycle.cores_retired());
+    lifecycle.deinit();
+
+    constexpr uint32_t kSentinel = 0x55AA55AAU;
+    for (int i = 0; i < 3; ++i)
+        runtime->get_teardown_gates()[i].post_close_release = kSentinel;
+
+    ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 2, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+    for (int i = 0; i < 3; ++i)
+        runtime->get_workers()[i].aicore_done = static_cast<uint32_t>(i + 1);
+    lifecycle.handshake_partition(runtime.get(), 0, 2);
+    lifecycle.handshake_partition(runtime.get(), 1, 2);
+    for (int i = 0; i < 3; ++i)
+        EXPECT_EQ(runtime->get_teardown_gates()[i].post_close_release, kSentinel);
+
+    // Consecutive one-shot retire (even START without EXIT broadcast) and mixed
+    // supervisor <-> one-shot transitions also preserve monotonic gate skipping.
+    ASSERT_EQ(lifecycle.validate_discovery(), 0);
+    lifecycle.publish_lifecycle_start();
+    ASSERT_EQ(notification, 4U);
+    ASSERT_EQ(lifecycle.release_partition(runtime.get(), 0, true), 0);
+    ASSERT_EQ(lifecycle.release_partition(runtime.get(), 1, true), 0);
+    ASSERT_EQ(lifecycle.finish_shutdown_partition(0, runtime.get()), 0);
+    ASSERT_EQ(lifecycle.finish_shutdown_partition(1, runtime.get()), 0);
+    ASSERT_TRUE(lifecycle.cores_retired());
+    lifecycle.deinit();
+
+    constexpr uint32_t kOneshotSentinel = 0x66BB66BBU;
+    for (int i = 0; i < 3; ++i)
+        runtime->get_teardown_gates()[i].post_close_release = kOneshotSentinel;
+    ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 2, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+    for (int i = 0; i < 3; ++i)
+        runtime->get_workers()[i].aicore_done = static_cast<uint32_t>(i + 1);
+    lifecycle.handshake_partition(runtime.get(), 0, 2);
+    lifecycle.handshake_partition(runtime.get(), 1, 2);
+    for (int i = 0; i < 3; ++i)
+        EXPECT_EQ(runtime->get_teardown_gates()[i].post_close_release, kOneshotSentinel);
+
+    ASSERT_EQ(lifecycle.validate_discovery(), 0);
+    lifecycle.publish_lifecycle_start();
+    ASSERT_EQ(notification, 6U);
+    lifecycle.signal_shutdown_partition(0);
+    ASSERT_EQ(notification, 7U);
+    ASSERT_EQ(lifecycle.finish_shutdown_partition(0, runtime.get()), 0);
+    ASSERT_EQ(lifecycle.finish_shutdown_partition(1, runtime.get()), 0);
+    lifecycle.deinit();
+
+    constexpr uint32_t kMixedSentinel = 0x77CC77CCU;
+    for (int i = 0; i < 3; ++i)
+        runtime->get_teardown_gates()[i].post_close_release = kMixedSentinel;
+    ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 2, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+    for (int i = 0; i < 3; ++i)
+        runtime->get_workers()[i].aicore_done = static_cast<uint32_t>(i + 1);
+    lifecycle.handshake_partition(runtime.get(), 0, 2);
+    lifecycle.handshake_partition(runtime.get(), 1, 2);
+    for (int i = 0; i < 3; ++i)
+        EXPECT_EQ(runtime->get_teardown_gates()[i].post_close_release, kMixedSentinel);
+}
+
+TEST_F(HbgRetirementWiring, ClearsTeardownGatesOnWrapLeaseRuntimeChangeMutationFailureAndReset) {
+    auto run_complete = [](AicoreLifecycle &lc, Runtime *rt, int workers) {
+        rt->set_worker_count(workers);
+        if (lc.pre_handshake_init(rt, 1, reinterpret_cast<uint64_t>(kAddrs.data())) != 0) return false;
+        for (int i = 0; i < workers; ++i) {
+            rt->get_workers()[i].physical_core_id = static_cast<uint32_t>(i);
+            rt->get_workers()[i].core_type = i == 0 ? CoreType::AIC : CoreType::AIV;
+            rt->get_workers()[i].aicore_done = static_cast<uint32_t>(i + 1);
+        }
+        lc.handshake_partition(rt, 0, 1);
+        if (lc.validate_discovery() != 0) return false;
+        lc.publish_lifecycle_start();
+        if (lc.release_partition(rt, 0, true) != 0) return false;
+        lc.signal_shutdown_partition(0);
+        if (lc.finish_shutdown_partition(0, rt) != 0) return false;
+        lc.deinit();
+        return true;
+    };
+
+    const auto set_sentinels = [](Runtime *rt) {
+        for (int i = 0; i < 3; ++i)
+            rt->get_teardown_gates()[i].post_close_release = 0xCAFE0001U + i;
+    };
+    const auto expect_cleared = [](Runtime *rt, int count) {
+        for (int i = 0; i < count; ++i)
+            EXPECT_EQ(rt->get_teardown_gates()[i].post_close_release, 0u);
+    };
+
+    // 1. Wrap to lifecycle_start_ == 0 clears gates.
+    {
+        auto runtime = std::make_unique<Runtime>();
+        alignas(32) uint32_t notify = 0x7FFFFFFDU;
+        runtime->dev.scheduler_bootstrap.lifecycle_notify_address = reinterpret_cast<uint64_t>(&notify);
+        AicoreLifecycle lifecycle;
+        ASSERT_TRUE(run_complete(lifecycle, runtime.get(), 3));
+        ASSERT_EQ(notify, 0x7FFFFFFFU);
+        set_sentinels(runtime.get());
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        expect_cleared(runtime.get(), 3);
+    }
+
+    // 2. Changed lifecycle_notify_ address clears gates.
+    {
+        auto runtime = std::make_unique<Runtime>();
+        alignas(32) uint32_t notify_a = 1U;
+        alignas(32) uint32_t notify_b = 3U;
+        runtime->dev.scheduler_bootstrap.lifecycle_notify_address = reinterpret_cast<uint64_t>(&notify_a);
+        AicoreLifecycle lifecycle;
+        ASSERT_TRUE(run_complete(lifecycle, runtime.get(), 3));
+        runtime->dev.scheduler_bootstrap.lifecycle_notify_address = reinterpret_cast<uint64_t>(&notify_b);
+        set_sentinels(runtime.get());
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        expect_cleared(runtime.get(), 3);
+    }
+
+    // 3. Changed Runtime / teardown_gates pointer clears gates.
+    {
+        auto runtime_a = std::make_unique<Runtime>();
+        auto runtime_b = std::make_unique<Runtime>();
+        alignas(32) uint32_t notify = 1U;
+        runtime_a->dev.scheduler_bootstrap.lifecycle_notify_address = reinterpret_cast<uint64_t>(&notify);
+        runtime_b->dev.scheduler_bootstrap.lifecycle_notify_address = reinterpret_cast<uint64_t>(&notify);
+        runtime_b->set_worker_count(3);
+        AicoreLifecycle lifecycle;
+        ASSERT_TRUE(run_complete(lifecycle, runtime_a.get(), 3));
+        set_sentinels(runtime_b.get());
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime_b.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        expect_cleared(runtime_b.get(), 3);
+    }
+
+    // 4. Increased worker count clears gates.
+    {
+        auto runtime = std::make_unique<Runtime>();
+        alignas(32) uint32_t notify = 1U;
+        runtime->dev.scheduler_bootstrap.lifecycle_notify_address = reinterpret_cast<uint64_t>(&notify);
+        AicoreLifecycle lifecycle;
+        ASSERT_TRUE(run_complete(lifecycle, runtime.get(), 2));
+        set_sentinels(runtime.get());
+        runtime->set_worker_count(3);
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        expect_cleared(runtime.get(), 3);
+    }
+
+    // 5. External lifecycle slot mutation clears gates.
+    {
+        auto runtime = std::make_unique<Runtime>();
+        alignas(32) uint32_t notify = 1U;
+        runtime->dev.scheduler_bootstrap.lifecycle_notify_address = reinterpret_cast<uint64_t>(&notify);
+        AicoreLifecycle lifecycle;
+        ASSERT_TRUE(run_complete(lifecycle, runtime.get(), 3));
+        notify = 5U;
+        set_sentinels(runtime.get());
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        expect_cleared(runtime.get(), 3);
+    }
+
+    // 6. Unretired prior run (after publishing EXIT) clears gates.
+    {
+        auto runtime = std::make_unique<Runtime>();
+        alignas(32) uint32_t notify = 1U;
+        runtime->dev.scheduler_bootstrap.lifecycle_notify_address = reinterpret_cast<uint64_t>(&notify);
+        runtime->set_worker_count(3);
+        AicoreLifecycle lifecycle;
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        for (int i = 0; i < 3; ++i) {
+            runtime->get_workers()[i].physical_core_id = static_cast<uint32_t>(i);
+            runtime->get_workers()[i].core_type = i == 0 ? CoreType::AIC : CoreType::AIV;
+            runtime->get_workers()[i].aicore_done = static_cast<uint32_t>(i + 1);
+        }
+        lifecycle.handshake_partition(runtime.get(), 0, 1);
+        ASSERT_EQ(lifecycle.validate_discovery(), 0);
+        lifecycle.publish_lifecycle_start();
+        lifecycle.signal_shutdown_partition(0);
+        ASSERT_EQ(notify, 3U);
+        handshake_retirement_result = -1;
+        EXPECT_NE(lifecycle.finish_shutdown_partition(0, runtime.get()), 0);
+        handshake_retirement_result = 0;
+        EXPECT_FALSE(lifecycle.cores_retired());
+        lifecycle.deinit();
+        set_sentinels(runtime.get());
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        expect_cleared(runtime.get(), 3);
+    }
+
+    // 6b. Partial-ACK retirement after publishing EXIT also clears gates on the next run.
+    {
+        auto runtime = std::make_unique<Runtime>();
+        alignas(32) uint32_t notify = 1U;
+        runtime->dev.scheduler_bootstrap.lifecycle_notify_address = reinterpret_cast<uint64_t>(&notify);
+        runtime->set_worker_count(3);
+        AicoreLifecycle lifecycle;
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        for (int i = 0; i < 3; ++i) {
+            runtime->get_workers()[i].physical_core_id = static_cast<uint32_t>(i);
+            runtime->get_workers()[i].core_type = i == 0 ? CoreType::AIC : CoreType::AIV;
+            runtime->get_workers()[i].aicore_done = static_cast<uint32_t>(i + 1);
+        }
+        lifecycle.handshake_partition(runtime.get(), 0, 1);
+        ASSERT_EQ(lifecycle.validate_discovery(), 0);
+        lifecycle.publish_lifecycle_start();
+        lifecycle.signal_shutdown_partition(0);
+        ASSERT_EQ(notify, 3U);
+        handshake_retirement_result = -1;
+        handshake_released_despite_failure = &runtime->get_workers()[0].retired_lifecycle;
+        EXPECT_NE(lifecycle.finish_shutdown_partition(0, runtime.get()), 0);
+        handshake_retirement_result = 0;
+        handshake_released_despite_failure = nullptr;
+        EXPECT_EQ(AicoreLifecycleTestPeer::retired_cores(lifecycle), 1);
+        EXPECT_FALSE(lifecycle.cores_retired());
+        lifecycle.deinit();
+        set_sentinels(runtime.get());
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        expect_cleared(runtime.get(), 3);
+    }
+
+    // 7. Explicit reset_teardown_gate_history clears gates.
+    {
+        auto runtime = std::make_unique<Runtime>();
+        alignas(32) uint32_t notify = 1U;
+        runtime->dev.scheduler_bootstrap.lifecycle_notify_address = reinterpret_cast<uint64_t>(&notify);
+        AicoreLifecycle lifecycle;
+        ASSERT_TRUE(run_complete(lifecycle, runtime.get(), 3));
+        lifecycle.reset_teardown_gate_history();
+        set_sentinels(runtime.get());
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        expect_cleared(runtime.get(), 3);
+    }
+
+    // 8. Re-entering pre_handshake_init without an intervening retired deinit clears gates.
+    {
+        auto runtime = std::make_unique<Runtime>();
+        alignas(32) uint32_t notify = 1U;
+        runtime->dev.scheduler_bootstrap.lifecycle_notify_address = reinterpret_cast<uint64_t>(&notify);
+        AicoreLifecycle lifecycle;
+        ASSERT_TRUE(run_complete(lifecycle, runtime.get(), 3));
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        set_sentinels(runtime.get());
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        expect_cleared(runtime.get(), 3);
+    }
+
+    // 9. Changed or zero shared_state_generation clears gates even at the same notify/gate pointers.
+    {
+        auto runtime = std::make_unique<Runtime>();
+        alignas(32) uint32_t notify = 1U;
+        runtime->dev.scheduler_bootstrap.lifecycle_notify_address = reinterpret_cast<uint64_t>(&notify);
+        AicoreLifecycle lifecycle;
+        ASSERT_TRUE(run_complete(lifecycle, runtime.get(), 3));
+        runtime->dev.scheduler_bootstrap.shared_state_generation += 1U;
+        set_sentinels(runtime.get());
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        expect_cleared(runtime.get(), 3);
+
+        ASSERT_TRUE(run_complete(lifecycle, runtime.get(), 3));
+        runtime->dev.scheduler_bootstrap.shared_state_generation = 0;
+        set_sentinels(runtime.get());
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        expect_cleared(runtime.get(), 3);
+    }
+
+    auto run_oneshot_complete = [](AicoreLifecycle &lc, Runtime *rt, int workers) {
+        rt->set_worker_count(workers);
+        if (lc.pre_handshake_init(rt, 1, reinterpret_cast<uint64_t>(kAddrs.data())) != 0) return false;
+        for (int i = 0; i < workers; ++i) {
+            rt->get_workers()[i].physical_core_id = static_cast<uint32_t>(i);
+            rt->get_workers()[i].core_type = i == 0 ? CoreType::AIC : CoreType::AIV;
+            rt->get_workers()[i].aicore_done = static_cast<uint32_t>(i + 1);
+        }
+        lc.handshake_partition(rt, 0, 1);
+        if (lc.validate_discovery() != 0) return false;
+        lc.publish_lifecycle_start();
+        if (lc.release_partition(rt, 0, true) != 0) return false;
+        if (lc.finish_shutdown_partition(0, rt) != 0) return false;
+        lc.deinit();
+        return true;
+    };
+
+    // 10. Consecutive oneshot runs skip gates, and oneshot wrap (0x7FFFFFFDU -> 0x7FFFFFFEU -> 0) clears gates.
+    {
+        auto runtime = std::make_unique<Runtime>();
+        alignas(32) uint32_t notify = 0x7FFFFFFBU;
+        runtime->dev.scheduler_bootstrap.lifecycle_notify_address = reinterpret_cast<uint64_t>(&notify);
+        AicoreLifecycle lifecycle;
+        ASSERT_TRUE(run_oneshot_complete(lifecycle, runtime.get(), 3));
+        ASSERT_EQ(notify, 0x7FFFFFFCU);
+        set_sentinels(runtime.get());
+        ASSERT_TRUE(run_oneshot_complete(lifecycle, runtime.get(), 3));
+        EXPECT_EQ(notify, 0x7FFFFFFEU);
+        for (int i = 0; i < 3; ++i)
+            EXPECT_EQ(runtime->get_teardown_gates()[i].post_close_release, 0xCAFE0001U + i);
+
+        set_sentinels(runtime.get());
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        expect_cleared(runtime.get(), 3);
+    }
+
+    // 11. External mutation after oneshot (leaving odd EXIT when last_expected_prior_ was even START) clears gates.
+    {
+        auto runtime = std::make_unique<Runtime>();
+        alignas(32) uint32_t notify = 1U;
+        runtime->dev.scheduler_bootstrap.lifecycle_notify_address = reinterpret_cast<uint64_t>(&notify);
+        AicoreLifecycle lifecycle;
+        ASSERT_TRUE(run_oneshot_complete(lifecycle, runtime.get(), 3));
+        ASSERT_EQ(notify, 2U);
+        notify = 3U;
+        set_sentinels(runtime.get());
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        expect_cleared(runtime.get(), 3);
+    }
+
+    // 12. Synthetic run retiring without publish_lifecycle_start or signal_shutdown_partition resets history.
+    {
+        auto runtime = std::make_unique<Runtime>();
+        alignas(32) uint32_t notify = 1U;
+        runtime->dev.scheduler_bootstrap.lifecycle_notify_address = reinterpret_cast<uint64_t>(&notify);
+        runtime->set_worker_count(3);
+        AicoreLifecycle lifecycle;
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        for (int i = 0; i < 3; ++i) {
+            runtime->get_workers()[i].physical_core_id = static_cast<uint32_t>(i);
+            runtime->get_workers()[i].core_type = i == 0 ? CoreType::AIC : CoreType::AIV;
+            runtime->get_workers()[i].aicore_done = static_cast<uint32_t>(i + 1);
+        }
+        lifecycle.handshake_partition(runtime.get(), 0, 1);
+        ASSERT_EQ(lifecycle.validate_discovery(), 0);
+        ASSERT_EQ(lifecycle.finish_shutdown_partition(0, runtime.get()), 0);
+        ASSERT_TRUE(lifecycle.cores_retired());
+        lifecycle.deinit();
+        set_sentinels(runtime.get());
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        expect_cleared(runtime.get(), 3);
+    }
+}
+
+TEST_F(HbgRetirementWiring, FastPathValidateDiscoveryAndTopologyFallbackCases) {
+    // 1. Multi-thread fast path with valid physical cores.
+    {
+        auto runtime = std::make_unique<Runtime>();
+        runtime->set_worker_count(3);
+        AicoreLifecycle lifecycle;
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 2, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        for (int i = 0; i < 3; ++i) {
+            runtime->get_workers()[i].physical_core_id = static_cast<uint32_t>(i);
+            runtime->get_workers()[i].core_type = i == 0 ? CoreType::AIC : CoreType::AIV;
+            runtime->get_workers()[i].aicore_done = static_cast<uint32_t>(i + 1);
+        }
+        std::thread peer([&] {
+            lifecycle.handshake_partition(runtime.get(), 1, 2);
+        });
+        lifecycle.handshake_partition(runtime.get(), 0, 2);
+        peer.join();
+        EXPECT_EQ(lifecycle.validate_discovery(), 0);
+        EXPECT_TRUE(lifecycle.has_valid_topology_summary());
+    }
+
+    // 1b. Multiple fused-off zero slots in regs[] do not break injectivity fast path.
+    {
+        auto runtime = std::make_unique<Runtime>();
+        runtime->set_worker_count(1);
+        const std::array<uint64_t, 3> sparse_regs{kAddrs[0], 0, 0};
+        AicoreLifecycle lifecycle;
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(sparse_regs.data())), 0);
+        runtime->get_workers()[0].physical_core_id = 0;
+        runtime->get_workers()[0].core_type = CoreType::AIC;
+        runtime->get_workers()[0].aicore_done = 1;
+        lifecycle.handshake_partition(runtime.get(), 0, 1);
+        EXPECT_EQ(lifecycle.validate_discovery(), 0);
+    }
+
+    // 2. Cross-thread duplicate physical_core_id falls back and rejects duplicate owner.
+    {
+        auto runtime = std::make_unique<Runtime>();
+        runtime->set_worker_count(3);
+        AicoreLifecycle lifecycle;
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 2, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+        const std::array<uint32_t, 3> dup_ids{0, 1, 0};
+        for (int i = 0; i < 3; ++i) {
+            runtime->get_workers()[i].physical_core_id = dup_ids[i];
+            runtime->get_workers()[i].core_type = i == 0 ? CoreType::AIC : CoreType::AIV;
+            runtime->get_workers()[i].aicore_done = static_cast<uint32_t>(i + 1);
+        }
+        std::thread peer([&] {
+            lifecycle.handshake_partition(runtime.get(), 1, 2);
+        });
+        lifecycle.handshake_partition(runtime.get(), 0, 2);
+        peer.join();
+        EXPECT_EQ(lifecycle.validate_discovery(), -SIMPLER_ERROR_INVALID_ARGS);
+        EXPECT_TRUE(lifecycle.core_reported(0));
+        EXPECT_TRUE(lifecycle.core_reported(1));
+        EXPECT_FALSE(lifecycle.core_reported(2));
+        EXPECT_FALSE(lifecycle.has_valid_topology_summary());
+    }
+
+    // 3. Duplicate non-zero entries in regs[] force fallback and reject duplicate window.
+    {
+        auto runtime = std::make_unique<Runtime>();
+        runtime->set_worker_count(3);
+        const std::array<uint64_t, 3> aliased_regs{kAddrs[0], kAddrs[0], kAddrs[2]};
+        AicoreLifecycle lifecycle;
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 2, reinterpret_cast<uint64_t>(aliased_regs.data())), 0);
+        for (int i = 0; i < 3; ++i) {
+            runtime->get_workers()[i].physical_core_id = static_cast<uint32_t>(i);
+            runtime->get_workers()[i].core_type = i == 0 ? CoreType::AIC : CoreType::AIV;
+            runtime->get_workers()[i].aicore_done = static_cast<uint32_t>(i + 1);
+        }
+        std::thread peer([&] {
+            lifecycle.handshake_partition(runtime.get(), 1, 2);
+        });
+        lifecycle.handshake_partition(runtime.get(), 0, 2);
+        peer.join();
+        EXPECT_EQ(lifecycle.validate_discovery(), -SIMPLER_ERROR_INVALID_ARGS);
+        EXPECT_TRUE(lifecycle.core_reported(0));
+        EXPECT_FALSE(lifecycle.core_reported(1));
+        EXPECT_TRUE(lifecycle.core_reported(2));
+    }
+}
+
+TEST_F(HbgRetirementWiring, HighIdMultiWaveDiscoveryAndPostHandshakeTopologyReduction) {
+    physical_cores_count_override = DAV_3510::PLATFORM_MAX_PHYSICAL_CORES * PLATFORM_CORES_PER_BLOCKDIM;
+    ASSERT_EQ(physical_cores_count_override, 108U);
+    constexpr uint32_t kLanesPerDie = PLATFORM_AICORE_PER_DIE * PLATFORM_CORES_PER_BLOCKDIM;
+    ASSERT_EQ(kLanesPerDie, 54U);
+
+    // 1. Multi-wave discovery spanning dies 0 and 1 (IDs 0, 63, 64, 107) + summary consumption.
+    {
+        constexpr uint32_t kWorkers = 12;
+        struct ControlImage {
+            simpler::percounter::PercounterControl control{};
+            simpler::percounter::CalendarRangeHeader calendar{};
+            simpler::percounter::CalendarLane lanes[kWorkers]{};
+            uint64_t notify_slot{0};
+            uint32_t notify_value{1};
+            uint32_t lifecycle_word{0};
+        } image{};
+        alignas(64) std::array<uint64_t, 108> full_regs{};
+        for (size_t i = 0; i < full_regs.size(); ++i)
+            full_regs[i] = 0x100000ULL + i * 0x1000ULL;
+
+        // Launch 4 clusters (12 workers): clusters die0={0}, die1={9, 10, 17}
+        // covering physical IDs 0, 63, 64, 71 (AIC) and 18, 19, 90, 91, 92, 93, 106, 107 (AIV).
+        const std::array<uint32_t, kWorkers> phys_ids{0, 63, 64, 71, 18, 19, 90, 91, 92, 93, 106, 107};
+        const size_t cal = offsetof(ControlImage, calendar);
+        image.control.image_bytes = static_cast<uint32_t>(offsetof(ControlImage, notify_value));
+        image.control.calendar_offset = cal;
+        image.calendar.worker_count = kWorkers;
+        image.calendar.lanes_offset = static_cast<uint32_t>(offsetof(ControlImage, lanes) - cal);
+        image.calendar.source_bytes = static_cast<uint32_t>(offsetof(ControlImage, notify_value) - cal);
+        image.calendar.execution_bytes = image.calendar.source_bytes;
+        image.calendar.notify_slots_offset = static_cast<uint32_t>(offsetof(ControlImage, notify_slot) - cal);
+        image.calendar.notify_slots_count = 1;
+        image.notify_slot = reinterpret_cast<uint64_t>(&image.notify_value);
+
+        auto runtime = std::make_unique<Runtime>();
+        runtime->set_worker_count(kWorkers);
+        runtime->publish_scheduler_bootstrap(
+            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+            reinterpret_cast<uint64_t>(&image.lifecycle_word)
+        );
+
+        AicoreLifecycle lifecycle;
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 4, reinterpret_cast<uint64_t>(full_regs.data())), 0);
+        // Only the even workers have valid identities when polling starts.
+        for (uint32_t i = 0; i < kWorkers; ++i) {
+            auto &report = runtime->get_workers()[i];
+            if ((i & 1U) != 0U) {
+                report.physical_core_id = UINT32_MAX;
+                report.core_type = i < 4 ? CoreType::AIV : CoreType::AIC;
+                continue;
+            }
+            report.physical_core_id = phys_ids[i];
+            report.core_type = i < 4 ? CoreType::AIC : CoreType::AIV;
+            __atomic_store_n(&report.aicore_done, i + 1U, __ATOMIC_RELEASE);
+        }
+        struct WaveState {
+            const std::array<uint32_t, kWorkers> &ids;
+            std::atomic<uint32_t> idle_mask{0};
+        } wave_state{phys_ids};
+        const auto on_idle = [](void *ctx, Runtime *rt, int32_t tidx, int32_t) -> bool {
+            auto *state = static_cast<WaveState *>(ctx);
+            const uint32_t bit = uint32_t{1} << tidx;
+            const uint32_t prior = state->idle_mask.fetch_or(bit, std::memory_order_acq_rel);
+            if (prior == 0xFU || (prior | bit) != 0xFU) return false;
+            // The last partition publishes each second-wave identity before its ready marker.
+            for (uint32_t i = 1; i < kWorkers; i += 2) {
+                auto &report = rt->get_workers()[i];
+                report.physical_core_id = state->ids[i];
+                report.core_type = i < 4 ? CoreType::AIC : CoreType::AIV;
+                __atomic_store_n(&report.aicore_done, i + 1U, __ATOMIC_RELEASE);
+            }
+            return true;
+        };
+        std::vector<std::thread> peers;
+        for (int32_t t = 1; t < 4; ++t) {
+            peers.emplace_back([&, t] {
+                lifecycle.handshake_partition(runtime.get(), t, 4, on_idle, &wave_state);
+            });
+        }
+        lifecycle.handshake_partition(runtime.get(), 0, 4, on_idle, &wave_state);
+        for (auto &p : peers)
+            p.join();
+        EXPECT_EQ(wave_state.idle_mask.load(std::memory_order_acquire), 0xFU);
+        for (uint32_t i = 0; i < kWorkers; ++i) {
+            EXPECT_EQ(lifecycle.physical_core_id(i), phys_ids[i]) << "worker=" << i;
+            EXPECT_EQ(lifecycle.core_type(i), i < 4 ? CoreType::AIC : CoreType::AIV) << "worker=" << i;
+        }
+
+        ASSERT_EQ(lifecycle.validate_discovery(), 0);
+        ASSERT_TRUE(lifecycle.has_valid_topology_summary());
+        ASSERT_EQ(simpler::percounter::percounter_post_handshake_init(runtime.get(), lifecycle, 1000), 0);
+        EXPECT_EQ(image.control.cluster_count, 4U);
+        // Expected replicas: die 0 active={0} -> upper={}, replica=0;
+        // die 1 active={9,10,17} (popcount=3) -> strips (3+1)/2=2 LSBs -> upper={17}: 9->2, 10->2, 17->3.
+        const std::array<uint8_t, kWorkers> expected_replicas{0, 2, 2, 3, 0, 0, 2, 2, 2, 2, 3, 3};
+        for (uint32_t i = 0; i < kWorkers; ++i)
+            EXPECT_EQ(image.control.dispatch_replica_by_worker[i], expected_replicas[i]) << "worker=" << i;
+    }
+
+    // 2. Empty partition when aicpu_thread_num > core_count still populates valid summary & consumes it.
+    {
+        constexpr uint32_t kSmallWorkers = 3;
+        struct SmallControlImage {
+            simpler::percounter::PercounterControl control{};
+            simpler::percounter::CalendarRangeHeader calendar{};
+            simpler::percounter::CalendarLane lanes[kSmallWorkers]{};
+            uint64_t notify_slot{0};
+            uint32_t notify_value{1};
+            uint32_t lifecycle_word{0};
+        } small_image{};
+        const size_t cal = offsetof(SmallControlImage, calendar);
+        small_image.control.image_bytes = static_cast<uint32_t>(offsetof(SmallControlImage, notify_value));
+        small_image.control.calendar_offset = cal;
+        small_image.calendar.worker_count = kSmallWorkers;
+        small_image.calendar.lanes_offset = static_cast<uint32_t>(offsetof(SmallControlImage, lanes) - cal);
+        small_image.calendar.source_bytes = static_cast<uint32_t>(offsetof(SmallControlImage, notify_value) - cal);
+        small_image.calendar.execution_bytes = small_image.calendar.source_bytes;
+        small_image.calendar.notify_slots_offset =
+            static_cast<uint32_t>(offsetof(SmallControlImage, notify_slot) - cal);
+        small_image.calendar.notify_slots_count = 1;
+        small_image.notify_slot = reinterpret_cast<uint64_t>(&small_image.notify_value);
+
+        auto runtime = std::make_unique<Runtime>();
+        runtime->set_worker_count(kSmallWorkers);
+        runtime->publish_scheduler_bootstrap(
+            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&small_image.control),
+            reinterpret_cast<uint64_t>(&small_image.lifecycle_word)
+        );
+        std::array<uint64_t, 108> regs{};
+        for (size_t i = 0; i < regs.size(); ++i)
+            regs[i] = 0x200000ULL + i * 0x1000ULL;
+        AicoreLifecycle lifecycle;
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 4, reinterpret_cast<uint64_t>(regs.data())), 0);
+        const std::array<uint32_t, kSmallWorkers> small_ids{0, 18, 19};
+        for (uint32_t i = 0; i < kSmallWorkers; ++i) {
+            runtime->get_workers()[i].physical_core_id = small_ids[i];
+            runtime->get_workers()[i].core_type = i == 0 ? CoreType::AIC : CoreType::AIV;
+            __atomic_store_n(&runtime->get_workers()[i].aicore_done, i + 1U, __ATOMIC_RELEASE);
+        }
+        for (int32_t t = 0; t < 4; ++t)
+            lifecycle.handshake_partition(runtime.get(), t, 4);
+        EXPECT_EQ(lifecycle.validate_discovery(), 0);
+        EXPECT_TRUE(lifecycle.has_valid_topology_summary());
+        ASSERT_EQ(simpler::percounter::percounter_post_handshake_init(runtime.get(), lifecycle, 1000), 0);
+        EXPECT_EQ(small_image.control.cluster_count, 1U);
+        for (uint32_t w = 0; w < kSmallWorkers; ++w)
+            EXPECT_EQ(small_image.control.dispatch_replica_by_worker[w], 0U);
+    }
+
+    // 3. Cross-partition duplicate high physical ID (>= 64, specifically 64) triggers upper-mask rejection.
+    {
+        auto runtime = std::make_unique<Runtime>();
+        runtime->set_worker_count(4);
+        std::array<uint64_t, 108> regs{};
+        for (size_t i = 0; i < regs.size(); ++i)
+            regs[i] = 0x300000ULL + i * 0x1000ULL;
+        AicoreLifecycle lifecycle;
+        ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 2, reinterpret_cast<uint64_t>(regs.data())), 0);
+        const std::array<uint32_t, 4> dup_hi_ids{64, 18, 64, 107};
+        for (int i = 0; i < 4; ++i) {
+            runtime->get_workers()[i].physical_core_id = dup_hi_ids[i];
+            runtime->get_workers()[i].core_type = i == 0 ? CoreType::AIC : CoreType::AIV;
+            runtime->get_workers()[i].aicore_done = static_cast<uint32_t>(i + 1);
+        }
+        std::thread peer([&] {
+            lifecycle.handshake_partition(runtime.get(), 1, 2);
+        });
+        lifecycle.handshake_partition(runtime.get(), 0, 2);
+        peer.join();
+        EXPECT_EQ(lifecycle.validate_discovery(), -SIMPLER_ERROR_INVALID_ARGS);
+        EXPECT_TRUE(lifecycle.core_reported(0));
+        EXPECT_FALSE(lifecycle.core_reported(2));
+        EXPECT_FALSE(lifecycle.has_valid_topology_summary());
+    }
+}
+
+TEST_F(HbgRetirementWiring, SubCapacitySimulationRegisterTableLeavesTrailingZeroes) {
+    // Model an a5sim launch with fewer workers than A5's 108 physical cores
+    // (8 clusters x 3 cores = 24), where the full 108-slot regs[] table is
+    // heap-allocated and zero-padded beyond the active worker entries.
+    physical_cores_count_override = DAV_3510::PLATFORM_MAX_PHYSICAL_CORES * PLATFORM_CORES_PER_BLOCKDIM;
+    ASSERT_EQ(physical_cores_count_override, 108U);
+    constexpr uint32_t kWorkers = 24;
+
+    struct SubCapControlImage {
+        simpler::percounter::PercounterControl control{};
+        simpler::percounter::CalendarRangeHeader calendar{};
+        simpler::percounter::CalendarLane lanes[kWorkers]{};
+        uint64_t notify_slot{0};
+        uint32_t notify_value{1};
+        uint32_t lifecycle_word{0};
+    } image{};
+    const size_t cal = offsetof(SubCapControlImage, calendar);
+    image.control.image_bytes = static_cast<uint32_t>(offsetof(SubCapControlImage, notify_value));
+    image.control.calendar_offset = cal;
+    image.calendar.worker_count = kWorkers;
+    image.calendar.lanes_offset = static_cast<uint32_t>(offsetof(SubCapControlImage, lanes) - cal);
+    image.calendar.source_bytes = static_cast<uint32_t>(offsetof(SubCapControlImage, notify_value) - cal);
+    image.calendar.execution_bytes = image.calendar.source_bytes;
+    image.calendar.notify_slots_offset = static_cast<uint32_t>(offsetof(SubCapControlImage, notify_slot) - cal);
+    image.calendar.notify_slots_count = 1;
+    image.notify_slot = reinterpret_cast<uint64_t>(&image.notify_value);
+
+    std::vector<uint64_t> regs(physical_cores_count_override, 0ULL);
+    for (uint32_t i = 0; i < kWorkers; ++i)
+        regs[i] = 0x500000ULL + static_cast<uint64_t>(i) * 0x1000ULL;
+
+    auto runtime = std::make_unique<Runtime>();
+    runtime->set_worker_count(kWorkers);
+    runtime->publish_scheduler_bootstrap(
+        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&image.control),
+        reinterpret_cast<uint64_t>(&image.lifecycle_word)
+    );
+
+    AicoreLifecycle lifecycle;
+    ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 4, reinterpret_cast<uint64_t>(regs.data())), 0);
+    for (uint32_t i = 0; i < kWorkers; ++i) {
+        auto &report = runtime->get_workers()[i];
+        report.physical_core_id = i;
+        report.core_type = (i % 3 == 0) ? CoreType::AIC : CoreType::AIV;
+        __atomic_store_n(&report.aicore_done, i + 1U, __ATOMIC_RELEASE);
+    }
+
+    std::vector<std::thread> peers;
+    for (int32_t t = 1; t < 4; ++t) {
+        peers.emplace_back([&, t] {
+            lifecycle.handshake_partition(runtime.get(), t, 4);
+        });
+    }
+    lifecycle.handshake_partition(runtime.get(), 0, 4);
+    for (auto &p : peers)
+        p.join();
+
+    ASSERT_EQ(lifecycle.validate_discovery(), 0);
+    EXPECT_TRUE(lifecycle.has_valid_topology_summary());
+    ASSERT_EQ(simpler::percounter::percounter_post_handshake_init(runtime.get(), lifecycle, 1000), 0);
 }

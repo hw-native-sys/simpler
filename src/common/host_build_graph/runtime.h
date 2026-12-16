@@ -182,8 +182,8 @@ aicore_reduce_work_window(const Handshake *reports, int count, AicoreWorkWindow 
  * A5 publishes the calendar mode and its shared control block. WSE publishes
  * the resident mode and the base of its worker-context array.
  *
- * A2/A3 leaves the unused storage zero. The dedicated cache line lets AICore
- * acquire these words without fetching fields another tier writes.
+ * A2/A3 ignores the allocation generation. The dedicated cache line lets
+ * AICore acquire these words without fetching fields another tier writes.
  */
 struct alignas(64) SchedulerBootstrapInputs {
     volatile uint32_t runtime_mode;         // SCHEDULER_RUNTIME_MODE_*; 0 before publication
@@ -191,6 +191,7 @@ struct alignas(64) SchedulerBootstrapInputs {
     volatile uint64_t worker_context_base;  // A5 calendar control or WSE worker contexts
     uint64_t lifecycle_notify_address;      // A5 calendar SoC SRAM START/EXIT broadcast
     uint64_t rejected_exit_address;         // Launch-cleared per-worker slots for rejected discovery
+    uint64_t shared_state_generation;       // Host-assigned ID per RuntimeSharedState allocation
 };
 
 static_assert(sizeof(SchedulerBootstrapInputs) == 64);

@@ -256,6 +256,7 @@ def kernel_symbol_runtime(tmp_path_factory):
         reported_sets=2,
         shared_storage=False,
         comm_admission=False,
+        calendar_host_contract=None,
     ):
         nonlocal next_library_id
         key = (
@@ -275,6 +276,7 @@ def kernel_symbol_runtime(tmp_path_factory):
             progress,
             shared_storage,
             comm_admission,
+            calendar_host_contract,
         )
         # Fault scripts retain their consumed failure budget in the loaded DSO.
         if finalize_failures == 0 and not init_gate and key in cache:
@@ -402,6 +404,12 @@ def kernel_symbol_runtime(tmp_path_factory):
                 f"    return {supported};\n"
                 "}\n"
                 if "simpler_kernel_mode_supported" not in missing
+                else ""
+            )
+            + (
+                f'extern "C" uint32_t simpler_a5_calendar_host_contract_version(void) {{\n'
+                f"    return {int(calendar_host_contract)}U;\n}}\n"
+                if calendar_host_contract is not None
                 else ""
             ),
             encoding="utf-8",
@@ -2294,6 +2302,161 @@ class TestWorkerNativeChip:
                 0,
             )
         ]
+
+    def test_shared_initializer_forwards_calendar_host_contract_when_present(self, monkeypatch):
+        import simpler.task_interface as task_module  # noqa: PLC0415
+
+        from simpler_setup.runtime_builder import RuntimeBinaries  # noqa: PLC0415
+
+        calls = []
+        fake = SimpleNamespace(init=lambda *args, **kwargs: calls.append((args, kwargs)))
+        monkeypatch.setattr(task_module, "_initialize_host_log", lambda *_: None)
+
+        bins_without_contract = RuntimeBinaries(
+            host_path=Path("host.so"),
+            aicpu_path=Path("cpu.so"),
+            aicore_path=Path("core.o"),
+        )
+        task_module._initialize_chip_runtime(fake, 0, bins_without_contract)
+        assert calls[-1][1] == {}
+
+        bins_with_contract = RuntimeBinaries(
+            host_path=Path("host.so"),
+            aicpu_path=Path("cpu.so"),
+            aicore_path=Path("core.o"),
+            a5_calendar_host_contract_version=1,
+        )
+        task_module._initialize_chip_runtime(fake, 0, bins_with_contract)
+        assert calls[-1][1] == {"required_a5_calendar_host_contract": 1}
+
+    def test_in_place_calendar_upgrade_rejects_stale_loaded_host_and_succeeds_fresh_process(
+        self, tmp_path, kernel_symbol_runtime
+    ):
+        from dataclasses import replace  # noqa: PLC0415
+
+        import simpler.task_interface as task_module  # noqa: PLC0415
+
+        from simpler_setup.runtime_builder import (  # noqa: PLC0415
+            RuntimeBinaries,
+            RuntimeBuilder,
+            _binary_digest,
+            _write_calendar_manifest,
+        )
+        from simpler_setup.runtime_compiler import place_binary  # noqa: PLC0415
+
+        mismatch_log = tmp_path / "mismatch_lifecycle.log"
+        legacy_host = kernel_symbol_runtime()
+        upgraded_host = kernel_symbol_runtime(calendar_host_contract=1)
+        mismatched_host = kernel_symbol_runtime(calendar_host_contract=2, lifecycle_log=mismatch_log)
+
+        lib_dir = tmp_path / "lib"
+        rt_dir = lib_dir / "a5" / "sim" / "host_build_graph"
+        rt_dir.mkdir(parents=True)
+        sim_ctx_src = tmp_path / "sim_ctx.cpp"
+        sim_ctx_src.write_text(
+            "struct SimplerHostLogState;\n"
+            'extern "C" int simpler_host_log_bind_state(SimplerHostLogState *) { return 0; }\n',
+            encoding="utf-8",
+        )
+        compiler = shutil.which("c++") or shutil.which("g++")
+        assert compiler is not None
+        sim_ctx_so = lib_dir / "libcpu_sim_context.so"
+        subprocess.run(
+            [compiler, "-std=c++17", "-shared", "-fPIC", str(sim_ctx_src), "-o", str(sim_ctx_so)],
+            check=True,
+        )
+
+        host_dest = rt_dir / "libhost_runtime.so"
+        aicpu_dest = rt_dir / "libaicpu_kernel.so"
+        aicore_dest = rt_dir / "libaicore_kernel.so"
+        shutil.copy2(legacy_host, host_dest)
+        aicpu_dest.write_bytes(b"aicpu-v0")
+        aicore_dest.write_bytes(b"aicore-v0")
+
+        legacy_bins = RuntimeBinaries(
+            host_path=host_dest,
+            aicpu_path=aicpu_dest,
+            aicore_path=aicore_dest,
+            sim_context_path=sim_ctx_so,
+        )
+        legacy_worker = _ChipWorker()
+        task_module._initialize_chip_runtime(legacy_worker, 0, legacy_bins)
+        try:
+            observer = ctypes.CDLL(str(host_dest))
+            baseline_inits = observer.test_program_inits()
+
+            # Upgrade the directory in place while the legacy handle stays mapped.
+            place_binary(upgraded_host, host_dest)
+            aicpu_dest.write_bytes(b"aicpu-v1")
+            aicore_dest.write_bytes(b"aicore-v1")
+            _write_calendar_manifest(
+                rt_dir / "calendar.sha256",
+                {
+                    "host": _binary_digest(host_dest),
+                    "aicpu": _binary_digest(aicpu_dest),
+                    "aicore": _binary_digest(aicore_dest),
+                },
+            )
+
+            builder = RuntimeBuilder("a5sim")
+            builder._LIB_DIR = lib_dir
+            upgraded_bins = builder.get_binaries("host_build_graph", build=False)
+            assert upgraded_bins.a5_calendar_host_contract_version == 1
+
+            stale_worker = _ChipWorker()
+            with pytest.raises(RuntimeError, match="A5 Calendar host contract"):
+                task_module._initialize_chip_runtime(stale_worker, 0, upgraded_bins)
+            assert not stale_worker.initialized
+            assert observer.test_program_inits() == baseline_inits
+
+            mismatched_dest = tmp_path / "mismatched_host.so"
+            shutil.copy2(mismatched_host, mismatched_dest)
+            mismatched_worker = _ChipWorker()
+            try:
+                with pytest.raises(RuntimeError, match="A5 Calendar host contract"):
+                    task_module._initialize_chip_runtime(
+                        mismatched_worker, 0, replace(upgraded_bins, host_path=mismatched_dest)
+                    )
+                assert not mismatched_worker.initialized
+                assert mismatch_log.read_text(encoding="utf-8").splitlines() == ["runtime-unloaded"]
+
+                valid_dest = tmp_path / "valid_upgraded_host.so"
+                shutil.copy2(upgraded_host, valid_dest)
+                task_module._initialize_chip_runtime(mismatched_worker, 0, replace(upgraded_bins, host_path=valid_dest))
+                assert mismatched_worker.initialized
+            finally:
+                if mismatched_worker.initialized:
+                    mismatched_worker.finalize()
+        finally:
+            legacy_worker.finalize()
+
+        # A fresh process loading the upgraded directory sees no prior mapping and succeeds.
+        program = """
+import sys
+import simpler.task_interface as task_module
+from _task_interface import _ChipWorker
+from pathlib import Path
+from simpler_setup.runtime_builder import RuntimeBuilder
+
+builder = RuntimeBuilder("a5sim")
+builder._LIB_DIR = Path(sys.argv[1])
+bins = builder.get_binaries("host_build_graph", build=False)
+assert bins.a5_calendar_host_contract_version == 1
+worker = _ChipWorker()
+task_module._initialize_chip_runtime(worker, 0, bins)
+try:
+    assert worker.initialized
+finally:
+    worker.finalize()
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", program, str(lib_dir)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
 
 
 class TestPublicWorkerBorrowed:

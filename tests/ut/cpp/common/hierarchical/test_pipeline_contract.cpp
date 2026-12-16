@@ -25,7 +25,7 @@ namespace {
 // parameters belong at the end to preserve the order these callers use.
 using ExpectedChipWorkerInit = void (ChipWorker::*)(
     const std::string &, const std::string &, const std::string &, const std::string &, int, const RuntimeEnv *, bool,
-    const std::string &, const std::string &, bool, uint64_t, bool, uint32_t, std::optional<uint64_t>, bool
+    const std::string &, const std::string &, bool, uint64_t, bool, uint32_t, std::optional<uint64_t>, bool, uint32_t
 );
 static_assert(
     std::is_same_v<decltype(&ChipWorker::init), ExpectedChipWorkerInit>,

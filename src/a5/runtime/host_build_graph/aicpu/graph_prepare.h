@@ -45,8 +45,9 @@ inline const uint64_t *percounter_calendar_slots(const CalendarRangeHeader &cale
 }
 
 inline bool percounter_reset_calendar_notifications_partition(
-    const CalendarRangeHeader &calendar, int32_t thread, int32_t threads
+    const CalendarRangeHeader &calendar, int32_t thread, int32_t threads, bool *wrote_any = nullptr
 ) {
+    if (wrote_any != nullptr) *wrote_any = false;
     if (thread < 0 || threads <= 0 || thread >= threads) return false;
     const uint32_t total = calendar.notify_slots_count;
     const uint32_t lo =
@@ -59,6 +60,7 @@ inline bool percounter_reset_calendar_notifications_partition(
     for (uint32_t i = lo; i < hi; ++i) {
         if (slots[i] == 0) return false;
         *reinterpret_cast<volatile uint32_t *>(slots[i]) = 0;
+        if (wrote_any != nullptr) *wrote_any = true;
     }
     return true;
 }
@@ -467,6 +469,19 @@ inline bool validate_calendar_assembly(
         prepare->cluster_ready[cluster].state = 0;
     cache_flush_range(prepare, sizeof(*prepare));
     return true;
+}
+
+inline bool validate_calendar_static_header(const Runtime *runtime, PercounterControl *control) {
+    if (runtime == nullptr || control == nullptr || control->graph_invocation_count != 0) return false;
+    const uint64_t offset = control->calendar_offset;
+    if (offset < sizeof(*control) || offset % alignof(CalendarRangeHeader) != 0 || offset > control->image_bytes ||
+        sizeof(CalendarRangeHeader) > control->image_bytes - offset)
+        return false;
+    const auto &header = *percounter_region<CalendarRangeHeader>(control, offset);
+    cache_invalidate_range(&header, sizeof(header));
+    return header.worker_count != 0 && header.worker_count == static_cast<uint32_t>(runtime->get_worker_count()) &&
+           validate_calendar_assembly(control, header) &&
+           calendar_span<uint64_t>(header.notify_slots_offset, header.notify_slots_count, header.source_bytes);
 }
 
 inline bool calendar_prepare_failed(const PercounterGraphPrepare &progress) {

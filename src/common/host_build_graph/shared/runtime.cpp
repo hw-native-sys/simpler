@@ -17,6 +17,7 @@
 
 #include "host_build_graph/runtime.h"
 
+#include <atomic>
 #include <cstring>
 
 // =============================================================================
@@ -24,6 +25,7 @@
 // =============================================================================
 
 Runtime::Runtime() {
+    static std::atomic<uint64_t> next_shared_state_generation{1};
     // Initialize the device-copied descriptor (`dev`).
     std::memset(host_shared_state_.workers, 0, sizeof(host_shared_state_.workers));
     dev.shared_state_addr = reinterpret_cast<uint64_t>(&host_shared_state_);
@@ -32,6 +34,8 @@ Runtime::Runtime() {
     dev.scheduler_bootstrap.worker_context_base = 0;
     dev.scheduler_bootstrap.lifecycle_notify_address = 0;
     dev.scheduler_bootstrap.rejected_exit_address = 0;
+    dev.scheduler_bootstrap.shared_state_generation =
+        next_shared_state_generation.fetch_add(1, std::memory_order_relaxed);
     dev.worker_count = 0;
     dev.chip_swimlane_level = 0;
     dev.pmu_event_type = 0;

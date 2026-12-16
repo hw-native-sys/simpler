@@ -288,7 +288,7 @@ void ChipWorker::init(
     const std::string &dispatcher_path, int device_id, const RuntimeEnv *runtime_env, bool enable_sdma,
     const std::string &sim_context_path, const std::string &sdma_warmup_path, bool collect_across_runs,
     uint64_t workspace_budget_bytes, bool manage_workspace, uint32_t slot_directory_size,
-    std::optional<uint64_t> borrowed_context_generation, bool disable_pgo
+    std::optional<uint64_t> borrowed_context_generation, bool disable_pgo, uint32_t required_a5_calendar_host_contract
 ) {
     if (finalized_) {
         throw std::runtime_error("ChipWorker already finalized; cannot reinitialize");
@@ -316,6 +316,18 @@ void ChipWorker::init(
     }
 
     auto module = std::make_shared<RuntimeModule>(host_lib_path.c_str());
+    if (required_a5_calendar_host_contract != 0) {
+        auto calendar_contract_fn =
+            module->optional<GetA5CalendarHostContractVersionFn>("simpler_a5_calendar_host_contract_version");
+        const uint32_t loaded_contract = calendar_contract_fn != nullptr ? calendar_contract_fn() : 0u;
+        if (loaded_contract != required_a5_calendar_host_contract) {
+            throw std::runtime_error(
+                "ChipWorker::init: loaded host runtime does not match A5 Calendar host contract v" +
+                std::to_string(required_a5_calendar_host_contract) + " (loaded=" + std::to_string(loaded_contract) +
+                "); unload older runtime modules or restart the process after upgrading in place"
+            );
+        }
+    }
     void *handle = module->handle();
     // Uncommitted symbols and storage are cleared before the local module owner exits.
     auto rollback_binding = RAIIScopeGuard([&] {

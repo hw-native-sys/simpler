@@ -139,6 +139,10 @@ extern "C" const PipelineContract *get_pipeline_contract(void) {
     return &contract;
 }
 
+extern "C" uint32_t simpler_a5_calendar_host_contract_version(void) {
+    return SIMPLER_A5_CALENDAR_HOST_CONTRACT_VERSION;
+}
+
 extern "C" int build_kernel_pipeline_contract_impl(const RuntimeEnv *runtime_env, PipelineContract *out) {
     if (out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     if (const int rc = validate_program_runtime_env_impl(runtime_env); rc != 0) return rc;
