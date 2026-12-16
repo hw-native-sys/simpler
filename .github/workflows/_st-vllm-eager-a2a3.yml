@@ -84,7 +84,7 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
           persist-credentials: false
 
-      - name: Set up vLLM environment
+      - name: Set up environment
         id: vllm
         uses: ./.github/actions/setup-vllm-eager
         with:
