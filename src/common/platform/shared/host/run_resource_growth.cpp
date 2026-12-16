@@ -64,8 +64,7 @@ void RunResourceGrowth::rollback_claims() {
 }
 
 std::size_t RunResourceGrowth::trim_idle_sets(uint32_t requesting_slot) {
-    endpoint_.trim_idle_scratch();
-    const std::size_t granted = endpoint_.run_resource_sets();
+    const std::size_t granted = endpoint_.begin_trim();
     if (granted == 0) return 0;
 
     // A parked plan has given its attempt's references back and released its

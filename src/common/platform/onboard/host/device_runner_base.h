@@ -2348,8 +2348,6 @@ protected:
     void rollback_workspace_claims();
     /** Adopt this thread's claims as the regions' live references. */
     void commit_workspace_claims();
-    /** Whether a waiting plan may not yet try again. */
-    bool growth_still_blocked(uint32_t pipeline_slot, AutoAdmissionState::Phase phase);
     /** Take the context's growth permission, or report that a plan must wait. */
     int claim_growth_permission(uint32_t pipeline_slot, AutoAdmissionState::Phase phase);
     /** Turn a refused growth into a bounded wait on named consumers, or a failure. */

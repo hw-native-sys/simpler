@@ -148,7 +148,11 @@ public:
 
     // ------------------------------------------------- RunResourceEndpoint
 
-    std::size_t run_resource_sets() const override { return sets_; }
+    std::size_t trim_passes{0};
+    std::size_t begin_trim() override {
+        ++trim_passes;
+        return sets_;
+    }
     bool slot_reserved(uint32_t slot) const override { return reserved_slot_[slot]; }
     bool bank_reserved(uint32_t slot) const override { return reserved_bank_[slot]; }
     bool plan_live(uint32_t slot) const override { return admission.plan(slot).phase != Phase::None; }
@@ -557,6 +561,7 @@ TEST(RunResourceGrowthTrim, AnIdleStagingBlockIsDetachedBeforeItIsFreed) {
 
     e.reserve(2, 2);
     ASSERT_EQ(e.grow_staging(2, run, 30), 0);
+    EXPECT_EQ(e.trim_passes, 0u);
     e.note_proven(2);
     e.retire(run);
     e.release_reservation(2, 2);
@@ -565,6 +570,7 @@ TEST(RunResourceGrowthTrim, AnIdleStagingBlockIsDetachedBeforeItIsFreed) {
 
     e.reserve(1, 1);
     ASSERT_EQ(e.grow_staging(1, peer, 40), 0);
+    EXPECT_EQ(e.trim_passes, 1u);
     EXPECT_EQ(e.staging(2), nullptr);
     EXPECT_FALSE(e.ledger.owns(detached));
     EXPECT_FALSE(e.admission.proven(2));
@@ -952,6 +958,7 @@ TEST(RunResourceGrowthTrim, AnEndpointThatDoesNotSizeItselfIsNeitherTrimmedNorRe
     const int before = e.backend.acquire_calls;
     EXPECT_NE(e.commit_arena(1, 1, peer, forty), 0);
     EXPECT_EQ(e.backend.acquire_calls - before, 1) << "one attempt, as it had before";
+    EXPECT_EQ(e.trim_passes, 0u);
     EXPECT_TRUE(e.ledger.owns(idle)) << "the idle set was not moved underneath its caller";
 }
 
@@ -964,6 +971,7 @@ TEST(RunResourceGrowthTrim, ARefusalCostsTwoAttemptsAndNoMore) {
     const int before = e.backend.acquire_calls;
     EXPECT_EQ(e.grow_staging(0, run, 40), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
     EXPECT_EQ(e.backend.acquire_calls - before, 2);
+    EXPECT_EQ(e.trim_passes, 1u);
     EXPECT_EQ(e.backend.refusals, 2);
 }
 

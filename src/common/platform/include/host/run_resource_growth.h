@@ -33,8 +33,8 @@ class RunResourceEndpoint {
 public:
     virtual ~RunResourceEndpoint() = default;
 
-    /** Run-resource sets this endpoint was granted. */
-    virtual std::size_t run_resource_sets() const = 0;
+    /** Release idle scratch, snapshot current reservations and return the number of sets to inspect. */
+    virtual std::size_t begin_trim() = 0;
 
     /** Whether a live run holds this set's slot. */
     virtual bool slot_reserved(uint32_t slot) const = 0;
@@ -72,9 +72,6 @@ public:
 
     /** Withdraw the proof that a run's resources can be held in this set. */
     virtual void withdraw_run_resource_proof(uint32_t slot) = 0;
-
-    /** Withdraw idle shared scratch before a pressure retry; endpoints without pools have nothing to trim. */
-    virtual void trim_idle_scratch() {}
 
     /** Release every obsolete generation whose consumers are finished. */
     virtual int reclaim_obsolete() = 0;
