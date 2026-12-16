@@ -401,7 +401,8 @@ inline int publish_calendar_state(
     };
     std::vector<CalendarEvent> calendar_events;
     const bool log_cache_events = HostLogger::get_instance().is_enabled(simpler::log::LogLevel::INFO);
-    RangeCalendarImage calendar;
+    std::shared_ptr<const RangeCalendarImage> cached_calendar;
+    RangeCalendarImage owned_calendar;
     if (worker_count < static_cast<int32_t>(PLATFORM_CORES_PER_BLOCKDIM) ||
         worker_count % PLATFORM_CORES_PER_BLOCKDIM != 0 || !plan_calendar_phases(inputs, graph_plan, &phases)) {
         LOG_ERROR("A5 calendar: unsupported task graph or worker topology");
@@ -413,7 +414,8 @@ inline int publish_calendar_state(
     const auto callable_id = runtime->get_active_callable_id();
     if (!graph.invocations.empty()) {
         auto structures = std::static_pointer_cast<GraphConfigStructures>(api->acquire_callable_host_state(
-            callable_id, CallableHostStateKind::GraphConfigStructures, []() -> std::shared_ptr<void> {
+            callable_id, CallableHostStateKind::GraphConfigStructures,
+            []() -> std::shared_ptr<void> {
                 return std::make_shared<GraphConfigStructures>();
             }
         ));
@@ -563,14 +565,16 @@ inline int publish_calendar_state(
             entry.sample = true;
             training[n] = sample;
         }
-        if (!build_cached_range_calendar(
-                range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
-                api->pmu_enabled() ? task_metadata.data() : nullptr, cache.get()
+        if (!build_cached_range_calendar_shared(
+                range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &cached_calendar,
+                &owned_calendar, api->pmu_enabled() ? task_metadata.data() : nullptr, cache.get()
             )) {
             LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
             return PTO_RUNTIME_ERR_INTERNAL;
         }
     }
+
+    const RangeCalendarImage &calendar = cached_calendar ? *cached_calendar : owned_calendar;
 
     // The launch packet places the Graph section before the task image.
     if (graph.section_bytes != 0) {
@@ -722,12 +726,15 @@ inline int publish_calendar_state(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
+    auto *host_calendar = region_at<std::byte>(host_base, calendar_offset);
+    std::memcpy(host_calendar, calendar.bytes.data(), calendar_upload);
     for (size_t id = task_count; id < copy_offsets.size(); ++id) {
         if (copy_offsets[id] == 0) continue;
         const uint32_t offset = calendar_header.patch_offset + id * sizeof(CalendarDispatchPatch);
-        auto patch = calendar.load<CalendarDispatchPatch>(offset);
+        CalendarDispatchPatch patch{};
+        std::memcpy(&patch, host_calendar + offset, sizeof(patch));
         patch.argument_replica_base = device_base + copy_offsets[id];
-        calendar.store(offset, patch);
+        std::memcpy(host_calendar + offset, &patch, sizeof(patch));
     }
     const auto address_space = simulated ? SchedulerCallableAddressSpace::HOST : SchedulerCallableAddressSpace::DEVICE;
     const uint64_t host_image = reinterpret_cast<uint64_t>(uploaded_sm);
@@ -830,13 +837,13 @@ inline int publish_calendar_state(
                 HostPhaseKind::Count, {}
             );
         }
-        if (!bind_range_calendar(calendar, layout, host_base, notifications.addresses)) {
+        if (!bind_range_calendar_to_buffer(
+                calendar, layout, host_base, host_calendar, calendar_upload, notifications.addresses
+            )) {
             LOG_ERROR("A5 calendar: failed to bind leased SoC SRAM counters");
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         if (notifications.owner != nullptr) runtime->retain_pending_resource(std::move(notifications.owner));
-        auto *host_calendar = region_at<std::byte>(host_base, calendar_offset);
-        std::memcpy(host_calendar, calendar.bytes.data(), calendar_upload);
         runtime->add_pending_metadata(
             static_cast<std::byte *>(device_state) + calendar_offset, host_calendar, calendar_upload,
             HostPhaseKind::Count, {}

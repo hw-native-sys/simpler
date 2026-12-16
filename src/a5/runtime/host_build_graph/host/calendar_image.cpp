@@ -116,7 +116,8 @@ bool range_calendar_key(
     CalendarKey &key, const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
     uint32_t clusters, const SchedulerTaskMetadata *pmu_outer_tasks
 ) {
-    if (!graphs.templates || !graphs.invocations) return false;
+    if ((graphs.template_count != 0 && !graphs.templates) || (graphs.invocation_count != 0 && !graphs.invocations))
+        return false;
     key = {outer_count,  clusters, pmu_outer_tasks != nullptr, graphs.template_count, graphs.invocation_count,
            inputs.size()};
     for (size_t i = 0; i < graphs.template_count; ++i) {
@@ -836,14 +837,18 @@ bool build_range_calendar(
     return assemble_range_calendar(inputs, graphs, outer_count, clusters, out, pmu_outer_tasks, nullptr);
 }
 
-bool build_cached_range_calendar(
+bool build_cached_range_calendar_shared(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache
+    uint32_t clusters, std::shared_ptr<const RangeCalendarImage> *out_cached, RangeCalendarImage *out_owned,
+    const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache
 ) {
-    if (cache == nullptr || graphs.invocation_count == 0) {
-        return build_range_calendar(inputs, graphs, outer_count, clusters, out, pmu_outer_tasks);
+    if (out_cached == nullptr || out_owned == nullptr) return false;
+    out_cached->reset();
+    if (cache == nullptr) {
+        return build_range_calendar(inputs, graphs, outer_count, clusters, out_owned, pmu_outer_tasks);
     }
-    if (!out || clusters == 0 || clusters > PLATFORM_MAX_BLOCKDIM) return false;
+    if (clusters == 0 || clusters > PLATFORM_MAX_BLOCKDIM) return false;
+    const bool has_graph = graphs.invocation_count != 0;
     // A sampled phase carries one-shot training ownership (plan P1, sample=true),
     // and non-cacheable phases (ephemeral or borrowed in-flight REUSE plans)
     // must not populate range_images; skip full-image admission while still
@@ -852,6 +857,9 @@ bool build_cached_range_calendar(
         return input.cacheable && !input.sample;
     });
     if (!cache_full_image) {
+        if (!has_graph) {
+            return build_range_calendar(inputs, graphs, outer_count, clusters, out_owned, pmu_outer_tasks);
+        }
         RangeImages previous_images;
         CalendarCache::PhaseTemplatePool previous_templates;
         {
@@ -866,7 +874,9 @@ bool build_cached_range_calendar(
                 inputs, clusters, previous_images, previous_templates, local_templates, phase_templates,
                 &reusable_templates
             ) ||
-            !assemble_range_calendar(inputs, graphs, outer_count, clusters, out, pmu_outer_tasks, &phase_templates))
+            !assemble_range_calendar(
+                inputs, graphs, outer_count, clusters, out_owned, pmu_outer_tasks, &phase_templates
+            ))
             return false;
         if (!reusable_templates.empty()) {
             const std::scoped_lock lock(cache->mutex);
@@ -883,7 +893,7 @@ bool build_cached_range_calendar(
     if (recent) key.reserve(recent->key.size());
     if (!range_calendar_key(key, inputs, graphs, outer_count, clusters, pmu_outer_tasks)) return false;
     if (recent && recent->key == key) {
-        *out = *recent->image;
+        *out_cached = recent->image;
         return true;
     }
     std::shared_ptr<const CachedRangeCalendar> hit;
@@ -892,13 +902,13 @@ bool build_cached_range_calendar(
     {
         const std::scoped_lock lock(cache->mutex);
         hit = find_range_image(cache->range_images, key);
-        if (!hit) {
+        if (!hit && has_graph) {
             previous_images = cache->range_images;
             previous_templates = cache->phase_templates;
         }
     }
     if (hit) {
-        *out = *hit->image;
+        *out_cached = hit->image;
         return true;
     }
     auto entry = std::make_shared<CachedRangeCalendar>();
@@ -911,16 +921,23 @@ bool build_cached_range_calendar(
     }
     std::vector<std::shared_ptr<const CachedPhaseTemplate>> reusable_templates;
     PhaseTemplatesByInput phase_templates;
-    if (!prepare_range_templates(
-            inputs, clusters, previous_images, previous_templates, entry->templates, phase_templates,
-            &reusable_templates
-        ) ||
-        !assemble_range_calendar(inputs, graphs, outer_count, clusters, out, pmu_outer_tasks, &phase_templates))
+    const PhaseTemplatesByInput *prepared_ptr = nullptr;
+    if (has_graph) {
+        if (!prepare_range_templates(
+                inputs, clusters, previous_images, previous_templates, entry->templates, phase_templates,
+                &reusable_templates
+            ))
+            return false;
+        prepared_ptr = &phase_templates;
+    }
+    auto built = std::make_shared<RangeCalendarImage>();
+    if (!assemble_range_calendar(inputs, graphs, outer_count, clusters, built.get(), pmu_outer_tasks, prepared_ptr))
         return false;
-    entry->image = std::make_shared<const RangeCalendarImage>(*out);
+    entry->image = std::move(built);
+    *out_cached = entry->image;
     {
         const std::scoped_lock lock(cache->mutex);
-        retain_phase_templates(cache->phase_templates, reusable_templates);
+        if (!reusable_templates.empty()) retain_phase_templates(cache->phase_templates, reusable_templates);
         auto &images = cache->range_images;
         if (!find_range_image(images, entry->key)) {
             if (images.size() == CalendarCache::max_range_images) {
@@ -930,6 +947,20 @@ bool build_cached_range_calendar(
             images.insert(images.begin(), std::move(entry));
         }
     }
+    return true;
+}
+
+bool build_cached_range_calendar(
+    const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
+    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache
+) {
+    if (out == nullptr) return false;
+    std::shared_ptr<const RangeCalendarImage> cached;
+    if (!build_cached_range_calendar_shared(
+            inputs, graphs, outer_count, clusters, &cached, out, pmu_outer_tasks, cache
+        ))
+        return false;
+    if (cached) *out = *cached;
     return true;
 }
 

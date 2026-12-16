@@ -234,8 +234,7 @@ TEST_F(RangeCalendarCacheTest, PlanSwitchRetainsUnchangedEmittedTemplates) {
     auto replacement = std::make_shared<CalendarPlan>();
     std::vector<CalendarRowCost> costs(inputs[2].plan->rows.size());
     costs[6].occupancy_cycles = 100;
-    ASSERT_TRUE(
-        build_static_calendar(phases[2].tasks, clusters, costs, replacement.get(), {.stable_mix_blocks = true})
+    ASSERT_TRUE(build_static_calendar(phases[2].tasks, clusters, costs, replacement.get(), {.stable_mix_blocks = true})
     );
     inputs[2].plan = replacement;
     ASSERT_NO_FATAL_FAILURE(check_miss());
@@ -430,15 +429,16 @@ TEST_F(RangeCalendarCacheTest, SingleGraphPublishesInitialInvocationWithoutExtra
     EXPECT_EQ(cache.range_images.size(), 1U);
 }
 
-TEST_F(RangeCalendarCacheTest, FlatPreparedCalendarRebindsEachLease) {
+TEST_F(RangeCalendarCacheTest, FlatPreparedCalendarCachesAndRebindsEachLease) {
     auto plan = std::make_shared<CalendarPlan>(*inputs[0].plan);
     auto prefix = std::make_shared<range_calendar_detail::PreparedOrdinaryCalendar>();
     ASSERT_TRUE(range_calendar_detail::prepare_ordinary_calendar(phases[0], *plan, clusters, *prefix));
     plan->prepared = prefix;
     const uint32_t count = phases[0].tasks.size();
-    for (uint32_t run = 0; run < 2; ++run) {
+    std::shared_ptr<const RangeCalendarImage> cached_first;
+    for (uint32_t run = 0; run < 3; ++run) {
         RangeCalendarImage reference, actual;
-        const bool sample = run != 0;
+        const bool sample = run == 1;
         const auto *pmu_tasks = sample ? metadata.data() : nullptr;
         ASSERT_TRUE(
             build_range_calendar({{&phases[0], inputs[0].plan, sample}}, {}, count, clusters, &reference, pmu_tasks)
@@ -448,8 +448,82 @@ TEST_F(RangeCalendarCacheTest, FlatPreparedCalendarRebindsEachLease) {
         );
         expect_same_image(reference, actual);
         check_bind(reference, actual, run);
+        ASSERT_EQ(cache.range_images.size(), 1U);
+        if (run == 0) {
+            cached_first = cache.range_images.front()->image;
+        } else if (run == 2) {
+            EXPECT_EQ(cache.range_images.front()->image, cached_first);
+        }
     }
-    EXPECT_TRUE(cache.range_images.empty());
+    EXPECT_EQ(cache.range_images.size(), 1U);
+}
+
+TEST_F(RangeCalendarCacheTest, ZeroCopySharedBindMatchesInPlaceBind) {
+    const auto verify_case = [&](const std::vector<RangeCalendarInput> &case_inputs, const GraphPlanInput &case_graphs,
+                                 uint32_t case_outer, const SchedulerTaskMetadata *case_pmu) {
+        CalendarCache local_cache;
+        std::shared_ptr<const RangeCalendarImage> first_cached;
+        for (uint32_t run = 0; run < 2; ++run) {
+            RangeCalendarImage reference;
+            ASSERT_TRUE(build_range_calendar(case_inputs, case_graphs, case_outer, clusters, &reference, case_pmu));
+            std::shared_ptr<const RangeCalendarImage> cached;
+            RangeCalendarImage owned;
+            ASSERT_TRUE(build_cached_range_calendar_shared(
+                case_inputs, case_graphs, case_outer, clusters, &cached, &owned, case_pmu, &local_cache
+            ));
+            ASSERT_NE(cached, nullptr);
+            EXPECT_TRUE(owned.bytes.empty());
+            if (run == 0) {
+                first_cached = cached;
+            } else {
+                EXPECT_EQ(cached, first_cached);
+            }
+            const auto immutable_before = cached->bytes;
+            std::vector<std::byte> bound_bytes = cached->bytes;
+
+            BindTables reference_host{}, direct_host{};
+            PercounterLayout layout{};
+            layout.task_count = reference.completion.tasks.size();
+            const uint32_t first = run % 2;
+            ASSERT_LE(first + layout.task_count, reference_host.counters.size());
+            layout.control_offset = offsetof(BindTables, control);
+            layout.counters_offset = offsetof(BindTables, counters) + first * sizeof(PercounterCounter);
+            const uint64_t base = 0x1000 + run * 0x1000;
+            reference_host.control.args_dump_offset = first * 0x80;
+            for (size_t id = 0; id < layout.task_count; ++id) {
+                auto &counter = reference_host.counters[first + id];
+                for (size_t role = 0; role < 3; ++role)
+                    counter.function_addresses[role] = base + 4 * id + role;
+                counter.arguments_address = base + 8 * id;
+                counter.predicate_address = base + 16 * id;
+                counter.prefetch = {64 * run, 64, 128};
+            }
+            direct_host = reference_host;
+            std::vector<uint64_t> notifications(reference.load<CalendarRangeHeader>(0).notify_slots_count);
+            for (size_t i = 0; i < notifications.size(); ++i)
+                notifications[i] = base + i * 32;
+
+            ASSERT_TRUE(bind_range_calendar(reference, layout, &reference_host, notifications));
+            ASSERT_TRUE(bind_range_calendar_to_buffer(
+                *cached, layout, &direct_host, bound_bytes.data(), bound_bytes.size(), notifications
+            ));
+            EXPECT_EQ(reference.bytes, bound_bytes);
+            EXPECT_EQ(cached->bytes, immutable_before);
+            for (size_t role = 0; role < 3; ++role)
+                EXPECT_EQ(reference_host.control.max_sync_blocks[role], direct_host.control.max_sync_blocks[role]);
+            for (size_t id = 0; id < layout.task_count; ++id) {
+                const auto &a = reference_host.counters[first + id];
+                const auto &b = direct_host.counters[first + id];
+                EXPECT_EQ(a.completion_notify_address, b.completion_notify_address);
+                EXPECT_EQ(a.completion_notify_target, b.completion_notify_target);
+                EXPECT_EQ(a.calendar_defer_bit, b.calendar_defer_bit);
+            }
+        }
+        EXPECT_EQ(local_cache.range_images.size(), 1U);
+    };
+
+    verify_case(inputs, graphs(), outer_count, metadata.data());
+    verify_case({{&phases[0], inputs[0].plan, false}}, {}, phases[0].tasks.size(), nullptr);
 }
 
 TEST_F(RangeCalendarCacheTest, ChangedPhaseExitAndMembershipSelectMatchingImages) {
@@ -748,8 +822,7 @@ TEST_F(RangeCalendarCacheTest, EphemeralPlanSkipsFullImageCacheWhileReusingStabl
 
         RangeCalendarImage reference, actual;
         ASSERT_TRUE(build_range_calendar(ephemeral_inputs, graphs(), outer_count, clusters, &reference, pmu));
-        ASSERT_TRUE(
-            build_cached_range_calendar(ephemeral_inputs, graphs(), outer_count, clusters, &actual, pmu, &cache)
+        ASSERT_TRUE(build_cached_range_calendar(ephemeral_inputs, graphs(), outer_count, clusters, &actual, pmu, &cache)
         );
         expect_same_image(reference, actual);
         EXPECT_TRUE(cache.range_images.empty());
@@ -773,8 +846,7 @@ TEST_F(RangeCalendarCacheTest, EphemeralPlanSkipsFullImageCacheWhileReusingStabl
 
         RangeCalendarImage reference, actual;
         ASSERT_TRUE(build_range_calendar(ephemeral_inputs, graphs(), outer_count, clusters, &reference, pmu));
-        ASSERT_TRUE(
-            build_cached_range_calendar(ephemeral_inputs, graphs(), outer_count, clusters, &actual, pmu, &cache)
+        ASSERT_TRUE(build_cached_range_calendar(ephemeral_inputs, graphs(), outer_count, clusters, &actual, pmu, &cache)
         );
         expect_same_image(reference, actual);
         ASSERT_EQ(cache.range_images.size(), 1U);
@@ -932,21 +1004,21 @@ TEST_F(RangeCalendarCacheTest, ExpiredAndReplacedPlanTemplatesArePurgedFromPool)
         ASSERT_TRUE(
             build_cached_range_calendar(inputs, graphs(), outer_count, clusters, &img, nullptr, shared_cache.get())
         );
-        EXPECT_TRUE(
-            std::any_of(
-                shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [&](const auto &item) {
-                    return item != nullptr && item->key.plan == rolled_back_plan.get();
-                }
-            )
-        );
+        EXPECT_TRUE(std::any_of(
+            shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(),
+            [&](const auto &item) {
+                return item != nullptr && item->key.plan == rolled_back_plan.get();
+            }
+        ));
         inputs[1].plan = original_plan;
         inputs[1].sample = false;
     }
-    EXPECT_TRUE(
-        std::none_of(shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [&](const auto &item) {
+    EXPECT_TRUE(std::none_of(
+        shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(),
+        [&](const auto &item) {
             return item != nullptr && item->key.plan == rolled_back_plan.get();
-        })
-    );
+        }
+    ));
 
     // 3. CalendarTraining::finish() replacing baseline with a faster candidate
     // immediately purges baseline's template from phase_templates while keeping
@@ -1008,20 +1080,18 @@ TEST_F(RangeCalendarCacheTest, ExpiredAndReplacedPlanTemplatesArePurgedFromPool)
         ASSERT_EQ(shared_cache->plans.count(key), 1U);
         ASSERT_NE(shared_cache->plans.at(key).plan, baseline);
         // Purged immediately inside finish(), even before training's destructor runs.
-        EXPECT_TRUE(
-            std::none_of(
-                shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [&](const auto &item) {
-                    return item != nullptr && item->key.plan == baseline.get();
-                }
-            )
-        );
-        EXPECT_TRUE(
-            std::any_of(
-                shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [&](const auto &item) {
-                    return item == unrelated_tmpl;
-                }
-            )
-        );
+        EXPECT_TRUE(std::none_of(
+            shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(),
+            [&](const auto &item) {
+                return item != nullptr && item->key.plan == baseline.get();
+            }
+        ));
+        EXPECT_TRUE(std::any_of(
+            shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(),
+            [&](const auto &item) {
+                return item == unrelated_tmpl;
+            }
+        ));
     }
 }
 
@@ -1051,13 +1121,12 @@ TEST_F(RangeCalendarCacheTest, PlanLruEvictionPurgesReferencingRangeImagesAndTem
             build_cached_range_calendar(a_inputs, graphs(), outer_count, clusters, &img_a, pmu, shared_cache.get())
         );
         ASSERT_EQ(shared_cache->range_images.size(), 1U);
-        EXPECT_TRUE(
-            std::any_of(
-                shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [&](const auto &item) {
-                    return item != nullptr && item->key.plan == plan_a.get();
-                }
-            )
-        );
+        EXPECT_TRUE(std::any_of(
+            shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(),
+            [&](const auto &item) {
+                return item != nullptr && item->key.plan == plan_a.get();
+            }
+        ));
     }
     EXPECT_FALSE(plan_a_weak.expired());
 
@@ -1093,11 +1162,12 @@ TEST_F(RangeCalendarCacheTest, PlanLruEvictionPurgesReferencingRangeImagesAndTem
     EXPECT_EQ(shared_cache->plans.count(key_b), 1U);
     EXPECT_TRUE(shared_cache->range_images.empty());
     EXPECT_TRUE(plan_a_weak.expired());
-    EXPECT_TRUE(
-        std::none_of(shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [](const auto &item) {
+    EXPECT_TRUE(std::none_of(
+        shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(),
+        [](const auto &item) {
             return item == nullptr || item->owner_plan.expired();
-        })
-    );
+        }
+    ));
 
     // 2. Outer-signature LRU eviction via intern_outer_signature() also purges
     //    range_images and phase_templates referencing the evicted outer plan.
@@ -1107,8 +1177,7 @@ TEST_F(RangeCalendarCacheTest, PlanLruEvictionPurgesReferencingRangeImagesAndTem
         const uint64_t sig_id = shared_cache->intern_outer_signature({9401});
         const CalendarKey outer_key{static_cast<uint64_t>(CalendarKeyKind::OUTER), sig_id, 0};
         auto outer_plan = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(
-            build_static_calendar(phases[0].tasks, clusters, {}, outer_plan.get(), {.stable_mix_blocks = true})
+        ASSERT_TRUE(build_static_calendar(phases[0].tasks, clusters, {}, outer_plan.get(), {.stable_mix_blocks = true})
         );
         outer_plan_weak = outer_plan;
         {
@@ -1206,7 +1275,8 @@ TEST_F(RangeCalendarCacheTest, ConcurrentReuseDoesNotResurrectOrPinRolledBackOrR
         {
             const std::scoped_lock lock(shared_cache->mutex);
             const auto found = std::find_if(
-                shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [&](const auto &item) {
+                shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(),
+                [&](const auto &item) {
                     return item != nullptr && item->key.plan == p1_raw;
                 }
             );
@@ -1270,7 +1340,8 @@ TEST_F(RangeCalendarCacheTest, ConcurrentReuseDoesNotResurrectOrPinRolledBackOrR
                 EXPECT_EQ(shared_cache->range_images.size(), 1U);
                 EXPECT_EQ(shared_cache->range_images.front(), warm_entry);
                 const auto p1_count = std::count_if(
-                    shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [&](const auto &item) {
+                    shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(),
+                    [&](const auto &item) {
                         return item != nullptr && item->key.plan == p1_raw;
                     }
                 );
@@ -1334,20 +1405,20 @@ TEST_F(RangeCalendarCacheTest, ConcurrentReuseDoesNotResurrectOrPinRolledBackOrR
         EXPECT_TRUE(shared_cache->training.empty());
         ASSERT_EQ(shared_cache->range_images.size(), 1U);
         EXPECT_EQ(shared_cache->range_images.front(), warm_entry);
-        EXPECT_TRUE(
-            std::none_of(shared_cache->range_images.begin(), shared_cache->range_images.end(), [&](const auto &img) {
+        EXPECT_TRUE(std::none_of(
+            shared_cache->range_images.begin(), shared_cache->range_images.end(),
+            [&](const auto &img) {
                 return std::any_of(img->plans.begin(), img->plans.end(), [&](const auto &plan) {
                     return plan.get() == p1_raw;
                 });
-            })
-        );
-        EXPECT_TRUE(
-            std::none_of(
-                shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [&](const auto &item) {
-                    return item == nullptr || item->key.plan == p1_raw || item->owner_plan.expired();
-                }
-            )
-        );
+            }
+        ));
+        EXPECT_TRUE(std::none_of(
+            shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(),
+            [&](const auto &item) {
+                return item == nullptr || item->key.plan == p1_raw || item->owner_plan.expired();
+            }
+        ));
         for (const auto &warm_tmpl : warm_templates) {
             EXPECT_NE(
                 std::find(shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), warm_tmpl),

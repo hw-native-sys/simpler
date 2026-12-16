@@ -261,7 +261,9 @@ public:
 
     template <class... Args>
     std::pair<Value *, bool> try_emplace(Key key, Args &&...args) {
-        return try_emplace_with_evict(std::move(key), [](const Key &, const Value &) {}, std::forward<Args>(args)...);
+        return try_emplace_with_evict(
+            std::move(key), [](const Key &, const Value &) {}, std::forward<Args>(args)...
+        );
     }
 
     std::pair<Value *, bool> emplace(Key key, Value value) { return try_emplace(std::move(key), std::move(value)); }
@@ -861,10 +863,14 @@ inline CalendarKey make_calendar_key(
     const Runtime &runtime, const std::vector<TaskInput> &tasks, const std::vector<SchedulerTaskMetadata> &metadata
 ) {
     const auto &args = runtime.get_orch_args();
-    CalendarKey key{
-        static_cast<uint64_t>(runtime.get_worker_count()), static_cast<uint64_t>(args.scalar_count()),
-        static_cast<uint64_t>(args.tensor_count()), static_cast<uint64_t>(tasks.size())
-    };
+    CalendarKey key;
+    key.reserve(
+        4 + static_cast<size_t>(args.scalar_count()) + static_cast<size_t>(args.tensor_count()) * 8 + tasks.size() * 16
+    );
+    key.insert(
+        key.end(), {static_cast<uint64_t>(runtime.get_worker_count()), static_cast<uint64_t>(args.scalar_count()),
+                    static_cast<uint64_t>(args.tensor_count()), static_cast<uint64_t>(tasks.size())}
+    );
     append_calendar_argument_key(
         key, args.scalar_count(), args.tensor_count(),
         [&](int32_t i) {
