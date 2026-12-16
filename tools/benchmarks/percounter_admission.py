@@ -1,7 +1,9 @@
 """Generate a per-call admission contract and per-call report from a compiled graph.
 
-Run once per bound callable. Inputs are the generated KERNELS config, textual
-PTO IR bundle, generated orchestration and one deps.json per participating rank.
+Run once per bound callable with its kernel catalog, orchestration, wrappers
+and one deps.json per rank. For a table-driven submit, pass the existing
+C/V/MIX schedule CSV and JSON incores catalog. Its kernel slots identify
+calls; only the orchestration and implementation checks can certify them.
 The callable fingerprint is an output binding supplied by the packer; it has
 no bearing on admission. Use a coherent capture of a single compilation and
 launch configuration, with all ranks' bound tensor views. Recompute on changes
@@ -11,6 +13,7 @@ documented subset of textual IR are analyzed; unsupported calls remain fixed.
 
 import argparse
 import ast
+import csv
 import json
 import math
 import re
@@ -46,28 +49,66 @@ PLAIN_ARG = re.compile(
 
 
 def kernel_catalog(path):
-    tree = ast.parse(path.read_text())
-    values = [
-        s.value
-        for s in tree.body
-        if isinstance(s, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "KERNELS" for t in s.targets)
-    ]
-    if len(values) != 1 or not isinstance(values[0], ast.List):
-        raise ValueError("expected one literal KERNELS list")
+    if path.suffix == ".json":
+        rows = json.loads(path.read_text())["incores"]
+    else:
+        tree = ast.parse(path.read_text())
+        values = [
+            s.value
+            for s in tree.body
+            if isinstance(s, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "KERNELS" for t in s.targets)
+        ]
+        if len(values) != 1 or not isinstance(values[0], ast.List):
+            raise ValueError("expected one literal KERNELS list")
+        # Other config fields may contain Python expressions such as Path(...).
+        rows = [
+            {
+                k.value: ast.literal_eval(v)
+                for k, v in zip(row.keys, row.values)
+                if isinstance(k, ast.Constant) and k.value in ("func_id", "name", "core_type")
+            }
+            for row in values[0].elts
+        ]
     catalog = {}
-    for record in values[0].elts:
-        fields = {ast.literal_eval(k): v for k, v in zip(record.keys, record.values)}
-        key = ast.literal_eval(fields["func_id"])
-        if key < 0 or key in catalog:
+    for row in rows:
+        key = row["func_id"]
+        if type(key) is not int or key < 0 or key in catalog:
             raise ValueError("invalid or duplicate func_id")
-        catalog[key] = (
-            ast.literal_eval(fields["name"]),
-            ast.literal_eval(fields["core_type"]),
-        )
+        catalog[key] = (row["name"], row["core_type"])
     return catalog
 
 
-def ordinary_submissions(source):
+def schedule_shapes(path, graphs, catalog):
+    """Read the existing C/V/MIX schedule CSV and bind its rows to each rank's actual launches."""
+    rows = []
+    with path.open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            cube, vector = int(row["aic"]), int(row["aiv"])
+            kind = row["kind"]
+            if (kind, cube >= 0, vector >= 0) not in {("C", True, False), ("V", False, True), ("MIX", True, True)}:
+                raise ValueError("schedule kind disagrees with kernel slots")
+            shape = (cube, vector, vector if kind == "MIX" else -1)
+            for key, role in zip(shape, ("aic", "aiv", "aiv"), strict=True):
+                if key != -1 and (key not in catalog or catalog[key][1] != role):
+                    raise ValueError("schedule kernel is unregistered or has the wrong role")
+            blocks = int(row["blocks"])
+            if blocks < 1 or row["sync_start"] not in ("0", "1") or row["early_dispatch"] not in ("0", "1"):
+                raise ValueError("invalid schedule launch fields")
+            rows.append((shape, blocks, row["sync_start"] == "1", row["early_dispatch"] == "1"))
+    for rank, graph in enumerate(graphs):
+        tasks = sorted(graph["tasks"], key=lambda task: int(task["task_id"]))
+        for task, (shape, blocks, sync, early) in zip(tasks, rows, strict=True):
+            if (
+                tuple(task["kernel_ids"]) != shape
+                or task["block_num"] != blocks
+                or task["early_dispatch"] != early
+                or ("sync_start" in task and task["sync_start"] != sync)
+            ):
+                raise ValueError(f"schedule disagrees with rank {rank} task {task['task_id']}")
+    return {shape for shape, _, _, _ in rows}
+
+
+def ordinary_submissions(source, *, table_shapes=None):
     """Accept direct numeric submits with a fresh args object and only known setters."""
     source = re.sub(r"//[^\n]*|/\*.*?\*/", "", source, flags=re.S)
     sites = defaultdict(list)
@@ -83,17 +124,26 @@ def ordinary_submissions(source):
     generic = re.findall(r"\brt_submit_task\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)", source)
     if len(generic) != len(re.findall(r"\brt_submit_task\s*\(", source)):
         raise ValueError("unresolved generic submit")
+    if table_shapes is not None and (submits or len(generic) != 1):
+        raise ValueError("schedule requires a single generic submission site")
     for group, var in generic:
-        if len(mixed[group]) != 1 or len(mixed[group][0]) != 3:
+        if table_shapes is not None and not mixed[group]:
+            # The rank captures confirm the physical roles. The existing checks on
+            # the args object still decide whether this submission site is plain.
+            shapes = table_shapes
+        elif len(mixed[group]) == 1 and len(mixed[group][0]) == 3:
+            shapes = {tuple(mixed[group][0])}
+            if table_shapes is not None and shapes != table_shapes:
+                raise ValueError("schedule disagrees with literal submit shape")
+        else:
             raise ValueError("unresolved generic submit shape")
-        active = [(i, key) for i, key in enumerate(mixed[group][0]) if key >= 0]
-        if len(active) == 1 and active[0][0] < 2:
-            slot, key = active[0]
-            submits.append((("aic", "aiv")[slot], key, var))
-        elif len(active) > 1:
-            # Keep the complete shape as the submission key: a MIX use with
-            # control flags must not change admission of a separate pure call.
-            submits.append(("mix", tuple(mixed[group][0]), var))
+        for shape in shapes:
+            active = [(i, key) for i, key in enumerate(shape) if key >= 0]
+            if len(active) == 1 and active[0][0] < 2:
+                slot, key = active[0]
+                submits.append((("aic", "aiv")[slot], key, var))
+            elif len(active) > 1:
+                submits.append(("mix", shape, var))
     for role, key, var in submits:
         refs = list(re.finditer(r"\b" + re.escape(var) + r"\b", source))
         sync_start = re.compile(r"\s*\.launch_spec\.set_require_sync_start\(\s*true\s*\)\s*;")
@@ -420,19 +470,23 @@ def analyze_rank(graph, catalog, evidence):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("config", "ir", "wrappers", "orchestration", "out"):
+    for flag in ("config", "wrappers", "orchestration", "out"):
         parser.add_argument("--" + flag, required=True, type=Path)
+    parser.add_argument("--schedule", type=Path, help="C/V/MIX schedule CSV for a table-driven submission site")
+    parser.add_argument("--ir", type=Path, help="PTO IR archive; calls without implementation evidence remain fixed")
     parser.add_argument("--graphs", required=True, nargs="+", type=Path)
     parser.add_argument("--fingerprint", required=True, type=lambda s: int(s, 16))
     args = parser.parse_args()
     if not 0 < args.fingerprint < 2**64:
         parser.error("expected a nonzero 64-bit callable fingerprint")
     graphs = [json.loads(p.read_text()) for p in args.graphs]
+    catalog = kernel_catalog(args.config)
+    shapes = schedule_shapes(args.schedule, graphs, catalog) if args.schedule else None
     reports = analyze(
         graphs,
-        kernel_catalog(args.config),
-        ordinary_submissions(args.orchestration.read_text()),
-        read_ir(args.ir),
+        catalog,
+        ordinary_submissions(args.orchestration.read_text(), table_shapes=shapes),
+        read_ir(args.ir) if args.ir else {},
         {(p.parent.name, p.stem): p.read_text() for p in args.wrappers.glob("*/*.cpp")},
     )
     args.out.mkdir(parents=True, exist_ok=True)

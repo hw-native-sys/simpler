@@ -34,3 +34,8 @@ simpler_ut_add_target(NAME test_a5_percounter_calendar_execution ARCH a5 RUNTIME
     INCLUDES "${SIMPLER_SRC}/a5/platform/sim/aicore"
     DEFINES __CPU_SIM
     TIMEOUT 20)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_include_directories(test_a5_percounter_calendar_execution PRIVATE ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu)
+    target_link_options(test_a5_percounter_calendar_execution PRIVATE -Wl,--wrap=sched_yield)
+endif()

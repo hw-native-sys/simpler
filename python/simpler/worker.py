@@ -2161,9 +2161,11 @@ def _build_callable_registration(
             not isinstance(target, ChipCallable)
             or worker.level not in (2, 3)
             or worker._config.get("platform") not in ("a5", "a5sim")  # noqa: SLF001
-            or worker._config.get("runtime") != "host_build_graph"  # noqa: SLF001
+            or worker._config.get("runtime") not in ("host_build_graph", "percounter")  # noqa: SLF001
         ):
-            raise ValueError("disable_pgo=True requires a ChipCallable on an A5 host_build_graph L2 or L3 Worker")
+            raise ValueError(
+                "disable_pgo=True requires a ChipCallable on an A5 host_build_graph or percounter L2 or L3 Worker"
+            )
         target = target._with_calendar_pgo_disabled()  # noqa: SLF001
     if isinstance(target, RemoteCallable):
         if workers is None or len(workers) == 0:
@@ -6442,9 +6444,9 @@ class Worker:
         if disable_pgo and (
             level not in (2, 3)
             or config.get("platform") not in ("a5", "a5sim")
-            or config.get("runtime") != "host_build_graph"
+            or config.get("runtime") not in ("host_build_graph", "percounter")
         ):
-            raise ValueError("disable_pgo=True requires an A5 host_build_graph Worker at level 2 or 3")
+            raise ValueError("disable_pgo=True requires an A5 host_build_graph or percounter Worker at level 2 or 3")
         for removed in ("pipeline_depth", "pending_run_depth", "launch_depth"):
             if removed in config:
                 raise TypeError(
@@ -9212,7 +9214,7 @@ class Worker:
         SHA-256 callable identity.
 
         ``disable_pgo=True`` opts a ChipCallable out of Calendar PGO on an A5
-        host_build_graph L2 or L3 Worker. The option is part of the callable
+        host_build_graph or percounter L2 or L3 Worker. The option is part of the callable
         identity. Worker-level opt-out applies to every registration.
 
         A post-init dynamic register re-validates eligibility against the
