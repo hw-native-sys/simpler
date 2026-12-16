@@ -261,9 +261,7 @@ public:
 
     template <class... Args>
     std::pair<Value *, bool> try_emplace(Key key, Args &&...args) {
-        return try_emplace_with_evict(
-            std::move(key), [](const Key &, const Value &) {}, std::forward<Args>(args)...
-        );
+        return try_emplace_with_evict(std::move(key), [](const Key &, const Value &) {}, std::forward<Args>(args)...);
     }
 
     std::pair<Value *, bool> emplace(Key key, Value value) { return try_emplace(std::move(key), std::move(value)); }

@@ -414,8 +414,7 @@ inline int publish_calendar_state(
     const auto callable_id = runtime->get_active_callable_id();
     if (!graph.invocations.empty()) {
         auto structures = std::static_pointer_cast<GraphConfigStructures>(api->acquire_callable_host_state(
-            callable_id, CallableHostStateKind::GraphConfigStructures,
-            []() -> std::shared_ptr<void> {
+            callable_id, CallableHostStateKind::GraphConfigStructures, []() -> std::shared_ptr<void> {
                 return std::make_shared<GraphConfigStructures>();
             }
         ));
