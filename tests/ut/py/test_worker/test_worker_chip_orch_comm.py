@@ -2029,6 +2029,7 @@ def counter_driver(tmp_path, request):
     source.write_text(
         r"""
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
@@ -2043,8 +2044,26 @@ struct access {
 };
 static int copies, grants, invalid_access, unmaps, releases, frees, failure, host_access, copied_bytes;
 static void *address;
-static int link_calls, map_calls, link_selected;
+static int link_calls, map_calls;
 static int fabric_imports;
+struct imported_handle { int live, link; };
+static struct imported_handle handles[2], *current, *mapped;
+static size_t imports;
+static char trace[256];
+static void record(const char *event) {
+    size_t used = strlen(trace);
+    size_t remaining = sizeof(trace) - used;
+    int written = snprintf(trace + used, remaining, "%s%s", used ? " " : "", event);
+    if (written < 0 || (size_t)written >= remaining) abort();
+}
+const char *history(void) { return trace; }
+static void new_import(void **out) {
+    if ((current && current->live) || address || imports >= 2) abort();
+    record("import");
+    current = &handles[imports++];
+    current->live = 1;
+    *out = current;
+}
 static int link_type = -1;
 void set_link_type(int type) { link_type = type; }
 #ifndef OMIT_LINK_QUERY
@@ -2056,11 +2075,12 @@ int aclrtGetDeviceInfo(uint32_t id, int attr, int64_t *out) {
 #endif
 #ifndef OMIT_SET_LINK
 int aclrtMemMapSetLink(void *handle, int link) {
-    if (handle != (void *)0x55 || (link != 2 && link != 3)) abort();
+    if (handle != current || !current->live || (link != 2 && link != 3)) abort();
+    record("link");
     ++link_calls;
     if (failure == 207000 || failure == 207021) return failure;
     if (link == 2 && failure == 7) return 207021;
-    link_selected = 1;
+    current->link = link;
     return 0;
 }
 #endif
@@ -2076,7 +2096,7 @@ int aclrtGetCurrentContext(void **context) {
 }
 int aclrtSetCurrentContext(void *context) { return 0; }
 int aclrtMemImportFromShareableHandle(uint64_t key, int device, void **out) {
-    *out = (void *)0x55;
+    new_import(out);
     return 0;
 }
 int aclrtMemImportFromShareableHandleV2(void *key, int type, uint64_t flags, void **out) {
@@ -2086,27 +2106,32 @@ int aclrtMemImportFromShareableHandleV2(void *key, int type, uint64_t flags, voi
         if (bytes[i] != i) return 91;
     }
     ++fabric_imports;
-    *out = (void *)0x56;
+    new_import(out);
     return 0;
 }
 int aclrtReserveMemAddress(void **out, size_t size, size_t align, void *hint, uint64_t flags) {
     if (!out || size != 4096 || flags != (fabric_imports ? 1 : 0)) return 92;
+    record("reserve");
     if (posix_memalign(out, 64, size)) return 92;
     memset(*out, 0, size);
     address = *out;
     return 0;
 }
 int aclrtMapMem(void *base, size_t size, size_t offset, void *physical, uint64_t flags) {
-    if (physical != (fabric_imports ? (void *)0x56 : (void *)0x55)) return 92;
+    if (physical != current || !current->live || base != address || mapped) abort();
+    record(current->link ? "map-ub" : "map-default");
     ++map_calls;
-    return link_selected && failure == 8 ? 507899 : 0;
+    if ((current->link && failure == 8) || (imports == 2 && failure == 12)) return 507899;
+    mapped = current;
+    return 0;
 }
 #ifndef OMIT_SET_ACCESS
 int aclrtMemSetAccess(void *base, size_t size, struct access *access, size_t count) {
     if (base != address || size != 4096 || count != 1 || access->location.id || access->location.type) abort();
     if (access->flags == 3) {
         ++grants;
-        if (failure == 1) return 93;
+        record("grant");
+        if (failure == 1 || failure == 11 || failure == 12) return 93;
         host_access = 1;
         return 0;
     }
@@ -2122,24 +2147,32 @@ int fail_once(int stage) {
     return 0;
 }
 int aclrtUnmapMem(void *base) {
+    if (!mapped || base != address) abort();
+    record("unmap");
     ++unmaps;
-    int error = fail_once(3);
+    int error = fail_once(failure == 11 ? 11 : 3);
     if (error) return error;
+    mapped = NULL;
     host_access = 0;
     return 0;
 }
 int aclrtReleaseMemAddress(void *base) {
-    if (host_access) abort();
+    if (host_access || mapped || base != address) abort();
+    record("release");
     ++releases;
     if (failure == 4 || failure == 10) return 98;
     free(base);
+    address = NULL;
     return 0;
 }
 int aclrtFreePhysical(void *physical) {
+    if (physical != current || !current->live || mapped) abort();
+    record("free");
     ++frees;
-    link_selected = 0;
     if (failure == 9 || failure == 10) return 99;
-    return fail_once(5);
+    int error = fail_once(5);
+    if (!error) current->live = 0;
+    return error;
 }
 int aclrtMemcpy(void *dst, size_t capacity, const void *src, size_t size, int kind) {
     if (size > capacity || (size && (!dst || !src))) return 99;
@@ -2333,12 +2366,26 @@ assert device_value.value == 3
 device_value.value = 17
 assert counter.test(17, WaitCmp.EQ).matched
 assert counter.wait(16, WaitCmp.GE, timeout=0.1) == 17
-native._region_close(int(handle))
 assert driver.count(6) == (0 if expected == "map" else 20)
+if expected == "copy":
+    try:
+        counter.wait(18, WaitCmp.GE, timeout=0.001)
+    except TimeoutError as error:
+        assert "observed=17" in str(error), error
+        assert driver.count(6) >= 24
+    else:
+        raise AssertionError("copy wait ignored the timeout")
+native._region_close(int(handle))
 assert driver.count(1) == int(expected == "map" or int(stage) == 1)
 assert driver.count(7) == int(link_calls)
 assert driver.count(8) == int(map_calls)
 assert driver.count(4) == driver.count(5) == int(map_calls)
+if int(map_calls) == 2:
+    driver.history.restype = ctypes.c_char_p
+    first = "import link reserve map-ub"
+    if int(stage) == 1:
+        first += " grant unmap"
+    assert driver.history().decode() == first + " free release import reserve map-default unmap free release"
 """
     args = [str(counter_driver), str(stage), expected, str(link_calls), str(map_calls), link]
     library_paths = (str(counter_driver.parent), os.getenv("LD_LIBRARY_PATH"))
@@ -2356,6 +2403,35 @@ assert driver.count(4) == driver.count(5) == int(map_calls)
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "stage,error,cleanup",
+    [
+        (11, "aclrtUnmapMem", "unmap unmap free release"),
+        (12, "aclrtMapMem", "unmap free release import reserve map-default free release"),
+    ],
+)
+def test_counter_ub_fallback_failure_aborts_import(counter_driver, stage, error, cleanup):
+    program = r"""
+import ctypes
+import sys
+driver = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
+driver.history.restype = ctypes.c_char_p
+driver.set_link_type(2)
+driver.fail_stage(int(sys.argv[2]))
+import _task_interface as native
+try:
+    native._region_import_onboard(4, 23, 4096, "counter-test", True)
+except RuntimeError as error:
+    assert sys.argv[3] in str(error), error
+else:
+    raise AssertionError("failed fallback published a counter handle")
+assert driver.history().decode() == "import link reserve map-ub grant " + sys.argv[4], driver.history()
+"""
+    subprocess.run(
+        [sys.executable, "-c", program, str(counter_driver), str(stage), error, cleanup], check=True, timeout=30
+    )
 
 
 def test_fabric_window_retains_huge_pages_without_counter_access(counter_driver):

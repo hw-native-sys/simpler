@@ -235,10 +235,11 @@ ep.signal_wait(
 
 `Add` is a convenience read-modify-write operation, not an atomic operation.
 
-On hardware, the plan requests Host mapping if the runtime exposes
-`aclrtMemSetAccess`. The L3 Host chooses the actual counter access path when it
-imports the provider's counter range. The driver results for that device
-determine which path it takes.
+For a same-node shareable VMM counter, the planner offers Host mapping
+first when the runtime exposes `aclrtMemSetAccess`. It also offers four-byte
+copies so a copy-only policy can admit the region. If the policy rejects
+both candidates, planning fails. When the plan requests mapping, the L3 Host
+checks the actual driver capabilities while importing the counter range.
 
 1. For a mapping attempt, query the Host–Device connection with
    `aclrtGetDeviceInfo`. A non-UB result or unavailable query uses the default
@@ -261,6 +262,13 @@ importing device's mapping. If the runtime has no Host grant API, the Host
 imports directly for copies. If the default import or device mapping fails,
 region creation fails. Onboard payload transfers use `aclrtMemcpy` through the
 separate payload import. Simulation reads and writes POSIX shared memory.
+
+The L3 Host releases the GIL and polls the counter until the comparison
+succeeds or the timeout expires. It holds the mapping lease throughout the
+wait. After an unsuccessful read, if time remains, the Host requests a
+5 µs sleep for mapped or simulated counters and 50 µs for ACL copies.
+This limits CPU use during long device computations. Timer slack and
+scheduling can delay the next poll beyond the requested interval.
 
 The primitive layer requires only 4-byte counter-address alignment, allowing
 one writer to pack related counters into the same cache line.
