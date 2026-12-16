@@ -41,7 +41,7 @@ DONE 与 run 汇总不同。消费者直接观察 producer gate，
 
 ## 完成监督与双向清退
 
-AICPU 在开启 `args_dump`/chip swimlane 时监督 sink 完成与延迟结算，并在收齐后主动发送 `EXIT`；正常稳态下则走直退监控，核直接自退役并自清 `aicore_done`/`aicpu_ready`，异常或超时时按需补发 `EXIT` 唤醒同辈核。
+AICPU 在开启 `args_dump`、chip swimlane 或 Core Swimlane 增量拷贝时监督 sink 完成与延迟结算，并在收齐后主动发送 `EXIT`；正常稳态下则走直退监控，核直接自退役并自清 `aicore_done`/`aicpu_ready`，异常或超时时按需补发 `EXIT` 唤醒同辈核。
 首错禁止新成功执行，未执行责任可以取消，在途 kernel 的真实资源责任仍必须退休。
 失败 terminal 同时保留首个执行错误与清退结果，不能拿后来的关闭失败覆盖首错。
 

@@ -354,7 +354,7 @@ preparation failures, `sched_error_code`, and a two-stage progress watchdog
 during `platform_retire_calendar_handshake_group`, publishing `EXIT` on demand
 (`lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT`) and arming the teardown deadline
 upon fault or stall so waiting peer cores can still retire. Runs with
-`args_dump` or chip swimlane retain supervisor completion polling and explicit
+`args_dump`, chip swimlane or incremental Core Swimlane capture retain supervisor polling and explicit
 `EXIT` broadcast. The helper checks each ACK with relaxed atomic loads against
 `lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT` (or the broadcast word). Once
 all cores match or the shared deadline expires, the helper issues

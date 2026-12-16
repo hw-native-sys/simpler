@@ -12,8 +12,10 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <iosfwd>
 #include <functional>
@@ -22,6 +24,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common/l0_profiling.h"
@@ -83,7 +86,7 @@ public:
     L0ConfigArgs config_args(uint64_t dfx_shm) const;
     void set_register_table(uint64_t register_table) { reg_addr_table_ = register_table; }
     int read_terminal_snapshot(const std::atomic<bool> *abandon = nullptr);
-    bool terminal_range(size_t core, L0RingRange *range) const;
+    bool terminal_range(size_t core, L0RingRange *range, const L0Cursor *consumed = nullptr) const;
     bool copied_snapshots(size_t core, L0CoreRegSnapshot &start, L0CoreEndSnapshot &end) const;
     int reset(bool abandon_device_resources = false) noexcept;
     bool active() const { return device_id_ >= 0; }
@@ -125,12 +128,46 @@ public:
         uint64_t execution_sequence, uint64_t recording_key, const std::string &output_prefix,
         const L0CaptureChannels &channels, bool continuous, const std::atomic<bool> *abandon
     );
+    // Bind once per slot. Retirement requests a pause without waiting for I/O.
+    int initialize_live_drain(
+        const std::function<int()> &bind_thread, const std::atomic<bool> *abandon,
+        const std::function<void()> &on_device_failure = {}
+    );
+    void resume_live_drain();
+    void request_live_drain_pause();
+    void stop_live_drain();
     void finalize_capture(bool abandon_device_resources);
 
     bool device_io_failed() const { return device_io_failed_.load(std::memory_order_acquire); }
 
 private:
-    int reset_shm();
+    friend class L0ReaderTestPeer;
+    struct CounterBounds {
+        int64_t min_excess{0};
+        uint32_t last_before{0};
+        bool overcopied{false};
+
+        void observe(const L0Cursor &cursor, uint64_t copied);
+    };
+
+    struct LivePrefix {
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> file{nullptr, std::fclose};
+        L0Cursor first{}, begin{}, end{};
+        uint64_t bytes{0};
+        CounterBounds counts;
+        uint32_t last_bytes{0};
+        uint32_t sequence{0};
+        uint32_t error{L0_DFX_CAPTURE_OK};
+        int staging_errno{0};
+    };
+
+    void drain_live(const std::atomic<bool> *abandon);
+    void pause_live_drain();
+    int copy_offer(uint32_t core, uint32_t sequence, std::vector<uint8_t> &bytes, const std::atomic<bool> *abandon);
+    int
+    read_range(uint32_t core, const L0RingRange &range, std::vector<uint8_t> &bytes, const std::atomic<bool> *abandon);
+    int verify_guard(uint32_t core, const L0RingRange &range, bool &intact, const std::atomic<bool> *abandon);
+    int reset_shm(const std::atomic<bool> *abandon = nullptr);
     bool terminal_observed(const L0BufferState &state) const;
     int collect_retired_buffers(const std::atomic<bool> *abandon);
     int copy_terminal_ranges(std::ostream &output, const std::atomic<bool> *abandon);
@@ -149,13 +186,24 @@ private:
         bool complete{false};
     };
 
-    int copy_to_device(volatile void *destination, const void *source, size_t bytes);
-    int copy_from_device(volatile void *destination, const volatile void *source, size_t bytes);
+    int copy_to_device(
+        volatile void *destination, const void *source, size_t bytes, const std::atomic<bool> *abandon = nullptr
+    );
+    int copy_from_device(
+        volatile void *destination, const volatile void *source, size_t bytes, const std::atomic<bool> *abandon
+    );
 
     void *shm_dev_{nullptr};
     std::unique_ptr<uint8_t, decltype(&std::free)> shm_host_{nullptr, &std::free};
     size_t shm_size_{0};
     std::vector<CoreOutput> outputs_;
+    std::vector<LivePrefix> live_;
+    // State transitions hold drain_mutex_. The copy loop polls the state without the lock.
+    enum class DrainState { Idle, Active, Pausing, Stopping };
+    std::mutex drain_mutex_;
+    std::condition_variable drain_changed_;
+    std::atomic<DrainState> drain_state_{DrainState::Idle};
+    std::thread drain_thread_;
     bool output_failed_{false};
     uint64_t recording_key_{0};
     bool terminal_pending_{false};

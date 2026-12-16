@@ -1087,9 +1087,9 @@ int DeviceRunner::start_l0_capture(PreparedExecution &prepared) {
     int rc = PTO_RUNTIME_ERR_INTERNAL;
     try {
         // On a borrowed context the submitter is already bound to the caller's
-        // context. The retained writer must use that same context for GM reads.
+        // context. Both live readers and the retained writer bind it for GM reads.
         rtContext_t context = owned_context_;
-        rc = retained && context == nullptr ? rtCtxGetCurrent(&context) : 0;
+        rc = context == nullptr ? rtCtxGetCurrent(&context) : 0;
         if (rc == 0) {
             rc = l0_runs_.initialize(
                 retained, device_id_, PLATFORM_MAX_CORES, prepared.kernel_args.args.regs,

@@ -62,6 +62,7 @@ std::mutex retire_mutex;
 int scheduler_timeout_ms = 0;
 bool l0_enabled = false;
 std::vector<uint32_t> l0_starts;
+std::vector<uint32_t> l0_checkpoints;
 std::vector<CoreType> l0_types;
 size_t starts_at_notification = 0;
 int l0_snapshots = 0;
@@ -160,9 +161,11 @@ uint64_t read_reg(uint64_t, RegId) {
 }
 uint64_t get_platform_regs() { return reinterpret_cast<uint64_t>(pmu_registers.data()); }
 extern "C" bool is_l0_swimlane_enabled() { return l0_enabled; }
+bool is_l0_incremental_copy_enabled() { return l0_enabled; }
 void l0_live_capture_note_core_type(uint32_t, bool is_aic) {
     l0_types.push_back(is_aic ? CoreType::AIC : CoreType::AIV);
 }
+void l0_live_capture_checkpoint(uint32_t id) { l0_checkpoints.push_back(id); }
 void l0_live_capture_task_start(uint32_t id) { l0_starts.push_back(id); }
 extern "C" void simpler_aicpu_l0_snapshot() { ++l0_snapshots; }
 
@@ -209,6 +212,7 @@ protected:
         exit_signals.clear();
         l0_enabled = false;
         l0_starts.clear();
+        l0_checkpoints.clear();
         l0_types.clear();
         starts_at_notification = 0;
         l0_snapshots = 0;
@@ -362,7 +366,7 @@ TEST_F(HbgRetirementWiring, L0UsesReportedPhysicalIdsBeforeStartAndSnapshotsOnly
     alignas(32) uint32_t notify = 0;
     runtime->dev.scheduler_bootstrap.lifecycle_notify_address = reinterpret_cast<uint64_t>(&notify);
     AicoreLifecycle lifecycle;
-    ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
+    ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 2, reinterpret_cast<uint64_t>(kAddrs.data())), 0);
     const std::vector<uint32_t> ids{2, 0, 1};
     for (int i = 0; i < 3; ++i) {
         auto &report = runtime->get_workers()[i];
@@ -370,7 +374,8 @@ TEST_F(HbgRetirementWiring, L0UsesReportedPhysicalIdsBeforeStartAndSnapshotsOnly
         report.core_type = i == 1 ? CoreType::AIC : CoreType::AIV;
         report.aicore_done = i + 1;
     }
-    lifecycle.handshake_partition(runtime.get(), 0, 1);
+    lifecycle.handshake_partition(runtime.get(), 0, 2);
+    lifecycle.handshake_partition(runtime.get(), 1, 2);
     ASSERT_EQ(lifecycle.validate_discovery(), 0);
     l0_enabled = true;
     lifecycle.publish_lifecycle_start();
@@ -379,9 +384,16 @@ TEST_F(HbgRetirementWiring, L0UsesReportedPhysicalIdsBeforeStartAndSnapshotsOnly
     EXPECT_EQ(starts_at_notification, ids.size());
     EXPECT_FALSE(lifecycle.settle_run_diagnostics(runtime.get(), true));
     EXPECT_EQ(l0_snapshots, 0);
+    lifecycle.checkpoint_l0_partition(0);
+    EXPECT_EQ(l0_checkpoints, (std::vector<uint32_t>{2}));
+    lifecycle.checkpoint_l0_partition(1);
+    EXPECT_EQ(l0_checkpoints, ids);
     ASSERT_EQ(lifecycle.release_partition(runtime.get(), 0, true), 0);
+    ASSERT_EQ(lifecycle.release_partition(runtime.get(), 1, true), 0);
     lifecycle.signal_shutdown_partition(0);
+    lifecycle.signal_shutdown_partition(1);
     ASSERT_EQ(lifecycle.finish_shutdown_partition(0, runtime.get()), 0);
+    ASSERT_EQ(lifecycle.finish_shutdown_partition(1, runtime.get()), 0);
     EXPECT_TRUE(lifecycle.settle_run_diagnostics(runtime.get(), false));
     EXPECT_EQ(l0_snapshots, 1);
 }
