@@ -14,11 +14,10 @@
 1. Read the required commit from ``pto_isa.pin``.
 2. If a managed checkout already exists **clean and at exactly the pin**, use it
    as-is — it already *is* the pinned ISA, so no checkout and no network.
-3. Otherwise (missing, wrong revision, or dirty) obtain the pin fresh: clone
-   over HTTPS (``--no-checkout`` so the default branch is never materialized)
-   and force-check-out the pin. GitHub is attempted three times; if it cannot
-   provide the complete pinned checkout, fall back to the GitCode mirror.
-4. Verify HEAD exactly matches the pin before returning.
+3. On a self-hosted Actions runner, try the runner's Git object cache.
+4. Otherwise clone over HTTPS with ``--no-checkout`` and force-check-out the
+   pin. Try GitHub three times before falling back to the GitCode mirror.
+5. Verify HEAD exactly matches the pin before returning.
 
 Two deliberate choices:
 
@@ -35,18 +34,21 @@ Two deliberate choices:
   ``--no-checkout`` (never materialize the default branch) plus a forced
   checkout of the pin sidesteps that entirely.
 
-Lock file under build/ serializes concurrent clones from parallel processes.
+A lock under build/ protects the managed checkout. A separate lock beside
+the bare repository serializes writes. Cache hits bypass that lock.
 """
 
 import fcntl
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
 import time
 from collections.abc import Iterable
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Optional
 
 from .environment import PROJECT_ROOT
@@ -56,6 +58,19 @@ from .environment import PROJECT_ROOT
 # transient failures before falling back to the GitCode mirror.
 _CLONE_ATTEMPTS = 3
 _CLONE_RETRY_BACKOFF_S = 2
+_STORE_LOCK_TIMEOUT_S = 120
+
+# A parent Git command or hook may export paths belonging to a different checkout.
+_GIT_REPOSITORY_PATHS = (
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_SHALLOW_FILE",
+    "GIT_GRAFT_FILE",
+)
 
 logger = logging.getLogger(__name__)
 
@@ -254,8 +269,14 @@ def _run_git(
     check: bool = False,
 ) -> subprocess.CompletedProcess:
     """Run a git subcommand and capture stdout/stderr as text."""
+    env = os.environ.copy()
+    for key in _GIT_REPOSITORY_PATHS:
+        env.pop(key, None)
+    # Ownership and object corruption checks rely on Git diagnostics.
+    env["LC_ALL"] = "C"
     return subprocess.run(
         ["git"] + args,
+        env=env,
         check=check,
         capture_output=True,
         text=True,
@@ -424,8 +445,112 @@ def _clone_from_remote(target: Path, commit: str, remote: str, attempts: int, ve
     return False
 
 
+def _runner_store() -> Optional[Path]:
+    if os.environ.get("RUNNER_ENVIRONMENT") != "self-hosted":
+        return None
+    root = Path(os.environ.get("CI_CACHE_ROOT") or Path.home() / ".cache")
+    return root / "simpler" / "pto-isa.git" if root.is_absolute() else None
+
+
+def _has_pin(store: Path, ref: str, commit: str) -> bool:
+    saved = _run_git([f"--git-dir={store}", "rev-parse", "--verify", ref])
+    return saved.returncode == 0 and saved.stdout.strip() == commit
+
+
+def _acquire_store_lock(fd: int, timeout: float) -> bool:
+    """Wait up to timeout seconds for a cache writer, or try once for repair."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(remaining, 0.1))
+
+
+def _clone_from_runner(store: Path, target: Path, commit: str, verbose: bool) -> bool:
+    """Only writers take the lock. Git publishes each pin ref after its objects."""
+    ref = f"refs/heads/pin-{commit}"
+    if not _has_pin(store, ref, commit):
+        store.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with store.with_suffix(".lock").open("a") as lock:
+            if not _acquire_store_lock(lock.fileno(), _STORE_LOCK_TIMEOUT_S):
+                logger.warning("PTO-ISA runner cache busy, trying a fresh clone")
+                return False
+            if not store.exists():
+                _run_git(["init", "--bare", str(store)], check=True)
+            if not _has_pin(store, ref, commit):
+                logger.info("Fetching PTO-ISA %s into the runner cache", commit)
+                _run_git(
+                    [f"--git-dir={store}", "fetch", "--no-tags", _PTO_ISA_GITHUB_HTTPS, f"{commit}:{ref}"],
+                    timeout=120,
+                    check=True,
+                )
+
+    # Independent objects let a job outlive a repair or removal of the store.
+    logger.info("Preparing PTO-ISA %s from the runner cache", commit)
+    _remove_clone(target, verbose)
+    if target.exists() or target.is_symlink():
+        return False
+    _run_git(["init", str(target)], check=True)
+    _run_git(
+        ["-c", "fetch.fsckObjects=true", "fetch", "--depth=1", "--no-tags", str(store), ref],
+        cwd=target,
+        check=True,
+    )
+    _run_git(["checkout", "--detach", "--force", commit], cwd=target, check=True)
+    return _is_cloned(target) and _is_pristine_at_commit(target, commit, verbose)
+
+
+def _repair_runner_store(store: Path, target: Path, commit: str, verbose: bool) -> None:
+    """Rebuild a damaged bare repository from a verified fallback checkout."""
+    if store.is_symlink() or not store.is_dir():
+        return
+    if not _is_cloned(target) or not _is_pristine_at_commit(target, commit, verbose):
+        return
+    with store.with_suffix(".lock").open("a") as lock:
+        if not _acquire_store_lock(lock.fileno(), timeout=0):
+            return
+        # A job-local failure or a concurrent repair leaves a healthy store intact.
+        git_dir = f"--git-dir={store}"
+        if _run_git([git_dir, "rev-parse", "--is-bare-repository"], check=True).stdout.strip() != "true":
+            return
+        # A corrupt loose commit can abort fsck. Other fatal errors do not prove damage.
+        fsck = _run_git([git_dir, "fsck", "--no-dangling"])
+        corrupt_object = fsck.returncode == 128 and re.search(
+            r"^error: [0-9a-f]{40}: object corrupt or missing:", fsck.stderr, re.MULTILINE
+        )
+        if not (0 < fsck.returncode < 128 or corrupt_object):
+            return
+        with TemporaryDirectory(dir=store.parent) as staging:
+            fresh = Path(staging) / "fresh.git"
+            _run_git(["init", "--bare", str(fresh)], check=True)
+            _run_git(
+                [
+                    f"--git-dir={fresh}",
+                    "-c",
+                    "fetch.fsckObjects=true",
+                    "fetch",
+                    "--no-tags",
+                    str(target),
+                    f"{commit}:refs/heads/pin-{commit}",
+                ],
+                check=True,
+            )
+            old = store.rename(Path(staging) / "damaged.git")
+            try:
+                fresh.rename(store)
+            except OSError:
+                old.rename(store)
+                raise
+        logger.info("Rebuilt the PTO-ISA runner cache at %s", commit)
+
+
 def _clone(target: Path, commit: str, verbose: bool) -> bool:
-    """Fresh-clone PTO-ISA to `target` over HTTPS and land it on `commit`.
+    """Obtain a fresh checkout of PTO-ISA at `commit`, preferring local objects.
 
     Any existing checkout at `target` is removed first, so this always yields a
     clean tree at exactly `commit` — the sync can never be blocked by local
@@ -445,26 +570,34 @@ def _clone(target: Path, commit: str, verbose: bool) -> bool:
             logger.warning(f"Failed to create clone parent dir: {e}")
         return False
 
+    store = None
     try:
-        if _clone_from_remote(
-            target,
-            commit,
-            _PTO_ISA_GITHUB_HTTPS,
-            attempts=_CLONE_ATTEMPTS,
-            verbose=verbose,
-        ):
+        store = _runner_store()
+        if store and _clone_from_runner(store, target, commit, verbose):
             return True
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        logger.warning("PTO-ISA runner cache unavailable, trying a fresh clone (%s)", exc)
 
-        logger.warning(
-            f"GitHub could not provide PTO-ISA commit {commit} after {_CLONE_ATTEMPTS} attempts; "
-            f"falling back to {_PTO_ISA_GITCODE_HTTPS}"
-        )
-        return _clone_from_remote(target, commit, _PTO_ISA_GITCODE_HTTPS, attempts=1, verbose=verbose)
+    try:
+        if not _clone_from_remote(target, commit, _PTO_ISA_GITHUB_HTTPS, attempts=_CLONE_ATTEMPTS, verbose=verbose):
+            logger.warning(
+                f"GitHub could not provide PTO-ISA commit {commit} after {_CLONE_ATTEMPTS} attempts; "
+                f"falling back to {_PTO_ISA_GITCODE_HTTPS}"
+            )
+            if not _clone_from_remote(target, commit, _PTO_ISA_GITCODE_HTTPS, attempts=1, verbose=verbose):
+                return False
     except Exception as e:  # noqa: BLE001
         if verbose:
             logger.warning(f"Failed to clone pto-isa: {e}")
         _remove_clone(target, verbose)
         return False
+
+    if store:
+        try:
+            _repair_runner_store(store, target, commit, verbose)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            logger.warning("Skipping PTO-ISA runner cache repair (%s)", exc)
+    return True
 
 
 def prepared_pto_isa_root() -> str:
@@ -506,31 +639,17 @@ def _ensure_locked(clone_path: Path, required_commit: str, verbose: bool) -> Opt
     # Reuse an existing checkout ONLY when it is already exactly the pin: a clean
     # working tree at HEAD == pin already *is* the pinned ISA (git objects are
     # content-addressed), so use it as-is — no checkout, no network. This is the
-    # warm-cache path on persistent runners.
+    # fast path for subsequent calls in the same job.
     if _is_cloned(clone_path) and _is_pristine_at_commit(clone_path, required_commit, verbose=verbose):
         return str(clone_path.resolve())
 
-    # Otherwise (missing, wrong revision, or dirty) obtain the pin *fresh* rather
-    # than checking out over the existing tree: re-clone directly at the pin. We
-    # never reset/force-checkout a dirty cache in place, so the build never uses
-    # a checkout that was patched over local modifications.
-    if not _clone(clone_path, required_commit, verbose=verbose):
-        # A parallel process holding a separate lock may have prepared the
-        # checkout concurrently; accept its result only if it landed on the pin.
-        if not (_is_cloned(clone_path) and get_pto_isa_head(str(clone_path)) == required_commit):
-            return None
+    # A failed clone can still leave a checkout prepared by a concurrent job.
+    # Every path, including remote fallback, must satisfy the same pin and cleanliness checks.
+    cloned = _clone(clone_path, required_commit, verbose=verbose)
+    if not _is_cloned(clone_path) or not _is_pristine_at_commit(clone_path, required_commit, verbose=verbose):
         if verbose:
-            logger.info("pto-isa prepared at the pin by another process")
-
-    if not _is_cloned(clone_path):
-        if verbose:
-            logger.warning(f"pto-isa path exists but missing include directory: {clone_path / 'include'}")
+            logger.warning(f"Expected a clean PTO-ISA checkout at {clone_path} matching {required_commit}")
         return None
-
-    actual_commit = get_pto_isa_head(str(clone_path))
-    if actual_commit != required_commit:
-        if verbose:
-            logger.warning(f"pto-isa HEAD mismatch: expected {required_commit}, got {actual_commit or '<unknown>'}")
-        return None
-
+    if not cloned and verbose:
+        logger.info("pto-isa prepared at the pin by another process")
     return str(clone_path.resolve())

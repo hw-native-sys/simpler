@@ -68,8 +68,7 @@ jobs:
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           source .venv/bin/activate
-          cmake -B build/ut-toolkit -S tests/ut/cpp -DSIMPLER_ENABLE_TOOLKIT_TESTS=ON -DSIMPLER_ENABLE_HARDWARE_TESTS=OFF
-          cmake --build build/ut-toolkit --target ut_toolkit_a5
+          bash tools/ci/build_npu_ut.sh a5 toolkit
           ctest --test-dir build/ut-toolkit -L '^requires_toolkit$' -L '^ut_a5$' \
             --output-on-failure --timeout 300 --no-tests=error
 
@@ -79,8 +78,7 @@ jobs:
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           source .venv/bin/activate
-          cmake -B build/ut-hardware -S tests/ut/cpp -DSIMPLER_ENABLE_HARDWARE_TESTS=ON -DSIMPLER_ENABLE_TOOLKIT_TESTS=OFF
-          cmake --build build/ut-hardware --target ut_hardware_a5
+          bash tools/ci/build_npu_ut.sh a5 hardware
 
       - name: Build hardware UT fixtures on the host (a5)
         id: prepare
