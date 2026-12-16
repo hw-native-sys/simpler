@@ -56,6 +56,7 @@ a2a3_platform_case(test_async_backends.cpp
 
 # In-die submit.h includes the pinned PTO RDMA request types.
 a2a3_platform_case(test_rdma_in_die_submit.cpp
-    INCLUDES "${_pto_root}/include" "${_pto_root}/pkg_inc")
+    INCLUDES "${_pto_root}/include" "${_pto_root}/pkg_inc"
+        "${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer/runtime")
 
 simpler_ut_glob_cases(a2a3_platform_case)

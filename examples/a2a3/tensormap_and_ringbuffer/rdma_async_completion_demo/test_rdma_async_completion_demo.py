@@ -13,13 +13,13 @@ import torch
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
 
-from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
+from simpler_setup import Scalar, SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _rehosted_buffer_for
 
 COUNT = 64
 SLOTS = ("put_src", "put_dst", "get_src", "get_dst")
 DOMAIN = "rdma_put_get"
-SIGNATURE = [D.IN, D.IN, D.IN, D.OUT, D.IN, D.IN]
+SIGNATURE = [D.IN, D.IN, D.IN, D.OUT, D.IN, D.IN, D.IN]
 
 
 def rdma_host_orchestration(orch, callables, task_args, config):
@@ -47,6 +47,7 @@ def rdma_host_orchestration(orch, callables, task_args, config):
             args.add_tensor(view, access)
         args.add_scalar(domain.device_context(rank, workspace_engines=("rdma",)))
         args.add_scalar(1 - rank)
+        args.add_scalar(task_args.reuse_session)
         orch.submit_next_level(callables.rdma, args, config, worker=rank)
 
 
@@ -75,11 +76,13 @@ class TestRdmaAsyncCompletionDemo(SceneTestCase):
     }
     CASES = [
         {
-            "name": "put_get_256b",
+            "name": "put_get_256b_reuse" if reuse else "put_get_256b",
             "platforms": ["a2a3"],
             "manual": ["a2a3"],
             "config": {"device_count": 2, "num_sub_workers": 0},
+            "params": {"reuse_session": reuse},
         }
+        for reuse in (False, True)
     ]
     RTOL = ATOL = 0
 
@@ -95,7 +98,7 @@ class TestRdmaAsyncCompletionDemo(SceneTestCase):
                     TensorArg(f"get_dst_{rank}", torch.zeros_like(source)),
                 )
             )
-        return TaskArgsBuilder(*tensors)
+        return TaskArgsBuilder(*tensors, Scalar("reuse_session", int(params["reuse_session"])))
 
     def compute_golden(self, args, params):
         for rank in range(2):

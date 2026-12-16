@@ -48,6 +48,10 @@ struct ScriptHolder {
     uint32_t local_rank{0};
     uint32_t qp{0};
     uint32_t sync_id{0};
+    uint8_t *staged_scratch{nullptr};
+    uint32_t staged_bytes{0};
+    uint32_t staged_sync{0};
+    uint32_t staged_peer{0};
 
     void reset() { *this = ScriptHolder{}; }
 };
@@ -65,7 +69,7 @@ void TASSIGN(Tensor &view, typename Tensor::DType *addr) {
 
 namespace pto::comm {
 
-enum class DmaEngine : uint32_t { RDMA = 2 };
+enum class DmaEngine : uint32_t { SDMA = 0, RDMA = 2 };
 
 enum class CompletionKind : uint32_t { RDMA_IN_DIE_CQE = 4 };
 
@@ -76,10 +80,19 @@ struct AsyncCompletionRecord {
 };
 
 struct AsyncSession {
-    __gm__ uint8_t *workspace{nullptr};
-    uint32_t my_rank{0};
-    uint32_t qp{0};
-    uint32_t sync_id{0};
+    DmaEngine engine{DmaEngine::SDMA};
+    bool valid{false};
+    __gm__ uint8_t *contextGm{nullptr};
+    struct {
+        struct {
+            uint32_t myPe{0};
+            RdmaBackend backend{RdmaBackend::IN_DIE};
+        } rdma;
+    } cfg;
+    uint8_t *tmpBufAddr{nullptr};
+    uint32_t tmpBufSize{0};
+    uint32_t qpIdxBase{0};
+    uint32_t syncId{0};
 };
 
 struct AsyncEvent {
@@ -102,14 +115,19 @@ struct AsyncEvent {
 
 template <DmaEngine engine, typename Scratch>
 bool BuildAsyncSession(
-    Scratch &, __gm__ uint8_t *workspace, uint32_t my_pe, AsyncSession &session, uint32_t sync_id, uint32_t qp_index
+    Scratch &scratch, __gm__ uint8_t *workspace, uint32_t my_pe, AsyncSession &session, uint32_t sync_id,
+    uint32_t qp_index = 0
 ) {
     (void)engine;
     if (!g_script.session_ok) return false;
-    session.workspace = workspace;
-    session.my_rank = my_pe;
-    session.qp = qp_index;
-    session.sync_id = sync_id;
+    session.engine = engine;
+    session.valid = true;
+    session.contextGm = workspace;
+    session.cfg.rdma.myPe = my_pe;
+    session.tmpBufAddr = scratch.data;
+    session.tmpBufSize = sizeof(scratch.data);
+    session.qpIdxBase = qp_index;
+    session.syncId = sync_id;
     g_script.local_rank = my_pe;
     g_script.qp = qp_index;
     g_script.sync_id = sync_id;
@@ -126,6 +144,7 @@ struct RdmaTmpBuffer {
 
 struct RdmaExecContext {
     __gm__ uint8_t *contextGm{nullptr};
+    RdmaBackend backend{RdmaBackend::IN_DIE};
     uint32_t destRankId{0};
     uint32_t qpIdx{0};
     uint32_t myPe{0};
@@ -147,11 +166,13 @@ namespace rdma {
 
 inline RdmaExecContext MakeExecContext(const AsyncSession &session, uint32_t peer) {
     RdmaExecContext ctx;
-    ctx.contextGm = session.workspace;
+    ctx.contextGm = session.contextGm;
     ctx.destRankId = peer;
-    ctx.qpIdx = session.qp;
-    ctx.myPe = session.my_rank;
-    ctx.syncId = session.sync_id;
+    ctx.qpIdx = session.qpIdxBase;
+    ctx.myPe = session.cfg.rdma.myPe;
+    ctx.backend = session.cfg.rdma.backend;
+    ctx.tmpBuf = {session.tmpBufAddr, session.tmpBufSize};
+    ctx.syncId = session.syncId;
     return ctx;
 }
 
@@ -182,7 +203,11 @@ inline bool Lock(Queue *, uint32_t, RdmaTmpBuffer, uint32_t, bool, uint64_t) {
 
 inline void Unlock(Queue *, uint32_t, uint32_t, RdmaTmpBuffer, uint32_t) { g_script.device.push_back("unlock"); }
 
-inline void StageWqe(const RdmaExecContext &, Queue *, uint32_t, const Transfer &transfer, uint32_t, uint32_t) {
+inline void StageWqe(const RdmaExecContext &ctx, Queue *, uint32_t, const Transfer &transfer, uint32_t, uint32_t) {
+    g_script.staged_scratch = ctx.tmpBuf.addr;
+    g_script.staged_bytes = ctx.tmpBuf.size;
+    g_script.staged_sync = ctx.syncId;
+    g_script.staged_peer = ctx.destRankId;
     g_script.device.push_back("stage");
     g_script.local_addr = transfer.local;
     g_script.remote_addr = transfer.remote;
@@ -191,7 +216,9 @@ inline void StageWqe(const RdmaExecContext &, Queue *, uint32_t, const Transfer 
 }
 
 template <typename T>
-inline void Store(uint64_t, T, RdmaTmpBuffer, uint32_t) {
+inline void Store(uint64_t address, T value, RdmaTmpBuffer, uint32_t) {
+    // Repeated posts must observe the published SQ head, just as the device does.
+    std::memcpy(reinterpret_cast<void *>(address), &value, sizeof(value));
     g_script.device.push_back("store");
 }
 
@@ -206,6 +233,33 @@ inline Queue *GetQueue(const RdmaInfo *info, uint32_t peer, uint32_t qp) {
 #include "comm/async/backends/rdma/submit.h"
 #include "platform_comm/comm_context.h"
 #include "runtime_status/error_codes.h"
+
+// Device operations are scripted above; the completion callback records the
+// real slab writer's registrations so duplicate registration is observable.
+#define PTO_ASYNC_KERNEL_API_H
+using CompletionToken = simpler::comm::async::CompletionToken;
+inline constexpr uint32_t MAX_COMPLETIONS_PER_TASK = 64;
+struct AsyncCtx {
+    struct Token {
+        bool is_valid() const { return true; }
+    } task_token;
+    uint32_t *completion_count;
+    int32_t *completion_error_code;
+    CompletionToken *completion_entries;
+    uint32_t completion_capacity;
+};
+inline bool async_ctx_is_deferred(const AsyncCtx &) { return true; }
+inline bool register_completion_condition(AsyncCtx &ctx, const CompletionToken &token) {
+    if (*ctx.completion_count >= ctx.completion_capacity) return false;
+    ctx.completion_entries[(*ctx.completion_count)++] = token;
+    return true;
+}
+namespace pto2::detail {
+inline void defer_error(AsyncCtx &ctx, int32_t error) { *ctx.completion_error_code = error; }
+inline void defer_flush(AsyncCtx &) {}
+}  // namespace pto2::detail
+#include "platform_comm/async/slab_writer.h"
+#include "backend/rdma/rdma_completion_kernel.h"
 
 namespace {
 
@@ -267,7 +321,9 @@ struct ProtocolWriter {
     }
 };
 
-struct Scratch {};
+struct Scratch {
+    alignas(32) uint8_t data[256]{};
+};
 
 struct WordTensor {
     using DType = uint32_t;
@@ -282,12 +338,12 @@ struct WordTensor {
     int64_t GetStride(int dim) { return dim == 4 ? inner_stride : elements; }
 };
 
-template <uint32_t QpCount = 1>
+template <uint32_t QpCount = 1, uint32_t RankCount = 2>
 struct World {
     struct Storage {
         pto::comm::rdma::RdmaInfo info{};
-        pto::comm::rdma::in_die::Queue queues[2 * QpCount]{};
-        pto::comm::rdma::RdmaMemInfo memory[3]{};
+        pto::comm::rdma::in_die::Queue queues[RankCount * QpCount]{};
+        pto::comm::rdma::RdmaMemInfo memory[RankCount + 1]{};
     } storage{};
     alignas(128) uint32_t head{1};
     alignas(128) uint32_t tail{0};
@@ -308,7 +364,7 @@ struct World {
         info.magic = pto::comm::rdma::kRdmaWorkspaceMagic;
         info.version = pto::comm::rdma::kRdmaWorkspaceVersion;
         info.backend = pto::comm::RdmaBackend::IN_DIE;
-        info.rankCount = 2;
+        info.rankCount = RankCount;
         info.qpNum = QpCount;
         info.sqPtr = reinterpret_cast<uint64_t>(&storage.queues);
         info.scqPtr = info.sqPtr;
@@ -331,7 +387,7 @@ struct World {
         storage.memory[0] = {4096, reinterpret_cast<uint64_t>(local_window), 11, 12};
         storage.memory[1] = {4096, reinterpret_cast<uint64_t>(remote_window), 13, 14};
         context.rankId = 0;
-        context.rankNum = 2;
+        context.rankNum = RankCount;
         context.winSize = 4096;
         context.windowsIn[0] = reinterpret_cast<uint64_t>(local_window);
         set_comm_workspace(context, CommWorkspaceKind::RDMA, reinterpret_cast<uint64_t>(&storage), sizeof(storage));
@@ -356,9 +412,9 @@ int doorbell_stores() {
     return count;
 }
 
-template <uint32_t QpCount>
-void expect_success_record(World<QpCount> &world, uint32_t queue_index = 1) {
-    const uint32_t index = 1;
+template <uint32_t QpCount, uint32_t RankCount>
+void expect_success_record(World<QpCount, RankCount> &world, uint32_t queue_index = 1, uint32_t index = 0) {
+    if (index == 0) index = world.head;
     const auto &cq = world.storage.queues[queue_index].cq;
     g_script.record_addr = reinterpret_cast<uint8_t *>(cq.buffer + uint64_t(index & (cq.depth - 1)) * cq.stride);
     g_script.record_expected = (index & cq.depth) == 0 ? 1U : 0U;
@@ -667,6 +723,245 @@ TEST(InDieSubmit, AcceptedPostCommitsOneInDieToken) {
     EXPECT_EQ(writer.tokens[0].expected_value, 0u);
     EXPECT_EQ(writer.tokens[0].addr, (uint64_t{1} << 32) | 2);
     EXPECT_EQ(writer.tokens[0].backend_cookie, reinterpret_cast<uint64_t>(&world.storage));
+}
+
+TEST(InDieSubmit, PublicTensorEntryRejectsNonzeroQpEvenWhenAvailable) {
+    g_script.reset();
+    World<2> world;
+    Scratch scratch;
+    auto *workspace = reinterpret_cast<uint8_t *>(&world.storage);
+    pto::comm::AsyncSession session;
+    ASSERT_TRUE(pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(scratch, workspace, 0, session, 3, 1));
+    WordTensor local{reinterpret_cast<uint32_t *>(world.local_window), 16};
+    auto peer = RdmaPeerTensor(local, workspace, 1, 0);
+    for (const auto &request : {RdmaTput(peer, local, workspace, 1), RdmaTget(local, peer, workspace, 1)}) {
+        g_script.device.clear();
+        uint32_t count = 0;
+        int32_t error = SIMPLER_ERROR_NONE;
+        CompletionToken entry{};
+        AsyncCtx ctx{{}, &count, &error, &entry, 1};
+        EXPECT_FALSE(send_request_entry(ctx, request, session));
+        EXPECT_EQ(error, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+        EXPECT_EQ(count, 0u);
+        EXPECT_TRUE(g_script.device.empty());
+        EXPECT_EQ(world.head, 1u);
+    }
+}
+
+TEST(InDieSubmit, PublicEntriesRegisterEachGetAndPutExactlyOnce) {
+    for (bool reuse : {false, true}) {
+        SCOPED_TRACE(reuse);
+        g_script.reset();
+        World world;
+        Scratch scratch;
+        auto *workspace = reinterpret_cast<uint8_t *>(&world.storage);
+        pto::comm::AsyncSession session;
+        if (reuse) {
+            ASSERT_TRUE(pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(scratch, workspace, 0, session, 3));
+        }
+        g_script.device.clear();
+        uint32_t count = 0;
+        int32_t error = SIMPLER_ERROR_NONE;
+        CompletionToken entries[4]{};
+        AsyncCtx ctx{{}, &count, &error, entries, 4};
+        WordTensor source{reinterpret_cast<uint32_t *>(world.local_window + 64), 16};
+        WordTensor target{reinterpret_cast<uint32_t *>(world.local_window + 192), 16};
+        auto peer_src = RdmaPeerTensor(source, workspace, 1, 0);
+        auto peer_dst = RdmaPeerTensor(target, workspace, 1, 0);
+        for (uint32_t i = 0; i < 4; ++i) {
+            const bool put = (i & 1) != 0;
+            expect_success_record(world, 1, world.head);
+            if (reuse) {
+                const auto request =
+                    put ? RdmaTput(peer_dst, source, workspace, 1) : RdmaTget(target, peer_src, workspace, 1);
+                ASSERT_TRUE(send_request_entry(ctx, request, session));
+                EXPECT_EQ(g_script.staged_scratch, scratch.data);
+                EXPECT_EQ(g_script.staged_bytes, sizeof(scratch.data));
+            } else {
+                const auto request = put ? RdmaTput(peer_dst, source, scratch, workspace, 1, 0, 3) :
+                                           RdmaTget(target, peer_src, scratch, workspace, 1, 0, 3);
+                ASSERT_TRUE(send_request_entry(ctx, request));
+            }
+            EXPECT_EQ(g_script.staged_sync, 3u);
+            ASSERT_EQ(count, i + 1);
+            EXPECT_EQ(error, SIMPLER_ERROR_NONE);
+            EXPECT_EQ(entries[i].addr, (uint64_t{1} << 32) | (i + 2));
+            EXPECT_EQ(entries[i].backend_cookie, reinterpret_cast<uint64_t>(workspace));
+            EXPECT_EQ(entries[i].completion_type, static_cast<int32_t>(CompletionType::RDMA_IN_DIE_EVENT_HANDLE));
+            EXPECT_EQ(g_script.opcode, put ? pto::comm::rdma::in_die::kWrite : pto::comm::rdma::in_die::kRead);
+        }
+        EXPECT_EQ(world.head, 5u);
+        EXPECT_EQ(world.tail, 0u);
+        EXPECT_EQ(world.sq_tail, 0u);
+        uint32_t builds = 0;
+        for (const auto &step : g_script.device)
+            builds += step == "session";
+        EXPECT_EQ(builds, reuse ? 0u : 4u);
+    }
+}
+
+TEST(InDieSubmit, ReusableSessionRejectsInvalidOrMismatchedBindingBeforeReservation) {
+    for (int mismatch = 0; mismatch < 9; ++mismatch) {
+        SCOPED_TRACE(mismatch);
+        g_script.reset();
+        World world;
+        Scratch scratch;
+        auto *workspace = reinterpret_cast<uint8_t *>(&world.storage);
+        pto::comm::AsyncSession session;
+        ASSERT_TRUE(pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(scratch, workspace, 0, session, 3));
+        if (mismatch == 0) session.valid = false;
+        if (mismatch == 1) session.engine = pto::comm::DmaEngine::SDMA;
+        if (mismatch == 2) session.contextGm = reinterpret_cast<uint8_t *>(&world.context);
+        if (mismatch == 3) session.syncId = 8;
+        if (mismatch == 4) session.qpIdxBase = 1;
+        if (mismatch == 5) session.cfg.rdma.myPe = 1;
+        if (mismatch == 6) session.tmpBufAddr = nullptr;
+        if (mismatch == 7) session.tmpBufSize = 63;
+        if (mismatch == 8) session.cfg.rdma.backend = pto::comm::RdmaBackend::NONE;
+        WordTensor local{reinterpret_cast<uint32_t *>(world.local_window), 16};
+        auto peer = RdmaPeerTensor(local, workspace, 1, 0);
+        g_script.device.clear();
+        ProtocolWriter writer;
+        const auto result = simpler::comm::async::submit_request(writer, RdmaTget(local, peer, workspace, 1), session);
+        EXPECT_EQ(result.state, SubmitState::REJECTED);
+        EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+        EXPECT_EQ(writer.steps, (std::vector<std::string>{"fail", "publish"}));
+        EXPECT_TRUE(g_script.device.empty());
+        EXPECT_EQ(world.head, 1u);
+    }
+}
+
+TEST(InDieSubmit, PublicSessionRejectsBeforePostingOrRegistering) {
+    for (int rejected = 0; rejected < 6; ++rejected) {
+        SCOPED_TRACE(rejected);
+        g_script.reset();
+        World world;
+        Scratch scratch;
+        auto *workspace = reinterpret_cast<uint8_t *>(&world.storage);
+        pto::comm::AsyncSession session;
+        ASSERT_TRUE(pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(scratch, workspace, 0, session, 0, 0));
+        if (rejected == 0) session.valid = false;
+        if (rejected == 1) session.contextGm = nullptr;
+        if (rejected == 2) world.head = world.storage.queues[1].cq.depth - 1;
+        if (rejected == 4) session.tmpBufAddr = nullptr;
+        if (rejected == 5) session.tmpBufSize = 63;
+        expect_success_record(world);
+        const uint32_t head = world.head;
+        g_script.device.clear();
+        uint32_t count = 0;
+        int32_t error = SIMPLER_ERROR_NONE;
+        CompletionToken entry{};
+        AsyncCtx ctx{{}, &count, &error, &entry, rejected == 3 ? 0u : 1u};
+        WordTensor local{reinterpret_cast<uint32_t *>(world.local_window), 16};
+        auto peer = RdmaPeerTensor(local, workspace, 1, 0);
+        auto request = RdmaTget(local, peer, workspace, 1);
+        EXPECT_FALSE(send_request_entry(ctx, request, session));
+        EXPECT_EQ(count, 0u);
+        EXPECT_EQ(world.head, head);
+        EXPECT_EQ(world.tail, 0u);
+        EXPECT_EQ(world.sq_tail, 0u);
+        EXPECT_EQ(doorbell_stores(), 0);
+        EXPECT_EQ(
+            error, rejected == 2 ? SIMPLER_ERROR_NONE :
+                   rejected == 3 ? SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW :
+                                   SIMPLER_ERROR_ASYNC_COMPLETION_INVALID
+        );
+    }
+}
+
+TEST(InDieSubmit, PublicSessionRetriesOnlyTheBusyRequestAfterConsumerProgress) {
+    g_script.reset();
+    World world;
+    world.head = 0;
+    world.storage.queues[1].sq.depth = world.storage.queues[1].cq.depth = 4;
+    auto *workspace = reinterpret_cast<uint8_t *>(&world.storage);
+    Scratch scratch;
+    pto::comm::AsyncSession session;
+    ASSERT_TRUE(pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(scratch, workspace, 0, session, 3));
+    uint32_t count = 0;
+    int32_t error = SIMPLER_ERROR_NONE;
+    CompletionToken entries[4]{};
+    AsyncCtx ctx{{}, &count, &error, entries, 4};
+    WordTensor local{reinterpret_cast<uint32_t *>(world.local_window), 16};
+    auto peer = RdmaPeerTensor(local, workspace, 1, 0);
+    const auto request = RdmaTput(peer, local, workspace, 1);
+    for (uint32_t i = 0; i < 3; ++i) {
+        expect_success_record(world);
+        ASSERT_TRUE(send_request_entry(ctx, request, session));
+        ASSERT_EQ(count, i + 1);
+    }
+    const auto doorbell = world.sq_doorbell;
+    const auto cq_doorbell = world.cq_doorbell;
+    CompletionToken saved[4];
+    std::memcpy(saved, entries, sizeof(entries));
+    g_script.device.clear();
+    EXPECT_FALSE(send_request_entry(ctx, request, session));
+    EXPECT_EQ(error, SIMPLER_ERROR_NONE);
+    EXPECT_EQ(count, 3u);
+    EXPECT_EQ(std::memcmp(saved, entries, sizeof(entries)), 0);
+    EXPECT_EQ(g_script.device, (std::vector<std::string>{"lock", "unlock"}));
+    EXPECT_EQ(world.head, 3u);
+    EXPECT_EQ(world.sq_doorbell, doorbell);
+    EXPECT_EQ(world.cq_doorbell, cq_doorbell);
+    EXPECT_EQ(world.tail, 0u);
+    EXPECT_EQ(world.sq_tail, 0u);
+
+    // Only the consumer releases capacity. The producer retries the fourth PUT once.
+    world.tail = world.sq_tail = 1;
+    expect_success_record(world);
+    ASSERT_TRUE(send_request_entry(ctx, request, session));
+    EXPECT_EQ(error, SIMPLER_ERROR_NONE);
+    ASSERT_EQ(count, 4u);
+    EXPECT_EQ(std::memcmp(saved, entries, 3 * sizeof(CompletionToken)), 0);
+    EXPECT_EQ(entries[3].addr, (uint64_t{1} << 32) | 4);
+    EXPECT_EQ(entries[3].backend_cookie, reinterpret_cast<uint64_t>(workspace));
+    EXPECT_EQ(world.head, 4u);
+    EXPECT_EQ(world.tail, 1u);
+    EXPECT_EQ(world.sq_tail, 1u);
+    EXPECT_EQ(doorbell_stores(), 2);
+    EXPECT_NE(world.sq_doorbell, doorbell);
+    EXPECT_EQ(world.cq_doorbell, cq_doorbell);
+}
+
+TEST(InDieSubmit, OneSessionSelectsEachPeersQueueAndRegisteredWindow) {
+    g_script.reset();
+    World<2, 3> world;
+    auto *workspace = reinterpret_cast<uint8_t *>(&world.storage);
+    alignas(64) uint8_t third_window[4096]{};
+    world.storage.memory[2] = {4096, reinterpret_cast<uint64_t>(third_window), 15, 16};
+    alignas(128) uint32_t other_head = 7;
+    alignas(8) uint64_t other_db = 0;
+    world.storage.queues[4].sq.head = reinterpret_cast<uint64_t>(&other_head);
+    world.storage.queues[4].sq.doorbell = reinterpret_cast<uint64_t>(&other_db);
+    Scratch scratch;
+    pto::comm::AsyncSession session;
+    ASSERT_TRUE(pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(scratch, workspace, 0, session, 3));
+    uint32_t count = 0;
+    int32_t error = SIMPLER_ERROR_NONE;
+    CompletionToken entries[3]{};
+    AsyncCtx ctx{{}, &count, &error, entries, 3};
+    WordTensor local{reinterpret_cast<uint32_t *>(world.local_window + 64), 16};
+    for (uint32_t peer : {1u, 2u, 1u}) {
+        auto remote = RdmaPeerTensor(local, workspace, peer, 0);
+        const auto request =
+            peer == 1 ? RdmaTput(remote, local, workspace, peer) : RdmaTget(local, remote, workspace, peer);
+        const uint32_t row = peer * world.storage.info.qpNum;
+        const uint32_t head = peer == 1 ? world.head : other_head;
+        expect_success_record(world, row, head);
+        const uint32_t before = count;
+        ASSERT_TRUE(send_request_entry(ctx, request, session));
+        ASSERT_EQ(count, before + 1);
+        EXPECT_EQ(entries[count - 1].addr, (uint64_t{row} << 32) | (head + 1));
+        EXPECT_EQ(entries[count - 1].backend_cookie, reinterpret_cast<uint64_t>(workspace));
+        EXPECT_EQ(g_script.staged_peer, peer);
+        EXPECT_EQ(g_script.remote_addr, world.storage.memory[peer].addr + 64);
+        EXPECT_EQ(g_script.staged_scratch, scratch.data);
+        EXPECT_EQ(g_script.staged_sync, 3u);
+    }
+    EXPECT_EQ(count, 3u);
+    EXPECT_EQ(world.head, 3u);
+    EXPECT_EQ(other_head, 8u);
+    EXPECT_EQ(error, SIMPLER_ERROR_NONE);
 }
 
 TEST(InDieSubmit, BusyFinishFailurePublishesRegistrationFailure) {

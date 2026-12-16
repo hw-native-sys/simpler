@@ -28,14 +28,14 @@ inline __aicore__ bool fail_request(AsyncCtx &ctx) {
     return false;
 }
 
-template <typename Request>
-inline __aicore__ bool submit_deferred(AsyncCtx &ctx, const Request &request) {
+template <typename Request, typename... Args>
+inline __aicore__ bool submit_deferred(AsyncCtx &ctx, const Request &request, Args &...args) {
     if (!async_ctx_is_deferred(ctx) || ctx.completion_count == nullptr || ctx.completion_entries == nullptr ||
         ctx.completion_error_code == nullptr || ctx.completion_capacity > MAX_COMPLETIONS_PER_TASK)
         return simpler::rdma::fail_request(ctx);
     if (*ctx.completion_error_code != SIMPLER_ERROR_NONE) return simpler::rdma::fail_request(ctx);
     simpler::comm::async::SlabCompletionWriter<AsyncCtx> writer{ctx};
-    const auto result = simpler::comm::async::submit_request(writer, request);
+    const auto result = simpler::comm::async::submit_request(writer, request, args...);
     // A busy queue leaves the request unsubmitted and the context available for a retry.
     return result.state == simpler::comm::async::SubmitState::ACCEPTED;
 }
@@ -63,4 +63,11 @@ rdma_get_async_checked(AsyncCtx &ctx, const RdmaTransferArgsV1 &request, Scratch
 template <typename Dst, typename Src, typename Scratch>
 inline __aicore__ bool send_request_entry(AsyncCtx &ctx, const RdmaRequestDescriptor<Dst, Src, Scratch> &request) {
     return simpler::rdma::submit_deferred(ctx, request);
+}
+
+// A borrowed session owns the scratch binding, sync ID and local rank for every post.
+template <typename Dst, typename Src>
+inline __aicore__ bool
+send_request_entry(AsyncCtx &ctx, const RdmaSessionRequest<Dst, Src> &request, const pto::comm::AsyncSession &session) {
+    return simpler::rdma::submit_deferred(ctx, request, session);
 }
