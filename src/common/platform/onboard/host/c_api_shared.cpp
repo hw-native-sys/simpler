@@ -44,7 +44,6 @@
 
 #include <acl/acl.h>
 #include <dlfcn.h>
-#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <unistd.h>
@@ -2391,29 +2390,6 @@ int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     if (state == nullptr || state->phase.load(std::memory_order_acquire) != NativeRunPhase::Prepared)
         return PTO_RUNTIME_ERR_INTERNAL;
     if (state->caller_prepared) return PTO_RUNTIME_ERR_UNSUPPORTED;
-    // TEMPORARY (host_build_graph dsv4 bring-up): stop after prepare so the host
-    // side — orchestration, graph construction and image staging — can be
-    // measured while the device execution of that graph still stalls. Sitting in
-    // launch (not simpler_run) covers the split prepare/launch/wait entry points
-    // the chip subprocess uses, which never call simpler_run. Outputs are never
-    // produced, so any run under this variable is a timing harness, not a test.
-    // Delete this together with the variable once the stall is diagnosed.
-    if (std::getenv("SIMPLER_SKIP_DEVICE_RUN") != nullptr) {
-        // The host phase records describe the bind path this variable exists to
-        // measure, so they are written here as well as in the device-run
-        // teardown. Skipping the device must not skip the artifact.
-        state->runner->write_host_phase_records_artifact(state->config.output_prefix, state->descriptor.pipeline_slot);
-        state->launch_not_started_proven = true;
-        // This timing-only run produces no device outputs. End the copy-back
-        // obligation without reading them; finalization still releases bindings
-        // and abandons the owned preparation through the ordinary cleanup path.
-        state->copyback_rc = 0;
-        state->copyback_returned = true;
-        note_workspace_fact(state, WorkspaceManager::RunFact::CopybackReturned);
-        state->completion_rc = 0;
-        state->phase.store(NativeRunPhase::Complete, std::memory_order_release);
-        return 0;
-    }
     return launch_prepared_run(state, nullptr);
 }
 
@@ -3399,6 +3375,8 @@ static int finalize_native_run(
     }
     int resources_rc = 0;
     if (state->prepared_execution != nullptr) {
+        // Bind records belong to this slot until the unsubmitted preparation is released.
+        state->runner->write_host_phase_records_artifact(output_prefix, state->descriptor.pipeline_slot);
         try {
             state->runner->abandon_prepared_execution(*state->prepared_execution);
         } catch (...) {

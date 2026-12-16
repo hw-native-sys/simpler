@@ -312,6 +312,7 @@ public:
             [&](LaunchProgressSink &sink) {
                 const int entry_rc = queue_run_entry(prepared, sink);
                 if (entry_rc != 0) return entry_rc;
+                ++launch_calls;
                 sink.mark_submitted();
                 return record_run_boundary(prepared, RunCompletionFence::StreamRole::Aicore);
             },
@@ -1685,30 +1686,98 @@ TEST_F(NativeAdmissionTest, OptionalResultKernelObserverErrorRemainsTheOriginalS
     );
 }
 
-TEST_F(NativeAdmissionTest, SkippedDeviceRunCanFinalizeAndReuseItsSlot) {
-    EXPECT_EXIT(
-        {
-            setenv("SIMPLER_SKIP_DEVICE_RUN", "1", 1);
-            FencedCompletionRunner runner;
-            runner.use_inout_argument();
-            for (uint64_t epoch = 10; epoch < 12; ++epoch) {
-                Attempt active(runner, 0, epoch);
-                const auto original_output = active.bytes;
-                if (active.prepare() != 0) std::_Exit(1);
-                const auto reads_before_launch = control().d2h_calls;
-                if (simpler_launch_run(&runner, active.storage) != 0) std::_Exit(2);
-                if (runner.launch_calls != 0) std::_Exit(3);
-                if (simpler_poll_run(&runner, active.storage) != SIMPLER_NATIVE_RUN_POLL_COMPLETE) std::_Exit(4);
-                if (simpler_wait_run(&runner, active.storage) != 0) std::_Exit(5);
-                if (simpler_finalize_run(&runner, active.storage) != 0) std::_Exit(6);
-                if (!active.consume_release()) std::_Exit(7);
-                if (!active.empty() || control().d2h_calls != reads_before_launch) std::_Exit(8);
-                if (active.bytes != original_output) std::_Exit(9);
-            }
-            std::_Exit(0);
-        },
-        ::testing::ExitedWithCode(0), ""
-    );
+TEST_F(NativeAdmissionTest, HostBindMeasurementFinalizesWithoutSubmissionAndReleasesItsSlot) {
+    FencedCompletionRunner runner;
+    runner.use_inout_argument();
+    const auto path = std::filesystem::temp_directory_path() / ("simpler-bind-only-" + std::to_string(getpid()));
+    ASSERT_TRUE(std::filesystem::create_directory(path));
+    diagnostic_path = path.string();
+    for (uint64_t epoch = 10; epoch < 12; ++epoch) {
+        Attempt call(runner, 0, epoch);
+        std::strncpy(call.config.output_prefix, diagnostic_path.c_str(), sizeof(call.config.output_prefix) - 1);
+        ASSERT_EQ(call.prepare(), 0);
+        const auto original = call.bytes;
+        const auto reads = control().d2h_calls;
+        auto *records = runner.host_phase_pool_arm(0, true);
+        ASSERT_NE(records, nullptr);
+        host_phase_pool_append(records, HostPhaseKind::OrchSubmitTask, 100, 150, epoch, 0);
+        runner.host_phase_pool_finish(0, 1, epoch);
+        ASSERT_EQ(simpler_finalize_run_with_delivery(&runner, call.storage, 0), 0);
+        EXPECT_EQ(control().d2h_calls, reads);
+        EXPECT_EQ(call.bytes, original);
+        EXPECT_EQ(runner.launch_calls, 0);
+        EXPECT_TRUE(control().observed_streams.empty());
+        EXPECT_EQ(runner.reservations(), 0u);
+        EXPECT_TRUE(call.empty());
+    }
+    std::ifstream artifact(std::filesystem::path(diagnostic_path) / "host_phase_records.jsonl");
+    ASSERT_TRUE(artifact.is_open());
+    const std::string contents{std::istreambuf_iterator<char>(artifact), std::istreambuf_iterator<char>()};
+    for (const auto *marker : {"\"inv\": 10,", "\"inv\": 11,"}) {
+        const auto first = contents.find(marker);
+        ASSERT_NE(first, std::string::npos);
+        EXPECT_EQ(contents.find(marker, first + 1), std::string::npos);
+    }
+}
+
+TEST_F(NativeAdmissionTest, HostBindExportFailureStillReleasesThePreparedSlot) {
+    FencedCompletionRunner runner;
+    // Keep the prefix in short-string storage so the fault targets artifact
+    // construction after the run has released its bindings.
+    const auto path = "bind-" + std::to_string(getpid());
+    ASSERT_TRUE(std::filesystem::create_directory(path));
+    diagnostic_path = path;
+    Attempt call(runner, 0, 10);
+    std::strncpy(call.config.output_prefix, diagnostic_path.c_str(), sizeof(call.config.output_prefix) - 1);
+    ASSERT_EQ(call.prepare(), 0);
+    auto *records = runner.host_phase_pool_arm(0, true);
+    ASSERT_NE(records, nullptr);
+    host_phase_pool_append(records, HostPhaseKind::OrchSubmitTask, 100, 150, 10, 0);
+    runner.host_phase_pool_finish(0, 1, 10);
+    refuse_next_host_allocation = true;
+    const int status = simpler_finalize_run_with_delivery(&runner, call.storage, 0);
+    EXPECT_FALSE(std::exchange(refuse_next_host_allocation, false));
+    EXPECT_EQ(status, 0);
+    EXPECT_TRUE(call.empty());
+    EXPECT_EQ(runner.reservations(), 0u);
+    EXPECT_EQ(runner.launch_calls, 0);
+}
+
+TEST_F(NativeAdmissionTest, NormalLaunchAlwaysSubmitsAndDeliversOutputs) {
+    const char *variable = "SIMPLER_SKIP_DEVICE_RUN";
+    const char *previous_value = std::getenv(variable);
+    const std::optional<std::string> saved = previous_value ? std::optional<std::string>(previous_value) : std::nullopt;
+    auto restore = RAIIScopeGuard([&] {
+        if (saved) setenv(variable, saved->c_str(), 1);
+        else unsetenv(variable);
+    });
+    FencedCompletionRunner runner;
+    runner.use_inout_argument();
+    uint64_t epoch = 10;
+    for (const auto *value : {"0", "1"}) {
+        ASSERT_EQ(setenv(variable, value, 1), 0);
+        Attempt call(runner, 0, epoch++);
+        ASSERT_EQ(call.prepare(), 0);
+        const int previous_launches = runner.launch_calls;
+        ASSERT_EQ(simpler_launch_run(&runner, call.storage), 0);
+        EXPECT_EQ(runner.launch_calls, previous_launches + 1);
+        const auto output = std::find_if(control().uploads.rbegin(), control().uploads.rend(), [&](const auto &row) {
+            return row.second == call.bytes.data();
+        });
+        ASSERT_NE(output, control().uploads.rend());
+        std::memset(output->first, 0x42, call.bytes.size());
+        control().events_complete = false;
+        int complete = 1;
+        ASSERT_EQ(simpler_progress_run_observation(&runner, call.storage, &complete), 0);
+        EXPECT_EQ(complete, 0);
+        control().events_complete = true;
+        ASSERT_EQ(simpler_progress_run_observation(&runner, call.storage, &complete), 0);
+        ASSERT_EQ(complete, 1);
+        ASSERT_EQ(simpler_wait_run(&runner, call.storage), 0);
+        ASSERT_EQ(simpler_finalize_run(&runner, call.storage), 0);
+        EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), 0x42));
+        EXPECT_TRUE(call.empty());
+    }
 }
 
 TEST_F(NativeAdmissionTest, DirectJoinedLaunchChecksDiagnosticsOnEitherRun) {

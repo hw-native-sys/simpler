@@ -1,6 +1,6 @@
 ---
 name: hbg-bind-phases
-description: Measure host_build_graph's `bind` phases — the host-side stage between "caller data in place" and "device can start" (orchestration, Graph image packing, image staging), also called the bind path or control plane — on the dsv4 and qwen decode cases, and compare two branches. Use when the user asks how long bind or the control plane takes, whether a change moved host_orch / graph_pack / image_stage / historical arena_h2d, or to A/B a host-side change. This is the HOST stage with the device run skipped — for on-device latency use `benchmark` or `perf-example-device` instead.
+description: Measure host_build_graph's `bind` phases — the host-side stage between "caller data in place" and "device can start" (orchestration, Graph image packing, image staging), also called the bind path or control plane — on the dsv4 and qwen decode cases, and compare two branches. Use when the user asks how long bind or the control plane takes, whether a change moved host_orch / graph_pack / image_stage / historical arena_h2d, or to A/B a host-side change. The standalone drivers execute the model. Report host bind separately from device latency.
 ---
 
 # Measuring the `host_build_graph` bind phases
@@ -9,36 +9,59 @@ What the phases are, why each switch is there, and the reference numbers:
 [`docs/dfx/hbg-bind-phases.md`](../../../docs/dfx/hbg-bind-phases.md).
 Read it before interpreting any number. This file is the invocation.
 
-These Program runs stop after prepare. The log measures bind and host image
-staging. The A5 caller-owned snapshot upload and replay copies are outside
-this recipe.
+The standalone Program drivers submit the model kernel. The parser reports
+host bind and image staging. To skip the model kernel, follow the native
+prepare-only procedure in the guide. Cold preparation on A5 can still launch
+an internal AICPU topology probe.
 
 ## The recipe
 
-Fill in `NAME`, `RUN`, `DEVICES`, `TIMEOUT`, `CASE` from the case table and
-`ENVS`, `TAIL` from the mode table, then run it verbatim.
+Set `NAME`, `RUN`, `DEVICES`, `TIMEOUT` and `CASE` from the tables below.
+The example runs Qwen in numbers mode. The suffix selects the measurement flags.
 `pip install --no-build-isolation -e .` first, and again after every `HEAD` move.
 
 ```bash
 HEAD_SHA=$(git rev-parse --short HEAD)
-NAME="<case>_<mode>"                    # e.g. qwen_numbers — see below
-RUN=<n>                                 # repetition: 1, 2, … within one A/B session
+NAME=qwen_numbers
+RUN=1                                   # increment for each repetition
 LOG="outputs/bind_${NAME}_${HEAD_SHA}_r${RUN}.log"; mkdir -p outputs
 [ -e "$LOG" ] && { echo "refusing to overwrite $LOG — bump RUN"; exit 1; }
-MARK="outputs/.bind_start"; : >"$MARK"   # fixed mtime; "$LOG" keeps being appended to
+MARK="$LOG.start"; touch "$MARK"
 
-DEVICES=<N>                                            # per case
-TIMEOUT=<seconds>                                      # per case
+DEVICES=1
+TIMEOUT=2400
 ENVS="SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1 \
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 SIMPLER_SKIP_DEVICE_RUN=1"          # + mode delta
-CASE="examples/.../<entry>.py -p a2a3"                # exactly as the case table gives it
-TAIL="--rounds 6 --log-level timing"                                 # per mode
+TORCH_DEVICE_BACKEND_AUTOLOAD=0"
+CASE="examples/a2a3/host_build_graph/qwen3_14b_decode/main.py -p a2a3 --skip-golden"
+TAIL="--rounds 6 --log-level timing"
 
-.claude/skills/onboard-arch-precheck/check.sh a2a3 || exit 1
-echo "[stamp] $HEAD_SHA env $ENVS python $CASE $TAIL" >"$LOG"
+DRIVER=python
+if [[ "$NAME" == *_timeline ]]; then
+  ENVS+=" SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE=1"
+  TAIL="--rounds 1 --enable-pmu 2 --log-level timing"
+  H="$(realpath outputs)/bind_${NAME}_${HEAD_SHA}_r${RUN}_host"
+  mkdir "$H" || exit 1
+  export SIMPLER_FULL_HOST_LOG_DIR="$H"
+  WRAPPER="$H/bind.py"
+  cat >"$WRAPPER" <<'PYTHON'
+from pathlib import Path
+import runpy
+import sys
+from _task_interface import _set_host_log_directory
+
+directory = str(Path(__file__).resolve().parent)
+if _set_host_log_directory(directory) != directory:
+    raise RuntimeError("Cannot bind the host log directory")
+sys.argv.pop(0)
+sys.path[0] = str(Path(sys.argv[0]).resolve().parent)
+runpy.run_path(sys.argv[0], run_name="__main__")
+PYTHON
+  DRIVER="python '$WRAPPER'"
+fi
+echo "[stamp] $HEAD_SHA env $ENVS $DRIVER $CASE $TAIL" >"$LOG"
 task-submit --device auto --device-num "$DEVICES" --timeout "$TIMEOUT" --max-time "$TIMEOUT" \
-  --run "env $ENVS python $CASE $TAIL -d \$TASK_DEVICE" >>"$LOG" 2>&1
-grep -c 'name=chip.run.bind\.' "$LOG"   # numbers mode: must be > 0
+  --run ".claude/skills/onboard-arch-precheck/check.sh a2a3 && env $ENVS $DRIVER $CASE $TAIL -d \$TASK_DEVICE" >>"$LOG" 2>&1 || exit 1
+if [[ "$NAME" == *_numbers ]]; then grep -c 'name=chip.run.bind\.' "$LOG"; fi
 ```
 
 `env` prefixes the assignments so they survive coming from a variable, and the
@@ -63,11 +86,9 @@ omits the flag leaves it implicit in whatever that commit's default happens to
 be. Two arms of a cross-commit A/B can then run at different levels with neither
 stamp showing it.
 
-**In timeline mode that last check reports 0 on a run that worked.** A diagnostic
-flag makes `CallConfig.output_prefix` non-empty, and a non-empty prefix moves
-every host-log record — every `[STRACE]` span included — out of
-`$LOG` into `outputs/<case>_<ts>/host.<pid>.log`, one file per process. Grep those
-instead, and feed the finisher both (see the timeline command below).
+In timeline mode the wrapper binds `$H` before starting the driver. This
+keeps each process's `host.<pid>.log` available after the driver exits.
+The timeline command combines these files with the original command log.
 
 ## The two cases
 
@@ -76,16 +97,14 @@ instead, and feed the finisher both (see the timeline command below).
 | `NAME` prefix | `dsv4` | `qwen` |
 | `DEVICES` | 2 | 1 |
 | entry point | standalone driver — it owns its `Worker`, so no `--case` / `--manual` / `--level` and no module runner | standalone driver with the same ownership model |
-| `CASE` | `examples/a2a3/host_build_graph/deepseek_v4_flash_decode/main.py -p a2a3 --skip-golden` | `examples/a2a3/host_build_graph/qwen3_14b_decode/main.py -p a2a3 --skip-golden` |
-| parameters | child memory; **`--skip-golden` is not optional here** — without it the driver first streams a 42.6 GiB-per-rank fixture you are not measuring | device-resident buffers; the valid fixture is streamed once, and `--skip-golden` skips only torch/D2H |
+| `CASE` | `examples/a2a3/host_build_graph/deepseek_v4_flash_decode/main.py -p a2a3` | `examples/a2a3/host_build_graph/qwen3_14b_decode/main.py -p a2a3 --skip-golden` |
+| parameters | child memory. Load the 42.6 GiB fixture per rank for valid inputs | device-resident buffers; the valid fixture is streamed once, and `--skip-golden` skips only torch/D2H |
 | `TIMEOUT` | 3600 (cold compile is minutes) | 2400 |
-| emits `torch_backend_autoload` | **no** — the parser says so above the table, and a dsv4 A/B has no in-log witness for the autoload state | yes |
+| emits `torch_backend_autoload` before dispatch | yes | yes |
 
-Neither case needs a `--level`: each driver runs its `Worker` in this process,
-so its chip children write straight to the log the `task-submit --run` command
-is redirected into. (Under the scene-test module runner they did not: it
-captured the child's stdout and the log ended up with zero segment spans
-while the run still passed.)
+Both standalone drivers choose their own worker level. Qwen uses L2 and
+dsv4 uses one L3 worker with two chip ranks. In numbers mode the spans go to `$LOG`.
+Timeline mode writes the host spans to `$H/host.<pid>.log`.
 
 ## The two modes
 
@@ -96,34 +115,69 @@ while the run still passed.)
 | `TAIL` | `--rounds 6 --log-level timing` | `--rounds 1 --enable-pmu 2 --log-level timing` |
 | finish with | the parser, below | `strace_timing`, below |
 
-`--rounds > 1` force-disables every diagnostic (it warns per flag), so one run
-gives statistics or a timeline, never both. The diagnostic flag in timeline mode
-is there to make `CallConfig.output_prefix` non-empty, which is what gives the
-per-event artifact a directory; `--enable-chip-swimlane` raises
-`NotImplementedError` at level 3.
+`--rounds > 1` disables diagnostics. For a one-round timeline, both drivers
+accept `--enable-pmu 2` and set `CallConfig.output_prefix` for the phase records.
+The dsv4 driver has no `--enable-chip-swimlane` option.
+
+For numbers mode, parse the command log.
 
 ```bash
-# numbers — the segment spans are in $LOG, since no diagnostic flag is on
 python -m simpler_setup.tools.hbg.bind_phases "$LOG"
+```
 
-# timeline — only an artifact newer than this run's own marker counts
-RECORDS=$(find outputs -name host_phase_records.jsonl -newer "$MARK")
-echo "$RECORDS"          # must name exactly one file; empty ⇒ this run wrote none,
-                         # so stop rather than reading a previous run's artifact
-D=$(dirname "$RECORDS")
-grep -c 'name=chip.run.bind\.' "$D"/host.*.log   # must be > 0; $LOG has none in this mode
-# The spans are split — the invoking process wrote its own to $LOG, each chip
-# child wrote its own under $D — so parse the concatenation, not either half.
-cat "$LOG" "$D"/host.*.log > "$D/bind_timeline.log"
+For timeline mode, check each expected file in the same fresh case directory.
+Qwen writes directly under the case directory. Each dsv4 rank writes its
+first capture under its own `d0`. Match every pass to its host `chip.run.bind`
+span before rendering. The renderer can skip unmatched passes and still succeed.
+
+```bash
+case "$NAME" in
+  qwen_timeline) label=Qwen314BDecode; files=(host_phase_records.jsonl) ;;
+  dsv4_timeline) label=DeepseekV4FlashDecode; files=(rank{0,1}/d0/host_phase_records.jsonl) ;;
+  *) echo "Expected a timeline run"; exit 1 ;;
+esac
+mapfile -t cases < <(find outputs -maxdepth 1 -type d -name "${label}_host_build_graph_*" -newer "$MARK")
+[[ ${#cases[@]} == 1 ]] || { echo "Expected one fresh $label directory"; exit 1; }
+D="${cases[0]}"
+records=()
+for file in "${files[@]}"; do
+  [[ -s "$D/$file" && "$D/$file" -nt "$MARK" ]] || { echo "Missing or stale $D/$file"; exit 1; }
+  records+=(--host-phase-records "$D/$file")
+done
+cat "$LOG" "$H"/host.*.log > "$D/bind_timeline.log" || exit 1
+python - "$D" "${files[@]}" <<'PYTHON' || exit 1
+import json
+import sys
+from pathlib import Path
+from simpler_setup.tools.strace_timing import host_record_spans, parse_spans
+
+root = Path(sys.argv[1])
+with (root / "bind_timeline.log").open(errors="replace") as log:
+    spans = list(parse_spans(log))
+for file in sys.argv[2:]:
+    with (root / file).open() as source:
+        for line in source:
+            entry = json.loads(line)
+            key = entry["pid"], entry["inv"]
+            records = entry["records"]
+            if entry["dropped"] or not isinstance(records, list) or not records:
+                raise SystemExit(f"{file} incomplete phase records for (pid, inv)={key}")
+            rendered, missing, in_log = host_record_spans(spans, [entry])
+            if missing:
+                raise SystemExit(f"{file} missing host chip.run.bind for (pid, inv)={key}")
+            if len(rendered) + in_log != len(records):
+                raise SystemExit(f"{file} invalid phase records for (pid, inv)={key}")
+PYTHON
 python -m simpler_setup.tools.strace_timing "$D/bind_timeline.log" \
-  --host-phase-records "$RECORDS" \
+  "${records[@]}" \
   --swimlane "$D/host_swimlane.json"                          # load in ui.perfetto.dev
 ```
 
 ## Before reporting a number
 
-- `grep -c 'name=chip.run.bind\.'` was `> 0` — in `$LOG` for numbers mode, in
-  `$D/host.*.log` for timeline mode — and the table shows a `[stamp]` line.
+- In numbers mode, check that `grep -c 'name=chip.run.bind\.' "$LOG"` is
+  positive and the table shows a `[stamp]` line. In timeline mode, verify that
+  the checks passed for every rank.
 - Quote the stamp with the number. A number without the command and commit that
   produced it cannot be compared to anything.
 - Before an A/B, check the recording sites at both commits as required by

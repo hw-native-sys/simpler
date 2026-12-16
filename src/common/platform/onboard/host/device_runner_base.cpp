@@ -6353,7 +6353,12 @@ void DeviceRunnerBase::write_host_phase_records_artifact(const std::string &outp
     // host-orchestrating runtime leaves behind. The store writes a pass at most
     // once, so every path that can end a run calls this unconditionally.
     if (!output_prefix.empty() && records.finished()) {
-        (void)records.write_records_jsonl(make_host_phase_records_path(output_prefix));
+        try {
+            (void)records.write_records_jsonl(make_host_phase_records_path(output_prefix));
+        } catch (...) {
+            // Optional diagnostics must not interrupt slot release or the other collectors.
+            LOG_WARN("Could not export host phase records for slot %u", pipeline_slot);
+        }
     }
 }
 

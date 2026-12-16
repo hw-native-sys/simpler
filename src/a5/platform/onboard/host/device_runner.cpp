@@ -33,7 +33,6 @@
 #include "aicpu_loader/host/load_aicpu_op.h"
 
 #include <cstddef>
-#include <cstdlib>
 #include <future>
 #include <iostream>
 #include <string>
@@ -583,7 +582,7 @@ int DeviceRunner::prepare_execution(
     if (rc != 0) return rc;
     if (execution->scheduler_runtime_mode == SCHEDULER_RUNTIME_MODE_CALENDAR && !execution_mode_latch_.is_kernel() &&
         execution->caller_stream == nullptr && !execution->caller_owns_submission && stream_aicpu_ != nullptr &&
-        !device_unusable_.load(std::memory_order_acquire) && std::getenv("SIMPLER_SKIP_DEVICE_RUN") == nullptr) {
+        !device_unusable_.load(std::memory_order_acquire)) {
         bool idle_sole_owner = false;
         {
             std::lock_guard<std::mutex> lk(native_run_mu_);
