@@ -11,7 +11,7 @@ Read these in the selected Simpler checkout, because the implementation is the a
 
 Use physical `device_id` for reticle identity, Core ID within that device, and child `worker_id` only for its index in the parent's configured list. A Core's private data belongs in its own application SRAM; the runtime/kernel/calendar reserved regions are not allocation space.
 
-For the current interface, `wse::dma_submit(args, transfer)` accepts **home GM or another Core's application SRAM in the same device** as source. The destination must be the issuing Core's application SRAM. Home GM is shared among devices 0–3 in one L3 Worker. Mapped peer GM can be read by supported PTO TLOAD paths but cannot be a DMA source. Another reticle's SRAM cannot be read by this DMA interface. These runtime capabilities do not authorize operator-local cross-Device communication protocols; migration uses the common TSTORE/TLOAD fallback below.
+For the current interface, `wse::dma_submit(args, transfer)` accepts **home GM or another Core's application SRAM in the same device** as source. The destination must be the issuing Core's application SRAM. Home GM is shared among devices 0–3 in one L3 Worker. Mapped peer GM can be read by supported PTO TLOAD paths but cannot be a DMA source. Another reticle's SRAM cannot be read by this DMA interface. These DMA limits do not limit the new same-domain PTO addressability. Read [native memory and preparation](wse-native-memory.md); common owns the selected backend access/synchronization protocol.
 
 Use the actual `DmaTransfer` fields: destination, source, rows, row bytes, source stride, destination stride, optional notification address/value. Establish tensor extents, stride units and every accessed row's bounds; a contiguous transfer does not prove a strided one is valid.
 
@@ -19,7 +19,7 @@ Use the actual `DmaTransfer` fields: destination, source, rows, row bytes, sourc
 
 Trace the actual function definition, include/import resolution and revision before choosing its owner; `exchange::` and `allreduce::` names do not imply common ownership. Keep private operator functions/loops at their original location. Search `common/` before adding a source-shared collective or reusable backend helper; reuse only a contract match, otherwise derive the smallest adaptation from the selected source and locked platform helpers. Distinguish platform provenance from kernel-lib. Model cross-Device access on same-Device cross-Core access with actual endpoints, views, offsets, shape/dtype and strides. See [definition-based ownership](native-composition.md#definition-based-ownership).
 
-Current Simpler cannot directly map another Device's SRAM. Implement cross-reticle access inside common using a declared shared-home-GM region: the producer helper publishes the required data with PTO `TSTORE`, and the consumer helper reads it with PTO `TLOAD`. The access helper owns GM slot/address calculations, any layout packing and the readiness/consumption/reuse protocol. Do not return an unsupported remote-SRAM pointer or claim that this fallback is native cross-Device access.
+At the same-domain SRAM backend `6baea1357`, every context maps the same four application SRAM slots and home GM. Common returns the actual bound source SRAM address for same-session peers in the same physical Device domain; payload publication to GM and consumer input mirrors are forbidden. Validate physical source, bounds, identity and readiness separately. Cross-domain SRAM is refused. The following GM publication/inbox examples describe older explicitly selected fallback backends, not a mandatory lowering for the new backend.
 
 Both source-shared collectives in common and operator-private reduction/gather/scatter functions build on this access interface while retaining their original definition ownership, single ordered data loop, membership, rounding and replicas. Do not move a private function because it contains `TLOAD`/`TADD`/`TSTORE` or `peer_address`. The operator calls common for actual SRAM/GM resolution, publication/consumption, movement and reuse, without implementing GM slot arithmetic or a separate GM/DMA protocol. Keep calls at their original positions and avoid whole `*_published` copies or separate local/remote passes. Native orchestration binds opaque transport storage and schedules necessary common phases; it does not rewrite payload algorithms. Future backend transport support replaces the common access implementation, not each operator's algorithm.
 
@@ -52,7 +52,9 @@ Each PE has two request slots. Keep no more than two outstanding events per PE, 
 
 An optional aligned `notify_address` lies in the issuing device's application sync SRAM. DMA completion release-publishes the value; consumers acquire-observe it. Devices have independent sync SRAM, so this is a device-local notification, never a cross-reticle barrier. Initialize state before use and prevent stale generation values from satisfying later waits.
 
-## Supported inter-reticle protocol
+## Older GM-fallback protocol
+
+This subsection applies only when the invocation explicitly selects a backend without direct same-domain SRAM. For the new backend, use original source SRAM addresses and common readiness/consumption/reuse coordination as described in [native memory](wse-native-memory.md). Do not add payload publication to satisfy an obsolete route assertion.
 
 Prefer an independent-axis partition that keeps each collective within one Device when the invocation permits it. When cross-Device communication is required, the common access/collective implementation owns the following protocol; [native in-kernel groups](wse-groups.md) remain Device-local:
 

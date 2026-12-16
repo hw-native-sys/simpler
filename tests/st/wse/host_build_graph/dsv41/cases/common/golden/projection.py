@@ -150,3 +150,17 @@ def grouped_wo_logical(x, wa, sa, wb, sb, *, widths=None):
             total += panel_dot(hidden[:, first:end], weight[:, first:end])
             first = end
     return bf16(total), np.stack(mids)
+
+
+def recipes_wo(x, wa, sa, wb, sb):
+    """Concatenate Wo-A's quantized group outputs before the Recipes Wo-B projection.
+
+    Both projections use plain FP32 matmul on decoded MX operands. Wo-A's result is rounded to BF16
+    and quantized to MX32 before the eight groups are concatenated.
+    """
+    groups = []
+    for group in range(8):
+        mid = bf16(recipes_mx_dot(x[:, group], mx_decode(wa[group], sa[group])))
+        groups.append(mx_decode(*quantize(mid, "ocp_e4m3")))
+    activation = np.concatenate(groups, axis=1)
+    return bf16(recipes_mx_dot(activation, mx_decode(wb, sb)))

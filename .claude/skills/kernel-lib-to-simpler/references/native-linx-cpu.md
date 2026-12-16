@@ -53,8 +53,7 @@ not transfer data or imply a shared-GM allocation. The selected wsesim can issue
 direct PTO loads/stores to admitted SRAM of another Core on the same Device;
 the memory_access ST scene demonstrates both directions. Use WSE Group/BlockGroup
 readiness and reuse boundaries. DMA is an option when local staging is needed,
-not a mandatory GM round trip for same-Device communication. Other Devices'
-SRAM is not mapped by this backend.
+not a mandatory GM round trip for same-Device communication. At backend `6baea1357`, same-domain peer Device application SRAM is also mapped at identical addresses; see [native memory](wse-native-memory.md).
 
 Inspect the actual launch adapter before retaining a Core4 instruction. At the
 recorded pin, `GMOV` is available in the CPU headers but exchanging with another
@@ -82,6 +81,17 @@ the operator; do not copy payloads in the adapter. This support is specific to
 the selected CPU backend and is not a hardware timing model.
 
 ## Arithmetic and capture seams
+
+Comparison overloads have different mask storage contracts. In pin
+`b226bae3`, two-argument `TCMPS` returns a single `uint64_t` GPR mask;
+`TSEL` with that mask accepts at most `64 / physical_row_bits` columns
+for non-byte elements (two columns for CubeM32). ValidRow 8 does not reduce
+the physical 32-bit column spacing. A four-column scale Tile therefore needs
+a geometry-matched `PredicateTile<NumericTile>` and the destination-taking
+`TCMPS`, followed by the predicate-taking four-argument `TSEL`. Check the
+selected pin's `cpu/linx/vector.hpp` overloads and actual physical geometry;
+compilation alone cannot expose `GPR mask width mismatch` at execution.
+Preserve the source comparison, false branch, PE columns and payload arithmetic.
 
 Migration prepares the selected revision's original whole-operator cases with unchanged comparison rules. Numerical execution, synchronization checks and capture belong to the separately requested validation workflow; preparing a migration does not automatically authorize or perform those runs. Keep compilation, source inspection and executed acceptance distinct in the handoff.
 

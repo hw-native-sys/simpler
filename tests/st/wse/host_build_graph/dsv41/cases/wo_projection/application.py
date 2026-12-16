@@ -7,7 +7,11 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-from . import golden
+"""Original whole-operator application callbacks, using the native WO program."""
+
+from tests.st.wse.host_build_graph.dsv41.cases.wo_projection import golden
+
+INTERFACE_VERSION = 2
 
 cases = ("fixed_batch", "native_grouped_projection")
 

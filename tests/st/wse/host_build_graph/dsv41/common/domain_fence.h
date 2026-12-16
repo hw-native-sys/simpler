@@ -9,15 +9,18 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-namespace layout {
-constexpr unsigned CODES = 0;
-constexpr unsigned SCALES = 32768;
-constexpr unsigned WA = 33792;
-constexpr unsigned SA = 558080;
-constexpr unsigned WB = 574464;
-constexpr unsigned SB = 1229824;
-constexpr unsigned PARTIAL = 1250304;
-constexpr unsigned OUT = 1414144;
-constexpr unsigned OBS = 1415168;
-constexpr unsigned ARENA = 1429504;
-}  // namespace layout
+#include "orchestration_api.h"
+
+namespace domain_fence {
+inline TaskId
+submit(uint32_t child_id, const Tensor &control, unsigned word, uint64_t target, const TaskId &dependency) {
+    CoreTaskArgs task;
+    auto words = control;
+    words.manual_dep = true;
+    task.add_inout(words);
+    task.add_scalar(word);
+    task.add_scalar(target);
+    task.set_dependencies(&dependency, 1);
+    return rt_submit_wse_task(child_id, task, {.placement = {{0, {0}}}}).task_id();
+}
+}  // namespace domain_fence

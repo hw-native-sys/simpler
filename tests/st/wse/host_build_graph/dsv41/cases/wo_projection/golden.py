@@ -7,22 +7,23 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""CPU reference for grouped MXFP8 WO-A and WO-B."""
+"""CPU reference for grouped MXFP8 WO-A and WO-B, following the Recipes Wo path."""
 
 import json
 
 import numpy as np
 
-from ..common.golden.generated_inputs import generated
-from ..common.golden.numerics import bf16, mx_decode
-from ..common.golden.projection import grouped_wo_logical
-from ..common.golden.quant import quantize
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.generated_inputs import generated
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16, mx_decode
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.projection import recipes_wo
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.quant import quantize
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.tolerances import O_PROJECTION
 
-# Same rule as the nearest PyPTO-Lib DSv4.1 observation, fused WO + HC Post BF16 output.
-# pypto-lib@4be45dcd43f9e0547db7be2e9b19bdeaf48fb093:models/deepseek_v4_1_flash/o_proj.py
-ATOL = 1e-2
-RTOL = 1 / 128
-MAX_ERROR_RATIO = 0.005
+# The standalone WO-A + WO-B output rule, PyPTO-Lib o_proj.py compare_o_proj.
+# The operator replay compares the same quantity with the same rule.
+ATOL = O_PROJECTION.atol
+RTOL = O_PROJECTION.rtol
+MAX_ERROR_RATIO = O_PROJECTION.max_error_ratio
 
 
 def make_inputs(case):
@@ -59,8 +60,8 @@ def logical_inputs(inputs):
 
 def compute(codes, scales, wa, sa, wb, sb):
     activation = mx_decode(codes, scales).reshape(len(codes), 8, 4096)
-    result, _ = grouped_wo_logical(activation, wa, sa, wb, sb)
-    return result
+    # The same Wo reference as the L24/L25 layer Golden.
+    return recipes_wo(activation, wa, sa, wb, sb)
 
 
 def reference(inputs):
