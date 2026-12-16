@@ -17,6 +17,7 @@ import pytest
 import yaml
 
 _ROOT = Path(__file__).resolve().parents[3]
+_ONBOARD_PRECHECK = ".claude/skills/onboard-arch-precheck/check.sh"
 _WSE_PY_UT = "tests/ut/py/wse/test_wse_tile_operations.py"
 
 
@@ -49,6 +50,9 @@ def _detect(tmp_path, files=None, *, base_sha=None):
     [
         ("docs/a.md", (False, False, False), (False, False)),
         ("src/wse/docs/sram.md", (False, False, False), (False, False)),
+        (_ONBOARD_PRECHECK, (True, True, False), (True, True)),
+        (".claude/skills/onboard-arch-precheck/SKILL.md", (False, False, False), (False, False)),
+        (".claude/skills/other/check.sh", (False, False, False), (False, False)),
         (".gitignore", (False, False, False), (False, False)),
         ("src/wse/platform/sim/host/device_runner.cpp", (False, False, True), (True, True)),
         ("tests/st/wse/host_build_graph/test_equivalence.py", (False, False, True), (True, False)),
@@ -149,6 +153,9 @@ def _selected_jobs(flags):
     ("files", "cpu_arches", "hardware", "sdk"),
     [
         ("docs/ci.md", "", "", ""),
+        (_ONBOARD_PRECHECK, "a5", "a5", ""),
+        (f"{_ONBOARD_PRECHECK}\n{_WSE_PY_UT}", "a5,wse", "a5", ""),
+        (".claude/skills/other/check.sh", "", "", ""),
         (_WSE_TOOL, "wse", "", ""),
         (f"{_WSE_TOOL}\n{_SHARED_CONVERTER}", "a2a3,a5,wse", "a2a3,a5", "a2a3,a5"),
         ("tests/st/a5/host_build_graph/test_scene.py", "", "", ""),

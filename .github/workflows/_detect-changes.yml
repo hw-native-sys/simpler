@@ -186,9 +186,12 @@ jobs:
           # Every gate below derives from this set. CI implementation workflows
           # are deliberately absent: a change to gates or job bodies must run
           # everything.
-          NON_CODE='^(docs/|\.docs/|\.claude/|mkdocs\.yml$|\.github/workflows/docs\.yml$|\.gitignore$|\.pre-commit-config\.yaml$)|\.md$'
-
-          CODE=$(echo "$FILES" | grep -vE "$NON_CODE" || true)
+          NON_CODE='^(docs/|[.]docs/|[.]claude/|mkdocs[.]yml$|[.]github/workflows/docs[.]yml$|[.]gitignore$|[.]pre-commit-config[.]yaml$)|[.]md$'
+          # Both onboard framework jobs and the A5 hardware UT run this script.
+          ONBOARD_PRECHECK='^[.]claude/skills/onboard-arch-precheck/check[.]sh$'
+          CODE=$(printf '%s\n' "$FILES" | awk -v skip="$NON_CODE" -v precheck="$ONBOARD_PRECHECK" '
+            $0 ~ precheck || $0 !~ skip
+          ')
           if [ -z "$CODE" ]; then
             echo "non_code_only=true" >> "$GITHUB_OUTPUT"
             echo "No file here can change what the code does; pre-commit + docs are the whole gate"
@@ -200,7 +203,7 @@ jobs:
           # in the sibling partition or non-code.
           WSE_ONLY='^(src/wse/|examples/wse/|simpler_setup/tools/wse/|tests/(st|ut/cpp|ut/py)/wse/)'
           A5_ONLY='^(src/a5/|examples/a5/|tests/(st|support|ut/cpp|ut/py)/a5/|tests/st/a2a3/kernel_capture/native/capture_recovery_a5\.cpp$)'
-          A2A3_REMAINING=$(echo "$FILES" | grep -vE "$A5_ONLY|$WSE_ONLY" | grep -vE "$NON_CODE" || true)
+          A2A3_REMAINING=$(printf '%s\n' "$CODE" | grep -vE "$A5_ONLY|$WSE_ONLY" || true)
           if [ -n "$A2A3_REMAINING" ]; then
             echo "a2a3_changed=true" >> "$GITHUB_OUTPUT"
             echo "Files affecting a2a3:"
@@ -227,7 +230,7 @@ jobs:
             echo "All changes are confined to other architectures or non-code; skipping a5"
           fi
 
-          WSE_REMAINING=$(echo "$FILES" | grep -vE "$A2A3_ONLY|$A5_ONLY" | grep -vE "$NON_CODE" || true)
+          WSE_REMAINING=$(printf '%s\n' "$CODE" | grep -vE "$A2A3_ONLY|$A5_ONLY|$ONBOARD_PRECHECK" || true)
           if [ -n "$WSE_REMAINING" ]; then
             echo "wse_changed=true" >> "$GITHUB_OUTPUT"
             echo "Files affecting wse:"
@@ -250,7 +253,7 @@ jobs:
             echo "All changes are unit-test/tooling-only or non-code; skipping scene tests"
           fi
 
-          UT_REMAINING=$(echo "$FILES" | grep -vE "$ST_ONLY" | grep -vE "$NON_CODE" || true)
+          UT_REMAINING=$(printf '%s\n' "$CODE" | grep -vE "$ST_ONLY" || true)
           # Scene sources also consumed by tests.ut.py.hardware.a5_ut_fixtures.
           A5_FIXTURES='^examples/a5/tensormap_and_ringbuffer/(host_ddr_gather|host_ddr_map|vector_example)/'
           A5_FIXTURES+='|^tests/st/(common/kernel_eager_state|a5/host_build_graph/vector_example)/'
@@ -269,9 +272,9 @@ jobs:
           ut_arches=()
           for arch in a2a3 a5 wse; do
             case "$arch" in
-              a2a3) other_arch_paths="$A5_ONLY|$WSE_ONLY" ;;
+              a2a3) other_arch_paths="$A5_ONLY|$WSE_ONLY|$ONBOARD_PRECHECK" ;;
               a5)   other_arch_paths="$A2A3_ONLY|$WSE_ONLY" ;;
-              wse)  other_arch_paths="$A2A3_ONLY|$A5_ONLY" ;;
+              wse)  other_arch_paths="$A2A3_ONLY|$A5_ONLY|$ONBOARD_PRECHECK" ;;
             esac
             arch_ut=$(printf '%s\n' "$UT_REMAINING" | grep -vE "$other_arch_paths" || true)
             if [ "$arch" = a5 ] && [ -n "$a5_fixture_changes" ]; then
@@ -285,8 +288,9 @@ jobs:
             # Hardware and toolkit tests have exclusive directories enforced
             # during collection/registration. Helpers and build inputs may be
             # used by either suite, even within one architecture's UT tree.
-            printf '%s\n' "$arch_ut" | awk -v arch="$arch" '
+            printf '%s\n' "$arch_ut" | awk -v arch="$arch" -v precheck="$ONBOARD_PRECHECK" '
               !NF { next }
+              $0 ~ precheck { hardware = 1; next }
               /^(tests\/st|examples)\// { hardware = 1; next }
               /^tests\/ut\/(py|cpp)\/(.*\/)?toolkit\// { sdk = 1; next }
               /^tests\/ut\/(py|cpp)\/(.*\/)?hardware\// { hardware = 1; next }
@@ -307,7 +311,7 @@ jobs:
           # as a corpus, so a diff confined to either partition cannot reach
           # them and is covered by the scene-test job that reads the payload.
           EXAMPLES_ONLY='^examples/'
-          NON_EXAMPLE=$(echo "$FILES" | grep -vE "$EXAMPLES_ONLY" | grep -vE "$NON_CODE" || true)
+          NON_EXAMPLE=$(printf '%s\n' "$CODE" | grep -vE "$EXAMPLES_ONLY" || true)
           if [ -n "$NON_EXAMPLE" ]; then
             echo "examples_only=false" >> "$GITHUB_OUTPUT"
           else
@@ -316,7 +320,7 @@ jobs:
           fi
 
           TESTS_ONLY='^(tests/)'
-          NON_TEST=$(echo "$FILES" | grep -vE "$TESTS_ONLY" | grep -vE "$NON_CODE" || true)
+          NON_TEST=$(printf '%s\n' "$CODE" | grep -vE "$TESTS_ONLY" || true)
           if [ -n "$NON_TEST" ]; then
             echo "tests_only=false" >> "$GITHUB_OUTPUT"
           else
