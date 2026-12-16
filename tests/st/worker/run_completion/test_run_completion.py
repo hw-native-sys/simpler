@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
+from simpler.task_interface import CallConfig
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _build_l2_ref_args, compile_chip_callable_spec
@@ -66,11 +67,13 @@ class _RunCompletion(SceneTestCase):
             _callable_spec("y"), st_platform, self._st_runtime, (type(self).__name__, st_platform, "y")
         )
         handles = {"x": st_worker.register(x), "y": st_worker.register(y)}
+        config = CallConfig()
+        config.outer_calendar_hash = 0
         frames = []
         for index in range(len(_EXPECTED)):
             tensors = self.generate_args({"index": index})
             args, _ = _build_l2_ref_args(tensors, self.CALLABLE["orchestration"]["signature"], st_worker)
-            run = st_worker.submit(handles["x" if index % 2 == 0 else "y"], args)
+            run = st_worker.submit(handles["x" if index % 2 == 0 else "y"], args, config)
             frames.append((run, tensors, args))
             deadline = time.monotonic() + 30
             while not run.done:

@@ -185,7 +185,6 @@ int release_run_bindings_impl(Runtime *runtime, const HostApi *api);
 extern "C" int set_run_ccu_workspace_impl(Runtime *, uint64_t) __attribute__((weak));
 extern "C" size_t runtime_retained_host_staging_bytes_impl(const ChipStorageTaskArgs *, const ArgDirection *, size_t)
     __attribute__((weak));
-extern "C" int runtime_calendar_phase_selection_supported_impl(void) __attribute__((weak));
 extern "C" int set_run_calendar_start_gate_impl(Runtime *, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern "C" int acquire_hbg_urma_run(void *, const uint64_t *, int32_t, UrmaRunLease *, bool) __attribute__((weak));
 __attribute__((weak)) int concurrent_native_prepare_supported_impl(void) { return PTO_NATIVE_PREPARE_UNAVAILABLE; }
@@ -1902,7 +1901,7 @@ static int prepare_urma_report(OnboardNativeRunContext &state, bool caller_owns_
 static int prepare_native_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
     const NativeRunDescriptor *descriptor, bool independent_preparation,
-    const CalendarStartGate *calendar_gate = nullptr, const CalendarPhaseGroup *phase_group = nullptr
+    const CalendarStartGate *calendar_gate = nullptr
 ) {
     // One prepare owns this module's thread-local workspace and diagnostic
     // transaction until its cleanup returns, including across host callbacks.
@@ -1935,6 +1934,10 @@ static int prepare_native_run(
         LOG_ERROR("simpler_prepare_run: invalid calendar_pgo_mode=%d", config->calendar_pgo_mode);
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
+    if (const auto *error = config->outer_calendar_hash_error()) {
+        LOG_ERROR("simpler_prepare_run: %s", error);
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
     // Against the grant this context was given, not a compile-time width: a set
     // exists because this context was granted it, so a slot past the grant names
     // no resource here rather than one that happens to be laid out.
@@ -1965,6 +1968,15 @@ static int prepare_native_run(
     if (!runner->has_callable(callable_id)) {
         LOG_ERROR("simpler_prepare_run: callable_id=%d not registered", callable_id);
         return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    if (config->missing_default_calendar_hash() && simpler_callable_calendar_pgo_opt_out_supported() &&
+        !runner->is_calendar_pgo_disabled(callable_id)) {
+        LOG_ERROR(
+            "simpler_prepare_run: CallConfig.outer_calendar_hash must be set when A5 host_build_graph outer Calendar "
+            "PGO is enabled (callable_id=%d)",
+            callable_id
+        );
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
     if (independent_preparation) {
         if (!runner->execution_mode_latch().is_kernel()) return PTO_RUNTIME_ERR_UNSUPPORTED;
@@ -2017,7 +2029,6 @@ static int prepare_native_run(
             runner, *config, trace_hid, resolved, &g_host_api_ops, region_banks,
             retained_staging_bytes != nullptr ? acquire_split_staging : nullptr, feedback_mode
         );
-        state->host_api.set_calendar_phase_group(phase_group);
         state->caller_prepared = independent_preparation;
         state->framework_transfer_eligible = args != nullptr && runner->execution_mode_latch().is_kernel() &&
                                              !independent_preparation && !DfxRunConfig::from(*config).diagnostics_any();
@@ -2209,7 +2220,6 @@ static int prepare_native_run(
         } else if (state->descriptor.ccu_workspace_addr != 0) {
             return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_INVALID_ARGUMENT, thread_attached);
         }
-        state->host_api.set_calendar_phase_group(nullptr);
         if (calendar_gate != nullptr) {
             rc = set_run_calendar_start_gate_impl(
                 state->runtime.get(), calendar_gate->local_address, calendar_gate->config_address, calendar_gate->epoch
@@ -2300,20 +2310,6 @@ int simpler_prepare_run_with_calendar_start_gate(
     if (gate == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     if (set_run_calendar_start_gate_impl == nullptr) return PTO_RUNTIME_ERR_UNSUPPORTED;
     return prepare_native_run(ctx, runtime, callable_id, args, config, descriptor, false, gate);
-}
-
-int simpler_prepare_run_with_calendar_selection(
-    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
-    const NativeRunDescriptor *descriptor, const CalendarPhaseGroup *group, const CalendarStartGate *gate
-) {
-    if (group == nullptr || group->group_id == 0 || group->size < 2 || group->rank >= group->size ||
-        group->allgather == nullptr)
-        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    if (runtime_calendar_phase_selection_supported_impl == nullptr ||
-        runtime_calendar_phase_selection_supported_impl() == 0 ||
-        (gate != nullptr && set_run_calendar_start_gate_impl == nullptr))
-        return PTO_RUNTIME_ERR_UNSUPPORTED;
-    return prepare_native_run(ctx, runtime, callable_id, args, config, descriptor, false, gate, group);
 }
 
 int simpler_prepare_caller_run(

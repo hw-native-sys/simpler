@@ -434,11 +434,11 @@ _OFF_ERROR = 4
 _OFF_CALLABLE = 8
 _OFF_CONFIG = 16
 # Packed CallConfig wire layout — must match call_config.h byte for byte:
-# 8 int32 (enable_chip_swimlane, enable_core_swimlane,
+# 10 int32 (enable_chip_swimlane, enable_core_swimlane,
 # enable_dump_args, enable_pmu, enable_dep_gen, enable_scope_stats,
-# core_swimlane_ring_size_mib, calendar_pgo_mode) + 1024-byte NUL-terminated
-# output_prefix. Runtime capacities and logging are set at worker startup.
-_CFG_FMT = struct.Struct("=8i1024s")
+# core_swimlane_ring_size_mib, calendar_pgo_mode, has_outer_calendar_hash,
+# outer_calendar_hash_reserved_) + uint64 outer_calendar_hash + 1024-byte output_prefix.
+_CFG_FMT = struct.Struct("=10iQ1024s")
 # The generation-safe pipeline lease follows CONFIG. Args start after the
 # lease, rounded up to 8 bytes so the first
 # Tensor.data (uint64_t at OFF_ARGS+8) is 8-byte aligned, avoiding
@@ -463,7 +463,7 @@ _DISPOSITION_NONE = 0
 _VALIDATED_ONLY = 1
 _NATIVE_PREPARED = 2
 _TASK_ACCEPTED = 1
-_TASK_PROTOCOL_VERSION = 10
+_TASK_PROTOCOL_VERSION = 11
 
 # A request frame's own header: which run-state entry this payload belongs to,
 # that entry's generation, and this frame's generation — which the child echoes
@@ -4944,8 +4944,17 @@ def _read_config_from_mailbox(
         scope_stats,
         core_swimlane_ring_size_mib,
         calendar_pgo_mode,
+        has_outer_calendar_hash,
+        outer_calendar_hash_reserved,
+        outer_calendar_hash,
         prefix_bytes,
     ) = _CFG_FMT.unpack_from(buf, _OFF_CONFIG)
+    if outer_calendar_hash_reserved != 0:
+        raise ValueError(f"CallConfig.outer_calendar_hash_reserved_ must be 0, got {outer_calendar_hash_reserved}")
+    if has_outer_calendar_hash not in (0, 1):
+        raise ValueError(f"CallConfig: has_outer_calendar_hash must be 0 or 1, got {has_outer_calendar_hash}")
+    if has_outer_calendar_hash == 0 and outer_calendar_hash != 0:
+        raise ValueError("CallConfig: outer_calendar_hash must be 0 when has_outer_calendar_hash is 0")
     cfg = CallConfig()
     cfg.enable_chip_swimlane = swl
     cfg.enable_core_swimlane = bool(core_swl)
@@ -4955,6 +4964,8 @@ def _read_config_from_mailbox(
     cfg.enable_scope_stats = bool(scope_stats)
     cfg.core_swimlane_ring_size_mib = core_swimlane_ring_size_mib
     cfg.calendar_pgo_mode = calendar_pgo_mode
+    if has_outer_calendar_hash:
+        cfg.outer_calendar_hash = outer_calendar_hash
     # NUL-terminated C string in a 1024-byte field.
     cfg.output_prefix = prefix_bytes.split(b"\x00", 1)[0].decode("utf-8")
     # Applied before the log directory is bound, so this Worker's own records
@@ -6387,6 +6398,17 @@ class _DeviceAllocations:
 _WORKSPACE_MIN_BUDGET_BYTES = 1024
 
 
+def _reject_unsupported_worker_options(config: dict) -> None:
+    for removed in ("pipeline_depth", "pending_run_depth", "launch_depth"):
+        if removed in config:
+            raise TypeError(
+                f"Worker.{removed} was removed. Omit it to use resource-based admission. "
+                "For serial execution, wait for each run before submitting the next."
+            )
+    if "calendar_phase_selection" in config:
+        raise TypeError("Worker does not support calendar_phase_selection")
+
+
 def _config_with_valid_workspace_budget_shape(config: dict) -> dict:
     """Return `config`, having rejected a workspace budget of the wrong shape.
 
@@ -6435,6 +6457,8 @@ class Worker:
     ``disable_pgo=True`` disables online Calendar PGO for an A5 HBG Worker
     (L2 or L3, including simulation). It is a temporary DFX option for
     diagnosing cache growth and is discouraged in production releases.
+
+    Each local A5 HBG chip plans its own calendar, including group submissions.
     """
 
     supports_direct_mpi_subworkers = True
@@ -6458,12 +6482,7 @@ class Worker:
             or config.get("runtime") != "host_build_graph"
         ):
             raise ValueError("disable_pgo=True requires an A5 host_build_graph Worker at level 2 or 3")
-        for removed in ("pipeline_depth", "pending_run_depth", "launch_depth"):
-            if removed in config:
-                raise TypeError(
-                    f"Worker.{removed} was removed. Omit it to use resource-based admission. "
-                    "For serial execution, wait for each run before submitting the next."
-                )
+        _reject_unsupported_worker_options(config)
         self._disable_pgo = disable_pgo
         if (subworker_ids is not None or subworker_ips is not None) and level not in (3, 4):
             raise ValueError("subworker_ids require an L3 or L4 Worker")
@@ -17089,7 +17108,10 @@ class Worker:
             device completion is reported by the returned handle.
 
         ``args``  : TaskArgs (optional)
-        ``config``: CallConfig (optional, default-constructed if None)
+        ``config``: Pass a CallConfig with an explicit ``outer_calendar_hash``
+        for A5 or a5sim host_build_graph chip calls with default Calendar PGO
+        enabled on both Worker and Callable. Zero selects a valid bucket.
+        Other submissions can omit config to use a default CallConfig.
         ``caller_stream``: Direct L2 RTS stream handle, required for a borrowed
         environment. Successful submit enqueues the caller exit dependency before
         returning. The caller keeps the stream and external allocations alive through
@@ -17147,6 +17169,7 @@ class Worker:
         with self._operation_lease("prepare_submission"):
             cfg = config if config is not None else CallConfig()
             state = self._resolve_handle(callable, expected_namespace="LOCAL_CHIP")
+            self._validate_outer_calendar_hash_for_chip_submit(state, cfg)
             if getattr(cfg, "output_prefix", ""):
                 _bind_host_log_session_directory()
             run_id, args, chip_args, values = self._prepare_l2_args(
@@ -17200,6 +17223,23 @@ class Worker:
             run = self._submit_locked(callable, args, config, peer_cancel=cancel, **options)
         return run, cancel.request
 
+    def _validate_outer_calendar_hash_for_chip_submit(self, state, cfg: CallConfig) -> None:
+        if getattr(state, "target_namespace", None) != "LOCAL_CHIP" or not isinstance(
+            getattr(state, "target", None), ChipCallable
+        ):
+            return
+        platform, runtime = _chip_descriptor_context(self)
+        if platform not in ("a5", "a5sim") or runtime != "host_build_graph":
+            return
+        if self._disable_pgo or state.target.calendar_pgo_disabled():
+            return
+        if cfg.calendar_pgo_mode != 0:
+            return
+        if cfg.outer_calendar_hash is None:
+            raise ValueError(
+                "CallConfig.outer_calendar_hash must be set when A5 host_build_graph outer Calendar PGO is enabled"
+            )
+
     def _submit_locked(
         self, callable, args, config, *, caller_stream: int | None = None, peer_cancel=None, defer_launch: bool = False
     ) -> RunHandle:
@@ -17208,6 +17248,7 @@ class Worker:
         if self.level == 2:
             assert self._chip_worker is not None
             state = self._resolve_handle(callable, expected_namespace="LOCAL_CHIP")
+            self._validate_outer_calendar_hash_for_chip_submit(state, cfg)
             if getattr(cfg, "output_prefix", ""):
                 _bind_host_log_session_directory()
             return self._submit_l2_locked(

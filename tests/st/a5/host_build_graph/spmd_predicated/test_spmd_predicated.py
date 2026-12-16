@@ -103,7 +103,9 @@ def _run(worker, handle, block_num, gate_value):
         args.add_tensor(out_buffer.tensor(shapes=(slots,), dtype=DataType.FLOAT32), TensorArgType.INOUT)
         args.add_scalar(block_num)
         args.add_scalar(gate_value)
-        worker.run(handle, args, CallConfig())
+        cfg = CallConfig()
+        cfg.outer_calendar_hash = block_num
+        worker.run(handle, args, cfg)
         worker.copy_from(host_out, out_buffer)
         return host_out
     finally:

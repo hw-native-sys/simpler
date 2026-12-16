@@ -21,6 +21,7 @@ namespace simpler::percounter::range_calendar_detail {
 namespace {
 
 bool plan_paced_waits(const CalendarPhase &phase, const RangeCalendarTemplate &layout, std::vector<bool> &paced) {
+    paced_wait_planning_call_counter().fetch_add(1, std::memory_order_relaxed);
     const auto &waits = layout.barrier_waits;
     const size_t tasks = phase.tasks.size();
     std::vector<uint32_t> owner(tasks, UINT32_MAX), row_for_task(tasks);

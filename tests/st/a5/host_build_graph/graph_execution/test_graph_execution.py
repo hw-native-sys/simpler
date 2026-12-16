@@ -231,7 +231,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
         GraphTaskArgs ga;
         ga.add_input(g == 0 ? p0.get_ref(0) : (to_res ? scr : res));
         ga.add_output(to_res ? res : scr);
-        rt_submit_graph(&graph_body, ga);
+        rt_submit_graph(&graph_body, ga, simpler::hbg::GraphSubmitOptions{0});
     }
 }
 }
@@ -283,6 +283,7 @@ def _run_graph_wait_lane_error_pass(platform, device, workdir, inject_error):
         args.add_tensor(bufs[2].tensor(shapes=(256,), dtype=DataType.INT32), TensorArgType.OUTPUT_EXISTING)
         args.add_scalar(int(inject_error))
         cfg = CallConfig()
+        cfg.outer_calendar_hash = int(inject_error)
         cfg.enable_chip_swimlane = 2
         cfg.output_prefix = str(workdir / ("err_cap" if inject_error else "ok_cap"))
         try:

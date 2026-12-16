@@ -62,16 +62,18 @@ def test_overwide_cohort_rejection_leaves_ordinary_run_usable(st_platform, st_de
             args.add_tensor(buffer.tensor(shapes=tuple(host.shape), dtype=DataType.FLOAT32), TensorArgType.INOUT)
             args.add_scalar(blocks)
             args.add_scalar(int(sync))
+            cfg = CallConfig()
+            cfg.outer_calendar_hash = int(sync)
             if sync:
                 with pytest.raises(RuntimeError):
-                    worker.run(handle, args, CallConfig())
+                    worker.run(handle, args, cfg)
                 log = drain_host_log(capfd)
                 assert "REQUIRE_SYNC_START_INVALID" in log
                 assert "require_sync_start block_num=64" in log
                 worker.copy_from(host, buffer)
                 assert torch.equal(host, torch.full_like(host, -1))
             else:
-                worker.run(handle, args, CallConfig())
+                worker.run(handle, args, cfg)
                 assert worker.scheduler_runtime_mode == 5
                 worker.copy_from(host, buffer)
                 expected = torch.full_like(host, -1)

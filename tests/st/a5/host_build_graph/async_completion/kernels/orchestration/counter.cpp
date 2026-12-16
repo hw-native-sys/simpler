@@ -172,7 +172,8 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
             graph.add_scalar(
                 instance, base, p.slots + instance * max_waiters, p.slots + max_waiters * p.instances + instance
             );
-            const auto invocation = rt_submit_graph(&graph_body, graph, BodyConfig{p});
+            const auto invocation =
+                rt_submit_graph(&graph_body, graph, BodyConfig{p}, simpler::hbg::GraphSubmitOptions{0});
             // A second consumer outside EXIT validates transitive completion and separate invocation bindings.
             action(
                 args, p, Action::CONSUME, instance, base, 1,

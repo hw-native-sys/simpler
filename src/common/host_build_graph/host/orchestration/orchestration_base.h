@@ -562,31 +562,19 @@ static inline GraphSubmitResult rt_submit_graph_impl(
     return result;
 }
 
+// A Graph whose body reads construction parameters. The body takes the Config by its own
+// type, so a call that pairs a body with the wrong Config fails to deduce ConfigT rather
+// than compiling into a wrong read.
 template <typename ConfigT>
-static inline uint64_t rt_graph_retain_config(
-    uint64_t graph_id, const ConfigT &config, const simpler::hbg::GraphSubmitOptions &options,
-    simpler::hbg::GraphIdSource source, std::optional<simpler::hbg::GraphCalendarHint> &hint
-) {
-    OrchContext *ctx = current_orch_context();
-    const auto retain_id = ctx->ops->retain_graph_config_id;
-    uint64_t config_id = 0;
-    const uint64_t graph_key =
-        simpler::hbg::retain_config(graph_id, config, retain_id && retain_id(ctx) ? &config_id : nullptr);
-    if (config_id != 0 || options.calendar_hash.has_value()) {
-        hint = simpler::hbg::GraphCalendarHint{graph_id, options.calendar_hash, config_id, source};
-    }
-    return graph_key;
-}
+using GraphFunctionWithConfig = void (*)(const GraphTaskArgs &, const ConfigT &);
 
 template <typename Function, typename ConfigT>
 static inline GraphSubmitResult rt_submit_configured_graph(
-    uint64_t graph_id, simpler::hbg::GraphIdSource source, Function function, const GraphTaskArgs &args,
-    const ConfigT &config, const simpler::hbg::GraphSubmitOptions &options
+    uint64_t graph_id, Function function, const GraphTaskArgs &args, const ConfigT &config,
+    std::optional<simpler::hbg::GraphCalendarHint> hint
 ) {
     simpler::hbg::assert_config<ConfigT>();
     if (function == nullptr) {
-        // Reported rather than asserted: debug_assert is a no-op in release, where a null
-        // body would otherwise drop the Graph silently and let the orchestration carry on.
         rt_report_fatal(
             SIMPLER_ERROR_INVALID_ARGS, "%s",
             "[GraphExecution] a Graph was submitted with a null body, which names nothing to record"
@@ -595,8 +583,15 @@ static inline GraphSubmitResult rt_submit_configured_graph(
         rejected.has_error = true;
         return rejected;
     }
-    std::optional<simpler::hbg::GraphCalendarHint> hint;
-    const uint64_t graph_key = rt_graph_retain_config(graph_id, config, options, source, hint);
+    uint64_t config_id = 0;
+    uint64_t *retained_id = nullptr;
+    if (hint) {
+        auto *ctx = current_orch_context();
+        const auto retain = ctx->ops->retain_graph_config_id;
+        if (retain && retain(ctx)) retained_id = &config_id;
+    }
+    const auto graph_key = simpler::hbg::retain_config(graph_id, config, retained_id);
+    if (hint) hint->config_id = config_id;
     if constexpr (std::is_invocable_v<Function, const GraphTaskArgs &, const ConfigT &>) {
         // The recording job can outlive the caller's frame, so it owns its Config.
         return rt_submit_graph_impl(
@@ -609,67 +604,6 @@ static inline GraphSubmitResult rt_submit_configured_graph(
     } else {
         return rt_submit_graph_impl(graph_key, args, function, hint);
     }
-}
-
-template <typename ConfigT>
-static inline GraphSubmitResult rt_submit_graph(
-    uint64_t graph_id, GraphFunction function, const GraphTaskArgs &args, const ConfigT &config,
-    const simpler::hbg::GraphSubmitOptions &options = {}
-) {
-    return rt_submit_configured_graph(graph_id, simpler::hbg::GraphIdSource::Explicit, function, args, config, options);
-}
-
-// Submitting without a Config and submitting a DefaultConfig are the same submission. They
-// share this one path rather than computing a key each, so the two spellings cannot drift
-// into two keys for one Graph.
-static inline GraphSubmitResult rt_submit_graph(
-    uint64_t graph_id, GraphFunction function, const GraphTaskArgs &args,
-    const simpler::hbg::GraphSubmitOptions &options = {}
-) {
-    return rt_submit_graph(graph_id, function, args, simpler::hbg::DefaultConfig{}, options);
-}
-
-static inline GraphSubmitResult rt_submit_graph(
-    GraphFunction function, const GraphTaskArgs &args, const simpler::hbg::GraphSubmitOptions &options = {}
-) {
-    return rt_submit_configured_graph(
-        rt_graph_function_id(function), simpler::hbg::GraphIdSource::Function, function, args,
-        simpler::hbg::DefaultConfig{}, options
-    );
-}
-
-template <typename ConfigT>
-static inline GraphSubmitResult rt_submit_graph(
-    GraphFunction function, const GraphTaskArgs &args, const ConfigT &config,
-    const simpler::hbg::GraphSubmitOptions &options = {}
-) {
-    return rt_submit_configured_graph(
-        rt_graph_function_id(function), simpler::hbg::GraphIdSource::Function, function, args, config, options
-    );
-}
-
-// A Graph whose body reads construction parameters. The body takes the Config by its own
-// type, so a call that pairs a body with the wrong Config fails to deduce ConfigT rather
-// than compiling into a wrong read.
-template <typename ConfigT>
-using GraphFunctionWithConfig = void (*)(const GraphTaskArgs &, const ConfigT &);
-
-template <typename ConfigT>
-static inline GraphSubmitResult rt_submit_graph(
-    uint64_t graph_id, GraphFunctionWithConfig<ConfigT> function, const GraphTaskArgs &args, const ConfigT &config,
-    const simpler::hbg::GraphSubmitOptions &options = {}
-) {
-    return rt_submit_configured_graph(graph_id, simpler::hbg::GraphIdSource::Explicit, function, args, config, options);
-}
-
-template <typename ConfigT>
-static inline GraphSubmitResult rt_submit_graph(
-    GraphFunctionWithConfig<ConfigT> function, const GraphTaskArgs &args, const ConfigT &config,
-    const simpler::hbg::GraphSubmitOptions &options = {}
-) {
-    return rt_submit_configured_graph(
-        rt_graph_function_id(function), simpler::hbg::GraphIdSource::Function, function, args, config, options
-    );
 }
 
 // Release what this .so holds for the bind that just ended. The host calls it once per bind,
@@ -715,9 +649,3 @@ struct OrchestrationConfig {
     int expected_arg_count;
 };
 #endif
-
-// Convenience layer (CoreTaskArgsWithDeps<N> + matching rt_submit_*_task overloads).
-// Pulled in at the bottom so the wrapper sees CoreTaskArgs, MixedKernels, and the
-// rt_submit_*_task primitives defined above. Orchestration sources include
-// only this single header to access both the primitive and convenience APIs.
-#include "arg_with_deps.h"  // NOLINT(build/include_subdir)

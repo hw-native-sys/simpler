@@ -2060,6 +2060,8 @@ def _run_mpi_subworker_case(expression):
     env["PYTHONPATH"] = os.pathsep.join((str(Path(__file__).parent), env.get("PYTHONPATH", "")))
     result = subprocess.run(
         [sys.executable, "-c", f"import test_mpi_direct; test_mpi_direct.{expression}"],
+        # MPICH can terminate the entire process group when a SubWorker disconnects.
+        start_new_session=True,
         env=env,
         capture_output=True,
         text=True,

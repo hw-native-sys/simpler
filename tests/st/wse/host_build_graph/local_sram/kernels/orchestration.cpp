@@ -40,6 +40,6 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
         args.add_inout(a.tensor(i).ref());
     const auto mode = a.scalar<int64_t>(0);
     const Config config((mode & 2) != 0);
-    if (mode & 1) rt_submit_graph(&graph, args, config);
+    if (mode & 1) rt_submit_graph(&graph, args, config, simpler::hbg::GraphSubmitOptions{0});
     else graph(args, config);
 }

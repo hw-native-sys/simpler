@@ -60,6 +60,7 @@ class TestDS41LowlatSingleCard(SceneTestCase):
         rounds = options["rounds"]
         assert rounds > 0
         config = CallConfig()
+        config.outer_calendar_hash = 0
         config.enable_chip_swimlane = options["enable_chip_swimlane"]
         config.enable_dep_gen = options["enable_dep_gen"]
         output = None
@@ -100,7 +101,9 @@ class TestDS41LowlatSingleCard(SceneTestCase):
         initial[DROP_FIRST_MESH_NOTIFY] = 1
         window = initial.copy()
         with lowlat.model.stage_model(st_worker, 1) as (storage,):
-            run_round(st_worker, handle, table, window, storage, CallConfig())
+            cfg = CallConfig()
+            cfg.outer_calendar_hash = 0
+            run_round(st_worker, handle, table, window, storage, cfg)
 
         # Only blocks in the first Mesh can race to report a timeout.
         assert 1 <= window[LOCAL_TIMEOUTS] <= int(records[mesh[0]]["blocks"])

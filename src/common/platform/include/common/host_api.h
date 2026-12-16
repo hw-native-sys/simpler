@@ -18,7 +18,6 @@
 #include <vector>
 
 #include "common/chip_swimlane_extension.h"
-#include "common/calendar_phase_exchange.h"
 #include "common/device_run_result.h"
 #include "common/launch_entry_args.h"
 #include "platform_comm/urma_run_lease.h"
@@ -336,10 +335,9 @@ public:
         void *runner_ctx, uint32_t slot, size_t input_bytes, size_t retained_bytes, void **input, void **retained
     );
 
-    void set_calendar_phase_group(const CalendarPhaseGroup *group) { calendar_phase_group_ = group; }
-    const CalendarPhaseGroup *calendar_phase_group() const { return calendar_phase_group_; }
     void set_calendar_pgo_mode(CalendarPgoMode mode) { calendar_pgo_mode_ = mode; }
     CalendarPgoMode calendar_pgo_mode() const { return calendar_pgo_mode_; }
+    std::optional<uint64_t> outer_calendar_hash() const noexcept { return outer_calendar_hash_; }
 
     UrmaRunLease urma;
 
@@ -383,7 +381,7 @@ public:
         void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, const HostApiOps *ops,
         std::optional<DiagnosticConfig> diagnostics = std::nullopt, AcquireSplitStaging split_staging = nullptr,
         CalendarFeedbackMode feedback_mode = CalendarFeedbackMode::Synchronous,
-        CalendarPgoMode pgo_mode = CalendarPgoMode::Default
+        CalendarPgoMode pgo_mode = CalendarPgoMode::Default, std::optional<uint64_t> outer_calendar_hash = std::nullopt
     ) noexcept :
         runner_ctx_(runner_ctx),
         pipeline_slot_(pipeline_slot),
@@ -392,7 +390,8 @@ public:
         diagnostics_(diagnostics),
         acquire_split_staging_(split_staging),
         calendar_feedback_mode_(feedback_mode),
-        calendar_pgo_mode_(pgo_mode) {}
+        calendar_pgo_mode_(pgo_mode),
+        outer_calendar_hash_(outer_calendar_hash) {}
 
     // All regions share the same bank.
     HostApi(
@@ -685,5 +684,5 @@ private:
     AcquireSplitStaging acquire_split_staging_;
     CalendarFeedbackMode calendar_feedback_mode_;
     CalendarPgoMode calendar_pgo_mode_{CalendarPgoMode::Default};
-    const CalendarPhaseGroup *calendar_phase_group_{nullptr};
+    std::optional<uint64_t> outer_calendar_hash_;
 };

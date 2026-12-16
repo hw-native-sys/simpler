@@ -951,6 +951,8 @@ private:
     std::unordered_map<uint64_t, uint64_t> prepared_ccu_workspaces_;
     std::map<std::tuple<uint64_t, uint64_t, uint64_t>, uint64_t> ccu_preparation_keys_;
     std::unordered_map<int32_t, CcuCallableArtifacts> callable_artifacts_;
+    bool calendar_pgo_supported_{false};
+    bool calendar_pgo_disabled_{false};
 
     uint32_t resource_bank_for_slot(uint32_t kind, uint32_t slot_id) const;
     RegionBanks region_banks_for_slot(uint32_t slot_id) const;

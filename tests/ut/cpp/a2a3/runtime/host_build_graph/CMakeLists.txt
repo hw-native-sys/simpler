@@ -31,6 +31,8 @@ a2a3_hbg_case(test_dispatch_table.cpp
 
 # Drives the real orchestrator submit path.
 a2a3_hbg_case(test_hbg_submit_poison.cpp ORCH)
+a2a3_hbg_case(test_hbg_graph_submit_contract.cpp
+    SOURCES ${SIMPLER_SRC}/common/host_build_graph/host/orchestration/orch_binding.cpp)
 
 # Incremental activation inits a real SchedulerState (ready queues), so it links
 # the scheduler and shared runtime out-of-line members.

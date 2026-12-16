@@ -11,6 +11,8 @@
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import nullcontext
@@ -311,28 +313,70 @@ class DSparkBenchmarkTests(unittest.TestCase):
 """
         exact = adapter.wrap_orchestration(source, "exact")
         self.assertIn(
-            "rt_submit_graph(&submit_markov_row_select, markov_select, MarkovSelectConfig{workers_inline56});", exact
+            "rt_submit_graph(&submit_markov_row_select, markov_select, MarkovSelectConfig{workers_inline56}, "
+            "simpler::hbg::GraphSubmitOptions{",
+            exact,
         )
+        self.assertIn("static_cast<uint64_t>(rows_inline51)", exact)
         self.assertIn("rt_submit_aiv_task(321, params);", exact)
         self.assertIn("params.launch_spec.set_block_num(config.workers);", exact)
         self.assertIn("markov_select.add_scalar(storage_rows_inline53, rows_inline51, hidden_rows_inline55);", exact)
         self.assertIn("hidden = selected_hidden_inline54;", exact)
         bucket = adapter.wrap_orchestration(source, "bucket")
-        self.assertIn(".calendar_hash = (static_cast<uint64_t>(storage_rows_inline53) << 32)", bucket)
+        self.assertIn("simpler::hbg::GraphSubmitOptions{((static_cast<uint64_t>(storage_rows_inline53) << 32)", bucket)
         self.assertIn("static_cast<uint64_t>(workers_inline56)", bucket)
+        self.assertNotIn("rows_inline51) * 1099511628211ULL", bucket)
         with self.assertRaisesRegex(ValueError, "launch or dependency contract"):
             adapter.wrap_orchestration(
                 source.replace("hidden = selected_hidden_inline54;", "use(task_21_outs);"), "exact"
             )
         events = StringIO(
-            "A5 calendar: MISS rows=64 pid=7 kind=graph_args key=unrelated\n"
-            "A5 calendar: MISS rows=32 pid=7 kind=graph_args key=markov\n"
+            "A5 calendar: MISS rows=64 pid=7 kind=graph_bucket key=unrelated\n"
+            "A5 calendar: MISS rows=32 pid=7 kind=graph_bucket key=markov\n"
             "[STRACE] name=chip.run.runner_run.aicpu_launch pid=7 inv=1 ts=123\n"
-            "A5 calendar: STORE rows=32 pid=7 kind=graph_args key=markov training_us=5\n"
+            "A5 calendar: STORE rows=32 pid=7 kind=graph_bucket key=markov training_us=5\n"
         )
-        trace = adapter.read_arm_trace(events, "graph_args")
+        trace = adapter.read_arm_trace(events, "graph_bucket")
         self.assertEqual(trace.lookup_keys[7], ["markov"])
         self.assertEqual(trace.lookups_per_launch[1], {7: 1})
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the gate wraps an ELF shared library")
+    def test_calendar_gate_only_synchronizes_device_start(self):
+        source = Path(__file__).parent / "support/dspark_gate"
+        common = ROOT / "src/common"
+        flags = [
+            "c++",
+            "-std=c++17",
+            f"-I{common}",
+            f"-I{common}/platform/include",
+            f"-I{source}",
+            f"-I{SCRIPT.parent}",
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "host_build_graph"
+            root.mkdir()
+            probe = root / "probe"
+            subprocess.run(
+                [
+                    *flags,
+                    "-ffunction-sections",
+                    "-Wl,--gc-sections",
+                    source / "probe.cpp",
+                    "-ldl",
+                    "-pthread",
+                    "-o",
+                    probe,
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [*flags, "-shared", "-fPIC", source / "runtime.cpp", "-o", root / "libhost_runtime_impl.so"],
+                check=True,
+            )
+            for env in ({}, {"DSPARK_PHASE_SELECTION": "group"}):
+                with self.subTest(env=env):
+                    run = subprocess.run([probe], env=env, text=True, capture_output=True, check=True, timeout=15)
+                    self.assertEqual(run.stdout.splitlines(), ["start epoch=1", "start epoch=2"])
 
     def test_calendar_comparison_verifies_matching_start_gate_epochs(self):
         adapter_spec = importlib.util.spec_from_file_location(
@@ -358,13 +402,13 @@ class DSparkBenchmarkTests(unittest.TestCase):
                         "passed": True,
                         "inout_resets": len(order),
                         "active_requests_order": order,
-                        "runtime_identity": "same",
+                        "runtime_identity": {"gate_sha256": "same" if gate == "CALENDAR" else None},
                         "started_at_ns": 1,
                         "command": [],
                     }
                 )
             )
-            kind = "graph_args" if mode == "exact" else "graph_bucket"
+            kind = "graph_bucket"
             lines = []
             for inv, count in enumerate(order, 1):
                 key = str(count) if mode == "exact" else "shared"
@@ -414,6 +458,20 @@ class DSparkBenchmarkTests(unittest.TestCase):
                         self.assertTrue(result["within_performance_limits"])
                         self.assertEqual(result["verified_start_gate_epochs_per_rank"], {kind: len(order)})
                 make_arm(args.exact, "exact", "CALENDAR")
+                make_arm(args.bucket, "bucket", "CALENDAR")
+                trace = args.bucket / "benchmark.strace.log"
+                good = trace.read_text()
+                trace.write_text(good.replace("gate_end_cycles=100", "gate_end_cycles=1", 1))
+                with self.assertRaisesRegex(ValueError, "invalid gate rendezvous"):
+                    adapter.compare(args)
+                trace.write_text(good + "[STRACE] name=chip.run.bind.calendar.exchange dur=4\n")
+                with self.assertRaisesRegex(ValueError, "unexpected cross-rank"):
+                    adapter.compare(args)
+                trace.write_text(good.replace("[CALENDAR_START_GATE]", "[OMITTED]"))
+                args.require_start_gate = False
+                with self.assertRaisesRegex(ValueError, "missing matching calendar start"):
+                    adapter.compare(args)
+                args.require_start_gate = True
                 make_arm(args.bucket, "bucket", "DEVICE")
                 with self.assertRaisesRegex(ValueError, "differ in verified_start_gate_epochs_per_rank"):
                     adapter.compare(args)

@@ -9,7 +9,8 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include "host_build_graph/host/orchestration/orchestration_api.h"
+#include "host_build_graph/host/orchestration/orchestration_base.h"
+#include "host_build_graph/host/orchestration/calendar_graph_submit.h"
 #include "launch_spec.h"
 
 static inline TaskOutputTensors
@@ -33,3 +34,5 @@ static inline void rt_define_wse_group(uint32_t id, const std::vector<wse::Group
     if (!ctx->ops->is_fatal(ctx)) static_cast<const WseOrchOps *>(ctx->ops)->define_group(ctx, id, members);
 }
 static inline int32_t rt_available_core_count() { return rt_available_cluster_count(); }
+
+#include "arg_with_deps.h"  // NOLINT(build/include_subdir)

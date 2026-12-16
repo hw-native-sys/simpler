@@ -246,18 +246,25 @@ The [pinned Calendar hash recipe](https://github.com/hw-native-sys/simpler/blob/
 uses its original EP2 fixture and source-specific adapter from the same
 revision. It records that fixture's TP2 Markov prologue.
 
-The native benchmark above uses Lib orchestration as generated. For a separate
-EP2/B8/TP1 experiment, [the adapter](../scripts/dspark_calendar_hash.py) detects
+The native benchmark above uses Lib orchestration as generated. Verify the
+actual Graph invocation and ordinary-phase counts for the pinned Lib revision.
+PyPTO-Lib [#2222](https://github.com/hw-native-sys/pypto-lib/pull/2222) flattened
+the remaining four decode Graph scopes. Each rank plans its own calendar.
+Use the `chip.run.bind.calendar.plan` span for planning through image assembly.
+Report `outer_seed` and the sum of `graph_seed` spans separately for each rank.
+
+For a separate EP2/B8/TP1 experiment, [the adapter](../scripts/dspark_calendar_hash.py) detects
 the generated 32-row Markov selection branch. Both arms use the same frozen
-inputs and business kernels. Exact mode leaves the Calendar key to the runtime.
+inputs and business kernels. Both modes pass explicit Graph calendar keys.
+Exact mode includes the live row count in the key.
 Bucket mode supplies a key for the row storage and launch geometry, while the
 live row counts are still passed per dispatch. The experiment rotates 1, 3, 7
 and 8 active requests. Each arm must pass a CPU-only prepare and cache check.
 Run both arms on the same pair of devices and compare their output tensors and
-timing records before using the results. Use an A5 HBG runtime that emits
-per-Graph `graph_args` and `graph_bucket` cache events. A runtime that
-fuses all Graphs into a single `unified_graph` Calendar cannot expose this
-experiment's per-Graph key comparison.
+timing records before using the results. Both arms emit `graph_bucket` events.
+Check for four recurring keys in exact mode and one in bucket mode. The L3
+runner must set `CallConfig.outer_calendar_hash` on chip submissions when
+outer PGO is enabled.
 
 Prepare a B8 bundle with `--ep 2 --batch 8`. Then prepare both arms on CPU
 with the same Lib revision and run each arm as a separate device task.
@@ -281,6 +288,10 @@ done
 Check the user-wide queue quota before each submission. After both jobs finish,
 run `compare --exact "$TRIAL/exact/first-1" --bucket "$TRIAL/bucket/first-1"
 --output "$TRIAL/comparison.json"` with the same adapter.
+With `--gate-runtime`, HBG synchronizes device start and keeps placement
+independent on each rank. Rebuild the wrapper and runtime together. The
+comparison verifies matching start epochs and peer arrivals on both devices.
+
 The comparison checks that each dispatch has one 32-row Markov cache
 lookup per rank. This TP1 recipe is a functional smoke test. The comparison
 records whether the cache was trained before sampling and whether it could

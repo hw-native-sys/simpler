@@ -19,11 +19,12 @@
 
 struct CcuCallableArtifacts {
     std::vector<std::vector<uint8_t>> ccu_modules;
+    bool calendar_pgo_disabled{false};
 
     static CcuCallableArtifacts capture(const void *raw, size_t size) {
         validate_chip_callable_buffer(raw, size);
         const auto *callable = static_cast<const ChipCallable *>(raw);
-        return {callable->ccu_modules()};
+        return {callable->ccu_modules(), callable->calendar_pgo_disabled()};
     }
 
     static CcuCallableArtifacts capture(const ChipCallable &callable) {

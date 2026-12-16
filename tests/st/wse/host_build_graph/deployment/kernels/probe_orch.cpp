@@ -74,6 +74,6 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
     args.add_inout(a.tensor(1).ref());
     args.add_inout(a.tensor(2).ref());
     args.add_scalar(a.scalar(3));
-    if (a.scalar<int64_t>(2)) rt_submit_graph(&body, args, deployment);
+    if (a.scalar<int64_t>(2)) rt_submit_graph(&body, args, deployment, simpler::hbg::GraphSubmitOptions{0});
     else body(args, deployment);
 }

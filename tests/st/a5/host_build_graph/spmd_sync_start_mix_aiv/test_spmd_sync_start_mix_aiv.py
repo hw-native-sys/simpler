@@ -212,6 +212,7 @@ def test_cohort_blocks_land_on_distinct_clusters(st_platform, st_device_ids, tmp
         output_prefix = tmp_path / "cohort_placement"
         output_prefix.mkdir(parents=True, exist_ok=True)
         config = CallConfig()
+        config.outer_calendar_hash = 0
         config.enable_chip_swimlane = 3
         config.output_prefix = str(output_prefix)
         worker.run(handle, args, config)

@@ -107,7 +107,7 @@ TaskId submit_graph(const Tensors &tensors, const ShapeConfig &config, uint64_t 
     for (const auto &tensor : tensors)
         invocation.add_no_dep(tensor);
     invocation.add_scalar(context, tag);
-    return rt_submit_graph(Body, invocation, config).task_id;
+    return rt_submit_graph(Body, invocation, config, simpler::hbg::GraphSubmitOptions{0}).task_id;
 }
 }  // namespace
 extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {

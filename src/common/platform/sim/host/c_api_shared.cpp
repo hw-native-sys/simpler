@@ -1143,9 +1143,9 @@ static int cleanup_failed_prepare(SimNativeRunContext *state, int execution_rc) 
     return execution_rc;
 }
 
-static int prepare_native_run(
+int simpler_prepare_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
-    const NativeRunDescriptor *descriptor, const CalendarPhaseGroup *phase_group
+    const NativeRunDescriptor *descriptor
 ) {
     // The thread owns capture/prepare state even when a recursive call names
     // another runner or disables capture. Hold admission through all cleanup.
@@ -1168,6 +1168,10 @@ static int prepare_native_run(
         LOG_ERROR("simpler_prepare_run: invalid calendar_pgo_mode=%d", config->calendar_pgo_mode);
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
+    if (const auto *error = config->outer_calendar_hash_error()) {
+        LOG_ERROR("simpler_prepare_run: %s", error);
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
     // Against the grant this context was given, not a compile-time width: a set
     // exists because this context was granted it, so a slot past the grant names
     // no resource here rather than one that happens to be laid out.
@@ -1183,6 +1187,15 @@ static int prepare_native_run(
     if (!runner->has_callable(callable_id)) {
         LOG_ERROR("simpler_prepare_run: callable_id=%d not registered", callable_id);
         return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    if (config->missing_default_calendar_hash() && simpler_callable_calendar_pgo_opt_out_supported() &&
+        !runner->is_calendar_pgo_disabled(callable_id)) {
+        LOG_ERROR(
+            "simpler_prepare_run: CallConfig.outer_calendar_hash must be set when A5 host_build_graph outer Calendar "
+            "PGO is enabled (callable_id=%d)",
+            callable_id
+        );
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
     if (!runner->can_accept_run()) {
         LOG_ERROR("simpler_prepare_run: runner is poisoned by an uncertain partial launch");
@@ -1200,7 +1213,6 @@ static int prepare_native_run(
                                       pipeline_resource_banks_for_slot(*contract, descriptor->pipeline_slot) :
                                       RegionBanks{};
         state = new (runtime) SimNativeRunContext(runner, *config, trace_hid, *descriptor, &g_host_api_ops, banks);
-        state->host_api.set_calendar_phase_group(phase_group);
         if (!runner->try_acquire_native_run(state, state->identity(), &state->launch_permit)) {
             LOG_ERROR("simpler_prepare_run: another native run is active on this device context");
             destroy_native_run_context(state);
@@ -1243,7 +1255,6 @@ static int prepare_native_run(
             );
         }
         if (rc != 0) return cleanup_failed_prepare(state, rc);
-        state->host_api.set_calendar_phase_group(nullptr);
         // The bind prepared this run's device image into staging the slot owns;
         // this publishes it, before anything else touches the device arena. Two
         // calls rather than one because the write is orderable on its own: the
@@ -1291,28 +1302,6 @@ static int prepare_native_run(
         publish_released_preparation(runtime, ctx);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-}
-
-int runtime_calendar_phase_selection_supported_impl(void) __attribute__((weak));
-
-int simpler_prepare_run(
-    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
-    const NativeRunDescriptor *descriptor
-) {
-    return prepare_native_run(ctx, runtime, callable_id, args, config, descriptor, nullptr);
-}
-
-int simpler_prepare_run_with_calendar_selection(
-    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
-    const NativeRunDescriptor *descriptor, const CalendarPhaseGroup *group, const CalendarStartGate *gate
-) {
-    if (group == nullptr || group->group_id == 0 || group->size < 2 || group->rank >= group->size ||
-        group->allgather == nullptr)
-        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    if (gate != nullptr || runtime_calendar_phase_selection_supported_impl == nullptr ||
-        runtime_calendar_phase_selection_supported_impl() == 0)
-        return PTO_RUNTIME_ERR_UNSUPPORTED;
-    return prepare_native_run(ctx, runtime, callable_id, args, config, descriptor, group);
 }
 
 int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {

@@ -68,6 +68,7 @@ def build_probe(
     orch = compiler.compile_orchestration(
         runtime_name,
         str(_NATIVE / ("args_dump_orchestration.cpp" if args_dump else "hbg_orchestration.cpp")),
+        extra_include_dirs=[str(_NATIVE / platform)],
         build_dir=str(build),
     )
     child = CoreCallable.build(

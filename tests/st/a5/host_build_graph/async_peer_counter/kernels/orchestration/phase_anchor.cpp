@@ -40,7 +40,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     graph.add_no_dep(signal, result);
     graph.add_scalar(context, rank);
     graph.set_dependencies(&preceding, 1);
-    rt_submit_graph(&publish, graph);
+    rt_submit_graph(&publish, graph, simpler::hbg::GraphSubmitOptions{0});
 
     CoreTaskArgs wait;
     wait.add_no_dep(signal, result);
@@ -84,7 +84,7 @@ void run_wave(const ChipTaskArgs &args, bool record_graph) {
     wave.add_no_dep(args.tensor(0).ref(), args.tensor(1).ref());
     wave.add_scalar(args.scalar<int64_t>(0), args.scalar<int64_t>(1));
     if (record_graph) {
-        rt_submit_graph(&submit_wave, wave);
+        rt_submit_graph(&submit_wave, wave, simpler::hbg::GraphSubmitOptions{0});
     } else {
         submit_wave(wave);
     }

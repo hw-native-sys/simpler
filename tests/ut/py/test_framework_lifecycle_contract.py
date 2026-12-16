@@ -125,7 +125,9 @@ def consumer(monkeypatch):
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
     monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=Worker))
     monkeypatch.setenv("TASK_QUEUE_ENABLE", "0")
-    monkeypatch.setattr(module, "_helpers", lambda: SimpleNamespace(_load_bridge=lambda path: bridge))
+    helpers = module._helpers()
+    monkeypatch.setattr(helpers, "_load_bridge", lambda path: bridge)
+    monkeypatch.setattr(module, "_helpers", lambda: helpers)
     monkeypatch.setattr(module, "_current_context", lambda: 31)
     monkeypatch.setattr(module, "_compile", lambda runtime, name, **kwargs: (runtime, name))
 

@@ -85,6 +85,7 @@ def test_full_width_interleaved(st_platform, st_device_ids, tmp_path, cohorts, a
                 output = tmp_path / f"repeat{repeat}"
                 output.mkdir()
                 config = CallConfig()
+                config.outer_calendar_hash = 0
                 config.enable_chip_swimlane = 1
                 config.output_prefix = str(output)
                 worker.run(handle, args, config)
@@ -139,6 +140,7 @@ def test_mask_cohorts(st_platform, st_device_ids, tmp_path, mask, partial, asser
             output = tmp_path / f"repeat{repeat}"
             output.mkdir()
             config = CallConfig()
+            config.outer_calendar_hash = 0
             config.enable_chip_swimlane = 1
             config.output_prefix = str(output)
             worker.run(handle, args, config)
@@ -216,6 +218,7 @@ def test_cohort_block_can_return_before_its_peer_enters(st_platform, st_device_i
                     block_buffer.tensor(shapes=tuple(blocks.shape), dtype=DataType.FLOAT32), TensorArgType.INOUT
                 )
                 config = CallConfig()
+                config.outer_calendar_hash = 0
                 config.enable_chip_swimlane = 1
                 config.output_prefix = str(tmp_path)
                 worker.run(handle, args, config)

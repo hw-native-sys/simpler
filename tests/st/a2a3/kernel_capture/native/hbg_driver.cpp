@@ -65,6 +65,7 @@ static void check_program_packet(
     auto ctx = create_device_context();
     require(ctx != nullptr, "program-context");
     CallConfig config{};
+    config.set_outer_calendar_hash(0);
     check(
         simpler_init(
             ctx, device, cpu.data(), cpu.size(), core.data(), core.size(), dispatcher.data(), dispatcher.size(),
@@ -180,11 +181,11 @@ int main(int argc, char **argv) {
     };
     uint64_t next_generation = 1;
     if (scenario == 14 && std::strcmp(get_platform(), "a5") == 0) {
-        // A cold eager Calendar uses private sample storage. Warm the exact
-        // eager signature so the interleaved run uses the shared workspace.
+        // The interleaved eager run uses the warm bucket and shared workspace.
         NativeRunDescriptor warmup{};
         warmup.generation = next_generation++;
         auto warmup_args = eager_args_for(6);
+        config.set_outer_calendar_hash(6);
         host_control = 13;
         check(aclrtMemcpy(input, bytes, host_input, bytes, ACL_MEMCPY_HOST_TO_DEVICE), "warmup-input");
         check(simpler_prepare_run(ctx, run, 0, &warmup_args, &config, &warmup), "prepare-warmup");
@@ -201,6 +202,7 @@ int main(int argc, char **argv) {
         const bool partial_submission = scenario == 11 && cycle == 0;
         NativeRunDescriptor descriptor{};
         descriptor.generation = next_generation++;
+        config.set_outer_calendar_hash(scenario);
         const size_t publishes_before = capture_test::prepare_snapshot(ctx, scenario);
         check(simpler_prepare_caller_run(ctx, run, 0, &args, &config, &descriptor), "prepare-once");
         capture_test::check_prepare(ctx, scenario, publishes_before);
@@ -388,7 +390,9 @@ int main(int argc, char **argv) {
                                      ~(get_runtime_alignment() - 1);
                 auto eager_run = reinterpret_cast<void *>(aligned);
                 host_control = 13;
-                auto eager_args = eager_args_for(same_size ? 6 : 16);
+                const int eager_scenario = same_size ? 6 : 16;
+                auto eager_args = eager_args_for(eager_scenario);
+                config.set_outer_calendar_hash(eager_scenario);
                 NativeRunDescriptor eager_descriptor{};
                 eager_descriptor.generation = next_generation++;
                 check(simpler_prepare_run(ctx, eager_run, 0, &eager_args, &config, &eager_descriptor), "prepare-eager");

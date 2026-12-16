@@ -170,8 +170,6 @@ extern "C" int set_run_ccu_workspace_impl(Runtime *runtime, uint64_t address) {
     return 0;
 }
 
-extern "C" int runtime_calendar_phase_selection_supported_impl() { return 1; }
-
 extern "C" int runtime_calendar_pgo_supported_impl() { return 1; }
 
 extern "C" int

@@ -64,7 +64,8 @@ struct NativeRunContext {
         host_api(
             runner_in, descriptor_in.pipeline_slot, banks_in, host_api_ops,
             HostApi::DiagnosticConfig{static_cast<uint32_t>(config_in.enable_chip_swimlane), config_in.enable_pmu > 0},
-            split_staging, feedback_mode, static_cast<CalendarPgoMode>(config_in.calendar_pgo_mode)
+            split_staging, feedback_mode, static_cast<CalendarPgoMode>(config_in.calendar_pgo_mode),
+            config_in.outer_calendar_hash_set() ? std::optional<uint64_t>(config_in.outer_calendar_hash) : std::nullopt
         ),
         trace_hid(trace_hid_in) {
         // Publish the storage tag only after every potentially-throwing member

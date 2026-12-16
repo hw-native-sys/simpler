@@ -77,6 +77,7 @@ def _require_handle(
     kind: str,
     worker: Any = None,
     expected_namespace: str | None = None,
+    config: CallConfig | None = None,
 ) -> tuple[bytes, str, str, tuple[int, ...]]:
     """Validate a submit argument is a registered CallableHandle.
 
@@ -95,6 +96,8 @@ def _require_handle(
         raise TypeError(f"{kind} expects a CallableHandle returned by Worker.register")
     if worker is not None:
         state = worker._resolve_handle(callable_or_handle, expected_namespace=expected_namespace)
+        if config is not None and state.target_namespace == "LOCAL_CHIP":
+            worker._validate_outer_calendar_hash_for_chip_submit(state, config)
         if state.target_namespace == "LOCAL_PYTHON" and state.eligible_worker_ids and kind != "orch.submit_sub":
             raise ValueError("a targeted Subworker registration requires submit_sub")
         return state.digest, state.kind, state.target_namespace, state.eligible_worker_ids
@@ -381,6 +384,7 @@ class Orchestrator:
             kind=api,
             worker=self._worker,
             expected_namespace=expected_namespace,
+            config=cfg,
         )
         if ccu_bindings is not None and (target_namespace != "LOCAL_CHIP" or remote_chip):
             raise ValueError("ccu_bindings require a local CHIP submission")
@@ -503,6 +507,7 @@ class Orchestrator:
             kind="orch.submit_next_level_group",
             worker=self._worker,
             expected_namespace=expected_namespace,
+            config=cfg,
         )
         if ccu_bindings is not None and target_namespace != "LOCAL_CHIP":
             raise ValueError("ccu_bindings require a local CHIP submission")

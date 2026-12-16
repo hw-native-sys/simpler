@@ -80,6 +80,7 @@ public:
                 capacity.ring_dep_pool[ring] = 256;
             }
         } else {
+            config.set_outer_calendar_hash(0);
             // The finite-budget fixture reserves one fixed heap below its total budget.
             capacity.ring_heap[0] = 64ULL << 20;
         }

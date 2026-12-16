@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import DataType, TaskArgs, TensorArgType, TensorTransfer
+from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType, TensorTransfer
 from simpler.worker import Worker
 
 from simpler_setup.scene_test import compile_chip_callable_spec
@@ -100,7 +100,9 @@ def run(device=0, runtime="tensormap_and_ringbuffer"):
                 TensorArgType.OUTPUT_EXISTING if i in (1, 2, 6) else TensorArgType.INPUT,
             )
         args.add_scalar(128)
-        worker.run(entry, args)
+        config = CallConfig()
+        config.outer_calendar_hash = 0
+        worker.run(entry, args, config)
         got = np.empty_like(expected)
         worker.copy_from(got, handles[-1])
         # A's Device E8M0 scale is 2, B's Device scale is 1.

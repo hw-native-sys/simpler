@@ -208,12 +208,15 @@ struct CallConfig {
     int32_t enable_scope_stats = 0;
     int32_t core_swimlane_ring_size_mib = 0;
     int32_t calendar_pgo_mode = 0;
+    int32_t has_outer_calendar_hash = 0;
+    int32_t outer_calendar_hash_reserved_ = 0;
+    uint64_t outer_calendar_hash = 0;
     char    output_prefix[1024] = {};
 };
 ```
 
-The 1,056-byte `CallConfig` starts with eight integers followed by
-`output_prefix` at byte 32. The worker receives `RuntimeEnv` once at startup.
+See the [local mailbox layout and remote wire encoding](remote-l3-worker-design/protocol.md#wire-encoding)
+for field offsets, padding and the encoded size. The worker receives `RuntimeEnv` once at startup.
 
 Propagated by value throughout:
 

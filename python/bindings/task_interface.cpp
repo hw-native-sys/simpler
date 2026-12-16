@@ -3621,6 +3621,12 @@ NB_MODULE(_task_interface, m) {
                 return copy;
             }
         )
+        .def(
+            "calendar_pgo_disabled",
+            [](const PyChipCallable &self) {
+                return self.get().calendar_pgo_disabled();
+            }
+        )
 
         .def(
             "_with_input_cache_proofs",
@@ -3960,6 +3966,36 @@ NB_MODULE(_task_interface, m) {
             },
             "A5 HBG calendar PGO mode: 0/'default', 1/'graph_only', or 2/'disabled'."
         )
+        .def_prop_rw(
+            "outer_calendar_hash",
+            [](const CallConfig &c) -> std::optional<uint64_t> {
+                if (!c.outer_calendar_hash_set()) return std::nullopt;
+                return c.outer_calendar_hash;
+            },
+            [](CallConfig &c, nb::object v) {
+                if (v.is_none()) {
+                    c.clear_outer_calendar_hash();
+                    return;
+                }
+                if (PyBool_Check(v.ptr())) {
+                    throw std::invalid_argument("outer_calendar_hash: expected uint64 or None, not bool");
+                }
+                if (!PyIndex_Check(v.ptr())) {
+                    throw nb::type_error("outer_calendar_hash: expected int or None");
+                }
+                nb::object index_obj = nb::steal(PyNumber_Index(v.ptr()));
+                if (!index_obj.is_valid()) {
+                    throw nb::python_error();
+                }
+                unsigned long long raw = PyLong_AsUnsignedLongLong(index_obj.ptr());
+                if (PyErr_Occurred()) {
+                    PyErr_Clear();
+                    throw std::invalid_argument("outer_calendar_hash: must be in [0, 2**64 - 1]");
+                }
+                c.set_outer_calendar_hash(static_cast<uint64_t>(raw));
+            },
+            nb::for_setter(nb::arg("value").none()), "Top-level A5 HBG calendar bucket key (uint64 or None when unset)."
+        )
         // Accepts the mode's name ("off" / "partial" / "hybrid" / "full"), a
         // Python bool (`True` == "partial", the mode a bare `--dump-args`
         // selects), or the raw int. Reads back as the int, which is what the
@@ -4052,6 +4088,9 @@ NB_MODULE(_task_interface, m) {
                << ", enable_scope_stats=" << (self.enable_scope_stats ? "True" : "False");
             if (self.calendar_pgo_mode != CallConfig::kCalendarPgoDefault) {
                 os << ", calendar_pgo_mode=" << self.calendar_pgo_mode;
+            }
+            if (self.outer_calendar_hash_set()) {
+                os << ", outer_calendar_hash=" << self.outer_calendar_hash;
             }
             if (self.output_prefix_set()) {
                 os << ", output_prefix='" << self.output_prefix << "'";

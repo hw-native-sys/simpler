@@ -136,7 +136,6 @@ def _submit_frame(frame, runs):
 def run(runtime: str, device: int, bridge_path: Path, root: Path, *, platform="a2a3"):
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: PLC0415, F401 -- registers the framework backend
-    from simpler.task_interface import CallConfig  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
     root.mkdir(parents=True, exist_ok=False)
@@ -157,7 +156,7 @@ def run(runtime: str, device: int, bridge_path: Path, root: Path, *, platform="a
         for index, frame in enumerate(frames):
             folder = root / str(index)
             folder.mkdir()
-            config = CallConfig()
+            config = reference._default_call_config()
             config.enable_scope_stats = _SELECTIONS[index]
             config.output_prefix = str(folder)
             frame.update(config=config, poison=poison)

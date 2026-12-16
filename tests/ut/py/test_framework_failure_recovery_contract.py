@@ -52,8 +52,9 @@ def test_callback_exception_keeps_accepted_run_and_allows_later_request(consumer
 
     accepted = []
 
-    def submit(handle, args, *, caller_stream):
+    def submit(handle, args, config=None, *, caller_stream):
         assert (handle, args, caller_stream) == ("callable", "arguments", 17)
+        assert config is None or config.outer_calendar_hash == 0
         run = Run()
         accepted.append(weakref.ref(run))
         return run
@@ -112,8 +113,9 @@ def recording_transport(consumer, monkeypatch):
         def init(self, **kwargs):
             assert kwargs == {"borrowed_context_generation": 1}
 
-        def submit(self, handle, args, *, caller_stream):
+        def submit(self, handle, args, config=None, *, caller_stream):
             assert handle == "callable" and caller_stream == 17 and not self.closed
+            assert config is None or config.outer_calendar_hash == 0
             events.append("submit")
             # This is only synchronous CPU arithmetic over the example's three
             # tensors; no device lane, event ordering or teardown is emulated.

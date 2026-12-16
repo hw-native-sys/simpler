@@ -32,7 +32,7 @@ a5_hbg_case(test_hbg_ccu_completion.cpp NO_OBJS LINK a5_ut_support TIMEOUT 20
     SOURCES ${HBG_COMMON_SHARED_DIR}/runtime.cpp)
 
 a5_hbg_case(test_hbg_calendar_execution.cpp NO_OBJS TIMEOUT 20
-    SOURCES ${A5_HBG_CALENDAR_SOURCES} test_hbg_calendar_profile_events.cpp
+    SOURCES ${A5_HBG_CALENDAR_SOURCES} test_hbg_calendar_profile_events.cpp ${HOST_LOG_TEST_SOURCES}
     INCLUDES ${A5_HBG_DIR} ${A5_HBG_DIR}/aicore ${SIMPLER_SRC}/a5/platform/sim/aicore
     DEFINES __CPU_SIM)
 
@@ -86,6 +86,8 @@ a5_hbg_case(test_hbg_retirement_wiring.cpp TIMEOUT 30
     LINK_OPTIONS ${_gc_link_option})
 
 a5_hbg_case(test_hbg_submit_poison.cpp ORCH)
+a5_hbg_case(test_hbg_graph_submit_contract.cpp
+    SOURCES ${SIMPLER_SRC}/common/host_build_graph/host/orchestration/orch_binding.cpp)
 
 a5_hbg_case(test_hbg_calendar_late_aicore_error.cpp TIMEOUT 20
     INCLUDES ${A5_HBG_DIR}/aicpu

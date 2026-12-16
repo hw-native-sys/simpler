@@ -28,6 +28,6 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     for (int i = 0; i < 3; ++i) {
         GraphTaskArgs graph;
         graph.add_inout(args.tensor(i).ref());
-        rt_submit_graph(&layer, graph);
+        rt_submit_graph(&layer, graph, simpler::hbg::GraphSubmitOptions{0});
     }
 }

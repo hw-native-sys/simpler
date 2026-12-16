@@ -158,7 +158,9 @@ def run(runtime, device, bridge_path, calls=3, *, platform="a2a3"):
     import torch_npu  # noqa: PLC0415, F401 -- registers the framework backend
     from simpler.worker import Worker  # noqa: PLC0415
 
-    bridge = _bridge_helpers()._load_bridge(bridge_path)
+    helpers = _bridge_helpers()
+    bridge = helpers._load_bridge(bridge_path)
+    config = helpers._default_call_config()
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
     worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
@@ -183,7 +185,12 @@ def run(runtime, device, bridge_path, calls=3, *, platform="a2a3"):
 
                     def submit(frame=frame):
                         runs.append(
-                            frame["worker"].submit(frame["callable"], frame["args"], caller_stream=frame["raw_stream"])
+                            frame["worker"].submit(
+                                frame["callable"],
+                                frame["args"],
+                                config,
+                                caller_stream=frame["raw_stream"],
+                            )
                         )
 
                     queued.append(bridge.enqueue(submit))

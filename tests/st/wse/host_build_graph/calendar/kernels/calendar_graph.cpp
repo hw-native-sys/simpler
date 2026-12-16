@@ -55,7 +55,9 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         graph.add_input(args.tensor(first + 1).ref());
         for (int i = 2; i < 5; ++i)
             graph.add_output(args.tensor(first + i).ref());
-        const auto result = rt_submit_graph(independent ? independent_leaf_and_chain : fan_out_and_join, graph);
+        const auto result = rt_submit_graph(
+            independent ? independent_leaf_and_chain : fan_out_and_join, graph, simpler::hbg::GraphSubmitOptions{0}
+        );
         if (result.has_error || result.recording != (instance == 0)) {
             rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "%s", "expected one Graph recording per bind");
             return;

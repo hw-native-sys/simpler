@@ -48,6 +48,6 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
     graph.add_inout(a.tensor(0).ref());
     graph.add_scalar(a.scalar(2));
     Config config(a.scalar<int64_t>(0));
-    if (a.scalar<int64_t>(1)) rt_submit_graph(&body, graph, config);
+    if (a.scalar<int64_t>(1)) rt_submit_graph(&body, graph, config, simpler::hbg::GraphSubmitOptions{0});
     else body(graph, config);
 }
