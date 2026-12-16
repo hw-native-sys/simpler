@@ -296,6 +296,18 @@ and advancing the SQ tail, CQ tail and CQ doorbell. A later target may retire
 first. When the earlier observer finds its target already reached, it leaves
 the queue counters in place and publishes its own completion credit.
 
+The Host leaves paced counter polling off for waits on producers that may
+defer. During a direct dependency wait or a non-summarized follower wait,
+a lane can probe the first missing CQE when its owned record has only one
+pending URMA condition left. A direct wait processes one input at a time.
+Fused helpers keep checking the shared threshold without a probe.
+The probe is read-only. After a failed lock attempt the lane checks the
+row owner before retrying. The lane periodically checks the CQ tail in case
+another observer has already retired and reused the slot, and revisits the
+registration list so other records can progress. Only the locked prefix
+check authorizes a completion credit. A paired follower still checks the
+local release before each probe.
+
 For an independent multi-block consumer with multiple predecessors, the Host
 can assign the dependency checks to distinct consumer lanes. Each assigned lane
 must be able to reach the consumer's wait without relying on other consumer rows

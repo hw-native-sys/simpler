@@ -41,13 +41,15 @@ struct CqIo {
 
 template <
     typename Access, typename PollState, typename SendQueue, typename CompletionQueue,
-    typename Receipt = comm::async::urma::NoRowReceipt>
-SIMPLER_URMA_DEVICE inline PollState
-poll_completion_row(SendQueue wq, CompletionQueue cq, uint32_t target_bb, uint32_t target_cqe, Receipt receipt = {}) {
+    typename Receipt = comm::async::urma::NoRowReceipt, typename OnPending = comm::async::urma::NoPendingHook>
+SIMPLER_URMA_DEVICE inline PollState poll_completion_row(
+    SendQueue wq, CompletionQueue cq, uint32_t target_bb, uint32_t target_cqe, Receipt receipt = {},
+    OnPending on_pending = {}
+) {
     CqIo<Access> io;
     return comm::async::urma::poll_row<PollState>(
         io, cq->bufAddr, cq->tailAddr, cq->dbAddr, cq->cqeShiftSize, cq->depth, wq->tailAddr, wq->depth, target_bb,
-        target_cqe, receipt
+        target_cqe, receipt, on_pending
     );
 }
 

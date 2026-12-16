@@ -53,7 +53,8 @@ bool plan_paced_waits(const CalendarPhase &phase, const RangeCalendarTemplate &l
         if (worker == UINT32_MAX || reserved_worker[worker] || !eligible(task, row_for_task[task])) continue;
         const auto &inputs = waits.task_fanins[task];
         if (inputs.empty() || inputs.size() > 2 || !std::all_of(inputs.begin(), inputs.end(), [&](uint32_t pred) {
-                return pred < task && owner[pred] != UINT32_MAX && owner[pred] != worker;
+                return pred < task && !phase.tasks[pred].may_defer && owner[pred] != UINT32_MAX &&
+                       owner[pred] != worker;
             }))
             continue;
         const bool has_vector = std::any_of(inputs.begin(), inputs.end(), vector_producer);
@@ -79,7 +80,7 @@ bool plan_paced_waits(const CalendarPhase &phase, const RangeCalendarTemplate &l
             if (pred >= task || point_to_point[pred] || !vector_producer(pred)) continue;
             const auto &from = phase.tasks[pred];
             const auto &to = phase.tasks[task];
-            if (to.active_mask != 0 && !to.has_predicate && !from.has_predicate &&
+            if (!from.may_defer && to.active_mask != 0 && !to.has_predicate && !from.has_predicate &&
                 (from.block_num != 1 || from.subtask_count != 1 || to.block_num != 1 || to.subtask_count != 1))
                 paced[i] = true;
         }

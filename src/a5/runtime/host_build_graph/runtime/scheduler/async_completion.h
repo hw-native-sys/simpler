@@ -143,12 +143,12 @@ static inline __aicore__ CompletionPollResult percounter_poll_valid_completion(c
 
 static inline __aicore__ CompletionPollResult percounter_poll_valid_completion(
     const CompletionToken &token, const __gm__ simpler::percounter::PercounterControl *control,
-    __gm__ simpler::percounter::PercounterAsyncCompletion &group
+    __gm__ simpler::percounter::PercounterAsyncCompletion &group, simpler::percounter::UrmaPollCache *cache = nullptr
 ) {
     if (token.engine == COMPLETION_ENGINE_URMA) {
         const auto *domain = control ? simpler::percounter::find_urma_binding(*control, token.backend_cookie) : nullptr;
         if (!domain) return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
-        return simpler::percounter::poll_urma(token, *domain, percounter_gm_read(group.urma_sender_plus_one));
+        return simpler::percounter::poll_urma(token, *domain, percounter_gm_read(group.urma_sender_plus_one), cache);
     }
     return percounter_poll_valid_completion(token);
 }

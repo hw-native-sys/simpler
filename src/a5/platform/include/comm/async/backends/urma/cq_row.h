@@ -33,6 +33,11 @@ SIMPLER_URMA_CQ_DEVICE inline bool has_reached(uint32_t current, uint32_t target
     return static_cast<int32_t>(current - target) >= 0;
 }
 
+// A power-of-two CQ depth selects the low bit of the lap number.
+SIMPLER_URMA_CQ_DEVICE inline bool cqe_owner_pending(uint32_t status, uint32_t sequence, uint32_t depth) {
+    return ((status >> 2) & 1u) == ((sequence & depth) != 0);
+}
+
 SIMPLER_URMA_CQ_DEVICE inline bool is_power_of_two(uint32_t value) { return value != 0 && (value & (value - 1u)) == 0; }
 
 SIMPLER_URMA_CQ_DEVICE inline bool valid_row(
@@ -51,7 +56,7 @@ inspect_cq_entries(const Reader &reader, uint64_t buffer, uint32_t depth, uint32
         const uint64_t address = buffer + kCqeBytes * static_cast<uint64_t>(sequence & (depth - 1u));
         uint32_t status;
         if (!reader.read(address, status)) return PollState::FAILED;
-        if (((status >> 2) & 1u) == ((sequence / depth) & 1u)) return PollState::PENDING;
+        if (cqe_owner_pending(status, sequence, depth)) return PollState::PENDING;
         if ((status >> 16) != 0) return PollState::FAILED;
     }
     return PollState::READY;
@@ -68,11 +73,16 @@ struct NoRowReceipt {
     SIMPLER_URMA_CQ_DEVICE void record(uint32_t, uint32_t) const {}
 };
 
+struct NoPendingHook {
+    SIMPLER_URMA_CQ_DEVICE void operator()(uint32_t, uint64_t) const {}
+};
+
 // The caller serializes row consumers. A receipt records the verified prefix before any tail is published.
-template <typename PollState, typename Io, typename Receipt = NoRowReceipt>
+// A5 HBG can observe the first missing entry without retiring any part of the prefix.
+template <typename PollState, typename Io, typename Receipt = NoRowReceipt, typename OnPending = NoPendingHook>
 SIMPLER_URMA_CQ_DEVICE inline PollState poll_row(
     Io &io, uint64_t cq_buf, uint64_t cq_tail, uint64_t cq_db, uint32_t cqe_shift, uint32_t cq_depth, uint64_t sq_tail,
-    uint32_t sq_depth, uint32_t target_bb, uint32_t target_cqe, Receipt receipt = {}
+    uint32_t sq_depth, uint32_t target_bb, uint32_t target_cqe, Receipt receipt = {}, OnPending on_pending = {}
 ) {
     if (!valid_row(cq_buf, cq_tail, cq_db, cqe_shift, cq_depth, sq_tail, sq_depth)) return PollState::FAILED;
     const uint32_t completed_cqe = io.load_u32(cq_tail);
@@ -95,7 +105,10 @@ SIMPLER_URMA_CQ_DEVICE inline PollState poll_row(
         const uint64_t address = cq_buf + kCqeBytes * static_cast<uint64_t>(sequence & (cq_depth - 1u));
         const uint64_t cqe_head = io.load_u64(address);
         const uint32_t status = static_cast<uint32_t>(cqe_head);
-        if (((status >> 2) & 1u) == ((sequence / cq_depth) & 1u)) return PollState::PENDING;
+        if (cqe_owner_pending(status, sequence, cq_depth)) {
+            on_pending(sequence, address);
+            return PollState::PENDING;
+        }
         if ((status >> 16) != 0) return PollState::FAILED;
         const uint32_t entry_idx = static_cast<uint32_t>(cqe_head >> 32) & kCqeEntryIdxMask;
 
