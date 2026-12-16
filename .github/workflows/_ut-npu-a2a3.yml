@@ -42,7 +42,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       - name: Prepare A2/A3 RDMA build dependencies
