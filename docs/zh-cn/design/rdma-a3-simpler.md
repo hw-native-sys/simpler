@@ -56,13 +56,16 @@ Worker.run(rdma_host_orchestration, ...)
 [用户 AIV 内核](../../../examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo/kernels/aiv/rdma_transfer.cpp) 从本域 `CommContext` 取一次 RDMA workspace 和本地 rank。A3、A5 都用 `RdmaPeerTensor(slot, workspace, peer_rank, local_rank)` 取得对端注册窗口中对应槽位的张量，并通过[公共接口](../../../src/common/platform_comm/async/backends/rdma/request.h)构造请求。
 
 ```cpp
-send_request_entry(async, RdmaTput(peer_dst, local_src, scratch, workspace, peer_rank, local_rank));
-send_request_entry(async, RdmaTget(local_dst, peer_src, scratch, workspace, peer_rank, local_rank));
+if (!send_request_entry(async, RdmaTput(peer_dst, local_src, scratch, workspace, peer_rank, local_rank)) ||
+    !send_request_entry(async, RdmaTget(local_dst, peer_src, scratch, workspace, peer_rank, local_rank))) {
+    simpler::rdma::fail_request(async);
+    return;
+}
 ```
 
 第六个参数是本地 rank，可选的第七个参数是同步事件 ID，默认为 0。普通张量请求使用 QP 0。A3 的 IN_DIE 后端检查本次请求的 rank、张量布局和两端注册范围。两个张量须为元素类型和布局相同的一维紧凑 PTO 张量，传输字节数由源张量决定，目的张量容量可以更大。[独立 PUT/GET builtin](../../../src/a2a3/runtime/tensormap_and_ringbuffer/builtins/rdma) 通过下文的六标量 ABI 选择 QP。
 
-基础用例使用两张卡和一个 QP。每个 rank 各发一次 256 B 的 PUT 和 GET。两张卡都完成后，Host 读取本地 `put_dst` 和 `get_dst`，分别与对端的 `put_src` 和 `get_src` 比较。
+基础用例使用两张卡和一个 QP。自动构造和复用模式分别执行相同的 256 B PUT 和 GET。每个 rank 检查每次提交新增一条完成记录，记录的队列号为 `peer_rank * qpNum`，`backend_cookie` 指向本域 workspace。两张卡都完成后，Host 读取本地 `put_dst` 和 `get_dst`，分别与对端的 `put_src` 和 `get_src` 比较。
 
 ### 扩展已有 RdmaConfig
 
@@ -129,17 +132,43 @@ struct RdmaTransferArgsV1 {
 
 ### 提交与登记 {#aiv-submission}
 
-用户 AIV 的 `send_request_entry(ctx, request)` 和 builtin 的 `submit_checked<Put>()` 共用以下提交流程。
+#### 两种张量入口
+
+单次提交用上文的 `send_request_entry(ctx, request)`。连续提交时，调用方可以直接用 PTO-ISA 构造一个不绑定 peer 的原生 session，检查返回值后通过[三参数入口](../../../src/a2a3/runtime/tensormap_and_ringbuffer/runtime/backend/rdma/rdma_completion_kernel.h)复用。以下示例没有重试机制，任何一次未提交都会显式报告失败。
+
+```cpp
+pto::Tile<pto::TileType::Vec, uint8_t, 1, pto::comm::rdma::kRdmaScratchBytes> scratch;
+pto::TASSIGN(scratch, 0x100);  // This kernel reserves the UB range and event 3.
+pto::comm::AsyncSession session{};
+if (!pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(scratch, workspace, local_rank, session, 3) ||
+    !send_request_entry(ctx, RdmaTput(peer_dst, local_src, workspace, peer_rank), session) ||
+    !send_request_entry(ctx, RdmaTget(local_dst, peer_src, workspace, peer_rank), session)) {
+    simpler::rdma::fail_request(ctx);
+    return;
+}
+```
+
+- 复用请求只包含操作、源和目的张量、workspace、peer。scratch、同步事件 ID 和本地 rank 均取自 session。调用方须保证该 AIV 的 UB 区间和事件直到最后一次提交或重试结束都独占有效，不能把同一片 UB 提前交给其他计算。示例中的地址和事件仅适用于该内核。
+- 普通张量入口固定使用 QP 0。即使 PTO-ISA 能创建 QP 1 的 session，传给此入口也会在预留完成槽前被拒绝。独立 builtin 仍按六标量参数选择 QP，每次自动构造 session。
+- 同一 session 可以切换 peer。每次须用对应 peer 的注册窗口构造远端张量，workspace 必须与 session 一致。每个 peer 的队列进度保存在 workspace 中。session 不能跨域、跨 workspace 重建或跨 AIV 使用。
+
+#### 共享提交路径
+
+两个张量入口和 builtin 的 `submit_checked<Put>()` 共用 `post_transfer` 和完成登记协议。
 
 1. 检查 TMR deferred AsyncCtx、已有错误和完成 slab 指针。每个 wrapper 最多登记一个 event；槽位由 writer 的 reserve 在真正提交前占用。
 2. 检查 context、rank/peer/QP、workspace 范围、magic/version/IN_DIE、Queue/MR 布局、已注册窗口地址及长度。远端基址来自 workspace 中 peer 对应的 MR。张量请求按 PUT/GET 的方向分别以本地和对端基址计算偏移，两个端点都必须落在相应的注册窗口内。peer 不得为自身。
 3. 要求 `0<nbytes<=0x7fffffff`，偏移及长度为 64 B 倍数；以 `offset<=size && nbytes<=size-offset` 防止溢出。这是 simpler 的保守合同，不代表硬件最小对齐。
-4. 用独立 UB scratch 和 `BuildAsyncSession<DmaEngine::RDMA>()` 建立本次 session。scratch 使用 PTO 公共预算，`sync_id` 为 0～7；调用者融合时自行避免 event/UB 冲突。
+4. 自动路径用 `BuildAsyncSession<DmaEngine::RDMA>()` 构造 session。复用路径校验已有 session 的有效位、引擎、workspace 和 QP。两条路径均检查 IN_DIE 后端、rank、非空 UB 地址、至少 64 B 的 WQE 暂存空间及 0～7 范围内的 `sync_id`。实际分配使用 PTO 公共预算 `kRdmaScratchBytes`。
 5. 使用 `try_submit_in_die()` 的只提交路径：复用当前 PTO pin 的 QP 锁、`StageWqe()` 和 `Store()` 原语，PUT/GET 分别使用 IN_DIE Write/Read opcode。在锁内检查 SQ/CQ 容量，写 WQE，发布 SQ head 并敲 SQ 提交门铃。此路径不调用会隐式消费 CQ 的高层 `TPUT_ASYNC/TGET_ASYNC`、`Reserve/Progress` 或事件 `Wait/Test`。
 6. 检查 postFailed、完整 handle、单个 completion record 的 kind/address/expected，与目标 queue、CQ slot 和 owner 交叉核对。
 7. 经 writer 协议登记（reserve → commit → finish → publish），未提交返回 `SubmitState::BUSY`。
 
-QP 锁可能有界等待；队列容量不足时协议结果是 `SubmitState::BUSY`，`submit_checked` 仍返回 false，表示本次未提交，不写 WQE/head/门铃，不登记完成事件，也不触碰 CQ 消费状态，也不写错误码。融合调用者可检查 false 且 AsyncCtx 尚无错误后决定重试；独立 builtin 没有重试 continuation，必须将未提交报告为任务错误，不能仅凭 FIN 当作传输成功。其他验证及登记错误沿现有错误协议处理，不重试不明写入，也不以 `event.Wait()` 兜底。
+#### 连续提交与 BUSY
+
+在有效的 deferred `AsyncCtx` 上，返回 `false` 且 `*ctx.completion_error_code == SIMPLER_ERROR_NONE` 表示 BUSY。获取 QP 锁超时或队列容量不足时，只撤销本次预留，已有完成记录保持不变，本次不写 WQE、SQ head 或门铃。只有 AICPU 推进 CQ 和释放队列容量。
+
+例如前两个请求成功，第三个返回 BUSY。调用方须保留前两个请求，只在消费端释放容量后重试第三个请求。重试成功只新增一条完成记录。没有重试机制或重试预算用尽时，必须调用 `simpler::rdma::fail_request(ctx)` 并退出，避免仅凭前两条完成记录和 FIN 放行后继任务。不要在 AIV 上无限等待或调用 `Progress/Wait/Test` 回收 CQ。若已有错误码，立即停止提交，保留原错误，不能重发可能已写入的请求。
 
 ## 4. 完成观察与依赖释放 {#completion-observer}
 

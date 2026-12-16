@@ -39,13 +39,21 @@ def test_demo_requires_manual_selection(module, platform, options, expected):
     assert result.returncode == expected, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("scene_type", [demo.TestRdmaAsyncCompletionDemo, a5.TestRdmaDeferredCompletionDemo])
-def test_both_destinations_receive_the_corresponding_peer_source(scene_type):
+@pytest.mark.parametrize(
+    "scene_type,case",
+    [
+        (scene, case)
+        for scene in (demo.TestRdmaAsyncCompletionDemo, a5.TestRdmaDeferredCompletionDemo)
+        for case in scene.CASES
+    ],
+)
+def test_both_destinations_receive_the_corresponding_peer_source(scene_type, case):
     scene = scene_type()
-    (case,) = scene.CASES
     assert case["config"]["device_count"] == 2
     params = case.get("params", {})
     args = scene.generate_args(params)
+    if scene_type is demo.TestRdmaAsyncCompletionDemo:
+        assert int(args.reuse_session) == int(case["name"] == "put_get_256b_reuse")
     sources = [args.put_src_0, args.put_src_1, args.get_src_0, args.get_src_1]
     for i, source in enumerate(sources):
         assert source.nbytes == 256 and torch.all(source != 0)

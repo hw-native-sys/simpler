@@ -12,11 +12,19 @@ launches one AIV per rank to post both transfers on QP 0. Each transfer carries
 | GET | Peer `get_src` | Local `get_dst` |
 
 The [A3 AIV kernel](kernels/aiv/rdma_transfer.cpp) reads the RDMA workspace
-once from its domain context. It uses `RdmaPeerTensor` to map each peer slot
-and the same [request constructors](../../../../src/common/platform_comm/async/backends/rdma/request.h)
-as A5. Both take the destination, source, scratch, workspace, peer rank and
-local rank in that order. The source determines the transfer size. IN_DIE
-checks destination capacity, registered window bounds and 64-byte alignment.
+from its domain context and maps peer slots with `RdmaPeerTensor`. Both cases
+use the same input data, scratch allocation, event 3 and peer.
+
+- `put_get_256b` passes scratch, workspace, peer, local rank and event ID to
+  each tensor request. The two-argument entry builds a session per request.
+- `put_get_256b_reuse` calls `BuildAsyncSession<DmaEngine::RDMA>` once, checks
+  its result and passes the session as the third argument for PUT and GET.
+  The request carries only the tensors, workspace and peer. Keep the scratch
+  and event reserved through the last use of the session.
+
+Each accepted transfer must add one completion for the expected workspace
+and QP 0 of the peer. The kernel fails the task on any rejected or busy
+submission because this demo has no retry path. Only AICPU reclaims the CQ.
 
 After `Worker.run()` completes on both ranks, the host reads each local
 `put_dst` and `get_dst` directly from the retained domain and compares them

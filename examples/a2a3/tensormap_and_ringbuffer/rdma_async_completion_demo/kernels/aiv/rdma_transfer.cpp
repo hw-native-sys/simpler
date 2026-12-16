@@ -48,7 +48,7 @@ inline __aicore__ FloatTensor tensor_view(__gm__ Tensor *tensor) {
 extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t *args) {
     auto *context = reinterpret_cast<__gm__ CommContext *>(args[4]);
     AsyncCtx async = get_async_ctx(args);
-    if (context == nullptr) {
+    if (context == nullptr || async.completion_count == nullptr) {
         simpler::rdma::fail_request(async);
         return;
     }
@@ -62,8 +62,38 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
 
     pto::Tile<pto::TileType::Vec, uint8_t, 1, pto::comm::rdma::kRdmaScratchBytes> scratch;
     pto::TASSIGN(scratch, 0x100);
-    if (!send_request_entry(async, RdmaTput(put_dst, put_src, scratch, workspace, peer, local)) ||
-        !send_request_entry(async, RdmaTget(get_dst, get_src, scratch, workspace, peer, local))) {
+    const uint32_t before = *async.completion_count;
+    const bool reuse = args[6] != 0;
+    constexpr uint32_t sync_id = 3;
+    pto::comm::AsyncSession session{};
+    if (reuse &&
+        !pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(scratch, workspace, local, session, sync_id)) {
         simpler::rdma::fail_request(async);
+        return;
+    }
+    const bool put =
+        reuse ? send_request_entry(async, RdmaTput(put_dst, put_src, workspace, peer), session) :
+                send_request_entry(async, RdmaTput(put_dst, put_src, scratch, workspace, peer, local, sync_id));
+    if (!put || *async.completion_count != before + 1) {
+        // No retry continuation: BUSY must fail the task even after an earlier successful post.
+        simpler::rdma::fail_request(async);
+        return;
+    }
+    const bool get =
+        reuse ? send_request_entry(async, RdmaTget(get_dst, get_src, workspace, peer), session) :
+                send_request_entry(async, RdmaTget(get_dst, get_src, scratch, workspace, peer, local, sync_id));
+    if (!get || *async.completion_count != before + 2) {
+        simpler::rdma::fail_request(async);
+        return;
+    }
+    const auto *info = reinterpret_cast<__gm__ const pto::comm::rdma::RdmaInfo *>(workspace);
+    for (uint32_t i = before; i < before + 2; ++i) {
+        const auto &entry = async.completion_entries[i];
+        if (entry.backend_cookie != reinterpret_cast<uint64_t>(workspace) || (entry.addr >> 32) != peer * info->qpNum ||
+            entry.completion_type !=
+                static_cast<int32_t>(simpler::comm::async::CompletionType::RDMA_IN_DIE_EVENT_HANDLE)) {
+            simpler::rdma::fail_request(async);
+            return;
+        }
     }
 }

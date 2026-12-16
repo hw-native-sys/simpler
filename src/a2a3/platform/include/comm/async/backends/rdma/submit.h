@@ -32,6 +32,28 @@
 #include "platform_comm/async/writer.h"
 #include "platform_comm/comm_context.h"
 
+// The peer may change between posts. Only the native session supplies the local binding.
+template <typename Dst, typename Src>
+struct RdmaSessionRequest {
+    RdmaOp op;
+    Dst dst;
+    Src src;
+    __gm__ uint8_t *workspace;
+    uint32_t peer_rank;
+};
+
+template <typename Dst, typename Src>
+inline __aicore__ RdmaSessionRequest<Dst, Src>
+RdmaTget(const Dst &dst, const Src &src, __gm__ uint8_t *workspace, uint32_t peer_rank) {
+    return {RdmaOp::TGET, dst, src, workspace, peer_rank};
+}
+
+template <typename Dst, typename Src>
+inline __aicore__ RdmaSessionRequest<Dst, Src>
+RdmaTput(const Dst &dst, const Src &src, __gm__ uint8_t *workspace, uint32_t peer_rank) {
+    return {RdmaOp::TPUT, dst, src, workspace, peer_rank};
+}
+
 namespace simpler::rdma {
 
 struct InDieProducer {
@@ -136,25 +158,20 @@ contains_transfer(const __gm__ pto::comm::rdma::RdmaMemInfo &mr, uint64_t addres
            address <= UINT64_MAX - bytes;
 }
 
-template <typename Writer, typename Scratch>
+template <typename Writer>
 inline __aicore__ SubmitResult post_transfer(
-    Writer &writer, InDieTarget target, const pto::comm::rdma::in_die::Transfer &transfer, Scratch &scratch,
-    uint32_t sync_id
+    Writer &writer, InDieTarget target, const pto::comm::rdma::in_die::Transfer &transfer,
+    const pto::comm::AsyncSession &session
 ) {
     auto *info = target.info;
     auto *workspace = reinterpret_cast<__gm__ uint8_t *>(info);
     const auto *memory = reinterpret_cast<__gm__ const pto::comm::rdma::RdmaMemInfo *>(info->memPtr);
-    if (sync_id > 7 || writer.error_code() != SIMPLER_ERROR_NONE || transfer.bytes == 0 || transfer.bytes > INT32_MAX ||
-        transfer.bytes % 64 != 0 || !contains_transfer(memory[target.local_rank], transfer.local, transfer.bytes) ||
-        !contains_transfer(memory[target.peer_rank], transfer.remote, transfer.bytes))
-        return reject_invalid(writer);
-    pto::comm::AsyncSession session;
-    if (!pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(
-            scratch, workspace, target.local_rank, session, sync_id, target.qp_index
-        )) {
-        return reject_invalid(writer);
-    }
     const auto execution = pto::comm::rdma::MakeExecContext(session, target.peer_rank);
+    // IN_DIE stages a 64-byte WQE in the session's UB buffer before publishing the SQ head.
+    if (writer.error_code() != SIMPLER_ERROR_NONE || execution.backend != pto::comm::RdmaBackend::IN_DIE ||
+        execution.myPe != target.local_rank || execution.qpIdx != target.qp_index || execution.syncId > 7 ||
+        execution.tmpBuf.addr == nullptr || execution.tmpBuf.size < 64)
+        return reject_invalid(writer);
     auto *queue = pto::comm::rdma::in_die::GetQueue(info, target.peer_rank, target.qp_index);
     if (queue->sq.head == 0 || queue->sq.tail == 0 || queue->cq.tail == 0 || queue->sq.doorbell == 0 ||
         queue->cq.doorbell == 0 || queue->cq.buffer == 0 || queue->cq.stride != 32 || queue->sq.stride != 64 ||
@@ -215,29 +232,69 @@ inline __aicore__ SubmitResult post_transfer(
     return {SubmitState::ACCEPTED, SIMPLER_ERROR_NONE, 1, 1};
 }
 
-template <typename Writer, typename Dst, typename Src, typename Scratch>
-inline __aicore__ SubmitResult submit_request(Writer &writer, RdmaRequestDescriptor<Dst, Src, Scratch> request) {
+template <typename Writer, typename Scratch>
+inline __aicore__ SubmitResult post_transfer(
+    Writer &writer, InDieTarget target, const pto::comm::rdma::in_die::Transfer &transfer, Scratch &scratch,
+    uint32_t sync_id
+) {
+    pto::comm::AsyncSession session;
+    if (sync_id > 7 || writer.error_code() != SIMPLER_ERROR_NONE ||
+        !pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(
+            scratch, reinterpret_cast<__gm__ uint8_t *>(target.info), target.local_rank, session, sync_id,
+            target.qp_index
+        ))
+        return reject_invalid(writer);
+    return post_transfer(writer, target, transfer, session);
+}
+
+template <typename TensorRequest>
+inline __aicore__ bool prepare_tensor_transfer(
+    TensorRequest &request, uint32_t local_rank, InDieTarget &target, pto::comm::rdma::in_die::Transfer &transfer
+) {
+    using Src = decltype(request.src);
+    using Dst = decltype(request.dst);
     using Element = typename Src::RawDType;
     static_assert(
         std::is_same_v<Element, typename Dst::RawDType> && Src::layout == Dst::layout,
         "RDMA tensors must have matching element types and layouts"
     );
-    auto *info = in_die_workspace(request.workspace, request.peer_rank, request.local_rank);
+    auto *info = in_die_workspace(request.workspace, request.peer_rank, local_rank);
     const int64_t count = flat_elements(request.src);
     if (info == nullptr || count <= 0 || count > static_cast<int64_t>(INT32_MAX / sizeof(Element)) ||
         count > flat_elements(request.dst))
-        return reject_invalid(writer);
+        return false;
 
     const bool put = request.op == RdmaOp::TPUT;
     const uint64_t src = reinterpret_cast<uint64_t>(request.src.data());
     const uint64_t dst = reinterpret_cast<uint64_t>(request.dst.data());
-    const pto::comm::rdma::in_die::Transfer transfer{
+    target = {info, request.peer_rank, local_rank, 0};
+    transfer = {
         put ? src : dst, put ? dst : src, static_cast<uint64_t>(count) * sizeof(Element),
         put ? pto::comm::rdma::in_die::kWrite : pto::comm::rdma::in_die::kRead
     };
-    return post_transfer(
-        writer, {info, request.peer_rank, request.local_rank, 0}, transfer, request.scratch, request.sync_id
-    );
+    const auto *memory = reinterpret_cast<__gm__ const pto::comm::rdma::RdmaMemInfo *>(info->memPtr);
+    return transfer.bytes % 64 == 0 && contains_transfer(memory[local_rank], transfer.local, transfer.bytes) &&
+           contains_transfer(memory[request.peer_rank], transfer.remote, transfer.bytes);
+}
+
+template <typename Writer, typename Dst, typename Src, typename Scratch>
+inline __aicore__ SubmitResult submit_request(Writer &writer, RdmaRequestDescriptor<Dst, Src, Scratch> request) {
+    InDieTarget target{};
+    pto::comm::rdma::in_die::Transfer transfer{};
+    if (!prepare_tensor_transfer(request, request.local_rank, target, transfer)) return reject_invalid(writer);
+    return post_transfer(writer, target, transfer, request.scratch, request.sync_id);
+}
+
+template <typename Writer, typename Dst, typename Src>
+inline __aicore__ SubmitResult
+submit_request(Writer &writer, RdmaSessionRequest<Dst, Src> request, const pto::comm::AsyncSession &session) {
+    // Check the engine before accessing its active configuration. Tensor requests always use QP 0.
+    InDieTarget target{};
+    pto::comm::rdma::in_die::Transfer transfer{};
+    if (!session.valid || session.engine != pto::comm::DmaEngine::RDMA || session.contextGm != request.workspace ||
+        session.qpIdxBase != 0 || !prepare_tensor_transfer(request, session.cfg.rdma.myPe, target, transfer))
+        return reject_invalid(writer);
+    return post_transfer(writer, target, transfer, session);
 }
 
 // The standalone builtin supplies domain-relative offsets and an explicit QP in its six scalar arguments.
