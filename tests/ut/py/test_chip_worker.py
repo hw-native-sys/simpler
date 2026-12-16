@@ -1077,7 +1077,7 @@ class TestChipWorkerKernelSymbols:
         finally:
             worker.finalize()
         assert not worker.initialized
-        assert worker.runtime_slot_count == 0
+        assert worker._run_slot_grant == 0
 
     def test_supported_runtime_with_complete_lifecycle_symbols(self, kernel_symbol_runtime):
         runtime = kernel_symbol_runtime(supported=1)
@@ -1112,7 +1112,7 @@ class TestChipWorkerKernelSymbols:
                 worker.init(str(incomplete), os.devnull, os.devnull, "", device_id=0)
             assert not worker.initialized
             assert worker.device_id == -1
-            assert worker.runtime_slot_count == 0
+            assert worker._run_slot_grant == 0
             assert (observer.test_creates(), observer.test_program_inits(), observer.test_borrowed_inits()) == before
             worker.init(str(complete), os.devnull, os.devnull, "", device_id=0)
             assert worker.initialized
@@ -1127,7 +1127,7 @@ class TestChipWorkerKernelSymbols:
             with pytest.raises(RuntimeError, match="simpler_init failed with code -1000"):
                 worker.init(str(failing), os.devnull, os.devnull, "", device_id=0)
             assert not worker.initialized
-            assert worker.runtime_slot_count == 0
+            assert worker._run_slot_grant == 0
             worker.init(str(complete), os.devnull, os.devnull, "", device_id=0)
             assert worker.initialized
         finally:
@@ -2123,10 +2123,10 @@ class TestWorkerNativeChip:
             worker.init(borrowed_context_generation=generation)
             native = worker._chip_worker
             assert native is not None
-            assert native.pipeline_depth == grant
+            assert native._run_slot_grant == grant
             assert native.supports_joined_native_launch == (grant > 1)
             assert not native.automatic_admission
-            assert native.admissible_run_resource_sets == grant
+            assert native._admissible_run_resource_sets == grant
         finally:
             worker.close()
 
@@ -2851,7 +2851,7 @@ class TestChipWorkerExecutionEnvironment:
             assert observer.test_destroys() == before[0] + 1
             assert observer.test_closes() == before[1]
             assert observer.test_borrowed_inits() == before[2]
-            assert not worker.initialized and worker.runtime_slot_count == 0
+            assert not worker.initialized and worker._run_slot_grant == 0
             assert worker.device_id == -1
             assert worker._execution_environment is None
             healthy = kernel_symbol_runtime(borrowed=borrowed)
@@ -2859,7 +2859,7 @@ class TestChipWorkerExecutionEnvironment:
             successor.init(str(healthy), os.devnull, os.devnull, "", 0, **options)
             successor.finalize()
             worker.init(str(healthy), os.devnull, os.devnull, "", 0, **options)
-            assert worker.initialized and worker.runtime_slot_count == 1
+            assert worker.initialized and worker._run_slot_grant == 1
             environment = worker._execution_environment
             assert environment is not None and environment[0] == os.getpid()
             assert environment[2] > 0
@@ -2938,7 +2938,7 @@ class TestChipWorkerBorrowedInit:
             with pytest.raises(ExecutionContextRefused, match="context validation failed with code -88") as error:
                 worker._validate_execution_context()
             assert isinstance(error.value, RuntimeError)
-            assert worker.initialized and worker.runtime_slot_count == 1
+            assert worker.initialized and worker._run_slot_grant == 1
             assert (observer.test_closes(), observer.test_destroys()) == before
             observer.test_validation(0)
             worker._validate_execution_context()
@@ -3369,7 +3369,7 @@ class TestChipWorkerBorrowedInit:
         worker.init(str(runtime), os.devnull, os.devnull, "", 0, borrowed_context_generation=77)
         assert worker.initialized
         assert worker._execution_environment is not None
-        assert worker.runtime_slot_count == 1
+        assert worker._run_slot_grant == 1
         assert observer.test_borrowed_inits() == 1
         worker.finalize()
         assert not worker.initialized
@@ -3388,7 +3388,7 @@ class TestChipWorkerBorrowedInit:
             with pytest.raises(RuntimeError, match="context validation failed with code -88"):
                 worker.finalize()
             assert worker.initialized
-            assert worker.runtime_slot_count == 1
+            assert worker._run_slot_grant == 1
             assert observer.test_closes() == before_close
             assert observer.test_destroys() == before_destroy
         finally:
@@ -3405,7 +3405,7 @@ class TestChipWorkerBorrowedInit:
             worker.finalize()
         assert worker.initialized
         assert worker._execution_environment == environment
-        assert worker.runtime_slot_count == 1
+        assert worker._run_slot_grant == 1
         assert observer.test_destroys() == 0
         worker.finalize()
         assert observer.test_destroys() == 1
@@ -3419,7 +3419,7 @@ class TestChipWorkerBorrowedInit:
             worker.init(str(failing), os.devnull, os.devnull, "", 0, borrowed_context_generation=77)
         assert not worker.initialized
         assert worker._execution_environment is None
-        assert worker.runtime_slot_count == 0
+        assert worker._run_slot_grant == 0
         assert observer.test_closes() == 1
         assert observer.test_destroys() == 1
         complete = kernel_symbol_runtime(borrowed=True)
@@ -3433,7 +3433,7 @@ class TestChipWorkerBorrowedInit:
         with pytest.raises(RuntimeError, match="borrowed init failed with code -1001"):
             worker.init(str(runtime), os.devnull, os.devnull, "", 0, borrowed_context_generation=77)
         assert not worker.initialized
-        assert worker.runtime_slot_count == 0
+        assert worker._run_slot_grant == 0
         assert observer.test_closes() == 0
         assert observer.test_destroys() == 1
 
@@ -3446,14 +3446,14 @@ class TestChipWorkerBorrowedInit:
         assert not worker.initialized
         environment = worker._execution_environment
         assert environment is not None and environment[2] == 77
-        assert worker.runtime_slot_count == 1
+        assert worker._run_slot_grant == 1
         assert observer.test_destroys() == 0
         with pytest.raises(RuntimeError, match="incomplete rollback"):
             worker.init(str(failing), os.devnull, os.devnull, "", 0, borrowed_context_generation=77)
         assert worker._execution_environment == environment
         worker.finalize()
         assert worker._execution_environment is None
-        assert worker.runtime_slot_count == 0
+        assert worker._run_slot_grant == 0
         assert observer.test_destroys() == 1
 
     @pytest.mark.parametrize(
@@ -3471,7 +3471,7 @@ class TestChipWorkerBorrowedInit:
         with pytest.raises(ValueError):
             worker.init("not-a-runtime", os.devnull, os.devnull, "", 0, **options)
         assert not worker.initialized
-        assert worker.runtime_slot_count == 0
+        assert worker._run_slot_grant == 0
 
     @pytest.mark.parametrize("budget", [0, 4096])
     @pytest.mark.parametrize("manage", [False, True])
@@ -3504,7 +3504,7 @@ class TestChipWorkerBorrowedInit:
         with pytest.raises(RuntimeError, match="requires native caller ordering"):
             worker.init(str(runtime), os.devnull, os.devnull, "", 0, borrowed_context_generation=77)
         assert not worker.initialized
-        assert worker.runtime_slot_count == 0
+        assert worker._run_slot_grant == 0
         assert observer.test_destroys() == before_destroy
         worker.init(str(runtime), os.devnull, os.devnull, "", 0)
         worker.finalize()
@@ -3629,6 +3629,11 @@ class TestChipWorkerStateMachine:
 
 
 class TestChipWorkerPython:
+    @pytest.mark.parametrize("name", ["pipeline_depth", "runtime_slot_count", "admissible_run_resource_sets"])
+    def test_internal_slot_accounting_is_not_public(self, name):
+        assert not hasattr(ChipWorker, name)
+        assert not hasattr(_ChipWorker, name)
+
     def test_import(self):
         from simpler.task_interface import (  # noqa: PLC0415
             CallConfig as PyCallConfig,  # pyright: ignore[reportAttributeAccessIssue]

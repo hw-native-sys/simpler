@@ -187,8 +187,7 @@ void prime_worker(ChipWorker &worker) {
     // lease names a slot the filter has no row for and is refused as stale, so
     // no run in this case would reach the backend at all.
     worker.pipeline_generations_.resize(worker.pipeline_contract_.pipeline_depth);
-    worker.runtime_bufs_.emplace_back(64, alignof(std::max_align_t), nullptr);
-    worker.runtime_bufs_.emplace_back(64, alignof(std::max_align_t), nullptr);
+    worker.configure_runtime_storage(worker.pipeline_contract_.pipeline_depth, 64, alignof(std::max_align_t));
     worker.prepare_run_fn_ = prepare_run;
     worker.launch_run_fn_ = launch_run;
     worker.poll_run_fn_ = poll_run;

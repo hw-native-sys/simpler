@@ -250,7 +250,7 @@ class _FakeChipImpl(FakeWorkspaceAccounting):
     """Native chip double, held directly by L2 and forked chip children."""
 
     supports_concurrent_native_prepare = False
-    pipeline_depth = 1
+    _run_slot_grant = 1
     automatic_admission = False
     supports_joined_native_launch = False
     committed_device_memory = 0

@@ -2389,24 +2389,9 @@ class ChipWorker:
         return self._impl.unobserved_completed_run_high_water
 
     @property
-    def pipeline_depth(self):
-        return self._impl.pipeline_depth
-
-    @property
     def automatic_admission(self) -> bool:
         """Whether this worker's context sizes its own run concurrency."""
         return bool(self._impl.automatic_admission)
-
-    @property
-    def admissible_run_resource_sets(self) -> int:
-        """Run-resource sets this context reports it can hold right now.
-
-        A count of identities, never a byte figure: it is one until a run has completed its
-        resource commit, grows with what this context has proved it can hold, and falls when those
-        resources are reclaimed or become unprovable. The granted count on a context that does not
-        size itself.
-        """
-        return int(self._impl.admissible_run_resource_sets)
 
     @property
     def supports_joined_native_launch(self):
@@ -2420,10 +2405,6 @@ class ChipWorker:
         child's device reset.
         """
         self._impl.set_exported_device_regions_live(bool(live))
-
-    @property
-    def runtime_slot_count(self):
-        return self._impl.runtime_slot_count
 
     def runtime_buffer_addr(self, run):
         """Return this native run's host storage address, or zero when unavailable.

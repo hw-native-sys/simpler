@@ -155,8 +155,7 @@ void prime_worker(ChipWorker &worker, uint32_t granted_sets = 2) {
     // slot 0, and `is_admissible` refuses a lease outside it, so every preparation would be
     // refused as stale before reaching the stubs below.
     worker.pipeline_generations_.resize(granted_sets);
-    for (uint32_t slot = 0; slot < granted_sets; ++slot)
-        worker.runtime_bufs_.emplace_back(64, alignof(std::max_align_t), nullptr);
+    worker.configure_runtime_storage(granted_sets, 64, alignof(std::max_align_t));
     worker.prepare_run_fn_ = prepare_run;
     worker.launch_run_fn_ = launch_run;
     worker.launch_run_joined_fn_ = launch_run_joined;
@@ -585,7 +584,7 @@ TEST(ChipRunLaneJoinedLaunchTest, TheSuccessorReachesTheDeviceWhileTheFrontStill
     worker.finalize();
 }
 
-TEST(ChipRunLaneJoinedLaunchTest, DirectAdmissionFollowsResourceProofsOnBothStreamRoutes) {
+TEST(ChipRunLaneJoinedLaunchTest, DirectPrepareCanReuseAFreeSlotDespiteASparseCapacityReport) {
     for (bool with_caller : {false, true}) {
         SCOPED_TRACE(with_caller);
         AutoAdmissionState admission;
@@ -625,15 +624,16 @@ TEST(ChipRunLaneJoinedLaunchTest, DirectAdmissionFollowsResourceProofsOnBothStre
         EXPECT_EQ(g_borrowed, (std::vector<uint64_t>{1, 2, 3}));
         EXPECT_TRUE(g_released.empty());
 
-        // A missing proof stops new admission. Only after draining all
-        // earlier leases may another direct call use the first slot.
+        // Slot 0 lost its reusable resources. Once its owner finishes, direct
+        // prepare can acquire them again while slots 1 and 2 are still live.
         admission.clear_proven(0);
         ASSERT_EQ(worker.admissible_run_resource_sets(), 1u);
         auto fourth = direct();
-        EXPECT_TRUE(g_complete[1]);
-        EXPECT_TRUE(g_complete[2]);
+        EXPECT_TRUE(fourth.launched());
+        EXPECT_FALSE(g_complete[1]);
+        EXPECT_FALSE(g_complete[2]);
         EXPECT_EQ(g_borrowed, (std::vector<uint64_t>{1, 2, 3, 1}));
-        EXPECT_EQ(g_events.back(), "launch0");
+        EXPECT_EQ(g_events.back(), "joined0behind2");
         EXPECT_EQ(worker.admissible_run_resource_sets(), 3u);
         auto fifth = direct();
         EXPECT_TRUE(fifth.launched());
@@ -1221,6 +1221,32 @@ struct CalendarQuotaBackend : scheduler_notification_test::Fixture {
     }
 };
 
+TEST(ChipRunLaneJoinedLaunchTest, DirectPrepareWaitsForTheActualResourceOwnerBeforeRetry) {
+    CalendarQuotaBackend backend;
+    ChipWorker worker;
+    backend.install(worker, /*quota=*/1);
+    worker.automatic_admission_ = true;
+    worker.admissible_run_resource_sets_fn_ = [](void *) {
+        return 1u;
+    };
+    ChipRunLane lane(worker);
+    auto first = lane.submit(1, host_args(), CallConfig{});
+    auto second = lane.submit(1, host_args(), CallConfig{});
+    ASSERT_TRUE(first.launched());
+    EXPECT_FALSE(g_complete[0]);
+    EXPECT_FALSE(second.launched());
+    ASSERT_EQ(backend.bind_results, (std::vector<int>{0, SIMPLER_RUNTIME_ERR_RESOURCE_WAIT}));
+    EXPECT_EQ(count_event("launch1"), 0u);
+    g_complete[0] = true;
+    ASSERT_TRUE(first.wait_until(ChipRun::Deadline::max()));
+    ASSERT_TRUE(second.wait_until(ChipRun::Deadline::max()));
+    EXPECT_EQ(backend.bind_results.back(), 0);
+    EXPECT_EQ(count_event("launch0"), 1u);
+    EXPECT_EQ(count_event("launch1"), 1u);
+    lane.close();
+    worker.finalize();
+}
+
 TEST(ChipRunLaneCallerBuffersTest, AddressOnlySuccessorRetriesCalendarQuotaWaitInLaunchOrder) {
     CalendarQuotaBackend backend;
     ChipWorker worker;
@@ -1741,7 +1767,10 @@ TEST(ChipRunLaneJoinedLaunchTest, MissingOrStalePrepareReleaseKeepsItsBorrow) {
         ChipRunLane lane(worker);
         int caller;
         ChipRun first = lane.submit(1, device_args(), CallConfig{}, nullptr, 0, &caller);
-        if (stale) publish_released_preparation(worker.runtime_bufs_[1].data(), worker.device_ctx_);
+        if (stale) {
+            worker.runtime_bufs_[1] = ChipWorker::RuntimeStorage(64, alignof(std::max_align_t), nullptr);
+            publish_released_preparation(worker.runtime_bufs_[1].data(), worker.device_ctx_);
+        }
         worker.prepare_run_fn_ = [](void *, void *, int32_t, const void *, const CallConfig *,
                                     const NativeRunDescriptor *) {
             return -77;

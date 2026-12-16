@@ -140,7 +140,7 @@ class TestConcurrentPrepareStressHbg(SceneTestCase):
         chip_worker = worker._chip_worker
         assert chip_worker is not None
         assert chip_worker.supports_concurrent_native_prepare, (
-            f"a2a3 host_build_graph must be able to stage a successor, have pipeline_depth={chip_worker.pipeline_depth}"
+            f"a2a3 host_build_graph must be able to stage a successor, granted slots={chip_worker._run_slot_grant}"
         )
         return chip_worker
 

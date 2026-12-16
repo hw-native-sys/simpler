@@ -217,8 +217,8 @@ def _retained_child(args, example_path, roots, shim):
     worker.init(borrowed_context_generation=1)
     native = worker._chip_worker
     assert native.automatic_admission
-    assert native.pipeline_depth == native.runtime_slot_count >= 2
-    initial_admission = native.admissible_run_resource_sets
+    assert native._run_slot_grant >= 2
+    initial_admission = native._admissible_run_resource_sets
     assert initial_admission == 1
     config = CallConfig()
     config.enable_dump_args = config.enable_chip_swimlane = config.enable_pmu = 0

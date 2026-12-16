@@ -220,8 +220,16 @@ std::vector<uint8_t> read_binary_file(const std::string &path) {
 
 }  // namespace
 
+void ChipWorker::configure_runtime_storage(uint32_t slots, size_t size, size_t alignment) {
+    if (size < kNativeRunPrepareReleaseBytes || alignment < sizeof(void *) || (alignment & (alignment - 1)) != 0) {
+        throw std::runtime_error("host runtime returned unsupported native-run storage size/alignment");
+    }
+    runtime_bufs_ = std::vector<RuntimeStorage>(slots);
+    runtime_storage_size_ = size;
+    runtime_storage_alignment_ = alignment;
+}
+
 ChipWorker::RuntimeStorage::RuntimeStorage(size_t size, size_t alignment, std::shared_ptr<RuntimeModule> module) :
-    alignment_(alignment),
     module_(std::move(module)) {
     void *storage = nullptr;
     if (posix_memalign(&storage, alignment, size) != 0) {
@@ -237,7 +245,6 @@ ChipWorker::RuntimeStorage::~RuntimeStorage() { std::free(data_); }
 ChipWorker::RuntimeStorage::RuntimeStorage(RuntimeStorage &&other) noexcept :
     data_(other.data_),
     size_(other.size_),
-    alignment_(other.alignment_),
     module_(std::move(other.module_)) {
     other.data_ = nullptr;
 }
@@ -247,7 +254,6 @@ ChipWorker::RuntimeStorage &ChipWorker::RuntimeStorage::operator=(RuntimeStorage
     std::free(data_);
     data_ = other.data_;
     size_ = other.size_;
-    alignment_ = other.alignment_;
     module_ = std::move(other.module_);
     other.data_ = nullptr;
     return *this;
@@ -603,22 +609,9 @@ void ChipWorker::init(
                 );
             }
         }
-        // One idle carrier per execution slot is cached. A live call owns its
-        // carrier through observation/finalize; reuse of its retired execution
-        // slot can allocate another carrier using the same opaque size/alignment.
-        // RUNTIME_IMAGE classifies device storage, not this host allocation.
-        const size_t runtime_size = get_runtime_size_fn_();
-        const size_t runtime_alignment = get_runtime_alignment_fn_();
-        if (runtime_size < kNativeRunPrepareReleaseBytes || runtime_alignment < sizeof(void *) ||
-            (runtime_alignment & (runtime_alignment - 1)) != 0) {
-            throw std::runtime_error("host runtime returned unsupported native-run storage size/alignment");
-        }
-        std::vector<RuntimeStorage> runtime_bufs;
-        runtime_bufs.reserve(resolved_contract.pipeline_depth);
-        for (uint32_t slot = 0; slot < resolved_contract.pipeline_depth; ++slot) {
-            runtime_bufs.emplace_back(runtime_size, runtime_alignment, module);
-        }
-        runtime_bufs_.swap(runtime_bufs);
+        configure_runtime_storage(
+            resolved_contract.pipeline_depth, get_runtime_size_fn_(), get_runtime_alignment_fn_()
+        );
     } catch (...) {
         if (device_owner_reserved_ && execution_environment_releasable_fn_(device_ctx_) != 1) {
             runtime_module_ = module;
@@ -1138,6 +1131,8 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     kernel_launch_fn_ = nullptr;
     callable_artifacts_.clear();
     runtime_bufs_.clear();
+    runtime_storage_size_ = 0;
+    runtime_storage_alignment_ = 0;
     runtime_module_.reset();
     pipeline_generations_.reset();
     pipeline_contract_ = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 1, {}};
@@ -1388,10 +1383,10 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
                 );
             }
             const auto &entry = run.entry_;
-            entry->storage =
-                runtime_bufs_[slot_id].data() != nullptr ?
-                    std::move(runtime_bufs_[slot_id]) :
-                    RuntimeStorage(runtime_bufs_[slot_id].size(), runtime_bufs_[slot_id].alignment(), runtime_module_);
+            auto &cache = runtime_bufs_[slot_id];
+            entry->storage = cache.data() != nullptr ?
+                                 std::move(cache) :
+                                 RuntimeStorage(runtime_storage_size_, runtime_storage_alignment_, runtime_module_);
             native_runs_.insert(entry);
         } catch (const std::bad_alloc &) {
             throw RunPreparationRefused("native-run host storage allocation failed before preparation");

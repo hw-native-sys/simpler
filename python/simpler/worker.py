@@ -443,6 +443,9 @@ _CFG_FMT = struct.Struct("=10i" + ("Q" * _RUNTIME_ENV_UINT64_FIELD_COUNT) + "102
 # Tensor.data (uint64_t at OFF_ARGS+8) is 8-byte aligned, avoiding
 # SIGBUS on strict-alignment platforms (aarch64 atomics, some ARM cores).
 _PIPELINE_LEASE_FMT = struct.Struct("=IIQ")
+# INIT_READY uses the same base-frame area for the slot grant and capability flags.
+_CHIP_STARTUP_FMT = struct.Struct("=I4xQ")
+assert _CHIP_STARTUP_FMT.size == _PIPELINE_LEASE_FMT.size
 _CHIP_FIXED_MEMORY_WINDOWS = 1
 _OFF_PIPELINE_LEASE = (_OFF_CONFIG + _CFG_FMT.size + 7) & ~7
 _OFF_ARGS = (_OFF_PIPELINE_LEASE + _PIPELINE_LEASE_FMT.size + 7) & ~7
@@ -668,13 +671,6 @@ def _assert_mailbox_wire_constants() -> None:
 
 
 _assert_mailbox_wire_constants()
-
-
-def _local_run_resource_set_count(pipeline_depth: int) -> int:
-    """Return the resource-set grant resolved by the initialized child."""
-    if pipeline_depth < 1:
-        raise ValueError("a chip worker must grant at least one run-resource set")
-    return int(pipeline_depth)
 
 
 def _shm_name(token: str, suffix: str):
@@ -3986,7 +3982,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
     # flight: `M = granted + K`. Never the mailbox's compile-time width — a child
     # granted fewer sets than some other endpoint must not poll, or answer on, an
     # entry its parent will never publish to.
-    live_entry_count = max(1, int(granted_sets)) + MAILBOX_REQUEST_FRAMES
+    live_entry_count = granted_sets + MAILBOX_REQUEST_FRAMES
 
     def run_staged_frame_loop() -> None:  # noqa: PLR0912, PLR0915 -- one progress owner drives control and every run
         nonlocal ccu_terminal_requested
@@ -4316,7 +4312,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             # an endpoint that measures nothing folds into nothing rather than
             # republishing the grant it was given.
             _write_entry_admissible_sets(
-                staged.entry_addr, cw.admissible_run_resource_sets if reports_admissible_sets else 0
+                staged.entry_addr, cw._admissible_run_resource_sets if reports_admissible_sets else 0
             )
             _mailbox_store_i32(
                 staged.entry_addr + _OFF_ENTRY_STATE,
@@ -4584,7 +4580,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             # Physical retirement returns execution credit only. The entry,
                             # native carrier, IO and strong observer remain this call's owners.
                             _write_entry_admissible_sets(
-                                staged.entry_addr, cw.admissible_run_resource_sets if reports_admissible_sets else 0
+                                staged.entry_addr, cw._admissible_run_resource_sets if reports_admissible_sets else 0
                             )
                             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_ENDED)
                             staged.ended_published = True
@@ -4810,6 +4806,9 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     # control_prepare for the initial snapshot.
     prepared: set[int] = set()
     try:
+        granted_sets = int(cw._run_slot_grant)
+        if granted_sets < 1 or mailbox_size(granted_sets) > len(buf):
+            raise ValueError(f"invalid chip run-slot grant {granted_sets} for a {len(buf)}-byte mailbox")
         for cid, target in registry.items():
             if isinstance(target, ChipCallable):
                 _ensure_prepared(cw, registry, prepared, int(cid), device_id=device_id)
@@ -4854,12 +4853,8 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     # child to reach _INIT_READY before dispatching the first task, so the
     # per-rank host-side stream sync budget only covers actual op execution
     # rather than absorbing peer-rank init skew.
-    #
-    # The child publishes the resolved runtime depth and the grant that sizes
-    # its run-state entries. Request frames have a fixed, independent count.
-    granted_sets = _local_run_resource_set_count(int(cw.pipeline_depth))
     capabilities = _CHIP_FIXED_MEMORY_WINDOWS if getattr(cw, "has_fixed_memory_windows", False) is True else 0
-    _PIPELINE_LEASE_FMT.pack_into(buf, _OFF_PIPELINE_LEASE, int(cw.pipeline_depth), granted_sets, capabilities)
+    _CHIP_STARTUP_FMT.pack_into(buf, _OFF_PIPELINE_LEASE, granted_sets, capabilities)
     _mailbox_store_i32(state_addr, _INIT_READY)
     sys.stderr.write(f"[chip_process pid={os.getpid()} dev={device_id}] ready\n")
     sys.stderr.flush()
@@ -6669,10 +6664,7 @@ class Worker:
         self._orch: Orchestrator | None = None
         self._chip_shms: list[SharedMemory] = []
         self._chip_pids: list[int] = []
-        # Task frames negotiated with each chip child, in the same order. Empty
-        # until that child publishes what it granted, because only an
-        # initialized ChipWorker knows whether its runtime joins native
-        # launches; this side publishes to exactly these frames.
+        # Run-slot grant published by each initialized chip, in device order.
         self._chip_run_resource_set_counts: list[int] = []
         # Teardown observations copied out of each reaped chip child's mailbox,
         # keyed by that child's pid. Absent means the child never reaped, which
@@ -10939,7 +10931,6 @@ class Worker:
             self._check_mpi_controller_children()
         device_ids = tuple(self._config.get("device_ids", ()))
         deadline = self._startup_deadline
-        direct_chip_pipeline_depth = _BOOTSTRAP_SETS
         global_nodes = self._resolved_global_nodes() if self.level >= 4 else {}
 
         # Freeze the startup registry snapshot. init() already holds the epoch in
@@ -11109,9 +11100,7 @@ class Worker:
             # documented in issue #897.  A chip that fails or dies during init
             # raises here rather than spinning forever.
             self._await_children_ready(self._chip_shms, self._chip_pids, "chip", deadline)
-            chip_depths, chip_grants, self._fixed_memory_chips = self._read_chip_startup_grants()
-            direct_chip_pipeline_depth = self._granted_chip_pipeline_depth(chip_depths)
-            self._chip_run_resource_set_counts = self._granted_chip_run_resource_sets(chip_grants, chip_depths)
+            self._chip_run_resource_set_counts, self._fixed_memory_chips = self._read_chip_startup_grants()
 
         # Fork next-level Worker children (L4+ with Worker children).
         # Each child process eagerly inits the inner Worker, which forks its own
@@ -11213,7 +11202,7 @@ class Worker:
         assert dw is not None
         # A lease must be valid on every endpoint. Subsequent resource reports
         # can reduce admission without invalidating any outstanding leases.
-        common_grant = min([direct_chip_pipeline_depth, *self._chip_run_resource_set_counts])
+        common_grant = min(self._chip_run_resource_set_counts, default=_BOOTSTRAP_SETS)
         dw.configure_pipeline_depth(common_grant)
 
         # Register chip workers as NEXT_LEVEL (L3). The child pid lets the C++
@@ -17164,51 +17153,23 @@ class Worker:
             finally:
                 held.discard(id(self))
 
-    def _granted_chip_pipeline_depth(self, per_child: list[int]) -> int:
-        """Validate chip grants against the identity directory shared with every child."""
-        if any(depth <= 0 or depth > self._mailbox_granted_sets for depth in per_child):
-            raise RuntimeError(
-                f"chip worker published invalid pipeline depths: {per_child}; this Worker requested "
-                f"{self._mailbox_granted_sets} and a grant can never exceed the request"
-            )
-        return min(per_child)
-
-    def _read_chip_startup_grants(self) -> tuple[list[int], list[int], set[int]]:
-        """Read each chip child's depth, run-resource grant and memory capability.
-
-        INIT_READY repurposes the base frame's lease word as startup metadata — slot_id carries the
-        child's depth, the reserved field carries its resource-set grant, and the generation
-        field carries capability flags. Request frames have independent dispatch leases.
-        """
-        depths: list[int] = []
+    def _read_chip_startup_grants(self) -> tuple[list[int], set[int]]:
+        """Read each ready child's run-slot grant and memory capability from its base frame."""
         grants: list[int] = []
         fixed_memory_chips: set[int] = set()
         for worker_id, shm in enumerate(self._chip_shms):
             buf = shm.buf
             assert buf is not None
-            granted_depth, granted_sets, capabilities = _PIPELINE_LEASE_FMT.unpack_from(buf, _OFF_PIPELINE_LEASE)
-            depths.append(granted_depth)
+            granted_sets, capabilities = _CHIP_STARTUP_FMT.unpack_from(buf, _OFF_PIPELINE_LEASE)
+            if not 1 <= granted_sets <= self._mailbox_granted_sets:
+                raise RuntimeError(
+                    f"chip worker {worker_id} published invalid run-slot grant {granted_sets}; "
+                    f"this Worker requested {self._mailbox_granted_sets} slots"
+                )
             grants.append(granted_sets)
             if capabilities & _CHIP_FIXED_MEMORY_WINDOWS:
                 fixed_memory_chips.add(worker_id)
-        return depths, grants, fixed_memory_chips
-
-    def _granted_chip_run_resource_sets(self, per_child: list[int], depths: list[int]) -> list[int]:
-        """Validate each child grant against its resolved depth and mailbox allocation."""
-        if len(per_child) != len(depths):
-            raise RuntimeError(f"chip workers published {len(per_child)} resource grants for {len(depths)} depths")
-        mailbox_grant = self._mailbox_granted_sets
-        invalid = [
-            (count, depth)
-            for count, depth in zip(per_child, depths)
-            if count < 1 or count > mailbox_grant or count > depth
-        ]
-        if invalid:
-            raise RuntimeError(
-                f"chip worker published invalid run-resource counts (count, granted depth): {invalid}; "
-                f"this mailbox was created for {mailbox_grant} granted set(s)"
-            )
-        return list(per_child)
+        return grants, fixed_memory_chips
 
     @property
     def _automatic_admission_requested(self) -> bool:

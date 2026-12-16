@@ -214,16 +214,12 @@ def _chip_payload_shm(callable_obj: ChipCallable) -> SharedMemory:
     return shm
 
 
-def test_chip_process_loop_inits_runs_and_finalizes(monkeypatch):
+@pytest.mark.parametrize("grant", [2, 0, 1024])
+def test_chip_process_loop_inits_runs_and_finalizes(monkeypatch, grant):
     events: list[tuple] = []
-    published_depths: list[int] = []
-    published_frame_counts: list[int] = []
 
     class FakeChipWorker:
-        pipeline_depth = 2
-        # a2a3 stages a successor frame on the strength of its granted sets, so this
-        # route negotiates two frames without joining native launches.
-        supports_joined_native_launch = False
+        _run_slot_grant = grant
 
         def init(self, *args):
             events.append(("init", *args))
@@ -235,12 +231,8 @@ def test_chip_process_loop_inits_runs_and_finalizes(monkeypatch):
         cw, *_args, chip_platform, chip_runtime, prepared=None, granted_sets=1, chip_rank=None, **_kwargs
     ):
         assert chip_rank is None
-        depth, frames, _spare = worker_mod._PIPELINE_LEASE_FMT.unpack_from(_args[0], worker_mod._OFF_PIPELINE_LEASE)
-        published_depths.append(depth)
-        published_frame_counts.append(granted_sets)
-        # The parent registers the endpoint from this word, so the count the loop's entry table is
-        # built to and the count published for the parent are the same number.
-        assert frames == granted_sets
+        assert worker_mod._CHIP_STARTUP_FMT.unpack_from(_args[0], worker_mod._OFF_PIPELINE_LEASE) == (granted_sets, 0)
+        assert granted_sets == grant
         events.append(("main_loop", cw, chip_platform, chip_runtime))
 
     monkeypatch.setattr(worker_mod, "_ChipWorker", FakeChipWorker)
@@ -263,6 +255,11 @@ def test_chip_process_loop_inits_runs_and_finalizes(monkeypatch):
             platform="a2a3",
             runtime="tensormap_and_ringbuffer",
         )
+        if grant != 2:
+            assert worker_mod._mailbox_load_i32(_mailbox_addr(shm) + _OFF_STATE) == worker_mod._INIT_FAILED
+            assert f"invalid chip run-slot grant {grant}" in worker_mod._read_error_msg(shm.buf)
+            assert [event[0] for event in events] == ["init", "finalize"]
+            return
     finally:
         shm.close()
         shm.unlink()
@@ -272,20 +269,17 @@ def test_chip_process_loop_inits_runs_and_finalizes(monkeypatch):
     assert events[1][0] == "main_loop"
     assert events[1][2:] == ("a2a3", "tensormap_and_ringbuffer")
     assert events[2] == ("finalize",)
-    assert published_depths == [2]
-    assert published_frame_counts == [2]
 
 
 @pytest.mark.parametrize("measured", [False, True])
 def test_chip_child_publishes_native_grant_and_reporting_capability(monkeypatch, measured):
     """Only the initialized backend can tell the parent whether it measures capacity."""
-    published_depths: list[int] = []
-    published_sets: list[int] = []
+    published_grants: list[int] = []
 
     class FakeChipWorker:
-        pipeline_depth = 2
+        _run_slot_grant = 2
         automatic_admission = measured
-        supports_joined_native_launch = True
+        has_fixed_memory_windows = True
 
         def init(self, *args):
             assert args[12] == worker_mod._AUTOMATIC_IDENTITY_DIRECTORY_SETS
@@ -295,12 +289,10 @@ def test_chip_child_publishes_native_grant_and_reporting_capability(monkeypatch,
 
     def fake_run_chip_main_loop(cw, *_args, granted_sets=1, **_kwargs):
         assert _kwargs["reports_admissible_sets"] is measured
-        depth, sets, _spare = worker_mod._PIPELINE_LEASE_FMT.unpack_from(_args[0], worker_mod._OFF_PIPELINE_LEASE)
-        published_depths.append(depth)
-        published_sets.append(granted_sets)
-        # The loop is handed the same number the lease carries, so the parent and the child
-        # cannot disagree about how many sets exist.
-        assert sets == granted_sets
+        grant, flags = worker_mod._CHIP_STARTUP_FMT.unpack_from(_args[0], worker_mod._OFF_PIPELINE_LEASE)
+        assert granted_sets == grant
+        assert flags == worker_mod._CHIP_FIXED_MEMORY_WINDOWS
+        published_grants.append(grant)
 
     monkeypatch.setattr(worker_mod, "_ChipWorker", FakeChipWorker)
     monkeypatch.setattr(worker_mod, "_run_chip_main_loop", fake_run_chip_main_loop)
@@ -326,8 +318,7 @@ def test_chip_child_publishes_native_grant_and_reporting_capability(monkeypatch,
         shm.close()
         shm.unlink()
 
-    assert published_depths == [FakeChipWorker.pipeline_depth]
-    assert published_sets == [FakeChipWorker.pipeline_depth]
+    assert published_grants == [FakeChipWorker._run_slot_grant]
 
 
 def _dummy_l2_domain(domain_id: int):
@@ -629,59 +620,6 @@ def test_teardown_chip_process_resources_ignores_released_and_keeps_each_step_on
     assert store.state is ProviderRegionStoreState.CLOSED
 
 
-@pytest.mark.parametrize("depth", [1, 2, 3, 8, 64, 1024])
-def test_a_chip_child_grants_the_depth_it_resolved(depth):
-    """The grant is the resolved depth, on every route.
-
-    It used to be conditional: a route that could not order one native submission behind another
-    was handed a single set however wide the request, because the count also stood for the task
-    frames a successor would occupy. Those are two separate numbers now — request frames are a
-    fixed pool that carries hand-offs, and this count sizes the run-state entries a run holds —
-    so joining and granting are no longer the same question, and nothing about the platform or
-    the runtime enters this answer.
-    """
-    assert worker_mod._local_run_resource_set_count(depth) == depth
-
-
-def test_a_grant_below_one_set_is_refused_rather_than_published():
-    """There is no such thing as a chip child that can hold no run at all."""
-    with pytest.raises(ValueError, match="at least one run-resource set"):
-        worker_mod._local_run_resource_set_count(0)
-
-
-@pytest.mark.parametrize(
-    ("resource_counts", "depths"),
-    [
-        # Below one: no run-resource set at all to publish a dispatch into.
-        ([0], [2]),
-        # Above the sets that child granted, so the extra run has no resources behind it.
-        ([3], [2]),
-        # Above the grant this Worker's mailbox was created for, so the extra run has no
-        # run-state entry behind it.
-        ([worker_mod._BOOTSTRAP_SETS + 1], [worker_mod._BOOTSTRAP_SETS + 1]),
-        # One child's answer missing entirely.
-        ([2], [2, 2]),
-    ],
-)
-def test_a_chip_published_run_resource_count_the_parent_cannot_honour_fails_startup(resource_counts, depths):
-    """A granted-set count that does not reconcile is a startup error, not a quietly clamped one.
-
-    The parent sizes its run-state entry table from this number and admits exactly the runs it
-    covers, so a disagreement about how many sets exist is a dispatch published into an entry the
-    child never polls — which presents as a run that never completes rather than as an error.
-    Refusing at startup is what keeps that from being the symptom.
-    """
-    worker = Worker(level=3, device_ids=[0], num_sub_workers=0, platform="a5", runtime="host_build_graph")
-    with pytest.raises(RuntimeError, match="invalid run-resource counts|resource grants for"):
-        worker._granted_chip_run_resource_sets(resource_counts, depths)
-
-
-def test_a_reconciled_chip_resource_grant_is_taken_as_published():
-    """Each child's own grant, in its own order: two children may resolve different depths."""
-    worker = Worker(level=3, device_ids=[0, 1], num_sub_workers=0, platform="a5", runtime="host_build_graph")
-    assert worker._granted_chip_run_resource_sets([2, 1], [2, 2]) == [2, 1]
-
-
 def test_the_unobserved_completed_backlog_reads_zero_without_an_l2_chip_worker():
     """The backlog belongs to a bound L2 worker, so every other shape reports none.
 
@@ -718,8 +656,8 @@ def test_the_unobserved_completed_backlog_forwards_each_value_from_the_chip_work
     assert worker.unobserved_completed_run_high_water == 7
 
 
-@pytest.mark.parametrize(("onboard", "undersized"), [(False, False), (True, False), (False, True)])
-def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkeypatch, onboard, undersized):
+@pytest.mark.parametrize("onboard", [False, True])
+def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkeypatch, onboard):
     class FakeParentWorker:
         def __init__(self) -> None:
             self.configured_depths: list[int] = []
@@ -757,7 +695,6 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
         l2_transport="mailbox",
     )
     directory = worker_mod._AUTOMATIC_IDENTITY_DIRECTORY_SETS
-    depths = (directory, directory) if onboard else ((2, 1) if undersized else (2, 2))
     grants = (4, 3) if onboard else (2, 1)
     # _init_hierarchical resolves this before creating mailboxes; this fixture
     # enters _start_hierarchical directly after replacing those resources.
@@ -775,12 +712,10 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
     def fake_await_children_ready(shms, _pids, kind: str, _deadline: float) -> None:
         if kind != "chip":
             return
-        # What the child publishes at INIT_READY: its resolved depth and the run-resource sets it
-        # granted. The parent takes the grant from here rather than deriving it, so a child that
-        # resolved one set is registered with one.
-        for shm, depth, granted_sets in zip(shms, depths, grants):
+        for index, (shm, grant) in enumerate(zip(shms, grants)):
             assert shm.buf is not None
-            worker_mod._PIPELINE_LEASE_FMT.pack_into(shm.buf, worker_mod._OFF_PIPELINE_LEASE, depth, granted_sets, 0)
+            flags = worker_mod._CHIP_FIXED_MEMORY_WINDOWS if index == 1 else 0
+            worker_mod._CHIP_STARTUP_FMT.pack_into(shm.buf, worker_mod._OFF_PIPELINE_LEASE, grant, flags)
 
     def fake_launch(*_args) -> int:
         startup_events.append(("launch",))
@@ -807,6 +742,7 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
             shm.close()
             shm.unlink()
 
+    assert worker._fixed_memory_chips == {1}
     assert fake_parent.configured_depths == [min(grants)]
     assert [call[2:] for call in fake_parent.next_level_calls] == list(zip((12001, 12002), grants))
     # Each registration carries the extent of the region this process actually mapped, not the one
@@ -1263,9 +1199,6 @@ class _FakeTwoFrameChipWorker(_FakeNativeRunImpl):
     the two-frame native-run surface the loop drives.
     """
 
-    pipeline_depth = 2
-    automatic_admission = False
-
     def __init__(self, *, supports_concurrent_native_prepare: bool = False) -> None:
         super().__init__(supports_concurrent_native_prepare=supports_concurrent_native_prepare)
         self.malloc_called = threading.Event()
@@ -1297,6 +1230,7 @@ class _TwoFrameLoopHarness:
         self,
         *,
         supports_concurrent_native_prepare: bool = False,
+        reports_admissible_sets: bool = False,
         chip_runtime: str = "",
         chip_platform: str = "a2a3",
         owner_instance_id: Optional[bytes] = None,
@@ -1345,6 +1279,7 @@ class _TwoFrameLoopHarness:
                 "chip_rank": 0 if chip_platform == "a5" else None,
                 "chip_count": 1 if chip_platform == "a5" else 0,
                 "prepared": self.prepared,
+                "reports_admissible_sets": reports_admissible_sets,
                 "granted_sets": 2,
                 "provider_region_store": _chip_loop_provider_region_store(chip_platform=chip_platform),
             },
@@ -1668,19 +1603,17 @@ def test_two_frame_publishes_launch_before_polling_immediate_completion():
         harness.close()
 
 
-def test_two_frame_publishes_no_capacity_figure_when_the_endpoint_does_not_measure_itself():
-    # Zero is the "no report" `Orchestrator::note_endpoint_capacity` reads, so an endpoint that
-    # was never asked to size itself has to leave it there. Republishing the grant it was given
-    # would fold a figure nothing measured into the admitted depth, and would make every
-    # completion read a capacity the endpoint does not maintain.
-    harness = _TwoFrameLoopHarness()
+@pytest.mark.parametrize("measured", [False, True])
+def test_two_frame_publishes_capacity_only_for_a_measuring_endpoint(measured):
+    harness = _TwoFrameLoopHarness(reports_admissible_sets=measured)
+    harness.cw._admissible_run_resource_sets = 1
     try:
         harness.cw.completed[0].set()
         harness.publish(0, 1)
         harness.start()
         harness.wait_state(0, worker_mod._TASK_DONE)
 
-        assert harness.admissible_sets(0) == 0
+        assert harness.admissible_sets(0) == (1 if measured else 0)
     finally:
         harness.close()
 
