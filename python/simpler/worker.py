@@ -262,6 +262,7 @@ from .global_comm_domain import (
     CTRL_GLOBAL_DOMAIN_UNMAP,
     GLOBAL_DOMAIN_BUFFER_REF_BYTES,
     GLOBAL_DOMAIN_DESCRIPTOR_BYTES,
+    GLOBAL_DOMAIN_MAX_BUFFER_REFS,
     GLOBAL_DOMAIN_MAX_COPY_BYTES,
     GLOBAL_DOMAIN_MAX_RANKS,
     GLOBAL_DOMAIN_MAX_STRING_BYTES,
@@ -926,6 +927,7 @@ def _remove_empty_comm_directory(path: str) -> None:
 # rank_ids (u32).  Buffer specs first so they remain 8-byte aligned regardless
 # of rank_count parity; rank_ids come last (u32 has no alignment concern).
 _DOMAIN_REQ_HEADER = struct.Struct("<QIIQI92x")
+_MPI_DOMAIN_REQUEST = struct.Struct("<8s32s32s")
 # fields: allocation_id (u64), rank_count (u32), domain_rank (u32),
 #         window_size (u64), buffer_count (u32), workspace_mask (u32),
 #         84-byte CommWorkspaceConfig at offset 32, padding (4 bytes)
@@ -2006,10 +2008,10 @@ def _validate_domain_allocation(
         raise ValueError("allocate_domain: workers must be non-empty")
     if len(set(workers)) != len(workers):
         raise ValueError(f"allocate_domain: workers contains duplicates: {workers}")
-    device_ids = worker._config.get("device_ids", [])
+    device_ids = worker._native_comm_workers()
     for worker_id in workers:
-        if worker_id < 0 or worker_id >= len(device_ids):
-            raise ValueError(f"allocate_domain: worker_id {worker_id} outside [0, {len(device_ids)})")
+        if worker_id not in device_ids:
+            raise ValueError(f"allocate_domain: worker_id {worker_id} outside the local communicator")
     if window_size <= 0:
         raise ValueError("allocate_domain: window_size must be positive")
     buffer_names = [buffer.name for buffer in buffers]
@@ -2933,11 +2935,19 @@ def _handle_ctrl_alloc_domain(cw: _ChipWorker, buf: memoryview, *, base_comm_han
     request_shm_name = _read_shm_name(buf, _OFF_ARGS)
     reply_shm_name = _read_shm_name(buf, _OFF_ARGS + _CTRL_SHM_NAME_BYTES)
 
-    req_shm = SharedMemory(name=request_shm_name)
+    _allocate_native_windows(cw, request_shm_name, reply_shm_name, base_comm_handle)
+
+
+def _allocate_native_windows(cw, request_shm_name, reply_shm_name, base_comm_handle):
+    req_shm = SharedMemoryAttachment.from_name(request_shm_name)
     req_buf = req_shm.buf
     assert req_buf is not None
     try:
         (allocation_id, rank_count, domain_rank, window_size, buffer_count) = _DOMAIN_REQ_HEADER.unpack_from(req_buf, 0)
+        tail = len(req_buf) - _DOMAIN_REQ_HEADER.size - buffer_count * 8 - rank_count * 4
+        # An attachment may expose page padding after the optional Host name.
+        if domain_rank >= rank_count or tail < 0 or (0 < tail < _CTRL_SHM_NAME_BYTES and any(req_buf[-tail:])):
+            raise ValueError("invalid native domain request")
         workspace_mask = struct.unpack_from("<I", req_buf, _DOMAIN_WORKSPACE_MASK_OFFSET)[0]
         urma_jetties, urma_sq_depth, ccu_mode, rdma_qp_num, rdma_base_port, rdma_ip = (
             _DOMAIN_WORKSPACE_CONFIG.unpack_from(req_buf, _DOMAIN_WORKSPACE_CONFIG_OFFSET)
@@ -2961,10 +2971,14 @@ def _handle_ctrl_alloc_domain(cw: _ChipWorker, buf: memoryview, *, base_comm_han
     # the window exists. Everything after that point — the carving bounds check,
     # the pack — can fail with the allocation already made, and a parent that
     # inferred "not allocated" from the failure would leak it.
-    reply_shm = SharedMemory(name=reply_shm_name)
+    reply_shm = SharedMemoryAttachment.from_name(reply_shm_name)
     reply_buf = reply_shm.buf
     assert reply_buf is not None
     try:
+        # The Fabric trailer is optional. The commit slot must be available
+        # even when the backend fails before it can return a Fabric handle.
+        if len(reply_buf) < _DOMAIN_REPLY_HEADER.size + buffer_count * 8:
+            raise ValueError("invalid native domain reply capacity")
         handle = _require_base_communicator(base_comm_handle)
         device_ctx, local_window_base, actual_window_size = cw.comm_alloc_domain_windows(
             int(handle),
@@ -3003,6 +3017,7 @@ def _handle_ctrl_alloc_domain(cw: _ChipWorker, buf: memoryview, *, base_comm_han
         fabric_handle = cw.comm_query_domain_fabric_handle(int(handle), int(allocation_id))
         if fabric_handle:
             _DOMAIN_REPLY_FABRIC.pack_into(reply_buf, _DOMAIN_REPLY_HEADER.size + buffer_count * 8, 1, fabric_handle)
+        return allocation_id, domain_rank, device_ctx, tuple(zip(buffer_ptrs, buffer_nbytes))
     finally:
         reply_buf.release()
         reply_shm.close()
@@ -3016,7 +3031,11 @@ def _handle_ctrl_comm_init(cw: _ChipWorker, buf: memoryview) -> int:
     to the serve loop.
     """
     request_shm_name = _read_shm_name(buf, _OFF_ARGS)
-    req_shm = SharedMemory(name=request_shm_name)
+    return _init_native_comm(cw, request_shm_name)
+
+
+def _init_native_comm(cw: _ChipWorker, request_shm_name: str) -> int:
+    req_shm = SharedMemoryAttachment.from_name(request_shm_name)
     req_buf = req_shm.buf
     assert req_buf is not None
     try:
@@ -3457,7 +3476,11 @@ def _handle_ctrl_release_domain(
 ) -> tuple[int, CommMarkerCleanupError | None]:
     """Release a published domain or locally abort an unpublished allocation."""
     request_shm_name = _read_shm_name(buf, _OFF_ARGS)
-    req_shm = SharedMemory(name=request_shm_name)
+    return _release_native_windows(cw, request_shm_name, base_comm_handle)
+
+
+def _release_native_windows(cw, request_shm_name, base_comm_handle, *, revoke=None):
+    req_shm = SharedMemoryAttachment.from_name(request_shm_name)
     req_buf = req_shm.buf
     assert req_buf is not None
     try:
@@ -3466,6 +3489,8 @@ def _handle_ctrl_release_domain(
         handle = _require_base_communicator(base_comm_handle)
         if abort_initialization not in (0, 1):
             raise ValueError("invalid domain release mode")
+        if revoke is not None:
+            revoke(allocation_id)
         release = cw.comm_abort_domain_windows if abort_initialization else cw.comm_release_domain_windows
         try:
             release(int(handle), int(allocation_id), int(rank_count), int(domain_rank))
@@ -11916,20 +11941,27 @@ class Worker:
     # do not call directly from user code — use the orch API.)
     # ------------------------------------------------------------------
 
-    def _ensure_comm_base(self) -> None:
-        """Lazily establish the base HCCL/sim communicator across all chips.
+    def _native_comm_workers(self) -> dict[int, int]:
+        """Stable local communicator order, independent of MPI placement and domain order."""
+        session = self._mpi_direct_session
+        if session is None:
+            return dict(enumerate(self._config.get("device_ids", ())))
+        topology = session.topology
+        host = topology.deployment_host(session.parent_rank)
+        return {
+            spec.worker_id: spec.device_ids[0]
+            for spec in sorted(self._mpi_direct_worker_specs, key=lambda spec: spec.worker_id)
+            if spec.level == 2 and topology.deployment_host(spec.rank) == host
+        }
 
-        Idempotent — sets ``self._comm_base_ready`` after the first
-        successful collective so subsequent ``allocate_domain`` calls skip
-        straight to the per-allocation IPC handshake.  Dispatched to every
-        ``device_ids`` chip in parallel via CTRL_COMM_INIT control mailbox;
-        the chip child runs ``ChipWorker.comm_init`` (which itself caches
-        the handle, so a re-dispatch would be a no-op anyway).
-        """
+    def _ensure_comm_base(self) -> None:
+        """Bootstrap the local native communicator concurrently across co-located L2s."""
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
         if getattr(self, "_comm_base_ready", False):
             return
         assert self._worker is not None
-        device_ids = self._config.get("device_ids", [])
+        device_ids = self._native_comm_workers()
         rootinfo_path = self._comm_plan_rootinfo_path()
 
         # Layout: header (rank, nranks) + NUL-terminated rootinfo_path bytes.
@@ -11938,12 +11970,12 @@ class Worker:
 
         def initialize(request_owner: _SharedMemoryOwner) -> None:
             request_shms: dict[int, SharedMemory] = {}
-            for chip_idx, _device_id in enumerate(device_ids):
+            for rank, chip_idx in enumerate(device_ids):
                 req = request_owner.create(req_size)
                 request_shms[chip_idx] = req
                 req_buf = req.buf
                 assert req_buf is not None
-                _COMM_INIT_HEADER.pack_into(req_buf, 0, int(chip_idx), int(len(device_ids)))
+                _COMM_INIT_HEADER.pack_into(req_buf, 0, rank, len(device_ids))
                 req_buf[_COMM_INIT_HEADER.size : _COMM_INIT_HEADER.size + len(path_bytes)] = path_bytes
 
             dw = self._worker
@@ -11952,11 +11984,16 @@ class Worker:
 
             def dispatch(chip_idx: int) -> None:
                 try:
-                    dw.control_comm_init(chip_idx, request_shms[chip_idx].name)
+                    if self._is_remote_chip(chip_idx):
+                        self._global_domain_control(
+                            chip_idx, ControlName.INIT_CHIP_COMM, request_shms[chip_idx].name.encode("ascii")
+                        )
+                    else:
+                        dw.control_comm_init(chip_idx, request_shms[chip_idx].name)
                 except BaseException as e:  # noqa: BLE001
                     errors[chip_idx] = e
 
-            _start_and_join_threads(range(len(device_ids)), dispatch, name_prefix="comm_init_chip_")
+            _start_and_join_threads(device_ids, dispatch, name_prefix="comm_init_chip_")
             if errors:
                 first = next(iter(errors.items()))
                 raise RuntimeError(
@@ -11991,10 +12028,6 @@ class Worker:
             _validate_global_device_ranks("Worker.global_device_ranks", ranks, len(ids))
             topology = (self._config.get("platform"), ids, ranks or tuple(range(len(ids))))
             if remote_members.intersection(members):
-                if not retain_after_run:
-                    raise ValueError("mixed remote chip domains require retain_after_run=True and domain.request()")
-                if memory_source != AddressSpace.DEVICE or workspace_engines:
-                    raise ValueError("mixed remote chip domains require Device-source windows without workspaces")
                 nodes = self._resolved_global_nodes()
                 topology = (
                     self._global_cluster_id,
@@ -12035,6 +12068,16 @@ class Worker:
             members, window_size, buffers, retain_after_run, topology, workspace_engines, memory_source
         )
         runtime = self._config.get("runtime")
+        if (
+            self.level == 3
+            and remote_members.intersection(members)
+            and (config.memory_source == AddressSpace.HOST or config.workspace_engines)
+        ):
+            if self._config.get("platform") != "a2a3" or not set(members) <= self._native_comm_workers().keys():
+                raise ValueError("Host windows and workspaces require A3 Direct MPI L2 ranks on the L3 host")
+            # Each L2 returns its own slice references in a single control reply.
+            if len(config.buffers) > GLOBAL_DOMAIN_MAX_BUFFER_REFS:
+                raise ValueError(f"Native MPI domains support at most {GLOBAL_DOMAIN_MAX_BUFFER_REFS} buffers per rank")
         if config.memory_source == AddressSpace.HOST:
             if self.level != 3 or self._config.get("platform") not in ("a2a3", "a5"):
                 raise ValueError("Host-source domains require onboard L3 A2/A3 or A5")
@@ -12139,7 +12182,12 @@ class Worker:
             config = self._domain_config(
                 members, window_size, buffers, retain_after_run, workspace_engines, memory_source
             )
-            mixed = self.level == 3 and any(self._is_remote_chip(member) for member in config.members)
+            mixed = (
+                self.level == 3
+                and config.memory_source == AddressSpace.DEVICE
+                and not config.workspace_engines
+                and any(self._is_remote_chip(member) for member in config.members)
+            )
             table = self._live_domains if self.level == 3 and not mixed else self._live_global_domains
             if name in (self._live_global_domains if table is self._live_domains else self._live_domains):
                 raise ValueError(f"domain {name!r} already uses another topology")
@@ -12171,8 +12219,13 @@ class Worker:
                         rdma_config=config.rdma_config(),
                     )
                     handle.retain_after_run = config.retain_after_run
+                    ranks = (
+                        {spec.worker_id: spec.global_device_ranks[0] for spec in self._mpi_direct_worker_specs}
+                        if self._mpi_direct_worker_ids
+                        else config.topology[2]
+                    )
                     handle.members = tuple(
-                        GlobalDomainMember(-1, chip, config.topology[2][chip], rank, handle.contexts[chip].buffers)
+                        GlobalDomainMember(-1, chip, ranks[chip], rank, handle.contexts[chip].buffers)
                         for rank, chip in enumerate(config.members)
                     )
                     handle.buffers = tuple(
@@ -12201,7 +12254,7 @@ class Worker:
                 self._initialize_domain(handle, initializer)
                 handle._config = config
                 if mixed:
-                    handle._request_required = True
+                    handle._request_required = config.retain_after_run
                 return handle
             except BaseException as creation_error:
                 # The backend live table also owns partially committed allocations. Close the
@@ -12755,6 +12808,8 @@ class Worker:
         # context loops below (and again in _release_domain_handle).  Without
         # this, `workers.index(chip_idx)` makes the hot path quadratic.
         worker_to_rank = {w: r for r, w in enumerate(workers)}
+        device_ids = self._native_comm_workers()
+        base_ranks = {worker: rank for rank, worker in enumerate(device_ids)}
 
         handle: CommDomainHandle | None = None
         contexts: dict[int, ChipDomainContext] = {}
@@ -12800,7 +12855,7 @@ class Worker:
                     if buffer_count:
                         struct.pack_into(f"<{buffer_count}Q", req_buf, nbytes_off, *[int(b.nbytes) for b in buffers])
                     rank_ids_off = nbytes_off + buffer_count * 8
-                    struct.pack_into(f"<{len(workers)}I", req_buf, rank_ids_off, *[int(w) for w in workers])
+                    struct.pack_into(f"<{len(workers)}I", req_buf, rank_ids_off, *[base_ranks[w] for w in workers])
                     if chip_idx in host_names:
                         host_name_offset = rank_ids_off + len(workers) * 4
                         struct.pack_into("32s", req_buf, host_name_offset, host_names[chip_idx].encode("ascii"))
@@ -12835,7 +12890,7 @@ class Worker:
                 # cannot identify the ranks that still hold resources.
                 dispatch_started = True
                 try:
-                    self._dispatch_control_domain(
+                    references = self._dispatch_control_domain(
                         workers=workers,
                         request_shms=request_shms,
                         reply_shms=reply_shms,
@@ -12844,7 +12899,7 @@ class Worker:
                     )
 
                     fabric_windows = []
-                    device_ids = self._config["device_ids"]
+                    identities: set[CanonicalIdentity] = set()
                     for chip_idx in workers:
                         reply_buf = reply_shms[chip_idx].buf
                         assert reply_buf is not None
@@ -12868,20 +12923,21 @@ class Worker:
                         if chip_idx in host_names:
                             host_mapping = HostBufferMapping(host_names[chip_idx], int(actual_window_size))
                             handle._host_mappings.append(host_mapping)
-                        named_buffers: dict[str, Buffer] = {}
-                        for i, b in enumerate(buffers):
-                            identity = self._burn_buffer_identity()
-                            named_buffers[b.name] = wrap_vmm_window(
-                                ptrs[i],
-                                int(b.nbytes),
-                                bytes(identity.owner_instance_id),
-                                int(identity.buffer_id),
-                                f"L{self.level}",
-                                generation=int(identity.generation),
-                                owner_worker_id=int(chip_idx),
-                            )
-                            if host_mapping is not None:
-                                named_buffers[b.name].shm = host_mapping
+                        if self._is_remote_chip(chip_idx):
+                            records = self._domain_slice_records(references[chip_idx], buffers, identities, remote=True)
+                            named_buffers = {
+                                spec.name: buffer_reference(
+                                    desc, owner_worker_id=chip_idx, remote_ref=(key, generation)
+                                )
+                                for spec, (desc, key, generation) in zip(buffers, records)
+                            }
+                        else:
+                            named_buffers = {
+                                b.name: self._domain_slice(ptrs[i], b.nbytes, chip_idx) for i, b in enumerate(buffers)
+                            }
+                        if host_mapping is not None:
+                            for backing in named_buffers.values():
+                                backing.shm = host_mapping
                         contexts[chip_idx] = ChipDomainContext(
                             name=name,
                             domain_rank=worker_to_rank[chip_idx],
@@ -12937,6 +12993,8 @@ class Worker:
                 for ctx in contexts.values():
                     for buf in ctx.buffers.values():
                         self._record_device_alloc(buf, domain_allocation_id=allocation_id)
+                        if buf._remote_ref is not None:
+                            self._mpi_native_slices_live.add(buf.identity)
             handle._allocation_pending = False  # noqa: SLF001 -- every member committed before publication
 
         published_handle = _run_with_owned_shared_memory(
@@ -13391,6 +13449,67 @@ class Worker:
                 mapping.close()
             handle._host_mappings.clear()
 
+    def _domain_slice(self, ptr: int, size: int, worker_id: int) -> Buffer:
+        identity = self._burn_buffer_identity()
+        return wrap_vmm_window(
+            ptr,
+            int(size),
+            bytes(identity.owner_instance_id),
+            int(identity.buffer_id),
+            f"L{self.level}",
+            generation=int(identity.generation),
+            owner_worker_id=worker_id,
+        )
+
+    @staticmethod
+    def _domain_slice_records(payload, specs, identities, *, remote: bool):
+        """Validate sizes and ownership before publishing any member's Buffer references."""
+        records = decode_domain_buffer_refs(payload)
+        if len(records) != len(specs):
+            raise RuntimeError("Global CommDomain commit returned incomplete Buffer references")
+        locators = set()
+        for (descriptor, reference_id, generation), spec in zip(records, specs):
+            if (
+                descriptor.backend_kind != BackendKind.REMOTE_SIDECAR
+                or descriptor.address_space != AddressSpace.DEVICE
+                or descriptor.access != AccessMode.READWRITE
+                or descriptor.owner_worker_path_id != 0
+                or descriptor.nbytes != spec.nbytes
+                or not any(descriptor.identity.owner_instance_id)
+                or not descriptor.identity.buffer_id
+                or descriptor.identity in identities
+                or bool(reference_id) != remote
+                or bool(generation) != remote
+                or (remote and (reference_id, generation) in locators)
+            ):
+                raise RuntimeError("Global CommDomain commit returned conflicting Buffer references")
+            identities.add(descriptor.identity)
+            locators.add((reference_id, generation))
+        return records
+
+    def _release_mpi_native_domain(self, chip_idx: int, request: SharedMemory) -> None:
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        buf = request.buf
+        assert buf is not None
+        try:
+            reply = self._global_domain_control(chip_idx, ControlName.RELEASE_CHIP_DOMAIN, request.name.encode("ascii"))
+        except (RuntimeError, OSError) as exc:
+            # Each release has a fresh L3-owned mapping. L2 publishes its
+            # outcome before replying, so a lost reply need not replay a free.
+            published = struct.unpack_from("<I", buf, _DOMAIN_RELEASE_STATUS_OFFSET)[0]
+            if published == _DOMAIN_RELEASE_STATUS_RECLAIMED:
+                return
+            if published == _DOMAIN_RELEASE_STATUS_RECLAIMED_MARKER_CLEANUP_FAILED:
+                raise CommMarkerCleanupError("L2 domain marker cleanup failed") from exc
+            raise
+        if reply == b"deferred":
+            raise CommTeardownDeferred("L2 domain is still in use")
+        if reply == b"markers":
+            raise CommMarkerCleanupError("L2 domain marker cleanup failed")
+        if reply or struct.unpack_from("<I", buf, _DOMAIN_RELEASE_STATUS_OFFSET)[0] != _DOMAIN_RELEASE_STATUS_RECLAIMED:
+            raise RuntimeError("L2 domain release unconfirmed")
+
     def _dispatch_control_domain(
         self,
         *,
@@ -13399,13 +13518,11 @@ class Worker:
         reply_shms: dict[int, SharedMemory] | None,
         op: str,
         allocation_id: int,
-    ) -> None:
-        """Fan out CTRL_ALLOC_DOMAIN / CTRL_RELEASE_DOMAIN to all participating chips.
+    ) -> dict[int, bytes]:
+        """Enter every participating rank concurrently so the native collective can converge."""
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
 
-        Each chip's `_Worker.control_*` is a blocking per-mailbox call; we issue
-        them on separate threads so the L2-side file barrier can converge.
-        Joins all threads; raises on first error after all join.
-        """
+        references: dict[int, bytes] = {}
         dw = self._worker
         assert dw is not None
         errors: dict[int, BaseException] = {}
@@ -13414,7 +13531,18 @@ class Worker:
         def dispatch(chip_idx: int) -> None:
             try:
                 req_name = request_shms[chip_idx].name
-                if op == "alloc":
+                if self._is_remote_chip(chip_idx):
+                    if op == "alloc":
+                        assert reply_shms is not None
+                        payload = _MPI_DOMAIN_REQUEST.pack(
+                            self._owner_instance_id, req_name.encode("ascii"), reply_shms[chip_idx].name.encode("ascii")
+                        )
+                        references[chip_idx] = self._global_domain_control(
+                            chip_idx, ControlName.ALLOC_CHIP_DOMAIN, payload
+                        )
+                    else:
+                        self._release_mpi_native_domain(chip_idx, request_shms[chip_idx])
+                elif op == "alloc":
                     assert reply_shms is not None
                     dw.control_alloc_domain(chip_idx, req_name, reply_shms[chip_idx].name)
                 else:
@@ -13478,6 +13606,7 @@ class Worker:
                     ):
                         self._comm_domain_error = error
                 raise
+        return references
 
     @staticmethod
     def _global_domain_command_identity(command: GlobalDomainCommand) -> tuple[Any, ...]:
@@ -13851,16 +13980,7 @@ class Worker:
                 for buffer in command.buffers:
                     base = int(local_base) + offset
                     buffer_bases[buffer.name] = base
-                    identity = self._burn_buffer_identity()
-                    domain_buffers[buffer.name] = wrap_vmm_window(
-                        base,
-                        int(buffer.nbytes),
-                        bytes(identity.owner_instance_id),
-                        int(identity.buffer_id),
-                        f"L{self.level}",
-                        generation=int(identity.generation),
-                        owner_worker_id=int(member.local_worker_id),
-                    )
+                    domain_buffers[buffer.name] = self._domain_slice(base, buffer.nbytes, member.local_worker_id)
                     offset += buffer.nbytes
                 state.contexts[member.local_worker_id] = ChipDomainContext(
                     name=command.name,
@@ -14171,36 +14291,16 @@ class Worker:
         result = {member.domain_rank: {} for member in command.members}
         identities = set()
         for node in involved_nodes:
-            records = decode_domain_buffer_refs(
-                self._global_domain_control(node, ControlName.ALLOC_DOMAIN, encode_domain_command(command))
-            )
+            payload = self._global_domain_control(node, ControlName.ALLOC_DOMAIN, encode_domain_command(command))
             expected = [
                 (member, spec)
                 for member in command.members
                 if member.node_worker_id == node
                 for spec in command.buffers
             ]
-            if len(records) != len(expected):
-                raise RuntimeError("Global CommDomain commit returned incomplete Buffer references")
             remote = node in self._remote_like_worker_ids()
-            locators = set()
+            records = self._domain_slice_records(payload, [spec for _, spec in expected], identities, remote=remote)
             for (descriptor, reference_id, generation), (member, spec) in zip(records, expected):
-                if (
-                    descriptor.backend_kind != BackendKind.REMOTE_SIDECAR
-                    or descriptor.address_space != AddressSpace.DEVICE
-                    or descriptor.access != AccessMode.READWRITE
-                    or descriptor.owner_worker_path_id != 0
-                    or descriptor.nbytes != spec.nbytes
-                    or not any(descriptor.identity.owner_instance_id)
-                    or not descriptor.identity.buffer_id
-                    or descriptor.identity in identities
-                    or bool(reference_id) != remote
-                    or bool(generation) != remote
-                    or (remote and (reference_id, generation) in locators)
-                ):
-                    raise RuntimeError("Global CommDomain commit returned conflicting Buffer references")
-                identities.add(descriptor.identity)
-                locators.add((reference_id, generation))
                 if self.level == 3 and not remote:
                     backing = self._child_alloc.get(descriptor.identity)
                     if backing is None or buffer_reference(backing).to_descriptor() != descriptor:
@@ -14832,6 +14932,10 @@ class Worker:
         # Which identities each CommDomain allocation minted, so its release revokes them together.
         self._domain_members: dict[_DomainAllocationKey, set[CanonicalIdentity]] = {}
         self._mpi_device_allocations: set[CanonicalIdentity] = set()
+        # Local MPI domain slices allow bounded copies but never independent free/export.
+        self._mpi_native_slices_live: set[CanonicalIdentity] = set()
+        self._mpi_native_contexts: dict[CommDomainRef, tuple[int, int]] = {}
+        self._mpi_base_comm = 0
         self._pending_device_frees: dict[CanonicalIdentity, Buffer] = {}
         self._unpublished_mpi_allocations: dict[int, set[tuple[int, int]]] = {}
         # Each L2 issues increasing buffer IDs within its session. None fences
@@ -15008,6 +15112,7 @@ class Worker:
                             self._drop_device_alloc(identity)
         with self._child_prov_lock:
             for identity in self._domain_members.pop(allocation_id, set()):
+                self._mpi_native_slices_live.discard(identity)
                 self._drop_device_alloc(identity)
 
     def _require_freeable(self, handle: Buffer, *, api: str) -> Buffer:
@@ -15110,7 +15215,7 @@ class Worker:
             BufferCapability.COPY_FROM,
         ):
             raise ValueError(f"Worker.{api}: use Buffer.shm.buf for CPU copies of Host-source domain buffers")
-        if identity in self._mpi_device_allocations:
+        if identity in self._mpi_device_allocations or identity in self._mpi_native_slices_live:
             granted = {BufferCapability.COPY_TO, BufferCapability.COPY_FROM}
         else:
             kind, _profile = select_adapter(
@@ -15168,8 +15273,53 @@ class Worker:
             for index in range(args.tensor_count())
         )
 
+    def _mpi_native_domain_control(self, command, payload, register, revoke) -> bytes:
+        """Serve a co-located L3's native collective. Only the L3 owns control mappings."""
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        chip = self._chip_worker
+        if self.level != 2 or chip is None:
+            raise RuntimeError("native communication requires a ready L2")
+        if command == ControlName.INIT_CHIP_COMM:
+            self._mpi_base_comm = _init_native_comm(chip, payload.decode("ascii"))
+            return b""
+        if command == ControlName.ALLOC_CHIP_DOMAIN:
+            owner, request, reply = _MPI_DOMAIN_REQUEST.unpack(payload)
+            allocation, rank, ctx, slices = _allocate_native_windows(
+                chip, _read_shm_name(request, 0), _read_shm_name(reply, 0), self._mpi_base_comm
+            )
+            ref = CommDomainRef(owner, allocation, 1)
+            self._mpi_native_contexts[ref] = (rank, ctx)
+            backings = tuple(self._domain_slice(ptr, size, 0) for ptr, size in slices)
+            with self._child_prov_lock:
+                for backing in backings:
+                    self._record_device_alloc(backing, domain_allocation_id=allocation)
+            return register(allocation, 1, backings, native=True)
+        if command != ControlName.RELEASE_CHIP_DOMAIN:
+            raise ValueError("unknown native domain command")
+
+        def retire(allocation):
+            # Stop resolving handles before issuing the native collective. A deferred
+            # release retries only the backend operation, never the previous grant.
+            revoke(allocation, 1)
+            self._drop_domain_allocs(allocation)
+            for ref in tuple(self._mpi_native_contexts):
+                if ref.domain_id == allocation:
+                    del self._mpi_native_contexts[ref]
+
+        try:
+            _, marker_error = _release_native_windows(chip, payload.decode("ascii"), self._mpi_base_comm, revoke=retire)
+        except CommTeardownDeferred:
+            return b"deferred"
+        return b"markers" if marker_error is not None else b""
+
     def _resolve_domain_context_scalar(self, binding, node_worker_id: int) -> int:
         ref = CommDomainRef(binding.owner_instance_id, binding.domain_id, binding.generation)
+        native = self._mpi_native_contexts.get(ref)
+        if native is not None:
+            if native[0] != binding.domain_rank:
+                raise ValueError("domain context rank does not belong to this L2 session")
+            return native[1]
         state = self._global_node_domain_for_ref(ref)
         if (
             self.level != 2
@@ -15377,6 +15527,7 @@ class Worker:
             self._source_attachments.clear()
             self._domain_members.clear()
             self._mpi_device_allocations.clear()
+            self._mpi_native_slices_live.clear()
 
     def _check_chip_worker_id(self, worker_id: int) -> None:
         """Range-check ``worker_id`` against the L3-level chip mailbox set.
@@ -16257,9 +16408,9 @@ class Worker:
     ) -> None:
         """H2D: copy ``nbytes`` from ``src_offset`` in host ``src`` to ``dst_offset`` in device ``dst``.
 
-        ``src`` is a host ``Buffer``; the chip child resolves both handles through its
-        ``ImportRegistry`` and reads the host backing directly. At L2 the chip worker shares this
-        process, so a torch tensor or any writable buffer works too.
+        ``src`` is a host ``Buffer``. Mailbox reads the mapped backing directly.
+        Direct MPI pins the backing and sends chunks of up to 1 MiB to the owning chip.
+        At L2 the in-process chip worker also accepts a torch tensor or a writable buffer.
 
         ``nbytes`` defaults to the rest of the host side after ``src_offset``, so a plain
         ``copy_to(dst, src)`` still transfers the whole host backing. An offset names a range of the
@@ -16296,7 +16447,10 @@ class Worker:
                     registered = self._require_device_capability_locked(
                         dst.identity, BufferCapability.COPY_TO, nbytes, offset=dst_offset, api="copy_to"
                     )
-                if registered.identity in self._mpi_device_allocations:
+                if (
+                    registered.identity in self._mpi_device_allocations
+                    or registered.identity in self._mpi_native_slices_live
+                ):
                     assert host is not None
                     self._copy_mpi_device_buffer(registered, host, src_offset, dst_offset, nbytes, to_device=True)
                 elif self.level == 2:
@@ -16331,9 +16485,9 @@ class Worker:
     ) -> None:
         """D2H: copy ``nbytes`` from ``src_offset`` in device ``src`` to ``dst_offset`` in host ``dst``.
 
-        ``dst`` is a host ``Buffer``; the chip child resolves both handles through its
-        ``ImportRegistry`` and writes the host backing directly. At L2 the chip worker shares this
-        process, so a torch tensor or any writable buffer works too.
+        ``dst`` is a host ``Buffer``. Mailbox writes the mapped backing directly.
+        Direct MPI pins the backing and copies replies of up to 1 MiB into it.
+        At L2 the in-process chip worker also accepts a torch tensor or a writable buffer.
 
         ``nbytes`` defaults to the rest of the host side after ``dst_offset``, so a plain
         ``copy_from(dst, src)`` still transfers a whole host backing's worth.
@@ -16368,7 +16522,10 @@ class Worker:
                     registered = self._require_device_capability_locked(
                         src.identity, BufferCapability.COPY_FROM, nbytes, offset=src_offset, api="copy_from"
                     )
-                if registered.identity in self._mpi_device_allocations:
+                if (
+                    registered.identity in self._mpi_device_allocations
+                    or registered.identity in self._mpi_native_slices_live
+                ):
                     assert host is not None
                     self._copy_mpi_device_buffer(registered, host, dst_offset, src_offset, nbytes, to_device=False)
                 elif self.level == 2:

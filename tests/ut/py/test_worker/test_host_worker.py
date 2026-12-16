@@ -6525,6 +6525,52 @@ class TestRunHandle:
         assert worker_close._cleanup_journal.drive_kinds({"domain-marker-cleanup"}) is None
         assert calls == {0: 2, 1: 2}
 
+    @pytest.mark.parametrize("outcome", ["reclaimed", "markers", "unconfirmed"])
+    def test_native_mpi_release_lost_reply_uses_published_outcome_without_replaying(self, outcome):
+        worker = Worker(level=3, num_sub_workers=0)
+        worker._mpi_direct_worker_ids = [0]
+        calls = []
+
+        def release(_comm, allocation, _size, _rank):
+            calls.append(allocation)
+            if outcome == "markers":
+                raise CommMarkerCleanupError("marker cleanup failed")
+            if outcome == "unconfirmed":
+                raise RuntimeError("backend failed")
+
+        def control(_worker_id, _command, payload, **_kwargs):
+            chip = SimpleNamespace(comm_release_domain_windows=release)
+            with contextlib.suppress(RuntimeError):
+                worker_mod._release_native_windows(chip, payload.decode(), 1)
+            raise RuntimeError("lost MPI reply")
+
+        worker._worker = cast(Any, SimpleNamespace(remote_domain_control=control))
+        handle = worker_mod.CommDomainHandle(
+            name="mpi-release",
+            workers=(0,),
+            contexts={},
+            allocation_id=7,
+            _domain_size=1,
+            _domain_ranks={0: 0},
+            _release_fn=lambda _released: None,
+        )
+        worker._live_domains[handle.name] = handle
+        if outcome == "reclaimed":
+            worker._free_domain_without_active_uses(handle)
+            worker._check_domain_allocation_admission()
+            assert worker._ordered_cleanup_error is None
+        elif outcome == "markers":
+            with pytest.raises(worker_mod._DomainReleaseMarkerCleanupError):
+                worker._free_domain_without_active_uses(handle)
+        else:
+            with pytest.raises(RuntimeError, match="lost MPI reply"):
+                worker._free_domain_without_active_uses(handle)
+            with pytest.raises(worker_mod._DomainAdmissionStopped):
+                worker._check_domain_allocation_admission()
+        assert handle.freed == (outcome != "unconfirmed")
+        worker._cleanup_journal.drive_kinds({"domain-retirement"})
+        assert calls == [7]
+
     def test_domain_release_mixed_marker_cleanup_and_unconfirmed_or_missing_reply_stays_unfreed(self):
         for case in ("unconfirmed", "missing_reply"):
             worker = Worker(level=3, num_sub_workers=0)

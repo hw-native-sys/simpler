@@ -694,7 +694,11 @@ class Orchestrator:
         ``window_size`` must be a multiple of 64 covering their sum.
         No implicit padding is inserted.
         ``workers`` is the legacy L3 spelling; it cannot be combined with ``members``.
-        Retained domains survive successful runs until explicit release or Worker.close().
+        Temporary domains retire after the creating Run drains. Retained domains
+        survive successful runs until explicit release or Worker.close(). On an
+        L3 with Direct MPI, use domain.request() around Runs that use a retained
+        Fabric domain. A3 Host windows and RDMA workspaces use the local native
+        communicator and require all members to reside on the L3 host.
         Domains provide synchronous mapped-window communication by default.
         On A5, workspace_engines accepts names from sdma/urma/rdma/ccu, or a mapping
         from those names to SdmaConfig/UrmaConfig/RdmaConfig/CcuConfig. Name sequences use

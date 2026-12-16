@@ -22,7 +22,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
-from simpler.buffer import AddressSpace, wrap_vmm_window
+from simpler.buffer import AddressSpace, buffer_reference, wrap_vmm_window
 from simpler.comm_domain import DomainConfig, HostBufferMapping
 from simpler.task_interface import CommDomainHandle
 from simpler.worker import Worker
@@ -121,6 +121,27 @@ def test_host_domain_capability_before_backend(platform, runtime, engines, accep
     else:
         with pytest.raises(ValueError, match="Host-source"):
             call()
+
+
+def test_mpi_slice_close_preserves_sibling_host_mapping(native_host_memory):
+    owner = native_host_memory()
+    mapping = HostBufferMapping(owner.name, owner.size)
+    domain = CommDomainHandle(name="host", _release_fn=lambda _: mapping.close(), memory_source=AddressSpace.HOST)
+    domain._host_mappings.append(mapping)
+    first, sibling = (
+        buffer_reference(wrap_vmm_window(0x100000 + i * 64, 64, b"hosttest", i + 1, "L3", owner_worker_id=0))
+        for i in range(2)
+    )
+    first.shm = sibling.shm = mapping
+    try:
+        with pytest.raises(ValueError, match="domain.release"):
+            first.close()
+        assert not first.closed and sibling.shm.buf is not None
+        sibling.shm.buf[64] = 42
+        assert owner.buf[64] == 42
+    finally:
+        domain.release()
+    assert domain.released and mapping.buf is None
 
 
 def test_cpu_window_exports_prevent_domain_release(native_host_memory):

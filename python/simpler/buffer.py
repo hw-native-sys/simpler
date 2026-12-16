@@ -52,6 +52,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
 
 from ._host_exports import HostSharedMemory
 from ._shared_memory import SharedMemoryAttachment
+from .comm_domain import HostBufferMapping
 from .comm_endpoints import (
     DEVICE_AICORE,
     DEVICE_AICPU,
@@ -526,7 +527,7 @@ class Buffer:
         A failed unregister retains the sealed backing for cleanup retry. A busy
         refusal leaves healthy storage available; close is not a device fence.
         """
-        if self.backend_kind == BackendKind.VMM_WINDOW and self.shm is not None:
+        if isinstance(self.shm, HostBufferMapping):
             raise ValueError("Host domain buffers borrow shared memory; use domain.release()")
         registration = self._mapping_registration
         admission = contextlib.nullcontext()

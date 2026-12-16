@@ -1180,8 +1180,8 @@ class ChipDomainContext:
     device_ctx: int
     local_window_base: int
     actual_window_size: int
-    # Each named window slice as a device ``VMM_WINDOW`` Buffer owned by this chip. Name a task
-    # arg with ``buffers[name].tensor(shapes, dtype)`` and dispatch it only to this chip (``domain_rank``).
+    # Named slices for this chip only. The controller sees a Host mapping, a mailbox
+    # VMM_WINDOW descriptor or an MPI REMOTE_SIDECAR reference to a chip-owned window.
     buffers: dict[str, Buffer]
 
 

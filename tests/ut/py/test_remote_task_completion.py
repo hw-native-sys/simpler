@@ -86,7 +86,7 @@ def test_task_completed_runs_after_drain_before_completion(monkeypatch, failure)
     ]
 
 
-@pytest.mark.parametrize("fatal, protected", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("fatal, protected", [(False, None), (True, None), (True, "export"), (True, "native")])
 def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal, protected):
     digest = bytes.fromhex("ab" * 32)
     frames = iter(
@@ -98,7 +98,12 @@ def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal, protected):
     )
     received = []
     replies = []
-    worker = Mock(level=2, _global_node_domains={}, _buffer_exports={1: object()} if protected else {})
+    worker = Mock(
+        level=2,
+        _global_node_domains={},
+        _mpi_native_contexts={1: object()} if protected == "native" else {},
+        _buffer_exports={1: object()} if protected == "export" else {},
+    )
     if fatal:
         worker.run.side_effect = RuntimeError("device execution failed")
 
@@ -552,6 +557,7 @@ def test_failed_front_retires_native_successor_before_closing_worker(
     worker = Mock(
         level=2,
         _global_node_domains={1: Mock()} if protected else {},
+        _mpi_native_contexts={},
         _buffer_exports={},
         _chip_worker=Mock(_run_slot_grant=3, _admissible_run_resource_sets=3),
     )

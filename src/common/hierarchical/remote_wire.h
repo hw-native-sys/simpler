@@ -110,6 +110,9 @@ enum class ControlName : uint32_t {
     LEASE_L2_DEVICE_BUFFER = 37,
     MPI_SUB_CONTROL = 38,
     RETIRE_L3_DEVICE_EXPORT = 39,
+    INIT_CHIP_COMM = 40,
+    ALLOC_CHIP_DOMAIN = 41,
+    RELEASE_CHIP_DOMAIN = 42,
 };
 
 constexpr int32_t DEVICE_LEASE_RETRY = 3;

@@ -13,6 +13,18 @@ deferred completion under the `tensormap_and_ringbuffer` runtime.
 | [`Network1 SDMA peer fetch`](../../a2a3/tensormap_and_ringbuffer/sdma_network1/test_sdma_remote_l2.py) | a2a3 | One L3 dispatches to a local and a remote L2. Worker-provided SDMA fetches 64 KiB of peer Device-domain data in both directions; dependent consumers and domain release are checked. |
 | [`L4 local SDMA peer fetch`](../../a2a3/tensormap_and_ringbuffer/sdma_l4_local/test_sdma_l4_local.py) | a2a3 | One L4 coordinates two local L3s, each owning one L2. SDMA fetches 64 KiB of peer Device-domain data in both directions; dependent consumers and domain release are checked. |
 
+The isolated `sdma` partition includes [Direct MPI Host SDMA](test_a3_mpi_workspaces.py).
+It uses two local chips in reverse order and checks two runs on the same domain.
+A zero Host mapping capability on either chip skips the transfer.
+The [MPI RDMA example](../../../../examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo/test_rdma_async_completion_demo.py)
+requires one unique RoCE IPv4 address per chip and runs only by explicit selection.
+With Linux, matching MPICH and mpi4py, and two allocated A3 devices, run each case separately.
+
+```bash
+python -m pytest tests/st/worker/comm_domain/test_a3_mpi_workspaces.py --platform a2a3 --device "$TASK_DEVICE" --require-direct-mpi
+python -m pytest examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo/test_rdma_async_completion_demo.py::test_mpi_rdma --platform a2a3 --device "$TASK_DEVICE" --manual only --require-direct-mpi
+```
+
 The L4 local SDMA test is a `NODE` scene because all participants run on one
 Host. Its `sdma` marker selects the single-Host SDMA CI partition. It requires
 Fabric V2 handle export even on one Host. A native export rejection with

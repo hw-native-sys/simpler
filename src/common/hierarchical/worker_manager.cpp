@@ -2899,6 +2899,9 @@ std::vector<uint8_t> WorkerManager::control_remote_domain(
     }
     switch (control_name) {
     case remote_l3::ControlName::COMM_INIT:
+    case remote_l3::ControlName::INIT_CHIP_COMM:
+    case remote_l3::ControlName::ALLOC_CHIP_DOMAIN:
+    case remote_l3::ControlName::RELEASE_CHIP_DOMAIN:
     case remote_l3::ControlName::ALLOC_DOMAIN:
     case remote_l3::ControlName::RELEASE_DOMAIN:
     case remote_l3::ControlName::UNMAP_DOMAIN:

@@ -1165,6 +1165,8 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
         "node_count": len(siblings),
         "global_device_ranks": tuple(rank for _, _, rank in topology.device_members(spec)),
         "nested_mpi_chip": spec.level == 2 and spec.parent_rank != topology.controller_rank,
+        "local_mpi_chip": spec.level == 2
+        and topology.deployment_host(spec.rank) == topology.deployment_host(spec.parent_rank),
         "mpi_nested_python_subworkers": spec.level == 3
         and any(child.level == 0 for child in topology.children_of(spec.rank)),
         "mpi_worker_path": topology.worker_path(spec.rank),
