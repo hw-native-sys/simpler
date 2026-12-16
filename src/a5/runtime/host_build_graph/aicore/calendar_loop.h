@@ -1217,10 +1217,15 @@ static inline __aicore__ uint32_t percounter_bind_window(
         if (function == 0 || payload == nullptr) return i;
         if (function != previous_entry) percounter_preload_calendar_entry(function);
         previous_entry = function;
-        // Keep the first argument lines hot by prefetching them at START.
-        // The remaining calls can overlap their prefetch with discovery.
-        if (first_prefetch && i == 0) *first_prefetch = binding->prefetch_word;
-        else if (i != 0 || !arguments_prefetched) percounter_prefetch_arguments(payload, binding->prefetch_word);
+        // Startup windows (first_prefetch != nullptr) defer all argument
+        // prefetches until START so Replica-0 lines are not fetched before
+        // AICPU restores the execution image; ordinary windows overlap
+        // argument prefetch with discovery.
+        if (first_prefetch != nullptr) {
+            if (i == 0) *first_prefetch = binding->prefetch_word;
+        } else if (i != 0 || !arguments_prefetched) {
+            percounter_prefetch_arguments(payload, binding->prefetch_word);
+        }
         auto &call = calls[i];
         call.kernel = reinterpret_cast<PercounterKernelFunc>(function);
         call.arguments = reinterpret_cast<__gm__ int64_t *>(payload->args);
