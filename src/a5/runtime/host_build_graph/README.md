@@ -232,6 +232,12 @@ in order. A task that may defer uses its own sticky defer bit within
 the slot. The Host reserves a GM completion record for each block and role of
 a task that may defer.
 
+With zero completion capacity, the AICore leaves the reserved registration
+storage untouched and starts with registration disabled. Each lane still
+publishes its worker identity and control address for URMA and error reporting.
+The AICPU samples registration and settlement counts only when the calendar
+contains deferred work. Mixed calendars retain per-row registration checks.
+
 1. After the output barrier, an execution with no registered signal issues a
    DONE ADD in SoC SRAM. A barrier-only row publishes completion through its
    hardware barrier. The scheduler can take the DONE ADD path after observing

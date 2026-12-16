@@ -372,6 +372,32 @@ TEST_F(CalendarFinalizer, GraphPrepareErrorSettlesOnlyWhenInitialized) {
     }
 }
 
+TEST_F(CalendarFinalizer, SupervisorWaitsForRegistrationsOnlyOnDeferredCalendars) {
+    for (bool deferred : {false, true}) {
+        SCOPED_TRACE(deferred);
+        CalendarGraphMockImage sup{};
+        uint32_t progress_word = 0;
+        sup.init(6, 0, &progress_word);
+        sup.calendar.has_deferred_tasks = deferred;
+        // Poison the unused counters on the synchronous path to expose accidental polling.
+        sup.control.async_registered = 1;
+        runtime.set_worker_count(6);
+        runtime.publish_scheduler_bootstrap(
+            SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&sup.control),
+            reinterpret_cast<uint64_t>(&lifecycle)
+        );
+        uint32_t visits = 0;
+        const auto service = [&] {
+            ++visits;
+            if (visits == 64) progress_word = 6;
+            if (visits == 66) sup.control.async_settled = 1;
+            return false;
+        };
+        EXPECT_EQ(simpler::percounter::percounter_supervise(&runtime, SCHEDULER_TIMEOUT_CYCLES, 2, 1, service), 0);
+        EXPECT_EQ(visits, deferred ? 67U : 65U);
+    }
+}
+
 TEST_F(CalendarFinalizer, SupervisorLaneErrorAbortsPendingGraphGatesAndPreservesLaneError) {
     CalendarGraphMockImage sup{};
     uint32_t progress_word = 0;

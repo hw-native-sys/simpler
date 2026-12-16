@@ -13,6 +13,8 @@ import json
 import pytest
 import torch
 
+from simpler_setup.tools.hbg.task_id import Space, TaskId
+
 from .helpers import CONDITION_LIMIT, Case, CounterRunner, Scenario, error_log_cursor, failure_evidence, l3_case
 
 pytestmark = [
@@ -60,7 +62,10 @@ def test_capacity_overflow_is_not_success(st_platform, st_device_ids, tmp_path, 
             raw = json.loads(captures[0].read_text())
             assert raw["metadata"]["scheduler_model"] == "calendar"
             events = raw["calendar_task_events"]
-            assert any(row["kind"] == "sync_all_received" for row in events["boundary_records"])
+            # The first Graph starts in phase zero, before any SyncAll boundary.
+            assert raw["metadata"]["collection"]["execution_end"]["status"] == -102  # ASYNC_WAIT_OVERFLOW
+            ended = [TaskId(int(row["task_id"])) for row in events["records"] if row["kind"] == "kernel_end"]
+            assert ended and all(task.space() is Space.SUB_TASK and task.parent_id() == 0 for task in ended)
             assert not events["dropped"] and not events["unmatched_deferred_updates"]
             assert not torch.count_nonzero(runner.records[runner.slots : runner.slots + instances, 0])
             assert not torch.count_nonzero(runner.records[-instances:, 0]), "overflow released a Graph successor"

@@ -253,12 +253,13 @@ inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg, uint64_t
     return (percounter_soc_sram_read(*cfg.lifecycle_notify) & AICORE_LIFECYCLE_EXIT_BIT) != 0;
 }
 
-inline __aicore__ __gm__ pto2::resident::AsyncGroupData *percounter_init_async_record(
-    __gm__ PercounterControl *control, int block_idx, uint64_t group_offset, uint64_t entries_offset,
-    uint64_t run_epoch, uint32_t cluster_count
-) {
+inline __aicore__ uint64_t percounter_init_async_record(LaneConfig &cfg, int block_idx, uint64_t run_epoch) {
     using pto2::resident::AsyncGroupData;
+    auto *control = cfg.control;
     const uint64_t lane = static_cast<uint64_t>(block_idx);
+    const uint64_t group_offset = control->async_groups_offset + lane * sizeof(AsyncGroupData);
+    const uint64_t entries_offset =
+        control->async_entries_offset + lane * PERCOUNTER_ASYNC_CAPACITY * sizeof(DeferredCompletionEntry);
     auto *record = scheduler_state_at<AsyncGroupData>(control, group_offset);
     record->run_epoch = run_epoch;
     record->task_ref = 0;
@@ -275,12 +276,15 @@ inline __aicore__ __gm__ pto2::resident::AsyncGroupData *percounter_init_async_r
     record->reservation_written = 0;
     record->state = pto2::resident::AsyncPublicationState::OPEN;
     record->sdma_guards_offset = control->sdma_guards_offset;
-    record->sdma_guard_count = cluster_count;
+    record->sdma_guard_count = cfg.cluster_count;
     record->entries_offset = entries_offset;
     for (uint64_t offset = 0; offset < sizeof(AsyncGroupData); offset += 64)
         dcci(reinterpret_cast<__gm__ uint8_t *>(record) + offset, SINGLE_CACHE_LINE, CACHELINE_OUT);
     dsb((mem_dsb_t)0);
-    return record;
+    cfg.async_group = record;
+    cfg.async_entries = scheduler_state_at<DeferredCompletionEntry>(control, entries_offset);
+    cfg.async_completions = scheduler_state_at<PercounterAsyncCompletion>(control, control->async_completions_offset);
+    return group_offset;
 }
 
 struct CalendarKernelCall {
@@ -290,14 +294,8 @@ struct CalendarKernelCall {
 };
 
 struct PercounterLaneBinding {
-    __gm__ pto2::resident::AsyncGroupData *group;
-    uint64_t group_offset;
-    uint64_t entries_offset;
-    uint64_t run_epoch;
     __gm__ TaskTimingRecord *task_timing_slots;
     __gm__ PercounterCounter *counters;
-    __gm__ PercounterAsyncCompletion *async_completions;
-    uint64_t async_completion_capacity;
     uint64_t task_count;
     uint64_t image_bytes;
     uint64_t calendar_offset;
@@ -335,29 +333,14 @@ percounter_warm_calendar_metadata(__gm__ PercounterControl *control, int block_i
 }
 
 inline __aicore__ PercounterLaneBinding
-percounter_prepare_lane_binding(__gm__ PercounterControl *control, int block_idx, uint32_t cluster_count) {
-    const uint64_t worker = static_cast<uint64_t>(block_idx);
-    const uint64_t group_offset = control->async_groups_offset + worker * sizeof(pto2::resident::AsyncGroupData);
-    const uint64_t entries_offset =
-        control->async_entries_offset + worker * PERCOUNTER_ASYNC_CAPACITY * sizeof(DeferredCompletionEntry);
-    const uint64_t run_epoch = control->async_run_epoch;
+percounter_prepare_lane_binding(__gm__ PercounterControl *control, int block_idx) {
     // The host owns these fields. AICPU publishes topology and endpoints at START.
     PercounterLaneBinding binding{};
-    if (control->async_groups_offset >= sizeof(PercounterControl)) {
-        binding.group =
-            percounter_init_async_record(control, block_idx, group_offset, entries_offset, run_epoch, cluster_count);
-    }
-    binding.group_offset = group_offset;
-    binding.entries_offset = entries_offset;
-    binding.run_epoch = run_epoch;
     const uint64_t timing_offset = control->task_timing_offset;
     if (timing_offset != 0)
         binding.task_timing_slots =
             scheduler_state_at<TaskTimingRecord>(control, timing_offset) + block_idx * NUM_TASK_TIMING_SLOTS;
     binding.counters = scheduler_state_at<PercounterCounter>(control, control->counters_offset);
-    binding.async_completions =
-        scheduler_state_at<PercounterAsyncCompletion>(control, control->async_completions_offset);
-    binding.async_completion_capacity = control->async_completion_capacity;
     binding.task_count = control->task_count;
     binding.image_bytes = control->image_bytes;
     binding.calendar_offset = control->calendar_offset;
@@ -668,10 +651,6 @@ inline __aicore__ void percounter_prepare_lane_context(
     cfg.task_timing_slots = binding.task_timing_slots;
     cfg.counters = binding.counters;
     cfg.task_count = binding.task_count;
-    cfg.async_group = binding.group;
-    cfg.async_entries = scheduler_state_at<DeferredCompletionEntry>(control, binding.entries_offset);
-    cfg.async_completions = binding.async_completions;
-    cfg.async_completion_capacity = binding.async_completion_capacity;
     cfg.cluster_index = coordinate.cluster_index;
     cfg.cluster_lane = coordinate.cluster_lane;
     cfg.cluster_count = static_cast<uint32_t>(cluster_count);
@@ -684,16 +663,23 @@ inline __aicore__ void percounter_prepare_lane_context(
 #endif
     }
 
+    // The Host reserves group storage even for synchronous calendars. Only
+    // calendars with completion capacity can register a deferred operation.
+    const uint64_t run_epoch = control->async_run_epoch;
+    cfg.async_completion_capacity = control->async_completion_capacity;
+    cfg.defer_enabled = cfg.async_completion_capacity != 0 && control->async_groups_offset >= sizeof(PercounterControl);
+    const uint64_t group_offset = cfg.defer_enabled ? percounter_init_async_record(cfg, block_idx, run_epoch) : 0;
+
     // Lane setup precedes the first calendar range.
     dsb((mem_dsb_t)0);
     cfg.bind_ssbuf(percounter_ssbuf_region(platform_ssbuf_hardware_base_address()));
     auto *context = cfg.lane_context;
     context->global.sub_block_id = cfg.cluster_lane == 2 ? 1 : 0;
-    context->global.async_present = 1;
+    context->global.async_present = cfg.defer_enabled;
     context->global.async_image_address = reinterpret_cast<uint64_t>(control);
     context->global.async_image_bytes = binding.image_bytes;
-    context->global.async_run_epoch = binding.run_epoch;
-    context->global.async_group_offset = binding.group_offset;
+    context->global.async_run_epoch = run_epoch;
+    context->global.async_group_offset = group_offset;
     context->global.async_group_index = static_cast<uint32_t>(block_idx);
     context->global.async_output_capture_refused = 0;
     percounter_ssbuf_store_field(&context->async_touched, uint32_t{0});
@@ -977,8 +963,7 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
     PercounterLaneBinding binding{};
     if (valid_control) {
         percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(control));
-        if constexpr (!Empty)
-            binding = percounter_prepare_lane_binding(control, block_idx, static_cast<uint32_t>(clusters));
+        if constexpr (!Empty) binding = percounter_prepare_lane_binding(control, block_idx);
 
         if constexpr (early) {
             SchedulerClusterCoordinate coordinate{-1, -1};
@@ -1026,7 +1011,6 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
             percounter_prefetch_arguments(
                 reinterpret_cast<__gm__ DispatchPayload *>(window.calls[0].arguments), window.first_prefetch
             );
-            percounter_ssbuf_store_field(&cfg.lane_context->global.async_present, uint32_t{0});
             if (percounter_issue_window(cfg, window.calls, window.count, true, CalendarBarrierKind::None)) {
                 const auto &lane = *window.lane;
                 percounter_calendar_wait_exit(
