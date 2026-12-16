@@ -68,6 +68,8 @@ class Binding:
     stages: dict = field(default_factory=dict)
     runs: list = field(default_factory=list)
     outputs: dict = field(default_factory=dict)
+    reservations: dict = field(default_factory=dict)
+    native_codegen: dict = field(default_factory=dict)
     capture_prefix: str = ""
     stage_offsets: dict = field(default_factory=lambda: dict(OFFSETS))
 

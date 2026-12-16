@@ -149,6 +149,7 @@ struct DeviceRunner::ActiveRun {
     std::vector<std::thread> threads;
     std::unique_ptr<wse::BarrierTrace> trace;
     std::unique_ptr<wse::GroupRun> groups;
+    std::unique_ptr<wse::CounterRun> counters;
     void join() noexcept {
         for (auto &thread : threads)
             if (thread.joinable()) thread.join();
@@ -158,10 +159,14 @@ struct DeviceRunner::ActiveRun {
 void DeviceRunner::bind_group_memory(int32_t id) {
     if (active_run_) throw std::logic_error("cannot rebind WSE group memory during a live run");
     group_service_.reset();
+    counter_service_.reset();
     sram_.bind_group_memory(id);
     const auto group = sram_.device_group();
     group_service_ = std::make_unique<wse::GroupService>(
         group ? group->directory : "", group ? group->devices : std::vector<int32_t>{id}, sram_.core_count(), id
+    );
+    counter_service_ = std::make_unique<wse::CounterService>(
+        group ? group->directory : "", group ? group->devices : std::vector<int32_t>{id}, id
     );
 }
 DeviceRunner::DeviceRunner() = default;
@@ -346,12 +351,25 @@ int DeviceRunner::prepare_execution(
         }
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    try {
+        run->counters = counter_service_->prepare(*descriptor, native, trace_port);
+        if (run->counters) run->counters->await_ready();
+    } catch (const std::exception &error) {
+        LOG_ERROR("WSE counter admission rejected: %s", error.what());
+        if (config.output_prefix[0]) {
+            std::filesystem::create_directories(config.output_prefix);
+            std::ofstream(std::filesystem::path(config.output_prefix) / "wse_counter_error.txt")
+                << error.what() << "\n";
+        }
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    const auto counter_port = run->counters ? counter_service_->port() : wse::CounterPort{};
     const auto group_port = run->groups ? run->groups->port() : wse::GroupPort{};
     char error[512]{};
     run->state = create_run_(
         descriptor, prepared->num_aicore / WSE_PE_PER_CORE, regions.data(), regions.size(), allocations.data(),
         allocations.size(), &binding, config.enable_chip_swimlane, error, sizeof(error), ports.data(),
-        global_windows.data(), global_windows.size(), &group_port, &trace_port
+        global_windows.data(), global_windows.size(), &group_port, &trace_port, &counter_port
     );
     if (!run->state) {
         if (config.output_prefix[0]) {
@@ -603,9 +621,11 @@ void DeviceRunner::unload_executor() {
     aicore_so_path_.clear();
 }
 int DeviceRunner::finalize() {
+    if (counter_service_) counter_service_->abort("WSE device context is closing");
     if (active_run_ && active_run_->groups) active_run_->groups->abort("WSE device context is closing");
     cleanup_run();
     group_service_.reset();
+    counter_service_.reset();
     if (device_id_ == -1 && aicore_so_handle_ == nullptr) return 0;
     release_callable_state();
 

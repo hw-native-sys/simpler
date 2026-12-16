@@ -25,6 +25,8 @@ struct TaskRecord {
     SyncCondition *predecessors;
     TaskRecord *next_control;
     uint32_t blocks, has_predicate, predecessor_count;
+    uint32_t counter_count;
+    uint32_t *counters;
     SchedulerDispatchPredicate predicate;
 };
 struct Work {

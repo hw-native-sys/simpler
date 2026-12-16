@@ -226,9 +226,13 @@ class Binding:
         return result
 
 
-def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids=(0, 1, 2, 3), resident=None):  # noqa: PLR0912 -- source deployment order is retained.
+def prepare(  # noqa: PLR0912, PLR0915 -- source deployment order is retained.
+    worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids=(0, 1, 2, 3), resident=None, reservations=None
+):
     memories = require_die(worker, device_ids)
     cap = inputs.get("capacity")
+    if cap is None and resident is not None:
+        cap = resident.get("capacity")
     standalone = cap is None
     if standalone:
         cap = 8 * ((max(1, max(len(q) for q, _ in inputs["shards"])) + 7) // 8)  # noqa: PLW3301 -- original capacity formula.
@@ -236,6 +240,17 @@ def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids
     seed = inputs["options"].get("seed", 41112)
     offsets, sizes, total = layout(cap)
     placement = balanced_expert_placement(device_ids, remapped=inputs["options"].get("remapped", False))
+    if reservations is not None:
+        reservations.check_devices(device_ids)
+        if sram_offset or global_offset != 0x100000:
+            raise ValueError("reserved preparation owns its SRAM and GM offsets")
+        sram_offset = reservations.reserve(
+            "ffn",
+            frame_bytes(cap),
+            tuple((child, core) for child, core, _ in placement),
+            reason="original FFN zero-initializes the full frame; expert inputs/counts need transfer staging",
+        )
+        global_offset = reservations.global_offset
     arenas, metadata, records = [], [], []
     fields = {name: [] for name in offsets}
     for rank, (child, core, device) in enumerate(placement):
@@ -368,7 +383,7 @@ def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids
     counts = tensor_transfer.prepare(worker, count_edges, memories, global_offset=cursor, device_ids=device_ids)
     for metadata_endpoint, record in zip(metadata, records, strict=True):
         _upload(worker, metadata_endpoint, struct.pack("<" + "Q" * len(record), *record))
-    return Binding(
+    result = Binding(
         cap,
         tuple(device_ids),
         tuple(arenas),
@@ -385,6 +400,10 @@ def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids
         keep,
         counts.next_global_offset,
     )
+    if reservations is None:
+        return result
+    outputs = result.resident_outputs()
+    return reservations.finish(result, outputs)
 
 
 def _upload(worker, endpoint, payload):

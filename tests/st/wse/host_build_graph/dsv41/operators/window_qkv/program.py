@@ -41,7 +41,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None, wq_b_compensa
     )
     return {
         mode: ChipCallable.build(
-            signature=[D.INOUT] * (2 * count) + [D.IN, D.INOUT] + [D.SCALAR] * 3,
+            signature=[D.INOUT] * (2 * count) + [D.IN, D.INOUT] + [D.SCALAR] * 4,
             func_name="aicpu_orchestration_entry",
             config_name="aicpu_orchestration_config",
             binary=orchestration,

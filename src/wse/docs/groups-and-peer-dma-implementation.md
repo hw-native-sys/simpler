@@ -83,10 +83,15 @@ sidecars remain diagnostic-only. Closing a device drains its active run before
 releasing the service. Rebinding uses the current device-group mapping. Ordinary
 workloads do not allocate collective storage or inherit its 32-device mask limit.
 
-The current single-collective-task admission constraint is intentional. It rejects
-known calendar serialization rather than silently moving a barrier to a new kernel.
-Arbitrary interleaved overlapping collective tasks require additional scheduling
-proof and are not claimed by this implementation.
+A Device submission may contain several Group-bearing tasks. Each launch captures
+the current declaration indices; the immutable image stores their ordered member
+tables. Cooperating tasks share a declaration and a single physical barrier epoch.
+A task ID identifies evidence and bindings, not an exclusive Group allocation.
+Later declarations can reuse an ID after prior members depart. No task-count or
+DAG conflict admission rule serializes otherwise independent kernels. The eight
+physical slots, Device scope, member validation, cancellation and cleanup remain
+unchanged. Each PE's remaining bindings distinguish a future task using the same
+declaration from a permanently departed member.
 
 ## Closed checks and reproduction
 

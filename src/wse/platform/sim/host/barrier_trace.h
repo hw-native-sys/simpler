@@ -66,9 +66,15 @@ public:
     const char *filename() const noexcept { return filename_.c_str(); }
     BarrierTracePort port() noexcept {
         if (!file_) return {};
-        return {this, [](void *context, const BarrierRecord *record, const char *error) noexcept {
-                    static_cast<BarrierTrace *>(context)->write(*record, error);
-                }};
+        return {
+            this,
+            [](void *context, const BarrierRecord *record, const char *error) noexcept {
+                static_cast<BarrierTrace *>(context)->write(*record, error);
+            },
+            [](void *context, const CounterRecord *record, const char *error) noexcept {
+                static_cast<BarrierTrace *>(context)->write_counter(*record, error);
+            }
+        };
     }
 
 private:
@@ -133,6 +139,42 @@ private:
             }
         } catch (...) {
             std::fprintf(stderr, "WSE barrier trace unavailable\n");
+        }
+    }
+    void write_counter(const CounterRecord &r, const char *error) noexcept {
+        try {
+            std::lock_guard lock(mutex_);
+            if (!file_) return;
+            const char *phase = r.phase == CounterEventPhase::ARRIVE  ? "arrive" :
+                                r.phase == CounterEventPhase::WAIT    ? "wait" :
+                                r.phase == CounterEventPhase::RELEASE ? "release" :
+                                                                        "abort";
+            std::fprintf(
+                file_, "{\"record\":\"event\",\"seq\":%llu,\"kind\":\"counter\",\"phase\":\"%s\"",
+                static_cast<unsigned long long>(sequence_++), phase
+            );
+            identity();
+            std::fprintf(
+                file_,
+                ",\"monotonic_ns\":%llu,\"task_id\":%llu,\"block_idx\":%u,\"core_id\":%u,\"pe_id\":%u,\"counter_key\":%"
+                "llu,\"counter_generation\":%llu,\"value\":%llu,\"threshold\":%llu",
+                static_cast<unsigned long long>(r.monotonic_ns), static_cast<unsigned long long>(r.endpoint.task),
+                r.endpoint.block, r.endpoint.core, r.endpoint.pe, static_cast<unsigned long long>(r.key),
+                static_cast<unsigned long long>(r.generation), static_cast<unsigned long long>(r.value),
+                static_cast<unsigned long long>(r.threshold)
+            );
+            if (error) {
+                std::fputs(",\"error\":", file_);
+                quoted(error);
+            }
+            std::fputs("}\n", file_);
+            if (std::fflush(file_) || std::ferror(file_)) {
+                std::fprintf(stderr, "WSE counter trace write failed\n");
+                std::fclose(file_);
+                file_ = nullptr;
+            }
+        } catch (...) {
+            std::fprintf(stderr, "WSE counter trace unavailable\n");
         }
     }
     std::string filename_;

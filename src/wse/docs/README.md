@@ -2,6 +2,8 @@
 
 For orchestration-defined groups and reusable in-kernel `group.sync()`, see
 [in-kernel groups](groups-and-peer-dma.md). Peer-Device SRAM DMA remains deferred.
+For orchestration-allocated `arrive` / `wait_until` counters without Group leases,
+see [independent counters](counters.md).
 
 `wsesim` is a peer platform of `a2a3sim` and `a5sim`. It implements
 `host_build_graph` on the Host and a homogeneous Core/PE executor on the CPU.

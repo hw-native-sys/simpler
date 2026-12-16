@@ -91,6 +91,9 @@ class Binding:
     peers: object
     inputs: dict
     outputs: dict
+    kv_core_offset: int = 0
+    kv_arenas: object = None
+    query_observations: object = None
 
     @property
     def input_endpoints(self):
@@ -103,18 +106,18 @@ class Binding:
     def _launch(self, orch, handles, config, mode, phase, dependencies):
         count = 10 if mode == 18 else 16
         arguments = []
+        arenas = self.kv_arenas if mode == 18 else self.arenas
+        observations = self.observations if mode == 18 else self.query_observations
         for child in range(4):
             args = TaskArgs()
             for local in range(count):
                 rank = 4 * local + child
-                args.add_tensor(
-                    self.arenas[rank].tensor(shapes=(ARENA_BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT
-                )
-                observation = self.observations[rank]
+                args.add_tensor(arenas[rank].tensor(shapes=(ARENA_BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT)
+                observation = observations[rank]
                 args.add_tensor(observation.tensor(), TensorArgType.INOUT)
             args.add_tensor(self.peers.endpoints[child], TensorArgType.INPUT)
             args.add_tensor(self.peers.transport[child], TensorArgType.INOUT)
-            for value in (child, phase, mode):
+            for value in (child, phase, mode, self.kv_core_offset if mode == 18 else 0):
                 args.add_scalar(value)
             for dependency in dependencies:
                 args.add_dep(dependency)
@@ -135,27 +138,28 @@ class Binding:
         return query, kv
 
 
-def deploy_window_qkv(worker, inputs, *, device_ids=(0, 1, 2, 3), workspace_offset=0, global_offset=96 * 1024 * 1024):
+def deploy_window_qkv(
+    worker, inputs, *, device_ids=(0, 1, 2, 3), workspace_offset=0, global_offset=96 * 1024 * 1024, kv_core_offset=0
+):
     memories = require_die(worker, device_ids)
     if workspace_offset < 0 or workspace_offset % 64:
         raise ValueError("QKV workspace must be aligned")
     if "options" in inputs:
         q, kv, rotation = capture_projection_inputs(inputs["options"])
         inputs = dict(inputs, **q, **kv, rotation=rotation)
-    arenas, observations = {}, {}
+    if kv_core_offset not in (0, 20):
+        raise ValueError("QKV supports source standalone Core0 or layer KV Core20 placement")
+    kv_fields = {"hidden", "kv_codes", "kv_scales", "wkv", "skv", "kv_sum"}
     exposed = {name: {} for name in FIELDS}
-    for rank in range(64):
-        child, core = rank % 4, rank // 4
+
+    def allocate(rank, core, parts, names):
+        child = rank % 4
         arena = memories[child].get_base_addr(coreid=core) + workspace_offset
         if ARENA_BYTES + OBSERVATION_BYTES > arena.nbytes:
             raise ValueError("QKV arena exceeds application SRAM")
-        arenas[rank] = arena
         host = worker.create_buffer(ARENA_BYTES)
         try:
             host.shm.buf[:] = bytes(ARENA_BYTES)
-            parts = bind_q_projection(inputs, rank, inputs["rotation"])
-            if rank < 40:
-                parts.update(bind_kv_projection(inputs, rank))
             for name, payload in parts.items():
                 if payload is None:
                     continue
@@ -166,13 +170,31 @@ def deploy_window_qkv(worker, inputs, *, device_ids=(0, 1, 2, 3), workspace_offs
             worker.copy_to(arena, host)
         finally:
             worker.release_buffer(host)
-        for name, (offset, size) in FIELDS.items():
-            if name in ("hidden", "kv_codes", "kv_scales", "wkv", "skv", "kv_sum") and rank >= 40:
-                continue
+        for name in names:
+            offset, size = FIELDS[name]
             exposed[name][rank] = Endpoint(arena + offset, size, child, core, device_ids[child])
-        observations[rank] = Endpoint(arena + ARENA_BYTES, OBSERVATION_BYTES, child, core, device_ids[child])
+        observation = Endpoint(arena + ARENA_BYTES, OBSERVATION_BYTES, child, core, device_ids[child])
+        return arena, observation
+
+    arenas, query_observations = {}, {}
+    for rank in range(64):
+        parts = bind_q_projection(inputs, rank, inputs["rotation"])
+        names = set(FIELDS) - kv_fields
+        if not kv_core_offset and rank < 40:
+            parts.update(bind_kv_projection(inputs, rank))
+            names |= kv_fields
+        arenas[rank], query_observations[rank] = allocate(rank, rank // 4, parts, names)
+    if kv_core_offset:
+        kv_arenas, observations = {}, {}
+        for rank in range(40):
+            kv_arenas[rank], observations[rank] = allocate(
+                rank, kv_core_offset + rank // 4, bind_kv_projection(inputs, rank), kv_fields
+            )
+    else:
+        kv_arenas, observations = arenas, query_observations
     sources = tuple(
-        Endpoint(arenas[rank], ARENA_BYTES, rank % 4, rank // 4, device_ids[rank % 4]) for rank in range(40)
+        Endpoint(kv_arenas[rank], ARENA_BYTES, rank % 4, kv_core_offset + rank // 4, device_ids[rank % 4])
+        for rank in range(40)
     )
     peers = bind_peers(
         worker,
@@ -190,6 +212,9 @@ def deploy_window_qkv(worker, inputs, *, device_ids=(0, 1, 2, 3), workspace_offs
         peers,
         {name: exposed[name] for name in ("hidden", "qr_input", "qr_scales")},
         {name: exposed[name] for name in ("query", "kv_codes", "kv_scales", "kv_sum", "rotation")},
+        kv_core_offset=kv_core_offset,
+        kv_arenas=kv_arenas,
+        query_observations=query_observations,
     )
 
 

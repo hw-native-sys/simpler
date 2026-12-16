@@ -51,6 +51,11 @@ def test_mla_prolog_component_chain(case, tmp_path, native_profile, st_platform,
         handles = program.register(worker, built)
         worker.init()
         binding = program.deploy(worker, inputs, built=built, device_ids=st_device_ids)
+        # Source layer scopes: Q/QA [:80], KV [80:120], cache [80:112].
+        for rank, endpoint in binding.qkv.input_endpoints["hidden"].items():
+            assert (endpoint.device_id, endpoint.core) == (st_device_ids[rank % 4], 20 + rank // 4)
+        for rank, endpoint in binding.cache.output_endpoints["shard"].items():
+            assert (endpoint.device_id, endpoint.core) == (st_device_ids[rank % 4], 20 + rank // 4)
         expected = golden.reference(inputs)
         previous = None
         observations = []

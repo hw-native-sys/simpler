@@ -180,7 +180,9 @@ class Binding:
         )
 
 
-def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids=(0, 1, 2, 3), resident=None):  # noqa: PLR0912 -- source deployment order is retained.
+def prepare(  # noqa: PLR0912 -- source deployment order is retained.
+    worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids=(0, 1, 2, 3), resident=None, reservations=None
+):
     memories = require_die(worker, device_ids)
     routes = inputs["options"]["slot_rows"]
     if len(routes) != 4 or sorted(map(tuple, routes[3])) != [(0, t) for t in range(8)]:
@@ -189,6 +191,17 @@ def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids
     ext_q, ext_s = inputs["external_mx"]
     offsets, sizes, total = layout(cap, len(ext_q))
     placement = balanced_expert_placement(device_ids)
+    if reservations is not None:
+        reservations.check_devices(device_ids)
+        if sram_offset or global_offset != 0x100000:
+            raise ValueError("reserved preparation owns its SRAM and GM offsets")
+        sram_offset = reservations.reserve(
+            "gate",
+            frame_bytes(cap, len(ext_q)),
+            tuple((child, core) for child, core, _ in placement),
+            reason="original Gate zero-initializes the full frame and requires input relocation",
+        )
+        global_offset = reservations.global_offset
     arenas, metadata = [], []
     fields = {name: [] for name in FIELDS}
     for rank, (child, core, device) in enumerate(placement):
@@ -301,7 +314,7 @@ def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids
         global_offset=cursor,
         local_barriers=True,
     )
-    return Binding(
+    result = Binding(
         cap,
         tuple(device_ids),
         tuple(arenas),
@@ -315,6 +328,25 @@ def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids
         relocation,
         dispatch.next_global_offset,
     )
+    if reservations is None:
+        return result
+    outputs = dict(result.resident_outputs(), capacity=result.capacity)
+    routing = dict(
+        selected=tuple(e.slice(0, 24) for e in outputs["selection"]),
+        weights=tuple(e.slice(24, 24) for e in outputs["selection"]),
+    )
+    for slot, members in enumerate(EXPERT_UP):
+        routing[f"slot{slot}_count"] = tuple(outputs["slot_count"][rank] for rank in members)
+        if slot == 3:
+            continue
+        root = members[0]
+        routing[f"slot{slot}_map"] = (outputs["slot_map"][root],)
+        for row in range(result.capacity):
+            pair = outputs["route_pair"][root].slice(8 * row, 8)
+            routing[f"slot{slot}_index_{row}"] = (pair.slice(0, 4),)
+            routing[f"slot{slot}_weight_{row}"] = (pair.slice(4, 4),)
+    outputs["routing"] = routing
+    return reservations.finish(result, outputs)
 
 
 def _upload(worker, endpoint, payload):

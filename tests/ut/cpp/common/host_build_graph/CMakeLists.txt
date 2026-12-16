@@ -280,6 +280,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         -Wl,--wrap=pthread_cond_timedwait -Wl,--wrap=pthread_mutex_lock)
 endif()
 
+simpler_ut_add_target(NAME test_wse_counter_service
+    ARCH wse RUNTIME host_build_graph TIER host
+    SOURCES test_wse_counter_service.cpp
+        ${SIMPLER_SRC}/wse/platform/sim/host/counter_service.cpp
+    INCLUDES ${SIMPLER_SRC}/wse/platform/sim/host ${SIMPLER_SRC}/common/worker
+    SCOPE wse LABEL no_hardware TIMEOUT 20)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_wse_counter_service PRIVATE -Wl,--wrap=pthread_cond_timedwait)
+endif()
+
 hbg_case(test_hbg_urma_shutdown.cpp ARCHS a5 ORCH
     INCLUDES ${SIMPLER_SRC}/a5/runtime/host_build_graph)
 

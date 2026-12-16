@@ -643,9 +643,22 @@ bool create_scheduler_state(
         bytes += size;
         return offset;
     };
+    std::vector<WseCounterPlan> counter_plans;
+    for (const auto &definition : launch_records.counters) {
+        const auto &spec = definition.spec;
+        counter_plans.push_back(
+            {spec.initial_value, reserve(definition.key.size(), 1),
+             reserve(spec.device_ids.size() * sizeof(uint32_t), alignof(uint32_t)), uint32_t(definition.key.size()),
+             uint32_t(spec.device_ids.size()), spec.wait_timeout_ms}
+        );
+    }
+    const auto counters_offset = reserve(counter_plans.size() * sizeof(WseCounterPlan), alignof(WseCounterPlan));
+    std::vector<uint64_t> counter_bindings_offsets(count), group_bindings_offsets(count);
     std::vector<WseGroupPlan> group_plans;
     std::vector<const std::vector<wse::GroupMember> *> group_members;
-    for (const auto &[id, members] : launch_records.groups) {
+    for (const auto &definition : launch_records.groups) {
+        const auto id = definition.id;
+        const auto &members = definition.members;
         group_plans.push_back(
             {id, static_cast<uint32_t>(members.size()),
              reserve(members.size() * sizeof(wse::GroupMember), alignof(wse::GroupMember))}
@@ -674,6 +687,8 @@ bool create_scheduler_state(
         const auto found = records->find(index);
         if (found == records->end()) continue;
         launches[ref] = &found->second;
+        group_bindings_offsets[ref] = reserve(found->second.groups.size() * sizeof(uint32_t), alignof(uint32_t));
+        counter_bindings_offsets[ref] = reserve(found->second.counters.size() * sizeof(uint32_t), alignof(uint32_t));
         const auto &blocks = found->second.blocks;
         block_offsets[ref] = reserve(blocks.size() * sizeof(WseBlockPlan), alignof(WseBlockPlan));
         for (const auto &block : blocks) {
@@ -763,6 +778,10 @@ bool create_scheduler_state(
             if (blocks.size() != plan.blocks) {
                 LOG_ERROR("WSE requires an explicit Core ID for every kernel Block");
                 return false;
+            }
+            if (launches[ref]) {
+                plan.counter_count = launches[ref]->counters.size();
+                plan.counters_offset = counter_bindings_offsets[ref];
             }
             plan.block_plan_count = plan.blocks;
             plan.block_plans_offset = block_offsets[ref];
@@ -870,6 +889,38 @@ bool create_scheduler_state(
     descriptor->pe_calendar_indices_offset = pe_indices_offset;
     descriptor->pe_calendar_rows_offset = pe_rows_offset;
     descriptor->pe_calendar_row_count = pe_calendar.rows.size();
+    descriptor->counter_count = counter_plans.size();
+    descriptor->counters_offset = counters_offset;
+    if (!counter_plans.empty()) {
+        std::memcpy(
+            descriptor_bytes + counters_offset, counter_plans.data(), counter_plans.size() * sizeof(WseCounterPlan)
+        );
+        for (size_t i = 0; i < counter_plans.size(); ++i) {
+            const auto &definition = launch_records.counters[i];
+            std::memcpy(descriptor_bytes + counter_plans[i].key_offset, definition.key.data(), definition.key.size());
+            std::memcpy(
+                descriptor_bytes + counter_plans[i].devices_offset, definition.spec.device_ids.data(),
+                definition.spec.device_ids.size() * sizeof(uint32_t)
+            );
+        }
+    }
+    for (uint64_t i = 0; i < count; ++i)
+        if (launches[i] && !launches[i]->counters.empty())
+            std::memcpy(
+                descriptor_bytes + counter_bindings_offsets[i], launches[i]->counters.data(),
+                launches[i]->counters.size() * sizeof(uint32_t)
+            );
+    for (uint64_t i = 0; i < count; ++i)
+        if (launches[i]) {
+            auto &node = reinterpret_cast<WseNodePlan *>(descriptor_bytes + sizeof(WseGraphDescriptor))[i];
+            node.group_count = launches[i]->groups.size();
+            node.groups_offset = group_bindings_offsets[i];
+            if (node.group_count)
+                std::memcpy(
+                    descriptor_bytes + node.groups_offset, launches[i]->groups.data(),
+                    node.group_count * sizeof(uint32_t)
+                );
+        }
     descriptor->group_count = group_plans.size();
     descriptor->groups_offset = groups_offset;
     if (!group_plans.empty()) {

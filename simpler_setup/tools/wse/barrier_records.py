@@ -69,6 +69,22 @@ def _dispatch_rows(source, header, path, issue):
             issue("mismatched", path, "event belongs to another dispatch or run")
         elif row.get("phase") == "abort":
             issue("incomplete", path, row.get("error", "invocation aborted"))
+        elif row.get("kind") == "counter":
+            required = {
+                "task_id",
+                "block_idx",
+                "core_id",
+                "pe_id",
+                "monotonic_ns",
+                "counter_key",
+                "counter_generation",
+                "value",
+                "threshold",
+            }
+            if required <= row.keys() and row.get("phase") in {"arrive", "wait", "release"}:
+                yield row
+            else:
+                issue("incomplete", path, "invalid counter event")
         elif row.get("kind") not in {"startup", "kernel", "group", "block"} or not (
             {
                 "task_id",
@@ -145,7 +161,7 @@ def read_records(directory, *, device=None, capture_id=None, barrier_files=None,
 
 def _member_errors(arrival, release, kernel, last):
     errors = []
-    if release and (endpoint(release) != endpoint(arrival) or release["block_idx"] != arrival["block_idx"]):
+    if release and kernel_key(release) != kernel_key(arrival):
         errors.append("barrier endpoint or Block changed")
     if release and last and release["monotonic_ns"] < last["monotonic_ns"]:
         errors.append("release precedes last arrival")
@@ -200,11 +216,11 @@ def associate(rows, issues, *, observed=None, chip=False):
             if row["phase"] in pair:
                 issues.append({"status": "mismatched", "message": "duplicate kernel boundary"})
             pair[row["phase"]] = row
-        elif row["phase"] in {"arrive", "release", "ready"}:
+        elif row["kind"] != "counter" and row["phase"] in {"arrive", "release", "ready"}:
             binding = row["block_idx"] if row["kind"] == "block" else row["group_id"]
-            rounds[dispatch(row), row["kind"], row["task_id"], binding, row["group_generation"], row["epoch"]].append(
-                row
-            )
+            # A Device Group round may rendezvous across several kernel tasks.
+            task = None if row["kind"] == "group" else row["task_id"]
+            rounds[dispatch(row), row["kind"], task, binding, row["group_generation"], row["epoch"]].append(row)
     kernels = {}
     for key, pair in bounds.items():
         if set(pair) != {"begin", "end"} or pair["end"]["monotonic_ns"] < pair["begin"]["monotonic_ns"]:
@@ -243,4 +259,38 @@ def associate(rows, issues, *, observed=None, chip=False):
             valid &= not errors
             issues.extend({"status": "mismatched", "message": error} for error in errors)
         result.append({"key": key, "arrivals": by_rank, "releases": ends, "last": last, "complete": valid})
+    counter_events(rows, kernels, issues)
     return kernels, result
+
+
+def counter_events(rows, kernels, issues):
+    """Pair only the blocking call; arrive-to-wait computation stays outside it."""
+    pending, waits, arrivals = {}, [], []
+    for row in rows:
+        if row["kind"] != "counter":
+            continue
+        binding = kernel_key(row), row["counter_key"], row["counter_generation"]
+        kernel = kernels.get(kernel_key(row))
+        if kernel is None or not kernel[0]["monotonic_ns"] <= row["monotonic_ns"] <= kernel[1]["monotonic_ns"]:
+            issues.append({"status": "mismatched", "message": "counter event has no matching kernel interval"})
+        phase = row["phase"]
+        if phase == "arrive":
+            arrivals.append(row)
+        elif phase == "wait":
+            if binding in pending:
+                issues.append({"status": "incomplete", "message": "overlapping counter waits on one PE"})
+            pending[binding] = row
+        elif phase == "release":
+            start = pending.pop(binding, None)
+            if (
+                start is None
+                or row["threshold"] != start["threshold"]
+                or row["value"] < row["threshold"]
+                or row["monotonic_ns"] < start["monotonic_ns"]
+            ):
+                issues.append({"status": "mismatched", "message": "counter release does not satisfy its bound wait"})
+            else:
+                waits.append((start, row))
+    if pending:
+        issues.append({"status": "incomplete", "message": f"missing release for {len(pending)} counter waits"})
+    return waits, arrivals

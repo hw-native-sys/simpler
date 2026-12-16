@@ -21,7 +21,7 @@ from ...operators.wo_input import program as input_program
 from ...operators.wo_projection import program as projection_program
 from .kernels.orchestration.deploy import create_binding, deploy, input_window, output_ffn
 
-__all__ = ["build", "create_binding", "deploy", "input_window", "output_ffn"]
+__all__ = ["build", "prepare", "launch", "create_binding", "deploy", "input_window", "output_ffn"]
 
 
 def build(
@@ -52,3 +52,17 @@ def build(
     if publish_layer_output:
         programs["combine"] = ffn_program.build_combine(platform, build_dir=root / "combine", pto_isa_root=pto_isa_root)
     return programs
+
+
+def prepare(worker, inputs, *, build_dir, device_ids=(0, 1, 2, 3), built=None):
+    """Bind base-L0 inputs without launching any operator."""
+    from . import single_submission  # noqa: PLC0415
+
+    return single_submission.prepare(worker, inputs, build_dir=build_dir, device_ids=device_ids, built=built)
+
+
+def launch(worker, binding, config):
+    """Submit the complete native L0 graph once; return its run and registered handle."""
+    from . import single_submission  # noqa: PLC0415
+
+    return single_submission.launch(worker, binding, config)

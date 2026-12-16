@@ -10,5 +10,6 @@
 """SWA compiles its original public sparse-attention dependency."""
 
 from ..sparse_attn.program import build_program
+from .kernels.orchestration.deploy import prepare
 
-__all__ = ["build_program"]
+__all__ = ["build_program", "prepare"]
