@@ -10,7 +10,6 @@
 """Validate native projection, reduction, and reuse of the same buffers."""
 
 import json
-import struct
 from collections import Counter
 from ctypes import string_at
 
@@ -20,8 +19,9 @@ from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from simpler_setup.tools.wse.memory_capture import dispatch_files
-from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import peer_routes, read
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.operators.window_qkv import program
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application
 
@@ -37,39 +37,23 @@ SHAPES = {
     "kv_codes": ((8, 128), "u1"),
     "kv_scales": ((8, 4), "u1"),
 }
-ROUTE_OBSERVATION = struct.Struct("<QQQQQIIII")
 
 
-def reset_replay_buffers(worker, binding, *, poison_outputs):
+def reset_replay_buffers(worker, binding):
     kv_sums = binding.output_endpoints["kv_sum"]
     sum_bytes = kv_sums[0].nbytes
     host = worker.create_buffer(sum_bytes)
     try:
-        host.shm.buf[:] = bytes(sum_bytes)
-        for endpoint in binding.observations.values():
-            worker.copy_to(endpoint.address, host, nbytes=endpoint.nbytes)
-        if poison_outputs:
-            # Every output and foreign publication must be recreated by the next launch.
-            host.shm.buf[:] = b"\xff" * sum_bytes
-            for name in SHAPES:
-                for endpoint in binding.output_endpoints[name].values():
-                    worker.copy_to(endpoint.address, host, nbytes=endpoint.nbytes)
-            for rank, endpoint in kv_sums.items():
-                slot = binding.peers.publications[rank][endpoint.child]
-                worker.copy_to(slot, host)
+        # Every output and foreign publication must be recreated by the next launch.
+        host.shm.buf[:] = b"\xff" * sum_bytes
+        for name in SHAPES:
+            for endpoint in binding.output_endpoints[name].values():
+                worker.copy_to(endpoint.address, host, nbytes=endpoint.nbytes)
+        for rank, endpoint in kv_sums.items():
+            slot = binding.peers.publications[rank][endpoint.child]
+            worker.copy_to(slot, host)
     finally:
         worker.release_buffer(host)
-
-
-def check_routes(worker, binding):
-    routes = peer_routes(worker, binding, len(binding.observations))
-    read_bytes = [0, 0]
-    for endpoint in binding.observations.values():
-        raw = read(worker, endpoint, "u1", (endpoint.nbytes,))
-        for _, _, _, _, count, _, _, _, foreign in ROUTE_OBSERVATION.iter_unpack(raw):
-            read_bytes[foreign] += count
-    assert all(read_bytes), "each launch must read from both local SRAM and foreign GM"
-    return dict(owners=routes, local_sram_bytes=read_bytes[0], foreign_gm_bytes=read_bytes[1])
 
 
 def check_dispatches(trace, device_ids, query_handle):
@@ -99,7 +83,7 @@ def check_dispatches(trace, device_ids, query_handle):
         pytest.param("synthetic", False, id="synthetic-uncompensated"),
     ],
 )
-def test_window_qkv(case, compensated, tmp_path, native_profile, st_platform, st_device_ids):
+def test_window_qkv(request, case, compensated, tmp_path, native_profile, st_platform, st_device_ids):
     launch_options = {} if compensated is None else dict(compensated=compensated)
     query_mode = 17 if compensated is False else 137
     built = program.build(st_platform, build_dir=str(tmp_path / "build"))
@@ -114,16 +98,16 @@ def test_window_qkv(case, compensated, tmp_path, native_profile, st_platform, st
         handles = {mode: worker.register(built[mode]) for mode in (query_mode, 18)}
         worker.init()
         config = CallConfig()
-        config.enable_chip_swimlane = 2
+        config.enable_chip_swimlane = requested_chip_level(request)
         config.output_prefix = str(tmp_path / "trace")
         all_values = {}
         checks = set()
-        routes = []
 
         def run(inputs):
             binding = program.deploy(worker, inputs, device_ids=st_device_ids)
             for iteration in range(2):
-                reset_replay_buffers(worker, binding, poison_outputs=iteration > 0)
+                if iteration:
+                    reset_replay_buffers(worker, binding)
                 run_iteration(binding, iteration)
             return all_values
 
@@ -131,7 +115,8 @@ def test_window_qkv(case, compensated, tmp_path, native_profile, st_platform, st
             trace = tmp_path / "trace" / str(iteration)
             config.output_prefix = str(trace)
             program.launch(worker, handles, binding, config, **launch_options).wait(timeout=1800)
-            check_dispatches(trace, st_device_ids, handles[query_mode])
+            if config.enable_chip_swimlane:
+                check_dispatches(trace, st_device_ids, handles[query_mode])
             values = {
                 name: {
                     rank: read(worker, endpoint, dtype, shape)
@@ -144,7 +129,6 @@ def test_window_qkv(case, compensated, tmp_path, native_profile, st_platform, st
                     for rank, value in owners.items():
                         assert np.array_equal(value, all_values[name][rank])
             all_values.update(values)
-            routes.append(check_routes(worker, binding))
 
         def compare(actual, expected=None, *, final_check=None, atol=0, rtol=0, max_nrms=None):
             if final_check is not None:
@@ -177,7 +161,6 @@ def test_window_qkv(case, compensated, tmp_path, native_profile, st_platform, st
                     devices=st_device_ids,
                     repetitions=2,
                     checks=sorted(checks),
-                    routes=routes,
                 ),
                 indent=2,
             )

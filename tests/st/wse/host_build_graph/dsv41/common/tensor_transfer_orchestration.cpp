@@ -8,21 +8,24 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "orchestration_api.h"
+#include "core_map.h"
+
+constexpr unsigned MaxBatch = 80;
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
-    return {.expected_arg_count = 3 * args.scalar<unsigned>(0) + 10};
+    return {.expected_arg_count = 2 * args.scalar<unsigned>(0) + 2 + dsv41::core_words(MaxBatch)};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const unsigned count = args.scalar<unsigned>(0), phase = args.scalar<unsigned>(1);
-    if (!count || count > 80 || phase > 1) __builtin_trap();
-    CoreTaskArgs tasks[80];
+    // count is the number of transfer operations, not the number of physical cores.
+    const auto available = rt_available_core_count();
+    if (available <= 0 || !count || count > MaxBatch || phase > 1) __builtin_trap();
+    CoreTaskArgs tasks[MaxBatch];
     for (unsigned i = 0; i < count; ++i) {
-        const uint64_t packed = args.scalar<uint64_t>(2 + i / 12);
-        const unsigned core = (packed >> (5 * (i % 12))) & 31;
-        tasks[i].add_input(args.tensor(3 * i).ref());
-        tasks[i].add_inout(args.tensor(3 * i + 1).ref());
-        tasks[i].add_inout(args.tensor(3 * i + 2).ref());
+        const unsigned core = dsv41::core_at(args, 2, i);
+        if (core >= unsigned(available)) __builtin_trap();
+        tasks[i].add_input(args.tensor(2 * i).ref());
+        tasks[i].add_inout(args.tensor(2 * i + 1).ref());
         tasks[i].add_scalar(phase);
         WseLaunchSpec launch;
         launch.thread_num = 4;

@@ -15,6 +15,5 @@ inline constexpr uint64_t XP = 0;
 inline constexpr uint64_t WT = 8192;
 inline constexpr uint64_t PARTIAL = 12288;
 inline constexpr uint64_t RESULT = 13312;
-inline constexpr uint64_t OBS = 13824;
-inline constexpr uint64_t ARENA = 85504;
+inline constexpr uint64_t ARENA = 13824;
 }  // namespace layout

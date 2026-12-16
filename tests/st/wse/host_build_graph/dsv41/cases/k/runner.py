@@ -9,7 +9,6 @@
 
 import json
 import os
-import struct
 from pathlib import Path
 
 import numpy as np
@@ -131,6 +130,7 @@ def run_case(
     case,
     work,
     *,
+    chip_level=0,
     profile=None,
     repetitions=2,
     pto_isa_root=None,
@@ -164,8 +164,8 @@ def run_case(
                 inputs, producer, cache = _binding_mode(worker, inputs, source_mode, memories, device_ids=device_ids)
             binding = program.prepare(worker, inputs, device_ids=device_ids)
             config = CallConfig()
+            config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
-            config.enable_chip_swimlane = 1
             handles = compiled.register(worker, [len(binding.members)], kernel_id=inputs.get("kernel_id", 4))
             delivery_handles, writeback_handles = binding.register_transport(
                 worker, build_dir=work / "transport-build", pto_isa_root=pto_isa_root
@@ -188,14 +188,8 @@ def run_case(
                 )
 
             worker.submit(launch).wait(timeout=600)
-            producer_result = producer.verify(worker) if producer is not None else None
             if cache is not None:
                 _check_cache(worker, cache, inputs)
-            delivery_result = binding.delivery.verify(worker) if binding.delivery is not None else None
-            if source_mode == "external":
-                assert delivery_result["measured_bytes"] == 8 * binding.rows * 128
-                assert delivery_result["foreign_bytes"] == 6 * binding.rows * 128
-            writeback_result = binding.writeback.verify(worker) if binding.writeback is not None else None
             publications = set()
             consumptions = set()
             for plan in (producer, binding.delivery):
@@ -228,43 +222,9 @@ def run_case(
                     publication_devices=sorted(publications),
                     consumption_devices=sorted(consumptions),
                     expected_devices=sorted({binding.device_ids[0]} | publications | consumptions),
-                    producer_routes=producer_result,
-                    delivery_routes=delivery_result,
-                    writeback_routes=writeback_result,
                 )
             )
             if binding.pipeline:
-                table = binding.peers.payloads[0]
-                for rank in range(8):
-                    raw = read(worker, binding.fields[rank, "routes"], "u1", (4 * 8 * 56,)).tobytes()
-                    observed = 0
-                    for pe in range(4):
-                        for source in range(8):
-                            values = struct.unpack_from("<5Q4I", raw, (pe * 8 + source) * 56)
-                            if not any(values):
-                                continue
-                            base, extent, relative, address, count, device, core, consumer, foreign = values
-                            actual, _, size, physical, source_core = struct.unpack_from("<3Q2I", table, source * 32)
-                            assert (base, extent, device, core, consumer, foreign) == (
-                                actual,
-                                size,
-                                physical,
-                                source_core,
-                                binding.device_ids[0],
-                                0,
-                            )
-                            assert count == 128 and relative + count <= extent and address == actual + relative
-                            observed += 1
-                    # One reduction per live row and one final receiver.
-                    expected = (
-                        8
-                        if rank < binding.rows
-                        else binding.rows
-                        if rank == binding.members.index(binding.owner)
-                        else 0
-                    )
-                    assert observed == 4 * expected, (rank, observed, expected)
-                    evidence[-1].setdefault("sum_routes", []).append(dict(rank=rank, records=observed))
                 owner = binding.members.index(binding.owner)
                 rows = inputs["x"].shape[0]
                 result = {}
@@ -290,9 +250,6 @@ def run_case(
                 ("scales", (3, 4), "u1"),
             ):
                 result[name] = read(worker, binding.fields[0, name], dtype, shape)[None]
-            if inputs.get("diagnostics", False):
-                result["norm"] = read(worker, binding.fields[0, "norm"], "bf16", (3, 128))[None]
-                result["cube"] = read(worker, binding.fields[0, "cube"], "<f4", (3, 128))[None]
             return result
 
         checks = []

@@ -19,6 +19,7 @@ from tests.st.wse.host_build_graph.dsv41.common.deployment import FA_GROUPS
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.index_scan_inputs import SELECTION, bind_id_rows
 from tests.st.wse.host_build_graph.dsv41.common.sparse_attn.fetch import build_program, fetch_attention
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application
 
@@ -46,7 +47,7 @@ def read(worker, address, shape, dtype):
 
 
 @pytest.mark.parametrize("case", application.cases)
-def test_c1_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile, monkeypatch):
+def test_c1_reuse_fa(request, case, tmp_path, st_platform, st_device_ids, native_profile, monkeypatch):
     assert st_platform == "wsesim"
     assert native_profile["hardware"]["core_count"] == 30
     assert native_profile["hardware"]["pe_per_core"] == 4
@@ -99,6 +100,7 @@ def test_c1_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile,
                 for address in deployment.output_addresses.values():
                     upload(worker, address, nan_output)
                 config = CallConfig()
+                config.enable_chip_swimlane = requested_chip_level(request)
                 config.output_prefix = str(tmp_path / f"run_{generation}")
 
                 def launch(orch, _args, _config):

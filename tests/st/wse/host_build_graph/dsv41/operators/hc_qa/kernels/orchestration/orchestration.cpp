@@ -12,7 +12,7 @@
 #include <vector>
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
     const unsigned count = 20;
-    return {.expected_arg_count = 4 * count + 5 + dsv41::CoreListWords};
+    return {.expected_arg_count = 3 * count + 5 + dsv41::CoreListWords};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const unsigned child = args.scalar<unsigned>(0), phase = args.scalar<unsigned>(1), mode = 1;
@@ -32,12 +32,11 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     launch.thread_num = 4;
     if (collective) launch.group_ids = {0, 1, 2, 3};
     for (unsigned local = 0; local < count; ++local) {
-        blocks[local].add_inout(args.tensor(4 * local).ref());
-        blocks[local].add_input(args.tensor(4 * count).ref());
-        blocks[local].add_inout(args.tensor(4 * local + 1).ref());
-        blocks[local].add_inout(args.tensor(4 * count + 1).ref());
-        blocks[local].add_input(args.tensor(4 * local + 2).ref());
-        blocks[local].add_input(args.tensor(4 * local + 3).ref());
+        blocks[local].add_inout(args.tensor(3 * local).ref());
+        blocks[local].add_input(args.tensor(3 * count).ref());
+        blocks[local].add_inout(args.tensor(3 * count + 1).ref());
+        blocks[local].add_input(args.tensor(3 * local + 1).ref());
+        blocks[local].add_input(args.tensor(3 * local + 2).ref());
         blocks[local].add_scalar(4 * local + child, phase, device, args.scalar<uint32_t>(2));
         launch.placement.emplace_back(cores.core_at(local));
         launch.block_args.push_back(&blocks[local]);

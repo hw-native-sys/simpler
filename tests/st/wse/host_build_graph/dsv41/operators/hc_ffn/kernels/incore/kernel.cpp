@@ -403,7 +403,6 @@ extern "C" void kernel_entry(int64_t *args) {
     const unsigned phase = args[4], rank = args[5], device = args[6], pe = get_pe_id();
     auto barrier = wse::init_group(args, pe);
     auto lane = peer::mixed_group(arena + layout::STATISTICS, 1024, rank, 80, endpoints, device, &barrier);
-    lane.observations = reinterpret_cast<peer::RouteObservation *>(arena + layout::OBS) + pe * 80;
     auto *residual = reinterpret_cast<BF *>(x->buffer.addr + x->start_offset);
     auto *attention = reinterpret_cast<BF *>(arena + layout::ATTENTION);
     auto *coeff = reinterpret_cast<float *>(arena + layout::COEFF);

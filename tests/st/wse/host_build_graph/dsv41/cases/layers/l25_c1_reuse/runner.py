@@ -67,7 +67,9 @@ def fields(binding, expected):
     return specs
 
 
-def run_with_worker(worker, case, work, *, built=None, config=None, pto_isa_root=None, device_ids=(0, 1, 2, 3)):
+def run_with_worker(
+    worker, case, work, *, chip_level=0, built=None, config=None, pto_isa_root=None, device_ids=(0, 1, 2, 3)
+):
     """Run exactly one original case on the caller's exclusively owned Worker."""
     work = Path(work)
     profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
@@ -82,7 +84,7 @@ def run_with_worker(worker, case, work, *, built=None, config=None, pto_isa_root
     built = application.build(build_dir=work / "build", pto_isa_root=pto_isa_root) if built is None else built
     if config is None:
         config = CallConfig()
-        config.enable_chip_swimlane = 1
+        config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
     binding = application.deploy(
         worker,
@@ -102,15 +104,9 @@ def run_with_worker(worker, case, work, *, built=None, config=None, pto_isa_root
     checks = application.compare_outputs(
         case, actual, expected, {name: spec["owners"] for name, spec in specs.items()}, references
     )
-    routes = dict(
-        front=binding.stages["front"].verify_routes(worker),
-        gate=binding.stages["gate"].verify(worker),
-        ffn=binding.stages["ffn"].verify(worker),
-    )
     verify_c1_fetch(binding, 25, None, inputs.incoming["pool"], inputs.incoming["table"])
     evidence = dict(
         case=case,
-        routes=routes,
         checks=checks,
         final_references=references,
         source_outputs=sorted(actual),

@@ -17,8 +17,7 @@ Logical ranks index data shards. The Host assigns each rank to a physical Core, 
 
 Host inputs are checked for shape and encoded shard length before SRAM upload. BF16 inputs accept raw
 `uint16` bits or numeric values converted to BF16. The coefficients, scale, bias and Fn inputs are cast
-to FP32 before encoding. In route observations, local includes other Cores on the same Device and
-foreign identifies reads from another Device's GM publication.
+to FP32 before encoding.
 
 Cases in this source run: `fixed_batch` PASS.
 

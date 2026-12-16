@@ -137,14 +137,12 @@ __attribute__((noinline)) void write_main_row(
 constexpr unsigned QueryShards = 128, QueryRowBytes = 17, LatentRowBytes = Channels * sizeof(BF16);
 
 void gather_index_q_c1(peer::Group lane, unsigned pe) {
-    lane.observations = reinterpret_cast<peer::RouteObservation *>(lane.local + layout::Q_OBS) + pe * ComputeCores;
     exchange::gather_segments(lane, pe, Rows * QueryShards, [](unsigned index) {
         const unsigned shard = index / Rows, row = index % Rows;
         const unsigned from = layout::Q_SOURCE + (shard / ComputeCores * Rows + row) * QueryRowBytes;
         const unsigned to = layout::Q_GATHER + (row * QueryShards + shard) * QueryRowBytes;
         return exchange::Segment{shard % ComputeCores, from, to, QueryRowBytes};
     });
-    lane.observations = reinterpret_cast<peer::RouteObservation *>(lane.local + layout::LATENT_OBS) + pe * ComputeCores;
     exchange::gather_segments(lane, pe, Rows * Pes, [&](unsigned index) {
         const unsigned row = index / Pes;
         const unsigned offset = layout::LATENT + index * (LatentRowBytes / Pes);
@@ -165,8 +163,6 @@ extern "C" void compress_wkv_c1_k64(int64_t *args) {
     const uint64_t start = args[9];
     auto barrier = wse::init_group(args, pe);
     auto lane = peer::mixed_group(base, layout::ARENA, rank, 80, endpoints, device, &barrier);
-    const auto observations = phase == 2 ? layout::PROJECTION_OBS : layout::OBS;
-    lane.observations = reinterpret_cast<peer::RouteObservation *>(base + observations) + pe * ComputeCores;
     auto *partial = reinterpret_cast<float *>(base + layout::PARTIAL);
     if (phase == 0) {
         operator_linx::invoke(args, [&] {
@@ -176,9 +172,7 @@ extern "C" void compress_wkv_c1_k64(int64_t *args) {
             );
         });
         barrier.sync();
-        auto *published = reinterpret_cast<uint64_t *>(base + layout::PUBLISH_STATS);
-        published[pe] =
-            peer::publish_rows_for_receivers(lane, partial, Rows, 2048, 2048, pe, rotation(pe), ChunksPerPe, 128);
+        peer::publish_rows_for_receivers(lane, partial, Rows, 2048, 2048, pe, rotation(pe), ChunksPerPe, 128);
     } else if (phase == 1) {
         allreduce::sum_inplace<Rows, ColsPerPe, Channels, ComputeCores>(
             lane, {partial + pe * ColsPerPe}, allreduce::Phase::Reduce, rotation(pe)

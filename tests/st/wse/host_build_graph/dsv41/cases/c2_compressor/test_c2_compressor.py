@@ -11,6 +11,8 @@
 
 import pytest
 
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
+
 from .application import cases
 from .resident import run_resident_case
 from .runner import run_case
@@ -24,10 +26,10 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("case", cases)
-def test_whole_operator(case, tmp_path, st_device_ids):
-    run_case(case, tmp_path / case, device_ids=st_device_ids)
+def test_whole_operator(request, case, tmp_path, st_device_ids):
+    run_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)
 
 
 @pytest.mark.parametrize("case", ("norm", "norm_following", "norm_following_main_cache"))
-def test_resident_whole_operator(case, tmp_path, st_device_ids):
-    run_resident_case(case, tmp_path / case, device_ids=st_device_ids)
+def test_resident_whole_operator(request, case, tmp_path, st_device_ids):
+    run_resident_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)

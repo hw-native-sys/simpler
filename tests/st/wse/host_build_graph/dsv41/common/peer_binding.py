@@ -20,8 +20,6 @@ from dataclasses import dataclass
 from simpler.task_interface import DataType
 
 ENDPOINT_BYTES = 32
-ROUTE_BYTES = 56
-PES = 4
 
 
 def _upload(worker, address, payload):
@@ -49,16 +47,14 @@ def prepare_peers(
     *,
     consumer_devices,
     global_offset,
-    observations=None,
     device_ids=(0, 1, 2, 3),
     consumer_devices_by_source=None,
 ):
     """Bind actual source SRAM and only necessary foreign publication slots.
 
     ``sources`` are rank-ordered tensor_transfer.Endpoint objects. ``memories``
-    are selected child home-GM views. Every supplied observation Endpoint owns
-    four independent arrays of ``len(sources)`` 56-byte RouteObservation records.
-    The caller reserves [global_offset, next_global_offset) until acknowledgement.
+    are selected child home-GM views. The caller reserves
+    [global_offset, next_global_offset) until acknowledgement.
     """
     sources, memories = tuple(sources), tuple(memories)
     consumers = frozenset(int(device) for device in consumer_devices)
@@ -121,18 +117,11 @@ def prepare_peers(
         _upload(worker, address, payload)
         views.append(address.tensor(shapes=(len(payload),), dtype=DataType.UINT8))
         payloads.append(payload)
-    if observations is not None:
-        required = PES * len(sources) * ROUTE_BYTES
-        for endpoint in observations.values():
-            if endpoint.nbytes < required:
-                raise ValueError("route observation endpoint is smaller than its four PE records")
-            _upload(worker, endpoint.address, bytes(required))
     return EndpointBinding(tuple(views), tuple(payloads), transport, tuple(publications), cursor)
 
 
 # Discontiguous per-member source-region binding.
 REGION_BYTES = 48
-OBSERVATION_BYTES = 80
 
 
 @dataclass(frozen=True)
@@ -146,9 +135,7 @@ class Region:
 class RegionBinding:
     regions: tuple
     tables: tuple
-    payloads: tuple
     publications: tuple
-    device_ids: tuple
     next_global_offset: int
 
 
@@ -199,7 +186,6 @@ def prepare_regions(
             cursor += (padding + source.nbytes + 63) // 64 * 64
         else:
             publications.append(None)
-    payloads = []
     tables = []
     for child, memory in enumerate(memories):
         payload = b"".join(
@@ -220,113 +206,4 @@ def prepare_regions(
         cursor += (len(payload) + 63) // 64 * 64
         _upload(worker, address, payload)
         tables.append(address.tensor(shapes=(len(payload),), dtype=DataType.UINT8))
-        payloads.append(payload)
-    return RegionBinding(regions, tuple(tables), tuple(payloads), tuple(publications), devices, cursor)
-
-
-def verify_regions(worker, binding, observations, *, members):
-    measured = 0
-    local = 0
-    foreign = 0
-    copies = 0
-    empty = []
-    outgoing = set()
-    for address, child, rank, spans in observations:
-        nbytes = 4 * len(binding.regions) * OBSERVATION_BYTES
-        host = worker.create_buffer(nbytes)
-        try:
-            worker.copy_from(host, address)
-            raw = bytes(host.shm.buf)
-        finally:
-            worker.release_buffer(host)
-        expected = [0] * len(binding.regions)
-        for member, start, _to, count in spans:
-            matches = [
-                index
-                for index, region in enumerate(binding.regions)
-                if region.member == member
-                and start >= region.offset
-                and start - region.offset <= region.endpoint.nbytes
-                and count <= region.endpoint.nbytes - (start - region.offset)
-            ]
-            if not matches:
-                raise AssertionError("declared gather span lost its bounded source region")
-            selected = min(matches, key=lambda index: binding.regions[index].endpoint.nbytes)
-            expected[selected] += count
-            outgoing.add(member)
-        actual = [0] * len(binding.regions)
-        if not spans:
-            empty.append(rank)
-        table = binding.payloads[child]
-        for pe in range(4):
-            for index, region in enumerate(binding.regions):
-                values = struct.unpack_from("<5Q6I2Q", raw, (pe * len(binding.regions) + index) * OBSERVATION_BYTES)
-                (
-                    base,
-                    extent,
-                    relative,
-                    read,
-                    nbytes,
-                    device,
-                    core,
-                    consumer,
-                    is_foreign,
-                    observed_region,
-                    member,
-                    reads,
-                    total,
-                ) = values
-                if not reads:
-                    if any(values):
-                        raise AssertionError("address resolution was reported as an executed read")
-                    continue
-                sram, published, size, offset, logical, source_device, source_core, _ = struct.unpack_from(
-                    "<4Q4I", table, index * REGION_BYTES
-                )
-                if (base, extent, device, core, consumer, observed_region, member) != (
-                    sram,
-                    size,
-                    source_device,
-                    source_core,
-                    binding.device_ids[child],
-                    index,
-                    logical,
-                ) or (sram, size, offset, logical, source_device, source_core) != (
-                    region.endpoint.address.base,
-                    region.endpoint.nbytes,
-                    region.offset,
-                    region.member,
-                    region.endpoint.device_id,
-                    region.endpoint.core,
-                ):
-                    raise AssertionError("region read source identity differs")
-                if (
-                    not nbytes
-                    or relative > extent
-                    or nbytes > extent - relative
-                    or is_foreign != int(device != consumer)
-                    or read != (published if is_foreign else sram) + relative
-                    or total < nbytes
-                ):
-                    raise AssertionError("region read exceeds the actual SRAM/GM bounded span")
-                actual[index] += total
-                measured += total
-                copies += reads
-                if is_foreign:
-                    foreign += total
-                else:
-                    local += total
-        if actual != expected:
-            raise AssertionError("measured source-region bytes differ from the ordered segment list")
-    return dict(
-        members=members,
-        regions=len(binding.regions),
-        receivers=len(observations),
-        zero_incoming_members=empty,
-        zero_outgoing_members=sorted(set(range(members)) - outgoing),
-        zero_payload_members=sorted(set(empty) - outgoing),
-        measured_bytes=measured,
-        local_bytes=local,
-        foreign_bytes=foreign,
-        copy_ranges=copies,
-    )
+    return RegionBinding(regions, tuple(tables), tuple(publications), cursor)

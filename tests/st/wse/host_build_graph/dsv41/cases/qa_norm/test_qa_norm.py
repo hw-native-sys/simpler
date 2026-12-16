@@ -20,6 +20,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import r
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program
 from tests.st.wse.host_build_graph.dsv41.operators.qa_norm.kernels.orchestration.layout import FIELDS
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application
 
@@ -58,7 +59,7 @@ def check_dispatches(output, device_ids):
 
 
 @pytest.mark.parametrize("case", application.cases)
-def test_qa_norm(tmp_path, st_platform, st_device_ids, qa_norm_profile, case):
+def test_qa_norm(request, tmp_path, st_platform, st_device_ids, qa_norm_profile, case):
     worker = Worker(
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
     )
@@ -70,9 +71,8 @@ def test_qa_norm(tmp_path, st_platform, st_device_ids, qa_norm_profile, case):
             binding = application.deploy(worker, inputs, device_ids=st_device_ids)
             assert len(binding.arenas) == 80
             config = CallConfig()
+            config.enable_chip_swimlane = requested_chip_level(request)
             verify_reuse = case == "fixed_batch"
-            if verify_reuse:
-                config.enable_chip_swimlane = 1
             first_views = None
             for iteration in range(2 if verify_reuse else 1):
                 output = tmp_path / f"run-{iteration}"
@@ -86,7 +86,7 @@ def test_qa_norm(tmp_path, st_platform, st_device_ids, qa_norm_profile, case):
                     for name, owners in views.items():
                         for rank, value in owners.items():
                             assert value.tobytes() == first_views[name][rank].tobytes(), (name, rank)
-                if verify_reuse:
+                if config.enable_chip_swimlane:
                     check_dispatches(output, st_device_ids)
 
             if verify_reuse:

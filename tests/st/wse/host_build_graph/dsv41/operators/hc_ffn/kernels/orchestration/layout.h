@@ -21,6 +21,5 @@ constexpr unsigned WORK = 53184;
 constexpr unsigned STATISTICS = 55232;
 constexpr unsigned FFN_COEFF = 56256;
 constexpr unsigned NORM = 57024;
-constexpr unsigned OBS = 58048;
-constexpr unsigned ARENA = 75968;
+constexpr unsigned ARENA = 58048;
 }  // namespace layout

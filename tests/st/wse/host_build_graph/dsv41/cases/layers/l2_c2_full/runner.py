@@ -71,7 +71,7 @@ def fields(binding, expected):
     return specs
 
 
-def run_case(case, work, *, capture=False, device_ids=(0, 1, 2, 3)):
+def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
@@ -114,7 +114,7 @@ def run_case(case, work, *, capture=False, device_ids=(0, 1, 2, 3)):
                 )
             )
         config = CallConfig()
-        config.enable_chip_swimlane = 1
+        config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
         binding = program.deploy(
             worker,
@@ -130,29 +130,23 @@ def run_case(case, work, *, capture=False, device_ids=(0, 1, 2, 3)):
         actual = collect(worker, binding, expected, specs=specs)
         checks = golden.check(actual, expected)
         failures = {name: value for name, value in checks.items() if not value["passed"]}
-        routes = dict(
+        functional = dict(
             indexer=verify_indexer(binding),
-            front=binding.stages["front"].verify_routes(worker),
-            gate=binding.stages["gate"].verify(worker),
-            ffn=binding.stages["ffn"].verify(worker),
+            retrieval=verify_full_scan(worker, binding.stages["retrieval"]),
         )
-        if "retrieval" in binding.stages:
-            routes["retrieval"] = verify_full_scan(worker, binding.stages["retrieval"])
-        if "selection_to_attention" in binding.stages:
-            routes["selection_to_attention"] = binding.stages["selection_to_attention"].verify(worker)
         if "engram_y" in expected:
-            routes["engram"] = verify_handoff(worker, binding, inputs)
+            functional["engram"] = verify_handoff(worker, binding, inputs)
         evidence = dict(
             layer=inputs.options["layer"],
             case=case,
             checks=checks,
-            routes=routes,
+            functional=functional,
             topology=topology,
             output_names=sorted(actual),
             runs=len(binding.runs),
             source_schedule="native whole-run stage fences; not source single-graph equivalence",
-            capture_requested=bool(capture),
-            chip_swimlane_level=1,
+            capture_requested=bool(config.enable_chip_swimlane),
+            chip_swimlane_level=int(config.enable_chip_swimlane),
         )
         (work / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
         if failures:

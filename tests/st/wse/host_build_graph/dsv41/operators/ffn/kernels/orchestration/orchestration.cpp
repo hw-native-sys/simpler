@@ -11,7 +11,7 @@
 #include "orchestration_api.h"
 #include <vector>
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
-    return {.expected_arg_count = 4 * args.scalar<unsigned>(0) + 9};
+    return {.expected_arg_count = 3 * args.scalar<unsigned>(0) + 9};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const unsigned count = args.scalar<unsigned>(0), entry = args.scalar<unsigned>(1), slot = args.scalar<unsigned>(2),
@@ -33,11 +33,10 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     launch.thread_num = 4;
     if (barriers) launch.group_ids = {0, 1, 2, 3};
     for (unsigned i = 0; i < count; ++i) {
-        blocks[i].add_inout(args.tensor(4 * i).ref());
-        blocks[i].add_input(args.tensor(4 * i + 1).ref());
-        blocks[i].add_input(args.tensor(4 * i + 2).ref());
-        blocks[i].add_inout(args.tensor(4 * i + 3).ref());
-        blocks[i].add_input(args.tensor(4 * count).ref());
+        blocks[i].add_inout(args.tensor(3 * i).ref());
+        blocks[i].add_input(args.tensor(3 * i + 1).ref());
+        blocks[i].add_input(args.tensor(3 * i + 2).ref());
+        blocks[i].add_input(args.tensor(3 * count).ref());
         blocks[i].add_scalar(entry, device, slot, capacity);
         launch.placement.emplace_back(core_at(i));
         launch.block_args.push_back(&blocks[i]);

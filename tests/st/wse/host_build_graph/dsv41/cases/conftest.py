@@ -21,6 +21,7 @@ import pytest
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.build_profile import L25_CONFIG, build_profile, digest
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 
 @pytest.fixture
@@ -59,7 +60,7 @@ def dsv41_compilation_cache(monkeypatch):
     monkeypatch.setattr(KernelCompiler, "compile_incore", cached)
 
 
-def _prepare_predecessors(names, run_root, work, device_ids, monkeypatch):
+def _prepare_predecessors(names, run_root, work, device_ids, monkeypatch, chip_level):
     from simpler.worker import Worker  # noqa: PLC0415
 
     for name in names:
@@ -67,7 +68,7 @@ def _prepare_predecessors(names, run_root, work, device_ids, monkeypatch):
         with monkeypatch.context() as environment:
             environment.setenv("DSV41_NATIVE_EXPORT_ROOT", str(run_root / "layers" / name / "run"))
             if name == "l2_c2_full":
-                runner.run_case(name, work / name, device_ids=device_ids)
+                runner.run_case(name, work / name, device_ids=device_ids, chip_level=chip_level)
                 continue
             worker = Worker(
                 level=3,
@@ -79,7 +80,7 @@ def _prepare_predecessors(names, run_root, work, device_ids, monkeypatch):
             )
             try:
                 worker.init()
-                runner.run_with_worker(worker, name, work / name, device_ids=device_ids)
+                runner.run_with_worker(worker, name, work / name, device_ids=device_ids, chip_level=chip_level)
             finally:
                 worker.close()
 
@@ -102,7 +103,7 @@ def dsv41_profiles(tmp_path_factory):
 @pytest.fixture(autouse=True)
 def dsv41_profile(request, tmp_path, monkeypatch, dsv41_profiles, dsv41_compilation_cache):
     relative = Path(request.node.path).relative_to(Path(__file__).parent)
-    config = L25_CONFIG.with_name("q_128core.json") if relative.parts[0] == "q" else L25_CONFIG
+    config = L25_CONFIG
     selected = os.environ.get("DSV41_PROFILE")
     path = Path(selected) if selected else dsv41_profiles(config)
     if path.is_dir():
@@ -138,6 +139,11 @@ def dsv41_profile(request, tmp_path, monkeypatch, dsv41_profiles, dsv41_compilat
         names = predecessors.get(relative.parts[1], ()) if relative.parts[0] == "layers" else ()
         if names:
             _prepare_predecessors(
-                names, run_root, tmp_path / "predecessors", request.getfixturevalue("st_device_ids"), monkeypatch
+                names,
+                run_root,
+                tmp_path / "predecessors",
+                request.getfixturevalue("st_device_ids"),
+                monkeypatch,
+                requested_chip_level(request),
             )
     return profile

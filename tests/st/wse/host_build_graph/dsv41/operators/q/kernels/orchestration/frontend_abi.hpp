@@ -14,7 +14,6 @@ namespace dsv41_frontend {
 struct Offsets {
     uint64_t header;
     uint64_t tasks;
-    uint64_t segments;
     uint64_t source;
     uint64_t destination;
     uint64_t qb_weights;
@@ -23,17 +22,15 @@ struct Offsets {
     uint64_t cosine;
     uint64_t hadamard;
     uint64_t records;
-    uint64_t progress;
 };
 
-static_assert(sizeof(Offsets) == 96);
+static_assert(sizeof(Offsets) == 80);
 
 struct Header {
     uint32_t version, mode, queries, qr_width, heads, quant_mode;
     uint32_t qr_tasks, qb_tasks, post_tasks, phase_stride;
-    uint32_t segment_counts[4];
 };
-static_assert(sizeof(Header) == 56);
+static_assert(sizeof(Header) == 40);
 // QR uses rows and group-aligned channels; QB is normalized to N64 sub-tasks.
 struct Task {
     uint32_t row_begin, row_end, channel_begin, channel_end;

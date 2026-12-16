@@ -11,7 +11,7 @@
 #include "../../../../common/core_map.h"
 #include <vector>
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
-    return {.expected_arg_count = 5 * args.scalar<unsigned>(0) + 8};
+    return {.expected_arg_count = 4 * args.scalar<unsigned>(0) + 8};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const unsigned count = args.scalar<unsigned>(0), entry = args.scalar<unsigned>(1), slot = args.scalar<unsigned>(2),
@@ -30,11 +30,10 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     launch.thread_num = 4;
     if (barriers) launch.group_ids = {0, 1, 2, 3};
     for (unsigned i = 0; i < count; ++i) {
-        blocks[i].add_inout(args.tensor(5 * i).ref());
-        blocks[i].add_input(args.tensor(5 * i + 1).ref());
-        blocks[i].add_input(args.tensor(5 * i + 2).ref());
-        blocks[i].add_inout(args.tensor(5 * i + 3).ref());
-        blocks[i].add_inout(args.tensor(5 * i + 4).ref());
+        blocks[i].add_inout(args.tensor(4 * i).ref());
+        blocks[i].add_input(args.tensor(4 * i + 1).ref());
+        blocks[i].add_input(args.tensor(4 * i + 2).ref());
+        blocks[i].add_inout(args.tensor(4 * i + 3).ref());
         blocks[i].add_scalar(entry, device, slot, capacity);
         launch.placement.emplace_back(dsv41::core_at(args, 5, i));
         launch.block_args.push_back(&blocks[i]);

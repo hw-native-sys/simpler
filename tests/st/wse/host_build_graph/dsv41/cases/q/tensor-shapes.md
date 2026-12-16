@@ -1,10 +1,12 @@
 # Q projection and encoding
 
 Standalone `routes_small` and `q_small` use eight logical Cores.
-`routes_default` uses 128 on four 32-Core Devices. Each Core runs four
-PEs. The 120-Core Indexer uses the caller's ordered owner permutation.
+`routes_default` uses 120 owners on four 30-Core Devices. Each Core runs four
+PEs. The default eight query rows follow the 8×15 LI groups: each query owns
+three adjacent columns, and stripe rank walks down a column before the next
+column. The 120-Core Indexer uses the caller's ordered owner permutation.
 Physical owner `o` maps to child and Core `divmod(o, 30)` so Scan can
-consume its local packet. Other scopes use `(o % 4, o // 4)`.
+consume its local packet. Smaller scopes use `(o % 4, o // 4)`.
 The selected child indexes the caller's actual Device list.
 
 ## QR and projection
@@ -15,7 +17,8 @@ and 4 B scale slices per token. The gather retains every scope member,
 including empty receivers. Each 128 B segment gives 32 B to each PE.
 Each 4 B segment gives one byte to each PE. The common mover uses bounded
 PTO loads and stores. Same-Device spans read SRAM directly. Foreign spans
-use a completed shared-GM publication.
+use a completed shared-GM publication. The device image does not keep a
+second copy of those gather wires; the exchange plan is the segment program.
 
 The M64 operand starts at `destination + 64`. Scales start at
 `destination + 64 + 64 * qr_width`. Padding uses code 0 and scale 127.
@@ -40,18 +43,16 @@ Each head occupies 64 code bytes followed by four E8M0 bytes.
 Each owner reserves 64 guard bytes on both sides of its records.
 For 32 heads, token `t` starts at `records + 64 + 2176*t`. The default
 scan receives one local token on each of 15 Cores. Standalone checks
-cover the padded inputs, guards, records, diagnostic segment tables and
-progress. Composed Indexer entries use Q 130 and Gather 120, with two Q
-stages and no auxiliary transfers or progress launch. LI uses Q 0 and
-Gather 1.
+cover the padded inputs, guards and records.
+Composed Indexer entries use Q 130 and Gather 120, with projection and
+post stages and no auxiliary transfers. LI uses Q 0 and Gather 1.
 
 ## Precision checks
 
 `common.frontend_plan.make_q_inputs` and `q_core_count` supply the
 standalone plans and owner counts. The example checks every physical
-buffer against the seeded reference. The records and progress outputs
-share one additional independent CPU calculation. Route cases check
-the four-byte progress word on every owner. Projection cases check the
-first receiver of each token against independently packed FP4 records.
+buffer against the seeded reference. Route cases compare those resident
+buffers directly. Projection cases check the first receiver of each
+token against independently packed FP4 records.
 The byte budget is 0.01 per token. Dequantized values use absolute
 tolerance 0.01, relative tolerance 1/128 and an error fraction of 0.005.

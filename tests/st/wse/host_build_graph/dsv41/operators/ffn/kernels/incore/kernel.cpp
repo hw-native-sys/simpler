@@ -153,37 +153,39 @@ activate_quantize(F8 *hq, E8 *hs, unsigned row, unsigned column, ProjectionTile 
     TSTORE(scale_output, encoded_scale);
 }
 
-template <class W, unsigned Width, bool Compensated, unsigned P = 0>
+template <class W, unsigned Width, bool Compensated, unsigned P>
 __attribute__((always_inline)) static inline void gate_up_pair(
     F8 *input_q, E8 *input_s, uint8_t *gate_w, E8 *gate_s, uint8_t *up_w, E8 *up_s, F8 *hq, E8 *hs, unsigned row,
-    unsigned column, Projection<Compensated> &previous_gate, Projection<Compensated> &previous_up
+    unsigned column, Projection<Compensated> &previous_gate, Projection<Compensated> &previous_up,
+    Projection<Compensated> &gate, Projection<Compensated> &up
 ) {
     constexpr unsigned pack = std::is_same_v<W, F4> ? 2 : 1;
-    CubeTileM32<F8, 8, 128> x;
-    CubeTileM32<E8, 8, 4> xs;
-    CubeTileN8<W, 128, 32> w;
-    CubeTileM32<E8, 32, 4> ws;
-    Projection<Compensated> gate, up;
-    load_panel<5120>(x, xs, input_q + row * 5120 + P * 128, input_s + row * 160 + P * 4, column < Width);
-    if (column < Width) {
-        global_tensor<W, RowMajor<128, Width>> gate_weight(
-            reinterpret_cast<W *>(gate_w + (P * 128 * Width + column) / pack)
-        );
-        global_tensor<E8, RowMajor<32, 160>> gate_scale(gate_s + column * 160 + P * 4);
-        TLOAD(w, gate_weight);
-        TLOAD(ws, gate_scale);
-        accumulate_projection<P>(gate, previous_gate, x, xs, w, ws);
-        global_tensor<W, RowMajor<128, Width>> up_weight(
-            reinterpret_cast<W *>(up_w + (P * 128 * Width + column) / pack)
-        );
-        global_tensor<E8, RowMajor<32, 160>> up_scale(up_s + column * 160 + P * 4);
-        TLOAD(w, up_weight);
-        TLOAD(ws, up_scale);
-        accumulate_projection<P>(up, previous_up, x, xs, w, ws);
+    {
+        CubeTileM32<F8, 8, 128> x;
+        CubeTileM32<E8, 8, 4> xs;
+        CubeTileN8<W, 128, 32> w;
+        CubeTileM32<E8, 32, 4> ws;
+        load_panel<5120>(x, xs, input_q + row * 5120 + P * 128, input_s + row * 160 + P * 4, column < Width);
+        if (column < Width) {
+            global_tensor<W, RowMajor<128, Width>> gate_weight(
+                reinterpret_cast<W *>(gate_w + (P * 128 * Width + column) / pack)
+            );
+            global_tensor<E8, RowMajor<32, 160>> gate_scale(gate_s + column * 160 + P * 4);
+            TLOAD(w, gate_weight);
+            TLOAD(ws, gate_scale);
+            accumulate_projection<P>(gate, previous_gate, x, xs, w, ws);
+            global_tensor<W, RowMajor<128, Width>> up_weight(
+                reinterpret_cast<W *>(up_w + (P * 128 * Width + column) / pack)
+            );
+            global_tensor<E8, RowMajor<32, 160>> up_scale(up_s + column * 160 + P * 4);
+            TLOAD(w, up_weight);
+            TLOAD(ws, up_scale);
+            accumulate_projection<P>(up, previous_up, x, xs, w, ws);
+        }
     }
     if constexpr (P + 1 < 40)
         gate_up_pair<W, Width, Compensated, P + 1>(
-            input_q, input_s, gate_w, gate_s, up_w, up_s, hq, hs, row, column, gate, up
+            input_q, input_s, gate_w, gate_s, up_w, up_s, hq, hs, row, column, gate, up, previous_gate, previous_up
         );
     else if (column < Width) {
         if constexpr (Compensated) {
@@ -201,9 +203,10 @@ static void project(
 ) {
     const unsigned column = pe * 32;
     for (unsigned row = 0; row < rows; row += 8) {
-        Projection<Compensated> gate, up;
-        gate_up_pair<W, Width, Compensated>(
-            input_q, input_s, gate_w, gate_s, up_w, up_s, hq, hs, row, column, gate, up
+        // Alternate accumulators so the 40 unrolled panels have bounded live storage.
+        Projection<Compensated> gate, up, next_gate, next_up;
+        gate_up_pair<W, Width, Compensated, 0>(
+            input_q, input_s, gate_w, gate_s, up_w, up_s, hq, hs, row, column, gate, up, next_gate, next_up
         );
     }
 }
@@ -353,10 +356,6 @@ static void publish_rows(const Expert *experts, unsigned pe, unsigned capacity) 
 }  // namespace down
 
 namespace {
-static void phase_sync(const wse::Group &barrier, uint64_t *counter, unsigned pe) {
-    barrier.sync();
-    ++counter[pe];
-}
 template <class T>
 T *pointer(int64_t argument) {
     const auto &tensor = *reinterpret_cast<const Tensor *>(argument);
@@ -368,13 +367,11 @@ void ffn_entry(int64_t *args) {
     auto *arena = pointer<uint8_t>(args[0]);
     const auto *offset = pointer<uint64_t>(args[1]);
     const auto *endpoints = pointer<peer::Endpoint>(args[2]);
-    auto *observations = pointer<peer::RouteObservation>(args[3]);
-    const unsigned entry = args[5], device = args[6], selected = args[7], capacity = args[8], pe = get_pe_id();
+    const unsigned entry = args[4], device = args[5], selected = args[6], capacity = args[7], pe = get_pe_id();
     operator_linx::invoke(args, [&] {
         if (entry == 144) {
             auto barrier = wse::init_group(args, pe);
-            auto *counter = reinterpret_cast<uint64_t *>(arena + offset[71]);
-            phase_sync(barrier, counter, pe);
+            barrier.sync();
             return;
         }
         if (entry == 44) {
@@ -424,7 +421,6 @@ void ffn_entry(int64_t *args) {
             const unsigned rank = offset[(entry == 46 ? 51 : 55) + selected],
                            members = offset[(entry == 46 ? 63 : 67) + selected];
             auto lane = peer::mixed_group(reference, extent, rank, members, endpoints, device, &barrier);
-            lane.observations = observations + uint64_t(pe) * members;
             if (entry == 46) {
                 experts[selected].gather_group = &lane;
                 down::gather_hidden(experts, pe, arena + offset[6], arena + offset[7]);

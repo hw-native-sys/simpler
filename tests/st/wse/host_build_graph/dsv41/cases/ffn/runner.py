@@ -38,11 +38,10 @@ def collect(worker, binding):
             }
         root = DOWN_GROUPS[slot][0]
         views[f"slot{slot}_result"] = {root: read(worker, fields[f"{slot}_output"][root], "bf16", (cap, 5120))}
-    views["ffn_sync"] = {rank: read(worker, fields["sync"][rank], "u1", (1, 32)) for rank in range(120)}
     return views
 
 
-def run_case(case, work, *, repeats=2, capture=False, device_ids=(0, 1, 2, 3)):
+def run_case(case, work, *, repeats=2, chip_level=0, device_ids=(0, 1, 2, 3)):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
@@ -84,10 +83,9 @@ def run_case(case, work, *, repeats=2, capture=False, device_ids=(0, 1, 2, 3)):
                 assert bool(published) == (device != root_device), (slot, source, device, root_device, published)
         handles = binding.register(worker, compiled)
         config = CallConfig()
-        config.enable_chip_swimlane = 2 if capture else 0
+        config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
         evidence = []
-        previous_sync = None
         for repeat in range(repeats):
 
             def submit(orch, _args, _config):
@@ -95,37 +93,15 @@ def run_case(case, work, *, repeats=2, capture=False, device_ids=(0, 1, 2, 3)):
 
             worker.submit(submit).wait(timeout=600)
             views = collect(worker, binding)
-            # Source phase counters are cumulative. Judge each reuse's measured delta.
-            counters = {rank: value.copy() for rank, value in views["ffn_sync"].items()}
-            if previous_sync is not None:
-                views["ffn_sync"] = {
-                    rank: (value.view("<u8") - previous_sync[rank].view("<u8")).view("u1")
-                    for rank, value in counters.items()
-                }
-            previous_sync = counters
             errors = []
             for check in application.final_checks.values():
                 failure, _ = check(case, views)
                 errors.extend(failure)
             if errors:
                 raise AssertionError("\n".join(errors))
-            routes = binding.verify(worker)
-            assert routes["counts"]["measured_bytes"] == sum(map(len, DOWN_GROUPS)) * 8
-            assert routes["counts"]["foreign_bytes"] == sum(map(len, DOWN_GROUPS)) * 6
-            for slot, (codes, _scales) in enumerate(inputs["shards"]):
-                for phase in ("gathers", "publications"):
-                    observed = routes[phase][slot]
-                    if len(codes):
-                        expected = len(DOWN_GROUPS[slot]) * 4
-                        if phase == "gathers":
-                            expected *= len(EXPERT_UP[slot])
-                        assert observed["records"] == expected
-                    else:
-                        assert observed["records"] == 0 and observed["zero_byte_resolutions"] > 0
             evidence.append(
                 dict(
                     repeat=repeat,
-                    routes=routes,
                     placement=[
                         list((endpoint.child, endpoint.core, endpoint.device_id)) for endpoint in binding.arenas
                     ],

@@ -20,6 +20,7 @@ from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchan
 from tests.st.wse.host_build_graph.dsv41.operators.mla_prolog.program import qr_source
 from tests.st.wse.host_build_graph.dsv41.operators.q import program as q
 from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program as qa_norm
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application
 
@@ -32,7 +33,6 @@ pytestmark = [
 Q_FIELDS = (
     "header",
     "tasks",
-    "segments",
     "qb_weights",
     "qb_scales",
     "sine",
@@ -41,7 +41,6 @@ Q_FIELDS = (
     "source",
     "destination",
     "records",
-    "progress",
 )
 
 
@@ -68,7 +67,7 @@ def check_corruptions(case, views):
 
 
 @pytest.mark.parametrize("case", application.cases)
-def test_qa_norm_indexer_q(case, tmp_path, st_platform, st_device_ids):
+def test_qa_norm_indexer_q(request, case, tmp_path, st_platform, st_device_ids):
     with Worker(
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
     ) as worker:
@@ -86,6 +85,7 @@ def test_qa_norm_indexer_q(case, tmp_path, st_platform, st_device_ids):
                 token_count=1,
             )
             config = CallConfig()
+            config.enable_chip_swimlane = requested_chip_level(request)
             config.output_prefix = str(tmp_path / "qa")
             assert len(qa.arenas) == 10
             outputs = qa.output_endpoints
@@ -99,14 +99,25 @@ def test_qa_norm_indexer_q(case, tmp_path, st_platform, st_device_ids):
                 worker, set.union(*(plan.counts for plan in binding.gathers)), kernel_id=inputs["gather_kernel_id"]
             )
             q_config = CallConfig()
+            q_config.enable_chip_swimlane = requested_chip_level(request)
             q_config.output_prefix = str(tmp_path / "indexer")
             worker.submit(
                 lambda orch, _args, _config: binding.launch(orch, q_handles, exchange_handles, q_config)
             ).wait(timeout=1800)
 
-            routes = binding.gathers[0].verify(worker)
-            assert routes["members"] == 16 and routes["regions"] == 20
-            assert routes["local_bytes"] > 0 and routes["foreign_bytes"] > 0
+            gather = binding.gathers[0]
+            assert gather.members == 16 and len(gather.region_binding.regions) == 20
+            # Both same-device and published shards must reach each QB input.
+            for _, _, destination, transfers in gather.receivers:
+                if not transfers:
+                    continue
+                sources = {member for member, _, _, _ in transfers}
+                paths = {
+                    region.endpoint.device_id == destination.device_id
+                    for region in gather.region_binding.regions
+                    if region.member in sources
+                }
+                assert paths == {True, False}
             actual.update(
                 {
                     name: np.stack(

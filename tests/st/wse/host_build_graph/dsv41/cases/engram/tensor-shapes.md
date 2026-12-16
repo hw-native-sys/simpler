@@ -49,6 +49,5 @@ rtol 0.016 and max_nrms 0.008. Other observations use exact equality.
 - `fixed_batch` covers the full projection and gate.
 - `masked` checks raw image-token BF16 bytes and the low-amplitude result for token 3.
 - `remapped` uses the masked fixture and requires explicit owners [1,2,...,119,0].
-- `all_masked` observes lookup and projection, skipping statistics, reduction
-  and V exchange. A layer without lookup observations returns the original
-  residual without launching Engram.
+- `all_masked` returns the original residual without launching Engram.
+  Lookup, projection, statistics, reduction and V exchange do not run.

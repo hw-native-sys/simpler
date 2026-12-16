@@ -11,7 +11,7 @@
 #include "../../../../common/core_map.h"
 #include <vector>
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &a) {
-    return {.expected_arg_count = 5 * a.scalar<unsigned>(0) + 5};
+    return {.expected_arg_count = 4 * a.scalar<unsigned>(0) + 5};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
     const unsigned count = a.scalar<unsigned>(0), child = a.scalar<unsigned>(1);
@@ -20,9 +20,9 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
     WseLaunchSpec launch;
     launch.thread_num = 4;
     for (unsigned i = 0; i < count; ++i) {
-        for (unsigned f = 0; f < 5; ++f) {
-            if (f == 1 || f == 4) blocks[i].add_inout(a.tensor(5 * i + f).ref());
-            else blocks[i].add_input(a.tensor(5 * i + f).ref());
+        for (unsigned f = 0; f < 4; ++f) {
+            if (f == 1) blocks[i].add_inout(a.tensor(4 * i + f).ref());
+            else blocks[i].add_input(a.tensor(4 * i + f).ref());
         }
         blocks[i].add_scalar(child + 4 * i, rt_wse_device_id());
         launch.placement.emplace_back(dsv41::core_at(a, 2, i));

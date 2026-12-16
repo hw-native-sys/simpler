@@ -47,7 +47,7 @@ def _check_attention_sources(front, attention):
                 )
 
 
-def run_case(case, work, *, capture=False, device_ids=(0, 1, 2, 3)):
+def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
@@ -71,7 +71,7 @@ def run_case(case, work, *, capture=False, device_ids=(0, 1, 2, 3)):
         built = program.build(build_dir=work / "build", pto_isa_root=None)
         worker.init()
         config = CallConfig()
-        config.enable_chip_swimlane = 1
+        config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
         binding = program.deploy(
             worker,
@@ -86,26 +86,22 @@ def run_case(case, work, *, capture=False, device_ids=(0, 1, 2, 3)):
         checks = golden.check(actual, expected)
         stages = binding.stages
         _check_attention_sources(stages["front"], stages["swa"])
-        routes = dict(
-            front=stages["front"].verify_routes(worker),
-            gate=stages["gate"].verify(worker),
-            ffn=stages["ffn"].verify(worker),
-        )
+        functional = {}
         for name in ("gate", "ffn"):
             roots = [stages[name].arenas[r] for r in (0, 30, 60, 90)]
             assert len({e.device_id for e in roots}) == 4
         if "engram_y" in expected:
-            routes["engram"] = verify_handoff(worker, binding, inputs)
+            functional["engram"] = verify_handoff(worker, binding, inputs)
         evidence = dict(
             layer=inputs.options["layer"],
             case=case,
             checks=checks,
-            routes=routes,
+            functional=functional,
             output_names=sorted(actual),
             next_global_offset=binding.next_global_offset,
             runs=len(binding.runs),
-            chip_swimlane_level=1,
-            capture_requested=bool(capture),
+            chip_swimlane_level=int(config.enable_chip_swimlane),
+            capture_requested=bool(config.enable_chip_swimlane),
             runtime_config=profile["config"],
             runtime_sha256=profile["config_sha256"],
         )

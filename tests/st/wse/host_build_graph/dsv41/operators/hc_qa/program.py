@@ -42,7 +42,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     compiler = KernelCompiler(platform)
     root = Path(__file__).parent / "kernels"
     core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.INOUT, D.INOUT, D.IN, D.IN] + [D.SCALAR] * 4,
+        signature=[D.INOUT, D.IN, D.INOUT, D.IN, D.IN] + [D.SCALAR] * 4,
         binary=compiler.compile_incore(
             str(root / "incore/kernel.cpp"),
             core_type="",
@@ -55,7 +55,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
         "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
     )
     return ChipCallable.build(
-        signature=[D.INOUT, D.INOUT, D.IN, D.IN] * 20 + [D.IN, D.INOUT] + [D.SCALAR] * (3 + CORE_LIST_WORDS),
+        signature=[D.INOUT, D.IN, D.IN] * 20 + [D.IN, D.INOUT] + [D.SCALAR] * (3 + CORE_LIST_WORDS),
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=orchestration,

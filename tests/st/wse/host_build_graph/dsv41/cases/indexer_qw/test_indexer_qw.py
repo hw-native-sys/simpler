@@ -11,6 +11,8 @@
 
 import pytest
 
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
+
 from .application import cases
 from .runner import run_case
 
@@ -23,9 +25,10 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("case", cases)
-def test_indexer_qw(case, tmp_path, st_device_ids):
+def test_indexer_qw(request, case, tmp_path, st_device_ids):
     run_case(
         case,
         tmp_path,
+        chip_level=requested_chip_level(request),
         device_ids=st_device_ids,
     )

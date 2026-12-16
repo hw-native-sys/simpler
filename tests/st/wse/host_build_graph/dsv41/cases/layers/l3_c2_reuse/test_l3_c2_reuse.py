@@ -21,6 +21,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.layers.l3_c2_reuse.application im
     cases,
 )
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l3_c2_reuse.runner import run_case
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -31,8 +32,8 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("case", cases)
-def test_whole_layer(case, tmp_path, st_device_ids, monkeypatch):
-    run_case(case, tmp_path / case, device_ids=st_device_ids)
+def test_whole_layer(request, case, tmp_path, st_device_ids, monkeypatch):
+    run_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)
 
     original = Path(os.environ["DSV41_RUN_ROOT"]) / "layers/l2_c2_full/run"
     if not (original / "native-layer.json").is_file():
@@ -90,6 +91,8 @@ def test_whole_layer(case, tmp_path, st_device_ids, monkeypatch):
             environment.setattr(runner.application.program, "build", reject_launch)
             environment.setattr(runner.Worker, "init", reject_launch)
             with pytest.raises(ValueError, match="native predecessor"):
-                runner.run_case(case, root / "consumer", device_ids=st_device_ids)
+                runner.run_case(
+                    case, root / "consumer", chip_level=requested_chip_level(request), device_ids=st_device_ids
+                )
         assert not started
         assert not list((root / "consumer").rglob("*kernel*.json"))

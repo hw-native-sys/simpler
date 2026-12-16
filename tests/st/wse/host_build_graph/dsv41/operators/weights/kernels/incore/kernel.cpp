@@ -24,7 +24,6 @@ extern "C" void weights80_entry4threads(int64_t *args) {
     const unsigned rank = args[3], device = args[4], phase = args[5], pe = get_pe_id(), mode = args[6], owner = args[7];
     auto barrier = wse::init_group(args, pe);
     auto lane = peer::mixed_group(base, layout::ARENA, rank, 80, endpoints, device, &barrier);
-    lane.observations = reinterpret_cast<peer::RouteObservation *>(base + layout::OBS) + pe * 80;
     auto *partial = reinterpret_cast<float *>(base + layout::PARTIAL);
     if (phase == 0) {
         if (mode)

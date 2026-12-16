@@ -171,11 +171,7 @@ def check_precision(case, views, *, spec=None):
                 Q_DEQUANT,
             )
         return report(case, observations, extra)
-    else:
-        actual_prog = np.stack([views["progress"][c].ravel()[:4] for c in sorted(views["progress"])])
-        expected_prog = np.broadcast_to(np.array([4], "<u4").view("u1"), (cores, 4))
-        observations["routes_progress"] = actual_prog, expected_prog, None
-    return report(case, observations)
+    raise ValueError("Q route cases compare resident buffers directly")
 
 
 def projection_inputs(inputs, rng):
@@ -211,7 +207,6 @@ def make_deployment_inputs(inputs, cores):
     q, k = p.query_count, p.qr_width
     exchanges = p.exchanges()
     # One execution group keeps ranks stable across sequential stage reuse.
-    members = tuple(reversed(range(cores)))  # deliberate nonidentity core->rank mapping
     max_bytes = max(max(e.source_bytes, e.destination_bytes) for e in exchanges)
     stride = ((max(max_bytes, 64 * k + 64 * k // 32, q * 64 * 128 * 2) + 128 + 511) // 512) * 512
     rng = np.random.default_rng(inputs["seed"])
@@ -235,7 +230,7 @@ def make_deployment_inputs(inputs, cores):
                     off = q * k + r * (k // 32) + b // 32
                     count = (en - b) // 32
                     sources[t.core, start + off : start + off + count] = flat[off : off + count]
-    return dict(inputs, **projection, phase_stride=stride, members=members, sources=sources)
+    return dict(inputs, **projection, phase_stride=stride, sources=sources)
 
 
 def fixture(inputs, cores, *, reference=True):  # noqa: PLR0912
@@ -249,7 +244,6 @@ def fixture(inputs, cores, *, reference=True):  # noqa: PLR0912
     q, k, n = p.query_count, p.qr_width, p.q_width
     exchanges = p.exchanges()
     stride = logical["phase_stride"]
-    members = logical["members"]
     qr = logical["qr"]
     wp = logical["weight_payload"]
     ws = logical["weight_scales"]
@@ -345,24 +339,24 @@ def fixture(inputs, cores, *, reference=True):  # noqa: PLR0912
                         -1
                     )
         expected = {
-            name: initial[name]
-            for name in ("header", "tasks", "segments", "qb_weights", "qb_scales", "sine", "cosine", "hadamard")
+            name: initial[name] for name in ("header", "tasks", "qb_weights", "qb_scales", "sine", "cosine", "hadamard")
         }
         expected.update(
             source=sources[c].tobytes(),
             destination=destinations[c].tobytes(),
             records=expected_record.tobytes(),
-            progress=(4).to_bytes(4, "little"),
         )
         per_core.append((initial, expected))
-    return stride, members, per_core
+    return per_core
 
 
 def golden(inputs, cores):
-    from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.deploy import OFFSETS  # noqa: PLC0415
+    from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.deploy import (  # noqa: PLC0415
+        NATIVE_FIELDS,
+    )
 
-    _, _, states = fixture(inputs, cores)
-    sizes = {name: max(128, *(len(initial.get(name, b"")) for initial, _ in states)) for name in OFFSETS}
+    states = fixture(inputs, cores)
+    sizes = {name: max(128, *(len(initial.get(name, b"")) for initial, _ in states)) for name in NATIVE_FIELDS}
     result = {
         (c, name): data + bytes(sizes[name] - len(data))
         for c, (_, expected) in enumerate(states)

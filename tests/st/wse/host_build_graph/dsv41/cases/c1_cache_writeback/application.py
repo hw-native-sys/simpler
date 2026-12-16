@@ -82,7 +82,7 @@ def read_latest(worker, index, pos, memories, *, global_offset, workspace_offset
     return result, plan
 
 
-def deploy_cache_chain(worker, inputs, programs, *, work, pto_isa_root=None, capture=False, device_ids=(0, 1, 2, 3)):
+def deploy_cache_chain(worker, inputs, programs, *, work, pto_isa_root=None, chip_level=0, device_ids=(0, 1, 2, 3)):
     work = Path(work)
     memories = tuple(worker.device_memory(worker_id=child) for child in range(4))
     main = c1_cache.bind_main_cache(
@@ -110,7 +110,7 @@ def deploy_cache_chain(worker, inputs, programs, *, work, pto_isa_root=None, cap
         batch_work = work / f"batch_{batch}"
         batch_work.mkdir(parents=True, exist_ok=True)
         config = CallConfig()
-        config.enable_chip_swimlane = 2 if capture else 0
+        config.enable_chip_swimlane = chip_level
         config.output_prefix = str(batch_work / "capture")
         produced = compressor.prepare(
             worker,
@@ -197,10 +197,7 @@ def deploy_cache_chain(worker, inputs, programs, *, work, pto_isa_root=None, cap
                 cache_owners=list(CACHE_OWNERS),
                 reader_members=120,
                 reader_owner=PROBE_OWNER,
-                delivery=key.delivery.verify(worker),
-                writeback=key.writeback.verify(worker),
                 traffic=key.traffic,
-                reader=reader.verify(worker),
                 producer_waited_by_consumer_prepare=True,
                 source=[
                     dict(

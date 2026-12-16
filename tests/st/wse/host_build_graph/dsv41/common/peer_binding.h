@@ -27,19 +27,6 @@ static_assert(sizeof(Endpoint) == 32);
 static_assert(offsetof(Endpoint, device_id) == 24);
 static_assert(offsetof(Endpoint, core_id) == 28);
 
-struct RouteObservation {
-    uint64_t source_base;
-    uint64_t source_extent;
-    uint64_t relative;
-    uint64_t address;
-    uint64_t bytes;
-    uint32_t source_device;
-    uint32_t source_core;
-    uint32_t consumer_device;
-    uint32_t foreign;
-};
-static_assert(std::is_standard_layout_v<RouteObservation> && std::is_trivially_copyable_v<RouteObservation>);
-static_assert(sizeof(RouteObservation) == 56);
 // The transport is a byte Tensor; native slicing checks the resulting bounds.
 template <class Tensor>
 inline auto publication_slot(const Tensor &transport, unsigned rank, uint64_t slot_bytes) {

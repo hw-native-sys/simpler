@@ -20,6 +20,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import m
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l20_c1_full.runner import run_with_worker
 from tests.st.wse.host_build_graph.dsv41.common.sparse_attn.fetch import FIELDS
 from tests.st.wse.host_build_graph.dsv41.layers.l20_c1_full import program
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -29,11 +30,17 @@ pytestmark = [
 ]
 
 
-def test_explicit_pool_offset(wse_layer_worker, st_device_ids, tmp_path):
+def test_explicit_pool_offset(request, wse_layer_worker, st_device_ids, tmp_path):
     offset = 0x1000000
     built = program.build(build_dir=tmp_path / "build", k_postprocess="four_pe")
     binding, _, _, _, _, evidence = run_with_worker(
-        wse_layer_worker, "l20_c1_full", tmp_path / "layer", built=built, pool_offset=offset, device_ids=st_device_ids
+        wse_layer_worker,
+        "l20_c1_full",
+        tmp_path / "layer",
+        chip_level=requested_chip_level(request),
+        built=built,
+        pool_offset=offset,
+        device_ids=st_device_ids,
     )
     pool = binding.outputs["main_cache"]["pool"]
     assert pool["global_offset"] == offset

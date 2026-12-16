@@ -17,6 +17,5 @@ constexpr unsigned PREFIX = 44032;
 constexpr unsigned CODES = 44096;
 constexpr unsigned SCALES = 76864;
 constexpr unsigned ROOT = 77888;
-constexpr unsigned OBS = 110656;
-constexpr unsigned ARENA = OBS + 4 * 8 * 56;
+constexpr unsigned ARENA = 110656;
 }  // namespace layout

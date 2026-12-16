@@ -21,6 +21,7 @@ import pytest
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_predecessor import NativeProducer
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l25_c1_reuse.runner import run_with_worker
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -30,9 +31,16 @@ pytestmark = [
 ]
 
 
-def test_l25_c1_reuse(wse_layer_worker, st_device_ids, tmp_path):
+def test_l25_c1_reuse(request, wse_layer_worker, st_device_ids, tmp_path):
     work = Path(os.environ["DSV41_LAYER_WORK"]) / "l25_c1_reuse"
-    run_with_worker(wse_layer_worker, "l25_c1_reuse", work, pto_isa_root=None, device_ids=st_device_ids)
+    run_with_worker(
+        wse_layer_worker,
+        "l25_c1_reuse",
+        work,
+        chip_level=requested_chip_level(request),
+        pto_isa_root=None,
+        device_ids=st_device_ids,
+    )
 
     root = Path(os.environ["DSV41_RUN_ROOT"]) / "layers"
     for layer, case in ((20, "l20_c1_full"), (24, "l24_c1_reindex")):

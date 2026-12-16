@@ -83,7 +83,6 @@ extern "C" void kernel_entry(int64_t *args) {
             reinterpret_cast<const uint8_t *>(tensor->buffer.addr) + tensor->start_offset
         );
         auto lane = peer::mixed_group(arena + layout::PACKET, 33792, rank % 8, 8, table, args[5], &barrier);
-        lane.observations = reinterpret_cast<peer::RouteObservation *>(arena + layout::OBS) + pe * 8;
         collect_wo_heads(
             rank, pe, arena + layout::PACKET, reinterpret_cast<uint32_t *>(arena + layout::PREFIX),
             arena + layout::CODES, arena + layout::SCALES, lane, block

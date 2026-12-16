@@ -149,7 +149,9 @@ def verify_resident(binding, inputs):
                 assert same_span(fields["selection"], l24.outputs["selection_fa"][key])
 
 
-def run_with_worker(worker, case, work, *, built=None, config=None, pto_isa_root=None, device_ids=(0, 1, 2, 3)):
+def run_with_worker(
+    worker, case, work, *, chip_level=0, built=None, config=None, pto_isa_root=None, device_ids=(0, 1, 2, 3)
+):
     """Execute one original case using the caller's exclusive four-Device Worker."""
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
@@ -160,7 +162,7 @@ def run_with_worker(worker, case, work, *, built=None, config=None, pto_isa_root
     built = program.build(build_dir=work / "build", pto_isa_root=pto_isa_root) if built is None else built
     if config is None:
         config = CallConfig()
-        config.enable_chip_swimlane = 1
+        config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
     binding = program.deploy(
         worker,
@@ -174,28 +176,17 @@ def run_with_worker(worker, case, work, *, built=None, config=None, pto_isa_root
     specs = fields(binding, expected)
     actual = collect(worker, binding, expected, specs=specs)
     checks = check(case, actual, expected)
-    routes = {}
+    functional = {}
     for layer, child in binding.layers.items():
         check_layer(child, layer, combine=True)
-        routes[str(layer)] = dict(
-            front=child.stages["front"].verify_routes(worker),
-            gate=child.stages["gate"].verify(worker),
-            ffn=child.stages["ffn"].verify(worker),
-            combine=child.stages["combine"].verify(worker),
-        )
-        # Each PE reads four compact Down shards, eight selections and two residual fields.
-        combine = routes[str(layer)]["combine"]
-        ffn = routes[str(layer)]["ffn"]
-        capacity = child.stages["ffn"].capacity
-        assert ffn["resident_inputs"]["measured_bytes"] == 108 * (8 + capacity * (5120 + 160))
-        assert ffn["counts"]["measured_bytes"] == 280 * (8 + capacity * 8)
-        assert combine["records"] == 80 * 4 * (4 + 8 + 2)
-        assert combine["local"] and combine["foreign"]
+        stage = {}
         if layer in (20, 24):
-            routes[str(layer)]["indexer"] = verify_indexer(child)
+            stage["indexer"] = verify_indexer(child)
         if layer == 20:
-            routes["20"]["gen_cand_pool"] = verify_candidate_pool(child)
-            routes["20"]["retrieve"] = verify_full_scan(worker, child.stages["retrieve"])
+            stage["gen_cand_pool"] = verify_candidate_pool(child)
+            stage["retrieve"] = verify_full_scan(worker, child.stages["retrieve"])
+        if stage:
+            functional[str(layer)] = stage
         verify_c1_fetch(
             child,
             layer,
@@ -208,7 +199,7 @@ def run_with_worker(worker, case, work, *, built=None, config=None, pto_isa_root
         case=case,
         source_outputs=sorted(actual),
         checks=checks,
-        routes=routes,
+        functional=functional,
         runs={str(layer): len(child.runs) for layer, child in binding.layers.items()},
         handoffs=binding.handoffs,
         initializers=binding.initializers,

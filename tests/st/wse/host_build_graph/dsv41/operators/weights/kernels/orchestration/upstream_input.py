@@ -20,7 +20,7 @@ def validate_source(worker, source):
     stage = source.get("producer_stage")
     if stage is not None:
         if type(stage) is not int or stage < 0 or "completion" in source:
-            raise ValueError("weights producer_stage is diagnostic metadata, exclusive with completion")
+            raise ValueError("weights producer_stage is exclusive with a completion handle")
         dependencies = ()
     else:
         # Reuse the common real Run/Task completion contract before querying any child.

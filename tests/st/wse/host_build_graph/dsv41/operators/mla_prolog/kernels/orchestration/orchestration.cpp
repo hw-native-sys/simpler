@@ -17,7 +17,7 @@ constexpr unsigned QaTensors = 2 * qa_norm::MaxCores;
 }  // namespace
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = QaTensors + 2 * window_qkv::KvCores + 2 + 1 + 2 * dsv41::CoreListWords};
+    return {.expected_arg_count = QaTensors + window_qkv::KvCores + 2 + 1 + 2 * dsv41::CoreListWords};
 }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {

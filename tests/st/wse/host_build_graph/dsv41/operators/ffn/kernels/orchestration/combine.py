@@ -45,9 +45,6 @@ class Binding:
         ready = self.transfers.launch(orch, handles["exchange"], config, dependencies=dependencies)
         return _launch(self, orch, handles["core"], 136, range(80), config, ready)
 
-    def verify(self, worker):
-        return self.transfers.verify(worker)
-
 
 def _layout():
     sizes = dict(
@@ -73,7 +70,7 @@ def _layout():
 
 def frame_bytes():
     """Include the seven metadata words and the reserved argument views in _launch."""
-    return _layout()[2] + 7 * 8 + 128 + 32
+    return _layout()[2] + 7 * 8 + 64 + 32
 
 
 def _destinations(memories, device_ids, sram_offset, outputs, routes, mixed, remote):

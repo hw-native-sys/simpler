@@ -17,6 +17,7 @@ from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
 from tests.st.wse.host_build_graph.dsv41.common import indexer_build
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application, runner
 from .application import cases
@@ -32,17 +33,18 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("case", cases)
-def test_li_chain(case, tmp_path, st_device_ids):
+def test_li_chain(request, case, tmp_path, st_device_ids):
     run_case(
         case,
         tmp_path,
+        chip_level=requested_chip_level(request),
         profile=os.environ["DSV41_PROFILE"],
         pto_isa_root=None,
         device_ids=st_device_ids,
     )
 
 
-def test_reuse_registration(tmp_path, st_device_ids, st_platform):
+def test_reuse_registration(request, tmp_path, st_device_ids, st_platform):
     """A second submission must not retain TaskHandles from the previous run."""
     built = indexer_build.add_qw(st_platform, with_k=True, build_dir=tmp_path / "build")
     with Worker(
@@ -64,7 +66,7 @@ def test_reuse_registration(tmp_path, st_device_ids, st_platform):
             return binding.launch_into(orch, registration, config)
 
         config = CallConfig()
-        config.enable_chip_swimlane = 1
+        config.enable_chip_swimlane = requested_chip_level(request)
         for generation in range(2):
             path = tmp_path / f"run_{generation}"
             path.mkdir()

@@ -48,7 +48,7 @@ class Program:
         return {
             count: worker.register(
                 ChipCallable.build(
-                    signature=[direction for _ in range(count) for direction in (D.INOUT, D.IN, D.IN, D.INOUT, D.INOUT)]
+                    signature=[direction for _ in range(count) for direction in (D.INOUT, D.IN, D.IN, D.INOUT)]
                     + [D.SCALAR] * 8,
                     func_name="aicpu_orchestration_entry",
                     config_name="aicpu_orchestration_config",
@@ -65,7 +65,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_dispatch=T
     compiler = Compiler(platform, recipes_dispatch=recipes_dispatch)
     root = Path(__file__).parent / "kernels"
     core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 4,
+        signature=[D.INOUT, D.IN, D.IN, D.INOUT] + [D.SCALAR] * 4,
         binary=compiler.compile_incore(
             str(root / "incore/kernel.cpp"),
             core_type="",

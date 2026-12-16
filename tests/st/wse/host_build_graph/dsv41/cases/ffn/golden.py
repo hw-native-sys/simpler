@@ -36,7 +36,6 @@ def make_inputs(case):
             else:
                 shards.append((np.zeros((0, 5120), "u1"), np.zeros((0, 160), "u1")))
         inputs = dict(options=dict(seed=41112), shards=shards, expert_weights=weights)
-    inputs["options"]["observe_sync"] = True
     inputs["options"]["remapped"] = case == "remapped"
     if case == "shared_layout":
         matrix = np.empty((5120, 4608), "u1")
@@ -76,9 +75,6 @@ def reference(inputs):
         expected[f"slot{slot}_expert_full_q"] = np.broadcast_to(hidden_q, (20, cap, 2304))
         expected[f"slot{slot}_expert_full_s"] = np.broadcast_to(hidden_s, (20, cap, 72))
         expected[f"slot{slot}_result"] = result[None]
-    if inputs["options"].get("observe_sync"):
-        counters = np.asarray([4, 4, 4, 4], "<u8").view("u1").reshape(1, 32)
-        expected["ffn_sync"] = np.broadcast_to(counters, (120, 1, 32))
     return expected
 
 
@@ -133,7 +129,7 @@ def check_precision(case, views):
             results[name] = dict(passed=False, elements=int(reference_value.size), reason="missing output")
             continue
         actual = np.stack([value for _, value in sorted(views[name].items())])
-        if name == "ffn_sync" or actual.shape != reference_value.shape:
+        if actual.shape != reference_value.shape:
             results[name] = measure(actual, reference_value, "exact")
             continue
         slot = int(name[4])

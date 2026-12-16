@@ -11,12 +11,11 @@
 #include "orchestration_api.h"
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = 20 * 4 + 5};
+    return {.expected_arg_count = 20 * 4 + 4};
 }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    const unsigned phase = args.scalar<unsigned>(0), observe = args.scalar<unsigned>(1),
-                   masked = args.scalar<unsigned>(2);
+    const unsigned phase = args.scalar<unsigned>(0), write_lookup = args.scalar<unsigned>(1);
     const auto device = rt_wse_device_id();
     const unsigned count = phase == 0 ? 1 : 20;
     CoreTaskArgs blocks[20];
@@ -27,8 +26,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         blocks[i].add_input(args.tensor(2 * i + 1).ref());
         blocks[i].add_input(args.tensor(40).ref());
         blocks[i].add_inout(args.tensor(41).ref());
-        blocks[i].add_scalar(phase, args.scalar<unsigned>(3 + 2 * i), device, observe, masked);
-        launch.placement.emplace_back(args.scalar<unsigned>(4 + 2 * i));
+        blocks[i].add_scalar(phase, args.scalar<unsigned>(2 + 2 * i), device, write_lookup);
+        launch.placement.emplace_back(args.scalar<unsigned>(3 + 2 * i));
         launch.block_args.push_back(&blocks[i]);
     }
     CoreTaskArgs invocation;

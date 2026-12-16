@@ -18,6 +18,7 @@ from simpler.task_interface import CallConfig
 from tests.st.wse.host_build_graph.dsv41.common.deployment import FA_GROUPS
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.deploy import prepare_standalone
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.program import build_program
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from .application import cases, example, final_checks
 
@@ -35,7 +36,7 @@ def sparse_attn_profile(dsv41_profile):
 
 
 @pytest.mark.parametrize("case", cases)
-def test_sparse_attn(case, tmp_path, st_platform, st_device_ids, sparse_attn_profile):
+def test_sparse_attn(request, case, tmp_path, st_platform, st_device_ids, sparse_attn_profile):
     assert st_platform == "wsesim"
     assert sparse_attn_profile["hardware"]["core_count"] == 30
     assert sparse_attn_profile["hardware"]["pe_per_core"] == 4
@@ -56,6 +57,7 @@ def test_sparse_attn(case, tmp_path, st_platform, st_device_ids, sparse_attn_pro
         def run(inputs):
             deployment = prepare_standalone(worker, inputs, device_ids=device_ids)
             config = CallConfig()
+            config.enable_chip_swimlane = requested_chip_level(request)
             config.output_prefix = str(tmp_path / "run")
 
             def launch(orch, _args, _config):

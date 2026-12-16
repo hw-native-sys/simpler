@@ -10,7 +10,6 @@
 """Observe Engram output views and every executed peer read."""
 
 import json
-import struct
 from pathlib import Path
 
 import numpy as np
@@ -18,56 +17,21 @@ from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from ...common.exchange.native import upload
-from ...common.peer_binding import ROUTE_BYTES
 from ...common.tensor_transfer import Endpoint
 from ...operators.engram import program
 from ...operators.engram.kernels.orchestration import layout as L
 from ..common.native_validation import read
-from . import application
+from . import application, golden
 
 
-def verify_routes(worker, binding, device_ids, owners):
-    counts = {}
+def check_owners(binding, device_ids, owners):
     for rank, arena in enumerate(binding.arenas):
         child, core = owners[rank] % 4, owners[rank] // 4
         assert (arena.child, arena.device_id, arena.core) == (child, device_ids[child], core)
-        assert binding.outputs["y"][rank].address.base == arena.address.base + L.Y
-        raw = read(worker, arena.slice(L.ROUTES, 92 * ROUTE_BYTES), "u1", (-1,))
-        spans = {pe: ("packet", pe, L.SOURCE_PACKET, 12672) for pe in range(4)}
-        if binding.observe_lookup and rank == 0:
-            spans.update({4 + pe: ("rows", pe, L.SOURCE_ROWS, 192) for pe in range(4)})
-        if not binding.all_masked:
-            if rank < 4:
-                spans.update({8 + r: ("reduce", r, rank * 128, 128) for r in range(80)})
-            spans.update({88 + pe: ("gather", pe, pe * 128, 128) for pe in range(4) if pe != rank})
-        for index in range(92):
-            record = struct.unpack_from("<5Q4I", raw, index * ROUTE_BYTES)
-            if index not in spans:
-                assert not any(record)
-                continue
-            role, source, offset, size = spans[index]
-            src = binding.arenas[source]
-            remote = src.device_id != arena.device_id
-            address = binding.peers.publications[source][child].base if remote else src.address.base
-            extent = (L.PACKET if binding.observe_lookup else L.SOURCE_ROWS) if source < 4 else L.SOURCE_PACKET
-            assert record == (
-                src.address.base,
-                extent,
-                offset,
-                address + offset,
-                size,
-                src.device_id,
-                src.core,
-                arena.device_id,
-                remote,
-            ), (rank, role, source, record)
-            tally = counts.setdefault(role, dict(sram=0, gm=0))
-            tally["gm" if remote else "sram"] += 1
-    assert all(t["gm"] and t["sram"] for t in counts.values())
-    return counts
+        assert binding.outputs["y"][rank].address.base == arena.address.base + (L.ARENA if binding.all_masked else L.Y)
 
 
-def run_case(case, work, *, device_ids, chip_level):
+def run_case(case, work, *, chip_level=0, device_ids):
     work = Path(work)
     owners = tuple(range(1, 120)) + (0,) if case == "remapped" else tuple(range(120))
     worker = Worker(
@@ -95,16 +59,19 @@ def run_case(case, work, *, device_ids, chip_level):
             config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
             completion = binding.launch(entry, config=config)
-            completion.wait(timeout=600)
-            evidence["routes"] = verify_routes(worker, binding, device_ids, owners)
+            if completion is not None:
+                completion.wait(timeout=600)
+            check_owners(binding, device_ids, owners)
             outputs = {}
             for name, endpoints in binding.outputs.items():
                 dtype = "bf16" if name in ("kv", "y", "low_amplitude_y") else "u1"
                 rows = 1 if name.startswith("masked_y_") or name == "low_amplitude_y" else 8
                 outputs[name] = np.stack([read(worker, e, dtype, (rows, -1)) for e in endpoints])
                 names[id(outputs[name])] = name
+            if case == "fixed_batch":
+                _check_layer_lookup(worker, inputs, owners, device_ids, entry, work, outputs["y"], evidence, chip_level)
             if case == "all_masked":
-                check_passthrough(worker, device_ids, binding, completion)
+                check_passthrough(worker, device_ids, binding, completion, entry, work, chip_level)
             return outputs
 
         def compare(actual, expected, *, exact=False, atol=0, rtol=0, max_nrms=None):
@@ -161,13 +128,35 @@ def verify_handoff(worker, binding, inputs):
             assert stage.residual[rank] is resident["x"]["endpoints"][rank]
         if "pre_mix" in resident:
             assert front.front.inputs["pre_mix"][rank] is resident["pre_mix"]["endpoints"][rank]
+    assert stage.worker is worker
     if stage.all_masked:
         assert stage.peers is None and stage.outputs["y"] is stage.residual
         return {"bypass": True}
-    return verify_routes(worker, stage, binding.device_ids, range(120))
+    for rank, arena in enumerate(stage.arenas):
+        assert stage.outputs["y"][rank].address.base == arena.address.base + L.Y
+    return {"bypass": False}
 
 
-def check_passthrough(worker, device_ids, binding, completion):
+def _check_layer_lookup(worker, inputs, owners, device_ids, entry, work, reference, evidence, chip_level):
+    quiet = program.deploy(
+        worker,
+        inputs,
+        owners=owners,
+        device_ids=device_ids,
+        lookup_outputs=False,
+        arena_offset=8 * 1024**2,
+    )
+    assert tuple(quiet.outputs) == ("y",) and quiet.write_lookup is False
+    config = CallConfig()
+    config.enable_chip_swimlane = chip_level
+    config.output_prefix = str(work / "capture-layer-lookup")
+    quiet.launch(entry, config=config).wait(timeout=600)
+    observed = np.stack([read(worker, endpoint, "bf16", (8, -1)) for endpoint in quiet.outputs["y"]])
+    np.testing.assert_array_equal(observed, reference)
+    evidence["layer_lookup_y"] = dict(passed=True, exact=True, elements=int(observed.size))
+
+
+def check_passthrough(worker, device_ids, binding, completion, entry, work, chip_level):
     mask = np.ones(8, dtype=bool)
     upstream = binding.resident_output(completion)
     resident = program.deploy(worker, dict(image_mask=mask, x=upstream), device_ids=device_ids)
@@ -186,3 +175,27 @@ def check_passthrough(worker, device_ids, binding, completion):
             owner = owners[rank]
             assert (y.device_id, y.core) == (device_ids[owner % 4], owner // 4)
             np.testing.assert_array_equal(read(worker, y, "<u2", (8, 4, 64)), bits[..., rank * 64 : (rank + 1) * 64])
+
+    produced = program.deploy(
+        worker,
+        golden.make_inputs("fixed_batch"),
+        device_ids=device_ids,
+        lookup_outputs=True,
+        arena_offset=8 * 1024**2,
+    )
+    config = CallConfig()
+    config.enable_chip_swimlane = chip_level
+    config.output_prefix = str(work / "capture-producer")
+    handle = produced.launch(entry, config=config)
+    assert handle is not None
+    handle.wait(timeout=600)
+    observed = [read(worker, endpoint, "<u2", (8, 4, 64)) for endpoint in produced.outputs["y"]]
+    chained = program.deploy(
+        worker,
+        dict(image_mask=mask, x=dict(endpoints=produced.outputs["y"], completion=handle)),
+        device_ids=device_ids,
+    )
+    assert chained.peers is None and chained.outputs["y"] is produced.outputs["y"]
+    assert chained.launch(None) is handle
+    for endpoint, previous in zip(chained.outputs["y"], observed, strict=True):
+        np.testing.assert_array_equal(read(worker, endpoint, "<u2", (8, 4, 64)), previous)

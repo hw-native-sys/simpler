@@ -15,6 +15,7 @@ import pytest
 
 from tests.st.wse.host_build_graph.dsv41.cases.k.application import cases
 from tests.st.wse.host_build_graph.dsv41.cases.k.runner import run_case
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -25,20 +26,22 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("case", cases)
-def test_k(case, tmp_path, st_device_ids):
+def test_k(request, case, tmp_path, st_device_ids):
     run_case(
         case,
         tmp_path,
+        chip_level=requested_chip_level(request),
         profile=os.environ["DSV41_PROFILE"],
         pto_isa_root=None,
         device_ids=st_device_ids,
     )
 
 
-def test_four_pe_tree(tmp_path, st_device_ids):
+def test_four_pe_tree(request, tmp_path, st_device_ids):
     run_case(
         "tree_sensitive",
         tmp_path,
+        chip_level=requested_chip_level(request),
         profile=os.environ["DSV41_PROFILE"],
         k_postprocess="four_pe",
         device_ids=st_device_ids,
@@ -46,10 +49,11 @@ def test_four_pe_tree(tmp_path, st_device_ids):
 
 
 @pytest.mark.parametrize("source_mode", ("external", "latent", "cache"))
-def test_k_public_binding(source_mode, tmp_path, st_device_ids):
+def test_k_public_binding(request, source_mode, tmp_path, st_device_ids):
     run_case(
         "pipeline",
         tmp_path,
+        chip_level=requested_chip_level(request),
         profile=os.environ["DSV41_PROFILE"],
         pto_isa_root=None,
         source_mode=source_mode,

@@ -36,11 +36,6 @@ extern "C" void retrieval_scan_and_select(int64_t *args) {
     auto scale_group =
         peer::mixed_group(reinterpret_cast<uint8_t *>(scales[0].sram), scales[0].extent, token, 8, scales, device);
     const auto *cand_pool = meta[12] ? scan_tensor<uint32_t>(args[4]) : nullptr;
-    if (!cand_pool) {
-        auto *routes = reinterpret_cast<peer::RouteObservation *>(arena + meta[13]);
-        key_group.observations = routes + 8 * pe;
-        scale_group.observations = routes + 8 * (4 + pe);
-    }
     peer::Group lane{arena + summary_offset(padded, capacity),
                      uint64_t(2 + 2 * (local_k + local_b)) * 4,
                      stripe,

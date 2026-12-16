@@ -128,7 +128,6 @@ def make_qw_inputs(inputs, cores):
         mode=1,
         quant_mode=mode,
         phase_stride=stride,
-        members=tuple(range(cores)),
         sources=source,
         weight_payload=np.concatenate(weights),
         weight_scales=np.concatenate(scales),
@@ -150,7 +149,6 @@ def q_arguments(inputs, ids=QW_IDS):
         kernel_id=ids["q"],
         gather_kernel_id=ids["gather"],
         auxiliary_routes=False,
-        emit_progress=False,
     )
 
 
@@ -210,31 +208,21 @@ def _q_fields(inputs, owners):
     for name in NATIVE_FIELDS:
         fields.append((name, cursor, sizes[name]))
         cursor += _aligned(sizes[name])
-    return (*fields, ("layout", cursor, 96))
+    return (*fields, ("layout", cursor, 8 * len(NATIVE_FIELDS)))
 
 
 def _k_fields(inputs):
-    rows = len(inputs["x"])
+    from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration.deploy import (  # noqa: PLC0415
+        pipeline_field_sizes,
+    )
+
     members = tuple(inputs.get("k_members", range(8)))
     owner = inputs.get("k_owner", members[0])
     result = {}
     for rank, member in enumerate(members):
-        sizes = [("x", 128 * 64 * 2), ("wk", 128 * 64 * 2), ("partial", 128 * 128 * 4)]
-        for name in ("gamma", "sine", "cosine", "ht"):
-            used = member == owner and (name != "ht" or inputs.get("quant_mode") != 2)
-            sizes.append((name, np.asarray(inputs[name]).nbytes if used else 128))
-        for name, size in (
-            ("norm", rows * 256),
-            ("rope", rows * 256),
-            ("output", rows * 256),
-            ("cube", rows * 512),
-            ("records", rows * 68),
-        ):
-            sizes.append((name, size if member == owner else 128))
-        sizes.extend((("metadata", 128), ("routes", 4 * 8 * 56)))
         cursor = 0
         fields = []
-        for name, size in sizes:
+        for name, size in pipeline_field_sizes(inputs, member=member, owner=owner, rows=len(inputs["x"])):
             fields.append((name, cursor, size))
             cursor += _aligned(size)
         result[rank] = tuple(fields)

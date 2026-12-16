@@ -34,15 +34,13 @@ POST_NAMES = (
     "sine",
     "cosine",
     "ht",
-    "norm",
     "rope",
     "output",
-    "cube",
     "records",
     "payload",
     "scales",
 )
-PIPE_NAMES = ("x", "wk", "partial", "gamma", "sine", "cosine", "ht", "norm", "rope", "output", "cube", "records")
+PIPE_NAMES = ("x", "wk", "partial", "gamma", "sine", "cosine", "ht", "rope", "output", "records")
 
 
 @dataclass
@@ -60,7 +58,6 @@ class Binding:
     input_dependencies: tuple
     deferred_input: bool
     rows: int
-    diagnostics: bool
     quant_mode: int
     observe_input: bool
     traffic: dict
@@ -84,9 +81,7 @@ class Binding:
             if self.observe_input:
                 outputs["input_k64"] = tuple(self.fields[r, "x"] for r in range(8))
             return outputs
-        return {
-            name: self.fields[rank, name] for name in POST_NAMES if self.diagnostics or name not in ("norm", "cube")
-        }
+        return {name: self.fields[rank, name] for name in POST_NAMES}
 
     def launch(self, orch, handles, config, *, dependencies=(), delivery_handles=None, writeback_handles=None):
         if self.deferred_input and not dependencies:
@@ -118,6 +113,24 @@ class Binding:
                 worker, self.writeback.counts
             )
         return delivery, writeback
+
+
+def pipeline_field_sizes(inputs, *, member, owner, rows):
+    """SRAM field order shared by the K pipeline allocator and its preflight."""
+    resident = member == owner
+    sizes = [("x", 128 * 64 * 2), ("wk", 128 * 64 * 2), ("partial", 128 * 128 * 4)]
+    for name in ("gamma", "sine", "cosine", "ht"):
+        sizes.append(
+            (
+                name,
+                int(np.asarray(inputs[name]).nbytes)
+                if resident and (name != "ht" or inputs.get("quant_mode") != 2)
+                else 128,
+            )
+        )
+    for name, size in (("rope", rows * 128 * 2), ("output", rows * 128 * 2), ("records", rows * 68)):
+        sizes.append((name, size if resident else 128))
+    return tuple(sizes)
 
 
 def index_key_arguments(projection, ht, *, rows, quant_mode=2):
@@ -296,41 +309,40 @@ def prepare(  # noqa: PLR0912,PLR0913,PLR0915
         return endpoint
 
     for rank, source_owner in enumerate(members):
+        sizes = dict(pipeline_field_sizes(inputs, member=source_owner, owner=owner, rows=rows)) if pipeline else {}
         if pipeline:
             wk = np.asarray(inputs["wk"])
             padded = None
             if external is None and latent is None and shards is None:
                 x = np.asarray(inputs["x"])
                 padded = np.pad(x[:, rank * 64 : (rank + 1) * 64], ((0, 128 - rows), (0, 0))).tobytes()
-            target = allocate(rank, "x", 128 * 64 * 2, padded)
+            target = allocate(rank, "x", sizes["x"], padded)
             if external is not None:
                 source = external[source_owner]
                 if not isinstance(source, Endpoint) or source.nbytes != target.nbytes:
                     raise ValueError("K external X must bind a complete padded native Endpoint")
-            allocate(rank, "wk", 128 * 64 * 2, np.ascontiguousarray(wk[:, rank * 64 : (rank + 1) * 64]).tobytes())
-            allocate(rank, "partial", 128 * 128 * 4)
+            allocate(rank, "wk", sizes["wk"], np.ascontiguousarray(wk[:, rank * 64 : (rank + 1) * 64]).tobytes())
+            allocate(rank, "partial", sizes["partial"])
         else:
             allocate(rank, "reduced", 3 * 128 * 4, np.asarray(inputs["reduced"], "<f4").tobytes())
         for name in ("gamma", "sine", "cosine", "ht"):
-            used = (not pipeline or source_owner == owner) and (name != "ht" or mode != 2)
-            if used:
-                value = np.ascontiguousarray(inputs[name])
-                allocate(rank, name, value.nbytes, value.tobytes())
-            else:
-                allocate(rank, name, 128)
+            value = np.ascontiguousarray(inputs[name])
+            allocate(
+                rank,
+                name,
+                sizes[name] if pipeline else value.nbytes,
+                None if pipeline and (source_owner != owner or (name == "ht" and mode == 2)) else value.tobytes(),
+            )
         for name, size in (
-            ("norm", rows * 128 * 2),
             ("rope", rows * 128 * 2),
             ("output", rows * 128 * 2),
-            ("cube", rows * 128 * 4),
             ("records", rows * 68),
         ):
-            allocate(rank, name, 128 if pipeline and source_owner != owner else size)
+            allocate(rank, name, sizes[name] if pipeline else size)
         if not pipeline:
             allocate(rank, "payload", rows * 64)
             allocate(rank, "scales", rows * 4)
-        allocate(rank, "metadata", 128)
-        allocate(rank, "routes", 4 * 8 * 56)
+            allocate(rank, "metadata", 128)
     cache = inputs.get("index_cache")
     if cache is not None:
         if not pipeline:
@@ -410,7 +422,6 @@ def prepare(  # noqa: PLR0912,PLR0913,PLR0915
                 fields[rank, name].tensor(), TensorArgType.INPUT if index in input_fields else TensorArgType.INOUT
             )
         args.add_tensor(peers.endpoints[0] if pipeline else fields[rank, "metadata"].tensor(), TensorArgType.INPUT)
-        args.add_tensor(fields[rank, "routes"].tensor(), TensorArgType.INOUT)
     for scalar in (
         len(members),
         int(pipeline),
@@ -435,7 +446,6 @@ def prepare(  # noqa: PLR0912,PLR0913,PLR0915
         dependencies,
         deferred_input,
         rows,
-        bool(inputs.get("diagnostics", False)),
         mode,
         observe_input,
         traffic,

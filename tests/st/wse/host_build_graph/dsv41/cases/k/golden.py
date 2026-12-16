@@ -223,23 +223,18 @@ def make_inputs(case):
 
 
 def reference(inputs):
-    norm, rope, cube, output = postprocess(
+    _norm, rope, _cube, output = postprocess(
         inputs["reduced"], decode(inputs["gamma"]), inputs["sine"], inputs["cosine"], decode(inputs["ht"])
     )
     records = quantize_k(output)
     result = dict(
-        norm=norm,
         rope=rope,
         output=output,
-        cube=cube,
         records=records,
         payload=records[:, :64].copy(),
         scales=records[:, 64:].copy(),
     )
     result.update({name: inputs[name] for name in ("reduced", "gamma", "sine", "cosine", "ht")})
-    if not inputs.get("diagnostics", False):
-        del result["cube"]
-        del result["norm"]
     for name in ("gamma", "ht"):
         result[name] = decode(result[name])
     return {

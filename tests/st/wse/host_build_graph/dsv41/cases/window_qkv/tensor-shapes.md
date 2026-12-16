@@ -80,8 +80,8 @@ path. Mode 18 uses one K128 panel per rank and preserves the FP32 reduction orde
 The independent test runs both original cases through the default compensated
 entry and also runs the synthetic case with explicitly uncompensated Q.
 It poisons the output and published partial buffers before replay, then checks
-precision with finite inputs and verifies fresh observations for both local SRAM
-and foreign GM. Each replay checks that all three KV stages execute on
+precision with finite inputs. With chip swimlanes enabled, each replay also
+checks that all three KV stages execute on
 Cores 20–29 on every reticle.
 
 Run the independent projection and cache cases and the MLA composition with

@@ -9,16 +9,18 @@
 
 """Versioned LI frontend contract. Ranges are elements, exchange offsets bytes.
 
-Stage roles reuse physical cores sequentially. An unsupported reduction is a
-launch error, not a request to pad the member list with idle cores.
+Physical owners are cores 0..119. Stages may reuse those owners. Only a scan
+partition requires eight groups that cover every owner. An unsupported
+reduction is a launch error, not a request to pad the member list with idle
+cores. This topology does not add a 120-member SUM.
 """
 
-import struct
 from dataclasses import asdict, dataclass
-from functools import cached_property
+
+from .topology import CORES, LI_GROUPS
 
 VERSION = 1
-SUM_MEMBERS = (8, 32, 36, 80, 128, 144)
+SUM_MEMBERS = (8, 32, 36, 80)
 
 
 @dataclass(frozen=True)
@@ -62,7 +64,7 @@ class ExchangePlan:
         members = set(self.members)
         if not members or len(members) != len(self.members):
             raise ValueError(self.name + ": distinct ordered members required")
-        if any(type(c) is not int or not 0 <= c < 144 for c in self.members):
+        if any(type(c) is not int or not 0 <= c < CORES for c in self.members):
             raise ValueError(self.name + ": invalid physical core")
         written = {}
         for s in self.segments:
@@ -82,26 +84,6 @@ class ExchangePlan:
                 raise ValueError(self.name + ": overlapping destination ownership")
         return self
 
-    @cached_property
-    def _by_receiver(self):
-        """One validation and ordered partition for this immutable exchange."""
-        self.validate()
-        by_receiver = {member: [] for member in self.members}
-        for segment in self.segments:
-            if segment.count:
-                by_receiver[segment.receiver].append(segment)
-        return by_receiver
-
-    def wire(self, core, members=None):
-        """Device Segment is four uint32: source rank, src, dst, byte count."""
-        segments = self._by_receiver.get(core, ())
-        ranks = {c: r for r, c in enumerate(self.members if members is None else members)}
-        if not set(self.members) <= set(ranks):
-            raise ValueError("execution group does not contain exchange members")
-        return b"".join(
-            struct.pack("<4I", ranks[s.source], s.source_offset, s.destination_offset, s.count) for s in segments
-        )
-
 
 @dataclass(frozen=True)
 class ReductionPlan:
@@ -113,6 +95,10 @@ class ReductionPlan:
     order: str = "rank_ascending"
 
     def validate(self, launch=False):
+        if any(type(member) is not int or not 0 <= member < CORES for member in self.members) or (
+            type(self.owner) is not int or not 0 <= self.owner < CORES
+        ):
+            raise ValueError("invalid physical core")
         if (
             len(set(self.members)) != len(self.members)
             or self.owner not in self.members
@@ -137,7 +123,7 @@ def _cover(tasks, rows, channels, stage, unit):
     # Byte-sized fixtures and the production shapes fit comfortably in this map.
     coverage = bytearray(rows * channels)
     for t in tasks:
-        if type(t.core) is not int or not 0 <= t.core < 144:
+        if type(t.core) is not int or not 0 <= t.core < CORES:
             raise ValueError(stage + ": invalid core")
         rb, re = t.rows
         cb, ce = t.channels
@@ -253,9 +239,11 @@ class FrontendPlan:
             raise ValueError("Q_b uses complete K; split-K is not this profile")
         if len(self.li_receivers) != self.query_count or any(not x or len(set(x)) != len(x) for x in self.li_receivers):
             raise ValueError("distinct nonempty per-query LI receiver lists required")
-        if any(not 0 <= c < 144 for row in self.li_receivers for c in row):
+        if any(type(c) is not int or not 0 <= c < CORES for row in self.li_receivers for c in row):
             raise ValueError("invalid LI receiver core")
-        if len(self.k_token_owners) != self.query_count or any(not 0 <= c < 144 for c in self.k_token_owners):
+        if len(self.k_token_owners) != self.query_count or any(
+            type(c) is not int or not 0 <= c < CORES for c in self.k_token_owners
+        ):
             raise ValueError("one explicit K token owner per row required")
         # K and weights projection tasks cover K, not M/N. Output overlap is the declared SUM.
         for tasks, width, label in ((self.wk_tasks, 512, "wk"), (self.weights_tasks, 5120, "weights")):
@@ -266,7 +254,8 @@ class FrontendPlan:
                 b, e = t.k
                 expected_channels = (0, 128) if label == "wk" else (0, 32)
                 if (
-                    not 0 <= t.core < 144
+                    type(t.core) is not int
+                    or not 0 <= t.core < CORES
                     or t.rows != (0, self.query_count)
                     or t.channels != expected_channels
                     or not 0 <= b <= e <= width
@@ -392,11 +381,12 @@ def default_plan(  # noqa: PLR0913
     wk_cores = tuple(range(8)) if wk_cores is None else tuple(wk_cores)
     weights_cores = tuple(range(80)) if weights_cores is None else tuple(weights_cores)
     k_token_owners = tuple(range(query_count)) if k_token_owners is None else tuple(k_token_owners)
-    li_receivers = (
-        tuple(tuple(range(r * 16, (r + 1) * 16)) for r in range(query_count))
-        if li_receivers is None
-        else tuple(tuple(x) for x in li_receivers)
-    )
+    if li_receivers is None:
+        if query_count != len(LI_GROUPS):
+            raise ValueError("explicit li_receivers are required unless the plan has eight query rows")
+        li_receivers = LI_GROUPS
+    else:
+        li_receivers = tuple(tuple(x) for x in li_receivers)
     return FrontendPlan(
         query_count,
         qr_width,
@@ -457,9 +447,15 @@ def make_q_inputs(case, spec=None):
     )
 
 
+def resident_roles(plan):
+    """Q arithmetic and four exchanges. Weights projection cores stay on their own executable."""
+    return (
+        *(task.core for tasks in (plan.qr_tasks, plan.qb_tasks, plan.wk_tasks) for task in tasks),
+        plan.weights_owner,
+        *plan.k_token_owners,
+        *(core for group in plan.li_receivers for core in group),
+    )
+
+
 def q_core_count(inputs):
-    p = inputs["plan"]
-    # This executor covers Q arithmetic and four exchanges; weights projection
-    # and SUM use the separate eighty-core executable. Count only resident roles.
-    roles = [t.core for ts in (p.qr_tasks, p.qb_tasks, p.wk_tasks) for t in ts] + [p.weights_owner]
-    return 1 + max(roles + list(p.k_token_owners) + [c for row in p.li_receivers for c in row])
+    return 1 + max(resident_roles(inputs["plan"]))

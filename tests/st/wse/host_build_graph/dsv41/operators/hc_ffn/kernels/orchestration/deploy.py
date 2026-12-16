@@ -153,12 +153,9 @@ def prepare(
             ("statistics", L.STATISTICS, 1024),
             ("ffn_coeff", L.FFN_COEFF, 768),
             ("norm", L.NORM, 1024),
-            ("observations", L.OBS, 17920),
         ]:
             writes.append((f"{name}[{rank}]", endpoint(rank, offset, size)))
     host_binding.validate(memories, device_ids, live=live, writes=writes)
-    for address in addresses:
-        upload(worker, address + L.OBS, bytes(17920))
     for address, payload in uploads:
         upload(worker, address, payload)
     binding = bind_peers(

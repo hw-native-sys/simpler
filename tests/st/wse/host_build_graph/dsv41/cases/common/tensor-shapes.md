@@ -108,8 +108,7 @@ compressor layouts, `gather_segments` generates whole segments in PE order.
 PE `p` handles segment indices `p, p+4, ...` so it can consume its own column
 stripe. Empty slices and ranks without output participate in the same group
 barriers. Native copies use 1×128 M16 byte tiles with a dynamic valid column count and RowMajor memory views.
-The per-PE route records in the [window cache case](../window_cache/tensor-shapes.md)
-cover the 32-byte slices of each aligned 128-byte payload. Same-Device
+Same-Device
 reads resolve to peer SRAM. Remote reads consume an earlier shared-GM
 publication and finish before the producer may reuse the region.
 

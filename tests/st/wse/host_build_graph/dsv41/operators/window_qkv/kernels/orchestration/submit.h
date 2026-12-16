@@ -31,7 +31,7 @@ inline unsigned core_count(unsigned mode) {
 
 inline unsigned tensor_count(unsigned mode) {
     const unsigned count = core_count(mode);
-    return mode == 18 ? 2 * count + 2 : count;
+    return mode == 18 ? count + 2 : count;
 }
 
 inline void submit(
@@ -60,10 +60,9 @@ inline void submit(
     CoreTaskArgs blocks[QueryCores];
     for (unsigned local = 0; local < count; ++local) {
         if (kv) {
-            blocks[local].add_inout(args.tensor(tensor_base + 2 * local).ref());
-            blocks[local].add_input(args.tensor(tensor_base + 2 * count).ref());
-            blocks[local].add_inout(args.tensor(tensor_base + 2 * local + 1).ref());
-            blocks[local].add_inout(args.tensor(tensor_base + 2 * count + 1).ref());
+            blocks[local].add_inout(args.tensor(tensor_base + local).ref());
+            blocks[local].add_input(args.tensor(tensor_base + count).ref());
+            blocks[local].add_inout(args.tensor(tensor_base + count + 1).ref());
             blocks[local].add_scalar(4 * local + child, phase, device);
         } else {
             blocks[local].add_inout(args.tensor(tensor_base + local).ref());

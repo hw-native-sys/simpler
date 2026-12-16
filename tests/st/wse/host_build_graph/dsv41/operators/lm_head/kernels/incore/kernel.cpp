@@ -20,7 +20,6 @@ using Sum = pto::CubeAccumulatorM32<float, 16, 8>;
 struct Sums {
     Sum u[9];
     Sum m[8];
-    uint64_t *counts;
 };
 template <bool First, bool BankU>
 __attribute__((always_inline)) static inline void update_group(BF *weight, Right &input, Sum &previous) {
@@ -34,21 +33,15 @@ __attribute__((always_inline)) static inline void update_group(BF *weight, Right
 }
 template <bool First>
 __attribute__((always_inline)) static inline void
-project_panel(const Input &input, unsigned k, BF *weight, unsigned pe, unsigned width, Sums &sums, uint64_t *counts) {
+project_panel(const Input &input, unsigned k, BF *weight, unsigned pe, unsigned width, Sums &sums) {
     Right right;
     input.load(right, k);
-    if (pe == 0) {
-        ++counts[0];
-        counts[1] += 8 * 64 * sizeof(BF);
-    }
     for (unsigned group = 0; group < 9; ++group) {
         update_group<First, true>(weight + (group * 64 + pe * 16) * 5120, right, sums.u[group]);
-        ++counts[2];
     }
     for (unsigned group = 9; group < 17; ++group) {
         const unsigned n = group * 64 + pe * 16;
         update_group<First, false>(weight + (n < width ? n : 1024) * 5120, right, sums.m[group - 9]);
-        ++counts[2];
     }
 }
 template <unsigned Group>
@@ -60,7 +53,6 @@ __attribute__((always_inline)) static inline void store_sum(BF *dst, unsigned wi
         dst, {}, {static_cast<int>(width)}
     );
     pto::TSTORE(output, rounded);
-    ++sums.counts[3];
 }
 template <unsigned Group = 0>
 __attribute__((always_inline)) static inline void publish(BF *dst, unsigned pe, unsigned width, Sums &sums) {
@@ -75,23 +67,18 @@ static T *pointer(int64_t value) {
     return reinterpret_cast<T *>(tensor.buffer.addr + tensor.start_offset);
 }
 extern "C" void vocab_project(int64_t *args) {
-    const unsigned pe = get_pe_id(), rank = args[5], device = args[6];
+    const unsigned pe = get_pe_id(), rank = args[4], device = args[5];
     auto group =
         peer::mixed_group(pointer<uint8_t>(args[0]), 8 * 5120 * 2, 0, 1, pointer<peer::Endpoint>(args[3]), device);
-    group.observations = pointer<peer::RouteObservation>(args[4]) + pe;
     Input input(group, pointer<BF>(args[0]));
     auto *weights = pointer<BF>(args[2]);
     auto *partial = pointer<BF>(args[1]);
     constexpr unsigned tiles = 129280 / 16;
     const unsigned width = 16 * (((rank + 1) * tiles / 120) - (rank * tiles / 120));
-    auto *counts = reinterpret_cast<uint64_t *>(pointer<uint8_t>(args[4]) + 4 * 56) + pe * 4;
-    for (unsigned index = 0; index < 4; ++index)
-        counts[index] = 0;
     Sums sums;
-    sums.counts = counts;
-    project_panel<true>(input, 0, weights, pe, width, sums, counts);
+    project_panel<true>(input, 0, weights, pe, width, sums);
     for (unsigned k = 64; k < 5120; k += 64)
-        project_panel<false>(input, k, weights + k, pe, width, sums, counts);
+        project_panel<false>(input, k, weights + k, pe, width, sums);
     publish(partial, pe, width, sums);
 }
 extern "C" void kernel_entry(int64_t *args) {

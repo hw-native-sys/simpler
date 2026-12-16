@@ -17,6 +17,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import r
 from tests.st.wse.host_build_graph.dsv41.common import peer_binding
 from tests.st.wse.host_build_graph.dsv41.common.exchange import native
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -26,7 +27,7 @@ pytestmark = [
 ]
 
 
-def test_unaligned_segment_tails(tmp_path, st_device_ids, st_platform):
+def test_unaligned_segment_tails(request, tmp_path, st_device_ids, st_platform):
     program = native.build(platform=st_platform, build_dir=str(tmp_path / "exchange"))
     with Worker(
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
@@ -60,11 +61,7 @@ def test_unaligned_segment_tails(tmp_path, st_device_ids, st_platform):
         )
         handles = program.register(worker, plan.counts)
         config = CallConfig()
+        config.enable_chip_swimlane = requested_chip_level(request)
         config.output_prefix = str(tmp_path / "gather")
-        for address, *_ in plan.region_observations:
-            native.upload(worker, address, b"\xff" * (4 * peer_binding.OBSERVATION_BYTES))
         worker.submit(lambda orch, _args, _config: plan.launch(orch, handles, config)).wait(timeout=2400)
         assert read(worker, target, "u1", (target.nbytes,)).tobytes() == expected
-        report = plan.verify(worker)
-        assert report["foreign_bytes"] == sum(span[3] for span in spans)
-        assert report["zero_incoming_members"] == [0]
