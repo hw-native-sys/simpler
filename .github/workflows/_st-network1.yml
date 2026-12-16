@@ -41,7 +41,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       # Each network1 machine carries one .env describing itself and its peer, so

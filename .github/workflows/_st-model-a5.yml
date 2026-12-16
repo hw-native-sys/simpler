@@ -6,6 +6,9 @@ permissions:
 on:
   workflow_call:
     inputs:
+      ref:
+        required: false
+        type: string
       runs_on:
         required: true
         type: string
@@ -48,6 +51,7 @@ jobs:
       - name: Checkout target
         uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       - name: Set up environment

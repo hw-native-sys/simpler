@@ -37,6 +37,9 @@ on:
         default: '["ubuntu-24.04"]'
         type: string
     outputs:
+      checkout_sha:
+        description: "Merge commit from the original PR event for downstream test jobs."
+        value: ${{ jobs.detect.outputs.checkout_sha }}
       a2a3_changed:
         description: "Whether the diff can affect a2a3."
         value: ${{ jobs.detect.outputs.a2a3_changed }}
@@ -82,6 +85,7 @@ jobs:
     name: detect-changes
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     outputs:
+      checkout_sha: ${{ github.sha }}
       a2a3_changed: ${{ steps.check.outputs.a2a3_changed }}
       a5_changed: ${{ steps.check.outputs.a5_changed }}
       wse_changed: ${{ steps.check.outputs.wse_changed }}
@@ -113,12 +117,9 @@ jobs:
           HEAD_SHA: ${{ inputs.head_sha }}
         run: |
           HEAD_REV=$(git rev-parse HEAD)
-          if [ -n "$HEAD_SHA" ]; then
-            if git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
-              HEAD_REV="$HEAD_SHA"
-            else
-              echo "head_sha $HEAD_SHA is not present after checkout; using HEAD"
-            fi
+          if [ -n "$HEAD_SHA" ] && [ "$HEAD_REV" != "$HEAD_SHA" ]; then
+            echo "::error::Expected PR head $HEAD_SHA, checked out $HEAD_REV"
+            exit 1
           fi
 
           BASE_URL="https://github.com/${BASE_REPOSITORY}.git"

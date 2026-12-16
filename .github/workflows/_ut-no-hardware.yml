@@ -44,7 +44,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           fetch-depth: ${{ inputs.setup_variant == 'self-cpu' && '100' || '1' }}
           persist-credentials: false
 
