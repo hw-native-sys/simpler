@@ -424,9 +424,12 @@ inline void pipeline_cube_waves(
         // Only order independent work forward. This is a placement
         // constraint, never an extra runtime dependency or a wait.
         if (anchor < 0 || anchor >= input ||
-            (prep.fanin_count && std::any_of(prep.fanin_ids, prep.fanin_ids + prep.fanin_count, [anchor](int32_t p) {
-                 return p >= anchor;
-             })))
+            (prep.fanin_count && std::any_of(
+                                     prep.fanin_ids, prep.fanin_ids + prep.fanin_count,
+                                     [anchor](int32_t p) {
+                                         return p >= anchor;
+                                     }
+                                 )))
             continue;
         successors[anchor].push_back(input);
         ++prerequisites[input];
