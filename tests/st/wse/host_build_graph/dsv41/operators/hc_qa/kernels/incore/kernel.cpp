@@ -204,15 +204,13 @@ extern "C" void kernel_entry(int64_t *args) {
     // The INOUT view starts at FN. Layout offsets are relative to the whole SRAM frame.
     auto *local = tensor(args[0]) - layout::FN;
     const auto *endpoints = reinterpret_cast<const peer::Endpoint *>(tensor(args[1]));
-    auto *observations = reinterpret_cast<peer::RouteObservation *>(tensor(args[2]));
-    auto *x = reinterpret_cast<BF *>(tensor(args[4]));
-    auto *pre_mix = reinterpret_cast<float *>(tensor(args[5]));
-    const unsigned rank = args[6], phase = args[7], device = args[8], pe = get_pe_id();
-    const auto rms_epsilon = __builtin_bit_cast(float, static_cast<uint32_t>(args[9]));
+    auto *x = reinterpret_cast<BF *>(tensor(args[3]));
+    auto *pre_mix = reinterpret_cast<float *>(tensor(args[4]));
+    const unsigned rank = args[5], phase = args[6], device = args[7], pe = get_pe_id();
+    const auto rms_epsilon = __builtin_bit_cast(float, static_cast<uint32_t>(args[8]));
     auto block = wse::init_block_group(args);
     auto barrier = wse::init_group(args, pe);
     auto lane = peer::mixed_group(local, layout::ARENA_BYTES, rank, FrontMembers, endpoints, device, &barrier);
-    lane.observations = observations + pe * FrontMembers;
     operator_linx::invoke(args, [&] {
         dsv41::prepare_hc_qa_norm(local, pe, phase, lane, rms_epsilon, x, pre_mix);
         dsv41::project_and_finish_hc_qa(local, pe, phase, lane, block);

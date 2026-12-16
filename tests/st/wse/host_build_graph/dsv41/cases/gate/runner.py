@@ -50,7 +50,7 @@ def collect(worker, binding):
     return views
 
 
-def run_case(case, work, *, repeats=2, capture=False, device_ids=(0, 1, 2, 3)):
+def run_case(case, work, *, repeats=2, chip_level=0, device_ids=(0, 1, 2, 3)):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
@@ -77,13 +77,9 @@ def run_case(case, work, *, repeats=2, capture=False, device_ids=(0, 1, 2, 3)):
         assert len({endpoint.device_id for endpoint in roots}) == 4
         assert [sum(endpoint.child == child for endpoint in binding.arenas[:80]) for child in range(4)] == [20] * 4
         assert [endpoint.core for endpoint in roots] == [0] * 4
-        assert len(binding.to_roots.observations) == 91
-        assert {record[2] for record in binding.to_roots.observations} == {91}
-        assert len(binding.dispatch.observations) == 120
-        assert {record[2] for record in binding.dispatch.observations} == {120}
         handles = binding.register(worker, compiled)
         config = CallConfig()
-        config.enable_chip_swimlane = 2 if capture else 0
+        config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
         evidence = []
         for repeat in range(repeats):
@@ -99,11 +95,9 @@ def run_case(case, work, *, repeats=2, capture=False, device_ids=(0, 1, 2, 3)):
                 errors.extend(failure)
             if errors:
                 raise AssertionError("\n".join(errors))
-            routes = binding.verify(worker)
             evidence.append(
                 dict(
                     repeat=repeat,
-                    routes=routes,
                     placement=[
                         list((endpoint.child, endpoint.core, endpoint.device_id)) for endpoint in binding.arenas
                     ],

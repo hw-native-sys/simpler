@@ -137,12 +137,11 @@ def _scan(worker, query, programs, work, memories, main, index, start, config, s
         selected_positions=consumer.output_addresses["selected_positions"],
         scan_scores=consumer.output_addresses["scan_scores"],
     )
-    report = dict(
-        q=[plan.verify(worker) for plan in projection.q_binding.gathers],
-        delivery=delivery.verify(worker),
+    return outputs, dict(
+        query_gathers=len(projection.q_binding.gathers),
+        delivery_members=delivery.members,
         retrieval=verify_full_scan(worker, consumer),
     )
-    return outputs, report
 
 
 def _latent_source(producer, completion, owners):

@@ -23,40 +23,45 @@ from tests.st.wse.host_build_graph.dsv41.common.frontend_plan import (
 from tests.st.wse.host_build_graph.dsv41.common.frontend_plan import (
     q_core_count as core_count,
 )
+from tests.st.wse.host_build_graph.dsv41.common.frontend_plan import (
+    resident_roles,
+)
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import invocation_args
 from tests.st.wse.host_build_graph.dsv41.common.peer_binding import Region
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
+from tests.st.wse.host_build_graph.dsv41.common.topology import COLUMNS, CORES, RETICLES, ROWS
 
 from .qa_norm_input import transfers as input_transfers
 from .qa_norm_input import validate_source
 
-__all__ = ["make_inputs", "core_count", "prepare", "GUARD", "OFFSETS", "pack_initial_states"]
+__all__ = ["make_inputs", "core_count", "prepare", "GUARD", "NATIVE_FIELDS", "pack_initial_states"]
 
-FIELDS = (
-    "header",
-    "tasks",
-    "segments",
-    "source",
-    "destination",
-    "groups",
-    "qr_input",
-    "qb_input",
-    "qb_weights",
-    "qb_scales",
-    "projection",
-    "rope",
-    "sine",
-    "cosine",
-    "hadamard",
-    "had_input",
-    "had_output",
-    "normalized",
-    "records",
-    "progress",
-)
-OFFSETS = FIELDS
+
+def placement_of(owner, cores):
+    """Full die is device-major. Smaller scopes stay interleaved across four Devices."""
+    if cores == CORES:
+        return divmod(owner, ROWS * COLUMNS)
+    return owner % RETICLES, owner // RETICLES
+
+
+def owner_at(child, core, cores):
+    if cores == CORES:
+        return child * ROWS * COLUMNS + core
+    return RETICLES * core + child
+
+
+def validate_residents(cores, scope_owners, roles):
+    if type(cores) is not int or cores < 1 or cores % RETICLES or cores > CORES:
+        raise ValueError("Q resident owners must be a positive multiple of four, at most 120")
+    owners = tuple(scope_owners)
+    if len(owners) != cores or any(type(owner) is not int for owner in owners) or set(owners) != set(range(cores)):
+        raise ValueError("Q scope requires a permutation of every resident owner")
+    if any(type(role) is not int or not 0 <= role < cores for role in roles):
+        raise ValueError("Q role falls outside the resident owner set")
+    return owners
+
+
 GUARD = 0xA5
-ARGS_BYTES = 184
 
 
 def landing_spans(plan, phase, offset, count):
@@ -83,9 +88,7 @@ def pack_initial_states(inputs, cores):
     p = inputs["plan"]
     p.validate()
     q, k, _n = p.query_count, p.qr_width, p.q_width
-    exchanges = p.exchanges()
     stride = inputs["phase_stride"]
-    members = inputs["members"]
     wp = inputs["weight_payload"]
     ws = inputs["weight_scales"]
     sine = inputs["sine"]
@@ -102,9 +105,8 @@ def pack_initial_states(inputs, cores):
         task_bytes = b"".join(struct.pack("<4I", *t.rows, *t.channels) for t in qt)
         task_bytes += b"".join(struct.pack("<4I", *rows, *channels) for rows, channels in bt)
         task_bytes += b"".join(struct.pack("<4I", qi, qi + 1, 0, p.heads) for qi in posts)
-        wires = [e.wire(c, members) for e in exchanges]
         header = struct.pack(
-            "<14I",
+            "<10I",
             1,
             inputs["mode"],
             q,
@@ -115,7 +117,6 @@ def pack_initial_states(inputs, cores):
             len(bt),
             len(posts),
             stride,
-            *[len(w) // 16 for w in wires],
         )
         wb = b"".join(wp[b:en].tobytes() for rows, (b, en) in bt)
         sb = b"".join(ws[b:en].tobytes() for rows, (b, en) in bt)
@@ -129,7 +130,6 @@ def pack_initial_states(inputs, cores):
         initial = dict(
             header=header,
             tasks=task_bytes,
-            segments=b"".join(wires),
             source=initial_sources[c].tobytes(),
             destination=destination.tobytes(),
             qb_weights=wb,
@@ -138,7 +138,6 @@ def pack_initial_states(inputs, cores):
             cosine=cosine[:16].tobytes() if rotates else b"",
             hadamard=inputs["hadamard_transpose"].tobytes() if transforms else b"",
             records=record_bytes.tobytes(),
-            progress=bytes(4),
         )
         states.append(initial)
     return states
@@ -147,7 +146,6 @@ def pack_initial_states(inputs, cores):
 NATIVE_FIELDS = (
     "header",
     "tasks",
-    "segments",
     "source",
     "destination",
     "qb_weights",
@@ -156,7 +154,6 @@ NATIVE_FIELDS = (
     "cosine",
     "hadamard",
     "records",
-    "progress",
 )
 
 
@@ -182,27 +179,22 @@ class Binding:
         if self.deferred_input and not dependencies:
             raise ValueError("QR declared producer stage requires actual TaskHandle dependencies")
         ready = (*dependencies, *self.input_dependencies)
-        for stage in range(len(self.arguments)):
-            if stage:
-                invocations = [invocation_args(args, ready) for args in self.arguments[stage]]
-                ready = (
-                    orch.submit_next_level_group(handles[self.counts[0]], invocations, config, workers=list(range(4))),
-                )
-            for phase in (0,) if stage == 0 else (1,) if stage == 1 else (2, 3) if stage == 2 else ():
-                if phase >= 2 and not self.inputs.get("auxiliary_routes", True):
-                    continue
-                ready = self.gathers[phase].launch(orch, gather_handles, config, dependencies=ready)
+        ready = self.gathers[0].launch(orch, gather_handles, config, dependencies=ready)
+        for arguments, phases in zip(self.arguments, ((1,), (2, 3)), strict=True):
+            invocations = [invocation_args(args, ready) for args in arguments]
+            ready = (
+                orch.submit_next_level_group(handles[self.counts[0]], invocations, config, workers=list(range(4))),
+            )
+            for phase in phases:
+                if phase < len(self.gathers):
+                    ready = self.gathers[phase].launch(orch, gather_handles, config, dependencies=ready)
         return ready
 
 
 def _placement(inputs, memories):
     cores = inputs.get("resident_cores", max(8, core_count(inputs)))
-    if cores % 4 or cores > 128:
-        raise ValueError("Q resident owners must map evenly to four Devices, at most 128 owners")
+    owners = validate_residents(cores, inputs.get("scope_owners", range(cores)), resident_roles(inputs["plan"]))
     count = cores // 4
-    owners = tuple(inputs.get("scope_owners", range(cores)))
-    if len(owners) != cores or any(type(owner) is not int for owner in owners) or set(owners) != set(range(cores)):
-        raise ValueError("Q scope requires a permutation of every resident owner")
     logical_rank = {owner: rank for rank, owner in enumerate(owners)}
     for memory in memories:
         memory.get_base_addr(coreid=count - 1)
@@ -253,19 +245,27 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
     placement = []
     allocations = []
     uploads = []
+    layout_bytes = 8 * len(NATIVE_FIELDS)
     for rank, initial in enumerate(states):
         owner = owners[rank]
-        child, core = divmod(owner, 30) if cores == 120 else (owner % 4, owner // 4)
+        child, core = placement_of(owner, cores)
         placement.append((child, core, devices[child]))
         start = arena_offset
         for left, right in sorted(occupied.get((child, core), ())):
-            if start + extent + 96 <= left:
+            if start + extent + layout_bytes <= left:
                 break
-            if start < right and left < start + extent + 96:
+            if start < right and left < start + extent + layout_bytes:
                 start = (right + 63) // 64 * 64
         base = memories[child].get_base_addr(coreid=core) + start
         allocations.append(
-            dict(owner=rank, child=child, core=core, device=devices[child], address=base.base, bytes=extent + 96)
+            dict(
+                owner=rank,
+                child=child,
+                core=core,
+                device=devices[child],
+                address=base.base,
+                bytes=extent + layout_bytes,
+            )
         )
         payload = bytearray(extent)
         for name in NATIVE_FIELDS:
@@ -275,17 +275,17 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
         uploads.append((base, bytes(payload)))
         arenas.append((base.tensor(shapes=(extent,), dtype=DataType.UINT8), child))
         layout = base + extent
-        uploads.append((layout, struct.pack("<12Q", *(offsets[name] for name in NATIVE_FIELDS))))
-        metadata.append(layout.tensor(shapes=(96,), dtype=DataType.UINT8))
+        uploads.append((layout, struct.pack(f"<{len(NATIVE_FIELDS)}Q", *(offsets[name] for name in NATIVE_FIELDS))))
+        metadata.append(layout.tensor(shapes=(layout_bytes,), dtype=DataType.UINT8))
     for address, payload in uploads:
         exchange.upload(worker, address, payload)
     arguments = []
-    for stage in range(4 if inputs.get("emit_progress", True) else 3):
+    for stage in (1, 2):
         by_child = []
         for child in range(4):
             args = TaskArgs()
             for core in range(count):
-                rank = logical_rank[child * 30 + core if cores == 120 else 4 * core + child]
+                rank = logical_rank[owner_at(child, core, cores)]
                 args.add_tensor(arenas[rank][0], TensorArgType.INOUT)
                 args.add_tensor(metadata[rank], TensorArgType.INPUT)
             args.add_scalar(count)

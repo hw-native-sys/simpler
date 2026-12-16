@@ -19,6 +19,7 @@ from simpler.task_interface import CallConfig
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
 from tests.st.wse.host_build_graph.dsv41.operators.window_cache import program
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application
 
@@ -32,7 +33,7 @@ SHAPES = {"window": ((256, 544), "u1")}
 
 
 @pytest.mark.parametrize("case", application.cases)
-def test_window_cache(case, tmp_path, native_profile, st_platform, st_device_ids):
+def test_window_cache(request, case, tmp_path, native_profile, st_platform, st_device_ids):
     built = program.build(st_platform, build_dir=str(tmp_path / "build"))
     transfer = exchange.build(build_dir=str(tmp_path / "transfer"))
     worker = Worker(
@@ -46,11 +47,10 @@ def test_window_cache(case, tmp_path, native_profile, st_platform, st_device_ids
         )
         worker.init()
         config = CallConfig()
-        config.enable_chip_swimlane = 2
+        config.enable_chip_swimlane = requested_chip_level(request)
         config.output_prefix = str(tmp_path / "trace")
         all_values = {}
         checks = set()
-        routes = []
 
         def run(inputs):
             with pytest.raises(ValueError, match="window cache requires kv_sum"):
@@ -72,10 +72,6 @@ def test_window_cache(case, tmp_path, native_profile, st_platform, st_device_ids
                         for rank, value in owners.items():
                             assert np.array_equal(value, all_values[name][rank])
                 all_values.update(values)
-                observed = binding.replicas.verify(worker)
-                slots = len(set(application.golden.logical_inputs(inputs)["slots"]))
-                assert observed["observed_slices"] == {f"{pe}:{32 * pe}:32": 80 * 4 * slots for pe in range(4)}
-                routes.append(observed)
             return values
 
         def compare(actual, expected=None, *, final_check=None, atol=0, rtol=0, max_nrms=None):
@@ -102,7 +98,7 @@ def test_window_cache(case, tmp_path, native_profile, st_platform, st_device_ids
             errors, count = application.final_checks[check](case, all_values)
             assert count > 0 and not errors, "\n".join(errors)
         (tmp_path / "validation.json").write_text(
-            json.dumps(dict(case=case, repetitions=2, checks=sorted(checks), routes=routes), indent=2)
+            json.dumps(dict(case=case, repetitions=2, checks=sorted(checks)), indent=2)
         )
     finally:
         worker.close()

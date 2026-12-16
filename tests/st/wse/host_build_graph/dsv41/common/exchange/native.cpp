@@ -25,8 +25,7 @@ extern "C" void kernel_entry(int64_t *args) {
     auto *destination = exchange::native::bytes(args[1]);
     const auto *endpoints = reinterpret_cast<const peer::Endpoint *>(exchange::native::bytes(args[2]));
     const auto *config = reinterpret_cast<const uint32_t *>(exchange::native::bytes(args[3]));
-    auto *observations = reinterpret_cast<peer::RouteObservation *>(exchange::native::bytes(args[4]));
-    const unsigned pe = get_pe_id(), phase = args[5], device = args[6], barriers = args[7], group_base = args[8];
+    const unsigned pe = get_pe_id(), phase = args[4], device = args[5], barriers = args[6], group_base = args[7];
     if (phase == 0) {
         const uint64_t length = config[4];
         const auto first = length * pe / 4, last = length * (pe + 1) / 4;
@@ -37,27 +36,16 @@ extern "C" void kernel_entry(int64_t *args) {
     auto consume = [&](const wse::Group *barrier) {
         if (config[0] == 3) {
             peer_regions::Group group{
-                local,     config[2],
-                config[1], config[7],
-                device,    reinterpret_cast<const peer_regions::Region *>(exchange::native::bytes(args[2])),
-                barrier,   reinterpret_cast<peer_regions::Observation *>(exchange::native::bytes(args[4]))
+                local,     config[2], config[1],
+                config[7], device,    reinterpret_cast<const peer_regions::Region *>(exchange::native::bytes(args[2])),
+                barrier
             };
-            // A reusable plan reports the bytes read during this invocation.
-            auto *records = group.observations + pe * group.region_count;
-            constexpr unsigned bytes = sizeof(peer_regions::Observation);
-            pto::VecTileM16<uint8_t, 1, bytes> zero;
-            pto::TEXPANDS(zero, uint8_t(0));
-            for (unsigned i = 0; i < group.region_count; ++i) {
-                pto::global_tensor<uint8_t, pto::RowMajor<1, bytes>> out(reinterpret_cast<uint8_t *>(records + i));
-                pto::TSTORE(out, zero);
-            }
             exchange::gather_segments(
                 group, pe, reinterpret_cast<const exchange::Segment *>(config + 8), config[4], destination
             );
             return;
         }
         auto group = peer::mixed_group(local, config[7], config[2], config[1], endpoints, device, barrier);
-        group.observations = observations + uint64_t(pe) * config[1];
         if (config[0] == 1)
             exchange::gather_rows(
                 group, pe, config[3], config + 8, local, destination, static_cast<int32_t>(config[5]), config[6]

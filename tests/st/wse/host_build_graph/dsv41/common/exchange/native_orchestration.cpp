@@ -8,24 +8,34 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "orchestration_api.h"
+#include "../core_map.h"
 #include <vector>
+
+constexpr unsigned KernelIdIndex = 4 + dsv41::core_words(dsv41::CoreCapacity);
+
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
-    return {.expected_arg_count = 5 * args.scalar<unsigned>(0) + 8};
+    return {.expected_arg_count = 4 * args.scalar<unsigned>(0) + KernelIdIndex + 1};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const unsigned count = args.scalar<unsigned>(0), phase = args.scalar<unsigned>(1),
                    barriers = args.scalar<unsigned>(2), base = args.scalar<unsigned>(3);
-    if (!count || count > 32 || base > 4) __builtin_trap();
+    const auto available = rt_available_core_count();
+    if (available <= 0 || !count || count > dsv41::CoreCapacity || count > unsigned(available) || base > 4)
+        __builtin_trap();
     const auto device = rt_wse_device_id();
-    auto core_at = [&](unsigned i) {
-        return unsigned((args.scalar<uint64_t>(4 + i / 12) >> (5 * (i % 12))) & 31);
-    };
+    unsigned resident[dsv41::CoreCapacity];
+    unsigned seen = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned core = dsv41::core_at(args, 4, i);
+        if (core >= unsigned(available) || (seen & (1u << core)) != 0) __builtin_trap();
+        seen |= 1u << core;
+        resident[i] = core;
+    }
     if (barriers)
         for (unsigned pe = 0; pe < 4; ++pe) {
             std::vector<wse::GroupMember> members;
             for (unsigned i = 0; i < count; ++i)
-                members.push_back({device, core_at(i), pe});
+                members.push_back({device, resident[i], pe});
             rt_define_wse_group(base + pe, members);
         }
     std::vector<CoreTaskArgs> blocks(count);
@@ -33,17 +43,16 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     launch.thread_num = 4;
     if (barriers) launch.group_ids = {base, base + 1, base + 2, base + 3};
     for (unsigned i = 0; i < count; ++i) {
-        blocks[i].add_input(args.tensor(5 * i).ref());
-        blocks[i].add_inout(args.tensor(5 * i + 1).ref());
-        blocks[i].add_input(args.tensor(5 * i + 2).ref());
-        blocks[i].add_input(args.tensor(5 * i + 3).ref());
-        blocks[i].add_inout(args.tensor(5 * i + 4).ref());
+        blocks[i].add_input(args.tensor(4 * i).ref());
+        blocks[i].add_inout(args.tensor(4 * i + 1).ref());
+        blocks[i].add_input(args.tensor(4 * i + 2).ref());
+        blocks[i].add_input(args.tensor(4 * i + 3).ref());
         blocks[i].add_scalar(phase, device, barriers, base);
-        launch.placement.emplace_back(core_at(i));
+        launch.placement.emplace_back(resident[i]);
         launch.block_args.push_back(&blocks[i]);
     }
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(count);
     if (barriers) invocation.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(args.scalar<unsigned>(7), invocation, launch);
+    rt_submit_wse_task(args.scalar<unsigned>(KernelIdIndex), invocation, launch);
 }

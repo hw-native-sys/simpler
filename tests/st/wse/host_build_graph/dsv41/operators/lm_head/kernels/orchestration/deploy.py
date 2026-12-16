@@ -65,7 +65,6 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
             ("source", 8 * HIDDEN * 2),
             ("partial", 8 * width * 2),
             ("w", width * HIDDEN * 2),
-            ("observations", 4 * 56 + 4 * 32),
         ):
             if name == "w" and isinstance(weight, dict):
                 endpoint = weight[rank]
@@ -106,7 +105,6 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
                 if isinstance(weight, dict)
                 else encode_bf16(np.ascontiguousarray(weight[int(boundaries[rank]) : int(boundaries[rank + 1])])),
             ),
-            ("observations", 4 * 56 + 4 * 32, None),
         ):
             if name == "w" and isinstance(weight, dict):
                 endpoint = weight[rank]
@@ -148,7 +146,6 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
             ):
                 args.add_tensor(fields[rank, name].tensor(), tag)
             args.add_tensor(peers.endpoints[child], TensorArgType.INPUT)
-            args.add_tensor(fields[rank, "observations"].tensor(), TensorArgType.INOUT)
         args.add_scalar(30)
         args.add_scalar(child)
         for word in host_binding.pack_cores(placement[rank][1] for rank in ranks):

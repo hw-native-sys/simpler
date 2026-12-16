@@ -30,7 +30,6 @@ KV_CORES_PER_DEVICE = KV_RANKS // RETICLES
 KV_OFFSET = FIELDS["hidden"][0]
 KV_FIELDS = ("hidden", "kv_codes", "kv_scales", "wkv", "skv", "kv_sum", "kv_rotation")
 QUERY_FIELDS = tuple(name for name in FIELDS if name not in KV_FIELDS)
-OBSERVATION_BYTES = 4 * KV_RANKS * 56
 
 
 def checked(root, meta, name):
@@ -97,7 +96,6 @@ class Binding:
     kv_cores: tuple
     query_arenas: tuple[Endpoint, ...]
     kv_arenas: tuple[Endpoint, ...]
-    observations: dict
     peers: object
     inputs: dict
     outputs: dict
@@ -116,11 +114,8 @@ class Binding:
 
     def add_core_tensors(self, args, child, *, kv):
         arenas = self.kv_arenas if kv else self.query_arenas
-        for rank, arena in enumerate(arenas[child::4]):
+        for arena in arenas[child::4]:
             args.add_tensor(arena.tensor(), TensorArgType.INOUT)
-            if kv:
-                observation = self.observations[4 * rank + child]
-                args.add_tensor(observation.tensor(), TensorArgType.INOUT)
         if kv:
             args.add_tensor(self.peers.endpoints[child], TensorArgType.INPUT)
             args.add_tensor(self.peers.transport[child], TensorArgType.INOUT)
@@ -183,7 +178,6 @@ def deploy_window_qkv(
 
     query_arenas = tuple(region(rank, query_cores, 0, KV_OFFSET) for rank in range(QUERY_RANKS))
     kv_arenas = tuple(region(rank, kv_cores, KV_OFFSET, ARENA_BYTES - KV_OFFSET) for rank in range(KV_RANKS))
-    observations = {rank: region(rank, kv_cores, ARENA_BYTES, OBSERVATION_BYTES) for rank in range(KV_RANKS)}
     validate(
         memories,
         device_ids,
@@ -191,7 +185,6 @@ def deploy_window_qkv(
         writes=(
             *((f"Q arena {rank}", arena) for rank, arena in enumerate(query_arenas)),
             *((f"KV arena {rank}", arena) for rank, arena in enumerate(kv_arenas)),
-            *((f"KV observations {rank}", endpoint) for rank, endpoint in observations.items()),
         ),
     )
 
@@ -219,7 +212,6 @@ def deploy_window_qkv(
         memories,
         consumer_devices=device_ids,
         global_offset=global_offset,
-        observations=observations,
         device_ids=device_ids,
     )
     for arena, base_offset, parts in encoded:
@@ -241,7 +233,6 @@ def deploy_window_qkv(
         kv_cores,
         query_arenas,
         kv_arenas,
-        observations,
         peers,
         {name: exposed[name] for name in ("hidden", "qr_input", "qr_scales")},
         {name: exposed[name] for name in ("query", "kv_codes", "kv_scales", "kv_sum", "rotation", "kv_rotation")},

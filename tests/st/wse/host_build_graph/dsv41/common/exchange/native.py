@@ -23,8 +23,8 @@ from simpler.task_interface import ChipCallable, CoreCallable, DataType, TaskArg
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
+from ..host_binding import CORE_CAPACITY, core_words, pack_cores
 from ..peer_binding import prepare_peers as bind_peers
-from ..tensor_transfer import Endpoint
 
 
 def upload(worker, address, payload):
@@ -47,8 +47,8 @@ class Program:
         return {
             count: worker.register(
                 ChipCallable.build(
-                    signature=[direction for _ in range(count) for direction in (D.IN, D.INOUT, D.IN, D.IN, D.INOUT)]
-                    + [D.SCALAR] * 8,
+                    signature=[direction for _ in range(count) for direction in (D.IN, D.INOUT, D.IN, D.IN)]
+                    + [D.SCALAR] * (5 + core_words(CORE_CAPACITY)),
                     func_name="aicpu_orchestration_entry",
                     config_name="aicpu_orchestration_config",
                     binary=self.orchestration,
@@ -65,7 +65,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     compiler = KernelCompiler(platform)
     root = Path(__file__).parent
     core = CoreCallable.build(
-        signature=[D.IN, D.INOUT, D.IN, D.IN, D.INOUT] + [D.SCALAR] * 4,
+        signature=[D.IN, D.INOUT, D.IN, D.IN] + [D.SCALAR] * 4,
         binary=compiler.compile_incore(
             str(root / "native.cpp"),
             core_type="",
@@ -84,7 +84,6 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
 class Plan:
     publications: tuple
     gathers: tuple
-    observations: tuple
     next_global_offset: int
     group_base: int
     local_barriers: bool
@@ -104,17 +103,17 @@ class Plan:
             counts = []
             for child, batch in sorted(group.items()):
                 args = TaskArgs()
-                cores = [0, 0, 0]
-                for i, (source, destination, endpoints, metadata, observation, core) in enumerate(batch):
+                chosen = []
+                for source, destination, endpoints, metadata, core in batch:
                     for tensor, tag in (
                         (source, TensorArgType.INPUT),
                         (destination, TensorArgType.INOUT),
                         (endpoints, TensorArgType.INPUT),
                         (metadata, TensorArgType.INPUT),
-                        (observation, TensorArgType.INOUT),
                     ):
                         args.add_tensor(tensor, tag)
-                    cores[i // 12] |= core << (5 * (i % 12))
+                    chosen.append(core)
+                cores = pack_cores(chosen)
                 for scalar in (
                     len(batch),
                     phase,
@@ -142,43 +141,6 @@ class Plan:
             else (*dependencies, *published)
         )
 
-    def verify(self, worker):
-        records = []
-        slices = {}
-        for endpoint, table, members, consumer in self.observations:
-            host = worker.create_buffer(endpoint.nbytes)
-            try:
-                worker.copy_from(host, endpoint.address)
-                raw = bytes(host.shm.buf)
-            finally:
-                worker.release_buffer(host)
-            for pe in range(4):
-                for source in range(members):
-                    values = struct.unpack_from("<QQQQQIIII", raw, (pe * members + source) * 56)
-                    if not any(values):
-                        continue
-                    base, extent, relative, address, count, device, core, current, foreign = values
-                    sram, published, size, source_device, source_core = struct.unpack_from("<QQQII", table, source * 32)
-                    if (
-                        (base, extent, device, core, current) != (sram, size, source_device, source_core, consumer)
-                        or not count
-                        or relative + count > extent
-                        or foreign != int(device != current)
-                        or address != (published if foreign else sram) + relative
-                    ):
-                        raise AssertionError("native gather executed route differs from actual bound source")
-                    records.append(dict(pe=pe, source=source, bytes=count, foreign=bool(foreign)))
-                    key = f"{pe}:{relative}:{count}"
-                    slices[key] = slices.get(key, 0) + 1
-        if not records:
-            raise AssertionError("native gather produced no executed route observations")
-        return dict(
-            records=len(records),
-            observed_slices=slices,
-            local=sum(not r["foreign"] for r in records),
-            foreign=sum(r["foreign"] for r in records),
-        )
-
 
 def _group(operations):
     by_child = {child: [] for child in range(4)}
@@ -190,7 +152,9 @@ def _group(operations):
         cores = set()
         for operation in values:
             core = operation[-1]
-            if len(pending) == 32 or core in cores:
+            if type(core) is not int or not 0 <= core < CORE_CAPACITY:
+                raise ValueError("exchange core must fit the wire format")
+            if len(pending) == CORE_CAPACITY or core in cores:
                 batches[child].append(tuple(pending))
                 pending = []
                 cores = set()
@@ -221,7 +185,6 @@ def _publications(worker, sources, peers, memories, cursor):
         cursor += 64
         upload(worker, address, payload)
         metadata = address.tensor(shapes=(len(payload),), dtype=DataType.UINT8)
-        # Publication does not observe remote sources; use its own bounded config as unused metadata.
         operations.append(
             (
                 source.child,
@@ -230,7 +193,6 @@ def _publications(worker, sources, peers, memories, cursor):
                     slots[source.child].tensor(shapes=(source.nbytes,), dtype=DataType.UINT8),
                     peers.endpoints[source.child],
                     metadata,
-                    (address + 32).tensor(shapes=(32,), dtype=DataType.UINT8),
                     source.core,
                 ),
             )
@@ -263,7 +225,7 @@ def prepare_publication(
         consumer_devices_by_source=readers,
     )
     operations, cursor = _publications(worker, sources, peers, memories, peers.next_global_offset)
-    return peers, Plan(_group(operations), (), (), cursor, 0, False)
+    return peers, Plan(_group(operations), (), cursor, 0, False)
 
 
 def _validate_receiver(group, sources, rank, reference, destination, data, memories, device_ids):
@@ -327,7 +289,6 @@ def prepare(
         raise ValueError("native exchange requires aligned storage and one four-lane Group range")
     publications = []
     gathers = []
-    observations = []
     cursor = global_offset
     for group in groups:
         sources = tuple(group["sources"])
@@ -374,11 +335,6 @@ def prepare(
             cursor += (len(payload) + 63) // 64 * 64
             upload(worker, address, payload)
             metadata = address.tensor(shapes=(len(payload),), dtype=DataType.UINT8)
-            obsbytes = 4 * len(sources) * 56
-            obsaddress = memories[child].get_base_addr(memory="global") + cursor
-            cursor += (obsbytes + 63) // 64 * 64
-            upload(worker, obsaddress, bytes(obsbytes))
-            obs = Endpoint(obsaddress, obsbytes, child, destination.core, destination.device_id)
             gathers.append(
                 (
                     child,
@@ -387,12 +343,10 @@ def prepare(
                         destination.tensor(),
                         peers.endpoints[child],
                         metadata,
-                        obs.tensor(),
                         destination.core,
                     ),
                 )
             )
-            observations.append((obs, peers.payloads[child], len(sources), destination.device_id))
     if local_barriers:
         locations = [(child, operation[-1]) for child, operation in gathers]
         if len(set(locations)) != len(locations):
@@ -400,7 +354,6 @@ def prepare(
     return Plan(
         _group(publications),
         _group(gathers),
-        tuple(observations),
         cursor,
         group_base,
         local_barriers,
@@ -411,13 +364,8 @@ def prepare(
 @dataclass
 class RegionPlan(Plan):
     region_binding: object
-    region_observations: tuple
     members: int
-
-    def verify(self, worker):
-        from ..peer_binding import verify_regions  # noqa: PLC0415
-
-        return verify_regions(worker, self.region_binding, self.region_observations, members=self.members)
+    receivers: tuple
 
 
 def prepare_regions(  # noqa: PLR0912,PLR0913
@@ -543,7 +491,6 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
     cursor = binding.next_global_offset
     publications = []
     gathers = []
-    observations = []
     for region, slots in zip(regions, binding.publications, strict=True):
         if slots is None:
             continue
@@ -553,7 +500,6 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
         cursor += 64
         upload(worker, address, payload)
         config = address.tensor(shapes=(32,), dtype=DataType.UINT8)
-        unused = (address + 32).tensor(shapes=(32,), dtype=DataType.UINT8)
         publications.append(
             (
                 source.child,
@@ -562,7 +508,6 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
                     slots[source.child].tensor(shapes=(source.nbytes,), dtype=DataType.UINT8),
                     binding.tables[source.child],
                     config,
-                    unused,
                     source.core,
                 ),
             )
@@ -576,9 +521,6 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
         cursor += (len(payload) + 63) // 64 * 64
         upload(worker, address, payload)
         config = address.tensor(shapes=(len(payload),), dtype=DataType.UINT8)
-        nbytes = 4 * len(regions) * peer_binding.OBSERVATION_BYTES
-        observation = memories[child].get_base_addr(memory="global") + cursor
-        cursor += (nbytes + 63) // 64 * 64
         gathers.append(
             (
                 child,
@@ -587,22 +529,19 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
                     destination.tensor(),
                     binding.tables[child],
                     config,
-                    observation.tensor(shapes=(nbytes,), dtype=DataType.UINT8),
                     destination.core,
                 ),
             )
         )
-        observations.append((observation, child, rank, tuple(data)))
     return RegionPlan(
         _group(publications),
         _group(gathers),
-        (),
         cursor,
         group_base,
         local_barriers,
         binding,
-        tuple(observations),
         members,
+        receivers,
         kernel_id=kernel_id,
     )
 

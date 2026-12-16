@@ -70,7 +70,16 @@ def fields(binding, expected):
 
 
 def run_with_worker(
-    worker, case, work, *, built=None, config=None, pool_offset=None, pto_isa_root=None, device_ids=(0, 1, 2, 3)
+    worker,
+    case,
+    work,
+    *,
+    chip_level=0,
+    built=None,
+    config=None,
+    pool_offset=None,
+    pto_isa_root=None,
+    device_ids=(0, 1, 2, 3),
 ):
     """Run exactly one original case on the caller's exclusively owned Worker."""
     work = Path(work)
@@ -90,7 +99,7 @@ def run_with_worker(
     built = program.build(build_dir=work / "build", pto_isa_root=pto_isa_root) if built is None else built
     if config is None:
         config = CallConfig()
-        config.enable_chip_swimlane = 1
+        config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
     binding = program.deploy(
         worker,
@@ -105,18 +114,15 @@ def run_with_worker(
     specs = fields(binding, expected)
     actual = collect(worker, binding, expected, specs=specs)
     checks = check_c1(application, case, actual, expected, {name: spec["owners"] for name, spec in specs.items()})
-    routes = dict(
+    functional = dict(
         indexer=verify_indexer(binding),
-        front=binding.stages["front"].verify_routes(worker),
-        gate=binding.stages["gate"].verify(worker),
-        ffn=binding.stages["ffn"].verify(worker),
+        gen_cand_pool=verify_candidate_pool(binding),
+        retrieve=verify_full_scan(worker, binding.stages["retrieve"]),
     )
-    routes["retrieve"] = verify_full_scan(worker, binding.stages["retrieve"])
-    routes["gen_cand_pool"] = verify_candidate_pool(binding)
     verify_c1_fetch(binding, 20, actual["selected_positions"], actual["compressed_pool"][0], inputs.attention["table"])
     evidence = dict(
         case=case,
-        routes=routes,
+        functional=functional,
         checks=checks,
         source_outputs=sorted(actual),
         runs=len(binding.runs),

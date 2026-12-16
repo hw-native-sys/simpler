@@ -262,9 +262,7 @@ quant_group32(const __bf16 *input, uint8_t *payload, uint8_t *scale, float fp8_m
     quant_group32_tile<FP8, Standalone>(x, payload, scale, fp8_max, zero_scale);
 }
 template <bool Standalone>
-inline void normalize_quant_q_records(
-    const float *input, uint8_t *records, int rows, float factor, int width = 128, __bf16 *diagnostic = nullptr
-) {
+inline void normalize_quant_q_records(const float *input, uint8_t *records, int rows, float factor, int width = 128) {
     int pe = get_thread_idx();
     for (int r = pe; r < rows; r += 4)
         for (int g = 0; g < width / 32; ++g) {
@@ -274,12 +272,6 @@ inline void normalize_quant_q_records(
             TLOAD(source, gi);
             TMULS(scaled, source, factor);
             TCVT(rounded, scaled);
-#ifdef DSV41_FRONTEND_DIAGNOSTICS
-            if (diagnostic) {
-                global_tensor<__bf16, RowMajor<32, 32>> go(diagnostic + r * width + g * 32);
-                TSTORE(go, rounded);
-            }
-#endif
             quant_group32_tile<false, Standalone>(
                 rounded, records + r * (width / 2 + width / 32) + g * 16,
                 records + r * (width / 2 + width / 32) + width / 2 + g

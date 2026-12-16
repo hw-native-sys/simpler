@@ -18,6 +18,5 @@ constexpr unsigned WB = 574464;
 constexpr unsigned SB = 1229824;
 constexpr unsigned PARTIAL = 1250304;
 constexpr unsigned OUT = 1414144;
-constexpr unsigned OBS = 1415168;
-constexpr unsigned ARENA = 1429504;
+constexpr unsigned ARENA = 1415168;
 }  // namespace layout

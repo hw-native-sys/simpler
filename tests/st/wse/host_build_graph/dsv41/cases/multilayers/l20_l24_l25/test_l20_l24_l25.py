@@ -19,6 +19,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import measu
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.runner import run_with_worker
 from tests.st.wse.host_build_graph.dsv41.layers.l20_c1_full import program as l20
 from tests.st.wse.host_build_graph.dsv41.layers.l24_c1_reindex import program as l24
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -28,10 +29,15 @@ pytestmark = [
 ]
 
 
-def test_l20_l24_l25(wse_layer_worker, st_device_ids):
+def test_l20_l24_l25(request, wse_layer_worker, st_device_ids):
     work = Path(os.environ["DSV41_MULTI_WORK"]) / "l20_l24_l25"
     chain, inputs, *_ = run_with_worker(
-        wse_layer_worker, "l20_l24_l25", work, pto_isa_root=None, device_ids=st_device_ids
+        wse_layer_worker,
+        "l20_l24_l25",
+        work,
+        chip_level=requested_chip_level(request),
+        pto_isa_root=None,
+        device_ids=st_device_ids,
     )
     producer, consumer = chain.layers[20], chain.layers[24]
     assert consumer.resident_inputs["index_cache_basis"] == producer.layer_contract["index_cache_basis"]

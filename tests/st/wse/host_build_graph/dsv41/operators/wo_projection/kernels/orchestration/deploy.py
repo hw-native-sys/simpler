@@ -153,7 +153,7 @@ def prepare(  # noqa: PLR0912
         return value
 
     live, writes = [], []
-    # Source input bindings are read-only; private outputs and observations are writable.
+    # Source input bindings are read-only; private outputs are writable.
     for name, offset, size in [
         ("codes", L.CODES, 32768),
         ("scales", L.SCALES, 1024),
@@ -180,13 +180,10 @@ def prepare(  # noqa: PLR0912
         for name, offset, size in [
             ("partial", L.PARTIAL, 163840),
             ("out", L.OUT, 1024),
-            ("observations", L.OBS, 14336),
         ]:
             if name != "partial" or rank < 64:
                 writes.append((f"{name}[{rank}]", endpoint(rank, offset, size)))
     host_binding.validate(memories, device_ids, live=live, writes=writes)
-    for address in addresses:
-        upload(worker, address + L.OBS, bytes(14336))
 
     for rank in range(64):
         group, part = divmod(rank, 8)

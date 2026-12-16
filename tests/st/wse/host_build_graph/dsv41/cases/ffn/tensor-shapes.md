@@ -33,6 +33,6 @@ rows in token order. Each of 80 Combine Cores gathers three routed
 `[8,64]` shards and its own 64 columns of the shared `[8,128]` shard.
 The same segment plan supplies the selections and residual inputs.
 
-In standalone mode all four stage synchronizations cover 480 PEs, and observe_sync checks epoch=4. The root Core's four PEs take turns zeroing tail rows with a 16×16 BF16 zero Tile in M16 layout (512 B). External observation still retains complete H views on the original first 20 Up Cores of each expert to reuse the existing exact reference; this does not mean Down uses only 20 Cores.
+In standalone mode all four stage synchronizations cover 480 PEs. The root Core's four PEs take turns zeroing tail rows with a 16×16 BF16 zero Tile in M16 layout (512 B). The standalone test reads complete H views on the first 20 Up Cores of each expert for comparison with the exact reference.
 
 The six named local scenarios and six backbone layers share the [caller-specific projection modes](README.md#gate-and-up-projection). Numerical accuracy thresholds, output shapes of the four experts, dtypes and root Cores remain unchanged.

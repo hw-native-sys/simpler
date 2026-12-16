@@ -27,10 +27,10 @@ from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor.kernels.orchest
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program as hc_program
 
 from . import golden
-from .runner import _read, _routes, compare
+from .runner import _read, compare
 
 
-def run_resident_case(case, work, *, platform="wsesim", capture=False, device_ids=(0, 1, 2, 3)):
+def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2, 3)):
     if case not in ("norm", "norm_following"):
         raise ValueError("unknown original resident compressor mode")
     work = Path(work)
@@ -53,7 +53,7 @@ def run_resident_case(case, work, *, platform="wsesim", capture=False, device_id
         producer_entry = hc_program.register(worker, platform, build_dir=work / "build-producer", pto_isa_root=pin)
         worker.init()
         config = CallConfig()
-        config.enable_chip_swimlane = 2 if capture else int(os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1")
+        config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
         count = 1 if case == "norm" else 2
         sources, values, readbacks, records = hc_norm.produce(
@@ -99,8 +99,7 @@ def run_resident_case(case, work, *, platform="wsesim", capture=False, device_id
         deployment = program.prepare(
             worker, inputs, build_dir=work / "build-transfer", pto_isa_root=pin, device_ids=device_ids
         )
-        routes, transfers = [], []
-        for round_index in range(2):
+        for _ in range(2):
             for batch in range(count):
                 completion = deployment.launch_batch(entry, batch, config=config)
                 completion.wait(timeout=600)
@@ -115,13 +114,6 @@ def run_resident_case(case, work, *, platform="wsesim", capture=False, device_id
                 )
                 suffix = f"_{batch}" if count == 2 else ""
                 compare(actual, expected["latent" + suffix], atol=1e-5, rtol=1e-4, max_nrms=0.008)
-                route = deployment.transfers.verify(worker)
-                assert route["measured_bytes"] == 80 * 8 * 128
-                assert route["local_bytes"] > 0
-                if count == 2:
-                    assert route["foreign_bytes"] > 0
-                transfers.append(dict(round=round_index, batch=batch, route=route))
-                routes.append(dict(round=round_index, batch=batch, **_routes(deployment)))
         check_compressor(work / "capture", entry, device_ids, members, batches=2 * count, collect=False)
         # Original non-collect batches reuse one projection arena after consumption.
         assert len(deployment.metadata["batch_bindings"]) == count
@@ -144,7 +136,7 @@ def run_resident_case(case, work, *, platform="wsesim", capture=False, device_id
             kernels = [event["args"] for event in trace["traceEvents"] if event.get("cat") == "wse.kernel"]
             assert {event["device_id"] for event in kernels} == set(device_ids)
             (work / "resident-sync.perfetto.json").write_text(json.dumps(trace))
-        verdict = dict(case=case, status="PASS", producers=records, routes=routes, transfers=transfers)
+        verdict = dict(case=case, status="PASS", producers=records)
         verdict.update(
             sync=sync,
             consumer_members=members,

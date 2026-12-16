@@ -23,10 +23,5 @@ inline constexpr uint64_t ROTATED = 111936;
 inline constexpr uint64_t ROTATION = 112064;
 inline constexpr uint64_t PAGES = 114112;
 inline constexpr uint64_t MAIN = 118208;
-inline constexpr uint64_t OBS = 118272;
-inline constexpr uint64_t PROJECTION_OBS = OBS + 4 * 80 * 56;
-inline constexpr uint64_t Q_OBS = PROJECTION_OBS + 4 * 80 * 56;
-inline constexpr uint64_t LATENT_OBS = Q_OBS + 4 * 80 * 56;
-inline constexpr uint64_t ARENA = 190080;
-inline constexpr uint64_t PUBLISH_STATS = ARENA - 128;
+inline constexpr uint64_t ARENA = 118272;
 }  // namespace layout

@@ -19,6 +19,7 @@ from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.index_scan_inputs import SELECTION
 from tests.st.wse.host_build_graph.dsv41.common.sparse_attn.fetch import build_program, fetch_attention
 from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, CORES_PER_DEVICE, FA_GROUPS, LI_GROUPS
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application
 
@@ -46,7 +47,7 @@ def read(worker, address, shape, dtype):
 
 
 @pytest.mark.parametrize("case", application.cases)
-def test_c2_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile, monkeypatch):
+def test_c2_reuse_fa(request, case, tmp_path, st_platform, st_device_ids, native_profile, monkeypatch):
     assert st_platform == "wsesim"
     assert native_profile["hardware"]["core_count"] == 30
     assert native_profile["hardware"]["pe_per_core"] == 4
@@ -110,20 +111,19 @@ def test_c2_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile,
                     for fields in deployment.endpoints.values():
                         upload(worker, fields["selection"].address, bytes(fields["selection"].nbytes))
                 config = CallConfig()
+                config.enable_chip_swimlane = requested_chip_level(request)
                 config.output_prefix = str(tmp_path / f"run_{generation}")
 
                 def launch(orch, _args, _config):
                     deployment.launch(orch, handles, config)
 
                 worker.submit(launch).wait(timeout=1800)
-                if case == "full_640" and generation == 0:
-                    routes = deployment.selection.verify(worker)
-                    header_bytes = len(deployment.endpoints) * expected[0].nbytes
-                    assert routes["foreign_bytes"] == routes["measured_bytes"] == header_bytes
                 for (token, half, lane), fields in deployment.endpoints.items():
                     endpoint = fields["selection"]
                     owner = owners[FA_GROUPS[2 * token + half][lane]]
                     assert (endpoint.child, endpoint.core) == divmod(owner, CORES_PER_DEVICE)
+                    if case == "full_640":
+                        assert endpoint.child != owners[roots[token]] // CORES_PER_DEVICE
                     header = read(worker, endpoint.address, expected[token].shape, "u1")
                     np.testing.assert_array_equal(header, expected[token])
                     if lane:

@@ -12,8 +12,8 @@
 namespace layout {
 constexpr unsigned Stats = 0, SourcePacket = 512, SourceRows = 13184;
 constexpr unsigned Packet = 13376, Weight = 64064, WeightScales = 2030144, GateWeight = 2091584, ImageMask = 2092608;
-constexpr unsigned Value = 2092672, Y = 2093696, Routes = 2097792, KV = 2102976;
-constexpr unsigned Windows = 2108096, Multipliers = 2108128, Buckets = 2108160, Offsets = 2108256, Count = 2108352;
-constexpr unsigned TableIds = 2108416, TableCodes = 2108608, TableScales = 2120896;
-constexpr unsigned Rows = 2121280, Codes = 2122048, Scales = 2171200, Arena = 2172736;
+constexpr unsigned Value = 2092672, Y = 2093696, KV = 2097792;
+constexpr unsigned Windows = 2102912, Multipliers = 2102944, Buckets = 2102976, Offsets = 2103072, Count = 2103168;
+constexpr unsigned TableIds = 2103232, TableCodes = 2103424, TableScales = 2115712;
+constexpr unsigned Rows = 2116096, Codes = 2116864, Scales = 2166016, Arena = 2167552;
 }  // namespace layout

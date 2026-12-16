@@ -97,13 +97,18 @@ def bind_residual(arenas, x):
         endpoints = x["endpoints"]
         if not isinstance(endpoints, tuple) or len(endpoints) != OWNERS:
             raise ValueError("Expected 80 rank-ordered HC residual shards")
+        seen = set()
         for arena, endpoint in zip(arenas, endpoints, strict=True):
+            identity = (endpoint.device_id, endpoint.child, endpoint.core, endpoint.address.base)
             if (
                 not isinstance(endpoint, Endpoint)
                 or endpoint.nbytes != size
+                or endpoint.device_id != arena.device_id
                 or (endpoint.child, endpoint.core) != (arena.child, arena.core)
+                or identity in seen
             ):
                 raise ValueError("Resident residual must be the contiguous BF16 shard on its logical HC owner")
+            seen.add(identity)
         return endpoints, ()
     if not isinstance(x, np.ndarray) and hasattr(x, "data"):
         x = x.data
@@ -122,8 +127,8 @@ class Deployment:
     outputs: dict
     peers: object
     next_global_offset: int
-    observe_lookup: bool
     all_masked: bool
+    write_lookup: bool
     dependencies: tuple
     upstream: object
 
@@ -138,8 +143,7 @@ class Deployment:
             args.add_tensor(self.peers.endpoints[child], TensorArgType.INPUT)
             args.add_tensor(self.peers.transport[child], TensorArgType.INOUT)
             args.add_scalar(phase)
-            args.add_scalar(int(self.observe_lookup))
-            args.add_scalar(int(self.all_masked))
+            args.add_scalar(int(self.write_lookup))
             for r in ranks:
                 args.add_scalar(r)
                 args.add_scalar(self.arenas[r].core)
@@ -156,9 +160,8 @@ class Deployment:
         def orchestration(orch, _args, _config):
             lookup = self._phase(orch, entry, config, 0, self.dependencies)
             partials = self._phase(orch, entry, config, 1, (lookup,))
-            if not self.all_masked:
-                reduced = self._phase(orch, entry, config, 2, (partials,))
-                self._phase(orch, entry, config, 3, (reduced,))
+            reduced = self._phase(orch, entry, config, 2, (partials,))
+            self._phase(orch, entry, config, 3, (reduced,))
 
         return self.worker.submit(orchestration)
 
@@ -182,18 +185,30 @@ def _placement(owners):
     return placement
 
 
+def _producer_inputs(inputs):
+    """Keep host-initialized residuals out of the global completion checker."""
+    x = inputs.get("x")
+    if not isinstance(x, dict) or x.get("host_initialized") is not True:
+        return inputs
+    if set(x) != {"endpoints", "completion", "host_initialized"} or x["completion"] is not None:
+        raise ValueError("host-initialized Engram residual cannot name a device predecessor")
+    if not isinstance(x["endpoints"], tuple) or len(x["endpoints"]) != OWNERS:
+        raise ValueError("Expected 80 rank-ordered HC residual shards")
+    return {key: value for key, value in inputs.items() if key != "x"}
+
+
 def deploy(
     worker,
     inputs,
     *,
-    observe_lookup=False,
     owners=None,
     device_ids=(0, 1, 2, 3),
     arena_offset=0,
     global_offset=0,
     live=(),
+    lookup_outputs=False,
 ):
-    dependencies = host_binding.resident_dependencies(inputs)
+    dependencies = host_binding.resident_dependencies(_producer_inputs(inputs))
     memories = require_die(worker, device_ids)
     if arena_offset < 0 or arena_offset % 64:
         raise ValueError("Engram arena must be 64-byte aligned")
@@ -206,20 +221,17 @@ def deploy(
     if mask.shape != (TOKENS,) or mask.dtype != np.bool_:
         raise ValueError("Expected boolean image mask [8]")
     all_masked = bool(mask.all())
-    bypass = all_masked and not observe_lookup
     x, initial = bind_residual(arenas, inputs["x"])
-    writes = [] if bypass else [(f"Engram[{r}]", a) for r, a in enumerate(arenas)]
+    writes = [] if all_masked else [(f"Engram[{r}]", a) for r, a in enumerate(arenas)]
     sources = list(live)
     for r, endpoint in enumerate(x):
         (writes if initial else sources).append((f"x[{r}]", endpoint))
     host_binding.validate(memories, device_ids, live=sources, writes=writes)
-    if bypass:
+    if all_masked:
         for r, payload in enumerate(initial):
             upload(worker, x[r].address, payload)
         upstream = None if initial else inputs["x"]["completion"]
-        return Deployment(
-            worker, arenas, x, {"y": x}, None, global_offset, observe_lookup, True, dependencies, upstream
-        )
+        return Deployment(worker, arenas, x, {"y": x}, None, global_offset, True, False, dependencies, upstream)
 
     windows, multipliers, buckets, offsets, table_ids, slots = prepare_lookup(inputs)
     table_codes = np.asarray(inputs["table_codes"])
@@ -248,7 +260,7 @@ def deploy(
             upload(worker, owner.address + offset, value.tobytes())
 
     outputs = {}
-    if observe_lookup:
+    if lookup_outputs:
         outputs["rows"] = (arenas[0].slice(L.ROWS, TOKENS * HASH_COLS * 4),)
         outputs["codes"] = (arenas[0].slice(L.CODES, TOKENS * INPUT_WIDTH),)
         outputs["scales"] = (arenas[0].slice(L.SCALES, TOKENS * INPUT_WIDTH // MX_GROUP),)
@@ -260,11 +272,10 @@ def deploy(
         upload(worker, owner.address + L.WEIGHT_SCALES, scales[output_rows].tobytes())
         upload(worker, owner.address + L.GATE_WEIGHT, weight[:, last_axis].tobytes())
         upload(worker, owner.address + L.IMAGE_MASK, mask.astype("u1").tobytes())
-        upload(worker, owner.address + L.ROUTES, bytes(L.KV - L.ROUTES))
-    if observe_lookup:
+    if lookup_outputs:
         outputs["kv"] = tuple(a.slice(L.KV, TOKENS * LOCAL_OUTPUT * 2) for a in arenas)
     outputs["y"] = tuple(a.slice(L.Y, TOKENS * STREAMS * SHARD * 2) for a in arenas)
-    source_end = L.PACKET if observe_lookup else L.SOURCE_ROWS
+    source_end = L.PACKET if lookup_outputs else L.SOURCE_ROWS
     peers = prepare_peers(
         worker,
         [a.slice(0, source_end if r < LOOKUP_OWNERS else L.SOURCE_PACKET) for r, a in enumerate(arenas)],
@@ -272,8 +283,8 @@ def deploy(
         consumer_devices=device_ids,
         device_ids=device_ids,
         global_offset=global_offset,
-        consumer_devices_by_source=[device_ids if r < LOOKUP_OWNERS or not all_masked else () for r in range(OWNERS)],
+        consumer_devices_by_source=[device_ids] * OWNERS,
     )
     return Deployment(
-        worker, arenas, x, outputs, peers, peers.next_global_offset, observe_lookup, all_masked, dependencies, None
+        worker, arenas, x, outputs, peers, peers.next_global_offset, False, lookup_outputs, dependencies, None
     )

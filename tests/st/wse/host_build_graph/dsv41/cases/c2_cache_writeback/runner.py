@@ -55,6 +55,20 @@ def _read_binding(worker, name, binding):
     return np.stack(values)
 
 
+def _planned_transfer(plan):
+    """Count plan edges. Byte totals are the declared payloads, not captured traffic."""
+    copies = nbytes = consumed = 0
+    for group in plan.publications:
+        for batch in group.values():
+            for source, _snapshot, _core in batch:
+                copies += 1
+                nbytes += int(np.prod(source.shapes))
+    for group in plan.consumptions:
+        for batch in group.values():
+            consumed += len(batch)
+    return copies, nbytes, consumed
+
+
 def _check_placement(bindings, run, blocks, scope, devices):
     key = run["index"]
     assert key.members == scope[:8] and key.owner == scope[0]
@@ -90,7 +104,7 @@ def run_case(
     work,
     *,
     platform="wsesim",
-    capture=False,
+    chip_level=0,
     device_ids=(0, 1, 2, 3),
     scope_owners=None,
     k_postprocess="single_pe_sram",
@@ -114,7 +128,7 @@ def run_case(
         programs = application.build_spec(platform, work, pin=pin, k_postprocess=k_postprocess)
         worker.init()
         config = CallConfig()
-        config.enable_chip_swimlane = 2 if capture else int(os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1")
+        config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
         observations = []
 
@@ -141,41 +155,40 @@ def run_case(
             for run in runs:
                 probe = _check_placement(bindings, run, blocks, scope, device_ids)
                 key = run["index"]
-                delivery = key.delivery.verify(worker) if key.delivery is not None else None
-                if delivery is not None:
-                    assert delivery["members"] == delivery["receivers"] == 120
-                    assert delivery["measured_bytes"] == 8 * 4 * 128
-                    local = sum(region.endpoint.child == 0 for region in key.delivery.region_binding.regions)
-                    assert (
-                        delivery["local_bytes"] == local * 4 * 128
-                        and delivery["foreign_bytes"] == (8 - local) * 4 * 128
-                    )
-                    assert len(delivery["zero_incoming_members"]) == 112
-                writeback = key.writeback.verify(worker)
-                remote = sum(owner // 30 != 0 for owner in replicas)
-                assert writeback["publication_payload_bytes"] == (4 * 68 if remote else 0), writeback
-                assert writeback["target_payload_bytes"] == 4 * 8 * 136, writeback
-                assert writeback["foreign_payload_bytes"] == 4 * remote * 136, writeback
-                latest = run["latest"].verify(worker)
-                assert latest["members"] == latest["receivers"] == 120 and latest["measured_bytes"] == 16 * 68
-                assert set(latest["zero_incoming_members"]) == set(range(120)) - {application.PROBE_BLOCK}
-                local = sum(owner // 30 == probe["owner"] // 30 for owner in replicas)
-                assert latest["local_bytes"] == local * 136 and latest["foreign_bytes"] == (8 - local) * 136
+                delivery = None
+                if key.delivery is not None:
+                    assert key.delivery.members == len(key.delivery.receivers) == 120
+                    delivery = dict(members=key.delivery.members, receivers=len(key.delivery.receivers))
+                latest_plan = run["latest"]
+                incoming = {rank for rank, _reference, _destination, data in latest_plan.receivers if data}
+                assert latest_plan.members == len(latest_plan.receivers) == 120
+                assert incoming == {application.PROBE_BLOCK}
+                producer = key.traffic["records"][0]["device"]
+                remote = [
+                    owner
+                    for owner, record in zip(replicas, key.traffic["split_k"], strict=True)
+                    if record["device"] != producer
+                ]
+                copies, nbytes, consumptions = _planned_transfer(key.writeback)
                 observations.append(
                     dict(
                         batch=run["batch"],
                         delivery=delivery,
-                        writeback=writeback,
-                        latest=latest,
+                        latest=dict(members=latest_plan.members, incoming=sorted(incoming)),
                         placement=key.placement,
                         probe=probe,
                         replicas=replicas,
                         traffic=key.traffic,
+                        writeback=dict(
+                            remote_replicas=remote,
+                            publication_copies=copies,
+                            planned_remote_bytes=nbytes,
+                            consumption_copies=consumptions,
+                        ),
                     )
                 )
             if scan is not None:
-                assert scan["delivery"]["measured_bytes"] == 120 * 64
-                assert all(scan["retrieval"]["routes"].values())
+                assert scan["delivery_members"] == 120 and scan["query_gathers"] >= 1
                 observations.append(scan)
             return {name: _read_binding(worker, name, binding) for name, binding in bindings.items()}
 

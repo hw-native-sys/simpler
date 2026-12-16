@@ -13,6 +13,8 @@ import os
 
 import pytest
 
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
+
 from . import application
 from .runner import run_case
 
@@ -25,10 +27,11 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("case", application.cases)
-def test_c1_cache_writeback(case, tmp_path, st_device_ids):
+def test_c1_cache_writeback(request, case, tmp_path, st_device_ids):
     run_case(
         case,
         tmp_path,
+        chip_level=requested_chip_level(request),
         profile=os.environ["DSV41_PROFILE"],
         pto_isa_root=None,
         device_ids=st_device_ids,

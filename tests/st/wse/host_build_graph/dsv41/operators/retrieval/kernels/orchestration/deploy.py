@@ -46,7 +46,6 @@ from .layout import (
 )
 
 DEVICE_IDS = (0, 1, 2, 3)
-ROUTE_BYTES = 8 * 4 * 56  # One peer::RouteObservation per source and PE.
 
 
 class RetrievalMode(Enum):
@@ -69,7 +68,6 @@ class Deployment:
     task_args: tuple
     publications: tuple
     peer_bindings: tuple
-    observations: tuple
     outputs: dict
     output_addresses: dict
     traffic_ranges: dict
@@ -320,8 +318,7 @@ def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, wor
             publish_fa = mode is RetrievalMode.C1 and stripe < 10
             if publish_fa:
                 size += align(SELECTION * 4)
-            # Full scans record both key and scale routes after the scan outputs.
-            arena = Endpoint(base, size if rescan else size + 2 * ROUTE_BYTES, child, core, device_ids[child])
+            arena = Endpoint(base, size, child, core, device_ids[child])
             arenas[token, stripe] = arena
             if publish_fa:
                 selection_fa[token, stripe // 5, stripe % 5] = arena.slice(size - align(SELECTION * 4), SELECTION * 4)
@@ -473,7 +470,6 @@ def bind_scan(worker, scan, *, global_offset=0):  # noqa: PLR0912,PLR0915
         peer_bindings.append(peers)
         publications.append(plan)
         global_offset = plan.next_global_offset
-    observations = []
     task_args = []
     addresses = {
         name: {}
@@ -555,14 +551,6 @@ def bind_scan(worker, scan, *, global_offset=0):  # noqa: PLR0912,PLR0915
                     scan.mode is RetrievalMode.C1,
                     cand_pool is not None,
                 )
-                if cand_pool is None:
-                    offset = arena.nbytes - 2 * ROUTE_BYTES
-                    metadata[13] = offset
-                    upload(worker, arena.address + offset, bytes(2 * ROUTE_BYTES))
-                    for kind, peers, pitch in zip(("key", "scale"), peer_bindings, (512, 32), strict=True):
-                        endpoint = arena.slice(offset, ROUTE_BYTES)
-                        observations.append((kind, endpoint, token, peers.payloads[child], pitch))
-                        offset += ROUTE_BYTES
                 metadata[16:31] = [arenas[token, s].address.base + summary_offset(padded, capacity) for s in range(15)]
                 upload(worker, arena.address, metadata)
                 upload(
@@ -611,7 +599,6 @@ def bind_scan(worker, scan, *, global_offset=0):  # noqa: PLR0912,PLR0915
         tuple(task_args),
         tuple(publications),
         tuple(peer_bindings),
-        tuple(observations),
         outputs,
         addresses,
         traffic_ranges,

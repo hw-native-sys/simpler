@@ -67,7 +67,6 @@ static_assert(layout::Packet - layout::SourceRows == LookupRowBytes);
 static_assert(layout::Weight - layout::Packet == Tokens * PacketRowBytes);
 static_assert(layout::WeightScales - layout::Weight == InputWidth * LocalOutput);
 static_assert(layout::GateWeight - layout::WeightScales == ScaleCols * LocalOutput);
-static_assert(layout::KV - layout::Routes >= (3 * LookupOwners + Owners) * sizeof(peer::RouteObservation));
 
 unsigned table_index(const int32_t *ids, unsigned count, int32_t row) {
     // Deployment verifies that the requested row is present in this shard.
@@ -96,21 +95,15 @@ constexpr auto lookup_prefix() {
     return prefix;
 }
 
-void gather_lookup(
-    unsigned pe, uint8_t *arena, bool observe, peer::Group lane, peer::RouteObservation *routes,
-    const wse::BlockGroup &block
-) {
+void gather_lookup(unsigned pe, uint8_t *arena, bool write_lookup, peer::Group lane, const wse::BlockGroup &block) {
     constexpr auto packets = lookup_prefix<LookupPacketBytes>();
     constexpr auto rows = lookup_prefix<LookupRowBytes>();
-    // Each lane reads the same source extents. One lane records them.
-    lane.observations = pe == 0 ? routes : nullptr;
     exchange::gather_rows(lane, pe, 1, packets.data(), arena + layout::SourcePacket, arena + layout::Packet, -1);
-    if (observe) {
-        lane.observations = pe == 0 ? routes + LookupOwners : nullptr;
+    if (write_lookup) {
         exchange::gather_rows(lane, pe, 1, rows.data(), arena + layout::SourceRows, arena + layout::Rows, 0);
     }
     block.sync();
-    if (observe && lane.rank() == 0) {
+    if (write_lookup && lane.rank() == 0) {
         for (unsigned token = pe * LookupTokens; token < (pe + 1) * LookupTokens; ++token) {
             auto *row = arena + layout::Packet + token * PacketRowBytes;
             auto *codes = arena + layout::Codes + token * InputWidth;
@@ -149,8 +142,8 @@ inline void finish_projection(BF *kv, unsigned column, Acc &accumulator, Project
     pto::CubeAccumulatorM32<BF, Tokens, TileCols> rounded;
     pto::TCVT<pto::LINX_RNE>(rounded, accumulator);
     if (kv) {
-        Matrix<BF, Tokens, LocalOutput> observation(kv + column);
-        pto::TSTORE(observation, rounded);
+        Matrix<BF, Tokens, LocalOutput> kv_output(kv + column);
+        pto::TSTORE(kv_output, rounded);
     }
     pto::TCVT(out, rounded);
 }
@@ -290,8 +283,8 @@ inline void exchange_gate_stats(uint8_t *arena, const peer::Group &lane, allredu
 
 // Only the two value producers spill BF16 tiles across the cross-Device reduction.
 inline void apply_gate(
-    unsigned pe, uint8_t *arena, BF *input_x, peer::Group lane, bool all_masked, ProjectionTile &key_low,
-    ProjectionTile &key_high, ProjectionTile &local_value, bool finish
+    unsigned pe, uint8_t *arena, BF *input_x, peer::Group lane, ProjectionTile &key_low, ProjectionTile &key_high,
+    ProjectionTile &local_value, bool finish
 ) {
     auto *x = input_x + pe * Shard;
     auto *y = reinterpret_cast<BF *>(arena + layout::Y) + pe * Shard;
@@ -299,12 +292,6 @@ inline void apply_gate(
     ProjectionTile x_low, x_high;
     pto::TLOAD(x_low, x_low_mem);
     pto::TLOAD(x_high, x_high_mem);
-    if (all_masked) {
-        Matrix<BF, Tokens, Streams * Shard> y_low_mem(y), y_high_mem(y + TileCols);
-        pto::TSTORE(y_low_mem, x_low);
-        pto::TSTORE(y_high_mem, x_high);
-        return;
-    }
     auto *stats = reinterpret_cast<float *>(arena + layout::Stats) + pe * StatsWidth;
     auto *value = reinterpret_cast<BF *>(arena + layout::Value) + (pe / 2) * Tokens * TileCols;
     Matrix<BF, Tokens, TileCols> value_mem(value);
@@ -341,7 +328,7 @@ inline void apply_gate(
     write_residual(y + TileCols, x_high, value_high, gates, mask);
 }
 
-void lookup_local(unsigned pe, uint8_t *arena, bool observe) {
+void lookup_local(unsigned pe, uint8_t *arena, bool write_lookup) {
     const auto *mult = reinterpret_cast<uint64_t *>(arena + layout::Multipliers);
     const auto *buckets = reinterpret_cast<uint32_t *>(arena + layout::Buckets);
     const auto *offsets = reinterpret_cast<uint32_t *>(arena + layout::Offsets);
@@ -356,7 +343,7 @@ void lookup_local(unsigned pe, uint8_t *arena, bool observe) {
             for (unsigned bucket = first; bucket < first + heads_per_pe; ++bucket) {
                 const unsigned output = token * HashCols + bucket;
                 const int32_t row = rolling % buckets[bucket] + offsets[bucket];
-                if (observe) reinterpret_cast<int32_t *>(arena + layout::SourceRows)[output] = row;
+                if (write_lookup) reinterpret_cast<int32_t *>(arena + layout::SourceRows)[output] = row;
                 const unsigned index = table_index(reinterpret_cast<int32_t *>(arena + layout::TableIds), count, row);
                 auto *packet = arena + layout::SourcePacket + token * PacketRowBytes;
                 copy_row<RowWidth>(packet + bucket * RowWidth, arena + layout::TableCodes + index * RowWidth);
@@ -379,38 +366,37 @@ extern "C" void engram_compute(int64_t *args) {
     auto *x = reinterpret_cast<BF *>(tensor(args[1]));
     auto *endpoints = reinterpret_cast<const peer::Endpoint *>(tensor(args[2]));
     const unsigned phase = args[4], rank = args[5], device = args[6], pe = get_pe_id();
-    const bool observe = args[7], all_masked = args[8];
+    const bool write_lookup = args[7];
     auto block = wse::init_block_group(args);
     auto lane = peer::mixed_group(arena, layout::Packet, rank, Owners, endpoints, device);
-    auto *routes = reinterpret_cast<peer::RouteObservation *>(arena + layout::Routes);
     if (phase == 0) {
-        lookup_local(pe, arena, observe);
+        lookup_local(pe, arena, write_lookup);
         block.sync();
         lane.publish_striped(arena + layout::SourcePacket, LookupPacketBytes, pe);
-        if (observe && device != endpoints[0].device_id)
+        if (write_lookup && device != endpoints[0].device_id)
             lane.publish_striped(arena + layout::SourceRows, LookupRowBytes, pe);
         return;
     }
     ProjectionTile key_low, key_high, value;
     if (phase == 1) {
         // Lookup publication on all Devices completes before this invocation.
-        gather_lookup(pe, arena, observe, lane, routes, block);
-        project(pe, arena, observe ? reinterpret_cast<BF *>(arena + layout::KV) : nullptr, key_low, key_high, value);
-        apply_gate(pe, arena, x, lane, all_masked, key_low, key_high, value, false);
+        gather_lookup(pe, arena, write_lookup, lane, block);
+        project(
+            pe, arena, write_lookup ? reinterpret_cast<BF *>(arena + layout::KV) : nullptr, key_low, key_high, value
+        );
+        apply_gate(pe, arena, x, lane, key_low, key_high, value, false);
     } else if (phase == 2) {
         // The four owners reduce disjoint rows after all partials are published.
         if (rank < Streams && pe == rank) {
-            lane.observations = routes + 2 * LookupOwners;
             exchange_gate_stats(arena, lane, allreduce::Phase::Reduce);
         }
     } else {
         operator_linx::invoke(args, [&] {
             if (pe == 0) {
-                lane.observations = routes + 2 * LookupOwners + Owners;
                 exchange_gate_stats(arena, lane, allreduce::Phase::Gather);
             }
             block.sync();
-            apply_gate(pe, arena, x, lane, false, key_low, key_high, value, true);
+            apply_gate(pe, arena, x, lane, key_low, key_high, value, true);
         });
     }
 }

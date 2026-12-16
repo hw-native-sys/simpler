@@ -47,8 +47,8 @@ def produce(worker, handle, work, count, config, *, read, device_ids=(0, 1, 2, 3
         completion = source["completion"]
         completion.wait(timeout=600)
         endpoints = binding.output_endpoints["norm"]
-        assert ARENA_BYTES + binding.observations[0].nbytes < 8 * 1024 * 1024
-        assert (batch * 8 * 1024 * 1024 + ARENA_BYTES + binding.observations[0].nbytes) < 16 * 1024 * 1024
+        assert ARENA_BYTES < 8 * 1024 * 1024
+        assert batch * 8 * 1024 * 1024 + ARENA_BYTES < 16 * 1024 * 1024
         # Device readback is checked independently; downstream references use the original CPU inputs.
         values = np.concatenate(
             [
@@ -72,7 +72,6 @@ def produce(worker, handle, work, count, config, *, read, device_ids=(0, 1, 2, 3
                 precision=verdict,
                 arena_offset=batch * 8 * 1024 * 1024,
                 arena_bytes=ARENA_BYTES,
-                observations_bytes=binding.observations[0].nbytes,
                 endpoints=[
                     dict(
                         rank=rank,

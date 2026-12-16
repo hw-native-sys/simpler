@@ -28,12 +28,12 @@ from tests.st.wse.host_build_graph.dsv41.operators.weights import program
 from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration import layout as L
 
 from . import golden
-from .runner import _check_reduction, _outputs, _read, _routes, compare
+from .runner import _check_reduction, _outputs, _read, compare
 
 
-def _config(work, name):
+def _config(work, name, chip_level):
     config = CallConfig()
-    config.enable_chip_swimlane = 1
+    config.enable_chip_swimlane = chip_level
     config.output_prefix = str(work / name)
     return config
 
@@ -114,28 +114,28 @@ def _check_consumer(worker, deployment, source_payloads, expected):
     actual = _outputs(deployment)["weights"]
     compare(actual, expected, exact=True)
     assert deployment.transfers is not None
-    transfers = deployment.transfers.verify(worker)
     assert len([p for p in deployment.transfers.region_binding.publications if p is not None]) == 40
-    assert transfers["local_bytes"] == transfers["foreign_bytes"] == 40 * 1024
-    assert transfers["members"] == transfers["receivers"] == 80
     return dict(
         result_sha256=_digest(actual.tobytes()),
         full_reduction_replicas=1,
         final_output_owners=1,
         input_shards=80,
-        transfers=transfers,
-        collectives=_routes(deployment),
+        foreign_publications=40,
     )
 
 
-def _generation(worker, hc_handle, entry, work, generation, members, previous_addresses, *, device_ids=(0, 1, 2, 3)):
+def _generation(
+    worker, hc_handle, entry, work, generation, members, previous_addresses, *, chip_level, device_ids=(0, 1, 2, 3)
+):
     operands = fixture(41080 + generation)
     binding = hc_program.deploy(
         worker, (operands, "fixed_batch"), workspace_offset=0, global_offset=64 * 1024 * 1024, device_ids=device_ids
     )
     endpoints = binding.output_endpoints["norm"]
     source = _source(worker, endpoints)
-    oracle_run = hc_program.launch(worker, hc_handle, binding, _config(work, f"generation-{generation}-hc-oracle"))
+    oracle_run = hc_program.launch(
+        worker, hc_handle, binding, _config(work, f"generation-{generation}-hc-oracle", chip_level)
+    )
     oracle_run.wait(timeout=600)
     payloads, bits = _read_source(worker, endpoints)
     values = (bits.astype("<u4") << 16).view("<f4")
@@ -160,8 +160,8 @@ def _generation(worker, hc_handle, entry, work, generation, members, previous_ad
         weight_owner=members[37],
         input_source=source,
     )
-    producer_config = _config(work, f"generation-{generation}-hc-live")
-    consumer_config = _config(work, f"generation-{generation}-weights")
+    producer_config = _config(work, f"generation-{generation}-hc-live", chip_level)
+    consumer_config = _config(work, f"generation-{generation}-weights", chip_level)
 
     # The same real binding recomputes the normalized input on Device. The caller
     # performs no wait, done query, Worker query, copy or registration in between.
@@ -218,7 +218,7 @@ def _generation(worker, hc_handle, entry, work, generation, members, previous_ad
                 "source.readback.after_prepare",
                 "weights.launch",
                 "consumer.wait.acknowledgement",
-                "outputs.routes.source_readback",
+                "outputs.source_readback",
             ],
             **checks,
         ),
@@ -226,7 +226,7 @@ def _generation(worker, hc_handle, entry, work, generation, members, previous_ad
     )
 
 
-def run_resident(work, *, platform="wsesim", device_ids=(0, 1, 2, 3)):
+def run_resident(work, *, chip_level=0, platform="wsesim", device_ids=(0, 1, 2, 3)):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
@@ -256,7 +256,15 @@ def run_resident(work, *, platform="wsesim", device_ids=(0, 1, 2, 3)):
         records, addresses = [], None
         for generation in range(2):
             record, addresses = _generation(
-                worker, hc_handle, entry, work, generation, members, addresses, device_ids=device_ids
+                worker,
+                hc_handle,
+                entry,
+                work,
+                generation,
+                members,
+                addresses,
+                chip_level=chip_level,
+                device_ids=device_ids,
             )
             records.append(record)
             (work / "resident-observations.json").write_text(json.dumps(records, indent=2))

@@ -180,7 +180,6 @@ def prepare(  # noqa: PLR0912
             ("prefix", L.PREFIX, 36),
             ("codes", L.CODES, 32768),
             ("scales", L.SCALES, 1024),
-            ("observations", L.OBS, L.OBS_BYTES),
         ):
             writes.append((f"{name}[{rank}]", endpoint(rank, offset, size)))
         target = endpoint(rank, L.ROTATION, 2048)
@@ -199,8 +198,6 @@ def prepare(  # noqa: PLR0912
                 rank = next(rank for rank, place in enumerate(placement) if place == (root // 30, root % 30))
                 writes.append((f"attention_root[{root}]", endpoint(rank, L.ROOT, 32768)))
     host_binding.validate(memories, device_ids, live=live, writes=writes)
-    for address in addresses[:64]:
-        upload(worker, address + L.OBS, bytes(L.OBS_BYTES))
 
     roots = [(t // 2) * 30 + 3 * (t % 2) + half for t in range(8) for half in range(2)]
     source = resident("attention")

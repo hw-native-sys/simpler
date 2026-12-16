@@ -42,13 +42,13 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
 
     compensated_core = build_core("compensated.cpp", [D.INOUT])
     query_core = build_core("standard.cpp", [D.INOUT])
-    kv_core = build_core("kernel.cpp", [D.INOUT, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 3)
+    kv_core = build_core("kernel.cpp", [D.INOUT, D.IN, D.INOUT] + [D.SCALAR] * 3)
     orchestration = compiler.compile_orchestration(
         "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
     )
     modes = (
         (17, query_core, [D.INOUT] * 16),
-        (18, kv_core, [D.INOUT] * 20 + [D.IN, D.INOUT]),
+        (18, kv_core, [D.INOUT] * 10 + [D.IN, D.INOUT]),
         (137, compensated_core, [D.INOUT] * 16),
     )
     return {

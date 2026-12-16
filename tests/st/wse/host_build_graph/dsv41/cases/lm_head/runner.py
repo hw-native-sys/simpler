@@ -9,7 +9,6 @@
 
 import json
 import os
-import struct
 from pathlib import Path
 
 import numpy as np
@@ -46,7 +45,9 @@ def compare(actual, expected, *, atol=0, rtol=0, max_nrms=None):
             assert distance <= max_nrms * norm, (distance, norm)
 
 
-def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, program=None, device_ids=(0, 1, 2, 3)):
+def run_case(
+    case, work, *, chip_level=0, profile=None, repetitions=2, pto_isa_root=None, program=None, device_ids=(0, 1, 2, 3)
+):
     program = operator_program if program is None else program
     _profile(profile)
     work = Path(work)
@@ -65,8 +66,8 @@ def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, prog
 
         handles = compiled.register(worker, [30])
         config = CallConfig()
+        config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
-        config.enable_chip_swimlane = 1
         binding = publication_handles = None
 
         def run(inputs):
@@ -82,28 +83,7 @@ def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, prog
             for rank, width in enumerate(binding.widths):
                 child, core, device = binding.placement[rank]
                 assert (child, core) == (rank % 4, rank // 4)
-                raw = read(worker, binding.fields[rank, "observations"], "u1", (352,)).tobytes()
-                sram, published, size, source_device, source_core = struct.unpack_from(
-                    "<QQQII", binding.peers.payloads[child]
-                )
-                for pe in range(4):
-                    actual = struct.unpack_from("<5Q4I", raw, pe * 56)
-                    assert actual == (
-                        sram,
-                        size,
-                        0,
-                        published if device != source_device else sram,
-                        81920,
-                        source_device,
-                        source_core,
-                        device,
-                        int(device != source_device),
-                    )
-                counts = [struct.unpack_from("<4Q", raw, 224 + pe * 32) for pe in range(4)]
-                assert counts == [
-                    (80 if pe == 0 else 0, 81920 if pe == 0 else 0, 80 * 17, 17 if width == 1088 or pe < 3 else 16)
-                    for pe in range(4)
-                ], (rank, width, counts)
+                assert device == device_ids[child]
                 values[width].append(read(worker, binding.fields[rank, "partial"], "bf16", (8, width)))
             return {f"partial_{width}": np.stack(rows) for width, rows in values.items()}
 

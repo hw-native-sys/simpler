@@ -14,6 +14,7 @@ import os
 import pytest
 
 from tests.st.wse.host_build_graph.dsv41.cases.q.runner import run_case
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -23,10 +24,11 @@ pytestmark = [
 ]
 
 
-def test_gather_reads_only_quantized_shards_and_preserves_padding(tmp_path, st_device_ids):
+def test_gather_reads_only_quantized_shards_and_preserves_padding(request, tmp_path, st_device_ids):
     run_case(
         "q_small",
         tmp_path,
+        chip_level=requested_chip_level(request),
         profile=os.environ["DSV41_PROFILE"],
         pto_isa_root=None,
         source_mode="qr_source",

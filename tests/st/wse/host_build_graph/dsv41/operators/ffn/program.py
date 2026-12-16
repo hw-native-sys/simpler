@@ -47,7 +47,7 @@ class Program:
         return {
             count: worker.register(
                 ChipCallable.build(
-                    signature=[direction for _ in range(count) for direction in (D.INOUT, D.IN, D.IN, D.INOUT)]
+                    signature=[direction for _ in range(count) for direction in (D.INOUT, D.IN, D.IN)]
                     + [D.IN]
                     + [D.SCALAR] * 8,
                     func_name="aicpu_orchestration_entry",
@@ -65,7 +65,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_bf16=True,
     compiler = Compiler(platform, recipes_bf16=recipes_bf16)
     root = Path(__file__).parent / "kernels"
     core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.IN, D.INOUT, D.IN] + [D.SCALAR] * 4,
+        signature=[D.INOUT, D.IN, D.IN, D.IN] + [D.SCALAR] * 4,
         binary=compiler.compile_incore(
             str(root / "incore" / ("compensated.cpp" if compensated_projection else "standard.cpp")),
             core_type="",
@@ -90,7 +90,7 @@ def build_combine(platform="wsesim", *, build_dir, pto_isa_root=None):
     compiler = KernelCompiler(platform)
     root = Path(__file__).parent / "kernels"
     core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.IN, D.INOUT, D.IN] + [D.SCALAR] * 4,
+        signature=[D.INOUT, D.IN, D.IN, D.IN] + [D.SCALAR] * 4,
         binary=compiler.compile_incore(
             str(root / "incore/combine.cpp"),
             core_type="",

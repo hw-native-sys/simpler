@@ -26,19 +26,18 @@ static void reduce_rows(const peer::Group &lane, float *p, unsigned owner) {
 }
 extern "C" void k_pipeline_entry4threads(int64_t *args) {
     operator_linx::invoke(args, [&] {
-        const unsigned pe = get_pe_id(), rows = args[14], owner = args[15], rank = args[16];
+        const unsigned pe = get_pe_id(), rows = args[11], owner = args[12], rank = args[13];
         const auto block = wse::init_block_group(args);
         auto barrier = wse::init_group(args, pe);
-        const auto *endpoints = address<peer::Endpoint>(args[12]);
+        const auto *endpoints = address<peer::Endpoint>(args[10]);
         auto lane = peer::mixed_group(
-            reinterpret_cast<uint8_t *>(address<float>(args[2])), 128 * 128 * 4, rank, 8, endpoints, unsigned(args[17]),
+            reinterpret_cast<uint8_t *>(address<float>(args[2])), 128 * 128 * 4, rank, 8, endpoints, unsigned(args[14]),
             &barrier
         );
         uint64_t bases[8];
         for (unsigned member = 0; member < 8; ++member)
             bases[member] = endpoints[member].sram;
         lane.local_bases = bases;
-        lane.observations = address<peer::RouteObservation>(args[13]) + pe * 8;
         block.sync();
         wk_partial<64>(address<float>(args[2]), address<__bf16>(args[0]), address<__bf16>(args[1]), 0, 128, 64, 128);
         block.sync();
@@ -70,14 +69,12 @@ extern "C" void k_pipeline_entry4threads(int64_t *args) {
             address<__bf16>(args[6]),
             address<__bf16>(args[7]),
             address<__bf16>(args[8]),
-            address<__bf16>(args[9]),
-            address<float>(args[10]),
             0,
             int(rows)
         };
-        if (args[18] == 2) k_postprocess_roped(post, pe, block, address<uint8_t>(args[11]));
-        else k_postprocess(post, pe, block, address<uint8_t>(args[11]));
-        if (args[19]) block.sync();
+        if (args[15] == 2) k_postprocess_roped(post, pe, block, address<uint8_t>(args[9]));
+        else k_postprocess(post, pe, block, address<uint8_t>(args[9]));
+        if (args[16]) block.sync();
     });
 }
 extern "C" void kernel_entry(int64_t *args) { k_pipeline_entry4threads(args); }

@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Original whole-operator comparisons and executed mixed-route checks."""
+"""Compare whole-operator outputs with the independent CPU reference."""
 
 import json
 import os
@@ -22,20 +22,6 @@ from tests.st.wse.host_build_graph.dsv41.operators.weights import program
 from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration import layout as L
 
 from . import application
-
-ROUTE = np.dtype(
-    [
-        ("source_base", "<u8"),
-        ("extent", "<u8"),
-        ("relative", "<u8"),
-        ("address", "<u8"),
-        ("bytes", "<u8"),
-        ("source_device", "<u4"),
-        ("source_core", "<u4"),
-        ("consumer_device", "<u4"),
-        ("foreign", "<u4"),
-    ]
-)
 
 
 def _read(worker, address, nbytes):
@@ -91,41 +77,7 @@ def _check_reduction(worker, deployment):
         assert _read(worker, source, 128) == result[128 * row : 128 * (row + 1)]
 
 
-def _routes(deployment):
-    local = foreign = 0
-    published = deployment.binding.publications
-    for rank, address in enumerate(deployment.addresses):
-        observations = np.frombuffer(_read(deployment.worker, address + L.OBS, 4 * 80 * 56), ROUTE).reshape(4, 80)
-        expected = 80 if rank < 8 else 8 if rank == deployment.options["owner"] else 0
-        assert np.count_nonzero(observations["bytes"]) == expected
-        consumer = deployment.device_ids[deployment.placement[rank][0]]
-        for row in observations:
-            for source, record in enumerate(row):
-                if record["bytes"] == 0:
-                    continue
-                source_child, core = deployment.placement[source]
-                assert record["source_base"] == deployment.addresses[source].base
-                assert record["source_core"] == core
-                assert record["source_device"] == deployment.device_ids[source_child]
-                assert record["consumer_device"] == consumer
-                remote = deployment.device_ids[source_child] != consumer
-                assert bool(record["foreign"]) == remote
-                offset = int(record["relative"])
-                nbytes = int(record["bytes"])
-                assert nbytes > 0 and offset + nbytes <= L.ARENA
-                expected = (
-                    published[source][deployment.placement[rank][0]].base
-                    if remote
-                    else deployment.addresses[source].base
-                ) + offset
-                assert record["address"] == expected
-                foreign += remote
-                local += not remote
-    assert local and foreign
-    return dict(local_observations=local, foreign_observations=foreign)
-
-
-def run_case(case, work, *, platform="wsesim", capture=False, device_ids=(0, 1, 2, 3)):
+def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2, 3)):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
@@ -153,16 +105,11 @@ def run_case(case, work, *, platform="wsesim", capture=False, device_ids=(0, 1, 
                 device_ids=device_ids,
             )
             config = CallConfig()
-            config.enable_chip_swimlane = 2 if capture else 0
+            config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
-            result = {}
             deployment.launch(entry, config=config).wait(timeout=600)
             _check_reduction(worker, deployment)
-            if deployment.transfers is not None:
-                deployment.transfers.verify(worker)
-            result = _outputs(deployment)
-            (work / "routes.json").write_text(json.dumps(_routes(deployment), indent=2))
-            return result
+            return _outputs(deployment)
 
         application.example(case, run, compare)
         return {"case": case, "status": "PASS"}

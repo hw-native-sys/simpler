@@ -30,12 +30,11 @@ extern "C" void frontend_entry4threads(int64_t *args) {
         const auto *offsets = reinterpret_cast<const uint64_t *>(metadata.buffer.addr + metadata.start_offset);
         const auto &a = *reinterpret_cast<const Offsets *>(offsets);
         const auto stage = args[2];
-        int pe = get_pe_id();
         const Header &h = *ptr<Header>(local + a.header);
         const Task *tasks = ptr<Task>(local + a.tasks);
         uint8_t *source = ptr<uint8_t>(local + a.source);
         uint8_t *destination = ptr<uint8_t>(local + a.destination);
-        if (stage > 3) __builtin_trap();
+        if (stage > 2) __builtin_trap();
         // QR arrives already quantized by the upstream quant_q_b. No QR quant task.
         if (stage == 1 && h.mode == 1) {
             for (int i = 0; i < h.qb_tasks; ++i) {
@@ -75,7 +74,6 @@ extern "C" void frontend_entry4threads(int64_t *args) {
                     );
             }
         }
-        if (stage == 3 && pe == 0) *ptr<uint32_t>(local + a.progress) = h.version == 1 ? 4 : 0;
     });
 }
 extern "C" void kernel_entry(int64_t *args) { frontend_entry4threads(args); }

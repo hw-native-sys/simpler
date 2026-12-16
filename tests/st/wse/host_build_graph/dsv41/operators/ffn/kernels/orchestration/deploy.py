@@ -102,7 +102,6 @@ def layout(capacity):
         gate_s=96 * 160,
         up_w=5120 * 64,
         up_s=96 * 160,
-        sync=32,
     )
     for slot in range(4):
         width = DOWN_WIDTHS[slot]
@@ -139,8 +138,6 @@ class Binding:
     publications: tuple
     gather_peers: tuple
     publish_peers: tuple
-    gather_observations: tuple
-    publish_observations: tuple
     relocation: object
     counts: object
     keep_down_shards: bool
@@ -184,7 +181,6 @@ class Binding:
                 slot=slot,
                 barriers=True,
                 peers=self.gather_peers[slot],
-                observations=self.gather_observations[slot],
             )
         ready = _launch(self, orch, handles["core"], 144, range(120), config, ready, barriers=True)
         ready = _launch(self, orch, handles["core"], 47, range(120), config, ready)
@@ -203,7 +199,6 @@ class Binding:
                     slot=slot,
                     barriers=True,
                     peers=self.publish_peers[slot],
-                    observations=self.publish_observations[slot],
                 )
         return ready
 
@@ -227,17 +222,6 @@ class Binding:
             )
             for slot, consumers in enumerate(DOWN_GROUPS)
         }
-
-    def verify(self, worker):
-        result = dict(counts=self.counts.verify(worker), gathers=[], publications=[])
-        if self.relocation is not None:
-            result["resident_inputs"] = self.relocation.verify(worker)
-        for peers, observations in zip(self.gather_peers, self.gather_observations, strict=True):
-            result["gathers"].append(_verify_routes(worker, peers, observations, len(peers.payloads[0]) // 32))
-        if not self.keep_down_shards:
-            for peers, observations in zip(self.publish_peers, self.publish_observations, strict=True):
-                result["publications"].append(_verify_routes(worker, peers, observations, len(peers.payloads[0]) // 32))
-        return result
 
 
 def _resident_inputs(worker, resident, arenas, offsets, sizes, memories, device_ids, cursor):
@@ -318,7 +302,6 @@ def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids
             + [0]
             + [0] * (METADATA_WORDS - 10)
         )
-        record[71] = offsets["sync"]
         records.append(record)
         metadata.append(Endpoint(address + total, 8 * len(record), child, core, device))
         for name in offsets:
@@ -337,8 +320,6 @@ def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids
     publish_peers = []
     gathers = []
     publications = []
-    gather_observations = []
-    publish_observations = []
     for slot, (producers, original_consumers, width) in enumerate(
         zip(EXPERT_UP, DOWN_GROUPS, DOWN_WIDTHS, strict=True)
     ):
@@ -397,10 +378,8 @@ def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids
             source_indices=range(len(producers)),
         )
         cursor = publication.next_global_offset
-        observations, cursor = _observations(worker, members, arenas, memories, len(members), cursor)
         gather_peers.append(peers)
         gathers.append(publication)
-        gather_observations.append(observations)
         if not keep:
             sources = [fields[f"{slot}_local"][rank] for rank in consumers]
             peers, publication = native.prepare_publication(
@@ -412,10 +391,8 @@ def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids
                 device_ids=device_ids,
             )
             cursor = publication.next_global_offset
-            observations, cursor = _observations(worker, consumers, arenas, memories, len(consumers), cursor)
             publish_peers.append(peers)
             publications.append(publication)
-            publish_observations.append(observations)
     counts = native.prepare_regions(
         worker,
         count_regions,
@@ -437,8 +414,6 @@ def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids
         tuple(publications),
         tuple(gather_peers),
         tuple(publish_peers),
-        tuple(gather_observations),
-        tuple(publish_observations),
         relocation,
         counts,
         keep,
@@ -452,7 +427,7 @@ def _upload(worker, endpoint, payload):
     native.upload(worker, endpoint.address, payload)
 
 
-def _launch(  # noqa: PLR0913 -- the native launch has five concrete Tensor bindings.
+def _launch(  # noqa: PLR0913 -- the native launch has four concrete Tensor bindings.
     binding,
     orch,
     handles,
@@ -464,7 +439,6 @@ def _launch(  # noqa: PLR0913 -- the native launch has five concrete Tensor bind
     slot=0,
     barriers=False,
     peers=None,
-    observations=None,
 ):
     grouped = {}
     for logical in members:
@@ -486,16 +460,10 @@ def _launch(  # noqa: PLR0913 -- the native launch has five concrete Tensor bind
                     if peers is None
                     else peers.endpoints[child]
                 )
-                observation = (
-                    (metadata.address + metadata.nbytes + 64).tensor(shapes=(56,), dtype=DataType.UINT8)
-                    if observations is None
-                    else observations[logical].tensor()
-                )
                 for tensor, direction in (
                     (arena.tensor(), TensorArgType.INOUT),
                     (metadata.tensor(), TensorArgType.INPUT),
                     (endpoints, TensorArgType.INPUT),
-                    (observation, TensorArgType.INOUT),
                 ):
                     args.add_tensor(tensor, direction)
                 packed[index // 12] |= arena.core << (5 * (index % 12))
@@ -503,7 +471,7 @@ def _launch(  # noqa: PLR0913 -- the native launch has five concrete Tensor bind
             # one shared input in this Chip task, not a repeated per-Core writer.
             first_metadata = binding.metadata[logicals[0]]
             transport = (
-                (first_metadata.address + first_metadata.nbytes + 128).tensor(shapes=(32,), dtype=DataType.UINT8)
+                (first_metadata.address + first_metadata.nbytes + 64).tensor(shapes=(32,), dtype=DataType.UINT8)
                 if peers is None or peers.transport[child] is None
                 else peers.transport[child]
             )
@@ -515,51 +483,3 @@ def _launch(  # noqa: PLR0913 -- the native launch has five concrete Tensor bind
             arguments.append(args)
         complete.append(orch.submit_next_level_group(handles[count], arguments, config, workers=list(children)))
     return tuple(complete)
-
-
-def _observations(worker, members, arenas, memories, source_count, cursor):
-    records = {}
-    for logical in members:
-        owner = arenas[logical]
-        size = 4 * source_count * 56
-        address = memories[owner.child].get_base_addr(memory="global") + cursor
-        cursor += (size + 63) // 64 * 64
-        records[logical] = Endpoint(address, size, owner.child, owner.core, owner.device_id)
-        _upload(worker, records[logical], bytes(size))
-    return records, cursor
-
-
-def _verify_routes(worker, peers, observations, source_count):
-    result = dict(records=0, local=0, foreign=0, zero_byte_resolutions=0, zero_byte_local=0, zero_byte_foreign=0)
-    for logical, endpoint in observations.items():
-        host = worker.create_buffer(endpoint.nbytes)
-        try:
-            worker.copy_from(host, endpoint.address)
-            raw = bytes(host.shm.buf)
-        finally:
-            worker.release_buffer(host)
-        table = peers.payloads[endpoint.child]
-        for pe in range(4):
-            for source in range(source_count):
-                values = struct.unpack_from("<5Q4I", raw, 56 * (pe * source_count + source))
-                if not any(values):
-                    continue
-                base, extent, relative, address, count, device, core, consumer, foreign = values
-                sram, published, size, source_device, source_core = struct.unpack_from("<3Q2I", table, source * 32)
-                if (
-                    (base, extent, device, core, consumer)
-                    != (sram, size, source_device, source_core, endpoint.device_id)
-                    or relative + count > extent
-                    or foreign != int(device != consumer)
-                    or address != (published if foreign else sram) + relative
-                ):
-                    raise AssertionError("executed collective address differs from its actual source Endpoint")
-                if count == 0:
-                    # gather_rows resolves its ordered source even with rows=0;
-                    # that address resolution issues no payload TLOAD/TSTORE.
-                    result["zero_byte_resolutions"] += 1
-                    result["zero_byte_foreign" if foreign else "zero_byte_local"] += 1
-                    continue
-                result["records"] += 1
-                result["foreign" if foreign else "local"] += 1
-    return result

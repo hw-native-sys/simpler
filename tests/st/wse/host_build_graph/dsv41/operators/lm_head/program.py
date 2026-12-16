@@ -24,8 +24,6 @@ class Compiler(KernelCompiler):
         return [
             *super()._sim_incore_compile_flags(core_type),
             "-ffp-contract=off",
-            "-DDSV41_K_SINGLE_PE_SRAM",
-            "-DDSV41_FRONTEND_DIAGNOSTICS",
         ]
 
 
@@ -56,7 +54,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
     binaries = []
     binaries.append(
         CoreCallable.build(
-            signature=[D.IN, D.INOUT, D.IN, D.IN, D.INOUT] + [D.SCALAR] * 2,
+            signature=[D.IN, D.INOUT, D.IN, D.IN] + [D.SCALAR] * 2,
             binary=compiler.compile_incore(
                 str(root / "incore/kernel.cpp"),
                 core_type="",
@@ -75,7 +73,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
 
 
 def SIGNATURE(count):
-    return [d for _ in range(count) for d in (D.IN, D.INOUT, D.IN, D.IN, D.INOUT)] + [D.SCALAR] * 5
+    return [d for _ in range(count) for d in (D.IN, D.INOUT, D.IN, D.IN)] + [D.SCALAR] * 5
 
 
 def CHILDREN(cores):

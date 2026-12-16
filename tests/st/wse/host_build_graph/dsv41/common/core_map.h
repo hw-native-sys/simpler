@@ -12,9 +12,17 @@
 #include "orchestration_api.h"
 
 namespace dsv41 {
+inline constexpr unsigned CoreBits = 5;
+inline constexpr unsigned CoreCapacity = 1u << CoreBits;
+inline constexpr unsigned CoresPerWord = 64 / CoreBits;
+constexpr unsigned core_words(unsigned count) { return (count + CoresPerWord - 1) / CoresPerWord; }
+
 // Inverse of host_binding.pack_cores. Only deployment and group membership
 // use physical IDs. Tensor order and numerical ranks stay logical.
 inline unsigned core_at(const ChipTaskArgs &args, unsigned first_word, unsigned block) {
-    return unsigned((args.scalar<uint64_t>(first_word + block / 12) >> (5 * (block % 12))) & 31);
+    return unsigned(
+        (args.scalar<uint64_t>(first_word + block / CoresPerWord) >> (CoreBits * (block % CoresPerWord))) &
+        (CoreCapacity - 1)
+    );
 }
 }  // namespace dsv41

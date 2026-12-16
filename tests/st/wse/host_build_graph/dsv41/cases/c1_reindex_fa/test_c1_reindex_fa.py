@@ -29,6 +29,7 @@ from tests.st.wse.host_build_graph.dsv41.layers.l24_c1_reindex.kernels.orchestra
     bind_indexed_attention,
 )
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import build_program
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application
 from .golden import compute_scores
@@ -114,7 +115,7 @@ def split_scan_inputs(inputs, *, shift_pages):
 
 
 @pytest.mark.parametrize("case", application.cases)
-def test_c1_reindex_fa(case, tmp_path, st_platform, st_device_ids, native_profile, monkeypatch):
+def test_c1_reindex_fa(request, case, tmp_path, st_platform, st_device_ids, native_profile, monkeypatch):
     if case == "score_rounding_top512":
         check_cann_bf16_fma_midpoints()
         check_c1_reindex_cutoff_matches_qsli_bf16_fma()
@@ -175,6 +176,7 @@ def test_c1_reindex_fa(case, tmp_path, st_platform, st_device_ids, native_profil
             previous = None
             for generation in range(2):
                 config = CallConfig()
+                config.enable_chip_swimlane = requested_chip_level(request)
                 config.output_prefix = str(tmp_path / f"run_{generation}")
 
                 def launch(orch, _args, _config):

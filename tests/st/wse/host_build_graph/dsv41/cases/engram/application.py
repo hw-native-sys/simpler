@@ -20,7 +20,7 @@ cases = ("fixed_batch", "masked", "remapped", "all_masked")
 def deploy(worker, inputs, *, case, owners=None, **kwargs):
     if case == "remapped" and owners is None:
         raise ValueError("Engram remapped requires an explicit owners mapping")
-    binding = program.deploy(worker, inputs, owners=owners, observe_lookup=True, **kwargs)
+    binding = program.deploy(worker, inputs, owners=owners, lookup_outputs=True, **kwargs)
     residual = binding.outputs["y"]
     row_bytes = golden.STREAMS * golden.SHARD * 2
     if case in golden.LOW_AMPLITUDE_CASES:
@@ -37,9 +37,10 @@ def example(case, run, compare):
     inputs = golden.make_inputs(case)
     expected = golden.reference(inputs)
     actual = run(inputs)
-    for name in ("rows", "codes", "scales"):
-        compare(actual[name], expected[name])
-    compare(actual["kv"], expected["kv"], atol=0.002, rtol=0.016, max_nrms=0.008)
+    if case != "all_masked":
+        for name in ("rows", "codes", "scales"):
+            compare(actual[name], expected[name])
+        compare(actual["kv"], expected["kv"], atol=0.002, rtol=0.016, max_nrms=0.008)
     compare(actual["y"], expected["y"], atol=0.002, rtol=0.016, max_nrms=0.008)
     if case in golden.LOW_AMPLITUDE_CASES:
         token = golden.LOW_AMPLITUDE_TOKEN

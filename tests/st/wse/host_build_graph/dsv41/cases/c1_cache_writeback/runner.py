@@ -50,7 +50,7 @@ def _collect(worker, binding):
     return np.stack([read(worker, binding["endpoints"][owner], "u1", binding["shape"]) for owner in binding["owners"]])
 
 
-def run_case(case, work, *, profile=None, pto_isa_root=None, capture=False, device_ids=(0, 1, 2, 3)):
+def run_case(case, work, *, profile=None, pto_isa_root=None, chip_level=0, device_ids=(0, 1, 2, 3)):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     profile = json.loads(Path(profile or os.environ["DSV41_PROFILE"]).read_text())
@@ -81,23 +81,12 @@ def run_case(case, work, *, profile=None, pto_isa_root=None, capture=False, devi
                     programs,
                     work=work,
                     pto_isa_root=pto_isa_root,
-                    capture=capture,
+                    chip_level=chip_level,
                     device_ids=device_ids,
                 ):
                     for name, binding in bindings.items():
                         if name in ("compressed_pool", "split_k", "split_s", "combined_k") or name not in actual:
                             actual[name] = _collect(worker, binding)
-                    assert record["delivery"]["foreign_bytes"] > 0
-                    assert record["delivery"]["local_bytes"] > 0
-                    assert record["delivery"]["measured_bytes"] == 8192
-                    assert record["delivery"]["members"] == record["delivery"]["receivers"] == 120
-                    assert len(record["delivery"]["zero_incoming_members"]) == 112
-                    assert record["writeback"]["publication_payload_bytes"] == 8 * 68
-                    assert record["writeback"]["target_payload_bytes"] == 8 * 8 * 136
-                    assert record["reader"]["members"] == record["reader"]["receivers"] == 120
-                    assert record["reader"]["measured_bytes"] == 16 * 68
-                    assert record["reader"]["foreign_bytes"] > 0
-                    assert len(record["reader"]["zero_incoming_members"]) == 119
                     evidence.append(record)
                 return actual
 

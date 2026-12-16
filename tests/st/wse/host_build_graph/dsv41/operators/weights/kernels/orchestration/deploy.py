@@ -56,7 +56,6 @@ def _native(worker, images, members, devices, global_offset, arena_offset, *, in
         live=live,
         writes=[(f"weights_arena[{rank}]", source) for rank, source in enumerate(sources)],
     )
-    observations = {rank: source.slice(L.OBS, 4 * 80 * 56) for rank, source in enumerate(sources)}
     binding = peer_binding.prepare_peers(
         worker,
         sources,
@@ -64,7 +63,6 @@ def _native(worker, images, members, devices, global_offset, arena_offset, *, in
         consumer_devices=devices,
         global_offset=global_offset,
         device_ids=devices,
-        observations=observations,
     )
     for address, image in zip(addresses, images, strict=True):
         _upload(worker, address + input_offset, bytes(image))
@@ -166,7 +164,7 @@ class Deployment:
         if any(not isinstance(handle, TaskHandle) for handle in (*dependencies, *producer_dependencies)):
             raise TypeError("weights dependencies must be actual native TaskHandles")
         if self.deferred_input and not producer_dependencies:
-            raise ValueError("diagnostic weights producer stage requires explicit producer TaskHandles")
+            raise ValueError("weights producer stage requires explicit producer TaskHandles")
         previous = (*producer_dependencies, *dependencies, *self.input_dependencies)
         if self.transfers is not None:
             if transfer_handles is None:
@@ -227,7 +225,6 @@ def prepare(  # noqa: PLR0912
     fixtures = inputs["fixtures"]
     if len(fixtures) != 80:
         raise ValueError("one logical input per member required")
-    # prepare_peers clears the observations. Initialize only the live operands.
     start, end = (L.XP, L.PARTIAL) if pipeline else (L.PARTIAL, L.RESULT)
     images = [bytearray(end - start) for _ in range(80)]
     for image, data in zip(images, fixtures, strict=True):

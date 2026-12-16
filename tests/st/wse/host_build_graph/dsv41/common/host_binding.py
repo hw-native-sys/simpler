@@ -11,16 +11,26 @@
 
 import numpy as np
 
+CORE_BITS = 5
+CORE_CAPACITY = 1 << CORE_BITS
+CORES_PER_WORD = 64 // CORE_BITS
 
-def pack_cores(cores):
-    """Pack up to 30 physical core IDs in block order, twelve 5-bit IDs per word."""
-    words = [0, 0, 0]
+
+def core_words(count):
+    return (count + CORES_PER_WORD - 1) // CORES_PER_WORD
+
+
+def pack_cores(cores, *, capacity=CORE_CAPACITY, distinct=True):
+    """Encode physical IDs in submission order. The runtime checks device availability."""
+    words = [0] * core_words(capacity)
     seen = set()
     for index, core in enumerate(cores):
-        if not 0 <= core < 30 or core in seen:
-            raise ValueError("expected distinct physical cores in [0, 30)")
+        if index >= capacity or type(core) is not int or not 0 <= core < CORE_CAPACITY:
+            raise ValueError("physical Core list exceeds the wire format")
+        if distinct and core in seen:
+            raise ValueError("expected distinct physical cores")
         seen.add(core)
-        words[index // 12] |= int(core) << (5 * (index % 12))
+        words[index // CORES_PER_WORD] |= core << (CORE_BITS * (index % CORES_PER_WORD))
     return words
 
 

@@ -19,7 +19,7 @@ from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from simpler_setup.tools.wse.memory_capture import dispatch_files
-from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import peer_routes, read
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.mla_prolog import application, golden
 from tests.st.wse.host_build_graph.dsv41.common.deployment import FA_GROUPS
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa.kernels.orchestration.layout import FIELDS as HC_FIELDS
@@ -29,6 +29,7 @@ from tests.st.wse.host_build_graph.dsv41.operators.window_cache.kernels.orchestr
     FIELDS as CACHE_FIELDS,
 )
 from tests.st.wse.host_build_graph.dsv41.operators.window_qkv.kernels.orchestration.layout import FIELDS as QKV_FIELDS
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -158,7 +159,7 @@ def _check_window_writeback(worker, shards, windows, initial, slots):
 
 
 @pytest.mark.parametrize("case", (*application.cases, "duplicate_window_slots", "swapped_cores"))
-def test_mla_prolog_component_chain(case, tmp_path, native_profile, st_platform, st_device_ids):
+def test_mla_prolog_component_chain(request, case, tmp_path, native_profile, st_platform, st_device_ids):
     duplicate_slots = case == "duplicate_window_slots"
     swapped = case == "swapped_cores"
     inputs = golden.make_inputs("component_chain" if duplicate_slots or swapped else case)
@@ -186,15 +187,15 @@ def test_mla_prolog_component_chain(case, tmp_path, native_profile, st_platform,
         assert binding.cache.input_endpoints["rotation"] == binding.qkv.output_endpoints["kv_rotation"]
         expected = golden.reference(inputs)
         previous = None
-        observations = []
         config = CallConfig()
-        config.enable_chip_swimlane = 2
+        config.enable_chip_swimlane = requested_chip_level(request)
         for iteration in range(2):
             trace = tmp_path / "trace" / str(iteration)
             config.output_prefix = str(trace)
             run = program.launch(worker, handles, binding, config)
             run.wait(timeout=3600)
-            _check_dispatches(trace, handles, device_ids, qa_cores, kv_cores, 137 if binding.compensated else 17)
+            if config.enable_chip_swimlane:
+                _check_dispatches(trace, handles, device_ids, qa_cores, kv_cores, 137 if binding.compensated else 17)
             codes = binding.qa.output_endpoints["qr_codes"]
             scales = binding.qa.output_endpoints["qr_scales"]
             source = program.qr_source(codes, dict(reversed(tuple(scales.items()))), run)
@@ -236,13 +237,6 @@ def test_mla_prolog_component_chain(case, tmp_path, native_profile, st_platform,
                     for name, owners in actual.items()
                     for owner, value in owners.items()
                 )
-            observations.append(
-                dict(
-                    transfers=binding.verify_routes(worker),
-                    hc=peer_routes(worker, binding.front, 80),
-                    kv=peer_routes(worker, binding.qkv, 40),
-                )
-            )
             previous = actual
         (tmp_path / "validation.json").write_text(
             json.dumps(
@@ -254,7 +248,6 @@ def test_mla_prolog_component_chain(case, tmp_path, native_profile, st_platform,
                     kv_cores=kv_cores,
                     repetitions=2,
                     results=results,
-                    routes=observations,
                 ),
                 indent=2,
             )

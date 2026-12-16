@@ -263,8 +263,7 @@ extern "C" void kernel_entry(int64_t *args) {
     auto *arena = pointer<uint8_t>(args[0]);
     const auto *offset = pointer<uint64_t>(args[1]);
     const auto *endpoints = pointer<peer::Endpoint>(args[2]);
-    auto *observation = pointer<peer::RouteObservation>(args[3]);
-    const unsigned entry = args[5], rank = offset[20], device = args[6], pe = get_pe_id();
+    const unsigned entry = args[4], rank = offset[20], device = args[5], pe = get_pe_id();
     auto *x = reinterpret_cast<__bf16 *>(arena + offset[0]);
     auto *weight = reinterpret_cast<__bf16 *>(arena + offset[1]);
     auto *bias = reinterpret_cast<float *>(arena + offset[2]);
@@ -284,18 +283,12 @@ extern "C" void kernel_entry(int64_t *args) {
     operator_linx::invoke(args, [&] {
         if (entry == 38) gate_partial(rank, pe, x, weight, scores);
         else if (entry == 39 || entry == 139) {
-            constexpr unsigned members = 80, chunks_per_pe = 2 * 384 / 32;
+            constexpr unsigned members = 80;
             const bool gather = entry == 139;
             auto barrier = wse::init_group(args, pe);
             auto lane = peer::mixed_group(
                 reinterpret_cast<uint8_t *>(scores), 8 * 384 * 4, rank, members, endpoints, device, &barrier
             );
-            if (gather || rank < chunks_per_pe) {
-                // Gather only reads owners of the 24 chunks in this PE's score slice.
-                const unsigned sources = gather ? chunks_per_pe : members;
-                lane.observations = observation + sources * pe;
-                __builtin_memset(lane.observations, 0, sources * sizeof(*lane.observations));
-            }
             gate_sum(rank, pe, scores, lane, gather ? allreduce::Phase::Gather : allreduce::Phase::Reduce);
         } else if (entry == 40) gate_select(rank, pe, scores, bias, selection, scratch);
         else if (entry == 41) {

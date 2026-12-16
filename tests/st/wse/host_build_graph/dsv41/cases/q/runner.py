@@ -41,7 +41,17 @@ def compare_exact(actual, expected, *, exact=False):
     np.testing.assert_array_equal(actual, expected)
 
 
-def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, source_mode=None, device_ids=(0, 1, 2, 3)):
+def run_case(
+    case,
+    work,
+    *,
+    chip_level=0,
+    profile=None,
+    repetitions=2,
+    pto_isa_root=None,
+    source_mode=None,
+    device_ids=(0, 1, 2, 3),
+):
     if source_mode not in (None, "qr_source"):
         raise ValueError("unknown whole Q source binding mode")
     _profile(profile)
@@ -58,10 +68,9 @@ def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, sour
         worker.init()
         memories = tuple(worker.device_memory(worker_id=c) for c in range(4))
         for memory in memories:
-            memory.get_base_addr(coreid=31)
+            memory.get_base_addr(coreid=29)
             with pytest.raises((ValueError, RuntimeError, IndexError)):
-                memory.get_base_addr(coreid=32)
-        reports = []
+                memory.get_base_addr(coreid=30)
         evidence = []
 
         def run(inputs):
@@ -87,8 +96,8 @@ def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, sour
                 worker, set.union(*(g.counts for g in binding.gathers)), kernel_id=inputs.get("gather_kernel_id", 1)
             )
             config = CallConfig()
+            config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
-            config.enable_chip_swimlane = 1
             producer_handles = producer_program.register(worker, producer.counts) if producer is not None else {}
 
             def launch(orch, _args, _config):
@@ -96,43 +105,25 @@ def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, sour
                 return binding.launch(orch, handles, gather_handles, config, dependencies=ready)
 
             worker.submit(launch).wait(timeout=1800)
-            producer_routes = producer.verify(worker) if producer is not None else None
-            routes = [
-                gather.verify(worker)
-                for phase, gather in enumerate(binding.gathers)
-                if phase < 2 or inputs.get("auxiliary_routes", True)
-            ]
-            plan = inputs["plan"]
-            assert routes[1]["measured_bytes"] == sum(map(len, plan.li_receivers)) * plan.q_width * 2
-            assert sum(r.endpoint.nbytes for r in binding.gathers[1].region_binding.regions) == (
-                plan.query_count * plan.q_width * 2
-            )
-            reports.extend(routes)
             for guard in guards:
                 assert np.all(read(worker, guard, "u1", (guard.nbytes,)) == 0xA5)
-            if source_mode:
-                assert routes[0]["members"] == cores and routes[0]["regions"] == 160
-                assert routes[0]["local_bytes"] > 0 and routes[0]["foreign_bytes"] > 0
-                assert len(routes[0]["zero_payload_members"]) == 40
             evidence.append(
                 dict(
                     case=case,
                     source_mode=source_mode,
                     owners=cores,
-                    frontend_stages=[1, 2, 3],
+                    frontend_stages=[1, 2],
                     frontend_kernel_id=inputs.get("kernel_id", 0),
                     gather_kernel_id=inputs.get("gather_kernel_id", 1),
                     publication_kernel_id=120,
                     logical_gather_members=list(range(cores)),
-                    diagnostic_wire_members=list(inputs["members"]),
                     placement=[
                         dict(owner=owner, child=child, core=core, device=device)
                         for owner, (child, core, device) in enumerate(binding.placement)
                     ],
                     qr_source_regions=list(source_frames),
                     private_allocations=list(binding.allocations),
-                    routes=routes,
-                    producer_routes=producer_routes,
+                    gather_count=len(binding.gathers),
                     producer_kind="native_prequantized_fixture_copy" if source_mode else None,
                     actual_qa_predecessor=False if source_mode else None,
                 )
@@ -141,7 +132,6 @@ def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, sour
             for name in (
                 "header",
                 "tasks",
-                "segments",
                 "qb_weights",
                 "qb_scales",
                 "sine",
@@ -150,7 +140,6 @@ def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, sour
                 "source",
                 "destination",
                 "records",
-                "progress",
             ):
                 actual[name] = np.stack(
                     [
@@ -204,7 +193,6 @@ def run_case(case, work, *, profile=None, repetitions=2, pto_isa_root=None, sour
         return dict(
             case=case,
             repetitions=repetitions,
-            transport=reports,
             owners=evidence[-1]["owners"],
             source_mode=source_mode,
             evidence=evidence,

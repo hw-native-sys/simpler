@@ -24,6 +24,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
 )
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache, bind_main_cache
 from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application
 
@@ -52,7 +53,7 @@ def read(worker, endpoint, *, bf16=False, shape=None):
     return value.reshape(shape) if shape else value
 
 
-def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profile, *, bound_cache=False):
+def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profile, *, chip_level, bound_cache=False):
     assert native_profile["hardware"]["core_count"] == 30
     assert native_profile["hardware"]["pe_per_core"] == 4
     devices = tuple(st_device_ids)
@@ -119,6 +120,7 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
             evidence = []
             for generation in range(2):
                 config = CallConfig()
+                config.enable_chip_swimlane = chip_level
                 config.output_prefix = str(tmp_path / f"run_{generation}")
 
                 def launch(orch, _args, _config):
@@ -177,9 +179,19 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
 
 
 @pytest.mark.parametrize("case", application.cases)
-def test_c1_retrieval(case, tmp_path, st_platform, st_device_ids, native_profile):
-    _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profile)
+def test_c1_retrieval(request, case, tmp_path, st_platform, st_device_ids, native_profile):
+    _run_whole_operator(
+        case, tmp_path, st_platform, st_device_ids, native_profile, chip_level=requested_chip_level(request)
+    )
 
 
-def test_c1_retrieval_bound_cache(tmp_path, st_platform, st_device_ids, native_profile):
-    _run_whole_operator("fixed_batch", tmp_path, st_platform, st_device_ids, native_profile, bound_cache=True)
+def test_c1_retrieval_bound_cache(request, tmp_path, st_platform, st_device_ids, native_profile):
+    _run_whole_operator(
+        "fixed_batch",
+        tmp_path,
+        st_platform,
+        st_device_ids,
+        native_profile,
+        chip_level=requested_chip_level(request),
+        bound_cache=True,
+    )

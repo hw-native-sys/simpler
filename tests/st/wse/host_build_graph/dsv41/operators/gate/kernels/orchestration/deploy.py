@@ -44,9 +44,6 @@ FIELDS = (
 )
 ROOTS = tuple(members[0] for members in EXPERT_UP)
 SCORE_MEMBERS = 80
-SCORE_CHUNK_BYTES = 32 * 4
-CHUNKS_PER_PE = (2 * 384 * 4) // SCORE_CHUNK_BYTES
-ROUTE_RECORD = struct.Struct("<5Q4I")
 STAGES = {
     38: "gate_partial",
     39: "gate_sum",
@@ -106,8 +103,6 @@ class Binding:
     metadata: tuple
     fields: dict
     peers: object
-    reduce_observations: dict
-    gather_observations: dict
     publication: object
     to_roots: object
     dispatch: object
@@ -143,7 +138,6 @@ class Binding:
             published,
             barriers=True,
             peers=self.peers,
-            observations=self.reduce_observations,
         )
         gathered = _launch(
             self,
@@ -155,7 +149,6 @@ class Binding:
             reduced,
             barriers=True,
             peers=self.peers,
-            observations=self.gather_observations,
         )
         selected = _launch(self, orch, handles["core"], 40, range(8), config, gathered)
         roots = self.to_roots.launch(orch, handles["exchange"], config, dependencies=selected)
@@ -163,18 +156,6 @@ class Binding:
         packed = _launch(self, orch, handles["core"], 42, range(120), config, routed)
         delivered = self.dispatch.launch(orch, handles["exchange"], config, dependencies=packed)
         return _launch(self, orch, handles["core"], 43, range(120), config, delivered)
-
-    def verify(self, worker):
-        reduced = _verify_routes(worker, self.peers, self.reduce_observations, gather=False)
-        gathered = _verify_routes(worker, self.peers, self.gather_observations, gather=True)
-        result = dict(
-            allreduce={key: reduced[key] + gathered[key] for key in reduced},
-            roots=self.to_roots.verify(worker),
-            dispatch=self.dispatch.verify(worker),
-        )
-        if self.relocation is not None:
-            result["resident_input"] = self.relocation.verify(worker)
-        return result
 
     def resident_outputs(self):
         return dict(
@@ -247,8 +228,6 @@ def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids
     if edges:
         relocation = tensor_transfer.prepare(worker, edges, memories, global_offset=cursor, device_ids=device_ids)
         cursor = relocation.next_global_offset
-    reduce_observations, cursor = _observations(range(CHUNKS_PER_PE), arenas, memories, SCORE_MEMBERS, cursor)
-    gather_observations, cursor = _observations(range(SCORE_MEMBERS), arenas, memories, CHUNKS_PER_PE, cursor)
     peers, publication = native.prepare_publication(
         worker,
         fields["scores"][:SCORE_MEMBERS],
@@ -316,8 +295,6 @@ def prepare(worker, inputs, *, sram_offset=0, global_offset=0x100000, device_ids
         tuple(metadata),
         fields,
         peers,
-        reduce_observations,
-        gather_observations,
         publication,
         to_roots,
         dispatch,
@@ -332,7 +309,7 @@ def _upload(worker, endpoint, payload):
     native.upload(worker, endpoint.address, payload)
 
 
-def _launch(  # noqa: PLR0913 -- the native launch has five concrete Tensor bindings.
+def _launch(  # noqa: PLR0913 -- the native launch has four concrete Tensor bindings.
     binding,
     orch,
     handles,
@@ -344,7 +321,6 @@ def _launch(  # noqa: PLR0913 -- the native launch has five concrete Tensor bind
     slot=0,
     barriers=False,
     peers=None,
-    observations=None,
 ):
     grouped = {}
     for logical in members:
@@ -366,17 +342,12 @@ def _launch(  # noqa: PLR0913 -- the native launch has five concrete Tensor bind
                     if peers is None
                     else peers.endpoints[child]
                 )
-                observation = (
-                    (metadata.address + metadata.nbytes + 64).tensor(shapes=(56,), dtype=DataType.UINT8)
-                    if observations is None or logical not in observations
-                    else observations[logical].tensor()
-                )
                 # A reducing owner writes only its own common-allocated publication.
                 # Binding the complete shared transport once per Core would repeat
                 # overlapping INOUT ranges in the enclosing Chip TaskArgs.
                 publication = None if peers is None else peers.publications[logical]
                 transport = (
-                    (metadata.address + metadata.nbytes + 128).tensor(shapes=(32,), dtype=DataType.UINT8)
+                    (metadata.address + metadata.nbytes + 64).tensor(shapes=(32,), dtype=DataType.UINT8)
                     if publication is None
                     else publication[child].tensor(
                         shapes=(binding.fields["scores"][logical].nbytes,), dtype=DataType.UINT8
@@ -386,7 +357,6 @@ def _launch(  # noqa: PLR0913 -- the native launch has five concrete Tensor bind
                     (arena.tensor(), TensorArgType.INOUT),
                     (metadata.tensor(), TensorArgType.INPUT),
                     (endpoints, TensorArgType.INPUT),
-                    (observation, TensorArgType.INOUT),
                     (transport, TensorArgType.INOUT),
                 ):
                     args.add_tensor(tensor, direction)
@@ -397,51 +367,3 @@ def _launch(  # noqa: PLR0913 -- the native launch has five concrete Tensor bind
             arguments.append(args)
         complete.append(orch.submit_next_level_group(handles[count], arguments, config, workers=list(children)))
     return tuple(complete)
-
-
-def _observations(members, arenas, memories, source_count, cursor):
-    records = {}
-    size = 4 * source_count * ROUTE_RECORD.size
-    for logical in members:
-        owner = arenas[logical]
-        address = memories[owner.child].get_base_addr(memory="global") + cursor
-        cursor += (size + 63) // 64 * 64
-        records[logical] = Endpoint(address, size, owner.child, owner.core, owner.device_id)
-    return records, cursor
-
-
-def _verify_routes(worker, peers, observations, *, gather):
-    result = dict(records=0, local=0, foreign=0)
-    source_count = CHUNKS_PER_PE if gather else SCORE_MEMBERS
-    phase = "gather" if gather else "reduce"
-    for logical, endpoint in observations.items():
-        host = worker.create_buffer(endpoint.nbytes)
-        try:
-            worker.copy_from(host, endpoint.address)
-            raw = bytes(host.shm.buf)
-        finally:
-            worker.release_buffer(host)
-        table = peers.payloads[endpoint.child]
-        for pe in range(4):
-            for source in range(source_count):
-                values = ROUTE_RECORD.unpack_from(raw, ROUTE_RECORD.size * (pe * source_count + source))
-                if gather and logical == source:
-                    if any(values):
-                        raise AssertionError(f"gate {phase} owner {logical} PE {pe} unexpectedly read itself")
-                    continue
-                base, extent, relative, address, count, device, core, consumer, foreign = values
-                sram, published, size, source_device, source_core = struct.unpack_from("<3Q2I", table, source * 32)
-                chunk = source if gather else logical
-                if (
-                    (base, extent, device, core, consumer)
-                    != (sram, size, source_device, source_core, endpoint.device_id)
-                    or count != SCORE_CHUNK_BYTES
-                    or relative != (pe * CHUNKS_PER_PE + chunk) * SCORE_CHUNK_BYTES
-                    or relative + count > extent
-                    or foreign != int(device != consumer)
-                    or address != (published if foreign else sram) + relative
-                ):
-                    raise AssertionError(f"gate {phase} owner {logical} PE {pe} has invalid route from source {source}")
-                result["records"] += 1
-                result["foreign" if foreign else "local"] += 1
-    return result

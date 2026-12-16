@@ -201,7 +201,6 @@ static void project_wo(
     const wse::Group &barrier
 ) {
     auto lane = peer::mixed_group(arena + layout::PARTIAL, 8 * 5120 * 4, rank % 64, 64, endpoints, device, &barrier);
-    lane.observations = reinterpret_cast<peer::RouteObservation *>(arena + layout::OBS) + pe * 64;
     auto *partial = reinterpret_cast<float *>(arena + layout::PARTIAL);
     if (phase == 101) {
         if (rank < 64)

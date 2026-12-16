@@ -239,39 +239,31 @@ def check_c1(application, case, actual, expected, owners, *, provenance=None):
 
 
 def verify_indexer(binding):
-    """Observe the actual QR, X, Q/W delivery, latent and cache publication routes."""
-    worker = binding.worker
+    """Check planned bindings. Use native Memory Trace to measure executed accesses."""
     index = binding.stages["index_project"]
-    queries = [plan.verify(worker) for plan in index.q_binding.gathers[:2]]
-    scan = binding.stages["scan_inputs"].verify(worker)
-
-    missing = sum(
-        len(set(group) - set(receivers)) for group, receivers in zip(LI_GROUPS, index.q_receivers, strict=True)
-    )
-    assert scan["measured_bytes"] == 120 * 64 + missing * 2176
-    assert scan["foreign_bytes"] > 0 and scan["local_bytes"] > 0
-    assert scan["members"] == scan["receivers"] == 120
-    routes = dict(queries=queries, scan_inputs=scan, weight_inputs=index.weight_binding.transfers.verify(worker))
-    key = binding.stages.get("key", index.k_binding)
+    assert len(index.q_binding.gathers) >= 2
+    for plan in index.q_binding.gathers[:2]:
+        assert plan.gathers
+    scan = binding.stages["scan_inputs"]
+    assert scan.members == len(scan.receivers) == 120
+    assert index.weight_binding.transfers.counts
+    described = dict(planned_query_gathers=2, planned_scan_members=scan.members)
+    key = binding.stages["key"] if "key" in binding.stages else getattr(index, "k_binding", None)
     if key is not None:
-        routes["latent"] = key.delivery.verify(worker)
-        routes["index_writeback"] = writeback = key.writeback.verify(worker)
-        assert routes["latent"]["measured_bytes"] == key.rows * 512 * 2
-        assert writeback["publication_payload_bytes"] == writeback["aligned_publication_bytes"] == 0
-        assert writeback["target_payload_bytes"] == key.rows * 8 * (64 + 4) * 2
-    return routes
+        if key.delivery is None or key.writeback is None:
+            raise AssertionError("bound K stage requires delivery and writeback")
+        described["planned_key_rows"] = key.rows
+        described["planned_key_delivery_members"] = key.delivery.members
+    return described
 
 
 def verify_candidate_pool(binding):
     """Check the eight actual source regions and the one segment per destination."""
     plan = binding.stages["gen_cand_pool"]
-    report = plan.verify(binding.worker)
-    assert report["members"] == report["receivers"] == 120
-    assert report["regions"] == 8 and not report["zero_incoming_members"]
-    assert report["local_bytes"] == report["measured_bytes"] == 120 * 8196
-    assert not report["foreign_bytes"] and report["copy_ranges"] == 120 * 4
+    assert plan.members == len(plan.receivers) == 120
+    assert len(plan.region_binding.regions) == 8
     headers = binding.stages["retrieve"].output_addresses["candidate_blocks"]
-    spans = {rank: (child, data) for _, child, rank, data in plan.region_observations}
+    spans = {rank: (destination.child, data) for rank, _reference, destination, data in plan.receivers}
     assert not plan.publications and len(plan.gathers) == 1
     for group, region in zip(LI_GROUPS, plan.region_binding.regions, strict=True):
         root = group[0]
@@ -287,12 +279,12 @@ def verify_candidate_pool(binding):
                 core,
                 binding.device_ids[child],
             )
-            _, tensor, _, _, _, placed = plan.gathers[0][child][core]
+            _reference, tensor, _endpoints, _config, placed = plan.gathers[0][child][core]
             assert placed == core and destination.nbytes == 8196
             assert (
                 tensor.buffer == destination.tensor().buffer and tensor.byte_offset == destination.tensor().byte_offset
             )
-    return report
+    return dict(members=plan.members, regions=len(plan.region_binding.regions), receivers=len(plan.receivers))
 
 
 def verify_c1_fetch(binding, layer, positions, pool, table):

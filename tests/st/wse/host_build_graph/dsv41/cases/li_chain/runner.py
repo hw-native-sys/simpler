@@ -56,10 +56,41 @@ def _read_outputs(worker, binding, producer):
     return outputs
 
 
+def _check_k_layout(binding, k_inputs):
+    """Preflight frames must name the allocated K fields on owner and non-owner cores."""
+    from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration.deploy import (  # noqa: PLC0415
+        pipeline_field_sizes,
+    )
+
+    k = binding.k_binding
+    assert k is not None and k.pipeline
+    frames = [row for row in binding.frames if row["stage"] == "k"]
+    assert frames and {row["field"] for row in frames}.isdisjoint({"norm", "cube"})
+    grouped = {}
+    for row in frames:
+        grouped.setdefault(row["owner"], []).append(row)
+    saw_owner = saw_other = False
+    for rank, member in enumerate(k.members):
+        planned = pipeline_field_sizes(k_inputs, member=member, owner=k.owner, rows=k.rows)
+        rows = grouped[member]
+        assert [row["field"] for row in rows] == [name for name, _size in planned]
+        window = binding.worker.device_memory(worker_id=0).get_base_addr(coreid=rank)
+        for row, (name, size) in zip(rows, planned, strict=True):
+            endpoint = k.fields[rank, name]
+            assert row["bytes"] == size == endpoint.nbytes
+            assert endpoint.address.base - window.base == row["offset"]
+            assert (endpoint.child, endpoint.core, endpoint.device_id) == (0, rank, k.device_ids[0])
+            assert (row["device_id"], row["core"]) == (endpoint.device_id, endpoint.core)
+        saw_owner = saw_owner or member == k.owner
+        saw_other = saw_other or member != k.owner
+    assert saw_owner and saw_other
+
+
 def run_case(
     case,
     work,
     *,
+    chip_level=0,
     profile=None,
     repetitions=2,
     pto_isa_root=None,
@@ -124,9 +155,10 @@ def run_case(
                     pto_isa_root=pto_isa_root,
                     device_ids=device_ids,
                 )
+                _check_k_layout(binding, deployed["k_inputs"])
                 registration = binding.register(built, build_dir=work / "k-transfers", pto_isa_root=pto_isa_root)
                 config = CallConfig()
-                config.enable_chip_swimlane = 1
+                config.enable_chip_swimlane = chip_level
                 config.output_prefix = str(work / f"round-{len(evidence)}" / "capture")
                 Path(config.output_prefix).parent.mkdir(parents=True, exist_ok=True)
 
@@ -140,17 +172,7 @@ def run_case(
                     Path(config.output_prefix), device_ids, resident=producer is not None, with_k=True, li=True
                 )
                 outputs = _read_outputs(worker, binding, producer)
-                routes = [plan.verify(worker) for plan in binding.q_binding.gathers]
-                assert len(routes) == 2
-                for route in routes:
-                    assert route["local_bytes"] > 0 and route["foreign_bytes"] > 0
-                if producer:
-                    norm = binding.weight_binding.transfers.verify(worker)
-                    latent = binding.k_binding.delivery.verify(worker)
-                    assert norm["receivers"] == latent["receivers"] == 80
-                    assert norm["local_bytes"] == norm["measured_bytes"] == 80 * 1024
-                    assert latent["local_bytes"] == latent["measured_bytes"] == 8192
-                    routes.extend((norm, latent))
+                assert len(binding.q_binding.gathers) == 2
                 record = dict(
                     round=len(evidence),
                     owners=list(binding.owners),
@@ -158,7 +180,7 @@ def run_case(
                     frames=binding.frames,
                     producer_frames=producer.frames if producer else (),
                     next_global_offset=binding.next_global_offset,
-                    routes=routes,
+                    gather_count=len(binding.q_binding.gathers),
                     registrations=len(registration.owned),
                     registration_ledger=registration.ledger,
                     all_outputs=list(outputs),

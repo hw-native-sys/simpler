@@ -16,6 +16,7 @@ import pytest
 from tests.st.wse.host_build_graph.dsv41.cases.layers.lm_head.application import cases
 from tests.st.wse.host_build_graph.dsv41.cases.lm_head.runner import run_case
 from tests.st.wse.host_build_graph.dsv41.layers.lm_head import program
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -26,10 +27,11 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("case", cases)
-def test_lm_head(case, tmp_path, st_device_ids):
+def test_lm_head(request, case, tmp_path, st_device_ids):
     run_case(
         case,
         tmp_path,
+        chip_level=requested_chip_level(request),
         profile=os.environ["DSV41_PROFILE"],
         pto_isa_root=None,
         program=program,

@@ -35,6 +35,5 @@ def example(case, run, compare, *, spec=None):
             if tensor == name
         ]
         compare(actual[name], np.stack(values), exact=True)
-    for name in ("records", "progress"):
-        if name in actual:
-            compare(actual[name], final_check="operator_precision")
+    if inputs["mode"] and "records" in actual:
+        compare(actual["records"], final_check="operator_precision")

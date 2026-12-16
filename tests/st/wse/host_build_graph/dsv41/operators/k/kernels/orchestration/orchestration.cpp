@@ -11,7 +11,7 @@
 #include "orchestration_api.h"
 #include <vector>
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &a) {
-    return {.expected_arg_count = 14 * a.scalar<unsigned>(0) + 7};
+    return {.expected_arg_count = 11 * a.scalar<unsigned>(0) + 7};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
     const unsigned count = a.scalar<unsigned>(0), pipeline = a.scalar<unsigned>(1), rows = a.scalar<unsigned>(2),
@@ -29,12 +29,12 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
     launch.thread_num = 4;
     if (pipeline) launch.group_ids = {0, 1, 2, 3};
     for (unsigned rank = 0; rank < count; ++rank) {
-        for (unsigned field = 0; field < (pipeline ? 14 : 12); ++field) {
+        for (unsigned field = 0; field < (pipeline ? 11 : 10); ++field) {
             if ((pipeline ?
-                     (field == 0 || field == 1 || field == 3 || field == 4 || field == 5 || field == 6 || field == 12) :
+                     (field == 0 || field == 1 || field == 3 || field == 4 || field == 5 || field == 6 || field == 10) :
                      field < 5))
-                blocks[rank].add_input(a.tensor(rank * 14 + field).ref());
-            else blocks[rank].add_inout(a.tensor(rank * 14 + field).ref());
+                blocks[rank].add_input(a.tensor(rank * 11 + field).ref());
+            else blocks[rank].add_inout(a.tensor(rank * 11 + field).ref());
         }
         if (pipeline) blocks[rank].add_scalar(rows, owner, rank, rt_wse_device_id(), mode, a.scalar<unsigned>(6));
         else blocks[rank].add_scalar(mode);

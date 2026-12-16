@@ -22,5 +22,5 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("case", cases)
-def test_whole_operator(case, request, tmp_path, st_device_ids):
-    run_case(case, tmp_path / case, device_ids=st_device_ids, chip_level=requested_chip_level(request, 1))
+def test_whole_operator(request, case, tmp_path, st_device_ids):
+    run_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)

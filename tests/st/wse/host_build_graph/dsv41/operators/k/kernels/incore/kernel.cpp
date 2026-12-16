@@ -31,22 +31,20 @@ extern "C" void k_post_entry4threads(int64_t *args) {
             ptr<__bf16>(args[4]),
             ptr<__bf16>(args[5]),
             ptr<__bf16>(args[6]),
-            ptr<__bf16>(args[7]),
-            ptr<float>(args[8]),
             0,
             3
         };
-        k_postprocess(post, pe, block, ptr<uint8_t>(args[9]));
+        k_postprocess(post, pe, block, ptr<uint8_t>(args[7]));
         block.sync();
         for (unsigned row = pe; row < 3; row += 4) {
             using Payload = pto::VecTileM32<uint8_t, 32, 4, 32, 2>;
             using Scale = pto::VecTileM32<uint8_t, 32, 4, 1, 4>;
             Payload payload;
             Scale scale;
-            pto::global_tensor<uint8_t, pto::RowMajor<32, 2>> src_payload(ptr<uint8_t>(args[9]) + row * 68),
-                dst_payload(ptr<uint8_t>(args[10]) + row * 64);
-            pto::global_tensor<uint8_t, pto::RowMajor<32, 4>> src_scale(ptr<uint8_t>(args[9]) + row * 68 + 64),
-                dst_scale(ptr<uint8_t>(args[11]) + row * 4);
+            pto::global_tensor<uint8_t, pto::RowMajor<32, 2>> src_payload(ptr<uint8_t>(args[7]) + row * 68),
+                dst_payload(ptr<uint8_t>(args[8]) + row * 64);
+            pto::global_tensor<uint8_t, pto::RowMajor<32, 4>> src_scale(ptr<uint8_t>(args[7]) + row * 68 + 64),
+                dst_scale(ptr<uint8_t>(args[9]) + row * 4);
             pto::TLOAD(payload, src_payload);
             pto::TSTORE(dst_payload, payload);
             pto::TLOAD(scale, src_scale);

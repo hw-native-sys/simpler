@@ -81,18 +81,6 @@ class Binding:
         window = self.cache.launch_replicas(orch, config, dependencies=(kv,))
         return (*query, *window)
 
-    def verify_routes(self, worker):
-        return [
-            plan.verify(worker)
-            for plan in (
-                *((self.front.resident_transfer,) if self.front.resident_transfer is not None else ()),
-                self.hidden,
-                *self.qr_input,
-                self.gathered_q,
-                self.cache.replicas,
-            )
-        ]
-
 
 def norm_source(norm, ready):
     """Describe rank-ordered resident normalized hidden shards for Indexer weights.

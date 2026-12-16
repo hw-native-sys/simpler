@@ -23,12 +23,11 @@ using Memory = pto::global_tensor<float, pto::RowMajor<1, 32>>;
 
 template <unsigned Rank, unsigned Members>
 __attribute__((always_inline)) inline void
-accumulate(const peer::Group &group, float *local, Chunk &previous, bool publish) {
-    Chunk input, sum;
+accumulate(const peer::Group &group, float *local, Chunk &previous, Chunk &input, Chunk &sum, bool publish) {
     Memory source(reinterpret_cast<float *>(group.peer_address(Rank, reinterpret_cast<uint64_t>(local), 128)));
     pto::TLOAD(input, source);
     pto::TADD(sum, previous, input);
-    if constexpr (Rank + 1 < Members) accumulate<Rank + 1, Members>(group, local, sum, publish);
+    if constexpr (Rank + 1 < Members) accumulate<Rank + 1, Members>(group, local, sum, input, previous, publish);
     else {
         Memory owner(local);
         pto::TSTORE(owner, sum);
@@ -62,12 +61,13 @@ __attribute__((noinline)) void sum_inplace(
         const unsigned first_chunk = (group.rank() + Members - first_owner) % Members;
         for (unsigned chunk = first_chunk; chunk < Rows * per_row; chunk += Members) {
             auto *local = tile.data + (chunk / per_row) * Stride + (chunk % per_row) * 32;
-            inplace::Chunk first;
+            // Reuse three tiles across the unrolled reduction to bound the simulator PE stack.
+            inplace::Chunk first, input, sum;
             inplace::Memory source(
                 reinterpret_cast<float *>(group.peer_address(0, reinterpret_cast<uint64_t>(local), 128))
             );
             pto::TLOAD(first, source);
-            inplace::accumulate<1, Members>(group, local, first, publish);
+            inplace::accumulate<1, Members>(group, local, first, input, sum, publish);
         }
         if (group.has_barrier()) group.sync();
     }

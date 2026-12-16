@@ -13,6 +13,7 @@ import pytest
 
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l0_swa.application import cases
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l0_swa.runner import run_case
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -23,5 +24,5 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("case", cases)
-def test_whole_layer(case, tmp_path, st_device_ids):
-    run_case(case, tmp_path / case, device_ids=st_device_ids)
+def test_whole_layer(request, case, tmp_path, st_device_ids):
+    run_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)

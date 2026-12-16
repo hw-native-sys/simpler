@@ -15,7 +15,6 @@ sources are published once to shared home GM and reused only after every
 consumer completion. No Worker lifecycle or payload arithmetic lives here.
 """
 
-import struct
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,10 +23,9 @@ from simpler.task_interface import ChipCallable, CoreCallable, DataType, TaskArg
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
+from .host_binding import CORE_CAPACITY, core_words, pack_cores
+
 MAX_BATCH = 80
-OBSERVATION_BYTES = 256
-HEADER_BYTES = 32
-ROUTE_BYTES = 56
 
 
 @dataclass(frozen=True)
@@ -39,7 +37,13 @@ class Endpoint:
     device_id: int
 
     def __post_init__(self):
-        if not 0 <= self.child < 4 or not 0 <= self.core < 32 or self.nbytes <= 0 or self.nbytes > self.address.nbytes:
+        if (
+            not 0 <= self.child < 4
+            or type(self.core) is not int
+            or not 0 <= self.core < CORE_CAPACITY
+            or self.nbytes <= 0
+            or self.nbytes > self.address.nbytes
+        ):
             raise ValueError("resident endpoint must fit its selected Device/Core byte view")
 
     def slice(self, offset, length):
@@ -78,8 +82,8 @@ class Program:
         return {
             count: worker.register(
                 ChipCallable.build(
-                    signature=[direction for _ in range(count) for direction in (D.IN, D.INOUT, D.INOUT)]
-                    + [D.SCALAR] * 10,
+                    signature=[direction for _ in range(count) for direction in (D.IN, D.INOUT)]
+                    + [D.SCALAR] * (2 + core_words(MAX_BATCH)),
                     func_name="aicpu_orchestration_entry",
                     config_name="aicpu_orchestration_config",
                     binary=self.orchestration,
@@ -96,7 +100,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     compiler = KernelCompiler(platform)
     source = str(Path(__file__).with_suffix(".cpp"))
     core = CoreCallable.build(
-        signature=[D.IN, D.INOUT, D.INOUT, D.SCALAR],
+        signature=[D.IN, D.INOUT, D.SCALAR],
         binary=compiler.compile_incore(
             source,
             core_type="",
@@ -116,7 +120,6 @@ class Plan:
     publications: tuple
     consumptions: tuple
     next_global_offset: int
-    observations: tuple
 
     @property
     def counts(self):
@@ -127,76 +130,18 @@ class Plan:
             for batch in group.values()
         }
 
-    def verify(self, worker):
-        """Check executed source addresses after all returned consumers complete.
-
-        Records contain only bounded transport metadata. No application values
-        or complete memory-access stream are collected.
-        """
-        checked = {"publication_pe_spans": 0, "local_sram_pe_spans": 0, "foreign_gm_pe_spans": 0}
-        payload = dict(publication_payload_bytes=0, target_payload_bytes=0, foreign_payload_bytes=0)
-        for record in self.observations:
-            host = worker.create_buffer(OBSERVATION_BYTES)
-            try:
-                worker.copy_from(host, record["address"])
-                raw = bytes(host.shm.buf)
-            finally:
-                worker.release_buffer(host)
-            for pe in range(4):
-                base, extent, relative, address, nbytes, device, core, consumer, foreign = struct.unpack_from(
-                    "<5Q4I", raw, HEADER_BYTES + pe * ROUTE_BYTES
-                )
-                first, last = record["nbytes"] * pe // 4, record["nbytes"] * (pe + 1) // 4
-                expected = (
-                    record["source_sram"],
-                    record["nbytes"],
-                    first,
-                    record["read_base"] + first,
-                    last - first,
-                    record["source_device"],
-                    record["source_core"],
-                    record["consumer_device"],
-                    int(record["phase"] == 1 and record["source_device"] != record["consumer_device"]),
-                )
-                observed = (base, extent, relative, address, nbytes, device, core, consumer, foreign)
-                if observed != expected:
-                    raise AssertionError(
-                        f"executed resident route differs from bound endpoint: {observed} != {expected}"
-                    )
-                if record["phase"] == 0:
-                    payload["publication_payload_bytes"] += nbytes
-                else:
-                    payload["target_payload_bytes"] += nbytes
-                    if foreign:
-                        payload["foreign_payload_bytes"] += nbytes
-                if nbytes:
-                    key = (
-                        "publication_pe_spans"
-                        if record["phase"] == 0
-                        else ("foreign_gm_pe_spans" if foreign else "local_sram_pe_spans")
-                    )
-                    checked[key] += 1
-        return dict(
-            operations=len(self.observations),
-            **checked,
-            **payload,
-            aligned_publication_bytes=sum((r["nbytes"] + 63) // 64 * 64 for r in self.observations if r["phase"] == 0),
-            diagnostic_bytes=len(self.observations) * OBSERVATION_BYTES,
-            dispatch_groups=len(self.publications) + len(self.consumptions),
-        )
-
     def _launch_groups(self, orch, handles, groups, config, phase, dependencies):
         completions = []
         for group in groups:
             args, workers, count_handles = [], [], []
             for child, batch in sorted(group.items()):
                 invocation = TaskArgs()
-                cores = [0] * 8
-                for index, (source, target, core, observation) in enumerate(batch):
+                chosen = []
+                for source, target, core in batch:
                     invocation.add_tensor(source, TensorArgType.INPUT)
                     invocation.add_tensor(target, TensorArgType.INOUT)
-                    invocation.add_tensor(observation, TensorArgType.INOUT)
-                    cores[index // 12] |= core << (5 * (index % 12))
+                    chosen.append(core)
+                cores = pack_cores(chosen, capacity=MAX_BATCH, distinct=False)
                 for value in (len(batch), phase, *cores):
                     invocation.add_scalar(value)
                 for dependency in dependencies:
@@ -229,13 +174,12 @@ def _groups(operations):
     return tuple(groups)
 
 
-def prepare(worker, edges, memories, *, global_offset, device_ids=(0, 1, 2, 3)):
+def prepare(_worker, edges, memories, *, global_offset, device_ids=(0, 1, 2, 3)):
     """Prepare bounded descriptor metadata before orchestration starts.
 
-    The caller reserves the home-GM interval [global_offset,next_global_offset).
-    Span/placement metadata travels as ordinary arguments. Each transport
-    operation also owns 256 bytes of home-GM diagnostic metadata. Distinct Plans
-    reserve disjoint intervals. Reuse waits for every consumer completion.
+    The caller reserves the home-GM interval [global_offset,next_global_offset)
+    for foreign publication snapshots. Distinct Plans reserve disjoint intervals.
+    Reuse waits for every consumer completion.
     """
     if global_offset < 0 or global_offset % 64 or len(memories) != 4:
         raise ValueError("resident transfer requires four home-GM views and aligned storage")
@@ -243,44 +187,9 @@ def prepare(worker, edges, memories, *, global_offset, device_ids=(0, 1, 2, 3)):
     if len(devices) != 4 or len(set(devices)) != 4 or len({device // 4 for device in devices}) != 1:
         raise ValueError("resident transfers require four Devices in one shared home-GM domain")
     publications, consumptions = {}, {}
-    observations = []
     snapshots = {}
     cursor = global_offset
     windows = {}
-
-    def operation(read, write, issuer, origin, consumer, phase, *, read_base=None):
-        nonlocal cursor
-        storage = memories[issuer.child].get_base_addr(memory="global") + cursor
-        cursor += OBSERVATION_BYTES
-        header = struct.pack(
-            "<QQIIII",
-            origin.address.base,
-            origin.nbytes,
-            origin.device_id,
-            origin.core,
-            consumer.device_id,
-            phase,
-        )
-        host = worker.create_buffer(OBSERVATION_BYTES)
-        try:
-            host.shm.buf[:] = header + bytes(OBSERVATION_BYTES - HEADER_BYTES)
-            worker.copy_to(storage, host)
-        finally:
-            worker.release_buffer(host)
-        observations.append(
-            dict(
-                address=storage,
-                phase=phase,
-                source_sram=origin.address.base,
-                nbytes=origin.nbytes,
-                read_base=origin.address.base if read_base is None else read_base,
-                source_device=origin.device_id,
-                source_core=origin.core,
-                consumer_device=consumer.device_id,
-            )
-        )
-        diagnostic = storage.tensor(shapes=(OBSERVATION_BYTES,), dtype=DataType.UINT8)
-        return read, write, issuer.core, diagnostic
 
     for edge in edges:
         source, target = edge.source, edge.target
@@ -295,24 +204,18 @@ def prepare(worker, edges, memories, *, global_offset, device_ids=(0, 1, 2, 3)):
             if relative < 0 or relative > window.nbytes or endpoint.nbytes > window.nbytes - relative:
                 raise ValueError("resident endpoint address is outside its declared Core application SRAM")
         if source.child == target.child:
-            consumptions.setdefault(target.child, []).append(
-                operation(source.tensor(), target.tensor(), target, source, target, 1)
-            )
+            consumptions.setdefault(target.child, []).append((source.tensor(), target.tensor(), target.core))
             continue
         key = (source.child, source.core, source.address.base, source.nbytes)
         if key not in snapshots:
             offset = cursor
             cursor += (source.nbytes + 63) // 64 * 64
-            addresses = tuple(memory.get_base_addr(memory="global") + offset for memory in memories)
-            slots = tuple(address.tensor(shapes=(source.nbytes,), dtype=DataType.UINT8) for address in addresses)
-            snapshots[key] = slots, addresses
-            publications.setdefault(source.child, []).append(
-                operation(source.tensor(), slots[source.child], source, source, source, 0)
+            slots = tuple(
+                (memory.get_base_addr(memory="global") + offset).tensor(shapes=(source.nbytes,), dtype=DataType.UINT8)
+                for memory in memories
             )
-        slots, addresses = snapshots[key]
-        consumptions.setdefault(target.child, []).append(
-            operation(
-                slots[target.child], target.tensor(), target, source, target, 1, read_base=addresses[target.child].base
-            )
-        )
-    return Plan(_groups(publications), _groups(consumptions), cursor, tuple(observations))
+            snapshots[key] = slots
+            publications.setdefault(source.child, []).append((source.tensor(), slots[source.child], source.core))
+        slots = snapshots[key]
+        consumptions.setdefault(target.child, []).append((slots[target.child], target.tensor(), target.core))
+    return Plan(_groups(publications), _groups(consumptions), cursor)

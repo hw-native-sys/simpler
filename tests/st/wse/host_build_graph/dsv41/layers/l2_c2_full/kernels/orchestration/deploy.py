@@ -27,7 +27,6 @@ from .....operators.c2_compressor.kernels.orchestration import layout as compres
 from .....operators.k import program as index_key
 from .....operators.retrieval.kernels.orchestration import layout as scan_layout
 from .....operators.retrieval.kernels.orchestration.deploy import (
-    ROUTE_BYTES,
     RetrievalMode,
     scan_geometry,
 )
@@ -116,7 +115,7 @@ def _c2_frames(binding, inputs, child, core):
     padded, capacity, local_k, local_b = scan_geometry(opts["index_start"], opts["index_ratio"])
     # Stripe zero keeps the received rows and the selection header.
     extent = scan_layout.workspace_bytes if core in (0, 3) else scan_layout.received_offset
-    scan = extent(padded, capacity, local_k, local_b) + 2 * ROUTE_BYTES
+    scan = extent(padded, capacity, local_k, local_b)
     scan = scan_layout.align(scan + sizes["split_pages"]) + sizes["combined_pages"]
     yield "retrieval", OFFSETS["retrieval"], scan
     if core % 3 != 2:

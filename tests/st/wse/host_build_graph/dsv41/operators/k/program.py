@@ -20,19 +20,17 @@ from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration.deplo
 
 
 class Compiler(KernelCompiler):
-    def __init__(self, platform, *, k_postprocess="single_pe_sram", diagnostics=False):
+    def __init__(self, platform, *, k_postprocess="single_pe_sram"):
         super().__init__(platform)
         if k_postprocess not in ("single_pe_sram", "four_pe"):
             raise ValueError("K postprocess must be single_pe_sram or four_pe")
         self.k_postprocess = k_postprocess
-        self.diagnostics = diagnostics
 
     def _sim_incore_compile_flags(self, core_type):
         return [
             *super()._sim_incore_compile_flags(core_type),
             "-ffp-contract=off",
             *(["-DDSV41_K_SINGLE_PE_SRAM"] if self.k_postprocess == "single_pe_sram" else []),
-            *(["-DDSV41_FRONTEND_DIAGNOSTICS"] if self.diagnostics else []),
         ]
 
 
@@ -56,14 +54,14 @@ class Program:
         }
 
 
-def build(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="single_pe_sram", diagnostics=False):
+def build(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="single_pe_sram"):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     root = Path(__file__).parent / "kernels"
-    compiler = Compiler(platform, k_postprocess=k_postprocess, diagnostics=diagnostics)
+    compiler = Compiler(platform, k_postprocess=k_postprocess)
     binaries = []
     binaries.append(
         CoreCallable.build(
-            signature=[D.IN] * 5 + [D.INOUT] * 7 + [D.SCALAR],
+            signature=[D.IN] * 5 + [D.INOUT] * 5 + [D.SCALAR],
             binary=compiler.compile_incore(
                 str(root / "incore/kernel.cpp"),
                 core_type="",
@@ -75,7 +73,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="sin
     )
     binaries.append(
         CoreCallable.build(
-            signature=[D.IN if i in (0, 1, 3, 4, 5, 6, 12) else D.INOUT for i in range(14)] + [D.SCALAR] * 6,
+            signature=[D.IN if i in (0, 1, 3, 4, 5, 6, 10) else D.INOUT for i in range(11)] + [D.SCALAR] * 6,
             binary=compiler.compile_incore(
                 str(root / "incore/pipeline.cpp"),
                 core_type="",
@@ -95,9 +93,9 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="sin
 
 def SIGNATURE(count):
     return [
-        D.IN if i in ((0, 1, 2, 3, 4, 12) if count == 1 else (0, 1, 3, 4, 5, 6, 12)) else D.INOUT
+        D.IN if i in ((0, 1, 2, 3, 4, 10) if count == 1 else (0, 1, 3, 4, 5, 6, 10)) else D.INOUT
         for _ in range(count)
-        for i in range(14)
+        for i in range(11)
     ] + [D.SCALAR] * 7
 
 

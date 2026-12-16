@@ -338,7 +338,7 @@ void project_window_q(int64_t *args) {
 void project_window_kv(int64_t *args) {
     auto *local = bytes(args[0]);
     auto *endpoints = reinterpret_cast<const peer::Endpoint *>(bytes(args[1]));
-    const unsigned rank = args[4], phase = args[5], device = args[6], pe = get_pe_id();
+    const unsigned rank = args[3], phase = args[4], device = args[5], pe = get_pe_id();
     KvProjectionArgs a{
         reinterpret_cast<BF *>(local),
         {reinterpret_cast<F8 *>(local + (layout::KV_CODES - layout::HIDDEN)),
@@ -366,8 +366,6 @@ void project_window_kv(int64_t *args) {
     auto lane = peer::mixed_group(
         reinterpret_cast<uint8_t *>(a.partial), SumBytes, rank, KvBlocks, endpoints, device, &barrier
     );
-    auto *observations = reinterpret_cast<peer::RouteObservation *>(bytes(args[2]));
-    lane.observations = observations + pe * KvBlocks;
     allreduce::Fp32View<2, HeadCols, HeadCols> v{a.partial + 2 * HeadCols * pe};
     allreduce::sum_inplace<2, HeadCols, HeadCols, KvBlocks>(
         lane, v, phase == 1 ? allreduce::Phase::Reduce : allreduce::Phase::Gather

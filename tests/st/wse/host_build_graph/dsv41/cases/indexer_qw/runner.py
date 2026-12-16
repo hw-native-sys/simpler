@@ -30,7 +30,7 @@ def compare(actual, expected, *, exact):
     np.testing.assert_array_equal(actual, expected)
 
 
-def deploy(worker, inputs, built, work, device_ids):
+def deploy(worker, inputs, built, work, device_ids, chip_level):
     memories = require_die(worker, device_ids)
     operands = indexer_qw.make_qw_inputs(inputs, 120)
     projection = indexer_qw.prepare(worker, operands, built=built, device_ids=device_ids, build_dir=work / "input")
@@ -40,7 +40,7 @@ def deploy(worker, inputs, built, work, device_ids):
     registration = projection.register(built, build_dir=work / "transport")
     handles = built.exchange.register(worker, plan.counts, kernel_id=plan.kernel_id)
     config = CallConfig()
-    config.enable_chip_swimlane = 1
+    config.enable_chip_swimlane = chip_level
     config.output_prefix = str(work / "capture")
 
     def launch(orch, _args, _config):
@@ -61,18 +61,9 @@ def deploy(worker, inputs, built, work, device_ids):
             operands["q_inputs"]["phase_stride"] + 64, 32 * 128 * 2
         )
         outputs["query_rope"] = read(worker, endpoint, "bf16", (1, 32, 128))
-    routes = [p.verify(worker) for p in projection.q_binding.gathers]
-    assert len(routes) == 2 and all(row["local_bytes"] > 0 and row["foreign_bytes"] > 0 for row in routes)
-    assert routes[1]["measured_bytes"] == 120 * 32 * 128 * 2
-    regions = projection.q_binding.gathers[1].region_binding
-    assert sum(r.endpoint.nbytes for r in regions.regions) == 8 * 32 * 128 * 2
-    delivery = plan.verify(worker)
-    assert delivery["regions"] == 1 and delivery["receivers"] == 120
-    assert delivery["local_bytes"] == 30 * 64 and delivery["foreign_bytes"] == 90 * 64
+    assert len(projection.q_binding.gathers) == 2
     assert all((e.device_id, e.core) == (device_ids[owner // 30], owner % 30) for owner, e in enumerate(queries))
     ledger = dict(
-        routes=routes,
-        delivery=delivery,
         frames=projection.frames,
         fields=track_transfers(
             q_records=projection.q["records"].values(),
@@ -89,7 +80,7 @@ def deploy(worker, inputs, built, work, device_ids):
     return outputs
 
 
-def run_case(case, work, *, device_ids):
+def run_case(case, work, *, chip_level=0, device_ids):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     built = indexer_build.add_qw(build_dir=work / "build")
@@ -102,4 +93,4 @@ def run_case(case, work, *, device_ids):
         num_sub_workers=0,
     ) as worker:
         worker.init()
-        application.example(case, lambda inputs: deploy(worker, inputs, built, work, device_ids), compare)
+        application.example(case, lambda inputs: deploy(worker, inputs, built, work, device_ids, chip_level), compare)

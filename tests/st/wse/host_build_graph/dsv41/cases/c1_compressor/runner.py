@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Original whole-operator comparisons and executed mixed-route checks."""
+"""Compare whole-operator outputs with the independent CPU reference."""
 
 import json
 import os
@@ -22,11 +22,9 @@ from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
     check_groups,
     check_registration,
-    compressor_routes,
 )
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_compressor
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program
-from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor.kernels.orchestration import layout as L
 
 from . import application
 
@@ -76,35 +74,7 @@ def _outputs(deployment):
     return result
 
 
-def _routes(deployment):
-    devices = [child for child, _ in deployment.placement]
-    for rank, address in enumerate(deployment.addresses):
-        published = np.frombuffer(_read(deployment.worker, address + L.PUBLISH_STATS, 32), "<u8")
-        for pe in range(4):
-            owners = ((20 * pe + chunk) % 80 for chunk in range(32))
-            assert published[pe] == 128 * sum(devices[owner] != devices[rank] for owner in owners)
-    offsets = [L.OBS, L.PROJECTION_OBS]
-    if deployment.options["collect"]:
-        offsets.extend([L.Q_OBS, L.LATENT_OBS])
-    tables, counts = compressor_routes(deployment, L, offsets)
-    reduction, projection = tables[:2]
-    assert np.count_nonzero(reduction["bytes"]) == 4 * 32 * 80
-    for rank in range(8):
-        for pe in range(4):
-            owners = {(20 * pe + 4 * rank + i) % 80 for i in range(4)}
-            assert set(np.flatnonzero(projection["bytes"][rank, pe])) == owners - {rank}
-    assert not np.any(projection["bytes"][8:])
-    if deployment.options["collect"]:
-        query, latent = tables[2:]
-        assert np.all(query["bytes"] == 17)
-        for rank in range(80):
-            rows = set(range(8)) - {rank}
-            for pe in range(4):
-                assert set(np.flatnonzero(latent["bytes"][rank, pe])) == rows
-    return counts
-
-
-def run_case(case, work, *, platform="wsesim", capture=False, device_ids=(0, 1, 2, 3)):
+def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2, 3)):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
@@ -141,19 +111,15 @@ def run_case(case, work, *, platform="wsesim", capture=False, device_ids=(0, 1, 
                 device_ids=device_ids,
             )
             config = CallConfig()
-            config.enable_chip_swimlane = 2 if capture else int(os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1")
+            config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
             for batch in range(len(inputs["batches"])):
                 deployment.launch_batch(entry, batch, config=config).wait(timeout=600)
                 suffix = f"_{batch}" if len(inputs["batches"]) > 1 else ""
                 result.update({name + suffix: value for name, value in _outputs(deployment).items()})
-                if deployment.transfers is not None:
-                    deployment.transfers.verify(worker)
-                route = _routes(deployment)
             check_compressor(
                 work / "capture", entry, device_ids, inputs["members"], batches=len(inputs["batches"]), collect=True
             )
-            (work / "routes.json").write_text(json.dumps(route, indent=2))
             # Every source-declared collected copy is exact against its first replica.
             for name, value in result.items():
                 if name.startswith(("latent_out", "q_gather")):

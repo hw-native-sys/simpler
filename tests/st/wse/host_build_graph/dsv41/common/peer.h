@@ -44,7 +44,6 @@ struct Group {
     const wse::Group *barrier = nullptr;
     const Endpoint *endpoints = nullptr;
     unsigned device_id = 0;
-    RouteObservation *observations = nullptr;
 
     unsigned size() const { return members; }
     unsigned rank() const { return logical_rank; }
@@ -62,10 +61,6 @@ struct Group {
             if (relative > source.extent || bytes > source.extent - relative) __builtin_trap();
             const auto base = source.device_id == device_id ? source.sram : source.published;
             if (!base || relative > UINT64_MAX - base) __builtin_trap();
-            if (observations)
-                observations[member] = {source.sram,     source.extent, relative,
-                                        base + relative, bytes,         source.device_id,
-                                        source.core_id,  device_id,     source.device_id != device_id};
             return base + relative;
         }
         if (is_local()) return local_bases[member] + relative;
@@ -79,17 +74,16 @@ struct Group {
         if (value < base || value - base > extent || bytes > extent - (value - base)) __builtin_trap();
         return value - base;
     }
-    uint64_t publish(const void *reference, uint64_t bytes) const {
-        if (is_local()) return 0;
+    void publish(const void *reference, uint64_t bytes) const {
+        if (is_local()) return;
         if (!endpoints || logical_rank >= members) __builtin_trap();
         const auto &own = endpoints[logical_rank];
         const auto relative = offset(reference, bytes);
         if (own.device_id != device_id || relative > own.extent || bytes > own.extent - relative) __builtin_trap();
-        if (!own.published) return 0;
+        if (!own.published) return;
         if (relative > UINT64_MAX - own.published) __builtin_trap();
         copy_bytes(reinterpret_cast<void *>(own.published + relative), reference, bytes);
         pipe_sync();
-        return bytes;
     }
     void publish_striped(const void *reference, uint64_t bytes, unsigned pe, unsigned pes = 4) const {
         if (!pes || pe >= pes) __builtin_trap();
@@ -114,27 +108,25 @@ inline Group mixed_group(
 // Publish only the rows/columns produced by the invoking PE. A nonzero block
 // size retains cyclic N-block ownership; zero selects consecutive column
 // stripes.
-inline uint64_t publish_rows(
+inline void publish_rows(
     const Group &group, const void *reference, uint64_t rows, uint64_t row_bytes, uint64_t stride_bytes, unsigned pe,
     uint64_t block_bytes = 0
 ) {
     if (pe >= 4 || stride_bytes < row_bytes) __builtin_trap();
-    uint64_t published = 0;
     auto *source = reinterpret_cast<const uint8_t *>(reference);
     for (uint64_t row = 0; row < rows; ++row) {
         if (block_bytes) {
             for (uint64_t column = block_bytes * pe; column < row_bytes; column += 4 * block_bytes) {
                 const auto bytes = row_bytes - column < block_bytes ? row_bytes - column : block_bytes;
-                published += group.publish(source + row * stride_bytes + column, bytes);
+                group.publish(source + row * stride_bytes + column, bytes);
             }
         } else {
             const auto first = row_bytes * pe / 4, last = row_bytes * (pe + 1) / 4;
-            published += group.publish(source + row * stride_bytes + first, last - first);
+            group.publish(source + row * stride_bytes + first, last - first);
         }
     }
-    return published;
 }
-inline uint64_t publish_rows_for_receivers(
+inline void publish_rows_for_receivers(
     const Group &group, const void *reference, uint64_t rows, uint64_t row_bytes, uint64_t stride_bytes, unsigned pe,
     unsigned first_owner, unsigned owners_per_row, uint64_t chunk_bytes
 ) {
@@ -142,16 +134,13 @@ inline uint64_t publish_rows_for_receivers(
         row_bytes != 4 * owners_per_row * chunk_bytes)
         __builtin_trap();
     const auto *source = reinterpret_cast<const uint8_t *>(reference);
-    uint64_t published = 0;
     for (uint64_t row = 0; row < rows; ++row)
         for (unsigned chunk = 0; chunk < owners_per_row; ++chunk) {
             const auto owner = (first_owner + row * owners_per_row + chunk) % group.members;
             if (group.endpoints[owner].device_id == group.device_id) continue;
             if (!group.endpoints[group.rank()].published) __builtin_trap();
-            published +=
-                group.publish(source + row * stride_bytes + pe * (row_bytes / 4) + chunk * chunk_bytes, chunk_bytes);
+            group.publish(source + row * stride_bytes + pe * (row_bytes / 4) + chunk * chunk_bytes, chunk_bytes);
         }
-    return published;
 }
 
 }  // namespace peer
@@ -162,15 +151,8 @@ struct Region {
     uint64_t source, published, extent, offset;
     uint32_t member, device, core, reserved;
 };
-struct Observation {
-    peer::RouteObservation route;
-    uint32_t region, member;
-    uint64_t reads, measured_bytes;
-};
 static_assert(sizeof(Region) == 48 && offsetof(Region, member) == 32);
 static_assert(std::is_trivially_copyable_v<Region> && std::is_standard_layout_v<Region>);
-static_assert(sizeof(Observation) == 80 && offsetof(Observation, reads) == 64);
-static_assert(std::is_trivially_copyable_v<Observation> && std::is_standard_layout_v<Observation>);
 // Logical source-member coordinates are metadata. Every payload pointer is
 // resolved against exactly one actual bounded source region before PTO use.
 struct Group {
@@ -178,7 +160,6 @@ struct Group {
     unsigned logical_rank, members, region_count, device;
     const Region *regions;
     const wse::Group *barrier;
-    Observation *observations;
     unsigned size() const { return members; }
     unsigned rank() const { return logical_rank; }
     bool has_barrier() const { return barrier != nullptr; }
@@ -206,28 +187,6 @@ struct Group {
         const auto base = region.device == device ? region.source : region.published;
         if (!base || offset - region.offset > UINT64_MAX - base) __builtin_trap();
         return base + offset - region.offset;
-    }
-    void observe_read(unsigned member, uint64_t offset, uint64_t bytes, unsigned pe) const {
-        if (!bytes) return;
-        if (pe >= 4 || !observations) __builtin_trap();
-        const auto index = find(member, offset, bytes);
-        const auto &region = regions[index];
-        auto &observation = observations[pe * region_count + index];
-        observation.route = {
-            region.source,
-            region.extent,
-            offset - region.offset,
-            segment_source(member, offset, bytes),
-            bytes,
-            region.device,
-            region.core,
-            device,
-            unsigned(region.device != device)
-        };
-        observation.region = index;
-        observation.member = member;
-        observation.reads += 1;
-        observation.measured_bytes += bytes;
     }
 };
 }  // namespace peer_regions

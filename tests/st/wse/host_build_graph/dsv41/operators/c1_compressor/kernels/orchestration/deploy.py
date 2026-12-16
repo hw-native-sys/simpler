@@ -107,16 +107,12 @@ def _native(worker, images, members, devices, global_offset, arena_offset, *, ba
         global_offset=global_offset,
         device_ids=devices,
     )
-    # Scratch is overwritten by the kernel. Only route observations and counters
-    # require a clean initial state.
     if images is not None:
         for address, image in zip(addresses, images, strict=True):
             for offset, payload in image.items():
-                if offset + len(payload) > L.OBS:
+                if offset + len(payload) > L.ARENA:
                     raise ValueError("compressor input exceeds the private data region")
                 _upload(worker, address + offset, payload)
-    for address in addresses:
-        _upload(worker, address + L.OBS, bytes(L.ARENA - L.OBS))
     transport = binding.transport
     return memories, placement, ranks, addresses, transport, binding
 

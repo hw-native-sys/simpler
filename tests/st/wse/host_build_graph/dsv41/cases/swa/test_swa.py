@@ -19,6 +19,7 @@ from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestra
     bind_window,
 )
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.program import build_program
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application
 
@@ -46,7 +47,7 @@ def read(worker, address, shape, dtype):
 
 
 @pytest.mark.parametrize("case", application.cases)
-def test_swa(case, tmp_path, st_platform, st_device_ids, native_profile):
+def test_swa(request, case, tmp_path, st_platform, st_device_ids, native_profile):
     assert st_platform == "wsesim"
     assert native_profile["hardware"]["core_count"] == 30
     assert native_profile["hardware"]["pe_per_core"] == 4
@@ -81,6 +82,7 @@ def test_swa(case, tmp_path, st_platform, st_device_ids, native_profile):
             previous = None
             for generation in range(2):
                 config = CallConfig()
+                config.enable_chip_swimlane = requested_chip_level(request)
                 config.output_prefix = str(tmp_path / f"run_{generation}")
 
                 def launch(orch, _args, _config):

@@ -45,11 +45,9 @@ struct KPostArgs {
     const __bf16 *gamma;
     const float *sin, *cos;
     __bf16 *hadamard_transpose;  // explicit BF16 [128,128], H.T, not inferred symmetric
-    __bf16 *norm, *rope, *transformed;
-    float *cube;
+    __bf16 *rope, *transformed;
     int row_begin, row_end, reduced_stride = 128, row_stride = 128, trig_stride = 64;
     float epsilon = 1e-20f, hadamard_scale = 0.08838834764831845f;
-    float *norm_sum = nullptr;  // Optional component-only diagnostic; no WSE ABI field.
 };
 __attribute__((always_inline)) inline void k_hadamard_row(
     const KPostArgs &args, int row, int pe, SharedTile<SharedMatrixLeft<__bf16, 128, 128>> &left,
@@ -66,10 +64,6 @@ __attribute__((always_inline)) inline void k_hadamard_row(
     global_tensor<__bf16, RowMajor<1, 128>> gx(args.rope + row * args.row_stride);
     TLOAD<1>(right, gx);
     TMATMUL(c, left, right, fixp::keep_acc());
-#ifdef DSV41_FRONTEND_DIAGNOSTICS
-    global_tensor<float, RowMajor<32, 1>> debug(args.cube + row * 128 + pe * 32);
-    TSTORE(debug, c);
-#endif
     F converted, scaled;
     H out;
     TCVT(converted, c);
@@ -143,12 +137,6 @@ inline __attribute__((always_inline)) void k_norm_rope_row(const KPostArgs &args
     TADD(pairs, sum, partials[pe ^ 1]);
     TADD(other_pair, partials[other], partials[other ^ 1]);
     TADD(total, pairs, other_pair);
-#ifdef DSV41_FRONTEND_DIAGNOSTICS
-    if (args.norm_sum) {
-        global_tensor<float, RowMajor<32, 1>> sum_debug(args.norm_sum + row * 128 + pe * 32);
-        TSTORE(sum_debug, total);  // Prove tree order before BF16 could hide a difference.
-    }
-#endif
     TMULS(mean, total, 1.0f / 128);
     TADDS(denom, mean, args.epsilon);
     rms_detail::rsqrt_regbase(rms, denom);
@@ -156,10 +144,6 @@ inline __attribute__((always_inline)) void k_norm_rope_row(const KPostArgs &args
     TMUL(unit, source, rms);
     TMUL(weighted, unit, gf);
     TCVT(rounded, weighted);  // Required BF16 Norm boundary stays in Local tile.
-#ifdef DSV41_FRONTEND_DIAGNOSTICS
-    global_tensor<__bf16, RowMajor<32, 1>> norm_debug(args.norm + row * args.row_stride + pe * 32);
-    TSTORE(norm_debug, rounded);  // Diagnostic export is never reloaded by RoPE.
-#endif
     global_tensor<__bf16, RowMajor<32, 1>> output(args.rope + row * args.row_stride + pe * 32);
     if (pe < 2) {
         TSTORE(output, rounded);
@@ -253,10 +237,6 @@ k_norm_rope_quarter(const KPostArgs &args, int row, int quarter, KLaneH &rounded
     TMUL(unit, source, rms);
     TMUL(weighted, unit, gf);
     TCVT(rounded, weighted);
-#ifdef DSV41_FRONTEND_DIAGNOSTICS
-    global_tensor<__bf16, RowMajor<32, 1>> norm_debug(args.norm + row * args.row_stride + quarter * 32);
-    TSTORE(norm_debug, rounded);
-#endif
     if (quarter >= 2) {
         KLaneF value, swapped, s, c, base, cross, minus, plus;
         PredicateTile<KLaneF> predicate;
@@ -304,13 +284,6 @@ inline __attribute__((always_inline)) void k_norm_rope_row(const KPostArgs &args
     TADD(p01, s0, s1);
     TADD(p23, s2, s3);
     TADD(total, p01, p23);
-#ifdef DSV41_FRONTEND_DIAGNOSTICS
-    if (args.norm_sum)
-        for (int q = 0; q < 4; ++q) {
-            global_tensor<float, RowMajor<32, 1>> debug(args.norm_sum + row * 128 + q * 32);
-            TSTORE(debug, total);
-        }
-#endif
     TMULS(mean, total, 1.0f / 128);
     TADDS(denom, mean, args.epsilon);
     rms_detail::rsqrt_regbase(rms, denom);

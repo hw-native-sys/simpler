@@ -118,8 +118,6 @@ void compress_batch(int64_t *args) {
     const bool main_cache = args[8], final_batch = args[10], odd = start & 1;
     auto barrier = wse::init_group(args, pe);
     auto lane = peer::mixed_group(base, layout::ARENA, rank, 80, endpoints, device, &barrier);
-    const auto observations = phase == 3 ? layout::LATENT_OBS : phase == 2 ? layout::PROJECTION_OBS : layout::OBS;
-    lane.observations = reinterpret_cast<peer::RouteObservation *>(base + observations) + pe * ComputeCores;
     auto *k = reinterpret_cast<float *>(base + layout::K), *g = reinterpret_cast<float *>(base + layout::G);
     if (phase == 0) {
         operator_linx::invoke(args, [&] {
@@ -130,11 +128,8 @@ void compress_batch(int64_t *args) {
             );
         });
         barrier.sync();
-        auto published = peer::publish_rows_for_receivers(lane, k, 8, 2048, 2048, pe, 0, 4, 128);
-        published += peer::publish_rows_for_receivers(lane, g, 8, 2048, 2048, pe, 32, 4, 128);
-        auto *statistics = reinterpret_cast<uint64_t *>(base + layout::PUBLISH_STATS) + pe * 2;
-        statistics[0] += published;
-        ++statistics[1];
+        peer::publish_rows_for_receivers(lane, k, 8, 2048, 2048, pe, 0, 4, 128);
+        peer::publish_rows_for_receivers(lane, g, 8, 2048, 2048, pe, 32, 4, 128);
     } else if (phase == 1) {
         allreduce::sum_inplace<2 * Rows, ColsPerPe, Channels, ComputeCores>(
             lane, {k + pe * ColsPerPe}, allreduce::Phase::Reduce
