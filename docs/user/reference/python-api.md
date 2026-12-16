@@ -37,16 +37,21 @@ The recognized placement and configuration keys are:
 | `device_id` | L2 | the single chip this worker drives |
 | `device_ids` | L3+ | one chip child process per entry |
 | `device_ips` | L3 | optional host address for each entry in `device_ids` |
+| `l2_transport` | standalone L3 | `"mailbox"` or `"mpi"`. A5 and A5Sim default to mailbox. To use Direct MPI, select `tensormap_and_ringbuffer` with only chip children and set `l2_transport="mpi"` or supply `device_ips`. |
 | `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
 | `num_sub_workers` | L3+ | number of host-side Python SubWorkers |
 | `enable_sdma` | a2a3 | provisions the SDMA workspace; defaults to `False` |
 | `disable_pgo` | A5 HBG L2/L3, including simulation | uses static calendars for temporary diagnostics; defaults to `False` |
 | `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal HOST argument staging (retained temporary storage, and read-only input staging on A2/A3 HBG) and three pooled arenas; both owned and borrowed contexts manage these regions by default |
 | `heap_ring_size` | all | heap ring sizing |
-| `remote_heap_ring_size`, `remote_session_timeout_s` | L4 | remote-session sizing and timeout |
+| `remote_heap_ring_size` | L4 | remote-session heap ring size |
+| `remote_session_timeout_s` | standalone Direct MPI L3, L4 | Session timeout in seconds (default 30). On a fatal L2 failure, this bounds how long the supervisor waits for cleanup reports. |
 
 `level` selects the topology: `2` is one chip, `>= 3` is hierarchical. Anything
 else raises. Remote-worker and remote-memory calls require `level >= 4`.
+To run one local L2 and one remote L2 under the same L3, pass
+`device_ips=[None, "192.0.2.20"]` alongside two device IDs.
+See the [A5 Direct MPI example](../../../examples/workers/l3/multi_chip_dispatch/README.md#direct-mpi-across-one-or-more-hosts).
 
 ### L4 Direct MPI deployment
 

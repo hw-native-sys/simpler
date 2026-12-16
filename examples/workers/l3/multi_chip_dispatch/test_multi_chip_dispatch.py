@@ -140,8 +140,17 @@ def test_direct_mpi_host_buffer_reuse(st_platform, st_device_ids, capsys, requir
     _check_direct_mpi_host_buffers(st_platform, st_device_ids, capsys)
 
 
+@pytest.mark.platforms(["a5sim", "a5"])
+@pytest.mark.direct_mpi
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(2)
+def test_direct_mpi_two_local_chips(st_platform, st_device_ids, capsys, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    _check_direct_mpi_host_buffers(st_platform, st_device_ids, capsys, l2_transport="mpi")
+
+
 @scene_level(SceneTestLevel.NETWORK1)
-@pytest.mark.platforms(["a2a3"])
+@pytest.mark.platforms(["a2a3", "a5"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)
@@ -176,8 +185,9 @@ def _check_direct_mpi_host_buffers(platform, device_ids, capsys, **placement):
     payload = struct.Struct(f"{count}f")
     sentinel = payload.pack(*([-77.0] * count))
 
+    program = build_chip_callable(platform)
     with Worker(level=3, platform=platform, device_ids=list(device_ids), **placement) as worker:
-        chip = worker.register(build_chip_callable(platform))
+        chip = worker.register(program)
         worker.init()
         launch = worker._owned_mpi_launch
         assert launch is not None
@@ -249,10 +259,50 @@ def _check_direct_mpi_host_buffers(platform, device_ids, capsys, **placement):
                 SharedMemory(name=name).close()
         print(f"Released and unlinked {len(buffers)} Host Buffers")
 
+    if len(device_ids) == 2:
+        _check_direct_mpi_group_after_restart(platform, device_ids, program, **placement)
+
     captured = capsys.readouterr()
     assert "Worker.release_buffer(identity=" not in captured.err, captured.err
     with capsys.disabled():
         print(captured.out, end="")
+
+
+def _check_direct_mpi_group_after_restart(platform, device_ids, program, **placement):
+    shape = (N_ROWS, N_COLS)
+    count = N_ROWS * N_COLS
+    payload = struct.Struct(f"{count}f")
+    with Worker(level=3, platform=platform, device_ids=list(device_ids), **placement) as worker:
+        chip = worker.register(program)
+        worker.init()
+        staging = worker.create_buffer(payload.size)
+        memories = [worker.device_memory(worker_id=i) for i in range(2)]
+        inputs = [memory.malloc(payload.size) for memory in memories]
+        outputs = [memory.malloc(payload.size) for memory in memories]
+        for target, buffer in enumerate(inputs):
+            ctypes.memmove(staging.base, payload.pack(*([2.0 + target] * count)), payload.size)
+            worker.copy_to(buffer, staging)
+
+        def submit_group(orch, _args, config):
+            tasks = []
+            for target in (1, 0):
+                task = TaskArgs()
+                task.add_tensor(inputs[target].tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+                task.add_tensor(staging.tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+                task.add_tensor(outputs[target].tensor(shape, DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
+                tasks.append(task)
+            orch.submit_next_level_group(chip, tasks, config, workers=[1, 0])
+
+        for offset in (5.0, 9.0):
+            ctypes.memmove(staging.base, payload.pack(*([offset] * count)), payload.size)
+            worker.run(submit_group)
+            for target, buffer in enumerate(outputs):
+                worker.copy_from(staging, buffer)
+                assert ctypes.string_at(staging.base, payload.size) == payload.pack(*([offset + 2.0 + target] * count))
+        for memory, source, output in zip(memories, inputs, outputs):
+            memory.free(source)
+            memory.free(output)
+        worker.release_buffer(staging)
 
 
 @pytest.mark.platforms(["a2a3sim"])

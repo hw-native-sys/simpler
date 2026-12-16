@@ -122,6 +122,7 @@ jobs:
         uses: ./.github/actions/setup-venv
         with:
           build-packages: "scikit-build-core nanobind<3 cmake>=3.20"
+          direct-mpi: ${{ runner.os == 'Linux' && 'true' || 'false' }}
           packages: "--no-build-isolation --config-settings=build.targets=build_package_a5sim .[test]"
           install-torch: ${{ inputs.setup_variant == 'github' && 'true' || 'false' }}
           system-site-packages: ${{ inputs.setup_variant == 'self-cpu' && 'true' || 'false' }}
@@ -130,7 +131,7 @@ jobs:
         run: |
           .venv/bin/python -m pytest examples tests/st --platform a5sim --device 0-15 -v \
             --pto-session-timeout ${{ inputs.session_timeout_seconds }} --require-pto-isa \
-            --manual "$MANUAL_MODE"
+            --manual "$MANUAL_MODE" ${{ runner.os == 'Linux' && '--require-direct-mpi' || '' }}
 
       - name: Run dep_gen smoke (a5sim)
         if: inputs.include_dfx_smokes

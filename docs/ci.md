@@ -950,18 +950,21 @@ the CPU index, because those images carry none.
 
 ### Direct MPI coverage
 
-The Linux `ut`, `st-sim-a2a3`, and `st-onboard-a2a3` jobs install the pinned
-mpi4py and MPICH wheels before building Simpler. The same MPICH installation
-supplies the compiler wrapper, the launcher, and the runtime library. Setup
+The Linux `ut` job and the Linux simulation and single-host scene jobs for
+A2/A3 and A5 install the pinned mpi4py and MPICH wheels before building
+Simpler. The same MPICH installation supplies the compiler wrapper, the
+launcher, and the runtime library. Setup
 checks the native extension and mpi4py in a three-rank job using the venv's
 `mpirun`. Tests discover `mpirun` on `PATH`. Calls that accept `mpirun_path`
 can still select a launcher explicitly.
 
 Tests that start a Direct MPI job use the `direct_mpi` marker. The Linux UT
-Direct MPI lane, the regular Linux A2/A3 simulation lane, and the main
-single-host A2/A3 hardware lane pass `--require-direct-mpi`. A marked case
+Direct MPI lane, the regular Linux simulation lanes and the main single-host
+hardware lanes for A2/A3 and A5 pass `--require-direct-mpi`. A marked case
 must pass or report a skip with the exact declared reason on an allowed
-platform. Nested Fabric Deferred Notify runs in simulation and on single-host
+platform. A5 runs a standalone L3 Worker with two local chip ranks. The
+onboard job compiles its vector-add kernels before requesting devices.
+Nested Fabric Deferred Notify runs in simulation and on single-host
 A3 with two allocated devices. The single-host lane assumes both allocated
 devices share a SoC model and probes it once. The case may skip when the
 CANN configuration identifies the host as A2. Network1 uses a separate cross-host lane and its

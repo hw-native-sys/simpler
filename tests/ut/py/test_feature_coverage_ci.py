@@ -447,7 +447,11 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
     python = tmp_path / ".venv/bin/python"
     python.parent.mkdir(parents=True)
     python.write_text(
-        f"#!{sys.executable}\nimport json,os,sys\nopen(os.environ['COMMAND_LOG'],'w').write(json.dumps(sys.argv[1:]))\n"
+        f"#!{sys.executable}\nimport json,os,sys\n"
+        "if '--require-direct-mpi' in sys.argv:\n"
+        "    assert os.environ['PATH'].split(':')[0] == os.path.abspath('.venv/bin')\n"
+        "    assert os.environ['LD_LIBRARY_PATH'].split(':')[0] == os.path.abspath('.venv/lib')\n"
+        "open(os.environ['COMMAND_LOG'],'w').write(json.dumps(sys.argv[1:]))\n"
     )
     python.chmod(0o755)
     task = binary / "task-submit"
@@ -493,6 +497,9 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
     assert "SIMPLER_ENABLE_PTO_RDMA_WORKSPACE" not in workflow["jobs"]["run"]["env"]
     assert "SIMPLER_ENABLE_PTO_RDMA_WORKSPACE" not in task_args
     if filename == "main":
+        setup = next(s for s in workflow["jobs"]["run"]["steps"] if s["name"] == "Set up environment")
+        assert setup["with"].get("direct-mpi") == "true"
+        assert "--require-direct-mpi" in args
         rdma_demo = "rdma_deferred_completion_demo" if platform == "a5" else "rdma_async_completion_demo"
         rdma_ignore = f"--ignore=examples/{platform}/tensormap_and_ringbuffer/{rdma_demo}"
         assert rdma_ignore in args

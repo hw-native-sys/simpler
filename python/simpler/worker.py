@@ -6412,6 +6412,8 @@ class Worker:
     level=3: starts L2 workers in init() from device_ids and optional device_ips.
              Standalone A3 tensor-ring device workers default to Direct MPI. A3
              host-built graph and CPU-only L3 workers can opt in with l2_transport="mpi".
+             A5 tensor-ring workers with only chip children default to mailbox
+             and can opt in with l2_transport="mpi" or device_ips.
     level=4+: wraps the C++ Worker composite with Worker(level-1)×N as
               NEXT_LEVEL children + SubWorker×M. Children are added via
               add_worker() before init(). An L4 with deployment= declares the

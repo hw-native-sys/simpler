@@ -22,7 +22,9 @@ from typing import Any
 from .remote_l3_limits import MAX_FRAME_BYTES
 
 
-def supports_a3_direct_mpi(platform: str, runtime: str) -> bool:
+def supports_direct_mpi(platform: str, runtime: str) -> bool:
+    if platform in ("a5", "a5sim"):
+        return runtime == "tensormap_and_ringbuffer"
     return platform in ("a2a3", "a2a3sim") and runtime in ("tensormap_and_ringbuffer", "host_build_graph")
 
 
@@ -184,7 +186,7 @@ def build_l4_mpi_topology(
         if not isinstance(devices, Sequence) or isinstance(devices, (str, bytes)) or not (devices or child_subworkers):
             raise ValueError(f"L3 worker_id {worker_id} requires non-empty device_ids or Python subworkers")
         runtime = child.get("runtime", "tensormap_and_ringbuffer")
-        if not supports_a3_direct_mpi(child_platform, runtime):
+        if not supports_direct_mpi(child_platform, runtime):
             raise ValueError("automatic L4 launch requires an A2/A3 tensor-map or host-built graph L3")
         executors.append(
             {
