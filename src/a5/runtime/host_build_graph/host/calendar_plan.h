@@ -15,12 +15,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
 #include <queue>
-#include <set>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -180,63 +178,74 @@ struct EarlierPlacement {
 };
 
 class PlacementChoices {
-    using Placements = std::set<Placement, EarlierPlacement>;
-    static constexpr size_t max_width = 2U * PLATFORM_MAX_BLOCKDIM;
-
 public:
-    PlacementChoices(const Shape &shape, uint32_t clusters) :
-        clusters_(clusters) {
-        for (const auto &task : shape.tasks) {
-            const auto mask = task.role_mask;
-            if (mask == 0 || !ordered_[mask].empty()) continue;
+    PlacementChoices(uint32_t clusters, const std::vector<uint64_t> &free_at) :
+        clusters_(clusters),
+        free_at_(free_at) {}
+
+    auto begin(uint32_t mask) const { return ordered_[mask].begin(); }
+
+    uint64_t ready_at(uint32_t mask, uint32_t width) {
+        auto &choices = ordered_[mask];
+        if (choices.empty()) {
+            // Physical order is the tie order for equally available lanes.
+            const bool vector = mask == 2 || mask == 4;
+            choices.reserve(vector ? 2 * clusters_ : clusters_);
             for (uint32_t cluster = 0; cluster < clusters_; ++cluster) {
-                add(mask, {cluster, mask, 0});
-                // A standalone Vector can use either physical Vector lane.
-                if (mask == 2U || mask == 4U) add(mask, {cluster, mask ^ 6U, 0});
+                if (vector) {
+                    const auto v = worker_index(clusters_, cluster, 1);
+                    choices.push_back({cluster, 2, free_at_[v]});
+                    choices.push_back({cluster, 4, free_at_[v + 1]});
+                } else {
+                    choices.push_back({cluster, mask, availability(cluster, mask)});
+                }
+            }
+            if (!std::is_sorted(choices.begin(), choices.end(), EarlierPlacement{}))
+                std::sort(choices.begin(), choices.end(), EarlierPlacement{});
+        }
+        return choices[width - 1].free_at;
+    }
+
+    void update(uint32_t mask, uint32_t width) {
+        const auto first = ordered_[mask].front();
+        const uint32_t changed = width == 1 ? first.mask : lanes(mask);
+        for (uint32_t other = 1; other < mask_count; ++other) {
+            auto &choices = ordered_[other];
+            if (choices.empty() || !(lanes(other) & changed)) continue;
+            if (width > 1) {
+                choices.clear();
+                continue;
+            }
+            // A single block only advances the affected lanes of one cluster.
+            // Each moves right into the sorted suffix, in reverse index order.
+            for (auto it = choices.end(); it != choices.begin();) {
+                --it;
+                if (it->cluster != first.cluster || !(it->mask & changed)) continue;
+                it->free_at = availability(it->cluster, it->mask);
+                const auto pos = std::upper_bound(it + 1, choices.end(), *it, EarlierPlacement{});
+                std::rotate(it, it + 1, pos);
+                if (other != 2 && other != 4) break;
             }
         }
     }
 
-    auto begin(uint32_t mask) const { return ordered_[mask].begin(); }
-
-    uint64_t ready_at(uint32_t mask, uint32_t width) const { return std::next(begin(mask), width - 1)->free_at; }
-
-    void update(uint32_t cluster, uint32_t changed, const std::vector<uint64_t> &free_at) {
-        for (uint32_t mask = 1; mask < mask_count; ++mask) {
-            if (ordered_[mask].empty()) continue;
-            refresh(mask, cluster, mask, changed, free_at);
-            if (mask == 2U || mask == 4U) refresh(mask, cluster, mask ^ 6U, changed, free_at);
-        }
-    }
-
 private:
+    static uint32_t lanes(uint32_t mask) {
+        // Either standalone Vector role can occupy either Vector lane.
+        return mask == 2 || mask == 4 ? 6 : mask;
+    }
+
+    uint64_t availability(uint32_t cluster, uint32_t mask) const {
+        const auto v = worker_index(clusters_, cluster, 1);
+        uint64_t ready = mask & 1U ? free_at_[cluster] : 0;
+        if (mask & 2U) ready = std::max(ready, free_at_[v]);
+        if (mask & 4U) ready = std::max(ready, free_at_[v + 1]);
+        return ready;
+    }
+
     uint32_t clusters_;
-    std::array<Placements, mask_count> ordered_;
-    std::array<std::array<Placements::iterator, max_width>, mask_count> positions_;
-
-    static size_t position(uint32_t cluster, uint32_t logical, uint32_t physical) {
-        return 2U * cluster + (logical != physical ? 1U : 0U);
-    }
-
-    void add(uint32_t mask, const Placement &choice) {
-        positions_[mask][position(choice.cluster, mask, choice.mask)] = ordered_[mask].insert(choice).first;
-    }
-
-    void refresh(
-        uint32_t mask, uint32_t cluster, uint32_t physical, uint32_t changed, const std::vector<uint64_t> &free_at
-    ) {
-        if ((physical & changed) == 0) return;
-        auto &current = positions_[mask][position(cluster, mask, physical)];
-        uint64_t updated = 0;
-        for (uint32_t lane = 0; lane < lane_count; ++lane) {
-            if ((physical & (1U << lane)) != 0)
-                updated = std::max(updated, free_at[worker_index(clusters_, cluster, lane)]);
-        }
-        if (current->free_at == updated) return;
-        auto node = ordered_[mask].extract(current);
-        node.value().free_at = updated;
-        current = ordered_[mask].insert(std::move(node)).position;
-    }
+    const std::vector<uint64_t> &free_at_;
+    std::array<std::vector<Placement>, mask_count> ordered_;
 };
 
 struct ReadyTask {
@@ -280,23 +289,21 @@ inline uint64_t append_block(
     const uint64_t entry = percounter_order_entry(id, block, task.block_num);
     uint32_t join_index = CALENDAR_NO_JOIN;
     if (task.is_mix) {
-        CalendarLocalJoin join{};
-        join.leader_lane = static_cast<uint32_t>(__builtin_ctz(placement.mask));
-        for (uint32_t lane = 0; lane < lane_count; ++lane) {
-            if ((placement.mask & (1U << lane)) == 0) continue;
-            const auto worker = worker_index(clusters, placement.cluster, lane);
-            join.arrive[lane] = static_cast<uint32_t>(state->workers[worker].size()) + 1;
-        }
         join_index = static_cast<uint32_t>(state->joins.size());
-        state->joins.push_back(join);
+        auto &join = state->joins.emplace_back();
+        join.leader_lane = static_cast<uint32_t>(__builtin_ctz(placement.mask));
     }
+    // MIX roles follow physical lane order. A standalone Vector has one
+    // logical row regardless of which physical lane runs it.
+    uint32_t logical = shape.first_row + block * shape.role_count;
     uint64_t last = start;
     for (uint32_t lane = 0; lane < lane_count; ++lane) {
         if ((placement.mask & (1U << lane)) == 0) continue;
         const auto worker = worker_index(clusters, placement.cluster, lane);
-        const auto logical = logical_row(shape, block, calendar_logical_role(shape.role_mask, lane));
-        state->workers[worker].push_back({{entry, join_index, 0}, logical});
-        const auto cost = row_cost(costs, logical);
+        auto &rows = state->workers[worker];
+        rows.push_back({{entry, join_index, 0}, logical});
+        if (task.is_mix) state->joins[join_index].arrive[lane] = static_cast<uint32_t>(rows.size());
+        const auto cost = row_cost(costs, logical++);
         state->free_at[worker] = start + cost.occupancy_cycles;
         last = std::max(last, start + cost.output_latency());
     }
@@ -417,12 +424,9 @@ inline void pipeline_cube_waves(
         // Only order independent work forward. This is a placement
         // constraint, never an extra runtime dependency or a wait.
         if (anchor < 0 || anchor >= input ||
-            (prep.fanin_count && std::any_of(
-                                     prep.fanin_ids, prep.fanin_ids + prep.fanin_count,
-                                     [anchor](int32_t p) {
-                                         return p >= anchor;
-                                     }
-                                 )))
+            (prep.fanin_count && std::any_of(prep.fanin_ids, prep.fanin_ids + prep.fanin_count, [anchor](int32_t p) {
+                 return p >= anchor;
+             })))
             continue;
         successors[anchor].push_back(input);
         ++prerequisites[input];
@@ -718,12 +722,15 @@ inline bool build_static_calendar(
 
     std::vector<std::vector<uint32_t>> successors(tasks.size());
     std::vector<uint32_t> prerequisites(tasks.size(), 0);
+    size_t cube_rows = 0, join_count = 0;
     std::vector<uint32_t> next_block(tasks.size(), 0);
     std::vector<uint64_t> priority(tasks.size(), 0);
     std::vector<uint64_t> data_ready(tasks.size(), 0), task_complete(tasks.size(), 0);
     for (uint32_t id = 0; id < tasks.size(); ++id) {
         const auto &task = tasks[id];
         if (task.inline_completed) continue;
+        if (task.active_mask & 1U) cube_rows += task.block_num;
+        if (task.is_mix) join_count += task.block_num;
         for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
             const auto dep = static_cast<uint32_t>(task.fanin_ids[edge]);
             if (tasks[dep].inline_completed) continue;
@@ -942,9 +949,15 @@ inline bool build_static_calendar(
     for (uint32_t id = 0; id < tasks.size(); ++id)
         if (!tasks[id].inline_completed && prerequisites[id] == 0) add_ready(id);
 
-    PlacementChoices choices(shape, cluster_count);
     const auto worker_count = static_cast<size_t>(cluster_count) * lane_count;
     PlacementState state{std::vector<std::vector<PackedRow>>(worker_count), std::vector<uint64_t>(worker_count, 0), {}};
+    state.joins.reserve(join_count);
+    const size_t vector_count = worker_count - cluster_count;
+    const size_t cube_share = (cube_rows + cluster_count - 1) / cluster_count;
+    const size_t vector_share = (shape.row_count - cube_rows + vector_count - 1) / vector_count;
+    for (size_t worker = 0; worker < worker_count; ++worker)
+        state.workers[worker].reserve(worker < cluster_count ? cube_share : vector_share);
+    PlacementChoices choices(cluster_count, state.free_at);
     struct GroupCandidate {
         decltype(ready)::iterator group;
         ReadyTask task;
@@ -1064,7 +1077,6 @@ inline bool build_static_calendar(
             for (size_t i = 0; i < deferred_count; ++i)
                 queue.available.push(deferred[i]);
         }
-        std::array<std::pair<uint32_t, uint32_t>, 2U * PLATFORM_MAX_BLOCKDIM> changed;
         const auto place = [&](uint32_t id, uint64_t tick) {
             auto choice = choices.begin(mask);
             const bool reorder = !block_order.empty() && !block_order[id].empty();
@@ -1082,7 +1094,6 @@ inline bool build_static_calendar(
                 const uint64_t complete =
                     append_block(&state, cluster_count, tasks[id], shape.tasks[id], id, block, placement, tick, costs);
                 task_complete[id] = std::max(task_complete[id], complete);
-                changed[i] = {placement.cluster, placement.mask};
             }
             return next_block[id] == static_cast<uint32_t>(tasks[id].block_num);
         };
@@ -1090,8 +1101,7 @@ inline bool build_static_calendar(
         // Commit the reservation on the same placements before allowing a
         // different resource class to compete for any overlapping lane.
         const bool reserved_done = backfilled ? place(reserved.id, reserved_start) : selected_done;
-        for (uint32_t i = 0; i < width; ++i)
-            choices.update(changed[i].first, changed[i].second, state.free_at);
+        choices.update(mask, width);
         if (reserved_done) {
             if (queue.available.empty()) queue.future.pop();
             else queue.available.pop();
