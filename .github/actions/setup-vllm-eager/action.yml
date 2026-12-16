@@ -37,7 +37,8 @@ runs:
         python3 simpler_setup/test_environments.py select vllm_torch_npu
         atb_env="${{ inputs.atb_env }}"
         if [ -z "$atb_env" ]; then
-          for candidate in /usr/local/Ascend/nnal/atb/9*/set_env.sh /usr/local/Ascend/nnal/atb/latest/set_env.sh /usr/local/Ascend/nnal/atb/*/set_env.sh; do
+          root=/usr/local/Ascend/nnal/atb
+          for candidate in "$root"/9*/set_env.sh "$root"/latest/set_env.sh "$root"/*/set_env.sh "$root"/set_env.sh; do
             if [ -f "$candidate" ]; then atb_env="$candidate"; break; fi
           done
         fi

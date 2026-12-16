@@ -12,13 +12,12 @@ from __future__ import annotations
 
 import importlib.metadata
 import os
-import re
 import subprocess
 import sys
 
 import pytest
 
-from simpler_setup.vllm_eager import atb_home
+from simpler_setup.vllm_eager import atb_home, check_atb_version
 
 pytestmark = [
     pytest.mark.requires_hardware,
@@ -37,13 +36,7 @@ def test_target_versions_are_pinned():
     assert importlib.metadata.version("vllm-ascend") == "0.20.2rc1"
     assert importlib.metadata.version("triton-ascend") == "3.2.1"
     assert importlib.metadata.version("numpy") == "1.26.4"
-    home = atb_home()
-    version_file = home / "version.info"
-    assert version_file.is_file(), f"ATB version.info not found under {home}"
-    version = version_file.read_text()
-    match = re.search(r"Ascend-cann-atb\s*:\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?)", version)
-    assert match is not None, version
-    assert match.group(1).startswith("9.0"), f"NNAL/ATB 9.0.0 is required; found {match.group(1)}"
+    check_atb_version(atb_home())
 
 
 @pytest.mark.manual

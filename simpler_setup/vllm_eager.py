@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -83,15 +84,18 @@ def adapter_identity(runner: Path | str) -> dict[str, object]:
 def atb_home(candidates: list[Path] | None = None) -> Path:
     """Locate the NNAL/ATB installation whose version.info the tests check.
 
-    ``candidates`` overrides discovery for tests; when omitted, the caller's
-    ``ATB_ENV``/``ATB_HOME_PATH``/``ATB_HOME`` and the default install location
-    are used in that order.
+    An explicit ATB_ENV pins the installation. Without it, search the
+    caller's home paths and the default location. Tests can supply candidates.
     """
     if candidates is None:
         candidates = []
         atb_env = os.environ.get("ATB_ENV")
         if atb_env:
-            candidates.append(Path(atb_env).resolve().parent)
+            selected = Path(atb_env).resolve().parent
+            for home in (selected, selected / "latest"):
+                if (home / "version.info").is_file():
+                    return home
+            raise FileNotFoundError(f"ATB version.info not found for ATB_ENV={atb_env}")
         for name in ("ATB_HOME_PATH", "ATB_HOME"):
             value = os.environ.get(name)
             if value:
@@ -102,3 +106,12 @@ def atb_home(candidates: list[Path] | None = None) -> Path:
             if (candidate / "version.info").is_file():
                 return candidate
     return candidates[0]
+
+
+def check_atb_version(home: Path) -> None:
+    """Require the exact release used by the vLLM eager integration."""
+    version = (home / "version.info").read_text()
+    match = re.search(r"(?m)^[ \t]*Ascend-cann-atb[ \t]*:[ \t]*(\S+)", version)
+    if not match or match.group(1) != "9.0.0":
+        found = match.group(1) if match else "missing Ascend-cann-atb version"
+        raise ValueError(f"NNAL/ATB 9.0.0 is required; found {found} under {home}")

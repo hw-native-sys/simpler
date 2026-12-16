@@ -83,6 +83,41 @@ def test_atb_home_honours_the_environment_pointer(tmp_path, monkeypatch):
     assert vllm_eager.atb_home() == install
 
 
+def test_explicit_atb_env_cannot_borrow_another_installation(tmp_path, monkeypatch):
+    script = _write(tmp_path / "selected" / "set_env.sh")
+    other = tmp_path / "other"
+    _write(other / "version.info", "Ascend-cann-atb : 9.0.0\n")
+    monkeypatch.setenv("ATB_ENV", str(script))
+    monkeypatch.setenv("ATB_HOME_PATH", str(other))
+    with pytest.raises(FileNotFoundError, match="selected"):
+        vllm_eager.atb_home()
+
+
+@pytest.mark.parametrize("version", ["9.0.1", "9.01.0", "9.0", "9.0.0rc1"])
+def test_atb_version_must_match_the_exact_pin(tmp_path, version):
+    _write(tmp_path / "version.info", f"Ascend-cann-atb : {version}\n")
+    with pytest.raises(ValueError, match="9.0.0"):
+        vllm_eager.check_atb_version(tmp_path)
+
+
+def test_ci_discovers_top_level_atb_after_versioned_installations(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[3]
+    action = yaml.load((root / ".github/actions/setup-vllm-eager/action.yml").read_text(), Loader=yaml.BaseLoader)
+    step = next(step for step in action["runs"]["steps"] if step.get("id") == "toolchain")
+    script = step["run"].replace("${{ inputs.atb_env }}", "").replace("/usr/local/Ascend/nnal/atb", str(tmp_path))
+    _write(tmp_path / "simpler_setup/test_environments.py", "pass\n")
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    for install in (tmp_path, tmp_path / "9.0.0"):
+        env = _write(install / "set_env.sh", ":\n")
+        _write(install / "version.info", "Ascend-cann-atb : 9.0.0\n")
+        subprocess.run(["bash", "-ec", script], cwd=tmp_path, check=True)
+        assert output.read_text().splitlines()[-1] == f"atb_env={env}"
+        monkeypatch.setenv("ATB_ENV", str(env))
+        assert vllm_eager.atb_home() == install
+        vllm_eager.check_atb_version(install)
+
+
 def test_ci_install_exports_wheel_paths_to_the_device_task(tmp_path):
     root = Path(__file__).resolve().parents[3]
     action = yaml.load((root / ".github/actions/setup-vllm-eager/action.yml").read_text(), Loader=yaml.BaseLoader)
