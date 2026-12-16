@@ -43,10 +43,12 @@ Consolidating the two into one arch-neutral helper is a follow-up, and is noted 
 
 import contextlib
 import ctypes
+import os
 import shutil
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -62,16 +64,25 @@ from simpler.task_interface import (
 )
 from simpler.task_interface import ArgDirection as D
 from simpler.worker import (
+    _IDLE,
     _OFF_ENTRY_ACCEPTED,
+    _OFF_ENTRY_FRAME_CONSUMED_GENERATION,
+    _OFF_ENTRY_GENERATION,
     _OFF_ENTRY_STATE,
     _TASK_ACCEPTED,
+    _TASK_DONE,
+    _TASK_ENDED,
+    _TASK_FAILED,
     _TASK_LAUNCHED,
     _mailbox_load_i32,
+    _mailbox_load_u64,
     _read_run_entry_identity,
 )
 
 from simpler_setup import SceneTestCase, scene_test
 from simpler_setup.tools.strace_timing import parse_spans
+from tests.st.a2a3.tensormap_and_ringbuffer.dfx_joined_launch.notify import NativeNotifications, build_notify_helper
+from tests.st.a2a3.tensormap_and_ringbuffer.dfx_joined_launch.process import attach_cleanup_failure, run_isolated
 from tests.st.admission_probes import ReuseEvidence, fill_fifo, wait_for_first_release
 
 pytestmark = pytest.mark.manual(["a5"])
@@ -1104,8 +1115,42 @@ class TestA5EarlyEnqueueDiagnosticControl(_A5EarlyEnqueueBase):
         )
 
 
+class _GatedCapacityCase(_A5EarlyEnqueueBase):
+    @classmethod
+    def _compile_l3_callables(cls, platform):
+        if platform == "a5":
+            build_notify_helper()
+        return super()._compile_l3_callables(platform)
+
+    def _run_gated_capacity(self, worker, count, *, minimum_held, minimum_launched):
+        handle = type(self)._st_chip_handles["vector"]
+        target = worker._resolve_handle(handle, expected_namespace="LOCAL_CHIP").target  # noqa: SLF001
+        payload = ctypes.string_at(int(target.buffer_ptr()), int(target.buffer_size()))
+        library = build_notify_helper()
+        env = os.environ.copy()
+        env["LD_PRELOAD"] = os.pathsep.join(filter(None, (str(library), env.get("LD_PRELOAD"))))
+        # The fixture's Worker may serve further methods in this class. The isolated
+        # chip child owns the stream gates and uses the same device with its own negotiated grant.
+        with tempfile.TemporaryDirectory(prefix="simpler-a5-gated-capacity-") as root:
+            run_isolated(
+                _capacity_owner,
+                (
+                    type(self).__name__,
+                    payload,
+                    worker._config["device_ids"][0],  # noqa: SLF001
+                    root,
+                    str(library),
+                    count,
+                    minimum_held,
+                    minimum_launched,
+                ),
+                root,
+                environment=env,
+            )
+
+
 @scene_test(level=3, runtime="host_build_graph", automatic_admission=True)
-class TestA5ThreeRunCapacity(_A5EarlyEnqueueBase):
+class TestA5ThreeRunCapacity(_GatedCapacityCase):
     """A third run reaches the device while the first is executing."""
 
     CASES = [
@@ -1264,60 +1309,7 @@ class TestA5ThreeRunCapacity(_A5EarlyEnqueueBase):
         if st_platform != "a5":
             pytest.skip("a5 three-run capacity is gated to the a5 onboard host_build_graph route")
         self._require_three_sets(st_worker)
-        trace = _RunTrace(st_worker)
-        stop = threading.Event()
-        triples: list[frozenset] = []
-        with _frame_views(st_worker) as frames:
-            case_runs = _CaseRuns(frames)
-
-            def sample():
-                while not stop.is_set():
-                    snapshot = _coherent_snapshot(frames)
-                    case_runs.note(snapshot)
-                    if _all_distinct_runs_launched(snapshot, _THREE_FRAMES):
-                        keys = frozenset(_launched_run_keys(snapshot))
-                        if keys not in triples:
-                            triples.append(keys)
-                    time.sleep(0.001)
-
-            sampler = threading.Thread(target=sample, daemon=True)
-            sampler.start()
-            try:
-                with tempfile.TemporaryDirectory(prefix="simpler-a5-three-run-refill-") as output_prefix:
-                    handles: list = []
-                    buffers: list = []
-                    expectations: list = []
-                    try:
-                        for index in range(_REFILL_RUNS):
-                            group = []
-                            tensors = []
-                            for value in (float(index + 2), float(index + 3), 0.0):
-                                buffer, tensor = self._tensor_from_host_buffer(st_worker, value)
-                                buffers.append(buffer)
-                                group.append(buffer)
-                                tensors.append(tensor)
-                            a, b, out = tensors
-                            expectations.append((out, self._expected(a, b)))
-                            handles.append(
-                                self._submit_vector(st_worker, group, output_prefix, spin_iters=_REFILL_SPIN_ITERS)
-                            )
-                    finally:
-                        drain_failures = _drain_handles(handles, "a5 three-run refill")
-                    assert not drain_failures, f"a run of this case did not finish: {drain_failures}"
-                    _assert_results(expectations, trace, case_runs, "a5 three-run refill")
-            finally:
-                # The sampler reads the frame views, so it stops before they are released.
-                stop.set()
-                sampler.join(timeout=5.0)
-
-        assert triples, (
-            f"over {_REFILL_RUNS} consecutive runs no instant ever showed three different runs launched and "
-            f"accepted together above dispatch floor {case_runs.floor}, so the third set never carried a run"
-        )
-        assert len(triples) >= 2, (
-            f"only one distinct triple was ever seen ({[sorted(keys) for keys in triples]}), so the depth was "
-            f"reached once rather than refilled as runs retired"
-        )
+        self._run_gated_capacity(st_worker, _REFILL_RUNS, minimum_held=_THREE_FRAMES, minimum_launched=_THREE_FRAMES)
 
     @staticmethod
     def _link(value, control):
@@ -1804,9 +1796,6 @@ class TestA5ThreeRunCapacity(_A5EarlyEnqueueBase):
 
 #: Simultaneous launches this workload must demonstrate.
 _WIDE_SETS = 5
-#: How long the window is watched for the full width, after every submission is out. Bounded so a
-#: regression fails on the assertion rather than on the scene-test deadline.
-_WIDE_WINDOW_BUDGET_S = 60.0
 #: How long a stopped sampler is given to return. Exceeding it is a failure, not a timeout that is
 #: then ignored: the sampler takes no blocking call and checks its stop event every iteration.
 _OBSERVER_JOIN_BUDGET_S = 5.0
@@ -1815,7 +1804,7 @@ _OBSERVER_JOIN_BUDGET_S = 5.0
 _OBSERVER_READY_BUDGET_S = 10.0
 
 
-class _EntrySampler:
+class _CapacityObserver:
     """Background sampling of one endpoint's run-state entries, with a proved ownership boundary.
 
     The sampler reads integer addresses into the chip mailbox's shared memory, so it must be
@@ -1830,12 +1819,11 @@ class _EntrySampler:
     established rather than assumed from `Thread.start`. A sampler that raises carries its
     exception to the caller rather than losing it on a daemon thread.
 
-    Subclasses implement `observe(snapshot)`; the loop owns the cadence, and every path sleeps —
-    a tight loop on an unstable table spends the window competing with the thread publishing
-    into it.
+    The mailbox reader wakes the controller when launch identities or the current occupancy change.
     """
 
     def __init__(self, worker, entries, case_runs, chip_index=0):
+        self.evidence = ReuseEvidence(_negotiated_frame_count(worker))
         self._entries = entries
         self._case_runs = case_runs
         self._stop = threading.Event()
@@ -1845,27 +1833,76 @@ class _EntrySampler:
         assert shm_buf is not None
         self._mapping_hold = shm_buf[0:1]
         self._thread = threading.Thread(target=self._run, daemon=True)
-        self.samples = 0
-        self.incoherent = 0
+        self._changed = threading.Condition()
+        self._launched = set()
+        self._held_count = 0
+        self.widest_held = 0
+        self.widest = 0
+        self._slot_by_dispatch: dict[int, int] = {}
+        self.dispatches_by_slot: dict[int, list[int]] = {}
 
-    def observe(self, snapshot) -> None:
-        """Called once per sample with a coherent snapshot, or None when the read was unstable."""
-        raise NotImplementedError
+    def _observe(self, snapshot, held):
+        keys = _launched_run_keys(snapshot)
+        launched = None
+        if keys is not None:
+            assert len({slot for _, slot in keys}) == len(keys), f"launched runs share a pipeline slot: {sorted(keys)}"
+            launched = {dispatch for dispatch, _ in keys}
+            self.widest = max(self.widest, len(keys))
+            for dispatch_id, slot_id in keys:
+                previous_slot = self._slot_by_dispatch.setdefault(dispatch_id, slot_id)
+                assert previous_slot == slot_id, f"dispatch {dispatch_id} moved from slot {previous_slot} to {slot_id}"
+                seen = self.dispatches_by_slot.setdefault(slot_id, [])
+                if not seen or seen[-1] != dispatch_id:
+                    seen.append(dispatch_id)
+            self.evidence.observe(snapshot)
+        with self._changed:
+            held_count = len(held)
+            self.widest_held = max(self.widest_held, held_count)
+            if launched != self._launched or held_count != self._held_count:
+                self._launched = launched
+                self._held_count = held_count
+                self._changed.notify_all()
+
+    def _record_error(self, error):
+        with self._changed:
+            if self._error is None:
+                self._error = error
+            self._changed.notify_all()
+
+    def submission_finished(self, producer):
+        error = producer.exception()
+        if error is not None:
+            self._record_error(error)
+
+    def wait_window(self, minimum_held, *, dispatches, after=0):
+        def ready():
+            return self._error is not None or (
+                self._launched is not None
+                and dispatches <= self._launched
+                and min(self._launched) == min(dispatches)
+                and max(self._launched) > after
+                and self._held_count >= minimum_held
+            )
+
+        with self._changed:
+            assert self._changed.wait_for(ready, timeout=_EVIDENCE_BUDGET_S), (
+                f"expected launches {dispatches}, progress beyond {after} and {minimum_held} occupied slots; "
+                f"saw launches {self._launched} and occupancy {self._held_count}"
+            )
+            if self._error is not None:
+                raise self._error
+            return max(self._launched)
 
     def _run(self):
         try:
             while not self._stop.is_set():
-                snapshot = _coherent_snapshot(self._entries)
+                snapshot, held = _capacity_snapshot(self._entries)
                 self._case_runs.note(snapshot)
-                self.samples += 1
-                if snapshot is None:
-                    self.incoherent += 1
-                else:
-                    self.observe(snapshot)
+                self._observe(snapshot, held)
                 self._ready.set()
-                time.sleep(0.001)
+                self._stop.wait(0.001)
         except BaseException as error:  # noqa: BLE001 -- carried to the caller by __exit__
-            self._error = error
+            self._record_error(error)
             self._ready.set()
 
     def __enter__(self):
@@ -1895,88 +1932,136 @@ class _EntrySampler:
     def __exit__(self, exc_type, _exc, _tb):
         self._shutdown()
         if exc_type is None and self._error is not None:
-            raise AssertionError(f"the entry sampler failed while sampling: {self._error!r}")
+            raise self._error
         return False
 
 
-class _ReuseObserver(_EntrySampler):
-    def __init__(self, worker, entries, case_runs):
-        super().__init__(worker, entries, case_runs)
-        self.evidence = ReuseEvidence(worker._chip_run_resource_set_counts[0])  # noqa: SLF001
+def _capacity_owner(case_name, payload, device, directory, library, count, minimum_held, minimum_launched):
+    # A stable import also works when pytest collected the scene by filename.
+    from tests.st.a2a3.tensormap_and_ringbuffer.dfx_joined_launch.process import device_worker  # noqa: PLC0415
+    from tests.st.a5.host_build_graph.early_enqueue import test_early_enqueue as scene  # noqa: PLC0415
 
-    def observe(self, snapshot):
-        self.evidence.observe(snapshot)
+    cls = getattr(scene, case_name)
+    case = cls()
+    root = Path(directory)
+    options = dict(platform="a5", runtime="host_build_graph")
+    prefixes = [root / f"run-{i}" for i in range(count)]
+    gates = NativeNotifications(prefixes[: 2 if count > minimum_held else 1], library, gate_scheduler=True)
+    with (
+        gates.observe(capture_receipts=False),
+        device_worker(payload, device, root, options=options) as (worker, handle),
+    ):
+        cls._st_chip_handles = {
+            "vector": handle,
+            "vector_sig": cls.CALLABLE["callables"][0]["orchestration"]["signature"],
+        }
+        gates.pids = set(worker._chip_pids)  # noqa: SLF001
+        assert _negotiated_frame_count(worker) >= minimum_held
+        _exercise_capacity(case, worker, gates, prefixes, minimum_launched, minimum_held)
+        gates.close()
 
 
-class _WideWindowObserver(_EntrySampler):
-    """Watches for the widest instant of launched, accepted runs across a submission window.
+def _exercise_capacity(case, worker, gates, prefixes, minimum_launched, minimum_held):
+    count = len(prefixes)
+    buffers, expectations = [], []
+    for i in range(count):
+        group = [case._tensor_from_host_buffer(worker, v) for v in (float(i % 7 + 2), float(i % 5 + 3), 0.0)]
+        buffers.append([b for b, _ in group])
+        a, b, out = [t for _, t in group]
+        expectations.append((out, case._expected(a, b)))
 
-    Samples to its deadline rather than stopping at the first instant that shows nothing launched:
-    runs retire at different times, so a gap between one retiring and the next launching is an
-    ordinary part of the window and says nothing about whether the width was ever reached.
+    handles = []
 
-    `history` records the launched count at each transition. It is diagnostic context for a failure
-    — it shows whether any width was reached and how the window moved — and on its own it cannot
-    tell a product clamp from an observation that missed the instant: both can produce a history
-    whose maximum is below the target.
+    def submit():
+        for index, (group, prefix) in enumerate(zip(buffers, prefixes)):
+            if index == minimum_held:
+                # Reuse a retired slot even if the grant can fit every submission.
+                wait_for_first_release(worker, handles[0])
+            handles.append(case._submit_vector(worker, group, str(prefix)))
+
+    with _frame_views(worker) as frames:
+        runs = _CaseRuns(frames)
+        trace = _RunTrace(worker)
+        with _CapacityObserver(worker, frames, runs) as observer:
+            pool = ThreadPoolExecutor(max_workers=1)
+            producer = pool.submit(submit)
+            producer.add_done_callback(observer.submission_finished)
+            released = set()
+            frontier = 0
+            try:
+                for index, gate in enumerate(gates.gates.values()):
+                    try:
+                        gate.wait_entered(_EVIDENCE_BUDGET_S)
+                    except TimeoutError:
+                        if producer.done():
+                            # A failed submission can prevent the gate from arming.
+                            producer.result()
+                        raise
+                    dispatch = gate.entered["identity"][4]
+                    if index == 0:
+                        first_dispatch = dispatch
+                    else:
+                        assert dispatch == first_dispatch + index, "refill must retain the other initial launches"
+                    expected = set(range(dispatch, dispatch + minimum_launched))
+                    frontier = observer.wait_window(
+                        minimum_held if index == 0 else minimum_launched, dispatches=expected, after=frontier
+                    )
+                    gate.release()
+                    released.add(gate.token)
+            except BaseException as error:
+                for gate in gates.gates.values():
+                    if gate.token not in released:
+                        try:
+                            gate.release()
+                        except Exception as cleanup:
+                            attach_cleanup_failure(error, cleanup)
+                raise
+            finally:
+                # The isolated owner reclaims a blocked submitter on failure.
+                pool.shutdown(wait=False, cancel_futures=False)
+            producer.result()
+            assert len(handles) == count
+            failures = _drain_handles(handles, "a5 gated capacity")
+            assert not failures, failures
+        assert observer.widest <= observer.evidence.grant
+        if count == _REUSE_SUBMISSIONS:
+            observer.evidence.assert_refilled()
+        regressed = {slot: ids for slot, ids in observer.dispatches_by_slot.items() if ids != sorted(ids)}
+        assert not regressed, f"pipeline slot moved backwards: {regressed}"
+        _assert_results(expectations, trace, runs, "a5 gated capacity")
+
+
+def _capacity_snapshot(entries):
+    """Sample occupancy and launches across the same interval.
+
+    Only a live execution with a returned request frame counts as a held slot.
+    Check both words around the launch snapshot so reuse or frame handback
+    during the read cannot combine two different capacity windows.
     """
 
-    def __init__(self, worker, entries, case_runs, want, chip_index=0):
-        super().__init__(worker, entries, case_runs, chip_index)
-        self._want = want
-        self.together = None
-        self.widest = set()
-        self.history: list[int] = []
-        self._last = -1
+    def occupancy():
+        return [
+            (
+                _mailbox_load_u64(addr + _OFF_ENTRY_GENERATION),
+                _mailbox_load_u64(addr + _OFF_ENTRY_FRAME_CONSUMED_GENERATION),
+            )
+            for addr, _ in entries
+        ]
 
-    def observe(self, snapshot) -> None:
-        keys = _launched_run_keys(snapshot)
-        if keys is None:
-            self.incoherent += 1
-            return
-        if len(keys) != self._last:
-            self.history.append(len(keys))
-            self._last = len(keys)
-        if len(keys) > len(self.widest):
-            self.widest = set(keys)
-        if len(keys) >= self._want and self.together is None:
-            self.together = set(keys)
-
-    def report(self) -> str:
-        return (
-            f"widest instant {sorted(self.widest)} over {self.samples} samples "
-            f"({self.incoherent} incoherent); launched-count transitions {self.history}"
-        )
-
-
-def _submit_wide_window(case, worker, output_prefix, spin_iters, frames, handles, buffers):
-    """`_WIDE_SETS` runs with no wait between them, each with its own buffers and expectation.
-
-    ``handles`` and ``buffers`` belong to the caller and are appended to as each run is made, so a
-    submission that fails part way still leaves the caller holding every run already in flight and
-    the memory those runs are reading.
-    """
-    tensors = []
-    for index in range(_WIDE_SETS):
-        for value in (float(2 * index + 2), float(2 * index + 3), 0.0):
-            buffer, tensor = case._tensor_from_host_buffer(worker, value)  # noqa: SLF001 -- suite-local helper
-            buffers.append(buffer)
-            tensors.append(tensor)
-    expectations = []
-    for index in range(_WIDE_SETS):
-        group = buffers[index * 3 : index * 3 + 3]
-        a, b, out = tensors[index * 3 : index * 3 + 3]
-        expectations.append((out, case._expected(a, b)))  # noqa: SLF001 -- suite-local helper
-        handles.append(case._submit_vector(worker, group, output_prefix, spin_iters=spin_iters))  # noqa: SLF001
-        if index == 0:
-            # The first run has to be on the device before the rest are made, or every one could
-            # be admitted into an idle pipeline with nothing held open.
-            _wait_for_one_launched_frame(frames, 20.0)
-    return expectations
+    before = occupancy()
+    snapshot = _coherent_snapshot(entries)
+    if snapshot is None or before != occupancy():
+        return None, set()
+    held = {
+        identity[2]
+        for (generation, consumed), (identity, state, _) in zip(before, snapshot)
+        if generation % 2 == 1 and consumed and state not in (_IDLE, _TASK_ENDED, _TASK_DONE, _TASK_FAILED)
+    }
+    return snapshot, held
 
 
 @scene_test(level=3, runtime="host_build_graph", automatic_admission=True)
-class TestA5RunCapacityBeyondTheOldCeiling(_A5EarlyEnqueueBase):
+class TestA5RunCapacityBeyondTheOldCeiling(_GatedCapacityCase):
     """Five different runs are launched and accepted together, each with its own result."""
 
     CASES = [
@@ -2012,38 +2097,7 @@ class TestA5RunCapacityBeyondTheOldCeiling(_A5EarlyEnqueueBase):
         if st_platform != "a5":
             pytest.skip("this capacity case is gated to the a5 onboard host_build_graph route")
         self._require_wide_sets(st_worker)
-        trace = _RunTrace(st_worker)
-        with _frame_views(st_worker) as frames:
-            case_runs = _CaseRuns(frames)
-            with tempfile.TemporaryDirectory(prefix="simpler-a5-wide-capacity-") as output_prefix:
-                handles: list = []
-                buffers: list = []
-                expectations: list = []
-                observer = _WideWindowObserver(st_worker, frames, case_runs, _WIDE_SETS)
-                try:
-                    # Sampling spans the submission window rather than starting after it.
-                    with observer:
-                        expectations = _submit_wide_window(
-                            self, st_worker, output_prefix, _DEVICE_SPIN_ITERS, frames, handles, buffers
-                        )
-                        deadline = time.monotonic() + _WIDE_WINDOW_BUDGET_S
-                        while observer.together is None and time.monotonic() < deadline:
-                            time.sleep(0.001)
-                    together = observer.together
-                finally:
-                    # Before anything of this case's leaves scope, whatever the submission or the
-                    # observation did: a run still in flight owns its arguments and its output.
-                    drain_failures = _drain_handles(handles, "a5 wide-capacity window")
-                assert not drain_failures, f"a run of this case did not finish: {drain_failures}"
-                _assert_results(expectations, trace, case_runs, "a5 wide-capacity window")
-
-                assert together is not None, (
-                    f"{_WIDE_SETS} different runs were never observed launched and accepted at the same time, "
-                    f"so the capacity above the old three-set layout never carried runs"
-                )
-                assert len(together) == _WIDE_SETS, (
-                    f"fewer than {_WIDE_SETS} runs were named together: {sorted(together)}"
-                )
+        self._run_gated_capacity(st_worker, _WIDE_SETS, minimum_held=_WIDE_SETS, minimum_launched=_WIDE_SETS)
 
 
 _REUSE_SUBMISSIONS = 64
@@ -2231,7 +2285,7 @@ class TestA5WideDeviceResultChain(_A5EarlyEnqueueBase):
 
 
 @scene_test(level=3, runtime="host_build_graph", automatic_admission=True)
-class TestA5WorkedCapacityExample(_A5EarlyEnqueueBase):
+class TestA5WorkedCapacityExample(_GatedCapacityCase):
     """Sixty-four submissions exercise launch, execution order and slot generation reuse."""
 
     CASES = [
@@ -2259,42 +2313,4 @@ class TestA5WorkedCapacityExample(_A5EarlyEnqueueBase):
         """Verify every result and observe the sequence of leases on reused slots."""
         if st_platform != "a5":
             pytest.skip("the worked capacity example is gated to the a5 onboard host_build_graph route")
-        with _frame_views(st_worker) as entries:
-            case_runs = _CaseRuns(entries)
-
-            handles: list = []
-            buffers: list = []
-            expectations: list = []
-            # Sampling spans the whole body, and the scope is what proves the sampler stopped
-            # before the entry views it reads are released — on every path, including the
-            # readiness handshake failing and a submission raising. See `_EntrySampler`.
-            with _ReuseObserver(st_worker, entries, case_runs) as observer:
-                with tempfile.TemporaryDirectory(prefix="simpler-a5-hbg-worked-") as output_prefix:
-                    try:
-                        for index in range(_REUSE_SUBMISSIONS):
-                            if index == 8:
-                                # Exercise reuse even when the directory can name all 64 runs.
-                                wait_for_first_release(st_worker, handles[0])
-                            group = []
-                            tensors = []
-                            for value in (float(index % 7 + 2), float(index % 5 + 3), 0.0):
-                                buffer, tensor = self._tensor_from_host_buffer(st_worker, value)
-                                group.append(buffer)
-                                tensors.append(tensor)
-                            buffers.extend(group)
-                            expectations.append((tensors[2], self._expected(tensors[0], tensors[1])))
-                            handles.append(
-                                self._submit_vector(st_worker, group, output_prefix, spin_iters=_REFILL_SPIN_ITERS)
-                            )
-                    finally:
-                        # Every submitted run is drained before this case's buffers or its output
-                        # directory leave scope, whether the loop finished or a submission failed
-                        # part way. More than three are outstanding at this point, which is itself
-                        # part of what this case covers.
-                        drain_failures = _drain_handles(handles, "a5 worked capacity example")
-                    assert not drain_failures, f"a run of this case did not finish: {drain_failures}"
-                    for out, expected in expectations:
-                        torch.testing.assert_close(out, expected)
-
-        assert len(handles) == _REUSE_SUBMISSIONS, f"only {len(handles)} of {_REUSE_SUBMISSIONS} runs were submitted"
-        observer.evidence.assert_refilled()
+        self._run_gated_capacity(st_worker, _REUSE_SUBMISSIONS, minimum_held=8, minimum_launched=_WIDE_SETS)
