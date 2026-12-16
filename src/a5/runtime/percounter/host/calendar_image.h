@@ -28,6 +28,7 @@ struct SchedulerTaskMetadata;
 namespace simpler::percounter {
 
 struct CalendarPlan;
+struct CalendarCache;
 
 enum class CalendarGuardSource { TaskDone, RowDone };
 
@@ -62,7 +63,11 @@ bool read_calendar_claim_contract(
 struct RangeCalendarInput {
     const CalendarPhase *phase;
     std::shared_ptr<const CalendarPlan> plan;
-    bool sample;
+    bool sample{false};
+    // False for one-shot ephemeral plans and borrowed in-flight REUSE plans:
+    // may read existing live templates for this bind, but must not write back
+    // into phase_templates or admit full range_images.
+    bool cacheable{true};
     // Indexed by phase-local task. A set bit certifies that once all declared inputs are ready,
     // each block can run early, on any same-role worker, with no hidden effects or waits.
     const std::vector<bool> *movable_tasks{nullptr};
@@ -164,6 +169,12 @@ private:
 bool build_range_calendar(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
     uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks = nullptr
+);
+
+// Selected plans are immutable once published. Phase and Graph storage is borrowed only for this call.
+bool build_cached_range_calendar(
+    const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
+    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache
 );
 
 bool bind_range_calendar(

@@ -12,7 +12,6 @@
 #include "inner_kernel.h"
 #include "runtime_types.h"
 
-uint64_t get_aicore_report_epoch();
 #include "lane_loop.h"
 #include "backend/sdma/sdma_submission_guard.h"
 #include "calendar_cache.h"
@@ -25,14 +24,19 @@ uint64_t get_aicore_report_epoch();
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <thread>
 #include <type_traits>
 #include <vector>
+
+#include "../urma_queue_fixture.h"
 
 namespace {
 using namespace simpler::percounter;
@@ -199,6 +203,47 @@ TEST(CalendarProfileLayout, EachWorkerReservesOnlyTheSelectedTimingRecordAtTheCa
     }
 }
 
+TEST(CalendarProfileLayout, PlainWriterRequiresCapacityAndPreservesWaitObservation) {
+    PercounterProfileBuffer header{};
+    header.task_capacity = 1;
+    PercounterWindowTiming record{};
+    auto &row = record.row;
+    PercounterTaskEvent events[32]{};
+    uint32_t count = 0;
+    LaneConfig cfg{};
+    cfg.profile_level = 2;
+    cfg.profile_buffer = &header;
+    cfg.profile_task_count = &count;
+    cfg.task_records = &row.timing;
+    cfg.task_events = events;
+    cfg.task_event_capacity = 20;
+    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 1, 0));
+    header.task_capacity = 2;
+    cfg.task_event_capacity = 32;
+    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 2, 0));
+    cfg.task_event_capacity = 20;
+    ASSERT_TRUE(percounter_can_write_plain_l2(cfg, 1, 0));
+    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 1, SIMPLER_DFX_FLAG_SWIMLANE_RECORDED_WINDOW));
+    cfg.task_event_capacity = 19;
+    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 1, 0));
+    cfg.task_event_capacity = 20;
+    const auto entry = percounter_order_entry(17, 2, 3);
+    cfg.profile_row_begin = 10;
+    cfg.profile_wait = {
+        12, 18, static_cast<uint32_t>(PercounterWaitSource::PeriodicCounter) | (3U << WAIT_ROUNDS_SHIFT)
+    };
+    cfg.profile_completion_event = (42ULL << 2) | 3;
+    percounter_commit_plain_l2(cfg, entry, 21, 25, 40);
+    EXPECT_EQ(row.timing.entry, entry);
+    EXPECT_EQ(row.l2_row_begin, 10U);
+    EXPECT_EQ(row.wait.begin, 12U);
+    EXPECT_EQ(row.wait.ready, 18U);
+    EXPECT_EQ(row.wait.detail, cfg.profile_wait.detail);
+    EXPECT_EQ(row.completion_event, cfg.profile_completion_event);
+    EXPECT_EQ(count, 1U);
+    EXPECT_FALSE(percounter_can_write_plain_l2(cfg, 1, 0));
+}
+
 TEST(GraphCalendarCache, BucketKeysDistinguishGraphAndSchedulingShape) {
     HostGraphTemplate body{};
     body.tasks = {{1, 1, 1, false, false, false, {11, 0, 0}}, {2, 2, 2, true, true, false, {0, 12, 0}}};
@@ -213,6 +258,9 @@ TEST(GraphCalendarCache, BucketKeysDistinguishGraphAndSchedulingShape) {
     EXPECT_NE(reference, make_bucket_graph_calendar_key(5, 0, make_graph_calendar_signature(body, 3)));
 
     auto changed = body;
+    changed.tasks[1].phase_anchor = true;
+    EXPECT_NE(signature, make_graph_calendar_signature(changed, 4));
+    changed = body;
     changed.tasks[1].kernel_ids[1] = 13;
     EXPECT_NE(signature, make_graph_calendar_signature(changed, 4));
     changed = body;
@@ -244,6 +292,147 @@ TEST(GraphCalendarCache, InterruptedTrainingReleasesItsOwnKeyForRetry) {
     EXPECT_EQ(cache->training.count(key), 0U);
     EXPECT_EQ(cache->training.count(other_shape), 1U);
     EXPECT_TRUE(cache->training.emplace(key, plan).second);
+}
+
+TEST(GraphCalendarCache, BoundsOuterSignaturesWithMonotonicIdsAndEvictsPlacements) {
+    CalendarCache cache;
+    cache.outer_signatures.set_max_entries(4);
+    std::vector<uint64_t> ids;
+    for (uint64_t i = 0; i < 4; ++i) {
+        const uint64_t id = cache.intern_outer_signature({i});
+        ids.push_back(id);
+        cache.ordinary_phase_placements.insert_or_assign(id, {static_cast<uint32_t>(i)});
+    }
+    EXPECT_EQ(ids, (std::vector<uint64_t>{0, 1, 2, 3}));
+    // Touch key {0} so key {1} becomes the least recently used entry.
+    EXPECT_EQ(cache.intern_outer_signature({0}), 0U);
+    const uint64_t fifth = cache.intern_outer_signature({4});
+    EXPECT_EQ(fifth, 4U);
+    EXPECT_EQ(cache.outer_signatures.size(), 4U);
+    EXPECT_EQ(cache.outer_signatures.count({0}), 1U);
+    EXPECT_EQ(cache.outer_signatures.count({1}), 0U);
+    EXPECT_EQ(cache.ordinary_phase_placements.count(1), 0U);
+    EXPECT_EQ(cache.ordinary_phase_placements.count(0), 1U);
+    // Re-interning an evicted signature allocates a fresh ID rather than reusing an older one.
+    const uint64_t reinterned = cache.intern_outer_signature({1});
+    EXPECT_EQ(reinterned, 5U);
+    EXPECT_EQ(cache.outer_signatures.size(), 4U);
+    for (uint64_t i = 6; i < 500; ++i) {
+        const uint64_t id = cache.intern_outer_signature({i});
+        EXPECT_EQ(id, i);
+    }
+    EXPECT_EQ(cache.outer_signatures.size(), 4U);
+    EXPECT_LE(cache.ordinary_phase_placements.size(), CalendarCache::DEFAULT_MAX_ORDINARY_PLACEMENTS);
+}
+
+TEST(GraphCalendarCache, PartitionedPlanCacheIsolatesGraphBucketsFromOuterChurn) {
+    CalendarCache cache;
+    const auto plan = std::make_shared<const CalendarPlan>();
+    const CalendarKey bucket_key = make_bucket_graph_calendar_key(7, 99, {4, 1});
+    const CalendarKey graph_args_key{static_cast<uint64_t>(CalendarKeyKind::GRAPH_ARGS), 1, 2};
+    ASSERT_TRUE(cache.plans.try_emplace(bucket_key, SampledCalendar{plan, {}}).second);
+    ASSERT_TRUE(cache.plans.try_emplace(graph_args_key, SampledCalendar{plan, {}}).second);
+
+    const CalendarKey pinned_outer{static_cast<uint64_t>(CalendarKeyKind::OUTER), 0};
+    ASSERT_TRUE(cache.plans.try_emplace(pinned_outer, SampledCalendar{plan, {}}).second);
+    for (uint64_t i = 1; i <= CalendarPlanCache::DEFAULT_MAX_OUTER * 4; ++i) {
+        ASSERT_NE(cache.plans.find_and_touch(pinned_outer), nullptr);
+        const CalendarKey outer_key{static_cast<uint64_t>(CalendarKeyKind::OUTER), i};
+        ASSERT_TRUE(cache.plans.try_emplace(outer_key, SampledCalendar{plan, {}}).second);
+    }
+    EXPECT_EQ(cache.plans.size(CalendarKeyKind::OUTER), CalendarPlanCache::DEFAULT_MAX_OUTER);
+    EXPECT_EQ(cache.plans.count(pinned_outer), 1U);
+    EXPECT_EQ(cache.plans.count(bucket_key), 1U);
+    EXPECT_EQ(cache.plans.count(graph_args_key), 1U);
+    EXPECT_EQ(cache.plans.size(CalendarKeyKind::GRAPH_BUCKET), 1U);
+    EXPECT_EQ(cache.plans.size(CalendarKeyKind::GRAPH_ARGS), 1U);
+}
+
+TEST(GraphCalendarCache, BoundsCohortSamplesAndCollectivePlacementsUnderChurn) {
+    CalendarCache cache;
+    for (uint64_t i = 0; i < 300; ++i) {
+        const CalendarKey key{static_cast<uint64_t>(CalendarKeyKind::OUTER), i};
+        cache.cohort_samples.get_or_emplace(key).add(1, 1, {{10, 0}});
+        cache.ordinary_phase_placements.insert_or_assign(i, {1});
+        cache.collective_phase_placements.insert_or_assign({i, 1}, {1});
+    }
+    EXPECT_EQ(cache.cohort_samples.size(CalendarKeyKind::OUTER), CalendarCohortSampleCache::DEFAULT_MAX_OUTER);
+    EXPECT_EQ(cache.ordinary_phase_placements.size(), CalendarCache::DEFAULT_MAX_ORDINARY_PLACEMENTS);
+    EXPECT_EQ(cache.collective_phase_placements.size(), CalendarCache::DEFAULT_MAX_COLLECTIVE_PLACEMENTS);
+}
+
+TEST(GraphCalendarCache, ReadOnlySignatureLookupPreservesHotSignatureAndEvictionCleansOuterPlans) {
+    CalendarCache cache;
+    const auto plan = std::make_shared<const CalendarPlan>();
+    const CalendarKey hot_sig{100, 200};
+    const uint64_t hot_id = cache.intern_outer_signature(hot_sig);
+    const CalendarKey hot_plan_key{static_cast<uint64_t>(CalendarKeyKind::OUTER), hot_id, 1};
+    ASSERT_TRUE(cache.plans.try_emplace(hot_plan_key, SampledCalendar{plan, {}}).second);
+    cache.ordinary_phase_placements.insert_or_assign(hot_id, {0});
+    cache.collective_phase_placements.insert_or_assign({hot_id, 7}, {0});
+
+    // 256 one-shot read-only lookups (standalone prepare) must never evict hot_sig.
+    for (uint64_t i = 0; i < CalendarCache::DEFAULT_MAX_OUTER_SIGNATURES * 2; ++i) {
+        EXPECT_FALSE(cache.find_outer_signature({9000 + i}).has_value());
+    }
+    EXPECT_EQ(cache.outer_signatures.size(), 1U);
+    const auto found = cache.find_outer_signature(hot_sig);
+    ASSERT_TRUE(found.has_value());
+    EXPECT_EQ(*found, hot_id);
+    EXPECT_EQ(cache.plans.count(hot_plan_key), 1U);
+
+    // Feedback-enabled interning that evicts hot_sig must also reclaim its OUTER
+    // plan, ordinary placement, and collective placement so no orphaned plan remains.
+    for (uint64_t i = 0; i < CalendarCache::DEFAULT_MAX_OUTER_SIGNATURES; ++i) {
+        (void)cache.intern_outer_signature({5000 + i});
+    }
+    EXPECT_EQ(cache.outer_signatures.count(hot_sig), 0U);
+    EXPECT_EQ(cache.plans.count(hot_plan_key), 0U);
+    EXPECT_EQ(cache.ordinary_phase_placements.count(hot_id), 0U);
+    EXPECT_EQ(cache.collective_phase_placements.count({hot_id, 7}), 0U);
+}
+
+TEST(GraphCalendarCache, BoundedLruMapRollsBackListNodeOnIndexAllocationFailure) {
+    struct FaultState {
+        size_t calls{0};
+        size_t fail_on_call{0};
+    };
+    static FaultState *active_fault = nullptr;
+    struct FaultyHash {
+        size_t operator()(uint64_t key) const {
+            if (active_fault != nullptr && active_fault->fail_on_call != 0 &&
+                ++active_fault->calls == active_fault->fail_on_call) {
+                throw std::bad_alloc();
+            }
+            return std::hash<uint64_t>{}(key);
+        }
+    };
+
+    BoundedLruMap<uint64_t, int, FaultyHash> map(4);
+    ASSERT_TRUE(map.try_emplace(1, 10).second);
+    ASSERT_EQ(map.size(), 1U);
+
+    // Call 1 happens in find_and_touch(key); call 2 happens in index_.emplace(...)
+    // after entries_.emplace_front(...) has already inserted a list node.
+    FaultState fault{0, 2};
+    active_fault = &fault;
+    EXPECT_THROW((void)map.try_emplace(2, 20), std::bad_alloc);
+    active_fault = nullptr;
+
+    EXPECT_EQ(map.size(), 1U);
+    EXPECT_EQ(map.find(2), nullptr);
+    ASSERT_NE(map.find(1), nullptr);
+    EXPECT_EQ(*map.find(1), 10);
+
+    // Retrying after the transient failure succeeds without creating a duplicate node.
+    const auto [value, inserted] = map.try_emplace(2, 20);
+    EXPECT_TRUE(inserted);
+    ASSERT_NE(value, nullptr);
+    EXPECT_EQ(*value, 20);
+    EXPECT_EQ(map.size(), 2U);
+    EXPECT_FALSE(map.try_emplace(2, 99).second);
+    EXPECT_EQ(map.size(), 2U);
+    EXPECT_EQ(*map.find(2), 20);
 }
 
 TEST(CalendarSdma, SharesOneFreshGuardPerChannelGroupAcrossLanes) {
@@ -329,6 +518,303 @@ struct CalendarDeferTest : testing::Test {
     }
 };
 
+struct CalendarUrmaPollTest : CalendarDeferTest {
+    struct RunImage {
+        PercounterControl control{};
+        UrmaRunBinding binding{};
+    } image;
+    simpler::test::UrmaQueueFixture queues;
+    std::array<UrmaRowOwner, simpler::test::kRows> owners{};
+    std::array<PercounterAsyncCompletion, 7> registrations{};
+    std::array<DeferredCompletionEntry, 2> conditions{};
+    PercounterSsbufRegion cluster{};
+    LaneConfig follower{};
+    CalendarFollowerPoll<false, true> poll{};
+
+    CalendarUrmaPollTest() {
+        image.binding = {queues.addr(), queues.workspace_size(), reinterpret_cast<uint64_t>(owners.data()), 0, 4, 2, 2};
+        image.control.urma.offset = offsetof(RunImage, binding);
+        image.control.urma.count = 1;
+        image.control.image_bytes = sizeof(image);
+        producer.control = &image.control;
+        producer.async_entries = conditions.data();
+        producer.async_completions = registrations.data();
+        producer.async_completion_capacity = registrations.size();
+        producer.urma_sender_plus_one = 1;
+        follower = producer;
+        follower.cluster_lane = 2;
+        follower.bind_ssbuf(&cluster);
+    }
+
+    void register_urma(uint32_t row, bool with_counter = false) {
+        auto &entry = conditions[0];
+        entry.addr = (uint64_t{row} << 32) | 1U;
+        entry.expected_value = 1;
+        entry.engine = COMPLETION_ENGINE_URMA;
+        entry.completion_type = COMPLETION_TYPE_URMA_EVENT_HANDLE;
+        entry.backend_cookie = queues.addr();
+        conditions[1] = entries[0];
+        scratch.count = with_counter ? 2 : 1;
+        bool deferred = false;
+        ASSERT_TRUE(percounter_calendar_seal(producer, &extra, &sample, 0, false, &deferred));
+        ASSERT_TRUE(deferred);
+    }
+
+    CompletionPollState step() { return poll.step(follower, wait.read_cmd, wait.target, 1); }
+
+    void pending(uint32_t rounds) {
+        for (uint32_t i = 0; i < rounds; ++i)
+            ASSERT_EQ(step(), CompletionPollState::PENDING) << i;
+    }
+};
+
+TEST_F(CalendarUrmaPollTest, FollowerProbesItsClaimAheadOfSixForeignRecordsAndPublishesOnce) {
+    wait.target += 6;
+    for (uint32_t i = 0; i < 6; ++i) {
+        conditions[0] = entries[0];
+        seal(sample);
+        percounter_gm_store(registrations[i].calendar_defer_owner, uint64_t{2});
+    }
+    register_urma(4);
+    pending(CALENDAR_FOLLOWER_DONE_INTERVAL - 1);
+    EXPECT_EQ(registrations[6].calendar_defer_owner, 0U);
+    pending(1);
+    ASSERT_EQ(poll.fast.ref, 7U);
+    ASSERT_EQ(poll.cursor, 6U);
+    pending(CALENDAR_URMA_PROBE_INTERVAL - 1);
+    EXPECT_EQ(poll.cursor, 6U);
+    pending(1);
+    EXPECT_EQ(poll.cursor, 5U);
+    ASSERT_EQ(poll.fast.ref, 7U);
+    LaneConfig other = producer;
+    other.cluster_lane = 1;
+    signal = 1;
+    uint64_t other_cursor = 6;
+    for (uint32_t i = 0; i < 6; ++i)
+        ASSERT_TRUE(percounter_calendar_service_defer(other, 0, &other_cursor));
+    ASSERT_EQ(done, defer_bit | 6U);
+    queues.set_cqe(4, 0, true);
+    ASSERT_EQ(step(), CompletionPollState::READY);
+    EXPECT_EQ(registrations[6].pending_mask, 0U);
+    EXPECT_EQ(registrations[6].calendar_defer_owner, UINT64_MAX);
+    EXPECT_EQ(done, defer_bit | 7U);
+    EXPECT_EQ(image.control.async_settled, 7U);
+    ASSERT_TRUE(percounter_calendar_wait_list(follower, &wait, 1));
+    EXPECT_EQ(image.control.async_settled, 7U);
+}
+
+TEST_F(CalendarUrmaPollTest, BusyClaimDoesNotStarveALateGroupOrDisplaceTheRescanCursor) {
+    wait.target += 1;
+    register_urma(4);
+    pending(CALENDAR_FOLLOWER_DONE_INTERVAL);
+    ASSERT_EQ(poll.fast.ref, 1U);
+    ASSERT_EQ(poll.cursor, 0U);
+    queues.set_cqe(4, 0, true);
+    owners[4].value = UrmaRowOwner::inspecting;
+    register_urma(5);
+    pending(CALENDAR_URMA_PROBE_INTERVAL - 1);
+    EXPECT_EQ(registrations[1].calendar_defer_owner, 0U);
+    EXPECT_EQ(poll.fast.ref, 1U);
+    pending(1);
+    EXPECT_EQ(poll.cursor, 1U);
+    ASSERT_EQ(poll.fast.ref, 2U);
+    EXPECT_EQ(owners[4].value, UrmaRowOwner::inspecting);
+    EXPECT_EQ(done, defer_bit);
+    queues.set_cqe(5, 0, true);
+    pending(1);
+    EXPECT_EQ(done, defer_bit | 1U);
+    EXPECT_EQ(registrations[1].calendar_defer_owner, UINT64_MAX);
+    owners[4].value = 0;
+    for (uint32_t i = 0; i <= 2 * CALENDAR_FOLLOWER_DONE_INTERVAL && !(done & 2U); ++i)
+        ASSERT_NE(step(), CompletionPollState::FAILED);
+    EXPECT_EQ(done, defer_bit | 2U);
+    EXPECT_EQ(image.control.async_settled, 2U);
+}
+
+TEST_F(CalendarUrmaPollTest, TailDetectsAnOlderCompletionAfterTheCqeHasWrapped) {
+    register_urma(4);
+    pending(CALENDAR_FOLLOWER_DONE_INTERVAL);
+    ASSERT_EQ(poll.fast.ref, 1U);
+    queues.set_cqe(4, simpler::test::kDepth, true);
+    const auto tail = simpler::test::kDepth + 1;
+    queues.cq_tail[4] = queues.sq_tail[4] = queues.cq_doorbell[4] = tail;
+    pending(CALENDAR_URMA_PROBE_INTERVAL - 1);
+    EXPECT_EQ(done, defer_bit);
+    ASSERT_EQ(step(), CompletionPollState::READY);
+    EXPECT_EQ(queues.cq_tail[4], tail);
+    EXPECT_EQ(queues.sq_tail[4], tail);
+    EXPECT_EQ(queues.cq_doorbell[4], tail);
+    EXPECT_EQ(image.control.async_settled, 1U);
+}
+
+TEST_F(CalendarUrmaPollTest, ArmsOnlyTheRemainingUrmaConditionAndPropagatesItsError) {
+    register_urma(4, true);
+    pending(CALENDAR_FOLLOWER_DONE_INTERVAL);
+    EXPECT_EQ(poll.fast.ref, 0U);
+    EXPECT_EQ(registrations[0].pending_mask, 3U);
+    signal = 1;
+    pending(CALENDAR_FOLLOWER_DONE_INTERVAL);
+    ASSERT_EQ(poll.fast.ref, 1U);
+    EXPECT_EQ(registrations[0].pending_mask, 1U);
+    queues.set_cqe(4, 0, true, 1);
+    EXPECT_EQ(step(), CompletionPollState::FAILED);
+    EXPECT_EQ(poll.fast.ref, 0U);
+    EXPECT_EQ(image.control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::ASYNC_COMPLETION_INVALID));
+    EXPECT_EQ(owners[4].value, 0U);
+    EXPECT_EQ(queues.cq_tail[4], 0U);
+    EXPECT_EQ(done, defer_bit);
+    EXPECT_EQ(image.control.async_settled, 0U);
+}
+
+TEST_F(CalendarUrmaPollTest, PeerReleasePrecedesAnActiveProbe) {
+    register_urma(4);
+    pending(CALENDAR_FOLLOWER_DONE_INTERVAL);
+    ASSERT_NE(poll.fast.ref, 0U);
+    queues.set_cqe(4, 0, true, 1);
+    percounter_ssbuf_store_release(&cluster.mix.release[1], 1);
+    EXPECT_EQ(step(), CompletionPollState::READY);
+    EXPECT_EQ(image.control.lane_error, 0U);
+    EXPECT_EQ(image.control.async_settled, 0U);
+}
+
+#if defined(__linux__)
+// Step the simulated wait at SPIN_WAIT_HINT without racing the polling thread.
+static thread_local std::function<void()> on_calendar_yield;
+extern "C" int __real_sched_yield();
+extern "C" int __wrap_sched_yield() {
+    if (!on_calendar_yield) return __real_sched_yield();
+    on_calendar_yield();
+    return 0;
+}
+
+struct CalendarUrmaWaitTest : CalendarUrmaPollTest {
+    void TearDown() override { on_calendar_yield = {}; }
+
+    void complete_on_first_retry() {
+        wait.target += 6;
+        for (uint32_t i = 0; i < 6; ++i) {
+            conditions[0] = entries[0];
+            seal(sample);
+        }
+        signal = 1;
+        uint64_t cursor = 0;
+        for (uint32_t i = 0; i < 6; ++i)
+            ASSERT_TRUE(percounter_calendar_service_defer(producer, 0, &cursor));
+        ASSERT_EQ(done, defer_bit | 6U);
+        register_urma(4);
+        on_calendar_yield = [&] {
+            if (++retries == 1) queues.set_cqe(4, 0, true);
+            if (retries > 8) lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+        };
+    }
+
+    uint32_t retries{0};
+};
+
+TEST_F(CalendarUrmaWaitTest, ActiveProbeReturnsToTheLifecycleCheckWithoutPublishing) {
+    register_urma(4);
+    on_calendar_yield = [&] {
+        if (++retries == CALENDAR_FOLLOWER_DONE_INTERVAL) lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    };
+    EXPECT_FALSE(percounter_calendar_wait_cluster_input(
+        follower,
+        [&] {
+            return &wait;
+        },
+        1, 0
+    ));
+    EXPECT_EQ(registrations[0].calendar_defer_owner, percounter_calendar_owner_id(follower));
+    EXPECT_EQ(image.control.lane_error, 0U);
+    EXPECT_EQ(image.control.async_settled, 0U);
+    EXPECT_EQ(done, defer_bit);
+    EXPECT_EQ(owners[4].value, 0U);
+}
+
+TEST_F(CalendarUrmaWaitTest, DirectInputProbesBeforeRevisitingSixSettledRecords) {
+    ASSERT_NO_FATAL_FAILURE(complete_on_first_retry());
+    ASSERT_TRUE(percounter_calendar_wait_list(follower, &wait, 1));
+    EXPECT_EQ(retries, 1U);
+    EXPECT_EQ(image.control.async_settled, 7U);
+}
+
+TEST_F(CalendarUrmaWaitTest, ExitWaitProbesTheSecondInputIndependently) {
+    ASSERT_NO_FATAL_FAILURE(complete_on_first_retry());
+    second_input = 1;
+    struct Program {
+        CalendarRangeHeader header{};
+        CalendarWait inputs[2]{};
+    } program;
+    program.inputs[0] = {reinterpret_cast<uint64_t>(&second_input) | CALENDAR_WAIT_NOTIFY, 1};
+    program.inputs[1] = wait;
+    ASSERT_TRUE(percounter_calendar_wait_exit(
+        follower, reinterpret_cast<const uint8_t *>(&program), sizeof(program), offsetof(Program, inputs), 2
+    ));
+    EXPECT_EQ(retries, 1U);
+    EXPECT_EQ(image.control.async_settled, 7U);
+}
+
+TEST_F(CalendarUrmaWaitTest, WaveWaitProbesAfterThePhysicalBarrier) {
+    ASSERT_NO_FATAL_FAILURE(complete_on_first_retry());
+    bool saw_pending = false;
+    ASSERT_TRUE(percounter_calendar_wait_wave_defer(follower, &wait, saw_pending));
+    EXPECT_TRUE(saw_pending);
+    EXPECT_EQ(retries, 1U);
+    EXPECT_EQ(image.control.async_settled, 7U);
+}
+
+TEST_F(CalendarUrmaWaitTest, FusedHelperKeepsCheckingTheSharedThreshold) {
+    register_urma(4);
+    const uint64_t address = reinterpret_cast<uint64_t>(&done);
+    const uint64_t target = (uint64_t{2} << 32) | 2;
+    const CalendarWait inputs[]{{address | CALENDAR_WAIT_FUSED_FANIN, target}, {wait.read_cmd, wait.target + 1}};
+    on_calendar_yield = [&] {
+        if (++retries == 1) queues.set_cqe(4, 0, true);
+        if (retries == 2) {
+            EXPECT_EQ(done, defer_bit | 1U);
+            done += 1;
+        }
+        if (retries > 2) lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    };
+    ASSERT_TRUE(percounter_calendar_wait_fused_fanin(follower, inputs, address, target, 0, 1, 0, 0));
+    EXPECT_EQ(retries, 2U);
+    EXPECT_EQ(image.control.async_settled, 1U);
+}
+#endif
+
+TEST_F(CalendarUrmaPollTest, MultiConditionScanKeepsTheActiveProbe) {
+    wait.target += 1;
+    register_urma(4);
+    pending(CALENDAR_FOLLOWER_DONE_INTERVAL);
+    ASSERT_EQ(poll.fast.ref, 1U);
+    const auto address = poll.fast.urma.probe_address;
+    register_urma(5, true);
+    pending(CALENDAR_URMA_PROBE_INTERVAL);
+    ASSERT_EQ(registrations[1].pending_mask, 3U);
+    ASSERT_EQ(poll.fast.ref, 1U);
+    EXPECT_EQ(poll.fast.urma.probe_address, address);
+    queues.set_cqe(4, 0, true);
+    pending(1);
+    EXPECT_EQ(done, defer_bit | 1U);
+    EXPECT_EQ(queues.cq_tail[4], 1U);
+    EXPECT_EQ(queues.cq_tail[5], 0U);
+}
+
+TEST_F(CalendarUrmaPollTest, BusyProbeRetriesAsSoonAsTheRowIsFree) {
+    register_urma(4);
+    pending(CALENDAR_FOLLOWER_DONE_INTERVAL);
+    queues.set_cqe(4, 0, true);
+    owners[4].value = UrmaRowOwner::inspecting;
+    pending(1);
+    ASSERT_TRUE(poll.fast.row_busy);
+    pending(2);
+    EXPECT_TRUE(poll.fast.row_busy);
+    EXPECT_EQ(done, defer_bit);
+    owners[4].value = 0;
+    EXPECT_EQ(step(), CompletionPollState::READY);
+    EXPECT_FALSE(poll.fast.row_busy);
+    EXPECT_EQ(image.control.async_settled, 1U);
+}
+
 TEST(CalendarLifecycle, EarlyAndLateWorkersAcknowledgeOnlyTheirOwnRejectedExitAcrossWrap) {
     PercounterControl control{};
     alignas(32) uint32_t signal = 1;
@@ -349,11 +835,34 @@ TEST(CalendarLifecycle, EarlyAndLateWorkersAcknowledgeOnlyTheirOwnRejectedExitAc
     // With only a retained EXIT the worker waits for this launch's START.
     const uint32_t retained = signal;
     signal = 2;
+    uint32_t observed = retained;
     EXPECT_EQ(
-        percounter_wait_for_admission(&control, 1, &control.rejected_exit[1], signal, retained),
+        percounter_wait_for_admission(&control, 1, &control.rejected_exit[1], signal, retained, &observed),
         PercounterAdmission::Start
     );
+    EXPECT_EQ(observed, signal);
     EXPECT_EQ(control.lane_error, 0u);
+}
+
+TEST(CalendarLifecycle, RelayedStartRequiresALiveGlobalStart) {
+    PercounterControl control{};
+    constexpr uint32_t previous = 1;
+    const uint32_t inbox = 2;
+    alignas(32) uint32_t lifecycle = 3;
+    uint32_t admitted = 0;
+    auto poll = [&] {
+        return percounter_wait_for_admission(
+            &control, 1, &control.rejected_exit[1], lifecycle, previous, &admitted, &inbox
+        );
+    };
+    EXPECT_EQ(poll(), PercounterAdmission::Retire);
+    EXPECT_EQ(admitted, 0U);
+    EXPECT_EQ(control.rejected_exit[1], 0U);
+
+    lifecycle = inbox;
+    EXPECT_EQ(poll(), PercounterAdmission::Start);
+    EXPECT_EQ(admitted, inbox);
+    EXPECT_EQ(control.lane_error, 0U);
 }
 
 TEST(CalendarLifecycle, LateWorkerAcknowledgesRejectionWithoutCalendarControl) {
@@ -435,6 +944,88 @@ TEST_F(CalendarDeferTest, RegistrationSetsFlagWithoutReleasingTheTask) {
     EXPECT_EQ(done, defer_bit | 1);
     EXPECT_EQ(control.async_settled, 1U);
     EXPECT_GE(sample.defer_completion, sample.defer_register);
+}
+
+TEST(CalendarSync, WindowOnlySignalsTheNextWaitFreeBoundary) {
+    CalendarSyncState sync{2};
+    CalendarExecutionRow next{0, 1, 0, 0, 0, CALENDAR_EXEC_SYNC_ALL};
+    EXPECT_TRUE(sync.can_preissue(next));
+    next.flags = CALENDAR_EXEC_SYNC_ALL | CALENDAR_EXEC_SYNC_GRAPH_ENTRY;
+    EXPECT_FALSE(sync.can_preissue(next));
+    next.flags = CALENDAR_EXEC_SYNC_ALL;
+    next.wait_count = 1;
+    EXPECT_FALSE(sync.can_preissue(next));
+    next.wait_count = 0;
+    for (uint16_t flags : {CALENDAR_EXEC_CONTROL, CALENDAR_EXEC_PREDICATE, CALENDAR_EXEC_NEXT_SYNC_ALL}) {
+        next.flags = flags;
+        EXPECT_FALSE(sync.can_preissue(next));
+    }
+    next.flags = CALENDAR_EXEC_SYNC_ALL;
+    next.mix_delta = 2;
+    EXPECT_FALSE(sync.can_preissue(next));
+    sync.received = 1;
+    EXPECT_TRUE(sync.can_preissue(next));
+    next.mix_delta = 1;
+    EXPECT_FALSE(sync.can_preissue(next));
+    sync.received = 2;
+    next.mix_delta = 3;
+    EXPECT_FALSE(sync.can_preissue(next));
+}
+
+TEST(CalendarSync, SingleGraphCreditsAnIdleLaneWithoutAnyBoundaries) {
+    struct Image {
+        PercounterControl control;
+        CalendarRangeHeader calendar;
+        CalendarLane lanes[PLATFORM_CORES_PER_BLOCKDIM];
+        uint32_t graph_order;
+    } image{};
+    alignas(32) uint32_t progress = 0;
+    image.control.graph_invocation_count = 1;
+    constexpr auto offset = offsetof(Image, calendar);
+    image.calendar.worker_count = PLATFORM_CORES_PER_BLOCKDIM;
+    image.calendar.execution_bytes = sizeof(image) - offset;
+    image.calendar.lanes_offset = offsetof(Image, lanes) - offset;
+    image.calendar.graph_order_offset = offsetof(Image, graph_order) - offset;
+    image.calendar.initial_graph_invocation = 1;
+    image.calendar.progress_notify = reinterpret_cast<uint64_t>(&progress);
+    PercounterSsbufRegion cluster{};
+    LaneConfig cfg{};
+    cfg.control = &image.control;
+    cfg.cluster_count = 1;
+    cfg.aiv_per_cluster = PLATFORM_AIV_CORES_PER_BLOCKDIM;
+    cfg.bind_ssbuf(&cluster);
+    percounter_calendar_loop(cfg, offset, sizeof(image));
+    EXPECT_EQ(image.control.lane_error, 0U);
+    EXPECT_EQ(progress, 1U);
+}
+
+TEST_F(CalendarDeferTest, ControlRowConsumesPreissuedBoundaryWithoutAnotherCredit) {
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow rows[2];
+    } program{};
+    program.rows[0] = {0, 1, 0, 0, 0, CALENDAR_EXEC_SYNC_ALL | CALENDAR_EXEC_NEXT_SYNC_ALL};
+    program.rows[1] = {0, 2, 0, 0, 0, CALENDAR_EXEC_SYNC_ALL};
+    const CalendarLane lane{offsetof(Program, rows), 2, 0};
+    uint64_t arrivals[2]{};
+    CalendarSyncState sync{2};
+    sync.participants = 1;
+    sync.arrivals = arrivals;
+    sync.boundary_credit = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+    PercounterSsbufRegion cluster{};
+    producer.bind_ssbuf(&cluster);
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    ASSERT_TRUE(sync.can_preissue(program.rows[0]));
+    sync.issue(producer);
+    ASSERT_EQ(done, 1U);
+    ASSERT_TRUE((percounter_calendar_execute_lane<false, false, true>(
+        producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), lane, sync
+    )));
+    EXPECT_EQ(arrivals[0], 1U);
+    EXPECT_EQ(arrivals[1], 1U);
+    EXPECT_EQ(done, 2U);
+    EXPECT_EQ(sync.received, 2U);
+    EXPECT_FALSE(sync.issued);
 }
 
 TEST_F(CalendarDeferTest, SyncAllPublishesOnlyAfterDeferredCompletion) {
@@ -567,7 +1158,7 @@ TEST(CalendarCompletionGuards, DynamicSuccessorAddsAReadableCounterAlongsideTheP
     RangeCalendarImage original, dynamic;
     const std::vector<bool> movable{false, true, false};
     ASSERT_TRUE(build_range_calendar({{&phase, plan, false}}, {}, 3, clusters, &original));
-    ASSERT_TRUE(build_range_calendar({{&phase, plan, false, &movable}}, {}, 3, clusters, &dynamic));
+    ASSERT_TRUE(build_range_calendar({{&phase, plan, false, true, &movable}}, {}, 3, clusters, &dynamic));
     ASSERT_GT(original.barrier_count, 0U);
     EXPECT_EQ(original.completion.tasks[0].slot, UINT32_MAX);
     EXPECT_EQ(dynamic.barrier_count, original.barrier_count);
@@ -601,7 +1192,11 @@ TEST(CalendarCompletionGuards, PackedPoolsShareRemainingBlocksAcrossAllSameRoleW
     ASSERT_TRUE(build_static_calendar(phase.tasks, 2, {}, plan.get()));
     std::vector<bool> movable{true, true, true, false};
     RangeCalendarImage image;
-    ASSERT_TRUE(build_range_calendar({{&phase, plan, false, &movable}}, {}, 4, 2, &image));
+    ASSERT_TRUE(build_range_calendar({{&phase, plan, false, true, &movable}}, {}, 4, 2, &image));
+    RangeCalendarImage fixed;
+    ASSERT_TRUE(build_range_calendar({{&phase, plan, false}}, {}, 4, 2, &fixed));
+    const auto fixed_header = fixed.load<CalendarRangeHeader>(0);
+    size_t previously_batchable = 0;
     const auto header = image.load<CalendarRangeHeader>(0);
     std::array<std::vector<uint32_t>, 2> home, remote;
     std::array<uint32_t, 2> pool_offsets{};
@@ -613,6 +1208,17 @@ TEST(CalendarCompletionGuards, PackedPoolsShareRemainingBlocksAcrossAllSameRoleW
         pool_offsets[role] = range.helper_range_offset;
         for (uint32_t i = 0; i < range.row_count; ++i) {
             const auto offset = image.load<uint32_t>(range.claim_offsets_offset + i * sizeof(uint32_t));
+            const auto row = image.load<CalendarExecutionRow>(range.rows_offset + i * sizeof(CalendarExecutionRow));
+            const auto count = calendar_window_length(row);
+            ASSERT_LE(i + count, range.row_count);
+            for (uint32_t j = i; j < i + count; ++j)
+                EXPECT_EQ(image.load<uint32_t>(range.claim_offsets_offset + j * sizeof(uint32_t)), 0U);
+            if (offset) {
+                const auto original = fixed.load<CalendarLane>(fixed_header.lanes_offset + worker * sizeof(CalendarLane));
+                const auto before = fixed.load<CalendarExecutionRow>(original.rows_offset + i * sizeof(CalendarExecutionRow));
+                previously_batchable += percounter_window_row(before);
+                EXPECT_EQ(count, 0U);
+            }
             const auto task_id = percounter_order_task_id(plan->rows[plan->indices[worker] + i].entry);
             if (i == 0 || task_id >= 2) {
                 EXPECT_EQ(offset, 0U);
@@ -622,6 +1228,7 @@ TEST(CalendarCompletionGuards, PackedPoolsShareRemainingBlocksAcrossAllSameRoleW
             }
         }
     }
+    EXPECT_GT(previously_batchable, 0U);
     for (uint32_t role = 0; role < 2; ++role) {
         const auto pool = image.load<CalendarLane>(pool_offsets[role]);
         EXPECT_EQ(pool.row_count, role == 0 ? 2U : 3U);
@@ -654,7 +1261,7 @@ TEST(CalendarCompletionGuards, IdleWorkersRunDifferentTasksAndPublishDoneBeforeH
     ASSERT_TRUE(calendar_detail::pack(placement, phase.tasks, 4, plan.get()));
     const std::vector<bool> certified(4, true);
     RangeCalendarImage image;
-    ASSERT_TRUE(build_range_calendar({{&phase, plan, false, &certified}}, {}, 4, clusters, &image));
+    ASSERT_TRUE(build_range_calendar({{&phase, plan, false, true, &certified}}, {}, 4, clusters, &image));
     struct alignas(128) Tables {
         PercounterControl control{};
         PercounterCounter counters[4]{};
@@ -1141,7 +1748,7 @@ TEST(CalendarCompletionGuards, WholeMixBlockHasOneOwnerAndPublishesEveryRoleOnce
             ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, plan.get()));
             const std::vector<bool> movable{true, false};
             RangeCalendarImage image;
-            ASSERT_TRUE(build_range_calendar({{&phase, plan, false, &movable}}, {}, 2, clusters, &image));
+            ASSERT_TRUE(build_range_calendar({{&phase, plan, false, true, &movable}}, {}, 2, clusters, &image));
             ASSERT_EQ(image.claims.size(), 1U);
             const auto claim = image.claims.front();
             ASSERT_TRUE(claim.mix);
@@ -1291,7 +1898,7 @@ TEST(CalendarCompletionGuards, PureCohortAdmissionRequiresPartialWidthAndCertifi
     ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, plan.get()));
     const std::vector<bool> certified{true, true, true, true, true, false};
     RangeCalendarImage image;
-    ASSERT_TRUE(build_range_calendar({{&phase, plan, false, &certified}}, {}, 6, clusters, &image));
+    ASSERT_TRUE(build_range_calendar({{&phase, plan, false, true, &certified}}, {}, 6, clusters, &image));
     ASSERT_EQ(image.claims.size(), 6U);
     for (const auto &claim : image.claims) {
         EXPECT_NE(claim.cohort, 0U);
@@ -1389,7 +1996,7 @@ TEST(CalendarCompletionGuards, MixedCohortPoolOnlyContainsCertifiedPartialGroups
             ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, plan.get()));
             const std::vector<bool> movable{certify, true, false};
             RangeCalendarImage image;
-            ASSERT_TRUE(build_range_calendar({{&phase, plan, false, &movable}}, {}, 3, clusters, &image));
+            ASSERT_TRUE(build_range_calendar({{&phase, plan, false, true, &movable}}, {}, 3, clusters, &image));
             ASSERT_EQ(image.claims.size(), certify ? 4U : 0U);
             const auto header = image.load<CalendarRangeHeader>(0);
             for (uint32_t worker = 0; worker < clusters * 3; ++worker) {
@@ -1460,7 +2067,7 @@ TEST(CalendarCompletionGuards, PartialPureCohortWithdrawsOrExecutesWholeGroup) {
             ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, plan.get()));
             const std::vector<bool> movable{true, true, false};
             RangeCalendarImage image;
-            ASSERT_TRUE(build_range_calendar({{&phase, plan, false, &movable}}, {}, 3, clusters, &image));
+            ASSERT_TRUE(build_range_calendar({{&phase, plan, false, true, &movable}}, {}, 3, clusters, &image));
             ASSERT_EQ(image.claims.size(), 4U);
             const auto header = image.load<CalendarRangeHeader>(0);
             struct alignas(128) Tables {
@@ -2309,6 +2916,189 @@ TEST_F(CalendarDeferTest, PlainMixUsesPerLaneOrdinalsForArrivalsAndRelease) {
     EXPECT_EQ(percounter_ssbuf_load_field(&cluster.mix.release[0]), base + 2);
     EXPECT_TRUE(run(1));
     EXPECT_TRUE(run(2));
+}
+
+struct GraphGateWorkerGuard {
+    uint64_t *ready_state;
+    uint32_t *lifecycle_word;
+    std::thread &thread;
+    ~GraphGateWorkerGuard() {
+        if (thread.joinable()) {
+            percounter_gm_store(*ready_state, PERCOUNTER_GRAPH_READY_FAILED);
+            __atomic_store_n(lifecycle_word, AICORE_LIFECYCLE_EXIT_BIT, __ATOMIC_RELEASE);
+            thread.join();
+        }
+    }
+};
+
+struct GraphGateStateImage {
+    PercounterControl control{};
+    PercounterGraphPrepare prepare{};
+    explicit GraphGateStateImage(uint64_t invocations) {
+        control.graph_invocation_count = invocations;
+        control.graph_prepare_offset = offsetof(GraphGateStateImage, prepare);
+        control.image_bytes = sizeof(GraphGateStateImage);
+    }
+    LaneConfig bind_lane(const LaneConfig &base, PercounterSsbufRegion &ssbuf, int32_t cluster, uint32_t replica = 0) {
+        LaneConfig cfg = base;
+        cfg.control = &control;
+        cfg.cluster_index = cluster;
+        cfg.dispatch_replica = replica;
+        cfg.graph_ready_state = &prepare.cluster_ready[cluster].state;
+        cfg.bind_ssbuf(&ssbuf);
+        return cfg;
+    }
+};
+
+inline bool wait_for_unready_gate(uint64_t &waits) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (percounter_gm_read(waits) == 0U && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    return percounter_gm_read(waits) >= 1U;
+}
+
+TEST_F(CalendarDeferTest, GraphEntrySyncAllWaitsForLocalClusterSectorAndLateReplica) {
+    for (const bool second_graph_replica : {false, true}) {
+        GraphGateStateImage state{second_graph_replica ? 2U : 1U};
+        struct Program {
+            CalendarRangeHeader header;
+            alignas(128) CalendarExecutionRow rows[3];
+            alignas(128) CalendarDispatchLine replicas[CALENDAR_DISPATCH_REPLICAS];
+            CalendarExecutionExtra extra;
+        } program{};
+
+        DispatchPayload first_args{}, second_args{};
+        second_args.args[0] = 41;
+        const PercounterKernelFunc add_one = [](int64_t *values) {
+            values[0] += 1;
+        };
+        const uint32_t replica = second_graph_replica ? 2U : 0U;
+        const int32_t cluster = second_graph_replica ? 0 : 2;
+        const uint64_t target_step = second_graph_replica ? 2U : 1U;
+        constexpr uint32_t first_off = offsetof(Program, replicas);
+        program.replicas[replica].records[0].kernel_entry = reinterpret_cast<uint64_t>(add_one);
+        program.replicas[replica].records[0].args_address = reinterpret_cast<uint64_t>(&first_args);
+        program.replicas[replica].records[0].extra_offset = program.replicas[replica].records[1].extra_offset =
+            offsetof(Program, extra);
+        program.rows[0] = {first_off, 0, 0, 1, 0, CALENDAR_EXEC_NEXT_SYNC_ALL};
+        program.rows[1] = {0, 1, 0,
+                           0, 0, static_cast<uint16_t>(CALENDAR_EXEC_SYNC_ALL | CALENDAR_EXEC_SYNC_GRAPH_ENTRY)};
+        program.rows[2] = {
+            first_off + static_cast<uint32_t>(sizeof(CalendarDispatch)),
+            0,
+            0,
+            1,
+            0,
+            static_cast<uint16_t>(second_graph_replica ? 0U : CALENDAR_EXEC_SYNC_START)
+        };
+        state.prepare.cluster_ready[1].state = uint64_t{1} << PERCOUNTER_GRAPH_READY_STEP_SHIFT;
+        if (second_graph_replica) {
+            state.prepare.cluster_ready[0].state = uint64_t{1} << PERCOUNTER_GRAPH_READY_STEP_SHIFT;
+        }
+
+        lifecycle = 0;
+        PercounterSsbufRegion ssbuf{};
+        const auto cfg = state.bind_lane(producer, ssbuf, cluster, replica);
+        CalendarLane lane{};
+        lane.rows_offset = offsetof(Program, rows);
+        lane.row_count = lane.business_end = 3;
+        if (second_graph_replica) {
+            lane.flags = CALENDAR_LANE_PLAIN_CALLS;
+            lane.dispatch_replica_stride = sizeof(CalendarDispatchLine);
+        }
+        uint64_t arrivals = 2;
+        uint64_t waits = 0;
+        bool finished = false;
+        std::thread worker([&] {
+            CalendarSyncState boundaries{1};
+            boundaries.graphs_entered = second_graph_replica ? 1U : 0U;
+            boundaries.participants = 3;
+            boundaries.arrivals = &arrivals;
+            boundaries.graph_ready_waits = &waits;
+            finished = percounter_calendar_execute_lane<false, false, true>(
+                cfg, reinterpret_cast<const uint8_t *>(&program), sizeof(program), lane, boundaries
+            );
+        });
+        GraphGateWorkerGuard cleanup{&state.prepare.cluster_ready[cluster].state, &lifecycle, worker};
+
+        ASSERT_TRUE(wait_for_unready_gate(waits));
+        EXPECT_EQ(first_args.args[0], 1);
+        EXPECT_EQ(percounter_gm_read(arrivals), 2U);
+        EXPECT_EQ(second_args.args[0], 41);
+
+        program.replicas[replica].records[1].kernel_entry = reinterpret_cast<uint64_t>(add_one);
+        program.replicas[replica].records[1].args_address = reinterpret_cast<uint64_t>(&second_args);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        percounter_gm_store(
+            state.prepare.cluster_ready[cluster].state, target_step << PERCOUNTER_GRAPH_READY_STEP_SHIFT
+        );
+
+        worker.join();
+        EXPECT_TRUE(finished);
+        EXPECT_EQ(state.control.lane_error, 0U);
+        EXPECT_EQ(percounter_gm_read(arrivals), 3U);
+        EXPECT_EQ(second_args.args[0], 42);
+    }
+}
+
+TEST_F(CalendarDeferTest, GraphPrepareFailureAndPredecessorAbortStopWaitingLanesWithoutSyncAll) {
+    for (const bool wait_then_abort : {false, true}) {
+        GraphGateStateImage state{2};
+        struct Program {
+            CalendarRangeHeader header;
+            CalendarExecutionRow rows[2];
+            CalendarDispatch dispatch;
+            CalendarExecutionExtra extra;
+        } program{};
+
+        DispatchPayload args{};
+        const PercounterKernelFunc kernel = [](int64_t *values) {
+            values[0] += 7;
+        };
+        program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
+        program.dispatch.args_address = reinterpret_cast<uint64_t>(&args);
+        program.dispatch.extra_offset = offsetof(Program, extra);
+        program.rows[0] = {offsetof(Program, dispatch), 0, 0, 1, 0, CALENDAR_EXEC_NEXT_SYNC_ALL};
+        program.rows[1] = {0, 1, 0,
+                           0, 0, static_cast<uint16_t>(CALENDAR_EXEC_SYNC_ALL | CALENDAR_EXEC_SYNC_GRAPH_ENTRY)};
+
+        const uint64_t ready_step1 = uint64_t{1} << PERCOUNTER_GRAPH_READY_STEP_SHIFT;
+        state.prepare.cluster_ready[0].state =
+            wait_then_abort ? ready_step1 : (ready_step1 | PERCOUNTER_GRAPH_READY_FAILED);
+
+        PercounterSsbufRegion cluster{};
+        const auto cfg = state.bind_lane(producer, cluster, /*cluster=*/0);
+        const CalendarLane lane{offsetof(Program, rows), 2, 2, 0, 0, 0, 0};
+        uint64_t arrival = 2;
+        uint64_t waits = 0;
+        done = 0;
+        bool finished = true;
+        std::thread worker([&] {
+            CalendarSyncState boundaries{1};
+            boundaries.graphs_entered = 1;
+            boundaries.boundary_credit = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+            boundaries.participants = 3;
+            boundaries.arrivals = &arrival;
+            boundaries.graph_ready_waits = &waits;
+            finished = percounter_calendar_execute_lane<false, false, true>(
+                cfg, reinterpret_cast<const uint8_t *>(&program), sizeof(program), lane, boundaries
+            );
+        });
+        GraphGateWorkerGuard cleanup{&state.prepare.cluster_ready[0].state, &lifecycle, worker};
+
+        if (wait_then_abort) {
+            ASSERT_TRUE(wait_for_unready_gate(waits));
+            ASSERT_EQ(lifecycle, 0U);
+            percounter_gm_store(state.prepare.cluster_ready[0].state, ready_step1 | PERCOUNTER_GRAPH_READY_FAILED);
+        }
+        worker.join();
+        EXPECT_FALSE(finished);
+        EXPECT_EQ(lifecycle, 0U);
+        EXPECT_EQ(state.control.lane_error, 0U);
+        EXPECT_EQ(args.args[0], 7);
+        EXPECT_EQ(done, 0U);
+        EXPECT_EQ(percounter_gm_read(arrival), 2U);
+    }
 }
 
 TEST_F(CalendarDeferTest, SharedInputUsesTheOwnerOrdinalInContinuousPhases) {
