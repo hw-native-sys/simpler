@@ -1134,7 +1134,10 @@ int simpler_prepare_run_with_calendar_selection(
 /** Prepare a Kernel run for caller-owned submission. Reject writable HOST controls
  * before orchestration; on A5 onboard host_build_graph, return
  * PTO_RUNTIME_ERR_UNSUPPORTED before acquiring any queue claim when scalar arguments
- * match an URMA context published by this worker. The caller keeps the original handle,
+ * match an URMA context published by this worker. Eligible A5 HBG images are
+ * uploaded once on a private stream. Prepare waits for that upload and reports
+ * any error before returning a usable handle. This applies both before and
+ * during recording and to eager submissions. The caller keeps the original handle,
  * stream and device tensors through the final execution and retries finalization on
  * cleanup failure. */
 int simpler_prepare_caller_run(
@@ -1476,8 +1479,9 @@ int get_teardown_report(DeviceContextHandle ctx, void *out, size_t out_bytes);
  * above. Caller-owned runs use simpler_prepare_caller_run and
  * simpler_submit_run_on_stream for ordinary submission and graph recording.
  * Its caller edges order the whole operator on the explicitly supplied stream.
- * No borrowed path resets or synchronizes the whole device. Cold-path bring-up
- * and registration synchronize a context-owned stream; partial enqueue cleanup
+ * No borrowed path resets or synchronizes the whole device. Cold-path bring-up,
+ * registration and private storage initialization may wait on a context-owned
+ * stream. Partial enqueue cleanup
  * may synchronize the bound caller and private streams to prove references are
  * consumed. The caller retains a recorded run through all model uses before
  * finalization. The legacy simpler_kernel_mode_launch entry is unsupported.
@@ -1558,10 +1562,10 @@ int simpler_kernel_mode_supported(DeviceContextHandle ctx);
  * kernel-mode guards on the platform's device/ACL lifecycle.
  *
  * Takes no device ownership: no device reset and no ACL init/finalize. Creates
- * only context-owned persistent handles used by asynchronous preparation and
- * launch. Cold-path bring-up may synchronize a context-owned stream — the AICPU
- * init handshake does — but never a caller stream and never the device; the
- * launch path synchronizes nothing at all. `config` is read here for the
+ * only context-owned persistent handles used by preparation and launch.
+ * Bring-up and preparation can wait on the private initialization stream.
+ * Neither waits on a caller stream or the device. Normal launch remains
+ * asynchronous. `config` is read here for the
  * runtime's admission check only. Each simpler_prepare_run() copies its own
  * config and resolves that invocation's shape, binding and diagnostics.
  * `context_generation` is a nonzero host-process-unique identity minted by the

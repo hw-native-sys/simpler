@@ -2490,7 +2490,7 @@ int DeviceRunnerBase::prepare_spare_submission_storage(void *control_stream) {
         if constexpr (PLATFORM_BATCH_SPARE_WORKER_CLEARS) {
             const int rc = aclrtMemsetAsync(args.shared_state, bytes, 0, bytes, control_stream);
             if (rc != 0) return rc;
-            args.worker_initialization_pending = true;
+            args.private_initialization_pending = true;
         } else {
             const int rc = aclrtMemset(args.shared_state, bytes, 0, bytes);
             if (rc != 0) return rc;
@@ -2502,7 +2502,7 @@ int DeviceRunnerBase::prepare_spare_submission_storage(void *control_stream) {
         const int rc = aclrtSynchronizeStreamWithTimeout(control_stream, timeout_config_.stream_sync_timeout_ms);
         if (rc != 0) return rc;
         for (auto &storage : spare_submission_storage_) {
-            storage->args.worker_initialization_pending = false;
+            storage->args.private_initialization_pending = false;
             storage->args.workers_initialized = true;
         }
     }
@@ -4785,12 +4785,28 @@ int DeviceRunnerBase::retain_prepared_run_resources(
     return 0;
 }
 
-int DeviceRunnerBase::prepare_caller_diagnostics(PreparedExecution &prepared) {
+int DeviceRunnerBase::prepare_caller_resources(PreparedExecution &prepared) {
     if (!caller_diagnostics_supported(prepared)) return PTO_RUNTIME_ERR_UNSUPPORTED;
     int rc = prepare_submission_resources(prepared);
     if (rc != 0) return rc;
     // Another independent prepare may bind the same TMR arena before this run submits.
     prebuilt_runtime_arena_cache_.invalidate();
+    // The caller can start recording after prepare. Finish the private copy
+    // before returning the handle, without binding or inspecting a caller stream.
+    if constexpr (PLATFORM_SUPPORTS_HBG_DEVICE_SNAPSHOT) {
+        if (prepared.kernel_args.has_execution_image()) {
+            rc = prepared.kernel_args.prepare_device_snapshot(
+                [this](void *target, const void *source, size_t bytes, bool &pending) -> int {
+                    auto stream = kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu);
+                    if (!stream) return PTO_RUNTIME_ERR_INVALID_STATE;
+                    return initialize_private_storage(
+                        stream, target, source, bytes, timeout_config_.stream_sync_timeout_ms, pending
+                    );
+                }
+            );
+            if (rc != 0) return rc;
+        }
+    }
     const uint32_t features = prepared.dfx.device_features(!dep_gen_host_graph_active());
     if (features == 0) return 0;
     // Validate the caller's prefix before opening any collector window. The
@@ -5125,11 +5141,10 @@ int DeviceRunnerBase::prepare_run_storage(uint32_t slot, bool caller_owned) {
         backing = current;
     }
     auto &args = backing->args;
-    if (!execution_mode_latch().is_kernel() || args.workers_initialized) return 0;
-    // Eager prepare is outside recording. Its normal argument reservation can
-    // initialize cold storage without synchronizing a predecessor's stream.
-    // A pending private clear must finish before another write to that storage.
-    if (!caller_owned && !args.worker_initialization_pending) return 0;
+    if (!execution_mode_latch().is_kernel()) return 0;
+    // Eager reservation initializes cold workers. A pending private clear or
+    // snapshot upload must finish before either path can reuse the storage.
+    if (!args.private_initialization_pending && (args.workers_initialized || !caller_owned)) return 0;
     if (args.shared_state == nullptr) {
         args.shared_state = static_cast<RuntimeSharedState *>(mem_alloc_.alloc(sizeof(RuntimeSharedState)));
         if (args.shared_state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
@@ -5139,20 +5154,20 @@ int DeviceRunnerBase::prepare_run_storage(uint32_t slot, bool caller_owned) {
     // every preallocated generation. Runtime constructors zero the workers array
     // on all backends. Its reports belong to the cores after initialization.
     auto stream = kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu);
-    const int rc = initialize_private_workers(
-        stream, args.shared_state, sizeof(RuntimeSharedState::workers), timeout_config_.stream_sync_timeout_ms,
-        args.worker_initialization_pending
+    const int rc = initialize_private_storage(
+        stream, args.shared_state, nullptr, sizeof(RuntimeSharedState::workers), timeout_config_.stream_sync_timeout_ms,
+        args.private_initialization_pending
     );
     if (rc == 0) args.workers_initialized = true;
     return rc;
 }
 
 int DeviceRunnerBase::release_submission_storage(PreparedSubmissionStorage &storage, bool abandon) {
-    if (!abandon && storage.args.worker_initialization_pending) {
-        const int rc = initialize_private_workers(
-            kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu), storage.args.shared_state,
+    if (!abandon && storage.args.private_initialization_pending) {
+        const int rc = initialize_private_storage(
+            kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu), storage.args.shared_state, nullptr,
             sizeof(RuntimeSharedState::workers), timeout_config_.stream_sync_timeout_ms,
-            storage.args.worker_initialization_pending
+            storage.args.private_initialization_pending
         );
         if (rc != 0) return rc;
     }

@@ -68,7 +68,12 @@ extern "C" rtError_t
 rtMemcpyAsync(void *dst, uint64_t capacity, const void *src, uint64_t bytes, rtMemcpyKind_t kind, rtStream_t) {
     ++rts.copies;
     rts.last_copy_bytes = bytes;
-    EXPECT_EQ(kind, RT_MEMCPY_HOST_TO_DEVICE);
+    if (kind == RT_MEMCPY_DEVICE_TO_DEVICE) {
+        EXPECT_TRUE(rts.recording);
+        rts.device_copies.push_back({dst, src, bytes});
+    } else {
+        EXPECT_EQ(kind, RT_MEMCPY_HOST_TO_DEVICE);
+    }
     EXPECT_EQ(capacity, bytes);
     if (rts.copy_rc != 0) {
         if (rts.partial_bytes_before_failure > 0) {

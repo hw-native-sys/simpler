@@ -233,19 +233,20 @@ Thread X:   overlap checks : XXX, hits=XXX (XX.X%)
 
 ## Prepare-Path Timing: One Pool, Three Views
 
-`host_build_graph` times its prepare path — the `chip.run.bind` stage's
-segments, and the host orchestrator's submit-level operations inside it. One
+`host_build_graph` times the segments of `chip.run.bind`, the host orchestrator's
+submit-level operations and image staging in `chip.run.publish_image`. One
 recorder feeds three views, and three independent switches decide which of them
 appear.
 
 ### What is recorded
 
-Twenty-one kinds, all on the host monotonic clock the `[STRACE]` host spans use,
+The 21 current kinds use the same host monotonic clock as `[STRACE]` host spans,
 so records and spans read against each other with no alignment step.
 
 | Group | Kinds |
 | ----- | ----- |
-| Bind segments (one interval each, inside the stage) | `args`, `arena_build`, `static_arena`, `gm_heap`, `shared_mem`, `runtime_init`, `host_orch`, `graph_pack`, `arena_h2d`, `host_view_close` |
+| Inside `chip.run.bind` | `args`, `arena_build`, `static_arena`, `gm_heap`, `shared_mem`, `runtime_init`, `host_orch`, `graph_pack`, `host_view_close` |
+| Inside `chip.run.publish_image` | `image_stage` |
 | Orchestrator operations (inside `host_orch`) | `submit_task`, `alloc_tensors`, `record_sub_task`, `graph_submit`, `build_graph_image`, `graph_begin`, `recording_wait`, `graph_commit`, `submit_admit`, `record_handoff`, `generated_args` |
 
 Three of the orchestrator kinds end with a task submitted — `submit_task`,
@@ -327,7 +328,7 @@ python -m pytest <case> --platform <platform> --device 0 --enable-chip-swimlane 
   `SIMPLER_HBG_BIND_BREAKDOWN_ENABLE`. Two shapes, because a segment and a cost
   share are different things: one `[STRACE]` span named
   `chip.run.bind.<segment>` per segment, carrying `ts` / `dur` / `<attrs>` at
-  depth 2 inside the `chip.run.bind` span; and one `host-orch phase=<p>
+  depth 2 under the spans listed above, and one `host-orch phase=<p>
   total_ns=<n> count=<k> detail_sum=<n> dropped=<n>` `LOG_TIMING` line per
   orchestrator kind, which stays a line because those kinds nest inside each
   other and a total over them is not an interval.
@@ -342,8 +343,8 @@ python -m pytest <case> --platform <platform> --device 0 --enable-chip-swimlane 
   makes this the channel for steady state, where `--rounds > 1` switches every
   artifact collector off.
 
-  Both are written at the end of the bind, keeping the write off the path being
-  measured. The span therefore carries its own `ts`, taken when the segment
+  The recorder emits both when image publication closes the trace, or during
+  cleanup if preparation stops early. Each span carries its own `ts`, taken when the segment
   opened, rather than leaving its start to be inferred from when the record was
   written — `STRACE_HOST_SPAN_AT_A` exists for that, and `chip.run` itself is
   emitted the same way.
@@ -375,25 +376,21 @@ python -m pytest <case> --platform <platform> --device 0 --enable-chip-swimlane 
   | Key | Kinds | Rendered as |
   | --- | ----- | ----------- |
   | `host_orchestrator_phases` | the task-submitting kinds | `Host Orchestrator` process |
-  | `host_device_uploads` | `arena_h2d`, with byte counts | `Host Prepare` / `H2D` lane |
+  | `host_device_uploads` | Historical `arena_h2d` records with byte counts | `Host Prepare` / `H2D` lane |
 
-  The upload lane is the one place the whole question — orchestration plus H2D
-  inside a millisecond — is visible against the device execution it precedes; the
-  rest of the bind stage is host-only setup with no device counterpart.
+  Current onboard `image_stage` records measure host snapshotting. They do
+  not populate the upload lane. See [HBG bind phases](../../../../../docs/dfx/hbg-bind-phases.md)
+  for the timing boundaries of staging and device transfer.
 
   The `host_capture` block reports `expected_records` (the bind's task count)
   against `recorded_records` (the submit projection), plus `pool_records` for the
   whole population — a pool count above the projection is normal, not incomplete.
 
-The stage's *duration* is the `chip.run.bind` `[STRACE]` span, and its segments
-are `[STRACE]` spans one level below it, so the two are a stage and its parts in
-one format. A runtime subdividing a stage it owns is ordinary: the tensormap
-runtime's `chip.run.bind.args` and `chip.run.bind.prebuilt` do it, and the device
-sub-phases are that runtime's own AICPU breakdown, read back from a cycle buffer
-and re-emitted as spans (see `runtime_c_api.h` and
-[docs/dfx/host-trace.md](../../../../../docs/dfx/host-trace.md)). What is *not*
-a span is a summed cost share over kinds that nest inside each other — those have
-no honest position on a timeline, and they are the `host-orch phase=` lines.
+The `chip.run.bind` span ends before `chip.run.bind.image_stage` begins.
+Group the segments by `(pid, inv)` across the two parent spans. The
+[host trace](../../../../../docs/dfx/host-trace.md) also documents the
+tensormap runtime's bind segments and AICPU sub-phases. The `host-orch phase=`
+lines report sums over nested operations, which can overlap on a timeline.
 
 ### Cost and capacity
 

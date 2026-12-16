@@ -55,7 +55,7 @@ struct HostMetadataRegion {
     void *device_target;
     const void *host_source;
     size_t bytes;
-    // Onboard RTS delivers this snapshot to AICPU for Program and Kernel launches.
+    // RTS carries the image or its header when a device copy restores the body.
     bool execution_image{false};
     uint64_t mutable_prefix_bytes{UINT64_MAX};
     const HbgImageReference *image_references{nullptr};

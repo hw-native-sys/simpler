@@ -13,8 +13,9 @@ orchestration. Prepared information survives each execution; mutable scheduling
 state is initialized at the device boundary that excludes its previous writers.
 There is no separate Host-submitted reset task or new AICore launch ABI.
 
-Onboard Program and Kernel deliver the runtime descriptor and initial image in
-the AICPU launch. AICPU resolves both sections from checked offsets in the RTS-delivered packet. Native admission and image restoration
+Onboard Program and Kernel normally deliver the runtime descriptor and initial
+image in the AICPU launch. AICPU resolves both sections from checked offsets in
+the RTS-delivered packet. Native admission and image restoration
 initialize the writable state before schedulers start consuming the image.
 Caller-stream ordering also applies to prerequisite copies such as the A5
 scheduler state. A recorded model can run repeatedly or be destroyed before
@@ -40,12 +41,29 @@ native completion. Header/admission rejection retains the gate's callback-zero
 cancellation owner. These rendezvous are per invocation, and reuse requires all
 previous native callbacks to have retired.
 
-A5 restores the mutable task prefix to the shared arena. Ordered copies stage
-the Calendar tables and any sample request in scheduler storage. AICPU
-assembles the executable lane calendars before START. The initializer holds
-the packet until all callbacks finish using it. Each replay on either platform starts from the
-snapshot recorded for that launch. RTS storage must remain valid through all
-AICPU and AICore consumers; captured models retain it for subsequent replays.
+A5 restores the mutable task prefix to the shared arena. For caller-owned
+Kernel runs, a fully mutable image with no references can use a private device
+snapshot. Its target and length must be aligned to the 128-byte shared header,
+the image must have a body, and no prerequisite may overlap the image.
+Prepare packs the prerequisites and body into one pinned source and uploads it
+once, independently of capture status. If the optional device snapshot or
+larger pinned source is unavailable, the existing source still covers the
+prerequisites and RTS carries the complete packet. Release errors and failures
+after an upload attempt fail preparation.
+
+With a staged snapshot the packet retains both header cache lines, including
+the scheduler error state.
+The caller stream restores the prerequisites and then the image body by D2D
+before the fork on eager execution and every replay. AICPU still restores and
+flushes the header.
+Other images keep their complete packet and original publication order.
+
+Ordered copies stage the Calendar tables and any sample request in scheduler
+storage. AICPU assembles the executable lane calendars before START. The
+initializer holds the packet until all callbacks finish using it.
+Each replay on either platform starts from the snapshot recorded for that launch.
+RTS retains the packet and the submission generation retains the copy sources
+through all recorded and in-flight uses.
 
 | Region | Preserved information | Per-execution state |
 | ------ | --------------------- | ------------------- |

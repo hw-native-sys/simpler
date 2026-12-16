@@ -107,7 +107,23 @@ KernelContextOps make_onboard_kernel_context_ops() {
     return ops;
 }
 
-int initialize_private_workers(void *stream, void *workers, size_t bytes, int timeout_ms, bool &pending) {
+int initialize_private_storage(
+    void *stream, void *target, const void *source, size_t bytes, int timeout_ms, bool &pending
+) {
+    auto drain = [&]() {
+        const int rc = aclrtSynchronizeStreamWithTimeout(stream, timeout_ms);
+        if (rc == ACL_SUCCESS) pending = false;
+        return rc;
+    };
+    // The pinned async copy targets the registration stream, which never
+    // joins capture. The preparing thread can wait on that stream directly.
+    if (source && !pending) {
+        // Even a failed upload may have enqueued DMA against both buffers.
+        pending = true;
+        const int rc = aclrtMemcpyAsync(target, bytes, source, bytes, ACL_MEMCPY_HOST_TO_DEVICE, stream);
+        return rc == ACL_SUCCESS ? drain() : rc;
+    }
+
     aclrtContext context = nullptr;
     int rc = aclrtGetCurrentContext(&context);
     if (rc != ACL_SUCCESS) return rc;
@@ -115,12 +131,11 @@ int initialize_private_workers(void *stream, void *workers, size_t bytes, int ti
         rc = aclrtSetCurrentContext(context);
         if (rc != ACL_SUCCESS) return;
         if (!pending) {
-            rc = aclrtMemsetAsync(workers, bytes, 0, bytes, stream);
+            rc = aclrtMemsetAsync(target, bytes, 0, bytes, stream);
             if (rc != ACL_SUCCESS) return;
             pending = true;
         }
-        rc = aclrtSynchronizeStreamWithTimeout(stream, timeout_ms);
-        if (rc == ACL_SUCCESS) pending = false;
+        rc = drain();
     });
     initializer.join();
     return rc;

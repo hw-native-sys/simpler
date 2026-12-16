@@ -202,7 +202,7 @@ its header, snapshot and reference table.
 RTS copies the complete packet by `argsSize` with zero host-input relocations.
 Host preparation snapshots the control and the bound arguments for this launch;
 metadata needed by external arenas retains its own ordered publication.
-HBG image staging reserves this same final layout before compaction. Publication
+Full-image HBG staging reserves this same final layout before compaction. Publication
 retains the matching packet owner and fills its descriptor and graph section
 without relocating the image. A retained prior packet forces fresh staging;
 external sources and layout mismatches use a snapshot copy.
@@ -228,13 +228,13 @@ provenance information.
 
 The TMR entry tail carries tensor descriptors and scalar values, not tensor
 storage. Each HBG reader uses its own launch-envelope view of the Graph images.
-In onboard HBG Program and Kernel modes, the packed initial execution image is
-a separate section of the same packet. The native AICPU entry checks the
+In onboard HBG Program and Kernel modes, the initial execution image or its
+control header occupies a separate section of the packet. The native AICPU entry checks the
 section bounds before restoration. A3 restores the mutable prefix to the working
 arena and binds the device fields to their offsets in the RTS snapshot. Large
 images use partitioned cache maintenance; all participants finish before reference
 repair and task initialization release scheduling. On A5 HBG, the entry restores
-the mutable task prefix to its working arena. Ordered prerequisite copies stage
+the packet's mutable prefix to its working arena. Ordered prerequisite copies stage
 the Calendar and the optional sample request in scheduler state. AICPU
 assembles the executable lane calendars before START. When direct references are present, the
 snapshot data starts at an actual 64-byte-aligned device address. Simpler
@@ -248,13 +248,17 @@ The caller holds the original run until the model and its in-flight replays have
 its own delivered values while its external references obey the existing caller
 ordering and lifetime contract.
 
-RTS argument storage carries the descriptor and HBG image without a Simpler-owned
-pinned upload source for those bytes. Both runtimes use the same RTS route for Program,
-Kernel eager and capture. AICPU and AICore receive the address of the
-same Simpler-owned handshake allocation. The mutable image prefix is copied on device
-into the writable execution arena. Shared scheduler storage and notification or
-counter handles stay with Simpler's prepared resource owner. Staged scheduler
-metadata still uses retained pinned sources and ordered publication. A submitted
+RTS always carries the descriptor. For eligible A5 HBG caller-owned runs,
+preparation uploads the prerequisites and image body in one private transfer
+and waits before returning the run. On eager execution and each replay, the
+caller stream restores those regions by D2D before the fork. AICPU restores
+the 128-byte header from the packet. Other onboard HBG launches retain the
+full packet and publish prerequisites from pinned sources.
+See [image reset](design/native-hbg-resource-reset.md).
+
+AICPU and AICore receive the address of the same Simpler-owned handshake
+allocation. Shared scheduler storage and notification or counter handles stay
+with Simpler's prepared resource owner. A submitted
 copy or kernel can survive a failing API call. Partial-launch cleanup retains
 those resources until physical completion or confirmed device reset. Normal
 shared-state release preserves failed-free ownership for retry.

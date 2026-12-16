@@ -9,9 +9,9 @@ What the phases are, why each switch is there, and the reference numbers:
 [`docs/dfx/hbg-bind-phases.md`](../../../docs/dfx/hbg-bind-phases.md).
 Read it before interpreting any number. This file is the invocation.
 
-The device run is skipped, so the log measures bind and host image staging.
-It does not execute the later launch-owned image H2D; see the doc for that
-measurement boundary.
+These Program runs stop after prepare. The log measures bind and host image
+staging. The A5 caller-owned snapshot upload and replay copies are outside
+this recipe.
 
 ## The recipe
 
@@ -131,9 +131,9 @@ python -m simpler_setup.tools.strace_timing "$D/bind_timeline.log" \
   identical coverage: #2353 makes `graph_upload` copy-only and leaves Graph
   preparation outside the reported three-segment subtotal. Do not report that
   subtotal as the complete control plane or infer a speedup across this boundary.
-  Current `image_stage` measures host snapshotting; historical `arena_h2d`
-  measured synchronous copying. Their costs/subtotals are not comparable, and
-  skipped-device runs do not measure the later launch-owned image upload.
+  Current `image_stage` measures host snapshotting in `chip.run.publish_image`.
+  Historical `arena_h2d` measured synchronous copying. Compare only matching
+  scopes and measure device transfers separately.
 - Follow the remaining comparison rules in that section, including interleaving
   the arms and taking minima of per-bind sums.
 

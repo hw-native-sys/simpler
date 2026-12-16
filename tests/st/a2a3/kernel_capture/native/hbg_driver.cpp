@@ -18,6 +18,7 @@
 #include <iterator>
 #include <vector>
 #include "runtime_c_api.h"
+#include "common/launch_entry_args.h"
 #include "platform/include/host/platform_compile_info.h"
 #include "capture_submit_fault.h"
 #include "call_config.h"
@@ -32,6 +33,23 @@ using capture_test::require;
 static uint64_t expected_image_references() {
     // A2/A3 binds the initial task table. A5 stages the Calendar as a separate metadata region.
     return std::strcmp(get_platform(), "a2a3") == 0 ? 1u : 0u;
+}
+
+static uint64_t logical_image_bytes(const capture_test::CapturedSubmission &submission) {
+    const auto &packet = submission.cpu_launches.front();
+    if (packet.image_bytes != HBG_SNAPSHOT_HEADER_BYTES) return packet.image_bytes;
+
+    // Only the body immediately following the inline header extends the image.
+    const auto body = packet.working_address + packet.image_bytes;
+    uint64_t body_bytes = 0;
+    for (const auto &copy : submission.publications) {
+        if (copy.source_kind == capture_test::PublicationSource::Device &&
+            reinterpret_cast<uintptr_t>(copy.destination) == body) {
+            require(body_bytes == 0 && copy.bytes > 0, "single-image-body");
+            body_bytes = copy.bytes;
+        }
+    }
+    return packet.image_bytes + body_bytes;
 }
 
 static std::vector<uint8_t> read(const char *path) {
@@ -154,6 +172,28 @@ int main(int argc, char **argv) {
         make_tensor_external(&host_control, control_shape, 1, DataType::INT32, AddressSpace::HOST, TensorTransfer::NONE)
     );
     args.add_scalar(scenario);
+    const auto eager_args_for = [&](int graph) {
+        ChipStorageTaskArgs eager_args;
+        for (int i = 0; i < args.tensor_count(); ++i)
+            eager_args.add_tensor(args.tensor(i));
+        eager_args.add_scalar(graph);
+        return eager_args;
+    };
+    uint64_t next_generation = 1;
+    if (scenario == 14 && std::strcmp(get_platform(), "a5") == 0) {
+        // A cold eager Calendar uses private sample storage. Warm the exact
+        // eager signature so the interleaved run uses the shared workspace.
+        NativeRunDescriptor warmup{};
+        warmup.generation = next_generation++;
+        auto warmup_args = eager_args_for(6);
+        host_control = 13;
+        check(aclrtMemcpy(input, bytes, host_input, bytes, ACL_MEMCPY_HOST_TO_DEVICE), "warmup-input");
+        check(simpler_prepare_run(ctx, run, 0, &warmup_args, &config, &warmup), "prepare-warmup");
+        check(simpler_launch_run_on_stream(ctx, run, caller, nullptr), "launch-warmup");
+        check(simpler_finalize_run(ctx, run), "finalize-warmup");
+        host_control = 3;
+        check(aclrtMemcpy(output, bytes, poison, bytes, ACL_MEMCPY_HOST_TO_DEVICE), "poison-after-warmup");
+    }
     const bool cancellation_scenario = scenario >= 7 && scenario <= 11;
     const int capture_count = cancellation_scenario ? 2 : 1;
     int total_replays = 0;
@@ -161,7 +201,7 @@ int main(int argc, char **argv) {
         const bool failed_end = scenario >= 9 && scenario <= 11 && cycle == 0;
         const bool partial_submission = scenario == 11 && cycle == 0;
         NativeRunDescriptor descriptor{};
-        descriptor.generation = cycle + 1;
+        descriptor.generation = next_generation++;
         const size_t publishes_before = capture_test::prepare_snapshot(ctx, scenario);
         check(simpler_prepare_caller_run(ctx, run, 0, &args, &config, &descriptor), "prepare-once");
         capture_test::check_prepare(ctx, scenario, publishes_before);
@@ -348,13 +388,10 @@ int main(int argc, char **argv) {
                 const auto aligned = (reinterpret_cast<uintptr_t>(eager_storage.data()) + get_runtime_alignment() - 1) &
                                      ~(get_runtime_alignment() - 1);
                 auto eager_run = reinterpret_cast<void *>(aligned);
-                ChipStorageTaskArgs eager_args;
-                for (int i = 0; i < args.tensor_count(); ++i)
-                    eager_args.add_tensor(args.tensor(i));
                 host_control = 13;
-                eager_args.add_scalar(same_size ? 6 : 16);
+                auto eager_args = eager_args_for(same_size ? 6 : 16);
                 NativeRunDescriptor eager_descriptor{};
-                eager_descriptor.generation = round + 2;
+                eager_descriptor.generation = next_generation++;
                 check(simpler_prepare_run(ctx, eager_run, 0, &eager_args, &config, &eager_descriptor), "prepare-eager");
                 capture_test::begin_capture_publication_probe();
                 check(simpler_launch_run_on_stream(ctx, eager_run, caller, nullptr), "launch-eager");
@@ -366,8 +403,10 @@ int main(int argc, char **argv) {
                     original.image_bytes > 0 && eager.inline_runtime && eager.references == expected_image_references(),
                     "original-image"
                 );
+                const auto original_bytes = logical_image_bytes(submission);
+                const auto eager_bytes = logical_image_bytes(eager_submission);
                 if (same_size) {
-                    require(eager.image_bytes == original.image_bytes, "same-size-image");
+                    require(eager_bytes == original_bytes, "same-size-image");
                     require(
                         original.working_address && eager.working_address == original.working_address,
                         "shared-runtime-workspace"
@@ -380,7 +419,7 @@ int main(int argc, char **argv) {
                             "shared-scheduler-workspace"
                         );
                 } else {
-                    require(eager.image_bytes > original.image_bytes, "larger-image");
+                    require(eager_bytes > original_bytes, "larger-image");
                 }
                 check(simpler_finalize_run(ctx, eager_run), "finalize-eager");
                 check(aclrtMemcpy(observed, bytes, output, bytes, ACL_MEMCPY_DEVICE_TO_HOST), "read-eager-output");

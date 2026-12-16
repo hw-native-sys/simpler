@@ -101,6 +101,14 @@ def test_watch_prepare_requires_a_readable_disk_callable(tmp_path, monkeypatch, 
     if cached:
         hcomm_rdma.prepare()
         assert hcomm_rdma.DATA.is_file()
+        params = hcomm_rdma.CASE["params"]
+        prepared = hcomm_rdma.PreparedDemo()
+        inputs = prepared.generate_args(params)
+        assert inputs.reuse_session == 0
+        golden = inputs.clone()
+        prepared.compute_golden(golden, params)
+        assert torch.equal(golden.put_dst_0, inputs.put_src_1)
+        assert torch.equal(golden.get_dst_1, inputs.get_src_0)
     else:
         with pytest.raises(RuntimeError, match="Missing prepared callable"):
             hcomm_rdma.prepare()

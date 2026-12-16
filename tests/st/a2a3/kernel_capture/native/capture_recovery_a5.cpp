@@ -26,6 +26,7 @@ struct CapturedCalendarState {
     std::byte *sync_width_source = nullptr;
     const void *cluster_count = nullptr;
     const void *error_code = nullptr;
+    PublicationSource source_kind = PublicationSource::Host;
     uint64_t original_sync_width = 0;
 };
 
@@ -56,13 +57,11 @@ CapturedCalendarState capture_calendar_state(const CapturedSubmission &submissio
     const auto offset = address - reinterpret_cast<uintptr_t>(metadata->destination);
     auto *source = static_cast<std::byte *>(const_cast<void *>(metadata->source));
     auto *sync_width_source = source + offset + offsetof(PercounterControl, max_sync_blocks);
-    uint64_t original_sync_width = 0;
-    std::memcpy(&original_sync_width, sync_width_source, sizeof(original_sync_width));
     return {
         sync_width_source,
         reinterpret_cast<const void *>(address + offsetof(PercounterControl, cluster_count)),
         reinterpret_cast<const void *>(cpu.working_address + TASK_IMAGE_ERROR_CODE_OFFSET),
-        original_sync_width,
+        metadata->source_kind,
     };
 }
 
@@ -71,6 +70,16 @@ T read_device_field(const void *address, const char *stage) {
     T value{};
     check(aclrtMemcpy(&value, sizeof(value), address, sizeof(value), ACL_MEMCPY_DEVICE_TO_HOST), stage);
     return value;
+}
+
+void write_sync_width(uint64_t width, const char *stage) {
+    auto *target = calendar_state.sync_width_source;
+    if (calendar_state.source_kind == PublicationSource::Device) {
+        check(aclrtMemcpy(target, sizeof(width), &width, sizeof(width), ACL_MEMCPY_HOST_TO_DEVICE), stage);
+    } else {
+        std::memcpy(target, &width, sizeof(width));
+        check(0, stage);
+    }
 }
 
 void require_calendar_error(int32_t expected_error, bool bootstrap_complete, const char *stage) {
@@ -107,15 +116,17 @@ void release_boot_fault_source() {}
 bool record_boot_fault_prefix(const unsigned char *, void *) { return false; }
 
 void inject_boot_failure() {
-    const uint64_t invalid_width = PLATFORM_MAX_CORES + 1;
-    std::memcpy(calendar_state.sync_width_source, &invalid_width, sizeof(invalid_width));
+    // Capture has ended. Each replay copies from this source into the shared control region.
+    auto &width = calendar_state.original_sync_width;
+    if (calendar_state.source_kind == PublicationSource::Device) {
+        width = read_device_field<uint64_t>(calendar_state.sync_width_source, "read-original-sync-width");
+    } else {
+        std::memcpy(&width, calendar_state.sync_width_source, sizeof(width));
+    }
+    write_sync_width(PLATFORM_MAX_CORES + 1, "inject-sync-width");
 }
 
-void restore_boot_failure() {
-    const auto width = calendar_state.original_sync_width;
-    std::memcpy(calendar_state.sync_width_source, &width, sizeof(width));
-    check(0, "restore-injected-sync-width");
-}
+void restore_boot_failure() { write_sync_width(calendar_state.original_sync_width, "restore-injected-sync-width"); }
 
 void check_boot_failure() { require_calendar_error(SIMPLER_ERROR_INVALID_ARGS, false, "calendar-bootstrap-failed"); }
 

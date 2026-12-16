@@ -64,6 +64,131 @@ TEST_F(LaunchEntryArgs, RuntimeDescriptorPrecedesGraphImageInTheSamePackage) {
     EXPECT_EQ(bytes[desc->graph_section_offset], 0x3b);
 }
 
+TEST_F(LaunchEntryArgs, DeviceSnapshotRestoresMetadataAndImageFromOnePrivateUpload) {
+    constexpr size_t header = 128;
+    std::array<unsigned char, 3 * header> image{};
+    image.fill(0x37);
+    image[header] = 0x64;
+    const auto expected = image;
+    alignas(header) decltype(image) working{};
+    uint64_t metadata = 123;
+    uint64_t target = 0;
+    const HostMetadataRegion regions[] = {
+        {&target, &metadata, sizeof(metadata)}, {working.data(), image.data(), image.size(), true}
+    };
+    ASSERT_EQ(slot.staged_launch_metadata.prepare(regions, 2, true), 0);
+    ASSERT_EQ(prepare(), 0);
+    image.fill(0);
+    metadata = 0;
+    int uploads = 0;
+    auto upload = [&](void *device, const void *host, size_t bytes, bool &pending) {
+        EXPECT_FALSE(pending);
+        EXPECT_EQ(bytes, expected.size());
+        ++uploads;
+        std::memcpy(device, host, bytes);
+        return 0;
+    };
+    ASSERT_EQ(helper.prepare_device_snapshot(upload), 0);
+    EXPECT_NE(helper.prepare_device_snapshot(upload), 0);
+    EXPECT_EQ(uploads, 1);
+    rts.recording = true;
+    ASSERT_EQ(publish(), 0);
+    ASSERT_EQ(rts.copies, 2);
+    ASSERT_EQ(rts.device_copies.size(), 2U);
+    EXPECT_EQ(rts.device_copies.front().target, &target);
+    EXPECT_EQ(rts.device_copies.back().target, working.data() + header);
+    EXPECT_EQ(rts.device_copies.back().bytes, image.size() - header);
+    auto packet = copy_launch();
+    RuntimeLaunchView view;
+    ASSERT_NE(view.bind(*static_cast<const KernelArgs *>(packet.data())), nullptr);
+    ASSERT_NE(view.execution_image(), nullptr);
+    EXPECT_EQ(static_cast<const HbgExecutionImage *>(view.execution_image())->bytes, header);
+    EXPECT_EQ(static_cast<const HbgExecutionImage *>(view.execution_image())->mutable_prefix_bytes, header);
+    std::memset(slot.runtime_upload_source, 0, slot.runtime_upload_bytes);
+    auto noop = [](const void *, size_t) {};
+    for (int replay = 0; replay < 3; ++replay) {
+        working.fill(kDeviceMark);
+        target = 0;
+        for (const auto &copy : rts.device_copies)
+            std::memcpy(copy.target, copy.source, copy.bytes);
+        EXPECT_EQ(working[0], kDeviceMark);
+        ASSERT_EQ(restore_hbg_execution_image(view.execution_image(), view.execution_image_bytes(), noop, noop), 0);
+        EXPECT_EQ(working, expected);
+        EXPECT_EQ(target, 123U);
+    }
+    // A later lane-managed bind can reuse the slot but must publish its own values.
+    rts.recording = false;
+    metadata = 456;
+    ASSERT_EQ(slot.staged_launch_metadata.prepare(regions, 2, true), 0);
+    ASSERT_EQ(run_once(), 0);
+    EXPECT_EQ(target, metadata);
+    auto ordinary = copy_launch();
+    ASSERT_NE(view.bind(*static_cast<const KernelArgs *>(ordinary.data())), nullptr);
+    ASSERT_NE(view.execution_image(), nullptr);
+    EXPECT_EQ(static_cast<const HbgExecutionImage *>(view.execution_image())->bytes, image.size());
+}
+
+TEST_F(LaunchEntryArgs, DeviceSnapshotKeepsUnsupportedImagesInThePacket) {
+    alignas(128) std::array<unsigned char, 512> working{};
+    decltype(working) source{};
+    uint64_t field = 0;
+    const HbgImageReference ref{reinterpret_cast<uint64_t>(&field), 0};
+    for (const HostMetadataRegion &image : std::vector<HostMetadataRegion>{
+             {working.data(), source.data(), 128, true},
+             {working.data(), source.data(), 257, true},
+             {working.data() + 1, source.data(), 256, true},
+             {working.data(), source.data(), 256, true, 128},
+             {working.data(), source.data(), 256, true, 256, &ref, 1},
+             {working.data(), source.data(), 512, true}
+         }) {
+        const HostMetadataRegion regions[] = {{working.data() + 384, &field, sizeof(field)}, image};
+        ASSERT_EQ(slot.staged_launch_metadata.prepare(regions, 2, true), 0);
+        ASSERT_EQ(prepare(), 0);
+        ASSERT_EQ(
+            helper.prepare_device_snapshot([](void *, const void *, size_t, bool &) {
+                ADD_FAILURE() << "ineligible image was uploaded";
+                return -1;
+            }),
+            0
+        );
+        ASSERT_EQ(publish(), 0);
+        auto packet = copy_launch();
+        RuntimeLaunchView view;
+        ASSERT_NE(view.bind(*static_cast<const KernelArgs *>(packet.data())), nullptr);
+        ASSERT_NE(view.execution_image(), nullptr);
+        EXPECT_EQ(static_cast<const HbgExecutionImage *>(view.execution_image())->bytes, image.bytes);
+    }
+    EXPECT_TRUE(rts.device_copies.empty());
+}
+
+TEST_F(LaunchEntryArgs, FailedRecordedCopyAfterMoveIsNotPublishedOrRetried) {
+    alignas(128) std::array<unsigned char, 384> working{};
+    uint64_t word = 0;
+    const HostMetadataRegion regions[] = {
+        {&word, &word, sizeof(word)}, {working.data(), working.data(), working.size(), true}
+    };
+    ASSERT_EQ(slot.staged_launch_metadata.prepare(regions, 2, true), 0);
+    ASSERT_EQ(prepare(), 0);
+    ASSERT_EQ(
+        helper.prepare_device_snapshot([](void *device, const void *host, size_t bytes, bool &) {
+            std::memcpy(device, host, bytes);
+            return 0;
+        }),
+        0
+    );
+    KernelArgsHelper moved(std::move(helper));
+    EXPECT_FALSE(helper.launchable());
+    rts.recording = true;
+    rts.copy_rc = -33;
+    EXPECT_EQ(publish_for_launch(moved, this, rts.sink), -33);
+    EXPECT_TRUE(rts.sink.submitted());
+    EXPECT_FALSE(moved.launchable());
+    EXPECT_EQ(publish_for_launch(moved, this, rts.sink), PTO_RUNTIME_ERR_INVALID_STATE);
+    ASSERT_EQ(rts.device_copies.size(), 1U);
+    EXPECT_EQ(rts.device_copies.front().target, &word);
+    EXPECT_EQ(rts.copies, 1);
+}
+
 TEST_F(LaunchEntryArgs, KernelExecutionImageTravelsInRtsStorageAndRestoresTheWorkingArena) {
     const std::array<unsigned char, 128> expected{0x32, 0x08, 0xd5};
     auto staging = expected;

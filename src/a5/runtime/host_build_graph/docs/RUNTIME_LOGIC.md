@@ -7,9 +7,10 @@
    recorded Graph through its bounded image view and binds the registered kernels. The Host assigns the task blocks to physical lanes and packs
    calendar assembly sources, kernel bindings and dependency targets. The graph image
    preserves each top-level task's identity and keeps its argument pools.
-3. Bind leases SoC SRAM slots and publishes the image and its bootstrap
-   address. The AICPU validates the reported core topology, initializes the
-   lease and releases execution.
+3. Bind leases SoC SRAM slots. Prepare snapshots the scheduler data and
+   execution image. On board, [ordered copies](../../../../../docs/design/native-hbg-resource-reset.md)
+   populate scheduler state before the entry fork. The AICPU validates the
+   reported core topology, initializes the lease and releases execution.
 4. Before START, AICPU threads materialize all Graph instances, bind their
    arguments, and assemble a continuous calendar for each lane. The AICore
    indexes only its lane's final row table. SyncAll control rows separate
