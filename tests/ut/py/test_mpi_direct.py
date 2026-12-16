@@ -231,6 +231,56 @@ def test_launcher_rank_fallback_and_native_disagreement(monkeypatch):
         runtime_mod._launcher_rank()
 
 
+@pytest.mark.parametrize(
+    ("platform", "configured", "has_ipourma", "expected"),
+    [
+        ("a5", None, True, "eth2,lo,mlx5_0:1,wt0"),
+        ("a5sim", None, True, "eth2,lo,mlx5_0:1,wt0"),
+        ("a5", "ipourma0", True, "ipourma0"),
+        ("a5", "all", True, "all"),
+        ("a5", None, False, None),
+        ("a2a3", None, True, None),
+    ],
+)
+def test_mpi_init_selects_local_ucx_devices(monkeypatch, tmp_path, platform, configured, has_ipourma, expected):
+    monkeypatch.setattr(runtime_mod, "_SYS_CLASS", tmp_path)
+    interfaces = {"lo": "unknown", "eth2": "up", "eth3": "down", "wt0": "unknown"}
+    if has_ipourma:
+        interfaces.update(ipourma0="unknown", ipourma9="up")
+    for name, state in interfaces.items():
+        interface = tmp_path / "net" / name
+        interface.mkdir(parents=True)
+        (interface / "operstate").write_text(state + "\n")
+    (tmp_path / "infiniband/mlx5_0/ports/1").mkdir(parents=True)
+    if configured is None:
+        monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
+    else:
+        monkeypatch.setenv("UCX_NET_DEVICES", configured)
+
+    def init_thread(*, required):
+        assert os.environ.get("UCX_NET_DEVICES") == expected
+        return required
+
+    mpi = Mock(THREAD_SERIALIZED=2, Init_thread=init_thread)
+    mpi.Is_initialized.return_value = False
+    mpi.COMM_WORLD.Get_rank.return_value = 0
+    mpi.COMM_WORLD.Get_size.return_value = 1
+    runtime_mod._init_mpi(mpi, 0, 1, platform=platform)
+    assert os.environ.get("UCX_NET_DEVICES") == configured
+
+
+def test_failed_mpi_init_does_not_export_controller_devices(monkeypatch):
+    monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
+    monkeypatch.setattr(runtime_mod, "_a5_ucx_net_devices", lambda: "eth1,lo")
+    mpi = Mock()
+    mpi.Is_initialized.return_value = False
+    mpi.Init_thread.side_effect = RuntimeError("MPI init failed")
+    monkeypatch.setattr(worker_launch_mod, "_mpi", None)
+    with pytest.raises(RuntimeError, match="MPI init failed"):
+        worker_launch_mod._init_singleton_mpi(mpi, "a5")
+    assert "UCX_NET_DEVICES" not in os.environ
+
+
 def test_topology_requires_dense_rank_and_worker_mapping():
     data = _topology_dict()
     data["executor_ranks"][1]["worker_id"] = 4
@@ -1019,6 +1069,7 @@ def test_default_l3_rejects_unsupported_mpi_pipeline_depth_before_startup(monkey
 @pytest.mark.parametrize("cpu_only", [False, True])
 def test_worker_init_rejects_open_mpi_before_starting_executors(monkeypatch, cpu_only):
     mpi = SimpleNamespace(get_vendor=lambda: ("Open MPI", (5, 0, 0)))
+    monkeypatch.setattr(worker_launch_mod, "_mpi", None)
     monkeypatch.setattr(worker_launch_mod, "_import_mpi", lambda: mpi)
 
     def reject_spawn(*args, **kwargs):

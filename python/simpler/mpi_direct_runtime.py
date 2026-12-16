@@ -52,6 +52,7 @@ HEALTH_TAG = int(MpiDirectTag.HEALTH)
 LIFECYCLE_TAG = int(MpiDirectTag.LIFECYCLE)
 _MPI_GATE_RETRY_INTERVAL_S = 0.01
 _RUNTIME_FAILURE = "MPI job is closing after a remote L2 command failure"
+_SYS_CLASS = Path("/sys/class")
 
 
 class _UnconfirmedExecutorDrain(RuntimeError):
@@ -120,11 +121,49 @@ def _import_mpi():
     return MPI
 
 
-def _init_mpi(MPI, expected_rank: int, expected_world_size: int, *, concurrent: bool = False):
+def _a5_ucx_net_devices() -> str | None:
+    # UCX 1.18 accepts an explicit device list, but no exclusion pattern.
+    # Including every IPoURMA address can overflow mpi4py's MPICH port name.
+    net = _SYS_CLASS / "net"
+    try:
+        if not any(net.glob("ipourma*")):
+            return None
+        devices = [
+            state.parent.name
+            for state in net.glob("*/operstate")
+            if not state.parent.name.startswith("ipourma") and state.read_text().strip() != "down"
+        ]
+        # UCX also names native RDMA ports separately from Linux interfaces.
+        devices.extend(f"{port.parents[1].name}:{port.name}" for port in (_SYS_CLASS / "infiniband").glob("*/ports/*"))
+    except OSError:
+        return None
+    # UCX 1.18 tracks configured devices in a 64-bit mask.
+    return ",".join(sorted(devices)) if 0 < len(devices) <= 64 else None
+
+
+@contextlib.contextmanager
+def _mpi_network_devices(platform: str):
+    devices = None
+    if platform in ("a5", "a5sim") and "UCX_NET_DEVICES" not in os.environ:
+        devices = _a5_ucx_net_devices()
+    if devices is None:
+        yield
+        return
+    # Each rank must discover its own host's devices. Do not export this
+    # temporary list to the supervisor or to other workers.
+    os.environ["UCX_NET_DEVICES"] = devices
+    try:
+        yield
+    finally:
+        os.environ.pop("UCX_NET_DEVICES", None)
+
+
+def _init_mpi(MPI, expected_rank: int, expected_world_size: int, *, platform: str, concurrent: bool = False):
     if MPI.Is_initialized():
         raise RuntimeError("MPI was initialized before simpler.mpi_direct_runtime called MPI.Init_thread")
     required = MPI.THREAD_MULTIPLE if concurrent else MPI.THREAD_SERIALIZED
-    provided = MPI.Init_thread(required=required)
+    with _mpi_network_devices(platform):
+        provided = MPI.Init_thread(required=required)
     if provided < MPI.THREAD_SERIALIZED:
         raise RuntimeError(f"MPI_THREAD_SERIALIZED is required, but MPI provided thread level {provided}")
     world = MPI.COMM_WORLD
@@ -1244,7 +1283,9 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
     def join_executor(mpi_port: str) -> None:
         nonlocal MPI, world, intercomm
         MPI = _import_mpi()
-        executor_world = _init_mpi(MPI, rank - rank_offset, topology.world_size - rank_offset)
+        executor_world = _init_mpi(
+            MPI, rank - rank_offset, topology.world_size - rank_offset, platform=topology.controller_platform
+        )
         intercomm = executor_world.Connect(mpi_port, root=0)
         world = intercomm.Merge(high=True)
         world.Set_errhandler(MPI.ERRORS_RETURN)
@@ -1280,7 +1321,7 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
                 gate(cleanup=cleanup_prefork)
             if world is None:
                 MPI = _import_mpi()
-                world = _init_mpi(MPI, rank, topology.world_size)
+                world = _init_mpi(MPI, rank, topology.world_size, platform=topology.controller_platform)
                 if failure is not None:
                     failure.start()
             progress = _L3SchedulerProgress(
@@ -1358,7 +1399,7 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
             report_startup_cleanup(cleanup_startup)
             raise startup_error
         if world is None:
-            world = _init_mpi(MPI, rank, topology.world_size)
+            world = _init_mpi(MPI, rank, topology.world_size, platform=topology.controller_platform)
             if failure is not None:
                 failure.start()
         if external_controller and failure is not None:
