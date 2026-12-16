@@ -116,6 +116,7 @@ using Stride = Shape<Dims...>;
 template <typename T>
 struct TestAddress {
     uint64_t bytes;
+    bool operator==(std::nullptr_t) const { return bytes == 0; }
     TestAddress operator+(uint64_t elements) const { return {bytes + elements * sizeof(T)}; }
 };
 

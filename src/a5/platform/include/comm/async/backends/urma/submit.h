@@ -50,7 +50,13 @@ inline __aicore__ uint32_t load_urma_counter(uint64_t addr) {
 #endif
 }
 
-inline __aicore__ bool urma_queue_has_room(__gm__ UrmaInfo *info, uint32_t row, uint64_t required) {
+struct UrmaQueuePosition {
+    uint32_t head;
+    uint32_t submitted;
+};
+
+inline __aicore__ bool
+urma_queue_has_room(__gm__ UrmaInfo *info, uint32_t row, uint64_t required, UrmaQueuePosition &position) {
     auto *wq = reinterpret_cast<__gm__ UrmaWQCtx *>(info->sqPtr) + row;
     auto *cq = reinterpret_cast<__gm__ UrmaCqCtx *>(info->scqPtr) + row;
     if (!wq->bufAddr || !wq->headAddr || !wq->dbAddr || wq->wqeShiftSize != 6 ||
@@ -64,11 +70,14 @@ inline __aicore__ bool urma_queue_has_room(__gm__ UrmaInfo *info, uint32_t row, 
     const uint32_t head = load_urma_counter(wq->headAddr);
     const uint32_t bb_tail = load_urma_counter(wq->tailAddr);
     const uint32_t cqe_tail = load_urma_counter(cq->tailAddr);
-    if (static_cast<uint64_t>(head - bb_tail) + required > wq->depth ||
-        static_cast<uint64_t>(wq->submittedWqeCount - cqe_tail) + required > cq->depth) {
-        return false;
-    }
-    return true;
+    position = {head, wq->submittedWqeCount};
+    return static_cast<uint64_t>(head - bb_tail) + required <= wq->depth &&
+           static_cast<uint64_t>(position.submitted - cqe_tail) + required <= cq->depth;
+}
+
+inline __aicore__ bool urma_queue_has_room(__gm__ UrmaInfo *info, uint32_t row, uint64_t required) {
+    UrmaQueuePosition position;
+    return urma_queue_has_room(info, row, required, position);
 }
 
 // Number of WQE sequence numbers in [0, end) selecting this jetty.
@@ -293,9 +302,79 @@ inline __aicore__ bool submit_tensor_chunks(
     }
     return runtime.finish() && submitted;
 }
+
+// The caller has checked a per-peer workspace and built a private, immediate session.
+// Only this AIV posts to the row. A concurrent consumer can only increase the free space.
+template <typename Ops, typename Runtime, typename Dst, typename Src>
+inline __aicore__ bool submit_single_peer_put(
+    Runtime &runtime, UrmaRequestDescriptor<Dst, Src> desc, pto::comm::AsyncSession &session, uint64_t count
+) {
+    using namespace pto::comm::urma;
+    const uint64_t bytes = count * sizeof(typename Dst::RawDType);
+    if (!runtime.capacity_available(1)) {
+        runtime.set_error(RequestError::REGISTRATION_FAILED);
+        return false;
+    }
+    auto *info = reinterpret_cast<__gm__ UrmaInfo *>(desc.workspace);
+    const uint32_t peer = desc.remote_rank;
+    const uint32_t row = peer * info->rowsPerPeer + session.qpIdxBase;
+    UrmaQueuePosition position;
+    __gm__ UrmaGatherQueueStage *stages = nullptr;
+    if (desc.dst.data() == nullptr || desc.src.data() == nullptr || !info->memPtr ||
+        !urma_queue_has_room(info, row, 1, position) || !Ops::load_stages(session, info, stages)) {
+        runtime.set_error(RequestError::INVALID);
+        return false;
+    }
+    // For PER_PEER with one jetty the stage index is the peer. Reject pending
+    // work before any doorbell write, as in can_submit_one_cqe.
+    if (peer < info->gatherQueueStageCapacity) {
+        const auto &stage = stages[peer];
+        if (stage.initialized &&
+            (stage.nextBbSequence != stage.publishedBbSequence || stage.state == UrmaGatherQueueState::FinalQueued ||
+             stage.state == UrmaGatherQueueState::OpenNoCqePrefix)) {
+            runtime.set_error(RequestError::INVALID);
+            return false;
+        }
+    }
+    if (!runtime.reserve(1)) {
+        runtime.set_error(RequestError::REGISTRATION_FAILED);
+        return false;
+    }
+    Ops::post(info, row, desc.dst.data(), desc.src.data(), static_cast<uint32_t>(bytes), position);
+    const bool registered = runtime.register_target({desc.workspace, row, position.head + 1, position.submitted + 1});
+    return runtime.finish() && registered;
+}
+
+#if !defined(__CPU_SIM)
+struct DevicePutOps {
+    static inline __aicore__ bool load_stages(
+        const pto::comm::AsyncSession &session, __gm__ UrmaInfo *&info,
+        __gm__ pto::comm::urma::UrmaGatherQueueStage *&stages
+    ) {
+        return pto::comm::urma::detail::GetUrmaGatherQueueStages(session, info, stages);
+    }
+
+    template <typename Dst, typename Src>
+    static inline __aicore__ void
+    post(__gm__ UrmaInfo *info, uint32_t row, Dst dst, Src src, uint32_t bytes, UrmaQueuePosition position) {
+        using namespace pto::comm::urma;
+        auto *wq = reinterpret_cast<__gm__ UrmaWQCtx *>(info->sqPtr) + row;
+        auto *memory = reinterpret_cast<__gm__ UrmaMemInfo *>(info->memPtr) + row;
+        pto::comm::urma::detail::FillTransferWqeAt(
+            wq, memory, reinterpret_cast<__gm__ uint8_t *>(dst), reinterpret_cast<__gm__ uint8_t *>(src), bytes,
+            UrmaOpcode::WRITE, position.head
+        );
+        pto::comm::urma::detail::CommitPostedWqes(wq, position.head + 1, position.submitted + 1);
+    }
+};
+using NativePutOps = DevicePutOps;
+#else
+using NativePutOps = void;
 #endif
 
-template <typename Runtime, typename DstTensor, typename SrcTensor>
+#endif
+
+template <typename PutOps = void, typename Runtime, typename DstTensor, typename SrcTensor>
 inline __aicore__ bool submit_chunked_urma_request(
     Runtime &runtime, UrmaRequestDescriptor<DstTensor, SrcTensor> desc,
     [[maybe_unused]] pto::comm::AsyncSession *bound = nullptr
@@ -323,6 +402,11 @@ inline __aicore__ bool submit_chunked_urma_request(
         pto::comm::AsyncSession session;
         if (can_access_submission_workspace(desc.workspace) &&
             pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>(desc.workspace, desc.remote_rank, session)) {
+            if constexpr (!std::is_void_v<PutOps>) {
+                if (session.cfg.urma.qpCount == 1 &&
+                    elem_count <= pto::comm::urma::kUrmaMaxWqeTransferBytes / sizeof(RawDType))
+                    return submit_single_peer_put<PutOps>(runtime, desc, session, elem_count);
+            }
             return submit_tensor_chunks(runtime, desc, session, elem_count);
         }
     } else if (bound->contextGm == desc.workspace && can_submit(*bound)) {
