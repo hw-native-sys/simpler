@@ -17,6 +17,7 @@ inline bool fail_discovery = false;
 inline int bootstrap_devices = 0;
 }  // namespace rdma_fixture
 
+namespace pto::comm::rdma::in_die {
 struct rdev {
     uint32_t phyId = 0;
     int family = 0;
@@ -26,7 +27,6 @@ struct rdev {
     } localIp{};
 };
 
-namespace pto::comm::rdma::in_die {
 inline bool ParseAddress(const std::string &text, rdev &address) {
     address.family = AF_INET;
     if (inet_pton(AF_INET, text.c_str(), &address.localIp.addr) == 1) return true;

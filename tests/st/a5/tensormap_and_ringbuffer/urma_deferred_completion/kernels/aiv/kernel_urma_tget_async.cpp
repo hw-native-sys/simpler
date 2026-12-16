@@ -28,6 +28,7 @@
 #include <pto/pto-inst.hpp>
 
 #include "backend/urma/urma_completion_kernel.h"
+#include "comm/async/backends/urma/cq_poll.h"
 #include "common/platform_config.h"
 #include "platform_comm/comm_context.h"
 #include "tensor.h"
@@ -84,6 +85,36 @@ inline __aicore__ bool rendezvous(__gm__ DescriptorScratch *scratch, uint32_t la
     return true;
 }
 
+// The scheduler sees deferred A only after this kernel returns. Each lane is
+// the sole poller of its row until then. Native Wait observes the published tails.
+struct LaneCqAccess {
+    static __aicore__ uint32_t load(uint64_t address) {
+        return ld_dev(reinterpret_cast<__gm__ uint32_t *>(address), 0);
+    }
+    static __aicore__ uint64_t load64(uint64_t address) {
+        return ld_dev(reinterpret_cast<__gm__ uint64_t *>(address), 0);
+    }
+    static __aicore__ void store(uint64_t address, uint32_t value) {
+        __builtin_cce_st_dev(value, reinterpret_cast<__gm__ uint32_t *>(address), 0);
+        dsb(DSB_DDR);
+    }
+};
+
+inline __aicore__ bool
+poll_native_prefix(const pto::comm::AsyncSession &session, uint32_t peer, const pto::comm::AsyncEvent &event) {
+    using simpler::comm::async::CompletionPollState;
+    auto *sq = pto::comm::urma::detail::GetWqContextAt(session, peer, session.qpIdxBase);
+    auto *cq = pto::comm::urma::detail::GetCqContextAt(session, peer, session.qpIdxBase);
+    const uint64_t begin = get_sys_cnt();
+    do {
+        const auto state = simpler::urma::poll_completion_row<LaneCqAccess, CompletionPollState>(
+            sq, cq, event.urmaTargetBbPerJetty[0], event.urmaTargetCqePerJetty[0]
+        );
+        if (state != CompletionPollState::PENDING) return state == CompletionPollState::READY;
+    } while (get_sys_cnt() - begin <= PLATFORM_PROF_SYS_CNT_FREQ);
+    return false;
+}
+
 template <bool Put>
 inline __aicore__ bool submit_descriptor_transfer(
     AsyncCtx &ctx, __gm__ DescriptorScratch *scratch, uint32_t lane, const __gm__ CommWorkspace &urma, uint32_t peer,
@@ -102,8 +133,8 @@ inline __aicore__ bool submit_descriptor_transfer(
             const auto *info = reinterpret_cast<const __gm__ pto::comm::urma::UrmaInfo *>(workspace);
             const uint32_t sender = session.qpIdxBase / session.cfg.urma.qpCount;
             const uint64_t expected = info->gatherRuntimeBase + uint64_t{sender} * info->gatherRuntimeStride;
-            pto::comm::urma::detail::UrmaGatherRuntimeView runtime{};
-            if (!pto::comm::urma::detail::GetUrmaGatherRuntime(session, runtime) ||
+            pto::comm::urma::detail::UrmaQueueRuntimeView runtime{};
+            if (!pto::comm::urma::detail::GetUrmaQueueRuntime(session, runtime) ||
                 reinterpret_cast<uint64_t>(runtime.header) != expected)
                 return false;
             // Both siblings have registered A before either can enter native B.
@@ -137,11 +168,10 @@ inline __aicore__ bool submit_descriptor_transfer(
             }
         }
         if (wait_native) {
-            const uint32_t jetty_count = Put ? pto::comm::urma::kUrmaGatherInlineEvent : 1u;
-            const uint32_t end_cqe = Put ? event.urmaTargetCqe : event.urmaTargetCqePerJetty[0];
-            // Consecutive CQ sequence numbers on the single jetty establish that Wait(B) covered A.
-            if (event.postFailed || event.urmaJettyCount != jetty_count || event.urmaJettyBase != session.qpIdxBase ||
-                !event.Wait(session) || end_cqe != ctx.completion_entries[before].expected_value + 1U)
+            if (event.postFailed || event.urmaJettyCount != 1 || event.urmaActiveSlotMask != 1 ||
+                event.urmaJettyBase != session.qpIdxBase ||
+                event.urmaTargetCqePerJetty[0] != ctx.completion_entries[before].expected_value + 1U ||
+                !poll_native_prefix(session, peer, event) || !event.Wait(session))
                 return false;
         }
     }
@@ -160,7 +190,8 @@ inline __aicore__ bool submit_descriptor_transfer(
 
 }  // namespace
 
-extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t *args) {
+// The loader enters at offset zero. Keep the entry ahead of out-of-line URMA helpers in the linked image.
+extern "C" __aicore__ __attribute__((always_inline, section(".text.hot"))) void kernel_entry(__gm__ int64_t *args) {
     auto *window_tensor = reinterpret_cast<__gm__ Tensor *>(args[0]);
     auto *remote_window_tensor = reinterpret_cast<__gm__ Tensor *>(args[1]);
     auto *out_tensor = reinterpret_cast<__gm__ Tensor *>(args[2]);

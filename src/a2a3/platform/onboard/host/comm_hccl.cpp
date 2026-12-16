@@ -1709,7 +1709,7 @@ static int domain_alloc_via_rdma(
     }
     if (!reserved) return -1;
 
-    rdev address{};
+    pto::comm::rdma::in_die::rdev address{};
     address.phyId = static_cast<uint32_t>(physical);
     if (options.rdma_local_ip[0] != '\0') {
         if (!pto::comm::rdma::in_die::ParseAddress(options.rdma_local_ip, address)) return -1;
@@ -1747,7 +1747,7 @@ static int domain_alloc_via_rdma(
     transport.basePort = static_cast<uint16_t>(owner->rdma_port);
     transport.qpNum = options.rdma_qp_num;
     for (const auto &peer : peers) {
-        rdev parsed{};
+        pto::comm::rdma::in_die::rdev parsed{};
         if (peer.window == 0 || peer.window > UINT64_MAX - window_size || peer.bytes != window_size ||
             peer.qp_num != options.rdma_qp_num || peer.port != owner->rdma_port ||
             strnlen(peer.ip, sizeof(peer.ip)) == sizeof(peer.ip) ||

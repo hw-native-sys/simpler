@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <pto/comm/async/urma/urma_types.hpp>
 
@@ -32,7 +33,7 @@ struct alignas(64) TestCqe {
 template <uint32_t Depth>
 struct UrmaQueueFixtureStorage {
     alignas(pto::comm::urma::kCacheLineSize) UrmaInfo info{};
-    std::array<UrmaWQCtx, kRows> sq{};
+    alignas(pto::comm::urma::kCacheLineSize) std::array<UrmaWQCtx, kRows> sq{};
     std::array<UrmaCqCtx, kRows> cq{};
     std::array<uint32_t, kRows> sq_head{};
     std::array<uint32_t, kRows> sq_tail{};
@@ -66,7 +67,7 @@ struct UrmaQueueFixtureStorage {
     }
 
     uint64_t addr() { return reinterpret_cast<uint64_t>(&info); }
-    static constexpr uint64_t workspace_size() { return sizeof(info) + sizeof(sq) + sizeof(cq); }
+    static constexpr uint64_t workspace_size() { return offsetof(UrmaQueueFixtureStorage, cq) + sizeof(cq); }
 
     void set_cqe(
         uint32_t row, uint32_t sequence, bool ready, uint32_t status = 0, uint32_t substatus = 0,

@@ -312,6 +312,9 @@ static void assert_urma_workspace_allocation(const CommContext &ctx) {
     assert(workspace.addr != ctx.windowsIn[ctx.rankId]);
     const auto capacity = mappings.at(reinterpret_cast<void *>(workspace.addr));
     assert(capacity == workspace.size);
+    const auto *info = reinterpret_cast<const pto::comm::urma::UrmaInfo *>(workspace.addr);
+    const auto *cq = reinterpret_cast<const pto::comm::urma::UrmaCqCtx *>(info->scqPtr);
+    assert(cq->cqConsumer == pto::comm::urma::UrmaCqConsumer::ExternalPoller);
 }
 
 // A failed initializer keeps admission closed until its owner is aborted.

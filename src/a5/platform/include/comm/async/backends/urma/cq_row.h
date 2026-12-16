@@ -119,9 +119,10 @@ SIMPLER_URMA_CQ_DEVICE inline PollState poll_row(
     }
     if (advanced_bbs != bb_delta) return PollState::FAILED;
     receipt.record(settled_bb, target_cqe);
-    io.store_u32(cq_tail, target_cqe);
+    // The producer reads the CQ tail first and expects the SQ tail to cover that prefix.
     io.store_u32(cq_db, target_cqe & kDoorbellMask);
     io.store_u32(sq_tail, settled_bb);
+    io.store_u32(cq_tail, target_cqe);
     return PollState::READY;
 }
 

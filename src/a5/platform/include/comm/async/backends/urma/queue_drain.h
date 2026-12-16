@@ -46,7 +46,7 @@ struct DrainSq {
     uint32_t submitted_cqes;
 };
 
-struct DrainCq {
+struct alignas(kCqBytes) DrainCq {
     uint64_t buffer;
     uint64_t unused_head;
     uint64_t tail;
@@ -110,7 +110,7 @@ bool publish_tails(
     const Memory &memory, const DrainSq &sq, const DrainCq &cq, uint64_t owner, uint32_t bb, uint32_t cqe
 ) {
     // A software CQ doorbell publishes an absolute consumer index.
-    return memory.write(cq.tail, cqe) && memory.write(cq.doorbell, cqe & kDoorbellMask) && memory.write(sq.tail, bb) &&
+    return memory.write(cq.doorbell, cqe & kDoorbellMask) && memory.write(sq.tail, bb) && memory.write(cq.tail, cqe) &&
            memory.write(owner, uint64_t{0});
 }
 
@@ -223,9 +223,11 @@ UrmaQueueState scan_stopped_queues(
                 const uint32_t remaining_bb = target_bb - report.sq_tail;
                 const uint32_t remaining_cqes = target_cqe - report.cq_tail;
                 if (!valid_cq_writeback(sq, cq) || open_bb > sq.depth || open_cqes > cq.depth ||
-                    remaining_bb > open_bb || remaining_cqes > open_cqes || remaining_cqes > remaining_bb)
+                    remaining_bb > open_bb || remaining_cqes > open_cqes ||
+                    (remaining_bb != 0 && (remaining_cqes == 0 || remaining_cqes > remaining_bb)))
                     return finish(State::FAILED, Reason::OWNER);
-                const bool published = remaining_bb == 0 ?
+                // The SQ tail can already be visible while the CQ tail still awaits publication.
+                const bool published = remaining_bb == 0 && remaining_cqes == 0 ?
                                            memory.write(owner_address, uint64_t{0}) :
                                            publish_tails(memory, sq, cq, owner_address, target_bb, target_cqe);
                 if (!published) return finish(State::FAILED, Reason::PUBLISH);

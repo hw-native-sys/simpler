@@ -85,6 +85,7 @@ public:
 namespace pto::comm::urma {
 class UrmaWorkspaceManager : public workspace_fixture::Manager {
 public:
+    static constexpr const char *kDefaultSharedTagPrefix = "pto_urma_jetty";
     static inline bool fail_alloc = false;
     static void *operator new(std::size_t size, const std::nothrow_t &) noexcept {
         if (fail_alloc) return nullptr;
@@ -112,7 +113,7 @@ public:
     bool Init(
         void *, uint32_t, uint32_t ranks, void *, uint64_t, void *addr, uint64_t size,
         UrmaLayout layout = UrmaLayout::PER_PEER, uint32_t aivs = kUrmaAutoAivCount, uint32_t jetties = 1,
-        uint32_t depth = 0
+        uint32_t depth = 0, const char * = kDefaultSharedTagPrefix, UrmaCqConsumer consumer = UrmaCqConsumer::AivSelf
     ) {
         workspace_fixture::initialized_jetties = jetties;
         workspace_fixture::initialized_sq_depth = depth;
@@ -124,13 +125,14 @@ public:
         info->jettiesPerCore = jetties;
         info->rowsPerPeer = (aivs == kUrmaAutoAivCount ? QueryDeviceAivCount() : aivs) * jetties;
         info->jettyCount = ranks * info->rowsPerPeer;
-        info->sqPtr = reinterpret_cast<uint64_t>(info + 1);
+        info->sqPtr = reinterpret_cast<uint64_t>(info) + kUrmaQueueMetadataOffset;
         info->scqPtr = info->sqPtr + info->jettyCount * sizeof(UrmaWQCtx);
         auto *sq = reinterpret_cast<UrmaWQCtx *>(info->sqPtr);
         auto *cq = reinterpret_cast<UrmaCqCtx *>(info->scqPtr);
         for (uint32_t row = 0; row < info->jettyCount; ++row) {
             sq[row].headAddr = sq[row].tailAddr = reinterpret_cast<uint64_t>(&sq[row].submittedWqeCount);
             cq[row].tailAddr = sq[row].headAddr;
+            cq[row].cqConsumer = consumer;
         }
         return ok;
     }
