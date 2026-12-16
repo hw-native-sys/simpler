@@ -22,5 +22,6 @@ The following device final-state view is for `padded_window`. Shapes include the
 
 [Physical coordinates, data types and address lookup](../common/tensor-shapes.md#coordinates-encoding-and-runtime-addresses) · [Deployment](../../operators/sparse_attn/kernels/orchestration/deploy.py)
 
+`empty_prefix` disables the sink for one head with `-inf`. The first valid KV moves across the five shards, and the fully masked last token must produce zero.
 `spread_window` uses the same valid KV and order as `padded_window`, distributing them evenly across 128 slots to exercise all five ranks.
 `whole_window` scales the same KV records by eight to expose BF16 rounding at shard boundaries.

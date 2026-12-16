@@ -15,6 +15,7 @@ import numpy as np
 
 from tests.st.wse.host_build_graph.dsv41.common.topology import FA_GROUPS
 
+from .cann_attention import attention_rows
 from .numerics import F4, bf16, decode_fp8, mx_decode, mx_quantize
 from .projection import grouped_wo_logical, panel_dot, project_kv
 from .quant import quantize
@@ -86,11 +87,11 @@ def update_window(kv, gamma, cos, sin, initial, slots, *, norm_eps=1e-20):
 
 
 def c1_reuse_attention(q, window, visible, sink, pool, table, selected):
-    return attend(q, window, visible, sink, pool, table, selected)
+    return attend(q, window, visible, sink, pool, table, selected, online_softmax=True)
 
 
 def recipes_attention_rows(query, pools, sink):
-    """Accumulate online softmax in rank order, starting with the sink."""
+    """Run Decode Sparse MLA over window tiles followed by compressed tiles."""
     peak = sink[:, None].copy()
     denominator = np.ones_like(peak)
     accumulated = np.zeros_like(query)
@@ -112,25 +113,29 @@ def recipes_attention_rows(query, pools, sink):
     return bf16(accumulated / denominator)
 
 
-def attend(q, window, visible, sink, pool=None, table=None, selected=None):
+def attend(q, window, visible, sink, pool=None, table=None, selected=None, *, online_softmax=False):
     val = decode_fp8(window[:, :512]).reshape(-1, 16, 32)
     scale = (window[:, 512:].copy().view("<u2").astype("<u4") << 16).view("<f4")
     win = bf16(val * scale[:, :, None]).reshape(-1, 512)
     result = np.empty_like(q)
     for t in range(8):
         idx = visible[t]
-        if pool is None:
+        if pool is None and online_softmax:
             # Split window slots before dropping padding to preserve each lane's prefix peak.
             pools = [win[part[part >= 0]] for part in np.array_split(idx, len(FA_GROUPS[0]))]
         else:
             pools = [win[idx[idx >= 0]]]
+        if pool is not None:
             ids = selected[t]
             packed = pool[128 * table[ids // 128] + ids % 128]
             codes = packed[:, :256]
             nib = np.stack((codes & 15, codes >> 4), axis=-1)
             scales = (packed[:, 256:].copy().view("<u2").astype("<u4") << 16).view("<f4")
             pools.append(bf16(F4[nib].reshape(-1, 32, 16) * scales[:, :, None]).reshape(-1, 512))
-        result[t] = recipes_attention_rows(q[t], pools, sink)
+        if online_softmax:
+            result[t] = recipes_attention_rows(q[t], pools, sink)
+        else:
+            result[t] = attention_rows(q[t], np.concatenate(pools), sink)
     return result
 
 

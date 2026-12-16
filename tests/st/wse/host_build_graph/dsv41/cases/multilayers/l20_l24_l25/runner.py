@@ -114,10 +114,11 @@ def verify_resident(binding, inputs):
     scan = l24.stages["reindex"]
     assert not scan.output_addresses["candidate_blocks"]
     pages = inputs[20].index["history"][0]
+    key_peer, scale_peer = scan.peer_bindings
     for token, group in enumerate(LI_GROUPS):
         child = token // 2
         memory = binding.worker.device_memory(worker_id=child)
-        for name, peer in zip(("split_k", "split_s"), scan.peer_bindings, strict=True):
+        for name, peer in (("split_k", key_peer), ("split_s", scale_peer)):
             source = l20.outputs["index_cache"][name]["endpoints"][token]
             sram, published, size, device, core = struct.unpack_from("<QQQII", peer.payloads[child], 32 * token)
             assert (sram, size, device, core) == (source.address.base, source.nbytes, source.device_id, source.core)

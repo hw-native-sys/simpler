@@ -127,6 +127,7 @@ def run_case(case, work, *, capture=False, device_ids=(0, 1, 2, 3)):
         failures = {name: value for name, value in checks.items() if not value["passed"]}
         routes = dict(
             front=binding.stages["front"].verify_routes(worker),
+            reuse=binding.stages["reuse"].selection.verify(worker),
             gate=binding.stages["gate"].verify(worker),
             ffn=binding.stages["ffn"].verify(worker),
         )

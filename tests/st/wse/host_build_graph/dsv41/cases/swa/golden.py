@@ -43,8 +43,14 @@ def make_inputs(case):
     valid = slots >= 0
     np.testing.assert_array_equal(valid.sum(1), read("ori_topk_length").ravel())
     slots[valid] = 128 * read("ori_block_table").ravel()[slots[valid] // 128] + slots[valid] % 128
+    sink = read("sinks").astype("<f4").ravel()
     if case == "empty_window":
         slots.fill(-1)
+    elif case == "empty_prefix":
+        # The first visible KV moves across all five shards. The last token has no visible KV.
+        sink[0] = -np.inf
+        slots.fill(-1)
+        slots[np.arange(7), [0, 26, 52, 77, 78, 103, 127]] = 0
     elif case in ("spread_window", "whole_window"):
         # Keep the same keys and order while distributing visible slots across ranks.
         for row in slots:
@@ -59,13 +65,13 @@ def make_inputs(case):
         q=Tensor(("token", "head", "channel"), read("q").reshape(8, 64, 512), "bf16"),
         window=Tensor(("slot", "byte"), window, "u8"),
         slots=Tensor(("token", "position"), slots.astype("<i4"), "i32"),
-        sink=Tensor(("head",), read("sinks").astype("<f4").ravel(), "fp32"),
+        sink=Tensor(("head",), sink, "fp32"),
     )
 
 
 def reference(inputs):
     q = (inputs["q"].data.astype("<u4") << 16).view("<f4")
-    output = attend(q, inputs["window"].data, inputs["slots"].data, inputs["sink"].data)
+    output = attend(q, inputs["window"].data, inputs["slots"].data, inputs["sink"].data, online_softmax=True)
     return output.reshape(16, 32, 512)
 
 

@@ -52,8 +52,12 @@ def query_groups(columns):
 
 def bind_id_rows(name, spec, ids, columns):
     """Place Host rows in the same receiver layout as the resident producer."""
+    groups = query_groups(columns)
+    rows = tuple(ids)
+    if len(rows) != len(groups):
+        raise ValueError(f"{name} requires one row per query")
     shards = {}
-    for receivers, values in zip(query_groups(columns), ids, strict=True):
+    for receivers, values in zip(groups, rows):
         values = np.asarray(values, "<i4")
         if values.ndim != 1 or len(values) >= spec or np.any(values < 0) or len(np.unique(values)) != len(values):
             raise ValueError(f"invalid {name} row")

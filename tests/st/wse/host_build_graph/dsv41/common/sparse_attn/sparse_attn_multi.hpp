@@ -240,6 +240,13 @@ void sparse_attn_partial_matmul(
     }
     gmHeadStats final_peak_mem(final_peak);
     TSTORE(final_peak_mem, maximum);
+    // A masked prefix contributes zero. A fully masked head has unit denominator and zero output.
+    for (unsigned r = 0; r < kHeads; ++r) {
+        const bool empty = final_peak[r] == -__builtin_inff();
+        row_stage[r] = r < 8 && !empty ? sink[r] - final_peak[r] : 0.0f;
+        if (empty) final_peak[r] = 0.0f;
+        if (peak[r] == -__builtin_inff()) peak[r] = final_peak[r];
+    }
     tileMax peak_tile, scale;
     gmRow peak_mem(peak);
     TLOAD(peak_tile, peak_mem);
@@ -262,8 +269,6 @@ void sparse_attn_partial_matmul(
         local_stat[8 * pe + r] = mass;
     }
     gather_stats();
-    for (unsigned r = 0; r < kHeads; ++r)
-        row_stage[r] = r < 8 ? sink[r] - final_peak[r] : 0.0f;
     ExpRow sink_mass;
     TLOAD(sink_mass, gExp);
     TEXP(sink_mass, sink_mass);

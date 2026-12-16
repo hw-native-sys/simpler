@@ -9,7 +9,7 @@
 
 from . import golden
 
-cases = ("padded_window", "empty_window", "spread_window", "whole_window")
+cases = ("padded_window", "empty_window", "empty_prefix", "spread_window", "whole_window")
 
 
 def example(case, run, compare):

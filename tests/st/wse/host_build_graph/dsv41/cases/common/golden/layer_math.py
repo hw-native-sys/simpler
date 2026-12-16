@@ -194,7 +194,9 @@ def evaluate(inputs):
             else:
                 ids = inputs.incoming["ids"]
         outputs["ids"] = ids
-    fa = attend(q, window, visible, sink, pool, table, ids)
+    # Generic C1 references round normalized probabilities. Dedicated C1 recipes select online softmax.
+    online = family in ("swa", "c2_full", "c2_reuse")
+    fa = attend(q, window, visible, sink, pool, table, ids, online_softmax=online)
     attention, _ = wo(cfg, fa, cs, sn)
     coeff = mix["coefficients"]
     comb = coeff[:, 8:].reshape(8, 4, 4)

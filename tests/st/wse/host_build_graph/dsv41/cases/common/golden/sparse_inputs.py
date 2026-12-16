@@ -42,8 +42,16 @@ def make_sample(directory):
 
 def result(inputs):
     q = (inputs["q"].astype("<u4") << 16).view("<f4")
-    fa = attend(q, inputs["window"], inputs["visible"], inputs["sink"], inputs["pool"], inputs["table"], inputs["ids"])
-    return fa
+    return attend(
+        q,
+        inputs["window"],
+        inputs["visible"],
+        inputs["sink"],
+        inputs["pool"],
+        inputs["table"],
+        inputs["ids"],
+        online_softmax=True,
+    )
 
 
 def reuse_inputs(case, ratio):

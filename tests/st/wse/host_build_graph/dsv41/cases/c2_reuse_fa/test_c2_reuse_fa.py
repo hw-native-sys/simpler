@@ -116,10 +116,12 @@ def test_c2_reuse_fa(case, tmp_path, st_platform, st_device_ids, native_profile,
                     deployment.launch(orch, handles, config)
 
                 worker.submit(launch).wait(timeout=1800)
-                if case == "full_640" and generation == 0:
-                    routes = deployment.selection.verify(worker)
-                    header_bytes = len(deployment.endpoints) * expected[0].nbytes
-                    assert routes["foreign_bytes"] == routes["measured_bytes"] == header_bytes
+                routes = deployment.selection.verify(worker)
+                header_bytes = len(deployment.endpoints) * expected[0].nbytes
+                foreign_bytes = header_bytes if case == "full_640" else 0
+                assert routes["measured_bytes"] == header_bytes
+                assert routes["foreign_bytes"] == foreign_bytes
+                assert routes["local_bytes"] == header_bytes - foreign_bytes
                 for (token, half, lane), fields in deployment.endpoints.items():
                     endpoint = fields["selection"]
                     owner = owners[FA_GROUPS[2 * token + half][lane]]
