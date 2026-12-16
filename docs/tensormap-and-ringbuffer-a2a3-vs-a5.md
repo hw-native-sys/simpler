@@ -296,7 +296,7 @@ derives `EXIT` from `START`, self-clears `aicore_done` and `aicpu_ready`, flushe
 any nonzero work-window endpoints alongside `retired_lifecycle` in one
 writeback, and waits for `post_close_release` without polling for an `EXIT`
 broadcast (AICPU publishes `EXIT` on demand on fault/stall or when
-`args_dump`/chip swimlane uses supervisor supervision, releases only matching
+`args_dump`, chip swimlane or incremental Core Swimlane capture requires supervision, releases only matching
 cores, skips register close/readback, and skips steady-state GM invalidation
 writes when markers are already zero). Rejected lanes withdraw their own
 `aicore_done` before returning.

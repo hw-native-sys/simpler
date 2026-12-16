@@ -305,8 +305,8 @@ before the private invocation contexts. Context offsets and the SoC SRAM
 lease count stay unchanged.
 
 After discovery and calendar initialization, the AICPU leader publishes the next
-even generation with a direct store to SET. When diagnostic dumps and chip
-swimlane collection are disabled, AICPU partitions skip supervisor sink polling
+even generation with a direct store to SET. When argument dumps, chip swimlane and
+incremental Core Swimlane capture are off, AICPU partitions skip supervisor sink polling
 and unconditional `EXIT` broadcasts: after any Graph preparation finishes, each
 partition retires directly on its lanes' coherent `Handshake::retired_lifecycle`
 writes while monitoring `lane_error`, Graph preparation failures, and the
@@ -337,7 +337,7 @@ the detailed failure diagnostic. A single participant claims responsibility for
 aborting Graph preparation and broadcasting `EXIT`. A peer that has received all
 its acknowledgements can return that error while the owner waits for the Graph
 publication lock. Silent cores stay unreleased past the shared teardown deadline.
-Runs with `args_dump` or chip swimlane enabled retain the supervisor and
+Runs with `args_dump`, chip swimlane or incremental Core Swimlane capture retain the supervisor and
 explicit `EXIT` broadcast. If discovery fails, the AICPU first records
 that EXIT generation for each worker without a validated register window.
 For a Calendar in the packet, the Host clears `RuntimeSharedState::rejected_exit`

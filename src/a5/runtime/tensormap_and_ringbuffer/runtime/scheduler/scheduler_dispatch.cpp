@@ -22,6 +22,7 @@
 #include "aicpu/platform_regs.h"
 #include "callable.h"
 #include "common/chip_swimlane_profiling.h"
+#include "common/l0_profiling.h"
 #include "common/memory_barrier.h"
 #include "common/platform_config.h"
 #include "runtime_core.h"
@@ -1000,10 +1001,12 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
             static_cast<uint64_t>(scheduler_timeout_ms_override) * (PLATFORM_PROF_SYS_CNT_FREQ / 1000);
     }
 
+    CoreSwimlaneCheckpointTimer core_swimlane_timer;
     while (true) {
         if (completed_.load(std::memory_order_acquire)) {
             break;
         }
+        if (core_swimlane_timer.due()) checkpoint_core_swimlane_partition(thread_idx);
         bool made_progress = false;
 #if SIMPLER_DFX
         CYCLE_COUNT_START();

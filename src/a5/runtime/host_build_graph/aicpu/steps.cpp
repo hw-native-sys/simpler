@@ -12,6 +12,7 @@
 #include <cstdint>
 
 #include "aicpu/chip_swimlane_collector_aicpu.h"
+#include "common/l0_profiling.h"
 #include "aicpu_executor.h"
 #include "supervisor.h"
 #include "runtime.h"
@@ -172,8 +173,10 @@ void AicpuExecutor::publish_partition(Runtime *runtime, int32_t tidx, int32_t) {
 }
 
 int32_t AicpuExecutor::supervise(Runtime *runtime, int32_t thread_idx) {
+    CoreSwimlaneCheckpointTimer core_swimlane_timer;
     return simpler::percounter::percounter_supervise(
-        runtime, scheduler_timeout_cycles(), aicpu_thread_num_, thread_idx, [this, thread_idx] {
+        runtime, scheduler_timeout_cycles(), aicpu_thread_num_, thread_idx, [this, thread_idx, &core_swimlane_timer] {
+            if (core_swimlane_timer.due()) aicore_lifecycle_.checkpoint_core_swimlane_partition(thread_idx);
             return service_args_dump(thread_idx);
         }
     );
@@ -181,7 +184,8 @@ int32_t AicpuExecutor::supervise(Runtime *runtime, int32_t thread_idx) {
 
 bool AicpuExecutor::can_retire_without_supervisor(Runtime *runtime) const {
     if (!aicore_lifecycle_.uses_lifecycle_broadcast()) return false;
-    if (args_dump_services_ != nullptr || is_chip_swimlane_enabled()) return false;
+    if (args_dump_services_ != nullptr || is_chip_swimlane_enabled() || is_core_swimlane_incremental_copy_enabled())
+        return false;
     if (runtime == nullptr || runtime->dev.host_total_tasks < 0 || runtime->get_gm_sm_ptr() == nullptr) return false;
     return simpler::percounter::percounter_control(runtime) != nullptr;
 }
@@ -234,6 +238,7 @@ void AicpuExecutor::run_oneshot_partition(
 
 // Materialize pending Graphs in parallel with AICore execution, then service diagnostics until shutdown.
 void AicpuExecutor::await_shutdown(Runtime *runtime, int32_t thread_idx) {
+    CoreSwimlaneCheckpointTimer core_swimlane_timer;
     auto *control = simpler::percounter::percounter_control(runtime);
     auto *timing = simpler::percounter::percounter_aicpu_timing(control, thread_idx);
     const bool poll_swimlane = is_chip_swimlane_enabled() && runtime->dev.chip_swimlane_level == 1;
@@ -245,6 +250,7 @@ void AicpuExecutor::await_shutdown(Runtime *runtime, int32_t thread_idx) {
         uint64_t written = 0;
         while (!shutdown_ready_.load(std::memory_order_acquire) &&
                simpler::percounter::calendar_graph_prepare_step(runtime, control, thread_idx, &prepared, &written)) {
+            if (core_swimlane_timer.due()) aicore_lifecycle_.checkpoint_core_swimlane_partition(thread_idx);
             service_args_dump(thread_idx);
             if (poll_swimlane && ++checks == 64) {
                 checks = 0;
@@ -262,6 +268,7 @@ void AicpuExecutor::await_shutdown(Runtime *runtime, int32_t thread_idx) {
     }
     if (timing != nullptr) timing->shutdown_start_cycles = get_sys_cnt_aicpu();
     while (!shutdown_ready_.load(std::memory_order_acquire)) {
+        if (core_swimlane_timer.due()) aicore_lifecycle_.checkpoint_core_swimlane_partition(thread_idx);
         service_args_dump(thread_idx);
         if (poll_swimlane && ++checks == 64) {
             checks = 0;

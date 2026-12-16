@@ -38,7 +38,7 @@ int L0RetainedRuns::initialize(
                    PTO_RUNTIME_ERR_INVALID_STATE;
     }
     if (core_count <= 0 || core_count > PLATFORM_MAX_CORES || register_table == 0 || !alloc || !free || !stop_live ||
-        (retain && !bind_thread)) {
+        !bind_thread) {
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
     channels_.emplace();
@@ -145,11 +145,24 @@ int L0RetainedRuns::reserve_slots(L0RingSize size) {
     L0ExecutionControl control{};
     control.slot_count = retained_ ? static_cast<uint32_t>(slots_.size()) : 1;
     control.continuous = retained_;
+    control.incremental_copy = 1;
     for (size_t i = 0; i < control.slot_count; ++i) {
         if (poisoned()) return PTO_RUNTIME_ERR_INVALID_STATE;
         auto &collector = slots_[i].collector.emplace();
         int rc = collector.reserve_slot(device_id_, core_count_, size, alloc_, free_, retained_ ? &rings[i] : nullptr);
         if (rc == 0) rc = collector.initialize_device_slot(register_table_, control.configs[i]);
+        if (rc == 0 && control.incremental_copy) {
+            rc = collector.initialize_live_drain(bind_thread_, &poisoned_, [this] {
+                request_stop_for_device_failure();
+            });
+            // Ordinary retirement uses the submitter's context. The control
+            // copy below must still succeed before the device can start.
+            if (rc != 0 && !retained_ && !collector.device_io_failed()) {
+                LOG_WARN("Core Swimlane reader startup failed (%d), copying at retirement", rc);
+                control.incremental_copy = 0;
+                rc = 0;
+            }
+        }
         if (collector.device_io_failed()) poisoned_.store(true);
         if (rc != 0) return rc;
     }
@@ -194,6 +207,13 @@ void L0RetainedRuns::discard_backing() {
     release_backing(true);
 }
 
+void L0RetainedRuns::pause_idle_readers() {
+    if (!pending_.empty()) return;
+    for (auto &slot : slots_) {
+        if (slot.collector && slot.phase == Phase::Free) slot.collector->request_live_drain_pause();
+    }
+}
+
 int L0RetainedRuns::run_begin(
     uint64_t recording_key, const std::string &output_prefix, uint32_t requested_mib, uint64_t *control_addr
 ) {
@@ -226,6 +246,11 @@ int L0RetainedRuns::run_begin(
         return rc;
     }
     if (first_run) ring_size_mib_.store(first_size.mib);
+    // Device selects the slot at execution entry. Watch all free slots
+    // while recordings are pending, including slots returned by the writer.
+    for (auto &slot : slots_) {
+        if (slot.collector && slot.phase == Phase::Free) slot.collector->resume_live_drain();
+    }
     *control_addr = reinterpret_cast<uint64_t>(control_);
     return 0;
 }
@@ -255,6 +280,7 @@ void L0RetainedRuns::release(Slot &slot) {
 bool L0RetainedRuns::withdraw(uint64_t recording_key) {
     std::lock_guard<std::mutex> lock(mutex_);
     pending_.erase(recording_key);
+    pause_idle_readers();
     return !poisoned();
 }
 
@@ -266,6 +292,7 @@ int L0RetainedRuns::publish(Slot &slot) {
 }
 
 int L0RetainedRuns::return_credit(Slot &slot) {
+    if (!pending_.empty() && !stopping_) slot.collector->resume_live_drain();
     auto &credit = control_->credits[&slot - slots_.data()];
     const uint64_t sequence = slot.execution_sequence;
     const int rc = profiling_copy_to_device(&credit.host_release_sequence, &sequence, sizeof(sequence));
@@ -290,6 +317,7 @@ int L0RetainedRuns::run_close(
     const auto &terminal = dfx_feature_end(*end, DfxExecutionFeature::CoreSwimlane);
     if (terminal.resource == 0 && (terminal.status != 0 || end->status != 0)) {
         pending_.erase(pending);
+        pause_idle_readers();
         return SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION;
     }
     if (terminal.resource == 0 || terminal.resource > (retained_ ? slots_.size() : 1) ||
@@ -314,6 +342,7 @@ int L0RetainedRuns::run_close(
     slot.output_prefix = std::move(pending->second);
     pending_.erase(pending);
     slot.close_sequence = ++close_sequence_;
+    pause_idle_readers();
     if (retained_) {
         slot.phase = Phase::Queued;
         changed_.notify_all();
@@ -399,25 +428,29 @@ bool L0RetainedRuns::flush(int timeout_ms, std::string *error) {
     return true;
 }
 
-void L0RetainedRuns::stop_writer(std::unique_lock<std::mutex> &lock) {
+void L0RetainedRuns::stop_workers(std::unique_lock<std::mutex> &lock) {
     stopping_ = true;
     changed_.notify_all();
     lock.unlock();
     if (writer_.joinable()) writer_.join();
     lock.lock();
+    // The publication writer has finished using collectors, including dequeued slots.
+    for (auto &slot : slots_) {
+        if (slot.collector) slot.collector->stop_live_drain();
+    }
 }
 
 void L0RetainedRuns::stop_for_device_failure() {
     std::lock_guard<std::mutex> finish_lock(finish_mutex_);
     std::unique_lock<std::mutex> lock(mutex_);
     poisoned_.store(true);
-    stop_writer(lock);
+    stop_workers(lock);
 }
 
 void L0RetainedRuns::abandon_after_device_reset() {
     std::lock_guard<std::mutex> finish_lock(finish_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
-    // The runner joined the writer before reset. The old device addresses are now stale.
+    // The runner joined the publication writer and live readers before reset. The old device addresses are now stale.
     discard_backing();
     clear_session();
     poisoned_.store(false);
@@ -428,7 +461,7 @@ void L0RetainedRuns::abandon_after_device_reset() {
 int L0RetainedRuns::finish() {
     std::lock_guard<std::mutex> finish_lock(finish_mutex_);
     std::unique_lock<std::mutex> lock(mutex_);
-    stop_writer(lock);
+    stop_workers(lock);
     int rc = publish_error_;
     if (poisoned()) return rc != 0 ? rc : PTO_RUNTIME_ERR_INVALID_STATE;
 

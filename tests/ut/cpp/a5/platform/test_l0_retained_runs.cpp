@@ -12,19 +12,65 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <optional>
 
 #include "capture_file.h"
 #include "common/platform/support/profiling_copy_fault.h"
-#include "host/l0_retained_runs.h"
+#include "host/profiling_copy.h"
+#include "reader_test_peer.h"
 #include "runtime_status/error_codes.h"
 
+extern "C" void fail_chip_run_allocation_after(int count);
 extern "C" int l0_test_hal_open_channels();
 extern "C" void l0_test_hal_reset();
 
 namespace {
+// Workers announce arrival before waiting. Teardown releases the gate even
+// when a fatal assertion ends the test before the normal release.
+class WorkerGate {
+public:
+    void arrive() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ++arrivals_;
+        changed_.notify_all();
+        EXPECT_TRUE(changed_.wait_for(lock, std::chrono::seconds(10), [this] {
+            return released_;
+        }));
+        ++departures_;
+    }
+
+    bool wait_for(unsigned count) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return changed_.wait_for(lock, std::chrono::seconds(5), [&] {
+            return arrivals_ >= count;
+        });
+    }
+
+    void release() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        released_ = true;
+        changed_.notify_all();
+    }
+
+    unsigned departures() const { return departures_.load(); }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    unsigned arrivals_{0};
+    std::atomic<unsigned> departures_{0};
+    bool released_{false};
+};
+
 class L0RetainedOwner : public testing::Test {
 protected:
     void SetUp() override {
@@ -36,6 +82,7 @@ protected:
     }
 
     void TearDown() override {
+        gate.release();
         owner.stop_for_device_failure();
         owner.abandon_after_device_reset();
         copy_fault::reset();
@@ -49,6 +96,11 @@ protected:
 
     int initialize(bool retained, std::function<int()> bind = {}) {
         continuous = retained;
+        if (!bind)
+            bind = [this] {
+                ++binds;
+                return 0;
+            };
         return owner.initialize(
             retained, 0, 1, 1,
             [this](size_t bytes, void *&ptr) -> int {
@@ -88,6 +140,28 @@ protected:
         );
     }
 
+    int fail_reader_bind() {
+        return initialize(false, [] {
+            return -71;
+        });
+    }
+
+    int hold_writer() {
+        return initialize(true, [this] {
+            // Both live readers bind during setup, before the first publication.
+            if (++binds == 3) gate.arrive();
+            return 0;
+        });
+    }
+
+    void hold_readers() {
+        copy_fault::Plan plan;
+        plan.after_from_device = [this](const void *, size_t size) {
+            if (size == sizeof(L0BufferState)) gate.arrive();
+        };
+        copy_fault::arm(plan);
+    }
+
     static uint64_t key(uint64_t identity) { return DFX_RECORDING_KEY_TAG | identity; }
 
     int run_begin(uint64_t identity, const std::string &directory, uint32_t requested = 0) {
@@ -97,6 +171,21 @@ protected:
             control = reinterpret_cast<L0ExecutionControl *>(address);
             expected_ack = &control->stop_ack;
         }
+        return rc;
+    }
+
+    int begin_with_reader_allocation_failure(unsigned slot, uint32_t requested = 0) {
+        // The slot's last setup copy initializes shared memory. Fail only the
+        // next Host allocation, before the reader can bind.
+        copy_fault::Plan plan;
+        plan.after_to_device = [&slot](const void *, size_t size) {
+            if (size == l0_dfx_data_size(1) && slot && --slot == 0) fail_chip_run_allocation_after(0);
+        };
+        copy_fault::arm(plan);
+        const int rc = run_begin(a, path.string(), requested);
+        fail_chip_run_allocation_after(-1);
+        copy_fault::reset();
+        EXPECT_EQ(slot, 0u);
         return rc;
     }
 
@@ -157,11 +246,12 @@ protected:
         end.samp_wrt = end.samp_wrt_before + (continuous ? 4 : 0);
         end.reserved = untrustworthy ? L0_DFX_STATUS_UNTRUSTWORTHY : L0_DFX_STATUS_STAGED;
         auto *state = l0_dfx_state(reinterpret_cast<void *>(args.dfx_shm), 0);
-        state->producer_stopped = continuous ? 0 : 1;
-        state->run_retired = continuous ? 1 : 0;
-        state->core_type = L0_DFX_CORE_TYPE_AIC;
+        L0BufferState retired{};
+        retired.producer_stopped = continuous ? 0 : 1;
+        retired.run_retired = continuous ? 1 : 0;
+        retired.core_type = L0_DFX_CORE_TYPE_AIC;
         std::memset(reinterpret_cast<void *>(ring), static_cast<int>(identity), 16);
-        return 0;
+        return profiling_copy_to_device(state, &retired, sizeof(retired));
     }
 
     CoreSwimlaneCaptureFile capture(uint64_t identity, bool read_payload = false) const {
@@ -174,6 +264,8 @@ protected:
 
     void *expected_ack{nullptr};
     int allocation_error{SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE};
+    WorkerGate gate;
+    std::atomic<unsigned> binds{0};
     L0RetainedRuns owner;
     L0ExecutionControl *control{nullptr};
     std::unordered_map<uint64_t, DfxExecutionEndRecord> ends;
@@ -191,23 +283,39 @@ protected:
     std::optional<std::string> original_visible;
 };
 
+TEST_F(L0RetainedOwner, RetainedCloseAdmitsSuccessorWhileReadersAreInFlight) {
+    ASSERT_EQ(initialize(true), 0);
+    hold_readers();
+    ASSERT_EQ(run_begin(a, path.string()), 0);
+    uint64_t first, second;
+    ASSERT_EQ(configure(a, first), 0);
+    ASSERT_TRUE(gate.wait_for(2));
+    ASSERT_EQ(run_close(a, true), 0);
+    ASSERT_EQ(run_begin(b, path.string()), 0);
+    ASSERT_EQ(configure(b, second), 0);
+    EXPECT_NE(first, second);
+    EXPECT_EQ(control->credits[0].host_release_sequence, 0u);
+    const auto *successor = l0_dfx_state(reinterpret_cast<void *>(control->configs[1].dfx_shm), 0);
+    auto resumed = std::make_shared<std::promise<void>>();
+    auto ready = resumed->get_future();
+    copy_fault::Plan plan;
+    plan.after_from_device = [successor, resumed](const void *src, size_t) {
+        if (src != successor) return;
+        copy_fault::reset();
+        resumed->set_value();
+    };
+    copy_fault::arm(plan);
+    gate.release();
+    ASSERT_EQ(ready.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    ASSERT_EQ(run_close(b, true), 0);
+    ASSERT_TRUE(owner.flush(5000, nullptr));
+    EXPECT_EQ(raw(a), std::string(16, static_cast<char>(a)));
+    EXPECT_EQ(raw(b), std::string(16, static_cast<char>(b)));
+    EXPECT_EQ(owner.finish(), 0);
+}
+
 TEST_F(L0RetainedOwner, SuccessorConfiguresItsOwnRingWhilePredecessorPublicationIsHeld) {
-    // The bind callback runs on the writer before its first D2H. A timeout
-    // bounds cleanup if an earlier assertion fails before the gate is released.
-    auto gate = std::make_shared<std::promise<void>>();
-    auto release = gate->get_future().share();
-    auto entered = std::make_shared<std::promise<void>>();
-    auto writing = entered->get_future();
-    ASSERT_EQ(
-        initialize(
-            true,
-            [release, entered] {
-                entered->set_value();
-                return release.wait_for(std::chrono::seconds(5)) == std::future_status::ready ? 0 : -1;
-            }
-        ),
-        0
-    );
+    ASSERT_EQ(hold_writer(), 0);
     EXPECT_TRUE(allocations.empty());
     ASSERT_EQ(run_begin(a, path.string()), 0);
     const size_t both_slots = allocations.size();
@@ -217,7 +325,7 @@ TEST_F(L0RetainedOwner, SuccessorConfiguresItsOwnRingWhilePredecessorPublication
     uint64_t first, second, reused;
     ASSERT_EQ(configure(a, first), 0);
     ASSERT_EQ(run_close(a, true), 0);
-    ASSERT_EQ(writing.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    ASSERT_TRUE(gate.wait_for(1));
     ASSERT_TRUE(owner.can_admit());
     ASSERT_EQ(run_begin(b, path.string()), 0);
     ASSERT_EQ(configure(b, second), 0);
@@ -229,7 +337,7 @@ TEST_F(L0RetainedOwner, SuccessorConfiguresItsOwnRingWhilePredecessorPublication
     EXPECT_EQ(configure(c, reused), SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL);
     EXPECT_FALSE(owner.flush(0, nullptr));
     ASSERT_EQ(run_close(b, true), 0);
-    gate->set_value();
+    gate.release();
     ASSERT_TRUE(owner.flush(5000, nullptr));
     EXPECT_EQ(raw(a), std::string(16, static_cast<char>(a)));
     EXPECT_EQ(raw(b), std::string(16, static_cast<char>(b)));
@@ -316,15 +424,7 @@ TEST_F(L0RetainedOwner, DefaultRingAllocationFailureLeavesOrdinaryWorkerReadyToR
 
 TEST_F(L0RetainedOwner, FailureReservingTheRingPairRollsBackBeforeOpeningAnyChannel) {
     fail_at_ring = 2;
-    ASSERT_EQ(
-        initialize(
-            true,
-            [] {
-                return 0;
-            }
-        ),
-        0
-    );
+    ASSERT_EQ(initialize(true), 0);
     EXPECT_NE(run_begin(a, path.string()), 0);
     EXPECT_FALSE(owner.poisoned());
     EXPECT_TRUE(allocations.empty());
@@ -335,15 +435,7 @@ TEST_F(L0RetainedOwner, FailureReservingTheRingPairRollsBackBeforeOpeningAnyChan
 }
 
 TEST_F(L0RetainedOwner, SerialRetainedRunsAlternateAndWithdrawLeavesThePreviousBaseLive) {
-    ASSERT_EQ(
-        initialize(
-            true,
-            [] {
-                return 0;
-            }
-        ),
-        0
-    );
+    ASSERT_EQ(initialize(true), 0);
     uint64_t first, second;
     ASSERT_EQ(run_begin(a, path.string()), 0);
     ASSERT_EQ(configure(a, first), 0);
@@ -373,15 +465,7 @@ TEST_F(L0RetainedOwner, SerialRetainedRunsAlternateAndWithdrawLeavesThePreviousB
 }
 
 TEST_F(L0RetainedOwner, LastRunOverwrittenDuringCopyCannotPublishCompleteData) {
-    ASSERT_EQ(
-        initialize(
-            true,
-            [] {
-                return 0;
-            }
-        ),
-        0
-    );
+    ASSERT_EQ(initialize(true), 0);
     expected_ring.mib = 1;
     ASSERT_EQ(run_begin(a, path.string(), expected_ring.mib), 0);
     uint64_t ring;
@@ -404,15 +488,7 @@ TEST_F(L0RetainedOwner, LastRunOverwrittenDuringCopyCannotPublishCompleteData) {
 }
 
 TEST_F(L0RetainedOwner, RejectedLiveWindowKeepsObservedCursorsInCaptureMetadata) {
-    ASSERT_EQ(
-        initialize(
-            true,
-            [] {
-                return 0;
-            }
-        ),
-        0
-    );
+    ASSERT_EQ(initialize(true), 0);
     ASSERT_EQ(run_begin(a, path.string()), 0);
     uint64_t ring;
     ASSERT_EQ(configure(a, ring, true), 0);
@@ -457,15 +533,7 @@ TEST(L0RingPairs, EveryPairCanSwitchOneRegisterWordAtAWindowBoundary) {
 }
 
 TEST_F(L0RetainedOwner, MissingEndQuarantinesRingsUntilReset) {
-    ASSERT_EQ(
-        initialize(
-            true,
-            [] {
-                return 0;
-            }
-        ),
-        0
-    );
+    ASSERT_EQ(initialize(true), 0);
     ASSERT_EQ(run_begin(a, path.string()), 0);
     uint64_t ring;
     ASSERT_EQ(configure(a, ring), 0);
@@ -478,15 +546,7 @@ TEST_F(L0RetainedOwner, MissingEndQuarantinesRingsUntilReset) {
 }
 
 TEST_F(L0RetainedOwner, FailedSessionStopQuarantinesBothRingsAndChannelHandles) {
-    ASSERT_EQ(
-        initialize(
-            true,
-            [] {
-                return 0;
-            }
-        ),
-        0
-    );
+    ASSERT_EQ(initialize(true), 0);
     ASSERT_EQ(run_begin(a, path.string()), 0);
     const auto live = allocations;
     uint64_t ring;
@@ -501,18 +561,361 @@ TEST_F(L0RetainedOwner, FailedSessionStopQuarantinesBothRingsAndChannelHandles) 
 }
 
 class L0SessionMode : public L0RetainedOwner,
-                      public testing::WithParamInterface<bool> {};
+                      public testing::WithParamInterface<bool> {
+protected:
+    // Optionally stage a linear batch before the wrapping batch.
+    void stage_wrap(
+        uint64_t id, const CoreSwimlaneCursor &begin, const CoreSwimlaneCursor &checkpoint,
+        const CoreSwimlaneCursor &end, std::optional<CoreSwimlaneCursor> initial = std::nullopt, bool accept_wrap = true
+    ) {
+        ASSERT_EQ(run_begin(id, path.string(), expected_ring.mib), 0);
+        const auto &config = control->configs[configurations % control->slot_count];
+        auto *state = l0_dfx_state(reinterpret_cast<void *>(config.dfx_shm), 0);
+        L0BufferState observed{};
+        ASSERT_EQ(profiling_copy_from_device(&observed, state, sizeof(observed)), 0);
+        ASSERT_EQ(observed.offered, 0u);
+        ASSERT_EQ(observed.acknowledged, 0u);
+        ASSERT_EQ(observed.accepted, 0u);
+
+        uint64_t address = 0;
+        ASSERT_EQ(configure(id, address), 0);
+        auto *ring = reinterpret_cast<char *>(address);
+        auto &start = *reinterpret_cast<L0CoreRegSnapshot *>(config.snapshots);
+        start.preflight_status = L0_DFX_PREFLIGHT_LIVE_MEASURED;
+        const auto first = initial.value_or(begin);
+        start.initial_wptr = first.wptr;
+        start.initial_samp_wrt = first.before;
+        start.initial_samp_wrt_after = first.after;
+        observed.core_type = L0_DFX_CORE_TYPE_AIC;
+        const auto stage = [&](const CoreSwimlaneCursor &from, const CoreSwimlaneCursor &to) {
+            const auto guard = l0_readback_guard_offset(from.wptr, config.buffer_len);
+            *reinterpret_cast<uint32_t *>(ring + guard) = L0_DFX_READBACK_GUARD;
+            observed.begin = from;
+            observed.end = to;
+            const uint32_t sequence = observed.accepted + 1;
+            observed.offered = sequence;
+            ASSERT_EQ(profiling_copy_to_device(state, &observed, sizeof(observed)), 0);
+            ASSERT_TRUE(copy_fault::wait_for_copy([state, sequence](const auto &) {
+                return state->acknowledged == sequence;
+            }));
+            ASSERT_EQ(profiling_copy_from_device(&observed, state, sizeof(observed)), 0);
+        };
+        if (initial) {
+            std::memset(ring + first.wptr, 'P', begin.wptr - first.wptr);
+            ASSERT_NO_FATAL_FAILURE(stage(first, begin));
+            observed.accepted = observed.offered;
+        }
+        std::memset(ring + begin.wptr, 'T', config.buffer_len - begin.wptr);
+        std::memset(ring + config.buffer_len, 'X', 32);
+        ASSERT_NO_FATAL_FAILURE(stage(begin, checkpoint));
+        if (accept_wrap) {
+            // Overwrite the old tail so publication needs the staged bytes.
+            std::memset(ring + begin.wptr, 0, config.buffer_len + 32 - begin.wptr);
+            *reinterpret_cast<uint32_t *>(ring + checkpoint.wptr - 4) = L0_DFX_READBACK_GUARD;
+            observed.accepted = observed.offered;
+        }
+        std::memset(ring + checkpoint.wptr, 'R', end.wptr - checkpoint.wptr);
+        auto &terminal = *reinterpret_cast<L0CoreEndSnapshot *>(config.end_snapshots);
+        terminal.wptr = end.wptr;
+        terminal.samp_wrt_before = end.before;
+        terminal.samp_wrt = end.after;
+        observed.producer_stopped = !continuous;
+        observed.run_retired = continuous;
+        ASSERT_EQ(profiling_copy_to_device(state, &observed, sizeof(observed)), 0);
+    }
+};
+
+TEST_F(L0RetainedOwner, IdleReaderExceptionDoesNotFailTheNextRun) {
+    ASSERT_EQ(initialize(true), 0);
+    ASSERT_EQ(run_begin(a, path.string()), 0);
+    const auto *unused = l0_dfx_state(reinterpret_cast<void *>(control->configs[1].dfx_shm), 0);
+    auto injected = std::make_shared<std::atomic<bool>>(false);
+    copy_fault::Plan plan;
+    plan.after_from_device = [unused, injected](const void *source, size_t) {
+        if (source == unused && !injected->exchange(true)) throw std::bad_alloc();
+    };
+    copy_fault::arm(plan);
+    ASSERT_TRUE(copy_fault::wait_for_copy([&](const auto &) {
+        return injected->load();
+    }));
+    copy_fault::reset();
+    for (const auto id : {a, b}) {
+        if (id == b) ASSERT_EQ(run_begin(b, path.string()), 0);
+        uint64_t ring = 0;
+        ASSERT_EQ(configure(id, ring), 0);
+        ASSERT_EQ(run_close(id, true), 0);
+        ASSERT_TRUE(owner.flush(5000, nullptr));
+        const auto saved = capture(id, true);
+        EXPECT_EQ(saved.payload, std::string(16, static_cast<char>(id)));
+        EXPECT_NE(saved.metadata.find("\n  \"capture_complete\": true"), std::string::npos);
+    }
+    EXPECT_EQ(owner.finish(), 0);
+}
+
+TEST_P(L0SessionMode, UnknownCoreCannotPublishAnAcceptedPrefixWithAnEmptyTail) {
+    ASSERT_EQ(initialize(GetParam()), 0);
+    expected_ring = {1};
+    const auto len = expected_ring.length();
+    const CoreSwimlaneCursor checkpoint{16, len + 48, len + 48};
+    ASSERT_NO_FATAL_FAILURE(stage_wrap(a, {len - 64, len - 64, len - 64}, checkpoint, checkpoint));
+    auto *state = l0_dfx_state(reinterpret_cast<void *>(control->configs[0].dfx_shm), 0);
+    const uint32_t unknown = L0_DFX_CORE_TYPE_UNKNOWN;
+    ASSERT_EQ(profiling_copy_to_device(&state->core_type, &unknown, sizeof(unknown)), 0);
+    EXPECT_EQ(run_close(a, true) == 0, continuous);
+    EXPECT_EQ(owner.flush(5000, nullptr), !continuous);
+    const auto saved = capture(a, true);
+    EXPECT_TRUE(saved.payload.empty());
+    EXPECT_NE(saved.metadata.find("\"live_batch_count\": 1"), std::string::npos);
+    EXPECT_NE(saved.metadata.find("\n  \"capture_complete\": false"), std::string::npos);
+    EXPECT_NE(saved.metadata.find("\"raw_transport_complete\": false"), std::string::npos);
+    EXPECT_EQ(owner.finish() != 0, continuous);
+}
+
+TEST_P(L0SessionMode, ShortRunsPublishWithoutLiveBatches) {
+    ASSERT_EQ(initialize(GetParam()), 0);
+    for (const auto id : {a, b, c}) {
+        ASSERT_EQ(run_begin(id, path.string()), 0);
+        EXPECT_EQ(control->incremental_copy, 1u);
+        if (id == a) EXPECT_EQ(binds.load(), GetParam() ? 2u : 1u);
+        uint64_t ring = 0;
+        ASSERT_EQ(configure(id, ring), 0);
+        ASSERT_EQ(run_close(id, true), 0);
+        ASSERT_TRUE(owner.flush(5000, nullptr));
+        const auto saved = capture(id, true);
+        EXPECT_EQ(saved.payload, std::string(16, static_cast<char>(id)));
+        EXPECT_NE(saved.metadata.find("\"live_batch_count\": 0"), std::string::npos);
+        EXPECT_EQ(binds.load(), GetParam() ? 3u : 1u);
+    }
+    EXPECT_EQ(owner.finish(), 0);
+}
+
+TEST_P(L0SessionMode, RetirementWakesWaitingReaderBeforeReusingSlot) {
+    ASSERT_EQ(initialize(GetParam()), 0);
+    for (const auto id : {a, b, c}) {
+        ASSERT_EQ(run_begin(id, path.string()), 0);
+        const size_t index = configurations % control->slot_count;
+        uint64_t ring = 0;
+        ASSERT_EQ(configure(id, ring), 0);
+        const auto *states = l0_dfx_state(reinterpret_cast<void *>(control->configs[index].dfx_shm), 0);
+        auto waiting = std::make_shared<std::promise<void>>();
+        auto ready = waiting->get_future();
+        copy_fault::Plan plan;
+        plan.after_from_device = [this, states, index, waiting](const void *source, size_t size) {
+            if (source != states || size != sizeof(L0BufferState)) return;
+            copy_fault::reset();
+            EXPECT_TRUE(CoreSwimlaneReaderTestPeer::wait_for_pause(owner, index, *waiting));
+        };
+        copy_fault::arm(plan);
+        ASSERT_EQ(ready.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        ASSERT_EQ(run_close(id, true), 0);
+        ASSERT_TRUE(owner.flush(5000, nullptr));
+        ASSERT_TRUE(CoreSwimlaneReaderTestPeer::readers_idle(owner));
+        EXPECT_EQ(raw(id), std::string(16, static_cast<char>(id)));
+    }
+    EXPECT_EQ(owner.finish(), 0);
+}
+
+TEST_P(L0SessionMode, LiveReadersSleepAfterWithdrawalAndResumeWithoutRebinding) {
+    ASSERT_EQ(initialize(GetParam()), 0);
+    const unsigned readers = GetParam() ? 2u : 1u;
+    for (const auto id : {a, b, c}) {
+        copy_fault::reset();
+        ASSERT_EQ(run_begin(id, path.string()), 0);
+        EXPECT_EQ(control->incremental_copy, 1u);
+        ASSERT_TRUE(copy_fault::wait_for_copy([](const auto &counts) {
+            return counts.from_device_calls > 0;
+        }));
+        ASSERT_TRUE(withdraw(id));
+        EXPECT_EQ(binds.load(), readers);
+        ASSERT_TRUE(CoreSwimlaneReaderTestPeer::readers_idle(owner));
+    }
+    EXPECT_EQ(owner.finish(), 0);
+    EXPECT_TRUE(allocations.empty());
+}
+
+TEST_P(L0SessionMode, ShortMovingWrapStagesTailThenHeadAndClearsOffersBeforeReuse) {
+    ASSERT_EQ(initialize(GetParam()), 0);
+    expected_ring = {2};
+    for (const auto id : {a, b, c}) {
+        ASSERT_NO_FATAL_FAILURE(
+            stage_wrap(id, {expected_ring.length() - 64, 1000, 1008}, {16, 1112, 1120}, {24, 1120, 1120})
+        );
+        ASSERT_EQ(run_close(id, true), 0);
+        ASSERT_TRUE(owner.flush(5000, nullptr));
+        // Retained sessions also bind one publication writer.
+        EXPECT_EQ(binds.load(), GetParam() ? 3u : 1u);
+        ASSERT_TRUE(CoreSwimlaneReaderTestPeer::readers_idle(owner));
+        const auto saved = capture(id, true);
+        EXPECT_EQ(
+            saved.payload,
+            std::string(64, 'T') + std::string(32, 'X') + std::string(16, static_cast<char>(id)) + std::string(8, 'R')
+        );
+        EXPECT_NE(saved.metadata.find("\"live_batch_count\": 1"), std::string::npos);
+    }
+    EXPECT_EQ(owner.finish(), 0);
+}
+
+TEST_P(L0SessionMode, UnacceptedFirstBatchChecksOnlyTheTerminalWindow) {
+    ASSERT_EQ(initialize(GetParam()), 0);
+    expected_ring = {1};
+    const auto len = expected_ring.length();
+    for (const auto id : {a, b}) {
+        // GM advances 152 bytes. The sampler can generate 32 extra bytes,
+        // but a count of only 120 proves the terminal range is too long.
+        const bool extra = id == a;
+        const auto count = extra ? len + 120 : len + 56;
+        ASSERT_NO_FATAL_FAILURE(stage_wrap(
+            id, {len - 64, len - 64, len - 64}, {16, len + 16, len + 16}, {56, count, count}, std::nullopt, false
+        ));
+        EXPECT_EQ(run_close(id, true) == 0, extra || continuous);
+        EXPECT_EQ(owner.flush(5000, nullptr), extra || !continuous);
+        const auto saved = capture(id, true);
+        EXPECT_NE(saved.metadata.find("\"live_batch_count\": 0"), std::string::npos);
+        if (extra) {
+            EXPECT_EQ(saved.payload.size(), 152u);
+            EXPECT_NE(saved.metadata.find("\n  \"capture_complete\": true"), std::string::npos);
+        } else {
+            EXPECT_TRUE(saved.payload.empty());
+            EXPECT_NE(saved.metadata.find("\"capture_error\": 2"), std::string::npos);
+            EXPECT_NE(saved.metadata.find("\n  \"capture_complete\": false"), std::string::npos);
+        }
+    }
+    EXPECT_EQ(owner.finish() != 0, continuous);
+}
+
+TEST_P(L0SessionMode, RolloverKeepsTheLowerBoundOfAMovingCounter) {
+    ASSERT_EQ(initialize(GetParam()), 0);
+    expected_ring = {1};
+    const auto len = expected_ring.length();
+    for (const auto id : {a, b}) {
+        // The counter wraps during the initial read or before the checkpoint.
+        // WPTR was sampled at the lower bound of each moving bracket.
+        const uint32_t before = UINT32_MAX - 31;
+        ASSERT_NO_FATAL_FAILURE(
+            stage_wrap(id, {len - 64, before, id == a ? 32u : before}, {16, 80, id == a ? 80u : 112u}, {56, 120, 120})
+        );
+        ASSERT_EQ(run_close(id, true), 0);
+        ASSERT_TRUE(owner.flush(5000, nullptr));
+        const auto saved = capture(id, true);
+        EXPECT_EQ(saved.payload.size(), 152u);
+        EXPECT_NE(saved.metadata.find("\"live_batch_count\": 1"), std::string::npos);
+    }
+    EXPECT_EQ(owner.finish(), 0);
+}
+
+TEST_P(L0SessionMode, CounterRolloverPreservesTheTotalByteBound) {
+    ASSERT_EQ(initialize(GetParam()), 0);
+    const auto len = expected_ring.length();
+    // Both parts fit independently, but the counter only advances 120 bytes
+    // across zero while the GM window spans 152 bytes.
+    ASSERT_NO_FATAL_FAILURE(stage_wrap(a, {len - 64, UINT32_MAX - 31, UINT32_MAX - 31}, {16, 48, 80}, {56, 88, 88}));
+    EXPECT_EQ(run_close(a, true) == 0, continuous);
+    EXPECT_EQ(owner.flush(5000, nullptr), !continuous);
+    const auto saved = capture(a, true);
+    EXPECT_TRUE(saved.payload.empty());
+    EXPECT_NE(saved.metadata.find("\"raw_bytes\": 0"), std::string::npos);
+    EXPECT_NE(saved.metadata.find("\"capture_error\": 2"), std::string::npos);
+    EXPECT_NE(saved.metadata.find("\n  \"capture_complete\": false"), std::string::npos);
+    EXPECT_EQ(owner.finish() != 0, continuous);
+}
+
+TEST_P(L0SessionMode, MovingWrapAndTailMustAgreeOnTheTotalByteCount) {
+    ASSERT_EQ(initialize(GetParam()), 0);
+    const auto len = expected_ring.length();
+    ASSERT_NO_FATAL_FAILURE(
+        stage_wrap(a, {len - 64, len - 64, len - 64}, {16, len + 16, len + 48}, {56, len + 56, len + 56})
+    );
+    // The two local ranges allow 112 + 40 bytes, but the endpoints prove only 120.
+    EXPECT_EQ(run_close(a, true) == 0, continuous);
+    EXPECT_EQ(owner.flush(5000, nullptr), !continuous);
+    const auto saved = capture(a, true);
+    EXPECT_TRUE(saved.payload.empty());
+    EXPECT_NE(saved.metadata.find("\"capture_error\": 2"), std::string::npos);
+    EXPECT_NE(saved.metadata.find("\n  \"capture_complete\": false"), std::string::npos);
+    EXPECT_FALSE(owner.poisoned());
+    EXPECT_EQ(owner.finish() != 0, continuous);
+}
+
+TEST_P(L0SessionMode, ExtraGeneratedBytesDoNotExtendOrDiscardGmSamples) {
+    ASSERT_EQ(initialize(GetParam()), 0);
+    expected_ring = {1};
+    const auto len = expected_ring.length();
+    const auto mid = len - 64;
+    const auto first = mid - len / 8;
+    for (const auto id : {a, b}) {
+        // B to D advances 152 bytes in GM, but the sampler counts 184.
+        // Try both a stable and a moving counter at the wrapping checkpoint.
+        const auto before = id == a ? len + 80 : len + 48;
+        ASSERT_NO_FATAL_FAILURE(stage_wrap(
+            id, {mid, mid, mid}, {16, before, len + 80}, {56, len + 120, len + 120},
+            CoreSwimlaneCursor{first, first, first + 32}
+        ));
+        ASSERT_EQ(run_close(id, true), 0);
+        ASSERT_TRUE(owner.flush(5000, nullptr));
+        const auto saved = capture(id, true);
+        EXPECT_EQ(
+            saved.payload, std::string(len / 8, 'P') + std::string(64, 'T') + std::string(32, 'X') +
+                               std::string(16, static_cast<char>(id)) + std::string(40, 'R')
+        );
+        EXPECT_NE(saved.metadata.find("\"capture_error\": 0"), std::string::npos);
+        EXPECT_NE(saved.metadata.find("\n  \"capture_complete\": true"), std::string::npos);
+    }
+    EXPECT_EQ(owner.finish(), 0);
+}
+
+TEST_P(L0SessionMode, TwoAcceptedBatchesMustMatchTheIntermediateCounter) {
+    ASSERT_EQ(initialize(GetParam()), 0);
+    expected_ring = {1};
+    const auto len = expected_ring.length();
+    const auto mid = len - 64;
+    const auto first = mid - len / 8;
+    // The start bracket allows 32 extra bytes, but the stable midpoint and
+    // terminal counts prove that the last 112 + 40 bytes should total only 120.
+    ASSERT_NO_FATAL_FAILURE(stage_wrap(
+        a, {mid, mid, mid}, {16, len + 16, len + 48}, {56, len + 56, len + 56},
+        CoreSwimlaneCursor{first, first - 32, first}
+    ));
+    EXPECT_EQ(run_close(a, true) == 0, continuous);
+    EXPECT_EQ(owner.flush(5000, nullptr), !continuous);
+    const auto saved = capture(a, true);
+    EXPECT_TRUE(saved.payload.empty());
+    EXPECT_NE(saved.metadata.find("\"live_batch_count\": 2"), std::string::npos);
+    EXPECT_NE(saved.metadata.find("\"capture_error\": 2"), std::string::npos);
+    EXPECT_NE(saved.metadata.find("\n  \"capture_complete\": false"), std::string::npos);
+    EXPECT_FALSE(owner.poisoned());
+    EXPECT_EQ(owner.finish() != 0, continuous);
+}
+
+TEST_P(L0SessionMode, RetiredTailUsesOnlyAcceptedBatchCounters) {
+    ASSERT_EQ(initialize(GetParam()), 0);
+    expected_ring = {1};
+    const auto len = expected_ring.length();
+    const auto mid = len - 64;
+    const auto first = mid - len / 8;
+    for (const auto id : {a, b}) {
+        // Only the unaccepted offer has a counter inconsistent with the initial cursor.
+        const bool accepted = id == a;
+        const auto count = accepted ? len + 48 : len + 16;
+        ASSERT_NO_FATAL_FAILURE(stage_wrap(
+            id, {mid, mid - 32, mid}, {16, count, count}, {56, len + 88, len + 88},
+            CoreSwimlaneCursor{first, first, first}, accepted
+        ));
+        ASSERT_EQ(run_close(id, true), 0);
+        ASSERT_TRUE(owner.flush(5000, nullptr));
+        const auto saved = capture(id, true);
+        EXPECT_EQ(
+            saved.payload, std::string(len / 8, 'P') + std::string(64, 'T') + std::string(32, 'X') +
+                               std::string(16, static_cast<char>(id)) + std::string(40, 'R')
+        );
+        EXPECT_NE(
+            saved.metadata.find(accepted ? "\"live_batch_count\": 2" : "\"live_batch_count\": 1"), std::string::npos
+        );
+    }
+    EXPECT_EQ(owner.finish(), 0);
+}
 
 TEST_P(L0SessionMode, DeviceAllocationErrorReturnsOriginalStatusAndBlocksNewRuns) {
-    ASSERT_EQ(
-        initialize(
-            GetParam(),
-            [] {
-                return 0;
-            }
-        ),
-        0
-    );
+    ASSERT_EQ(initialize(GetParam()), 0);
     fail_at_ring = GetParam() ? 2 : 1;
     allocation_error = 507899;
     EXPECT_EQ(run_begin(a, path.string()), allocation_error);
@@ -523,15 +926,7 @@ TEST_P(L0SessionMode, DeviceAllocationErrorReturnsOriginalStatusAndBlocksNewRuns
 
 TEST_P(L0SessionMode, StoppedProducerWithUnwritableOutputAllowsNextCapture) {
     const bool retained = GetParam();
-    ASSERT_EQ(
-        initialize(
-            retained,
-            [] {
-                return 0;
-            }
-        ),
-        0
-    );
+    ASSERT_EQ(initialize(retained), 0);
     auto regular_file = path / "file";
     std::ofstream(regular_file).put('x');
     ASSERT_EQ(run_begin(a, regular_file.string()), 0);
@@ -553,15 +948,7 @@ TEST_P(L0SessionMode, StoppedProducerWithUnwritableOutputAllowsNextCapture) {
 
 TEST_P(L0SessionMode, FirstCaptureLatchesLengthAndLaterZeroInheritsIt) {
     const bool retained = GetParam();
-    ASSERT_EQ(
-        initialize(
-            retained,
-            [] {
-                return 0;
-            }
-        ),
-        0
-    );
+    ASSERT_EQ(initialize(retained), 0);
     expected_ring = {1};
     EXPECT_EQ(run_begin(a, path.string(), 4096), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
     EXPECT_TRUE(allocations.empty());
@@ -589,20 +976,7 @@ TEST_P(L0SessionMode, FirstCaptureLatchesLengthAndLaterZeroInheritsIt) {
 INSTANTIATE_TEST_SUITE_P(OrdinaryAndRetained, L0SessionMode, testing::Bool());
 
 TEST_F(L0RetainedOwner, FaultStopJoinsWriterAndPreservesSessionUntilReset) {
-    auto entered = std::make_shared<std::promise<void>>();
-    auto writing = entered->get_future();
-    std::promise<void> resume;
-    auto gate = resume.get_future().share();
-    ASSERT_EQ(
-        initialize(
-            true,
-            [entered, gate] {
-                entered->set_value();
-                return gate.wait_for(std::chrono::seconds(5)) == std::future_status::ready ? 0 : -1;
-            }
-        ),
-        0
-    );
+    ASSERT_EQ(hold_writer(), 0);
     expected_ring = {1};
     ASSERT_EQ(run_begin(a, path.string(), 1), 0);
     const auto live = allocations;
@@ -610,15 +984,16 @@ TEST_F(L0RetainedOwner, FaultStopJoinsWriterAndPreservesSessionUntilReset) {
     uint64_t ring;
     ASSERT_EQ(configure(a, ring), 0);
     ASSERT_EQ(run_close(a, true), 0);
-    ASSERT_EQ(writing.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    ASSERT_TRUE(gate.wait_for(1));
 
     owner.request_stop_for_device_failure();
     auto stopped = std::async(std::launch::async, [this] {
         owner.stop_for_device_failure();
+        return notifications.load();
     });
-    EXPECT_EQ(stopped.wait_for(std::chrono::milliseconds(30)), std::future_status::timeout);
-    resume.set_value();
-    stopped.get();
+    EXPECT_TRUE(CoreSwimlaneReaderTestPeer::stopping_writer(owner));
+    gate.release();
+    EXPECT_EQ(stopped.get(), 1);
     owner.stop_for_device_failure();
     EXPECT_EQ(notifications.load(), 1);
     EXPECT_NE(owner.finish(), 0);
@@ -642,12 +1017,141 @@ TEST_F(L0RetainedOwner, FaultStopJoinsWriterAndPreservesSessionUntilReset) {
     EXPECT_EQ(allocations, live);
 }
 
+TEST_F(L0RetainedOwner, FaultStopJoinsBothAdmittedLiveReadersBeforeReset) {
+    ASSERT_EQ(initialize(true), 0);
+
+    hold_readers();
+    ASSERT_EQ(run_begin(a, path.string()), 0);
+    const auto live = allocations;
+    ASSERT_TRUE(gate.wait_for(2));
+
+    owner.request_stop_for_device_failure();
+    auto stopped = std::async(std::launch::async, [this] {
+        owner.stop_for_device_failure();
+        return gate.departures();
+    });
+    EXPECT_TRUE(CoreSwimlaneReaderTestPeer::stopping_reader(owner));
+    gate.release();
+    EXPECT_EQ(stopped.get(), 2u);
+    EXPECT_TRUE(owner.poisoned());
+    EXPECT_EQ(allocations, live);
+    owner.abandon_after_device_reset();
+    EXPECT_EQ(allocations, live);
+}
+
+class OrdinaryReaderAllocationFailure : public L0RetainedOwner,
+                                        public testing::WithParamInterface<uint32_t> {};
+
+TEST_P(OrdinaryReaderAllocationFailure, FallsBackToTerminalReadback) {
+    if (GetParam()) expected_ring.mib = GetParam();
+    ASSERT_EQ(initialize(false), 0);
+    ASSERT_EQ(begin_with_reader_allocation_failure(1, GetParam()), 0);
+    EXPECT_EQ(binds.load(), 0u);
+    EXPECT_EQ(control->incremental_copy, 0u);
+    uint64_t ring = 0;
+    ASSERT_EQ(configure(a, ring), 0);
+    ASSERT_EQ(run_close(a, true), 0);
+    EXPECT_EQ(raw(a), std::string(16, static_cast<char>(a)));
+    EXPECT_FALSE(owner.poisoned());
+    EXPECT_EQ(owner.finish(), 0);
+    EXPECT_TRUE(allocations.empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(DefaultAndExplicitRing, OrdinaryReaderAllocationFailure, testing::Values(0u, 1u));
+
+TEST_F(L0RetainedOwner, RetainedReaderAllocationFailureReleasesBothSlotsAndAllowsRetry) {
+    ASSERT_EQ(initialize(true), 0);
+    EXPECT_EQ(begin_with_reader_allocation_failure(2), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
+    EXPECT_EQ(binds.load(), 1u);
+    EXPECT_FALSE(owner.poisoned());
+    EXPECT_TRUE(allocations.empty());
+    ASSERT_EQ(run_begin(b, path.string()), 0);
+    EXPECT_EQ(control->incremental_copy, 1u);
+    uint64_t ring = 0;
+    ASSERT_EQ(configure(b, ring), 0);
+    ASSERT_EQ(run_close(b, true), 0);
+    ASSERT_TRUE(owner.flush(5000, nullptr));
+    EXPECT_EQ(raw(b), std::string(16, static_cast<char>(b)));
+    EXPECT_EQ(owner.finish(), 0);
+}
+
+TEST_F(L0RetainedOwner, OrdinaryReaderBindFailureFallsBackToTerminalReadback) {
+    ASSERT_EQ(fail_reader_bind(), 0);
+    for (const auto id : {a, b}) {
+        ASSERT_EQ(run_begin(id, path.string()), 0);
+        EXPECT_EQ(control->incremental_copy, 0u);
+        uint64_t ring = 0;
+        ASSERT_EQ(configure(id, ring), 0);
+        ASSERT_EQ(run_close(id, true), 0);
+        EXPECT_EQ(raw(id), std::string(16, static_cast<char>(id)));
+        EXPECT_FALSE(owner.poisoned());
+    }
+    EXPECT_EQ(owner.finish(), 0);
+    EXPECT_TRUE(allocations.empty());
+}
+
+TEST_F(L0RetainedOwner, TerminalReadbackRejectsOvercopyWithoutAReader) {
+    ASSERT_EQ(fail_reader_bind(), 0);
+    ASSERT_EQ(run_begin(a, path.string()), 0);
+    ASSERT_EQ(control->incremental_copy, 0u);
+    const auto &config = control->configs[0];
+    uint64_t ring = 0;
+    ASSERT_EQ(configure(a, ring), 0);
+    auto &start = *reinterpret_cast<L0CoreRegSnapshot *>(config.snapshots);
+    start.preflight_status = L0_DFX_PREFLIGHT_LIVE_MEASURED;
+    start.initial_samp_wrt = start.initial_samp_wrt_after = 1000;
+    auto &end = *reinterpret_cast<L0CoreEndSnapshot *>(config.end_snapshots);
+    end.wptr = 64;
+    end.samp_wrt_before = end.samp_wrt = 1032;
+    EXPECT_NE(run_close(a, true), 0);
+    const auto saved = capture(a, true);
+    EXPECT_TRUE(saved.payload.empty());
+    EXPECT_NE(saved.metadata.find("\"capture_error\": 2"), std::string::npos);
+    EXPECT_EQ(owner.finish(), 0);
+}
+
+TEST_F(L0RetainedOwner, FailedControlCopyAfterReaderBindFailureQuarantinesDevice) {
+    ASSERT_EQ(fail_reader_bind(), 0);
+    copy_fault::Plan plan{};
+    plan.fail_to_device_size = sizeof(L0ExecutionControl);
+    plan.fail_rc = -72;
+    copy_fault::arm(plan);
+    EXPECT_EQ(run_begin(a, path.string()), -72);
+    EXPECT_EQ(copy_fault::counts().to_device_failures, 1);
+    EXPECT_TRUE(owner.poisoned());
+    EXPECT_NE(run_begin(b, path.string()), 0);
+}
+
+TEST_F(L0RetainedOwner, RetainedReaderBindFailureReleasesBothSlotsAndAllowsRetry) {
+    ASSERT_EQ(
+        initialize(
+            true,
+            [this] {
+                return ++binds == 2 ? -71 : 0;
+            }
+        ),
+        0
+    );
+    EXPECT_EQ(run_begin(a, path.string()), -71);
+    EXPECT_FALSE(owner.poisoned());
+    EXPECT_TRUE(allocations.empty());
+    EXPECT_EQ(configurations, 0u);
+    ASSERT_EQ(run_begin(b, path.string()), 0);
+    EXPECT_EQ(control->incremental_copy, 1u);
+    uint64_t ring = 0;
+    ASSERT_EQ(configure(b, ring), 0);
+    ASSERT_EQ(run_close(b, true), 0);
+    ASSERT_TRUE(owner.flush(5000, nullptr));
+    EXPECT_EQ(raw(b), std::string(16, static_cast<char>(b)));
+    EXPECT_EQ(owner.finish(), 0);
+}
+
 TEST_F(L0RetainedOwner, FailedWriterBindQuarantinesAllGMAndWakesFlush) {
     ASSERT_EQ(
         initialize(
             true,
-            [] {
-                return -70;
+            [this] {
+                return ++binds <= 2 ? 0 : -70;
             }
         ),
         0

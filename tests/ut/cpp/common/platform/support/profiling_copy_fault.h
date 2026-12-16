@@ -29,6 +29,7 @@ struct Plan {
     // Transfer size, in bytes, whose host-to-device copy must fail. 0 disables.
     size_t fail_to_device_size{0};
     std::function<void(const void *, size_t)> after_from_device{};
+    std::function<void(const void *, size_t)> after_to_device{};
 };
 
 struct Counts {
@@ -41,5 +42,8 @@ struct Counts {
 void arm(const Plan &plan);
 void reset();
 Counts counts();
+
+// The predicate runs under the copy lock and can inspect the mock device memory.
+bool wait_for_copy(const std::function<bool(const Counts &)> &ready);
 
 }  // namespace copy_fault

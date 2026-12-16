@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "aicpu/device_run_result_base_aicpu.h"
 #include "common/l0_profiling.h"
@@ -45,12 +46,15 @@ int diagnostic_reads = 0;
 bool l0_enabled = false;
 std::array<const Handshake *, kCores> reports_by_physical_id{};
 std::array<int, kCores> start_cursors{};
+std::vector<uint32_t> core_swimlane_checkpoints;
 int snapshots = 0;
 std::array<int, kCores> snapshot_types{};
 }  // namespace
 
 extern "C" uint64_t get_platform_phase_base() { return 0; }
 extern "C" bool is_l0_swimlane_enabled() { return l0_enabled; }
+bool is_core_swimlane_incremental_copy_enabled() { return l0_enabled; }
+void checkpoint_core_swimlane_capture(uint32_t physical_id) { core_swimlane_checkpoints.push_back(physical_id); }
 void l0_live_capture_task_start(uint32_t physical_id) {
     ASSERT_LT(physical_id, reports_by_physical_id.size());
     const auto *worker = reports_by_physical_id[physical_id];
@@ -186,6 +190,7 @@ protected:
         l0_enabled = false;
         reports_by_physical_id.fill(nullptr);
         start_cursors.fill(0);
+        core_swimlane_checkpoints.clear();
         snapshots = 0;
         snapshot_types.fill(-1);
         for (auto &count : retirements)
@@ -210,30 +215,48 @@ protected:
 };
 
 class SchedulerHandshakeCursors : public SchedulerRetirement,
-                                  public testing::WithParamInterface<bool> {};
-
-TEST_P(SchedulerHandshakeCursors, OnlyAcceptedPhysicalWorkersSampleBeforePayloadPublication) {
+                                  public testing::WithParamInterface<bool> {
+protected:
     std::array<uint64_t, kCores> regs{};
-    auto *workers = runtime->get_workers();
-    for (int i = 0; i < kCores; ++i) {
-        const auto physical_id = kCores - 1 - i;
-        regs[physical_id] = physical_id + 1;
-        workers[i].physical_core_id = physical_id;
-        workers[i].aicore_done = i + 1;
-        workers[i].task = 0;
-        reports_by_physical_id[physical_id] = &workers[i];
-    }
-    // An out-of-range report has no usable physical identity. Its window must remain closed.
-    workers[0].physical_core_id = kCores;
-    l0_enabled = true;
-    ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, reinterpret_cast<uint64_t>(regs.data())), 0);
-    for (int owner = 0; owner < 2; ++owner) {
-        if (GetParam()) {
-            context->handshake_owned_clusters(runtime.get(), owner, 2);
-        } else {
-            context->handshake_partition(runtime.get(), owner, 2);
+    void handshake(bool invalid) {
+        auto *workers = runtime->get_workers();
+        for (int i = 0; i < kCores; ++i) {
+            const auto physical_id = kCores - 1 - i;
+            regs[physical_id] = physical_id + 1;
+            workers[i].physical_core_id = physical_id;
+            workers[i].aicore_done = i + 1;
+            workers[i].task = 0;
+            reports_by_physical_id[physical_id] = &workers[i];
+        }
+        // An out-of-range report has no usable physical identity. Its window must remain closed.
+        if (invalid) workers[0].physical_core_id = kCores;
+        l0_enabled = true;
+        ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, reinterpret_cast<uint64_t>(regs.data())), 0);
+        for (int owner = 0; owner < 2; ++owner) {
+            if (GetParam()) {
+                context->handshake_owned_clusters(runtime.get(), owner, 2);
+            } else {
+                context->handshake_partition(runtime.get(), owner, 2);
+            }
         }
     }
+};
+
+TEST_P(SchedulerHandshakeCursors, EachCheckpointVisitsOnlyItsOwnersPhysicalCores) {
+    handshake(false);
+    ASSERT_FALSE(context->handshake_failed());
+    context->assign_own_clusters(0);
+    context->assign_own_clusters(1);
+    context->checkpoint_core_swimlane_partition(0);
+    EXPECT_EQ(core_swimlane_checkpoints, (std::vector<uint32_t>{5, 3, 2}));
+    core_swimlane_checkpoints.clear();
+    context->checkpoint_core_swimlane_partition(1);
+    EXPECT_EQ(core_swimlane_checkpoints, (std::vector<uint32_t>{4, 1, 0}));
+}
+
+TEST_P(SchedulerHandshakeCursors, OnlyAcceptedPhysicalWorkersSampleBeforePayloadPublication) {
+    handshake(true);
+    const auto *workers = runtime->get_workers();
     EXPECT_TRUE(context->handshake_failed());
     EXPECT_EQ(workers[0].task, 0u);
     for (int physical_id = 0; physical_id < kCores; ++physical_id)

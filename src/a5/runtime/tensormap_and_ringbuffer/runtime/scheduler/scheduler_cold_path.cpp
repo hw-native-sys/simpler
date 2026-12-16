@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "scheduler_context.h"
+
 #include "utils/fatal_shutdown_latch.h"
 
 #include <cinttypes>
@@ -569,6 +570,14 @@ int32_t SchedulerContext::shutdown(int32_t thread_idx) {
 #endif
 
     return retire_cores(core_trackers_[thread_idx].core_ids(), core_trackers_[thread_idx].core_num());
+}
+
+void SchedulerContext::checkpoint_core_swimlane_partition(int32_t thread_idx) const {
+    const auto &tracker = core_trackers_[thread_idx];
+    for (int32_t i = 0; i < tracker.core_num(); ++i) {
+        const int32_t worker = tracker.get_core_id_by_offset(i);
+        checkpoint_core_swimlane_capture(physical_core_id(worker));
+    }
 }
 
 // Called by the last completion-gate participant. Each release word was cleared
@@ -1388,7 +1397,9 @@ void SchedulerContext::bind_runtime(RuntimeContext *rt) {
 }
 
 void SchedulerContext::wait_for_orchestration_done_before_dispatch(Runtime *runtime, int32_t thread_idx) {
+    CoreSwimlaneCheckpointTimer core_swimlane_timer;
     while (!orchestration_done() && !completed_.load(std::memory_order_acquire)) {
+        if (core_swimlane_timer.due()) checkpoint_core_swimlane_partition(thread_idx);
         if (sched_ != nullptr && sched_->sm_header != nullptr &&
             check_idle_fatal_error(thread_idx, sched_->sm_header, runtime) == LoopAction::BREAK_LOOP) {
             break;
