@@ -643,6 +643,9 @@ int device_memory_info_ctx(DeviceContextHandle ctx, DeviceMemoryInfo *info);
  * selected memory kind returns PTO_RUNTIME_ERR_UNSUPPORTED.
  */
 int get_fixed_memory_window_ctx(DeviceContextHandle ctx, int32_t core_id, uint64_t *base, uint64_t *bytes);
+int get_domain_memory_window_ctx(
+    DeviceContextHandle ctx, int32_t device_id, int32_t core_id, uint64_t *base, uint64_t *bytes
+);
 
 /**
  * Let the swimlane collector hold a run past its own boundary. Latched once at

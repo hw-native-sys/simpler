@@ -387,8 +387,8 @@ int DeviceRunner::prepare_execution(
             );
     }
     std::vector<uint64_t> used;
-    used.reserve(regions.size());
-    for (uint32_t core = 0; core < regions.size(); ++core)
+    used.reserve(sram_.core_count());
+    for (uint32_t core = 0; core < sram_.core_count(); ++core)
         used.push_back(runtime_used_(run->state, core));
     sram_.set_runtime_used(used);
     run->owner = prepared.get();
@@ -522,6 +522,14 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
                    << ",\"capacity\":" << info[1] << ",\"reserve\":" << info[2] << ",\"application_used\":" << info[3]
                    << ",\"runtime_base\":" << sram_.regions()[core].runtime_base << ",\"runtime_used\":" << info[6]
                    << ",\"control_address\":" << control_address_(active_run_->state, core) << "}";
+        }
+        memory << "],\"sram_domain_windows\":[";
+        bool first_sram = true;
+        for (const auto &allocation : sram_.allocations()) {
+            memory << (first_sram ? "" : ",") << "{\"device_id\":" << allocation.device_id
+                   << ",\"core\":" << allocation.owner % sram_.core_count() << ",\"base\":" << allocation.base
+                   << ",\"bytes\":" << allocation.bytes << "}";
+            first_sram = false;
         }
         const auto global = sram_.window(wse::GLOBAL_MEMORY);
         const auto sync = sram_.sync_region();

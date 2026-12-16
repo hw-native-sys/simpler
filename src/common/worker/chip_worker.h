@@ -641,7 +641,7 @@ public:
     size_t committed_device_memory() const;
     DeviceMemoryInfo device_memory_info() const;
     bool has_fixed_memory_windows() const noexcept { return initialized_ && get_fixed_memory_window_fn_ != nullptr; }
-    std::pair<uint64_t, uint64_t> get_fixed_memory_window(int32_t core_id) const;
+    std::pair<uint64_t, uint64_t> get_fixed_memory_window(int32_t core_id, int32_t device_id = -1) const;
 
 private:
     void require_callable_calendar_pgo_support(const ChipCallable &callable) const;
@@ -672,6 +672,7 @@ private:
     using GetCommittedDeviceMemoryFn = size_t (*)(void *);
     using GetDeviceMemoryInfoFn = decltype(&device_memory_info_ctx);
     using GetFixedMemoryWindowFn = decltype(&get_fixed_memory_window_ctx);
+    using GetDomainMemoryWindowFn = decltype(&get_domain_memory_window_ctx);
     // From host_runtime.so. Single platform-side init that does (a) thread
     // attach + device-id record, (b) executor binary takeover, (c) onboard
     // CANN dlog sync, (d) async-DMA workspace provisioning. Reads the current
@@ -811,6 +812,7 @@ private:
     GetCommittedDeviceMemoryFn device_committed_memory_fn_ = nullptr;
     GetDeviceMemoryInfoFn device_memory_info_fn_ = nullptr;
     GetFixedMemoryWindowFn get_fixed_memory_window_fn_ = nullptr;
+    GetDomainMemoryWindowFn get_domain_memory_window_fn_ = nullptr;
     SimplerInitFn simpler_init_fn_ = nullptr;
     SimplerRegisterCallableFn register_callable_fn_ = nullptr;
     using SimplerRegisterCallableV2Fn = decltype(&simpler_register_callable_v2);

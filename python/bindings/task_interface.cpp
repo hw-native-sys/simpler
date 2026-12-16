@@ -2263,6 +2263,7 @@ uint64_t encode_scalar(nb::handle value) {
 struct ProvenanceEntry {
     BufferDescriptor descriptor;
     int32_t owner_worker_id;
+    std::vector<int32_t> mapped_workers;
 };
 
 struct ProvenanceTable {
@@ -3385,6 +3386,16 @@ NB_MODULE(_task_interface, m) {
         )
 
         .def(
+            "allow_mapped_worker",
+            [](ProvenanceTable &self, const CanonicalIdentity &identity, int32_t worker) {
+                auto &entry = self.entries.at(identity);
+                if (std::find(entry.mapped_workers.begin(), entry.mapped_workers.end(), worker) ==
+                    entry.mapped_workers.end())
+                    entry.mapped_workers.push_back(worker);
+            },
+            nb::arg("identity"), nb::arg("worker")
+        )
+        .def(
             "erase",
             [](ProvenanceTable &self, const CanonicalIdentity &identity) {
                 self.entries.erase(identity);
@@ -3422,7 +3433,11 @@ NB_MODULE(_task_interface, m) {
                     const auto backend = static_cast<BackendKind>(d.backend_kind);
                     if (backend != BackendKind::DEVICE_MALLOC && backend != BackendKind::VMM_WINDOW) continue;
                     auto it = self.entries.find(d.identity);
-                    if (it == self.entries.end() || it->second.owner_worker_id != target_worker_id) {
+                    if (it == self.entries.end() ||
+                        (it->second.owner_worker_id != target_worker_id &&
+                         std::find(
+                             it->second.mapped_workers.begin(), it->second.mapped_workers.end(), target_worker_id
+                         ) == it->second.mapped_workers.end())) {
                         return nb::make_tuple(i, PROV_NOT_LIVE);
                     }
                     // Authorization and execution consume the same Buffer, so a same-identity
@@ -4680,15 +4695,15 @@ NB_MODULE(_task_interface, m) {
         .def_prop_ro("has_fixed_memory_windows", &ChipWorker::has_fixed_memory_windows)
         .def(
             "get_fixed_memory_window",
-            [](const ChipWorker &self, int32_t core_id) {
+            [](const ChipWorker &self, int32_t core_id, int32_t device_id) {
                 try {
-                    return self.get_fixed_memory_window(core_id);
+                    return self.get_fixed_memory_window(core_id, device_id);
                 } catch (const UnsupportedRuntimeOperation &e) {
                     PyErr_SetString(PyExc_NotImplementedError, e.what());
                     throw nb::python_error();
                 }
             },
-            nb::arg("core_id")
+            nb::arg("core_id"), nb::arg("device_id") = -1
         )
         .def("_adopt_device_storage", &adopt_device_storage)
         .def("_malloc_shareable", &allocate_shared_buffer, nb::arg("nbytes"))

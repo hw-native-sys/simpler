@@ -12,6 +12,10 @@
 #include "hardware_defaults.h"
 #include "host/raii_scope_guard.h"
 #include <fcntl.h>
+#include <sys/file.h>
+#include <map>
+#include <tuple>
+#include <type_traits>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -24,12 +28,73 @@ namespace wse {
 void SramStorage::Unmap::operator()(std::byte *p) const noexcept { munmap(p, bytes); }
 
 SramStorage::Mapping SramStorage::map(size_t bytes, int shared_fd) {
-    if (!bytes) return {nullptr, Unmap{0}};
+    if (!bytes) return {};
     void *base = mmap(
         nullptr, bytes, PROT_READ | PROT_WRITE, shared_fd < 0 ? MAP_PRIVATE | MAP_ANONYMOUS : MAP_SHARED, shared_fd, 0
     );
     if (base == MAP_FAILED) throw std::bad_alloc();
     return {static_cast<std::byte *>(base), Unmap{bytes}};
+}
+
+SramStorage::Mapping SramStorage::map_shared(
+    size_t bytes, int fd, const std::string &path, uint64_t layout, const std::vector<MemoryWindow> &private_ranges
+) {
+    if (!bytes) return {};
+    struct Address {
+        uint64_t base, bytes, layout;
+    };
+    static_assert(std::is_standard_layout_v<Address> && std::is_trivially_copyable_v<Address>);
+    static_assert(sizeof(Address) == 24 && offsetof(Address, layout) == 16);
+    // The registry also covers auxiliary contexts in this process and inherited mappings after fork.
+    static std::mutex registry_mutex;
+    static std::map<std::pair<uint64_t, uint64_t>, std::weak_ptr<std::byte>> registry;
+    std::scoped_lock registry_lock(registry_mutex);
+    const int meta = open((path + ".address").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (meta < 0) throw std::system_error(errno, std::generic_category(), "open WSE address agreement");
+    const auto close_meta = RAIIScopeGuard([meta] {
+        close(meta);
+    });
+    if (flock(meta, LOCK_EX) != 0)
+        throw std::system_error(errno, std::generic_category(), "lock WSE address agreement");
+    struct stat file{}, metadata{};
+    if (fstat(fd, &file) || fstat(meta, &metadata))
+        throw std::system_error(errno, std::generic_category(), "stat WSE domain backing");
+    if (!S_ISREG(file.st_mode) || !S_ISREG(metadata.st_mode) ||
+        (file.st_size && static_cast<uint64_t>(file.st_size) != bytes))
+        throw std::invalid_argument("incompatible WSE domain backing extent");
+    if (!file.st_size && ftruncate(fd, bytes))
+        throw std::system_error(errno, std::generic_category(), "size WSE domain backing");
+    Address address{};
+    if (metadata.st_size) {
+        if (metadata.st_size != sizeof(address) || pread(meta, &address, sizeof(address), 0) != sizeof(address) ||
+            address.bytes != bytes || address.layout != layout || !address.base)
+            throw std::invalid_argument("incompatible WSE domain address agreement");
+    }
+    auto &entry = registry[{file.st_dev, file.st_ino}];
+    if (auto existing = entry.lock()) {
+        if (reinterpret_cast<uint64_t>(existing.get()) != address.base)
+            throw std::invalid_argument("WSE domain mapping identity mismatch");
+        return existing;
+    }
+    void *base = mmap(reinterpret_cast<void *>(address.base), bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (base == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "map WSE domain");
+    Mapping mapping(static_cast<std::byte *>(base), Unmap{bytes});
+    // A hint never replaces an unrelated mapping. A different result is a startup failure.
+    if (address.base && reinterpret_cast<uint64_t>(base) != address.base)
+        throw std::runtime_error("WSE domain virtual address is occupied");
+    for (const auto &range : private_ranges) {
+        if (range.base > bytes || range.bytes > bytes - range.base ||
+            mmap(mapping.get() + range.base, range.bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) ==
+                MAP_FAILED)
+            throw std::runtime_error("cannot protect WSE private runtime range");
+    }
+    if (!address.base) {
+        address = {reinterpret_cast<uint64_t>(base), bytes, layout};
+        if (pwrite(meta, &address, sizeof(address), 0) != sizeof(address))
+            throw std::system_error(errno, std::generic_category(), "publish WSE domain address");
+    }
+    entry = mapping;
+    return mapping;
 }
 
 SramStorage::SramStorage() :
@@ -45,6 +110,8 @@ SramStorage::SramStorage() :
         starts_.push_back(total_bytes_);
         total_bytes_ += capacities_[i];
     }
+    if (total_bytes_ > std::min<uint64_t>(SIZE_MAX, std::numeric_limits<off_t>::max()) / DEVICES_PER_GM_DOMAIN)
+        throw std::invalid_argument("WSE domain SRAM extent overflow");
     if (DEFAULT_KERNEL_SYNC_BYTES % alignof(uint64_t) || DEFAULT_CALENDAR_SYNC_BYTES % alignof(uint64_t) ||
         DEFAULT_KERNEL_SYNC_BYTES > SIZE_MAX - total_bytes_ ||
         DEFAULT_CALENDAR_SYNC_BYTES > SIZE_MAX - total_bytes_ - DEFAULT_KERNEL_SYNC_BYTES ||
@@ -118,7 +185,10 @@ void SramStorage::bind_group_memory(int32_t device_id) {
     // can extend the empty file to that same size without discarding peer data.
     if (info.st_size == 0 && ftruncate(fd, static_cast<off_t>(total)) != 0)
         throw std::system_error(errno, std::generic_category(), label + ": size global memory");
-    auto mapping = map(total, fd);
+    uint64_t global_layout = DEFAULT_GLOBAL_MEMORY_BYTES;
+    for (uint32_t domain : domains)
+        global_layout = (global_layout ^ domain) * 1099511628211ULL;
+    auto mapping = map_shared(total, fd, path, global_layout);
     const auto base = reinterpret_cast<uint64_t>(mapping.get());
     std::vector<GlobalMemoryWindow> windows;
     windows.reserve(domains.size());
@@ -129,6 +199,29 @@ void SramStorage::bind_group_memory(int32_t device_id) {
     home_slot_ = std::lower_bound(domains.begin(), domains.end(), domain_id) - domains.begin();
     global_windows_ = std::move(windows);
     global_ = std::move(mapping);
+    device_id_ = device_id;
+    if (total_bytes_ % alignment) throw std::invalid_argument("WSE SRAM Device stride must be page aligned");
+    domain_stride_ = total_bytes_;
+    const auto sram_path = group.directory + "/sram-" + std::to_string(domain_id);
+    const int sram_fd = open(sram_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (sram_fd < 0) throw std::system_error(errno, std::generic_category(), "open WSE domain SRAM");
+    const auto close_sram = RAIIScopeGuard([sram_fd] {
+        close(sram_fd);
+    });
+    uint64_t layout = 14695981039346656037ULL;
+    for (size_t core = 0; core < capacities_.size(); ++core) {
+        if (capacities_[core] % alignment || reserves_[core] % alignment)
+            throw std::invalid_argument("shared WSE SRAM regions must be page aligned");
+        layout = (layout ^ capacities_[core]) * 1099511628211ULL;
+        layout = (layout ^ reserves_[core]) * 1099511628211ULL;
+    }
+    std::vector<MemoryWindow> private_ranges;
+    for (uint32_t slot = 0; slot < DEVICES_PER_GM_DOMAIN; ++slot)
+        for (size_t core = 0; core < capacities_.size(); ++core)
+            private_ranges.push_back(
+                {slot * domain_stride_ + starts_[core] + capacities_[core] - reserves_[core], reserves_[core]}
+            );
+    domain_sram_ = map_shared(domain_stride_ * DEVICES_PER_GM_DOMAIN, sram_fd, sram_path, layout, private_ranges);
     global_backing_ = GlobalMemoryBacking{domain_id, info.st_dev, info.st_ino, charge_capacity};
 }
 
@@ -137,7 +230,25 @@ void SramStorage::initialize(uint32_t device_id) {
     if (group_ && (!global_backing_ || device_id != static_cast<uint32_t>(group_->device_id)))
         throw std::logic_error("WSE device group memory must be bound before initialization");
     if (local_) return;
-    auto local = map(total_bytes_);
+    device_id_ = device_id;
+    if (!domain_sram_) {
+        domain_stride_ = total_bytes_;
+        auto mapping = map(domain_stride_ * DEVICES_PER_GM_DOMAIN);
+        for (uint32_t slot = 0; slot < DEVICES_PER_GM_DOMAIN; ++slot)
+            for (size_t core = 0; core < capacities_.size(); ++core) {
+                auto *reserved =
+                    mapping.get() + slot * domain_stride_ + starts_[core] + capacities_[core] - reserves_[core];
+                if (mprotect(reserved, reserves_[core], PROT_NONE))
+                    throw std::system_error(errno, std::generic_category(), "protect WSE runtime reserve");
+            }
+        domain_sram_ = std::move(mapping);
+    }
+    auto local = Mapping(domain_sram_, domain_sram_.get() + (device_id % DEVICES_PER_GM_DOMAIN) * domain_stride_);
+    for (size_t core = 0; core < capacities_.size(); ++core) {
+        auto *reserved = local.get() + starts_[core] + capacities_[core] - reserves_[core];
+        if (mprotect(reserved, reserves_[core], PROT_READ | PROT_WRITE))
+            throw std::system_error(errno, std::generic_category(), "enable private WSE runtime reserve");
+    }
     auto sync = map((DEFAULT_KERNEL_SYNC_BYTES + DEFAULT_CALENDAR_SYNC_BYTES));
     if (!global_backing_) {
         const auto domain = device_id / DEVICES_PER_GM_DOMAIN;
@@ -161,12 +272,23 @@ SramRegion SramStorage::sync_region() const {
         base + DEFAULT_KERNEL_SYNC_BYTES
     };
 }
-MemoryWindow SramStorage::window(int32_t core) const {
+MemoryWindow SramStorage::device_window_locked(uint32_t device, uint32_t core) const {
+    if (device / DEVICES_PER_GM_DOMAIN != device_id_ / DEVICES_PER_GM_DOMAIN || (!domain_sram_ && device != device_id_))
+        throw std::invalid_argument("SRAM Device is outside this memory domain/session");
+    const auto base = domain_sram_ ? reinterpret_cast<uint64_t>(domain_sram_.get()) +
+                                         (device % DEVICES_PER_GM_DOMAIN) * domain_stride_ :
+                                     reinterpret_cast<uint64_t>(local_.get());
+    return {base + starts_[core], capacities_[core] - reserves_[core]};
+}
+MemoryWindow SramStorage::window(int32_t core, int32_t device) const {
     std::scoped_lock lock(mutex_);
     if (!local_) throw std::logic_error("WSE fixed memory is not initialized");
+    if (device < -1) throw std::invalid_argument("invalid physical SRAM Device");
+    if (device >= 0 && static_cast<uint32_t>(device) / DEVICES_PER_GM_DOMAIN != device_id_ / DEVICES_PER_GM_DOMAIN)
+        throw std::invalid_argument("memory Device is outside this domain");
     if (core == GLOBAL_MEMORY) return global_windows_[home_slot_].window;
     if (core < 0 || static_cast<size_t>(core) >= capacities_.size()) throw std::invalid_argument("invalid SRAM Core");
-    return local_window_locked(core);
+    return device_window_locked(device < 0 ? device_id_ : static_cast<uint32_t>(device), core);
 }
 uint32_t SramStorage::core_count() const { return capacities_.size(); }
 std::vector<uint64_t> SramStorage::configuration() const {
@@ -201,12 +323,14 @@ void SramStorage::check_application(uint64_t address, uint64_t bytes) const {
     };
     if (local_) {
         if (contains(global_windows_[home_slot_].window)) return;
-        const auto base = reinterpret_cast<uint64_t>(local_.get());
-        if (address >= base && address - base < total_bytes_) {
-            const auto next = std::upper_bound(starts_.begin(), starts_.end(), address - base);
-            const auto core = static_cast<uint32_t>(next - starts_.begin() - 1);
-            if (contains(local_window_locked(core))) return;
-        }
+        const uint32_t slots = domain_sram_ ? DEVICES_PER_GM_DOMAIN : 1;
+        for (uint32_t slot = 0; slot < slots; ++slot)
+            for (uint32_t core = 0; core < capacities_.size(); ++core)
+                if (contains(device_window_locked(
+                        domain_sram_ ? device_id_ / DEVICES_PER_GM_DOMAIN * DEVICES_PER_GM_DOMAIN + slot : device_id_,
+                        core
+                    )))
+                    return;
     }
     throw std::invalid_argument("WSE copy range exceeds a fixed application memory window");
 }
@@ -214,20 +338,34 @@ std::vector<SramAllocation> SramStorage::allocations() const {
     std::scoped_lock lock(mutex_);
     std::vector<SramAllocation> result;
     if (!local_) return result;
-    for (uint32_t core = 0; core < capacities_.size(); ++core) {
-        const auto application = local_window_locked(core);
-        result.push_back({application.base, application.bytes, core, 0});
-    }
+    const uint32_t slots = domain_sram_ ? DEVICES_PER_GM_DOMAIN : 1;
+    for (uint32_t delta = 0; delta < slots; ++delta)
+        for (uint32_t core = 0; core < capacities_.size(); ++core) {
+            const auto device = domain_sram_ ? device_id_ / DEVICES_PER_GM_DOMAIN * DEVICES_PER_GM_DOMAIN +
+                                                   (device_id_ + delta) % DEVICES_PER_GM_DOMAIN :
+                                               device_id_;
+            const auto application = device_window_locked(device, core);
+            result.push_back(
+                {application.base, application.bytes, static_cast<uint32_t>(delta * capacities_.size() + core), device}
+            );
+        }
     return result;
 }
 std::vector<SramRegion> SramStorage::regions() const {
     std::scoped_lock lock(mutex_);
     std::vector<SramRegion> result;
     if (!local_) return result;
-    for (uint32_t core = 0; core < capacities_.size(); ++core) {
-        const auto application = local_window_locked(core);
-        result.push_back({application.base, capacities_[core], reserves_[core], application.base + application.bytes});
-    }
+    const uint32_t slots = domain_sram_ ? DEVICES_PER_GM_DOMAIN : 1;
+    for (uint32_t delta = 0; delta < slots; ++delta)
+        for (uint32_t core = 0; core < capacities_.size(); ++core) {
+            const auto device = domain_sram_ ? device_id_ / DEVICES_PER_GM_DOMAIN * DEVICES_PER_GM_DOMAIN +
+                                                   (device_id_ + delta) % DEVICES_PER_GM_DOMAIN :
+                                               device_id_;
+            const auto application = device_window_locked(device, core);
+            result.push_back(
+                {application.base, capacities_[core], reserves_[core], application.base + application.bytes}
+            );
+        }
     return result;
 }
 void SramStorage::set_runtime_used(const std::vector<uint64_t> &used) {
@@ -254,6 +392,7 @@ void SramStorage::clear() {
     // The L3 group directory may already be unlinked when this context is reinitialized.
     if (!group_) {
         global_.reset();
+        domain_sram_.reset();
         global_backing_.reset();
         global_windows_.clear();
     }

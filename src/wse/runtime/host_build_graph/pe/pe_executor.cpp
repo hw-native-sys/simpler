@@ -400,7 +400,7 @@ struct WseRun {
             }
         }
         if (expected_rows != d->calendar_row_count) throw std::invalid_argument("WSE calendar Block count mismatch");
-        ImageBuilder image(storage, region_count);
+        ImageBuilder image(storage, cores);
         const auto owners = task_owners(*d, source_plans, count, cores);
         std::vector<bool> has_successor(count);
         for (uint32_t i = 0; i < count; ++i) {
@@ -739,7 +739,8 @@ extern "C" WseRun *wse_create_run_with_gm_windows(
     const wse::BarrierTracePort *trace
 ) {
     try {
-        if (!d || !cores || cores > region_count || region_count > wse::MAX_CORE_COUNT || !regions)
+        if (!d || !cores || cores > wse::MAX_CORE_COUNT || cores > region_count ||
+            region_count > wse::MAX_CORE_COUNT * 4 || !regions)
             throw std::invalid_argument("invalid WSE SRAM run descriptor");
         if (d->descriptor_bytes < sizeof(*d) || d->nodes_address - reinterpret_cast<uintptr_t>(d) < sizeof(*d))
             throw std::invalid_argument("WSE descriptor lacks per-PE calendar header");

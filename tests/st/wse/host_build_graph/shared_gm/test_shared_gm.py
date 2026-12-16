@@ -390,7 +390,11 @@ def test_startup_failure_releases_domains(tmp_path, monkeypatch, st_platform, fa
         fresh.init()
         (directory,) = tmp_path.iterdir()
         assert directory.name.startswith("simpler-device-group-")
-        assert {path.name for path in directory.iterdir()} == {"gm"}
+        domains = {device // width for device in devices}
+        expected = {"gm", "gm.address"} | {
+            f"sram-{domain}{suffix}" for domain in domains for suffix in ("", ".address")
+        }
+        assert {path.name for path in directory.iterdir()} == expected
         for rank in (0, 1):
             assert fresh.device_memory(worker_id=rank).get_base_addr(memory="global").nbytes > 0
     assert not list(tmp_path.iterdir())

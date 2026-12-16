@@ -26,7 +26,9 @@ public:
     std::vector<wse::GlobalMemoryWindow> global_memory_windows() const override {
         return sram_.global_memory_windows();
     }
-    wse::MemoryWindow fixed_memory_window(int32_t core) const { return sram_.window(core); }
+    wse::MemoryWindow fixed_memory_window(int32_t core, int32_t device = -1) const {
+        return sram_.window(core, device);
+    }
     void *allocate_graph_storage(size_t bytes) override;
     void free_graph_storage(void *ptr) override;
     size_t committed_device_memory() const override;

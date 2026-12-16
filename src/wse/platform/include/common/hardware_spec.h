@@ -40,8 +40,8 @@ struct SramRegion {
 struct SramAllocation {
     uint64_t base;
     uint64_t bytes;
-    uint32_t owner;
-    uint32_t reserved;
+    uint32_t owner;  // Index in the execution context's complete SRAM region table.
+    uint32_t device_id;
 };
 static_assert(std::is_trivially_copyable_v<SramRegion> && std::is_standard_layout_v<SramRegion>);
 static_assert(std::is_trivially_copyable_v<SramAllocation> && std::is_standard_layout_v<SramAllocation>);

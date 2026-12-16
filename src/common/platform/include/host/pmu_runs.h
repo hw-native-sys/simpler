@@ -751,7 +751,7 @@ public:
 
     bool run_begin(
         uint64_t recording_key, const std::string &csv_path, EventType event_type,
-        simpler::dfx::runs::AdmissionRefusal *why = nullptr, RecordingOutput output = {}
+        simpler::dfx::runs::AdmissionRefusal *why = nullptr, const RecordingOutput &output = {}
     ) {
         const bool recorded_window = static_cast<bool>(output);
         if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Fatal;
@@ -849,7 +849,7 @@ public:
             Epoch<Frozen> &epoch = epochs_[slot];
             epoch.recording_key.store(recording_key, std::memory_order_relaxed);
             epoch.recorded_window = recorded_window;
-            epoch.output = std::move(output);
+            epoch.output = output;
             epoch.protection_state = "not_acquired";
             epoch.frozen = owner_.freeze_run_config(event_type);
             epoch.csv_path = *destination;
@@ -885,7 +885,7 @@ public:
             if (!destination) return false;
             output = RecordingOutput(std::filesystem::path(*destination).parent_path());
         }
-        return run_begin(recording_key, path, event, nullptr, std::move(output));
+        return run_begin(recording_key, path, event, nullptr, output);
     }
 
     bool recorded_window_open(uint64_t recording_key) const {

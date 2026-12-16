@@ -165,3 +165,17 @@ def resident_dependencies(inputs):
         if isinstance(completion, RunHandle):
             completion.wait()
     return tuple(completion for completion in completions if isinstance(completion, TaskHandle))
+
+
+# Native input binding for independent Tensor ABIs.
+def bind_input(memory, value, *, shape, dtype, strides=None):
+    """Bind a native input in place, or record Host data for the program to upload.
+
+    Layout and encoding are caller contracts. No allocation, upload, task launch
+    or readiness wait occurs here; task dependencies still establish production.
+    """
+    from simpler.task_interface import Tensor  # noqa: PLC0415
+
+    if isinstance(value, Tensor):
+        return memory.bind_input(value, shape=shape, dtype=dtype, strides=strides)
+    return {"source": value, "shape": tuple(shape), "dtype": dtype, "strides": strides}

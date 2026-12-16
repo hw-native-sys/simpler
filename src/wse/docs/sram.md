@@ -44,6 +44,9 @@ word per submission slot, separately from application notification words. The pl
 creating the Worker. Kernel words persist between submissions until their owners
 reset them at a safe synchronization point.
 
+See [same-domain SRAM addressing](sram-domain.md) for complete four-Device mappings,
+physical Device selectors, allocation, input binding and lifetime rules.
+
 ## Worker usage
 
 ```python

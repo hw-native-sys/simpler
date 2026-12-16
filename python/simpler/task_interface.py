@@ -2424,9 +2424,9 @@ class ChipWorker:
         """Whether this runtime exposes platform-owned device address windows."""
         return self._impl.has_fixed_memory_windows
 
-    def get_fixed_memory_window(self, core_id: int) -> tuple[int, int]:
+    def get_fixed_memory_window(self, core_id: int, device_id: int = -1) -> tuple[int, int]:
         """Return (device address, size in bytes) for local SRAM or global memory (-1)."""
-        return self._impl.get_fixed_memory_window(core_id)
+        return self._impl.get_fixed_memory_window(core_id, device_id)
 
     def malloc(self, size):
         """Allocate memory. Returns a pointer (uint64)."""

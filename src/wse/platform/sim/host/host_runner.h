@@ -119,8 +119,8 @@ public:
     struct ActiveExecution {
         // A retired execution holds the context open until its observation is finalized.
         struct ContextLease {};
-        explicit ActiveExecution(const std::shared_ptr<ContextLease> &lease) noexcept :
-            context_lease(lease) {}
+        explicit ActiveExecution(std::shared_ptr<ContextLease> lease) noexcept :
+            context_lease(std::move(lease)) {}
         ActiveExecution(const ActiveExecution &) = delete;
         ActiveExecution &operator=(const ActiveExecution &) = delete;
         ActiveExecution(ActiveExecution &&) noexcept = default;

@@ -38,7 +38,7 @@ public:
     std::vector<GlobalMemoryWindow> global_memory_windows() const;
     GlobalMemoryBacking global_memory_backing() const;
     void initialize(uint32_t device_id);
-    MemoryWindow window(int32_t core) const;
+    MemoryWindow window(int32_t core, int32_t device = -1) const;
     SramRegion sync_region() const;
     uint32_t core_count() const;
     std::optional<DeviceGroup> device_group() const { return group_; }
@@ -58,13 +58,20 @@ private:
         void operator()(std::byte *p) const noexcept;
     };
     mutable std::mutex mutex_;
-    using Mapping = std::unique_ptr<std::byte, Unmap>;
+    using Mapping = std::shared_ptr<std::byte>;
     static Mapping map(size_t bytes, int shared_fd = -1);
+    static Mapping map_shared(
+        size_t bytes, int fd, const std::string &path, uint64_t layout,
+        const std::vector<MemoryWindow> &private_ranges = {}
+    );
     std::optional<DeviceGroup> group_;
     std::optional<GlobalMemoryBacking> global_backing_;
     std::vector<GlobalMemoryWindow> global_windows_;
     size_t home_slot_{0};
-    Mapping local_{nullptr, Unmap{0}}, global_{nullptr, Unmap{0}}, sync_{nullptr, Unmap{0}};
+    Mapping local_, global_, sync_, domain_sram_;
+    uint32_t device_id_{0};
+    uint64_t domain_stride_{0};
+    MemoryWindow device_window_locked(uint32_t device, uint32_t core) const;
     std::vector<uint64_t> capacities_, reserves_, runtime_used_;
     std::vector<uint64_t> starts_;
     uint64_t total_bytes_{0};
