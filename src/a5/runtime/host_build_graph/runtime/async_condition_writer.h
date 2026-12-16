@@ -118,12 +118,10 @@ inline __aicore__ bool reservation_valid(const AsyncWriter &writer, const AsyncR
     return true;
 }
 
-}  // namespace detail
-
-inline __aicore__ AsyncReservation reserve_conditions(const AsyncWriter &writer, uint32_t upper_bound) {
+// The caller has validated this open group and bounded its count by capacity.
+inline __aicore__ AsyncReservation
+reserve_open_conditions(const AsyncWriter &writer, __gm__ AsyncGroupData *data, uint32_t upper_bound) {
     AsyncReservation reservation{};
-    if (!detail::valid(writer)) return reservation;
-    auto *data = detail::group(writer);
     if (data->reservation_limit != 0 || upper_bound == 0 || data->reservation_serial == UINT32_MAX) {
         detail::fail(writer, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
         return reservation;
@@ -143,16 +141,9 @@ inline __aicore__ AsyncReservation reserve_conditions(const AsyncWriter &writer,
     return reservation;
 }
 
-namespace detail {
-
-inline __aicore__ bool commit_validated_condition(
-    const AsyncWriter &writer, const AsyncReservation &reservation, const CompletionToken &token, bool token_is_valid
-) {
-    if (!detail::valid(writer) || !detail::reservation_valid(writer, reservation)) return false;
-    auto *data = detail::group(writer);
-    if (data->reservation_written == data->reservation_limit)
-        return detail::fail(writer, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
-    if (!token_is_valid) return detail::fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+// The writer owns an unused slot in this reservation and has checked the token.
+inline __aicore__ void
+append_reserved_condition(const AsyncWriter &writer, __gm__ AsyncGroupData *data, const CompletionToken &token) {
     const uint32_t index = data->count;
     auto *entries = reinterpret_cast<__gm__ volatile DeferredCompletionEntry *>(writer.image + data->entries_offset);
     entries[index].addr = token.addr;
@@ -163,10 +154,32 @@ inline __aicore__ bool commit_validated_condition(
     entries[index]._pad = 0;
     data->reservation_written = data->reservation_written + 1;
     data->count = index + 1;
+}
+
+inline __aicore__ void close_reservation(__gm__ AsyncGroupData *data) {
+    data->reservation_limit = 0;
+    data->reservation_begin = 0;
+    data->reservation_written = 0;
+}
+
+inline __aicore__ bool commit_validated_condition(
+    const AsyncWriter &writer, const AsyncReservation &reservation, const CompletionToken &token, bool token_is_valid
+) {
+    if (!detail::valid(writer) || !detail::reservation_valid(writer, reservation)) return false;
+    auto *data = detail::group(writer);
+    if (data->reservation_written == data->reservation_limit)
+        return detail::fail(writer, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+    if (!token_is_valid) return detail::fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    append_reserved_condition(writer, data, token);
     return true;
 }
 
 }  // namespace detail
+
+inline __aicore__ AsyncReservation reserve_conditions(const AsyncWriter &writer, uint32_t upper_bound) {
+    if (!detail::valid(writer)) return {};
+    return detail::reserve_open_conditions(writer, detail::group(writer), upper_bound);
+}
 
 inline __aicore__ bool
 commit_condition(const AsyncWriter &writer, const AsyncReservation &reservation, const CompletionToken &token) {
@@ -178,9 +191,7 @@ finish_reservation(const AsyncWriter &writer, const AsyncReservation &reservatio
     if (!detail::valid(writer) || !detail::reservation_valid(writer, reservation)) return false;
     auto *data = detail::group(writer);
     if (actual_count != data->reservation_written) return detail::fail(writer, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
-    data->reservation_limit = 0;
-    data->reservation_begin = 0;
-    data->reservation_written = 0;
+    detail::close_reservation(data);
     return true;
 }
 

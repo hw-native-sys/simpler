@@ -25,6 +25,38 @@ struct RunImage {
     alignas(128) DeferredCompletionEntry entries[MAX_COMPLETIONS_PER_TASK]{};
 };
 
+struct PutTrace {
+    pto::comm::urma::UrmaGatherQueueStage stages[2]{};
+    uint32_t posts{};
+    uint32_t last_bytes{};
+    uint64_t dst{}, src{};
+};
+
+struct TestPutOps {
+    using UrmaInfo = pto::comm::urma::UrmaInfo;
+    using UrmaWQCtx = pto::comm::urma::UrmaWQCtx;
+    static bool
+    load_stages(const pto::comm::AsyncSession &, UrmaInfo *info, pto::comm::urma::UrmaGatherQueueStage *&stages) {
+        stages = reinterpret_cast<PutTrace *>(info->gatherRuntimeBase)->stages;
+        return info->gatherQueueStageCapacity == 2;
+    }
+
+    static void post(
+        UrmaInfo *info, uint32_t row, pto::TestAddress<uint8_t> dst, pto::TestAddress<uint8_t> src, uint32_t bytes,
+        simpler::urma::UrmaQueuePosition position
+    ) {
+        auto &trace = *reinterpret_cast<PutTrace *>(info->gatherRuntimeBase);
+        ++trace.posts;
+        trace.last_bytes = bytes;
+        trace.dst = dst.bytes;
+        trace.src = src.bytes;
+        auto &queue = reinterpret_cast<UrmaWQCtx *>(info->sqPtr)[row];
+        queue.submittedWqeCount = position.submitted + 1;
+        *reinterpret_cast<uint32_t *>(queue.headAddr) = position.head + 1;
+        *reinterpret_cast<uint32_t *>(queue.dbAddr) = position.head + 1;
+    }
+};
+
 class HbgUrmaRequest : public testing::TestWithParam<UrmaOp> {
 protected:
     static constexpr uint32_t row = 4;  // First row for peer 1, sender 0.
@@ -36,6 +68,15 @@ protected:
     UrmaRunBinding &binding = image.binding;
     AsyncCtx ctx{};
     PostScript script{};
+    PutTrace trace{};
+    uint64_t dst_address = 0x10000;
+    uint64_t src_address = 0x20000;
+
+    void use_single_queue() {
+        queues.info.jettiesPerCore = binding.jetties_per_core = 1;
+        queues.info.gatherRuntimeBase = queues.info.memPtr = reinterpret_cast<uint64_t>(&trace);
+        queues.info.gatherQueueStageCapacity = 2;
+    }
 
     void SetUp() override {
         ctx.resident_enabled = 1;
@@ -68,6 +109,7 @@ protected:
         );
     }
 
+    template <typename Post = void>
     bool send(
         uint64_t bytes, const CommWorkspace &workspace, pto::comm::AsyncSession *session = nullptr, bool raw = false,
         uint32_t peer = 1
@@ -77,19 +119,23 @@ protected:
         using Tensor = pto::GlobalTensor<uint8_t, Shape, Stride>;
         const Shape shape(1, 1, 1, 1, bytes);
         const Stride stride(bytes, bytes, bytes, bytes, 1);
-        const Tensor dst({0x10000}, shape, stride), src({0x20000}, shape, stride);
+        const Tensor dst({dst_address}, shape, stride), src({src_address}, shape, stride);
         auto request =
             GetParam() == UrmaOp::TGET ? UrmaTget(dst, src, workspace, peer) : UrmaTput(dst, src, workspace, peer);
         if (raw) request.domain = nullptr;
+        if constexpr (!std::is_void_v<Post>) {
+            return simpler::urma::PercounterRequestAdapter(ctx).submit<Post>(request, session, nullptr);
+        }
         return session ? send_request_entry(ctx, request, *session) : send_request_entry(ctx, request);
     }
 
+    template <typename Post = void>
     void expect_rejected(uint64_t bytes, const CommWorkspace &workspace, int32_t error, uint32_t peer = 1) {
         const auto heads = queues.sq_head;
         const auto queues_before = queues.sq;
         const size_t posts = script.submissions.size();
         const uint32_t count = image.group.count;
-        EXPECT_FALSE(send(bytes, workspace, nullptr, false, peer));
+        EXPECT_FALSE(send<Post>(bytes, workspace, nullptr, false, peer));
         EXPECT_EQ(int32_t{image.group.error_code}, error);
         EXPECT_EQ(uint32_t{image.group.count}, count);
         EXPECT_EQ(image.group.reservation_limit, 0u);
@@ -109,6 +155,139 @@ protected:
         EXPECT_EQ(entry.expected_value, cqe);
     }
 };
+
+TEST_P(HbgUrmaRequest, SingleQueueAppendsAfterCounterAcrossSequenceWrap) {
+    use_single_queue();
+    trace.stages[0].initialized = 1;
+    trace.stages[0].state = pto::comm::urma::UrmaGatherQueueState::FinalQueued;
+    alignas(64) uint32_t counter = 0;
+    ASSERT_TRUE(register_completion_condition(
+        ctx, {reinterpret_cast<uint64_t>(&counter), 1, COMPLETION_ENGINE_SDMA, COMPLETION_TYPE_COUNTER, 0}
+    ));
+    queues.sq_head[row] = queues.sq_tail[row] = UINT32_MAX;
+    queues.sq[row].submittedWqeCount = queues.cq_tail[row] = UINT32_MAX;
+    ASSERT_TRUE(send<TestPutOps>(0, domain, nullptr, true));
+    EXPECT_EQ(image.group.count, 1u);
+    ASSERT_TRUE(send<TestPutOps>(limit, domain, nullptr, true));
+    ASSERT_EQ(image.group.count, 2u);
+    EXPECT_EQ(image.entries[0].addr, reinterpret_cast<uint64_t>(&counter));
+    EXPECT_EQ(image.entries[0].completion_type, COMPLETION_TYPE_COUNTER);
+    expect_target(1, row, 0, 0);
+    ASSERT_TRUE(send<TestPutOps>(16, domain));
+    expect_target(2, row, 1, 1);
+    ASSERT_TRUE(send<TestPutOps>(limit + 1, domain));
+    ASSERT_EQ(image.group.count, 5u);
+    expect_target(3, row, 2, 2);
+    expect_target(4, row, 3, 3);
+    EXPECT_EQ(queues.sq_doorbell[row], 3u);
+    EXPECT_EQ(image.group.reservation_limit, 0u);
+    if (GetParam() == UrmaOp::TPUT) {
+        EXPECT_EQ(trace.posts, 2u);
+        EXPECT_EQ(trace.last_bytes, 16u);
+        EXPECT_EQ(trace.dst, 0x10000u);
+        EXPECT_EQ(trace.src, 0x20000u);
+    } else {
+        EXPECT_EQ(trace.posts, 0u);
+    }
+    pto::comm::AsyncSession session;
+    ASSERT_TRUE(make_session(session, 1));
+    ASSERT_TRUE(send<TestPutOps>(16, domain, &session));
+    EXPECT_EQ(session.rt.urma.nextWqeSeq, 1u);
+    expect_target(5, row, 4, 4);
+    EXPECT_EQ(trace.posts, GetParam() == UrmaOp::TPUT ? 2u : 0u);
+}
+
+TEST_P(HbgUrmaRequest, SingleQueueUsesOnlyTheNativeSenderRow) {
+    use_single_queue();
+    native_block_idx = 1;
+    native_subblock_dim = 2;
+    native_subblock_id = 1;
+    ASSERT_TRUE(send<TestPutOps>(16, domain, nullptr, true));
+    expect_target(0, row + 3, 1, 1);
+    EXPECT_EQ(queues.sq_head[row], 0u);
+    native_block_idx = 2;
+    expect_rejected<TestPutOps>(16, domain, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(trace.posts, GetParam() == UrmaOp::TPUT ? 1u : 0u);
+}
+
+class HbgUrmaPut : public HbgUrmaRequest {};
+
+TEST_P(HbgUrmaPut, DirectPutRejectsNullAddressesBeforePosting) {
+    use_single_queue();
+    dst_address = 0;
+    expect_rejected<TestPutOps>(16, domain, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    image.group.error_code = SIMPLER_ERROR_NONE;
+    dst_address = 0x10000;
+    src_address = 0;
+    expect_rejected<TestPutOps>(16, domain, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    image.group.error_code = SIMPLER_ERROR_NONE;
+    src_address = 0x20000;
+    queues.info.memPtr = 0;
+    expect_rejected<TestPutOps>(16, domain, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(trace.posts, 0u);
+}
+
+TEST_P(HbgUrmaPut, DirectPutRequiresValidStagesAndAnUnreservedGroup) {
+    use_single_queue();
+    queues.info.gatherQueueStageCapacity = 0;
+    expect_rejected<TestPutOps>(16, domain, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    image.group.error_code = SIMPLER_ERROR_NONE;
+    queues.info.gatherQueueStageCapacity = 2;
+    const auto held = pto2::resident::reserve_conditions(ctx.resident, 1);
+    ASSERT_NE(held.serial, 0u);
+    EXPECT_FALSE(send<TestPutOps>(16, domain));
+    EXPECT_EQ(image.group.error_code, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+    EXPECT_EQ(image.group.reservation_serial, held.serial);
+    EXPECT_EQ(image.group.reservation_limit, 1u);
+    EXPECT_EQ(image.group.count, 0u);
+    EXPECT_EQ(trace.posts, 0u);
+}
+
+INSTANTIATE_TEST_SUITE_P(Put, HbgUrmaPut, testing::Values(UrmaOp::TPUT));
+
+TEST_P(HbgUrmaRequest, SingleQueueRejectsFullOrInconsistentRingsBeforePosting) {
+    use_single_queue();
+    for (uint32_t used : {queues.sq[row].depth, UINT32_MAX}) {
+        queues.sq_head[row] = used;
+        expect_rejected<TestPutOps>(16, domain, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+        image.group.error_code = SIMPLER_ERROR_NONE;
+        queues.sq_head[row] = 0;
+        queues.sq[row].submittedWqeCount = used;
+        expect_rejected<TestPutOps>(16, domain, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+        image.group.error_code = SIMPLER_ERROR_NONE;
+        queues.sq[row].submittedWqeCount = 0;
+    }
+    EXPECT_EQ(queues.sq_doorbell[row], 0u);
+    EXPECT_EQ(trace.posts, 0u);
+}
+
+TEST_P(HbgUrmaRequest, SingleQueuePreservesOverflowBeforeRingAndStageErrors) {
+    use_single_queue();
+    image.group.count = image.group.capacity;
+    queues.sq_head[row] = queues.sq[row].depth;
+    script.has_pending_stage = true;
+    expect_rejected<TestPutOps>(16, domain, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+    expect_rejected<TestPutOps>(16, domain, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW, binding.local_rank);
+    image.group.error_code = SIMPLER_ERROR_NONE;
+    image.group.count = queues.sq_head[row] = 0;
+    using State = pto::comm::urma::UrmaGatherQueueState;
+    auto &stage = trace.stages[1];
+    stage.initialized = 1;
+    for (auto state : {State::FinalQueued, State::OpenNoCqePrefix, State::Clean}) {
+        stage.state = state;
+        stage.nextBbSequence = state == State::Clean ? 1 : 0;
+        expect_rejected<TestPutOps>(16, domain, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+        EXPECT_EQ(stage.state, state);
+        EXPECT_EQ(stage.publishedBbSequence, 0u);
+        image.group.error_code = SIMPLER_ERROR_NONE;
+    }
+    script.has_pending_stage = false;
+    stage.nextBbSequence = 0;
+    image.group.reservation_serial = UINT32_MAX;
+    expect_rejected<TestPutOps>(16, domain, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+    EXPECT_EQ(trace.posts, 0u);
+    EXPECT_EQ(queues.sq_doorbell[row], 0u);
+}
 
 TEST_P(HbgUrmaRequest, WqeLimitAndUnevenTailRegisterOnlyThePostedRows) {
     pto::comm::AsyncSession session;
