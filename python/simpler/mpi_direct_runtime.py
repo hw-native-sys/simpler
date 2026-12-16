@@ -1205,7 +1205,7 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
                 str(report_settings["job_id"]),
                 session_id,
                 rank,
-                None if spec is None else spec.worker_id,
+                None if spec is None else spec.public_worker_id,
                 f"L{topology.controller_level}" if spec is None else spec.role,
             ),
         )

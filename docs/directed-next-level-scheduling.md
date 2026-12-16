@@ -2,8 +2,8 @@
 
 Every NEXT_LEVEL task names its exact worker at submission time, and the
 Scheduler dispatches it only to that worker. The runtime never selects a
-NEXT_LEVEL worker on the caller's behalf. SUB tasks keep free scheduling and
-take no worker id.
+NEXT_LEVEL worker on the caller's behalf. A single SUB task can target one
+SubWorker or use the shared pool.
 
 This page is the placement contract. For the queue topology, dispatch loop,
 and dependency/failure handling see [scheduler.md](scheduler.md); for the
@@ -25,18 +25,21 @@ submit API see [orchestrator.md](orchestrator.md).
 - When a callable or its tensor data constrains eligibility (remote callables,
   remote-buffer data), the target must lie in that eligible set. Eligibility
   bounds which targets are *valid*; it is not a scheduler selection policy.
-- `submit_sub` / `submit_sub_group` are unchanged and take no worker id.
+- `submit_sub(..., worker=id)` selects a SubWorker by its ID within the parent.
+  A restricted handle requires an eligible target, inferred when there is
+  only one. Untargeted pool submissions and `submit_sub_group` require an
+  unrestricted handle.
 
 ## Queue and dispatch model
 
-The worker owns a directed-queue registry fixed at `init()` from the stable
-NEXT_LEVEL worker ids:
+The worker sets up its queues at `init()`.
 
 | Task | Queue |
 | ---- | ----- |
 | NEXT_LEVEL single | `FIFO[target_worker_id]` |
 | NEXT_LEVEL group | one shared group FIFO |
-| SUB | one shared SUB FIFO |
+| Directed SUB single | one FIFO per target SubWorker |
+| Untargeted SUB single or SUB group | one shared SUB FIFO |
 
 A task's target and queue never change after submission. Tasks that are READY
 at submission and tasks released by a completing dependency use the same
@@ -47,7 +50,7 @@ Each Scheduler iteration:
 - checks the group FIFO head and either launches every member together or
   reserves all of its target workers until the complete set is idle;
 - dispatches the head of each idle, unreserved worker's single FIFO;
-- dispatches READY SUB work through the existing free-selection path.
+- checks the shared SUB FIFO before dispatching directed SUB tasks to idle targets.
 
 Only the group FIFO head reserves workers. A reservation blocks new singles on
 the group's targets while their running work drains; singles on other workers
@@ -69,7 +72,7 @@ launches. Later groups remain behind the FIFO head and do not reserve workers.
 
 ## Non-goals
 
-- No SUB worker selection.
+- No directed SUB groups.
 - No priorities, work stealing, rebinding, queue scanning, aging, quotas,
   preemption, or fairness beyond the group-head reservation.
 - No compatibility flags, environment variables, or macros.

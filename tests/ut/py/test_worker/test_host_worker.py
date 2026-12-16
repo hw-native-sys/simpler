@@ -3435,10 +3435,36 @@ class TestLifecycle:
             assert callable(loaded)
             assert loaded(arg) == expected
 
-    def test_python_unregister_child_failure_warns_pops_and_allows_reuse(self, capsys):
+    @pytest.mark.parametrize("raise_on_cleanup", [False, True])
+    def test_subworker_register_and_rollback_errors_report_declared_ids(self, raise_on_cleanup):
+        # With one compute child, slots 1 and 2 belong to SubWorkers 15 and 1.
+        hw = Worker(level=3, device_ids=[0], subworker_ids=[15, 1], l2_transport="mailbox")
+        hw._lifecycle = worker_mod._Lifecycle.READY
+        rolled_back = []
+
+        class FakeWorker:
+            def broadcast_control_all(self, worker_type, sub_cmd, payload, digest, *, timeout_s, workers):
+                assert sorted(workers) == [1, 2]
+                return [_FakeControlResult("SUB", 1, False, "register failed"), _FakeControlResult("SUB", 2)]
+
+            def control_digest_only(self, worker_type, worker_id, sub_cmd, digest, *, timeout_s):
+                rolled_back.append(worker_id)
+                if raise_on_cleanup:
+                    raise RuntimeError("rollback failed")
+                return _FakeControlResult("SUB", worker_id, False, "rollback failed")
+
+        hw._worker = FakeWorker()
+        with pytest.raises(RuntimeError, match="REGISTER_PARTIAL_FAILURE") as exc:
+            hw.register(lambda args: None, workers=[15, 1])
+        assert rolled_back == [2]
+        assert "SUB[15]: register failed" in str(exc.value)
+        assert "SUB[1]: rollback failed" in str(exc.value)
+
+    @pytest.mark.parametrize("pool, expected_id", [({"num_sub_workers": 1}, 0), ({"subworker_ids": [7]}, 7)])
+    def test_python_unregister_child_failure_warns_pops_and_allows_reuse(self, capsys, pool, expected_id):
         from simpler.worker import _CTRL_PY_REGISTER, _CTRL_PY_UNREGISTER  # noqa: PLC0415
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, **pool)
         handle = hw.register(lambda args: None)
         hw._lifecycle = worker_mod._Lifecycle.READY
         calls = []
@@ -3459,7 +3485,7 @@ class TestLifecycle:
 
         captured = capsys.readouterr()
         assert "Python children reported errors" in captured.err
-        assert "injected unregister failure" in captured.err
+        assert f"SUB[{expected_id}]: injected unregister failure" in captured.err
         assert slot not in hw._callable_registry
         assert slot not in hw._pending_unregister_cids
 

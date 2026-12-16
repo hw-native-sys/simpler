@@ -170,12 +170,14 @@ Python `RemoteCallable` handles supply callable eligibility, and
 Orchestrator validates exact placement, worker existence, local-vs-remote
 compatibility, remote handle access rights for the tensor tag, bare host
 pointers, and remote null OUTPUT tensors before committing the slot.
-For NEXT_LEVEL tasks, `worker`/`workers` are required stable worker ids rather
-than C++ worker-thread vector indices. `submit_sub(..., worker=id)` uses a
-per-target FIFO for local SUB or an independent Direct MPI Host rank declared
-with `role: "subworker"`. MPI targets have separate command/completion lanes;
-application code owns card mappings. Worker IDs are unique within a parent.
-Untargeted submissions with an unrestricted handle use the full Subworker pool.
+For NEXT_LEVEL tasks, `worker`/`workers` are required stable worker IDs.
+For SUB tasks, `register(fn, workers=[...])` and `submit_sub(..., worker=id)`
+use the parent's SubWorker IDs. Explicit IDs must be unique among that
+parent's SubWorkers and may overlap its NEXT_LEVEL IDs. Python maps each
+explicit ID to a dense native slot in declaration order after the compute
+children. Directed tasks use a per-target FIFO for a local SubWorker or a
+Direct MPI CPU rank on any declared host. Untargeted submissions with an
+unrestricted handle use the full SubWorker pool.
 
 ---
 

@@ -212,12 +212,16 @@ the input order even when the launcher groups MPI ranks by host. Set
 `controller_host` when the routes to remote hosts use different local addresses.
 
 A standalone CPU-only L3 created with `Worker(level=3, num_sub_workers=N)`
-uses local mailbox subworkers. Set `l2_transport="mpi"` to run its Python
-subworkers as MPI ranks on the controller host.
+uses local mailbox subworkers. On `a2a3` and `a2a3sim`, set `l2_transport="mpi"`
+to run these Python subworkers as MPI ranks on the controller host. To place
+two subworkers on different hosts, set `subworker_ids=[0, 1]` and
+`subworker_ips=[None, "192.0.2.20"]`. This list selects Direct MPI and works
+with or without devices. Use `orch.submit_sub(handle, args, worker=1)` to
+target the second host regardless of the number of L2 workers.
 
 Direct MPI supports regular Host tensors from `Worker.create_buffer()`,
-prewarming, and chip diagnostics. Only A2/A3 chip Workers can also include
-local Python subworkers in a Direct MPI deployment. Use
+prewarming, and chip diagnostics. Only A2/A3 Direct MPI deployments can
+include local or remote Python subworkers. Use
 `Worker.flush_diagnostics()` to wait for reports from L2 and
 `Worker.device_memory_info(worker_id)` to query an onboard chip. For local
 workloads using mailbox-specific features, set `l2_transport="mailbox"`.

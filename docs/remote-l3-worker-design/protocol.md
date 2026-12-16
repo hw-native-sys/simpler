@@ -33,9 +33,10 @@ Rules:
 - `magic` and `version` are validated before reading payload fields.
 - `session_id` protects against stale frames from prior sessions.
 - `worker_id` must match the logical endpoint selected by the parent scheduler.
-  Direct MPI uses the same endpoint protocol for dedicated ranks declared with
-  `role: "subworker"` in an L4 deployment. Each becomes a level-0 MPI rank
-  with its own command lane. `MPI_SUB_CONTROL` carries Python registrations.
+  In Direct MPI, each CPU SubWorker of an L3 or L4 has a level-0 rank and
+  its own command lane. Python maps a declared `subworker_id` to a dense
+  `worker_id` slot for registration and submission. Control errors and
+  cleanup reports identify the SubWorker by its declared ID.
 - For parent-to-runner command requests, `sequence` is monotonic per endpoint
   on the ordered command lane. This includes `TASK`, state-changing `CONTROL`,
   and `SHUTDOWN`.
@@ -155,17 +156,18 @@ TASK frames carry the raw digest from the submitted parent-facing
 `TaskArgs` tags. For a staged Host argument sent to a nested Direct MPI L3,
 `HOST_INLINE_L3_ARGS` also carries the tag so the receiver can restore it for
 inner orchestration.
-A same-host Direct MPI CPU SubWorker uses the standard TASK payload with inline
-Host staging. The parent Scheduler copies readable views at dispatch, once
+
+Local and remote Direct MPI CPU SubWorkers use the standard TASK payload with
+inline Host staging. The parent Scheduler copies readable views at dispatch, once
 their dependencies are ready. Views of the same backing share one staged byte
 range and keep their byte offsets. On success, the completion carries writable
 views back to the parent, which applies them before releasing dependent tasks.
 A failed task returns an error without Host writes. The staged arena and the
 writeback payload each have a 1 MiB per-task limit. The arena counts each
 backing through its highest referenced byte.
-The ordered MPI_SUB_CONTROL command carries the Python callable registration or
-unregistration before dispatch. CPU ranks are deployed with their direct
-parent and do not carry devices or participate in Fabric domains.
+The ordered `MPI_SUB_CONTROL` command carries the Python callable registration or
+unregistration before dispatch. CPU ranks may run on a different host from
+their direct parent. They own no devices and do not participate in Fabric domains.
 
 A remote L3 TASK frame resolves `callable_hash_digest` in the remote TASK
 dispatcher registry. The dispatcher is not a Worker: it resolves the digest to

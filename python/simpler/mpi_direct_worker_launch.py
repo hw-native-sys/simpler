@@ -57,9 +57,12 @@ def _source_address(peer: str) -> str | None:
         return str(probe.getsockname()[0])
 
 
-def _resolve_device_placement(
-    device_ids: Sequence[int], device_ips: Sequence[str | None] | None, controller_host: str | None
-) -> tuple[str, list[tuple[str, int]]]:
+def _resolve_placement(
+    device_ids: Sequence[int],
+    device_ips: Sequence[str | None] | None,
+    controller_host: str | None,
+    subworkers: Sequence[tuple[int, str | None]],
+) -> tuple[str, list[tuple[str, int]], tuple[tuple[int, str], ...]]:
     devices = tuple(device_ids)
     if any(type(device) is not int or not 0 <= device < 2**31 for device in devices):
         raise ValueError("device_ids must contain non-negative int32 values")
@@ -67,7 +70,7 @@ def _resolve_device_placement(
     addresses = _normalize_device_ips(device_ips, len(devices))
     routes = {
         ip: _source_address(ip)
-        for ip in dict.fromkeys(addresses)
+        for ip in dict.fromkeys(addresses + tuple(ip for _, ip in subworkers))
         if ip is not None and ip != controller and not IPv4Address(ip).is_loopback
     }
     peers = {ip: source for ip, source in routes.items() if ip != source}
@@ -78,10 +81,12 @@ def _resolve_device_placement(
         if len(sources) > 1:
             raise ValueError("remote hosts use different local addresses; set controller_host explicitly")
         controller = next(iter(sources), None) or "127.0.0.1"
-    placement = [
-        (ip if ip is not None and ip in peers else controller, device) for device, ip in zip(devices, addresses)
-    ]
-    return controller, placement
+
+    def host(ip: str | None) -> str:
+        return ip if ip is not None and ip in peers else controller
+
+    placement = [(host(ip), device) for device, ip in zip(devices, addresses)]
+    return controller, placement, tuple((sub_id, host(ip)) for sub_id, ip in subworkers)
 
 
 def _timed_mpi_call(operation: str, deadline: float, call: Callable[[], _T]) -> _T:
@@ -153,6 +158,7 @@ class _WorkerMpiLaunch:
         controller_host: str | None,
         device_ips: Sequence[str | None] | None = None,
         *,
+        subworkers: Sequence[tuple[int, str | None]] = (),
         python_executable: str | None = None,
         l4_deployment: dict[str, Any] | None = None,
     ) -> None:
@@ -162,7 +168,7 @@ class _WorkerMpiLaunch:
             raise ValueError("mpi_python_executable must be an absolute path on every MPI host")
         self._python_executable = python_executable
         deployment = (
-            self._build_l3_deployment(config, controller_host, device_ips)
+            self._build_l3_deployment(config, controller_host, device_ips, subworkers)
             if l4_deployment is None
             else dict(l4_deployment)
         )
@@ -188,9 +194,14 @@ class _WorkerMpiLaunch:
 
     @staticmethod
     def _build_l3_deployment(
-        config: dict[str, Any], controller_host: str | None, device_ips: Sequence[str | None] | None
+        config: dict[str, Any],
+        controller_host: str | None,
+        device_ips: Sequence[str | None] | None,
+        subworkers: Sequence[tuple[int, str | None]],
     ) -> dict[str, Any]:
-        host, placement = _resolve_device_placement(config.get("device_ids", ()), device_ips, controller_host)
+        host, placement, resolved_subworkers = _resolve_placement(
+            config.get("device_ids", ()), device_ips, controller_host, subworkers
+        )
         platform = config.get("platform", "a2a3")
         runtime = config.get("runtime", "tensormap_and_ringbuffer")
         if not supports_direct_mpi(platform, runtime):
@@ -211,7 +222,8 @@ class _WorkerMpiLaunch:
             runtime=runtime,
             comm_profile=profile,
             global_device_ranks=tuple(config.get("global_device_ranks", ())),
-            num_sub_workers=config.get("num_sub_workers", 0),
+            num_sub_workers=0 if subworkers else config.get("num_sub_workers", 0),
+            subworkers=resolved_subworkers,
         )
         if config.get("enable_sdma", False):
             for executor in deployment["executor_ranks"]:

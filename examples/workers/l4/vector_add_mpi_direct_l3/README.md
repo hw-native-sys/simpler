@@ -84,8 +84,11 @@ workers. L3 ranks fork local chip workers before the gate when using
 Configure the L4 controller's children as L3 executor ranks. In the default
 topology, each L3's `device_ids` expands to one MPI rank per card. An optional
 `device_ips` list places each card on the given host, with `null` selecting
-the L3's host. Logical worker IDs follow input order even when MPI ranks are
-grouped by host.
+the L3's host. An L3 can also pair `subworker_ids` with `subworker_ips`,
+one address per Python SubWorker. An omitted IP list, a `null` entry, or
+a loopback address selects the L3's own host. Use `num_sub_workers` alone
+for an automatically numbered pool. Explicit IDs belong to the L3 and
+stay fixed when MPI ranks are grouped by host.
 
 MPI calls use `MPI_THREAD_SERIALIZED`. Controller progress and executor
 receive loops poll without sleeping on the task path; an idle rank can

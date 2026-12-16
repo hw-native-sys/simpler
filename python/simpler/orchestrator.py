@@ -106,16 +106,16 @@ def _require_handle(
     return callable_or_handle.digest, callable_or_handle.kind, callable_or_handle.target_namespace, ()
 
 
-def _require_next_level_worker_id(value: Any, *, argument: str) -> int:
+def _require_worker_id(value: Any, *, argument: str, role: str = "NEXT_LEVEL") -> int:
     """Return an exact integer worker ID without accepting coercible values."""
     if isinstance(value, bool):
-        raise TypeError(f"{argument} must be an integer NEXT_LEVEL worker id")
+        raise TypeError(f"{argument} must be an integer {role} worker id")
     try:
         worker_id = operator.index(value)
     except TypeError as exc:
-        raise TypeError(f"{argument} must be an integer NEXT_LEVEL worker id") from exc
+        raise TypeError(f"{argument} must be an integer {role} worker id") from exc
     if worker_id < 0:
-        raise ValueError(f"{argument} must be a non-negative NEXT_LEVEL worker id")
+        raise ValueError(f"{argument} must be a non-negative {role} worker id")
     return worker_id
 
 
@@ -361,7 +361,7 @@ class Orchestrator:
         ``TaskArgs.add_dep_wait`` during the same orchestration run.
         Pass a fresh ``TaskCompletion`` to observe this task before the run ends.
         """
-        cpp_worker_id = _require_next_level_worker_id(worker, argument="worker")
+        cpp_worker_id = _require_worker_id(worker, argument="worker")
         api = "Orchestrator.submit_next_level"
         _check_domain_initializer_context(self._worker, api)
         cfg = config if config is not None else CallConfig()
@@ -468,7 +468,7 @@ class Orchestrator:
         """
         _check_domain_initializer_context(self._worker, "Orchestrator.submit_next_level_group")
         cfg = config if config is not None else CallConfig()
-        worker_ids = [_require_next_level_worker_id(value, argument="workers entries") for value in workers]
+        worker_ids = [_require_worker_id(value, argument="workers entries") for value in workers]
         if len(worker_ids) != len(args_list):
             raise ValueError("workers length must match args_list length")
         if len(set(worker_ids)) != len(worker_ids):
@@ -614,8 +614,10 @@ class Orchestrator:
         """Submit a SUB task by registered callable handle.
 
         ``args`` may be omitted for a tag-less task (no dependencies, no outputs).
-        ``worker`` selects a local subworker by ID or a Direct MPI subworker
-        declared with ``role="subworker"``. Omit it to use the full pool for an unrestricted handle.
+        ``worker`` selects a direct local or remote SubWorker. With explicit
+        ``subworker_ids``, pass the declared ID even when a compute child has
+        the same number. Otherwise use the automatically allocated Worker ID.
+        Omit ``worker`` to use the full pool for an unrestricted handle.
         Pass a fresh ``TaskCompletion`` to observe this task before the run ends.
         """
         _check_domain_initializer_context(self._worker, "Orchestrator.submit_sub")
@@ -628,12 +630,14 @@ class Orchestrator:
             expected_namespace="LOCAL_PYTHON",
         )
         if worker is not None:
-            worker = _require_next_level_worker_id(worker, argument="worker")
+            worker = _require_worker_id(worker, argument="worker", role="SUB")
         if eligible:
             if worker is None and len(eligible) == 1:
                 worker = eligible[0]
             if worker not in eligible:
                 raise ValueError(f"submit_sub requires a worker in {eligible}")
+        if self._worker is not None and worker is not None:
+            worker = self._worker._subworker_slot(worker)
         _reject_remote_sidecar_args(args, kind="orch.submit_sub")
         _reject_device_args(args, kind="orch.submit_sub")
         if self._worker is not None:

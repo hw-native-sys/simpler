@@ -184,7 +184,7 @@ def controller(context) -> None:
 
 
 def _check_cleanup_reports(topology: MpiDirectTopology, reports: dict[int, MpiDirectCleanupReport]) -> None:
-    expected = [(0, None, "L4"), *((spec.rank, spec.worker_id, f"L{spec.level}") for spec in topology.executors)]
+    expected = [(0, None, "L4"), *((spec.rank, spec.public_worker_id, spec.role) for spec in topology.executors)]
     if set(reports) != {rank for rank, _worker_id, _role in expected}:
         raise AssertionError(f"incomplete cleanup report ranks: {sorted(reports)}")
     reference = reports[0]
