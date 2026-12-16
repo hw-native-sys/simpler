@@ -5,13 +5,14 @@ description: Produce a Core Swimlane with `simpler_setup.tools.core_swimlane` fr
 
 # Core Swimlane
 
-For a published A5 hardware capture, choose the actual `recording_N/execution_M`
-directory under the call prefix. With `EXECUTION` set to that directory, run
+For A5 SceneTest runs, enable `--enable-core-swimlane` and choose the actual
+`recording_N/execution_M` directory under the call prefix. Open
+`core_swimlane/core_<physical-id>.json` in Perfetto for named pipes and
+numeric marks. A separate `.relative.json` file holds any unanchored prefix
+when the same core also has device-counter timestamps.
+
+To render a saved capture, set `EXECUTION` to the execution directory and run
 `python -m simpler_setup.tools.core_swimlane convert "$EXECUTION/core_swimlane/core_swimlane.bin" --decoder-library <A5-libhost_runtime.so>`.
-The conversion runs on the Host with the decoder built with the tool. Open the
-reported Perfetto outputs individually. `core_swimlane.json` uses the device
-system counter. `core_swimlane.relative-*/core_<physical-id>.json` uses the
-first observed STATE on that physical sub-core as its zero.
 See [A5 hardware capture](../../../docs/dfx/README.md#core-swimlane-on-a5-hardware)
 for collection and publication. The procedure below covers single-task simulator replay.
 

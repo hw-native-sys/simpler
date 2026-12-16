@@ -96,6 +96,7 @@ capture in Program Mode. Pass `--enable-core-swimlane` to a scene test, or set
 publishes `core_swimlane/core_swimlane.bin` in the execution directory. The
 file contains the raw samples, per-core lengths and types, clock frequencies,
 completeness information, the recording key and the device execution sequence.
+The A5 sampler uses glitch filter level 10 for both ordinary and retained capture.
 
 Set `--core-swimlane-ring-size-mib 96` alongside `--enable-core-swimlane` to request a
 96 MiB payload ring per physical sub-core. The Python equivalent is
@@ -170,10 +171,7 @@ kernel, the collector places a reserved trace word just behind each participatin
 core's start cursor, outside the tail that an early wrap can skip.
 After copying the range, the host reads that word again. If it changed, or if
 the selected range itself includes the word, the host discards that core's
-bytes and marks its capture incomplete (`capture_error=3`). A window starting at
-a task cursor can begin with STATE records before a hardware START_STAMP. The
-offline converter places the first observed STATE at zero for that physical
-sub-core and adds the cycle deltas of subsequent STATE records in that sequence.
+bytes and marks its capture incomplete (`capture_error=3`).
 On a level-3 worker with local chip children, call `worker.flush_diagnostics()`
 before reading retained files. For a level-2 worker with retained collection,
 read the files after `worker.close()` returns. An ordinary worker stops its
@@ -189,9 +187,20 @@ A run exporting zero bytes across all cores also reports a capture failure,
 even if transport completed. The capture file still contains diagnostic metadata.
 A healthy worker can collect again on its next run.
 
-After the runtime has finished publishing the capture, use the Core Swimlane tool
-and the A5 decoder built with that tool to decode it offline. This example
-selects execution 1 in recording 0 under the chosen `OUTPUT_PREFIX`.
+With `--enable-core-swimlane`, SceneTest renders each sampled physical core
+beside the raw capture during case postprocessing. It uses the same execution
+directories as the other diagnostics, including the rank and dispatch prefix
+for L3. A conflicting trace is left untouched. Direct Worker callers can use
+the offline converter after the capture is published.
+
+Open `core_<physical-id>.json` in Perfetto to see the active pipe names (SCALAR,
+VECTOR, CUBE, MTE1, MTE2, MTE3, FIXP). Hardware marks share a `mark_stamp`
+row and show the numeric ID from the kernel. START_STAMP anchors device
+system-counter time. An unanchored prefix uses its first timed STATE or MARK
+as zero. When both occur, `core_<physical-id>.relative.json` holds that prefix.
+
+To render a saved capture offline, select the recording and execution under
+the call prefix. This example uses execution 1 in recording 0.
 
 ```bash
 python -m simpler_setup.tools.core_swimlane convert "$OUTPUT_PREFIX/recording_0/execution_1/core_swimlane/core_swimlane.bin" \
@@ -207,7 +216,7 @@ viewer. The converter reports the paths it wrote.
   timeline. Combining these traces requires an explicit clock mapping checked
   against known tasks in a paired capture.
 - `core_swimlane.relative-*/core_<physical-id>.json` contains one trace per
-  physical sub-core with an initial STATE sequence. Its zero is local to that
+  physical sub-core with an initial STATE or MARK sequence. Its zero is local to that
   file. Use these traces to inspect durations and pipeline overlap within one
   sub-core. Each file labels its clock domain as `core_relative`.
 
@@ -230,8 +239,8 @@ a small amount of data.
 
 ### Measured A5 capture sizes
 
-These single-run measurements from 2026-12-07 used continuous capture with the
-default glitch filter level 0. Each device reserved two GM slots, with a 64 MiB
+These single-run measurements from 2026-12-07 used continuous capture with
+glitch filter level 0. Each device reserved two GM slots, with a 64 MiB
 payload ring per physical sub-core in each slot. There were 108 physical slots
 and 96 participating sub-cores per device. The two slots together reserved
 13.5 GiB of ring payload per device, plus tail space, alignment and metadata.

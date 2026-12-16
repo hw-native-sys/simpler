@@ -153,6 +153,7 @@ TEST(L0AicpuLifecycle, OrdinaryHandshakeDiscardsPreTaskWrapsAndKeepsTheFirstTask
     L0CaptureFixture capture;
     unavailable_core = 1;
     capture.configure(64);
+    EXPECT_EQ(regs[0][static_cast<unsigned>(RegId::L0_GLITCH_FILTER)], 10u);
     auto &ptr = regs[0][static_cast<unsigned>(RegId::L0_WPTR)];
     auto &count = regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)];
     ptr = 16;
@@ -231,7 +232,7 @@ TEST(L0AicpuLifecycle, LiveGmHandoffKeepsGateAndRoutesSamplesWithoutCursorReads)
     auto cold = first.config(len);
     cold.reuse_l0_layout = L0_CONFIG_CONTINUOUS_FIRST;
     ASSERT_EQ(configure_l0_capture(cold), 0);
-    EXPECT_EQ(glitch_filter, 0u);
+    EXPECT_EQ(glitch_filter, 10u);
     auto successor = second.config(len);
     successor.reg_addr_table = first.config(len).reg_addr_table;
     successor.execution_sequence++;
@@ -269,6 +270,7 @@ TEST(L0AicpuLifecycle, LiveGmHandoffKeepsGateAndRoutesSamplesWithoutCursorReads)
     EXPECT_TRUE(accesses_by_core[0].empty());
     EXPECT_TRUE(accesses_by_core[1].empty());
     ASSERT_EQ(configure_l0_capture(successor), 0);
+    EXPECT_EQ(glitch_filter, 10u);
     const RegisterTrace switch_trace{{Access::Write, RegId::L0_BASE_LO}};
     EXPECT_EQ(accesses_by_core[0], switch_trace);
     EXPECT_TRUE(accesses_by_core[1].empty());

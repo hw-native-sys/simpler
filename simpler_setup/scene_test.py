@@ -1559,6 +1559,7 @@ def finalize_diagnostic_outputs(
     *,
     callable_spec: dict | None = None,
     chip_swimlane: int = 0,
+    core_swimlane_runtime: str | None = None,
     dep_gen: bool = False,
     scope_stats: bool = False,
     swimlane_overhead: bool = False,
@@ -1567,11 +1568,15 @@ def finalize_diagnostic_outputs(
     prefix = Path(output_prefix)
     if chip_swimlane:
         _convert_case_swimlane(case_label, prefix, callable_spec=callable_spec, enable_overhead=swimlane_overhead)
-    if not dep_gen and not scope_stats:
+    if not core_swimlane_runtime and not dep_gen and not scope_stats:
         return
 
     captures = _rank_capture_dirs(prefix) or [prefix]
     executions = [execution for capture in captures for execution in execution_directories(capture)]
+    if core_swimlane_runtime:
+        from .tools._core_swimlane_convert import render_captures  # noqa: PLC0415
+
+        render_captures(executions, core_swimlane_runtime)
     if dep_gen:
         # HBG emits a Host graph even when no Device execution was launched.
         prefixes = [execution_prefix(capture) or capture for capture in captures]
@@ -1684,7 +1689,9 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
             _name_failing_case(exc, cls_name, case["name"])
             raise
         finally:
-            if enable_chip_swimlane and getattr(worker, "_config", {}).get("collect_across_runs"):
+            if (enable_chip_swimlane or enable_core_swimlane) and getattr(worker, "_config", {}).get(
+                "collect_across_runs"
+            ):
                 try:
                     worker.flush_diagnostics()
                 except RuntimeError as error:
@@ -1695,6 +1702,7 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
                     prefix,
                     callable_spec=callable_spec,
                     chip_swimlane=0 if capture_dir else enable_chip_swimlane,
+                    core_swimlane_runtime=cls_inst._st_runtime if enable_core_swimlane else None,
                     dep_gen=enable_dep_gen,
                     scope_stats=enable_scope_stats,
                     swimlane_overhead=enable_swimlane_overhead,
