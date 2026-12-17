@@ -101,7 +101,8 @@ struct BufferLifetime {
 
 // Bind rebuilds the task image even when consecutive calls have the same execution lifetimes.
 // Keep one address-independent placement per Host runtime library. The key contains every input to
-// placement, including search limits; full equality is required before applying any offsets.
+// placement, including search limits; pass 1 may speculatively rewrite matching prefixes, and
+// SpeculativeRewriteGuard rolls them back unless the full key matches.
 struct HeapPlacement {
     std::vector<uint64_t> key;
     std::vector<uint64_t> offsets;
@@ -158,6 +159,7 @@ struct HeapPlanScratch {
     std::vector<uint32_t> user_cursor;
     std::vector<uint64_t> buf_new_offset;
     std::vector<uint64_t> buf_aligned_size;
+    std::vector<int32_t> local_out_indices;
 };
 
 // Fixed-slot scratch pool: returning a lease never allocates, so destruction is strictly noexcept.
@@ -267,13 +269,13 @@ std::vector<uint64_t> build_flat_placement_key(
     const std::vector<uint8_t> &ed_flags, const std::vector<int32_t> &flat_users, size_t total_fanin_edges,
     const HeapPlanOptions &options, uint64_t raw_bytes
 ) {
-    // Small graphs are cheap to pack. Bound the retained key and offsets together to 4 MiB per library.
+    // Small graphs are cheap to pack. Bound the retained placement snapshot to 4 MiB per library.
     constexpr size_t min_buffers = 256;
     constexpr size_t max_words = (4 * 1024 * 1024) / sizeof(uint64_t);
     const size_t ntasks = static_cast<size_t>(total_tasks);
     if (buffers.size() < min_buffers || buffers.size() > max_words || ntasks > max_words) return {};
     const size_t words = 6 + 2 * ntasks + total_fanin_edges + 4 * buffers.size() + flat_users.size();
-    if (words + buffers.size() > max_words) return {};
+    if (words + 2 * buffers.size() + (buffers.size() + 7) / 8 > max_words) return {};
 
     std::vector<uint64_t> key(words);
     uint64_t *dst = key.data();
@@ -808,6 +810,7 @@ bool plan_and_rewrite_host_heap(
     auto &zero_size_tensors = scratch.zero_size_tensors;
     auto &pred_rewrites = scratch.pred_rewrites;
     auto &raw_users = scratch.raw_users;
+    auto &local_out_indices = scratch.local_out_indices;
 
     buffers.clear();
     if (buffers.capacity() < ntasks + 16) buffers.reserve(ntasks + 16);
@@ -816,6 +819,7 @@ bool plan_and_rewrite_host_heap(
     task_buf_span.resize(ntasks);
     addresses.clear();
     if (addresses.capacity() < 8) addresses.reserve(8);
+    if (local_out_indices.capacity() < MAX_TENSOR_ARGS) local_out_indices.reserve(MAX_TENSOR_ARGS);
     const size_t max_tensors_est = std::max<size_t>(ntasks * 4, static_cast<size_t>(orch.tensor_pool_cursor) + 16);
     zero_size_tensors.clear();
     pred_rewrites.clear();
@@ -905,14 +909,19 @@ bool plan_and_rewrite_host_heap(
             const int32_t ntc = next_p.tensor_count;
             if (ntc > 0) {
                 const auto *nt = next_p.tensor_data();
-                __builtin_prefetch(nt, 1, 3);
-                if (ntc > 1) __builtin_prefetch(nt + 1, 1, 3);
-                if (ntc > 2) __builtin_prefetch(nt + 2, 1, 3);
-                if (ntc > 3) __builtin_prefetch(nt + 3, 1, 3);
-                if (ntc > 4) __builtin_prefetch(nt + 4, 1, 3);
-                if (ntc > 5) __builtin_prefetch(nt + 5, 1, 3);
+                if (nt != nullptr) {
+                    __builtin_prefetch(nt, 1, 3);
+                    if (ntc > 1) __builtin_prefetch(nt + 1, 1, 3);
+                    if (ntc > 2) __builtin_prefetch(nt + 2, 1, 3);
+                    if (ntc > 3) __builtin_prefetch(nt + 3, 1, 3);
+                    if (ntc > 4) __builtin_prefetch(nt + 4, 1, 3);
+                    if (ntc > 5) __builtin_prefetch(nt + 5, 1, 3);
+                }
             }
-            if (next_p.fanin_count > 0) __builtin_prefetch(next_p.fanin_data(), 0, 3);
+            if (next_p.fanin_count > 0) {
+                const auto *nf = next_p.fanin_data();
+                if (nf != nullptr) __builtin_prefetch(nf, 0, 3);
+            }
         }
         auto &storage = storage_base[i];
         const auto &desc = storage.task;
@@ -1008,11 +1017,29 @@ bool plan_and_rewrite_host_heap(
             if (ru_len + need_t + 1 > raw_users.size()) raw_users.resize((ru_len + need_t + 1) * 2);
             auto *rw_data = tensor_rewrites.data();
             auto *ru_data = raw_users.data();
+            const auto record_matched_tensor = [&](simpler::hbg::Tensor &t, uint64_t addr, uint32_t matched) -> bool {
+                const uint64_t bv = buffers[matched].vaddr;
+                if (t.buffer.size > buffers[matched].vsize - (addr - bv)) return false;
+                rw_data[rw_len++] = {&t, matched};
+                if (all_speculative) {
+                    if (prev_match && matched < prev_nbufs && bv == prev_vaddrs[matched] && prev_live[matched] != 0) {
+                        t.buffer.addr = HEAP_VIRTUAL_BASE + prev_offsets[matched] + (addr - bv);
+                        spec_rw_end = rw_len;
+                    } else {
+                        all_speculative = false;
+                    }
+                }
+                if (active) {
+                    ++buffers[matched].user_count;
+                    ++total_user_entries;
+                    ru_data[ru_len++] = {matched, i};
+                }
+                return true;
+            };
             uint64_t stack_addrs[16];
             int32_t stack_addr_count = 0;
             bool overflow_addrs = false;
-            int32_t local_out_indices[MAX_TENSOR_ARGS];
-            int32_t local_out_count = 0;
+            local_out_indices.clear();
             for (int32_t j = 0; j < tcount; ++j) {
                 if (j + 4 < tcount) __builtin_prefetch(&tensors[j + 4], 0, 0);
                 auto &t = tensors[j];
@@ -1036,8 +1063,7 @@ bool plan_and_rewrite_host_heap(
                             addresses.push_back(addr);
                         }
                     }
-                    if (local_out_count < MAX_TENSOR_ARGS) local_out_indices[local_out_count++] = j;
-                    else resolved_all_in_pass1 = false;
+                    local_out_indices.push_back(j);
                     continue;
                 }
                 uint32_t matched = UINT32_MAX;
@@ -1065,24 +1091,8 @@ bool plan_and_rewrite_host_heap(
                 if (matched == UINT32_MAX) {
                     resolved_all_in_pass1 = false;
                     all_speculative = false;
-                } else {
-                    const uint64_t bv = buffers[matched].vaddr;
-                    if (t.buffer.size > buffers[matched].vsize - (addr - bv)) return false;
-                    rw_data[rw_len++] = {&t, matched};
-                    if (all_speculative) {
-                        if (prev_match && matched < prev_nbufs && bv == prev_vaddrs[matched] &&
-                            prev_live[matched] != 0) {
-                            t.buffer.addr = HEAP_VIRTUAL_BASE + prev_offsets[matched] + (addr - bv);
-                            spec_rw_end = rw_len;
-                        } else {
-                            all_speculative = false;
-                        }
-                    }
-                    if (active) {
-                        ++buffers[matched].user_count;
-                        ++total_user_entries;
-                        ru_data[ru_len++] = {matched, i};
-                    }
+                } else if (!record_matched_tensor(t, addr, matched)) {
+                    return false;
                 }
             }
             if (end > base) {
@@ -1092,10 +1102,10 @@ bool plan_and_rewrite_host_heap(
             }
             const uint32_t buf_end_idx = static_cast<uint32_t>(buffers.size());
             task_buf_span[ui] = {buf_begin_idx, buf_end_idx - buf_begin_idx};
-            if (resolved_all_in_pass1 && local_out_count > 0) {
+            if (resolved_all_in_pass1 && !local_out_indices.empty()) {
                 const uint32_t bc = buf_end_idx - buf_begin_idx;
-                for (int32_t oi = 0; oi < local_out_count; ++oi) {
-                    auto &t = tensors[local_out_indices[oi]];
+                for (int32_t local_idx : local_out_indices) {
+                    auto &t = tensors[local_idx];
                     const uint64_t addr = t.buffer.addr;
                     uint32_t matched = UINT32_MAX;
                     if (bc == 1) {
@@ -1115,23 +1125,7 @@ bool plan_and_rewrite_host_heap(
                         all_speculative = false;
                         break;
                     }
-                    const uint64_t bv = buffers[matched].vaddr;
-                    if (t.buffer.size > buffers[matched].vsize - (addr - bv)) return false;
-                    rw_data[rw_len++] = {&t, matched};
-                    if (all_speculative) {
-                        if (prev_match && matched < prev_nbufs && bv == prev_vaddrs[matched] &&
-                            prev_live[matched] != 0) {
-                            t.buffer.addr = HEAP_VIRTUAL_BASE + prev_offsets[matched] + (addr - bv);
-                            spec_rw_end = rw_len;
-                        } else {
-                            all_speculative = false;
-                        }
-                    }
-                    if (active) {
-                        ++buffers[matched].user_count;
-                        ++total_user_entries;
-                        ru_data[ru_len++] = {matched, i};
-                    }
+                    if (!record_matched_tensor(t, addr, matched)) return false;
                 }
             }
             if (resolved_all_in_pass1 && payload.predicate.op != PredicateOp::NONE &&

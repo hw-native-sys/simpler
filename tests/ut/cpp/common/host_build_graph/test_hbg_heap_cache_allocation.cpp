@@ -10,9 +10,13 @@
  */
 
 #include <gtest/gtest.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <new>
 #include <vector>
 
@@ -50,6 +54,38 @@ extern "C" void *__wrap__Znwm(std::size_t bytes) {
 }
 
 TEST(HbgHeapCacheTest, ColdStartScratchReturnNeverAllocates) {
+    constexpr const char *kChildEnv = "SIMPLER_HEAP_COLD_START_CHILD";
+    if (std::getenv(kChildEnv) == nullptr) {
+        // Isolate the cold-start pool check in a fresh child process so --gtest_shuffle
+        // and --gtest_repeat cannot pre-warm the process-static scratch pool.
+        const pid_t pid = fork();
+        ASSERT_NE(pid, -1);
+        if (pid == 0) {
+            setenv(kChildEnv, "1", 1);
+            unsetenv("GTEST_OUTPUT");
+            unsetenv("GTEST_REPEAT");
+            unsetenv("GTEST_SHUFFLE");
+            unsetenv("GTEST_SHARD_INDEX");
+            unsetenv("GTEST_TOTAL_SHARDS");
+            unsetenv("GTEST_FILTER");
+            char exe[] = "/proc/self/exe";
+            char filter[] = "--gtest_filter=HbgHeapCacheTest.ColdStartScratchReturnNeverAllocates";
+            char repeat[] = "--gtest_repeat=1";
+            char *argv[] = {exe, filter, repeat, nullptr};
+            execv(exe, argv);
+            _exit(127);
+        }
+        int status = 0;
+        pid_t waited = -1;
+        do {
+            waited = waitpid(pid, &status, 0);
+        } while (waited == -1 && errno == EINTR);
+        ASSERT_EQ(waited, pid);
+        ASSERT_TRUE(WIFEXITED(status)) << "child terminated abnormally with status=" << status;
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+        return;
+    }
+
     DeviceArena arena;
     auto *sm = SharedMemoryHandle::create_and_init_default(arena);
     ASSERT_NE(sm, nullptr);
@@ -73,17 +109,21 @@ TEST(HbgHeapCacheTest, ColdStartScratchReturnNeverAllocates) {
     PlanAllocations allocations{0, 2, true, false};
     simpler::hbg::HeapPlanOptions options;
     simpler::hbg::HeapPlanStats stats;
+    bool threw = false;
     {
         plan_allocations = &allocations;
         RAIIScopeGuard stop([] {
             plan_allocations = nullptr;
         });
-        EXPECT_THROW(
-            simpler::hbg::plan_and_rewrite_host_heap(orch, orch.task_allocator.active_count(), options, &stats),
-            std::bad_alloc
-        );
+        try {
+            simpler::hbg::plan_and_rewrite_host_heap(orch, orch.task_allocator.active_count(), options, &stats);
+        } catch (const std::bad_alloc &) {
+            threw = true;
+        }
     }
+    EXPECT_TRUE(threw);
     EXPECT_TRUE(allocations.failed);
+    EXPECT_EQ(allocations.count, 2u);
 }
 
 TEST(HbgHeapCacheTest, CacheAllocationFailurePreservesThePlacementAndPreviousEntry) {
@@ -205,12 +245,18 @@ TEST(HbgHeapCacheTest, InvalidFaninRollsBackSpeculativeRewrites) {
         return last;
     };
 
-    // Populate the placement cache and verify task 1 reuses task 0's slot.
+    // Warm the placement cache (may already hit under --gtest_repeat), then confirm a second
+    // valid bind hits so the corrupted-fanin bind below exercises speculative pass-1 rewriting.
     simpler::hbg::HeapPlanOptions options;
     simpler::hbg::HeapPlanStats stats;
     build_graph();
     ASSERT_TRUE(simpler::hbg::plan_and_rewrite_host_heap(orch, orch.task_allocator.active_count(), options, &stats));
-    EXPECT_FALSE(stats.placement_cache_hit);
+    EXPECT_EQ(orch.sm_header->tasks.storage_at(1).payload.tensor_data()[0].buffer.addr, HEAP_VIRTUAL_BASE);
+
+    stats = {};
+    build_graph();
+    ASSERT_TRUE(simpler::hbg::plan_and_rewrite_host_heap(orch, orch.task_allocator.active_count(), options, &stats));
+    EXPECT_TRUE(stats.placement_cache_hit);
     EXPECT_EQ(orch.sm_header->tasks.storage_at(1).payload.tensor_data()[0].buffer.addr, HEAP_VIRTUAL_BASE);
 
     // Rebuild the same graph, record original tensor addresses, then corrupt the final task's
