@@ -28,20 +28,15 @@ SCALARS = 23
 
 
 def inputs_for_batches(inputs):
-    if "batches" in inputs:
-        if "main_cache" in inputs or "following" in inputs:
-            raise ValueError("C1 collection requires independent activation and query pairs")
-        pairs = tuple(inputs["batches"])
-        if not pairs or len(pairs) > 2:
-            raise ValueError("C1 collects one or two batches")
-        sources, queries = zip(*pairs, strict=True)
-        if any(np.asarray(q).shape != (8, 128, 17) or np.asarray(q).dtype != np.uint8 for q in queries):
-            raise ValueError("expected ordered UINT8[8,128,17] queries")
-        return L.COLLECT, sources, queries
-    sources = [inputs["norm"] if "norm" in inputs else inputs["x"]]
     if "following" in inputs:
-        sources.append(inputs["following"])
-    return L.CACHE if "main_cache" in inputs else L.PROJECT, tuple(sources), ()
+        raise ValueError("use explicit C1 batches")
+    if "batches" in inputs:
+        sources = tuple(inputs["batches"])
+        if len(sources) not in (1, 2) or "norm" in inputs or "x" in inputs:
+            raise ValueError("expected one or two independent C1 batches")
+        return L.CACHE if "main_cache" in inputs else L.NORMALIZE, sources
+    source = inputs["norm"] if "norm" in inputs else inputs["x"]
+    return L.CACHE if "main_cache" in inputs else L.PROJECT, (source,)
 
 
 def _arguments(plan, operands, targets, group):
@@ -151,14 +146,6 @@ def _directories(plan, targets, view, table):
         for r in plan.roots:
             if (r, f"table{b}") in fields:
                 table("C1 partial", partials, fields[r, f"table{b}"])
-        if plan.mode == L.COLLECT:
-            for r in range(80):
-                peers = [
-                    view(fields[src, f"latent{b}"].slice(row * 1024, 1024))
-                    for row, src in enumerate(plan.roots)
-                    if src != r
-                ]
-                table("C1 latent", peers, fields[r, f"peers{b}"])
         if plan.mode == L.CACHE:
             rows = tuple(view(fields[r, f"row{b}"]) for r in range(8))
             for j, root in enumerate(plan.roots):
@@ -166,7 +153,7 @@ def _directories(plan, targets, view, table):
                 table("C1 K64", peers, fields[root, f"peers{b}"])
 
 
-def _bind(plan, sources, queries, weight, gamma, rotation, slots, targets):
+def _bind(plan, sources, weight, gamma, rotation, slots, targets):
     fields, batch = plan.fields, plan.batch
     operands, writes, fixed = {}, [], []
 
@@ -201,9 +188,9 @@ def _bind(plan, sources, queries, weight, gamma, rotation, slots, targets):
                 runtime(e)
                 target = targets[8 * b + row]
                 prefix = Endpoint(target.address, 1024, target.child, target.core, target.device)
-                fields[row, "latent" if b == 0 else "following"] = prefix
+                fields[row, f"k_prefix{b}"] = prefix
             fields[row, "normalized"] = fields[row, "row0"]
-        static(fields[rank, "header"], layout.header(plan.mode, selected))
+        static(fields[rank, "header"], layout.header(selected))
         static(fields[rank, "wk"], host_binding.encode_bf16(weight[:, rank * 64 : (rank + 1) * 64].T))
         if "gamma" in layout.fields:
             static(fields[rank, "gamma"], gamma.tobytes())
@@ -212,9 +199,8 @@ def _bind(plan, sources, queries, weight, gamma, rotation, slots, targets):
         for b, source in enumerate(sources):
             if f"partial{b}" in layout.fields:
                 runtime(fields[rank, f"partial{b}"])
-            if plan.mode == L.COLLECT:
-                static(fields[rank, f"query{b}"], np.ascontiguousarray(queries[b]).tobytes())
-                runtime(fields[rank, f"latent{b}"])
+            if plan.mode == L.NORMALIZE and row != L.MISSING:
+                runtime(fields[rank, f"normalized{b}"])
             if not plan.source_bindings[b]:
                 local = fields[rank, f"x{b}"]
                 static(local, host_binding.encode_bf16(np.asarray(source)[:, 64 * rank : 64 * (rank + 1)]))
@@ -251,7 +237,7 @@ def prepare(
     """Plan every operand in the caller's batch before its first upload."""
     worker, devices = batch.worker, tuple(device_ids)
     memories = require_die(worker, devices)
-    mode, sources, queries = inputs_for_batches(inputs)
+    mode, sources = inputs_for_batches(inputs)
     count = len(sources)
     if type(group_id) is not int or not 0 <= group_id < 8 or (mode == L.CACHE) != bool(targets):
         raise ValueError("C1 cache writes require the actual local K prefixes and a valid Group")
@@ -315,7 +301,7 @@ def prepare(
         updates,
         publications,
     )
-    operands, static = _bind(result, sources, queries, weight, gamma, rotation, slots, targets)
+    operands, static = _bind(result, sources, weight, gamma, rotation, slots, targets)
     result.arguments = _arguments(result, operands, targets, group_id)
     result.image = storage.Image(worker, static, batch=batch)
     storage.activate_batch(batch, (result.image,))

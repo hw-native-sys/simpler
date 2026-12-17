@@ -19,7 +19,7 @@
 
 namespace dsv41::k {
 inline constexpr unsigned Kernel = 132;
-inline constexpr unsigned Scalars = 8 + CoreListWords;
+inline constexpr unsigned Scalars = 9 + CoreListWords;
 
 inline void submit_post(const ChipTaskArgs &args) {
     if (args.tensor_count() != 10 || args.scalar_count() != 1 + CoreListWords)
@@ -44,12 +44,13 @@ inline void submit_pipeline(const ChipTaskArgs &args) {
         throw std::invalid_argument("invalid K pipeline arity");
     const unsigned rows = args.scalar<unsigned>(1), mode = args.scalar<unsigned>(2), owner = args.scalar<unsigned>(3);
     const auto group = args.scalar<unsigned>(4), kernel = args.scalar<unsigned>(5), cache = args.scalar<unsigned>(6);
-    if (!rows || rows > 8 || owner >= 8 || mode > 2 || group >= 8 || cache > 1 ||
-        args.scalar<uint64_t>(7) > 131072 - rows || args.tensor_count() != int(16 + 24 * cache) ||
+    const auto delay = args.scalar<uint64_t>(8);
+    if (delay > 16777216 || (delay && !cache) || !rows || rows > 8 || owner >= 8 || mode > 2 || group >= 8 ||
+        cache > 1 || args.scalar<uint64_t>(7) > 131072 - rows || args.tensor_count() != int(16 + 24 * cache) ||
         (cache && ((rows != 4 && rows != 8) || kernel != Kernel)))
         throw std::invalid_argument("invalid K pipeline placement or writeback");
     const auto device = rt_wse_device_id();
-    const CoreList cores(args, 8);
+    const CoreList cores(args, 9);
     std::vector<wse::GroupEndpoint> members;
     for (unsigned rank = 0; rank < 8; ++rank)
         for (unsigned pe = 0; pe < 4; ++pe)
@@ -84,6 +85,7 @@ inline void submit_pipeline(const ChipTaskArgs &args) {
             }
             b.add_scalar(base);
         }
+        b.add_scalar(delay);
         launch.placement.emplace_back(cores.core_at(rank));
         launch.block_args.push_back(&b);
     }

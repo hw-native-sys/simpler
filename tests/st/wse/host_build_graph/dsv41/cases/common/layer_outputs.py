@@ -464,7 +464,7 @@ def verify_indexer(binding):
         key, compression = cache.key, cache.compressor
         assert key.rows == len(key.prefix) == len(compression.roots) == 8
         for rank, prefix in enumerate(key.prefix):
-            latent = compression.fields[rank, "latent"]
+            latent = compression.fields[rank, "k_prefix0"]
             # L20's private K allocation can retire before the chain is observed.
             # FixedMemoryAddress records the original window and exact byte offset.
             assert latent.address.identity == prefix.address.identity and latent.address == prefix.address

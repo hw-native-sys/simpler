@@ -17,7 +17,7 @@ from tests.st.wse.host_build_graph.dsv41.common.topology import LI_GROUPS
 from . import golden
 
 INTERFACE_VERSION = 2
-cases = ("single_page", "cross_page_two_batches", "key_midpoints", "scan_top512")
+cases = ("single_page", "cross_page_two_batches", "key_midpoints", "scan_top512", "delayed_index_writer")
 final_checks = {"selection": golden.check_selection}
 
 CACHE_OWNERS = (2, 5, 18, 26, 44, 65, 89, 110)

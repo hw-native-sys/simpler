@@ -83,13 +83,12 @@ def check_placement(binding, inputs, read, *, placement=None, sources=()):
                 else:
                     src = binding.fields[r, f"x{n}"]
                     assert read(worker, src.address, 1024) == encode_bf16(
-                        inputs["batches"][n][0][:, r * 64 : (r + 1) * 64]
+                        inputs["batches"][n][:, r * 64 : (r + 1) * 64]
                     )
-                    latent = binding.fields[r, f"latent{n}"]
-                    assert latent.address == frame.address + header[7 + n]
-                    assert not header[1]
-                    rows = [binding.fields[t, f"latent{n}"].slice(1024 * t, 1024) for t in range(8) if r != t]
-                    table = binding.fields[r, f"peers{n}"]
-                    assert table.address == frame.address + header[9 + n]
-                    check_table(worker, table, rows, read)
+                    assert not header[1] and not header[9 + n]
+                    if r < 8:
+                        normalized = binding.fields[r, f"normalized{n}"]
+                        assert normalized.address == frame.address + header[7 + n] and normalized.nbytes == 1024
+                    else:
+                        assert not header[7 + n] and (r, f"normalized{n}") not in binding.fields
                 assert args.tensor(slot) == src.tensor(shapes=(8, 64), dtype=DataType.BFLOAT16)

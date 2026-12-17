@@ -13,6 +13,12 @@ formats as [C2 Full](../layers/l2_c2_full/tensor-shapes.md).
 | `cross_page_two_batches` | Token starts 251 and 259, compressed positions 125–132, carry and both K inputs |
 | `key_midpoints` | Direct normalized input, exact RoPE, FP4 ties and adjacent BF16 values |
 | `scan_top512` | Start 1059, 120 local Q and weight views, every live score and the ordered Top-512 |
+| `delayed_index_writer` | Start 251, with the eighth local K writer delayed before publishing its replica. |
+
+The delayed case checks all eight copies of the split codes and scales,
+the latest-record probe, scan scores and selections. K62 probes the
+completed writes before K138. The [L2 regression](../layers/l2_c2_full/tensor-shapes.md)
+checks the direct K132 to K138 dependency without the probe.
 
 In a double batch, K61 directly populates two separate K prefixes and forms the real
 second carry from the first projection. The two prefixes never share writable bytes.

@@ -31,9 +31,8 @@ def test_whole_operator(request, case, tmp_path, st_device_ids):
     run_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)
 
 
-@pytest.mark.parametrize("case", ("norm", "norm_following"))
-def test_resident_whole_operator(request, case, tmp_path, st_device_ids):
-    run_resident_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)
+def test_resident_whole_operator(request, tmp_path, st_device_ids):
+    run_resident_case(tmp_path / "norm", chip_level=requested_chip_level(request), device_ids=st_device_ids)
 
 
 def test_compressor_remapped(request, tmp_path, st_device_ids):

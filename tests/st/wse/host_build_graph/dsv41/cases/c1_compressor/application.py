@@ -18,9 +18,7 @@ def example(case, run, compare):
     inputs = golden.make_inputs(case)
     actual = run(inputs)
     for name, expected in golden.reference(inputs).items():
-        if name.startswith("q_gather"):
-            compare(actual[name], expected)
-        elif name.startswith("latent_out"):
+        if name.startswith("latent_out"):
             compare(actual[name], expected, atol=0.002, rtol=0.016, max_nrms=0.008)
         else:
             compare(actual[name], expected, atol=1e-5, rtol=1e-4, max_nrms=0.008)

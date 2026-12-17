@@ -40,7 +40,7 @@ def check_registration(chip):
     for entry, expected in (
         (chip, [D.INOUT] * 30 + [D.IN] * 90 + [D.INOUT]),
         (children[61], [D.INOUT, D.IN] + [D.SCALAR] * 8),
-        (children[132], [D.INOUT, D.IN] + [D.SCALAR] * 10),
+        (children[132], [D.INOUT, D.IN] + [D.SCALAR] * 11),
         (children[130], [D.INOUT, D.IN, D.IN, D.SCALAR]),
         (children[131], [D.INOUT, D.IN, D.SCALAR, D.SCALAR]),
         (children[138], [D.INOUT] + [D.IN] * 4 + [D.SCALAR]),
@@ -112,7 +112,7 @@ def check_root(binding, roots):
             "k_project",
             calls.producer.cache.arguments["k_project"],
             [pair * 8 + [tag.INOUT] * 24, [], [], []],
-            [11, 0, 0, 0],
+            [12, 0, 0, 0],
         ),
         ("idx_weights", index.arguments["idx_weights"], [pair * 20] * 4, [20] * 4),
         ("idx_qb", index.arguments["idx_qb"], [triple * 16] * 4, [6] * 4),

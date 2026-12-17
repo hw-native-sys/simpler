@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Full-size original compressor modes fed by actual HC norm device outputs."""
+"""Full-size projection fed by actual HC norm device outputs."""
 
 import json
 import os
@@ -30,9 +30,7 @@ from .placement import check_placement
 from .runner import _outputs, _read, compare
 
 
-def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2, 3)):
-    if case not in ("norm", "norm_following"):
-        raise ValueError("unknown original resident compressor mode")
+def run_resident_case(work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2, 3)):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
@@ -49,30 +47,26 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
     )
     try:
         compiled = program.build(platform, build_dir=work / "build-compressor", pto_isa_root=pin)
-        count = 1 if case == "norm" else 2
-        entry = compiled.register(worker, batches=count)
+        entry = compiled.register(worker)
         producer_entry = hc_program.register(worker, platform, build_dir=work / "build-producer", pto_isa_root=pin)
         worker.init()
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
         sources, values, readbacks, records, producer = hc_norm.produce(
-            worker, producer_entry, work, count, config, read=_read, device_ids=device_ids
+            worker, producer_entry, work, 1, config, read=_read, device_ids=device_ids
         )
-        original = golden.make_inputs("two_batches" if count == 2 else "fixed_batch")
+        original = golden.make_inputs("fixed_batch")
         inputs = dict(wk=original["wk"], norm=sources[0])
-        if count == 2:
-            inputs["following"] = sources[1]
-        logical = dict(original, batches=[(values[batch], original["batches"][batch][1]) for batch in range(count)])
-        expected = golden.reference(logical)
-        members = [4 * (rank // 4) + (1, 0, 2, 3)[rank % 4] for rank in range(80)] if count == 2 else list(range(80))
+        expected = golden.reference(dict(original, batches=values))
+        members = [4 * (rank // 4) + (1, 0, 2, 3)[rank % 4] for rank in range(80)]
         assert [sum(owner % 4 == child for owner in members) for child in range(4)] == [20] * 4
         inputs["members"] = members
         source = sources[-1]["shards"][-1]["endpoint"]
         window = worker.device_memory(worker_id=source.child).get_base_addr(coreid=source.core)
         completion = hc_program.launch(worker, producer_entry, producer, config)
         sources[-1].update(hc_program.resident_norm(producer, completion))
-        # The caller keeps both HC generations across the rejected binding and the successful retry.
+        # The caller keeps the HC generation across the rejected binding and the successful retry.
         retained = producer["cleanup"].pop_all()
         with pytest.raises(ValueError, match="live SRAM"):
             program.prepare(
@@ -96,13 +90,11 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
         for _ in range(2):
             completion = deployment.launch(entry, config=config)
             deployment.wait(completion, timeout=600)
-            for batch in range(count):
-                actual = _outputs(deployment, batch)["latent"]
-                suffix = f"_{batch}" if count == 2 else ""
-                compare(actual, expected["latent" + suffix], atol=1e-5, rtol=1e-4, max_nrms=0.008)
+            actual = _outputs(deployment, 0)["latent"]
+            compare(actual, expected["latent"], atol=1e-5, rtol=1e-4, max_nrms=0.008)
         check_placement(deployment, inputs, _read, sources=sources)
-        check_launches(config, entry, deployment, runs=2, expected_rounds=2 * count)
-        assert deployment.batches == count
+        check_launches(config, entry, deployment, runs=2, expected_rounds=2)
+        assert deployment.batches == 1
         for batch, source_binding in enumerate(sources):
             observed = np.concatenate(
                 [
@@ -122,15 +114,15 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
             kernels = [event["args"] for event in trace["traceEvents"] if event.get("cat") == "wse.kernel"]
             assert {event["device_id"] for event in kernels} == set(device_ids)
             (work / "resident-sync.perfetto.json").write_text(json.dumps(trace))
-        verdict = dict(case=case, status="PASS", producers=records)
+        verdict = dict(case="norm", status="PASS", producers=records)
         verdict.update(
             sync=sync,
             consumer_members=members,
-            resident_mixed_transport_required=count == 2,
+            resident_mixed_transport_required=True,
             rounds=2,
             producer_preserved=True,
             producer_waited_by_consumer_prepare=True,
-            acknowledgement="both batch rows retained through the final observation",
+            acknowledgement="HC input retained through the final observation",
         )
         (work / "resident-verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
         deployment.batch.close()

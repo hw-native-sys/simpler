@@ -120,6 +120,12 @@ extern "C" void k_pipeline_entry4threads(int64_t *args) {
         if (args[8]) {
             pipe_sync();
             barrier.sync();
+            // A local rendezvous marks the delayed replica in the synchronization trace.
+            if (rank == 7 && args[12]) {
+                for (int64_t i = 0; i < args[12]; ++i)
+                    pipe_sync();
+                block.sync();
+            }
             write_records(layout, base, args, pe, rows, rank == owner);
             pipe_sync();
             barrier.sync();

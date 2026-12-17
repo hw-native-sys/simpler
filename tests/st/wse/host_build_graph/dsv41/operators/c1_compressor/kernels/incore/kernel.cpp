@@ -178,24 +178,18 @@ void compress(int64_t *args) {
             reduce_row(partial, table, row, rank, pe);
             pipe_sync();
             auto *value = reinterpret_cast<float *>(partial) + row * Channels;
-            if (mode == Mode::Collect)
+            if (mode == Mode::Normalize)
                 rmsnorm_shard(
                     value + pe * ColsPerPe, reinterpret_cast<float *>(base + layout.gamma) + pe * ColsPerPe,
-                    reinterpret_cast<BF16 *>(base + layout.result[b]) + row * Channels + pe * ColsPerPe
+                    reinterpret_cast<BF16 *>(base + layout.result[b]) + pe * ColsPerPe
                 );
             else if (mode == Mode::Cache) write_main_row(base, layout, block, pe, b, value, args[9]);
         }
         pipe_sync();
         group.sync();
-        if (mode == Mode::Project) continue;
-        const auto *peers = reinterpret_cast<const peer::Endpoint *>(base + layout.peers[b]);
-        if (mode == Mode::Collect) {
-            auto *output = base + layout.result[b];
-            for (unsigned t = pe; t < Rows; t += Pes) {
-                if (t == row) continue;
-                exchange::read_indexed_row(peers[t - unsigned(t > row)], 0, 1024, 1, output + 1024 * t);
-            }
-        } else if (row != Missing) {
+        if (mode != Mode::Cache) continue;
+        if (row != Missing) {
+            const auto *peers = reinterpret_cast<const peer::Endpoint *>(base + layout.peers[b]);
             auto *out = reinterpret_cast<uint8_t *>(args[8]);
             if (b) {
                 if (peers[8].device_id != device || peers[8].core_id != unsigned(get_core_id(args))) __builtin_trap();

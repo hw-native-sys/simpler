@@ -110,15 +110,14 @@ class Deployment(deploy.Binding):
         self.validate()
         rows = [self.fields[r, f"partial{batch}"].slice(2048 * t, 2048) for t, r in enumerate(self.roots)]
         result = {"latent": rows}
-        if self.mode == layout.COLLECT:
-            result["latent_out"] = [self.fields[r, f"latent{batch}"] for r in range(80)]
-            result["q_gather"] = [self.fields[r, f"query{batch}"] for r in range(80)]
+        if self.mode == layout.NORMALIZE:
+            result["latent_out"] = [self.fields[r, f"normalized{batch}"] for r in self.roots]
         return result
 
 
 def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, arena_offset=16 * 1024**2):
     """Adopt completed standalone HC outputs before the next binding retires their producer."""
-    _, sources, _ = deploy.inputs_for_batches(inputs)
+    _, sources = deploy.inputs_for_batches(inputs)
     upstream = []
     for source in sources:
         if isinstance(source, dict):

@@ -28,7 +28,11 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("case", cases)
-def test_whole_case(request, case, tmp_path, st_device_ids):
+def test_whole_case(request, case, tmp_path, st_device_ids, monkeypatch):
+    if case == "delayed_index_writer":
+        monkeypatch.setenv("SIMPLER_WSE_CAPTURE_SYNC", "1")
+        if "SIMPLER_WSE_MEMORY_CAPTURE_ID" not in os.environ:
+            monkeypatch.setenv("SIMPLER_WSE_MEMORY_CAPTURE_ID", uuid.uuid4().hex)
     run_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)
 
 

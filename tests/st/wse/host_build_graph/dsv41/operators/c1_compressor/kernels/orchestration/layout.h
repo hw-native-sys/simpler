@@ -14,7 +14,7 @@
 #include <type_traits>
 
 namespace dsv41::c1_compressor {
-enum class Mode : uint32_t { Project, Collect, Cache };
+enum class Mode : uint32_t { Project, Normalize, Cache };
 inline constexpr uint32_t Missing = UINT32_MAX;
 
 struct Layout {

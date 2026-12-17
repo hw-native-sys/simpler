@@ -13,7 +13,7 @@ import struct
 
 ROWS = 8
 MISSING = 0xFFFFFFFF
-PROJECT, COLLECT, CACHE = range(3)
+PROJECT, NORMALIZE, CACHE = range(3)
 
 
 class Frame:
@@ -34,12 +34,9 @@ class Frame:
             if split:
                 self.reserve("table1", 3200)
         for b in range(batches):
-            if mode == COLLECT:
-                self.reserve(f"query{b}", 17408)
-                self.reserve(f"latent{b}", 8192)
-                self.reserve(f"peers{b}", 40 * (ROWS - int(owner)))
-            if mode == CACHE and owner:
+            if owner and mode != PROJECT:
                 self.reserve(f"normalized{b}", 1024)
+            if mode == CACHE and owner:
                 self.reserve(f"peers{b}", 40 * (ROWS + b))
         if mode == CACHE and owner:
             self.reserve("rotation", 256 * batches)
@@ -61,8 +58,7 @@ class Frame:
     def offset(self, name):
         return self.fields.get(name, (0, 0))[0]
 
-    def header(self, mode, slots):
-        field = "normalized" if mode == CACHE else "latent"
+    def header(self, slots):
         return struct.pack(
             "<16I",
             self.row,
@@ -72,8 +68,8 @@ class Frame:
             self.offset("table0"),
             self.offset("table1") or self.offset("table0"),
             self.offset("gamma"),
-            self.offset(field + "0"),
-            self.offset(field + "1"),
+            self.offset("normalized0"),
+            self.offset("normalized1"),
             self.offset("peers0"),
             self.offset("peers1"),
             self.offset("rotation"),

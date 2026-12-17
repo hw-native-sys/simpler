@@ -26,6 +26,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.dispatch_counts import (
 )
 from tests.st.wse.host_build_graph.dsv41.cases.common.locality import Access, SramLedger, check_physical
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_index_publication
 from tests.st.wse.host_build_graph.dsv41.common.index_traffic import track_transfers
 
 
@@ -156,7 +157,8 @@ def _handoff(plan, stage, batch, ledger):
             assert target.nbytes == 128 * stage.rows
             assert target.address.identity == actual.allocation and target.address.base == ep.address.base
             comp = plan.compressor
-            source = comp.fields[rank, "following" if batch else "latent"]
+            name = f"k_prefix{batch}" if stage.rows == 8 else ("latent", "following")[batch]
+            source = comp.fields[rank, name]
             assert source.address.base == target.base and source.address.identity == target.address.identity
             if batch:
                 if stage.rows == 8:
@@ -291,6 +293,8 @@ def _sync(path, plan, lookup):
             continue
         expected = {(i, (device, core, pe)) for i, core in enumerate(cores) for pe in range(4)}
         assert actual[device, tid] == expected
+    if plan.keys[0].arguments.scalar(8):
+        check_index_publication(kernels, rounds, {task: role for task, (role, _) in lookup.items()}, plan.keys[0])
     observed = Counter()
     for barrier in rounds:
         assert barrier["complete"]

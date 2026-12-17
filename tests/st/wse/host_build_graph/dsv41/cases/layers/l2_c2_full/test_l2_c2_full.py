@@ -9,6 +9,9 @@
 
 """The original full-size l2_c2_full layer case."""
 
+import os
+import uuid
+
 import pytest
 
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l2_c2_full.application import (
@@ -28,6 +31,20 @@ pytestmark = [
 @pytest.mark.parametrize("case", cases)
 def test_whole_layer(request, case, tmp_path, st_device_ids):
     run_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)
+
+
+def test_delayed_index_writer(request, tmp_path, st_device_ids, monkeypatch):
+    monkeypatch.setenv("SIMPLER_WSE_CAPTURE_SYNC", "1")
+    if "SIMPLER_WSE_MEMORY_CAPTURE_ID" not in os.environ:
+        monkeypatch.setenv("SIMPLER_WSE_MEMORY_CAPTURE_ID", uuid.uuid4().hex)
+    evidence = run_case(
+        "l2_c2_full",
+        tmp_path / "delayed_index_writer",
+        chip_level=requested_chip_level(request),
+        device_ids=st_device_ids,
+        publish_delay_iters=8_388_608,
+    )
+    assert evidence["sync_checked"] and evidence["functional"]["indexer"]["k_targets"] == 128
 
 
 class RebindPrecisionMismatch(AssertionError):

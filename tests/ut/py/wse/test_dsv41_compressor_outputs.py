@@ -23,18 +23,23 @@ def _deployment():
         device_ids=(0, 1, 2, 3),
         placement=(),
         ranks=(),
-        mode=program.layout.PROJECT,
+        mode=program.layout.NORMALIZE,
         batches=2,
         layouts=(),
         frames=(),
-        roots=tuple(range(8)),
+        roots=(3, 0, 6, 2, 7, 1, 5, 4),
         source_bindings=(),
         start=0,
         cache=None,
         pool_updates=(),
         publications=(),
         image=Mock(),
-        fields={(rank, name): Mock() for name in ("partial0", "partial1") for rank in range(8)},
+        fields={
+            (rank, f"{name}{batch}"): Mock()
+            for batch in range(2)
+            for name in ("partial", "normalized")
+            for rank in range(8)
+        },
     )
     deployment.original = deployment._signature()
     return deployment
@@ -59,18 +64,27 @@ def test_unfinished_and_failed_run_cannot_publish():
         endpoint.slice.assert_not_called()
 
 
+def _check_both_batches(deployment):
+    for batch in range(2):
+        outputs = deployment.output_bindings(batch)
+        partials = [deployment.fields[rank, f"partial{batch}"] for rank in deployment.roots]
+        assert outputs["latent"] == [part.slice.return_value for part in partials]
+        assert outputs["latent_out"] == [deployment.fields[rank, f"normalized{batch}"] for rank in deployment.roots]
+        for row, part in enumerate(partials):
+            part.slice.assert_called_with(row * 2048, 2048)
+
+
 def test_c1_replay_requires_a_new_success():
     deployment = _deployment()
     first, second = (Mock(spec=RunHandle, finalized=True) for _ in range(2))
     deployment.batch.launch.side_effect = [first, second]
     deployment.wait(deployment.launch(object()), timeout=600)
-    for i in (0, 1):
-        assert len(deployment.output_bindings(i)["latent"]) == 8
+    _check_both_batches(deployment)
     first.wait.assert_called_once_with(timeout=600)
     assert deployment.launch(object()) is second
     deployment.metadata["completion"] = first
     with pytest.raises(ValueError, match="actual C1"):
         deployment.output_bindings(1)
     deployment.metadata["completion"] = second
-    assert len(deployment.output_bindings(0)["latent"]) == 8
+    _check_both_batches(deployment)
     second.wait.assert_called_once_with(timeout=None)

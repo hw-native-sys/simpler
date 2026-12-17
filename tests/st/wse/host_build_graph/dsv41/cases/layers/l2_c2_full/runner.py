@@ -444,16 +444,19 @@ def _run(case, work, worker, built, inputs, expected, device_ids, chip_level, *,
     return evidence, binding, topology, specs
 
 
-def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3), resident=False):
+def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3), resident=False, publish_delay_iters=0):
     work = Path(work)
     profile, previous = _setup(work)
     worker = _worker(device_ids)
     try:
         inputs = context.make_inputs(2, case)
+        if publish_delay_iters:
+            inputs.options["publish_delay_iters"] = publish_delay_iters
         expected = context.reference(inputs)
         built = application.program.build(build_dir=work / "build", pto_isa_root=None)
         worker.init()
         evidence, binding, topology, specs = _run(case, work, worker, built, inputs, expected, device_ids, chip_level)
+        assert binding.stages["key"].arguments.scalar(8) == publish_delay_iters
         if case == "l2_c2_full":
             edge = evidence["scan_attention"]
             assert edge["allocations"] == 212
