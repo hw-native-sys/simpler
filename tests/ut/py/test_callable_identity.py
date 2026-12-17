@@ -2937,10 +2937,10 @@ def test_remote_registry_serializes_same_digest(operation, kind, monkeypatch):
             return _FakeRemoteControlResult(worker_id)
 
         def broadcast_register_all(self, *_args):
-            return []
+            raise AssertionError("Direct MPI must not broadcast mailbox registration")
 
         def broadcast_unregister_all(self, *_args):
-            return []
+            raise AssertionError("Direct MPI must not broadcast mailbox unregistration")
 
     if kind == "chip":
         worker, _ = _l3_with_mpi_chip()

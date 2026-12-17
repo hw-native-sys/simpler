@@ -121,7 +121,7 @@ def check_outputs(outputs: list[torch.Tensor]) -> bool:
     return ok
 
 
-def run(device_ids: list[int], platform: str = "a2a3", *, l2_transport: str = "mailbox", **placement) -> int:
+def run(device_ids: list[int], platform: str = "a2a3", *, l2_transport: str | None = None, **placement) -> int:
     """Core logic — callable from both CLI and pytest."""
     nranks = len(device_ids)
     if not (2 <= nranks <= K_MAX_SUPPORTED_RANKS):
@@ -207,8 +207,9 @@ def main() -> int:
     parser.add_argument(
         "-d", "--device", default="0-1", help="Device range, e.g. '0-1' or '0-3'. 2 to 16 chips required."
     )
+    parser.add_argument("--l2-transport", choices=["mailbox", "mpi"], help="Use mailbox for A2 Device domains.")
     cli = parser.parse_args()
-    return run(parse_device_range(cli.device), platform=cli.platform)
+    return run(parse_device_range(cli.device), platform=cli.platform, l2_transport=cli.l2_transport)
 
 
 if __name__ == "__main__":

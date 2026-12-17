@@ -835,6 +835,13 @@ def pytest_collection_modifyitems(session, config, items):  # noqa: PLR0912
     exclude_level_filter = _normalize_cli_scene_level(config.getoption("--exclude-level"))
     manual_mode = config.getoption("--manual", default="exclude")
 
+    from simpler_setup.scene_test import _scene_l2_transport  # noqa: PLC0415
+
+    for item in items:
+        cls = getattr(item, "cls", None)
+        if _scene_l2_transport(cls, platform) is None:
+            item.add_marker(pytest.mark.direct_mpi)
+
     try:
         environment_items, environment_deselected = _test_environments.select_environment(
             items, config.getoption("--test-environment", default="default")
@@ -2347,7 +2354,7 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
 
     level = cls._st_level
     runtime = cls._st_runtime
-    from simpler_setup.scene_test import _class_wants_sdma, _worker_init_options  # noqa: PLC0415
+    from simpler_setup.scene_test import _class_wants_sdma, _scene_l2_transport, _worker_init_options  # noqa: PLC0415
 
     wants_sdma = _class_wants_sdma(cls)
     capacity = _scene_capacity(request, cls, st_platform)
@@ -2431,6 +2438,9 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
         # this Worker and drops it from the pool so the next test rebuilds.
 
     elif level == 3:
+        transport = _scene_l2_transport(cls, st_platform)
+        if transport is None:
+            request.getfixturevalue("require_mpi")(native=True, default_mpich=True)
         max_devices = max((c.get("config", {}).get("device_count", 1) for c in cls.CASES), default=1)
         max_subs = max((c.get("config", {}).get("num_sub_workers", 0) for c in cls.CASES), default=0)
         ids = device_pool.allocate(max_devices)
@@ -2448,7 +2458,7 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
             cleanup.callback(device_pool.release, ids)
             w = Worker(
                 level=3,
-                l2_transport="mailbox",
+                l2_transport=transport,
                 device_ids=ids,
                 num_sub_workers=max_subs,
                 platform=st_platform,

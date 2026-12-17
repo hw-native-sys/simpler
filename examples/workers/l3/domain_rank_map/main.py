@@ -18,9 +18,9 @@ inside the orch function:
 The example allocates each domain via ``orch.allocate_domain`` and runs one
 small allreduce in each.  It verifies that:
 
-  * a non-member chip is absent from a domain handle (indexing raises KeyError);
+  * the handle exposes only its participating workers;
   * the ``workers`` list order defines the dense ``domain_rank``;
-  * overlapping domains have separate buffer pointers;
+  * overlapping domains have independent scratch storage;
   * each domain transfers data only among its own participants.
 
 Run:
@@ -41,8 +41,8 @@ from simpler.task_interface import (  # noqa: E402
     ArgDirection,
     CallConfig,
     ChipCallable,
-    ChipDomainContext,
     CommBufferSpec,
+    CommDomainHandle,
     CoreCallable,
     DataType,
     TaskArgs,
@@ -116,13 +116,14 @@ def build_allreduce_callable(platform: str) -> ChipCallable:
     )
 
 
-def _add_domain_scratch(args: TaskArgs, domain: ChipDomainContext) -> None:
-    args.add_tensor(Tensor(domain.buffers["scratch"], shapes=(COUNT,), dtype=_F32), TensorArgType.INOUT)
-    args.add_scalar(domain.domain_size)
-    args.add_scalar(domain.device_ctx)
+def _add_domain_scratch(args: TaskArgs, handle: CommDomainHandle, rank: int) -> None:
+    scratch = handle.member(rank).buffers["scratch"]
+    args.add_tensor(Tensor(scratch, shapes=(COUNT,), dtype=_F32), TensorArgType.INOUT)
+    args.add_scalar(len(handle.members))
+    args.add_domain_context(handle, rank)
 
 
-def run(platform: str, device_ids: list[int]) -> int:
+def run(platform: str, device_ids: list[int], *, l2_transport: str | None = None) -> int:
     print(f"[domain_rank_map] platform={platform} devices={device_ids}")
     host_inputs = {
         worker_idx: torch.tensor(
@@ -138,7 +139,7 @@ def run(platform: str, device_ids: list[int]) -> int:
 
     worker = Worker(
         level=3,
-        l2_transport="mailbox",
+        l2_transport=l2_transport,
         platform=platform,
         runtime="tensormap_and_ringbuffer",
         device_ids=device_ids,
@@ -160,7 +161,7 @@ def run(platform: str, device_ids: list[int]) -> int:
 
         Submits no tasks — purely inspects the handles, then releases.  Both
         live simultaneously so we can assert chip 2's two domains carve
-        distinct scratch pointers.
+        distinct scratch identities and contents.
         """
         even = orch.allocate_domain(
             name="even", workers=DOMAINS["even"], window_size=WINDOW_SIZE, buffers=_scratch_buffers()
@@ -170,26 +171,34 @@ def run(platform: str, device_ids: list[int]) -> int:
         )
         try:
             for name, handle in (("even", even), ("tail", tail)):
-                for chip_idx in DOMAINS[name]:
-                    domain = handle[chip_idx]
+                for rank, worker_idx in enumerate(DOMAINS[name]):
+                    member = handle.member(rank)
                     print(
-                        f"[domain_rank_map] {name} chip {chip_idx}: domain_rank={domain.domain_rank} "
-                        f"domain_size={domain.domain_size} scratch=0x{domain.buffers['scratch'].base:x}"
+                        f"[domain_rank_map] {name} chip {worker_idx}: domain_rank={member.domain_rank} "
+                        f"domain_size={len(handle.members)}"
                     )
-                    if domain.domain_rank != expected_rank[name][chip_idx] or domain.domain_size != 2:
+                    if member.global_device_rank != worker_idx or member.domain_rank != expected_rank[name][worker_idx]:
+                        print(f"[domain_rank_map] unexpected membership: {member}")
                         state["ok"] = False
-                    if domain.device_ctx == 0 or domain.buffers["scratch"].base == 0:
-                        state["ok"] = False
-            # A non-member chip is absent from the domain handle.
-            try:
-                _ = tail[0]  # chip 0 is not in `tail`
-                print("[domain_rank_map] chip 0 unexpectedly present in tail domain")
+                if len(handle.members) != 2:
+                    print(f"[domain_rank_map] unexpected member count: {len(handle.members)}")
+                    state["ok"] = False
+            if {member.global_device_rank for member in tail.members} != set(DOMAINS["tail"]):
+                print(f"[domain_rank_map] unexpected tail members: {tail.members}")
                 state["ok"] = False
-            except KeyError:
-                pass
-            # Chip 2's two domains carve distinct scratch slices.
-            if even[2].buffers["scratch"].base == tail[2].buffers["scratch"].base:
-                print("[domain_rank_map] chip 2 domains share a scratch pointer")
+            # The common chip must have two independent scratch allocations.
+            even_scratch = even.member(1).buffers["scratch"]
+            tail_scratch = tail.member(1).buffers["scratch"]
+            if even_scratch.identity == tail_scratch.identity:
+                print("[domain_rank_map] scratch identities alias")
+                state["ok"] = False
+            orch.copy_to_domain(even, 1, b"even", buffer="scratch")
+            orch.copy_to_domain(tail, 1, b"tail", buffer="scratch")
+            if (actual := orch.copy_from_domain(even, 1, 4, buffer="scratch")) != b"even":
+                print(f"[domain_rank_map] even scratch mismatch: {actual!r}")
+                state["ok"] = False
+            if (actual := orch.copy_from_domain(tail, 1, 4, buffer="scratch")) != b"tail":
+                print(f"[domain_rank_map] tail scratch mismatch: {actual!r}")
                 state["ok"] = False
         finally:
             tail.release()
@@ -204,8 +213,7 @@ def run(platform: str, device_ids: list[int]) -> int:
                 buffers=_scratch_buffers(),
             ) as handle:
                 args_list = []
-                for worker_idx in DOMAINS[domain_name]:
-                    domain = handle[worker_idx]
+                for rank, worker_idx in enumerate(DOMAINS[domain_name]):
                     args = TaskArgs()
                     args.add_tensor(
                         worker.make_tensor_arg(host_inputs[worker_idx], shapes=(COUNT,), dtype=_F32),
@@ -215,7 +223,7 @@ def run(platform: str, device_ids: list[int]) -> int:
                         worker.make_tensor_arg(outputs[domain_name][worker_idx], shapes=(COUNT,), dtype=_F32),
                         TensorArgType.OUTPUT_EXISTING,
                     )
-                    _add_domain_scratch(args, domain)
+                    _add_domain_scratch(args, handle, rank)
                     args_list.append(args)
                 orch.submit_next_level_group(allreduce_handle, args_list, cfg, workers=DOMAINS[domain_name])
 
@@ -257,8 +265,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("-p", "--platform", required=True, choices=["a2a3sim", "a2a3"])
     parser.add_argument("-d", "--device", default="0-2", help="Device range, e.g. '0-2'. Three chips required.")
+    parser.add_argument("--l2-transport", choices=["mailbox", "mpi"], help="Use mailbox for A2 Device domains.")
     cli = parser.parse_args()
-    return run(cli.platform, parse_device_range(cli.device))
+    return run(cli.platform, parse_device_range(cli.device), l2_transport=cli.l2_transport)
 
 
 if __name__ == "__main__":

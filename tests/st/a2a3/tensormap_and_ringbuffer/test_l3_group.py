@@ -11,7 +11,7 @@
 
 Each chip runs the same kernel with its own args (different tensors).
 A downstream SubTask depends on the group output.
-Verifies: fork+shm process isolation, 2-chip concurrent execution,
+Verifies: MPI rank process isolation, 2-chip concurrent execution,
 group completion aggregation, downstream dependency waits for group.
 """
 
@@ -53,7 +53,7 @@ def run_dag(orch, callables, task_args, config):
     orch.submit_sub(callables.verify, sub_args)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3", "a2a3sim"))
 class TestL3Group(SceneTestCase):
     """L3: Group of 2 ChipWorkers as 1 DAG node, SubTask depends on group."""
 

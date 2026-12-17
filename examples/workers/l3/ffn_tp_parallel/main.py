@@ -162,6 +162,8 @@ def make_rank_inputs(rank: int) -> tuple[torch.Tensor, torch.Tensor]:
 def run(
     device_ids: list[int],
     platform: str = "a2a3",
+    *,
+    l2_transport: str | None = None,
 ) -> int:
     nranks = len(device_ids)
     # scratch = mailbox(nranks * M*N floats) + signal tail (nranks int32).
@@ -184,7 +186,7 @@ def run(
 
     worker = Worker(
         level=3,
-        l2_transport="mailbox",
+        l2_transport=l2_transport,
         platform=platform,
         runtime="tensormap_and_ringbuffer",
         device_ids=device_ids,
@@ -194,7 +196,7 @@ def run(
     allreduce_handle = worker.register(allreduce_cc)
 
     try:
-        print("[ffn_tp_parallel] init worker (forks chip children; base comm is lazy)...")
+        print("[ffn_tp_parallel] init worker (base comm is lazy)...")
         worker.init()
 
         def orch_fn(orch, _args, cfg):
@@ -206,11 +208,10 @@ def run(
             ) as handle:
                 allreduce_args = []
                 for i in range(nranks):
-                    domain = handle[i]
+                    domain = handle.member(i)
                     print(
-                        f"[ffn_tp_parallel] chip {i}: rank={domain.domain_rank}/{domain.domain_size} "
-                        f"window=[0x{domain.local_window_base:x} +{domain.actual_window_size}B] "
-                        f"scratch=0x{domain.buffers['scratch'].base:x}"
+                        f"[ffn_tp_parallel] chip {i}: rank={domain.domain_rank}/{len(handle.members)} "
+                        f"scratch_bytes={domain.buffers['scratch'].nbytes}"
                     )
                     # Stage 1: AIC matmul. partial_local is OUTPUT_EXISTING here;
                     # the framework records its ref identity as a producer.
@@ -229,8 +230,8 @@ def run(
                     a2.add_tensor(
                         Tensor(domain.buffers["scratch"], shapes=(scratch_count,), dtype=_F32), TensorArgType.INOUT
                     )
-                    a2.add_scalar(domain.domain_size)
-                    a2.add_scalar(domain.device_ctx)
+                    a2.add_scalar(len(handle.members))
+                    a2.add_domain_context(handle, i)
                     allreduce_args.append(a2)
                 orch.submit_next_level_group(allreduce_handle, allreduce_args, cfg, workers=list(range(nranks)))
 
@@ -273,9 +274,10 @@ def main() -> int:
 
     parser.add_argument("-p", "--platform", default="a2a3", help="Platform backend, e.g. a2a3 or a2a3sim.")
     parser.add_argument("-d", "--device", default="0-1", help="Device range, e.g. '0-1'. Two chips required.")
+    parser.add_argument("--l2-transport", choices=["mailbox", "mpi"], help="Use mailbox for A2 Device domains.")
     cli = parser.parse_args()
 
-    return run(parse_device_range(cli.device), platform=cli.platform)
+    return run(parse_device_range(cli.device), platform=cli.platform, l2_transport=cli.l2_transport)
 
 
 if __name__ == "__main__":

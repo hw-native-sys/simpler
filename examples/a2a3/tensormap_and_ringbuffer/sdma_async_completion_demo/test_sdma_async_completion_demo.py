@@ -37,9 +37,10 @@ def sdma_async_completion_orch_fn(orch, callables, task_args, config):
     ) as handle:
         for rank in range(NRANKS):
             source = getattr(task_args, f"in_{rank}")
-            orch.copy_to(handle[rank].buffers["input_window"], _rehosted_buffer_for(task_args, source))
+            with _rehosted_buffer_for(task_args, source).host_view() as data:
+                orch.copy_to_domain(handle, rank, bytes(data), buffer="input_window")
         for rank in range(NRANKS):
-            domain = handle[rank]
+            domain = handle.member(rank)
             args = TaskArgs()
             args.add_tensor(domain.buffers["input_window"].tensor((N,), DataType.FLOAT32), TensorArgType.INPUT)
             args.add_tensor(
@@ -48,7 +49,7 @@ def sdma_async_completion_orch_fn(orch, callables, task_args, config):
             args.add_tensor(
                 _rehosted_ref_for(task_args, getattr(task_args, f"result_{rank}")), TensorArgType.OUTPUT_EXISTING
             )
-            args.add_scalar(domain.device_ctx)
+            args.add_domain_context(handle, rank)
             orch.submit_next_level(callables.sdma_async_completion, args, config, worker=rank)
 
 

@@ -23,15 +23,17 @@ therefore compute the same result, so a dispatch that ran the wrong one produces
 that test asserts. Here the two results differ everywhere, and a wrong-callable dispatch is
 reported as such rather than as an ordinary numeric mismatch.
 
-Each case registers every callable and allocates every argument buffer before ``init()``,
-which is the supported ordering: ``share_memory_()`` regions created in the parent after
-the fork are not mapped in the chip child. Every dispatch gets its own input values, so a
+Each case registers its callables before ``init()`` and rehosts its arguments into
+Worker-owned Host Buffers after initialization. This uses the same Buffer contract for
+Direct MPI and local mailbox workers. Every dispatch gets its own input values, so a
 stale-buffer read cannot pass as a correct result.
 """
 
 from __future__ import annotations
 
 import os
+import sys
+from contextlib import ExitStack
 
 import pytest
 import torch
@@ -41,7 +43,7 @@ from simpler.worker import Worker
 
 from simpler_setup import TaskArgsBuilder, TensorArg
 from simpler_setup.kernel_compiler import KernelCompiler
-from simpler_setup.scene_test import _build_l3_task_args
+from simpler_setup.scene_test import _build_l3_task_args, _RehostedTaskArgs
 
 _RUNTIME = "tensormap_and_ringbuffer"
 _KERNELS = os.path.join(
@@ -134,9 +136,9 @@ def _check(got: torch.Tensor, kind: str, a: float, b: float, slot: str) -> None:
 
 def _make_args(a: float, b: float) -> TaskArgsBuilder:
     return TaskArgsBuilder(
-        TensorArg("a", torch.full((_SIZE,), a, dtype=torch.float32).share_memory_()),
-        TensorArg("b", torch.full((_SIZE,), b, dtype=torch.float32).share_memory_()),
-        TensorArg("f", torch.zeros(_SIZE, dtype=torch.float32).share_memory_()),
+        TensorArg("a", torch.full((_SIZE,), a, dtype=torch.float32)),
+        TensorArg("b", torch.full((_SIZE,), b, dtype=torch.float32)),
+        TensorArg("f", torch.zeros(_SIZE, dtype=torch.float32)),
     )
 
 
@@ -177,18 +179,21 @@ def test_the_two_callables_are_distinguishable():
         pytest.param(["X", "Y", "X", "Y", "X", "Y"], id="alternating"),
     ],
 )
-def test_dispatch_runs_the_named_callable(st_platform, st_device_ids, isolation_callables, sequence):
+@pytest.mark.parametrize(
+    "transport",
+    [pytest.param(None, marks=pytest.mark.direct_mpi)] if sys.platform == "linux" else ["mailbox"],
+)
+def test_dispatch_runs_the_named_callable(
+    st_platform, st_device_ids, isolation_callables, sequence, require_mpi, transport
+):
     """One worker serves several callables, including a callable dispatched again later."""
+    if transport is None:
+        require_mpi(native=True, default_mpich=True)
     device = int(st_device_ids[0])
     worker = Worker(
-        l2_transport="mailbox", level=3, device_ids=[device], num_sub_workers=0, platform=st_platform, runtime=_RUNTIME
+        l2_transport=transport, level=3, device_ids=[device], num_sub_workers=0, platform=st_platform, runtime=_RUNTIME
     )
-    # Guard from construction, not from init(): a register() or init() that raises
-    # still owes teardown. init() "raises after a bounded rollback that reaps the
-    # children it forked best-effort" and leaves the worker FAILED ("close this
-    # Worker and create a new one"); the debt is re-driven only by a later close().
-    # Skipping it would keep the device held and fail every later case on that card.
-    try:
+    with worker, ExitStack() as buffers:
         handles = {kind: worker.register(isolation_callables[kind]) for kind in sorted(set(sequence))}
         if len(handles) > 1:
             hashids = {kind: h.hashid for kind, h in handles.items()}
@@ -197,9 +202,10 @@ def test_dispatch_runs_the_named_callable(st_platform, st_device_ids, isolation_
             )
 
         argsets = [_make_args(*_INPUTS[i % len(_INPUTS)]) for i in range(len(sequence))]
-        chip_args = [_build_l3_task_args(a, _ORCH_SIG, worker)[0] for a in argsets]
-
         worker.init()
+        for args in argsets:
+            buffers.callback(_RehostedTaskArgs(worker, args).release)
+        chip_args = [_build_l3_task_args(args, _ORCH_SIG)[0] for args in argsets]
         for i, kind in enumerate(sequence):
             handle, args = handles[kind], chip_args[i]
 
@@ -208,25 +214,31 @@ def test_dispatch_runs_the_named_callable(st_platform, st_device_ids, isolation_
 
             worker.run(orch)
             a, b = _INPUTS[i % len(_INPUTS)]
-            _check(argsets[i].f, kind, a, b, slot=f"{i}:{kind}")
-    finally:
-        worker.close()
+            _check(argsets[i].f.clone(), kind, a, b, slot=f"{i}:{kind}")
 
 
 @pytest.mark.platforms(["a2a3sim", "a2a3"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.manual(["a2a3"])
-def test_dispatch_runs_the_named_callable_fresh_worker_each(st_platform, st_device_ids, isolation_callables):
+@pytest.mark.parametrize(
+    "transport",
+    [pytest.param(None, marks=pytest.mark.direct_mpi)] if sys.platform == "linux" else ["mailbox"],
+)
+def test_dispatch_runs_the_named_callable_fresh_worker_each(
+    st_platform, st_device_ids, isolation_callables, require_mpi, transport
+):
     """A fresh single-callable worker per dispatch produces each callable's own result.
 
     Baseline for the shared-worker cases above: it exercises the same three dispatches with
     no callable reuse, so a failure here is environmental rather than a reuse defect.
     """
+    if transport is None:
+        require_mpi(native=True, default_mpich=True)
     sequence = ["X", "Y", "X"]
     for i, kind in enumerate(sequence):
         worker = Worker(
-            l2_transport="mailbox",
+            l2_transport=transport,
             level=3,
             device_ids=[int(st_device_ids[0])],
             num_sub_workers=0,
@@ -235,15 +247,14 @@ def test_dispatch_runs_the_named_callable_fresh_worker_each(st_platform, st_devi
         )
         a, b = _INPUTS[i % len(_INPUTS)]
         argset = _make_args(a, b)
-        try:
+        with worker, ExitStack() as buffers:
             handle = worker.register(isolation_callables[kind])
-            args, _ = _build_l3_task_args(argset, _ORCH_SIG, worker)
             worker.init()
+            buffers.callback(_RehostedTaskArgs(worker, argset).release)
+            args, _ = _build_l3_task_args(argset, _ORCH_SIG)
 
             def orch(o, _args, _cfg, _handle=handle, _args_i=args):
                 o.submit_next_level(_handle, _args_i, CallConfig(), worker=0)
 
             worker.run(orch)
-        finally:
-            worker.close()
-        _check(argset.f, kind, a, b, slot=f"{i}:{kind}")
+            _check(argset.f.clone(), kind, a, b, slot=f"{i}:{kind}")
