@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Control the same physical record and frame checks used after a layer publication."""
+"""Check Combine physical records, SRAM frames and FFN publication ordering."""
 
 import struct
 from dataclasses import replace
@@ -16,6 +16,7 @@ import pytest
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.combine import check_directory, check_reservation
 from tests.st.wse.host_build_graph.dsv41.cases.common.resource_audit import Frame
+from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import _check_packed_down
 
 
 def _directory():
@@ -63,10 +64,10 @@ def test_combine_rejects_reordered_selections():
 @pytest.mark.parametrize(
     ("host", "scratch", "output", "table", "reserved"),
     [
-        (True, False, 4224, 7296, 7936),
-        (True, True, 4608, 7680, 8320),
-        (False, False, 4224, 4224, 4864),
-        (False, True, 4608, 4608, 5248),
+        (True, False, 5248, 8320, 8960),
+        (True, True, 5632, 8704, 9344),
+        (False, False, 5248, 5248, 5888),
+        (False, True, 5632, 5632, 6272),
     ],
 )
 def test_combine_only_reserves_required_fields(host, scratch, output, table, reserved):
@@ -77,3 +78,19 @@ def test_combine_only_reserves_required_fields(host, scratch, output, table, res
         check_reservation(excess, output, (table, 600), host=host, scratch=scratch)
     with pytest.raises(AssertionError, match="coefficient scratch"):
         check_reservation(frame, output, (table, 600), host=host, scratch=not scratch)
+
+
+def test_combine_rejects_missing_packed_down_sync():
+    devices = (4, 5, 6, 7)
+    members = [(device, core, pe) for device in devices for core in range(30) for pe in range(4)]
+    rounds = []
+    for epoch in range(14, 20):
+        arrivals = {
+            rank: dict(device_id=device, core_id=core, pe_id=pe, epoch=epoch, monotonic_ns=epoch * 1000 + rank)
+            for rank, (device, core, pe) in enumerate(members)
+        }
+        rounds.append(dict(arrivals=arrivals, last=arrivals[len(members) - 1]))
+
+    _check_packed_down(rounds, devices, keep_down_shards=True, first_combine=20_000)
+    with pytest.raises(AssertionError, match="K244 expected 6 complete Group rounds, got 5"):
+        _check_packed_down(rounds[:-1], devices, keep_down_shards=True, first_combine=20_000)

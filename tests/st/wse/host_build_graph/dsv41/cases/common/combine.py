@@ -37,12 +37,12 @@ def check_directory(rank, payload, expected):
 
 def check_reservation(actual, output_bytes, table, *, scratch, host):
     """Account independently for each field and the allocator's final rounding."""
-    required = {"x": 4096, "pre_mix": 128, "table": 600}
-    fields = {"x": (0, 4096), "pre_mix": (4096, 128), "table": table}
+    required = {"x": 4096, "pre_mix": 128, "shared": 1024, "table": 600}
+    fields = {"x": (0, 4096), "pre_mix": (4096, 128), "shared": (4224 + 384 * scratch, 1024), "table": table}
     if scratch:
         required["coefficient"] = 384
         fields["coefficient"] = (4224, 384)
-    assert output_bytes == 4224 + 384 * scratch, f"{actual.role} coefficient scratch"
+    assert output_bytes == 5248 + 384 * scratch, f"{actual.role} shared and coefficient scratch"
     if host:
         required["remote"] = 3072
         fields["remote"] = (output_bytes, 3072)
@@ -145,7 +145,8 @@ def _audit_sources(ledger, frame, rank, raw, sources, traffic, accesses):
             # Only one 64-column half of each shared row crosses this boundary.
             n = 1024 if name == "packed3" else source.nbytes
             traffic[name] += n
-            transfer = Transfer("exchange::read_indexed_row", (source.owner, frame.owner), (index,), n)
+            method = "exchange::gather_segments" if name == "packed3" else "exchange::read_indexed_row"
+            transfer = Transfer(method, (source.owner, frame.owner), (index,), n)
             accesses.append(Access(name, rank, frame.owner, source, "TLOAD", "read", transfer))
             source = frame
         accesses.append(Access(name, rank, frame.owner, source, "local operand", "read"))
@@ -180,6 +181,13 @@ def verify_combine(layer, remote, roots=None):
         assert ledger.resolve(directory.tensor()) == table
         assert _bytes(worker, layer.outputs["pre_mix"][rank]) == mix, f"Combine pre_mix rank {rank}"
         sources = [(f"packed{i}", packed[i][rank if i < 3 else rank // 2]) for i in range(4)]
+        shared = Endpoint(x.address + (frame.nbytes - 1024), 1024, child, core, site[0])
+        column = rank % 2 * 64
+        np.testing.assert_array_equal(
+            read(worker, shared, "<u2", (8, 64)),
+            read(worker, packed[3][rank // 2], "<u2", (8, 128))[:, column : column + 64],
+            err_msg=f"Combine shared shard rank {rank}",
+        )
         for token, ep in enumerate(selection):
             if site in selected and (ep.device_id, ep.core) != site:
                 ep = selected[site].slice(48 * token, 48)

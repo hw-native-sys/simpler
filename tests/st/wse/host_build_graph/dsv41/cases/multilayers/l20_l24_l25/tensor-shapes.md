@@ -83,7 +83,14 @@ Each layer retains the full BF16 Down outputs in Gate order. Ranks 0–79
 hold three routed shards of shape `[capacity,64]`. Ranks 80–119 hold
 one shared shard of shape `[capacity,128]`. The default capacity is 16.
 Each producer packs the eight local rows in token order. Combine receives
-only `[8,64]` for each expert, including its half of the shared shard.
+only `[8,64]` for each expert. After K244 drains its packed writes and
+joins the full-die Group, K136 gathers the shared half-rows directly
+from source SRAM. Shared owner `80+j` supplies columns 0–63 to logical
+consumer `2j` and columns 64–127 to `2j+1`. Each consumer reserves
+1 KiB of local SRAM for those eight BF16 half-rows and uses them in the
+weighted sum. The trace requires all six K244 Group rounds and checks the
+last arrival of the post-pack round against the first K136 start. The case
+compares all gathered rows byte for byte.
 The Gate counts and origin maps stay with the Down computation.
 
 CPU computes experts 3–5 for the fixed sample from each layer's independent reference FFN inputs, producing unweighted BF16 rows with shape [8 token, 3 experts, 5120 hidden]. Deployment splits hidden into 80 shards of [8, 3, 64] and writes them directly to combine-core SRAM before startup. Device `ffn_entry` computes local experts 0–2 and shared.
